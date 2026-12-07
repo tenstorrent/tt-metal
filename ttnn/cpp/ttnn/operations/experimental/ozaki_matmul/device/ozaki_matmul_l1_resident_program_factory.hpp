@@ -14,28 +14,28 @@ namespace ttnn::operations::experimental::ozaki_matmul {
 
 struct L1ResidentGridPlan {
     bool feasible = false;
-    uint32_t ng = 1;
+    uint32_t col_groups = 1;
     uint32_t row_groups = 1;
-    uint32_t nt_max = 1;
-    uint32_t nt_min = 1;
-    uint32_t ks = 1;
+    uint32_t max_cols_per_core = 1;
+    uint32_t min_cols_per_core = 1;
+    uint32_t k_tiles_per_core = 1;
     bool use_ksplit = false;
-    bool use_linovl = false;
-    uint32_t linovl_nch = 4;
+    bool use_pack_gelu_overlap = false;
+    uint32_t overlap_chunk_cols = 4;
     uint64_t l1_bytes = 0;
 };
 
 L1ResidentGridPlan plan_l1_resident_grid(
-    uint32_t Mt_total,
-    uint32_t Kt,
-    uint32_t Nt,
+    uint32_t total_m_tiles,
+    uint32_t k_tiles,
+    uint32_t n_tiles,
     uint32_t num_slices_a,
     uint32_t num_slices_b,
     uint32_t num_pairs,
     bool has_bias,
-    bool bias_is_1row,
+    bool bias_is_single_row,
     bool has_gelu,
-    bool has_resid,
+    bool has_residual,
     uint32_t num_cores);
 
 struct OzakiMatmulL1ResidentProgramFactory {

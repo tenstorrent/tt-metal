@@ -9,46 +9,57 @@
 #include "api/tensor/noc_traits.h"
 
 void kernel_main() {
-    const uint32_t b_addr = get_arg_val<uint32_t>(0);
+    const uint32_t weight_addr = get_arg_val<uint32_t>(0);
     const uint32_t col_start = get_arg_val<uint32_t>(1);
-    const uint32_t ncols = get_arg_val<uint32_t>(2);
+    const uint32_t num_col_tiles = get_arg_val<uint32_t>(2);
 
-    if (ncols == 0) {
+    if (num_col_tiles == 0) {
         return;
     }
 
-    constexpr uint32_t Kt = get_compile_time_arg_val(0);
-    constexpr uint32_t Nt = get_compile_time_arg_val(1);
-    constexpr uint32_t CACHE_L1 = get_compile_time_arg_val(2);
-    constexpr auto ba = TensorAccessorArgs<3>();
-    const auto bs = TensorAccessor(ba, b_addr);
+    constexpr uint32_t k_tiles = get_compile_time_arg_val(0);
+    constexpr uint32_t n_tiles = get_compile_time_arg_val(1);
+    constexpr uint32_t cache_col_in_l1 = get_compile_time_arg_val(2);
 
-    constexpr uint32_t cb_in = 0;
-    const uint32_t tb = get_local_cb_interface(cb_in).fifo_page_size;
+    constexpr auto weight_accessor_args = TensorAccessorArgs<3>();
+    const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
+
+    constexpr uint32_t cb_weight_in = 0;
+    const uint32_t tile_bytes = get_local_cb_interface(cb_weight_in).fifo_page_size;
     Noc noc;
-    DataflowBuffer c0(cb_in);
+    DataflowBuffer weight_in_cb(cb_weight_in);
 
-    for (uint32_t ci = 0; ci < ncols; ++ci) {
-        const uint32_t flat_col = col_start + ci;
-        const uint32_t batch = flat_col / Nt;
-        const uint32_t col = flat_col % Nt;
-        const uint32_t base_page = batch * Kt * Nt + col;
+    for (uint32_t col_idx = 0; col_idx < num_col_tiles; ++col_idx) {
+        const uint32_t flat_col = col_start + col_idx;
+        const uint32_t batch = flat_col / n_tiles;
+        const uint32_t col = flat_col % n_tiles;
+        const uint32_t base_page = batch * k_tiles * n_tiles + col;
 
-        if constexpr (CACHE_L1 != 0) {
-            c0.reserve_back(Kt);
-            for (uint32_t kt = 0; kt < Kt; ++kt) {
-                noc.async_read(bs, c0, tb, {.page_id = base_page + kt * Nt}, {.offset_bytes = kt * tb});
+        if constexpr (cache_col_in_l1 != 0) {
+            weight_in_cb.reserve_back(k_tiles);
+            for (uint32_t k_tile = 0; k_tile < k_tiles; ++k_tile) {
+                noc.async_read(
+                    weight_accessor,
+                    weight_in_cb,
+                    tile_bytes,
+                    {.page_id = base_page + k_tile * n_tiles},
+                    {.offset_bytes = k_tile * tile_bytes});
             }
             noc.async_read_barrier();
-            c0.push_back(Kt);
+            weight_in_cb.push_back(k_tiles);
         } else {
-            // Pass 1 (colmax) + Pass 2 (slice)
+            // Pass 1 (per-column max) + Pass 2 (slicing)
             for (uint32_t pass = 0; pass < 2; ++pass) {
-                for (uint32_t kt = 0; kt < Kt; ++kt) {
-                    c0.reserve_back(1);
-                    noc.async_read(bs, c0, tb, {.page_id = base_page + kt * Nt}, {.offset_bytes = 0});
+                for (uint32_t k_tile = 0; k_tile < k_tiles; ++k_tile) {
+                    weight_in_cb.reserve_back(1);
+                    noc.async_read(
+                        weight_accessor,
+                        weight_in_cb,
+                        tile_bytes,
+                        {.page_id = base_page + k_tile * n_tiles},
+                        {.offset_bytes = 0});
                     noc.async_read_barrier();
-                    c0.push_back(1);
+                    weight_in_cb.push_back(1);
                 }
             }
         }

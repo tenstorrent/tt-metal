@@ -9,68 +9,98 @@
 #include "api/tensor/noc_traits.h"
 
 void kernel_main() {
-    const uint32_t o_addr = get_arg_val<uint32_t>(0);
-    const uint32_t row0 = get_arg_val<uint32_t>(1);
-    const uint32_t nrows = get_arg_val<uint32_t>(2);
-    const uint32_t col0 = get_arg_val<uint32_t>(3);
-    const uint32_t nt = get_arg_val<uint32_t>(4);
+    // Per-core workload and output buffer address.
+    const uint32_t output_addr = get_arg_val<uint32_t>(0);
+    const uint32_t row_start = get_arg_val<uint32_t>(1);
+    const uint32_t num_row_tiles = get_arg_val<uint32_t>(2);
+    const uint32_t col_start = get_arg_val<uint32_t>(3);
+    const uint32_t num_col_tiles = get_arg_val<uint32_t>(4);
 
-    constexpr uint32_t Kt = get_compile_time_arg_val(0);
-    constexpr uint32_t Nt = get_compile_time_arg_val(1);
-    constexpr uint32_t NA = get_compile_time_arg_val(2);
-    constexpr uint32_t KS = get_compile_time_arg_val(3);
-    constexpr auto oa = TensorAccessorArgs<4>();
-    const auto os = TensorAccessor(oa, o_addr);
+    // Shape and slicing parameters.
+    constexpr uint32_t k_tiles_total = get_compile_time_arg_val(0);
+    constexpr uint32_t n_tiles_total = get_compile_time_arg_val(1);
+    constexpr uint32_t num_slices_a = get_compile_time_arg_val(2);
+    constexpr uint32_t k_tiles_to_slice = get_compile_time_arg_val(3);
 
-    const uint32_t ob = get_local_cb_interface(16).fifo_page_size;
+    constexpr auto output_accessor_args = TensorAccessorArgs<4>();
+    const auto output_accessor = TensorAccessor(output_accessor_args, output_addr);
+
+    constexpr uint32_t cb_output = 16;
+    const uint32_t output_tile_bytes = get_local_cb_interface(cb_output).fifo_page_size;
     Noc noc;
-    DataflowBuffer co(16);
+    DataflowBuffer output_cb(cb_output);
 
 #if USE_KSPLIT
-    const uint32_t kmem = get_arg_val<uint32_t>(5);
-    const uint32_t ngm = get_arg_val<uint32_t>(6);
+    constexpr uint32_t cb_a_slices_all = 2;
+    constexpr uint32_t cb_a_slices_local = 11;
+
+    const uint32_t col_group_idx = get_arg_val<uint32_t>(5);
+    const uint32_t num_col_groups = get_arg_val<uint32_t>(6);
+
+    // Semaphore 0 (`free_sem`): incremented locally by peer readers when their `cb_a_slices_all` slot is ready.
+    // Semaphore 1 (`data_sem`): incremented on each peer after our K-slice segment is written to its L1.
     volatile tt_l1_ptr uint32_t* free_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     const uint32_t data_sem_addr = get_semaphore(1);
-    DataflowBuffer cx(11);
-    const uint32_t sb = get_local_cb_interface(2).fifo_page_size;
-    // Immutable L1 base address of cb_s (CB 2), identical on every core in the row-group.
-    const uint32_t cs_base = get_local_cb_interface(2).fifo_limit - get_local_cb_interface(2).fifo_size;
-    const uint32_t slot_bytes = NA * Kt * sb;
+
+    DataflowBuffer a_slices_local_cb(cb_a_slices_local);
+    const uint32_t slice_tile_bytes = get_local_cb_interface(cb_a_slices_all).fifo_page_size;
+
+    // Immutable L1 base address of double-buffered `cb_a_slices_all` (identical on every core in the row-group).
+    const uint32_t gathered_cb_base =
+        get_local_cb_interface(cb_a_slices_all).fifo_limit - get_local_cb_interface(cb_a_slices_all).fifo_size;
+    const uint32_t gathered_slot_bytes = num_slices_a * k_tiles_total * slice_tile_bytes;
+    const uint32_t local_segment_bytes = k_tiles_to_slice * slice_tile_bytes;
 #else
-    (void)Kt;
-    (void)NA;
-    (void)KS;
+    (void)k_tiles_total;
+    (void)num_slices_a;
+    (void)k_tiles_to_slice;
 #endif
 
-    for (uint32_t ri = 0; ri < nrows; ++ri) {
-        const uint32_t row = row0 + ri;
+    for (uint32_t row_idx = 0; row_idx < num_row_tiles; ++row_idx) {
+        const uint32_t global_row = row_start + row_idx;
+
 #if USE_KSPLIT
-        cx.wait_front(NA * KS);
-        const uint32_t src = get_read_ptr(11);
-        noc_semaphore_wait_min(free_sem, ngm * (ri + 1));
-        const uint32_t slot = cs_base + (ri & 1u) * slot_bytes;
-        for (uint32_t d = 0; d < ngm; ++d) {
-            const uint32_t dx = get_arg_val<uint32_t>(7 + 2 * d);
-            const uint32_t dy = get_arg_val<uint32_t>(8 + 2 * d);
-            for (uint32_t k = 0; k < NA; ++k) {
-                noc_async_write(
-                    src + k * KS * sb, get_noc_addr(dx, dy, slot + (k * Kt + kmem * KS) * sb), KS * sb);
+        // Wait for our locally sliced K-segment and for every peer reader in the row-group to reserve
+        // its double-buffered `cb_a_slices_all` slot, then broadcast our K-segment to all peers (including self).
+        a_slices_local_cb.wait_front(num_slices_a * k_tiles_to_slice);
+        const uint32_t local_src_addr = get_read_ptr(cb_a_slices_local);
+        noc_semaphore_wait_min(free_sem, num_col_groups * (row_idx + 1));
+
+        const uint32_t peer_slot_addr = gathered_cb_base + (row_idx & 1u) * gathered_slot_bytes;
+        for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
+            const uint32_t peer_x = get_arg_val<uint32_t>(7 + 2 * peer_idx);
+            const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * peer_idx);
+            for (uint32_t slice_idx = 0; slice_idx < num_slices_a; ++slice_idx) {
+                const uint32_t src_addr = local_src_addr + slice_idx * local_segment_bytes;
+                const uint32_t dst_offset_tiles = slice_idx * k_tiles_total + col_group_idx * k_tiles_to_slice;
+                const uint64_t dst_noc_addr =
+                    get_noc_addr(peer_x, peer_y, peer_slot_addr + dst_offset_tiles * slice_tile_bytes);
+                noc_async_write(src_addr, dst_noc_addr, local_segment_bytes);
             }
         }
         noc_async_write_barrier();
-        for (uint32_t d = 0; d < ngm; ++d) {
-            noc_semaphore_inc(
-                get_noc_addr(get_arg_val<uint32_t>(7 + 2 * d), get_arg_val<uint32_t>(8 + 2 * d), data_sem_addr), 1);
+
+        // Notify every peer in the row-group that our K-segment has landed in its L1 slot.
+        for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
+            const uint32_t peer_x = get_arg_val<uint32_t>(7 + 2 * peer_idx);
+            const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * peer_idx);
+            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, data_sem_addr), 1);
         }
-        cx.pop_front(NA * KS);
+        a_slices_local_cb.pop_front(num_slices_a * k_tiles_to_slice);
 #endif
 
-        co.wait_front(nt);
-        for (uint32_t n = 0; n < nt; ++n) {
-            noc.async_write(co, os, ob, {.offset_bytes = n * ob}, {.page_id = row * Nt + col0 + n});
+        // Write completed FP32 output tiles for this row back to DRAM.
+        output_cb.wait_front(num_col_tiles);
+        for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
+            noc.async_write(
+                output_cb,
+                output_accessor,
+                output_tile_bytes,
+                {.offset_bytes = col_offset * output_tile_bytes},
+                {.page_id = global_row * n_tiles_total + col_start + col_offset});
         }
         noc.async_writes_flushed();
-        co.pop_front(nt);
+        output_cb.pop_front(num_col_tiles);
     }
     noc.async_write_barrier();
 }

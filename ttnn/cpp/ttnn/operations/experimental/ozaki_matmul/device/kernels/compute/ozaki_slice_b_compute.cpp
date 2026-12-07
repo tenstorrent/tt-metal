@@ -16,55 +16,58 @@
 #include "../ozaki_sfpu_helpers.hpp"
 
 void kernel_main() {
-    const uint32_t ncols = get_arg_val<uint32_t>(0);
-    if (ncols == 0) {
+    const uint32_t num_col_tiles = get_arg_val<uint32_t>(0);
+    if (num_col_tiles == 0) {
         return;
     }
 
-    constexpr uint32_t Kt = get_compile_time_arg_val(0);
-    constexpr uint32_t NS = get_compile_time_arg_val(1);
-    constexpr uint32_t BITS = get_compile_time_arg_val(2);
-    constexpr uint32_t CACHE_L1 = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_in = 0;
-    constexpr uint32_t cb_out = 16;
+    constexpr uint32_t k_tiles = get_compile_time_arg_val(0);
+    constexpr uint32_t num_slices = get_compile_time_arg_val(1);
+    constexpr uint32_t bits_per_slice = get_compile_time_arg_val(2);
+    constexpr uint32_t cache_col_in_l1 = get_compile_time_arg_val(3);
 
-    compute_kernel_hw_startup(cb_in, cb_out);
-    pack_reconfig_data_format(cb_out);
+    constexpr uint32_t cb_weight_in = 0;
+    constexpr uint32_t cb_slices_out = 16;
 
-    for (uint32_t ci = 0; ci < ncols; ++ci) {
-        if constexpr (CACHE_L1 != 0) {
-            cb_wait_front(cb_in, Kt);
+    compute_kernel_hw_startup(cb_weight_in, cb_slices_out);
+    pack_reconfig_data_format(cb_slices_out);
+
+    for (uint32_t col_idx = 0; col_idx < num_col_tiles; ++col_idx) {
+        if constexpr (cache_col_in_l1 != 0) {
+            cb_wait_front(cb_weight_in, k_tiles);
         }
 
-        // Pass 1: per-column max of |B| across all Kt tiles -> exact power-of-two inv_sb (dst 1), sb (dst 2).
+        // Pass 1: per-column max of |B| across all k_tiles -> exact power-of-two inv_scale (DEST[1]), scale (DEST[2]).
         tile_regs_acquire();
-        if constexpr (CACHE_L1 != 0) {
-            reconfig_data_format_srca(cb_in);
-            copy_init(cb_in);
-            copy_tile(cb_in, 0, 0);
+        if constexpr (cache_col_in_l1 != 0) {
+            reconfig_data_format_srca(cb_weight_in);
+            copy_init(cb_weight_in);
+            copy_tile(cb_weight_in, 0, 0);
             abs_tile_init();
             abs_tile(0);
-            for (uint32_t kt = 1; kt < Kt; ++kt) {
-                copy_init(cb_in);
-                copy_tile(cb_in, kt, 1);
+
+            for (uint32_t k_tile = 1; k_tile < k_tiles; ++k_tile) {
+                copy_init(cb_weight_in);
+                copy_tile(cb_weight_in, k_tile, 1);
                 abs_tile_init();
                 abs_tile(1);
                 binary_max_tile_init();
                 binary_max_tile(0, 1, 0);
             }
         } else {
-            cb_wait_front(cb_in, 1);
-            reconfig_data_format_srca(cb_in);
-            copy_init(cb_in);
-            copy_tile(cb_in, 0, 0);
-            cb_pop_front(cb_in, 1);
+            cb_wait_front(cb_weight_in, 1);
+            reconfig_data_format_srca(cb_weight_in);
+            copy_init(cb_weight_in);
+            copy_tile(cb_weight_in, 0, 0);
+            cb_pop_front(cb_weight_in, 1);
             abs_tile_init();
             abs_tile(0);
-            for (uint32_t kt = 1; kt < Kt; ++kt) {
-                cb_wait_front(cb_in, 1);
-                copy_init(cb_in);
-                copy_tile(cb_in, 0, 1);
-                cb_pop_front(cb_in, 1);
+
+            for (uint32_t k_tile = 1; k_tile < k_tiles; ++k_tile) {
+                cb_wait_front(cb_weight_in, 1);
+                copy_init(cb_weight_in);
+                copy_tile(cb_weight_in, 0, 1);
+                cb_pop_front(cb_weight_in, 1);
                 abs_tile_init();
                 abs_tile(1);
                 binary_max_tile_init();
@@ -75,39 +78,51 @@ void kernel_main() {
         OZ_POW2_SCALE_DST0();
         tile_regs_commit();
         tile_regs_wait();
-        // Release DEST without clearing so dst[1] (inv_sb) and dst[2] (sb) remain resident for Pass 2.
+        // Release DEST without clearing so DEST[1] (inv_scale) and DEST[2] (scale) stay resident for Pass 2.
         PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
 
-        // Pass 2: slice each tile into NS BITS-bit slices with sb folded back in, pack as bfloat16.
-        for (uint32_t kt = 0; kt < Kt; ++kt) {
-            if constexpr (CACHE_L1 == 0) {
-                cb_wait_front(cb_in, 1);
+        // Pass 2: slice each tile into `num_slices` `bits_per_slice`-bit slices with scale folded back in, pack as bf16.
+        for (uint32_t k_tile = 0; k_tile < k_tiles; ++k_tile) {
+            if constexpr (cache_col_in_l1 == 0) {
+                cb_wait_front(cb_weight_in, 1);
             }
-            cb_reserve_back(cb_out, NS);
+            cb_reserve_back(cb_slices_out, num_slices);
             tile_regs_acquire();
-            reconfig_data_format_srca(cb_in);
-            copy_init(cb_in);
-            copy_tile(cb_in, (CACHE_L1 != 0) ? kt : 0, 0);
-            OZ_SLICE_B_POW2(NS, BITS);
+            reconfig_data_format_srca(cb_weight_in);
+            copy_init(cb_weight_in);
+
+            uint32_t input_tile_idx = 0;
+            if constexpr (cache_col_in_l1 != 0) {
+                input_tile_idx = k_tile;
+            }
+            copy_tile(cb_weight_in, input_tile_idx, 0);
+
+            OZ_SLICE_B_POW2(num_slices, bits_per_slice);
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(cb_out);
-            for (uint32_t j = 0; j < NS; ++j) {
-                pack_tile<true>((j + 1 < NS) ? (3 + j) : 0, cb_out, j);
+            pack_reconfig_data_format(cb_slices_out);
+
+            for (uint32_t slice_idx = 0; slice_idx < num_slices; ++slice_idx) {
+                uint32_t dest_slot = 0;
+                if (slice_idx + 1 < num_slices) {
+                    dest_slot = 3 + slice_idx;
+                }
+                pack_tile<true>(dest_slot, cb_slices_out, slice_idx);
             }
-            if (kt + 1 < Kt) {
+
+            if (k_tile + 1 < k_tiles) {
                 PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
             } else {
                 tile_regs_release();
             }
-            cb_push_back(cb_out, NS);
-            if constexpr (CACHE_L1 == 0) {
-                cb_pop_front(cb_in, 1);
+            cb_push_back(cb_slices_out, num_slices);
+            if constexpr (cache_col_in_l1 == 0) {
+                cb_pop_front(cb_weight_in, 1);
             }
         }
 
-        if constexpr (CACHE_L1 != 0) {
-            cb_pop_front(cb_in, Kt);
+        if constexpr (cache_col_in_l1 != 0) {
+            cb_pop_front(cb_weight_in, k_tiles);
         }
     }
 }

@@ -9,120 +9,164 @@
 #include "api/tensor/noc_traits.h"
 
 void kernel_main() {
-    const uint32_t a_addr = get_arg_val<uint32_t>(0);
-    const uint32_t b_addr = get_arg_val<uint32_t>(1);
-    const uint32_t bi_addr = get_arg_val<uint32_t>(2);
-    const uint32_t re_addr = get_arg_val<uint32_t>(3);
-    const uint32_t row0 = get_arg_val<uint32_t>(4);
-    const uint32_t nrows = get_arg_val<uint32_t>(5);
-    const uint32_t col0 = get_arg_val<uint32_t>(6);
-    const uint32_t nt = get_arg_val<uint32_t>(7);
+    // Per-core workload and buffer addresses.
+    const uint32_t input_addr = get_arg_val<uint32_t>(0);
+    const uint32_t weight_addr = get_arg_val<uint32_t>(1);
+    const uint32_t bias_addr = get_arg_val<uint32_t>(2);
+    const uint32_t residual_addr = get_arg_val<uint32_t>(3);
+    const uint32_t row_start = get_arg_val<uint32_t>(4);
+    const uint32_t num_row_tiles = get_arg_val<uint32_t>(5);
+    const uint32_t col_start = get_arg_val<uint32_t>(6);
+    const uint32_t num_col_tiles = get_arg_val<uint32_t>(7);
 #if USE_KSPLIT
-    const uint32_t kmem = get_arg_val<uint32_t>(8);
-    const uint32_t ngm = get_arg_val<uint32_t>(9);
+    const uint32_t col_group_idx = get_arg_val<uint32_t>(8);
+    const uint32_t num_col_groups = get_arg_val<uint32_t>(9);
 #endif
 
-    constexpr uint32_t Kt = get_compile_time_arg_val(0);
-    constexpr uint32_t Nt = get_compile_time_arg_val(1);
-    constexpr uint32_t NA = get_compile_time_arg_val(2);
-    constexpr uint32_t NB = get_compile_time_arg_val(3);
-    constexpr uint32_t KS = get_compile_time_arg_val(4);
+    // Shape and slicing parameters.
+    constexpr uint32_t k_tiles_total = get_compile_time_arg_val(0);
+    constexpr uint32_t n_tiles_total = get_compile_time_arg_val(1);
+    constexpr uint32_t num_slices_a = get_compile_time_arg_val(2);
+    constexpr uint32_t num_slices_b = get_compile_time_arg_val(3);
+    constexpr uint32_t k_tiles_to_slice = get_compile_time_arg_val(4);
 
-    constexpr auto aa = TensorAccessorArgs<5>();
-    constexpr auto ba = TensorAccessorArgs<aa.next_compile_time_args_offset()>();
-    const auto as = TensorAccessor(aa, a_addr);
-    const auto bs = TensorAccessor(ba, b_addr);
+    constexpr auto input_accessor_args = TensorAccessorArgs<5>();
+    constexpr auto weight_accessor_args = TensorAccessorArgs<input_accessor_args.next_compile_time_args_offset()>();
+    const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
+    const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
 
 #if HAS_BIAS
-    constexpr auto bia = TensorAccessorArgs<ba.next_compile_time_args_offset()>();
-    const auto bis = TensorAccessor(bia, bi_addr);
-    constexpr uint32_t next_off = bia.next_compile_time_args_offset();
+    constexpr auto bias_accessor_args = TensorAccessorArgs<weight_accessor_args.next_compile_time_args_offset()>();
+    const auto bias_accessor = TensorAccessor(bias_accessor_args, bias_addr);
+    constexpr uint32_t next_arg_offset = bias_accessor_args.next_compile_time_args_offset();
 #else
-    (void)bi_addr;
-    constexpr uint32_t next_off = ba.next_compile_time_args_offset();
+    (void)bias_addr;
+    constexpr uint32_t next_arg_offset = weight_accessor_args.next_compile_time_args_offset();
 #endif
 
 #if HAS_RESID
-    constexpr auto rea = TensorAccessorArgs<next_off>();
-    const auto res = TensorAccessor(rea, re_addr);
+    constexpr auto residual_accessor_args = TensorAccessorArgs<next_arg_offset>();
+    const auto residual_accessor = TensorAccessor(residual_accessor_args, residual_addr);
 #else
-    (void)re_addr;
+    (void)residual_addr;
 #endif
 
-    const uint32_t ab = get_local_cb_interface(0).fifo_page_size;
-    const uint32_t wb = get_local_cb_interface(1).fifo_page_size;
-    Noc noc;
-    DataflowBuffer ca(0);
-    DataflowBuffer cw(1);
+    // Circular buffer IDs matching OzakiMatmulL1ResidentProgramFactory.
+    constexpr uint32_t cb_input_a = 0;
+    constexpr uint32_t cb_weight_slices = 1;
 #if USE_KSPLIT
-    DataflowBuffer cs(2);
+    constexpr uint32_t cb_a_slices_all = 2;
+#endif
+#if HAS_BIAS
+    constexpr uint32_t cb_bias_raw = 3;
+#endif
+#if HAS_RESID
+    constexpr uint32_t cb_residual = 10;
+#endif
+
+    const uint32_t fp32_tile_bytes = get_local_cb_interface(cb_input_a).fifo_page_size;
+    const uint32_t bf16_tile_bytes = get_local_cb_interface(cb_weight_slices).fifo_page_size;
+
+    Noc noc;
+    DataflowBuffer input_a_cb(cb_input_a);
+    DataflowBuffer weight_slices_cb(cb_weight_slices);
+#if USE_KSPLIT
+    DataflowBuffer a_slices_all_cb(cb_a_slices_all);
+    // Semaphore 0 (`free_sem`): incremented on peer cores when our `cb_a_slices_all` slot is ready to receive.
+    // Semaphore 1 (`data_sem`): incremented locally by each peer writer after it writes its K-slice segment.
     const uint32_t free_sem_addr = get_semaphore(0);
     volatile tt_l1_ptr uint32_t* data_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
 #endif
 #if HAS_BIAS
-    DataflowBuffer cb_bi(3);
+    DataflowBuffer bias_raw_cb(cb_bias_raw);
 #endif
 #if HAS_RESID
-    DataflowBuffer cb_re(10);
+    DataflowBuffer residual_cb(cb_residual);
 #endif
 
-    // Prologue: load distinct B slices for columns [col0, col0 + nt) into L1 once.
-    const uint32_t w_tiles = NB * Kt * nt;
-    cw.reserve_back(w_tiles);
-    for (uint32_t j = 0; j < NB; ++j) {
-        for (uint32_t kt = 0; kt < Kt; ++kt) {
-            const uint32_t src_row = (j * Kt + kt) * Nt + col0;
-            const uint32_t dst_base = (j * Kt + kt) * nt;
-            for (uint32_t n = 0; n < nt; ++n) {
-                noc.async_read(bs, cw, wb, {.page_id = src_row + n}, {.offset_bytes = (dst_base + n) * wb});
+    // Prologue: load all B weight slices for columns [col_start, col_start + num_col_tiles) into L1 once.
+    const uint32_t weight_tile_count = num_slices_b * k_tiles_total * num_col_tiles;
+    weight_slices_cb.reserve_back(weight_tile_count);
+    for (uint32_t slice_idx = 0; slice_idx < num_slices_b; ++slice_idx) {
+        for (uint32_t k_tile = 0; k_tile < k_tiles_total; ++k_tile) {
+            const uint32_t src_row_base = (slice_idx * k_tiles_total + k_tile) * n_tiles_total + col_start;
+            const uint32_t dst_tile_base = (slice_idx * k_tiles_total + k_tile) * num_col_tiles;
+            for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
+                noc.async_read(
+                    weight_accessor,
+                    weight_slices_cb,
+                    bf16_tile_bytes,
+                    {.page_id = src_row_base + col_offset},
+                    {.offset_bytes = (dst_tile_base + col_offset) * bf16_tile_bytes});
             }
         }
     }
     noc.async_read_barrier();
-    cw.push_back(w_tiles);
+    weight_slices_cb.push_back(weight_tile_count);
 
 #if HAS_BIAS
-    cb_bi.reserve_back(nt);
-    for (uint32_t n = 0; n < nt; ++n) {
-        noc.async_read(bis, cb_bi, ab, {.page_id = col0 + n}, {.offset_bytes = n * ab});
+    // Bias is shared across all M rows on this core, so load it into L1 once.
+    bias_raw_cb.reserve_back(num_col_tiles);
+    for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
+        noc.async_read(
+            bias_accessor,
+            bias_raw_cb,
+            fp32_tile_bytes,
+            {.page_id = col_start + col_offset},
+            {.offset_bytes = col_offset * fp32_tile_bytes});
     }
     noc.async_read_barrier();
-    cb_bi.push_back(nt);
+    bias_raw_cb.push_back(num_col_tiles);
 #endif
 
+    // Starting K-tile for this core's slice of A (0 unless KSPLIT divides K across the row-group).
 #if USE_KSPLIT
-    const uint32_t kt0 = kmem * KS;
+    const uint32_t k_slice_start = col_group_idx * k_tiles_to_slice;
 #else
-    constexpr uint32_t kt0 = 0;
+    constexpr uint32_t k_slice_start = 0;
 #endif
 
-    for (uint32_t ri = 0; ri < nrows; ++ri) {
-        const uint32_t row = row0 + ri;
-        ca.reserve_back(KS);
-        for (uint32_t kt = 0; kt < KS; ++kt) {
-            noc.async_read(as, ca, ab, {.page_id = row * Kt + kt0 + kt}, {.offset_bytes = kt * ab});
+    for (uint32_t row_idx = 0; row_idx < num_row_tiles; ++row_idx) {
+        const uint32_t global_row = row_start + row_idx;
+
+        // Read this core's K-segment of FP32 input A for Phase 1 slicing.
+        input_a_cb.reserve_back(k_tiles_to_slice);
+        for (uint32_t k_offset = 0; k_offset < k_tiles_to_slice; ++k_offset) {
+            noc.async_read(
+                input_accessor,
+                input_a_cb,
+                fp32_tile_bytes,
+                {.page_id = global_row * k_tiles_total + k_slice_start + k_offset},
+                {.offset_bytes = k_offset * fp32_tile_bytes});
         }
         noc.async_read_barrier();
-        ca.push_back(KS);
+        input_a_cb.push_back(k_tiles_to_slice);
 
 #if USE_KSPLIT
-        // Reserve a gathered-slice slot, notify all row-group members, and wait for their slices to arrive.
-        cs.reserve_back(NA * Kt);
-        for (uint32_t d = 0; d < ngm; ++d) {
-            noc_semaphore_inc(
-                get_noc_addr(get_arg_val<uint32_t>(10 + 2 * d), get_arg_val<uint32_t>(11 + 2 * d), free_sem_addr), 1);
+        // Reserve a slot in `cb_a_slices_all`, signal all peers in our row-group that we can receive
+        // their sliced K-segments, then wait until all `num_col_groups` peers finish writing.
+        a_slices_all_cb.reserve_back(num_slices_a * k_tiles_total);
+        for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
+            const uint32_t peer_x = get_arg_val<uint32_t>(10 + 2 * peer_idx);
+            const uint32_t peer_y = get_arg_val<uint32_t>(11 + 2 * peer_idx);
+            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, free_sem_addr), 1);
         }
-        noc_semaphore_wait_min(data_sem, ngm * (ri + 1));
-        cs.push_back(NA * Kt);
+        noc_semaphore_wait_min(data_sem, num_col_groups * (row_idx + 1));
+        a_slices_all_cb.push_back(num_slices_a * k_tiles_total);
 #endif
 
 #if HAS_RESID
-        cb_re.reserve_back(nt);
-        for (uint32_t n = 0; n < nt; ++n) {
-            noc.async_read(res, cb_re, ab, {.page_id = row * Nt + col0 + n}, {.offset_bytes = n * ab});
+        residual_cb.reserve_back(num_col_tiles);
+        for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
+            noc.async_read(
+                residual_accessor,
+                residual_cb,
+                fp32_tile_bytes,
+                {.page_id = global_row * n_tiles_total + col_start + col_offset},
+                {.offset_bytes = col_offset * fp32_tile_bytes});
         }
         noc.async_read_barrier();
-        cb_re.push_back(nt);
+        residual_cb.push_back(num_col_tiles);
 #endif
     }
 }

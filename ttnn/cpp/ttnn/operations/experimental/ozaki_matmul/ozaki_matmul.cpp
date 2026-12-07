@@ -36,14 +36,17 @@ ttnn::Tensor ozaki_matmul(
     const bool presliced = b_is_presliced.value_or(weight_tensor.dtype() == DataType::BFLOAT16);
     const auto act = operations::experimental::ozaki_matmul::parse_ozaki_activation(activation);
 
-    Tensor b_sliced = presliced
-                          ? weight_tensor
-                          : ozaki_slice_weight(
-                                weight_tensor,
-                                num_slices_b,
-                                operations::experimental::ozaki_matmul::kDefaultBitsB,
-                                weight_tensor.memory_config(),
-                                sub_core_grids);
+    Tensor b_sliced;
+    if (presliced) {
+        b_sliced = weight_tensor;
+    } else {
+        b_sliced = ozaki_slice_weight(
+            weight_tensor,
+            num_slices_b,
+            operations::experimental::ozaki_matmul::kDefaultBitsB,
+            weight_tensor.memory_config(),
+            sub_core_grids);
+    }
 
     auto [operation_attributes, tensor_args] =
         operations::experimental::ozaki_matmul::OzakiMatmulDeviceOperation::invoke(

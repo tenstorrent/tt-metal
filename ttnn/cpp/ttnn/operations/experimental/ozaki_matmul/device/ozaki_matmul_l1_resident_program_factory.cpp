@@ -27,135 +27,166 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
     Tensor& output_tensor) {
     Program program = CreateProgram();
 
-    const auto& a = tensor_args.input_tensor;
-    const auto& b = tensor_args.weight_sliced_tensor;
+    const auto& input = tensor_args.input_tensor;
+    const auto& weight = tensor_args.weight_sliced_tensor;
     const bool has_bias = tensor_args.bias_tensor.has_value();
-    const bool has_resid = tensor_args.residual_tensor.has_value();
+    const bool has_residual = tensor_args.residual_tensor.has_value();
     const bool has_gelu = (operation_attributes.activation == OzakiActivation::GELU);
-    const bool bias_is_1row =
-        has_bias &&
-        (tensor_args.bias_tensor->logical_shape().rank() == 1 || tensor_args.bias_tensor->logical_shape()[-2] == 1);
 
-    const auto batch_info = compute_broadcast_batch_info(a.logical_shape(), b.logical_shape());
-    const uint32_t Mt = tt::div_up(a.logical_shape()[-2], TILE_HEIGHT);
-    const uint32_t Kt = tt::div_up(a.logical_shape()[-1], TILE_WIDTH);
-    const uint32_t Nt = tt::div_up(b.logical_shape()[-1], TILE_WIDTH);
-    const uint32_t Mt_total = batch_info.total_batches * Mt;
+    bool bias_is_single_row = false;
+    if (has_bias) {
+        const auto& bias_shape = tensor_args.bias_tensor->logical_shape();
+        bias_is_single_row = (bias_shape.rank() == 1 || bias_shape[-2] == 1);
+    }
 
-    const uint32_t NA = operation_attributes.num_slices_a;
-    const uint32_t NB = operation_attributes.num_slices_b;
-    const auto pairs = make_ozaki_pairs(NA, NB, operation_attributes.max_bit_sum, kDefaultBitsA, kDefaultBitsB);
-    const uint32_t P = static_cast<uint32_t>(pairs.size());
+    const auto batch_info = compute_broadcast_batch_info(input.logical_shape(), weight.logical_shape());
+    const uint32_t m_tiles = tt::div_up(input.logical_shape()[-2], TILE_HEIGHT);
+    const uint32_t k_tiles = tt::div_up(input.logical_shape()[-1], TILE_WIDTH);
+    const uint32_t n_tiles = tt::div_up(weight.logical_shape()[-1], TILE_WIDTH);
+    const uint32_t total_m_tiles = batch_info.total_batches * m_tiles;
+
+    const uint32_t num_slices_a = operation_attributes.num_slices_a;
+    const uint32_t num_slices_b = operation_attributes.num_slices_b;
+    const auto pairs = make_ozaki_pairs(
+        num_slices_a, num_slices_b, operation_attributes.max_bit_sum, kDefaultBitsA, kDefaultBitsB);
+    const uint32_t num_pairs = static_cast<uint32_t>(pairs.size());
 
     const auto all_cores = corerange_to_cores(operation_attributes.worker_core_grid, std::nullopt, true);
     const auto plan = plan_l1_resident_grid(
-        Mt_total,
-        Kt,
-        Nt,
-        NA,
-        NB,
-        P,
+        total_m_tiles,
+        k_tiles,
+        n_tiles,
+        num_slices_a,
+        num_slices_b,
+        num_pairs,
         has_bias,
-        bias_is_1row,
+        bias_is_single_row,
         has_gelu,
-        has_resid,
+        has_residual,
         static_cast<uint32_t>(all_cores.size()));
 
     TT_FATAL(plan.feasible, "OzakiMatmulL1ResidentProgramFactory selected for infeasible L1 plan");
 
-    const uint32_t num_active = plan.row_groups * plan.ng;
-    std::vector<CoreCoord> active_cores(all_cores.begin(), all_cores.begin() + num_active);
+    const uint32_t num_active_cores = plan.row_groups * plan.col_groups;
+    std::vector<CoreCoord> active_cores(all_cores.begin(), all_cores.begin() + num_active_cores);
     std::vector<CoreRange> active_ranges;
     active_ranges.reserve(active_cores.size());
-    for (const auto& c : active_cores) {
-        active_ranges.emplace_back(c, c);
+    for (const auto& core : active_cores) {
+        active_ranges.emplace_back(core, core);
     }
     CoreRangeSet active_core_set(active_ranges);
 
-    // Circular buffers (same sizes on all active cores so cb_s has identical L1 address across row-group peers).
-    const uint32_t fp32_tile = tile_size(tt::DataFormat::Float32);
-    const uint32_t bf16_tile = tile_size(tt::DataFormat::Float16_b);
-    const uint32_t bfp8_tile = tile_size(tt::DataFormat::Bfp8_b);
+    // Circular buffers (same sizes on all active cores so cb_a_slices_all has identical L1 address across peers).
+    const uint32_t fp32_tile_bytes = tile_size(tt::DataFormat::Float32);
+    const uint32_t bf16_tile_bytes = tile_size(tt::DataFormat::Float16_b);
+    const uint32_t bfp8_tile_bytes = tile_size(tt::DataFormat::Bfp8_b);
 
-    auto make_cb = [&](uint32_t idx, uint32_t num_pages, uint32_t page_bytes, tt::DataFormat df) {
-        CircularBufferConfig cfg(num_pages * page_bytes, {{idx, df}});
-        cfg.set_page_size(idx, page_bytes);
-        CreateCircularBuffer(program, active_core_set, cfg);
+    auto make_cb = [&](uint32_t cb_index, uint32_t num_pages, uint32_t page_bytes, tt::DataFormat data_format) {
+        CircularBufferConfig config(num_pages * page_bytes, {{cb_index, data_format}});
+        config.set_page_size(cb_index, page_bytes);
+        CreateCircularBuffer(program, active_core_set, config);
     };
 
-    make_cb(0, 2 * plan.ks, fp32_tile, tt::DataFormat::Float32);                          // cb_a
-    make_cb(1, NB * Kt * plan.nt_max, bf16_tile, tt::DataFormat::Float16_b);              // cb_w
-    make_cb(2, (plan.use_ksplit ? 2u : 1u) * NA * Kt, bfp8_tile, tt::DataFormat::Bfp8_b); // cb_s
-    make_cb(12, 4, bfp8_tile, tt::DataFormat::Bfp8_b);                                    // cb_q
-    make_cb(16, 2 * plan.nt_max, fp32_tile, tt::DataFormat::Float32);                     // cb_o
+    uint32_t a_slices_buffers = 1u;
     if (plan.use_ksplit) {
-        make_cb(11, 2 * NA * plan.ks, bfp8_tile, tt::DataFormat::Bfp8_b);                 // cb_x
+        a_slices_buffers = 2u;
+    }
+
+    make_cb(0, 2 * plan.k_tiles_per_core, fp32_tile_bytes, tt::DataFormat::Float32);
+    make_cb(1, num_slices_b * k_tiles * plan.max_cols_per_core, bf16_tile_bytes, tt::DataFormat::Float16_b);
+    make_cb(2, a_slices_buffers * num_slices_a * k_tiles, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
+    make_cb(12, 4, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
+    make_cb(16, 2 * plan.max_cols_per_core, fp32_tile_bytes, tt::DataFormat::Float32);
+
+    if (plan.use_ksplit) {
+        make_cb(11, 2 * num_slices_a * plan.k_tiles_per_core, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
         CreateSemaphore(program, active_core_set, 0);  // sem 0: free_sem
         CreateSemaphore(program, active_core_set, 0);  // sem 1: data_sem
     }
+
     if (has_bias) {
-        make_cb(3, plan.nt_max, fp32_tile, tt::DataFormat::Float32);                      // cb_b_raw
-        if (bias_is_1row) {
-            make_cb(4, plan.nt_max, fp32_tile, tt::DataFormat::Float32);                  // cb_b_bcast
+        make_cb(3, plan.max_cols_per_core, fp32_tile_bytes, tt::DataFormat::Float32);
+        if (bias_is_single_row) {
+            make_cb(4, plan.max_cols_per_core, fp32_tile_bytes, tt::DataFormat::Float32);
         }
     }
-    if (has_resid) {
-        make_cb(10, 2 * plan.nt_max, fp32_tile, tt::DataFormat::Float32);                 // cb_re
+
+    if (has_residual) {
+        make_cb(10, 2 * plan.max_cols_per_core, fp32_tile_bytes, tt::DataFormat::Float32);
     }
 
+    auto flag_str = [](bool enabled) -> std::string {
+        if (enabled) {
+            return "1";
+        }
+        return "0";
+    };
+
     std::map<std::string, std::string> defines = {
-        {"HAS_BIAS", has_bias ? "1" : "0"},
-        {"BIAS_IS_1ROW", bias_is_1row ? "1" : "0"},
-        {"HAS_GELU", has_gelu ? "1" : "0"},
-        {"HAS_RESID", has_resid ? "1" : "0"},
-        {"USE_KSPLIT", plan.use_ksplit ? "1" : "0"},
-        {"USE_LINOVL", plan.use_linovl ? "1" : "0"},
-        {"LINOVL_NCH", std::to_string(plan.linovl_nch)},
+        {"HAS_BIAS", flag_str(has_bias)},
+        {"BIAS_IS_1ROW", flag_str(bias_is_single_row)},
+        {"HAS_GELU", flag_str(has_gelu)},
+        {"HAS_RESID", flag_str(has_residual)},
+        {"USE_KSPLIT", flag_str(plan.use_ksplit)},
+        {"USE_LINOVL", flag_str(plan.use_pack_gelu_overlap)},
+        {"LINOVL_NCH", std::to_string(plan.overlap_chunk_cols)},
     };
 
     // Reader kernel
-    std::vector<uint32_t> reader_ct = {Kt, Nt, NA, NB, plan.ks};
-    TensorAccessorArgs(*a.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*b.buffer()).append_to(reader_ct);
+    std::vector<uint32_t> reader_compile_args = {k_tiles, n_tiles, num_slices_a, num_slices_b, plan.k_tiles_per_core};
+    TensorAccessorArgs(*input.buffer()).append_to(reader_compile_args);
+    TensorAccessorArgs(*weight.buffer()).append_to(reader_compile_args);
     if (has_bias) {
-        TensorAccessorArgs(*tensor_args.bias_tensor->buffer()).append_to(reader_ct);
+        TensorAccessorArgs(*tensor_args.bias_tensor->buffer()).append_to(reader_compile_args);
     }
-    if (has_resid) {
-        TensorAccessorArgs(*tensor_args.residual_tensor->buffer()).append_to(reader_ct);
+    if (has_residual) {
+        TensorAccessorArgs(*tensor_args.residual_tensor->buffer()).append_to(reader_compile_args);
     }
+
     auto reader_kernel_id = CreateKernel(
         program,
         "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_l1_reader.cpp",
         active_core_set,
-        ReaderDataMovementConfig(reader_ct, defines));
+        ReaderDataMovementConfig(reader_compile_args, defines));
 
     // Writer kernel
-    std::vector<uint32_t> writer_ct = {Kt, Nt, NA, plan.ks};
-    TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_ct);
+    std::vector<uint32_t> writer_compile_args = {k_tiles, n_tiles, num_slices_a, plan.k_tiles_per_core};
+    TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_compile_args);
+
     auto writer_kernel_id = CreateKernel(
         program,
         "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_l1_writer.cpp",
         active_core_set,
-        WriterDataMovementConfig(writer_ct, defines));
+        WriterDataMovementConfig(writer_compile_args, defines));
 
     // Compute kernel
-    std::vector<uint32_t> compute_ct;
-    compute_ct.reserve(4 + 64);
-    compute_ct.push_back(Kt);
-    compute_ct.push_back(P);
-    compute_ct.push_back(NA);
-    compute_ct.push_back(plan.ks);
-    for (uint32_t p = 0; p < 32; ++p) {
-        compute_ct.push_back(p < P ? pairs[p].a_idx : 0u);
+    std::vector<uint32_t> compute_compile_args;
+    compute_compile_args.reserve(4 + 2 * kMaxPairs);
+    compute_compile_args.push_back(k_tiles);
+    compute_compile_args.push_back(num_pairs);
+    compute_compile_args.push_back(num_slices_a);
+    compute_compile_args.push_back(plan.k_tiles_per_core);
+
+    for (uint32_t pair_idx = 0; pair_idx < kMaxPairs; ++pair_idx) {
+        if (pair_idx < num_pairs) {
+            compute_compile_args.push_back(pairs[pair_idx].a_idx);
+        } else {
+            compute_compile_args.push_back(0u);
+        }
     }
-    for (uint32_t p = 0; p < 32; ++p) {
-        compute_ct.push_back(p < P ? pairs[p].b_idx : 0u);
+    for (uint32_t pair_idx = 0; pair_idx < kMaxPairs; ++pair_idx) {
+        if (pair_idx < num_pairs) {
+            compute_compile_args.push_back(pairs[pair_idx].b_idx);
+        } else {
+            compute_compile_args.push_back(0u);
+        }
     }
+
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    unpack_to_dest_mode[0] = UnpackToDestMode::UnpackToDestFp32;   // cb_a
-    unpack_to_dest_mode[3] = UnpackToDestMode::UnpackToDestFp32;   // cb_b_raw
-    unpack_to_dest_mode[4] = UnpackToDestMode::UnpackToDestFp32;   // cb_b_bcast
-    unpack_to_dest_mode[10] = UnpackToDestMode::UnpackToDestFp32;  // cb_re
+    unpack_to_dest_mode[0] = UnpackToDestMode::UnpackToDestFp32;
+    unpack_to_dest_mode[3] = UnpackToDestMode::UnpackToDestFp32;
+    unpack_to_dest_mode[4] = UnpackToDestMode::UnpackToDestFp32;
+    unpack_to_dest_mode[10] = UnpackToDestMode::UnpackToDestFp32;
 
     auto compute_kernel_id = CreateKernel(
         program,
@@ -167,56 +198,88 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
             .dst_full_sync_en = true,
             .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
             .math_approx_mode = false,
-            .compile_args = compute_ct,
+            .compile_args = compute_compile_args,
             .defines = defines,
         });
 
-    // Runtime arguments per core: group cores into `row_groups` groups of `ng` cores.
-    const uint32_t a_addr = a.buffer()->address();
-    const uint32_t b_addr = b.buffer()->address();
-    const uint32_t bi_addr = has_bias ? tensor_args.bias_tensor->buffer()->address() : 0u;
-    const uint32_t re_addr = has_resid ? tensor_args.residual_tensor->buffer()->address() : 0u;
-    const uint32_t o_addr = output_tensor.buffer()->address();
+    // Runtime arguments per core: group cores into `row_groups` groups of `col_groups` cores.
+    const uint32_t input_addr = input.buffer()->address();
+    const uint32_t weight_addr = weight.buffer()->address();
+    const uint32_t output_addr = output_tensor.buffer()->address();
 
-    auto* device = a.device();
+    uint32_t bias_addr = 0u;
+    if (has_bias) {
+        bias_addr = tensor_args.bias_tensor->buffer()->address();
+    }
+
+    uint32_t residual_addr = 0u;
+    if (has_residual) {
+        residual_addr = tensor_args.residual_tensor->buffer()->address();
+    }
+
+    auto* device = input.device();
 
     uint32_t row_cursor = 0;
-    const uint32_t base_rows = Mt_total / plan.row_groups;
-    const uint32_t extra_rows = Mt_total % plan.row_groups;
-    const uint32_t base_cols = Nt / plan.ng;
-    const uint32_t extra_cols = Nt % plan.ng;
+    const uint32_t base_rows = total_m_tiles / plan.row_groups;
+    const uint32_t extra_rows = total_m_tiles % plan.row_groups;
+    const uint32_t base_cols = n_tiles / plan.col_groups;
+    const uint32_t extra_cols = n_tiles % plan.col_groups;
 
-    for (uint32_t rg = 0; rg < plan.row_groups; ++rg) {
-        const uint32_t nrows = base_rows + (rg < extra_rows ? 1u : 0u);
-        const uint32_t row0 = row_cursor;
-        row_cursor += nrows;
+    for (uint32_t row_group = 0; row_group < plan.row_groups; ++row_group) {
+        uint32_t row_tiles = base_rows;
+        if (row_group < extra_rows) {
+            row_tiles += 1u;
+        }
+        const uint32_t row_start = row_cursor;
+        row_cursor += row_tiles;
 
-        // Precompute NoC physical coordinates of all `ng` cores in this row-group for KSPLIT.
+        // Precompute NoC physical coordinates of all `col_groups` cores in this row-group for KSPLIT.
         std::vector<uint32_t> group_phys_xy;
-        group_phys_xy.reserve(2 * plan.ng);
-        for (uint32_t m = 0; m < plan.ng; ++m) {
-            const auto phys = device->worker_core_from_logical_core(active_cores[rg * plan.ng + m]);
+        group_phys_xy.reserve(2 * plan.col_groups);
+        for (uint32_t col_group = 0; col_group < plan.col_groups; ++col_group) {
+            const auto phys =
+                device->worker_core_from_logical_core(active_cores[row_group * plan.col_groups + col_group]);
             group_phys_xy.push_back(phys.x);
             group_phys_xy.push_back(phys.y);
         }
 
         uint32_t col_cursor = 0;
-        for (uint32_t m = 0; m < plan.ng; ++m) {
-            const uint32_t nt = base_cols + (m < extra_cols ? 1u : 0u);
-            const uint32_t col0 = col_cursor;
-            col_cursor += nt;
+        for (uint32_t col_group = 0; col_group < plan.col_groups; ++col_group) {
+            uint32_t col_tiles = base_cols;
+            if (col_group < extra_cols) {
+                col_tiles += 1u;
+            }
+            const uint32_t col_start = col_cursor;
+            col_cursor += col_tiles;
 
-            const auto& core = active_cores[rg * plan.ng + m];
+            const auto& core = active_cores[row_group * plan.col_groups + col_group];
 
-            std::vector<uint32_t> r_args = {a_addr, b_addr, bi_addr, re_addr, row0, nrows, col0, nt, m, plan.ng};
-            r_args.insert(r_args.end(), group_phys_xy.begin(), group_phys_xy.end());
-            SetRuntimeArgs(program, reader_kernel_id, core, r_args);
+            std::vector<uint32_t> reader_args;
+            reader_args.reserve(10 + group_phys_xy.size());
+            reader_args.insert(
+                reader_args.end(),
+                {input_addr,
+                 weight_addr,
+                 bias_addr,
+                 residual_addr,
+                 row_start,
+                 row_tiles,
+                 col_start,
+                 col_tiles,
+                 col_group,
+                 plan.col_groups});
+            reader_args.insert(reader_args.end(), group_phys_xy.begin(), group_phys_xy.end());
+            SetRuntimeArgs(program, reader_kernel_id, core, reader_args);
 
-            std::vector<uint32_t> w_args = {o_addr, row0, nrows, col0, nt, m, plan.ng};
-            w_args.insert(w_args.end(), group_phys_xy.begin(), group_phys_xy.end());
-            SetRuntimeArgs(program, writer_kernel_id, core, w_args);
+            std::vector<uint32_t> writer_args;
+            writer_args.reserve(7 + group_phys_xy.size());
+            writer_args.insert(
+                writer_args.end(),
+                {output_addr, row_start, row_tiles, col_start, col_tiles, col_group, plan.col_groups});
+            writer_args.insert(writer_args.end(), group_phys_xy.begin(), group_phys_xy.end());
+            SetRuntimeArgs(program, writer_kernel_id, core, writer_args);
 
-            SetRuntimeArgs(program, compute_kernel_id, core, {nrows, nt});
+            SetRuntimeArgs(program, compute_kernel_id, core, {row_tiles, col_tiles});
         }
     }
 
@@ -237,22 +300,30 @@ void OzakiMatmulL1ResidentProgramFactory::override_runtime_arguments(
     auto& program = cached_program.program;
     const auto& shared = cached_program.shared_variables;
 
-    const uint32_t a_addr = tensor_args.input_tensor.buffer()->address();
-    const uint32_t b_addr = tensor_args.weight_sliced_tensor.buffer()->address();
-    const uint32_t bi_addr = tensor_args.bias_tensor.has_value() ? tensor_args.bias_tensor->buffer()->address() : 0u;
-    const uint32_t re_addr =
-        tensor_args.residual_tensor.has_value() ? tensor_args.residual_tensor->buffer()->address() : 0u;
-    const uint32_t o_addr = output_tensor.buffer()->address();
+    const uint32_t input_addr = tensor_args.input_tensor.buffer()->address();
+    const uint32_t weight_addr = tensor_args.weight_sliced_tensor.buffer()->address();
+    const uint32_t output_addr = output_tensor.buffer()->address();
+
+    uint32_t bias_addr = 0u;
+    if (tensor_args.bias_tensor.has_value()) {
+        bias_addr = tensor_args.bias_tensor->buffer()->address();
+    }
+
+    uint32_t residual_addr = 0u;
+    if (tensor_args.residual_tensor.has_value()) {
+        residual_addr = tensor_args.residual_tensor->buffer()->address();
+    }
 
     auto& reader_args_by_core = GetRuntimeArgs(program, shared.reader_kernel_id);
     auto& writer_args_by_core = GetRuntimeArgs(program, shared.writer_kernel_id);
+
     for (const auto& core : shared.active_cores) {
-        auto& r = reader_args_by_core[core.x][core.y];
-        r[0] = a_addr;
-        r[1] = b_addr;
-        r[2] = bi_addr;
-        r[3] = re_addr;
-        writer_args_by_core[core.x][core.y][0] = o_addr;
+        auto& core_reader_args = reader_args_by_core[core.x][core.y];
+        core_reader_args[0] = input_addr;
+        core_reader_args[1] = weight_addr;
+        core_reader_args[2] = bias_addr;
+        core_reader_args[3] = residual_addr;
+        writer_args_by_core[core.x][core.y][0] = output_addr;
     }
 }
 
