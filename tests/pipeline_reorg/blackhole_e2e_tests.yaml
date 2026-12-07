@@ -132,8 +132,9 @@
   name: ttnn ops fast unit tests (ccl, DRAM prefetcher)
   cmd: |
     pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/all_post_commit
+    bash tests/pipeline_reorg/run_deepseek_v3_b1_ccl_tests.sh
     # Disabled due to issue https://github.com/tenstorrent/tt-metal/issues/41040
-    # pytest tests/ttnn/unit_tests/operations/transformers/test_prefetcher_BH.py
+    # pytest tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py
   skus:
     bh_loudbox:
       timeout: 15
@@ -141,7 +142,7 @@
     #   timeout: 15
     bh_quietbox_2:
       timeout: 15
-  owner_id: U05ACKAJTHS # Naif Tarafdar
+  owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: e2e
 
@@ -258,7 +259,6 @@
   # AttnRes perf runs on LoudBox and Galaxy only. QuietBox 2 cannot host it at Galaxy's TP of 4: its 2x2 wiring
   # has no 2D torus-X 1x4 ring, attn_res_gather_softmax rejects 1D fabric, and TP2 overflows the read's L1.
   cmd: |
-    export TT_METAL_SHM_TRACKING_DISABLED=1
     export LOGURU_LEVEL=ERROR
     pytest models/demos/deepseek_v3_d_p/tests/kimi_k3/test_mla_perf.py -m perf -vvv --tb=short || exit $?
     pytest models/demos/deepseek_v3_d_p/tests/attn_res/perf/test_attn_res_perf.py::test_attn_res_layer_perf -k "SP2xTP4" -vvv --tb=short || exit $?
@@ -291,7 +291,6 @@
   name: Disaggregated prefill Kimi-K3 MLA perf tests (QuietBox)
   model-name: disaggregated_prefill
   cmd: |
-    export TT_METAL_SHM_TRACKING_DISABLED=1
     export LOGURU_LEVEL=ERROR
     exit_code=0
     pytest models/demos/deepseek_v3_d_p/tests/kimi_k3/test_mla_perf.py -m perf -vvv --tb=short || exit_code=$?
@@ -307,7 +306,6 @@
   name: Disaggregated prefill Kimi-K3 KDA perf tests (QuietBox)
   model-name: disaggregated_prefill
   cmd: |
-    export TT_METAL_SHM_TRACKING_DISABLED=1
     export LOGURU_LEVEL=ERROR
     pytest models/demos/deepseek_v3_d_p/tests/kda/perf/test_layer_perf.py::test_synthetic_kimi_k3_perf -k "SP4xTP1" -vvv --tb=short || exit $?
     pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_qkv_convolution_exchange.py::test_qkv_convolution_exchange_kimi_k3_perf -k quietbox -vvv --tb=short || exit $?

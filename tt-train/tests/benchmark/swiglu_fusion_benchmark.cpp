@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -123,7 +123,7 @@ RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, const uint
 
     RunResult result;
 
-    // Memory pass: mirror nano_gpt first-iteration summary semantics.
+    // Memory pass: mirror train.py's first-iteration memory summary semantics.
     ttml::utils::MemoryUsageTracker::clear();
     {
         const auto guard = ttml::utils::MemoryUsageTracker::begin_capture();

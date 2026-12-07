@@ -19,19 +19,6 @@ template <typename T>
 constexpr bool is_supported_threshold_type_v = std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>;
 
 /**
- * @brief Sets up the threshold kernel's Dest walk and resets the Dest counters.
- *
- * Programs ADDR_MOD_6 through @ref _init_sfpu_row_pair_: the two-row body advances Dest from its second
- * store instead of a separate increment, so a missing init misaddresses Dest without an error.
- *
- * @note Call before @ref _calculate_threshold_; nothing may rewrite ADDR_MOD_6 in between.
- */
-inline void threshold_init() {
-    _init_sfpu_row_pair_();
-    math::reset_counters(p_setrwc::SET_ABD_F);
-}
-
-/**
  * @brief Replaces every Dest value <= threshold with value, over ITERATIONS rows from the current Dest row.
  *
  * @tparam APPROXIMATION_MODE: Unused; the kernel is exact in both modes.
@@ -39,13 +26,14 @@ inline void threshold_init() {
  * @tparam T: float, or std::uint32_t holding fp32 bits.
  * @param threshold: Values at or below it are replaced.
  * @param value: The replacement.
- * @note Call @ref threshold_init first: the body advances Dest through ADDR_MOD_6.
+ * @note Call threshold_init first.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _calculate_threshold_(T threshold, T value) {
     static_assert(is_supported_threshold_type_v<T>, "Type T must be either float or uint32_t");
     static_assert(ITERATIONS % 2 == 0, "_calculate_threshold_ processes dest rows in pairs.");
 
+    _sfpu_row_pair_enter_();
     sfpi::vFloat v_threshold;
     sfpi::vFloat v_value;
     if constexpr (std::is_same_v<T, float>) {
@@ -77,6 +65,7 @@ inline void _calculate_threshold_(T threshold, T value) {
         v_endif;
         _sfpu_row_pair_end_();
     }
+    _sfpu_row_pair_exit_();
 }
 
 }  // namespace ckernel::sfpu

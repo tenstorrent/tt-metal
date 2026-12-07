@@ -12,11 +12,7 @@
 
 namespace ckernel::sfpu {
 
-inline void hardshrink_init() {
-    // The two-row body advances Dest from its second store (see ckernel_sfpu_row_pair.h).
-    _init_sfpu_row_pair_();
-    math::reset_counters(p_setrwc::SET_ABD_F);
-}
+inline void hardshrink_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 }  // namespace ckernel::sfpu
 
@@ -36,7 +32,7 @@ inline constexpr bool hardshrink_bf16_whole_tile = true;
  * @tparam ITERATIONS: Number of Dest rows to process; must be even.
  * @tparam is_fp32_dest_acc_en: false selects the generated kernel for BF16 Dest, a whole tile and lambda = 0.5.
  * @param param0: lambda as fp32 bits.
- * @note Call @ref hardshrink_init first: the body advances Dest through ADDR_MOD_6.
+ * @note Call @ref hardshrink_init first.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en = true>
 inline void calculate_hardshrink(std::uint32_t param0) {
@@ -47,6 +43,7 @@ inline void calculate_hardshrink(std::uint32_t param0) {
             return;
         }
     }
+    _sfpu_row_pair_enter_();
     // Single comparison against the magnitude: setsgn(v, 1) forms -|v|.
     // param0 contains lambda as FP32 bits. For BF16 inputs, the host pre-rounds
     // lambda to BF16 precision (then re-expands to FP32) so that FP32→FP19b
@@ -76,12 +73,13 @@ inline void calculate_hardshrink(std::uint32_t param0) {
         sfpi::vFloat d1 = neg_abs_v1 + lambda;
         v_if(d0 >= 0.0f) { sfpi::dst_reg[0] = 0.0f; }
         v_endif;
-        // Row 1's store also advances Dest past both rows, through the ADDR_MOD_6 that hardshrink_init
-        // programs (see ckernel_sfpu_row_pair.h).
+        // Row 1's store also advances Dest past both rows, through the ADDR_MOD_6 that
+        // _sfpu_row_pair_enter_ programs (see ckernel_sfpu_row_pair.h).
         v_if(d1 >= 0.0f) { _sfpu_row_pair_store_second_(0.0f); }
         v_endif;
         _sfpu_row_pair_end_();
     }
+    _sfpu_row_pair_exit_();
 }
 
 }  // namespace ckernel::sfpu

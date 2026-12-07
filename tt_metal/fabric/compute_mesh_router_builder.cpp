@@ -21,9 +21,9 @@
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
-#include "tt_metal.hpp"
+#include "tt-metalium/execution/slow_dispatch.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
@@ -384,7 +384,8 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         // The policy is a per-router fact: express enablement is mesh-wide, so it is selected once,
         // not per VC. Its facts arrive bound from the chip scope (the queries were bound in the
         // FabricBuilder constructor; the capabilities were classified at discovery).
-        const NonExpressInjectionPolicy non_express_policy(topology, eth_direction);
+        const bool inter_domain_fabric = builder_context.get_intermesh_vc_config().inter_domain;
+        const NonExpressInjectionPolicy non_express_policy(topology, eth_direction, inter_domain_fabric);
         const ExpressInjectionPolicy express_policy(
             chip_facts.protected_ring_queries,
             chip_facts.per_direction_capabilities,
@@ -395,8 +396,8 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
                                                       ? static_cast<const InjectionPolicy&>(express_policy)
                                                       : static_cast<const InjectionPolicy&>(non_express_policy);
         const auto worker_channel_injects = [&](uint32_t vc) {
-            return builder_config::bubble_flow_control_enabled_on_vc(vc) && injection_policy.participates(vc) &&
-                   injection_policy.worker_is_injection(vc);
+            return builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric) &&
+                   injection_policy.participates(vc) && injection_policy.worker_is_injection(vc);
         };
 
         for (uint32_t vc = 0; vc < num_vcs; ++vc) {
@@ -406,7 +407,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
             // derivation classifies a VC1 intermesh landing's first protected egress as an acquisition,
             // which is the correct classification, but VC1 runs unguarded today -- so emitting the flag
             // there would demand a bubble the rest of the stack does not provide.
-            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc)
+            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc, inter_domain_fabric)
                                           ? compute_sender_channel_injection_flags(producer_slots, vc, injection_policy)
                                           : std::vector<bool>(producer_slots.sender_count(vc), false);
             if (vc == 0 && vc_shape.host_rdma_channel.has_value()) {
@@ -910,8 +911,8 @@ void ComputeMeshRouterBuilder::apply_link_settings(
     uint32_t num_links,
     Topology topology,
     bool is_galaxy) {
-    erisc_builder_->config.edm_noc_vc = noc_vc;
-    peer.erisc_builder_->config.edm_noc_vc = noc_vc;
+    erisc_builder_->config.set_edm_noc_vcs(noc_vc);
+    peer.erisc_builder_->config.set_edm_noc_vcs(noc_vc);
     core_placement::CorePlacementContext cctx{
         .topology = topology,
         .is_galaxy = is_galaxy,

@@ -13,8 +13,6 @@
 namespace ckernel::sfpu {
 
 inline void square_init() {
-    // The two-row body advances Dest from its second store (see ckernel_sfpu_row_pair.h).
-    _init_sfpu_row_pair_();
     math::reset_counters(p_setrwc::SET_ABD_F);
 
     sfpi::vConstIntPrgm0 = 1;
@@ -32,6 +30,7 @@ sfpi_inline sfpi::vFloat float32_to_bf16_rne_prgm(sfpi::vFloat in) {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
 inline void calculate_square() {
+    _sfpu_row_pair_enter_();
     static_assert(ITERATIONS % 2 == 0, "calculate_square() processes dest rows in pairs.");
 
 #if defined(MM_THROTTLE) && MM_THROTTLE > 0
@@ -69,6 +68,7 @@ inline void calculate_square() {
         _sfpu_row_pair_end_();
     }
 #endif
+    _sfpu_row_pair_exit_();
 }
 
 }  // namespace ckernel::sfpu

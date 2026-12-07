@@ -9,7 +9,7 @@
 #include <variant>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/layout/tensor_layout.hpp>
 #include <ttnn/tensor/tensor_spec.hpp>
 
@@ -94,7 +94,7 @@ static ttnn::Tensor fill_tile_padding_interleaved(const ttnn::Tensor& tensor, fl
 
 // True if the inner-2D of `shape` is not tile-aligned, i.e. the tiled output has implicit padding lanes.
 static bool has_inner_2d_tile_padding(const ttnn::Shape& shape) {
-    TT_ASSERT(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank >= 2");
+    TT_FATAL(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank at least 2 but rank is {}", shape.rank());
     return (shape[-1] % tt::constants::TILE_WIDTH != 0) || (shape[-2] % tt::constants::TILE_HEIGHT != 0);
 }
 
@@ -340,12 +340,34 @@ ttnn::Tensor PerformView(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     const uint32_t tile_first_dim = tt::constants::TILE_HEIGHT,
-    const uint32_t tile_second_dim = tt::constants::TILE_WIDTH) {
+    const uint32_t tile_second_dim = tt::constants::TILE_WIDTH,
+    const bool keep_input_tiles) {
     if (tensor.logical_shape() == logical_shape && tensor.padded_shape() == padded_shape) {
         return tensor;
     }
     if (logical_shape.rank() == 1) {
         return ttnn::experimental::view(tensor, logical_shape);
+    }
+    // A TILE tensor padded past the next tile multiple (e.g. by tilize_with_val_padding) keeps its tiles where they are
+    // in a view. When the last two dims don't change, the view keeps the input's padded last two dims and so reads the
+    // same tiles; a padded shape rebuilt from the logical shape would read one slice's padding as the next slice.
+    // Only view-style callers (ttnn.view and ttnn.reshape's view paths) ask for this: reshape_tiled's 3D view must
+    // keep the tight padded shape it asks for, since the reshape program it feeds assumes tight tiles.
+    const auto& input_logical_shape = tensor.logical_shape();
+    if (keep_input_tiles && tensor.layout() == ttnn::TILE_LAYOUT && input_logical_shape.rank() >= 2 &&
+        logical_shape[-1] == input_logical_shape[-1] && logical_shape[-2] == input_logical_shape[-2]) {
+        const auto& input_padded_shape = tensor.padded_shape();
+        const auto& tile = tensor.tensor_spec().tile();
+        const auto round_up = [](uint32_t value, uint32_t multiple) {
+            return (value + multiple - 1) / multiple * multiple;
+        };
+        if (input_padded_shape[-2] != round_up(input_logical_shape[-2], tile.get_height()) ||
+            input_padded_shape[-1] != round_up(input_logical_shape[-1], tile.get_width())) {
+            ttsl::SmallVector<uint32_t> view_padded_shape(logical_shape.cbegin(), logical_shape.cend());
+            view_padded_shape[view_padded_shape.size() - 2] = input_padded_shape[-2];
+            view_padded_shape[view_padded_shape.size() - 1] = input_padded_shape[-1];
+            return ttnn::experimental::view(tensor, logical_shape, ttnn::Shape(view_padded_shape));
+        }
     }
     if (tensor.layout() == ttnn::TILE_LAYOUT &&
         (logical_shape[-1] % tile_first_dim != 0 || logical_shape[-2] % tile_second_dim != 0)) {
@@ -735,7 +757,7 @@ ttnn::Tensor reshape_dispatch(
         tensor.memory_config().nd_shard_spec().has_value() && effective_view_padded_shape == tensor.padded_shape() &&
         shape_last_dim == tensor_shape_last_dim) {
         return operations::data_movement::PerformView(
-            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim);
+            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim, /*keep_input_tiles=*/true);
     }
 
     if (nd_output || nd_input) {
@@ -783,7 +805,7 @@ ttnn::Tensor reshape_dispatch(
 
     if (this_is_view) {
         return operations::data_movement::PerformView(
-            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim);
+            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim, /*keep_input_tiles=*/true);
     }
     if (impl == ReshapeImpl::ROUTED) {
         if (auto plan =

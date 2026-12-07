@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Deprecated on Quasar: this factory runs only what the native gate refuses, and it gets no new work.
+// Deprecated on Quasar, where it runs only with TTNN_QSR_NATIVE=0 (the reference arm). It gets no new work.
 //
 // Metal 2.0 / DataflowBuffer (DFB) program factory for binary_ng's no-broadcast (SubtileBroadcastType::
 // NONE), tiled path.
@@ -61,13 +61,13 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -1088,6 +1088,12 @@ ProgramArtifacts create_no_bcast_artifacts(
 
 ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactoryMetalV2::create_program_artifacts(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args, tensor_return_value_t& c) {
+    // On Quasar only the reference arm (TTNN_QSR_NATIVE=0) gets here. matches_metal_v2_slice already refuses the other
+    // cases; this check catches a later edit of that gate.
+    TT_FATAL(
+        tensor_args.input_tensor_a.device()->arch() != tt::ARCH::QUASAR || !native_tuning().enabled,
+        "The deprecated Metal 2.0 factory runs on Quasar only with TTNN_QSR_NATIVE=0, but matches_metal_v2_slice "
+        "admitted this op");
     return create_no_bcast_artifacts(operation_attributes, tensor_args, c);
 }
 
