@@ -58,8 +58,9 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   WH/BH family they drive (`test_reduce_block_max_row_quasar.py` became
   `test_reduce_block_max_quasar.py` with `test_reduce_block_max_runtime_quasar`).
 - `CROSS_ARCH_FUNCTION_EXCEPTIONS` pairs a function that lives in a different
-  module on the other side, or under a different name in the same module
-  (Quasar `test_matmul_tiny` against WH/BH `test_math_matmul`). Use it only for that. Two modules of one op whose
+  module on the other side, or under a different name in the same module.
+  Use it only for that; matmul now uses the same `matmul` / `math_matmul`
+  family names on both sides and needs no exception. Two modules of one op whose
   stems differ (`pack_dest_bank` against `pack_l1_acc`) are a naming bug: rename
   the module (`perf-test`, "Renames").
 - A same-architecture `perf_<stem>.py` with no `test_<stem>.py`, whose

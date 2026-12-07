@@ -185,10 +185,8 @@ def reuse_exception(monkeypatch):
     monkeypatch.setattr(cmp, "CROSS_ARCH_FUNCTION_EXCEPTIONS", _REUSE_EXCEPTION)
 
 
-def test_only_the_tiny_matmul_exception_is_registered():
-    assert cmp.CROSS_ARCH_FUNCTION_EXCEPTIONS == {
-        ("matmul", "matmul_tiny"): ("matmul", "math_matmul")
-    }
+def test_no_cross_arch_pairing_exception_is_needed_for_matmul():
+    assert cmp.CROSS_ARCH_FUNCTION_EXCEPTIONS == {}
 
 
 def test_dest_reuse_exception_uses_the_separate_quasar_module(reuse_exception):
@@ -539,21 +537,20 @@ def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypat
 
 
 @pytest.mark.parametrize("quasar_on_right", [True, False])
-def test_tiny_matmul_pairs_with_wh_bh_math_matmul_in_the_same_module(quasar_on_right):
+def test_math_matmul_pairs_by_name_in_the_same_module(quasar_on_right):
     wh_bh = {
         "test_perf_matmul": [],
         "test_perf_math_matmul": [],
     }
-    quasar = {"test_perf_matmul": [], "test_perf_matmul_tiny": []}
+    quasar = {"test_perf_matmul": [], "test_perf_math_matmul": []}
     left, right = (wh_bh, quasar) if quasar_on_right else (quasar, wh_bh)
 
     pairs = cmp.pair_same_module_exceptions(cmp.pair_functions(left, right), "matmul")
 
-    tiny = ("test_perf_math_matmul", "test_perf_matmul_tiny")
     assert sorted(pairs) == sorted(
         [
             ("test_perf_matmul", "test_perf_matmul", "name"),
-            (*(tiny if quasar_on_right else tiny[::-1]), "exception"),
+            ("test_perf_math_matmul", "test_perf_math_matmul", "name"),
         ]
     )
 

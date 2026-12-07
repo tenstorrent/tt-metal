@@ -1461,6 +1461,8 @@ class MatmulGolden(FidelityMasking):
             tilize,
             input_A_format,
             input_B_format,
+            math_format,
+            dest_acc,
         )
 
     # Integer matmul is LoFi-only on Quasar.
@@ -1506,8 +1508,12 @@ class MatmulGolden(FidelityMasking):
         tilize: bool,
         input_A_format: DataFormat,
         input_B_format: DataFormat,
+        math_format: Optional[DataFormat],
+        dest_acc: Optional[DestAccumulation],
     ):
         torch_format = format_dict[data_format]
+        math_format = math_format or data_format
+        math_torch_format = format_dict[math_format]
 
         operand1, operand2 = self._convert_block_float_inputs(
             operand1,
@@ -1534,11 +1540,27 @@ class MatmulGolden(FidelityMasking):
                 operand1, operand2, data_format, fidelity_iter
             )
             t1, t2 = t1.view(M, K1), t2.view(K2, N)
-            partial = (
-                torch.matmul(t1, t2)
-                .view(output_dimensions[0] * output_dimensions[1])
-                .to(torch_format)
-            )
+            if dest_acc == DestAccumulation.No and math_format in (
+                DataFormat.Float16,
+                DataFormat.Float16_b,
+            ):
+                # Quasar stores the accumulator at Dest width between K tiles.
+                # Model that boundary explicitly; one fp32 torch.matmul over a
+                # deep K otherwise hides the rounding exercised by the kernel.
+                partial = torch.zeros((M, N), dtype=math_torch_format)
+                for k0 in range(0, K1, TILE_DIM):
+                    product = torch.matmul(
+                        t1[:, k0 : k0 + TILE_DIM].to(math_torch_format),
+                        t2[k0 : k0 + TILE_DIM, :].to(math_torch_format),
+                    )
+                    partial = (partial + product).to(math_torch_format)
+                partial = partial.flatten().to(torch_format)
+            else:
+                partial = (
+                    torch.matmul(t1, t2)
+                    .view(output_dimensions[0] * output_dimensions[1])
+                    .to(torch_format)
+                )
             if res is None:
                 res = partial
             else:
