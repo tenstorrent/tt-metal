@@ -201,8 +201,7 @@ shield:
   demo:
     bh_sc4: 380
     bh_sc1: 120
-    # 210 -> 240 (+30): the Kimi-K3.1 L24 runner leg (60) and the GLM-5.3 2x[4,4] SC1 leg (40, #61481) each
-    # fit the 70 min of headroom over GLM-5.3 SC1 (80) + Kimi-K3 L24 SC1 (60), but not together.
+    # SC1 model perf jobs: GLM-5.3 MTP 2x[4,4] (100) + Kimi-K3 L24 (60) + Kimi-K3.1 L24 (70) = 230.
     bh_sc1_high_power: 240
 
 scaleout:
@@ -456,8 +455,8 @@ models:
     # +2: Kimi-K3 MoonViT-V2 module job adds full-model small-image accuracy and traced perf (10 -> 12).
     # +20 (PR #67237): the Kimi-K3 / K3.1 long-context accuracy 1M job (nightly and on dispatch with
     # k3_accuracy_suite).
-    bh_sc1: 2341
-    bh_sc1_high_power: 650
+    bh_sc1: 2445
+    bh_sc1_high_power: 534
     bh_sc4: 60
     wh_n150: 500
     wh_n150_civ2: 300
