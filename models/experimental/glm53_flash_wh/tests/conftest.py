@@ -16,7 +16,7 @@ MESH_SHAPE = (8, 4)
 TRACE_REGION = int(os.environ.get("GLM_PP_TRACE_REGION", 128 << 20))  # bytes per chip, for the traced decode
 # an L1_SMALL region per core: the CCLs (all_reduce / all_gather) put their semaphores there instead of in
 # interleaved L1, where they stay (held by the program cache / traces) and fragment the top of L1
-L1_SMALL = int(os.environ.get("GLM_PP_L1_SMALL", 0))
+L1_SMALL = int(os.environ.get("GLM_PP_L1_SMALL", 8192))  # 32 KB: prefill CBs clash with the lower L1 top
 # fabric router max packet payload (bytes, 0 = the default): the CCLs move 2 KB bf16 tile pages and ask for 6144
 FABRIC_PACKET = int(os.environ.get("GLM_PP_FABRIC_PACKET", 0))
 
