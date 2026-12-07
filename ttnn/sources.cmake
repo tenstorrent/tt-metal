@@ -107,7 +107,6 @@ set(TTNNCPP_SRCS
     # Keep this at the end: TTNNCPP_SRCS order drives the unity-build batching,
     # and inserting higher up reshuffles the blobs, which collides same-named
     # anonymous-namespace helpers in unrelated files (e.g. the dit_fused factories).
-    cpp/ttnn/operations/generic/device/generic_op_spec_factory.cpp
 )
 
 ####################################################################################################

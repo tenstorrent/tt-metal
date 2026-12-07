@@ -96,14 +96,6 @@ void py_module(nb::module_& mod) {
         },
         nb::arg("kernel"),
         nb::arg("prefix"));
-    mod.def(
-        "attach_absent_mcast",
-        [](m2::ProgramSpec& spec, const std::string& prefix, const std::vector<m2::KernelSpecName>& kernels) {
-            kh::attach_absent_mcast(spec, prefix, kernels);
-        },
-        nb::arg("spec"),
-        nb::arg("prefix"),
-        nb::arg("kernels"));
 
     static_cast<nb::class_<kh::McastConfig>>(mod.attr("McastConfig"))
         .def(

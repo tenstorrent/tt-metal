@@ -135,8 +135,6 @@ UnpackToDestMode = ttnn._ttnn.program_descriptor.UnpackToDestMode
 FaceGeometry = ttnn._ttnn.program_descriptor.FaceGeometry
 compute_program_descriptor_hash = ttnn._ttnn.operations.generic.compute_program_descriptor_hash
 
-compute_program_spec_hash = ttnn._ttnn.operations.generic.compute_program_spec_hash
-
 TensorAccessorArgs = ttnn._ttnn.tensor_accessor_args.TensorAccessorArgs
 
 # Host-side multicast helper (counterpart of kernel_lib/mcast/kernel/mcast_pipe).
