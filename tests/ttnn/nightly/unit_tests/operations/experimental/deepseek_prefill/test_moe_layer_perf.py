@@ -11,6 +11,7 @@ routed outputs and reduce-scatters the result over the ring. Times: the whole la
 dispatch in the time). Variants run in one process, and their outputs are compared with the first one's.
 """
 
+import os
 import time
 
 import pytest
@@ -317,6 +318,8 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
     for name in names:
         fn = VARIANTS[name]
         out = layer.to_host(fn(layer, layer.x)).float()
+        if os.environ.get("MOE_LAYER_DUMP") and name == names[-1]:  # for comparisons across builds
+            torch.save(out.bfloat16(), os.environ["MOE_LAYER_DUMP"])
         if ref is None:
             ref = out
             msg = "reference"
