@@ -340,6 +340,7 @@ PackEntrySchema = Union[
 
 class OperationSchema(OperationSchemaBase):
     dest_consuming_operations: ClassVar = frozenset({"TransposeDest"})
+    # Wormhole drops UInt16 FPU math with dest_acc to support typecast (tenstorrent/tt-metal#68030).
     _fpu_format_checks: ClassVar = [*WH_BH_FPU_FORMAT_CHECKS, NO_UINT16_DEST_ACC]
     _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS
 

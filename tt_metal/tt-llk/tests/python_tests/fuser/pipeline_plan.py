@@ -49,6 +49,7 @@ def dest_tile_capacity(tile_shape, dest_sync: DestSync, config: "GlobalConfig") 
     faces = 32 if dest_sync == DestSync.Half else 64
     if config.dest_acc.value:
         faces //= 2
+    # On WH/BH every dest tile takes a full 32x32 slot (4 faces), regardless of its shape.
     if config.architecture != ChipArchitecture.QUASAR:
         return faces // 4
     return faces // tile_shape.total_num_faces()

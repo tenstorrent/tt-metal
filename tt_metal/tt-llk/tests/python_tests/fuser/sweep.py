@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import product
@@ -288,18 +289,44 @@ def validated_fuser_configs(
             if not has_sweep:
                 raise
             rejected_count += 1
-            logger.debug(f"Excluding invalid fuser sweep case {case_name}: {error}")
+            logger.debug("REJECTED {}\n{}", case_name, error)
             continue
         valid_count += 1
         yield case_name, config
 
+    if has_sweep:
+        logger.debug(
+            "SWEEP {}: {} valid, {} rejected", test_name, valid_count, rejected_count
+        )
     if not valid_count:
         raise ValueError(
             f"Fuser sweep '{test_name}' has no valid cases ({rejected_count} rejected)"
         )
 
 
+FUSER_LOG_FILE = "fuser_{time:YYYY-MM-DD_HH-mm-ss}.log"
+_fuser_log_sink = None
+
+
+def _log_fuser_to_file():
+    global _fuser_log_sink
+    # Each xdist worker collects the same cases, so only the first one writes the file.
+    if (
+        _fuser_log_sink is not None
+        or os.environ.get("PYTEST_XDIST_WORKER", "gw0") != "gw0"
+    ):
+        return
+    _fuser_log_sink = logger.add(
+        FUSER_LOG_FILE,
+        format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {message}",
+        filter=lambda record: record["name"].split(".")[0] == "fuser",
+        level="DEBUG",
+        colorize=False,
+    )
+
+
 def collect_fuser_cases(yaml_files):
+    _log_fuser_to_file()
     cases = {}
     for yaml_path in yaml_files:
         test_name = str(yaml_path.relative_to(FUSER_CONFIG_DIR).with_suffix(""))
