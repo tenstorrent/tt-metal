@@ -1,4 +1,4 @@
-STATUS: current item: six workstreams running (kv8, long1m, buckets, hang, ref131k, deepswe) | started at: 2026-12-07T10:55Z | next item: merge kv8 + long1m, then outcome measurements (decode / prefill / served incl. 1M), accuracy at 131K, gpqa10 + deepswe-short, then long evals by ~04:00Z 12-08 | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
+STATUS: current item: six workstreams running (kv8, long1m, buckets, hang, ref131k, deepswe) | started at: 2026-12-07T10:20Z | next item: merge kv8 + long1m, then outcome measurements (decode / prefill / served incl. 1M), accuracy at 131K, gpqa10 + deepswe-short, then long evals by ~04:00Z 12-08 | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
 
 # Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
 
@@ -7,7 +7,7 @@ Run spec: run_spec.json in this folder = /home/ubuntu/bringup/runs/qwen4-ab/run_
 names bringup/run_spec.json, but that file is run A's spec (48 h, swe100, no 1M served) and run_spec.A.json does not
 exist; the run's own spec matches the prompt's goal (1M served at B 1, DeepSWE v1.1 vs 61.8), so it is the one used.
 
-## Plan and choices (2026-12-07 10:40Z)
+## Plan and choices (2026-12-07 10:15Z)
 - Base: A's code (one fused program per decode layer: 6.0 ms B=1 vs B's 9.7; B=1..32 served). From B: its long-context
   results as ideas and evidence (8-bit KV, 1M decode, DeepSWE harness), re-implemented inside A's fused kernels.
 - 1M context memory: 8-bit (bfp8) QSA K/V on the device, n-gram (PLE) table kept on the device. Why: A's measured B=1
@@ -34,7 +34,7 @@ exist; the run's own spec matches the prompt's goal (1M served at B 1, DeepSWE v
 | hang | decode hang fix (GR multicast) at <= 1 % cost + served watchdog | 4 / 3 | 12-08 01:00 | doc/AB_hang.md |
 | ref131k | fp32 reference at positions >= 131072 + served-path scorer | 5 (+ CPU hours) / 0.5 | 12-08 00:00 | doc/AB_ref131k.md |
 | deepswe | DeepSWE v1.1 harness (B's: Pier + mini-swe-agent 2.4.6) on this host, 113 task images, runner with retry | 5 / 0.5 | 12-07 22:00 | doc/AB_deepswe.md |
-| speed | B=1 decode latency chain: rpb 4 at B <= 8 (traced), then matvec 1b; target util 0.4 at B 1 / 32K (~4.9 ms) | 6 / 2 | 12-08 02:00 | doc/AB_speed.md; started 11:05Z |
+| speed | B=1 decode latency chain: rpb 4 at B <= 8 (traced), then matvec 1b; target util 0.4 at B 1 / 32K (~4.9 ms) | 6 / 2 | 12-08 02:00 | doc/AB_speed.md; started 10:21Z |
 Not started: prefill speed past QSA (after long1m's 1M bound); GR bfp8 (dropped, see choices).
 
 # Run A record (inherited from branch `bringup`; numbers below are A's unless re-measured above)
