@@ -69,7 +69,7 @@ Constraints:
 
 **Outcome**: host-ns per call (median of 500, `test_g6_empty_like_precision_baseline.py`, same session before/after): c4 43500 → ~42-44k (alloc-dominated, ±1.5 µs run drift that moves the bound too), op/stock 0.98 → 0.95–0.98 and op/bound 1.05 → 1.01; guard set c1/c2/c3 7540/7530/7539 → 6030/6009/6060 (op/stock 1.27 → 1.04, op/bound 1.32 → 1.07). Root cause was not the attribute reads but Python-level `enum.Enum.__hash__` (~0.19 µs × 4 per dict key) and `is_tensor_storage_on_device`; fixed with an `id()`-keyed verdict cache, a last-supported-`TensorSpec` equality fast path (C++ `__eq__`, ~60 ns), and the device check folded into the `device()` read the allocation needs. Remaining ~0.35 µs over bound on DRAM is the extra Python call level (entry → validate), the tuple return and one spec compare; stock itself sits ~0.15–0.2 µs over bound, so beating stock on DRAM would need inlining validate() into the entry point, which the registry model's `validate()` gate forbids. c4 (and c1–c3) are at op/bound ≈ 1.0–1.07: roofline reached, no further perf refinement warranted.
 
-### [ ] Refinement 2 — g6_empty_like answers every ttnn.empty_like call itself
+### [x] Refinement 2 — g6_empty_like answers every ttnn.empty_like call itself
 
 **Type**: feature
 
@@ -83,3 +83,5 @@ Constraints:
 - The golden suite and the unit tests pass on a healthy chip; the golden suite's L1-capture exemptions (conftest) stay by test-name prefix.
 - ttnn's own unit tests that call `ttnn.empty_like` pass with the op switched in and every call answered by the op (the shim counts refusals; zero allowed).
 - A/B against stock in device kernel time per call (median of 11 launches, same session): no case that was faster before is slower now; list the cases that tie or lose in the changelog.
+
+**Outcome**: signature, every dtype x layout, ranks 0-8, zero volume, DRAM/L1 interleaved + height/width/block sharded, every keyword override, host input with `device=`, and the native op's error classes are answered like `ttnn.empty_like` (new `test_g6_empty_like_ttnn_calls.py`, 66 cases); ttnn's own unit tests under a no-fallback shim: 19 calls, 0 refusals. Device kernel time is 0 ns for both (neither launches a program; pinned by a program-cache test), so every case ties. **Conflict for a human**: golden `test_regression.py::test_rank3_raises` pins the Phase-0 rank-4 refusal this refinement removes; it now fails (23/24 golden) and needs to be updated in the read-only golden suite.

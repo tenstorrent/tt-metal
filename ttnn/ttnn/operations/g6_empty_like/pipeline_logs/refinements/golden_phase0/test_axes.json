@@ -1,0 +1,134 @@
+{
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op[1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op[1x8x1x1280-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op[1x1x16x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op[1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "l1",
+    "in_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose0-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "l1",
+    "in_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose1-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose2-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose3-1x8x1x1280-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose4-1x1x16x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose5-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "l1",
+    "in_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose6-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose7-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "l1",
+    "in_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose8-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose9-1x8x1x1280-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose10-1x1x16x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose11-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "l1",
+    "in_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty_like/test_regression.py::test_metadata_equals_input[1x1x1x5120]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_regression.py::test_metadata_equals_input[1x8x1x1280]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_regression.py::test_metadata_equals_input[1x1x16x5120]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_regression.py::test_metadata_equals_input[1x1x32x20480]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "l1",
+    "in_scheme": "width_sharded"
+  },
+  "eval/golden_tests/g6_empty_like/test_regression.py::test_new_storage_input_unchanged": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  },
+  "eval/golden_tests/g6_empty_like/test_regression.py::test_three_calls_three_buffers": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "in_buffer": "dram",
+    "in_scheme": "interleaved"
+  }
+}

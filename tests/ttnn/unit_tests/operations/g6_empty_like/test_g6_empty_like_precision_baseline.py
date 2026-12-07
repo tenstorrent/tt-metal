@@ -108,8 +108,9 @@ def test_g6_empty_like_precision_baseline(device, shape, memory):
 
 
 def test_g6_empty_like_refusal_is_stable(device, expect_error):
-    """validate() caches per-cell verdicts: an out-of-SUPPORTED dtype must be refused on the
-    first call (cache miss) and on every later call (cache hit), with the same exception type."""
+    """validate() caches per-cell verdicts and the last spec. A call the native op refuses
+    (BFLOAT8_B with ROW_MAJOR) must be refused on every call with the same exception type,
+    even right after the same input was answered through the fast path."""
     x = ttnn.from_torch(
         torch.randn(1, 1, 1, 5120),
         dtype=ttnn.float32,
@@ -118,6 +119,9 @@ def test_g6_empty_like_refusal_is_stable(device, expect_error):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     for _ in range(3):
-        with expect_error(UnsupportedAxisValue, "not in SUPPORTED"):
-            g6_empty_like(x)
+        y = g6_empty_like(x)
+        assert y.dtype == ttnn.float32
+        ttnn.deallocate(y)
+        with expect_error(RuntimeError, ""):
+            g6_empty_like(x, dtype=ttnn.bfloat8_b, layout=ttnn.ROW_MAJOR_LAYOUT)
     ttnn.deallocate(x)

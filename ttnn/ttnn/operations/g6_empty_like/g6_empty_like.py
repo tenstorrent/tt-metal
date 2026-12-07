@@ -52,10 +52,25 @@ INPUT_TAGGERS = {
 # ---------------------------------------------------------------------------
 
 SUPPORTED = {
-    "dtype": [ttnn.bfloat16],
-    "layout": [ttnn.TILE_LAYOUT],
+    # Refinement 2: every dtype / layout / placement ttnn.empty_like accepts
+    # (its docstring table + black-box calls). The pairs the native op refuses
+    # (BFLOAT8_B / BFLOAT4_B with ROW_MAJOR, a shard spec that does not fit the
+    # shape) are refused by TensorSpec construction with the same RuntimeError,
+    # not by the registry.
+    "dtype": [
+        ttnn.bfloat16,
+        ttnn.float32,
+        ttnn.bfloat8_b,
+        ttnn.bfloat4_b,
+        ttnn.uint8,
+        ttnn.uint16,
+        ttnn.uint32,
+        ttnn.int8,
+        ttnn.int32,
+    ],
+    "layout": [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     "in_buffer": ["dram", "l1"],
-    "in_scheme": ["interleaved", "width_sharded"],
+    "in_scheme": ["interleaved", "height_sharded", "width_sharded", "block_sharded"],
 }
 
 
@@ -123,54 +138,94 @@ def _check_cell(spec):
 # never be recycled while the entry exists.
 _VERDICTS = {}
 
-# Last-supported-spec fast path (Refinement 1). TensorSpec has a C++ content
-# ``__eq__`` (~60 ns) but an identity ``__hash__``, so it cannot key a dict; it
-# can, however, be compared against the most recent spec that passed the full
-# checks below. Spec equality implies equal rank, dtype, layout, buffer type and
-# memory layout -- everything the rank check and the per-cell verdict read -- so
-# an equal spec has the identical (supported) verdict. Only supported specs are
-# stored; any refusal, and any spec that differs, takes the full path. The spec
-# returned (and allocated from) is always the caller's own. (Before the first
-# supported call ``spec == None`` is simply False.)
-_last_supported_spec = None
+# Last-input-spec fast path (Refinement 1, extended in Refinement 2). TensorSpec
+# has a C++ content ``__eq__`` (~60 ns) but an identity ``__hash__``, so it
+# cannot key a dict; it can be compared against the most recent input spec of a
+# call without overrides that passed the full checks. The output spec of such a
+# call is a pure function of the input spec (see _output_spec), so an equal input
+# spec has the identical output spec and (supported) verdict. Only supported
+# results are stored; any override, refusal or differing spec takes the full path.
+_last_input_spec = None
+_last_output_spec = None
 
 
-def validate(input_tensor):
-    """Raise for unsupported input; return (input_tensor.spec, input_tensor.device()).
+def _output_spec(spec, dtype, layout, memory_config):
+    """The spec ttnn.empty_like allocates: the input's logical shape with the
+    (possibly overridden) dtype, layout and memory config, and the default tile.
 
-    The entry point allocates from exactly these two reads, so each binding
-    crossing is paid once per call.
+    Measured black-box (Refinement 2): the native op does NOT carry the input's
+    tile shape or padded shape over -- a (16, 32)-tile input yields a 32x32-tile
+    output, padded from the logical shape -- so the spec is rebuilt, never copied.
+    TensorSpec construction raises the same RuntimeError the native op raises
+    for an illegal pair (BFLOAT8_B / BFLOAT4_B with ROW_MAJOR, a shard spec that
+    does not fit the shape) and the same TypeError for a wrong argument type.
     """
-    global _last_supported_spec
-    # Device check first so a host tensor never reaches the spec / memory config.
-    # A host-storage tensor has no device (``device()`` is None); the device is
-    # needed for the allocation anyway, so the check costs no extra crossing.
-    device = input_tensor.device()
-    if device is None:
-        raise ValueError("g6_empty_like: input_tensor must be a device tensor")
-    spec = input_tensor.spec
-    if spec == _last_supported_spec:
-        return spec, device
+    if memory_config is None:
+        memory_config = spec.memory_config
+    elif not isinstance(memory_config, ttnn.MemoryConfig):
+        # TensorSpec's other overloads would coerce e.g. an int into a
+        # TensorMemoryLayout; the native op rejects it with a TypeError.
+        raise TypeError(f"g6_empty_like: memory_config must be a ttnn.MemoryConfig, got {type(memory_config).__name__}")
+    if layout is None:
+        layout = spec.layout
+    elif not isinstance(layout, ttnn.Layout):
+        raise TypeError(f"g6_empty_like: layout must be a ttnn.Layout, got {type(layout).__name__}")
+    return ttnn.TensorSpec(spec.shape, spec.dtype if dtype is None else dtype, layout, memory_config=memory_config)
 
-    rank = spec.shape.rank
-    if rank != 4:
-        raise ValueError(f"g6_empty_like: input_tensor must be rank 4, got rank {rank}")
 
-    memory_config = spec.memory_config
-    dtype = spec.dtype
-    layout = spec.layout
+def _verdict(out_spec):
+    memory_config = out_spec.memory_config
+    dtype = out_spec.dtype
+    layout = out_spec.layout
     buffer_type = memory_config.buffer_type
     memory_layout = memory_config.memory_layout
     key = (id(dtype), id(layout), id(buffer_type), id(memory_layout))
     try:
-        refusal = _VERDICTS[key][0]
+        return _VERDICTS[key][0]
     except KeyError:
-        refusal = _check_cell(spec)
+        refusal = _check_cell(out_spec)
         _VERDICTS[key] = (refusal, dtype, layout, buffer_type, memory_layout)
+        return refusal
+
+
+def validate(tensor, dtype=None, layout=None, device=None, memory_config=None):
+    """Raise for an unsupported call; return (output_spec, device, topology).
+
+    ``topology`` is the input's tensor topology when the input is a device tensor
+    (the native op keeps it), else None (a fresh allocation's default topology,
+    which is what the native op returns for a host input given a ``device``).
+    The entry point allocates from exactly these reads, so each binding crossing
+    is paid once per call.
+    """
+    global _last_input_spec, _last_output_spec
+    if not isinstance(tensor, ttnn.Tensor):
+        raise TypeError(f"g6_empty_like: tensor must be a ttnn.Tensor, got {type(tensor).__name__}")
+    # A host-storage tensor has no device (``device()`` is None).
+    input_device = tensor.device()
+    if device is None:
+        if input_device is None:
+            # The native op has no device to allocate on here (it crashes the
+            # process); refuse cleanly instead.
+            raise ValueError("g6_empty_like: input_tensor must be a device tensor (or pass device=)")
+        device = input_device
+    topology = None if input_device is None else tensor.tensor_topology()
+
+    spec = tensor.spec
+    if dtype is None and layout is None and memory_config is None:
+        if spec == _last_input_spec:
+            return _last_output_spec, device, topology
+        out_spec = _output_spec(spec, None, None, None)
+        refusal = _verdict(out_spec)
+        if refusal is not None:
+            raise type(refusal)(*refusal.args)
+        _last_input_spec, _last_output_spec = spec, out_spec
+        return out_spec, device, topology
+
+    out_spec = _output_spec(spec, dtype, layout, memory_config)
+    refusal = _verdict(out_spec)
     if refusal is not None:
         raise type(refusal)(*refusal.args)
-    _last_supported_spec = spec
-    return spec, device
+    return out_spec, device, topology
 
 
 # ---------------------------------------------------------------------------
@@ -178,8 +233,15 @@ def validate(input_tensor):
 # ---------------------------------------------------------------------------
 
 
-def g6_empty_like(input_tensor):
-    spec, device = validate(input_tensor)
-    # One fresh allocation from x's own TensorSpec on x's device: placement
-    # (shard spec included) is x's by construction. Zero device programs.
-    return ttnn.allocate_tensor_on_device(spec, device)
+def g6_empty_like(tensor, *, dtype=None, layout=None, device=None, memory_config=None):
+    """Same call surface as ``ttnn.empty_like``: ``tensor`` positional or keyword,
+    every other argument keyword-only, each defaulting to the input's own."""
+    spec, device, topology = validate(tensor, dtype, layout, device, memory_config)
+    # One fresh allocation on the target device: zero device programs (values
+    # are unspecified, so the minimal correct work is none -- op_design.md).
+    output = ttnn.allocate_tensor_on_device(spec, device)
+    if topology is not None:
+        # Metadata only: the native op keeps a device input's topology, while a
+        # bare allocation gets the default (MeshShape([1, 1]) replicate here).
+        output.update_tensor_topology(topology)
+    return output

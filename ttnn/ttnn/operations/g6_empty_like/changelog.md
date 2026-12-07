@@ -23,3 +23,21 @@
 - Golden test progress: 24/24 passing (22/22 axis-tagged cells), with both `EVAL_CAPTURE_L1=0` and the default capture; also green when run in one session with the unit tests and with `--precompile`.
 - Issues encountered: None.
 - Tests added: `test_g6_empty_like_validate_fastpath.py` — a supported call primes the fast paths, then float32, rank-3 and host inputs must still be refused; a different supported placement allocates from its own spec.
+
+## Refinement 2 — g6_empty_like answers every ttnn.empty_like call itself
+- Date: 2026-12-07
+- What was done: The call surface is now `ttnn.empty_like`'s, found from its docstring and black-box probing (probes 011–013): `g6_empty_like(tensor, *, dtype=None, layout=None, device=None, memory_config=None)`.
+  - The output spec is rebuilt as `TensorSpec(x.shape, dtype|x.dtype, layout|x.layout, memory_config=mc|x.memory_config)`. The native op does the same: it drops a non-default tile and re-pads from the logical shape.
+  - The tensor topology of a device input is carried over with `update_tensor_topology`. This is metadata only. A bare allocation gets MeshShape([1,1]) replicate, while the native op keeps the input's topology. Phase 0 already differed from the native op here.
+  - A host input with `device=` allocates on that device with the default topology, as the native op does.
+  - SUPPORTED is widened to all 9 dtypes, both layouts, and interleaved / height / width / block sharded. The rank-4 gate is removed.
+  - Illegal pairs (bfloat8_b/bfloat4_b with ROW_MAJOR, a shard spec that does not fit) raise the same RuntimeError through TensorSpec construction. Wrong argument types, positional dtype, and `input_tensor=` / `out=` / `output_tensor=` / `optional_tensor=` raise TypeError, as the native op does. An int `memory_config` is type-checked explicitly, because otherwise a TensorSpec overload would coerce it.
+  - The last-input-spec fast path now caches the output spec too. Override calls skip the fast path.
+  - The native op is never called inside the op, and no device data is written from the host. Still zero device programs.
+- Accuracy achieved: n/a (values unspecified). Metadata equality with `ttnn.empty_like` covers spec, shape, padded shape, dtype, layout, tile, memory config and topology on every case.
+- Golden test progress: 23/24 with `EVAL_CAPTURE_L1=0`. `test_regression.py::test_rank3_raises` fails by design. It pins the Phase-0 rank-4 refusal, which this refinement requires removing (the native op answers rank 3). The read-only golden suite needs a human update.
+- ttnn unit tests with the op switched in (no-fallback shim, `probes/g6_shim_plugin.py`): test_creation `-k empty_like` 12 passed / 2 skipped (multi-device), and binary_backward `-k preallocated` 6 passed. That is 19 calls with 0 refusals.
+- Device-time A/B: 0 ns on both sides for every case, since neither the native op nor this op launches a program (`test_no_device_program`). All cases tie.
+- Host ns per call: c4 op/stock 0.99, c1–c3 op/stock 1.17 (was 1.04). The ~0.9 µs added is the topology read+update needed to match the native op's topology. op/bound is ≤1.21, inside the 1.35× goal.
+- Issues encountered: The native op segfaults on a host tensor with no `device=`. The op raises ValueError instead, and the test does not run the native op on that form.
+- Tests added: `test_g6_empty_like_ttnn_calls.py`. Updated three earlier-phase tests that pinned the old refusals: rank 3 is now accepted, the refusal-stability test now uses the native-refused bfp8+RM form, and the fast-path test now checks that no spec leaks between inputs.

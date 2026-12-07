@@ -1,0 +1,40 @@
+{
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose0-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "math_fidelity": null,
+    "gate": "metadata"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose1-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "math_fidelity": null,
+    "gate": "metadata"
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose2-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "new_storage": true
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose3-1x8x1x1280-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "new_storage": true
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose4-1x1x16x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "new_storage": true
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose5-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "new_storage": true
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose6-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "live_outputs": 3
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose7-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "placement": true
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose8-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "no_program": true
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose9-1x8x1x1280-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "no_program": true
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose10-1x1x16x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]": {
+    "no_program": true
+  },
+  "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose11-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]": {
+    "no_program": true
+  }
+}

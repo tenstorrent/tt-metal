@@ -12,7 +12,6 @@ refusal below is preceded by a supported call that primes the fast path.
 import torch
 
 import ttnn
-from ttnn.operations._op_contract import UnsupportedAxisValue
 from ttnn.operations.g6_empty_like import g6_empty_like
 
 SHAPE = (1, 1, 1, 5120)
@@ -24,26 +23,32 @@ def _device_tensor(device, shape=SHAPE, dtype=ttnn.bfloat16, memory_config=ttnn.
     )
 
 
-def test_fastpath_does_not_pass_unsupported(device, expect_error):
+def test_fastpath_does_not_leak_a_spec(device, expect_error):
+    """Refinement 2: every input is supported, so the fast path's hazard is returning the
+    previous input's output spec. Alternate inputs that differ in dtype, rank and placement
+    right after a primed call and check each result against its own input."""
     good = _device_tensor(device)
-    bad_dtype = _device_tensor(device, dtype=ttnn.float32)
-    bad_rank = _device_tensor(device, shape=SHAPE[1:])
+    other_dtype = _device_tensor(device, dtype=ttnn.float32)
+    other_rank = _device_tensor(device, shape=SHAPE[1:])
     host = ttnn.from_torch(torch.randn(SHAPE), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
     for _ in range(2):
-        y = g6_empty_like(good)  # primes the last-supported-spec slot
+        y = g6_empty_like(good)  # primes the last-input-spec slot
         assert y.spec == good.spec and y.buffer_address() != good.buffer_address()
         ttnn.deallocate(y)
-        with expect_error(UnsupportedAxisValue, "not in SUPPORTED"):
-            g6_empty_like(bad_dtype)
+        y = g6_empty_like(other_dtype)
+        assert y.spec == other_dtype.spec
         g6_empty_like(good)
-        with expect_error(ValueError, "rank 4"):
-            g6_empty_like(bad_rank)
+        y = g6_empty_like(other_rank)
+        assert y.spec == other_rank.spec
         g6_empty_like(good)
         with expect_error(ValueError, "device tensor"):
             g6_empty_like(host)
+        # An override on the primed input never takes the fast path.
+        y = g6_empty_like(good, dtype=ttnn.float32)
+        assert y.dtype == ttnn.float32 and y.shape == good.shape
 
-    # A different supported placement after the primed one allocates from its own spec.
+    # A different placement after the primed one allocates from its own spec.
     l1 = _device_tensor(device, memory_config=ttnn.L1_MEMORY_CONFIG)
     y = g6_empty_like(l1)
     assert y.memory_config() == l1.memory_config()
