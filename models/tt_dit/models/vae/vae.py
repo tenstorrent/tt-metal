@@ -609,6 +609,9 @@ class VaeConv2d(Module):
         return (top, bottom, left, right), h_halo, w_halo
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        if self._use_conv3d and self._ctx.transposed:
+            top, bottom, left, right = self._padding
+            assert (top, bottom) == (left, right), f"padding {self._padding} is not its own transpose"
         conv_padding, h_halo, w_halo = self._spatial_padding()
         if h_halo is not None or w_halo is not None:
             ccl = self._ctx.ccl_manager
@@ -996,9 +999,10 @@ class VaeDownsampler(Module):
     def __init__(self, *, num_channels: int, ctx: VaeContext) -> None:
         super().__init__()
         self.conv = VaeConv2d(num_channels, num_channels, kernel_size=3, stride=2, padding=(0, 1, 0, 1), ctx=ctx)
+        self._ctx = ctx
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        return self.conv.forward(x)
+        return self.conv.forward(zero_padding(self._ctx, x))
 
 
 class VaeDownBlock(Module):

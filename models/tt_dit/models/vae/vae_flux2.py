@@ -53,6 +53,39 @@ def _use_spatial(ctx: VaeContext, preset: VaeContext) -> None:
     ctx.w_factor = preset.w_factor
 
 
+def _set_padding(
+    ctx: VaeContext,
+    *,
+    num_levels: int,
+    height: int,
+    width: int,
+    real_height: int,
+    real_width: int,
+    mask_always: bool,
+) -> None:
+    """Build ``ctx.padding`` for an input of ``height`` x ``width`` pixels whose top-left ``real_height`` x
+    ``real_width`` are real, with masks at ``num_levels`` resolutions, each twice the previous, and the
+    attention key padding at the input's."""
+    assert ctx.h_factor > 1 or ctx.w_factor > 1, "padding needs the fused group norm of a spatial split"
+    _clear_padding(ctx)
+    ctx.padding = build_padding(
+        ctx,
+        height=height,
+        width=width,
+        real_height=real_height,
+        real_width=real_width,
+        scales=[2**i for i in range(num_levels)],
+        attention_scales=[1],
+        mask_always=mask_always,
+    )
+
+
+def _clear_padding(ctx: VaeContext) -> None:
+    if ctx.padding is not None:
+        ctx.padding.deallocate()
+        ctx.padding = None
+
+
 # https://github.com/black-forest-labs/flux2/blob/6bb103559da75b67d75bf77cebba0027ba412ebc/src/flux2/autoencoder.py#L271
 class Flux2VaeDecoder(Module):
     """The FLUX.2 VAE decoder.
@@ -189,25 +222,19 @@ class Flux2VaeDecoder(Module):
         size would be decoded; the caller crops. The masks are built on the device for every level from index
         counts compared against the real size, so no program depends on it. ``mask_always`` masks also without
         padding, as a warm-up must. Eager only; ``clear_padding`` frees them."""
-        ctx = self._ctx
-        assert ctx.h_factor > 1 or ctx.w_factor > 1, "padding needs the fused group norm of a spatial split"
-        self.clear_padding()
         num_upsamples = sum(block.upsampler is not None for block in self.up_blocks)
-        ctx.padding = build_padding(
-            ctx,
+        _set_padding(
+            self._ctx,
+            num_levels=num_upsamples + 1,
             height=height,
             width=width,
             real_height=real_height,
             real_width=real_width,
-            scales=[2**i for i in range(num_upsamples + 1)],
-            attention_scales=[1],
             mask_always=mask_always,
         )
 
     def clear_padding(self) -> None:
-        if self._ctx.padding is not None:
-            self._ctx.padding.deallocate()
-            self._ctx.padding = None
+        _clear_padding(self._ctx)
 
     def _inv_normalize(self, z: ttnn.Tensor) -> ttnn.Tensor:
         s = ttnn.sqrt(self.bn_running_var.data + self.bn_eps)
@@ -266,6 +293,11 @@ class Flux2VaeEncoder(Module):
     even band per chip; before one that would get an odd band, ``forward`` gathers the activation and runs the
     remaining layers with no spatial split, then restores the context. ``conv3d_blockings`` becomes the
     context's ``VaeContext.conv3d_blockings``.
+
+    ``set_padding`` makes an encode leave zero padding at the bottom and right of its image out of the math,
+    as the decoder's does; a padded image must give every chip an even band at every downsample, since the
+    masks are keyed on the split shapes. With ``transposable`` (conv3d), ``use_transposed_kernels`` encodes a
+    transposed image with the programs of the untransposed shape.
     """
 
     def __init__(
@@ -281,8 +313,13 @@ class Flux2VaeEncoder(Module):
         use_conv3d: bool = False,
         group_norm_max_block_rows: int | None = None,
         conv3d_blockings: Mapping[tuple, tuple[int, int, int, int, int]] | None = None,
+        transposable: bool = False,
     ) -> None:
         super().__init__()
+
+        if transposable and not use_conv3d:
+            msg = "transposable needs use_conv3d"
+            raise ValueError(msg)
 
         ctx = VaeContext(
             tp_axis=parallel_config.tp_parallel.mesh_axis if parallel_config.tp_parallel is not None else None,
@@ -295,6 +332,7 @@ class Flux2VaeEncoder(Module):
             use_conv3d=use_conv3d,
             group_norm_max_block_rows=group_norm_max_block_rows,
             conv3d_blockings=dict(conv3d_blockings or {}),
+            transposable=transposable,
         )
 
         if ctx.tp_axis is not None and ctx.ccl_manager is None:
@@ -350,6 +388,33 @@ class Flux2VaeEncoder(Module):
         """Make ``preset`` (``tall_context`` or ``wide_context``) the spatial sharding of later calls."""
         _use_spatial(self._ctx, preset)
 
+    def use_transposed_kernels(self, transposed: bool) -> None:
+        """Run later calls with every conv kernel's rows and columns swapped, for a transposed image: the
+        latent is the transpose of the untransposed image's. Eager only, like ``use_context``."""
+        assert not transposed or self._ctx.transposable, "the encoder was built without transposable"
+        self._ctx.transposed = transposed
+
+    def set_padding(
+        self, *, height: int, width: int, real_height: int, real_width: int, mask_always: bool = False
+    ) -> None:
+        """Make the next ``forward`` encode an image whose latent is ``height`` x ``width`` and whose top-left
+        ``real_height`` x ``real_width`` latent pixels are real, the rest zero padding, as an unpadded image of
+        the real size would be encoded; the caller crops the latent. As ``Flux2VaeDecoder.set_padding``, with
+        the masks at every level from the latent up to the image."""
+        num_downsamples = sum(block.downsampler is not None for block in self.down_blocks)
+        _set_padding(
+            self._ctx,
+            num_levels=num_downsamples + 1,
+            height=height,
+            width=width,
+            real_height=real_height,
+            real_width=real_width,
+            mask_always=mask_always,
+        )
+
+    def clear_padding(self) -> None:
+        _clear_padding(self._ctx)
+
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """Encode an image into the mean of its latent distribution.
 
@@ -362,7 +427,7 @@ class Flux2VaeEncoder(Module):
         """
         preset = replace(self._ctx)
         try:
-            x = self.conv_in.forward(x)
+            x = self.conv_in.forward(zero_padding(self._ctx, x))
 
             for block in self.down_blocks:
                 for resnet in block.resnets:
@@ -373,12 +438,12 @@ class Flux2VaeEncoder(Module):
 
             x = self.mid_block.forward(x)
 
-            x = self.conv_norm_out.forward(x)
+            x = self.conv_norm_out.forward(zero_padding(self._ctx, x))
 
             if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
                 x = self._ctx.ccl_manager.all_gather(x, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)
 
-            x = self.conv_out.forward(x)
+            x = self.conv_out.forward(zero_padding(self._ctx, x))
             return _all_gather_hw(self._ctx, x)
         finally:
             _use_spatial(self._ctx, preset)
@@ -386,6 +451,7 @@ class Flux2VaeEncoder(Module):
     def _unsplit_if_odd_band(self, x: ttnn.Tensor) -> ttnn.Tensor:
         ctx = self._ctx
         if (ctx.h_factor > 1 and x.shape[1] % 2) or (ctx.w_factor > 1 and x.shape[2] % 2):
+            assert ctx.padding is None, "a padded image must keep an even band at every downsample"
             x = _all_gather_hw(ctx, x)
             _use_spatial(ctx, replace(ctx, h_mesh_axis=None, h_factor=1, w_mesh_axis=None, w_factor=1))
         return x
