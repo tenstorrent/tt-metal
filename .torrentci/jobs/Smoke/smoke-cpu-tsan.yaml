@@ -14,10 +14,9 @@ jobs:
       kubernetes:
         os: linux
         arch: amd64
-        # GitHub runs the cpu-only leg on ci-test (cpu-docker-image: ci-test-tag).
         image:
-          from-job: ci-test-image
-          image: ci-test
+          from-job: dev-image
+          image: dev
         resources:
           requests:
             cpu: '4'
@@ -59,10 +58,11 @@ jobs:
     steps:
       - id: smoke-cpu
         kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 10m
         shell:
           run:
             - mkdir -p test-reports
-            # GitHub's step cap (runtime_validation_merge_gate_tests.yaml: 10 min); steps have no timeout key yet.
             - >-
               TT_METAL_MOCK_CLUSTER_DESC_PATH=/usr/libexec/tt-metalium/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/wormhole_N150.yaml
-              timeout 10m /usr/bin/tt-metalium-validation-smoke --gtest_filter='*CPU_*' --gtest_output=xml:test-reports/
+              /usr/bin/tt-metalium-validation-smoke --gtest_filter='*CPU_*' --gtest_output=xml:test-reports/
