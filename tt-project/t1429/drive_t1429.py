@@ -93,6 +93,14 @@ ARMS1429 = {
     "E31": {"nodes": [0, 2, 4, 6, 8], "low": 3, "env": {"H3_SOL_ATTN": "1", "H3_SOL_COUNT_LOWRES": "1"}},
     "E32": {"nodes": [0, 2, 4, 6, 7, 8], "low": 3, "env": {"H3_SOL_ATTN": "1", "H3_SOL_COUNT_LOWRES": "1"}},
     "E42": {"nodes": [0, 2, 4, 5, 6, 7, 8], "low": 4, "env": {"H3_SOL_ATTN": "1", "H3_SOL_COUNT_LOWRES": "1"}},
+    # wave 2 (06:15 PST 12-07), after C32/C42/C62 raised the still-background flicker by 14-30%: the full-size forwards
+    # start one node higher (0.297: H32 2 of them, C33 3), E33 is C33 with Sol, K32 is C32 with a bicubic upscale (names: one capital + digits).
+    "H32": {"nodes": [0, 2, 4, 5, 7, 8], "low": 3}, "C33": {"nodes": [0, 2, 4, 5, 6, 7, 8], "low": 3},
+    "E33": {"nodes": [0, 2, 4, 5, 6, 7, 8], "low": 3, "env": {"H3_SOL_ATTN": "1", "H3_SOL_COUNT_LOWRES": "1"}},
+    "K32": {"nodes": [0, 2, 4, 6, 7, 8], "low": 3, "env": {"MINIMAX_H3_LOWRES_UPSCALE": "bicubic"}},
+    # 2 small forwards down to 0.297, then 2 full ones (0.297 -> 0.068 -> 0); E22 runs both full ones with Sol.
+    "C22": {"nodes": [0, 3, 5, 7, 8], "low": 2},
+    "E22": {"nodes": [0, 3, 5, 7, 8], "low": 2, "env": {"H3_SOL_ATTN": "1", "H3_SOL_COUNT_LOWRES": "1", "H3_SOL_DENSE_STEPS": "2"}},
 }
 ARM_KEYS = ("MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_LOWRES_UPSCALE", "H3_SOL_ATTN", "H3_SOL_DENSE_STEPS", "H3_SOL_COUNT_LOWRES")
 M601 = np.array([[65.481, 128.553, 24.966], [-37.797, -74.203, 112.0], [112.0, -93.786, -18.214]]) / 255.0
@@ -608,6 +616,7 @@ def test_t1205(mesh_device):
             want = {"MINIMAX_H3_LOWRES_STEPS": "0", "H3_SOL_ATTN": "0", **(spec.get("env") or {})}
             if spec.get("low"):
                 want.update(MINIMAX_H3_LOWRES_STEPS=str(spec["low"]), MINIMAX_H3_LOWRES_SCALE="2/3", MINIMAX_H3_LOWRES_UPSCALE="learned")
+                want.update(spec.get("env") or {})  # an arm's own upscale kind wins
             for k in ARM_KEYS:
                 os.environ.pop(k, None)
             os.environ.update(want)

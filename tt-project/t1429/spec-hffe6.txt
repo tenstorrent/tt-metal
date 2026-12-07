@@ -1,0 +1,7 @@
+ID=t1429-hffe6
+TASK=t1429
+CONFIG=t1429-hffe6
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1429
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1429/run1429.sh 74d30a3909cd40dedd637b3e458001c13a5e30f0 hffe6 570 ex4s-n243-S-e-s44,ex4s-n243-H32-e-s44,ex4s-n243-C33-e-s44,ex4s-n243-K32-e-s44,ex4s-n243-C22-e-s44,ex4s-n243-E31-e-s44,ex4s-n243-E32-e-s44,ex4s-n243-E22-e-s44,ex4s-n243-E33-e-s44,ex4s-n243-E42-e-s44 ex4s-n243-E31-e-s44-r1,ex4s-n243-E22-e-s44-r1,ex4s-n243-E32-e-s44-r1,ex4s-n243-H32-e-s44-r1,ex4s-n243-C33-e-s44-r1,ex4s-n243-S-e-s44-r1

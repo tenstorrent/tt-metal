@@ -1,0 +1,7 @@
+ID=t1429-hffm2
+TASK=t1429
+CONFIG=t1429-hffm2
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1429
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1429/run1429.sh 74d30a3909cd40dedd637b3e458001c13a5e30f0 hffm2 570 mos-n243-S-t-s44,mos-n243-H32-t-s44,mos-n243-C33-t-s44,mos-n243-K32-t-s44,mos-n243-C22-t-s44,mos-n243-E31-t-s44,mos-n243-E32-t-s44,mos-n243-E22-t-s44 mos-n243-E22-t-s44-r1,mos-n243-H32-t-s44-r1
