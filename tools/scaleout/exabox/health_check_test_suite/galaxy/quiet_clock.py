@@ -11,12 +11,17 @@ ub0_repro.py's end-of-run go_long_idle does) and polls every chip's tt_aiclk unt
 only from there. The wait is capped at 5 min (healthy chips: under 1 s, go_long_idle's 0.34-0.39 s for
 32 chips). A chip still above 800 MHz then is one QUIET FAIL line (a finding) naming it by BDF and tray 1-4 with its last
 reading; the quiet and the run go on without it, and later quiets of the same process do not wait for it again.
-After a quiet taken with the mesh open, busy() asks every chip for its busy clock again (AICLK_GO_BUSY, ARC 0x52, what
-tt-metal's mesh open sends), so the next load runs at full clock, and logs every chip's clock at the load start.
-Nothing here reads or changes a power limit: only the two clock-state messages and sysfs clock reads.
+With the mesh open, tt-umd holds this process's max-clock vote in the driver (the power state ioctl on its device fds),
+and the firmware keeps a chip at full clock while any vote stands, whatever 0x54 says. So the idle request first drops
+that vote (kmd_vote), as tt-umd's own idle clock state does.
+After a quiet taken with the mesh open, busy() puts the vote back (AICLK_GO_BUSY, ARC 0x52, to a chip with no vote to
+restore), so the next load runs at full clock, and logs every chip's clock at the load start.
+Nothing here reads or changes a power limit: only the max-clock vote, the two clock-state messages and sysfs clock reads.
 """
+import fcntl
 import json
 import os
+import struct
 import subprocess
 import sys
 import time
@@ -32,6 +37,9 @@ SAY_S = 30.0  # a progress line naming the chips still above idle (the broker re
 POLL_S = 0.25
 BUSY_WAIT_S = 5.0  # after GO_BUSY: wait at most this long for the clocks to rise, then log them
 SEND_TIMEOUT_S = 60.0
+SET_POWER_STATE = (0xFA << 8) | 15  # _IO(TENSTORRENT_IOCTL_MAGIC, 15)
+POWER_BUSY, POWER_IDLE = 0xF, 0xE  # tt-umd's 4 power flags: max AI clock, MRISC PHY, Tensix, L2CPU; idle drops max
+DEV_DIR = os.path.join("/dev", "tenstorrent")
 
 
 def sysfs_aiclk(cid):
@@ -63,6 +71,28 @@ def send_batch(cids, code):
         except Exception as e:  # noqa: BLE001
             r["error"] = f"{type(e).__name__}: {str(e)[:120]}"
         print("ARC " + json.dumps(r), flush=True)
+
+
+def kmd_vote(cids, busy):
+    """Set this process's max-clock vote on each chip, as tt-umd's clock state does: the power state ioctl on each of
+    its read-write DEV_DIR/<chip> fds (tt-umd's device fds; its read-only ones carry no vote). Returns the chips set; a
+    chip with no such fd, or a driver without the ioctl, is left out."""
+    want, done = set(cids), set()
+    arg = struct.pack("<IIBBH14H", 40, 0, 0, 4, POWER_BUSY if busy else POWER_IDLE, *[0] * 14)
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            dev = os.readlink(f"/proc/self/fd/{fd}")
+            name = os.path.basename(dev)
+            if os.path.dirname(dev) != DEV_DIR or not name.isdigit() or int(name) not in want:
+                continue
+            with open(f"/proc/self/fdinfo/{fd}") as f:
+                mode = next(int(line.split()[1], 8) for line in f if line.startswith("flags:")) & os.O_ACCMODE
+            if mode == os.O_RDWR:
+                fcntl.ioctl(int(fd), SET_POWER_STATE, arg)
+                done.add(int(name))
+        except (OSError, StopIteration, ValueError):
+            continue
+    return done
 
 
 def arc_send(cids, code, timeout_s=SEND_TIMEOUT_S):
@@ -118,7 +148,8 @@ def grouped(clocks):
 
 
 class QuietClock:
-    """ids: {chip id: PCI address}. read(chip) -> MHz or None; send(chips, code) -> dict; say(line) logs one line;
+    """ids: {chip id: PCI address}. read(chip) -> MHz or None; send(chips, code) -> dict; vote(chips, busy) -> chips
+    set (kmd_vote); say(line) logs one line;
     tick(what), if given, is called on each poll (a heartbeat for the stage's watchdog). Each settle() is one dict in
     self.log (the result JSON / rows keep it)."""
 
@@ -127,13 +158,14 @@ class QuietClock:
         ids,
         read=sysfs_aiclk,
         send=arc_send,
+        vote=kmd_vote,
         say=print,
         tick=None,
         cap_s=CAP_S,
         clock=time.monotonic,
         sleep=time.sleep,
     ):
-        self.ids, self.read, self.send, self.say, self.tick = dict(ids), read, send, say, tick
+        self.ids, self.read, self.send, self.vote, self.say, self.tick = dict(ids), read, send, vote, say, tick
         self.cap_s, self.clock, self.sleep = cap_s, clock, sleep
         self.stuck = {}  # chip -> its last MHz: named in a QUIET FAIL, not waited for again
         self.log = []
@@ -156,6 +188,7 @@ class QuietClock:
         hot = self.hot(clocks)
         rec = dict(label=label, chips=len(self.ids), requested=len(hot), cap_s=self.cap_s)
         if hot:
+            self.vote(hot, False)
             r = self.send(hot, MSG_GO_LONG_IDLE)
             if r.get("failed") or r.get("error"):
                 rec["send"] = r
@@ -206,10 +239,13 @@ class QuietClock:
         return rec
 
     def busy(self, label):
-        """After a quiet with the mesh open: the busy request to every chip still on the bus (the next load runs at
-        full clock), a short wait for the clocks to rise, then every chip's clock at the load start, logged."""
+        """After a quiet with the mesh open: the max-clock vote back on every chip still on the bus, the busy request
+        to a chip with no vote to restore (the next load runs at full clock), a short wait for the clocks to rise, then
+        every chip's clock at the load start, logged."""
         on = [c for c, v in self.clocks().items() if alive(v)]
-        r = self.send(on, MSG_GO_BUSY) if on else dict(sent=0, failed=[])
+        voted = self.vote(on, True)
+        rest = [c for c in on if c not in voted]
+        r = self.send(rest, MSG_GO_BUSY) if rest else dict(sent=0, failed=[])
         t0 = self.clock()
         while True:
             clocks = self.clocks()
