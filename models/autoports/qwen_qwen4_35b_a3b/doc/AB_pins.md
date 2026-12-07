@@ -142,3 +142,33 @@ continuing chunk without its PLE carry (port item 4).
 - Hours: estimate 1-2 h (kernels + validation) + 4-8 h (serving). Actual: ~2.2 h in total from 10:50Z, including a
   35 min build at the pin and a ~30 min build at the base for the A/B. Prefix caching (+6-10 h) and packaging are not
   started.
+
+## Rebase onto b6e2aeb663c and served speed at 1 user (13:20Z)
+
+Rebase: the series after the compat commits, rebased onto qwen4-ab b6e2aeb663c. The one conflict was in
+tt/generator_vllm.py, where `_bucket_extra_bytes` (buckets) and `_plugin_has_mamba_state` / `_STATE_IN_MODEL` were added
+at the same place; both are kept. The buckets code keeps the GDN state in the shared DeviceState and spills the PLE
+ring through the host. State-in-model adds only the host-side `ple_slot` (prefill chunk carry) and a spec filter, so
+the two are independent. Checks:
+- tests/serving (host only): 14 passed, with QWEN4_STATE_IN_MODEL auto and with 1.
+- test_prefill_warm_cpu: PASS.
+- test_state_in_model on p05t02 (pins, rebased folder): ALL PASS.
+- Served with buckets (below): probe 10/10.
+
+Served B=1 speed: 84 tok/s at the pins, the same as base on a `--max-num-seqs 8` server (step logs):
+
+| server | served step, 1 active user | tok/s |
+|---|---|---|
+| base, max-num-seqs 8 (final_b8_172032) | 11.78 ms, B=8 trace | 84.8 |
+| pins, max-num-seqs 8 (smoke4) | 11.97 ms, B=8 trace | 84.2 |
+| base, max-num-seqs 1 (20261204T231113) | 6.55 ms, B=1 trace | 152 |
+| pins, max-num-seqs 8 + QWEN4_DECODE_BUCKETS=1 (bk1) | B=1 stack after the down switch | 159 |
+
+Model call (async submit) is 0.15 ms per step in every run, and async decode overlap is on. Block size 1024,
+state-in-model and the plugin version are not the cause. The 153 tok/s figure came from a B=1 server. A B=8 server
+replays the B=8 trace for one user (10.4 ms on the device + ~1.5 ms host gap).
+Fix: QWEN4_DECODE_BUCKETS=1 (in the rebased series; the pinned plugin honours `tt_supported_decode_batch_sizes`). It
+gives 159 tok/s at 1 user and 322 total at B=8. Open, a buckets item and not a pin item: served_check batched_equals_solo
+and solo_repeat_equal FAIL with buckets on. The B=8 -> B=1 down switch (after QWEN4_BUCKET_HYST=32 steps) moves a solo
+request to the B=1 stack, which is not bit-identical to B=8, and the switch step varies between runs. bk_t2 (buckets
+test at base) also fails ("43 device buffers alive before trace replay").

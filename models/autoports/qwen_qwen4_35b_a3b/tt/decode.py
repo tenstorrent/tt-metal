@@ -297,7 +297,7 @@ class DecodeStack:
                 print(f"[park] saved {list(t.shape)} {t.dtype} shard {list(shard) if shard else None}"
                       f"{' (pooled)' if id(t) in pooled else ''}", flush=True)  # fmt: skip
             recs.append(dict(old=t, addr=int(t.buffer_address()), spec=(t.shape, t.dtype, t.layout, mc, t.tile),
-                             host=host))  # fmt: skip
+                             host=host, tspec=t.spec))  # fmt: skip
         ttnn.synchronize_device(self.mesh)
         for r in recs:
             ttnn.deallocate(r["old"], force=True)
@@ -325,6 +325,7 @@ class DecodeStack:
 
         prof = os.environ.get("QWEN4_RESTORE_PROF", "0") == "1"
         zcache = os.environ.get("QWEN4_RESTORE_ZERO_CACHE", "0") == "1"
+        nozero = os.environ.get("QWEN4_RESTORE_NOZERO", "0") == "1"
         pt = dict(
             zeros=0.0,
             place=0.0,
@@ -350,7 +351,12 @@ class DecodeStack:
         for r in sorted(recs, key=lambda r: -r["addr"]):
             shape, dt, lay, mc, tile = r["spec"]
             t1 = _t.time()
-            if r["host"] is None:  # scratch: zeros with the same tile / dtype
+            # QWEN4_RESTORE_NOZERO=1: scratch (pooled, written before it is read each step) is only allocated at its
+            # address (same TensorSpec), not uploaded: its contents are whatever the L1 holds, as after any step
+            alloc_only = r["host"] is None and nozero
+            if alloc_only:
+                pass
+            elif r["host"] is None:  # scratch: zeros with the same tile / dtype
                 # QWEN4_RESTORE_ZERO_CACHE=1: the same host zeros across park / restore cycles (same contents uploaded)
                 zkey = (
                     id(self.mesh),
@@ -372,7 +378,10 @@ class DecodeStack:
             t2 = _t.time()
             pt["zeros"] += t2 - t1
             for _ in range(64):
-                t = ttnn.to_device(r["host"], self.mesh, memory_config=mc)
+                if alloc_only:
+                    t = ttnn.allocate_tensor_on_device(r["tspec"], self.mesh)
+                else:
+                    t = ttnn.to_device(r["host"], self.mesh, memory_config=mc)
                 a = int(t.buffer_address())
                 if a == r["addr"]:
                     break
