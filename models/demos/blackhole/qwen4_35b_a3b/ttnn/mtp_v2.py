@@ -29,6 +29,7 @@ resolved token row (same ops, no mid-stage read, no new sync); only the last pai
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import os
 import time
@@ -39,7 +40,8 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
@@ -117,8 +119,67 @@ def read0_cadence() -> int:
 
 
 def v2_absorb_on() -> bool:
-    """``QWEN4_V2_ABSORB=1`` (default OFF until the ring G1' + A/B): the V2 round's HC writes ride on the next HC read (``hc_chain.HcChain``) when ``QWEN4_HC_ABSORB`` is on too."""
+    """``QWEN4_V2_ABSORB=1``: the V2 round's HC writes ride on the next HC read (``hc_chain.HcChain``) when ``QWEN4_HC_ABSORB`` is on too.  The raw flag is OFF; ``ModelOptions.best()`` / the demo turn it on for
+    2 <= B <= 16 at k = 1 (``model.apply_lever_defaults``, D-226; ``QWEN4_V2_ABSORB=0`` opts out)."""
     return os.environ.get("QWEN4_V2_ABSORB", "0") == "1"
+
+
+FEED_PIECES = ("c1", "c2", "c3", "c4")
+
+
+def feed_levels() -> frozenset:
+    """``QWEN4_V2_FEED_THREAD`` (default off, D-184): ``1`` = every piece, or a comma list of
+      c1  the GDN commit's address check runs in the verdict wait instead of between the verdict and the commit launch (same check, every round);
+      c2  the PLE n-gram hash + pread gather of the next round runs in a worker thread (numpy + ``os.preadv`` only), started right after ``commit`` returns, joined by the PLE feed;
+      c3  the next round's QSA lane tables and PLE one-hot masks are built by the same worker (the ttnn feeds stay on the main thread);
+      c4  the loop glue of ``generate_mtp`` without per-user tensor indexing.
+    Bytes uploaded are identical to the serial path (host test); a worker failure or a join timeout aborts the round."""
+    v = os.environ.get("QWEN4_V2_FEED_THREAD", "0")
+    if v == "0":
+        return frozenset()
+    pieces = FEED_PIECES if v == "1" else tuple(v.split(","))
+    if not pieces or any(x not in FEED_PIECES for x in pieces):
+        raise ValueError(f"QWEN4_V2_FEED_THREAD must be 0, 1 or a comma list of {FEED_PIECES}, got {v!r}")
+    return frozenset(pieces)
+
+
+FEED_JOIN_TIMEOUT_S = (
+    30.0  # a worker job that takes longer than this (a cold PLE table at worst) is a failure, not a wait
+)
+
+
+class FeedWorker:
+    """Two worker threads for the host halves of the next round's feeds.  A job is numpy / torch / ``os.preadv`` only: NO ttnn call ever runs off the main thread."""
+
+    def __init__(self):
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="v2feed")
+
+    def submit(self, fn, *args):
+        return self._pool.submit(fn, *args)
+
+    def close(self):
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+
+def join_feed(fut, what: str):
+    """The result of a worker job; its exception is re-raised here, a timeout is a RuntimeError (never a silent serial fallback)."""
+    try:
+        return fut.result(timeout=FEED_JOIN_TIMEOUT_S)
+    except concurrent.futures.TimeoutError:
+        raise RuntimeError(f"V2 feed worker: {what} not finished after {FEED_JOIN_TIMEOUT_S} s") from None
+
+
+@dataclass
+class FeedPrefetch:
+    """The next round's worker jobs (``MtpV2Model.prefetch_feeds``); ``key`` = what they were built for."""
+
+    key: tuple
+    lanes: object = None  # per layer: ``lane_pos_hosts`` or None
+    taps: object = None  # (tap_hosts, write0_host)
+    ple: object = None  # (rows, ctx_after)
+
+    def futures(self):
+        return [f for f in (self.lanes, self.taps, self.ple) if f is not None]
 
 
 def effective_dead_rows(mode: str, B: int) -> str:
@@ -146,6 +207,20 @@ def check_gate_rows(mode: str, B: int, warn: bool = True) -> None:
     if eff == "off" and warn and 2 * B < ROWS:
         logger.warning(
             "QWEN4_HC_GATE_ROWS=1 with v2_dead_rows='off': the dead rows route junk through the MoE and may raise the busiest-chip expert count (perf only); use v2_dead_rows='moe'"
+        )
+
+
+def check_absorb_fits(chain_on: bool) -> None:
+    """Audit-2 F1: the V2 round with the absorbed HC chain AND R' in L1 (``QWEN4_HC_R_L1=1``) fits only with ``QWEN4_GDN_DEPTH_IN_ITEMS=1``.  The L1 above the GDN step CBs has 2,112 B left in the V2
+    round (133,184 B with DEPTH), one R' is 6,144 B per bank: without DEPTH the first GDN step after the first absorbed read throws a static-CB clash (loud, costs a window slot): ValueError at build.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_step import DEPTH_IN_ITEMS_ENV, depth_in_items_enabled
+
+    if chain_on and model_build.r_mem() is not model_build.DRAM and not depth_in_items_enabled():
+        raise ValueError(
+            f"QWEN4_V2_ABSORB=1 with QWEN4_HC_R_L1=1 needs {DEPTH_IN_ITEMS_ENV}=1 (the V2 round leaves 2,112 B above the GDN step CBs, one R' is 6,144 B per bank: "
+            f"static-CB clash at the first GDN step): set {DEPTH_IN_ITEMS_ENV}=1 or unset QWEN4_HC_R_L1"
         )
 
 
@@ -281,15 +356,23 @@ class PleLaneRing:
             return
         _upload(torch.zeros(SLOTS, STREAMS, ROWS, HIDDEN), self.ring)
 
-    def set_taps(self, pos):
+    def tap_hosts(self, pos):
+        """The host tensors of ``set_taps`` (numpy / torch only: a worker thread may build them)."""
         pos = np.asarray(pos, dtype=np.int64)
+        return [[self._onehot(pos + (c + DIL * j + self.slot_offset)) for j in range(3)] for c in range(2)]
+
+    def write0_host(self, pos):
+        return self._onehot(np.asarray(pos, dtype=np.int64))
+
+    def set_taps(self, pos, hosts=None):
+        hosts = self.tap_hosts(pos) if hosts is None else hosts
         for c in range(2):
             for j in range(3):
-                _upload(self._onehot(pos + (c + DIL * j + self.slot_offset)), self.tap_masks[c][j])
+                _upload(hosts[c][j], self.tap_masks[c][j])
 
-    def set_write0(self, pos):
+    def set_write0(self, pos, host=None):
         """The commit's write mask of row 0 depends on the positions only: fed with the taps, before the stages, so it is off the critical path between the verdict and the commit."""
-        _upload(self._onehot(np.asarray(pos, dtype=np.int64)), self.write_masks[0])
+        _upload(self.write0_host(pos) if host is None else host, self.write_masks[0])
 
     def set_write1(self, pos, acc):
         _upload(self._onehot([int(p) + 1 if a else None for p, a in zip(pos, acc)]), self.write_masks[1])
@@ -400,25 +483,43 @@ class MtpV2Model(Qwen4Model):
     phase_s = (
         None  # WP7a: a dict {phase: [seconds]} turns on the per-phase host timing of ``round`` / ``commit`` (harness)
     )
+    _prefetch = None  # ``FeedPrefetch`` of the next round (``QWEN4_V2_FEED_THREAD`` c2 / c3), consumed by its ``round``
+    _worker = None  # ``FeedWorker``, created by the first prefetch
+    _addr_checked = False  # this round's ``GdnCommit.check_addresses`` already ran in the verdict wait (``QWEN4_V2_FEED_THREAD=c1``): ``commit`` skips it
     _pending = False  # a round ran and is not committed yet: ``commit`` is NOT idempotent (it rolls the GDN ring roles / flips ``sel``), see ``round`` / ``commit``
 
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
         phase("v2_init_start")
         o0 = kw.get("options")
+        self.v2_absorb = (
+            v2_absorb_on()
+        )  # audit-2 F6: ONE read per model build (eager passes and captures of a stage must agree; an env flip mid-process changes nothing)
         if o0 is not None and o0.mtp_lanes:
             check_gate_rows(
                 o0.v2_dead_rows, o0.live
             )  # before the layers are built (the gate flag is read at layer build)
+            check_absorb_fits(o0.hc_absorb and self.v2_absorb)  # (F1) before the build as well
         super().__init__(*a, **kw)
         phase("v2_base_model_built")
         o = self.opts
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as _mb
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
+
+        phase(
+            "v2_absorb_effective",
+            chain=bool(o.hc_absorb and self.v2_absorb and all(hasattr(l, "hc_read_absorbed") for l in self.layers)),
+            hc_absorb=bool(o.hc_absorb),
+            v2_absorb=bool(self.v2_absorb),
+            r_mem="DRAM" if _mb.r_mem() is _mb.DRAM else "L1",
+            qsa_live_lanes=qsa_flag.live_lanes_on(),
+        )  # what the stage traces are built with (D-226: the demo's lever defaults must reach the build)
         if not o.mtp_lanes:
             raise ValueError("MtpV2Model needs ModelOptions(mtp_lanes=True)")
         if o.device_feed or o.early_positions:
             raise ValueError("the MTP round feeds its ids from the host (device_feed / early_positions off)")
         B = o.live
-        self.B, self.h = B, o.mtp_pair_users or B // 2
+        self.B, self.h = B, pair_users(B, o.mtp_pair_users)
         pairs = None
         if getattr(
             self.parts, "multi", False
@@ -449,6 +550,7 @@ class MtpV2Model(Qwen4Model):
             )
             phase("gdn_commit_constructed", layers=self.committer.layers)
         self.draft = (draft_factory or MtpDraft)(self.build, self.parts)
+        page_cache.drop_noted()  # QWEN4_DROP_WEIGHT_CACHE=1: the MTP layer's weight files too
         phase("v2_draft_built")
         self.draft.layer.enable_v2(self.v2)
         if self.v2.dead_rows == "moe":
@@ -475,6 +577,7 @@ class MtpV2Model(Qwen4Model):
         self.draft.moe_hook = None if log is None else log.record
 
     def reset_state(self):
+        self._drop_prefetch()
         super().reset_state()
         self._pending = False
         self.draft.reset()
@@ -491,8 +594,8 @@ class MtpV2Model(Qwen4Model):
         if st.name == "P":
             R = self._ple(R)
         chain = HcChain(
-            self.opts.hc_absorb and v2_absorb_on() and all(hasattr(l, "hc_read_absorbed") for l in self.layers)
-        )  # QWEN4_HC_ABSORB + QWEN4_V2_ABSORB: the write rides on the next read
+            self.opts.hc_absorb and self.v2_absorb and all(hasattr(l, "hc_read_absorbed") for l in self.layers)
+        )  # QWEN4_HC_ABSORB + QWEN4_V2_ABSORB (read once at construction): the write rides on the next read
         for i in st.layers:
             if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
                 R = self._ple(chain.flush(R))
@@ -539,21 +642,42 @@ class MtpV2Model(Qwen4Model):
         p.copy_into(R, self.R_buf)
 
     # ---- host feeds -------------------------------------------------------------------------------------------------------------------
-    def _feed_positions(self, pos):
+    def _lane_pos_list(self, pos):
         lp = lane_positions(pos, self.B, self.h)
         if self.lane_mutation:
             lp[lane_row(0, 1, 0)] += self.lane_mutation
             lp[lane_row(0, 1, 1)] += self.lane_mutation
-        pd, pairs = self.v2.pd, self.feed_pairs or self.pairs
-        for layer in self.layers:
-            layer.set_lane_pos(lp, pd, pairs)
-        self.draft.layer.set_lane_pos(lp, pd, pairs)
+        return lp
 
-    def _feed_ple_round(self, x: torch.Tensor, d: torch.Tensor) -> np.ndarray:
-        """As ``MtpModel._feed_ple_round``: host rows of the x tokens (lane u) and the d tokens (lane u of the second call); returns the contexts after 0 / 1 / 2 tokens."""
+    def _feed_positions(self, pos, prepared=None):
+        """``prepared`` = ``_prep_lanes`` of the same positions (a worker built the host tables); else every layer builds inline."""
+        lp = self._lane_pos_list(pos)
+        pd, pairs = self.v2.pd, self.feed_pairs or self.pairs
+        for i, layer in enumerate([*self.layers, self.draft.layer]):
+            if prepared is None:
+                layer.set_lane_pos(lp, pd, pairs)
+            else:
+                layer.set_lane_pos(lp, pd, pairs, hosts=prepared[i])
+
+    def _prep_lanes(self, pos):
+        """Worker job: the host half of ``_feed_positions`` (no ttnn call)."""
+        lp = self._lane_pos_list(pos)
+        pd, pairs = self.v2.pd, self.feed_pairs or self.pairs
+        return [layer.lane_pos_hosts(lp, pd, pairs) for layer in [*self.layers, self.draft.layer]]
+
+    @staticmethod
+    def _ple_lookup(host, toks: np.ndarray, contexts: np.ndarray):
+        """Worker job: n-gram ids + pread gather of the round's rows (``contexts`` is a private copy)."""
+        return host.table.lookup_tokens_lanes(toks, contexts)
+
+    def _feed_ple_round(self, x: torch.Tensor, d: torch.Tensor, looked=None) -> np.ndarray:
+        """As ``MtpModel._feed_ple_round``: host rows of the x tokens (lane u) and the d tokens (lane u of the second call); returns the contexts after 0 / 1 / 2 tokens.
+        ``looked`` = the ``_ple_lookup`` result of a worker (same tokens, same contexts)."""
         host, n = self.parts.ple_host, x.numel()
-        toks = torch.stack([x, d], dim=1).numpy().astype(np.int64)
-        rows, ctx_after = host.table.lookup_tokens_lanes(toks, host.contexts[:n])
+        if looked is None:
+            toks = torch.stack([x, d], dim=1).numpy().astype(np.int64)
+            looked = host.table.lookup_tokens_lanes(toks, host.contexts[:n])
+        rows, ctx_after = looked
         for r, buf in enumerate((self.ple_rows, self.ple_rows2)):
             st = torch.zeros(self.opts.users, rows.shape[2], dtype=torch.int16)
             st[:n] = torch.from_numpy(np.ascontiguousarray(rows[:, r]))
@@ -576,6 +700,47 @@ class MtpV2Model(Qwen4Model):
         row = torch.zeros(self.opts.users, dtype=torch.int64)
         row[: self.B], row[self.B : 2 * self.B] = lane0, lane1
         self.parts.upload_token_row(row, self.forced_row)
+
+    def _feed_key(self, x, d, pos) -> tuple:
+        n = len(x)
+        ctx = self.parts.ple_host.contexts[:n].tobytes() if self.uses_ple else b""
+        return (np.asarray(x).tobytes(), np.asarray(d).tobytes(), np.asarray(pos, dtype=np.int64).tobytes(), ctx)
+
+    def prefetch_feeds(self, x: torch.Tensor, d: torch.Tensor, pos) -> None:
+        """``QWEN4_V2_FEED_THREAD`` c2 / c3: start the worker jobs of the NEXT round ``round(x, d, pos)``.  Call it right after ``commit`` returned (the worker never runs while the commit
+        trace is launched) and after the PLE contexts of that round are set; ``round`` joins the jobs and checks it is the round they were built for.
+        """
+        lv = feed_levels()
+        if not lv & {"c2", "c3"}:
+            return
+        if self._prefetch is not None:
+            raise RuntimeError("MtpV2Model.prefetch_feeds: the previous prefetch was not consumed")
+        x, d, pos = torch.as_tensor(x).clone(), torch.as_tensor(d).clone(), np.asarray(pos, dtype=np.int64).copy()
+        self._worker = self._worker or FeedWorker()
+        w, pre = self._worker, FeedPrefetch(self._feed_key(x, d, pos))
+        if "c3" in lv:
+            pre.lanes = w.submit(self._prep_lanes, pos)
+        if "c2" in lv and self.uses_ple:
+            host = self.parts.ple_host
+            toks = torch.stack([x, d], dim=1).numpy().astype(np.int64)
+            pre.ple = w.submit(self._ple_lookup, host, toks, host.contexts[: len(x)].copy())
+        if "c3" in lv and self.uses_ple:
+            pre.taps = w.submit(lambda p: (self.ple_lane.tap_hosts(p), self.ple_lane.write0_host(p)), pos)
+        self._prefetch = pre
+
+    def _take_prefetch(self, x, d, pos):
+        pre, self._prefetch = self._prefetch, None
+        if pre is not None and pre.key != self._feed_key(x, d, pos):
+            raise RuntimeError(
+                "MtpV2Model.round: the prefetched feeds were built for another round (tokens, positions or PLE contexts differ)"
+            )
+        return pre
+
+    def _drop_prefetch(self) -> None:
+        """Forget the pending prefetch (the round it was for will not run); its jobs finish first so no worker touches the PLE table after this returns."""
+        pre, self._prefetch = self._prefetch, None
+        if pre is not None:
+            concurrent.futures.wait(pre.futures(), timeout=FEED_JOIN_TIMEOUT_S)
 
     def _ph(self, name: str, t0: float) -> float:
         t1 = time.perf_counter()
@@ -602,19 +767,31 @@ class MtpV2Model(Qwen4Model):
         pos = np.asarray(pos, dtype=np.int64)
         if int(pos.max()) + 2 > self.opts.context:
             raise ValueError(f"position {int(pos.max())} + 2 exceeds the context {self.opts.context}")
+        pre = self._take_prefetch(x, d, pos)
         tp = time.perf_counter()
         ids = torch.zeros(users, dtype=torch.int64)
         ids[:n], ids[B : B + n] = x, d
         self.parts.upload_ids(ids, self.ids4)
         tp = self._ph("ids", tp)
-        self._feed_positions(pos)
+        if pre is None or pre.lanes is None:
+            self._feed_positions(pos)
+        else:
+            self._feed_positions(pos, join_feed(pre.lanes, "the lane tables"))
         tp = self._ph("lane_pos", tp)
         ctx_after = None
         if self.uses_ple:
-            ctx_after = self._feed_ple_round(x, d)
+            if pre is None or pre.ple is None:
+                ctx_after = self._feed_ple_round(x, d)
+            else:
+                ctx_after = self._feed_ple_round(x, d, join_feed(pre.ple, "the PLE rows"))
             tp = self._ph("ple_rows", tp)
-            self.ple_lane.set_taps(pos)
-            self.ple_lane.set_write0(pos)
+            if pre is None or pre.taps is None:
+                self.ple_lane.set_taps(pos)
+                self.ple_lane.set_write0(pos)
+            else:
+                taps, write0 = join_feed(pre.taps, "the PLE masks")
+                self.ple_lane.set_taps(pos, taps)
+                self.ple_lane.set_write0(pos, write0)
             self._write0_pos = pos.copy()
             tp = self._ph("ple_taps", tp)
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
@@ -626,6 +803,12 @@ class MtpV2Model(Qwen4Model):
         finally:
             self._forced = self._bypass = False
         tp = self._ph("stages_launch", tp)
+        self._addr_checked = False
+        if (
+            self.committer is not None and "c1" in feed_levels()
+        ):  # the host idles until the verdict: the ~210 address reads of the GDN commit run now (counted in read_wait)
+            self.committer.check_addresses()
+            self._addr_checked = True
         y, dd = self._read_verdict_rows()
         self._ph("read_wait", tp)
         self.stats["steps"] += 1
@@ -663,8 +846,8 @@ class MtpV2Model(Qwen4Model):
                 y, dd = self._read_rows_checked(pending)
             else:
                 y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
-                dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
-        return y, dd
+                dd = self.draft.read_rows(self.chip)
+        return y, self.draft.ids_of(dd)  # K5: a pruned draft head resolves PRUNED rows (identity without QWEN4_K5_SET)
 
     read0 = (
         0  # QWEN4_V2_READ0 cadence N (0 = off); a class default: the Vk subclass and host-test fakes never run __init__
@@ -724,7 +907,11 @@ class MtpV2Model(Qwen4Model):
         else:
             if self.v2.mutate_ring:
                 raise ValueError("the ring mutation sanity needs the per-layer commit (unset QWEN4_GDN_COMMIT)")
-            self.committer.set_accept(acc)
+            if self._addr_checked:  # checked in this round's verdict wait (c1)
+                self.committer.set_accept(acc, check=False)
+            else:
+                self.committer.set_accept(acc)
+            self._addr_checked = False
             if steps <= 3:
                 phase("commit_accept_uploaded", n=steps - 1)
         if self.ple_lane is not None:
@@ -770,6 +957,10 @@ class MtpV2Model(Qwen4Model):
         return (rnd, com, rnd_min, com_min) if with_min else (rnd, com)
 
     def close(self):
+        self._drop_prefetch()
+        if self._worker is not None:
+            self._worker.close()
+            self._worker = None
         if self._cm is not None:
             self.driver.release(self._cm)
             self._cm = None
@@ -856,22 +1047,38 @@ class MtpV2Model(Qwen4Model):
         emitted = [[int(x[u])] for u in range(B)]
         tr = time.perf_counter()
         rounds = []
-        while min(len(e) for e in emitted) < new_tokens:
-            if draft_hook is not None:
-                d = draft_hook(len(rounds), emitted, d)
+        glue4 = "c4" in feed_levels()  # QWEN4_V2_FEED_THREAD c4: one tolist per row instead of 4 tensor reads per user
+        more = lambda: min(len(e) for e in emitted) < new_tokens  # noqa: E731
+        if (
+            draft_hook is not None and more()
+        ):  # (the hook runs once per round that runs, at the end of the previous round: the prefetch needs the final d)
+            d = draft_hook(0, emitted, d)
+        while more():
             ro, ctx_after = self.round(x, d, pos)
             acc = (ro.y0 == d).numpy()
-            self.commit(pos, acc)
             adv = 1 + acc.astype(np.int64)
-            for u in range(B):
-                emitted[u].extend((int(ro.y0[u]), int(ro.y1[u])) if acc[u] else (int(ro.y0[u]),))
-            x = torch.where(torch.as_tensor(acc), ro.y1, ro.y0)
-            d = torch.where(torch.as_tensor(acc), ro.d1, ro.d0)
+            at = torch.as_tensor(acc)
+            nx, nd, npos = torch.where(at, ro.y1, ro.y0), torch.where(at, ro.d1, ro.d0), pos + adv
             if host is not None:
                 host.contexts[:B] = ctx_after[np.arange(B), adv]
-            rounds.append(dict(pos=pos.tolist(), acc=acc.tolist()))
+            self.commit(pos, acc)
+            if draft_hook is None:  # (with a hook the prefetch follows it, below)
+                self.prefetch_feeds(nx, nd, npos)  # c2 / c3: after the commit launch; no-op without the flag
+            if glue4:
+                y0l, y1l, accl = ro.y0.tolist(), ro.y1.tolist(), acc.tolist()
+                for u in range(B):
+                    emitted[u].extend((y0l[u], y1l[u]) if accl[u] else (y0l[u],))
+                rounds.append(dict(pos=pos.tolist(), acc=accl))
+            else:
+                for u in range(B):
+                    emitted[u].extend((int(ro.y0[u]), int(ro.y1[u])) if acc[u] else (int(ro.y0[u]),))
+                rounds.append(dict(pos=pos.tolist(), acc=acc.tolist()))
             if on_round is not None:
                 on_round(rounds[-1], ro)
-            pos = pos + adv
+            x, d, pos = nx, nd, npos
+            if draft_hook is not None and more():
+                d = draft_hook(len(rounds), emitted, d)
+                self.prefetch_feeds(x, d, pos)
+        self._drop_prefetch()  # the round after the last one will not run
         self.final_chip_check()
         return V2Result([e[:new_tokens] for e in emitted], rounds, prefill_s, time.perf_counter() - tr)

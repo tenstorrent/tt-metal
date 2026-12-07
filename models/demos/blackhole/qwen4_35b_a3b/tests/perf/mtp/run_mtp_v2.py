@@ -23,6 +23,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[7]
 os.chdir(REPO)
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
 ACC = Path("/home/ttuser/ssinghal/qwen4_program/b5/b5-model/acc")
 
@@ -38,6 +39,7 @@ faulthandler.register(
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
+from cells_util import ref_rows  # noqa: E402
 
 import ttnn  # noqa: E402
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M  # noqa: E402
@@ -90,6 +92,15 @@ def gsm_group(variant: str, g: int, B: int):
 
 
 def batch_prompts(a, batch):
+    ps = _batch_prompts(a, batch)
+    if getattr(
+        a, "dup_prompt", False
+    ):  # --dup-prompt: every user gets prompt 0 (B = 2 dup prompt = the B = 1 cost proxy: same experts, same SPMD programs)
+        ps = [ps[0]] * a.live
+    return ps
+
+
+def _batch_prompts(a, batch):
     if batch == "random":
         g = torch.Generator().manual_seed(a.seed)
         return torch.randint(0, CFG.vocab_size, (a.live, a.prompt_len), generator=g).tolist()
@@ -130,7 +141,19 @@ def spreads(rounds, B):
 def run_g1(mesh, a, builder=None):
     B = a.live
     ref_all = json.load(open(a.ref))
+    canary = getattr(
+        a, "canary", False
+    )  # audit-2 F2 diagnostic (report only): the tracker counts per cell, the L1 canary runs after it
+    if canary:
+        import v2_diag
+
+        tr = v2_diag.tracker()
+        if tr is not None:
+            tr.cur = f"g1_B{B}"
     m = builder(True) if builder else build(mesh, a, lanes=True, use_trace=a.trace)
+    armed = (
+        v2_diag.arm(mesh) if canary and a.trace else None
+    )  # the informative canary: after the build, BEFORE the first capture (generate_mtp)
     if a.mutate == "ple":
         m.ple_lane.slot_offset = 1
     elif a.mutate == "qsa":
@@ -145,8 +168,11 @@ def run_g1(mesh, a, builder=None):
         if ref_all.get(
             "pair_dup"
         ):  # ring: rows u (pair 0) and 16 + u (pair 1) carry prompt u; V2 user u sits on pair u // (B / 2)
-            h = B // 2
-            naive, ref = ref[:B], [ref[16 * (u // h) + u] for u in range(B)]
+            h = m.h  # users per pair (B // 2, or the explicit pair_users of B = 1 / odd B)
+            dup = getattr(a, "dup_prompt", False)
+            naive, ref = ref[:B], [ref[r] for r in ref_rows(B, h, dup)]
+            if dup:
+                naive = [naive[0]] * B
         for name, p_ok in (("forced", a.p_correct), ("forced_lo", 0.25), ("forced_hi", 0.9), ("own", None)):
             rng = np.random.default_rng(a.seed + len(name))
 
@@ -202,7 +228,10 @@ def run_g1(mesh, a, builder=None):
     ]  # WP7a: the vectorised partial feed ran (QWEN4_FEED_FULL=1: none)
     emit(ev="g1_done", dead_rows=m.v2.dead_rows, mutate=a.mutate, all_equal=all(r["equal"] for r in res_all.values()),
          feed_full=os.environ.get("QWEN4_FEED_FULL") == "1", qsa_shards_on_fast_feed=f"{sum(fast)}/{len(fast)}")  # fmt: skip
+    if canary:
+        v2_diag.report(emit, mesh, m, f"g1_B{B}", armed)
     m.close()
+    return all(r["equal"] for r in res_all.values())
 
 
 def run_g3(mesh, a):
@@ -254,7 +283,7 @@ def run_g3(mesh, a):
         prompts, a.new_tokens, draft_hook=hook
     )  # second pass: every variant replays (steady-state host-driven rounds: uploads + replay + token read + commit)
     wall = res.rounds_s / max(1, len(res.rounds))
-    emit(ev="g3", accept="alpha75", live=B, layers=a.layers, chip=a.chip, pair_users=m.opts.mtp_pair_users or B // 2, round_us=round(rnd, 1), commit_us=round(com, 1),
+    emit(ev="g3", accept="alpha75", live=B, layers=a.layers, chip=a.chip, pair_users=m.h, round_us=round(rnd, 1), commit_us=round(com, 1),
          total_ms=round((rnd + com) / 1e3, 3), wall_per_round_ms=round(wall * 1e3, 3))  # fmt: skip
     m.close()
 

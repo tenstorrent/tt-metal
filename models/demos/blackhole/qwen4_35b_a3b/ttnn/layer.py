@@ -31,9 +31,9 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, host_feed
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, gdn_wy, host_feed
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
@@ -65,7 +65,12 @@ class Unit:
     def host(self, name: str, chip: int = 0):
         """The HOST ttnn tensor of the file (no device needed)."""
         e = self.entry(name)
-        return ttnn.load_tensor(str(self.dir / name / e["files"][str(chip)]["file"]))
+        path = self.dir / name / e["files"][str(chip)]["file"]
+        host = ttnn.load_tensor(str(path))
+        page_cache.note(
+            path
+        )  # QWEN4_DROP_WEIGHT_CACHE: dropped from the page cache by the model build once the host tensor is gone
+        return host
 
     def torch(self, name: str, chip: int = 0) -> torch.Tensor:
         """Dequantized torch view of the file (what the device holds)."""
@@ -434,6 +439,8 @@ class GdnShard:
     def mixer_v2(self, block):
         """Two rows per user (x row lane u, d row lane B + u): the V1 2-row GDN on the role-keyed ring.  After the call the state is S2 and the roles are
         un-committed (``commit`` after the accept flags are known)."""
+        if gdn_wy.enabled():  # K1 (QWEN4_GDN_WY): one launch for both rows
+            return self.mixer_wy(block, 2)
         a, b, c, w1 = self.ring
         proj = self.project(block)
         if gs.rowbase_enabled():
@@ -456,6 +463,32 @@ class GdnShard:
         if not self.out_direct:
             ttnn.deallocate(both)
         return res
+
+    def mixer_wy(self, block, r: int):
+        """K1 (``QWEN4_GDN_WY=1``, ``ttnn/gdn_wy.py``): ``r = k + 1`` rows per user in ONE ``gdn_step`` launch. The projection already has row s * B + u = user u, slot s
+        (the V2 / Vk layout); the kernel writes the gated rows to lane s * B + u of ``self.out`` (no shift / add), updates the state in place to S_r and fills the snapshots
+        S_1 .. S_{r-1} the commit rolls back to. Roles: history [A, B, C], writes W1 .. W_r (``self.ring[3]``, then ``self.w2`` or ``self.wk``).
+        """
+        if gs.rowbase_enabled():
+            raise ValueError("QWEN4_GDN_WY replaces QWEN4_GDN_ROWBASE (the kernel moves the rows itself): unset one")
+        gdn_wy.require(gs, self.rows, r)
+        a, b, c, w1 = self.ring
+        extra = [self.w2] if r == 2 and not hasattr(self, "wk") else self.wk
+        snaps = getattr(self, "snaps", [self.snap])
+        if len(extra) != r - 1 or len(snaps) != r - 1:
+            raise ValueError(
+                f"mixer_wy at r = {r} needs {r - 1} extra write roles and snapshots, this shard has {len(extra)} / {len(snaps)}"
+            )
+        proj = self.project(block)
+        view = ttnn.reshape(
+            proj, ttnn.Shape([1, 1, self.rows * r, proj.shape[-1]]), ttnn.Shape([1, 1, ROWS, proj.shape[-1]])
+        )
+        kw = dict(rows=self.rows, rpu=r, wextra=extra, snaps=snaps)
+        if self.packed_taps is not None:  # E1 (QWEN4_GDN_TAPS_PACKED)
+            kw["packed_taps"] = self.packed_taps
+        gs.run(view, [a, b, c], w1, self.taps, self.constants, self.norm, self.state, self.out, **kw)
+        ttnn.deallocate(proj)
+        return self.out_project()
 
     # ---- WP6 (MTP k >= 2): k + 1 rows per user, roles seq = [A, B, C, W1 .. W(k+1)], snapshots S1 .. Sk (``ttnn/mtp_k.py`` documents the semantics) -----------------
     def enable_vk(self, vk):
@@ -488,6 +521,8 @@ class GdnShard:
         """k + 1 rows per user (row j of user u in lane j B + u): step j reads ``seq[j .. j+2]``, writes ``seq[j+3]``; the state after row j is copied to S_{j+1} (j < k); the d rows
         of group j are moved to lanes 0..B-1 (``up_j``) and the outputs merged back (``down_j``).  After the call the state is S_{k+1}, the roles are un-committed.
         """
+        if gdn_wy.enabled():  # K1 (QWEN4_GDN_WY): one launch for all k + 1 rows
+            return self.mixer_wy(block, self.k + 1)
         seq = self._seq()
         k, rs = self.k, self.vk.rs
         proj = self.project(block)
@@ -875,12 +910,13 @@ class QsaShard:
         """Refresh the position-dependent device inputs in place (outside a trace). Every user at ``pos`` (MTP: row 0 at ``pos``, row 1 at ``pos + 1``)."""
         self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host(pos))
 
-    def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None):
+    def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None, hosts=None):
         """Per-lane positions (MTP k=1 and diverging users): ``lane_pos[row]`` = position of tile row ``row`` of the FULL tile (>= ``16 * pair + live lanes``
         entries; this pair's live lanes are rows ``16 p + 2 u + r`` of user u row r; entries of other pairs are ignored, so all chips may get the same list).
         ``cos`` / ``sin``: the rope tables [positions, 64]. In place, outside a trace, same device tensors as ``set_pos``.
         1x4 mesh (``pd`` = ``mesh_slices.PerDevice``, ``pairs`` = the QSA pair of every device): the two pairs hold different positions, so device d gets the inputs of ITS pair
-        (``host_lanes`` on the canonical row0 = 0 chain), fed as one host multi-device tensor per input.
+        (``host_lanes`` on the canonical row0 = 0 chain), fed as one host multi-device tensor per input.  ``hosts`` = ``lane_pos_hosts`` of the same arguments, built earlier
+        by a worker thread (``QWEN4_V2_FEED_THREAD``): the same bytes, only the ttnn feed runs here.
         """
         n = self.live * self.rpu
         lane_pos = [int(x) for x in lane_pos]
@@ -894,11 +930,24 @@ class QsaShard:
             return
         if self.perm_in is None:
             raise ValueError("per-device lane positions need the canonical-rows chain (row0 = 0 on every device)")
+        if hosts is None:
+            hosts = self._lane_hosts(lane_pos, cos, sin, pairs)
+        self._feed_devices(hosts, pd)
+        self._tables_created = True
+
+    def _lane_hosts(self, lane_pos, cos, sin, pairs):
+        """The host half of the per-device ``set_lane_pos`` (numpy / torch only, no ttnn call): the ``StepInputs`` dict of every device (devices of one pair share the dict)."""
+        n = self.live * self.rpu
         si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
         build = self._lane_tables(si, cos)
         by_pair = {p: build(lane_pos[self.block * p : self.block * p + n]) for p in set(pairs)}
-        self._feed_devices([by_pair[p] for p in pairs], pd)
-        self._tables_created = True
+        return [by_pair[p] for p in pairs]
+
+    def lane_pos_hosts(self, lane_pos, cos, sin, pairs):
+        """``_lane_hosts`` for a worker thread: None until the first feed created the device tensors, or off the canonical-rows chain (``set_lane_pos`` then builds inline)."""
+        if self.perm_in is None or not self._tables_created:
+            return None
+        return self._lane_hosts([int(x) for x in lane_pos], cos, sin, pairs)
 
     _tables_created = False  # the first per-device feed creates every step-input tensor (the reference ``host_lanes``); later rounds feed only what the chain reads
     _fast_tables = None  # (id of the cos table, LaneTables | None)

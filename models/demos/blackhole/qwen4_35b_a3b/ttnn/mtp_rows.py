@@ -247,7 +247,7 @@ class MtpModel(Qwen4Model):
         ctx = phases(self.cfg, pos)
         flags = [self._run_stage(st, ctx)[1] for st in self.stages]
         y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
-        dd = self.parts.read_tokens(self.draft.draft_row, self.draft.cand, self.chip)
+        dd = self.draft.read_draft(self.chip)
         self.stats["steps"] += 1
         return RoundOut(y[:B], y[B : 2 * B], dd[:B], dd[B : 2 * B], time.perf_counter() - t0, all(flags)), ctx_after
 

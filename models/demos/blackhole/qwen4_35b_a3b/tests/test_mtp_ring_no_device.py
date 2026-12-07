@@ -119,7 +119,9 @@ def _model(rows_verdict, rows_draft):
     m = MtpV2Model.__new__(MtpV2Model)
     tab = {"verdict": torch.as_tensor(rows_verdict), "draft": torch.as_tensor(rows_draft)}
     m.parts = SimpleNamespace(read_tokens_all=lambda row: tab[row])
-    m.token_row, m.draft = "verdict", SimpleNamespace(draft_row="draft")
+    m.token_row, m.draft = "verdict", SimpleNamespace(
+        draft_row="draft", ids_of=lambda rows: rows
+    )  # (no K5 pruned head: ids_of is the identity)
     m.B, m.stats = 2, dict(steps=7)
     return m
 

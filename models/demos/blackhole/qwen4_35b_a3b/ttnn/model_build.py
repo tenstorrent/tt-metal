@@ -24,6 +24,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, moe_front_flag, reset_fast
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
@@ -33,7 +34,33 @@ DRAM = ttnn.DRAM_MEMORY_CONFIG
 # the residual R' of the absorbed read: DRAM, or L1 interleaved (QWEN4_HC_R_L1=1; then in place after the first absorbed read of a stage: ONE 6 KB/bank buffer, the L1
 # above the GDN step CBs (end 866240) is nearly full).  The absorbed read reads R twice (stats + workers) and writes R', all DRAM-latency bound at the start of the kernel
 # (F-HC: +6.0 us over the plain read in DRAM, +2.0 us with R in L1, +0.7 with reduced and coef in L1 too)
-R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
+
+
+def r_mem():
+    """The memory of R' (see above), read at CALL time: the demo imports this module BEFORE ``model.apply_lever_defaults`` sets ``QWEN4_HC_R_L1`` (a lever default), so an import-time constant froze
+    the DRAM default and the V2 ABSORB flip lost its R-in-L1 part (D-226 cell M: 17.29 ms = the ABSORB-off control instead of ~17.0).
+    """
+    return ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
+
+
+STREAM_ROWS_OK = (2, 4, 8, 16)  # the live rows b2-moeblock's K2 stream experts are built for
+
+
+def moe_stream_on() -> bool:
+    """``QWEN4_MOE_STREAM=1`` (default OFF; b2-moeblock's K2 stream experts), read at layer build (never at import: see ``r_mem``)."""
+    return os.environ.get("QWEN4_MOE_STREAM") == "1"
+
+
+def stream_rows(opts) -> int:
+    """The live rows of one MoE block for the stream experts: (k + 1) * B in the V2 / Vk lane round (``opts.mtp_lanes``; the MTP layer sees the same rows), B in plain decode.  Only {2, 4, 8, 16}: anything
+    else is a ValueError at build, never a silent stock fallback in a measured cell (B = 16 at k = 1 is 32 rows, B = 4 at k = 2 is 12).
+    """
+    rows = (opts.mtp_k + 1) * opts.live if opts.mtp_lanes else opts.live
+    if rows not in STREAM_ROWS_OK:
+        raise ValueError(
+            f"QWEN4_MOE_STREAM supports {STREAM_ROWS_OK} live rows, this build has {rows} (B = {opts.live}, k = {opts.mtp_k}, lanes = {opts.mtp_lanes})"
+        )
+    return rows
 
 
 def gate_rows_on() -> bool:
@@ -85,10 +112,15 @@ class _Embedding(eh.TokenEmbedding):
 class FileHead(eh.FinalHead):
     """``FinalHead`` whose LM-head shard is the converter file (``dram_sharded_weight`` bfp8, already on the device)."""
 
-    def __init__(self, dev, mixer: HCStock, w_dev, *, lm_dtype="bf8", lm_readers=3, lm_nc=32, out_l1=True):
+    def __init__(
+        self, dev, mixer: HCStock, w_dev, *, lm_dtype="bf8", lm_readers=3, lm_nc=32, out_l1=True, vocab_per_chip=None
+    ):
         k, n = int(w_dev.shape[-2]), int(w_dev.shape[-1])
-        if (k, n) != (eh.HIDDEN, eh.VOCAB_PER_CHIP):
-            raise ValueError(f"LM head shard must be ({eh.HIDDEN}, {eh.VOCAB_PER_CHIP}), got {(k, n)}")
+        per = (
+            eh.VOCAB_PER_CHIP if vocab_per_chip is None else vocab_per_chip
+        )  # K5: the pruned draft head's rows per chip
+        if (k, n) != (eh.HIDDEN, per):
+            raise ValueError(f"LM head shard must be ({eh.HIDDEN}, {per}), got {(k, n)}")
         self.dev, self.lm_dtype, self.out_l1, self.mixer, self.w = dev, lm_dtype, out_l1, mixer, w_dev
         fid = eh.dm.dense_math_fidelity_name(eh.DTYPES[lm_dtype])
         self.ckc = ttnn.init_device_compute_kernel_config(
@@ -105,6 +137,39 @@ class FileHead(eh.FinalHead):
         )  # fmt: skip
         self.out_mc = ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG if out_l1 else DRAM
         self.fid = fid
+
+
+class PrunedDraftHead:
+    """K5 (default OFF, ``QWEN4_K5_SET``): the MTP draft's LM head on a fixed token set ``S`` (``ttnn/head_prune.py``), DRAFT ONLY.  The verify head stays the full 248,320 rows, so the verdict row (and
+    G1') is exactly the full head's; only the draft (hence the acceptance) changes.  The draft row is read by the host alone (the next round's d row is uploaded from it), so the
+    device tail is the stock one on a ``[rows, per]`` logits width and the host maps the resolved pruned row to the token id (``ids_of``): no kernel change.
+
+    chip ``c`` holds the rows ``S[c * per : (c + 1) * per]`` of ``lm_head.weight`` (bf16 from the checkpoint by ``tensor_rows``, then the head's dtype): column j of its logits = token ``S[c * per + j]``;
+    ``consts`` = the resolve constants with ``vocab_starts = c * per`` (the resolved value is the global PRUNED row)."""
+
+    def __init__(self, build, parts, mix, hs):
+        from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
+
+        mesh, cfg = build.mesh, build.cfg
+        if (hs.vocab_size, hs.devices) != (cfg.vocab_size, parts.devices):
+            raise ValueError(
+                f"K5 set is for vocab {hs.vocab_size} x {hs.devices} chips, the model has {cfg.vocab_size} x {parts.devices}"
+            )
+        self.hs, self.parts = hs, parts
+        host = hs.lm_head_shard(Qwen4Checkpoint(SNAPSHOT), build.chip, eh.LM_HEAD_NAME)  # [hidden, per] bf16
+        k, n = host.shape
+        w = ttnn.from_torch(
+            host.reshape(1, 1, k, n), dtype=eh.DTYPES[build.opts.lm_dtype], layout=ttnn.TILE_LAYOUT, device=mesh,
+            memory_config=eh.dm.dram_sharded_weight_memory_config(mesh, k, n),
+        )  # fmt: skip
+        self.head = FileHead(mesh, mix, w, lm_dtype=build.opts.lm_dtype, vocab_per_chip=hs.per_chip)
+        self.consts = parts.gt.ResolveConstants(mesh, cfg, parts.devices, vocab_per_chip=hs.per_chip)
+
+    def resolve(self, gathered, into):
+        return self.parts.gt.resolve(gathered, self.consts.tie_break, self.consts.vocab_starts, into=into)
+
+    def ids_of(self, rows: torch.Tensor) -> torch.Tensor:
+        return self.hs.ids_of(rows)
 
 
 def mixer_host_weights(unit: Unit, chip: int = 0) -> dict:
@@ -246,11 +311,14 @@ class FileParts:
         """Host copy of a (replicated) device tensor; on a multi-device mesh device 0's shard (to_torch needs a composer there)."""
         return ttnn.to_torch(ttnn.get_device_tensors(t)[0] if self.multi else t)
 
-    def read_tokens(self, token_row, cand, chip: int) -> torch.Tensor:
+    def read_tokens(self, token_row, cand, chip: int, per_chip: int | None = None) -> torch.Tensor:
         if self.can_resolve(cand):  # gathered rows of all chips: the resolved global ids
             return self._t0(token_row).float().reshape(-1)[: self.users].long()
         packed = self._t0(cand).float().reshape(self.users, -1)  # slice mode: this chip's candidates only
-        return packed[:, 1].long() + chip * self.cfg.per_chip(4).vocab_per_chip
+        per = (
+            self.cfg.per_chip(4).vocab_per_chip if per_chip is None else per_chip
+        )  # K5: the pruned draft head's rows per chip
+        return packed[:, 1].long() + chip * per
 
     def read_all(self, t) -> torch.Tensor:
         """``[devices, *t.shape]``: the copy of EVERY device in one read (the MTP round asserts the devices agree).  Slice mode: ``[1, *t.shape]``."""
@@ -388,10 +456,11 @@ class ConverterLayer:
             pu = b.opts.mtp_pair_users
             if b.opts.mtp_lanes:
                 kk = b.opts.mtp_k
+                pair_h = pair_users(b.opts.live, pu)  # the one pair-split rule (bconfig.pair_users)
                 lanes = (
-                    dict(users=b.opts.users // 4, rows_per_user=2, live_users=pu or b.opts.live // 2)
+                    dict(users=b.opts.users // 4, rows_per_user=2, live_users=pair_h)
                     if kk == 1
-                    else dict(users=16 // (kk + 1), rows_per_user=kk + 1, live_users=pu or b.opts.live // 2)
+                    else dict(users=16 // (kk + 1), rows_per_user=kk + 1, live_users=pair_h)
                 )  # WP6: k + 1 rows per user (qsa_stock supports rows_per_user 1 | 2 only: the QSA layers of k >= 2 wait for b2-qsa)
             elif L.QSA_CANONICAL_ROWS:
                 # 1x4 mesh (WP4): one program on every chip = the same live lanes on both pairs.  Pair 0 serves the B real users (rows 0..B-1); pair 1's lanes
@@ -412,7 +481,10 @@ class ConverterLayer:
         ec = os.environ.get(
             "QWEN4_EXPERTS_CHIP"
         )  # diagnostics: routed-expert files of ANOTHER chip (slice-0 timing investigation)
-        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip, experts_chip=int(ec) if ec else None, live=b.opts.live)
+        kw = (
+            {"stream_rows": stream_rows(b.opts)} if moe_stream_on() else {}
+        )  # b2-moeblock's MoeShard takes it; flag off = the call as it was
+        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip, experts_chip=int(ec) if ec else None, live=b.opts.live, **kw)
         share_experts_workspace(b, self.moe_shard.se)
         moe_front_flag.share_outputs(b, self.moe_shard.blk)
 
@@ -483,9 +555,18 @@ class ConverterLayer:
         if self.kind == "gdn":
             self.mix.commit()
 
-    def set_lane_pos(self, lane_pos, pd=None, pairs=None):
+    def set_lane_pos(self, lane_pos, pd=None, pairs=None, hosts=None):
         if self.kind == "qsa" and self.owns_inputs:
-            self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs)
+            if hosts is None:
+                self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs)
+            else:
+                self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs, hosts=hosts)
+
+    def lane_pos_hosts(self, lane_pos, pd=None, pairs=None):
+        """The host half of ``set_lane_pos`` (worker-thread safe, per-device feeds only); None when this layer feeds nothing or the inline path must run."""
+        if self.kind == "qsa" and self.owns_inputs and pd is not None:
+            return self.mix.lane_pos_hosts(lane_pos, self.cos, self.sin, pairs)
+        return None
 
     def hc_read(self, which, R):
         if (
@@ -521,7 +602,7 @@ class ConverterLayer:
     def hc_write(self, which, reduced, R, coef):
         return self.hc[which].write(
             reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )  # the 2 flushed writes per step stay DRAM: R_MEM would add a second L1 R
+        )  # the 2 flushed writes per step stay DRAM: r_mem() would add a second L1 R
 
     def hc_read_absorbed(self, which, R, reduced, coef_prev, inplace=False):
         """The previous sub-block's write folded into this read (``QWEN4_HC_ABSORB``): -> (block, coef, R' = R + coef_prev * reduced);
@@ -529,8 +610,8 @@ class ConverterLayer:
         return self.hc[which].read(
             R,
             absorb=(reduced, coef_prev),
-            rnew_memory=R_MEM,
-            inplace=inplace and R_MEM is not DRAM and os.environ.get("QWEN4_HC_R_INPLACE", "1") != "0",
+            rnew_memory=r_mem(),
+            inplace=inplace and r_mem() is not DRAM and os.environ.get("QWEN4_HC_R_INPLACE", "1") != "0",
         )
 
     def set_position(self, pos):

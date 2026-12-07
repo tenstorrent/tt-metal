@@ -82,8 +82,10 @@ class ResolveConstants:
     """The replicated resolve constants for ``devices`` vocab shards of ``vocab_per_chip`` columns (from the config):
     ``tie_break`` d * 2^-16 and ``vocab_starts`` d * vocab_per_chip, both fp32 ROW_MAJOR ``[1,1,1,devices]``."""
 
-    def __init__(self, mesh, cfg: Qwen4Config, devices: int = 4, mesh_mapper=None):
-        per = cfg.per_chip(devices).vocab_per_chip
+    def __init__(self, mesh, cfg: Qwen4Config, devices: int = 4, mesh_mapper=None, vocab_per_chip: int | None = None):
+        per = (
+            cfg.per_chip(devices).vocab_per_chip if vocab_per_chip is None else vocab_per_chip
+        )  # K5: a pruned head's rows per chip
         owners = torch.arange(devices, dtype=torch.float32).reshape(1, 1, 1, devices)
         kw = dict(dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         if mesh_mapper is not None:
