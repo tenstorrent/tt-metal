@@ -23,7 +23,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 
-from diag.galaxy import EXPECTED_CHIP_COUNT  # noqa: E402
+from diag.galaxy import EXPECTED_CHIP_COUNT, expected_bdf  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.resets import fold_post_reset_snapshots, reset_loop  # noqa: E402
 
@@ -44,7 +44,9 @@ class TestResetLoop(unittest.TestCase):
             tt_smi.chmod(0o755)
             phase = Phase(name="reset_loop")
             env = mock.patch.dict(os.environ, {"FAKE_R_RC": str(r_rc)})
-            chips = mock.patch("diag.resets.count_pcie_chips", return_value=EXPECTED_CHIP_COUNT)
+            every_chip = [expected_bdf(t, a) for t in range(1, 5) for a in range(1, 9)]
+            self.assertEqual(len(every_chip), EXPECTED_CHIP_COUNT)
+            chips = mock.patch("diag.resets.pcie_bdfs", return_value=every_chip)
             with env, chips, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 reset_loop(str(tt_smi), ["-r"], phase, dry_run=False)
         phase.rollup()
@@ -52,7 +54,7 @@ class TestResetLoop(unittest.TestCase):
 
     def test_cpld_banner_is_not_a_warning(self):
         phase = self.run_fake(r_rc=0)
-        self.assertEqual([(c.name, c.status) for c in phase.checks], [("reset_1_r", PASS)])
+        self.assertEqual([(c.name, c.status) for c in phase.checks], [("reset_1_r", PASS), ("recount_1", PASS)])
         self.assertEqual(phase.status, PASS)
 
     def test_failed_r_still_recovers_with_glx_reset(self):

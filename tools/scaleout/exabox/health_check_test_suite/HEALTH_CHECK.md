@@ -1,9 +1,13 @@
 # Health check Blackhole Galaxy diagnostic tool
 
+In works
+
 Pre-cluster hardware sanity check for Blackhole Galaxy 6U systems. Captures a
 `tt-smi` snapshot, decodes per-chip telemetry, runs a reset stability loop,
 invokes the `unit_tests_deployment` gtest binary, and on the longer tiers folds
-in the first-step triage tools, the QSFP tests and the sys-triage bundle. The
+in the pytest stress tests, the first-step triage tools, the QSFP tests and the
+sys-triage bundle; `daily`, `weekly` and `full` end their tests with the galaxy
+load (the bus-bar and links tests), longer on each. The
 `flash` tier reads every on-host ETH link twice with tt-triage instead, with no
 resets and no tests, then collects the sys-triage bundle. Every tier ends with
 the ERISC debug dump of the ETH firmware on every ETH core. Emits a single JSON
@@ -79,7 +83,9 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
   `--output-dir`. Most flags in [Flags](#flags) are forwarded directly; pass
   `--tt-metal-path` after a `--` separator, using an in-container repo path.
   Host paths (`--input-snapshot`, `--qsfp-descriptor`, `--triage-dir`) supplied
-  before the separator are mounted read-only for you.
+  before the separator are mounted read-only for you. The galaxy load's
+  overrides go after the separator too, e.g.
+  `run_diag_docker.sh weekly -- --heavy-s 40`.
 - The exit code is the suite's own: `1` on FAIL, `0` on PASS/WARN.
 
 ## Tiers
@@ -87,9 +93,9 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 | Tier | Resets | Tests | Triage | ETH status | QSFP tests | sys-triage | Duration | Use when |
 |---|---|---|---|---|---|---|---|---|
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
-| `daily` | `tt-smi -r`, `tt-smi -glx_reset`, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + didt_runner_daily (~7 min) | host_side + device_side | — | yes, if installed | — | ~12 min + triage + ~7 min | The scheduled fleet run |
-| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep); if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~59 min + triage + ~7 min (up to ~175 min when DIDT screens fail; tier limit 180 min); over the 30-minute fleet wall | Every test, less often |
-| `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | `weekly` + ~30 min + sys-triage | A unit with an issue: everything, for the logs on its DIIM ticket |
+| `daily` | `tt-smi -r`, `tt-smi -glx_reset`, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + didt_runner_daily (~7 min) + the [galaxy load](#the-galaxy-load) at `smoke`: `busbar` (the `qb`, `mix`, `step`, `heavy` and `code` steps, ~1 min planned) + `links` (pair link test, sweep on a fault, fabric open/close) + HSC input-voltage and chip recount around the tests | host_side + device_side | — | yes, if installed | — | ~12 min + galaxy load (~10 min at `smoke`, estimated) + triage + ~7 min (more when the DIDT screen fails; tier limit 120 min); over the 30-minute fleet wall | The scheduled fleet run |
+| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `plain` (~19 min planned) + HSC input-voltage and chip recount around the tests; if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~60 min + galaxy load (~30 min at `plain`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
+| `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too, and the galaxy load at `full` (~56 min planned) | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | yes | yes, if installed | yes, if installed and BMC credentials set | `weekly`'s other tests + ~30 min + galaxy load (~65 min at `full`, estimated) + triage + ~7 min + ETH status + sys-triage | A unit with an issue: everything, for the logs on its DIIM ticket |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
 
@@ -117,8 +123,10 @@ reset, the triage tools, and whether the ETH status read, the QSFP tests,
 sys-triage and the ERISC debug dump run. To add a step to a tier, or drop one,
 edit its entry there. The steps it can name are
 defined beside the phase that runs them: gtests in `TESTS`, pytests in
-`PYTESTS` and DIDT runner configs in `DIDT_RUNNERS` (`diag/device_tests.py`), triage tools in `TRIAGE_TOOLS`
-(`diag/triage.py`). An unknown name fails at import. The phase order is fixed in
+`PYTESTS` and DIDT runner configs in `DIDT_RUNNERS` (`diag/device_tests.py`;
+the DIDT runner follows the other device tests), the galaxy load in
+`LOAD_TESTS` (`diag/busbar.py`; it goes last in a tier's tests), triage tools in
+`TRIAGE_TOOLS` (`diag/triage.py`). An unknown name fails at import. The phase order is fixed in
 `diag_runner.run_diag()` and is not a per-tier choice. A new tier also has to be
 added to the tier lists in `run_diag.sh`, `run_diag_docker.sh` and
 `test_infrastructure/run_health_check.py`, and to the table above;
@@ -138,6 +146,76 @@ is no `post_test_reset` phase.
 `pre_bmc_reboot`; it has its own entry in `tiers.py` so the two can change
 independently.
 
+### The galaxy load
+
+`daily`, `weekly` and `full` end their tests with the galaxy load: `busbar`,
+then `links`, the last two names in their `tests` (`LOAD_TESTS` in
+`diag/busbar.py`). They run in the tests phase after the gtests, pytests and
+the DIDT runner (below), so the HSC reads and the chip recount
+[around the tests](#around-the-tests) cover them too. On `full`, a
+`pcie_aer_delta` check counts the new PCIe AER errors per chip over the whole
+run, from after the pre-test resets to the end, in a `pcie_aer` phase of its own
+after every other phase. A reset can restart a chip's counters or keep them, so
+the count is taken up to each reset and again from the counters as the reset
+left them. The DIDT runner resets the galaxy before each of its attempts, so to
+this count it is one reset: the errors while it runs are left out.
+
+- `busbar` (`diag/busbar.py`): the steps `qb`, `mix`, `step`, `heavy` and
+  `code`, in that order, each one program from `galaxy/` and its own check
+  (`busbar_qb`, ...). A step fails on a non-zero exit, a `<NAME> FAIL` line in
+  its output, or no exit within its planned length plus 300 s. A failed step
+  does not stop the next ones.
+- `links` (`diag/links.py`): a 2-chip all-gather on every linked chip pair UMD
+  finds (10 s per pair, in rounds: `links_pair`). The probes of a round run
+  side by side, a round within its 10 s plus a 30 s op timeout and 60 s of
+  compile. After a pair failure or hang here, or a hang or CCL failure in
+  `busbar` (not a numeric fault or a tray trip alone), it runs
+  `tt-smi -glx_reset`, asks UMD for the links again (the reset can bring back a
+  tray that dropped under the load) and runs the pair test on them again at
+  10 s per pair, with no new round of pairs started after 300 s in total (a round
+  under way finishes) (`links_sweep`); pairs the cap does not reach are SKIP,
+  never PASS, and so is a pair test with no linked pair found. A `busbar`
+  hang or CCL failure runs the sweep even when the first UMD discovery failed,
+  since the reset is what can bring the chips back. Under `--skip-reset` the
+  sweep runs with no reset first, on the unit as it is. Each pair program sees
+  only its two chips and runs without `TT_MESH_GRAPH_DESC_PATH`, so its 2-chip
+  topology is discovered, not taken from a whole-box descriptor. Then one
+  whole-box fabric open and close (`links_fabric`).
+
+Each program runs in a process group of its own, so that a hung one is stopped
+with everything it started. The suite stops those groups on its way out too:
+on an error, Ctrl-C, or the SIGTERM of `run_health_check.py`'s whole-run
+timeout, which would otherwise not reach them.
+
+Each tier runs the load at its own length, `load_mode` in `tiers.py`:
+
+| Tier | Length | Bus-bar steps, planned | What changes |
+|---|---|---|---|
+| `daily` | `smoke` | about 1 min | every length cut to 2 s (code readback 1 s): checks that the programs run |
+| `weekly` | `plain` | about 19 min | chunks of 1, 2, 3, 4 min; heavy 90 s |
+| `full` | `full` | about 56 min | last chunk 25 min, longer G3b/N1/N2/register-file checks, full L1 march, heavy 750 s, code readback 60 s |
+
+Mesh open, compile and the links test come on top, at every length: about
+10 min more by estimate, not yet measured. The links test keeps its 10 s per
+pair and the sweep its 300 s cap whatever the length, so a sweep after a fault
+adds the same on every tier. `run_health_check.py` gives each of these tiers its own whole-run
+timeout for that: 90 min for `daily`, 120 for `weekly`, 180 for `full` (60 for
+the other tiers).
+
+`--skip-tests` skips the load with the other tests. The flags in
+[Flags](#flags) change single values of the plan; on a tier without the load
+they are an error. Each step prints its plan line to stderr as it starts and
+writes its log to `logs/galaxy/busbar/<step>/busbar_<step>.log`, the pair
+tests theirs under `logs/galaxy/links/`. The steps `weekly` runs, for example:
+
+```
+qb        180 s  2 x (60 s clock-checked quiet + 30 s lofi_all burst)
+mix       705 s  chunks of 1,2,3,4 min, 10 s quiet + numeric after each; G3, G3b 10 s, N1 12 s, N2 5 s, register files 3 s after chunk 1
+step      100 s  10 s quiet + 90 s lofi_all burst, numeric after it
+heavy     100 s  90 s of 16k_hifi2,16k_bf8_lofi (last 10 s also 16k_hifi4,...), each output checked
+code       30 s  code readback, 5 s budget, plain scope
+```
+
 The eth deployment tests are registered as `TensixDeploymentEthernet<NN><Name>`
 (e.g. `TensixDeploymentEthernet00LinkUp`, `TensixDeploymentEthernet01Bandwidth`,
 `TensixDeploymentEthernet02BandwidthBidir`), so the filters wildcard the
@@ -153,26 +231,50 @@ check does. A filter that matches nothing (one without the index wildcard, say)
 and a run whose tests all skip both exit 0 having tested nothing, and are
 recorded as FAIL with the `passed` / `failed` / `skipped` counts.
 
-`daily` ends with `didt_runner_daily` and `weekly` and `full` with `didt_runner_weekly`: each runs
-[`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config from
-`tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
+`weekly` and `full` also run `fabric_all_gather_matmul_galaxy`, the repo's
+existing fused all-gather + matmul test on the (8, 4) mesh, once along each axis
+(`test_all_gather_minimal_matmul_fabric2d_linear_tp[kda_input_projection-SP8xTP4-mesh]`
+and `test_all_gather_minimal_matmul_fabric2d_linear_sp[SP8xTP4-mesh]`), via the
+repo venv's pytest (`./create_venv.sh`): the Ethernet links carry all-gather
+traffic while the Tensix cores run matmuls, so a link that only fails with the
+chips drawing power shows up here, not in the link-only tests. Only the plain 2D
+mesh fabric cases run, so it needs the standard mesh links and no wrap-around
+cables: on torus-cabled units set `TT_MESH_GRAPH_DESC_PATH` to the matching
+descriptor or fabric mesh mapping fails. The torus cases in the same file are
+left out, since fabric init stops on a box whose cabling does not match the
+torus. `--timeout 1200` overrides the repo-wide 300 s pytest-timeout while still
+bounding a wedged run in standalone invocations, and a zero-collected run is
+recorded as FAIL, the same trap as the zero-match gtest filters above.
+
+**The DIDT runner.** `daily` then runs `didt_runner_daily`, and `weekly` and `full` `didt_runner_weekly`, the last device test before
+the galaxy load: each runs [`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config
+from `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
 determinism checked every 50); `weekly` is every DIDT ND/hang screen. A failing screen gets its fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
 throttled rerun after a hang). The runner resets the galaxy before each of its attempts, which is why it runs after
-the gtests. Its output is `<output dir>/didt_runner_<tier>/LOG_*/status.json`, naming each failing chip by BDF,
-tray and ASIC, and its hung or non-deterministic cores; the check's `details` and `data.status_json` point there.
-The check passes only when the runner exits 0, its `status.json` exists, at least one screen passed and none
-failed or hung; a run that wrote no `status.json` or ran nothing is a FAIL. `passed` / `failed` count screens.
-The step has its own timeout (45 min daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads,
-then SIGKILL.
+the gtests and pytests, and why `--skip-reset` skips it (SKIP). Its output is
+`<output dir>/didt_runner_<tier>/LOG_*/status.json`, naming each failing chip by BDF, tray and ASIC, and its hung or
+non-deterministic cores; the check's `details` and `data.status_json` point there. The check passes only when the
+runner exits 0, its `status.json` exists, at least one screen passed and none failed or hung; a run that wrote no
+`status.json` or ran nothing is a FAIL. `passed` / `failed` count screens. The step has its own timeout (45 min
+daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads, then SIGKILL.
 
 **Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~28 min when
 every screen passes, plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
 sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
-weekly and deploy 180 min, full 210 min) cover the weekly step's whole 120-min timeout. `daily` gets 60 min, needed
-only when its screen finds a bad node and the fallbacks run (a throttled rerun, then each failing chip alone). The
-fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's report is
-lost with the killed run.
+daily 120 min, weekly and deploy 240, full 300) cover the runner's whole step timeout and the galaxy load after it.
+The fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's
+report is lost with the killed run.
+
+**Around the tests** (any tier with tests, live runs only, `--skip-reset`
+included): the eight tray HSCs' `STATUS_WORD` and `STATUS_INPUT` are read before
+and after (after the galaxy load, on the tiers that run it), and the chips are recounted from a
+fresh `tt-smi` snapshot. The reads
+are `ipmitool raw 0x06 0x52` reads of those two registers only; nothing is
+written and the latches are not cleared. A weak bus bar often does not fail the
+test that sags it: the chip survives and the input under-voltage flag stays
+latched, a tray trips off on over-current, or a chip drops off PCIe after the load. See `hsc_input_status` and
+`pcie_enum_count_after_tests` in the checks below.
 
 GDDR ACT screen (pytest, `tests/dram/test_dram_act_patterns.py`):
 
@@ -343,8 +445,8 @@ in the container's PID namespace — the holder count is right, the names are no
 
 ## ETH status phase
 
-`flash` reads every on-host ETH link twice with tt-triage's `check_eth_status`,
-30 s apart, and judges the two reads against the BH Galaxy UBB port map. It is
+`flash` and `full` read every on-host ETH link twice with tt-triage's `check_eth_status`,
+30 s apart, and judge the two reads against the BH Galaxy UBB port map. It is
 `diag/eth_status.py`; whether a tier runs it is `eth_status` in `tiers.py`.
 
 ### What it runs
@@ -622,7 +724,7 @@ wiring.
 **Budget.** The cage sweep is the dominant cost and the tool self-bounds it at
 its own 600 s `--qsfp-budget`; a full run measures ~7 min. The phase's own
 timeout is 1200 s as a backstop. That has to stay well inside
-`run_health_check.py`'s whole-run `--timeout-minutes` (30, or 60 daily, 180 weekly and deploy and 210 full, by default), which
+`run_health_check.py`'s whole-run `--timeout-minutes` (30, or 120 daily, 240 weekly and deploy and 300 full, by default), which
 kills the process group and takes the report with it — so raise it when running
 any tier on a host that has the package.
 
@@ -688,7 +790,8 @@ whose baked-in suite predates the phase has the `--skip-sys-triage` and
 
 ## ERISC debug phase
 
-The last phase on every tier, whatever the phases before it found, dumps the ETH
+The last phase to open the chips on every tier (on `full` only the host-side AER
+judgement follows it), whatever the phases before it found, dumps the ETH
 base firmware's state on every ETH core. For each ETH core of each chip it reads,
 with tt-exalens:
 
@@ -750,9 +853,12 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | Flag | Default | Purpose |
 |---|---|---|
 | `--tier {flash,daily,weekly,full,pre_bmc_reboot,post_bmc_reboot}` | required | Selects reset cadence + gtest matrix |
+| `--heavy-s N`, `--heavy-ops OPS`, `--heavy-x-s N`, `--heavy-x-ops OPS` | the tier's plan | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): the heavy step's seconds, DIDT ops, seconds of extra ops at its end, and extra ops (op names: letters, digits and `_`). |
+| `--heavy-n N`, `--burst-gap-ms N`, `--trays LIST`, `--mm-throttle 1-5` | the tier's plan | Galaxy load: heavy ops per launch (mix, heavy), pause after each burst, load only these trays (mix, heavy), matmul di/dt throttle (`TT_MM_THROTTLE_PERF`). |
 | `--dry-run` | off | Print intended subprocess calls; skip destructive steps |
-| `--skip-reset` | off | Skip every reset: the reset loop, the retest and the post-test reset |
-| `--skip-tests` | off | Skip the tests and the retest |
+| `--skip-reset` | off | Skip every reset, and so the retest: the reset loop, the post-test reset and the `tt-smi -glx_reset` before the links sweep. The sweep itself still runs on a link fault, on the unit as it is. The DIDT runner, which resets the galaxy before every attempt, is SKIP. |
+| `--tests LIST` | the tier's tests | Run only these tests of the tier, comma-separated: a test name (`links`, `busbar`, a gtest, pytest or DIDT runner) or one bus-bar step (`busbar_qb`, `busbar_mix`, `busbar_step`, `busbar_heavy`, `busbar_code`). The retest keeps only the tests picked. A name the tier does not run is an error. E.g. `daily --tests busbar_heavy --heavy-s 60`, `daily --tests links --skip-reset`. `run_health_check.py --tests` passes it on. |
+| `--skip-tests` | off | Skip the tests (the gtests, the pytests and the galaxy load) and the retest |
 | `--skip-triage` | off | Skip the post-test reset and the triage phase entirely. `--skip-reset` also suppresses the post-test reset. |
 | `--triage-dir PATH` | `$HC_TRIAGE_DIR`, else `<repo>/tools/scaleout/kmd_triage` | Directory holding the triage scripts. Override only to run a working copy against a deployed checkout. |
 | `--triage-gating` | off | Let triage FAILs gate the run. Off holds them at WARN (noted in `details`); findings are recorded either way. |
@@ -799,8 +905,24 @@ The detected rev is also recorded at the top of the JSON report as `detected_boa
 | Check | Rule | On fail |
 |---|---|---|
 | `pcie_enum_count` | All 32 chips enumerated | **FAIL** |
+| `recount_N` (reset loop) | After reset N, `lspci` lists all 32 chips; each missing one is named by BDF, tray and ASIC (`data.missing`) | **FAIL** |
+| `pcie_aer_delta` (`pcie_aer` phase, `full`) | New AER errors per chip over the whole run, from after the pre-test resets to the end, counted up to each later reset and again from the counters as it left them. Any uncorrectable: **FAIL**. Correctable: **WARN** at 2 or more and 6 or more per hour. | **FAIL** / **WARN**. Also **WARN** naming the chips whose counters were not read at the start or the end (errors on them were not counted). **SKIP** when no chip's counters could be read (AER off in the kernel or BIOS). |
 | `pcie_lane_width` | x8 on host-PCIe chips (`ASIC_LOCATION==0x6`); x1 elsewhere | **FAIL** |
 | `pcie_gen` | Host-PCIe (U6) chips trained to at least the rev's expected gen (Gen4 on RevA/B, Gen5 on RevC). Above-spec is rendered with `(^)` but doesn't degrade status; under-spec is rendered with `(!)` and WARNs. | **WARN** (known: occasional Gen1 fallback). **SKIP** when `board_rev` is indeterminate. |
+
+### Around the tests
+| Check | Rule | On fail |
+|---|---|---|
+| `hsc_input_status` | The 8 tray HSCs' `VIN_UV_WARN`, `VIN_UV_FAULT`, `IOUT_OC_FAULT` and OFF flags, read before and after the tests (via `ipmitool raw`, as root or `sudo -n`). | **FAIL** on a flag newly set during the tests. **WARN** on a flag already set before them (cannot be told apart) or an HSC that did not answer. **SKIP** when none answered. |
+| `pcie_enum_count_after_tests` | All 32 chips enumerated in a fresh snapshot taken after the tests. | **FAIL** |
+
+### Galaxy load (daily, weekly, full)
+| Check | Rule | On fail |
+|---|---|---|
+| `busbar_<step>` (`qb`, `mix`, `step`, `heavy`, `code`) | The step's program exits 0, prints no `<NAME> FAIL` line, and exits within its planned length plus 300 s | **FAIL** with the first FAIL line, or the exit code or hang and the last line of the log. **SKIP** on a dry run. |
+| `links_pair` | Every linked chip pair passes a 2-chip all-gather, data checked bit for bit | **FAIL** naming the pairs and channels; each link end, by tray, ASIC, port and BDF, in `link_ends`; or when UMD discovery fails. **SKIP** when UMD finds no linked pair (no link was tested). |
+| `links_sweep` | After a pair failure or hang, or a bus-bar hang or CCL failure (also when the `links_pair` discovery failed): a `tt-smi -glx_reset` (none under `--skip-reset`), then the pair test again at 10 s per pair, no new round started after 300 s in total, on the links UMD finds after the reset | **FAIL** as `links_pair`, or when UMD discovery after the reset fails. **SKIP** when the reset failed, when UMD finds no linked pair, or when the cap left pairs not reached (listed in `not_reached`). |
+| `links_fabric` | One whole-box fabric open and close | **FAIL** on a non-zero exit, a FAIL line or a hang |
 
 ### GDDR
 | Check | Rule | On fail |
@@ -838,10 +960,10 @@ while `eth_links_up` reads the `ETH_LIVE_STATUS` telemetry from the snapshot.
 | `gddr_fw_consistent` (5.1+) | Same `gddr_fw` (M-RISC fw) on all chips | **WARN** |
 | `dm_app_fw_consistent`, `dm_bl_fw_consistent` | — | always **SKIP** (DMC not applicable to Galaxy) |
 
-### Thermal (JSON-only)
-`asic_thermal_precheck` records the hottest chip / temp vs `thm_limit` for forensics.
+### Thermal and telemetry
+`asic_thermal_precheck` judges each chip's `asic_temperature` against its own `thm_limit`: **FAIL** at the limit, **WARN** within 20 C of it. A reading that is not plausible (0, a 65535 sentinel, text) is listed in `data.ignored` and never judged. `c8_telemetry` is **WARN** only: a chip at 75 C, 320 W or 400 A or more, or under 0.66 V, named by BDF, tray and ASIC.
 
-### ETH status (flash)
+### ETH status (flash, full)
 
 From the two `check_eth_status` reads; see [the phase section](#eth-status-phase)
 for how they are taken and the thresholds. Links are named
@@ -1010,12 +1132,17 @@ tools/scaleout/exabox/health_check_test_suite/
 ├── diag/               # the phases and what they share
 │   ├── model.py            # Check / Phase result model
 │   ├── common.py           # subprocess, console and path helpers
+│   ├── naming.py           # how a finding names a chip: BDF, tray 1-4, ASIC 1-8
 │   ├── galaxy.py           # BH Galaxy topology: BDF <-> UBB/ASIC, ETH wiring and UBB port map, board revs
 │   ├── snapshot.py         # phase 1: tt-smi snapshot capture, BMC FRU inventory
 │   ├── snapshot_checks.py  # phase 1: the checks over a snapshot
 │   ├── resets.py           # phase 2: pre-test reset loop; phase 4: post-test reset
 │   ├── device_tests.py     # phase 3: deployment gtests (TESTS), pytests (PYTESTS), DIDT runner (DIDT_RUNNERS)
+│   ├── hsc.py              # phase 3: tray HSC input-voltage flags, read before and after the tests
+│   ├── busbar.py           # phase 3: the galaxy load's bus-bar test (LOAD_TESTS), its plan and steps
+│   ├── links.py            # phase 3: the galaxy load's links test: pair test, sweep, fabric open/close
 │   ├── retest.py           # phase 3b: test -> reset -> snapshot -> test for Tier.retest, a round per extra boot
+│   ├── aer.py              # phase 10: PCIe AER errors over the run (pcie_aer_delta)
 │   ├── external.py         # ingesting checks written by external tools
 │   ├── triage.py           # phase 5: kmd_triage tools (TRIAGE_TOOLS)
 │   ├── eth_status.py       # phase 6: ETH status read: PCIe gate, two tt-triage reads, and the
@@ -1026,6 +1153,7 @@ tools/scaleout/exabox/health_check_test_suite/
 │   │                       #   dump is all it needs, so it is tested at a desk. Runnable standalone.
 │   ├── sys_triage.py       # phase 8: sys-triage bundle
 │   └── erisc_debug.py      # phase 9: ERISC debug dump; the dump itself runs as `python -m diag.erisc_debug`
+├── galaxy/             # the device programs the galaxy load runs (see below)
 ├── HEALTH_CHECK.md     # this file
 └── test_infrastructure/  # scheduled/CI harness around the diag suite
     ├── run_health_check.py              # entrypoint: run diag as a subprocess, then JIRA + CSV + SFTP
@@ -1059,3 +1187,16 @@ The triage tools are a sibling directory,
 compiled scaleout tools rather than under the health check, because the binary
 is a CMake target and the tools are useful on their own when triaging a unit by
 hand.
+
+## Galaxy device programs
+
+`galaxy/` holds the single-galaxy device programs the [galaxy load](#the-galaxy-load) runs,
+which an outside harness can drive too: the load stages
+(`chunk_load.py`, `agloop.py`, `ub0_repro.py`), the numeric checks (G3 `numeric_check.py`, G3b
+`dram_dbi.py`, `numeric_pinpoint.py`, `l1_march.py`, `rf_walk.py`, `noc_a2a.py`), the link tests
+(`link_pattern.py`, `fabric_open.py`), the quiet-clock check (`quiet_clock.py`) and the firmware
+code readback (`code_readback.py` via `exalens_probe.py`). Run each as a script from `galaxy/`,
+or import it by its flat name with `galaxy/` on `sys.path`; every import stays inside `galaxy/`,
+the standard library and the device stack (`ttnn`, `torch`, `tt_umd`, `ttexalens`). A script prints
+its result lines on stdout. `tests/test_galaxy_programs.py` checks
+the imports without a device.
