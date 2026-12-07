@@ -179,6 +179,7 @@ template <
     std::uint32_t row_num_datums = TILE_C_DIM>
 inline void _llk_pack_untilize_init_(const std::uint32_t pack_dst_format, const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
+    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_init_", tensor_shape);
     static_assert(full_ct_dim % block_ct_dim == 0, "full_ct_dim must be divisible by block_ct_dim");
     // Each narrow row is read from one face of the dest register, so it holds at most FACE_C_DIM datums.
     static_assert(!narrow_row || (row_num_datums >= 1 && row_num_datums <= FACE_C_DIM), "row_num_datums must be 1 to FACE_C_DIM for narrow_row packing");
@@ -187,7 +188,6 @@ inline void _llk_pack_untilize_init_(const std::uint32_t pack_dst_format, const 
     static_assert(!narrow_row || (block_ct_dim == 1 && full_ct_dim == 1), "narrow_row packing needs block_ct_dim == full_ct_dim == 1");
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    LLK_VALIDATE_TENSOR_SHAPE_PACK("_llk_pack_untilize_init_", tensor_shape);
 
     _llk_pack_untilize_configure_addrmod_<diagonal, narrow_row>();
 
