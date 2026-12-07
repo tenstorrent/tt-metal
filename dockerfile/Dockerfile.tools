@@ -13,13 +13,30 @@
 #############################################################
 # Version and hash configuration
 # These must match the versions in the main Dockerfile
+#
+# Tools that ship prebuilt binaries carry one hash per architecture. The
+# install scripts pick the right one from TARGETARCH via lib-tool-arch.sh, and
+# fail loudly when a tool publishes nothing for the architecture being built.
 #############################################################
 
+# Declared before the first FROM so the manylinux selection below can use it.
+# BuildKit fills it in: amd64, arm64 or riscv64.
+ARG TARGETARCH
+
 ARG CCACHE_VERSION=4.14
-ARG CCACHE_SHA256=45a91165db7092e67c6208ada03f54700e684c4cd3735f9031de95669ed9272c
+ARG CCACHE_SHA256_AMD64=45a91165db7092e67c6208ada03f54700e684c4cd3735f9031de95669ed9272c
+ARG CCACHE_SHA256_ARM64=8182a7e909a4a453e2b3011de9dafef11fd1bd35364947816e0126e467137dc2
+ARG CCACHE_SHA256_RISCV64=621cc5893602997a1b54c8b1b4da950cf6114c5875765f71d00d8c69d7d3330d
+
+# ccache's S3 remote-storage helper, downloaded by the same install script.
+ARG STORAGE_HELPER_SHA256_AMD64=3ac52edbcbda895c5514f13eac39e6d9a9e2550234b331c8e14050a94b79854c
+ARG STORAGE_HELPER_SHA256_ARM64=5fc05155369b1ba950043df79bcddc1313e09b9df8b6644a5143050ed1bf503f
+ARG STORAGE_HELPER_SHA256_RISCV64=07891a3066b8753adc531eb0e7533234292c7c70f05ac973b8e0d737e2361885
 
 ARG MOLD_VERSION=2.42.0
-ARG MOLD_SHA256=f5ed2f6e31d1ada4f07fe766fe0de7a73104d1c5cdc59086fcecc16a43720b6d
+ARG MOLD_SHA256_AMD64=f5ed2f6e31d1ada4f07fe766fe0de7a73104d1c5cdc59086fcecc16a43720b6d
+ARG MOLD_SHA256_ARM64=3c9a0a3624aac8a2007569ae50c33b3129a0f0ae8bcc974aeee2f8939d295190
+ARG MOLD_SHA256_RISCV64=d6c2ab039f0e84a3231d5b59afef7efeb97a750f9b582a7fdaee98780a2c8f22
 
 ARG DOXYGEN_VERSION=1.16.1
 ARG DOXYGEN_SHA256=a56f885d37e3aae08a99f638d17bbb381224c03a878d9e2dda4f9fa4baf1d8bd
@@ -37,10 +54,16 @@ ARG GDB_VERSION=14.2
 ARG GDB_SHA256=2d4dd8061d8ded12b6c63f55e45344881e8226105f4d2a9b234040efa5ce7772
 
 ARG CMAKE_VERSION=4.2.3
-ARG CMAKE_SHA256=5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5ef650c23
+ARG CMAKE_SHA256_AMD64=5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5ef650c23
+ARG CMAKE_SHA256_ARM64=e529c75f18f27ba27c52b329efe7b1f98dc32ccc0c6d193c7ab343f888962672
+# Kitware publishes no riscv64 binary. Left empty on purpose: install-cmake.sh
+# fails with an explanation rather than installing the wrong architecture.
+ARG CMAKE_SHA256_RISCV64=
 
 ARG YQ_VERSION=v4.44.6
-ARG YQ_SHA256=0c2b24e645b57d8e7c0566d18643a6d4f5580feeea3878127354a46f2a1e4598
+ARG YQ_SHA256_AMD64=0c2b24e645b57d8e7c0566d18643a6d4f5580feeea3878127354a46f2a1e4598
+ARG YQ_SHA256_ARM64=9477ac3cc447b6c083986129e35af8122eb2b938fe55c9c3e40436fb966e5813
+ARG YQ_SHA256_RISCV64=27381654d7ad73f037a5c73f8685c76287186dad24ebdecd8d530508fe56e0ee
 
 # zstd v1.5.7 (commit f8745da6ff1ad1e7bab384bd1f9d742439278e99).
 # SHA256 is for the release source tarball zstd-1.5.7.tar.gz, matching the
@@ -79,7 +102,9 @@ ARG UCX_VERSION=1.22.0
 ARG UCX_SHA256=258941cddd14ca60d38c0d31b9b09ec1052c901086841011a498da8b55a3cb24
 
 ARG ORAS_VERSION=1.3.3
-ARG ORAS_SHA256=9ce999f8d2de03fc03968b29d743077a58783e545e5eaa53917ca177352d0e59
+ARG ORAS_SHA256_AMD64=9ce999f8d2de03fc03968b29d743077a58783e545e5eaa53917ca177352d0e59
+ARG ORAS_SHA256_ARM64=ac7156f93a21e903f7ad606c792f3560f17e0cd0e36365634701b1e7cc4e4eca
+ARG ORAS_SHA256_RISCV64=bf87d5d86e92c87e46c5dfbbd52af1e804ba6d2ec9fb44096a3a78e2c1df823e
 
 # Declared before the first FROM so it's usable there. Pinned by digest,
 # not tag, to guard against supply-chain compromise.
@@ -104,7 +129,13 @@ ARG DOCKERFILE_FRONTEND_DIGEST=sha256:0adf442eae370b6087e08edc7c50b552d80ddf2615
 
 FROM ubuntu:22.04 AS ccache-builder
 ARG CCACHE_VERSION
-ARG CCACHE_SHA256
+ARG CCACHE_SHA256_AMD64
+ARG CCACHE_SHA256_ARM64
+ARG CCACHE_SHA256_RISCV64
+ARG STORAGE_HELPER_SHA256_AMD64
+ARG STORAGE_HELPER_SHA256_ARM64
+ARG STORAGE_HELPER_SHA256_RISCV64
+ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive
 # Enforce strict error handling: exit on error, unset vars, pipe failures
@@ -113,9 +144,16 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN apt-get update && apt-get install -y --no-install-recommends \
     wget ca-certificates python3 xz-utils \
     && rm -rf /var/lib/apt/lists/*
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-ccache.sh /tmp/install-ccache.sh
 RUN CCACHE_VERSION=${CCACHE_VERSION} \
-    CCACHE_SHA256=${CCACHE_SHA256} \
+    CCACHE_SHA256_AMD64=${CCACHE_SHA256_AMD64} \
+    CCACHE_SHA256_ARM64=${CCACHE_SHA256_ARM64} \
+    CCACHE_SHA256_RISCV64=${CCACHE_SHA256_RISCV64} \
+    STORAGE_HELPER_SHA256_AMD64=${STORAGE_HELPER_SHA256_AMD64} \
+    STORAGE_HELPER_SHA256_ARM64=${STORAGE_HELPER_SHA256_ARM64} \
+    STORAGE_HELPER_SHA256_RISCV64=${STORAGE_HELPER_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-ccache.sh
 
@@ -132,16 +170,23 @@ COPY --from=ccache-builder /install/ /install/
 # Outputs: /install/bin/mold, /install/lib/mold/...
 #############################################################
 
-FROM alpine:3.19 AS mold-builder
+FROM alpine:3.21 AS mold-builder
 ARG MOLD_VERSION
-ARG MOLD_SHA256
+ARG MOLD_SHA256_AMD64
+ARG MOLD_SHA256_ARM64
+ARG MOLD_SHA256_RISCV64
+ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-mold.sh /tmp/install-mold.sh
 RUN MOLD_VERSION=${MOLD_VERSION} \
-    MOLD_SHA256=${MOLD_SHA256} \
+    MOLD_SHA256_AMD64=${MOLD_SHA256_AMD64} \
+    MOLD_SHA256_ARM64=${MOLD_SHA256_ARM64} \
+    MOLD_SHA256_RISCV64=${MOLD_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-mold.sh
 
@@ -285,16 +330,23 @@ COPY --from=gdb-builder /install/ /install/
 # Outputs: /install/bin/cmake, /install/share/cmake-*/, ...
 #############################################################
 
-FROM alpine:3.19 AS cmake-builder
+FROM alpine:3.21 AS cmake-builder
 ARG CMAKE_VERSION
-ARG CMAKE_SHA256
+ARG CMAKE_SHA256_AMD64
+ARG CMAKE_SHA256_ARM64
+ARG CMAKE_SHA256_RISCV64
+ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-cmake.sh /tmp/install-cmake.sh
 RUN CMAKE_VERSION=${CMAKE_VERSION} \
-    CMAKE_SHA256=${CMAKE_SHA256} \
+    CMAKE_SHA256_AMD64=${CMAKE_SHA256_AMD64} \
+    CMAKE_SHA256_ARM64=${CMAKE_SHA256_ARM64} \
+    CMAKE_SHA256_RISCV64=${CMAKE_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-cmake.sh
 
@@ -311,16 +363,23 @@ COPY --from=cmake-builder /install/ /install/
 # Outputs: /install/bin/yq
 #############################################################
 
-FROM alpine:3.19 AS yq-builder
+FROM alpine:3.21 AS yq-builder
 ARG YQ_VERSION
-ARG YQ_SHA256
+ARG YQ_SHA256_AMD64
+ARG YQ_SHA256_ARM64
+ARG YQ_SHA256_RISCV64
+ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-yq.sh /tmp/install-yq.sh
 RUN YQ_VERSION=${YQ_VERSION} \
-    YQ_SHA256=${YQ_SHA256} \
+    YQ_SHA256_AMD64=${YQ_SHA256_AMD64} \
+    YQ_SHA256_ARM64=${YQ_SHA256_ARM64} \
+    YQ_SHA256_RISCV64=${YQ_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-yq.sh
 
@@ -337,7 +396,23 @@ COPY --from=yq-builder /install/ /install/
 # Outputs: /install/bin/zstd, /install/lib/libzstd.*, /install/include/...
 #############################################################
 
-FROM quay.io/pypa/manylinux_2_34_x86_64 AS zstd-builder
+#############################################################
+# manylinux base for the ABI-sensitive tools
+#
+# zstd, curl and openmpi are built against manylinux for the architecture being
+# produced, so their ABI matches the wheels shipped beside them. Unreferenced
+# stages are pruned from the build graph, so only the selected one is pulled.
+#
+# riscv64 has no 2_34 image - the manylinux riscv64 baseline starts at 2_39 -
+# so riscv64 builds against a glibc generation newer than the other two.
+#############################################################
+
+FROM quay.io/pypa/manylinux_2_34_x86_64 AS manylinux-amd64
+FROM quay.io/pypa/manylinux_2_34_aarch64 AS manylinux-arm64
+FROM quay.io/pypa/manylinux_2_39_riscv64 AS manylinux-riscv64
+FROM manylinux-${TARGETARCH} AS manylinux-base
+
+FROM manylinux-base AS zstd-builder
 ARG ZSTD_VERSION
 ARG ZSTD_SHA256
 
@@ -381,7 +456,7 @@ COPY --from=zstd-builder /install/ /install/
 # on both destinations with "version `OPENSSL_3.2.0' not found".
 #############################################################
 
-FROM quay.io/pypa/manylinux_2_34_x86_64 AS curl-builder
+FROM manylinux-base AS curl-builder
 ARG CURL_VERSION
 ARG CURL_SHA256
 ARG OPENSSL_VERSION
@@ -458,11 +533,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy SFPI version info files (single source of truth)
 COPY tt_metal/sfpi-version /tmp/sfpi-version
 COPY tt_metal/sfpi-info.sh /tmp/sfpi-info.sh
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-sfpi.sh /tmp/install-sfpi.sh
 
 # Install SFPI - version/hash are read from sfpi-version file
+ARG TARGETARCH
 RUN SFPI_INFO_SCRIPT=/tmp/sfpi-info.sh \
     SFPI_VERSION_FILE=/tmp/sfpi-version \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-sfpi.sh
 
@@ -480,7 +558,7 @@ COPY --from=sfpi-builder /install/ /install/
 # which produces /opt/openmpi-<tag>-ulfm/ in the final image.
 #############################################################
 
-FROM quay.io/pypa/manylinux_2_34_x86_64 AS openmpi-builder
+FROM manylinux-base AS openmpi-builder
 ARG OMPI_VERSION
 ARG OMPI_COMMIT_SHA
 ARG UCX_VERSION
@@ -556,16 +634,23 @@ COPY --from=openmpi-builder /opt/openmpi-${OMPI_VERSION}-ulfm/ /install/openmpi-
 # Outputs: /install/bin/oras
 #############################################################
 
-FROM alpine:3.19 AS oras-builder
+FROM alpine:3.21 AS oras-builder
 ARG ORAS_VERSION
-ARG ORAS_SHA256
+ARG ORAS_SHA256_AMD64
+ARG ORAS_SHA256_ARM64
+ARG ORAS_SHA256_RISCV64
+ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/lib-tool-arch.sh /tmp/lib-tool-arch.sh
 COPY dockerfile/scripts/install-oras.sh /tmp/install-oras.sh
 RUN ORAS_VERSION=${ORAS_VERSION} \
-    ORAS_SHA256=${ORAS_SHA256} \
+    ORAS_SHA256_AMD64=${ORAS_SHA256_AMD64} \
+    ORAS_SHA256_ARM64=${ORAS_SHA256_ARM64} \
+    ORAS_SHA256_RISCV64=${ORAS_SHA256_RISCV64} \
+    TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-oras.sh
 

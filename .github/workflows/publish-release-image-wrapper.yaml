@@ -16,13 +16,127 @@ on:
           - "ubuntu-22.04"
           - "ubuntu-24.04"
         description: "Platform to build and test"
+      architecture:
+        required: false
+        type: choice
+        default: "amd64"
+        options:
+          - "amd64"
+          - "arm64"
+        description: "Host architecture to build for. The image is published as tt-metalium-<platform>-<image>-<arch>."
+      runs-on:
+        required: false
+        type: string
+        default: ""
+        description: "Runner label for the build and image jobs. Leave empty to use this architecture's default; required for an architecture with no default yet."
 jobs:
   check-harbor:
     uses: ./.github/workflows/check-harbor.yaml
 
+  # The build is native, not emulated, so the architecture decides both the
+  # CMake toolchain file and which runner pool the work goes to. Only amd64 has
+  # a default runner pool today; the others take a label from the dispatch
+  # input until pools exist for them.
+  resolve-architecture:
+    runs-on: ubuntu-slim
+    outputs:
+      toolchain: ${{ steps.resolve.outputs.toolchain }}
+      runs-on: ${{ steps.resolve.outputs.runs-on }}
+      tool-runs-on: ${{ steps.resolve.outputs.tool-runs-on }}
+    steps:
+      - name: Resolve toolchain and runner
+        id: resolve
+        run: |
+          set -euo pipefail
+          case "${{ inputs.architecture }}" in
+            amd64)
+              echo "toolchain=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
+              DEFAULT_RUNNER=tt-ubuntu-2204-large-stable
+              TOOL_RUNNER=ubuntu-latest
+              ;;
+            arm64)
+              echo "toolchain=cmake/aarch64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
+              # GitHub-hosted arm64. build-aarch64-native.yaml already builds
+              # tt-metal here, so the pool is known to work, but note that that
+              # job passes --without-python-bindings: the wheel this workflow
+              # needs is a heavier build than anything arm64 has run so far.
+              # Replace with a Tenstorrent arm64 pool once one exists.
+              DEFAULT_RUNNER=ubuntu-24.04-arm
+              TOOL_RUNNER=ubuntu-24.04-arm
+              ;;
+            *)
+              echo "Unsupported architecture: ${{ inputs.architecture }}" >&2
+              exit 1
+              ;;
+          esac
+          RUNNER="${{ inputs['runs-on'] }}"
+          RUNNER="${RUNNER:-$DEFAULT_RUNNER}"
+          if [ -z "$RUNNER" ]; then
+            echo "No default runner pool for ${{ inputs.architecture }}; pass runs-on." >&2
+            exit 1
+          fi
+          echo "runs-on=$RUNNER" >> "$GITHUB_OUTPUT"
+          # The tool layers are small, so they build on a shared runner rather
+          # than the large pool the wheel needs - but still a native one.
+          echo "tool-runs-on=${TOOL_RUNNER:-$RUNNER}" >> "$GITHUB_OUTPUT"
+
+  # Tool layers are per-architecture, so an architecture nothing has published
+  # before has none of them in the registry. Build whatever is missing before
+  # the wheel build or the image bake tries to pull it.
+  tool-data:
+    needs: [resolve-architecture]
+    if: ${{ !cancelled() && needs.resolve-architecture.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tool_data: ${{ steps.data.outputs.tool_data }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: https://ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute tool data
+        id: data
+        env:
+          ARCHITECTURE: ${{ inputs.architecture }}
+        run: |
+          set -euo pipefail
+          TOOL_DATA=$(.github/scripts/compute-tool-data.sh "$GITHUB_REPOSITORY" --arch "$ARCHITECTURE")
+          {
+            echo "tool_data<<EOJSON"
+            echo "$TOOL_DATA"
+            echo "EOJSON"
+          } >> "$GITHUB_OUTPUT"
+
+  build-tools:
+    needs: [resolve-architecture, tool-data]
+    if: >-
+      ${{ !cancelled() && needs.tool-data.result == 'success'
+      && fromJson(needs.tool-data.outputs.tool_data).any_missing == 'true' }}
+    uses: ./.github/workflows/build-docker-tools.yaml
+    permissions:
+      contents: read
+      packages: write
+    secrets: inherit
+    with:
+      tool-data: ${{ needs.tool-data.outputs.tool_data }}
+      architecture: ${{ inputs.architecture }}
+      runs-on: ${{ needs.resolve-architecture.outputs['tool-runs-on'] }}
+
   build-artifact:
-    needs: check-harbor
-    if: ${{ !cancelled() }}
+    needs: [check-harbor, resolve-architecture, build-tools]
+    if: >-
+      ${{ !cancelled() && needs.resolve-architecture.result == 'success'
+      && needs.build-tools.result != 'failure' && needs.build-tools.result != 'cancelled' }}
     uses: ./.github/workflows/build-artifact.yaml
     permissions:
       packages: write
@@ -33,6 +147,9 @@ jobs:
       build-wheel: true
       platform: ${{ inputs.platform == 'ubuntu-24.04' && 'Ubuntu 24.04' || 'Ubuntu 22.04' }}
       enable-lto: false
+      architecture: ${{ inputs.architecture }}
+      toolchain: ${{ needs.resolve-architecture.outputs.toolchain }}
+      runs-on: ${{ needs.resolve-architecture.outputs.runs-on }}
   create-image-tag-name:
     runs-on: ubuntu-slim
     outputs:
@@ -54,7 +171,12 @@ jobs:
       - check-harbor
       - build-artifact
       - create-image-tag-name
-    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && needs.create-image-tag-name.result == 'success' }}
+      - resolve-architecture
+      - build-tools
+    if: >-
+      ${{ !cancelled() && needs.build-artifact.result == 'success'
+      && needs.create-image-tag-name.result == 'success'
+      && needs.build-tools.result != 'failure' && needs.build-tools.result != 'cancelled' }}
     secrets: inherit
     with:
       version: dev-${{ needs.create-image-tag-name.outputs.image-tag-name }}
@@ -63,3 +185,5 @@ jobs:
       platform: ${{ inputs.platform }}
       image: ${{ matrix.image }}
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+      architecture: ${{ inputs.architecture }}
+      runs-on: ${{ needs.resolve-architecture.outputs.runs-on }}

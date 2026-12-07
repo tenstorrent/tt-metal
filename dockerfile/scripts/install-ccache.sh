@@ -3,25 +3,28 @@
 # Apt's version for 20.04 predates remote_storage support
 set -euo pipefail
 
+# shellcheck source=dockerfile/scripts/lib-tool-arch.sh
+source "${LIB_TOOL_ARCH:-$(dirname "${BASH_SOURCE[0]}")/lib-tool-arch.sh}"
+
 CCACHE_VERSION="${CCACHE_VERSION:-4.14}"
-# SHA256 for ccache-4.14-linux-x86_64-glibc.tar.xz
-# Note: starting v4.11, upstream renamed the tarball to include -glibc suffix
-# Verified by downloading and computing hash with compute-hashes.sh
-CCACHE_SHA256="${CCACHE_SHA256:-45a91165db7092e67c6208ada03f54700e684c4cd3735f9031de95669ed9272c}"
+# Note: starting v4.11, upstream renamed the tarball to include -glibc suffix.
+# ccache names its tarballs with the uname spelling.
+CCACHE_ARCH="$(tool_arch_uname)"
+CCACHE_SHA256="$(tool_checksum CCACHE_SHA256)"
 
 # Remote storage helper for S3-backed ccache (crsh: custom storage protocol).
 # ccache derives the helper name (ccache-storage-s3) from the s3:// URL scheme
 # and looks for it in its libexec_dirs (baked in as /usr/local/libexec below).
+# This one names its tarballs with the Docker spelling.
 STORAGE_HELPER_VERSION="${STORAGE_HELPER_VERSION:-0.1.7}"
-# SHA256 for ccache-storage-s3-go-0.1.7-linux-amd64.tar.gz
-# Verified by downloading from GitHub releases and running sha256sum.
-STORAGE_HELPER_SHA256="${STORAGE_HELPER_SHA256:-3ac52edbcbda895c5514f13eac39e6d9a9e2550234b331c8e14050a94b79854c}"
+STORAGE_HELPER_ARCH="$(tool_arch)"
+STORAGE_HELPER_SHA256="$(tool_checksum STORAGE_HELPER_SHA256)"
 
 INSTALL_DIR="${INSTALL_DIR:-/usr/local}"
-DOWNLOAD_URL="https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-linux-x86_64-glibc.tar.xz"
+DOWNLOAD_URL="https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-linux-${CCACHE_ARCH}-glibc.tar.xz"
 TMPFILE="/tmp/ccache.tar.xz"
 
-echo "Installing ccache ${CCACHE_VERSION}..."
+echo "Installing ccache ${CCACHE_VERSION} for ${CCACHE_ARCH}..."
 
 # Download (use curl if wget not available)
 if command -v wget &> /dev/null; then
@@ -70,7 +73,7 @@ rm -f "${TMPFILE}"
 # ---------------------------------------------------------------------------
 echo "Installing ccache-storage-s3 helper ${STORAGE_HELPER_VERSION}..."
 
-STORAGE_HELPER_URL="https://github.com/blozano-tt/ccache-storage-s3-go/releases/download/v${STORAGE_HELPER_VERSION}/ccache-storage-s3-go-${STORAGE_HELPER_VERSION}-linux-amd64.tar.gz"
+STORAGE_HELPER_URL="https://github.com/blozano-tt/ccache-storage-s3-go/releases/download/v${STORAGE_HELPER_VERSION}/ccache-storage-s3-go-${STORAGE_HELPER_VERSION}-linux-${STORAGE_HELPER_ARCH}.tar.gz"
 STORAGE_HELPER_TMPFILE="/tmp/ccache-storage-s3.tar.gz"
 
 # Download (use curl if wget not available)

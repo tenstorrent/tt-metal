@@ -1,10 +1,11 @@
 #!/bin/bash
 # Compute tool image tags and check existence
 #
-# Usage: compute-tool-data.sh <repo> [--force-rebuild] [--check-exists]
+# Usage: compute-tool-data.sh <repo> [--arch ARCH] [--force-rebuild] [--check-exists]
 #
 # Arguments:
 #   repo            GitHub repository (e.g., "owner/repo")
+#   --arch ARCH     Architecture to compute tags for: amd64 (default), arm64, riscv64
 #   --force-rebuild Treat all images as missing (optional)
 #   --check-exists  Check if images exist in registry (optional, default: true)
 #
@@ -16,7 +17,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 <repo> [--force-rebuild] [--check-exists]" >&2
+    echo "Usage: $0 <repo> [--arch ARCH] [--force-rebuild] [--check-exists]" >&2
     exit 1
 }
 
@@ -29,9 +30,14 @@ shift
 
 FORCE_REBUILD=false
 CHECK_EXISTS=true
+ARCH=amd64
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --arch)
+            ARCH="${2:?--arch requires a value}"
+            shift 2
+            ;;
         --force-rebuild)
             FORCE_REBUILD=true
             shift
@@ -51,8 +57,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Compute tool tags using existing script (always produces canonical ghcr.io tags)
-TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "$REPO")
+# Compute tool tags using existing script (always produces canonical ghcr.io tags).
+# Tool images are per-architecture, so the tags - and therefore the existence
+# checks below - are specific to $ARCH.
+TOOL_TAGS=$(.github/scripts/compute-tool-tags.sh "$REPO" "$ARCH")
 
 # Derive tool list by parsing docker-bake.hcl directly — no Docker invocation needed.
 # Avoids 5-15s buildx daemon cold-start on fresh runners.
