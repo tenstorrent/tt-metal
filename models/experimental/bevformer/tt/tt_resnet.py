@@ -1154,7 +1154,9 @@ class TTResNet:
         transposed = ttnn.transpose(x, 2, 3)
         ttnn.deallocate(x)
         hwc = ttnn.pad(
-            transposed, [(0, 0), (0, 0), (0, 0), (0, self.stem_hwc_channels(image.device(), channels) - channels)], 0.0
+            transposed,
+            [(0, 0), (0, 0), (0, 0), (0, self.stem_hwc_channels(transposed.device(), channels) - channels)],
+            0.0,
         )
         ttnn.deallocate(transposed)
         y, height, width = self.conv1(hwc)
