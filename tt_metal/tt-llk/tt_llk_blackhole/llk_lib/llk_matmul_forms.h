@@ -2224,7 +2224,9 @@ constexpr MathFidelity matmul_phase_fidelity()
                           (fp32_dest || out_format == DataFormat::Float32 || out_format == DataFormat::Invalid);
     if constexpr (in0_format != in1_format || in0_format == DataFormat::Invalid || keep)
     {
-        return math_fidelity; // mixed or unknown operand formats (bits not proven on hardware), or a cell that keeps main's fidelity
+        // mixed or unknown operand formats are not folded here: the run time phase count (llk_math_matmul_phases.h) drops mixed pairs per
+        // operand, bit identical to the parent on silicon. Also the cell that keeps main's fidelity.
+        return math_fidelity;
     }
     else if constexpr (lo_a_zero && lo_b_zero)
     {
