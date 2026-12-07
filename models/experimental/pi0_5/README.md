@@ -4,6 +4,9 @@ End-to-end TTNN implementation of the **π₀.₅** (PI0.5) vision-language-acti
 
 This package is **self-contained** — it does not import from `models/experimental/pi0/`.
 
+The fastest path is the **16-chip Blackhole Galaxy pipeline** (TP=8 prefill + 8-stage
+streamed denoise) — see [16-chip BH Galaxy pipeline](#16-chip-bh-galaxy-pipeline-pipeline_16_decodepy).
+
 There is also an experimental **28-chip Blackhole Galaxy** spatial pipeline that
 spreads the stages across a 32-chip mesh — see [BH Galaxy multi-chip pipeline](#bh-galaxy-multi-chip-pipeline-tttt_bh_glx).
 
@@ -348,6 +351,97 @@ PYTHONPATH=$PWD python_env/bin/pytest -xvs \
 | trace capture (one-time) | ~410 ms |
 
 The SigLIP encoder runs entirely in **L1 block-sharded layout on a common 12×8 = 96-core grid** (ViT-BH tech report §5.3 pattern). Hidden states stay block-sharded across all 27 encoder layers — only re-tiling for SDPA, which uses the full 13×10 grid. The 12×8 grid is the largest divisor-clean choice given hidden=1152 (36 tiles, divisible by 12) and M=512 (16 tiles, divisible by 8); going wider (e.g. 13×10) would need >8% weight/compute padding to keep tile divisibility, which doesn't pay back. Runtime master switch: `PI0_SIGLIP_BS=0` reverts to the interleaved-LN baseline at ~65.1 ms with no rebuild.
+
+---
+
+## 16-chip BH Galaxy pipeline (`pipeline_16_decode.py`)
+
+`Pi0_5GLX16DecodePipeline` runs pi0.5 on 16 chips of a Blackhole Galaxy, opened as a
+direct (2,8) mesh — rows 0-1 of the Galaxy's (4,8) — leaving the other 16 chips free.
+
+```
+row 0:  P P P P P P P P   SigLIP DP + prefix build + TP=8 VLM prefill (Linear CCL)
+row 1:  D D D D D D D D   8-stage streamed denoise (ttnn.experimental.matmul_decode), Euler loop
+```
+
+Per chunk: prefill trace replays on row 0's CQ0, the KV cache moves row 0 → row 1 over
+device-direct sockets (`PI0_KV_SOCKET=1`, no host bounce), the denoise loop trace replays
+on row 1, and the **next** chunk's H2D upload runs on CQ1 overlapped with compute (2CQ).
+Tiny tiles (`PI05_TILE_HEIGHT=16`) are the production default.
+
+### Setup
+
+Build tt-metal from this branch and create the venv:
+
+```bash
+git clone -b sdawle/pi05_tiny_tile_integration --recurse-submodules https://github.com/tenstorrent/tt-metal.git
+cd tt-metal
+./install_dependencies.sh      # needs sudo
+./build_metal.sh
+./create_venv.sh
+export TT_METAL_HOME=$PWD PYTHONPATH=$PWD
+```
+
+**Checkpoint.** The pipeline uses the upstream openpi **pi05_libero** checkpoint
+(action_horizon=10). The HF torch mirror `openpi/pi05_libero` is gated (needs
+`huggingface-cli login`); the identical Orbax original at
+`gs://openpi-assets/checkpoints/pi05_libero` is public (~12.4 GB) and converts with openpi's
+exporter (needs `uv`, ~44 GB RAM, ~1 min CPU):
+
+```bash
+export PI05_CACHE=$HOME/pi05_cache
+# 1. download the Orbax checkpoint (the directory name must contain "pi05")
+mkdir -p $PI05_CACHE/pi05_libero_jax && cd $PI05_CACHE/pi05_libero_jax
+curl -sfL "https://storage.googleapis.com/storage/v1/b/openpi-assets/o?prefix=checkpoints/pi05_libero/&fields=items(name)" \
+  | python3 -c "import json,sys; [print(i['name']) for i in json.load(sys.stdin)['items']]" \
+  | while read -r n; do f=${n#checkpoints/pi05_libero/}; mkdir -p "$(dirname "$f")"; \
+      curl -sfL --retry 5 -o "$f" "https://storage.googleapis.com/openpi-assets/$n"; done
+# 2. openpi env + its AdaRMS transformers patch (same pinned commit as p150/weights/download_pi05_base.sh)
+git clone https://github.com/Physical-Intelligence/openpi.git $PI05_CACHE/openpi && cd $PI05_CACHE/openpi
+git checkout 215abfb217dbac7d5f1273282331b9b1866c0479
+UV_LINK_MODE=copy GIT_LFS_SKIP_SMUDGE=1 uv sync
+cp -r src/openpi/models_pytorch/transformers_replace/* .venv/lib/python3.11/site-packages/transformers/
+# 3. convert (bf16, like the HF mirror) and copy assets/
+JAX_PLATFORMS=cpu .venv/bin/python examples/convert_jax_model_to_pytorch.py \
+  --checkpoint_dir $PI05_CACHE/pi05_libero_jax --config_name pi05_libero --precision bfloat16 \
+  --output_path $PI05_CACHE/pi05_libero_upstream
+cp -r $PI05_CACHE/pi05_libero_jax/assets $PI05_CACHE/pi05_libero_upstream/
+export PI05_CHECKPOINT_DIR=$PI05_CACHE/pi05_libero_upstream
+```
+
+Result: `model.safetensors` (~7.2 GB bf16), `config.json` (`action_horizon: 10`),
+`assets/physical-intelligence/libero/norm_stats.json`. An exporter `libGL.so.1` traceback
+from a torch compile worker is harmless.
+
+**Chip selection.** Which physical chips form rows 0-1 differs between Galaxies, so the
+first run probes the (4,8) mesh once in a subprocess (~25 s) and caches the 16 PCI BDFs in
+`~/.cache/tt-metal/pi05/decode16_visible_devices.json` (keyed by the host's devices; delete
+it to re-probe). An explicit `TT_VISIBLE_DEVICES` overrides this, and `PI0_16_FULL_MESH=1`
+opens all 32 chips and carves the (2,8) instead (same perf, but occupies the whole Galaxy).
+If the probe fails the pipeline falls back to `PI0_16_FULL_MESH=1` automatically.
+
+### Perf — e2e trace + 2CQ
+
+The test auto-applies `_bench_runs/pi05_production.env` plus the 16-chip flags
+(`PI0_TP=8`, `PI0_TP4_ATTN_HEADPAR=1`, `PI0_MLP_BS=1`, `PI0_MLP_FUSED_RS=0`, `PI0_KV_SOCKET=1`),
+so only the checkpoint and camera count need setting. It reports 1CQ and 2CQ medians over
+`PERF_ITERS=20` chunks; 2CQ is the headline number.
+
+```bash
+tt-smi -glx_reset   # start clean (tt-smi -r needs CPLD FW >= 1.16 on Galaxy)
+T=models/experimental/pi0_5/tests/perf/test_perf_tt_bh_glx_16_e2e_trace_2cq.py
+
+# 3 cameras, all real
+PI0_NUM_CAMERAS=3 PI0_VLM_CHUNK_SIZE=1024 python_env/bin/pytest -sq $T
+# 2 cameras
+PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768 python_env/bin/pytest -sq $T
+# 3 cameras with slot 3 padded + masked — what LIBERO actually feeds (2 real cams);
+# PI05_COMPACT_MASKED_PREFIX drops the padded camera before prefill (prefix 1024 -> 768)
+PI0_NUM_CAMERAS=3 PI0_VLM_CHUNK_SIZE=1024 PI05_BENCH_PAD_LAST_CAMERA=1 python_env/bin/pytest -sq $T
+```
+
+Rollouts use `eval/libero_rollout.py --backend ttnn_16_decode` (see
+[LIBERO simulator rollout](#libero-simulator-rollout)).
 
 ---
 

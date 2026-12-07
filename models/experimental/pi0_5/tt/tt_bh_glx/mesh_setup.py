@@ -125,18 +125,27 @@ def open_decode_16_mesh(
     # open_mesh_device(MeshShape(2,8)) alone fails MGD topology mapping on the full
     # 32-chip descriptor; restricting the discovered topology to exactly those 16
     # physical chips via TT_VISIBLE_DEVICES makes the (2,8) map (verified). The
-    # subset is the (4,8) rows 0-1 physical device IDs on this Galaxy (chips
-    # 0-7 + 24-31 — the mapping is NOT identity; queried from a (4,8) carve).
+    # subset is the (4,8) rows 0-1 chips, which are machine-specific (the mapping
+    # is NOT identity and differs between Galaxies), so it is discovered once per
+    # host and cached as PCI BDFs (see galaxy_topology.py). If discovery fails we
+    # fall back to the full-(4,8)-parent + carve path, which works on any Galaxy.
     # Runtime os.environ set is read at cluster init (before the open below).
-    # setdefault: an explicit external TT_VISIBLE_DEVICES still wins. Ring CCL is
+    # An explicit external TT_VISIBLE_DEVICES still wins. Ring CCL is
     # still impossible (the prefill row is a (2,8) sub-view; Ring deadlocks under
     # the FABRIC_2D the KV sockets require) -> prefill stays Linear.
     # PI0_16_FULL_MESH=1 restores the old full-(4,8)-parent + carve path.
     _full_mesh = os.environ.get("PI0_16_FULL_MESH", "").lower() in ("1", "true", "yes", "on")
+    if not _full_mesh and "TT_VISIBLE_DEVICES" not in os.environ:
+        from .galaxy_topology import decode16_visible_devices
+
+        try:
+            os.environ["TT_VISIBLE_DEVICES"] = decode16_visible_devices()
+        except Exception as e:
+            print(f"[16-chip] WARN: {e}\n[16-chip] falling back to PI0_16_FULL_MESH=1", flush=True)
+            _full_mesh = True
     if _full_mesh:
         _mesh_shape, _expected = ttnn.MeshShape(4, 8), 32
     else:
-        os.environ.setdefault("TT_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7,24,25,26,27,28,29,30,31")
         _mesh_shape, _expected = ttnn.MeshShape(2, 8), 16
     open_kwargs = {"mesh_shape": _mesh_shape}
     if l1_small_size is not None:
