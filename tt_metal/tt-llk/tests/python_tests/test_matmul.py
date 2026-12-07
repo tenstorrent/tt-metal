@@ -29,9 +29,9 @@ from helpers.param_config import (
     parametrize,
 )
 from helpers.perf.blaze import compile_only
-from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_INDEX,
@@ -44,6 +44,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     PARTIAL_FACE,
+    PERF_RUN_TYPE,
     THROTTLE_LEVEL,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -105,6 +106,34 @@ ALL_MATMUL_COMBINATIONS = generate_format_aware_matmul_combinations(
 MATMUL_AXIS_NAMES = ("formats", "dest_acc", "ct_dim", "rt_dim", "kt_dim")
 
 
+def matmul_parameters(math_fidelity, dest_sync, matmul_dims, loop_factor):
+    """Templates and runtimes of matmul_test.cpp, shared by test_matmul and perf_matmul.
+
+    The kernel also reads the dest index, block, tile-shape and partial-face params; perf_matmul's
+    report has no columns for them, so they stay compile-only.
+    """
+    templates = [
+        MATH_FIDELITY(math_fidelity),
+        DEST_SYNC(dest_sync),
+        THROTTLE_LEVEL(),
+        compile_only(MATMUL_ROW_MOP()),
+        LOOP_FACTOR(loop_factor),
+    ]
+    runtimes = [
+        UNPACK_TRANS_FACES(Transpose.No),
+        NUM_FACES(),
+        TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+        compile_only(DEST_INDEX()),
+        compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
+        compile_only(PARTIAL_FACE()),
+        compile_only(IN_TILE_DIMS()),
+        compile_only(NUM_BLOCKS()),
+        compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
+        CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
+    ]
+    return templates, runtimes
+
+
 @parametrize(
     math_fidelity=ALL_MATH_FIDELITIES,
     **flat_axes(MATMUL_AXIS_NAMES, ALL_MATMUL_COMBINATIONS),
@@ -119,107 +148,14 @@ def test_matmul(
     kt_dim,
     boot_mode=BootMode.DEFAULT,
 ):
-    _run_matmul_test(
-        math_fidelity,
-        formats,
-        dest_acc,
-        ct_dim,
-        rt_dim,
-        kt_dim,
-        boot_mode=boot_mode,
-    )
+    torch_format = format_dict[formats.output_format]
 
-
-def _matmul_test_config_kwargs(
-    math_fidelity,
-    formats,
-    dest_acc,
-    dest_sync,
-    matmul_dims,
-    variant_stimuli,
-    loop_factor,
-):
-    return {
-        "test_name": "sources/matmul_test.cpp",
-        "formats": formats,
-        "templates": [
-            MATH_FIDELITY(math_fidelity),
-            DEST_SYNC(dest_sync),
-            THROTTLE_LEVEL(),
-            compile_only(MATMUL_ROW_MOP()),
-            LOOP_FACTOR(loop_factor),
-        ],
-        "runtimes": [
-            UNPACK_TRANS_FACES(Transpose.No),
-            NUM_FACES(),
-            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
-            # The shared kernel reads these; perf_matmul's report has no columns for them.
-            compile_only(DEST_INDEX()),
-            compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
-            compile_only(PARTIAL_FACE()),
-            compile_only(IN_TILE_DIMS()),
-            compile_only(NUM_BLOCKS()),
-            compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
-            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
-        ],
-        "variant_stimuli": variant_stimuli,
-        "dest_acc": dest_acc,
-    }
-
-
-def _run_matmul_test(
-    math_fidelity,
-    formats,
-    dest_acc,
-    ct_dim,
-    rt_dim,
-    kt_dim,
-    dest_sync=DestSync.Half,
-    *,
-    boot_mode=BootMode.DEFAULT,
-    is_perf=False,
-    perf_report=None,
-    run_types=None,
-    loop_factor=1,
-):
-    """Run matmul_test.cpp functionally, or for perf when ``is_perf`` is true.
-    A, B and the result are addressed through their real L1 buffers; a matmul too big for L1 is skipped.
-    """
-    input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
-    input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
-    matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
+    # A, B and the result are addressed through their real L1 buffers
     if not matmul_fits_l1(formats, rt_dim, ct_dim, kt_dim):
         pytest.skip(f"matmul {rt_dim}x{ct_dim}x{kt_dim} does not fit in L1")
 
-    if is_perf:
-        if perf_report is None:
-            raise ValueError("perf_report must be provided when is_perf=True")
-        configuration = create_test_or_perf_config(
-            is_perf=True,
-            run_types=run_types,
-            test_config_kwargs=_matmul_test_config_kwargs(
-                math_fidelity,
-                formats,
-                dest_acc,
-                dest_sync,
-                matmul_dims,
-                StimuliConfig(
-                    None,
-                    formats.input_format,
-                    None,
-                    formats.input_format,
-                    formats.output_format,
-                    tile_count_A=matmul_dims.tile_cnt_in0,
-                    tile_count_B=matmul_dims.tile_cnt_in1,
-                    tile_count_res=matmul_dims.output_tile_cnt,
-                ),
-                loop_factor,
-            ),
-        )
-        configuration.run(perf_report)
-        return
-
-    torch_format = format_dict[formats.output_format]
+    input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
+    input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
 
     sfpu_false_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -230,6 +166,9 @@ def _run_matmul_test(
         spec_A=sfpu_false_spec,
         spec_B=sfpu_false_spec,
     )
+
+    # Calculate all matmul dimensions using helper function
+    matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
     generate_golden = get_golden_generator(MatmulGolden)
     golden_tensor = generate_golden(
@@ -257,27 +196,25 @@ def _run_matmul_test(
         tilized_A = src_A
         tilized_B = src_B
 
-    configuration = create_test_or_perf_config(
-        is_perf=False,
-        run_types=[PerfRunType.L1_TO_L1],
-        test_config_kwargs=_matmul_test_config_kwargs(
-            math_fidelity,
-            formats,
-            dest_acc,
-            dest_sync,
-            matmul_dims,
-            StimuliConfig(
-                tilized_A.flatten(),
-                formats.input_format,
-                tilized_B.flatten(),
-                formats.input_format,
-                formats.output_format,
-                tile_count_A=tile_cnt_A,
-                tile_count_B=tile_cnt_B,
-                tile_count_res=matmul_dims.output_tile_cnt,
-            ),
-            loop_factor,
+    templates, runtimes = matmul_parameters(
+        math_fidelity, DestSync.Half, matmul_dims, loop_factor=1
+    )
+    configuration = TestConfig(
+        "sources/matmul_test.cpp",
+        formats,
+        templates=[*templates, PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
+        runtimes=runtimes,
+        variant_stimuli=StimuliConfig(
+            tilized_A.flatten(),
+            formats.input_format,
+            tilized_B.flatten(),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_B,
+            tile_count_res=matmul_dims.output_tile_cnt,
         ),
+        dest_acc=dest_acc,
         boot_mode=boot_mode,
     )
 

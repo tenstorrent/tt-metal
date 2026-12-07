@@ -11,18 +11,16 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
 )
-from helpers.matmul_sweep import (
-    dest_corner_mn,
-    matmul_fits_l1,
-)
+from helpers.matmul_sweep import dest_corner_mn, generate_tile_dims, matmul_fits_l1
 from helpers.param_config import (
     flat_axes,
     input_output_formats,
     max_dest_tiles,
     parametrize,
 )
-from helpers.perf.core import ALL_PERF_RUN_TYPES
-from test_matmul import _run_matmul_test
+from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
+from helpers.stimuli_config import StimuliConfig
+from test_matmul import matmul_parameters
 
 # Long K only: perf_math_matmul times kt 1 and 4 through the same kernel. kt=32 is
 # perf-only, and only the shapes whose matrices fit in L1 are swept.
@@ -124,16 +122,33 @@ def test_perf_matmul(
     kt_dim,
     math_fidelity,
 ):
-    _run_matmul_test(
-        math_fidelity,
-        formats,
-        dest_acc,
-        ct_dim,
-        rt_dim,
-        kt_dim,
-        dest_sync,
-        is_perf=True,
-        perf_report=perf_report,
-        run_types=ALL_PERF_RUN_TYPES,
-        loop_factor=64,
+    matmul_dims = generate_tile_dims(
+        (
+            [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
+            [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
+        )
     )
+    templates, runtimes = matmul_parameters(
+        math_fidelity, dest_sync, matmul_dims, loop_factor=64
+    )
+
+    configuration = PerfConfig(
+        "sources/matmul_test.cpp",
+        formats,
+        run_types=ALL_PERF_RUN_TYPES,
+        templates=templates,
+        runtimes=runtimes,
+        variant_stimuli=StimuliConfig(
+            None,
+            formats.input_format,
+            None,
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=matmul_dims.tile_cnt_in0,
+            tile_count_B=matmul_dims.tile_cnt_in1,
+            tile_count_res=matmul_dims.output_tile_cnt,
+        ),
+        dest_acc=dest_acc,
+    )
+
+    configuration.run(perf_report)
