@@ -54,24 +54,36 @@ CASES = {
     "rows_gather": ((1, 1, 512, 18432), ttnn.bfloat16, RM, DRAM, 5, -1),
     "rows_fp32_l1_tiny": ((2, 3, 4, 4, 2), ttnn.float32, RM, L1, 5, 3),
     "rows_rank1": ((50,), ttnn.float32, RM, L1, 7, 0),
+    # Refinement 2b: seg (rows above the L1 staging budget) and P > 256 pieces
+    "seg_rows_split": ((2, 400000), ttnn.bfloat16, RM, DRAM, 2, -1),
+    "seg_rows_batch": ((4, 400000), ttnn.bfloat16, RM, DRAM, 2, 0),
+    "seg_rows_misaligned": ((2, 400001), ttnn.bfloat16, RM, DRAM, 3, -1),
+    "many_tile_w300": ((32, 32 * 300), ttnn.bfloat16, T, DRAM, 300, -1),
+    "many_shift_w300": ((32, 16 * 300), ttnn.bfloat16, T, DRAM, 300, -1),
+    "many_rm_batch300": ((300, 2048), ttnn.bfloat16, RM, DRAM, 300, 0),
+    "many_rows_split300": ((64, 600), ttnn.bfloat16, RM, DRAM, 300, -1),
 }
+# Calls per side; stock launches one op per piece, so many-piece cases take fewer calls to stay
+# inside the profiler's per-run op buffer.
+N_CALLS_OF = {k: 1 for k in CASES if k.startswith("many_")}
 
 
 @pytest.mark.parametrize("case", list(CASES))
 def test_ab(device, case):
     shape, dtype, layout, mem, chunks, dim = CASES[case]
+    n_calls = N_CALLS_OF.get(case, N_CALLS)
     torch.manual_seed(0)
     x = torch.randn(shape, dtype=torch.float32)
     x_tt = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=mem)
     ttnn.chunk(x_tt, chunks, dim)  # warm both program caches outside the measured window
     g6_chunk(x_tt, chunks, dim)
     ttnn.synchronize_device(device)
-    signpost(f"{case}|stock")
-    for _ in range(N_CALLS):
+    signpost(f"{case}#{n_calls}|stock")
+    for _ in range(n_calls):
         ttnn.chunk(x_tt, chunks, dim)
     ttnn.synchronize_device(device)
-    signpost(f"{case}|g6")
-    for _ in range(N_CALLS):
+    signpost(f"{case}#{n_calls}|g6")
+    for _ in range(n_calls):
         g6_chunk(x_tt, chunks, dim)
     ttnn.synchronize_device(device)
-    signpost(f"{case}|end")
+    signpost(f"{case}#{n_calls}|end")

@@ -6,8 +6,11 @@
 Answers every call ttnn.chunk answers, with the same result (values, shape, padded shape,
 dtype, layout, memory config, number and order of outputs), and raises the same kind of error
 where ttnn.chunk raises:
-  P >= 2: one program (regime page_route / row_split / tile_shift, see the program descriptor)
-          writes the P new pieces; returns them as a list.
+  P >= 2: one program (regime page_route / row_split / tile_shift / seg, see the program
+          descriptor) writes the P new pieces; returns them as a list. Any P: up to MAX_PIECES
+          piece addresses travel as common runtime args, above that per core (windowed).
+          ROW_MAJOR rows too long to stage whole stream in chunks (regime seg); an ND-only
+          sharded x gets stock's per-dim re-derived ND shard spec for its pieces.
   P == 1: returns [input_tensor] itself — no program, no allocation.
   dim == -(rank + 1): ttnn.chunk answers with views of x itself (P = number of chunks of the
           last dim); so does this op — no program.
@@ -23,7 +26,6 @@ import ttnn
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from .g6_chunk_program_descriptor import (
-    MAX_PIECES,
     REGIME_PAGE_ROUTE,
     REGIME_ROW_SPLIT,
     REGIME_TILE_SHIFT,
@@ -248,9 +250,6 @@ def g6_chunk(input_tensor: ttnn.Tensor, chunks: int, dim: int = 0) -> list:
     S, P, _ = split_params(shape[d], chunks)
     if P == 1:
         return [input_tensor]
-    if P > MAX_PIECES:
-        raise ChunkRuntimeError(f"g6_chunk: P={P} pieces exceeds MAX_PIECES={MAX_PIECES}")
-
     plan = plan_chunk(input_tensor, chunks, d)
     device = input_tensor.device()
     layout = input_tensor.layout

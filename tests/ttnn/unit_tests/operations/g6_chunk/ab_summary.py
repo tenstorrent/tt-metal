@@ -29,16 +29,17 @@ def main(path):
         case, who = key.split("|")
         if who != "stock":
             continue
+        n_calls = int(case.split("#")[1]) if "#" in case else N_CALLS
         out = {}
         for w in ("stock", "g6"):
             ops = groups.get(f"{case}|{w}", [])
-            per = max(1, len(ops) // N_CALLS)
+            per = max(1, len(ops) // n_calls)
             durs = [float(r["DEVICE KERNEL DURATION [ns]"] or 0) for r in ops]
-            calls = [sum(durs[i : i + per]) for i in range(0, per * N_CALLS, per)]
+            calls = [sum(durs[i : i + per]) for i in range(0, per * n_calls, per)]
             out[w] = (per, statistics.median(calls) / 1000 if calls else float("nan"))
         s_per, s_us = out["stock"]
         _, g_us = out["g6"]
-        print(f"{case:22s} {s_per:14d} {s_us:10.2f} {g_us:10.2f} {s_us / g_us:8.2f}x")
+        print(f"{case.split('#')[0]:22s} {s_per:14d} {s_us:10.2f} {g_us:10.2f} {s_us / g_us:8.2f}x")
 
 
 if __name__ == "__main__":

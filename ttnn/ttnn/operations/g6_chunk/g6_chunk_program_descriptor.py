@@ -15,6 +15,11 @@
     stages per output tile its source tile (shift 0) or source tile pair; g6_chunk_writer_shift.cpp
     merges the pair into the shifted output tile. bfloat8_b: compute converts the pairs to
     bfloat16 (the dtype ttnn.chunk returns for such pieces).
+  seg (Refinement 2b): ROW_MAJOR interleaved x whose whole-row staging exceeds the L1 budget, or
+    a ROW_MAJOR call above MAX_PIECES. g6_chunk_reader_seg.cpp / g6_chunk_writer_seg.cpp move
+    piece-row chunks of <= SEG_CHUNK_BYTES, piece-major (g6_chunk_seg_cursor.hpp).
+  Above MAX_PIECES the writer is windowed (g6_chunk_piece_addr.hpp): tile_shift and seg walk
+    piece-major, a tile-aligned TILE cut runs on the tile_shift kernels as all-direct copies.
 
 Work split: contiguous flat-page ranges over the full compute grid
 (``ttnn.split_work_to_cores(grid, total_pages, row_wise=True)``).
@@ -62,11 +67,23 @@ SHIFT_BLOCK_TILES = 8
 # Writer-owned scratch ring (row_split gathers, tile_shift merges), flushed on wrap.
 SCRATCH_SLOTS = 8
 
+# --- Refinement 2b knobs ---
+# seg regime (ROW_MAJOR rows too long to stage whole, or windowed RM calls): a unit is a chunk
+# of at most SEG_CHUNK_BYTES of one piece row; SEG_BLOCK_BYTES of slots per CB quantum.
+SEG_CHUNK_BYTES = 32768
+SEG_BLOCK_BYTES = 65536
+
 # --- Mechanism caps ---
-# Piece base addresses travel as writer common RT args (one word per piece). The design's
-# 1024 exceeds tt-metal's portable runtime-arg floor (max_runtime_args = 341 words,
-# tt_metal/api/tt-metalium/kernel_types.hpp), so the cap is lowered to 256 (BB-04).
-MAX_PIECES = 256
+# Piece base addresses travel as writer common RT args (one word per piece) up to MAX_PIECES.
+# tt-metal bounds a Tensix kernel's unique + common RT args at RT_ARG_BUDGET words
+# (max_runtime_args_tensix, tt_metal/impl/kernels/kernel.hpp — the 341 of kernel_types.hpp is
+# the old portable floor that capped Phase 0 at 256); RT_ARG_RESERVE covers the watcher count
+# words and the per-core args. Above MAX_PIECES the writer is "windowed": its work walks pieces
+# in piece-major order and each core gets, as per-core args, only the addresses of the
+# contiguous piece range it touches (Refinement 2b).
+RT_ARG_BUDGET = 4096
+RT_ARG_RESERVE = 16
+MAX_PIECES = RT_ARG_BUDGET - RT_ARG_RESERVE
 L1_BUDGET_BYTES = 1347776
 TILE_HW = 32
 # NoC source/destination alignment that is safe for DRAM and L1 alike (BH DRAM alignment).
@@ -82,6 +99,7 @@ CB_PAIR_CVT = 4  # tile_shift, bfloat8_b x: the pair converted to bfloat16 by co
 REGIME_PAGE_ROUTE = "page_route"
 REGIME_ROW_SPLIT = "row_split"
 REGIME_TILE_SHIFT = "tile_shift"
+REGIME_SEG = "seg"
 
 
 def canonical_dim(dim, rank):
@@ -356,20 +374,58 @@ def _check_footprint(cbs):
 
 
 class CachedProgram:
-    """Shape-only parts of the program; buffer addresses are patched on every call."""
+    """Shape-only parts of the program; buffer addresses are patched on every call.
 
-    def __init__(self, kernels, reader_kernel, writer_kernel, cbs, P):
+    windows (windowed writer, P > MAX_PIECES): [(core, base_args, k0, k1)] — the writer's
+    per-core args are rebuilt per call as base_args + [k0] + addresses of pieces k0..k1."""
+
+    def __init__(self, kernels, reader_kernel, writer_kernel, cbs, P, windows=None):
         self.kernels = kernels
         self.reader_kernel = reader_kernel
         self.writer_kernel = writer_kernel
         self.cbs = cbs
         self.P = P
+        self.windows = windows
 
     def descriptor(self, input_tensor, pieces):
         assert len(pieces) == self.P
         self.reader_kernel.common_runtime_args = [input_tensor.buffer_address()]
-        self.writer_kernel.common_runtime_args = [p.buffer_address() for p in pieces]
+        addrs = [p.buffer_address() for p in pieces]
+        if self.windows is None:
+            self.writer_kernel.common_runtime_args = addrs
+        else:
+            rt = ttnn.RuntimeArgs()
+            for core, base, k0, k1 in self.windows:
+                rt[core.x][core.y] = base + [k0] + addrs[k0 : k1 + 1]
+            self.writer_kernel.runtime_args = rt
         return ttnn.ProgramDescriptor(kernels=self.kernels, semaphores=[], cbs=self.cbs)
+
+
+def piece_windows(ranges, units_main, P):
+    """Windowed writer: [(core, [g_start, g_count], k0, k1)] — the contiguous piece range a
+    core's piece-major unit range touches (units_main units per piece k < P-1)."""
+    windows = []
+    for core, g0, n in ranges:
+        k0 = min(g0 // units_main, P - 1)
+        k1 = min((g0 + max(n, 1) - 1) // units_main, P - 1)
+        if (k1 - k0 + 1) + 3 + RT_ARG_RESERVE > RT_ARG_BUDGET:
+            raise RuntimeError(f"g6_chunk: a core's piece window {k1 - k0 + 1} exceeds the runtime-arg budget")
+        windows.append((core, [g0, n], k0, k1))
+    return windows
+
+
+def _rows_oversized(input_tensor, pieces, regime):
+    """True when staging whole ROW_MAJOR rows (page_route / row_split at one row per block)
+    cannot fit the L1 budget -> the seg regime streams the rows in chunks instead."""
+    shape = [int(v) for v in input_tensor.shape]
+    n_pin = _n_pin(input_tensor, shape)
+    stage = CB_DEPTH_BLOCKS * n_pin * input_tensor.buffer_aligned_page_size()
+    x_page = (input_tensor.buffer_page_size(), input_tensor.buffer_aligned_page_size())
+    if regime == REGIME_ROW_SPLIT or any(
+        (p.buffer_page_size(), p.buffer_aligned_page_size()) != x_page for p in pieces
+    ):
+        stage += SCRATCH_SLOTS * _round_up(max(p.buffer_page_size() for p in pieces), 16)
+    return stage > L1_BUDGET_BYTES
 
 
 def _n_pin(input_tensor, shape):
@@ -384,10 +440,17 @@ def build_program(input_tensor, pieces, chunks, d, grid=None, plan=None) -> Cach
     if plan is None:
         plan = plan_chunk(input_tensor, chunks, d)
     regime = plan["regime"]
+    windowed = plan["P"] > MAX_PIECES
+    if input_tensor.layout != ttnn.TILE_LAYOUT and (windowed or _rows_oversized(input_tensor, pieces, regime)):
+        return _build_seg(input_tensor, pieces, chunks, d, grid, regime == REGIME_ROW_SPLIT, windowed)
     if regime == REGIME_ROW_SPLIT:
         return _build_row_split(input_tensor, pieces, chunks, d, grid)
     if regime == REGIME_TILE_SHIFT:
-        return _build_tile_shift(input_tensor, pieces, chunks, d, grid, plan["all_pairs"])
+        return _build_tile_shift(input_tensor, pieces, chunks, d, grid, plan["all_pairs"], windowed=windowed)
+    if windowed:
+        # TILE page_route above MAX_PIECES: the tile_shift kernels walk it piece-major (every
+        # output tile is a shift-0 direct copy), so each core touches a contiguous piece window.
+        return _build_tile_shift(input_tensor, pieces, chunks, d, grid, route=True, windowed=True)
     return _build_page_route(input_tensor, pieces, chunks, d, grid)
 
 
@@ -583,15 +646,37 @@ def shift_blocks(geo, g_start, g_count, block_tiles, all_pairs=False):
     return blocks
 
 
-def _build_tile_shift(input_tensor, pieces, chunks, d, grid, all_pairs=False) -> CachedProgram:
+def route_shift_geometry(shape, chunks, d):
+    """A tile-aligned TILE cut (page_route) in tile_shift form: S counted in tiles * 32 so every
+    output tile has shift 0 and maps to source tile k*T + t (piece-major walk)."""
+    geo = geometry(shape, chunks, d, ttnn.TILE_LAYOUT)
+    T = geo["T"]
+    return {
+        "axis": 0,
+        "outer": geo["outer"],
+        "A_d": geo["A_d"],
+        "inner": geo["inner"],
+        "S": T * TILE_HW,
+        "P": geo["P"],
+        "lt_main": T,
+        "lt_last": geo["lt_last"],
+        "tiles_main": geo["outer"] * T * geo["inner"],
+        "total": geo["total_pages"],
+    }
+
+
+def _build_tile_shift(
+    input_tensor, pieces, chunks, d, grid, all_pairs=False, route=False, windowed=False
+) -> CachedProgram:
     """Regime tile_shift: TILE x cut inside a tile -> each shifted output tile is merged from 2
-    source tiles by the writer (bfloat8_b sources converted to bfloat16 by compute first)."""
+    source tiles by the writer (bfloat8_b sources converted to bfloat16 by compute first).
+    route=True: a tile-aligned cut walked piece-major (all direct copies; windowed calls)."""
     shape = [int(v) for v in input_tensor.shape]
-    geo = shift_geometry(shape, chunks, d)
+    geo = route_shift_geometry(shape, chunks, d) if route else shift_geometry(shape, chunks, d)
     P = geo["P"]
     assert P == len(pieces)
     dtype = input_tensor.dtype
-    convert = dtype == ttnn.bfloat8_b
+    convert = dtype == ttnn.bfloat8_b and not route
     shift_dtype = ttnn.bfloat16 if convert else dtype
     in_tile = input_tensor.buffer_aligned_page_size()
     shift_tile = TILE_HW * TILE_HW * 2 if convert else in_tile  # bfloat16 tile when converting
@@ -613,14 +698,17 @@ def _build_tile_shift(input_tensor, pieces, chunks, d, grid, all_pairs=False) ->
     # Two accessor CT sets: shift-0 pieces (x dtype; piece 0 is one) and shifted pieces.
     shifted = [all_pairs or (k * geo["S"]) % TILE_HW != 0 for k in range(P)]
     direct_ct = _accessor_ct(pieces[shifted.index(False)] if False in shifted else pieces[0])
-    shift_ct = _accessor_ct(pieces[shifted.index(True)])
+    shift_ct = _accessor_ct(pieces[shifted.index(True)]) if True in shifted else direct_ct
     for k, p in enumerate(pieces):
-        assert _accessor_ct(p) == (shift_ct if shifted[k] else direct_ct), "tile_shift accessor CT sets differ"
+        if _accessor_ct(p) != (shift_ct if shifted[k] else direct_ct):
+            raise RuntimeError("g6_chunk: tile_shift pieces need one accessor layout per shift class")
 
+    ranges = _core_ranges(work, grid)
+    windows = piece_windows(ranges, geo["tiles_main"], P) if windowed else None
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
     compute_rt = ttnn.RuntimeArgs()
-    for core, g_start, g_count in _core_ranges(work, grid):
+    for core, g_start, g_count in ranges:
         reader_rt[core.x][core.y] = [g_start, g_count]
         writer_rt[core.x][core.y] = [g_start, g_count]
         if convert:
@@ -642,11 +730,11 @@ def _build_tile_shift(input_tensor, pieces, chunks, d, grid, all_pairs=False) ->
         core_ranges=all_cores,
         compile_time_args=[CB_DIRECT, CB_PAIR_CVT if convert else CB_PAIR, CB_SCRATCH]
         + common
-        + [es, geo["axis"], SCRATCH_SLOTS, int(all_pairs)]
+        + [es, geo["axis"], SCRATCH_SLOTS, int(all_pairs), int(windowed)]
         + direct_ct
         + shift_ct,
         runtime_args=writer_rt,
-        common_runtime_args=[0] * P,
+        common_runtime_args=[] if windowed else [0] * P,
         config=_dm_config(ttnn.WriterConfigDescriptor, ttnn.DataMovementProcessor.RISCV_0, WRITER_NOC),
     )
     kernels = [reader_kernel, writer_kernel]
@@ -660,4 +748,105 @@ def _build_tile_shift(input_tensor, pieces, chunks, d, grid, all_pairs=False) ->
                 config=ttnn.ComputeConfigDescriptor(),
             )
         )
-    return CachedProgram(kernels, reader_kernel, writer_kernel, cbs, P)
+    return CachedProgram(kernels, reader_kernel, writer_kernel, cbs, P, windows)
+
+
+def seg_geometry(shape, chunks, d, es, cut_last):
+    """Unit geometry of regime seg (see g6_chunk_seg_cursor.hpp)."""
+    shape = [int(v) for v in shape]
+    S, P, L_last = split_params(shape[d], chunks)
+    if cut_last:
+        rows = math.prod(shape[:-1]) if len(shape) > 1 else 1
+        rows_main, rows_last, width_main, width_last, A_d, inner = rows, rows, S, L_last, 1, 1
+    else:
+        outer, A_d, inner = math.prod(shape[:d]), shape[d], math.prod(shape[d + 1 : -1])
+        rows_main, rows_last = outer * S * inner, outer * L_last * inner
+        width_main = width_last = shape[-1]
+    cw_bytes = min(SEG_CHUNK_BYTES, _round_up(max(width_main, width_last) * es, NOC_ALIGN))
+    cw_e = cw_bytes // es
+    nch_main, nch_last = math.ceil(width_main / cw_e), math.ceil(width_last / cw_e)
+    return {
+        "P": P,
+        "S": S,
+        "L_last": L_last,
+        "cut_last": int(cut_last),
+        "A_d": A_d,
+        "inner": inner,
+        "rows_main": rows_main,
+        "rows_last": rows_last,
+        "width_main": width_main,
+        "width_last": width_last,
+        "cw_e": cw_e,
+        "cw_bytes": cw_bytes,
+        "units_main": rows_main * nch_main,
+        "total": (P - 1) * rows_main * nch_main + rows_last * nch_last,
+    }
+
+
+def _build_seg(input_tensor, pieces, chunks, d, grid, cut_last, windowed) -> CachedProgram:
+    """Regime seg (Refinement 2b): ROW_MAJOR interleaved x whose rows are too long to stage whole,
+    or a ROW_MAJOR call above MAX_PIECES. Units = chunks of piece rows, piece-major; the reader
+    reads each chunk's source run from its aligned-down start, the writer realigns and stores it."""
+    if input_tensor.memory_config().is_sharded() or any(p.memory_config().is_sharded() for p in pieces):
+        raise RuntimeError("g6_chunk: oversized / windowed ROW_MAJOR rows need an interleaved x")
+    shape = [int(v) for v in input_tensor.shape]
+    es = input_tensor.element_size()
+    geo = seg_geometry(shape, chunks, d, es, cut_last)
+    P = geo["P"]
+    assert P == len(pieces)
+    # Read alignment: DRAM 64 B; an L1 x is read at 16 B so a read never runs past its page's
+    # aligned end (an L1 buffer may sit at the top of the bank).
+    align = NOC_ALIGN if input_tensor.memory_config().buffer_type == ttnn.BufferType.DRAM else 16
+    slot_stride = geo["cw_bytes"] + NOC_ALIGN
+
+    work = plan_work(geo["total"], grid)
+    depth = work["cb_depth_blocks"]
+    block_units = max(1, min(SEG_BLOCK_BYTES // slot_stride, -(-work["core_pages_max"] // depth)))
+    all_cores = work["all_cores"]
+    cbs = [_cb(CB_PAGE_STAGE, depth * block_units, slot_stride, input_tensor.dtype, all_cores)]
+    _check_footprint(cbs)
+
+    ranges = _core_ranges(work, grid)
+    windows = piece_windows(ranges, geo["units_main"], P) if windowed else None
+    reader_rt = ttnn.RuntimeArgs()
+    writer_rt = ttnn.RuntimeArgs()
+    for core, g_start, g_count in ranges:
+        reader_rt[core.x][core.y] = [g_start, g_count]
+        writer_rt[core.x][core.y] = [g_start, g_count]
+
+    cursor_ct = [
+        P,
+        geo["S"],
+        geo["L_last"],
+        geo["cut_last"],
+        geo["A_d"],
+        geo["inner"],
+        geo["rows_main"],
+        geo["rows_last"],
+        geo["width_main"],
+        geo["width_last"],
+        geo["cw_e"],
+    ]
+    head = [CB_PAGE_STAGE, block_units, slot_stride, align, es]
+    reader_kernel = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_chunk_reader_seg.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=head + [input_tensor.buffer_aligned_page_size()] + cursor_ct + _accessor_ct(input_tensor),
+        runtime_args=reader_rt,
+        common_runtime_args=[0],
+        config=_dm_config(ttnn.ReaderConfigDescriptor, ttnn.DataMovementProcessor.RISCV_1, READER_NOC),
+    )
+    writer_kernel = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_chunk_writer_seg.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=head
+        + [pieces[0].buffer_aligned_page_size()]
+        + cursor_ct
+        + [int(windowed), pieces[-1].buffer_aligned_page_size()]
+        + _accessor_ct(pieces[0])
+        + _accessor_ct(pieces[-1]),
+        runtime_args=writer_rt,
+        common_runtime_args=[] if windowed else [0] * P,
+        config=_dm_config(ttnn.WriterConfigDescriptor, ttnn.DataMovementProcessor.RISCV_0, WRITER_NOC),
+    )
+    return CachedProgram([reader_kernel, writer_kernel], reader_kernel, writer_kernel, cbs, P, windows)

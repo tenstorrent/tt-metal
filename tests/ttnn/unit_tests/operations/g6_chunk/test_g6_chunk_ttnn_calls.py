@@ -338,3 +338,75 @@ def test_nd_sharded(device, buffer_type, shape, layout, shard, chunks, dim):
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))])
     mem = ttnn.MemoryConfig(buffer_type, ttnn.NdShardSpec(ttnn.Shape(shard), grid))
     compare(_make(device, shape, ttnn.bfloat16, layout, mem), chunks, dim)
+
+
+# --- 6. Refinement 2b: more than 256 pieces --------------------------------------------------
+
+MANY_PIECE_CASES = [
+    # (shape, layout, chunks, dim)
+    ((32, 32 * 300), ttnn.TILE_LAYOUT, 300, -1),  # page_route, common args
+    ((300 * 32, 64), ttnn.TILE_LAYOUT, 300, -2),
+    ((300, 2, 32, 32), ttnn.TILE_LAYOUT, 300, 0),
+    ((32, 16 * 300), ttnn.TILE_LAYOUT, 300, -1),  # tile_shift
+    ((300, 64), ttnn.ROW_MAJOR_LAYOUT, 300, 0),
+    ((4, 600), ttnn.ROW_MAJOR_LAYOUT, 300, -1),  # row_split
+    ((1000, 64), ttnn.ROW_MAJOR_LAYOUT, 1000, 0),
+    ((32, 32 * 4100), ttnn.TILE_LAYOUT, 4100, -1),  # above the common-arg budget: windowed
+    ((4100, 32), ttnn.ROW_MAJOR_LAYOUT, 4100, 0),
+    ((2, 8200), ttnn.ROW_MAJOR_LAYOUT, 4100, -1),
+]
+
+
+@pytest.mark.parametrize("shape, layout, chunks, dim", MANY_PIECE_CASES, ids=lambda v: str(v).replace(" ", ""))
+def test_many_pieces(device, shape, layout, chunks, dim):
+    compare(_make(device, shape, ttnn.bfloat16, layout), chunks, dim)
+
+
+WINDOWED_CASES = [
+    # (shape, layout, dtype, chunks, dim) — run with the common-arg budget forced down to 3
+    # pieces, so every path's windowed writer is exercised on small shapes.
+    ((2, 64, 32 * 9), ttnn.TILE_LAYOUT, ttnn.bfloat16, 9, -1),
+    ((3, 32 * 7, 64), ttnn.TILE_LAYOUT, ttnn.float32, 7, 1),
+    ((7, 2, 32, 32), ttnn.TILE_LAYOUT, ttnn.bfloat16, 7, 0),
+    ((2, 64, 100), ttnn.TILE_LAYOUT, ttnn.bfloat16, 7, -1),  # tile_shift
+    ((2, 100, 64), ttnn.TILE_LAYOUT, ttnn.bfloat8_b, 6, -2),  # tile_shift + bfp8 convert
+    ((3, 7, 40), ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16, 7, 1),  # seg, cut on a batch dim
+    ((5, 99), ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16, 9, -1),  # seg, cut on the last dim
+    ((5, 99), ttnn.ROW_MAJOR_LAYOUT, ttnn.uint8, 9, -1),
+    ((6, 37), ttnn.ROW_MAJOR_LAYOUT, ttnn.float32, 5, -1),
+    ((50,), ttnn.ROW_MAJOR_LAYOUT, ttnn.float32, 7, 0),
+]
+
+
+@pytest.fixture
+def small_piece_budget(monkeypatch):
+    import ttnn.operations.g6_chunk.g6_chunk_program_descriptor as pd
+
+    g6_module = __import__("sys").modules["ttnn.operations.g6_chunk.g6_chunk"]
+    monkeypatch.setattr(pd, "MAX_PIECES", 3)
+    monkeypatch.setattr(g6_module, "_PROGRAM_CACHE", {})
+    yield
+
+
+@pytest.mark.parametrize("mem", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
+@pytest.mark.parametrize("shape, layout, dtype, chunks, dim", WINDOWED_CASES, ids=lambda v: str(v).replace(" ", ""))
+def test_windowed_writer(device, small_piece_budget, mem, shape, layout, dtype, chunks, dim):
+    compare(_make(device, shape, dtype, layout, mem), chunks, dim)
+
+
+# --- 7. Refinement 2b: ROW_MAJOR rows above the L1 staging budget ---------------------------
+
+OVERSIZED_ROW_CASES = [
+    # (shape, dtype, chunks, dim)
+    ((2, 400000), ttnn.bfloat16, 2, -1),
+    ((4, 400000), ttnn.bfloat16, 2, 0),
+    ((2, 400001), ttnn.bfloat16, 3, -1),  # misaligned piece starts
+    ((3, 200003), ttnn.float32, 2, 0),
+    ((2, 1, 200003), ttnn.float32, 5, -1),
+    ((2, 1400001), ttnn.uint8, 3, -1),  # odd byte offsets
+]
+
+
+@pytest.mark.parametrize("shape, dtype, chunks, dim", OVERSIZED_ROW_CASES, ids=lambda v: str(v).replace(" ", ""))
+def test_oversized_rows(device, shape, dtype, chunks, dim):
+    compare(_make(device, shape, dtype, ttnn.ROW_MAJOR_LAYOUT), chunks, dim)

@@ -16,14 +16,17 @@
 // CT args:  [0] cb_direct [1] cb_src (pair CB, or the converted-pair CB) [2] cb_scratch
 //           [3] outer [4] inner [5] A_d [6] S [7] P [8] lt_main [9] lt_last [10] block_tiles
 //           [11] es (bytes per element of the shifted tiles) [12] axis (0 = H, 1 = W)
-//           [13] n_scratch [14] all_pairs [15..] TensorAccessorArgs of the shift-0 pieces (x dtype), then
+//           [13] n_scratch [14] all_pairs [15] windowed
+//           [16..] TensorAccessorArgs of the shift-0 pieces (x dtype), then
 //           TensorAccessorArgs of the shifted pieces (bfloat16 when converted; else identical)
-// Common RT: [0..P-1] piece base addresses
-// Per-core RT: [0] g_start [1] g_count
+// Common RT: [0..P-1] piece base addresses (windowed = 0)
+// Per-core RT: [0] g_start [1] g_count; windowed (Refinement 2b, P above the common-arg budget):
+//              [2] k0 [3..] addresses of the pieces k0..k1 this core's range touches
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "g6_chunk_copy_util.hpp"
+#include "g6_chunk_piece_addr.hpp"
 #include "g6_chunk_shift_cursor.hpp"
 
 namespace {
@@ -118,11 +121,13 @@ void kernel_main() {
     constexpr uint32_t axis = get_compile_time_arg_val(12);
     constexpr uint32_t n_scratch = get_compile_time_arg_val(13);
     constexpr bool all_pairs = get_compile_time_arg_val(14) != 0;
-    constexpr auto direct_args = TensorAccessorArgs<15>();
+    constexpr bool windowed = get_compile_time_arg_val(15) != 0;
+    constexpr auto direct_args = TensorAccessorArgs<16>();
     constexpr auto shift_args = TensorAccessorArgs<direct_args.next_compile_time_args_offset()>();
 
     const uint32_t g_start = get_arg_val<uint32_t>(0);
     const uint32_t g_count = get_arg_val<uint32_t>(1);
+    const g6_chunk::PieceAddr<windowed, 3> piece_addr;
 
     const uint32_t direct_page = get_tile_size(cb_direct);
     const uint32_t shift_page = get_tile_size(cb_src);
@@ -140,7 +145,7 @@ void kernel_main() {
             uint32_t l1 = get_read_ptr(cb_direct);
             for (; g < g1; ++g, l1 += direct_page) {
                 cur.decode(g);
-                const auto acc = TensorAccessor(direct_args, get_common_arg_val<uint32_t>(cur.k), direct_page);
+                const auto acc = TensorAccessor(direct_args, piece_addr(cur.k), direct_page);
                 noc_async_write_page(cur.q, acc, l1);
             }
             noc_async_writes_flushed();
@@ -157,7 +162,7 @@ void kernel_main() {
                 const uint32_t dst = scratch_base + scratch_slot * shift_page;
                 ++scratch_slot;
                 assemble<es, axis>(dst, l1, l1 + shift_page, cur.shift);
-                const auto acc = TensorAccessor(shift_args, get_common_arg_val<uint32_t>(cur.k), shift_page);
+                const auto acc = TensorAccessor(shift_args, piece_addr(cur.k), shift_page);
                 noc_async_write_page(cur.q, acc, dst);
             }
             cb_pop_front(cb_src, 2 * block_tiles);

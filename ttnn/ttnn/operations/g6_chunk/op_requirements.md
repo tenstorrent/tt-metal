@@ -95,7 +95,7 @@ Keep every knob single-source in `plan_work()` / host constants.
 - A/B against stock in device kernel time per call (median of 11 launches, same session): no case that was faster before is slower now; list the cases that tie or lose in the changelog.
 - **Outcome**: Every call form of `ttnn_unit_test_refusals.md` and of the 275-case grid in `test_g6_chunk_ttnn_calls.py` is answered bit-exactly with stock's shape / padded shape / dtype / layout / memory config / view-ness, or raises stock's error kind; ttnn's own chunk tests pass through the shim with 0 refusals; golden 11/11; no A/B case slower than stock (1.04×–5.1× faster; see changelog). Partial because three call classes stock answers still raise: P > 256 pieces, ROW_MAJOR rows above the L1 staging budget, nd-only sharded memory configs → Refinement 2b.
 
-### [ ] Refinement 2b — chunk calls with more than 256 pieces, oversized rows, nd-only sharding
+### [x] Refinement 2b — chunk calls with more than 256 pieces, oversized rows, nd-only sharding
 
 **Type**: feature
 
@@ -105,3 +105,8 @@ Keep every knob single-source in `plan_work()` / host constants.
 - **nd-sharded memory config without a 2D shard spec**: derive the pieces' ND shard spec the way stock does (probe it black-box) and address pages through TensorAccessor as today.
 
 **Done when**: each class has cases in `test_g6_chunk_ttnn_calls.py` that match `ttnn.chunk` (or its error kind), with the Refinement 2 suite still green and no A/B case slower than stock.
+- **Outcome**: All three classes are answered bit-exactly against `ttnn.chunk` (66 new cases in `test_g6_chunk_ttnn_calls.py`; the whole file, 341 cases, and `test_g6_chunk.py` are green; golden 11/11).
+  - **P > 256**: the 341-word cap was the stale portable floor. tt-metal enforces 4096 words of unique + common RT args per Tensix kernel, so up to `MAX_PIECES = 4080` addresses stay common args. Above that the writer is windowed: tile_shift and the new seg regime walk pieces piece-major, a tile-aligned TILE cut runs on the tile_shift kernels as all-direct copies, and each core gets only its contiguous piece window as per-core args. There is no P cap left.
+  - **Oversized rows**: regime `seg` streams piece-row chunks of ≤ 32 KiB with aligned reads and an in-place realign. Footprint ≤ 131 KiB for any row length; it is used only where whole-row staging would exceed the L1 budget.
+  - **ND-only sharding**: pieces get stock's per-dim re-derived ND shard (`ceil(piece_i / x_shards_i)`, tile-rounded for TILE). The row writer gained a route mode for a ROW_MAJOR batch cut whose piece pages differ from x's.
+  - **A/B vs stock (device ns)**: the 15 prior paths are unchanged. New cases: seg 1.26×–6.9× faster, P = 300 cases 12×–70× faster (stock launches one op per piece).

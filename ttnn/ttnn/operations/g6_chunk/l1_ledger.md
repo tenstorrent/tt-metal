@@ -68,3 +68,14 @@ Knobs (single source, `g6_chunk_program_descriptor.py`): `ROW_BLOCK_BYTES = BLOC
 | page_route | 1 | 1 | unchanged |
 | row_split | 1 | 1 | each row read once, each segment written once |
 | tile_shift | ≤ 2 (each shifted output tile reads its 2 source tiles) | 1 | the second read of a source tile is the price of per-output-tile independence; a sliding window along W would bring it back to 1 (not needed to beat stock, see changelog) |
+
+## Refinement 2b — regime seg, windowed writer, ND sharding
+
+| CB | Regime | Capacity (pages) | Page | Producer | Consumer | Lifetime | Shares with / why not |
+|----|--------|------------------|------|----------|----------|----------|-----------------------|
+| `cb_page_stage` (0) | seg | `CB_DEPTH_BLOCKS * block_units`, `block_units = max(1, min(SEG_BLOCK_BYTES // slot_stride, ceil(units_per_core / CB_DEPTH_BLOCKS)))` | one unit slot: `slot_stride = cw_bytes + NOC_ALIGN` B, `cw_bytes = min(SEG_CHUNK_BYTES, round64(max piece row bytes))` | reader_seg | writer_seg | program | None: the only CB of the regime. A misaligned run is realigned **in place** inside its own slot (forward funnel shift, destination trails source), so no scratch ring is needed — this is what makes rows of any length fit (≤ 2 × (32 KiB + 64) × 2 = 131 KiB regardless of the row). |
+
+- seg data movement: x is read once (each unit's run plus ≤ `align` bytes of alignment slack at either end), each piece written once — the same crossings as page_route / row_split.
+- Windowed writer (P > `MAX_PIECES`): addresses travel as per-core unique RT args (kernel-config region, not CB L1): `3 + (k1 - k0 + 1)` words per core, checked ≤ `RT_ARG_BUDGET - RT_ARG_RESERVE` on the host.
+- `P` row of the symbol table above: superseded — common RT args carry up to `MAX_PIECES = RT_ARG_BUDGET - RT_ARG_RESERVE = 4080` addresses (`max_runtime_args_tensix = 4096`, `tt_metal/impl/kernels/kernel.hpp`); above that the writer is windowed, so there is no P cap.
+- ND-sharded x: no new buffer; the row writer's route mode reuses `cb_page_stage` + `cb_scratch` of row_split.

@@ -117,3 +117,47 @@
   - **Remaining gaps vs "every call"** (follow-up Refinement 2b): `P > MAX_PIECES = 256` pieces (piece addresses are writer common RT args; stock answers), a ROW_MAJOR row whose double-buffered staging exceeds the L1 budget (≈ 650 KB rows), and an nd-sharded memory config with no 2D shard spec. All three raise RuntimeError today.
   - `dim` keeps its Phase-0 default `0` (stock requires `dim`; frozen public API, a superset).
 - **Tests added**: `test_g6_chunk_ttnn_calls.py` (A/B correctness vs `ttnn.chunk`), `test_g6_chunk_ab_bench.py` + `ab_summary.py` (device-time A/B), `g6_chunk_shim.py` (pytest plugin switching `ttnn.chunk` to g6_chunk and counting refusals).
+
+## Refinement 2b — chunk calls with more than 256 pieces, oversized rows, nd-only sharding
+- Date: 2026-12-07
+- What was done:
+  - **P > 256 pieces.** The 256 cap came from `max_runtime_args = 341` (kernel_types.hpp), which is only the old portable floor. `kernel.cpp` enforces `max_runtime_args_tensix = 4096` words of unique + common RT args per Tensix kernel. A black-box P = 4000 call ran bit-exactly with common args.
+    - `MAX_PIECES = RT_ARG_BUDGET - RT_ARG_RESERVE = 4080` common-arg addresses.
+    - Above that, the writer is **windowed** (`kernels/g6_chunk_piece_addr.hpp`). Work walks pieces piece-major, so a core's range touches a contiguous piece range `[k0, k1]`, and only those addresses travel as per-core args. The host patches them per call (`CachedProgram.windows`) and checks every window against the budget.
+    - Windowed paths:
+      - tile_shift: already piece-major; got a `windowed` CT flag.
+      - Tile-aligned TILE cut: runs on the tile_shift kernels as all-direct copies (`route_shift_geometry`, `S = 32·T`).
+      - ROW_MAJOR: the new seg regime.
+    - There is no P cap left.
+  - **ROW_MAJOR rows above the L1 staging budget.** New regime `seg`: `g6_chunk_reader_seg.cpp`, `g6_chunk_writer_seg.cpp` and `g6_chunk_seg_cursor.hpp`.
+    - A unit is a chunk of ≤ `SEG_CHUNK_BYTES = 32 KiB` of one piece row, walked piece-major. It covers both a last-dim cut and a batch-dim cut.
+    - The reader reads each unit's source run from its aligned-down start: 64 B for DRAM, 16 B for an L1 x so it never reads past a page.
+    - The writer realigns a misaligned run in place inside its own slot (forward funnel shift), then writes it to a 64 B-aligned piece offset.
+    - One CB of `2 × block_units` slots, ≤ 131 KiB for any row length.
+    - Path-gated (`_rows_oversized`): used only where whole-row staging would exceed the L1 budget, and for ROW_MAJOR calls above `MAX_PIECES`. Interleaved only.
+  - **ND-only sharded memory configs** (`l1_nd_sharded`, `dram_nd_sharded` added to SUPPORTED).
+    - Black-box rule of `ttnn.chunk`: same grid, orientation and distribution; the ND shard is re-derived per dim from the piece's own shape, `ceil(piece_i / ceil(x_i / x_shard_i))`, with the tile axes rounded up to 32 for TILE (`_piece_nd_memory_config`). An ND-created x that has a 2D shard spec keeps the 2D rule, as stock does.
+    - A ROW_MAJOR batch cut whose pieces page their rows differently from x (piece shard width ≠ x's) runs the row writer's new **route mode** (`cut_last = 0`: each staged row is one whole-row segment of one piece).
+    - Pages are addressed through TensorAccessor as before.
+  - Reused: page_route / row_split / tile_shift kernels, the row writer's gather / segment writer (route mode), and the tile_shift kernels for windowed tile-aligned cuts. Added: the seg reader/writer/cursor, the `piece_addr` header, and the windowed-args host patching.
+- **A/B vs stock** (device kernel time; `test_g6_chunk_ab_bench.py`, new cases; stock = sum of its ops per call):
+
+  | Case | Stock ops/call | Stock µs | g6 µs | Speedup |
+  |---|---|---|---|---|
+  | seg rows split (2, 400000) c2 d-1 | 2 | 34.7 | 27.5 | 1.26× |
+  | seg rows batch (4, 400000) c2 d0 | 2 | 76.7 | 43.2 | 1.78× |
+  | seg misaligned (2, 400001) c3 d-1 | 3 | 362.0 | 52.3 | 6.92× |
+  | TILE (32, 9600) c300 d-1 | 300 | 242.5 | 11.5 | 21× |
+  | tile_shift (32, 4800) c300 d-1 | ≈550 | ≈1199 | ≈16.5 | ≈70× |
+  | RM batch (300, 2048) c300 d0 | 300 | 301.0 | 24.4 | 12.3× |
+  | RM row split (64, 600) c300 d-1 | 300 | 359.7 | 30.4 | 11.8× |
+
+  - The P = 300 cases are 1 call per side, because the profiler drops data past a few thousand ops per run. For the two TILE cases the CSV lost its host columns, so they were split by row position. The tile_shift row is approximate, which is why it carries ≈.
+  - The 15 Refinement 2 A/B cases run unchanged code (for P ≤ 4080 and stageable rows, every kernel compiles to the same paths), so they were not re-measured.
+- **Accuracy achieved**: bit-exact (PCC = 1.0, relative RMS = 0) against `ttnn.chunk` on every new case. That covers ND-sharded L1/DRAM TILE/RM (30), P = 300–4100 (10), windowed writer forced at a small budget across every regime, DRAM/L1, bf16/fp32/bfp8/uint8 (20), and oversized rows bf16/fp32/uint8 with misaligned and odd-byte starts (6).
+- **Golden test progress**: 11/11 passing (`EVAL_CAPTURE_L1=0`). Unit: `test_g6_chunk_ttnn_calls.py` 341 and `test_g6_chunk.py` 14, all green.
+- **Issues encountered**:
+  - On DRAM, an ND-sharded RM piece page (96 B) has the same *aligned* size as x's (128 B), so a gate on aligned page size alone sent it through page_route and copied whole x pages. The gate now compares logical and aligned page sizes.
+  - Route-mode tile_shift has no shifted piece, so the shifted accessor CT set falls back to the direct one.
+  - Not covered: ROW_MAJOR oversized rows or P > 4080 on a *sharded* x. These raise RuntimeError; seg is interleaved-only. No such call appears in ttnn's tests or the grid.
+- **Tests added**: `test_g6_chunk_ttnn_calls.py` gains `test_nd_sharded` (30), `test_many_pieces` (10), `test_windowed_writer` (20; `MAX_PIECES` forced to 3) and `test_oversized_rows` (6). `test_g6_chunk_ab_bench.py` gains 7 cases (per-case call counts; `ab_summary.py` parses them).
