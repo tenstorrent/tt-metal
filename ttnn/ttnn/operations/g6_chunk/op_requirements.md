@@ -79,7 +79,7 @@ Keep every knob single-source in `plan_work()` / host constants.
   - **Bottleneck**: the DRAM / NoC endpoint ceiling for the combined read+write stream, 439 GB/s (86% of spec).
   - **Not tried**: the read-trid window (L4). It is issue-side, the sibling op measured it flat, and the reader is not the binding half. Splitting writes over both NoCs would need DM_DYNAMIC_NOC, and NoC0 is already saturated by reads.
 
-### [ ] Refinement W1 — g6_chunk answers every ttnn.chunk call itself
+### [ ] Refinement 2 — g6_chunk answers every ttnn.chunk call itself
 
 **Type**: feature
 
