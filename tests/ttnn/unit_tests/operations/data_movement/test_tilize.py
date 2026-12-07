@@ -1662,11 +1662,11 @@ def test_tilize_retile_outer_slices_program_cache(device):
     device.disable_and_clear_program_cache()
 
 
-def _height_sharded_retile_input(device, tensor_shape, input_tile_height, shard_height):
+def _height_sharded_retile_input(device, tensor_shape, input_tile_height, shard_height, spare_cores=0):
     torch.manual_seed(0)
     torch_input = torch.randn(tensor_shape, dtype=torch.bfloat16)
     padded_height = -(-tensor_shape[-2] // input_tile_height) * input_tile_height
-    num_cores = padded_height * math.prod(tensor_shape[:-2]) // shard_height
+    num_cores = padded_height * math.prod(tensor_shape[:-2]) // shard_height + spare_cores
     grid = ttnn.num_cores_to_corerangeset(num_cores, device.compute_with_storage_grid_size(), row_wise=True)
     memory_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
@@ -1685,26 +1685,53 @@ def _height_sharded_retile_input(device, tensor_shape, input_tile_height, shard_
 
 
 # The sharded retile works shard by shard on one flattened matrix, so it can't move rows across outer slices whose
-# padded height changes with the tile. Those inputs raise instead of returning one slice's padding in the next.
+# padded height changes. Those inputs raise instead of returning one slice's padding in the next. An interleaved
+# output pads each slice to the output tile; a sharded one keeps the input's padded height, rounded up to the output
+# tile, so only a taller output tile changes it.
+@pytest.mark.parametrize(
+    "tensor_shape, input_tile_height, output_tile_height, shard_height, output_sharded",
+    [
+        ([2, 1, 16, 128], 32, 16, 32, False),
+        ([4, 1, 40, 64], 32, 16, 64, False),
+        ([2, 1, 48, 64], 16, 32, 32, False),
+        ([2, 1, 48, 64], 16, 32, 32, True),
+    ],
+    ids=str,
+)
+def test_tilize_retile_sharded_outer_slices_rejected(
+    device, tensor_shape, input_tile_height, output_tile_height, shard_height, output_sharded, expect_error
+):
+    # A sharded output takes the input's shard grid; a spare core lets the taller padded output fit it, so the retile's
+    # own check is what rejects it.
+    _, tt_input, memory_config = _height_sharded_retile_input(
+        device, tensor_shape, input_tile_height, shard_height, spare_cores=1 if output_sharded else 0
+    )
+    output_memory_config = memory_config if output_sharded else ttnn.L1_MEMORY_CONFIG
+    with expect_error(RuntimeError, "Retile of a sharded tensor with more than one outer slice"):
+        ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=output_memory_config)
+
+
 @pytest.mark.parametrize(
     "tensor_shape, input_tile_height, output_tile_height, shard_height",
     [
         ([2, 1, 16, 128], 32, 16, 32),
         ([4, 1, 40, 64], 32, 16, 64),
-        ([2, 1, 48, 64], 16, 32, 32),
     ],
     ids=str,
 )
-@pytest.mark.parametrize("output_sharded", [False, True], ids=["to_interleaved", "to_sharded"])
-def test_tilize_retile_sharded_outer_slices_rejected(
-    device, tensor_shape, input_tile_height, output_tile_height, shard_height, output_sharded, expect_error
+def test_tilize_retile_sharded_to_sharded_keeps_padded_height(
+    device, tensor_shape, input_tile_height, output_tile_height, shard_height
 ):
-    if output_sharded and input_tile_height < output_tile_height:
-        pytest.skip("The grown output's padded height does not fit the input's shard spec")
-    _, tt_input, memory_config = _height_sharded_retile_input(device, tensor_shape, input_tile_height, shard_height)
-    output_memory_config = memory_config if output_sharded else ttnn.L1_MEMORY_CONFIG
-    with expect_error(RuntimeError, "Retile of a sharded tensor with more than one outer slice"):
-        ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=output_memory_config)
+    """A sharded output keeps the input's padded height when the shorter output tile divides it, so each slice keeps its
+    rows and the retile needs no rows from another slice."""
+    torch_input, tt_input, memory_config = _height_sharded_retile_input(
+        device, tensor_shape, input_tile_height, shard_height
+    )
+    tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=memory_config)
+
+    assert tt_output.memory_config().is_sharded()
+    assert list(tt_output.padded_shape) == list(tt_input.padded_shape)
+    assert_equal(torch_input, ttnn.to_torch(tt_output))
 
 
 def test_tilize_retile_sharded_outer_slices_same_padded_height(device):
