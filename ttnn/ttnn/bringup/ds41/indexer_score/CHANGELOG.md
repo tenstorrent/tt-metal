@@ -78,3 +78,12 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
 - Needed by: deepseek_v41_flash_d_p MT.1
 - Files: device/kernels/compute_indexer_score.cpp
+
+### qk_transposed with the writer epilogues: test case (IL.2)
+- What: no op change. tests/unit/test_qk_transposed.py case 6: qk_transposed + qk_lofi with block_keys 8 and
+  block_max_out fp32 + block_max_pin (scores unchanged, the maxes = torch's of the written scores, +inf on the own
+  block) and with block_bias (0 blocks unchanged, -inf blocks -inf). README: measured numbers and the epilogue note.
+- Why: OWNER 2026-12-07 (deepseek_v41_flash_d_p IL.2): the candidate source and the re-index layers call the
+  transposed exact-LoFi score with those epilogues (setting INDEXER_QK_LOFI_ALL).
+- Needed by: deepseek_v41_flash_d_p IL.2.
+- Files: tests/unit/test_qk_transposed.py, README.md.

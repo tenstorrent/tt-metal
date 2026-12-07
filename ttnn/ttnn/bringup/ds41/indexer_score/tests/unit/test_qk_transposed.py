@@ -14,7 +14,11 @@ model's formats: q bfloat4_b, keys bfloat8_b, gates bf16, fp32 DEST, HiFi2), at 
    HiFi2, K-30);
 4. block_max_compute on the transposed path: each 32-key block max equals torch's max of the same call's written
    scores (the maxes read the transposed bf16 tiles the untilize writes), blocks past kv_len untouched;
-5. deterministic (the same call twice: equal bytes).
+5. deterministic (the same call twice: equal bytes);
+6. the writer's block epilogues on the transposed LoFi path (DeepSeek-V4.1 IL.2: the candidate source and the re-index
+   layers), block_keys 8: (a) block_max_out fp32 + block_max_pin: the scores unchanged, each 8-key block max equal to
+   torch's max of the written scores widened to fp32, +inf on each query's own block (its newest visible key's);
+   (b) block_bias (0 / -inf a block, bf16 TILE): the scores of a 0 block unchanged, every key of a -inf block -inf.
 Also refusals: qk_lofi without qk_transposed; qk_transposed with k_chunk_size 64.
 
     python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
@@ -143,6 +147,20 @@ def check_qk_transposed(
             block_max_out=strip,
             block_max_compute=True,
         )
+        # 6. the writer epilogues on the transposed LoFi path (IL.2)
+        nb8 = -(-(t // 8) // 32) * 32
+        pin_buf = _put(
+            mesh, torch.zeros(1, 1, sq, nb8), ttnn.ReplicateTensorToMesh(mesh), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
+        )
+        new_pin, _ = call(
+            start, qk_transposed=True, qk_lofi=True, block_keys=8, block_max_out=pin_buf, block_max_pin=True
+        )
+        bias_rows = torch.where(torch.rand(sq, nb8, generator=g) < 0.5, 0.0, float("-inf"))
+        bias = _put(mesh, bias_rows.reshape(1, 1, sq, nb8), ttnn.ReplicateTensorToMesh(mesh))
+        new_bias, _ = call(start, qk_transposed=True, qk_lofi=True, block_keys=8, block_bias=bias)
+        c_pin, c_pinbuf, c_bias = (
+            chips(x, *rc) for x, rc in ((new_pin, (sq, t)), (pin_buf, (sq, nb8)), (new_bias, (sq, t)))
+        )
         c_old, c_h2, c_lf, c_lf2, c_bm, c_strip = (
             chips(x, *rc)
             for x, rc in (
@@ -193,12 +211,31 @@ def check_qk_transposed(
             assert torch.equal(bits(comp[:, :nbv]), bits(want)), (start, i, "block maxes vs torch")
             rest = bits(c_strip[i].reshape(sq // 32, nb, 32)[:, nbv:].reshape(-1))
             assert bool((rest == SENT).all()), (start, i, "block maxes written past kv_len")
+            # 6a. pinned 8-key fp32 block maxes of the written scores
+            assert torch.equal(bits(c_pin[i][:, :kv_len]), bits(lf)), (start, i, "pinned-max scores")
+            n8 = kv_len // 8
+            lf32 = lf.float()
+            want8 = lf32.reshape(sq, n8, 8).amax(-1)
+            seen = torch.isfinite(lf32)
+            has = seen.any(-1)
+            newest = (seen.float() * torch.arange(kv_len).float()).argmax(-1)  # each row's newest visible key
+            rows_ = has.nonzero().squeeze(-1)
+            want8[rows_, newest[rows_] // 8] = float("inf")
+            got8 = c_pinbuf[i][:, :n8].float()
+            assert torch.equal(
+                got8[has].contiguous().view(torch.int32), want8[has].contiguous().view(torch.int32)
+            ), (start, i, "pinned 8-key block maxes vs torch")
+            # 6b. block bias: 0 blocks keep their scores, -inf blocks are -inf
+            keep = (bias_rows[:, :n8] == 0).repeat_interleave(8, dim=1)
+            want_b = torch.where(keep, lf32, torch.full_like(lf32, float("-inf"))).to(torch.bfloat16)
+            assert torch.equal(bits(c_bias[i][:, :kv_len]), bits(want_b)), (start, i, "block-bias scores")
+            stats["epilogue_cases"] = stats.get("epilogue_cases", 0) + 1
             stats["cases"] += 1
         logger.info(
             f"qk_transposed start {start}: kv_len {kv_len}: lofi == hifi2 bit for bit on {sp * tp} chips; "
             f"old vs new fp32 path bf16 flips {stats['flips_fp32']} / {stats['finite']}"
         )
-        for x in (old, new_h2, new_lf, new_lf2, new_bm, strip):
+        for x in (old, new_h2, new_lf, new_lf2, new_bm, strip, new_pin, pin_buf, new_bias, bias):
             ttnn.deallocate(x)
     for x in (tt_q, tt_w, tt_k, tt_k_local):
         ttnn.deallocate(x)

@@ -1,0 +1,89 @@
+{
+ "task": "IL.2",
+ "attempt": 1,
+ "key": "a19d4f0bc3a01c8f",
+ "verdict": "pays",
+ "evidence": "Op (held L20 TtCandidateIndexer, dynamic glued call form, sync wall a call, median of 6-8): 0 bytes differ (scores, L20 8-key fp32 block maxes with pin, the re-index block-bias scores; every chip, every real row; on deterministic) at 131072 / 1024000 in single / 4x2k / mid layouts. Candidate off (HiFi2 q32) -> on (transposed exact LoFi q128): 131k 3.63 -> 3.37, 1M 23.0 -> 19.8 (-14 %); re-index 2.83 -> 2.35, 22.1 -> 17.5 (-21 %). HiFi2 at q128 alone is slower at 1M (cand 24.1 -> 25.6, reidx 23.3 -> 24.5): the gain needs both. Model (layers 0-25, DECODER_SKIP=off, L20 + L24 run the changed calls, call-time both sides one load, 6 seeded rounds): every cell faster, 0/26 layers differ, 0 builds; device end stamp -0.33 / -2.92 ms (single 131k / 1M), -1.50 / -1.14 (4x2k). Under DECODER_SKIP=decode (serving, the packed ladder) these indexers never run in prefill (adapter last=False, run_layers 0-20): walls unchanged by construction (PL.11 is the on side there).",
+ "op": [
+  {
+   "case": "cand single 131072 (off q32 / on q128)",
+   "off_ms": 3.6267,
+   "on_ms": 3.3737
+  },
+  {
+   "case": "cand single 1024000",
+   "off_ms": 23.0147,
+   "on_ms": 19.8057
+  },
+  {
+   "case": "cand 4x2k 1024000",
+   "off_ms": 23.4787,
+   "on_ms": 19.8684
+  },
+  {
+   "case": "reidx single 131072",
+   "off_ms": 2.8258,
+   "on_ms": 2.3484
+  },
+  {
+   "case": "reidx single 1024000",
+   "off_ms": 22.1341,
+   "on_ms": 17.5189
+  },
+  {
+   "case": "reidx 4x2k 1024000",
+   "off_ms": 22.3251,
+   "on_ms": 17.5612
+  }
+ ],
+ "model": [
+  {
+   "cell": "steady single|131072 (L0-25, DECODER_SKIP off)",
+   "off": {
+    "wall_ms": 121.63,
+    "device_ms": 119.14
+   },
+   "on": {
+    "wall_ms": 121.424,
+    "device_ms": 118.811
+   }
+  },
+  {
+   "cell": "steady single|1024000 (L0-25, DECODER_SKIP off)",
+   "off": {
+    "wall_ms": 180.344,
+    "device_ms": 175.83
+   },
+   "on": {
+    "wall_ms": 176.502,
+    "device_ms": 172.914
+   }
+  },
+  {
+   "cell": "steady 4x2k|131072 (L0-25, DECODER_SKIP off)",
+   "off": {
+    "wall_ms": 126.531,
+    "device_ms": 124.031
+   },
+   "on": {
+    "wall_ms": 125.035,
+    "device_ms": 122.534
+   }
+  },
+  {
+   "cell": "steady 4x2k|1024000 (L0-25, DECODER_SKIP off)",
+   "off": {
+    "wall_ms": 185.784,
+    "device_ms": 181.33
+   },
+   "on": {
+    "wall_ms": 183.591,
+    "device_ms": 180.191
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il2_qk_probe.py"
+ ],
+ "written": "2026-12-07T15:53:55"
+}

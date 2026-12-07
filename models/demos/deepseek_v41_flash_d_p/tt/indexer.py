@@ -85,6 +85,12 @@ def qk_mode() -> str:
     return settings.get("INDEXER_QK_LOFI")
 
 
+def qk_all_mode() -> str:
+    """INDEXER_QK_LOFI_ALL (IL.2, read per call): the candidate source's and the re-index layers' transposed exact-LoFi
+    ring score ("on": bit-identical to the HiFi2 path, block maxes and pool included; "off": the HiFi2 path)."""
+    return settings.get("INDEXER_QK_LOFI_ALL")
+
+
 def score_qchunk(sq: int, wide: bool = True, cap: int = Q_CHUNK) -> int:
     """The score's q work unit for ``sq`` query rows a chip: the largest multiple of 32 <= the cap that divides sq
     (indexer_score: whole q chunks; DS41-117), the cap INDEXER_QCHUNK256's at 256 rows (IQ.1) where ``wide`` (the
@@ -315,8 +321,9 @@ class TtIndexer:
     # IQ.1 (INDEXER_QCHUNK256): this kind's score takes q chunk 128 at 256 rows a chip (110 score cores; measured
     # -1.21..-1.24 ms a call at 1024000, -0.18 at 131072, bit-identical: tests/perf/test_iq1_qchunk_probe.py)
     QCHUNK256 = True
-    # IL.1 (INDEXER_QK_LOFI): this kind's transposed exact-LoFi ring score (IZ.1 measured the plain indexer only)
-    QK_LOFI = True
+    # IL.1 (INDEXER_QK_LOFI): this kind's transposed exact-LoFi ring score; the candidate source and the re-index
+    # layers take it under INDEXER_QK_LOFI_ALL (IL.2): the switch a kind reads, per call
+    QK_SWITCH = "INDEXER_QK_LOFI"
 
     def __init__(
         self, mesh, w: dict[str, torch.Tensor], cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False
@@ -690,9 +697,12 @@ class TtIndexer:
 
     @property
     def score_qk(self) -> dict:
-        """The ring score's IL.1 options at this call (INDEXER_QK_LOFI=on on QK_LOFI kinds): transposed score tiles with
-        the qk matmul at LoFi (exact products: the HiFi2 path's bytes); {} = the HiFi2 path."""
-        if not self.QK_LOFI or qk_mode() == "off":
+        """The ring score's IL.1 options at this call (the kind's QK_SWITCH on: INDEXER_QK_LOFI for the plain indexers,
+        INDEXER_QK_LOFI_ALL for the candidate source and the re-index layers, IL.2): transposed score tiles with the qk
+        matmul at LoFi (exact products: the HiFi2 path's bytes; the writer's block epilogues read the transposed-back
+        bf16 tiles' strip as before); {} = the HiFi2 path."""
+        mode = qk_mode() if self.QK_SWITCH == "INDEXER_QK_LOFI" else qk_all_mode()
+        if mode == "off":
             return {}
         return dict(qk_transposed=True, qk_lofi=True)
 
@@ -735,7 +745,21 @@ def _same(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
     return a.buffer_address() == b.buffer_address()
 
 
-class TtCandidateIndexer(TtIndexer):
+class _QkAllKind:
+    """IL.2 (INDEXER_QK_LOFI_ALL, read per call): the candidate source's and the re-index layers' ring score. on: IL.1's
+    transposed exact-LoFi score (QK_SWITCH) at q chunk 128 where a chip holds 256 rows (INDEXER_QCHUNK256's cap; the
+    op probe at 131072 / 1024000: -8..-14 % a candidate call, -16..-21 % a re-index call, 0 bytes differ, scores and
+    block maxes); off: the HiFi2 score at the old q chunk (32 on the dynamic glued call, 64 on the single path; IQ.1:
+    q chunk 128 measured slower there for the candidate source, DS41-521). Every q chunk gives the same bytes."""
+
+    QK_SWITCH = "INDEXER_QK_LOFI_ALL"
+
+    @property
+    def QCHUNK256(self) -> bool:  # noqa: N802 (the kind flag TtIndexer.QCHUNK256, per call here)
+        return qk_all_mode() == "on"
+
+
+class TtCandidateIndexer(_QkAllKind, TtIndexer):
     """indexer step of the candidate-source layer (dec_candidate, layer 20: ratio 1, its own index keys). As TtIndexer
     (top 512 over every visible key: layer 20 itself is not restricted to candidates), plus the candidate pool
     (reference/ds41_ref.py:select_candidate_blocks) from the same scores, per chip:
@@ -751,10 +775,8 @@ class TtCandidateIndexer(TtIndexer):
     own query rows, not gathered: the dec_reindex layers 24-36 score the same rows of the same chunk). The order
     within a row is free (index sets; ties: bf16 scores, K-42)."""
 
-    # IQ.1: the old q chunk (32 / 64) at 256 rows: its fp32 8-key block-max epilogue made q chunk 128 slower at 1M
-    # (24.25 -> 24.91 ms a call; 131072 -0.09..-0.36), tests/perf/test_iq1_qchunk_probe.py
-    QCHUNK256 = False
-    QK_LOFI = False  # the HiFi2 path (its block selection on the transposed score is unmeasured)
+    # IQ.1 / IL.2 (_QkAllKind): q chunk and the qk form per call from INDEXER_QK_LOFI_ALL (off: the old q chunk; its
+    # fp32 8-key block-max epilogue made q chunk 128 slower at 1M on the HiFi2 score, 24.25 -> 24.91 ms a call)
 
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)
@@ -826,7 +848,7 @@ class TtCandidateIndexer(TtIndexer):
         return out
 
 
-class TtReindexer(TtIndexer):
+class TtReindexer(_QkAllKind, TtIndexer):
     """indexer step of a decoder re-index layer (dec_reindex: 24, 28, 32, 36): its own queries and gates over the KV
     source's (layer 20's) index keys at ratio 1, restricted to the candidate source's pool of the same queries
     (reference/ds41_ref.py:_indexer, ``uses_candidates``: scores outside the query's candidate blocks -> -inf, then the
@@ -847,10 +869,7 @@ class TtReindexer(TtIndexer):
     block epilogue: block_keys 8, block_bias): its writer writes -inf over every key of a non-candidate block, so the
     scores come out masked (no repeat_interleave, slice or add)."""
 
-    # IQ.1: the old q chunk at 256 rows (its block-bias epilogue is not measured at q chunk 128: the re-index layers
-    # do not run on the held layers 0-20 under DECODER_SKIP=decode)
-    QCHUNK256 = False
-    QK_LOFI = False  # the HiFi2 path (biased scores; the transposed score is unmeasured)
+    # IQ.1 / IL.2 (_QkAllKind): q chunk and the qk form per call from INDEXER_QK_LOFI_ALL (off: the old q chunk)
 
     def __init__(self, mesh, w, cfg, ratio: int, rope: RopeTable, chunk: int, full_rows: bool = False):
         super().__init__(mesh, w, cfg, ratio, rope, chunk, full_rows=full_rows)

@@ -1157,6 +1157,7 @@ def batch_call_settings(env=None) -> tuple:
     # MHC_POST_TAIL (MP.2: tt/mhc.tail_kwargs, read per mhc_post call, refreshed likewise)
     # INDEXER_QCHUNK256 (IQ.1: tt/indexer.qchunk256, read per indexer score call, refreshed likewise)
     # INDEXER_QK_LOFI (IL.1: tt/indexer.qk_mode, read per indexer score call, refreshed likewise)
+    # INDEXER_QK_LOFI_ALL (IL.2: tt/indexer.qk_all_mode, read per candidate / re-index score call, refreshed likewise)
     # HOST_UCLAMP (UC.1: tt/host_clamp.ensure, read per chunk and in batch_call_apply, refreshed likewise)
     # HOST_WORKER_REPIN (WR.1: tt/worker_repin.ensure, read per chunk and in batch_call_apply, refreshed likewise)
     return (
@@ -1195,6 +1196,7 @@ def batch_call_settings(env=None) -> tuple:
         "MHC_POST_TAIL",
         "INDEXER_QCHUNK256",
         "INDEXER_QK_LOFI",
+        "INDEXER_QK_LOFI_ALL",
         "HOST_UCLAMP",
         "HOST_WORKER_REPIN",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
@@ -1230,6 +1232,7 @@ def batch_call_apply(model) -> None:
         _settings.snap["MHC_POST_TAIL"] = _settings._read("MHC_POST_TAIL")  # MP.2: likewise
         _settings.snap["INDEXER_QCHUNK256"] = _settings._read("INDEXER_QCHUNK256")  # IQ.1: likewise
         _settings.snap["INDEXER_QK_LOFI"] = _settings._read("INDEXER_QK_LOFI")  # IL.1: likewise
+        _settings.snap["INDEXER_QK_LOFI_ALL"] = _settings._read("INDEXER_QK_LOFI_ALL")  # IL.2: likewise
         _settings.snap["HOST_UCLAMP"] = _settings._read("HOST_UCLAMP")  # UC.1: likewise
         _settings.snap["HOST_WORKER_REPIN"] = _settings._read("HOST_WORKER_REPIN")  # WR.1: likewise
     from models.demos.deepseek_v41_flash_d_p.tt import host_clamp

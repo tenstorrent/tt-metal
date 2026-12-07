@@ -2432,3 +2432,14 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   kernel_lib files identical to origin/main, apart from the two shared ones above.
 - Per-chunk values: none touched (headers and a binding move; no op attribute, runtime arg or host transfer changes).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MT.1 --spec $BRINGUP_SPEC --check`.
+
+## IL.2 (perf, attempt 1, 2026-12-07): IL.1's exact LoFi for the candidate source (L20) and the re-index layers 24-36 (INDEXER_QK_LOFI_ALL)
+
+- Bytes: meant to stay identical (scores, L20's block maxes, the candidate pool, every layer) to the HiFi2 path.
+- Expected saving (before measuring): the fork's writer epilogues (8-key fp32 max + pin, block bias) read the
+  untilized strip in L1, after compute's transposed-back bf16 tile, so no kernel change. IL.1 cut the plain score
+  2-3.5 % a call at 1M (DS41-542: LoFi unpacker-bound). L20's call is ~24 ms at 1M (IQ.1, ratio 1, q chunk 32/64), likely
+  writer-bound by the fp32 epilogue: expected 0..-0.7 ms a call; re-index calls (bias epilogue) 0..-0.7 ms each x 4.
+  Per request's LAST chunk (DECODER_SKIP=decode runs L20's indexer and L21-39 only there): ~-1..-3 ms at 1M, ~0 at
+  131k. Non-last chunks (every packed ladder cell, layers 0-20): 0, since the changed calls do not run. Host 0 (the
+  same launches; two options on the same call).
