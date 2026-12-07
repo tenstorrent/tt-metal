@@ -35,6 +35,11 @@ from .head_stage import SplitOutMatvec, placement_weights
 from .matvec import Matvec, OutL1, XFeed
 
 CACHE = _cache_dir("ple_cache", "/home/ubuntu/bringup/ple_cache")
+# the table's format: "bf16" (default) or "bfp8" (tools/ple_bfp8.py: 136 instead of 256 bytes per row; doc/AB_dtypes.md)
+FMT = os.environ.get("QWEN4_PLE_FMT", "bf16")
+# bfp8 cache (its own directory name: never the bf16 layout's); absent -> the table is encoded from the checkpoint in
+# host RAM at load (no disk copy)
+CACHE_BFP8 = _cache_dir("ple_cache_bfp8r1", "/home/ubuntu/bringup/ple_cache_bfp8r1")
 EOS = 248044
 HPC, DIM = 4, 128
 MULS = (23703573157769, 20109073645365, 8052911324071)
@@ -49,16 +54,30 @@ def ple_source() -> str:
     return src
 
 
+def _up_rm(mesh, host: torch.Tensor):
+    """[4, rows, w] bf16 (raw bits) -> row-major DRAM mesh tensor, chip c = host[c]"""
+    return ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
+
+
 class PleTable:
     """the 4 per-chip head-slot tensors in device DRAM (row-major [RMAX, 128], chip c slot j = head 4c + j).
 
-    source: "cache" | "ckpt" (default ple_source()). fmt: the device format of the table; "bf16" (the only one
-    today). Both sources yield the same host bf16 slot [4, RMAX, 128]; a new device format converts it in
-    _device_slot, so it applies to either source."""
+    source: "cache" | "ckpt" (default ple_source()). fmt (default QWEN4_PLE_FMT): "bf16", or "bfp8"
+    (tools/ple_bfp8.py; doc/AB_dtypes.md): slots = the codes ([RMAX, 128] u8 held as [RMAX, 64] bf16 bits, page 128 B)
+    and exps = the block exponents ([ceil(RMAX / 8), 64] u8 held as [., 32] bf16 bits, page 64 B = 8 rows). bfp8 reads
+    its own cache CACHE_BFP8 when source is "cache" and that cache exists, else encodes from the checkpoint in host RAM.
+    """
 
-    def __init__(self, mesh, cache: str = CACHE, source: str | None = None, fmt: str = "bf16"):
-        self.source, self.fmt = source or ple_source(), fmt
-        assert fmt == "bf16", f"PLE table format {fmt!r} not implemented"
+    def __init__(self, mesh, cache: str | None = None, source: str | None = None, fmt: str | None = None):
+        self.source, self.fmt = source or ple_source(), fmt or FMT
+        assert self.fmt in ("bf16", "bfp8"), f"PLE table format {self.fmt!r} not implemented"
+        self.bfp8 = self.fmt == "bfp8"
+        self.exps = []
+        if self.bfp8:
+            self._init_bfp8(mesh, cache or CACHE_BFP8)
+            return
+        cache = cache or CACHE
         if self.source == "ckpt":
             from models.autoports.qwen_qwen4_35b_a3b.reference.weights import Checkpoint
             from models.autoports.qwen_qwen4_35b_a3b.tools import ple_table_convert as conv
@@ -103,6 +122,33 @@ class PleTable:
                                memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))  # fmt: skip
 
+    def _init_bfp8(self, mesh, cache: str):
+        from models.autoports.qwen_qwen4_35b_a3b.tools import ple_bfp8 as PB
+
+        self.slots, self.upload_s = [], []
+        have = self.source == "cache" and os.path.exists(os.path.join(cache, "meta.json"))
+        if have:
+            self.meta = json.load(open(os.path.join(cache, "meta.json")))
+            assert self.meta["dtype"] == "bfp8r1", self.meta["dtype"]
+        else:
+            self.meta = PB.table_meta()
+        self.sizes, self.offsets, self.rmax = self.meta["sizes"], self.meta["offsets"], self.meta["rmax"]
+        print(f"[ple] bfp8 table ({'cache ' + cache if have else 'encoded from the checkpoint'})", flush=True)
+        for j in range(HPC):
+            t0 = time.time()
+            if have:
+                codes = np.load(os.path.join(cache, f"codes{j}.bin"), mmap_mode="r")  # [4, RMAX, 128] u8
+                exps = np.load(os.path.join(cache, f"exps{j}.bin"), mmap_mode="r")  # [4, ceil(RMAX/8), 64] u8
+            else:
+                codes, exps = PB.encode_slot(j)
+            hc = torch.from_numpy(np.ascontiguousarray(codes)).view(torch.bfloat16)
+            he = torch.from_numpy(np.ascontiguousarray(exps)).view(torch.bfloat16)
+            del codes, exps
+            self.slots.append(_up_rm(mesh, hc))
+            self.exps.append(_up_rm(mesh, he))
+            del hc, he
+            self.upload_s.append(time.time() - t0)
+
     def heads(self, chip: int):
         return [HPC * chip + j for j in range(HPC)]
 
@@ -114,7 +160,7 @@ class _Ids(Stage):
         self.pl, self.name = pl, "ple_ids"
 
     def tensors(self):
-        return [self.pl.state.t, self.pl.dbg] + list(self.pl.table.slots)
+        return [self.pl.state.t, self.pl.dbg] + list(self.pl.table.slots) + list(self.pl.table.exps)
 
     def calls(self, b):
         pl, tab = self.pl, self.pl.table
@@ -122,17 +168,18 @@ class _Ids(Stage):
         px, py = b.noc_xy(pl.producer)
         sl = [t.buffer_address() for t in tab.slots]
         ct = list(ttnn.TensorAccessorArgs(pl.state.t).get_compile_time_args())
-        for t in tab.slots:
+        for t in list(tab.slots) + list(tab.exps):
             ct += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ex = [t.buffer_address() for t in tab.exps]
 
         def rt(chip, core):
             heads = tab.heads(chip)
             return [rank[core], pl.state.t.buffer_address()] + sl + [pl.xl.buffer_address(), px, py,
-                    pl.dbg.buffer_address(), 2 if heads[0] < 8 else 3] + [tab.sizes[h] for h in heads]  # fmt: skip
+                    pl.dbg.buffer_address(), 2 if heads[0] < 8 else 3] + [tab.sizes[h] for h in heads] + ex  # fmt: skip
 
         m = [v for x in MULS for v in (x & 0xFFFFFFFF, x >> 32)]
         c = dict(B=b.batch, TR=b.tr, NCORE=len(pl.cores), EOS=EOS, MUL0_LO=m[0], MUL0_HI=m[1], MUL1_LO=m[2],
-                 MUL1_HI=m[3], MUL2_LO=m[4], MUL2_HI=m[5], IN_SEM=pl.in_sem, SCR=pl.scr)  # fmt: skip
+                 MUL1_HI=m[3], MUL2_LO=m[4], MUL2_HI=m[5], IN_SEM=pl.in_sem, SCR=pl.scr, BFP8=int(tab.bfp8))  # fmt: skip
         return [Call("pl", "br", "ple_ids", c, rt=rt, ct=ct), Call("pl", "nc", "ple_ids", c, rt=rt, ct=ct)]
 
 

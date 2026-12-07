@@ -24,6 +24,45 @@ constexpr uint32_t S_TOK = 0, S_CTX0 = 2, S_CTX1 = 3, S_WORDS = 16;  // head_sta
 // accessor, then the 4 table-slot accessors), RT.
 // runtime args at RT: core rank, state address, table slot addresses [4], xl (local x buffer on the producer),
 // producer noc x, y, dbg (rows [32][4] u32 on this core), then (chip-dependent) n-gram order (2 / 3), the 4 head sizes
+// C::BFP8 (table in bfp8, tools/ple_bfp8.py): the 4 slot tensors hold the codes (page = one row of 128 bytes: sign << 7
+// | |q|), 4 more accessors (CT, after the slots) and addresses (RT + 15 .. 18) the exponents (page = 64 bytes = 8 rows
+// x 8 block exponents); each row is decoded to bf16 here (exact: |q| < 2^7)
+#if !defined(PLE_BFP8_LUT)
+#define PLE_BFP8_LUT
+namespace ple {
+// |q| -> p << 7 | mantissa (p = msb of |q|); the decode adds (eb - 6) << 7 (tools/ple_bfp8.py lut_bf16)
+FORCE_INLINE uint32_t bfp8_lut(uint32_t q) {
+    uint32_t p = 0;
+    p += (q >> 1) != 0;
+    p += (q >> 2) != 0;
+    p += (q >> 3) != 0;
+    p += (q >> 4) != 0;
+    p += (q >> 5) != 0;
+    p += (q >> 6) != 0;
+    return (p << 7) | ((q << (7 - p)) & 0x7F);
+}
+// one 128-wide row: codes (128 B) + its 8 block exponents -> 128 bf16 (256 B); lut in the RISC's local memory
+FORCE_INLINE void bfp8_row(const uint16_t* lut, uint32_t codes, uint32_t exps, uint32_t out) {
+    volatile uint32_t* cw = reinterpret_cast<volatile uint32_t*>(codes);
+    volatile uint32_t* ew = reinterpret_cast<volatile uint32_t*>(exps);
+    volatile uint32_t* ow = reinterpret_cast<volatile uint32_t*>(out);
+    const uint32_t e4[2] = {ew[0], ew[1]};
+    for (uint32_t g = 0; g < 8; ++g) {
+        const uint32_t ea = (((e4[g >> 2] >> ((g & 3) * 8)) & 0xFF) - 6) << 7;
+        for (uint32_t w = 0; w < 4; ++w) {
+            const uint32_t word = cw[g * 4 + w];
+            uint32_t v[4];
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t b = (word >> (8 * k)) & 0xFF, q = b & 0x7F;
+                v[k] = q ? ((lut[q] + ea) | ((b & 0x80) << 8)) : 0;
+            }
+            ow[g * 8 + w * 2] = v[0] | (v[1] << 16);
+            ow[g * 8 + w * 2 + 1] = v[2] | (v[3] << 16);
+        }
+    }
+}
+}  // namespace ple
+#endif
 template <class C>
 FORCE_INLINE void ple_ids() {
 #if defined(COMPILE_FOR_BRISC)
@@ -44,10 +83,17 @@ FORCE_INLINE void ple_ids() {
     constexpr auto a1 = TensorAccessorArgs<a0.next_compile_time_args_offset()>();
     constexpr auto a2 = TensorAccessorArgs<a1.next_compile_time_args_offset()>();
     constexpr auto a3 = TensorAccessorArgs<a2.next_compile_time_args_offset()>();
-    const auto t0 = TensorAccessor(a0, get_arg_val<uint32_t>(C::RT + 2), 256);
-    const auto t1 = TensorAccessor(a1, get_arg_val<uint32_t>(C::RT + 3), 256);
-    const auto t2 = TensorAccessor(a2, get_arg_val<uint32_t>(C::RT + 4), 256);
-    const auto t3 = TensorAccessor(a3, get_arg_val<uint32_t>(C::RT + 5), 256);
+    constexpr uint32_t PB = C::BFP8 ? 128 : 256;  // table page: one row
+    const auto t0 = TensorAccessor(a0, get_arg_val<uint32_t>(C::RT + 2), PB);
+    const auto t1 = TensorAccessor(a1, get_arg_val<uint32_t>(C::RT + 3), PB);
+    const auto t2 = TensorAccessor(a2, get_arg_val<uint32_t>(C::RT + 4), PB);
+    const auto t3 = TensorAccessor(a3, get_arg_val<uint32_t>(C::RT + 5), PB);
+    [[maybe_unused]] uint16_t lut[C::BFP8 ? 128 : 1];
+    if constexpr (C::BFP8) {
+        for (uint32_t q = 0; q < 128; ++q) {
+            lut[q] = ple::bfp8_lut(q);
+        }
+    }
     const uint32_t scr = ((get_write_ptr(C::SCR) + 63) & ~63u) + R * 2048;  // state row (64 B), table rows at 1024
     volatile uint32_t* srow = reinterpret_cast<volatile uint32_t*>(scr);
     const uint32_t rows = scr + 1024;
@@ -72,11 +118,38 @@ FORCE_INLINE void ple_ids() {
         dbg[4 * u + 1] = r1;
         dbg[4 * u + 2] = r2;
         dbg[4 * u + 3] = r3;
-        noc_async_read_page(r0, t0, rows);
-        noc_async_read_page(r1, t1, rows + 256);
-        noc_async_read_page(r2, t2, rows + 512);
-        noc_async_read_page(r3, t3, rows + 768);
-        noc_async_read_barrier();
+        if constexpr (C::BFP8) {
+            // codes at scr + 128 (4 x 128 B), exponent pages at scr + 640 (4 x 64 B), decoded rows at scr + 1024
+            const uint32_t cs = scr + 128, es = scr + 640;
+            constexpr auto e0a = TensorAccessorArgs<a3.next_compile_time_args_offset()>();
+            constexpr auto e1a = TensorAccessorArgs<e0a.next_compile_time_args_offset()>();
+            constexpr auto e2a = TensorAccessorArgs<e1a.next_compile_time_args_offset()>();
+            constexpr auto e3a = TensorAccessorArgs<e2a.next_compile_time_args_offset()>();
+            const auto e0 = TensorAccessor(e0a, get_arg_val<uint32_t>(C::RT + 15), 64);
+            const auto e1 = TensorAccessor(e1a, get_arg_val<uint32_t>(C::RT + 16), 64);
+            const auto e2 = TensorAccessor(e2a, get_arg_val<uint32_t>(C::RT + 17), 64);
+            const auto e3 = TensorAccessor(e3a, get_arg_val<uint32_t>(C::RT + 18), 64);
+            noc_async_read_page(r0, t0, cs);
+            noc_async_read_page(r1, t1, cs + 128);
+            noc_async_read_page(r2, t2, cs + 256);
+            noc_async_read_page(r3, t3, cs + 384);
+            noc_async_read_page(r0 >> 3, e0, es);
+            noc_async_read_page(r1 >> 3, e1, es + 64);
+            noc_async_read_page(r2 >> 3, e2, es + 128);
+            noc_async_read_page(r3 >> 3, e3, es + 192);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            ple::bfp8_row(lut, cs, es + (r0 & 7) * 8, rows);
+            ple::bfp8_row(lut, cs + 128, es + 64 + (r1 & 7) * 8, rows + 256);
+            ple::bfp8_row(lut, cs + 256, es + 128 + (r2 & 7) * 8, rows + 512);
+            ple::bfp8_row(lut, cs + 384, es + 192 + (r3 & 7) * 8, rows + 768);
+        } else {
+            noc_async_read_page(r0, t0, rows);
+            noc_async_read_page(r1, t1, rows + 256);
+            noc_async_read_page(r2, t2, rows + 512);
+            noc_async_read_page(r3, t3, rows + 768);
+            noc_async_read_barrier();
+        }
         // column j of the 512 (slot j / 128): run q (16 columns) -> tile q / 2, face (u / 16) * 2 + q % 2
         for (uint32_t q = 0; q < 32; ++q) {
             const uint32_t face = (u >> 4) * 2 + (q & 1);
