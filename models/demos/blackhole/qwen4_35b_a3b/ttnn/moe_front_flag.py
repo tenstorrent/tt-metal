@@ -29,6 +29,15 @@ ENV = "QWEN4_MOE_FRONT"
 ENV_R1 = "QWEN4_EXPERTS_R1"
 ENV_FOLD = "QWEN4_R1_FOLD"
 ENV_DEAD_FOLD = "QWEN4_MF_DEAD_FOLD"
+ENV_STREAM = "QWEN4_MOE_STREAM"
+ENV_STREAM_ROWS = "QWEN4_MOE_STREAM_ROWS"
+STREAM_ROWS_OK = (
+    2,
+    4,
+    8,
+    16,
+    32,
+)  # rows the flag accepts; rows > mb.STREAM_MAX_ROWS (16, 32) run the STOCK block (D-253), said in the effective print
 FOLD_MAX_LIVE = 8
 OUTPUTS = (
     "idx",
@@ -63,19 +72,96 @@ def dead_fold_enabled() -> bool:
     return os.environ.get(ENV_DEAD_FOLD, "0") == "1" and enabled()
 
 
+def stream_enabled() -> bool:
+    """``QWEN4_MOE_STREAM=1`` (default OFF; needs the fused front): the routed experts run as the K2 stream path (``fused/experts_stream/block.py``: gate|up + down on
+    the front's L1 routing shards, the shared partial folded into the down program) instead of moe_compute + tilize + the R1 tail.  Needs ``QWEN4_MOE_STREAM_ROWS``
+    = the live rows (k + 1) B and LoFi experts + the R1 trim (like R1).  Only rows <= 8 run the stream path (D-253); rows 16 / 32 keep the stock block (``block_opts``).
+    No default-on before the audit and the in-situ A/B.
+    """
+    on = os.environ.get(ENV_STREAM, "0") == "1"
+    if on and not enabled():  # never a silent stock fallback in a measured cell
+        raise ValueError(
+            f"{ENV_STREAM}=1 needs the fused front ({ENV}=1, the default): the routing shards are its outputs"
+        )
+    return on
+
+
+def stream_rows(rows=None) -> int:
+    """Live rows of the stream ops: the caller's (the model derives (k + 1) B) or the ``QWEN4_MOE_STREAM_ROWS`` test override; a value the ops do not support raises
+    (never a silent stock fallback in a measured cell)."""
+    n = int(rows) if rows is not None else int(os.environ.get(ENV_STREAM_ROWS, "8"))
+    if n not in STREAM_ROWS_OK:
+        raise ValueError(f"stream rows {n}: the stream ops support {STREAM_ROWS_OK} live rows")
+    return n
+
+
 def experts_fidelity(requested: str) -> str:
     """R1 needs LoFi experts (the fused tail trims LoFi's 0.991 gain); an explicit non-default request is kept."""
     return "LoFi" if r1_enabled() and requested == "HiFi4" else requested
 
 
-def block_opts(live=None) -> mb.BlockOpts:
-    """The ``BlockOpts`` of one ``MoeShard``'s block (``live`` = the model's live users B, for ``QWEN4_R1_FOLD``)."""
+def block_opts(live=None, rows=None) -> mb.BlockOpts:
+    """The ``BlockOpts`` of one ``MoeShard``'s block (``live`` = the model's live users B, for ``QWEN4_R1_FOLD``; ``rows`` = the live rows (k + 1) B for ``QWEN4_MOE_STREAM``)."""
     kw = dict(r1=r1_enabled(), r1_fold=fold_live(live))
     if enabled():
         kw.update(
             fused_front=True, front_partial="fp32", front_keep_stock=os.environ.get(ENV + "_KEEP_STOCK", "0") == "1"
         )
+    if stream_enabled():
+        n = stream_rows(rows)
+        if (
+            n > mb.STREAM_MAX_ROWS
+        ):  # D-253: rows 16 is correct but slower than the stock block: the stock block runs (no stream weights built), the effective print says so
+            kw.update(stream_off_rows=n)
+        else:
+            kw.update(
+                stream=True,
+                stream_rows=n,
+                stream_drop_xrm=os.environ.get(ENV_STREAM + "_DROP_XRM", "0") == "1",
+                stream_only=os.environ.get(ENV_STREAM + "_ONLY", "0") == "1",
+            )
     return mb.BlockOpts(**kw)
+
+
+_REPORTED: set = set()
+
+
+def effective(blk) -> dict:
+    """What a built ``MoeBlock`` really runs (read off the block, not the env): the K2 stream path on / off and its rows, whether the moe_compute weights are held, the front's x rows."""
+    s = getattr(blk, "stream", None)
+    return dict(
+        stream=bool(s is not None and blk.use_stream),
+        stream_rows=int(s.rows) if s is not None else 0,
+        stream_only=bool(blk.opts.stream_only),
+        stream_drop_xrm=bool(blk.opts.stream_drop_xrm),
+        stream_off=int(blk.opts.stream_off_rows),
+        trim_k=int(s.gu.trim_k) if s is not None else 0,
+        front=blk.front is not None,
+        r1=blk.tail is not None,
+    )
+
+
+def report_effective(blk) -> dict:
+    """Startup print (once per process per distinct set, like ``v2_absorb_effective``): the ``moe_stream_effective`` phase line (``QWEN4_PHASE_LOG=1``) always, one plain line when the stream is on.
+    Called by ``MoeShard`` after the block is built, so the demo's lever defaults and the env have reached the build (the flag is read at layer build, never at import).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
+
+    eff = effective(blk)
+    key = tuple(sorted(eff.items()))
+    if key not in _REPORTED:
+        _REPORTED.add(key)
+        phase("moe_stream_effective", **eff)
+        if eff["stream"] or eff["stream_off"]:  # on, or requested and guarded off: "stream=off (rows 16)"
+            shown = {k: v for k, v in eff.items() if k != "stream_off"}
+            if eff["stream_off"]:
+                shown["stream"] = f"off (rows {eff['stream_off']})"
+            print(
+                "moe_stream_effective: "
+                + " ".join(f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in shown.items()),
+                flush=True,
+            )
+    return eff
 
 
 def _alias(pool, key, obj, names) -> None:
@@ -97,3 +183,8 @@ def share_outputs(build, blk) -> None:
         _alias(build.shared, "front_out", blk.front, OUTPUTS)
     if blk.tail is not None:
         _alias(build.shared, ("tail_out", build.chip), blk.tail, ("out",))
+    if (
+        getattr(blk, "stream", None) is not None
+    ):  # K2 stream experts: the block partial per chip, the scratch (act / ids / sc / identity) once (consumed inside a block call)
+        _alias(build.shared, ("stream_out", build.chip), blk.stream, ("out",))
+        _alias(build.shared, "stream_scratch", blk.stream, ("ids", "sc", "ident", "act"))

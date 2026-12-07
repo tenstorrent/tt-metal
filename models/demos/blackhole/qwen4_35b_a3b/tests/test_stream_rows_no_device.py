@@ -22,15 +22,16 @@ def _o(live, lanes, k=1):
         (4, False, 1, 4),
         (16, False, 1, 16),
         (2, True, 3, 8),
+        (8, True, 1, 16),
+        (16, True, 1, 32),
+        (32, False, 1, 32),
     ],
 )
 def test_stream_rows_supported(live, lanes, k, rows):
     assert mb.stream_rows(_o(live, lanes, k)) == rows
 
 
-@pytest.mark.parametrize(
-    "live,lanes,k", [(16, True, 1), (4, True, 2), (8, True, 2), (1, False, 1), (32, False, 1), (6, True, 1)]
-)
+@pytest.mark.parametrize("live,lanes,k", [(4, True, 2), (8, True, 2), (1, False, 1), (6, True, 1)])
 def test_stream_rows_unsupported_is_a_build_error(live, lanes, k, expect_error):
     with expect_error(ValueError, match="QWEN4_MOE_STREAM supports"):
         mb.stream_rows(_o(live, lanes, k))
