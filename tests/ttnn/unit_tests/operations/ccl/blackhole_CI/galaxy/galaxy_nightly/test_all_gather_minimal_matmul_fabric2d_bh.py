@@ -43,6 +43,7 @@ def _run(
     gelu=False,
     use_mcast=True,
     force_transpose=False,
+    transpose_core_grid=None,
 ):
     """Runs the calls (rows per device of each in rows_per_call) and returns how many programs they added."""
     rows_per_call = rows_per_call or [rows_per_device] * NUM_CALLS
@@ -50,7 +51,7 @@ def _run(
     ring, others = mesh_device.shape[gather_axis], mesh_device.shape[other_axis]
     full_grid = mesh_device.compute_with_storage_grid_size()
     # The in0 muxes take the column right of the grid, or the row below it when transposed (in0 senders along x).
-    if force_transpose:
+    if force_transpose if transpose_core_grid is None else transpose_core_grid:
         grid, in0_senders = ttnn.CoreCoord(full_grid.x, full_grid.y - 1), full_grid.x
     else:
         grid, in0_senders = ttnn.CoreCoord(full_grid.x - 1, full_grid.y), full_grid.y
@@ -127,6 +128,7 @@ def _run(
             num_workers_per_link=in0_senders // NUM_LINKS,
             num_buffers_per_channel=24,
             force_transpose=force_transpose,
+            transpose_core_grid=transpose_core_grid,
             fused_activation=(ttnn.UnaryOpType.GELU, False) if gelu else None,
             use_mcast=use_mcast,
         )[0]
@@ -220,10 +222,14 @@ def test_all_gather_minimal_matmul_fabric2d_row_count_cache(mesh_device):
 @pytest.mark.parametrize(
     "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
 )
-def test_all_gather_minimal_matmul_fabric2d_linear_on_a_wrapped_axis(mesh_device, expect_error):
+def test_all_gather_minimal_matmul_fabric2d_refusals(mesh_device, expect_error):
     # Torus XY wraps the TP axis: its line's far end is one hop the other way round, so Linear is refused there.
     with expect_error(RuntimeError, "this axis wraps, so use Ring"):
         _run(mesh_device, **dict(_KDA, topology=ttnn.Topology.Linear, K=1024))
+    # The transposed grid keeps the relay on Fabric2D: use_mcast on it is refused, however the grid is asked for.
+    for pin in (dict(), dict(force_transpose=False, transpose_core_grid=True)):
+        with expect_error(RuntimeError, "use_mcast on the transposed grid is not ported to Fabric2D"):
+            _run(mesh_device, **dict(_TRANSPOSED, K=1024, use_mcast=True, **pin))
 
 
 _LINEAR = dict(_KDA, topology=ttnn.Topology.Linear)
@@ -380,6 +386,12 @@ _GATHER_IN1 = dict(
         pytest.param(dict(_TRANSPOSED, K=1024), id="ring_tp_one_k_block_per_device"),
         pytest.param(dict(_TRANSPOSED, gelu=True), id="ring_tp_fused_gelu"),
         pytest.param(dict(_TRANSPOSED, gather_axis=0, n_per_device=9 * 20 * 32, N_block=20), id="ring_sp_8"),
+        # Pinned by transpose_core_grid instead of force_transpose.
+        pytest.param(
+            dict(_TRANSPOSED, force_transpose=False, transpose_core_grid=True), id="ring_tp_explicit_transpose"
+        ),
+        # transpose_core_grid=False wins over force_transpose: the untransposed grid, with use_mcast (_run's default).
+        pytest.param(dict(_KDA, force_transpose=True, transpose_core_grid=False), id="explicit_untransposed_mcast"),
     ],
 )
 def test_all_gather_minimal_matmul_fabric2d_transposed(mesh_device, case):
