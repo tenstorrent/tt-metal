@@ -462,7 +462,32 @@ def cmd_table(s):
             print(f"  {p}")
 
 
+def cmd_ref(pairs):
+    """Rows of clips from elsewhere (label=mp4 ...), read as delivered: not our export, never like for like by itself."""
+    os.makedirs(RES, exist_ok=True)
+    rows = []
+    for p in pairs:
+        label, mp4 = p.split("=", 1)
+        v = load(mp4)
+        bx = window(v, len(v))
+        rows.append({"clip": label, "file": mp4, "export": "as delivered (the sender's own encode)", **clip_row(v),
+                     "window": [*bx, *BOX], "detail": detail(v, *bx)})  # fmt: skip
+        r = rows[-1]
+        print(f"{label}: frames {r['frames']} flicker {r['still_flicker_clip']} (share {r['still_share_clip']}; 8/24 mask "
+              f"{r['still_flicker_8_24']}, share {r['still_share_8_24']}) join {r.get('join_top', [None])[0]} phase8 "
+              f"{r.get('join_phase8')} pulse {r.get('pulse')} mean step {r['mean_step']} luma "
+              + "/".join(str(x) for x in r["luma_vs_frame0"].values()) + f" frame change {r['frame_change']} | whole-frame "
+              "detail " + "/".join(str(r["detail_frame"][str(t)]) for t in FRAMES), flush=True)  # fmt: skip
+        del v
+    with open(f"{RES}/ref-console.jsonl.tmp", "w") as f:
+        f.write("".join(json.dumps(r) + "\n" for r in rows))
+    os.replace(f"{RES}/ref-console.jsonl.tmp", f"{RES}/ref-console.jsonl")
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "ref":
+        cmd_ref(sys.argv[2:])
+        sys.exit(0)
     if len(sys.argv) != 3 or not re.fullmatch("hh|mo", sys.argv[2]):
         sys.exit(__doc__)
     {"export": cmd_export, "pairs": cmd_pairs, "rows": cmd_rows, "table": cmd_table}[sys.argv[1]](sys.argv[2])

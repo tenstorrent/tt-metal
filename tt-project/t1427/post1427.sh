@@ -24,5 +24,12 @@ fi
 say "table"
 $PY "$D/measure1427.py" table "$S" > "$R/table-$S.txt.tmp" 2> "$R/table-$S.err" && mv "$R/table-$S.txt.tmp" "$R/table-$S.txt" \
   || { say "table failed: $(tail -n 2 "$R/table-$S.err" | cut -c1-300)"; rc=1; }
+# a model-free note as soon as the files exist (order o569: the page does not wait for the look or the other scene)
+N=$(ls "$R/pairs" 2>/dev/null | grep -c "^$(sed -n "s/^$S=//p" <<< $'hh=hedgehog\nmo=motion')-[LT]-s[0-9]*\.mp4$")
+if [ "${T1427_NOTE:-1}" = 1 ] && [ "$N" -gt 0 ] && [ ! -e "$D/filesnote-$S" ]; then
+  SC=$(sed -n "s/^$S=//p" <<< $'hh=hedgehog\nmo=motion')
+  ttp note "t1427 FILES cell-rerender $SC (model-free, before the look): $N colour pairs, dense left and arm right, $R/pairs/$SC-{L,T}-s{44,42,43}.mp4, each with -diff.mp4 (frame diff x8) and -stack.mp4 (colour over diff); single clips $R/clips/; 2x crops $R/crops/; table $R/table-$S.txt (post step rc $rc). The rule's verdict and the ROWS note follow." \
+    > /dev/null 2>&1 && touch "$D/filesnote-$S" || true
+fi
 say "done rc $rc"
 exit $rc
