@@ -622,7 +622,8 @@ std::optional<tt::DataFormat> data_format_of(const m2::ProgramSpec& spec, const 
 }
 
 // After the all-gather, layer norm squares the reduced mean for the variance term. RMS norm has no
-// mean, so it has no read-back and no buffer for one. This mirrors the kernel's RMSNORM define.
+// mean, so it has no read-back and no buffer for one. The condition is the compute kernel's RMSNORM
+// define negated, Welford term included, so the buffers always match what the kernel names.
 bool post_all_gather_reads_mean_back(const SpecConfig& c) {
     return c.is_post_all_gather && !(c.rms_norm && !c.use_welford);
 }
@@ -630,7 +631,7 @@ bool post_all_gather_reads_mean_back(const SpecConfig& c) {
 // After the all-gather, x only holds the normalised block on its way to gamma or beta. With neither,
 // the compute kernel packs straight to the output and never touches x.
 bool compute_uses_x(const SpecConfig& c) {
-    return !c.is_post_all_gather || c.has_gamma || c.has_beta || c.welford_fp32_alias;
+    return !c.is_post_all_gather || c.has_gamma || c.has_beta;
 }
 
 }  // namespace

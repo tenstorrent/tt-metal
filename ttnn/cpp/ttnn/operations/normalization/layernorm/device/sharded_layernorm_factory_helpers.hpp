@@ -212,7 +212,6 @@ struct DFBSizeParams {
     bool use_two_stage_reduce = false;
     bool use_welford = false;
     bool skip_write_back = false;
-    bool rms_norm = false;
 
     // Computes all buffer sizes and returns them in a struct
     struct Sizes {
