@@ -1,10 +1,12 @@
 {
   "supported": {
     "dtype": [
-      "FLOAT32"
+      "FLOAT32",
+      "UINT32"
     ],
     "layout": [
-      "TILE"
+      "TILE",
+      "ROW_MAJOR"
     ]
   },
   "exclusions": [],

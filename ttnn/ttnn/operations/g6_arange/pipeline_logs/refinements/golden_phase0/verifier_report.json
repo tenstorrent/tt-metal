@@ -1,12 +1,12 @@
 {
   "summary": {
     "total": 22,
-    "supported_pass": 5,
+    "supported_pass": 12,
     "supported_fail": 0,
     "supported_marked_xfail": 0,
     "supported_skipped": 0,
     "supported_other": 0,
-    "xfail_expected": 7,
+    "xfail_expected": 0,
     "xpass_drift": 0,
     "xfail_wrong_mode": 0,
     "xfail_other": 0,
@@ -26,6 +26,30 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_0_64_1-dtype=FLOAT32-layout=TILE0]",
         "axes": {
           "dtype": "FLOAT32",
@@ -34,10 +58,42 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR0]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_0_64_1-dtype=FLOAT32-layout=TILE1]",
         "axes": {
           "dtype": "FLOAT32",
           "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR1]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
         },
         "status": "passed"
       },
@@ -56,64 +112,6 @@
           "layout": "TILE"
         },
         "status": "passed"
-      }
-    ],
-    "xfail_expected": [
-      {
-        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR0]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_24_32_32-dtype=UINT32-layout=ROW_MAJOR]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_14_32_32-dtype=UINT32-layout=ROW_MAJOR]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_arange/test_golden.py::test_op_loose[arange_3_32_32-dtype=UINT32-layout=ROW_MAJOR1]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
       }
     ],
     "no_axes_found": [
@@ -140,32 +138,32 @@
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_cache_order_uint32",
         "test_name": "test_cache_order_uint32",
-        "status": "xfail"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_trace_capture_replay",
         "test_name": "test_trace_capture_replay",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[empty_result]",
         "test_name": "test_refused_calls[empty_result]",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[step_zero]",
         "test_name": "test_refused_calls[step_zero]",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[bool_start]",
         "test_name": "test_refused_calls[bool_start]",
-        "status": "failed"
+        "status": "passed"
       },
       {
         "nodeid": "eval/golden_tests/g6_arange/test_regression.py::test_refused_calls[uint32_negative]",
         "test_name": "test_refused_calls[uint32_negative]",
-        "status": "failed"
+        "status": "passed"
       }
     ]
   }
