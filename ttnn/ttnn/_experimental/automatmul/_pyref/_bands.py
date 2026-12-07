@@ -827,17 +827,23 @@ class AutoMatmulWeight:
             p = self._plans[key]
             return p if (p is None or bound is None or p.t_us < bound) else None
         Mt = math.ceil(M / 32)
-        # ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
-        from ._cost_bands import geometry
-        from ._hw import dst_fp32
-        okw = dict(out_px=tuple(geometry(self).phys_x[:self.g.x]), out_perm=int(getattr(self, "out_perm", 0) or 0),
-                   dst16=not dst_fp32(self, self.odt))
         r = plan_2d(Mt, self.Kt, self.Nt, self.fidelity, self.tb, grid=(self.g.x, self.g.y),
-                    budget=self.cb_budget2d(), io=io, bound=bound, act_cyc=act_cycles(self.act), **self.epi_kw(), **okw)
+                    budget=self.cb_budget2d(), io=io, bound=bound, act_cyc=act_cycles(self.act), **self.epi_kw(),
+                    **self.out_kw())
         if r is None and bound is not None:
             return None
         self._plans[key] = None if r is None else Plan("2D", r[0], dict(cfg=r[1][0], chunks=r[1]), 32, Mt, len(r[1]), 0)
         return self._plans[key]
+
+    def out_kw(self):
+        """ISR-7: the 2D output keys of every 2D plan (_cost2d.OUT_KW): the DRAM output's write routes need the die's
+        columns and the output column permutation, and a caller's bf16 Dst its own contour and reload (dst16). INT: the
+        native 2D route on sharded tensors (plan2d_sharded, NAT) takes them too, as C++ Planner::plan2d_kw does for
+        every 2D plan."""
+        from ._cost_bands import geometry
+        from ._hw import dst_fp32
+        return dict(out_px=tuple(geometry(self).phys_x[:self.g.x]), out_perm=int(getattr(self, "out_perm", 0) or 0),
+                    dst16=not dst_fp32(self, self.odt))
 
     def plan2d_sharded(self, M, out_l1, in_mh, in_kw):
         """NAT: the 2D plan reading an L1-sharded input in place (shard [in_mh, in_kw] tiles; the tt in0 sender, its
@@ -850,7 +856,7 @@ class AutoMatmulWeight:
             Mt = math.ceil(M / 32)
             r = plan_2d(Mt, self.Kt, self.Nt, self.fidelity, self.tb, grid=(self.g.x, self.g.y),
                         budget=self.cb_budget2d(), io=io, bound=None, act_cyc=act_cycles(self.act), in0s=("tt",),
-                        **self.epi_kw())
+                        **self.epi_kw(), **self.out_kw())
             self._plans[key] = None if r is None else Plan("2D", r[0], dict(cfg=r[1][0], chunks=r[1]), 32, Mt,
                                                            len(r[1]), 0)
         return self._plans[key]

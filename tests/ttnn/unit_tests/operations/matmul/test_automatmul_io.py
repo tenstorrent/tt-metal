@@ -459,7 +459,8 @@ def ckc(device, fid, fp32=True, l1acc=True, approx=False):
                                                  (True, False, True)])
 def test_io_compute_kernel_config(device, fp32, l1acc, approx):
     """compute_kernel_config: math_fidelity sets a plain weight's fidelity (and must match a prepared weight's);
-    fp32_dest_acc_en / packer_l1_acc / math_approx_mode are accepted (fp32 accumulation always)."""
+    fp32_dest_acc_en is honoured (ISR-7: False runs a bf16 Dst and bf16 partials); packer_l1_acc / math_approx_mode
+    are accepted."""
     K, N = K0, 2048  # N tiles % 8 == 0: the plain DRAM-interleaved weight is read in place
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)

@@ -4527,7 +4527,7 @@ call caches key on every property their programs depend on. Handover with the ex
     width-sharded input) and `_refused` (N = 3400 as 8 x 480: widths 4 / 3 / 2).
   - **ttnn.linear's arguments are accepted.** `compute_kernel_config.math_fidelity` is a plain weight's fidelity (a
     prepared weight's must match); fp32 accumulation always (an `fp32_dest_acc_en=False` request gets more accuracy
-    than asked, never less); `packer_l1_acc` / `math_approx_mode` are the planner's. `program_config` and `core_grid`
+    than asked, never less; superseded by ISR-7, §2.25: `fp32_dest_acc_en=False` now runs a bf16 Dst); `packer_l1_acc` / `math_approx_mode` are the planner's. `program_config` and `core_grid`
     are ignored except `fused_activation` (taken when `activation` is None; a conflicting pair is refused) and
     `untilize_out` (row-major output). `global_cb` and `sub_device_id` are refused: the programs use the whole worker
     grid, and the prefetcher's ring is a different program shape.
