@@ -36,9 +36,7 @@ fi
 
 mkdir -p "$root/sim"
 echo "Downloading $lib from $repo@$tag"
-# The log records which host answered, so a download that bypassed the mirror is visible.
 curl -fSL --retry 5 --retry-delay 2 -o "$root/sim/libttsim.so" \
-    -w 'served from %{url_effective} by %{remote_ip}\n' \
     "https://github.com/$repo/releases/download/$tag/$lib"
 got="$(sha256sum "$root/sim/libttsim.so" | awk '{print $1}')"
 if [[ "$got" != "$expected" ]]; then

@@ -18,12 +18,7 @@ deselect="$(
     ARCH="$arch" python3 -c '
 import os, yaml
 skips = yaml.safe_load(open("tests/pipeline_reorg/ttsim-skip-list.yaml")) or {}
-arch = os.environ["ARCH"]
-ids = skips.get(arch) or []
-bad = [p for p in ids if not isinstance(p, str)]
-if bad:
-    raise SystemExit(f"{arch} skip-list entries are not strings (quote ids that end in \x27:\x27): {bad}")
-print(" ".join("--deselect=" + p for p in ids))
+print(" ".join("--deselect " + p for p in skips.get(os.environ["ARCH"]) or []))
 '
 )" || exit 1
 
