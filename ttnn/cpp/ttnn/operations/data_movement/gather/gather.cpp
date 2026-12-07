@@ -359,7 +359,11 @@ Tensor gather_dispatch(
         // uses, since to_memory_config does not derive a spec for the actual allocation call.
         if (requested_mc.is_sharded() && !requested_mc.shard_spec().has_value()) {
             const auto derived = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                rm_out, rm_out.padded_shape(), requested_mc.memory_layout(), orientation_hint);
+                rm_out,
+                rm_out.padded_shape(),
+                requested_mc.memory_layout(),
+                requested_mc.buffer_type(),
+                orientation_hint);
             requested_mc =
                 tt::tt_metal::MemoryConfig(requested_mc.memory_layout(), requested_mc.buffer_type(), derived);
         }

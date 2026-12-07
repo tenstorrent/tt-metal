@@ -331,7 +331,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
     ttnn::Shape output_tensor_shape(std::move(out_shape));
 
     // Synthesize shard spec for sharded-no-spec output: scale from input spec when layouts match,
-    // else fall back to generate_transpose_shard_spec for a fresh full-grid spec.
+    // else fall back to generate_transpose_shard_spec for a freshly synthesized spec.
     auto output_mem_config = args.output_mem_config;
     // Only an output config that was defaulted from the input may be rescaled; an explicitly supplied
     // config is honored verbatim even if it happens to equal the input's.
@@ -364,6 +364,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         std::optional<tt::tt_metal::ShardSpec> derived;
         if (input_tensor.is_sharded() && input_tensor.memory_config().shard_spec().has_value() &&
             input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type() &&
             input_tensor.logical_shape().rank() == output_tensor_shape.rank()) {
             auto adjusted = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
                 *input_tensor.memory_config().shard_spec(), input_tensor.logical_shape(), output_tensor_shape);
@@ -380,7 +381,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         }
         if (!derived.has_value()) {
             derived = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                input_tensor, output_tensor_shape, output_mem_config.memory_layout());
+                input_tensor, output_tensor_shape, output_mem_config.memory_layout(), output_mem_config.buffer_type());
         }
         output_mem_config =
             tt::tt_metal::MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived);

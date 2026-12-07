@@ -170,7 +170,7 @@ NdShardSpec nd_shard_spec_from_legacy(
 
 // Synthesize a shard_spec when the user asks for sharded output without one, so downstream
 // (select_program_factory, compute_output_specs) sees a fully-specified config. Falls back to a
-// fresh full-grid spec when input shard can't be scaled exactly.
+// freshly synthesized spec when input shard can't be scaled exactly.
 MemoryConfig derive_effective_output_memory_config(
     const TransposeDeviceOperation::operation_attributes_t& operation_attributes,
     const TransposeDeviceOperation::tensor_args_t& tensor_args) {
@@ -246,12 +246,11 @@ MemoryConfig derive_effective_output_memory_config(
     const TensorMemoryLayout synthesis_memory_layout =
         preserve_nd_provenance ? input_tensor.memory_config().memory_layout() : output_mem_config.memory_layout();
 
-    // adjust_shard_spec_to_shape preserves the sharding style — only reuse input geometry when
-    // requested output layout matches input's; otherwise generate_transpose_shard_spec builds
-    // fresh. Skipped when preserving ND provenance: this branch requires a legacy shard_spec on
-    // the (ND-only) output_mem_config, which it doesn't have.
+    // Reuse input geometry only when layout and buffer type both match; a buffer-type change (e.g.
+    // L1 input → DRAM output) must synthesize fresh so shards land on the output's grid.
     if (!preserve_nd_provenance && input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-        input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout()) {
+        input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+        input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type()) {
         auto adjusted = adjust_shard_spec_to_shape(
             input_tensor.shard_spec().value(), input_tensor.padded_shape(), output_padded_shape);
         if (adjusted.has_value()) {
@@ -281,7 +280,11 @@ MemoryConfig derive_effective_output_memory_config(
     // Device-op fallback: use tile-inflated synth so the downstream interleaved factory sees a
     // tensor-width-divisor shard (RM synth can produce a shard_w that doesn't divide tensor_w).
     auto shard_spec = generate_transpose_shard_spec(
-        input_tensor, output_padded_shape, synthesis_memory_layout, synthesis_orientation_hint, OutputTiling::Default);
+        input_tensor,
+        output_padded_shape,
+        synthesis_memory_layout,
+        output_mem_config.buffer_type(),
+        synthesis_orientation_hint);
     if (preserve_nd_provenance) {
         const auto original_strategy = output_mem_config.nd_shard_spec()->shard_distribution_strategy;
         auto rewrapped_config = MemoryConfig(
