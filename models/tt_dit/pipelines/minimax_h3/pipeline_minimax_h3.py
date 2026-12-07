@@ -2039,6 +2039,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return "resident_adaln_fsdp" if self.dit_fsdp else "resident_adaln"
 
     def _build_transformer(self) -> MiniMaxH3Transformer3DModel:
+        # Read again: a live pipeline whose class was swapped (HyperFlow Flash prunes the layout) builds its own.
+        self.transformer_config = self._read_config(self.transformer_subfolder)
         config = {k: v for k, v in self.transformer_config.items() if k not in ("rope_freq_dim", "rope_theta")}
         config["patch_size"] = tuple(config["patch_size"])
         if self._adaln_t_table is not None:

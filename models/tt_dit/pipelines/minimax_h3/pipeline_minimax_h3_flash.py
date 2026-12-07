@@ -193,7 +193,31 @@ def resolve_flash_dir(
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
-        task = kwargs.get("task", "t2va")
+        self._load_flash(kwargs.get("task", "t2va"), flash_path)
+        for name, value, expected in (
+            ("video_shift", kwargs.get("video_shift"), VIDEO_SHIFT),
+            ("audio_shift", kwargs.get("audio_shift"), AUDIO_SHIFT),
+        ):
+            if value is not None and float(value) != expected:
+                raise ValueError(f"Flash grids were distilled at {name} {expected:g}, got {value}")
+        super().__init__(**kwargs)
+
+    @classmethod
+    def adopt(cls, pipeline: MiniMaxH3Pipeline, *, flash_path: str | os.PathLike | None = None) -> None:
+        """Make a built H3 pipeline a Flash one in place, for a server that swaps models on a live pipeline. The
+        caller then swaps the transformer as for any other weights switch: `_build_transformer`, `release_traces`,
+        the load. A folder that cannot be read raises and leaves the pipeline's class as it was."""
+        previous = pipeline.__class__
+        pipeline.__class__ = cls
+        try:
+            pipeline._load_flash(pipeline.task, flash_path)
+        except Exception:
+            pipeline.__class__ = previous
+            raise
+        pipeline.video_shift, pipeline.audio_shift = VIDEO_SHIFT, AUDIO_SHIFT
+
+    def _load_flash(self, task: str, flash_path: str | os.PathLike | None) -> None:
+        """What a Flash pipeline holds beside the base's state: its folder, layout and host time embedding."""
         if task not in FLASH_SUBFOLDERS:
             raise ValueError(f"task must be one of {sorted(FLASH_SUBFOLDERS)}, got {task!r}")
         self.flash_subfolder = FLASH_SUBFOLDERS[task]
@@ -219,13 +243,6 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             width=self.flash_layout.padded_time_embed_dim,
             freq_dim=int(self._flash_config["freq_dim"]),
         )
-        for name, value, expected in (
-            ("video_shift", kwargs.get("video_shift"), VIDEO_SHIFT),
-            ("audio_shift", kwargs.get("audio_shift"), AUDIO_SHIFT),
-        ):
-            if value is not None and float(value) != expected:
-                raise ValueError(f"Flash grids were distilled at {name} {expected:g}, got {value}")
-        super().__init__(**kwargs)
 
     @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
@@ -288,6 +305,10 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def _dit_weight_mode(self) -> str:
         return f"{super()._dit_weight_mode()}_flash_{self.flash_subfolder}_{self._flash_digest[:12]}"
+
+    def _lowres_weights(self) -> str:
+        """Flash's own name in the tables of per-weights defaults: the plain model's rows are not Flash's."""
+        return self._flash_digest
 
     def read_flash_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
         directory = self.flash_dir / self.flash_subfolder

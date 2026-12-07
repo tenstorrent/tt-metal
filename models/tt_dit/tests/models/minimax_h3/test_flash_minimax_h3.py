@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
-from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT
+from ....pipelines.minimax_h3 import pipeline_minimax_h3 as base_pipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_SIGMA_GRIDS,
     MiniMaxH3FlashLayout,
@@ -246,3 +249,83 @@ def test_timestep_rows_hand_over_temb(expect_error):
     torch.testing.assert_close(rows, ns.time_embedding(levels, levels + 0.05))
     with expect_error(ValueError, "single-time"):
         MiniMaxH3FlashPipeline._timestep_rows(ns, levels, None)
+
+
+def _toy_flash_folder(root):
+    """What a Flash pipeline reads before its transformer: the config, the index and the two time embedders."""
+    directory = root / "fl2va_bf16"
+    directory.mkdir(parents=True)
+    (directory / "config.json").write_text(json.dumps(FL2VA_CONFIG))
+    state = {k: v for k, v in _toy_flash_state(freq=FL2VA_CONFIG["freq_dim"]).items() if "time_embedder." in k}
+    save_file(state, str(directory / "shard.safetensors"))
+    index = {"weight_map": {key: "shard.safetensors" for key in state}}
+    (directory / "diffusion_pytorch_model.safetensors.index.json").write_text(json.dumps(index))
+    return root
+
+
+def _built_base_pipeline():
+    """A built pipeline as a server's hot swap sees it: no mesh-bound constructor, another model's shifts."""
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    pipeline.task = "t2va"
+    pipeline.transformer_file = None
+    pipeline.video_shift, pipeline.audio_shift = 5.0, 5.0
+    pipeline._warming = False
+    return pipeline
+
+
+def test_a_built_pipeline_adopts_flash_and_goes_back(tmp_path):
+    pipeline = _built_base_pipeline()
+    assert pipeline._lowres_weights() is None
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+
+    assert type(pipeline) is MiniMaxH3FlashPipeline
+    assert (pipeline.video_shift, pipeline.audio_shift) == (VIDEO_SHIFT, AUDIO_SHIFT)
+    video, _ = pipeline._build_schedulers(7)
+    assert video.num_inference_steps == 6
+    width = pipeline.flash_layout.padded_time_embed_dim
+    rows, endpoint_rows = pipeline._timestep_rows(torch.tensor([500.0]), torch.tensor([250.0]))
+    assert rows.shape == (1, width) and endpoint_rows is None  # both times go into the one host row
+    # Its own name in the per-weights default tables: none of the plain model's rows apply to Flash.
+    assert pipeline._lowres_weights() == pipeline._flash_digest != None  # noqa: E711
+
+    pipeline.__class__ = MiniMaxH3Pipeline
+    rows, endpoint_rows = pipeline._timestep_rows(torch.tensor([500.0]), None)
+    assert rows.shape == (1, 1) and endpoint_rows is None
+    assert pipeline._lowres_weights() is None
+
+
+def test_adopt_leaves_the_pipeline_as_it_was_when_the_folder_is_not_flash(tmp_path, expect_error):
+    pipeline = _built_base_pipeline()
+    with expect_error(FileNotFoundError, "holds no Flash partition"):
+        MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=tmp_path)
+    assert type(pipeline) is MiniMaxH3Pipeline
+
+
+class _BuildProbe(MiniMaxH3Pipeline):
+    kv_gather_capacity = None
+
+    def _dit_weight_mode(self) -> str:
+        return "probe"
+
+    def _host_log(self, message: str) -> None:
+        pass
+
+
+def test_the_transformer_is_built_from_the_config_of_the_class_the_pipeline_has_now(tmp_path, monkeypatch):
+    """A class swap on a built pipeline (to or from Flash's pruned layout) must not build from the old config."""
+    (tmp_path / "transformer").mkdir()
+    (tmp_path / "transformer" / "config.json").write_text(json.dumps({"num_layers": 50, "patch_size": [1, 2, 2]}))
+    pipeline = object.__new__(_BuildProbe)
+    pipeline.weights_dir, pipeline.transformer_subfolder = tmp_path, "transformer"
+    pipeline.transformer_config = {"num_layers": 47, "patch_size": [1, 2, 2], "temb_from_host": True}
+    pipeline._adaln_t_table = pipeline.transformer_file = None
+    for name in ("tp_factor", "sp_factor", "mesh_device", "ccl_manager", "dit_parallel_config", "dit_fsdp"):
+        setattr(pipeline, name, None)
+    for name in ("dynamic_length", "agmm_mode", "ff1_output_dtype", "vsa_config"):
+        setattr(pipeline, name, None)
+    monkeypatch.setattr(base_pipeline, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
+
+    built = pipeline._build_transformer()
+
+    assert built["num_layers"] == 50 and "temb_from_host" not in built
+    assert pipeline.transformer_config == {"num_layers": 50, "patch_size": [1, 2, 2]}
