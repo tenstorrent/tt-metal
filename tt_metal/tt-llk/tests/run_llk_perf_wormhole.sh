@@ -67,12 +67,12 @@ PYTEST_RUN_EXTRA="-q --override-ini=log_cli=false"
 NODES="$PWD/sweep_trial_nodes.txt"
 col() { pytest --collect-only -q -m "perf and not accuracy" -p no:cacheprovider "$1" 2>/dev/null | grep "::" || true; }
 {
-  col perf_math_matmul.py | awk 'NR%40==1' | head -40
-  col perf_matmul.py | awk 'NR%25==1' | head -30
-  col perf_reduce.py | awk 'NR%8==1' | head -27
-  col perf_eltwise_unary_datacopy.py | awk 'NR%50==1' | head -8
-  col perf_pack.py | awk 'NR%40==1' | head -8
-  col perf_eltwise_binary_sfpu.py | awk 'NR%50==1' | head -8
+  col perf_math_matmul.py | awk 'NR%40==1 && c<40 {print; c++}'
+  col perf_matmul.py | awk 'NR%25==1 && c<30 {print; c++}'
+  col perf_reduce.py | awk 'NR%8==1 && c<27 {print; c++}'
+  col perf_eltwise_unary_datacopy.py | awk 'NR%50==1 && c<8 {print; c++}'
+  col perf_pack.py | awk 'NR%40==1 && c<8 {print; c++}'
+  col perf_eltwise_binary_sfpu.py | awk 'NR%50==1 && c<8 {print; c++}'
 } > "$NODES"
 echo "Sweep trial nodes: $(wc -l < "$NODES")"; cut -d: -f1 "$NODES" | sort | uniq -c
 mapfile -t TRIAL_FILES < <(cut -d: -f1 "$NODES" | sort -u)
