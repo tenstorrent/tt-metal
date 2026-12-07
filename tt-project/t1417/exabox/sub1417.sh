@@ -2,7 +2,9 @@
 # task 1417: submits one exabox cpu job through the project's toolkit (fh-submit.sh) over the shared connection, under the
 # exabox lock; prints the toolkit's job=<id> line. Called by chain_job in exa1417.sh.
 #   sub1417.sh precheck | stage | render KEY SEED RECIPE UNET
-# Plain sbatch behind whatever runs on the node (never a preempt); refused while another user's job waits for the node.
+# Plain sbatch into Slurm's queue behind whatever runs on or waits for the node (never a preempt; user msg #1027: no
+# idle-time condition). After a render piece stepped aside (exabox/yielded, set by the chain on a piece's exit 9), the next
+# piece is refused while another user's job still waits for the node.
 set -uo pipefail
 R=/home/smarton/fasth3/tt-metal; E=$R/tt-project/t1417/exabox; X=$R/tt-project/harness/bin/fasth3-exabox-conn; T=/data/smarton/fasth3/t1417
 NODE=$(cat "$E/node" 2> /dev/null)
@@ -10,7 +12,7 @@ NODE=$(cat "$E/node" 2> /dev/null)
 row=$(grep -v '^#' "$E/nodes-allowed" | awk -v n="$NODE" '$1 == n' | head -1)
 [ -n "$NODE" ] && [ -n "$row" ] || { echo "refused: exabox/node must name a node of exabox/nodes-allowed" >&2; exit 5; }
 PART=$(echo "$row" | awk '{print $2}'); RMIN=$(cat "$E/minutes" 2> /dev/null || echo "$row" | awk '{print $3}')
-kind=$1; shift; ref=
+kind=$1; shift; ref=; polite=0; [ "$kind" = render ] && [ -e "$E/yielded" ] && polite=1
 case $kind in
   precheck)
     dir=$T/jobs/precheck-$NODE; name=t1417-precheck; MIN=3
@@ -41,7 +43,8 @@ set -e
 st=\$(sinfo -h -N -n $NODE -o %T | head -1)
 case "\$st" in idle | mixed | allocated) ;; *) echo "refused: node $NODE is \$st"; exit 4 ;; esac
 other=\$(bash $T/bin/others1417.sh $NODE pending | head -1)
-[ -z "\$other" ] || { echo "refused: another user's job waits for $NODE and goes first: \$other"; exit 4; }
+[ -z "\$other" ] || echo "waiting for $NODE besides us: \$other" >&2
+[ $polite = 0 ] || [ -z "\$other" ] || { echo "refused: the last piece stepped aside and another user's job still waits for $NODE: \$other"; exit 4; }
 $pre
 bash /data/smarton/fasth3/bin/fh-submit.sh --mode cpu --dir $dir --node $NODE --part $PART --time $MIN --name $name $ref --purpose "$purpose"
 S

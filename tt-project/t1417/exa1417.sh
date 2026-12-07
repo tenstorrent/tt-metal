@@ -66,6 +66,7 @@ arm() {  # KEY SEED RECIPE UNET
     [ $cj -ge 11 ] && die "$key piece $n could not be submitted or its job was lost (chain_job $cj)"
     st=$(rsh "bash $T/bin/status1417.sh $key $CHAIN_JOB_ID") || { sleep 90; st=$(rsh "bash $T/bin/status1417.sh $key $CHAIN_JOB_ID"); }
     echo $n > $E/piece.$key
+    case "$st" in "rc: JOB_RC=9 "*) touch $E/yielded ;; *) rm -f $E/yielded ;; esac  # a piece that stepped aside: sub1417.sh then waits for the others
     say "$key piece $n (job $CHAIN_JOB_ID, chain_job $cj): $(echo "$st" | tr '\n' '|' | cut -c1-1200)"
     echo "exabox $CHAIN_JOB_ID $(node) '$key piece $n' read $(date -u +%FT%TZ) $(echo "$st" | head -1)" >> $E/JOBS.txt
     sig=$(echo "$st" | grep '^sig:')
