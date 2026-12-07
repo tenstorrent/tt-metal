@@ -25,6 +25,13 @@ pytestmark = pytest.mark.use_module_device
 POSITIVE = (0.01, 10.0)
 SIGNED = (-4.0, 4.0)
 
+Op = ttnn.UnaryOpType
+
+
+def chain(*ops):
+    return lambda t: ttnn.unary_chain(t, [ttnn.UnaryWithParam(op, *map(float, params)) for op, *params in ops])
+
+
 # name: (ttnn op, torch reference, input range)
 OPS = {
     "softplus": (ttnn.softplus, torch.nn.functional.softplus, SIGNED),
@@ -37,6 +44,12 @@ OPS = {
     "log": (ttnn.log, torch.log, POSITIVE),
     "log2": (ttnn.log2, torch.log2, POSITIVE),
     "log10": (ttnn.log10, torch.log10, POSITIVE),
+    # Two ops in one SFPU_OP_CHAIN_0.
+    "add_mul_chain": (
+        chain((Op.ADD_UNARY_SFPU, 1.0), (Op.MUL_UNARY_SFPU, 2.0)),
+        lambda x: (x + 1.0) * 2.0,
+        SIGNED,
+    ),
 }
 
 DTYPES = {
@@ -70,6 +83,34 @@ def run(op_name, x, dtype, tensor):
         assert torch.allclose(got, want, rtol=tol, atol=tol), f"max abs err {(got - want).abs().max().item()}"
 
 
+def int_words(shape):
+    torch.manual_seed(0)
+    return torch.randint(-1000, 1000, shape, dtype=torch.int32)
+
+
+def float_words(shape):
+    torch.manual_seed(0)
+    return (torch.rand(shape) * 8.0 - 4.0).view(torch.int32)
+
+
+# Programs that must match bit for bit: name: (input dtype, int32 input words, ttnn op, torch reference on those words).
+# add_int32 takes the INP_INT32 SFPU variant; bitcast's input ring holds the output format (Float32).
+EXACT = {
+    "add_int32": (
+        ttnn.int32,
+        int_words,
+        chain((Op.ADD_UNARY_SFPU, 77)),
+        lambda x: x + 77,
+    ),
+    "bitcast_int32_fp32": (
+        ttnn.int32,
+        float_words,
+        lambda t: ttnn.bitcast(t, ttnn.float32),
+        lambda x: x,
+    ),
+}
+
+
 def random_input(op_name, shape, torch_dtype):
     lo, hi = OPS[op_name][2]
     torch.manual_seed(0)
@@ -90,6 +131,20 @@ def test_unary_interleaved_threads(device, op_name, dtype, case):
         x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
     run(op_name, x, dtype, tensor)
+
+
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("name", EXACT)
+def test_unary_interleaved_threads_exact(device, name, case):
+    dtype, make_input, op, reference = EXACT[name]
+    x = make_input(shape_for(device, case))
+    tensor = ttnn.from_torch(
+        x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    want = reference(x)
+    for _ in range(2):  # the second call reuses the cached program
+        got = ttnn.to_torch(op(tensor)).view(torch.int32)
+        assert torch.equal(got, want), f"{int((got != want).sum())} of {want.numel()} words differ"
 
 
 # Sharded and ROW_MAJOR programs keep one thread: their kernel branches walk every page on each thread.
