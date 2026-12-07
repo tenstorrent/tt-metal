@@ -2504,7 +2504,7 @@ tasks:
       then a perf probe (the IV.1 interleaved probe tests/perf/test_iv1_interleave.py: >= 21 rounds, on vs off in ONE load, paired CIs and the stall rate),
       record it (core.probe write); only if it pays: the gate. NO separate off-side ladder: today''s committed code is measured (results/IL.0.json; IV.1''s
       interleaved runs). Measure on the resident runner. Run only the tests you add and the model-level checks.'
-- id: LC.1
+- id: SB.1
   role: fix
   step: perf
   device: true
@@ -2512,6 +2512,36 @@ tasks:
   ab_mode: none
   deps:
   - WR.1
+  title: 'OWNER 2026-12-07: why the host stalls started (smooth ladders until 12-04): interleaved on / off of every host-threading change since then, stall
+    rate each; else the box'
+  brief:
+    prior_work: 'results/IV.1_report.md, HW.2_report.md, HW.3_report.md, MS.1_report.md (stall rate metric), tests/perf/test_iv1_interleave.py / test_hw3_stall.py;
+      PL.5 (12-04, e0cfb7a6127) = the last smooth ladder; commits since: HS.2 d758fb7c03d, HS.3 b28dae1246c, HS.4 e2acc927688, MP.2, IQ.1, IL.0 / IL.1,
+      UC.1'
+    details: 'The owner never saw these stalls before 12-05. In ONE load on the resident runner, interleaved round by round (>= 21 rounds a variant, seeded
+      order), measure the stall rate (runs > cell q25 + 5 ms) and walls of 4x2k and single at 131072 and 1024000, synced AND back to back, for: (a) today''s
+      defaults; (b) IDS_READ_ASYNC off (HS.2 / HS.3''s async ids read + engram chain start); (c) the engram chain / deferred engram jobs (HOST_HIDE and
+      the chain thread) as before HS.3, using whatever call-time switches exist (list them from tt/settings.py and the HS.2 / HS.3 / HS.4 diffs); (d) HS.4''s
+      C++ setup off if a switch exists; (e) HOST_UCLAMP off. If a code change has no switch, say so and say what a rebuild-free test would be. Record the
+      box state per run (MemAvailable, swap used, the driver''s unaccounted memory, PSI). Conclusion: which change (or combination) brings the stall rate
+      back down, with the paired evidence; or that none does (then the box: say what a reset should change and how to verify). Measurement and report only
+      (tests/perf may gain a probe test). Write results/SB.1_report.md, short.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SB.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/tests/perf
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/selftest/test_fork_scope.py
+    metrics: {}
+- id: LC.1
+  role: fix
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - SB.1
   title: 'OWNER 2026-12-07: remove IL.1''s unused qk_bf16 option (INDEXER_QK_LOFI=bf16) and the superseded plain-LoFi path (INDEXER_QK_FIDELITY=lofi); bytes
     identical'
   brief:
