@@ -31,6 +31,7 @@
 #include "metal/operations.hpp"
 #include "metal/ops/minimal_matmul_row_reduce_scatter_async/device/stripe_layout.hpp"
 #include "test_utils/mesh_utils.hpp"
+#include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 #include "test_utils/relative_l2.hpp"
 #include "ttnn/distributed/api.hpp"
@@ -803,6 +804,22 @@ TEST_F(MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
     c = good;
     c.buffer = zeros(ttnn::Shape({s.M / 2, s.N}));
     expect_rejected(c, "persistent_buffer must hold the full [M, N]");
+
+    c = good;
+    c.x = zeros(ttnn::Shape({s.M, s.N}));
+    c.w = zeros(ttnn::Shape({s.N, s.N}));
+    c.buffer = c.x;
+    expect_rejected(c, "must not share a buffer with input or weight");
+
+    c = good;
+    c.x = zeros(ttnn::Shape({s.M, s.M}));
+    c.w = zeros(ttnn::Shape({s.M, s.N}));
+    c.buffer = c.w;
+    expect_rejected(c, "must not share a buffer with input or weight");
+
+    c = good;
+    c.x = ttml::test_utils::filled_on_device_in_tiles({s.M, s.K}, 0.0F, {16, 32});
+    expect_rejected(c, "input must use the default 32x32 tile");
 
     c = good;
     c.x = zeros(ttnn::Shape({2, 1, s.M / 2, s.K}));

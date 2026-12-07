@@ -40,6 +40,20 @@ void check_leading_dims_are_one(const ttnn::Shape& shape, std::string_view name)
     }
 }
 
+// The factory and the kernels count in 32x32 tiles of 2048 bytes.
+void check_default_tile(const ttnn::Tensor& tensor, std::string_view name) {
+    const auto& tile = tensor.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == TILE_HEIGHT && tile.get_width() == TILE_WIDTH,
+        "{}: {} must use the default {}x{} tile, got {}x{}",
+        kOp,
+        name,
+        TILE_HEIGHT,
+        TILE_WIDTH,
+        tile.get_height(),
+        tile.get_width());
+}
+
 // A program runs on the devices the tensors are stored on, and a ring works only if each of its devices runs one: a
 // device left out would keep its neighbours waiting. Devices of another host are that host's to check.
 void check_programs_cover_their_rings(
@@ -146,6 +160,14 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
          .buffer_type = BufferType::DRAM});
     check_same_device(w, x, kOp, "weight", "input");
     check_same_device(buffer, x, kOp, "persistent_buffer", "input");
+    TT_FATAL(
+        buffer.mesh_buffer().address() != x.mesh_buffer().address() &&
+            buffer.mesh_buffer().address() != w.mesh_buffer().address(),
+        "{}: persistent_buffer must not share a buffer with input or weight",
+        kOp);
+    check_default_tile(x, "input");
+    check_default_tile(w, "weight");
+    check_default_tile(buffer, "persistent_buffer");
 
     const auto& x_shape = x.logical_shape();
     const auto& w_shape = w.logical_shape();
