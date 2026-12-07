@@ -46,7 +46,7 @@ Every CI perf run sets `TT_LLK_DISABLE_ASSERTS=1`. Do the same when you compare 
 | `llk_perf_merge_gate_tests.yaml` | merge gate | 3 WH, 4 BH | 15 min |
 | `llk_perf_placement_tests.yaml` | PR gate stage 2 | 1 per arch | 60 min |
 
-Each leg runs `tests/run_llk_perf_wormhole.sh` or `tests/run_llk_perf_blackhole.sh` with its group number. The script runs pytest twice: a compile pass (`--compile-producer`) and a run pass (`--compile-consumer`). The run pass uses `-x`, so the first failing perf test stops the leg.
+Each leg runs `tests/run_llk_perf_wormhole.sh` or `tests/run_llk_perf_blackhole.sh` with its group number. The script runs pytest twice: a compile pass (`--compile-producer`) and a run pass (`--compile-consumer`). The run pass uses `-x`, so the first failing perf test stops the leg. Outside the merge gate, group 1 then runs one short test of the harness counters.
 
 ## Splitting the suite into legs
 `--perf-splits N --perf-group G` cuts the collected tests, in collection order, into N contiguous chunks of equal estimated time. The estimate for a test is its measured duration from the last run of the same kind, or, when there is none, its module's cost from `tests/perf_split_costs.json` (`perf_split_costs_sol.json` for SoL).
@@ -74,7 +74,7 @@ Every run carries a pipeline label, from the `PIPELINE` environment variable (`h
 The gates read the warehouse through the Snowflake view `TTDATASF.LLK_PERF.LLK_PERF_V` with `perf/baseline_from_warehouse.py`. It picks one run for the architecture, pipeline and SoL mode, and writes it out as a perf CSV, so the comparison reads both sides the same way.
 
 ## The pinned baseline
-The nightly gates compare against the newest `baseline` run. To move it, run the **LLK perf** workflow by hand on the commit you want, with `pipeline` = `baseline` and `upload-to-warehouse` on: once with `speed-of-light` on for the SoL nightly, and once with it off for the non-SoL nightly. Check that the upload job published both architectures; an architecture with a failed leg is not published, and the gate keeps using the previous baseline for it.
+The nightly gates compare against the newest `baseline` run. When a scheduled Blackhole nightly gate passes, it uploads that night's run as the new `baseline` run for its mode. A regression, an incomplete run or a missing baseline uploads nothing, so the baseline stays. The Wormhole baseline moves only by hand. To move a baseline by hand, run the **LLK perf** workflow on the commit you want, with `pipeline` = `baseline` and `upload-to-warehouse` on: once with `speed-of-light` on for the SoL nightly, and once with it off for the non-SoL nightly. Check that the upload job published both architectures; an architecture with a failed leg is not published, and the gate keeps using the previous baseline for it.
 
 # Comparing two runs
 
@@ -147,7 +147,7 @@ The gate job (`llk-perf-gate-impl.yaml`) then collects the stage-2 results of ev
 - a leg compared against a different baseline commit than the gate.
 
 ## What blocks the merge
-For both architectures the gate job fails when a measuring leg did not complete, when there is no baseline, or when the comparison did not finish. A regression confirmed by stage 2 fails the job on Blackhole only; on Wormhole it is reported.
+For both architectures the gate job fails when a measuring leg did not complete, when there is no baseline, or when the comparison did not finish. A regression confirmed by stage 2 fails the job on Blackhole only; on Wormhole it is reported. A Blackhole regression does not fail the job when the PR has an [accepted regression](#accepting-a-regression); the gate then shows the regression under the name "LLK perf merge gate (regression accepted with the llk-perf-accept-regression label)".
 `llk-perf-merge-gate-notify` posts one Slack message for both architectures when the gate finds a regression or could not run. It does not post when the gate passes.
 
 # PR gate
@@ -156,7 +156,7 @@ Add the `llk-perf-gate` label to a PR to run it. It runs again on every push whi
 
 The PR gate measures the PR head and its branch point (`git merge-base` with the base branch) in the same workflow run, on the same runner pool, with the full `llk_perf_tests.yaml` suite in non-SoL mode and `L1_TO_L1` only. The branch point is the baseline, so the comparison shows only what the PR changed, and is not affected by what landed on main after it.
 
-Each architecture posts its report as a PR comment, and updates the same comment on later runs. The Blackhole gate job fails on a stage-1 regression; the Wormhole job only reports.
+Each architecture posts its report as a PR comment, and updates the same comment on later runs. The Blackhole gate job fails on a stage-1 regression, unless the PR has an [accepted regression](#accepting-a-regression); the Wormhole job only reports.
 
 When stage 1 finds regressions, stage 2 runs in separate jobs:
 - `placement-plan` picks up to 8,000 tests per architecture (`PLACEMENT_CAP`), shared across modules, largest slowdown first.
@@ -173,9 +173,9 @@ Two nightlies measure the full suite in all run types on main and upload with pi
 - **LLK perf** (`llk-perf.yaml`, 03:00 UTC): SoL, with compile offload.
 - **LLK perf gate** (`llk-perf-gate.yaml`, 05:00 UTC): non-SoL.
 
-Each one compares its results with the pinned `baseline` run in the same mode. These gates are report-only and do not post to Slack.
+Each one compares its results with the pinned `baseline` run in the same mode. These gates are report-only and do not post to Slack. A Blackhole pass moves the pinned baseline ([The pinned baseline](#the-pinned-baseline)).
 
-`LLK perf nightly health` (`llk-perf-nightly-health.yaml`) runs when either nightly finishes. The nightly that finishes last sends the message, so there is one message per day. `perf/nightly_health.py` checks for each nightly that the scheduled run exists and completed, how much of its timeout each leg used, that the warehouse upload succeeded, and the gate verdict for each architecture. It sends the summary to one owner by DM and to the LLK perf gate channel, and mentions the leg owners when there is a problem.
+`LLK perf nightly health` (`llk-perf-nightly-health.yaml`) runs at 08:00 UTC, after both nightlies are due. If a scheduled nightly finishes after that check, the health check runs again when it finishes and sends a new message. `perf/nightly_health.py` checks for each nightly that the scheduled run exists and completed, how much of its timeout each leg used, that the warehouse upload succeeded, and the gate verdict for each architecture. It sends the summary to one owner by DM and to the LLK perf gate channel, and mentions the leg owners when there is a problem.
 
 # Gate policy
 
@@ -203,8 +203,19 @@ Open the gate job's summary, or the PR comment. The first line says which kind o
 **No baseline.** The warehouse has no run at any of the commits in the baseline list. In the merge gate this blocks. Check the `Upload perf data to the warehouse` job of the merge gate runs that measured those commits.
 
 **Regressions.** Read the stage-2 table, not only the stage-1 list:
-- `regression` or `review`: the slowdown is at every code position. Find the cause, or explain it in the PR if it is expected.
+- `regression` or `review`: the slowdown is at every code position. Find the cause. If the regression is expected, explain it in the PR and [accept it](#accepting-a-regression).
 - `unmeasured`: stage 2 ran out of time or could not run on one side. In the PR gate, run the full stage 2 with `placement_run_id`.
 - `placement`, `partial`, `not-reproduced`: the slowdown depends on where the code is linked, or did not come back. These do not block.
 
 To measure one test between two commits on your own machine, use `tt_metal/tt-llk/.claude/scripts/perf_compare_commits.sh` ([perf-regression-check](../../.claude/skills/perf-regression-check/README.md)).
+
+## Accepting a regression
+The `llk-perf-accept-regression` label lets one PR merge with an LLK perf regression. The PR gate and the merge gate accept the label only if the person who added it last:
+- is listed in `.github/llk-perf-approvers` on main, or is a member of the GitHub team `tenstorrent/regression-approve`, and
+- is not the author of the PR.
+
+Anyone with triage access can add the label, but the gates check who added it. If the check fails, the gate treats the regression as usual, and the job log gives the reason. `.github/scripts/llk-perf-regression-accepted.sh` does the check. It reads the approvers file from main, so a PR cannot add its own approver.
+
+The label applies only to the code it was given for. When the PR gets a new push, `llk-perf-accept-regression-reset.yaml` removes the label and comments on the PR. After you add the label, re-run the PR gate workflow; do not push to get a new run.
+
+The merge gate run of the PR uploads its measurement as the merge baseline, so the PRs after it compare against the slower numbers.
