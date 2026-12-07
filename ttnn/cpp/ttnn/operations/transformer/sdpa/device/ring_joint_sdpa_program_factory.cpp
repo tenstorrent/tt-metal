@@ -548,9 +548,10 @@ struct RingJointCores {
     CoreCoord grid;
     std::optional<uint32_t> extra_row_x0;
 
-    uint32_t size() const { return grid.x * grid.y + (extra_row_x0.has_value() ? grid.x - *extra_row_x0 : 0); }
+    uint32_t rect_size() const { return grid.x * grid.y; }
+    uint32_t size() const { return rect_size() + (extra_row_x0.has_value() ? grid.x - *extra_row_x0 : 0); }
     CoreCoord operator[](uint32_t i) const {
-        const uint32_t rect = grid.x * grid.y;
+        const uint32_t rect = rect_size();
         return i < rect ? CoreCoord{i % grid.x, i / grid.x} : CoreCoord{*extra_row_x0 + (i - rect), grid.y};
     }
 };
@@ -1938,29 +1939,30 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t out_in0_block_w = Sk_chunk_t;
 
     // Ring-joint streaming supports single-Q-subblock shapes; fp32 dest acc stays on the legacy path unless
-    // streaming_fp32_dest opts in.
+    // streaming_fp32_dest opts in. Its validated scope (non-causal MHA, no joint or latent V) keeps it out of the
+    // streaming-only features checked below.
     const bool streaming_fp32_dest = args.program_config.has_value() && args.program_config->streaming_fp32_dest;
     const bool use_streaming_compute = !fp32_dest_acc_en || streaming_fp32_dest;
-    // The streaming-only features below are not supported with streaming_fp32_dest: they keep requiring bf16 dest.
     // Validated in validate_on_program_cache_miss.
-    TT_ASSERT(args.kv_stripe_split == 1 || !fp32_dest_acc_en);
+    TT_ASSERT(args.kv_stripe_split == 1 || use_streaming_compute);
     TT_FATAL(
-        !kv_pad_rotation_enabled || !fp32_dest_acc_en,
-        "kv_actual_isl requires fp32_dest_acc_en=false (not supported with streaming_fp32_dest)");
+        !kv_pad_rotation_enabled || use_streaming_compute,
+        "kv_actual_isl requires the ring-joint streaming compute path; the compute_common.hpp path selected by "
+        "fp32_dest_acc_en=true is not supported.");
 
     // Sharded joint with a padded tail (logical_l < padded L) needs the reader to skip joint K chunks
     // beyond the real tail. That skip is mirrored only in the streaming compute path (sdpa_ring_v2);
     // the legacy fp32 path (sdpa_ring/sdpa_inner_loop) would leave compute waiting on K/V chunks the
     // reader never pushed. Require streaming rather than risk a deadlock.
     TT_FATAL(
-        !(joint_is_sharded && logical_l < L) || !fp32_dest_acc_en,
-        "Sharded joint with a padded joint tail (logical_l {} < padded L {}) requires fp32_dest_acc_en=false (not "
-        "supported with streaming_fp32_dest)",
+        !(joint_is_sharded && logical_l < L) || use_streaming_compute,
+        "Sharded joint with a padded joint tail (logical_l {} < padded L {}) requires the streaming compute "
+        "path (set fp32_dest_acc_en=false)",
         logical_l,
         L);
     TT_FATAL(
-        !fp32_dest_acc_en || !v_shares_k_buffer,
-        "Latent-V ring attention requires fp32_dest_acc_en=false (not supported with streaming_fp32_dest)");
+        use_streaming_compute || !v_shares_k_buffer,
+        "Latent-V ring attention is implemented only for streaming compute (fp32_dest_acc_en must be false)");
     log_debug(
         tt::LogOp,
         "use_streaming_compute: {} (is_causal={}, Sq_chunk_t={}, Sk_chunk_t={}, sbh={}, sbw={})",
@@ -2521,9 +2523,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     defines["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
     if (args.program_config.has_value() && args.program_config->matmul_math_fidelity.has_value()) {
-        TT_FATAL(
-            !fp32_dest_acc_en,
-            "matmul_math_fidelity requires fp32_dest_acc_en=false (not supported with streaming_fp32_dest)");
+        TT_FATAL(use_streaming_compute, "matmul_math_fidelity needs the streaming compute path (fp32_dest_acc_en=false)");
         defines["SDPA_MATMUL_FIDELITY"] =
             std::to_string(static_cast<uint32_t>(*args.program_config->matmul_math_fidelity));
     }
@@ -2733,7 +2733,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             use_head_chain,
             build_kv_chains,
             head_mcast_policy,
-            grid_size.x * grid_size.y);
+            sdpa_cores.rect_size());
     }
     auto& core_work = q_work_plan.core_work;
     auto& head_chain_configs = q_work_plan.head_chain_configs;  // MHA K/V or separate-V V
@@ -4030,7 +4030,7 @@ void apply_dynamic_local_n_runtime_args(
         use_head_chain,
         build_kv_chains,
         HeadMcastPolicy::Never,  // the reader was compiled unicast
-        layout.grid_size.x * layout.grid_size.y);
+        sdpa_cores.rect_size());
     TT_FATAL(!plan.head_mcast_enabled, "dynamic_local_n rebuilt a multicast head chain for a reader compiled unicast");
 
     auto& reader_grid_args = GetRuntimeArgs(program, kReaderKernelIndex);

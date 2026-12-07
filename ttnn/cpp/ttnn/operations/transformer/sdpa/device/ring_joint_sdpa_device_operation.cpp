@@ -704,6 +704,31 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             args.program_config->k_splits == 1 && !args.program_config->segmented_accumulation,
             "streaming_fp32_dest is not supported with k_splits > 1 or segmented_accumulation");
+        // Only tested on non-causal MHA self-attention; this also keeps it off the factory's paths that need bf16 dest
+        // (KV-pad rotation, the sharded joint tail, latent V)
+        TT_FATAL(
+            !args.is_causal && !args.is_balanced, "streaming_fp32_dest supports non-causal, unbalanced attention only");
+        const uint32_t nq = input_tensor_q.logical_shape()[1];
+        const uint32_t nk = tensor_args.input_k.logical_shape()[1];
+        const uint32_t nv = tensor_args.v_num_heads(args.v_heads_in_row);
+        TT_FATAL(
+            nq == nk && nk == nv && !has_latent_v,
+            "streaming_fp32_dest supports MHA with its own V only (equal Q / K / V head counts). Got Q: {}, K: {}, V: "
+            "{}, latent V: {}",
+            nq,
+            nk,
+            nv,
+            has_latent_v);
+        TT_FATAL(!has_joint_tensors, "streaming_fp32_dest does not support joint tensors");
+        TT_FATAL(
+            !args.is_cross && !args.has_sliding_window() && !args.kv_cache_batch_idx.has_value() &&
+                !kv_pad_rotation_active(args, tensor_args) && !tensor_args.has_metadata() &&
+                !tensor_args.has_kv_valid_end(),
+            "streaming_fp32_dest does not support cross attention, sliding windows or the KV-cache paths");
+        TT_FATAL(!args.dynamic_local_n, "streaming_fp32_dest does not support dynamic_local_n");
+        TT_FATAL(
+            !args.program_config->matmul_math_fidelity.has_value(),
+            "streaming_fp32_dest does not support matmul_math_fidelity");
     }
     const auto strategy = args.all_gather_operation_attributes.core_allocation_strategy;
     if (strategy == ttnn::ccl::CoreAllocationStrategy::COL_MAJOR) {
@@ -843,20 +868,20 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             B,
             args.ring_size);
         TT_FATAL(
-            NKH == tensor_args.v_num_heads(),
+            NKH == tensor_args.v_num_heads(args.v_heads_in_row),
             "Chunked sliding attention requires matching K and V head counts, got K={} V={}",
             NKH,
-            tensor_args.v_num_heads());
+            tensor_args.v_num_heads(args.v_heads_in_row));
         TT_FATAL(
             NKH > 0 && NQH % NKH == 0,
             "Chunked sliding attention requires Q heads to be a multiple of KV heads (GQA), got {}Q:{}K",
             NQH,
             NKH);
         TT_FATAL(
-            DH == tensor_args.v_head_dim(args.latent_v_head_dim),
+            DH == tensor_args.v_head_dim(args.latent_v_head_dim, args.v_heads_in_row),
             "Chunked sliding attention requires matching Q/V head dimension, got Q={} V={}",
             DH,
-            tensor_args.v_head_dim(args.latent_v_head_dim));
+            tensor_args.v_head_dim(args.latent_v_head_dim, args.v_heads_in_row));
         TT_FATAL(
             DH % tt::constants::TILE_WIDTH == 0,
             "Chunked sliding attention requires a tile-aligned head dimension, got {}",

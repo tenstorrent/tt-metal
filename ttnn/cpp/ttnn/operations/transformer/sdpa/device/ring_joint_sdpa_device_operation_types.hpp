@@ -248,12 +248,12 @@ struct RingJointSDPAInputs {
     bool v_shares_k_buffer() const { return has_latent_v() && !has_packed_kv(); }
 
     // v_heads_in_row: V is [B, 1, N, NHK * vDH] (RingJointSDPAParams::v_heads_in_row)
-    uint32_t v_num_heads(bool v_heads_in_row = false) const {
+    uint32_t v_num_heads(bool v_heads_in_row) const {
         return input_v.has_value() && !v_heads_in_row ? static_cast<uint32_t>(input_v->logical_shape()[1])
                                                       : static_cast<uint32_t>(input_k.logical_shape()[1]);
     }
 
-    uint32_t v_head_dim(uint32_t latent_v_head_dim, bool v_heads_in_row = false) const {
+    uint32_t v_head_dim(uint32_t latent_v_head_dim, bool v_heads_in_row) const {
         if (!input_v.has_value()) {
             return latent_v_head_dim;
         }
