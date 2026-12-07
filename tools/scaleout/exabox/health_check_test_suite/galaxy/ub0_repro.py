@@ -973,8 +973,7 @@ def parse_args(argv=None):
         "--burst-gap-ms",
         type=float,
         default=BURST_GAP_MS,
-        help=f"pause (not a quiet: no clock check) after every --burst-steps heavy ops (default {BURST_GAP_MS:g}; "
-        "0 = back to back, no sync inside the burst)",
+        help=f"pause (not a quiet: no clock check) after every --burst-steps heavy ops (default {BURST_GAP_MS:g})",
     )
     ap.add_argument("--burst-steps", type=int, default=BURST_STEPS, help=f"heavy ops per burst (default {BURST_STEPS})")
     ap.add_argument(
@@ -1229,7 +1228,7 @@ HEAVY_TFLOPS = {"lofi_all": 297.0}
 # 48 MB at 11.89 kW. chunk_load.py's --heavy-pcie-mb sets it; heavy_op reads a.heavy_pcie_mb.
 HEAVY_PCIE_MB = 16
 BURST_STEPS = 8  # heavy ops per burst before a gap (bursts of 8 steps, then the gap)
-BURST_GAP_MS = 50.0  # pause after each burst (a gap, not a quiet: no clock check) (the best gap measured; --burst-gap-ms, 0 = back to back)
+BURST_GAP_MS = 50.0  # pause after each burst (a gap, not a quiet: no clock check; the best gap measured)
 # A minimal_matmul fallback runs ttnn.matmul: its measured 16k rate (the 16k_hifi4 fallback on one ttnn build, the
 # slowest measured) bounds the no-event op cap, so a fallback burst stops queuing within --burst-s of device time
 FALLBACK_TFLOPS = 80.8
@@ -1295,7 +1294,7 @@ class RunAhead:
 class BurstGap:
     """--burst-gap-ms: after every --burst-steps heavy ops, wait for the device to finish them
     (one synchronize) and enqueue nothing for the gap, so each burst starts from idle chips: one di/dt step per burst.
-    No readback in it. 0 ms: back to back, no synchronize (the old load).
+    No readback in it.
     Each burst's on-time and pause are measured from the load's own timestamps: on-time from
     start() or the last pause's end to the burst's synchronize end, pause from there to the next burst; timing() has them.
     """

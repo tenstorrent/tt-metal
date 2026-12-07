@@ -92,7 +92,7 @@ ap.add_argument("--parts", default="heavy,h3,mm,sfpu,dram,pcie")
 def heavy_list(v):
     """--heavy: one HEAVY op, or several comma-separated, run back to back in each launch, each output checked on its own
     (the stage 5 DIDT numeric chunk runs 16k_hifi2,16k_bf8_lofi)."""
-    ok = sorted(k for k, x in HEAVY.items() if x is not None)
+    ok = sorted(HEAVY)
     hs = [h for h in v.split(",") if h]
     if not hs or any(h not in ok for h in hs) or len(set(hs)) != len(hs):
         raise argparse.ArgumentTypeError(
