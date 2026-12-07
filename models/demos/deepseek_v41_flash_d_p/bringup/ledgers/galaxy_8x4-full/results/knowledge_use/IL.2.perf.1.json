@@ -1,0 +1,95 @@
+{
+ "used": [
+  {
+   "id": "DS41-542",
+   "how": "IL.1's transposed exact-LoFi score (q in srcA, products exact) reused as-is for the candidate / re-index calls; bytes judged against the HiFi2 path",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-521",
+   "how": "q chunk 128 was slower for the candidate's HiFi2 score: probed HiFi2 q32/64/128 beside LoFi to separate the q-chunk effect (DS41-557)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-519",
+   "how": "q chunk 128 lights all 110 score cores at 256 rows: the on side takes it for both kinds",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-522",
+   "how": "block maxes compared as int bits in the op probe (unwritten pages / NaN)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-523",
+   "how": "the model probe imports test_packed_walls / ladder_common before using packed_common.switch",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-505",
+   "how": "judged the model probe by device-clock end stamps beside the walls",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-530",
+   "how": "seeded random side order per round in the model probe (both sides one load)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-389",
+   "how": "relied on the writer's fp32 block max of the written bf16 scores (fork test case 6 checks it against torch's max of the written scores)",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that under DECODER_SKIP=decode the candidate source's indexer and the re-index layers never run in served prefill, so no ladder cell measures them (added as DS41-556)",
+  "how to time a decoder-layer change at model level: DECODER_SKIP=off, layers 0-25 (the served runtime's last layer is KV-only), fresh KV a cell (DS41-556)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the q chunk 128 ranges rounding is the shipped IQ.1 path (pad rows of a chip's last q chunk, already used by the plain indexers); no fork limit worked around"
+  }
+ ],
+ "cited_only": [
+  "DS41-556",
+  "DS41-557"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IL.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T17:45:11",
+  "head": "42b0fd5ae51",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IL.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IL.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IL.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/IL.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il2_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il2_qk_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/README.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_qk_transposed.py"
+  ]
+ }
+}

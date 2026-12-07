@@ -134,6 +134,9 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   untilize read. `qk_lofi` (needs `qk_transposed`) runs the qk matmul alone at LoFi (the gate multiply keeps the
   compute config's fidelity): with q bfloat4_b (<= 2 explicit mantissa bits, srcA keeps 4) and keys bfloat8_b (<= 6,
   srcB keeps 6) every product is exact (K-30), so LoFi == HiFi2 in this order bit for bit. Hashed.
+  The writer's block epilogues (block_keys 8: block_max_out fp32 + block_max_pin, block_bias) work unchanged on it:
+  they read the untilized strip of the transposed-back bf16 tiles (deepseek_v41_flash_d_p IL.2: the candidate source
+  and the re-index layers; tests/unit/test_qk_transposed.py case 6).
 
 ## Diagnostics
 - Phase timers (IZ.1): env `DS41_INDEXER_SCORE_ZONES=1` (diagnostic, read when the program is built: clear the program
@@ -151,6 +154,11 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   span (IZ.1 zones probe, slowest chip): 131072 hifi2 932 / plain LoFi 828-839 / transposed LoFi 843-867 us,
   1024000 6412 / 5232-5306 / 5116-5145 us. At LoFi the unpacker is the bound (qk unpack ~2870, gate-MAC unpack
   ~1500 cycles a score tile), not the relu packs (bf16 relu tiles measured no gain: 5115 vs 5116 us at 1M).
+
+- `qk_transposed` + `qk_lofi` with the writer epilogues (8x4, IL.2, 256 rows, ratio 1, the dynamic glued call,
+  keys_gathered; sync wall a call, off = HiFi2 at q 32): pinned 8-key fp32 block max 131072 3.63 -> 3.37 ms (q 128),
+  1024000 23.0 -> 19.8; block bias 2.83 -> 2.35, 22.1 -> 17.5. 0 bytes differ (scores, block maxes). HiFi2 at q 128
+  alone is slower at 1M (24.1 -> 25.6 / 23.3 -> 24.5): the gain needs both.
 
 ## Limits
 - fp32 DEST: DSA only (not MSA, not block pooling); `dst_full_sync_en` must stay False.

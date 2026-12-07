@@ -2432,3 +2432,51 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   kernel_lib files identical to origin/main, apart from the two shared ones above.
 - Per-chunk values: none touched (headers and a binding move; no op attribute, runtime arg or host transfer changes).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MT.1 --spec $BRINGUP_SPEC --check`.
+
+## IL.2 (perf, attempt 1, 2026-12-07): IL.1's exact LoFi for the candidate source (L20) and the re-index layers 24-36 (INDEXER_QK_LOFI_ALL)
+
+- Bytes: meant to stay identical (scores, L20's block maxes, the candidate pool, every layer) to the HiFi2 path.
+- Expected saving (before measuring): the fork's writer epilogues (8-key fp32 max + pin, block bias) read the
+  untilized strip in L1, after compute's transposed-back bf16 tile, so no kernel change. IL.1 cut the plain score
+  2-3.5 % a call at 1M (DS41-542: LoFi unpacker-bound). L20's call is ~24 ms at 1M (IQ.1, ratio 1, q chunk 32/64), likely
+  writer-bound by the fp32 epilogue: expected 0..-0.7 ms a call; re-index calls (bias epilogue) 0..-0.7 ms each x 4.
+  Per request's LAST chunk (DECODER_SKIP=decode runs L20's indexer and L21-39 only there): ~-1..-3 ms at 1M, ~0 at
+  131k. Non-last chunks (every packed ladder cell, layers 0-20): 0, since the changed calls do not run. Host 0 (the
+  same launches; two options on the same call).
+- Finding (DS41-556): under DECODER_SKIP=decode (serving, every packed ladder / skip-positions cell, the isolation
+  units) the candidate source's indexer and the re-index layers never run in prefill (adapter: last=False every
+  chunk; run_layers 0-20). The change reaches DECODER_SKIP off / exact runs only (the accuracy units, the 8192
+  reference, a decoder pass). Serving walls are unchanged by construction: PL.11 stands for the on side there.
+- What changed: Setting INDEXER_QK_LOFI_ALL (on / off, call-time: hooks batch_call_settings + batch_call_apply).
+  tt/indexer.py: `qk_all_mode()`; TtIndexer.QK_SWITCH (the switch a kind reads in `score_qk`); `_QkAllKind` mixin of
+  TtCandidateIndexer / TtReindexer: QK_SWITCH = INDEXER_QK_LOFI_ALL and QCHUNK256 a per-call property (on: q chunk 128
+  at 256 rows, INDEXER_QCHUNK256's cap; off: the old 32 dynamic / 64 single). Every call site already passes
+  `**ix.score_qk` and reads `ix.QCHUNK256` (TtIndexer.scores, packed_glued static + dynamic, _ranges_qc). No fork
+  kernel change: the writer epilogues (8-key fp32 max + pin, block bias) read the untilized strip of the
+  transposed-back bf16 tiles. Fork test test_qk_transposed.py case 6 (both epilogues on the transposed LoFi path);
+  fork README / CHANGELOG / INDEX updated.
+- Bytes: identical. Op (tests/perf/test_il2_qk_probe.py, held L20 indexer, dynamic glued call): 0 bytes differ in
+  scores and block maxes, every chip, 131072 / 1024000, single / 4x2k / mid, q 32 / 64 / 128, deterministic. Model
+  (tests/perf/test_il2_model_probe.py, DECODER_SKIP=off, every layer's output sha1, off vs on): layers 0-25 0/26
+  (4 cells), 40 layers chunk 8192 0/40 (single and 4x2k at 131072 / 1024000), 40 layers chunk 5120 0/40 (single at
+  131072 / 1024000); 0 builds after warm-up in every cell. Fork check (test_il1_fork_check.py, held mesh): 6 passed.
+- Speed (sync wall a call, op): candidate 131k 3.63 -> 3.37, 1M 23.0 -> 19.8 (-14 %); re-index 2.83 -> 2.35, 22.1 ->
+  17.5 (-21 %). HiFi2 at q128 alone is slower at 1M (DS41-557): the gain needs both. Model, device end stamp a chunk
+  (off -> on): 40 layers 8192 single 182.69 -> 182.11 / 294.49 -> 286.16 (131k / 1M), 4x2k 188.08 -> 185.98 /
+  302.22 -> 289.99; 5120 single 132.41 -> 131.15 / 194.21 -> 185.78. Probe record results/probes/IL.2.json (pays,
+  layers 0-25 cells).
+- Gotchas: (a) L20's `_kbuf` is empty on a decode-skip load (no setup): the op probe sizes T as IQ.1 (a 1M slot in
+  whole stripes). (b) The served runtime's last layer is KV-only (kv_only_last_layer): layers 0-25 to run L24's
+  indexer. (c) DECODER_SKIP=off refuses a chunk whose window carry another cell overwrote: fresh KV a cell. (d) A
+  model probe at 5120 needs max_seq in whole 5120 chunks (the deployment's 1044480), not the 8192 ladder cap.
+- Isolation (F339): the gate's isolation units run DECODER_SKIP=decode; they reach `score_qk` (every plain indexer
+  call) and `_QkAllKind.QCHUNK256` / `qk_all_mode` (L20's construction at load), not the changed calls, which serving
+  never runs. No isolation test covers the decoder layers under DECODER_SKIP off (before this change too).
+- Per-chunk values (rule 20): none touched. The options and q chunk are program attributes from a setting (hashed,
+  both values' programs built at warm-up: 0 builds); no runtime args, host tables or launches added.
+- Core map (rule 18): ring_indexer_score unchanged per role: the score (matmul) cores within max_grid 11 x 10 = 110;
+  q chunk 128 lights all 110 at 256 rows (IQ.1), gather workers past it or none (keys_gathered).
+- Re-run: probes `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "<walls env>
+  scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_il2_qk_probe.py"`;
+  model: `<walls env with DS41_DECODER_SKIP=off> IL2M_LAYERS=40 ... tests/perf/test_il2_model_probe.py` (BRINGUP_CHUNK
+  unset for 5120); accuracy `python -m models.demos.common.bringup.orchestrator measure --task IL.2 --part test`.

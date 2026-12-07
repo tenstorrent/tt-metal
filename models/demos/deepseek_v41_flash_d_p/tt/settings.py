@@ -691,8 +691,9 @@ TABLE = {
         "128",
         ("128", "64"),
         "IQ.1 (overseer 2026-12-06, IZ.1 fix 1; DS41-519): the ring indexer score's q chunk where a chip holds 256 "
-        "query rows (the packed / 8192-token chunk on the 8x4), plain indexer layers only (TtIndexer.QCHUNK256: the "
-        "candidate source measured slower at 1M, the re-index layers unmeasured), read per call (call-time, bringup/hooks.py "
+        "query rows (the packed / 8192-token chunk on the 8x4), plain indexer layers (TtIndexer.QCHUNK256; the "
+        "candidate source and the re-index layers take it with INDEXER_QK_LOFI_ALL=on only, IL.2: on their HiFi2 score "
+        "the candidate source measured slower at 1M), read per call (call-time, bringup/hooks.py "
         "batch_call_settings; one load serves both). 128 = 2 query groups x 5 row blocks = all 110 score cores (the "
         "single path's TtIndexer.score_cfg and the glued paths' configs; the dynamic glued call's lane ranges end on "
         "whole q chunks: a segment's last range is extended over the pad rows of its last q chunk, computed with the "
@@ -710,6 +711,20 @@ TABLE = {
         "staged fp32: scores and block maxes bit-identical to off (op probe at 131072 / 1024000: 0 bytes differ). "
         "off = the HiFi2 path (ATTN_FIDELITY, q in srcB; tt/common.attn_compute_config). Read per call (call-time, "
         "bringup/hooks.py batch_call_settings)",
+    ),
+    "INDEXER_QK_LOFI_ALL": Setting(
+        "on",
+        ("on", "off"),
+        "IL.2 (OWNER 2026-12-07): IL.1's transposed exact-LoFi ring score (qk_transposed + qk_lofi) for the other two "
+        "indexer kinds: the candidate source (layer 20, TtCandidateIndexer: the writer's 8-key fp32 block max with the "
+        "own-block pin) and the re-index layers 24-36 (TtReindexer: the writer's block bias), with q chunk 128 at 256 "
+        "rows a chip (INDEXER_QCHUNK256's cap; off keeps 32 / 64). The transposed tile is "
+        "transposed back to a bf16 [q, k] tile before the untilize, so the writer epilogues read the same strip: "
+        "scores, block maxes and the candidate pool bit-identical to off (op probe at 131072 / 1024000: 0 bytes differ; "
+        "a call -8..-14 % candidate, -16..-21 % re-index). Under DECODER_SKIP=decode (serving) these layers never run "
+        "in prefill: the change reaches DECODER_SKIP off / exact runs only. off = the HiFi2 path (ATTN_FIDELITY, q in "
+        "srcB) for those kinds. The plain indexers follow INDEXER_QK_LOFI. Read per call (call-time, bringup/hooks.py "
+        "batch_call_settings)",
     ),
     "INDEXER_BLOCK_SELECT": Setting(
         "on",
