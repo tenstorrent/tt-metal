@@ -132,7 +132,7 @@ class Training:
         np.random.seed(config.run.seed)
         self.built = model.build()
         if checkpoints is not None:
-            checkpoints.built = self.built
+            checkpoints.built, checkpoints.dataset = self.built, dataset
         self.trainer = sft.build_trainer(
             config, self.built, examples, mesh, model.tokenizer, self.total_steps, self.callbacks, checkpoints
         )

@@ -19,7 +19,8 @@ A config is SFT when its ``training_config`` has an ``sft_config`` block: what t
 
 Unknown keys in it are refused. ``read_sft`` reads a config into ``SFTSettings``; ``build_trainer`` makes the trainer
 from the built pieces, and ``Training`` calls both. ``loss.type`` names a loss ``register_loss`` registered; without it
-the trainer's own loss trains: cross-entropy over the response tokens.
+the trainer's own loss trains: cross-entropy over the response tokens. ``data`` holds the SFT dataset providers (sst2,
+alpaca, custom) and their prompt templates.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ from ..config import (
 from ..data import DataSettings
 from ..model import LoraSettings, ModelSettings
 from ..registry import Registry
+from . import data  # noqa: F401 -- registers the sst2, alpaca and custom dataset providers
 
 if TYPE_CHECKING:
     from ..checkpoint import Checkpoints
