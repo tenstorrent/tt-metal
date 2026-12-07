@@ -440,12 +440,17 @@ Order the queue by expected value (owner, 2026-12-04: "put more promising stuff 
 with the largest expected saving a chunk on the owner's cases runs first; re-sort whenever a report adds items. The
 ladder and the pages come after the last pick that could change them.
 
-Weigh the cost before starting a pick (owner, 2026-12-04, DeepSeek-V4.1: "I can't waste hours for 0.2 ms" after a
-region-switch pick took ~1.5 agent-hours for -0.18 ms median wall; "1-2 ms is cool"). A pick costs ~1.5-3 agent-hours
-plus its A/B. Starting one whose expected saving is under ~1 ms a chunk on a case the owner measures needs the owner's
-explicit permission; put the idea in the report and ask. Deciding a finished pick: accept a solid gain of ~0.5 ms a
-chunk or more yourself (device profile, accuracy and every gate held); a smaller one that removes work by construction
-with identical bytes may also be accepted.
+A finished pick that is a clear win is ACCEPTED, whatever its size (owner, 2026-12-07, binding; replaces the 2026-12-04
+~1 ms / ~0.5 ms lines: "IF IT IS A CLEAR WIN, IT SHOULD BE ACCEPTED"; DeepSeek-V4.1 WR.1 was wrongly rejected for a steady win in
+all 6 cells, p~0.005, that removed 15-37 ms of runqueue wait by construction). Never reject a measured win, or a change
+that removes work by construction with identical bytes, because it is small or because its gate is long: shorten the
+gate instead (below). The minimum-gain rule is about STARTING only (owner, 2026-12-07): estimate the gain first; under ~1 ms
+a chunk, ask the owner whether to go for it. Once a pick is implemented and is a clear win, it is accepted, never reverted.
+
+Size the gate to the change (owner, 2026-12-07, binding: "I can't take one hour of testing for every change"). A host-only
+change that keeps every output byte identical (thread placement, scheduling, a clock hint, a probe or test file) is gated
+by its own unit test (marked ISOLATION_TEST when F339 asks) and nothing else: no accuracy suite, no deep sweep, no ladder.
+The full accuracy / isolation / ladder gate is for changes that touch device programs, served data or numerics.
 
 Before parking a fix "for the owner", look for the variant inside the rules and queue that (owner, 2026-12-04,
 DeepSeek-V4.1: the MoE fold and the snapshot fan-out were parked as "touches the MoE" / "changes the tt-d-gen contract";
