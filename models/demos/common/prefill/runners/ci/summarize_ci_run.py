@@ -23,10 +23,12 @@ _RANK_LAYERS = re.compile(r"\[pp rank (\d+)/(\d+)\] (?:stage=(\d+)/(\d+) )?.*?la
 # A stage whose acks are closer than this apart (median gap) acked as a batch, not layer by layer: the producer
 # drains a batch in well under a millisecond, while a layer takes several.
 _MIN_LAYER_ACK_GAP_S = 0.5e-3
-# Each runner rank's start-up line (prefill_runner.py).
+# Each runner rank's start-up line (prefill_runner.py). A looped model's rank also logs the pass positions [plo, phi)
+# it runs, which can exceed its layers (a layer run in several loop passes).
 _RANK_SETUP = re.compile(
     r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] (?:stage=(?P<stage>\d+)/(?P<stages>\d+) host_rank=\d+ )?"
     r"mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
+    r"(?:passes=\[(?P<plo>\d+), (?P<phi>\d+)\) loop_passes=\([\d, ]*\) )?"
     r"layers=\[(?P<lo>\d+), (?P<hi>\d+)\) .*?chunk_size=(?P<chunk>\d+) forward_chunks=(?P<cpf>\d+) "
     r"max_seq_len=\d+ num_users=(?P<users>\d+) "
     r"sp=(?P<sp>\d+) tp=(?P<tp>\d+) sp_axis=(?P<axis>\d+) traced=(?P<traced>[01])"
@@ -463,11 +465,13 @@ def _setup_from_logs(root):
     if not ranks:
         return ""
     g = ranks[min(ranks)]
-    # (once per stage: a stage's ranks own the same layers; a log without stage= groups ranks by their layers)
+    # (once per stage: a stage's ranks own the same layers; a log without stage= groups ranks by their layers. A
+    # looped stage counts the pass positions it runs.)
     per_stage = {}
     for _, r in sorted(ranks.items()):
-        key = int(r["stage"]) if r.get("stage") is not None else (int(r["lo"]), int(r["hi"]))
-        per_stage.setdefault(key, int(r["hi"]) - int(r["lo"]))
+        lo, hi = (int(r["plo"]), int(r["phi"])) if r["plo"] is not None else (int(r["lo"]), int(r["hi"]))
+        key = int(r["stage"]) if r["stage"] is not None else (lo, hi)
+        per_stage.setdefault(key, hi - lo)
     counts = list(per_stage.values())
     num_stages = int(g["stages"]) if g.get("stages") is not None else len(per_stage)
     on_ranks = f" on {g['ranks']} ranks" if str(num_stages) != g["ranks"] else ""  # (seam stages: more ranks)
