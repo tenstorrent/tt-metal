@@ -579,6 +579,10 @@ class DecodeStack:
         only (dict old id -> restored tensor): rebuild only the programs with a CB (any role: every cb_reqs entry)
         bound to a restored tensor, the descriptors built once per program; returns the number rebuilt"""
         nid = {id(t) for t in only.values()} if only is not None else None
+        # QWEN4_RESTORE_LAZY_CB=1 (with only): mark the programs instead; MkProgram.run() rebuilds a marked program's
+        # descriptors before its next launch. Decode replays its trace (no launch, the trace's commands hold the
+        # addresses, which restore_l1 asserts equal), so the served path pays the rebuild only at a re-capture
+        lazy = nid is not None and os.environ.get("QWEN4_RESTORE_LAZY_CB", "0") == "1"
         n = 0
         for p in self.programs:
             b = p.b
@@ -586,6 +590,10 @@ class DecodeStack:
                 p._rebound = any(r["tensor"] is not None and not isinstance(r["tensor"], str) and id(r["tensor"]) in nid
                                  for r in b.cb_reqs.values())  # fmt: skip
                 if not p._rebound:
+                    continue
+                if lazy:
+                    p._cb_dirty = True
+                    n += 1
                     continue
             cbs = b._cb_descriptors() if nid is not None else None
             mpd = ttnn.MeshProgramDescriptor()

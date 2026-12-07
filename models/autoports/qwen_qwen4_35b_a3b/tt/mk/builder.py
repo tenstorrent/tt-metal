@@ -786,7 +786,24 @@ class MkProgram:
     def run(self):
         if getattr(self.b, "arena_placeholder", False):
             raise RuntimeError("a program built against the L1 arena's placeholder (build_programs pass 1) never runs")
+        if getattr(self, "_cb_dirty", False):  # restore_l1 with QWEN4_RESTORE_LAZY_CB=1: rebind before any launch
+            self.rebind_cbs()
         ttnn.generic_op(self.io, self.mpd)
+
+    def rebind_cbs(self):
+        """rebuild the CB descriptors from the builder (its cb_reqs hold the current tensors) into a fresh
+        MeshProgramDescriptor (the descriptors of CBs on sharded tensors hold the tensor's buffer)"""
+        b = self.b
+        cbs = b._cb_descriptors()
+        mpd = ttnn.MeshProgramDescriptor()
+        for chip in range(b.chips):
+            m = ttnn.MeshCoordinate(chip // int(b.mesh.shape[1]), chip % int(b.mesh.shape[1]))
+            rng = ttnn.MeshCoordinateRange(m, m)
+            pd = self.mpd[rng]
+            pd.cbs = cbs
+            mpd[rng] = pd
+        self.mpd = mpd
+        self._cb_dirty = False
 
     @staticmethod
     def mark_word(risc: str, i: int) -> int:
