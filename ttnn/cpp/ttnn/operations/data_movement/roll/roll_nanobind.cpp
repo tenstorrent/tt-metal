@@ -54,8 +54,6 @@ void bind_roll(nb::module_& mod) {
             ``BFLOAT8_B`` tensors need `dim`, and each rolled dimension among the last two must have a size and a shift
             that are multiples of 32.
 
-            ``UINT8`` tensors need `dim`.
-
             ``BFLOAT16`` input values must not be NaN or -0.0 when `dim` is omitted or includes one of the last two dimensions.
 
         Memory Support:
