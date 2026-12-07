@@ -1,0 +1,331 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exact full-vocabulary sampling on device (Gumbel-max), the full-vocab path of TTSampling.
+
+For every row r of the [1, 1, 32, local vocab] logits on each device (rows = users, vocabulary sharded over the
+sampling all-gather axis), GumbelSampler returns ``argmax_i(logits[r, i] + w[r] * G[r, i])`` over the whole
+vocabulary, with ``G`` i.i.d. standard Gumbel noise in FP32 and ``w[r]`` the row's temperature (0 for a greedy
+row). That is an exact draw from ``softmax(logits[r] / T)`` (``argmax`` with the lowest id on ties when ``w = 0``).
+Three steps per call, all trace-safe:
+
+1. ``kernels/gumbel_{reader,compute,writer}.cpp`` on the noise cores of every device: each core takes a contiguous
+   range of the device's real vocabulary tiles, adds FP32 noise (``-log(-log1p(-V))``) and keeps, per row, the
+   maximum and its global id (ties to the lowest id; padded ids are never read) -> 32 (order key, id) pairs in its
+   page of ``cand``.
+2. all-gather of ``cand`` over the vocab shards (skipped with one shard).
+3. ``kernels/gumbel_pick.cpp`` on one core per device: per row, the maximum over all cores and shards -> the token.
+
+Randomness: each noise core re-seeds its PRNG at every launch from a per-core state page in device memory (core
+seed, launch counter) and the writer advances the counter. A captured trace therefore draws fresh noise on every
+replay without host writes, and the noise does not depend on other users of the PRNG. Core seeds are derived from
+(base seed, vocab shard, user group): replicas of a shard serving the same users draw the same noise and agree on
+the token. The noise cores are disjoint from the cores ttnn.sampling uses, whose PRNG state the top-k path relies
+on being identical across devices.
+
+Every device buffer is allocated at construction; a call allocates only the gathered candidates (like the top-k
+path's gathers) and, when the caller passes none, the token tensor.
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+from loguru import logger
+
+import ttnn
+from models.common.sampling.full_vocab import TILE, core_base_seeds, core_work, mesh_coords, vocab_shard_and_group
+
+KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
+CAND_WORDS = 64  # 32 rows x (key, id)
+STATE_WORDS = 16  # core seed, launch counter, padding: 64-byte pages stay aligned on every DRAM
+PICK_CHUNK = 8  # candidate rows the pick core holds in L1 at a time
+DEFAULT_NUM_CORES = 32
+_TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
+_NUM_CB_MODES = 64  # unpack_to_dest_mode entries; at least NUM_CIRCULAR_BUFFERS on every architecture
+
+CB_IN, CB_W, CB_SEED, CB_OUT, CB_RES, CB_STATE = 0, 1, 2, 3, 4, 5
+
+
+class GumbelSampler:
+    def __init__(
+        self,
+        mesh_device,
+        *,
+        vocab_size: int,
+        padded_vocab_size: int,
+        cluster_shape,
+        sampling_all_gather_axis: int = 0,
+        sampling_dp: int = 1,
+        param_dims=(None, None),
+        core_pool: ttnn.CoreRangeSet | None = None,
+        exclude_cores: ttnn.CoreRangeSet | None = None,
+        num_cores: int = DEFAULT_NUM_CORES,
+        all_gather=None,
+        seed: int | None = None,
+    ):
+        """mesh_device: the sampling mesh; vocab_size: real ids (ids >= vocab_size are padding and never drawn);
+        padded_vocab_size: global logits width (shard stride = padded_vocab_size / vocab shards); param_dims: mesh
+        dims of the per-row noise weights (TTSampling._greedy_col_dims()); core_pool: cores the program may use
+        (default: the compute grid); exclude_cores: cores to leave alone (ttnn.sampling's lane cores);
+        all_gather(tensor) -> tensor gathered over the vocab shards along dim 3 (unused with one shard); seed: base
+        seed of the noise (default: fresh entropy)."""
+        self.mesh_device = mesh_device
+        self.vocab_size = int(vocab_size)
+        self.padded_vocab_size = int(padded_vocab_size)
+        self.cluster_shape = tuple(int(x) for x in cluster_shape)
+        self.sampling_all_gather_axis = sampling_all_gather_axis
+        self.sampling_dp = int(sampling_dp)
+        self.param_dims = tuple(param_dims)
+        self.all_gather = all_gather
+
+        self.coords = mesh_coords(self.cluster_shape)
+        layout = [
+            vocab_shard_and_group(c, self.cluster_shape, sampling_all_gather_axis, sampling_dp) for c in self.coords
+        ]
+        self.num_shards = max(s for s, _ in layout) + 1
+        self.shard_of = dict(zip(self.coords, (s for s, _ in layout)))
+        self.group_of = dict(zip(self.coords, (g for _, g in layout)))
+        if self.padded_vocab_size % self.num_shards != 0:
+            raise ValueError(f"padded_vocab_size {self.padded_vocab_size} does not split over {self.num_shards} shards")
+        self.shard_width = self.padded_vocab_size // self.num_shards
+        if self.shard_width % TILE != 0:
+            raise ValueError(f"vocab shard width {self.shard_width} is not a multiple of {TILE}")
+
+        if core_pool is None:
+            grid = mesh_device.compute_with_storage_grid_size()
+            core_pool = ttnn.CoreRangeSet(
+                [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
+            )
+        excluded = set()
+        if exclude_cores is not None:
+            excluded = {(c.x, c.y) for c in ttnn.corerange_to_cores(exclude_cores, row_wise=True)}
+        free = [c for c in ttnn.corerange_to_cores(core_pool, row_wise=True) if (c.x, c.y) not in excluded]
+        max_tiles = -(-min(self.vocab_size, self.shard_width) // TILE)
+        self.cores = free[: min(int(num_cores), max_tiles)]
+        if not self.cores:
+            raise ValueError("no free cores for the full-vocab sampler")
+        self.core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cores])
+        self.n_slots = len(self.cores)
+        self.pick_chunk = next(c for c in range(min(PICK_CHUNK, self.n_slots), 0, -1) if self.n_slots % c == 0)
+        self.pick_core = self.cores[0]
+
+        num_devices = len(self.coords)
+        self.base_seed = int.from_bytes(os.urandom(4), "little") if seed is None else int(seed) & 0xFFFFFFFF
+        state = torch.zeros(num_devices * self.n_slots, STATE_WORDS, dtype=torch.int64)
+        for d, coord in enumerate(self.coords):
+            seeds = core_base_seeds(self.base_seed, self.shard_of[coord], self.group_of[coord], self.n_slots)
+            state[d * self.n_slots : (d + 1) * self.n_slots, 0] = torch.tensor(seeds, dtype=torch.int64)
+        self.state = ttnn.from_torch(
+            state.reshape(*self.cluster_shape, self.n_slots, STATE_WORDS).to(torch.uint32),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=(0, 1), mesh_shape=self.cluster_shape),
+        )
+        self.cand = ttnn.from_torch(
+            torch.zeros(1, 1, self.n_slots, CAND_WORDS, dtype=torch.int32),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        self.weights = ttnn.from_torch(
+            self._weights_host_tensor([0.0] * (TILE * self.sampling_dp)),
+            device=mesh_device,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=self._weights_mapper(),
+        )
+        self._logits_spec = None
+        self._noise_program = None
+        self.binds = 0
+        logger.info(
+            f"Full-vocab sampler: {self.n_slots} noise cores per device, {self.num_shards} vocab shard(s) of "
+            f"{self.shard_width}, vocab {self.vocab_size}"
+        )
+
+    # --- per-row noise weights ---
+
+    def _weights_mapper(self):
+        if self.sampling_dp > 1:
+            return ttnn.ShardTensor2dMesh(self.mesh_device, dims=self.param_dims, mesh_shape=self.cluster_shape)
+        return ttnn.ReplicateTensorToMesh(self.mesh_device)
+
+    def _weights_host_tensor(self, weights):
+        w = torch.tensor([float(x) for x in weights], dtype=torch.float32)
+        if w.numel() != TILE * self.sampling_dp:
+            raise ValueError(f"expected {TILE * self.sampling_dp} noise weights, got {w.numel()}")
+        return w.reshape(1, 1, -1, 1).expand(1, 1, w.numel(), TILE).contiguous()
+
+    def set_weights(self, weights):
+        """Per-row noise weights (temperature, 0 for greedy rows), one per row of every user group. Host write;
+        call outside trace capture (TTSampling.reset_params)."""
+        host = ttnn.from_torch(
+            self._weights_host_tensor(weights),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=(
+                ttnn.ShardTensor2dMesh(self.mesh_device, dims=self.param_dims, mesh_shape=self.cluster_shape)
+                if self.sampling_dp > 1
+                else None
+            ),
+        )
+        ttnn.copy_host_to_device_tensor(host, self.weights)
+
+    # --- programs ---
+
+    def _check_logits(self, logits):
+        shape = list(logits.shape)  # per device
+        if len(shape) != 4 or shape[-2] != TILE or logits.layout != ttnn.TILE_LAYOUT:
+            raise ValueError(f"full-vocab sampling needs [1, 1, 32, local vocab] tile logits, got {shape}")
+        if shape[-1] != self.shard_width:
+            raise ValueError(f"logits width {shape[-1]} per device, expected the vocab shard width {self.shard_width}")
+        if logits.dtype not in _TILE_BYTES:
+            raise ValueError(f"full-vocab sampling: unsupported logits dtype {logits.dtype}")
+
+    def bind(self, logits):
+        """Build the noise program for this logits tensor (host only). A no-op when the tensor's shape, dtype and
+        address match the current program."""
+        spec = (tuple(logits.shape), logits.dtype, logits.buffer_address())
+        if spec == self._logits_spec:
+            return
+        self._check_logits(logits)
+        tile_bytes = _TILE_BYTES[logits.dtype]
+        cbs = [
+            self._cb(CB_IN, 2, tile_bytes, logits.dtype),
+            self._cb(CB_W, 1, 4096, ttnn.float32),
+            self._cb(CB_SEED, 1, STATE_WORDS * 4, ttnn.uint32),
+            self._cb(CB_OUT, 2, 4096, ttnn.float32),
+            self._cb(CB_RES, 1, CAND_WORDS * 4, ttnn.uint32),
+            self._cb(CB_STATE, 1, STATE_WORDS * 4, ttnn.uint32),
+        ]
+        state_page = STATE_WORDS * 4
+        reader_ct = [CB_IN, CB_W, CB_SEED, tile_bytes, 4096, state_page]
+        reader_ct += ttnn.TensorAccessorArgs(logits).get_compile_time_args()
+        reader_ct += ttnn.TensorAccessorArgs(self.weights).get_compile_time_args()
+        reader_ct += ttnn.TensorAccessorArgs(self.state).get_compile_time_args()
+        writer_ct = [CB_OUT, CB_RES, CB_STATE, state_page]
+        writer_ct += ttnn.TensorAccessorArgs(self.cand).get_compile_time_args()
+        writer_ct += ttnn.TensorAccessorArgs(self.state).get_compile_time_args()
+        compute_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * _NUM_CB_MODES
+        modes[CB_W] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if logits.dtype == ttnn.float32:
+            modes[CB_IN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        compute_cfg.unpack_to_dest_mode = modes
+
+        mesh_program = ttnn.MeshProgramDescriptor()
+        for coord in self.coords:
+            work = core_work(self.vocab_size, self.shard_width, self.shard_of[coord], self.n_slots)
+            rrt, wrt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            for slot, (core, (t0, n, id_base, cols)) in enumerate(zip(self.cores, work)):
+                rrt[core.x][core.y] = [
+                    logits.buffer_address(),
+                    self.weights.buffer_address(),
+                    self.state.buffer_address(),
+                    slot,
+                    t0,
+                    n,
+                ]
+                wrt[core.x][core.y] = [
+                    self.cand.buffer_address(),
+                    self.state.buffer_address(),
+                    slot,
+                    n,
+                    id_base,
+                    cols,
+                ]
+                crt[core.x][core.y] = [n]
+            kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=os.path.join(KERNEL_DIR, "gumbel_reader.cpp"),
+                    core_ranges=self.core_set,
+                    compile_time_args=reader_ct,
+                    runtime_args=rrt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=os.path.join(KERNEL_DIR, "gumbel_writer.cpp"),
+                    core_ranges=self.core_set,
+                    compile_time_args=writer_ct,
+                    runtime_args=wrt,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                    ),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=os.path.join(KERNEL_DIR, "gumbel_compute.cpp"),
+                    core_ranges=self.core_set,
+                    compile_time_args=[CB_IN, CB_W, CB_SEED, CB_OUT],
+                    runtime_args=crt,
+                    config=compute_cfg,
+                ),
+            ]
+            mesh_program[
+                ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))
+            ] = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        self._noise_program = mesh_program
+        self._logits_spec = spec
+        self.binds += 1
+        logger.debug(f"Full-vocab sampler bound to logits at {spec[2]:#x} ({logits.dtype}), bind #{self.binds}")
+
+    def _cb(self, index, pages, page_size, dtype, core_ranges=None):
+        return ttnn.CBDescriptor(
+            total_size=pages * page_size,
+            core_ranges=core_ranges or self.core_set,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_size)],
+        )
+
+    def _pick(self, cand, shards, tok):
+        row_bytes = CAND_WORDS * shards * 4
+        scratch = self.pick_chunk * row_bytes + 128
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.pick_core, self.pick_core)])
+        ct = [0, self.n_slots, shards, self.pick_chunk]
+        ct += ttnn.TensorAccessorArgs(cand).get_compile_time_args()
+        ct += ttnn.TensorAccessorArgs(tok).get_compile_time_args()
+        args = ttnn.RuntimeArgs()
+        args[self.pick_core.x][self.pick_core.y] = [cand.buffer_address(), tok.buffer_address()]
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=os.path.join(KERNEL_DIR, "gumbel_pick.cpp"),
+            core_ranges=cores,
+            compile_time_args=ct,
+            runtime_args=args,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        program = ttnn.ProgramDescriptor(
+            kernels=[kernel], semaphores=[], cbs=[self._cb(0, 1, scratch, ttnn.uint32, core_ranges=cores)]
+        )
+        return ttnn.generic_op([cand, tok], program)
+
+    def allocate_tokens(self):
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 1, TILE]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh_device, ttnn.DRAM_MEMORY_CONFIG
+        )
+
+    def __call__(self, logits, tt_out_tok=None):
+        """logits: [1, 1, 32, vocab shard] per device (tile layout, bf16 / bfp8 / bfp4 / fp32); tt_out_tok: optional
+        UINT32 / INT32 [1, 1, 1, 32] row-major token tensor -> tokens, row r = the token sampled for row r."""
+        self.bind(logits)
+        if tt_out_tok is None:
+            tt_out_tok = self.allocate_tokens()
+        else:
+            shape = list(tt_out_tok.shape)
+            if shape[-1] != TILE or tt_out_tok.layout != ttnn.ROW_MAJOR_LAYOUT or any(d != 1 for d in shape[:-1]):
+                raise ValueError(f"full-vocab sampling writes 32 row-major tokens ([1, 1, 1, 32]), got {shape}")
+        ttnn.generic_op([logits, self.weights, self.state, self.cand], self._noise_program)
+        if self.num_shards == 1:
+            return self._pick(self.cand, 1, tt_out_tok)
+        gathered = self.all_gather(self.cand)
+        tokens = self._pick(gathered, self.num_shards, tt_out_tok)
+        ttnn.deallocate(gathered)
+        return tokens

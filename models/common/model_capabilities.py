@@ -41,6 +41,14 @@ class ModelCapabilitiesMixin:
         Optional exact stochastic ``top_k`` limit for runtimes that expose
         device-sampling admission through this capability dictionary. Callers
         use it to route larger requests to host sampling instead of clamping.
+    ``supports_device_full_vocab_sampling`` (bool)
+        The model builds TTSampling's exact full-vocabulary path
+        (``args.full_vocab_device_sampling``): a batch whose rows are greedy or
+        have no top-k / top-p filter (top_k < 1 or >= vocab size, top_p 1) is
+        sampled exactly on device even though such rows exceed
+        ``max_device_top_k``. Batches with request seeds, logprobs or any
+        filtered sampled row stay with ``max_device_top_k``. Requires
+        ``supports_sample_on_device``.
     ``supports_device_grammar`` (bool)
         Decode logits can remain on device until the vLLM TT plugin supplies a
         packed grammar bitmask at sample time. Requires

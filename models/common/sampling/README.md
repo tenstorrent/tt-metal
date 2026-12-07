@@ -45,6 +45,8 @@ sampling traces.
 | `tt_sampling.py` | `TTSampling` — on-device top-k/top-p/temp with multi-device all-gather |
 | `tt_penalties.py` | `TTPenalties` — presence / frequency / repetition penalties |
 | `tt_log_probs.py` | `LogProbsCalculator` — log-softmax across sharded vocabulary |
+| `full_vocab.py` | Rules of the exact full-vocabulary path: which rows and batches it takes, noise seeds, core layout (no ttnn / torch) |
+| `tt_gumbel.py`, `kernels/gumbel_*.cpp` | `GumbelSampler` — exact full-vocabulary draw (Gumbel-max) for TTSampling |
 | `_utils.py` | Shared helpers: `clamp`, `is_default_value`, `filter_none`, `split_list` |
 
 ## Required `args` Attributes
@@ -243,6 +245,26 @@ authoritative mode definitions, transition matrix, and correctness invariant
 live in the paired standalone plugin document
 [`docs/DECODE_RELOAD_CONTRACT.md`](https://github.com/tenstorrent/vllm-tt-plugin/blob/main/docs/DECODE_RELOAD_CONTRACT.md).
 
+## Exact Full-Vocabulary Sampling (opt-in)
+
+The top-k path samples from the top `max_top_k` (32) candidates of each row, so a row without a top-k filter
+(OpenAI defaults: temperature 1, top_p 1, no top_k) is not exact on it. With `args.full_vocab_device_sampling =
+True`, TTSampling also builds `GumbelSampler`, which draws `argmax_i(logits_i + T * G_i)` over the whole
+vocabulary with FP32 Gumbel noise `G`: an exact draw from `softmax(logits / T)`.
+
+- `reset_params` selects it per batch: every row greedy or "full vocab" (top_k < 1 or >= vocab size, top_p 1,
+  temperature > 0), at least one full-vocab row, no request seed, no logprobs. Anything else keeps the top-k path
+  (and a batch that mixes full-vocab rows with filtered rows logs a warning: route such batches to the host).
+- Callers must keep the unbounded top-k visible: `format_sampling_params(..., clamp_top_k=False)` when
+  `tt_sampling.full_vocab_enabled` (`SamplingGenerator.apply_decode_state` does this).
+- Trace-safe: each noise core re-seeds from a device-resident (seed, counter) page at every launch, so replays
+  draw fresh noise with no host write. `SamplingGenerator` keys its trace slots on `full_vocab`.
+- Optional args: `full_vocab_sampling_cores` (noise cores per device, default 32, disjoint from the top-k
+  path's lane cores) and `full_vocab_sampling_seed` (default: fresh entropy).
+- Models that enable it advertise `supports_device_full_vocab_sampling` (see `models/common/model_capabilities.py`).
+- Limits: `max_batch_size` 32 per sampling group; no logprobs; request seeds are not followed (seeded batches
+  stay on the top-k path).
+
 ## Pitfalls
 
 **`padded_vocab_size` vs `vocab_size`**: TTSampling device offsets for global token IDs must use the padded vocab size to match how the LM head shards logits across devices. Using unpadded `vocab_size` for offsets shifts token IDs from devices 1+ and produces garbled output.
@@ -256,7 +278,7 @@ runtime prefill compute layout matches the sampling-group layout. If a model
 uses `sampling_dp > 1` but does not expose a row-sharded batched-prefill input
 contract, batched prefill must fall back to sequential prefill for correctness.
 
-**Trace invalidation**: Changing `force_argmax_sampling` state invalidates captured traces. Force-argmax is triggered when callers pass k=1, p=1.0, temp=1.0 (note: p=1.0 means "no top-p filtering", distinct from the internal initialization default of p=0). `SamplingGenerator.reset_sampling_params` handles this.
+**Trace invalidation**: Changing `force_argmax_sampling` (or `full_vocab_sampling`) state invalidates captured traces. Force-argmax is triggered when callers pass k=1, p=1.0, temp=1.0 (note: p=1.0 means "no top-p filtering", distinct from the internal initialization default of p=0). `SamplingGenerator.reset_sampling_params` handles this.
 
 ## Future Work
 

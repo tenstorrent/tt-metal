@@ -17,6 +17,7 @@ from models.common.sampling._utils import (
     topk_would_route_to_large_indices,
     upper_power_of_2,
 )
+from models.common.sampling.full_vocab import FULL_VOCAB, batch_route, classify_rows, noise_weights
 from models.common.sampling.tt_log_probs import LogProbsCalculator, LogProbsResult
 from models.common.sampling.vocab_padding import (
     build_invalid_vocab_mask,
@@ -137,6 +138,10 @@ class TTSampling(LightweightModule):
         num_gather_links: Number of links to use for all-gather operations (optional)
         sampling_memory_config: Memory configuration for sampling tensors (optional)
         k, p, temp: Initial sampling parameters (tensors of size max_batch_size)
+        full_vocab_device_sampling (args, optional, default False): build the exact full-vocabulary path
+            (tt_gumbel.GumbelSampler), which reset_params selects for batches of greedy rows and rows without a
+            top-k / top-p filter (see full_vocab.py). Optional companions: full_vocab_sampling_cores (noise cores
+            per device, default 32) and full_vocab_sampling_seed (base seed of the noise, default fresh entropy).
 
     Note:
         Uses persistent buffers when CCL supports line_all_gather (llama3_70b_galaxy),
@@ -477,6 +482,91 @@ class TTSampling(LightweightModule):
         self.grammar_bitmask_tensor = None
         # Constant [0...31] shift vector used to unpack every int32 word in parallel.
         self.grammar_bitmask_arange = None
+
+        # Exact full-vocabulary sampling (Gumbel-max), opt-in. reset_params selects it per batch.
+        self._full_vocab_sampling = False
+        self._full_vocab_fallback_warned = False
+        self.full_vocab_sampler = (
+            self._create_full_vocab_sampler(args) if getattr(args, "full_vocab_device_sampling", False) else None
+        )
+
+    def _create_full_vocab_sampler(self, args):
+        """GumbelSampler on this mesh, on cores disjoint from ttnn.sampling's lane cores (the top-k path relies on
+        their PRNG state being identical across devices; the full-vocab noise is seeded per vocab shard)."""
+        from models.common.sampling.tt_gumbel import DEFAULT_NUM_CORES, GumbelSampler
+
+        if self.max_batch_size != 32:
+            raise ValueError(
+                f"full-vocab device sampling samples 32 rows per sampling group, got max_batch_size={self.max_batch_size}"
+            )
+        if self._sampling_sub_core_grids is not None:
+            lane_cores = self._sampling_sub_core_grids
+        else:
+            lane_cores = ttnn.num_cores_to_corerangeset(
+                self.max_batch_size, self.mesh_device.compute_with_storage_grid_size(), row_wise=True
+            )
+        cluster_axis = self._get_sampling_cluster_axis()
+
+        def gather(tensor):
+            return self._perform_all_gather(
+                tensor,
+                dim=3,
+                cluster_axis=cluster_axis,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                num_links=self.num_gather_links,
+            )
+
+        return GumbelSampler(
+            self.mesh_device,
+            vocab_size=self.vocab_size,
+            padded_vocab_size=self.padded_vocab_size,
+            cluster_shape=self.cluster_shape,
+            sampling_all_gather_axis=self.sampling_all_gather_axis,
+            sampling_dp=self._sampling_dp,
+            param_dims=self._greedy_col_dims(),
+            core_pool=self.sub_core_grids,
+            exclude_cores=lane_cores,
+            num_cores=getattr(args, "full_vocab_sampling_cores", DEFAULT_NUM_CORES),
+            all_gather=gather,
+            seed=getattr(args, "full_vocab_sampling_seed", None),
+        )
+
+    @property
+    def full_vocab_enabled(self) -> bool:
+        """The model built the exact full-vocabulary path (args.full_vocab_device_sampling)."""
+        return self.full_vocab_sampler is not None
+
+    @property
+    def full_vocab_sampling(self) -> bool:
+        """The current batch samples on the exact full-vocabulary path. Changing it between decode steps invalidates
+        captured traces, so SamplingGenerator keys its trace slots on it."""
+        return self._full_vocab_sampling
+
+    def _select_full_vocab(self, raw_k, k, p, temp, request_seeded: bool) -> bool:
+        """Whether the full-vocab path takes this batch; uploads its per-row noise weights when it does.
+
+        raw_k: top-k as the caller passed it (format_sampling_params(clamp_top_k=False) keeps "no top-k" as 0
+        and k > max_top_k as is); k, temp: after _normalize_device_params.
+        """
+        if self.full_vocab_sampler is None:
+            return False
+        raw_k = torch.as_tensor(raw_k).reshape(-1).tolist()
+        k = torch.as_tensor(k).reshape(-1).tolist()
+        p = torch.as_tensor(p, dtype=torch.float32).reshape(-1).tolist()
+        temp = torch.as_tensor(temp, dtype=torch.float32).reshape(-1).tolist()
+        # Rows the normalization made greedy (temp == 0) are greedy whatever top-k they asked for.
+        k_rows = [1 if kn == 1 else kr for kr, kn in zip(raw_k, k)]
+        kinds = classify_rows(k_rows, p, temp, self.vocab_size)
+        if not batch_route(kinds, request_seeded=request_seeded, log_probs=self.log_probs_calculator.enable_log_probs):
+            if FULL_VOCAB in kinds and not self._full_vocab_fallback_warned:
+                logger.warning(
+                    "A batch mixes rows without a top-k filter with top-k / top-p rows, request seeds or log-probs: "
+                    f"it samples from the top {self.max_top_k} candidates. Route such batches to host sampling."
+                )
+                self._full_vocab_fallback_warned = True
+            return False
+        self.full_vocab_sampler.set_weights(noise_weights(kinds, temp))
+        return True
 
     def enable_device_grammar(self) -> None:
         """Allocate persistent packed-mask inputs before any trace is captured."""
@@ -871,8 +961,13 @@ class TTSampling(LightweightModule):
         num_logprobs: int | list[int] = None,
         empty_slots: list[int] | None = None,
         log_probs_enable_temperature: list[bool] | None = None,
+        request_seeded: bool = False,
     ):
-        """Update sampling parameters (k, p, temperature, logprobs) dynamically."""
+        """Update sampling parameters (k, p, temperature, logprobs) dynamically.
+
+        ``request_seeded``: some row carries an explicit request seed, which the full-vocab path does not follow.
+        """
+        raw_k = k
         k, temp = self._normalize_device_params(k, temp)
         if log_probs_enable_temperature is None:
             enable_temperature = torch.zeros_like(temp, dtype=torch.bool)
@@ -893,7 +988,10 @@ class TTSampling(LightweightModule):
             enable_log_probs, num_logprobs=num_logprobs, empty_slots=empty_slots
         )
         self._force_argmax_sampling = self._is_force_argmax_sampling(k, p, temp)
-        if not self._force_argmax_sampling:
+        self._full_vocab_sampling = not self._force_argmax_sampling and self._select_full_vocab(
+            raw_k, k, p, temp, request_seeded
+        )
+        if not self._force_argmax_sampling and not self._full_vocab_sampling:
             # When _sampling_dp > 1, create multi-device host tensors so
             # copy_host_to_device_tensor writes per-row shards correctly.
             if self._sampling_dp > 1:
@@ -1134,6 +1232,12 @@ class TTSampling(LightweightModule):
                 )
             )
             x = self._apply_grammar_bitmask(x)
+
+        if self._full_vocab_sampling:
+            # Exact draw over the whole vocabulary (padded ids are never read, so no invalid-vocab mask). Greedy
+            # rows of the batch take the plain argmax. No log-probs: such batches stay on the top-k path.
+            self.tt_log_probs = None
+            return self.full_vocab_sampler(x, tt_out_tok), None
 
         if self._force_argmax_sampling:
             logger.info("Forcing argmax sampling")
