@@ -57,6 +57,27 @@ _MAX_CONTEXT = 1048576
 _TP = 4  # QB2 mesh (1, 4)
 
 
+def _bucket_extra_bytes(max_seqs: int) -> tuple:
+    """(buckets, DRAM bytes per chip) the decode buckets beyond max_num_seqs take (QWEN4_DECODE_BUCKETS): per extra
+    bucket stack its own small tensors (QWEN4_BUCKET_BASE_GB), plus one GR weight copy per extra GR layout variant
+    (QWEN4_BUCKET_GR_GB; B <= 8 stacks share the ng16x variant under QWEN4_BUCKET_XL=1). Measured: doc/AB_buckets.md"""
+    env = os.environ.get("QWEN4_DECODE_BUCKETS", "").strip()
+    bks = sorted({int(x) for x in env.split(",") if x.strip()} | {max_seqs}) if env else [max_seqs]
+    xl = os.environ.get("QWEN4_BUCKET_XL", "1") == "1"
+
+    def variant(b, top):
+        if b > 16:
+            return "ng32h2"
+        if b > 8:
+            return "ng32x"
+        return "ng16x" if (b >= 5 or (xl and not top)) else "ng16"
+
+    var = {variant(b, b == max_seqs) for b in bks}
+    base = float(os.environ.get("QWEN4_BUCKET_BASE_GB", "0.1"))
+    gr = float(os.environ.get("QWEN4_BUCKET_GR_GB", "0.72"))
+    return bks, int(((len(bks) - 1) * base + (len(var) - 1) * gr) * 1e9)
+
+
 def _mesh_tp():
     mesh = os.environ.get("MESH_DEVICE", "P300x2")
     return {"P300x2": 4, "P150x4": 4, "T3K": 8, "N300": 2, "P300": 2}.get(mesh, _TP)
@@ -136,6 +157,10 @@ class Qwen4TTForCausalLM:
                 extra = seqs * (GC.N_GDN // GC.N_QSA) * GC.VB
                 m["align_extra_tokens"] = extra
                 m["pool_tokens"] = max(0, (m["pool_tokens"] - extra) // GC.VB * GC.VB)
+            bks, bb = _bucket_extra_bytes(seqs)
+            if bb:  # the extra decode buckets' stacks come out of the pool
+                m["bucket_extra_gb"], m["buckets"] = bb / 1e9, bks
+                m["pool_tokens"] = max(0, (m["pool_tokens"] - bb // int(m["kv_bytes_per_token"])) // GC.VB * GC.VB)
             logger.info(f"Qwen4 DRAM plan (measured, per chip): {m}")
             if max_model_len and m["pool_tokens"] < int(max_model_len):
                 raise ValueError(f"KV pool {m['pool_tokens']} tokens < max_model_len {max_model_len} ({m})")
