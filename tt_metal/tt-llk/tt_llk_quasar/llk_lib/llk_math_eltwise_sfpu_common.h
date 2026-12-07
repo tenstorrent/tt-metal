@@ -130,7 +130,7 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
  * A face is 16 Dest rows, so with ITERATIONS == 8 consecutive faces are consecutive replays and RC (all 4 faces) or
  * R (faces 0-1) is one run of replays with no face advance. C (faces 0 and 2) and any other ITERATIONS advance per
  * face with the same carriage-return SETRWC as @ref _llk_math_eltwise_sfpu_apply_vector_mode_. Any other mode
- * replays one face.
+ * replays one face. The per-face RC/R path is reached only when ITERATIONS < 8; no caller uses it today.
  *
  * @note The caller's init must program the ADDR_MOD that the recorded SFPSTORE uses with an auto-increment of
  *       SFP_ROWS (2) Dest rows. This helper cannot check it, and a kernel with a different stride mis-addresses every
@@ -145,6 +145,7 @@ template <int ITERATIONS, std::uint32_t REPLAY_START, std::uint32_t REPLAY_LEN>
 inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(const VectorMode vector_mode)
 {
     static_assert(ITERATIONS > 0, "at least one replay per face");
+    static_assert(ITERATIONS * SFP_ROWS <= FACE_R_DIM, "a replay group must stay inside one face");
     constexpr bool faces_contiguous = (ITERATIONS * SFP_ROWS == FACE_R_DIM);
     const auto replay_face          = [](const int replays)
     {
