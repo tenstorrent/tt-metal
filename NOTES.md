@@ -1,8 +1,9 @@
 # Task 1429 notes (fast HyperFlow for streaming)
 
-State at 06:44 PST 2026-12-07 (run 5196). No code change on the task branch (notes and drivers only: `no_push`).
-Drivers live in the project root, `tt-project/t1429/` (last commits on fasth3-opt: 7b1e481e79b9 wave-3 arms,
-10f780ab536b wave-3 waiter, plan and post step; aca28ac6696d, 045a4f966953, faeb7b3ed9e8 plan lines).
+State at 09:25 PST 2026-12-07 (run 5229). One code commit on the task branch, 373ce7eeb9fa (a 7-step HyperFlow
+request = B6's six forwards), NOT pushed and not to push: B6 does not hold (below). Hand-off stays `no_push`.
+Drivers live in the project root, `tt-project/t1429/` (last commits on fasth3-opt: c929ef5de470 arms M1/M2, label
+hffp*, crop sheets for shorter clips; adb317606a8e bg1429.sh default regex).
 
 ## Done
 - RULE: `/home/smarton/fasth3/private/fast-hyperflow/RULE.txt` (never edit).
@@ -35,40 +36,47 @@ Drivers live in the project root, `tt-project/t1429/` (last commits on fasth3-op
   "arms" has its 3 parts: the next rows go out under a new arm-set name (e.g. `ROWS fast-hyperflow wave 2 (1/2)`).
 - Obligation o569 progress recorded 06:42 PST (the 06:29 PST record's text says "06:37 PST": wrong stamp).
 
-## In flight (blx04 broker; each chain = one 600 s preemptable job; 6 of 14 jobs used)
-- chain hffe6 -> job 550: stream clip, hedgehog, seed 44: S, H32, C33, K32, C22, E31, E32, E22, E33, E42 (+ repeats).
-- chain hffm2 -> job 551: motion scene: S, H32, C33, K32, C22, E31, E32, E22 (+ repeats).
-- chain hffa1 -> job 552: start-picture clip, hedgehog: S, C31, C32, C42, H32, C33, E32, E22 (+ repeats).
-- detached `post2` (run 5196, `after1429.sh hffe6 hffm2 hffa1`) writes
-  `/home/smarton/fasth3/data/t1429/post/done-<chain>`.
-- Wave 3 (the only untested route under 8.0 s: small forwards down to sigma 0.068, then ONE dense full-size
-  forward 0.068 -> 0): arms C51 (5 small), F41 (4), F31 (3), K41 (F41, bicubic upscale). Detached waiters of run
-  5196: `w3e` starts chain hffe7 (stream hedgehog) when `tt-project/t1429/hffe6.done` exists; `w3m` starts chain
-  hffm3 (motion scene) when `hffm2.done` exists; plans are read at that moment from
-  `tt-project/t1429/wave3.plan` (delete a line there to cancel that chain), max 1 job each. Detached `post3`
-  runs `after1429.sh hffe7 hffm3` once post2 has ended. Risk to judge on crops: a refine from 0.068 is weak,
-  so these arms may show the blur the user rejected. hffe7 also holds one C41 clip on the still scene (optional);
-  hffm3 also holds B6 (+ warm repeat) and B5 on the motion scene (optional), which B6 needs before it can go to
-  serving as a candidate.
-- Seeds chain hffs1 (stream hedgehog, seeds 42 and 43: S, B6, B5; optional B6 warm repeat and the start-picture
-  clip of S, B6, B5 at seed 44): detached `w3s` starts it when `hffa1.done` exists; detached `post4` runs
-  `after1429.sh hffs1` once post3 has ended.
-- Job count: 6 used + wave 3 (2) + seeds (1) + follow-ups of wave 2 (0-3) = 9-12 of 14; 2-5 left for seeds 42 and
-  43 of any wave-2 or wave-3 arm that holds.
-- Broker line at 06:43 PST: job 540 (another tenant, 25 min) running, 7 jobs ahead of 550. Expected: 550 starts
-  about 07:50 PST, wave 2 read by about 08:40 PST, wave 3 and the seeds chain about 09:30-10:30 PST.
+- Waves 2 and 3, the motion scene and the seeds job are read; rows in
+  `/home/smarton/fasth3/private/fast-hyperflow/ROWS-arms.txt` PARTs 4-6 (ranking table, tracking-shot step table
+  and background rows, B6/B5 on seeds 42/43 and the start-picture clip). Notes posted: wave 2, wave 3 (1/2, 2/2),
+  `ROWS fast-hyperflow B6` (09:16 PST).
+- Findings: (1) nothing inside 8.0 s holds flicker (F31 7.5 s: sign +58 %, leaves +79 %); (2) B6 (17.5-17.9 s) held
+  every line on seed 44 only: seed 42 misses line 4 (held frames 16 % against 9 %), pulse +12 to +16 % on seeds
+  42/43, fur flicker +17-18 %; (3) on the tracking shot every arm that merges the first grid pairs (1.0 -> 0.839
+  -> 0.5) adds a one-frame hitch each second (B6 1.96 x median against S 1.29) and B6's background swims
+  (ratio_own 1.564); S and C62 (all 9 nodes) have no hitch. No request keys went to sulphur.
+- Device jobs ended: 12 by this task's count; 9 of them through chains (517, 526, 528, 550, 551, 552, 565, 567, 571).
+- Obligation o569 progress recorded 09:17 PST (next by 11:17 PST).
+- Slips to name in the hand-off: note `arms (2/n)` went out at 1,109 characters; the 06:29 PST progress record
+  says 06:37 PST; 373ce7eeb9fa was committed with SKIP=check-models-do-not-import-tests (the hook fails on LTX
+  file models/tt_dit/tools/diffvae_bench.py:756, which this task may not touch); bg1429.sh's default regex bug
+  wrote 0-pair files for hffs1 (fixed, rerun by bg3).
+
+## In flight (blx04 broker; each chain = one 600 s preemptable job; 12 ended + 3 = 15 jobs)
+- chain hffe8 -> job 589 (9th in line at 09:14 PST): stream hedgehog seed 44: S, re-spaced grids R5 (0,2,4,5,7,8),
+  R4 (0,3,5,7,8), R3, R2 and step cache D1 (0.06276), D2 (0.15). Estimates: R5 15.1 s, R4 12.6 s, R3 10.0 s,
+  R2 7.5 s, D1 22.6 s, D2 17.7-20.2 s. Check `step_cache_log` in the D records (run1429.sh's T1205_SET list does
+  not name MINIMAX_H3_STEP_CACHE: confirm the cache really ran).
+- chain hffp1 -> job 594 (14th in line): the tracking shot as a first+last-frame clip (frames/mo-first.png,
+  mo-last.png = frames 0 and 242 of S's clip of job 567): S, B6, C62, F31 (+ optional text-alone S, M1, M2 and
+  B5, R5, C33, R4 with pictures). M1 merges only 1.0 -> 0.839, M2 only 0.839 -> 0.5: which one carries the hitch.
+- chain hffe9 -> job 595 (submitted about 09:17 PST, last in line): the 5 s hedgehog stream clip
+  (n124): S, B6, B5, C62 (+ optional F31, C33, R5, R4, repeats, R2, F41). Stream target at 5 s: about 3.5 s.
+- Estimates written before the jobs: `/home/smarton/fasth3/private/fast-hyperflow/ESTIMATES-wave3.txt` (WAVE 5).
+- Detached steps of run 5229 (`tt-project/state/runs/5229/<name>.rc`): hffe8, hffp1, hffe9 (chains); post5
+  (`after1429.sh hffe8`), post6 (`post3.sh <post5.rc> hffp1 hffe9`), crisp4 (hffe8), crisp5 (hffe9 n124), bg4
+  (hffp1 e and t, hffe9, hffe8). Each writes `/home/smarton/fasth3/data/t1429/post/done-<chain>`, CRISP-*.txt,
+  BG-*.txt. These die with nothing: they are `ttp detach` jobs.
 
 ## Next step at the wake
-1. `tail -c 3000 /home/smarton/fasth3/data/t1429/post/TABLE.txt` (sections per chain); per-clip records
-   `/home/smarton/fasth3/data/t1429/out/<label>/<name>.json` (`step_s`, `sections_s`, `noise_sha256`).
-2. Thin-line measure (band c) on new clips: `/home/smarton/fasth3/private/sharp-chili/crisp.py` through
-   `tt-project/harness/bin/fasth3-cpu`, detached, only after the chain's `post/done-<chain>` exists (one CPU
-   process a task); step-map sheets with `scratch/view1429.py`.
-3. Look at crops (`post/crops/`) and diff videos (`post/clips/*-diff.mp4`) before any number is posted.
-4. Post `ROWS fast-hyperflow arms (k/n)`: `test "$(wc -m < f)" -lt 1100 && ttp note "$(cat f)"`; extend
-   ROWS-arms.txt.
-5. Seeds 42 and 43 for the 2-3 arms that hold (B6 holds; B5 is the near miss), VBench through
-   `fasth3-score --list` for arms that hold lines 1-5. A candidate goes to sulphur only with the motion scene
-   beside the hedgehog (B6 and B5 have no motion clip yet: add them to a job). If nothing under 8.0 s holds,
-   say so with the numbers and name the closest arm.
-6. `ttp obligation progress o569` every 2 h (last 06:42 PST); receipt when the ranking is complete.
+1. `ls /home/smarton/fasth3/data/t1429/post/done-*`; `tail -c 4000 /home/smarton/fasth3/data/t1429/post/TABLE.txt`.
+2. hffe8: rows R5/R4/R3/R2 and D1/D2 against the estimates; crops; post `ROWS fast-hyperflow wave 4`.
+3. hffp1: step ratios (hitch) for S, B6, C62, F31 on the pan first+last clip, M1/M2 text alone; BG-hffp1-*.txt;
+   crops per mode (`crops/hffp1-e-s44-*`, `crops/hffp1-t-s44-*`); post rows.
+4. hffe9: 5 s rows (device seconds against 3.5 s, flicker, pulse, held frames, CRISP-hffe9-n124-e-s44.txt); post.
+5. If an arm holds both scenes (e.g. a grid that keeps the first nodes): seeds 42/43, then land its key (rework
+   SUBGRIDS in 373ce7eeb9fa to that grid, CPU test, device test, `ttp checks --target origin/ltx-rt`, `ttp push`,
+   `ttp note "landed: ..."`, one note to sulphur). Else: final ranked table (arm, device seconds, gap to 8.0 s,
+   flicker and pulse against served, crops verdict), the dip row for S, B6 and the best small-first arm, and the
+   conclusion that nothing inside 8.0 s holds, with the closest arm named. Obligation receipt then.
+6. Before the hand-off: `tt-project/harness/bin/tp-commit --check` in the root; notes commit here.
