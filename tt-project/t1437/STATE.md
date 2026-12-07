@@ -13,12 +13,13 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
 ## Reference render, cell ref-s44: RUNS
 - Box yyz2-d26u02 (machine change 7800), folder /home/smarton/fasth3-ref1437, authors' code (ComfyUI), float32,
   26 threads on cores 6-31, start noise of the device twins (291b63a011ae4d3c / 52374fc7a3026b0c), one forward a piece.
-- Started 06:50. Forwards 1 and 2 kept (4,165.6 s and 4,167.6 s; pieces about 4,181 s), forward 2 ended 09:10.
+- Started 06:50. Forwards 1-3 kept (4,165.6 / 4,167.6 / 4,215.1 s; pieces 4,216 / 4,181 / 4,227 s), forward 3 ended 10:21.
   Estimate: forward 8 ends about 16:15, clip on blx04 about 16:45; conservative 18:00.
 - Look: `bash tt-project/t1437/bfstat1437.sh`; wait probe: `bash tt-project/t1437/probe1437.sh render`.
-- Run 5258 (10:12): render alive (driver pid alive, forward 3 running since 09:10, 26 threads); watcher alive, saw the box
-  at 10:10. `probe1437.sh final` now also ends the wait when no forward row or result came for 125 minutes
-  (a forward takes 70): a driver that died without a FAILED row is named, not read as running.
+- Run 5280 (11:22): Mystic is low priority (user msg 3815), not dropped: the render runs on, no new device job;
+  at its end the rows are posted in one run and the box folder removed. Render alive (forward 4 since 10:21),
+  watcher alive (saw the box 11:16). `probe1437.sh final` reads the watcher's copy of the per-forward rows and
+  ends the wait on FINAL, WAKE, a gone watcher, a box unseen for 100 min or no new row for 125 min.
 
 ## Device twins on blx04, cells dev-S-s44 and dev-O-s44: RENDERED, EXPORTED, READ BY EYE, ROWS POSTED (09:32)
 - dev-S-s44: label mys, job 563, Euler, serving's base matmul (AGMM balanced, FF_UP lofi, SDPA lofi, QKV hifi2).
