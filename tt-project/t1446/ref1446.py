@@ -86,6 +86,10 @@ ap.add_argument("--height", type=int, default=256)
 ap.add_argument("--width", type=int, default=448)
 ap.add_argument("--num-frames", type=int, default=124, help="the official pipeline takes 120 to 360 (5 to 15 s)")
 ap.add_argument("--image", default=None, help="start frame: the fl2va workflow, as the authors' generate_fl2va.py")
+ap.add_argument("--last-image", default=None,
+                help="task 1446, 124-frame render: the last frame of a first+last request (the authors' `last_image`)")
+ap.add_argument("--text-only", action="store_true",
+                help="task 1446: run the conditioner (text encoder over prompt and keyframes), keep text-state.pt, stop")
 ap.add_argument("--threads", type=int, default=4)
 ap.add_argument("--lx-shift", type=float, default=6.0)
 ap.add_argument("--lift-min-duration", action="store_true",
@@ -220,7 +224,9 @@ def sha(tensor):
 prompt = Path(a.prompt_file).read_text()
 say(f"{a.which}: diffusers {diffusers.__version__}, torch {torch.__version__}, {a.threads} threads, "
     f"prompt sha256 {hashlib.sha256(prompt.encode()).hexdigest()[:16]} ({len(prompt)} chars), seed {a.seed}, "
-    f"{a.width}x{a.height}, {a.num_frames} frames, start frame {a.image}")
+    f"{a.width}x{a.height}, {a.num_frames} frames, start frame {a.image}, last frame {a.last_image}")
+if a.last_image and not a.image:
+    raise SystemExit("--last-image needs --image: the request is first+last")
 
 workflow = "fl2va" if a.image else "t2va"
 if a.which == "r1":
@@ -283,6 +289,18 @@ if a.image:
     call_kwargs["image"] = load_image(a.image)
     say(f"start frame {a.image}: {call_kwargs['image'].size}, sha256 "
         f"{hashlib.sha256(Path(a.image).read_bytes()).hexdigest()[:16]}")
+if a.last_image:
+    call_kwargs["last_image"] = load_image(a.last_image)
+    say(f"last frame {a.last_image}: {call_kwargs['last_image'].size}, sha256 "
+        f"{hashlib.sha256(Path(a.last_image).read_bytes()).hexdigest()[:16]}")
+# what the conditioning was made from: the text encoder sees the keyframes, so a state made from the start picture
+# alone must not serve a first+last request
+text_made_from = dict(
+    prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+    image_sha256=hashlib.sha256(Path(a.image).read_bytes()).hexdigest() if a.image else None,
+    last_image_sha256=hashlib.sha256(Path(a.last_image).read_bytes()).hexdigest() if a.last_image else None,
+    num_frames=a.num_frames, height=a.height, width=a.width,
+)
 
 # ---- text encoder ----
 # The conditioning is kept beside the outputs, so a relaunch after a later failure does not load the encoder again.
@@ -290,6 +308,10 @@ text_state = out / "text-state.pt"
 if text_state.exists():
     from diffusers.modular_pipelines.modular_pipeline import PipelineState
 
+    if a.last_image:
+        made = json.loads((out / "text-state.json").read_text()) if (out / "text-state.json").exists() else None
+        if made != text_made_from:
+            raise SystemExit(f"text-state.pt was not made from this first+last request: {made} against {text_made_from}")
     state = PipelineState(**torch.load(text_state, weights_only=False))
     say(f"conditioning read from {text_state.name}; state keys {sorted(state.values)}")
 else:
@@ -304,8 +326,13 @@ else:
     say(f"conditioned in {time.time() - t:.0f}s; state keys {sorted(state.values)}")
     progress(stage="text", seconds=round(time.time() - t, 1))
     torch.save(dict(values=state.values, kwargs_mapping=state.kwargs_mapping), text_state)
+    (out / "text-state.json").write_text(json.dumps(text_made_from, indent=1) + "\n")
     del conditioner
     gc.collect()
+if a.text_only:
+    say(f"--text-only: {text_state} kept (sha256 {hashlib.sha256(text_state.read_bytes()).hexdigest()[:16]}); stopping here")
+    (out / "TEXT-DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S %Z") + "\n")
+    sys.exit(0)
 
 # ---- the rest: transformer, VAEs ----
 t = time.time()
@@ -418,8 +445,10 @@ _randn = before_denoise.randn_tensor
 
 def recording_randn(*args, **kwargs):
     value = _randn(*args, **kwargs)
-    # the official draw order: the start frame's conditioning noise first (fl2va only), then video, then audio
-    order = ("condition", "video", "audio") if a.image else ("video", "audio")
+    # the official draw order: one conditioning noise per keyframe first (fl2va: the start frame, then the last frame
+    # of a first+last request), then video, then audio
+    order = (("condition", "condition2") if a.last_image else ("condition",)) if a.image else ()
+    order += ("video", "audio")
     name = order[len(draws)] if len(draws) < len(order) else f"draw{len(draws) + 1}"
     if a.noise_dir:
         # task 1420: the start noise the ltx-rt tree's own call makes for this seed, in place of the authors' draw
@@ -599,7 +628,7 @@ else:  # an exabox node: the lossless frames are the record, post1420.sh encodes
 record = dict(
     which=a.which, diffusers=diffusers.__version__, torch=torch.__version__, threads=a.threads, seed=a.seed,
     height=a.height, width=a.width, num_frames=a.num_frames, frames=len(video), recipe=recipe, workflow=workflow,
-    image=a.image, replay_only=a.replay_only,
+    image=a.image, last_image=a.last_image, text_made_from=text_made_from, replay_only=a.replay_only,
     min_duration_official=MIN_DURATION_OFFICIAL, min_duration_lifted=a.lift_min_duration, memory_gb=memory(),
     noise_dir=a.noise_dir, noise_given=noise_given, sdpa_chunk_gb=a.sdpa_chunk_gb,
     sdpa_chunked_calls=[dict(query=q, key=k, rows=r) for q, k, r in sdpa_seen],
