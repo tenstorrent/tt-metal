@@ -30,6 +30,9 @@ training_config:
     epsilon: 0.2
     # Divide the token sum by completions * max_completion_length, so a long completion gets no smaller per-token weight.
     loss_type: "dr_grpo"
+    # "ppo-is" or "decoupled-tis"; tis_cap is the cap C of decoupled-tis (see GRPO_TRAINER.md, Importance sampling).
+    importance_sampling: "ppo-is"
+    tis_cap: 2.0
     per_device_train_batch_size: 8
     num_iterations: 1
     gradient_accumulation_steps: 8    # 8 x 8 = 64 completions = 8 prompts x 8
