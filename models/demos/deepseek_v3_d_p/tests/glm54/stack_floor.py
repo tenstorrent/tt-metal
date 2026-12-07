@@ -318,20 +318,35 @@ def run_reference(config, weights, x: torch.Tensor, chunk: int):
 # file per key. The key is a SHA-256 over everything the result depends on, so any change misses (and recomputes)
 # instead of reusing a stale result: the tier-1 weights' provenance (generator, seed, gate seeds), the config, the
 # input rows' bytes, the chunk size, the taps, the torch version, the MoE implementation the reference mirrors
-# (moe_block_enabled, which MOE_IMPL can switch), and the source of every module of the reference package, of
-# tt/moe_impl.py and of the weight generators. The whole reference package is hashed, not only the modules GLM-5.4
-# imports, so a change elsewhere in it costs a recompute but a new dependency can never leave a stale entry. Bump
-# STACK_REF_CACHE_VERSION for a change the key cannot see. One entry is ~0.75 GB (six bf16 taps of 10240 x 6144).
+# (moe_block_enabled, which MOE_IMPL can switch), and the source of every module the reference result or the tier-1
+# weights depend on (_KEY_SOURCES: the whole reference package, the DeepSeek-V3 reference it imports, the weight
+# generators and the tt modules they read). test_glm54_stack_floor checks that every models/** module this file
+# loads is either keyed or allow-listed as not computing the reference, so a new dependency fails that test rather
+# than leaving a stale entry. Bump STACK_REF_CACHE_VERSION for a change the key cannot see. One entry is ~0.75 GB
+# (six bf16 taps of 10240 x 6144). CI only reads the cache (stack_reference_streams).
 STACK_REF_CACHE_ENV = "TT_GLM54_STACK_REF_CACHE"
 STACK_REF_CACHE_VERSION = 1
-_REPO_MODELS = Path(__file__).resolve().parents[2]  # models/demos/deepseek_v3_d_p
-_KEY_SOURCES = (
-    _REPO_MODELS / "reference",
-    _REPO_MODELS / "tt" / "moe_impl.py",
-    _REPO_MODELS / "tests" / "glm54_weights.py",
-    _REPO_MODELS / "tests" / "glm_synthetic_weights.py",
-    Path(__file__).resolve(),
+_REPO_ROOT = Path(__file__).resolve().parents[5]
+_DSP = "models/demos/deepseek_v3_d_p"
+_KEY_SOURCES = tuple(
+    _REPO_ROOT / p
+    for p in (
+        f"{_DSP}/reference",
+        "models/demos/deepseek_v3/reference/configuration_deepseek.py",
+        "models/demos/deepseek_v3/reference/modeling_deepseek.py",  # MoEGate routes the GLM reference MoE
+        "models/demos/deepseek_v3/reference/reference_utils.py",
+        f"{_DSP}/tt/moe_impl.py",
+        f"{_DSP}/tt/mla/indexer.py",  # indexer_layer_is_reused shapes the generated weights
+        f"{_DSP}/tests/glm54_weights.py",
+        f"{_DSP}/tests/glm_synthetic_weights.py",
+        f"{_DSP}/tests/glm54/stack_floor.py",
+    )
 )
+
+
+def key_source_files() -> list[Path]:
+    """Every source file the cache key hashes, in hashing order."""
+    return [path for root in _KEY_SOURCES for path in (sorted(root.rglob("*.py")) if root.is_dir() else [root])]
 
 
 def _sha256(t: torch.Tensor) -> str:
@@ -353,10 +368,9 @@ def stack_reference_key(config, weights, x: torch.Tensor, chunk: int) -> str:
     ):
         h.update(part.encode())
         h.update(b"\0")
-    for root in _KEY_SOURCES:
-        for path in sorted(root.rglob("*.py")) if root.is_dir() else [root]:
-            h.update(str(path.relative_to(_REPO_MODELS)).encode())
-            h.update(path.read_bytes())
+    for path in key_source_files():
+        h.update(str(path.relative_to(_REPO_ROOT)).encode())
+        h.update(path.read_bytes())
     return h.hexdigest()[:32]
 
 

@@ -8,13 +8,18 @@ perturbed input moves only that site's input; each fault leaves the steps before
 after it; the reference is restored afterwards. The expected-failure split (accuracy.expect_known_failures) passes
 exactly the named failures and fails on any other or on a named one that stopped failing."""
 
+import copy
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import glm54_stack_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import loop as loop_ref
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import (
@@ -33,9 +38,11 @@ from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
     fault,
     reference_streams,
     site_errors,
+    stack_reference_key,
     step_names,
     teacher_forced,
 )
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
 
 SEQ, CHUNK = 24, 8  # three chunks, window 4: the carry crosses chunk boundaries
 CHUNKS = [(s, s + CHUNK) for s in range(0, SEQ, CHUNK)]
@@ -224,3 +231,63 @@ def test_reference_cache_is_read_only_in_ci(cached_reference, tmp_path, monkeypa
     assert cached_reference.streams() == 2  # outside CI the miss is stored (a pre-fill)
     monkeypatch.setenv("CI", "true")
     assert cached_reference.streams() == 2  # CI reads the pre-filled entry
+
+
+def test_reference_cache_key_changes_with_every_input(cached_reference, tmp_path, monkeypatch):
+    x, weights = cached_reference.x, cached_reference.weights
+    key = stack_reference_key(CONFIG, weights, x, CHUNK)
+    assert stack_reference_key(CONFIG, weights, x.clone(), CHUNK) == key
+    other_x = x.clone()
+    other_x[0, 5, 1] += 1
+    other_config = copy.deepcopy(CONFIG)
+    other_config.loop_window_format = "fp8" if getattr(CONFIG, "loop_window_format", None) != "fp8" else "bf16"
+    changed = {
+        "input bytes": stack_reference_key(CONFIG, weights, other_x, CHUNK),
+        "chunk": stack_reference_key(CONFIG, weights, x, CHUNK // 2),
+        "config": stack_reference_key(other_config, weights, x, CHUNK),
+        "provenance": stack_reference_key(CONFIG, SimpleNamespace(provenance={"seed": 4}), x, CHUNK),
+    }
+    source = tmp_path / "source.py"  # a keyed source file changes: the key changes
+    source.write_text("A = 1\n")
+    monkeypatch.setattr(stack_floor, "_REPO_ROOT", tmp_path)
+    monkeypatch.setattr(stack_floor, "key_source_files", lambda: [source])
+    before = stack_reference_key(CONFIG, weights, x, CHUNK)
+    source.write_text("A = 2\n")
+    sources_changed = stack_reference_key(CONFIG, weights, x, CHUNK) != before
+    monkeypatch.undo()
+    monkeypatch.setenv("MOE_IMPL", "ttmoe" if moe_block_enabled(GLM53Config) else "block")
+    changed["MoE implementation"] = stack_reference_key(CONFIG, weights, x, CHUNK)
+    assert sources_changed
+    assert [name for name, k in changed.items() if k == key] == []
+
+
+# models/demos/** modules stack_floor loads that cannot change the reference result or the tier-1 weights: device code
+# and its infrastructure, the accuracy bars, and the chunk constant (the chunk itself is in the key). Modules outside
+# models/demos are shared infrastructure, not model references.
+NOT_REFERENCE_SOURCES = (
+    "models/demos/common/prefill/",
+    "models/demos/deepseek_v3_b1/",
+    "models/demos/deepseek_v3_d_p/tt/",
+    "models/demos/deepseek_v3_d_p/utils/",
+    "models/demos/deepseek_v3_d_p/tests/glm54/accuracy.py",
+    "models/demos/deepseek_v3_d_p/tests/kda/kda_test_utils.py",
+)
+
+
+def test_reference_cache_key_covers_every_loaded_reference_module():
+    """Every models/demos/** module a fresh interpreter loads with stack_floor is either hashed into the cache key or listed
+    in NOT_REFERENCE_SOURCES; a new reference dependency fails here instead of leaving stale cache entries."""
+    root = stack_floor._REPO_ROOT
+    code = (
+        "import json, sys\n"
+        "import models.demos.deepseek_v3_d_p.tests.glm54.stack_floor\n"
+        "print(json.dumps(sorted({m.__file__ for m in list(sys.modules.values()) if getattr(m, '__file__', None)})))\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, check=True)
+    loaded = {Path(f).resolve() for f in json.loads(out.stdout.strip().splitlines()[-1])}
+    models = {str(p.relative_to(root)) for p in loaded if p.is_relative_to(root / "models" / "demos")}
+    keyed = {str(p.relative_to(root)) for p in stack_floor.key_source_files()}
+    unkeyed = sorted(f for f in models - keyed if not f.startswith(NOT_REFERENCE_SOURCES))
+    assert not unkeyed, f"modules the reference may depend on are not in the cache key (_KEY_SOURCES): {unkeyed}"
+    # The keyed tt modules are exceptions to the tt/ allow-list on purpose: each is read by the reference or weights.
+    assert {"models/demos/deepseek_v3_d_p/tt/moe_impl.py", "models/demos/deepseek_v3_d_p/tt/mla/indexer.py"} <= keyed
