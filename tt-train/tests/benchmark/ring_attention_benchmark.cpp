@@ -45,6 +45,8 @@ struct Config {
     bool reuse_forward_kv = false;
     bool profile_read = false;
     std::vector<std::string> shardings{"contiguous", "zigzag"};
+    std::vector<std::string> backwards{"two_pass"};
+    uint32_t cyclic_bt = 0U;
 };
 
 struct RunResult {
@@ -55,6 +57,7 @@ struct RunResult {
 
 RunResult run_sharding(
     CpSharding sharding,
+    ttml::core::distributed::CpBackwardKernel backward_kernel,
     const std::string& name,
     uint32_t seq,
     const Config& cfg,
@@ -97,7 +100,8 @@ RunResult run_sharding(
             /*mask=*/std::nullopt,
             ttml::metal::AttentionMaskType::Causal,
             cfg.reuse_forward_kv,
-            sharding);
+            sharding,
+            backward_kernel);
         tt::tt_metal::distributed::Synchronize(*device, std::nullopt);
         const auto t1 = std::chrono::steady_clock::now();
         tt::tt_metal::op_profiler::tracy_message(fmt::format("`TT_SIGNPOST: {}_s{}_bw_it{}`", name, seq, iter));
@@ -151,13 +155,17 @@ void run_sequence(const Config& cfg, uint32_t seq) {
     const auto do_host = ttml::test_utils::make_uniform_xarray<float>(q_shape, -1.0F, 1.0F, 4U);
 
     std::vector<std::pair<std::string, RunResult>> results;
-    for (const std::string& name : cfg.shardings) {
-        const CpSharding sharding = ttml::core::distributed::read_cp_sharding(name);
-        auto result = run_sharding(sharding, name, seq, cfg, q_host, k_host, v_host, do_host);
+    for (const std::string& sharding_name : cfg.shardings) {
+      for (const std::string& backward_name : cfg.backwards) {
+        const CpSharding sharding = ttml::core::distributed::read_cp_sharding(sharding_name);
+        const auto backward_kernel = ttml::core::distributed::read_cp_backward_kernel(backward_name);
+        const std::string name = sharding_name + "/" + backward_name;
+        auto result = run_sharding(sharding, backward_kernel, name, seq, cfg, q_host, k_host, v_host, do_host);
         fmt::print(
-            "[RING_ATTN_BENCH] cp_sharding={} S={} S_local={} fw_ms={:.2f} bw_ms={:.2f} fw_all={{{:.2f}}} "
+            "[RING_ATTN_BENCH] cp_sharding={} backward={} S={} S_local={} fw_ms={:.2f} bw_ms={:.2f} fw_all={{{:.2f}}} "
             "bw_all={{{:.2f}}}\n",
-            name,
+            sharding_name,
+            backward_name,
             seq,
             seq / ring_size,
             median(result.fw_ms),
@@ -165,14 +173,16 @@ void run_sequence(const Config& cfg, uint32_t seq) {
             fmt::join(result.fw_ms, ","),
             fmt::join(result.bw_ms, ","));
         results.emplace_back(name, std::move(result));
+      }
     }
 
-    if (cfg.check && results.size() == 2U) {
+    // Every run against the first.
+    for (size_t r = 1U; cfg.check && r < results.size(); ++r) {
         const auto& base = results[0].second;
-        const auto& other = results[1].second;
+        const auto& other = results[r].second;
         fmt::print(
             "[RING_ATTN_BENCH] check relative_l2({}, {}): out {:.2e} dQ {:.2e} dK {:.2e} dV {:.2e}\n",
-            results[1].first,
+            results[r].first,
             results[0].first,
             relative_l2(other.out, base.out),
             relative_l2(other.dq, base.dq),
@@ -193,7 +203,9 @@ int main(int argc, char** argv) {
     app.add_option("--head-dim", cfg.head_dim, "Head dimension");
     app.add_option("--iters", cfg.iters, "Timed iterations per CP sharding (after one untimed warm-up)");
     app.add_option("--cp-sharding", cfg.shardings, "CP shardings to run: contiguous, zigzag")->delimiter(',');
-    app.add_flag("--check", cfg.check, "Compare zig-zag against contiguous (outputs and gradients)");
+    app.add_option("--backward", cfg.backwards, "Backward kernels to run: two_pass, cyclic")->delimiter(',');
+    app.add_option("--cyclic-bt", cfg.cyclic_bt, "Cyclic backward block height in tiles (1, 2, 4); 0: the planner's");
+    app.add_flag("--check", cfg.check, "Compare every (sharding, backward) run against the first (outputs and gradients)");
     app.add_flag(
         "--reuse-forward-kv", cfg.reuse_forward_kv, "Backward reads the forward's K/V instead of shifting them again");
     app.add_flag("--profile-read", cfg.profile_read, "Read device profiler results after every (S, sharding)");
@@ -205,7 +217,8 @@ int main(int argc, char** argv) {
     ttml::ttnn_fixed::distributed::enable_fabric(static_cast<uint32_t>(mesh_shape.mesh_size()));
     ctx.open_device(mesh_shape);
     ctx.initialize_socket_manager(ttnn::distributed::SocketType::FABRIC);
-    ttml::test_utils::ring_sdpa::initialize_cp_parallelism_context();
+    ttml::test_utils::ring_sdpa::initialize_cp_parallelism_context(
+        {.cyclic_rows_per_block_tiles = cfg.cyclic_bt});
 
     for (const uint32_t seq : cfg.seqs) {
         run_sequence(cfg, seq);

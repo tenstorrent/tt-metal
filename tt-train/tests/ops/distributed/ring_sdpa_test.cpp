@@ -148,7 +148,8 @@ static void TestRingAttention(
     const float atol = 5e-1F,
     const ttml::core::distributed::CpSharding sharding = ttml::core::distributed::CpSharding::Contiguous,
     const std::optional<bool> reuse_forward_kv = std::nullopt,
-    const size_t kv_heads = 0U) {
+    const size_t kv_heads = 0U,
+    const std::optional<ttml::core::distributed::CpBackwardKernel> backward_kernel = std::nullopt) {
     using namespace ttml;
 
     auto* device = &autograd::ctx().get_device();
@@ -186,7 +187,8 @@ static void TestRingAttention(
         /*mask=*/std::nullopt,
         ttml::metal::AttentionMaskType::Causal,
         reuse_forward_kv,
-        sharding);
+        sharding,
+        backward_kernel);
 
     const auto gathered_output =
         ttml::test_utils::ring_sdpa::gather_cp_sequence(run.output->get_value(), cp_axis, sharding);
@@ -300,7 +302,10 @@ TEST_F(Mesh1x2RingSDPATest, LargerBatchSequenceBackward) {
 
 // A second backward over a retained graph must read the same K/V as the first, so each grad doubles exactly. With
 // re-shifted K/V the backward shifts K/V from CP4 on, which a second pass must not see.
-static void ExpectSecondBackwardDoublesGrads(const size_t seq_len, const ttml::core::distributed::CpSharding sharding) {
+static void ExpectSecondBackwardDoublesGrads(
+    const size_t seq_len,
+    const ttml::core::distributed::CpSharding sharding,
+    const std::optional<ttml::core::distributed::CpBackwardKernel> backward_kernel = std::nullopt) {
     using namespace ttml;
 
     auto* device = &autograd::ctx().get_device();
@@ -325,7 +330,8 @@ static void ExpectSecondBackwardDoublesGrads(const size_t seq_len, const ttml::c
         /*mask=*/std::nullopt,
         ttml::metal::AttentionMaskType::Causal,
         /*reuse_forward_kv=*/false,
-        sharding);
+        sharding,
+        backward_kernel);
     output->set_grad(to_device(shape));
 
     const auto grads = [&] {
@@ -350,7 +356,9 @@ static void ExpectSecondBackwardDoublesGrads(const size_t seq_len, const ttml::c
 // Backward with the forward's K/V handles must give the very same bits as re-shifting K/V:
 // a ring shift only moves data, so both paths feed identical tensors to the kernels.
 static void ExpectReuseMatchesReshiftBitExact(
-    const size_t seq_len, const ttml::core::distributed::CpSharding sharding) {
+    const size_t seq_len,
+    const ttml::core::distributed::CpSharding sharding,
+    const std::optional<ttml::core::distributed::CpBackwardKernel> backward_kernel = std::nullopt) {
     using namespace ttml;
 
     auto* device = &autograd::ctx().get_device();
@@ -379,7 +387,8 @@ static void ExpectReuseMatchesReshiftBitExact(
             /*mask=*/std::nullopt,
             ttml::metal::AttentionMaskType::Causal,
             reuse_forward_kv,
-            sharding);
+            sharding,
+            backward_kernel);
         output->set_grad(to_device(inputs[3]));
         output->backward();
         return std::array{
@@ -433,6 +442,60 @@ TEST_F(Mesh1x2RingSDPATest, ReuseMatchesReshiftBitExact) {
 
 TEST_F(Mesh1x2RingSDPATest, ZigZagReuseMatchesReshiftBitExact) {
     ExpectReuseMatchesReshiftBitExact(/*seq_len=*/256, ttml::core::distributed::CpSharding::ZigZag);
+}
+
+// ---------------------------------------------------------------- cyclic backward
+// The same checks with the backward on ring_cyclic_sdpa_bw (CpBackwardKernel::Cyclic): one fused launch per step,
+// accumulating on device. Graded against the host reference like the two-pass rows.
+constexpr auto kCyclic = ttml::core::distributed::CpBackwardKernel::Cyclic;
+
+TEST_F(Mesh1x2RingSDPATest, CyclicContiguousBackward) {
+    TestRingAttention(
+        /*batch=*/2,
+        /*num_heads=*/4,
+        /*seq_len=*/512,
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::Contiguous,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/0U,
+        kCyclic);
+}
+
+TEST_F(Mesh1x2RingSDPATest, CyclicZigZagBackward) {
+    TestRingAttention(
+        /*batch=*/2,
+        /*num_heads=*/4,
+        /*seq_len=*/512,
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/0U,
+        kCyclic);
+}
+
+TEST_F(Mesh1x2RingSDPATest, CyclicZigZagGroupedQueryBackward) {
+    TestRingAttention(
+        /*batch=*/2,
+        /*num_heads=*/8,
+        /*seq_len=*/512,
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/2U,
+        kCyclic);
+}
+
+TEST_F(Mesh1x2RingSDPATest, CyclicZigZagReuseMatchesReshiftBitExact) {
+    ExpectReuseMatchesReshiftBitExact(/*seq_len=*/256, ttml::core::distributed::CpSharding::ZigZag, kCyclic);
 }
 
 // Zig-zag rejects a non-causal mask and a local sequence that does not split into two tile-aligned halves.
@@ -560,4 +623,71 @@ TEST_F(SystemMeshRingSDPATest, ContiguousBackward) {
 
 TEST_F(SystemMeshRingSDPATest, ZigZagReuseMatchesReshiftBitExact) {
     ExpectReuseMatchesReshiftBitExact(seq_len_with_local(128U), ttml::core::distributed::CpSharding::ZigZag);
+}
+
+TEST_F(SystemMeshRingSDPATest, CyclicZigZagBackward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/4,
+        seq_len_with_local(128U),
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/0U,
+        kCyclic);
+}
+
+TEST_F(SystemMeshRingSDPATest, CyclicZigZagBackwardWithForwardKV) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/4,
+        seq_len_with_local(128U),
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/true,
+        /*kv_heads=*/0U,
+        kCyclic);
+}
+
+// Llama-8B's per-device attention at TP4 (8 query / 2 key heads, d 128), at a local length where the planner has a
+// choice of block heights (two chunks of 256 rows).
+TEST_F(SystemMeshRingSDPATest, CyclicZigZagGroupedQueryHeadDim128Backward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/8,
+        seq_len_with_local(512U),
+        /*head_dim=*/128,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/2U,
+        kCyclic);
+}
+
+TEST_F(SystemMeshRingSDPATest, CyclicZigZagSecondBackwardDoublesGrads) {
+    ExpectSecondBackwardDoublesGrads(
+        seq_len_with_local(128U), ttml::core::distributed::CpSharding::ZigZag, kCyclic);
+}
+
+TEST_F(SystemMeshRingSDPATest, CyclicContiguousBackward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/4,
+        seq_len_with_local(128U),
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::Contiguous,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/0U,
+        kCyclic);
 }

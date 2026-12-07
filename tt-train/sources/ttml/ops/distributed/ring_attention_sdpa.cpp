@@ -13,6 +13,7 @@
 #include "metal/common/const_utils.hpp"
 #include "metal/ops/ring_sdpa_bw/ring_sdpa_bw.hpp"
 #include "metal/ops/ring_sdpa_fw/ring_sdpa_fw.hpp"
+#include "ops/distributed/ring_attention_cyclic.hpp"
 #include "ops/distributed/ring_attention_utils.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
@@ -36,6 +37,9 @@ constexpr auto kFp32 = ttnn::DataType::FLOAT32;
 struct RingSpec {
     uint32_t ring_size = 0U;
     uint32_t cp_axis = 0U;
+    // The backward's kernels, from ContextParallelConfig at forward time.
+    core::distributed::CpBackwardKernel backward_kernel = core::distributed::CpBackwardKernel::TwoPass;
+    uint32_t cyclic_rows_per_block_tiles = 0U;
 };
 
 struct RingTensors {
@@ -120,6 +124,13 @@ void apply_ring_grads(const RingTensors& tensors, const RingGrads& accum, const 
         ttnn::typecast(ttnn::add(accum.value, ttnn::typecast(step0.value, kFp32)), tensors.value->get_value().dtype()));
 }
 
+// The cyclic backward's FP32 grads, rounded once to each input's dtype.
+void apply_cyclic_grads(const RingTensors& tensors, const CyclicRingGrads& grads) {
+    tensors.query->add_grad(ttnn::typecast(grads.query, tensors.query->get_value().dtype()));
+    tensors.key->add_grad(ttnn::typecast(grads.key, tensors.key->get_value().dtype()));
+    tensors.value->add_grad(ttnn::typecast(grads.value, tensors.value->get_value().dtype()));
+}
+
 // What the contiguous backward keeps from the forward.
 struct ContiguousSaved {
     RingTensors tensors;
@@ -194,6 +205,27 @@ void contiguous_backward(const ContiguousSaved& saved) {
     // u = rowsum(dO * O_global) is the global softmax-backward correction. Per-chunk contributions then sum to the
     // exact dQ/dK/dV. Feeding per-chunk O/lse here would bias dQ/dK (per-chunk u instead of global) — only dV would
     // come out right.
+    if (saved.ring.backward_kernel == core::distributed::CpBackwardKernel::Cyclic) {
+        apply_cyclic_grads(
+            saved.tensors,
+            cyclic_ring_backward(
+                {.query = saved.tensors.query->get_value(),
+                 .key = saved.tensors.key->get_value(),
+                 .value = saved.tensors.value->get_value(),
+                 .attn_output = saved.tensors.out->get_value(),
+                 .grad_output = saved.tensors.out->get_grad(),
+                 .lse = saved.lse,
+                 .k_last = saved.k_current,
+                 .v_last = saved.v_current,
+                 .k_steps = saved.k_steps,
+                 .v_steps = saved.v_steps,
+                 .ring_size = saved.ring.ring_size,
+                 .cp_axis = saved.ring.cp_axis,
+                 .mask_type = saved.mask_type,
+                 .sharding = core::distributed::CpSharding::Contiguous,
+                 .rows_per_block_tiles = saved.ring.cyclic_rows_per_block_tiles}));
+        return;
+    }
     const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(saved.lse);
     const RingGrads accum = contiguous_backward_ring_steps(saved, global_intermediates);
     const RingGrads step0 = ring_backward_step0(saved.tensors, global_intermediates, saved.ring, saved.mask_type);
@@ -507,8 +539,42 @@ void accumulate_zigzag_grads(const ZigZagGradBuffers& buffers, ZigZagGradAccum& 
     accum.value.second = ttnn::add(accum.value.second, ttnn::typecast(buffers.grad_V_chunk[1], kFp32));
 }
 
+// The zig-zag backward on the cyclic kernels: whole two-chunk tensors, one launch a step.
+void zigzag_backward_cyclic(const ZigZagSaved& saved) {
+    const auto whole = [](const std::vector<SeqHalves>& steps) {
+        std::vector<ttnn::Tensor> out(steps.size());
+        for (size_t s = 1U; s < steps.size(); ++s) {
+            out[s] = concat_seq(steps[s]);
+        }
+        return out;
+    };
+    const bool reuse = !saved.k_steps.empty();
+    apply_cyclic_grads(
+        saved.tensors,
+        cyclic_ring_backward(
+            {.query = saved.tensors.query->get_value(),
+             .key = saved.tensors.key->get_value(),
+             .value = saved.tensors.value->get_value(),
+             .attn_output = saved.tensors.out->get_value(),
+             .grad_output = saved.tensors.out->get_grad(),
+             .lse = concat_seq(saved.lse),
+             .k_last = reuse ? ttnn::Tensor() : concat_seq(saved.k_current),
+             .v_last = reuse ? ttnn::Tensor() : concat_seq(saved.v_current),
+             .k_steps = whole(saved.k_steps),
+             .v_steps = whole(saved.v_steps),
+             .ring_size = saved.ring.ring_size,
+             .cp_axis = saved.ring.cp_axis,
+             .mask_type = AttentionMaskType::Causal,
+             .sharding = core::distributed::CpSharding::ZigZag,
+             .rows_per_block_tiles = saved.ring.cyclic_rows_per_block_tiles}));
+}
+
 void zigzag_backward(const ZigZagSaved& saved) {
     using ttnn_fixed::distributed::RingShiftDirection;
+    if (saved.ring.backward_kernel == core::distributed::CpBackwardKernel::Cyclic) {
+        zigzag_backward_cyclic(saved);
+        return;
+    }
     const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(concat_seq(saved.lse));
     const ZigZagBackwardInputs in{
         .query = split_seq(saved.tensors.query->get_value()),
@@ -621,14 +687,20 @@ autograd::TensorPtr ring_attention_sdpa(
     const std::optional<autograd::TensorPtr>& mask,
     const AttentionMaskType mask_type,
     const std::optional<bool> reuse_forward_kv_requested,
-    const core::distributed::CpSharding cp_sharding) {
+    const core::distributed::CpSharding cp_sharding,
+    const std::optional<core::distributed::CpBackwardKernel> backward_kernel) {
     if (!autograd::ctx().is_parallelism_context_initialized() ||
         !autograd::ctx().get_parallelism_context().is_cp_enabled()) {
         return ttml::ops::scaled_dot_product_attention(query, key, value, mask);
     }
 
     const auto& pctx = autograd::ctx().get_parallelism_context();
-    const RingSpec ring{.ring_size = pctx.get_cp_size(), .cp_axis = pctx.get_cp_axis().value()};
+    const auto& cp_config = pctx.get_cp_config();
+    const RingSpec ring{
+        .ring_size = pctx.get_cp_size(),
+        .cp_axis = pctx.get_cp_axis().value(),
+        .backward_kernel = backward_kernel.value_or(cp_config.backward_kernel),
+        .cyclic_rows_per_block_tiles = cp_config.cyclic_rows_per_block_tiles};
     const bool reuse_forward_kv = reuse_forward_kv_requested.value_or(pctx.get_cp_config().reuse_forward_kv) &&
                                   autograd::ctx().get_gradient_mode() == autograd::GradMode::ENABLED &&
                                   autograd::any_requires_grad(query, key, value);

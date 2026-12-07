@@ -57,6 +57,8 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/pipeline_parallel_comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_sdpa.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_sdpa.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_cyclic.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_cyclic.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_utils.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/dropout_op.cpp
@@ -201,6 +203,13 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/sdpa_fw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/device/sdpa_fw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/device/sdpa_fw_program_factory.cpp
+    # Cyclic SDPA backward (one fused kernel over the cyclic schedule) and its ring step
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/cyclic_sdpa_bw/cyclic_sdpa_bw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/cyclic_sdpa_bw/device/cyclic_sdpa_bw_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/cyclic_sdpa_bw/device/cyclic_sdpa_bw_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_cyclic_sdpa_bw/ring_cyclic_sdpa_bw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_cyclic_sdpa_bw/device/ring_cyclic_sdpa_bw_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_cyclic_sdpa_bw/device/ring_cyclic_sdpa_bw_program_factory.cpp
     # Ring SDPA Forward (for ring attention / context parallelism)
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_fw/ring_sdpa_fw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_fw/device/ring_sdpa_fw_device_operation.cpp

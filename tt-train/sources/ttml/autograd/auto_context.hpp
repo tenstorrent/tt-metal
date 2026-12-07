@@ -12,6 +12,7 @@
 #include <unordered_map>
 
 #include "core/distributed/ccl_resources.hpp"
+#include "core/distributed/cp_backward_kernel.hpp"
 #include "core/distributed/cp_sharding.hpp"
 #include "core/distributed/socket_manager.hpp"
 #include "core/mesh_device.hpp"
@@ -28,6 +29,10 @@ struct ContextParallelConfig {
     // 2 * (cp_size - 2) K-sized tensors per device (see ops::distributed::ring_attention_sdpa).
     bool reuse_forward_kv = false;
     core::distributed::CpSharding sharding = core::distributed::CpSharding::Contiguous;
+    // Ring attention's backward kernels (see core::distributed::CpBackwardKernel).
+    core::distributed::CpBackwardKernel backward_kernel = core::distributed::CpBackwardKernel::TwoPass;
+    // Cyclic only: block height in tiles (1, 2 or 4); 0 lets ops::distributed::plan_cyclic_backward_blocks choose.
+    uint32_t cyclic_rows_per_block_tiles = 0U;
 };
 
 struct DistributedConfig {

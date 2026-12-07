@@ -43,6 +43,11 @@ set(SOURCES
     optimizers/sgd_test.cpp
     optimizers/adamw_test.cpp
     optimizers/muon_composite_test.cpp
+    ops/cyclic_schedule_test.cpp
+    ops/cyclic_schedule_device_test.cpp
+    ops/cyclic_transport_device_test.cpp
+    ops/cyclic_compute_device_test.cpp
+    ops/cyclic_sdpa_bw_device_test.cpp
     ops/newton_schulz_op_test.cpp
     ops/frobenius_normalize_test.cpp
     ops/k_split_gram_matmul_op_test.cpp

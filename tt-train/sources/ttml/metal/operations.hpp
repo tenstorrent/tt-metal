@@ -6,6 +6,8 @@
 
 #include "ops/all_gather_minimal_matmul_outer_dim_async/all_gather_minimal_matmul_outer_dim_async.hpp"
 #include "ops/cross_entropy_bw/cross_entropy_bw.hpp"
+#include "ops/cyclic_sdpa_bw/cyclic_sdpa_bw.hpp"
+#include "ops/ring_cyclic_sdpa_bw/ring_cyclic_sdpa_bw.hpp"
 #include "ops/cross_entropy_fw/cross_entropy_fw.hpp"
 #include "ops/frobenius_normalize/frobenius_normalize.hpp"
 #include "ops/gumbel_sample/gumbel_sample.hpp"

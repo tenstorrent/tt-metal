@@ -133,14 +133,14 @@ inline xt::xarray<float> permute_cp_order(
 }
 
 // CP on the first non-trivial axis of the open mesh, and TP on the second when there are two.
-inline void initialize_cp_parallelism_context() {
+inline void initialize_cp_parallelism_context(const autograd::ContextParallelConfig& cp_config = {}) {
     const auto shape = autograd::ctx().get_device().shape();
     uint32_t non_trivial_axes = 0U;
     for (uint32_t i = 0; i < shape.dims(); ++i) {
         non_trivial_axes += shape[i] > 1U ? 1U : 0U;
     }
     autograd::ctx().initialize_parallelism_context(
-        {.enable_ddp = false, .enable_tp = non_trivial_axes > 1U, .cp = autograd::ContextParallelConfig{}});
+        {.enable_ddp = false, .enable_tp = non_trivial_axes > 1U, .cp = cp_config});
 }
 
 // Joins the per-device CP shards of a (B, H, S_local, D) tensor and returns the sequence in sample order.
