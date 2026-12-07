@@ -14,7 +14,7 @@ void kernel_main() {
     constexpr uint32_t cb_in = get_compile_time_arg_val(0);
     constexpr uint32_t block_tiles = get_compile_time_arg_val(2);
     constexpr uint32_t page_bytes = get_compile_time_arg_val(6);
-    constexpr auto input_args = TensorAccessorArgs<11>();
+    constexpr auto input_args = TensorAccessorArgs<18>();
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t core_tiles = get_arg_val<uint32_t>(1);

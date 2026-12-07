@@ -9,7 +9,7 @@ void kernel_main() {
     constexpr uint32_t cb_zero = get_compile_time_arg_val(1);
     constexpr uint32_t block_tiles = get_compile_time_arg_val(2);
     constexpr uint32_t page_bytes = get_compile_time_arg_val(6);
-    constexpr auto out_args = TensorAccessorArgs<11>();
+    constexpr auto out_args = TensorAccessorArgs<14>();
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t core_tiles = get_arg_val<uint32_t>(1);

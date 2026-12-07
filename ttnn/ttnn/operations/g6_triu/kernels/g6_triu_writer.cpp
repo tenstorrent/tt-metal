@@ -35,14 +35,19 @@ void kernel_main() {
     constexpr uint32_t reader_nz_num = get_compile_time_arg_val(8);
     constexpr uint32_t share_den = get_compile_time_arg_val(9);
     constexpr auto edge_mask = static_cast<g6_triu::EdgeMask>(get_compile_time_arg_val(10));
-    constexpr auto output_args = TensorAccessorArgs<11>();
-    constexpr uint32_t elem_bytes = g6_triu::elem_bytes_of<page_bytes>();
+    constexpr uint32_t elem_bits = get_compile_time_arg_val(11);
+    constexpr uint32_t data_offset = get_compile_time_arg_val(12);
+    constexpr bool row_split = get_compile_time_arg_val(13) != 0;
+    constexpr auto output_args = TensorAccessorArgs<14>();
+    using Fmt = g6_triu::TileFmt<elem_bits, data_offset>;
+    static_assert(Fmt::page_bytes == page_bytes, "tile format does not match the page size");
     constexpr bool split_edges = edge_mask == g6_triu::EdgeMask::Split;
     constexpr bool needs_zero_page = reader_zero_num < share_den || split_edges;  // zero tiles / zero faces
     constexpr bool writes_nz = reader_nz_num < share_den || split_edges;
 
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
     const int32_t d = static_cast<int32_t>(get_common_arg_val<uint32_t>(1));
+    const uint32_t split = get_common_arg_val<uint32_t>(2);  // row-split threshold (row_split plans only)
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t core_tiles = get_arg_val<uint32_t>(1);
     const uint32_t walk_rot = get_arg_val<uint32_t>(2);  // R3 bank-stagger start (host: BANK_STAGGER)
@@ -69,7 +74,7 @@ void kernel_main() {
         // store_zero_tiles_block (independent of the reader: source is the core-local zero page)
         bool any_nonzero = false;
         for (uint32_t s = 0; s < n; ++s) {
-            if (g6_triu::classify(cursor.delta(d)) == g6_triu::TileClass::Zero) {
+            if (g6_triu::classify(g6_triu::tile_delta<row_split>(cursor, d, split)) == g6_triu::TileClass::Zero) {
                 if constexpr (reader_zero_num < share_den) {
                     if (!g6_triu::reader_owns<reader_zero_num, share_den>(zero_idx++)) {
                         noc_async_write_tile(cursor.t, output_accessor, zero_page_addr);
@@ -88,16 +93,16 @@ void kernel_main() {
                 const uint32_t block_addr = get_read_ptr(cb_input_tiles);
                 g6_triu::Walk c = block_start;
                 for (uint32_t s = 0; s < n; ++s) {
-                    const int32_t delta = c.delta(d);
+                    const int32_t delta = g6_triu::tile_delta<row_split>(c, d, split);
                     const g6_triu::TileClass cls = g6_triu::classify(delta);
                     const uint32_t slot = block_addr + s * page_bytes;
                     if (split_edges && cls == g6_triu::TileClass::Edge) {
-                        g6_triu::store_edge_half<page_bytes, 1>(slot, delta, zero_page_addr, output_accessor, c.t);
+                        g6_triu::store_edge_half<Fmt, 1>(slot, delta, zero_page_addr, output_accessor, c.t);
                     } else if (g6_triu::in_nz_share<edge_mask>(cls)) {
                         if (!g6_triu::reader_owns<reader_nz_num, share_den>(nz_idx++)) {
                             if constexpr (edge_mask == g6_triu::EdgeMask::Owner) {
                                 if (cls == g6_triu::TileClass::Edge) {
-                                    g6_triu::mask_edge_tile<elem_bytes>(slot, delta);
+                                    g6_triu::mask_tile<Fmt, row_split>(slot, c, delta, split);
                                 }
                             }
                             noc_async_write_tile(c.t, output_accessor, slot);

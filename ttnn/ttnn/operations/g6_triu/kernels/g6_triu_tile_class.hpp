@@ -131,13 +131,43 @@ FORCE_INLINE bool in_nz_share(TileClass cls) {
 
 constexpr uint32_t FACE_DIM = 16;
 
+// R4 element formats. A 32x32 tile page = data_offset bytes of shared exponents (block-float formats:
+// bfloat8_b / bfloat4_b carry one exponent byte per face row, 64 B) followed by 4 faces of 16x16 elements of
+// elem_bits each (32: float32 / int32 / uint32, 16: bfloat16, 8: bfloat8_b mantissa+sign, 4: bfloat4_b).
+// An element is zeroed by clearing its data bits: for block-float formats a zero sign+mantissa is +0.0 whatever
+// the shared exponent, so kept elements are never touched (bit copy) for every format.
+template <uint32_t ElemBits, uint32_t DataOffset>
+struct TileFmt {
+    static_assert(ElemBits == 4 || ElemBits == 8 || ElemBits == 16 || ElemBits == 32, "unsupported element width");
+    static constexpr uint32_t elem_bits = ElemBits;
+    static constexpr uint32_t data_offset = DataOffset;
+    static constexpr uint32_t face_row_bytes = FACE_DIM * ElemBits / 8;
+    static constexpr uint32_t face_bytes = FACE_DIM * face_row_bytes;
+    static constexpr uint32_t page_bytes = DataOffset + 4 * face_bytes;
+    static constexpr bool block_float = DataOffset != 0;
+};
+
+// Zero the first z (<= 16) elements of one face row at row_base.
+template <typename Fmt>
+FORCE_INLINE void zero_face_row_prefix(uint32_t row_base, uint32_t z) {
+    if constexpr (Fmt::elem_bits == 4) {
+        dataflow_kernel_lib::fill_l1_range<1>(row_base, z / 2, 0);
+        if (z & 1) {
+            // element 2k sits in the low nibble of byte k
+            volatile uint8_t* b = reinterpret_cast<volatile uint8_t*>(row_base + z / 2);
+            *b = *b & 0xF0;
+        }
+    } else {
+        constexpr uint32_t eb = Fmt::elem_bits / 8;
+        dataflow_kernel_lib::fill_l1_range<eb>(row_base, z * eb, 0);
+    }
+}
+
 // Zero the first z(r) = clamp(r - delta, 0, 32) elements of every row r in [r_begin, r_end) of one tile.
 // Faces: 0 = rows 0-15 / cols 0-15, 1 = rows 0-15 / cols 16-31, 2 = rows 16-31 / cols 0-15, 3 = rows 16-31 / cols
-// 16-31. ElemBytes is derived from the page size (single source: the host's page_bytes CT arg).
-template <uint32_t ElemBytes, uint32_t r_begin = 0, uint32_t r_end = TILE_DIM>
+// 16-31.
+template <typename Fmt, uint32_t r_begin = 0, uint32_t r_end = TILE_DIM>
 FORCE_INLINE void mask_edge_tile(uint32_t tile_addr, int32_t delta) {
-    constexpr uint32_t FACE_ROW_BYTES = FACE_DIM * ElemBytes;
-    constexpr uint32_t FACE_BYTES = FACE_DIM * FACE_ROW_BYTES;
     for (uint32_t r = r_begin; r < r_end; ++r) {
         int32_t z = static_cast<int32_t>(r) - delta;
         if (z <= 0) {
@@ -145,12 +175,25 @@ FORCE_INLINE void mask_edge_tile(uint32_t tile_addr, int32_t delta) {
         }
         const uint32_t zu = z >= static_cast<int32_t>(TILE_DIM) ? TILE_DIM : static_cast<uint32_t>(z);
         const uint32_t row_face = r < FACE_DIM ? 0 : 2;
-        const uint32_t row_base = tile_addr + row_face * FACE_BYTES + (r % FACE_DIM) * FACE_ROW_BYTES;
-        const uint32_t left = zu < FACE_DIM ? zu : FACE_DIM;
-        dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base, left * ElemBytes, 0);
+        const uint32_t row_base =
+            tile_addr + Fmt::data_offset + row_face * Fmt::face_bytes + (r % FACE_DIM) * Fmt::face_row_bytes;
+        zero_face_row_prefix<Fmt>(row_base, zu < FACE_DIM ? zu : FACE_DIM);
         if (zu > FACE_DIM) {
-            dataflow_kernel_lib::fill_l1_range<ElemBytes>(row_base + FACE_BYTES, (zu - FACE_DIM) * ElemBytes, 0);
+            zero_face_row_prefix<Fmt>(row_base + Fmt::face_bytes, zu - FACE_DIM);
         }
+    }
+}
+
+// R4 row-split mask (stock's int32 wrap of i + diagonal, see g6_triu.py): zero every element of in-tile rows
+// [0, nrows), keep the rest.
+template <typename Fmt>
+FORCE_INLINE void mask_rows_tile(uint32_t tile_addr, uint32_t nrows) {
+    for (uint32_t r = 0; r < nrows; ++r) {
+        const uint32_t row_face = r < FACE_DIM ? 0 : 2;
+        const uint32_t row_base =
+            tile_addr + Fmt::data_offset + row_face * Fmt::face_bytes + (r % FACE_DIM) * Fmt::face_row_bytes;
+        zero_face_row_prefix<Fmt>(row_base, FACE_DIM);
+        zero_face_row_prefix<Fmt>(row_base + Fmt::face_bytes, FACE_DIM);
     }
 }
 
@@ -163,11 +206,9 @@ FORCE_INLINE bool face_all_zero(uint32_t fr, uint32_t fc, int32_t delta) {
     return static_cast<int32_t>(FACE_DIM * fc + FACE_DIM - 1) - static_cast<int32_t>(FACE_DIM * fr) + delta < 0;
 }
 
-template <uint32_t ElemBytes>
+template <typename Fmt>
 FORCE_INLINE void mask_face(uint32_t tile_addr, uint32_t fr, uint32_t fc, int32_t delta) {
-    constexpr uint32_t FACE_ROW_BYTES = FACE_DIM * ElemBytes;
-    constexpr uint32_t FACE_BYTES = FACE_DIM * FACE_ROW_BYTES;
-    const uint32_t face_base = tile_addr + (2 * fr + fc) * FACE_BYTES;
+    const uint32_t face_base = tile_addr + Fmt::data_offset + (2 * fr + fc) * Fmt::face_bytes;
     for (uint32_t rr = 0; rr < FACE_DIM; ++rr) {
         // zeroed cols of this face row: clamp(r - delta - 16*fc, 0, 16)
         const int32_t z = static_cast<int32_t>(FACE_DIM * fr + rr) - delta - static_cast<int32_t>(FACE_DIM * fc);
@@ -175,41 +216,114 @@ FORCE_INLINE void mask_face(uint32_t tile_addr, uint32_t fr, uint32_t fc, int32_
             continue;
         }
         const uint32_t zu = z >= static_cast<int32_t>(FACE_DIM) ? FACE_DIM : static_cast<uint32_t>(z);
-        dataflow_kernel_lib::fill_l1_range<ElemBytes>(face_base + rr * FACE_ROW_BYTES, zu * ElemBytes, 0);
+        zero_face_row_prefix<Fmt>(face_base + rr * Fmt::face_row_bytes, zu);
     }
 }
 
-template <uint32_t page_bytes, uint32_t fr, typename Accessor>
+// Split halves are contiguous byte ranges only without an exponent section: the host never selects Split for a
+// block-float format (g6_triu_program_descriptor.compute_plan).
+template <typename Fmt, uint32_t fr, typename Accessor>
 FORCE_INLINE void store_edge_half(
     uint32_t slot, int32_t delta, uint32_t zero_page_addr, const Accessor& out, uint32_t page_id) {
-    constexpr uint32_t ElemBytes = page_bytes / (TILE_DIM * TILE_DIM);
-    constexpr uint32_t face_bytes = page_bytes / 4;
-    constexpr uint32_t half_off = fr * 2 * face_bytes;
-    const bool z0 = face_all_zero(fr, 0, delta);
-    const bool z1 = face_all_zero(fr, 1, delta);
-    if (!z0) {
-        mask_face<ElemBytes>(slot, fr, 0, delta);
-    }
-    if (!z1) {
-        mask_face<ElemBytes>(slot, fr, 1, delta);
-    }
-    if (z0 == z1) {
-        const uint32_t src = z0 ? zero_page_addr : slot + half_off;
-        noc_async_write(src, out.get_noc_addr(page_id, half_off), 2 * face_bytes);
-    } else {
-        noc_async_write(z0 ? zero_page_addr : slot + half_off, out.get_noc_addr(page_id, half_off), face_bytes);
-        noc_async_write(
-            z1 ? zero_page_addr : slot + half_off + face_bytes,
-            out.get_noc_addr(page_id, half_off + face_bytes),
-            face_bytes);
+    if constexpr (!Fmt::block_float) {  // never instantiated for block-float plans (host)
+        constexpr uint32_t face_bytes = Fmt::face_bytes;
+        constexpr uint32_t half_off = fr * 2 * face_bytes;
+        const bool z0 = face_all_zero(fr, 0, delta);
+        const bool z1 = face_all_zero(fr, 1, delta);
+        if (!z0) {
+            mask_face<Fmt>(slot, fr, 0, delta);
+        }
+        if (!z1) {
+            mask_face<Fmt>(slot, fr, 1, delta);
+        }
+        if (z0 == z1) {
+            const uint32_t src = z0 ? zero_page_addr : slot + half_off;
+            noc_async_write(src, out.get_noc_addr(page_id, half_off), 2 * face_bytes);
+        } else {
+            noc_async_write(z0 ? zero_page_addr : slot + half_off, out.get_noc_addr(page_id, half_off), face_bytes);
+            noc_async_write(
+                z1 ? zero_page_addr : slot + half_off + face_bytes,
+                out.get_noc_addr(page_id, half_off + face_bytes),
+                face_bytes);
+        }
     }
 }
 
-template <uint32_t page_bytes>
-constexpr uint32_t elem_bytes_of() {
-    constexpr uint32_t e = page_bytes / (TILE_DIM * TILE_DIM);
-    static_assert(e * TILE_DIM * TILE_DIM == page_bytes, "page must be a whole 32x32 tile");
-    return e;
+// R4 row-split classification (only compiled into the plan variant the host selects for stock's int32 wrap):
+// rows with global in-matrix index >= split are kept whole, rows below are zeroed whole (the diagonal itself
+// zeroes everything in that regime). Returns a delta that classify() maps to Keep / Zero / Edge; an Edge tile
+// zeroes its first rows_zeroed(tr, split) rows.
+FORCE_INLINE int32_t row_split_delta(uint32_t tr, uint32_t split) {
+    const uint32_t r0 = TILE_DIM * tr;
+    if (r0 >= split) {
+        return static_cast<int32_t>(TILE_DIM) - 1;  // Keep
+    }
+    if (r0 + TILE_DIM <= split) {
+        return -static_cast<int32_t>(TILE_DIM);  // Zero
+    }
+    return 0;  // Edge
+}
+
+FORCE_INLINE uint32_t rows_zeroed(uint32_t tr, uint32_t split) { return split - TILE_DIM * tr; }
+
+// R4 tile delta of a cursor: the diagonal classifier, or the row-split one in the wrap regime.
+template <bool row_split>
+FORCE_INLINE int32_t tile_delta(const TileCursor& c, int32_t d, uint32_t split) {
+    if constexpr (row_split) {
+        return row_split_delta(c.tr, split);
+    } else {
+        return c.delta(d);
+    }
+}
+
+// Mask one edge tile in place (whole tile), for either classifier.
+template <typename Fmt, bool row_split>
+FORCE_INLINE void mask_tile(uint32_t addr, const TileCursor& c, int32_t delta, uint32_t split) {
+    if constexpr (row_split) {
+        mask_rows_tile<Fmt>(addr, rows_zeroed(c.tr, split));
+    } else {
+        mask_edge_tile<Fmt>(addr, delta);
+    }
+}
+
+// R4 ROW_MAJOR input, tilized by the reader (the output is always TILE, as stock returns).
+//   Tile: the input is tiled, one page read per tile.
+//   Direct: every 16-element face-row segment is read straight into its face position (source and destination
+//           offsets agree modulo the NoC read alignment: 4-byte elements, or an L1-resident input).
+//   Staged: each 32-element tile row (2 face-row segments, contiguous in the source) is read into a row-major
+//           staging page, then rearrange_rm_tile moves the 64 segments into face order with local L1 reads.
+// A row of the matrix spans in_pages_per_row pages of in_page_bytes (one page when interleaved, the shard width
+// when width/block sharded); a 32-element tile row never straddles two pages (shard widths are tile multiples).
+enum class RmMode : uint32_t { Tile = 0, Direct = 1, Staged = 2 };
+
+template <typename Fmt, RmMode mode, uint32_t in_page_bytes, uint32_t pages_per_row, uint32_t Wt, typename Accessor>
+FORCE_INLINE void read_tile_rm(const Accessor& in, const TileCursor& c, uint32_t slot, uint32_t stage) {
+    constexpr uint32_t frb = Fmt::face_row_bytes;
+    const uint32_t row0 = (c.t / Wt) * TILE_DIM;  // global (batch-folded) row of the tile's first row
+    const uint32_t col_bytes = c.tc * 2 * frb;
+    const uint32_t page_col = col_bytes / in_page_bytes;
+    const uint32_t off = col_bytes - page_col * in_page_bytes;
+    for (uint32_t r = 0; r < TILE_DIM; ++r) {
+        const uint32_t page = (row0 + r) * pages_per_row + page_col;
+        if constexpr (mode == RmMode::Direct) {
+            const uint32_t dst = slot + (r / FACE_DIM) * 2 * Fmt::face_bytes + (r % FACE_DIM) * frb;
+            noc_async_read(in.get_noc_addr(page, off), dst, frb);
+            noc_async_read(in.get_noc_addr(page, off + frb), dst + Fmt::face_bytes, frb);
+        } else {
+            noc_async_read(in.get_noc_addr(page, off), stage + r * 2 * frb, 2 * frb);
+        }
+    }
+}
+
+template <typename Fmt>
+FORCE_INLINE void rearrange_rm_tile(uint32_t stage, uint32_t slot) {
+    constexpr uint32_t frb = Fmt::face_row_bytes;
+    for (uint32_t r = 0; r < TILE_DIM; ++r) {
+        const uint32_t dst = slot + (r / FACE_DIM) * 2 * Fmt::face_bytes + (r % FACE_DIM) * frb;
+        const uint64_t src = get_noc_addr(stage + r * 2 * frb);
+        noc_async_read(src, dst, frb);
+        noc_async_read(src + frb, dst + Fmt::face_bytes, frb);
+    }
 }
 
 }  // namespace g6_triu

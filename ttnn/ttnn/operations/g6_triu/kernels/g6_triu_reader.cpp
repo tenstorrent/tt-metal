@@ -23,6 +23,12 @@
 //                                 writer does the second half
 // BB-03: every reader write is retired (writes_flushed before a slot is refilled, write barrier at end).
 //
+// R4 (every ttnn.triu call): the tile format is a CT pair (elem_bits, data_offset) so float32 / int32 / uint32 /
+// bfloat8_b / bfloat4_b tiles mask their data bits in place; a ROW_MAJOR input is tilized here by reads
+// (rm_mode Direct: every 16-element face-row segment read straight into its tile position when the source and
+// destination keep the NoC read alignment; Staged: each 32-element tile row read into a row-major staging
+// page, then rearranged into face order with local L1->L1 reads); row_split selects stock's int32-wrap mask.
+//
 // Raw dataflow for the DRAM page loop: no kernel_lib helper reads interleaved pages by a computed
 // page list with a per-tile class skip (op_design.md "Helpers considered and rejected").
 
@@ -44,21 +50,31 @@ void kernel_main() {
     constexpr uint32_t reader_nz_num = get_compile_time_arg_val(8);
     constexpr uint32_t share_den = get_compile_time_arg_val(9);
     constexpr auto edge_mask = static_cast<g6_triu::EdgeMask>(get_compile_time_arg_val(10));
-    constexpr auto input_args = TensorAccessorArgs<11>();
+    constexpr uint32_t elem_bits = get_compile_time_arg_val(11);
+    constexpr uint32_t data_offset = get_compile_time_arg_val(12);
+    constexpr bool row_split = get_compile_time_arg_val(13) != 0;
+    constexpr auto rm_mode = static_cast<g6_triu::RmMode>(get_compile_time_arg_val(14));
+    constexpr uint32_t in_page_bytes = get_compile_time_arg_val(15);  // tile page (TILE) or row page (ROW_MAJOR)
+    constexpr uint32_t in_pages_per_row = get_compile_time_arg_val(16);
+    constexpr uint32_t cb_rm_staging = get_compile_time_arg_val(17);
+    constexpr auto input_args = TensorAccessorArgs<18>();
     constexpr auto output_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
-    constexpr uint32_t elem_bytes = g6_triu::elem_bytes_of<page_bytes>();
+    using Fmt = g6_triu::TileFmt<elem_bits, data_offset>;
+    static_assert(Fmt::page_bytes == page_bytes, "tile format does not match the page size");
     constexpr bool writes_zero = reader_zero_num > 0;
     constexpr bool split_edges = edge_mask == g6_triu::EdgeMask::Split;
     constexpr bool writes_nz = reader_nz_num > 0 || split_edges;
+    constexpr bool staged = rm_mode == g6_triu::RmMode::Staged;
 
     const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
     const int32_t d = static_cast<int32_t>(get_common_arg_val<uint32_t>(1));
     const uint32_t output_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t split = get_common_arg_val<uint32_t>(3);  // row-split threshold (row_split plans only)
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t core_tiles = get_arg_val<uint32_t>(1);
     const uint32_t walk_rot = get_arg_val<uint32_t>(2);  // R3 bank-stagger start (host: BANK_STAGGER)
 
-    const auto input_accessor = TensorAccessor(input_args, input_addr, page_bytes);
+    const auto input_accessor = TensorAccessor(input_args, input_addr, in_page_bytes);
     [[maybe_unused]] const auto output_accessor = TensorAccessor(output_args, output_addr, page_bytes);
 
     // prepare_zero_page (reader's own; only when it owns zero writes or split edge halves — BB-06: complete
@@ -68,6 +84,11 @@ void kernel_main() {
         dataflow_kernel_lib::prepare_zero_tile<cb_zero_tile_reader>();
         cb_wait_front(cb_zero_tile_reader, 1);
         zero_page_addr = get_read_ptr(cb_zero_tile_reader);
+    }
+
+    [[maybe_unused]] uint32_t staging_addr = 0;
+    if constexpr (staged) {
+        staging_addr = get_write_ptr(cb_rm_staging);  // reader-private scratch, never pushed
     }
 
     g6_triu::Walk cursor =
@@ -90,9 +111,14 @@ void kernel_main() {
         const uint32_t block_nz_idx = nz_idx;
         bool any_edge = false;
         for (uint32_t s = 0; s < n; ++s) {
-            const g6_triu::TileClass cls = g6_triu::classify(cursor.delta(d));
+            const g6_triu::TileClass cls = g6_triu::classify(g6_triu::tile_delta<row_split>(cursor, d, split));
             if (cls != g6_triu::TileClass::Zero) {
-                noc_async_read_tile(cursor.t, input_accessor, block_addr + s * page_bytes);
+                if constexpr (rm_mode == g6_triu::RmMode::Tile) {
+                    noc_async_read_tile(cursor.t, input_accessor, block_addr + s * page_bytes);
+                } else {
+                    g6_triu::read_tile_rm<Fmt, rm_mode, in_page_bytes, in_pages_per_row, tensor_w_tiles>(
+                        input_accessor, cursor, block_addr + s * page_bytes, staging_addr + s * page_bytes);
+                }
                 any_edge |= (cls == g6_triu::TileClass::Edge);
             }
             g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(cursor);
@@ -102,7 +128,7 @@ void kernel_main() {
         if constexpr (writes_zero) {
             g6_triu::Walk c = block_start;
             for (uint32_t s = 0; s < n; ++s) {
-                if (g6_triu::classify(c.delta(d)) == g6_triu::TileClass::Zero) {
+                if (g6_triu::classify(g6_triu::tile_delta<row_split>(c, d, split)) == g6_triu::TileClass::Zero) {
                     if (g6_triu::reader_owns<reader_zero_num, share_den>(zero_idx++)) {
                         noc_async_write_tile(c.t, output_accessor, zero_page_addr);
                     }
@@ -112,14 +138,26 @@ void kernel_main() {
         }
         noc_async_read_barrier();
 
+        // Staged ROW_MAJOR tilize: rearrange each read tile's row-major staging page into face order.
+        if constexpr (staged) {
+            g6_triu::Walk c = block_start;
+            for (uint32_t s = 0; s < n; ++s) {
+                if (g6_triu::classify(g6_triu::tile_delta<row_split>(c, d, split)) != g6_triu::TileClass::Zero) {
+                    g6_triu::rearrange_rm_tile<Fmt>(staging_addr + s * page_bytes, block_addr + s * page_bytes);
+                }
+                g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(c);
+            }
+            noc_async_read_barrier();
+        }
+
         // mask_edge_tiles_block (Reader placement: every edge tile, before the writer sees the block)
         if constexpr (edge_mask == g6_triu::EdgeMask::Reader) {
             if (any_edge) {
                 g6_triu::Walk c = block_start;
                 for (uint32_t s = 0; s < n; ++s) {
-                    const int32_t delta = c.delta(d);
+                    const int32_t delta = g6_triu::tile_delta<row_split>(c, d, split);
                     if (g6_triu::classify(delta) == g6_triu::TileClass::Edge) {
-                        g6_triu::mask_edge_tile<elem_bytes>(block_addr + s * page_bytes, delta);
+                        g6_triu::mask_tile<Fmt, row_split>(block_addr + s * page_bytes, c, delta, split);
                     }
                     g6_triu::advance<tensor_w_tiles, tensor_h_tiles, tile_stride>(c);
                 }
@@ -133,16 +171,16 @@ void kernel_main() {
             g6_triu::Walk c = block_start;
             uint32_t i = block_nz_idx;
             for (uint32_t s = 0; s < n; ++s) {
-                const int32_t delta = c.delta(d);
+                const int32_t delta = g6_triu::tile_delta<row_split>(c, d, split);
                 const g6_triu::TileClass cls = g6_triu::classify(delta);
                 const uint32_t slot = block_addr + s * page_bytes;
                 if (split_edges && cls == g6_triu::TileClass::Edge) {
-                    g6_triu::store_edge_half<page_bytes, 0>(slot, delta, zero_page_addr, output_accessor, c.t);
+                    g6_triu::store_edge_half<Fmt, 0>(slot, delta, zero_page_addr, output_accessor, c.t);
                 } else if (g6_triu::in_nz_share<edge_mask>(cls)) {
                     if (g6_triu::reader_owns<reader_nz_num, share_den>(i++)) {
                         if constexpr (edge_mask == g6_triu::EdgeMask::Owner) {
                             if (cls == g6_triu::TileClass::Edge) {
-                                g6_triu::mask_edge_tile<elem_bytes>(slot, delta);
+                                g6_triu::mask_tile<Fmt, row_split>(slot, c, delta, split);
                             }
                         }
                         noc_async_write_tile(c.t, output_accessor, slot);
