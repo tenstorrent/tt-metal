@@ -117,3 +117,13 @@ def test_ssm_reduce_output_dtype(H, W, in_dtype, out_dtype, device):
     passing_pcc, output_pcc = comp_pcc(ttnn.to_torch(actual).float(), expected, 0.999)
     logger.debug(f"Output pcc={output_pcc}")
     assert passing_pcc
+
+
+@pytest.mark.parametrize("tile", [[16, 32], [32, 16]])
+def test_ssm_1d_sum_reduce_rejects_non_default_tile(device, tile, expect_error):
+    # The kernels size and index input tiles as 32x32, so other tiles used to give wrong sums.
+    x = ttnn.from_torch(
+        torch.ones([1, 1, 32, 1024]), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile(tile), device=device
+    )
+    with expect_error(RuntimeError, "ssm_1d_sum_reduce supports only 32x32 tiles"):
+        ttnn.experimental.hc_sum_reduce(x)
