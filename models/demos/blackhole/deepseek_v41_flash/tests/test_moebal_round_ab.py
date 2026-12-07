@@ -1,0 +1,244 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Full 4x8 mesh, one boot: the 40-layer spec-decode round with forced real routes, the stock ids vs ids that emulate a
+decode expert layout (balance levers: in-column replicas, samecol placement, an LPT balance ceiling).
+
+The model and the adaptive runner set (k = 3 and 5) are built like tests/test_fusedec_round_prof.py (``_setup``). Every
+MoE layer of every runner takes persistent device ids / scores instead of its router output (the router program still
+runs). MB_ROUTES is an npz of moebal_emul.py: per k and draw s, ``off_k{k}_s{s}`` [L, B*(k+1), 6] and one array per
+variant whose ids rename every active expert to an expert of the sequential map on the chip the variant puts it on, so
+the stock moe_compute does the variant's per-chip work. The traces are captured once; an arm copies its ids into the
+same device tensors, then replays.
+
+Per runner and draw, the arms off, <variants> alternate MB_ALT times: verify logits + the round's read-back pack
+compared bit for bit with the first arm of the same ids (run-to-run determinism), then the unprofiled replay wall of M
+(the round), median of 3 x 20 replays after 3 warm ones. Results: FD_OUT/moebal_ab.json and MB_AB lines.
+Env: MB_ROUTES, MB_VARIANTS (default every variant of the npz), MB_SEEDS (draws, default 3), MB_ALT (default 3),
+MB_BUDGET_S (no new draw starts after this many seconds from the test start; 0 = no limit), MB_HOSTS_FILE / MB_AGENT
+(TIMED start / end lines around the timing loops), plus the FD_* variables of test_fusedec_round_prof.py except FD_ROUTES.
+"""
+
+import json
+import os
+import socket
+import statistics
+import time
+
+import numpy as np
+import pytest
+import torch
+
+import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tests import test_fusedec_round_prof as RP
+
+ROUTES = os.environ.get("MB_ROUTES", "")
+SEEDS = int(os.environ.get("MB_SEEDS", "3"))
+ALT = int(os.environ.get("MB_ALT", "3"))
+BUDGET_S = float(os.environ.get("MB_BUDGET_S", "0"))
+HOSTS = os.environ.get("MB_HOSTS_FILE", "")
+HOST_IP = os.environ.get("MB_HOST_IP", "10.82.97.43")
+AGENT = os.environ.get("MB_AGENT", "moebal")
+
+
+def _log(m):
+    print(m, flush=True)
+
+
+def _timed(what, end=False):
+    if not HOSTS:
+        return
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    line = (
+        f"{HOST_IP} {AGENT} {ts} TIMED end  {what}"
+        if end
+        else f"{HOST_IP} {AGENT} {ts} TIMED start  {what}; please defer builds / mocks"
+    )
+    with open(HOSTS, "a") as f:
+        f.write(line + "\n")
+
+
+def _eq(a, b):
+    if torch.is_tensor(a):
+        if a.dtype == torch.float32:
+            return torch.equal(a.view(torch.int32), b.view(torch.int32))
+        if a.dtype == torch.bfloat16:
+            return torch.equal(a.view(torch.int16), b.view(torch.int16))
+        return torch.equal(a, b)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _host(x):
+    if torch.is_tensor(x):
+        return x.clone()
+    if isinstance(x, (list, tuple)):
+        return type(x)(_host(v) for v in x)
+    return x
+
+
+class _Routes:
+    """persistent forced ids / scores of every MoE layer of one runner; ``set`` overwrites the ids in place (the traces
+    replay with the buffer addresses they captured)"""
+
+    def __init__(self, md, dec, ids0):
+        rows, cols = md.shape
+        self.md, self.n_rows = md, ids0.shape[1]
+        self.mapper = ttnn.ShardTensor2dMesh(md, dims=(0, None), mesh_shape=(rows, cols))
+        self.t_i = {}
+        self.held = []
+        for lid, layer, _ in dec.layers:
+            t_i = ttnn.from_torch(
+                self._rows(ids0[lid]),
+                device=md,
+                dtype=ttnn.uint16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=self.mapper,
+            )
+            # the scores of test_fusedec_round_prof._inject_routes (seeded per layer): only the ids differ between arms
+            sc = torch.rand(self.n_rows, 6, generator=torch.Generator().manual_seed(1000 + int(lid))) + 0.1
+            sc = (sc / sc.sum(1, keepdim=True)).to(torch.bfloat16).reshape(self.n_rows, 1, 1, 6)
+            t_s = ttnn.from_torch(
+                sc,
+                device=md,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=self.mapper,
+            )
+            self.t_i[lid] = t_i
+            self.held.append((t_i, t_s))
+            moe = layer.moe
+            orig = moe.forward
+
+            def fwd(h, h_tok, forced_routing=None, fold=None, ft_defer=False, _o=orig, _m=moe, _s=t_s, _i=t_i):
+                _m.gate.forward(h)  # the router program stays in the round
+                kw = {"ft_defer": True} if ft_defer else {}
+                return _o(h, h_tok, (_s, _i), fold=fold, **kw) if fold is not None else _o(h, h_tok, (_s, _i))
+
+            moe.forward = fwd
+
+    def _rows(self, ids):
+        return torch.from_numpy(np.ascontiguousarray(ids.astype(np.int32))).reshape(self.n_rows, 1, 1, 6)
+
+    def set(self, ids):
+        for lid, t_i in self.t_i.items():
+            host = ttnn.from_torch(
+                self._rows(ids[lid]), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.mapper
+            )
+            ttnn.copy_host_to_device_tensor(host, t_i)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", RP.PARAMS, indirect=True)
+@pytest.mark.timeout(10800)
+@torch.no_grad()
+def test_moebal_round_ab(mesh_device):
+    md = mesh_device
+    assert ROUTES, "MB_ROUTES: the npz of moebal_emul.py"
+    Z = dict(np.load(ROUTES))
+    out_dir = RP.OUT
+    os.makedirs(out_dir, exist_ok=True)
+    t_start = time.time()
+    gen, runner, X, base = RP._setup(md, None)
+    spec = gen.spec
+    runners = dict(spec.runners) if hasattr(spec, "runners") else {runner.k: runner}
+    master = spec.seedr if hasattr(spec, "seedr") else runner
+    have = sorted({k.split("_k")[0] for k in Z if not k.startswith(("pred_", "fb_"))} - {"off"})
+    variants = [v for v in os.environ.get("MB_VARIANTS", ",".join(have)).split(",") if v]
+    routes = {}
+    for k, r in runners.items():
+        assert Z[f"off_k{k}_s0"].shape[1] == r.U * r.n * md.shape[0], (k, Z[f"off_k{k}_s0"].shape, r.U, r.n)
+        routes[k] = _Routes(md, r.dec, Z[f"off_k{k}_s0"])
+    Xw = torch.cat([X, X[:, :1].repeat(1, 8)], dim=1)[:, :8]
+    _log(f"MB setup done: runners {sorted(runners)} base {base.tolist()} variants {variants} routes {ROUTES}")
+    t0 = time.time()
+    if getattr(master, "siblings", None):
+        master._capture_all(lambda nn: Xw[:, :nn], base)
+    else:
+        runner.capture(Xw[:, : runner.n], base)
+    _log(f"MB captured in {time.time() - t0:.0f} s")
+
+    res = dict(
+        meta=dict(
+            B=RP.B,
+            layers=RP.LAYERS,
+            max_ctx=RP.MAX_CTX,
+            base=base.tolist(),
+            variants=variants,
+            seeds=SEEDS,
+            alt=ALT,
+            routes=ROUTES,
+            host=socket.gethostname(),
+        )
+    )
+    ok_all = True
+    _timed(f"{AGENT} round A/B B={RP.B} variants {variants}")
+    try:
+        for k in sorted(runners):
+            r = runners[k]
+            dec = r.dec
+            Xr = Xw[:, : r.n]
+            r._ensure(base)
+            r._use(base)
+            snaps = r.snaps
+
+            def fresh():
+                dec.restore_states(snaps)
+                dec.set_force(r.n - 1)
+                r._feed(Xr, base)
+
+            for s in range(SEEDS):
+                if BUDGET_S > 0 and time.time() - t_start > BUDGET_S:
+                    _log(f"MB_SKIP k={k} s={s}: budget {BUDGET_S:.0f} s reached")
+                    res.setdefault("skipped", []).append(f"k{k}_s{s}")
+                    continue
+                arms = ["off"] + variants
+                walls = {v: [] for v in arms}
+                checks, ref = [], {}
+                for i, v in enumerate(arms * ALT):
+                    routes[k].set(Z[f"{v}_k{k}_s{s}"])
+                    fresh()
+                    ttnn.execute_trace(md, r.tid_a, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(md)
+                    lg = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(r.cur_logits)]
+                    fresh()
+                    ttnn.execute_trace(md, r.tid, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(md)
+                    p1 = _host(r._readback(r.pack_mono))
+                    if v not in ref:
+                        ref[v] = (lg, p1)
+                        chk = dict(arm=i, v=v, ref=True)
+                    else:
+                        chk = dict(arm=i, v=v, logits_bitexact=_eq(lg, ref[v][0]), pack_equal=_eq(p1, ref[v][1]))
+                        chk["pass"] = chk["logits_bitexact"] and chk["pack_equal"]
+                        ok_all &= chk["pass"]
+                    checks.append(chk)
+                    fresh()
+                    w = RP._wall(md, lambda: ttnn.execute_trace(md, r.tid, cq_id=0, blocking=False))
+                    walls[v].append(w)
+                    _log(f"MB_ARM k={k} s={s} {json.dumps(chk)} M {w:.4f}")
+                dec.restore_states(snaps)
+                med = {v: statistics.median(walls[v]) for v in arms}
+                pred = {v: float(Z[f"pred_{v}_k{k}_s{s}"].mean()) for v in arms}
+                rs = res[f"k{k}_s{s}"] = dict(
+                    n=r.n,
+                    T=r.U * r.n,
+                    bucket=str(r.cur_bucket),
+                    walls=walls,
+                    median=med,
+                    saving_ms={v: round(med["off"] - med[v], 4) for v in variants},
+                    pred_busiest=pred,
+                    checks=checks,
+                )
+                _log(
+                    f"MB_AB k={k} s={s} median {json.dumps({v: round(x, 4) for v, x in med.items()})} "
+                    f"saving {rs['saving_ms']} pred_busiest {json.dumps({v: round(x, 3) for v, x in pred.items()})}"
+                )
+                json.dump(res, open(os.path.join(out_dir, "moebal_ab.json"), "w"), indent=1)
+            routes[k].set(Z[f"off_k{k}_s0"])
+    finally:
+        _timed(f"{AGENT} round A/B B={RP.B}", end=True)
+    _log("MB_DONE ok=" + str(ok_all))
+    assert ok_all
