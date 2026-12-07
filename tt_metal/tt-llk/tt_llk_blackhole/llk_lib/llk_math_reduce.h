@@ -241,6 +241,10 @@ inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::Tens
         "Reduce narrow tile requires num_faces 1 or 2; num_faces=4 is full-width 32x32");
 
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    if constexpr (type == PoolType::MAX && dim == ReduceDim::REDUCE_ROW)
+    {
+        math::_configure_preserve_zero_flag_state_();
+    }
     // This must stay outside the MOP because sparse SDPA expects the math MOP and replay to stay the same, just to avoid one init
     if constexpr (dim == ReduceDim::REDUCE_COL && type == PoolType::MAX)
     {

@@ -512,7 +512,8 @@ inline void _llk_unpack_tilizeA_B_init_(
  * rows are unpacked (row by row via the MOP) into SrcA rows [16n, 16n + face_r_dim) so the full tile
  * sits contiguously in one bank, and data-valid is set only after the last face. SrcB is unpacked on every
  * face (face 0 repeated into each 16-row slot when @p reload_srcB, every face at its own 16-row offset otherwise).
- * This matches @ref _llk_math_reduce_, which clears SrcA/SrcB data-valid once per tile.
+ * This matches @ref _llk_math_reduce_, which clears SrcA/SrcB data-valid once per tile. The tile-level handoff
+ * trades some unpack/math overlap on 4-face tiles for far fewer bank handoffs.
  *
  * @tparam neginf_srcA: Clear SrcA to negative infinity before unpacking (e.g. for max-reduce).
  * @tparam reload_srcB: Reload SrcB once rather than incrementing its face each step.
