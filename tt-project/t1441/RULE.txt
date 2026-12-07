@@ -1,0 +1,40 @@
+RULE.txt of task 1441 (FastH3): Mystic as served, the control scene whose text agrees with its start picture.
+Written 2026-12-07 PST before any frame of this task's clips or of the base-model clips of step 2 was opened.
+Never rewritten; a later change is a dated addendum below a line, with its own sha256 in the notes.
+
+The reading under test (task 1418): served Mystic repaints or cuts a start-picture clip where the request text
+disagrees with the start picture.
+
+Clips: Mystic as served (fused file v1tm025, one pass, 8 forwards, serving's res_multistep step, shift 12, text
+alone, start-picture job, 10 s 243 frames 1344x768, tree ltx-rt f0920c13c067, blx04), start picture
+/home/smarton/fasth3/data/t1386/frames/ex1-first.png, seeds 44, 42 and 43, the start noise of task 1418's control
+clips (sha256 of the start noise equal per seed, or the pair is not read).
+  arm (a): the text of case ex1 with only its placement sentence rewritten to the picture's layout (the owl and the
+           car small at the shop doors); every other character of the text unchanged.
+  arm (b): the text of case ex1 as written (sha256 7a25fef858ea...).
+
+Measures, the ones of task 1418's control (RULE-1418-ADDENDUM-CONTROL.txt), per clip:
+  C1       largest whole-frame change: the largest mean absolute difference between a frame and the frame before it,
+           on our lossless frames, 0-255 scale.
+  kept_min /home/smarton/chat-run/bgkept.py on the raw export (x264 veryfast crf 17 mbtree=0, the one encode of
+           every clip here).
+A clip HOLDS when C1 is under 10 and kept_min is at least 0.50. Otherwise it MISSES.
+The camera path (swim.py), the still-pixel flicker of the sign text and the looks at frames 0, 14, 60, 120 and 242
+are rows beside the verdict. A look can turn a HOLDS into "holds by the numbers, not by the look" (a cut or a
+repaint seen that the two numbers do not catch), which then counts as a miss; a look never turns a MISSES into a hold.
+
+Verdict:
+  CONFIRMED  arm (a) holds on all three seeds, and arm (b) repeats the miss (it misses on at least one seed).
+  REFUTED    arm (a) misses on every seed on which arm (b) misses.
+  NOT DECIDED, rows only, the coordinator decides:
+             arm (a) misses on some seed but not on every seed arm (b) misses on; or arm (b) does not repeat the
+             miss (then this job does not reproduce task 1418's control and neither arm is read as evidence); or
+             the start noise differs; or a clip is missing.
+The sign-text flicker, sharpness and shimmer are not part of this verdict (no blur verdict is asked).
+
+Base models (step 2, clips found on disk only; none found is a valid row): the same C1 and kept_min on each 10 s
+start-picture clip of case ex1 from LightX2V or HyperFlow on base H3 with the text as written. "Base models do it
+too" is said only of a clip that misses by the same two lines; their tree, date, seed and noise differ from this
+job's, so that row is a side row and changes no verdict above.
+
+A miss or a refuted reading is posted as rows; nothing lands in serving or in the tree from this task.
