@@ -50,7 +50,9 @@ done
 if [ "${SNAPSHOT:-0}" = 1 ]; then
   REV=$(git -C $REPO rev-parse --short HEAD); SNAP=/home/ubuntu/bringup/snapshots/$REV
   if [ ! -d $SNAP/models ]; then mkdir -p $SNAP.tmp && git -C $REPO archive HEAD models/autoports/qwen_qwen4_35b_a3b | tar -x -C $SNAP.tmp \
-    && touch $SNAP.tmp/models/__init__.py $SNAP.tmp/models/autoports/__init__.py && mv $SNAP.tmp $SNAP; fi
+    && touch $SNAP.tmp/models/__init__.py $SNAP.tmp/models/autoports/__init__.py \
+    && ln -sfn /home/ubuntu/bringup/tt-metal/models/autoports/qwen_qwen4_35b_a3b/reference/data $SNAP.tmp/models/autoports/qwen_qwen4_35b_a3b/reference/data \
+    && mv $SNAP.tmp $SNAP; fi
   export PYTHONPATH=$SNAP:$PYTHONPATH; cd $SNAP; echo "[devjob] snapshot $SNAP" >&2
 fi
 START=$(date -u +%FT%TZ); COMMIT=$(git -C $REPO rev-parse --short HEAD)
