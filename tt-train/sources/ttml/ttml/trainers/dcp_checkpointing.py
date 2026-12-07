@@ -51,6 +51,9 @@ from ttml.distributed_checkpointing import _coordinator, _index
 logger = logging.getLogger(__name__)
 _AUTO_DIR = object()
 
+# The metrics SFTTrainer records itself: the train loss at each step, the validation loss at each validation.
+TRAINER_METRICS = ("train_loss", "val_loss")
+
 
 def recorded_metrics(trainer: Any) -> dict:
     """The trainer's ``metrics`` as a checkpoint records them: numpy scalars become Python numbers, for JSON."""
@@ -90,6 +93,19 @@ def select_checkpoints(
         measured.sort(key=lambda entry: entry[0], reverse=(mode == "max"))
         keep.update(step for _, step in measured[:keep_best])
     return keep
+
+
+def unrecorded_metric(trainer: Any, name: str) -> Optional[str]:
+    """Why no checkpoint can rank by metric *name*: it is neither one the trainer records itself (``train_loss``,
+    ``val_loss``) nor one in its ``metrics`` now, which a callback sets. None when it is one of those."""
+    recorded = set(TRAINER_METRICS) | set(getattr(trainer, "metrics", None) or {})
+    if name in recorded:
+        return None
+    return (
+        f"best_metric {name!r} is not a metric the trainer records ({', '.join(sorted(recorded))} so far): until a "
+        "callback sets it in trainer.metrics, no checkpoint ranks by it, so keep_best keeps none and only the newest "
+        "(and keep_last's) stay"
+    )
 
 
 def _stateful(loader: Any) -> Any:
@@ -171,7 +187,8 @@ class DcpCheckpointing:
         keep_best: Also keep this many with the best ``best_metric``, measured at their own step; the newest is always
             kept.
         best_metric: The name in the trainer's ``metrics`` that ranks checkpoints: ``val_loss`` (the default), or one
-            a callback sets.
+            a callback sets. One the trainer doesn't record by the first save is logged as a warning: no checkpoint
+            would rank by it.
         best_mode: ``"min"`` when lower is better, ``"max"`` otherwise.
     """
 
@@ -184,6 +201,7 @@ class DcpCheckpointing:
     best_mode: Literal["min", "max"] = "min"
     _warned_stateless_save: bool = field(default=False, init=False, repr=False, compare=False)
     _warned_stateless_load: bool = field(default=False, init=False, repr=False, compare=False)
+    _metric_checked: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.header, Mapping):
@@ -279,6 +297,10 @@ class DcpCheckpointing:
         rotate; returns the directory. *path* (the file name the trainer proposes) is ignored: a dcp checkpoint is a
         directory named by the step."""
         directory = self._save_impl(trainer, _AUTO_DIR)
+        if self.keep_best is not None and not self._metric_checked:
+            self._metric_checked = True  # at the first save
+            if (problem := unrecorded_metric(trainer, self.best_metric)) is not None:
+                logger.warning(problem)
         if self.keep_last is not None or self.keep_best is not None:
             self._rotate(trainer.config.checkpoint_dir, trainer.config.checkpoint_prefix, keep=directory)
         return directory
