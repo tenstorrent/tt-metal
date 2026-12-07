@@ -31,7 +31,13 @@ ENV_FOLD = "QWEN4_R1_FOLD"
 ENV_DEAD_FOLD = "QWEN4_MF_DEAD_FOLD"
 ENV_STREAM = "QWEN4_MOE_STREAM"
 ENV_STREAM_ROWS = "QWEN4_MOE_STREAM_ROWS"
-STREAM_ROWS_OK = (2, 4, 8, 16)
+STREAM_ROWS_OK = (
+    2,
+    4,
+    8,
+    16,
+    32,
+)  # rows the flag accepts; rows > mb.STREAM_MAX_ROWS (16, 32) run the STOCK block (D-253), said in the effective print
 FOLD_MAX_LIVE = 8
 OUTPUTS = (
     "idx",
@@ -69,7 +75,8 @@ def dead_fold_enabled() -> bool:
 def stream_enabled() -> bool:
     """``QWEN4_MOE_STREAM=1`` (default OFF; needs the fused front): the routed experts run as the K2 stream path (``fused/experts_stream/block.py``: gate|up + down on
     the front's L1 routing shards, the shared partial folded into the down program) instead of moe_compute + tilize + the R1 tail.  Needs ``QWEN4_MOE_STREAM_ROWS``
-    = the live rows (k + 1) B in (2, 4, 8, 16) and LoFi experts + the R1 trim (like R1).  No default-on before the audit and the in-situ A/B.
+    = the live rows (k + 1) B and LoFi experts + the R1 trim (like R1).  Only rows <= 8 run the stream path (D-253); rows 16 / 32 keep the stock block (``block_opts``).
+    No default-on before the audit and the in-situ A/B.
     """
     on = os.environ.get(ENV_STREAM, "0") == "1"
     if on and not enabled():  # never a silent stock fallback in a measured cell
@@ -101,12 +108,18 @@ def block_opts(live=None, rows=None) -> mb.BlockOpts:
             fused_front=True, front_partial="fp32", front_keep_stock=os.environ.get(ENV + "_KEEP_STOCK", "0") == "1"
         )
     if stream_enabled():
-        kw.update(
-            stream=True,
-            stream_rows=stream_rows(rows),
-            stream_drop_xrm=os.environ.get(ENV_STREAM + "_DROP_XRM", "0") == "1",
-            stream_only=os.environ.get(ENV_STREAM + "_ONLY", "0") == "1",
-        )
+        n = stream_rows(rows)
+        if (
+            n > mb.STREAM_MAX_ROWS
+        ):  # D-253: rows 16 is correct but slower than the stock block: the stock block runs (no stream weights built), the effective print says so
+            kw.update(stream_off_rows=n)
+        else:
+            kw.update(
+                stream=True,
+                stream_rows=n,
+                stream_drop_xrm=os.environ.get(ENV_STREAM + "_DROP_XRM", "0") == "1",
+                stream_only=os.environ.get(ENV_STREAM + "_ONLY", "0") == "1",
+            )
     return mb.BlockOpts(**kw)
 
 
@@ -121,6 +134,7 @@ def effective(blk) -> dict:
         stream_rows=int(s.rows) if s is not None else 0,
         stream_only=bool(blk.opts.stream_only),
         stream_drop_xrm=bool(blk.opts.stream_drop_xrm),
+        stream_off=int(blk.opts.stream_off_rows),
         trim_k=int(s.gu.trim_k) if s is not None else 0,
         front=blk.front is not None,
         r1=blk.tail is not None,
@@ -138,10 +152,13 @@ def report_effective(blk) -> dict:
     if key not in _REPORTED:
         _REPORTED.add(key)
         phase("moe_stream_effective", **eff)
-        if eff["stream"]:
+        if eff["stream"] or eff["stream_off"]:  # on, or requested and guarded off: "stream=off (rows 16)"
+            shown = {k: v for k, v in eff.items() if k != "stream_off"}
+            if eff["stream_off"]:
+                shown["stream"] = f"off (rows {eff['stream_off']})"
             print(
                 "moe_stream_effective: "
-                + " ".join(f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in eff.items()),
+                + " ".join(f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in shown.items()),
                 flush=True,
             )
     return eff

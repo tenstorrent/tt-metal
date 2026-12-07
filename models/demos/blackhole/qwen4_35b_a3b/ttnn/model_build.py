@@ -43,7 +43,13 @@ def r_mem():
     return ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
 
 
-STREAM_ROWS_OK = (2, 4, 8, 16)  # the live rows b2-moeblock's K2 stream experts are built for
+STREAM_ROWS_OK = (
+    2,
+    4,
+    8,
+    16,
+    32,
+)  # the live rows the flag accepts; the stream path itself runs rows <= 8 only (D-253): 16 / 32 keep the stock block (``moe_front_flag.block_opts``, said in the effective print)
 
 
 def moe_stream_on() -> bool:
@@ -52,8 +58,8 @@ def moe_stream_on() -> bool:
 
 
 def stream_rows(opts) -> int:
-    """The live rows of one MoE block for the stream experts: (k + 1) * B in the V2 / Vk lane round (``opts.mtp_lanes``; the MTP layer sees the same rows), B in plain decode.  Only {2, 4, 8, 16}: anything
-    else is a ValueError at build, never a silent stock fallback in a measured cell (B = 16 at k = 1 is 32 rows, B = 4 at k = 2 is 12).
+    """The live rows of one MoE block for the stream experts: (k + 1) * B in the V2 / Vk lane round (``opts.mtp_lanes``; the MTP layer sees the same rows), B in plain decode.  Only {2, 4, 8, 16, 32}: anything
+    else is a ValueError at build (B = 4 at k = 2 is 12 rows).  Rows 16 / 32 are accepted but run the STOCK block (D-253: the stream path loses at 16 rows), which the ``moe_stream_effective`` print states.
     """
     rows = (opts.mtp_k + 1) * opts.live if opts.mtp_lanes else opts.live
     if rows not in STREAM_ROWS_OK:

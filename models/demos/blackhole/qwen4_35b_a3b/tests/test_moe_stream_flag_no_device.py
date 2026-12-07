@@ -27,10 +27,10 @@ def test_on_rows_and_knobs(monkeypatch, expect_error):
     monkeypatch.setenv("QWEN4_MOE_STREAM_ONLY", "1")
     o = ff.block_opts(4, 8)
     assert o.stream and o.stream_rows == 8 and o.stream_only and not o.stream_drop_xrm and o.fused_front
-    assert ff.block_opts(8, 16).stream_rows == 16
+    assert ff.block_opts(8, 8).stream and ff.block_opts(2, 2).stream_rows == 2
     monkeypatch.setenv("QWEN4_MOE_STREAM_ROWS", "4")  # the env is only the override when the caller gives no rows
     assert ff.block_opts(2).stream_rows == 4
-    for bad in (1, 3, 12, 24, 32):  # rows the stream ops do not support raise: never a silent stock fallback
+    for bad in (1, 3, 12, 24):  # rows the stream ops do not support raise: never a silent stock fallback
         with expect_error(ValueError, "rows"):
             ff.block_opts(4, bad)
 
@@ -88,7 +88,7 @@ class _Blk:
     def __init__(self, stream, use_stream=True, rows=8, only=False):
         self.stream = SimpleNamespace(rows=rows, gu=SimpleNamespace(trim_k=9523)) if stream else None
         self.use_stream = use_stream and stream
-        self.opts = SimpleNamespace(stream_only=only, stream_drop_xrm=False)
+        self.opts = SimpleNamespace(stream_only=only, stream_drop_xrm=False, stream_off_rows=0)
         self.front, self.tail = object(), None
 
 
@@ -98,18 +98,25 @@ def test_effective_flags_report_once_per_set(monkeypatch, capsys):
     off = ff.report_effective(_Blk(False))
     assert not off["stream"] and off["stream_rows"] == 0 and off["front"] and not off["r1"]
     assert capsys.readouterr().out == ""  # OFF prints nothing new (no phase log either)
-    on = ff.report_effective(_Blk(True, rows=16, only=True))
+    on = ff.report_effective(_Blk(True, rows=8, only=True))
     assert on == dict(
-        stream=True, stream_rows=16, stream_only=True, stream_drop_xrm=False, trim_k=9523, front=True, r1=False
+        stream=True,
+        stream_rows=8,
+        stream_only=True,
+        stream_drop_xrm=False,
+        stream_off=0,
+        trim_k=9523,
+        front=True,
+        r1=False,
     )
     out = capsys.readouterr().out
     assert (
         out.count("moe_stream_effective:") == 1
-        and "stream_rows=16" in out
+        and "stream_rows=8" in out
         and "stream_only=1" in out
         and "trim_k=9523" in out
     )
-    ff.report_effective(_Blk(True, rows=16, only=True))  # the other 40 layers of the build: same set, silent
+    ff.report_effective(_Blk(True, rows=8, only=True))  # the other 40 layers of the build: same set, silent
     assert capsys.readouterr().out == ""
     assert not ff.report_effective(_Blk(True, use_stream=False))[
         "stream"
@@ -204,3 +211,27 @@ def test_set_dead_live_on_a_stream_block(expect_error):
         blk.set_dead_live(16)
     blk.use_front = False  # the stock chain runs: the caller keeps its fill matmul
     assert blk.set_dead_live(8) is False
+
+
+def test_rows_above_8_run_the_stock_block_and_say_so(monkeypatch, capsys, expect_error):
+    """D-253: the stream path is a rows <= 8 lever only (rows 16 = NBLK 2 loses to the stock block): the flag ON with 16 / 32 rows builds the STOCK block (no stream, no stream
+    weights, stream_only not applied), the effective print says ``off (rows N)``, and a MoeBlock asked for stream rows > 8 directly refuses before building anything.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_block as mb
+
+    ff._REPORTED.clear()
+    monkeypatch.delenv("QWEN4_PHASE_LOG", raising=False)
+    monkeypatch.setenv("QWEN4_MOE_STREAM", "1")
+    monkeypatch.setenv("QWEN4_MOE_STREAM_ONLY", "1")
+    for n in (16, 32):
+        o = ff.block_opts(8, n)
+        assert not o.stream and not o.stream_only and o.stream_off_rows == n and o.fused_front
+    assert ff.block_opts(4, 8).stream and ff.block_opts(4, 8).stream_off_rows == 0
+    blk = _Blk(False)
+    blk.opts = SimpleNamespace(stream_only=False, stream_drop_xrm=False, stream_off_rows=16)
+    eff = ff.report_effective(blk)
+    out = capsys.readouterr().out
+    assert not eff["stream"] and eff["stream_off"] == 16
+    assert "stream=off (rows 16)" in out and out.count("moe_stream_effective:") == 1
+    with expect_error(ValueError, "rows <= 8"):
+        mb.MoeBlock(None, None, None, 0, mb.BlockOpts(fused_front=True, stream=True, stream_rows=16))

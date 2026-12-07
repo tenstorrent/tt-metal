@@ -89,6 +89,9 @@ class BlockWeights:
         )
 
 
+STREAM_MAX_ROWS = 8  # D-253: the K2 stream path is a rows <= 8 (B = 4) lever only: at rows 16 (NBLK 2) it is correct but slower than the stock block (-12.3 us / layer on real routing)
+
+
 @dataclass(frozen=True)
 class BlockOpts:
     router_dtype: str = "bf16"  # router weights (bf8 flips ~near-tie experts: see RESULT.md)
@@ -116,6 +119,7 @@ class BlockOpts:
     stream: bool = False  # K2: the stream experts (``experts_stream/block.py``) replace moe_compute + tilize + the R1 tail (+ the front's x_rows); needs the fused front. DEFAULT OFF: audit + in-situ A/B before any default-on
     stream_drop_xrm: bool = False  # stream: the front does not write moe_compute's x rows (the stock fallback then runs the untilize op): False keeps the front IDENTICAL to the shipped one (the in-situ A/B), True = the final config
     stream_only: bool = False  # stream: the moe_compute weights are not uploaded (``FileExperts(stream_only)``): the stream copy is the only one; ``use_stream`` cannot be turned off
+    stream_off_rows: int = 0  # the stream was requested for this many live rows (> STREAM_MAX_ROWS) and is OFF (D-253): the stock block runs; read by the effective-flag print only
     stream_rows: int = 8  # live rows the stream ops compute, (k + 1) B in {2, 4, 8, 16}; the rows >= stream_rows of the block partial hold only the shared partial
 
 
@@ -184,6 +188,13 @@ class MoeBlock:
         routed_weights=None,
     ):
         """``routed_weights`` = (w0, w1, w2) ``[E, H, I]`` / ``[E, I, H]`` of THIS chip's slice for ``opts.stream`` (default: the host weights of ``experts``)."""
+        if (
+            opts.stream and opts.stream_rows > STREAM_MAX_ROWS
+        ):  # before anything is built: the model never builds the NBLK = 2 program (D-253)
+            raise ValueError(
+                f"BlockOpts.stream with {opts.stream_rows} rows: the stream path is a rows <= {STREAM_MAX_ROWS} lever only (D-253: rows 16 loses to the stock block); "
+                "moe_front_flag.block_opts turns it off for such builds"
+            )
         self.mesh, self.se, self.opts, self.chip = mesh, experts, opts, chip
         g = experts.geo
         cfg = g.cfg
