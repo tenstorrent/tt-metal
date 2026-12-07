@@ -1,6 +1,6 @@
 # Task 1429 notes (fast HyperFlow for streaming)
 
-State at 04:25 PST 2026-12-07 (run 5151). No code change on the task branch yet; drivers live in the project
+State at 05:15 PST 2026-12-07 (run 5184; nothing measured yet, `out/` empty). No code change on the task branch yet; drivers live in the project
 root, `tt-project/t1429/` (commits 9f8df6a7b0ac and f371863e0d34 on fasth3-opt).
 
 ## Done
@@ -11,9 +11,15 @@ root, `tt-project/t1429/` (commits 9f8df6a7b0ac and f371863e0d34 on fasth3-opt).
 - Data folder `/home/smarton/fasth3/data/t1429` (blx04 machine change 7784).
 
 ## In flight (blx04 broker, each chain = one 600 s preemptable job, one model load)
-- chain hffe1 -> job 517 (queued 03:57 PST): stream clip (first+last frame), seed 44: S, C31, C32, C42, C62.
-- chain hffe5 (waits on FastH3's 12-job cap): stream clip, seed 44: S, B4, B5, B6, A1, A2, A3.
-- chain hffm1 (same wait): motion scene (case `mo`, text alone), seed 44: S, C31, C32, C41, C42, C62.
+- chain hffe1 -> job 517 (4th in line at 05:15 PST, behind 511 running, 514, 515, 516): stream clip (first+last
+  frame), seed 44: S, C31, C32, C42, C62.
+- chain hffe5 -> job 526 (6th): stream clip, seed 44: S, B4, B5, B6, A1, A2, A3 (B runs before Sol here; the
+  04:58 PST update wants Sol before fewer forwards: not resubmitted, to keep the place in line).
+- chain hffm1 -> job 528 (7th): motion scene (case `mo`, text alone), seed 44: S, C31, C32, C41, C42, C62.
+- 04:58 PST update (`qwait-1429-own`): post `ROWS fast-hyperflow arms (1/n)` as soon as one arm is measured and
+  looked at; if a job ends with no clip (exit 7 near 570 s), split the next into a build-only job (fills caches for
+  the small shape and the upscaler) and a clips job, with a one-line note; all jobs on blx04, 600 s, no exabox.
+- Load evidence 05:10 PST: job 508 loaded in about 140 s, first 10 s clip 60.6 s cold; job 505 loaded in 226 s.
 - detached `post1` (`tt-project/t1429/after1429.sh hffe1 hffe5 hffm1`): when a chain ends it runs
   `post1429.sh` (CPU) and writes `/home/smarton/fasth3/data/t1429/post/done-<chain>`.
 - Chain logs: `tt-project/t1429/<chain>.log`; job logs `/var/log/tt-device-broker/*_<job>.log` (cap every read).
