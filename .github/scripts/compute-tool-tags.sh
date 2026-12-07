@@ -66,6 +66,14 @@ for tool in ccache mold doxygen clangbuildanalyzer gdb cmake yq zstd curl oras i
     hash_var="$(printf '%s_HASH' "$tool" | tr '[:lower:]' '[:upper:]')"
     declare "$hash_var=$({
         cat "dockerfile/scripts/install-${tool}.sh"
+        # Some tools have a second install script for the architectures the
+        # first one cannot serve - cmake cross-builds for riscv64, doxygen
+        # builds from source off amd64. Editing one of those has to move the
+        # tag too, or the stale image gets reused.
+        [[ -f "dockerfile/scripts/install-${tool}-cross.sh" ]] \
+            && cat "dockerfile/scripts/install-${tool}-cross.sh"
+        [[ -f "dockerfile/scripts/install-${tool}-source.sh" ]] \
+            && cat "dockerfile/scripts/install-${tool}-source.sh"
         tool_args "$tool"
         # ccache's install script also fetches the S3 storage helper.
         [[ "$tool" == "ccache" ]] && tool_args storage_helper

@@ -44,6 +44,15 @@ ARG PYTHON_VERSION=""
 # The single source of truth is docker-bake.hcl variable "UV_IMAGE".
 # When upgrading uv, update docker-bake.hcl first, then sync this default.
 ARG UV_IMAGE=ghcr.io/astral-sh/uv@sha256:9f130421e930bfbdc563c00740466603f8723158e90297d07957c2294640262b
+# uv ships riscv64 binaries but publishes no riscv64 container image, so that
+# one architecture takes uv from the release tarball instead - see the uv
+# layer below. These two must stay in step with UV_IMAGE: the version is the
+# one that digest holds, and the checksum is that version's riscv64 tarball.
+ARG UV_VERSION=0.13.4
+ARG UV_SHA256_RISCV64=250aa02f66cf080651f13c9696dece1023f1e38a825f9c9a8f21627ccb3a3ef2
+# Declared globally so the uv layer can select a stage per architecture.
+# BuildKit fills it in: amd64, arm64 or riscv64.
+ARG TARGETARCH
 # Prebuilt tt-llm-engine migration image that release-models bakes _migration_client
 # out of on the 3.10 build (see the mig-client stages before release-models), so that
 # image doubles as the disaggregated-prefill worker. Global because it is used in a
@@ -79,9 +88,31 @@ FROM scratch AS ci-test-venv-layer
 # uv layer - copy from official distroless image
 # Using SHA256 pinning for reproducible builds
 # See: https://docs.astral.sh/uv/guides/integration/docker/#installing-uv
+#
+# One stage per architecture, selected by TARGETARCH. BuildKit prunes the
+# stages a build does not reach, so an amd64 or arm64 build never fetches
+# anything from GitHub, and a riscv64 build never tries to pull an image that
+# has no riscv64 variant.
 #############################################################
 
-FROM ${UV_IMAGE} AS uv-layer
+FROM ${UV_IMAGE} AS uv-amd64
+FROM ${UV_IMAGE} AS uv-arm64
+
+# The official image has no riscv64 variant, so unpack the release tarball to
+# the same shape: /uv and /uvx at the root. uv's musl builds are static, which
+# is what the official image ships too, so nothing here depends on the final
+# image's libc.
+#
+# Pinned to the BUILD platform on purpose: this stage only downloads and
+# unpacks, so there is nothing to gain from running it emulated.
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/alpine:3.21 AS uv-riscv64
+ARG UV_VERSION
+ARG UV_SHA256_RISCV64
+RUN apk add --no-cache curl
+COPY dockerfile/scripts/install-uv-riscv64.sh /tmp/install-uv-riscv64.sh
+RUN sh /tmp/install-uv-riscv64.sh
+
+FROM uv-${TARGETARCH} AS uv-layer
 
 #############################################################
 # Base Ubuntu image with system dependencies

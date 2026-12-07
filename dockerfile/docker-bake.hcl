@@ -81,6 +81,19 @@ variable "UV_IMAGE" {
   default = "ghcr.io/astral-sh/uv@sha256:9f130421e930bfbdc563c00740466603f8723158e90297d07957c2294640262b"
 }
 
+# uv publishes no riscv64 container image, so riscv64 builds take uv from the
+# release tarball instead and need the version spelled out rather than a
+# digest. Kept here beside UV_IMAGE so the three cannot drift apart: this must
+# be the release that the digest above holds.
+variable "UV_VERSION" {
+  default = "0.13.4"
+}
+
+# sha256 of uv-riscv64gc-unknown-linux-musl.tar.gz for UV_VERSION.
+variable "UV_SHA256_RISCV64" {
+  default = "250aa02f66cf080651f13c9696dece1023f1e38a825f9c9a8f21627ccb3a3ef2"
+}
+
 variable "TT_LLM_ENGINE_IMAGE" {
   default = "ghcr.io/tenstorrent/tt-llm-engine/migration-worker:598154ddb3b838e5a516c220db83442340a72f74"
 }
@@ -221,9 +234,11 @@ target "ci-build-venv" {
   dockerfile = "dockerfile/Dockerfile.python"
   target     = "ci-build-venv"
   args = {
-    UBUNTU_VERSION = UBUNTU_VERSION
-    PYTHON_VERSION = PYTHON_VERSION
-    UV_IMAGE       = UV_IMAGE
+    UBUNTU_VERSION    = UBUNTU_VERSION
+    PYTHON_VERSION    = PYTHON_VERSION
+    UV_IMAGE          = UV_IMAGE
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   tags = ["python-ci-build-venv:local"]
 }
@@ -233,9 +248,11 @@ target "ci-test-venv" {
   dockerfile = "dockerfile/Dockerfile.python"
   target     = "ci-test-venv"
   args = {
-    UBUNTU_VERSION = UBUNTU_VERSION
-    PYTHON_VERSION = PYTHON_VERSION
-    UV_IMAGE       = UV_IMAGE
+    UBUNTU_VERSION    = UBUNTU_VERSION
+    PYTHON_VERSION    = PYTHON_VERSION
+    UV_IMAGE          = UV_IMAGE
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   tags = ["python-ci-test-venv:local"]
 }
@@ -263,6 +280,10 @@ target "_main-common" {
     PYTHON_VERSION = PYTHON_VERSION
     UV_IMAGE       = UV_IMAGE
     TT_SMI_VERSION = TT_SMI_VERSION
+    # Only the riscv64 uv stage reads these; the other architectures take uv
+    # from UV_IMAGE and the stage that uses them is pruned.
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   contexts = {
     # Tool layers (resolved from Dockerfile.tools targets locally)
@@ -355,9 +376,11 @@ target "_basic-common" {
   context    = "."
   dockerfile = "dockerfile/Dockerfile.basic-dev"
   args = {
-    UBUNTU_VERSION = UBUNTU_VERSION
-    PYTHON_VERSION = PYTHON_VERSION
-    UV_IMAGE       = UV_IMAGE
+    UBUNTU_VERSION    = UBUNTU_VERSION
+    PYTHON_VERSION    = PYTHON_VERSION
+    UV_IMAGE          = UV_IMAGE
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   contexts = {
     cmake-layer   = "target:cmake"
@@ -413,7 +436,9 @@ target "evaluation" {
   dockerfile = "dockerfile/Dockerfile.evaluation"
   tags       = ["tt-metalium-evaluation:local"]
   args = {
-    UV_IMAGE = UV_IMAGE
+    UV_IMAGE          = UV_IMAGE
+    UV_VERSION        = UV_VERSION
+    UV_SHA256_RISCV64 = UV_SHA256_RISCV64
   }
   contexts = {
     ccache-layer = "target:ccache"

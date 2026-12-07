@@ -1,5 +1,10 @@
 #!/bin/bash
-# Install doxygen from upstream binary release
+# Install doxygen from upstream binary release.
+#
+# amd64 only: doxygen.nl publishes exactly one Linux binary and it is
+# x86_64. Every other architecture goes through install-doxygen-source.sh,
+# selected by the doxygen-builder-${TARGETARCH} stage in Dockerfile.tools,
+# so this script is never reached off amd64.
 set -euo pipefail
 
 DOXYGEN_VERSION="${DOXYGEN_VERSION:-1.16.1}"

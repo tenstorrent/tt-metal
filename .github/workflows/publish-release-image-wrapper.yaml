@@ -62,10 +62,10 @@ jobs:
               ;;
             arm64)
               echo "toolchain=cmake/aarch64-linux-clang-20-libstdcpp-toolchain.cmake" >> "$GITHUB_OUTPUT"
-              # GitHub-hosted arm64. build-aarch64-native.yaml already builds
-              # tt-metal here, so the pool is known to work, but note that that
-              # job passes --without-python-bindings: the wheel this workflow
-              # needs is a heavier build than anything arm64 has run so far.
+              # GitHub-hosted arm64. build-aarch64-native.yaml builds
+              # tt-metal here with the Python bindings and imports the wheel it
+              # produces, so both the pool and the heaviest part of this build
+              # are known to work.
               # Replace with a Tenstorrent arm64 pool once one exists.
               DEFAULT_RUNNER=ubuntu-24.04-arm
               TOOL_RUNNER=ubuntu-24.04-arm
@@ -79,6 +79,15 @@ jobs:
               DEFAULT_RUNNER=tt-ubuntu-2204-large-stable
               TOOL_RUNNER=ubuntu-latest
               EMULATE=true
+              # The release image builds its venv with uv's managed Python,
+              # and astral-sh/python-build-standalone publishes riscv64 builds
+              # only from 3.11 up. Ubuntu 22.04 would ask for 3.10 and fail
+              # part-way through an emulated image build, so say so now.
+              if [ "${{ inputs.platform }}" != "ubuntu-24.04" ]; then
+                echo "riscv64 images need Ubuntu 24.04 (Python 3.12)." >&2
+                echo "uv has no managed Python 3.10 for riscv64, which is what ${{ inputs.platform }} would ask for." >&2
+                exit 1
+              fi
               ;;
             *)
               echo "Unsupported architecture: ${{ inputs.architecture }}" >&2

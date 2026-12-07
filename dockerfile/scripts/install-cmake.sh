@@ -12,7 +12,9 @@ INSTALL_DIR=${INSTALL_DIR:-/usr/local}
 
 # Kitware names its tarballs with the uname spelling. Note that Kitware
 # publishes no riscv64 binary, so tool_checksum fails there by design; a
-# riscv64 image needs cmake from the distro or built from source instead.
+# riscv64 image gets cmake from the cmake-cross stage in Dockerfile.tools,
+# which cross-builds the same release from source, so this script is never
+# reached with TARGET_ARCH=riscv64.
 CMAKE_ARCH="$(tool_arch_uname)"
 CMAKE_SHA256="$(tool_checksum CMAKE_SHA256)"
 

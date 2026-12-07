@@ -40,6 +40,8 @@ ARG MOLD_SHA256_RISCV64=d6c2ab039f0e84a3231d5b59afef7efeb97a750f9b582a7fdaee9878
 
 ARG DOXYGEN_VERSION=1.16.1
 ARG DOXYGEN_SHA256=a56f885d37e3aae08a99f638d17bbb381224c03a878d9e2dda4f9fa4baf1d8bd
+# Only amd64 has a published binary; every other architecture builds this.
+ARG DOXYGEN_SOURCE_SHA256=201ce33b514ea87cc1697c0dcf829692c2695c1812683a9cc622194b05e263a8
 
 ARG CLANGBUILDANALYZER_VERSION=1.6.0
 ARG CLANGBUILDANALYZER_SHA256=868a8d34ecb9b65da4e5874342062a12c081ce4385c7ddd6ce7d557a0c5c292d
@@ -58,7 +60,8 @@ ARG CMAKE_SHA256_AMD64=5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5e
 ARG CMAKE_SHA256_ARM64=e529c75f18f27ba27c52b329efe7b1f98dc32ccc0c6d193c7ab343f888962672
 # Kitware publishes no riscv64 binary. Left empty on purpose: install-cmake.sh
 # fails with an explanation rather than installing the wrong architecture.
-ARG CMAKE_SHA256_RISCV64=
+# riscv64 has no published binary; it cross-builds from the source tarball.
+ARG CMAKE_SOURCE_SHA256=7efaccde8c5a6b2968bad6ce0fe60e19b6e10701a12fce948c2bf79bac8a11e9
 
 ARG YQ_VERSION=v4.44.6
 ARG YQ_SHA256_AMD64=0c2b24e645b57d8e7c0566d18643a6d4f5580feeea3878127354a46f2a1e4598
@@ -203,7 +206,10 @@ COPY --from=mold-builder /install/ /install/
 # Outputs: /install/bin/doxygen
 #############################################################
 
-FROM ubuntu:22.04 AS doxygen-builder
+# doxygen.nl publishes exactly one Linux binary and it is x86_64 - there is no
+# aarch64 or riscv64 build. amd64 takes that binary; everything else compiles
+# the same release from source, so every architecture ends up on one version.
+FROM ubuntu:22.04 AS doxygen-binary
 ARG DOXYGEN_VERSION
 ARG DOXYGEN_SHA256
 
@@ -219,6 +225,28 @@ RUN DOXYGEN_VERSION=${DOXYGEN_VERSION} \
     DOXYGEN_SHA256=${DOXYGEN_SHA256} \
     INSTALL_PREFIX=/install \
     /bin/bash /tmp/install-doxygen.sh
+
+FROM ubuntu:22.04 AS doxygen-source
+ARG DOXYGEN_VERSION
+ARG DOXYGEN_SOURCE_SHA256
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake flex bison python3 \
+    curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY dockerfile/scripts/install-doxygen-source.sh /tmp/install-doxygen-source.sh
+RUN DOXYGEN_VERSION=${DOXYGEN_VERSION} \
+    DOXYGEN_SOURCE_SHA256=${DOXYGEN_SOURCE_SHA256} \
+    INSTALL_PREFIX=/install \
+    /bin/bash /tmp/install-doxygen-source.sh
+
+FROM doxygen-binary AS doxygen-builder-amd64
+FROM doxygen-source AS doxygen-builder-arm64
+FROM doxygen-source AS doxygen-builder-riscv64
+FROM doxygen-builder-${TARGETARCH} AS doxygen-builder
 
 FROM scratch AS doxygen
 ARG DOXYGEN_VERSION
@@ -326,15 +354,22 @@ LABEL org.opencontainers.image.version="${GDB_VERSION}"
 COPY --from=gdb-builder /install/ /install/
 
 #############################################################
-# cmake - simple tarball extraction
+# cmake
 # Outputs: /install/bin/cmake, /install/share/cmake-*/, ...
+#
+# Kitware publishes linux-x86_64 and linux-aarch64 binaries and nothing else,
+# so amd64 and arm64 just unpack a tarball. riscv64 has no published build, and
+# Ubuntu's own package is too old to be an answer: 24.04 ships 3.28, and
+# tt-metal's cmake_minimum_required(VERSION 3.25...4.2) would then configure
+# riscv64 under a different policy set than every other architecture. So
+# riscv64 cross-compiles cmake from the same source release the others get a
+# binary of, on the BUILD machine, and ends up on the identical version.
 #############################################################
 
-FROM alpine:3.21 AS cmake-builder
+FROM alpine:3.21 AS cmake-tarball
 ARG CMAKE_VERSION
 ARG CMAKE_SHA256_AMD64
 ARG CMAKE_SHA256_ARM64
-ARG CMAKE_SHA256_RISCV64
 ARG TARGETARCH
 # Install bash first (required for SHELL directive)
 RUN apk add --no-cache bash wget
@@ -345,10 +380,36 @@ COPY dockerfile/scripts/install-cmake.sh /tmp/install-cmake.sh
 RUN CMAKE_VERSION=${CMAKE_VERSION} \
     CMAKE_SHA256_AMD64=${CMAKE_SHA256_AMD64} \
     CMAKE_SHA256_ARM64=${CMAKE_SHA256_ARM64} \
-    CMAKE_SHA256_RISCV64=${CMAKE_SHA256_RISCV64} \
     TARGET_ARCH=${TARGETARCH} \
     INSTALL_DIR=/install \
     /bin/bash /tmp/install-cmake.sh
+
+# Cross-build for riscv64. This runs natively on the build machine - nothing
+# riscv64 is ever executed - so it costs a compile, not an emulated one, and
+# only when the cmake version changes.
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS cmake-cross
+ARG CMAKE_VERSION
+ARG CMAKE_SOURCE_SHA256
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gcc-riscv64-linux-gnu g++-riscv64-linux-gnu binutils-riscv64-linux-gnu \
+        cmake ninja-build file ca-certificates curl make \
+    && rm -rf /var/lib/apt/lists/*
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY dockerfile/scripts/install-cmake-cross.sh /tmp/install-cmake-cross.sh
+RUN CMAKE_VERSION=${CMAKE_VERSION} \
+    CMAKE_SOURCE_SHA256=${CMAKE_SOURCE_SHA256} \
+    INSTALL_DIR=/install \
+    /bin/bash /tmp/install-cmake-cross.sh
+
+FROM cmake-tarball AS cmake-builder-amd64
+FROM cmake-tarball AS cmake-builder-arm64
+FROM cmake-cross AS cmake-builder-riscv64
+# BuildKit only builds the stages the final target actually reaches, so the
+# cross build is skipped entirely on amd64 and arm64, and the tarball download
+# is skipped on riscv64.
+FROM cmake-builder-${TARGETARCH} AS cmake-builder
 
 FROM scratch AS cmake
 ARG CMAKE_VERSION
@@ -419,8 +480,16 @@ ARG ZSTD_SHA256
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
+# manylinux_2_34 (amd64, arm64) is AlmaLinux 9, whose repo files carry a
+# mirrorlist plus a commented-out baseurl; switching to the baseurl is what
+# makes dnf reliable there. manylinux_2_39_riscv64 is Rocky 10, which has the
+# mirrorlist but no baseurl to fall back to - rewriting it there left dnf with
+# no repository at all ("Cannot find a valid baseurl for repo: baseos"). So
+# only rewrite where there is in fact a baseurl to restore.
 RUN FILES=(/etc/yum.repos.d/*.repo) && \
-    sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"
+    if grep -q '^# baseurl=' "${FILES[@]}"; then \
+        sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"; \
+    fi
 
 # Build deps matching manylinux (AlmaLinux 9) for ABI compatibility
 RUN dnf install -y \
@@ -465,8 +534,16 @@ ARG OPENSSL_SHA256
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
+# manylinux_2_34 (amd64, arm64) is AlmaLinux 9, whose repo files carry a
+# mirrorlist plus a commented-out baseurl; switching to the baseurl is what
+# makes dnf reliable there. manylinux_2_39_riscv64 is Rocky 10, which has the
+# mirrorlist but no baseurl to fall back to - rewriting it there left dnf with
+# no repository at all ("Cannot find a valid baseurl for repo: baseos"). So
+# only rewrite where there is in fact a baseurl to restore.
 RUN FILES=(/etc/yum.repos.d/*.repo) && \
-    sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"
+    if grep -q '^# baseurl=' "${FILES[@]}"; then \
+        sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"; \
+    fi
 
 # Build deps matching manylinux (AlmaLinux 9) for ABI compatibility.
 # perl is required to run OpenSSL's Configure (install-curl.sh builds OpenSSL
@@ -567,8 +644,16 @@ ARG UCX_SHA256
 # Enforce strict error handling: exit on error, unset vars, pipe failures
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
+# manylinux_2_34 (amd64, arm64) is AlmaLinux 9, whose repo files carry a
+# mirrorlist plus a commented-out baseurl; switching to the baseurl is what
+# makes dnf reliable there. manylinux_2_39_riscv64 is Rocky 10, which has the
+# mirrorlist but no baseurl to fall back to - rewriting it there left dnf with
+# no repository at all ("Cannot find a valid baseurl for repo: baseos"). So
+# only rewrite where there is in fact a baseurl to restore.
 RUN FILES=(/etc/yum.repos.d/*.repo) && \
-    sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"
+    if grep -q '^# baseurl=' "${FILES[@]}"; then \
+        sed --in-place -e 's/^mirrorlist=/# mirrorlist=/g' -e 's/^# baseurl=/baseurl=/' "${FILES[@]}"; \
+    fi
 
 # Install zstd from the pre-built zstd-builder stage (provides libzstd for OpenMPI)
 COPY --from=zstd-builder /install/ /usr/local/

@@ -96,6 +96,13 @@ docker buildx bake -f dockerfile/docker-bake.hcl tools
 3. Sync the fallback `ARG UV_IMAGE=ghcr.io/astral-sh/uv@sha256:...` default in `Dockerfile`, `Dockerfile.python`, `Dockerfile.basic-dev` and `Dockerfile.evaluation`
 4. Update `UV_VERSION` and `UV_INSTALLER_SHA256` in `scripts/install-uv.sh`
    (`curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sha256sum`)
+5. Update `UV_VERSION` and `UV_SHA256_RISCV64` in `dockerfile/docker-bake.hcl`,
+   and sync the fallback defaults in `Dockerfile`. uv publishes no
+   riscv64 container image, so that architecture takes uv from the release
+   tarball and needs the version spelled out rather than a digest. They must
+   name the same release as the digest above — `docker run --rm --entrypoint
+   /uv <UV_IMAGE> --version` says which that is, and the checksum comes from
+   `curl -fsSL https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-riscv64gc-unknown-linux-musl.tar.gz.sha256`
 
 ### Updating other tools
 

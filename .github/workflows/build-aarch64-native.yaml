@@ -112,8 +112,49 @@ jobs:
             --build-type "$BUILD_TYPE" \
             --enable-ccache \
             --without-distributed \
-            --without-python-bindings \
             --disable-profiler
+
+      # The bindings are the half of the build that is most likely to break on
+      # a new architecture: nanobind compiles against the interpreter's headers
+      # and everything lands in one shared object. Building them is not proof
+      # that they load, so build the wheel and import it too - on real arm64
+      # hardware, which is the only place this can be checked.
+      - name: "🎡 Build the Python wheel"
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install --quiet --upgrade pip build
+          /tmp/wheel-venv/bin/python -m build --wheel --outdir dist .
+          ls -la dist/
+
+      - name: "🧪 Import the wheel"
+        run: |
+          set -euo pipefail
+          wheel=$(ls dist/*.whl)
+          echo "Built: $wheel"
+          case "$wheel" in
+            *aarch64*) ;;
+            *) echo "Wheel is not tagged for aarch64: $wheel" >&2; exit 1 ;;
+          esac
+          python3 -m venv /tmp/import-venv
+          /tmp/import-venv/bin/pip install --quiet "$wheel"
+          # No Tenstorrent device is attached to this runner, so this is an
+          # import check, not a functional one: it proves the extension module
+          # was built for this architecture and that every shared library it
+          # needs resolves. Anything that needs silicon belongs on a machine
+          # that has some.
+          /tmp/import-venv/bin/python - <<'PY'
+          import ttnn
+          import importlib.metadata as md
+          print("ttnn", md.version("ttnn"), "from", ttnn.__file__)
+          PY
+
+      - name: "📤 Upload the aarch64 wheel"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: eager-dist-ubuntu-24-04-aarch64
+          path: dist/*.whl
+          if-no-files-found: error
 
       - name: "📦 Pack CPM cache"
         if: steps.cpm-cache.outputs.cache-hit != 'true'

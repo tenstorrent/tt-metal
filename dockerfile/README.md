@@ -285,6 +285,70 @@ These utilities are part of the build architecture even though they are not Dock
 - The split matters because some callers only need canonical tags, while others also need existence checks to decide whether to skip or trigger builds.
 - It also keeps local validation easy: you can run `compute-tool-tags.sh` without requiring registry access, and only use `compute-tool-data.sh` when you want the CI-style missing-image decision.
 
+## Architectures
+
+Images are built for one architecture at a time, named in Docker's spelling
+(`amd64`, `arm64`, `riscv64`) and carried through as a `--arch` argument to the
+tag scripts and an `architecture` input to the workflows. Tool image tags end
+in `-<arch>`, so the three never collide in the registry.
+
+| Architecture | How it is built | Status |
+|---|---|---|
+| `amd64` | Native, on the Tenstorrent pool | Everything |
+| `arm64` | Native, on GitHub-hosted `ubuntu-24.04-arm` | CI images, manylinux images, release images, wheels |
+| `riscv64` | Cross-compiled on an `amd64` runner; only the image assembly is emulated | Release image only, and only on Ubuntu 24.04 |
+
+riscv64 has no runner pool anywhere, so its build is a real cross build:
+`cmake/riscv64-linux-clang-20-cross-toolchain.cmake`, a sysroot from
+`scripts/build-riscv64-sysroot.sh`, and the code generators from
+`scripts/build-host-tools.sh`, which run on the build host and so are built for
+it rather than for the target. Ubuntu 22.04 is refused for riscv64 because the
+release image builds its venv with uv's managed Python and
+`python-build-standalone` publishes no riscv64 Python 3.10.
+
+### Selecting per-architecture sources
+
+Several upstreams do not publish a build for every architecture. The pattern
+everywhere is one stage per architecture plus a selector, because BuildKit only
+builds the stages the final target actually reaches - so the two that are not
+needed are never pulled or run:
+
+```dockerfile
+ARG TARGETARCH            # before the first FROM, or FROM cannot expand it
+
+FROM <published binary>        AS <tool>-builder-amd64
+FROM <published binary>        AS <tool>-builder-arm64
+FROM <built from source>       AS <tool>-builder-riscv64
+FROM <tool>-builder-${TARGETARCH} AS <tool>-builder
+```
+
+Where it is used today, and why:
+
+| Tool | amd64 | arm64 | riscv64 |
+|---|---|---|---|
+| `uv` | official image | official image | release tarball - astral-sh publishes no riscv64 image |
+| `cmake` | Kitware binary | Kitware binary | cross-built from the same source release - Kitware publishes x86_64 and aarch64 only, and Ubuntu's 3.28 would configure under a different policy set than `cmake_minimum_required(VERSION 3.25...4.2)` gives everyone else |
+| `doxygen` | published binary | built from source | built from source - doxygen.nl publishes one Linux binary and it is x86_64 |
+| `manylinux` base | `manylinux_2_34_x86_64` | `manylinux_2_34_aarch64` | `manylinux_2_39_riscv64` - the riscv64 baseline starts at 2_39, and that image is Rocky 10, not AlmaLinux 9 |
+
+A stage that only downloads and unpacks is pinned to
+`--platform=$BUILDPLATFORM`: there is nothing to gain from running it emulated.
+
+### Adding an architecture to a tool
+
+1. Add `ARG <TOOL>_SHA256_<ARCH>` next to the others in `Dockerfile.tools` and
+   fill it from `dockerfile/scripts/compute-hashes.sh <tool>`, which reads every
+   version out of `Dockerfile.tools` and prints one hash per architecture, named
+   exactly as the ARG that holds it. It says so when an architecture has no
+   published build.
+2. If there is no published build, add a second install script and the selector
+   stages above. Name it `install-<tool>-source.sh` or `install-<tool>-cross.sh`:
+   `compute-tool-tags.sh` picks up those two suffixes automatically, so editing
+   one moves the tool tag. Any other name leaves the script outside the tag and
+   a stale image will be reused.
+3. Leave the ARG empty rather than guessing a hash. The install script then
+   fails with an explanation instead of installing the wrong architecture.
+
 ## Adding a New Tool
 
 Use this checklist when adding a new tool. All listed files must be updated to avoid build failures or cache drift.

@@ -682,10 +682,24 @@ jobs:
 
       # riscv64 is the one architecture with no runner pool anywhere, so its
       # build is a real cross build and two things have to exist before
-      # configure can run. Neither is cached yet: the sysroot is a download and
-      # unpack of about a minute, and the generators are a small native build.
-      - name: 🧰 Build the riscv64 sysroot
+      # configure can run: a sysroot to compile and link the target against,
+      # and the code generators, which RUN on the runner and so have to be
+      # built for it rather than for the target.
+      #
+      # Both are a pure function of their script plus a release number, so they
+      # are cached on exactly that: a cache hit means the inputs that produce
+      # them have not moved. The sysroot is about a minute of downloading and
+      # the generators several minutes of compiling, on every riscv64 build.
+      - name: 📦 Restore the riscv64 sysroot
         if: ${{ inputs.architecture == 'riscv64' }}
+        id: sysroot-cache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.RISCV64_SYSROOT }}
+          key: riscv64-sysroot-${{ needs.parse-platform.outputs.version }}-${{ hashFiles('scripts/build-riscv64-sysroot.sh') }}
+
+      - name: 🧰 Build the riscv64 sysroot
+        if: ${{ inputs.architecture == 'riscv64' && steps.sysroot-cache.outputs.cache-hit != 'true' }}
         env:
           # The sysroot decides which glibc the binaries require, so it tracks
           # the Ubuntu release of the image they will run in - not the release
@@ -696,12 +710,36 @@ jobs:
           # job does not have, and no emulation.
           scripts/build-riscv64-sysroot.sh "$RISCV64_SYSROOT" --backend apt
 
-      - name: 🧰 Build the host generators (protoc, flatc, capnp)
+      - name: 📦 Save the riscv64 sysroot
+        if: ${{ inputs.architecture == 'riscv64' && steps.sysroot-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.RISCV64_SYSROOT }}
+          key: ${{ steps.sysroot-cache.outputs.cache-primary-key }}
+
+      - name: 📦 Restore the host generators
         if: ${{ inputs.architecture == 'riscv64' }}
+        id: host-tools-cache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.TT_HOST_TOOLS_DIR }}
+          # The versions the generators are pinned to live in the script, so
+          # hashing it covers a version bump as well as a change in the build.
+          key: tt-host-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-host-tools.sh') }}
+
+      - name: 🧰 Build the host generators (protoc, flatc, capnp)
+        if: ${{ inputs.architecture == 'riscv64' && steps.host-tools-cache.outputs.cache-hit != 'true' }}
         run: |
           # These are RUN during the build rather than shipped, so they have to
           # be binaries for this runner, not for the target.
           scripts/build-host-tools.sh "$TT_HOST_TOOLS_DIR"
+
+      - name: 📦 Save the host generators
+        if: ${{ inputs.architecture == 'riscv64' && steps.host-tools-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.TT_HOST_TOOLS_DIR }}
+          key: ${{ steps.host-tools-cache.outputs.cache-primary-key }}
 
       - name: 🔧 CMake configure
         run: |

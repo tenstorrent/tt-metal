@@ -43,6 +43,44 @@ cd "ucx-${UCX_VERSION}"
 
 # The release tarball ships a pre-generated configure, so there is no autogen.sh step and
 # none of the autoconf/automake/libtool build deps a git clone would need.
+
+# It also ships config.guess and config.sub from 2013, which predate riscv64
+# entirely: configure stops at "cannot guess build type", and passing --build
+# does not help because config.sub rejects riscv64-linux-gnu as well. Replace
+# the pair with the build machine's own copies, which the distribution keeps
+# current. Only done when the vendored pair cannot identify this machine, so
+# every architecture that already configures is left exactly as it was.
+if ! ./config.guess > /dev/null 2>&1; then
+    echo "==> Vendored config.guess cannot identify this machine; refreshing it"
+    for aux in config.guess config.sub; do
+        found=""
+        for candidate in \
+            /usr/share/automake-*/"${aux}" \
+            /usr/share/libtool/build-aux/"${aux}" \
+            /usr/share/misc/"${aux}"; do
+            if [ -f "${candidate}" ]; then
+                found="${candidate}"
+                break
+            fi
+        done
+        if [ -z "${found}" ]; then
+            echo "[ERROR] No system ${aux} to copy from. Install automake or libtool" >&2
+            echo "        in the builder stage, or UCX cannot be configured here." >&2
+            exit 1
+        fi
+        cp "${found}" "${aux}"
+        chmod +x "${aux}"
+        echo "    ${aux} <- ${found}"
+    done
+    # If this still cannot name the machine, stop here rather than let configure
+    # fall back to something plausible and wrong.
+    if ! ./config.guess > /dev/null 2>&1; then
+        echo "[ERROR] Even a refreshed config.guess cannot identify this machine." >&2
+        exit 1
+    fi
+    echo "    build type: $(./config.guess)"
+fi
+
 ./configure \
     --prefix="${UCX_PREFIX}" \
     --enable-mt \

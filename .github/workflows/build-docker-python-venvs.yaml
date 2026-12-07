@@ -20,6 +20,14 @@ on:
         required: true
         type: string
         description: "JSON from preflight containing ci_build_venv_tag, ci_test_venv_tag, *_required, *_exists, version"
+      runs-on:
+        required: false
+        type: string
+        default: "ubuntu-latest"
+        description: >-
+          Runner label for the venv build job. A venv image holds installed
+          wheels, so it is architecture-specific and is built natively: the
+          runner must match the architecture its tag names.
     outputs:
       ci-build-venv-tag:
         description: "Docker tag for ci-build venv image"
@@ -54,7 +62,7 @@ jobs:
       (fromJson(inputs.platform-data).ci_test_venv_required == 'true' &&
        fromJson(inputs.platform-data).ci_test_venv_exists != 'true')
     timeout-minutes: 45
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs['runs-on'] }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
