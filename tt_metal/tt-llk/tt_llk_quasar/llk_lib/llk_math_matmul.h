@@ -67,6 +67,34 @@ struct _llk_math_matmul_execution_geometry_t
 };
 
 /**
+ * @brief Replay window, within the matmul replay image, for one SrcB/SrcA shape pair.
+ */
+struct _llk_math_matmul_replay_window_t
+{
+    std::uint8_t start_idx;
+    std::uint8_t len;
+};
+
+/**
+ * @brief Derives the replay window of @ref _llk_math_matmul_execution_geometry_ without the rest of the geometry.
+ *
+ * The no-MOP path replays the image from the RISC core on every tile, so it recomputes only this.
+ *
+ * @param src_b_shape: Input 0/SrcB tile shape.
+ * @param src_a_shape: Input 1/SrcA tile shape.
+ */
+inline _llk_math_matmul_replay_window_t _llk_math_matmul_replay_window_(const TensorShape src_b_shape, const TensorShape src_a_shape)
+{
+    const std::uint32_t face_rows         = src_b_shape.face_r_dim < MAX_FPU_ROWS ? MAX_FPU_ROWS : src_b_shape.face_r_dim;
+    const std::uint32_t output_faces      = src_b_shape.num_faces_r_dim * src_a_shape.num_faces_c_dim;
+    const std::uint32_t mvmuls_per_k_face = output_faces * (face_rows / ELTWISE_MATH_ROWS);
+    return {
+        .start_idx = static_cast<std::uint8_t>(FULL_TILE_MVMULS_PER_K_FACE - mvmuls_per_k_face),
+        .len       = static_cast<std::uint8_t>(mvmuls_per_k_face * src_b_shape.num_faces_c_dim - 1),
+    };
+}
+
+/**
  * @brief Derives the replay window and address-modifier geometry for matmul.
  *
  * Standard 32x32 operands have four 16x16 faces, two K faces, and two FPU row groups per
@@ -92,10 +120,9 @@ inline _llk_math_matmul_execution_geometry_t _llk_math_matmul_execution_geometry
     const TensorShape output_shape =
         make_tensor_shape(src_b_shape.face_r_dim, src_a_shape.face_c_dim, src_b_shape.num_faces_r_dim, src_a_shape.num_faces_c_dim);
     const std::uint8_t face_rows          = src_b_shape.face_r_dim < MAX_FPU_ROWS ? MAX_FPU_ROWS : src_b_shape.face_r_dim;
+    const _llk_math_matmul_replay_window_t replay_window = _llk_math_matmul_replay_window_(src_b_shape, src_a_shape);
     const std::uint16_t dst_rows_per_tile = static_cast<std::uint16_t>(output_shape.total_num_faces()) * face_rows;
-    const std::uint8_t num_k_faces        = src_b_shape.num_faces_c_dim;
-    const std::uint8_t face_row_passes    = face_rows / ELTWISE_MATH_ROWS;
-    const std::uint8_t mvmuls_per_k_face  = output_shape.total_num_faces() * face_row_passes;
+    const std::uint8_t num_k_faces                       = src_b_shape.num_faces_c_dim;
 
     // Which traversal axes this shape leaves active. A face holds one or two FPU row
     // groups, and has_row_faces implies two of them: a sub-16 face_r_dim forces
@@ -136,8 +163,8 @@ inline _llk_math_matmul_execution_geometry_t _llk_math_matmul_execution_geometry
     const std::int32_t k_face_src_b = has_next_k_face ? face_rows - (has_row_faces ? src_b_row_stride : 0) : 0;
 
     return _llk_math_matmul_execution_geometry_t {
-        .replay_start_idx       = static_cast<std::uint8_t>(FULL_TILE_MVMULS_PER_K_FACE - mvmuls_per_k_face),
-        .replay_len             = static_cast<std::uint8_t>(mvmuls_per_k_face * num_k_faces - 1),
+        .replay_start_idx       = replay_window.start_idx,
+        .replay_len             = replay_window.len,
         .dst_rows_per_tile      = dst_rows_per_tile,
         .dst_tile_row_increment = static_cast<std::uint16_t>((ct_dim >= rt_dim ? 1 : ct_dim) * dst_rows_per_tile),
         .next_fpu_rows =

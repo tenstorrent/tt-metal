@@ -251,7 +251,7 @@ MATMUL_FORMAT = (
 )
 
 FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
-TINY_MATMUL_SHAPE_CASES = [((16, 16), (16, 16))] + [
+TINY_MATMUL_SHAPE_CASES = [((16, 16), (16, 16)), ((32, 16), (16, 32))] + [
     ((height, 32), (32, width))
     for height in (1, 2, 4, 8, 16, 32)
     for width in (16, 32)

@@ -61,16 +61,23 @@ from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
     ENABLE_2X_FORMAT,
+    IN_FACE_DIMS,
     MATH_FIDELITY,
     NUM_FACES,
+    NUM_FACES_C_DIM,
+    NUM_FACES_R_DIM,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
+from helpers.tile_shape import TileShape, construct_tile_shape
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
+from quasar.test_matmul_quasar import (
+    IndependentMatmulStimuliConfig,
+    matmul_stimuli_spec,
+)
 
-# The no-MOP LLK replays a four-face MVMUL walk, so it is full-32x32-tile only (the same
-# restriction the regular Quasar matmul carries, tt-metal #45208).
+# The sweeps below use full 32x32 tiles; test_matmul_custom_no_mop_quasar_tiny covers the tiny shapes.
 NUM_FACES_PER_TILE = 4
 
 # The kernel drives DestSync.Half, matching test_matmul_custom.py. Full-sync only widens the dest
@@ -177,6 +184,10 @@ def _run_matmul_custom_no_mop(
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
             TILE_COUNT(matmul_dims.output_tile_cnt),
             NUM_FACES(NUM_FACES_PER_TILE, NUM_FACES_PER_TILE, NUM_FACES_PER_TILE),
+            # Full 32x32 tiles: 16x16 faces in a 2x2 grid.
+            IN_FACE_DIMS(16, 16, 16, 16),
+            NUM_FACES_R_DIM(2, 2),
+            NUM_FACES_C_DIM(2, 2),
         ],
         variant_stimuli=StimuliConfig(
             tilized_A.flatten(),
@@ -367,3 +378,189 @@ def test_matmul_custom_no_mop_quasar_float32(
         enable_2x_format=False,
         boot_mode=boot_mode,
     )
+
+
+# One pair per geometry class: 1-row face, narrow in1, single face, single K face.
+TINY_NO_MOP_SHAPE_CASES = [
+    ((1, 32), (32, 32)),
+    ((8, 32), (32, 16)),
+    ((16, 16), (16, 16)),
+    ((32, 16), (16, 32)),
+]
+# (rt, ct, kt): one tile, and rt > ct >= 2, the only case that steps Dest between output tiles.
+TINY_NO_MOP_BLOCK_DIMS = [(1, 1, 1), (4, 2, 2)]
+
+
+def _run_matmul_custom_no_mop_tiny(
+    formats, dest_acc, input_tile_dimensions, block_dims
+):
+    """Tiny-tile no-MOP matmul; stimuli, golden and layout follow test_matmul_quasar.test_matmul."""
+    rt_dim, ct_dim, kt_dim = block_dims
+    input_A_tile_dimensions, input_B_tile_dimensions = input_tile_dimensions
+    input_A_dimensions = [
+        rt_dim * input_A_tile_dimensions[0],
+        kt_dim * input_A_tile_dimensions[1],
+    ]
+    input_B_dimensions = [
+        kt_dim * input_B_tile_dimensions[0],
+        ct_dim * input_B_tile_dimensions[1],
+    ]
+    output_tile_dimensions = (input_A_tile_dimensions[0], input_B_tile_dimensions[1])
+    output_tile_cnt = rt_dim * ct_dim
+
+    stimuli_spec = matmul_stimuli_spec(formats.input_format)
+    src_A, tile_cnt_A, _, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_A_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_A_dimensions,
+        spec_A=stimuli_spec,
+        spec_B=stimuli_spec,
+        tile_dimensions=input_A_tile_dimensions,
+        output_format=formats.output_format,
+    )
+    src_B, tile_cnt_B, _, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_B_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_B_dimensions,
+        spec_A=stimuli_spec,
+        spec_B=stimuli_spec,
+        tile_dimensions=input_B_tile_dimensions,
+        output_format=formats.output_format,
+    )
+    tilized_A = tilize_block(
+        src_A,
+        dimensions=input_A_dimensions,
+        stimuli_format=formats.input_format,
+        tile_dimensions=input_A_tile_dimensions,
+    )
+    tilized_B = tilize_block(
+        src_B,
+        dimensions=input_B_dimensions,
+        stimuli_format=formats.input_format,
+        tile_dimensions=input_B_tile_dimensions,
+    )
+
+    pack_src_format = data_formats(
+        input_format=formats.input_format,
+        input_format_B=formats.input_format,
+        output_format=formats.output_format,
+        is_fp32_dest_acc_en=dest_acc,
+        num_iterations=1,
+        unpacking_to_dest=False,
+    )[0].pack_src
+    golden_tensor = get_golden_generator(MatmulGolden)(
+        src_A,
+        src_B,
+        formats.output_format,
+        MathFidelity.LoFi,
+        input_A_dimensions=input_A_dimensions,
+        input_B_dimensions=input_B_dimensions,
+        tilize=False,
+        input_A_format=formats.input_format,
+        input_B_format=formats.input_format,
+        math_format=pack_src_format,
+        dest_acc=dest_acc,
+    )
+    golden_dimensions = (input_A_dimensions[0], input_B_dimensions[1])
+    if output_tile_dimensions[0] < 16 and output_tile_dimensions[1] == 16:
+        # A single sub-16-row face per tile: tiles are stored row-major, one after another.
+        tile_rows, tile_cols = output_tile_dimensions
+        golden_tensor = (
+            golden_tensor.reshape(
+                golden_dimensions[0] // tile_rows,
+                tile_rows,
+                golden_dimensions[1] // tile_cols,
+                tile_cols,
+            )
+            .permute(0, 2, 1, 3)
+            .flatten()
+            .to(format_dict[formats.output_format])
+        )
+    else:
+        golden_tensor = tilize_block(
+            golden_tensor,
+            dimensions=golden_dimensions,
+            stimuli_format=formats.output_format,
+            tile_dimensions=output_tile_dimensions,
+        ).flatten()
+
+    input_A_shape = construct_tile_shape(input_A_tile_dimensions)
+    input_B_shape = construct_tile_shape(input_B_tile_dimensions)
+    output_shape = TileShape(
+        face_r_dim=input_A_shape.face_r_dim,
+        face_c_dim=input_B_shape.face_c_dim,
+        num_faces_r_dim=input_A_shape.num_faces_r_dim,
+        num_faces_c_dim=input_B_shape.num_faces_c_dim,
+    )
+
+    configuration = TestConfig(
+        test_name="sources/quasar/matmul_custom_no_mop_quasar_test.cpp",
+        formats=formats,
+        templates=[
+            MATH_FIDELITY(MathFidelity.LoFi),
+            ENABLE_2X_FORMAT(False),
+            DEST_SYNC(DEST_SYNC_MODE),
+            UNPACK_TRANS_FACES(Transpose.No),
+        ],
+        runtimes=[
+            CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
+            TILE_COUNT(output_tile_cnt),
+            NUM_FACES(
+                output_shape.total_num_faces(),
+                input_A_shape.total_num_faces(),
+                input_B_shape.total_num_faces(),
+            ),
+            IN_FACE_DIMS(
+                input_A_shape.face_r_dim,
+                input_A_shape.face_c_dim,
+                input_B_shape.face_r_dim,
+                input_B_shape.face_c_dim,
+            ),
+            NUM_FACES_R_DIM(
+                input_A_shape.num_faces_r_dim, input_B_shape.num_faces_r_dim
+            ),
+            NUM_FACES_C_DIM(
+                input_A_shape.num_faces_c_dim, input_B_shape.num_faces_c_dim
+            ),
+        ],
+        variant_stimuli=IndependentMatmulStimuliConfig(
+            tilized_A.flatten(),
+            formats.input_format,
+            tilized_B.flatten(),
+            formats.input_format,
+            formats.output_format,
+            input_A_tile_dimensions=input_A_shape.tile_dims,
+            input_B_tile_dimensions=input_B_shape.tile_dims,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_B,
+            tile_count_res=output_tile_cnt,
+            num_faces=output_shape.total_num_faces(),
+            face_r_dim=output_shape.face_r_dim,
+            tile_dimensions=output_tile_dimensions,
+            use_dense_tile_dimensions=True,
+        ),
+        unpack_to_dest=False,
+        dest_acc=dest_acc,
+    )
+
+    res_from_L1 = configuration.run().result
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    assert passed_test(
+        golden_tensor, res_tensor, formats.output_format
+    ), "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    dest_acc=[DestAccumulation.No],
+    input_tile_dimensions=runtime(TINY_NO_MOP_SHAPE_CASES),
+    block_dims=runtime(TINY_NO_MOP_BLOCK_DIMS),
+)
+def test_matmul_custom_no_mop_quasar_tiny(
+    formats, dest_acc, input_tile_dimensions, block_dims
+):
+    """Tiny tiles: the no-MOP replay window and Dest stride follow the operand shapes."""
+    _run_matmul_custom_no_mop_tiny(formats, dest_acc, input_tile_dimensions, block_dims)
