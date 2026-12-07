@@ -78,13 +78,23 @@ def _l1_diag(r, ds):
             print(f"[l1_diag] old allocated {r['old'].is_allocated()}", flush=True)
         except Exception as ex:  # noqa: BLE001
             print("[l1_diag] old is_allocated failed:", ex, flush=True)
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import far_stage
+
+        for k, t in far_stage._SYNC.items():
+            try:
+                print(f"[l1_diag]   sync {k[1][:3]}.. {t.buffer_address():#x} alloc {t.is_allocated()}", flush=True)
+            except Exception as ex:  # noqa: BLE001
+                print("[l1_diag]   sync ?", ex, flush=True)
+        if getattr(ds, "arena", None) is not None:
+            print(f"[l1_diag]   arena {ds.arena.address():#x} size {ds.arena.size}", flush=True)
         for q in ds._parked or []:
-            if abs(q["addr"] - r["addr"]) < 0x400:
+            if abs(q["addr"] - r["addr"]) < 0x8000:
                 try:
                     alloc = q["old"].is_allocated()
                 except Exception:  # noqa: BLE001
                     alloc = "?"
-                print(f"[l1_diag]   parked rec {q['addr']:#x} {list(q['spec'][0])} {q['spec'][1]} "
+                print(f"[l1_diag]   parked rec {q['addr']:#x} {list(q['spec'][0])} {q['spec'][1]} placed "
+                      f"{id(q['old']) in getattr(ds, '_diag_new', {})} "
                       f"shard {list(q['spec'][3].shard_spec.shape) if q['spec'][3].shard_spec else None} "
                       f"cores {q['spec'][3].shard_spec.grid.num_cores() if q['spec'][3].shard_spec else None} "
                       f"allocated {alloc} saved {q['host'] is not None}", flush=True)  # fmt: skip
@@ -459,6 +469,7 @@ class DecodeStack:
                     break
                 if a < r["addr"]:
                     ttnn.deallocate(t, force=True)
+                    _l1_diag(r, self)
                     raise RuntimeError(f"restore_l1: L1 at {r['addr']:#x} is taken (got {a:#x}): free every L1 buffer "
                                        "allocated after park_l1() first")  # fmt: skip
                 pt["retries"] += 1
@@ -476,6 +487,7 @@ class DecodeStack:
                     f"{[hex(x) for x in r['tried'][:6]]} .. {[hex(x) for x in r['tried'][-3:]]})"
                 )
             new[id(r["old"])] = t
+            self._diag_new = new
             pt["place"] += _t.time() - t2
         pt["fillers"] = len(fillers)
         if prof:  # separate the async uploads from the rest
