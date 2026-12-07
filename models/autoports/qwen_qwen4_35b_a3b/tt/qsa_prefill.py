@@ -562,6 +562,7 @@ class QsaPrefill:
         pair (ctx_bucket), so afterwards no QSA prefill call compiles a program. Overwrites `slot`'s QSA caches of
         layer L (positions < max_ctx); frees everything it allocated."""
         n = 0
+        memlog = os.environ.get("QWEN4_WARM_MEMLOG", "0") == "1"
         for Sp in sorted(buckets):
             x = self._zeros((1, 1, Sp, 2048), BF16, ttnn.TILE_LAYOUT)
             for Tc in ctx_buckets(Sp, max_ctx):
@@ -572,6 +573,10 @@ class QsaPrefill:
                     continue
                 if Sp > 1024 and _transient_over(Sp, Tc):  # prefill.chunk_at never runs Sp rows at this context
                     continue
+                if memlog:  # QWEN4_WARM_MEMLOG=1: DRAM allocated per chip before each pair (the 1M warm-up's budget)
+                    v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+                    print(f"QSA_WARM_MEM Sp {Sp} Tc {Tc}: DRAM {int(v.num_banks) * int(v.total_bytes_allocated_per_bank) / 1e9:.3f} GB",
+                          flush=True)  # fmt: skip
                 y = self(L, x, slot=slot, pos0=pos0, S=S)
                 ttnn.deallocate(y)
                 n += 1
