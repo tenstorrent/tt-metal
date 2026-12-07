@@ -340,7 +340,12 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     // Opt-in two-stage fused readiness: every received shard signals once at its row midpoint and
     // once when complete. Only consumers that interpret the doubled semaphore protocol may enable it.
     bool partial_readiness_enabled = false,
-    RingAttentionRankMapping rank_mapping = {});
+    RingAttentionRankMapping rank_mapping = {},
+    // Reader prefetch window: how many packet-sized DRAM read-backs one reader keeps in flight before its
+    // barrier. 0 keeps the default window. A fused consumer whose own kernels write DRAM on the reader's NoC
+    // passes 1: several large DRAM reads in flight next to such writes can lock up that NoC's DRAM endpoint on
+    // Blackhole (#66031). Values above the default are clamped to it; the reader CB stays sized for the default.
+    uint32_t reader_prefetch_packets = 0);
 
 void ring_attention_neighbor_halo_exchange_helper(
     tt::tt_metal::ProgramDescriptor& desc,
