@@ -4,28 +4,36 @@
 """The expert stream: every chip computes every routed expert on its own tokens while the experts' weights travel
 around the mesh.
 
-Each chip holds 1 / N of the experts in DRAM (its "own" experts). The chip's routed-expert cores form G groups of 20
-(two columns x ten rows); group g serves lane g: one Hamiltonian cycle of the mesh on one link (bidirectional lanes:
-experts travel both ways round it; one-way lanes: two lanes a (cycle, link), one a direction). Core j of a group
-holds slice j of whichever expert its group is computing, in one of K weight slots (the same L1 address on every core
-and chip). A chip's own experts are read from DRAM into a slot by the group's BRISCs; every expert is forwarded on by
+Each chip holds 1 / N of the experts in DRAM (its "own" experts). The chip's routed-expert cores form G groups of 5 x 5
+(config.GroupConfig); group g serves lane g: one Hamiltonian cycle of the mesh on one link (bidirectional lanes:
+experts travel both ways round it; one-way lanes: two lanes a (cycle, link), one a direction). Core j of a group holds
+slice j of whichever expert its group is computing (weights.slice_layout), in one of K weight slots (the same L1
+address on every core and chip). A chip's own experts are read from DRAM into a slot; every expert is forwarded on by
 the group cores themselves, packet by packet, into the same core and slot of the next chip on the lane, through the
 group's fabric mux of that direction. A static schedule (schedule.py) fixes, per chip and slot, the experts it holds in
 turn and the compute order; a slot's next occupant is only sent once the slot has freed its previous one (a credit
 back one hop), and every wait is on an earlier event of the schedule's model, so the lanes cannot deadlock.
 
-Per expert, a group computes gate/up -> SwiGLU -> down on the expert's tokens (the head's token lists) as K-split
-groups: core (c, r) holds the gate/up weights' K tiles [KSL r, KSL (r + 1)) of its column's 10 pairs and computes
-partials, x rows go partner to partner, partials are reduce-scattered down the column to each pair's owner, which
-folds them into its h tile; the h row is chained to every core of the group; each core computes its DCOLS down columns
-and writes its part of every down row straight to the token's result row (row-major, posted writes, fenced at the
-end).
+Per expert, a group computes gate/up -> SwiGLU -> down on the expert's tokens (the head's token lists):
+- x: core (c, r) gathers the expert's token rows q with q % 5 == c (its K slice, from the row-major x in DRAM),
+  tilizes them and sends each to the 5 cores of its row (the row's K slice).
+- gate/up: core (c, r) computes the partials of its column's 4 pairs over its K slice (8 tiles a row) and sends them
+  to the column's 4 owners; owner (c, r < 4) folds the 5 partials of pair 4 c + r, applies SwiGLU and sends its h
+  tile to the group's hub (core 0), which multicasts each h row (20 tiles) to the whole group.
+- down: each core computes its down columns of every h row and writes its part of each row straight to the token's
+  result row (row-major, posted writes, fenced at the end).
 
-Kernels a group core: stream_writer.cpp (BRISC, NOC0), stream_reader.cpp (NCRISC, NOC1), stream_compute.cpp; the
-fabric mux (tt_fabric_mux.cpp) on the group's mux cores.
+NoC rule: inside a group's rectangle NOC0 carries only transfers that stay in the rectangle (the BRISC's: x rows east,
+partials and landing credits south, the hub's multicasts); everything that crosses its border (DRAM, the fabric, the
+transfers west / north) goes on NOC1 from the NCRISC. Kernels a group core: stream_writer.cpp (BRISC, NOC0),
+stream_reader.cpp (NCRISC, NOC1), stream_compute.cpp; the fabric mux (tt_fabric_mux.cpp) on the group's mux cores.
 
-Core layout: group g in a pair of logical columns (contiguous in NoC x), its mux cores in a column west of it (rows
-MUX_ROWS): the cores reach their muxes on NOC1 (north, then west) without entering another group's columns."""
+Core layout (StreamConfig.origins / mux_cols / mux_rows): group rectangles in logical columns 1-5 and 7-11 (each block
+NoC contiguous), rows 0-4 / 5-9; each rectangle's mux cores in the column just west of it. place_lanes() puts each
+chip's lanes on the rectangles by the ethernet cores they send on; a lane's core j sends to / credits the lane's core j
+on the neighbouring chips wherever those chips put the lane."""
+
+import itertools
 
 import torch
 
@@ -38,41 +46,89 @@ from models.demos.weight_streaming.common import (
     crs,
     kernel,
     noc,
-    noc_rects,
     node,
     sharded_l1,
     stamps_tensor,
 )
-from models.demos.weight_streaming.config import GroupConfig, StreamConfig
+from models.demos.weight_streaming.config import NCOL, NR, NW, OWN_ROWS, GroupConfig, StreamConfig
 from models.demos.weight_streaming.schedule import lanes
+from models.demos.weight_streaming.weights import chunk_base
 
-LANE_PAIRS = [(1, 2), (4, 5), (7, 8), (10, 11)]
-MUX_COL = [0, 3, 6, 9]
-MUX_ROWS = (4, 5)  # direction 0, direction 1
 fabric_mux = ttnn.experimental.fabric_mux
-
-# G <= 2 (the tray): columns (4, 5) and (9, 10), muxes in 3 and 8. Measured on the tray (K split, M 586): 62.5% against
-# 59.5% in (1, 2) / (4, 5); (1, 2) / (7, 8) 58.7-59.1%, (4, 5) / (7, 8) 58.7%, (3, 4) or (5, 6) with (9, 10) 61.2%. The
-# group cores' compute is position dependent (gate/up MATH time a row ~10% longer in columns 1-2 / 7-8 than in 4-5).
-LAYOUT_G2 = [(4, 5, 3), (9, 10, 8)]
+YDEP_T = 8  # CB 17 tiles a core: a down row tile (owners 2 x 4 columns, row 4 1 x 8)
 
 
-def group_layout(G):
-    """(column a, column b, mux column) of each group."""
-    if G <= 2:
-        return LAYOUT_G2
-    return [(a, b, m) for (a, b), m in zip(LANE_PAIRS, MUX_COL)]
+def group_cores(sc: StreamConfig, q):
+    """Rectangle q's cores, core j = 5 c + r at (x0 + c, y0 + r)."""
+    x0, y0 = sc.origins[q]
+    return [(x0 + c, y0 + r) for c in range(NCOL) for r in range(NR)]
 
 
-def lane_cores(g, G=4):
-    a, b, _ = group_layout(G)[g]
-    return [(a, y) for y in range(10)] + [(b, y) for y in range(10)]  # core j = c * 10 + y
+# ---------------------------------------------------------------- lane placement
+# Blackhole ethernet channel -> NoC x (the ethernet row, y 1), every channel (unharvested order)
+BH_ETH_X = (1, 16, 2, 15, 3, 14, 4, 13, 5, 12, 6, 11, 7, 10)
+NOC_W = 17  # (Blackhole NoC columns: the row wraps)
+_ETH_HARVEST = {}
 
 
-def mux_core(g, d, G=4):
-    return (group_layout(G)[g][2], MUX_ROWS[d])
+def eth_harvest_mask(mesh, rc):
+    """The chip's fused-off ethernet channels (bit i: BH_ETH_X[i]), from the cluster descriptor."""
+    if not _ETH_HARVEST:
+        import yaml
+
+        d = yaml.safe_load(open(ttnn.cluster.serialize_cluster_descriptor()))
+        for chip, h in (d.get("harvesting") or {}).items():
+            _ETH_HARVEST[int(chip)] = int(h.get("eth_harvesting_mask", 0))
+    return _ETH_HARVEST.get(int(mesh.get_device_id(ttnn.MeshCoordinate(*rc))), 0)
 
 
+def eth_x(mesh, mcfg, src_rc, dst_rc, link):
+    """NoC x of the ethernet core the fabric uses from chip src_rc towards dst_rc on link (the channel the mux's runtime
+    args name, after its regions to clear). The fabric's channel ids count the chip's unharvested channels only."""
+    a = list(
+        mcfg.kernel_runtime_args(
+            mesh_device=mesh,
+            source_node_id=node(mesh, src_rc),
+            destination_node_id=node(mesh, dst_rc),
+            link_index=link,
+            program_descriptor=ttnn.ProgramDescriptor(),
+            mux_logical_core=ttnn.CoreCoord(0, 0),
+        )
+    )
+    chan = a[1 + 2 * a[0]]
+    mask = eth_harvest_mask(mesh, src_rc)
+    live = [x for i, x in enumerate(BH_ETH_X) if not mask >> i & 1]
+    assert chan < len(live), (chan, mask)
+    return live[chan]
+
+
+def row_load(flows):
+    """(max, total) over the westward NOC1 ethernet-row links of the flows (mux x, ethernet x) crossing them."""
+    use = [0] * NOC_W
+    for xm, xe in flows:
+        x = xm
+        while x != xe:
+            use[x] += 1
+            x = (x - 1) % NOC_W
+    return max(use), sum(use)
+
+
+def place_lanes(mx, ex):
+    """A chip's lane -> rectangle assignment: mx[q][d] the NoC x of rectangle q's direction-d mux, ex[g][d] the NoC x
+    of the ethernet core lane g's direction d sends on. Every mux reaches its router on NOC1, north to the ethernet row,
+    then west along it (wrapping at x 0): the assignment with the fewest flows on the row's busiest link, then the
+    fewest link crossings, then the identity."""
+    G = len(ex)
+    best = None
+    for perm in itertools.permutations(range(G)):
+        flows = [(mx[perm[g]][d], ex[g][d]) for g in range(G) for d in range(len(ex[g]))]
+        key = (*row_load(flows), perm != tuple(range(G)))
+        if best is None or key < best[0]:
+            best = (key, perm)
+    return best[1]
+
+
+# ---------------------------------------------------------------- the stream program
 def build_stream(
     mesh, cfg: GroupConfig, sc: StreamConfig, x_t, idx_t, counts_t, ws_t, out_t, tab_t, T, dest_t, fence_row
 ):
@@ -81,329 +137,296 @@ def build_stream(
     experts' row counts; ws_t the chip's own experts (weights.slice_layout); out_t the row-major result buffer
     [rows, H]; fence_row: the first of out_t's spare rows (one a DRAM bank) the posted row writes' fence rewrites."""
     R, Cn = tuple(mesh.shape)
-    N, G, GC = R * Cn, cfg.G, cfg.GC
-    assert GC == 20 and cfg.PAIRS == GC and cfg.DCOLS * GC == cfg.HT
+    G, GC = cfg.G, cfg.GC
+    assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
     ln = lanes((R, Cn), sc)
-    groups = [lane_cores(g, G) for g in range(G)]
-    C = [c for gr in groups for c in gr]
-    # (one-way lanes: group g's packets on its own mux (direction 0); its credits (direction 1) on header-only channels
-    # of its partner g ^ 1's mux, whose direction 0 is g's direction 1 - one mux a group)
-    oneway = sc.oneway and not sc.nofab
-    muxes = [] if sc.nofab else [mux_core(g, d, G) for g in range(G) for d in range(1 if oneway else 2)]
+    assert len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
+    # (one-way lanes: group g's packets on its own mux (direction 0), its credits on header-only channels of its
+    # partner g ^ 1's mux - the partner's direction 0 is g's direction 1; one mux a group)
+    oneway = sc.oneway
+    nmux = 1 if oneway else 2
+    rects = [group_cores(sc, q) for q in range(G)]
+    C = [c for gr in rects for c in gr]
+    muxes = [(sc.mux_cols[q], sc.mux_rows[q][d]) for q in range(G) for d in range(nmux)]
     assert not set(muxes) & set(C)
-    gx, gy = mesh.compute_with_storage_grid_size().x, mesh.compute_with_storage_grid_size().y
-    assert all(x < gx and y < gy for x, y in C + muxes), f"core layout outside the {gx} x {gy} grid"
-    cset = crs(C)
-    KT, KTD, DC, NS = cfg.KT, cfg.PAIRS, cfg.DCOLS, cfg.NS
-    DB = 3
-    WGU, WDN = KT * 2, KTD * DC
-    wtile, htile, xtile = TILE_BYTES[cfg.w_dt], TILE_BYTES[cfg.h_dt], TILE_BYTES[cfg.x_dt]
-    E, TLW, K = T["E"], T["TLW"], T["K"]
-    # L1 tensors (same address on every core and chip); the weight slots first, at the top of L1: the BRISC reads
-    # whole chunks from DRAM straight into them (64 B aligned)
-    wgu_ring = sharded_l1(mesh, C, [K * WGU * 32, 32], cfg.w_dt, ttnn.TILE_LAYOUT)
-    wd_ring = sharded_l1(mesh, C, [K * WDN * 32, 32], cfg.w_dt, ttnn.TILE_LAYOUT)
-    assert wgu_ring.buffer_address() % 64 == 0 and wd_ring.buffer_address() % 64 == 0, "weight slots 64 B aligned"
-    w16 = lambda n: sharded_l1(mesh, C, [n, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
-    warr, cred, freew, arr_stage = w16(K), w16(2 * K), w16(K), w16(2)
+    KTD, NS, LT, NH = cfg.PAIRS, cfg.NS, 2 * NR, OWN_ROWS * NCOL
+    assert NS >= cfg.dn_lag + 1, "h ring below DN_LAG + 1 rows"
+    DB = 4  # down block width
+    K, E, TLW = T["K"], T["E"], T["TLW"]
+    wtile, htile, xtile, ptile = (TILE_BYTES[d] for d in (cfg.w_dt, cfg.h_dt, cfg.x_dt, ttnn.bfloat16))
+    # a weight slot holds the largest slice (row 4's: 20 x 8 gate/up + 20 x 8 down = 320 tiles)
+    SLOT_MAX = max(cfg.row_geom(r)[1] * NW + KTD * cfg.row_geom(r)[2] for r in range(NR))
+
+    # L1 tensors (the same address on every core and chip), in this order: the weight slots first (the reads from DRAM
+    # land in them: 64 B aligned)
+    w16 = lambda n: sharded_l1(mesh, C, [n, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)  # 16-B words
+    wring = sharded_l1(mesh, C, [K * SLOT_MAX * 32, 32], cfg.w_dt, ttnn.TILE_LAYOUT)
+    assert wring.buffer_address() % 64 == 0
+    warr, cred, freew = w16(K), w16(2 * K), w16(K)  # a slot's arrived packets, credits a direction, freed occupants
     hring = sharded_l1(mesh, C, [NS * KTD * 32, 32], cfg.h_dt, ttnn.TILE_LAYOUT)
-    hflags = w16(NS * 2)
-    # h ring credits: consumed h rows of the column's cores, then the partner
-    hcred = w16(GC // 2 + 1)
-    KSL = KT // 10
-    BK, NX = KSL, sc.ks_nxr  # (the x ring: NXR rows of KSL tiles; xflags 2 words a row: the two partners)
-    xring = sharded_l1(mesh, C, [NX * BK * 32, 32], cfg.x_dt, ttnn.TILE_LAYOUT)
-    xflags = w16(2 * NX)
-    ptile = TILE_BYTES[ttnn.bfloat16]
-    xcred, lflags, lcred, kscr = w16(2), w16(sc.ks_d * 10), w16(10), w16(8)
-    land = sharded_l1(mesh, C, [sc.ks_d * 20 * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-    pring = sharded_l1(mesh, C, [sc.ks_pd * 20 * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-    xprog = w16(GC)
+    # h: the hub's flag word a (slot, owner); a core's flag word a slot (word 5 s) set by the hub's multicast; HCRED
+    # word 0 the hub's freed rows (at the owners); HCONS a word a core: the rows it consumed (at the hub)
+    hflags, hcolf, hcred = w16(NS * NH), w16(NS * NCOL), w16(2 * NR)
+    hcons = w16(GC)
+    xring = sharded_l1(mesh, C, [sc.x_ring * 25 * 32, 32], cfg.x_dt, ttnn.TILE_LAYOUT)
+    xflags, xcred = w16(sc.x_ring), w16(NCOL)  # a word a ring row; the row's consumed rows a column
+    land = sharded_l1(mesh, C, [sc.land_slots * LT * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    lflags, lcred = w16(sc.land_slots * NR), w16(NR)  # a word a (slot, contributor); an owner's consumed slots
+    pring = sharded_l1(mesh, C, [sc.part_ring * NW * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    scr = w16(16)  # the BRISC <-> NCRISC words (kernels/stream_writer.cpp)
+    ysh = sharded_l1(mesh, C, [YDEP_T * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)  # CB 17 (the row writes: 64 B aligned)
     # DRAM -> L1 reads need the L1 address congruent to the DRAM one mod 64: 64-aligned landing spots inside these
     counts_l1 = sharded_l1(mesh, C, [1, 32 + max(4, cfg.nexp)], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
-    idx_l1 = sharded_l1(mesh, C, [12, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    idx_l1 = sharded_l1(mesh, C, [4, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     table_l1 = sharded_l1(mesh, C, [1, TLW + 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     a64 = lambda a: (a + 63) // 64 * 64
-    cnt_base, idx_addr, tab_base = (
-        a64(counts_l1.buffer_address()),
-        a64(idx_l1.buffer_address()),
-        a64(table_l1.buffer_address()),
+    cnt_base, idx_addr, tab_base = (a64(t.buffer_address()) for t in (counts_l1, idx_l1, table_l1))
+    st = stamps_tensor(mesh, C)  # (the compute's word 0 start, 63 end: stream_span_us)
+
+    mcfg = fabric_mux.Config(
+        mesh_device=mesh,
+        num_full_size_channels=GC,
+        num_header_only_channels=GC if oneway else 0,
+        num_buffers_per_full_size_channel=sc.nbuf,
+        num_buffers_per_header_only_channel=sc.nbuf if oneway else 0,
+        full_size_channel_buffer_size_bytes=fabric_mux.channel_buffer_size_bytes(mesh),
+        base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
     )
-    st = stamps_tensor(mesh, C)
-    # (the row writes need CB 17 64 B aligned)
-    ysh = sharded_l1(mesh, C, [sc.ydep * cfg.DCOLS * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)
-    if sc.nofab:
-        mcfg, ctype, client_ct, mesh_id = None, None, [0] * 5, 0  # (the reader's mux CT args are placeholders)
-    else:
-        mcfg = fabric_mux.Config(
-            mesh_device=mesh,
-            num_full_size_channels=GC,
-            num_header_only_channels=GC if oneway else 0,
-            num_buffers_per_full_size_channel=sc.nbuf,
-            num_buffers_per_header_only_channel=sc.nbuf if oneway else 0,
-            full_size_channel_buffer_size_bytes=fabric_mux.channel_buffer_size_bytes(mesh),
-            base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
-        )
-        ctype = fabric_mux.ChannelType.FULL_SIZE
-        hotype = fabric_mux.ChannelType.HEADER_ONLY
-        nclients = 2 * GC if oneway else GC  # (a mux's clients: its termination master waits for the rest)
-        client_ct = list(fabric_mux.client_compile_time_args(num_clients=nclients, channel_type=ctype, config=mcfg))
-        if oneway:
-            ho_ct = list(fabric_mux.client_compile_time_args(num_clients=nclients, channel_type=hotype, config=mcfg))
-            assert ho_ct[0] == client_ct[0] and ho_ct[2:] == client_ct[2:], (ho_ct, client_ct)
-        mesh_id = int(node(mesh, (0, 0)).mesh_id)
+    ctype, hotype = fabric_mux.ChannelType.FULL_SIZE, fabric_mux.ChannelType.HEADER_ONLY
+    nclients = 2 * GC if oneway else GC  # (a mux's clients: its termination master waits for the rest)
+    client_ct = list(fabric_mux.client_compile_time_args(num_clients=nclients, channel_type=ctype, config=mcfg))
+    reader_defs = FABRIC_DEFINES + [("STREAM_FENCE_ROW", str(fence_row))]
+    if oneway:
+        ho_ct = list(fabric_mux.client_compile_time_args(num_clients=nclients, channel_type=hotype, config=mcfg))
+        assert ho_ct[0] == client_ct[0] and ho_ct[2:] == client_ct[2:], (ho_ct, client_ct)
+        reader_defs += [("STREAM_HO_BUFSZ", str(ho_ct[1]))]
+    mesh_id = int(node(mesh, (0, 0)).mesh_id)
     dm = lambda risc: ttnn.DataMovementConfigDescriptor(
         processor=ttnn.DataMovementProcessor.RISCV_0 if risc == 0 else ttnn.DataMovementProcessor.RISCV_1,
         noc=ttnn.NOC.RISCV_0_default if risc == 0 else ttnn.NOC.RISCV_1_default,
     )
-    utd = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode([ttnn.UnpackToDestMode.Default] * 64)
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True)
-    ccfg.unpack_to_dest_mode = utd
-    act_defs = []
-    # (the down of row q runs once row q + DN_LAG is folded; the h ring must hold the rows in between - NS 2 with
-    # DN_LAG 3 hung on the tray, NS 3 with DN_LAG 3 runs: folded h tiles can wait in CB 16 meanwhile)
-    assert NS >= cfg.dn_lag, f"h ring NS {NS} below DN_LAG {cfg.dn_lag} (deadlock)"
-    assert sc.ks_tl < sc.ks_nxr, "direct tilize: the look-ahead must stay inside the x ring"
-    # the data-movement kernels' defines: constants and L1 addresses
-    common_defs = [
-        ("WL_K", str(K)),
-        ("WL_XP", "1"),
-        ("WL_HP", "1"),
-        ("WL_HCRED", str(hcred.buffer_address())),
-        ("WL_KS", str(KSL)),
-        ("WL_KS_XCRED", str(xcred.buffer_address())),
-        ("WL_KS_D", str(sc.ks_d)),
-        ("WL_KS_LAND", str(land.buffer_address())),
-        ("WL_KS_LFLAGS", str(lflags.buffer_address())),
-        ("WL_KS_LCRED", str(lcred.buffer_address())),
-        ("WL_KS_PTILE", str(ptile)),
-        ("WL_KS_SCR", str(kscr.buffer_address())),
-        ("WL_KS_BAL", str(sc.ks_bal)),
-    ]
-    writer_defs = common_defs + [("WL_KS_XRM", str(cfg.XRM))]
-    reader_defs = common_defs + [
-        ("WL_KS_PD", str(sc.ks_pd)),
-        ("WL_KS_PRING", str(pring.buffer_address())),
-        ("WL_Y_FENCE", str(fence_row)),
-        ("WL_WPOLL", str(sc.wpoll)),
-    ]
-    reader_defs += [("WL_NO_FABRIC", "1")] if sc.nofab else FABRIC_DEFINES
-    if oneway:
-        reader_defs += [("WL_HO_BUFSZ", str(ho_ct[1]))]
+    ch0, PKE = chunk_base(cfg, sc.CHT)
+    accessor_ct = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    TB = TLW * 4  # a table's bytes
+    owner = lambda j: cfg.core_geom(j)[6]
+    own_sets = {own: [xy for gr in rects for j, xy in enumerate(gr) if owner(j) == own] for own in (1, 0)}
+
+    def neighbours(g, rc):
+        """Lane g's next chip from rc in direction 0, direction 1."""
+        cyc = [tuple(v) for v in ln[g][0]]
+        i = cyc.index(rc)
+        return cyc[(i + 1) % len(cyc)], cyc[(i - 1) % len(cyc)]
+
+    # lane g's cores on chip rc: rectangle perm[rc][g]
+    chips = [(r, c) for r in range(R) for c in range(Cn)]
+    perm = {rc: tuple(range(G)) for rc in chips}
+    if sc.place:
+        mx = [[noc(mesh, sc.mux_cols[q], sc.mux_rows[q][d])[0] for d in range(nmux)] for q in range(G)]
+        for rc in chips:
+            ex = [[eth_x(mesh, mcfg, rc, neighbours(g, rc)[d], ln[g][1]) for d in range(nmux)] for g in range(G)]
+            perm[rc] = place_lanes(mx, ex)
+
     mpd = ttnn.MeshProgramDescriptor()
-    for r in range(R):
-        for c in range(Cn):
-            me_rc = (r, c)
-            kernels, rd_idx = [], []
-            nxt = {}
-            for g, gr in enumerate(groups):
-                cyc, link = ln[g]
-                if sc.nofab:
-                    nxt[g] = (me_rc, me_rc)
-                else:
-                    i = cyc.index(me_rc)
-                    nxt[g] = (cyc[(i + 1) % N], cyc[(i - 1) % N])
-                nid = [0, 0] if sc.nofab else [int(node(mesh, nxt[g][d]).chip_id) for d in range(2)]
-                rs = noc_rects(mesh, gr)
-                assert len(rs) == 1, rs
-                r0 = list(rs[0][:4])
-                r_noc1 = [r0[2], r0[3], r0[0], r0[1]]
-                cx0, ny0 = noc(mesh, *gr[0])
-                cx1, _ = noc(mesh, *gr[10])
-                cp_rt, rd_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                for j, (x, y) in enumerate(gr):
-                    assert noc(mesh, x, y) == ((cx0, cx1)[j // 10], ny0 + j % 10)
-                    xy = noc(mesh, x, y)
-                    cp_rt[x][y] = [st.buffer_address(), j, g, E]
-                    wr_rt[x][y] = [j, g, E, cx0, cx1, ny0, out_t.buffer_address(), x_t.buffer_address()] + [
-                        idx_t.buffer_address(),
-                        counts_t.buffer_address(),
-                        st.buffer_address(),
-                        tab_t.buffer_address(),
-                        ws_t.buffer_address(),
-                    ]
-                    rd_rt[x][y] = [j, g, E, cx0, cx1, ny0, st.buffer_address(), out_t.buffer_address(), mesh_id] + [
-                        nid[0],
-                        nid[1],
-                        xy[0] | xy[1] << 8,
-                        x_t.buffer_address(),
-                        idx_t.buffer_address(),
-                        counts_t.buffer_address(),
-                        tab_t.buffer_address(),
-                        ws_t.buffer_address(),
-                        dest_t.buffer_address(),
-                    ]
+    for me_rc in chips:
+        pm = perm[me_rc]
+        gl = [rects[pm[g]] for g in range(G)]  # lane g's cores on this chip
+        mux_at = lambda g, d: (sc.mux_cols[pm[g]], sc.mux_rows[pm[g]][d])
+        kernels, rd_idx, nxt = [], {}, {}
+        for g, gr in enumerate(gl):
+            link = ln[g][1]
+            nxt[g] = neighbours(g, me_rc)
+            nid = [int(node(mesh, nxt[g][d]).chip_id) for d in range(2)]
+            assert max(nid) < 256
+
+            def remote(d, j, g=g):  # lane g's core j on the direction-d neighbour, x | y << 8, above the chip id
+                q = noc(mesh, *rects[perm[nxt[g][d]][g]][j])
+                return (q[0] | q[1] << 8) << 8
+
+            cx = [noc(mesh, *gr[NR * k])[0] for k in range(NCOL)]  # the group's NoC columns and rows
+            ry = [noc(mesh, *gr[k])[1] for k in range(NR)]
+            (hx0, hy0), (hx1, hy1) = noc(mesh, *gr[0]), noc(mesh, *gr[-1])
+            assert (hx1 - hx0, hy1 - hy0) == (NCOL - 1, NR - 1), "a group rectangle NoC contiguous"
+            for own in (1, 0):  # (owners and row 4 build with their own slice geometry)
+                sub = [(j, xy) for j, xy in enumerate(gr) if owner(j) == own]
+                _, ksl, dc = cfg.row_geom(0 if own else OWN_ROWS)
+                wr_rt, rd_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                for j, (x, y) in sub:
+                    _, _, k0, _, ds, _, _ = cfg.core_geom(j)
+                    wr_rt[x][y] = [j, E] + cx + ry + [hx0, hy0, hx1, hy1]
+                    rd = [j, g, E, out_t.buffer_address(), ds, mesh_id, nid[0] | remote(0, j), nid[1] | remote(1, j)]
+                    rd += cx + ry + [x_t.buffer_address(), idx_t.buffer_address(), counts_t.buffer_address(), k0]
+                    rd_rt[x][y] = rd + [tab_t.buffer_address(), ws_t.buffer_address(), ch0[j], dest_t.buffer_address()]
+                    # (then the mux client args, below)
+                cs = crs([xy for _, xy in sub])
                 kernels.append(
                     ttnn.KernelDescriptor(
                         kernel_source=kernel("stream_writer.cpp"),
-                        core_ranges=crs(gr),
-                        compile_time_args=[KT, BK, KTD, DC, GC, G, NS, hring.buffer_address(), hflags.buffer_address()]
-                        + r0
-                        + [htile, cfg.HT, cfg.RMAX, cfg.H * 2, cnt_base, idx_addr, cfg.nexp]
-                        + [NX, xring.buffer_address(), xflags.buffer_address(), xprog.buffer_address(), xtile]
-                        + [tab_base, TLW * 4, wgu_ring.buffer_address(), wd_ring.buffer_address()]
-                        + [warr.buffer_address(), freew.buffer_address(), sc.CHT, wtile, sc.D]
-                        + list(ttnn.TensorAccessorArgs(out_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(x_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(idx_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(counts_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(tab_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(ws_t).get_compile_time_args()),
+                        core_ranges=cs,
+                        compile_time_args=[ksl, own, sc.x_ring, xring.buffer_address(), xflags.buffer_address()]
+                        + [xcred.buffer_address(), xtile, sc.land_slots, land.buffer_address(), lflags.buffer_address()]
+                        + [lcred.buffer_address(), ptile, scr.buffer_address(), KTD, NS, hring.buffer_address()]
+                        + [hflags.buffer_address(), htile, cnt_base, tab_base, hcons.buffer_address()]
+                        + [hcolf.buffer_address()],
                         runtime_args=wr_rt,
-                        defines=writer_defs,
                         config=dm(0),
                     )
                 )
-                rd_idx.append(len(kernels))
+                rd_idx[(g, own)] = len(kernels)
                 kernels.append(
                     ttnn.KernelDescriptor(
                         kernel_source=kernel("stream_reader.cpp"),
-                        core_ranges=crs(gr),
-                        compile_time_args=[KT, BK, KTD, DC, GC, G, NS, NX, hflags.buffer_address()]
-                        + [xring.buffer_address(), xflags.buffer_address(), xprog.buffer_address()]
-                        + r_noc1
-                        + [xtile, cnt_base, tab_base, hring.buffer_address(), htile, warr.buffer_address()]
-                        + [0, cfg.HT, wgu_ring.buffer_address(), wd_ring.buffer_address()]
-                        + [cred.buffer_address(), freew.buffer_address(), sc.CHT, wtile]
+                        core_ranges=cs,
+                        compile_time_args=[ksl, dc, own, sc.x_ring, xring.buffer_address(), xflags.buffer_address()]
+                        + [xcred.buffer_address(), xtile, sc.land_slots, land.buffer_address(), lflags.buffer_address()]
+                        + [lcred.buffer_address(), ptile, sc.part_ring, pring.buffer_address(), scr.buffer_address()]
+                        + [KTD, NS, hring.buffer_address(), hflags.buffer_address(), hcolf.buffer_address()]
+                        + [hcred.buffer_address(), hcons.buffer_address(), htile, K, wring.buffer_address()]
+                        + [warr.buffer_address(), cred.buffer_address(), freew.buffer_address(), sc.CHT, wtile, PKE]
+                        + [sc.own_reads, cnt_base, tab_base, TB, cfg.RMAX, cfg.H * 2, idx_addr, cfg.nexp, cfg.HT]
                         + client_ct
-                        + list(ttnn.TensorAccessorArgs(out_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(x_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(idx_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(counts_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(tab_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(ws_t).get_compile_time_args())
-                        + list(ttnn.TensorAccessorArgs(dest_t).get_compile_time_args())
-                        + [cfg.RMAX, cfg.H * 2, cfg.nexp, TLW * 4, idx_addr, sc.D],
+                        + [a for t in (out_t, x_t, idx_t, counts_t, tab_t, ws_t, dest_t) for a in accessor_ct(t)],
                         runtime_args=rd_rt,
                         defines=reader_defs,
                         config=dm(1),
                     )
                 )
-                kernels.append(
-                    ttnn.KernelDescriptor(
-                        kernel_source=kernel("stream_compute.cpp"),
-                        core_ranges=crs(gr),
-                        compile_time_args=[KSL, KTD, DC, DB, cnt_base, G, GC, sc.ks_fl, sc.ks_tl, tab_base + 64],
-                        named_compile_time_args=activation_named_args(),
-                        defines=act_defs + [("DN_LAG", str(cfg.dn_lag)), ("KS_XDIRECT", str(sc.ks_nxr))],
-                        runtime_args=cp_rt,
-                        config=ccfg,
-                    )
+        cp_rt = {own: ttnn.RuntimeArgs() for own in (1, 0)}
+        for g, gr in enumerate(gl):
+            for j, (x, y) in enumerate(gr):
+                cp_rt[1 if owner(j) else 0][x][y] = [st.buffer_address(), j, E]
+        cbs = []
+        for own in (1, 0):
+            cs = crs(own_sets[own])
+            _, ksl, dc = cfg.row_geom(0 if own else OWN_ROWS)
+            wgu, wdn = ksl * NW, KTD * dc
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=kernel("stream_compute.cpp"),
+                    core_ranges=cs,
+                    compile_time_args=[ksl, KTD, dc, DB, cnt_base, NW, sc.fold_lag, sc.tilize_ahead, own]
+                    + [tab_base + 64, cfg.dn_lag],
+                    named_compile_time_args=activation_named_args(),
+                    runtime_args=cp_rt[own],
+                    config=ccfg,
                 )
-            mux_idx = len(kernels)
-            mrt = ttnn.RuntimeArgs()
-            for m in muxes:
-                mrt[m[0]][m[1]] = []
-            if not sc.nofab:
-                kernels.append(
-                    ttnn.KernelDescriptor(
-                        kernel_source="tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp",
-                        core_ranges=crs(muxes),
-                        compile_time_args=list(mcfg.kernel_compile_time_args()),
-                        runtime_args=mrt,
-                        defines=FABRIC_DEFINES,
-                        config=ttnn.DataMovementConfigDescriptor(
-                            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
-                        ),
-                        opt_level=fabric_mux.KernelBuildOptLevel.O3,
-                    )
-                )
-            cbs = [
-                ttnn.cb_descriptor_from_sharded_tensor(0, xring),
-                ttnn.cb_descriptor_from_sharded_tensor(1, wgu_ring),
-                ttnn.cb_descriptor_from_sharded_tensor(2, hring),
-                ttnn.cb_descriptor_from_sharded_tensor(3, wd_ring),
-                cb(7, ttnn.bfloat16, cfg.XRM * BK, cset),
-                cb(8, ttnn.uint32, sc.ks_nxr, cset, page=32),
-                cb(16, cfg.h_dt, 2, cset),
-                ttnn.cb_descriptor_from_sharded_tensor(17, ysh),
-                ttnn.cb_descriptor_from_sharded_tensor(4, land),
-                ttnn.cb_descriptor_from_sharded_tensor(18, pring),
+            )
+            sh = ttnn.cb_descriptor_from_sharded_tensor
+            cbs += [
+                sh(0, xring, total_size=sc.x_ring * ksl * xtile, core_ranges=cs),
+                sh(1, wring, total_size=K * wgu * wtile, core_ranges=cs),
+                sh(3, wring, address_offset=K * wgu * wtile, total_size=K * wdn * wtile, core_ranges=cs),
+                cb(7, ttnn.bfloat16, cfg.XRM * ksl, cs),
+                cb(8, cfg.x_dt, (sc.tilize_ahead // NCOL + 3) * ksl, cs),
+                sh(17, ysh, total_size=YDEP_T * TILE_BYTES[cfg.out_dt], core_ranges=cs),
             ]
-            sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cset, initial_value=0) for s in range(6)]
-            p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-            if not sc.nofab:
-                nmux = 1 if oneway else 2
-                for g, gr in enumerate(groups):
-                    cyc, link = ln[g]
-                    for d in range(nmux):
-                        m = mux_core(g, d, G)
-                        p.kernels[mux_idx].runtime_args[m[0]][m[1]].extend(
-                            mcfg.kernel_runtime_args(
-                                mesh_device=mesh,
-                                source_node_id=node(mesh, me_rc),
-                                destination_node_id=node(mesh, nxt[g][d]),
-                                link_index=link,
-                                program_descriptor=p,
-                                mux_logical_core=ttnn.CoreCoord(*m),
-                            )
-                        )
-                # (the clients: direction d's 17 words a core; full-size channel j of the group's own mux d, or with
-                # one-way lanes direction 1 header-only channel j of the partner's mux)
-                cl, term = {}, {}
-                for g, gr in enumerate(groups):
-                    for d in range(nmux):
-                        m = mux_core(g, d, G)
-                        mux_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m))
-                        master_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*gr[0]))
-                        term_sem = None
-                        for j, (x, y) in enumerate(gr):
-                            args = fabric_mux.client_runtime_args(
-                                connection_valid=True,
-                                is_termination_master=j == 0,
-                                channel_type=ctype,
-                                mux_virtual_core=mux_vc,
-                                client_index=j,
-                                client_logical_core=ttnn.CoreCoord(x, y),
-                                config=mcfg,
-                                program_descriptor=p,
-                                termination_master_virtual_core=master_vc,
-                                termination_master_semaphore_id=term_sem,
-                            )
-                            if j == 0:
-                                term_sem = args[10]
-                            cl[(g, d, j)] = list(args)
-                        term[(g, d)] = term_sem
-                if oneway:
-                    for g, gr in enumerate(groups):
-                        pg = g ^ 1
-                        assert ln[pg][1] == ln[g][1], "partner lanes on one link"
-                        assert nxt[pg][0] == nxt[g][1], "the partner's direction 0 is this lane's direction 1"
-                        m = mux_core(pg, 0, G)
-                        mux_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m))
-                        master_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*groups[pg][0]))
-                        for j, (x, y) in enumerate(gr):
-                            cl[(g, 1, j)] = list(
-                                fabric_mux.client_runtime_args(
-                                    connection_valid=True,
-                                    is_termination_master=False,
-                                    channel_type=hotype,
-                                    mux_virtual_core=mux_vc,
-                                    client_index=j,
-                                    client_logical_core=ttnn.CoreCoord(x, y),
-                                    config=mcfg,
-                                    program_descriptor=p,
-                                    termination_master_virtual_core=master_vc,
-                                    termination_master_semaphore_id=term[(pg, 0)],
-                                )
-                            )
-                for g, gr in enumerate(groups):
-                    for d in range(2):
-                        for j, (x, y) in enumerate(gr):
-                            p.kernels[rd_idx[g]].runtime_args[x][y].extend(cl[(g, d, j)])
-            mc = ttnn.MeshCoordinate(r, c)
-            mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
-    io = [x_t, idx_t, counts_t, ws_t, tab_t, wgu_ring, wd_ring, hring, hflags, xring, xflags, xprog, counts_l1]
-    io += [hcred]
-    io += [idx_l1, table_l1, warr, cred, freew, arr_stage]
-    io += [xcred, lflags, lcred, kscr, land, pring]
-    io += [ysh, dest_t] + [st, out_t]
+        cset = crs(C)
+        cbs += [
+            ttnn.cb_descriptor_from_sharded_tensor(2, hring),
+            ttnn.cb_descriptor_from_sharded_tensor(4, land),
+            cb(16, cfg.h_dt, 2, cset),
+            ttnn.cb_descriptor_from_sharded_tensor(18, pring),
+        ]
+        ms = [mux_at(g, d) for g in range(G) for d in range(nmux)]
+        mrt = ttnn.RuntimeArgs()
+        for m in ms:
+            mrt[m[0]][m[1]] = []
+        mux_idx = len(kernels)
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source="tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp",
+                core_ranges=crs(ms),
+                compile_time_args=list(mcfg.kernel_compile_time_args()),
+                runtime_args=mrt,
+                defines=FABRIC_DEFINES,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+                ),
+                opt_level=fabric_mux.KernelBuildOptLevel.O3,
+            )
+        )
+        sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cset, initial_value=0) for s in range(2)]
+        p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+        for g in range(G):
+            for d in range(nmux):
+                m = mux_at(g, d)
+                p.kernels[mux_idx].runtime_args[m[0]][m[1]].extend(
+                    mcfg.kernel_runtime_args(
+                        mesh_device=mesh,
+                        source_node_id=node(mesh, me_rc),
+                        destination_node_id=node(mesh, nxt[g][d]),
+                        link_index=ln[g][1],
+                        program_descriptor=p,
+                        mux_logical_core=ttnn.CoreCoord(*m),
+                    )
+                )
+        # the mux clients, 17 RT words a direction: core j of lane g is full-size client j of the lane's direction-d
+        # mux (its core 0 the termination master); with one-way lanes direction 1 is header-only client j of the
+        # partner lane's mux (the partner's master counts it). Every lane's direction 0 first: the partners' semaphores.
+        client_rt, term_sem = {}, {}
+
+        def full_size_clients(g, d):
+            m = mux_at(g, d)
+            mux_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m))
+            master_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*gl[g][0]))
+            sem = None
+            for j, (x, y) in enumerate(gl[g]):
+                args = fabric_mux.client_runtime_args(
+                    connection_valid=True,
+                    is_termination_master=j == 0,
+                    channel_type=ctype,
+                    mux_virtual_core=mux_vc,
+                    client_index=j,
+                    client_logical_core=ttnn.CoreCoord(x, y),
+                    config=mcfg,
+                    program_descriptor=p,
+                    termination_master_virtual_core=master_vc,
+                    termination_master_semaphore_id=sem,
+                )
+                if j == 0:
+                    sem = args[10]
+                client_rt[(g, d, j)] = list(args)
+            term_sem[(g, d)] = sem
+
+        for g in range(G):
+            full_size_clients(g, 0)
+        for g in range(G):
+            if oneway:
+                pg = g ^ 1
+                assert ln[pg][1] == ln[g][1], "partner lanes on one link"
+                m = mux_at(pg, 0)
+                mux_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m))
+                master_vc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*gl[pg][0]))
+                for j, (x, y) in enumerate(gl[g]):
+                    client_rt[(g, 1, j)] = fabric_mux.client_runtime_args(
+                        connection_valid=True,
+                        is_termination_master=False,
+                        channel_type=hotype,
+                        mux_virtual_core=mux_vc,
+                        client_index=j,
+                        client_logical_core=ttnn.CoreCoord(x, y),
+                        config=mcfg,
+                        program_descriptor=p,
+                        termination_master_virtual_core=master_vc,
+                        termination_master_semaphore_id=term_sem[(pg, 0)],
+                    )
+            else:
+                full_size_clients(g, 1)
+            for j, (x, y) in enumerate(gl[g]):
+                rt = p.kernels[rd_idx[(g, 1 if owner(j) else 0)]].runtime_args[x][y]
+                rt.extend(client_rt[(g, 0, j)])
+                rt.extend(client_rt[(g, 1, j)])
+        mc = ttnn.MeshCoordinate(*me_rc)
+        mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
+    io = [x_t, idx_t, counts_t, ws_t, tab_t, wring, warr, cred, freew, hring, hflags, hcolf, hcred, xring, xflags]
+    io += [xcred, land, lflags, lcred, pring, scr, counts_l1, idx_l1, table_l1, st, out_t, hcons, ysh, dest_t]
     return mpd, io, st
 
 
 def stream_span_us(st, ci, clk):
-    """The stream's device time on chip ci: earliest compute start to latest compute end over the group cores."""
+    """The stream's device time on chip ci: earliest compute start (stamp word 0) to latest compute end (word 63) over
+    the group cores."""
     s = ttnn.to_torch(ttnn.get_device_tensors(st)[ci]).to(torch.int64) & 0xFFFFFFFF
-    s = s.reshape(-1, 8 * 64)
+    s = s.reshape(-1, 8 * s.shape[-1])
     rel = lambda v: ((v - int(s[0, 0]) + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
     return (int(rel(s[:, 63]).max()) - int(rel(s[:, 0]).min())) / clk

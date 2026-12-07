@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The weight-streaming layer's configuration: the layer's shape (LayerConfig), the routed experts' group geometry on a
-chip (GroupConfig) and the expert stream (StreamConfig), with the presets the layer runs as - the Galaxy torus, the
-QuietBox ring, the one-chip proxy. The defaults are the Galaxy's tuned values (ws_expert/WORKLOG.md stage 19).
+"""The weight-streaming layer's configuration: the layer's shape (LayerConfig), the routed experts' 5 x 5 groups on a
+chip (GroupConfig) and the expert stream (StreamConfig), with the presets the layer runs as - the Galaxy torus and the
+QuietBox ring. The defaults are the Galaxy's (ws_expert's 5 x 5 lane in the layer: WSY_L5=1, L5Cfg hmc 2, row-major
+result rows, muxes on NOC0).
 
 Short field names follow the kernels' compile-time args: KT / HT the K / H dims in tiles, PAIRS the routed expert's
-gate/up tile pairs (I / 32), DCOLS a group core's down columns (tiles), RMAX an expert's most row tiles."""
+gate/up tile pairs (I / 32), RMAX an expert's most row tiles."""
 
 from dataclasses import dataclass
 
@@ -37,21 +38,30 @@ class LayerConfig:
 FENCE_ROWS = 16
 
 
+# A group is 5 columns x 5 rows of cores, core j = 5 c + r (column c, row r). The gate/up's K (120 tiles) is split over
+# the rows - rows 0-3 25 tiles each, row 4 the last 20 - and its 20 pairs over the columns (column c: pairs 4 c .. 4 c +
+# 3). Row r < 4 of column c owns pair 4 c + r: it folds the column's 5 partials of that pair into its h tile and runs 4
+# down columns; row 4 owns no pair and runs 8 down columns, so every core does about the same tile products a row.
+NR, NCOL = 5, 5  # rows, columns of a group
+OWN_ROWS = 4  # the rows that own a pair
+NW = 8  # partial tiles a core and row (its column's 4 pairs x gate / up)
+
+
 @dataclass
 class GroupConfig:
-    """The routed experts on a chip: G groups of GC cores, each group computing its lane's experts on the chip's T
+    """The routed experts on a chip: G groups of GC = 25 cores, each group computing its lane's experts on the chip's T
     tokens (an expert's M <= MMAX rows)."""
 
     H: int = 3840
     I: int = 640
     nexp: int = 640
     G: int = 4
-    GC: int = 20  # cores a group: 2 columns x 10 rows
+    GC: int = NR * NCOL
     MMAX: int = 31250
     T: int = 31250
-    XRM: int = 4  # row-major x staging (rows of the gather)
+    XRM: int = 2  # row-major x staging (rows of the gather)
     dn_lag: int = 3  # the down of row q runs once row q + dn_lag is folded
-    NS: int = 4  # h ring slots
+    NS: int = 5  # h ring slots
     x_dt: object = ttnn.bfloat8_b
     w_dt: object = ttnn.bfloat4_b
     h_dt: object = ttnn.bfloat8_b
@@ -60,8 +70,20 @@ class GroupConfig:
     KT = property(lambda s: s.H // 32)
     PAIRS = property(lambda s: s.I // 32)
     HT = property(lambda s: s.H // 32)
-    DCOLS = property(lambda s: s.HT // s.GC)
+    DCOLS = property(lambda s: s.HT // s.GC)  # an owner's down columns (row 4: twice as many)
     RMAX = property(lambda s: (s.MMAX + 31) // 32)
+
+    def row_geom(self, r):
+        """(K offset, K tiles, down columns) of row r."""
+        big = 25
+        return (big * r, big, 4) if r < OWN_ROWS else (OWN_ROWS * big, self.KT - OWN_ROWS * big, 8)
+
+    def core_geom(self, j):
+        """(c, r, K offset, K tiles, first down column, down columns, owner) of core j = 5 c + r."""
+        c, r = j // NR, j % NR
+        k0, ksl, dc = self.row_geom(r)
+        ds = (self.PAIRS // NCOL * c + r) * dc if r < OWN_ROWS else OWN_ROWS * 4 * NCOL + dc * c
+        return c, r, k0, ksl, ds, dc, r < OWN_ROWS
 
 
 def group_config(nexp, G, T):
@@ -71,39 +93,33 @@ def group_config(nexp, G, T):
 
 @dataclass
 class StreamConfig:
-    """The expert stream (stream.py): lanes, weight slots and the K-split groups' rings."""
+    """The expert stream (stream.py): lanes, weight slots, the groups' rings and the core layout."""
 
-    CHT: int = 24  # tiles a packet (24 x 576 B bfp4 = 13.8 KB): 15 packets a slice, the first 10 gate / up
+    CHT: int = 20  # tiles a packet (20 x 576 B bfp4 = 11.5 KB): an owner's slice 10 gate/up + 4 down, row 4's 8 + 8
     NL: int = 2  # links a cycle edge (lanes = cycles x links, x 2 with one-way lanes)
     cycles: tuple = None  # Hamiltonian cycles (mesh coordinates in order)
     nbuf: int = 2  # mux buffers a channel
-    D: int = 4  # own-expert chunk reads in flight
     slots: str = "d0,d1,d0d1,any"  # weight slots a core and the experts each takes (schedule.slot_types)
     keep: int = 2  # schedule: slots an owner leaves free when it injects
     sched_c: int = 7  # the schedule model's compute time per expert (packet times) the static order is planned with
-    wpoll: int = 1  # the reader serves its weight queues every wpoll turns of its loop
-    # one chip, no fabric (STREAM_NO_FABRIC): no mux kernels, every expert the chip's own and read from DRAM, nothing
-    # forwarded - the per-chip load of the stream without its fabric traffic. On a mesh every chip runs the same
-    # one-chip program on its own inputs.
-    nofab: bool = False
     # one-way lanes: each (cycle, link) gives two lanes, one a direction (the second on the reversed cycle), every expert
     # all the way round its lane's direction; a lane's credits go back on the other direction's connection, its partner
     # lane's (g ^ 1): header-only channels on the partner's mux
     oneway: bool = False
-    # the K-split groups: core (c, r) holds W_gu[K tiles KSL r .., pairs 10 c ..] and computes partials of its column's
-    # pairs; x rows go partner to partner, partials are reduce-scattered down the column to each pair's owner
-    ks_nxr: int = 8  # x ring rows
-    ks_d: int = 4  # landing slots (rows of 10 contributions)
-    ks_pd: int = 1  # partial ring rows
-    ks_fl: int = 2  # fold lag (rows)
-    ks_tl: int = 7  # tilize look-ahead (rows)
-    ks_bal: int = 5  # partials by distance: the BRISC to itself + the next ks_bal - 1 rows down, the NCRISC the rest
-    ydep: int = 1  # down output staging (CB 17), rows
-
-
-def proxy_stream(G, **kw):
-    """The one-chip proxy: no fabric, every expert the chip's own, slots of any kind."""
-    return StreamConfig(cycles=[[(0, 0)]] * ((G + 1) // 2), nofab=True, slots="any,any,any,any", keep=0, **kw)
+    own_reads: int = 4  # own-expert chunk reads in flight (DRAM -> weight slot)
+    x_ring: int = 6  # x ring rows (each row's K slice goes to the row's 5 cores)
+    land_slots: int = 3  # landing slots an owner (rows of the column's 5 partials)
+    part_ring: int = 2  # partial ring rows (CB 18)
+    fold_lag: int = 2  # rows a fold runs behind its gate/up
+    tilize_ahead: int = 9  # x rows tilized ahead (a core's own rows are 1 in 5)
+    # lanes onto the group rectangles a chip by the chip's ethernet cores (stream.place_lanes), so the muxes' paths to
+    # their routers share as few ethernet-row links as the chip allows; False: lane g on rectangle g everywhere
+    place: bool = True
+    # group rectangle q: top-left logical core, its muxes' column (west of it) and rows (direction 0, direction 1); a
+    # Galaxy chip (12 x 10: logical columns 0-6 and 7-11 NoC contiguous) holds all four
+    origins: tuple = ((1, 0), (1, 5), (7, 0), (7, 5))
+    mux_cols: tuple = (0, 0, 6, 6)
+    mux_rows: tuple = ((1, 3), (6, 8), (1, 3), (6, 8))
 
 
 def torus_stream(shape, **kw):
@@ -112,5 +128,8 @@ def torus_stream(shape, **kw):
 
 
 def ring_stream(n, oneway=True, **kw):
-    """A 1 x n ring (the QuietBox: n = 4): one cycle x 2 links; one-way lanes give 4 (G 4), bidirectional 2 (G 2)."""
+    """A 1 x n ring (the QuietBox: n = 4): one cycle x 2 links; one-way lanes give 4 (G 4: a lane takes direction 0
+    only, so its slots are d0 / any), bidirectional 2 (G 2)."""
+    if oneway:
+        kw.setdefault("slots", "d0,d0,any,any")
     return StreamConfig(cycles=[[(0, c) for c in range(n)]], oneway=oneway, **kw)

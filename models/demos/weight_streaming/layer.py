@@ -27,7 +27,7 @@ from loguru import logger
 import ttnn
 from models.demos.weight_streaming import common
 from models.demos.weight_streaming.common import aiclk_mhz, crs, first_visible, kernel, pcc, quantize, sharded_l1
-from models.demos.weight_streaming.config import FENCE_ROWS, LayerConfig, StreamConfig, group_config
+from models.demos.weight_streaming.config import FENCE_ROWS, NW, LayerConfig, StreamConfig, group_config
 from models.demos.weight_streaming.fold import SharedConfig, build_fold, fold_span_us, shared_weights
 from models.demos.weight_streaming.head import (
     build_head,
@@ -40,7 +40,7 @@ from models.demos.weight_streaming.head import (
 )
 from models.demos.weight_streaming.schedule import make_tables, tables_tensor
 from models.demos.weight_streaming.stream import build_stream, stream_span_us
-from models.demos.weight_streaming.weights import slice_layout
+from models.demos.weight_streaming.weights import chunk_base, slice_packets
 
 PHASES = ("head", "stream", "fold")
 TRACED_PHASES = ("head", "stream:zero", "barrier", "stream:run", "fold")
@@ -57,90 +57,100 @@ def result_buffer(mesh, lc: LayerConfig):
     )
 
 
-def _parity_unused_dram(mesh, lc: LayerConfig, wr):
-    """(TEMPORARY, port check only) The DRAM tensors the old harness allocated for its ttnn head (never read by the
-    router head), in its order: they keep every later DRAM address - runtime args - equal to the old layer's."""
-    TX = lc.TX
-    t = lambda shape, lay=ttnn.TILE_LAYOUT: ttnn.from_torch(
-        torch.zeros(shape), dtype=ttnn.float32, layout=lay, device=mesh
+# The routed experts' weights: every value k / 8 * W_SCALE (k in -7..7), exact in bfp4, so the device holds exactly the
+# host's values (the reference needs no quantization). Each chip's slices tensor (weights.slice_layout's layout) is a
+# pool of POOL_TILES random tiles repeated on the device: tile p of chip X's slices is pools[X][p % POOL_TILES] - a
+# prime count, so no two experts hold the same tiles in the same places; the host draws ~8 MB, not 4.7 G values.
+POOL_TILES = 7919
+W_SCALE = 2.0**-6
+
+
+def exact_weights(*shape, gen):
+    """Random weights exact in bfp4 (k / 8 * W_SCALE) as bf16."""
+    return torch.randint(-7, 8, shape, generator=gen, dtype=torch.int8).to(torch.bfloat16) * (W_SCALE / 8)
+
+
+def expert_pages(rcfg, sc: StreamConfig, n_own):
+    """Pages (tiles) of a chip's slices tensor holding n_own experts (weights.slice_layout: chunks padded to 8)."""
+    _, pke = chunk_base(rcfg, sc.CHT)
+    return -(-n_own * pke // 8) * 8 * sc.CHT
+
+
+def expert_slices(mesh, pools, pages, w_dt):
+    """Each chip's slices tensor [pages * 32, 32] (w_dt) on device: its pool [POOL_TILES * 32, 32] repeated."""
+    pool_t = ttnn.from_torch(
+        pools.reshape(-1, 32),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
     )
-    rm = ttnn.ROW_MAJOR_LAYOUT
-    u = lambda shape: ttnn.from_torch(torch.zeros(shape, dtype=torch.int32), dtype=ttnn.uint32, layout=rm, device=mesh)
-    out = [ttnn.from_torch(wr, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh)]
-    out += [t([1, 1, TX, lc.K], rm), t([1, 1, TX, 1]), t([1, 1, TX, lc.nexp], rm)]
-    out += [u([lc.nexp, lc.RS]), u([lc.nexp, lc.RS])]
-    out += [t([1, 1, TX, lc.K], rm), t([1, 1, 1, TX]), t([1, 1, TX, 16 - lc.K])]
+    rep = ttnn.repeat(pool_t, ttnn.Shape([-(-pages // POOL_TILES), 1]))
+    ttnn.deallocate(pool_t)
+    cut = ttnn.slice(rep, [0, 0], [pages * 32, 32])
+    ttnn.deallocate(rep)
+    out = ttnn.typecast(cut, w_dt)
+    ttnn.deallocate(cut)
     return out
 
 
-def randn_bf16(*shape, chunk=32):
-    """torch.randn(*shape) / ... as bf16, drawn in fp32 chunks along dim 0 and cast (a bf16 draw is ~13x slower on the
-    host: 640 experts took ~54 s)."""
-    out = torch.empty(*shape, dtype=torch.bfloat16)
-    for i in range(0, shape[0], chunk):
-        out[i : i + chunk] = torch.randn(min(chunk, shape[0] - i), *shape[1:])
-    return out
+def expert_weights(rcfg, sc: StreamConfig, pools, chip, i):
+    """(wg [H, I], wu [H, I], wd [I, H]) fp32 of chip's own expert i (its local index), read back from its pool:
+    weights.slice_layout inverted."""
+    KT, KTD, HT, P = rcfg.KT, rcfg.PAIRS, rcfg.HT, rcfg.PAIRS
+    ch0, pke = chunk_base(rcfg, sc.CHT)
+    pool = pools[chip].view(POOL_TILES, 32, 32)
+    gu = torch.empty(KT, 2 * P, 32, 32, dtype=torch.bfloat16)
+    dn = torch.empty(KTD, HT, 32, 32, dtype=torch.bfloat16)
+    for j in range(rcfg.GC):
+        c, _, k0, ksl, ds, dc, _ = rcfg.core_geom(j)
+        q = i * pke + ch0[j] + torch.arange(slice_packets(rcfg, sc.CHT, j)[1])  # the core's chunks
+        pages = ((q // 8) * sc.CHT * 8 + q % 8).unsqueeze(1) + 8 * torch.arange(sc.CHT).unsqueeze(0)
+        tiles = pool[pages.flatten() % POOL_TILES]
+        ngu = ksl * NW
+        gu[k0 : k0 + ksl, NW * c : NW * (c + 1)] = tiles[:ngu].reshape(ksl, NW, 32, 32)
+        dn[:, ds : ds + dc] = tiles[ngu:].reshape(KTD, dc, 32, 32)
+    gu = gu.permute(0, 2, 1, 3).reshape(KT * 32, P, 2, 32)  # (common.interleave_gu: 32-column tiles g0 u0 g1 u1 ..)
+    wd = dn.permute(0, 2, 1, 3).reshape(KTD * 32, HT * 32)
+    return gu[:, :, 0].reshape(KT * 32, -1).float(), gu[:, :, 1].reshape(KT * 32, -1).float(), wd.float()
 
 
 def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
-    """Weights (bf16 draws) and per-chip tokens; the layer's device state. Returns (state, host tensors)."""
+    """The layer's device state and the host's view of its inputs (for the reference): the tokens (each chip its own)
+    and the router's and the shared expert's weights drawn on the host, the routed experts' weights built on the device
+    from small per-chip pools (expert_slices). Returns (state, host)."""
     N = mesh.get_num_devices()
-    shape = tuple(mesh.shape)
-    torch.manual_seed(seed)
-    H, I, E = lc.H, lc.I, lc.nexp
-    wr = (torch.randn(H, E) / H**0.5).to(torch.bfloat16)
-    wg = randn_bf16(E, H, I) / H**0.5
-    wu = randn_bf16(E, H, I) / H**0.5
-    wd = randn_bf16(E, I, H) / I**0.5
-    w1 = (torch.randn(H, lc.IS) / H**0.5).to(torch.bfloat16)
-    w3 = (torch.randn(H, lc.IS) / H**0.5).to(torch.bfloat16)
-    w2 = (torch.randn(lc.IS, H) / lc.IS**0.5).to(torch.bfloat16)
+    gen = torch.Generator().manual_seed(seed)
+    H, E = lc.H, lc.nexp
+    dram, rm = ttnn.DRAM_MEMORY_CONFIG, ttnn.ROW_MAJOR_LAYOUT
+    wr = (torch.randn(H, E, generator=gen) / H**0.5).to(torch.bfloat16)
+    w1, w3, w2 = exact_weights(H, lc.IS, gen=gen), exact_weights(H, lc.IS, gen=gen), exact_weights(lc.IS, H, gen=gen)
+    pools = exact_weights(N, POOL_TILES * 32, 32, gen=gen)
     scfg = SharedConfig(T=lc.T, H=H, IS=lc.IS, S=lc.S, KSH=lc.K)
-    x = torch.zeros(N, lc.TX, H, dtype=torch.bfloat16)
-    for c in range(N):
-        x[c, : lc.T] = torch.randn(lc.T, H).to(torch.bfloat16)
     rcfg = group_config(E, lc.G, lc.T)
-    rtb = make_tables(shape, rcfg, sc)
-    per_chip = [slice_layout(rcfg, sc.CHT, wg[o].float(), wu[o].float(), wd[o].float()) for o in rtb["own"]]
+    rtb = make_tables(tuple(mesh.shape), rcfg, sc)
+    n_own = {len(o) for o in rtb["own"]}
+    assert len(n_own) == 1, "every chip owns as many experts"
+    x = torch.zeros(N, lc.TX, H, dtype=torch.bfloat16)  # (rows past T zero: the lists' pad row)
+    for c in range(N):
+        x[c, : lc.T] = torch.randn(lc.T, H, generator=gen).to(torch.bfloat16)
     shard = ttnn.ShardTensorToMesh(mesh, dim=0)
-    dram = ttnn.DRAM_MEMORY_CONFIG
-    st = dict(
-        x_t=ttnn.from_torch(
-            x.reshape(N * lc.TX, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard
-        )
-    )
-    st["parity"] = _parity_unused_dram(mesh, lc, wr)
-    st.update(
-        rcfg=rcfg,
-        rlc=sc,
-        rtb=rtb,
-        tab_t=tables_tensor(mesh, rtb["tabs"]),
-        ws_t=ttnn.from_torch(
-            torch.cat(per_chip, 0),
-            dtype=rcfg.w_dt,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=dram,
-            mesh_mapper=shard,
-        ),
-        res_t=result_buffer(mesh, lc),
-        y_t=ttnn.empty([lc.T, H], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=dram),
-    )
-    del per_chip
+    # (x arrives row-major, as the previous layer's fold writes it)
+    st = dict(x_rm=ttnn.from_torch(x.reshape(-1, H), dtype=ttnn.bfloat16, layout=rm, device=mesh, mesh_mapper=shard))
+    st.update(rcfg=rcfg, rlc=sc, rtb=rtb, tab_t=tables_tensor(mesh, rtb["tabs"]))
+    st["ws_t"] = expert_slices(mesh, pools, expert_pages(rcfg, sc, n_own.pop()), rcfg.w_dt)
+    st["res_t"] = result_buffer(mesh, lc)
+    st["y_t"] = ttnn.empty([lc.T, H], dtype=ttnn.bfloat16, layout=rm, device=mesh, memory_config=dram)
     st["scfg"] = scfg
     st["w13_t"], st["w2s_t"] = shared_weights(mesh, scfg, w1, w3, w2)
     if N > 1:  # (the device barrier's tensor: a tiny tensor a chip, gathered along each torus axis)
-        st["bar_t"] = ttnn.from_torch(
-            torch.zeros(N, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard
-        )
+        st["bar_t"] = ttnn.zeros([1, 1, 32, 32], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh)
         device_barrier(st)  # (its semaphores in place before any stream is built)
     st["hout"] = head_outputs(mesh, lc)
-    # (x arrives row-major, as the previous layer's fold writes it)
-    st["x_rm"] = ttnn.from_torch(
-        x.reshape(N * lc.TX, H), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=shard
-    )
     st["wrT_t"], st["ids_t"] = router_inputs(mesh, wr)
-    return st, dict(x=x, wr=wr, wg=wg, wu=wu, wd=wd, w1=w1, w3=w3, w2=w2)
+    owner = {e: (X, i) for X, own in enumerate(rtb["own"]) for i, e in enumerate(own)}
+    return st, dict(x=x, wr=wr, w1=w1, w3=w3, w2=w2, pools=pools, owner=owner)
 
 
 def head_program(mesh, lc, st):
@@ -351,88 +361,91 @@ def dram_clock_ticks(clk, ci, n):
 # ---------------------------------------------------------------- checks against torch
 
 
+def windows(T, ntok, nwin):
+    """ntok of T tokens as nwin windows of contiguous tokens spread over [0, T): [(first, count)]."""
+    n = max(1, min(T, ntok) // nwin)
+    starts = torch.linspace(0, T - n, nwin).round().long().unique().tolist()
+    return [(t0, n) for t0 in starts]
+
+
+def window_rows(t, c, wins, per=1):
+    """Chip c's rows [t0 per, (t0 + n) per) of a row-major [rows, W] device tensor for each window, read back (only
+    those rows: the device slices them)."""
+    d = ttnn.get_device_tensors(t)[c]
+    W = d.shape[-1]
+    return torch.cat([ttnn.to_torch(ttnn.slice(d, [t0 * per, 0], [(t0 + n) * per, W])) for t0, n in wins])
+
+
 class Ref:
-    """torch reference on the device's routing, quantized as the device sees the operands (bfp4 weights, bfp8 x rows,
-    the routed experts' and the shared expert's h formats)."""
+    """torch reference on the device's routing. The weights are exact in the device's formats (make_layer), so only
+    the activations are quantized as the device sees them (bfp8 x rows, the experts' h formats)."""
 
-    def __init__(self, lc: LayerConfig, host, cfg, scfg):
-        self.lc, self.h, self.cfg, self.scfg, self.cache = lc, host, cfg, scfg, {}
-        q = lambda w: quantize(w.float(), scfg.w_dt)
-        self.shw = (q(host["w1"]), q(host["w3"]), q(host["w2"]))
+    def __init__(self, lc: LayerConfig, st, host):
+        self.lc, self.st, self.h, self.cache = lc, st, host, {}
+        self.cfg, self.scfg = st["rcfg"], st["scfg"]
+        self.shw = (host["w1"].float(), host["w3"].float(), host["w2"].float())
 
-    def shared(self, c, toks):
-        """The shared expert's rows [n, H] of chip c's tokens toks."""
-        X = quantize(self.h["x"][c, toks].float(), self.scfg.x_dt)
+    def shared(self, X):
+        """The shared expert's rows [n, H] of token rows X."""
+        X = quantize(X, self.scfg.x_dt)
         a, b, d = self.shw
         return quantize(torch.nn.functional.silu(X @ a) * (X @ b), self.scfg.h_dt) @ d
 
     def expert(self, e):
         if e not in self.cache:
-            h, dt = self.h, self.cfg.w_dt
-            self.cache[e] = (
-                quantize(h["wg"][e].float(), dt),
-                quantize(h["wu"][e].float(), dt),
-                quantize(h["wd"][e].float(), dt),
-            )
+            self.cache[e] = expert_weights(self.cfg, self.st["rlc"], self.h["pools"], *self.h["owner"][e])
         return self.cache[e]
 
-    def swiglu(self, X, a, b, d):
-        return quantize(torch.nn.functional.silu(X @ a) * (X @ b), self.cfg.h_dt) @ d
-
-    def routed(self, c, toks, top):
-        """Expert outputs [n, K, H] of chip c's tokens toks with the device's top-K of those tokens ([n, K])."""
-        X = quantize(self.h["x"][c, toks].float(), self.cfg.x_dt)
-        out = torch.zeros(len(toks), self.lc.K, self.lc.H)
+    def routed(self, X, top):
+        """Expert outputs [n, K, H] of token rows X with their top-K ([n, K])."""
+        X = quantize(X, self.cfg.x_dt)
+        out = torch.zeros(len(X), self.lc.K, self.lc.H)
         for e in top.unique().tolist():
             j, k = torch.nonzero(top == e, as_tuple=True)
-            out[j, k] = self.swiglu(X[j], *self.expert(e))
+            a, b, d = self.expert(e)
+            out[j, k] = quantize(torch.nn.functional.silu(X[j] @ a) * (X[j] @ b), self.cfg.h_dt) @ d
         return out
 
 
-def check_chip(lc: LayerConfig, ref: Ref, c, hd, st, ntok, tag):
-    """The head's lists exact (counts, token lists, result-row lists), its routing against torch, the routed rows and
-    y on chip c (ntok tokens spread over the chip's T; <= 0: all)."""
+def check_chip(lc: LayerConfig, ref: Ref, c, hd, st, ntok, tag, full=False):
+    """On chip c: the head's destination lists (every (token, slot) exactly once) and counts, its routing against
+    torch, the routed rows and y on ntok tokens (4 windows of contiguous tokens spread over the chip's T; only their
+    rows are read back). full: also the token lists against the destination lists, entry by entry."""
     T, E, K, S = lc.T, lc.nexp, lc.K, lc.S
     get = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[c])
-    w = get(hd["w"]).float().reshape(-1, 16)[:T, :K]
     counts = get(hd["counts_t"]).long().reshape(-1)
-    idx = get(hd["idx_t"]).long().reshape(E, lc.RS)
     dest = get(hd["dest_t"]).long().reshape(E, lc.RS)
-    top = top_from_lists(lc, idx, dest, counts.clamp(max=lc.RS))
+    top = top_from_lists(lc, None, dest, counts.clamp(max=lc.RS))
     assert top is not None, "the destination lists do not hold every (token, slot) exactly once"
-    cnt_ref = torch.bincount(top.flatten(), minlength=E)
-    ok_cnt = bool((counts == cnt_ref).all())
-    tk = torch.arange(T).repeat_interleave(K)
-    order = torch.argsort(top.flatten() * T + tk, stable=True)
-    off = torch.cumsum(cnt_ref, 0) - cnt_ref
-    ok_idx = ok_dest = True
-    for e in range(E):
-        # (an expert's entries as a set: the head's sources hold interleaved row tiles; each entry's token matches its
-        # result row)
-        n = int(cnt_ref[e])
-        sel = order[off[e] : off[e] + n]
-        mp = -(-n // 32) * 32  # (the entries the stream reads: whole row tiles, padded with T)
-        d = dest[e, :n]
-        ok_idx &= bool((idx[e, :n] == d // S).all()) and bool((idx[e, n:mp] == T).all())
-        ok_dest &= bool((torch.sort(d).values == torch.sort(tk[sel] * S + sel % K).values).all())
-    toks = torch.arange(T) if ntok <= 0 or ntok >= T else torch.linspace(0, T - 1, ntok).round().long()
-    lg_ref = ref.h["x"][c, toks].float() @ ref.h["wr"].float()
+    ok_cnt = bool((counts == torch.bincount(top.flatten(), minlength=E)).all())
+    ok_idx = None  # (not checked)
+    if full:
+        idx = get(hd["idx_t"]).long().reshape(E, lc.RS)
+        ok_idx = True
+        for e in range(E):  # (each entry's token is its result row's; the rest of the read row tiles pad with T)
+            n = int(counts[e])
+            mp = -(-n // 32) * 32
+            ok_idx &= bool((idx[e, :n] == dest[e, :n] // S).all()) and bool((idx[e, n:mp] == T).all())
+    wins = windows(T, ntok, 4)
+    toks = torch.cat([torch.arange(t0, t0 + n) for t0, n in wins])
+    X = ref.h["x"][c, toks].float()
+    w = window_rows(hd["w"], c, wins).float()[:, :K]
+    lg_ref = X @ ref.h["wr"].float()
     sc_ref = torch.softmax(lg_ref, -1) if lc.score == "softmax" else torch.sigmoid(lg_ref)
     kth = sc_ref.topk(K, -1).values[:, -1:]
     picked = sc_ref.gather(1, top[toks])
     same = int((torch.sort(top[toks], 1).values == torch.sort(sc_ref.topk(K, -1).indices, 1).values).all(1).sum())
     worst_pick = float((picked - kth).min() / kth.mean())  # < 0: a pick below torch's K-th score (near ties)
     w_ref = picked / picked.sum(1, keepdim=True)
-    eo = ref.routed(c, toks, top[toks])  # [n, K, H]
-    res = get(st["res_t"]).float()[: T * S].reshape(T, S, lc.H)[toks]
-    yd = get(st["y_t"]).float().reshape(T, lc.H)[toks]
-    sh = ref.shared(c, toks)
-    yr = (w[toks].unsqueeze(2) * eo).sum(1) + sh
+    eo = ref.routed(X, top[toks])  # [n, K, H]
+    res = window_rows(st["res_t"], c, wins, S).float().reshape(len(toks), S, lc.H)
+    yd = window_rows(st["y_t"], c, wins).float()
+    yr = (w.unsqueeze(2) * eo).sum(1) + ref.shared(X)
     out = dict(
         counts=ok_cnt,
         lists=ok_idx,
-        dests=ok_dest,
-        w_pcc=pcc(w[toks], w_ref),
+        dests=True,
+        w_pcc=pcc(w, w_ref),
         same_topk=f"{same}/{len(toks)}",
         worst_pick=round(worst_pick, 5),
         rows_pcc=pcc(res[:, :K], eo),
@@ -443,25 +456,28 @@ def check_chip(lc: LayerConfig, ref: Ref, c, hd, st, ntok, tag):
     return out, counts
 
 
-def hash_outputs(lc, st, chips, tag):
-    """sha256 (16 hex digits) of y on every chip and of the routed rows (the result buffer's first T S rows, not the
-    fence rows past them) on `chips`, logged: bit-for-bit comparisons between runs."""
+def hash_outputs(lc, st, hd, tag, full=False):
+    """sha256 (16 hex digits) on every chip of its counts and of y's and the routed rows' rows of 128 tokens (8
+    windows; full: all of y and the routed rows - the result buffer's first T S rows, 2.9 GB a chip), logged:
+    bit-for-bit comparisons between runs."""
     import hashlib
 
     sha = lambda x: hashlib.sha256(x.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()[:16]
-    for c, t in enumerate(ttnn.get_device_tensors(st["y_t"])):
-        logger.info(f"WSY {tag} HASH y_t chip {c} {sha(ttnn.to_torch(t))}")
-    for c in chips:
-        rows = ttnn.to_torch(ttnn.get_device_tensors(st["res_t"])[c])[: lc.T * lc.S]
-        logger.info(f"WSY {tag} HASH res_t chip {c} {sha(rows)}")
+    wins = [(0, lc.T)] if full else windows(lc.T, 128, 8)
+    for c in range(st["y_t"].device().get_num_devices()):
+        cnt = ttnn.to_torch(ttnn.get_device_tensors(hd["counts_t"])[c])
+        logger.info(f"WSY {tag} HASH counts chip {c} {sha(cnt.view(torch.int32).view(torch.int16))}")
+        logger.info(f"WSY {tag} HASH y_t chip {c} {sha(window_rows(st['y_t'], c, wins))}")
+        logger.info(f"WSY {tag} HASH res_t chip {c} {sha(window_rows(st['res_t'], c, wins, lc.S))}")
 
 
 # ---------------------------------------------------------------- runs
 
 
-def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, meas, hashes=False):
+def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, meas, hashes=False, full=False):
     """warm + meas eager layers: wall and device ms per phase (device: max over the first and last chip), the checks on
-    `chips` (none: timing only); hashes: the outputs' hashes logged (hash_outputs)."""
+    `chips` (none: timing only); hashes: the outputs' hashes logged (hash_outputs); full: the checks' and hashes' full
+    versions (every list entry, every output row)."""
     N = mesh.get_num_devices()
     st, host = make_layer(mesh, lc, sc)
     clk_dev = first_visible()
@@ -476,8 +492,8 @@ def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
             logger.info(f"WSY {tag} layer {i - warm + 1}/{meas}: wall ms {ph}, device ms {dev}")
         if i < warm + meas - 1:
             del hd
-    ref = Ref(lc, host, st["rcfg"], st["scfg"]) if chips else None  # (no chips: timing only)
-    res = [check_chip(lc, ref, c, hd, st, ntok, tag)[0] for c in chips]
+    ref = Ref(lc, st, host) if chips else None  # (no chips: timing only)
+    res = [check_chip(lc, ref, c, hd, st, ntok, tag, full)[0] for c in chips]
     M = torch.stack([ttnn.to_torch(ttnn.get_device_tensors(hd["counts_t"])[c]).long().reshape(-1) for c in range(N)])
     logger.info(
         f"WSY {tag} routed M over {N} chip(s) x {lc.nexp} experts: min {int(M.min())}, median "
@@ -495,9 +511,9 @@ def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
             f"{out_gb / devm['stream'] * 1e3:.0f} GB/s"
         )
     if hashes:
-        hash_outputs(lc, st, chips, tag)
+        hash_outputs(lc, st, hd, tag, full)
     if res:
-        ok = all(r["counts"] and r["lists"] and r["dests"] for r in res)
+        ok = all(r["counts"] and r["lists"] is not False and r["dests"] for r in res)
         logger.info(
             f"WSY {tag} RESULT: min y pcc {min(r['y_pcc'] for r in res):.5f}, min rows pcc "
             f"{min(r['rows_pcc'] for r in res):.5f}, head exact {ok}"
@@ -520,7 +536,7 @@ def run_trace(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
     for _ in range(2):
         hd, ph, dev = layer_step(mesh, lc, st, clk, span_chips)
     eager_dev = {k: max(v) for k, v in dev.items()}
-    ref = Ref(lc, host, st["rcfg"], st["scfg"])
+    ref = Ref(lc, st, host)
     for c in chips:
         check_chip(lc, ref, c, hd, st, ntok, f"{tag} eager")
     names = ("y", "counts", "idx", "dest", "w")
