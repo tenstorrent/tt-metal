@@ -116,3 +116,42 @@ Times in PST (host clock is UTC). Data: /home/smarton/fasth3/data/t1445 (ledger 
 4. Rerun score1445.sh for the new 10 s clips; read the VB lines (served against A) into the rows.
 5. Delete lossless frames once rows are written (not seed 44's stream clip; the 4 s ones only after task #1446 read them).
 6. `ttp task FastH3 show 1444` (narrow grep) for its head: then arms S and O, fourway-4s, verdict. o569 progress every 2 h.
+
+## State at 13:56 PST 12-07 (run 5307)
+- Notes posted this run: driver fix; `LOOKS flash as-is, the new clips`; `ROWS flash as-is 3 seeds` (2 parts); acks of the
+  coordinator updates of 13:19, 13:29 and 13:42 PST; the 124-frame twin note for task #1446 (seq1445c, 13:46 PST);
+  the lost-build note; upstream note 88bad40615cae530 (the stray-worktree sweep removed the locked-by-use build).
+  Cells with posted rows: rule, asis-s44, asis-3seeds, asis-motion. Open: grids-4-8 (rows ready, see below), twin 124f.
+- Coordinator 13:19 PST: arm A at 6 forwards is no stream candidate (hitch on the tracking shot, darkening on the
+  hedgehog); the 4-forward grid on seeds 44/42/43 is the next grid, 3 forwards only if 4 holds; every arm gets the hitch
+  row (frame step over the median at frames 28, 52, 76, ... beside the neighbours) and luma rows against the start picture.
+- Chain flashA3 = job 644 (4 and 8 forwards, seed 44, both requests). Chain flashA4 = job 654, ended clean 13:46 PST,
+  267 s of device, all 10 clips: 4 forwards seeds 42/43 on both requests, the 124-frame twins (tracking shot and hedgehog,
+  seed 44, 6 forwards; noise record out/flasha4/noise/flashA-mot-n124-s44*). Its post step runs under seq1445c
+  (state/runs/5307/seq1445c.log, .rc; output data/t1445/post-a4.out).
+- Hitch rows (tracking shot, arm A on main, seed 44; largest frame step over the median): 4 forwards 1.77 at frame 52,
+  6 forwards 1.94 at 52, 8 forwards 1.83 at 196; 6 forwards seed 42 1.84, seed 43 1.59; served 1.29 with no row at
+  28, 52, ... More forwards do not shrink it; 4 forwards misses line 8, so no 3-forward arm.
+- Seconds (job 644, host load1 69-82): 4-forward stream clip 15.68 s (forward 2.189 s), 8-forward 25.41 s; job 654
+  (load 82-102): 4-forward stream clips 11.89 / 12.16 s. Four forwards alone are 8.76 s: over the 8.0 s target.
+- Port: task #1444 was cancelled at 13:22 PST; its head 8dd303a1d6d0 failed review (#1455), fix task #1456 runs,
+  re-review #1457 queued: the final head will differ (carry rows over by a same-noise check of one clip on it).
+  The shared build tt-project/worktrees/t1140-land was removed by the daemon's sweep at 13:23 PST. Own build:
+  `buildp1445.sh` -> /home/smarton/fasth3/data/t1445/port/build (marker port/build.done, 0 = clean; port/COMMIT.build),
+  detached as buildp1445 (state/runs/5307/buildp1445.log). `runp1445.sh` uses it. The kernel cache copy port/jit was
+  made under the old path: the first port job may compile cold (resumable, exit 7).
+- `seq1445d.sh` (detached, state/runs/5307/seq1445d.log, .rc): waits for flashA4.done and port/build.done, then chain
+  flashS2 (arm S, label flashs2), post of flashs2, chain flashO2 (arm O, label flasho2), post of flasho2
+  (data/t1445/post-s2.out/.rc, post-o2.out).
+- First pass of the port (job 642 of #1444, arm S, same noise as A): luma PSNR mean 29.24 dB against A, same darkening.
+- Scoring: score1445 ran from 12:45 PST (post/vb/<clip>.<fast|ms>.log); rerun score1445.sh for the 10 s clips of
+  flasha3/flasha4 and the port clips.
+
+## Next wake (run after 5307)
+1. Touch wake/seen-<stage> for each stage read (a4, seqc, s2, o2, seqd, build), and write a later epoch to wake/bound.
+2. flashS2 ended: look first (crops, difference videos under post/crops, post/clips), hitch rows with
+   `scratch/look3.py` on the port's tracking shots, then `ROWS flash port` (S against served by the rule, O against A,
+   swim S against O, seconds from these jobs with the speed defaults named). A failed job: last 20 lines, first error.
+3. fourway-4s: A | O | S | task #1446's CPU clips at 107 frames, seed 44 (table and one stacked sheet).
+4. vbench-audio for S against served on three seeds; `ROWS flash verdict`. o569 progress every 2 h, receipt at the end.
+5. Final port head (task #1456 / #1457): one same-noise clip on it against the 8dd303a1 clip.
