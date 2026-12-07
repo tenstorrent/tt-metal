@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 pic, clips = sys.argv[1], sys.argv[2:]
 M = int(os.environ.get("MARGIN", "16"))  # border left out of every figure: a service that stretches the picture keeps its edge line, a cover crop drops it
-FR = [0, 8, 24, 48, 96]  # task 1418: the 4 s clip (107 frames); otherwise the chat's perframe.py as read 2026-12-06
+FR = [0, 6, 8, 12, 24, 48, 96]  # task 1418: the 4 s clip (107 frames); otherwise the chat's perframe.py as read 2026-12-06
 def cover(img, w, h):
     s = max(w / img.width, h / img.height)
     nw, nh = max(w, math.ceil(img.width * s)), max(h, math.ceil(img.height * s))

@@ -1,0 +1,22 @@
+RULE-1418-ADDENDUM-FUR6 (written 01:45 PST 2026-12-07 for the update of 01:25 PST: Mystic's smooth fur in the first second)
+
+Measure. The chat's perframe.py (4 s clips: perframe96.py with frames 6 and 12 added) with BOX=100,330,320,240 MARGIN=16,
+the hedgehog's head (spines, face, the top of the arms; the window is drawn in crops/fur6/pic-box.jpg):
+detail = variance of the Laplacian of luma in the window as a share of the start picture's, at frames 6, 12 and 24;
+fur3 = the mean of the three. Our clips are read from the one raw encode (x264 veryfast crf 17 from lossless frames),
+Chili's, serving's and TT Console's clips as the chat holds them.
+
+Lines, per seed 44 / 42 / 43, a clip against Chili's clip of the same seed and kind (start-picture against
+chili-sNN, first+last against chilifl-sNN):
+F1  fur3 >= Chili's fur3 - 0.03.
+F2  none of the three frames under 0.85 of the start picture's detail.
+F3  the 2x crops of the window at frames 6, 12 and 24 show strands where the start picture has them (a look; a number is
+    quoted only when the crop shows the same thing).
+An arm restores the fur when F1, F2 and F3 hold on all three seeds. TT Console's row (LightX2V on base H3) is printed
+beside and is no pass line: a share well over 1 is added sharpness or grain, not kept fur.
+
+Seen before this file was written, so for these the lines are not blind: detail at frames 8 and 24 of every clip of
+job 457 (S, L, KE, KL start-picture; Sk, L first+last) and of the base rows; all 14 frames of the seed-44 rows of Chili,
+TT Console, served (serving's export) and raw S; frames 6 and 12 of mys-ex4-10-S-s44 (0.92, 1.00).
+Not seen: frames 6 and 12 of every other clip; every clip of jobs 472 and 486 (pinned KEk and KL, the prompt arms N, T,
+NT, Q, the 4 + 3 Euler candidate H4x) and of chain c (Mystic 0.75).

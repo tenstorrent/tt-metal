@@ -1,0 +1,20 @@
+RULE-1418-ADDENDUM-FUR6-CHEST (written 01:58 PST 2026-12-07; adds to RULE-1418-ADDENDUM-FUR6, which stays as written)
+
+Why. The seed-44 2x crops of the head window (the only crops opened so far: Chili, TT Console, served export, S, L, KE,
+KL) show S and KE with smoother chest and cheek fur than Chili and TT Console at frames 6, 12 and 24, while the
+head-window share reads 0.95 (S) against 0.99 (Chili): that window's figure is carried by the spines, the eyes and the
+mouth, so it does not show what the crops show.
+
+Measure. The same detail figure (variance of the Laplacian of luma as a share of the start picture's, clip luma read as
+stored) in the chest window BOX=290,530,100,80 of 1344x768: the fur under the chin, which is fur in every seed-44 crop
+seen. Frames 6, 12 and 24; chest3 = the mean of the three. Script tt-project/t1418/chest1418.py.
+
+Lines, per seed, against Chili's clip of the same seed and kind:
+C1  chest3 >= 0.9 x Chili's chest3.
+C2  the 4x crops of the chest (250,500,160,120) at frames 6, 12 and 24 show strands as Chili's do (a look).
+An arm restores the fur when C1 and C2 hold on all three seeds (and F2 of the first addendum). If on a seed the chest
+window is not fur in a clip (the body moved out, an arm crosses it), that seed's row is void and says so.
+TT Console's row is printed beside and is no pass line.
+
+Seen before this file was written: the seed-44 head crops named above and the head-window rows of all 33 clips at frames
+6, 12, 24. Not seen: any chest-window number; any crop of seeds 42 and 43; any clip of jobs 472 and 486 or of chain c.
