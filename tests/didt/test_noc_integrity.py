@@ -45,7 +45,8 @@ Like the Tensix and DRAM destinations, these are left out for the tensix_all sou
       --determinism-check-interval 5 --didt-vf-sweep --sweep-iterations 20 --enable-vdd-offsets
 
 Every pass is judged, not only the passes at a determinism check: the result records each launch leaves are read while
-waiting for it, and a failing record is kept until the next check reads it.
+waiting for it, and a failing record is kept until the next check reads it. The last pass at each VF sweep point and
+the run's last pass are checks too (OpTestBase.holds_results), so every pass is judged, at the point it ran at.
 
 Settings: NOC_TEST_ITERATIONS (pattern passes per pair, 1, at least 1),
 NOC_TEST_SLICE_SIZE (4096), NOC_TEST_PACKET_SIZE (2048), NOC_TEST_BURST (8 for eth/tensix, 1 for eth_txns/tensix_all),
@@ -54,7 +55,12 @@ NOC_TEST_TENSIX_ROWS (0 = all), NOC_TEST_TIMEOUT_MS (2000), NOC_TEST_EXIT_ON_HAN
 process exits with code 3 instead of closing the mesh, which would wait on it forever). NOC_TEST_DRY_RUN=1 launches no kernels, to check that
 every pair then fails.
 NOC_TEST_ETH_CHANNELS (e.g. "4,5"; default all) limits the Ethernet sources to those channels, to find the source that
-wedges a chip. Every launch is logged (DEBUG "NOC integrity: launch ..."): in slow dispatch a launch waits for the
+wedges a chip. NOC_TEST_EVERY_TENSIX=1 replaces the case's sources with every Tensix core, each to every destination:
+a diagnostic rerun after a failure (didt runner fallback noc_every_tensix), with many more routes into each tile.
+NOC_TEST_INJECT_TXN=n (test only) flips one read-back bit of transaction type n in every pattern pass, on the chip
+NOC_TEST_INJECT_CHIP (metal id; default every chip) and destination NOC_TEST_INJECT_DEST ("x-y" as the kernel gets it:
+virtual for cores, 65535-<bank> for a DRAM bank; default every destination), to check what the reports name.
+Every launch is logged (DEBUG "NOC integrity: launch ..."): in slow dispatch a launch waits for the
 previous one to finish, so a run that dies in launch k died on what launch k-1 started.
 
 That wait covers the whole mesh in one call, so a chip that hangs there is not named. After each launch the test
@@ -76,6 +82,19 @@ After each check that fails, "NOC FAILURE SUMMARY" groups the failures per chip 
 -> several destinations: suspect the source's path), recurring destinations (several sources -> one destination:
 suspect the destination's path) and isolated pairs. A hang adds the chip to "wedged chips". On a Blackhole Galaxy,
 Ethernet channels 10 and 11 are unused by design: failures there are warnings and are left out of the summary.
+A pair's "noc" is the pass; "(runs on NOC1)" follows it where the source's kernel used the other NOC (an active Ethernet
+core whose firmware keeps one RISC for itself runs both passes on NOC1).
+
+At the end of a run with failures, "NOC link report" lines sum up every check, per chip and NOC the kernels ran on:
+  NOC link report: chip <id> (<where>) NOC<n> <scope>: <k>/<n> pairs fail; types <mask>: <signature>
+scope "all", then "dst <kind>" and "src <kind>" per kind with a failure (destinations: tensix, eth, gddr-endpoint = a
+DRAM bank through its channel's endpoint for that NOC, which on NOC0 is the MRISC port; gddr-niu = another GDDR NIU,
+pcie, arc, x280; sources: eth, tensix), then "endpoint dst|src <label>" for each destination or source whose every pair
+failed (at least two; at most 16 listed per chip and NOC, then "endpoints: <k> fail on every pair, ..."): one tile
+behind every failure, so suspect its NOC interface or the links that lead only to it. No endpoint lines where every pair
+of the chip and NOC failed. mask is the OR of the failing records' transaction types (a timeout: the type it was on),
+and the signature names it: "all 16 run", what every failing type shares ("vc 2 only", "linked, 64 B only"), the one
+type the case runs, or the list.
 """
 
 import math
@@ -123,7 +142,9 @@ MAX_DESTS = 64  # destinations per kernel launch (Ethernet kernels are limited i
 ALIGN = 64
 UNUSED_GALAXY_ETH_CHANNELS = (10, 11)  # unused by design on a Blackhole Galaxy: failures there are only warnings
 MAX_LOGGED_FAILURES = 40
-MAX_SUMMARY_ENTRIES = 16  # per recurring source/destination in the summary
+MAX_SUMMARY_ENTRIES = 16  # per recurring source/destination in the summary, and endpoints per chip/NOC in the report
+INJECT_ANY = 0xFFFFFFFF  # NOC_INJECT_ANY: no injected fault (transaction type), or any destination (x, y)
+RELEASE_S = 60  # how long a wedged run waits for the VF sweep's forces to be released before it exits
 # Progress words each source keeps in L1 (noc_integrity_types.hpp NOC_PROGRESS_*), and its states
 PROGRESS_WORDS = 6  # heartbeat, state, destination index in the launch, pattern, iteration, transaction type
 PROGRESS_STATE = {0x52554E00: "running", 0x444F4E45: "done", 0x41425254: "aborted"}
@@ -151,6 +172,47 @@ def txns_str(mask, run_mask, packet_size):
     if mask == run_mask and bin(run_mask).count("1") > 1:
         return f"all {bin(run_mask).count('1')}"
     return "; ".join(txn_str(t, packet_size) for t in range(NUM_TXNS) if mask & (1 << t))
+
+
+def txn_signature(mask, run_mask, packet_size):
+    """The failing transaction types of mask in words: "all 16 run", what every failing type shares ("vc 2 only",
+    "linked, 64 B only", with how many of the types run failed), the one type the case runs, or the list."""
+    mask &= run_mask
+    run, failed = bin(run_mask).count("1"), bin(mask).count("1")
+    if not mask:
+        return "no type recorded"  # only records that name none: not run, never started
+    if run == 1:
+        return f"{txn_str(mask.bit_length() - 1, packet_size)}, the only type run"
+    if mask == run_mask:
+        return f"all {run} run"
+    types = [t for t in range(NUM_TXNS) if mask & (1 << t)]
+    shared = []
+    if len(vcs := {t & TXN_VC_MASK for t in types}) == 1:
+        shared.append(f"vc {vcs.pop()}")
+    if len(linked := {bool(t & TXN_LINKED) for t in types}) == 1:
+        shared.append("linked" if linked.pop() else "unlinked")
+    if len(small := {bool(t & TXN_SMALL) for t in types}) == 1:
+        shared.append(f"{SMALL_PACKET if small.pop() else packet_size} B")
+    if shared:
+        return f"{', '.join(shared)} only ({failed} of {run} run)"
+    return f"{failed} of {run} run: {txns_str(mask, run_mask, packet_size)}"
+
+
+def record_types(record):
+    """The transaction types a failing record names: its failing-types mask, else the type a barrier timed out on."""
+    status, txn, txn_mask = record[0], record[8], record[9]
+    if txn_mask & ALL_TXNS:
+        return txn_mask & ALL_TXNS
+    if status == STATUS_DONE or status in STATUS_TIMEOUTS:
+        return 1 << (txn % NUM_TXNS)
+    return 0
+
+
+def dst_kind(d):
+    """A destination's kind in the link report (see the module docstring)."""
+    if d.kind == "dram":
+        return "gddr-endpoint" if d.x == DEST_DRAM_BANK else "gddr-niu"
+    return d.kind
 
 
 def is_clean(record):
@@ -216,11 +278,15 @@ class NocIntegrityTest(OpTestBase):
     reference_from_loop = True
     # The activation is unused: one is enough (no reference runs for nine identical extra activations)
     determinism_activations = 1
+    # The waits latch every launch's records until a check reads them: OpTestBase checks the last pass of each VF point
+    # and of the run too, so no pass goes unjudged or is judged at the next point's clock
+    holds_results = True
 
     def __init__(self, mesh_device, case, *args, **kwargs):
         super().__init__(mesh_device, *args, **kwargs)
         self.case = case
-        self.sources_kind = CASES[case]["sources"]
+        self.every_tensix = env_int("NOC_TEST_EVERY_TENSIX", 0) == 1
+        self.sources_kind = "every_tensix" if self.every_tensix else CASES[case]["sources"]
         self.p = {
             "iterations": env_int("NOC_TEST_ITERATIONS", 1),
             "slice_size": env_int("NOC_TEST_SLICE_SIZE", 4096),
@@ -251,9 +317,24 @@ class NocIntegrityTest(OpTestBase):
         default_mask = ALL_TXNS if CASES[case]["txns"] == "all" else 1 << self.p["vc"]
         self.txn_mask = env_int("NOC_TEST_TXN_MASK", default_mask)
         assert 0 < self.txn_mask <= ALL_TXNS, f"NOC_TEST_TXN_MASK must select some of the {NUM_TXNS} transaction types"
+        # NOC_TEST_INJECT_*: a test-only fault (transaction type, chip, destination x-y), INJECT_ANY where not set
+        self.inject_txn = env_int("NOC_TEST_INJECT_TXN", INJECT_ANY)
+        assert self.inject_txn == INJECT_ANY or 0 <= self.inject_txn < NUM_TXNS, "NOC_TEST_INJECT_TXN must be 0-15"
+        self.inject_chip = env_int("NOC_TEST_INJECT_CHIP", -1)
+        dest = os.environ.get("NOC_TEST_INJECT_DEST")
+        self.inject_xy = tuple(int(v, 0) for v in dest.split("-")) if dest else (INJECT_ANY, INJECT_ANY)
+        assert len(self.inject_xy) == 2, "NOC_TEST_INJECT_DEST is the destination's x-y as the kernel gets it"
+        if self.inject_txn != INJECT_ANY:
+            logger.warning(
+                f"NOC integrity: NOC_TEST_INJECT_TXN={self.inject_txn}: a test-only fault on "
+                f"{txn_str(self.inject_txn, self.p['packet_size'])} (chip "
+                f"{'every' if self.inject_chip < 0 else self.inject_chip}, destination {dest or 'every'})"
+            )
         # Records each launch leaves, latched between determinism checks (see _latch): a failure in a pass that is not
         # a check still reaches the next check. (device_id, source index, noc, destination index) -> record
         self.latched = {}
+        # Every pair that failed at a check of this run, for the link report: same key -> OR of its failing types
+        self.run_failures = {}
         self.aborted = {}  # device_id -> a source that stopped on a barrier timeout (_log_abort)
         self.blackhole_galaxy = ttnn.get_arch_name() == "blackhole" and ttnn.distributed.get_num_devices() == 32
         self._plan()
@@ -305,7 +386,7 @@ class NocIntegrityTest(OpTestBase):
         dram_dests = [Dest("dram", DEST_DRAM_BANK, b, f"dram bank {b}") for b in range(num_banks)]
 
         # The tensix case keeps its corners of the whole grid; tensix_all takes the corners of the rows under test
-        corner_rows = rows if self.sources_kind == "tensix_all" else grid.y
+        corner_rows = rows if self.sources_kind in ("tensix_all", "every_tensix") else grid.y
         corners = sorted(
             {(0, 0), (grid.x - 1, 0), (0, corner_rows - 1), (grid.x - 1, corner_rows - 1)}, key=lambda c: (c[1], c[0])
         )
@@ -327,9 +408,10 @@ class NocIntegrityTest(OpTestBase):
                     sources.append(
                         Source("tensix", ttnn.CoreCoord(x, y), md.worker_core_from_logical_core(ttnn.CoreCoord(x, y)))
                     )
-            if self.sources_kind == "tensix_all":
+            if self.sources_kind in ("tensix_all", "every_tensix"):
                 # Every Tensix core in the rows under test sends to every Ethernet core; the corners of those rows
                 # send to every other destination too, which tells a source-side fault from a destination-side one.
+                # every_tensix (NOC_TEST_EVERY_TENSIX): every one of them sends to every destination.
                 for y in range(rows):
                     for x in range(grid.x):
                         logical = ttnn.CoreCoord(x, y)
@@ -338,7 +420,7 @@ class NocIntegrityTest(OpTestBase):
                                 "tensix",
                                 logical,
                                 md.worker_core_from_logical_core(logical),
-                                eth_dests_only=(x, y) not in corners,
+                                eth_dests_only=self.sources_kind == "tensix_all" and (x, y) not in corners,
                             )
                         )
             eth_dests = [
@@ -479,9 +561,10 @@ class NocIntegrityTest(OpTestBase):
             mesh_mapper=self.from_torch_mesh_mapper,
         )
 
-    def _compile_args(self, layout, noc, batch):
+    def _compile_args(self, layout, noc, batch, device_id):
         results = layout["results"] + (noc * self.max_dests + batch * MAX_DESTS) * RESULT_WORDS * 4
         p = self.p
+        inject = self.inject_txn != INJECT_ANY and self.inject_chip in (-1, device_id)
         return [
             layout["progress"],
             results,
@@ -493,17 +576,34 @@ class NocIntegrityTest(OpTestBase):
             p["packet_size"],
             p["burst"],
             self.txn_mask,
+            self.inject_txn if inject else INJECT_ANY,
+            *self.inject_xy,
         ]
 
-    def _eth_config(self, active, noc):
-        """Processor and NOC for an Ethernet kernel, as the deployment Ethernet tests pick them
-        (set_arch_specific_eth_config). The second processor only where the core's mode has two RISCs."""
+    def _eth_risc_noc(self, active, noc):
+        """(processor, NOC) of an Ethernet kernel in pass noc, as the deployment Ethernet tests pick them
+        (set_arch_specific_eth_config). The second processor only where the core's mode has two RISCs; an active core
+        whose firmware keeps one RISC for itself runs both passes on NOC1."""
         info = self.eth_risc
         riscs = info["active_eth_riscs"] if active else info["idle_eth_riscs"]
         processor = noc if riscs > 1 else 0
         kernel_noc = noc
         if active and not info["active_fw_cooperative"]:
             kernel_noc = processor if info["active_eth_riscs"] > 1 else 1
+        return processor, kernel_noc
+
+    def _kernel_noc(self, s, noc):
+        """The NOC source s's kernel uses in pass noc."""
+        return self._eth_risc_noc(s.active, noc)[1] if s.kind == "eth" else noc
+
+    def _noc_label(self, s, noc):
+        """A pair's "noc <pass>", plus the NOC its kernel used where that is the other one."""
+        kernel_noc = self._kernel_noc(s, noc)
+        return f"noc {noc}" + (f" (runs on NOC{kernel_noc})" if kernel_noc != noc else "")
+
+    def _eth_config(self, active, noc):
+        """Processor and NOC for an Ethernet kernel (_eth_risc_noc)."""
+        processor, kernel_noc = self._eth_risc_noc(active, noc)
         eth = ttnn.experimental.ethernet
         return eth.EthernetConfigDescriptor(
             eth_mode=eth.EthernetKernelMode.SENDER if active else eth.EthernetKernelMode.IDLE,
@@ -553,7 +653,7 @@ class NocIntegrityTest(OpTestBase):
                     ttnn.KernelDescriptor(
                         kernel_source=KERNEL,
                         core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(s.logical, s.logical) for s in sources]),
-                        compile_time_args=self._compile_args(layout, noc, batch),
+                        compile_time_args=self._compile_args(layout, noc, batch, device_id),
                         runtime_args=rt_args,
                         config=config,
                     )
@@ -714,6 +814,7 @@ class NocIntegrityTest(OpTestBase):
         the chip; the didt runner reads them as a HANG on it. NOC_TEST_EXIT_ON_HANG=0 re-raises instead."""
         if os.environ.get("NOC_TEST_EXIT_ON_HANG", "1") == "0" and not force:  # a blocked launch cannot re-raise
             return
+        self._release_vf_forces()
         logger.error(
             f"NOC integrity: exiting (rc {EXIT_WEDGED}) without closing the mesh: {self._chip(device_id)} is wedged "
             "and closing would wait on it forever; reset the boards before the next run"
@@ -722,6 +823,25 @@ class NocIntegrityTest(OpTestBase):
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(EXIT_WEDGED)
+
+    def _release_vf_forces(self):
+        """os._exit skips run_op_test's cleanup, so first name the VF sweep point that wedged and release the sweep's
+        forced AICLK and VDD (OpTestBase.stop_vf_sweep, after the summary of the points that ran): the chips are then
+        left at the firmware's clock and voltage, not at the point under test. At most RELEASE_S: a chip that no longer
+        answers must not keep the process from exiting."""
+        if self._vf_clock is None:
+            return
+        if self._sweep_steps:
+            step = self._sweep_steps[-1]
+            logger.error(
+                f"NOC integrity: wedged at VF sweep step {len(self._sweep_steps)}/{len(self.vf_steps)}: AICLK "
+                f"{step['mhz']} MHz, VDD +{step['offset']} mV"
+            )
+        releasing = threading.Thread(target=self.stop_vf_sweep, name="noc-vf-release", daemon=True)
+        releasing.start()
+        releasing.join(RELEASE_S)
+        if releasing.is_alive():
+            logger.error(f"NOC integrity: releasing the VF sweep's AICLK and VDD did not finish within {RELEASE_S} s")
 
     def _log_abort(self, device_id, s, noc, batch, words, n):
         """A source that stopped on a barrier timeout, logged now: its kernel returned, but a NOC transfer it left
@@ -732,7 +852,7 @@ class NocIntegrityTest(OpTestBase):
             if record[0] in STATUS_TIMEOUTS:
                 d, addr = s.noc_dests(noc)[batch * MAX_DESTS + k]
                 logger.error(
-                    f"NOC failure: {self._chip(device_id)} src {s} -> dst {d} @{addr:#x} noc {noc}: "
+                    f"NOC failure: {self._chip(device_id)} src {s} -> dst {d} @{addr:#x} {self._noc_label(s, noc)}: "
                     f"{self._describe(record)}"
                 )
                 self.aborted.setdefault(device_id, str(s))
@@ -843,7 +963,7 @@ class NocIntegrityTest(OpTestBase):
                             if not is_clean(record):
                                 logger.warning(
                                     f"NOC {'mismatch' if record[0] == STATUS_DONE else 'failure'}: "
-                                    f"{self._chip(device_id)} src {s} -> dst {d} @{addr:#x} noc {noc}: "
+                                    f"{self._chip(device_id)} src {s} -> dst {d} @{addr:#x} {self._noc_label(s, noc)}: "
                                     f"{self._describe(record)} [unused channel]"
                                 )
                             record = CLEAN_RECORD
@@ -862,20 +982,22 @@ class NocIntegrityTest(OpTestBase):
             words = outputs[output_id].tolist()
             failed = False
             o = 0
-            for s in self.chips[device_id]["sources"]:
+            for i, s in enumerate(self.chips[device_id]["sources"]):
                 for noc in (0, 1):
-                    for d, addr in s.noc_dests(noc):
+                    for d_idx, (d, addr) in enumerate(s.noc_dests(noc)):
                         record = words[o : o + RESULT_WORDS]
                         o += RESULT_WORDS
                         if is_clean(record):
                             continue
                         failed = True
                         pairs.setdefault((device_id, noc), []).append((str(s), str(d)))
+                        key = (device_id, i, noc, d_idx)
+                        self.run_failures[key] = self.run_failures.get(key, 0) | record_types(record)
                         if logged < MAX_LOGGED_FAILURES:
                             logged += 1
                             logger.error(
                                 f"NOC {'mismatch' if record[0] == STATUS_DONE else 'failure'}: {self._chip(device_id)} "
-                                f"src {s} -> dst {d} @{addr:#x} noc {noc}: {self._describe(record)}"
+                                f"src {s} -> dst {d} @{addr:#x} {self._noc_label(s, noc)}: {self._describe(record)}"
                             )
             bad.append(failed)
         if logged >= MAX_LOGGED_FAILURES:
@@ -924,6 +1046,61 @@ class NocIntegrityTest(OpTestBase):
             if isolated:
                 lines.append("  Isolated pairs:")
                 lines += listed([f"src {s} -> dst {d}" for s, d in isolated], "    ")
+        logger.error("\n".join(lines))
+
+    def run_op_test(self):
+        try:
+            super().run_op_test()
+        finally:  # also when the ND verdict fails the test; not after a wedged chip (os._exit)
+            self._log_link_report()
+
+    def _log_link_report(self):
+        """The "NOC link report" lines of the module docstring: every pair that failed at any check of the run
+        (run_failures), counted per chip and NOC its kernel ran on, against every pair that ran there."""
+        if not self.run_failures:
+            return
+        packet = self.p["packet_size"]
+        lines = []
+        for device_id in self.device_ids:
+            per_noc = {}  # kernel NOC -> scope -> [failing pairs, pairs, OR of the failing types]
+            for i, s in enumerate(self.chips[device_id]["sources"]):
+                for noc in (0, 1):
+                    scopes = per_noc.setdefault(self._kernel_noc(s, noc), {})
+                    for d_idx, (d, _) in enumerate(s.noc_dests(noc)):
+                        if self._unused(s, d):
+                            continue
+                        types = self.run_failures.get((device_id, i, noc, d_idx))
+                        for scope in ("all", f"dst {dst_kind(d)}", f"src {s.kind}", ("dst", str(d)), ("src", str(s))):
+                            count = scopes.setdefault(scope, [0, 0, 0])
+                            count[1] += 1
+                            if types is not None:
+                                count[0] += 1
+                                count[2] |= types
+            for kernel_noc, scopes in sorted(per_noc.items()):
+                k_all, n_all, _ = scopes.get("all", (0, 0, 0))
+                if not k_all:
+                    continue
+                head = f"NOC link report: {self._chip(device_id)} NOC{kernel_noc}"
+                tail = lambda k, n, types: (
+                    f"{k}/{n} pairs fail; types {types:#06x}: {txn_signature(types, self.txn_mask, packet)}"
+                )
+                kinds = sorted((s for s in scopes if isinstance(s, str) and s != "all"), key=lambda s: (s[0] != "d", s))
+                for scope in ["all"] + kinds:
+                    k, n, types = scopes[scope]
+                    if k:
+                        lines.append(f"{head} {scope}: {tail(k, n, types)}")
+                if k_all == n_all:
+                    continue  # every pair failed: no endpoint stands out
+                endpoints = sorted(
+                    ((s, c) for s, c in scopes.items() if isinstance(s, tuple) and c[0] == c[1] >= 2),
+                    key=lambda e: (e[0][0] != "dst", e[0][1]),
+                )
+                for (side, label), (k, n, types) in endpoints[:MAX_SUMMARY_ENTRIES]:
+                    lines.append(f"{head} endpoint {side} {label}: {tail(k, n, types)}")
+                if len(endpoints) > MAX_SUMMARY_ENTRIES:
+                    lines.append(
+                        f"{head} endpoints: {len(endpoints)} fail on every pair, the first {MAX_SUMMARY_ENTRIES} listed"
+                    )
         logger.error("\n".join(lines))
 
 
