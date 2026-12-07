@@ -290,6 +290,12 @@ void bind_indexer_score(nb::module_& mod) {
             full_mesh_outer_axis: optional int (default 0). ``cluster_axis=None`` only: the mesh axis that is
                 outermost in the K-ownership and causal rank order, ``0`` row-major, ``1`` column-major. Pass
                 the SP axis when Q, K and the cache are SP-major (e.g. a TP-deduplicated cache, SP on axis 1).
+            query_slab_rows: optional int (default None = derived from the key stripe, the op as it was).
+                ``cluster_axis=None`` with ``block_cyclic_chunk_local`` only: the rows of one SP rank's query slab
+                when the pass holds fewer rows than the cache's block-cyclic period. ``block_cyclic_chunk_local``
+                then names the key stripe of a device and need not equal Sq; ``query_slab_rows`` must be Sq x the
+                inner mesh dimension. Under metadata the derived kv_len is chunk_start + sp_ranks x
+                query_slab_rows (capped by valid_end_tensor as before).
 
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",
@@ -319,7 +325,8 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("cache_batch_idx_tensor") = nb::none(),
         nb::arg("index_cache_num_layers") = 1,
         nb::arg("index_cache_layer_idx") = 0,
-        nb::arg("full_mesh_outer_axis") = 0);
+        nb::arg("full_mesh_outer_axis") = 0,
+        nb::arg("query_slab_rows") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::indexer_score::detail

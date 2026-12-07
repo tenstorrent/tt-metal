@@ -79,10 +79,14 @@ NORM_EPS = 1e-6
 # finishing modes of a unit (kernels/proj_sfpu.hpp)
 FIN_NONE, FIN_SCALE, FIN_SIGMOID, FIN_STAT, FIN_NORM, FIN_NORM_ROPE, FIN_GATE, FIN_ROUND = range(8)
 FIN_SCALE_ROPE, FIN_CONST = 8, 9
+# FIN_STAT on two units (program.pre_units(qa_split=True)): the head unit's lane sums go to the tail unit, whose sums
+# start from them (the statistic is ONE chain of FP32 adds over the output tiles in order)
+FIN_STAT_HEAD, FIN_STAT_TAIL = 10, 11
+STAT_FINS = (FIN_STAT, FIN_STAT_HEAD, FIN_STAT_TAIL)
 
 
 def fin_has_const(fin):
-    return FIN_SCALE <= fin <= FIN_NORM_ROPE or fin == FIN_SCALE_ROPE
+    return FIN_SCALE <= fin <= FIN_NORM_ROPE or fin in (FIN_SCALE_ROPE, FIN_STAT_HEAD, FIN_STAT_TAIL)
 
 
 # meta page: where the hub's parameter words sit (kernels/proj_common.hpp)
@@ -176,7 +180,14 @@ class LayerWeights:
     def fused_index_query(self):
         """[6144, 32 * 128]: x -> the index queries without q_a's per-row norm scalar (a positive factor per row,
         which no top-k sees)."""
-        return self.q_a.double().matmul(self.idx_q.double()).float()
+        # (kept on the object: chip_weights asks for it once a chip, and the float64 product of [6144, 2048] by
+        # [2048, 4096] was most of a build's host time: 33 products a full layer for one. q_a and idx_q are not
+        # changed after layer_weights() has made the object; the callers take column slices and do not write them.)
+        kept = self.__dict__.get("_fused_index_query")
+        if kept is None or kept[0] is not self.q_a or kept[1] is not self.idx_q:
+            kept = (self.q_a, self.idx_q, self.q_a.double().matmul(self.idx_q.double()).float())
+            self.__dict__["_fused_index_query"] = kept
+        return kept[2]
 
 
 def layer_weights(attention: dict, gamma_in=None, indexer: dict | None = None, cfg=None, idx_cfg=None):

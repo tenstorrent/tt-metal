@@ -52,3 +52,51 @@ def test_probe_fabric(mesh_device):
         logger.info(
             f"HY4_COLLECTIVE probe {kind}: per bank {view.total_bytes_per_bank} allocated {view.total_bytes_allocated_per_bank}"
         )
+
+
+@galaxy
+def test_probe_links(mesh_device):
+    """The fabric LINKS between neighbours, from the host only (no program runs, no fabric traffic): the link
+    indices ttnn lists for a row neighbour and a column neighbour, the runtime arguments of a connection on each
+    (their head names the ethernet core's NoC coordinates and the channel), and whether ONE routing-plane connection
+    manager takes two connections in one direction (tt_metal/fabric/fabric.cpp refuses: "Multiple ethernet cores in
+    the same direction are not currently supported")."""
+    node = lambda r, c: mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+    src = node(0, 0)
+    core = ttnn.CoreCoord(6, 8)
+    for name, (r, c) in (("row neighbour (0, 1)", (0, 1)), ("column neighbour (1, 0)", (1, 0))):
+        dst = node(r, c)
+        links = list(ttnn.get_forwarding_link_indices(mesh_device, src, dst))
+        logger.info(
+            f"HY4_COLLECTIVE links (0,0) -> {name}: direction {ttnn.get_eth_forwarding_direction(src, dst)}, link indices {links}"
+        )
+        for link in links:
+            desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+            args = list(ttnn.setup_fabric_connection(mesh_device, src, dst, link, desc, core))
+            logger.info(
+                f"HY4_COLLECTIVE links (0,0) -> {name} link {link}: connection args {[hex(a) for a in args[:8]]} "
+                f"({len(args)} words, {len(desc.semaphores)} semaphores)"
+            )
+    dst = node(0, 1)
+    try:
+        desc = ttnn.ProgramDescriptor(
+            kernels=[
+                ttnn.KernelDescriptor(
+                    kernel_source="models/experimental/hy4_preview/fused/collective/kernels/collective_sender.cpp",
+                    core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                    ),
+                )
+            ],
+            semaphores=[],
+            cbs=[],
+        )
+        args = ttnn.setup_routing_plane_connection(mesh_device, src, [dst, dst], [0, 1], desc, 0, core)
+        logger.info(
+            f"HY4_COLLECTIVE links: ONE manager took links 0 and 1 to the same neighbour: {len(list(args))} words"
+        )
+    except Exception as e:  # (the expected outcome on this build)
+        logger.info(
+            f"HY4_COLLECTIVE links: one manager with links [0, 1] to one neighbour is REFUSED: {str(e).splitlines()[0][:200]}"
+        )

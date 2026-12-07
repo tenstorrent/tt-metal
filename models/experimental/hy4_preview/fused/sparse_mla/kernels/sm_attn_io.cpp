@@ -23,6 +23,16 @@
 // SM_LAYER_OUT): it stays where the attention kernel packed it (cb_final_ms | cb_final_o are laid over a fixed
 // address) and is counted: on merge core u when its head group is the chip's own, else in the group's word on the
 // sender core. Status flag 32: no go for the queries.
+// The pieces of a page are one-packet reads from ONE core at one size: the read command's destination coordinate
+// and length are set once (noc_async_read_one_packet_set_state) and a piece then costs its two addresses.
+// SM_LAYER_EARLY (LayerIo(early=True); not with SM_LAYER_ROWS): the word l_qgo gets bit j when the queries of the
+// j-th chip of the head group (its heads 2 j and 2 j + 1) are on the landing core, the four bits in any order. The
+// core reads that chip's pieces of its pages as each bit appears (72 of a page's 288), so that only the last chip's
+// are read after the last landing; it takes the four bits off the word when it has all. The bounded wait as
+// before: when it runs out the pieces still missing are read as the landing holds them (status flag 32).
+// SM_STAMP (measurement; the define's value is the L1 address, the same on every core, of 4 persistent words):
+// wall clock, low word: 0 this kernel's start, 1 the go for the queries seen (SM_LAYER_EARLY: the first source's;
+// with SM_STAMP_LAST_GO the last source's), 2 the pages' pieces all landed, 3 the core's final partial counted.
 
 #include <stdint.h>
 
@@ -49,6 +59,10 @@ inline uint16_t bf16_of(uint32_t n) {
 void kernel_main() {
 #ifdef SM_NOP
     return;
+#endif
+#ifdef SM_STAMP
+    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_STAMP);
+    stamps[0] = get_timestamp_32b();
 #endif
     constexpr uint32_t cb_q = get_named_compile_time_arg_val("cb_q");
     constexpr uint32_t cb_mask = get_named_compile_time_arg_val("cb_mask");
@@ -131,8 +145,62 @@ void kernel_main() {
         }
     };
 #else
+#ifdef SM_LAYER_PUSH
+    // SM_LAYER_PUSH (LayerIo(push=...); layer_attn AttnLayer(x4="push")): a partial of another head group is not
+    // read from here by the sender core's coordinator (a large NoC read comes back at about 16 KB/us per requesting
+    // processor; a write goes at 60): when this kernel's other work is done it waits (bounded) for its grant word
+    // (the address of the group's staging slot on the sender core, written by the coordinator once the group's 8
+    // partials are packed and a slot is free; bit 0 set: the group goes nowhere), writes its partial into the
+    // slot at user * partial bytes, takes the grant off and counts 0x100 in the group's word on the sender core.
+    bool push_due = false;
+    const uint32_t push_from = get_write_ptr(cb_final_ms);  // [max / sum tile | O tiles], one fixed address
+#endif
     // the final partial of (user `block`, this group) is packed: count it where it is merged or sent from
+#ifdef SM_LAYER_X4Q
+    // SM_LAYER_X4Q (LayerIo(x4q=...); layer_attn AttnLayer(x4="quad")): the partial leaves this core as four PAIR
+    // pieces instead of being pulled whole. Its 8 tile rows are the group's heads; heads 2 k and 2 k + 1 belong to
+    // the chip of mesh column k of the group's row, and their two rows are 64 B next to each other in every face of
+    // every tile. They go into rows 2 (user % 4), 2 (user % 4) + 1 of the partial of quad user / 4 in a piece on the
+    // group's core (merge core `group`): the piece of the chip's own pair, of its east neighbour's, of the opposite
+    // column's and of its west neighbour's ((k - own column) mod 4 = 0, 1, 2, 3; four addresses), each two partials
+    // [max / sum tile | 16 O tiles] whose rows are (user of the quad, head of the pair). 33 writes of 64 B a pair.
+    // Then one count on the group's core (its local word) and one in the group's word on the sender core, own group
+    // or not. Common args behind the merge cores: own column, the four piece addresses.
+    const uint32_t x4q_ms = get_write_ptr(cb_final_ms);
+    const uint32_t x4q_o = get_write_ptr(cb_final_o);
     auto count_final = [&]() {
+#ifdef SM_STAMP
+        stamps[3] = get_timestamp_32b();
+#endif
+        constexpr uint32_t X4Q = TBL_L + 3 + 2 * GROUPS;
+        constexpr uint32_t ROW_PAIR = 64, FACE = 256;
+        const uint32_t col = get_common_arg_val<uint32_t>(X4Q) & 3u;
+        const uint32_t gx = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
+        const uint32_t gy = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
+        const uint32_t at_rows = (block / 4) * (1 + vDHt) * 2 * FACE + ROW_PAIR * (block % 4);  // ([8, 32] tiles)
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t dst = get_common_arg_val<uint32_t>(X4Q + 1 + ((k + 4 - col) & 3u)) + at_rows;
+            noc_async_write(x4q_ms + ROW_PAIR * k, get_noc_addr(gx, gy, dst), ROW_PAIR);
+            for (uint32_t face = 0; face < 2 * vDHt; ++face) {
+                noc_async_write(
+                    x4q_o + face * FACE + ROW_PAIR * k, get_noc_addr(gx, gy, dst + 2 * FACE + face * FACE), ROW_PAIR);
+            }
+        }
+        noc_async_write_barrier();
+#ifdef SM_STAMP
+        stamps[4] = get_timestamp_32b();
+#endif
+        noc_semaphore_inc(get_noc_addr(gx, gy, l_local), 1);
+        noc_semaphore_inc(
+            get_noc_addr(
+                get_common_arg_val<uint32_t>(TBL_L + 1), get_common_arg_val<uint32_t>(TBL_L + 2), l_cgroup + 4 * group),
+            1);
+    };
+#else
+    auto count_final = [&]() {
+#ifdef SM_STAMP
+        stamps[3] = get_timestamp_32b();
+#endif
         if (group == own_group) {
             noc_semaphore_inc(
                 get_noc_addr(
@@ -141,14 +209,32 @@ void kernel_main() {
                     l_local),
                 1);
         } else {
+#ifdef SM_LAYER_S2
+            // SM_LAYER_S2 (LayerIo(sender2=...); layer_attn AttnLayer(link2=True)): the chip has a SECOND sender core,
+            // on the fabric's second link, whose coordinator sends the head groups of a mask (three common runtime
+            // arguments at index tbl_s2: the mask, the core's NoC x, y). A partial of such a group is counted there.
+            constexpr uint32_t TBL_S2 = get_named_compile_time_arg_val("tbl_s2");
+            const bool second = ((get_common_arg_val<uint32_t>(TBL_S2) >> group) & 1u) != 0;
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(second ? TBL_S2 + 1 : TBL_L + 1),
+                    get_common_arg_val<uint32_t>(second ? TBL_S2 + 2 : TBL_L + 2),
+                    l_cgroup + 4 * group),
+                1);
+#else
             noc_semaphore_inc(
                 get_noc_addr(
                     get_common_arg_val<uint32_t>(TBL_L + 1),
                     get_common_arg_val<uint32_t>(TBL_L + 2),
                     l_cgroup + 4 * group),
                 1);
+#endif
+#ifdef SM_LAYER_PUSH
+            push_due = true;
+#endif
         }
     };
+#endif
 #endif
 #endif
 
@@ -180,7 +266,88 @@ void kernel_main() {
     {
         const uint32_t q_base = get_write_ptr(cb_q);
         uint32_t items = 0;
-#ifdef SM_LAYER
+        // the masks of partial last chunks, users ascending: they need only the counts, so they are made here, while
+        // the core still waits for its queries and its rows
+        for (uint32_t u = 0; u < USERS; ++u) {
+            const uint32_t here = sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u);
+            const uint32_t last = sm::first_chunk<GROUPS>(block, u) + (here - 1) * GROUPS;
+            if (here && last == sm::ceil_div(counts[u], CHUNK) - 1 && counts[u] % CHUNK) {
+                const uint32_t valid = counts[u] % CHUNK;
+                cb_reserve_back(cb_mask, 1);
+                volatile tt_l1_ptr uint16_t* mask =
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_mask));
+                for (uint32_t i = 0; i < CHUNK; ++i) {
+                    mask[i] = i < valid ? 0 : 0xFF80;  // -inf
+                }
+                cb_push_back(cb_mask, 1);
+            }
+        }
+#if defined(SM_LAYER) && defined(SM_LAYER_EARLY)
+        {
+            const uint32_t land_x = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
+            const uint32_t land_y = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
+            constexpr uint32_t PIECE = 32;   // one row of a face of an [8, 32] BF16 tile
+            constexpr uint32_t SOURCES = 4;  // the chips of a head group: 2 heads each
+            const uint32_t face_bytes = tile_bytes / 2;
+            noc_async_read_one_packet_set_state(get_noc_addr(land_x, land_y, l_qland), PIECE);
+            volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l_qgo);
+            // the pieces of source chip j (heads 2 j, 2 j + 1) of every page of this core
+            auto read_source = [&](uint32_t j) {
+                uint32_t item = 0;
+                for (uint32_t u = 0; u < USERS; ++u) {
+                    if (sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u)) {
+                        const uint32_t page = q_base + item * q_bytes;
+                        for (uint32_t h = 2 * j; h < 2 * j + 2; ++h) {
+                            const uint32_t head = l_qland + h * q_bytes + u * PIECE;
+                            for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
+                                noc_async_read_one_packet_with_state(
+                                    head + tf * face_bytes, page + tf * face_bytes + h * PIECE);
+                            }
+                        }
+                        ++item;
+                    }
+                }
+            };
+            uint32_t got = 0;
+            constexpr uint32_t ALL = (1u << SOURCES) - 1u;
+            for (uint32_t spins = 0; got != ALL && spins < sm::WAIT_SPINS; ++spins) {
+                invalidate_l1_cache();
+                const uint32_t seen = go[0] & ALL & ~got;
+                for (uint32_t j = 0; seen != 0 && j < SOURCES; ++j) {
+                    if ((seen >> j) & 1u) {
+#ifdef SM_STAMP
+#ifdef SM_STAMP_LAST_GO
+                        stamps[1] = get_timestamp_32b();  // (every source's go: the last one's stays)
+#else
+                        if (got == 0) {
+                            stamps[1] = get_timestamp_32b();  // (the first source's go)
+                        }
+#endif
+#endif
+                        read_source(j);
+                        got |= 1u << j;
+                        spins = 0;
+                    }
+                }
+            }
+            if (got != 0) {
+                noc_semaphore_inc(get_noc_addr(l_qgo), 0u - got);
+            }
+            if (got != ALL) {
+                layer_status |= 32u;  // the sources that never came: their pieces as the landing holds them
+                for (uint32_t j = 0; j < SOURCES; ++j) {
+                    if (((got >> j) & 1u) == 0) {
+                        read_source(j);
+                    }
+                }
+            }
+            for (uint32_t u = 0; u < USERS; ++u) {
+                if (sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u)) {
+                    ++items;
+                }
+            }
+        }
+#elif defined(SM_LAYER)
         {
             volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l_qgo);
             if (sm::wait_min_bounded(go, 1)) {
@@ -189,10 +356,14 @@ void kernel_main() {
                 layer_status |= 32u;  // the pages are assembled from whatever the landing holds
             }
         }
+#ifdef SM_STAMP
+        stamps[1] = get_timestamp_32b();
+#endif
         const uint32_t land_x = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
         const uint32_t land_y = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
         constexpr uint32_t PIECE = 32;  // one row of a face of an [8, 32] BF16 tile
         const uint32_t face_bytes = tile_bytes / 2;
+        noc_async_read_one_packet_set_state(get_noc_addr(land_x, land_y, l_qland), PIECE);
 #ifdef SM_LAYER_ROWS
         const uint32_t land_face = USERS * PIECE;  // a face of the landing's [USERS, 32] tiles
         const uint32_t land_head = 2 * DHt * land_face;
@@ -204,18 +375,13 @@ void kernel_main() {
 #ifdef SM_LAYER_ROWS
                     const uint32_t head = l_qland + h * land_head + u * PIECE;
                     for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
-                        noc_async_read_one_packet(
-                            get_noc_addr(land_x, land_y, head + tf * land_face),
-                            page + tf * face_bytes + h * PIECE,
-                            PIECE);
+                        noc_async_read_one_packet_with_state(head + tf * land_face, page + tf * face_bytes + h * PIECE);
                     }
 #else
                     const uint32_t head = l_qland + h * q_bytes + u * PIECE;
                     for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
-                        noc_async_read_one_packet(
-                            get_noc_addr(land_x, land_y, head + tf * face_bytes),
-                            page + tf * face_bytes + h * PIECE,
-                            PIECE);
+                        noc_async_read_one_packet_with_state(
+                            head + tf * face_bytes, page + tf * face_bytes + h * PIECE);
                     }
 #endif
                 }
@@ -231,23 +397,12 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
+#ifdef SM_STAMP
+        stamps[2] = get_timestamp_32b();
+#endif
         for (uint32_t i = 0; i < items; ++i) {
             cb_reserve_back(cb_q, DHt);
             cb_push_back(cb_q, DHt);
-        }
-        for (uint32_t u = 0; u < USERS; ++u) {
-            const uint32_t here = sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u);
-            const uint32_t last = sm::first_chunk<GROUPS>(block, u) + (here - 1) * GROUPS;
-            if (here && last == sm::ceil_div(counts[u], CHUNK) - 1 && counts[u] % CHUNK) {
-                const uint32_t valid = counts[u] % CHUNK;
-                cb_reserve_back(cb_mask, 1);
-                volatile tt_l1_ptr uint16_t* mask =
-                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_mask));
-                for (uint32_t i = 0; i < CHUNK; ++i) {
-                    mask[i] = i < valid ? 0 : 0xFF80;  // -inf
-                }
-                cb_push_back(cb_mask, 1);
-            }
         }
     }
 
@@ -562,6 +717,29 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
+#ifdef SM_LAYER_PUSH
+    if (push_due) {
+        constexpr uint32_t l_grant = get_named_compile_time_arg_val("l_grant");
+        volatile tt_l1_ptr uint32_t* grant = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l_grant);
+        uint32_t slot = 0;
+        for (uint32_t i = 0; i < sm::WAIT_SPINS && slot == 0; ++i) {
+            invalidate_l1_cache();
+            slot = grant[0];
+        }
+        if (slot != 0) {
+            const uint32_t sx = get_common_arg_val<uint32_t>(TBL_L + 1);
+            const uint32_t sy = get_common_arg_val<uint32_t>(TBL_L + 2);
+            if ((slot & 1u) == 0) {
+                noc_async_write(
+                    push_from, get_noc_addr(sx, sy, slot + block * (ms_bytes + o_bytes)), ms_bytes + o_bytes);
+                noc_async_write_barrier();
+            }
+            noc_semaphore_inc(get_noc_addr(l_grant), 0u - slot);
+            noc_semaphore_inc(get_noc_addr(sx, sy, l_cgroup + 4 * group), 0x100u);
+            noc_async_atomic_barrier();
+        }
+    }
+#endif
     // global semaphores: zero again for the next launch (every partial that was due has arrived)
     for (uint32_t s = 0; s < sm::MERGE_STEPS; ++s) {
         noc_semaphore_set(sem[s], 0);

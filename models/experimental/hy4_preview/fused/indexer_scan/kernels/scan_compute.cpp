@@ -21,6 +21,16 @@
 
 #include <cstdint>
 
+// HY4_SCAN_OPT_SIZE (indexer_scan.py: the environment's HY4_SCAN_OPT_SIZE; unset: the build as it is, -O3): this kernel
+// built smaller. Its three threads are 26.7 KB at -O3 (the math thread 17.6 KB): the scan is the largest entry of a
+// decode pass in the kernel-config ring (fused/model tests/test_launch_ring.py). 1: -Os, 2: -O2, 3: -Oz.
+#if defined(HY4_SCAN_OPT_SIZE) && HY4_SCAN_OPT_SIZE == 1
+#pragma GCC optimize("Os")
+#elif defined(HY4_SCAN_OPT_SIZE) && HY4_SCAN_OPT_SIZE == 2
+#pragma GCC optimize("O2")
+#elif defined(HY4_SCAN_OPT_SIZE) && HY4_SCAN_OPT_SIZE == 3
+#pragma GCC optimize("Oz")
+#endif
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"

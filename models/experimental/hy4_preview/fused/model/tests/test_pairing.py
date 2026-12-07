@@ -61,6 +61,55 @@ def test_prefill_bridge_refuses_half_split(monkeypatch, expect_error):
         PB.PrefillBridge(Mesh()).build()
 
 
+def test_prefill_bridge_build_puts_the_process_settings_back(monkeypatch, tmp_path, expect_error):
+    """What a build sets for the whole process (tt/prefill_bridge.py build_settings: the layout's name and its cleared
+    blockers, the longest sequence, the MTP level's two switches) is there while the stack is built and as it was
+    behind the build: here a build with a level and a layout of its own that ends where the runtime would be made
+    (no mesh in this test)."""
+    import os
+
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.tt.hy4 import layout as hy4_layout
+    from models.experimental.hy4_preview.tt import prefill_bridge as PB
+
+    class Mesh:
+        shape = PB.MESH
+
+    mtp = ("PREFILL_MTP_BLOCK_KV_ONLY", "PREFILL_MTP_PROVIDED_ONLY")
+    monkeypatch.setenv(RA.ROPE_PAIRING_ENV, "interleaved")
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
+    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", "4096")  # (a value of the process's own)
+    for name in (hy4_layout.LAYOUT_ENV,) + mtp:
+        monkeypatch.delenv(name, raising=False)
+    table = dict(hy4_layout.HY4_PREFILL_LAYOUTS)
+    during, real = {}, PB.PrefillBridge._build
+
+    def build(self):
+        try:
+            return real(self)
+        finally:
+            during.update({name: os.environ.get(name) for name in (hy4_layout.LAYOUT_ENV, "PREFILL_MAX_SEQ_LEN") + mtp})
+            during["blockers"] = hy4_layout.HY4_PREFILL_LAYOUTS[hy4_layout.TP32_LAYOUT].blockers
+
+    def no_runtime(self, **kwargs):
+        raise RuntimeError("no runtime in this test: the build ends here")
+
+    monkeypatch.setattr(PB.PrefillBridge, "_build", build)
+    monkeypatch.setattr(type(get_adapter("hy4_preview")), "build_runtime", no_runtime)
+    with expect_error(RuntimeError, "no runtime in this test"):
+        PB.PrefillBridge(Mesh(), layout=hy4_layout.TP32_LAYOUT, mtp_levels=1).build()
+    assert during == {
+        hy4_layout.LAYOUT_ENV: hy4_layout.TP32_LAYOUT,
+        "PREFILL_MAX_SEQ_LEN": "8192",
+        mtp[0]: "1",
+        mtp[1]: "1",
+        "blockers": (),
+    }, during
+    assert hy4_layout.LAYOUT_ENV not in os.environ and not set(mtp) & set(os.environ)
+    assert os.environ["PREFILL_MAX_SEQ_LEN"] == "4096" and os.environ["PREFILL_TTNN_CACHE"] == str(tmp_path)
+    assert hy4_layout.HY4_PREFILL_LAYOUTS == table
+
+
 @pytest.mark.parametrize("pairing", RA.ROPE_PAIRINGS)
 def test_pairing(pairing, monkeypatch):
     monkeypatch.setenv(RA.ROPE_PAIRING_ENV, pairing)

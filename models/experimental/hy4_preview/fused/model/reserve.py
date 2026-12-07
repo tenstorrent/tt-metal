@@ -131,6 +131,42 @@ class DramReserve:
         self.plugs, self.ballast = [], None
 
 
+class L1Reserve:
+    """Main L1 held on every worker core while ONE stack's programs are compiled, for what a stack built LATER keeps
+    in main L1 (the global semaphores its ops allocate for their programs: 64 B each). A program's circular buffers
+    and L1 arenas are laid out against the L1 that is allocated when it is compiled, and it writes over whatever is
+    allocated behind that later (the routed expert's arena takes every free byte). So:
+
+        r = L1Reserve(mesh)       # before the first stack's build: its programs end below this range
+        ... the first stack is built (its warm pass compiles its programs) ...
+        r.open()                  # the range is free again: the next stack's L1 buffers are taken from it
+        ... the next stack is built ...
+        r.outside(new buffers)    # must be empty: what lies elsewhere a pass of the first stack can write over
+    """
+
+    def __init__(self, mesh, bytes_per_core: int = 16384):
+        self.mesh = mesh
+        banks = ttnn.get_memory_view(mesh, ttnn.BufferType.L1).num_banks
+        rows = banks * (int(bytes_per_core) // PAGE_SMALL)
+        self.ballast = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, rows, PAGE_SMALL // 4]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.L1_MEMORY_CONFIG
+        )
+        self.address = int(self.ballast.buffer_address())
+        self.size = buffers(mesh, "L1").get(("L1", self.address), 0)
+        assert self.size >= bytes_per_core, (self.address, self.size, bytes_per_core)
+
+    def open(self):
+        if self.ballast is not None:
+            ttnn.deallocate(self.ballast)
+        self.ballast = None
+
+    def outside(self, keys) -> list:
+        """Of the L1 buffers ``keys`` ((type name, address)), the ones not inside the range."""
+        return sorted(k for k in keys if not (self.address <= k[1] < self.address + self.size))
+
+    release = open
+
+
 # ----------------------------------------------------------------------------------------------------------------
 def device_tensors(root, name="st", depth=7) -> dict:
     """{path: tensor} of every allocated device tensor reachable from ``root`` through attributes, lists, tuples and

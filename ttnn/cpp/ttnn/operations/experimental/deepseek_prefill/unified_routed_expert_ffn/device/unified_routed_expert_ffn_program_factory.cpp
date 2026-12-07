@@ -72,6 +72,9 @@ constexpr uint32_t CB_DOWN_BIAS = tt::CBIndex::c_19;
 // owner core (adaptive_chunk::x_owner_col) tilizes its cb_x_rm block into here, and its reader
 // multicasts it into every row core's CB_IN0_X. Allocated only in row-major mode.
 constexpr uint32_t CB_X_TILIZED = tt::CBIndex::c_20;
+// L1 the reader fetches its slice of x_row_index into (x read by row index): a NoC read delivers into L1 only,
+// never into the kernel's own data memory. Allocated only with x_row_index.
+constexpr uint32_t CB_X_INDEX_SCRATCH = tt::CBIndex::c_21;
 
 // Tile columns per DRAM ND shard of a weight tensor, or 0 when it is not ND-sharded (the
 // interleaved default). The kernels take this as a compile-time arg and coalesce a shard row into
@@ -125,6 +128,12 @@ void visit_reader_common_buffers(const UnifiedRoutedExpertFfnInputs& t, bool fus
         visit_weight_buffers(t.gate_biases, fn);
         visit_weight_buffers(t.up_biases, fn);
         visit_weight_buffers(t.down_biases, fn);
+    }
+    // (last, so the slots above keep their places: the reader's define X_ROW_INDEX names this slot)
+    if (t.x_row_index.has_value()) {
+        auto* index_buffer = t.x_row_index->buffer();
+        TT_FATAL(index_buffer != nullptr, "x_row_index buffer must be allocated on device");
+        fn(index_buffer);
     }
 }
 
@@ -221,8 +230,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // Keep this a POWER OF TWO * kCoreGridY: per_core_M_for_chunk() quantizes tail
     // chunks to divisors of per_core_M_max.
     constexpr uint32_t kMaxChunkMTiles = 4 * kCoreGridY;  // per_core_M <= 4 (see above)
-    uint32_t chunk_M_tiles = kMaxChunkMTiles;
-    uint32_t in0_block_w_gu = 16;
+    // op.max_per_core_m / op.gu_block_w: the caller's requests in place of 4 and 16 (0 = those). The divisor snap and
+    // the L1 fit below treat them as they treat the defaults.
+    uint32_t chunk_M_tiles = op.max_per_core_m ? op.max_per_core_m * kCoreGridY : kMaxChunkMTiles;
+    uint32_t in0_block_w_gu = op.gu_block_w ? op.gu_block_w : 16;
     const auto grid_size = t.x.device()->compute_with_storage_grid_size();
     TT_FATAL(
         grid_size.x >= kCoreGridX && grid_size.y >= kCoreGridY,
@@ -504,7 +515,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // it is calibrated on one favourable shape, so widen it only with measurements.
     constexpr uint32_t kWidenMMinTilesPerBlock = 4096;
     const auto [wide_M, wide_w] = fit_config(per_core_M * 2);
-    if (wide_M == per_core_M * 2 && wide_w < fit_w) {
+    // (a caller's max_per_core_m is a bound: never widened past)
+    if (op.max_per_core_m == 0 && wide_M == per_core_M * 2 && wide_w < fit_w) {
         const uint32_t extra_blocks = K_gate_tiles / wide_w - K_gate_tiles / fit_w;
         const uint32_t weight_tiles = 2 * K_gate_tiles * N_gate_tiles_full + K_down_tiles * N_down_tiles_full;
         if (extra_blocks > 0 && weight_tiles / extra_blocks >= kWidenMMinTilesPerBlock) {
@@ -850,6 +862,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         static_cast<uint32_t>(start_buffer->aligned_page_size()),
         counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
     make_cb(CB_START_SCRATCH_READER, tt::DataFormat::UInt32, /*tiles=*/1, start_scratch_bytes);
+    if (t.x_row_index.has_value()) {
+        // per_core_M tile-rows of 32 token indices, a 64-byte word of slack at either end and one for alignment
+        make_cb(CB_X_INDEX_SCRATCH, tt::DataFormat::UInt32, /*tiles=*/1, (per_core_M + 1) * TILE * 4 + 192);
+    }
 
     // Bias CBs (FUSE_BIAS): one full per-core N-column slice each; single-buffered
     // (read once, reused across all chunks). gate/up: per_core_N_gu tiles; down:
@@ -964,6 +980,14 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     reader_kernel_desc.core_ranges = core_range_set;
     reader_kernel_desc.compile_time_args = std::move(reader_ct_args);
+    if (t.x_row_index.has_value()) {
+        // the common runtime argument slot of the row index's address (visit_reader_common_buffers)
+        reader_defines.emplace_back(
+            "X_ROW_INDEX", std::to_string(4 + 3 * op.experts_per_chip + (op.fuse_bias ? 3 * op.experts_per_chip : 0)));
+        reader_defines.emplace_back("X_ROW_INDEX_CB", std::to_string(CB_X_INDEX_SCRATCH));
+        // x's rows: an index at or past it (a region past the index's rows) is read as row 0, never as an address
+        reader_defines.emplace_back("X_ROW_INDEX_ROWS", std::to_string(x_shape[-2]));
+    }
     reader_kernel_desc.defines = std::move(reader_defines);
     reader_kernel_desc.named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}};
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};

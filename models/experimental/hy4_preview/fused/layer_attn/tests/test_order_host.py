@@ -40,3 +40,27 @@ def test_every_arrival_order(binary, mask, shift):
         f"HY4_MK8A order host, mask {mask:#x} << {shift}: {cases} stages ({partners} partners: every order of arrival x 3 gap "
         f"patterns x every subset that never lands x both orders of taking), the longest {longest} polls: counts and sequences as wanted"
     )
+
+
+@pytest.fixture(scope="module")
+def placed_binary(tmp_path_factory):
+    exe = tmp_path_factory.mktemp("placed") / "host_placed"
+    subprocess.run(
+        ["g++", "-std=c++17", "-O2", "-Wall", "-Werror", "-o", str(exe), str(HERE / "host_placed.cpp")], check=True
+    )
+    return exe
+
+
+# kernels/attn_order.hpp stage_placed (HY4A_PLACED: every partner's partial read into its place when it lands, the
+# places handed over in the fixed order): the column stage (7 partners), the row stage (3), a pair (1)
+@pytest.mark.parametrize("partners", [7, 3, 2, 1])
+def test_placed_every_arrival_order(placed_binary, partners):
+    # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
+    # bearer:disable python_lang_os_command_injection
+    out = subprocess.run([str(placed_binary), str(partners)], capture_output=True, text=True)
+    assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
+    cases, longest = (int(v) for v in out.stdout.split())
+    print(
+        f"HY4_MK8A placed host, {partners} partners: {cases} stages (every order of arrival x 3 gap patterns x every subset "
+        f"that never lands), the longest {longest} polls: counts, fetches and the order of the places as wanted"
+    )

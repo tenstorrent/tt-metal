@@ -184,6 +184,11 @@ ttnn::Tensor ring_indexer_score_dsa(
     uint32_t index_cache_layer_idx = 0,
     // cluster_axis=None only: the mesh axis outermost in the K-ownership / causal rank order. 0 = row-major,
     // 1 = column-major. Pass the SP axis when Q, K and the cache are SP-major.
-    uint32_t full_mesh_outer_axis = 0);
+    uint32_t full_mesh_outer_axis = 0,
+    // cluster_axis=None with a block-cyclic key cache only: the rows of one SP rank's QUERY slab, for a pass of
+    // fewer rows than the cache's period. block_cyclic_chunk_local then names the KEY stripe of a device (it no
+    // longer has to equal q's local sequence extent), and query_slab_rows must be that extent x the inner mesh
+    // dimension. nullopt (default) = derived from the key stripe, the op as it was.
+    std::optional<uint32_t> query_slab_rows = std::nullopt);
 
 }  // namespace ttnn::experimental

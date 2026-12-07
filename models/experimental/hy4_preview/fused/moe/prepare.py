@@ -41,6 +41,16 @@ compares it with what it is about to read (``check_stamp``) and refuses another 
             BFP4(w - q1), the value the device computes with is q1 + q2 (layout.two_terms). They are not routed
             experts: fused/moe runs them as always-on plain slots (no clamp, weight 1). A reader that keeps its
             own shared expert reads the routed entries only and skips the entries from ``routed_entries`` on.
+
+Container format 2 (``--order shared``; tp<N>g<G> with N = 8 only): the same entries and values in the SHARED order
+(layout.py order "shared"), the form a second reader takes per-expert views of (the prefill stack's routed-expert op,
+models/demos/deepseek_v3_d_p/tt/hy4/shared_experts.py). Files ``chip<cc>.gate_up.shared`` ([1, 1, entries * 12288,
+256]: per entry the rows of gate^T, then of up^T) and, with ``--kinds gate_up down``, ``chip<cc>.down.shared``
+([1, 1, entries * 256, 6144]: per entry the rows of down^T), and ``manifest.shared.json``. They are created on the
+device DRAM-INTERLEAVED (load_shared): for the 8 tile columns of gate_up those are the bytes of a format-1 stream
+with the tiles of every (bank, entry) block permuted (gate K-major, then up K-major), which fused/moe reads with the
+define HY4_GATE_UP_SHARED. A layer's format-1 files stay beside them (the down stream of a layer that shares only
+gate | up is the format-1 one).
 """
 
 from __future__ import annotations
@@ -194,6 +204,83 @@ def chip_weights(gate_up, down, split, chip, experts=None, routed=256, shared_gr
     return gate_up[e, c0:c1].float(), gate_up[e, I + c0 : I + c1].float(), down[e][:, :, c0:c1].float()
 
 
+FORMAT_SHARED = 2  # the container in the shared order (the module docstring)
+
+
+def shared_stamp(split, kinds=("gate_up",), shared_group=GROUP_SHARED, source=SOURCE) -> dict:
+    """container_stamp of a layer's files in the shared order (format 2): the entries of format 1, another order."""
+    groups = split_groups(split)
+    assert groups and groups[0] == L.BANKS, "the shared order is the 1/8 slice of a grouped split"
+    stamp = container_stamp(split, shared_group=shared_group, source=source)
+    stamp["format"] = FORMAT_SHARED
+    stamp["kinds"] = list(kinds)
+    stamp["placement"] = "DRAM interleaved"
+    stamp["order"] = {
+        "gate_up": "entry > (gate, up) > K tile row > tile column (= bank)",
+        "down": "entry > K tile row > output tile column (bank = column % 8)",
+    }
+    return stamp
+
+
+def shared_paths(out, layer, split, chip):
+    d = Path(out) / f"layer{layer}" / split
+    return {k: d / f"chip{chip:02d}.{k}.shared.tensorbin" for k in ("gate_up", "down")}
+
+
+def shared_manifest_path(out, layer, split) -> Path:
+    return Path(out) / f"layer{layer}" / split / "manifest.shared.json"
+
+
+def prepare_shared_layer(out, layer, split="tp8g4", kinds=("gate_up",)):
+    """A MoE layer's files in the shared order (format 2), next to its format-1 files."""
+    share = split_share(split)
+    t0 = time.time()
+    gate_up, down = layer_experts(layer, shared=True)
+    nbytes = 0
+    for chip in range(split_chips(split)):
+        gate, up, dn = chip_weights(gate_up, down, split, chip)
+        paths = shared_paths(out, layer, split, chip)
+        paths["gate_up"].parent.mkdir(parents=True, exist_ok=True)
+        streams = {
+            "gate_up": lambda: L.gate_up_stream(gate, up, share, order="shared"),
+            "down": lambda: L.down_stream(dn, share, order="shared"),
+        }
+        for kind in kinds:
+            ttnn.dump_tensor(str(paths[kind]), host_stream(streams[kind]()))
+            nbytes += paths[kind].stat().st_size
+    info = {
+        "layer": layer,
+        "split": split,
+        "entries": int(gate.shape[0]),
+        "chips": split_chips(split),
+        "seconds_total": round(time.time() - t0, 1),
+        "bytes": nbytes,
+        "bytes_per_chip": nbytes // split_chips(split),
+        "stamp": shared_stamp(split, kinds=kinds),
+    }
+    shared_manifest_path(out, layer, split).write_text(json.dumps(info, indent=1))
+    return info
+
+
+def load_shared(mesh_device, out, layer, split="tp8g4", kinds=("gate_up",), shared_group=GROUP_SHARED):
+    """{kind: mesh tensor} of a layer's shared-order files, one shard a chip, DRAM INTERLEAVED (the files' stamp
+    checked first). The gate_up tensor is what both readers take: fused/moe as its gate | up stream (define
+    HY4_GATE_UP_SHARED), the prefill stack through per-expert views."""
+    path = shared_manifest_path(out, layer, split)
+    have = json.loads(path.read_text()).get("stamp") if path.is_file() else None
+    want = shared_stamp(split, kinds=kinds, shared_group=shared_group)
+    diff = stamp_difference(have, {k: v for k, v in want.items() if k != "kinds"})
+    assert not diff, f"{path.parent} holds another shared-order container than this run reads: {diff}"
+    assert set(kinds) <= set(have["kinds"]), (kinds, have["kinds"])
+    chips = mesh_device.get_num_devices()
+    tensors = {}
+    for kind in kinds:
+        shards = [ttnn.load_tensor(str(shared_paths(out, layer, split, chip)[kind])) for chip in range(chips)]
+        host = ttnn.from_host_shards(shards, mesh_device.shape)
+        tensors[kind] = ttnn.to_device(host, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return tensors
+
+
 def container_stamp(split, dense=False, shared_group=GROUP_SHARED, source=SOURCE) -> dict:
     """What a layer's files of ``split`` hold (the container format in this module's docstring), as plain values:
     prepare_layer writes it into manifest.json, check_stamp compares it before a layer's streams are loaded.
@@ -327,8 +414,13 @@ if __name__ == "__main__":
     ap.add_argument("--layers", type=int, nargs="+", default=[1, 2, 3, 4, 5])
     ap.add_argument("--split", default="tp32")
     ap.add_argument("--out", default=DEFAULT_OUT)
+    ap.add_argument("--order", default="paired", choices=L.ORDERS)
+    ap.add_argument("--kinds", nargs="+", default=["gate_up"], choices=["gate_up", "down"])
     args = ap.parse_args()
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
     for layer in args.layers:
-        info = prepare_layer(args.out, layer, args.split, dense=layer == 0)
+        if args.order == "shared":
+            info = prepare_shared_layer(args.out, layer, args.split, kinds=tuple(args.kinds))
+        else:
+            info = prepare_layer(args.out, layer, args.split, dense=layer == 0)
         print("HY4_MK5 prepared", json.dumps(info), flush=True)

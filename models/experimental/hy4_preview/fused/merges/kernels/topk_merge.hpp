@@ -109,6 +109,91 @@ inline void count_vector(
     out[0] = static_cast<uint16_t>(hi);
 }
 
+// ---- the windowed first round (topk_merge.py TopkMergeHub(windows=...), kernels built with HY4_TOPK_WIN) ----
+// Two rounds resolve 12 of the 16 key bits. Uniform thresholds therefore need three rounds (6 + 5 + 5); but the cut
+// of a real selection is a score of ordinary magnitude, so round 0 spends its 67 thresholds where cuts are: two
+// WINDOWS of 2048 keys (16 binades of one sign each, `neg` and `pos` their first keys), 32 buckets of 64 keys a
+// window, and round 1 resolves the 64 keys of the bucket: exact, in two rounds. The three ranges outside the windows
+// (below `neg`, between the windows = magnitudes under the windows' smallest, above `pos` + 2048) are one COARSE
+// bucket each; round 1 divides a coarse bucket into 64 classes of 2^shift keys and the entries of the cut's class
+// count as equal (taken in chip order, as equal keys are): the result is a valid selection of topk entries, flagged
+// FLAG_COARSE, and differs from the exact one only among entries of that class.
+//   bucket j of round 0 = keys [win_threshold(j), win_threshold(j + 1)), j = 0 .. WIN_N - 1:
+//   0 coarse (below neg) | 1 .. 32 the negative window | 33 coarse (between) | 34 .. 65 the positive window | 66 coarse
+constexpr uint32_t FLAG_COARSE = 8;  // the cut lies outside the windows: equal within a class of 2^shift keys
+constexpr uint32_t WIN_N = 67;
+constexpr uint32_t WIN_BUCKETS = 32;  // fine buckets a window
+constexpr uint32_t WIN_SHIFT = 6;     // 64 keys a fine bucket
+constexpr uint32_t WIN_KEYS = WIN_BUCKETS << WIN_SHIFT;
+
+constexpr bool win_valid(uint32_t neg, uint32_t pos) {
+    return neg >= KEY_REAL_MIN && neg <= (64u << 8) && pos >= neg + WIN_KEYS && pos - neg - WIN_KEYS <= (64u << 9) &&
+           pos + WIN_KEYS <= 0x10000u && 0x10000u - pos - WIN_KEYS <= (64u << 8);
+}
+
+FORCE_INLINE uint32_t win_threshold(uint32_t j, uint32_t neg, uint32_t pos) {
+    if (j == 0) {
+        return 0;
+    }
+    if (j <= WIN_BUCKETS + 1) {
+        return neg + ((j - 1) << WIN_SHIFT);
+    }
+    if (j <= 2 * WIN_BUCKETS + 2) {
+        return pos + ((j - WIN_BUCKETS - 2) << WIN_SHIFT);
+    }
+    return 0x10000u;
+}
+
+FORCE_INLINE uint32_t win_bucket(uint32_t key, uint32_t neg, uint32_t pos) {
+    if (key < neg) {
+        return 0;
+    }
+    if (key < neg + WIN_KEYS) {
+        return 1 + ((key - neg) >> WIN_SHIFT);
+    }
+    if (key < pos) {
+        return WIN_BUCKETS + 1;
+    }
+    if (key < pos + WIN_KEYS) {
+        return WIN_BUCKETS + 2 + ((key - pos) >> WIN_SHIFT);
+    }
+    return 2 * WIN_BUCKETS + 2;
+}
+
+// log2 of the keys a class of round 1 holds in bucket j
+FORCE_INLINE uint32_t win_shift(uint32_t j) {
+    return j == WIN_BUCKETS + 1 ? 9u : ((j == 0 || j == 2 * WIN_BUCKETS + 2) ? 8u : 0u);
+}
+
+// out[j] = entries with key >= win_threshold(j), j = 0 .. WIN_N (out[WIN_N] = 0); `hi` = the visible entries.
+// count_vector's walk over the thresholds, with the windows' buckets.
+inline void count_vector_win(
+    const volatile tt_l1_ptr uint32_t* words,
+    volatile tt_l1_ptr uint16_t* out,
+    uint32_t neg,
+    uint32_t pos,
+    uint32_t hi) {
+    uint32_t r = 0;
+    out[WIN_N] = 0;
+    uint32_t i = WIN_N - 1;
+    while (i >= 1) {
+        if (r >= hi) {
+            out[i--] = static_cast<uint16_t>(r);
+            continue;
+        }
+        const uint32_t bucket = win_bucket(key_at(words, r), neg, pos);  // of the best entry not yet counted
+        while (i > bucket) {
+            out[i--] = static_cast<uint16_t>(r);
+        }
+        if (i == 0) {
+            break;
+        }
+        r = count_ge(words, win_threshold(i, neg, pos), r, hi);
+        out[i--] = static_cast<uint16_t>(r);
+    }
+    out[0] = static_cast<uint16_t>(hi);
+}
+
 // The landing of one round: slot c holds chip c's vector.
 struct Landing {
     uint32_t base;

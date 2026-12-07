@@ -109,6 +109,13 @@ def _kv_only_indexer_cache_complete(cache_path: Path, prefix: str, layer_idx: in
     return TtIndexer.check_cache_complete(cache_path, f"{prefix}.mla")
 
 
+def _provided_only() -> bool:
+    """PREFILL_MTP_PROVIDED_ONLY=1 (off by default): every MTP lookahead token is the caller's; no LM head."""
+    import os
+
+    return os.environ.get("PREFILL_MTP_PROVIDED_ONLY", "0") == "1"
+
+
 def missing_trunk_categories(
     cache_path: Path,
     *,
@@ -225,10 +232,11 @@ def missing_trunk_categories(
             miss(ROUTED_EXPERTS, layer_idx)
 
     if mtp_levels and is_last_rank and not kv_only_last_layer:
+        # (PREFILL_MTP_PROVIDED_ONLY=1: the tail is the final norm alone, tt_prefill_transformer.py builds no LM head)
         if not (
             exists
             and TtDistributedRmsNorm.check_cache_complete(cache_path, "norm")
-            and TtLMHead.check_cache_complete(cache_path)
+            and (_provided_only() or TtLMHead.check_cache_complete(cache_path))
         ):
             miss(LM_HEAD, -1)
     return missing
@@ -390,7 +398,8 @@ def load_trunk_state_dict(
         sd["embed_weight"] = ckpt.get("model.embed_tokens.weight").to(torch.bfloat16).float()
     if LM_HEAD in missing:
         sd["norm_weight"] = ckpt.bf16("model.norm.weight")
-        sd["lm_head_weight"] = ckpt.bf16("lm_head.weight")
+        if not _provided_only():
+            sd["lm_head_weight"] = ckpt.bf16("lm_head.weight")
     if wanted:
         sd["layers"] = _LazyLayers(ckpt, config, model_cfg, first_layer_idx, num_layers, wanted, layer_state_dict_fn)
     return sd

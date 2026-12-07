@@ -82,7 +82,7 @@ class TtHy4Runtime(TtPrefillRuntime):
     def kv_stripe(self) -> KvStripe:
         """Where each token's KVPE and index-key rows live; raises on a 32-chip mesh if the chunk size would not
         write 128-token blocks."""
-        return hy4_stripe(self.config.mesh_shape, self.config.sp_axis, self.config.chunk_size)
+        return hy4_stripe(self.config.mesh_shape, self.config.sp_axis, self.config.cache_chunk_size)
 
     def kv_layout(self, kv_caches=None) -> dict:
         """JSON-able description of both caches for decode (#65888 / #65889) and serving (#65924): the stripe,

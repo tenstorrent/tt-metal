@@ -93,9 +93,9 @@ class PrefillMeshPlan(MeshPlan):
 
         self.tt_ccl = get_tt_ccl(mesh_device)
 
-    def all_reduce(self, x, axis, memory_config=None):
-        if self._tp(axis) == 1:
-            return x
+    def gather(self, x, axis, memory_config=None):
+        """The first half of ``all_reduce``: every chip's ``x`` of the group on a new dim 1, ``[1, tp, T, k]``. Frees
+        ``x``. (``tt/hy4/ihc_fused.py`` sums the copies in its own program.)"""
         gathered = ttnn.experimental.all_gather_async(
             ttnn.reshape(x, [1, 1, x.shape[-2], x.shape[-1]]),
             dim=1,
@@ -107,6 +107,12 @@ class PrefillMeshPlan(MeshPlan):
             cluster_axis=axis,
         )  # [1, tp, T, k]
         x.deallocate(True)
+        return gathered
+
+    def all_reduce(self, x, axis, memory_config=None):
+        if self._tp(axis) == 1:
+            return x
+        gathered = self.gather(x, axis, memory_config)
         T, k = gathered.shape[-2], gathered.shape[-1]
         parts = [ttnn.slice(gathered, [0, i, 0, 0], [1, i + 1, T, k]) for i in range(self._tp(axis))]
         gathered.deallocate(True)

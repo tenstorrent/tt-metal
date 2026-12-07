@@ -11,6 +11,9 @@
 // With PLAIN_TERMS = 2 the item of a plain slot is followed by its second BFP4 term (the same K range again),
 // accumulated into the same partial sums.
 //
+// With HY4_GATE_UP_SHARED (layout.py order "shared") a block is its kb gate tiles followed by its kb up tiles
+// (stream_reader.cpp): the same matmul with the weights read column-major.
+//
 // The core's bank and index are its sync words (moe_common.hpp CFG_*).
 // compile-time args: [cb_x, cb_w, cb_out, x_tiles, kb, item_blocks, pb, S, piece_k, modulus]
 
@@ -49,6 +52,11 @@ void kernel_main() {
     constexpr uint32_t ct = 2;
 
     constexpr bool transpose = false;
+#ifdef HY4_GATE_UP_SHARED
+    constexpr bool read_transposed = true;  // a block is [kb gate tiles][kb up tiles]
+#else
+    constexpr bool read_transposed = false;  // a block is K-major, (gate tile, up tile) per K tile
+#endif
     constexpr auto dest_layout = CustomMmDestLayout::DefaultSplitAcc;
     custom_mm_block_init<transpose, dest_layout>(cb_x, cb_w, cb_out, ct);
 
@@ -77,9 +85,9 @@ void kernel_main() {
             cb_wait_front(cb_w, kb * ct);
 #ifndef HY4_NO_MATH
             if (b + 1 == n_blocks) {
-                custom_mm_block<dest_layout, true>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
+                custom_mm_block<dest_layout, true, read_transposed>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
             } else {
-                custom_mm_block<dest_layout, false>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
+                custom_mm_block<dest_layout, false, read_transposed>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
             }
 #endif
             cb_pop_front(cb_w, kb * ct);

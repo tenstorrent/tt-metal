@@ -848,7 +848,16 @@ void kernel_main() {
         // and `bc_sp / 0` is an ill-formed constant expression even in a discarded branch.
         constexpr uint32_t geom_split = meta_key_stripe_split != 0 ? meta_key_stripe_split : 1;
         constexpr uint32_t geom_sp = bc_sp / geom_split;
+#ifdef INDEXER_QUERY_SLAB_ROWS
+        // A pass shorter than the cache's period: the queries rotate over SP slabs of this many rows while the
+        // keys keep the cache's stripes (bc_sp x bc_chunk_local). The host's device_causal_geometry uses the
+        // same value (operation_attributes_t::query_slab_rows).
+        constexpr uint32_t geom_chunk_local_elems = INDEXER_QUERY_SLAB_ROWS;
+        constexpr uint32_t query_window_tiles = geom_sp * geom_chunk_local_elems / (32 * key_compression_ratio);
+#else
         constexpr uint32_t geom_chunk_local_elems = bc_chunk_local * 32 * geom_split * key_compression_ratio;
+        constexpr uint32_t query_window_tiles = chunk_global_tiles;
+#endif
         const auto geom = ttnn::operations::experimental::indexer_score::causal_geometry_tiles(
             chunk_start_idx,
             block_cyclic,
@@ -861,7 +870,7 @@ void kernel_main() {
         // Derive kv_len from the same position used for causal geometry. Round compressed history up to a
         // whole K tile; any padded rows in that boundary tile remain future-masked by the exact causal mask.
         uint32_t derived_kv_len_tiles =
-            (chunk_start_idx + 32 * key_compression_ratio - 1) / (32 * key_compression_ratio) + chunk_global_tiles;
+            (chunk_start_idx + 32 * key_compression_ratio - 1) / (32 * key_compression_ratio) + query_window_tiles;
         // Cap at the REAL token end when the host supplied it. Uncapped, this is the padded-window end, so
         // on a partial chunk the score covers columns this request never wrote: harmless for real query
         // rows (those keys sit at s > t and the causal edge masks them) but NOT for pad rows, whose top-k

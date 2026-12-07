@@ -67,6 +67,7 @@ void kernel_main() {
     if constexpr (return_at_once) {
         return;
     }
+    HY4_SEL_STAMP(0);
     const uint32_t key_addr = get_arg_val<uint32_t>(0);
     const uint32_t bank = get_arg_val<uint32_t>(1);
     const uint32_t slot_offset = get_arg_val<uint32_t>(2);  // bytes from the buffer address to this slot, in a bank
@@ -84,6 +85,29 @@ void kernel_main() {
     // The user's step page: context length, score centre, head multipliers (a device tensor, so a trace follows).
     cb_reserve_back(cb_meta, 1);
     volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta));
+#ifdef HY4_SCAN_FAST_SETUP
+    // HY4_SCAN_FAST_SETUP (indexer_scan.py ScanConfig(fast_setup=True); the pipelined stream with resident selectors):
+    // what does not depend on the step page is read WITH it: the query's 4 tiles, and zeros for the mask pair and the
+    // centre pair (4 pages of the selector tensor in DRAM, which is all zero when the selectors are resident), so
+    // that this processor does not zero 2 x 4 KB word by word between the selectors and the rest of the key stream.
+    static_assert(stream_depth > 0 && selectors_in_l1, "fast setup: the pipelined stream with resident selectors");
+    for (uint32_t t = 0; t < key_block_tiles; ++t) {
+        noc_async_read(
+            interleaved_page(qt_addr, user * key_block_tiles + t, bf16_tile_bytes),
+            get_write_ptr(cb_qt) + t * bf16_tile_bytes,
+            bf16_tile_bytes);
+    }
+    for (uint32_t t = 0; t < 2; ++t) {
+        noc_async_read(
+            interleaved_page(sel_addr, user * 32 + t, bf16_tile_bytes),
+            get_write_ptr(cb_mask) + t * bf16_tile_bytes,
+            bf16_tile_bytes);
+        noc_async_read(
+            interleaved_page(sel_addr, user * 32 + 2 + t, bf16_tile_bytes),
+            get_write_ptr(cb_centre) + t * bf16_tile_bytes,
+            bf16_tile_bytes);
+    }
+#endif
     noc_async_read(interleaved_page(step_addr, user, step_page_bytes), get_write_ptr(cb_meta), step_page_bytes);
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -197,6 +221,7 @@ void kernel_main() {
             noc_async_read_set_trid(side_trid);
         }
         cb_reserve_back(cb_qt, key_block_tiles);
+#ifndef HY4_SCAN_FAST_SETUP
         const uint32_t qt_ptr = get_write_ptr(cb_qt);
         for (uint32_t t = 0; t < key_block_tiles; ++t) {
             noc_async_read(
@@ -204,6 +229,7 @@ void kernel_main() {
                 qt_ptr + t * bf16_tile_bytes,
                 bf16_tile_bytes);
         }
+#endif
         cb_reserve_back(cb_sel, 32);
         if constexpr (!selectors_in_l1) {
             const uint32_t sel_ptr = get_write_ptr(cb_sel);
@@ -279,10 +305,12 @@ void kernel_main() {
     const bool has_centred = minus_centre != 0 && (num_valid >> 10) != 0;
     if (has_masked) {
         cb_reserve_back(cb_mask, 2);
+#ifndef HY4_SCAN_FAST_SETUP
         uint32_t* words = reinterpret_cast<uint32_t*>(get_write_ptr(cb_mask));
         for (uint32_t i = 0; i < 2 * bf16_tile_bytes / 4; ++i) {
             words[i] = 0;
         }
+#endif
         uint16_t* u_tile = reinterpret_cast<uint16_t*>(get_write_ptr(cb_mask));
         uint16_t* m_tile = u_tile + bf16_tile_bytes / 2;
         const uint32_t whole_cols = in_tile >> 5;
@@ -303,10 +331,12 @@ void kernel_main() {
     }
     if (has_centred) {
         cb_reserve_back(cb_centre, 2);
+#ifndef HY4_SCAN_FAST_SETUP
         uint32_t* words = reinterpret_cast<uint32_t*>(get_write_ptr(cb_centre));
         for (uint32_t i = 0; i < 2 * bf16_tile_bytes / 4; ++i) {
             words[i] = 0;
         }
+#endif
         uint16_t* u_tile = reinterpret_cast<uint16_t*>(get_write_ptr(cb_centre));
         uint16_t* m_tile = u_tile + bf16_tile_bytes / 2;
         for (uint32_t i = 0; i < 32; ++i) {
@@ -354,4 +384,5 @@ void kernel_main() {
             padded_left -= pushed;
         }
     }
+    HY4_SEL_STAMP(1);
 }

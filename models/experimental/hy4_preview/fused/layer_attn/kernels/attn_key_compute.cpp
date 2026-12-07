@@ -26,6 +26,18 @@
 
 #include <cstdint>
 
+// HY4_OPT_SIZE (program.py: the environment's HY4_ATTN_OPT_SIZE, else HY4_OPT_SIZE; unset: the build as it is, -O3):
+// this compute kernel built smaller: its three threads are about 20 KB at -O3, and with the site's kernel at -Os this
+// core's group is the largest of P1, i.e. P1's entry in the kernel-config ring (fused/model tests/test_launch_ring.py).
+// 1: -Os, 2: -O2, 3: -Oz.
+#if defined(HY4_OPT_SIZE) && HY4_OPT_SIZE == 1
+#pragma GCC optimize("Os")
+#elif defined(HY4_OPT_SIZE) && HY4_OPT_SIZE == 2
+#pragma GCC optimize("O2")
+#elif defined(HY4_OPT_SIZE) && HY4_OPT_SIZE == 3
+#pragma GCC optimize("Oz")
+#endif
+
 #include "api/compute/common.h"
 #include "api/compute/reduce.h"
 #include "api/compute/reconfig_data_format.h"
