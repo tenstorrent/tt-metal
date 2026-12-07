@@ -22,3 +22,9 @@
   short rows; A's served user-text rows at 2-32K were KL 0.16-1.6).
 
 ## ETA history
+- 10:47Z: fp32 prompt phase started 10:23Z (10 threads, nice 10, RSS ~17 GB, host load 15-26). Measured: GDN layer
+  over 131200 tokens 87 s idle .. 220-250 s loaded; QSA layer 905 s (dense masked attention, quadratic). Estimate
+  30 x 240 + 10 x 905 = 4.5 h -> prompt state ~14:55Z; resume over the response (~1-2K tokens) ~0.5 h -> fp32
+  long131.pt ~15:30-16:00Z (needs the device response first). Then the v1 emulation (same cost) -> ~21:00Z if run.
+  A sparse (gather) QSA path was tried and dropped: per-query gather of 2051 K/V rows costs as much as the dense GEMM
+  at 131K (~0.25 s per 64 queries at 4 threads), no gain.
