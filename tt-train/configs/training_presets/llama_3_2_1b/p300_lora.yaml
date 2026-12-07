@@ -1,0 +1,14 @@
+# A training preset (ttml.training.presets): the mesh, runner and precision, and the limits it was run at.
+# A job lays its data, hyperparameters and run over it: python -m ttml.training --preset llama-3.2-1b/p300-lora job.yaml
+preset:
+  name: llama-3.2-1b/p300-lora
+  models: [meta-llama/Llama-3.2-1B, meta-llama/Llama-3.2-1B-Instruct]
+  device_type: p300
+  method: lora
+  limits:
+    max_sequence_length: 2048
+    max_tokens_per_device: 4096
+device_config:
+  mesh_shape: [1, 1]
+transformer_config:
+  runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass

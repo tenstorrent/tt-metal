@@ -10,7 +10,8 @@ A plug-in is a module that registers components when it is imported, or a functi
 - how a model is provided: ``ttml.jobs.register_model_provider``;
 - a dataset: ``ttml.jobs.register_dataset_provider``;
 - a loss: ``ttml.jobs.register_loss``;
-- an optimizer: ``ttml.optimizers.register_optimizer``.
+- an optimizer: ``ttml.optimizers.register_optimizer``;
+- a preset: ``ttml.jobs.register_preset`` (``python -m ttml.jobs --preset``, a service's deployment).
 
 ``load_plugins`` loads them from three places, each plug-in once per process:
 
@@ -144,6 +145,7 @@ def registered_components() -> dict[str, list[str]]:
 
     from .data import dataset_provider_names
     from .model import model_provider_names
+    from .presets import presets
     from .strategies import sft, strategy_names
 
     return {
@@ -152,4 +154,5 @@ def registered_components() -> dict[str, list[str]]:
         "dataset_providers": dataset_provider_names(),
         "losses": sft.loss_names(),
         "optimizers": list(ttml.optimizers.registered_optimizer_types()),
+        "presets": [preset.name for preset in presets()],
     }

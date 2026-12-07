@@ -1227,6 +1227,7 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
         "dataset_providers",
         "losses",
         "optimizers",
+        "presets",
     }
     assert "cross_entropy" in registered_components()["losses"]
     assert ttml.jobs.register_loss is importlib.import_module("ttml.jobs.strategies.sft").register_loss
