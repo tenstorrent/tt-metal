@@ -411,3 +411,6 @@ Open framework items: the A/B 'off' reuse (F-entry + selftest); the resident-run
 - 22:27 MS.1 model loaded (resident restarted ~22:21): 64 GB available with the model held.
 - 22:4x MS.1 (ladder: 21 runs, q25 + stall rate, per-run resumed share): steady b2b repeatable (4x2k within 0.6 %); resumed pairs NOT (medians differ up to 2.8 %, stall rate 38-52 % over a 6-chunk window); q25 agree within 0.3-0.7 %. KNOWLEDGE CONTRADICTED DS41-530 (21 runs alone do not fix it): accepted, evidence sound. Decision: the stalls themselves are the fix (HW.1 next); until then pages show the q25 beside the median for b2b cells.
 - 23:1x HW.1 NO GAIN at probe (rejected 642bef08a76): fencing the engram pool off the 32 pinned workers drops the pooled stall rate 23.8 -> 15.1 % but no wall gain (+0.5 ms paired), lookup_pack +0.9 ms; 12 / 8 threads worse. Windows stay (39-46 % of runs). HW.2 queued before EC.1: mechanism first with timestamps (engram uploads through the dispatch workers vs the main thread spinning) and counters (L3 / CCD eviction, dTLB; THP madvise on the 200 GB table), then prototype a fix.
+- 23:45 HW.2 model load (resident restart ~23:33): 62 GB available with the model held (unchanged).
+- 23:49 HW.2 resident restart (model reload, likely the hugepage variant): 62 -> 217 GB available.
+- 23:57 HW.2 reload done: 61 GB available with the model held.

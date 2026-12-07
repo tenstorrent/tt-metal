@@ -2024,3 +2024,23 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - No gate --check, accuracy suites or ladder were run (the probe said no_gain; owner order 2026-12-05). The orchestrator reverts the change.
 - Per-chunk values (rule 20): none. The placement is a per-process host setting, applied when the mode changes (a settings read and a compare per chunk); no device input or program changes.
 - Re-run: see results/HW.1_report.md "Re-run".
+
+## HW.2 (fix 1, investigation): the mechanism of the DS41-527 host stall windows
+- Report: results/HW.2_report.md. Probe: tests/perf/test_hw2_stall.py (IV.1's interleaved probe plus engram stamps by thread, the native sampler, per-run vmstat / TLB / fault counters, variants via HW2_VARIANTS). Tables: tests/perf/hw2_tables.py --syms.
+- Needs the held layers 0-20 because the windows land in layer calls 2 / 8 / 14 while layer 14's engram job runs. The resident model held them, but the runner restarted before each request (DS41-538), so each of the 4 requests (smoke, hw2a, hw2b, hw2c) paid an open and a load.
+- Tools: perf_event is closed (paranoid 4, no sudo), so I wrote a signal sampler and read the clock with RDPRU (DS41-537).
+- Found:
+  - (1) schedutil drops a core to P1 / P2 while its thread sleeps; the main thread and the engram pool then run at 2.30 / 1.50 GHz for ms after each wait (DS41-535).
+  - (2) Fetch-queue MMIO stores back-pressured 0.25-2 ms in slow L2 / L8 / L14 calls (DS41-536).
+  - (3) The engram upload holds the mesh API mutex (`enqueue_write_shards`), and L0's dispatch waits on it. The main thread sleeps in `__lll_lock_wait`; it does not spin behind workers, which are parked 96-98 %.
+  - (4) Rare late lookups. They are not compaction: 0 migrations in slow-lookup runs.
+- Ruled out: L3 eviction. Main thread alone on one CCD: stall rate 26.2 vs 26.2 %.
+- Prototype (probe only, not shipped): uclamp_min 1024 on every thread (`uca`). Interleaved 21 rounds x 4 cells:
+  - walls -0.7..-3.0 ms a cell (16-18 / 21 rounds faster);
+  - lookup_pack 4.69 -> 3.61 ms;
+  - device L1 -> L2 8.12 -> 6.73 ms;
+  - stall rate 25.0 -> 17.9 %.
+  - Main thread only (`ucm`) is not enough.
+  - Proposed perf task: Setting HOST_UCLAMP applied at load to every thread. Owner alternative: governor `performance`.
+- Per-chunk values (rule 20): none. Probe-only changes in tests/perf; uclamp / affinity are process thread attributes, set before each run and reset after.
+- Re-run: see results/HW.2_report.md "Re-run".

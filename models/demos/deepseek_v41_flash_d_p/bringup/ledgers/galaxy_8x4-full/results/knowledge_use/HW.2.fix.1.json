@@ -1,0 +1,89 @@
+{
+ "used": [
+  {
+   "id": "DS41-527",
+   "how": "the target: its stall definition (q25 + 5 ms) and slow layer calls (L2 / L7 / L8 / L14) are what test_hw2_stall / hw2_tables measure; its 'process-wide, overlaps the lookups' lead was tested by stamping every engram job and upload",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-530",
+   "how": "every comparison interleaved over 21 rounds in seeded order with the stall rate and per-round paired differences, not ladder medians",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-532",
+   "how": "HW.1's thread-collision result: not re-tested; the probe went to its named next suspect (the upload) and sampled the dispatch workers to confirm they are parked, not busy",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-534",
+   "how": "priority A/Bs cannot be undone in-process, so the fix candidate is uclamp_min (sched_setattr), which is reversible per run and interleavable in one load",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-134",
+   "how": "THP on the resident table not re-measured: its build-time compaction cost and lookup gain are recorded; MADV_COLLAPSE of 200 GB on a 4 GB-free box would be the same compaction",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-528",
+   "how": "per-run vmstat (migrations, compaction, swap, reclaim) and kcompactd / kswapd ticks recorded to test the swap / compaction lead for the slow lookups (ruled out: 0 migrations in slow-lookup runs)",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-527",
+   "evidence": "'frequency: same' / 'on-CPU 3.79 GHz' (IV.1 report section 3b) holds for the median only. Per-sample RDPRU APERF / MPERF (HW.2 hw2b, /scratch/dnijemcevic/hw2/hw2b.json.gz, tests/perf/hw2_tables.py --syms): the main thread in slow layer calls has q10 2.30 GHz and 23.3 % of samples below 3 GHz, against 1.3 % in normal calls; 27 ms a run below 3 GHz after blocking waits (schedutil P1 / P2). uclamp_min 1024 on every thread removes it (hw2c). Its cause is now DS41-535 (clock) + DS41-536 (MMIO back-pressure).",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "the Galaxy host's CPU frequency policy (acpi-cpufreq + schedutil, P-states 3.25 / 2.30 / 1.50 GHz, boost 3.79) and that a thread waking from a ms-long wait runs at P1 / P2 for ms (DS41-535)",
+  "perf_event is closed on the box (perf_event_paranoid 4, no root): how to get native stacks and per-thread clock without it (DS41-537)",
+  "the resident runner restarts the process after an IV-style probe (released model's DRAM does not come back), so each submit costs a device open and a load (DS41-538)",
+  "the engram upload's copy_host_to_device_tensor holds MeshDeviceImpl::api_mutex_ for the whole parallel per-chip write (mesh_command_queue_base.cpp enqueue_write_shards), so any main-thread op or tensor (de)allocation meanwhile blocks"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "investigation step; no kernel, fork or weight touched, nothing padded (changes are probe / analysis files in tests/perf and knowledge files)"
+  }
+ ],
+ "cited_only": [
+  "DS41-535",
+  "DS41-536",
+  "DS41-537",
+  "DS41-538"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HW.2",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T00:13:14",
+  "head": "1f580685502",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HW.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HW.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HW.2.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/hw2_sampler.c",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/hw2_sampler.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/hw2_tables.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/hw2_uclamp_clock.c",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_hw2_stall.py"
+  ]
+ }
+}
