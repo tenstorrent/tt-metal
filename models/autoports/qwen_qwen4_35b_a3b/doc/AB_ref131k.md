@@ -57,3 +57,35 @@
   top-1 >= 95.67 %; prompt 32768-131200 KL <= 0.834, top-1 >= 76.15 %. (A's v1 on 32K texts: long2 0.0073 / 97.07 %,
   long3 0.0096 / 96.46 %: the response row at 131K is in the same range, i.e. weight quantization costs no more at
   131K than at 32K.) The response row is checked against both rules (long rule from the same job's short pooled).
+- 14:47Z: **scorer dry run on A's build** (r131_dry, snapshot 8d438c1fa70 = A's release code + these tools, B 1;
+  14:34:10-14:47:27Z = 13.3 min on the board incl. 85 s init): short cases 3.7 min, long131 served prefill 419 s (385
+  calls: 128 1024-chunks + 256 extra chunk ends at the sampled positions + the end), 2047 teacher-forced decode steps
+  61 s (29.9 ms/step incl. logits read). Rows (tools/acc131k_rows.py; 95 % intervals: bootstrap KL, Wilson top-1):
+
+| row | n | KL mean [95 %] | KL p95 | top-1 [95 %] | bound KL / top-1 (rule) | v1 KL / top-1 | |
+|---|---|---|---|---|---|---|---|
+| short pooled (reasoning + code + agentic, same job) | 6183 | 0.0101 | - | 97.91 % [97.5, 98.2] | - | - | - |
+| long131 prompt 32768-65536 | 85 | 0.558 [0.207, 1.035] | 1.51 | 83.53 % [74.2, 89.9] | 0.781 / 76.15 % (v1) | 0.625 / 77.65 % | ok |
+| long131 prompt 65536-131200 | 170 | 0.829 [0.610, 1.079] | 4.84 | 75.88 % [68.9, 81.7] | 0.860 / 76.15 % (v1) | 0.688 / 77.65 % | DEFECT (top-1, < 1 token) |
+| long131 prompt 32768-131200 | 255 | 0.738 [0.543, 0.962] | 4.57 | 78.43 % [73.0, 83.0] | 0.834 / 76.15 % (v1) | 0.667 / 77.65 % | ok |
+| long131 response >= 131072 (model-written) | 2048 | 0.0098 [0.0084, 0.0114] | 0.042 | 97.12 % [96.3, 97.8] | 0.0126 / 95.91 % (long); 0.0292 / 95.67 % (v1) | 0.0092 / 97.17 % | ok |
+
+  Paired device - v1 at the same positions: response KL +0.0006 [-0.0006, +0.0021], top-1 discordant 31 / 32
+  (device-only / v1-only correct): at 131K the served path is as good as the weight-quantization emulation, i.e. no
+  long-context loss. Prompt 65536-131200: KL +0.14 [-0.01, +0.30], discordant 11 / 14; its top-1 misses the v1 bound
+  by 0.27 pt (129 of 170; 130 passes), the interval holds the bound and the pooled 32768-131200 row passes: a DEFECT
+  row by the rule as written, not resolvable at n 170 (user-text positions, where fp32 itself predicts <|endoftext|> at
+  25-40 %). The short pooled numbers match A's (0.0101 / 97.91 % vs A's bound basis 0.011 / 96.0-98 %).
+
+## How to score a build (one device job, ~14 min board time at B 1)
+From the build's checkout root (it must contain tools/acc131k.py + tools/acc131k_rows.py; the reference is read from
+/home/ubuntu/bringup/ref_ab, A's short references from /home/ubuntu/bringup/ref/accuracy):
+
+    DEVJOB_REPO=<checkout> SNAPSHOT=1 bash models/autoports/qwen_qwen4_35b_a3b/tools/devjob.sh acc131k 2700 \
+      python -m models.autoports.qwen_qwen4_35b_a3b.tools.acc131k score --out /home/ubuntu/bringup/ref_ab/tt/<tag>
+
+The job prints the rows table at its end (and writes <out>/acc131k_rows.json); rescore later without the board:
+`/home/ubuntu/bringup/ref_env/bin/python -m models.autoports.qwen_qwen4_35b_a3b.tools.acc131k_rows --tt <out>`.
+The tool sizes the generator itself (max_seq_len 134144, pool 139 blocks, B 1) and uses the same generator calls as
+tests/test_generator_accuracy.py (prefill with GDN state windows, traced decode with host logits); build options
+(e.g. a KV-dtype or long-context switch) are passed as the build's env vars in front of `python`.
