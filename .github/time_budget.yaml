@@ -92,10 +92,10 @@ ttnn:
     wh_llmbox: 50
     wh_galaxy: 125
     bh_galaxy: 40
-    bh_p100: 815
+    bh_p100: 855  # + ttnn nightly group_norm slow tests (40 min), 815 -> 855
     bh_p150b_civ2: 900  # data_movement leg 80 -> 100 min (#61862)
     wh_n150_civ2: 1050
-    wh_n300_civ2: 1470
+    wh_n300_civ2: 1510  # + ttnn nightly group_norm slow tests (40 min), 1470 -> 1510
     bh_p150b_civ2_viommu: 125
     bh_p300: 60
     bh_quietbox_2: 60
