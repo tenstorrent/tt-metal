@@ -751,6 +751,12 @@ fixed 03:35Z so run_cost.py can attribute items).
 - PLE table bfp8 (1M setup only, opt-in): measured accuracy cost on the served path at B 1, top-1 -0.18 pt [-0.47,
   +0.10] and KL +1.4% vs the bf16 table; not accepted by doc/AB_dtypes.md's rule (marginal, see Choices). A setup
   serving 1M with it (and any eval run on that setup) carries this cost.
+- Decode buckets (doc/AB_buckets.md): a request that crosses the 8 -> 16 bucket switch under load is not reproducible
+  run to run (bk_cross16: 9 / 12 staggered greedy outputs differ between repeats, all coherent); the 16-seat server
+  without buckets was. Cause: the B 16 stack is not bitwise to B <= 8 (GR glue NG 32 vs 16, top-1 agreement 97.9 %),
+  and the switch step depends on arrival times. served_check reports it every run (cross_bucket_repeat_equal,
+  KNOWN-LIMIT) and gates on A's near-tie rule (cross_bucket_repeat_near_tie). Fix: RB 16 row invariance with
+  B <= 8, est. 3-5 h (6-10 h if NG 16 does not fit L1), expected B 16 step +0.5-1.5 ms (not measured).
 - Prompt-bucket DEFECT rows (outcome 4). Served path (prefill-built, pf_prompt): long2 4096-8192 and long3 2048-4096
   DEFECT, long2 2048-4096 DEFECT (KL only), long2 8192-16384 ok; bound unchanged. All are small-n (18-34) and
   outlier-driven: every served interval contains its bound, and no paired served - v1 difference is

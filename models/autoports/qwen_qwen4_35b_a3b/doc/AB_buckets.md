@@ -78,4 +78,18 @@ Equal within noise: KL differences are below 1.1 se in every case, the top-1 dis
 35, z +0.9). Not a defect of the B 16 stack. The long bucket stays under the long rule at both B (the known prefill-built
 long defect, REPORT.md / PRECISION.md); buckets do not change it.
 
+Known limit (cross_bucket, tools/served_check.py): with buckets, a request that crosses the 8 -> 16 switch under load is
+not reproducible run to run; the 16-seat server without buckets (one B 16 stack) was. Cause: the B 16 stack is not
+bitwise to B <= 8 (GR glue NG 32 at RB 16 vs NG 16 at RB <= 8: a different fold / reduction order; top-1 agreement
+97.9 %), and the step at which a request moves to it depends on when the other requests arrive. bk_cross16 15:46
+(e9d69d52b15 + ffcd8b4f8bf): 9 / 12 staggered greedy outputs differ between two repeats, all 24 coherent.
+served_check reports both lines every run:
+- cross_bucket_repeat_equal (device-sampled, strict): KNOWN-LIMIT line, not a pass.
+- cross_bucket_repeat_near_tie: the gate. A's near-tie rule, the same established rule A uses for warm vs cold and for
+  bucket down-switches: each pair equal, or a top-1 / top-2 gap < 0.1 nat in both runs at the first differing token
+  (each run's own logprobs; these waves are host-sampled). Every miss is a FAIL; accepted / rejected counts reported.
+Fix: RB 16 row invariance with B <= 8, e.g. the B 16 stack as two RB 8 halves on NG 16 (the HV = 2 path B 32 uses
+with RB 16). Estimate 3-5 h (L1 fit of the halves uncertain; 6-10 h if NG 16 does not fit and the folds need a new
+order); expected B 16 step +0.5-1.5 ms (11.68 -> ~12.2-13.2 ms, 16-seat total ~ -4 to -11 %), not measured.
+
 ## Hours: estimated vs actual
