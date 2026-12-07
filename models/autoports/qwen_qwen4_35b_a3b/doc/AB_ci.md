@@ -38,8 +38,12 @@ reasoning_effort high + preserve_thinking as default chat-template kwargs, parse
 To change when the combined build lands: max_context (262144 for DeepSWE, 1048576 for the 1M row), KV pool, env.
 
 Benchmark matrix = tt-inference-server's standard sweep (128..131072 in x 128/1024 out, at 1 user and the most users
-the pool allows) + Qwen4 rows: 4096/1024 and 32768/1024 (1 and 16 users), 256K / 512K / 1M at 1 user (enabled
-automatically when max_context reaches them).
+the pool allows) + Qwen4 rows: 4096/1024 and 32768/1024 (1 and 16 users), and 256K / 512K / 1M with 1024 output
+tokens so each also measures decode at that context (input = window - 1024 - 128 template: 260992 / 523136 / 1047424;
+tti 01028510 qwen4-ab, 5c982eb7 -262k, 9d11abe0 -profiles, 928b48cb -deepswe-full). Each is kept by max_context
+(checked with build_benchmark_config, MODEL_SPECS_ENV=dev): the 16-seat 262K profile (pool 589824) runs 256K at
+1 and 2 users; the 1M profile runs 256K, 512K and 1M at 1 user. No extra concurrency rows: 1 user and the most
+the pool fits is what we report (the 1-32 user curve was dropped).
 
 Evals: r1_gpqa_diamond all 198 also under --ci-mode (bring-up setup: 16 at once, 64536 new tokens, T 1.0 / top_p
 0.95 / top_k 20); deepswe CI_NIGHTLY = MiMo's 4 (abs-module-cache-flags, httpx-streaming-json-iteration,
