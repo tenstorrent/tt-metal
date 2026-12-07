@@ -826,7 +826,10 @@ class Qwen4Generator:
             live = {i for i in range(32) if self.pos[i] >= 0} | set(self.fresh)
             live |= {int(sl) for sl, im in zip(slots, intermediate) if not im}
             want = self._bucket_for(min(len(live), self.B))
-            if want > self.ds.B:
+            # QWEN4_BUCKET_PREFILL_DOWN=1 (default): a smaller bucket rides on the restore too (no hysteresis steps on
+            # the larger stack: a lone request runs B 1 from its first step; the stacks are bitwise equal per row)
+            down = os.environ.get("QWEN4_BUCKET_PREFILL_DOWN", "1") == "1" and want < self.ds.B
+            if want > self.ds.B or down:
                 up, up_carry = want, self._switch_begin()
         if park:
             self.timing["park_s"] = self.timing.get("park_s", 0.0) + self.ds.park_l1()
