@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Prefill custom-op descriptor cache (QWEN4_PF_DESC_CACHE=1, opt-in).
+"""Prefill custom-op descriptor cache (QWEN4_PF_DESC_CACHE, default on; 0 reverts).
 
 A short prefill is host-bound: each custom op (GR head / mid / tail, inject, QSA copies / selection / scores, ...)
 rebuilds its ProgramDescriptor in Python on every call (runtime args per core over ~130 cores, CB and kernel
@@ -17,7 +17,9 @@ from __future__ import annotations
 import os
 from collections import OrderedDict
 
-ENABLED = os.environ.get("QWEN4_PF_DESC_CACHE", "0") == "1"
+ENABLED = (
+    os.environ.get("QWEN4_PF_DESC_CACHE", "1") == "1"
+)  # default on (pf_desc_ab: bitwise, -63..70 ms at 150 tokens); 0 reverts
 MAXN = int(os.environ.get("QWEN4_PF_DESC_CACHE_N", "8192"))
 _C: OrderedDict = OrderedDict()
 stats = dict(hit=0, miss=0)
