@@ -1,0 +1,60 @@
+# Task 1444: HyperFlow Flash on ltx-rt (notes; times PST, 2026-12-07)
+
+Work one step per run, reads small (coordinator, 12:28): no read over 150 lines, logs by `tail -c 1500`.
+
+## State
+- Branch `ttp/t1444-hyperflow-flash-on-ltx-rt-as-a-model-opt`, code head `8dd303a1d6d0` on ltx-rt `9ef37adb150f`:
+  `7c937b9b08b4` port, `397237914f25` end-to-end device test, `8dd303a1d6d0` `adopt` (class swap on a built
+  pipeline), `_lowres_weights` = Flash digest, `_build_transformer` reads the config again.
+- CPU: `test_flash_minimax_h3.py` 16 passed (13:0x) on the head. Not yet run: touched minimax_h3 unit tests,
+  `ttp slop --diff`, `ttp checks --target origin/ltx-rt`, self-check of the 3 new tests on the base commit.
+- Commit hook `check-models-do-not-import-tests` fails on ltx-rt's own `models/tt_dit/tools/diffvae_bench.py:756`
+  (LTX file, not ours): commit with `SKIP=check-models-do-not-import-tests`.
+- Weights: `/home/smarton/fasth3/data/flash` (52G, ledger 7870). Job data `/home/smarton/fasth3/data/t1444`
+  (ledger 7871): `tree-<sha12>`, `dit_cache` (Flash leaf = reflink of task 1445's arm-A leaf, 504 tensors), `jit`
+  (reflink of t1429's), `frames`, `cases.json`, `out/<label>/`.
+- Rig (project root, tp-committed 84c35d39a16e): `tt-project/t1444/{prep1444.sh,run1444.sh,drive_flash1444.py,
+  chain1444.sh,blx04-submit.sh}`.
+  - `prep1444.sh <sha>`: stages the tree copy of a head (git archive: minutes under host load; run detached).
+  - `run1444.sh <sha> <label> <570|check> <plan> [opt|-]`; labels `flashs*` arm S, `flasho*` arm O, `flashw1*`
+    swap Flash first, `flashw2*` swap HyperFlow first.
+  - `T1444_SHA=<sha> ttp detach <name> --idle-ok "waits on the blx04 broker" -- bash tt-project/t1444/chain1444.sh
+    <name> <label> <plan> [opt|-] [max jobs]` from the project root.
+  - Tokens: `[w][h](ex4|mo)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44)`, `swaph`, `swapf`
+    (w = warm-up clip, not counted; h = rendered by HyperFlow; e first+last, a first picture, t text).
+- Arms: S = `MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0` (as 8-step HyperFlow is served); O = S plus AGMM accurate,
+  hifi4 on QKV/FF-up/SDPA/VAE matmuls, step cache off, AdaLN precompute off, prompt reuse off.
+- Rules written first: `/home/smarton/fasth3/private/flash/RULE-port.txt` (5.1-5.6, 6.1-6.6).
+- Reuse list: `/home/smarton/fasth3/private/fast-hyperflow/FLASH-REUSE.txt` (requests, noise hashes, served clips,
+  measures, post step). Served S warm: 22.5-22.7 s stream, 20.8 s text, 20.4-22.4 s first picture; forward 2.54 s.
+
+## Learned
+- Flash `_timestep_rows` returns `(rows of padded width, None)`: both times go into one host row. Whether the
+  device's `StateTensor` time inputs take the width change after a class swap is open until the swap job.
+- Task 1445's driver skips every warm-up clip (3-tuple compared with a 4-tuple); fixed in `drive_flash1444.py`.
+- Estimate for 6 dense forwards at 10 s: 2.3 s fixed + 6 x 2.54 s = about 17.5 s (author's table 12.87 s).
+
+## Next steps (in the coordinator's order)
+1. First job, arm S on the head (see "Running" below); read `out/flashs1/results.jsonl` (call_s, step_t, marks).
+2. Rows at 10 s (S and O; text, first picture, first+last) with the split, against 8.0 s; then 5 s (124 frames;
+   121 sits under the authors' floor of 124) and 15 s (362) -> note `ROWS flash seconds`.
+3. Arm O against task 1445's clip A (rules 5.1-5.4), S against O (5.5), swaps W1/W2 (5.6):
+   W1 `flashw1`: `mos-n107-f6-t-s44,swaph,hex4s-n243-f8-e-s44`; W2 `flashw2`: `hmos-n107-f8-t-s44,swapf,
+   ex4s-n243-f6-e-s44` (must equal arm S's clip). First clips 6.1-6.6 -> `ROWS flash first-clips` naming the head.
+   Delete lossless frames once rows are written (disk order, message id 3804).
+4. CPU checks, `why this size:` line (head adds over 400 lines), ponytail review lane, land branch + `ttp push`,
+   `landed:` note, note to sulphur.
+
+## Running
+- 12:51 PST: detached `flashseq1` (`tt-project/t1444/seq1444.sh 8dd303a1d6d0...`, root commit 9b9d0ce4c8ca): chains
+  `flashs1` (arm S) -> if clean `flasho1` (arm O), `flashw1` (Flash, swap to HyperFlow, render), `flashw2`
+  (HyperFlow, swap to Flash, render). S/O plan `wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44`, optional
+  `wmos-n243-f6-t-s44,mos-n243-f6-t-s44,wex4s-n243-f6-a-s44,ex4s-n243-f6-a-s44`; at most 2 jobs a chain.
+- First job: blx04 job 642, accepted 12:51:48 PST, behind jobs 637-641 of other tasks (about 30-40 min).
+- Read per chain (project root): `tail -c 600 tt-project/t1444/<chain>.results`; a job's records:
+  `/home/smarton/fasth3/data/t1444/out/<label>/{results.jsonl,setup.jsonl,times.json,stopped,done}`; job log by
+  `tt-device-mcp logs -j <id> | tail -c 1500` or grep -m 20.
+- Probe for the wake: `grep -q 'chain done' tt-project/t1444/flashs1.results` (arm S's chain ended; O and the
+  swaps go on behind it); all four: `ttp detach --check tt-project/state/runs/5289/flashseq1.rc`.
+- Input checks passed 12:49 PST for all four labels on 8dd303a1d6d0 (build e73131f2687c, Flash leaf 914cbb9c38f9);
+  the driver collects on CPU (1 test).
