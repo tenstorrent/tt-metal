@@ -5,6 +5,9 @@ on two cabled Blackhole galaxies. The [hardware test report](results/README.md) 
 
 ## 0. Status: what is done, what is not
 
+`whats_left.html` is the one-page view of the whole teardown effort: progress per group, the Gantt of what is
+left in order, and the steps (teardown cleanup, reclaim at the next open, dynamic Ethernet link retrain).
+
 Two campaigns, both on hardware. The single-host one (a four-chip Blackhole QuietBox 2, December 4 and 6,
 [results](results/README.md)) ran **the clean close only** and every one of its 45 immediate reruns passed with
 no reset, no retrain, no validation in between. The two-host one (two cabled Blackhole galaxies,
