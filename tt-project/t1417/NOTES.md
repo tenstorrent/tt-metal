@@ -1,5 +1,18 @@
 # Task 1417 notes (state at 00:20 PST 2026-12-07)
 
+## State after run 5179 (05:15 PST 12-07, light wake): rate row posted; wake only on a finished clip. Read this first.
+
+- Measured full-size forward (served recipe, 26 threads on cpus 6-31): 4,195 s on yyz2-c28u02 (seed 44), 4,166 s on yyz2-c31u02
+  (seed 42), both ended 05:01 PST. Posted as `ROWS olderos-cpu served-rate`. Estimates: served 44 and 42 end forward 4 about
+  08:32 PST, clips about 08:40-09:00 PST; card clip (yyz2-c28u08, full-size forwards from 04:27 PST) about 08:05-08:25 PST.
+- The probe no longer wakes on RATE rows (only FAILED, YIELD, a dead driver, a post DONE or GIVEUP, the watcher's end, the
+  machine list, bf.deadline = 09:17 PST). Its seen files moved out of git: /home/smarton/fasth3/data/t1417/bf.seen
+  ("<alias> <rows that are not NOISE, DONE or RATE>": c28u02 1, c28u08 0, c31u02 1) and /home/smarton/fasth3/data/t1417/post.seen.
+  Where the block below says bf.seen or post.seen, it means those two files.
+- Next wake (deep): on post/<NAME>/DONE do the rows note of that clip as the block below says (card clip first; frames 8 and 24
+  against the served clip of the same seed, the push-in kept apart from softness), add NAME to post.seen, progress on o569.
+  When bf.deadline passes with clips still rendering, set it later (epoch) and hand the wait back.
+
 ## State after run 5172 (04:20 PST 12-07): the three renders run; what is left is mechanical. Read this first.
 
 - blx04 no longer renders (stopped 04:07 PST by `ttp detach --stop`: `queue1417b`, `refchain1417a`, `watch1417`). The card clip's
