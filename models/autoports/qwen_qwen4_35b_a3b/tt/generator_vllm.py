@@ -114,7 +114,9 @@ class Qwen4TTForCausalLM:
         **({"fabric_config": _FABRIC} if _FABRIC else {}),
         # state in the model: a continuing chunked prefill must keep the slot holding its GDN state (agentic-models
         # plugin patch vllm-tt-plugin-prefill-state-slot-continuation)
-        **({"preserve_prefill_state_slots": True} if _STATE_IN_MODEL else {}),
+        # state in the model: the plugin's prefill_sampling_mask (False = an intermediate chunk) tells a chunk that
+        # continues from one that ends the prompt (there is no mamba_state.intermediate_prefill_mask)
+        **({"preserve_prefill_state_slots": True, "supports_prefill_sampling_mask": True} if _STATE_IN_MODEL else {}),
     }
     decode_input_update_contract = (
         1  # plugin sends reload_inputs / reload_page_table / reload_sampling_params / reset_sampling_state
@@ -353,7 +355,8 @@ class Qwen4TTForCausalLM:
         starts = [0] * len(ends) if start_pos is None else torch.as_tensor(start_pos).reshape(-1).tolist()
         slots = list(range(len(ends))) if empty_slots is None else [int(s) for s in empty_slots]
         if self.real:
-            return self._prefill_real(tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0)
+            return self._prefill_real(tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0,
+                                      kw.get("prefill_sampling_mask"))  # fmt: skip
         groups = mamba_state.groups if mamba_state is not None else []
         rows = [(tokens[i], int(starts[i]), int(ends[i]), slots[i]) for i in range(len(ends))]
         # >>> REAL MODEL: self.model.prefill(...) over the real caches
@@ -382,17 +385,24 @@ class Qwen4TTForCausalLM:
         )
         return (out, torch.zeros(len(ends), dtype=torch.int64)) if self.request_specific_rope else out
 
-    def _prefill_real(self, tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0):
+    def _prefill_real(self, tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0, final_mask=None):
         n = len(ends)
         mask = getattr(mamba_state, "intermediate_prefill_mask", None) if mamba_state is not None else None
-        inter = [bool(mask[i]) for i in range(n)] if mask is not None else [False] * n
-        if sampling_params is not None and any(inter):
+        if mask is not None:
+            inter = [bool(mask[i]) for i in range(n)]
+        elif final_mask is not None:  # state in the model: the plugin's prefill_sampling_mask (True = last chunk)
+            inter = [not bool(final_mask[i]) for i in range(n)]
+        else:
+            inter = [False] * n
+        if sampling_params is not None and any(inter) and final_mask is None:
             raise ValueError("device sampling requested for an intermediate prefill chunk")
         pt = torch.as_tensor(page_table)
         outs = self.model.prefill(tokens, starts, ends, pt, slots, mamba_state, sampling_params, inter)
         self.stats["prefill"] += 1
         if sampling_params is not None:
-            out = torch.tensor([int(o) for o in outs], dtype=torch.int64).reshape(n, 1)
+            # an intermediate row (state in the model, prefill_sampling_mask False) samples nothing: its token is
+            # discarded by the plugin, the slot's sampling state is untouched (book.admit runs on the final chunk only)
+            out = torch.tensor([int(o) if o is not None else 0 for o in outs], dtype=torch.int64).reshape(n, 1)
             self.stats["device_sampled"] += 1
         else:
             V = next((int(o.numel()) for o in outs if o is not None), 248320)
