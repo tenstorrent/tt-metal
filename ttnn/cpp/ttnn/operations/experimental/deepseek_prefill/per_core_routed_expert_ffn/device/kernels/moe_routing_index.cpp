@@ -311,30 +311,20 @@ void kernel_main() {
             }
             run[s] = offset[s] + before;
         }
-        for (uint32_t r = row0; r < row1; r += B) {
-            const uint32_t n = row1 - r < B ? row1 - r : B;
-            for (uint32_t i = 0; i < n; ++i) {
-                noc.async_read(
-                    ids_acc, CoreLocalMem<uint32_t>(base + O_ROWS + i * ROW_STRIDE), K * 4, {.page_id = r + i}, {});
+        for_rows([&](uint32_t o, const uint32_t* ids) {
+            if (o % B == 0) {
+                noc.async_write_barrier();  // the previous batch's rows have left the staging rows
             }
-            noc.async_read_barrier();
-            asm volatile("fence" ::: "memory");
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t* ids = reinterpret_cast<const uint32_t*>(base + O_ROWS + i * ROW_STRIDE);
-                uint32_t* out = reinterpret_cast<uint32_t*>(base + O_OUT_ROWS + i * ROW_STRIDE);
-                for (uint32_t j = 0; j < K; ++j) {
-                    const uint32_t g = ids[j];
-                    const uint32_t s = g < G ? slot_of[g] : NO_SLOT;
-                    out[j] = s != NO_SLOT && here[s] > 0 ? run[s]++ : SKIP;
-                }
+            const uint32_t staged = base + O_OUT_ROWS + (o % B) * ROW_STRIDE;
+            uint32_t* out = reinterpret_cast<uint32_t*>(staged);
+            for (uint32_t j = 0; j < K; ++j) {
+                const uint32_t g = ids[j];
+                const uint32_t s = g < G ? slot_of[g] : NO_SLOT;
+                out[j] = s != NO_SLOT && here[s] > 0 ? run[s]++ : SKIP;
             }
             asm volatile("fence" ::: "memory");
-            for (uint32_t i = 0; i < n; ++i) {
-                noc.async_write(
-                    CoreLocalMem<uint32_t>(base + O_OUT_ROWS + i * ROW_STRIDE), cri_acc, K * 4, {}, {.page_id = r + i});
-            }
-            noc.async_write_barrier();
-        }
+            noc.async_write(CoreLocalMem<uint32_t>(staged), cri_acc, K * 4, {}, {.page_id = row0 + o});
+        });
     }
     noc.async_write_barrier();
     noc_async_atomic_barrier();

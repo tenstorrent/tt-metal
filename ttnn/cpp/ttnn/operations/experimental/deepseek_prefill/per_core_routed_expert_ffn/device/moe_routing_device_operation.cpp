@@ -27,10 +27,10 @@ using namespace tt::tt_metal;
 
 namespace {
 
-constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
-constexpr uint32_t BF16_TILE_BYTES = TILE * TILE * 2;
-constexpr uint32_t FP32_TILE_BYTES = TILE * TILE * 4;
-constexpr uint32_t L1_MARGIN = 16 * 1024;
+constexpr uint32_t TILE_DIM = tt::constants::TILE_HEIGHT;
+constexpr uint32_t BF16_TILE = TILE_DIM * TILE_DIM * 2;
+constexpr uint32_t FP32_TILE = TILE_DIM * TILE_DIM * 4;
+constexpr uint32_t ROUTING_L1_MARGIN = 16 * 1024;
 constexpr uint32_t MAX_TOP_K = 16;  // one 64-byte L1 row per token's ids / weights
 constexpr uint32_t ROW_STRIDE = 64;
 constexpr const char* KERNELS =
@@ -50,7 +50,9 @@ Grid compute_grid(const Tensor& t) {
         static_cast<uint32_t>(grid.y)};
 }
 
-uint64_t l1_budget(const Tensor& t) { return ttnn::operations::data_movement::get_static_l1_space(t) - L1_MARGIN; }
+uint64_t l1_budget(const Tensor& t) {
+    return ttnn::operations::data_movement::get_static_l1_space(t) - ROUTING_L1_MARGIN;
+}
 
 void add_cb(
     ProgramDescriptor& desc,
@@ -134,14 +136,14 @@ void MoeRouterScoresDeviceOperation::validate_on_program_cache_miss(
     const auto& gs = t.gate.padded_shape();
     TT_FATAL(
         t.x.layout() == Layout::TILE && t.x.dtype() == DataType::BFLOAT16 && xs.rank() == 3,
-        "x must be a TILE BFLOAT16 [heads, tokens, d] tensor, got {} {} {}",
+        "x must be a TILE_DIM BFLOAT16 [heads, tokens, d] tensor, got {} {} {}",
         t.x.layout(),
         t.x.dtype(),
         t.x.logical_shape());
     TT_FATAL(
         t.gate.layout() == Layout::TILE && t.gate.dtype() == DataType::BFLOAT16 && gs.rank() == 3 && gs[0] == xs[0] &&
             gs[1] == moe_router::kGatePieces * xs[2],
-        "gate must be prepare_moe_router_gate's TILE BFLOAT16 [{}, {} * {}, experts], got {} {} {}",
+        "gate must be prepare_moe_router_gate's TILE_DIM BFLOAT16 [{}, {} * {}, experts], got {} {} {}",
         xs[0],
         moe_router::kGatePieces,
         xs[2],
@@ -149,11 +151,11 @@ void MoeRouterScoresDeviceOperation::validate_on_program_cache_miss(
         t.gate.dtype(),
         t.gate.logical_shape());
     const uint32_t experts = t.gate.logical_shape()[-1];
-    TT_FATAL(experts % TILE == 0, "the number of experts ({}) must be a multiple of {}", experts, TILE);
+    TT_FATAL(experts % TILE_DIM == 0, "the number of experts ({}) must be a multiple of {}", experts, TILE_DIM);
     TT_FATAL(
         t.bias.layout() == Layout::TILE && t.bias.dtype() == DataType::FLOAT32 &&
             t.bias.logical_shape() == ttnn::Shape({xs[0], 1, experts}),
-        "bias must be a TILE FLOAT32 [{}, 1, {}] tensor, got {} {} {}",
+        "bias must be a TILE_DIM FLOAT32 [{}, 1, {}] tensor, got {} {} {}",
         xs[0],
         experts,
         t.bias.layout(),
@@ -184,15 +186,15 @@ ProgramDescriptor MoeRouterScoresDeviceOperation::create_descriptor(
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.x);
     const auto& xs = t.x.padded_shape();
-    const uint32_t heads = xs[0], row_tiles = xs[1] / TILE, d_tiles = xs[2] / TILE;
-    const uint32_t expert_tiles = t.gate.logical_shape()[-1] / TILE;
+    const uint32_t heads = xs[0], row_tiles = xs[1] / TILE_DIM, d_tiles = xs[2] / TILE_DIM;
+    const uint32_t expert_tiles = t.gate.logical_shape()[-1] / TILE_DIM;
     constexpr uint32_t NG = moe_router::kGatePieces, NX = moe_router::kXPieces;
 
     // Expert tiles per unit: the most (up to 4: scores and biased scores fill the 8 fp32 dest tiles) whose gate
     // pieces stay resident in L1 while the core runs that group's rows.
     const auto footprint = [&](uint64_t group_tiles) -> uint64_t {
-        return d_tiles * (2ull + NG * group_tiles + NX) * BF16_TILE_BYTES + 4ull * group_tiles * FP32_TILE_BYTES +
-               group_tiles * FP32_TILE_BYTES + 2ull * FP32_TILE_BYTES + 3ull * BF16_TILE_BYTES;
+        return d_tiles * (2ull + NG * group_tiles + NX) * BF16_TILE + 4ull * group_tiles * FP32_TILE +
+               group_tiles * FP32_TILE + 2ull * FP32_TILE + 3ull * BF16_TILE;
     };
     uint32_t group_tiles = 4;
     while (group_tiles > 1 && (expert_tiles % group_tiles != 0 || footprint(group_tiles) > l1_budget(t.x))) {
@@ -205,15 +207,15 @@ ProgramDescriptor MoeRouterScoresDeviceOperation::create_descriptor(
     const uint32_t num_units = heads * (expert_tiles / group_tiles) * row_tiles;
 
     enum : uint32_t { CB_X, CB_K0, CB_GATE, CB_PIECES, CB_BIAS, CB_ABSMAX, CB_SCALER, CB_SCORES = 16, CB_BIASED };
-    add_cb(desc, grid.cores, CB_X, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_K0, 2, tt::DataFormat::Float32, FP32_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_GATE, NG * d_tiles * group_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_PIECES, NX * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_BIAS, group_tiles, tt::DataFormat::Float32, FP32_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_ABSMAX, 2, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_SCALER, 1, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_SCORES, 2 * group_tiles, tt::DataFormat::Float32, FP32_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_BIASED, 2 * group_tiles, tt::DataFormat::Float32, FP32_TILE_BYTES);
+    add_cb(desc, grid.cores, CB_X, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE);
+    add_cb(desc, grid.cores, CB_K0, 2, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_GATE, NG * d_tiles * group_tiles, tt::DataFormat::Float16_b, BF16_TILE);
+    add_cb(desc, grid.cores, CB_PIECES, NX * d_tiles, tt::DataFormat::Float16_b, BF16_TILE);
+    add_cb(desc, grid.cores, CB_BIAS, group_tiles, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_ABSMAX, 2, tt::DataFormat::Float16_b, BF16_TILE);
+    add_cb(desc, grid.cores, CB_SCALER, 1, tt::DataFormat::Float16_b, BF16_TILE);
+    add_cb(desc, grid.cores, CB_SCORES, 2 * group_tiles, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_BIASED, 2 * group_tiles, tt::DataFormat::Float32, FP32_TILE);
 
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"cb_x", CB_X},
@@ -266,7 +268,7 @@ void MoeRouterTopkDeviceOperation::validate_on_program_cache_miss(
         validate_device("scores", *s);
         TT_FATAL(
             s->layout() == Layout::TILE && s->dtype() == DataType::FLOAT32 && s->padded_shape().rank() == 3,
-            "scores must be TILE FLOAT32 [heads, tokens, experts]");
+            "scores must be TILE_DIM FLOAT32 [heads, tokens, experts]");
     }
     const uint32_t experts = t.scores.logical_shape()[-1];
     TT_FATAL(
@@ -296,7 +298,7 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
     const Grid grid = compute_grid(t.scores);
     const auto& ss = t.scores.padded_shape();
     const uint32_t experts = t.scores.logical_shape()[-1];
-    const uint32_t row_tiles = ss[1] / TILE;
+    const uint32_t row_tiles = ss[1] / TILE_DIM;
     const uint32_t num_units = ss[0] * row_tiles;
     auto& [weights, indices] = out;
     TT_FATAL(
@@ -304,14 +306,14 @@ ProgramDescriptor MoeRouterTopkDeviceOperation::create_descriptor(
         "weights and indices rows must have the same page size");
 
     enum : uint32_t { CB_TILES, CB_SELECTED, CB_IDS, CB_EXP, CB_SCALE, CB_ROWS, CB_WEIGHTS = 16 };
-    const uint32_t rows_bytes = TILE * ROW_STRIDE;
-    add_cb(desc, grid.cores, CB_TILES, 2 * experts / TILE, tt::DataFormat::Float32, FP32_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_SELECTED, 2 * op.top_k, tt::DataFormat::Float32, FP32_TILE_BYTES);
+    const uint32_t rows_bytes = TILE_DIM * ROW_STRIDE;
+    add_cb(desc, grid.cores, CB_TILES, 2 * experts / TILE_DIM, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_SELECTED, 2 * op.top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_IDS, 2, tt::DataFormat::UInt32, rows_bytes);
-    add_cb(desc, grid.cores, CB_EXP, op.top_k, tt::DataFormat::Float32, FP32_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_SCALE, 2, tt::DataFormat::Float32, FP32_TILE_BYTES);
+    add_cb(desc, grid.cores, CB_EXP, op.top_k, tt::DataFormat::Float32, FP32_TILE);
+    add_cb(desc, grid.cores, CB_SCALE, 2, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_ROWS, 1, tt::DataFormat::UInt32, rows_bytes);
-    add_cb(desc, grid.cores, CB_WEIGHTS, 2 * op.top_k, tt::DataFormat::Float32, FP32_TILE_BYTES);
+    add_cb(desc, grid.cores, CB_WEIGHTS, 2 * op.top_k, tt::DataFormat::Float32, FP32_TILE);
 
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"cb_tiles", CB_TILES},
@@ -465,7 +467,7 @@ ProgramDescriptor MoeRoutingIndexDeviceOperation::create_descriptor(
     add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, bytes);
     for (uint32_t id : {SEM_ARRIVE, SEM_GO}) {
         desc.semaphores.push_back(SemaphoreDescriptor{
-            .id = id, .core_type = CoreType::WORKER, .core_ranges = grid.cores, .initial_value = 0});
+            .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = grid.cores, .initial_value = 0});
     }
 
     const KernelDescriptor::NamedCompileTimeArgs named = {
@@ -546,7 +548,7 @@ void MoeRoutedCombineDeviceOperation::validate_on_program_cache_miss(
             "the expert outputs must share shape and memory config");
     }
     const uint32_t d = y0.logical_shape()[-1];
-    TT_FATAL(d % TILE == 0, "d ({}) must be a multiple of {}", d, TILE);
+    TT_FATAL(d % TILE_DIM == 0, "d ({}) must be a multiple of {}", d, TILE_DIM);
     TT_FATAL(y0.logical_shape().volume() / d < (1u << 28), "too many expert-output rows");
     validate_rows("combine_row_index", t.combine_row_index, DataType::UINT32);
     validate_rows("weights", t.weights, DataType::FLOAT32);
@@ -583,7 +585,7 @@ ProgramDescriptor MoeRoutedCombineDeviceOperation::create_descriptor(
     const auto& y0 = t.expert_outputs.front();
     const uint32_t slices = t.expert_outputs.size();
     const uint32_t d = y0.logical_shape()[-1];
-    const uint32_t d_tiles = d / TILE;
+    const uint32_t d_tiles = d / TILE_DIM;
     const uint32_t expert_rows = y0.logical_shape().volume() / d;
     const uint32_t top_k = t.combine_row_index.logical_shape()[-1];
     const uint32_t rows = t.combine_row_index.logical_shape().volume() / top_k;
@@ -601,16 +603,16 @@ ProgramDescriptor MoeRoutedCombineDeviceOperation::create_descriptor(
         bytes += tt::round_up(size, 64);
         return at;
     };
-    const uint32_t o_index = region(TILE * ROW_STRIDE);
-    const uint32_t o_weight = region(TILE * ROW_STRIDE);
-    const uint32_t o_pairs = region((2 * TILE * top_k + TILE) * 4);
+    const uint32_t o_index = region(TILE_DIM * ROW_STRIDE);
+    const uint32_t o_weight = region(TILE_DIM * ROW_STRIDE);
+    const uint32_t o_pairs = region((2 * TILE_DIM * top_k + TILE_DIM) * 4);
     const uint32_t o_zero = region(ZERO_BYTES);
     const uint32_t scratch_bytes = bytes;
 
     // Output tiles per column block: up to 4 (with the weight and row tiles 6 fp32 dest tiles, full sync), fewer if
     // the choices' rows do not fit
     const auto footprint = [&](uint64_t block_tiles) -> uint64_t {
-        return (2ull + max_choices) * block_tiles * BF16_TILE_BYTES + 1ull * max_choices * FP32_TILE_BYTES +
+        return (2ull + max_choices) * block_tiles * BF16_TILE + 1ull * max_choices * FP32_TILE +
                2ull * block_tiles * out_tile_bytes + scratch_bytes + 128;
     };
     uint32_t block_tiles = 4;
@@ -624,14 +626,14 @@ ProgramDescriptor MoeRoutedCombineDeviceOperation::create_descriptor(
         slices);
 
     enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_OUT = 16 };
-    add_cb(desc, grid.cores, CB_ROWS, 2 * block_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
-    add_cb(desc, grid.cores, CB_WEIGHTS, max_choices, tt::DataFormat::Float32, FP32_TILE_BYTES);
+    add_cb(desc, grid.cores, CB_ROWS, 2 * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
+    add_cb(desc, grid.cores, CB_WEIGHTS, max_choices, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_META, 2, tt::DataFormat::UInt32, 64);
     add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, scratch_bytes);
-    add_cb(desc, grid.cores, CB_Y, max_choices * block_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
+    add_cb(desc, grid.cores, CB_Y, max_choices * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_OUT, 2 * block_tiles, out_format, out_tile_bytes);
 
-    const uint32_t num_units = tt::div_up(rows, TILE);
+    const uint32_t num_units = tt::div_up(rows, TILE_DIM);
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"cb_rows", CB_ROWS},
         {"cb_weights", CB_WEIGHTS},
