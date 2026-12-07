@@ -1,12 +1,12 @@
 {
   "summary": {
     "total": 20,
-    "supported_pass": 14,
+    "supported_pass": 20,
     "supported_fail": 0,
     "supported_marked_xfail": 0,
     "supported_skipped": 0,
     "supported_other": 0,
-    "xfail_expected": 6,
+    "xfail_expected": 0,
     "xpass_drift": 0,
     "xfail_wrong_mode": 0,
     "xfail_other": 0,
@@ -34,6 +34,30 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op[1x1x1x5120-dtype=FLOAT32-layout=TILE]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op[1x1x1024-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose0-1x1x1x5120-dtype=FLOAT32-layout=TILE]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose1-1x512x3072-dtype=BFLOAT16-layout=TILE]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -50,6 +74,14 @@
         "status": "passed"
       },
       {
+        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose3-1x1x1024-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
+        },
+        "status": "passed"
+      },
+      {
         "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose4-1x512x3072-dtype=BFLOAT16-layout=TILE]",
         "axes": {
           "dtype": "BFLOAT16",
@@ -62,6 +94,22 @@
         "axes": {
           "dtype": "BFLOAT16",
           "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose6-1x1x1x5120-dtype=FLOAT32-layout=TILE]",
+        "axes": {
+          "dtype": "FLOAT32",
+          "layout": "TILE"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose7-1x1x1024-dtype=UINT32-layout=ROW_MAJOR]",
+        "axes": {
+          "dtype": "UINT32",
+          "layout": "ROW_MAJOR"
         },
         "status": "passed"
       },
@@ -128,56 +176,6 @@
           "layout": "TILE"
         },
         "status": "passed"
-      }
-    ],
-    "xfail_expected": [
-      {
-        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op[1x1x1x5120-dtype=FLOAT32-layout=TILE]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "layout": "TILE"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op[1x1x1024-dtype=UINT32-layout=ROW_MAJOR]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose0-1x1x1x5120-dtype=FLOAT32-layout=TILE]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "layout": "TILE"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose3-1x1x1024-dtype=UINT32-layout=ROW_MAJOR]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose6-1x1x1x5120-dtype=FLOAT32-layout=TILE]",
-        "axes": {
-          "dtype": "FLOAT32",
-          "layout": "TILE"
-        },
-        "status": "xfail"
-      },
-      {
-        "nodeid": "eval/golden_tests/g6_ones/test_golden.py::test_op_loose[loose7-1x1x1024-dtype=UINT32-layout=ROW_MAJOR]",
-        "axes": {
-          "dtype": "UINT32",
-          "layout": "ROW_MAJOR"
-        },
-        "status": "xfail"
       }
     ]
   }
