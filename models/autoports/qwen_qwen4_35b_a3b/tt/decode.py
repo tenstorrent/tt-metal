@@ -74,6 +74,20 @@ def _l1_diag(r, ds):
         sh = mc.shard_spec.shape if mc.shard_spec is not None else None
         print(f"[l1_diag] want {r['addr']:#x} shape {list(r['spec'][0])} shard {list(sh) if sh else None} "
               f"{r['spec'][1]}", flush=True)  # fmt: skip
+        try:
+            print(f"[l1_diag] old allocated {r['old'].is_allocated()}", flush=True)
+        except Exception as ex:  # noqa: BLE001
+            print("[l1_diag] old is_allocated failed:", ex, flush=True)
+        for q in ds._parked or []:
+            if abs(q["addr"] - r["addr"]) < 0x400:
+                try:
+                    alloc = q["old"].is_allocated()
+                except Exception:  # noqa: BLE001
+                    alloc = "?"
+                print(f"[l1_diag]   parked rec {q['addr']:#x} {list(q['spec'][0])} {q['spec'][1]} "
+                      f"shard {list(q['spec'][3].shard_spec.shape) if q['spec'][3].shard_spec else None} "
+                      f"cores {q['spec'][3].shard_spec.grid.num_cores() if q['spec'][3].shard_spec else None} "
+                      f"allocated {alloc} saved {q['host'] is not None}", flush=True)  # fmt: skip
         mine = {id(x) for x in ds.l1_tensors()}
         rows = []
         for o in gc.get_objects():
@@ -433,7 +447,7 @@ class DecodeStack:
                         _ZERO_HOST[zkey] = r["host"]
             t2 = _t.time()
             pt["zeros"] += t2 - t1
-            for _ in range(int(os.environ.get("QWEN4_RESTORE_TRIES", 1024))):  # holes above: one filler each
+            for _ in range(int(os.environ.get("QWEN4_RESTORE_TRIES", 64))):
                 if alloc_only:
                     t = ttnn.allocate_tensor_on_device(r["tspec"], self.mesh)
                 else:
