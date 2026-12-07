@@ -351,7 +351,7 @@ def test_preview_block(mesh_device):
     s1 = tok.call_layer(ref_layers[0], s).bfloat16()
     expected, _ = _run_with_routing(ref_layers[1].mlp.moe_mlp, lambda: tok.call_layer(ref_layers[1], s1),
                                     dev_idx[:, tok.perm])  # fmt: skip
-    # two layers carry two attention floors: PCC 0.99980, RMSE/std 2.1 % (the same as the stage-4 implementation)
+    # two layers carry two attention floors: measured PCC 0.99980, RMSE/std 2.1 %
     assert_quality(expected, out, pcc=0.9997, relative_rmse=0.025)
 
 
