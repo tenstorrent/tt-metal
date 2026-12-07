@@ -70,6 +70,18 @@ def get_dest_reuse_formats(mathop):
     )
 
 
+def get_dest_reuse_dest_acc(mathop):
+    """Add and sub also run with a 32-bit Dest, as production does.
+
+    Elwmul with ``dest_acc=Yes`` fails its golden on Wormhole (Float16_b and Float32, every
+    fidelity), with the two-operand unpack as well, so it stays at ``No`` until that is
+    understood.
+    """
+    if mathop == MathOperation.Elwmul:
+        return [DestAccumulation.No]
+    return [DestAccumulation.No, DestAccumulation.Yes]
+
+
 def _prepare_dest_reuse_inputs(
     formats,
     input_dimensions,
@@ -512,7 +524,7 @@ def _run_eltwise_binary_dest_reuse_test(
     ],
     mathop=DEST_REUSE_MATH_OPS,
     formats=get_dest_reuse_formats,
-    dest_acc=[DestAccumulation.No],
+    dest_acc=get_dest_reuse_dest_acc,
     dest_sync=[DestSync.Half],
     unpack_to_dest=[False],
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
