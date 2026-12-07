@@ -84,3 +84,43 @@ Per-row cost by position (rep 0): 0.29 ms/row at 0-32K, 0.47 at 131K, 0.59 at 16
 - dec_gold (rope table sharing check, test_decode_stack 40 layers + head, golden P200, 4 steps traced): KL per step
   0.033 / 0.0096 / 1e-6 / 0.0022, top-1 = golden, stream pcc 0.96436 (A release 0.96431); verdict FAIL only by the
   default --min-pcc 0.999 that A's runs set lower (same pcc as A).
+
+## Served 262144 (2026-12-07)
+
+- l1m_serve262k (4fd99869e95), 13:36Z: the QSA_PF_LONG mode-0 warm-up assert is gone (05649f597e9). The warm-up then ran
+  out of L1_SMALL in the split selection's `ttnn.all_gather`. Each distinct all-gather shape is a cached program holding 2
+  global semaphores in L1_SMALL (24 KiB per bank). The bit rows had one shape per (chunk rows, context bucket) pair, so
+  262144 exceeded the budget (172032 fitted).
+- Fix: QSA_PF_BITS_PAD pads the bit rows to power-of-two pitch and rows per chip (27739d0585e; default 1 since 2fe4025a267).
+  - 262K rand gate (l1m_serve262k_b), identical to the unpadded run:
+    - plain: pcc 0.999596, selection exact 32/32, == oracle 23, 0 flips;
+    - tie: exact 32/32, rel err 3.49e-2;
+    - same known kc strict defect, 1 value per chip.
+- Served (l1m_serve262k_b, 27739d0585e + QSA_PF_BITS_PAD=1), server log serve_logs/l1m_serve262k_20261207T135236:
+  - flags: max_model_len 262144, max_num_seqs 16, QWEN4_KV_POOL_TOKENS=589824, --max-num-batched-tokens 8192;
+  - healthy in ~5 min;
+  - needle request: 214231 prompt tokens, TTFT 96.3 s, decode 60.6 tok/s, pass phrase found;
+  - DRAM peak 33.494 of 33.910 GB (headroom 0.39 GB) -> tools/dram_measured.json "16@262144".
+- B=4 172032 served (lead's qwen4-ab server) got 59 QSA cores from QMK_QSA_LONG_CORES and hung in decode, cause unknown.
+  The long cores are now B=1 only (4fd99869e95). B 2-7 keep 23 cores and the generator warns, as before.
+
+## 1M prefill bound by stage (l1m_qpftime, 9cbb81c5dac, 2026-12-07 14:13Z)
+
+One QSA layer call at chunk end T and chunk n (ms): total / K/V gather / sdpa / mask from bits / select / scores.
+| T, n | total | gather | sdpa | mask | select | scores |
+|---|---|---|---|---|---|---|
+| 32K, 8192 | 54.3 | 16.1 | 13.3 | 6.8 | 6.3 | 2.8 |
+| 262K, 4096 | 306.8 | 138.9 | 63.0 | 51.8 | 23.4 | 20.0 |
+| 524K, 2048 | 615.7 | 443.9 | 63.6 | 51.4 | 24.4 | 24.2 |
+| 1M, 1024 | 1176.1 | 895.5 | 115.4 | 101.5 | 26.8 | 20.0 |
+| 1M, 2048 | 1327.1 | 1029.1 | 123.3 | 100.5 | 37.9 | 27.5 |
+
+The 1M schedule has 583 calls per layer (1024 x 352, 2048 x 168, 4096 x 42, 8192 x 21), times 10 QSA layers, interpolated:
+- K/V gather: 59 min. The cost is the zeros, the paged copy, the RM tilize and two slices: ~7 GB of ttnn traffic per
+  call at 1M, at ~1.1 GB/s.
+- Everything else in QSA: 20 min.
+- Non-QSA: ~7 min.
+- Total: ~86 min.
+
+A fused gather (paged rows -> tiled K / V in one kernel) bounds the gather at ~2 min, so ~29 min in total. Under that,
+8192 chunks at 1M are needed (the sparse SDPA kernel).

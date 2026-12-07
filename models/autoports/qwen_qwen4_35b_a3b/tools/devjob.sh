@@ -1,6 +1,7 @@
 #!/bin/bash
 # devjob.sh NAME TIMEOUT_S CMD... : run one device job under the board lock.
 #  - flock on /home/ubuntu/bringup/devjob.lock (one device job at a time across all agents)
+#  - a job that stopped a hung device itself (e.g. a server stopped after a stall) prints DEVJOB_UNCLEAN so the boards get reset
 #  - per-job timeout; hang watchdog: no new output in the log for HANG_S (default 600) -> kill
 #  - unclean exit (signal/timeout/TT_THROW/TT_FATAL in log) -> tt-smi -r, wait 60 s
 #  - one line per job in /home/ubuntu/bringup/devjobs.log (name, start, end, rc, commit, log)
@@ -58,6 +59,9 @@ fi
 START=$(date -u +%FT%TZ); COMMIT=$(git -C $REPO rev-parse --short HEAD)
 echo "[devjob] start $NAME $START log=$LOG" >&2
 export TT_METAL_TRACE_ALLOC_TRACKING=${TT_METAL_TRACE_ALLOC_TRACKING:-1}
+# every descendant inherits DEVJOB_TAG, also those that setsid into their own session (vllm serve in serve_run.sh)
+export DEVJOB_TAG=$$-$NAME
+killjob() { for d in /proc/[0-9]*; do grep -qzx "DEVJOB_TAG=$DEVJOB_TAG" $d/environ 2>/dev/null && kill -$1 ${d#/proc/} 2>/dev/null; done; }
 setsid timeout -s INT --kill-after=60 $TO "$@" > >(tee $LOG) 2>&1 &
 PID=$!
 # watchdog
@@ -66,7 +70,7 @@ PID=$!
     sz=$(stat -c %s $LOG 2>/dev/null || echo 0)
     if [ "$sz" != "$prev" ]; then prev=$sz; last=$(date +%s); fi
     if [ $(( $(date +%s) - last )) -gt $HANG_S ]; then echo "[devjob] HANG: no output for ${HANG_S}s, killing" >> $LOG
-      pkill -INT -s $PID 2>/dev/null; sleep 20; pkill -KILL -s $PID 2>/dev/null; break; fi
+      pkill -INT -s $PID 2>/dev/null; killjob INT; sleep 20; pkill -KILL -s $PID 2>/dev/null; killjob KILL; break; fi
   done ) &
 WD=$!
 wait $PID; RC=$?
@@ -74,12 +78,12 @@ kill $WD 2>/dev/null
 END=$(date -u +%FT%TZ)
 UNCLEAN=0
 [ $RC -ge 124 ] && UNCLEAN=1
-grep -q -E "TT_THROW|TT_FATAL|HANG: no output" $LOG && UNCLEAN=1
+grep -q -E "TT_THROW|TT_FATAL|HANG: no output|potential hang detected|DEVJOB_UNCLEAN" $LOG && UNCLEAN=1
 # leftover holders started by this job's session
 sleep 2
 if [ $UNCLEAN = 1 ]; then
   echo "[devjob] unclean exit rc=$RC: resetting boards" >&2
-  pkill -KILL -s $PID 2>/dev/null; sleep 3
+  pkill -KILL -s $PID 2>/dev/null; killjob KILL; sleep 3
   tt-smi -r >> $LOG 2>&1; sleep 60
 fi
 # commits made by other agents while this job ran may have stashed files it read: flag them (rerun if results look odd)

@@ -18,6 +18,9 @@ response, frozen in reference/data/long2_response.json); every response position
   logits at the stored prompt positions in <out>/<case>_prompt_state/; --phase resume: extend those states over the
   response only (no recompute of the prompt) and write <case>.pt as a whole-text run would.
 A TT logits file has the same keys (token_ids, positions, logits; others optional).
+Case `long131` (run_spec accuracy_long): texts.long131_prompt (131200 tokens, huggingface_hub download path + hf_api)
++ the port's greedy response (texts.LONG131_RESPONSE, tools/acc131k.py gen); stored = every response
+position (all >= 131072) + 256 prompt positions evenly spaced over 32768 .. 131198.
 Timings per (layer, chunk) are written to <case>.timing.json for extrapolation to longer contexts.
 """
 
@@ -35,11 +38,15 @@ from .. import texts  # noqa: E402
 from ..weights import Checkpoint  # noqa: E402
 
 LONG_PROMPT, LONG_RESP, LONG_SAMPLES = 32768, 300, 256
-LONG_CASES = ("long", "long2", "long3")
+LONG_CASES = ("long", "long2", "long3", "long131")
+# per long case: (prompt tokens, first sampled prompt position)
+LONG_SPEC = {"long": (LONG_PROMPT, 2048), "long2": (LONG_PROMPT, 2048), "long3": (LONG_PROMPT, 2048),
+             "long131": (texts.LONG131_N, 32768)}  # fmt: skip
 
 
-def long_early():
-    return torch.linspace(2048, LONG_PROMPT - 2, LONG_SAMPLES).long().unique()
+def long_early(name="long"):
+    P, lo = LONG_SPEC[name]
+    return torch.linspace(lo, P - 2, LONG_SAMPLES).long().unique()
 
 
 def case_tokens(name):
@@ -49,14 +56,16 @@ def case_tokens(name):
         ids, cats = texts.long2_chat(LONG_PROMPT)
     elif name == "long3":
         ids, cats = texts.long3_chat(LONG_PROMPT)
+    elif name == "long131":
+        ids, cats = texts.long131_chat()
     else:
         ids, cats = texts.ACCURACY_CASES[name]()
     ids, cats = torch.tensor(ids), torch.tensor(cats, dtype=torch.uint8)
     N = len(ids)
     scored_cat = (cats == 0) | (cats == 1) | (cats == 2)
     if name in LONG_CASES:
-        last = torch.arange(LONG_PROMPT - 1, N - 1)
-        positions = torch.cat([long_early(), last])
+        last = torch.arange(LONG_SPEC[name][0] - 1, N - 1)
+        positions = torch.cat([long_early(name), last])
     else:
         positions = torch.arange(N - 1)
     scored = scored_cat[positions + 1]
@@ -73,9 +82,10 @@ def run(name, chunk, phase="all"):
     if phase == "prompt":
         assert name in LONG_CASES
         ids, _ = (texts.long2_prompt(LONG_PROMPT) if name == "long2" else texts.long3_prompt(LONG_PROMPT)
-                  if name == "long3" else texts.long_chat(LONG_PROMPT, 0))  # fmt: skip
+                  if name == "long3" else texts.long131_prompt() if name == "long131"
+                  else texts.long_chat(LONG_PROMPT, 0))  # fmt: skip
         ids = torch.tensor(ids)
-        positions = torch.cat([long_early(), torch.tensor([LONG_PROMPT - 1])])
+        positions = torch.cat([long_early(name), torch.tensor([len(ids) - 1])])
         os.makedirs(sdir, exist_ok=True)
     else:
         ids, cats, positions, scored = case_tokens(name)
@@ -153,7 +163,19 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("cases", nargs="+")
     ap.add_argument("--chunk", type=int, default=0, help="prefill chunk (0: 8192 for long, whole text otherwise)")
-    ap.add_argument("--phase", default="all", choices=["all", "prompt", "resume"], help="long cases: see above")
+    ap.add_argument(
+        "--phase",
+        default="all",
+        choices=["all", "prompt", "resume", "skeleton"],
+        help="long cases: see above; skeleton: <case>_skel.pt without logits",
+    )
     a = ap.parse_args()
     for c in a.cases:
+        if a.phase == "skeleton":  # positions / categories only (device runs before the logits exist)
+            ids, cats, positions, scored = case_tokens(c)
+            os.makedirs(f"{OUT}/accuracy", exist_ok=True)
+            torch.save(dict(token_ids=ids, categories=cats, positions=positions, target_ids=ids[positions + 1],
+                            scored=scored), f"{OUT}/accuracy/{c}_skel.pt")  # fmt: skip
+            print(f"[{c}] skeleton {OUT}/accuracy/{c}_skel.pt: N={len(ids)} stored={len(positions)}")
+            continue
         run(c, a.chunk or (8192 if c in LONG_CASES else 1 << 20), a.phase)

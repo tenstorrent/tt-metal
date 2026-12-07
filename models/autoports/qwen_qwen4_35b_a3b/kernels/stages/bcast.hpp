@@ -28,7 +28,11 @@ FORCE_INLINE void xfeed() {
                 get_arg_val<uint32_t>(R0 + 5 * r + 2),
                 get_arg_val<uint32_t>(R0 + 5 * r + 3),
                 land + off);
-            noc_async_write_multicast(src, dst, bytes, get_arg_val<uint32_t>(R0 + 5 * r + 4));
+            if constexpr (C::MSAFE) {  // QMK_MCAST_SAFE: qmk::mcast_write_safe (decode-hang fix candidate)
+                qmk::mcast_write_safe(src, dst, bytes, get_arg_val<uint32_t>(R0 + 5 * r + 4));
+            } else {
+                noc_async_write_multicast(src, dst, bytes, get_arg_val<uint32_t>(R0 + 5 * r + 4));
+            }
         }
     };
     if constexpr (C::FROM_DRAM) {
@@ -63,7 +67,11 @@ FORCE_INLINE void xfeed() {
             get_arg_val<uint32_t>(R0 + 5 * r + 2),
             get_arg_val<uint32_t>(R0 + 5 * r + 3),
             get_semaphore(C::X_SEM));
-        noc_semaphore_set_multicast(get_semaphore(C::VAL_SEM), dst, get_arg_val<uint32_t>(R0 + 5 * r + 4));
+        if constexpr (C::MSAFE) {
+            qmk::mcast_sem_set_safe(get_semaphore(C::VAL_SEM), dst, get_arg_val<uint32_t>(R0 + 5 * r + 4));
+        } else {
+            noc_semaphore_set_multicast(get_semaphore(C::VAL_SEM), dst, get_arg_val<uint32_t>(R0 + 5 * r + 4));
+        }
     }
     noc_async_write_barrier();
     qmk::mark(C::MARK);

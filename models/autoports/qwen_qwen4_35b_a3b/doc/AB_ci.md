@@ -57,6 +57,22 @@ Separate runs: workflow=benchmarks / evals (GPQA) / agentic (DeepSWE); release r
 | 6 | https://github.com/tenstorrent/agentic-models/actions/runs/47812048759 | agentic (DeepSWE-4) | same | running | | |
 | 7 | https://github.com/tenstorrent/agentic-models/actions/runs/47812266871 | benchmarks | same image, tti 522eab78 (+ tokenizer_trust_remote_code: vllm bench needs the remote-code tiktoken tokenizer; #4 lacks it) | queued 11:39Z (no free runner: ~5 bh-qb-ge runners busy) | | |
 
+| 4b | https://github.com/tenstorrent/agentic-models/actions/runs/47812039021 | benchmarks | old image | FAIL 12:05Z | | p05t05: 61 GB free (needs 260) |
+| 5b | https://github.com/tenstorrent/agentic-models/actions/runs/47812043920 | evals (GPQA) | old image, tti 35249df4 | SERVED; eval FAIL (job green: EXPERIMENTAL waiver) | 31 min | p04t05, 452 GB free: HF download 15 min (11:39-11:54), cache build + warm-up 14 min, healthy 12:08:31Z (first serve in CI). lm_eval then failed in 8 s: the HF tokenizer is remote code that needs xgrammar. Fixed: tokenizer_backend None (tti 1f6b9914) |
+| 6b | https://github.com/tenstorrent/agentic-models/actions/runs/47812048759 | agentic | old image | FAIL | | p01t03: 217 GB free (needs 260) |
+| 7b | https://github.com/tenstorrent/agentic-models/actions/runs/47812266871 | benchmarks | old image | FAIL | | p02t02: 203 GB free |
+| 8 | https://github.com/tenstorrent/agentic-models/actions/runs/47816730483 | agentic | old image | FAIL | | p05t05 disk |
+| 9 | https://github.com/tenstorrent/agentic-models/actions/runs/47817394932 | evals | old image | FAIL | | p05t05 disk |
+| 10 | https://github.com/tenstorrent/agentic-models/actions/runs/47817400159 | agentic (DeepSWE-4) | old image 5a36e1ea308, tti 1f6b9914 | DeepSWE 3/4 (75%; card 61.8) | 51 min | p04t05, warm start: healthy at 10.5 min (persistent volume). abs-module-cache-flags, httpx-streaming-json-iteration and ts-pattern-match-each solved; wasmi-trap-coredumps f2p 0/22: its prompt reached 172033 tokens > max_model_len 172032, so the agent exited. Mean 603 s per task |
+| 11 | https://github.com/tenstorrent/agentic-models/actions/runs/47818202849 | benchmarks | NEW: tt-metal c433b5e8f3b (qwen4-ab ecc36eca12c + PLE from ckpt + prefill cache w/o experts), am a5d420c7, tti 7774dfaa | running | | |
+| 12 | https://github.com/tenstorrent/agentic-models/actions/runs/47818208647 | evals (GPQA-198, 131072 new tokens) | same | FAIL: device hang after 16 min of GPQA, no score | | p02t02. 13:56:52Z, 16 running, ~760 tok/s, prefill of new prompts mixed in. read_tokens TT_THROW cq_backing.cpp:299 (5 s op watchdog), engine dead. triage: device 2 NOC0 CB active on workers 5-2 (3,0), 15-7 (10,5), 11-10 (6,8), "NoC is likely hung" (5-2 = run A's GR S7 x-feed leader multicast signature; QMK_MCAST_SAFE). Excerpt: logs/ci_47818208647_hang_triage.txt |
+| 13 | https://github.com/tenstorrent/agentic-models/actions/runs/47836965338 | evals (GPQA-198) re-run | same image, tti 5c7658e8 (op watchdog 300 s) | running | | second hang-rate sample |
+
+Draft PR: https://github.com/tenstorrent/agentic-models/pull/393 (12:15Z).
+Runner disks (free on the 3.6 TB root disk, shared with other CI data): p05t05 61 GB, p02t02 204, p03t07 216, p01t03
+217, p04t05 452. With QWEN4_PLE_SOURCE=ckpt (no 39 GB n-gram copy) and the prefill cache without routed experts
+(36 -> ~4 GB), the model needs ~157 GB: checkpoint 114 + decode cache 38 + prefill ~4 + QSA 0.7.
+
 tti 5a3df52b (after #7 was dispatched): setup_host's disk check counts what the model volume already holds toward
 min_disk_gb. Without it, a persistent volume that holds ~230 GB fails the next run on that runner, because the check
 wants 260 GB free on top of it. Runner disks differ: p03t07 had 216 GB free, below the ~230 GB the model needs.

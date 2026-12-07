@@ -315,7 +315,8 @@ class _Glue(Stage):
                       X_LAND=land, X_SEM=b.sem("x_epoch", b.rect_cores), DBG=int(rd.dbg is not None),
                       CB_DBG=cb.get("DBG", 0), CB_G=cb["G"], XL=int(rd.xl), XL_G=rd.dg, XL_NRECT=0, D_G=rd.dg,
                       D_NT=rd.d_nt, NBR=lay.nbr, SH=int(rd.sh), NOFF=int(rd.noff),
-                      ABL=abl_mask("GR"), UNI=int(os.environ.get("QMK_GR_MCAST_UNICAST", "0")))  # fmt: skip
+                      ABL=abl_mask("GR"), UNI=int(os.environ.get("QMK_GR_MCAST_UNICAST", "0")),
+                      MSAFE=int(os.environ.get("QMK_MCAST_SAFE", "1") != "0"))  # fmt: skip
         if rd.sh:  # the all-reduce producers (gr.hpp lane_addr / LanePos)
             (lx0, ly0), (lx1, ly1) = b.noc_xy(rd.ar1.lanes[0]), b.noc_xy(rd.ar1.lanes[-1])
             common.update(LX0=lx0, LY0=ly0, LX1=lx1, LY1=ly1)

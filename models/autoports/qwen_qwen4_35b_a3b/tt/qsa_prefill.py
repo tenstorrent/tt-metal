@@ -61,6 +61,7 @@ QSA_LAYERS = tuple(range(3, 40, 4))
 BLOCK_TOK = 128
 FP32, BF16 = ttnn.float32, ttnn.bfloat16
 COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp)
+KVTILE_SCR = 1024 + 32 * 1024 + 16 * 2048  # per RISC (qsa_pf_kvtile.cpp)
 
 
 CTX_POW2_MAX = 8192  # context buckets: powers of two 128 .. 8192, then multiples of 8192
@@ -140,6 +141,14 @@ class QsaPrefill:
         #   QSA_PF_FASTMASK   (default 1, validated qsa_pf_fm) the split's mask from bits with the bf8 fast paths
         #                     (qsa_pf_selt2.cpp mode 2); 0: selt mode 2
         self.fastmask = os.environ.get("QSA_PF_FASTMASK", "1") == "1"
+        # _bits_shape; default since l1m_serve262k_b (262K rand: selection exact 32/32, pcc 0.999596 = unpadded)
+        self.bits_pad = os.environ.get("QSA_PF_BITS_PAD", "1") == "1"
+        #   QSA_PF_KVTILE     (default 1 since l1m_kvtile: bytes equal to the unfused gather at 32K / 100003 / 262K / 1M
+        #                     with a permuted block table; 262K rand selection unchanged) the dense K / V gather as one kernel (qsa_pf_kvtile.cpp: paged rows ->
+        #                     K, V TILE) instead of zeros + row gather + to_layout + 2 slices (~1 s per call at 1M);
+        #                     QSA_PF_KVTILE_CHECK=1 also runs the unfused path and asserts the same bytes
+        self.kvtile = os.environ.get("QSA_PF_KVTILE", "1") == "1"
+        self.kvtile_check = os.environ.get("QSA_PF_KVTILE_CHECK", "0") == "1"
         #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
         #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
         #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
@@ -346,6 +355,21 @@ class QsaPrefill:
 
         ttnn.generic_op([src, tdev, dst], self._dm_program("qsa_pf_copy.cpp", args, COPY_SCR))
 
+    def _kvtile(self, kv, btt, T, Tp):
+        """qsa_pf_kvtile.cpp: paged kv rows 0 .. T-1 -> K, V [1, 1, Tp, 256] bf16 TILE (rows >= T zero)"""
+        K = ttnn.empty([1, 1, Tp, 256], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        V = ttnn.empty([1, 1, Tp, 256], BF16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        ng, nr = Tp // 32, 2 * len(self.cores)
+        per = (ng + nr - 1) // nr
+
+        def args(i, risc):
+            r = 2 * i + risc
+            return [kv.buffer_address(), btt.buffer_address(), K.buffer_address(), V.buffer_address(), T,
+                    min(ng, r * per), min(ng, (r + 1) * per), risc * KVTILE_SCR]  # fmt: skip
+
+        ttnn.generic_op([kv, btt, K, V], self._dm_program("qsa_pf_kvtile.cpp", args, KVTILE_SCR))
+        return K, V
+
     def _select(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax):
         nr = 2 * len(self.cores)
         assert gmax < 65536
@@ -415,8 +439,8 @@ class QsaPrefill:
         """selection + the additive mask as bf16 / bfp8_b TILES (qsa_pf_selt.cpp). split: each chip selects its
         tile-rows (mode 1) -> bit rows all-gathered -> every chip the whole mask from them (mode 2)"""
         if split:
-            bw = gmax // 32
-            loc = ttnn.empty([1, 1, nrows // self.ndev, bw], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
+            bwp, rpc = self._bits_shape(nrows, gmax)
+            loc = ttnn.empty([1, 1, rpc, bwp], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
                              ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             io = [scores] + ([dbg] if dbg is not None else []) + [loc]
             self._mark(None)  # (timing runs: the split's three steps as their own sections)
@@ -433,6 +457,16 @@ class QsaPrefill:
             return
         io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._selt_prog(scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, 0, None, 0))
+
+    def _bits_shape(self, nrows, gmax):
+        """the split's bit rows per chip: (row pitch in u32 words, rows per chip). Every distinct all-gather shape is a
+        cached program holding 2 global semaphores in L1_SMALL (24 KiB per bank, ~1500 semaphores): one shape per
+        (chunk rows, context bucket) pair exhausted it in a 262144 warm-up (l1m_serve262k: TT_FATAL L1_SMALL out of
+        memory in this all_gather). QSA_PF_BITS_PAD=1 pads both to powers of two (<= 2x the bits, ~14 x ~9 shapes)"""
+        bw, rpc = gmax // 32, nrows // self.ndev
+        if self.bits_pad:
+            bw, rpc = 1 << (bw - 1).bit_length(), 1 << (rpc - 1).bit_length()
+        return bw, rpc
 
     def _selt_prog(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, mode, bits, chip):
         """qsa_pf_selt.cpp program; mode 0 select + mask, 1 select this chip's tile-rows -> bits, 2 mask from bits;
@@ -460,13 +494,14 @@ class QsaPrefill:
             assert gmax < 65536 and gmax % 32 == 0
             scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048 + 2048, 64)
         assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC"
+        bwp, rpc = self._bits_shape(nrows, gmax) if mode in (1, 2) else (gmax // 32, nrows // self.ndev)
         sca = scores.buffer_address() if scores is not None else 0
 
         def args(i, risc):
             return [sca, gmax * 4, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid,
                     nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, int(mask.dtype == ttnn.bfloat8_b),
                     self.bound.get("selt_phase", 0), mode, bits.buffer_address() if bits is not None else 0, chip,
-                    self.ndev]  # fmt: skip
+                    self.ndev, bwp, rpc]  # fmt: skip
 
         return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr,
                                 [("QSA_PF_LONG", "1")] if lng else [])  # fmt: skip
@@ -584,6 +619,11 @@ class QsaPrefill:
         ta = torch.arange(T)
         pa = bt[ta // BLOCK_TOK] * 32 + (ta % BLOCK_TOK) // 4
         P["kv_g"] = self._table(torch.stack([pa, (ta % 4) * 1024, ta, torch.zeros(T, dtype=torch.long)], 1))
+        if self.kvtile:  # block ids of blocks 0 .. ceil(T / 128) - 1, 256 per 1 KiB page (qsa_pf_kvtile.cpp)
+            nb = -(-T // BLOCK_TOK)
+            b = torch.zeros(rup(nb, 256), dtype=torch.int64)
+            b[:nb] = bt[:nb]
+            P["bt_t"] = self._rep(b.reshape(-1, 256).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         # indexer raw rows: r = pos0 % 4 tail rows (from the tail slot), then the chunk's S rows
         r = pos0 % 4
         P["r"] = r
@@ -739,13 +779,26 @@ class QsaPrefill:
             self._copy(kct, st["kc"], P["kc_w"], 2048, 2048, 2048)
         self._mark("cache writes (kv, kc, tail)")
         # ---- gathers for attention: K / V of tokens 0 .. T-1, compressed keys 0 .. G-1
-        kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
-        self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
-        kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
-        ttnn.deallocate(kvr)
-        K = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
-        V = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
-        ttnn.deallocate(kvd)  # (1 GB per chip at a 1M context bucket: freed before the scores / mask / SDPA)
+        if self.kvtile:
+            K, V = self._kvtile(st["kv"], P["bt_t"], P["T"], Tp)
+        if not self.kvtile or self.kvtile_check:
+            kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
+            self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
+            kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
+            ttnn.deallocate(kvr)
+            K0 = ttnn.slice(kvd, (0, 0, 0, 0), (1, 1, Tp, 256))
+            V0 = ttnn.slice(kvd, (0, 0, 0, 256), (1, 1, Tp, 512))
+            ttnn.deallocate(kvd)  # (1 GB per chip at a 1M context bucket: freed before the scores / mask / SDPA)
+            if self.kvtile:
+                for a, b, nm in ((K, K0, "K"), (V, V0, "V")):
+                    ta = ttnn.to_torch(a, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+                    tb = ttnn.to_torch(b, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+                    nd = int((ta != tb).sum())
+                    print(f"QSA_PF_KVTILE_CHECK L{L} T {P['T']} Tp {Tp} {nm}: {nd} differing values")
+                    assert nd == 0, f"QSA_PF_KVTILE: {nm} differs from the unfused gather in {nd} values"
+                    ttnn.deallocate(b)
+            else:
+                K, V = K0, V0
         any_sparse = (Tp // 4) > R.TOPK_G
         if any_sparse and not self.score_kernel:
             kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)

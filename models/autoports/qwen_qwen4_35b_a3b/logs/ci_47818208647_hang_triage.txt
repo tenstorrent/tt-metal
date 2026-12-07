@@ -1,0 +1,421 @@
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.588 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.591 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.594 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.597 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.601 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.604 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.611 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.615 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.618 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.622 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.625 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.628 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.631 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.634 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.642 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] 2026-12-07 13:56:46.646 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:127)
+[tt-inference-server-24f29cee] INFO 12-07 13:56:52 loggers.py:335] Engine 000: Avg prompt throughput: 37.0 tokens/s, Avg generation throughput: 756.7 tokens/s, Running: 16 reqs, Waiting: 0 reqs, TT KV cache usage: 60.4%, Prefix cache hit rate: 0.0%
+[tt-inference-server-24f29cee] 2026-12-07 13:56:58.553 | error    |           Metal | Timeout detected (metal_context.cpp:824)
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_configuration.py:
+[tt-inference-server-24f29cee] ┏━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+[tt-inference-server-24f29cee] ┃ Scope       ┃ Name                                                  ┃ Value                                                                                                                                                                                                                                                                             ┃
+[tt-inference-server-24f29cee] ┡━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+[tt-inference-server-24f29cee] │ environment │ TT_CACHE_PATH                                         │ /home/container_app_user/cache_root/tt_metal_cache/cache_Qwen4-35B-A3B/P300x2
+[tt-inference-server-24f29cee] │ environment │ TT_LLAMA_TEXT_VER                                     │ tt_transformers
+[tt-inference-server-24f29cee] │ environment │ TT_MESH_GRAPH_DESC_PATH                               │ ../../tt-metal/models/autoports/qwen_qwen4_35b_a3b/tools/qb2_1x4_ring_mgd.textproto
+[tt-inference-server-24f29cee] │ environment │ TT_METAL_DEVICE_BUILD                                 │ /home/container_app_user/tt-metal/build
+[tt-inference-server-24f29cee] │ environment │ TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE          │ mkdir -p /home/container_app_user/cache_root/logs && /home/container_app_user/tt-metal/python_env/bin/python /home/container_app_user/tt-metal/tools/triage/triage.py --disable-progress 2>&1 | tee /home/container_app_user/cache_root/logs/tt-triage-$(date +%Y%m%d-%H%M%S).log
+[tt-inference-server-24f29cee] │ environment │ TT_METAL_ENV                                          │ dev
+[tt-inference-server-24f29cee] │ environment │ TT_METAL_HOME                                         │ /home/container_app_user/tt-metal
+[tt-inference-server-24f29cee] │ environment │ TT_METAL_LOGS_PATH                                    │ /home/container_app_user/logs
+[tt-inference-server-24f29cee] │ environment │ TT_METAL_OPERATION_TIMEOUT_SECONDS                    │ 5.0
+[tt-inference-server-24f29cee] │ environment │ TT_METAL_RUNTIME_ROOT                                 │ /home/container_app_user/tt-metal
+[tt-inference-server-24f29cee] │ environment │ TT_METAL_TRACE_ALLOC_TRACKING                         │ 1
+[tt-inference-server-24f29cee] │ environment │ TT_MM_THROTTLE_PERF                                   │ 0
+[tt-inference-server-24f29cee] │ environment │ TT_MODEL_CLASS_OVERRIDES                              │ Qwen4TTForCausalLM=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4TTForCausalLM
+[tt-inference-server-24f29cee] │ environment │ TT_QWEN3_TEXT_VER                                     │ tt_transformers
+[tt-inference-server-24f29cee] │ environment │ TT_TRIAGE_LOGS_PATH                                   │ /home/container_app_user/cache_root/logs
+[tt-inference-server-24f29cee] │ rtOptions   │ arc_debug_buffer_size                                 │ 0
+[tt-inference-server-24f29cee] │ rtOptions   │ arch_name                                             │ blackhole
+[tt-inference-server-24f29cee] │ rtOptions   │ build_map_enabled                                     │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ cache_dir                                             │ (unset)
+[tt-inference-server-24f29cee] │ rtOptions   │ clear_dram                                            │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ clear_l1                                              │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ compile_hash_string                                   │ 0000000000000_0nulloptnulloptnulloptnulloptnulloptnullopt_false_false_true_true_false_true_false_0_false_false_false_0
+[tt-inference-server-24f29cee] │ rtOptions   │ core_grid_override_todeprecate                        │ (unset)
+[tt-inference-server-24f29cee] │ rtOptions   │ custom_fabric_mesh_graph_desc_path                    │ ../../tt-metal/models/autoports/qwen_qwen4_35b_a3b/tools/qb2_1x4_ring_mgd.textproto
+[tt-inference-server-24f29cee] │ rtOptions   │ disable_dma_ops                                       │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ disable_fabric_2_erisc_mode                           │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ disable_precompiled_fw                                │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ disable_sfploadmacro                                  │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ dispatch_core_config_type                             │ WORKER
+[tt-inference-server-24f29cee] │ rtOptions   │ dispatch_data_collection_enabled                      │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ dispatch_progress_update_ms                           │ 100
+[tt-inference-server-24f29cee] │ rtOptions   │ dispatch_timeout_command_to_execute                   │ mkdir -p /home/container_app_user/cache_root/logs && /home/container_app_user/tt-metal/python_env/bin/python /home/container_app_user/tt-metal/tools/triage/triage.py --disable-progress 2>&1 | tee /home/container_app_user/cache_root/logs/tt-triage-$(date +%Y%m%d-%H%M%S).log
+[tt-inference-server-24f29cee] │ rtOptions   │ dram_backed_cq                                        │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ dump_build_commands                                   │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ enable_2_erisc_mode                                   │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ enable_channel_trimming_capture                       │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ enable_fabric_bw_telemetry                            │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ enable_fabric_code_profiling_rx_ch_fwd                │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ enable_fabric_mesh_pass_through                       │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ enable_fabric_telemetry                               │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ enable_fabric_vc2                                     │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ erisc_iram_enabled                                    │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ experimental_noc_debug_dump_enabled                   │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_kernel_opt_level                               │ (unset)
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_router_sync_timeout_ms                         │ (unset)
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_telemetry_channels_monitor_all                 │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_telemetry_chips_monitor_all                    │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_telemetry_enabled                              │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_telemetry_eriscs_monitor_all                   │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_telemetry_stats_mask                           │ 15
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_trimming_override_path
+[tt-inference-server-24f29cee] │ rtOptions   │ fabric_trimming_profile_path
+[tt-inference-server-24f29cee] │ rtOptions   │ fast_dispatch                                         │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ATOMIC_DEBUG_DELAY_all_chips                  │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ATOMIC_DEBUG_DELAY_enabled                    │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ATOMIC_DEBUG_DELAY_file_name
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ATOMIC_DEBUG_DELAY_one_file_per_risc          │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ATOMIC_DEBUG_DELAY_prepend_device_core_risc   │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_DPRINT_all_chips                              │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_DPRINT_enabled                                │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_DPRINT_file_name
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_DPRINT_one_file_per_risc                      │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_DPRINT_prepend_device_core_risc               │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ENABLE_L1_DATA_CACHE_all_chips                │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ENABLE_L1_DATA_CACHE_enabled                  │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ENABLE_L1_DATA_CACHE_file_name
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ENABLE_L1_DATA_CACHE_one_file_per_risc        │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_ENABLE_L1_DATA_CACHE_prepend_device_core_risc │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_READ_DEBUG_DELAY_all_chips                    │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_READ_DEBUG_DELAY_enabled                      │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_READ_DEBUG_DELAY_file_name
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_READ_DEBUG_DELAY_one_file_per_risc            │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_READ_DEBUG_DELAY_prepend_device_core_risc     │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_WRITE_DEBUG_DELAY_all_chips                   │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_WRITE_DEBUG_DELAY_enabled                     │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_WRITE_DEBUG_DELAY_file_name
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_WRITE_DEBUG_DELAY_one_file_per_risc           │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ feature_WRITE_DEBUG_DELAY_prepend_device_core_risc    │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ force_context_reinit                                  │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ force_jit_compile                                     │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ gathering_enabled                                     │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ host_transfer_stats_enabled                           │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ hw_cache_invalidation_enabled                         │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_capture_tensor_specs                        │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_enabled                                     │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_initialization_is_important                 │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_log_mesh_buffers                            │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_log_mesh_sockets                            │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_log_path                                    │ /home/container_app_user/logs/generated/inspector
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_log_runtime_entries                         │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_rpc_server_enabled                          │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_rpc_server_host                             │ localhost
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_rpc_server_port                             │ 50051
+[tt-inference-server-24f29cee] │ rtOptions   │ inspector_warn_on_write_exceptions                    │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ jit_analytics_enabled                                 │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ kernel_dir                                            │ (unset)
+[tt-inference-server-24f29cee] │ rtOptions   │ kernels_early_return                                  │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ kernels_nullified                                     │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ lightweight_kernel_asserts                            │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ llk_asserts                                           │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ log_kernels_compilation_commands                      │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ logs_dir                                              │ /home/container_app_user/logs/
+[tt-inference-server-24f29cee] │ rtOptions   │ mock_cluster_desc_path
+[tt-inference-server-24f29cee] │ rtOptions   │ mock_enabled                                          │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ num_hw_cqs                                            │ 1
+[tt-inference-server-24f29cee] │ rtOptions   │ numa_based_affinity                                   │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_buffer_usage_enabled                         │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_cpp_post_process                             │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_disable_dump_to_files                        │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_disable_push_to_tracy                        │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_do_dispatch_cores                            │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_enabled                                      │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_mid_run_dump                                 │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_noc_events_enabled                           │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_noc_events_report_path
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_perf_counter_mode                            │ 0
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_program_support_count                        │ 1000
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_sum                                          │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_sync_enabled                                 │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_trace_only                                   │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ profiler_trace_tracking                               │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ record_noc_transfers                                  │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ relaxed_memory_ordering_disabled                      │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ reliability_mode                                      │ (unset)
+[tt-inference-server-24f29cee] │ rtOptions   │ riscv_debug_info_enabled                              │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ root_dir                                              │ /home/container_app_user/tt-metal/
+[tt-inference-server-24f29cee] │ rtOptions   │ serialize_inspector_on_dispatch_timeout               │ true
+[tt-inference-server-24f29cee] │ rtOptions   │ simulator_enabled                                     │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ simulator_path
+[tt-inference-server-24f29cee] │ rtOptions   │ simulator_serve_over_sockets                          │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ skip_eth_cores_with_retrain                           │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ skip_loading_fw                                       │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ system_kernel_dir                                     │ /usr/share/tenstorrent/kernels/
+[tt-inference-server-24f29cee] │ rtOptions   │ target_device                                         │ 0
+[tt-inference-server-24f29cee] │ rtOptions   │ test_mode_enabled                                     │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ timeout_duration_for_operations                       │ 5s
+[tt-inference-server-24f29cee] │ rtOptions   │ tracy_mid_run_push                                    │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ use_mesh_graph_descriptor_2_0                         │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ validate_kernel_binaries                              │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ visible_devices
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_append                                        │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_auto_unpause                                  │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_debug_delay                                   │ 0
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_disabled_features                             │ (empty)
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_dump_all                                      │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_enabled                                       │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_hash                                          │ 0000000000000
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_interval                                      │ 0
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_noc_sanitize_linked_transaction               │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_noinline                                      │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_phys_coords                                   │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_skip_logging                                  │ false
+[tt-inference-server-24f29cee] │ rtOptions   │ watcher_text_start                                    │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ cache_path                                            │ /home/container_app_user/.cache/ttnn
+[tt-inference-server-24f29cee] │ ttnnConfig  │ comparison_mode_pcc                                   │ 0.9999
+[tt-inference-server-24f29cee] │ ttnnConfig  │ comparison_mode_should_raise_exception                │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ enable_comparison_mode                                │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ enable_detailed_buffer_report                         │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ enable_detailed_tensor_report                         │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ enable_fast_runtime_mode                              │ true
+[tt-inference-server-24f29cee] │ ttnnConfig  │ enable_graph_python_stack_traces                      │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ enable_graph_report                                   │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ enable_logging                                        │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ enable_model_cache                                    │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ matmul_model_config                                   │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ matmul_model_path                                     │ /home/container_app_user/tt-metal/runtime/matmul_model/matmul_model.blob
+[tt-inference-server-24f29cee] │ ttnnConfig  │ model_cache_path                                      │ /home/container_app_user/.cache/ttnn/models
+[tt-inference-server-24f29cee] │ ttnnConfig  │ report_name                                           │ std::nullopt
+[tt-inference-server-24f29cee] │ ttnnConfig  │ root_report_path                                      │ generated/ttnn/reports
+[tt-inference-server-24f29cee] │ ttnnConfig  │ strict_ccl_topology                                   │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ throw_exception_on_fallback                           │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ tmp_dir                                               │ /tmp/ttnn
+[tt-inference-server-24f29cee] │ ttnnConfig  │ validate_program_args                                 │ false
+[tt-inference-server-24f29cee] │ ttnnConfig  │ verify_replicated_shards_on_dump                      │ true
+[tt-inference-server-24f29cee] └─────────────┴───────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_cb_inactive.py:
+[tt-inference-server-24f29cee]   fail
+[tt-inference-server-24f29cee]     Device 2: functional_workers [5-2 (3,0)]: NOC0 CB0 active (0x00000001). NoC is likely hung.
+[tt-inference-server-24f29cee]     Device 2: functional_workers [15-7 (10,5)]: NOC0 CB1 active (0x00000001). NoC is likely hung.
+[tt-inference-server-24f29cee]     Device 2: functional_workers [11-10 (6,8)]: NOC0 CB1 active (0x00000001). NoC is likely hung.
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_dram_health.py:
+[tt-inference-server-24f29cee] ┏━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━┓
+[tt-inference-server-24f29cee] ┃ Dev ┃ GDDR Inst ┃ DDR Bank ┃ Corrected Reads ┃ Corrected Writes ┃ Uncorrected Reads ┃ Uncorrected Writes ┃ Train   ┃ BIST    ┃ Endpoints                           ┃ Temp Top ┃ Temp Bot ┃ Speed MT/s ┃
+[tt-inference-server-24f29cee] ┡━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━┩
+[tt-inference-server-24f29cee] │ 0   │ 0         │ 0        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-0 (d0,0), 0-1 (d0,1), 0-11 (d0,2) │ 54       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 0   │ 1         │ 1        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-2 (d1,0), 0-10 (d1,1), 0-3 (d1,2) │ 52       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 0   │ 2         │ 2        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-9 (d2,0), 0-4 (d2,1), 0-8 (d2,2)  │ 52       │ 56       │ 16000
+[tt-inference-server-24f29cee] │ 0   │ 3         │ 3        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-5 (d3,0), 0-7 (d3,1), 0-6 (d3,2)  │ 54       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 0   │ 4         │ 4        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-0 (d4,0), 9-1 (d4,1), 9-11 (d4,2) │ 52       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 0   │ 5         │ 5        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-2 (d5,0), 9-10 (d5,1), 9-3 (d5,2) │ 56       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 0   │ 6         │ 6        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-9 (d6,0), 9-4 (d6,1), 9-8 (d6,2)  │ 56       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 0   │ 7         │ 7        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-5 (d7,0), 9-7 (d7,1), 9-6 (d7,2)  │ 54       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 1   │ 0         │ 0        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-0 (d0,0), 0-1 (d0,1), 0-11 (d0,2) │ 58       │ 60       │ 16000
+[tt-inference-server-24f29cee] │ 1   │ 1         │ 1        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-2 (d1,0), 0-10 (d1,1), 0-3 (d1,2) │ 56       │ 62       │ 16000
+[tt-inference-server-24f29cee] │ 1   │ 2         │ 2        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-9 (d2,0), 0-4 (d2,1), 0-8 (d2,2)  │ 56       │ 62       │ 16000
+[tt-inference-server-24f29cee] │ 1   │ 3         │ 3        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-5 (d3,0), 0-7 (d3,1), 0-6 (d3,2)  │ 58       │ 60       │ 16000
+[tt-inference-server-24f29cee] │ 1   │ 4         │ 4        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-0 (d4,0), 9-1 (d4,1), 9-11 (d4,2) │ 60       │ 62       │ 16000
+[tt-inference-server-24f29cee] │ 1   │ 5         │ 5        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-2 (d5,0), 9-10 (d5,1), 9-3 (d5,2) │ 58       │ 64       │ 16000
+[tt-inference-server-24f29cee] │ 1   │ 6         │ 6        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-9 (d6,0), 9-4 (d6,1), 9-8 (d6,2)  │ 62       │ 62       │ 16000
+[tt-inference-server-24f29cee] │ 1   │ 7         │ 7        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-5 (d7,0), 9-7 (d7,1), 9-6 (d7,2)  │ 62       │ 64       │ 16000
+[tt-inference-server-24f29cee] │ 2   │ 0         │ 0        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-0 (d0,0), 0-1 (d0,1), 0-11 (d0,2) │ 54       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 2   │ 1         │ 1        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-2 (d1,0), 0-10 (d1,1), 0-3 (d1,2) │ 54       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 2   │ 2         │ 2        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-9 (d2,0), 0-4 (d2,1), 0-8 (d2,2)  │ 52       │ 60       │ 16000
+[tt-inference-server-24f29cee] │ 2   │ 3         │ 3        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-5 (d3,0), 0-7 (d3,1), 0-6 (d3,2)  │ 54       │ 58       │ 16000
+[tt-inference-server-24f29cee] │ 2   │ 4         │ 4        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-0 (d4,0), 9-1 (d4,1), 9-11 (d4,2) │ 54       │ 60       │ 16000
+[tt-inference-server-24f29cee] │ 2   │ 5         │ 5        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-2 (d5,0), 9-10 (d5,1), 9-3 (d5,2) │ 54       │ 60       │ 16000
+[tt-inference-server-24f29cee] │ 2   │ 6         │ 6        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-9 (d6,0), 9-4 (d6,1), 9-8 (d6,2)  │ 56       │ 56       │ 16000
+[tt-inference-server-24f29cee] │ 2   │ 7         │ 7        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-5 (d7,0), 9-7 (d7,1), 9-6 (d7,2)  │ 54       │ 60       │ 16000
+[tt-inference-server-24f29cee] │ 3   │ 0         │ 0        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-0 (d0,0), 0-1 (d0,1), 0-11 (d0,2) │ 58       │ 64       │ 16000
+[tt-inference-server-24f29cee] │ 3   │ 1         │ 1        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-2 (d1,0), 0-10 (d1,1), 0-3 (d1,2) │ 56       │ 64       │ 16000
+[tt-inference-server-24f29cee] │ 3   │ 2         │ 2        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-9 (d2,0), 0-4 (d2,1), 0-8 (d2,2)  │ 58       │ 64       │ 16000
+[tt-inference-server-24f29cee] │ 3   │ 3         │ 3        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 0-5 (d3,0), 0-7 (d3,1), 0-6 (d3,2)  │ 56       │ 64       │ 16000
+[tt-inference-server-24f29cee] │ 3   │ 4         │ 4        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-0 (d4,0), 9-1 (d4,1), 9-11 (d4,2) │ 60       │ 64       │ 16000
+[tt-inference-server-24f29cee] │ 3   │ 5         │ 5        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-2 (d5,0), 9-10 (d5,1), 9-3 (d5,2) │ 60       │ 64       │ 16000
+[tt-inference-server-24f29cee] │ 3   │ 6         │ 6        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-9 (d6,0), 9-4 (d6,1), 9-8 (d6,2)  │ 62       │ 66       │ 16000
+[tt-inference-server-24f29cee] │ 3   │ 7         │ 7        │ 0               │ 0                │ 0                 │ 0                  │ SUCCESS │ SUCCESS │ 9-5 (d7,0), 9-7 (d7,1), 9-6 (d7,2)  │ 62       │ 66       │ 16000
+[tt-inference-server-24f29cee] └─────┴───────────┴──────────┴─────────────────┴──────────────────┴───────────────────┴────────────────────┴─────────┴─────────┴─────────────────────────────────────┴──────────┴──────────┴────────────┘
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_eth_status.py:
+[tt-inference-server-24f29cee] ┏━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━━━━┓
+[tt-inference-server-24f29cee] ┃ Dev ┃ Loc         ┃ Port Status ┃ Link ┃ Heartbeat ┃ Retrain Count ┃ CRC Errors ┃ Corr CW     ┃ Uncorr CW ┃ RX Link Up ┃ ERR_STAT ┃ TXQ Resends ┃ RXQ Drops ┃ ETH FW ┃ FW Stage        ┃
+[tt-inference-server-24f29cee] ┡━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━━━━━━┩
+[tt-inference-server-24f29cee] │ 0   │ 11-1 (e0,9) │ Up          │ Up   │ Up        │ 0             │ 0          │ 5307084     │ 0         │ Up         │ 0x0      │ 107372      │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 0   │ 6-1 (e0,8)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 6275210     │ 0         │ Up         │ 0x0      │ 107372      │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 0   │ 3-1 (e0,4)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 14547708267 │ 2         │ Up         │ 0x0      │ 0           │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 0   │ 2-1 (e0,2)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 2625054214  │ 0         │ Up         │ 0x0      │ 0           │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 1   │ 4-1 (e0,5)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 5436618645  │ 0         │ Up         │ 0x0      │ 107372      │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 1   │ 3-1 (e0,4)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 10652804340 │ 0         │ Up         │ 0x0      │ 107372      │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 1   │ 15-1 (e0,3) │ Up          │ Up   │ Up        │ 0             │ 0          │ 16441834    │ 0         │ Up         │ 0x0      │ 0           │ 13743488  │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 1   │ 2-1 (e0,2)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 7727804     │ 0         │ Up         │ 0x0      │ 0           │ 13743488  │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 2   │ 11-1 (e0,9) │ Up          │ Up   │ Up        │ 0             │ 0          │ 8296505     │ 0         │ Up         │ 0x0      │ 0           │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 2   │ 6-1 (e0,8)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 8804110     │ 0         │ Up         │ 0x0      │ 107372      │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 2   │ 3-1 (e0,4)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 15445902588 │ 0         │ Up         │ 0x0      │ 0           │ 13743488  │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 2   │ 2-1 (e0,2)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 1819442724  │ 0         │ Up         │ 0x0      │ 0           │ 13743488  │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 3   │ 4-1 (e0,5)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 7527206604  │ 2         │ Up         │ 0x0      │ 0           │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 3   │ 3-1 (e0,4)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 12725408290 │ 0         │ Up         │ 0x0      │ 0           │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 3   │ 15-1 (e0,3) │ Up          │ Up   │ Up        │ 0             │ 0          │ 471145331   │ 0         │ Up         │ 0x0      │ 0           │ 13743488  │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] │ 3   │ 2-1 (e0,2)  │ Up          │ Up   │ Up        │ 0             │ 0          │ 80098498    │ 0         │ Up         │ 0x0      │ 0           │ 0         │ 1.11.0 │ Kernel / Kernel
+[tt-inference-server-24f29cee] └─────┴─────────────┴─────────────┴──────┴───────────┴───────────────┴────────────┴─────────────┴───────────┴────────────┴──────────┴─────────────┴───────────┴────────┴─────────────────┘
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_l1_status.py:
+[tt-inference-server-24f29cee]   pass
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_noc_locations.py:
+[tt-inference-server-24f29cee]   pass
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] device_info.py:
+[tt-inference-server-24f29cee] ┏━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━┓
+[tt-inference-server-24f29cee] ┃ Dev ┃ Tray/Board          ┃ Chip ┃ ASIC ┃ Arch      ┃ Board ┃ Bus ID ┃ PCI BDF      ┃ Unique ID      ┃ ARC FW  ┃ Postcode ┃
+[tt-inference-server-24f29cee] ┡━━━━━╇━━━━━━━━━━━━━━━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━┩
+[tt-inference-server-24f29cee] │ 0   │ Board 0x46131931068 │ 0    │ 1    │ blackhole │ p300  │ 0x01   │ 0000:01:00.0 │ 0x8c2632620d01 │ 19.11.0 │ N/A
+[tt-inference-server-24f29cee] │ 1   │ Board 0x46131931068 │ 1    │ 0    │ blackhole │ p300  │ 0x02   │ 0000:02:00.0 │ 0x8c2632620d00 │ 19.11.0 │ N/A
+[tt-inference-server-24f29cee] │ 2   │ Board 0x4613193106a │ 2    │ 1    │ blackhole │ p300  │ 0x03   │ 0000:03:00.0 │ 0x8c2632620d41 │ 19.11.0 │ N/A
+[tt-inference-server-24f29cee] │ 3   │ Board 0x4613193106a │ 3    │ 0    │ blackhole │ p300  │ 0x04   │ 0000:04:00.0 │ 0x8c2632620d40 │ 19.11.0 │ N/A
+[tt-inference-server-24f29cee] └─────┴─────────────────────┴──────┴──────┴───────────┴───────┴────────┴──────────────┴────────────────┴─────────┴──────────┘
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] device_telemetry.py:
+[tt-inference-server-24f29cee] ┏━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━┓
+[tt-inference-server-24f29cee] ┃ Dev ┃ AI Clk   ┃ ARC Clk ┃ ASIC Temp ┃ Board Temp ┃ ETH Live           ┃ DDR Status ┃ DDR Speed  ┃ ARC Uptime ┃
+[tt-inference-server-24f29cee] ┡━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━┩
+[tt-inference-server-24f29cee] │ 0   │ 1350 MHz │ 800 MHz │ 54.8 C    │ 0.0 C      │ 0xC140C14 (8 live) │ 0x55555555 │ 16000 MT/s │ 1:17:26
+[tt-inference-server-24f29cee] │ 1   │ 1350 MHz │ 800 MHz │ 59.1 C    │ 0.0 C      │ 0x5C005C (8 live)  │ 0x55555555 │ 16000 MT/s │ 1:17:26
+[tt-inference-server-24f29cee] │ 2   │ 1350 MHz │ 800 MHz │ 55.2 C    │ 0.0 C      │ 0xC140C14 (8 live) │ 0x55555555 │ 16000 MT/s │ 1:17:26
+[tt-inference-server-24f29cee] │ 3   │ 1350 MHz │ 800 MHz │ 58.9 C    │ 0.0 C      │ 0x5C005C (8 live)  │ 0x55555555 │ 16000 MT/s │ 1:17:26
+[tt-inference-server-24f29cee] └─────┴──────────┴─────────┴───────────┴────────────┴────────────────────┴────────────┴────────────┴────────────┘
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dispatcher_data.py:
+[tt-inference-server-24f29cee]   Data provider script failed: Traceback (most recent call last):
+[tt-inference-server-24f29cee]   File "/home/container_app_user/tt-metal/tools/triage/triage.py", line 258, in run
+[tt-inference-server-24f29cee]     result = self.run_method(args=args, context=context)
+[tt-inference-server-24f29cee]              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[tt-inference-server-24f29cee]   File "/home/container_app_user/tt-metal/tools/triage/triage.py", line 169, in cache_wrapper
+[tt-inference-server-24f29cee]     raise payload
+[tt-inference-server-24f29cee]   File "/home/container_app_user/tt-metal/tools/triage/triage.py", line 164, in cache_wrapper
+[tt-inference-server-24f29cee]     cache = (True, run_method(args, context))
+[tt-inference-server-24f29cee]                               ^^^^^^^^^^^^^^^^^^^^^^^^^
+[tt-inference-server-24f29cee]   File "/home/container_app_user/tt-metal/tools/triage/dispatcher_data.py", line 953, in run
+[tt-inference-server-24f29cee]     return DispatcherDataBlackhole(inspector_data, elfs_cache, run_checks, metal_device_id_mapping)
+[tt-inference-server-24f29cee]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[tt-inference-server-24f29cee]   File "/home/container_app_user/tt-metal/tools/triage/dispatcher_data.py", line 121, in __init__
+[tt-inference-server-24f29cee]     self.programs = inspector_data.getPrograms().programs
+[tt-inference-server-24f29cee]                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+[tt-inference-server-24f29cee] AttributeError: 'NoneType' object has no attribute 'programs'
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] operation_provider.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_op_mesh.py:
+[tt-inference-server-24f29cee]   Skipping: dependency operation_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_op_window.py:
+[tt-inference-server-24f29cee]   Skipping: dependency operation_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] callstack_provider.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_binary_integrity.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_core_magic.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_noc_status.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] circular_buffer_provider.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_circular_buffers.py:
+[tt-inference-server-24f29cee]   Skipping: dependency circular_buffer_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_fabric_stream_regs.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_fast_dispatch.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_lightweight_asserts.py:
+[tt-inference-server-24f29cee]   Skipping: dependency callstack_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_watcher_ringbuffer.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] firmware_versions.py:
+[tt-inference-server-24f29cee] ┏━━━━━┳━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━┓
+[tt-inference-server-24f29cee] ┃ Dev ┃ ETH FW ┃ DM App FW ┃ DM BL FW ┃ Flash Bundle ┃ CM FW    ┃
+[tt-inference-server-24f29cee] ┡━━━━━╇━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━┩
+[tt-inference-server-24f29cee] │ 0   │ 1.11.0 │ 0.27.0.0  │ 0.0.0.0  │ 19.11.0.0    │ 0.33.0.0
+[tt-inference-server-24f29cee] │ 1   │ 1.11.0 │ 0.27.0.0  │ 0.0.0.0  │ 19.11.0.0    │ 0.33.0.0
+[tt-inference-server-24f29cee] │ 2   │ 1.11.0 │ 0.27.0.0  │ 0.0.0.0  │ 19.11.0.0    │ 0.33.0.0
+[tt-inference-server-24f29cee] │ 3   │ 1.11.0 │ 0.27.0.0  │ 0.0.0.0  │ 19.11.0.0    │ 0.33.0.0
+[tt-inference-server-24f29cee] └─────┴────────┴───────────┴──────────┴──────────────┴──────────┘
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] kernel_args_provider.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_running_operations.py:
+[tt-inference-server-24f29cee]   Skipping: dependency operation_provider.py, kernel_args_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_callstacks.py:
+[tt-inference-server-24f29cee]   Skipping: dependency callstack_provider.py, kernel_args_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] semaphore_provider.py:
+[tt-inference-server-24f29cee]   Skipping: dependency dispatcher_data.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_semaphores.py:
+[tt-inference-server-24f29cee]   Skipping: dependency semaphore_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] socket_provider.py:
+[tt-inference-server-24f29cee]   Skipping: dependency callstack_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_receiver_sockets.py:
+[tt-inference-server-24f29cee]   Skipping: dependency socket_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] dump_sender_sockets.py:
+[tt-inference-server-24f29cee]   Skipping: dependency socket_provider.py failed
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] system_info.py:
+[tt-inference-server-24f29cee] ┏━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━┓
+[tt-inference-server-24f29cee] ┃ OS    ┃ Version ┃ Kernel           ┃ Machine ┃ KMD    ┃ UMD    ┃ tt-exalens ┃
+[tt-inference-server-24f29cee] ┡━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━┩
+[tt-inference-server-24f29cee] │ Linux │ 22.04   │ 7.0.0-43-generic │ x86_64  │ 2.11.0 │ 0.9.12 │ 0.4.1
+[tt-inference-server-24f29cee] └───────┴─────────┴──────────────────┴─────────┴────────┴────────┴────────────┘
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_arc.py:
+[tt-inference-server-24f29cee] ┏━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━┓
+[tt-inference-server-24f29cee] ┃ Dev ┃ Loc        ┃ Postcode ┃ Up time        ┃ Clock MHz ┃ Heartbeats/s      ┃
+[tt-inference-server-24f29cee] ┡━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━┩
+[tt-inference-server-24f29cee] │ 0   │ 8-0 (a0,0) │ N/A      │ 1:17:28.200000 │ 800       │ 9.998568239521182
+[tt-inference-server-24f29cee] │ 1   │ 8-0 (a0,0) │ N/A      │ 1:17:28.100000 │ 800       │ 9.998450144620907
+[tt-inference-server-24f29cee] │ 2   │ 8-0 (a0,0) │ N/A      │ 1:17:28.200000 │ 800       │ 9.998438979209164
+[tt-inference-server-24f29cee] │ 3   │ 8-0 (a0,0) │ N/A      │ 1:17:28.100000 │ 800       │ 9.998427462358636
+[tt-inference-server-24f29cee] └─────┴────────────┴──────────┴────────────────┴───────────┴───────────────────┘
+[tt-inference-server-24f29cee]
+[tt-inference-server-24f29cee] check_broken_components.py:
+[tt-inference-server-24f29cee]   pass
+[tt-inference-server-24f29cee] 2026-12-07 13:57:01.490 | critical |          Always | TT_THROW: TIMEOUT: device timeout, potential hang detected, the device is unrecoverable (assert.hpp:104)
+[tt-inference-server-24f29cee] ERROR 12-07 13:57:01 dump_input.py:72] Dumping input data for V1 LLM engine (v0.33.0) with config: model='Qwen/Qwen4-35B-A3B', speculative_config=None, tokenizer='Qwen/Qwen4-35B-A3B', skip_tokenizer_init=False, tokenizer_mode=auto, revision=849378c8db0d4537b7c6731738147378729d8920, tokenizer_revision=849378c8db0d4537b7c6731738147378729d8920, trust_remote_code=True, dtype=torch.bfloat16, max_seq_len=172032, download_dir=None, load_format=auto, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=True, quantization=None, quantization_config=None, enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None), kv_cache_dtype=auto, device_config=MeshDevice(1x4 grid, 4 devices), structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=True, disable_additional_properties=False, reasoning_parser='qwen3', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=9472, served_model_name=Qwen/Qwen4-35B-A3B, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'eager', 'custom_ops': ['all'], 'ir_enable_torch_wrap': False, 'splitting_ops': ['vllm::unified_attention_with_output', 'vllm::unified_mla_attention_with_output', 'vllm::mamba_mixer2', 'vllm::mamba_mixer', 'vllm::short_conv', 'vllm::qwen4_exp_ple_short_conv', 'vllm::qwen4_exp_qsa_with_output', 'vllm::qwen4_exp_qsa_prepare_with_output', 'vllm::linear_attention', 'vllm::qwen_gdn_attention_core', 'vllm::qwen_gdn_attention_core_fused_norm_packed', 'vllm::gdn_attention_core_xpu', 'vllm::olmo_hybrid_gdn_full_forward', 'vllm::sparse_attn2026-12-07 13:57:01,498 [INFO] test_module.llm_tests.llm_eval_tests: Requesting API:  58%|█████▊    | 115/198 [15:29<32:47, 23.71s/it]2026-12-07:13:57:01 WARNING  [models.api_models:691] API request failed! Status code: 500, Response text: {"error":{"message":"The server had an error while processing your request.","type":"InternalServerError","param":null,"code":500}}. Retrying...
+2026-12-07 13:57:01,498 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 ERROR    [models.api_models:721] Exception:ClientResponseError(status=500, message='Internal Server Error', url='http://127.0.0.1:8000/v1/chat/completions'), undefined, retrying.
+2026-12-07 13:57:01,498 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 INFO     [models.api_models:839] Retry attempt 1
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 WARNING  [models.api_models:691] API request failed! Status code: 500, Response text: {"error":{"message":"The server had an error while processing your request.","type":"InternalServerError","param":null,"code":500}}. Retrying...
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 ERROR    [models.api_models:721] Exception:ClientResponseError(status=500, message='Internal Server Error', url='http://127.0.0.1:8000/v1/chat/completions'), undefined, retrying.
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 INFO     [models.api_models:839] Retry attempt 1
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 WARNING  [models.api_models:691] API request failed! Status code: 500, Response text: {"error":{"message":"The server had an error while processing your request.","type":"InternalServerError","param":null,"code":500}}. Retrying...
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 ERROR    [models.api_models:721] Exception:ClientResponseError(status=500, message='Internal Server Error', url='http://127.0.0.1:8000/v1/chat/completions'), undefined, retrying.
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 INFO     [models.api_models:839] Retry attempt 1
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 WARNING  [models.api_models:691] API request failed! Status code: 500, Response text: {"error":{"message":"The server had an error while processing your request.","type":"InternalServerError","param":null,"code":500}}. Retrying...
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 ERROR    [models.api_models:721] Exception:ClientResponseError(status=500, message='Internal Server Error', url='http://127.0.0.1:8000/v1/chat/completions'), undefined, retrying.
+2026-12-07 13:57:01,499 [INFO] test_module.llm_tests.llm_eval_tests: 2026-12-07:13:57:01 INFO     [models.api_models:839] Retry attempt 1
+_indexer', 'vllm::rocm_aiter_sparse_attn_indexer', 'vllm::deepseek_v4_attention', 'vllm::hpc_rope_norm_forward', 'vllm::unified_kv_cache_update', 'vllm::unified_mla_kv_cache_update'], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': None, 'compile_ranges_endpoints': [2048], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'size_asserts': False, 'alignment_asserts': False, 'scalar_asserts': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.NONE: 0>, 'cudagraph_num_of_warmups': 0, 'cudagraph_capture_sizes': None, 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': True, 'fuse_act_quant': True, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': None, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['native']), enable_flashinfer_autotune=True, enable_rocm_segmented_attn_autotune=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, monokernel=False, moe_backend='auto', sparse_indexer_topk_backend='auto', linear_backend='auto', linear_backend_per_quant=None),
+[tt-inference-server-24f29cee] ERROR 12-07 13:57:01 dump_input.py:79] Dumping scheduler output for model execution: SchedulerOutput(scheduled_new_reqs=[], scheduled_cached_reqs=CachedRequestData(req_ids=['chatcmpl-8bf5e91284db9331-9fe1cef6', 'chatcmpl-bba43b52fdcb87b0-a2547d15', 'chatcmpl-a65f47e7b5f6b30f-82088bde', 'chatcmpl-8ac611510f2b6ba7-9afd1e79', 'chatcmpl-9e9ff9363d7b95f2-a16061bf', 'chatcmpl-9593aa34d46bb66f-a499ade4', 'chatcmpl-aa8b64c7742b2c88-b2e5d3ed', 'chatcmpl-891980a4bbc1dd5b-922741e0', 'chatcmpl-b50f47be20b04742-8d4e8932', 'chatcmpl-ac5f1a514f0e5ad5-8c21814e', 'chatcmpl-a1427927c215e7d5-bd865b47', 'chatcmpl-91538a54e6495aa0-9a96e32f', 'chatcmpl-a34c277761b93b17-8928dba2', 'chatcmpl-9a966d013aef13b4-817c42b8', 'chatcmpl-925316ba08b9439a-b7fe5c5c', 'chatcmpl-b9e58b9838b68bd7-b92e6ee0'],resumed_req_ids=set(),new_token_ids_lens=[],all_token_ids_lens={},new_block_ids=[None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],num_computed_tokens=[701, 8404, 6780, 8398, 8519, 8772, 9128, 18480, 26331, 28388, 33722, 34832, 35248, 36137, 44348, 46254],num_output_tokens=[332, 5602, 6625, 8175, 8214, 8476, 8848, 18310, 26086, 28118, 33075, 34321, 35037, 35955, 44026, 46018]), num_scheduled_tokens={chatcmpl-aa8b64c7742b2c88-b2e5d3ed: 1, chatcmpl-91538a54e6495aa0-9a96e32f: 1, chatcmpl-a34c277761b93b17-8928dba2: 1, chatcmpl-8ac611510f2b6ba7-9afd1e79: 1, chatcmpl-b50f47be20b04742-8d4e8932: 1, chatcmpl-a65f47e7b5f6b30f-82088bde: 1, chatcmpl-925316ba08b9439a-b7fe5c5c: 1, chatcmpl-a1427927c215e7d5-bd865b47: 1, chatcmpl-b9e58b9838b68bd7-b92e6ee0: 1, chatcmpl-bba43b52fdcb87b0-a2547d15: 1, chatcmpl-9593aa34d46bb66f-a499ade4: 1, chatcmpl-8bf5e91284db9331-9fe1cef6: 1, chatcmpl-9e9ff9363d7b95f2-a16061bf: 1, chatcmpl-9a966d013aef13b4-817c42b8: 1, chatcmpl-891980a4bbc1dd5b-922741e0: 1, chatcmpl-ac5f1a514f0e5ad5-8c21814e: 1}, total_num_scheduled_tokens=16, scheduled_spec_decode_tokens={}, scheduled_encoder_inputs={}, finished_req_ids=[], free_encoder_mm_hashes=[], encoder_input_updates={}, scheduled_encoder_input_stats=null, preempted_req_ids=[], has_structured_output_requests=false, pending_structured_output_tokens=false, num_invalid_spec_tokens=null, kv_connector_metadata=null, has_sync_kv_loads=false, aux_output_connector_metadata=null, ec_connector_metadata=null, ec_manager_metadata=null, new_block_ids_to_zero=null, kv_cache_block_copies=null, kv_connector_block_state=null, num_spec_tokens_to_schedule=0, num_common_prefix_blocks=[], skip_drafts=false, _tt_output_frame_req_ids=['chatcmpl-8bf5e91284db9331-9fe1cef6', 'chatcmpl-bba43b52fdcb87b0-a2547d15', 'chatcmpl-a65f47e7b5f6b30f-82088bde', 'chatcmpl-8ac611510f2b6ba7-9afd1e79', 'chatcmpl-9e9ff9363d7b95f2-a16061bf', 'chatcmpl-9593aa34d46bb66f-a499ade4', 'chatcmpl-aa8b64c7742b2c88-b2e5d3ed', 'chatcmpl-891980a4bbc1dd5b-922741e0', 'chatcmpl-b50f47be20b04742-8d4e8932', 'chatcmpl-ac5f1a514f0e5ad5-8c21814e', 'chatcmpl-a1427927c215e7d5-bd865b47', 'chatcmpl-91538a54e6495aa0-9a96e32f', 'chatcmpl-a34c277761b93b17-8928dba2', 'chatcmpl-9a966d013aef13b4-817c42b8', 'chatcmpl-925316ba08b9439a-b7fe5c5c', 'chatcmpl-b9e58b9838b68bd7-b92e6ee0'])
+[tt-inference-server-24f29cee] ERROR 12-07 13:57:01 dump_input.py:81] Dumping scheduler stats: SchedulerStats(num_running_reqs=16, num_waiting_reqs=0, num_skipped_waiting_reqs=0, num_kv_fetch_reqs_by_stage={'waiting_to_start': 0, 'in_progress': 0, 'completed_waiting': 0}, step_counter=0, current_wave=0, kv_cache_usage=0.6051051051051051, iteration_details=None, prefix_cache_stats=PrefixCacheStats(reset=False, requests=0, queries=0, hits=0, preempted_requests=0, preempted_queries=0, preempted_hits=0, hits_by_source={}), connector_prefix_cache_stats=None, kv_cache_eviction_events=[], spec_decoding_stats=None, kv_connector_stats=None, ec_connector_stats=None, waiting_lora_adapters={}, running_lora_adapters={}, cudagraph_stats=None, perf_stats=None)
+[tt-inference-server-24f29cee] ERROR 12-07 13:57:01 core.py:1586] EngineCore encountered a fatal error.
+[tt-inference-server-24f29cee] ERROR 12-07 13:57:01 core.py:1586] Traceback (most recent call last):
+[tt-inference-server-24f29cee] ERROR 12-07 13:57:01 core.py:1586]   File "/home/container_app_user/tt-metal/python_env/lib/python3.12/site-packages/vllm/v1/engine/core.py", line 1570, in run_engine_core

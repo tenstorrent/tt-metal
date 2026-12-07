@@ -34,7 +34,13 @@ def far_sync(mesh, lanes):
     """the persistent sync block of these lane cores (1 KB per lane, zeroed once, shared by EVERY program that runs
     an all-reduce stage on them: its counters are monotonic across programs, launches and trace replays)"""
     key = (id(mesh), tuple(lanes))
-    if key not in _SYNC:
+    t = _SYNC.get(key)
+    if t is not None and not t.is_allocated():
+        # freed under the dict (decode buckets: a block freed by a park or a program's L1 release): a fresh zeroed
+        # block, never the freed address another tensor may own now
+        print(f"[far_sync] lanes {tuple(lanes)[:2]}..: cached sync block was freed, new block", flush=True)
+        t = None
+    if t is None:
         _SYNC[key] = l1_shards(mesh, lanes, MK_SYNC_WORDS * WORD)
     return _SYNC[key]
 

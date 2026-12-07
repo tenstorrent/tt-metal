@@ -529,10 +529,9 @@ def qsa_cores_for(B: int, ctx_tokens: int, nmin: int) -> int:
     """QSA cores a layer asks for: nmin, raised to 64 (every core there is; the layer gets 59 at B=1) when ctx_tokens
     in flight would exceed the tile-row limit on nmin cores (B=1 on 23 cores: ~688K tokens; on 59: ~1.87M), and at
     B=1 from 131072 tokens (speed: l1m_dec262k / l1m_dec1m, B=1 262K 8.108 -> 7.499 ms/step, 32K 6.481 vs 6.521).
-    B > 16 is left at nmin (64 QSA cores never validated there): the generator's limit check refuses instead."""
-    if B == 1 and ctx_tokens >= 131072:
-        return max(nmin, 64)
-    if B <= 16 and not qsa_ctx_fits(B, nmin, ctx_tokens):
+    B=1 only: B > 1 keeps nmin (B 8-16 already 64; B 2-7 at 23, the served layout, never validated on 64 cores; a
+    served B=4 172032 start that got 59 cores here hung in decode, cause unknown). The generator warns at B 2-7."""
+    if B == 1 and (ctx_tokens >= 131072 or not qsa_ctx_fits(B, nmin, ctx_tokens)):
         return max(nmin, 64)
     return nmin
 
