@@ -1,0 +1,37 @@
+# Task 1438: held pose at 7-10 s, the authors' code in float32 on a host CPU
+
+Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5-2.5: a wake has room for 3-4 calls.
+
+## State (08:30 PST 12-07)
+- Pick: LightX2V first+last pictures, hedgehog ex4, seed 44, 175 frames (7.3 s), 1344x768. Device twin
+  `/home/smarton/fasth3/data/t1205/out/lxhl/lxhl-ex4s-n175-f4-e-s44.yuv` (blx04 job 386, commit 51a4e808fa4c): held W 6.1 %,
+  M 11.6 % (row `lx-e-n175-s44` of `/home/smarton/fasth3/private/pulse/held-by-request.jsonl`). The four start-noise draws
+  equal the twin's by sha256; the adapter runs at the authors' scale (alpha 8, rank 128).
+- Output folder `/home/smarton/fasth3/private/pulse/held-ref/`: RULE.txt (frozen, sha256 in RULE.sha256), ADDENDUM-1.txt
+  (the sign in R3: x0 = x + sigma v), SETTINGS.txt (card beside the request). Data on blx04: `/home/smarton/fasth3/data/t1438`
+  (machine change 7811).
+- Tools here: ref1438.py (from tt-project/t1420/ref1420.py, plus first+last pictures, the tree's noise, x0 after each forward
+  decoded, the leave check), noise1438.py, yuv1438.py, rows1438.py, post1438.sh; pulse1432.py and sheet1432.py are unchanged
+  copies of task 1432's tools (tt-project/worktrees/t1432/tt-project/t1432/). bean/: job1438.sh (on the box), stage1438.sh,
+  status1438.sh, watch1438.sh, busy1438.sh, go1438.sh, SHA256SUMS.lightx2v.
+- Detached jobs of run 5207: `prep1438` (text state, small noise, small dry run; ends with `prep.ok` in the data folder) and
+  `go1438` (bean/go1438.sh: waits for prep and for a box task 1417 has left, yyz2-c31u02 first, then yyz2-c28u02; tells Quad,
+  records the machine change, stages, starts `bean1438` on the box, then watch1438.sh clip, marker CLIP-POSTED, then all).
+  Logs: `tt-project/state/runs/5207/go1438.log`, `/home/smarton/fasth3/data/t1438/watch-<box>.log`, state `go.state`.
+  The box it took: `grep ^box= /home/smarton/fasth3/data/t1438/go.state`.
+- To make the render leave at its next saved forward: `touch /home/smarton/fasth3/data/t1438/LEAVE-REQUEST` on blx04.
+  A relaunch: remove `/home/smarton/fasth3-ref1438/LEAVE` on the box, then the `ttp detach --remote` line of go1438.sh.
+
+## Next step at the wake after CLIP-POSTED (the watcher has posted RATE and FIRST PASS)
+1. One call: `tail -n 15 tt-project/state/runs/5207/go1438.log`; `cat /home/smarton/fasth3/data/t1438/post-test.log | tail`;
+   `cat /home/smarton/fasth3/private/pulse/held-ref/ROWS.txt`; then look at 2-3 of `sheet-A-B.jpg` and `difftile-ref-A-B.jpg`,
+   `difftile-twin-A-B.jpg` there (Read tool) at the ranges with most held frames (RANGES.txt.best).
+2. Judge R1 and R2 of RULE.txt; `ttp note "ROWS held-ref (1/2): ..."` (under 1,100 characters, table path in the note);
+   `ttp obligation progress o569 ...`; hand off `waiting` on `ttp detach --check tt-project/state/runs/5207/go1438.rc`.
+## Next step at the wake after go1438 ended (rc file)
+1. ROWS.txt again (R3 lines), `sheet-forwards-A-B.jpg`; note `ROWS held-ref (2/2)`; per-forward latents are kept in
+   `/home/smarton/fasth3/data/t1438/ref-fetch/` (x0-fK.pt, forwardNN.pt, final-latents.pt).
+2. Box clean-up once `ls /home/smarton/fasth3/data/t1438/ref-fetch` has everything: `ssh <box> rm -rf /home/smarton/fasth3-ref1438`,
+   `ttp machines change close <id>` (id in `/home/smarton/fasth3/data/t1438/change-<box>.txt`), `ttp note --to Quad` that we left.
+3. `ttp obligation receipt o569 "<evidence>"`, `tp-commit --check`, result.json with `message` = the conclusion per RULE.txt
+   (hardware AMD EPYC 9354P 28 threads, seed 44, 175 frames, 1344x768; what is not known: RULE.txt's list).
