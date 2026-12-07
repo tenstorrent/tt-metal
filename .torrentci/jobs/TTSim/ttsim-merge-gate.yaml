@@ -1,12 +1,12 @@
 ---
 # Merge Gate simulator legs: Quasar on ttsim (ttsim_merge_gate_tests.yaml) and the
 # ttnn sim_* legs (ttnn_merge_gate_tests.yaml), CPU only. One fetch job per simulator
-# library downloads the pinned tenstorrent/ttsim release (tt_metal/ttsim-version)
-# through the mirror and publishes it; the legs restore it, as GitHub's fetch-ttsim and
+# library downloads the pinned tenstorrent/ttsim release (tt_metal/ttsim-version) from
+# github.com and publishes it; the legs restore it, as GitHub's fetch-ttsim and
 # setup-ttsim do. The ttnn legs run the command GitHub runs, from the Release wheel,
 # through .torrentci/scripts/run-ttnn-ttsim.sh. Their pip installs need direct egress
-# until the package mirror serves them (tenstorrent/torrentci#2835), so no download
-# happens in those jobs.
+# until the package mirror serves them (tenstorrent/torrentci#2835), so the simulator
+# download stays out of those jobs.
 jobs:
   - id: ttsim-lib-qsr
     name: ttsim library qsr
