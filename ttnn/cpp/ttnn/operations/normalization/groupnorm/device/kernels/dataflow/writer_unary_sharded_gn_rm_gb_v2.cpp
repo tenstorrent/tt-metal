@@ -164,7 +164,19 @@ void kernel_main() {
             // row-0-only column-selector tiles per (batch, group).
             dfb_input_mask.reserve_back(mask_tiles_per_group);
             uint32_t l1_write_addr_input_mask = dfb_input_mask.get_write_ptr();
-#if defined(MASK_SYNTHESIZE)
+#if defined(MASK_SYNTHESIZE) && defined(GN_SPLIT_GROUPS)
+            // Groups that span channel cores (#40280): segment i of this core = channels [start, start + width),
+            // runtime args 10 + 2i and 11 + 2i.
+            tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
+                l1_write_addr_input_mask,
+                get_arg_val<uint32_t>(10 + (2 * i)) % MASK_TILE_W,
+                get_arg_val<uint32_t>(11 + (2 * i)),
+                block_w,
+                input_mask_single_tile_size_bytes,
+                MASK_TILE_W,
+                tt::tt_metal::groupnorm::BF16_ONE,
+                tt::tt_metal::groupnorm::BF16_ZERO);
+#elif defined(MASK_SYNTHESIZE)
             tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
                 l1_write_addr_input_mask,
                 mask_row_offset,
@@ -193,7 +205,18 @@ void kernel_main() {
 #if defined(FUSE_NEGATIVE_MASK)
             dfb_input_negative_mask.reserve_back(block_w);
             uint32_t l1_write_addr_input_negative_mask = dfb_input_negative_mask.get_write_ptr();
-#if defined(NEGATIVE_MASK_SYNTHESIZE)
+#if defined(NEGATIVE_MASK_SYNTHESIZE) && defined(GN_SPLIT_GROUPS)
+            // Segment i's negative mask: 0s on [start, start + width), 1s elsewhere.
+            tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
+                l1_write_addr_input_negative_mask,
+                get_arg_val<uint32_t>(10 + (2 * i)) % MASK_TILE_W,
+                get_arg_val<uint32_t>(11 + (2 * i)),
+                block_w,
+                input_negative_mask_single_tile_size_bytes,
+                MASK_TILE_W,
+                tt::tt_metal::groupnorm::BF16_ZERO,
+                tt::tt_metal::groupnorm::BF16_ONE);
+#elif defined(NEGATIVE_MASK_SYNTHESIZE)
             // Negative mask: same start_stride as positive mask but inverted
             // fill values (1s outside the group, 0s inside).
             tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
@@ -234,10 +257,9 @@ void kernel_main() {
                 // Host-precomputed corrected reduce scaler: the row mask fixes the numerator,
                 // this fixes the denominator.
                 const float pad_corrected_scaler = __builtin_bit_cast(float, get_arg_val<uint32_t>(8));
-                dataflow_kernel_lib::prepare_reduce_scaler<
-                    dfb_in_2,
-                    ckernel::PoolType::AVG,
-                    ckernel::ReduceDim::REDUCE_SCALAR>(pad_corrected_scaler);
+                dataflow_kernel_lib::
+                    prepare_reduce_scaler<dfb_in_2, ckernel::PoolType::AVG, ckernel::ReduceDim::REDUCE_SCALAR>(
+                        pad_corrected_scaler);
 #else
                 dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
                     dfb_in_2,
