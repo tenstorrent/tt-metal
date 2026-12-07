@@ -551,6 +551,23 @@ class TestLoadLow(unittest.TestCase):
         for status, n in (("pass", 1), ("fail", 0), ("skip", 0)):
             self.assertEqual(len(self.f.run("after", "mix", status)), n, status)
 
+    def test_a_chip_with_no_samples_is_not_judged_and_said(self):
+        for b in self.chips:
+            self.limit(b, 200)
+        self.chips = self.chips[:-1]  # the eighth chip never shows up in the poll
+        self.poll(100)
+        out, said = self.judge()
+        self.assertEqual(out, [])
+        self.assertIn("LOAD LOW not judged, tray 1", said[0])
+
+    def test_after_event_judges_only_the_step_the_load_marked(self):
+        for b in self.chips:
+            self.limit(b, 200)
+        self.poll(100, t0=0)
+        stage = {"t0": 0, "part": ["mix", 0], "last": {}, "since": "x", "pset": {}, "chips": self.chips}
+        (self.d / "state.json").write_text(json.dumps({"run": {}, "dropped": [], "stage": stage}))
+        self.assertEqual(self.f.run("after", "other", "pass"), [])
+
     def test_load_event_moves_the_part_start_past_the_quiet(self):
         (self.d / "state.json").write_text(json.dumps({"run": {}, "stage": {"t0": 0, "part": ["mix", 1.0]}}))
         self.f.run("load", "mix", "60")

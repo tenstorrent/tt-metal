@@ -924,7 +924,7 @@ def load_line(d: Path, t0: float, step: str) -> str:
     peak: dict[str, float] = {}
     with suppress(ValueError):
         for ln in _lines(d / "chips.tsv"):
-            ts, b, w, _ = ln.split("\t")
+            ts, b, w = ln.split("\t")[:3]
             if float(ts) >= t0:
                 peak[b] = max(peak.get(b, 0.0), float(w))
     top = max(peak, key=peak.get) if peak else None
@@ -946,14 +946,14 @@ def load_low(d: Path, t0: float, step: str) -> list[str]:
     seen: dict[str, list[float]] = {}
     for ln in _lines(d / "chips.tsv"):
         with suppress(ValueError):
-            ts, b, w, _ = ln.split("\t")
+            ts, b, w = ln.split("\t")[:3]
             if float(ts) >= t0 + LOAD_SKIP_S:
                 seen.setdefault(b, []).append(float(w))
     out = []
     for t in sorted({_tray(b) for b in seen} - {None}):
-        chips = sorted(b for b in seen if _tray(b) == t)
+        chips = [expected_bdf(t, i) for i in range(1, 9)]
         lims = [_own_limit(b) for b in chips]
-        if None in lims or min(len(seen[b]) for b in chips) < LOAD_MIN_N:
+        if None in lims or min(len(seen.get(b, ())) for b in chips) < LOAD_MIN_N:
             log(
                 f"LOAD LOW not judged, tray {t} ({tray_bdfs(t)}) during {step}: a chip's power limit or samples not read"
             )
@@ -1014,7 +1014,8 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
         log(ln)
     _drops(bmc, st, d, step, status)
     _guard(st, d, step)
-    return load_low(d, s["part"][1], step) if s and s.get("part") and status == "pass" else []
+    part = (s or {}).get("part")
+    return load_low(d, part[1], step) if part and part[0] == step and status == "pass" else []
 
 
 def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[str]:
