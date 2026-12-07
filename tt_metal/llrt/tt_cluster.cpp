@@ -1191,6 +1191,8 @@ std::unique_ptr<tt::umd::SysmemBuffer> Cluster::map_sysmem_buffer(
     size_t sysmem_buffer_size,
     bool map_to_noc,
     tt::umd::DeviceBufferAccess device_access) const {
+    // Not SystemMemoryAllocator::map_user_buffer(): without an IOMMU it refuses even the single page H2D sockets pin
+    // here (#67954). Switch once the allocator can say what it pins without an IOMMU (tenstorrent/tt-umd#4172).
     tt::umd::SysmemManager* sysmem_manager = this->driver_->get_chip(device_id)->get_sysmem_manager();
     if (!sysmem_manager) {
         TT_THROW("Failed to get SysmemManager for device {}", device_id);
