@@ -31,7 +31,7 @@ class CompileTimeArgsTest : public MeshDevice1x1Fixture {
 protected:
     void SetUp() override {
         if (tt::get_arch_from_string(tt::test_utils::get_umd_arch_name()) == tt::ARCH::QUASAR) {
-            GTEST_SKIP() << "Not ported to Quasar: creates a DataMovementKernel, which Quasar rejects";
+            GTEST_SKIP() << "Quasar has no legacy kernels; this tests the legacy kernel API's named compile-time args";
         }
         MeshDevice1x1Fixture::SetUp();
     }

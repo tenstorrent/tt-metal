@@ -39,7 +39,7 @@ class NamedArgsTest : public MeshDevice1x1Fixture {
 protected:
     void SetUp() override {
         if (tt::get_arch_from_string(tt::test_utils::get_umd_arch_name()) == tt::ARCH::QUASAR) {
-            GTEST_SKIP() << "Not ported to Quasar: creates DataMovement and Compute kernels, which Quasar rejects";
+            GTEST_SKIP() << "Quasar has no legacy kernels; this tests ProgramDescriptor named args (legacy kernel API)";
         }
         MeshDevice1x1Fixture::SetUp();
     }
