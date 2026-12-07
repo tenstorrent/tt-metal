@@ -1,4 +1,4 @@
-# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:45 PST 12-07, run 5246. Times PST.
+# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07, run 5246. Times PST.
 
 ## Rule (both written before any clip existed; noted by run 5201)
 - RULE.txt sha256 f91b1dce96c6241b44d0cc767fa34bdbb5758456bdd7836cef4968a594b8ebc5
@@ -17,7 +17,7 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   Estimate: forward 8 ends about 16:15, clip on blx04 about 16:45; conservative 18:00.
 - Look: `bash tt-project/t1437/bfstat1437.sh`; wait probe: `bash tt-project/t1437/probe1437.sh render`.
 
-## Device twins on blx04, cells dev-S-s44 and dev-O-s44: RENDERED, EXPORTED, READ BY EYE, ROWS POSTED (09:33)
+## Device twins on blx04, cells dev-S-s44 and dev-O-s44: RENDERED, EXPORTED, READ BY EYE, ROWS POSTED (09:32)
 - dev-S-s44: label mys, job 563, Euler, serving's base matmul (AGMM balanced, FF_UP lofi, SDPA lofi, QKV hifi2).
 - dev-O-s44: label mysacc, job 582, Euler, serving's accurate matmul (AGMM accurate, FF_UP / SDPA / QKV hifi2).
 - Tree f0920c13c067, build e73131f2687c. Their TT_DIT_CACHE_DIR was data/t1418/dit_cache: read only, nothing written.
@@ -29,7 +29,7 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
 - post1437.sh (export, rows, crops, diff videos, table), table1437.py (fixed in run 5246: reads rows/<clip>.<tool>.txt;
   adds the largest whole-frame change rows), crops1437.py (importable), so1437.py (S | O | difference sheets),
   tag1437.py (start picture | clips for any window), pair1437.py, bfenc1437.sh (encode on the box).
-- watch1437.sh: STARTED 09:40 by run 5246 (`ttp detach --check tt-project/state/runs/5246/watch1437.rc`; state in
+- watch1437.sh: STARTED 09:33 by run 5246 (`ttp detach --check tt-project/state/runs/5246/watch1437.rc`; state in
   /home/smarton/fasth3/data/t1437/state). It looks at the box every 5 minutes; at DONE it encodes there, copies the
   clip to data/t1437/ref/mystic-s44/, runs post1437.sh and writes state/FINAL; state/WAKE on FAILED, YIELD or no ssh.
 
