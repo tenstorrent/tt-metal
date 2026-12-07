@@ -191,7 +191,8 @@ OzakiMatmulDeviceOperation::program_factory_t OzakiMatmulDeviceOperation::select
     const auto& weight = tensor_args.weight_sliced_tensor;
     const auto batch_info = compute_broadcast_batch_info(input.logical_shape(), weight.logical_shape());
 
-    if (batch_info.b_batches == 1 && !bias_has_batch_dims(tensor_args.bias_tensor)) {
+    if (!operation_attributes.transpose_a && batch_info.b_batches == 1 &&
+        !bias_has_batch_dims(tensor_args.bias_tensor)) {
         const uint32_t M = input.logical_shape()[-2];
         const uint32_t K = input.logical_shape()[-1];
         const uint32_t N = weight.logical_shape()[-1];
@@ -283,8 +284,8 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         "ozaki_matmul: num_slices_b must be in [1, 8], got {}",
         operation_attributes.num_slices_b);
 
-    const uint32_t M = input_shape[-2];
-    const uint32_t K = input_shape[-1];
+    const uint32_t M = operation_attributes.transpose_a ? input_shape[-1] : input_shape[-2];
+    const uint32_t K = operation_attributes.transpose_a ? input_shape[-2] : input_shape[-1];
     const uint32_t N = weight_shape[-1];
     const uint32_t k_tiles = tt::div_up(K, TILE_WIDTH);
     const uint32_t expected_weight_rows = operation_attributes.num_slices_b * k_tiles * TILE_HEIGHT;
@@ -394,7 +395,7 @@ OzakiMatmulDeviceOperation::spec_return_value_t OzakiMatmulDeviceOperation::comp
     for (uint32_t batch_dim : batch_info.leading_shape) {
         out_dims.push_back(batch_dim);
     }
-    out_dims.push_back(input_shape[-2]);
+    out_dims.push_back(operation_attributes.transpose_a ? input_shape[-1] : input_shape[-2]);
     out_dims.push_back(weight_shape[-1]);
 
     return TensorSpec(
@@ -421,6 +422,7 @@ OzakiMatmulDeviceOperation::invoke(
     uint32_t num_slices_a,
     uint32_t num_slices_b,
     uint32_t max_bit_sum,
+    bool transpose_a,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     const auto grid_size = input_tensor.device()->compute_with_storage_grid_size();
@@ -434,6 +436,7 @@ OzakiMatmulDeviceOperation::invoke(
             .num_slices_b = num_slices_b,
             .max_bit_sum = max_bit_sum,
             .activation = activation,
+            .transpose_a = transpose_a,
             .output_mem_config = output_mem_config,
             .worker_core_grid = resolved_grid,
         },

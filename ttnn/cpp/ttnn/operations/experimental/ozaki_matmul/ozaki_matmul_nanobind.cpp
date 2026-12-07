@@ -22,11 +22,14 @@ void bind_ozaki_matmul(nb::module_& mod) {
     ttnn::bind_function<"ozaki_slice_weight", "ttnn.experimental.">(
         mod,
         R"doc(
-        ozaki_slice_weight(weight_tensor, *, num_slices_b=6, bits_b=5, memory_config=None, sub_core_grids=None)
+        ozaki_slice_weight(weight_tensor, *, num_slices_b=6, bits_b=5, transpose_b=False, memory_config=None, sub_core_grids=None)
 
-        Slices a FLOAT32 TILE matrix B of shape [..., K, N] on Blackhole into an exact-FP32
-        Ozaki distinct-slice BFLOAT16 TILE stack of shape [..., num_slices_b * ceil32(K), N]
-        with exact power-of-two per-column scales folded into every slice.
+        Slices a FLOAT32 TILE matrix B on Blackhole into an exact-FP32 Ozaki distinct-slice
+        BFLOAT16 TILE stack of shape [..., num_slices_b * ceil32(K), N] with exact power-of-two
+        per-column scales folded into every slice.
+
+        When ``transpose_b=True``, ``weight_tensor`` has shape [..., N, K] and is transposed on-the-fly
+        into [..., num_slices_b * ceil32(K), N].
 
         Call once on static weights before passing the result to ``ttnn.experimental.ozaki_matmul``.
         )doc",
@@ -35,16 +38,17 @@ void bind_ozaki_matmul(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("num_slices_b") = kDefaultNumSlicesB,
         nb::arg("bits_b") = kDefaultBitsB,
+        nb::arg("transpose_b") = false,
         nb::arg("memory_config") = std::nullopt,
         nb::arg("sub_core_grids") = std::nullopt);
 
     ttnn::bind_function<"ozaki_matmul", "ttnn.experimental.">(
         mod,
         R"doc(
-        ozaki_matmul(input_tensor, weight_tensor, *, bias_tensor=None, residual_tensor=None, activation=None, num_slices_a=4, num_slices_b=6, max_bit_sum=28, b_is_presliced=None, memory_config=None, sub_core_grids=None)
+        ozaki_matmul(input_tensor, weight_tensor, *, bias_tensor=None, residual_tensor=None, activation=None, num_slices_a=4, num_slices_b=6, max_bit_sum=28, b_is_presliced=None, transpose_a=False, transpose_b=False, memory_config=None, sub_core_grids=None)
 
         Blackhole-optimized exact-FP32 Ozaki-scheme matrix multiplication / linear layer:
-            Y = act(A @ B [+ bias]) [+ residual]
+            Y = act(op(A) @ op(B) [+ bias]) [+ residual]
 
         Uses LoFi lane-exact bfp8_b (7-bit packer-sliced A, DEST-resident residual) x bf16 (5-bit
         fixed-point B with exact power-of-two column scales) pair products accumulated smallest-first
@@ -53,11 +57,12 @@ void bind_ozaki_matmul(nb::module_& mod) {
         Parameters
         ----------
         input_tensor : ttnn.Tensor
-            FLOAT32 TILE tensor of shape [..., M, K] on Blackhole.
+            FLOAT32 TILE tensor of shape [..., M, K] (or [..., K, M] when ``transpose_a=True``) on Blackhole.
         weight_tensor : ttnn.Tensor
             Either a pre-sliced BFLOAT16 TILE stack from ``ozaki_slice_weight`` of shape
             [..., num_slices_b * ceil32(K), N] (fastest path for static weights), or a dynamic
-            FLOAT32 TILE tensor of shape [..., K, N] (sliced on-device automatically).
+            FLOAT32 TILE tensor of shape [..., K, N] (or [..., N, K] when ``transpose_b=True``),
+            sliced on-device automatically.
         bias_tensor : Optional[ttnn.Tensor]
             Optional FLOAT32 TILE bias of shape [N], [1, N], [..., 1, N], or [..., 32, N].
         residual_tensor : Optional[ttnn.Tensor]
@@ -73,6 +78,10 @@ void bind_ozaki_matmul(nb::module_& mod) {
             (4, 5, 23) = 12 pairs (~1.5e-7 vs FP64, ~CPU FP32).
         b_is_presliced : Optional[bool], default: None
             Auto-detected from weight_tensor dtype when None (BFLOAT16 -> True, FLOAT32 -> False).
+        transpose_a : bool, default: False
+            If True, fuse exact-FP32 transpose of ``input_tensor`` (input shape [..., K, M] -> logical [..., M, K]).
+        transpose_b : bool, default: False
+            If True, fuse exact-FP32 transpose of unsliced FLOAT32 ``weight_tensor`` (input shape [..., N, K] -> logical [..., K, N]).
         memory_config : Optional[ttnn.MemoryConfig], default: None
             Output memory config (defaults to input_tensor memory config).
         sub_core_grids : Optional[ttnn.CoreRangeSet], default: None
@@ -89,6 +98,8 @@ void bind_ozaki_matmul(nb::module_& mod) {
         nb::arg("num_slices_b") = kDefaultNumSlicesB,
         nb::arg("max_bit_sum") = kDefaultMaxBitSum,
         nb::arg("b_is_presliced") = std::nullopt,
+        nb::arg("transpose_a") = false,
+        nb::arg("transpose_b") = false,
         nb::arg("memory_config") = std::nullopt,
         nb::arg("sub_core_grids") = std::nullopt);
 }

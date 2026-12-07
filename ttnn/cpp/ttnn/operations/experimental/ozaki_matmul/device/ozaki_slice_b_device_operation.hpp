@@ -37,6 +37,7 @@ struct OzakiSliceBDeviceOperation {
         const Tensor& weight_tensor,
         uint32_t num_slices_b,
         uint32_t bits_b,
+        bool transpose_b,
         const std::optional<MemoryConfig>& memory_config,
         const std::optional<CoreRangeSet>& sub_core_grids);
 };

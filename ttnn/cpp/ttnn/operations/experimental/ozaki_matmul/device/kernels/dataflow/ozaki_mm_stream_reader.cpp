@@ -15,10 +15,7 @@
 namespace {
 
 static inline uint32_t min_u32(uint32_t lhs, uint32_t rhs) {
-    if (lhs < rhs) {
-        return lhs;
-    }
-    return rhs;
+    return (lhs < rhs) ? lhs : rhs;
 }
 
 // Balanced 1D partition of `total` items into `parts` contiguous chunks (first `total % parts` chunks get +1).
@@ -40,6 +37,7 @@ void kernel_main() {
     const uint32_t weight_addr = get_arg_val<uint32_t>(0);
     const uint32_t block_start = get_arg_val<uint32_t>(1);
     const uint32_t num_blocks = get_arg_val<uint32_t>(2);
+    const uint32_t split_idx = get_arg_val<uint32_t>(3);
 
     // Compile-time layout matching OzakiMatmulStreamingProgramFactory (args 0, 3, 9 are M / outer-batch unused here).
     constexpr uint32_t k_tiles_total = get_compile_time_arg_val(1);
@@ -58,13 +56,24 @@ void kernel_main() {
     constexpr uint32_t b_batch_stride_1 = get_compile_time_arg_val(14);
     constexpr uint32_t b_batch_stride_2 = get_compile_time_arg_val(15);
     constexpr uint32_t b_batch_stride_3 = get_compile_time_arg_val(16);
+    constexpr uint32_t k_splits = get_compile_time_arg_val(17);
 
-    constexpr auto weight_accessor_args = TensorAccessorArgs<17>();
+    constexpr auto weight_accessor_args = TensorAccessorArgs<18>();
     const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
 
     constexpr uint32_t cb_weight_slices = 1;
     constexpr uint32_t kWeightSlotTiles = num_slices_b * k_block_max_tiles * n_block_max_tiles;
     const uint32_t bf16_tile_bytes = get_local_cb_interface(cb_weight_slices).fifo_page_size;
+
+    uint32_t k_split_start = 0;
+    uint32_t k_split_len = k_tiles_total;
+#if SPLIT_K
+    split_range(k_tiles_total, k_splits, split_idx, k_split_start, k_split_len);
+#else
+    (void)k_splits;
+    (void)split_idx;
+#endif
+    const uint32_t k_split_end = k_split_start + k_split_len;
 
     Noc noc;
     DataflowBuffer weight_slices_cb(cb_weight_slices);
@@ -95,8 +104,8 @@ void kernel_main() {
         const uint32_t weight_batch_base = weight_batch_idx * num_slices_b * k_tiles_total * n_tiles_total;
 
         // Stream one K-block of all `num_slices_b` weight slices at a time using fixed slot stride `kWeightSlotTiles`.
-        for (uint32_t k_tile_start = 0; k_tile_start < k_tiles_total; k_tile_start += k_block_max_tiles) {
-            const uint32_t k_block_tiles = min_u32(k_tiles_total - k_tile_start, k_block_max_tiles);
+        for (uint32_t k_tile_start = k_split_start; k_tile_start < k_split_end; k_tile_start += k_block_max_tiles) {
+            const uint32_t k_block_tiles = min_u32(k_split_end - k_tile_start, k_block_max_tiles);
             weight_slices_cb.reserve_back(kWeightSlotTiles);
 
             for (uint32_t slice_idx = 0; slice_idx < num_slices_b; ++slice_idx) {

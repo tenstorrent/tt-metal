@@ -12,11 +12,12 @@ ttnn::Tensor ozaki_slice_weight(
     const ttnn::Tensor& weight_tensor,
     uint32_t num_slices_b,
     uint32_t bits_b,
+    bool transpose_b,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::ozaki_matmul::OzakiSliceBDeviceOperation::invoke(
-            weight_tensor, num_slices_b, bits_b, memory_config, sub_core_grids);
+            weight_tensor, num_slices_b, bits_b, transpose_b, memory_config, sub_core_grids);
     return ttnn::device_operation::launch<operations::experimental::ozaki_matmul::OzakiSliceBDeviceOperation>(
         operation_attributes, tensor_args);
 }
@@ -31,6 +32,8 @@ ttnn::Tensor ozaki_matmul(
     uint32_t num_slices_b,
     uint32_t max_bit_sum,
     std::optional<bool> b_is_presliced,
+    bool transpose_a,
+    bool transpose_b,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     const bool presliced = b_is_presliced.value_or(weight_tensor.dtype() == DataType::BFLOAT16);
@@ -38,12 +41,17 @@ ttnn::Tensor ozaki_matmul(
 
     Tensor b_sliced;
     if (presliced) {
+        TT_FATAL(
+            !transpose_b,
+            "ozaki_matmul: transpose_b=True is only supported for unsliced FLOAT32 weight_tensor; "
+            "pass transpose_b=True to ozaki_slice_weight when pre-slicing weights");
         b_sliced = weight_tensor;
     } else {
         b_sliced = ozaki_slice_weight(
             weight_tensor,
             num_slices_b,
             operations::experimental::ozaki_matmul::kDefaultBitsB,
+            transpose_b,
             weight_tensor.memory_config(),
             sub_core_grids);
     }
@@ -58,6 +66,7 @@ ttnn::Tensor ozaki_matmul(
             num_slices_a,
             num_slices_b,
             max_bit_sum,
+            transpose_a,
             memory_config,
             sub_core_grids);
     return ttnn::device_operation::launch<operations::experimental::ozaki_matmul::OzakiMatmulDeviceOperation>(

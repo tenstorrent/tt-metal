@@ -47,6 +47,7 @@ struct OzakiMatmulDeviceOperation {
         uint32_t num_slices_a,
         uint32_t num_slices_b,
         uint32_t max_bit_sum,
+        bool transpose_a,
         const std::optional<MemoryConfig>& memory_config,
         const std::optional<CoreRangeSet>& sub_core_grids);
 };

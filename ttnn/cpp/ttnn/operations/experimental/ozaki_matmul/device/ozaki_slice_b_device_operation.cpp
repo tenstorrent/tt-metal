@@ -77,8 +77,10 @@ OzakiSliceBDeviceOperation::spec_return_value_t OzakiSliceBDeviceOperation::comp
     }
 
     // Each slice occupies Kt = ceil32(K) / 32 consecutive tile rows so every slice starts on a tile boundary.
-    out_dims[rank - 2] = operation_attributes.num_slices_b * padded_shape[rank - 2];
-    out_dims[rank - 1] = logical_shape[rank - 1];
+    const uint32_t k_padded = operation_attributes.transpose_b ? padded_shape[rank - 1] : padded_shape[rank - 2];
+    const uint32_t n_logical = operation_attributes.transpose_b ? logical_shape[rank - 2] : logical_shape[rank - 1];
+    out_dims[rank - 2] = operation_attributes.num_slices_b * k_padded;
+    out_dims[rank - 1] = n_logical;
 
     return TensorSpec(
         Shape(out_dims),
@@ -96,6 +98,7 @@ OzakiSliceBDeviceOperation::invoke(
     const Tensor& weight_tensor,
     uint32_t num_slices_b,
     uint32_t bits_b,
+    bool transpose_b,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     TT_FATAL(weight_tensor.storage_type() == StorageType::DEVICE, "ozaki_slice_weight input must be on device");
@@ -112,6 +115,7 @@ OzakiSliceBDeviceOperation::invoke(
         OzakiSliceBParams{
             .num_slices_b = num_slices_b,
             .bits_b = bits_b,
+            .transpose_b = transpose_b,
             .output_mem_config = output_mem_config,
             .worker_core_grid = resolved_grid,
         },

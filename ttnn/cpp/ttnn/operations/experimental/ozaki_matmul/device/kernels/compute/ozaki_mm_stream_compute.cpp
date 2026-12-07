@@ -3,22 +3,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Compute kernel for streaming Blackhole FP32 Ozaki matrix multiplication:
-//   O = activation(A * B + bias) + residual
+//   O = activation(op(A) * B + bias) + residual
 //
 // Unlike the L1-resident kernel (which pins all of B in L1), this kernel streams
 // arbitrarily large M, K, N and batched/broadcast tensors one output block
 // `(batch, m_block, n_block)` of size up to `(m_block_max_tiles x n_block_max_tiles)`
-// at a time. Notice that CB waits/reserves/pops always use the fixed max-block slot
-// sizes (`kWeightSlotTiles`, `kASlicesSlotTiles`, `kAccumBlockTiles`, `k_block_max_tiles`,
-// `n_block_max_tiles`) even on smaller edge blocks so reader, writer, and compute stay
-// lockstep-synchronized on fixed CB strides.
+// at a time. CB waits/reserves/pops always use fixed max-block slot sizes so reader,
+// writer, and compute stay lockstep-synchronized on fixed CB strides.
 //
 // Compile-time modes (set by OzakiMatmulStreamingProgramFactory):
-//   NEED_ACC == 1      - K is split into multiple `k_block_max_tiles` chunks. Each K-block
-//                        accumulates into a single-slot FP32 L1 buffer using hardware
-//                        `pack_reconfig_l1_acc(1)` for `k_tile_start > 0`:
-//                          * DIRECT_L1_ACC == 1 (!HAS_EPILOGUE): accumulates directly into
-//                            `cb_output` (0 extra L1 copies).
+//   TRANSPOSE_A == 1   - Fuses exact-FP32 in-DEST transpose (`transpose_tile`) on slice 0 of A.
+//   SPLIT_K == 1       - `k_splits` cores split K for each output block; workers (`split_idx > 0`)
+//                        compute their partial sum in `cb_k_accum_dst` and skip epilogue; leader
+//                        (`split_idx == 0`) reduces peer partials from `cb_splitk_recv` via
+//                        hardware FP32 L1-acc before running the optional epilogue.
+//   NEED_ACC == 1      - K is split into multiple `k_block_max_tiles` chunks (or SPLIT_K == 1).
+//                        Accumulates into a single-slot FP32 L1 buffer using `pack_reconfig_l1_acc(1)`:
+//                          * DIRECT_L1_ACC == 1 (!HAS_EPILOGUE): accumulates directly into `cb_output`.
 //                          * DIRECT_L1_ACC == 0 (HAS_EPILOGUE): accumulates into `cb_accum`,
 //                            then runs a 4-column-chunked epilogue pass into `cb_output`.
 //   NEED_ACC == 0      - Entire K fits in one K-block: computes matmul + inline epilogue
@@ -31,6 +32,9 @@
 #include "api/compute/cb_api.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
+#if TRANSPOSE_A
+#include "api/compute/transpose.h"
+#endif
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/matmul.h"
@@ -45,10 +49,7 @@ constexpr int kDestHalfStride = 4;       // Tile stride passed to OZ_BINOP_D bet
 constexpr uint32_t kSfpConfigResetReg = 0xFu;
 
 static inline uint32_t min_u32(uint32_t lhs, uint32_t rhs) {
-    if (lhs < rhs) {
-        return lhs;
-    }
-    return rhs;
+    return (lhs < rhs) ? lhs : rhs;
 }
 
 // Balanced 1D partition of `total` items into `parts` contiguous chunks (first `total % parts` chunks get +1).
@@ -86,10 +87,17 @@ static inline void slice_input_row_to_bfp8(
             tile_regs_acquire();
             if (slice_idx == 0) {
                 reconfig_data_format_srca(cb_input_a);
+#if TRANSPOSE_A
+                transpose_init(cb_input_a);
+                for (uint32_t tile_offset = 0; tile_offset < group_size; ++tile_offset) {
+                    transpose_tile(cb_input_a, k_group_start + tile_offset, tile_offset);
+                }
+#else
                 copy_init(cb_input_a);
                 for (uint32_t tile_offset = 0; tile_offset < group_size; ++tile_offset) {
                     copy_tile(cb_input_a, k_group_start + tile_offset, tile_offset);
                 }
+#endif
             } else {
                 reconfig_data_format_srca(cb_quantized_slice_tmp);
                 copy_init(cb_quantized_slice_tmp);
@@ -140,6 +148,7 @@ void kernel_main() {
     // Contiguous range of flattened `(batch, m_block, n_block)` blocks assigned to this core.
     const uint32_t block_start = get_arg_val<uint32_t>(0);
     const uint32_t num_blocks = get_arg_val<uint32_t>(1);
+    const uint32_t split_idx = get_arg_val<uint32_t>(2);
 
     // Shape, block tiling, and Ozaki slicing parameters.
     constexpr uint32_t m_tiles_total = get_compile_time_arg_val(0);
@@ -181,6 +190,7 @@ void kernel_main() {
         get_compile_time_arg_val(70), get_compile_time_arg_val(71), get_compile_time_arg_val(72),
         get_compile_time_arg_val(73), get_compile_time_arg_val(74),
     };
+    constexpr uint32_t k_splits = get_compile_time_arg_val(75);
 
     // Circular buffer IDs matching OzakiMatmulStreamingProgramFactory.
     constexpr uint32_t cb_input_a = 0;              // FP32 A tiles for one row of the current K-block
@@ -191,6 +201,7 @@ void kernel_main() {
     constexpr uint32_t cb_residual = 10;            // FP32 residual tiles for current row
     constexpr uint32_t cb_quantized_slice_tmp = 12; // 4-tile bfp8_b bounce buffer for A-slicing subtraction
     constexpr uint32_t cb_accum = 14;               // Single-slot FP32 L1-acc buffer (when NEED_ACC && HAS_EPILOGUE)
+    constexpr uint32_t cb_splitk_recv = 15;         // Double-buffered row receive CB for split-K reduction
     constexpr uint32_t cb_output = 16;              // FP32 output tiles written to DRAM by writer kernel
 
     // Fixed per-slot page counts shared with reader and writer kernels.
@@ -212,6 +223,19 @@ void kernel_main() {
     constexpr uint32_t cb_k_accum_dst = cb_accum;
 #endif
 
+    uint32_t k_split_start = 0;
+    uint32_t k_split_len = k_tiles_total;
+#if SPLIT_K
+    const bool is_leader = (split_idx == 0);
+    split_range(k_tiles_total, k_splits, split_idx, k_split_start, k_split_len);
+#else
+    (void)k_splits;
+    (void)split_idx;
+    (void)cb_splitk_recv;
+    constexpr bool is_leader = true;
+#endif
+    const uint32_t k_split_end = k_split_start + k_split_len;
+
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a_slices, cb_weight_slices, cb_output);
     MATH((TTI_SFPCONFIG(0, kSfpConfigResetReg, 1)));
 
@@ -230,45 +254,47 @@ void kernel_main() {
         split_range(n_tiles_total, n_blocks, n_block_idx, n_tile_start, block_n_tiles);
 
 #if HAS_BIAS
-        // Bias is loaded per output block because consecutive blocks may span different batches or N-columns.
-        cb_wait_front(cb_bias_raw, n_block_max_tiles);
+        if (is_leader) {
+            // Bias is loaded per output block because consecutive blocks may span different batches or N-columns.
+            cb_wait_front(cb_bias_raw, n_block_max_tiles);
 #if BIAS_IS_1ROW
-        cb_reserve_back(cb_bias_broadcast, n_block_max_tiles);
-        for (uint32_t col_chunk_start = 0; col_chunk_start < block_n_tiles; col_chunk_start += kDestHalfTiles) {
-            const uint32_t chunk_cols = min_u32(block_n_tiles - col_chunk_start, kDestHalfTiles);
-            tile_regs_acquire();
-            reconfig_data_format_srca(cb_bias_raw);
-            unary_bcast_init<BroadcastType::ROW>(cb_bias_raw);
-            for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
-                unary_bcast<BroadcastType::ROW>(cb_bias_raw, col_chunk_start + col_offset, col_offset);
-            }
-            unary_bcast_uninit<BroadcastType::ROW>(cb_bias_raw);
-            tile_regs_commit();
+            cb_reserve_back(cb_bias_broadcast, n_block_max_tiles);
+            for (uint32_t col_chunk_start = 0; col_chunk_start < block_n_tiles; col_chunk_start += kDestHalfTiles) {
+                const uint32_t chunk_cols = min_u32(block_n_tiles - col_chunk_start, kDestHalfTiles);
+                tile_regs_acquire();
+                reconfig_data_format_srca(cb_bias_raw);
+                unary_bcast_init<BroadcastType::ROW>(cb_bias_raw);
+                for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
+                    unary_bcast<BroadcastType::ROW>(cb_bias_raw, col_chunk_start + col_offset, col_offset);
+                }
+                unary_bcast_uninit<BroadcastType::ROW>(cb_bias_raw);
+                tile_regs_commit();
 
-            tile_regs_wait();
-            pack_reconfig_data_format(cb_bias_broadcast);
-            for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
-                pack_tile<true>(col_offset, cb_bias_broadcast, col_chunk_start + col_offset);
+                tile_regs_wait();
+                pack_reconfig_data_format(cb_bias_broadcast);
+                for (uint32_t col_offset = 0; col_offset < chunk_cols; ++col_offset) {
+                    pack_tile<true>(col_offset, cb_bias_broadcast, col_chunk_start + col_offset);
+                }
+                tile_regs_release();
             }
-            tile_regs_release();
-        }
-        cb_push_back(cb_bias_broadcast, n_block_max_tiles);
-        cb_pop_front(cb_bias_raw, n_block_max_tiles);
-        cb_wait_front(cb_bias_broadcast, n_block_max_tiles);
+            cb_push_back(cb_bias_broadcast, n_block_max_tiles);
+            cb_pop_front(cb_bias_raw, n_block_max_tiles);
+            cb_wait_front(cb_bias_broadcast, n_block_max_tiles);
 #endif
+        }
 #endif
 
 #if NEED_ACC
         // =========================================================================
-        // Multi-K-block path: accumulate across K using hardware FP32 packer L1-acc
+        // Multi-K-block / Split-K path: accumulate across K using hardware FP32 L1-acc
         // =========================================================================
         // Reserve the single-slot `(m_block_max_tiles x n_block_max_tiles)` accumulation buffer once
-        // for all K-blocks; writer/epilogue waits until every K-block has accumulated and we push.
+        // for all K-blocks (and split-K peer reduction on leader).
         cb_reserve_back(cb_k_accum_dst, kAccumBlockTiles);
 
-        for (uint32_t k_tile_start = 0; k_tile_start < k_tiles_total; k_tile_start += k_block_max_tiles) {
-            const uint32_t k_block_tiles = min_u32(k_tiles_total - k_tile_start, k_block_max_tiles);
-            const bool is_first_k_block = (k_tile_start == 0);
+        for (uint32_t k_tile_start = k_split_start; k_tile_start < k_split_end; k_tile_start += k_block_max_tiles) {
+            const uint32_t k_block_tiles = min_u32(k_split_end - k_tile_start, k_block_max_tiles);
+            const bool is_first_k_block = (k_tile_start == k_split_start);
 
             cb_wait_front(cb_weight_slices, kWeightSlotTiles);
 
@@ -304,7 +330,7 @@ void kernel_main() {
                 }
                 tile_regs_commit();
 
-                // Pack to `cb_k_accum_dst`: overwrite on K-block 0, hardware FP32 L1-add on K-blocks > 0.
+                // Pack to `cb_k_accum_dst`: overwrite on first K-block, hardware FP32 L1-add on K-blocks > 0.
                 // Always disable L1-acc immediately afterward so the next row's bfp8_b A-slice pack overwrites.
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_k_accum_dst);
@@ -324,7 +350,42 @@ void kernel_main() {
             cb_pop_front(cb_weight_slices, kWeightSlotTiles);
         }
 
+#if SPLIT_K
+        if (is_leader) {
+            // Leader: reduce each worker's FP32 partial rows from `cb_splitk_recv` into `cb_k_accum_dst`
+            // via hardware packer FP32 L1-accumulation.
+            for (uint32_t peer = 1; peer < k_splits; ++peer) {
+                for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
+                    cb_wait_front(cb_splitk_recv, n_block_max_tiles);
+                    tile_regs_acquire();
+                    reconfig_data_format_srca(cb_splitk_recv);
+                    copy_init(cb_splitk_recv);
+                    for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
+                        copy_tile(cb_splitk_recv, col_offset, col_offset);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_reconfig_data_format(cb_k_accum_dst);
+                    pack_reconfig_l1_acc(1);
+                    for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
+                        pack_tile<true>(col_offset, cb_k_accum_dst, row_offset * block_n_tiles + col_offset);
+                    }
+                    pack_reconfig_l1_acc(0);
+                    tile_regs_release();
+                    cb_pop_front(cb_splitk_recv, n_block_max_tiles);
+                }
+            }
+        }
+#endif
+
         cb_push_back(cb_k_accum_dst, kAccumBlockTiles);
+
+#if SPLIT_K
+        if (!is_leader) {
+            // Workers published their partial sum in `cb_k_accum_dst` (consumed by worker writer); skip epilogue.
+            continue;
+        }
+#endif
 
 #if !DIRECT_L1_ACC
         // Epilogue pass over the completed `(block_m_tiles x block_n_tiles)` partial sums in `cb_accum`.
@@ -392,7 +453,7 @@ void kernel_main() {
 
 #else
         // =========================================================================
-        // Single-K-block path (k_tiles_total <= k_block_max_tiles): inline epilogue
+        // Single-K-block path (k_tiles_total <= k_block_max_tiles, SPLIT_K == 0): inline epilogue
         // =========================================================================
         // No L1 accumulation needed; when HAS_EPILOGUE == 1 the planner guarantees `block_n_tiles <= 4`
         // so DEST[0..3] hold matmul outputs while DEST[4..7] serve as the bias/residual scratch buffer.
