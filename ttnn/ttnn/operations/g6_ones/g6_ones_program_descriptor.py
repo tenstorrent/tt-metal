@@ -51,14 +51,36 @@ NUM_WRITERS = 2
 # --- CB slots ------------------------------------------------------------------
 CB_ONES_SOURCE = 0
 
+# Bytes of ones a region-mode writer (sharded outputs) keeps as its source; writes of whole slots
+# coalesce up to this size (a bank region is contiguous).
+REGION_SOURCE_BYTES = 8192
+
 # Stored 4-byte word of 1 per dtype (never derived from a float).
 ONE_WORD = {
     ttnn.bfloat16: 0x3F803F80,  # two bf16 elements of 1.0
     ttnn.float32: 0x3F800000,
     ttnn.uint32: 0x00000001,
+    ttnn.int32: 0x00000001,
+    ttnn.uint16: 0x00010001,
+    ttnn.uint8: 0x01010101,
+    ttnn.int8: 0x01010101,
+    # Block-float tiles: 64 B of shared exponents (one per face row) then the mantissas. 1.0 is
+    # exponent 127 with the explicit-leading-one mantissa 0b1000000 (bfp8) / 0b100 (bfp4), sign 0.
+    ttnn.bfloat8_b: 0x40404040,
+    ttnn.bfloat4_b: 0x44444444,
+}
+# Block-float exponent section per tile: (bytes, stored word).
+HEAD = {
+    ttnn.bfloat8_b: (64, 0x7F7F7F7F),
+    ttnn.bfloat4_b: (64, 0x7F7F7F7F),
 }
 
 # writer common RT arg layout: [dst_addr]. No per-core RT args (work split derived in-kernel).
+
+# Destination address modes (kernel addr_mode).
+ADDR_ACCESSOR = 0  # interleaved (DRAM or L1): TensorAccessor page ids, split over the grid
+ADDR_DRAM_REGION = 1  # DRAM sharded: per-bank regions, split over the grid
+ADDR_LOCAL_REGION = 2  # L1 sharded: each shard core fills its own resident region
 
 _DESCRIPTOR_CACHE = {}
 
@@ -93,36 +115,102 @@ def _work_assignment(grid_size, num_pages):
     return all_cores, assignment, n_g1, pages_g1, pages_g2
 
 
+def _round_up(a, b):
+    return _div_up(a, b) * b
+
+
+def _region_plan(device, out):
+    """Sharded output: (mode, cores, bank_ids, region_pages). A bank's allocation is region_pages
+    slots of the aligned page size at the buffer address (shard padding included)."""
+    mc = out.memory_config()
+    is_dram = mc.buffer_type == ttnn.BufferType.DRAM
+    align = ttnn.get_dram_alignment() if is_dram else ttnn.get_l1_alignment()
+    grid = mc.shard_spec.grid if mc.shard_spec is not None else mc.nd_shard_spec.grid
+    cores = ttnn.corerange_to_cores(grid, None, True)
+    region_bytes = out.spec.compute_consumed_memory_bytes_per_bank(align, len(cores))
+    stride = out.buffer_aligned_page_size()
+    assert region_bytes % stride == 0, f"g6_ones: bank region {region_bytes} B is not whole pages of {stride} B"
+    region_pages = region_bytes // stride
+    if is_dram:
+        bank_ids = [core.x for core in cores]
+        assert all(core.y == 0 for core in cores), "g6_ones: DRAM shard grid is not one row of banks"
+        return ADDR_DRAM_REGION, grid, bank_ids, region_pages
+    return ADDR_LOCAL_REGION, grid, [], region_pages
+
+
 def _build(device, out, grid_size, num_pages, page_size_bytes):
-    # Bank-slot stride of one output page: the buffer's aligned page size. In TILE it equals the
-    # tile size; in ROW_MAJOR a page is one row of the last dim and may be shorter than its slot.
-    # The source region is one slot, the NoC write is the logical page_size_bytes.
-    source_bytes = _div_up(out.buffer_aligned_page_size(), ttnn.get_dram_alignment()) * ttnn.get_dram_alignment()
-    all_cores, assignment, n_g1, pages_g1, pages_g2 = _work_assignment(grid_size, num_pages)
-    # Write chunk: whole DRAM-alignment units (keeps NoC src/dst alignment), clamped to one slot.
-    align = ttnn.get_dram_alignment()
-    max_core_pages = max(core_pages for _, _, core_pages in assignment)
-    use_chunk = WRITE_CHUNK_BYTES is not None and max_core_pages <= WRITE_CHUNK_MAX_CORE_PAGES
-    write_chunk_bytes = _div_up(WRITE_CHUNK_BYTES, align) * align if use_chunk else source_bytes
-    write_chunk_bytes = max(align, min(write_chunk_bytes, source_bytes))
-    # Per-writer source region: one chunk when chunking, else SOURCE_PAGES page slots.
-    fill_bytes = write_chunk_bytes if write_chunk_bytes < source_bytes else SOURCE_PAGES * source_bytes
-    bank_major = BANK_MAJOR and page_size_bytes == source_bytes
+    mc = out.memory_config()
+    is_dram = mc.buffer_type == ttnn.BufferType.DRAM
+    head_bytes, head_word = HEAD.get(out.dtype, (0, 0))
+    one_word = ONE_WORD[out.dtype]
+    # Address stride of one page: the buffer's aligned page size. In TILE it equals the tile size;
+    # in ROW_MAJOR a page is one row of the last dim and may be shorter than its slot.
+    stride = out.buffer_aligned_page_size()
+    align = max(ttnn.get_dram_alignment(), ttnn.get_l1_alignment())
+    bank_ids = []
+    region_pages = 0
+    if mc.is_sharded():
+        mode, region_grid, bank_ids, region_pages = _region_plan(device, out)
+        page_size_bytes = stride  # a region is written slot by slot, alignment padding included
+    else:
+        mode = ADDR_ACCESSOR
+
+    if mode == ADDR_LOCAL_REGION:
+        all_cores = region_grid
+        n_g1, pages_g1, pages_g2 = 0, region_pages, region_pages
+        max_core_pages = region_pages
+    else:
+        work_pages = region_pages * len(bank_ids) if mode == ADDR_DRAM_REGION else num_pages
+        all_cores, assignment, n_g1, pages_g1, pages_g2 = _work_assignment(grid_size, work_pages)
+        max_core_pages = max(core_pages for _, _, core_pages in assignment)
+
+    # Write chunk: whole alignment units (keeps NoC src/dst alignment), clamped to one page slot.
+    # Chunking only for a uniform pattern on the interleaved path (a block-float slot is patterned).
+    slot = _round_up(stride, align)
+    use_chunk = (
+        mode == ADDR_ACCESSOR
+        and head_bytes == 0
+        and WRITE_CHUNK_BYTES is not None
+        and max_core_pages <= WRITE_CHUNK_MAX_CORE_PAGES
+    )
+    write_chunk_bytes = _round_up(WRITE_CHUNK_BYTES, align) if use_chunk else slot
+    write_chunk_bytes = max(align, min(write_chunk_bytes, slot))
+    if write_chunk_bytes < slot:
+        fill_bytes = write_chunk_bytes
+    elif mode == ADDR_ACCESSOR:
+        fill_bytes = SOURCE_PAGES * slot
+    else:
+        # Region: whole slots, enough to coalesce a run of up to REGION_SOURCE_BYTES.
+        source_pages = max(1, min(max_core_pages, REGION_SOURCE_BYTES // stride))
+        fill_bytes = source_pages * stride
+    if head_bytes:
+        assert slot == stride and fill_bytes % stride == 0, "g6_ones: block-float slot must be the page"
+    fill_bytes = _round_up(fill_bytes, align)
+    if head_bytes:
+        fill_bytes = _div_up(fill_bytes, stride) * stride
+    write_chunk_bytes = min(write_chunk_bytes, page_size_bytes) if mode != ADDR_ACCESSOR else write_chunk_bytes
+    bank_major = BANK_MAJOR and mode == ADDR_ACCESSOR and is_dram and page_size_bytes == stride
+    if mode == ADDR_ACCESSOR:
+        merge_kind = 1 if is_dram else 0
+    else:
+        merge_kind = 2
 
     cb_ones_source = ttnn.CBDescriptor(
         total_size=NUM_WRITERS * fill_bytes,
         core_ranges=all_cores,
         format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=CB_ONES_SOURCE, data_format=out.dtype, page_size=fill_bytes)
+            ttnn.CBFormatDescriptor(buffer_index=CB_ONES_SOURCE, data_format=ttnn.uint32, page_size=fill_bytes)
         ],
     )
 
     def writer_ct_args(writer_id):
         args = [
             CB_ONES_SOURCE,
-            ONE_WORD[out.dtype],
+            one_word,
+            head_bytes,
+            head_word,
             page_size_bytes,
-            source_bytes,
+            stride,
             fill_bytes,
             write_chunk_bytes,
             int(POSTED_WRITES),
@@ -136,6 +224,11 @@ def _build(device, out, grid_size, num_pages, page_size_bytes):
             pages_g1,
             pages_g2,
             0 if MAX_BLOCK_PAGES is None else MAX_BLOCK_PAGES,
+            mode,
+            merge_kind,
+            region_pages,
+            len(bank_ids),
+            *bank_ids,
         ]
         args.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
         return args
@@ -174,6 +267,7 @@ def knob_key():
         BANK_STAGGER,
         BANK_MAJOR,
         NUM_WRITERS,
+        REGION_SOURCE_BYTES,
     )
 
 
@@ -198,6 +292,8 @@ def get_program_descriptor_entry(device, out):
         page_size_bytes,
         out.dtype,
         out.layout,
+        out.memory_config(),
+        tuple(out.padded_shape),
     ) + knob_key()
     entry = _DESCRIPTOR_CACHE.get(key)
     if entry is None:

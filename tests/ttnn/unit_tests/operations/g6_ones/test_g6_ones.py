@@ -128,29 +128,43 @@ def test_g6_ones_cache_order(device):
         ttnn.deallocate(out)
 
 
+# Refinement 5: g6_ones takes every call ttnn.ones takes (any rank, zero volume, L1, sharded, no device)
+# and raises what ttnn.ones raises otherwise: TypeError for an argument its binding cannot convert,
+# RuntimeError for a spec that cannot be stored. Full replay against ttnn.ones: test_g6_ones_ttnn_calls.py.
 @pytest.mark.parametrize(
     "shape",
-    [(32, 128), (1, 1, 1, 1, 32), (1, 0, 32), (1, -1, 32), (1, 1.5, 32), "1,1,32,128", None],
-    ids=["rank2", "rank5", "zero", "negative", "float", "string", "none"],
+    [(1, -1, 32), (1, 1.5, 32), "1,1,32,128", None, 32],
+    ids=["negative", "float", "string", "none", "int"],
 )
 def test_g6_ones_rejects_bad_shape(device, expect_error, shape):
-    with expect_error((ValueError, RuntimeError), ""):
+    with expect_error(TypeError, ""):
         g6_ones(shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
 
 
 def test_g6_ones_rejects_bad_dtype_and_layout(device, expect_error):
-    with expect_error((ValueError, RuntimeError), ""):
+    with expect_error(TypeError, ""):
         g6_ones([1, 1, 32, 128], dtype=torch.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    with expect_error((ValueError, RuntimeError), ""):
+    with expect_error(TypeError, ""):
         g6_ones([1, 1, 32, 128], dtype=ttnn.bfloat16, layout="TILE", device=device)
+    with expect_error(RuntimeError, ""):
+        g6_ones([1, 1, 32, 128], dtype=ttnn.bfloat8_b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
 
 def test_g6_ones_rejects_bad_memory_config(device, expect_error):
-    for mc in (ttnn.L1_MEMORY_CONFIG, ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG):
-        with expect_error((ValueError, RuntimeError), ""):
-            g6_ones([1, 1, 32, 128], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
+    # L1_HEIGHT_SHARDED_MEMORY_CONFIG carries no shard spec: ttnn.ones raises RuntimeError for it.
+    with expect_error(RuntimeError, ""):
+        g6_ones(
+            [1, 1, 32, 128],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG,
+        )
+    with expect_error(TypeError, ""):
+        g6_ones([1, 1, 32, 128], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config="L1")
 
 
-def test_g6_ones_rejects_bad_device(expect_error):
-    with expect_error((ValueError, RuntimeError), ""):
-        g6_ones([1, 1, 32, 128], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=None)
+def test_g6_ones_without_device_is_host():
+    out = g6_ones([1, 1, 32, 128], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=None)
+    assert not ttnn.is_tensor_storage_on_device(out)
+    assert torch.equal(ttnn.to_torch(out), torch.ones((1, 1, 32, 128), dtype=torch.bfloat16))

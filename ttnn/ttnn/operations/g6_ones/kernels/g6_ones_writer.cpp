@@ -15,6 +15,16 @@
 //                        coalesced into one NoC write of up to fill_bytes (the source size).
 //                        One completion barrier per block.
 //
+// Address modes (Refinement 5): the "page" of the walk is mapped to a destination by addr_mode:
+//   0 (interleaved, DRAM or L1): page id -> TensorAccessor (bank-interleaved), work split over the grid.
+//   1 (DRAM-sharded / ND-sharded DRAM): the buffer is region_pages slots of stride_bytes at dst_addr in
+//     each DRAM bank of the shard grid; walk page p -> bank bank_ids[p / region_pages], slot
+//     p % region_pages. Every slot of each bank's allocation is filled (shard padding included).
+//   2 (L1-sharded / ND-sharded L1): each core of the shard grid fills its own resident region
+//     (region_pages slots at dst_addr in its own L1) — no work split, no remote bank.
+// Pattern: every slot is head_bytes of head_word followed by one_word (head_bytes = 64 B of shared
+// exponents for bfloat8_b / bfloat4_b tiles, 0 otherwise).
+//
 // Walk order: walk index w -> page. Linear (bank_major = 0): start_page + (w + rotation) % core_pages.
 // Bank-major (R-bankrun): the walk index q = start_page + w enumerates pages bank by bank
 // (bank 0 rows 0.., bank 1 rows 0.., ...), so a core's range is long runs of same-bank pages that
@@ -28,7 +38,7 @@
 // dataflow_kernel_lib::fill_l1_range<4>. The helper issues one volatile store per loop iteration
 // with no unrolling; on c3 (1-2 pages per core) that fill sits on the critical path ahead of every
 // write and measured ~0.2-0.4 us slower per 4 KB than the unrolled loop. The unrolled loop needs
-// n_bytes % 32 == 0, which the DRAM-aligned slot / chunk sizes guarantee (static_assert below).
+// n_bytes % 4 == 0; a tail shorter than 32 B is stored word by word.
 
 #include <cstdint>
 
@@ -36,8 +46,9 @@
 
 FORCE_INLINE void fill_words_unrolled8(uint32_t addr, uint32_t n_bytes, uint32_t word) {
     volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+    volatile tt_l1_ptr uint32_t* const end8 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr + (n_bytes & ~31u));
     volatile tt_l1_ptr uint32_t* const end = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr + n_bytes);
-    for (; p < end; p += 8) {
+    for (; p < end8; p += 8) {
         p[0] = word;
         p[1] = word;
         p[2] = word;
@@ -46,6 +57,9 @@ FORCE_INLINE void fill_words_unrolled8(uint32_t addr, uint32_t n_bytes, uint32_t
         p[5] = word;
         p[6] = word;
         p[7] = word;
+    }
+    for (; p < end; ++p) {
+        *p = word;
     }
 }
 
@@ -67,61 +81,109 @@ FORCE_INLINE uint32_t bank_major_page(uint32_t q) {
     return row * NUM_DRAM_BANKS + bank;
 }
 
+constexpr uint32_t ADDR_ACCESSOR = 0;
+constexpr uint32_t ADDR_DRAM_REGION = 1;
+constexpr uint32_t ADDR_LOCAL_REGION = 2;
+
 void kernel_main() {
     constexpr uint32_t cb_ones_source = get_compile_time_arg_val(0);
     constexpr uint32_t one_word = get_compile_time_arg_val(1);
-    constexpr uint32_t page_size_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t source_bytes = get_compile_time_arg_val(3);  // bank-slot stride of one page
-    constexpr uint32_t fill_bytes = get_compile_time_arg_val(4);    // this writer's source region
-    constexpr uint32_t unit_bytes = get_compile_time_arg_val(5);    // write unit (chunk, <= page)
-    constexpr bool posted_writes = get_compile_time_arg_val(6) != 0;
-    constexpr bool bank_stagger = get_compile_time_arg_val(7) != 0;
-    constexpr bool bank_major = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t num_pages_total = get_compile_time_arg_val(9);
-    constexpr uint32_t writer_id = get_compile_time_arg_val(10);
-    constexpr uint32_t num_writers = get_compile_time_arg_val(11);
+    constexpr uint32_t head_bytes = get_compile_time_arg_val(2);  // per slot (bfp exponent section)
+    constexpr uint32_t head_word = get_compile_time_arg_val(3);
+    constexpr uint32_t page_size_bytes = get_compile_time_arg_val(4);  // write length of one page
+    constexpr uint32_t stride_bytes = get_compile_time_arg_val(5);     // address stride of one page
+    constexpr uint32_t fill_bytes = get_compile_time_arg_val(6);       // this writer's source region
+    constexpr uint32_t unit_bytes = get_compile_time_arg_val(7);       // write unit (chunk, <= page)
+    constexpr bool posted_writes = get_compile_time_arg_val(8) != 0;
+    constexpr bool bank_stagger = get_compile_time_arg_val(9) != 0;
+    constexpr bool bank_major = get_compile_time_arg_val(10) != 0;
+    constexpr uint32_t num_pages_total = get_compile_time_arg_val(11);
+    constexpr uint32_t writer_id = get_compile_time_arg_val(12);
+    constexpr uint32_t num_writers = get_compile_time_arg_val(13);
     // Work split (no per-core runtime args): every core derives its page range from its logical
     // coordinates and these constants of ttnn.split_work_to_cores(row_wise=True).
-    constexpr uint32_t grid_x = get_compile_time_arg_val(12);
-    constexpr uint32_t n_g1 = get_compile_time_arg_val(13);  // first n_g1 row-major cores own pages_g1
-    constexpr uint32_t pages_g1 = get_compile_time_arg_val(14);
-    constexpr uint32_t pages_g2 = get_compile_time_arg_val(15);         // the remaining cores own pages_g2
-    constexpr uint32_t max_block_pages = get_compile_time_arg_val(16);  // 0 = whole core range
-    constexpr auto out_args = TensorAccessorArgs<17>();
+    constexpr uint32_t grid_x = get_compile_time_arg_val(14);
+    constexpr uint32_t n_g1 = get_compile_time_arg_val(15);  // first n_g1 row-major cores own pages_g1
+    constexpr uint32_t pages_g1 = get_compile_time_arg_val(16);
+    constexpr uint32_t pages_g2 = get_compile_time_arg_val(17);         // the remaining cores own pages_g2
+    constexpr uint32_t max_block_pages = get_compile_time_arg_val(18);  // 0 = whole core range
+    constexpr uint32_t addr_mode = get_compile_time_arg_val(19);
+    constexpr uint32_t merge_kind = get_compile_time_arg_val(20);    // 0 none, 1 DRAM-interleaved rows, 2 region
+    constexpr uint32_t region_pages = get_compile_time_arg_val(21);  // slots per bank region (modes 1, 2)
+    constexpr uint32_t num_region_banks = get_compile_time_arg_val(22);
+    constexpr uint32_t bank_ids_offset = 23;  // num_region_banks DRAM bank ids (mode 1)
+    constexpr auto out_args = TensorAccessorArgs<bank_ids_offset + num_region_banks>();
 
     constexpr uint32_t units_per_page = (page_size_bytes + unit_bytes - 1) / unit_bytes;
-    // Pages of the walk may merge into one write only if a page fills its whole bank slot.
-    constexpr bool pages_can_merge = page_size_bytes == source_bytes && fill_bytes > page_size_bytes;
-    static_assert(fill_bytes % 32 == 0, "fill must be whole 32 B groups (DRAM-aligned slot/chunk)");
+    // Pages of the walk may merge into one write only if a page fills its whole stride.
+    constexpr bool pages_can_merge = merge_kind != 0 && page_size_bytes == stride_bytes && fill_bytes > page_size_bytes;
+    static_assert(fill_bytes % 4 == 0, "fill must be whole words");
     static_assert(fill_bytes >= unit_bytes, "source must hold one write unit");
+    static_assert(head_bytes == 0 || fill_bytes % stride_bytes == 0, "patterned source must be whole slots");
 
     // dst_addr is the only per-call value: one common runtime arg shared by every core.
     const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
-    // Same split as ttnn.split_work_to_cores(num_cores_to_corerangeset(n, grid, row_wise=True)):
-    // core index = row-major position from (0, 0); the first n_g1 cores take pages_g1 pages each.
-    const uint32_t core_idx = static_cast<uint32_t>(get_relative_logical_y()) * grid_x + get_relative_logical_x();
     uint32_t start_page, core_pages;
-    if (core_idx < n_g1) {
-        core_pages = pages_g1;
-        start_page = core_idx * pages_g1;
+    uint32_t core_idx = 0;
+    if constexpr (addr_mode == ADDR_LOCAL_REGION) {
+        // Every shard core fills its own whole resident region.
+        start_page = 0;
+        core_pages = region_pages;
     } else {
-        core_pages = pages_g2;
-        start_page = n_g1 * pages_g1 + (core_idx - n_g1) * pages_g2;
+        // Same split as ttnn.split_work_to_cores(num_cores_to_corerangeset(n, grid, row_wise=True)):
+        // core index = row-major position from (0, 0); the first n_g1 cores take pages_g1 pages each.
+        core_idx = static_cast<uint32_t>(get_relative_logical_y()) * grid_x + get_relative_logical_x();
+        if (core_idx < n_g1) {
+            core_pages = pages_g1;
+            start_page = core_idx * pages_g1;
+        } else {
+            core_pages = pages_g2;
+            start_page = n_g1 * pages_g1 + (core_idx - n_g1) * pages_g2;
+        }
     }
     uint32_t block_pages = core_pages;
     if constexpr (max_block_pages != 0) {
         block_pages = max_block_pages > core_pages ? core_pages : max_block_pages;
     }
 
-    // Address with the aligned slot stride (source_bytes): an RM row page may be shorter than its
-    // bank slot, so the logical page size is only the write length, never the stride.
-    const auto out_accessor = TensorAccessor(out_args, dst_addr, source_bytes);
+    // Address with the aligned stride: an RM row page may be shorter than its bank slot, so the
+    // logical page size is only the write length, never the stride.
+    const auto out_accessor = TensorAccessor(out_args, dst_addr, stride_bytes);
+    auto dst_of = [&](uint32_t page, uint32_t off) -> uint64_t {
+        if constexpr (addr_mode == ADDR_ACCESSOR) {
+            return out_accessor.get_noc_addr(page, off);
+        } else if constexpr (addr_mode == ADDR_DRAM_REGION) {
+            const uint32_t b = page / region_pages;
+            const uint32_t slot = page - b * region_pages;
+            return get_noc_addr_from_bank_id<true>(
+                kernel_compile_time_args[bank_ids_offset + b], dst_addr + slot * stride_bytes + off);
+        } else {
+            return get_noc_addr(dst_addr + page * stride_bytes + off);
+        }
+    };
+    // nxt directly follows cur in the destination address space.
+    auto contiguous = [&](uint32_t cur, uint32_t nxt) -> bool {
+        if constexpr (merge_kind == 1) {
+            return nxt == cur + NUM_DRAM_BANKS;
+        } else if constexpr (merge_kind == 2) {
+            return nxt == cur + 1 && (nxt % region_pages) != 0;
+        } else {
+            return false;
+        }
+    };
 
     // ---- make_ones_source ----
     const uint32_t src_addr = get_write_ptr(cb_ones_source) + writer_id * fill_bytes;
     {
         DeviceZoneScopedN("writer_fill");
-        fill_words_unrolled8(src_addr, fill_bytes, one_word);
+        if constexpr (head_bytes == 0) {
+            fill_words_unrolled8(src_addr, fill_bytes, one_word);
+        } else {
+            for (uint32_t slot = src_addr; slot < src_addr + fill_bytes; slot += stride_bytes) {
+                fill_words_unrolled8(slot, head_bytes, head_word);
+                fill_words_unrolled8(slot + head_bytes, stride_bytes - head_bytes, one_word);
+            }
+        }
         // Read back the last stored word through a volatile pointer so the RISC stores have
         // landed in L1 before the NoC engine reads the region (design risk K2).
         volatile tt_l1_ptr uint32_t* last =
@@ -132,7 +194,7 @@ void kernel_main() {
 
     // ---- store_block over this writer's unit range ----
     DeviceZoneScopedN("writer_write");
-    const uint32_t rotation = (bank_stagger && !bank_major) ? (core_idx % core_pages) : 0;
+    const uint32_t rotation = (bank_stagger && !bank_major && addr_mode == ADDR_ACCESSOR) ? (core_idx % core_pages) : 0;
     auto page_of = [&](uint32_t w) -> uint32_t {
         if constexpr (bank_major) {
             return bank_major_page<num_pages_total>(start_page + w);
@@ -150,7 +212,7 @@ void kernel_main() {
     uint32_t page = page_of(w);
     while (u < u_end) {
         const uint32_t off = c * unit_bytes;
-        const uint64_t dst = out_accessor.get_noc_addr(page, off);
+        const uint64_t dst = dst_of(page, off);
         uint32_t bytes = (page_size_bytes - off < unit_bytes) ? page_size_bytes - off : unit_bytes;
         // advance one unit
         ++u;
@@ -160,10 +222,10 @@ void kernel_main() {
             if (u < u_end) {
                 const uint32_t next = page_of(w);
                 if constexpr (pages_can_merge) {
-                    // coalesce whole following pages while bank-contiguous and the source holds them
+                    // coalesce whole following pages while contiguous and the source holds them
                     uint32_t cur = page;
                     uint32_t nxt = next;
-                    while (nxt == cur + NUM_DRAM_BANKS && bytes + page_size_bytes <= fill_bytes && u < u_end &&
+                    while (contiguous(cur, nxt) && bytes + page_size_bytes <= fill_bytes && u < u_end &&
                            (u % block_units) != 0 && units_per_page == 1) {
                         bytes += page_size_bytes;
                         ++u;

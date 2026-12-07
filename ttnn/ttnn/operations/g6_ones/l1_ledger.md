@@ -6,6 +6,8 @@ Schema: `.claude/references/l1-footprint-discipline.md`. Blocking axes: `page` (
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | `cb_ones_source` | R4: `num_writers` (default 2) disjoint regions × `fill_bytes` (= `write_chunk_bytes` when chunked, else `source_pages` ×) `source_bytes` = align_up(buffer_aligned_page_size, dram_alignment)` (R2: the bank-slot stride; equals the tile size in TILE, the aligned row in RM) | 1 page: every output page holds the same bytes, so one resident page is the source of every write; capacity = live set at Phase 0 | `{page: streams → 1 (identical content, re-read per write), in_page: spans → page_size_bytes}` | `dtype` of the output (bfloat16 Phase 0). Dataflow-only payload, never unpacked or packed, so no DEST-width rule applies (no compute kernel, no `fp32_dest_acc_en`) | writer (R4: each of the `num_writers` writer instances — BRISC and NCRISC — fills only its own region, so each region has one producer and one consumer; RISC stores: an 8-way unrolled store loop since R3; only the first `write_chunk_bytes` are filled when the R3 chunk gate is on, i.e. ≤ `WRITE_CHUNK_MAX_CORE_PAGES` pages per core, and every page goes out as ⌈page/chunk⌉ writes from that region) | writer (its own NoC writes read the region) | whole writer kernel; filled once, read-only afterwards | Only buffer in the op, so nothing to share with. It cannot be removed: a NoC write needs an L1 source, and no output CB / DEST tile exists that it could pack into instead |
 
+R5: in the sharded address modes (`addr_mode` 1 = DRAM-sharded, 2 = L1-sharded), each writer's region holds `fill_bytes = min(core_pages, REGION_SOURCE_BYTES // stride) × stride`. With the defaults that is at most 8 KB per writer (16 KB per core), so writes of whole slots coalesce. On the L1-interleaved path the bank stride is the buffer's aligned page size (16 B L1 alignment), while the source slot stays aligned to 64 B. Block-float sources are whole patterned slots (a 64 B exponent head per tile). The CB page format is uint32 for every dtype: it is a dataflow-only byte source. Shares with: nothing; the output region cannot be the source, because a NoC write needs a filled source before the region exists.
+
 ## Symbol table
 
 | Symbol | Bound | Predicate establishing it |
@@ -24,6 +26,8 @@ Schema: `.claude/references/l1-footprint-discipline.md`. Blocking axes: `page` (
 |--------|----------------|---------------|--------------------------|
 | out | 1 (write only) | every page is written exactly once, from a per-core L1 source; no clearing pass and no read-back | 0 |
 | (source of ones) | 0 | made in each core's L1 by RISC stores, never read from DRAM | 0 (no multicast: each core fills its own) |
+
+R5 sharded outputs: each bank's whole allocation (`compute_consumed_memory_bytes_per_bank`, shard padding included) is written once. L1-sharded writes are core-local (0 NoC hops, 0 DRAM). DRAM-sharded writes are one write per byte of each bank region. L1-interleaved writes go to the L1 banks instead of DRAM. Reads are still 0.
 
 Total per call, per device: DRAM writes = `num_pages × page_size_bytes`. c1: 8 192 B; c2: 3 145 728 B; c3: 655 360 B (20 480 B logical; the rest is tile padding the TILE layout imposes); c4: 4 096 B. DRAM reads = 0. NoC core-to-core = 0. L1 stores = `source_bytes` per active core.
 

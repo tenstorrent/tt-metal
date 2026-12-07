@@ -128,3 +128,48 @@
 | no helper covers this (DRAM page writer from a constant L1 source) | capability | no kernel_lib dataflow helper writes pages to DRAM from a fixed source region; raw `noc_async_write` + `TensorAccessor` (unchanged this round) | n/a | n/a | g6_ones_writer.cpp (store loop) |
 
 No new bypass was added in Perf 1.
+
+
+## Refinement 5 — g6_ones answers every ttnn.ones call itself
+- Date: 2026-12-07
+- What was done:
+  - **Signature and defaults** match `ttnn.ones(shape, dtype=None, layout=None, device=None, memory_config=None)`.
+    - It takes positional and keyword forms.
+    - The shape may be a list, tuple, `ttnn.Shape` or `torch.Size` of ints (bool accepted), at any rank 0–6, and zero volume is accepted.
+    - `dtype` defaults to bfloat16. `layout` defaults to ROW_MAJOR, or TILE for bfloat8_b/bfloat4_b. `memory_config` defaults to DRAM interleaved.
+    - `queue_id` is honoured as in FastOperation.
+    - Errors match stock's kind: TypeError where the binding cannot convert an argument (int shape, float or negative dim, torch dtype, a sixth positional, unknown kwargs, and `out`/`output_tensor`/`optional_tensor`, which stock also rejects). RuntimeError comes from the same TensorSpec checks (bfp in ROW_MAJOR, a sharded config without a shard spec).
+  - **No device**: the op returns the host tensor stock returns (`from_torch` of torch ones; host-only, as the Goal allows).
+  - **Zero volume**: the op allocates and launches no program.
+  - **Dtypes**: all 9 dtypes ttnn.ones takes are in SUPPORTED (bf16, fp32, bfp8_b, bfp4_b, uint8, uint16, uint32, int32, int8).
+    - The new patterns are stored words: uint16 0x00010001, (u)int8 0x01010101, and int32 1.
+    - Block-float tiles store a 64 B exponent head (0x7F) followed by mantissas (bfp8 0x40, bfp4 0x44). The kernel fills a head + body per slot.
+  - **Memory configs** add L1 interleaved, height/width/block/ND sharded in L1, and sharded/ND sharded in DRAM.
+    - The one writer kernel gained an `addr_mode`. Mode 0 is the interleaved TensorAccessor path, now for DRAM or L1; it splits the aligned page stride from the source slot. Mode 1 is DRAM sharded: per-bank regions with the bank ids from the shard grid, split across the grid. Mode 2 is L1 sharded: each shard core fills its own resident region with local writes, with no accessor and no work split.
+    - Region writes coalesce up to `REGION_SOURCE_BYTES` (8 KB, a knob in `knob_key`).
+  - **Graph capture / python-io** records a call under `ttnn.ones` (`TRACE_NAME`), so ttnn's graph-report tests read the same with the op switched in.
+  - Reused: the writer kernel, work split, chunk gate, descriptor cache and call cache. Added: address modes, head pattern, merge predicate per mode, host path and normalization.
+- Accuracy achieved: exact (bit-identical to `ttnn.ones` readback) on every case of `test_g6_ones_ttnn_calls.py`.
+- Golden test progress: 20/20 (test_golden 16/16, test_regression 4/4)
+- Issues encountered: the first build divided by zero at compile time in the merge predicate when `region_pages == 0` (L1-interleaved path); the predicate is now `if constexpr`-gated per mode.
+- Tests added: `test_g6_ones_ttnn_calls.py`, 128 cases. It replays the refusal-file forms and the ttnn test calls they come from, plus the call styles; the grid of 9 dtypes × 2 layouts × DRAM/L1 × 2 shapes; ranks 0–6 and zero volume; 13 sharded configs; and 12 rejected calls, each compared against `ttnn.ones`. In `test_g6_ones.py`, the rejection tests were updated to the ttnn.ones contract: rank 2/5, zero volume and L1 are now accepted, a host result comes back without a device, and the error kinds follow stock. A/B bench: `_ab_stock_bench.py` + `perf_experiments/r5_stock_ab/parse_ab.py`.
+- ttnn's own tests with the op switched in through a shim that counts refusals: `test_creation.py::test_ones`, `test_manual_seed.py`, `test_math.py` and `test_graph_report.py` give 267 passed and 0 refusals across 19 calls.
+- A/B vs stock (device kernel ns, median of 11, same session; op / stock):
+
+| case | op | stock | stock programs/call |
+|---|---|---|---|
+| c1 bf16 TILE DRAM 4 tiles | 690 | — | 0 |
+| c2 bf16 TILE DRAM 1536 tiles | 9635 | 17134 | 1 (Unary) |
+| c3 fp32 TILE DRAM h1 160 tiles | 2461 | 4030 | 1 (Unary) |
+| c4 u32 RM DRAM 1 page | 725 | — | 0 |
+| bf16 TILE L1 1536 tiles | 3197 | 5708 | 1 (Unary) |
+| bfp8 TILE DRAM 1536 tiles | 5443 | — | 0 |
+| bfp4 TILE L1 1536 tiles | 1319 | — | 0 |
+| bf16 RM DRAM 1024² | 7264 | — | 0 |
+| u8 RM L1 1024² | 1549 | — | 0 |
+| int32 TILE DRAM 1024² | 14295 | — | 0 |
+| bf16 TILE L1 height-sharded 64 cores | 2420 | — | 0 |
+| bf16 TILE DRAM width-sharded 8 banks | 11628 | — | 0 |
+
+  Stock launches a program only for bf16/fp32 TILE, and there the op takes 0.56–0.61× stock's time. No case ties or loses. The prior cases c1–c4 are unchanged against Perf 1 (682 / 9784 / 2433 / 727 ns), within noise.
+- Finding (headroom, not a follow-up): the DRAM-sharded fill runs at about 180 GB/s against about 330 GB/s interleaved. Neighbouring cores walk the same bank, and a bank-interleaved region walk would spread them. Stock launches no program there.

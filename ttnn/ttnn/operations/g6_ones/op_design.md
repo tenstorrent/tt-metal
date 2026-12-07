@@ -250,3 +250,12 @@ No compute kernel exists, so `compute_kernel_hw_startup()` does not apply.
 | K8: mesh (R11) | single-device tests cannot see other chips | `allocate_tensor_on_device(..., mesh_device, ...)` + SPMD `ProgramDescriptor` overload of `generic_op` → same program on every device |
 | K9: zero-page core | `num_cores > num_pages` would give a core no work | `num_cores = min(grid_cores, ceil(num_pages/min_pages_per_core))`; kernel only placed on `all_cores` |
 | K10: forbidden shortcuts (R6, R10) | `ttnn.full`/`ttnn.ones`/`from_torch` give right values | entry point uses only `allocate_tensor_on_device` + `generic_op` with its own descriptor; no DRAM read in the kernel |
+
+## Refinement 5 — the ttnn.ones contract
+
+- **Arguments**: g6_ones takes ttnn.ones' signature and defaults: `(shape, dtype=None, layout=None, device=None, memory_config=None)`. Without a device it returns a host tensor. A zero-volume output launches no program.
+- **Address modes**: the one writer kernel maps each walk page to a destination by `addr_mode`:
+  - 0 = interleaved, DRAM or L1, through a TensorAccessor.
+  - 1 = DRAM sharded: per-bank regions of the shard grid, split over the worker grid.
+  - 2 = L1 sharded: each shard core fills its own resident region. The shard is the per-core block; it is never read through an accessor.
+- **Slot pattern**: each slot is `head_bytes` of `head_word` (the bfp exponent section) followed by `one_word`.
