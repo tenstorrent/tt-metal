@@ -190,7 +190,9 @@ def vae_all_gather(
             x = x.reshape(b, 1, h * w, c)
 
     if x.layout != ttnn.TILE_LAYOUT:
-        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)  # All gather requires tile layout
+        # All gather requires tile layout. runtime_shapes gives one tilize
+        # program for every row count of an interleaved DRAM input.
+        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_shapes=True)
 
     # NOTE: We can't use ping-pong persistent buffers because we run out of memory.
     # Single-buffered persistent buffers is a potential correctness issue, so we can't do that.
