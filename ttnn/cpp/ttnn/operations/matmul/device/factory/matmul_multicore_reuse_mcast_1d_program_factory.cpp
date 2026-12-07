@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
