@@ -42,7 +42,6 @@ from models.tt_dit.models.transformers.magi2.layer_kernels import (
     gate_mul_gseg,
     qk_norm_rope,
     qkv_heads_norm_rope,
-    route_weights,
     swiglu7,
 )
 from models.tt_dit.models.transformers.magi2.mhc_mix import mhc_mix, mhc_mix_sk
@@ -56,6 +55,7 @@ from models.tt_dit.models.transformers.magi2.mhc_stats import (
 from models.tt_dit.models.transformers.magi2.ops_magi2 import MHCSinkhorn
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
+from models.tt_dit.tests.models.magi2.common import device_topk
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import checkpoint_dir
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.check import assert_quality
@@ -129,11 +129,6 @@ def _tie_k_to_q(linear_qkv: torch.nn.Module, num_modality: int, gen, noise=0.15)
         w = linear_qkv.weight.view(num_modality, 3 * h * d, -1)
         src = w[:, : h * d].float()
         w[:, h * d : 2 * h * d] = (src + noise * src.std() * torch.randn(src.shape, generator=gen)).to(w.dtype)
-
-
-def _device_topk(moe, n: int) -> torch.Tensor:
-    """The device router's last top-k choice as [heads, n, k]."""
-    return tensor.to_torch(moe.last_indices, mesh_axes=[None, TP_AXIS, SP_AXIS, None])[0, :, :n].long()
 
 
 def _run_with_routing(core: torch.nn.Module, run, indices: torch.Tensor | None = None):
@@ -325,7 +320,7 @@ def test_preview_layer(mesh_device, layer_idx):
     out = tok.to_host(layer(tok.to_device(s), tok.rope, tok.masks, tok.n))
     run = lambda: tok.call_layer(torch_layer, s)  # noqa: E731
     if layer_idx in tm.MOE_LAYERS:
-        dev_idx = _device_topk(layer.mlp.moe_mlp, tok.n)
+        dev_idx = device_topk(layer.mlp.moe_mlp, tok.n)
         expected, _ = _run_with_routing(torch_layer.mlp.moe_mlp, run, dev_idx[:, tok.perm])
     else:
         expected = run()
@@ -347,7 +342,7 @@ def test_preview_block(mesh_device):
         layer.load_torch_state_dict(ref_layer.state_dict())
     s = _structured_hidden(tok.n, tm.HIDDEN * tm.MHC_STREAMS, gen).bfloat16()
     out = tok.to_host(block(tok.to_device(s), tok.rope, tok.masks, tok.n))
-    dev_idx = _device_topk(list(block.layers)[1].mlp.moe_mlp, tok.n)
+    dev_idx = device_topk(list(block.layers)[1].mlp.moe_mlp, tok.n)
     s1 = tok.call_layer(ref_layers[0], s).bfloat16()
     expected, _ = _run_with_routing(ref_layers[1].mlp.moe_mlp, lambda: tok.call_layer(ref_layers[1], s1),
                                     dev_idx[:, tok.perm])  # fmt: skip
@@ -766,7 +761,7 @@ def _swiglu7_ttnn(h: ttnn.Tensor) -> ttnn.Tensor:
 def test_layer_kernels(mesh_device, rows):
     """The fused layer kernels vs the ttnn chains they replace, bitwise: swiglu7 (also vs torch), the attention gate
     (full, per-head expanded, per-segment), q / k norm + RoPE (also with the head split and two segments), the
-    PreAdapter tail; the router tail after top-k vs torch at the fp32 bars."""
+    PreAdapter tail."""
     gen = torch.Generator().manual_seed(36)
     dev = lambda a, dtype=ttnn.bfloat16: _rep(mesh_device, a, dtype)  # noqa: E731
     sig = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
@@ -818,16 +813,6 @@ def test_layer_kernels(mesh_device, rows):
         bounds = [(0, split)] + ([(split, rows)] if split < rows else [])
         expected = [ttnn.slice(t, [0, 0, a, 0], [1, heads, b, d]) for a, b in bounds for t in (qn, kn, vh)]
         _bitwise(qkv_heads_norm_rope(qkv, heads, split, wq, wk, cos, sin_s, eps=eps, half=half), expected)
-
-    # router tail: 3 heads x 256 experts, top-6, scale 4.9
-    scores = ttnn.sigmoid(dev(torch.randn(1, 3, rows, 256, generator=gen) * 2, ttnn.float32))
-    bias = dev(torch.randn(1, 3, 1, 256, generator=gen) * 0.1, ttnn.float32)
-    _, idx = ttnn.topk(ttnn.add(scores, bias), k=6, dim=-1, sorted=True)
-    s_h, i_h = _host(scores).double(), _host(idx).long()[..., :6]
-    mask = torch.zeros_like(s_h).scatter_(-1, i_h, 1.0)
-    pr = s_h * mask
-    expected = pr / pr.sum(-1, keepdim=True).clamp(min=1e-12) * 4.9
-    assert_quality(expected, _host(route_weights(scores, idx, 6, 4.9)).double(), **FP32)
 
     # PreAdapter tail: (v * m0 + a * m1 + text) * keep + (noisy * e_t + m2 * e_0)
     ce = 2048
@@ -919,7 +904,7 @@ class _RealModel:
         run = lambda: rs.layer(ref_layer, s_ref, rope_ref)  # noqa: E731
         if i in tm.MOE_LAYERS:
             core = ref_layer.mlp.moe_mlp
-            given, _ = _run_with_routing(core, run, _device_topk(dev_layer.mlp.moe_mlp, seq.n)[:, rs.perm])
+            given, _ = _run_with_routing(core, run, device_topk(dev_layer.mlp.moe_mlp, seq.n)[:, rs.perm])
             assert_quality(given.float(), out, **ATTN)
             ref_out, _ = _run_with_routing(core, run)
             self.P._magi2_moe_registry.pop(core._moe_key, None)

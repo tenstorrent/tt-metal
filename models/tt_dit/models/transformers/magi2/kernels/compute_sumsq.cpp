@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 row sum of squares (router_kernel.row_sumsq), all fp32 SFPU arithmetic on bf16 inputs (squares exact):
+// MAGI-2 row sum of squares (eltwise_kernel.row_sumsq), all fp32 SFPU arithmetic on bf16 inputs (squares exact):
 // per row-tile, acc[t, c] = sum_k x[t, 32k + c]^2 (multiply, then addcmul acc + x * x), then the 32 columns summed
 // pairwise: acc transposed in dest (exact 32-bit transpose), rows 16-31 added onto 0-15, 8-15 onto 0-7, ... (raw row
 // copies + SFPU adds), row 0 transposed back to column 0. Output tile: column 0 = sum over the row (other columns are

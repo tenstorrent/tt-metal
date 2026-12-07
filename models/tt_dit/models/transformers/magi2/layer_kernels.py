@@ -10,7 +10,6 @@ same fp32 SFPU arithmetic (bit-identical to the chain):
   per-head gate in the reader, `_gseg` also reads the ring SDPA's per-segment outputs.
 - `qk_norm_rope`: per-head q / k RMSNorm and RoPE of a one-modality attention; `qkv_heads_norm_rope` also splits the
   qkv matmul output into heads and CFG segments.
-- `route_weights`: the MoE router's tail after top-k (mask, L1 normalisation, scale).
 - `embed_rows`: the preview PreAdapter's elementwise tail.
 """
 
@@ -377,89 +376,6 @@ def gate_mul_gseg(outs: list[ttnn.Tensor], g: ttnn.Tensor, head_tiles: int) -> t
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
     return _launch([a0, a1, g, res] if len(outs) == 2 else [a0, g, res], kernels, cbs, phash, [a0, a1, g], [res])
-
-
-RT_S, RT_M, RT_RAW, RT_D, RT_OUT, RT_PK = 0, 1, 2, 3, 16, 4
-
-
-def route_weights(scores: ttnn.Tensor, indices: ttnn.Tensor, k: int, scale: float, pack: bool = False) -> ttnn.Tensor:
-    """The MoE router's tail after ttnn.topk as one op: scores [1, h, S, E] fp32 (sigmoid of the logits), indices
-    [1, h, S, k] uint16 / uint32 TILE (top-k of scores + bias) -> fp32 [1, h, S, E] = scores * mask /
-    clamp(sum(scores * mask), 1e-12) * scale (mask: 1 at the top-k experts), the row sum in ttnn.sum's SFPU order.
-    pack: instead of the dense weights a [1, h, S, 2k] bf16 tile per row tile (the top-k ids, then their weights
-    rounded to bf16, nearest even), packed by the writer from the weight tiles in L1."""
-    import numpy as np
-
-    assert _ok(scores, ttnn.float32), (scores.dtype, scores.layout)
-    idx32 = indices.dtype in (ttnn.uint32, ttnn.int32)
-    assert (
-        (indices.dtype == ttnn.uint16 or idx32)
-        and indices.layout == ttnn.TILE_LAYOUT
-        and not indices.memory_config().is_sharded()
-    ), (indices.dtype, indices.layout, indices.memory_config())
-    E = scores.padded_shape[-1]
-    assert E == scores.shape[-1] and E % TILE == 0 and indices.padded_shape[-1] == TILE and k <= TILE
-    assert list(indices.padded_shape)[:-1] == list(scores.padded_shape)[:-1], (
-        indices.padded_shape,
-        scores.padded_shape,
-    )
-    units, et = _rows(scores) // TILE, E // TILE
-    device = scores.device()
-    if pack:
-        out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(scores.shape)[:-1] + [2 * k]), ttnn.bfloat16,
-                                             ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-    else:
-        out = ttnn.allocate_tensor_on_device(
-            scores.shape, ttnn.float32, ttnn.TILE_LAYOUT, device, scores.memory_config()
-        )
-    io = [scores, indices, out]
-    key = ("route", id(device), units, et, k, f32_bits(scale), idx32, pack) + tuple(
-        t.memory_config().buffer_type for t in io
-    )
-    hit = _PROGRAMS.get(key)
-    if hit is None:
-        grid = device.compute_with_storage_grid_size()
-        _, cores = _plan(units, grid)
-        wd = _work_defines(units, grid)
-        f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
-        cbs = [f(RT_S, 2 * et), f(RT_M, 2 * et), f(RT_RAW, 2), f(RT_D, 1), f(RT_OUT, 2 * et)]
-        if pack:  # the writer's private index tile + packed tile
-            cbs.append(ttnn.CBDescriptor(total_size=TILE * TILE * (4 if idx32 else 2) + BF16_TILE, core_ranges=cores,
-                                         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=RT_PK,
-                                         data_format=ttnn.bfloat16, page_size=BF16_TILE)]))  # fmt: skip
-        reader_ct = [RT_S, RT_M, RT_RAW, et, k, E, TILE * TILE * (4 if idx32 else 2)]
-        reader_ct += ttnn.TensorAccessorArgs(scores).get_compile_time_args()
-        reader_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
-        writer_ct = [RT_OUT, et, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-        if pack:
-            writer_ct = [RT_OUT, RT_PK, et, k, TILE * TILE * (4 if idx32 else 2)]
-            writer_ct += ttnn.TensorAccessorArgs(indices).get_compile_time_args()
-            writer_ct += ttnn.TensorAccessorArgs(out).get_compile_time_args()
-        fmax = float(np.finfo(np.float32).max)
-        compute_ct = [RT_S, RT_M, RT_D, RT_OUT, et, f32_bits(1e-12), f32_bits(fmax), f32_bits(scale)]
-        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
-        cfg.dst_full_sync_en = True
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (RT_S, RT_M, RT_D):
-            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cfg.unpack_to_dest_mode = modes
-        kernels = [
-            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_route.cpp"), core_ranges=cores,
-                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0], config=ttnn.ReaderConfigDescriptor(),
-                                  defines=wd + [("RT_IDX32", str(int(idx32)))]),
-            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_route_pack.cpp" if pack else "writer_mhc_mix.cpp"),
-                                  core_ranges=cores, compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(),
-                                  common_runtime_args=[0, 0] if pack else [0], config=ttnn.WriterConfigDescriptor(),
-                                  defines=wd + [("RT_IDX32", str(int(idx32)))]),
-            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_route.cpp"), core_ranges=cores,
-                                  compile_time_args=compute_ct, runtime_args=ttnn.RuntimeArgs(), config=cfg,
-                                  defines=wd),
-        ]  # fmt: skip
-        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686342 << 32)
-        hit = _PROGRAMS[key] = (kernels, cbs, phash)
-    kernels, cbs, phash = hit
-    return _launch(io, kernels, cbs, phash, [scores, indices], [indices, out] if pack else [out])
 
 
 EM_IN, EM_MB, EM_RV, EM_RAW, EM_OUT = 0, 1, 2, 3, 16

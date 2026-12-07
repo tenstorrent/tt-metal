@@ -7,14 +7,15 @@
 
 12 heads x 256 experts (256 -> 1280 -> 256, swiglu7), sigmoid router with expert bias, top-6, L1-normalised, x4.9,
 beside a shared expert and a per-modality shared expert (1280 each). Mesh: heads over TP (3 per device), each head's
-experts over SP (32 per device, plus a copy of the previous SP device's 32 for balancing, see ring2.py). Per call
-every device:
-  1. routes its own rows: router scores on the matrix unit at fp32 accuracy (router_kernel.router_scores), top-6, and
-     the normalised weights packed with the expert ids (layer_kernels.route_weights);
-  2. all-gathers its head group's x rows and packed routing over SP;
-  3. builds the routing index of the experts that run on it this call (ring2.routing_index);
-  4. runs those experts on their rows (ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe);
-  5. sums each (head, row)'s expert outputs times its routing weights (ring2.combine) and reduce-scatters over SP.
+experts over SP (32 per device, plus a copy of the previous SP device's 32 for ring balancing). Per call every device
+(ops of ttnn.experimental.deepseek_prefill):
+  1. routes its own rows at fp32 accuracy (moe_router_packed: top-6 ids and weights as one tile tensor) and packs its
+     x rows into tile pages (moe_pack_rows);
+  2. all-gathers the routing over SP, then builds the routing index of the experts that run on it this call while x is
+     all-gathered (moe_routing_index_all_gather);
+  3. runs those experts on their rows (per_core_routed_expert_moe);
+  4. sums each (head, row)'s expert outputs times its routing weights and reduce-scatters over SP
+     (moe_routed_combine_reduce_scatter).
 The layer output is one matmul over [MoE heads | shared hidden | modality-masked hidden] (K-concatenated) and the
 stacked merge / shared fc2 / modality fc2 weights, summed over TP.
 """
@@ -26,23 +27,22 @@ import torch
 import ttnn
 
 from ....layers.module import Module, Parameter
-from . import ring2
+from ....utils import tensor
 from .eltwise_kernel import moe_kcat
-from .layer_kernels import route_weights
 from .layers_magi2 import (
     MagiLinear,
     MeshLayout,
     MultiModalityRMSNorm,
     all_gather,
     deinterleave_perm,
-    reduce_scatter,
     swiglu7_halves,
     to_bf16,
 )
-from .router_kernel import gate_pieces, router_scores
 
 HIDDEN = 3072
 EXPERT_BLOCK = 128  # hidden columns per gate / up weight block of the expert op (contiguous per expert)
+
+moe_ops = ttnn.experimental.deepseek_prefill
 
 
 def _compute_config(device, fidelity) -> ttnn.DeviceComputeKernelConfig:
@@ -51,10 +51,20 @@ def _compute_config(device, fidelity) -> ttnn.DeviceComputeKernelConfig:
     )
 
 
+def _sp_sharded(layout: MeshLayout, t: torch.Tensor) -> ttnn.Tensor:
+    """Host [sp, ...] int32 -> per SP device its row as uint32 row-major (replicated over TP)."""
+    dev = layout.mesh_device
+    dims = [None, None]
+    dims[layout.sp_axis] = 0
+    return ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                           mesh_mapper=ttnn.ShardTensor2dMesh(dev, mesh_shape=tuple(dev.shape), dims=dims))  # fmt: skip
+
+
 class CoreMultiHeadMoE(Module):
     """The routed experts of one MoE layer: 12 heads x 256 experts. Weights load as the reference's (router gate,
     expert bias, W_gate / W_up / W_down); the expert op's layout (own and previous SP group per head, gate / up
-    blocked) and the router's gate pieces are derived on device by `prepare`."""
+    blocked) and the router's gate pieces are derived by `prepare`."""
 
     def __init__(self, layout: MeshLayout, *, num_heads: int = 12, num_experts: int = 256, d: int = 256,
                  inter: int = 1280, top_k: int = 6, route_scale: float = 4.9):  # fmt: skip
@@ -62,7 +72,7 @@ class CoreMultiHeadMoE(Module):
         self.layout = layout
         self.num_heads, self.num_experts, self.d, self.inter = num_heads, num_experts, d, inter
         self.top_k, self.route_scale = top_k, route_scale
-        assert num_heads % layout.tp == 0 and num_experts == ring2.SLOTS // 2 * layout.sp, (num_heads, num_experts)
+        assert num_heads % layout.tp == 0 and num_experts % layout.sp == 0, (num_heads, num_experts)
         assert inter % EXPERT_BLOCK == 0
         self.local_heads, self.local_experts = num_heads // layout.tp, num_experts // layout.sp
         dev, ta, sa = layout.mesh_device, layout.tp_axis, layout.sp_axis
@@ -80,9 +90,8 @@ class CoreMultiHeadMoE(Module):
         self.expert_dtype = ttnn.bfloat16
         self._experts: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None
         self._gate_pieces: ttnn.Tensor | None = None
-        self._dev_info: ttnn.Tensor | None = None
-        self._expert_ids: ttnn.Tensor | None = None
-        self.last_indices: ttnn.Tensor | None = None  # the last call's top-k expert ids [1, hl, R, k] (tests)
+        self._expert_table: ttnn.Tensor | None = None
+        self.last_routing: ttnn.Tensor | None = None  # the last call's routing [hl, R, 2k] uint32 (tests)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         h, e, d, i = self.num_heads, self.num_experts, self.d, self.inter
@@ -100,30 +109,58 @@ class CoreMultiHeadMoE(Module):
     @property
     def prepared(self) -> bool:
         """Every derived tensor exists: a forward then makes no host transfer or new persistent tensor (traceable)."""
-        return self._experts is not None and self._gate_pieces is not None
+        return self._experts is not None and self._gate_pieces is not None and self._expert_table is not None
 
     def prepare(self) -> None:
-        """Derives the expert op's weights, the router's gate pieces and the ring tables from the loaded weights
-        (once; the first forward does it otherwise)."""
+        """Derives the expert op's weights, the router's gate pieces and the local -> global expert table from the
+        loaded weights (once; the first forward does it otherwise)."""
         if self._experts is None:
             self._experts = self._expert_weights()
         if self._gate_pieces is None:
-            self._gate_pieces = gate_pieces(self.gate.data)
-        if self._dev_info is None:
-            g2 = self.local_heads * ring2.SLOTS
-            self._dev_info = ring2.device_info(self.layout)
-            self._expert_ids = self.layout.replicated(torch.arange(g2, dtype=torch.int32).view(1, g2),
-                                                      dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+            ta = self.layout.tp_axis
+            gate = tensor.to_torch(self.gate.data, mesh_axes=[ta, None, None]).float()
+            pieces = ttnn.to_torch(moe_ops.prepare_moe_router_gate(ttnn.from_torch(gate, dtype=ttnn.float32)))
+            self._gate_pieces = tensor.from_torch(pieces, device=self.layout.mesh_device, dtype=ttnn.bfloat16,
+                                                  mesh_axes=[ta, None, None])  # fmt: skip
+        if self._expert_table is None:
+            self._expert_table = _sp_sharded(self.layout, self._global_ids())
+
+    def _global_ids(self) -> torch.Tensor:
+        """[sp, hl * 2 E_local]: per SP device and local expert (per head: own group, then the previous device's) its
+        global id h * E + e, as the router numbers the head group's experts."""
+        sp, ec, e = self.layout.sp, self.local_experts, self.num_experts
+        own = torch.arange(ec)
+        rows = []
+        for s in range(sp):
+            per_head = torch.cat([s * ec + own, (s - 1) % sp * ec + own])
+            rows.append(torch.cat([h * e + per_head for h in range(self.local_heads)]))
+        return torch.stack(rows).to(torch.int32)
+
+    def _prev_group(self, w: ttnn.Tensor) -> ttnn.Tensor:
+        """w [hl, ec * d, I] row-major per device (this device's group) -> the previous SP device's [hl, ec * d, I]: an
+        all-gather over SP, then each device's rows picked by an embedding with per-device row ids (exact copies)."""
+        lay, hl, ec, d = self.layout, self.local_heads, self.local_experts, self.d
+        sp, inter = lay.sp, w.shape[-1]
+        g = all_gather(lay.ccl_manager, ttnn.reshape(w, [1, hl, ec * d, inter]), dim=2, mesh_axis=lay.sp_axis)
+        table = ttnn.reshape(g, [hl * sp * ec * d, inter])
+        r = torch.arange(ec * d)
+        ids = torch.stack([torch.cat([h * sp * ec * d + (s - 1) % sp * ec * d + r for h in range(hl)])
+                           for s in range(sp)]).to(torch.int32)  # fmt: skip
+        idx = _sp_sharded(lay, ids)
+        out = ttnn.embedding(idx, table, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+        ttnn.deallocate(g)
+        ttnn.deallocate(idx)
+        return ttnn.reshape(out, [hl, ec * d, inter])
 
     def _expert_weights(self) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
-        """Per head this device's 32 experts then the previous SP device's 32 (local expert h * 64 + j): gate / up
-        blocked [hl * 64, I / B, d, B], down [hl * 64, I, d], TILE in `expert_dtype` (exact copies of the weights)."""
+        """Per head this device's experts then the previous SP device's (the expert table's order): gate / up blocked
+        [g2, I / B, d, B], down [g2, I, d], TILE in `expert_dtype` (exact copies of the weights)."""
         hl, ec, d, inter = self.local_heads, self.local_experts, self.d, self.inter
-        g2 = hl * ring2.SLOTS
+        g2 = hl * 2 * ec
         out = []
         for k, w in enumerate((self.w_gate, self.w_up, self.w_down_t)):
-            prev = ring2.prev_group_weights(self.layout, w.data, hl, ec, d)
-            both = ttnn.concat([ttnn.reshape(w.data, [hl, ec * d, inter]), prev], dim=1)  # [hl, 64 d, I] row-major
+            prev = self._prev_group(w.data)
+            both = ttnn.concat([ttnn.reshape(w.data, [hl, ec * d, inter]), prev], dim=1)  # [hl, 2 ec d, I] row-major
             ttnn.deallocate(prev)
             if k < 2:
                 blocked = ttnn.permute(ttnn.reshape(both, [g2, d, inter // EXPERT_BLOCK, EXPERT_BLOCK]), (0, 2, 1, 3))
@@ -163,33 +200,40 @@ class CoreMultiHeadMoE(Module):
         """x [1, 1, R, hl * d] bf16 (this device's head group of the split linear's output) -> [1, hl, R, d] bf16: per
         (head, row) the routed experts' outputs summed with their routing weights."""
         lay, hl, d, k = self.layout, self.local_heads, self.d, self.top_k
+        ccl, sa = lay.ccl_manager, lay.sp_axis
         self.prepare()
         x_heads = ttnn.experimental.nlp_create_qkv_heads(x, num_heads=hl, num_kv_heads=0, transpose_k_heads=False)[0]
-        bias = ttnn.reshape(self.expert_bias.data, [1, hl, 1, self.num_experts])
-        scores, biased = router_scores(x_heads, self._gate_pieces, bias)
-        _, indices = ttnn.topk(biased, k=k, dim=-1, sorted=True)
-        self.last_indices = indices
-        packed = route_weights(scores, indices, k, self.route_scale, pack=True)  # [1, hl, R, 2k] bf16
-        ccl, sa = lay.ccl_manager, lay.sp_axis
-        x_all = all_gather(ccl, x_heads, dim=2, mesh_axis=sa, use_hyperparams=True)
-        r2_all = all_gather(ccl, packed, dim=2, mesh_axis=sa, use_hyperparams=True)
-        ttnn.deallocate(packed)
-        n = x_all.shape[2]
-        index = ring2.routing_index(r2_all, self._dev_info, k, lay.sp)
-        x_rm = ttnn.to_layout(ttnn.reshape(x_all, [hl * n, d]), ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(x_all)
-        gate, up, down = self._experts
-        y = ttnn.experimental.deepseek_prefill.per_core_routed_expert_moe(
-            x_rm, index.offsets, index.counts, self._expert_ids, gate, up, down, n,
-            compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
-            x_row_index=index.x_row_index,
+        r = x_heads.shape[2]
+        routing = moe_ops.moe_router_packed(ttnn.reshape(x_heads, [hl, r, d]), self._gate_pieces,
+                                            self.expert_bias.data, k, route_scale=self.route_scale)  # fmt: skip
+        self.last_routing = routing
+        x_packed = moe_ops.moe_pack_rows(x_heads)
+        ttnn.deallocate(x_heads)
+        routing_all = all_gather(ccl, ttnn.reshape(routing, [1, hl, r, 2 * k]), dim=2, mesh_axis=sa,
+                                 use_hyperparams=True)  # fmt: skip
+        counts, offsets, x_row_index, combine_row_index, x_all = moe_ops.moe_routing_index_all_gather(
+            routing_all, self._expert_table, hl * self.num_experts, x_packed, 2, sa,
+            ccl.get_ag_ping_pong_semaphore(sa), barrier_semaphore=ccl.get_barrier_semaphore(sa),
+            num_links=ccl.num_links, topology=ccl.topology, ring_size=lay.sp, experts_per_device=self.local_experts,
+            **ccl.get_ag_hyperparams(x_packed.shape),
         )  # fmt: skip
-        ttnn.deallocate(x_rm)
-        combined = ring2.combine(y, r2_all, index, k, lay.sp)
-        for t in (y, r2_all):
+        ttnn.deallocate(x_packed)
+        gate, up, down = self._experts
+        y = moe_ops.per_core_routed_expert_moe(
+            x_all, offsets, counts, self._expert_table, gate, up, down, r * lay.sp,
+            compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
+            x_row_index=x_row_index,
+        )  # fmt: skip
+        for t in (x_all, counts, offsets, x_row_index):
             ttnn.deallocate(t)
-        index.deallocate()
-        return reduce_scatter(ccl, ttnn.reshape(combined, [1, hl, n, d]), dim=2, mesh_axis=sa)
+        out = moe_ops.moe_routed_combine_reduce_scatter(
+            [y], combine_row_index, routing_all, sa, ccl.get_rs_ping_pong_semaphore(sa),
+            barrier_semaphore=ccl.get_barrier_semaphore(sa), num_links=ccl.num_links,
+            topology=ccl.reduce_scatter_topology, num_batches=hl, **ccl.get_rs_hyperparams(None),
+        )  # fmt: skip
+        for t in (y, combine_row_index, routing_all):
+            ttnn.deallocate(t)
+        return ttnn.reshape(out, [1, hl, r, d])
 
 
 class MultiHeadMoELayer(Module):

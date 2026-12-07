@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 row sum of squares (router_kernel.row_sumsq): per row-tile r of this core, the WT bf16 tiles of row r
+// MAGI-2 row sum of squares (eltwise_kernel.row_sumsq): per row-tile r of this core, the WT bf16 tiles of row r
 // (pages r * WT + k) in blocks of BLOCK.
 
 #include "api/dataflow/dataflow_api.h"
