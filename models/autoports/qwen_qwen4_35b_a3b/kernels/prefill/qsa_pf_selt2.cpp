@@ -70,6 +70,11 @@ void kernel_main() {
     const uint32_t bits_addr = get_arg_val<uint32_t>(15);
     const uint32_t chip = get_arg_val<uint32_t>(16);
     const uint32_t nchip = get_arg_val<uint32_t>(17);
+    // the bit rows' DRAM layout (modes 1 / 2): row pitch in words (>= gmax / 32) and rows per chip in the gathered
+    // buffer (>= nrows / nchip); padded to a few shape classes so the all-gather's cached programs (2 L1_SMALL
+    // semaphores each) stay bounded (tt/qsa_prefill.py QSA_PF_BITS_PAD)
+    const uint32_t bwp = get_arg_val<uint32_t>(18);
+    const uint32_t rpc = get_arg_val<uint32_t>(19);
 
     const uint32_t bw = gmax / 32;  // selection bit words per row
 #if defined(QSA_PF_LONG)
@@ -337,7 +342,7 @@ void kernel_main() {
                 }
                 bwb[w] = m;
             }
-            noc_async_write(bwb_a, pg(bits_addr, bw * 4, u, (g0 / 32) * 4), nw * 4);
+            noc_async_write(bwb_a, pg(bits_addr, bwp * 4, u, (g0 / 32) * 4), nw * 4);
         });
     };
 #endif
@@ -366,7 +371,7 @@ void kernel_main() {
 #endif
             }
 #if !defined(QSA_PF_LONG)
-            noc_async_write(bits_a + slot * bw * 4, pg(bits_addr, bw * 4, u, 0), bw * 4);
+            noc_async_write(bits_a + slot * bw * 4, pg(bits_addr, bwp * 4, u, 0), bw * 4);
 #endif
             if (dbg_addr) {
                 volatile tt_l1_ptr uint32_t* d = dbg + 16 * slot;
@@ -397,13 +402,13 @@ void kernel_main() {
         noc_async_write_barrier();   // dbg / bit rows of the previous tile-row are out
         if (mode == 2 && k != kb) {  // this tile-row's selection bits (all-gathered)
             kb = k;
-            const uint32_t g0row = (k % nchip) * (nrows / nchip) + (k / nchip) * 32;
+            const uint32_t g0row = (k % nchip) * rpc + (k / nchip) * 32;
 #if defined(QSA_PF_LONG)
             brow0 = g0row;
             w0 = 0xFFFFFFFFu;  // loaded per window at the first tile that needs it
 #else
             for (uint32_t r = 0; r < 32; r++) {
-                noc_async_read(pg(bits_addr, bw * 4, g0row + r, 0), bits_a + r * bw * 4, bw * 4);
+                noc_async_read(pg(bits_addr, bwp * 4, g0row + r, 0), bits_a + r * bw * 4, bw * 4);
             }
             noc_async_read_barrier();
 #endif
@@ -454,7 +459,7 @@ void kernel_main() {
                 w0 = (j / 4) / CW * CW;
                 const uint32_t nwr = bw - w0 < CW ? bw - w0 : CW;
                 for (uint32_t r = 0; r < 32; r++) {
-                    noc_async_read(pg(bits_addr, bw * 4, brow0 + r, w0 * 4), bits_a + r * CW * 4, nwr * 4);
+                    noc_async_read(pg(bits_addr, bwp * 4, brow0 + r, w0 * 4), bits_a + r * CW * 4, nwr * 4);
                 }
                 noc_async_read_barrier();
             }

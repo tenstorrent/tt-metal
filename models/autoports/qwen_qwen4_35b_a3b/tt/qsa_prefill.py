@@ -140,6 +140,7 @@ class QsaPrefill:
         #   QSA_PF_FASTMASK   (default 1, validated qsa_pf_fm) the split's mask from bits with the bf8 fast paths
         #                     (qsa_pf_selt2.cpp mode 2); 0: selt mode 2
         self.fastmask = os.environ.get("QSA_PF_FASTMASK", "1") == "1"
+        self.bits_pad = os.environ.get("QSA_PF_BITS_PAD", "0") == "1"  # _bits_shape (opt-in until gated)
         #   QSA_PF_LONG=1     (opt-in until gated) the split's selection / mask from bits with scratch independent of the
         #                     context (qsa_pf_selt2.cpp -DQSA_PF_LONG: score rows streamed per 8192 groups, uint32 digit
         #                     histogram, bits per window); same selection and mask bitwise. Lifts the 172032 context cap
@@ -415,8 +416,8 @@ class QsaPrefill:
         """selection + the additive mask as bf16 / bfp8_b TILES (qsa_pf_selt.cpp). split: each chip selects its
         tile-rows (mode 1) -> bit rows all-gathered -> every chip the whole mask from them (mode 2)"""
         if split:
-            bw = gmax // 32
-            loc = ttnn.empty([1, 1, nrows // self.ndev, bw], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
+            bwp, rpc = self._bits_shape(nrows, gmax)
+            loc = ttnn.empty([1, 1, rpc, bwp], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
                              ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             io = [scores] + ([dbg] if dbg is not None else []) + [loc]
             self._mark(None)  # (timing runs: the split's three steps as their own sections)
@@ -433,6 +434,16 @@ class QsaPrefill:
             return
         io = [scores if scores is not None else self._dummy()] + ([dbg] if dbg is not None else []) + [mask]
         ttnn.generic_op(io, self._selt_prog(scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, 0, None, 0))
+
+    def _bits_shape(self, nrows, gmax):
+        """the split's bit rows per chip: (row pitch in u32 words, rows per chip). Every distinct all-gather shape is a
+        cached program holding 2 global semaphores in L1_SMALL (24 KiB per bank, ~1500 semaphores): one shape per
+        (chunk rows, context bucket) pair exhausted it in a 262144 warm-up (l1m_serve262k: TT_FATAL L1_SMALL out of
+        memory in this all_gather). QSA_PF_BITS_PAD=1 pads both to powers of two (<= 2x the bits, ~14 x ~9 shapes)"""
+        bw, rpc = gmax // 32, nrows // self.ndev
+        if self.bits_pad:
+            bw, rpc = 1 << (bw - 1).bit_length(), 1 << (rpc - 1).bit_length()
+        return bw, rpc
 
     def _selt_prog(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, mode, bits, chip):
         """qsa_pf_selt.cpp program; mode 0 select + mask, 1 select this chip's tile-rows -> bits, 2 mask from bits;
@@ -460,13 +471,14 @@ class QsaPrefill:
             assert gmax < 65536 and gmax % 32 == 0
             scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048 + 2048, 64)
         assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC"
+        bwp, rpc = self._bits_shape(nrows, gmax) if mode in (1, 2) else (gmax // 32, nrows // self.ndev)
         sca = scores.buffer_address() if scores is not None else 0
 
         def args(i, risc):
             return [sca, gmax * 4, mask.buffer_address(), dbg.buffer_address() if dbg is not None else 0, p0, nvalid,
                     nrows, Tp, 2 * i + risc, nr, risc * scr, gmax, int(mask.dtype == ttnn.bfloat8_b),
                     self.bound.get("selt_phase", 0), mode, bits.buffer_address() if bits is not None else 0, chip,
-                    self.ndev]  # fmt: skip
+                    self.ndev, bwp, rpc]  # fmt: skip
 
         return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr,
                                 [("QSA_PF_LONG", "1")] if lng else [])  # fmt: skip
