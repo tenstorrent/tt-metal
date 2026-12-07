@@ -59,10 +59,10 @@ TEST(DecodeStreamRegisterFacts, SenderChannelRegisterHasItsChannelsDepth) {
         describe_stream_register_facts(facts, *manifest::find_router(facts, k_e0), path);
 
     EXPECT_EQ(register_facts.depth, k_depth);
-    EXPECT_EQ(register_facts.first_level_ack, std::nullopt);
+    EXPECT_EQ(register_facts.credit_mode, std::nullopt);
 }
 
-TEST(DecodeStreamRegisterFacts, ReceiverRegisterHasItsEriscsFirstLevelAck) {
+TEST(DecodeStreamRegisterFacts, ReceiverRegisterHasItsEriscsCreditMode) {
     const manifest::ManifestFacts facts = manifest::make_facts_with_every_part();
     const std::string path = format_fields_member_region_path(
         format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}), 0, "pkts_sent");
@@ -72,7 +72,7 @@ TEST(DecodeStreamRegisterFacts, ReceiverRegisterHasItsEriscsFirstLevelAck) {
 
     EXPECT_EQ(register_facts.depth, k_depth);
     // E0's VC0 sender channel takes packets at first-level ack on ERISC 0.
-    EXPECT_EQ(register_facts.first_level_ack, true);
+    EXPECT_EQ(register_facts.credit_mode, CreditMode::FIRST_LEVEL_ACK);
 }
 
 TEST(DecodeStreamRegisterFacts, EdgeRegisterHasItsLandingChannelsDepth) {
@@ -92,7 +92,7 @@ TEST(DecodeStreamRegisterFacts, RouterFieldsRegisterHasNoFacts) {
         facts, *manifest::find_router(facts, k_e0), format_fields_member_region_path("", 0, "erisc_sync"));
 
     EXPECT_EQ(register_facts.depth, std::nullopt);
-    EXPECT_EQ(register_facts.first_level_ack, std::nullopt);
+    EXPECT_EQ(register_facts.credit_mode, std::nullopt);
 }
 
 // E0 and Z0 captured, each a full read of its L1 and the one free_slots register uncredited_at_peer reads: E0's VC0

@@ -8,9 +8,7 @@
 
 #pragma once
 
-#include <algorithm>
 #include <array>
-#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -26,7 +24,6 @@
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_enum_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
@@ -43,17 +40,14 @@ struct RankContext {
     const MeshGeometry& geometry;
 };
 
-// Where one value is: its rank, its router and the router's mesh, its region's path, and which element of the region
-// it is. Built by the walk, so building one looks nothing up. An interpreter that needs more than its value reads it
-// from here; one that needs nothing ignores it.
+// Where one value is: its rank, its router's mesh, its region's path, and which element of the region it is. Built by
+// the walk, so building one looks nothing up. An interpreter that needs more than its value reads it from here; one
+// that needs nothing ignores it.
 struct ValueContext {
     const RankContext& rank;
-    // The router's mesh: its shape gives how many intra-mesh direction entries are its chips.
+    // The router's mesh: its shape gives how many intra-mesh direction entries are its chips, and splits a 2D route's
+    // maps.
     const manifest::Mesh& mesh;
-    // The router the value is from, for its fields, such as each ERISC's telemetry_enabled and telemetry_stats_mask.
-    const manifest::Router& router;
-    // Where the router is: its chip and its key there. A packet's path starts from it.
-    manifest::RouterRef router_ref;
     // The region's path below the router's node, such as "fields/erisc0/code_profiling" or
     // "channels/senders/vc0/ch1/ring_buffer". The manifest's path accessors read its ERISC and its channel.
     std::string_view path;
@@ -100,12 +94,6 @@ json make_enum_json(E value) {
 }
 
 }  // namespace detail
-
-// Whether the peer's handshake reached this core: its local_value is MAGIC_HANDSHAKE_VALUE, which the peer writes.
-bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& info);
-
-// Whether ERISC `erisc` of `router` writes `statistic` in the router's FabricTelemetry.
-bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, DynamicStatistics statistic);
 
 // How a registered type is shown. Each registered type specializes it with one of:
 //
@@ -192,14 +180,6 @@ struct Interpreter<routing_l1_info_t> {
 
 namespace detail {
 
-// Whether every byte of `value` is zero: a ring buffer slot no packet was ever written to, since routers zero every
-// header at startup.
-template <typename T>
-bool is_all_zero(const T& value) {
-    const auto bytes = std::bit_cast<std::array<std::byte, sizeof(T)>>(value);
-    return std::ranges::all_of(bytes, [](std::byte byte) { return byte == std::byte{0}; });
-}
-
 // One ring buffer slot's header, the members every header type shares and its command. The command fields are copied
 // out first: a 2D header is packed, and its members aren't bound to by reference.
 template <typename Header>
@@ -212,41 +192,25 @@ json make_slot_json(const Header& header, const ValueContext& context) {
 
 }  // namespace detail
 
-// Every 1D header type fabric can pick. A slot is null when it was never written, else its shared members, its
-// command, its route (make_1d_route_json) and its path (make_1d_path_json).
+// Every 1D header type fabric can pick: its shared members, its command and its route (make_1d_route_json). Where the
+// route takes the packet, and whether the slot was ever written, are the ring buffer's analysis
+// (fabric_decode_packet_path.hpp).
 template <uint32_t ExtensionWords>
 struct Interpreter<LowLatencyPacketHeaderT<ExtensionWords>> {
     static json make_json(const LowLatencyPacketHeaderT<ExtensionWords>& value, const ValueContext& context) {
-        if (detail::is_all_zero(value)) {
-            return json(nullptr);
-        }
         json out = detail::make_slot_json(value, context);
-        std::array<uint32_t, ExtensionWords> extension_words{};
-        if constexpr (ExtensionWords > 0) {
-            for (uint32_t index = 0; index < ExtensionWords; ++index) {
-                extension_words[index] = value.routing_fields.route_buffer[index];
-            }
-        }
-        const auto actions = read_1d_hop_actions(value.routing_fields.value, extension_words);
-        out["route"] = make_1d_route_json(actions);
-        out["path"] = make_1d_path_json(actions, context);
+        out["route"] = make_1d_route_json(read_1d_header_hop_actions(value));
         return out;
     }
 };
 
-// Every 2D header type fabric can pick. A slot is null when it was never written, else its shared members, its
-// command, its route (make_2d_route_json) and its path (make_2d_path_json).
+// Every 2D header type fabric can pick: its shared members, its command and its route (make_2d_route_json). The path
+// and whether the slot was written are the ring buffer's analysis, as in 1D.
 template <int RouteBufferSize>
 struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
     static json make_json(const HybridMeshPacketHeaderT<RouteBufferSize>& value, const ValueContext& context) {
-        if (detail::is_all_zero(value)) {
-            return json(nullptr);
-        }
         json out = detail::make_slot_json(value, context);
-        std::array<uint8_t, RouteBufferSize> route_buffer{};
-        for (size_t index = 0; index < route_buffer.size(); ++index) {
-            route_buffer[index] = value.route_buffer[index];
-        }
+        const std::array<uint8_t, RouteBufferSize> route_buffer = copy_2d_route_buffer(value);
         // The header's mcast_params holds one hop count per planar direction, the ones before Z. make_2d_route_json's
         // array has the same length, so a change to either is caught here rather than by dropping a count.
         std::array<uint16_t, 4> mcast_params{};
@@ -261,7 +225,6 @@ struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
         const FabricNodeId dst_start(MeshId{value.dst_start_mesh_id}, value.dst_start_chip_id);
         const Route2DMaps maps = split_2d_route_maps(route_buffer, context.mesh);
         out["route"] = make_2d_route_json(maps, dst_start, mcast_params);
-        out["path"] = make_2d_path_json(maps, context);
         return out;
     }
 };

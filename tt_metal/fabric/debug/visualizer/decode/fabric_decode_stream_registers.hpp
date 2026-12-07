@@ -19,6 +19,18 @@
 
 namespace tt::tt_fabric::decode {
 
+// How a VC credits a packet back across the link, which says when each end lets go of it: the ERISC's
+// ENABLE_FIRST_LEVEL_ACK_VC<v>, recorded by the manifest as the first_level_ack field of the router's sender channels
+// on that VC.
+enum class CreditMode : uint8_t {
+    // The receiver takes the packet off its packets-sent count at retire, once it has issued the packet's forward or
+    // local write. The sender frees the packet's slot at its completion, which the receiver sends later.
+    COMPLETION,
+    // The receiver acks the packet as it arrives, and takes it off its packets-sent count then. The sender frees the
+    // packet's slot when the ack reaches it.
+    FIRST_LEVEL_ACK,
+};
+
 // What a stream register's value is read against, beyond the register itself: the manifest's facts about the channel
 // its role names.
 struct StreamRegisterFacts {
@@ -27,14 +39,17 @@ struct StreamRegisterFacts {
     // scratch register, and where the manifest doesn't give it: an edge landing on the tensix mux, or a channel with
     // no slots.
     std::optional<uint32_t> depth;
-    // A receiver's packets-sent count: whether the ERISC that names it takes packets at first-level ack, as its
-    // router's sender channels on the receiver's VC are credited (credits.acked). Null for every other role, and when
-    // the router has no sender channel on that VC to say.
-    std::optional<bool> first_level_ack;
+    // A receiver's packets-sent count: the credit mode of the receiver's VC on the ERISC that names it, from its
+    // router's sender channels on that VC. Null for every other role, and when the router has no sender channel on
+    // that VC to say.
+    std::optional<CreditMode> credit_mode;
 };
 
+// The credit mode a channel's first_level_ack field says.
+CreditMode describe_credit_mode(bool first_level_ack);
+
 // The facts the stream register at `path` (for_each_router_region's path, below `router`'s node) is read against,
-// from the channel or edge its path names: a channel's depth and, for a receiver's, its ERISC's first-level ack; or
+// from the channel or edge its path names: a channel's depth and, for a receiver's, its ERISC's credit mode; or
 // for an edge, the depth of the sibling's sender channel it lands on, found in `facts`. Empty for a register of the
 // router's own fields.
 StreamRegisterFacts describe_stream_register_facts(
@@ -67,7 +82,7 @@ EriscSyncState read_erisc_sync(uint32_t value);
 // -- Shown.
 
 // A count's read, for a register whose role is `role`: `count`, its `depth`, and by role `unsent`
-// (sender_free_slots), `taken_at` (receiver_pkts_sent) or `uncredited` (downstream_free_slots). Out of range, also
+// (sender_free_slots), `credit_mode` (receiver_pkts_sent) or `uncredited` (downstream_free_slots). Out of range, also
 // `signed`, and the derived value null.
 nlohmann::ordered_json make_stream_count_json(
     uint32_t count, StreamRole role, const StreamRegisterFacts& register_facts);

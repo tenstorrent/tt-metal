@@ -20,24 +20,44 @@
 //   action    What the hop reads: a 2D byte as names, or a 1D hop action. Null on a stop.
 //   delivers  Whether the action writes to the chip.
 //   end       Why the branch ends here (PathEnd), or null when it goes on.
+//
+// The paths are an analysis of each ring buffer (analyze_header_slots), beside whether each slot was ever written: the
+// header interpreters show what a header holds, and the path is where that takes the packet across the routers.
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include <hostdevcommon/fabric_common.h>
 #include <nlohmann/json.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::decode {
 
 using json = nlohmann::ordered_json;
 
-struct ValueContext;
+// Where a ring buffer's slots are: the rank, the router, and the ring buffer's path below the router's node, such as
+// "channels/receivers/vc0/ch0/ring_buffer". The path's channel says who reads a slot's route next.
+struct SlotLocation {
+    const RankContext& rank;
+    const manifest::Router& router;
+    manifest::RouterRef router_ref;
+    std::string_view path;
+};
 
 // Why a branch of a path ends. A stop is a node that reads nothing (its action is null): the visualizer still draws
 // the arrow toward it.
@@ -81,11 +101,53 @@ eth_chan_directions find_1d_exit_direction(
     const MeshGeometry& geometry, FabricNodeId chip, eth_chan_directions facing);
 
 // A 1D slot's path: a chain, node i reading actions[i], each forward leaving by find_1d_exit_direction. Null when
-// context.path isn't in a channel.
+// slot.path isn't in a channel.
 json make_1d_path_json(
-    std::span<const RoutingFieldsConstants::LowLatency::HopAction> actions, const ValueContext& context);
+    std::span<const RoutingFieldsConstants::LowLatency::HopAction> actions, const SlotLocation& slot);
 
 // A 2D slot's path: breadth first, each direction in a hop's byte, lowest first, a child. Null as in 1D.
-json make_2d_path_json(const Route2DMaps& maps, const ValueContext& context);
+json make_2d_path_json(const Route2DMaps& maps, const SlotLocation& slot);
+
+// A header's path, from its route: make_1d_path_json for a 1D header, make_2d_path_json for a 2D one, its maps split
+// by the router's mesh.
+template <uint32_t ExtensionWords>
+json make_header_path_json(const LowLatencyPacketHeaderT<ExtensionWords>& header, const SlotLocation& slot) {
+    return make_1d_path_json(read_1d_header_hop_actions(header), slot);
+}
+
+template <int RouteBufferSize>
+json make_header_path_json(const HybridMeshPacketHeaderT<RouteBufferSize>& header, const SlotLocation& slot) {
+    const std::array<uint8_t, RouteBufferSize> route_buffer = copy_2d_route_buffer(header);
+    return make_2d_path_json(
+        split_2d_route_maps(route_buffer, get_router_mesh(slot.rank.facts, slot.router_ref)), slot);
+}
+
+// Whether a packet was ever written to a slot: routers zero every header at startup, so a slot no packet reached is
+// all zero.
+template <typename Header>
+bool is_slot_written(const Header& header) {
+    const auto bytes = std::bit_cast<std::array<std::byte, sizeof(Header)>>(header);
+    return std::ranges::any_of(bytes, [](std::byte byte) { return byte != std::byte{0}; });
+}
+
+// One slot of a ring buffer: whether a packet was ever written to it, and its header's path. The path is null when the
+// slot was never written, or isn't in a channel.
+struct HeaderSlot {
+    bool written = false;
+    json path;
+};
+
+// Each slot of one ring buffer, in slot order, from its full read.
+struct RingBufferHeaderSlots {
+    // for_each_router_region's path, such as "channels/senders/vc0/ch1/ring_buffer".
+    std::string path;
+    std::vector<HeaderSlot> slots;
+};
+
+// Each of the router's ring buffers that capture read in full, its slots read as the run's packet header type.
+std::vector<RingBufferHeaderSlots> analyze_header_slots(const RouterCapture& capture, const RankContext& rank);
+
+// A ring buffer's analysis: { slots }, each { written, path }.
+json make_header_slots_json(const RingBufferHeaderSlots& ring_buffer);
 
 }  // namespace tt::tt_fabric::decode

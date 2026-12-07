@@ -15,6 +15,7 @@
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 
 namespace tt::tt_fabric::decode {
 

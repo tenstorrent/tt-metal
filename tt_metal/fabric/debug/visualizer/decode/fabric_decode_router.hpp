@@ -4,7 +4,7 @@
 
 // The router stage: one router decoded from its capture in one walk of its regions. Each region is read as its type,
 // written as its `decoded`, counted in the router's coverage, and checked for the findings a region can have. Then the
-// router's analyses: activity and directions.
+// router's analyses: activity, directions, handshakes, code profiling timers, telemetry statistics and header slots.
 
 #pragma once
 
@@ -17,6 +17,7 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
@@ -53,13 +54,21 @@ struct DecodedRouter {
     std::optional<RouterActivityVerdict> activity;
     // Null in 1D.
     std::optional<std::vector<VcDirections>> directions;
+    // Each ERISC's handshake whose region capture read in full.
+    std::vector<EriscHandshake> handshakes;
+    // Each ERISC's code profiling timers that are on, where it has a code_profiling region.
+    std::vector<EriscCodeProfilingTimers> code_profiling_timers;
+    // Which telemetry statistics the router's ERISCs write.
+    TelemetryStatistics telemetry_statistics;
+    // Each ring buffer's slots that capture read in full: whether each was written, and its packet's path.
+    std::vector<RingBufferHeaderSlots> header_slots;
     // What decode found about the router: what capture recorded, then its regions', then its directions'. decode_rank
     // moves them into the rank's findings.
     std::vector<Finding> findings;
 };
 
-// Decodes one router from its capture: every region's and arch area's `decoded`, its coverage, its activity and
-// directions, and its findings. `rank` is the rank the capture's router is from.
+// Decodes one router from its capture: every region's and arch area's `decoded`, its coverage, its analyses, and its
+// findings. `rank` is the rank the capture's router is from.
 DecodedRouter decode_router(const RouterCapture& capture, const RankContext& rank);
 
 }  // namespace tt::tt_fabric::decode

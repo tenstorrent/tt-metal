@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // What decode says about one router before analysis, beside its activity: what capture read of it
-// (analysis.capture), and each VC's connected and live directions (analysis.directions). Neither needs another
-// router's values.
+// (analysis.capture), each VC's connected and live directions (analysis.directions), whether each ERISC's handshake
+// completed, which of its code profiling timers it has on, and which telemetry statistics it writes (their regions'
+// analysis). None needs another router's values.
 
 #pragma once
 
@@ -48,5 +49,62 @@ std::optional<std::vector<VcDirections>> find_router_directions(const manifest::
 // The router's analysis.directions: each VC's connected and live directions, and the two differences, which
 // legitimately happen (decision 20). Null in 1D.
 json make_directions_json(const std::optional<std::vector<VcDirections>>& directions);
+
+// Whether the peer's handshake reached this core: its local_value is MAGIC_HANDSHAKE_VALUE, which the peer writes.
+bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& info);
+
+// One ERISC's handshake, from its handshake region's full read.
+struct EriscHandshake {
+    uint32_t erisc = 0;
+    // is_handshake_complete of the read.
+    bool complete = false;
+};
+
+// Each ERISC's handshake, in ERISC order: the ERISCs whose handshake region capture read in full.
+std::vector<EriscHandshake> analyze_handshakes(const RouterCapture& capture);
+
+// An ERISC's handshake region's analysis: { complete }.
+json make_handshake_json(const EriscHandshake& handshake);
+
+// Which of one ERISC's code profiling timers are on, element by element of its code_profiling region.
+struct EriscCodeProfilingTimers {
+    uint32_t erisc = 0;
+    // Element i is timer bit i: whether the bit is set in the ERISC's code_profiling_timers field.
+    std::vector<bool> enabled;
+};
+
+// Each ERISC's code profiling timers, in ERISC order: the ERISCs with a code_profiling region. From the manifest
+// alone.
+std::vector<EriscCodeProfilingTimers> find_enabled_code_profiling_timers(const manifest::Router& router);
+
+// An ERISC's code_profiling region's analysis: { enabled }, one flag per element.
+json make_code_profiling_timers_json(const EriscCodeProfilingTimers& timers);
+
+// Whether ERISC `erisc` of `router` writes `statistic` in the router's FabricTelemetry: its telemetry_enabled and
+// telemetry_stats_mask fields. False for an ERISC the router doesn't have.
+bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, DynamicStatistics statistic);
+
+// The statistics one ERISC writes in its own entry of the FabricTelemetry's dynamic_info.
+struct EriscTelemetryStatistics {
+    bool router_state = false;
+    bool tx_heartbeat = false;
+    bool rx_heartbeat = false;
+};
+
+// Which of the FabricTelemetry's dynamic statistics the router's ERISCs write, in dynamic_info's shape. The kernel
+// leaves every other one as it was.
+struct TelemetryStatistics {
+    // The router's tx_bandwidth and rx_bandwidth: written when any of its ERISCs writes BANDWIDTH.
+    bool bandwidth = false;
+    // dynamic_info.erisc's entries, in order.
+    std::vector<EriscTelemetryStatistics> erisc;
+};
+
+// Which statistics the router writes, from the manifest alone.
+TelemetryStatistics find_written_telemetry_statistics(const manifest::Router& router);
+
+// The fabric_telemetry area's analysis: { written: { bandwidth, erisc: [{ router_state, tx_heartbeat, rx_heartbeat }]
+// } }.
+json make_telemetry_statistics_json(const TelemetryStatistics& statistics);
 
 }  // namespace tt::tt_fabric::decode

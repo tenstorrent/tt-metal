@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Typed read: a router's capture, written by capture's own .bin writer, read back region by region as each region's
-// type. No device.
+// type; and the router analyses that read a region of it. No device.
 
 #include <gtest/gtest.h>
 
@@ -24,6 +24,7 @@
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_load.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 
@@ -306,6 +307,35 @@ TEST_F(DecodeReadTest, RingBufferReadsEachSlotAsTheRunsHeader) {
     EXPECT_ANY_THROW(read_ring_buffer<Header>(capture, other_header));
     fabric.packet_header = std::string(manifest::get_manifest_type_name<uint32_t>());
     EXPECT_ANY_THROW(visit_run_packet_header_type(fabric, [](auto) {}));
+}
+
+TEST_F(DecodeReadTest, HandshakeIsCompleteWhereThePeerWroteItsMagic) {
+    using erisc::datamover::handshake::handshake_info_t;
+    // ERISC 0's handshake holds the peer's magic, ERISC 1's the L1's own bytes, and ERISC 2 has no handshake region.
+    constexpr uint32_t k_erisc0_handshake = 0x1100;
+    constexpr uint32_t k_erisc1_handshake = 0x1120;
+    router_.fields.resize(3);
+    router_.fields[0].handshake = manifest::register_l1_region<handshake_info_t>(k_erisc0_handshake);
+    router_.fields[1].handshake = manifest::register_l1_region<handshake_info_t>(k_erisc1_handshake);
+    std::vector<std::byte> l1 = make_l1_bytes();
+    const uint32_t magic = erisc::datamover::handshake::MAGIC_HANDSHAKE_VALUE;
+    std::memcpy(l1.data() + (k_erisc0_handshake - k_l1.address), &magic, sizeof(magic));
+    const RouterCapture& capture = capture_router(
+        {},
+        {.reads = {
+             {.address = k_l1.address,
+              .size_bytes = k_l1.size_bytes,
+              .t_ns = k_l1_read_t_ns,
+              .bytes = std::move(l1)}}});
+
+    const std::vector<EriscHandshake> handshakes = analyze_handshakes(capture);
+
+    ASSERT_EQ(handshakes.size(), 2u);
+    EXPECT_EQ(handshakes[0].erisc, 0u);
+    EXPECT_TRUE(handshakes[0].complete);
+    EXPECT_EQ(handshakes[1].erisc, 1u);
+    EXPECT_FALSE(handshakes[1].complete);
+    EXPECT_EQ(make_handshake_json(handshakes[0]), json({{"complete", true}}));
 }
 
 }  // namespace

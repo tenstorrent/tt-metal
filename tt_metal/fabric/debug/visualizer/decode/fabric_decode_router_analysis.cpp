@@ -5,12 +5,14 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 
 #include <algorithm>
+#include <type_traits>
 
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -95,6 +97,95 @@ json make_directions_json(const std::optional<std::vector<VcDirections>>& direct
         vc_json["live_not_connected"] = make_direction_names_json(static_cast<uint8_t>(vc.live & ~vc.connected));
         out.push_back(std::move(vc_json));
     }
+    return out;
+}
+
+bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& info) {
+    return info.local_value == erisc::datamover::handshake::MAGIC_HANDSHAKE_VALUE;
+}
+
+std::vector<EriscHandshake> analyze_handshakes(const RouterCapture& capture) {
+    std::vector<EriscHandshake> handshakes;
+    const manifest::ByErisc<manifest::RouterFields>& fields_by_erisc = capture.get_router().fields;
+    for (uint32_t erisc = 0; erisc < fields_by_erisc.size(); ++erisc) {
+        const std::optional<manifest::L1At<erisc::datamover::handshake::handshake_info_t>>& region =
+            fields_by_erisc[erisc].handshake;
+        if (!region.has_value()) {
+            continue;
+        }
+        const auto values = read_region(capture, *region);
+        if (const auto* read = find_full_read(values)) {
+            handshakes.push_back({.erisc = erisc, .complete = is_handshake_complete(read->elements.at(0))});
+        }
+    }
+    return handshakes;
+}
+
+json make_handshake_json(const EriscHandshake& handshake) {
+    json out;
+    out["complete"] = handshake.complete;
+    return out;
+}
+
+std::vector<EriscCodeProfilingTimers> find_enabled_code_profiling_timers(const manifest::Router& router) {
+    std::vector<EriscCodeProfilingTimers> timers_by_erisc;
+    for (uint32_t erisc = 0; erisc < router.fields.size(); ++erisc) {
+        const manifest::RouterFields& fields = router.fields[erisc];
+        if (!fields.code_profiling.has_value()) {
+            continue;
+        }
+        EriscCodeProfilingTimers timers{.erisc = erisc};
+        for (uint32_t bit = 0; bit < fields.code_profiling->num_elements; ++bit) {
+            const bool is_enabled =
+                bit < sizeof(uint32_t) * 8 && (fields.code_profiling_timers & (uint32_t{1} << bit)) != 0;
+            timers.enabled.push_back(is_enabled);
+        }
+        timers_by_erisc.push_back(std::move(timers));
+    }
+    return timers_by_erisc;
+}
+
+json make_code_profiling_timers_json(const EriscCodeProfilingTimers& timers) {
+    json out;
+    out["enabled"] = timers.enabled;
+    return out;
+}
+
+bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, DynamicStatistics statistic) {
+    if (erisc >= router.fields.size()) {
+        return false;
+    }
+    const manifest::RouterFields& fields = router.fields[erisc];
+    return is_telemetry_statistic_written(
+        fields.telemetry_enabled, static_cast<uint8_t>(fields.telemetry_stats_mask), statistic);
+}
+
+TelemetryStatistics find_written_telemetry_statistics(const manifest::Router& router) {
+    TelemetryStatistics statistics;
+    for (uint32_t erisc = 0; erisc < std::extent_v<decltype(DynamicInfo::erisc)>; ++erisc) {
+        statistics.bandwidth |= writes_telemetry_statistic(router, erisc, DynamicStatistics::BANDWIDTH);
+        statistics.erisc.push_back(
+            {.router_state = writes_telemetry_statistic(router, erisc, DynamicStatistics::ROUTER_STATE),
+             .tx_heartbeat = writes_telemetry_statistic(router, erisc, DynamicStatistics::HEARTBEAT_TX),
+             .rx_heartbeat = writes_telemetry_statistic(router, erisc, DynamicStatistics::HEARTBEAT_RX)});
+    }
+    return statistics;
+}
+
+json make_telemetry_statistics_json(const TelemetryStatistics& statistics) {
+    json eriscs = json::array();
+    for (const EriscTelemetryStatistics& erisc : statistics.erisc) {
+        json entry;
+        entry["router_state"] = erisc.router_state;
+        entry["tx_heartbeat"] = erisc.tx_heartbeat;
+        entry["rx_heartbeat"] = erisc.rx_heartbeat;
+        eriscs.push_back(std::move(entry));
+    }
+    json written;
+    written["bandwidth"] = statistics.bandwidth;
+    written["erisc"] = std::move(eriscs);
+    json out;
+    out["written"] = std::move(written);
     return out;
 }
 

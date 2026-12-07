@@ -46,7 +46,7 @@ router stage builds as it walks, so building one looks nothing up:
 ```mermaid
 flowchart LR
     rank(["RankContext<br/>facts, MeshGeometry<br/>once per rank"]) --> context
-    router(["mesh, router, router_ref<br/>once per router"]) --> context
+    router(["mesh<br/>once per router"]) --> context
     region(["path<br/>once per region"]) --> context
     element(["element_index<br/>once per element"]) --> context(["ValueContext"])
 ```
@@ -54,9 +54,7 @@ flowchart LR
 | Member | What reads it |
 | --- | --- |
 | `rank.facts` | The NOC address layout for a packet's command, the telemetry version, whether the fabric is 2D |
-| `rank.geometry` | A packet's path (see [PACKET_PATH.md](PACKET_PATH.md)) |
 | `mesh` | A 2D route's maps, whose lengths are the mesh's rows and columns |
-| `router`, `router_ref` | Each ERISC's telemetry and profiling fields, and where a packet's path starts |
 | `path` | Which ERISC or channel the value is in, read with the manifest's path accessors (`find_region_path_erisc`, `find_region_path_channel`) |
 | `element_index` | Which element of the region the value is, such as a code profiling timer's bit |
 
@@ -67,11 +65,11 @@ flowchart LR
 | `uint32_t` | The number |
 | `std::byte` | The whole region: `size_bytes` and `nonzero_bytes` |
 | An enum (`EDMStatus`, `TerminationSignal`, `ConnectionValue`, `CoordinatedEriscContextSwitchState`) | `{ value, name }`, with `name` null when no enumerator has the value |
-| A struct (`handshake_info_t`, `SenderChannelProducerCursor`, `EDMChannelWorkerLocationInfo`, `ChannelTrimmingOverrides`) | Its members by name. A handshake also says whether it's `complete` |
-| `CodeProfilingTimerResult` | Element `i` is timer bit `i`: the timer's name, its counts, and whether the ERISC its path names enables it |
-| `FabricTelemetry` | Its static and dynamic info, with null for each statistic the router's ERISCs don't write. A block of another version than this build's is shown as its version and raw words |
+| A struct (`handshake_info_t`, `SenderChannelProducerCursor`, `EDMChannelWorkerLocationInfo`, `ChannelTrimmingOverrides`) | Its members by name |
+| `CodeProfilingTimerResult` | Element `i` is timer bit `i`: the timer's name and its counts |
+| `FabricTelemetry` | Its static and dynamic info, each statistic as read. Which statistics the router's ERISCs write is the area's analysis. A block of another version than this build's is shown as its version and raw words |
 | `routing_l1_info_t` | Only `state_manager`, the router's own part. The rest is the chip's, written once per chip by the routing table analysis |
-| A packet header | Null for a slot never written. Otherwise its members, its command, its route and its path (see [PACKET_PATH.md](PACKET_PATH.md)) |
+| A packet header | Its members, its command and its route, for every slot as read. Whether a slot was ever written, and the path its route takes, are the ring buffer's analysis (see [PACKET_PATH.md](PACKET_PATH.md)) |
 
 Enum names come from `find_enum_name`, which uses enchantum. Enchantum finds enumerators by searching a range of
 values, and `EDMStatus`'s and `EriscSyncStep`'s are outside it, so their names are listed in
@@ -79,10 +77,11 @@ values, and `EDMStatus`'s and `EriscSyncStep`'s are outside it, so their names a
 
 ### Meaning analysis shares
 
-Some meaning is needed by analysis as well as by the JSON, such as whether a handshake completed, or whether an ERISC
-writes a telemetry statistic. It's written once as a named function returning a typed result
-(`is_handshake_complete`, `writes_telemetry_statistic`, `find_enum_name`). The interpreter and the analysis both call
-it, and analysis never reads JSON.
+Some meaning is needed by analysis as well as by the JSON, such as an enum value's name. It's written once as a named
+function returning a typed result (`find_enum_name`). The interpreter and the analysis both call it, and analysis
+never reads JSON. A conclusion about a value, such as whether a handshake completed or which telemetry statistics an
+ERISC writes, isn't the interpreter's: it's an analysis, placed on the region's node as its `analysis` (see
+[ANALYSES.md](ANALYSES.md)).
 
 ## A region's decoded
 
@@ -112,10 +111,10 @@ A stream register holds a count or a scratch value. What a count means depends o
 `describe_stream_register_facts(facts, router, path)` reads the register's path to find the channel or edge it
 belongs to, and takes the facts from the model:
 
-| Where | `depth` | `first_level_ack` |
+| Where | `depth` | `credit_mode` |
 | --- | --- | --- |
 | A sender channel's fields | The channel's slots | Null |
-| A receiver channel's fields | The channel's slots | Whether the ERISC in the path takes the VC's packets at first-level ack |
+| A receiver channel's fields | The channel's slots | The VC's credit mode on the ERISC in the path: `first_level_ack` where the VC has it, else `completion` |
 | A downstream edge's fields | The slots of the sibling's sender channel the edge lands on. Null when it lands on the tensix mux | Null |
 | The router's own fields | Null | Null |
 
@@ -125,7 +124,7 @@ belongs to, and takes the facts from the model:
 | --- | --- |
 | `sender_free_slots`, `vc2_sender_free_slots` | `unsent`: `depth - count`, the channel's packets not sent yet |
 | `downstream_free_slots` | `uncredited`: `depth - count`, the edge's slots in the sibling not credited back yet |
-| `receiver_pkts_sent` | `taken_at`: `first_level_ack` or `retire`, when the ERISC takes the count |
+| `receiver_pkts_sent` | `credit_mode`: `first_level_ack`, where the ERISC takes the count at the ack, or `completion`, where it takes it at retire |
 | Any other count role | Nothing more |
 | The ERISC sync (`multi_risc_teardown_sync`) | `value`, and the `phase` and `step` it says |
 | Any other scratch register | Its type's interpreter's `value` |
