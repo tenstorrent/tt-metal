@@ -19,7 +19,9 @@ these choices:
 
   - 1, 2, 3, 4 and 8 blocks per core, which get 1, 1, 1, 2 and 2 readers from L1; from DRAM only the 8-block
     case, whose blocks are 2 tiles wide, gets 2;
-  - a last core that holds 3 blocks while the other cores hold 4;
+  - a last core that holds 3 blocks while the other cores hold 4, and one that holds 1, where the second reader
+    thread of that core has no block to read. The second split needs 4 or more cores and is skipped on the
+    2-cluster CI grid;
   - L1 blocks of 32 KB and 64 KB, which get two readers, and of 80 KB, which gets one and the one-barrier
     writer; 1-tile blocks, which get two readers and keep the tile-by-tile writer;
   - DRAM blocks of 64 KB to 1 MB, which get one reader and the one-barrier writer;
@@ -84,6 +86,10 @@ def _run_tilize(
     grid = device.compute_with_storage_grid_size()
     num_cores = grid.x * grid.y
     num_blocks = (num_cores - 1) * blocks_per_core + last_core_blocks
+    if -(-num_blocks // num_cores) != blocks_per_core:
+        pytest.skip(
+            f"{num_blocks} blocks over {num_cores} cores do not split as {blocks_per_core} and {last_core_blocks}"
+        )
     shape = (1, 1, num_blocks * TILE, width_tiles * TILE)
 
     torch.manual_seed(0)
@@ -142,6 +148,7 @@ _MEMORY_CONFIGS = pytest.mark.parametrize(
         pytest.param(*_FOUR_BLOCKS, id="4_blocks_per_core"),
         pytest.param(8, 8, 2, id="8_blocks_per_core"),
         pytest.param(*_LAST_CORE_SHORT, id="last_core_3_blocks_of_4"),
+        pytest.param(4, 1, 4, id="last_core_1_block_of_4"),
     ],
 )
 @_MEMORY_CONFIGS
