@@ -54,10 +54,29 @@ assert nc == json.loads((D / "t1117/cases.json").read_text())["ex4nc"]["video_pr
 assert hashlib.sha256(nc.encode()).hexdigest() == "9c05b2fabf1edc47cc799063a430afbe5514fb426caedb660917c32644005f67"
 for case, text in (("ex4nc", nc), ("ex4st", ex4.replace(SHOT, SHOT + STILL)), ("ex4ncst", nc.replace(SHOT, SHOT + STILL)), ("ex4fs", ex4)):
     cases[case] = {"video_prompt": text, "chars": len(text), "sha256": hashlib.sha256(text.encode()).hexdigest()}
+# locked-camera arms (RULE-1418-ADDENDUM-LOCKED): Chili's pinned text with its drift sentence replaced by the chat
+# agent's locked-off sentences (its own file, read only); ex4lk on the first+last job, ex4lks the same text on the
+# start-picture job, ex4lkn that text with the plant-shelving clause cut, on the start-picture job
+DRIFT = ("The camera frames a steady, well-lit medium shot of a wooden display counter, with only the faintest, slowest"
+         " sideways drift to the right.")
+LOCK = ("The camera is locked off on a tripod and frames a steady, well-lit medium shot of a wooden display counter."
+        " The camera does not move at all: no drift, no pan, no zoom.")
+assert fl.count(DRIFT) == 1 and fl.count(CLAUSE) == 1
+lk = fl.replace(DRIFT, LOCK)
+assert lk == Path("/home/smarton/chat-run/cb/chstill/prompt-locked.txt").read_text(), "T1418_INPUT the locked text is not the chat agent's"
+assert hashlib.sha256(lk.encode()).hexdigest() == "7162a78b172307a2c5df9614ad5ada65de2992e0769c731bc81127dca82ced49"
+lkn = lk.replace(CLAUSE, "")
+assert hashlib.sha256(lkn.encode()).hexdigest() == "b01311727757f75f7fd5f2d4cb97d9161ede0c6ab98953fa15720cb5f91753ee"
+for case, text in (("ex4lk", lk), ("ex4lks", lk), ("ex4lkn", lkn)):
+    cases[case] = {"video_prompt": text, "chars": len(text), "sha256": hashlib.sha256(text.encode()).hexdigest()}
 out = R / "cases.json"
 new = json.dumps(cases, indent=1, sort_keys=True) + "\n"
-assert not out.exists() or out.read_text() == new, "T1418_INPUT cases.json differs from the staged prompts"
-out.write_text(new)
+# a staged case never changes; a later rule addendum may add cases
+have = json.loads(out.read_text()) if out.exists() else {}
+assert all(cases.get(k) == v for k, v in have.items()), "T1418_INPUT cases.json differs from the staged prompts"
+tmp = out.with_suffix(".json.tmp")
+tmp.write_text(new)
+tmp.replace(out)
 print("T1418_PREP prompts", {k: v["chars"] for k, v in cases.items()})
 PYEOF
 BROKEN=$(find $R/dit_cache -maxdepth 4 -xtype l | head -3)

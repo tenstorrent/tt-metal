@@ -1,0 +1,54 @@
+RULE-1418-ADDENDUM-LOCKED (task 1418, written 03:35 PST 12-07, before any frame of the clips it names is opened)
+
+Why. Coordinator updates of 02:10 and 02:45 PST 12-07 (user msg 3613: on Chili the diff view shows a camera that will
+not stay still, not shimmer). The chat agent re-rendered Chili with a locked camera: first and last picture pinned,
+10 s, 768P, 8 steps, the request text with its drift sentence replaced. Files, read only:
+/home/smarton/chat-run/cb/chstill/chlk-s44.mp4, chlk-s42.mp4, chlk-s43.mp4 (locked text, Chili's rewrite off),
+chle-s44.mp4 (locked text, rewrite on), chno-s44.mp4 (original text, rewrite off).
+The locked text is /home/smarton/chat-run/cb/chstill/prompt-locked.txt (1305 characters, sha256 7162a78b1723...ced49):
+Chili's text of the pinned request (case ex4fl, sha256 56e2aa09410d) with the sentence
+  "The camera frames a steady, well-lit medium shot of a wooden display counter, with only the faintest, slowest
+  sideways drift to the right."
+replaced by
+  "The camera is locked off on a tripod and frames a steady, well-lit medium shot of a wooden display counter. The
+  camera does not move at all: no drift, no pan, no zoom."
+The tripod sentence of arms T and NT (RULE-1418-ADDENDUM-PROMPTARMS) is not this text, so one more arm is owed.
+
+Arms (label mys = v1tm025, Mystic 0.25, as served; tree f0920c13c067; 10 s 1344x768; seeds 44, 42, 43):
+  LK   required. Case ex4lk = the locked text above, on the first+last job (arm Sk: as served, both pictures pinned).
+       The start noise of each seed must equal that of the pinned Sk clip of case ex4fl (the record's sha256).
+  LKs  optional. Case ex4lks = the same locked text on the start-picture job (arm S). It answers whether this text
+       keeps the wall without the last picture (T's sentence did not on seeds 44 and 43).
+  LKN  optional. Case ex4lkn = the locked text with the plant-shelving clause cut (the cut of arm N; 1205 characters,
+       sha256 b01311727757) on the start-picture job (arm S): arm NT in the chat agent's words.
+  Start noise of LKs and LKN must equal that of arm S per seed.
+
+Chili's side from now on: chlk-s44 / s42 / s43, re-encoded with the "-re" command of the base rows (x264 veryfast
+crf 17, mbtree=0, bframes=0, no filter), in every diff pair, crop and table row. chle-s44 and chno-s44 are read
+beside them on seed 44. The earlier Chili rows (b1 start-picture, b5 pinned on the drift text) stay in the tables.
+
+Measures: those of RULE-1418 (first.py sign and leaves, perframe.py fur window, dark.py, bgkept.py, cadence.py, the
+near-copy measure, the largest whole-frame change C1) and the camera motion of /home/smarton/chat-run/swim.py
+(cam_px_s on a 672 px wide frame; its zoom, swim and wobble fields are given beside it), run in place with -I.
+swim.py is also run on S, N, T, NT, Q (ex4fs-Sk), Sk (ex4fl) and H4x, for the rows of the prompt arms.
+
+Pass lines for LK against chlk (the pinned pair, the only place flicker is compared with Chili):
+  K1  sign flicker, mean of three seeds, not above chlk's by more than 3 %
+  K2  leaves flicker, the same
+  K3  fur-window flicker, the same
+  K4  kept_min per seed not under chlk's of that seed
+  K5  near copies under 1 % on each seed; C1 under 10 on each seed
+  K6  camera motion cam_px_s per seed not above chlk's of that seed
+  K7  no new artifact on the looks (frames 24, 120, 200, the last frame against the last picture)
+LKs and LKN are judged by the lines of RULE-1418-ADDENDUM-PROMPTARMS (P1-P7, C1) like N, T and NT, with chlk's and
+Chili's b1 values beside.
+Fur detail (det, chest, head figures) is reported for every arm and marked 'rewards grain'; it is no pass line here.
+Sharpness against Chili is another task's question: these rows say 'no number yet' for it.
+
+A prompt is not a tree cell: whatever LK, LKs or LKN show, no code lands for them; the text and its rows go to the
+coordinator and sulphur.
+
+Seen before this was hashed (numbers only, no frame): the coordinator's swim.py figures (Chili original 3.37; locked
+rewrite on 1.07; locked rewrite off 0.51 / 1.07 / 0.46; our Mystic 0.10; TT Console 0.09) and the chat agent's
+chstill/page/method.txt and swim.jsonl rows of chlk (static text 0.50-0.65, leaves 0.40-0.48). The K lines are set
+against chlk's values as my own decode will measure them, whatever they are.

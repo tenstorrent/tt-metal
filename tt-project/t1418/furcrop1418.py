@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 W, H = 1344, 768
 X, Y, BW, BH = [int(v) for v in os.environ.get("BOX", "100,330,320,240").split(",")]
 SC = int(os.environ.get("SCALE", "2"))
-FR = (6, 12, 24)
+FR = tuple(int(v) for v in os.environ.get("FRAMES", "6,12,24").split(","))  # FRAMES: other frames, e.g. the price-tag check
 
 
 def pic_crop(path):
