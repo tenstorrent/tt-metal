@@ -1,14 +1,31 @@
 #!/usr/bin/env bash
-# Inter-domain sanity on one host: two fabric domains in one tt-run job, one sub-context per domain.
-#   run_inter_domain_sanity.sh <devices A> <devices B> [MGD A] [MGD B]
+# Inter-domain sanity: two fabric domains in one tt-run job, one sub-context per domain.
+#   run_inter_domain_sanity.sh [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]
 # Separators in <devices>: ',' devices of one rank, ':' meshes of one domain, '/' host ranks of one mesh.
+# --hosts names one host per world rank, in rank order: domain A's ranks, then domain B's, each in mesh then host-rank
+# order. Without it every rank runs on this host. Device ids are local to each rank's host; TT_METAL_HOME and the MGDs
+# must be at the same path on every host.
 #   2 chips:            run_inter_domain_sanity.sh 0 1
 #   4 chips, one mesh:  run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
 #   4 chips, 2 meshes:  run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
 #   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
+#   2 machines:         run_inter_domain_sanity.sh --hosts hostA,hostB 0 0
 set -u
+usage="usage: $0 [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]"
+HOSTS=""
+case ${1:-} in
+    --hosts=*) HOSTS=${1#--hosts=}; shift ;;
+    --hosts)
+        if (( $# < 2 )); then
+            echo "$usage" >&2
+            exit 2
+        fi
+        HOSTS=$2
+        shift 2
+        ;;
+esac
 if (( $# < 2 || $# > 4 )); then
-    echo "usage: $0 <devices A> <devices B> [MGD A] [MGD B]" >&2
+    echo "$usage" >&2
     exit 2
 fi
 : "${TT_METAL_HOME:?}"
@@ -35,12 +52,11 @@ world_dom=()
 world_mesh=()
 world_hrank=()
 world_devs=()
-all_devs=()
 
 # Writes one sub-context rank-binding overlay and appends its ranks to the world tables in sub-context order.
 write_overlay() {
     local dom=$1 spec=$2 mgd=$3 yaml_path=$4
-    local local_rank=0 m h devs meshes hosts dlist
+    local local_rank=0 m h devs meshes hosts
     IFS=: read -ra meshes <<< "$spec"
     {
         echo "rank_bindings:"
@@ -59,8 +75,6 @@ write_overlay() {
                 world_mesh+=("$m")
                 world_hrank+=("$h")
                 world_devs+=("$devs")
-                IFS=, read -ra dlist <<< "$devs"
-                all_devs+=("${dlist[@]}")
                 local_rank=$((local_rank + 1))
             done
         done
@@ -76,6 +90,25 @@ subcontext_id_to_rank_bindings:
   1: "$OUT/d1.yaml"
 EOF
 
+world_host=()
+if [[ -n $HOSTS ]]; then
+    IFS=, read -ra world_host <<< "$HOSTS"
+    if (( ${#world_host[@]} != ${#world_dom[@]} )); then
+        echo "--hosts names ${#world_host[@]} hosts for ${#world_dom[@]} world ranks" >&2
+        exit 2
+    fi
+    declare -A next_slot=()
+    for r in "${!world_host[@]}"; do
+        h=${world_host[$r]}
+        if [[ -z $h ]]; then
+            echo "--hosts: empty host for world rank $r" >&2
+            exit 2
+        fi
+        echo "rank $r=$h slot=${next_slot[$h]:-0}"
+        next_slot[$h]=$(( ${next_slot[$h]:-0} + 1 ))
+    done > "$OUT/rankfile"
+fi
+
 if command -v tt-run >/dev/null 2>&1; then
     ttrun=(tt-run)
 else
@@ -85,6 +118,9 @@ fi
 mpi_args="--oversubscribe"
 if (( EUID == 0 )); then
     mpi_args+=" --allow-run-as-root"
+fi
+if [[ -n $HOSTS ]]; then
+    mpi_args+=" --rankfile $OUT/rankfile"
 fi
 
 cmd=()
@@ -100,9 +136,17 @@ cmd+=(
     "--gtest_filter=InterDomain.$TEST"
 )
 
+# tt-triage reads this host's devices only, so ranks placed elsewhere are left out.
+local_names=" $(hostname) $(hostname -s) localhost "
 dev_flags=()
-for d in "${all_devs[@]}"; do
-    dev_flags+=("--dev=$d")
+for r in "${!world_devs[@]}"; do
+    if [[ -n $HOSTS && $local_names != *" ${world_host[$r]} "* ]]; then
+        continue
+    fi
+    IFS=, read -ra dlist <<< "${world_devs[$r]}"
+    for d in "${dlist[@]}"; do
+        dev_flags+=("--dev=$d")
+    done
 done
 
 job_pid=""
@@ -116,7 +160,7 @@ trap cleanup INT TERM
 "${ttrun[@]}" "${cmd[@]}" > "$OUT/ttrun.log" 2>&1 &
 job_pid=$!
 
-if (( TIMEOUT > 30 )); then
+if (( TIMEOUT > 30 && ${#dev_flags[@]} > 0 )); then
     (
         trap 'kill "$sp" 2>/dev/null; exit 0' INT TERM
         sleep $((TIMEOUT - 30)) &
@@ -181,7 +225,7 @@ if (( rc != 0 )); then
     done
     for r in "${!world_dom[@]}"; do
         if [[ -n ${seen_failed[$r]:-} ]]; then
-            echo "failed rank $r: domain ${world_dom[$r]} mesh ${world_mesh[$r]} (host rank ${world_hrank[$r]}, devices ${world_devs[$r]})"
+            echo "failed rank $r: domain ${world_dom[$r]} mesh ${world_mesh[$r]} (host rank ${world_hrank[$r]}, devices ${world_devs[$r]}${world_host[$r]:+, host ${world_host[$r]}})"
         fi
     done
     if [[ -f "$OUT/triage.log" ]]; then
