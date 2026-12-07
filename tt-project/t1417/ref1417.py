@@ -324,8 +324,9 @@ YIELD_CMD = os.environ.get("REF1417_YIELD_CMD", "")  # exabox: prints a line per
 
 
 def yield_to_others(tag, n, steps):
-    """Before a computed forward on a shared node: when another user's job waits for it, end here (exit 9, state kept)."""
-    if not YIELD_CMD:
+    """Before a computed forward on a shared node: when another user's job waits for it, end here (exit 9, state kept).
+    Not before a piece's first computed forward, so a queue that is never empty cannot stall the render."""
+    if not YIELD_CMD or COMPUTED[0] == 0:
         return
     import subprocess
 

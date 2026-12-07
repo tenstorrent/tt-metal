@@ -1,0 +1,11 @@
+# task 1417: the exabox nodes its CPU renders may use, first usable wins (coordinator updates of 00:27 and 00:50 PST 12-07).
+# node partition minutes-per-render-job. Left out: a07u02, a07u08 (withdrawn, drained), b03u02 (DIIM-912), bh-glx-110-a08u14
+# (withdrawn), a08u02, b02u02, b02u08 (the toolkit's keep-off list), a06u02, a08u08 (held for others).
+bh-glx-120-b04u08 bh_wan_machines 480
+bh-glx-120-b04u02 bh_wan_machines 480
+bh-glx-120-b05u08 bh_wan_machines 480
+bh-glx-120-b05u02 bh_wan_machines 480
+bh-glx-120-b03u08 bh_wan_machines 480
+bh-glx-120-a06u08 bh_rev_c_sp4_A2A9 480
+bh-glx-120-a09u08 bh_rev_c_sp4_A2A9 480
+bh-glx-120-a09u02 bh_rev_c_sp4_A2A9 480

@@ -3,7 +3,7 @@
 # weights from Hugging Face, each in its own folder under dl/, checked by sha256. It ends by itself before the job's limit.
 # exit 0 all staged, 9 more to fetch (run it again: it goes on), 3 a wrong sha256, 4 the venv failed
 set -uo pipefail
-T=/data/smarton/fasth3/t1417; F=/data/smarton/fasth3; J=$T/jobs/stage; END=$((SECONDS + 1440))
+T=/data/smarton/fasth3/t1417; F=/data/smarton/fasth3; J=$T/jobs/stage; END=$((SECONDS + ${STAGE_SECONDS:-1440}))
 echo "stage start $(date -u +%FT%TZ) on $(hostname -s)"
 
 venv() {
@@ -51,16 +51,19 @@ for e in json.load(sys.stdin):
         print(urllib.parse.quote(e["path"]), (e.get("lfs") or {}).get("oid", ""), e.get("size", ""))' $RF | head -1)
 echo "ref2va file in the repository listing: ${R2V:-not found, the root path is tried}"
 R2VP=${R2V%% *}; [ -n "$R2VP" ] || R2VP=$RF
+if [ "${STAGE_ONLY:-}" = r2v ]; then  # called from a render job: only the ref2va file, in the foreground
+  get r2v https://huggingface.co/TenStrip/10Eros-Max/resolve/$REV/$R2VP $RF 6eb3b291a448cbfeed00328ea075c8f43551b1835af606a0ccae421765a122d4
+  exit $?
+fi
 rm -f $J/rc.*
 run venv venv
 run te get te $B/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors qwen3vl_32b_minimax_h3_bf16.safetensors 600d567f6a9629c8574e8e7041b199bdd9c59a986afa7906910a81919610607d
 run vae get vae $B/vae/minimax_h3_video_vae_fp16.safetensors minimax_h3_video_vae_fp16.safetensors 7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522
 run avae get avae $B/vae/minimax_h3_audio_vae_fp32.safetensors minimax_h3_audio_vae_fp32.safetensors 8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48
-run r2v get r2v https://huggingface.co/TenStrip/10Eros-Max/resolve/$REV/$R2VP $RF 6eb3b291a448cbfeed00328ea075c8f43551b1835af606a0ccae421765a122d4
 run up get up https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/main/minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors 6e0f35692784ba2376704a48a90fb07f90aef76ef21200d5525d6627a54fe909
 wait
 bad=0; more=0
-for n in venv te vae avae r2v up; do
+for n in venv te vae avae up; do
   r=$(cat $J/rc.$n 2> /dev/null || echo 9); echo "== $n rc $r: $(tail -3 $J/log.$n | tr '\n' ' ' | cut -c1-300)"
   [ $n = up ] && continue   # the upscaler is only for the two-pass card recipe
   case $r in 0) ;; 3 | 4) bad=$r ;; *) more=1 ;; esac
