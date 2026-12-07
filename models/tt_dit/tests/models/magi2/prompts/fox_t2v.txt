@@ -1,0 +1,69 @@
+# global_caption
+
+core_caption:A red fox walking through fresh snow in a pine forest, soft morning light, cinematic.
+format_and_structure:A short, continuous live-action nature shot with a slow, steady lateral tracking camera and no cuts.
+narrative_and_emotional_design:Calm and quiet. A single fox moves through a still winter forest; the mood is peaceful and observational.
+visual_design:Photorealistic wildlife cinematography. A red fox with a thick orange coat, white chest and black legs walks through knee-deep fresh snow between tall pine trunks. Low, soft golden morning light comes through the trees from behind, with gentle haze and long blue shadows on the snow. Natural, true-to-life colours, moderate contrast, shallow depth of field.
+audio_design:Natural ambience only: soft crunching footsteps in snow, a light breeze in the pines, distant bird calls. No music, no dialogue.
+
+continuity_requirements:Keep the fox's coat colour, size and markings constant. | Keep the lighting direction and the time of day constant. | Keep the snow untouched except for the fox's tracks.
+
+# reference_bank
+
+## reference_bank1
+
+reference_identifier:red_fox
+reference_type:character
+label:Red Fox
+role:The only animal in the shot.
+description:An adult red fox in its winter coat.
+appearance_or_design:Dense rust-orange fur, white chest and tail tip, black lower legs, pointed black-backed ears, amber eyes.
+
+## reference_bank2
+
+reference_identifier:pine_forest
+reference_type:setting
+label:Snowy Pine Forest
+role:The environment the fox walks through.
+description:A quiet pine forest after fresh snowfall.
+appearance_or_design:Straight dark pine trunks, snow-laden branches, smooth untouched snow on the ground, golden morning haze between the trees.
+
+# shot_timeline
+
+## shot_timeline1
+
+shot_identifier:shot_01_fox_walk
+
+time_range_seconds:0.0 | 1.0
+scene_reference_identifier:pine_forest
+shot_caption:A red fox walks from left to right through fresh snow between pine trees in soft morning light.
+camera_lighting_and_composition:Medium-wide shot at the fox's eye level; the camera tracks slowly alongside it. Warm backlight from low sun, soft shadows, the fox in focus and the background slightly blurred.
+motion_and_physical_logic:The fox steps carefully, lifting each paw clear of the snow; snow compresses under its paws and small puffs of powder rise. Its tail is held low and level.
+
+reference_identifiers:red_fox | pine_forest
+
+audio_event_identifiers:sfx_snow_steps | amb_forest
+
+# audio_event_timeline
+
+## audio_event_timeline1
+
+audio_event_identifier:sfx_snow_steps
+event_type:sound effect
+
+time_range_seconds:0.0 | 1.0
+source_reference_identifier:red_fox
+audio_caption:Soft, muffled crunching of paws in fresh snow.
+synchronization_note:Sync with each paw landing.
+
+## audio_event_timeline2
+
+audio_event_identifier:amb_forest
+event_type:ambience
+
+time_range_seconds:0.0 | 1.0
+source_reference_identifier:pine_forest
+audio_caption:A light breeze in the pine branches and faint distant bird calls.
+synchronization_note:Continuous under the whole shot.
+
+generation_requirements:Photorealistic, natural colours, no text, no watermark.
