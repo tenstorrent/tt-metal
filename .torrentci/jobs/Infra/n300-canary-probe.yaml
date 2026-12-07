@@ -1,0 +1,34 @@
+---
+# Minimal n300 card job: the card check runs before any step, so a passing job
+# plus its card-check report proves the n300 binding. No builds or downloads.
+jobs:
+  - id: n300-canary-probe
+    name: n300 canary probe
+    description: List the card devices and print tt-smi's snapshot on one n300
+    timeout: 10m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        accelerator:
+          type: n300
+          count: 1
+        resources:
+          requests:
+            cpu: '4'
+            memory: 8Gi
+            ephemeral-storage: 10Gi
+          limits:
+            cpu: '4'
+            memory: 8Gi
+            ephemeral-storage: 10Gi
+    steps:
+      - id: probe
+        kind: shell
+        shell:
+          run:
+            - ls -l /dev/tenstorrent
+            - command -v tt-smi && tt-smi -s || echo "tt-smi is not in this image"
