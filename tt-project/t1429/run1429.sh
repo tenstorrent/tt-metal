@@ -56,6 +56,9 @@ LEAF=$E/$LEAF/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$R/out/$LABEL
 export T1205_ROOT=$O T1205_LABEL=$LABEL T1205_CASES=$R/cases.json T1205_FRAME=$R/frames/ex4-first.png T1205_END=$R/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT=$OPT
 case $LABEL in hffm*) export T1429_CASE=mo ;; esac    # the motion scene (task 1427's tracking shot), sent as text alone
+# hffp*: the same scene with pictures, so a token of mode e is a first+last-frame clip of a moving camera (what a stream
+# sends): frames 0 and 242 of arm S's text-alone clip of job 567 (frames/mo-*.png); a token of mode t stays text alone
+case $LABEL in hffp*) export T1429_CASE=mo T1205_FRAME=$R/frames/mo-first.png T1205_END=$R/frames/mo-last.png ;; esac
 for f in $T1205_ADAPTER $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \

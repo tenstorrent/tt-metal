@@ -88,8 +88,8 @@ for y in "$D"/out/*/*.yuv; do
     arm=$(echo "$n" | sed -n 's/.*-n[0-9]*-\([A-Z][0-9]*\)-[aet]-s[0-9]*\(-r[0-9]*\)\?$/\1/p')
     s=$(dirname "$y")/$(echo "$n" | sed 's/-n\([0-9]*\)-[A-Z][0-9]*-\([aet]\)-s\([0-9]*\).*$/-n\1-S-\2-s\3/').yuv
     if [ ! -s "$R/steps/$n.json" ] && [ -s "$s" ]; then
-        last=-; case "$n" in *-e-s*) last=$FR/ex4-last.png ;; esac
-        first=$FR/ex4-first.png; case "$n" in *-t-s*) first=- ;; esac
+        last=-; case "$n" in *-e-s*) last=$FR/$cs-last.png ;; esac    # the scene's own pictures (frames/ex4-*.png, frames/mo-*.png)
+        first=$FR/$cs-first.png; case "$n" in *-t-s*) first=- ;; esac
         "$CPU" "$PY" -I "$T/t1429/steps1429.py" rows "$D/tmp/$n.steps.json" "$s" "$y" "$first" "$last" >> "$R/log/steps.log" 2>&1 </dev/null \
             && mv "$D/tmp/$n.steps.json" "$R/steps/$n.json" || log "FAILED steps $n"
     fi
@@ -99,24 +99,26 @@ done
 # ---- per job, mode and seed: 2x crops of RULE's windows, S row first, then every arm of the job
 for d in "$D"/out/*/; do
     l=$(basename "$d")
-    for sc in "$R"/clips/$l-*s-n243-S-[aet]-s[0-9][0-9]-raw.mp4; do
+    for sc in "$R"/clips/$l-*s-n[0-9]*-S-[aet]-s[0-9][0-9]-raw.mp4; do
         [ -s "$sc" ] || continue
         k=$(basename "$sc" -raw.mp4); ms=${k#*-S-}     # e-s44
-        cs=${k#$l-}; cs=${cs%%s-n243-*}                # ex4 or mo
+        cs=${k#$l-}; nf=${cs#*s-n}; nf=${nf%%-*}; cs=${cs%%s-n[0-9]*}    # ex4 or mo; the clip's frames (243, 124)
+        key=$l-$ms; at=8,24,60,120,180,235
+        [ "$nf" = 243 ] || { key=$l-n$nf-$ms; at=8,24,48,72,96,118; }    # a shorter clip: a sheet of its own, frames inside it
         A="S=$sc"
-        for c in "$R"/clips/$l-${cs}s-n243-*-$ms-raw.mp4; do
-            a=$(basename "$c" -raw.mp4); a=${a#$l-${cs}s-n243-}; a=${a%-$ms}
+        for c in "$R"/clips/$l-${cs}s-n$nf-*-$ms-raw.mp4; do
+            a=$(basename "$c" -raw.mp4); a=${a#$l-${cs}s-n$nf-}; a=${a%-$ms}
             [ "$a" = S ] || A="$A|$a=$c"
         done
-        [ "$(cat "$R/crops/$l-$ms.arms" 2>/dev/null)" = "$A" ] && continue
+        [ "$(cat "$R/crops/$key.arms" 2>/dev/null)" = "$A" ] && continue
         ok=1
         W="quills:240,280,240,90 eyes:280,340,180,90 chest:280,480,180,110 sign:1150,300,192,192"
         # the motion scene has no start picture to choose windows on: four fixed windows (centre, left, right, ground)
         [ "$cs" = ex4 ] || W="centre:576,264,192,240 left:150,250,240,200 right:950,250,240,200 ground:500,560,300,160"
         for w in $W; do
-            ( IFS='|'; set -- $A; "$CPU" "$PY" -I "$CROPS" "$R/crops/$l-$ms-${w%%:*}.jpg" "${w#*:}" 8,24,60,120,180,235 "$@" >> "$R/log/crops.log" 2>&1 </dev/null ) || { ok=0; log "FAILED crops $l $ms ${w%%:*}"; }
+            ( IFS='|'; set -- $A; "$CPU" "$PY" -I "$CROPS" "$R/crops/$key-${w%%:*}.jpg" "${w#*:}" $at "$@" >> "$R/log/crops.log" 2>&1 </dev/null ) || { ok=0; log "FAILED crops $key ${w%%:*}"; }
         done
-        [ $ok = 1 ] && echo "$A" > "$R/crops/$l-$ms.arms"
+        [ $ok = 1 ] && echo "$A" > "$R/crops/$key.arms"
     done
 done
 

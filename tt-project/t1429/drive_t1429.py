@@ -114,6 +114,10 @@ ARMS1429 = {
     # arm D, the tree's step cache (a forward reuses the last computed forward's blocks 1.. while its first block's
     # output moved less than the threshold): D1 at the base model's served value, D2 looser. Served grid, 8 forwards.
     "D1": {"env": {"MINIMAX_H3_STEP_CACHE": "0.06276"}}, "D2": {"env": {"MINIMAX_H3_STEP_CACHE": "0.15"}},
+    # wave 5 (09:20 PST 12-07), after every arm that steps 1.0 -> 0.839 -> 0.5 showed a one-frame hitch each second on
+    # the tracking shot (job 567; S and C62, on all 9 nodes, have none): which merged pair makes it. M1 merges the
+    # first pair alone (1.0 -> 0.839), M2 the second alone (0.839 -> 0.5); 7 dense forwards each.
+    "M1": {"nodes": [0, 2, 3, 4, 5, 6, 7, 8]}, "M2": {"nodes": [0, 1, 2, 4, 5, 6, 7, 8]},
 }
 ARM_KEYS = ("MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_LOWRES_UPSCALE", "H3_SOL_ATTN", "H3_SOL_DENSE_STEPS", "H3_SOL_COUNT_LOWRES",
             "MINIMAX_H3_STEP_CACHE")
