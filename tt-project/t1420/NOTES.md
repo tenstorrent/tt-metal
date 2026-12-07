@@ -34,6 +34,16 @@ Order: coordinator update of 03:30 PST 12-07 (Quad's note 468e5de2f575d87b: yyz2
   rms 1.2e-6 (std 1.0; audio input equal); output v PCC 0.99999999992, rms 1.8e-5 against std 1.41 (max abs 7.2e-3);
   audio output rms 6.2e-6. The two hosts agree on forward 1 to rounding. 9,248 s on blx04 against 1,826 s (5.06 times).
 - Part B of the update: nothing to stop on blx04, its render had ended itself at 03:16 PST (run 5163 below).
+- Paired rate on yyz2-d35u02 (read 03:48 PST, progress.jsonl block rows): seed 44 forward 2 (started 03:36:30 PST) block
+  4 at 236.8 s, 8 at 470.0 s, 12 at 701.7 s = 58.5 s a block; seed 43 forward 2 (started 03:24:40 PST) block 20 to 24
+  237.3 s, 24 to 28 236.1 s = 59.2 s a block; alone 35.85 s a block (143.4 s per 4). Pairing costs each render 39% of
+  its speed (factor 1.63; the pair does 1.22 times the work of one alone). The update's limit is half, so both stay
+  paired. A paired forward: 48.8 min. Estimates (not measured): seed 43's forwards end about 09:00 PST, seed 44's about
+  09:15 PST (alone for its last part), rows about 09:45 PST; seed 42 alone on yyz2-d30u08 about 06:57 PST, rows about
+  07:20 PST. Not taken: seed 44 alone first (about 07:10 PST) and seed 43 after it (about 10:25 PST). If the
+  coordinator orders it: `ssh yyz2-d35u02 kill -STOP 1368676` (seed 43's render, ours, pid in `ref-s43/pid`) and
+  `kill -CONT 1368676` when seed 44 has ended; nothing is lost, the process keeps its memory.
+  Note posted 03:50 PST (`ROWS hyperflow-cpu yyz2-d35u02-rate (paired, measured)`).
 
 ## Run 5163 (03:23-03:35 PST 12-07, a standard wake): the blx04 render ended itself; nothing judged
 - Woken by the probe line "the blx04 chain chain1420c ended (rc 4) without DONE". Cause, from the log's last line
