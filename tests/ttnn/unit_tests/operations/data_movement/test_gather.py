@@ -22,6 +22,7 @@ from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils imp
     block_shards,
     contiguous_1d_shards,
     full_range_input,
+    height_sharded_l1_config,
 )
 
 TILE_HEIGHT = 32
@@ -874,4 +875,111 @@ def test_gather_rm_from_folded_nd_shard_rows(device):
 
     output = ttnn.gather(t, -1, index=i, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
+    assert_exact(torch.gather(x, -1, index), ttnn.to_torch(output))
+
+
+# The tensors of a cached program are bound by address, so a second dispatch on replacement allocations has to
+# refresh them. Each case sits on a different native factory: width in tiles (or index width) picks single or multi core.
+@pytest.mark.parametrize(
+    "layout, input_width, index_width",
+    [
+        (ttnn.TILE_LAYOUT, 61 * 32, 61 * 32),
+        (ttnn.TILE_LAYOUT, 8 * 32, 62 * 32),
+        (ttnn.ROW_MAJOR_LAYOUT, 1920, 1920),
+        (ttnn.ROW_MAJOR_LAYOUT, 1920, 1984),
+        (ttnn.ROW_MAJOR_LAYOUT, 1984, 1984),
+    ],
+    ids=[
+        "tile_wide_input_wide_index",
+        "tile_narrow_input_wide_index",
+        "rm_index_1920",
+        "rm_index_1984",
+        "rm_both_1984",
+    ],
+)
+def test_gather_native_cache_hit_replacement_allocations(device, layout, input_width, index_width):
+    input_shape, index_shape = [1, 1, 32, input_width], [1, 1, 32, index_width]
+
+    def make_operands(seed):
+        generator = torch.Generator().manual_seed(seed)
+        x = torch.randn(input_shape, generator=generator).to(torch.bfloat16)
+        index = torch.randint(0, input_width, index_shape, generator=generator, dtype=torch.int64)
+        xt = ttnn.from_torch(x, ttnn.bfloat16, layout=layout, device=device)
+        it = ttnn.from_torch(index, ttnn.uint16, layout=layout, device=device)
+        return x, index, xt, it
+
+    entries_before_first = device.num_program_cache_entries()
+    x_first, index_first, xt_first, it_first = make_operands(1)
+    out_first = _force_native(xt_first, -1, it_first)
+
+    entries_after_first = device.num_program_cache_entries()
+    assert entries_after_first > entries_before_first, "first dispatch did not populate the program cache"
+    # The first operands stay alive, so the second set cannot reuse their addresses.
+    x_second, index_second, xt_second, it_second = make_operands(2)
+    out_second = _force_native(xt_second, -1, it_second)
+
+    assert device.num_program_cache_entries() == entries_after_first, "second dispatch missed the program cache"
+    assert_exact(torch.gather(x_first, -1, index_first), ttnn.to_torch(out_first))
+    assert_exact(torch.gather(x_second, -1, index_second), ttnn.to_torch(out_second))
+
+
+# The row-major multi-core factory splits each index row across cores in whole alignment units. Mirrors its split so a
+# case can check that a core's slice straddles a shard boundary.
+_L1_ALIGNMENT_BYTES = 16
+
+
+def _rm_multi_core_slices(num_cores, index_width, index_elem_size, output_elem_size):
+    w_unit = np.lcm(
+        _L1_ALIGNMENT_BYTES // np.gcd(_L1_ALIGNMENT_BYTES, index_elem_size),
+        _L1_ALIGNMENT_BYTES // np.gcd(_L1_ALIGNMENT_BYTES, output_elem_size),
+    )
+    units = -(-index_width // w_unit)
+    cores = min(num_cores, units)
+    per_core, extra = divmod(units, cores)
+    slices, start = [], 0
+    for core in range(cores):
+        width = min((per_core + (core < extra)) * w_unit, index_width - start)
+        slices.append((start, width))
+        start += width
+    return slices
+
+
+_SHARDED_INDEX_WIDTH = 2240
+_SHARD_WIDTH = 280
+_GATHER_GRID = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(4, 2))])
+
+
+@pytest.mark.parametrize("index_dtype", [ttnn.uint16, ttnn.uint32], ids=["uint16_index", "uint32_index"])
+@pytest.mark.parametrize("sharding", ["height", "width", "block"])
+def test_gather_native_rm_multi_core_sharded(device, sharding, index_dtype):
+    # Index rows wider than 1920 select the multi-core row-major factory. The 280-wide shards of width and block
+    # sharding do not divide the 15-core split, so a core's slice crosses a shard boundary.
+    torch.manual_seed(0)
+    rows = 64 if sharding == "block" else 32
+    shape = [1, 1, rows, _SHARDED_INDEX_WIDTH]
+    if sharding == "height":
+        memory_config = height_sharded_l1_config(shape, 8)
+    elif sharding == "width":
+        memory_config = ttnn.create_sharded_memory_config(
+            (rows, _SHARD_WIDTH),
+            core_grid=ttnn.CoreGrid(y=1, x=_SHARDED_INDEX_WIDTH // _SHARD_WIDTH),
+            strategy=ttnn.ShardStrategy.WIDTH,
+            use_height_and_width_as_shard_shape=True,
+        )
+    else:
+        memory_config = block_shards((rows // 2, _SHARD_WIDTH), 2, _SHARDED_INDEX_WIDTH // _SHARD_WIDTH)
+
+    if sharding != "height":
+        index_elem_size = 2 if index_dtype == ttnn.uint16 else 4
+        slices = _rm_multi_core_slices(_GATHER_GRID.num_cores(), _SHARDED_INDEX_WIDTH, index_elem_size, 2)
+        assert any(start // _SHARD_WIDTH != (start + width - 1) // _SHARD_WIDTH for start, width in slices)
+
+    x = full_range_input(shape, ttnn.bfloat16)
+    index = torch.randint(0, _SHARDED_INDEX_WIDTH, shape, dtype=torch.int64)
+    xt = ttnn.from_torch(x, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config)
+    it = ttnn.from_torch(index, index_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config)
+
+    output = _force_native(xt, -1, it, memory_config=memory_config, sub_core_grids=_GATHER_GRID)
+
+    assert output.memory_config() == memory_config
     assert_exact(torch.gather(x, -1, index), ttnn.to_torch(output))
