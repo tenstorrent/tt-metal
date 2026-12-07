@@ -43,7 +43,7 @@ class NanoGPTConfig:
     n_embd: int = 768  # Embedding dimension
     n_layer: int = 12  # Number of transformer blocks
     n_head: int = 12  # Number of attention heads
-    dropout: float = 0.2  # Dropout probability (matching C++ default: dropout_prob = 0.2F)
+    dropout: float = 0.2  # Dropout probability
     bias: bool = True  # Use bias in linear layers and layer norm
     runner_type: RunnerType = RunnerType.Default  # For memory efficient block execution
     weight_tying: WeightTyingType = WeightTyingType.Disabled  # Ties tok_emb and fc weights
@@ -55,11 +55,7 @@ class NanoGPTConfig:
 
 
 class NanoGPT(AbstractModuleBase):
-    """NanoGPT model implemented in Python using ttml operations.
-
-    This implementation matches the C++ ttml::models::gpt2::Transformer class.
-    See tt-train/sources/ttml/models/gpt2.cpp for reference.
-    """
+    """NanoGPT model implemented in Python using ttml operations."""
 
     def __init__(self, config: NanoGPTConfig) -> None:
         super().__init__()
@@ -129,7 +125,7 @@ class NanoGPT(AbstractModuleBase):
         Returns:
             Logits tensor, shape [batch_size, 1, seq_len, vocab_size]
         """
-        # Token embedding (matching C++ tok_emb_out = (*tok_emb)(x))
+        # Token embedding
         tok_emb_out = self.tok_emb(idx)
         out = self.pos_emb(tok_emb_out)
 
@@ -152,10 +148,18 @@ class NanoGPT(AbstractModuleBase):
             self.ln_f_beta.tensor if self.ln_f_beta else None,
         )
 
-        # Output projection (matching C++ logits = (*fc)(out))
+        # Output projection
         logits = self.fc(out)
 
         return logits
+
+    def load_from_safetensors(self, safetensors_path: str) -> None:
+        """Load HuggingFace GPT-2 weights from a directory of .safetensors files.
+
+        Args:
+            safetensors_path: Directory holding the .safetensors file(s)
+        """
+        load_gpt2_from_safetensors(self, safetensors_path, self.config)
 
 
 def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:

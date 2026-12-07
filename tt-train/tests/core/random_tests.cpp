@@ -16,7 +16,6 @@
 #include "autograd/auto_context.hpp"
 #include "core/random.hpp"
 #include "core/random_sse.hpp"
-#include "models/gpt2.hpp"
 #include "models/llama.hpp"
 
 class RandomGenerationTests : public ::testing::Test {

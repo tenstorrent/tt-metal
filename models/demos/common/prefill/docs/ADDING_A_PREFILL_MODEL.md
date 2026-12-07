@@ -203,6 +203,12 @@ class PrefillRuntime:  # structural contract — not a base class you must inher
         `config.first_layer_idx`; if it numbers its blocks globally at build time, pass it through."""
 ```
 
+A runtime that can fail one request instead of stopping (MiniMax-M3, when an image's embeddings cannot be served)
+calls `sink.chunk_failed(slot_id, actual_start, actual_end)` for that chunk, on a rank that reports its layers and no
+later than that rank's last layer of it, and still reports every layer. With `PREFILL_LAYER_ACK_D2H=1` there is no
+layer sink, so on the first rank with `PREFILL_MEDIA_MAX_REFS > 0` the runner passes one through
+`set_chunk_failure_sink(sink)` if the runtime has it.
+
 ### 2.1 Packed forwards (optional)
 
 With `PREFILL_FORWARD_TOKENS_BUDGET` (default `chunk_size`, a multiple of it) one forward carries
@@ -296,7 +302,8 @@ forward then carries every chunk's MTP lookahead, chunk by chunk:
 
 A multimodal prompt holds one placeholder token per media token (an image's patches); an encoder service stores
 each item's embedding rows in the media embedding store (`models/common/multimedia_store/`) under a 32-byte media
-key. With `PREFILL_MEDIA_MAX_REFS > 0` (the engine must use the same value; adapters get it as `PrefillRunParams.media_max_refs`) the first rank's H2D metadata continues
+key. With `PREFILL_MEDIA_MAX_REFS > 0` (every rank and the engine must use the same value; adapters get it as
+`PrefillRunParams.media_max_refs`) the first rank's H2D metadata continues
 after the chunk records with up to that many `prefill_chunk.MediaRef(chunk_index, start_pos, end_pos, media_key)`
 records (layout in `prefill_chunk.py`). The runner decodes and validates them (`validate_media_refs`: chunk order,
 then position order, no overlaps) and passes them to the first rank's runtime as `media_refs=`: the forward's refs

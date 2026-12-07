@@ -19,6 +19,19 @@ dashboards:
       - job: runtime-basic-p150b-asan
         when:
           changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      # train-merge-gate-tests, four GTEST shards on one p150b each.
+      - job: train-merge-gate-p150b-0
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-1
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-2
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-3
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
       # ttnn-basic-tests, one card per SKU.
       - job: ttnn-basic-n150-asan
         when:
@@ -27,3 +40,17 @@ dashboards:
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       - job: check-doc
+      - job: check-metal-kernel-count
+      - job: check-forbidden-imports
+      - job: check-symlinks-valid
+      - job: check-sweeps-workflow
+      - job: check-interleaved-addr-gen-usage
+      - job: check-docker-bake-ci
+      # build (Release, Ubuntu 22.04).
+      - job: release-build
+        when:
+          changed: [cmake, any-code, docs, ttsim-ci, image]
+      # The TSan build the TSan smoke legs install from.
+      - job: tsan-build
+        when:
+          changed: [any-code, image]

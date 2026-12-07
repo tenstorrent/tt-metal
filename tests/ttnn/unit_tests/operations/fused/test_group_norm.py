@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import (
+from tests.ttnn.unit_tests.operations.fused.sdxl_group_norm_cases import (
     run_sdxl_base_group_norm,
     run_sdxl_base_group_norm_negative_mask,
     run_sdxl_base_group_norm_test,
@@ -508,7 +508,7 @@ def test_group_norm_height_sharded_non_tile_aligned(device, N, C, H, W, num_grou
 @pytest.mark.parametrize(
     "use_welford, out_row_major",
     [(False, False), (True, False), (False, True)],
-    ids=["tile_reduction", "two_pass_tile_fallback", "row_major_out"],
+    ids=["tile_reduction", "welford_requested_falls_back", "row_major_out"],
 )
 def test_group_norm_block_sharded_non_tile_aligned(
     device, N, C, H, W, num_groups, grid_y, grid_x, use_welford, out_row_major
@@ -576,8 +576,10 @@ def test_group_norm_block_sharded_non_tile_aligned(
     input_tensor = ttnn.to_memory_config(input_tensor, sharded_mem_config)
 
     # Twice: the sharded path ships the corrected reduce scaler and K as RUNTIME args, so a
-    # program-cache hit on the second call must not lose or stale them.
-    for _ in range(2):
+    # program-cache hit on the second call must not lose or stale them. use_welford=True only on the
+    # second call: it falls back to the first call's program, so it adds no cache entry and gives the same bits.
+    outputs, cache_entries = [], []
+    for call_use_welford in (False, use_welford):
         output_tensor = ttnn.group_norm(
             input_tensor,
             num_groups=num_groups,
@@ -588,12 +590,16 @@ def test_group_norm_block_sharded_non_tile_aligned(
             core_grid=grid_size,
             output_layout=ttnn.ROW_MAJOR_LAYOUT if out_row_major else ttnn.TILE_LAYOUT,
             inplace=False,
-            use_welford=use_welford,
+            use_welford=call_use_welford,
         )
         ttnn.synchronize_device(device)
-    output_tensor = ttnn.to_memory_config(output_tensor, ttnn.DRAM_MEMORY_CONFIG)
-    output_tensor = ttnn.to_torch(ttnn.from_device(output_tensor))
-    output_tensor = output_tensor.reshape(N, 1, -1, C)[:, :, : W * H, :]
+        output_tensor = ttnn.to_memory_config(output_tensor, ttnn.DRAM_MEMORY_CONFIG)
+        outputs.append(ttnn.to_torch(ttnn.from_device(output_tensor)))
+        cache_entries.append(device.num_program_cache_entries())
+    if use_welford:
+        assert cache_entries[1] == cache_entries[0]
+        assert torch.equal(outputs[1], outputs[0])
+    output_tensor = outputs[1].reshape(N, 1, -1, C)[:, :, : W * H, :]
 
     assert_numeric_metrics(torch_output_tensor, output_tensor, atol=0.08, frobenius_threshold=0.03)
 

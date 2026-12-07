@@ -364,7 +364,6 @@ assert not (DFLASH_ENABLED and not USE_TRACE), (
 )
 
 os.environ.setdefault("PREFILL_TTNN_CACHE", ADAPTER.ttnn_cache_default)
-os.environ.setdefault("TT_METAL_SHM_TRACKING_DISABLED", "1")
 
 _shutdown = False
 
@@ -406,11 +405,19 @@ def _no_provided_levels():
     return provided_levels_from_words([0] * max(MTP_LEVEL_WORDS, 1))
 
 
+def _attach_media_failure_sink(runtime, connect):
+    """With D2H layer acks, a first rank that takes media refs reports a chunk whose media cannot be served from the
+    host, into the ring beside the device's acks. connect() opens a producer on that ring; returns it, or None."""
+    if MEDIA_MAX_REFS and runtime.config.is_first_rank and getattr(runtime, "set_chunk_failure_sink", None) is not None:
+        producer = connect()
+        runtime.set_chunk_failure_sink(LayerCompletionRingWriter(producer, is_shutdown=lambda: _shutdown))
+        return producer
+    return None
+
+
 def _decode_metadata(metadata_msg: ttnn.Tensor, with_provided_levels: bool = False, with_media: bool = False) -> dict:
     """The forward's metadata from one D2H read: the words after the chunk metadata are MTP provided_levels (one per
-    chunk) on D2D, the media refs on H2D. A malformed ref is a protocol error and stops the runner. A missing or
-    wrong-size embedding stops it too, until the runner fails only that request with a failed-chunk layer
-    completion (#66192)."""
+    chunk) on D2D, the media refs on H2D. A malformed ref is a protocol error and stops the runner."""
     m = _first_local_shard(metadata_msg).view(torch.int32).flatten()
     n = CHUNK_METADATA_SIZE_BYTES // 4
     meta = _meta_from_words(m[:n].tolist())
@@ -1474,6 +1481,16 @@ def _print_config() -> None:
     logger.info("\n" + "\n".join(lines))
 
 
+def _check_media_first_stage_hosts(layout: StageLayout) -> None:
+    """Each host of the first stage decides on its own which chunks' media failed, so the hosts of one shared mesh
+    could disagree (#68209)."""
+    if MEDIA_MAX_REFS and layout.hosts_per_stage[0] > 1:
+        raise RuntimeError(
+            f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} needs the first stage on one host, not "
+            f"{layout.hosts_per_stage[0]} (PREFILL_STAGE_HOSTS); see #68209"
+        )
+
+
 def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     if num_ranks <= 1:
         return
@@ -1495,6 +1512,7 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         "PREFILL_ENABLE_MIGRATION": migration_publish_enabled(),
         "PREFILL_MIGRATION_EXPORT_TO_FILE": migration_file_export_enabled(),
         "PREFILL_HYBRID_PAGE_POOL_V2": HYBRID_PAGE_POOL_V2,
+        "PREFILL_MEDIA_MAX_REFS": MEDIA_MAX_REFS,
         "PREFILL_MASTER_RANK": int(os.environ.get("PREFILL_MASTER_RANK", "0")),
         # Only the master rank writes it, and a rank started without it would skip the write unnoticed.
         model_descriptor.PATH_ENV: os.environ.get(model_descriptor.PATH_ENV, ""),
@@ -1516,6 +1534,24 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     )
 
 
+def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank: int, is_first_rank: bool) -> None:
+    """Serve requests, then call the runtime's release_trace hook, also when serving raises. After a failed serve, a
+    failing hook is logged, so the serve error is the one raised."""
+
+    def release_trace():
+        getattr(runtime, "release_trace", lambda: None)()
+
+    try:
+        _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
+    except BaseException:
+        try:
+            release_trace()
+        except Exception:
+            logger.exception("[prefill] release_trace after a failed serve")
+        raise
+    release_trace()
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
@@ -1534,6 +1570,7 @@ def main() -> None:
     _assert_ranks_agree_on_config(rank, num_ranks)
     if os.environ.get(model_descriptor.PATH_ENV) and rank == int(os.environ.get("PREFILL_MASTER_RANK", "0")):
         model_descriptor.remove(os.environ[model_descriptor.PATH_ENV])
+    _check_media_first_stage_hosts(layout)
     check_packed_forward_support(
         FORWARD_CHUNKS,
         indexer_indices=num_stages > 1 and ADAPTER.passes_indexer_indices,
@@ -1620,11 +1657,7 @@ def main() -> None:
     kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
     runtime.compile(kv_caches)
 
-    _serve_request(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
-
-    _release_trace = getattr(runtime, "release_trace", None)
-    if _release_trace is not None:
-        _release_trace()
+    _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
 
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
     ttnn.close_mesh_device(mesh_device)
@@ -1814,9 +1847,12 @@ def _serve_request(
                 runtime.set_d2h_ack_service(d2h_service)
             else:
                 layer_ack_service.start()
+            producer = _attach_media_failure_sink(
+                runtime, lambda: LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
+            )
             source_desc = "D2H device records"
         else:
-            # Host-callback transport: the only one MiniMax-M3 and GPT-OSS have.
+            # Host-callback transport (PREFILL_LAYER_ACK_D2H=0).
             if getattr(runtime, "set_layer_completion_sink", None) is None:
                 raise RuntimeError(
                     f"runtime {type(runtime).__name__} does not implement set_layer_completion_sink(sink), "
