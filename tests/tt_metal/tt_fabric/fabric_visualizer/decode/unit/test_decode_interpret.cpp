@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Interpreters that need more than their value: each reads what it needs from the value's context, built as the walk
-// builds it, against the manifest's hand-built facts. No device.
+// Interpreters that need more than their value, and the analyses beside them: each reads what it needs from the
+// value's context, or the slot's location, built as the walk builds it, against the manifest's hand-built facts. No
+// device.
 
 #include <gtest/gtest.h>
 
@@ -14,9 +15,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
@@ -31,17 +35,21 @@ protected:
     // The context of element `element_index` of E0's region at `path`. The facts must not change after the first
     // call, which builds the mesh geometry from them.
     ValueContext make_context(std::string_view path, uint32_t element_index = 0) {
+        return ValueContext{
+            .rank = get_rank(), .mesh = facts_.meshes.at(0), .path = path, .element_index = element_index};
+    }
+
+    // Where E0's ring buffer at `path` is, under the same rule as make_context.
+    SlotLocation make_slot_location(std::string_view path) {
+        return SlotLocation{.rank = get_rank(), .router = get_router(), .router_ref = router_ref_, .path = path};
+    }
+
+    const RankContext& get_rank() {
         if (!geometry_.has_value()) {
             geometry_.emplace(facts_);
             rank_.emplace(RankContext{.facts = facts_, .geometry = *geometry_});
         }
-        return ValueContext{
-            .rank = *rank_,
-            .mesh = facts_.meshes.at(0),
-            .router = get_router(),
-            .router_ref = router_ref_,
-            .path = path,
-            .element_index = element_index};
+        return *rank_;
     }
 
     manifest::Router& get_router() { return manifest::get_router(facts_, "M0/C0/E0"); }
@@ -67,30 +75,70 @@ LowLatencyPacketHeaderT<0> make_write_here_header() {
     return header;
 }
 
-TEST_F(DecodeInterpretTest, CodeProfilingTimerEnabledByItsPathsErisc) {
-    get_router().fields.at(0).code_profiling_timers = 0b10;
+TEST_F(DecodeInterpretTest, CodeProfilingTimerIsNamedByItsElement) {
+    get_router().fields.at(0).code_profiling_timers = 0b1;
     const std::string path = manifest::format_fields_member_region_path("", 0, "code_profiling");
-    const CodeProfilingTimerResult result{};
+    const json out =
+        Interpreter<CodeProfilingTimerResult>::make_json(CodeProfilingTimerResult{}, make_context(path, 0));
 
-    EXPECT_EQ(Interpreter<CodeProfilingTimerResult>::make_json(result, make_context(path, 1)).at("enabled"), true);
-    EXPECT_EQ(Interpreter<CodeProfilingTimerResult>::make_json(result, make_context(path, 0)).at("enabled"), false);
+    EXPECT_EQ(out.at("timer").at("name"), "receiver_channel_forward");
+    // Whether the ERISC has the timer on is the region's analysis, not the value's.
+    EXPECT_FALSE(out.contains("enabled"));
 }
 
-TEST_F(DecodeInterpretTest, CodeProfilingTimerOutsideAnEriscsFieldsHasNoEnabled) {
-    get_router().fields.at(0).code_profiling_timers = 0b1;
-    const json out =
-        Interpreter<CodeProfilingTimerResult>::make_json(CodeProfilingTimerResult{}, make_context("leftover_l1"));
+TEST_F(DecodeInterpretTest, CodeProfilingTimersEnabledByTheEriscsField) {
+    for (manifest::RouterFields& fields : get_router().fields) {
+        fields.code_profiling.reset();
+    }
+    get_router().fields.at(0).code_profiling_timers = 0b10;
+    get_router().fields.at(0).code_profiling = manifest::register_l1_region<CodeProfilingTimerResult>(0x2000, 3);
 
-    EXPECT_FALSE(out.contains("enabled"));
-    EXPECT_TRUE(out.contains("timer"));
+    const std::vector<EriscCodeProfilingTimers> timers = find_enabled_code_profiling_timers(get_router());
+
+    ASSERT_EQ(timers.size(), 1u);
+    EXPECT_EQ(timers[0].erisc, 0u);
+    EXPECT_EQ(timers[0].enabled, (std::vector<bool>{false, true, false}));
+    EXPECT_EQ(make_code_profiling_timers_json(timers[0]), json({{"enabled", {false, true, false}}}));
+}
+
+TEST_F(DecodeInterpretTest, TelemetryStatisticsWrittenByTheEriscsFields) {
+    for (manifest::RouterFields& fields : get_router().fields) {
+        fields.telemetry_enabled = false;
+    }
+    get_router().fields.at(0).telemetry_enabled = true;
+    get_router().fields.at(0).telemetry_stats_mask = DynamicStatistics::BANDWIDTH | DynamicStatistics::HEARTBEAT_TX;
+
+    const TelemetryStatistics statistics = find_written_telemetry_statistics(get_router());
+
+    EXPECT_TRUE(statistics.bandwidth);
+    ASSERT_EQ(statistics.erisc.size(), 2u);
+    EXPECT_FALSE(statistics.erisc[0].router_state);
+    EXPECT_TRUE(statistics.erisc[0].tx_heartbeat);
+    EXPECT_FALSE(statistics.erisc[0].rx_heartbeat);
+    // ERISC 1 has telemetry off, or the router has no ERISC 1.
+    EXPECT_FALSE(statistics.erisc[1].tx_heartbeat);
+}
+
+TEST_F(DecodeInterpretTest, TelemetryShowsEveryStatisticAsRead) {
+    // No ERISC writes any statistic, and the interpreter still shows each one as read.
+    for (manifest::RouterFields& fields : get_router().fields) {
+        fields.telemetry_enabled = false;
+    }
+    FabricTelemetry value{};
+    value.static_info.version = facts_.arch.fabric_telemetry_version;
+    value.dynamic_info.erisc[0].tx_heartbeat.full = 5;
+
+    const json out = Interpreter<FabricTelemetry>::make_json(value, make_context("l1_areas/fabric_telemetry"));
+
+    EXPECT_EQ(out.at("dynamic_info").at("erisc").at(0).at("tx_heartbeat"), 5);
+    EXPECT_FALSE(out.at("dynamic_info").at("tx_bandwidth").is_null());
 }
 
 TEST_F(DecodeInterpretTest, ReceiverSlotsPathStartsAtItsOwnRouter) {
     const std::string path =
         manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
-    const json out = Interpreter<LowLatencyPacketHeaderT<0>>::make_json(make_write_here_header(), make_context(path));
+    const json nodes = make_header_path_json(make_write_here_header(), make_slot_location(path));
 
-    const json& nodes = out.at("path");
     ASSERT_TRUE(nodes.is_array());
     ASSERT_EQ(nodes.size(), 1u);
     EXPECT_EQ(nodes[0].at("router"), "M0/C0/E0");
@@ -99,19 +147,28 @@ TEST_F(DecodeInterpretTest, ReceiverSlotsPathStartsAtItsOwnRouter) {
 }
 
 TEST_F(DecodeInterpretTest, SlotOutsideAChannelHasNoPath) {
-    const json out =
-        Interpreter<LowLatencyPacketHeaderT<0>>::make_json(make_write_here_header(), make_context("leftover_l1"));
-
-    EXPECT_TRUE(out.at("path").is_null());
-    EXPECT_FALSE(out.at("route").is_null());
+    EXPECT_TRUE(make_header_path_json(make_write_here_header(), make_slot_location("leftover_l1")).is_null());
 }
 
-TEST_F(DecodeInterpretTest, UnwrittenSlotIsNull) {
+TEST_F(DecodeInterpretTest, HeaderShowsItsRouteAndNoPath) {
+    const std::string path =
+        manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
+    const json out = Interpreter<LowLatencyPacketHeaderT<0>>::make_json(make_write_here_header(), make_context(path));
+
+    EXPECT_FALSE(out.at("route").is_null());
+    // Where the route takes the packet is the ring buffer's analysis, not the header's.
+    EXPECT_FALSE(out.contains("path"));
+}
+
+TEST_F(DecodeInterpretTest, UnwrittenSlotIsShownAndNotWritten) {
     const LowLatencyPacketHeaderT<0> header = make_unwritten_header();
     const std::string path =
         manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
 
-    EXPECT_TRUE(Interpreter<LowLatencyPacketHeaderT<0>>::make_json(header, make_context(path)).is_null());
+    // The interpreter shows the zeros as read; whether a packet was ever written there is the analysis's.
+    EXPECT_TRUE(Interpreter<LowLatencyPacketHeaderT<0>>::make_json(header, make_context(path)).is_object());
+    EXPECT_FALSE(is_slot_written(header));
+    EXPECT_TRUE(is_slot_written(make_write_here_header()));
 }
 
 TEST_F(DecodeInterpretTest, RouterMeshIsFoundByItsRef) {

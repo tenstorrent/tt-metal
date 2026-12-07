@@ -10,6 +10,10 @@ flowchart LR
         coverage["coverage"]
         activity["judge_router_activity"]
         directions["find_router_directions"]
+        handshakes["analyze_handshakes"]
+        timers["find_enabled_code_profiling_timers"]
+        telemetry["find_written_telemetry_statistics"]
+        header_slots["analyze_header_slots"]
     end
     subgraph rank_analyses ["Rank analyses, once per rank"]
         routing["analyze_routing_tables"]
@@ -17,7 +21,7 @@ flowchart LR
     end
     router_capture(["RouterCapture"]) --> router_stage
     rank_capture(["RankCapture"]) --> rank_analyses
-    router_stage --> router_analysis(["router's analysis:<br/>capture, activity, directions"])
+    router_stage --> router_analysis(["router's analysis:<br/>capture, activity, directions;<br/>handshake, code_profiling,<br/>fabric_telemetry and<br/>ring_buffer regions' analysis"])
     rank_analyses --> rank_results(["router's routing_table,<br/>chip's routing,<br/>sender channel's uncredited_at_peer"])
 ```
 
@@ -82,6 +86,39 @@ In 2D, each VC of a router has two sets of directions:
 happen on a correct fabric, so their findings are info, not errors. An east or west router that can't turn is
 connected to siblings it never forwards to. A corner chip's router may forward to a direction it has no sibling for,
 which a correct route never asks for, but a packet routed there blocks. In 1D, directions are null.
+
+### Handshakes
+
+Whether each ERISC's handshake with its peer completed: its `handshake_info_t`'s `local_value` is
+`MAGIC_HANDSHAKE_VALUE`, which the peer writes (`is_handshake_complete`). It's a conclusion about one region, so it's
+placed on that region's node, `fields/erisc<n>/handshake`, as its `analysis`: `{ complete }`. The region's `decoded`
+keeps the handshake's members as read. An ERISC whose handshake region capture didn't read in full has no `analysis`.
+
+### Code profiling timers
+
+Which code profiling timers each ERISC has on. Element `i` of an ERISC's `code_profiling` region is timer bit `i`, and
+the timer is on where the bit is set in the ERISC's `code_profiling_timers` field. The region's `analysis` is
+`{ enabled }`, one flag per element, beside its `decoded` timers. It comes from the manifest alone, so every ERISC with
+a `code_profiling` region has it, read or not.
+
+### Telemetry statistics
+
+Which of the `FabricTelemetry`'s dynamic statistics the router writes. An ERISC writes a statistic when its
+`telemetry_enabled` field is set and the statistic's bit is in its `telemetry_stats_mask` (`writes_telemetry_statistic`);
+the kernel leaves every other statistic as it was. The `l1_areas/fabric_telemetry` node's `analysis` is
+`{ written: { bandwidth, erisc: [{ router_state, tx_heartbeat, rx_heartbeat }] } }`, in `dynamic_info`'s shape: the
+bandwidth counts are the router's, written when any ERISC writes `BANDWIDTH`, and each ERISC's entry is its own. The
+area's `decoded` shows every statistic as read. Activity reads the same rule for the heartbeats. It comes from the
+manifest alone, so every router has it.
+
+### Header slots
+
+Whether each ring buffer slot was ever written, and where its packet's route goes. A slot is written when some byte of
+its header isn't zero, since routers zero every header at startup (`is_slot_written`). A written slot's path is the
+hops its route takes from the receiver that reads it next, walked through the rank's `MeshGeometry`
+(`make_header_path_json`, in [PACKET_PATH.md](PACKET_PATH.md)). Each ring buffer node's `analysis` is
+`{ slots: [{ written, path }] }`, beside its `decoded` headers, which show every slot as read. A ring buffer capture
+didn't read in full has no `analysis`.
 
 ## Rank analyses
 
