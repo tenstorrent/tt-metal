@@ -36,7 +36,9 @@ class StreamExperts:
         self.mesh, self.geo, self.rows, self.trim = mesh, geo, rows, trim
         banks = mesh.dram_grid_size().x
         self.gu = cmm.GateUpStreamCmm(mesh, h, i, e, rows=rows, readers=readers, trim=trim)
-        self.dn = cmm.DownStreamCmm(mesh, h, i, e, rows=rows, readers=readers)
+        self.dn = cmm.DownStreamCmm(
+            mesh, h, i, e, rows=rows, readers=readers, gu=self.gu
+        )  # gu=: xd asserts it gets xg's Route object (G7)
         self.w_gu = xs.to_stream_tensor(mesh, xs.gate_up_layout(w0, w1, banks))
         self.w_dn = xs.to_stream_tensor(mesh, xs.down_layout(w2, banks))
         self.ident = cmm.identity_tile(mesh)

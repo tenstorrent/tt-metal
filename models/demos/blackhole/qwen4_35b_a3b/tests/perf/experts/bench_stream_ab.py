@@ -30,6 +30,11 @@ ap.add_argument("--K", type=int, default=20, help="calls per trace (0 = no timin
 ap.add_argument("--windows", type=int, default=12)
 ap.add_argument("--inner", type=int, default=5)
 ap.add_argument("--trim", type=float, default=1 / 0.9910)
+ap.add_argument(
+    "--k2a2",
+    action="store_true",
+    help="arm B = the K2a-2 form: the score trim on device + the shared add in the down program (the full [1,1,32,H] block partial), i.e. the whole stock block replaced",
+)
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 fo = open(a.out, "a")
@@ -101,12 +106,13 @@ try:
     # arm B: the stream path (device-routed; same weights by construction: seed 0)
     w0, w1, w2 = es.slice_weights(geo, *es.make_weights(geo, seed=0))
     banks = mesh.dram_grid_size().x
-    gu = cmm.GateUpStreamCmm(mesh, H, I, geo.local_experts, rows=R)
-    dn = cmm.DownStreamCmm(mesh, H, I, geo.local_experts, rows=R)
+    gu = cmm.GateUpStreamCmm(mesh, H, I, geo.local_experts, rows=R, trim=a.trim if a.k2a2 else 1.0)
+    dn = cmm.DownStreamCmm(mesh, H, I, geo.local_experts, rows=R, gu=gu)
     w_gu = xs.to_stream_tensor(mesh, xs.gate_up_layout(w0[0], w1[0], banks))
     w_dn = xs.to_stream_tensor(mesh, xs.down_layout(w2[0], banks))
     ident = cmm.identity_tile(mesh)
-    act_t, out_t = cmm.act_tensor(mesh, I, R), cmm.out_tensor(mesh, H, R)
+    act_t = cmm.act_tensor(mesh, I, R)
+    out_t = cmm.block_out_tensor(mesh, H) if a.k2a2 else cmm.out_tensor(mesh, H, R)
     x_t = dev(torch.zeros(1, 1, 32, H), ttnn.bfloat16, ttnn.TILE_LAYOUT)
     ids_t = dev(torch.zeros(1, 128, dtype=torch.int32), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT)
     sc_t = dev(torch.zeros(geo.local_experts, 32), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
@@ -131,15 +137,28 @@ try:
 
         def fn_b():
             gu(x_t, ids_t, sc_t, w_gu, ident, act_t, route=route)
-            return dn(act_t, ids_t, w_dn, out_t, route=route)
+            return dn(act_t, ids_t, w_dn, out_t, route=route, **({"shared": sh} if a.k2a2 else {}))
 
         # in-situ cross-check: both arms compute the same routed output (stock = TRIM * routed + shared on rows < R)
         o_a = ttnn.to_torch(ttnn.get_device_tensors(fn_a())[0]).float().reshape(32, H)
         fn_b()
         ttnn.synchronize_device(mesh)
-        got = cmm.short_pages_to_rows(ttnn.to_torch(out_t).float().reshape(H // 32, R * 32), R)
-        stock_routed = (o_a[:R] - sh_host[:R].float()) / a.trim
+        extra = {}
+        if (
+            a.k2a2
+        ):  # the block partial: rows < R = routed + shared, the others = the shared rows; compared on the routed part (stock: TRIM * routed + shared)
+            full = ttnn.to_torch(out_t).float().reshape(32, H)
+            got = full[:R] - sh_host[:R].float()
+            stock_routed = o_a[:R] - sh_host[:R].float()
+            extra = dict(
+                dead_rows_equal_shared=bool(torch.equal(full[R:], sh_host[R:].float())),
+                pcc_total=round(es.pcc(full[:R], o_a[:R]), 5),
+            )
+        else:
+            got = cmm.short_pages_to_rows(ttnn.to_torch(out_t).float().reshape(H // 32, R * 32), R)
+            stock_routed = (o_a[:R] - sh_host[:R].float()) / a.trim
         row = dict(
+            **extra,
             ev="case",
             case=name,
             A=A,

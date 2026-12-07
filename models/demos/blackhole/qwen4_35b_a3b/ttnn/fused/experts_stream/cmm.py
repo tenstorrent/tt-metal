@@ -31,6 +31,11 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.experts_stream import (
     _page_bytes,
 )
 
+ACT_DTYPE = (
+    ttnn.bfloat16
+)  # audit-2 G5: ONE definition of the activation / shared-partial / block-output data format (the xd dest-reuse add needs cb_sh == cb_act)
+XG_BUFS_DEFAULT = 3  # xg_reader.cpp: the ring depth (in k-blocks of kt tiles) when the XG_BUFS define is absent
+
 ROWS_OK = (
     2,
     4,
@@ -82,6 +87,47 @@ def _defines(
     if shared:
         d.append(("XD_SHARED", "1"))
     return d
+
+
+def _check_xg_rings(defs, nblk: int, kt: int, w_pages: int, sc_pages: int):
+    """audit-2 G2: the two ring invariants the xg kernels rely on implicitly. With NBLK > 1 the compute waits / pops 2 * kt weight tiles per (gate, up)
+    pair and reads the second block at +kt, so the ring depth XG_BUFS must be even (an odd depth straddles the ring end: silent wrong act); the compute
+    waits / pops NBLK score tiles per expert, so cb_sc holds a multiple of NBLK. The define and the CB size must be the same number.
+    """
+    xb = dict(defs).get("XG_BUFS")
+    bufs = int(xb) if xb else XG_BUFS_DEFAULT
+    assert w_pages == bufs * kt, f"xg cb_w holds {w_pages} tiles != XG_BUFS {bufs} x kt {kt}"
+    assert nblk == 1 or bufs % 2 == 0, f"xg: NBLK {nblk} > 1 needs an even XG_BUFS, got {bufs}"
+    assert (
+        sc_pages >= nblk and sc_pages % nblk == 0
+    ), f"xg cb_sc holds {sc_pages} tiles: not a positive multiple of NBLK {nblk}"
+
+
+def _check_dest_reuse_cbs(cb_act, cb_sh):
+    """audit-2 G5: xd adds the shared partial with a dest-reuse add that does NOT reconfigure the unpacker formats (they were programmed once by
+    custom_mm_block_init from cb_act): cb_sh must have cb_act's page size and tile shape (the data format is the one variable ACT_DTYPE, used for
+    both CBs and for the act / shared tensor checks; the binding does not expose a CB descriptor's data format for a comparison).
+    """
+    fa, fs = cb_act.format_descriptors[0], cb_sh.format_descriptors[0]
+    assert (fa.page_size, fa.tile.height, fa.tile.width) == (
+        fs.page_size,
+        fs.tile.height,
+        fs.tile.width,
+    ), "xd: cb_sh must match cb_act (page size, tile shape): the dest-reuse add does not reconfigure the unpacker"
+
+
+def _check_trim_route(trim_k: int, route, scores_pretrimmed: bool):
+    """audit-2 G3: XS_TRIM_K is only emitted with a Route (the device-side fill of the scores). A trim without a route would silently apply NO trim, and a
+    host-built scores tensor that already carries the trim must not meet a device-side trim (double trim): the caller states which one it is.
+    """
+    assert trim_k >= 0, f"trim_k {trim_k} < 0: the device formula matches the tail's only for TRIM >= 1 (audit-2 G4)"
+    if route is None:
+        assert trim_k == 0 or scores_pretrimmed, (
+            f"trim_k {trim_k} without a route: the host-routed call applies no trim; pass scores_pretrimmed=True "
+            "when the scores tensor already carries it"
+        )
+    else:
+        assert not scores_pretrimmed, "scores_pretrimmed with a route: the device-side routing would trim twice"
 
 
 def _check_route(route: "Route", rows: int, experts: int):
@@ -273,6 +319,12 @@ class GateUpStreamCmm(_BankStreamOp):
         _check_rows(rows, fidelity)
         # the tail's trim_constant; the device-side routing (route=...) applies it, a host-built scores tensor must already carry it
         self.trim_k = int(round((trim - 1.0) * (1 << 20)))
+        assert (
+            self.trim_k >= 0
+        ), f"trim {trim} < 1: K = {self.trim_k} < 0 (audit-2 G4: the tail's formula differs for K < 0)"
+        self.last_route = (
+            None  # the Route of the last call: DownStreamCmm(gu=...) checks its own against it (audit-2 G7)
+        )
         self.rows, self.hidden, self.experts = rows, hidden, experts
         self.tile, self.nblk = _geom(rows)
         self.kt, self.it = hidden // TILE, inter // TILE
@@ -300,13 +352,17 @@ class GateUpStreamCmm(_BankStreamOp):
         _need(ids, "ids", ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (IDS_PAGE_BYTES // 2,))
         _need(scores, "scores", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (self.experts, TILE))
         _need(ident, "identity", ttnn.bfloat4_b, ttnn.TILE_LAYOUT, (TILE, TILE))
-        _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.nblk * self.it, self.tile * TILE))
+        _need(act, "act", ACT_DTYPE, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.nblk * self.it, self.tile * TILE))
         assert weights.dtype == ttnn.bfloat4_b, f"weights: dtype {weights.dtype} != bfloat4_b"
 
-    def __call__(self, x, ids, scores, weights, ident, act, route: Route | None = None):
+    def __call__(
+        self, x, ids, scores, weights, ident, act, route: Route | None = None, scores_pretrimmed: bool = False
+    ):
         self.check_tensors(x, ids, scores, weights, ident, act)
+        _check_trim_route(self.trim_k, route, scores_pretrimmed)
         if route:
             _check_route(route, self.rows, self.experts)
+        self.last_route = route
         io = [weights, x, ids, scores, ident, *(route.tensors if route else []), act]
         return _launch(io, lambda r: self._program(x, ids, scores, weights, ident, act, r), route)
 
@@ -332,7 +388,7 @@ class GateUpStreamCmm(_BankStreamOp):
             self._cb(cb_scr, ttnn.bfloat16, 64 * MAX_ACTIVE, 1),
             self._cb(cb_sc, *x_fmt, self.score_depth * NB, tile=short),
             self._cb(cb_id, *w_fmt, 1),
-            self._cb(cb_act, ttnn.bfloat16, tiny, 2, tile=short),
+            self._cb(cb_act, ACT_DTYPE, tiny, 2, tile=short),
         ]
         for i, cb in (
             (cb_x, cbs[0]),
@@ -388,6 +444,7 @@ class GateUpStreamCmm(_BankStreamOp):
         compute_ct = [cb_x, cb_w, cb_meta, cb_sc, cb_id, cb_act, self.kt, self.pairs]
         dm = ttnn.DataMovementConfigDescriptor
         defs = _defines(R, self.experts, route, self.trim_k, nblk=NB, bufs=bufs if NB > 1 else 0)
+        _check_xg_rings(defs, NB, self.kt, cbs[1].total_size // BFP4_TILE_BYTES, cbs[6].total_size // tiny)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "xg_reader.cpp"),
@@ -434,9 +491,11 @@ class DownStreamCmm(_BankStreamOp):
         readers: int = 2,
         num_buffers: int = 4,
         fidelity=ttnn.MathFidelity.LoFi,
+        gu: "GateUpStreamCmm | None" = None,
     ):
         super().__init__(mesh, readers)
         _check_rows(rows, fidelity)
+        self.gu = gu  # audit-2 G7: the xg op this xd consumes the act of: both programs decode the SAME Route (checked per call)
         self.rows, self.experts = rows, experts
         self.tile, self.nblk = _geom(rows)
         assert hidden % TILE == 0 and inter % TILE == 0
@@ -460,23 +519,30 @@ class DownStreamCmm(_BankStreamOp):
 
     def check_tensors(self, act, ids, weights, out, shared=None):
         R = self.tile
-        _need(act, "act", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.nblk * self.kt, R * TILE))
+        _need(act, "act", ACT_DTYPE, ttnn.ROW_MAJOR_LAYOUT, (MAX_ACTIVE * self.nblk * self.kt, R * TILE))
         _need(ids, "ids", ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (IDS_PAGE_BYTES // 2,))
         assert shared is not None or self.nblk == 1, "rows > 8 write the full [1,1,32,H] tile: shared= is required"
         if shared is None:
-            _need(out, "out", ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (self.ht, R * TILE))
+            _need(out, "out", ACT_DTYPE, ttnn.ROW_MAJOR_LAYOUT, (self.ht, R * TILE))
         else:  # the block partial: the shared partial's shape, whole tiles
             for n, t in (("out", out), ("shared", shared)):
-                _need(t, n, ttnn.bfloat16, ttnn.TILE_LAYOUT, (TILE, self.ht * TILE))
+                _need(t, n, ACT_DTYPE, ttnn.TILE_LAYOUT, (TILE, self.ht * TILE))
                 assert t.memory_config().buffer_type == ttnn.BufferType.DRAM, f"{n}: not DRAM interleaved"
             assert shared.buffer_address() != out.buffer_address(), "shared and out must be different buffers"
         assert weights.dtype == ttnn.bfloat4_b, f"weights: dtype {weights.dtype} != bfloat4_b"
+
+    def check_route_pairing(self, route):
+        """audit-2 G7: both programs of a layer decode the SAME Route object (a different local_lo / drain / shard decodes a different active set in xd)."""
+        assert (
+            self.gu is None or route is self.gu.last_route
+        ), "G7: xd's route is not the object the paired xg ran with (the two programs must decode the same routing)"
 
     def __call__(self, act, ids, weights, out, route: Route | None = None, shared=None):
         """``shared`` (K2a-2): the shared partial [1,1,32,H] bf16 TILE; ``out`` is then the block partial [1,1,32,H] TILE: rows < rows =
         routed + shared (added in DEST), every other row = the shared row (the tail's contract), every page written in full each call.
         """
         self.check_tensors(act, ids, weights, out, shared)
+        self.check_route_pairing(route)
         if route:
             _check_route(route, self.rows, self.experts)
         io = [weights, act, ids, *(route.tensors if route else []), *([shared] if shared is not None else []), out]
@@ -489,18 +555,19 @@ class DownStreamCmm(_BankStreamOp):
         cb_act, cb_w, cb_idx, cb_meta, cb_ids, cb_sh, cb_stage, cb_out = 0, 1, 2, 3, 4, 5, 6, 16
         short = [R, TILE]
         cbs = [
-            self._cb(cb_act, ttnn.bfloat16, tiny, 2 * NB * self.kt, tile=short),
+            self._cb(cb_act, ACT_DTYPE, tiny, 2 * NB * self.kt, tile=short),
             self._cb(cb_w, ttnn.bfloat4_b, BFP4_TILE_BYTES, self.num_buffers * self.kt),
             self._cb(cb_idx, ttnn.uint16, ids_page, 1),
             self._cb(cb_meta, ttnn.bfloat16, 64, 1, tile=[1, TILE]),
             self._cb(cb_ids, ttnn.uint16, ids_page, 1),
-            self._cb(cb_out, ttnn.bfloat16, tiny, NB * self.cols, tile=short),
+            self._cb(cb_out, ACT_DTYPE, tiny, NB * self.cols, tile=short),
         ]
         if shared is not None:
             cbs += [
-                self._cb(cb_sh, ttnn.bfloat16, tiny, NB * self.cols, tile=short),
+                self._cb(cb_sh, ACT_DTYPE, tiny, NB * self.cols, tile=short),
                 self._cb(cb_stage, ttnn.bfloat16, 2048, self.cols),
             ]
+            _check_dest_reuse_cbs(cbs[0], cbs[6])
         for i, cb in ((cb_act, cbs[0]), (cb_out, cbs[5])):
             f = cb.format_descriptors[0]
             assert (
