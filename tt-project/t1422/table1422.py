@@ -292,6 +292,40 @@ def main():
             L.append(f"  {n}: " + "; ".join(row) + (f"; kept_min {json.load(open(b)).get('kept_min')}" if os.path.exists(b) else ""))
         for lab, r in jl(f"{R}/bgstab.jsonl", "label").items():
             L.append(f"  background stability {lab}: " + json.dumps({k: r[k] for k in r if k not in ('label', 'dense', 'arm')})[:300])
+    # VBench (score1422.sh: fasth3-score on the raw exports), last "VB {json}" line of each log
+    def vbline(path):
+        out = {}
+        if os.path.exists(path):
+            for ln in open(path, errors="replace"):
+                if ln.startswith("VB "):
+                    try:
+                        out = json.loads(ln[3:])
+                    except ValueError:
+                        pass
+        return out
+    VBD = ("subject_consistency", "background_consistency", "imaging_quality", "motion_smoothness")
+    vb = {}
+    for a in arms:
+        for s in SEEDS:
+            n = name(a, s)
+            d = {}
+            d.update(vbline(f"{R}/vb/{n}.fast.log")); d.update(vbline(f"{R}/vb/{n}.ms.log"))
+            d = {k: d[k] for k in VBD if isinstance(d.get(k), (int, float))}
+            if d:
+                vb.setdefault(a, {})[s] = d
+    if vb:
+        L += ["", "=== VBench on the raw exports (fasth3-score; higher is better; mean over the seeds scored)",
+              "  arm  seeds " + " ".join(f"{k[:14]:>14}" for k in VBD)]
+        for a in vb:
+            for s in list(vb[a]) + ["mean"]:
+                if s == "mean":
+                    vals = {k: [vb[a][x][k] for x in vb[a] if k in vb[a][x]] for k in VBD}
+                    row = {k: round(sum(v) / len(v), 4) for k, v in vals.items() if v}
+                else:
+                    row = vb[a][s]
+                L.append(f"  {a:<4} {('s' + str(s)) if s != 'mean' else 'mean':<5} " + " ".join(
+                    f"{row[k]:>14.4f}" if isinstance(row.get(k), (int, float)) else f"{'-':>14}" for k in VBD))
+        res["vbench"] = {a: {str(s): v for s, v in vb[a].items()} for a in vb}
     open(f"{R}/TABLE.txt", "w").write("\n".join(L) + "\n")
     json.dump(res, open(f"{R}/table.json", "w"), indent=1)
     # the per-seed ROWS note text
