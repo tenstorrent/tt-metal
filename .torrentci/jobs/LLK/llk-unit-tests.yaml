@@ -51,7 +51,7 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
-      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
       - name: TT_METAL_LLK_ASSERTS
         value: '1'
       - name: GTEST_OUTPUT
@@ -123,7 +123,7 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
-      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
       - name: TT_METAL_LLK_ASSERTS
         value: '1'
       - name: GTEST_OUTPUT
@@ -195,7 +195,7 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
-      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
       - name: TT_METAL_LLK_ASSERTS
         value: '1'
       - name: GTEST_OUTPUT
@@ -267,7 +267,7 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
-      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
       - name: TT_METAL_LLK_ASSERTS
         value: '1'
       - name: GTEST_OUTPUT
@@ -339,7 +339,7 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
-      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
       - name: TT_METAL_LLK_ASSERTS
         value: '1'
       - name: GTEST_OUTPUT
@@ -411,7 +411,7 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
-      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
       - name: TT_METAL_LLK_ASSERTS
         value: '1'
       - name: GTEST_OUTPUT
@@ -483,7 +483,7 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
-      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
       - name: TT_METAL_LLK_ASSERTS
         value: '1'
       - name: GTEST_OUTPUT
@@ -551,7 +551,7 @@ jobs:
         value: /workspace
       - name: LD_LIBRARY_PATH
         value: /workspace/build/lib
-      # GitHub's llk-unit-tests impl defaults enable-llk-asserts on.
+      # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
       - name: TT_METAL_LLK_ASSERTS
         value: '1'
       - name: GTEST_OUTPUT
