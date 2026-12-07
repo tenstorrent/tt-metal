@@ -1,21 +1,27 @@
 {
   "scope": "open",
-  "budget_hours": 48.0,
+  "budget_hours": 36.0,
   "batch_sizes": [
     1,
+    8,
     32
   ],
   "decode_contexts": [
     4096,
     32768,
+    262144,
     1048576
   ],
   "prefill_lengths": [
     4096,
     32768,
+    262144,
     1048576
   ],
-  "accuracy_long": 32768,
+  "served_max_context": {
+    "batch_1": 1048576
+  },
+  "accuracy_long": 131072,
   "dram_util_target": {
     "util": 0.4,
     "batch": 1,
@@ -23,18 +29,21 @@
   },
   "short_evals": [
     "gpqa10",
-    "swe-short"
+    "deepswe-short"
   ],
   "long_evals": [
     "gpqa198",
-    "swe100"
+    "deepswe"
   ],
   "reference_scores": {
     "gpqa198": {
       "score": 86.9,
-      "source": "HF model card Qwen/Qwen4-35B-A3B, Benchmark Results image (score.png), GPQA panel"
+      "source": "Qwen/Qwen4-35B-A3B model card, Benchmark Results image (score.png), GPQA panel"
     },
-    "swe100": "card"
+    "deepswe": {
+      "score": 61.8,
+      "source": "Qwen/Qwen4-35B-A3B launch chart (score.png), DeepSWE v1.1 panel; no harness or effort given"
+    }
   },
-  "started_at": "2026-12-04T11:46:51Z"
+  "started_at": "2026-12-07T10:11:22Z"
 }

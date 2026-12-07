@@ -40,7 +40,8 @@ LOCKED=$(date -u +%T)
 # pre-commit stashes unstaged edits of the whole shared tree while its hooks run: wait until no commit is in progress
 # (git holds .git/index.lock while the hooks run), at most 60 s, so the job does not import or JIT-compile a
 # half-stashed tree. (Not pgrep: other agents' shell command lines mention pre-commit and matched falsely.)
-REPO=/home/ubuntu/bringup/tt-metal
+# DEVJOB_REPO: a git worktree of the checkout (per-agent branch); its HEAD is what SNAPSHOT=1 exports
+REPO=${DEVJOB_REPO:-/home/ubuntu/bringup/tt-metal}
 for i in $(seq 1 60); do
   if [ -e $REPO/.git/index.lock ]; then sleep 1; else break; fi
 done
@@ -52,7 +53,7 @@ if [ "${SNAPSHOT:-0}" = 1 ]; then
     && touch $SNAP.tmp/models/__init__.py $SNAP.tmp/models/autoports/__init__.py && mv $SNAP.tmp $SNAP; fi
   export PYTHONPATH=$SNAP:$PYTHONPATH; cd $SNAP; echo "[devjob] snapshot $SNAP" >&2
 fi
-START=$(date -u +%FT%TZ); COMMIT=$(git -C /home/ubuntu/bringup/tt-metal rev-parse --short HEAD)
+START=$(date -u +%FT%TZ); COMMIT=$(git -C $REPO rev-parse --short HEAD)
 echo "[devjob] start $NAME $START log=$LOG" >&2
 export TT_METAL_TRACE_ALLOC_TRACKING=${TT_METAL_TRACE_ALLOC_TRACKING:-1}
 setsid timeout -s INT --kill-after=60 $TO "$@" > >(tee $LOG) 2>&1 &
@@ -82,6 +83,6 @@ fi
 # commits made by other agents while this job ran may have stashed files it read: flag them (rerun if results look odd)
 NCOMMITS=$(git -C $REPO rev-list --count --since="$START" HEAD 2>/dev/null || echo 0)
 TREE=""; [ "$NCOMMITS" != "0" ] && TREE=" tree_changed=$NCOMMITS"
-echo "$NAME start=$START end=$END rc=$RC unclean=$UNCLEAN commit=$COMMIT log=$LOG$TREE locked=$LOCKED" >> $JL
+echo "$NAME start=$START end=$END rc=$RC unclean=$UNCLEAN commit=$COMMIT log=$LOG$TREE locked=$LOCKED repo=$(basename $REPO)" >> $JL
 echo "[devjob] end $NAME rc=$RC unclean=$UNCLEAN" >&2
 exit $RC
