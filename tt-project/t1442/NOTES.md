@@ -245,3 +245,20 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
 - Chain cC1 (Ls+Lf) adopted job 682: place 6 in blx04's line at 14:42 PST (behind jobs 676, 678-681).
 - Exabox job 262538 (4 motion-smoothness rows): PENDING at 14:41 PST; `score1442` not started.
 - Sulphur's twin: no clip paths by 14:41 PST.
+
+### 14:50 PST 12-07 (run 5332): L3 part 1 posted, table still being made
+
+- Note `ROWS eros-adapters L3 part 1` posted at 14:49 PST: seconds 7.854 / 7.931 / 7.959 s, split of seed 44
+  (3 forwards 5.71 s + decode 1.11 + text encoder 0.40 + pictures 0.16 + audio 0.36 + other 0.11), pulse against
+  served 0.54 (seed 44) and 0.61 (seed 42) at 3 forwards against 0.42 and 0.50 at 4, sign flicker of the pulse
+  tool 0.21 / 0.22 against 0.25 / 0.25 (served 0.47 / 0.47).
+- Looked at: all seed-44 crops, the seed-44 diff mean (L3's panel reads like L's; the served panel's sign is
+  brighter), seed-42 sign, leaves, fur, eyes and eyes-move crops. 3 forwards read like 4 forwards. One thing
+  to check on seed 43 and in the clip: a faint colour fringe on one eye rim at frame 120 of seed 42.
+- Seed-42 pulse row (pulse/c3-s42-table.txt): still F S 0.276 / 50 0.131 / L 0.149 / L3 0.165; amp +0.315 /
+  +0.128 / +0.156 / +0.191; fur amp +0.194 / +0.114 / +0.564 / +0.826 (L3's fur pulse is the highest: look at
+  the fur in the clip before the verdict).
+- Still to do for L3 once `log/post-cC3.done` is there: seed-43 crops, diff means of seeds 42 and 43,
+  ROWS-L3.txt (three-seed rows, colour, head-move dip against -14.4 %), then `ROWS eros-adapters L3 part 2`
+  and `touch log/judged-cC3`.
+- This run's hand-off builder: `tt-project/state/runs/5332/mk_result.py` reads `l3.json` beside it.
