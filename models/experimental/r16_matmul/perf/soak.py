@@ -20,6 +20,11 @@ reports as its best for the case:
 
     python models/experimental/r16_matmul/perf/soak.py --case 1024x1024x1024:HiFi2 --stock 4:2x4:1
 
+--minimal does so for ttnn.experimental.minimal_matmul, on interleaved tensors (--mem l1 or dram):
+
+    python models/experimental/r16_matmul/perf/soak.py --case 1024x1024x1024:HiFi2 --mem l1 \
+        --minimal 4:1:4:2x4:0
+
 Run it without the device profiler: profiler buffers fill up within about a thousand runs.
 """
 
@@ -86,6 +91,39 @@ def stock_matmul(device, a, b, fidelity, mem, config):
     return ta, tb, op
 
 
+def minimal_matmul(device, a, b, fidelity, mem, config):
+    """(A on the device, B on the device, op) for ttnn.experimental.minimal_matmul.
+
+    config: M:K:N:HxW:dst_full_sync_en, the block sizes and the output subblock in tiles.
+    """
+    m_block, k_block, n_block, subblock, full_sync = config.split(":")
+    subblock_h, subblock_w = (int(x) for x in subblock.split("x"))
+    grid = device.compute_with_storage_grid_size()
+    mem_config = ttnn.DRAM_MEMORY_CONFIG if mem == "dram" else ttnn.L1_MEMORY_CONFIG
+    program_config = ttnn.MinimalMatmulConfig(
+        M_block_size=int(m_block),
+        K_block_size=int(k_block),
+        N_block_size=int(n_block),
+        subblock_h=subblock_h,
+        subblock_w=subblock_w,
+        compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
+    )
+    compute_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=fidelity,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=True,
+        dst_full_sync_en=full_sync == "1",
+    )
+    bf16, tile = ttnn.bfloat16, ttnn.TILE_LAYOUT
+    ta = ttnn.from_torch(a, dtype=bf16, layout=tile, device=device, memory_config=mem_config)
+    tb = ttnn.from_torch(b, dtype=bf16, layout=tile, device=device, memory_config=mem_config)
+    op = lambda: ttnn.experimental.minimal_matmul(
+        ta, tb, config=program_config, compute_kernel_config=compute_config, memory_config=mem_config, dtype=bf16
+    )
+    return ta, tb, op
+
+
 def board():
     """The hwmon directory of the board, or None."""
     for path in glob.glob("/sys/class/hwmon/hwmon*"):
@@ -111,8 +149,9 @@ def sensors(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--case", default="1024x1024x1024:HiFi4", help="MxNxK:fidelity")
-    parser.add_argument("--mem", choices=("sharded", "dram"), default="sharded")
+    parser.add_argument("--mem", choices=("sharded", "l1", "dram"), default="sharded", help="l1: interleaved")
     parser.add_argument("--stock", default="", help="run ttnn.matmul instead: in0_block_w:HxW:packer_l1_acc")
+    parser.add_argument("--minimal", default="", help="run minimal_matmul instead: M:K:N:HxW:dst_full_sync_en")
     parser.add_argument("--seconds", type=float, default=300)
     parser.add_argument("--trace", type=int, default=100, help="runs per trace; 0 launches every run from the host")
     parser.add_argument("--check-every", type=int, default=50, help="with --trace 0: runs between checks")
@@ -124,7 +163,9 @@ def main():
     m, n, k = map(int, shape.split("x"))
     fidelity = getattr(ttnn.MathFidelity, fidelity_name)
     per_check = args.trace or args.check_every
-    op_name = f"ttnn.matmul {args.stock}" if args.stock else "r16"
+    op_name = f"ttnn.matmul {args.stock}" if args.stock else f"minimal_matmul {args.minimal}" if args.minimal else "r16"
+    if args.mem == ("sharded" if args.minimal else "l1" if args.stock else ""):
+        raise SystemExit(f"--mem {args.mem} is not a placement of this op")
 
     device = ttnn.open_device(device_id=0, trace_region_size=64 << 20 if args.trace else 0)
     bf16, tile = ttnn.bfloat16, ttnn.TILE_LAYOUT
@@ -140,10 +181,13 @@ def main():
     a, b, want = operands()
     if args.stock:
         ta, tb, run = stock_matmul(device, a, b, fidelity, args.mem, args.stock)
+    elif args.minimal:
+        ta, tb, run = minimal_matmul(device, a, b, fidelity, args.mem, args.minimal)
     else:
-        dram = ttnn.DRAM_MEMORY_CONFIG
-        a_config, b_config = input_memory_configs(device, m, n, k) if args.mem == "sharded" else (dram, dram)
-        out_config = output_memory_config(device, m, n, k) if args.mem == "sharded" else dram
+        unsharded = ttnn.DRAM_MEMORY_CONFIG if args.mem == "dram" else ttnn.L1_MEMORY_CONFIG
+        sharded = args.mem == "sharded"
+        a_config, b_config = input_memory_configs(device, m, n, k) if sharded else (unsharded, unsharded)
+        out_config = output_memory_config(device, m, n, k) if sharded else unsharded
         ta = ttnn.from_torch(a, dtype=bf16, layout=tile, device=device, memory_config=a_config)
         tb = ttnn.from_torch(b, dtype=bf16, layout=tile, device=device, memory_config=b_config)
         run = lambda: r16_matmul(ta, tb, math_fidelity=fidelity, memory_config=out_config)

@@ -258,6 +258,55 @@ rms error against float32 torch, 2048x2048x512, 14 seeds:
 
 FPU utilisation = MVMUL count / cycles. The hardware FPU counter matches the MVMUL count exactly.
 
+### Against `ttnn.experimental.minimal_matmul`
+
+`perf/compare_stock.py --minimal`: the same harness. minimal_matmul is searched over its block
+sizes, output subblock and Dst sync; bfloat16 Dst. It takes interleaved tensors, so R16 is shown
+on interleaved L1 as well as on its sharded placement. TFLOP/s, single runs:
+
+| Shape (MxNxK) | Fidelity | Minimal, DRAM | R16, DRAM | Ratio | Minimal, L1 | R16, L1 interleaved | Ratio | R16, L1 sharded |
+|---|---|---|---|---|---|---|---|---|
+| 1024x1024x1024 | HiFi4 | 36.0 | 41.7 | 1.16x | 38.0 | 44.2 | 1.16x | 62.6 |
+| 1024x1024x1024 | HiFi3 | 36.7 | 45.4 | 1.24x | 38.2 | - | - | 82.1 |
+| 1024x1024x1024 | HiFi2 | 37.0 | 50.0 | 1.35x | 38.8 | 58.7 | 1.51x | 118.1 |
+| 1024x1024x1024 | LoFi | 37.7 | 50.6 | 1.34x | 39.2 | 60.6 | 1.55x | 153.4 |
+| 2048x2048x512 | HiFi4 | 32.8 | 50.0 | 1.52x | 35.6 | 50.6 | 1.42x | 62.7 |
+| 2048x2048x512 | HiFi2 | 37.8 | 55.8 | 1.48x | 42.5 | 57.3 | 1.35x | 119.3 |
+| 2048x2048x512 | LoFi | 39.0 | 57.1 | 1.47x | 44.6 | 58.3 | 1.31x | 161.7 |
+| 512x2048x1024 | HiFi4 | 30.0 | 41.1 | 1.37x | 28.1 | - | - | 61.5 |
+| 512x2048x1024 | HiFi2 | 30.9 | 45.9 | 1.48x | 28.9 | 53.3 | 1.84x | 103.5 |
+| 2048x512x1024 | HiFi2 | 31.5 | 44.4 | 1.41x | 26.8 | 54.1 | 2.02x | 100.1 |
+| 768x768x512 | HiFi2 | 21.7 | 24.6 | 1.13x | 23.2 | 28.3 | 1.22x | 61.6 |
+| 1536x1536x256 | HiFi2 | 21.8 | 25.6 | 1.18x | 25.7 | 28.5 | 1.11x | 89.0 |
+| 1024x3072x256 | HiFi2 | 23.6 | 26.2 | 1.11x | 27.5 | 33.9 | 1.23x | 108.3 |
+| 3072x3072x256 | HiFi2 | 24.2 | 32.1 | 1.33x | - | - | - | 114.2 |
+| 1024x4096x256 | HiFi2 | 24.7 | 29.8 | 1.20x | 27.6 | 32.4 | 1.17x | 110.4 |
+| 2048x4096x256 | HiFi2 | 25.5 | 33.4 | 1.31x | - | - | - | 113.7 |
+
+Back to back (`perf/soak.py --minimal`), TFLOP/s:
+
+| Case | Minimal | R16, same placement | Ratio | R16, L1 sharded |
+|---|---|---|---|---|
+| 1024x1024x1024 HiFi2, DRAM | 34.3 | 47.8 | 1.39x | 91.6 |
+| 1024x1024x1024 HiFi4, DRAM | 30.0 | 35.9 | 1.20x | 47.9 |
+| 2048x2048x512 HiFi2, DRAM | 35.7 | 53.0 | 1.48x | 100.3 |
+| 2048x2048x512 HiFi4, DRAM | 27.5 | 41.8 | 1.52x | 49.8 |
+| 3072x3072x256 HiFi2, DRAM | 23.3 | 31.6 | 1.36x | 97.7 |
+| 1024x1024x1024 LoFi, L1 interleaved | 38.0 | 59.6 | 1.57x | 129.8 |
+| 1024x1024x1024 HiFi2, L1 interleaved | 36.2 | 54.3 | 1.50x | 91.6 |
+| 1024x1024x1024 HiFi4, L1 interleaved | 30.6 | 38.1 | 1.25x | 47.9 |
+| 2048x2048x512 HiFi2, L1 interleaved | 39.1 | 53.0 | 1.36x | 100.3 |
+
+- Same placement: R16 is 1.11x to 2.02x minimal_matmul in single runs, 1.20x to 1.57x back to back.
+- R16's sharded placement has no counterpart there: 1.65x to 4.7x against its best of either.
+- minimal_matmul is the more accurate at long K: it adds up its K blocks in L1.
+  - PCC against torch 0.99996 to 1.00000; R16 0.99983 to 0.99998.
+- It beats `ttnn.matmul` on DRAM (21.7 to 39.0 against 14.5 to 32.8), not `ttnn.matmul` on sharded L1.
+- It also has bias, activation and batch, which R16 does not.
+- Its search goes one knob at a time; every combination was run for two cases (304 candidates)
+  and came within 3% of it.
+- 3072x3072x256 and 2048x4096x256 on L1: no minimal_matmul blocking ran.
+
 ### Sustained load (`perf/soak.py`)
 
 All other figures are single runs at the full 1000 MHz AI clock. Back to back on 64 cores,
@@ -380,6 +429,8 @@ TFLOP/s, against `ttnn.matmul` in its best single-run configuration (`--stock`):
 | `perf/dram_read_probe.py` | DRAM read rate by reader placement, NoC, request size and window. |
 | `perf/soak.py` | Runs back to back for a set time; checks outputs; reports sustained rate, clock, power, temperature. |
 | `perf/soak.py --stock` | The same for `ttnn.matmul` with a given program config. |
+| `perf/compare_stock.py --minimal` | Adds `ttnn.experimental.minimal_matmul`, searched over its config. |
+| `perf/soak.py --minimal` | Runs back to back for minimal_matmul with a given config. |
 | `TT_METAL_PROFILE_PERF_COUNTERS=1` with bench | Hardware FPU counter per core; checks the MVMUL count. |
 | `roofline.py` | Per-core limits and chip target for a shape. |
 | `tests/test_r16_matmul.py` | Per-tile PCC vs torch, stock parity, cache reuse, determinism, early reads, dtypes. |
