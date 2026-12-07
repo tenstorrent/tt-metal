@@ -24,8 +24,6 @@ namespace {
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
 static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
-// Puts each packet's payload on a PAYLOAD_ALIGNMENT boundary of its staging slot.
-constexpr uint32_t HEADER_PAD = (abi::PAYLOAD_ALIGNMENT - HEADER_BYTES % abi::PAYLOAD_ALIGNMENT) % abi::PAYLOAD_ALIGNMENT;
 
 #ifdef COMPILE_FOR_DRISC
 constexpr ProgrammableCoreType SERVICE_CORE_TYPE = ProgrammableCoreType::DRAM;
@@ -41,13 +39,10 @@ struct ChannelState {
     bool packetizing;
     uint32_t bytes_packetized;
     abi::Request req;
-    // The request's header with its route, built once when the request loads; each packet copies it and
-    // sets only its command.
-    alignas(16) uint32_t header_template[HEADER_BYTES / sizeof(uint32_t)];
 };
 
 struct Packet {
-    uint32_t header_and_payload_bytes;
+    uint32_t payload_bytes;
     uint8_t channel;
     bool last_of_request;
 };
@@ -85,16 +80,26 @@ constexpr auto TRID_OF_SLOT = [] {
     return trids;
 }();
 FORCE_INLINE uint32_t trid_of(uint32_t index) { return TRID_OF_SLOT[index]; }
-FORCE_INLINE uint32_t staging_of(uint32_t index) {
-    return header->staging_addr + index * header->staging_stride + HEADER_PAD;
-}
+// A slot's payload; staging_addr and staging_stride keep it PAYLOAD_ALIGNMENT aligned.
+FORCE_INLINE uint32_t staging_of(uint32_t index) { return header->staging_addr + index * header->staging_stride; }
 
-// Blackhole's BabyRISCV can perform a later load before the stores that issued a NoC request, so a poll of the
-// request's transaction ID could otherwise see nothing outstanding.
-FORCE_INLINE void wait_until_noc_took_request(uint32_t cmd_buf) {
+// Each slot's packet header, in the slot's last HEADER_BYTES (L1, which the NoC sends from), kept between
+// packets: a slot rebuilds its route only when its destination changes, and otherwise a packet writes just its
+// command. The host's stride holds a full router buffer past the payload.
+FORCE_INLINE volatile tt_l1_ptr PACKET_HEADER_TYPE* header_of(uint32_t index) {
+    return reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(staging_of(index) + header->staging_stride -
+                                                                     HEADER_BYTES);
+}
+constexpr uint32_t NO_DESTINATION = 0xFFFFFFFF;
+uint32_t header_destination[abi::WINDOW];
+
+// Blackhole's BabyRISCV can perform a later load before the stores that issued a NoC request, so a poll of a
+// transaction ID right after the issue could see nothing outstanding. The polls fence first and skip while the
+// command buffer still holds a request, rather than waiting on it after every issue.
+FORCE_INLINE bool noc_took_requests(uint32_t cmd_buf) {
     asm volatile("fence" ::: "memory");
-    while (!noc_cmd_buf_ready(noc_index, cmd_buf)) {
-    }
+    return noc_cmd_buf_ready(noc_index, cmd_buf);
+}
     asm volatile("fence" ::: "memory");
 }
 
@@ -118,21 +123,17 @@ FORCE_INLINE abi::Request load_request(const volatile abi::Request& r) {
     return q;
 }
 
-FORCE_INLINE void build_header_template(ChannelState& s) {
-    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(s.header_template);
+FORCE_INLINE void form_header(uint32_t index, const ChannelState& s, uint32_t payload, bool last) {
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = header_of(index);
+    const uint32_t destination = (static_cast<uint32_t>(s.req.dst_mesh_id) << 16) | s.req.dst_dev_id;
+    if (header_destination[index] != destination) {
 #ifdef COMPILE_FOR_DRISC
-    fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id, routing_table);
+        fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id, routing_table);
 #else
-    fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id);
+        fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id);
 #endif
-}
-
-FORCE_INLINE void form_header(uint32_t addr, const ChannelState& s, uint32_t payload, bool last) {
-    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
-    for (uint32_t i = 0; i < HEADER_BYTES / sizeof(uint32_t); i++) {
-        words[i] = s.header_template[i];
+        header_destination[index] = destination;
     }
-    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
     const uint64_t dst = get_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr + s.bytes_packetized);
     if (last && s.req.completion_inc != 0) {
         hdr->to_noc_fused_unicast_write_atomic_inc(
@@ -148,6 +149,9 @@ FORCE_INLINE void form_header(uint32_t addr, const ChannelState& s, uint32_t pay
 }
 
 void retire_acked_packets() {
+    if (writes_issued == 0 || !noc_took_requests(state(window[head].channel).conn.get_stateful_send_data_noc_cmd_buf())) {
+        return;
+    }
     bool any = false;
     while (writes_issued != 0 && ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid_of(head))) {
         const Packet& p = window[head];
@@ -170,6 +174,9 @@ void retire_acked_packets() {
 }
 
 void send_packets_whose_reads_landed() {
+    if (writes_issued == in_flight || !noc_took_requests(read_cmd_buf)) {
+        return;
+    }
     while (writes_issued != in_flight) {
         const uint32_t index = tt::tt_fabric::wrap_increment_n<abi::WINDOW>(head, writes_issued);
         if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid_of(index))) {
@@ -181,9 +188,8 @@ void send_packets_whose_reads_landed() {
             s.conn.setup_stateful_send_cmd_bufs(noc_index);
             stateful_cmd_bufs_channel = p.channel;
         }
-        s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
-            staging_of(index), p.header_and_payload_bytes, trid_of(index), noc_index);
-        wait_until_noc_took_request(s.conn.get_stateful_send_data_noc_cmd_buf());
+        s.conn.send_current_slot_stateful_non_blocking_with_trid(
+            staging_of(index), p.payload_bytes, reinterpret_cast<uint32_t>(header_of(index)), trid_of(index), noc_index);
         s.packets_reading--;
         writes_issued++;
     }
@@ -204,7 +210,6 @@ void start_packets_round_robin() {
                     break;
                 }
                 s.req = load_request(ch.queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
-                build_header_template(s);
                 s.loaded++;
                 s.bytes_packetized = 0;
                 s.packetizing = true;
@@ -217,20 +222,17 @@ void start_packets_round_robin() {
             const uint32_t payload = remaining < ch.max_payload ? remaining : ch.max_payload;
             const bool last = payload == remaining;
             const uint32_t index = tt::tt_fabric::wrap_increment_n<abi::WINDOW>(head, in_flight);
-            const uint32_t staging = staging_of(index);
-
-            form_header(staging, s, payload, last);
+            form_header(index, s, payload, last);
             noc_async_read_set_trid(trid_of(index));
             noc_async_read_one_packet(
                 get_noc_addr(s.req.src.x, s.req.src.y, s.req.src.addr + s.bytes_packetized),
-                staging + HEADER_BYTES,
+                staging_of(index),
                 payload);
-            wait_until_noc_took_request(read_cmd_buf);
 
             Packet& p = window[index];
             p.channel = static_cast<uint8_t>(c);
             p.last_of_request = last;
-            p.header_and_payload_bytes = align(HEADER_BYTES + payload, abi::NOC_ALIGNMENT);
+            p.payload_bytes = align(payload, abi::NOC_ALIGNMENT);
             s.packets_reading++;
             in_flight++;
             s.bytes_packetized += payload;
@@ -289,6 +291,9 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr abi::Channel*>(reinterpret_cast<uint32_t>(header) + sizeof(abi::Header));
     for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
         initialized[c] = false;
+    }
+    for (uint32_t i = 0; i < abi::WINDOW; i++) {
+        header_destination[i] = NO_DESTINATION;
     }
 #ifdef COMPILE_FOR_DRISC
     // The control plane gives every Tensix core this chip's routing table, and a DRAM core none.
