@@ -15,6 +15,7 @@
 #include <tt-metalium/experimental/dispatch_telemetry.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 
@@ -33,16 +34,15 @@ struct SMCRuntimeTelemetryBuffer {
 };
 
 std::optional<SMCRuntimeTelemetryBuffer> discover_smc_dispatch_telemetry_control(tt::umd::TTDevice& tt_device) {
-    tt::umd::DeviceFirmware* firmware = nullptr;
+    tt::umd::FirmwareInfoProvider* firmware = nullptr;
     try {
-        // Throws when the device has no firmware module (ex: simulators)
         // Dispatch telemetry is best-effort: any failure to reach the SMC/firmware side must degrade to
         // "unavailable" rather than propagate, otherwise it would break device init/close on devices that
         // don't back a firmware info provider.
-        firmware = tt_device.get_device_firmware();
+        firmware = tt_device.get_firmware_info_provider();
     } catch (...) {
         log_warning(
-            tt::LogMetal, "Dispatch telemetry SMC buffer unavailable (no device firmware, e.g. simulator)");
+            tt::LogMetal, "Dispatch telemetry SMC buffer unavailable (no firmware info provider, e.g. simulator)");
     }
     if (firmware == nullptr) {
         return std::nullopt;
