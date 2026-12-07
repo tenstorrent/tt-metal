@@ -51,3 +51,54 @@ def test_route_refused_without_per_device_list(expect_error):
             cmm.make_route(Mesh(), None, None, 64)  # local_lo != los[0]
     finally:
         et.PER_DEVICE_LOCAL_LO = None
+
+
+class _Xy:
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+
+
+class _FakeMesh:
+    """4 device columns; ``banks`` maps a column to its {bank: core} assignment."""
+
+    def __init__(self, banks):
+        self.banks = banks
+
+    def get_num_devices(self):
+        return len(self.banks)
+
+    def get_optimal_dram_bank_to_logical_worker_assignment(self, noc, coord):
+        return {b: _Xy(*xy) for b, xy in self.banks[coord.col].items()} if hasattr(coord, "col") else {}
+
+
+def test_uniform_devices_and_launch_per_device(monkeypatch, expect_error):
+    """F3: the bank-reader cores must be identical on every device column (else refuse), and ``_launch`` builds ONE program per column with its own local_lo."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_tail as et
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.experts_stream import cmm
+
+    same = {b: (b, 1) for b in range(8)}
+    monkeypatch.setattr(cmm.ttnn, "MeshCoordinate", lambda r, c: type("C", (), {"row": r, "col": c})(), raising=False)
+    cmm._check_uniform_devices(_FakeMesh([same, same, same, same]))
+    odd = dict(same)
+    odd[3] = (7, 7)
+    with expect_error(AssertionError, "differ from column 0"):
+        cmm._check_uniform_devices(_FakeMesh([same, same, odd, same]))
+    # _launch: one build per device column, each with its own local_lo; the Route given to the build is a copy, the caller's object is untouched
+    built, set_calls = [], []
+
+    class Mpd(dict):
+        pass
+
+    monkeypatch.setattr(cmm.ttnn, "MeshProgramDescriptor", Mpd, raising=False)
+    monkeypatch.setattr(cmm.ttnn, "MeshCoordinateRange", lambda a, b: (a.col, b.col), raising=False)
+    monkeypatch.setattr(cmm.ttnn, "generic_op", lambda io, prog: (io, prog), raising=False)
+    route = cmm.Route(idx="i", scores="s", local_lo=0, drain_x=1, drain_y=3)
+    et.PER_DEVICE_LOCAL_LO = [0, 64, 128, 192]
+    try:
+        io, prog = cmm._launch(["t"], lambda r: (built.append(r.local_lo), ("prog", r.local_lo))[1], route)
+    finally:
+        et.PER_DEVICE_LOCAL_LO = None
+    assert built == [0, 64, 128, 192] and route.local_lo == 0
+    assert prog == {(c, c): ("prog", lo) for c, lo in enumerate([0, 64, 128, 192])}
+    io, prog = cmm._launch(["t"], lambda r: ("spmd", r), None)  # no route: ONE program, no per-device list used
+    assert prog == ("spmd", None)
