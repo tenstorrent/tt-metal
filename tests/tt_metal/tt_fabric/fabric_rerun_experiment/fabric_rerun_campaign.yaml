@@ -61,9 +61,10 @@ cells:
   # S6: the soak, then close
   - {id: S6-soak, group: S6, workload: W2soak, wall_s: 2700, job_timeout: 2400}
   # The endings: expected to fail on main (routers left running); run with --include-failures, after the clean cells.
-  - {id: E4-job-timeout, group: E4, workload: W2, ending: job_timeout, job_timeout: 90, expect: fail}
+  # the first open of a job takes ~5 min on a cold kernel cache: the timeouts leave room for it
+  - {id: E4-job-timeout, group: E4, workload: W2, ending: job_timeout, job_timeout: 480, wall_s: 900, expect: fail}
   - {id: E1-ctrl-c, group: E1, workload: W3, ending: ctrl_c, work_seconds: 60, settle_s: 5, expect: fail}
   - {id: E3-kill-rank, group: E3, workload: W3, ending: kill_rank, host: 1, work_seconds: 60, settle_s: 5, expect: fail}
   - {id: E5-kill-daemon, group: E5, workload: W3, ending: kill_daemon, host: 1, work_seconds: 60, settle_s: 5, expect: fail}
   - {id: E6-kill-all, group: E6, workload: W3, ending: kill_all, work_seconds: 60, settle_s: 5, expect: fail}
-  - {id: E2-raise, group: E2, workload: W3, env: {TT_PROBE_FAULT: raise, TT_PROBE_VICTIM: "1"}, work_seconds: 10, job_timeout: 180, wall_s: 400, expect: fail}
+  - {id: E2-raise, group: E2, workload: W3, env: {TT_PROBE_FAULT: raise, TT_PROBE_VICTIM: "1"}, work_seconds: 10, job_timeout: 600, wall_s: 900, expect: fail}
