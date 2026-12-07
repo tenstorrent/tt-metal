@@ -179,6 +179,8 @@ golden:
   keep_fp32:
   - compress_partial
 tests:
+  gate_env:  # F350: as the serving runner (DS41-553, LS.1)
+    TT_METAL_SHM_TRACKING_DISABLED: '1'
   isolation_waivers:  # owner 2026-12-07: no re-runs for procedural reasons
     MO.1:
       why: 'owner 2026-12-07: load-time weight packing check (same_packing, the packed-weights assert in FlatRoutedExpert.__init__) runs once at model build, never on the request path; every gate metric passed'

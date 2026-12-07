@@ -207,6 +207,9 @@ def gate_env(spec: Spec, ledger: Ledger, tid: str) -> dict:
     env[M.RESULTS_ENV] = str(ledger.results_dir)
     if spec.path:
         env["BRINGUP_SPEC"] = str(spec.path)
+    # F350 (owner 2026-12-07, DeepSeek-V4.1 MO.1 / PL.12: the ladder ran with tt-smi memory tracking ON because the
+    # resident runner was started by an agent's request without it; serving turns it off): the spec's gate env
+    env.update({str(k): str(v) for k, v in (spec.get("tests.gate_env") or {}).items()})
     return env
 
 

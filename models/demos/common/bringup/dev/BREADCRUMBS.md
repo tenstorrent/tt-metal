@@ -3477,3 +3477,9 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   every passed unit stale (MO.1's test_p17_x_pieces.py edit). stamps.under_test_key(..., tests=gate.gate_tests(task)):
   a test module none of the gate's commands names (file, folder or node id) is left out; helpers and conftest.py
   always count; a gate whose commands name no tests keeps the old behaviour. Selftest: test_under_test_tests.py.
+
+## F350: tests.gate_env, variables every gate run gets (owner 2026-12-07, DeepSeek-V4.1 PL.12)
+- The ladder of MO.1 / PL.12 ran with tt-smi memory tracking ON: the resident runner was started by a request that did
+  not carry TT_METAL_SHM_TRACKING_DISABLED (DS41-553: read once at device init; serving turns it off). Nothing in the
+  framework set it; it depended on who started the runner. gate.gate_env now adds the spec's tests.gate_env
+  (defaults.yaml: {}); DeepSeek-V4.1's spec sets TT_METAL_SHM_TRACKING_DISABLED: '1'. Selftest: test_gate_env_spec.py.

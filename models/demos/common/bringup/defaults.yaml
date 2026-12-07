@@ -42,6 +42,9 @@ noise_floor:               # F80: the floor of every component / swap limit (tes
   tie_rtol: 0.002          # F101: ... or within this x |cutoff| (a near tie by Momcilo's MoE-gate rule: the scores agree to rtol)
 
 tests:
+  gate_env: {}                # F350: variables every gate / agent run gets, as the serving runner sets them before its
+                              # device opens (e.g. TT_METAL_SHM_TRACKING_DISABLED: '1'); the request env carries them to
+                              # the resident runner (DS41-553), so a ladder never depends on who started the runner
   official_floor: true        # F80: task R.5 taps the official code per step (the reference arithmetic of every limit)
   waivers: {}                 # F85: owner waivers of a step's noise-floor checks, {<step> | <block type>.<step>: reason}
                               # (a gap the device cannot close at its normal settings, fixed later); reported, recorded
