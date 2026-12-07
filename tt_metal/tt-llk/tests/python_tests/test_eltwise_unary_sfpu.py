@@ -1789,14 +1789,10 @@ _COMPARE_ZERO_INT32_GOLDEN = {
 # Not run on Wormhole: its calculate_comp_int is a different kernel, and #60989 reports that it
 # loses INT32_MIN in gtz / lez. Drop the skip when that fix lands.
 @skip_for_wormhole
-@parametrize(
-    mathop=_COMPARE_ZERO_OPS,
-    dest_acc=[DestAccumulation.Yes],
+@pytest.mark.parametrize(
+    "mathop", _COMPARE_ZERO_OPS, ids=lambda op: f"mathop:{op.name}"
 )
-def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
-    mathop: MathOperation,
-    dest_acc: DestAccumulation,
-):
+def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(mathop: MathOperation):
     """Each Int32 comparison-to-zero op, exactly, on two's-complement words that include
     both ends of the range. The values repeat over every lane, so neighbouring rows differ.
     """
@@ -1809,7 +1805,7 @@ def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
 
     res_from_L1 = eltwise_unary_sfpu(
         formats=formats,
-        dest_acc=dest_acc,
+        dest_acc=DestAccumulation.Yes,  # a 32-bit Dest, which Int32 needs
         approx_mode=ApproximationMode.No,
         mathop=mathop,
         fast_mode=FastMode.No,

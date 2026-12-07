@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "llk_math_eltwise_unary_sfpu.h"
@@ -33,9 +34,10 @@ inline void not_equal_zero_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 /**
  * @brief Float comparison-to-zero over a tile, written as 1.0 / 0.0: eqz, nez, ltz, gtz, gez, lez.
  *
- * Every mode takes its compare as a lane mask: SFPGT / SFPLE with instr_mod1 = 8 write all ones or
- * all zeros to the destination LREG instead of setting the lane flags. The mask is ANDed with the
- * bits of 1.0 and stored once, so a row has one Dest store, no default store and no SFPENCC.
+ * Every mode takes its compare as a lane mask: sfpi::mask() emits SFPGT / SFPLE with
+ * instr_mod1 = 8, which write all ones or all zeros to the destination LREG instead of setting the
+ * lane flags. The mask is ANDed with the bits of 1.0 and stored once, so a row has one Dest store,
+ * no default store and no SFPENCC.
  *
  * SFPGT / SFPLE order their operands as sign-magnitude words (-0 <= +0, a NaN lies beyond the
  * infinity of its sign). The results are IEEE: +-0 equal zero and a NaN of either sign compares
@@ -50,9 +52,8 @@ inline void not_equal_zero_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
  *    gez = (-v <= 0) AND (v <= +inf), lez = (v <= 0) AND (-v <= +inf). The first takes both zeros
  *    and the whole half-line, the second drops the NaN of that sign.
  *
- * Raw TTI: sfpi::mask() only takes a compare of two registers of one type, and the integer view of
- * a DEFAULT-mode load has no sfpi spelling (.mode<I32>() turns the load into a 32-bit Dest read,
- * which differs on a 16-bit Dest).
+ * The store goes through ADDR_MOD_6 (Dest += 2, the Blackhole SFPU invariant), which advances Dest
+ * in the SFPSTORE itself. `dst_reg++` would add a TTINCRWC to every row.
  *
  * @tparam APPROXIMATION_MODE: Unused; kept for dispatcher signature symmetry.
  * @tparam COMP_MODE: One of the six comparison-to-zero SfpuType modes.
@@ -66,61 +67,47 @@ inline void calculate_comp() {
             COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
         "calculate_comp: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
 
-    constexpr std::uint32_t V = p_sfpu::LREG0;
-    constexpr std::uint32_t NEG_V = p_sfpu::LREG1;
-    constexpr std::uint32_t BOUND = p_sfpu::LREG5;
-    constexpr std::uint32_t SIGN_BIT = p_sfpu::LREG6;
-    constexpr std::uint32_t BFLOAT16_INF = 0x7f80;
-    constexpr std::uint32_t BFLOAT16_NEG_FLT_MIN = 0x8080;  // 0x80800000, the largest negative normal
-    constexpr std::uint32_t BFLOAT16_NEG_ZERO = 0x8000;
-    // instr_mod1: write the lane mask to lreg_dest instead of setting the lane flags.
-    constexpr std::uint32_t SFPGT_MOD1_SET_VD = 8;
-    constexpr std::uint32_t SFPLE_MOD1_SET_VD = 8;
-    constexpr std::uint32_t VC_MINUS_VD = sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE;
+    constexpr float NEG_FLT_MIN = -std::numeric_limits<float>::min();  // 0x80800000, the largest negative normal
+    constexpr float INF = std::numeric_limits<float>::infinity();
 
-    // Constants, loaded once per call.
+    // Constants, loaded once per call. 0.0 and 1.0 are constant registers and emit nothing.
+    const sfpi::vFloat zero = 0.0f;
+    const sfpi::vUInt one_bits = sfpi::as<sfpi::vUInt>(sfpi::vFloat(1.0f));
+    sfpi::vFloat bound = 0.0f;
+    sfpi::vInt sign_bit = 0;
     if constexpr (COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero) {
-        TTI_SFPLOADI(BOUND, sfpi::SFPLOADI_MOD0_FLOATB, BFLOAT16_NEG_FLT_MIN);
+        bound = NEG_FLT_MIN;
     } else if constexpr (
         COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero) {
-        TTI_SFPLOADI(BOUND, sfpi::SFPLOADI_MOD0_FLOATB, BFLOAT16_INF);
+        bound = INF;
     }
     if constexpr (COMP_MODE == SfpuType::less_than_zero) {
-        TTI_SFPLOADI(SIGN_BIT, sfpi::SFPLOADI_MOD0_FLOATB, BFLOAT16_NEG_ZERO);
+        sign_bit = sfpi::as<sfpi::vInt>(sfpi::vFloat(-0.0f));
     }
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        TTI_SFPLOAD(V, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+        const sfpi::vFloat v = sfpi::dst_reg[0];
+        sfpi::vUInt m;
 
-        // SFPSETSGN instr_mod1 = 1 takes the sign from imm12 (0): V = |v|.
         if constexpr (COMP_MODE == SfpuType::equal_zero) {
-            TTI_SFPSETSGN(0 /*imm12_math*/, V, V, 1 /*instr_mod1*/);
-            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, V, SFPLE_MOD1_SET_VD);
+            m = sfpi::mask(sfpi::setsgn(v, 0) <= zero);
         } else if constexpr (COMP_MODE == SfpuType::not_equal_zero) {
-            TTI_SFPSETSGN(0 /*imm12_math*/, V, V, 1 /*instr_mod1*/);
-            TTI_SFPGT(0 /*imm12_math*/, p_sfpu::LCONST_0, V, SFPGT_MOD1_SET_VD);
+            m = sfpi::mask(sfpi::setsgn(v, 0) > zero);
         } else if constexpr (COMP_MODE == SfpuType::greater_than_zero) {
-            TTI_SFPIADD(0 /*imm12_math*/, p_sfpu::LCONST_0, V, VC_MINUS_VD);
-            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, SFPLE_MOD1_SET_VD);
+            m = sfpi::mask(sfpi::as<sfpi::vFloat>(sfpi::vInt(0) - sfpi::as<sfpi::vInt>(v)) <= bound);
         } else if constexpr (COMP_MODE == SfpuType::less_than_zero) {
-            TTI_SFPIADD(0 /*imm12_math*/, SIGN_BIT, V, VC_MINUS_VD);
-            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, SFPLE_MOD1_SET_VD);
+            m = sfpi::mask(sfpi::as<sfpi::vFloat>(sign_bit - sfpi::as<sfpi::vInt>(v)) <= bound);
         } else if constexpr (COMP_MODE == SfpuType::greater_than_equal_zero) {
-            TTI_SFPMOV(0 /*imm12_math*/, V, NEG_V, sfpi::SFPMOV_MOD1_COMPSIGN);
-            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, NEG_V, SFPLE_MOD1_SET_VD);
-            TTI_SFPLE(0 /*imm12_math*/, BOUND, V, SFPLE_MOD1_SET_VD);
-            TTI_SFPAND(0 /*imm12_math*/, NEG_V, V, 0 /*instr_mod1*/);
+            const sfpi::vFloat neg_v = -v;
+            m = sfpi::mask(neg_v <= zero) & sfpi::mask(v <= bound);
         } else {
-            TTI_SFPMOV(0 /*imm12_math*/, V, NEG_V, sfpi::SFPMOV_MOD1_COMPSIGN);
-            TTI_SFPLE(0 /*imm12_math*/, p_sfpu::LCONST_0, V, SFPLE_MOD1_SET_VD);
-            TTI_SFPLE(0 /*imm12_math*/, BOUND, NEG_V, SFPLE_MOD1_SET_VD);
-            TTI_SFPAND(0 /*imm12_math*/, NEG_V, V, 0 /*instr_mod1*/);
+            const sfpi::vFloat neg_v = -v;
+            m = sfpi::mask(v <= zero) & sfpi::mask(neg_v <= bound);
         }
 
         // All ones or all zeros -> the bits of 1.0 or 0.0.
-        TTI_SFPAND(0 /*imm12_math*/, p_sfpu::LCONST_1, V, 0 /*instr_mod1*/);
-        TTI_SFPSTORE(V, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = sfpi::as<sfpi::vFloat>(m & one_bits);
     }
 }
 
@@ -129,11 +116,18 @@ inline void calculate_comp() {
  *
  * None of the modes needs a predicated select:
  *  - gtz / lez are one compare against zero, taken as a lane mask (all ones or all zeros) and
- *    shifted down to its top bit. The compare orders sign-magnitude words, which agrees with two's complement on which
- *    side of zero a word lies: every word with the sign bit set, INT32_MIN included, is <= 0.
+ *    shifted down to its top bit. The compare orders sign-magnitude words, which agrees with two's
+ *    complement on which side of zero a word lies: every word with the sign bit set, INT32_MIN
+ *    included, is <= 0.
  *  - ltz is the sign bit shifted down, gez the sign bit of the complement.
  *  - eqz is the leading-zero count shifted down by 5 (the count is 32 only for 0); nez is the sign
  *    bit of (count - 32).
+ *
+ * The store goes through ADDR_MOD_6 (Dest += 2), as in calculate_comp.
+ *
+ * @tparam APPROXIMATION_MODE: Unused; kept for dispatcher signature symmetry.
+ * @tparam COMP_MODE: One of the six comparison-to-zero SfpuType modes.
+ * @tparam ITERATIONS: Number of SFPU iterations (two Dest rows each).
  */
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_int() {
@@ -142,6 +136,11 @@ inline void calculate_comp_int() {
             COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
             COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
         "calculate_comp_int: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
+
+    constexpr unsigned SIGN_BIT_SHIFT = 31;  // moves bit 31 to bit 0
+    constexpr int LZ_OF_ZERO = 32;           // sfpi::lz of the all-zero word
+    constexpr unsigned LOG2_LZ_OF_ZERO = 5;  // moves bit 5 of the count, set only for 32, to bit 0
+
     const sfpi::vSMag zero = 0;
 
 #pragma GCC unroll 8
@@ -150,21 +149,20 @@ inline void calculate_comp_int() {
         sfpi::vUInt r;
 
         if constexpr (COMP_MODE == SfpuType::greater_than_zero) {
-            r = sfpi::as<sfpi::vUInt>(sfpi::mask(sfpi::as<sfpi::vSMag>(v) > zero)) >> 31;
+            r = sfpi::as<sfpi::vUInt>(sfpi::mask(sfpi::as<sfpi::vSMag>(v) > zero)) >> SIGN_BIT_SHIFT;
         } else if constexpr (COMP_MODE == SfpuType::less_than_equal_zero) {
-            r = sfpi::as<sfpi::vUInt>(sfpi::mask(sfpi::as<sfpi::vSMag>(v) <= zero)) >> 31;
+            r = sfpi::as<sfpi::vUInt>(sfpi::mask(sfpi::as<sfpi::vSMag>(v) <= zero)) >> SIGN_BIT_SHIFT;
         } else if constexpr (COMP_MODE == SfpuType::less_than_zero) {
-            r = sfpi::as<sfpi::vUInt>(v) >> 31;
+            r = sfpi::as<sfpi::vUInt>(v) >> SIGN_BIT_SHIFT;
         } else if constexpr (COMP_MODE == SfpuType::greater_than_equal_zero) {
-            r = ~sfpi::as<sfpi::vUInt>(v) >> 31;
+            r = ~sfpi::as<sfpi::vUInt>(v) >> SIGN_BIT_SHIFT;
         } else if constexpr (COMP_MODE == SfpuType::equal_zero) {
-            r = sfpi::as<sfpi::vUInt>(sfpi::lz(v)) >> 5;
+            r = sfpi::as<sfpi::vUInt>(sfpi::lz(v)) >> LOG2_LZ_OF_ZERO;
         } else {
-            r = sfpi::as<sfpi::vUInt>(sfpi::as<sfpi::vInt>(sfpi::lz(v)) - 32) >> 31;
+            r = sfpi::as<sfpi::vUInt>(sfpi::as<sfpi::vInt>(sfpi::lz(v)) - LZ_OF_ZERO) >> SIGN_BIT_SHIFT;
         }
 
-        sfpi::dst_reg[0] = sfpi::as<sfpi::vInt>(r);
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = sfpi::as<sfpi::vInt>(r);
     }
 }
 
