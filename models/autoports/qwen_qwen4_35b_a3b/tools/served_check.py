@@ -207,8 +207,10 @@ if "cross" not in skip and args.conc > args.cross_first:
             continue
         gaps = [(r[k][1][0] - r[k][1][1]) if len(r[k][1]) > 1 else 99.0 for r in (x, y)]
         (ties if max(gaps) < args.near_tie else bad).append(dict(i=i, at=k, tokens=[x[k][0], y[k][0]], gaps=gaps))
-    rec("cross_bucket_repeat_near_tie", not bad, gate="A's near-tie rule (as warm vs cold and bucket down-switches): "
-        f"equal, or top-1/2 gap < {args.near_tie} nat in both runs at the first difference; every miss fails",
+    # max_num_seqs > 8 with buckets: a miss across 8 <-> 16 is a recorded known limit (ruled acceptable by the user:
+    # B 16 not bitwise to B <= 8); at max <= 8 (stacks bitwise to each other) it is a gate
+    (rec_limit if args.conc > 8 else rec)("cross_bucket_repeat_near_tie", not bad, gate="A's near-tie rule (as warm vs cold and bucket down-switches): "
+        f"equal, or top-1/2 gap < {args.near_tie} nat in both runs at the first difference; a miss fails at max <= 8, is a known limit across 8 <-> 16",
         n=len(l1), equal=len(l1) - len(bad) - len(ties), accepted_near_tie=len(ties), rejected=len(bad),
         failed=bad, near_ties=ties)  # fmt: skip
 
