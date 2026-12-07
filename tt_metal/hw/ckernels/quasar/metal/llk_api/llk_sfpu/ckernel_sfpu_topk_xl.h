@@ -1346,12 +1346,16 @@ inline void mark_neginf_indices() {
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, FP32_NEG_INF_HI16);
     TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_LOWER, TOPK_INVALID_INDEX_HALF);
     TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_UPPER, TOPK_INVALID_INDEX_HALF);
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+    constexpr std::uint32_t body_len = 5;
+    load_replay_buf<0, body_len>([] {
         TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
         TTI_SFPXOR(p_sfpu::LREG2, p_sfpu::LREG0);
         TTI_SFPSETCC(SFPSETCC_IMM12_INT, p_sfpu::LREG0, SFPSETCC_MOD1_EQ0);  // lanes holding exactly -inf
         TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, geometry::indices_offset);
         TTI_SFPENCC(0 /*imm12_math*/, 0 /*instr_mod1*/);
+    });
+    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+        replay<0, body_len>();
     }
 }
 
@@ -1360,9 +1364,18 @@ inline void move_segment_result() {
     constexpr std::uint32_t iterations = MOVE_SEGMENT_TILES * TILE_ROWS / EIGHTH_FACE_INC;
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
-    for (std::uint32_t i = 0; i < iterations; i++) {
-        TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
-        TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, destination_offset);
+    constexpr std::uint32_t pairs_per_body = 8;
+    constexpr std::uint32_t body_len = 2 * pairs_per_body;
+    static_assert(iterations % pairs_per_body == 0, "the move must be a whole number of recorded bodies");
+    load_replay_buf<0, body_len>([] {
+#pragma GCC unroll 8
+        for (std::uint32_t p = 0; p < pairs_per_body; p++) {
+            TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
+            TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, destination_offset);
+        }
+    });
+    for (std::uint32_t i = 0; i < iterations / pairs_per_body; i++) {
+        replay<0, body_len>();
     }
 }
 
