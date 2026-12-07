@@ -25,7 +25,7 @@ echo $$ > $PIDF
 CAP=${T1419_CAP:-26}
 S=3170ed33b25739852fdc01e2ad2d18bf046d89a6  # the commit serving runs (relayer, message id 3560)
 case $LABEL in
-hfs* | hfo* | lxs*) SHA=${T1419_SHA:-$S}; RUN=run1419.sh; TREE="ltx-rt as served" ;;
+hfs* | hfo* | hfm* | hfv* | hfa* | lxs*) SHA=${T1419_SHA:-$S}; RUN=run1419.sh; TREE="ltx-rt as served" ;;
 h3*) SHA=$S; RUN=runb1419.sh; TREE="ltx-rt as served" ;;
 mhf*) SHA=$(cat $P/t1419/COMMIT.build); RUN=runm1419.sh; TREE="tt-metal main" ;;
 phf*) SHA=f537e97173d1; RUN=runm1419.sh; TREE="pshah/sol-attn-v3" ;;
