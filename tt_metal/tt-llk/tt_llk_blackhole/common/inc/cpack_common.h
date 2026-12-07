@@ -468,6 +468,11 @@ constexpr bool llk_pack_matmul_kernel()
     return llk_pack_matmul_any<dep>(std::make_integer_sequence<int, llk_pack_matmul_api_ids> {});
 }
 
+// Marks the matmul API's plain inits set as the kernel is parsed (matmul.h): completing llk_pack_shape_set<N> makes
+// llk_pack_shape_used(llk_pack_shape_tag<N>) callable. 5: an init with a constant block that is not tall, 6: one with a
+// constant tall block (rt >= 4, ct <= 2), 9: one with a constant one-row block of two or more tiles, 11: a call with a constant
+// kt of 1; a run-time block sets none.
+#define LLK_PACK_SHAPE_MARKS 1
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnon-template-friend"
 template <int>

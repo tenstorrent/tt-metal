@@ -23,8 +23,12 @@ static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest
 #define MATMUL_TILE_SIZE_IN0 TILE_SIZE_UNPACK_A
 #define MATMUL_TILE_SIZE_IN1 TILE_SIZE_UNPACK_B
 
-// reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir): the default order
+// reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir), chosen by the test's python key from the operand formats
+#ifdef MATMUL_REUSE_DIR
+constexpr std::uint32_t matmul_reuse_dir_k = MATMUL_REUSE_DIR;
+#else
 constexpr std::uint32_t matmul_reuse_dir_k = 0;
+#endif
 
 // MATMUL_DYN_SECTIONS: the LOOP_FACTOR sections are a functional run on the real buffers (every section reads the stimuli and packs onto the next result
 // tiles), not the perf ring
@@ -64,7 +68,10 @@ constexpr bool matmul_force_form = !(matmul_kt_key == 0 && MATMUL_KT_PER_SECTION
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_AB_matmul.h"
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_ROW_LE_8)
+// main's mask of 8 tiles (the DEST capacity when it holds fewer)
+constexpr std::uint32_t matmul_max_row_tiles = get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>() < 8 ? get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>() : 8;
+#elif defined(ARCH_BLACKHOLE)
 constexpr std::uint32_t matmul_max_row_tiles = get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>();
 #endif
 #if defined(MATMUL_FORCE_FORM)
@@ -116,7 +123,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #else
     constexpr bool stream_narrow = false;
 #endif
+#ifdef MATMUL_STREAM_Z
+    constexpr std::uint32_t stream_z = 4;
+#else
     constexpr std::uint32_t stream_z = 0;
+#endif
 #define MATMUL_UNPACK_INIT_TEMPLATE_ARGS 0, 0, unpack_auto_ttsync, stream_narrow, stream_z, matmul_reuse_dir_k
 #define MATMUL_UNPACK_TEMPLATE_ARGS      0, 0, unpack_auto_ttsync, MAX_TILES_DEST, matmul_hoist_rows, matmul_max_row_tiles, stream_z, matmul_reuse_dir_k
 #else
@@ -137,6 +148,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_B,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
+#ifdef MATMUL_STOCH_RND
+        _llk_unpack_configure_stoch_rnd_<STOCHASTIC_RND>();
+#endif
 #line 129
         _llk_unpack_AB_matmul_init_<MATMUL_UNPACK_INIT_TEMPLATE_ARGS>(
             UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
@@ -174,8 +188,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     const std::uint32_t last_b = tile_b + CT_DIM - 1;
                     if (perf_ring)
                     {
+#ifdef MATMUL_WIDE_WALK
+                        LLK_ASSERT(
+                            (last_a + 1) * MATMUL_TILE_SIZE_IN0 <= (PERF_COUNTERS_BASE_ADDR - PERF_INPUT_A) / 16 &&
+                                (last_b + 1) * MATMUL_TILE_SIZE_IN1 <= (PERF_COUNTERS_BASE_ADDR - PERF_INPUT_B) / 16,
+                            "unpack MOP walk leaves the L1 below the perf counters");
+#else
 #line 195
                         LLK_ASSERT(last_a < PERF_RING_TILES && last_b < PERF_RING_TILES, "unpack MOP walk exceeds the 16-tile PERF_ADDRESS ring");
+#endif
 #line 196
                     }
                     else
