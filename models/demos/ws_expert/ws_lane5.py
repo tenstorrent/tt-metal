@@ -133,6 +133,7 @@ def eth_x(mesh, mcfg, src_rc, dst_rc, link):
     ids count the chip's unharvested channels only (checked against NoC traces)."""
     a = list(
         mcfg.kernel_runtime_args(
+            mesh_device=mesh,
             source_node_id=node(mesh, src_rc),
             destination_node_id=node(mesh, dst_rc),
             link_index=link,
@@ -340,6 +341,7 @@ def build_lane5(
     # (a core's stamps: words 0-511 the RISCs', 512 + n the n-th expert's end)
     st = stamps_tensor(mesh, C, words=max(64, -(-(512 + T["E"]) // 128) * 16))
     mcfg = fabric_mux.Config(
+        mesh_device=mesh,
         num_full_size_channels=GC5,
         num_header_only_channels=GC5 if oneway else 0,
         num_buffers_per_full_size_channel=lc.nbuf,
@@ -686,6 +688,7 @@ def build_lane5(
                     m = mux_at(g, d)
                     p.kernels[mux_idx[m]].runtime_args[m[0]][m[1]].extend(
                         mcfg.kernel_runtime_args(
+                            mesh_device=mesh,
                             source_node_id=node(mesh, me_rc),
                             destination_node_id=node(mesh, nxt[g][d]),
                             link_index=link,

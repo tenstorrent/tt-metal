@@ -53,6 +53,7 @@ def launch(mesh, groups_on, dmask, NPKT, flush, nbuf=2, PB=PB, inc=1, nmux=1):
     cnt = words(2)
     st = words(4)
     mcfg = fabric_mux.Config(
+        mesh_device=mesh,
         num_full_size_channels=per,
         num_header_only_channels=0,
         num_buffers_per_full_size_channel=nbuf,
@@ -143,6 +144,7 @@ def launch(mesh, groups_on, dmask, NPKT, flush, nbuf=2, PB=PB, inc=1, nmux=1):
                         m = mux_at(g, d, k)
                         p.kernels[mux_idx].runtime_args[m[0]][m[1]].extend(
                             mcfg.kernel_runtime_args(
+                                mesh_device=mesh,
                                 source_node_id=node(mesh, me_rc),
                                 destination_node_id=node(mesh, nxt[g][d]),
                                 link_index=link,

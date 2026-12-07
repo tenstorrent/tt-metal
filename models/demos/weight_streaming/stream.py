@@ -136,6 +136,7 @@ def build_stream(
         mcfg, ctype, client_ct, mesh_id = None, None, [0] * 5, 0  # (the reader's mux CT args are placeholders)
     else:
         mcfg = fabric_mux.Config(
+            mesh_device=mesh,
             num_full_size_channels=GC,
             num_header_only_channels=GC if oneway else 0,
             num_buffers_per_full_size_channel=sc.nbuf,
@@ -329,6 +330,7 @@ def build_stream(
                         m = mux_core(g, d, G)
                         p.kernels[mux_idx].runtime_args[m[0]][m[1]].extend(
                             mcfg.kernel_runtime_args(
+                                mesh_device=mesh,
                                 source_node_id=node(mesh, me_rc),
                                 destination_node_id=node(mesh, nxt[g][d]),
                                 link_index=link,

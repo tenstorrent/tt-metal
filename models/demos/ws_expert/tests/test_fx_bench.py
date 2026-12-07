@@ -293,6 +293,7 @@ def placed_flows(mesh, links=(0, 1), split_rows=False):
 
     fabric_mux = ttnn.experimental.fabric_mux
     mcfg = fabric_mux.Config(
+        mesh_device=mesh,
         num_full_size_channels=1,
         num_header_only_channels=0,
         num_buffers_per_full_size_channel=2,
@@ -419,6 +420,7 @@ def test_fx_trace(mesh_device):
     scen = os.environ.get("FX_SCEN", "two_out_noc1_noc1")
     fabric_mux = ttnn.experimental.fabric_mux
     mcfg = fabric_mux.Config(
+        mesh_device=mesh_device,
         num_full_size_channels=1,
         num_header_only_channels=0,
         num_buffers_per_full_size_channel=2,
@@ -450,6 +452,7 @@ def eth_phys_x(mesh, src, dst, link, harvest=P150_ETH_HARVEST):
 
     fabric_mux = ttnn.experimental.fabric_mux
     mcfg = fabric_mux.Config(
+        mesh_device=mesh,
         num_full_size_channels=1,
         num_header_only_channels=0,
         num_buffers_per_full_size_channel=2,
@@ -459,6 +462,7 @@ def eth_phys_x(mesh, src, dst, link, harvest=P150_ETH_HARVEST):
     )
     a = list(
         mcfg.kernel_runtime_args(
+            mesh_device=mesh,
             source_node_id=node(mesh, src),
             destination_node_id=node(mesh, dst),
             link_index=link,
@@ -544,6 +548,7 @@ def test_eth_x_check(mesh_device):
 
     fabric_mux = ttnn.experimental.fabric_mux
     mcfg = fabric_mux.Config(
+        mesh_device=mesh_device,
         num_full_size_channels=1,
         num_header_only_channels=0,
         num_buffers_per_full_size_channel=2,
