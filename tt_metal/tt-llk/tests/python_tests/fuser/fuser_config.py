@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import shutil
 from dataclasses import dataclass, field
 from functools import reduce
@@ -175,6 +176,15 @@ class FuserConfig(TestConfig):
         self._kernel_sources = code_generator.write_kernel(self.test_name)
         self.build_elfs()
 
+    def _path_free(self, options):
+        """The compile options with the build and checkout roots replaced by placeholders."""
+        tags = {root: tag for tag, roots in self.path_roots().items() for root in roots}
+        # Longest first: the alternation takes the first root that matches, and one root can hold another.
+        roots = re.compile(
+            "|".join(map(re.escape, sorted(tags, key=len, reverse=True)))
+        )
+        return [roots.sub(lambda match: tags[match.group()], arg) for arg in options]
+
     def _compile_kernel_part(self, name, compile_command, source):
         if (
             self.global_config.architecture != ChipArchitecture.QUASAR
@@ -190,7 +200,9 @@ class FuserConfig(TestConfig):
         kernel = self._kernel_sources[name]
         source_include = self._kernel_source_include()
         expanded_source = source.replace(source_include, kernel)
-        key = sha256(repr((options, expanded_source)).encode()).hexdigest()
+        key = sha256(
+            repr((self._path_free(options), expanded_source)).encode()
+        ).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"
