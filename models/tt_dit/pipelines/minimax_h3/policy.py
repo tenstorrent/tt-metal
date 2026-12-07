@@ -515,6 +515,19 @@ def refine_denoise(env: Mapping[str, str]) -> float:
     return denoise
 
 
+#: `MINIMAX_H3_REFINE_COLOR=handoff|picture` keeps the refine pass from moving the clip's colours; unset, it may.
+REFINE_COLOR_ENV = "MINIMAX_H3_REFINE_COLOR"
+
+
+def refine_color(env: Mapping[str, str]) -> str:
+    """Whose mean per channel each latent frame has after the refine pass: its own (""), the one the pass started
+    from ("handoff"), or that one moved so the first frame has the start picture's ("picture")."""
+    mode = env.get(REFINE_COLOR_ENV, "")
+    if mode not in ("", "handoff", "picture"):
+        raise ValueError(f"{REFINE_COLOR_ENV} is handoff or picture, got {mode!r}")
+    return mode
+
+
 # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "
 # label (6 tokens), <|vision_start|>, one <|image_pad|> per merged 32x32 patch, <|vision_end|>.
 # The largest canvas resolve_canvas_size can produce is 576x1856 (a 1:4 keyframe snaps above the

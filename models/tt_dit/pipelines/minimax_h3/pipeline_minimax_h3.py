@@ -181,6 +181,7 @@ from .policy import (
     image_keyframe_anchors,
     pdd_step_nodes,
     prompt_keyframes,
+    refine_color,
     refine_denoise,
     refine_steps,
     sampler,
@@ -787,6 +788,20 @@ def lowres_noise_rows(
     spectrum[..., 1:, 0] *= 2**0.5
     lowres = torch.fft.ifft2(torch.fft.ifftshift(spectrum, dim=(-2, -1)), norm="ortho").real
     return patchify_video_latents(lowres, patch_size)
+
+
+def frame_color(rows: torch.Tensor, num_latent_frames: int, channels: int) -> torch.Tensor:
+    """The mean of each latent frame's channels, `(frames, channels)`, of frame-major rows."""
+    return rows.reshape(num_latent_frames, -1, channels, rows.shape[-1] // channels).mean((1, 3))
+
+
+def keep_frame_color(rows: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
+    """`rows` with each latent frame's mean per channel moved to `kept`'s; what a frame holds around it stays."""
+    frames, channels = kept.shape
+    moved = kept - frame_color(rows, frames, channels)
+    return (rows.reshape(frames, -1, channels, rows.shape[-1] // channels) + moved[:, None, :, None]).reshape(
+        rows.shape
+    )
 
 
 def lowres_handoff_rows(
@@ -4186,6 +4201,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """
         video_noise, audio_noise = noise
         audio_rows = audio_rows.clone()
+        # The pass's low-step forwards work below the sigmas one pass visits and move each latent frame's mean per
+        # channel (10Eros-Max: 5 points of chroma by frame 4). `MINIMAX_H3_REFINE_COLOR` puts back the one the pass
+        # started from; `picture` also moves every frame by what the first is off the start picture's own rows.
+        color, target, channels = (
+            refine_color(os.environ),
+            layout.num_condition_video_rows,
+            self.vae_config.latent_channels,
+        )
+        if color:
+            kept = frame_color(video_rows[target:], num_latent_frames, channels)
+            block = (len(video_rows) - target) // num_latent_frames
+            if color == "picture" and tuple(job.get("keyframe_anchors") or ())[:1] == ("first",):
+                kept = kept + (frame_color(video_rows[:block], 1, channels) - kept[:1])
         for rows, first, schedule, noise in (
             (video_rows, layout.num_condition_video_rows, scheduler, video_noise),
             (audio_rows, layout.num_condition_audio_rows, audio_scheduler, audio_noise),
@@ -4209,6 +4237,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(_refine_seed(seed)),
             **job,
         )
+        if color:
+            video_rows[target:] = keep_frame_color(video_rows[target:], kept)
+            self._log(f"refine pass: latent frame means kept ({color})")
         return video_rows
 
     def _refine_noise(

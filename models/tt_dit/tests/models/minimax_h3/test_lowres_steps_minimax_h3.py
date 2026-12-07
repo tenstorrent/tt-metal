@@ -38,6 +38,8 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     LOWRES_UPSCALE_ENV,
     MiniMaxH3Pipeline,
     draw_request_latents,
+    frame_color,
+    keep_frame_color,
     lowres_handoff_rows,
     lowres_noise_rows,
 )
@@ -49,6 +51,7 @@ from ....pipelines.minimax_h3.policy import (
     FIRST_LATENT_HOLD_ENV,
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
+    REFINE_COLOR_ENV,
     REFINE_DENOISE_ENV,
     REFINE_STEPS_ENV,
     SAMPLER_ENV,
@@ -856,6 +859,49 @@ def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(mon
     # The stand-in model's video comes back; its audio steps ran on a copy.
     assert torch.equal(result, torch.full_like(video, 2.0))
     assert torch.equal(audio, torch.zeros_like(audio))
+
+
+def test_keeping_the_frame_colour_moves_each_latent_frames_mean_per_channel_and_nothing_else():
+    flat = torch.arange(CHANNELS * FRAMES, dtype=torch.float32).reshape(1, CHANNELS, FRAMES, 1, 1)
+    rows = patchify_video_latents(flat.expand(1, CHANNELS, FRAMES, HEIGHT, WIDTH), PATCH)
+    assert torch.equal(frame_color(rows, FRAMES, CHANNELS), flat[0, :, :, 0, 0].T)
+
+    rows = torch.randn((FRAMES * 24, CHANNELS * 4), generator=torch.Generator().manual_seed(5))
+    kept = torch.randn((FRAMES, CHANNELS), generator=torch.Generator().manual_seed(6))
+    moved = keep_frame_color(rows, kept)
+    assert torch.allclose(frame_color(moved, FRAMES, CHANNELS), kept, atol=1e-6)
+    by = (moved - rows).reshape(FRAMES, 24, CHANNELS, 4)
+    assert torch.allclose(by, by[:, :1, :, :1].expand_as(by), atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "mode, anchors", [("handoff", ("first",)), ("picture", ("first",)), ("picture", ("last",)), ("picture", ())]
+)
+def test_a_refine_pass_asked_to_keep_the_colours_returns_each_latent_frame_at_the_mean_it_started_from(
+    monkeypatch, mode, anchors
+):
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+    monkeypatch.setenv(REFINE_COLOR_ENV, mode)
+    pipeline = _refine_pipeline([])
+    layout = _layout(anchors=anchors)
+    first, block = layout.num_condition_video_rows, (HEIGHT // 2) * (WIDTH // 2)
+    video = torch.randn((first + FRAMES * block, CHANNELS * 4), generator=torch.Generator().manual_seed(7))
+    start = video.clone()
+    audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
+    noise = pipeline._refine_noise(42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS)
+    result = pipeline._denoise_refine(
+        "transformer", layout, "prompt", video, audio, *pipeline._refine_schedulers(), 42, FRAMES, noise,
+        keyframe_anchors=anchors,
+    )  # fmt: skip
+
+    kept = frame_color(start[first:], FRAMES, CHANNELS)
+    if mode == "picture" and anchors == ("first",):
+        # Every frame moves by what the first was off the start picture's rows, read before the pass ran.
+        kept = kept + frame_color(start[:block], 1, CHANNELS) - kept[:1]
+    # The stand-in model returns 2.0 everywhere: each frame's channels come back flat, at the kept mean.
+    flat = kept[:, None, :, None].expand(FRAMES, block, CHANNELS, 4)
+    assert torch.allclose(result[first:].reshape(FRAMES, block, CHANNELS, 4), flat, atol=1e-6)
+    assert torch.equal(result[:first], torch.full_like(result[:first], 2.0))
 
 
 def _fullres_stage(weights, frames, forwards):

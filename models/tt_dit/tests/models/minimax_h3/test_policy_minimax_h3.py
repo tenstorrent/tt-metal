@@ -652,6 +652,15 @@ def test_refine_denoise_is_the_cards_unless_the_switch_names_one_on_the_quadrati
             policy.refine_denoise({policy.REFINE_DENOISE_ENV: raw})
 
 
+def test_refine_color_is_the_passes_own_unless_the_switch_names_the_handoff_or_the_picture(expect_error):
+    assert policy.refine_color({}) == ""
+    for mode in ("handoff", "picture"):
+        assert policy.refine_color({policy.REFINE_COLOR_ENV: mode}) == mode
+    for raw in ("0", "1", "on", "small"):
+        with expect_error(ValueError, "MINIMAX_H3_REFINE_COLOR"):
+            policy.refine_color({policy.REFINE_COLOR_ENV: raw})
+
+
 def test_first_latent_hold_is_per_request_and_off_by_default():
     """`MINIMAX_H3_FIRST_LATENT_HOLD=1` adds `first_hold` after a start image, within the arena."""
     on = {policy.FIRST_LATENT_HOLD_ENV: "1"}
