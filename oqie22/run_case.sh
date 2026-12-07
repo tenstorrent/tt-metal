@@ -14,7 +14,7 @@ WT=$1 VARIANT=$2
 shift 2
 LOG_DIR=${OQIE22_LOG_DIR:-/home/mvasilijevic/repos/sparse-sdpa-orch/logs/oqie.22}
 RESULTS=${OQIE22_RESULTS:-/data/mvasilijevic/experiments/2026-12-07-oqie/oqie.22/runs}
-PRIO=${OQIE22_PRIO:-P0b-oqie22}
+PRIO=${OQIE22_PRIO:-P0a-oqie22}
 PDIR=${TT_DEVICE_PRIORITY_DIR:-}
 HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TEST=models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_real_data_perf
@@ -36,9 +36,15 @@ say "dirty files: $(git diff --name-only HEAD -- . ':!oqie22' | tr '\n' ' ')"
 say "dirty diff sha1: $(git diff HEAD -- . ':!oqie22' | sha1sum | cut -c1-40)"
 say "host lib: $(stat -c '%y' build/lib/_ttnncpp.so 2>/dev/null) factory src: $(stat -c '%y' ttnn/cpp/ttnn/operations/transformer/sdpa/device/sparse_sdpa_program_factory.cpp) tuning src: $(stat -c '%y' ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp)"
 
+# Refuse a stale host: any sparse_sdpa host source or the tuning header newer than the library.
+stale=$(find ttnn/cpp/ttnn/operations/transformer/sdpa/device -maxdepth 1 -name 'sparse_sdpa*' -newer build/lib/_ttnncpp.so; \
+        find ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels -name 'sparse_sdpa_tuning.hpp' -newer build/lib/_ttnncpp.so)
+if [[ -n "$stale" ]]; then say "STALE HOST LIBRARY, not running: $stale"; exit 3; fi
+
 if [[ -n "$PDIR" ]]; then
   while true; do
-    higher=$(ls "$PDIR" 2>/dev/null | LC_ALL=C sort | awk -v me="$PRIO" '$0 < me')
+    # Compare priorities (the name up to the first '-'), not whole names: equal priorities follow lock order.
+    higher=$(ls "$PDIR" 2>/dev/null | LC_ALL=C sort | awk -F- -v me="${PRIO%%-*}" '$1 < me')
     [[ -z "$higher" ]] && break
     say "waiting: higher-priority marker(s): $higher"
     sleep 30
