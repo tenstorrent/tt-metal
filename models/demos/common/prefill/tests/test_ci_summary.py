@@ -117,6 +117,25 @@ def test_stage_records_read_the_stage_from_the_runner_line_with_stage_and_host(t
     }
 
 
+# A looped rank's setup line carries its pass positions between the mesh and its layers; each stage counts the
+# positions it runs (stages 1 and 2 build the same layers for loop passes 1 and 2). The GLM-5.4 SC4 lines above, with
+# the fields the runner now appends; without stage=, ranks group by their pass positions, not their shared layers.
+@pytest.mark.parametrize("with_stage", [True, False])
+def test_setup_line_of_a_looped_model(tmp_path, with_stage):
+    import re
+
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _setup_from_logs
+
+    lines = [line + " sp=8 tp=4 sp_axis=0 traced=1\n" for line in _MERGED_RANK_LINES]
+    if not with_stage:
+        lines = [re.sub(r"stage=\d+/\d+ host_rank=\d+ ", "", line) for line in lines]
+    (tmp_path / "stdout").write_text("".join(lines))
+    assert _setup_from_logs(tmp_path) == (
+        "4 stages x [8,4] (SP8 on mesh axis 0, TP4), 106 layers as 26+28+28+24, 32 slots, "
+        "5120-token chunks, 1 per forward, traced"
+    )
+
+
 def test_stage_records_leave_out_a_rank_without_an_end_or_with_foreign_chunks(tmp_path):
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_records
 
