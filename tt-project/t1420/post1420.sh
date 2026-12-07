@@ -22,8 +22,8 @@ R=/home/smarton/fasth3/data/t1124
 IMAGE=/home/smarton/fasth3/data/t1185/inputs/ex4-first.png
 FONT=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
 PY=$R/venv-ref/bin/python
-REFDIR=$D/ref-s$SEED
-REFCLIP=$D/post-s$SEED/ref-s$SEED.mp4
+REFDIR=${REFDIR:-$D/ref-s$SEED}  # REFDIR, REFCLIP: another render of the same seed (the exabox one)
+REFCLIP=${REFCLIP:-$D/post-s$SEED/ref-s$SEED.mp4}
 O=${OUT:-$D/post-s$SEED}
 X264=(-c:v libx264 -preset veryfast -crf 17 -x264-params mbtree=0 -pix_fmt yuv420p -r 24)
 mkdir -p "$D/post-s$SEED" "$O" "$D/home"

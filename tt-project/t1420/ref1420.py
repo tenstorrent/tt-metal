@@ -78,6 +78,8 @@ ap.add_argument("--noise-dir", default=None,
 ap.add_argument("--sdpa-chunk-gb", type=float, default=8.0,
                 help="task 1420: attention over the query rows in chunks whose score matrix stays under this size "
                      "(0: the authors' one call). Same arithmetic per row; see chunked_sdpa")
+ap.add_argument("--block-progress", type=int, default=0,
+                help="a progress line every N transformer blocks inside a forward (0: none); changes no arithmetic")
 ap.add_argument("--dry", action="store_true", help="build the blocks and read the files, load no model")
 ap.add_argument("--replay-only", action="store_true",
                 help="every forward is on disk (a run killed in its decode): the transformer is loaded as stored "
@@ -427,6 +429,23 @@ transformer.forward = forward_or_replay
 transformer.register_forward_pre_hook(before_forward, with_kwargs=True)
 transformer.register_forward_hook(after_forward, with_kwargs=True)
 
+if a.block_progress:  # task 1420 on exabox: the rate inside a forward, read before its first forward ends
+    block_lists = [(n, m) for n, m in transformer.named_children() if isinstance(m, torch.nn.ModuleList) and len(m) >= 8]
+    if block_lists:
+        blocks_name, blocks = max(block_lists, key=lambda nm: len(nm[1]))
+
+        def block_done(i, total):
+            def hook(module, args, output):
+                if (i + 1) % a.block_progress == 0 or i + 1 == total:
+                    seconds = time.time() - forward["t"]
+                    say(f"forward {forward['n'] + 1}: block {i + 1}/{total} of {blocks_name} at {seconds:.0f}s")
+                    progress(stage="block", forward=forward["n"] + 1, block=i + 1, blocks=total, seconds=round(seconds, 1))
+            return hook
+
+        for i, block in enumerate(blocks):
+            block.register_forward_hook(block_done(i, len(blocks)))
+        say(f"block progress: every {a.block_progress} of the {len(blocks)} modules of {blocks_name}")
+
 
 def record_decode(module, name, what):
     """Passive: the decode's input is saved before the decode starts, so a run killed in its decode keeps it."""
@@ -474,11 +493,14 @@ try:
 except Exception as error:  # the lossless frames are the record
     say(f"authors' export failed: {error!r}")
 clip = out / f"{a.which}.mp4"
-subprocess.run(
-    ["/usr/bin/ffmpeg", "-y", "-loglevel", "error", "-framerate", "24", "-i", str(frames_dir / "%04d.png"),
-     "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", str(clip)],
-    check=True,
-)
+if os.path.exists("/usr/bin/ffmpeg"):
+    subprocess.run(
+        ["/usr/bin/ffmpeg", "-y", "-loglevel", "error", "-framerate", "24", "-i", str(frames_dir / "%04d.png"),
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", str(clip)],
+        check=True,
+    )
+else:  # an exabox node: the lossless frames are the record, post1420.sh encodes from them on blx04
+    say("no /usr/bin/ffmpeg on this host: no clip written here, the frames are the record")
 record = dict(
     which=a.which, diffusers=diffusers.__version__, torch=torch.__version__, threads=a.threads, seed=a.seed,
     height=a.height, width=a.width, num_frames=a.num_frames, frames=len(video), recipe=recipe, workflow=workflow,
