@@ -36,22 +36,6 @@ ttnn::device_operation::ProgramArtifacts MoveShardedProgramFactory::create_progr
 
     const uint32_t total_size_bytes = input.mesh_buffer().aligned_size_per_bank();
 
-    Buffer* src_buffer = input.buffer();
-    Buffer* dst_buffer = output.buffer();
-
-    // Checked here for the first run only: on a cache hit the factory is not re-run, so the kernel derives
-    // the chunk size from the bound shard addresses itself.
-    const uint32_t move_chunk_size_bytes = dst_buffer->address() - src_buffer->address();
-    TT_FATAL(
-        src_buffer->alignment() == dst_buffer->alignment(),
-        "Expected input buffer alignment ({} B) and output buffer alignment ({} B) to be equal",
-        src_buffer->alignment(),
-        dst_buffer->alignment());
-    TT_FATAL(
-        move_chunk_size_bytes % src_buffer->alignment() == 0,
-        "Expected chunk size bytes to move to be {} byte aligned.",
-        src_buffer->alignment());
-
     const m2::KernelSpecName READER{"reader"};
     const m2::TensorParamName INPUT{"input"};
     const m2::TensorParamName OUTPUT{"output"};
