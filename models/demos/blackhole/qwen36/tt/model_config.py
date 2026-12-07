@@ -291,7 +291,10 @@ class Qwen36ModelArgs(ModelArgs):
         # a wide-short grid shortens the in0 multicast column (test_mlp_matmul_sweep wide1d_* vs
         # forced1d_*). Applied to gate/up ONLY (the swept, verified projections); the others below keep
         # the legacy cols<=8 shaping (grid_w default) until their shapes are swept too.
-        self.decode_grid_w = mesh_device.compute_with_storage_grid_size().x
+        grid = mesh_device.compute_with_storage_grid_size()
+        # The worker grid, (x, y): _column_agmm_config drops an entry that does not fit it (a harvested P150 is 11 wide).
+        self.compute_grid_size = (int(grid.x), int(grid.y))
+        self.decode_grid_w = grid.x
         self.mlp_1d_decode = True
         # gate/up: num_cores=44 -> 11x4 on BH, the fastest measured config (wide1d_11x4c, 42.8us vs
         # 43.9us for the old 8x4=forced1d_32c). On WH (decode_grid_w=8) this falls back to 8x6.
@@ -455,11 +458,17 @@ class Qwen36ModelArgs(ModelArgs):
         )
 
     def _column_agmm_config(self, S, name):
+        """The measured launch config of AGMM call site `name` at S rows, or None for the qwen36 default: S of 2048 or
+        more, no entry, or an entry that does not fit the device's worker grid (wider than it, or reaching the row the
+        fabric muxes take below it, as agmm_tuned_config checks). Args built without a device check no grid."""
         if S >= 2048:  # measured below 2048 rows
             return None
         for key in (f"{name}@{S}", name):
             if key in self._COLUMN_AGMM:
                 gx, gy, workers, mb, nb = self._COLUMN_AGMM[key]
+                grid = getattr(self, "compute_grid_size", None)
+                if grid is not None and (gx > grid[0] or gy >= grid[1]):
+                    return None
                 return {"grid_x": gx, "grid_y": gy, "num_workers_per_link": workers, "M_block": mb, "N_block": nb}
         return None
 

@@ -232,7 +232,10 @@ class ColumnPrefill:
         return ttnn.linear(x_last, m.lm_head_weight, **lm_head_kwargs(self.a))
 
     def prefill_prefix(self, task, ids, P):
-        """The system turn [0, P) through the B = 1 masked-bucket prefill, its GDN state kept as the task's snapshot."""
+        """The system turn [0, P) through the B = 1 masked-bucket prefill, its GDN state kept as the task's snapshot.
+        P = 0 (a system turn shorter than PREFIX_ALIGN) leaves the snapshot at its zero initial state."""
+        if P == 0:
+            return
         m = self.model
         toks = ids[:, :P].to(torch.int32)
         lg = m.prefill_masked_bucket(toks, self._row_table(task, P), actual_len=P, chunk_start=0, bucket=P)
@@ -427,3 +430,9 @@ def test_column_profile_agmm_table():
     assert f(1152, "gdn_out")["N_block"] == 16
     assert f(512, "gdn_out") is None  # qwen36 default
     assert f(2688, "gdn_in") is None  # measured below 2048 rows
+    # A harvested P150 (11 x 10 worker grid): the 12-wide entries fall back to the default, the 8-wide one stays.
+    a.compute_grid_size = (11, 10)
+    assert f(1152, "gdn_in") is None and f(128, "attn_qkv") is None
+    assert f(128, "gdn_in")["grid_x"] == 8
+    a.compute_grid_size = (12, 9)  # no row left below the compute grid for the fabric muxes
+    assert f(128, "gdn_in") is None
