@@ -56,7 +56,13 @@ if [ "$L" = v1ts ]; then
   C=; S3=
   for s in 44 43 42; do
     [ -s "$O/$L-ex2s-10-f8-2j-s$s.json" ] || continue
-    C="$C ErosMotion-s$s:S=v1td-ex2s-10-f8-2p-s$s,B1=v1td-ex2s-10-f8-2k-s$s,B6=$L-ex2s-10-f8-2j-s$s,P=v1td-ex2s-10-f8-lc-s$s"; S3="$S3,$s"
+    # S of the same job where it rendered one (RULE.txt Addendum 7; job 592's S then stands beside it as S5), else job 592's
+    if [ -s "$O/$L-ex2s-10-f8-2p-s$s.json" ]; then SS="S=$L-ex2s-10-f8-2p-s$s,S5=v1td-ex2s-10-f8-2p-s$s"; else SS="S=v1td-ex2s-10-f8-2p-s$s"; fi
+    C="$C ErosMotion-s$s:$SS,B1=v1td-ex2s-10-f8-2k-s$s,B6=$L-ex2s-10-f8-2j-s$s,P=v1td-ex2s-10-f8-lc-s$s"; S3="$S3,$s"
+  done
+  for s in 44 43 42; do
+    [ -s "$O/$L-ex4s-10-f8-2j-s$s.json" ] && [ -s "$O/$L-ex4s-10-f8-2p-s$s.json" ] || continue
+    C="$C EroHedgehog-s$s:S=$L-ex4s-10-f8-2p-s$s,B6=$L-ex4s-10-f8-2j-s$s"
   done
   if [ -n "$C" ]; then
     "$PY" -I "$D/motion1431.py" copies ErosMax-motion-small $C > "$T/copies-ErosMax-motion-small.log" 2>&1 ||

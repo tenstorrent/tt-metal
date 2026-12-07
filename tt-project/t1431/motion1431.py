@@ -118,7 +118,11 @@ def do_scene(tag, label, dense, seeds):
         (X / d).mkdir(parents=True, exist_ok=True)
     res, pairs, lines = {}, [], []
     for seed in seeds:
-        names = {a: f"{label if a == 'B1' else base}-ex2s-10-f8-{tok}-s{seed}" for a, tok in arms}
+        # S of the same job where it rendered one (RULE.txt Addendum 7), else the base job's
+        own = {a for a, tok in arms if (OUT / label / f"{label}-ex2s-10-f8-{tok}-s{seed}.json").exists()} | {"B1"}
+        names = {a: f"{label if a in own else base}-ex2s-10-f8-{tok}-s{seed}" for a, tok in arms}
+        if base != label:
+            print(f"scene: seed {seed} S from {'the same job' if 'S' in own else 'job ' + base}", flush=True)
         if not all((OUT / n.split("-")[0] / f"{n}.json").exists() for n in names.values()):
             print(f"scene: seed {seed} lacks an arm under {src}, left out", flush=True)
             continue
@@ -286,7 +290,8 @@ def do_copies(tag, cells):
             if "S" not in res[cell] or b not in res[cell]:
                 continue
             s_, b_ = res[cell]["S"], res[cell][b]
-            ok = len(b_["early"]) <= len(s_["early"]) + 1 and len(b_["late"]) <= len(s_["late"]) + 1
+            slack = 1 if b == "B1" else 0  # B6: no more near copies than S (RULE.txt Addendum 7)
+            ok = len(b_["early"]) <= len(s_["early"]) + slack and len(b_["late"]) <= len(s_["late"]) + slack
             res[cell]["pass" if b == "B1" else f"pass_{b}"] = ok
             lines.append(f"  {cell} m6 {b} against S: {'pass' if ok else 'MISS'}")
     (X / f"rows-copies-{tag}.txt").write_text("\n".join(lines) + "\n")

@@ -1,0 +1,2 @@
+ex4s-10-f8-2p-s44,ex4s-10-f8-2p-s43,ex2s-10-f8-2p-s44,ex4s-10-f8-2j-s44,ex4s-10-f8-2j-s43,ex2s-10-f8-2j-s44,ex2s-10-f8-2j-s43
+ex2s-10-f8-2p-s43,ex2s-10-f8-2j-s42,ex2s-10-f8-2p-s42
