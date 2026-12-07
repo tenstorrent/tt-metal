@@ -395,3 +395,20 @@ def dram_plan(slots: int = 32, prefill_weights_gb: float | None = None, reserve_
     tokens = max(0, int(free * 1e9 // per_tok)) // VB * VB
     return dict(decode_w_gb=decode_w, ple_gb=ple, prefill_w_gb=pw, gdn_slots_gb=round(gdn, 3), reserve_gb=reserve_gb,
                 kv_free_gb=round(free, 3), kv_bytes_per_token=per_tok, pool_tokens=tokens)  # fmt: skip
+
+
+def decode_buckets(max_b: int) -> list:
+    """the decode batch buckets of a generator with max_batch_size max_b: QWEN4_DECODE_BUCKETS (comma list of sizes
+    below max_b, e.g. "1" or "1,4"; "auto" = 1, 2, 4, 8, 16 below max_b (the vLLM adapter's default); "none" / "0" /
+    empty / unset = one bucket, max_b) plus max_b. Each bucket is its own DecodeStack (and trace) over the one
+    DeviceState (doc/SERVING.md 11, doc/AB_buckets.md)"""
+    env = os.environ.get("QWEN4_DECODE_BUCKETS", "").strip()
+    if env == "auto":
+        return sorted({b for b in (1, 2, 4, 8, 16) if b < max_b} | {max_b})
+    if env in ("", "0", "none"):
+        return [max_b]
+    extra = {int(x) for x in env.split(",") if x.strip()}
+    bad = [b for b in extra if not 1 <= b < max_b]
+    if bad:
+        raise ValueError(f"QWEN4_DECODE_BUCKETS {sorted(bad)}: each bucket must be in 1..{max_b - 1}")
+    return sorted(extra | {max_b})

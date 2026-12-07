@@ -36,6 +36,7 @@ from loguru import logger
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
+from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import decode_buckets  # noqa: F401  (re-export)
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ksrc
 
 MF = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,18 +64,6 @@ def _pf_opts():
 
 PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
-
-
-def decode_buckets(max_b: int) -> list:
-    """the decode batch buckets of a generator with max_batch_size max_b: QWEN4_DECODE_BUCKETS (comma list of sizes
-    below max_b, e.g. "1" or "1,4"; empty / unset = one bucket, max_b) plus max_b. Each bucket is its own DecodeStack
-    (and trace) over the one DeviceState (doc/SERVING.md 11, doc/AB_buckets.md)"""
-    env = os.environ.get("QWEN4_DECODE_BUCKETS", "").strip()
-    extra = {int(x) for x in env.split(",") if x.strip()} if env else set()
-    bad = [b for b in extra if not 1 <= b < max_b]
-    if bad:
-        raise ValueError(f"QWEN4_DECODE_BUCKETS {sorted(bad)}: each bucket must be in 1..{max_b - 1}")
-    return sorted(extra | {max_b})
 
 
 def _layer_of(name: str) -> int:

@@ -62,8 +62,9 @@ def _bucket_extra_bytes(max_seqs: int) -> tuple:
     bucket stack its own small tensors (QWEN4_BUCKET_BASE_GB), plus one GR weight copy per extra GR layout variant
     (QWEN4_BUCKET_GR_GB; B <= 8 stacks share the ng16x variant under QWEN4_BUCKET_XL=1). Measured (bk_t2): a B=1 stack on a B=8 generator +8 MB per chip; bk_t5 (QWEN4_BUCKET_INVARIANT): B 1 / 2 / 4 +17 / 16 / 17 MB
     """
-    env = os.environ.get("QWEN4_DECODE_BUCKETS", "").strip()
-    bks = sorted({int(x) for x in env.split(",") if x.strip()} | {max_seqs}) if env else [max_seqs]
+    from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import decode_buckets
+
+    bks = decode_buckets(max_seqs)
     xl = os.environ.get("QWEN4_BUCKET_XL", "1") == "1"
 
     def variant(b, top):
