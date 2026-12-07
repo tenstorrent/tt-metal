@@ -1620,7 +1620,10 @@ _RETILE_GRIDS = {
     "input_tile_height, output_tile_height", [(32, 16), (16, 32), (32, 8), (8, 32)], ids=lambda h: str(h)
 )
 @pytest.mark.parametrize("tensor_shape", [[2, 1, 16, 128], [3, 2, 40, 64], [2, 1, 8, 32], [5, 1, 72, 96]], ids=str)
-@pytest.mark.parametrize("grid_name", list(_RETILE_GRIDS))
+@pytest.mark.parametrize(
+    "grid_name",
+    ["default", "one_core", pytest.param("two_ranges", marks=pytest.mark.requires_grid_size((4, 2)))],
+)
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.uint32], ids=str)
 def test_tilize_retile_outer_slices(device, input_tile_height, output_tile_height, tensor_shape, grid_name, dtype):
     if is_quasar() and dtype == ttnn.float32:
