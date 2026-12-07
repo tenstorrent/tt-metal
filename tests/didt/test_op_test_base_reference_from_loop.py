@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """OpTestBase.reference_from_loop: the reference is the first loop run at each VF point, after its AICLK/VDD are set.
+OpTestBase.holds_results: a test that keeps every run's results until a check reads them has every run judged, at the
+point it ran at.
 
 No device: ttnn, the op and the AICLK controller are faked.
 """
@@ -187,3 +189,93 @@ def test_a_hang_in_a_points_first_run_comes_after_that_point_is_applied(expect_e
     with expect_error(RuntimeError, "MMIO per-op timeout"):
         t.run(clock)
     assert clock.forced_at[-1][0] == "vdd" and clock.forced_at[-1][2] == 4  # +50 mV set before the launch that hung
+
+
+class HoldingOp(FakeOp):
+    """Keeps each device's failures from every run until a check reads them, as the NOC integrity test latches its
+    result records; failing[o] holds the runs that fail on device o."""
+
+    holds_results = True
+
+    def __init__(self, failing, **kwargs):
+        super().__init__(lambda run: (0, 0), bad=lambda v: v != 0, **kwargs)
+        self.failing, self.held, self.read_after, self.num_checks = failing, [0, 0], [], None
+
+    def run_device_operation(self):
+        self.held = [1 if self.ops in runs else h for runs, h in zip(self.failing, self.held)]
+        self.ops += 1
+        return None
+
+    def read_outputs(self, out, pool):
+        self.read_after.append(self.ops - 1)  # the run each check follows
+        outputs, self.held = [torch.tensor([float(h)]) for h in self.held], [0, 0]
+        return outputs
+
+    def release_output(self, out):
+        pass
+
+    def log_nd_core_summary(self, num_checks, nd_checks_per_device):
+        self.num_checks, self.nd = num_checks, nd_checks_per_device
+
+
+def test_held_results_of_the_last_runs_are_judged(expect_error):
+    # The deployed NOC screen: 20 runs, a check every 5. Run 19 failing on device 25 used to wait for a check that
+    # never came (checks at 0, 5, 10 and 15 only).
+    t = HoldingOp([set(), {19}], loop_count=20, interval=5)
+    with expect_error(AssertionError, ""):  # the ND verdict is a bare assert
+        t.run()
+    assert t.read_after == [0, 5, 10, 15, 19] and t.num_checks == 5
+    assert t.nd == {16: 0, 25: 1}
+
+
+def test_without_holds_results_the_tail_is_never_read():
+    t = HoldingOp([set(), {19}], loop_count=20, interval=5)
+    t.holds_results = False
+    t.run()  # passes: the failure is never read
+    assert t.read_after == [0, 5, 10, 15] and t.num_checks == 4 and t.nd == {16: 0, 25: 0}
+
+
+def test_held_results_are_judged_at_the_point_they_ran_at(expect_error):
+    # Run 3 is the last run at 800 MHz: judged there, not at 1350 MHz's first check (run 4)
+    t = HoldingOp([set(), {3}], interval=2, sweep=([800, 1350], [0], 4))
+    with expect_error(AssertionError, ""):  # the ND verdict is a bare assert
+        t.run(FakeClock(t))
+    assert t.read_after == [0, 2, 3, 4, 6, 7]
+    assert [(s["mhz"], s["nd"], s["checks"]) for s in t.steps] == [(800, [0, 1], 3), (1350, [0, 0], 3)]
+
+
+def test_a_time_bound_loop_judges_its_last_run(monkeypatch, expect_error):
+    # DIDT_MIN_LOOP_SECONDS keeps the loop going past loop_count: its last run is only known after it ran
+    now = [0.0]
+    monkeypatch.setattr(otb, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setenv("DIDT_MIN_LOOP_SECONDS", "5.5")
+
+    class Timed(HoldingOp):
+        def run_device_operation(self):
+            now[0] += 1.0  # one second per run: runs 0-5 start before 5.5 s
+            return super().run_device_operation()
+
+    t = Timed([set(), {5}], loop_count=2, interval=2)
+    with expect_error(AssertionError, ""):  # the ND verdict is a bare assert
+        t.run()
+    assert t.ops == 6 and t.read_after == [0, 2, 4, 5] and t.nd == {16: 0, 25: 1}
+
+
+class ReleasingClock(FakeClock):
+    def __init__(self, op):
+        super().__init__(op)
+        self.released = 0
+
+    def release(self):
+        self.released += 1
+
+
+def test_stop_vf_sweep_reports_the_points_that_ran_and_releases_once():
+    t = HoldingOp([set(), set()], interval=2, sweep=([800, 1350], [0], 4))
+    clock = ReleasingClock(t)
+    t._init_nd_state()
+    t._vf_clock, t._sweep_steps = clock, [{"mhz": 800, "offset": 0, "checks": 1, "nd": [0, 0]}]
+    t.stop_vf_sweep()
+    t.stop_vf_sweep()  # a wedged NOC test releases before os._exit; nothing is left for run_op_test's own call
+    assert clock.released == 1 and t._vf_clock is None
+    assert t.steps == [{"mhz": 800, "offset": 0, "checks": 1, "nd": [0, 0], "tel": {}}]
