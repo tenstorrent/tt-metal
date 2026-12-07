@@ -1,0 +1,57 @@
+RULE-1418 ADDENDUM (written 23:00 PST 2026-12-06, before any arm frame of task 1418 is rendered or opened)
+The rule file RULE-1418.txt (sha256 898bdfc725bade4dcb6f2a9d8ad3dc43cff3103bbd9b1bc88e8e27afe70a922e) stays as written. This adds what
+changed after it: the coordinator's finding of 22:30 PST (message id 3560) and the base rows of 22:40 PST.
+
+A. Which clip kind judges which line
+ - Chili's start-picture clips move the camera on seeds 44, 42 and 43. P1, P2, P3 (sign-text, leaves, fur flicker against Chili)
+   are judged only on pinned clips: first AND last picture given (hedgehog ex4 first.png and last.png fitted to 1344x768,
+   10 s, seeds 44 42 43), against Chili's pinned clips /home/smarton/chat-run/cb/b5/chilil-s44|42|43.mp4.
+ - Start-picture clips judge only the wall repaint and the camera push-in: P4 (bgkept kept_min, the diff video and the look
+   at frames 24 60 120 200) and P5, P6, P7. Their flicker rows are printed, never set against Chili's.
+ - P5 (near copies), P6 (fur detail, luma fit against arm S), P7 (no new artifact) are judged on both kinds.
+
+B. Arms, exact request keys (all: weights v1tm025 = Mystic 0.25 unless said, 8 forwards = num_inference_steps 9, one pass,
+   MINIMAX_H3_PROMPT_REUSE=0, H3_SOL_DENSE_JOB=1, load as task 1407's rig: H3_SOL_ATTN=0, tree ltx-rt f0920c13c067)
+   start-picture job (image=first):                         first+last job (image=first, last_image=last):
+   S   res_multistep wrapper, PROMPT_KEYFRAMES=0, shift 12   Sk  res_multistep wrapper, PROMPT_KEYFRAMES=1, shift 12
+   L   MINIMAX_H3_SAMPLER=lcm, PROMPT_KEYFRAMES=0, shift 12  L   the same keys
+   KE  Euler, PROMPT_KEYFRAMES=0, video shift 10             KEk Euler, PROMPT_KEYFRAMES=1, video shift 10
+   KL  MINIMAX_H3_SAMPLER=lcm, PROMPT_KEYFRAMES=0, shift 10  KL  the same keys
+   F   as S / Sk on weights v1tm (Mystic 0.75, label m75)
+   S and Sk are "as served today": serving's own sampler file (ltx-server github/main 0baae6ce8, ltx_server/h3_sampler.py,
+   res_multistep written over the tree's Euler loop) with serving's prompt key per job (0 on the start-picture job at
+   1344x768, 1 on the first+last job). A clip of S/Sk/F whose record shows no res_multistep step or a fallback line is
+   not an S clip and is said so.
+   Existing same-rig Euler clips of task 1407 (H1 = Euler, key 0; H2 = Euler, key 1; start-picture) stand in as the plain
+   Euler arm E; they were read (kept_min) for the base note before this addendum: H1 0.200/0.607/0.553, H2 0.166/0.370/0.130.
+   Shift 10 = pipeline.video_shift 10.0 for that request (audio shift left at 3.0); the record prints the video sigmas.
+   B (best two cells together) is rendered only after the rows of the above exist, with its keys written to
+   RULE-1418-ADDENDUM-B.txt before its frames are opened.
+ - F as ordered ("the Mystic card's fuse strength and the ErosMax + Mystic file as the card ships it") cannot run tonight
+   as written: no card-shipped ErosMax + Mystic file is on this host, and the card's strength 1.0 needs a new 40 GB fuse and
+   device cache build that no 600 s job may do. What is on disk is v1tm (Mystic 0.75, serving's file of 11-26, cache
+   present); F runs at 0.75 and is named 0.75. 1.0 and the card file go to cells_unrunnable with this evidence.
+ - 4 s clips (user msg 3556): S on the start-picture job at 4 s 1344x768, seeds 44 42 43, with the start noise sha256 in the
+   record; rows fur detail at frames 8 24 96. They are for the CPU reference match, no pass line.
+
+C. Pass lines as they now read
+ P1..P3: on pinned clips, an arm's three-seed mean flicker (sign, leaves, fur) is not above Chili's pinned mean by more than 3%.
+         Base (22:40 PST): Chili 2.580 / 1.507 / 3.193, served 0.303 / 0.193 / 0.713. Served already meets P1..P3; by the rule's
+         clause that is said first and no arm is called a fix for a flicker gap.
+ P4:     on start-picture clips, kept_min per seed not under Chili's (0.477 / 0.312 / 0.292) and the seed-44 wall not repainted
+         in the look. Base: served 0.297 / 0.613 / 0.589 (seed 44 misses: the sign wall is repainted). This is the open defect.
+         An arm "fixes the repaint" only if seed 44 kept_min >= 0.477 and the look shows the sign wall kept through frame 200,
+         with seeds 42 and 43 not under Chili's.
+         Push-in (seeds 42, 43): read in the diff video and the look at frames 24 120 200 against the start picture; kept_min
+         does not show it at base (ours above Chili's), so it is a look line: the hedgehog and wall are not larger at frame
+         200 than in arm S by eye; said as seen, not scored.
+ P5:     near copies under 1% of frames per seed on raw frames of each arm (same raw export for all arms). Base: served's
+         own export leaves 3 / 3 / 1 of 244 on start-picture clips and 6 / 2 / 4 on pinned clips; Chili 0 / 0 / 27 and 16 / 0 / 11.
+ P6:     fur detail at frames 8 24 120 not under S's (Sk's on pinned clips) by more than 3%, luma offset at 24 and 120 not
+         further below S's than 0.5 grey level.
+ P7:     no new artifact against S in the look (faces, hands, text, joins), both kinds.
+ An arm passes if it meets all of P1..P7 on three-seed means / per seed as written. Numbers are quoted only after the diff
+ video and 2x crops show the same.
+
+D. Same export for every arm and Chili's comparison: our arms from raw frames, x264 veryfast crf 17 mbtree=0 (no serving
+   filter); Chili and the relayer's served clips as delivered (their own encode), said with each row.

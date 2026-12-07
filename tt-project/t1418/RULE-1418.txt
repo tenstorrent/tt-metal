@@ -1,0 +1,57 @@
+RULE-1418  (task 1418; written 2026-12-06 22:31 PST, before any frame of an arm exists; never rewritten:
+later facts go in ADDENDUM files beside it, each with its own sha256)
+
+Question (user msg 3552): "And how come chili is better than ours??" / "Show me hyperflow and mystic shimmer-free, like chili.
+Artifact should have static cameras with hedgehog including diff videos."
+
+Request: hedgehog ex4 start picture (the services got first.jpg sha256 809c50a1d4167126175bbf92ba88f73f6009f121f8e3293f38a33346df16d0ec;
+our tree gets the 1344x768 png sha256 fa775f75695ceac3a41b5248808690089600e5eb3661428791af86c8fcee7ba9), prompt = cases.json ex4 video_prompt, 10 s = 243 frames at 24 fps,
+1344x768, still camera, seeds 44, 42, 43.
+
+Reference: Chili = Prodia's Mystic service on NVIDIA; clips /home/smarton/chat-run/cb/b1/chili-s{44,42,43}.mp4 (243 frames, 1344x768,
+made 12-05, the service's own h264 export at about 5 Mbit/s). A seed names Chili's request: its start noise is not ours.
+What its record does not say is listed as "assumed" or "unknown" in the cell list, and a verdict from it names that.
+
+Arms (ours, blx04 through its broker, the same start noise per seed in every arm; file v1tm025 = ErosMax v1.0 low-step + Mystic 0.25
+unless the arm names another):
+  S   as served today: one pass, 8 Euler forwards (num_inference_steps 9), prompt as text alone (MINIMAX_H3_PROMPT_KEYFRAMES=0), the policy's shift and grid
+  L   S with the LCM step (MINIMAX_H3_SAMPLER=lcm)
+  KE  Chili's record: 9-point grid with 8 forwards at shift 10, Euler step
+  KL  the same with the LCM step
+  F1  S on the full-strength file v1tm (ErosMax + Mystic at 1.0), its own model load
+  Fc  S on the card's own fuse (the ErosMax + Mystic file as the card ships it), only if that file is already on a disk here:
+      nobody outside is contacted and nothing is fetched from the card's site
+  B   the best two cells together (the two single-cell arms with the lowest mean of P1..P3 ratios among those that keep P4..P6)
+The exact request keys of each arm go in ADDENDUM-arms.txt with its sha256 before a frame is opened.
+
+Export: lossless frames -> x264 veryfast crf 17, mbtree=0, bframes=0, no filter, no sharpen (measure1345 export, arm raw).
+Chili's clip and the served clip as delivered by serving exist only as their services' mp4: each is read (a) as delivered and
+(b) decoded and encoded again with the command above ("-re" rows). The pass lines set an arm's raw export against Chili's -re row;
+the as-delivered rows stand beside them and are named by their export.
+
+Measures (python -I, scripts of /home/smarton/chat-run, read only): first.py (sign text window 1150,300,192; leaves window 0,270,192),
+perframe.py with BOX=100,330,320,240 MARGIN=16 (fur detail at frames 8, 24, 120 as a share of the start picture's; flicker of still fur
+pixels), dark.py (luma fit on still pixels at frames 8, 24, 120), bgkept.py (kept_min), cadence.py (held frames), and the near-copy
+measure of task 1407 on the frames. Flicker differences under 3% count as equal.
+
+Pass lines (three-seed means unless said):
+  P1  sign-text flicker not above Chili's by more than 3%
+  P2  leaves flicker not above Chili's by more than 3%
+  P3  fur flicker not above Chili's by more than 3%
+  P4  kept_min not under Chili's, and the wall of seed 44 not repainted in the look
+  P5  near copies under 1% of frames on each seed
+  P6  fur detail at 8, 24 and 120 not under S's by more than 3%; luma offset on still pixels at 24 and 120 not further below S's than 0.5 grey level
+  P7  no new artifact in the look against S (faces, hands, text, joins)
+An arm passes only with all seven. A number is quoted only after the diff video (|frame - previous frame| per colour channel, x8)
+and the 2x crops show the same thing.
+
+If S already meets P1..P5 against Chili, that is said first and plainly; the cell that differs is then named from the rows
+that do differ (detail, luma, motion, export), and no arm is declared a fix for a flicker gap that the rows do not show.
+If an arm passes: the orbit motion scene with the same rows, then a tree default for exactly this cell (Mystic 8, start-picture
+job, 10 s 1344x768; off switch kept), CPU tests, a blx04 head test, landing on ltx-rt, the note to sulphur.
+If no arm passes: rows, the nearest arm (fewest missed lines, then the smallest summed miss in %), what is still unknown about
+Chili's recipe; no commit.
+
+4 s clips (user msg 3556: "let's compare the same shapes. let's say 4s."): S per seed at 97 frames 1344x768 with the start noise
+sha256 printed, fur detail at frames 8 / 24 / 96, for the match with a CPU reference of Mystic by its card's workflow. Not judged
+by the pass lines above.

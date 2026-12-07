@@ -1,0 +1,7 @@
+RULE-1418 addendum, prompt of the pinned request. Written 23:16 PST 2026-12-06, before any arm frame exists.
+The first+last arms (case ex4fl) send the prompt of Chili's own record of the pinned request
+(/home/smarton/chat-run/cb/b5/chilil-s44.job.json, config.prompt, 1276 characters): the staged ex4 prompt (1215
+characters, sha256 f5588a0c...) with ", with only the faintest, slowest sideways drift to the right" added after
+"medium shot of a wooden display counter". The relayer's method file names no prompt; its logs print none, so whether
+its served pinned clips (myl) sent the same text is not known and is said with each row that uses them.
+The start-picture arms (case ex4) keep the staged 1215-character prompt, as task 1407's clips and the base rows.

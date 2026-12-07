@@ -1,0 +1,54 @@
+#!/bin/bash
+# Task 1418: stage what the device jobs read, on CPU, before any job (no merge and no conversion in a job).
+#   tree copy of ltx-rt f0920c13c067, the served Mystic cache and compiled kernels (task 1407's copies), the cache
+#   leaf of Mystic 0.75 (v1tm; a reflink copy of serving's leaf, which is only read), the hedgehog start and last
+#   pictures (ex4) and its prompt (task 1386's cases) for the start-picture job (case ex4) and the first+last job
+#   (case ex4fl). Reflink copies; nothing outside /home/smarton/fasth3/data/t1418 is written.
+set -eu
+SHA=$(git -C /home/smarton/fasth3/tt-metal rev-parse ${1:-f0920c13c0670a170ab52df4b971500092d69205})
+G=/home/smarton/fasth3/tt-metal; D=/home/smarton/fasth3/data; R=$D/t1418; T=$R/tree-${SHA:0:12}
+PY=$G/python_env/bin/python
+mkdir -p $R/tmp $R/out $R/jit $R/frames
+[ -d $T ] || { rm -rf $T.new; mkdir -p $T.new
+  git -C $G archive $SHA models tests tt_py_test_utils_common conftest.py pytest.ini | tar -x -C $T.new
+  echo $SHA > $T.new/COMMIT; mv $T.new $T; }
+[ "$(cat $T/COMMIT)" = "$SHA" ]
+[ -d $R/dit_cache ] || { rm -rf $R/dit_cache.new; cp -a --reflink=auto $D/t1407/dit_cache $R/dit_cache.new
+  find $R/dit_cache.new -name '*.lock' -delete; mv $R/dit_cache.new $R/dit_cache; }
+V=comfy_pruned_v1tm_$(stat -Lc %s /home/sulphur/models/v1/v1tm.safetensors)_resident_adaln
+[ -d $R/dit_cache/minimax-h3/$V ] || { rm -rf $R/dit_cache/minimax-h3/$V.new
+  cp -a --reflink=always /home/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/$V $R/dit_cache/minimax-h3/$V.new
+  find $R/dit_cache/minimax-h3/$V.new -name '*.lock' -delete; mv $R/dit_cache/minimax-h3/$V.new $R/dit_cache/minimax-h3/$V; }
+[ -s $R/dit_cache/minimax-h3/$V/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json ]
+[ -e $R/jit/.from-t1407 ] || { cp -a -n --reflink=auto $D/t1407/jit/. $R/jit/; touch $R/jit/.from-t1407; }
+for p in "first fa775f75695ceac3a41b5248808690089600e5eb3661428791af86c8fcee7ba9" "last b7ceefb82f790081cc00572c36b60cd274b034db8b5a6bef3ae2a62183aa927e"; do
+  set -- $p
+  [ -e $R/frames/ex4-$1.png ] || cp --reflink=auto $D/t1386/frames/ex4-$1.png $R/frames/ex4-$1.png
+  cmp $D/t1386/frames/ex4-$1.png $R/frames/ex4-$1.png
+  [ "$(sha256sum < $R/frames/ex4-$1.png | cut -d' ' -f1)" = "$2" ] || { echo "T1418_INPUT picture ex4-$1 is not the rule's"; exit 2; }
+done
+$PY -I - $D $R <<'PYEOF'
+import hashlib, json, sys
+from pathlib import Path
+
+D, R = Path(sys.argv[1]), Path(sys.argv[2])
+ex4 = json.loads((D / "t1386/cases.json").read_text())["ex4"]["video_prompt"]
+# the first+last request's prompt is the one in Chili's own record of that request (the relayer's pinned set, read
+# only): the staged prompt with ", with only the faintest, slowest sideways drift to the right" after the first shot
+fl = json.loads(Path("/home/smarton/chat-run/cb/b5/chilil-s44.job.json").read_text())["config"]["prompt"]
+want = {"ex4": (ex4, "f5588a0c87f713f742cd9410839738e18497f71f04b85a602cc29cbedc48c085"),
+        "ex4fl": (fl, "56e2aa09410d94e8ef8cff425b518a0d09258dd565e6ea287c85d0782a2f628e")}
+cases = {}
+for case, (text, sha) in want.items():
+    assert hashlib.sha256(text.encode()).hexdigest() == sha, f"T1418_INPUT the prompt of {case} is not the rule's"
+    cases[case] = {"video_prompt": text, "chars": len(text), "sha256": sha}
+out = R / "cases.json"
+new = json.dumps(cases, indent=1, sort_keys=True) + "\n"
+assert not out.exists() or out.read_text() == new, "T1418_INPUT cases.json differs from the staged prompts"
+out.write_text(new)
+print("T1418_PREP prompts", {k: v["chars"] for k, v in cases.items()})
+PYEOF
+BROKEN=$(find $R/dit_cache -maxdepth 4 -xtype l | head -3)
+[ -z "$BROKEN" ] || { echo "T1418_INPUT broken link in the cache: $BROKEN"; exit 2; }
+K=$R/jit/tt-metal-cache13535927564808533182/kernels
+echo "T1418_PREP ok tree $T ($(cat $T/COMMIT)) cache $R/dit_cache kernels $(ls $K 2>/dev/null | wc -l)"
