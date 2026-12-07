@@ -181,7 +181,7 @@ class QuietClock:
         return sorted(c for c, v in clocks.items() if alive(v) and v > IDLE_MHZ and c not in self.stuck)
 
     def settle(self, label):
-        """Idle request to every chip above idle, then poll until every chip reads <= IDLE_MHZ (capped at cap_s).
+        """Idle request to every live chip, then poll until every chip reads <= IDLE_MHZ (capped at cap_s).
         Returns the record; its 'settle_s' is the time to idle clock, from which the caller counts the quiet."""
         t0 = self.clock()
         clocks = self.clocks()
