@@ -1,0 +1,51 @@
+VERDICT.txt of task 1441, written 09:21 PST 12-07, after rows/CONTROL2.txt (08:59 PST) and the looks at look/mys-s{44,42,43}.png
+(frames 0, 14, 60, 120, 242), look/mys-s43-f8-18.png and look/mys-s42-f70-120.png. Judged by RULE.txt (07:47 PST,
+sha256 77a2e41193a7) and RULE-ADDENDUM-EULER.txt (08:10 PST, sha256 9dc91ea65dc6), both written before any frame.
+Per the coordinator's update (sulphur note 8cb6934414fbe41c: Mystic is served with the Euler step on web, /v1 and
+streams) the Euler pair is the as-served pair and decides; the res_multistep pair is a side row.
+
+Served Mystic 8 (v1tm025, 8 forwards, shift 12/3, start-picture job, 10 s 1344x768, the owl scene ex1), same start
+noise per seed as task 1418's control, 0 warnings, one export encode.
+A clip holds when the largest whole-frame change is under 10 and kept_min is at least 0.50.
+
+EULER PAIR (as served; blx04 job 576) -- decides
+  seed  text                 kept_min  largest change   by the rule   by the look
+  44    matched (ex1p)       0.999     2.1 at frame 34  holds         shop front and sign stay; owl small by the car
+  42    matched (ex1p)       0.998     1.9 at frame 86  holds         same
+  43    matched (ex1p)       0.998     2.1 at frame 56  holds         same
+  44    as written (ex1)     0.944     2.7 at frame 34  holds         shop front stays; the owl grows to about 3x
+  42    as written (ex1)     0.454     11.3 at 102      MISSES        push-in from about frame 70; the sign leaves the top by frame 110
+  43    as written (ex1)     0.826     28.4 at 14       MISSES        hard cut between frames 12 and 14 to a closer shot; trees appear at the left
+  Verdict: CONFIRMED (matched holds on all three seeds; as written misses on seeds 42 and 43).
+
+RES_MULTISTEP PAIR (not served; blx04 job 573) -- side row
+  44    matched (ex1p)       0.997     2.2 at frame 34  holds         as the Euler clip
+  42    matched (ex1p)       0.997     2.0 at frame 86  holds         as the Euler clip
+  43    matched (ex1p)       0.992     2.2 at frame 56  holds         as the Euler clip
+  44    as written (ex1)     0.936     2.8 at frame 34  holds         shop front stays; the owl grows
+  42    as written (ex1)     0.407     10.2 at 98       MISSES        the same push-in
+  43    as written (ex1)     0.818     30.7 at 14       MISSES        the same cut at frame 14
+  Verdict: CONFIRMED. The three as-written clips are bit for bit task 1418's control clips (crc32 equal).
+
+The two samplers agree clip by clip: the step does not decide this.
+
+BASE MODEL (side row, decides nothing): base H3 with the LightX2V fused file, two passes 4+3 with the LCM step, the
+text as written, the same start noise (task 1402, tree 4357e651603e, 12-06): all six clips hold by the two lines
+(kept_min 0.72-0.98, largest change 3.1-5.6). By the look seeds 44 and 42 keep the shop front and enlarge the owl and
+the car; seed 43 is a double exposure from frame 10 on (rows/BASE-LOOK.txt). So the base model does not cut or push in
+on this text, but it too moves the subjects to where the text puts them.
+
+The matched text (case ex1p) differs from the text as written in two sentences only: "In the foreground, standing on
+the grey pavement" became "In the middle distance, small in the frame, standing on the grey pavement right in front of
+the store's sliding glass entrance doors", and the car "Parked directly behind and slightly to the right of the owl"
+became "Parked right beside the owl, to its right and just as small in the frame, directly in front of the entrance
+doors". In every matched clip the car still turns from its front view to a side view: the text names the logo "on the
+side doors", which the picture's front view does not show. That left-over disagreement moved the car, not the
+background.
+
+NOT KNOWN
+  - one scene and one pair of texts: whether other kinds of disagreement (colour, count, time of day) do the same;
+  - which of the two rewritten sentences does it (both were changed together);
+  - HyperFlow and one-pass LightX2V on this start picture: no such clip is on disk, the base row is two-pass LightX2V
+    from another tree and day;
+  - seed 44 as written holds by both lines while its owl grows: a mismatch does not cut on every seed.

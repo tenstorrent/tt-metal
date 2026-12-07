@@ -1,0 +1,53 @@
+RULE-ADDENDUM-EULER-RECHECK (control2 of task 1441; written 09:04 PST 2026-12-07 for the coordinator's update on
+sulphur's answer, note 8cb6934414fbe41c: Mystic is served with the tree's Euler step on web, /v1 and streams; no
+serving worker sets LTX_H3_RES_MULTISTEP=1). Written before the job that renders these clips was submitted: no frame
+of them exists. RULE.txt and RULE-ADDENDUM-EULER.txt are not rewritten.
+
+What is rechecked. Task 1418's locked-text cells ran under serving's res_multistep wrapper (arms Sk and S, blx04 job
+508), so its two findings are not shown under the served step. The same requests, seeds 44 / 42 / 43 and start noise,
+10 s 1344x768, Mystic 8 (file v1tm025, shift 12/3, tree f0920c13c067, every forward dense, one raw export x264
+veryfast crf 17 mbtree=0 with no filter), under the tree's Euler step:
+  LK   Chili's locked text with the first and the last picture   (case ex4lk, arm Ek)
+  LKs  the locked text from the start picture alone              (case ex4lks, arm E)
+  LKN  LKs without the plant-shelving clause                      (case ex4lkn, arm E)
+A clip is judged only if its record shows the Euler step, 8 forwards, no warning, the request text of task 1418's
+case (sha256) and start noise equal to task 1418's clip of that cell and seed (the sha256 of each noise draw). A clip
+that fails this is "not judged", and its finding is "not decided".
+
+Finding A (as steady as Chili on a like request) stands under Euler when LK holds every line against Chili's locked
+clips chlk-s44-re, chlk-s42-re, chlk-s43-re (Chili's numbers are known from task 1418's rows/LOCKED.txt; ours are not):
+A1  sign still-pixel flicker (first.py, static text window), mean of the three seeds, not above Chili's 0.593.
+A2  leaves still-pixel flicker (first.py), mean of the three seeds, not above Chili's 0.433.
+A3  fur-window flicker (perframe.py, BOX 100,330,320,240 MARGIN 16), mean of the three seeds, not above Chili's 1.617.
+A4  kept_min (bgkept.py) per seed not below Chili's of that seed: 0.625 / 0.629 / 0.625.
+A5  near-copy frames (nearcopy1407.py on the lossless frames): none on any seed (near_n 0).
+A6  band c at the eyes (crisp.py version 2, window eyes 310,395,140,70, row "all" = mean over frames 1..end, 1.00 =
+    the start picture), per seed within 5 % of Chili's of that seed, both measured in one call here. Read as: not more
+    than 5 % under Chili's. Task 1418's res_multistep rows that held stood 3 to 11 % above Chili's (1.55 / 1.50 / 1.44
+    against 1.40 / 1.47 / 1.40), so a figure above Chili's is printed and is no miss by this line; where it is more
+    than 5 % above, the 2x crop of the eyes says whether that is line contrast or ringing, and the row says which.
+A7  looks, three seeds: frames 24, 120, 200 and the last frame against the last picture, and each clip's diff video:
+    the sign, the flowers and the product board stay, no cut, no new artifact.
+Printed beside, no pass line: largest whole-frame change (C1), camera path (swim.py cam_px_s), held-frame share and
+pulse (cadence.py), band c at the quills, fur detail at frames 8 / 24 / 120.
+
+Finding B (on a start-picture job the repaint follows the plant-shelving clause) stands under Euler when both hold:
+B1  LKs repaints on at least one seed: kept_min under 0.50, or the largest whole-frame change over 10
+    (C1: the largest whole-frame |frame - previous frame| of nearcopy1407.py on the lossless frames).
+B2  LKN holds on all three seeds: kept_min at least 0.50 and C1 at most 10.
+Looks (frames 24, 120, 200, 242 and the diff videos): where B1's numbers say repaint the frames must show it (the wall
+behind the hedgehog replaced, as by the plant shelves of task 1418's clips); where B2's numbers say hold the frames
+must show the wall and the sign kept.
+
+Reading the outcome.
+- A1..A7 hold: finding A carries over to the served step. A line misses: finding A is not shown under Euler.
+- B1 and B2 hold: finding B carries over. B1 misses (LKs holds on all three seeds): the locked text's repaint is not
+  shown under Euler, so finding B is not shown. B2 misses (LKN repaints on a seed): under Euler the clause is not the
+  cause, or not the only one.
+- On any miss the rows are posted as they are and the coordinator decides; nothing is rerun to move a line.
+- A look can only turn a hold into a miss, never a miss into a hold. Crops and diff videos are read before a number
+  is quoted.
+
+Seen when this was written: every row and look of task 1418's res_multistep clips of these cells and of Chili's locked
+clips. Not seen: any frame or number of this recheck's nine clips (not rendered yet); control2's owl table and looks
+(measured, not yet opened in this run).

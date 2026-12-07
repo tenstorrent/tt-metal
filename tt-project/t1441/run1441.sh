@@ -67,7 +67,9 @@ E=$TT_DIT_CACHE_DIR/minimax-h3
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162  # float32, the tree's default
 LEAF=$E/$LEAFDIR/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$RO/out/$LABEL
-export T1441_ROOT=$O T1441_LABEL=$LABEL T1441_CASES=$RO/cases.json T1441_FRAMES=$R/frames T1441_PLAN=$PLAN T1441_OPT=$OPT
+CASES=$RO/cases.json  # the owl control (ex1, ex1p); a plan of task 1418's locked-text cells reads cases-lk.json (prep1441k.sh)
+case "$PLAN,$OPT" in *ex4lk*) CASES=$RO/cases-lk.json ;; esac
+export T1441_ROOT=$O T1441_LABEL=$LABEL T1441_CASES=$CASES T1441_FRAMES=$R/frames T1441_PLAN=$PLAN T1441_OPT=$OPT
 export T1441_SAMPLER=$D/h3_sampler.py
 MODEL_DIR=$MINIMAX_H3_MODEL_PATH/transformer
 for f in $WEIGHTS $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MODEL_DIR \
