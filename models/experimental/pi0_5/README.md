@@ -473,6 +473,24 @@ Rollouts use `eval/libero_rollout.py --backend ttnn_16_decode` (see
 (~200 ms/chunk at 5 steps vs ~24 ms in the perf test above), so rollout wall-clock is not a
 perf measurement.
 
+### LIBERO success rate, 400 episodes (16-chip vs single chip, same checkpoint)
+
+Upstream openpi `pi05_libero`, `--action-horizon 10 --state-in-prompt false --steps-sweep 5
+--replan-steps 5 --num-episodes 10`, on one BH Galaxy (2026-12-07). The single-chip column is the
+`--backend ttnn` path on a chip outside rows 0-1, run at the same time:
+
+| suite | 16-chip (`ttnn_16_decode`) | single chip (`ttnn`) |
+|---|---|---|
+| libero_spatial | 99/100 | 99/100 |
+| libero_object | 99/100 | 98/100 |
+| libero_goal | 97/100 | 99/100 |
+| libero_10 | 93/100 | 93/100 |
+| **GRAND TOTAL** | **388/400 (97.0%)** | **389/400 (97.25%)** |
+
+The two paths match within one episode. Every failure is a step-cap timeout; `libero_10`
+task 8 ("put both moka pots on the stove") accounts for 4 of the 16-chip's 12 losses and 7 of
+the single chip's 11.
+
 ---
 
 ## BH Galaxy multi-chip pipeline (`tt/tt_bh_glx/`)
