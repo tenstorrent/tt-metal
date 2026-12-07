@@ -40,6 +40,10 @@ F8=ex4fl-10-f8-eu-s44-w,ex4fl-10-f8-eu-s44,ex4fl-10-f8-eu-s42,ex4fl-10-f8-eu-s43
 first=0
 run() {  # <name> <label(s)> <plan> <max jobs> <runner>
     local rc=0
+    # a restart of this sequencer keeps its place: a chain whose last job ended clean is not run again
+    if [ "$(tail -1 $D/$1.state 2>/dev/null | cut -f2,4,5 | tr '\t' ' ')" = "end completed 0" ] && [ "$(cat $D/$1.done 2>/dev/null)" = 0 ]; then
+        say "chain $1 ($2) ended clean before this start: skipped"; return 0
+    fi
     RUN1442=$5 bash $D/chain1442.sh "$1" "$2" "$3" - "$4" || rc=$?
     say "chain $1 ($2) ended rc $rc"
     [ $rc = 99 ] && exit 99

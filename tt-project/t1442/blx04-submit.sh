@@ -15,8 +15,8 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 # Coordinator's update of 09:57 PST 12-07 (message id 3774; added to the template copy for it): HyperFlow Flash's jobs
-# go first among FastH3's. At most one job of this task waits in line and none is submitted while a `flash` job waits:
-# gate1442.sh reads the broker's job rows; the flock lets the task's three chains pass it one at a time.
+# go first among FastH3's. Since 12:10 PST 12-07 (message id 3833) no submit waits for a `flash` job any more; at most
+# one job of this task waits in line: gate1442.sh reads the broker's job rows; the flock lets the chains pass one at a time.
 exec 9> /home/smarton/fasth3/data/t1442/tmp/submit.lock
 flock -w 45 9 || { echo "t1442 gate: another chain of task 1442 is submitting"; exit 75; }
 $P/t1442/gate1442.sh || exit 75
