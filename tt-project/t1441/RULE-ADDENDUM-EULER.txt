@@ -1,0 +1,25 @@
+Addendum to RULE.txt of task 1441 (sha256 77a2e41193a72bb7...), written 2026-12-07 08:10 PST: before job 573 (the
+pair of RULE.txt) left the broker's queue, before the Euler job below was submitted, and before any frame of this
+task's clips or of the base-model clips was opened. RULE.txt itself is unchanged.
+
+Why: the spec and RULE.txt name serving's res_multistep step for Mystic as served, and task 1418's control clips were
+rendered with it (their records' sampler field). Serving's current code does not run it: since ltx-server commit
+84951674c (11-30 07:27 PST, "res_multistep off by default (8-step Turbo and Mystic boil): Euler at every step count")
+every H3 mode samples with the tree's Euler step unless LTX_H3_RES_MULTISTEP=1 is set on the worker
+(github/main 3a94195c5, ltx_server/h3.py:586-593). Whether the worker sets it is not known to this task.
+
+What is added: a second pair from the same start noise, one more blx04 broker job (600 s, preemptable, one model
+load), with nothing changed but the step:
+  arm (aE): arm (a) of RULE.txt under the tree's Euler step (the rig's arm E), seeds 44, 42, 43.
+  arm (bE): arm (b) of RULE.txt under the tree's Euler step, seeds 44, 42, 43.
+The same two lines decide HOLDS or MISSES for each clip (C1 under 10 and kept_min at least 0.50), and a look can
+turn a hold into a miss, never the reverse.
+
+How they are read:
+  The verdict of RULE.txt stays the res_multistep pair's ((a), (b)): only that pair can repeat task 1418's miss.
+  The Euler pair gets the same three words by the same lines, with "repeats the miss" meaning (bE) misses on at
+  least one seed. If (bE) misses on no seed, the Euler pair is NOT DECIDED (nothing to remove) and says only that the
+  miss of task 1418's control did not show under the step serving's code runs today.
+  The two verdicts are posted side by side. Where they differ, neither is called the answer: rows only, the
+  coordinator decides. The start noise per seed must equal task 1418's control clips', or that pair is not read.
+Nothing lands in serving or in the tree from this task.

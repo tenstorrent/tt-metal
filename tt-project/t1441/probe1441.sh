@@ -1,11 +1,17 @@
 #!/bin/bash
-# probe1441.sh: task #1441's hand-off probe for the control2 job (chain c2). Read-only. Exit 0 once the job's rows
-# are measured (post.c2.done) or its driver ended without them; exit 1 while the job waits or runs. The not-yet line
-# is the same on every call: the job id and the broker's state are in c2.state and c2.log beside this file.
+# probe1441.sh: read-only wait probe of task 1441 (run from the project root). Exit 0 once both pairs of the control2
+# table (chain c2: res_multistep, chain c3: Euler) are measured or their chains ended; 1 while one has not.
 cd /home/smarton/fasth3/tt-metal || exit 2
 T=tt-project/t1441
-x=$(awk '$2=="job"{id=$3} END{print id}' "$T/c2.state" 2>/dev/null)
-if test -e $T/post.c2.done; then echo "t1441 control2 rows are measured: job ${x:-none} (owl scene, text matched and as written)"; exit 0; fi
 RUN=tt-project/state/runs/5220
-if test -e $RUN/go1441.rc; then echo "t1441 chain c2 ended without rows (rc $(cat $RUN/go1441.rc)): job ${x:-none}"; exit 0; fi
-echo "t1441 waiting on the blx04 broker: the control2 job of chain c2 (owl scene, text matched and as written) has not ended"; exit 1
+j2=$(awk '$2=="job"{id=$3} END{print id}' "$T/c2.state" 2>/dev/null)
+j3=$(awk '$2=="job"{id=$3} END{print id}' "$T/c3.state" 2>/dev/null)
+d2=0; d3=0
+if test -e $T/post.c2.done || test -e $RUN/go1441.rc; then d2=1; fi
+if test -e $T/post.c3.done || test -e $RUN/go1441e.rc; then d3=1; fi
+if test $d2 = 1 && test $d3 = 1; then
+  echo "t1441 control2: both chains ended (c2 job ${j2:-none}: $(cat $T/post.c2.done 2>/dev/null || echo no rows); c3 job ${j3:-none}: $(cat $T/post.c3.done 2>/dev/null || echo no rows))"
+  exit 0
+fi
+echo "t1441 waiting on the blx04 broker: the control2 jobs of chains c2 and c3 (owl scene, text matched and as written, both steps) have not both ended"
+exit 1

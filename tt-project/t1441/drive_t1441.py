@@ -244,7 +244,8 @@ def clip_of(token):
     two = env.get("MINIMAX_H3_LOWRES_STEPS", "0") != "0"
     fr = os.environ["T1441_FRAMES"]
     files = {"image": f"{fr}/{PIC_OF.get(case, ('ex4',))[0]}-{picture}"}
-    assert case not in PIC_OF or arm == "S", f"{token}: a control scene runs arm S alone"
+    # arm E on a control scene: RULE-ADDENDUM-EULER.txt (serving's code has run the tree's Euler since ltx-server 84951674c)
+    assert case not in PIC_OF or arm in ("S", "E"), f"{token}: a control scene runs arm S or arm E"
     if job == "ex4fl":
         files["last_image"] = f"{fr}/ex4-last.png"
     return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "kind": "first+last" if job == "ex4fl" else "start picture",
