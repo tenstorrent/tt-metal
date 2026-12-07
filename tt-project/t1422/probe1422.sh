@@ -20,6 +20,23 @@ if [ -e "$R/log/mat-tp.done" ] && [ ! -e "$R/log/judged-tp" ]; then echo "t1422:
 for rc in $T/state/runs/*/postwatch1422.rc; do
   if [ -e "$rc" ] && [ ! -e "$R/log/judged-all" ]; then echo "t1422: the post watch ended (rc $(cat "$rc"))"; exit 0; fi
 done
+# (run 5255) an ended or failed job is named, never read as running: a chain result with a failed job nobody has
+# looked at yet (log/seen-fail-<chain> marks the look), and a job the broker says has ended while its chain
+# recorded no end (the chain died); a chain with <chain>.done is over
+D=$T/t1422
+for s in "$D"/*.state; do
+  [ -e "$s" ] || continue; lab=$(basename "$s" .state)
+  bad=$(grep -E 'status=(failed|killed|timeout)|exit=[1-9]' "$D/$lab.results" 2>/dev/null | tail -1 | cut -c1-120)
+  if [ -n "$bad" ] && [ ! -e "$R/log/seen-fail-$lab" ]; then echo "t1422: chain $lab has a failed job: $bad"; exit 0; fi
+  [ -e "$D/$lab.done" ] && continue
+  for j in $(awk -F'\t' '$2=="job"{o[$3]=1} $2=="end"{delete o[$3]} END{for(k in o)print k}' "$s"); do
+    st=$(timeout 20 tt-device-mcp status -j "$j" 2>/dev/null | awk '/^Status:/{print $2; exit}')
+    case "$st" in running|queued|pending|"") ;; *) echo "t1422: job $j of chain $lab ended ($st) and its chain recorded no result"; exit 0;; esac
+  done
+done
+# every stage judged: nothing of this task is in line, so the wait is over
+all=1; for st in all lad bis1 bis2 mot tp; do [ -e "$R/log/judged-$st" ] || all=0; done
+if [ "$all" = 1 ]; then echo "t1422: every stage is judged and no job of this task is in line"; exit 0; fi
 # a check-in time (epoch in log/wake-by, rewritten by each wake) so a stalled queue still gets a look
 if [ -s "$R/log/wake-by" ] && [ "$(date +%s)" -ge "$(cat "$R/log/wake-by")" ]; then echo "t1422: check-in time reached"; exit 0; fi
 echo "t1422: waiting on chain1422's blx04 broker jobs and their CPU post step"

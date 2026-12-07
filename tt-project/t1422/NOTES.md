@@ -331,3 +331,39 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
 - Left after that: v1n under LightX2V 4 and HyperFlow 8 on the first+last request (a merged-weights build job and
   a render job per arm; HyperFlow needs task 1123's 62 G hybrid folder again) - a follow-up; the head-move dip line
   that F misses (5 full-size steps hold it) - the coordinator's call.
+
+### State of run 5255 (10:25 PST 12-07): last run, hand-off `done`
+
+- Posted: `ROWS fast-vs-full erosmax adapters look` (10:08 PST) and `ROWS fast-vs-full erosmax sdpa two-pass`;
+  `R/log/judged-tp` set. No device job submitted in this run (HyperFlow Flash jobs go first; the adapter renders on
+  the stream request moved to a new task).
+- Adapters look (CPU only, `adlook1422.py` -> `R/adapters/ad-diff.jpg`, `ad-crops-signleaves.jpg`,
+  `ad-crops-fur.jpg`, `look-sheet.txt`): agrees with the figures. Mean frame difference sign / leaves in grey
+  levels: v1t-4 0.83 / 0.57, v1n+LightX2V-4 0.21 / 0.21, v1n-49 dense 0.18 / 0.18, v1n-49 as-served attention
+  0.30 / 0.29. Seed 44 only, start-picture request, each clip its own task's export. Task 1432's pulse table and
+  diff sheets reused (`/home/smarton/fasth3/private/pulse/adapters/`).
+- Two-pass bs (jobs 585, 586; `R/tp/ROWS.txt`): not a candidate as measured. T1 missed on fur flicker (+12.8 %,
+  seed 43 0.58 -> 0.83 with a different pose in the window; sign -7.4 %, leaves -15.3 % hold), T2 and T3 hold, T4
+  missed (head dip 9 -> 12 px on seed 43), T5 kept_min holds but bgstab has no valid pair on the tracking shot and
+  the motion clips' content diverges between arms. +1.2 s a warm hedgehog clip (14.25 -> 15.47 s).
+  `tpsum1422.py`'s 'noise DIFFERENT' for the hedgehog S clips is a false alarm (16- against 64-character hashes).
+- `probe1422.sh` now names a failed chain job (`R/log/seen-fail-<chain>` marks the look; v1n job 470 marked) and a
+  job the broker says ended while its chain recorded no end, and passes with 'every stage is judged' when nothing
+  is in line. Jobs 574 and 575 are `killed` (cancelled before they started, run 5218).
+- For the new adapters task (stream request ex4fl, 10 s 1344x768, tree `/home/smarton/fasth3/data/t1422/tree-74d30a3909cd`,
+  file COMMIT = 74d30a3909cd40dedd637b3e458001c13a5e30f0):
+  - S: `/home/smarton/fasth3/data/t1422/out/srv/srv-ex4fl-10-f4-eu-s{44,42,43}.{json,yuv,aud.npy}`, exports
+    `R/clips/srv-ex4fl-10-f4-eu-s{44,42,43}-raw.mp4` (also `-diff`, `-page`).
+  - 49 forwards (v1n): `/home/smarton/fasth3/data/t1422/out/v1n/v1n-ex4fl-10-f49-eu-s{44,42,43}.{json,yuv,aud.npy}`,
+    exports `R/clips/v1n-ex4fl-10-f49-eu-s{44,42,43}-raw.mp4`.
+  - Start noise sha256 (same in S and 49-forward records), video / audio: s44 66c38c4a09d805db... / 71125d391cae036e...;
+    s42 86f4a49fd5b0211e... / 0373310fab9b8f55...; s43 bf2f6280ec4b7960... / a3d9e75b37fc40c2... (whole hashes in the
+    records' json).
+  - Request keys: MINIMAX_H3_PROMPT_KEYFRAMES=1, MINIMAX_H3_LOWRES_STEPS=0, MINIMAX_H3_SAMPLER=euler,
+    MINIMAX_H3_PROMPT_REUSE=0. Start and last pictures `/home/smarton/fasth3/data/t1422/frames/ex4-{first,last}.png`,
+    cases `/home/smarton/fasth3/data/t1422/cases.json`.
+  - Drivers: `drive_t1422.py` (labels srv, v1n, off, ba, bf, bs, bv; FILES v1t / v1n), `run1422.sh`, `chain1422.sh`,
+    `blx04-submit.sh`, `post1422.sh` (export with `t1345/measure1345.py export --arms raw`, diff video, measures),
+    `table1422.py`, `adlook1422.py` (crop and diff sheets of a clip list).
+- Left for others: the adapter renders on the stream request (the new task); whether bs goes anywhere (the
+  coordinator; not a candidate as measured); the head-move dip of the fast recipe (5 full-size steps hold it).
