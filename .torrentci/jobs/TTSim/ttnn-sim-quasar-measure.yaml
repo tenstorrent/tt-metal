@@ -60,6 +60,10 @@ jobs:
         value: '3'
       - name: CCACHE_BASEDIR
         value: /workspace
+      # The default cache home is per attempt and outside CCACHE_BASEDIR, so no compile
+      # line repeats across attempts; under /workspace the paths are rewritten to be stable.
+      - name: TT_METAL_CACHE
+        value: /workspace/.tt-metal-cache
       - name: CCACHE_TEMPDIR
         value: /tmp/ccache
       - name: TT_METAL_SIMULATOR_HOME
