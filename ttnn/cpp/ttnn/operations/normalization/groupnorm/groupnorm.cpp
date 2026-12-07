@@ -394,23 +394,28 @@ bool trace_capture_active(const Tensor& input) {
     return ttnn::core::current_mesh_command_queue(*input.device()).trace_id().has_value();
 }
 
-// Measures the free L1 for `params`' plan, sets params.l1_budget to it (held steady under trace capture, see
-// planner::stable_budget) and returns the plan inputs the budget was stabilized for.
-planner::PlanInputs measure_budget(
+// Measures the free L1 for `params`' plan and sets params.l1_budget to it. Under trace capture the budget is held
+// steady (planner::stable_budget, the rank-th choice); `warmed` is set when it came from a recorded warm-up.
+void measure_budget(
     GroupNormParams& params,
     const GroupNormInputs& tensors,
     const std::optional<Tensor>& excluded_output,
     bool capturing,
-    uint64_t device_id) {
+    uint32_t rank,
+    bool& warmed) {
     params.l1_budget = l1_budget_before_output(tensors.input, excluded_output);
-    planner::PlanInputs live = plan_inputs(params, tensors);
-    params.l1_budget = planner::stable_budget(live, capturing, device_id);
-    return live;
+    if (!capturing) {
+        return;
+    }
+    const planner::StableBudget stable =
+        planner::stable_budget(plan_inputs(params, tensors), capturing, tensors.input.device()->id(), rank);
+    params.l1_budget = stable.budget;
+    warmed = warmed || stable.warmed;
 }
 
-}  // namespace
-
-ResolvedCall resolve_call(
+// One resolution of the call against the rank-th warmed budget (rank 0 outside capture). nullopt: under capture, the
+// budget came from a warm-up whose program is no longer in the program cache, so the next rank should be tried.
+std::optional<ResolvedCall> resolve_attempt(
     const Tensor& input,
     int num_groups,
     float epsilon,
@@ -419,7 +424,8 @@ ResolvedCall resolve_call(
     bool in_place,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
-    bool learn_budget) {
+    bool capturing,
+    uint32_t rank) {
     TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
     // Native's default output memory config is the input's; the op's own default for an interleaved input is DRAM.
     const bool native_default = !memory_config.has_value() && !output_tensor.has_value() && !input.is_sharded();
@@ -454,29 +460,10 @@ ResolvedCall resolve_call(
         !(in_place && output_tensor.has_value()),
         "group_norm: output_tensor cannot be combined with inplace=True (the output is the input)");
     const GroupNormInputs tensors{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
-    const bool capturing = trace_capture_active(input);
-    const uint64_t device_id = input.device()->id();
+    bool warmed = false;
     // The planner takes the output's own bytes off the budget itself, so the budget is measured before the prim
     // allocates the output.
-    planner::PlanInputs budget_key = measure_budget(call.params, tensors, output_tensor, capturing, device_id);
-    // Recorded for the call's final plan under the signature the budget was stabilized for.
-    const auto record_plan_budget = [&]() {
-        if (capturing || !learn_budget) {
-            return;
-        }
-        planner::PlanInputs final_inputs = plan_inputs(call.params, tensors);
-        if (call.sharded_fallback.has_value()) {
-            // The prim runs on the input's interleaved DRAM copy.
-            final_inputs.sharded = final_inputs.height_sharded = final_inputs.col_major = final_inputs.shard_in_l1 =
-                false;
-            final_inputs.shard_h = final_inputs.shard_w = final_inputs.shard_x0 = final_inputs.shard_y0 = 0;
-            final_inputs.shard_bw = final_inputs.shard_bh = final_inputs.shard_num_cores = 0;
-        }
-        const std::optional<planner::Plan> final_plan = planner::try_solve_plan(final_inputs);
-        if (final_plan.has_value()) {
-            planner::record_budget(budget_key, device_id, call.params.l1_budget, *final_plan, capturing);
-        }
-    };
+    measure_budget(call.params, tensors, output_tensor, capturing, rank, warmed);
     if (padded_sticks) {
         call.sharded_fallback = ShardedFallback::PaddedSticks;
     } else if (input.is_sharded() && planner::sharded_lanes_exceed(plan_inputs(call.params, tensors))) {
@@ -489,8 +476,8 @@ ResolvedCall resolve_call(
         call.params.in_place = false;
         call.params.output_memory_config = ttnn::DRAM_MEMORY_CONFIG;
         call.params.out_l1 = false;
-        budget_key = measure_budget(call.params, tensors, std::nullopt, capturing, device_id);
-        record_plan_budget();
+        measure_budget(call.params, tensors, std::nullopt, capturing, rank, warmed);
+        // The prim runs on a DRAM copy of the input that does not exist yet, so its program cannot be looked up.
         return call;
     }
     std::optional<planner::Plan> l1_plan;
@@ -520,8 +507,33 @@ ResolvedCall resolve_call(
             call.move_output_to = native_default ? input.memory_config() : *memory_config;
         }
     }
-    record_plan_budget();
+    if (warmed && !program_cached(call.params, tensors)) {
+        return std::nullopt;
+    }
     return call;
+}
+
+}  // namespace
+
+ResolvedCall resolve_call(
+    const Tensor& input,
+    int num_groups,
+    float epsilon,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    bool in_place,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor) {
+    const bool capturing = trace_capture_active(input);
+    // Outside capture the first attempt is the answer. Under capture each rank is another warmed budget, until one
+    // has its program cached; stable_budget refuses once none is left.
+    for (uint32_t rank = 0;; ++rank) {
+        std::optional<ResolvedCall> call = resolve_attempt(
+            input, num_groups, epsilon, weight, bias, in_place, memory_config, output_tensor, capturing, rank);
+        if (call.has_value()) {
+            return *std::move(call);
+        }
+    }
 }
 
 }  // namespace ttnn::operations::normalization::group_norm

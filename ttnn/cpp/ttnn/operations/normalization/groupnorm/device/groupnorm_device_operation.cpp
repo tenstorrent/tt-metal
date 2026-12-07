@@ -452,6 +452,21 @@ GroupNormDeviceOperation::tensor_return_value_t GroupNormDeviceOperation::create
     return create_device_tensor(compute_output_specs(attrs, t), t.input.device());
 }
 
+bool program_cached(const GroupNormParams& attrs, const GroupNormInputs& t) {
+    using Adapter = ttnn::device_operation::MeshDeviceOperationAdapter<GroupNormDeviceOperation>;
+    auto* mesh_device = t.input.device();
+    auto& cache = mesh_device->get_program_cache();
+    if (!cache.is_enabled()) {
+        return false;
+    }
+    try {
+        return cache.contains(
+            ttnn::device_operation::detail::compute_program_cache_key<Adapter>(attrs, t, mesh_device));
+    } catch (const PlanNotImplemented&) {
+        return false;
+    }
+}
+
 }  // namespace ttnn::operations::normalization::group_norm
 
 namespace ttnn::prim {

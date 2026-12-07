@@ -4,6 +4,7 @@
 #include "groupnorm_planner.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <list>
 #include <mutex>
 #include <numeric>
@@ -826,9 +827,15 @@ std::list<BudgetSignature>& budget_store() {
     return store;
 }
 
-PlanInputs without_budget(const PlanInputs& in) {
+PlanInputs signature_of(const PlanInputs& in) {
     PlanInputs key = in;
     key.l1_budget = 0;
+    key.out_l1 = false;
+    key.in_place = false;
+    key.l1_num_banks = 0;
+    key.sharded = key.height_sharded = key.col_major = key.shard_in_l1 = false;
+    key.shard_h = key.shard_w = key.shard_x0 = key.shard_y0 = 0;
+    key.shard_bw = key.shard_bh = key.shard_num_cores = 0;
     return key;
 }
 
@@ -846,13 +853,12 @@ uint64_t plan_need(uint64_t budget, const Plan& plan) {
     return plan.footprint + taken_by_output;
 }
 
-void record_budget(
-    const PlanInputs& key_inputs, uint64_t device_id, uint64_t budget, const Plan& plan, bool capturing) {
+void record_budget(const PlanInputs& solved, uint64_t device_id, const Plan& plan, bool capturing) {
     if (capturing) {
         return;
     }
-    const PlanInputs key = without_budget(key_inputs);
-    const BudgetSample sample{budget, plan_need(budget, plan)};
+    const PlanInputs key = signature_of(solved);
+    const BudgetSample sample{solved.l1_budget, plan_need(solved.l1_budget, plan)};
     const std::lock_guard<std::mutex> lock(budget_mutex());
     auto& store = budget_store();
     auto it = find_signature(store, key, device_id);
@@ -868,7 +874,8 @@ void record_budget(
     const auto same =
         std::find_if(samples.begin(), samples.end(), [&](const BudgetSample& s) { return s.budget == sample.budget; });
     if (same != samples.end()) {
-        same->need = sample.need;
+        // Programs that differ only in output placement share a budget; keep the more demanding need.
+        same->need = std::max(same->need, sample.need);
         return;
     }
     samples.push_back(sample);
@@ -877,11 +884,11 @@ void record_budget(
     }
 }
 
-uint64_t stable_budget(const PlanInputs& live, bool capturing, uint64_t device_id) {
+StableBudget stable_budget(const PlanInputs& live, bool capturing, uint64_t device_id, uint32_t rank) {
     if (!capturing) {
-        return live.l1_budget;
+        return {live.l1_budget, false};
     }
-    const PlanInputs key = without_budget(live);
+    const PlanInputs key = signature_of(live);
     std::vector<BudgetSample> samples;
     {
         const std::lock_guard<std::mutex> lock(budget_mutex());
@@ -892,23 +899,29 @@ uint64_t stable_budget(const PlanInputs& live, bool capturing, uint64_t device_i
         }
     }
     if (samples.empty()) {
-        return live.l1_budget;
+        return {live.l1_budget, false};
     }
-    const BudgetSample* best = nullptr;
     uint64_t least_need = samples.front().need;
+    std::vector<uint64_t> fitting;
     for (const BudgetSample& s : samples) {
         least_need = std::min(least_need, s.need);
-        if (s.need <= live.l1_budget && (best == nullptr || s.budget > best->budget)) {
-            best = &s;
+        if (s.need <= live.l1_budget) {
+            fitting.push_back(s.budget);
         }
     }
+    std::sort(fitting.begin(), fitting.end(), std::greater<>());
     TT_FATAL(
-        best != nullptr,
+        !fitting.empty(),
         "group_norm: free L1 in trace capture ({} B) is below the warmed plan's need ({} B); warm up under the L1 "
         "occupancy the capture will see",
         live.l1_budget,
         least_need);
-    return best->budget;
+    TT_FATAL(
+        rank < fitting.size(),
+        "group_norm: free L1 in trace capture ({} B) has no warmed plan whose program is in the program cache; warm "
+        "up under the L1 occupancy the capture will see",
+        live.l1_budget);
+    return {fitting[rank], true};
 }
 
 void reset_budget_store() {

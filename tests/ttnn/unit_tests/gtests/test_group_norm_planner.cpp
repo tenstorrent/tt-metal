@@ -114,16 +114,16 @@ protected:
     void TearDown() override { planner::reset_budget_store(); }
 
     static void warm(uint64_t budget, uint64_t need, uint64_t device_id = 0) {
-        planner::record_budget(interleaved(budget), device_id, budget, plan_with(budget, need), false);
+        planner::record_budget(interleaved(budget), device_id, plan_with(budget, need), false);
     }
 
-    static uint64_t in_capture(uint64_t live, uint64_t device_id = 0) {
-        return planner::stable_budget(interleaved(live), true, device_id);
+    static planner::StableBudget in_capture(uint64_t live, uint64_t device_id = 0, uint32_t rank = 0) {
+        return planner::stable_budget(interleaved(live), true, device_id, rank);
     }
 
-    static std::string error_of(uint64_t live) {
+    static std::string error_of(uint64_t live, uint32_t rank = 0) {
         try {
-            in_capture(live);
+            in_capture(live, 0, rank);
         } catch (const std::exception& e) {
             return e.what();
         }
@@ -134,26 +134,30 @@ protected:
 TEST_F(GroupNormStableBudget, OutsideCaptureIsTheLiveBudget) {
     warm(1000, 900);
     for (const uint64_t live : {0ull, 500ull, 900ull, 1000ull, 5000ull}) {
-        EXPECT_EQ(planner::stable_budget(interleaved(live), false, 0), live);
+        const planner::StableBudget got = planner::stable_budget(interleaved(live), false, 0);
+        EXPECT_EQ(got.budget, live);
+        EXPECT_FALSE(got.warmed);
     }
 }
 
 TEST_F(GroupNormStableBudget, UnwarmedSignatureIsTheLiveBudget) {
-    EXPECT_EQ(in_capture(1), 1u);
-    EXPECT_EQ(in_capture(12345), 12345u);
+    EXPECT_EQ(in_capture(1).budget, 1u);
+    EXPECT_EQ(in_capture(12345).budget, 12345u);
+    EXPECT_FALSE(in_capture(12345).warmed);
 }
 
 TEST_F(GroupNormStableBudget, FitReturnsTheWarmedBudget) {
     warm(1000, 900);
-    EXPECT_EQ(in_capture(1000), 1000u);
-    EXPECT_EQ(in_capture(950), 1000u);
-    EXPECT_EQ(in_capture(900), 1000u);  // exactly the need still fits
+    EXPECT_EQ(in_capture(1000).budget, 1000u);
+    EXPECT_EQ(in_capture(950).budget, 1000u);
+    EXPECT_EQ(in_capture(900).budget, 1000u);  // exactly the need still fits
+    EXPECT_TRUE(in_capture(900).warmed);
 }
 
 TEST_F(GroupNormStableBudget, MoreFreeL1ReturnsTheWarmedBudgetNotADeeperPlan) {
     warm(1000, 900);
-    EXPECT_EQ(in_capture(1001), 1000u);
-    EXPECT_EQ(in_capture(1u << 30), 1000u);
+    EXPECT_EQ(in_capture(1001).budget, 1000u);
+    EXPECT_EQ(in_capture(1u << 30).budget, 1000u);
 }
 
 TEST_F(GroupNormStableBudget, BelowTheNeedIsFatal) {
@@ -167,41 +171,74 @@ TEST_F(GroupNormStableBudget, BelowTheNeedIsFatal) {
 TEST_F(GroupNormStableBudget, TwoWarmedPlansReturnTheLargestThatFits) {
     warm(1000, 900);
     warm(600, 500);
-    EXPECT_EQ(in_capture(5000), 1000u);
-    EXPECT_EQ(in_capture(900), 1000u);
-    EXPECT_EQ(in_capture(899), 600u);
-    EXPECT_EQ(in_capture(500), 600u);
+    EXPECT_EQ(in_capture(5000).budget, 1000u);
+    EXPECT_EQ(in_capture(900).budget, 1000u);
+    EXPECT_EQ(in_capture(899).budget, 600u);
+    EXPECT_EQ(in_capture(500).budget, 600u);
     // Below the smaller need, the message names the smaller one.
     EXPECT_NE(error_of(499).find("(500 B)"), std::string::npos);
 }
 
-TEST_F(GroupNormStableBudget, WarmingTheSameBudgetAgainReplacesItsNeed) {
+TEST_F(GroupNormStableBudget, RankWalksTheFittingBudgetsLargestFirst) {
+    warm(1000, 900);
+    warm(600, 500);
+    EXPECT_EQ(in_capture(5000, 0, 0).budget, 1000u);
+    EXPECT_EQ(in_capture(5000, 0, 1).budget, 600u);
+    // Only 600 fits 899, so there is no second choice.
+    EXPECT_EQ(in_capture(899, 0, 0).budget, 600u);
+}
+
+TEST_F(GroupNormStableBudget, NoStaleReuseOnceEveryFittingProgramIsGone) {
+    // The caller found no fitting rank's program in the program cache (it was cleared): asking past the last rank
+    // refuses instead of handing back a budget whose program would have to compile inside the capture.
+    warm(1000, 900);
+    warm(600, 500);
+    const std::string error = error_of(5000, /*rank=*/2);
+    EXPECT_NE(
+        error.find("free L1 in trace capture (5000 B) has no warmed plan whose program is in the program cache"),
+        std::string::npos)
+        << error;
+}
+
+TEST_F(GroupNormStableBudget, SameBudgetKeepsTheLargerNeed) {
     warm(1000, 900);
     warm(1000, 700);
-    EXPECT_EQ(in_capture(700), 1000u);
+    EXPECT_NE(error_of(800).find("(900 B)"), std::string::npos);
 }
 
 TEST_F(GroupNormStableBudget, CaptureNeverRecords) {
     // Nothing warmed: a capture's own plan teaches the store nothing, so a later capture still gets the live budget.
-    planner::record_budget(interleaved(1000), 0, 1000, plan_with(1000, 900), true);
-    EXPECT_EQ(in_capture(10), 10u);
+    planner::record_budget(interleaved(1000), 0, plan_with(1000, 900), true);
+    EXPECT_EQ(in_capture(10).budget, 10u);
+    EXPECT_FALSE(in_capture(10).warmed);
 
     // Warmed at 1000: a capture at 600 must not make 600 a warmed budget.
     warm(1000, 900);
-    planner::record_budget(interleaved(600), 0, 600, plan_with(600, 500), true);
+    planner::record_budget(interleaved(600), 0, plan_with(600, 500), true);
     EXPECT_NE(error_of(600).find("(900 B)"), std::string::npos);
 }
 
 TEST_F(GroupNormStableBudget, SignatureAndDeviceKeyTheStore) {
     warm(1000, 900);
-    EXPECT_EQ(in_capture(100, /*device_id=*/1), 100u);
+    EXPECT_EQ(in_capture(100, /*device_id=*/1).budget, 100u);
 
     planner::PlanInputs other = interleaved(100);
     other.G = 16;
-    EXPECT_EQ(planner::stable_budget(other, true, 0), 100u);
+    EXPECT_EQ(planner::stable_budget(other, true, 0).budget, 100u);
 
     planner::PlanInputs same_signature = interleaved(950);  // the budget is not part of the signature
-    EXPECT_EQ(planner::stable_budget(same_signature, true, 0), 1000u);
+    EXPECT_EQ(planner::stable_budget(same_signature, true, 0).budget, 1000u);
+}
+
+TEST_F(GroupNormStableBudget, OutputPlacementDoesNotSplitTheSignature) {
+    // A capture whose L1 output reroutes to DRAM still finds what the DRAM-output program recorded.
+    planner::PlanInputs warmed = interleaved(1000);
+    warmed.out_l1 = false;
+    planner::record_budget(warmed, 0, plan_with(1000, 900), false);
+    planner::PlanInputs requested = interleaved(1200);
+    requested.out_l1 = true;
+    requested.l1_num_banks = 64;
+    EXPECT_EQ(planner::stable_budget(requested, true, 0).budget, 1000u);
 }
 
 TEST_F(GroupNormStableBudget, KeepsTheEightMostRecentWarmBudgets) {
@@ -210,7 +247,7 @@ TEST_F(GroupNormStableBudget, KeepsTheEightMostRecentWarmBudgets) {
     }
     // 1000 (need 900) was the oldest of nine and is gone, so 900 free fits none of what is left.
     EXPECT_NE(error_of(900).find("(901 B)"), std::string::npos);
-    EXPECT_EQ(in_capture(901), 1001u);
+    EXPECT_EQ(in_capture(901).budget, 1001u);
 }
 
 TEST(GroupNormPlanner, PlanNeedIncludesTheOutputTheSolveTookOffTheBudget) {

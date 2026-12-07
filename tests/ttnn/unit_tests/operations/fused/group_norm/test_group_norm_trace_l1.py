@@ -10,6 +10,7 @@ the warm-up could land on a plan the program cache has not compiled. A capture m
   * test_l1_freed_after_warmup: the capture sees more free L1 than the warm-up. Natively that is a deeper plan; the
     capture must use the warmed one.
   * test_second_tensor_after_warmup: a second L1 tensor appears after the warm-up and the plan still fits.
+  * test_program_cache_cleared_after_warmup: the warmed program is gone from the program cache, so the capture refuses.
   * test_l1_shrunk_below_need: the capture sees less free L1 than the warmed plan occupies. That cannot be traced
     safely, so the op refuses with the free-L1 error instead of compiling inside the capture.
 
@@ -292,6 +293,27 @@ def test_l1_shrunk_below_need(device, shape, num_groups, output, dtype):
             case.check(tt_output)
     finally:
         release(ballast)
+
+
+@pytest.mark.parametrize("shape, num_groups, output", INTERLEAVED_CASES)
+def test_program_cache_cleared_after_warmup(device, shape, num_groups, output):
+    """A warm-up's budget outlives a cleared program cache in the planner's store; reusing it would compile inside the
+    capture, so the capture refuses instead."""
+    case = Case(device, shape, num_groups, ttnn.bfloat16, output)
+    device.clear_program_cache()
+    warm_plan, entries = warm_up(case, 0)
+    assert warm_plan is not None and entries >= 1
+
+    device.clear_program_cache()
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    try:
+        with pytest.raises(RuntimeError, match=FREE_L1_ERROR) as refused:
+            case.run()
+    finally:
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    ttnn.release_trace(device, trace_id)
+    assert "program is in the program cache" in str(refused.value)
+    assert device.num_program_cache_entries() == 0
 
 
 @pytest.mark.parametrize("dtype", [pytest.param(ttnn.bfloat16, id="bf16")])
