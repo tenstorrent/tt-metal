@@ -65,7 +65,7 @@ if [ "${T1419_MERGE:-}" = 1 ]; then  # CPU only: write that fold; no device open
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_main1419_${LABEL}_fold.py
   mkdir -p $T1419_FOLD || die "cannot write $T1419_FOLD"
   cp $D/drive_main1419.py $DRV; rc=0
-  (cd $R/tmp && T1205_ROOT=$R/tmp/fold-$KEY T1205_LABEL=$MODEL T1205_SHA=$SHA T1205_DEADLINE=0 python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider "$DRV" -k test_t1419_fold) || rc=$?
+  (cd $R/tmp && T1205_ROOT=$R/tmp/fold-$KEY T1205_LABEL=$MODEL T1205_SHA=$SHA T1205_DEADLINE=0 python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=0 "$DRV" -k test_t1419_fold) || rc=$?
   rm -f $DRV; exit $rc
 fi
 if [ "${T1205_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
