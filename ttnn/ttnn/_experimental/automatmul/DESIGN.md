@@ -5134,6 +5134,13 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     than the untransposed plan, priced 1.1 %) makes ISR-7d pick the old transposed plan (29.6 vs 29.7 us priced; a marginal
     price difference). Measured, the ISR-7d pick vs a9d14ea's: 29.71 vs 30.24 us (a08u02, 258275), 27.03 vs 27.25
     (a09u08, 258269).
+  - **test_lm_identical pins the 1D config (round 7, test only).** On QB2 (11 x 10) the planner prices ACT_FAST 3 and 4
+    differently and picks another 1D config for each (case 1d, M 128 K 2560 N 2048: ibw 10 vs 8; 64 cores, corner, amm
+    in0): another K blocking, another fp32 summation order, so 106 (gelu) / 93 (gelu_tanh) bf16 outputs differ. It
+    predates ISR-7 (the merged head 9fe39364c6a fails the same way on qb2-120-p01t06, exabox 261172) and accuracy is
+    identical: vs the fp64 golden PCC 0.999998 and max abs error 0.0617 for both forms and both activations. The test
+    checks the schedule, so the second run now takes the first run's 1D config (AMM_1D_IBW / _IN0 / _CORNER / _PLACE /
+    _SUB via _debug.switches): QB2 241 / 241 passed (exabox 261199).
   - **Validation (round 6 final code 009fabbabc0, ISR-7d).** Parity: cost 25662 / 0, og 3438, call path 540 / 350 / 24
     on both grids GREEN; AMM_PARITY_DST16: cost 25660 / 0, og 3438, call path both grids GREEN, and the Galaxy grid with the d16 contour points GREEN; kargs 7 / 7 (6875 s). Galaxy (exabox 258275, a08u02, 75 W): 989
     passed / 5 skipped, ccl 49 / 49, trace 54 / 54 equal (glxmesh not rerun: fused collectives price without out_px,

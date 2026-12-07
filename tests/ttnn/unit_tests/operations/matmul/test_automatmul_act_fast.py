@@ -11,6 +11,7 @@ SFPLOADMACRO co-issue and the rows form for a bf16 output; the debug hooks ACT_F
   * form H with SFPLOADMACRO co-issue (4) is form H's arithmetic in another schedule: bit-identical to 3 everywhere;
   * an fp32 output keeps tt-metal's fp32-accurate forms;
   * pack-thread cycles per tile of every form (act_probe.cpp): the source of _hw.ACT_AB."""
+import contextlib
 import math
 import os
 
@@ -63,6 +64,21 @@ def ulp_stats(got, g64):
         rel_rms=float((got.double() - g64).pow(2).mean().sqrt() / rms),
         nonfinite=int((~torch.isfinite(got)).sum()),
     )
+
+
+def _switches(**kv):
+    """the AMM_1D* planner switches for a block (none: a no-op block)"""
+    from ttnn._experimental.automatmul import _debug
+
+    return _debug.switches(**kv) if kv else contextlib.nullcontext()
+
+
+def _pin_1d(info):
+    """AMM_1D_* switches that make the 1D planner take the config a call ran (its last_info)"""
+    sub = tuple(int(v) for v in str(info["sub"]).strip("()").split(","))
+    return dict(AMM_1D_IBW=str(info["ibw"]), AMM_1D_IN0=str(info["in0"]),
+                AMM_1D_CORNER="1" if str(info["corner"]) == "True" else "0", AMM_1D_PLACE=str(info["place"]),
+                AMM_1D_SUB=f"{sub[0]}x{sub[1]}")
 
 
 def Env(fast=None, rows=None):
@@ -212,10 +228,16 @@ def test_lm_identical(device, case, act):
     if act == "swiglu":
         N //= 2
     outs = []
+    pin = {}
     for f in (3, 4):
-        with Env(fast=f, rows=1):
+        # the planner prices the two forms differently and may pick another 1D config for each (QB2 11x10: ibw 10 for
+        # form 3, 8 for form 4: another K blocking, another fp32 summation order); the test checks the schedule, so the
+        # second run takes the first run's 1D config (AMM_1D_* switches, _debug.switches)
+        with Env(fast=f, rows=1), _switches(**pin):
             got, _, info = run_act(device, act, M, K, N, plan, th, scale=4.0)
         outs.append(got)
+        if not pin and info.get("mode") == "1D":
+            pin = _pin_1d(info)
     d = (outs[0] != outs[1])
     print(f"LMID {case} {act} {info.get('mode')}: differ {int(d.sum())} of {d.numel()}")
     if act == "swiglu":
