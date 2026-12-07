@@ -403,7 +403,9 @@ def decode_buckets(max_b: int) -> list:
     empty / unset = one bucket, max_b) plus max_b. Each bucket is its own DecodeStack (and trace) over the one
     DeviceState (doc/SERVING.md 11, doc/AB_buckets.md)"""
     env = os.environ.get("QWEN4_DECODE_BUCKETS", "").strip()
-    if env == "auto":
+    if env == "auto":  # max_b above QWEN4_BUCKET_AUTO_MAX (16): one bucket (B 32 restore after the bucket builds fails)
+        if max_b > int(os.environ.get("QWEN4_BUCKET_AUTO_MAX", "16")):
+            return [max_b]
         return sorted({b for b in (1, 2, 4, 8, 16) if b < max_b} | {max_b})
     if env in ("", "0", "none"):
         return [max_b]
