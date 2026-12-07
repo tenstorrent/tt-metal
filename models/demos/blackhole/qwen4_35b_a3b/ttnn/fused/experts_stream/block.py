@@ -28,10 +28,15 @@ SCRATCH = ("ids", "sc", "ident", "act")  # per-layer scratch that the layers of 
 
 
 class StreamExperts:
-    def __init__(self, mesh, geo: es.Geo, w0, w1, w2, rows: int = 8, trim: float = 1.0, readers: int = 2):
-        """``w0`` / ``w1`` ``[E, H, I]`` and ``w2`` ``[E, I, H]``: THIS chip's slice (``I`` = ``geo.inter``, bf16 / float: they are quantized to bfp4 here)."""
+    def __init__(self, mesh, geo: es.Geo, w0, w1=None, w2=None, rows: int = 8, trim: float = 1.0, readers: int = 2):
+        """``w0`` / ``w1`` ``[E, H, I]`` and ``w2`` ``[E, I, H]``: THIS chip's slice (``I`` = ``geo.inter``, bf16 / float: they are quantized to bfp4 here).
+        ``w0`` may instead be a ``cache.StreamWeights`` (``w1`` / ``w2`` None): the bfp4 weights from the build cache, converted only on a miss.
+        """
         h, i, e = geo.hidden, geo.inter, geo.local_experts
-        for n, w, shape in (("w0", w0, (e, h, i)), ("w1", w1, (e, h, i)), ("w2", w2, (e, i, h))):
+        cached = hasattr(
+            w0, "upload"
+        )  # a cache.StreamWeights (this module never imports the cache: only the layer's stream path does)
+        for n, w, shape in () if cached else (("w0", w0, (e, h, i)), ("w1", w1, (e, h, i)), ("w2", w2, (e, i, h))):
             assert tuple(w.shape) == shape, f"{n}: {tuple(w.shape)} != {shape}"
         self.mesh, self.geo, self.rows, self.trim = mesh, geo, rows, trim
         banks = mesh.dram_grid_size().x
@@ -39,8 +44,11 @@ class StreamExperts:
         self.dn = cmm.DownStreamCmm(
             mesh, h, i, e, rows=rows, readers=readers, gu=self.gu
         )  # gu=: xd asserts it gets xg's Route object (G7)
-        self.w_gu = xs.to_stream_tensor(mesh, xs.gate_up_layout(w0, w1, banks))
-        self.w_dn = xs.to_stream_tensor(mesh, xs.down_layout(w2, banks))
+        if cached:
+            self.w_gu, self.w_dn = w0.upload(mesh)
+        else:
+            self.w_gu = xs.to_stream_tensor(mesh, xs.gate_up_layout(w0, w1, banks))
+            self.w_dn = xs.to_stream_tensor(mesh, xs.down_layout(w2, banks))
         self.ident = cmm.identity_tile(mesh)
         self.act = cmm.act_tensor(mesh, i, rows)
         self.out = cmm.block_out_tensor(mesh, h)  # persistent: never deallocate

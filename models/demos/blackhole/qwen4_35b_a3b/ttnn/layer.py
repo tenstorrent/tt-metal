@@ -701,6 +701,26 @@ def stream_weights_from_files(unit: Unit, chip: int, geo) -> tuple:
     return w0.to(torch.bfloat16), w1.to(torch.bfloat16), w2.to(torch.bfloat16)
 
 
+def stream_weights_source(unit: Unit, chip: int, geo):
+    """The chip's stream weights as a ``StreamWeights`` (``experts_stream/cache.py``): the bfp4 tensorbin build cache keyed by the converter files' identity (manifest
+    sha256 + ckpt id + recipe), the layout / unpack code and the geometry; ``stream_weights_from_files`` runs only on a miss.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.experts_stream import cache
+
+    src = {}
+    for name in ("experts_w0_w1", "experts_w2"):
+        e = unit.entry(name)
+        f = e["files"][str(chip)]
+        src[name] = dict(
+            sha256=f["sha256"], bytes=f["bytes"], shape=e["shape"], dtype=e["dtype"], ckpt_id=e["ckpt_id"],
+            config_sha256=e["config_sha256"], recipe=e["recipe"], recipe_version=e["recipe_version"], flags=e["flags"],
+        )  # fmt: skip
+    return cache.StreamWeights(
+        unit.dir.name, chip, geo, src, lambda: stream_weights_from_files(unit, chip, geo),
+        cache_dir=cache.default_dir(unit.dir.parent), code=(stream_weights_from_files,),
+    )  # fmt: skip
+
+
 class MoeShard:
     """One chip-slice of the MoE sub-block: router (replicated) + the chip's 64 experts + its 128-column shared expert."""
 
@@ -735,7 +755,7 @@ class MoeShard:
             self.bw,
             chip,
             opts,
-            routed_weights=stream_weights_from_files(unit, chip, self.geo) if opts.stream else None,
+            routed_weights=stream_weights_source(unit, chip, self.geo) if opts.stream else None,
         )
         moe_front_flag.report_effective(self.blk)
 

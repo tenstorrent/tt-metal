@@ -187,7 +187,7 @@ class MoeBlock:
         opts: BlockOpts = BlockOpts(),
         routed_weights=None,
     ):
-        """``routed_weights`` = (w0, w1, w2) ``[E, H, I]`` / ``[E, I, H]`` of THIS chip's slice for ``opts.stream`` (default: the host weights of ``experts``)."""
+        """``routed_weights`` = (w0, w1, w2) ``[E, H, I]`` / ``[E, I, H]`` of THIS chip's slice for ``opts.stream``, or a ``experts_stream.cache.StreamWeights`` (default: the host weights of ``experts``)."""
         if (
             opts.stream and opts.stream_rows > STREAM_MAX_ROWS
         ):  # before anything is built: the model never builds the NBLK = 2 program (D-253)
@@ -252,7 +252,10 @@ class MoeBlock:
         if o.stream:
             assert o.fused_front, "BlockOpts.stream needs the fused front (the routing L1 shards are its outputs)"
             if routed_weights is not None:
-                self.stream = xb.StreamExperts(mesh, g, *routed_weights, rows=o.stream_rows, trim=o.r1_trim)
+                rw = (
+                    routed_weights if isinstance(routed_weights, tuple) else (routed_weights,)
+                )  # (w0, w1, w2) or one StreamWeights
+                self.stream = xb.StreamExperts(mesh, g, *rw, rows=o.stream_rows, trim=o.r1_trim)
             else:
                 self.stream = xb.StreamExperts.from_stock(mesh, experts, rows=o.stream_rows, trim=o.r1_trim)
         self.use_stream = (
