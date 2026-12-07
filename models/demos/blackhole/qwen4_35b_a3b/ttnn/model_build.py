@@ -34,7 +34,13 @@ DRAM = ttnn.DRAM_MEMORY_CONFIG
 # the residual R' of the absorbed read: DRAM, or L1 interleaved (QWEN4_HC_R_L1=1; then in place after the first absorbed read of a stage: ONE 6 KB/bank buffer, the L1
 # above the GDN step CBs (end 866240) is nearly full).  The absorbed read reads R twice (stats + workers) and writes R', all DRAM-latency bound at the start of the kernel
 # (F-HC: +6.0 us over the plain read in DRAM, +2.0 us with R in L1, +0.7 with reduced and coef in L1 too)
-R_MEM = ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
+
+
+def r_mem():
+    """The memory of R' (see above), read at CALL time: the demo imports this module BEFORE ``model.apply_lever_defaults`` sets ``QWEN4_HC_R_L1`` (a lever default), so an import-time constant froze
+    the DRAM default and the V2 ABSORB flip lost its R-in-L1 part (D-226 cell M: 17.29 ms = the ABSORB-off control instead of ~17.0).
+    """
+    return ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
 
 
 def gate_rows_on() -> bool:
@@ -573,7 +579,7 @@ class ConverterLayer:
     def hc_write(self, which, reduced, R, coef):
         return self.hc[which].write(
             reduced, R, coef, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )  # the 2 flushed writes per step stay DRAM: R_MEM would add a second L1 R
+        )  # the 2 flushed writes per step stay DRAM: r_mem() would add a second L1 R
 
     def hc_read_absorbed(self, which, R, reduced, coef_prev, inplace=False):
         """The previous sub-block's write folded into this read (``QWEN4_HC_ABSORB``): -> (block, coef, R' = R + coef_prev * reduced);
@@ -581,8 +587,8 @@ class ConverterLayer:
         return self.hc[which].read(
             R,
             absorb=(reduced, coef_prev),
-            rnew_memory=R_MEM,
-            inplace=inplace and R_MEM is not DRAM and os.environ.get("QWEN4_HC_R_INPLACE", "1") != "0",
+            rnew_memory=r_mem(),
+            inplace=inplace and r_mem() is not DRAM and os.environ.get("QWEN4_HC_R_INPLACE", "1") != "0",
         )
 
     def set_position(self, pos):

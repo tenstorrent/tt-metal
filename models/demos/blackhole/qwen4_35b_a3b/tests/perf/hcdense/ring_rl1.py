@@ -363,7 +363,7 @@ def main():
     sys.path.insert(0, str(REPO))
     os.environ.setdefault(
         "QWEN4_HC_R_L1", "1"
-    )  # model_build.R_MEM is read at import: before the model modules below (QWEN4_HC_R_L1=0 in the caller's env = the R-in-DRAM control)
+    )  # model_build.r_mem() reads it at call time (QWEN4_HC_R_L1=0 in the caller's env = the R-in-DRAM control)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
     fo = open(a.out, "a") if a.out else None
 

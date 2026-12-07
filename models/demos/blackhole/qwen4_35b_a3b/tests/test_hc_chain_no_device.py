@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Seam, Stage
@@ -333,9 +332,7 @@ def test_the_plain_decode_body_runs_the_same_chain(monkeypatch, mutant, expect_e
 
 # ------------------------------------------------------------------------------------------------ audit-2 F1 / F6
 def _r_l1(monkeypatch, r_l1, depth):
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build
-
-    monkeypatch.setattr(model_build, "R_MEM", ttnn.L1_MEMORY_CONFIG if r_l1 else model_build.DRAM)
+    monkeypatch.setenv("QWEN4_HC_R_L1", "1" if r_l1 else "0")
     monkeypatch.setenv("QWEN4_GDN_DEPTH_IN_ITEMS", "1" if depth else "0")
 
 
@@ -349,7 +346,7 @@ def test_v2_absorb_with_r_in_l1_needs_depth_in_items(monkeypatch, expect_error):
     _r_l1(monkeypatch, False, False)
     mtp_v2.check_absorb_fits(True)  # R' in DRAM: no L1 need
     _r_l1(monkeypatch, True, False)
-    mtp_v2.check_absorb_fits(False)  # the chain is off (no absorbed reads): R_MEM is inert in the V2 round
+    mtp_v2.check_absorb_fits(False)  # the chain is off (no absorbed reads): R' in L1 is inert in the V2 round
 
 
 def test_v2_init_refuses_before_the_build_and_snapshots_the_flag(monkeypatch, expect_error):

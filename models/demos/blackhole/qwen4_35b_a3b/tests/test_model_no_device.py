@@ -996,6 +996,29 @@ def test_hc_absorb_and_r_l1_follow_the_live_batch(monkeypatch, capsys):
     assert capsys.readouterr().out == "" and "QWEN4_HC_ABSORB=1" in on
 
 
+def test_lever_defaults_reach_the_model_build_after_the_modules_are_imported(monkeypatch):
+    """D-226 recheck (cell M 17.29 ms = ABSORB off): the demo imports ``model_build`` BEFORE ``apply_lever_defaults`` sets the HC pair, so a lever default read at import (``R_MEM``) never arrived: the
+    residual R' of the absorbed read must follow the env at call time, and no module-level constant may read a lever name.
+    """
+    import re
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mb
+
+    _clear_levers(monkeypatch)  # the modules above are imported already, as in the demo
+    assert mb.r_mem() is mb.DRAM
+    M.apply_lever_defaults(4)
+    assert mb.r_mem() is not mb.DRAM and os.environ["QWEN4_HC_R_L1"] == "1"
+    monkeypatch.setenv("QWEN4_HC_R_L1", "0")  # an explicit 0 opts out
+    assert mb.r_mem() is mb.DRAM
+    names = {n for n, _ in (*M.LEVER_DEFAULTS, *M.HC_LEVERS, M.V2_ABSORB_LEVER)}
+    frozen = []
+    for f in Path(M.__file__).parent.rglob("*.py"):
+        for i, line in enumerate(f.read_text().splitlines(), 1):
+            if re.match(r"[A-Za-z_]\w*\s*(:[^=]+)?=.*(environ|getenv)", line) and any(n in line for n in names):
+                frozen.append(f"{f.name}:{i}")
+    assert not frozen, f"lever defaults read at import time (the demo sets them later): {frozen}"
+
+
 def test_v2_absorb_default_follows_the_batch_and_k(monkeypatch, capsys):
     """D-226: ``QWEN4_V2_ABSORB=1`` is a default for 2 <= B <= 16 at k = 1 only (B = 1: no V2 round; B = 32: no HC pair), with DEPTH_IN_ITEMS on, and an explicit value wins."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import mtp_v2

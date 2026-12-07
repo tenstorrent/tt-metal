@@ -213,7 +213,7 @@ def check_absorb_fits(chain_on: bool) -> None:
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_step import DEPTH_IN_ITEMS_ENV, depth_in_items_enabled
 
-    if chain_on and model_build.R_MEM is not model_build.DRAM and not depth_in_items_enabled():
+    if chain_on and model_build.r_mem() is not model_build.DRAM and not depth_in_items_enabled():
         raise ValueError(
             f"QWEN4_V2_ABSORB=1 with QWEN4_HC_R_L1=1 needs {DEPTH_IN_ITEMS_ENV}=1 (the V2 round leaves 2,112 B above the GDN step CBs, one R' is 6,144 B per bank: "
             f"static-CB clash at the first GDN step): set {DEPTH_IN_ITEMS_ENV}=1 or unset QWEN4_HC_R_L1"
@@ -492,6 +492,15 @@ class MtpV2Model(Qwen4Model):
         super().__init__(*a, **kw)
         phase("v2_base_model_built")
         o = self.opts
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as _mb
+
+        phase(
+            "v2_absorb_effective",
+            chain=bool(o.hc_absorb and self.v2_absorb and all(hasattr(l, "hc_read_absorbed") for l in self.layers)),
+            hc_absorb=bool(o.hc_absorb),
+            v2_absorb=bool(self.v2_absorb),
+            r_mem="DRAM" if _mb.r_mem() is _mb.DRAM else "L1",
+        )  # what the stage traces are built with (D-226: the demo's lever defaults must reach the build)
         if not o.mtp_lanes:
             raise ValueError("MtpV2Model needs ModelOptions(mtp_lanes=True)")
         if o.device_feed or o.early_positions:
