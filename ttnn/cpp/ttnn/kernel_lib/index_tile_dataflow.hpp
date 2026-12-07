@@ -14,8 +14,6 @@
 // (ckernel_trisc_id.h #errors without COMPILE_FOR_TRISC).
 #include "ckernel.h"
 #endif
-#include <type_traits>
-#include "ttnn/cpp/ttnn/kernel_lib/id_only_helpers.hpp"
 
 namespace dataflow_kernel_lib {
 
@@ -70,7 +68,7 @@ FORCE_INLINE void store_index_tile(Ptr ptr, const uint32_t wt) {
  *            of scope, so a helper-owned one would block here until the consumer pops the tile.
  * @param wt  Width tile position [0, Wt)
  */
-template <typename T = uint16_t, typename DFB, std::enable_if_t<is_dataflow_buffer_v<std::remove_cv_t<DFB>>, int> = 0>
+template <typename T = uint16_t, typename DFB>
 FORCE_INLINE void generate_index_tile(DFB& dfb, const uint32_t wt) {
     constexpr uint32_t one_tile = 1;
 
@@ -165,13 +163,6 @@ FORCE_INLINE void generate_index_tile(DFB& dfb, const uint32_t wt) {
     detail::store_index_tile(reinterpret_cast<volatile tt_l1_ptr T*>(tile_addr), wt);
     dfb.push_back(one_tile);
 #endif
-}
-
-// The id-only form: builds the DataflowBuffer from the id and runs the form above. See id_only_helpers.hpp.
-template <typename T = uint16_t>
-KERNEL_LIB_ID_ONLY_HELPER FORCE_INLINE void generate_index_tile(const uint32_t dfb_id, const uint32_t wt) {
-    DataflowBuffer dfb(dfb_id);
-    generate_index_tile<T>(dfb, wt);
 }
 
 }  // namespace dataflow_kernel_lib
