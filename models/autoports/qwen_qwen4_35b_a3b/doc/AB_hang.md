@@ -57,3 +57,10 @@ tt-smi -r, 60 s, restart with the same args, wait healthy, append a watchdog_res
 Decode-stack A/Bs at B=1 need --tiny on both legs. Without it, B=1 builds 32-row tiles and the static CBs clash with
 L1 buffers on cores 4-7..6-9; the clash is already there at 6eaacd40835, so it is not a regression. With --tiny,
 19dab245412 traces fine (5777 us/step).
+
+## Hang loop with QMK_MCAST_SAFE=1
+hang_safe2 (12-07 17:0xZ-17:39Z, snapshot of the hang worktree with the flip, tools/hang_repro.sh LOOP_B8: B=8, 3 active
+rows from 4096, traced, page-table reloads on): 136,214 uninterrupted steps clean (positions to ~140K, every cross check
+passed, ~13.1 ms/step incl. syncs). At A's flag-off rate (4 hangs in ~908K, ~1 per 227K), P(clean | fix ineffective)
+= exp(-136214 / 227018) = 0.55: consistent with the fix, not evidence for it yet. About 680K clean steps would bring that
+to ~0.05, or 5 more 38-min chunks. The CI soak (GPQA-198 at B=16 on the flipped image passed) adds served evidence.
