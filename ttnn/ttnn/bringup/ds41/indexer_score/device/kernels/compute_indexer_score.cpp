@@ -19,6 +19,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/transpose.h"         // IL.1 qk_transposed: one transpose of each masked S^T tile
 #include "api/compute/reduce.h"            // block-max-pool: PoolType / ReduceDim enums
 #include "api/compute/reduce_custom.h"     // block-max-pool: batched reduce_block_max_row (scaler-resident)
 #include "api/dataflow/circular_buffer.h"  // Device 2.0 CircularBuffer wrapper (cb ops)
@@ -69,8 +70,68 @@ constexpr uint32_t mul_ct_dim = (k_tiles_per_unit < heads_per_dest_pass) ? k_til
 
 /** srcA<-k, srcB<-q matmul mode. Reconfig order matters: matmul maps in1->srcA, in0->srcB, so swapping
  *  it misreads bfp8 k (bf16 k unaffected). */
+#ifdef INDEXER_SCORE_QK_T
+// Bring-up fork (IL.1, qk_transposed): S^T = k q^T tiles. matmul_block(in0 = k -> srcB, in1 = q -> srcA, transpose
+// in1): rows are keys, columns queries; one DEST pass = one k column x heads_per_dest_pass heads (ct_dim, the q row
+// laid out [Dt][HG] by the reader so a dim tile's heads are adjacent). With INDEXER_SCORE_QK_LOFI the matmul alone
+// runs LoFi: q (bfp4) in srcA keeps its <= 2 explicit mantissa bits of LoFi's 4, the keys (bfp8) in srcB their <= 6
+// of 6, so every product is exact as at HiFi2 (K-30); the rest of the kernel keeps MATH_FIDELITY.
+// (a macro: MATH_FIDELITY exists only in the math / unpack threads' builds, and this is used inside MATH(...) only)
+#ifdef INDEXER_SCORE_QK_LOFI
+#define QK_FIDELITY ckernel::MathFidelity::LoFi
+#else
+#define QK_FIDELITY MATH_FIDELITY
+#endif
+
+/** matmul_block_init with the qk matmul's own fidelity (matmul.h's, MATH_FIDELITY -> QK_FIDELITY). */
+inline void qk_matmul_init_t(uint32_t in0_cb, uint32_t in1_cb, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
+    state_configure(in1_cb, in0_cb, __builtin_LINE());
+    UNPACK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, 1 /*transpose*/, ct_dim, rt_dim, kt_dim)));
+    MATH((llk_math_matmul_init<QK_FIDELITY, MM_THROTTLE>(in0_cb, in1_cb, 1 /*transpose*/, ct_dim, rt_dim)));
+    MATH((throttled_mop_status = 0));
+}
+
+/** matmul_block with the qk matmul's own fidelity (matmul.h's, the dynamic throttle included). */
+inline void qk_matmul_t(
+    uint32_t in0_cb,
+    uint32_t in1_cb,
+    uint32_t in0_tile,
+    uint32_t in1_tile,
+    uint32_t ct_dim,
+    uint32_t rt_dim,
+    uint32_t kt_dim) {
+    state_configure(in1_cb, in0_cb, __builtin_LINE());
+    UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_tile, in1_tile, ct_dim, rt_dim, kt_dim)));
+#ifdef TRISC_MATH
+    volatile std::uint32_t mm_throttle_en = *(throttle_ptr) % 2;
+    if (mm_throttle_en) {
+        if (throttled_mop_status != 1) {
+            llk_math_matmul_init<QK_FIDELITY, MM_THROTTLE_MAX>(in0_cb, in1_cb, 1, ct_dim, rt_dim);
+            throttled_mop_status = 1;
+        }
+        llk_math_matmul<QK_FIDELITY, MM_THROTTLE_MAX>(0, ct_dim, rt_dim);
+    } else {
+        if (throttled_mop_status != 0) {
+            llk_math_matmul_init<QK_FIDELITY, MM_THROTTLE>(in0_cb, in1_cb, 1, ct_dim, rt_dim);
+            throttled_mop_status = 0;
+        }
+        llk_math_matmul<QK_FIDELITY, MM_THROTTLE>(0, ct_dim, rt_dim);
+    }
+#endif
+}
+#endif
+
 template <uint32_t q_cb, uint32_t k_cb, uint32_t qk_cb>
 inline void set_matmul_mode() {
+#ifdef INDEXER_SCORE_QK_T
+    // IL.1: srcA <- q, srcB <- k (unconditional: the previous phase may have left mask / bf16 / scaler formats)
+    reconfig_data_format(q_cb, k_cb);
+    pack_reconfig_data_format(qk_cb);
+    pack_reconfig_l1_acc(0);
+    qk_matmul_init_t(k_cb, q_cb, heads_per_dest_pass /*ct_dim*/, 1 /*rt_dim*/, head_dim_tiles /*kt_dim*/);
+    pack_relu_config(ReluConfig::zero());
+    return;
+#endif
     // guarded: srcA qk->k fires; srcB w->q is bf16->bf16 (skipped).
     reconfig_data_format(qk_cb, k_cb, cb_w, q_cb);
     // guarded: no-op in bf16; only the fp32-dest fallback reconfigs.
@@ -90,6 +151,22 @@ inline void set_matmul_mode() {
  *  DEST (caller packs). q blocks are [QC][HG][Dt] so head rows stride head_dim_tiles. Assumes set_matmul_mode(). */
 template <uint32_t q_cb, uint32_t k_cb>
 inline void emit_qk_matmul_block(uint32_t head_in_group, uint32_t q_row, uint32_t k_col) {
+#ifdef INDEXER_SCORE_QK_T
+    // IL.1: DEST tile d = S^T of head head_in_group + d (q row [Dt][HG]: dim tile t's heads at (q_row Dt + t) HG)
+    tile_regs_acquire();
+    for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
+        qk_matmul_t(
+            k_cb,
+            q_cb,
+            k_col * head_dim_tiles + dim_tile,
+            (q_row * head_dim_tiles + dim_tile) * heads_per_group + head_in_group,
+            heads_per_dest_pass,
+            1,
+            head_dim_tiles);
+    }
+    tile_regs_commit();
+    return;
+#endif
     tile_regs_acquire();
     const uint32_t q_base = (q_row * heads_per_group + head_in_group) * head_dim_tiles;
     for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
@@ -135,6 +212,18 @@ inline void set_mul_reconfig() {
 /** srcA<-qk, srcB<-w + bcast-mul mode for the mul+accumulate phase. */
 template <uint32_t qk_cb, uint32_t w_cb, uint32_t acc_cb>
 inline void set_mul_mode() {
+#ifdef INDEXER_SCORE_QK_T
+    // IL.1: S^T tiles: the gates broadcast as rows (the reader's row-0 gate tiles); MAC into DEST as the column form
+    pack_relu_config(ReluConfig::none());
+    reconfig_data_format(qk_cb, w_cb);
+    pack_reconfig_data_format(acc_cb);
+    // (mul_bcast_rows_init's unpack half; its math init once, with acc_to_dest: IZ.1 fix 5's duplicate init avoided)
+    state_configure(qk_cb, w_cb, __builtin_LINE());
+    MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, ckernel::BroadcastType::ROW, MATH_FIDELITY>(
+        qk_cb, w_cb, 1 /*acc_to_dest*/)));
+    UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(qk_cb, w_cb)));
+    return;
+#endif
     set_mul_reconfig<qk_cb, w_cb, acc_cb>();
     mul_bcast_cols_init(qk_cb, w_cb);
     // acc_to_dest=1: each mul MACs onto the same DEST tile (head 0 seeds the acquire-zeroed reg), so the
@@ -151,7 +240,11 @@ void mul_accum_chunk(uint32_t w_base, uint32_t chunk_heads, bool first, uint32_t
     qk.wait_front(chunk_heads);
     tile_regs_acquire();
     for (uint32_t head = 0; head < chunk_heads; ++head) {
+#ifdef INDEXER_SCORE_QK_T
+        mul_tiles_bcast_rows(qk_cb, w_cb, head, w_base + head, 0);  // IL.1: S^T x the gate row
+#else
         mul_tiles_bcast_cols(qk_cb, w_cb, head, w_base + head, 0);
+#endif
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -461,6 +554,31 @@ inline void block_max_rows() {
     CircularBuffer acc(cb_acc_strip);
     CircularBuffer tmp(cb_bmax_tmp);
     CircularBuffer out(cb_bmax_out);
+#ifdef INDEXER_SCORE_QK_T
+    // IL.1: cb_bmax_tmp (== cb_qkt) already holds the unit's bf16 [q, k] scores (transpose_unit_to_bf16); reduce them
+    // and leave them for the untilize
+    tmp.wait_front(unit_strip);
+    out.reserve_back(unit_strip);
+    reconfig_data_format(cb_bmax_tmp, cb_bmax_scaler);
+    pack_reconfig_data_format(cb_bmax_out);
+    reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_bmax_tmp, cb_bmax_scaler, cb_bmax_out);
+    for (uint32_t i = 0; i < unit_strip; i += bmax_dest_tiles) {
+        const uint32_t n = (i + bmax_dest_tiles <= unit_strip) ? bmax_dest_tiles : (unit_strip - i);
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) {
+            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_bmax_tmp, cb_bmax_scaler, i + j, 0, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) {
+            pack_tile<true>(j, cb_bmax_out, i + j);
+        }
+        tile_regs_release();
+    }
+    reduce_uninit(cb_bmax_tmp);
+    out.push_back(unit_strip);
+    return;
+#endif
     acc.wait_front(unit_strip);
     // (1) the written bf16 scores as tiles
     tmp.reserve_back(unit_strip);
@@ -502,6 +620,52 @@ inline void block_max_rows() {
     reduce_uninit(cb_bmax_tmp);
     out.push_back(unit_strip);
     tmp.pop_front(unit_strip);
+}
+#endif
+
+#ifdef INDEXER_SCORE_QK_T
+constexpr uint32_t cb_qkt = get_named_compile_time_arg_val("cb_qkt");
+#ifdef INDEXER_SCORE_FP32_DEST
+constexpr uint32_t qkt_dest_tiles = 4;  // half-sync fp32 DEST
+#else
+constexpr uint32_t qkt_dest_tiles = 8;  // half-sync bf16 DEST
+#endif
+/** IL.1: the unit's masked S^T accumulator tiles (pushed, not popped) -> bf16 [q, k] tiles in cb_qkt, same slots,
+ *  then pops the accumulator. The unpacker transposes the tile into srcA (faces 0, 2, 1, 3 and within each face: the
+ *  bf16 transpose path, not transpose_tile's fp32 unpack-to-DEST + DEST transpose on the math thread), the math thread
+ *  copies srcA to DEST and the packer writes bf16: the unpack (srcA) and pack conversions the old path's untilize
+ *  applies to the same accumulator values (copy_tile's, DS41-389), so the same bf16 scores (op probe: 0 bytes differ
+ *  from the HiFi2 path); the block max and the untilize then read these. */
+template <uint32_t unit_strip>
+inline void transpose_unit_to_bf16() {
+    CircularBuffer acc(cb_acc_strip);
+    CircularBuffer qkt(cb_qkt);
+    acc.wait_front(unit_strip);
+    qkt.reserve_back(unit_strip);
+    reconfig_data_format_srca(cb_acc_strip);
+    pack_reconfig_data_format(cb_qkt);
+    pack_reconfig_l1_acc(0);
+    state_configure(cb_acc_strip, __builtin_LINE());
+    UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::NONE>(
+        true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/, cb_acc_strip)));
+    MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE>(cb_acc_strip)));
+    for (uint32_t i = 0; i < unit_strip; i += qkt_dest_tiles) {
+        const uint32_t n = (i + qkt_dest_tiles <= unit_strip) ? qkt_dest_tiles : (unit_strip - i);
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < n; ++j) {
+            UNPACK((llk_unpack_A<BroadcastType::NONE, false>(cb_acc_strip, i + j)));
+            MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE>(
+                j, cb_acc_strip)));
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) {
+            pack_tile<true>(j, cb_qkt, i + j);
+        }
+        tile_regs_release();
+    }
+    qkt.push_back(unit_strip);
+    acc.pop_front(unit_strip);
 }
 #endif
 
@@ -597,7 +761,11 @@ void kernel_main() {
     uint32_t straddle_q_tile = get_common_arg_val<uint32_t>(indexer_common::compute::StraddleQ);
     uint32_t straddle_jump_tiles = get_common_arg_val<uint32_t>(indexer_common::compute::StraddleJump);
 
+#ifdef INDEXER_SCORE_QK_T
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_k, cb_q, cb_qk);  // IL.1: in0 = k (srcB), in1 = q (srcA)
+#else
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_qk);
+#endif
 
     if constexpr (chunk_start_from_metadata) {
         // Consume the unconditional mailbox publication before the zero-work return.
@@ -613,8 +781,12 @@ void kernel_main() {
         return;
     }
 
+#ifdef INDEXER_SCORE_QK_T
+    qk_matmul_init_t(cb_k, cb_q, heads_per_dest_pass, 1, head_dim_tiles);
+#else
     matmul_block_init(
         cb_q, cb_k, 1 /*transpose k*/, 1 /*ct_dim*/, heads_per_dest_pass /*rt_dim*/, head_dim_tiles /*kt_dim*/);
+#endif
     CircularBuffer(cb_mask).wait_front(num_mask_tiles);  // never popped
     if constexpr (block_pool) {
         CircularBuffer(cb_scaler).wait_front(1);  // 1.0 reduce-MAX scaler, reused, never popped
@@ -837,6 +1009,12 @@ void kernel_main() {
                                 /*batches = q-rows */ q_tiles_per_unit));
                     }
                 } else {
+#ifdef INDEXER_SCORE_QK_T
+                    {
+                        IZ_SCOPE(Bmax);
+                        transpose_unit_to_bf16<unit_strip>();  // IL.1: S^T -> bf16 [q, k] tiles (pops the acc)
+                    }
+#endif
 #ifdef INDEXER_SCORE_BMAX_COMPUTE
                     {
                         IZ_SCOPE(Bmax);
@@ -845,7 +1023,11 @@ void kernel_main() {
                     }
 #endif
                     IZ_SCOPE(Until);
+#ifdef INDEXER_SCORE_QK_T
+                    compute_kernel_lib::untilize<k_tiles_per_unit, cb_qkt, cb_out_strip>(q_tiles_per_unit);
+#else
                     compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(q_tiles_per_unit);
+#endif
                 }
             }
 

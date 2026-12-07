@@ -352,8 +352,10 @@ ProgramDescriptor build_ring_program_descriptor_impl(
     make_cb(cb_k_arg, 2 * KC * Dt, k_fmt, k_tile);
     make_cb(cb_w_arg, Hi * QC, tt::DataFormat::Float16_b, bf16_tile);
     make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);
-    // cb_qk stages the batched relu(q.kT) strip for the gate-mul phase.
-    make_cb(cb_qk_arg, qk_col_batch * qk_batch_heads, acc_fmt, acc_tile);
+    // cb_qk stages the batched relu(q.kT) strip for the gate-mul phase (IL.1 qk_bf16: bf16 tiles).
+    const tt::DataFormat qk_fmt = args.qk_bf16 ? tt::DataFormat::Float16_b : acc_fmt;
+    const uint32_t qk_tile = args.qk_bf16 ? bf16_tile : acc_tile;
+    make_cb(cb_qk_arg, qk_col_batch * qk_batch_heads, qk_fmt, qk_tile);
     // cb_out_strip holds the untilized output, double-buffered (2*KC; no block-pool on the DSA path).
     make_cb(cb_out_strip_arg, 2 * KC, tt::DataFormat::Float16_b, bf16_tile);
     // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
@@ -436,6 +438,23 @@ ProgramDescriptor build_ring_program_descriptor_impl(
             make_tiles(cb_cmax_out, 2 * QC * KC);
             make_tiles(cb_cmax_tmp, QC * KC);  // the unit's written bf16 scores as tiles (the reduce's input)
         }
+    }
+    // IL.1 qk_transposed: the unit's masked S^T tiles transposed to bf16 [q, k] tiles (the untilize's and the block
+    // max's input). With the compute block max it is that path's bf16 tile buffer (cb_cmax_tmp); else its own.
+    TT_FATAL(
+        !args.qk_transposed || (KC == 1 && qk_col_batch == 1),
+        "indexer_score qk_transposed: k chunk 32 (the per-column head reduction) only; got KC {}",
+        KC);
+    uint32_t cb_qkt = cb_cmax_tmp;
+    if (args.qk_transposed && !cmax) {
+        cb_qkt = next_cb_index++;
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = QC * KC * bf16_tile,
+            .core_ranges = core_ranges,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_qkt),
+                .data_format = tt::DataFormat::Float16_b,
+                .page_size = bf16_tile}}}});
     }
 
     // Fused-op signal semaphores + consumer signaler (inlined init_fused_op against desc; MULTI). ring_size / rw
@@ -659,6 +678,14 @@ ProgramDescriptor build_ring_program_descriptor_impl(
     }
     if (keys_gathered) {  // PB.KR: every shard already in k (the gathered buffer): no arrival gate, no k_local read
         reader_kernel.defines.emplace_back("INDEXER_SCORE_KEYS_GATHERED", "1");
+    }
+    if (args.qk_transposed) {  // IL.1: S^T score tiles (q in srcA); the reader lays q / gates / masks out for them
+        reader_kernel.defines.emplace_back("INDEXER_SCORE_QK_T", "1");
+        compute_kernel.defines.emplace_back("INDEXER_SCORE_QK_T", "1");
+        compute_kernel.named_compile_time_args.emplace_back("cb_qkt", cb_qkt);
+        if (args.qk_lofi) {
+            compute_kernel.defines.emplace_back("INDEXER_SCORE_QK_LOFI", "1");
+        }
     }
     // IZ.1 diagnostic: per-phase cycle sums in the three kernels (kernels/indexer_score_zones.hpp), active only under
     // the device profiler; read when a program is built (clear the program cache to switch it within a process)

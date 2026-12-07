@@ -936,6 +936,7 @@ class GluedCall(OneCall):
                 key_compression_ratio=ix.ratio,
                 program_config=score_config(ix.score_cfg),  # (P1.6d)
                 compute_kernel_config=ix.score_ckc,
+                **ix.score_qk,  # IL.1: INDEXER_QK_LOFI
                 kv_len=max(clens),
                 seq_subshard_axis=TP_AXIS if ix.tp > 1 else None,
                 block_cyclic_sp_axis=SP_AXIS,
@@ -1161,6 +1162,7 @@ class GluedCall(OneCall):
                 # (P1.6d; GZ.1: keys gathered = no all-gather, no worker column: the same program in a region too)
                 program_config=score_config(ix.score_cfg_for(qc), gathered=gathered),
                 compute_kernel_config=ix.score_ckc,
+                **ix.score_qk,  # IL.1: INDEXER_QK_LOFI
                 kv_len=max(lens),
                 seq_subshard_axis=TP_AXIS if ix.tp > 1 else None,
                 block_cyclic_sp_axis=SP_AXIS,

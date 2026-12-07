@@ -187,6 +187,15 @@ void bind_indexer_score(nb::module_& mod) {
                 key tile): the 64 bytes at ((s * NB) + b) * 64 hold the max of query rows 32 s .. 32 s + 31's written
                 bf16 scores in keys [32 b, 32 b + 32), for the tiles each call writes; the rest untouched. Exact. No
                 block_max_pin / block_bias. ttnn.bringup.ds41.block_max_bf16(strip_major=True) turns it into [Sq, NB].
+            qk_transposed: optional bool (default False; bring-up fork, deepseek_v41_flash_d_p IL.1, k_chunk_size 32):
+                transposed score tiles S^T = k q^T (q in the FPU's srcA, the keys in srcB), the gates broadcast as
+                rows, transposed causal masks, one transpose of each masked score tile before the block max and the
+                untilize. The same output contract.
+            qk_lofi: optional bool (default False; needs qk_transposed): the qk matmul alone at LoFi (the gate
+                multiply keeps the compute config's fidelity). With q bfloat4_b and the keys bfloat8_b the products
+                equal HiFi2's (both operands fit LoFi's mantissa bits in this operand order).
+            qk_bf16: optional bool (default False): relu(q.k) staged as bf16 tiles (the reference's bf16 einsum)
+                instead of the accumulator format (fp32 under fp32 DEST): one bf16 rounding of each head's score.
 
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",
@@ -234,6 +243,9 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("lane_ranges") = std::vector<uint32_t>{},
         nb::arg("keys_gathered") = false,
         nb::arg("block_max_compute") = false,
+        nb::arg("qk_transposed") = false,
+        nb::arg("qk_lofi") = false,
+        nb::arg("qk_bf16") = false,
         nb::arg("full_mesh_outer_axis") = 0);
 }
 

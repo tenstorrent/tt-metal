@@ -2114,3 +2114,55 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - For the owner: an early read needs a contract change. Either the runner gets a second CQ and hands the runtime the
   input write's own completion event, or the runner pipelines forwards. Otherwise the b2b walls overstate serving by
   the synced prologue (1.8-3.5 ms a chunk).
+
+## IL.1 (perf, attempt 1, 2026-12-07): the ring indexer score as transposed tiles, its qk matmul at exact LoFi (INDEXER_QK_LOFI)
+
+- Bytes: meant to stay identical to the HiFi2 path (INDEXER_QK_FIDELITY=hifi2) with INDEXER_QK_LOFI=exact; =on adds
+  one bf16 rounding of each head's relu(q.k) (the reference's bf16 einsum), so on is NOT byte-identical by design.
+- Expected saving (before measuring), per 8192-token chunk = 3 plain score calls at 256 rows, vs today's committed
+  IL.0 (plain LoFi): IZ.1 measured plain LoFi + q 128 at 5681-6086 math cycles a tile, bound by the 32 fp32 relu packs;
+  bf16 packs halve the packer bytes (est. 4700-5200 cycles a tile): -0.3..-0.8 ms a call at 1024000 (-1..-2.4 ms a
+  chunk), -0.03..-0.06 at 131072 (-0.1..-0.2 ms a chunk). The exact (fp32 pack) form: ~IL.0's speed (same packer
+  bound) plus the transpose pass (~150 cycles a tile). Host: 0 (the same launches; two options on the same call).
+- Step 0 (FPU question, before kernel work; tests/perf/test_il1_fpu_order_probe.py, stock ttnn.matmul, no model):
+  integers exact in both bfp orientations: new order (k in srcB, q in srcA) LoFi == old order (q srcB, k srcA) HiFi2,
+  bit for bit, and == float64. With a power-of-two scale per 16-dim block (exponent spread): new LoFi == new HiFi2 bit
+  for bit, but new vs old order differ on 17347 / 262144 fp32 outputs (rel 3.3e-8; the new order is closer to float64:
+  9266 vs 18828 off). So the products are exact at LoFi in the new order; the FPU's in-tile fp32 sum order follows the
+  operand roles. Bit identity with the old HiFi2 path therefore holds only after the bf16 output rounding (fork test:
+  0 of 42M scores differ), not in fp32.
+- Check plan (iteration time): the fork check needs no model (tests/perf/test_il1_fork_check.py, held mesh: 0 loads);
+  the op probe at real shapes uses the held model's TtIndexer only (needs the model's indexer objects: dtypes, ring,
+  grid, key layout; BATCH_LAYERS executed = the layers 0-20 load the later model probe also uses).
+- What changed: fork ttnn.bringup.ds41.ring_indexer_score options qk_transposed / qk_lofi / qk_bf16 (native C++,
+  default off = the program unchanged; CHANGELOG / README / INDEX updated; tests/unit/test_qk_transposed.py). Model:
+  setting INDEXER_QK_LOFI (on = transposed + LoFi qk + fp32 relu tiles: byte-identical to INDEXER_QK_FIDELITY=hifi2;
+  bf16 = + bf16 relu tiles; off = the path before, INDEXER_QK_FIDELITY decides), call-time (hooks batch_call_settings
+  + batch_call_apply). tt/indexer.py qk_mode(), TtIndexer.score_qk (options a call), score_ckc (ATTN_FIDELITY while
+  on / bf16). Every ring-score call site passes **score_qk (TtIndexer.scores, packed_glued static + dynamic calls).
+  QK_LOFI kinds only (TtIndexer; candidate source and re-index layers unchanged).
+- Decisions, measured: (1) operand swap (K-30 bit budget): the products are exact at LoFi (FPU probe; fork test LoFi ==
+  HiFi2 transposed bit for bit). (2) The transposed tile is copied to bf16 by the unpacker's transpose into srcA, not
+  transpose_tile (fp32 unpack-to-DEST + DEST transpose on the math thread): same bytes, cheaper. (3) Gates: a word-pair
+  row expansion in the reader (the first, per-element version made compute wait +270 cycles a tile at 131k). (4) A
+  4-deep key CB measured no change (reverted). (5) on = fp32 relu tiles: bf16 relu tiles measured no speed-up (LoFi is
+  unpacker-bound, DS41-542) and move bytes; the brief's packer-bound premise (IZ.1, DS41-520) did not hold.
+- Bytes: on == HiFi2 path: op 0 / 4.2e9 score bytes and 0 block-max bytes at 1M (0 / 570M at 131k), model 0 / 21 layers
+  in 16 cells, stress 0, 0 builds (tests/perf/test_il1_model_probe.py IL1_OFF=hifi2). Determinism: equal bytes twice.
+- Probe (results/probes/IL.1.json, pays): owner criterion "bit-identical to HiFi2 and not slower than IL.0": device span
+  1M -2..-3.5 %, 131k +0..+4 % (zones); model layers 0-20 device-clock end stamps 1M -0.14..-1.3 ms a chunk in 6 of 8
+  cells (+0.2 / +0.35 in 4x1792s), 131k within +-0.3. Report: results/IL.1_report.md.
+- Gotchas: (a) the resident runner shares only model test files: the fork test runs through the wrapper
+  tests/perf/test_il1_fork_check.py (as IZ.1). (b) The zones probe needs the device profiler at the open, so it ran on
+  the safe runner (own open; the resident refuses TT_METAL_* variables) and the resident then yielded: start it again.
+  (c) The HS3-based model probe needs another model than BATCH_LAYERS executed op probes (F269: a fresh process, a
+  second load). (d) MATH_FIDELITY exists only in the math / unpack threads' builds: a per-op fidelity is a macro used
+  inside MATH(...) (compute_indexer_score.cpp QK_FIDELITY). (e) A CPU bfp rounding model can disagree with the device's
+  by a step on both device paths alike: anchor byte checks on the device's other path.
+- Per-chunk values (rule 20): none touched. The options are program attributes from a setting (hashed; both values'
+  programs built once a load); no runtime args added, no host tables, no new launches.
+- Core map (rule 18): ring_indexer_score unchanged per role: the score (matmul) cores within max_grid 11 x 10 = 110,
+  the gather workers past it or none with keys_gathered.
+- Re-run: results/IL.1_report.md "Re-run"; accuracy `PYTHONPATH=$PWD python -m models.demos.common.bringup.orchestrator
+  measure --task IL.1 --part test`; gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IL.1 --spec
+  $BRINGUP_SPEC --check`.

@@ -84,6 +84,12 @@ def qk_lofi() -> bool:
     return settings.get("INDEXER_QK_FIDELITY") == "lofi"
 
 
+def qk_mode() -> str:
+    """INDEXER_QK_LOFI (IL.1, read per call): the plain indexers' transposed exact-LoFi ring score ("on": fp32 relu
+    tiles, bit-identical to the HiFi2 path; "bf16": bf16 relu tiles; "off": the path before)."""
+    return settings.get("INDEXER_QK_LOFI")
+
+
 def score_qchunk(sq: int, wide: bool = True, cap: int = Q_CHUNK) -> int:
     """The score's q work unit for ``sq`` query rows a chip: the largest multiple of 32 <= the cap that divides sq
     (indexer_score: whole q chunks; DS41-117), the cap INDEXER_QCHUNK256's at 256 rows (IQ.1) where ``wide`` (the
@@ -314,7 +320,8 @@ class TtIndexer:
     # IQ.1 (INDEXER_QCHUNK256): this kind's score takes q chunk 128 at 256 rows a chip (110 score cores; measured
     # -1.21..-1.24 ms a call at 1024000, -0.18 at 131072, bit-identical: tests/perf/test_iq1_qchunk_probe.py)
     QCHUNK256 = True
-    # IL.0 (INDEXER_QK_FIDELITY): this kind's ring score at LoFi (IZ.1 measured the plain indexer's config only)
+    # IL.0 (INDEXER_QK_FIDELITY): this kind's ring score at LoFi (IZ.1 measured the plain indexer's config only); IL.1
+    # (INDEXER_QK_LOFI): its transposed exact-LoFi score
     QK_LOFI = True
 
     def __init__(
@@ -666,6 +673,7 @@ class TtIndexer:
             key_compression_ratio=self.ratio,
             program_config=score_config(self.score_cfg),  # P1.6d: the gather workers past the matmul cap
             compute_kernel_config=self.score_ckc,
+            **self.score_qk,  # IL.1: INDEXER_QK_LOFI
             kv_len=kv_len,
             seq_subshard_axis=TP_AXIS if self.tp > 1 else None,
             block_cyclic_sp_axis=SP_AXIS,
@@ -695,8 +703,21 @@ class TtIndexer:
 
     @property
     def score_ckc(self):
-        """The ring score's compute config at this call (IL.0: INDEXER_QK_FIDELITY=lofi -> LoFi on QK_LOFI kinds)."""
+        """The ring score's compute config at this call (IL.0: INDEXER_QK_FIDELITY=lofi -> LoFi on QK_LOFI kinds; IL.1:
+        INDEXER_QK_LOFI on / bf16 -> ATTN_FIDELITY, the op runs the qk matmul alone at LoFi: ``score_qk``)."""
+        if self.QK_LOFI and qk_mode() != "off":
+            return self._score_ckc_hifi
         return self._score_ckc_lofi if self.QK_LOFI and qk_lofi() else self._score_ckc_hifi
+
+    @property
+    def score_qk(self) -> dict:
+        """The ring score's IL.1 options at this call (INDEXER_QK_LOFI on QK_LOFI kinds): transposed score tiles with
+        the qk matmul at LoFi (exact products), relu tiles fp32 ("on": the HiFi2 path's bytes) or bf16 ("bf16");
+        {} = the path before."""
+        m = qk_mode() if self.QK_LOFI else "off"
+        if m == "off":
+            return {}
+        return dict(qk_transposed=True, qk_lofi=True, qk_bf16=m == "bf16")
 
     @property
     def score_cfg(self):

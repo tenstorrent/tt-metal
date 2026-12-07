@@ -32,3 +32,30 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
   7.4 %, block max 7 % (1M); timers cost +1.3..+1.8 % of the span.
 - Files: device/kernels/indexer_score_zones.hpp, device/kernels/{compute,reader,writer}_indexer_score.cpp,
   device/ring_indexer_score_dsa_program_factory.cpp.
+
+### Transposed score tiles, the qk matmul at exact LoFi, bf16 relu tiles (IL.1)
+- What: ring op options `qk_transposed`, `qk_lofi`, `qk_bf16` (default False: the program unchanged; hashed).
+  qk_transposed: S^T = k q^T tiles (matmul_block in0 = keys -> srcB, in1 = q -> srcA, ct_dim = heads a DEST pass); the
+  reader lays a q row out [Dt][heads] (define INDEXER_SCORE_QK_T), expands each gate column into the first row of a
+  tile (row-broadcast gate multiply, MAC into DEST as the column form), builds transposed causal masks; compute copies
+  each masked fp32 S^T tile to a bf16 [q, k] tile (unpacker transpose into srcA + datacopy + bf16 pack: the untilize's
+  conversions) into a new CB (or the block max's bf16 tile CB), which the block max and the untilize read.
+  qk_lofi (needs qk_transposed): the qk matmul's LLK init / MOP at LoFi (define INDEXER_SCORE_QK_LOFI), the rest at the
+  compute config's fidelity. qk_bf16: cb_qk bf16. Refusals: qk_lofi without qk_transposed; qk_transposed off the fused
+  ring DSA score or with k_chunk_size != 32.
+- Why: deepseek_v41_flash_d_p IL.1 (overseer, IZ.1 fix 2; owner: scores bit-identical to the HiFi2 path at LoFi
+  speed). In the default order the keys sit in srcA, which keeps 4 explicit mantissa bits at LoFi (K-30): plain LoFi
+  (IL.0) truncates them (rel 3.9e-2). With q in srcA both operands fit LoFi.
+- Bit identity: tests/unit/test_qk_transposed.py (8x4 held mesh via the model's tests/perf/test_il1_fork_check.py,
+  bfp4 q / bfp8 keys, ratio 2 q 128 / ratio 2 q 32 / ratio 1 q 64, 4 starts, 32 chips): qk_lofi == HiFi2 transposed bit
+  for bit; transposed vs the default call: 0 of 42M scores differ, the same -inf positions; block maxes == torch's max of
+  the written scores; deterministic. Model shapes (tests/perf/test_il1_qk_probe.py, 131072 / 1024000): 0 bytes differ
+  from the default HiFi2 call, scores and block maxes. FPU note (tests/perf/test_il1_fpu_order_probe.py): with an
+  exponent spread the fp32 in-tile sums of the two operand orders differ in the last bit (17347 / 262144, rel 3.3e-8);
+  only bf16 outputs are equal.
+- Measured: README Measured (qk_transposed). The default path: check_block_max_compute on the 8x4 held mesh, exact.
+- Core map (rule 18): unchanged: the score (matmul) cores within max_grid (11 x 10 = 110 on the Galaxy), the gather
+  workers past it (or none with keys_gathered); one more bf16 CB of QC x KC tiles a core without block_max_compute.
+- Needed by: deepseek_v41_flash_d_p IL.1 (INDEXER_QK_LOFI).
+- Files: device/indexer_score_device_operation{.cpp,.hpp,_types.hpp}, device/ring_indexer_score_dsa_program_factory.cpp,
+  device/kernels/{compute,reader}_indexer_score.cpp, indexer_score_nanobind.cpp, tests/unit/test_qk_transposed.py.

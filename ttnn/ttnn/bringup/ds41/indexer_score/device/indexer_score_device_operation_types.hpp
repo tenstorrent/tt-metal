@@ -242,6 +242,16 @@ struct operation_attributes_t {
     // (strip * NB + logical key tile) * 64. Exact (the same bf16 values as the writer path's fp32 maxes). No pin, no
     // bias. HASHED.
     bool block_max_compute{false};
+    // Bring-up fork options (DeepSeek-V4.1 IL.1, INDEXER_QK_LOFI; default false = the program unchanged), fused ring,
+    // k chunk 32 only. qk_transposed: transposed score tiles S^T = k q^T (matmul in0 = k -> srcB, in1 = q -> srcA,
+    // the gates as row-broadcast tiles, transposed causal masks; each masked fp32 S^T tile is transposed once into a
+    // bf16 [q, k] tile that the block max and the untilize read). qk_lofi (needs qk_transposed): the qk matmul alone
+    // at LoFi (the gate MAC keeps the compute config's fidelity): q (bfp4, <= 2 explicit mantissa bits) fits srcA's 4,
+    // the keys (bfp8, <= 6) srcB's 6, so the products equal HiFi2's (K-30). qk_bf16: relu(q.k) packed bf16 into
+    // cb_qk (the reference's own bf16 einsum) instead of the accumulator format. HASHED.
+    bool qk_transposed{false};
+    bool qk_lofi{false};
+    bool qk_bf16{false};
     // The (stripes, per-stripe chunk) pair the invP remap decodes with; the product is the global chunk either way.
     uint32_t key_stripes() const { return block_cyclic.has_value() ? block_cyclic->sp * key_stripe_split : 1; }
     uint32_t key_stripe_chunk() const {

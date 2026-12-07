@@ -710,6 +710,19 @@ TABLE = {
         "serves both). IZ.1: 256 rows q chunk 128 0.943 -> 0.836 ms a call at 131072, 6.414 -> 5.228 at 1024000. "
         "hifi2 = the path before (ATTN_FIDELITY, tt/common.attn_compute_config)",
     ),
+    "INDEXER_QK_LOFI": Setting(
+        "on",
+        ("on", "bf16", "off"),
+        "IL.1 (overseer 2026-12-06, IZ.1 fix 2; owner: scores bit-identical to the HiFi2 path at LoFi speed): the plain "
+        "indexers' ring score (TtIndexer only, as IL.0) as transposed score tiles S^T = k q^T: q (bfp4) in the FPU's "
+        "srcA, the keys (bfp8) in srcB, so the qk matmul runs LoFi with every product exact (K-30), the gate multiply "
+        "at ATTN_FIDELITY (fork options qk_transposed + qk_lofi of ttnn.bringup.ds41.ring_indexer_score). on = "
+        "relu(q.k) staged fp32 as before: scores and block maxes bit-identical to INDEXER_QK_FIDELITY=hifi2 (op probe "
+        "at 131072 / 1024000: 0 bytes differ); bf16 = staged bf16 (qk_bf16, the reference's bf16 einsum, "
+        "ds41_ref.py:999-1003: one bf16 rounding a head, no measured speed-up: LoFi is unpacker-bound, IL.1 zones); "
+        "off = the path before (INDEXER_QK_FIDELITY decides). Read per call (call-time, bringup/hooks.py "
+        "batch_call_settings)",
+    ),
     "INDEXER_BLOCK_SELECT": Setting(
         "on",
         ("on", "off"),

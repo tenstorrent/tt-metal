@@ -1972,3 +1972,27 @@ Why on loses (inferred from the waits, not isolated with a GIL trace): off alrea
 that is mostly GIL-free (numba hash, C++ gather). on adds Python steps to the worker (event wait, to_torch, torch
 index ops, next_tail). Each one gives up the GIL and must take it back while the main thread runs layer 0's launches.
 Lesson: a worker job that must not slip should be submitted with every Python step already done on the main thread.
+
+## q in srcA makes the indexer score's LoFi qk matmul exact (bytes = HiFi2's); LoFi is then unpacker-bound
+
+IL.1 (2026-12-07), ttnn.bringup.ds41.ring_indexer_score options qk_transposed / qk_lofi / qk_bf16
+(results/IL.1_report.md). Zones probe (tests/perf/test_iz1_score_zones.py, variants xt = transposed + LoFi + fp32
+relu tiles, xb = + bf16 relu tiles), 256 rows q 128, cycles a score tile on the unpacker (TRISC_0) at 1024000:
+
+| form | loop | qk matmul | gate MAC | key wait | q / gate wait | block max / transpose |
+|---|---|---|---|---|---|---|
+| IL.0 plain LoFi | 6051 | 2921 | 1505 | 729 | 76 | 167 |
+| transposed LoFi, fp32 relu | 5860 | 2900 | 1558 | 540 | 73 | 170 |
+| transposed LoFi, bf16 relu | 5898 | 2878 | 1502 | 652 | 73 | 172 |
+
+The packer's relu scope (2730 cycles, fp32 or bf16) is mostly a wait on math, which waits on the unpacker: 160 tile
+unpacks a score tile for 128 tile matmuls (per DEST pass of 4 heads: Dt x (1 key + 4 q)), ~18 cycles each, against
+LoFi's 16 cycles a tile matmul; the gate MAC is 32 standard broadcast multiplies a tile (~47 unpacker cycles each,
+call overhead dominated: the row form costs what the column form did). What would cut the unpacker: 2 key columns a
+unit (k chunk 64, rt 2 x ct 2 heads a DEST pass: 128 instead of 160 tile unpacks) and a blocked row-broadcast MAC that
+loads a gate tile once for both columns; IS.1 measured k chunk 64 slower at HiFi2, so it needs its own probe.
+
+First cut of the transpose used transpose_tile (fp32: unpack to DEST + a 32-bit DEST transpose on the math thread): the
+same bytes, slower; the unpacker's transpose into srcA (the bf16 path) gives the untilize's conversions and costs ~80
+unpacker cycles a tile. The reader's first row-gate expansion (per-element index math) made compute wait +270 cycles a
+tile at 131072 (QWait 594 vs 327); the word-pair form is below IL.0's (288).

@@ -166,6 +166,11 @@ ttnn::Tensor ring_indexer_score_dsa(
     bool keys_gathered = false,
     // Bring-up fork (PB.FBM): block maxes on the compute kernel (operation_attributes_t::block_max_compute).
     bool block_max_compute = false,
+    // Bring-up fork (IL.1): transposed score tiles / the qk matmul at LoFi / bf16 relu tiles
+    // (operation_attributes_t::qk_transposed / qk_lofi / qk_bf16).
+    bool qk_transposed = false,
+    bool qk_lofi = false,
+    bool qk_bf16 = false,
     // cluster_axis=None only: the mesh axis outermost in the K-ownership / causal rank order. 0 = row-major,
     // 1 = column-major. Pass the SP axis when Q, K and the cache are SP-major.
     uint32_t full_mesh_outer_axis = 0);

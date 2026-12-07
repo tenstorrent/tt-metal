@@ -260,11 +260,43 @@ inline void fill_compressed_causal_mask_tile(Noc noc, uint32_t tile_id) {
     }
 }
 
+#ifdef INDEXER_SCORE_QK_T
+/** bf16 element (row, col) of a tile at `ptr` := v (faces row-major, rows within a face row-major; an even element
+ *  is a word's low half). 32-bit accesses only. */
+inline void tile_bf16_set(volatile tt_l1_ptr uint32_t* ptr, uint32_t row, uint32_t col, uint32_t v) {
+    using namespace tt::constants;
+    const uint32_t idx =
+        ((row / FACE_HEIGHT) * 2 + col / FACE_WIDTH) * FACE_HW + (row % FACE_HEIGHT) * FACE_WIDTH + (col % FACE_WIDTH);
+    const uint32_t shift = (idx % 2) * 16;
+    ptr[idx / 2] = (ptr[idx / 2] & ~(0xFFFFu << shift)) | (v << shift);
+}
+
+/** IL.1 (qk_transposed): the partial causal mask of fill_compressed_causal_mask_tile, transposed for S^T tiles (rows
+ *  = keys, columns = queries): key row j of query column i is -inf where j >= residue + (i + 1) / ratio. */
+inline void fill_compressed_causal_mask_tile_t(Noc noc, uint32_t tile_id) {
+    fill_tile_zeros<bf16_tile_bytes>(noc, cb_mask, tile_id);
+    CircularBuffer cb(cb_mask);
+    volatile tt_l1_ptr uint32_t* ptr =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb.get_write_ptr() + tile_id * bf16_tile_bytes);
+    const uint32_t residue = tile_id * (tt::constants::TILE_WIDTH / key_compression_ratio);
+    for (uint32_t col = 0; col < tt::constants::TILE_WIDTH; ++col) {
+        const uint32_t first_masked = residue + (col + 1) / key_compression_ratio;
+        for (uint32_t row = first_masked; row < tt::constants::TILE_HEIGHT; ++row) {
+            tile_bf16_set(ptr, row, col, 0xFF80u);
+        }
+    }
+}
+#endif
+
 inline void build_mask_tiles(Noc noc) {
     CircularBuffer cb(cb_mask);
     cb.reserve_back(num_mask_tiles);
     for (uint32_t tile_id = 0; tile_id < key_compression_ratio; ++tile_id) {
+#ifdef INDEXER_SCORE_QK_T
+        fill_compressed_causal_mask_tile_t(noc, tile_id);
+#else
         fill_compressed_causal_mask_tile(noc, tile_id);
+#endif
     }
     fill_neginf_tile<bf16_tile_bytes>(cb_mask, /*tile_id=*/key_compression_ratio);
     cb.push_back(num_mask_tiles);
@@ -275,6 +307,18 @@ inline void build_mask_tiles(Noc noc) {
  *  q page layout is [Hi][q_len_tiles][head_dim_tiles]. */
 template <typename QAcc>
 inline uint32_t read_q_row_into(Noc noc, const QAcc& q_acc, uint32_t ptr, uint32_t q_row_abs, uint32_t first_head) {
+#ifdef INDEXER_SCORE_QK_T
+    // IL.1 (qk_transposed): q is the matmul's in1 with one column tile a head, so a row is laid out [Dt][HG] (the
+    // heads of one dim tile adjacent); the same pages
+    for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
+        for (uint32_t head = first_head; head < first_head + heads_per_group; ++head) {
+            const uint32_t page = head * q_len_tiles * head_dim_tiles + q_row_abs * head_dim_tiles + dim_tile;
+            noc.async_read(q_acc, CoreLocalMem<uint32_t>(ptr), q_tile_bytes, {.page_id = page}, {});
+            ptr += q_tile_bytes;
+        }
+    }
+    return ptr;
+#endif
     for (uint32_t head = first_head; head < first_head + heads_per_group; ++head) {
         const uint32_t base = head * q_len_tiles * head_dim_tiles + q_row_abs * head_dim_tiles;
         for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
@@ -342,6 +386,55 @@ inline void fill_w_group_const() {
 // Prepare gate columns after the first K read so their local preparation overlaps QK matmul.
 // The weight row multicast must still complete before any column multicast or fabric wait.
 inline void expand_w_group() {
+#ifdef INDEXER_SCORE_QK_T
+    // IL.1 (qk_transposed): each (row, head) gate tile holds w[0..31, h] in its first row (face 0: queries 0-15,
+    // face 1: 16-31), the row-broadcast operand of the S^T gate multiply. A head pair at a time from 32-bit words (word
+    // (r, pair) = w[r, h] | w[r, h + 1] << 16): 32 loads, 16 stores a head. Backward like the column form: every
+    // destination is at or after its source tile, and a pair's 32 source words are read before its rows are written.
+    {
+        using namespace tt::constants;
+        constexpr uint32_t bf16_per_word = sizeof(uint32_t) / sizeof(uint16_t);
+        constexpr uint32_t face_row_words = FACE_WIDTH / bf16_per_word;
+        constexpr uint32_t face_words = FACE_HW / bf16_per_word;
+        constexpr uint32_t head_tiles_t = (num_heads + TILE_WIDTH - 1) / TILE_WIDTH;
+        CircularBuffer gates(cb_w);
+        const uint32_t addr = gates.get_write_ptr();
+        for (uint32_t row_end = q_tiles_per_unit; row_end > 0; --row_end) {
+            const uint32_t q_row = row_end - 1;
+            for (uint32_t tile_end = head_tiles_t; tile_end > 0; --tile_end) {
+                const uint32_t ht = tile_end - 1;
+                auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                    addr + (q_row * head_tiles_t + ht) * bf16_tile_bytes);
+                const uint32_t heads_in_tile = std::min<uint32_t>(TILE_WIDTH, num_heads - ht * TILE_WIDTH);
+                for (uint32_t pair_end = (heads_in_tile + 1) / 2; pair_end > 0; --pair_end) {
+                    const uint32_t h = 2 * (pair_end - 1);
+                    // the pair's column word in each row: faces 0 / 1 (rows 0-15), 2 / 3 (rows 16-31)
+                    const uint32_t col_word = (h / FACE_WIDTH) * face_words + (h % FACE_WIDTH) / bf16_per_word;
+                    uint32_t col[TILE_HEIGHT];
+                    for (uint32_t r = 0; r < FACE_HEIGHT; ++r) {
+                        col[r] = src[col_word + r * face_row_words];
+                        col[FACE_HEIGHT + r] = src[2 * face_words + col_word + r * face_row_words];
+                    }
+                    auto* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        addr + (q_row * num_heads + ht * TILE_WIDTH + h) * bf16_tile_bytes);
+                    const bool second = h + 1 < heads_in_tile;
+                    auto* d1 = d0 + (bf16_tile_bytes / sizeof(uint32_t));
+                    for (uint32_t j = 0; j < TILE_HEIGHT / 2; ++j) {
+                        const uint32_t a = col[2 * j], b = col[2 * j + 1];
+                        // queries 2j, 2j + 1: face 0's first row (j < 8), else face 1's
+                        const uint32_t w = j < face_row_words ? j : face_words + (j - face_row_words);
+                        d0[w] = (a & 0xFFFFu) | (b << 16);
+                        if (second) {
+                            d1[w] = (a >> 16) | (b & 0xFFFF0000u);
+                        }
+                    }
+                }
+            }
+        }
+        gates.push_back(w_group_tiles);
+        return;
+    }
+#endif
     constexpr uint32_t head_tiles = (num_heads + tt::constants::TILE_WIDTH - 1) / tt::constants::TILE_WIDTH;
     using namespace tt::constants;
     constexpr uint32_t bf16_per_word = sizeof(uint32_t) / sizeof(uint16_t);

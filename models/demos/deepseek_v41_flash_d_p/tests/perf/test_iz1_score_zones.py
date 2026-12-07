@@ -131,8 +131,9 @@ class Case:
         }
         self.num_links = 2 if mesh.arch() == ttnn.Arch.BLACKHOLE else 1
 
-    def call(self, fidelity="HiFi2", qc=32):
-        """The model's call (HiFi2, q chunk 32); ``fidelity`` / ``qc`` the candidate configs (IZ.1 ranking)."""
+    def call(self, fidelity="HiFi2", qc=32, qk=None):
+        """The model's call (HiFi2, q chunk 32); ``fidelity`` / ``qc`` the candidate configs (IZ.1 ranking); ``qk`` the
+        IL.1 options (qk_transposed / qk_lofi / qk_bf16)."""
         sems = self.sems[self.ncall % 2]
         self.ncall += 1
         return ttnn.bringup.ds41.ring_indexer_score(
@@ -153,6 +154,7 @@ class Case:
             block_cyclic_sp_axis=0,
             block_cyclic_chunk_local=self.w,
             natural_query_blocks=True,
+            **(qk or {}),
             **self.ep,
         )
 
@@ -162,10 +164,14 @@ class Case:
 
 
 def _variant(v: str) -> dict:
-    """off | on (the phase timers) | tokens joined by '+': lofi (MathFidelity.LoFi), qc64 / qc128 (q_chunk_size)."""
+    """off | on (the phase timers) | tokens joined by '+': lofi (MathFidelity.LoFi), qc64 / qc128 (q_chunk_size), xt
+    (IL.1: qk_transposed + qk_lofi at HiFi2, relu tiles fp32), xb (xt + qk_bf16)."""
     toks = set(v.split("+"))
     qc = 128 if "qc128" in toks else (64 if "qc64" in toks else 32)
-    return dict(zones="on" in toks, fidelity="LoFi" if "lofi" in toks else "HiFi2", qc=qc)
+    qk = None
+    if "xt" in toks or "xb" in toks:
+        qk = dict(qk_transposed=True, qk_lofi=True, qk_bf16="xb" in toks)
+    return dict(zones="on" in toks, fidelity="LoFi" if "lofi" in toks else "HiFi2", qc=qc, qk=qk)
 
 
 def _last_chip(t, kv_len):
@@ -316,7 +322,7 @@ def test_iz1_score_zones():
                 label = f"{sq}@{pos} {v}"
                 meta[label] = dict(sq=int(sq), pos=int(pos), kv_len=case.kv_len, t=case.t, block=case.block, variant=v)
                 for k in range(warm + calls):
-                    o = case.call(var["fidelity"], var["qc"])
+                    o = case.call(var["fidelity"], var["qc"], var["qk"])
                     ttnn.synchronize_device(mesh)
                     if k == warm + calls - 1 and not var["zones"]:
                         sc = _last_chip(o, case.kv_len)

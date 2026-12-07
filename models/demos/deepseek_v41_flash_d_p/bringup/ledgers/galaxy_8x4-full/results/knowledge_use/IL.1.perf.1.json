@@ -1,0 +1,124 @@
+{
+ "used": [
+  {
+   "id": "K-30",
+   "how": "the operand swap: q (bfp4, <= 2 explicit bits) in srcA (4 at LoFi), keys (bfp8, <= 6) in srcB (6): products exact at LoFi; also the gate in srcB keeps 6 bits at HiFi2, which sized the fork test's fp32-path bound",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-520",
+   "how": "the starting point: plain LoFi truncates the keys in srcA; the fix it names (q in srcA, bf16 relu tiles, q chunk 128) is what was built, bf16 kept as a setting value",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-525",
+   "how": "reused IL.0's op probe method (key order decoded on the device) for the top-512 accuracy at real shapes",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-389",
+   "how": "the transposed bf16 tile is made with the untilize's unpack / pack conversions so the block max (reduced from it) equals the written scores; checked bytewise",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-522",
+   "how": "block-max strips compared as bytes over the same persistent buffer",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-523",
+   "how": "the model probe wrapper imports test_skip_positions / test_packed_walls / test_section_jitter before patching packed_common.switch",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-519",
+   "how": "probed at the shipped q chunk 128 / 110 score cores (256 rows)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-505",
+   "how": "judged speed by device-clock stamps and device spans with the sync walls, not rt device ms alone",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-530",
+   "how": "did not read the noisy back-to-back pair walls as a regression; used the seeded-order sync walls and stamps",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-520",
+   "evidence": "IL.1 zones (known_issues_detail.md DS41-542): with q in srcA and bf16 relu tiles LoFi is unpacker-bound (qk unpack ~2870 + gate-MAC unpack ~1500 cycles a tile), not bound by the relu packs: bf16 relu 5115 vs fp32 5116 us a call at 1M. IZ.1_report fix 2's -1.9 ms a call estimate does not hold.",
+   "cited": true
+  },
+  {
+   "id": "K-30",
+   "evidence": "'in-tile partial sums round to ~TF32' does not hold for bfp4 x bfp8 integer operands: sums up to 2^17 (17 significant bits) came out exact vs float64 in both operand orders at LoFi and HiFi2 (tests/perf/test_il1_fpu_order_probe.py); with an exponent spread the fp32 last bits depend on the operand roles (DS41-543).",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "which FPU thread bounds a LoFi matmul whose operands are low-bit tiles (the unpacker at ~18 cycles a tile vs 16 for a LoFi tile matmul): a perf_guide line on unpacker-bound LoFi",
+  "the resident runner shares only model test files: a fork unit test needs a model-side wrapper to run on the held mesh"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "nothing padded or duplicated: the transposed path keeps the op's shapes (k chunk 32, q chunk 128, 32 heads); the extra work is one bf16 copy of each score tile, and the 4-deep key CB that measured nothing was reverted"
+  }
+ ],
+ "cited_only": [
+  "DS41-542",
+  "DS41-543"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IL.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T05:40:02",
+  "head": "dc143dbb084",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues_detail.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IL.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IL.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IL.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/IL.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_fork_check.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_fpu_order_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_qk_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/README.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/reader_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/indexer_score_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_qk_transposed.py"
+  ]
+ }
+}

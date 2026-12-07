@@ -126,6 +126,16 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   `tests/unit/test_block_max_compute.py`; a reduce straight from the fp32 accumulator was 1 ulp low, DS41-389). No pin / bias. `ttnn.bringup.ds41.block_max_bf16(strip_major=True)`
   turns the output into `[Sq, NB]`. Hashed; works in the single, ranges and keys_gathered forms.
 
+- `qk_transposed`, `qk_lofi`, `qk_bf16` (ring op, fork, opt-in, default False; deepseek_v41_flash_d_p IL.1; k chunk 32
+  only): `qk_transposed` scores transposed tiles S^T = k q^T (matmul in0 = the keys -> srcB, in1 = q -> srcA, q read
+  into L1 as [Dt][heads] a row; the gates broadcast as rows, the reader expanding each gate column into a tile's first
+  row; transposed causal masks), then copies each masked fp32 S^T tile once to a bf16 [q, k] tile (the unpacker
+  transposes it into srcA: the conversions the untilize applies) that the block max (`block_max_compute`) and the
+  untilize read. `qk_lofi` (needs `qk_transposed`) runs the qk matmul alone at LoFi (the gate multiply keeps the
+  compute config's fidelity): with q bfloat4_b (<= 2 explicit mantissa bits, srcA keeps 4) and keys bfloat8_b (<= 6,
+  srcB keeps 6) every product is exact (K-30), so LoFi == HiFi2 in this order bit for bit. `qk_bf16` stages relu(q.k)
+  as bf16 tiles (one bf16 rounding a head). Hashed.
+
 ## Diagnostics
 - Phase timers (IZ.1): env `DS41_INDEXER_SCORE_ZONES=1` (diagnostic, read when the program is built: clear the program
   cache to switch it in a process) under the device profiler (`TT_METAL_DEVICE_PROFILER=1`) adds `INDEXER_SCORE_ZONES`
@@ -135,6 +145,13 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
 - Measured (8x4, IZ.1, HiFi2 + fp32 DEST, q 32 x k 32, bfp4 q, bfp8 keys): ~6900-7000 cycles a 32 x 32 score tile
   (math: qk matmul ~3990 = the HiFi2 floor, gate MAC ~1300, mode sets ~510, block max ~500 at the 1M block path);
   256 query rows a chip light 88 of 110 cores at q chunk 32 (8 groups); q chunk 128 lights 110, bit-identical.
+
+- `qk_transposed` + `qk_lofi` (8x4, IL.1, 256 rows q 128, model call: bfp4 q, bfp8 keys, HiFi2 + fp32 DEST): scores and
+  block maxes byte-identical to the default HiFi2 call at 131072 and 1024000 (0 of 4.2e9 bytes differ; the FPU's
+  fp32 in-tile sum order follows the operand roles, rel ~3e-8, but no bf16 output moves on the tested data). Device
+  span (IZ.1 zones probe, slowest chip): 131072 hifi2 932 / plain LoFi 828-839 / transposed LoFi 843-867 us,
+  1024000 6412 / 5232-5306 / 5116-5145 us. At LoFi the unpacker is the bound (qk unpack ~2870, gate-MAC unpack
+  ~1500 cycles a score tile), not the relu packs: `qk_bf16` measured no gain (5115 vs 5116 us at 1M).
 
 ## Limits
 - fp32 DEST: DSA only (not MSA, not block pooling); `dst_full_sync_en` must stay False.
@@ -149,6 +166,7 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
 - Known source-test divergence: `test_indexer_score_rejects_fp32_dest_acc` fails on the fork by design (`tests/source.yaml`).
 - #65125's one program per mesh: not for `lane_rows` / `lane_ranges` calls (one program per chip, as before: their
   override patches one device's lane values a program).
+- `qk_transposed`: fused ring DSA score with k_chunk_size 32 (the per-column head reduction; KC == 1) only.
 - `lane_ranges`: fused ring + natural_query_blocks, no lane_rows / natural_query_lane / cache slot / metadata
   tensors; every buffer one capacity (k's / k_local's shape, as the lanes ring: DS41-328); ranges whole q chunks; key
   multicast off (each core reads its keys: ~8 x the K DRAM reads of a 8-row column at 8x4, small next to the gather).
@@ -165,7 +183,7 @@ logits = ttnn.bringup.ds41.ring_indexer_score(
     natural_query_blocks=True,
 )  # models/demos/deepseek_v41_flash_d_p/tt/indexer.py
 ```
-Tests: `tests/test_indexer_score.py` (model cases, `tests/cases.py`), `tests/unit/test_fp32_dest.py`,
+Tests: `tests/test_indexer_score.py` (model cases, `tests/cases.py`), `tests/unit/test_qk_transposed.py`, `tests/unit/test_fp32_dest.py`,
 `tests/unit/test_key_stride.py`, `tests/unit/test_key_stride_ring.py`, `tests/unit/test_natural_query_blocks.py`,
 `tests/unit/test_natural_query_rows.py` (BRINGUP_TEST_MESH), source tests via `tests/source.yaml`.
 
