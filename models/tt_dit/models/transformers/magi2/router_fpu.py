@@ -256,8 +256,14 @@ def router_logits_fk(x_heads: ttnn.Tensor, gate: ttnn.Tensor, bias: ttnn.Tensor 
                                                 ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     out = mk()
     out2 = mk() if bias is not None else None
-    io = [x_heads] + ([] if kin else [kt]) + [gk] + ([bias] if bias is not None else []) + [out] + (
-        [out2] if bias is not None else [])
+    io = (
+        [x_heads]
+        + ([] if kin else [kt])
+        + [gk]
+        + ([bias] if bias is not None else [])
+        + [out]
+        + ([out2] if bias is not None else [])
+    )
     key = (id(device), h, rp, d, e, wx, wg, depth, group, eg, gr, bias is not None, kin)
     hit = _KPROG.get(key)
     if hit is None:
@@ -322,7 +328,8 @@ def router_logits_fk(x_heads: ttnn.Tensor, gate: ttnn.Tensor, bias: ttnn.Tensor 
         hit = _KPROG[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
     kernels[0].common_runtime_args = [x_heads.buffer_address(), kt.buffer_address(), gk.buffer_address()] + (
-        [bias.buffer_address()] if bias is not None else [])
+        [bias.buffer_address()] if bias is not None else []
+    )
     kernels[1].common_runtime_args = [out.buffer_address()] + ([out2.buffer_address()] if bias is not None else [])
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash

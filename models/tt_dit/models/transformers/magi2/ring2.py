@@ -26,6 +26,7 @@ import os
 import zlib
 
 import torch
+
 import ttnn
 
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines
@@ -68,7 +69,9 @@ def supported(device, hl: int, n: int, sp: int, top_k: int) -> bool:
     return n % TILE == 0 and sp == 8 and top_k <= 16 and hl * p <= ncores and ncores >= 8
 
 
-def device_info(layout_, ) -> ttnn.Tensor:
+def device_info(
+    layout_,
+) -> ttnn.Tensor:
     """Per device [1, 32] uint32: word 0 = the device's index along SP."""
     dev, sp, sa = layout_.mesh_device, layout_.sp, layout_.sp_axis
     t = torch.zeros(sp, 32, dtype=torch.int32)
@@ -170,7 +173,23 @@ def ring2_combine(y: ttnn.Tensor, r2_all: ttnn.Tensor, tables, info: ttnn.Tensor
                                          ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     io = [y, r2_all, cnt, ltab, info, out]
     lay = layout(hl)
-    key = ("r2comb", id(device), y.shape[0], d, hl, n, p, slots, top_k, sp, pack1, FAST["on"], FAST["cdiag"], repr([str(x.memory_config()) for x in io]), str(out_dtype))
+    key = (
+        "r2comb",
+        id(device),
+        y.shape[0],
+        d,
+        hl,
+        n,
+        p,
+        slots,
+        top_k,
+        sp,
+        pack1,
+        FAST["on"],
+        FAST["cdiag"],
+        repr([str(x.memory_config()) for x in io]),
+        str(out_dtype),
+    )
     hit = _PROGRAMS.get(key)
     if hit is None:
         total, dt = t_rows // TILE, d // TILE
@@ -261,9 +280,11 @@ def y_rows(hl: int, n: int, top_k: int) -> int:
     return hl * n * top_k + 64
 
 
-PACK = {"one": os.environ.get("MAGI2_MOE_R2_PACK1", "1") == "1",  # ids and weights in one tile column (half the bytes)
-        "kernel": os.environ.get("MAGI2_MOE_R2_PACKK", "1") == "1",  # one data-movement kernel (pack_kernel)
-        "round": int(os.environ.get("MAGI2_MOE_R2_ROUND", "1"))}  # fp32 -> bf16: 1 nearest even, 0 truncate
+PACK = {
+    "one": os.environ.get("MAGI2_MOE_R2_PACK1", "1") == "1",  # ids and weights in one tile column (half the bytes)
+    "kernel": os.environ.get("MAGI2_MOE_R2_PACKK", "1") == "1",  # one data-movement kernel (pack_kernel)
+    "round": int(os.environ.get("MAGI2_MOE_R2_ROUND", "1")),
+}  # fp32 -> bf16: 1 nearest even, 0 truncate
 
 
 def pack_kernel(indices: ttnn.Tensor, weights: ttnn.Tensor, round_mode: int | None = None) -> ttnn.Tensor:
@@ -271,8 +292,12 @@ def pack_kernel(indices: ttnn.Tensor, weights: ttnn.Tensor, round_mode: int | No
     _, hl, r, k = indices.shape
     e = weights.shape[-1]
     idx32 = indices.dtype in (ttnn.uint32, ttnn.int32)
-    assert (indices.dtype == ttnn.uint16 or idx32) and indices.layout == ttnn.TILE_LAYOUT and \
-        weights.dtype == ttnn.float32 and weights.layout == ttnn.TILE_LAYOUT, (indices.dtype, indices.layout, weights.dtype, weights.layout)
+    assert (
+        (indices.dtype == ttnn.uint16 or idx32)
+        and indices.layout == ttnn.TILE_LAYOUT
+        and weights.dtype == ttnn.float32
+        and weights.layout == ttnn.TILE_LAYOUT
+    ), (indices.dtype, indices.layout, weights.dtype, weights.layout)
     assert r % TILE == 0 and e % TILE == 0 and 2 * k <= 16, (r, e, k)
     rm = PACK["round"] if round_mode is None else round_mode
     device = indices.device()
@@ -285,8 +310,12 @@ def pack_kernel(indices: ttnn.Tensor, weights: ttnn.Tensor, round_mode: int | No
     if hit is None:
         grid = device.compute_with_storage_grid_size()
         _, cores = _plan(total, grid)
-        defines = _work_defines(total, grid) + [("R2_K", str(k)), ("R2_ROUND", str(rm)), ("EX_FENCE", "1"),
-                                                ("R2_IDX32", "1" if idx32 else "0")]
+        defines = _work_defines(total, grid) + [
+            ("R2_K", str(k)),
+            ("R2_ROUND", str(rm)),
+            ("EX_FENCE", "1"),
+            ("R2_IDX32", "1" if idx32 else "0"),
+        ]
         acc = lambda x: ttnn.TensorAccessorArgs(x).get_compile_time_args()  # noqa: E731
         kern = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KERNEL_DIR, "reader_r2_pack.cpp"), core_ranges=cores,
@@ -327,7 +356,7 @@ def pack_routing_ops(indices: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor:
         ids = ttnn.typecast(indices, ttnn.bfloat16)
     except RuntimeError:  # uint16 -> bf16 not supported: through uint32 / fp32 (exact for ids < 2^24)
         ids = ttnn.typecast(ttnn.typecast(ttnn.typecast(indices, ttnn.uint32), ttnn.float32), ttnn.bfloat16)
-    w =ttnn.typecast(ttnn.gather(weights, -1, index=indices), ttnn.bfloat16)
+    w = ttnn.typecast(ttnn.gather(weights, -1, index=indices), ttnn.bfloat16)
     out = None
     if PACK["one"]:
         try:
@@ -355,7 +384,7 @@ def prev_group_weights(layout_, w: ttnn.Tensor, hl: int, ec: int, d: int) -> ttn
     for s in range(sp):
         q = (s + sp - 1) % sp
         for h in range(hl):
-            ids[s, h * ec * d:(h + 1) * ec * d] = h * sp * ec * d + q * ec * d + r
+            ids[s, h * ec * d : (h + 1) * ec * d] = h * sp * ec * d + q * ec * d + r
     dims = [None, None]
     dims[sa] = 0
     idx = ttnn.from_torch(ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,

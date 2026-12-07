@@ -67,7 +67,9 @@ CFG = {
     "iscan": int(os.environ.get("MAGI2_EXPK_ISCAN", "0")),  # 1: routing index scan / gather with less work
     "cmask": int(os.environ.get("MAGI2_EXPK_CMASK", "0")),  # 1 (with cdense): combine reads the index scan's masks
     "cdiag": 0,  # diagnostics of the dense combine only (wrong results): bit 1 no scan, 2 no math, 4 no writes  # 1: the deal's neighbour cores spread over the grid
-    "wbuf": int(os.environ.get("MAGI2_EXPK_WBUF", "2")),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
+    "wbuf": int(
+        os.environ.get("MAGI2_EXPK_WBUF", "2")
+    ),  # weight blocks buffered (reader prefetch depth)  # 1: matmuls as one math MOP per reuse row (bit-identical)
     "noact": 0,  # diagnostic only: 1 skips the activation (wrong results), to time the SFPU's share
     # diagnostics only (wrong results): bit 1 no weight reads, 2 no matmuls / activation, 4 plan only (no units)
     "diag": int(os.environ.get("MAGI2_EXPK_DIAG", "0")),
@@ -168,8 +170,12 @@ def routed_experts(x_rm: ttnn.Tensor, x_row_index: ttnn.Tensor, counts: ttnn.Ten
         stamp = ttnn.allocate_tensor_on_device(ttnn.Shape([grid.x * grid.y, STAMP_WORDS]), ttnn.uint32,
                                                ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         LAST_STAMP[:] = [stamp]
-    io = [x_rm, x_row_index, counts, gu, dn] + ([stamp] if stamp is not None else []) + (
-        [info] if info is not None else []) + [y]
+    io = (
+        [x_rm, x_row_index, counts, gu, dn]
+        + ([stamp] if stamp is not None else [])
+        + ([info] if info is not None else [])
+        + [y]
+    )
     # The accessors' compile-time args depend on each tensor's memory config: part of the key and the program hash.
     # Weight dtype and fidelity are appended only when not the lossless ones.
     lp = () if (gu.dtype, fidelity) == (ttnn.bfloat16, ttnn.MathFidelity.HiFi4) else (str(gu.dtype), str(fidelity))
@@ -230,7 +236,9 @@ def combine(y: ttnn.Tensor, row_index: ttnn.Tensor, weights: ttnn.Tensor, skip_r
             cb(CC_OUT, 2 * dt, ttnn.bfloat16, BF16_TILE),
         ]
         acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
-        reader_ct = [CC_XRM, CC_W, CC_META, CC_SCR, e, dt, skip_row, y.shape[0]] + acc(y) + acc(row_index) + acc(weights)
+        reader_ct = (
+            [CC_XRM, CC_W, CC_META, CC_SCR, e, dt, skip_row, y.shape[0]] + acc(y) + acc(row_index) + acc(weights)
+        )
         writer_ct = [CC_OUT, dt, 1] + acc(out)
         compute_ct = [CC_XRM, CC_W, CC_META, CC_X, CC_OUT, dt]
         compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
@@ -558,8 +566,11 @@ def poison_dest(device, dest: bool = True, l1: bool = False) -> None:
     grid = device.compute_with_storage_grid_size()
     cores = _all_cores(grid)
     t, t2 = _u32(device, [32, 32]), _u32(device, [32, 32])  # generic_op wants an input and an output
-    sizes = [_POISON_L1[id(device)]] if id(device) in _POISON_L1 else [s * 1024 for s in (1400, 1300, 1200, 1100,
-                                                                                            1000, 900, 800, 600)]
+    sizes = (
+        [_POISON_L1[id(device)]]
+        if id(device) in _POISON_L1
+        else [s * 1024 for s in (1400, 1300, 1200, 1100, 1000, 900, 800, 600)]
+    )
     for size in sizes if l1 else [F32_TILE]:
         cbs = [ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.float32, page_size=size)])]  # fmt: skip
