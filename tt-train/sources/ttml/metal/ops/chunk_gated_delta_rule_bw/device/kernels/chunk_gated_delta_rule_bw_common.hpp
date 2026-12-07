@@ -26,8 +26,6 @@
 
 #include <cstdint>
 
-#include "tt-train/sources/ttml/metal/ops/chunk_gated_delta_rule_common/chunk_gated_delta_rule_common.hpp"
-
 constexpr uint32_t gB = get_compile_time_arg_val(0);
 // Compile-time arg 1 (T) is host-only: the kernels use Tt (arg 17), and T is a multiple of the chunk size.
 constexpr uint32_t gH = get_compile_time_arg_val(2);  // value-head count HV

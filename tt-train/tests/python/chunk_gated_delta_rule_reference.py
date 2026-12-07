@@ -14,6 +14,7 @@ instead.
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 from ttnn.operations.transformer_golden import recurrent_gated_delta_rule
 
@@ -28,6 +29,59 @@ STRONG_GATE = 4.0
 # (B, T, HK, HV, K, V), chunk_size: Qwen3.8 GatedDeltaNet on one chip of 4-way tensor parallelism, as the LoRA run
 # trains it.
 QWEN_TP4_SHAPE = ((1, 1024, 4, 12, 128, 128), 64)
+
+
+def build_inputs(shape, gen, *, with_h0, gate_scale=WEAK_GATE, aligned_keys=False, key_corr=0.0):
+    """float64 inputs for shape (B, T, HK, HV, K, V), drawn from `gen` in a fixed order; callers draw their extras
+    after them.  q, k [B, T, HK, K] are L2-normalized along K (the caller's contract) and q, k, v rounded to bf16 (the
+    forward takes only bf16 q / k / v); g = logsigmoid(randn) * gate_scale and beta, uniform in [0, 1), are [B, T, HV];
+    h0 [B, HV, K, V] is randn * 0.1, or None.
+
+    `aligned_keys` draws q and k close to one direction per head, so every k_i . k_j ~ 1 and N is dense.  `key_corr`
+    in [0, 1) mixes one direction into k only, which keeps the keys of a chunk distinct but makes N's norm large."""
+    B, T, HK, HV, K, V = shape
+    rn = lambda *s: torch.randn(*s, generator=gen, dtype=torch.float64)
+    l2 = lambda x: x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    bf16 = lambda x: x.to(torch.bfloat16).double()
+    q, k = rn(B, T, HK, K), rn(B, T, HK, K)
+    if aligned_keys:
+        base = l2(rn(B, 1, HK, K))
+        q, k = base + 0.05 * rn(B, T, HK, K), base + 0.05 * rn(B, T, HK, K)
+    if key_corr:
+        k = key_corr * rn(B, 1, HK, K) + (1.0 - key_corr) * k
+    return {
+        "q": bf16(l2(q)),
+        "k": bf16(l2(k)),
+        "v": bf16(rn(B, T, HV, V)),
+        "g": F.logsigmoid(rn(B, T, HV)) * gate_scale,
+        "beta": torch.rand(B, T, HV, generator=gen, dtype=torch.float64),
+        "h0": rn(B, HV, K, V) * 0.1 if with_h0 else None,
+    }
+
+
+def _per_chunk(x, chunk_size):
+    """[B, T, H, D] -> [B, H, NC, C, D]."""
+    B, T, H, D = x.shape
+    return x.transpose(1, 2).reshape(B, H, T // chunk_size, chunk_size, D)
+
+
+def _chunk_prep(k, v, g, beta, chunk_size):
+    """What both forwards build from k, v, g and beta (float64, [B, T, H, D]) before the scan: k_c (repeated to the
+    value heads), v_c and beta_c [B, HV, NC, C, D]; gc [B, HV, NC, C], the cumsum of g within each chunk;
+    decay [B, HV, NC, C, C], L[i, j] = exp(gc_i - gc_j) for j <= i and 0 above; and A = (I + N)^-1 with
+    N = strict_lower((k * beta) k^T * L)."""
+    HV = v.shape[2]
+    C = chunk_size
+    k_c = _per_chunk(k.repeat_interleave(HV // k.shape[2], dim=2), C)
+    v_c = _per_chunk(v, C)
+    beta_c = _per_chunk(beta[..., None], C)
+    gc = _per_chunk(g[..., None], C).squeeze(-1).cumsum(-1)
+    lower = torch.ones(C, C, dtype=torch.bool).tril()
+    decay = torch.where(lower, gc[..., :, None] - gc[..., None, :], -torch.inf).exp()
+    n = ((k_c * beta_c) @ k_c.transpose(-1, -2) * decay).tril(-1)
+    eye = torch.eye(C, dtype=k.dtype)
+    a = torch.linalg.solve_triangular(eye + n, eye, upper=False)
+    return k_c, v_c, beta_c, gc, decay, a
 
 
 def reference_forward(q, k, v, g, beta, *, chunk_size, initial_state=None, scale=None):
@@ -62,18 +116,8 @@ def reference_forward(q, k, v, g, beta, *, chunk_size, initial_state=None, scale
         )
         outs.append(o_i)
 
-    per_chunk = lambda x: x.transpose(1, 2).reshape(B, HV, NC, C, -1)  # [B, T, HV, D] -> [B, HV, NC, C, D]
-    k_c = per_chunk(k.repeat_interleave(HV // HK, dim=2))
-    v_c = per_chunk(v)
-    beta_c = per_chunk(beta[..., None])
-    gc = per_chunk(g[..., None]).squeeze(-1).cumsum(-1)  # [B, HV, NC, C]
+    k_c, v_c, beta_c, gc, _, a = _chunk_prep(k, v, g, beta, C)
     h = torch.stack(states, dim=2)  # [B, HV, NC, K, V]
-
-    # N = strict_lower((k * beta) k^T * L), L[i, j] = exp(gc_i - gc_j); v_new = A (v * beta - (k * beta * exp(gc)) h).
-    lower = torch.ones(C, C, dtype=torch.bool).tril()
-    decay = torch.where(lower, gc[..., :, None] - gc[..., None, :], -torch.inf).exp()
-    n = ((k_c * beta_c) @ k_c.transpose(-1, -2) * decay).tril(-1)
-    a = torch.linalg.solve_triangular(torch.eye(C, dtype=f64) + n, torch.eye(C, dtype=f64), upper=False)
     v_new = a @ (v_c * beta_c - (k_c * beta_c * gc[..., None].exp()) @ h)
 
     BH = B * HV
@@ -101,17 +145,8 @@ def chunked_forward(q, k, v, g, beta, *, chunk_size, initial_state=None, scale=N
     NC = T // C
     scale = K**-0.5 if scale is None else scale
 
-    per_chunk = lambda x: x.transpose(1, 2).reshape(B, HV, NC, C, -1)  # [B, T, HV, D] -> [B, HV, NC, C, D]
-    q_c = per_chunk(q.repeat_interleave(HV // HK, dim=2)) * scale
-    k_c = per_chunk(k.repeat_interleave(HV // HK, dim=2))
-    v_c = per_chunk(v)
-    beta_c = per_chunk(beta[..., None])
-    gc = per_chunk(g[..., None]).squeeze(-1).cumsum(-1)  # [B, HV, NC, C]
-
-    lower = torch.ones(C, C, dtype=torch.bool).tril()
-    decay = torch.where(lower, gc[..., :, None] - gc[..., None, :], -torch.inf).exp()
-    n = ((k_c * beta_c) @ k_c.transpose(-1, -2) * decay).tril(-1)
-    a = torch.linalg.solve_triangular(torch.eye(C, dtype=f64) + n, torch.eye(C, dtype=f64), upper=False)
+    q_c = _per_chunk(q.repeat_interleave(HV // HK, dim=2), C) * scale
+    k_c, v_c, beta_c, gc, decay, a = _chunk_prep(k, v, g, beta, C)
     # v_new = u - w h, with the state-independent parts u = A (v * beta) and w = A (k * beta * exp(gc)).
     u = a @ (v_c * beta_c)
     w = a @ (k_c * beta_c * gc[..., None].exp())

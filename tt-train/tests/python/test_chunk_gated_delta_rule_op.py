@@ -13,8 +13,8 @@ Pinned here:
 3. Weak gates (the default here) keep the inter-chunk state carry observable; one decaying-gate case
    covers the other regime.  See `WEAK_GATE`.
 4. An explicit `scale` is checked against the oracle in absolute terms, not only by correlation.
-5. Cache hits patch every buffer address with both input sets alive, and a changed `initial_state`
-   presence or gate dtype misses the cache.
+5. Cache hits patch every buffer address with both input sets alive.  Which attributes select a different backward
+   program is pinned in test_chunk_gated_delta_rule_bw.py.
 
 The loss is `mean(o * w)` with `w` scaled by the number of outputs, so the gradients are O(1) instead of
 1e-6..1e-5 (where a vacuous comparison of near-zero tensors would pass).  Tolerances: every tensor must
@@ -37,20 +37,18 @@ from tests.ttnn.utils_for_testing import assert_numeric_metrics
 from ttnn.operations.transformer_golden import recurrent_gated_delta_rule
 
 # conftest.py puts this directory on sys.path (pytest.ini uses --import-mode=importlib).
-from chunk_gated_delta_rule_reference import DECAY_GATE, WEAK_GATE  # noqa: E402
+from chunk_gated_delta_rule_reference import DECAY_GATE, WEAK_GATE, build_inputs  # noqa: E402
 
 pytestmark = pytest.mark.requires_device
 
 PCC_MIN = 0.9999
 RMS_MAX = 0.02
 
-# (B, T, HK, HV, K, V), chunk_size
+# (B, T, HK, HV, K, V), chunk_size.  The shape coverage of each half is in test_chunk_gated_delta_rule_fw_composite.py
+# and test_chunk_gated_delta_rule_bw.py; here the two run together.
 SHAPES = [
-    ((1, 64, 1, 1, 32, 32), 32),
     ((1, 128, 2, 4, 64, 64), 64),  # GVA G=2
     ((2, 64, 1, 3, 64, 64), 32),  # GVA G=3, multi-batch
-    ((1, 128, 2, 2, 64, 128), 64),  # K != V
-    ((1, 128, 1, 3, 128, 128), 64),  # Qwen head dims, G=3
 ]
 SHAPE_IDS = [f"B{s[0]}_T{s[1]}_HK{s[2]}_HV{s[3]}_K{s[4]}_V{s[5]}_c{c}" for s, c in SHAPES]
 NAMES = ("q", "k", "v", "g", "beta", "h0")
@@ -63,21 +61,14 @@ def reset_graph():
 
 
 def _build_inputs(shape, with_h0, seed=0, gate_scale=WEAK_GATE):
-    """Seeded bf16-representable inputs; q/k L2-normalized along K (the op's contract)."""
+    """`build_inputs`, every one bf16-representable, plus the loss weight `w`."""
     B, T, HK, HV, K, V = shape
     gen = torch.Generator().manual_seed(seed)
-    rn = lambda *s: torch.randn(*s, generator=gen, dtype=torch.float64)
-    l2 = lambda x: x / x.norm(dim=-1, keepdim=True)
-    bf = lambda x: x.to(torch.bfloat16).double()
-    return {
-        "q": bf(l2(rn(B, T, HK, K))),
-        "k": bf(l2(rn(B, T, HK, K))),
-        "v": bf(rn(B, T, HV, V)),
-        "g": bf(F.logsigmoid(rn(B, T, HV)) * gate_scale),
-        "beta": bf(torch.rand(B, T, HV, generator=gen, dtype=torch.float64)),
-        "h0": bf(rn(B, HV, K, V) * 0.1) if with_h0 else None,
-        "w": bf(rn(B * HV, 1, T, V) * (B * HV * T * V)),  # mean() divides it back out of the gradient
-    }
+    bf = lambda x: None if x is None else x.to(torch.bfloat16).double()
+    x = {n: bf(t) for n, t in build_inputs(shape, gen, with_h0=with_h0, gate_scale=gate_scale).items()}
+    w = torch.randn(B * HV, 1, T, V, generator=gen, dtype=torch.float64)
+    x["w"] = bf(w * (B * HV * T * V))  # mean() divides it back out of the gradient
+    return x
 
 
 def _flat(x, shape):
@@ -186,7 +177,7 @@ def test_vs_torch_autograd(shape, chunk_size, with_h0):
         _check(f"d{name}", grads[name], g_ref[name])
 
 
-@pytest.mark.parametrize("shape,chunk_size", [SHAPES[1], SHAPES[2]], ids=[SHAPE_IDS[1], SHAPE_IDS[2]])
+@pytest.mark.parametrize("shape,chunk_size", SHAPES, ids=SHAPE_IDS)
 def test_fp32_gates(shape, chunk_size):
     """FP32 gates beside BF16 q/k/v run the forward and the backward, and dg / dbeta come back FP32."""
     B, T, HK, HV, K, V = shape
@@ -204,7 +195,7 @@ def test_fp32_gates(shape, chunk_size):
         _check(f"d{name}", grads[name], g_ref[name])
 
 
-@pytest.mark.parametrize("shape,chunk_size", [SHAPES[1], SHAPES[2]], ids=[SHAPE_IDS[1], SHAPE_IDS[2]])
+@pytest.mark.parametrize("shape,chunk_size", SHAPES, ids=SHAPE_IDS)
 def test_decaying_gate(shape, chunk_size):
     """The previous default gate (decay of e^-13 .. e^-26 per chunk): the within-chunk decay terms."""
     x = _build_inputs(shape, with_h0=True, gate_scale=DECAY_GATE)
@@ -218,7 +209,7 @@ def test_decaying_gate(shape, chunk_size):
 @pytest.mark.parametrize("scale", [0.3, 1.0], ids=["scale_0.3", "scale_1"])
 def test_explicit_scale(scale):
     """`o` and dq scale with `scale`: a wrong or ignored one keeps their PCC at 1, not their relative RMS."""
-    shape, chunk_size = SHAPES[1]
+    shape, chunk_size = SHAPES[0]
     assert abs(scale - shape[4] ** -0.5) > 0.1, "scale must differ from the default K^-0.5"
     x = _build_inputs(shape, with_h0=True)
     out, grads, _ = _run_ttml(x, shape, chunk_size, scale=scale)
@@ -242,7 +233,7 @@ def test_explicit_scale(scale):
 def test_partial_requires_grad(needs):
     """Frozen leaves get no gradient and the others still match; at G=2 the dq/dk reduction is skipped
     for a frozen q or k."""
-    shape, chunk_size = SHAPES[1]
+    shape, chunk_size = SHAPES[0]
     x = _build_inputs(shape, with_h0=True, seed=1)
     _, grads, frozen_with_grad = _run_ttml(x, shape, chunk_size, needs_grad=needs)
     _, g_ref = _oracle(x, shape)
@@ -272,24 +263,6 @@ def test_cache_hit_with_both_input_sets_alive():
     assert not np.array_equal(out_a, out_b)
 
 
-def test_attribute_changes_miss_the_cache():
-    """`initial_state` presence and the gate dtype each select a different program."""
-    shape, chunk_size = (1, 448, 1, 2, 64, 64), 32  # no other test (in any GDN file) dispatches this shape
-    device = ttml.autograd.AutoContext.get_instance().get_device()
-    keep = []
-
-    def new_programs(with_h0, gate_dtype=ttnn.DataType.BFLOAT16):
-        x = _build_inputs(shape, with_h0)
-        before = device.num_program_cache_entries()
-        keep.append(_run_ttml(x, shape, chunk_size, gate_dtype=gate_dtype))
-        return device.num_program_cache_entries() - before
-
-    assert new_programs(True) > 0
-    assert new_programs(True) == 0, "identical call missed the cache"
-    assert new_programs(False) > 0, "dropping initial_state reused the programs"
-    assert new_programs(True, ttnn.DataType.FLOAT32) > 0, "an fp32 gate reused the bf16-gate programs"
-
-
 def _forward_only(leaves, chunk_size, key_head_dim):
     return ttml.ops.chunk_gated_delta_rule.chunk_gated_delta_rule(
         leaves["q"],
@@ -308,7 +281,7 @@ def test_forward_without_backward_matches_and_does_not_poison_the_cache(grad_mod
     """With nothing to differentiate the forward skips the saved-state writes.  The output must equal the
     oracle, and a grad-enabled call at the same shape afterwards (a different program) must still give
     correct gradients."""
-    shape, chunk_size = SHAPES[1]
+    shape, chunk_size = SHAPES[0]
     x = _build_inputs(shape, with_h0=True, seed=3)
     o_ref, g_ref = _oracle(x, shape)
     ctx = ttml.autograd.AutoContext.get_instance()

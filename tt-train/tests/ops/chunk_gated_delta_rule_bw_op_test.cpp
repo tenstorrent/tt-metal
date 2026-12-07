@@ -2,13 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
-#include <random>
+#include <stdexcept>
 #include <string>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -16,6 +17,7 @@
 #include "metal/ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.hpp"
 #include "ops/chunk_gated_delta_rule_composite.hpp"
 #include "test_utils/program_cache.hpp"
+#include "test_utils/random_data.hpp"
 #include "test_utils/relative_l2.hpp"
 
 // The fused backward consumes the intermediates (h, v_new, A) the composite forward saves, so every accuracy test
@@ -24,7 +26,10 @@
 
 namespace {
 
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
 using ttml::metal::ChunkGatedDeltaRuleBwNeeds;
+using ttml::test_utils::make_uniform_vector;
 
 constexpr auto kBF16 = ttnn::DataType::BFLOAT16;
 constexpr auto kF32 = ttnn::DataType::FLOAT32;
@@ -48,13 +53,6 @@ struct Reference {
     std::vector<double> dq, dk, dv, dg, dbeta, dh0;
 };
 
-std::vector<float> random_vector(size_t n, std::mt19937& rng, float lo, float hi) {
-    std::uniform_real_distribution<float> dist(lo, hi);
-    std::vector<float> x(n);
-    std::generate(x.begin(), x.end(), [&] { return dist(rng); });
-    return x;
-}
-
 // Unit-norm rows of length `dim`: the recurrence diverges for keys that are not L2-normalized.
 void l2_normalize_rows(std::vector<float>& x, size_t dim) {
     for (size_t i = 0; i < x.size(); i += dim) {
@@ -69,26 +67,26 @@ void l2_normalize_rows(std::vector<float>& x, size_t dim) {
     }
 }
 
+// Each tensor draws from its own seed, seed .. seed + 7.
 Problem make_problem(const Dims& d, bool with_state, bool with_d_final, uint32_t seed) {
-    std::mt19937 rng(seed);
     Problem p{.d = d};
     const size_t tokens = static_cast<size_t>(d.B) * d.T;
-    p.q = random_vector(tokens * d.HK * d.K, rng, -1.0F, 1.0F);
-    p.k = random_vector(tokens * d.HK * d.K, rng, -1.0F, 1.0F);
+    p.q = make_uniform_vector(tokens * d.HK * d.K, -1.0F, 1.0F, seed);
+    p.k = make_uniform_vector(tokens * d.HK * d.K, -1.0F, 1.0F, seed + 1U);
     l2_normalize_rows(p.q, d.K);
     l2_normalize_rows(p.k, d.K);
-    p.v = random_vector(tokens * d.HV * d.V, rng, -1.0F, 1.0F);
+    p.v = make_uniform_vector(tokens * d.HV * d.V, -1.0F, 1.0F, seed + 2U);
     // Log-space decay as weak as the Python tests' WEAK_GATE (about -0.016 per token): a chunk keeps e^-0.5 .. e^-1 of
     // the state, so a scan that drops or doubles the carried dS fails.
-    p.g = random_vector(tokens * d.HV, rng, -0.03F, -0.002F);
-    p.beta = random_vector(tokens * d.HV, rng, 0.2F, 0.9F);
-    p.d_out = random_vector(tokens * d.HV * d.V, rng, -1.0F, 1.0F);
+    p.g = make_uniform_vector(tokens * d.HV, -0.03F, -0.002F, seed + 3U);
+    p.beta = make_uniform_vector(tokens * d.HV, 0.2F, 0.9F, seed + 4U);
+    p.d_out = make_uniform_vector(tokens * d.HV * d.V, -1.0F, 1.0F, seed + 5U);
     const size_t state = static_cast<size_t>(d.B) * d.HV * d.K * d.V;
     if (with_state) {
-        p.h0 = random_vector(state, rng, -0.2F, 0.2F);
+        p.h0 = make_uniform_vector(state, -0.2F, 0.2F, seed + 6U);
     }
     if (with_d_final) {
-        p.d_final = random_vector(state, rng, -0.2F, 0.2F);
+        p.d_final = make_uniform_vector(state, -0.2F, 0.2F, seed + 7U);
     }
     return p;
 }
@@ -394,7 +392,10 @@ INSTANTIATE_TEST_SUITE_P(
         AccuracyCase{{1, 128, 2, 2, 64, 128, 64}, false, true, false},  // K != V
         // 320 items, more than the 110 or 130 cores, at Vb = 2 (V is not split: B*HV is far over 24 scan units),
         // with bf16 gates.
-        AccuracyCase{{5, 64, 2, 32, 64, 64, 32}, true, true, false, kBF16}));
+        AccuracyCase{{5, 64, 2, 32, 64, 64, 32}, true, true, false, kBF16},
+        // The Qwen3.8 TP4 heads: two V blocks of Vb = 2 (B*HV*NVB = 24 scan units) and a single-buffered
+        // cb_load_vb, the only case here with more than one V block at Vb > 1.
+        AccuracyCase{{1, 128, 4, 12, 128, 128, 64}, true, false, true}));
 
 // Heads per chip of the Qwen3.8 TP=4 shape (4 key heads, 12 value heads, K = V = 128) at a sequence the double
 // precision oracle handles in seconds; the full 8192 tokens are covered by the Python test.
@@ -432,43 +433,65 @@ TEST_F(ChunkGatedDeltaRuleBwTest, NeedsClearsOnlyTheRequestedGradients) {
     expect_close(ref.dg, grads[3], "dg");
 }
 
+// The tensors a backward launch reads: the inputs and the saved forward.
+std::vector<ttnn::Tensor> launch_inputs(
+    const DeviceProblem& dp, const ttml::ops::ChunkGatedDeltaRuleCompositeResult& fw) {
+    return {dp.q, dp.k, dp.v, dp.g, dp.beta, dp.d_out, *fw.h, *fw.v_new, *fw.a};
+}
+
+std::vector<ttnn::Tensor> returned(const std::vector<std::optional<ttnn::Tensor>>& grads) {
+    std::vector<ttnn::Tensor> tensors;
+    for (const auto& grad : grads) {
+        if (grad.has_value()) {
+            tensors.push_back(*grad);
+        }
+    }
+    return tensors;
+}
+
 // A program-cache hit must read the new run's buffers and the new scale: the first run's tensors stay alive so the
-// second run's land elsewhere, and `scale` is a runtime argument that the override has to refresh.  A different
-// attribute that is baked into the program (d_final_state present) must miss.  Every count is read just before the
-// backward, after the uploads and the forward, which add programs of their own (the bf16 d_final upload does).
+// second run's land elsewhere, and `scale` is a runtime argument that the override has to refresh.  One value head of
+// two_core_group_units(3) chunks gives some cores three items and the others two, so the hit is checked in both core
+// groups.  A different attribute that is baked into the program (d_final_state present) must miss.  Every count is
+// read just before the backward, after the uploads and the forward, which add programs of their own (the bf16 d_final
+// upload does).
 TEST_F(ChunkGatedDeltaRuleBwTest, ProgramCacheHitReadsNewBuffersAndScale) {
+    using ttml::test_utils::CacheExpectation;
+    using ttml::test_utils::expect_cache;
+    using ttml::test_utils::expect_new_buffers;
     auto* device = &ttml::autograd::ctx().get_device();
-    const Dims dims{1, 128, 1, 1, 32, 32, 32};  // G == 1: the host-side sum over value heads adds no program
-    const auto entries = [&] { return device->num_program_cache_entries(); };
+    // G == 1: the host-side sum over value heads adds no program.
+    const Dims dims{1, tt::constants::TILE_HEIGHT * ttml::test_utils::two_core_group_units(3U), 1, 1, 32, 32, 32};
 
     auto problem_a = make_problem(dims, false, false, /*seed=*/21U);
     const auto dp_a = upload(problem_a, false);
     const auto fw_a = run_forward(dp_a, dims);
     const auto grads_a = run_backward(dp_a, dims, fw_a);
 
-    auto problem_b = make_problem(dims, false, false, /*seed=*/22U);
+    auto problem_b = make_problem(dims, false, false, /*seed=*/31U);
     const auto dp_b = upload(problem_b, false);
     const auto fw_b = run_forward(dp_b, dims);
-    ASSERT_NE(dp_a.q.buffer()->address(), dp_b.q.buffer()->address());
-    const auto before_b = entries();
+    expect_new_buffers(launch_inputs(dp_a, fw_a), launch_inputs(dp_b, fw_b), "run B's inputs");
+    const auto before_b = device->num_program_cache_entries();
     const auto grads_b = run_backward(dp_b, dims, fw_b);
-    EXPECT_EQ(entries(), before_b) << "the second run must hit the cache";
+    expect_cache(before_b, CacheExpectation::Hit, "a second input set at the same shape");
+    expect_new_buffers(returned(grads_a), returned(grads_b), "run B's gradients");
     expect_all_gradients_close(reference_vjp(problem_b, default_scale(dims.K)), grads_b, false);
 
     // Same buffers, new scale: still a hit, and the gradients follow the new scale.
     const float scale = 0.25F;
     const auto grads_scaled = run_backward(dp_b, dims, fw_b, scale);
-    EXPECT_EQ(entries(), before_b) << "scale is a runtime argument";
+    expect_cache(before_b, CacheExpectation::Hit, "a new scale (a runtime argument)");
     // h, v_new and A do not depend on the scale (it only multiplies q in the output), so the saved forward is reused.
     expect_all_gradients_close(reference_vjp(problem_b, scale), grads_scaled, false);
 
     // d_final_state is part of the program: adding it compiles a different one.
-    auto problem_c = make_problem(dims, false, true, /*seed=*/23U);
+    auto problem_c = make_problem(dims, false, true, /*seed=*/41U);
     const auto dp_c = upload(problem_c, false);
     const auto fw_c = run_forward(dp_c, dims);
-    const auto before_c = entries();
+    const auto before_c = device->num_program_cache_entries();
     run_backward(dp_c, dims, fw_c, std::nullopt, dp_c.d_final);
-    EXPECT_GT(entries(), before_c) << "d_final_state must miss the cache";
+    expect_cache(before_c, CacheExpectation::Miss, "adding d_final_state");
 }
 
 // ---- validation: every case perturbs one thing of otherwise valid (all-zero) inputs ----
@@ -495,16 +518,6 @@ ZeroInputs zero_inputs(const Dims& d) {
         zeros(ttnn::Shape({BH, 1U, d.T, d.C}), kF32)};
 }
 
-void expect_rejected(const std::function<void()>& call, const std::string& message) {
-    try {
-        call();
-        FAIL() << "expected an error containing \"" << message << "\"";
-    } catch (const std::exception& e) {
-        EXPECT_NE(std::string(e.what()).find(message), std::string::npos)
-            << "error does not contain \"" << message << "\": " << e.what();
-    }
-}
-
 void call_backward(const ZeroInputs& in, uint32_t key_head_dim, uint32_t chunk_size) {
     ttml::metal::chunk_gated_delta_rule_bw(
         in.q,
@@ -529,50 +542,63 @@ TEST_F(ChunkGatedDeltaRuleBwTest, ValidInputsAreAccepted) {
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsUnsupportedChunkSize) {
     const Dims d{1, 64, 1, 1, 32, 32, 32};
-    expect_rejected([&] { call_backward(zero_inputs(d), d.K, 16U); }, "chunk_size must be 32 or 64");
+    EXPECT_THAT(
+        [&] { call_backward(zero_inputs(d), d.K, 16U); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("chunk_size must be 32 or 64")));
 }
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsSequenceThatIsNotAMultipleOfChunk) {
     const Dims d{1, 96, 1, 1, 32, 32, 64};  // 96 = 1.5 chunks
-    expect_rejected([&] { call_backward(zero_inputs(d), d.K, d.C); }, "must be a multiple of chunk_size");
+    EXPECT_THAT(
+        [&] { call_backward(zero_inputs(d), d.K, d.C); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("must be a multiple of chunk_size")));
 }
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsValueHeadsNotDivisibleByKeyHeads) {
     const Dims d{1, 64, 2, 3, 32, 32, 32};  // 2 key heads, 3 value heads
-    expect_rejected([&] { call_backward(zero_inputs(d), d.K, d.C); }, "must be a multiple of key heads");
+    EXPECT_THAT(
+        [&] { call_backward(zero_inputs(d), d.K, d.C); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("must be a multiple of key heads")));
 }
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsHeadDimOffTheTileGrid) {
     const Dims d{1, 64, 1, 1, 48, 32, 32};
-    expect_rejected([&] { call_backward(zero_inputs(d), d.K, d.C); }, "must be multiples of 32");
+    EXPECT_THAT(
+        [&] { call_backward(zero_inputs(d), d.K, d.C); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("must be multiples of 32")));
 }
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsHostTensor) {
     const Dims d{1, 64, 1, 1, 32, 32, 32};
     auto in = zero_inputs(d);
     in.q = in.q.cpu();
-    expect_rejected([&] { call_backward(in, d.K, d.C); }, "q must be on Device");
+    EXPECT_THAT(
+        [&] { call_backward(in, d.K, d.C); }, ThrowsMessage<std::runtime_error>(HasSubstr("q must be on Device")));
 }
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsSavedTensorsInTheWrongDtype) {
     const Dims d{1, 64, 1, 1, 32, 32, 32};
     auto in = zero_inputs(d);
     in.v_new = ttnn::typecast(in.v_new, kBF16);
-    expect_rejected([&] { call_backward(in, d.K, d.C); }, "v_new has unsupported dtype");
+    EXPECT_THAT(
+        [&] { call_backward(in, d.K, d.C); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("v_new has unsupported dtype")));
 }
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsSavedTensorsFromAnotherChunkSize) {
     const Dims d{1, 64, 1, 1, 32, 32, 32};
     auto in = zero_inputs(d);
     in.a = zero_inputs(Dims{1, 64, 1, 1, 32, 32, 64}).a;  // [1, 1, 64, 64]: saved with chunk 64, called with 32
-    expect_rejected([&] { call_backward(in, d.K, d.C); }, "a shape");
+    EXPECT_THAT([&] { call_backward(in, d.K, d.C); }, ThrowsMessage<std::runtime_error>(HasSubstr("a shape")));
 }
 
 TEST_F(ChunkGatedDeltaRuleBwTest, RejectsMismatchedGateDtypes) {
     const Dims d{1, 64, 1, 1, 32, 32, 32};
     auto in = zero_inputs(d);
     in.beta = ttnn::typecast(in.beta, kBF16);
-    expect_rejected([&] { call_backward(in, d.K, d.C); }, "beta has unsupported dtype");
+    EXPECT_THAT(
+        [&] { call_backward(in, d.K, d.C); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("beta has unsupported dtype")));
 }
 
 }  // namespace
