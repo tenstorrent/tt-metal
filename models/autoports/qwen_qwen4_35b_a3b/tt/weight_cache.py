@@ -402,7 +402,8 @@ def capture_experts(ctx, mesh, rpb, name, gu, dn, wdtype, ks=2):
 
     b, XFeed = _builder(mesh, rpb)
     xf = b.add(XFeed("x", PRODUCER, 2048))
-    tk = b.add(MoeTopkFeed("tk", (3, 0)))
+    tkc = (3, 0) if (3, 0) not in set(b.rect_cores) else _free_cores(b, 1)[0]  # rpb 4: (3, 0) is a reader-rect core
+    tk = b.add(MoeTopkFeed("tk", tkc))
     b.add(Experts(name, gu, dn, xf, tk, wdtype=wdtype, out=OutL1([PRODUCER], 0, "cap"), ks=ks))
 
 
