@@ -2,16 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a60 router logits on the matrix unit (router_fpu.router_logits_fk; the method in router_fpu.py's docstring).
+// MoE router logits on the matrix unit (router_kernel.router_scores; the method in router_kernel.py's docstring).
 // Per unit (head, expert group, row tile):
+//   0. K_0 per row: max over the k tiles of |x| (SFPU), its row max (FPU reduce), the exponent bits times
+//      1.5 * 2^(25 - WX) (SFPU) -> CB_K.
 //   1. split: per k tile c, x (bf16 -> fp32 dest slot 0) and the row's K_0 = 1.5 * 2^23 * G_0 (fp32, COLUMN broadcast,
 //      slot 1); SFPU: piece_i = (r + K_i) - K_i, r -= piece_i, K_{i+1} = K_i * 2^-WX (slots 2 + i), packed as bf16
 //      (exact: <= WX significant bits) to CB_XP page i * DT + c.
 //   2. LoFi matmul (fp32 dest) over the piece pairs (RF_PAIRS, smallest first) and k tiles: dest slots 0..EG-1 +=
 //      x piece i (k tile c) @ gate piece j (k tile c, the group's EG expert tiles). Every lane of 8 products is exact
 //      (block fixed point), only the fp32 dest adds round.
-//   3. RF_EPI: sigmoid (ttnn.sigmoid's precise mode) -> CB_OUT, + expert bias (ROW broadcast, fp32 SFPU add) ->
-//      CB_OUT2; else the logits -> CB_OUT.
+//   3. sigmoid (ttnn.sigmoid's precise mode) -> CB_OUT, + expert bias (ROW broadcast, fp32 SFPU add) -> CB_OUT2.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -26,9 +27,6 @@
 #include "api/compute/reduce.h"
 #include "api/dataflow/circular_buffer.h"
 #include "dest_zero.hpp"
-#ifndef RF_KIN
-#define RF_KIN 0
-#endif
 
 #ifdef TRISC_MATH
 #include "sfpi.h"
@@ -55,7 +53,7 @@ inline void rfpu_split_t() {
 }
 inline void rfpu_split() { rfpu_split_t<RF_NX, RF_WX>(); }
 
-// RF_KIN: slots 0..7 = the row tile's 8 x tiles; slot 0 <- max over them of |x| (per element)
+// slots 0..7 = the row tile's 8 x tiles; slot 0 <- max over them of |x| (per element)
 inline void rfpu_absmax() {
 #pragma GCC unroll 1
     for (int p = 0; p < 32; ++p) {  // (dst_reg++: one plane)
@@ -71,7 +69,7 @@ inline void rfpu_absmax() {
     }
 }
 
-// RF_KIN: slot 0 column 0 = the row max of |x| -> K_0 = 2^floor(log2 max) * 1.5 * 2^(25 - WX) (rows of zeros: 0)
+// slot 0 column 0 = the row max of |x| -> K_0 = 2^floor(log2 max) * 1.5 * 2^(25 - WX) (rows of zeros: 0)
 inline void rfpu_k() {
     const sfpi::vFloat kmul = 1.5f * float(1u << (25 - RF_WX));
 #pragma GCC unroll 1
@@ -88,7 +86,7 @@ namespace {
 constexpr uint32_t CB_X = 0, CB_K = 1, CB_G = 2, CB_XP = 3, CB_BIAS = 4, CB_M = 5, CB_S = 6, CB_OUT = 16, CB_OUT2 = 17;
 constexpr uint32_t DT = RF_DT, EG = RF_EG, NG = RF_NG, NX = RF_NX, RT = RF_RT;
 constexpr uint32_t NGT = NG * DT * EG;
-constexpr uint32_t GR = RF_GR, RTG = RT / GR;  // row tiles per unit (RF_EPI: GR * EG <= 4)
+constexpr uint32_t GR = RF_GR, RTG = RT / GR;  // row tiles per unit (GR * EG <= 4)
 constexpr uint32_t PAIRS[] = {RF_PAIRS};  // (i << 8) | j, in accumulation order
 constexpr uint32_t NP = sizeof(PAIRS) / sizeof(PAIRS[0]);
 }  // namespace
@@ -102,32 +100,23 @@ void kernel_main() {
     const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
 
     CircularBuffer cbx(CB_X), cbk(CB_K), cbg(CB_G), cbxp(CB_XP), cbo(CB_OUT);
-#if RF_KIN
     CircularBuffer cbm(CB_M), cbs(CB_S);
     cbs.wait_front(1);  // the reduce scaler (1.0), written once by the reader
-#endif
-#if RF_EPI
     CircularBuffer cbb(CB_BIAS), cbo2(CB_OUT2);
-#endif
     uint32_t gcur = 0xFFFFFFFFu;
     for (uint32_t u = start; u < start + count; ++u) {
         const uint32_t key = u / RTG;
         if (key != gcur) {
             if (gcur != 0xFFFFFFFFu) {
                 cbg.pop_front(NGT);
-#if RF_EPI
                 cbb.pop_front(EG);
-#endif
             }
             cbg.wait_front(NGT);
-#if RF_EPI
             cbb.wait_front(EG);
-#endif
             gcur = key;
         }
         // 1. split (piece i of row tile ri, k tile c -> CB_XP page (ri * NX + i) * DT + c)
         cbx.wait_front(GR * DT);
-#if RF_KIN
         // 0. K_0 per row in the kernel: max over the k tiles of |x| (SFPU) -> CB_M (bf16, exact), its row max (FPU
         //    reduce, scaler 1.0) -> the exponent bits times 1.5 * 2^(25 - WX) (SFPU) -> CB_K (fp32)
         for (uint32_t ri = 0; ri < GR; ++ri) {
@@ -163,7 +152,6 @@ void kernel_main() {
             tile_regs_release();
             cbm.pop_front(1);
         }
-#endif
         cbk.wait_front(GR);
         cbxp.reserve_back(GR * NX * DT);
         pack_reconfig_data_format(CB_XP);
@@ -201,7 +189,6 @@ void kernel_main() {
                 matmul_block(CB_XP, CB_G, i * DT + c, (j * DT + c) * EG, 0, 0, EG, GR, NX * DT);
             }
         }
-#if RF_EPI
         constexpr uint32_t NT = GR * EG;
         sigmoid_tile_init<false>();
         for (uint32_t t = 0; t < NT; ++t) {
@@ -217,7 +204,6 @@ void kernel_main() {
         for (uint32_t t = 0; t < NT; ++t) {
             add_binary_tile(t, NT + t, NT + t);
         }
-#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(CB_OUT);
@@ -226,20 +212,16 @@ void kernel_main() {
             pack_tile(e, CB_OUT);
         }
         cbo.push_back(GR * EG);
-#if RF_EPI
         cbo2.reserve_back(GR * EG);
         for (uint32_t t = 0; t < GR * EG; ++t) {
             pack_tile(GR * EG + t, CB_OUT2);
         }
         cbo2.push_back(GR * EG);
-#endif
         tile_regs_release();
         cbxp.pop_front(GR * NX * DT);
     }
     if (gcur != 0xFFFFFFFFu) {
         cbg.pop_front(NGT);
-#if RF_EPI
         cbb.pop_front(EG);
-#endif
     }
 }

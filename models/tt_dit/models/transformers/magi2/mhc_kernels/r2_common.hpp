@@ -4,7 +4,7 @@
 
 #pragma once
 
-// a58 ring2 MoE routing (expert_kernel.ring2_index / ring2_combine): shared layout and the per-call balance plan.
+// The preview MoE's routing index and combine (ring2.py): shared layout and the per-call balance plan.
 //
 // Every SP device holds the expert weights of its own group (global experts s * 32 ...) and of the previous device's
 // group (s - 1 mod SP): local slot j < 32 = own expert j, j >= 32 = previous group's expert j - 32; local expert
@@ -12,9 +12,9 @@
 // cut run on device q (owner), tokens from the cut on device q + 1 (helper). The cuts come from the routing alone
 // (identical on every device: the compact routing of all rows is all-gathered), so the owner and the helper agree.
 //
-// Inputs: R2 [1, 2 HL, N, 32] bf16 TILE: heads 0 .. HL - 1 the top-k expert ids (cols 0 .. K - 1, integers in bf16),
-// heads HL .. 2 HL - 1 their routing weights (bf16; routed = weight > 0, as ttnn.gtz). Page of (head h, tile t):
-// ids h * T + t, weights (HL + h) * T + t. Faces 16x16 row-major: token i, column k at (i >> 4) * 512 + (i & 15) * 16 + k.
+// Input: R2 [1, HL, N, 2K] bf16 TILE: columns 0 .. K - 1 the top-k expert ids (integers in bf16), K .. 2K - 1 their
+// routing weights (bf16; routed = weight > 0). Page of (head h, tile t): h * T + t. Faces 16x16 row-major: token i,
+// column k at (i >> 4) * 512 + (i & 15) * 16 + k.
 // Tables (uint32): cnt [HL * P, 128] (per (head, chunk): words 0-63 slot counts, 64-71 group counts), ltab [HL * T,
 // 128] (per tile: the same counts in the tile's chunk before the tile), lists [HL * P * 64, LMAX], info (below).
 
@@ -27,8 +27,8 @@
 #define R2_K 6
 #endif
 
-// a67: the Blackhole cache invalidate (invalidate_l1_cache: asm("fence"), no memory clobber) as a compiler barrier
-// too, so plain (non-volatile) loads of NoC-written L1 cannot move above it
+// The Blackhole cache invalidate (invalidate_l1_cache: asm("fence"), no memory clobber) as a compiler barrier too, so
+// plain (non-volatile) loads of NoC-written L1 cannot move above it
 #define R2_SYNC() asm volatile("fence" ::: "memory")
 
 namespace r2 {
@@ -36,7 +36,8 @@ namespace r2 {
 constexpr uint32_t ROW_WORDS = 128;  // cnt / ltab page (512 B)
 constexpr uint32_t GRP0 = 64;        // first group word in a cnt / ltab row
 constexpr uint32_t SLOTS = 64;
-// info words: counts [G2], skip [G2], base [G2], then cut_own, cut_prev, total rows, own group, prev group
+// info words: counts [G2], skip [G2], base [G2] (each expert's first output row, multiples of R2_ALIGN), then
+// cut_own, cut_prev, total rows, own group, prev group
 constexpr uint32_t G2 = IX_HL * SLOTS;
 constexpr uint32_t I_COUNTS = 0, I_SKIP = G2, I_BASE = 2 * G2, I_CUTS = 3 * G2;
 constexpr uint32_t INFO_WORDS = (3 * G2 + 8 + 15) & ~15u;

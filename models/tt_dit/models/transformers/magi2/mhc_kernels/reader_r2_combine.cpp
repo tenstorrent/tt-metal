@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a58 ring2 combine, reader (compute_combine_dense.cpp, writer_mhc_mix.cpp): reader_combine_dense.cpp's W @ Y per
-// 32-token tile, with the routed pairs from the compact routing (r2_common.hpp): token i's slots in top-k order, the
-// pairs of the experts this device ran (info counts > 0: own group not moved, previous group moved); y row = base[g] + rank - skip[g]
-// (rank: the token's position in its expert's full token list, from the scan's chunk counts and tile prefixes).
+// MoE combine, reader (compute_combine_dense.cpp, writer_mhc_mix.cpp): out = W @ Y per 32-token tile, with the routed
+// pairs from the compact routing (r2_common.hpp): token i's slots in top-k order, the pairs of the experts this device
+// ran (info counts > 0: own group not moved, previous group moved); y row = base[g] + rank - skip[g] (rank: the token's
+// position in its expert's token list, from the scan's chunk counts and tile prefixes). Per tile the pairs' y rows
+// are packed densely, 32 per K tile (zero rows after the last), and W holds each pair's fp32 weight at (token, pair).
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -54,9 +55,9 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbx(cb_x), cbw(cb_w), cbm(cb_meta), cbs(cb_scr);
     cbs.reserve_back(1);
-    // scratch: 2 x (ids tile | weights tile | ltab row) | zeros | pair rows, tokens, weights | cnt rows (P) | info
+    // scratch: 2 x (routing tile | ltab row) | zeros | pair rows, tokens, weights | cnt rows (P) | info
     const uint32_t buf_l1 = cbs.get_write_ptr();
-    constexpr uint32_t BUF = 2 * TB + ROW;
+    constexpr uint32_t BUF = TB + ROW;
     constexpr uint32_t ZERO_BYTES = F32T > ROW_BYTES ? F32T : ROW_BYTES;
     constexpr uint32_t ZERO_ROWS = ZERO_BYTES / ROW_BYTES;
     const uint32_t zero_l1 = buf_l1 + 2 * BUF;
@@ -88,17 +89,11 @@ void kernel_main() {
         }
         const uint32_t bb = buf_l1 + b * BUF;
         noc.async_read(r2_acc, CoreLocalMem<uint32_t>(bb), TB, {.page_id = h * IX_T + t}, {});
-#if !R2_PACK1
-        noc.async_read(r2_acc, CoreLocalMem<uint32_t>(bb + TB), TB, {.page_id = (IX_HL + h) * IX_T + t}, {});
-#endif
-        noc.async_read(ltab_acc, CoreLocalMem<uint32_t>(bb + 2 * TB), 256, {.page_id = tt}, {});
+        noc.async_read(ltab_acc, CoreLocalMem<uint32_t>(bb + TB), 256, {.page_id = tt}, {});
     };
 
     uint32_t pre[r2::SLOTS];
     uint32_t rank[r2::SLOTS];
-#if R2_FAST
-    uint32_t yoff[r2::SLOTS];  // a67: base[g] - skip[g] of the current head's slots (mod 2^32, as the sum below)
-#endif
     uint32_t cur = 0xFFFFFFFFu;
     if (count > 0) {
         issue(start, 0);
@@ -109,9 +104,6 @@ void kernel_main() {
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t tt = start + k, b = k & 1;
         invalidate_l1_cache();
-#if R2_FAST
-        R2_SYNC();
-#endif
         const uint32_t h = tt / IX_T, t = tt % IX_T, c = r2::chunk_of(t);
         if (h * IX_P + c != cur) {
             for (uint32_t j = 0; j < r2::SLOTS; ++j) {
@@ -120,67 +112,17 @@ void kernel_main() {
                     s += cntv[cc * r2::ROW_WORDS + j];
                 }
                 pre[j] = s;
-#if R2_FAST
-                yoff[j] = info[r2::I_BASE + h * r2::SLOTS + j] - info[r2::I_SKIP + h * r2::SLOTS + j];
-#endif
             }
             cur = h * IX_P + c;
         }
         const uint32_t bb = buf_l1 + b * BUF;
         const uint16_t* ids = reinterpret_cast<const uint16_t*>(bb);
-#if R2_PACK1
-        const uint16_t* ws = ids + R2_K;
-#else
-        const uint16_t* ws = reinterpret_cast<const uint16_t*>(bb + TB);
-#endif
-        const uint32_t* ltrow = reinterpret_cast<const uint32_t*>(bb + 2 * TB);
+        const uint16_t* ws = ids + R2_K;  // the weights: columns K .. 2K - 1
+        const uint32_t* ltrow = reinterpret_cast<const uint32_t*>(bb + TB);
         for (uint32_t j = 0; j < r2::SLOTS; ++j) {
             rank[j] = pre[j] + ltrow[j];
         }
         uint32_t npairs = 0;
-#if R2_FAST && R2_PACK1 && (R2_K % 2 == 0)
-        // a67: the same pairs in the same order: 32-bit word loads (two bf16 columns each); per slot the y row
-        // offset base - skip kept on the stack (one L1 info read per pair instead of three)
-        {
-            const uint32_t* tw = reinterpret_cast<const uint32_t*>(bb);
-            for (uint32_t i = 0; i < 32; ++i) {
-                const uint32_t* row = tw + (i >> 4) * 256 + (i & 15) * 8;
-                uint32_t idw[R2_K / 2], ww[R2_K / 2];
-                for (uint32_t p = 0; p < R2_K / 2; ++p) {
-                    idw[p] = row[p];
-                    ww[p] = row[R2_K / 2 + p];
-                }
-                uint32_t n = 0;
-                for (uint32_t q = 0; q < R2_K; ++q) {
-                    const uint32_t w16 = (q & 1) ? (ww[q >> 1] >> 16) : (ww[q >> 1] & 0xFFFFu);
-                    if (!r2::routed(w16)) {
-                        continue;
-                    }
-                    const uint32_t id = r2::bf16_int((q & 1) ? (idw[q >> 1] >> 16) : (idw[q >> 1] & 0xFFFFu));
-                    const uint32_t grp = id >> 5;
-                    uint32_t j;
-                    if (grp == own) {
-                        j = id & 31;
-                    } else if (grp == prev) {
-                        j = 32 + (id & 31);
-                    } else {
-                        continue;
-                    }
-                    const uint32_t g = h * r2::SLOTS + j;
-                    const uint32_t r = yoff[j] + rank[j];
-                    rank[j] = rank[j] + 1;
-                    if (info[r2::I_COUNTS + g] > 0 && n < MAX_SLOTS && r < TABLE_ROWS) {
-                        rowsv[npairs] = r;
-                        tokv[npairs] = i;
-                        wbv[npairs] = w16 << 16;
-                        ++npairs;
-                        ++n;
-                    }
-                }
-            }
-        }
-        if (false)
-#endif
         for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t base = (i >> 4) * 512 + (i & 15) * 16;
             uint32_t n = 0;

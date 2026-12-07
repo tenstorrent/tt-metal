@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// a60 router logits on the matrix unit: per unit (h, eg, r) the RF_EG fp32 output tiles, page (h * RT + r) * ET +
-// eg * EG + ee (reader_router_fpu.cpp's deal). RF_EPI: also the second output (scores + bias), same pages.
+// MoE router on the matrix unit, writer: per unit (h, eg, r) the RF_EG fp32 tiles of the scores and of scores + bias,
+// page (h * RT + r) * ET + eg * EG + ee (reader_router_fpu.cpp's deal).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -22,12 +22,10 @@ void kernel_main() {
     constexpr uint32_t EG = RF_EG, ET = RF_ET, RT = RF_RT, NEG = RF_NEG;
     const uint32_t opage = get_local_cb_interface(CB_OUT).fifo_page_size;
     const auto s_out = TensorAccessor(out_args, out_addr);
-#if RF_EPI
     constexpr uint32_t CB_OUT2 = 17;
-    constexpr auto out2_args = TensorAccessorArgs<RF_O2_CTA>();
+    constexpr auto out2_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     const auto s_out2 = TensorAccessor(out2_args, get_common_arg_val<uint32_t>(1));
     CircularBuffer cbo2(CB_OUT2);
-#endif
 
     Noc noc;
     CircularBuffer cbo(CB_OUT);
@@ -42,17 +40,13 @@ void kernel_main() {
             const uint32_t page = (h * RT + r0 + t / EG) * ET + eg * EG + t % EG;
             noc.async_write(cbo, s_out, opage, {.offset_bytes = t * opage}, {.page_id = page});
         }
-#if RF_EPI
         cbo2.wait_front(NT);
         for (uint32_t t = 0; t < NT; ++t) {
             const uint32_t page = (h * RT + r0 + t / EG) * ET + eg * EG + t % EG;
             noc.async_write(cbo2, s_out2, opage, {.offset_bytes = t * opage}, {.page_id = page});
         }
-#endif
         noc.async_write_barrier();
         cbo.pop_front(NT);
-#if RF_EPI
         cbo2.pop_front(NT);
-#endif
     }
 }

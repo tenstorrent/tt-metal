@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// MAGI-2 routed expert combine, dense (reader_combine_dense.cpp), compute. Per 32-token tile: KT K tiles of packed
-// routed rows (row-major bf16) tilized, then out [32 tokens, d] = W [32, 32 KT] @ Y [32 KT, d]: fp32 weights (tf32 in
-// the source register, as the broadcast products of compute_combine.cpp), HiFi4, fp32 dest; packed bf16.
+// MoE combine, compute (reader_r2_combine.cpp). Per 32-token tile: KT K tiles of packed routed rows (row-major bf16)
+// tilized, then out [32 tokens, d] = W [32, 32 KT] @ Y [32 KT, d]: fp32 weights (tf32 in the source register), HiFi4,
+// fp32 dest; packed bf16.
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -53,9 +53,7 @@ void kernel_main() {
         cbx.reserve_back(X_PAGES);  // constant blocks: the ring never splits one
         for (uint32_t k = 0; k < kt; ++k) {
             cbxrm.wait_front(DT);
-#if !(CDIAG & 2)  // diagnostic: no tilize / matmul
             tilize_block(cb_xrm, DT, cb_x, 0, k * DT);
-#endif
             cbxrm.pop_front(DT);
         }
         tilize_uninit(cb_xrm, cb_x);
@@ -70,13 +68,11 @@ void kernel_main() {
         cbo.reserve_back(DT);
         for (uint32_t o = 0; o < DT; o += OUT_CT) {
             tile_regs_acquire();
-#if !(CDIAG & 2)
             for (uint32_t k = 0; k < kt; ++k) {
                 for (uint32_t i = 0; i < OUT_CT; ++i) {
                     matmul_tiles(cb_w, cb_x, k, k * DT + o + i, i);
                 }
             }
-#endif
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t i = 0; i < OUT_CT; ++i) {
