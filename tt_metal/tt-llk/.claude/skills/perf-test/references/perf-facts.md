@@ -119,8 +119,9 @@ missing `tile_cnt` with 1, so their `TILE_LOOP` rows are divided by
 
 Differences that matter when comparing architectures:
 
-- The same matmul name carries three formulas: WH/BH `perf_matmul` and Quasar
-  count `rt * ct * kt`, `perf_math_matmul` multiplies by `num_blocks`, and
+- The same matmul name carries three formulas: WH/BH `perf_matmul` counts
+  `rt * ct * kt * num_blocks` (`num_blocks` is 1 outside the dest hand-off rows
+  of `test_perf_math_matmul`), Quasar counts `rt * ct * kt`, and
   `perf_matmul_custom` counts only the output tiles `rt * ct`. A per-tile
   cycle count from one is not comparable with another.
 - Binary SFPU kernels count operand tiles, not result tiles, so per-tile
