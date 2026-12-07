@@ -1,5 +1,28 @@
 # Task 1436: old Eros CPU reference, part 2 (seed 43 and the reference-picture clip)
 
+
+## WOUND DOWN 11:20 PST 2026-12-07 (run 5275): old Eros dropped, nothing of this task runs or lies anywhere
+
+User's words (verbatim, message id 3805, about 10:45 PST 12-07): "we can forget about old eros. it's blurry and shimmery."
+Everything below this section is history: no step in it is to be taken again.
+
+- Renders ended by the pids their launchers recorded (`bfend1436.sh end`, no clip made):
+  A (seed 43, served recipe) on yyz2-c31u02: driver 48947, render 49091, guard 4174537, ended 11:19:58 PST with forward 1
+  of 4 kept and forward 2 running for 59 min. B (reference-picture file) on yyz2-b20u20: driver 3759434, render 676770,
+  guard 3759437, ended 11:20:23 PST with 3 of 4 forwards kept (4492 / 4490 / 4572 s) and forward 4 running for 63 min.
+  The blx04 watcher `post1436w` (pid 3536477) was stopped first with `ttp detach --stop`.
+- Boxes: /home/smarton/fasth3-ref1436 looked at (94 G on yyz2-c31u02, 95 G on yyz2-b20u20) and removed. Root disk
+  yyz2-c31u02 503 G used / 332 G free before, 409 G / 426 G after; yyz2-b20u20 480 G / 355 G before, 386 G / 449 G after.
+  A look over each box's process list found none of ours; yyz2-d35u08 has neither folder nor process of this task.
+  ~/.cache and /mnt/raid/smarton on the boxes are Quad's (tray test): not touched.
+- Change entries 7856 (yyz2-c31u02) and 7799 (yyz2-b20u20) closed; 7798 and 7828 were closed in run 5252.
+- Quad told: reply c28749d7617b8b38 (yyz2-c31u02 free) and reply 25e24f4edddb4709 (the root-disk growth of 10:00-10:45 PST
+  was this task's render staging; later FastH3 renders put large files on /mnt/raid/smarton where it is mounted).
+- blx04: the trace record went to /home/smarton/fasth3/private/blur-olderos/trace/ (trace-s44.txt, trace-s42.txt,
+  diff-s44.png, diff-s42.png, swim-cpu.txt, the note's three parts, the old box's logs in box-d35u08-logs/, the watcher's
+  box rows in box-rows/); /home/smarton/fasth3/data/t1436 (118 M, with the kept forward 1 of seed 43) removed.
+  Paths under /home/smarton/fasth3/data/t1436 named below no longer exist.
+- yyz2-b20u20 is free for the HyperFlow Flash CPU reference (task 1446).
 Order o569 (urgent). No tree change (`no_push`). Times are PST (the host clock is UTC: PST = UTC - 8).
 
 ## State at 06:40 PST 2026-12-07 (run 5200)
