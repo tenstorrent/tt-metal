@@ -94,44 +94,60 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
         return input_shape[dim];
     });
     auto output_shape = Shape(std::move(output_shape_vec));
+    auto output_padded_shape = output_shape;
+    if (input_tensor.layout() == Layout::TILE && output_shape.rank() >= 2) {
+        const auto& tile = input_tensor.tensor_spec().tile();
+        output_padded_shape[-2] = tt::round_up(output_shape[-2], tile.get_height());
+        output_padded_shape[-1] = tt::round_up(output_shape[-1], tile.get_width());
+    }
 
     auto output_mem_config = attributes.output_mem_config;
 
-    // ND-sharded fallback: permute is a dimension reorder, so the shard follows the
-    // same permutation. Keep ND provenance instead of dropping into legacy synthesis,
-    // otherwise the output loses created_with_nd_shard_spec for 4D / rank-greater-4.
+    // Only inherited ND geometry needs deriving. An explicit spec is already in
+    // the output frame, even when the input is also ND-sharded.
     if (output_mem_config.created_with_nd_shard_spec() && output_mem_config.nd_shard_spec().has_value()) {
         auto nd_spec = *output_mem_config.nd_shard_spec();
-        if (input_tensor.memory_config().created_with_nd_shard_spec() && input_tensor.nd_shard_spec().has_value()) {
-            // An ND-sharded input keeps the existing derivation: the shard shape is reordered
-            // by the same permutation as the tensor. The attributes cannot tell whether this
-            // config was supplied by the caller or defaulted from the input, so both behave
-            // alike here.
-            ttsl::SmallVector<uint32_t> shard_shape_vec(attributes.dims.size());
-            std::transform(attributes.dims.begin(), attributes.dims.end(), shard_shape_vec.begin(), [&](auto dim) {
-                return input_tensor.nd_shard_spec()->shard_shape[dim];
-            });
-            nd_spec = nd_spec.with_shard_shape(Shape(std::move(shard_shape_vec)));
-            if (input_tensor.layout() == Layout::TILE) {
-                // A batch shard extent moved into H/W need not be tile aligned.
-                // Reuse the ND derivation to align it and keep CONTIGUOUS_1D's
-                // shard-count/grid invariant when that alignment merges shards.
-                ttsl::SmallVector<uint32_t> permuted_padded_shape(attributes.dims.size());
-                std::transform(
-                    attributes.dims.begin(), attributes.dims.end(), permuted_padded_shape.begin(), [&](auto dim) {
-                        return input_tensor.padded_shape()[dim];
-                    });
+        if (!attributes.output_mem_config_is_explicit && input_tensor.memory_config().created_with_nd_shard_spec() &&
+            input_tensor.nd_shard_spec().has_value()) {
+            if (nd_spec.shard_shape.rank() < input_shape.rank()) {
+                // A lower-rank shard shape is trailing-aligned; leading tensor
+                // axes are folded into its first extent. Those folded shards
+                // can cross batch boundaries, so zero-extending the shape and
+                // permuting it as independent axes would misrepresent them.
                 nd_spec = common::rescale_nd_shard_spec_for_output(
                     nd_spec,
-                    Shape(std::move(permuted_padded_shape)),
-                    output_shape,
+                    input_tensor.padded_shape(),
+                    // Padding must precede folding the leading axes. Otherwise
+                    // a short output H undercounts shard rows for GRID_2D.
+                    output_padded_shape,
                     input_tensor.dtype(),
                     tt::tt_metal::PageConfig(input_tensor.layout()),
                     output_mem_config.buffer_type());
+            } else {
+                ttsl::SmallVector<uint32_t> shard_shape_vec(attributes.dims.size());
+                std::transform(attributes.dims.begin(), attributes.dims.end(), shard_shape_vec.begin(), [&](auto dim) {
+                    return input_tensor.nd_shard_spec()->shard_shape[dim];
+                });
+                nd_spec = nd_spec.with_shard_shape(Shape(std::move(shard_shape_vec)));
+                if (input_tensor.layout() == Layout::TILE) {
+                    // A batch shard extent moved into H/W need not be tile aligned.
+                    // Reuse the ND derivation to align it and keep CONTIGUOUS_1D's
+                    // shard-count/grid invariant when that alignment merges shards.
+                    ttsl::SmallVector<uint32_t> permuted_padded_shape(attributes.dims.size());
+                    std::transform(
+                        attributes.dims.begin(), attributes.dims.end(), permuted_padded_shape.begin(), [&](auto dim) {
+                            return input_tensor.padded_shape()[dim];
+                        });
+                    nd_spec = common::rescale_nd_shard_spec_for_output(
+                        nd_spec,
+                        Shape(std::move(permuted_padded_shape)),
+                        output_shape,
+                        input_tensor.dtype(),
+                        tt::tt_metal::PageConfig(input_tensor.layout()),
+                        output_mem_config.buffer_type());
+                }
             }
         }
-        // A non-ND input cannot have produced an ND config by defaulting, so this one came from
-        // the caller and is already expressed in the output frame: honor it verbatim.
         return tt::tt_metal::TensorSpec(
             output_shape,
             tt::tt_metal::TensorLayout(
@@ -142,15 +158,6 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
 
     // Derive shard_spec when sharded output lacks one.
     if (output_mem_config.is_sharded() && !output_mem_config.shard_spec().has_value()) {
-        ttsl::SmallVector<uint32_t> output_padded_vec(output_shape.view().begin(), output_shape.view().end());
-        if (input_tensor.layout() == Layout::TILE && output_shape.rank() >= 2) {
-            const auto& tile = input_tensor.tensor_spec().tile();
-            auto r = output_shape.rank();
-            output_padded_vec[r - 2] = tt::round_up(output_padded_vec[r - 2], tile.get_height());
-            output_padded_vec[r - 1] = tt::round_up(output_padded_vec[r - 1], tile.get_width());
-        }
-        auto output_padded_shape = Shape(std::move(output_padded_vec));
-
         // Adapt input shard spec only when input/output share the same shard layout.
         bool derived = false;
         if (input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
@@ -234,7 +241,8 @@ ttnn::operations::data_movement::PermuteDeviceOperation::tensor_return_value_t p
     const ttsl::SmallVector<uint32_t>& dims,
     const std::optional<MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
-    float pad_value) {
+    float pad_value,
+    bool output_mem_config_is_explicit) {
     using OperationType = ttnn::operations::data_movement::PermuteDeviceOperation;
 
     // BH sharded 8-bit int RM permute (#61827): the RM reader's alignment bounce covers interleaved input only,
@@ -273,9 +281,13 @@ ttnn::operations::data_movement::PermuteDeviceOperation::tensor_return_value_t p
     }
 
     const MemoryConfig output_mem_config = memory_config.value_or(input_tensor.memory_config());
-    const auto attributes = [&](const MemoryConfig& mem_config) {
+    const bool explicit_config = memory_config.has_value() && output_mem_config_is_explicit;
+    const auto attributes = [&](const MemoryConfig& mem_config, bool is_explicit) {
         return OperationType::operation_attributes_t{
-            .dims = dims, .output_mem_config = mem_config, .pad_value = pad_value};
+            .dims = dims,
+            .output_mem_config = mem_config,
+            .pad_value = pad_value,
+            .output_mem_config_is_explicit = is_explicit};
     };
     return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
         input_tensor,
@@ -283,13 +295,15 @@ ttnn::operations::data_movement::PermuteDeviceOperation::tensor_return_value_t p
         optional_output_tensor,
         [&] {
             return OperationType::compute_output_specs(
-                attributes(output_mem_config),
+                attributes(output_mem_config, explicit_config),
                 OperationType::tensor_args_t{
                     .input_tensor = input_tensor, .optional_output_tensor = optional_output_tensor});
         },
         [&](const Tensor& input, const std::optional<MemoryConfig>& explicit_mem_config) {
             return ttnn::device_operation::launch<OperationType>(
-                attributes(explicit_mem_config.value_or(output_mem_config)),
+                attributes(
+                    explicit_mem_config.value_or(output_mem_config),
+                    explicit_mem_config.has_value() || explicit_config),
                 OperationType::tensor_args_t{
                     .input_tensor = input,
                     .optional_output_tensor = explicit_mem_config.has_value() ? std::nullopt : optional_output_tensor});

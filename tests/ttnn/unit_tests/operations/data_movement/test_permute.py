@@ -907,6 +907,153 @@ def test_transpose_empty_to_sharded_output(device, expect_error):
 _BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
 
 
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, *_BLOCK_FLOATS])
+@pytest.mark.parametrize("shard_height", [32, 64])
+@pytest.mark.parametrize("orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
+@pytest.mark.parametrize("dims", [(1, 0, 2, 3), (0, 1, 3, 2), (2, 0, 1, 3)])
+def test_permute_tiled_lower_rank_nd_grid2d(device, dtype, shard_height, orientation, dims):
+    """A fixed 2D grid must accommodate output rows after tile padding and leading-axis folding."""
+    torch.manual_seed(67720)
+    source = torch.randint(4, 8, (2, 3, 32, 64)).float() / 4
+    grid_shape = (2, 192 // shard_height)
+    if orientation == ttnn.ShardOrientation.COL_MAJOR:
+        grid_shape = grid_shape[::-1]
+    config = ttnn.MemoryConfig(
+        ttnn.BufferType.L1,
+        ttnn.NdShardSpec(
+            ttnn.Shape((shard_height, 32)),
+            _core_grid(((0, 0), (grid_shape[0] - 1, grid_shape[1] - 1))),
+            orientation,
+            ttnn.ShardDistributionStrategy.GRID_2D,
+        ),
+    )
+    x = ttnn.from_torch(source, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
+    y = ttnn.permute(x, dims)
+    spec = y.memory_config().nd_shard_spec
+    assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+    assert y.memory_config().buffer_type == ttnn.BufferType.L1
+    assert spec.shard_distribution_strategy == ttnn.ShardDistributionStrategy.GRID_2D
+    assert spec.orientation == orientation
+    assert_exact(ttnn.to_torch(x).permute(dims), ttnn.to_torch(y))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, *_BLOCK_FLOATS])
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM])
+@pytest.mark.parametrize("shard_shape", [(32, 32), (64, 32)])
+@pytest.mark.parametrize("dims", [(1, 0, 2, 3), (0, 1, 3, 2), (2, 1, 3, 0)])
+@pytest.mark.parametrize(
+    "strategy", [ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D]
+)
+def test_permute_tiled_lower_rank_nd_shards(device, dtype, buffer_type, shard_shape, dims, strategy):
+    """Trailing ND extents include folded leading axes; a 64-row shard crosses batches here."""
+    torch.manual_seed(67720)
+    source = torch.randint(4, 8, (2, 3, 32, 64)).float() / 4
+    config = ttnn.MemoryConfig(
+        buffer_type,
+        ttnn.NdShardSpec(
+            ttnn.Shape(shard_shape), _core_grid(((0, 0), (1, 0))), ttnn.ShardOrientation.ROW_MAJOR, strategy
+        ),
+    )
+    x = ttnn.from_torch(source, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
+    y = ttnn.permute(x, dims)
+    assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+    assert y.memory_config().buffer_type == buffer_type
+    spec = y.memory_config().nd_shard_spec
+    assert spec is not None and len(spec.shard_shape) == 2, y.memory_config()
+    assert spec.shard_distribution_strategy == strategy
+    if dims == (1, 0, 2, 3):
+        assert tuple(spec.shard_shape) == shard_shape, spec
+    assert_exact(ttnn.to_torch(x).permute(dims), ttnn.to_torch(y))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, *_BLOCK_FLOATS])
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM])
+@pytest.mark.parametrize(
+    "dims,requested_shape",
+    [((1, 0, 2, 3), (3, 1, 32, 64)), ((0, 1, 3, 2), (2, 1, 32, 32)), ((2, 0, 1, 3), (8, 2, 32, 64))],
+)
+def test_permute_tiled_explicit_nd_output(device, isolate_program_cache, dtype, buffer_type, dims, requested_shape):
+    """Explicit ND output geometry must survive, including cache hits after a defaulted call."""
+    grid = _core_grid(((0, 0), (1, 0)))
+
+    def config(shape):
+        return ttnn.MemoryConfig(
+            buffer_type,
+            ttnn.NdShardSpec(
+                ttnn.Shape(shape),
+                grid,
+                ttnn.ShardOrientation.ROW_MAJOR,
+                ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+            ),
+        )
+
+    entries_after_warmup = None
+    for seed in (67720, 67721):
+        torch.manual_seed(seed)
+        source = torch.randint(4, 8, (2, 3, 32, 64)).float() / 4
+        x = ttnn.from_torch(
+            source, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config((1, 1, 32, 64))
+        )
+        try:
+            expected = ttnn.to_torch(x).permute(dims)
+            default_spec = None
+            # Equal input configs can mean either "derive" or "honor verbatim";
+            # that provenance must also be part of the program-cache key.
+            for requested in (None, config((1, 1, 32, 64)), config(requested_shape), None):
+                with device.cache_entries_counter.measure():
+                    y = ttnn.permute(x, dims, memory_config=requested)
+                try:
+                    assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+                    assert y.memory_config().buffer_type == buffer_type
+                    actual_spec = y.memory_config().nd_shard_spec
+                    assert actual_spec is not None, y.memory_config()
+                    if requested is not None:
+                        requested_spec = requested.nd_shard_spec
+                        assert actual_spec.shard_shape == requested_spec.shard_shape
+                        assert actual_spec.grid == requested_spec.grid
+                        assert actual_spec.orientation == requested_spec.orientation
+                        assert actual_spec.shard_distribution_strategy == requested_spec.shard_distribution_strategy
+                    elif default_spec is None:
+                        default_spec = actual_spec.shard_shape
+                    else:
+                        assert actual_spec.shard_shape == default_spec
+                    assert_exact(expected, ttnn.to_torch(y))
+                finally:
+                    ttnn.deallocate(y)
+        finally:
+            ttnn.deallocate(x)
+        if entries_after_warmup is None:
+            entries_after_warmup = device.cache_entries_counter.total
+            assert entries_after_warmup > 0
+        else:
+            assert (
+                device.cache_entries_counter.total == entries_after_warmup
+            ), "Repeated calls must reuse cached programs"
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, *_BLOCK_FLOATS])
+@pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM])
+@pytest.mark.parametrize("dims", [(1, 0, 2, 3, 4), (2, 1, 3, 4, 0)])
+def test_permute_tiled_rank5_lower_rank_nd_shards(device, dtype, buffer_type, dims):
+    torch.manual_seed(67720)
+    source = torch.randint(4, 8, (2, 2, 3, 32, 64)).float() / 4
+    config = ttnn.MemoryConfig(
+        buffer_type,
+        ttnn.NdShardSpec(
+            ttnn.Shape((1, 32, 32)),
+            _core_grid(((0, 0), (1, 0))),
+            ttnn.ShardOrientation.ROW_MAJOR,
+            ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+        ),
+    )
+    x = ttnn.from_torch(source, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=config)
+    y = ttnn.permute(x, dims)
+    assert y.dtype == dtype and y.layout == ttnn.TILE_LAYOUT
+    assert y.memory_config().buffer_type == buffer_type
+    assert len(y.memory_config().nd_shard_spec.shard_shape) == 3
+    assert_exact(ttnn.to_torch(x).permute(dims), ttnn.to_torch(y))
+
+
 @pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
 def test_permute_block_float_nonfinite_device_reference(device, dtype):
     """Match device conversion of nonfinite values without a host conversion changing NaN signs."""
@@ -1023,6 +1170,7 @@ def test_permute_tiled_derive_dram_block_shards(device, dtype, input_buffer):
     assert_exact(ttnn.to_torch(x).permute(2, 1, 3, 0), ttnn.to_torch(y))
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
 @pytest.mark.parametrize("kind", ["height", "width", "block", "nd_round_robin", "nd_contiguous"])
 @pytest.mark.parametrize("buffer_type", [ttnn.BufferType.L1, ttnn.BufferType.DRAM])
@@ -1100,6 +1248,7 @@ def test_permute_block_float_shard_placements(device, dtype, kind, buffer_type, 
             ttnn.deallocate(tensor)
 
 
+@pytest.mark.nightly
 @pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
 @pytest.mark.parametrize("shape", [(4, 1, 64, 64), (4, 17, 33, 65), (4, 33, 17, 33)])
 @pytest.mark.parametrize("dims", list(itertools.permutations(range(4))))
@@ -1449,7 +1598,9 @@ def test_permute_rm_nd_height_input_subaligned_output_rows(device):
         memory_config=_nd_shards([1, 1, 2, 8], _core_grid(((0, 0), (1, 0)))),
     )
 
-    output = ttnn.permute(t, (1, 0, 3, 2), memory_config=t.memory_config())
+    # Inherit the input placement so the output's ND shape is derived. An explicit
+    # memory_config is already in output coordinates and must remain unchanged.
+    output = ttnn.permute(t, (1, 0, 3, 2))
 
     _assert_subaligned_nd_rows(output.memory_config())
     assert_equal(x.permute(1, 0, 3, 2), ttnn.to_torch(output))

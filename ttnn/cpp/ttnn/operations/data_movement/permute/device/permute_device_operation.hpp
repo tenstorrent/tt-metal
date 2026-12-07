@@ -23,6 +23,7 @@ struct PermuteDeviceOperation {
         const ttsl::SmallVector<uint32_t> dims;
         const MemoryConfig output_mem_config;
         const float pad_value = 0.0f;
+        const bool output_mem_config_is_explicit = false;
     };
     struct tensor_args_t {
         const Tensor& input_tensor;
@@ -106,5 +107,6 @@ ttnn::operations::data_movement::PermuteDeviceOperation::tensor_return_value_t p
     const ttsl::SmallVector<uint32_t>& dims,
     const std::optional<MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
-    float pad_value = 0.0f);
+    float pad_value = 0.0f,
+    bool output_mem_config_is_explicit = true);
 }  // namespace ttnn::prim

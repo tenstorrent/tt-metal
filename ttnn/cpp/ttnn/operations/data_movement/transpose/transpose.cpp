@@ -207,7 +207,8 @@ inline Tensor transpose_(
     }
 
     auto prim_permute = [&](const ttnn::Tensor& input, const ttsl::SmallVector<uint32_t>& dims) -> ttnn::Tensor {
-        return ttnn::prim::permute(input, dims, output_mem_constructed, std::nullopt, pad_value);
+        return ttnn::prim::permute(
+            input, dims, output_mem_constructed, std::nullopt, pad_value, output_mem_config_is_explicit);
     };
 
     bool interleaved_rm = !a.is_sharded() && a.layout() == Layout::ROW_MAJOR;

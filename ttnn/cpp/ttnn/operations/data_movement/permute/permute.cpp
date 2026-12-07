@@ -75,7 +75,13 @@ ttnn::Tensor permute_impl(
                        ? MemoryConfig(input_memory_config.buffer_type(), input_memory_config.nd_shard_spec())
                        : MemoryConfig(input_memory_config.memory_layout(), input_memory_config.buffer_type()))
                 : input_memory_config;
-        return ttnn::prim::permute(input, dims, output_mem_config.value_or(default_config), std::nullopt, pad_value);
+        return ttnn::prim::permute(
+            input,
+            dims,
+            output_mem_config.value_or(default_config),
+            std::nullopt,
+            pad_value,
+            output_mem_config.has_value());
     };
 
     // An MX tile (Quasar) is not a flat element array: only the 4D CN permute moves whole tiles. Every other MX
