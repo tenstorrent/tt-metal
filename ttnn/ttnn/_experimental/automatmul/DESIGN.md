@@ -5134,6 +5134,33 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     than the untransposed plan, priced 1.1 %) makes ISR-7d pick the old transposed plan (29.6 vs 29.7 us priced; a marginal
     price difference). Measured, the ISR-7d pick vs a9d14ea's: 29.71 vs 30.24 us (a08u02, 258275), 27.03 vs 27.25
     (a09u08, 258269).
+  - **QB2 timing of TDP-limited calls is phase-locked to the firmware limiter (round 7, measurement).** On QB2 at
+    125 W the A/B and CMP times of power-bound calls repeat to 0.1 us across different configs (lm_head M=2048 500.4,
+    mlp_27b 667.2 / 750.6, ple_key 166.8, q27_qkvg_p2k 250.2, q27_gateup 1000.7 us). The harness ran the configs asked
+    for (per-core stamps: different K blocks / subblocks per config, exabox 261172). The values are rational fractions
+    of the ~1.0008 ms limiter / DMC period (1, 3/4, 2/3, 1/2, 1/3, 1/4, 1/6 of it): the call period phase-locks to the
+    firmware's 1 kHz TDP loop (memory: the 996.8 us lock). It is device-side and in time, not cycles: the same values
+    at 0.82-1.03 GHz AICLK, the same with 10-, 40- and 200-call replays (261190, 261199), absent for calls that are not
+    TDP-limited (l8_down_p1k 122-123 us at every replay length); and a call can land locked or not from one process to
+    the next (lm_head M=2048 config "new": 500.4 us at 1.000 GHz in one process, 550-555 at 0.905-0.911 in three
+    others). So a QB2 A/B or CMP row of a power-bound call measures the lock state as much as the config; such rows are
+    compared within a lock band only, and pricing is not fitted to them.
+  - **QB2 lock-band protocol (round 7, `fp_model/isr7/lockcmp/`: lockcmp.sh + lockband.py).** For a power-bound QB2
+    row: N (6) fresh processes per side (CMP: amm, tt lib_fix, b87056f) or per config (moved-pick runs), interleaved
+    ABAB across processes; every run's per-call time and stamped clock recorded; lockband.py classifies each run as a
+    lock band (p/q x 1000.8 us, q <= 12, within 0.08 %) or unlocked, and compares medians per band and over the unlocked
+    runs. No device setting is changed. The release pass uses it for every QB2 row whose calls are TDP-limited.
+  - **k512 M=4096 on QB2 (round 7, qb2-120-p01t06).** Not a parity bug: on the die C++ and _pyref pick the same plan
+    at 133.02 us (two chunks 58 / 70 rows, pcm 6 / 7, pcn 16, sub 1x4, 80 cores; exabox 261206, the die's geometry
+    phys x 1-5 / 10-15, anchor 5). Each chunk as its own program (exabox 261239, P): the pick 61.5 + 71.0 us priced
+    61.7 + 71.3; the round-5 config 49.1 + 78.4 priced 51.9 + 83.8 (+6 %); pre-ISR-7 61.9 + 70.6 priced 63.5 + 72.4.
+    Both calls together: pick 134.1-135.3, round-5 config 130.3. The round-5 config's over-price is in its output phase:
+    its 80-row chunk is link-bound, and the cores' single K block starts over a 7.5 k-cycle window (the earliest first
+    subblock at 15.2 k cycles, the median compute start 19.2 k, the slowest 23.3 k; stamps 261172), so its writes
+    start earlier than the model's single (slowest-core) timeline places them: priced out_tail 20 k cycles past the
+    compute end vs 12.7 k measured. The pick's chunks are priced right in time with offsetting errors (model clock
+    1.11 vs 1.17-1.21 GHz measured, its compute cycles over by ~13 %). Same family as ISR-7e (the cores' / rows'
+    start skew in the 2D K loop); not priced.
   - **test_lm_identical pins the 1D config (round 7, test only).** On QB2 (11 x 10) the planner prices ACT_FAST 3 and 4
     differently and picks another 1D config for each (case 1d, M 128 K 2560 N 2048: ibw 10 vs 8; 64 cores, corner, amm
     in0): another K blocking, another fp32 summation order, so 106 (gelu) / 93 (gelu_tanh) bf16 outputs differ. It
