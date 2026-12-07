@@ -42,6 +42,81 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   removed, change entry 7758 closed, Quad told (note a749e515010f40c0; it also says yyz2-d30u08 follows within the hour).
 - Seed 44 ended on yyz2-d30u08 at 08:56 PST (DONE, 107 frames, 8 forwards); its watcher (pid 142309) began the fetch
   at 08:58 PST.
+- Seed 44 read and posted (`ROWS hyperflow-cpu s44`, 2 parts, 09:12 PST; texts `notes-out/s44-{1,2}.txt`;
+  `read-s44.out`; post folder `post-yyz2-d30u08-s44`, done 09:09 PST, bframes=0, ref-s44.mp4 sha256 4920a273dfc43938...).
+  Run log: three noise lines "equal"; forwards 1-5 read back (computed on yyz2-d35u02, "its input equals the loop's"),
+  6-8 on yyz2-d30u08 39.68/30.10/30.12 min; decode 17.41 min; final latents tensor sha256 1e8b5d965a989eea.
+  Rows, encoded: ref D 1.60/1.63/2.73, FF 2.18, ST 0.200, LV 0.130; S 1.75/1.73/2.61, FF 2.35, ST 0.230, LV 0.160;
+  O 1.67/1.66/2.87, FF 2.09, ST 0.220, LV 0.150; M 1.79/1.78/2.86, FF 2.43; V 1.75/1.70/2.58, FF 2.32.
+  S: P1 1.09x/1.06x/0.96x PASS; P2 FF 1.08x, ST 1.15x, LV 1.23x MISS (text 1.007x, leaves 1.023x before the encode);
+  P3 PASS. O: P1 PASS, FF 0.96x pass, ST 1.10x and LV 1.15x miss. PSNR before the encode against ref: S 26.04 dB,
+  O 25.92, M 26.02, V 26.06; S against O 28.19, S against V 53.96. `more-s44/{more,dcurve,audio}.txt`: window detail
+  over frames 80-106 twin / ref S 0.955, O 1.053, M 1.040, V 0.939; sound: no clipping, ref peak -1.8 dBFS rms -17.8,
+  S -1.5 / -17.9, loudness-curve cosine 0.936.
+- Three seeds (`ROWS hyperflow-cpu 3-seeds`, 3 parts, 09:13 PST; texts `notes-out/m3-{1,2,3}.txt`;
+  `/home/smarton/fasth3/data/t1420/TABLE-3seeds.txt` from rows1420.py over the three post folders). Means, encoded:
+  ref D 1.59/1.79/2.74, FF 2.51, ST 0.193, LV 0.160; S 1.71/1.89/2.62, FF 2.42, ST 0.227, LV 0.207; O 1.64/1.80/2.80,
+  FF 2.56, ST 0.210, LV 0.190; M 1.70/1.91/2.68, FF 2.82; V 1.71/1.86/2.57, FF 2.40.
+  S against ref: P1 1.08x/1.06x/0.96x PASS; P2 FF 0.96x pass, ST 1.17x and LV 1.29x MISS (gaps 0.033 and 0.047 grey
+  levels; 1.013x and 1.033x before the encode; not visible in the difference videos); P3 PASS (within 0.2).
+  O: P1 1.03x/1.01x/1.02x PASS; FF 1.02x pass; ST 1.09x, LV 1.19x MISS. M: P1 pass (0.98x at 96), FF 1.12x MISS.
+  V: P1 0.94x at 96 MISS, FF 0.96x pass.
+  Verdict by RULE-1420.txt: the authors' render is not sharper than ours as served on the mean (seed 43's frame 96,
+  0.90x, reads "not decided": pose or softer) and its fur is not steadier; it is steadier on the still background of
+  the encoded clips, by a margin that is 1-3% before the encode and not visible. "As flicker-free" is therefore not
+  said without that line.
+  Open ("not decided" on three seeds): fur-window detail before the encode over frames 80-106, twin / ref, seeds
+  42/43/44: S 1.02/0.89/0.96, O 1.02/0.98/1.05, M 1.00/0.87/1.04, V 1.00/0.87/0.94. As served holds about 5% less
+  than the authors' late in the clip on two of three seeds, all speed defaults off does not. Settling it needs device
+  twins with one default off at a time (a follow-up in this run's hand-off; this task submits no device job).
+- VBench (`ROWS hyperflow-cpu vbench`, 09:21 PST; `tt-project/t1420/vbtable1420.py` -> `TABLE-vbench.txt`), authors | S:
+  subject 0.9810 | 0.9813, 0.9796 | 0.9805, 0.9784 | 0.9798; background 0.9887 | 0.9861, 0.9874 | 0.9896,
+  0.9873 | 0.9872; imaging quality 0.7891 | 0.7904, 0.7895 | 0.7899, 0.7912 | 0.7907; motion smoothness
+  0.9953 | 0.9952, 0.9955 | 0.9955, seed 44 still scoring at the hand-off (job `vb1420-s44` of run 5234, started
+  09:10 PST; rows `vb/ref-s44-ms.log` and `vb/hfs-s44-ms.log`).
+- yyz2-d30u08 freed at 09:17 PST: seed 42's 12 files and 107 frames and seed 44's 8 forwards, latents, run log,
+  export and 107 frames compared by sha256 on both sides (`box-d30u08.sums`), no process of ours left, folder removed,
+  change entry 7757 closed, Quad told (note ad07f6af2afb6465).
+- Exabox staging `/data/smarton/fasth3/t1420` removed at 09:22 PST (never used for a render; no batch of this task
+  pending there), change entry 7730 closed. The first try timed out in the tool call and the second met "Stale file
+  handle" on a few venv files (two removals at once on the shared disk); a third removed the rest, folder gone.
+- `ttp obligation receipt o569` filed 09:23 PST.
+
+## Run 5234, second part (09:21-09:50 PST 12-07): the coordinator's pose-matched row and the four-way table
+
+Coordinator update of 09:15 PST 12-07 (three items), all done:
+- (3) `pieces.seen` committed (19841a345aa2).
+- (1) Pose-matched row, posted as `ROWS hyperflow-cpu pose-matched` (1/2, 2/2, then 3/3); texts in
+  `/home/smarton/fasth3/data/t1420/notes-out/pose-{1,2,3}.txt`. Scripts: `pose1420.py` (head tracking, windows that
+  follow the head, pairing by frame number / head position / pose), `tiles1420.py` (where in the fixed window the gap
+  sits), `edge1420.py` (three band energies: blur drops the finest band first, content drops them alike). Outputs under
+  `/home/smarton/fasth3/data/t1420/pose/`: `s42|s43|s44/pose.txt`, `edge.txt`, `tiles.txt` (43, 44), crop sheets
+  `pose-crops-f*.png`, `tiles-f96.png`, `view-*.png`; `so.txt` and `so-end.txt` (S against O directly).
+  - Seed 43 frame 96 (0.90x): pose and content, not blur. In frames 80-105 every clip stands still in its own pose
+    (head 10-14 px from the authors'), so no pose-matched frame pair exists. On the head itself S reads 1.11x (quills)
+    and 1.12x (thin lines) of the authors'; the fixed window's gap sits in the body's back quills (tile column x 180-260:
+    -9.3 of -11.2 points), where both fine bands fall alike (0.82 | 0.81) and the crops show crisp edges, fewer and
+    thicker quills. Main reads the same 0.89 in the fixed window, O 0.98, A 0.97.
+  - Seed 44: S's back quills read slightly soft against the authors' (finest band 0.93, fine per coarser 0.935; seen
+    at 3x), O and A do not. Not a steady effect: S against O directly on six draws (late fine detail in the fixed
+    window, seeds 42/43/44) 1.01/0.90/0.91 at 4 s, 1.01/1.03/1.06 at 10 s, last 27 frames of 10 s 1.03/1.05/1.07.
+  - Seed 42: S 1.02 fixed, 1.01 head-following, 1.09 quills, 1.10 thin lines; the authors' head still moves in 80-105.
+- (2) Four-way table, posted as `ROWS hyperflow-cpu four-way` (3 parts; `notes-out/four-{1,2,3}.txt`). Script
+  `four1420.sh` (main's 4 s clips of task 1419 through post1420.sh into `four-s<seed>`, then more1420.py, dcurve1420.py,
+  rows1420.py, which now knows the arm `main`). Table `/home/smarton/fasth3/data/t1420/TABLE-fourway.txt`.
+  Mean over seeds, encoded clips (D8/D24/D96 | FF | ST | LV): authors' 1.59/1.79/2.74 | 2.51 | 0.193 | 0.160; main
+  1.65/1.86/2.68 | 2.91 | 0.220 | 0.207; O 1.64/1.80/2.80 | 2.56 | 0.210 | 0.190; S 1.71/1.89/2.62 | 2.42 | 0.227 | 0.207.
+  P1 PASS for all three (main 1.04x/1.04x/0.98x, O 1.03x/1.01x/1.02x, S 1.08x/1.06x/0.96x); P3 PASS for all three;
+  FF: O 1.02x and S 0.96x pass, main 1.16x MISS from seed 43 alone (3.40 against 2.40), which is motion through its
+  larger still mask (54% against 45%; with every head still, frames 80-106: 0.60 / 0.63 / 0.59 / 0.59;
+  `four-look/ffmap-s43.png`, `ffmap-s43.txt`, script `ffmap1420.py`); ST and LV MISS for all three on the encoded clips (1.09-1.17x,
+  1.19-1.29x), 1.00-1.03x before the encode. Fur before the encode, frames 80-106, seeds 42/43/44: main
+  0.96/0.89/1.05, O 1.02/0.98/1.05, S 1.02/0.89/0.96, A 0.99/0.97/1.04. PSNR against the authors': main 28.4/25.6/26.1,
+  O 28.6/29.0/25.9, S 29.3/26.5/26.0, A 29.3/29.0/26.6 dB; main against S 30.0/29.6/30.0, main against O 33.2/26.4/29.2.
+  What is on in each clip is in `notes-out/four-3.txt`.
+- VBench finished (`TABLE-vbench.txt`, no row pending): authors' | S means 0.9797 | 0.9805 subject, 0.9878 | 0.9877
+  background, 0.7899 | 0.7903 imaging quality, 0.9953 | 0.9953 motion smoothness.
+- Slips: pose note 2/2 (1,174 characters) and 3/3 (1,121) ran over the 1,100-character line.
 
 ## Run 5216 (07:30-08:00 PST 12-07, woken by "rows ready: s42"): seed 42 read and posted; export corrected
 
@@ -385,6 +460,13 @@ Scripts made ready in this run (none has run on exabox yet; self-tests on blx04 
   reuse, VAE decoder fidelity (see `arm_env` in the json). Both ran dense attention on all 8 forwards (pattern dddddddd).
 
 ## Next step (exact)
+State after run 5234 (09:50 PST 12-07): everything the spec and the coordinator's update of 09:15 PST asked is done
+and posted: three seeds rendered, read and judged by RULE-1420.txt, VBench complete, the pose-matched row, the four-way
+table, the receipt on o569; both Beanfield boxes and the exabox staging are freed; no job of this task runs.
+Nothing is left for this task. Open, for a follow-up with a device (this task submits none): more 4 s seeds of S
+against O and A, read with `pose1420.py` and `edge1420.py`, to tell whether the 4 s late-clip gap of S on seeds 43
+and 44 (0.90 and 0.91 of O; at 10 s S is the finer one) is the draw.
+The numbered steps below are done; they stay for the record.
 Wait probe: `/home/smarton/fasth3/tt-metal/tt-project/t1420/probe1420.sh` (exit 0 with the reason; exit 1 until then).
 A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one per line: `post-<box>-s<seed>`,
 `fail-move-s44`, `fail-beanw3-s44`, `fail-beanw-s42`, `fail-beanw-s43`, `stuck-move-s44`, `blx04-s44`), so the probe
@@ -482,9 +564,22 @@ does not wake on it again.
   - TT Console 10 s seed 44 (`/home/smarton/chat-run/cb/b4/ttc-s44.mp4`): fur detail 2.45 / 2.13 / 2.43; fur flicker 0.89;
     luma -2.9 / -3.0 / -5.8; static text 0.18, leaves 0.16.
 
+- The same shape, like for like (run 5234; 4 s, 107 frames, 1344x768, 8 forwards, seeds 42-44, same start noise, one
+  encode): the authors' render (CPU, fp32, dense) is not sharper than ours as served on the three-seed mean (fur detail
+  1.08x/1.06x/0.96x of theirs at frames 8/24/96) and its fur is not steadier (0.96x); its still background is steadier
+  on the encoded clips (sign text 1.17x, leaves 1.29x; 0.03 and 0.05 grey levels; 1.013x and 1.033x before the encode;
+  not visible); luma within 0.2 grey levels. Our clip differs from theirs at 26-29 dB PSNR, the card's figure for two
+  NVIDIA setups is about 27 and 34 dB. VBench does not separate them (means within 0.001). Table: `TABLE-3seeds.txt`.
+
 ## Not known
 - What an NVIDIA GPU makes of this request (no GPU here; the stand-in is the authors' code on CPU, fp32, dense).
-- Until the seed-44 render ends: whether the authors' render is sharper or steadier than ours.
+- What the authors' code makes of it at their own precision on a GPU (bf16 blocks; the stand-in ran fp32 on CPU).
+- Whether the 4 s late-clip fur detail of our clip as served (frames 80-106: 0.89 and 0.96 of the authors' on seeds 43
+  and 44, 1.02 on seed 42) is the draw: the evidence says draw (seed 43 is pose and content, tt-metal main reads the
+  same 0.89; at 10 s the served clip is finer than speed-defaults-off on the same seeds), but only three 4 s draws
+  exist; more 4 s seeds need a device job.
+- The 10 s shape: only 4 s was compared like for like (user msg 3556).
 
 ## Ledger
 - blx04 change #7714: data folder `/home/smarton/fasth3/data/t1420` (undo `rm -rf` of it; ends 2026-12-20).
+- Closed in run 5234: #7758 (yyz2-d35u02, 08:58 PST), #7757 (yyz2-d30u08, 09:17 PST), #7730 (exabox staging, 09:22 PST).

@@ -6,7 +6,7 @@ ref), P3 (mean Y of dark.py within 2.0 grey levels; the head-window luma of perf
 With several folders: the same on the mean over the seeds. Reads text files only; P4 (the look) is not decided here."""
 import re, sys, os, json
 
-ARMS = {"ref": "ref", "hfs": "S", "hfo": "O", "hfm": "M", "hfv": "V"}
+ARMS = {"ref": "ref", "main": "main", "hfs": "S", "hfo": "O", "hfm": "M", "hfv": "V", "hfa": "A"}
 
 def arm(clip):
     return ARMS.get(clip.split("-")[0])
@@ -51,16 +51,16 @@ def read(d):
 def show(title, r):
     print(title)
     print("clip | D8 / D24 / D96 | FF | ST | LV | mean Y 8/24/96 | head-window luma 8/24/96 | dark vs f0 8/24/96 | sharp | still flicker")
-    for n in ("ref", "S", "O", "M", "V"):
+    for n in ("ref", "main", "O", "S", "M", "V", "A"):
         a = r.get(n)
         if not a: continue
         g = lambda k, f="%.2f": (f % a[k]) if a.get(k) is not None else "-"
-        print("%-3s | %s / %s / %s | %s | %s | %s | %s / %s / %s | %s / %s / %s | %s / %s / %s | %s | %s" % (
+        print("%-4s | %s / %s / %s | %s | %s | %s | %s / %s / %s | %s / %s / %s | %s / %s / %s | %s | %s" % (
             n, g("D8"), g("D24"), g("D96"), g("FF"), g("ST", "%.3f"), g("LV", "%.3f"), g("L8", "%.1f"), g("L24", "%.1f"), g("L96", "%.1f"),
             g("W8", "%+.1f"), g("W24", "%+.1f"), g("W96", "%+.1f"), g("K8", "%+.1f"), g("K24", "%+.1f"), g("K96", "%+.1f"), g("sharp", "%.1f"), g("wflick", "%.3f")))
     ref = r.get("ref")
     if not ref: return
-    for n in ("S", "O", "M", "V"):
+    for n in ("main", "O", "S", "M", "V", "A"):
         a = r.get(n)
         if not a: continue
         p1 = [a["D" + f] / ref["D" + f] for f in ("8", "24", "96")]
@@ -78,7 +78,7 @@ for d, r in seeds:
     show("== " + d, r)
 if len(seeds) > 1:
     mean = {}
-    for n in ("ref", "S", "O", "M", "V"):
+    for n in ("ref", "main", "O", "S", "M", "V", "A"):
         rows = [r[n] for _, r in seeds if n in r]
         if len(rows) == len(seeds):
             mean[n] = {k: sum(x[k] for x in rows) / len(rows) for k in rows[0] if all(isinstance(x.get(k), (int, float)) for x in rows)}
