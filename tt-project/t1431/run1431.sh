@@ -19,6 +19,7 @@ LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - 
 SHA=74d30a3909cd40dedd637b3e458001c13a5e30f0
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1431; D=$P/t1431
+[ ! -s "$D/plan-$LABEL.txt" ] || { PLAN=$(sed -n 1p "$D/plan-$LABEL.txt"); OPT=$(sed -n 2p "$D/plan-$LABEL.txt"); }  # a plan set after the submit: a queued job keeps its place
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/jit
 [ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1431_INPUT task 1140's build is not finished clean"; exit 3; }
 W=$R/tree-${SHA:0:12}
