@@ -10,6 +10,7 @@ def _mk(times, policy="adapt", hyst=0.0):
     a = AdaptiveSpec.__new__(AdaptiveSpec)
     a.ks, a.times, a.policy, a.cal_a, a.cal_b, a.hyst = sorted(times), dict(times), policy, 1.0, 0.0, hyst
     a.cal_records = []
+    a.plain_ok = 0 in times  # as __init__: k=0 (no-spec rounds) is a candidate only when listed
     return a
 
 

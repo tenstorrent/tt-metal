@@ -5,6 +5,7 @@ python_env/bin/python -m pytest --noconftest -c /dev/null --rootdir=/tmp models/
 """
 
 import numpy as np
+import pytest
 import torch
 
 from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged as AP

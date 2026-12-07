@@ -79,8 +79,10 @@ def test_shipped_spec_defaults(name):
         assert e["DSV41_APC"] == "1"
         assert e["DSV41_PF_PAGED"] == "read" and "DSV41_PF_PAGED_FP8" not in e  # bf16 pool: APC needs it
         assert e["DSV41_POOL_DTYPE"] == "fp8"
-    if d["max_concurrency"] == 4:  # read mode + fp8 pool at B=4 / 1M needs >= ~766 MB of trace region (780 MB boots)
-        tr = 780000000
+    if d["max_concurrency"] == 4:
+        # 1M: the adaptive spec traces two verify runners (k=3, k=5) and needs more than 912 MB; 1.2 GB boots.
+        # 512K / 768K: read mode + fp8 pool needs >= ~766 MB (780 MB boots).
+        tr = 1200000000 if "_1048576" in name else 780000000
         assert json.loads(v["additional_config"])["tt"]["trace_region_size"] == tr
         assert d["override_tt_config"]["trace_region_size"] == r["override_tt_config"]["trace_region_size"] == tr
         assert all(int(e["DSV41_TRACE_REGION"]) == tr for e in envs)

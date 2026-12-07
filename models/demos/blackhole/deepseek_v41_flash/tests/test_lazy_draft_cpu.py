@@ -4,17 +4,30 @@
 """CPU checks of DSV41_LAZY_DRAFT: the lazy proposal + block fill + plugin walk (verified drafts, valid count trimmed to the verified width) commit exactly what the eager path commits."""
 
 import importlib.util
+import os
 import sys
 
+import pytest
 import torch
 
 from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
 
-PLUGIN = "/mnt/tt-data/ssinghal/wt/ds_dsP_plugin/vllm_tt_plugin/spec_decode.py"
+
+def _plugin_spec_decode():
+    # spec_decode.py imports only the stdlib: load the file alone so the plugin package (vllm) is not imported
+    cands = [os.environ.get("DSV41_PLUGIN_SPEC_DECODE", "")]
+    found = importlib.util.find_spec("vllm_tt_plugin")  # the installed plugin (the image's)
+    if found is not None and found.submodule_search_locations:
+        cands += [os.path.join(d, "spec_decode.py") for d in found.submodule_search_locations]
+    cands.append("/mnt/tt-data/ssinghal/wt/ds_dsP_plugin/vllm_tt_plugin/spec_decode.py")  # dev checkout
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    pytest.skip("vllm_tt_plugin spec_decode.py not found (install the plugin or set DSV41_PLUGIN_SPEC_DECODE)")
 
 
 def _accept():
-    spec = importlib.util.spec_from_file_location("dsp_spec_decode", PLUGIN)
+    spec = importlib.util.spec_from_file_location("dsp_spec_decode", _plugin_spec_decode())
     mod = importlib.util.module_from_spec(spec)
     sys.modules["dsp_spec_decode"] = mod
     spec.loader.exec_module(mod)

@@ -432,6 +432,9 @@ class FakeSpec:
         self.samp = None  # the in-trace sampler of the verify trace (a stand-in object enables sampled rows)
         self.sample_cfg = None
         self.cfgs = []  # ``sample_cfg`` seen by every round
+        # as SpecRunner on the defaults: no per-row accept cap (dec.cap: DSV41_STRUCTURED_SPEC=1 only), no split tail (DSV41_SPLIT_TAIL=1 only)
+        self.dec = SimpleNamespace(cap=None)
+        self.split_tail = False
 
     def release(self):
         self.released += 1
@@ -441,7 +444,8 @@ class FakeSpec:
         self.dev_first = first.clone()
         self.d_final = torch.stack([(first + j + 1) % 7 for j in range(5)], dim=1)
 
-    def _round(self, X, base, force):
+    def _round(self, X, base, force, lazy_tail=False):
+        assert not lazy_tail  # (split tail off)
         self.cfgs.append(self.sample_cfg)
         self.rounds.append(("round", X.clone(), base.clone(), force.clone()))
         a = (X + 1) % 7

@@ -68,8 +68,8 @@ class FakeRunner(FakeSpec):
         super().seed(tokens, lens, first)
         self.conf_final = torch.full((self.B, 5), 0.9)
 
-    def _round(self, X, base, force):
-        a, m, d = super()._round(X, base, force)
+    def _round(self, X, base, force, lazy_tail=False):
+        a, m, d = super()._round(X, base, force, lazy_tail=lazy_tail)
         self.conf = torch.full((self.B, 5), 0.8)
         return a, m, d
 
