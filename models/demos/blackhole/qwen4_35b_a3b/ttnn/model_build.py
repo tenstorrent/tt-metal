@@ -43,6 +43,26 @@ def r_mem():
     return ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_HC_R_L1") == "1" else DRAM
 
 
+STREAM_ROWS_OK = (2, 4, 8, 16)  # the live rows b2-moeblock's K2 stream experts are built for
+
+
+def moe_stream_on() -> bool:
+    """``QWEN4_MOE_STREAM=1`` (default OFF; b2-moeblock's K2 stream experts), read at layer build (never at import: see ``r_mem``)."""
+    return os.environ.get("QWEN4_MOE_STREAM") == "1"
+
+
+def stream_rows(opts) -> int:
+    """The live rows of one MoE block for the stream experts: (k + 1) * B in the V2 / Vk lane round (``opts.mtp_lanes``; the MTP layer sees the same rows), B in plain decode.  Only {2, 4, 8, 16}: anything
+    else is a ValueError at build, never a silent stock fallback in a measured cell (B = 16 at k = 1 is 32 rows, B = 4 at k = 2 is 12).
+    """
+    rows = (opts.mtp_k + 1) * opts.live if opts.mtp_lanes else opts.live
+    if rows not in STREAM_ROWS_OK:
+        raise ValueError(
+            f"QWEN4_MOE_STREAM supports {STREAM_ROWS_OK} live rows, this build has {rows} (B = {opts.live}, k = {opts.mtp_k}, lanes = {opts.mtp_lanes})"
+        )
+    return rows
+
+
 def gate_rows_on() -> bool:
     """``QWEN4_HC_GATE_ROWS=1`` (default OFF): the HC read's gate (sigmoid / silu / product / branch sum) runs on the live rows only (``gr_read(..., gate_rows=n)``); read at layer build.
 
@@ -461,7 +481,10 @@ class ConverterLayer:
         ec = os.environ.get(
             "QWEN4_EXPERTS_CHIP"
         )  # diagnostics: routed-expert files of ANOTHER chip (slice-0 timing investigation)
-        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip, experts_chip=int(ec) if ec else None, live=b.opts.live)
+        kw = (
+            {"stream_rows": stream_rows(b.opts)} if moe_stream_on() else {}
+        )  # b2-moeblock's MoeShard takes it; flag off = the call as it was
+        self.moe_shard = L.MoeShard(mesh, unit, cfg, chip, experts_chip=int(ec) if ec else None, live=b.opts.live, **kw)
         share_experts_workspace(b, self.moe_shard.se)
         moe_front_flag.share_outputs(b, self.moe_shard.blk)
 
