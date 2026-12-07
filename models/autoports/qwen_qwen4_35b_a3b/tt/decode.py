@@ -387,8 +387,9 @@ class DecodeStack:
         fillers, new = [], {}
         core0 = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
 
-        def filler(nbytes):
-            spec = ttnn.ShardSpec(core0, [1, nbytes // 4], ttnn.ShardOrientation.ROW_MAJOR)
+        def filler(nbytes, grid=None):
+            # grid: the tensor's own cores (a one-core filler may not land in the gap the tensor's allocation skipped)
+            spec = ttnn.ShardSpec(grid or core0, [1, nbytes // 4], ttnn.ShardOrientation.ROW_MAJOR)
             mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
             return ttnn.allocate_tensor_on_device(ttnn.Shape([1, nbytes // 4]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
                                                   self.mesh, mc)  # fmt: skip
@@ -453,6 +454,7 @@ class DecodeStack:
                 else:
                     t = ttnn.to_device(r["host"], self.mesh, memory_config=mc)
                 a = int(t.buffer_address())
+                r.setdefault("tried", []).append(a)
                 if a == r["addr"]:
                     break
                 ttnn.deallocate(t, force=True)
@@ -460,10 +462,14 @@ class DecodeStack:
                     raise RuntimeError(f"restore_l1: L1 at {r['addr']:#x} is taken (got {a:#x}): free every L1 buffer "
                                        "allocated after park_l1() first")  # fmt: skip
                 pt["retries"] += 1
-                fillers.append(filler(a - r["addr"]))
+                grid = mc.shard_spec.grid if (mc.shard_spec is not None and pt["retries"] % 2) else None
+                fillers.append(filler(a - r["addr"], grid))
             else:
                 _l1_diag(r, self)
-                raise RuntimeError(f"restore_l1: could not place a tensor at {r['addr']:#x}")
+                raise RuntimeError(
+                    f"restore_l1: could not place a tensor at {r['addr']:#x} (got "
+                    f"{[hex(x) for x in r['tried'][:6]]} .. {[hex(x) for x in r['tried'][-3:]]})"
+                )
             new[id(r["old"])] = t
             pt["place"] += _t.time() - t2
         pt["fillers"] = len(fillers)
