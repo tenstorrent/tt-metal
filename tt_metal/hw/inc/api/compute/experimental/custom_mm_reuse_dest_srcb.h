@@ -66,6 +66,7 @@ ALWI void custom_mm_reuse_dest_srcb_pack_init() {
  * custom_mm_block_uninit<CustomMmDestLayout::Dense>(out_cb_id).
  */
 ALWI void custom_mm_reuse_dest_srcb_pack_uninit() {
+    PACK((ckernel::packer::llk_pack_live_forget()));
     PACK((cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>(FACE_C_DIM * FACE_R_DIM * 2)));
     PACK((cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Wstride_RMW>(TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * 2)));
 }
