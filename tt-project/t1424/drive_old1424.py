@@ -8,7 +8,8 @@ the record, never silent. The driver uses only what the 11-15 tree has: create_p
 _build_schedulers, the pipeline call and its events.
 
 Env: T1424_ROOT (output folder), T1424_DEADLINE (epoch s), T1424_LABEL, T1424_JOB, T1424_PLAN and T1424_OPT (tokens
-ex4-<4|10>-srv-s<seed>, comma separated; OPT may be -), T1424_CASES, T1424_FRAMES, T1424_COMMIT, T1424_WANT (json file).
+ex4-<4|10>-srv-s<seed>, comma separated; OPT may be -), T1424_CASES, T1424_FRAMES, T1424_COMMIT, T1424_WANT (json file),
+T1424_READONLY_CACHE=1 (exabox, exa-run1424.sh: no converted weights are saved).
 A kept clip (its .json exists) is skipped, so a second job renders the rest. Ends cleanly on SIGTERM.
 """
 
@@ -100,6 +101,8 @@ def test_t1424(mesh_device):
     def load(tt_model, **kw):  # the transformer's cached weights load as a cache hit or the job fails: no leaf is built
         sub, get0 = str(kw.get("subfolder", "")), kw.get("get_torch_state_dict")
         if not (sub.startswith("transformer") or sub.startswith("comfy_pruned")) or get0 is None or tt_model.is_loaded():
+            if os.environ.get("T1424_READONLY_CACHE") == "1":  # exabox: the shared cache is only read, nothing is saved
+                kw["create_cache"] = False
             t1 = time.time()
             out = load0(tt_model, **kw)
             cached.append({"subfolder": sub, "load_s": round(time.time() - t1, 1)})
