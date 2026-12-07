@@ -4,8 +4,6 @@
 
 #include "ttnn/operations/experimental/quasar/grid_sample/device/grid_sample_utils.hpp"
 #include "ttnn/operations/experimental/quasar/grid_sample/device/grid_sample_device_operation.hpp"
-#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
-#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::prim::qsr {
 
@@ -69,11 +67,6 @@ uint32_t get_grid_batching_factor(const Tensor& grid_tensor, bool use_precompute
         elements_per_point = STANDARD_GRID_ELEMENTS_PER_POINT;
     }
     return grid_tensor.logical_shape()[-1] / elements_per_point;
-}
-
-uint32_t get_aligned_stick_size(const Shape& shape, const Tensor& tensor) {
-    const uint32_t stick_nbytes = shape[-1] * tensor.element_size();
-    return tt::align(stick_nbytes, tensor.mesh_buffer().alignment());
 }
 
 }  // namespace ttnn::prim::qsr
