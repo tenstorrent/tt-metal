@@ -30,10 +30,10 @@ void kernel_main() {
     const uint32_t input_tile_bytes = dfb_input.get_tile_size();
 
     // Generate constant tiles for reduce scalar
-    dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
-        dfb::reduce_scalar,
-        ckernel::PoolType::SUM,
-        ckernel::ReduceDim::REDUCE_ROW>();
+    DataflowBuffer dfb_reduce_scalar(dfb::reduce_scalar);
+    dataflow_kernel_lib::
+        calculate_and_prepare_reduce_scaler<dfb::reduce_scalar, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            dfb_reduce_scalar);
 
     for (uint32_t tile_row = tile_row_start; tile_row < tile_row_end; tile_row++) {
         uint32_t input_tile_idx = tile_row * num_tile_cols;

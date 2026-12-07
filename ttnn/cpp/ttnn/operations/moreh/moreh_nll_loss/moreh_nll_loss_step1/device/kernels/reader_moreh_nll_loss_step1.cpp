@@ -85,4 +85,8 @@ void kernel_main() {
 
         dfb_target_obj.pop_front(onetile);
     }
+
+#if defined(WEIGHT)
+    dfb_weight_obj.pop_front(weight_num_tile);
+#endif
 }

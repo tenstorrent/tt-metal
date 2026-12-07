@@ -504,9 +504,21 @@ KDA_PREP_HELPER void transpose_tile_row_to_column(DFB0& in, DFB1& o, uint32_t ro
 // and optional scaling in DST avoids materializing row sums in a separate intermediate DFB.
 // The row sums, and the column broadcast that applies the factors, use only column 0, so the epilogue runs on the
 // faces holding it (VectorMode::C); the other columns of each factor tile are unspecified.
-template <uint32_t SquaredDfb, uint32_t InverseNormsDfb>
+template <
+    uint32_t SquaredDfb,
+    uint32_t InverseNormsDfb,
+    typename SquaredDFB,
+    typename OnesDFB,
+    typename InverseNormsDFB>
 KDA_ITEMS_HELPER void reduce_squared_rows_to_inverse_norms(
-    uint32_t row_tiles, uint32_t column_tiles, uint32_t eps_bits, bool scale, uint32_t scale_bits) {
+    SquaredDFB& squared,
+    OnesDFB& ones,
+    InverseNormsDFB& inverse_norms,
+    uint32_t row_tiles,
+    uint32_t column_tiles,
+    uint32_t eps_bits,
+    bool scale,
+    uint32_t scale_bits) {
     auto inverse_norm = [eps_bits, scale, scale_bits](uint32_t dst) {
         binop_with_scalar_tile_init();
         add_unary_tile(dst, eps_bits, VectorMode::C);
@@ -528,6 +540,9 @@ KDA_ITEMS_HELPER void reduce_squared_rows_to_inverse_norms(
         InverseNormsDfb,
         compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
         compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
+        squared,
+        ones,
+        inverse_norms,
         compute_kernel_lib::ReduceInputBlockShape::of(row_tiles, column_tiles),
         compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
         compute_kernel_lib::NoAccumulation{},
@@ -540,11 +555,13 @@ template <
     uint32_t InverseNormsDfb,
     typename DFB0,
     typename DFB1,
+    typename OnesDFB,
     typename DFB2,
     typename DFB3>
 KDA_PREP_HELPER void normalize_l2_rows(
     DFB0& input,
     DFB1& normalized,
+    OnesDFB& ones,
     uint32_t row_tiles,
     uint32_t eps_bits,
     bool scale,
@@ -559,7 +576,7 @@ KDA_PREP_HELPER void normalize_l2_rows(
     binary_items(ElementwiseBinaryOp::Multiply, input, 0, false, input, 0, false, squared, matrix_tiles, max_dst_tiles);
 
     reduce_squared_rows_to_inverse_norms<SquaredDfb, InverseNormsDfb>(
-        row_tiles, ColumnTiles, eps_bits, scale, scale_bits);
+        squared, ones, inverse_norms, row_tiles, ColumnTiles, eps_bits, scale, scale_bits);
 
     multiply_by_column(input, inverse_norms, normalized, row_tiles, ColumnTiles);
     inverse_norms.pop_front(row_tiles);
@@ -736,13 +753,15 @@ template <
     typename DFB4,
     typename DFB5,
     typename DFB6,
-    typename DFB7>
+    typename DFB7,
+    typename OnesDFB>
 KDA_PREP_HELPER void prepare_q_terms(
     DFB0& q,
     DFB1& centered_decay,
     DFB2& anchor_decay,
     DFB3& q_decay,
     DFB4& q_pairwise,
+    OnesDFB& ones,
     uint32_t items,
 
     // intermediate
@@ -752,7 +771,7 @@ KDA_PREP_HELPER void prepare_q_terms(
     const uint32_t key_tiles = items * Ct * Kt;
 
     normalize_l2_rows<Kt, SquaredDfb, InverseNormsDfb>(
-        q, normalized_q, items * Ct, EPS_BITS, /*scale=*/true, SCALE_BITS, squared, inverse_norms);
+        q, normalized_q, ones, items * Ct, EPS_BITS, /*scale=*/true, SCALE_BITS, squared, inverse_norms);
     elementwise_binary<ElementwiseBinaryOp::Multiply>(normalized_q, centered_decay, q_pairwise, key_tiles);
     normalized_q.pop_front(key_tiles);  // q*exp(G-anchor) is packed
 
@@ -781,7 +800,8 @@ template <
     typename DFB7,
     typename DFB8,
     typename DFB9,
-    typename DFB10>
+    typename DFB10,
+    typename OnesDFB>
 KDA_PREP_HELPER void prepare_k_terms(
     DFB0& k,
     DFB1& beta,
@@ -791,6 +811,7 @@ KDA_PREP_HELPER void prepare_k_terms(
     DFB5& kd,
     DFB6& k_beta_pairwise,
     DFB7& k_pairwise,
+    OnesDFB& ones,
     uint32_t items,
 
     // intermediate
@@ -800,7 +821,7 @@ KDA_PREP_HELPER void prepare_k_terms(
     const uint32_t key_tiles = items * Ct * Kt;
 
     normalize_l2_rows<Kt, SquaredDfb, InverseNormsDfb>(
-        k, normalized_k, items * Ct, EPS_BITS, /*scale=*/false, /*scale_bits=*/0, squared, inverse_norms);
+        k, normalized_k, ones, items * Ct, EPS_BITS, /*scale=*/false, /*scale_bits=*/0, squared, inverse_norms);
 
     // beta*k*exp(G-anchor), beta*k kept in DST.
     multiply_by_column_then(normalized_k, beta, centered_decay, k_beta_pairwise, items * Ct, Kt);
@@ -966,6 +987,7 @@ TT_KERNEL void compute(uint32_t work_item_start, uint32_t work_item_count, uint3
             anchor_decay,
             q_decay,
             q_pairwise,
+            ones,
             items,
             /*normalized_q=*/normalized_k,
             /*squared=*/workspace_2,
@@ -988,6 +1010,7 @@ TT_KERNEL void compute(uint32_t work_item_start, uint32_t work_item_count, uint3
             kd,
             k_beta_pairwise,
             k_pairwise,
+            ones,
             items,
             normalized_k,
             /*squared=*/workspace_2,

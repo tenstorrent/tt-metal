@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/bcast.h"                            // mul_tiles_bcast_cols (SALAD, normalize)
@@ -40,14 +41,14 @@ namespace ckl = compute_kernel_lib;
 // In place: score tiles [col, col + cols) of rows [row, row + rows) += row-broadcast of the persistent mask tile.
 // The caller holds scores_cb (hold_wr_ptr) and has every operand's format on BF16 already.
 // Only a token's last chunk is masked: cold (see normalize_rows_untilize).
-template <uint32_t scores_cb, uint32_t mask_cb, uint32_t row_tiles>
-__attribute__((cold, noinline)) void add_row_mask(uint32_t row, uint32_t rows, uint32_t col, uint32_t cols) {
+template <uint32_t scores_cb, uint32_t mask_cb, uint32_t row_tiles, typename ScoresDFB, typename MaskDFB>
+__attribute__((cold, noinline)) void add_row_mask(
+    ScoresDFB& scores, MaskDFB& mask, uint32_t row, uint32_t rows, uint32_t col, uint32_t cols) {
     using sparse_sdpa::fused_dequant::held_input, sparse_sdpa::fused_dequant::held_output;
     constexpr auto off = ckl::DataFormatReconfig::Disabled;
     constexpr auto mask_in =
         ckl::input(mask_cb, ckl::BroadcastDim::Row, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None, off);
     configure_single_tile_pack(scores_cb);
-    DataflowBuffer scores(scores_cb), mask(mask_cb);
     const ckl::StridedTileRange range{row * row_tiles + col, row_tiles};
     ckl::eltwise_chain(
         ckl::IterationShape::grid(rows, cols),
@@ -338,10 +339,18 @@ __attribute__((cold, noinline)) void hw_startup() {
 // Tilize a token's H Q rows -> [H / 32, DHt] tiles. With the fused dequant, which keeps K latent scaled by
 // 2^FUSED_DEQUANT_EXP_OFFSET, also scale Q's RoPE to match (the host folds the inverse into the softmax scale). Once
 // per segment: cold (see normalize_rows_untilize).
-template <uint32_t q_rm_cb, uint32_t q_cb, uint32_t H, uint32_t DHt, uint32_t vDHt, bool fused_dequant>
-__attribute__((cold, noinline)) void tilize_q() {
+template <
+    uint32_t q_rm_cb,
+    uint32_t q_cb,
+    uint32_t H,
+    uint32_t DHt,
+    uint32_t vDHt,
+    bool fused_dequant,
+    typename QRmDFB,
+    typename QDFB>
+__attribute__((cold, noinline)) void tilize_q(QRmDFB& q_rm_dfb, QDFB& q_dfb) {
     constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;
-    compute_kernel_lib::tilize<DHt, q_rm_cb, q_cb>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
+    compute_kernel_lib::tilize<DHt, q_rm_cb, q_cb>(q_rm_dfb, q_dfb, /*num_blocks=*/Sqt, /*total_input_pages=*/H);
     if constexpr (fused_dequant) {
         sparse_sdpa::fused_dequant::prescale_q_rope<q_cb, Sqt, DHt, vDHt>();
         pack_to_unpack_sync();  // in-place Q packs must be visible to the QK unpack
@@ -501,6 +510,18 @@ void kernel_main() {
     CircularBuffer q_in_cb(cb_q_in), k_in_cb(cb_k_in), qk_cb(cb_qk_im), scale_cb(cb_scale), ctrl_cb(cb_ctrl);
     CircularBuffer mask_part_cb(cb_mask_part), k_rm_cb(cb_k_rm), scale_bcast_cb(cb_k_scale_bcast);
     CircularBuffer rope_tile_cb(cb_k_rope_tile);
+    DataflowBuffer q_rm_dfb(cb_q_rm), q_in_dfb(cb_q_in), k_rm_dfb(cb_k_rm), k_in_dfb(cb_k_in);
+    DataflowBuffer qk_dfb(cb_qk_im), neginf_dfb(cb_neginf), mask_part_dfb(cb_mask_part);
+    std::optional<DataflowBufferAnyPattern> out_im_dfb;
+    if constexpr (use_attention_sink) {
+        out_im_dfb.emplace(cb_out_im);
+    }
+    DataflowBuffer out_rm_dfb(cb_out_rm);
+    std::optional<DataflowBufferAnyPattern> latent_dfb, scale_bcast_dfb;
+    if constexpr (scaled_kv && !fused_dequant) {
+        latent_dfb.emplace(cb_k_latent_tile);
+        scale_bcast_dfb.emplace(cb_k_scale_bcast);
+    }
 
     const uint32_t tok_count = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::TOK_COUNT);
     const uint32_t head_c0 = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::HEAD_C0);
@@ -534,7 +555,7 @@ void kernel_main() {
         const bool split_head = split_k && seg_kind == sparse_sdpa::seg_kind::HEAD;
         const bool split_tail = split_k && seg_kind == sparse_sdpa::seg_kind::TAIL;
 
-        tilize_q<cb_q_rm, cb_q_in, H, DHt, vDHt, fused_dequant>();
+        tilize_q<cb_q_rm, cb_q_in, H, DHt, vDHt, fused_dequant>(q_rm_dfb, q_in_dfb);
 
         // Flash running state, ping-pong. Reset every token; all buffers start empty. A split-K HEAD starts so that
         // its last chunk lands in the b buffers, which the writer sends from.
@@ -612,11 +633,10 @@ void kernel_main() {
                             ckl::PushPolicy::None,
                             ckl::DataFormatReconfig::Enabled,
                             ckl::TileAddressing::Offset);
-                        DataflowBuffer latent(cb_k_latent_tile), scales(cb_k_scale_bcast), k_in(cb_k_in);
                         ckl::eltwise_chain(
                             ckl::IterationShape::grid(scale_blocks, tiles_per_scale_block),
-                            ckl::BinaryFpu<ckl::BinaryFpuOp::Mul, latent_in, scale_in>{latent, scales},
-                            ckl::PackTile<k_in_out>{k_in, row_tile * vDHt});
+                            ckl::BinaryFpu<ckl::BinaryFpuOp::Mul, latent_in, scale_in>{*latent_dfb, *scale_bcast_dfb},
+                            ckl::PackTile<k_in_out>{k_in_dfb, row_tile * vDHt});
                     }
                     tilize_packed_field<
                         cb_k_rm,
@@ -632,7 +652,7 @@ void kernel_main() {
             } else {
                 // tilize K rows -> [Skt, DHt] (waits on reader cb_k_rm -> absorbs the K-read stall)
                 compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
-                    /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
+                    k_rm_dfb, k_in_dfb, /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
             }
             // fp8 K tilize leaves srcA in fp8. QK reads K (transposed -> srcA) and Q (srcB), so restore
             // srcA=cb_k_in (bfp8 for fp8 K), srcB=cb_q_in. Reconfigure the tiled descriptor geometry/strides;
@@ -724,10 +744,12 @@ void kernel_main() {
                         // Same mask for every query row of this group. cb_mask_part stays until popped after the group
                         // loop.
                         if (full_start < Skt) {
-                            add_row_mask<cb_qk_im, cb_neginf, KT_stride>(row_base, qsb, full_start, Skt - full_start);
+                            add_row_mask<cb_qk_im, cb_neginf, KT_stride>(
+                                qk_dfb, neginf_dfb, row_base, qsb, full_start, Skt - full_start);
                         }
                         if (has_part_mask) {
-                            add_row_mask<cb_qk_im, cb_mask_part, KT_stride>(row_base, qsb, part_t, 1);
+                            add_row_mask<cb_qk_im, cb_mask_part, KT_stride>(
+                                qk_dfb, mask_part_dfb, row_base, qsb, part_t, 1);
                         }
                         pack_to_unpack_sync();  // mask PACK writes must be visible to the row-max UNPACK
                     }
@@ -898,8 +920,12 @@ void kernel_main() {
         // Only the attention-sink normalization produces tiled output.
         if constexpr (use_attention_sink) {
             if (!split_head) {
-                compute_kernel_lib::untilize<vDHt, cb_out_im, cb_out_rm>(/*num_blocks=*/Sqt);
+                compute_kernel_lib::untilize<vDHt, cb_out_im, cb_out_rm>(*out_im_dfb, out_rm_dfb, /*num_blocks=*/Sqt);
             }
         }
     }
+
+    scale_cb.pop_front(1);
+    neginf_dfb.wait_front(1);
+    neginf_dfb.pop_front(1);
 }

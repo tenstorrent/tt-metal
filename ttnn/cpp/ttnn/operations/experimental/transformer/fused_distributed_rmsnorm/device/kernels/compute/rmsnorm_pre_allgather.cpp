@@ -29,6 +29,7 @@ void kernel_main() {
     DataflowBuffer dfb_input(dfb::input);
     DataflowBuffer dfb_reduce_scalar(dfb::reduce_scalar);
     DataflowBuffer dfb_intermediate(dfb::intermediate);
+    DataflowBuffer dfb_output(dfb::output);
 
     compute_kernel_hw_startup(dfb::input, dfb::input, dfb::intermediate);
 
@@ -77,7 +78,7 @@ void kernel_main() {
          */
         compute_kernel_lib::
             reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, dfb::intermediate, dfb::reduce_scalar, dfb::output>(
-                compute_kernel_lib::ReduceInputBlockShape::single());
+                dfb_intermediate, dfb_reduce_scalar, dfb_output, compute_kernel_lib::ReduceInputBlockShape::single());
     }
     dfb_reduce_scalar.pop_front(onetile);
 }

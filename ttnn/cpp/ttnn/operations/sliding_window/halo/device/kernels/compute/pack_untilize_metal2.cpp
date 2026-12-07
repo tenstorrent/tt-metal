@@ -47,6 +47,14 @@ void kernel_main() {
 
     const uint32_t total_blocks = get_arg(args::total_blocks);
 
+    DataflowBuffer src(src_dfb);
+    DataflowBuffer out0(out_dfb0);
+#ifdef SEPARATE_OUT1
+    DataflowBuffer out1(out_dfb1);
+#else
+    auto& out1 = out0;
+#endif
+
     compute_kernel_hw_startup(src_dfb, out_dfb0);
 
     // Initialize once before the loop
@@ -61,7 +69,8 @@ void kernel_main() {
                 out_dfb0,
                 compute_kernel_lib::untilize_config::InitUninitMode::Neither,
                 compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(block_size);
+                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+                src, out0, block_size);
         } else {
             compute_kernel_lib::untilize<
                 tiles_per_row,
@@ -69,7 +78,8 @@ void kernel_main() {
                 out_dfb1,
                 compute_kernel_lib::untilize_config::InitUninitMode::Neither,
                 compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(block_size);
+                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+                src, out1, block_size);
         }
     }
 

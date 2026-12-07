@@ -64,12 +64,22 @@ void kernel_main() {
 
     // ---- 1. stats: stats_compute.cpp, the residual kept ----
     compute_kernel_hw_startup(c_res, c_sscaler, c_x2);
+    DataflowBuffer res(c_res);
+    DataflowBuffer x2(c_x2);
+    DataflowBuffer sscaler(c_sscaler);
+    DataflowBuffer sout(c_sout);
+    DataflowBuffer gamma(c_gamma);
+    DataflowBuffer u_row(c_u);
+    DataflowBuffer ukeep(c_ukeep);
+    DataflowBuffer stats(c_stats);
+    DataflowBuffer scaler(c_scaler);
+    DataflowBuffer eps(c_eps);
+    DataflowBuffer var(c_var);
+    DataflowBuffer recip(c_recip);
+    DataflowBuffer recip_out(c_recip_out);
+    DataflowBuffer nout(c_nout);
     {
         {
-            DataflowBuffer res(c_res);
-            DataflowBuffer x2(c_x2);
-            DataflowBuffer scaler(c_sscaler);
-
             reconfig_data_format(c_res, c_res);
             pack_reconfig_data_format(c_x2);
             mul_init(c_res, c_res);
@@ -92,18 +102,13 @@ void kernel_main() {
                 c_sout,
                 compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop,
                 compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-                ReduceFp32Mode::Fast>(compute_kernel_lib::ReduceInputBlockShape::row(width_tiles));
-            scaler.pop_front(1);
+                ReduceFp32Mode::Fast>(x2, sscaler, sout, compute_kernel_lib::ReduceInputBlockShape::row(width_tiles));
+            sscaler.pop_front(1);
         }
     }
     // ---- 2. u = x * gamma/4: the FPU product of the bf16 residual and the fp32 gamma rows, packed bf16 twice ----
     {
         {
-            DataflowBuffer res(c_res);
-            DataflowBuffer gamma(c_gamma);
-            DataflowBuffer u_row(c_u);
-            DataflowBuffer ukeep(c_ukeep);
-
             reconfig_data_format(c_res, c_gamma);
             pack_reconfig_data_format(c_u);
             mul_init(c_res, c_gamma);
@@ -136,17 +141,11 @@ void kernel_main() {
     pack_reconfig_data_format(c_var);
     {
         {
-            DataflowBuffer scaler(c_scaler);
-            DataflowBuffer eps(c_eps);
-            DataflowBuffer var(c_var);
-            DataflowBuffer recip(c_recip);
-            DataflowBuffer recip_out(c_recip_out);
-
             scaler.wait_front(1);
             eps.wait_front(1);
 
             compute_kernel_lib::reduce<PoolType::AVG, ReduceDim::REDUCE_ROW, c_stats, c_scaler, c_var>(
-                compute_kernel_lib::ReduceInputBlockShape::row(stats_tiles));
+                stats, scaler, var, compute_kernel_lib::ReduceInputBlockShape::row(stats_tiles));
 
             var.wait_front(1);
             recip.reserve_back(1);
@@ -171,10 +170,6 @@ void kernel_main() {
     // ---- 4. normalized' = u * recip: norm_compute's column-broadcast multiply on u, packed bf16 for the gate ----
     {
         {
-            DataflowBuffer ukeep(c_ukeep);
-            DataflowBuffer recip(c_recip);
-            DataflowBuffer nout(c_nout);
-
             reconfig_data_format(c_ukeep, c_recip);
             pack_reconfig_data_format(c_nout);
             mul_bcast_cols_init(c_ukeep, c_recip);

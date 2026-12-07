@@ -91,4 +91,8 @@ void kernel_main() {
         dfb_target_obj.pop_front(onetile);
         dfb_output_grad_obj.pop_front(onetile);
     }
+
+#if defined(WEIGHT)
+    dfb_weight_obj.pop_front(Ct);
+#endif
 }

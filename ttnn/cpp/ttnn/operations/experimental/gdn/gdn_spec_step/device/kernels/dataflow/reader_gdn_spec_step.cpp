@@ -229,7 +229,8 @@ TT_KERNEL void reader(uint32_t u, uint32_t h, uint32_t s) {
 
     // ---- constants and per-head scalars (each scalar is a small read with its own barrier)
     dataflow_kernel_lib::
-        calculate_and_prepare_reduce_scaler<dfb::scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
+        calculate_and_prepare_reduce_scaler<dfb::scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            scaler);
     generate_bcast_col_scalar(eps_l2, l2_eps_bits);
     generate_bcast_col_scalar(eps_norm, norm_eps_bits);
 #if !GDN_FAST

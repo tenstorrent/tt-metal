@@ -42,7 +42,7 @@ void kernel_main() {
             dfb_sum_scaler_obj);
 
     // Generate mask tile
-    const DataflowBuffer dfb_mask_obj(dfb_mask);
+    DataflowBuffer dfb_mask_obj(dfb_mask);
     if (is_fp32) {
         generate_mask_h<std::uint32_t>(dfb_mask_obj, mask_h);
     } else {

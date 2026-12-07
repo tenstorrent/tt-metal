@@ -46,6 +46,9 @@ void kernel_main() {
     const Noc noc;
     DataflowBuffer in0(cb_in0);
     DataflowBuffer index(cb_index);
+    DataflowBuffer max_scaler(cb_max_scaler);
+    DataflowBuffer sum_scaler(cb_sum_scaler);
+    DataflowBuffer norm_scaler(cb_norm_scaler);
 
     {
         const uint32_t tile_bytes = in0.get_entry_size();
@@ -57,16 +60,15 @@ void kernel_main() {
         in0.push_back(Wt);
 
         // softmax reader: MAX and SUM scalers (1.0 in row 0 of every face); reduce reader: the SUM scaler 1.0
-        dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
-            cb_max_scaler,
-            ckernel::PoolType::MAX,
-            ckernel::ReduceDim::REDUCE_ROW>();
-        dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
-            cb_sum_scaler,
-            ckernel::PoolType::SUM,
-            ckernel::ReduceDim::REDUCE_ROW>();
         dataflow_kernel_lib::
-            prepare_reduce_scaler<cb_norm_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
+            calculate_and_prepare_reduce_scaler<cb_max_scaler, ckernel::PoolType::MAX, ckernel::ReduceDim::REDUCE_ROW>(
+                max_scaler);
+        dataflow_kernel_lib::
+            calculate_and_prepare_reduce_scaler<cb_sum_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+                sum_scaler);
+        dataflow_kernel_lib::
+            prepare_reduce_scaler<cb_norm_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+                norm_scaler, 1.0f);
 
         index.reserve_back(Wt);
         for (uint32_t w = 0; w < Wt; ++w) {

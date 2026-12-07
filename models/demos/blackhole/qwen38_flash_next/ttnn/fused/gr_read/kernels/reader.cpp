@@ -11,6 +11,8 @@
 //   tile. Tiles are streamed as they are: a one-row operand of a row-broadcast op is stored row-repeated on the host.
 // Runtime args: per stream 7 (addr, outer, inner, first, inner_stride, outer_stride, batch), then per const 1 (bits).
 
+#include <optional>
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -64,14 +66,16 @@ FORCE_INLINE void read_stream(const Args& args, uint32_t cb_id, uint32_t first_a
 }
 
 template <uint32_t kind, uint32_t cb_id>
-FORCE_INLINE void make_const(uint32_t bits) {
+FORCE_INLINE void make_const(std::optional<DataflowBufferAnyPattern>& const_dfb, uint32_t bits) {
     if constexpr (kind == 1) {
+        const_dfb.emplace(cb_id);
         dataflow_kernel_lib::prepare_reduce_scaler<cb_id, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
-            __builtin_bit_cast(float, bits));
+            *const_dfb, __builtin_bit_cast(float, bits));
     } else if constexpr (kind == 2) {
         generate_bcast_col_scalar(CircularBuffer(cb_id), bits);
     } else if constexpr (kind == 3) {
-        dataflow_kernel_lib::prepare_zero_tile<cb_id>();
+        const_dfb.emplace(cb_id);
+        dataflow_kernel_lib::prepare_zero_tile<cb_id>(*const_dfb);
     }
 }
 
@@ -88,19 +92,20 @@ FORCE_INLINE void wait_for_gate(uint32_t stream) {
 }
 
 void kernel_main() {
+    std::optional<DataflowBufferAnyPattern> const0_dfb, const1_dfb, const2_dfb;
     {
         constexpr uint32_t first_const_arg = num_streams * stream_runtime_args;
         if constexpr (num_consts > 0) {
             make_const<get_compile_time_arg_val(6), get_compile_time_arg_val(7)>(
-                get_arg_val<uint32_t>(first_const_arg));
+                const0_dfb, get_arg_val<uint32_t>(first_const_arg));
         }
         if constexpr (num_consts > 1) {
             make_const<get_compile_time_arg_val(8), get_compile_time_arg_val(9)>(
-                get_arg_val<uint32_t>(first_const_arg + 1));
+                const1_dfb, get_arg_val<uint32_t>(first_const_arg + 1));
         }
         if constexpr (num_consts > 2) {
             make_const<get_compile_time_arg_val(10), get_compile_time_arg_val(11)>(
-                get_arg_val<uint32_t>(first_const_arg + 2));
+                const2_dfb, get_arg_val<uint32_t>(first_const_arg + 2));
         }
     }
     // Four accessor arg sets are always present (unused slots repeat a used tensor's): a discarded `if constexpr`

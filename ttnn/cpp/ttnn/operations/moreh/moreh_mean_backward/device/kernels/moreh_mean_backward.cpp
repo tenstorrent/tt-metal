@@ -31,6 +31,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup(dfb::in, dfb::zero, dfb::out);
     dfb_zero_obj.wait_front(onetile);
+    dfb_scalar_obj.wait_front(onetile);
 
     constexpr bool has_bcast = ht_need_bcast || wt_need_bcast;
     constexpr auto bcast_dim = (ht_need_bcast && wt_need_bcast) ? ckl::BroadcastDim::Scalar
@@ -58,4 +59,5 @@ void kernel_main() {
             ckl::output(dfb::out)>(ckl::IterationShape::tiles(onetile), dfb_intermed_obj, dfb_scalar_obj, dfb_out_obj);
     }
     dfb_zero_obj.pop_front(onetile);
+    dfb_scalar_obj.pop_front(onetile);
 }

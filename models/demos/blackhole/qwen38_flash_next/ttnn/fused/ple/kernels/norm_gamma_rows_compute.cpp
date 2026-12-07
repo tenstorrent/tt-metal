@@ -53,6 +53,7 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_input, cb_input, cb_variance);
     DataflowBuffer input(cb_input);
+    DataflowBuffer stats(cb_stats);
     DataflowBuffer scaler(cb_scaler);
     DataflowBuffer eps(cb_eps);
     DataflowBuffer gamma(cb_gamma);
@@ -66,7 +67,7 @@ void kernel_main() {
         eps.wait_front(1);
 
         compute_kernel_lib::reduce<PoolType::AVG, ReduceDim::REDUCE_ROW, cb_stats, cb_scaler, cb_variance>(
-            compute_kernel_lib::ReduceInputBlockShape::row(stats_tiles));
+            stats, scaler, variance, compute_kernel_lib::ReduceInputBlockShape::row(stats_tiles));
 
         variance.wait_front(1);
         inverse_root.reserve_back(1);

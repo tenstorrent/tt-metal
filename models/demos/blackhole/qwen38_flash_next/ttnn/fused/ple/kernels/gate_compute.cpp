@@ -74,6 +74,9 @@ void kernel_main() {
             compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT,
             ReduceFp32Mode::Accurate>(
+            products,
+            scaler,
+            sum,
             compute_kernel_lib::ReduceInputBlockShape::of(1, global_tiles, 1),
             compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
             compute_kernel_lib::NoAccumulation{},

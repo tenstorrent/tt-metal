@@ -126,4 +126,6 @@ void kernel_main() {
 
         sub_tiles_to_dfb<cb_param_in, cb_tmp3, cb_param_out>(dfb_param_in_obj, dfb_tmp3_obj, dfb_param_out_obj);
     }
+
+    dfb_scalar_args_obj.pop_front(5);
 }

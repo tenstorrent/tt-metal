@@ -50,7 +50,8 @@ void kernel_main() {
     const uint32_t first_norm_tile = get_arg_val<uint32_t>(5);
     const uint32_t first_value_tile = get_arg_val<uint32_t>(6);
     const Noc noc;
-    DataflowBuffer key_dfb(cb_key), query_dfb(cb_query), scale_dfb(cb_scale), value_dfb(cb_value);
+    DataflowBuffer key_dfb(cb_key), query_dfb(cb_query), scaler_dfb(cb_scaler), scale_dfb(cb_scale),
+        value_dfb(cb_value);
     {
         read_tiles(key, key_dfb, global_tiles, bf16_tile_bytes, first_norm_tile);
         read_tiles(query, query_dfb, global_tiles, bf16_tile_bytes, first_norm_tile);
@@ -105,5 +106,6 @@ void kernel_main() {
         }
         value_dfb.push_back(local_tiles);
     }
-    dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
+    dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+        scaler_dfb, 1.0f);
 }

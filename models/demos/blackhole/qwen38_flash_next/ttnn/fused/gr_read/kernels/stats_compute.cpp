@@ -29,6 +29,7 @@ void kernel_main() {
     DataflowBuffer res(c_res);
     DataflowBuffer x2(c_x2);
     DataflowBuffer scaler(c_scaler);
+    DataflowBuffer out(c_out);
 
     reconfig_data_format(c_res, c_res);
     pack_reconfig_data_format(c_x2);
@@ -52,7 +53,7 @@ void kernel_main() {
         c_out,
         compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop,
         compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-        ReduceFp32Mode::Fast>(compute_kernel_lib::ReduceInputBlockShape::row(width_tiles));
+        ReduceFp32Mode::Fast>(x2, scaler, out, compute_kernel_lib::ReduceInputBlockShape::row(width_tiles));
     res.pop_front(width_tiles);
     scaler.pop_front(1);
 }

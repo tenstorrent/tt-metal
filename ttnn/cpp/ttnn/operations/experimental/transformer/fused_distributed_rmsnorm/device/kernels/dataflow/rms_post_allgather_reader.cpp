@@ -73,11 +73,12 @@ void kernel_main() {
     constexpr uint32_t face_bytes = tt::constants::FACE_HW * bf16_datum_size_bytes;
 
     // Generate constant tiles for layernorm compute
+    DataflowBuffer dfb_reduce_scalar(dfb::reduce_scalar);
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         dfb::reduce_scalar,
         ckernel::PoolType::AVG,
         ckernel::ReduceDim::REDUCE_ROW,
-        reduce_factor>();
+        reduce_factor>(dfb_reduce_scalar);
     generate_bcast_col_scalar(dfb_epsilon, epsilon_value);
 
 #ifdef FUSE_ROPE

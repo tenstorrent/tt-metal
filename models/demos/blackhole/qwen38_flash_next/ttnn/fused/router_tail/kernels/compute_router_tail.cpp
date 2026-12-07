@@ -99,7 +99,7 @@ void kernel_main() {
             cb_max,
             compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT>(
-            compute_kernel_lib::ReduceInputBlockShape::row(Wt));
+            in0, max_scaler, maxv, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
 
         exp_tile_init<false>();
         reconfig_data_format_srcb(cb_max);
@@ -133,6 +133,9 @@ void kernel_main() {
             cb_sum_scaler,
             cb_recip,
             compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
+            exps,
+            sum_scaler,
+            recips,
             compute_kernel_lib::ReduceInputBlockShape::row(Wt),
             compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
             compute_kernel_lib::NoAccumulation{},
@@ -221,6 +224,7 @@ void kernel_main() {
     pad_div.push_back(1);
     vals_t.pop_front(1);
 
+    DataflowBuffer sums(cb_sums);
     {
         // ---- reduce.cpp: SUM REDUCE_ROW, Ht 1, Wt 1, NC 1, enable_fp32_sfpu 1 (ttnn.sum on fp32 with fp32 dest) ----
         DataflowBuffer norm_scaler(cb_norm_scaler);
@@ -236,6 +240,9 @@ void kernel_main() {
             compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT,
             ReduceFp32Mode::Accurate>(
+            vals,
+            norm_scaler,
+            sums,
             compute_kernel_lib::ReduceInputBlockShape::of(1, 1, 1),
             compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
             compute_kernel_lib::NoAccumulation{},
@@ -247,7 +254,6 @@ void kernel_main() {
     // ---- eltwise_binary_sfpu.cpp DIV (lhs DST 0, rhs DST 1: the sums tile with column 0 broadcast in place by the
     // reader), then the typecast op's fp32 -> bf16 ----
     {
-        DataflowBuffer sums(cb_sums);
         DataflowBuffer sums_ready(cb_sums_ready);
         DataflowBuffer scores(cb_scores);
         compute_kernel_hw_startup(cb_pad_div, cb_scores);

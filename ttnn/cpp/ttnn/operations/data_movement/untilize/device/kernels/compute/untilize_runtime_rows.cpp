@@ -27,6 +27,9 @@ void kernel_main() {
         return;
     }
 
+    DataflowBuffer dfb_src(dfb::src);
+    DataflowBuffer dfb_out(dfb::out);
+
     compute_kernel_hw_startup(dfb::src, dfb::out);
     compute_kernel_lib::untilize<
         per_core_block_tile_cnt,
@@ -34,5 +37,6 @@ void kernel_main() {
         dfb::out,
         compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_block_cnt);
+        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+        dfb_src, dfb_out, per_core_block_cnt);
 }

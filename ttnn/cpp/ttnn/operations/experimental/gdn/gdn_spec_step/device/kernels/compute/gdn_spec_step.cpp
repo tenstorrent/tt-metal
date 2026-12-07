@@ -86,10 +86,10 @@ namespace {
 
 // stats = row sums of `tmp` (n tiles); shared by the k l2norm, the q stats (kept through the token loop) and the
 // rmsnorm
-inline void reduce_rows(uint32_t n) {
+inline void reduce_rows(DataflowBuffer& tmp, DataflowBuffer& scaler, DataflowBuffer& stats, uint32_t n) {
     compute_kernel_lib::
         reduce<ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW, dfb::tmp, dfb::scaler, dfb::stats>(
-            compute_kernel_lib::ReduceInputBlockShape::of(1, n));
+            tmp, scaler, stats, compute_kernel_lib::ReduceInputBlockShape::of(1, n));
 }
 
 constexpr uint32_t kOneBits = 0x3F800000u;  // 1.0f
@@ -291,12 +291,13 @@ inline void l2norm_rows(
     uint32_t dst,
     DataflowBuffer& dst_dfb,
     DataflowBuffer& tmp,
+    DataflowBuffer& scaler,
     DataflowBuffer& stats,
     DataflowBuffer& scratch,
     DataflowBuffer& inv,
     uint32_t post_bits) {
     square_tiles(src, dfb::tmp, tmp, N);
-    reduce_rows(N);
+    reduce_rows(tmp, scaler, stats, N);
     stats.wait_front(1);
     inverse_l2(dfb::stats, dfb::eps_l2, mask, dfb::scratch, scratch, dfb::inv, inv, post_bits);
     stats.pop_front(1);
@@ -312,12 +313,13 @@ inline void rmsnorm_rows(
     uint32_t dst,
     DataflowBuffer& dst_dfb,
     DataflowBuffer& tmp,
+    DataflowBuffer& scaler,
     DataflowBuffer& stats,
     DataflowBuffer& scratch,
     DataflowBuffer& inv,
     uint32_t inv_n_bits) {
     square_tiles(src, dfb::tmp, tmp, N);
-    reduce_rows(N);
+    reduce_rows(tmp, scaler, stats, N);
     stats.wait_front(1);
     inverse_rms(dfb::stats, dfb::eps_norm, dfb::scratch, scratch, dfb::inv, inv, inv_n_bits);
     stats.pop_front(1);
@@ -937,10 +939,10 @@ TT_KERNEL void compute(uint32_t u, uint32_t s) {
     qc.wait_front(Kt);
     kc.wait_front(Kt);
     vc.wait_front(Vs);
-    l2norm_rows<Kt>(dfb::kc, dfb::mask_T, dfb::kn, kn, tmp, stats, scratch, inv, kOneBits);
+    l2norm_rows<Kt>(dfb::kc, dfb::mask_T, dfb::kn, kn, tmp, scaler, stats, scratch, inv, kOneBits);
     scale_rows(dfb::vc, dfb::mask_T, dfb::vm, vm, Vs);
     square_tiles(dfb::qc, dfb::tmp, tmp, Kt);
-    reduce_rows(Kt);
+    reduce_rows(tmp, scaler, stats, Kt);
     stats.wait_front(1);
 #if GDN_HOIST_INV
     l2_scale_once(dfb::stats, dfb::eps_l2, dfb::qsc, qsc, scale_bits);
@@ -1117,7 +1119,7 @@ TT_KERNEL void compute(uint32_t u, uint32_t s) {
     // (rmsnorm_rows' scale_rows and gated_out are per tile: the kept tiles see the same ops on the same operands)
     acc_x.wait_front(Vt);
     square_tiles(dfb::acc_x, dfb::tmp, tmp, Vt);
-    reduce_rows(Vt);
+    reduce_rows(tmp, scaler, stats, Vt);
     stats.wait_front(1);
     inverse_rms(dfb::stats, dfb::eps_norm, dfb::scratch, scratch, dfb::inv, inv, inv_dv_bits);
     stats.pop_front(1);
@@ -1135,13 +1137,13 @@ TT_KERNEL void compute(uint32_t u, uint32_t s) {
 #if GDN_VSPLIT
     // the head's full pre-norm row (every block's last-token tiles, exact bytes), assembled by the writer
     acc_x.wait_front(Vt);
-    rmsnorm_rows<Vt>(dfb::acc_x, dfb::on, on, tmp, stats, scratch, inv, inv_dv_bits);
+    rmsnorm_rows<Vt>(dfb::acc_x, dfb::on, on, tmp, scaler, stats, scratch, inv, inv_dv_bits);
     acc_x.pop_front(Vt);
 #else
     DataflowBuffer& acc_fin = ((T - 1) & 1u) ? acc_b : acc_a;
     const uint32_t acc_fin_id = ((T - 1) & 1u) ? acc_b_id : acc_a_id;
     acc_fin.wait_front(Vt);
-    rmsnorm_rows<Vt>(acc_fin_id, dfb::on, on, tmp, stats, scratch, inv, inv_dv_bits);
+    rmsnorm_rows<Vt>(acc_fin_id, dfb::on, on, tmp, scaler, stats, scratch, inv, inv_dv_bits);
     acc_fin.pop_front(Vt);
 #endif
     on.wait_front(Vt);

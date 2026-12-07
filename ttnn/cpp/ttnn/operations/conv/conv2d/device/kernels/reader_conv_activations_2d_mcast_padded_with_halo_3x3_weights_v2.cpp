@@ -23,13 +23,13 @@ template <uint32_t act_mcast_num_cores, typename SrcDFB, typename DstDFB>
 void multicast_data(
     Noc noc,
     bool is_receiver_core,
-    SrcDFB src_dfb,
+    SrcDFB& src_dfb,
     uint32_t src_offset,
-    DstDFB dst_dfb,
+    DstDFB& dst_dfb,
     const noc_dst_args_mcast_t<DstDFB>& dst,
     uint32_t total_bytes) {
     // A bare DataflowBuffer NOC source already resolves to get_read_ptr() (see noc_traits_t<DataflowBuffer>).
-    auto src = src_dfb;
+    auto& src = src_dfb;
     if (is_receiver_core) {
         if constexpr (act_mcast_num_cores > 0) {
             noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
@@ -69,7 +69,7 @@ template <
     typename SrcDFB,
     typename DstDFB>
 void mcast_block_chunked(
-    Noc noc, SrcDFB src_dfb_obj, bool is_receiver_core, DstDFB dst_dfb_obj, const McastRect& rect) {
+    Noc noc, SrcDFB& src_dfb_obj, bool is_receiver_core, DstDFB& dst_dfb_obj, const McastRect& rect) {
     // Build mcast dst once; only .offset_bytes is updated per burst
     // number of full bursts
     constexpr uint32_t mcast_full_burst_cnt = block_tile_count * tile_size / mcast_noc_burst_size;

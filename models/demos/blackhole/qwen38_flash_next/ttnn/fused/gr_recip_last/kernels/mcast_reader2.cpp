@@ -9,6 +9,8 @@
 //   12.. two TensorAccessorArgs sets (unused slots repeat a used tensor's).
 // Runtime args: per stream 7 (addr, outer, inner, first, inner_stride, outer_stride, batch).
 
+#include <optional>
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -66,12 +68,14 @@ FORCE_INLINE void read_stream(const Args& args, uint32_t cb_id, uint32_t first_a
 void kernel_main() {
     DataflowBuffer u_row(u_row_cb);
     DataflowBuffer recip(recip_cb);
+    std::optional<DataflowBufferAnyPattern> zero_dfb;
     Semaphore<> u_row_landed(u_row_semaphore_id);
     Semaphore<> recip_landed(recip_semaphore_id);
     u_row.reserve_back(u_row_tiles);
     recip.reserve_back(recip_tiles);
     if constexpr (zero_cb != 0xFF) {
-        dataflow_kernel_lib::prepare_zero_tile<zero_cb>();
+        zero_dfb.emplace(zero_cb);
+        dataflow_kernel_lib::prepare_zero_tile<zero_cb>(*zero_dfb);
     }
     {
         constexpr auto args0 = TensorAccessorArgs<accessor_args_base>();

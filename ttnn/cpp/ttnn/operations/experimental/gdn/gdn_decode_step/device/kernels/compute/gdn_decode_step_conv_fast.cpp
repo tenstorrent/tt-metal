@@ -328,7 +328,7 @@ TT_KERNEL void compute(uint32_t nu) {
         square_tiles(dfb::qc, dfb::tmp, tmp, Kt);
         compute_kernel_lib::
             reduce<ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW, dfb::tmp, dfb::scaler, dfb::stats>(
-                compute_kernel_lib::ReduceInputBlockShape::of(1, Kt));
+                tmp, scaler, stats, compute_kernel_lib::ReduceInputBlockShape::of(1, Kt));
         stats.wait_front(1);
         inverse_l2(dfb::stats, dfb::eps_l2, dfb::mask, dfb::scratch, scratch, dfb::inv, inv, scale_bits);
         stats.pop_front(1);
@@ -339,7 +339,7 @@ TT_KERNEL void compute(uint32_t nu) {
         square_tiles(dfb::kc, dfb::tmp, tmp, Kt);
         compute_kernel_lib::
             reduce<ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW, dfb::tmp, dfb::scaler, dfb::stats>(
-                compute_kernel_lib::ReduceInputBlockShape::of(1, Kt));
+                tmp, scaler, stats, compute_kernel_lib::ReduceInputBlockShape::of(1, Kt));
         stats.wait_front(1);
         inverse_l2(dfb::stats, dfb::eps_l2, dfb::mask, dfb::scratch, scratch, dfb::inv, inv, one_bits);
         stats.pop_front(1);
@@ -411,7 +411,7 @@ TT_KERNEL void compute(uint32_t nu) {
         square_tiles(dfb::o, dfb::tmp, tmp, Vt);
         compute_kernel_lib::
             reduce<ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW, dfb::tmp, dfb::scaler, dfb::stats>(
-                compute_kernel_lib::ReduceInputBlockShape::of(1, Vt));
+                tmp, scaler, stats, compute_kernel_lib::ReduceInputBlockShape::of(1, Vt));
         stats.wait_front(1);
         inverse_rms(dfb::stats, dfb::eps_norm, dfb::scratch, scratch, dfb::inv, inv, inv_dv_bits);
         stats.pop_front(1);

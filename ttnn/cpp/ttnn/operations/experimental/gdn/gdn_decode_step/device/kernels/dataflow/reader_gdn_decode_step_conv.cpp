@@ -61,6 +61,7 @@ TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
     DataflowBuffer nea_s(dfb::nea_s);
     DataflowBuffer state_in(dfb::state_in);
     DataflowBuffer w_in(dfb::w_in);
+    DataflowBuffer scaler(dfb::scaler);
     DataflowBuffer eps_l2(dfb::eps_l2);
     DataflowBuffer eps_norm(dfb::eps_norm);
     DataflowBuffer mask(dfb::mask);
@@ -77,7 +78,8 @@ TT_KERNEL void reader(uint32_t head, uint32_t u0, uint32_t nu) {
     read_state_page_idx(pidx_acc, pidx, noc, h, Nv);
 #endif
     dataflow_kernel_lib::
-        calculate_and_prepare_reduce_scaler<dfb::scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
+        calculate_and_prepare_reduce_scaler<dfb::scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            scaler);
     generate_bcast_col_scalar(eps_l2, l2_eps_bits);
     generate_bcast_col_scalar(eps_norm, norm_eps_bits);
     read_tiles(w_acc, w_in, noc, 0, Vt);

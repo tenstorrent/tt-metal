@@ -36,6 +36,7 @@ void kernel_main() {
 
     const uint32_t num_tile_rows_to_process = get_arg(args::num_tile_rows_to_process);
 
+    DataflowBuffer dfb_stats(dfb::stats);
     DataflowBuffer dfb_reduce_scalar(dfb::reduce_scalar);
     DataflowBuffer dfb_epsilon(dfb::epsilon);
 #ifdef FUSE_ROPE
@@ -101,6 +102,9 @@ void kernel_main() {
          * Uses auto-batched STREAMING mode - library handles DFB lifecycle
          */
         ckl::reduce<PoolType::AVG, ReduceDim::REDUCE_ROW, dfb::stats, dfb::reduce_scalar, dfb::reduce_result>(
+            dfb_stats,
+            dfb_reduce_scalar,
+            dfb_reduce_result,
             ckl::ReduceInputBlockShape::row(stats_tiles_cols));
 
         // 1/sqrt(mean_squared + eps)

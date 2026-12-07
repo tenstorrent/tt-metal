@@ -55,4 +55,9 @@ void kernel_main() {
         ckl::PackTile<ckl::output(
             dfb::out0, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, ckl::DataFormatReconfig::Disabled)>{
             dfb_out0_obj});
+
+    if constexpr (!has_bcast) {
+        dfb_in1_obj.wait_front(1);
+        dfb_in1_obj.pop_front(1);
+    }
 }

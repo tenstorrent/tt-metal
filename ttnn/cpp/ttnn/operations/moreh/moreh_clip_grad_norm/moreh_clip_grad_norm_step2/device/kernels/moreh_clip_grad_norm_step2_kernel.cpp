@@ -78,6 +78,10 @@ void kernel_main() {
             .otherwise(ckl::Isfinite<ckl::Dst::D1>{}),
         ckl::MaskPosInf<ckl::Dst::D0>{},
         ckl::PackTile<ckl::output(cb_y)>{dfb_y_obj});
+
+    // Reader still pushes a decimal tile into cb_decimal; drain it before exiting.
+    dfb_decimal_obj.wait_front(onetile);
+    dfb_decimal_obj.pop_front(onetile);
 #else
     if (num_tiles > 1) {
         compute_kernel_hw_startup(cb_input, cb_x, cb_y);
@@ -98,5 +102,6 @@ void kernel_main() {
     // x^p
     power_tile_to_dfb<cb_x, cb_xpow, cb_logx, cb_decimal, cb_exp_lxmd, cb_y>(
         dfb_x_obj, dfb_xpow_obj, dfb_logx_obj, dfb_decimal_obj, dfb_exp_lxmd_obj, dfb_y_obj, p, p_is_negative);
+    dfb_decimal_obj.pop_front(onetile);
 #endif
 }
