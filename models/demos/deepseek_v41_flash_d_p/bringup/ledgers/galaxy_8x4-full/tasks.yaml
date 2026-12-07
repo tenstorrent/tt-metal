@@ -2526,17 +2526,21 @@ tasks:
   brief:
     prior_work: 'results/HW.3_report.md (sections 3-4: variant wk; DS41-546), tests/perf/test_hw3_stall.py, tt/host_clamp.py (UC.1, the same shape of host
       Setting)'
-    details: 'Ship HW.3''s wk as a host Setting HOST_WORKER_REPIN (on / off, call-time, default on after the pick): at model load (and when the value changes)
-      read the live box: the CPUs held by a foreign thread pinned to that one CPU and >= 50 % busy; tt-metal''s pinned dispatch workers (threads pinned
-      to one CPU that have run); move each worker on such a CPU to a free CPU whose SMT sibling is not contended; restore on off. Nothing box-specific hard-coded;
-      no device input, no program, no per-chunk value; fail soft with one warning. Probe = HW.3''s interleaved probe (on vs off, >= 21 rounds, 4x2k / 8x1k
-      / single, steady and resumed, 131072 and 1024000), then the gate. Put its unit test in the gate (ISOLATION_TEST) as UC.1 did. Owner rules (every one
-      binding): at most 110 cores of a chip run matmul at the same time, nothing else capped; every Python-built program is a native C++ TTNN op (NATIVE_PORT_RULES.md);
-      serving never rebuilds (test_no_rebuild 0 builds); no per-chunk host derivation; tt-d-gen contract unchanged; determinism first; do NOT touch the
-      MoE; no engram upload via H2D stream / DRISC. Perf-pick order: quick accuracy probe, then a perf probe (the IV.1 interleaved probe tests/perf/test_iv1_interleave.py:
-      >= 21 rounds, on vs off in ONE load, paired CIs and the stall rate), record it (core.probe write); only if it pays: the gate. NO separate off-side
-      ladder: today''s committed code is measured (results/IL.0.json; IV.1''s interleaved runs). Measure on the resident runner. Run only the tests you
-      add and the model-level checks.'
+    details: 'OWNER 2026-12-07 (binding): the overseer wrongly rejected this pick (a steady win in all 6 cells, p~0.005, and the moved workers'' runqueue
+      wait 15-37 -> 0 ms by construction; no minimum-gain line). Its change was reverted. RE-APPLY attempt 2''s change exactly as it was (your own transcripts
+      runs/galaxy_8x4-full/run1/agents/WR.1.perf.1.jsonl and WR.1.perf.2.jsonl: HOST_WORKER_REPIN, its unit test, the probe tests): do not redesign. Do
+      NOT re-measure: write the probe record again with verdict pays from the recorded numbers (results/probes/WR.1.attempt1.json, results/WR.1_report.md),
+      check that the shipped path builds and the unit test passes, then gate --check. Ship HW.3''s wk as a host Setting HOST_WORKER_REPIN (on / off, call-time,
+      default on after the pick): at model load (and when the value changes) read the live box: the CPUs held by a foreign thread pinned to that one CPU
+      and >= 50 % busy; tt-metal''s pinned dispatch workers (threads pinned to one CPU that have run); move each worker on such a CPU to a free CPU whose
+      SMT sibling is not contended; restore on off. Nothing box-specific hard-coded; no device input, no program, no per-chunk value; fail soft with one
+      warning. Probe = HW.3''s interleaved probe (on vs off, >= 21 rounds, 4x2k / 8x1k / single, steady and resumed, 131072 and 1024000), then the gate.
+      Put its unit test in the gate (ISOLATION_TEST) as UC.1 did. Owner rules (every one binding): at most 110 cores of a chip run matmul at the same time,
+      nothing else capped; every Python-built program is a native C++ TTNN op (NATIVE_PORT_RULES.md); serving never rebuilds (test_no_rebuild 0 builds);
+      no per-chunk host derivation; tt-d-gen contract unchanged; determinism first; do NOT touch the MoE; no engram upload via H2D stream / DRISC. Perf-pick
+      order: quick accuracy probe, then a perf probe (the IV.1 interleaved probe tests/perf/test_iv1_interleave.py: >= 21 rounds, on vs off in ONE load,
+      paired CIs and the stall rate), record it (core.probe write); only if it pays: the gate. NO separate off-side ladder: today''s committed code is measured
+      (results/IL.0.json; IV.1''s interleaved runs). Measure on the resident runner. Run only the tests you add and the model-level checks.'
 - id: LC.1
   role: fix
   step: perf
