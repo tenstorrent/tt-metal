@@ -53,6 +53,10 @@ blackhole:
   - tests/ttnn/unit_tests/operations/eltwise/test_broadcast_to.py
 
 quasar:
+  # ttsim: tensix_pack_op in_data_format=5 tile_format=0 (a BFLOAT16 to FLOAT32 pack) is unimplemented, and aborts the
+  # simulator.
+  - tests/ttnn/unit_tests/operations/data_movement/test_tilize_with_val_padding.py::test_tilize_with_val_padding_docstring_dtype_conversions[BFLOAT16-to-FLOAT32]
+  - tests/ttnn/unit_tests/operations/data_movement/test_tilize_with_zero_padding.py::test_tilize_with_zero_padding_docstring_dtype_conversions[BFLOAT16-to-FLOAT32]
   # ttsim: rv32_v_alu baby-RISC V extension is out of scope.
   - tt_metal/tt-llk/tests/python_tests/quasar/test_vector_add_l1_quasar.py::test_vector_add_l1_quasar
   # ttsim: tensix_cfg_wr32 reg=80 is unimplemented.
