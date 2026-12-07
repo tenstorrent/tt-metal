@@ -92,8 +92,22 @@ def _l1_diag(r, ds):
         for a, shp, s2, dt, m in sorted(rows):
             if abs(a - r["addr"]) < 0x40000:
                 print(f"[l1_diag]   live {a:#x} {shp} shard {s2} {dt}{' (this stack)' if m else ''}", flush=True)
+        print(f"[l1_diag] scanned {len(rows)} live L1 tensors", flush=True)
         try:
-            print("[l1_diag] view", ttnn.get_memory_view(ds.mesh, ttnn.BufferType.L1), flush=True)
+            v = ttnn.get_memory_view(ds.mesh, ttnn.BufferType.L1)
+            print(f"[l1_diag] allocated per bank {v.total_bytes_allocated_per_bank} largest free "
+                  f"{v.largest_contiguous_bytes_free_per_bank}", flush=True)  # fmt: skip
+            for b in v.block_table:
+                try:
+                    a = (
+                        int(b.get("address", b.get("addr", -1)), 0)
+                        if isinstance(b.get("address"), str)
+                        else int(b.get("address", -1))
+                    )
+                except Exception:  # noqa: BLE001
+                    a = -1
+                if a < 0 or abs(a - r["addr"]) < 0x8000:
+                    print(f"[l1_diag]   block {dict(b)}", flush=True)
         except Exception as ex:  # noqa: BLE001
             print("[l1_diag] get_memory_view failed:", ex, flush=True)
     except Exception as ex:  # noqa: BLE001

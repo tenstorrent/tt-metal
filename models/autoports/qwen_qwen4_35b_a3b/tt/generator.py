@@ -66,6 +66,13 @@ PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
 
 
+def _l1_allocated(mesh) -> int:
+    try:
+        return int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank)
+    except Exception:  # noqa: BLE001
+        return -1
+
+
 def _free_host_copies():
     """host RAM: every Matvec stage keeps its quantized weights on the host (wq, [K, N] fp32 per chip: only the mk
     tests' reference uses them; with the weight cache they are copies of zero placeholders) and its setup input (w;
@@ -610,6 +617,7 @@ class Qwen4Generator:
         top = self.ds
         top.keep_shared = True  # the lanes' sync block stays resident: every stack's programs use it
         top.park_l1()
+        l1_0 = _l1_allocated(self.mesh)
         try:
             for bk in self.buckets[:-1]:
                 t0 = time.time()
@@ -641,6 +649,10 @@ class Qwen4Generator:
                 ds.keep_shared = True
                 ds.park_l1()
                 _free_host_copies()
+                l1 = _l1_allocated(self.mesh)
+                if l1 != l1_0:  # what the stack's build left in L1 beyond its parked tensors
+                    logger.warning(f"Qwen4 decode bucket B={bk}: L1 allocated per bank {l1} after park, {l1_0} before "
+                                   "its build")  # fmt: skip
                 self.stacks[bk] = ds
                 self.dram_gb[f"decode_b{bk}"] = _dram_gb(self.mesh)
                 logger.info(f"Qwen4 decode bucket B={bk}: stack {time.time() - t0:.1f}s, DRAM per chip "
