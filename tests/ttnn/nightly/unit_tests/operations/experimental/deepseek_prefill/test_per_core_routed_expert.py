@@ -114,7 +114,11 @@ def run_case(
 
     x_in = x if indexed else x[row_index]
     x_tt = ttnn.from_torch(
-        x_in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        x_in,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     out_tt = ttnn.from_torch(
         torch.full((out_rows, d), FILL).bfloat16(),
@@ -259,9 +263,7 @@ def test_per_core_routed_expert_hidden_slices(mesh_device, device_params):
         *[dev(t, ttnn.bfloat16, ttnn.TILE_LAYOUT) for t in w],
         cap,
     )
-    kw = dict(
-        activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=uint32_row(mesh_device, row_index.tolist())
-    )
+    kw = dict(activation=ttnn.RoutedExpertActivation.SwiGluOai, x_row_index=uint32_row(mesh_device, row_index.tolist()))
 
     def run(**slice_kw):
         return ttnn.to_torch(

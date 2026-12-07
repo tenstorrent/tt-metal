@@ -24,15 +24,14 @@ GROUPS, LOCAL_PER_GROUP, GLOBAL_PER_GROUP = 3, 32, 256
 TOKENS_PER_GROUP, TOP_K, D, HIDDEN = 14848, 6, 256, 1280
 EXPERTS = GROUPS * LOCAL_PER_GROUP
 TRACE_PARAMS = [
-    pytest.param(
-        1, {"fabric_config": ttnn.FabricConfig.DISABLED, "trace_region_size": 32_000_000}, id="single-chip"
-    )
+    pytest.param(1, {"fabric_config": ttnn.FabricConfig.DISABLED, "trace_region_size": 32_000_000}, id="single-chip")
 ]
 
 
 def routing(zipf, gen):
     """(x_row_index [EXPERTS * TOKENS_PER_GROUP], counts [EXPERTS]): group g's tokens are x rows
-    g * TOKENS_PER_GROUP ...; local expert g * 32 + j holds its tokens in order from row (g * 32 + j) * TOKENS_PER_GROUP."""
+    g * TOKENS_PER_GROUP ...; local expert g * 32 + j holds its tokens in order from row (g * 32 + j) * TOKENS_PER_GROUP.
+    """
     n = TOKENS_PER_GROUP
     row_index = torch.zeros(EXPERTS * n, dtype=torch.int64)
     counts = []
@@ -91,10 +90,16 @@ def setup(mesh_device, zipf, seed=3):
         "w": [dev(w, ttnn.bfloat16, ttnn.TILE_LAYOUT) for w in (w_gate, w_up, w_down)],
         # gate / up blocked [E, H / 128, d, 128]: each 4-tile hidden block contiguous
         "w_blocked": [
-            dev(w.reshape(EXPERTS, D, HIDDEN // 128, 128).permute(0, 2, 1, 3).contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+            dev(
+                w.reshape(EXPERTS, D, HIDDEN // 128, 128).permute(0, 2, 1, 3).contiguous(),
+                ttnn.bfloat16,
+                ttnn.TILE_LAYOUT,
+            )
             for w in (w_gate, w_up)
         ],
-        "w_lists": [[dev(w[e], ttnn.bfloat16, ttnn.TILE_LAYOUT) for e in range(EXPERTS)] for w in (w_gate, w_up, w_down)],
+        "w_lists": [
+            [dev(w[e], ttnn.bfloat16, ttnn.TILE_LAYOUT) for e in range(EXPERTS)] for w in (w_gate, w_up, w_down)
+        ],
         "output": dev(torch.zeros(EXPERTS * n, D).bfloat16(), ttnn.bfloat16),
     }
     return inputs, row_index, counts
