@@ -9,6 +9,27 @@ All times PST (the host clock and the logs are UTC: subtract 8 h).
   1344x768, hedgehog start picture ex4, seed 44, then 42 and 43, 8 forwards. Fur detail read at frames 8 / 24 / 96.
 - This task submits no device job. no_push: reads, CPU renders and notes only.
 
+## Run 5163 (03:23-03:35 PST 12-07, a standard wake): the blx04 render ended itself; nothing judged
+- Woken by the probe line "the blx04 chain chain1420c ended (rc 4) without DONE". Cause, from the log's last line
+  (`/home/smarton/fasth3/data/t1420/ref-s44.log`, also `MEMORY-STOP.txt`): "refrun1420 03:16:19 PST: 52 GB of host memory
+  available, under 60 GB: this run ends itself, its forwards on disk are kept". That is refrun1420.sh's own floor rule
+  (FLOOR_GB 60), not a crash and not a stop of ours. Nothing was stopped by hand.
+- What took the memory: the render held 129-149 GB, and task 1417's old Eros reference (ref1412.py, pid 3321083,
+  started about 02:58 PST) had grown to 80 GB by 03:24 PST. At 03:24 PST `free -g` reads 278 GB available again.
+- blx04 kept forward 1 only: `/home/smarton/fasth3/data/t1420/ref-s44/forward00.pt` (ended 02:04 PST, 9,248 s). It was
+  about 72 min into forward 2. Not restarted on blx04: user msg 3618 asks to move the renders off blx04, the host has no
+  room for it beside task 1417's render, and yyz2-d26u08 is about 5 times faster.
+- Marker `/home/smarton/fasth3/data/t1420/blx04-s44-ended` written by this run with that reason, so the seed-44
+  watcher skips its stop step (it would have posted "ended as the update orders", which would be false) and the probe
+  no longer wakes on the chain. `blx04-s44` added to `pieces.seen`.
+- Beanfield renders at 03:19 PST (mirrored logs `tt-project/state/runs/5153/bean-s<seed>.remote.log`): seed 44 on
+  yyz2-d26u08 at block 40 of 50 of forward 1 after 1,460 s, seed 43 on yyz2-d35u02 at block 40 after 1,435 s, seed 42 on
+  yyz2-d30u08 at block 32 after 1,153 s at 03:14 PST (one ssh read failed at 03:19 PST, inside the watcher's retries).
+  About 30.4 min a forward from the blocks (projected, not a measured forward): 8 forwards end about 06:57 PST, then the
+  decode, the fetch and post1420.sh (estimate about 08:30 PST, conservative 10:30 PST). All three watchers still run.
+- For the deep run that reads seed 44: compare yyz2-d26u08's forward00.pt with blx04's (same noise, same code, fp32):
+  a cross-host check of forward 1 (next step 5).
+
 ## Run 5153 (02:31-03:10 PST 12-07): the renders moved to three Beanfield boxes
 Orders: coordinator updates of 02:10 and 02:50 PST 12-07 (user msg #3618, verbatim: "can you move them elsewhere?").
 - Renders started 02:47 PST 12-07 with `ttp detach --remote <alias> --dir /home/smarton/fasth3-ref1420/detach bean-s<seed>
@@ -221,13 +242,13 @@ A run that has read a piece adds its name to `tt-project/t1420/pieces.seen` (one
    and, on the box, of `/home/smarton/fasth3-ref1420/detach/bean-s<seed>.log` and `ref-s<seed>/run.log`, and the first
    error line, before naming a cause. A restart replays the forwards on the box: the same `ttp detach --remote` line as
    above, then the watcher again under a new name (and that name in the probe's table).
-3. If the blx04 render was not ended by the watcher and a box has passed its forward:
-   `tt-project/harness/bin/ttp detach --stop tt-project/state/runs/5119/chain1420c.rc --why "<which box, which forward>"`,
-   then `touch /home/smarton/fasth3/data/t1420/blx04-s44-ended`.
+3. Done, nothing left to stop: the blx04 render ended itself at 03:16 PST 12-07 on its memory floor (run 5163 above);
+   the marker `/home/smarton/fasth3/data/t1420/blx04-s44-ended` exists. Do not restart it on blx04.
 4. When a box's frames and forward files are on blx04 and read: `ssh <alias> rm -rf /home/smarton/fasth3-ref1420`, check
    it is gone, `ttp machines change close <7756|7757|7758>`, and tell Quad the box is free
    (`ttp note --to Quad "... [Authored by AI]"`). All three by 15:00 PST 12-07 (what Quad was told), or tell Quad the new time.
-5. If two hosts end seed 44 (blx04 too), compare their frames and forward files.
+5. blx04 kept forward 1 of seed 44 only (`ref-s44/forward00.pt`): compare it with yyz2-d26u08's forward 1 file
+   (same noise, same code, fp32) and give the difference in the seed-44 row.
 
 ## Files
 - `RULE-1420.txt` sha256 2a03b3c526da039d0add7d4f921e88e9df980dae93b334ead79262f5f5a8e9b9, written 22:38 PST 12-06 before
