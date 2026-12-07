@@ -42,6 +42,12 @@ class MediaSpliceBuffers:
         tp_axis,
         by_position: bool,
     ):
+        if tuple(mesh_shape)[sp_axis] != sp:
+            raise ValueError(
+                f"SP group of {sp}, but mesh {tuple(mesh_shape)} has {mesh_shape[sp_axis]} on axis {sp_axis}"
+            )
+        if s_total % sp:
+            raise ValueError(f"{s_total} positions do not split over {sp} SP rows")
         self.sp, self.hidden = sp, hidden
         self._mesh_device = mesh_device
         sp_only, seq_on_sp = [None, None], [None, None]
