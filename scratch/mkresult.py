@@ -19,9 +19,8 @@ def loc(sha):
     return f"local commit `{sha}`"
 
 
-def main():
-    out, head, branch_state = sys.argv[1], sys.argv[2], sys.argv[3]
-    message = f"""**Nothing was left to land.** No finished, reviewed fix of FastH3 sits off ltx-rt (tip {c('74d30a3909cd')}, checked 22:47 to 23:41 PST 12-06). So nothing was pushed to ltx-rt, no device job ran, and no pull request was opened or changed.
+def message_text(branch_state):
+    return f"""**Nothing was left to land.** No finished, reviewed fix of FastH3 sits off ltx-rt (tip {c('74d30a3909cd')}, checked 22:47 to 23:41 PST 12-06). So nothing was pushed to ltx-rt, no device job ran, and no pull request was opened or changed.
 
 **What I checked.** {REFS} branches and archive tags of the last 21 days whose head is not on ltx-rt, and {TASKS} finished code tasks whose landing record did not read as landed, commit by commit against ltx-rt.
 
@@ -72,7 +71,9 @@ def main():
 
 The full table is `scratch/INVENTORY.md` on the task branch `ttp/t1421-land-every-finished-reviewed-fix-still-o` (notes only; {branch_state})."""
 
-    result = {
+
+def verdict_part(head, branch_state, message):
+    return {
         "status": "done",
         "outcome": "kept",
         "no_push": "notes only: the inventory table, the posted notes and the scripts that made them; no code change",
@@ -104,6 +105,11 @@ The full table is `scratch/INVENTORY.md` on the task branch `ttp/t1421-land-ever
         "self_check": "each of the 15 records re-read with `ttp landed --task`; every class c ref re-checked commit by "
         "commit (scratch/percommit.py), which moved three refs to class a and cut four line counts; no class b item "
         "found twice; part B's rows read from TABLE-LENGTHS.txt and serving's key from sulphur's newest local branch",
+    }
+
+
+def evidence_part(head):
+    return {
         "artifacts": [
             "tt-project/worktrees/t1421/scratch/INVENTORY.md",
             "tt-project/worktrees/t1421/NOTES.md",
@@ -149,6 +155,11 @@ The full table is `scratch/INVENTORY.md` on the task branch `ttp/t1421-land-ever
             "Consolidation archived many task branches as tags, while `ttp task superseded` needs a live branch: 11 "
             "records needed a temporary branch.",
         ],
+    }
+
+
+def followup_part():
+    return {
         "followups": [
             {
                 "title": "upstream: landing records of archived or partly landed tasks cannot be set right without "
@@ -172,6 +183,12 @@ The full table is `scratch/INVENTORY.md` on the task branch `ttp/t1421-land-ever
             }
         ],
     }
+
+
+def main():
+    out, head, branch_state = sys.argv[1], sys.argv[2], sys.argv[3]
+    message = message_text(branch_state)
+    result = {**verdict_part(head, branch_state, message), **evidence_part(head), **followup_part()}
     json.dump(result, open(out, "w"), indent=1)
     print(len(message), "chars in message")
 
