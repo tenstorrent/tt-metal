@@ -1,0 +1,33 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sparse_sdpa_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sparse_sdpa_program_factory.cpp
+index 0c08b630ebb..dbcc4cfc016 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sparse_sdpa_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/sparse_sdpa_program_factory.cpp
+@@ -16,7 +16,9 @@
+ #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+ #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+ #include <tt-metalium/utils/work_split.hpp>  // corerange_to_cores
++#include <tt-logger/tt-logger.hpp>
+ #include <array>
++#include <cstdlib>
+ #include <cmath>
+ #include <bit>
+ #include <string>
+@@ -385,6 +387,18 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
+         settled = blocks >= want;
+     }
+     plan.block_shift = plan.stage_pages > 0 ? shift : 0u;
++    if (std::getenv("OQIE22_LOG_PLAN") != nullptr) {  // oqie.22 measurement readout, host only
++        log_info(
++            tt::LogOp,
++            "OQIE22_PLAN free_l1={} kv_rows={} split_k={} k_slabs={} stage_pages={} blocks={} block_shift={}",
++            free_l1,
++            kv_rows,
++            plan.split_k,
++            plan.k_slabs,
++            plan.stage_pages,
++            plan.stage_pages > 0 ? blocks_for(plan.stage_pages) : 0u,
++            plan.block_shift);
++    }
+     return plan;
+ }
+ 

@@ -1,0 +1,12 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
+@@ -12,7 +12,7 @@
+ 
+ // K gather: reads in flight per data-movement RISC (transaction-id ring, at most 15).
+ constexpr uint32_t K_TRID_RING = 4;         // unscaled KV: raw tiled rows favor a shallow ring
+-constexpr uint32_t SCALED_K_TRID_RING = 8;  // scaled FP8 KV: smaller rows, scale expansion to overlap
++constexpr uint32_t SCALED_K_TRID_RING = 4;  // scaled FP8 KV: smaller rows, scale expansion to overlap
+ // Landed rows whose scales the staged gather expands per fence (the fence drains the RISC's earlier stores).
+ constexpr uint32_t LANDED_BATCH = 8;
+ 

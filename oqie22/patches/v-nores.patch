@@ -1,0 +1,12 @@
+diff --git a/models/demos/deepseek_v3_d_p/tt/mla/mla.py b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+--- a/models/demos/deepseek_v3_d_p/tt/mla/mla.py
++++ b/models/demos/deepseek_v3_d_p/tt/mla/mla.py
+@@ -1632,7 +1632,7 @@
+             if not qr_borrowed:
+                 ttnn.deallocate(qr)
+             qr, qr_borrowed = scaled, False
+-        q_slot = self._reserve_attention_l1(seq_len_local) if self._early_q_reshard else None
++        q_slot = None  # oqie.22 variant: no sparse_sdpa q/output L1 reservation (main's allocation order)
+         tt_q = ttnn.linear(
+             qr,
+             self.q_b_proj_weight,

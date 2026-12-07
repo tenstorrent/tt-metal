@@ -1,0 +1,12 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
+@@ -22,7 +22,7 @@
+ constexpr uint32_t SAMPLES = 32;
+ // Staged unit: 2^BLOCK_SHIFT logical rows (more for caches that would overflow the block table). Smaller blocks get
+ // fewer samples each, so the plan overrates them.
+-constexpr uint32_t BLOCK_SHIFT = 10;
++constexpr uint32_t BLOCK_SHIFT = 9;
+ // The plan stages the hottest blocks minimizing, in 0.1 us: COPY_COST_PER_1K * rows / 1024 + MISS_COST *
+ // max(0, KNEE_PCT - sampled coverage %). The copy runs before attention; misses slow attention only while fewer than
+ // about KNEE_PCT of the sampled picks hit (above that the data-movement RISCs pace it).

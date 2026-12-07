@@ -1,0 +1,14 @@
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_tuning.hpp
+@@ -18,8 +18,8 @@
+ 
+ // KV staging. Every SAMPLER_STRIDE-th core sends SAMPLES evenly spaced picks of its first token to core 0. Fewer
+ // samplers with more picks each rank blocks better at the same sample count.
+-constexpr uint32_t SAMPLER_STRIDE = 8;
+-constexpr uint32_t SAMPLES = 32;
++constexpr uint32_t SAMPLER_STRIDE = 4;
++constexpr uint32_t SAMPLES = 16;
+ // Staged unit: 2^BLOCK_SHIFT logical rows (more for caches that would overflow the block table). Smaller blocks get
+ // fewer samples each, so the plan overrates them.
+ constexpr uint32_t BLOCK_SHIFT = 10;
