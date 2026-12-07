@@ -289,6 +289,8 @@
     { "job-name-component": "ttnn nightly data_movement tests", "owner": { "id": "S09QQRK1CF8", "name": "ops-data-movement" } },
     { "job-name-component": "tt-metal-l2-nightly / ttnn nightly fused tests", "owner": { "id": "U084B1CES7M", "name": "Borys Bradel" } },
     { "job-name-component": "ttnn nightly fused tests", "owner": { "id": "U084B1CES7M", "name": "Borys Bradel" } },
+    { "job-name-component": "tt-metal-l2-nightly / ttnn nightly group_norm slow tests", "owner": { "id": "U084B1CES7M", "name": "Borys Bradel" } },
+    { "job-name-component": "ttnn nightly group_norm slow tests", "owner": { "id": "U084B1CES7M", "name": "Borys Bradel" } },
     { "job-name-component": "tt-metal-l2-nightly / ttnn nightly reduction tests", "owner": { "id": "U084B1CES7M", "name": "Borys Bradel" } },
     { "job-name-component": "ttnn nightly reduction tests", "owner": { "id": "U084B1CES7M", "name": "Borys Bradel" } },
     { "job-name-component": "tt-metal-l2-nightly / ttnn nightly matmul tests", "owner": { "id": "U084B1CES7M", "name": "Borys Bradel" } },
