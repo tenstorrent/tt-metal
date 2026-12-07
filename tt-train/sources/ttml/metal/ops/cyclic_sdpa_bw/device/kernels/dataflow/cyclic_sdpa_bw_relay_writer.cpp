@@ -117,8 +117,9 @@ void kernel_main() {
     const uint32_t pairs = get_arg_val<uint32_t>(arg++);
     const uint32_t heads = get_arg_val<uint32_t>(arg++);
     // Grouped-query attention, as in the relay reader: dK and dV are addressed
-    // by the (batch, key head) slice, idx % kv_slices. The other three fields
-    // of the header are the reader's; only kv_slices is needed here.
+    // by the (batch, key head) slice, idx % kv_slices -- the (batch, partial)
+    // slice when the host splits a key head's dK / dV into partials. The other
+    // three fields of the header are the reader's; only kv_slices is needed here.
     const uint32_t kv_slices = get_arg_val<uint32_t>(arg++);
     arg += 3u;  // q_heads, kv_heads, heads_per_group
     const uint32_t pair_table_arg = arg;

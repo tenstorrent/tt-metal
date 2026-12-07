@@ -65,7 +65,7 @@ namespace detail {
 
 // ring_attention_sdpa with the CP sharding given per call, for tests and benchmarks that run both shardings in one
 // process. RoPE and the token order still follow the ParallelismContext, so the inputs must already be in this
-// sharding's order. backward_kernel unset: ContextParallelConfig::backward_kernel.
+// sharding's order. backward_kernel and cyclic_kv_partials unset: the ContextParallelConfig's.
 autograd::TensorPtr ring_attention_sdpa(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,
@@ -74,7 +74,8 @@ autograd::TensorPtr ring_attention_sdpa(
     ttml::metal::AttentionMaskType mask_type,
     std::optional<bool> reuse_forward_kv,
     core::distributed::CpSharding cp_sharding,
-    std::optional<core::distributed::CpBackwardKernel> backward_kernel = std::nullopt);
+    std::optional<core::distributed::CpBackwardKernel> backward_kernel = std::nullopt,
+    std::optional<uint32_t> cyclic_kv_partials = std::nullopt);
 
 }  // namespace detail
 

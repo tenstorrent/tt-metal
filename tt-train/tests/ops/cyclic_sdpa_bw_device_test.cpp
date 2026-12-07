@@ -1667,7 +1667,10 @@ struct GqaOutputs {
 
 // Upload the problem and run the op; with `twice`, accumulate two launches
 // into preallocated sums so every gradient should come out doubled.
-GqaOutputs run_gqa_op(const GqaProblem& p, uint32_t Bt, bool dense, bool twice = false) {
+//
+// kv_partials > 1 runs the op with that many dK / dV partials per key head; the partials (plane-major: head
+// j * G + g is subgroup j of key head g) are summed here, so the result is graded like the plain op's.
+GqaOutputs run_gqa_op(const GqaProblem& p, uint32_t Bt, bool dense, bool twice = false, uint32_t kv_partials = 1U) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto q = ttml::core::from_xtensor(p.Q, device);
     const auto k = ttml::core::from_xtensor(p.K, device);
@@ -1676,18 +1679,40 @@ GqaOutputs run_gqa_op(const GqaProblem& p, uint32_t Bt, bool dense, bool twice =
     const auto lse = ttml::core::from_xtensor<float, ttnn::DataType::FLOAT32>(p.lse, device);
     const auto u = ttml::core::from_xtensor<float, ttnn::DataType::FLOAT32>(p.u, device);
     const auto mask = dense ? ttml::metal::AttentionMaskType::None : ttml::metal::AttentionMaskType::Causal;
+    const auto kv_shape = k.logical_shape();
+    const uint32_t kv_heads = kv_shape[1];
+    // Sum the partial planes back into one gradient per key head.
+    const auto fold = [&](const ttnn::Tensor& partials) {
+        const xt::xarray<float> all = ttml::core::to_xtensor(partials);
+        EXPECT_EQ(all.shape()[1], kv_heads * kv_partials) << "dK / dV carry kv_partials times the key's heads";
+        xt::xarray<float> sum = xt::zeros<float>({kv_shape[0], kv_heads, kv_shape[2], kv_shape[3]});
+        for (uint32_t j = 0; j < kv_partials; ++j) {
+            sum += xt::view(all, xt::all(), xt::range(j * kv_heads, (j + 1U) * kv_heads), xt::all(), xt::all());
+        }
+        return sum;
+    };
     if (!twice) {
-        const auto [gq, gk, gv] = ttml::metal::cyclic_sdpa_bw(q, k, v, dO, lse, u, Bt, false, mask);
-        return {ttml::core::to_xtensor(gq), ttml::core::to_xtensor(gk), ttml::core::to_xtensor(gv)};
+        const auto [gq, gk, gv] = ttml::metal::cyclic_sdpa_bw(
+            q, k, v, dO, lse, u, Bt, false, mask, /* accumulate */ false, std::nullopt, std::nullopt, std::nullopt,
+            /* max_groups */ 0U, /* sequence_chunks */ 1U, {}, {}, false, false, kv_partials);
+        return {ttml::core::to_xtensor(gq), fold(gk), fold(gv)};
     }
     auto acc_q = ttnn::zeros_like(q, ttnn::DataType::FLOAT32);
-    auto acc_k = ttnn::zeros_like(k, ttnn::DataType::FLOAT32);
-    auto acc_v = ttnn::zeros_like(v, ttnn::DataType::FLOAT32);
+    const auto partial_zeros = [&]() {
+        return ttnn::zeros(
+            ttnn::Shape{kv_shape[0], kv_heads * kv_partials, kv_shape[2], kv_shape[3]},
+            ttnn::DataType::FLOAT32,
+            ttnn::Layout::TILE,
+            std::ref(*device));
+    };
+    auto acc_k = partial_zeros();
+    auto acc_v = partial_zeros();
     for (int pass = 0; pass < 2; ++pass) {
         std::tie(acc_q, acc_k, acc_v) = ttml::metal::cyclic_sdpa_bw(
-            q, k, v, dO, lse, u, Bt, false, mask, /* accumulate */ true, acc_q, acc_k, acc_v);
+            q, k, v, dO, lse, u, Bt, false, mask, /* accumulate */ true, acc_q, acc_k, acc_v, /* max_groups */ 0U,
+            /* sequence_chunks */ 1U, {}, {}, false, false, kv_partials);
     }
-    return {ttml::core::to_xtensor(acc_q), ttml::core::to_xtensor(acc_k), ttml::core::to_xtensor(acc_v)};
+    return {ttml::core::to_xtensor(acc_q), fold(acc_k), fold(acc_v)};
 }
 
 xt::xarray<float> slice_of(const xt::xarray<float>& x, uint32_t b, uint32_t h) {
@@ -1712,10 +1737,10 @@ void expect_slice_close(
 
 void check_gqa(
     uint32_t batch, uint32_t q_heads, uint32_t kv_heads, uint32_t C, uint32_t Bt, bool dense = false,
-    bool twice = false) {
+    bool twice = false, uint32_t kv_partials = 1U) {
     const uint32_t N = 2u * C * Bt * kTile;
     const auto p = make_gqa_problem(batch, q_heads, kv_heads, N, 64u, dense);
-    const auto out = run_gqa_op(p, Bt, dense, twice);
+    const auto out = run_gqa_op(p, Bt, dense, twice, kv_partials);
     const float factor = twice ? 2.0F : 1.0F;
     ASSERT_EQ(out.dK.shape()[1], kv_heads) << "dK must have the key's head count";
     ASSERT_EQ(out.dV.shape()[1], kv_heads) << "dV must have the key's head count";
@@ -1734,6 +1759,31 @@ void check_gqa(
 
 TEST(CyclicSdpaBwGqaTest, TwoHeadsPerKeyHead) {
     check_gqa(/* batch */ 2, /* q_heads */ 4, /* kv_heads */ 2, /* C */ 2, /* Bt */ 1);
+}
+
+// dK / dV partials: a key head's query heads split into subgroups that run side by side, each adding into its own
+// partial; the planes summed give the key head's gradient.
+TEST(CyclicSdpaBwGqaPartialsTest, TwoPartialsOfTwoHeadsEach) {
+    check_gqa(/* batch */ 1, /* q_heads */ 8, /* kv_heads */ 2, /* C */ 2, /* Bt */ 1, false, false, /* k */ 2);
+}
+TEST(CyclicSdpaBwGqaPartialsTest, OnePartialPerQueryHead) {
+    check_gqa(1, 8, 2, 2, 1, false, false, 4);
+}
+TEST(CyclicSdpaBwGqaPartialsTest, OneKeyHeadFourPartialsTallBlocks) {
+    check_gqa(1, 8, 1, 2, 2, false, false, 4);
+}
+TEST(CyclicSdpaBwGqaPartialsTest, TwoBatchesDense) {
+    check_gqa(2, 4, 2, 2, 2, /* dense */ true, false, 2);
+}
+TEST(CyclicSdpaBwGqaPartialsTest, FourTileBlocksDense) {
+    check_gqa(1, 8, 2, 2, 4, /* dense */ true, false, 2);
+}
+TEST(CyclicSdpaBwGqaPartialsTest, AccumulateTwiceDoubles) {
+    check_gqa(1, 8, 2, 2, 1, false, /* twice */ true, 2);
+}
+TEST(CyclicSdpaBwGqaPartialsTest, RefusesAPartialCountThatDoesNotDivide) {
+    const auto p = make_gqa_problem(1, 8, 2, 2u * 2u * kTile, 64u, false);
+    EXPECT_ANY_THROW(run_gqa_op(p, 1, false, false, /* k */ 3));
 }
 TEST(CyclicSdpaBwGqaTest, TwoHeadsPerKeyHeadTallBlocks) {
     check_gqa(2, 4, 2, 2, 2);

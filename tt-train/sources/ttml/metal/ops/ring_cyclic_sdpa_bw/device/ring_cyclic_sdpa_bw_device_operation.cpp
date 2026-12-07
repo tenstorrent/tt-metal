@@ -5,6 +5,7 @@
 #include "ring_cyclic_sdpa_bw_device_operation.hpp"
 
 #include "metal/ops/common/ring_sdpa_utils.hpp"
+#include "metal/ops/cyclic_sdpa_bw/device/cyclic_sdpa_bw_device_operation_types.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn/operations/full/full.hpp"
 #include "ttnn/device_operation.hpp"
@@ -45,6 +46,23 @@ void RingCyclicSDPABackwardDeviceOperation::validate_on_program_cache_miss(
     ops::validate_output_like_tensor(tensor_args.grad_output, "grad_output", tensor_args.query, tensor_args.value);
     validate_statistic_tensor(tensor_args.log_sum_exp, tensor_args.query);
     validate_statistic_tensor(tensor_args.row_scalar, tensor_args.query);
+    const uint32_t q_heads = tensor_args.query.logical_shape()[1];
+    const uint32_t kv_heads = tensor_args.key.logical_shape()[1];
+    TT_FATAL(
+        args.kv_partials >= 1U && (q_heads / kv_heads) % args.kv_partials == 0U,
+        "ring_cyclic_sdpa_bw: kv_partials {} must divide the {} query heads per key head",
+        args.kv_partials,
+        q_heads / kv_heads);
+    const auto grad_kv_shape =
+        cyclic_sdpa_bw::device::grad_key_value_shape(tensor_args.key.logical_shape(), args.kv_partials);
+    for (const auto* t : {&tensor_args.preallocated_grad_key, &tensor_args.preallocated_grad_value}) {
+        TT_FATAL(
+            !t->has_value() || (*t)->logical_shape() == grad_kv_shape,
+            "ring_cyclic_sdpa_bw: preallocated grad_key and grad_value must have shape {} (the key's, with "
+            "kv_partials {} times the heads)",
+            grad_kv_shape,
+            args.kv_partials);
+    }
 }
 
 void RingCyclicSDPABackwardDeviceOperation::validate_on_program_cache_hit(
@@ -54,24 +72,26 @@ void RingCyclicSDPABackwardDeviceOperation::validate_on_program_cache_hit(
 
 RingCyclicSDPABackwardDeviceOperation::spec_return_value_t
 RingCyclicSDPABackwardDeviceOperation::compute_output_specs(
-    const operation_attributes_t&, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     // dQ has the query's shape, dK and dV the key's: with grouped-query
-    // attention that is fewer heads.
-    const auto make_spec = [&](const std::optional<ttnn::Tensor>& preallocated, const ttnn::Tensor& like) {
+    // attention that is fewer heads -- times kv_partials with dK / dV partials.
+    const auto make_spec = [&](const std::optional<ttnn::Tensor>& preallocated, const ttnn::Shape& shape) {
         if (preallocated.has_value()) {
             return preallocated->tensor_spec();
         }
         return tt::tt_metal::TensorSpec(
-            like.logical_shape(),
+            shape,
             tt::tt_metal::TensorLayout(
                 tt::tt_metal::DataType::FLOAT32,
                 tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
                 tt::tt_metal::MemoryConfig{}));
     };
+    const auto grad_kv_shape =
+        cyclic_sdpa_bw::device::grad_key_value_shape(tensor_args.key.logical_shape(), args.kv_partials);
     return {
-        make_spec(tensor_args.preallocated_grad_query, tensor_args.query),
-        make_spec(tensor_args.preallocated_grad_key, tensor_args.key),
-        make_spec(tensor_args.preallocated_grad_value, tensor_args.value)};
+        make_spec(tensor_args.preallocated_grad_query, tensor_args.query.logical_shape()),
+        make_spec(tensor_args.preallocated_grad_key, grad_kv_shape),
+        make_spec(tensor_args.preallocated_grad_value, grad_kv_shape)};
 }
 
 RingCyclicSDPABackwardDeviceOperation::tensor_return_value_t
@@ -134,7 +154,8 @@ ttml_ring_cyclic_sdpa_bw(
     const std::optional<ttnn::Tensor>& preallocated_grad_value,
     ttml::metal::ops::RingLoadBalancing load_balancing,
     bool grad_query_in_tile_transposed,
-    bool grad_query_out_tile_transposed) {
+    bool grad_query_out_tile_transposed,
+    uint32_t kv_partials) {
     using OperationType = ttml::metal::ops::ring_cyclic_sdpa_bw::RingCyclicSDPABackwardDeviceOperation;
 
     auto attrs = OperationType::operation_attributes_t{
@@ -148,7 +169,8 @@ ttml_ring_cyclic_sdpa_bw(
         .accumulate_into_outputs = accumulate_into_outputs,
         .load_balancing = load_balancing,
         .grad_query_in_tile_transposed = grad_query_in_tile_transposed,
-        .grad_query_out_tile_transposed = grad_query_out_tile_transposed};
+        .grad_query_out_tile_transposed = grad_query_out_tile_transposed,
+        .kv_partials = kv_partials};
     auto tensors = OperationType::tensor_args_t{
         .query = query,
         .key = key,

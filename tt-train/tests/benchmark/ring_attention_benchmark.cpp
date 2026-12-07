@@ -47,6 +47,7 @@ struct Config {
     std::vector<std::string> shardings{"contiguous", "zigzag"};
     std::vector<std::string> backwards{"two_pass"};
     uint32_t cyclic_bt = 0U;
+    std::vector<uint32_t> cyclic_kv_partials{1U};
 };
 
 struct RunResult {
@@ -58,6 +59,7 @@ struct RunResult {
 RunResult run_sharding(
     CpSharding sharding,
     ttml::core::distributed::CpBackwardKernel backward_kernel,
+    uint32_t cyclic_kv_partials,
     const std::string& name,
     uint32_t seq,
     const Config& cfg,
@@ -101,7 +103,8 @@ RunResult run_sharding(
             ttml::metal::AttentionMaskType::Causal,
             cfg.reuse_forward_kv,
             sharding,
-            backward_kernel);
+            backward_kernel,
+            cyclic_kv_partials);
         tt::tt_metal::distributed::Synchronize(*device, std::nullopt);
         const auto t1 = std::chrono::steady_clock::now();
         tt::tt_metal::op_profiler::tracy_message(fmt::format("`TT_SIGNPOST: {}_s{}_bw_it{}`", name, seq, iter));
@@ -156,24 +159,32 @@ void run_sequence(const Config& cfg, uint32_t seq) {
 
     std::vector<std::pair<std::string, RunResult>> results;
     for (const std::string& sharding_name : cfg.shardings) {
-      for (const std::string& backward_name : cfg.backwards) {
-        const CpSharding sharding = ttml::core::distributed::read_cp_sharding(sharding_name);
-        const auto backward_kernel = ttml::core::distributed::read_cp_backward_kernel(backward_name);
-        const std::string name = sharding_name + "/" + backward_name;
-        auto result = run_sharding(sharding, backward_kernel, name, seq, cfg, q_host, k_host, v_host, do_host);
-        fmt::print(
-            "[RING_ATTN_BENCH] cp_sharding={} backward={} S={} S_local={} fw_ms={:.2f} bw_ms={:.2f} fw_all={{{:.2f}}} "
-            "bw_all={{{:.2f}}}\n",
-            sharding_name,
-            backward_name,
-            seq,
-            seq / ring_size,
-            median(result.fw_ms),
-            median(result.bw_ms),
-            fmt::join(result.fw_ms, ","),
-            fmt::join(result.bw_ms, ","));
-        results.emplace_back(name, std::move(result));
-      }
+        for (const std::string& backward_name : cfg.backwards) {
+            const CpSharding sharding = ttml::core::distributed::read_cp_sharding(sharding_name);
+            const auto backward_kernel = ttml::core::distributed::read_cp_backward_kernel(backward_name);
+            const bool cyclic = backward_kernel == ttml::core::distributed::CpBackwardKernel::Cyclic;
+            // dK / dV partials apply to the cyclic backward only; the two-pass one runs once.
+            const std::vector<uint32_t> partials = cyclic ? cfg.cyclic_kv_partials : std::vector<uint32_t>{1U};
+            for (const uint32_t k : partials) {
+                const std::string name =
+                    sharding_name + "/" + backward_name + (cyclic ? fmt::format("/k{}", k) : std::string{});
+                auto result =
+                    run_sharding(sharding, backward_kernel, k, name, seq, cfg, q_host, k_host, v_host, do_host);
+                fmt::print(
+                    "[RING_ATTN_BENCH] cp_sharding={} backward={} kv_partials={} S={} S_local={} fw_ms={:.2f} "
+                    "bw_ms={:.2f} fw_all={{{:.2f}}} bw_all={{{:.2f}}}\n",
+                    sharding_name,
+                    backward_name,
+                    k,
+                    seq,
+                    seq / ring_size,
+                    median(result.fw_ms),
+                    median(result.bw_ms),
+                    fmt::join(result.fw_ms, ","),
+                    fmt::join(result.bw_ms, ","));
+                results.emplace_back(name, std::move(result));
+            }
+        }
     }
 
     // Every run against the first.
@@ -205,6 +216,11 @@ int main(int argc, char** argv) {
     app.add_option("--cp-sharding", cfg.shardings, "CP shardings to run: contiguous, zigzag")->delimiter(',');
     app.add_option("--backward", cfg.backwards, "Backward kernels to run: two_pass, cyclic")->delimiter(',');
     app.add_option("--cyclic-bt", cfg.cyclic_bt, "Cyclic backward block height in tiles (1, 2, 4); 0: the planner's");
+    app.add_option(
+           "--cyclic-kv-partials",
+           cfg.cyclic_kv_partials,
+           "Cyclic backward dK/dV partials per key head, comma-separated to sweep; each must divide heads / kv-heads")
+        ->delimiter(',');
     app.add_flag("--check", cfg.check, "Compare every (sharding, backward) run against the first (outputs and gradients)");
     app.add_flag(
         "--reuse-forward-kv", cfg.reuse_forward_kv, "Backward reads the forward's K/V instead of shifting them again");

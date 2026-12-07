@@ -40,6 +40,7 @@ struct RingSpec {
     // The backward's kernels, from ContextParallelConfig at forward time.
     core::distributed::CpBackwardKernel backward_kernel = core::distributed::CpBackwardKernel::TwoPass;
     uint32_t cyclic_rows_per_block_tiles = 0U;
+    uint32_t cyclic_kv_partials = 1U;
 };
 
 struct RingTensors {
@@ -223,7 +224,8 @@ void contiguous_backward(const ContiguousSaved& saved) {
                  .cp_axis = saved.ring.cp_axis,
                  .mask_type = saved.mask_type,
                  .sharding = core::distributed::CpSharding::Contiguous,
-                 .rows_per_block_tiles = saved.ring.cyclic_rows_per_block_tiles}));
+                 .rows_per_block_tiles = saved.ring.cyclic_rows_per_block_tiles,
+                 .kv_partials = saved.ring.cyclic_kv_partials}));
         return;
     }
     const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(saved.lse);
@@ -566,7 +568,8 @@ void zigzag_backward_cyclic(const ZigZagSaved& saved) {
              .cp_axis = saved.ring.cp_axis,
              .mask_type = AttentionMaskType::Causal,
              .sharding = core::distributed::CpSharding::ZigZag,
-             .rows_per_block_tiles = saved.ring.cyclic_rows_per_block_tiles}));
+             .rows_per_block_tiles = saved.ring.cyclic_rows_per_block_tiles,
+             .kv_partials = saved.ring.cyclic_kv_partials}));
 }
 
 void zigzag_backward(const ZigZagSaved& saved) {
@@ -688,7 +691,8 @@ autograd::TensorPtr ring_attention_sdpa(
     const AttentionMaskType mask_type,
     const std::optional<bool> reuse_forward_kv_requested,
     const core::distributed::CpSharding cp_sharding,
-    const std::optional<core::distributed::CpBackwardKernel> backward_kernel) {
+    const std::optional<core::distributed::CpBackwardKernel> backward_kernel,
+    const std::optional<uint32_t> cyclic_kv_partials) {
     if (!autograd::ctx().is_parallelism_context_initialized() ||
         !autograd::ctx().get_parallelism_context().is_cp_enabled()) {
         return ttml::ops::scaled_dot_product_attention(query, key, value, mask);
@@ -700,7 +704,8 @@ autograd::TensorPtr ring_attention_sdpa(
         .ring_size = pctx.get_cp_size(),
         .cp_axis = pctx.get_cp_axis().value(),
         .backward_kernel = backward_kernel.value_or(cp_config.backward_kernel),
-        .cyclic_rows_per_block_tiles = cp_config.cyclic_rows_per_block_tiles};
+        .cyclic_rows_per_block_tiles = cp_config.cyclic_rows_per_block_tiles,
+        .cyclic_kv_partials = cyclic_kv_partials.value_or(cp_config.cyclic_kv_partials)};
     const bool reuse_forward_kv = reuse_forward_kv_requested.value_or(pctx.get_cp_config().reuse_forward_kv) &&
                                   autograd::ctx().get_gradient_mode() == autograd::GradMode::ENABLED &&
                                   autograd::any_requires_grad(query, key, value);

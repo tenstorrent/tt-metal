@@ -16,6 +16,7 @@
 #include "metal/ops/cyclic_sdpa_bw/device/cyclic_sdpa_bw_program_factory.hpp"
 #include "metal/ops/ring_cyclic_sdpa_bw/ring_cyclic_sdpa_bw.hpp"
 #include "ttnn/operations/creation/creation.hpp"
+#include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn_fixed/distributed/ttnn_ops.hpp"
 #include "ttnn_fixed/trivial_ttnn_ops.hpp"
@@ -54,7 +55,8 @@ CyclicBlockPlan plan_cyclic_backward_blocks(
     const ttnn::Tensor& query,
     const ttnn::Tensor& key,
     const core::distributed::CpSharding sharding,
-    const uint32_t requested) {
+    const uint32_t requested,
+    const uint32_t kv_partials) {
     const auto [batch, heads, local_rows, dim] = query.logical_shape().to_array_4D();
     const uint32_t kv_heads = key.logical_shape()[1];
     const bool zigzag = sharding == core::distributed::CpSharding::ZigZag;
@@ -62,8 +64,14 @@ CyclicBlockPlan plan_cyclic_backward_blocks(
     // A zig-zag dense step runs two chunk pairs per head that share the visiting chunk's dK / dV.
     const uint32_t pairs = zigzag ? 2U : 1U;
     const uint32_t slices = batch * heads * pairs;
-    const uint32_t kv_slices = batch * kv_heads;
-    const bool slices_share_outputs = zigzag || heads != kv_heads;
+    TT_FATAL(
+        kv_partials >= 1U && (heads / kv_heads) % kv_partials == 0U,
+        "cyclic ring backward: kv_partials {} must divide the {} query heads per key head",
+        kv_partials,
+        heads / kv_heads);
+    // The unit that must stay on one group is the dK / dV partial.
+    const uint32_t kv_slices = batch * kv_heads * kv_partials;
+    const bool slices_share_outputs = zigzag || heads != kv_heads * kv_partials;
     const auto grid = query.device()->compute_with_storage_grid_size();
 
     CyclicBlockPlan best{};
@@ -85,7 +93,11 @@ CyclicBlockPlan plan_cyclic_backward_blocks(
             const uint32_t groups =
                 slices_share_outputs ? largest_divisor_at_most(kv_slices, layout.groups) : layout.groups;
             const CyclicBlockPlan plan{
-                .rows_per_block_tiles = Bt, .cores_per_group = C, .groups = groups, .cores = groups * C};
+                .rows_per_block_tiles = Bt,
+                .cores_per_group = C,
+                .groups = groups,
+                .cores = groups * C,
+                .kv_partials = kv_partials};
             const float score = static_cast<float>(plan.cores) * per_core_rate(Bt);
             if (score > best_score) {
                 best = plan;
@@ -105,16 +117,17 @@ CyclicBlockPlan plan_cyclic_backward_blocks(
 
     static std::mutex mutex;
     static std::set<std::string> logged;
-    const std::string key_str =
-        fmt::format("{}x{}/{}x{}x{}/{}/{}", batch, heads, kv_heads, local_rows, dim, zigzag ? 1 : 0, requested);
+    const std::string key_str = fmt::format(
+        "{}x{}/{}x{}x{}/{}/{}/{}", batch, heads, kv_heads, local_rows, dim, zigzag ? 1 : 0, requested, kv_partials);
     std::scoped_lock lock(mutex);
     if (logged.insert(key_str).second) {
         log_info(
             tt::LogAlways,
-            "cyclic ring backward: {} query / {} key heads x batch {}, {} rows per chip ({}, chunk {}): block height {} "
-            "tiles, {} groups of {} cores = {} of {} cores{}",
+            "cyclic ring backward: {} query / {} key heads x {} dK/dV partials x batch {}, {} rows per chip ({}, chunk "
+            "{}): block height {} tiles, {} groups of {} cores = {} of {} cores{}",
             heads,
             kv_heads,
+            kv_partials,
             batch,
             local_rows,
             zigzag ? "zig-zag" : "contiguous",
@@ -135,8 +148,9 @@ CyclicRingGrads cyclic_ring_backward(const CyclicRingBackwardArgs& args) {
     TT_FATAL(
         !zigzag || args.mask_type == AttentionMaskType::Causal,
         "Zig-zag CP sharding balances causal attention only");
+    const uint32_t kv_partials = std::max(1U, args.kv_partials);
     const uint32_t Bt =
-        plan_cyclic_backward_blocks(args.query, args.key, args.sharding, args.rows_per_block_tiles)
+        plan_cyclic_backward_blocks(args.query, args.key, args.sharding, args.rows_per_block_tiles, kv_partials)
             .rows_per_block_tiles;
     const auto load_balancing = zigzag ? RingLoadBalancing::ZigZag : RingLoadBalancing::None;
 
@@ -145,10 +159,23 @@ CyclicRingGrads cyclic_ring_backward(const CyclicRingBackwardArgs& args) {
     const ttnn::Tensor row_scalar = ttml::ttnn_fixed::sum_ttnn(
         ttnn::multiply(args.grad_output, args.attn_output, kFp32), /*dim=*/3, /*keep_dim=*/true);
 
+    // dK / dV: one accumulator per partial, plane-major (head j * G + g is subgroup j of key head g).
+    const auto [kv_batch, kv_heads, kv_rows, kv_dim] = args.key.logical_shape().to_array_4D();
+    const auto partial_zeros = [&](const ttnn::Tensor& like) {
+        if (kv_partials == 1U) {
+            return ttnn::zeros_like(like, kFp32);
+        }
+        return ttnn::zeros(
+            ttnn::Shape{kv_batch, kv_heads * kv_partials, kv_rows, kv_dim},
+            kFp32,
+            like.layout(),
+            std::ref(*like.device()),
+            like.memory_config());
+    };
     CyclicRingGrads accum{
         .query = ttnn::zeros_like(args.query, kFp32),
-        .key = ttnn::zeros_like(args.key, kFp32),
-        .value = ttnn::zeros_like(args.value, kFp32)};
+        .key = partial_zeros(args.key),
+        .value = partial_zeros(args.value)};
 
     // dQ stays in the kernels' tile-transposed form from the first launch to the last (a zero accumulator is in
     // both forms); only the last launch, which covers every row of every chip, writes it back in the natural layout.
@@ -177,7 +204,8 @@ CyclicRingGrads cyclic_ring_backward(const CyclicRingBackwardArgs& args) {
             accum.value,
             load_balancing,
             /*grad_query_in_tile_transposed=*/true,
-            /*grad_query_out_tile_transposed=*/!last);
+            /*grad_query_out_tile_transposed=*/!last,
+            kv_partials);
         accum.query = gq;
         accum.key = gk;
         accum.value = gv;
@@ -207,6 +235,23 @@ CyclicRingGrads cyclic_ring_backward(const CyclicRingBackwardArgs& args) {
         launch(args.key, args.value, 0U, AttentionMaskType::Causal, /*last=*/true);  // (0, 0), (1, 1)
     } else {
         launch(args.key, args.value, 0U, args.mask_type, /*last=*/true);
+    }
+
+    // The partials have travelled the ring with K / V and are home now: one sum over the planes.
+    if (kv_partials > 1U) {
+        const auto sum_planes = [&](const ttnn::Tensor& partials) {
+            const ttsl::SmallVector<uint32_t> step = {1U, 1U, 1U, 1U};
+            ttnn::Tensor sum;
+            for (uint32_t j = 0; j < kv_partials; ++j) {
+                const ttsl::SmallVector<uint32_t> start = {0U, j * kv_heads, 0U, 0U};
+                const ttsl::SmallVector<uint32_t> stop = {kv_batch, (j + 1U) * kv_heads, kv_rows, kv_dim};
+                const ttnn::Tensor plane = ttnn::slice(partials, start, stop, step);
+                sum = j == 0U ? plane : ttnn::add(sum, plane);
+            }
+            return sum;
+        };
+        accum.key = sum_planes(accum.key);
+        accum.value = sum_planes(accum.value);
     }
     return accum;
 }

@@ -33,6 +33,9 @@ struct ContextParallelConfig {
     core::distributed::CpBackwardKernel backward_kernel = core::distributed::CpBackwardKernel::TwoPass;
     // Cyclic only: block height in tiles (1, 2 or 4); 0 lets ops::distributed::plan_cyclic_backward_blocks choose.
     uint32_t cyclic_rows_per_block_tiles = 0U;
+    // Cyclic only: dK / dV partials per key head (1 = none). Splits a key head's query heads into that many
+    // subgroups that run side by side; must divide the query heads per key head.
+    uint32_t cyclic_kv_partials = 1U;
 };
 
 struct DistributedConfig {

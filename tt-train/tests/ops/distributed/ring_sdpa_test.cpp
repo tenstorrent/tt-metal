@@ -149,7 +149,8 @@ static void TestRingAttention(
     const ttml::core::distributed::CpSharding sharding = ttml::core::distributed::CpSharding::Contiguous,
     const std::optional<bool> reuse_forward_kv = std::nullopt,
     const size_t kv_heads = 0U,
-    const std::optional<ttml::core::distributed::CpBackwardKernel> backward_kernel = std::nullopt) {
+    const std::optional<ttml::core::distributed::CpBackwardKernel> backward_kernel = std::nullopt,
+    const std::optional<uint32_t> cyclic_kv_partials = std::nullopt) {
     using namespace ttml;
 
     auto* device = &autograd::ctx().get_device();
@@ -188,7 +189,8 @@ static void TestRingAttention(
         ttml::metal::AttentionMaskType::Causal,
         reuse_forward_kv,
         sharding,
-        backward_kernel);
+        backward_kernel,
+        cyclic_kv_partials);
 
     const auto gathered_output =
         ttml::test_utils::ring_sdpa::gather_cp_sequence(run.output->get_value(), cp_axis, sharding);
@@ -494,6 +496,55 @@ TEST_F(Mesh1x2RingSDPATest, CyclicZigZagGroupedQueryBackward) {
         kCyclic);
 }
 
+// dK / dV partials: 8 query heads on 2 key heads as 2 partials of 2 heads, and as one partial per query head.
+TEST_F(Mesh1x2RingSDPATest, CyclicZigZagGroupedQueryTwoPartialsBackward) {
+    TestRingAttention(
+        /*batch=*/2,
+        /*num_heads=*/8,
+        /*seq_len=*/512,
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/2U,
+        kCyclic,
+        /*cyclic_kv_partials=*/2U);
+}
+
+TEST_F(Mesh1x2RingSDPATest, CyclicZigZagGroupedQueryFourPartialsBackward) {
+    TestRingAttention(
+        /*batch=*/2,
+        /*num_heads=*/8,
+        /*seq_len=*/512,
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/2U,
+        kCyclic,
+        /*cyclic_kv_partials=*/4U);
+}
+
+TEST_F(Mesh1x2RingSDPATest, CyclicContiguousGroupedQueryTwoPartialsBackward) {
+    TestRingAttention(
+        /*batch=*/2,
+        /*num_heads=*/8,
+        /*seq_len=*/512,
+        /*head_dim=*/64,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::Contiguous,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/2U,
+        kCyclic,
+        /*cyclic_kv_partials=*/2U);
+}
+
 TEST_F(Mesh1x2RingSDPATest, CyclicZigZagReuseMatchesReshiftBitExact) {
     ExpectReuseMatchesReshiftBitExact(/*seq_len=*/256, ttml::core::distributed::CpSharding::ZigZag, kCyclic);
 }
@@ -690,4 +741,38 @@ TEST_F(SystemMeshRingSDPATest, CyclicContiguousBackward) {
         /*reuse_forward_kv=*/std::nullopt,
         /*kv_heads=*/0U,
         kCyclic);
+}
+
+// Llama-8B's per-device attention at TP4 with dK / dV partials: the partials travel the whole ring before they are
+// summed, across the steps where a device switches zig-zag chunks.
+TEST_F(SystemMeshRingSDPATest, CyclicZigZagGroupedQueryTwoPartialsBackward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/8,
+        seq_len_with_local(512U),
+        /*head_dim=*/128,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/std::nullopt,
+        /*kv_heads=*/2U,
+        kCyclic,
+        /*cyclic_kv_partials=*/2U);
+}
+
+TEST_F(SystemMeshRingSDPATest, CyclicZigZagGroupedQueryFourPartialsBackward) {
+    TestRingAttention(
+        /*batch=*/1,
+        /*num_heads=*/8,
+        seq_len_with_local(512U),
+        /*head_dim=*/128,
+        /*test_backward=*/true,
+        /*rtol=*/1e-2F,
+        /*atol=*/5e-1F,
+        ttml::core::distributed::CpSharding::ZigZag,
+        /*reuse_forward_kv=*/true,
+        /*kv_heads=*/2U,
+        kCyclic,
+        /*cyclic_kv_partials=*/4U);
 }

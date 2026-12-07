@@ -54,6 +54,7 @@ ttml_ring_cyclic_sdpa_bw(
     const std::optional<ttnn::Tensor>& preallocated_grad_value = std::nullopt,
     ttml::metal::ops::RingLoadBalancing load_balancing = ttml::metal::ops::RingLoadBalancing::None,
     bool grad_query_in_tile_transposed = false,
-    bool grad_query_out_tile_transposed = false);
+    bool grad_query_out_tile_transposed = false,
+    uint32_t kv_partials = 1U);
 
 }  // namespace ttnn::prim

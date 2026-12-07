@@ -170,9 +170,25 @@ CyclicSDPABackwardProgramFactory::cached_program_t CyclicSDPABackwardProgramFact
     // every visit of a column starts from what DRAM holds (the seeded path,
     // as in a ring step). kv_slices is the number of (batch, key head) slices
     // the key-side tensors are addressed by.
+    //
+    // With kv_partials > 1 the unit is the partial, not the key head: the
+    // query heads of a key head are split into kv_partials subgroups, each
+    // adding into its own dK / dV partial (grad_key and grad_value then have
+    // kv_heads * kv_partials heads). heads_per_group is the query heads per
+    // partial and kv_slices the (batch, partial) slices the dK / dV tensors
+    // are addressed by; K and V themselves are still read by key head.
     const uint32_t kv_heads = static_cast<uint32_t>(key.logical_shape()[1]);
-    const uint32_t heads_per_group = q_heads / kv_heads;
-    const uint32_t kv_slices = batch * kv_heads;
+    const uint32_t kv_partials = std::max(1U, args.kv_partials);
+    const uint32_t partial_heads = kv_heads * kv_partials;
+    TT_FATAL(
+        q_heads % partial_heads == 0U,
+        "cyclic_sdpa_bw: kv_partials {} must divide the {} query heads per key head ({} query, {} key heads)",
+        kv_partials,
+        q_heads / kv_heads,
+        q_heads,
+        kv_heads);
+    const uint32_t heads_per_group = q_heads / partial_heads;
+    const uint32_t kv_slices = batch * partial_heads;
     // Chunk pairs that share a row chunk (dQ) or a column chunk (dK, dV) write
     // the same gradient rows; run side by side as slices of different groups
     // they would accumulate into them at once. Slices are dealt pair-major
@@ -211,6 +227,8 @@ CyclicSDPABackwardProgramFactory::cached_program_t CyclicSDPABackwardProgramFact
         pair_table.push_back(args.row_chunks.empty() ? 0U : args.row_chunks[p]);
         pair_table.push_back(args.col_chunks.empty() ? 0U : args.col_chunks[p]);
     }
+    // After the pairs: the relay reader needs it to find a partial's key head.
+    pair_table.push_back(kv_partials);
     const uint32_t C = layout.cores_per_group;
     const uint32_t Bt = args.rows_per_block_tiles;
     const uint32_t qWt = d / kTile;

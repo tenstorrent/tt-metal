@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <vector>
 
 #include "metal/common/const_utils.hpp"
@@ -74,7 +75,23 @@ struct CyclicSDPABackwardParams {
     // forms at once.
     bool grad_query_in_tile_transposed{false};
     bool grad_query_out_tile_transposed{false};
+    // Grouped-query attention: dK / dV partials per key head. The query heads
+    // of a key head are split into kv_partials equal subgroups, and each
+    // subgroup adds into its own dK / dV partial, so the subgroups run side by
+    // side on their own core groups instead of in turn on one. grad_key and
+    // grad_value then have kv_heads * kv_partials heads, plane-major: head
+    // j * kv_heads + g is subgroup j of key head g, so the caller's sum over
+    // the partials is a sum of kv_partials contiguous head ranges. K and V are
+    // still read from key head g. 1 is the op as it was; it must divide the
+    // query heads per key head.
+    uint32_t kv_partials{1U};
 };
+
+// The shape of grad_key and grad_value: the key's, with kv_partials times the
+// heads (see CyclicSDPABackwardParams::kv_partials).
+inline ttnn::Shape grad_key_value_shape(const ttnn::Shape& key_shape, uint32_t kv_partials) {
+    return ttnn::Shape{key_shape[0], key_shape[1] * std::max(1U, kv_partials), key_shape[2], key_shape[3]};
+}
 
 struct CyclicSDPABackwardInputs {
     const ttnn::Tensor& query;

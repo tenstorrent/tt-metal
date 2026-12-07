@@ -89,7 +89,8 @@ cyclic::operation_attributes_t cyclic_attrs(const operation_attributes_t& args, 
         .row_chunks = plan.row_chunks,
         .col_chunks = plan.col_chunks,
         .grad_query_in_tile_transposed = args.grad_query_in_tile_transposed,
-        .grad_query_out_tile_transposed = args.grad_query_out_tile_transposed};
+        .grad_query_out_tile_transposed = args.grad_query_out_tile_transposed,
+        .kv_partials = args.kv_partials};
 }
 
 cyclic::tensor_args_t cyclic_tensors(const tensor_args_t& t, tensor_return_value_t& out) {

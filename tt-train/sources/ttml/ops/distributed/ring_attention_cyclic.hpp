@@ -19,6 +19,7 @@ struct CyclicBlockPlan {
     uint32_t cores_per_group = 0U;       // C = chunk rows / (2 * Bt * 32)
     uint32_t groups = 0U;                // side by side, after the key-head cap
     uint32_t cores = 0U;                 // groups * C
+    uint32_t kv_partials = 1U;           // dK / dV partials per key head the plan was made for
 };
 
 // Picks the block height for the cyclic backward on this query's local sequence (half of it under zig-zag).
@@ -28,11 +29,15 @@ struct CyclicBlockPlan {
 // at TP4 has 2) the tallest block can leave most of the grid idle. The planner scores each height by
 // cores used * measured per-core rate and takes the best; `requested` != 0 forces a height.
 // Logs its choice once per distinct shape.
+//
+// kv_partials splits each key head's query heads into that many subgroups with their own dK / dV partial, which
+// raises the cap to batch * key heads * kv_partials groups (see CyclicSDPABackwardParams::kv_partials).
 CyclicBlockPlan plan_cyclic_backward_blocks(
     const ttnn::Tensor& query,
     const ttnn::Tensor& key,
     core::distributed::CpSharding sharding,
-    uint32_t requested = 0U);
+    uint32_t requested = 0U,
+    uint32_t kv_partials = 1U);
 
 // Everything the cyclic ring backward reads. Tensors are whole local sequences: under zig-zag, chunk 0 then chunk 1.
 struct CyclicRingBackwardArgs {
@@ -53,6 +58,9 @@ struct CyclicRingBackwardArgs {
     ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal;
     core::distributed::CpSharding sharding = core::distributed::CpSharding::Contiguous;
     uint32_t rows_per_block_tiles = 0U;  // 0: plan_cyclic_backward_blocks
+    // dK / dV partials per key head. The accumulators then carry kv_partials times the key's heads around the ring
+    // and are summed once, after the last step. Must divide the query heads per key head.
+    uint32_t kv_partials = 1U;
 };
 
 struct CyclicRingGrads {

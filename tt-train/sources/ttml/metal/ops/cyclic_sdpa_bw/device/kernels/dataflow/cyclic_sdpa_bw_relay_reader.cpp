@@ -286,6 +286,11 @@ void kernel_main() {
     const uint32_t kv_heads = get_arg_val<uint32_t>(core_coords_arg + 2u * kCores + 7u);
     const uint32_t heads_per_group = get_arg_val<uint32_t>(core_coords_arg + 2u * kCores + 8u);
     const uint32_t pair_table_arg = core_coords_arg + 2u * kCores + 9u;
+    // dK / dV partials per key head (after the pair table). With more than
+    // one, kv_slices counts (batch, partial) slices and heads_per_group the
+    // query heads per partial: partial j * kv_heads + g is subgroup j of key
+    // head g. dK and dV are addressed by the partial, K and V by the key head.
+    const uint32_t kv_partials = get_arg_val<uint32_t>(pair_table_arg + 2u * pairs);
     constexpr uint32_t qWt = get_compile_time_arg_val(1);
     constexpr uint32_t vWt = get_compile_time_arg_val(2);
     constexpr uint32_t release_sem_id = get_compile_time_arg_val(3);
@@ -393,6 +398,10 @@ void kernel_main() {
     uint32_t stat_base = 0;
     uint32_t col_row_base = 0;
     uint32_t col_val_base = 0;
+    // dK and dV: the partial's slice, which is the key head's unless
+    // kv_partials > 1.
+    uint32_t seed_row_base = 0;
+    uint32_t seed_val_base = 0;
 
     volatile tt_l1_ptr uint32_t* release_sem =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(release_sem_id));
@@ -508,9 +517,15 @@ void kernel_main() {
     // Which (batch, key head) the key-side tensors belong to, and which query
     // head of that group this slice is (see the header above). The query-side
     // tensors are addressed by the (batch, query head) slice bh.
-    const uint32_t bg = idx % kv_slices;
+    const uint32_t bp = idx % kv_slices;  // (batch, partial): dK, dV
     const uint32_t sub = idx / kv_slices;
-    const uint32_t bh = (bg / kv_heads) * q_heads + (bg % kv_heads) * heads_per_group + sub;
+    const uint32_t partial_heads = kv_heads * kv_partials;
+    const uint32_t slice_batch = bp / partial_heads;
+    const uint32_t key_head = (bp % partial_heads) % kv_heads;
+    const uint32_t plane = (bp % partial_heads) / kv_heads;
+    const uint32_t bg = slice_batch * kv_heads + key_head;  // (batch, key head): K, V
+    const uint32_t bh = slice_batch * q_heads + key_head * (kv_partials * heads_per_group) +
+                        plane * heads_per_group + sub;
     const uint32_t row_chunk = get_arg_val<uint32_t>(pair_table_arg + 2u * pair);
     const uint32_t col_chunk = get_arg_val<uint32_t>(pair_table_arg + 2u * pair + 1u);
     row_base = (bh * chunks + row_chunk) * 2u * kCores * row_tiles;
@@ -518,6 +533,8 @@ void kernel_main() {
     stat_base = (bh * chunks + row_chunk) * 2u * kCores * Bt;
     col_row_base = (bg * chunks + col_chunk) * 2u * kCores * row_tiles;
     col_val_base = (bg * chunks + col_chunk) * 2u * kCores * val_tiles;
+    seed_row_base = (bp * chunks + col_chunk) * 2u * kCores * row_tiles;
+    seed_val_base = (bp * chunks + col_chunk) * 2u * kCores * val_tiles;
     visited[0] = false;
     visited[1] = false;
 
@@ -607,9 +624,9 @@ void kernel_main() {
                 DeviceZoneScopedN("LOAD-COL-SEEDS");
                 if (dram_access(column_revisit, t)) {
                     dram_read_tiles_by_row(
-                        cb_grad_key_seed, grad_key, col_row_base + (j - 1u) * row_tiles, row_tiles, grad_bytes);
+                        cb_grad_key_seed, grad_key, seed_row_base + (j - 1u) * row_tiles, row_tiles, grad_bytes);
                     dram_read_tiles_by_row(
-                        cb_grad_value_seed, grad_value, col_val_base + (j - 1u) * val_tiles, val_tiles, grad_bytes);
+                        cb_grad_value_seed, grad_value, seed_val_base + (j - 1u) * val_tiles, val_tiles, grad_bytes);
                 } else {
                     cb_reserve_back(cb_grad_key_seed, row_tiles);
                     cb_push_back(cb_grad_key_seed, row_tiles);

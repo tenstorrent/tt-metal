@@ -26,7 +26,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_cyclic_sdpa_bw(
     const std::optional<ttnn::Tensor>& preallocated_grad_value,
     ttml::metal::ops::RingLoadBalancing load_balancing,
     bool grad_query_in_tile_transposed,
-    bool grad_query_out_tile_transposed) {
+    bool grad_query_out_tile_transposed,
+    uint32_t kv_partials) {
     auto result = ttnn::prim::ttml_ring_cyclic_sdpa_bw(
         query,
         key,
@@ -47,7 +48,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_cyclic_sdpa_bw(
         preallocated_grad_value,
         load_balancing,
         grad_query_in_tile_transposed,
-        grad_query_out_tile_transposed);
+        grad_query_out_tile_transposed,
+        kv_partials);
     return {result[0], result[1], result[2]};
 }
 

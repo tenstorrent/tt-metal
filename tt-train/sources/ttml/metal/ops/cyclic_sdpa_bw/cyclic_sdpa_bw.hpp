@@ -58,7 +58,10 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> cyclic_sdpa_bw(
     const std::vector<uint32_t>& col_chunks = {},
     // dQ's DRAM layout at the launch's boundaries; see the op's attributes.
     bool grad_query_in_tile_transposed = false,
-    bool grad_query_out_tile_transposed = false);
+    bool grad_query_out_tile_transposed = false,
+    // dK / dV partials per key head; see CyclicSDPABackwardParams. With k > 1
+    // the returned dK and dV have k times the key's heads, plane-major.
+    uint32_t kv_partials = 1U);
 
 // The same thing, taking what a forward pass actually hands back.
 //

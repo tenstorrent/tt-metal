@@ -53,6 +53,7 @@ ttml_cyclic_sdpa_bw(
     const std::vector<uint32_t>& row_chunks = {},
     const std::vector<uint32_t>& col_chunks = {},
     bool grad_query_in_tile_transposed = false,
-    bool grad_query_out_tile_transposed = false);
+    bool grad_query_out_tile_transposed = false,
+    uint32_t kv_partials = 1U);
 
 }  // namespace ttnn::prim

@@ -47,6 +47,11 @@ struct RingCyclicSDPABackwardParams {
     // the last, which converts it back on the way out.
     bool grad_query_in_tile_transposed{false};
     bool grad_query_out_tile_transposed{false};
+
+    // dK / dV partials per key head; see the cyclic op. The dK / dV
+    // accumulators then have kv_partials times the key's heads, plane-major,
+    // and the caller sums the planes once, after the last ring step.
+    uint32_t kv_partials{1U};
 };
 
 struct RingCyclicSDPABackwardInputs {

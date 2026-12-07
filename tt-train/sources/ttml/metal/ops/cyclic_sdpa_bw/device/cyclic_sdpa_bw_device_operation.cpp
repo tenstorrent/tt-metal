@@ -115,13 +115,22 @@ void CyclicSDPABackwardDeviceOperation::validate_on_program_cache_miss(
             tensor_args.preallocated_grad_query->logical_shape(),
             shape);
     }
+    const uint32_t kv_partials = args.kv_partials;
+    TT_FATAL(
+        kv_partials >= 1U && (q_heads / kv_heads) % kv_partials == 0U,
+        "cyclic_sdpa_bw: kv_partials {} must divide the {} query heads per key head",
+        kv_partials,
+        q_heads / kv_heads);
+    const auto grad_kv_shape = grad_key_value_shape(key_shape, kv_partials);
     for (const auto* t : {&tensor_args.preallocated_grad_key, &tensor_args.preallocated_grad_value}) {
         if (t->has_value()) {
             TT_FATAL(
-                (*t)->logical_shape() == key_shape,
-                "cyclic_sdpa_bw: preallocated grad_key and grad_value {} must have the key's shape {}",
+                (*t)->logical_shape() == grad_kv_shape,
+                "cyclic_sdpa_bw: preallocated grad_key and grad_value {} must have the key's shape with kv_partials "
+                "{} times the heads, {}",
                 (*t)->logical_shape(),
-                key_shape);
+                kv_partials,
+                grad_kv_shape);
         }
     }
 
@@ -183,24 +192,26 @@ void CyclicSDPABackwardDeviceOperation::validate_on_program_cache_miss(
 }
 
 CyclicSDPABackwardDeviceOperation::spec_return_value_t CyclicSDPABackwardDeviceOperation::compute_output_specs(
-    const operation_attributes_t& /*args*/, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     // dQ has the query's shape, dK and dV the key's: with grouped-query
-    // attention that is fewer heads.
-    const auto make_spec = [&](const std::optional<ttnn::Tensor>& preallocated, const ttnn::Tensor& like) {
+    // attention that is fewer heads -- times kv_partials when the op keeps
+    // dK / dV partials.
+    const auto make_spec = [&](const std::optional<ttnn::Tensor>& preallocated, const ttnn::Shape& shape) {
         if (preallocated.has_value()) {
             return preallocated->tensor_spec();
         }
         return tt::tt_metal::TensorSpec(
-            like.logical_shape(),
+            shape,
             tt::tt_metal::TensorLayout(
                 tt::tt_metal::DataType::FLOAT32,
                 tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
                 tt::tt_metal::MemoryConfig{}));
     };
+    const auto grad_kv_shape = grad_key_value_shape(tensor_args.key.logical_shape(), args.kv_partials);
     return {
-        make_spec(tensor_args.preallocated_grad_query, tensor_args.query),
-        make_spec(tensor_args.preallocated_grad_key, tensor_args.key),
-        make_spec(tensor_args.preallocated_grad_value, tensor_args.value)};
+        make_spec(tensor_args.preallocated_grad_query, tensor_args.query.logical_shape()),
+        make_spec(tensor_args.preallocated_grad_key, grad_kv_shape),
+        make_spec(tensor_args.preallocated_grad_value, grad_kv_shape)};
 }
 
 CyclicSDPABackwardDeviceOperation::tensor_return_value_t CyclicSDPABackwardDeviceOperation::create_output_tensors(
@@ -266,7 +277,8 @@ ttml_cyclic_sdpa_bw(
     const std::vector<uint32_t>& row_chunks,
     const std::vector<uint32_t>& col_chunks,
     bool grad_query_in_tile_transposed,
-    bool grad_query_out_tile_transposed) {
+    bool grad_query_out_tile_transposed,
+    uint32_t kv_partials) {
     using OperationType = ttml::metal::ops::cyclic_sdpa_bw::device::CyclicSDPABackwardDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -279,7 +291,8 @@ ttml_cyclic_sdpa_bw(
         .row_chunks = row_chunks,
         .col_chunks = col_chunks,
         .grad_query_in_tile_transposed = grad_query_in_tile_transposed,
-        .grad_query_out_tile_transposed = grad_query_out_tile_transposed};
+        .grad_query_out_tile_transposed = grad_query_out_tile_transposed,
+        .kv_partials = kv_partials};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query,
         .key = key,
