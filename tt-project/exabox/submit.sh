@@ -191,10 +191,11 @@ rm -f $TMP/*.bundle $TMP/*.patch $TMP/*.index
 lk1 "nothing submitted" rsync -a -e "ssh $SSHO" $TMP/ $H:$R/ || die "run folder transfer failed"
 if [ $BUILD_ONLY != 1 ]; then
   # the lint is told the job's real limit. Its own cap is 600 s unless LINT_CAP says more (at most 1800), and
-  # device-lint.sh does not carry LINT_CAP over its ssh: for a job over 10 min the same lint is called the same way with it
-  if [ "$MIN" -gt 10 ]; then
-    lk $SSH "LINT_CAP=1800 bash -s -- --device $(printf '%q ' --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh)" < $ROOT/tt-project/harness/templates/blx03-runner/lint.sh
-  else lk $ROOT/tt-project/harness/templates/device-lint.sh $H --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh; fi
+  # device-lint.sh carries no switch over its ssh: the same lint is called the same way here, with LINT_CAP for a job over 10 min
+  # LINT_ROOT_MAX=97, for the login node only: the lint reads that node's root disk, which other users' files fill (94% on
+  # 12-07); ours on it are 333M and jobs write only under /data (coordinator decision 14:25 PST 12-07, missing-entry-1451)
+  LE=LINT_ROOT_MAX=97; [ "$MIN" -le 10 ] || LE="$LE LINT_CAP=1800"
+  lk $SSH "$LE bash -s -- --device $(printf '%q ' --workdir $R --timeout $((MIN * 60)) "$LT" bash $R/job.sh)" < $ROOT/tt-project/harness/templates/blx03-runner/lint.sh
   lrc=$?; [ $lrc != 75 ] || busy "nothing submitted"; [ $lrc != 2 ] || { say "the device lint refused the job script: nothing submitted"; exit 2; }
   [ $lrc = 0 ] || say "device lint could not run (rc $lrc); continuing"
 fi
