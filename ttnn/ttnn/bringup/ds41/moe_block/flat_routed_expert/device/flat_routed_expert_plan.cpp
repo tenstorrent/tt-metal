@@ -5,6 +5,7 @@
 #include "flat_routed_expert_plan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <initializer_list>
@@ -19,6 +20,7 @@
 
 #include <fmt/format.h>
 #include "../../common/mesh_chip_exchange.hpp"  // (bring-up: main #66944's single-host stand-in)
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -31,13 +33,94 @@ namespace ttnn::operations::bringup::ds41::moe_block::flat_routed_expert {
 namespace plan_detail {
 using Core = tt::tt_metal::CoreCoord;
 
+// ---- Tuned values: chosen by measurement on the Galaxy loads (the numbers where they were recorded; the rest were set
+// with the op, #64988, without a per-value measurement in the history)
+// Row tiles a gate/up sub-block at most (128 rows): the plan tries them first and halves them only when nothing fits
+// (make_flat_routed_expert_plan: GLM-5.3 128 rows + 2 h buffers 531.5 / 540.2 us uniform / hot, 64 rows + 3 532.0 /
+// 563.2).
 constexpr uint32_t MT_MAX = 4;
 // the down cores' h chains: 4 on every shape (flat us at Galaxy loads: GLM-5.3 4 / 7 / 10 chains 533.2 / 532.0 / 531.2,
 // K3 3 / 4 / 7 1294.1 / 1294.1 / 1294.3, V4.1-Flash 4 / 7 634.6 / 639.0)
 constexpr uint32_t D_CHAINS = 4;
-constexpr int NOC_X = 17, NOC_Y = 12;  // Blackhole NoC torus
+// The gate/up cores' x ring in K-blocks of a sub-block's rows, the largest that fits the arena beside the weight ring
+// (set with the op; row passes need a ring of a sub-block's K-blocks: 24 holds GLM-5.3's).
+constexpr std::array<uint32_t, 3> kXRingBlocks = {24, 16, 12};
+// The gate/up split: at most 8 weight tiles a K row a core, over at most 64 gate/up cores (the fixed rectangles' 4 x 10
+// + 3 x 8); the fewest tiles a core that split evenly (the models' splits: the search's comment below).
+constexpr uint32_t kMaxGateUpTilesPerCore = 8;
+constexpr uint32_t kMaxGateUpCores = 64;
+// The gate/up weight ring holds two experts' gate/up weights (with pinning: the pinned expert's and one cycling).
+constexpr uint32_t kGateUpRingExperts = 2;
+// The DST budget of a gate/up sub-block with row passes: 8 tiles - the sub-block's rows go in passes of
+// kDstFp32HalfSyncTiles - for blocks of at most 2 gate / up pairs (4 tiles a row); 16-column units of 3 / 4 pairs'
+// width run a sub-block of one row tile in a full-sync fp32 DST, 8 tiles too. Set with the op.
+constexpr uint32_t kGateUpRowPassDstTiles = 8;
+constexpr uint32_t kRowPassMaxPairs = 2;
+constexpr uint32_t kDstFp32FullSyncTiles = 8;
+// A gate/up weight block is read as the most of 4 / 2 pieces of at least 6 KB each, else whole (the measurements: the
+// comment where the plan picks them).
+constexpr std::array<uint32_t, 2> kGateUpReadPieceSplits = {4, 2};
+constexpr uint32_t kMinGateUpReadPieceBytes = 6 * 1024;
+// x super-blocks: the most K tiles of 32 / 16 / 8 that divide H (set with the op: 32 tiles, 1024 columns, is one
+// helper read segment of 2 KB a row).
+constexpr std::array<uint32_t, 3> kSuperBlockTiles = {32, 16, 8};
+// The down split: at most 32 down cores (the rest of the grid is the combine's; the measurement: the comment where
+// the plan splits), at most 16 output columns a core, and a down weight block of the most K tiles of 8 / 4 / 2 / 1 with
+// at most 16 tiles (K tiles x columns).
+constexpr uint32_t kMaxDownCores = 32;
+constexpr uint32_t kMaxDownColumns = 16;
+constexpr std::array<uint32_t, 4> kDownKBlockTiles = {8, 4, 2, 1};
+constexpr uint32_t kMaxDownBlockTiles = 16;
+// The down weight ring holds 1.5 experts' down weights (2 with pinning: the pinned schedule's ring regions).
+constexpr float kDownRingExperts = 1.5f, kDownRingExpertsPinned = 2.0f;
+// Each primary x relay has 2 landing rings, one a helper relay (the helpers feed both primaries).
+constexpr uint32_t kRelayLandingSlots = 2;
+// ---- What the op is built for
+// at least 256 tokens an expert (the helper relays' x split), at most 64 local experts (the schedule's capacity)
+constexpr uint32_t kMinTokensPerExpert = 256;
+constexpr uint32_t kMaxLocalExperts = 64;
+// ---- The grid geometry: a hand-tuned layout for the Blackhole worker grid
+// Ten rows, the DRAM banks' anchor cores (each bank's optimal worker core) in column 0 and an east column E (a p150's
+// 11 x 10 grid: E = 6; a Galaxy chip's 12 x 10, one column less harvested: E = 7), the x relays in the columns east of
+// the anchors (1, E + 1). The layout is written for the p150 (E = 6) and moved east by E - 6 on a wider grid. Its
+// rectangles, rows and relay search orders were placed by hand for that grid, not derived from it.
+struct BlackholeLayout {
+    // the rows the layout uses (a 10-row grid)
+    static constexpr uint32_t kRow0 = 0, kRow1 = 9, kRows = 10;
+    // the anchors' columns: west 0; east 6 on the p150 the layout is written for, whose grid is 11 wide
+    static constexpr uint32_t kWestAnchorColumn = 0, kP150EastAnchorColumn = 6, kP150GridWidth = 11;
+    // the fixed gate/up rectangles (p150 columns): 4 x 10 west in columns 2 .. 5, 3 x 8 east in columns 8 .. 10
+    static constexpr uint32_t kWestX0 = 2, kWestX1 = 5, kEastX0 = 8, kEastX1 = 10, kEastRows = 8;
+    // the rectangles shaped to a smaller split: the west one at least 4 columns wide, the east one at most 4
+    static constexpr uint32_t kMinWestWidth = 4, kMaxEastWidth = 4;
+    // the relays' rows in their column, by preference: the primaries' (west, east), then the helpers' (west, east)
+    static constexpr std::array<uint32_t, 6> kWestPrimaryRows = {4, 5, 3, 6, 2, 7};
+    static constexpr std::array<uint32_t, 6> kEastPrimaryRows = {3, 4, 2, 5, 1, 6};
+    static constexpr std::array<uint32_t, 9> kWestHelperRows = {5, 3, 6, 2, 7, 1, 8, 0, 9};
+    static constexpr std::array<uint32_t, 9> kEastHelperRows = {4, 2, 5, 1, 6, 0, 7, 8, 9};
+    // a relay column with no free core: the free core nearest it, a column away counting as 2 rows from the middle
+    static constexpr int kRelayColumnWeight = 2;
+};
+using Layout = BlackholeLayout;
+// (the fixed rectangles hold the most gate/up cores the split takes; the relay columns sit between the anchors and
+// the rectangles)
+static_assert(
+    (Layout::kWestX1 - Layout::kWestX0 + 1) * Layout::kRows +
+        (Layout::kEastX1 - Layout::kEastX0 + 1) * Layout::kEastRows ==
+    kMaxGateUpCores);
+static_assert(Layout::kWestX0 == Layout::kWestAnchorColumn + 2 && Layout::kEastX0 == Layout::kP150EastAnchorColumn + 2);
 
-uint32_t al(uint32_t b) { return (b + 2047) / 2048 * 2048; }
+// ---- Search constants
+// the gate/up min-max bank swap search: at most this many swaps; a swap must lower the worst mean by more than this
+constexpr uint32_t kMaxSlotSwaps = 4096;
+constexpr double kMeanTolerance = 1e-9;
+// "no candidate yet" for the searches' minimums (any real cost is below it)
+constexpr int kNoCandidate = 1 << 30;
+using tt::constants::TILE_HEIGHT;
+using tt::constants::TILE_WIDTH;
+
+// an arena offset / size rounded up to the arena's unit
+uint32_t al(uint32_t b) { return (b + kArenaUnitBytes - 1) / kArenaUnitBytes * kArenaUnitBytes; }
 
 // The chip the plan is read from: the mesh's first coordinate, on every rank. Its owner computes the answers and
 // exchanges them (reference_answers), so every rank builds the same plan whichever chips it owns.
@@ -65,33 +148,38 @@ int pmod(int a, int n) { return ((a % n) + n) % n; }
 // Python round(): half to even
 uint32_t pyround(double v) { return static_cast<uint32_t>(std::nearbyint(v)); }
 
-// Hops from src to dst along one NoC torus: NOC0 travels +x then +y, NOC1 -x then -y (both wrap).
-int noc_hops(const Core& src, const Core& dst, int noc) {
+// Hops from src to dst along one NoC torus of the chip's NoC grid (`torus`: the device's grid_size()): NOC0 travels
+// +x then +y, NOC1 -x then -y (both wrap).
+int noc_hops(const Core& src, const Core& dst, int noc, const Core& torus) {
+    const int nx = int(torus.x), ny = int(torus.y);
     if (noc == 0) {
-        return pmod(int(dst.x) - int(src.x), NOC_X) + pmod(int(dst.y) - int(src.y), NOC_Y);
+        return pmod(int(dst.x) - int(src.x), nx) + pmod(int(dst.y) - int(src.y), ny);
     }
-    return pmod(int(src.x) - int(dst.x), NOC_X) + pmod(int(src.y) - int(dst.y), NOC_Y);
+    return pmod(int(src.x) - int(dst.x), nx) + pmod(int(src.y) - int(dst.y), ny);
 }
 
-// (DST tiles the gate/up sub-block may use, row passes?): fp32 DEST holds 4 tiles; row passes (NP <= 2, the x ring
-// holds a sub-block's K-blocks) keep the 8-tile rows. With 16-column units (units) a block of 3 / 4 pairs' width runs
-// the sub-block in a full-sync fp32 DST (8 tiles: one row tile of up to 8 tiles).
+// (DST tiles the gate/up sub-block may use, row passes?): fp32 DEST holds kDstFp32HalfSyncTiles; row passes (at most
+// kRowPassMaxPairs pairs, the x ring holds a sub-block's K-blocks) keep kGateUpRowPassDstTiles. With 16-column units
+// (units) a block of 3 / 4 pairs' width runs the sub-block in a full-sync fp32 DST (kDstFp32FullSyncTiles: one row tile
+// of up to 8 tiles).
 std::pair<uint32_t, bool> gu_dst(uint32_t np, uint32_t ht, uint32_t x_slots, bool units = false) {
     // (np: the gate/up width in pairs; a units width w is w / 2 rounded up)
-    if (np > 2 && 2 * np <= 8 && units && ht / kKBlk <= x_slots) {
-        return {8, true};
+    if (np > kRowPassMaxPairs && 2 * np <= kDstFp32FullSyncTiles && units && ht / kKBlk <= x_slots) {
+        return {kDstFp32FullSyncTiles, true};
     }
-    const bool rp = np <= 2 && ht / kKBlk <= x_slots;
-    return rp ? std::pair<uint32_t, bool>{8, true} : std::pair<uint32_t, bool>{4, false};
+    const bool rp = np <= kRowPassMaxPairs && ht / kKBlk <= x_slots;
+    return rp ? std::pair<uint32_t, bool>{kGateUpRowPassDstTiles, true}
+              : std::pair<uint32_t, bool>{kDstFp32HalfSyncTiles, false};
 }
 
-// Greedy nearest (by `noc` hops) path through `cores` (down indices), cut into n chains.
+// Greedy nearest (by `noc` hops on the NoC grid `torus`) path through `cores` (down indices), cut into n chains.
 std::vector<std::vector<uint32_t>> chains(
     const std::vector<uint32_t>& ids,
     const std::vector<Core>& down,
     const std::function<Core(const Core&)>& phys,
     uint32_t n,
-    int noc) {
+    int noc,
+    const Core& torus) {
     std::vector<uint32_t> left = ids, path;
     auto first = std::min_element(left.begin(), left.end(), [&](uint32_t a, uint32_t b) {
         const auto ka = noc == 0 ? std::make_pair(int(down[a].y), int(down[a].x))
@@ -105,7 +193,7 @@ std::vector<std::vector<uint32_t>> chains(
     while (!left.empty()) {
         const Core cur = phys(down[path.back()]);
         auto nxt = std::min_element(left.begin(), left.end(), [&](uint32_t a, uint32_t b) {
-            return noc_hops(cur, phys(down[a]), noc) < noc_hops(cur, phys(down[b]), noc);
+            return noc_hops(cur, phys(down[a]), noc, torus) < noc_hops(cur, phys(down[b]), noc, torus);
         });
         path.push_back(*nxt);
         left.erase(nxt);
@@ -121,9 +209,34 @@ std::vector<std::vector<uint32_t>> chains(
 }  // namespace plan_detail
 using namespace plan_detail;
 
+uint32_t flat_schedule_max_experts(uint32_t experts_per_chip) {
+    if (experts_per_chip <= 16) {
+        return 16;
+    }
+    return experts_per_chip <= 32 ? 32 : 64;
+}
+
+uint32_t flat_schedule_page_bytes(uint32_t experts_per_chip) {
+    // (32 B an expert of capacity >= the page's (2 + 6 x capacity) x 4 B)
+    return 32 * flat_schedule_max_experts(experts_per_chip);
+}
+
+uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip, uint32_t dram_alignment) {
+    // (the rows are read from DRAM: each read's L1 destination at the DRAM read alignment)
+    auto up = [dram_alignment](uint32_t bytes) {
+        return (bytes + dram_alignment - 1) / dram_alignment * dram_alignment;
+    };
+    const uint32_t need = up(4 * global_experts) + up(4 * experts_per_chip);
+    uint32_t bytes = 512;
+    while (bytes < need) {
+        bytes *= 2;
+    }
+    return bytes;
+}
+
 uint32_t FlatRoutedExpertPlan::down_k_block_tiles(uint32_t columns, uint32_t intermediate_tiles) {
-    for (uint32_t k : {8u, 4u, 2u, 1u}) {
-        if (k * columns <= 16 && intermediate_tiles % k == 0) {
+    for (uint32_t k : kDownKBlockTiles) {
+        if (k * columns <= kMaxDownBlockTiles && intermediate_tiles % k == 0) {
             return k;
         }
     }
@@ -157,7 +270,9 @@ std::vector<Core> FlatRoutedExpertPlan::work_cores() const {
 }
 
 std::vector<FlatRoutedExpertPlan::FreeL1> FlatRoutedExpertPlan::free_l1(uint32_t arena_end) const {
-    auto a64 = [](uint32_t x) { return (x + 63u) & ~63u; };
+    // (spans start 64 B aligned: the combine's pool args give a span's start in 64 B units, combine_program.cpp)
+    constexpr uint32_t kSpanAlignBytes = 64;
+    auto a64 = [](uint32_t x) { return (x + kSpanAlignBytes - 1) & ~(kSpanAlignBytes - 1); };
     const uint32_t tail = a64(dynamic_counts_offset + dynamic_counts_bytes);
     std::vector<FreeL1> out;
     auto add = [&](std::vector<Core> cores, const std::vector<std::pair<uint32_t, uint32_t>>& spans) {
@@ -242,23 +357,25 @@ FlatRoutedExpertPlan make_plan(
     p.global_experts = cfg.num_global_experts;
     p.max_tokens_per_expert = cfg.max_tokens;
     TT_FATAL(
-        p.hidden % 256 == 0 && p.intermediate % 32 == 0 && p.max_tokens_per_expert % 32 == 0,
+        p.hidden % (kKBlk * TILE_WIDTH) == 0 && p.intermediate % TILE_WIDTH == 0 &&
+            p.max_tokens_per_expert % TILE_HEIGHT == 0,
         "flat_routed_expert: H % 256, I % 32, m % 32");
     TT_FATAL(
-        p.max_tokens_per_expert >= 256,
+        p.max_tokens_per_expert >= kMinTokensPerExpert,
         "flat_routed_expert: the op is built for >= 256 tokens per expert (helper relays)");
-    TT_FATAL(p.experts_per_chip >= 1 && p.experts_per_chip <= 64, "flat_routed_expert: 1..64 local experts");
-    p.hidden_tiles = p.hidden / 32;
-    p.intermediate_tiles = p.intermediate / 32;
-    p.weight_tile_bytes = cfg.weights_bf8 ? kBf8Tile : 576;
+    TT_FATAL(
+        p.experts_per_chip >= 1 && p.experts_per_chip <= kMaxLocalExperts, "flat_routed_expert: 1..64 local experts");
+    p.hidden_tiles = p.hidden / TILE_WIDTH;
+    p.intermediate_tiles = p.intermediate / TILE_WIDTH;
+    p.weight_tile_bytes = cfg.weights_bf8 ? kBfp8TileBytes : kBfp4TileBytes;
     p.x_tile_bytes = cfg.layout.x_tile();  // (x after the tilize: bfp8, or bf16 with layout.x_bf16)
     p.h_tile_bytes = cfg.layout.h_tile();  // (h after gate/up: bfp8, or bf16 with layout.h_bf16)
     p.dram_banks = device->dram_grid_size().x;
     const auto phys = [device](const Core& c) { return device->worker_core_from_logical_core(c); };
 
     const auto grid = device->compute_with_storage_grid_size();
-    TT_FATAL(grid.y >= 10, "flat_routed_expert: laid out for a 10-row Blackhole grid (got {} rows)", grid.y);
-    constexpr uint32_t row0 = 0, row1 = 9, nrows = 10;
+    TT_FATAL(grid.y >= Layout::kRows, "flat_routed_expert: laid out for a 10-row Blackhole grid (got {} rows)", grid.y);
+    constexpr uint32_t row0 = Layout::kRow0, row1 = Layout::kRow1, nrows = Layout::kRows;
     // The banks' anchors: each DRAM bank's optimal worker core, in columns 0 and E (E = 6 on a p150's 11 x 10, 7 on
     // a Galaxy chip's 12 x 10). Queried before the rectangles are sized: the rectangles stay off the anchor columns
     // and the columns east of them (1, E + 1: the x relays).
@@ -286,17 +403,21 @@ FlatRoutedExpertPlan make_plan(
     for (const auto& c : opt) {
         east0 = std::max<uint32_t>(east0, c.x);
     }
-    TT_FATAL(east0 >= 6, "flat_routed_expert: east bank anchors in column {} (expected >= 6)", east0);
+    TT_FATAL(
+        east0 >= Layout::kP150EastAnchorColumn,
+        "flat_routed_expert: east bank anchors in column {} (expected >= 6)",
+        east0);
     // The gate/up rectangles: the fixed 4 x 10 west (columns 2..5) and 3 x 8 east, or (shaped below) the columns
     // between and beyond the anchor / relay column pairs: west from column 2 up to E - 1, east from E + 2 to the
     // grid's edge (at most 4 wide).
-    const uint32_t a_x0 = 2u, b_x0 = east0 + 2;
+    const uint32_t a_x0 = Layout::kWestX0, b_x0 = east0 + (Layout::kEastX0 - Layout::kP150EastAnchorColumn);
     TT_FATAL(
         grid.x > b_x0,
         "flat_routed_expert: no column east of the east anchor and relay columns on a {}-wide grid",
         grid.x);
-    const uint32_t hb_max = std::min(nrows, 8u);
-    p.gate_up_rectangles = {{2, 5, row0, row1}, {8, 10, row0, row0 + hb_max - 1}};
+    const uint32_t hb_max = std::min(nrows, Layout::kEastRows);
+    p.gate_up_rectangles = {
+        {Layout::kWestX0, Layout::kWestX1, row0, row1}, {Layout::kEastX0, Layout::kEastX1, row0, row0 + hb_max - 1}};
     // even split: the 2 It weight tiles a K row ([gate | up] 16-column units) over at most 64 gate/up cores, the fewest
     // tiles a core that divide them evenly over a multiple of the DRAM banks (one weight slot a bank: every bank holds
     // and serves the same share of each expert's gate/up weights); whole gate / up tile pairs (NP = tiles / 2) where
@@ -306,19 +427,21 @@ FlatRoutedExpertPlan make_plan(
     bool found = false;
     const uint32_t tiles = 2 * p.intermediate_tiles, slots = p.dram_banks;
     TT_FATAL(slots >= 1, "flat_routed_expert: no DRAM banks");
-    for (uint32_t per = (tiles + 63) / 64; per <= 8 && !found; ++per) {
+    for (uint32_t per = (tiles + kMaxGateUpCores - 1) / kMaxGateUpCores; per <= kMaxGateUpTilesPerCore && !found;
+         ++per) {
         if (tiles % per != 0 || (tiles / per) % slots != 0) {
             continue;
         }
         const uint32_t np = per / 2;
         const bool pairs = per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0;
-        for (uint32_t xs : {24u, 16u, 12u}) {
+        for (uint32_t xs : kXRingBlocks) {
             const uint32_t dst =
                 pairs ? gu_dst(np, p.hidden_tiles, xs).first : gu_dst((per + 1) / 2, p.hidden_tiles, xs, true).first;
             const uint32_t mt_ = std::min(dst / per, mt_max);
             // (a gate/up core's arena: the weight ring and the x ring)
             if (mt_ >= 1 &&
-                2 * p.hidden_tiles * per * p.weight_tile_bytes + xs * mt_ * kKBlk * p.x_tile_bytes <= budget) {
+                kGateUpRingExperts * p.hidden_tiles * per * p.weight_tile_bytes + xs * mt_ * kKBlk * p.x_tile_bytes <=
+                    budget) {
                 p.gate_up_pairs_per_core = pairs ? np : 0;
                 p.units_per_core = pairs ? 0 : per;
                 p.half_width_gate_up = !pairs;
@@ -341,13 +464,15 @@ FlatRoutedExpertPlan make_plan(
                                        : p.intermediate_tiles / p.gate_up_pairs_per_core;
     // A split of fewer gate/up cores than the fixed rectangles' 64 (V4.1-Flash: 48), or units not exactly 64: shape the
     // rectangles to the split, so the cores left over do down work
-    const bool auto_shape = p.column_groups < 64 || (p.units_per_core && p.column_groups != 64);
+    const bool auto_shape =
+        p.column_groups < kMaxGateUpCores || (p.units_per_core && p.column_groups != kMaxGateUpCores);
     if (auto_shape) {  // rectangles of exactly the split's cores (aw columns x hA + bw columns x hB)
-        const uint32_t aw_max = east0 - a_x0, bw_cap = std::min<uint32_t>(4u, uint32_t(grid.x) - b_x0);
+        const uint32_t aw_max = east0 - a_x0,
+                       bw_cap = std::min<uint32_t>(Layout::kMaxEastWidth, uint32_t(grid.x) - b_x0);
         const uint32_t want = p.column_groups;
         bool shaped = false;
-        int best = 1 << 30;
-        for (uint32_t aw = 4; aw <= aw_max; ++aw) {
+        int best = kNoCandidate;
+        for (uint32_t aw = Layout::kMinWestWidth; aw <= aw_max; ++aw) {
             for (uint32_t bw = 1; bw <= bw_cap; ++bw) {
                 for (uint32_t hb = 1; hb <= hb_max; ++hb) {
                     if (want < bw * hb || (want - bw * hb) % aw || (want - bw * hb) / aw > nrows ||
@@ -361,7 +486,10 @@ FlatRoutedExpertPlan make_plan(
                         // west anchored against the east anchor column; east in p150 columns (shifted by E - 6 below)
                         p.gate_up_rectangles = {
                             {east0 - aw, east0 - 1, row0, row0 + ha - 1},
-                            {b_x0 - (east0 - 6), b_x0 - (east0 - 6) + bw - 1, row0, row0 + hb - 1}};
+                            {b_x0 - (east0 - Layout::kP150EastAnchorColumn),
+                             b_x0 - (east0 - Layout::kP150EastAnchorColumn) + bw - 1,
+                             row0,
+                             row0 + hb - 1}};
                         shaped = true;
                     }
                 }
@@ -372,31 +500,31 @@ FlatRoutedExpertPlan make_plan(
     std::tie(p.gate_up_dst_tiles, p.gate_up_row_passes) =
         gu_dst((p.gate_up_weight_tiles_per_row + 1) / 2, p.hidden_tiles, p.x_ring_blocks, p.units_per_core != 0);
     const uint32_t mt_cap = std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, MT_MAX);
-    p.row_tiles_per_sub_block = std::min({mt_cap, mt_max, std::max(1u, p.max_tokens_per_expert / 32)});
+    p.row_tiles_per_sub_block = std::min({mt_cap, mt_max, std::max(1u, p.max_tokens_per_expert / TILE_HEIGHT)});
     // the pieces a gate/up weight block is read as: the most (1 / 2 / 4) of at least 6 KB each. bfp4 16-column-unit
     // blocks of 3 tiles a row (13.5 KB: K3, V4.1-Flash, M3) as 2 pieces, pair blocks (9 KB: GLM-5.3 / -Flash, K2.7)
     // whole (flat us at Galaxy loads, 1 / 2 / 4 pieces: K3 1328.3 / 1294.1 / 1347.5, V4.1-Flash 634.6 / 609.3 / -,
     // GLM-5.3 532.0 / 569.1 / 596.3, GLM-5.3-Flash 407.4 / 435.6 / -)
     const uint32_t block_bytes = kKBlk * p.gate_up_weight_tiles_per_row * p.weight_tile_bytes;
     p.gate_up_block_pieces = 1;
-    for (uint32_t k : {4u, 2u}) {
-        if (block_bytes / k >= 6 * 1024 && (kKBlk * p.gate_up_weight_tiles_per_row) % k == 0) {
+    for (uint32_t k : kGateUpReadPieceSplits) {
+        if (block_bytes / k >= kMinGateUpReadPieceBytes && (kKBlk * p.gate_up_weight_tiles_per_row) % k == 0) {
             p.gate_up_block_pieces = k;
             break;
         }
     }
     // wide gate/up blocks (gwt > 4) with row passes: gate/up in a full-sync DST
-    p.gate_up_full_sync = p.gate_up_weight_tiles_per_row > 4 && p.gate_up_row_passes &&
-                          p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row > 4;
+    p.gate_up_full_sync = p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles && p.gate_up_row_passes &&
+                          p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles;
     TT_FATAL(
         p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row <= p.gate_up_dst_tiles,
         "flat_routed_expert: sub-block split");
-    const uint32_t m_pad = (p.max_tokens_per_expert + p.row_tiles_per_sub_block * 32 - 1) /
-                           (p.row_tiles_per_sub_block * 32) * p.row_tiles_per_sub_block * 32;
+    const uint32_t sub_block_rows = p.row_tiles_per_sub_block * TILE_HEIGHT;
+    const uint32_t m_pad = (p.max_tokens_per_expert + sub_block_rows - 1) / sub_block_rows * sub_block_rows;
     p.helper_relays_per_primary = 1;
-    p.relay_landing_slots = 2;  // (two landing rings a primary: the helpers feed both)
+    p.relay_landing_slots = kRelayLandingSlots;
     // the down weight ring: two whole experts with pinning (the pinned schedule's regions), else 1.5
-    p.down_weight_ring_experts = cfg.pin ? 2.0f : 1.5f;
+    p.down_weight_ring_experts = cfg.pin ? kDownRingExpertsPinned : kDownRingExperts;
 
     // ---- layout ----
     p.bank_anchor_cores = opt;
@@ -410,7 +538,8 @@ FlatRoutedExpertPlan make_plan(
     // leaves its extra column to the down cores (as are all columns east of the east rectangle).
     const uint32_t east = rcols.size() == 2 ? *rcols.rbegin() : 0;
     TT_FATAL(
-        rcols.size() == 2 && *rcols.begin() == 0 && east >= 6 && grid.x >= 11 + (east - 6),
+        rcols.size() == 2 && *rcols.begin() == Layout::kWestAnchorColumn && east >= Layout::kP150EastAnchorColumn &&
+            grid.x >= Layout::kP150GridWidth + (east - Layout::kP150EastAnchorColumn),
         "flat_routed_expert: laid out for Blackhole grids with the DRAM banks' anchor cores in columns 0 and E "
         "(E >= 6) and room for the east rectangle; got a {} x {} grid with anchors in columns {}",
         grid.x,
@@ -422,9 +551,9 @@ FlatRoutedExpertPlan make_plan(
             }
             return cols;
         }());
-    const uint32_t shift = east - 6;
+    const uint32_t shift = east - Layout::kP150EastAnchorColumn;
     for (auto& [x0, x1, y0, y1] : p.gate_up_rectangles) {
-        if (x0 > 6) {  // the east rectangle
+        if (x0 > Layout::kP150EastAnchorColumn) {  // the east rectangle
             x0 += shift;
             x1 += shift;
         }
@@ -441,7 +570,7 @@ FlatRoutedExpertPlan make_plan(
     for (const auto& c : gu_all) {
         taken.insert({c.x, c.y});
     }
-    auto first_free = [&](uint32_t x, std::initializer_list<uint32_t> ys) {
+    auto first_free = [&](uint32_t x, const auto& ys) {
         for (uint32_t y : ys) {
             if (y >= row0 && y <= row1 && !taken.contains({x, y})) {
                 return Core(x, y);
@@ -453,28 +582,29 @@ FlatRoutedExpertPlan make_plan(
             }
         }
         // the column is full: the free core nearest to it
-        int best = 1 << 30;
+        int best = kNoCandidate;
         Core bc(0, 0);
         for (uint32_t y = row0; y <= row1; ++y) {
             for (uint32_t xx = 0; xx < grid.x; ++xx) {
-                const int d = 2 * std::abs(int(xx) - int(x)) + std::abs(int(y) - int(row0 + row1) / 2);
+                const int d =
+                    Layout::kRelayColumnWeight * std::abs(int(xx) - int(x)) + std::abs(int(y) - int(row0 + row1) / 2);
                 if (!taken.contains({xx, y}) && d < best) {
                     best = d;
                     bc = Core(xx, y);
                 }
             }
         }
-        TT_FATAL(best < (1 << 30), "flat_routed_expert: no free relay core near column {}", x);
+        TT_FATAL(best < kNoCandidate, "flat_routed_expert: no free relay core near column {}", x);
         return bc;
     };
-    const uint32_t rx_w = 1, rx_e = east + 1;
-    p.relay_cores = {first_free(rx_w, {4, 5, 3, 6, 2, 7}), first_free(rx_e, {3, 4, 2, 5, 1, 6})};
+    const uint32_t rx_w = Layout::kWestAnchorColumn + 1, rx_e = east + 1;
+    p.relay_cores = {first_free(rx_w, Layout::kWestPrimaryRows), first_free(rx_e, Layout::kEastPrimaryRows)};
     for (const auto& c : p.relay_cores) {
         taken.insert({c.x, c.y});
     }
     {  // the helpers: relay NR + k is rectangle k's
-        Core a = first_free(rx_w, {5, 3, 6, 2, 7, 1, 8, 0, 9});
-        Core b = first_free(rx_e, {4, 2, 5, 1, 6, 0, 7, 8, 9});
+        Core a = first_free(rx_w, Layout::kWestHelperRows);
+        Core b = first_free(rx_e, Layout::kEastHelperRows);
         p.relay_cores.push_back(a);
         p.relay_cores.push_back(b);
         taken.insert({a.x, a.y});
@@ -536,7 +666,7 @@ FlatRoutedExpertPlan make_plan(
     uint32_t ND = p.down_cores.size();
     const uint32_t n_slots = p.dram_banks;  // (weight slot r: bank r)
     p.gate_up_weight_slots = n_slots;
-    p.sub_blocks_per_expert = m_pad / (p.row_tiles_per_sub_block * 32);
+    p.sub_blocks_per_expert = m_pad / sub_block_rows;
     p.sub_blocks_per_chip = p.experts_per_chip * p.sub_blocks_per_expert;
     p.gate_up_k_blocks = p.hidden_tiles / kKBlk;
     p.weight_block_tiles = kKBlk * p.gate_up_weight_tiles_per_row;
@@ -548,7 +678,7 @@ FlatRoutedExpertPlan make_plan(
         p.column_groups,
         p.gate_up_weight_slots);
     // gate/up weight ring: 2 expert slices (with pinning: the pinned expert's and one cycling)
-    p.gate_up_weight_ring_blocks = 2 * p.gate_up_k_blocks;
+    p.gate_up_weight_ring_blocks = kGateUpRingExperts * p.gate_up_k_blocks;
     // each gate/up core writes its h slice to every chain head, the chains forward it
     p.down_chains = D_CHAINS;
     p.down_output_columns = p.hidden_tiles;
@@ -556,7 +686,7 @@ FlatRoutedExpertPlan make_plan(
     // (GLM-5.3 / M3 32 x 6, K2.7 32 x 7, GLM-5.3-Flash 32 x 4, V4.1-Flash 32 x 5, K3 28 x 4; K3 at M 2048, us per
     // expert: 26 down 5 columns max 409, 28 / 30 at 4 384, 32 at 4 400); the rest of the cores are left to the combine
     if (!p.down_cores.empty()) {
-        const uint32_t n = std::min<uint32_t>(32u, p.down_cores.size());
+        const uint32_t n = std::min<uint32_t>(kMaxDownCores, p.down_cores.size());
         const uint32_t per = (p.down_output_columns + n - 1) / n;
         p.down_cores.resize(std::min<size_t>(p.down_cores.size(), (p.down_output_columns + per - 1) / per));
         ND = p.down_cores.size();
@@ -579,7 +709,8 @@ FlatRoutedExpertPlan make_plan(
     }
     const uint32_t pcd = *std::max_element(p.down_columns_per_core.begin(), p.down_columns_per_core.end());
     TT_FATAL(
-        pcd <= 16 && *std::min_element(p.down_columns_per_core.begin(), p.down_columns_per_core.end()) >= 1,
+        pcd <= kMaxDownColumns &&
+            *std::min_element(p.down_columns_per_core.begin(), p.down_columns_per_core.end()) >= 1,
         "flat_routed_expert: down columns");
     const uint32_t x_bytes = p.row_tiles_per_sub_block * kKBlk * p.x_tile_bytes;
     p.down_h_buffer_tiles = p.intermediate_tiles * p.row_tiles_per_sub_block;  // one down h buffer: a sub-block
@@ -624,8 +755,8 @@ FlatRoutedExpertPlan make_plan(
         // the highest mean reader distance of a slot (bank) - and nearest-first leaves the last slot the far cores no
         // other slot took. Repeatedly: take the worst slot, find the swap of one of its cores with a core of another
         // slot that most lowers the higher of the two slots' means below the worst's; stop when there is none (or after
-        // 4096 swaps). Swaps keep every slot's core count, so only which core reads which slot changes, not the
-        // weights' layout.
+        // kMaxSlotSwaps swaps). Swaps keep every slot's core count, so only which core reads which slot changes, not
+        // the weights' layout.
         auto core_hops = [&](uint32_t r, uint32_t ci) { return hops.at(r * n_cores + ci); };  // (slot r, core ci)
         auto slot_hops = [&](uint32_t r) {  // (total hops of slot r's cores)
             uint32_t s = 0;
@@ -634,7 +765,7 @@ FlatRoutedExpertPlan make_plan(
             }
             return s;
         };
-        for (uint32_t it = 0; it < 4096; ++it) {
+        for (uint32_t it = 0; it < kMaxSlotSwaps; ++it) {
             uint32_t worst = 0;
             double worst_mean = -1;
             for (uint32_t r = 0; r < n_slots; ++r) {
@@ -664,7 +795,7 @@ FlatRoutedExpertPlan make_plan(
                             double(worst_total - core_hops(worst, a) + core_hops(worst, b)) / per_slot[worst].size();
                         const double mean_other =
                             double(other_total - core_hops(s, b) + core_hops(s, a)) / per_slot[s].size();
-                        if (std::max(mean_worst, mean_other) + 1e-9 < best) {
+                        if (std::max(mean_worst, mean_other) + kMeanTolerance < best) {
                             best = std::max(mean_worst, mean_other);
                             swap_i = i;
                             swap_slot = s;
@@ -702,39 +833,36 @@ FlatRoutedExpertPlan make_plan(
             std::max(dn_ring_max, pyround(p.down_weight_ring_experts * k_blocks) * kd * p.down_columns_per_core[d]);
     }
     p.down_h_offset = al(dn_ring_max * p.weight_tile_bytes);
-    const uint32_t out_bytes = al(2 * out_tiles * kBf8Tile);
-    uint32_t dyn_half = 512;  // as the program factory: CB 7 holds 4 halves of the counts / regions / ids
-    while (dyn_half < (p.global_experts * 4 + 63) / 64 * 64 + (4 * p.experts_per_chip + 63) / 64 * 64) {
-        dyn_half *= 2;
-    }
-    p.down_h_buffers =
-        hbuf_max >= 3 && p.down_h_offset + al(3 * p.down_h_buffer_tiles * p.h_tile_bytes) + out_bytes + 2048 <= budget
-            ? 3
-            : 2;
+    const uint32_t out_bytes = al(2 * out_tiles * kBfp8TileBytes);
+    const uint32_t three_h_bytes =
+        p.down_h_offset + al(3 * p.down_h_buffer_tiles * p.h_tile_bytes) + out_bytes + kDownOutMarginBytes;
+    p.down_h_buffers = hbuf_max >= 3 && three_h_bytes <= budget ? 3 : 2;
     p.down_output_offset = p.down_h_offset + al(p.down_h_buffers * p.down_h_buffer_tiles * p.h_tile_bytes);
-    const uint32_t dn_bytes = std::min(p.down_output_offset + out_bytes + 2048, budget);
+    const uint32_t dn_bytes = std::min(p.down_output_offset + out_bytes + kDownOutMarginBytes, budget);
     TT_FATAL(
-        p.down_output_offset + al(pcd * 2048) + 2048 <= budget, "flat_routed_expert: down core arena does not fit");
+        p.down_output_offset + al(pcd * kBf16TileBytes) + kDownOutMarginBytes <= budget,
+        "flat_routed_expert: down core arena does not fit");
     // gate/up: h_local (CB 3: hbuf x MT x hpc h tiles) and the pack CB (16: one bf16 tile) after the x ring
     p.pack_cb_offset =
         p.h_local_offset + al(p.down_h_buffers * p.row_tiles_per_sub_block * p.h_tiles_per_core * p.h_tile_bytes);
-    const uint32_t gu_bytes = p.pack_cb_offset + al(2048);
-    {  // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
-        const uint32_t se_max_e = p.experts_per_chip <= 16 ? 16 : (p.experts_per_chip <= 32 ? 32 : 64);
-        p.schedule_page_bytes = se_max_e == 16 ? 512 : (se_max_e == 32 ? 1024 : 2048);
-        p.dynamic_counts_bytes = 4 * dyn_half;
-        p.static_l1_bytes = 0;  // (every CB is in the arena)
-    }
+    const uint32_t gu_bytes = p.pack_cb_offset + al(kBf16TileBytes);
+    // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
+    p.schedule_page_bytes = flat_schedule_page_bytes(p.experts_per_chip);
+    p.dynamic_counts_bytes = 4 * flat_schedule_scratch_bytes(
+                                     p.global_experts,
+                                     p.experts_per_chip,
+                                     tt::tt_metal::experimental::get_device_properties(mesh_device).dram_alignment());
+    p.static_l1_bytes = 0;  // (every CB is in the arena)
     TT_FATAL(gu_bytes <= budget, "flat_routed_expert: gate/up core arena does not fit");
-    for (uint32_t t : {32u, 16u, 8u}) {
+    for (uint32_t t : kSuperBlockTiles) {
         if (p.hidden_tiles % t == 0 && t % kKBlk == 0) {
             p.super_block_tiles = t;
             break;
         }
     }
-    p.row_segment_bytes = p.super_block_tiles * 64;
+    p.row_segment_bytes = p.super_block_tiles * TILE_WIDTH * kBf16Bytes;
     p.super_blocks = p.hidden_tiles / p.super_block_tiles;
-    p.super_block_offset = al(kRmChunks * 32 * p.row_segment_bytes);
+    p.super_block_offset = al(kRmChunks * TILE_HEIGHT * p.row_segment_bytes);
     p.relay_landing_offset =
         p.super_block_offset + al(kSbSlots * p.row_tiles_per_sub_block * p.super_block_tiles * p.x_tile_bytes);
     // x read once by the helpers: two rectangles full of gate/up cores on the snakes, one helper each - each helper
@@ -762,7 +890,7 @@ FlatRoutedExpertPlan make_plan(
     // budget counts them)
     p.schedule_page_offset = al(std::max({gu_bytes, dn_bytes, relay_bytes}));
     p.dynamic_counts_offset = p.schedule_page_offset + al(p.schedule_page_bytes);
-    p.arena_tiles = (p.dynamic_counts_offset + al(p.dynamic_counts_bytes) + 2047) / 2048;
+    p.arena_tiles = (p.dynamic_counts_offset + al(p.dynamic_counts_bytes) + kArenaUnitBytes - 1) / kArenaUnitBytes;
     p.gate_up_arena_bytes = gu_bytes;
     p.down_arena_bytes = dn_bytes;
     p.relay_arena_bytes = relay_bytes;
@@ -778,7 +906,7 @@ FlatRoutedExpertPlan make_plan(
     {
         const uint32_t banks = p.dram_banks;
         TT_FATAL(
-            banks >= 1 && banks <= 8 && banks == nbanks,
+            banks >= 1 && banks <= 32 / kBankPatternEntryBits && banks == nbanks,
             "flat_routed_expert: down bank patterns need 1-8 banks, the same as the device's (dram_banks {}, device "
             "{})",
             banks,
@@ -848,7 +976,7 @@ FlatRoutedExpertPlan make_plan(
             region_tiles = std::max(region_tiles, (nb + banks - 1) / banks * kd * p.down_columns_per_core[d]);
             uint32_t v = 0;
             for (uint32_t j = 0; j < banks; ++j) {
-                v |= pat[d][j] << (4 * j);
+                v |= pat[d][j] << (kBankPatternEntryBits * j);
             }
             p.down_bank_pattern[d] = v;
         }
@@ -884,7 +1012,8 @@ FlatRoutedExpertPlan make_plan(
         for (uint32_t d = 0; d < ND; ++d) {
             ids[d] = d;
         }
-        for (const auto& seg : chains(ids, p.down_cores, phys, p.down_chains, 1)) {
+        // (hops on the chip's NoC torus: the device's whole NoC grid)
+        for (const auto& seg : chains(ids, p.down_cores, phys, p.down_chains, 1, device->grid_size())) {
             p.down_chain_heads.push_back(seg.front());
             for (size_t i = 0; i + 1 < seg.size(); ++i) {
                 p.down_chain_successor[seg[i]] = seg[i + 1];
@@ -910,22 +1039,22 @@ FlatRoutedExpertPlan make_flat_routed_expert_plan(
         for (uint32_t hbuf : {3u, 2u}) {
             try {
                 auto p = make_plan(mesh_device, cfg, budget, mt, hbuf);
-                if (p.arena_tiles * 2048 <= budget) {
+                if (p.arena_tiles * kArenaUnitBytes <= budget) {
                     return p;
                 }
                 tried += fmt::format(
                     "{}{} rows {} h buffers: {} B",
                     tried.empty() ? "" : "; ",
-                    p.row_tiles_per_sub_block * 32,
+                    p.row_tiles_per_sub_block * TILE_HEIGHT,
                     p.down_h_buffers,
-                    p.arena_tiles * 2048);
+                    p.arena_tiles * kArenaUnitBytes);
                 // (fewer rows than mt: the rows a sub-block were already at their least)
                 mt = std::min(mt, p.row_tiles_per_sub_block);
             } catch (const std::exception& e) {
                 tried += fmt::format(
                     "{}{} rows {} h buffers: {}",
                     tried.empty() ? "" : "; ",
-                    mt * 32,
+                    mt * TILE_HEIGHT,
                     hbuf,
                     std::string(e.what()).substr(0, 160));
             }
@@ -960,7 +1089,7 @@ std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
             "flat_routed_expert plan ({}): gate/up row passes {} sub-block rows {}",
             c.layout.str(),
             plan->gate_up_row_passes,
-            plan->row_tiles_per_sub_block * 32);
+            plan->row_tiles_per_sub_block * TILE_HEIGHT);
         it = cache.emplace(key, std::move(plan)).first;
     }
     return it->second;

@@ -229,3 +229,49 @@ flat expert binds inside the moe_block submodule).
 - Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
 - Needed by: deepseek_v41_flash_d_p MT.1
 - Files: moe_tail/device/kernels/all_to_all/owner_tilize_add_compute.cpp, moe_tail/device/kernels/all_to_all/worker_tilize_add_compute.cpp, moe_head/device/kernels/dataflow/shared_expert_row_dataflow.cpp
+
+### Synced to origin/main's MoE: #67451 (flat routed expert), #68418 (rows at any payload), #67593 / #67595 parts (2026-12-07, deepseek_v41_flash_d_p MO.1)
+- What: main's moe_block commits since the P1.7 base df3639eede3, no main rebase: f5150b88a56 (#67451: flat_routed_expert
+  gate/up compile-time row counts and matmul_block_k, row passes, x moved a row pass's rows at a time with one piece a
+  row tile, forwarder depth 6 / 3 by schedule-entry rows, VC 3 for x, weight-stream start-up cap, 1 read in flight at
+  16+ local experts, combine hand-off trailers by turns),
+  e2f4dec3817 (#68418: dispatch and combine send a row above the payload as the fewest equal 64 B-multiple pieces, the
+  combine's trailer with the last piece; the combine port writer counts its ring pages itself, scans landed counters
+  to the first writer not landed, polls credits every 8th turn; 16 rotating headers when rows are split), and the
+  cleanups 8d386b87371 / 0ca592301f0 (alignments from the op's device: get_device_properties; Program(device, desc)).
+  Not taken: 5a110567cd8 (#66116, deprecates TensorAccessorArgs::create_*_interleaved; needs
+  ttnn/tensor/tensor_utils.hpp, absent in this tree; no behaviour); #67451's Python-only FLAT_PACKING_FIELDS /
+  same_packing in the standalone FlatRoutedExpert wrapper (ds41/host/moe_weights.py): DeepSeek-V4.1's MoE never
+  builds FlatRoutedExpert from packed weights (tt/moe_block_v2_adapter keys the packing itself, _ROUTED_PACKING, the
+  same fields), so the gate's isolation tests cannot reach it (F339) - merged, then left out.
+- Method (P1.7's): mechanical copies of main's moe_block at df3639eede3 (base) and origin/main with #66116 reverted
+  (theirs) through fork_op.rewrite + isolate_namespaces + this fork's namespace fixes + clang-format (the base copy
+  equals this fork up to its deltas), then git merge-file per file (fork / base / theirs): 25 clean, 7 conflicted.
+- Split rows retired: main's #68418 sends DeepSeek-V4.1's 10240 B rows at the 6208 B payload as 2 pieces of 5120 B
+  (the combine's 32 B trailer with the second), the same split as ours; our row_pieces code in combine_program /
+  combine_port_writer / sparse_dispatch_2d_{plan,device_operation,program_factory,port_writer} / the names headers is
+  replaced by main's text (only the error string's op name stays the fork's). The head's fp32-tile payload check
+  (head_gather_program.cpp) stays: main does not have it.
+- x_min_piece_bytes kept as an option, now a no-op at DeepSeek-V4.1's shapes: with #67451 the x block is a row pass's
+  rows (XR 1 of MT 2: 8704 B), one piece a row tile, so both sides pick 1 piece of 8704 B (log "1 pieces a block, 6 in
+  flight ..."). The option, when > 0, filters main's candidates (XR / 4 / 2 / 1) by piece size.
+- weights_nk re-applied on main's new matmul_x_block / matmul_x_block_short (matmul_block_k's transpose = kWT).
+- Weight layout: unchanged for DeepSeek-V4.1 (tests/test_p17_moe_plan.py: packing key pe43c82f09b5 at 8192 and 5120,
+  as before): the cached .moe_blk files are reused, no rebuild.
+- Measured (8x4, FABRIC_2D_TORUS_XY, 6208 B payload, resident runner, no model load): tests/test_p17_moe_block_fork.py
+  PCC 0.99419 / 0.99415 / 0.99415 at chunk 2048 / 5120 / 8192 (as P1.7), 5 / 5 / 5 repeats bit-identical, no hang.
+  tests/test_p17_x_pieces.py (flat op, 12 experts x M a chip, shipped x_min_piece_bytes 8192): M 64 / 256 / 512 / 1024
+  0.545 / 0.764 / 1.434 / 2.748 ms (P1.7) -> 0.541 / 0.721 / 1.337 / 2.571 ms (-0.7 / -5.6 / -6.8 / -6.4 %);
+  x_min_piece_bytes 0 vs 8192 within 0.08 %, bit-identical.
+- Core map (rule 18): unchanged: routed experts 48 gate/up + 32 down = 80 matmul cores; head 88 (8192) / 110 (5120);
+  ports, relays, injectors, accumulators: the whole grid as main places them.
+- Needed by: deepseek_v41_flash_d_p MO.1 (owner 2026-12-07: main's latest MoE in the fork, our deltas kept)
+- Files: flat_routed_expert/{device/flat_program.hpp, device/flat_routed_expert_device_operation_types.hpp,
+  device/flat_routed_expert_plan.{hpp,cpp}, device/flat_routed_expert_program_factory.cpp, device/kernels/{expert_schedule.hpp,
+  flat_options.hpp, gate_up_compute.cpp, gate_up_core_reader.cpp, gate_up_x_forwarder.cpp, x_injector_helper_writer.cpp,
+  x_injector_reader.cpp, x_injector_tilize_compute.cpp, x_injector_writer.cpp, y_row_major.hpp},
+  flat_routed_expert_nanobind.cpp}, moe_head/device/moe_head_device_operation.cpp, moe_tail/device/moe_tail_program_factory.cpp,
+  routed_experts_combine/device/{combine_host.{hpp,cpp}, combine_program.{hpp,cpp}, routed_experts_combine_program_factory.cpp,
+  kernels/combine_names.hpp, kernels/dataflow/{combine_formats.hpp, combine_port_reader.cpp, combine_port_writer.cpp}},
+  sparse_dispatch_2d/device/{sparse_dispatch_2d_plan.hpp, sparse_dispatch_2d_device_operation.cpp,
+  sparse_dispatch_2d_program_factory.cpp, kernels/sparse_dispatch_2d_names.hpp, kernels/dataflow/sparse_dispatch_2d_port_writer.cpp}

@@ -67,7 +67,9 @@ def test_p17_x_pieces(mesh_device):
     bcfg.combine_snap = ad.COMBINE_SNAP
     res = mb.MoEBlockResources(mesh_device, dims, bcfg, dtypes)
     extra = ad.flat_layout_extra()
-    blk = ad._ForkMoEBlock(mesh_device, res, dtypes=dtypes, max_tokens_per_expert=max(chunk, 256),
+    from models.demos.deepseek_v41_flash_d_p.tt.moe_block.moe_block import MoEBlock
+
+    blk = MoEBlock(mesh_device, res, dtypes=dtypes, max_tokens_per_expert=max(chunk, 256),
                            layout=mb.FlatLayoutOptions(weights_nk=True, **extra))  # fmt: skip
     m_cap = int(blk.expert_kw["max_tokens_per_expert"])
     sh = blk.arena_spec.memory_config.shard_spec.shape
@@ -99,10 +101,12 @@ def test_p17_x_pieces(mesh_device):
     assert fe["legacy"].lay == fe["min8k"].lay, "x_min_piece_bytes changed the plan"
     for name, arena_b in (("block_arena", arena), ("whole_l1", -1)):
         lay = fe["legacy"].lay if arena_b == arena else expert(0, -1, "uninitialized").lay
-        xb = int(lay["row_tiles_per_sub_block"]) * 8 * 1088
-        rec[f"plan_{name}"] = {"mt": int(lay["row_tiles_per_sub_block"]), "x_block_bytes": xb,
-                               **{s: {"pieces": pieces(xb, v), "piece_bytes": xb // pieces(xb, v)}
-                                  for s, v in SIDES.items()}}  # fmt: skip
+        # (MO.1: since main #67451 the x path moves x a row pass's rows at a time with row passes, one piece a row
+        # tile: the pieces the program picks are in its log line "flat_routed_expert: x read once ...")
+        rp = str(lay.get("gate_up_row_passes")) == "True"
+        xb = (1 if rp else int(lay["row_tiles_per_sub_block"])) * 8 * 1088
+        rec[f"plan_{name}"] = {"mt": int(lay["row_tiles_per_sub_block"]), "row_passes": rp, "x_block_bytes_max": xb,
+                               **{s: {"pieces_pre_mo1_rule": pieces(xb, v)} for s, v in SIDES.items()}}  # fmt: skip
         logger.info(f"XP plan {name}: {rec[f'plan_{name}']}")
 
     lead = ttnn.from_torch(

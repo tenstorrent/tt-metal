@@ -1,0 +1,110 @@
+{
+ "used": [
+  {
+   "id": "DS41-428",
+   "how": "P1.7's sync method (mechanical copy + 3-way merge) reused; no rename-revert pass needed this time (main's #68418 was already the split-rows logic)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-429",
+   "how": "kept the fork's mesh_chip_exchange stand-in include in flat_routed_expert_plan.cpp's conflict, adding main's mesh_device_properties include beside it",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-430",
+   "how": "checked the packing key (test_p17_moe_plan: pe43c82f09b5 unchanged) before any model load, so the cached .moe_blk weights stay valid",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-258",
+   "how": "re-measured x_min_piece_bytes against #67451's x path at op level: now both pick 1 x 8704 B piece (DS41-558)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-35",
+   "how": "re-applied weights_nk's transpose (kWT) on #67451's new matmul_block_k calls in gate_up_compute.cpp",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-553",
+   "how": "explained the +5 ms host enqueue of the model probe vs WD.3: the restarted runner lacks TT_METAL_SHM_TRACKING_DISABLED; judged on device and MoE-op host times instead",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-436",
+   "how": "watched for unity-build collisions after adding upstream code (none: the fork built first time)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how to mechanical-copy main's moe_block so it equals the fork up to its deltas (namespace nesting fixes + clang-format 19.1.4 path): now DS41-559",
+  "that x_min_piece_bytes became a no-op after #67451 at DS41's shapes: now DS41-558"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "nothing padded or inflated; the sync retires the fork's split rows for main's own (#68418) and adds no work"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MO.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T21:33:54",
+  "head": "8976a8486e7",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MO.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MO.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/MO.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_p17_x_pieces.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/README.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/flat_program.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/flat_routed_expert_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/flat_routed_expert_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/expert_schedule.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/flat_options.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/gate_up_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/gate_up_core_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/gate_up_x_forwarder.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/x_injector_helper_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/x_injector_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/x_injector_tilize_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/x_injector_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/kernels/y_row_major.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/flat_routed_expert_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/moe_head_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/moe_tail_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/routed_experts_combine/device/combine_host.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/routed_experts_combine/device/combine_host.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/routed_experts_combine/device/combine_program.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/routed_experts_combine/device/combine_program.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/routed_experts_combine/device/kernels/dataflow/combine_formats.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/routed_experts_combine/device/kernels/dataflow/combine_port_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/routed_experts_combine/device/kernels/dataflow/combine_port_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/routed_experts_combine/device/routed_experts_combine_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/sparse_dispatch_2d/device/kernels/dataflow/sparse_dispatch_2d_port_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/sparse_dispatch_2d/device/sparse_dispatch_2d_plan.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/sparse_dispatch_2d/device/sparse_dispatch_2d_program_factory.cpp"
+  ]
+ }
+}

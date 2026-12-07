@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/assert.h"
 #include "expert_schedule.hpp"
 #include "flat_accessors.hpp"
 #include "flat_options.hpp"
@@ -29,7 +30,13 @@
 // row). A destination numbers its rows in the order the writers produce them (all writers walk the same schedule, so
 // they agree), grants slots (cumulative grants in this core's words, less the grants of earlier calls), and takes a row
 // once every writer's landed counter there covers it (+1 per row, sent when a row tile's writes are acknowledged).
-// The column-0 writer also writes each row's trailer (combine_formats.hpp).
+// Each row's trailer (combine_formats.hpp) goes with one writer's segment, the writers taking turns (row r: writer
+// r % W of W): a row is taken only once every writer has landed it, so one writer writing every trailer would be the
+// hand-off's slowest.
+//
+// A row is one small write, so the per-row instructions are the hand-off's cost: the issue loop has no division and
+// no NoC address build per row (a destination's next slot is a wrapping offset, its NoC base built once in init, the
+// trailer owner a counter).
 //
 // A row tile goes out in one or more units: as many leading rows as the destinations have granted slots for, the rest
 // once they grant more, so a ring smaller than one tile's rows for it (e.g. an accumulator's local ring of a few slots)
@@ -43,6 +50,7 @@ constexpr uint32_t kArgDestinations = 0;      // destinations (0: nothing to han
 constexpr uint32_t kArgSlotStride = 1;        // bytes between a destination's slots
 constexpr uint32_t kArgTable = 2;             // the row table's address (DRAM, flat_acc::y_table)
 constexpr uint32_t kArgWords = 3;             // this core's words (layout below)
+constexpr uint32_t kArgTrailerWriters = 4;    // W: the writers taking turns on the trailers (host: the y writer count)
 constexpr uint32_t kArgZeroGateXY = 5;        // the combine's zero gate core: noc x | noc y << 16
 constexpr uint32_t kArgZeroGateWords = 6;     // its words' address (combine_zero_gate.hpp)
 constexpr uint32_t kArgZeroBytes = 7;         // bytes of this core's words to zero each call (0: none)
@@ -66,10 +74,13 @@ struct State {};  // (not running with the combine: nothing)
 
 template <uint32_t in_flight>
 struct State<true, in_flight> {
-    uint32_t destinations = 0, slot_stride = 0, words = 0, writer_index = 0, table_address = 0;
+    uint32_t destinations = 0, slot_stride = 0, words = 0, writer_index = 0, table_address = 0, trailer_writers = 0;
     uint32_t cached_table_page = 0xFFFFFFFF;
     uint32_t dest_x[kMaxDestinations], dest_y[kMaxDestinations], dest_first_slot[kMaxDestinations];
     uint32_t dest_slots[kMaxDestinations], dest_landed[kMaxDestinations];
+    uint64_t dest_noc[kMaxDestinations];             // the destination's NoC address of L1 address 0
+    uint32_t slot_offset[kMaxDestinations];          // its next slot's offset from its first (wraps at slot_end)
+    uint32_t slot_end[kMaxDestinations];             // its slots x slot_stride
     uint32_t rows_issued[kMaxDestinations];          // rows issued per destination this call
     uint8_t unit_rows[in_flight][kMaxDestinations];  // rows per destination of each unit in flight
     uint8_t unit_ends_tile[in_flight];               // 1: the unit completes its row tile
@@ -84,6 +95,7 @@ struct State<true, in_flight> {
         slot_stride = moe_block_args::arg(args + kArgSlotStride);
         table_address = moe_block_args::arg(args + kArgTable);
         words = moe_block_args::arg(args + kArgWords);
+        trailer_writers = moe_block_args::arg(args + kArgTrailerWriters);
         writer_index = moe_block_args::arg(flat_options::combine_writer_index_arg);
         for (uint32_t d = 0; d < destinations; ++d) {
             const uint32_t at = args + kArgFirstDestination + kDestinationArgs * d;
@@ -92,6 +104,9 @@ struct State<true, in_flight> {
             dest_first_slot[d] = moe_block_args::arg(at + 2);
             dest_slots[d] = moe_block_args::arg(at + 3);
             dest_landed[d] = moe_block_args::arg(at + 4);
+            dest_noc[d] = get_noc_addr(dest_x[d], dest_y[d], 0, noc_index);  // (the y writes' NoC: this RISC's)
+            slot_offset[d] = 0;
+            slot_end[d] = dest_slots[d] * slot_stride;
             rows_issued[d] = 0;
         }
         grants = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(words);
@@ -312,10 +327,19 @@ private:
         if (unit_end == state.tile_rows_issued) {
             return UnitIssued::None;
         }
-        // the trailers in flight (column-0 writer): 32 rows of a unit each
+        // the trailers in flight, this writer's turns: 32 rows of a unit each. Row r's trailer is writer
+        // (first_row + r) % W's: one division a unit, then a counter.
+        const uint32_t first = state.tile_rows_issued;
+        ASSERT(state.trailer_writers != 0);  // (set_flat_combine_report fills it: every y writer)
+        const uint32_t first_owner = (first_row + first) % state.trailer_writers;
+        auto next_owner = [&](uint32_t owner) { return owner + 1 == state.trailer_writers ? 0 : owner + 1; };
         const uint32_t stage = state.words + kWordsTrailerStageBytes + unit * 32 * fmt::kTrailerBytes;
-        if (column_offset == 0) {
-            for (uint32_t row = state.tile_rows_issued; row < unit_end; ++row) {
+        {
+            uint32_t owner = first_owner;
+            for (uint32_t row = first; row < unit_end; ++row, owner = next_owner(owner)) {
+                if (owner != state.writer_index) {
+                    continue;
+                }
                 volatile tt_l1_ptr uint32_t* trailer =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage + row * fmt::kTrailerBytes);
                 for (uint32_t word = 0; word < fmt::kTrailerBytes / 4; ++word) {
@@ -331,23 +355,25 @@ private:
             // taken at its home: the combine hangs)
             asm volatile("fence" ::: "memory");
         }
-        for (uint32_t row = state.tile_rows_issued; row < unit_end; ++row) {
+        uint32_t owner = first_owner;
+        for (uint32_t row = first; row < unit_end; ++row, owner = next_owner(owner)) {
             const uint32_t d = table_destination(table_rows[2 * row]);
-            const uint32_t slot =
-                state.dest_first_slot[d] + (state.rows_issued[d] % state.dest_slots[d]) * state.slot_stride;
+            const uint32_t slot = state.dest_first_slot[d] + state.slot_offset[d];
+            const uint32_t next_offset = state.slot_offset[d] + state.slot_stride;
+            state.slot_offset[d] = next_offset == state.slot_end[d] ? 0 : next_offset;
             ++state.rows_issued[d];
             noc_async_write_one_packet_with_trid(
                 source + row * segment_bytes,
-                get_noc_addr(state.dest_x[d], state.dest_y[d], slot + column_offset, y_noc),
+                state.dest_noc[d] | (slot + column_offset),
                 segment_bytes,
                 trid,
                 write_cmd_buf,
                 y_noc,
                 y_vc);
-            if (column_offset == 0) {  // its trailer, staged above, after the row's H bf16
+            if (owner == state.writer_index) {  // its trailer, staged above, after the row's H bf16
                 noc_async_write_one_packet_with_trid(
                     stage + row * fmt::kTrailerBytes,
-                    get_noc_addr(state.dest_x[d], state.dest_y[d], slot + hidden_tiles * 64, y_noc),
+                    state.dest_noc[d] | (slot + hidden_tiles * 64),
                     fmt::kTrailerBytes,
                     trid,
                     write_cmd_buf,

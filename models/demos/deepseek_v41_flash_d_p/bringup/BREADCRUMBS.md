@@ -2480,3 +2480,59 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_il2_qk_probe.py"`;
   model: `<walls env with DS41_DECODER_SKIP=off> IL2M_LAYERS=40 ... tests/perf/test_il2_model_probe.py` (BRINGUP_CHUNK
   unset for 5120); accuracy `python -m models.demos.common.bringup.orchestrator measure --task IL.2 --part test`.
+
+## MO.1 (perf, attempt 1): main's latest MoE (#67451, #68418, #67593 / #67595 parts) ported into ttnn.bringup.ds41.moe_block
+
+- Expected saving a chunk (written before the model-level probe; the op checks ran first): device -1.5 to -3 ms at
+  8192 (the "experts" section is 34.7 ms at 131k / 32.6 at 1M, WD.3 4x2k): #67451 on the flat routed expert (forwarding
+  depth 6 on entries of 6+ row tiles, x per row pass, VC 3 for x, trailers by turns; DS41 has 12 experts a chip and
+  half-width units, so "1 read in flight" and the start-up cap do not apply) and #68418's cheaper combine port-writer
+  loop at 2 pieces a row (DS41 runs 6208 B payloads: every row is split; GLM-5.3 2-piece combine 1599 -> 1400 us).
+  Host ~0 (no launch added or removed; the combine and dispatch stay one program a mesh).
+- Needs the full 21-layer load (layers 0-20, DECODER_SKIP=decode) for the model probe because its off side is WD.3's
+  record of the same load and cells (tests/perf/test_wd1_chunk_time.py) and the gate's units reuse that load.
+- Taken from main (git log df3639eede3..origin/main -- .../experimental/moe_block): f5150b88a56 (#67451), e2f4dec3817
+  (#68418), 8d386b87371 / 0ca592301f0 (build against this tree: get_device_properties, Program(device, desc) exist).
+  Not taken: 5a110567cd8 (#66116; needs ttnn/tensor/tensor_utils.hpp; no behaviour): reverted (patch -R) from the
+  "theirs" copy before merging.
+- Method (scripts /tmp/mo1_sync, not kept): mech.py = `git archive <sha> ttnn/cpp/ttnn/operations/experimental/moe_block`
+  into a fake root, fork_op.rewrite (mns ds41, name moe_block) + isolate_namespaces("bringup::ds41") +
+  fix_relative_includes, then the hand fixes `tt::tt_metal::bringup::ds41(::distributed)` /
+  `tt::tt_metal::distributed::bringup::ds41` -> `tt::tt_metal(::distributed)`, `ckernel::sfpu::bringup::ds41` ->
+  `ckernel::sfpu`, and clang-format 19.1.4 (pre-commit's binary under ~/.cache/pre-commit) on every C++ file (DS41-559).
+  Checked: the base copy (df3639eede3) differs from the fork only by its deltas. Then `git merge-file --diff3` fork /
+  base / theirs per file changed upstream: 25 clean, 7 conflicts: flat plan include (kept the stand-in + main's
+  mesh_device_properties include), program factory x pieces (main's + x_min_piece_bytes as a size filter on main's
+  candidates), gate_up_compute (main's loops; kWT into matmul_x_block / _short), and the split-rows files (main's text
+  wholesale, then the dispatch error string's op name). host/moe_weights.py (main's FLAT_PACKING_FIELDS /
+  same_packing, Python-only) merged cleanly, then reverted: the first gate --check passed every unit's metrics but
+  failed F339's isolation reach on same_packing / FlatRoutedExpert.__init__ - the model never builds FlatRoutedExpert
+  (the adapter's _ROUTED_PACKING keys the packing), so that hunk is dead code for DS41; the gate ran again.
+- Split rows: retired (main's #68418 does 2 x 5120 B at 6208 B, the trailer with the last piece: the same split). The
+  head's fp32-tile payload check stays (main has none).
+- x_min_piece_bytes vs #67451's x path: at DS41's shapes the plan has row passes (MT 2, RP 1), the x block is 8704 B and
+  main sends one piece a row tile; min8k picks the same 1 piece (program log "1 pieces a block, 6 in flight for
+  schedule entries of 6+ row tiles, else 3"). Op level 0 vs 8192 within 0.08 %, bit-identical (DS41-558): main's
+  path is the one that runs either way; the option and EXPERT_X_PIECES stay (owner may retire them).
+- Weight cache: test_p17_moe_plan on the new build: packing key pe43c82f09b5 at 8192 / 5120 (unchanged): no rebuild.
+- No switch for the old behaviour: a C++ sync, the A/B off side is the committed code (ab.before); the probe's off
+  sides are P1.7's op record and WD.3's model record of the same tests (one build cannot hold both kernels).
+- Op checks (resident runner, mesh only, 0 loads, 1 device open for the C++ change): test_p17_moe_block_fork PCC
+  0.99419 / 0.99415 / 0.99415 at 2048 / 5120 / 8192 (= P1.7), 5/5 repeats bit-identical each, rows split at 6208 B, no
+  hang; test_p17_x_pieces flat op M 64/256/512/1024 0.541 / 0.721 / 1.337 / 2.571 ms (P1.7: 0.545 / 0.764 / 1.434 /
+  2.748). test_p17_x_pieces fixed for DS.4 (ad._ForkMoEBlock -> tt/moe_block.MoEBlock) and its stale pieces predictor
+  relabelled (pieces_pre_mo1_rule).
+- Model probe (test_wd1_chunk_time, layers 0-20, 4x2k steady, WD1_PROF=2 FINE=0 RTL=0; off = WD.3): device 80.79 ->
+  79.76 (131k), 96.00 -> 95.60 (1M); routed_experts_combine -0.90 / -0.78 ms; wall 89.42 -> 89.55, 105.25 -> 105.65
+  (flat). Host enqueue +5 ms both cells is the process env (no TT_METAL_SHM_TRACKING_DISABLED in the restarted
+  runner, DS41-553), not the change: the MoE ops' host times are flat. results/probes/MO.1.json (pays; "MO.1 is not a
+  perf pick; nothing reads its probe record").
+- Core map (rule 18): unchanged (routed 48 + 32 = 80 matmul cores; head 88 / 110).
+- Per-chunk values (rule 20): none touched; row pieces / header count are compile-time from the payload at open.
+- Gotcha: the restarted resident process (C++ change) runs without TT_METAL_SHM_TRACKING_DISABLED / the 25 GB host
+  reserve unless the supervisor was started with them: compare host times only within one process env.
+- Re-run: op checks `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "P17_CHUNKS=2048,5120,8192
+  scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_p17_moe_block_fork.py"`
+  (likewise test_p17_x_pieces.py, test_p17_moe_plan.py with P17_PLAN_DUMP=<json>); model probe: WD.3's re-run command with
+  `WD1_ENTRY=harness WD1_PROF=2 WD1_FINE=0 WD1_RTL=0`, tables /tmp/mo1_sync/cmp2.py logic (per-op device from recs);
+  gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MO.1 --spec $BRINGUP_SPEC --check`.

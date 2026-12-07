@@ -295,8 +295,8 @@ TABLE = {
         "MOE_BLOCK_SRC=block only (owner 2026-11-18: a smaller fabric packet against the intermittent device hangs; "
         "Marko's MOE_BLOCK_SPLIT_ROWS=1, tt-metal#64573). on = the mesh opens with a fabric payload of 6208 B "
         "(tt/moe_block_v2_adapter.fabric_payload): below a 10240 B token row + its 32 B trailer, so the block's dispatch "
-        "and combine send each row as two packets (the ops read the payload the mesh opened with). off = 10880 B, a "
-        "row a packet",
+        "and combine send each row as two packets (the ops read the payload the mesh opened with; since MO.1 main's #68418 "
+        "code: rows at any payload). off = 10880 B, a row a packet",
     ),
     "MOE_DOWN_BANKS": Setting(
         "rotate",
@@ -317,7 +317,9 @@ TABLE = {
         "into 4 16-byte-aligned pieces; 64-row sub-blocks: 4 x 4352 B). min8k = Marko Staletovic's 1e2ab798da1 "
         "(x-pieces hunk only): the most of 4 / 2 / 1 pieces of at least 8 KB each (64-row sub-blocks: 2 x 8704 B; "
         "128-row: still 4). Same math, only the forwarding granularity: outputs bit-identical. His one-chip "
-        "benchmark (12 experts x M tokens): M 256 946 -> 744 us, 2048 6034 -> 5026; M 64 unchanged",
+        "benchmark (12 experts x M tokens): M 256 946 -> 744 us, 2048 6034 -> 5026; M 64 unchanged. Since MO.1 (main "
+        "#67451: x moved a row pass's rows at a time, one piece a row tile) both values pick 1 piece of 8704 B at this "
+        "model's shapes: a no-op (flat op within 0.08 %, bit-identical)",
     ),
     # ---- mHC (tt/mhc.py, tt/residual.py)
     "POST_COLLAPSE": Setting(

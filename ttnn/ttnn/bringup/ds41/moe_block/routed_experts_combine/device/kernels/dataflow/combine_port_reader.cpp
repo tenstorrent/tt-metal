@@ -14,8 +14,8 @@
 
 // Combine port reader: the L1 hand-off from the flat expert's y writers (y_row_major.hpp): the writers put every row
 // of this port straight into its injection ring (cb_inj) in the order they produce them; this reader grants ring slots
-// (grant[d] on every writer, cumulative), and pushes a row once every writer's landed counter here covers it (the
-// column-0 writer also wrote the row's trailer: combine_formats.hpp). Its row count is the device plan's.
+// (grant[d] on every writer, cumulative), and pushes a row once every writer's landed counter here covers it (one of
+// the writers, by turns, also wrote the row's trailer: combine_formats.hpp). Its row count is the device plan's.
 // The counters live in this core's MISC block (combine_formats.hpp: landed[] from kMiscPortLanded, the rows handed off
 // before this call at kMiscPortHandoffBase - 0, as the state is zeroed every call).
 

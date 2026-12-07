@@ -14,14 +14,14 @@
 
 // Flat expert x injector reader (an x helper relay's BRISC). Extracts every expert's tokens from the row-major bf16
 // dispatch buffer (one row per page, interleaved) and stages them for tilizing: for each virtual expert (a sub-block of
-// MT row tiles of expert e), each super-block of 32 K tiles (1024 columns) and each row tile m, one chunk of 32 rows x
+// XR row tiles of expert e), each super-block of 32 K tiles (1024 columns) and each row tile m, one chunk of 32 rows x
 // 2 KB goes into the row-major CB (32 pages of 2 KB = 32 rows of 1024 bf16). Rows at or past the expert's token count
 // are not read (their tiles are padding: their outputs are never written back). Named CT args: x_row_major_cb (RM_CB),
 // x_page_bytes (the token row's bytes / PPR), row_chunks_per_read_barrier (BATCH), token_index_arg (the runtime-arg
-// index of the token index address, x_indexed), x_pages_per_row (PPR); flat_options: NUM_EXPERTS = local_experts, MT =
-// row_tiles_per_sub_block, NSB = super_blocks_per_sub_block (super-blocks per row)
+// index of the token index address, x_indexed), x_pages_per_row (PPR); flat_options: NUM_EXPERTS = local_experts, XR =
+// x_row_tiles (an x block's row tiles), NSB = super_blocks_per_sub_block (super-blocks per row)
 // x_indexed: flat row r (region space) reads x row token_index[r] (x = the all-gathered tokens rather than a dispatch
-// buffer). Each sub-block's MT x 32 indices are read once (one small read + barrier) into this RISC's schedule scratch
+// buffer). Each sub-block's XR x 32 indices are read once (one small read + barrier) into this RISC's schedule scratch
 // (free after load_schedule).
 // RT: 0 dispatch buffer address, 1 STRIDE, 2 OFF (this relay takes super-blocks OFF, OFF + STRIDE, ... in stream
 // order),
@@ -38,7 +38,7 @@ void kernel_main() {
     constexpr uint32_t rm_cb = get_named_compile_time_arg_val("x_row_major_cb");
     constexpr uint32_t row_bytes = get_named_compile_time_arg_val("x_page_bytes");
     constexpr uint32_t num_e = flat_options::local_experts;
-    constexpr uint32_t mt = flat_options::row_tiles_per_sub_block;
+    constexpr uint32_t xr = flat_options::x_row_tiles;  // (the x path's sub-blocks: to_x_schedule)
     constexpr uint32_t nsb = flat_options::super_blocks_per_sub_block;
     constexpr uint32_t batch = get_named_compile_time_arg_val("row_chunks_per_read_barrier");
     constexpr uint32_t sbt = flat_options::super_block_tiles;
@@ -60,7 +60,7 @@ void kernel_main() {
         constexpr uint32_t token_index_arg = get_named_compile_time_arg_val("token_index_arg");
         idx_base = TensorAccessor(flat_acc::token_index, moe_block_args::arg(token_index_arg), 4).get_noc_addr(0);
     }
-    // (MT x 32 words, <= 512 B: within this RISC's schedule scratch)
+    // (XR x 32 words, <= 512 B: within this RISC's schedule scratch)
     const uint32_t idx_l1 = schedule_scratch(ScratchOwner::Brisc);
     uint32_t in_batch = 0, l1 = 0;
     auto flush = [&]() {
@@ -74,6 +74,7 @@ void kernel_main() {
     // the tilizer gets this relay's super-block count in CB 6.
     ExpertSchedule schedule;
     load_schedule<num_e>(schedule, 3, schedule_scratch(ScratchOwner::Brisc));
+    to_x_schedule(schedule);
     {
         const uint32_t tot = schedule.total_sub_blocks * nsb;
         cb_reserve_back(tt::CBIndex::c_6, 1);
@@ -83,7 +84,7 @@ void kernel_main() {
     }
     for (uint32_t a = 0; a < schedule.entries; ++a) {
         const uint32_t off = schedule.first_row[a], count = schedule.tokens[a];
-        const uint32_t subs = (count + mt * 32 - 1) / (mt * 32);
+        const uint32_t subs = (count + xr * 32 - 1) / (xr * 32);
         for (uint32_t s = 0; s < subs; ++s) {
             volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
             if constexpr (flat_options::x_indexed) {
@@ -92,10 +93,10 @@ void kernel_main() {
                     mine = (g + j) % stride == soff;
                 }
                 if (mine) {
-                    const uint32_t rows = count - s * mt * 32 < mt * 32 ? count - s * mt * 32 : mt * 32;
+                    const uint32_t rows = count - s * xr * 32 < xr * 32 ? count - s * xr * 32 : xr * 32;
                     // whole 32-row groups: the region is padded to 32 rows, so the read stays inside it
                     noc_async_read(
-                        idx_base + (off + s * mt * 32) * 4, reinterpret_cast<uint32_t>(idx), (rows + 31) / 32 * 128);
+                        idx_base + (off + s * xr * 32) * 4, reinterpret_cast<uint32_t>(idx), (rows + 31) / 32 * 128);
                     noc_async_read_barrier();
                 }
             }
@@ -103,13 +104,13 @@ void kernel_main() {
                 if (g % stride != soff) {
                     continue;
                 }
-                for (uint32_t m = 0; m < mt; ++m) {
+                for (uint32_t m = 0; m < xr; ++m) {
                     if (in_batch == 0) {
                         cb_reserve_back(rm_cb, 32 * batch);
                         l1 = get_write_ptr(rm_cb);
                     }
                     const uint32_t dst = l1 + in_batch * 32 * seg;
-                    const uint32_t r0 = s * mt * 32 + m * 32;
+                    const uint32_t r0 = s * xr * 32 + m * 32;
                     for (uint32_t r = 0; r < 32 && r0 + r < count; ++r) {
                         read_seg(flat_options::x_indexed ? idx[m * 32 + r] : off + r0 + r, j, dst + r * seg);
                     }

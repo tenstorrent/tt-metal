@@ -201,6 +201,7 @@ void send(const SenderArgs& args, CONN& conn) {
     constexpr uint32_t group = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroup);
     constexpr uint32_t manifest_batch = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kManifestBatch);
     constexpr uint32_t ROWS_PER_PKT = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsPerPacket);
+    // (split rows: row_pieces packets a row when the mesh's fabric payload is below a row)
     constexpr uint32_t row_pieces = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowPieces);
     constexpr uint32_t piece_bytes = row_bytes / row_pieces;
     static_assert(row_pieces == 1 || ROWS_PER_PKT == 1, "a row in pieces is one row a packet");
