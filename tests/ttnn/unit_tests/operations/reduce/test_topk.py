@@ -1632,3 +1632,17 @@ def test_topk_bfloat8_b_width_not_multiple_of_16(device, width, largest, preallo
     assert torch.equal(ttnn.to_torch(values).float(), expected.values)
     gathered = torch.gather(on_device, -1, ttnn.to_torch(indices).long())
     assert torch.equal(gathered, expected.values)
+
+
+def test_topk_bfloat8_b_rejects_preallocated_values_of_other_dtype(device, expect_error):
+    """The BFLOAT8_B selection on a BFLOAT16 copy checks the caller's values dtype before it writes any output."""
+    input_tensor = ttnn.from_torch(
+        torch.rand(1, 1, 32, 60), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    values = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 8]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device)
+    indices = ttnn.from_torch(
+        torch.full((1, 1, 32, 8), 7, dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "Preallocated output tensor dtype must match input tensor dtype"):
+        ttnn.topk(input_tensor, 8, dim=-1, output_tensor=(values, indices))
+    assert torch.equal(ttnn.to_torch(indices).to(torch.int32), torch.full((1, 1, 32, 8), 7, dtype=torch.int32))

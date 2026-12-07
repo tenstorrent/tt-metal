@@ -613,11 +613,28 @@ std::vector<Tensor> topk(
         return {values, indices};
     }
 
+    // Set up memory and execution configurations with defaults if not provided
+    const auto input_memory_config = memory_config.value_or(input_tensor.memory_config());
+    const auto compute_with_storage_grid_size = input_tensor.device()->compute_with_storage_grid_size();
+    const uint32_t max_number_of_cores = compute_with_storage_grid_size.y * compute_with_storage_grid_size.x;
+    const auto full_core_grids =
+        tt::tt_metal::num_cores_to_corerangeset(max_number_of_cores, compute_with_storage_grid_size, true);
+    const auto used_sub_core_grids = sub_core_grids.value_or(full_core_grids);
+
     // A BFLOAT8_B row shares one exponent per 16 values, so the +/-inf pad fill cannot sit in a block next to real
     // values: encoding zeroes it, and zeros then beat the real values. Select on a BFLOAT16 copy, whose reader fills
-    // the padding, and encode the selected values back once.
+    // the padding, and encode the selected values back once. BFLOAT8_B never takes the topk_large_indices route, so
+    // the inner call gets the grid explicitly to stay on the stock path (the route also rejects a prefetcher signal).
     if (input_tensor.dtype() == DataType::BFLOAT8_B &&
         input_tensor.logical_shape()[adjusted_dim] % tt::constants::FACE_WIDTH != 0) {
+        if (preallocated_output_tensors.has_value()) {
+            const auto values_dtype = std::get<0>(*preallocated_output_tensors).dtype();
+            TT_FATAL(
+                values_dtype == DataType::BFLOAT8_B,
+                "Preallocated output tensor dtype must match input tensor dtype. Got output: {}, input: {}",
+                values_dtype,
+                DataType::BFLOAT8_B);
+        }
         const Tensor decoded =
             ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
         if (!preallocated_output_tensors.has_value()) {
@@ -628,7 +645,7 @@ std::vector<Tensor> topk(
                 largest,
                 sorted,
                 memory_config,
-                sub_core_grids,
+                used_sub_core_grids,
                 indices_tensor,
                 std::nullopt,
                 stable,
@@ -638,9 +655,10 @@ std::vector<Tensor> topk(
         }
         auto& [values, indices] = *preallocated_output_tensors;
         Tensor decoded_values = create_device_tensor(
-            TensorSpec(
+            tt::tt_metal::TensorSpec(
                 values.logical_shape(),
-                TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), values.memory_config())),
+                tt::tt_metal::TensorLayout(
+                    DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), values.memory_config())),
             values.device());
         auto results = topk(
             decoded,
@@ -649,7 +667,7 @@ std::vector<Tensor> topk(
             largest,
             sorted,
             memory_config,
-            sub_core_grids,
+            used_sub_core_grids,
             indices_tensor,
             std::tuple<Tensor&, Tensor&>{decoded_values, indices},
             stable,
@@ -657,14 +675,6 @@ std::vector<Tensor> topk(
         ttnn::typecast(results[0], DataType::BFLOAT8_B, values.memory_config(), values, sub_core_grids);
         return {values, indices};
     }
-
-    // Set up memory and execution configurations with defaults if not provided
-    const auto input_memory_config = memory_config.value_or(input_tensor.memory_config());
-    const auto compute_with_storage_grid_size = input_tensor.device()->compute_with_storage_grid_size();
-    const uint32_t max_number_of_cores = compute_with_storage_grid_size.y * compute_with_storage_grid_size.x;
-    const auto full_core_grids =
-        tt::tt_metal::num_cores_to_corerangeset(max_number_of_cores, compute_with_storage_grid_size, true);
-    const auto used_sub_core_grids = sub_core_grids.value_or(full_core_grids);
 
     // OP constraint: K must be tile-aligned (multiple of 32 elements)
     // Round up to nearest supported value for OP execution
