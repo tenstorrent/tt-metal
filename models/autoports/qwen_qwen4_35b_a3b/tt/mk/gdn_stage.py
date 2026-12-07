@@ -55,6 +55,9 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_layout import (  # noqa: E402
 
 
 def default_split(B: int, cap: int) -> int:
+    env = os.environ.get("QMK_GDN_SPLIT")  # forces the split (decode buckets: the B 8 stack's split 1)
+    if env:
+        return int(env)
     # in_perm, standalone: B 1 split 2 / 4 (16 / 32 cores) 12.0 / 11.1 us; B 2 split 2 / 4 10.7 / 18.2 us
     if B == 1 and NH * 4 <= cap:
         return 4

@@ -524,7 +524,9 @@ def add_gr_read(b, name: str, stream: GrStream, w: GrWeights, *, wdtype: str = "
     lands = b.state.setdefault("gr_lands", {})
     # sharded: the fp32 all-reduce's tiles, 9 padded to the lanes x segments of the program's schedule (every
     # all-reduce of a program uses one schedule: far_mk sets the fabric routes up once per launch)
-    rd.ar_sched = "rs" if b.batch >= 8 else "mcast"
+    from .far_stage import auto_sched
+
+    rd.ar_sched = auto_sched(b.batch)
     dtiles = (16 if rd.ar_sched == "rs" else 10) if rd.sh else rd.dg * 9
     dkey, ukey = ("d", tuple(cores), dtiles, tr), ("u", tuple(cores), lay.NT, tr)
     if dkey not in lands:
