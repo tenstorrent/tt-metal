@@ -784,6 +784,15 @@ class Qwen4Generator:
         prof = self.prof
         if prof is not None:
             prof.start()
+        # decode buckets: when the requests this prefill finishes take the running count past the resident stack, the
+        # restore after the prefill brings up the larger stack instead (the up switch rides on the restore)
+        up, up_carry = None, None
+        if park and len(self.buckets) > 1 and os.environ.get("QWEN4_BUCKET_PREFILL_UP", "1") == "1":
+            live = {i for i in range(32) if self.pos[i] >= 0} | set(self.fresh)
+            live |= {int(sl) for sl, im in zip(slots, intermediate) if not im}
+            want = self._bucket_for(min(len(live), self.B))
+            if want > self.ds.B:
+                up, up_carry = want, self._switch_begin()
         if park:
             self.timing["park_s"] = self.timing.get("park_s", 0.0) + self.ds.park_l1()
         if prof is not None:
@@ -794,6 +803,9 @@ class Qwen4Generator:
         finally:
             if park:
                 t0 = time.time()
+                if up is not None:  # the larger bucket's stack instead of the parked one
+                    self.ds = self.stacks[up]
+                    self.ple = self.ds.ple_handle.ple
                 try:
                     self.ds.restore_l1()
                 except RuntimeError:
@@ -803,6 +815,9 @@ class Qwen4Generator:
                         print("[generator] get_memory_view failed:", ex)
                     raise
                 self.timing["restore_s"] = self.timing.get("restore_s", 0.0) + time.time() - t0
+                if up is not None:
+                    self._switch_end(up_carry, True, t0)
+                    self._down_n = 0
         if prof is not None:
             prof.mark("restore")
         for a in admits:  # the PLE ring rows live in the decode stack's L1: after the restore
@@ -1216,15 +1231,26 @@ class Qwen4Generator:
         """make stack bk resident: the PLE ring rows (logical ring: device rows of the old stack + host rows) and its
         step counter move to the new stack; the new stack's input stream is the device rows' current tokens (with
         reload_inputs the reload writes it again from the host tokens)"""
-        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
-
         t0 = time.time()
+        carry = self._switch_begin()
+        self._swap_resident(bk)
+        self._switch_end(carry, reload_inputs, t0)
+
+    def _switch_begin(self):
+        """before the resident stack is parked: its logical PLE ring and step counter"""
         ttnn.synchronize_device(self.mesh)
         ring, _c = self._ring_read()
         old_step = ttnn.to_torch(ttnn.get_device_tensors(self.ple.step)[0]).to(torch.int64)
         if not bool((old_step == old_step[0:1]).all()):
             raise RuntimeError(f"PLE step counters differ across cores: {old_step[:, 0].tolist()}")
-        self._swap_resident(bk)
+        return ring, old_step
+
+    def _switch_end(self, carry, reload_inputs, t0):
+        """after the new stack is restored (self.ds): ring rows and step counter into it, input stream"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
+
+        ring, old_step = carry
+        bk = self.ds.B
         pl = self.ple
         n_new = int(ttnn.to_torch(ttnn.get_device_tensors(pl.step)[0]).shape[0])
         stp = ttnn.from_torch(old_step[0:1].expand(n_new, -1).contiguous().to(torch.int32), dtype=ttnn.uint32,

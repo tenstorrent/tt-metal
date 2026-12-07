@@ -120,7 +120,7 @@ def main():
     ap.add_argument("--hyst", type=int, default=4)
     ap.add_argument("--tie", type=float, default=0.1)
     ap.add_argument("--nvb", type=int, default=64)
-    ap.add_argument("--cases", default="fixed,down,up,speed")
+    ap.add_argument("--cases", default="fixed,down,up,pup,speed")
     a = ap.parse_args()
     cases = a.cases.split(",")
     idx = json.load(open(f"{GROOT}/decode_P3000_T8/index.json"))
@@ -214,6 +214,22 @@ def main():
                 compare(f"up_b{bk}_A_vs_fixed{top}", t1[0] + t2[0], l1[0] + l2[0], ref_t[top], ref_l[top], a.tie,
                         fails, res)  # fmt: skip
                 compare(f"up_b{bk}_B_vs_fixed{top}", t2[1], l2[1], refb_t, refb_l, a.tie, fails, res)
+        if "pup" in cases:  # as up, but B arrives by a real prefill: the up switch rides on the prefill's restore
+            for bk in bks[:-1]:
+                gen.hyst = 1
+                restore(gen, 0, ra, PA, ids_a)
+                t1, l1 = run(gen, bk, {0: (ra, fa, PA)}, a.s)
+                assert gen.ds.B == bk
+                sw0 = gen.timing.get("bucket_switches", 0)
+                rb2, fb2 = cold(ids_b, 1)
+                print(f"[buckets] pup from {bk}: after B's prefill resident B={gen.ds.B} (switches "
+                      f"{gen.timing.get('bucket_switches', 0) - sw0}), first {fb2} vs {fb}")  # fmt: skip
+                if gen.ds.B != top or fb2 != fb:
+                    fails.append(f"pup b{bk}: prefill did not switch up / first token differs")
+                t2, l2 = run(gen, top, {0: (ra, t1[0][-1], PA + a.s), 1: (rb2, fb2, PB)}, a.steps - a.s)
+                compare(f"pup_b{bk}_A_vs_fixed{bk}", t1[0] + t2[0], l1[0] + l2[0], ref_t[bk], ref_l[bk], a.tie, fails,
+                        res)  # fmt: skip
+                compare(f"pup_b{bk}_B_vs_fixed{top}", t2[1], l2[1], refb_t, refb_l, a.tie, fails, res)
         if "speed" in cases:
             gen.hyst = 1
             for bk in bks:
