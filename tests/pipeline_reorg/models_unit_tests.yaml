@@ -844,13 +844,25 @@
 - name: MiniMax-M3 unit tests (1-card)
   cmd: |
     # Host-only tests have no mesh id; run them here: chunk layout, model variants / config checks, checkpoint
-    # dequant, router precision, compute configs and the shared-expert 2D blocking. The vision tests run in the next
-    # entry, so that each step has its own 5 minutes.
-    pytest --timeout 300 models/demos/minimax_m3/tests/unit/ -k "(1x1 and not msa_layer and not test_vision_) or rotated_chunk_layout or packed_forward_layout or test_model_variants or test_checkpoint_dequant or test_router_precision or test_precision_configs or test_shared_overlap_config or adapter_packed_forward or one_batched_fetch or warm_media_reaches_packed_forwards or failed_fetch_frees_the_input"
+    # dequant, router precision, compute configs and the shared-expert 2D blocking. The media splice and vision tests
+    # run in the next entries, so that each step has its own time limit.
+    pytest --timeout 300 models/demos/minimax_m3/tests/unit/ -k "(1x1 and not msa_layer and not test_vision_ and not media_splice_vs_ref) or rotated_chunk_layout or packed_forward_layout or test_model_variants or test_checkpoint_dequant or test_router_precision or test_precision_configs or test_shared_overlap_config or adapter_packed_forward"
   model: minimax-m3
   skus:
     bh_p150:
       timeout: 5
+      tier: 1
+  owner_id: U08ECJQ848G # Viacheslav Melnykov
+  team: models
+  budget_type: unit
+
+- name: MiniMax-M3 media splice unit tests (1-card)
+  cmd: |
+    pytest --timeout 180 models/demos/minimax_m3/tests/unit/test_media_splice_vs_ref.py -k "not (2x4 or 8x4)"
+  model: minimax-m3
+  skus:
+    bh_p150:
+      timeout: 3
       tier: 1
   owner_id: U08ECJQ848G # Viacheslav Melnykov
   team: models
@@ -1811,12 +1823,24 @@
     export PYTHONPATH="$H3_DIFFUSERS${PYTHONPATH:+:$PYTHONPATH}"
     # Stop at the first failed command: the devices are not reset between commands (#57706).
     run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest --timeout 1800 "$@" || exit $?; }
+    # VSA vs dense attention: on the cases VSA must win (15s-1344x768, and the REF2VA-L 15 s campaign request, whose layout
+    # comes from vsa_campaign.LOGGED_LAYOUTS in CI) test_vsa_attention[vsa_vs_dense] times both arms and fails when VSA is
+    # not at least its VSA_MIN_SPEEDUP margin faster (15 %, against measured margins of 25-59 %).
+    # TODO: the guard rides in the first pytest invocation only so that it and the component tests always all report:
+    # lint_pipeline_cmds rejects a block that keeps running after a failed command (`|| rc=1`, #57706), and a separate
+    # bh_sc1 leg goes over the unit tier-1 time budget. The real fix is a reviewed way to bypass that lint for an entry
+    # (an opt-out marker in .github/scripts/utils/lint_pipeline_cmds.py), so each invocation can run and report even after
+    # another fails; then give the guard its own invocation again.
+    export VSA_ATTENTION_REPEATS=5
+    VSA=models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention
     run models/tt_dit/tests/models/minimax_h3/test_packing_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_scheduler_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_length_classes_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_adaln_tilerow_minimax_h3.py \
-      models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py
+      models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py \
+      "$VSA[blackhole-vsa_vs_dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]" \
+      "$VSA[blackhole-vsa_vs_dense-perf_only-ref2va-l-15s-4x8sp1tp0nl2_ring_is_fsdp0]"
     run models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py \
       -k "4x8sp1tp0nl2_ring_is_fsdp0 and not perf and not prod_768p and not real_weights and not ref2va"
   model: minimax-h3

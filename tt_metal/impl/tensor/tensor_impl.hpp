@@ -16,6 +16,11 @@
 #include <tt_stl/span.hpp>
 #include <vector>
 
+namespace tt::tt_metal {
+class HostTensor;
+class MeshTensor;
+}  // namespace tt::tt_metal
+
 namespace tt::tt_metal::tensor_impl {
 
 // ======================================================================================
@@ -41,6 +46,14 @@ struct LocalHostShards {
 // Host presence does not imply destination ownership on a mesh shared by multiple processes.
 LocalHostShards select_local_host_shards(
     const DistributedHostBuffer& host_buffer, const distributed::MeshDevice& mesh_device);
+
+/// Throws unless `host_tensor` has the logical shape, dtype, page config and padded shape of `device_tensor`, which a
+/// write into the device tensor's buffer requires.
+void validate_host_tensor_matches(const HostTensor& host_tensor, const MeshTensor& device_tensor);
+
+/// Re-encodes `tensor` with `spec`, which has the same logical shape but other padding, such as the padding a memory
+/// config adds when the tensor is written to a device.
+HostTensor to_padding_of(const HostTensor& tensor, const TensorSpec& spec);
 
 // Converts logical data into physical data based on tensor spec
 // - Logical data: Flat container of row major data corresponding to some ND logical shape

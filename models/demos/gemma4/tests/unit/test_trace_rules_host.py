@@ -24,6 +24,8 @@ from models.demos.gemma4.tt.warmup_isls import (
     new_prefill_pad_lengths,
     parse_prefill_pad_buckets,
     parse_warmup_isls,
+    plan_prefill_pieces,
+    prefill_split_enabled,
     prefill_trim_width,
     run_prefill_ladder,
     run_prefix_continuation_warmup,
@@ -717,7 +719,7 @@ def test_pad_policy_buckets_the_129_to_1024_range_only():
 
 
 @pytest.mark.usefixtures("_pad_knob")
-def test_trim_width_cuts_cold_and_continued_single_user_calls_only():
+def test_single_user_call_widths_trim_and_pieces():
     assert prefill_trim_width(1024, 142) == 256, "143 rows: the 256 bucket"
     assert prefill_trim_width(1024, 4096 + 199, num_cached_tokens=4096) == 256, "a 200-row continuation"
     assert prefill_trim_width(1024, 600) is None, "601 rows pad to 1024 either way"
@@ -727,6 +729,28 @@ def test_trim_width_cuts_cold_and_continued_single_user_calls_only():
         prefill_trim_width(1024, [142, 9], batch_size=2) is None and prefill_trim_width(1024, 142, batch_size=2) is None
     )
     assert prefill_trim_width(1024, None) is None and prefill_trim_width(1024, 142, buckets=[]) is None
+    # GEMMA4_PREFILL_SPLIT: exact pieces + the tail at its own bucket, never more rows than the call runs as it is
+    assert prefill_split_enabled({}) and not prefill_split_enabled({"GEMMA4_PREFILL_SPLIT": "0"})
+    big = 100_000
+    assert plan_prefill_pieces(9000, 16384, 4096) == [(8192, 8192), (1024, 808)], "last chunk at its bucket"
+    assert plan_prefill_pieces(5000, 8192, 4096, big) == [(4096, 4096), (1024, 904)]
+    assert plan_prefill_pieces(3000, 4096, 4096, big) == [(2048, 2048), (1024, 952)], "a 1024-row tail saves 1024"
+    assert plan_prefill_pieces(2100, 4096, 4096, big) == [(2048, 2048), (128, 52)]
+    assert plan_prefill_pieces(1500, 2048, 4096, big) == [(1024, 1024), (512, 476)], "512 rows pay for a call at 100K"
+    assert plan_prefill_pieces(1500, 2048, 4096, 0) is None, "but not at position 0 (0.14 ms/row)"
+    assert plan_prefill_pieces(256, 1024, 4096, big) is None, "one piece at its own bucket is the trim's cut"
+    for rows, width in ((16384, 16384), (12288, 16384), (4096, 4096), (3900, 4096), (808, 1024), (200, 256)):
+        assert plan_prefill_pieces(rows, width, 4096, big) is None, (rows, width)
+    for rows in range(1, 20000, 97):
+        width = gemma4_padded_prefill_len(rows)
+        pieces = plan_prefill_pieces(rows, width, 4096, big)
+        if pieces is None:
+            continue
+        walk = width if width <= 4096 else -(-rows // 4096) * 4096
+        assert sum(r for _, r in pieces) == rows and sum(w for w, _ in pieces) < walk, rows
+        assert all(r == w for w, r in pieces[:-1]), "only the last piece is padded"
+        assert all(w % 128 == 0 and w <= 4096 or w % 4096 == 0 for w, _ in pieces), "chunk walks or bucket widths"
+        assert all(gemma4_padded_prefill_len(w) == w or w % 4096 == 0 for w, _ in pieces), "no new program width"
 
 
 def test_ladder_and_continuation_tails_cover_the_knobs_lengths(monkeypatch):
