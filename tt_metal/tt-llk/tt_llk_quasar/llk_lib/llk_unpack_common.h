@@ -209,6 +209,40 @@ constexpr std::uint32_t nop_insn_for_unused_unpacker_engine()
 }
 
 /**
+ * @brief Returns the instruction that retags SrcB before a 32-bit Dest copy clears it.
+ *
+ * A source bank keeps the format of the last data written into it. CLRSRC/ZEROSRC zero the data but keep that format.
+ * If SrcB was last written in a packed format (e.g. MxFp4_2x_B by a 2x matmul), non-matmul reads such as ELWADD decode
+ * the cleared bank through the packed path and return non-zero values. Neither the implied format the clear sets
+ * (assembly.yaml, UNPACR_NOP Set_Dvalid) nor the configured ALU formats change that, and neither does releasing SrcB
+ * with a separate CLEARDVALID (TEN-4935). The returned single-row unpack (no dvalid, no index increment) gives the bank
+ * unpacker 1's output format, and the clear that follows zeroes the row. SrcA needs no retag: its packed path is used only
+ * by matmul instructions, so a cleared SrcA reads as zero. Costs one extra single-row unpack per tile on the otherwise
+ * idle unpacker 1, in 32-bit Dest mode only.
+ *
+ * Also points unpacker 1's tile counters at tile 0 of buf_desc_id. The unary and tilize unpacks only set UNP_SEL's
+ * counters and the retag never increments them, so its read stays inside this op's buffer.
+ *
+ * @param buf_desc_id: buffer descriptor the op unpacks from
+ * @note Use only when the tile is unpacked to SrcA (UNP_SEL == p_unpacr::UNP_A). Issue the returned instruction right
+ * before @ref nop_insn_for_unused_unpacker_engine, once per tile.
+ */
+inline std::uint32_t retag_insn_for_cleared_srcb(const std::uint32_t buf_desc_id)
+{
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0 /*Value*/);
+    return TT_OP_UNPACR1_ROW(
+        0 /*Dst_Row_Idx*/,
+        0 /*Src_Row_Idx*/,
+        0 /*Dst_Face_Idx*/,
+        0 /*Src_Face_Idx*/,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+}
+
+/**
  * @brief Clear STRIDE_NO_WRITE and the row mask on unpacker 0.
  *
  * The tiny tile path of @ref _llk_unpack_reduce_col_tilizeA_strided_init_ sets them. Left set, later unpacks skip the
