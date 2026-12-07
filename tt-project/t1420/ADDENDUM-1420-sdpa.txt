@@ -1,0 +1,16 @@
+ADDENDUM to RULE-1420.txt (departure 2: attention in chunks of the query rows). Written 2026-12-06 about 23:05 PST,
+before any frame of the 107-frame reference exists. The RULE is not changed.
+
+Test: tt-project/t1420/sdpa_test1420.py, blx04 CPU, torch 2.14.0+cpu, fp32, diffusers 0.40.0 of
+/home/smarton/fasth3/data/t1124/venv-ref. It takes `chunked_sdpa` out of ref1420.py as written and compares it with
+torch's scaled_dot_product_attention in one call on random tensors in the transformer's head layout (56 heads x 128).
+
+path                                  query rows  key rows  chunk rows  max abs difference  mean abs difference  mean abs output  bit-equal share
+direct                                1536        1536      195         9.1e-06             4.5e-09              0.244            98.7%
+direct                                1100        3072      97          7.4e-06             3.7e-09              0.211            98.9%
+diffusers dispatch, backend "native"  1536        1536      195         5.7e-07             3.7e-10              0.034            98.7%
+
+Read: the chunked call is the same arithmetic; the differences are float32 rounding (mean 2e-8 of the output's size),
+from torch splitting the matrix products differently. diffusers' native backend reaches the swapped function. A call
+with a mask goes to torch unchanged. Not tested here: the full-size call (33264+ rows), which one call cannot hold in
+memory (about 248 GB of scores); the run's log line "chunked attention: ..." names its shape and chunk count.

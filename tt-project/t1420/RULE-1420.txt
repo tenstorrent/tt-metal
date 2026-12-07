@@ -1,0 +1,66 @@
+RULE-1420: HyperFlow with the authors' code beside ours, hedgehog ex4, 4 s (FastH3 task 1420)
+Written 2026-12-06 about 22:45 PST, before any frame of any clip of this task was opened. Never rewritten:
+later facts go into ADDENDUM-1420-*.txt files with their own sha256.
+
+Question (user's words, verbatim, message id 3552): "We need to make sure our hyperflow is as sharp and
+flicker-free as nvidia". Shape (user's words, verbatim, message id 3556): "ok CPU is as good as nvidia, but
+let's compare the same shapes. let's say 4s."
+
+Request: hedgehog start-picture request ex4 (start picture ex4-first.png 1344x768, prompt ex4-prompt.txt), 4 s as
+serving renders it = 107 frames at 24 fps (sulphur ltx-server h3.py frames_for_length: round(4 * 24) = 96 snapped up
+to 17n+5), 1344x768, HyperFlow 8 forwards on base MiniMax-H3, seeds 44, then 42 and 43.
+
+Reference ("ref"): the authors' code (github.com/Video-Rebirth/hyperflow at 1dd2f342aba5 on the official Diffusers
+MiniMax-H3 modular pipeline, diffusers 0.40.0), run on blx04's CPU in fp32, dense attention (backend "native"), no
+step count passed (the grid is the file's). It is NOT a run on an NVIDIA GPU: no project box has one. The user's
+message id 3556 takes the CPU run as the stand-in. Departures from the authors' code, each recorded in the run's log:
+  1. the pipeline's 5 s lower length limit is lifted (min_duration -> 0), or 4 s cannot run;
+  2. attention is computed over the query rows in chunks (same arithmetic, less memory at once: 33264 tokens do not
+     fit otherwise); the equality test on a small tensor goes into an ADDENDUM;
+  3. the start noise is the one the ltx-rt tree's own noise call (draw_request_latents, origin/ltx-rt 74d30a3909cd)
+     makes for the seed on the host, handed to the pipeline in place of its own draw; the log says whether the
+     authors' own draw equals it;
+  4. fp32 on CPU where the authors' examples load bf16 on a GPU.
+
+Ours: a device HyperFlow clip of the same request, seed, 107 frames, 1344x768, 8 forwards, from the same start
+noise, on the ltx-rt tree (path, date, box and tree named in the table).
+
+Export: every clip in a pass line is encoded once, the same way: lossless frames -> libx264 preset veryfast, crf 17,
+x264 mbtree=0, yuv420p, 24 fps, no sharpen. Under each colour video a difference video: |frame - the one before|
+per colour channel, times 8, same encode. A clip that exists only in another export is named with its export and is
+a context row.
+
+Measures (the scripts of /home/smarton/chat-run, read only, run with python -I; copies in tt-project/t1420 change
+only the frame list, because the clip has 107 frames and the order asks for frame 96):
+  D8, D24, D96  head-fur detail: variance of the Laplacian of luma in the window BOX=100,330,320,240 MARGIN=16, as a
+                share of the start picture's same window (perframe.py);
+  FF            fur flicker on still pixels of that window, frames 24 to the end (perframe.py);
+  ST, LV        sign-text flicker (window 1150,300,192) and leaves flicker (window 0,270,192) from frame 24 on
+                (first.py);
+  L8, L24, L96  luma against the start picture on still pixels (dark.py).
+
+Pass lines, ours against ref, same seed (and on the mean over the seeds once all three exist; a verdict from one
+seed is labelled "one seed"):
+  P1 as sharp:        ours D8, D24 and D96 are each at least 0.95 x ref's.
+  P2 as flicker-free: ours FF, ST and LV are each at most 1.05 x ref's.
+  P3 luma:            ours L8, L24 and L96 are each within 2.0 grey levels of ref's.
+  P4 look:            the difference videos and 2x crops of the head-fur window at frames 8, 24 and 96 show what the
+                      numbers say. A number the pictures contradict is not quoted; that line reads "not decided".
+A missed line is reported with its numbers. "Ref is sharper or steadier than ours" is said only where P1 or P2 is
+missed; "ours is as sharp and as flicker-free" only where P1, P2 and P4 pass.
+
+Like with like: a pass or miss is given only between clips of the same request, seed, frame count, size, forwards
+and export. Context rows (numbers shown, no pass or miss): our device HyperFlow clips of another length (the 10 s
+clips in the records), the TT Console row (LightX2V 4 forwards as delivered: another model and export; three-seed
+means as last read in task 1414: fur detail 2.39 / 2.45 / 2.31, fur flicker 2.040, sign flicker 0.710), and the
+authors' published sample clips.
+
+Published clips (the authors' GPU output): listed with prompt, size, length and steps where the page gives them.
+Per clip, on the file as published: whole-frame sharpness = variance of the Laplacian of luma, mean over frames 8,
+24 and the middle frame; still-region flicker = mean |Y[i+1] - Y[i]| on still pixels (still: |blur(Y[24]) -
+blur(Y[8])| < 3, as perframe.py), i from 24 in steps of 4, given only where at least 20% of the frame is still
+(else "camera moves: no flicker number"). They are not our request, not our noise and not our export (web
+re-encodes): they say what the authors show, not how our request looks on their hardware.
+
+Not known unless a later ADDENDUM says otherwise: what an NVIDIA GPU makes of this request (bf16, the authors'
+attention kernels, Sol attention on or off). Nobody outside is asked.
