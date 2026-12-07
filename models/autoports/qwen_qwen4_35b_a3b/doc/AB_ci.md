@@ -68,7 +68,7 @@ Separate runs: workflow=benchmarks / evals (GPQA) / agentic (DeepSWE); release r
 | 8 | https://github.com/tenstorrent/agentic-models/actions/runs/47816730483 | agentic | old image | FAIL | | p05t05 disk |
 | 9 | https://github.com/tenstorrent/agentic-models/actions/runs/47817394932 | evals | old image | FAIL | | p05t05 disk |
 | 10 | https://github.com/tenstorrent/agentic-models/actions/runs/47817400159 | agentic (DeepSWE-4) | old image 5a36e1ea308, tti 1f6b9914 | DeepSWE 3/4 (75%; card 61.8) | 51 min | p04t05, warm start: healthy at 10.5 min (persistent volume). abs-module-cache-flags, httpx-streaming-json-iteration and ts-pattern-match-each solved; wasmi-trap-coredumps f2p 0/22: its prompt reached 172033 tokens > max_model_len 172032, so the agent exited. Mean 603 s per task |
-| 11 | https://github.com/tenstorrent/agentic-models/actions/runs/47818202849 | benchmarks | tt-metal c433b5e8f3b, am a5d420c7, tti 7774dfaa | PASS. 128/128 c1: TTFT 448 ms, 82.7 t/s/u, 64.5 tok/s (16-seat server, no buckets; local 153). 1-user decode 65-72 t/s/u from 128 to 131K ctx; served prefill 1550-3000 tok/s (32K 10.8 s, 131K 84.5 s; max_num_batched_tokens 2048); c16 prefill-heavy rows TPOT 160-760 ms | | p03t07. Full table: artifact reports_output/benchmarks. Perf row (tti e589a52a): theoretical 31 ms / 337 t/s/u (bf16, #5626) -> functional 308 ms / 33.7, complete 62 / 168.5: TTFT misses functional |
+| 11 | https://github.com/tenstorrent/agentic-models/actions/runs/47818202849 | benchmarks | tt-metal c433b5e8f3b, am a5d420c7, tti 7774dfaa | PASS. 128/128 c1: TTFT 448 ms, 82.7 t/s/u, 64.5 tok/s (16-seat server, no buckets; local 153). 1-user decode 65-72 t/s/u from 128 to 131K ctx; served prefill 1550-3000 tok/s (32K 10.8 s, 131K 84.5 s; max_num_batched_tokens 2048); c16 prefill-heavy rows TPOT 160-760 ms | | p03t07. Full table: artifact reports_output/benchmarks. Perf row (tti e589a52a): theoretical 31 ms / 337 t/s/u (bf16, #5626, ~560 GB/s) -> functional 308 ms / 33.7, complete 62 / 168.5: TTFT misses functional. Superseded 12-07: 512 GB/s roofline, see Perf targets |
 | 12 | https://github.com/tenstorrent/agentic-models/actions/runs/47818208647 | evals (GPQA-198, 131072 new tokens) | same | FAIL: device hang after 16 min of GPQA, no score | | p02t02. 13:56:52Z, 16 running, ~760 tok/s, prefill of new prompts mixed in. read_tokens TT_THROW cq_backing.cpp:299 (5 s op watchdog), engine dead. triage: device 2 NOC0 CB active on workers 5-2 (3,0), 15-7 (10,5), 11-10 (6,8), "NoC is likely hung" (5-2 = run A's GR S7 x-feed leader multicast signature; QMK_MCAST_SAFE). Excerpt: logs/ci_47818208647_hang_triage.txt |
 | 13 | https://github.com/tenstorrent/agentic-models/actions/runs/47836965338 | evals (GPQA-198) re-run | same image, tti 5c7658e8 (op watchdog 300 s) | FAIL at server start | | p02t02 again: TT_FATAL control_plane.cpp:1779 connected_eth_cores (boards left wedged by #12; nothing reset them). Fix: workflow board reset step, am 3d630911 |
 | 2 (late) | https://github.com/tenstorrent/agentic-models/actions/runs/47804860322 | benchmarks | old image 5a36e1ea308, am 00903087 | CANCELLED (by lead, old-image duplicate of #11) | | p04t07 |
@@ -137,6 +137,23 @@ Agentic-profile dry run alone (single leg, no new wiring needed):
 
 ## min_ram_gb (to be measured)
 min_ram_gb 96 (tti 6fa4d4eb / 91263657) was set from a host (p03t02 offers 109 GB), not from the model: UNMEASURED. The host-RAM sampler (am 7bdb4d3f: MemTotal - MemAvailable every 10 s, peak and start value printed when Run tests ends) first runs in the DeepSWE-113 shards (am 8a60630c; server + 8 agent/verifier containers, the heaviest load). Rule: min_ram_gb = ceil(1.15 x max over the shards of (peak - start)); above 109 GB p03t02 drops out until rebooted. Runs before 7bdb4d3f (#14, #19, benchmarks 47847381192) logged no RAM reading beyond setup_host's free RAM at start.
+
+## Perf targets (perf row in tti model_performance_reference.json)
+One gated point, 128/128 at 1 user (tti#5626 method). Roofline at 512 GB/s per chip, the nominal per-chip DRAM
+bandwidth (QB2 hardware notes: 512 GB/s nominal, best sustained ~475-480). The other P300X2 rows use ~560 GB/s; this row
+is deliberately not on that convention (user decision, 2026-12-07; tti qwen4-ab-profiles 7842b36f, also qwen4-ab b0a0d850,
+-262k 7291a221, -deepswe-full 60cb73e3).
+- decode: 1.66 GB per chip / 512 GB/s = 3.25 ms -> theoretical 308 t/s/u; TTFT: 17.3 GB per chip / 512 = 33.7 ms -> 34 ms.
+
+| tier | TTFT | tok/s/user |
+|---|---|---|
+| theoretical | 34 ms | 308 |
+| functional (10x TTFT, 10% decode) | <= 340 ms | >= 30.8 |
+| complete (2x TTFT, 50% decode) | <= 68 ms | >= 154 |
+| measured (target, tolerance 0.3; run 47847381192, 19dab245412, no buckets) | 480.5 ms | 82.6 |
+
+Gaps: decode complete needs >= 154 t/s/u (local bk_final 169.3 at 1 user on the 16-seat server: would pass once CI
+shows it); TTFT functional needs <= 340 ms (CI 480.5 ms; local 0.45 s on bk_final).
 
 ## Running in Shield (tt-shield "On dispatch")
 
