@@ -393,7 +393,9 @@ def run_diag(
             test_phase,
             "tests",
             FAIL,
-            lambda: run_tests(tt_metal_path, plan.tests, test_phase, dry_run, logs_dir, skip_reset=skip_reset, gddr_mbytes=gddr_mbytes),
+            lambda: run_tests(
+                tt_metal_path, plan.tests, test_phase, dry_run, logs_dir, skip_reset=skip_reset, gddr_mbytes=gddr_mbytes
+            ),
         )
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)

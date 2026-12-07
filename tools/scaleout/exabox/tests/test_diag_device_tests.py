@@ -273,6 +273,8 @@ class TestDidtRunnerGrading(unittest.TestCase):
         self.assertLess(time.time() - start, 60)
         self.assertEqual(check.status, FAIL)
         self.assertIn("timeout after 1 s", check.details)
+
+
 class TestGddrMbytes(unittest.TestCase):
     run_fake = TestGtestGrading.run_fake
 
