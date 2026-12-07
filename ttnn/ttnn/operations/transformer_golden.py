@@ -1859,6 +1859,27 @@ def _fused_recurrent_gdn_time_ns(heads, kt, vt, tokens, nv, cores, units_on_core
     return max(core, 2000 + state_tiles * 25)
 
 
+def _fused_recurrent_gdn_unit_l1_bytes(kt, vs, s_nbuf, bf16_out, bf16_in, blk_page_bytes):
+    """The L1 bytes of one unit's CBs, as the op's factory allocates them (gdn_decode_cb::unit_l1_bytes): fp32 tiles of
+    4096 B (32x32) and 2048 B (16x32, 32x16), the per-token CBs double-buffered."""
+    kvs = kt * vs
+    return (
+        2 * kt * (2048 + 2048 + 4096)  # qk16, kT16, qcol32
+        + 2 * vs * 2048  # v16
+        + 2 * (4096 + 2048)  # gcol32, bcol16
+        + s_nbuf * kvs * 4096  # S
+        + 3 * 4096  # ones32, zero32, ecol32
+        + 3 * 2048  # craw16, ebc16, ncol16
+        + vs * 2048  # u16
+        + 2 * kvs * 4096  # s2, s3
+        + 2 * vs * 2048  # out16
+        + (vs * 2 * 32 if bf16_out else 0)  # obf16
+        + 2 * kvs * 4096  # state_out
+        + (((2 * kt + vs) * 2 + 2) * 64 if bf16_in else 0)  # raw64
+        + blk_page_bytes
+    )
+
+
 def fused_recurrent_gated_delta_rule_geometry_golden(
     *,
     batch_size,
@@ -1869,13 +1890,14 @@ def fused_recurrent_gated_delta_rule_geometry_golden(
     key_dim=None,
     num_slices=None,
     units_per_core=None,
+    l1_size=None,
 ):
     """Python mirror of ttnn.transformer.fused_recurrent_gated_delta_rule_geometry: the geometry the op resolves for a
     call. grid_size is (x, y) or an object with x and y; num_slices and units_per_core are the program config's fields
-    (None: the op's pick). A unit is (b, hv, s): unit u = (b * HV + hv) * NV + s. The N = B * HV * NV units are
-    balanced over the cores 0 .. C - 1 in order, and core c is the core at (c // grid_y, c % grid_y). Returns a dict
-    with the geometry's fields, core_units (the (first unit, unit count) of every core) and units (the (b, hv, s) of
-    every unit)."""
+    (None: the op's pick); l1_size is a core's L1 for buffers, which the pick's slices must fit (None: not checked).
+    A unit is (b, hv, s): unit u = (b * HV + hv) * NV + s. The N = B * HV * NV units are balanced over the cores
+    0 .. C - 1 in order, and core c is the core at (c // grid_y, c % grid_y). Returns a dict with the geometry's
+    fields, core_units (the (first unit, unit count) of every core) and units (the (b, hv, s) of every unit)."""
     grid_x, grid_y = (grid_size.x, grid_size.y) if hasattr(grid_size, "x") else grid_size
     key_dim = value_dim if key_dim is None else key_dim
     if min(batch_size, num_value_heads, num_tokens, grid_x, grid_y) < 1:
@@ -1909,12 +1931,25 @@ def fused_recurrent_gated_delta_rule_geometry_golden(
         units, cores = heads * nv, cores_of(nv)
         return _fused_recurrent_gdn_time_ns(heads, kt, vt, tokens, nv, cores, -(-units // cores))
 
-    # The op's pick: the lowest estimate at one token among the slice counts that fit; a tie goes to the smaller NV.
+    def fits_l1(nv):
+        # The largest buffers the call can take: a bf16 input and output, and the ring's index page.
+        s_nbuf = 2 if -(-(heads * nv) // cores_of(nv)) > 1 else 1
+        blk_page_bytes = -(-(heads * 4) // 64) * 64
+        return (
+            l1_size is None
+            or _fused_recurrent_gdn_unit_l1_bytes(kt, vt // nv, s_nbuf, True, True, blk_page_bytes) <= l1_size
+        )
+
+    # The op's pick: the lowest estimate at one token among the slice counts that fit the grid and L1; a tie goes to
+    # the smaller NV. When none fits L1, the most slices that fit the grid.
     nv = 1 if num_slices is None else num_slices
     if num_slices is None:
-        for candidate in (2, 4):
-            if vt % candidate == 0 and cores_of(candidate) <= grid_cores and time_of(candidate, 1) < time_of(nv, 1):
-                nv = candidate
+        fit_grid = [c for c in (1, 2, 4) if vt % c == 0 and cores_of(c) <= grid_cores]
+        fit = [c for c in fit_grid if fits_l1(c)]
+        if fit:
+            nv = min(fit, key=lambda c: (time_of(c, 1), c))
+        elif fit_grid:
+            nv = fit_grid[-1]
     n = heads * nv
     c = cores_of(nv)
     if c > grid_cores:

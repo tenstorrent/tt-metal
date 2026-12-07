@@ -131,7 +131,8 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     add_cb(cb::v16, Vs, cb::token_cb_nbuf);
     add_cb(cb::gcol32, 1, cb::token_cb_nbuf);
     add_cb(cb::bcol16, 1, cb::token_cb_nbuf);
-    add_state_cb(cb::state_S, kvs, attrs.units_per_core > 1 ? cb::state_S_nbuf : 1u);
+    const uint32_t state_S_nbuf = attrs.units_per_core > 1 ? cb::state_S_nbuf : 1u;
+    add_state_cb(cb::state_S, kvs, state_S_nbuf);
     add_cb(cb::ones32, 1);
     add_cb(cb::zero32, 1);
     // compute -> compute (c_10 r16 and c_12 ccol32 are not allocated: the fused read+vector pass keeps r in DEST
@@ -181,6 +182,12 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     for (const auto& c : desc.cbs) {
         cb_bytes += c.total_size;
     }
+    const bool out_bf16 = outputs[0].dtype() == tt::tt_metal::DataType::BFLOAT16;
+    TT_FATAL(
+        cb_bytes == cb::unit_l1_bytes(Kt, Vs, state_S_nbuf, out_bf16, any_bf16, blk_page_bytes),
+        "fused_recurrent_gated_delta_rule: the CBs take {} B, and the plan the op's pick uses counts {} B",
+        cb_bytes,
+        cb::unit_l1_bytes(Kt, Vs, state_S_nbuf, out_bf16, any_bf16, blk_page_bytes));
     TT_FATAL(
         cb_bytes <= tt::tt_metal::hal::get_max_worker_l1_unreserved_size(),
         "fused_recurrent_gated_delta_rule: one unit's buffers take {} B of L1 and a core has {} B: K {} with V / "

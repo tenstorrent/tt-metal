@@ -17,8 +17,10 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 #include "device/fused_recurrent_gated_delta_rule_device_operation.hpp"
+#include "device/kernels/fused_recurrent_gdn_cb.hpp"
 #include "device/kernels/fused_recurrent_gdn_units.hpp"
 
 #include "ttnn/device.hpp"
@@ -81,7 +83,8 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
     uint32_t num_tokens,
     uint64_t grid_x,
     uint64_t grid_y,
-    const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
+    const std::optional<FusedRecurrentGdnProgramConfig>& program_config,
+    std::optional<uint64_t> l1_bytes) {
     TT_FATAL(
         batch_size >= 1 && num_value_heads >= 1 && num_tokens >= 1 && grid_x >= 1 && grid_y >= 1,
         "{}: the batch, the value heads, the tokens and the grid must be at least 1, got B {} HV {} T {} grid {}x{}",
@@ -133,15 +136,32 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         const uint32_t c = cores_of(nv);
         return predicted_time_ns(heads, Kt, Vt, tokens, nv, c, gdn_decode_units::busiest_core_units(n, c));
     };
-    // The op's pick of NV: the lowest estimate at one token among the slice counts that fit; a tie goes to the
-    // smaller NV. The estimate is fitted at one token, and the measured picks at more tokens are the same.
+    // A unit's buffers at NV slices, the largest the call can take: a bf16 input and output, and the ring's index page
+    // (B * HV int32, DRAM-aligned).
+    const auto fits_l1 = [&](uint32_t nv) {
+        const uint32_t n = heads * nv;
+        const uint32_t s_nbuf =
+            gdn_decode_units::busiest_core_units(n, cores_of(nv)) > 1 ? gdn_decode_cb::state_S_nbuf : 1u;
+        const uint64_t blk_page_bytes = (uint64_t{heads} * 4 + 63) / 64 * 64;
+        return !l1_bytes || gdn_decode_cb::unit_l1_bytes(Kt, Vt / nv, s_nbuf, true, true, blk_page_bytes) <= *l1_bytes;
+    };
+    // The op's pick of NV: the lowest estimate at one token among the slice counts that fit the grid and L1; a tie goes
+    // to the smaller NV. The estimate is fitted at one token, and the measured picks at more tokens are the same. When
+    // no count fits L1, the most slices that fit the grid (the smallest buffers), and the factory reports the size.
     uint32_t NV = num_slices.value_or(1);
     if (!num_slices) {
-        for (const uint32_t nv : {2u, 4u}) {
-            if (Vt % nv == 0 && cores_of(nv) <= grid_cores && time_of(nv, 1) < time_of(NV, 1)) {
-                NV = nv;
+        std::optional<uint32_t> best;
+        std::optional<uint32_t> most_slices;
+        for (const uint32_t nv : {1u, 2u, 4u}) {
+            if (Vt % nv != 0 || cores_of(nv) > grid_cores) {
+                continue;
+            }
+            most_slices = nv;
+            if (fits_l1(nv) && (!best || time_of(nv, 1) < time_of(*best, 1))) {
+                best = nv;
             }
         }
+        NV = best.value_or(most_slices.value_or(1));
     }
     const uint32_t N = heads * NV;
     const uint32_t C = cores_of(NV);
@@ -370,8 +390,8 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     }
     // The geometry, with the program config's rules.
     const auto grid = dev->compute_with_storage_grid_size();
-    const FusedRecurrentGdnGeometry geo =
-        resolve_fused_recurrent_gdn_geometry(B, HV, K, d.V, T, grid.x, grid.y, config);
+    const FusedRecurrentGdnGeometry geo = resolve_fused_recurrent_gdn_geometry(
+        B, HV, K, d.V, T, grid.x, grid.y, config, tt::tt_metal::hal::get_max_worker_l1_unreserved_size());
     const auto kernel_cfg = init_device_compute_kernel_config(
         dev->arch(),
         compute_kernel_config,
