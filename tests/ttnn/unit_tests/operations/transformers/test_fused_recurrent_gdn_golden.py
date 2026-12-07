@@ -328,6 +328,20 @@ def test_geometry_cost_model_tracks_the_measurements(case, measured_us):
     assert abs(predicted_us - measured_us) <= 0.15 * measured_us, f"predicted {predicted_us:.2f} us"
 
 
+# Wide V: the first-unit term of the estimate is negative past Vs = 32, and the DRAM bound is the estimate. The helper
+# and the mirror agree on it and on the pick (V 1088: whole heads, 34 V tiles a unit).
+@pytest.mark.parametrize("value_dim, num_slices", [(1056, None), (1056, 1), (1088, None), (1088, 1), (1088, 2)])
+def test_geometry_wide_value_dim(value_dim, num_slices):
+    """The helper's estimate and pick equal the mirror's when the model's first-unit term is negative."""
+    kwargs = dict(batch_size=1, num_value_heads=1, value_dim=value_dim, key_dim=32)
+    geo = helper(**kwargs, grid_size=ttnn.CoreCoord(11, 10), program_config=Config(num_slices=num_slices))
+    ref = mirror(**kwargs, grid_size=(11, 10), num_slices=num_slices)
+    assert geo.num_slices == ref["num_slices"]
+    assert geo.predicted_time_ns == ref["predicted_time_ns"] < 10**6
+    if num_slices is None and value_dim == 1088:
+        assert geo.num_slices == 1
+
+
 RULES = [
     ("num_slices", dict(num_slices=3), r"num_slices must be 1, 2 or 4"),
     ("num_slices divides", dict(value_dim=96, num_slices=2), r"must divide V / 32"),

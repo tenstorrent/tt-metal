@@ -33,7 +33,8 @@ constexpr const char* kOp = "fused_recurrent_gated_delta_rule";
 
 // The cost model: the program's device time in ns for `heads` heads of Kt x Vt state tiles, T tokens, NV slices per
 // head on C cores, U units on the busiest core. Integer arithmetic, so the Python mirror gives the same number.
-// Fitted on a P100 (fp32 inputs, the state in DRAM, 6 to 384 heads, one to twelve units per core):
+// Fitted on a P100 (fp32 inputs, the state in DRAM, 6 to 384 heads, one to twelve units per core, Vs 1 to 4); outside
+// that range it is a guess:
 //   a core's first unit and token      4000 + 3150 Vs - 100 Vs^2   Vs = Vt / NV, the unit's V tile columns
 //   each later token                   2950 + 1420 Vs
 //   each later unit's first token      3000 + 1100 Vs
@@ -43,15 +44,19 @@ constexpr const char* kOp = "fused_recurrent_gated_delta_rule";
 // Splitting a head shortens a core's compute, but the head's state bytes stay and every core adds traffic, so the
 // largest NV is not always the fastest: at one token four slices win up to 72 cores, and two wherever they fit.
 uint64_t predicted_time_ns(uint64_t heads, uint64_t Kt, uint64_t Vt, uint64_t T, uint64_t NV, uint64_t C, uint64_t U) {
-    const uint64_t Vs = Vt / NV;
-    const uint64_t first = 4000 + 3150 * Vs - 100 * Vs * Vs;
-    const uint64_t later_token = 2950 + 1420 * Vs;
-    const uint64_t later_unit = 3000 + 1100 * Vs;
-    const uint64_t state_tiles = heads * Kt * Vt;
-    const uint64_t core =
-        first + (T - 1) * later_token + (U - 1) * (later_unit + (T - 1) * later_token) + state_tiles * 25 / 2 + 75 * C;
-    const uint64_t dram = 2000 + state_tiles * 25;
-    return std::max(core, dram);
+    // Signed: the first-unit term goes negative past Vs = 32 (the model is fitted at Vs up to 4), and the DRAM bound,
+    // at least 2000, is taken before the result turns unsigned, as in the mirror.
+    const auto Vs = static_cast<int64_t>(Vt / NV);
+    const int64_t first = 4000 + 3150 * Vs - 100 * Vs * Vs;
+    const int64_t later_token = 2950 + 1420 * Vs;
+    const int64_t later_unit = 3000 + 1100 * Vs;
+    const auto state_tiles = static_cast<int64_t>(heads * Kt * Vt);
+    const auto t = static_cast<int64_t>(T);
+    const auto u = static_cast<int64_t>(U);
+    const int64_t core = first + (t - 1) * later_token + (u - 1) * (later_unit + (t - 1) * later_token) +
+                         state_tiles * 25 / 2 + 75 * static_cast<int64_t>(C);
+    const int64_t dram = 2000 + state_tiles * 25;
+    return static_cast<uint64_t>(std::max(core, dram));
 }
 
 }  // namespace
