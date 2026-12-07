@@ -264,6 +264,31 @@ TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=3 PI05_NUM_DENOISE_STEPS=5 \
 | **5 steps** | 35.76 ms | 41.11 ms |
 | **10 steps** | 50.13 ms | 56.93 ms |
 
+#### Single Chip BH, e2e trace + 2CQ (openpi `pi05_libero`, horizon 10)
+
+The same test runs the upstream openpi `pi05_libero` checkpoint (the one used for LIBERO with
+`--action-horizon 10 --state-in-prompt false`); `action_horizon` is read from the checkpoint's
+`config.json`, so only `PI05_CHECKPOINT_DIR` changes. Convert it from
+`gs://openpi-assets/checkpoints/pi05_libero` the same way as `pi05_base`
+(`--config_name pi05_libero --precision bfloat16`). Measured on one chip of a 32-chip BH Galaxy,
+production env, 2-camera runs with `PI0_VLM_CHUNK_SIZE=768`. On this host `pi05_base` runs 2–4%
+slower than the table above (36.45 / 42.58 / 51.58 / 59.01 ms), so compare against those:
+
+```bash
+source models/experimental/pi0_5/p150/common/pi05_production.env
+export PI05_CHECKPOINT_DIR=<path>/pi05_libero_upstream
+TT_VISIBLE_DEVICES=0 PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768 PI05_NUM_DENOISE_STEPS=5 \
+  python_env/bin/pytest -sq models/experimental/pi0_5/p150/tests/perf/test_perf_ttnn_full_e2e_trace_2cq.py
+```
+
+| Denoise steps | 2 cameras | 3 cameras |
+|---|---|---|
+| **5 steps** | 33.35 ms | 39.72 ms |
+| **10 steps** | 45.28 ms | 53.00 ms |
+
+Horizon 10 pads the action suffix to one tile (32 rows) instead of two (64), so every denoise
+step is cheaper: 7–9% faster than `pi05_base` on the same host at 5 steps, 10–12% at 10 steps.
+
 #### Single Chip p150a, e2e trace + 2CQ (openpi `pi05_base`, horizon 50)
 
 Standalone **p150a** (host: AMD Ryzen 9 7900X), checkpoint converted from
@@ -333,10 +358,42 @@ TT_VISIBLE_DEVICES=0 python_env/bin/pytest -sq \
 ```
 
 Component PCC clears 0.99 (siglip 0.9950, prefix 0.99998, suffix 0.99987, paligemma
-0.9994). Full-model e2e is **0.9259** (10 steps, gated at 0.92) — bf16/bf8 compute precision
-propagated through the 50-token bidirectional suffix and the Euler loop (uniform, no
-tile-seam artifact), a lower ceiling than the horizon-10 `pi05_libero` path the 0.99 gate
-was tuned for. `PI0_WEIGHTS_BF16=1` lifts it to ~0.978 (5 steps) at a ~60% latency cost.
+0.9994). Full-model e2e is **0.9259** (10 steps, gated at 0.92). `PI0_WEIGHTS_BF16=1` lifts
+it to ~0.978 (5 steps) at a ~60% latency cost.
+
+The same tests with the upstream openpi `pi05_libero` checkpoint (horizon 10; set
+`PI05_CHECKPOINT_DIR` to it, nothing else changes), measured on one chip of a BH Galaxy:
+
+| Test | `pi05_base` (horizon 50, same host) | `pi05_libero` (horizon 10) |
+|---|---|---|
+| **Full model e2e** (10 steps, 2 cams) | 0.9263 | **0.9966** |
+| SigLIP vision tower | 0.9942 | 0.9974 |
+| Prefix language embedding | 0.99998 | 0.99998 |
+| Suffix embed_actions / full embed_suffix | 0.99987 | 0.99980 |
+| Suffix project_output | 0.9992 | 0.9967 |
+| PaliGemma embed_image | 0.9993 | 0.9997 |
+| PaliGemma VLM block 0 | 0.9976 | 0.9984 |
+
+Why `pi05_base` e2e sits at ~0.93 when every component is ≥0.99 (from a diagnostic that runs
+torch fp32, torch bf16 and TTNN from the same inputs and the same `x_0`):
+
+- **The test compares a small residual.** On random images/tokens `pi05_base` predicts actions
+  with std ≈ 0.07 out of `x_0` with std ≈ 1, so the output is a near-cancellation of the noise
+  by the integrated velocity. The velocity itself matches torch to PCC ≥ 0.9997; the same
+  absolute error is a few percent of the tiny residual. Component tests compare full-scale
+  activations and never see this. The result depends on the inputs: the test's seed is the
+  worst of five tried (other seeds 0.97–0.995).
+- **It is not bf16 activations or bf8 weights, and it does not build up over the Euler loop.**
+  torch with bf16 activations scores 0.9999; torch with weights round-tripped through
+  `bfloat8_b` exactly as TTNN stores them scores 0.9995; 1 step scores lower (0.84) than 10
+  steps (0.96).
+- **The device-side contributor is bf16 accumulation in matmul.** The attention QKV/O-projection
+  config (`compute_kernel_config_hifi2` in `tt/ttnn_gemma.py`) uses `fp32_dest_acc_en=False`;
+  isolated, those matmuls show a consistent positive mean error (~2e-3) that adds up across
+  layers instead of averaging out, and TTNN's action std shrinks (0.053 vs 0.072). Forcing
+  `fp32_dest_acc_en=True` on every compute config improves all five seeds tested (mean 0.982 →
+  0.992); HiFi4 adds nothing on top. Part of the gap on the test's seed is still unexplained.
+  `PI0_EXPERT_MM_LOFI=1` scores higher (0.987) because LoFi's own bias partly cancels this one.
 
 ---
 
