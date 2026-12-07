@@ -23,3 +23,14 @@ State at 14:45 PST 12-07 (run 5323).
 - Not in these clips: serving's export on stream clips (temporal filter, luma sharpen, frame 0 pinned). No arm is the
   model card's recipe (8 small + learned upscale + 3 refines with LCM).
 - Data folder ledger entry: #7980 (ends 12-10 14:23 PST; undo `rm -rf /home/smarton/fasth3/data/t1460`).
+
+## 14:40 PST 12-07 (run 5323): handed off waiting
+- Dry run of post1460.sh on task 1448's clips: rc 0 (rows, join sheets, steps sheet, three joined videos of about
+  210 MB each); its data folder is removed. post1460.sh is in place, so seq1460.sh runs it when job 678 ends.
+- Job 678 was third in blx04's broker line (behind 673, 675, 676) at 14:38 PST.
+- On wake: `cat tt-project/t1460/seq-chain.done` (want "chain rc=0 post rc=0"); if the job stopped or failed, quote the
+  last 20 lines of /var/log/tt-device-broker/2026-12-07_222443_678.log and its first error line; if post rc is not 0,
+  read tt-project/t1460/post-chain.log and rerun `ttp detach post1460 -- bash tt-project/t1460/post1460.sh chain`.
+  Then: start scoring of clip 1 of R and S (`fasth3-score --exabox <clips>/srv-fafl-10-f3-eu-s44-c1-raw.mp4 ...`),
+  head -c 3000 of ROWS-chained.txt, look at join1..3.png and steps.png (4 sheets; 1 of 6 was used on pose.png in run
+  5323, a new run has its own 6), rows post, sulphur note, delete the .yuv, du -sh, o569 receipt.
