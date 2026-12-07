@@ -77,10 +77,28 @@ def get_valid_tile_dimensions_pack_l1_acc(tilize):
     return [[32, 32], [16, 32]]
 
 
+PACK_L1_ACC_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+]
+
+
+def get_pack_l1_acc_dest_acc(formats):
+    """Float32 in and out only with ``dest_acc=Yes``.
+
+    Production accumulates Float32 partials in a 32-bit Dest. At
+    ``dest_acc=No`` Float32 would be promoted to a 16-bit Dest, which is not
+    that configuration.
+    """
+    if formats.input_format == DataFormat.Float32:
+        return [DestAccumulation.Yes]
+    return [DestAccumulation.No, DestAccumulation.Yes]
+
+
 # Shared with perf_pack_l1_acc.py so the two sweeps stay aligned.
 PACK_L1_ACC_SWEEP = dict(
-    formats=InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    formats=PACK_L1_ACC_FORMATS,
+    dest_acc=get_pack_l1_acc_dest_acc,
     l1_acc=[L1Accumulation.No, L1Accumulation.Yes],
     tilize=get_valid_tilize_datacopy,
     tile_dimensions=get_valid_tile_dimensions_pack_l1_acc,
