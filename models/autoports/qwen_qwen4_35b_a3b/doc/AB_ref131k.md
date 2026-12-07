@@ -50,3 +50,10 @@
   port's own response 97.1 % (NLL 0.22), i.e. the fp32 model at 131K agrees with the port's greedy text; on the sampled
   user-text prompt positions 38.8 % (fp32 argmax is <|endoftext|> at 25-40 % of them, at every range 32K-131K; A's
   long2 / long3 references show the same at 2-32K: a chat model does not model user text, so those rows are noisy).
+- 13:40Z: **v1 emulation done** (p05t05: prompt 7365 s at 14 threads, resume 288 s), copied to
+  /home/ubuntu/bringup/ref_ab/v1/long131_dense8_exp8_gr16.pt. v1 vs fp32 on long131 (reference/accuracy/score.py):
+  response (assistant, n 2048) KL 0.0092 / p95 0.045 / top-1 97.17 %; prompt user text (n 255) KL 0.667 / p95 3.26 /
+  top-1 77.65 % (32768-65536: 0.625 / 77.65 %, n 85). So the v1-rule bounds on this text: response KL <= 0.0292,
+  top-1 >= 95.67 %; prompt 32768-131200 KL <= 0.834, top-1 >= 76.15 %. (A's v1 on 32K texts: long2 0.0073 / 97.07 %,
+  long3 0.0096 / 96.46 %: the response row at 131K is in the same range, i.e. weight quantization costs no more at
+  131K than at 32K.) The response row is checked against both rules (long rule from the same job's short pooled).
