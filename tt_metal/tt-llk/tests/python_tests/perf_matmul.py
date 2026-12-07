@@ -10,6 +10,7 @@ from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
     DestAccumulation,
     DestSync,
+    Transpose,
 )
 from helpers.matmul_sweep import dest_corner_mn, generate_tile_dims, matmul_fits_l1
 from helpers.param_config import (
@@ -18,9 +19,26 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
 from helpers.stimuli_config import StimuliConfig
-from test_matmul import matmul_parameters
+from helpers.test_variant_parameters import (
+    CRK_TILE_DIMM,
+    DEST_INDEX,
+    DEST_SYNC,
+    IN_TILE_DIMS,
+    LOOP_FACTOR,
+    MATH_FIDELITY,
+    MATMUL_ROW_MOP,
+    NUM_BLOCKS,
+    NUM_FACES,
+    NUM_TILES_IN_BLOCK,
+    PARTIAL_FACE,
+    THROTTLE_LEVEL,
+    TILE_COUNT,
+    UNPACK_TRANS_FACES,
+    UNPACK_TRANS_WITHIN_FACE,
+)
 
 # Long K only: perf_math_matmul times kt 1 and 4 through the same kernel. kt=32 is
 # perf-only, and only the shapes whose matrices fit in L1 are swept.
@@ -128,16 +146,31 @@ def test_perf_matmul(
             [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
         )
     )
-    templates, runtimes = matmul_parameters(
-        math_fidelity, dest_sync, matmul_dims, loop_factor=64
-    )
-
+    # matmul_test.cpp also reads the dest index, block, tile-shape and partial-face params; the report has no
+    # columns for them, so they stay compile-only. Parameters with one value per variant are templates.
     configuration = PerfConfig(
         "sources/matmul_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
-        templates=templates,
-        runtimes=runtimes,
+        templates=[
+            MATH_FIDELITY(math_fidelity),
+            DEST_SYNC(dest_sync),
+            THROTTLE_LEVEL(),
+            compile_only(MATMUL_ROW_MOP()),
+            LOOP_FACTOR(64),
+            UNPACK_TRANS_FACES(Transpose.No),
+            NUM_FACES(),
+            compile_only(DEST_INDEX()),
+            compile_only(PARTIAL_FACE()),
+            compile_only(IN_TILE_DIMS()),
+            compile_only(NUM_BLOCKS()),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+            compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
+            compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
+            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
+        ],
         variant_stimuli=StimuliConfig(
             None,
             formats.input_format,

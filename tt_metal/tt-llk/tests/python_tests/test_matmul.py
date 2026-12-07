@@ -106,35 +106,6 @@ ALL_MATMUL_COMBINATIONS = generate_format_aware_matmul_combinations(
 MATMUL_AXIS_NAMES = ("formats", "dest_acc", "ct_dim", "rt_dim", "kt_dim")
 
 
-def matmul_parameters(math_fidelity, dest_sync, matmul_dims, loop_factor):
-    """Templates and runtimes of matmul_test.cpp, shared by test_matmul and perf_matmul.
-
-    The kernel also reads the dest index, block, tile-shape and partial-face params; perf_matmul's
-    report has no columns for them, so they stay compile-only. Parameters with one value per variant
-    are templates, so the kernel sees them as constants.
-    """
-    templates = [
-        MATH_FIDELITY(math_fidelity),
-        DEST_SYNC(dest_sync),
-        THROTTLE_LEVEL(),
-        compile_only(MATMUL_ROW_MOP()),
-        LOOP_FACTOR(loop_factor),
-        UNPACK_TRANS_FACES(Transpose.No),
-        NUM_FACES(),
-        compile_only(DEST_INDEX()),
-        compile_only(PARTIAL_FACE()),
-        compile_only(IN_TILE_DIMS()),
-        compile_only(NUM_BLOCKS()),
-    ]
-    runtimes = [
-        TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
-        compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
-        compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
-        CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
-    ]
-    return templates, runtimes
-
-
 @parametrize(
     math_fidelity=ALL_MATH_FIDELITIES,
     **flat_axes(MATMUL_AXIS_NAMES, ALL_MATMUL_COMBINATIONS),
@@ -197,14 +168,31 @@ def test_matmul(
         tilized_A = src_A
         tilized_B = src_B
 
-    templates, runtimes = matmul_parameters(
-        math_fidelity, DestSync.Half, matmul_dims, loop_factor=1
-    )
+    # The kernel also reads the dest index, block, tile-shape and partial-face params; the perf report has no
+    # columns for them, so they stay compile-only. Parameters with one value per variant are templates.
     configuration = TestConfig(
         "sources/matmul_test.cpp",
         formats,
-        templates=[*templates, PERF_RUN_TYPE(PerfRunType.L1_TO_L1)],
-        runtimes=runtimes,
+        templates=[
+            MATH_FIDELITY(math_fidelity),
+            DEST_SYNC(DestSync.Half),
+            THROTTLE_LEVEL(),
+            compile_only(MATMUL_ROW_MOP()),
+            LOOP_FACTOR(1),
+            UNPACK_TRANS_FACES(Transpose.No),
+            NUM_FACES(),
+            compile_only(DEST_INDEX()),
+            compile_only(PARTIAL_FACE()),
+            compile_only(IN_TILE_DIMS()),
+            compile_only(NUM_BLOCKS()),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+            compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
+            compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
+            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
+        ],
         variant_stimuli=StimuliConfig(
             tilized_A.flatten(),
             formats.input_format,
