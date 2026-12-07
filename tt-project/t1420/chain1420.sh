@@ -51,7 +51,7 @@ render() {  # <seed>: one render, one retry
     began=$(date +%s); told=
     WAIT_MEM=1 "$T/refrun1420.sh" "$seed" >> "$D/$name.log" 2>&1 &
     ARM=$!
-    note "task #1420: CPU reference of HyperFlow with the authors' code started (try $try): hedgehog ex4, seed $seed, 107 frames (4 s), 1344x768, 8 forwards, fp32 on blx04's CPU, 8 threads; $(count "$seed") forwards on disk; log $D/$name.log ($(now))"
+    note "task #1420: CPU reference of HyperFlow with the authors' code started (try $try): hedgehog ex4, seed $seed, 107 frames (4 s), 1344x768, 8 forwards, fp32 on blx04's CPU, ${REF_THREADS:-12} threads on CPUs ${REF_CPUS:-48-63}; $(count "$seed") forwards on disk; log $D/$name.log ($(now))"
     while kill -0 "$ARM" 2>/dev/null; do
       sleep 30
       units "$seed"
@@ -61,7 +61,7 @@ render() {  # <seed>: one render, one retry
           f1=$1; idx=$2; told=1
           left=$(( (8 - idx) * f1 + 3 * 3600 ))  # the forwards left, then about 3 h for the two decodes and the export
           end=$(( $(date +%s) + left ))
-          note "ROWS ref-s$seed projected: forward $idx of 8 of the seed-$seed CPU reference (107 frames, 1344x768, authors' code, fp32, 8 threads on shared cores) took $f1 s; the $((8 - idx)) forwards left and about 3 h of decode project the clip to $(at $end). $(free_gb) GB of host memory available. No frame exists yet: no number ($(now))"
+          note "ROWS ref-s$seed projected: forward $idx of 8 of the seed-$seed CPU reference (107 frames, 1344x768, authors' code, fp32, ${REF_THREADS:-12} threads on shared CPUs ${REF_CPUS:-48-63}) took $f1 s; the $((8 - idx)) forwards left and about 3 h of decode project the clip to $(at $end). $(free_gb) GB of host memory available. No frame exists yet: no number ($(now))"
         fi
       fi
       if [ $(( $(date +%s) - last_note )) -ge 6000 ]; then
