@@ -115,4 +115,5 @@ On an L1 double-bit error (or an unexpected IRQ 3), the BRISC handler writes `l1
 `MEM_L1_ECC_HALT_BASE`: the tile record header, then `ECC_CTRL`, the L1 error counts, both last-error words and the
 program ID. It stops NCRISC, which may be writing through the command buffer the message uses, then sends the PMM
 message `arc_pmm_prepare_message()` prepares and spins. The host handler checks that the event came from a Tensix core,
-reads the whole record from it and reports the error with its location and program. The next device open releases the BRISC and restarts NCRISC.
+reads the whole record from it and reports the error with its location and program. The next device open releases the
+BRISC and restarts NCRISC.
