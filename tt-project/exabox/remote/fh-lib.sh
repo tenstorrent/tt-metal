@@ -24,8 +24,11 @@ FH_NODES="bh-glx-120-a07u08 bh-glx-120-a07u02"
 # job once the pre-check passed (.fit), and everything else only once cleared (.ok). bh-glx-110-a09u08 is also a
 # fallback node (below): it now takes our jobs only once cleared, like every node beyond the first two.
 # 18:25 PST 11-27, task #878: five more nodes idle now and not tested before (bh-glx-120-b05u02 is in bh_wan_machines).
-FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08 bh-glx-110-a08u14 bh-glx-110-c04u02 bh-glx-110-a09u08 bh-glx-110-a08u20 bh-glx-110-a07u08 bh-glx-110-a02u14 bh-glx-120-b09u08 bh-glx-110-c02u08 bh-glx-110-c03u02 bh-glx-110-c03u08 bh-glx-110-c02u02 bh-glx-110-c04u08 bh-glx-110-c05u02 bh-glx-110-c05u08 bh-glx-110-c07u02 bh-glx-110-c09u08 bh-glx-110-c01u20 bh-glx-110-c07u08 bh-glx-110-c07u14 bh-glx-110-c07u20 bh-glx-120-b05u02 bh-glx-120-b09u02 bh-glx-110-c01u08 bh-glx-110-c09u20 bh-glx-110-c10u20"
-FH_STAGED_PART="bh-glx-110-a08u14:bh_110a_sc16 bh-glx-110-c04u02:bh_sc36_5 bh-glx-110-a09u08:bh_110a_sc16 bh-glx-110-a08u20:bh_110a_sc16 bh-glx-110-a07u08:bh_110a_sc16 bh-glx-110-a02u14:bh_sc36_6 bh-glx-120-b09u08:bh_sc5_B2B9_D12 bh-glx-110-c02u08:bh_sc36_5 bh-glx-110-c03u02:bh_sc36_5 bh-glx-110-c03u08:bh_sc36_5 bh-glx-110-c02u02:bh_sc36_5 bh-glx-110-c04u08:bh_sc36_5 bh-glx-110-c05u02:bh_sc36_5 bh-glx-110-c05u08:bh_sc36_5 bh-glx-110-c07u02:bh_sc36_5 bh-glx-110-c09u08:bh_sc36_5 bh-glx-110-c01u20:bh_sc36_5 bh-glx-110-c07u08:bh_sc36_5 bh-glx-110-c07u14:bh_sc36_5 bh-glx-110-c07u20:bh_sc36_5 bh-glx-120-b09u02:bh_sc5_B2B9_D12 bh-glx-110-c01u08:bh_sc36_5 bh-glx-110-c09u20:bh_sc36_5 bh-glx-110-c10u20:bh_sc36_5"
+# 13:45 PST 12-07, task #1451: bh-glx-110-a09u20 (bh_110a_sc16, also a fallback node below) is staged like
+# bh-glx-110-a09u08: no job of ours ran on it before, so it takes a stage job once its pre-check passed and
+# everything else once cleared (charter: a node beyond the first two is added one at a time).
+FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08 bh-glx-110-a08u14 bh-glx-110-c04u02 bh-glx-110-a09u08 bh-glx-110-a08u20 bh-glx-110-a07u08 bh-glx-110-a02u14 bh-glx-120-b09u08 bh-glx-110-c02u08 bh-glx-110-c03u02 bh-glx-110-c03u08 bh-glx-110-c02u02 bh-glx-110-c04u08 bh-glx-110-c05u02 bh-glx-110-c05u08 bh-glx-110-c07u02 bh-glx-110-c09u08 bh-glx-110-c01u20 bh-glx-110-c07u08 bh-glx-110-c07u14 bh-glx-110-c07u20 bh-glx-120-b05u02 bh-glx-120-b09u02 bh-glx-110-c01u08 bh-glx-110-c09u20 bh-glx-110-c10u20 bh-glx-110-a09u20"
+FH_STAGED_PART="bh-glx-110-a08u14:bh_110a_sc16 bh-glx-110-c04u02:bh_sc36_5 bh-glx-110-a09u08:bh_110a_sc16 bh-glx-110-a08u20:bh_110a_sc16 bh-glx-110-a07u08:bh_110a_sc16 bh-glx-110-a02u14:bh_sc36_6 bh-glx-120-b09u08:bh_sc5_B2B9_D12 bh-glx-110-c02u08:bh_sc36_5 bh-glx-110-c03u02:bh_sc36_5 bh-glx-110-c03u08:bh_sc36_5 bh-glx-110-c02u02:bh_sc36_5 bh-glx-110-c04u08:bh_sc36_5 bh-glx-110-c05u02:bh_sc36_5 bh-glx-110-c05u08:bh_sc36_5 bh-glx-110-c07u02:bh_sc36_5 bh-glx-110-c09u08:bh_sc36_5 bh-glx-110-c01u20:bh_sc36_5 bh-glx-110-c07u08:bh_sc36_5 bh-glx-110-c07u14:bh_sc36_5 bh-glx-110-c07u20:bh_sc36_5 bh-glx-120-b09u02:bh_sc5_B2B9_D12 bh-glx-110-c01u08:bh_sc36_5 bh-glx-110-c09u20:bh_sc36_5 bh-glx-110-c10u20:bh_sc36_5 bh-glx-110-a09u20:bh_110a_sc16"
 # keep-off nodes that the pre-check alone (a job named stage-check*: seconds, no device use) may still run on, so
 # that "out until a later pre-check passes" can be tested: fh-job.sbatch counts the chips that read all ones at the
 # start of every job. A pass changes nothing by itself: the node leaves FH_KEEP_OFF by an edit here.
@@ -49,8 +52,9 @@ FH_SCORE_OK="bh-glx-120-a09u08 bh-glx-110-a08u14 bh-glx-110-a02u14"
 fh_score_ok() { case " $FH_SCORE_OK " in *" $1 "*) return 0;; esac; return 1; }
 # spare: taken like a fallback node, only as our first or second node (none now: bh-glx-120-a06u08 is staged)
 FH_SPARE=""
-# fallback candidates in other partitions, "node:partition", after the nodes above and, like the spare, only as
-# our first or second node (bh_wan_machines first; user msg #1027: no idle-time condition, an idle candidate is
+# fallback candidates in other partitions, "node:partition", after the nodes above; one that is not staged is
+# taken as our first, second or third node (the third by the coordinator's decision of 13:25 PST 12-07, task
+# #1451; the spare stays first or second; the limit of FH_MAX_JOBS nodes stays) (bh_wan_machines first; user msg #1027: no idle-time condition, an idle candidate is
 # taken first, else the job queues on the least busy one).
 # bh_110a_quad9: last cluster health check 32/32 PASS (11-07/08); bh_110a_sc16: health check PASS 32/32 at
 # 22:30 PST 11-26. Not bh-glx-110-a01u14 (bh_sc36_6): another user's bring-up jobs run on it every few hours.
@@ -76,6 +80,7 @@ fh_root_unfit() {
   pct=$(grep -o 'root_pct=[0-9][0-9]*' $F/nodes/$2.txt 2>/dev/null | tail -1 | cut -d= -f2)
   [ -z "$pct" ] || [ "$pct" -le "$lim" ] || echo "its / is at ${pct}% and this run's job.sh stops over ${lim}% (drop that check: the wrapper checks disk)"
 }
+fh_fallback() { local e; for e in $FH_FALLBACK; do [ "${e%%:*}" != "$1" ] || return 0; done; return 1; }  # a fallback candidate
 fh_main() { case " $FH_NODES $FH_STAGED " in *" $1 "*) return 0;; esac; return 1; }  # one of our own nodes
 # keep every job off these until the data centre repairs them (tray power faults; coordinator update 22:35 PST 11-26)
 FH_KEEP_OFF="bh-glx-120-a08u02:DIIM-909 bh-glx-120-b02u02:DIIM-913 bh-glx-120-b02u08:DIIM-963 bh-glx-120-b03u02:DIIM-912 bh-glx-120-a07u08:8of32_chips_read_0xffffffff_no_ticket"

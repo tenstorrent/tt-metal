@@ -5,7 +5,8 @@
 #   - our queued and running jobs use at most FH_MAX_JOBS (4) different nodes, counted for the whole account:
 #     a fifth node is never asked for; a further job queues on one already in use. The third and fourth are
 #     the staged nodes (FH_STAGED), each only once cleared ($F/nodes/<node>.ok, written after its stage job, a
-#     job named stage*, ended rc 0); a spare or another partition's node is taken only as our first or second
+#     job named stage*, ended rc 0); a spare is taken only as our first or second node, a fallback node (another
+#     partition's, FH_FALLBACK) also as the third (coordinator decision 13:25 PST 12-07, task #1451)
 #   - "auto" sends a job to whichever of these nodes is free: an idle node first, else the one with the fewest
 #     jobs on it. One job runs on one node (both arms of an A/B go in one batched job), and a repeat after exit
 #     75 goes back to the node its run started on (FH_STICK) while that node takes jobs
@@ -137,15 +138,15 @@ if [ $MODE = cpu ]; then  # scoring yields: at most FH_SCORE_NODES nodes, one wh
 fi
 pick=; pickd=; third=0
 for n in $cands; do
-  case " $mine " in *" $n "*) ;; *)  # a node our jobs do not use yet: within the limit, and a spare or fallback only as node 1 or 2
+  case " $mine " in *" $n "*) ;; *)  # a node our jobs do not use yet: within the limit; a spare only as node 1 or 2, a fallback also as node 3
     [ "$nmine" -lt $FH_MAX_JOBS ] || { third=1; continue; }
-    fh_main $n || [ "$nmine" -lt 2 ] || { third=1; continue; };; esac
+    fh_main $n || [ "$nmine" -lt 2 ] || { fh_fallback $n && [ "$nmine" -lt 3 ]; } || { third=1; continue; };; esac
   why=$(usable $n); [ -z "$why" ] || { echo "[fh-submit] $n: $why"; continue; }
   d=$(depth $n); if [ -z "$pick" ] || [ "$d" -lt "$pickd" ]; then pick=$n; pickd=$d; fi
   [ "$d" != 0 ] && [ "$n" != "${FH_STICK:-}" ] || break  # idle, or the node this run started on: take it
 done
 if [ -z "$pick" ]; then
-  [ $third = 0 ] || { echo "[fh-submit] refused: our jobs already use $nmine nodes ($mine; limit $FH_MAX_JOBS, a spare or fallback node only as the first or second) and none of them is asked for or usable"; exit 3; }
+  [ $third = 0 ] || { echo "[fh-submit] refused: our jobs already use $nmine nodes ($mine; limit $FH_MAX_JOBS, a spare only as the first or second, a fallback node also as the third) and none of them is asked for or usable"; exit 3; }
   echo "[fh-submit] no usable node now"; exit 4
 fi
 [ "$pickd" = 0 ] || echo "[fh-submit] $pick is busy: the job queues behind $pickd job(s)"
