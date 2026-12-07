@@ -169,8 +169,9 @@ MeshCoordinate compute_system_mesh_offset(const MeshDeviceView& view, const Syst
 
 int owner_rank_of_chip(const tt_fabric::ControlPlane& control_plane, const tt_fabric::FabricNodeId& fabric_node_id) {
     // Resolve through the topology mapper, whose (mesh id, host rank) -> MPI rank lookup is what the control plane
-    // fills get_global_logical_bindings() from, so the two views cannot disagree about who owns a chip. That lookup
-    // throws for a host rank it cannot place.
+    // fills get_global_logical_bindings() from, so the two views cannot disagree about who owns a chip. For a host
+    // rank that no process declared, that lookup does not throw: it falls back to the rank of the first chip of the
+    // host rank's range, then to the rank of any mapped chip of the same mesh.
     //
     // Note the chip id, not a coordinate: get_host_rank_for_chip converts to a parent-mesh
     // coordinate internally, while a caller's coordinate may be submesh-local. Callers resolve
@@ -1568,8 +1569,8 @@ int MeshDeviceImpl::owner_rank(const MeshCoordinate& coord) const {
         shape(),
         shape().dims());
     const auto fabric_node_id = get_fabric_node_id(coord);
-    // The communicator this mesh's environment retained when it was created. The current world would not do: callers
-    // can install another one with set_current_world() while the mesh and its owners stay the same.
+    // The world communicator the MetalEnv retained when it was constructed. The current world would not do: callers can
+    // install another one with set_current_world() while the mesh and its owners stay the same.
     const auto& world = metal_env().full_world_distributed_context();
     // A split job's communicator is its sub-context's, and nothing here translates ranks into it (see the TODO in
     // coowner_context). That includes the shortcut below, which a sub-context of one rank would also take.
