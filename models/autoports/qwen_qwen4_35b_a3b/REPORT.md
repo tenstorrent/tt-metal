@@ -34,7 +34,8 @@ exist; the run's own spec matches the prompt's goal (1M served at B 1, DeepSWE v
 | hang | decode hang fix (GR multicast) at <= 1 % cost + served watchdog | 4 / 3 | 12-08 01:00 | doc/AB_hang.md |
 | ref131k | fp32 reference at positions >= 131072 + served-path scorer | 5 (+ CPU hours) / 0.5 | 12-08 00:00 | doc/AB_ref131k.md |
 | deepswe | DeepSWE v1.1 harness (B's: Pier + mini-swe-agent 2.4.6) on this host, 113 task images, runner with retry | 5 / 0.5 | 12-07 22:00 | doc/AB_deepswe.md |
-Not started (board-bound, after the above): decode B=1 latency work (A's rpb 4, matvec 1b), prefill speed past QSA; GR bfp8 (dropped, see choices).
+| speed | B=1 decode latency chain: rpb 4 at B <= 8 (traced), then matvec 1b; target util 0.4 at B 1 / 32K (~4.9 ms) | 6 / 2 | 12-08 02:00 | doc/AB_speed.md; started 11:05Z |
+Not started: prefill speed past QSA (after long1m's 1M bound); GR bfp8 (dropped, see choices).
 
 # Run A record (inherited from branch `bringup`; numbers below are A's unless re-measured above)
 
