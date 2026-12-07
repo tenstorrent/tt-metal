@@ -50,6 +50,8 @@ class VaeContext:
     # VaeAttention computes only each device's own query rows (its H partition, split over tp_axis where even).
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
+    # Activations stay on their H x W shard with full channels: the 2-D GroupNorm and the local-query attention
+    # (which takes the place of `local_query_attention`).
     hw_local: bool = False
 
     def __post_init__(self) -> None:
@@ -590,6 +592,8 @@ class VaeAttention(Module):
         if x.layout != ttnn.TILE_LAYOUT:
             x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
         local = x.reshape([n, 1, h * w, c])
+        # K/V rows gather h-axis then w-axis, not raster order: right only because this SDPA has no mask, bias or
+        # positions, so the key order does not change the result.
         full = local
         for mesh_axis, factor in (
             (self._ctx.h_mesh_axis, self._ctx.h_factor),
@@ -946,6 +950,7 @@ class _VaeSpatial2dGroupNorm(Module):
         if x.layout != ttnn.TILE_LAYOUT:
             x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
         x = ttnn.reshape(x, (n, 1, h * w, c))
+        # every device holds an equal h x w shard: the global count is the local one times the shard count
         scale = 1.0 / (c // self.num_groups * h * w * self._ctx.h_factor * self._ctx.w_factor)
         x32 = ttnn.typecast(x, ttnn.float32)
         mean_g = ttnn.multiply(self._group_sums(x32), scale)

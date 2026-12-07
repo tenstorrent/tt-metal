@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """attention_opt.Attention given ``precomputed_qkv_flat`` = its own to_qkv output: byte-identical to the forward that
-runs to_qkv itself, with and without the out projection."""
+runs to_qkv itself, with and without the out projection, and to_qkv does not run."""
 
 from __future__ import annotations
 
@@ -87,5 +87,7 @@ def test_precomputed_qkv_flat_matches_to_qkv(*, mesh_device: ttnn.MeshDevice, pr
             core_grid=attn.get_core_grid(rows, mesh_device.compute_with_storage_grid_size()),
             use_heuristic_mmcfg=True,
         )
-        precomputed = _bytes(attn.forward(**kwargs, precomputed_qkv_flat=qkv)[0])
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(attn, "to_qkv", lambda *args, **kwargs: pytest.fail("to_qkv ran with precomputed_qkv_flat"))
+            precomputed = _bytes(attn.forward(**kwargs, precomputed_qkv_flat=qkv)[0])
         assert all(torch.equal(a, b) for a, b in zip(reference, precomputed, strict=True)), f"differs at {rows} rows"

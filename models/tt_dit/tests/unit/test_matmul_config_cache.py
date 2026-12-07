@@ -47,6 +47,19 @@ def test_agmm_config_is_copied() -> None:
     assert (grid.x, grid.y, second_workers) == (12, 9, workers)
 
 
+def test_register_fused_mmrs_configs_clears_the_cache(untabled_shape) -> None:
+    grid = ttnn.CoreCoord(8, 9)
+    first = matmul.FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 8, 8, 2, 2, None, 1)
+    second = matmul.FusedMMRSConfig(ttnn.CoreCoord(8, 7), 4, 4, 4, 1, 1, None, 1)
+    try:
+        matmul.register_fused_mmrs_configs({grid: {untabled_shape: first}})
+        assert matmul._resolve_fused_mmrs_config(*untabled_shape, grid, log=False) == first
+        matmul.register_fused_mmrs_configs({grid: {untabled_shape: second}})
+        assert matmul._resolve_fused_mmrs_config(*untabled_shape, grid, log=False) == second
+    finally:
+        matmul.fused_mmrs_configs[grid].pop(untabled_shape, None)
+
+
 def test_register_matmul_configs_clears_the_cache(untabled_shape) -> None:
     grid = ttnn.CoreCoord(8, 8)
     matmul.get_matmul_config(*untabled_shape, grid)
@@ -113,11 +126,24 @@ def test_exact_shape_rows_override_every_other_resolution(exact_shape) -> None:
     matmul.get_matmul_config(M, K, N, ttnn.CoreCoord(8, 8), default_block_size=(4, 4, 4))
     _agmm(M, K, N)
 
+    # an (8, 5) grid tells the transposed workers (grid x / links = 4) from the others (grid y / links = 3)
     matmul.register_shape_configs(
-        agmm={(M, K, N, 4): ((6, 5), (2, 3, 4, (1, 2)), 3)}, matmul={(M, K, N, 8, 8): (1, 3, 5, (1, 1))}
+        agmm={(M, K, N, 4): ((8, 5), (2, 3, 4, (1, 2)), 7)}, matmul={(M, K, N, 8, 8): (1, 3, 5, (1, 1))}
     )
 
     config = matmul.get_matmul_config(M, K, N, ttnn.CoreCoord(8, 8), default_block_size=(4, 4, 4))
     assert _blocks(config) == (1, 3, 5, 1, 1)
-    assert _agmm(M, K, N) == ((6, 5), (2, 3, 4, 1, 2), 3)
-    assert matmul.agmm_shape_buffers(M, K, N, 4) == 3
+    assert _agmm(M, K, N) == ((8, 5), (2, 3, 4, 1, 2), 4)
+    assert matmul.agmm_shape_buffers(M, K, N, 4) == 7
+
+
+def test_exact_agmm_row_of_a_tall_output_keeps_the_grid_untransposed(exact_shape) -> None:
+    M, K, N = exact_shape
+    try:
+        matmul.register_shape_configs(agmm={(N, K, M, 4): ((8, 5), (2, 3, 4, (1, 2)), 7)})
+        grid, config, workers = matmul.get_agmm_config(
+            N, K, M, full_grid=ttnn.CoreCoord(12, 10), cluster_size=4, num_links=2, force_transpose=False
+        )
+    finally:
+        del matmul.agmm_shape_configs[(N, K, M, 4)]
+    assert ((grid.x, grid.y), _blocks(config), workers) == ((8, 5), (2, 3, 4, 1, 2), 3)

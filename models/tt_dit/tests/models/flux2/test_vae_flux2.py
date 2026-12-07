@@ -9,6 +9,8 @@ import torch
 
 import ttnn
 
+from ....layers.normalization import GroupNorm
+from ....models.vae.vae import VaeAttention, _VaeSpatial2dGroupNorm, _VaeSpatialGroupNorm
 from ....models.vae.vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 from ....parallel.config import Flux2VaeParallelConfig
 from ....parallel.manager import CCLManager
@@ -17,6 +19,34 @@ from ....utils.check import assert_quality
 from .device_params import line_params_flux2, single_device_params_flux2
 
 _LAYERS_PER_BLOCK = 1  # pruned from pretrained (2) to keep host run fast
+
+
+def _modules(module):
+    yield module
+    for _, child in module.named_children():
+        yield from _modules(child)
+
+
+def _record_attention_gathers(monkeypatch, ccl_manager: CCLManager) -> list[tuple[int, tuple]]:
+    """(dim, input shape) of every `ccl_manager.all_gather` that runs inside a `VaeAttention.forward`."""
+    gathers, inside = [], []
+    attention_forward, all_gather = VaeAttention.forward, ccl_manager.all_gather
+
+    def attention(self, x):
+        inside.append(self)
+        try:
+            return attention_forward(self, x)
+        finally:
+            inside.pop()
+
+    def gather(x, **kwargs):
+        if inside:
+            gathers.append((kwargs["dim"], tuple(x.shape)))
+        return all_gather(x, **kwargs)
+
+    monkeypatch.setattr(VaeAttention, "forward", attention)
+    monkeypatch.setattr(ccl_manager, "all_gather", gather)
+    return gathers
 
 
 def _load_pruned_torch_model() -> reference.AutoencoderKLFlux2:
@@ -123,6 +153,7 @@ def prep_data(
 )
 def test_vae_flux2_decoder(
     *,
+    monkeypatch,
     mesh_device: ttnn.Device,
     batch_size: int,
     height: int,
@@ -132,6 +163,8 @@ def test_vae_flux2_decoder(
     w_axis: int | None,
     hw_local: bool,
 ) -> None:
+    if w_axis is not None and not hw_local and 1 in tuple(mesh_device.shape):
+        pytest.skip("the same configs as h_tp: one of the two axes has a single device")
     torch.manual_seed(0)
 
     torch_model = _load_pruned_torch_model()
@@ -162,8 +195,21 @@ def test_vae_flux2_decoder(
     torch_output = _torch_decode_reference(torch_model, inp)  # [B, 3, H, W]
 
     tt_inp = prep_data(vae_parallel_config, inp, mesh_device, tt_model=tt_model)
+    gathers = _record_attention_gathers(monkeypatch, ccl_manager)
     tt_out = tt_model.forward(tt_inp)
     ttnn.synchronize_device(mesh_device)
+
+    if hw_local:
+        # Activations stay on their shard: the attention gathers only its K/V rows ([n, 1, rows, c]), once per
+        # sharded axis, and its norm only per-group sums; with both axes sharded every GroupNorm is the 2-D one.
+        sharded_axes = sum(mesh_device.shape[axis] > 1 for axis in (h_axis, w_axis))
+        attentions = [m for m in _modules(tt_model) if isinstance(m, VaeAttention)]
+        rows = [shape for dim, shape in gathers if dim == 2]
+        assert len(rows) == len(attentions) * sharded_axes and all(shape[1] == 1 for shape in rows), gathers
+        assert all(shape[-2] == 1 for dim, shape in gathers if dim != 2), gathers
+        if sharded_axes == 2:
+            norms = [m for m in _modules(tt_model) if isinstance(m, (GroupNorm, _VaeSpatialGroupNorm))]
+            assert not norms and any(isinstance(m, _VaeSpatial2dGroupNorm) for m in _modules(tt_model))
 
     tt_out_torch = tensor.to_torch(tt_out).permute(0, 3, 1, 2)  # [B, 3, H, W]
     assert_quality(torch_output, tt_out_torch, pcc=0.9978, relative_rmse=0.034)

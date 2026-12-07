@@ -911,7 +911,12 @@ class CCLManager:
 
     def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
         """The topology of a CCL along `mesh_axis` (`topology`, default the manager's): Linear for a 2-chip axis of a
-        Ring manager, which has no wrap-around link; every other axis keeps `topology`."""
+        Ring manager, which has no wrap-around link; every other axis keeps `topology`.
+
+        A longer axis keeps `topology` as before. On a partial slice of a wider ring (e.g. 4 of the 8 Galaxy columns)
+        the CCL ops resolve Linear themselves (`ttnn.get_usable_topology`), but `get_rs_ping_pong_buffer` and
+        `RowParallelLinear.forward_fused_addcmul` take this answer; tests/unit/test_ccl_axis_topology.py checks it
+        against the ops on device, the known exceptions xfailed."""
         topology = topology or self.topology
         if topology == ttnn.Topology.Ring and mesh_axis is not None and self.mesh_device.shape[mesh_axis] == 2:
             return ttnn.Topology.Linear

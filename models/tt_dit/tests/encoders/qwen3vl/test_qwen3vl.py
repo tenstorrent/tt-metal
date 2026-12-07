@@ -16,6 +16,7 @@ from safetensors.torch import load_file
 
 import ttnn
 
+from ....encoders.qwen3vl.model_qwen3vl import Qwen3VlAttention
 from ....parallel.config import EncoderParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
 from ....reference.ideogram4.constants import QWEN3_VL_ACTIVATION_LAYERS
@@ -114,11 +115,22 @@ def _check_text_encoder(mesh_device, submesh_shape, tp_axis, weights: str, maske
     cos, sin = enc.create_rope_tensors(1, seq_len, None)
     tt_ids = ttnn.from_torch(ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=submesh)
     attn_mask = tensor.from_torch(torch.ones(1, seq_len, dtype=torch.bool), device=submesh) if masked else None
-    tt_caps = enc.forward(
-        tt_ids,
-        attention_mask=attn_mask,
-        pos_embeds=(bf16_tensor(cos, device=submesh), bf16_tensor(sin, device=submesh)),
-    )
+    rotations, attentions = [], []
+    with pytest.MonkeyPatch.context() as patch:
+        # The fused path rotates Q and K with rotary_embedding_llama in every attention.
+        rotary, attention = ttnn.experimental.rotary_embedding_llama, Qwen3VlAttention.forward
+        patch.setattr(
+            ttnn.experimental, "rotary_embedding_llama", lambda *a, **k: rotations.append(1) or rotary(*a, **k)
+        )
+        patch.setattr(
+            Qwen3VlAttention, "forward", lambda self, *a, **k: attentions.append(1) or attention(self, *a, **k)
+        )
+        tt_caps = enc.forward(
+            tt_ids,
+            attention_mask=attn_mask,
+            pos_embeds=(bf16_tensor(cos, device=submesh), bf16_tensor(sin, device=submesh)),
+        )
+    assert attentions and len(rotations) == (2 * len(attentions) if options.get("fused_rope") else 0)
 
     pcc = 0.99 if weights == "real" else 0.98  # random weights over 36 layers accumulate more bf16 error
     for layer_idx, g, tt_t in zip(QWEN3_VL_ACTIVATION_LAYERS, golden, tt_caps):

@@ -746,10 +746,9 @@ class RowParallelLinear(Module):
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
-        ``topology`` / ``num_links`` override the CCL manager's for this axis. The fused op is Ring only, so on a Linear
-        axis this runs matmul + reduce-scatter, then the addcmul. A 2-chip axis (Linear, see ``CCLManager.axis_topology``)
-        can still take the fused op with ``topology=Ring, num_links=1``: each ring direction reaches the one neighbour
-        on its own link.
+        ``num_links`` overrides the CCL manager's on a Ring axis (``topology`` may only restate Ring). The fused op is
+        Ring only, so on a Linear axis (see ``CCLManager.axis_topology``) this runs matmul + reduce-scatter, then the
+        addcmul, and refuses both overrides; a 2-chip axis also refuses ``topology=Ring``.
 
         Computes: output = addcmul_a + scalar * rs_result * addcmul_b
 
@@ -765,6 +764,13 @@ class RowParallelLinear(Module):
         a caller serving varying lengths passes ``use_persistent_buffer=False`` (the op then allocates its exact
         output and uses the barrier semaphore) rather than pinning a pair per length.
         """
+        if (
+            topology == ttnn.Topology.Ring
+            and self.mesh_axis is not None
+            and self.ccl_manager.mesh_device.shape[self.mesh_axis] == 2
+        ):
+            msg = "the fused op does not run a 2-chip Ring axis"
+            raise ValueError(msg)
         if (self.ccl_manager.axis_topology(self.mesh_axis) if topology is None else topology) != ttnn.Topology.Ring:
             if topology is not None or num_links is not None:
                 msg = "topology / num_links override the fused op only, which is Ring only"

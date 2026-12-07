@@ -82,6 +82,9 @@ grid_1d_configs: dict[tuple[int, int, int, int, int], tuple[int, int, int]] = {
 }
 
 
+# The grid tables below, the exact-shape rows and fused_mmrs_configs are read through cached resolvers
+# (functools.cache): change them through a `register_*` function, which clears the caches (`_clear_config_caches`);
+# a direct write is served stale.
 # Known best blockings for 8x8 core grid for specific (M, K, N) shapes
 # Each value is a tuple: (M_block_size, K_block_size, N_block_size)
 grid_88_configs = {
@@ -715,6 +718,12 @@ def get_matmul_config(
     return _copy_matmul_config(config)
 
 
+def get_agmm_matmul_config(M, K, N, core_grid, **kwargs):
+    """`get_matmul_config` for a config fed to `all_gather_minimal_matmul_async`: the minimal_matmul exact-shape
+    rows (`matmul_shape_configs`) do not apply."""
+    return get_matmul_config(M, K, N, core_grid, shape_table=False, **kwargs)
+
+
 @functools.cache
 def _resolve_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards, shape_table):
     # Default to 8x8x8 with subblock 2x2 when unknown
@@ -1265,6 +1274,7 @@ def resolves_fused_mmrs_config(M, K, N, device_core_grid) -> bool:
 
 
 def _clear_config_caches() -> None:
+    # Called by every `register_*`: the tables are read only through these cached resolvers.
     for resolve in (_resolve_matmul_config, _resolve_agmm_config, _resolve_fused_mmrs_config):
         resolve.cache_clear()
 

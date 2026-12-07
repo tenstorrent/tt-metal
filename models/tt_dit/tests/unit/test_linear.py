@@ -10,6 +10,7 @@ import ttnn
 
 from ...layers.linear import ColParallelLinear, Linear, RowParallelLinear
 from ...parallel.manager import CCLManager
+from ...utils import tensor
 from ...utils.check import assert_quality
 from ...utils.matmul import get_matmul_config, get_matmul_core_grid
 from ...utils.tensor import bf16_tensor, to_torch
@@ -345,3 +346,49 @@ def test_pinned_projection(mesh_device: ttnn.MeshDevice, layer, in_features: int
         with torch.no_grad():
             assert_quality(torch_model(x), actual, pcc=0.9999)
     assert added == 1, f"{added} projection programs"
+
+
+# FLUX 3 Klein's proj_out at 1024 px (512 rows per device, K 3072 + 9216, no bias) on its 4-chip Ring TP axis of the full
+# 4 x 8 mesh takes the fused op; a 2-chip TP axis runs matmul + reduce-scatter + addcmul.
+_FUSED_ADDCMUL_CASES = {  # submesh, TP axis, (M, K, N), bias, fused-op calls
+    "klein_proj_out_1k": ((4, 8), 0, (512, 12288, 3072), False, 1),
+    "line_tp2": ((4, 2), 1, (512, 2048, 1024), True, 0),
+}
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "l1_small_size": 32768}], indirect=True
+)
+@pytest.mark.parametrize("case", list(_FUSED_ADDCMUL_CASES))
+def test_row_parallel_forward_fused_addcmul(monkeypatch, mesh_device: ttnn.MeshDevice, case: str) -> None:
+    submesh_shape, tp_axis, (M, K, N), bias, fused_calls = _FUSED_ADDCMUL_CASES[case]
+    submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
+    scalar = 0.5
+    torch.manual_seed(0)
+    torch_model = torch.nn.Linear(K, N, bias=bias).to(torch.bfloat16).eval()
+    x, a, b = torch.randn(1, 1, M, K), torch.randn(1, 1, M, N), torch.randn(1, 1, M, N)
+
+    tt_model = RowParallelLinear(
+        K,
+        N,
+        bias=bias,
+        mesh_device=submesh,
+        mesh_axis=tp_axis,
+        ccl_manager=CCLManager(submesh, num_links=2, topology=ttnn.Topology.Ring),
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+    sharded = [None, None, None, tp_axis]
+    tt_x, tt_a, tt_b = (tensor.from_torch(t, device=submesh, mesh_axes=sharded) for t in (x, a, b))
+
+    calls, fused = [], ttnn.experimental.minimal_matmul_strided_reduce_scatter_async
+    monkeypatch.setattr(
+        ttnn.experimental,
+        "minimal_matmul_strided_reduce_scatter_async",
+        lambda *args, **kwargs: calls.append(1) or fused(*args, **kwargs),
+    )
+    actual = tensor.to_torch(tt_model.forward_fused_addcmul(tt_x, tt_a, tt_b, scalar), mesh_axes=sharded)
+    assert len(calls) == fused_calls
+    with torch.no_grad():
+        expected = a + scalar * torch_model(x.to(torch.bfloat16)).float() * b
+    assert_quality(expected, actual, pcc=0.999)

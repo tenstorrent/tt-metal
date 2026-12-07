@@ -5,11 +5,13 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 import ttnn
 
 from ...layers.linear import RowParallelLinear
 from ...parallel.manager import CCLManager
+from ...utils import tensor
 
 
 def _manager(mesh_shape: tuple[int, int], topology: ttnn.Topology) -> CCLManager:
@@ -100,14 +102,19 @@ def test_fused_addcmul_on_a_2_chip_axis_runs_matmul_reduce_scatter_then_addcmul(
     assert calls == [("forward", ["prefix", "suffix"], "bf16"), ("addcmul", "a", "rs", "b", 0.5)]
 
 
-def test_fused_addcmul_on_a_2_chip_axis_run_as_a_ring_takes_the_fused_op_with_its_links(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "overrides",
+    [{"num_links": 1}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
+    ids=["num_links", "ring_restated"],
+)
+def test_fused_addcmul_overrides_on_a_ring_axis_reach_the_fused_op(monkeypatch, overrides) -> None:
     linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the fused op only records its arguments
-    linear.ccl_manager = manager = _manager((4, 2), ttnn.Topology.Ring)
+    linear.ccl_manager = manager = _manager((4, 8), ttnn.Topology.Ring)
     manager.num_links = 2
     manager.get_rs_ping_pong_buffer = lambda *args, **kwargs: (None, "rs out")
     manager.get_rs_ping_pong_semaphore = lambda mesh_axis: None
     manager.get_mm_progress_counters_buffer = lambda: None
-    linear.mesh_axis, linear.fsdp_mesh_axis, linear.bias = 1, None, None
+    linear.mesh_axis, linear.fsdp_mesh_axis, linear.bias = 0, None, None
     linear.weight = SimpleNamespace(data=SimpleNamespace(padded_shape=(128, 128)))
     linear.mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10))
     linear.compute_config = linear.mm_memory_config = None
@@ -121,5 +128,62 @@ def test_fused_addcmul_on_a_2_chip_axis_run_as_a_ring_takes_the_fused_op_with_it
         lambda **kwargs: calls.update(kwargs) or (None, "out"),
     )
     x = SimpleNamespace(shape=[1, 1, 64, 128], padded_shape=[1, 1, 64, 128])
-    out = linear.forward_fused_addcmul(x, "a", "b", mmrs_config=config, topology=ttnn.Topology.Ring, num_links=1)
-    assert (out, calls["topology"], calls["cluster_axis"], links) == ("out", ttnn.Topology.Ring, 1, [1])
+    out = linear.forward_fused_addcmul(x, "a", "b", mmrs_config=config, **overrides)
+    assert (out, calls["topology"], calls["cluster_axis"], links) == ("out", ttnn.Topology.Ring, 0, [1])
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"topology": ttnn.Topology.Ring}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
+    ids=["ring", "ring_1_link"],
+)
+def test_fused_addcmul_ring_on_a_2_chip_axis_is_refused(expect_error, overrides) -> None:
+    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
+    linear.ccl_manager = _manager((4, 2), ttnn.Topology.Ring)
+    linear.mesh_axis = 1
+    with expect_error(ValueError, "the fused op does not run a 2-chip Ring axis"):
+        linear.forward_fused_addcmul("x", "a", "b", **overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"topology": ttnn.Topology.Linear}, {"num_links": 1}, {"topology": ttnn.Topology.Linear, "num_links": 1}],
+    ids=["topology", "num_links", "both"],
+)
+def test_fused_addcmul_overrides_on_a_line_axis_are_refused(expect_error, overrides) -> None:
+    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
+    linear.ccl_manager = _manager((4, 2), ttnn.Topology.Ring)
+    linear.mesh_axis = 1
+    with expect_error(ValueError, "override the fused op only, which is Ring only"):
+        linear.forward_fused_addcmul("x", "a", "b", **overrides)
+
+
+# The mesh FLUX 3 Klein serves (4 x 8, Ring) and its data-parallel submeshes, each axis longer than one chip.
+_SUBMESHES = [(4, 8), (4, 4), (4, 2), (2, 8), (2, 4), (2, 2), (1, 8)]
+_PARTIAL_RING = pytest.mark.xfail(
+    strict=True,
+    reason="axis 1 is 4 of the Galaxy 8 columns: no wrap link, the ops resolve Linear while axis_topology keeps Ring",
+)
+_CELLS = [
+    pytest.param(
+        shape,
+        axis,
+        id=f"{shape[0]}x{shape[1]}-axis{axis}",
+        marks=_PARTIAL_RING if (shape, axis) in [((4, 4), 1), ((2, 4), 1)] else (),
+    )
+    for shape in _SUBMESHES
+    for axis in (0, 1)
+    if shape[axis] > 1
+]
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
+@pytest.mark.parametrize(("submesh_shape", "axis"), _CELLS)
+def test_axis_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shape, axis) -> None:
+    """`axis_topology` gives the topology the CCL ops resolve (`ttnn.get_usable_topology`) on `axis`."""
+    submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
+    manager = CCLManager(submesh, num_links=1, topology=ttnn.Topology.Ring)
+    probe = tensor.from_torch(torch.zeros(32, 32), device=submesh)
+    ours, ops = manager.axis_topology(axis), ttnn.get_usable_topology(probe, ttnn.Topology.Ring, axis)
+    assert ours == ops, f"{submesh_shape} axis {axis}: axis_topology {ours}, the ops {ops}"
