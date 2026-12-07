@@ -69,13 +69,38 @@ void validate_row_dependent_invariants(const AllGatherAsyncParams& args, const A
             output_shape.size() == input_shape.size(),
             "Error, Output tensor shape should have same number of dimensions as input tensor but has {}",
             output_shape.size());
+        const auto& input_logical_shape = input_tensor.logical_shape();
+        const size_t rank_offset =
+            input_shape.size() >= input_logical_shape.rank() ? input_shape.size() - input_logical_shape.rank() : 0;
+        const size_t padded_gather_dim = args.dim + rank_offset;
+        uint32_t expected_gather_dim_size = input_logical_shape[args.dim] * args.ring_size;
+        if (input_tensor.layout() == Layout::TILE) {
+            const auto tile = input_tensor.tensor_spec().tile();
+            if (padded_gather_dim + 1 == input_shape.size()) {
+                expected_gather_dim_size = tt::round_up(expected_gather_dim_size, tile.get_width());
+            } else if (padded_gather_dim + 2 == input_shape.size()) {
+                expected_gather_dim_size = tt::round_up(expected_gather_dim_size, tile.get_height());
+            }
+        } else if (padded_gather_dim + 1 == input_shape.size()) {
+            uint32_t shard_width = 0;
+            if (args.output_mem_config.shard_spec().has_value()) {
+                shard_width = args.output_mem_config.shard_spec()->shape[1];
+            } else if (
+                args.output_mem_config.nd_shard_spec().has_value() &&
+                args.output_mem_config.nd_shard_spec()->shard_shape.rank() > 0) {
+                shard_width = args.output_mem_config.nd_shard_spec()->shard_shape[-1];
+            }
+            if (shard_width > 0) {
+                expected_gather_dim_size = tt::round_up(expected_gather_dim_size, shard_width);
+            }
+        }
         for (size_t i = 0; i < input_shape.size(); ++i) {
-            if (i == args.dim) {
+            if (i == padded_gather_dim) {
                 TT_FATAL(
-                    output_shape[i] <= input_shape[i] * args.ring_size,
+                    output_shape[i] == expected_gather_dim_size,
                     "Error, Output tensor shape at dimension {} should be {} but has {}",
                     i,
-                    input_shape[i] * args.ring_size,
+                    expected_gather_dim_size,
                     output_shape[i]);
             } else {
                 TT_FATAL(
