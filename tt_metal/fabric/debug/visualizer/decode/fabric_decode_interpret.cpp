@@ -53,24 +53,6 @@ json make_array_json(const T (&values)[N]) {
     return json(std::vector<T>(std::begin(values), std::end(values)));
 }
 
-// What ERISC `erisc` of `router` is fed for the router as a whole. Null when the router has no such ERISC.
-const manifest::RouterFields* find_erisc_router_fields(const manifest::Router& router, uint32_t erisc) {
-    return erisc < router.fields.size() ? &router.fields[erisc] : nullptr;
-}
-
-// Whether any of the router's ERISCs writes `statistic`.
-bool any_erisc_writes_telemetry_statistic(const manifest::Router& router, DynamicStatistics statistic) {
-    for (uint32_t erisc = 0; erisc < router.eriscs.size(); ++erisc) {
-        if (writes_telemetry_statistic(router, erisc, statistic)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// A value the kernel writes only when `written`: the value's JSON, or null.
-json make_if_written_json(bool written, json value) { return written ? std::move(value) : json(nullptr); }
-
 // A 64-bit timestamp or counter the kernel keeps as two words.
 uint64_t read_timestamp(const RiscTimestampV2& timestamp) { return timestamp.full; }
 
@@ -83,15 +65,12 @@ json make_bandwidth_json(const BandwidthTelemetry& bandwidth) {
     return out;
 }
 
-// ERISC `erisc`'s entry: each statistic it writes, and null for each it doesn't.
-json make_erisc_dynamic_entry_json(const EriscDynamicEntry& entry, const manifest::Router& router, uint32_t erisc) {
-    const auto if_written = [&](DynamicStatistics statistic, json value) {
-        return make_if_written_json(writes_telemetry_statistic(router, erisc, statistic), std::move(value));
-    };
+// One ERISC's entry: each statistic as read. Which of them the ERISC writes is the area's analysis.
+json make_erisc_dynamic_entry_json(const EriscDynamicEntry& entry) {
     json out;
-    out["router_state"] = if_written(DynamicStatistics::ROUTER_STATE, detail::make_enum_json(entry.router_state));
-    out["tx_heartbeat"] = if_written(DynamicStatistics::HEARTBEAT_TX, read_timestamp(entry.tx_heartbeat));
-    out["rx_heartbeat"] = if_written(DynamicStatistics::HEARTBEAT_RX, read_timestamp(entry.rx_heartbeat));
+    out["router_state"] = detail::make_enum_json(entry.router_state);
+    out["tx_heartbeat"] = read_timestamp(entry.tx_heartbeat);
+    out["rx_heartbeat"] = read_timestamp(entry.rx_heartbeat);
     return out;
 }
 
@@ -108,16 +87,14 @@ json make_static_info_json(const StaticInfo& info) {
     return out;
 }
 
-// The dynamic statistics, with null for each one the router's ERISCs don't write. The bandwidth counts are the
-// router's, not one ERISC's, so they're written when any ERISC writes them.
-json make_dynamic_info_json(const DynamicInfo& info, const manifest::Router& router) {
-    const bool bandwidth_written = any_erisc_writes_telemetry_statistic(router, DynamicStatistics::BANDWIDTH);
+// The dynamic statistics, each as read.
+json make_dynamic_info_json(const DynamicInfo& info) {
     json out;
-    out["tx_bandwidth"] = make_if_written_json(bandwidth_written, make_bandwidth_json(info.tx_bandwidth));
-    out["rx_bandwidth"] = make_if_written_json(bandwidth_written, make_bandwidth_json(info.rx_bandwidth));
+    out["tx_bandwidth"] = make_bandwidth_json(info.tx_bandwidth);
+    out["rx_bandwidth"] = make_bandwidth_json(info.rx_bandwidth);
     json eriscs = json::array();
-    for (uint32_t erisc = 0; erisc < std::size(info.erisc); ++erisc) {
-        eriscs.push_back(make_erisc_dynamic_entry_json(info.erisc[erisc], router, erisc));
+    for (const EriscDynamicEntry& entry : info.erisc) {
+        eriscs.push_back(make_erisc_dynamic_entry_json(entry));
     }
     out["erisc"] = std::move(eriscs);
     return out;
@@ -148,19 +125,6 @@ const manifest::Mesh& get_router_mesh(const manifest::ManifestFacts& facts, cons
     const manifest::Mesh* mesh = manifest::find_mesh(facts, ref.node.mesh_id);
     TT_FATAL(mesh != nullptr, "Fabric decode: the manifest has no mesh {} for a router", *ref.node.mesh_id);
     return *mesh;
-}
-
-bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& info) {
-    return info.local_value == erisc::datamover::handshake::MAGIC_HANDSHAKE_VALUE;
-}
-
-bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, DynamicStatistics statistic) {
-    const manifest::RouterFields* fields = find_erisc_router_fields(router, erisc);
-    if (fields == nullptr) {
-        return false;
-    }
-    return is_telemetry_statistic_written(
-        fields->telemetry_enabled, static_cast<uint8_t>(fields->telemetry_stats_mask), statistic);
 }
 
 json summarize_bytes(std::span<const std::byte> bytes) {
@@ -199,7 +163,6 @@ json Interpreter<erisc::datamover::handshake::handshake_info_t>::make_json(
     const erisc::datamover::handshake::handshake_info_t& value, const ValueContext& /*context*/) {
     json out;
     out["local_value"] = value.local_value;
-    out["complete"] = is_handshake_complete(value);
     out["neighbor_mesh_id"] = value.neighbor_mesh_id;
     out["neighbor_device_id"] = value.neighbor_device_id;
     out["scratch"] = make_array_json(value.scratch);
@@ -236,18 +199,11 @@ json Interpreter<ChannelTrimmingOverrides>::make_json(
     return out;
 }
 
-// Element i of the region is timer bit i. Whether that timer is enabled is its bit in the ERISC's
-// code_profiling_timers field, written only when the context names the ERISC.
+// Element i of the region is timer bit i. Whether the ERISC has the timer on is the region's analysis.
 json Interpreter<CodeProfilingTimerResult>::make_json(
     const CodeProfilingTimerResult& value, const ValueContext& context) {
     json out;
     out["timer"] = make_code_profiling_timer_json(context.element_index);
-    const std::optional<uint32_t> erisc = manifest::find_region_path_erisc(context.path);
-    if (erisc.has_value() && context.element_index < sizeof(uint32_t) * 8) {
-        if (const manifest::RouterFields* fields = find_erisc_router_fields(context.router, *erisc)) {
-            out["enabled"] = (fields->code_profiling_timers & (uint32_t{1} << context.element_index)) != 0;
-        }
-    }
     out["total_cycles"] = value.total_cycles;
     out["num_instances"] = value.num_instances;
     return out;
@@ -260,7 +216,7 @@ json Interpreter<FabricTelemetry>::make_json(const FabricTelemetry& value, const
     }
     json out;
     out["static_info"] = make_static_info_json(value.static_info);
-    out["dynamic_info"] = make_dynamic_info_json(value.dynamic_info, context.router);
+    out["dynamic_info"] = make_dynamic_info_json(value.dynamic_info);
     out["postcode"] = detail::make_enum_json(static_cast<EDMStatus>(value.postcode));
     return out;
 }

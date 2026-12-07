@@ -41,9 +41,8 @@ struct RoutingTableCopy {
     std::vector<std::string> routers;
     // The first router's read: its table, with its state_manager, and where its bytes are in the .bin.
     RoutingTableRead read;
-    // The first router's, which the table's JSON is written in the context of.
+    // The first router's, whose mesh the table's JSON is written in the context of.
     manifest::RouterRef read_router_ref;
-    const manifest::Router* read_manifest_router = nullptr;
 };
 
 // One chip's copies. One is the normal case.

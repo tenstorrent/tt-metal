@@ -196,8 +196,7 @@ RoutingAnalysis analyze_routing_tables(
             return std::ranges::equal(get_common_routing_table_bytes(other.read.table), bytes);
         });
         if (copy == chip->copies.end()) {
-            chip->copies.push_back(RoutingTableCopy{
-                .read = std::move(*read), .read_router_ref = ref, .read_manifest_router = &capture.get_router()});
+            chip->copies.push_back(RoutingTableCopy{.read = *read, .read_router_ref = ref});
             copy = std::prev(chip->copies.end());
         }
         copy->routers.push_back(capture.get_path());
@@ -216,11 +215,7 @@ json make_chip_routing_json(const ChipRouting& routing, const RankContext& rank)
     const std::string routing_table_path = make_arch_area_path("routing_table");
     for (const RoutingTableCopy& copy : routing.copies) {
         const ValueContext context{
-            .rank = rank,
-            .mesh = get_router_mesh(rank.facts, copy.read_router_ref),
-            .router = *copy.read_manifest_router,
-            .router_ref = copy.read_router_ref,
-            .path = routing_table_path};
+            .rank = rank, .mesh = get_router_mesh(rank.facts, copy.read_router_ref), .path = routing_table_path};
         json entry;
         entry["routers"] = copy.routers;
         entry["read_router"] = copy.routers.front();

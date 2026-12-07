@@ -77,12 +77,7 @@ void check_stream_count(
 // coverage, and its findings. Returns its `decoded`.
 template <typename Region>
 json decode_region(std::string_view path, const Region& region, RouterWalk& walk) {
-    const ValueContext context{
-        .rank = walk.rank,
-        .mesh = walk.mesh,
-        .router = *walk.decoded.router,
-        .router_ref = walk.decoded.ref,
-        .path = path};
+    const ValueContext context{.rank = walk.rank, .mesh = walk.mesh, .path = path};
     const std::string region_path = fmt::format("{}/{}", walk.decoded.path, path);
     const auto decode_values = [&](const auto& values) {
         count_region(values, walk.decoded.capture);
@@ -146,6 +141,10 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
         decoded.activity = judge_router_activity(capture, facts.arch);
     }
     decoded.directions = find_router_directions(router);
+    decoded.handshakes = analyze_handshakes(capture);
+    decoded.code_profiling_timers = find_enabled_code_profiling_timers(router);
+    decoded.telemetry_statistics = find_written_telemetry_statistics(router);
+    decoded.header_slots = analyze_header_slots(capture, rank);
 
     decoded.findings = find_capture_findings(capture);
     std::ranges::move(region_findings, std::back_inserter(decoded.findings));

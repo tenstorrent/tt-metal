@@ -182,15 +182,15 @@ What each kind of region gives, and why a region is unread, are in [READ.md](doc
 ```mermaid
 flowchart LR
     value(["one value of type T"]) --> interpreter["Interpreter#lt;T#gt;::make_json"]
-    context(["ValueContext<br/>rank, mesh, router,<br/>router_ref, path, element"]) --> interpreter
+    context(["ValueContext<br/>rank, mesh,<br/>path, element"]) --> interpreter
     interpreter --> json(["JSON"])
 ```
 
 Each registered type has an `Interpreter<T>` that turns one value into what a person reads: an enum's name, a
-struct's members, a packet header's command, route and path. The walk builds the value's `ValueContext`, so an
+struct's members, a packet header's command and route. The walk builds the value's `ValueContext`, so an
 interpreter that needs more than its value, such as which ERISC the value is from or the mesh a packet's route
 crosses, reads it from there and looks nothing up. The `RankContext` in it holds the facts and the `MeshGeometry`,
-which a packet's path is walked through.
+which the analyses share.
 
 An interpreter sees one value. It never sees bytes, another region, another round or another router: anything that
 needs two values is analysis. It never throws, whatever the value holds. A `static_assert` over the manifest's
@@ -221,13 +221,14 @@ area with `for_each_arch_area`. The walk hands over each region as its typed mem
 4. adds the region's findings: why it's unread, an enum value that names no enumerator, or a stream register's count
 above its channel's slots.
 
-Then it judges the router's activity from its heartbeat and telemetry reads, and finds each VC's connected and live
-directions.
+Then it judges the router's activity from its heartbeat and telemetry reads, finds each VC's connected and live
+directions, and checks whether each ERISC's handshake completed, which of its code profiling timers are on, and which
+telemetry statistics it writes.
 
 **Why it's a boundary:** a `DecodedRouter` holds only what one router's own capture and manifest entry give. It
 carries nothing for a later stage to pick up, so the router stage can be read, and tested, on its own.
 
-Activity and directions are in [ANALYSES.md](docs/ANALYSES.md).
+Activity, directions, handshakes, code profiling timers and telemetry statistics are in [ANALYSES.md](docs/ANALYSES.md).
 
 ### 6. Rank analyses
 
@@ -269,7 +270,8 @@ flowchart LR
 `make_decoded_json` writes the manifest with the manifest's own writer, with each router's fields on its node. Then it
 places each result on the node it's about:
 
-- each region's `decoded` at the region's path below its router's node;
+- each region's `decoded` at the region's path below its router's node, and, for a region decode concludes something
+about, such as a handshake, its `analysis`;
 - each router core's copy of the arch areas in its `l1_areas`;
 - each router's `analysis`: `capture`, `activity`, `directions` and `routing_table`;
 - each sender channel's `analysis.uncredited_at_peer`, and each chip's `analysis.routing`;
@@ -309,14 +311,14 @@ decode. An error finding makes the exit status 1.
 | `fabric_decode_interpret.{hpp,cpp}` | 4. Interpretation: `RankContext`, `ValueContext`, `Interpreter<T>` for words, enums and structs |
 | `fabric_decode_enum_names.hpp` | The names of the enums enchantum can't reach |
 | `fabric_decode_packet_header.{hpp,cpp}` | A packet header's command and route, read as the router kernel reads them |
-| `fabric_decode_packet_path.{hpp,cpp}` | A ring buffer slot's path: the hops its route takes |
+| `fabric_decode_packet_path.{hpp,cpp}` | A ring buffer slot's path: the hops its route takes, and each ring buffer's header slots analysis |
 | `fabric_decode_mesh_geometry.{hpp,cpp}` | `MeshGeometry`: each mesh's coordinates, the step between chips, and the router that receives from a side |
 | `fabric_decode_stream_registers.{hpp,cpp}` | What a stream register's value means, against its channel's facts |
 | `fabric_decode_routing_table.{hpp,cpp}` | `routing_l1_info_t` as JSON |
 | `fabric_decode_region_json.{hpp,cpp}` | A region's `decoded` shape: its reads, each element interpreted |
 | `fabric_decode_router.{hpp,cpp}` | 5. Router stage: `decode_router`, `DecodedRouter` |
 | `fabric_decode_activity.{hpp,cpp}` | Whether a router was running, from its heartbeat and telemetry |
-| `fabric_decode_router_analysis.{hpp,cpp}` | A router's capture coverage and its VCs' directions |
+| `fabric_decode_router_analysis.{hpp,cpp}` | A router's capture coverage, its VCs' directions, and its ERISCs' handshakes, code profiling timers and telemetry statistics |
 | `fabric_decode_routing.{hpp,cpp}` | 6. Rank analysis: routing table copies per chip |
 | `fabric_decode_uncredited_at_peer.{hpp,cpp}` | 6. Rank analysis: uncredited at peer per sender channel |
 | `fabric_decode_findings.{hpp,cpp}` | `FindingCode`, severity, and the findings' JSON |
@@ -342,8 +344,8 @@ hand, and write captures with capture's own `.bin` writer:
 - `test_decode_read.cpp`: typed read gives back each element at its stride, each round's read then the full read's,
 an inactive region's bytes, a stream register's word under its read mask, each ring buffer slot as the run's header,
 and the right `Unread` when the region, its router or the router's L1 wasn't read.
-- `test_decode_interpret.cpp`: interpreters that read their context, such as a code profiling timer enabled by its
-ERISC, and a slot's path starting at its own router.
+- `test_decode_interpret.cpp`: interpreters that read their context, and the analyses beside them, such as a code
+profiling timer enabled by its ERISC, a slot's path starting at its own router, and a slot never written.
 - `test_decode_stream_registers.cpp`: a register's facts from where it sits, and uncredited at peer from two routers'
 captures.
 - `test_decode_mesh_geometry.cpp`: steps between chips, wrapping on a torus axis, and the router that receives from a

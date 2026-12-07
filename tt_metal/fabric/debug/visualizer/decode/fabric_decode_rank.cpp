@@ -9,6 +9,7 @@
 #include <ios>
 #include <iterator>
 #include <span>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -21,8 +22,10 @@
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_stream_registers.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
@@ -135,6 +138,17 @@ json make_coverage_json(const DecodedRank& rank) {
     return out;
 }
 
+// Puts `analysis`, a conclusion about one region, on the region's node at `region_path` below the router's `node`.
+void place_region_analysis(const DecodedRouter& router, std::string_view region_path, json analysis, json& node) {
+    const json::json_pointer region_pointer("/" + std::string(region_path));
+    TT_FATAL(
+        node.contains(region_pointer) && node[region_pointer].is_object(),
+        "Fabric decode: {} has no region node at {} for its analysis",
+        router.path,
+        region_path);
+    node[region_pointer]["analysis"] = std::move(analysis);
+}
+
 // Puts the router's `decoded` values, its l1_areas and its analysis on its node. Its analysis.routing_table is from
 // the rank's `routing`.
 void place_router(
@@ -156,6 +170,24 @@ void place_router(
             region.path);
         node[region_pointer]["decoded"] = region.decoded;
     }
+    // Each region's own analysis: what decode concludes about its value.
+    for (const EriscHandshake& handshake : router.handshakes) {
+        place_region_analysis(
+            router,
+            manifest::format_fields_member_region_path("", handshake.erisc, "handshake"),
+            make_handshake_json(handshake),
+            node);
+    }
+    for (const EriscCodeProfilingTimers& timers : router.code_profiling_timers) {
+        place_region_analysis(
+            router,
+            manifest::format_fields_member_region_path("", timers.erisc, "code_profiling"),
+            make_code_profiling_timers_json(timers),
+            node);
+    }
+    for (const RingBufferHeaderSlots& ring_buffer : router.header_slots) {
+        place_region_analysis(router, ring_buffer.path, make_header_slots_json(ring_buffer), node);
+    }
     // Every router core has its own copy of the arch areas: its l1_areas node has the arch block's keys for each,
     // and its own decoded.
     json l1_areas = json::object();
@@ -165,6 +197,11 @@ void place_router(
         l1_areas[area.name] = std::move(area_json);
     }
     node["l1_areas"] = std::move(l1_areas);
+    place_region_analysis(
+        router,
+        make_arch_area_path("fabric_telemetry"),
+        make_telemetry_statistics_json(router.telemetry_statistics),
+        node);
     json analysis;
     analysis["capture"] = make_capture_json(router.capture);
     analysis["activity"] = router.activity.has_value() ? make_activity_json(*router.activity, protocol) : json(nullptr);
@@ -205,6 +242,7 @@ json make_analysis_json(const DecodedRank& rank) {
     vocabulary["hop_action_1d"] = make_1d_hop_action_vocabulary_json();
     vocabulary["action_2d"] = make_2d_action_vocabulary_json();
     vocabulary["path_end"] = make_vocabulary_list_json<PathEnd>();
+    vocabulary["credit_mode"] = make_vocabulary_list_json<CreditMode>();
     json findings = json::array();
     for (const Finding& finding : rank.findings) {
         findings.push_back(make_finding_json(finding));

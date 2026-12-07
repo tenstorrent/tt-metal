@@ -6,14 +6,16 @@
 
 #include <bit>
 #include <set>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
-#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
+#include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_regions.hpp"
 
 namespace tt::tt_fabric::decode {
 
@@ -117,20 +119,19 @@ struct FirstNode {
 // Who reads the slot's route next. A receiver slot: its own router, on the slot's VC. A sender slot: the receiver at
 // the far end of its router's link, on the same VC; a stop when the link leaves the mesh (its far side rewrites the
 // map) or goes nowhere decode can place.
-std::optional<FirstNode> find_first_node(const ValueContext& context) {
-    // The interpreters that call this are a ring buffer's, so the path is the slot's channel's ring buffer.
-    const std::optional<manifest::RegionPathChannel> slot = manifest::find_region_path_channel(context.path);
-    if (!slot.has_value()) {
+std::optional<FirstNode> find_first_node(const SlotLocation& slot) {
+    const std::optional<manifest::RegionPathChannel> channel = manifest::find_region_path_channel(slot.path);
+    if (!channel.has_value()) {
         return std::nullopt;
     }
-    const manifest::Router& router = context.router;
-    const FabricNodeId chip = context.router_ref.node;
+    const manifest::Router& router = slot.router;
+    const FabricNodeId chip = slot.router_ref.node;
     const eth_chan_directions facing = find_router_facing(router);
-    if (slot->is_receiver) {
-        const manifest::ReceiverChannel* receiver = find_receiver(router, slot->vc, slot->channel);
+    if (channel->is_receiver) {
+        const manifest::ReceiverChannel* receiver = find_receiver(router, channel->vc, channel->channel);
         return FirstNode{
-            .node = make_hop(context.rank.facts, chip, facing, context.router_ref, slot->vc),
-            .receiver_channel = slot->channel,
+            .node = make_hop(slot.rank.facts, chip, facing, slot.router_ref, channel->vc),
+            .receiver_channel = channel->channel,
             .intermesh_ingress = receiver != nullptr && is_intermesh_ingress(*receiver)};
     }
     if (router.link.edge_capability == EdgeCapability::INTERMESH) {
@@ -138,7 +139,7 @@ std::optional<FirstNode> find_first_node(const ValueContext& context) {
             router.link.peer.has_value() ? std::optional(router.link.peer->node) : std::nullopt;
         return FirstNode{.node = make_stop(peer_chip, PathEnd::LEAVES_MESH)};
     }
-    return FirstNode{.node = follow_link(context.rank, chip, facing, context.router_ref.key.routing_plane, slot->vc)};
+    return FirstNode{.node = follow_link(slot.rank, chip, facing, slot.router_ref.key.routing_plane, channel->vc)};
 }
 
 // The VC a hop's receiver forwards on, which its children are received on. Each VC has one receiver channel, so a
@@ -204,12 +205,12 @@ eth_chan_directions find_1d_exit_direction(
     return get_opposite_direction(facing);
 }
 
-json make_1d_path_json(std::span<const HopAction> actions, const ValueContext& context) {
-    const std::optional<FirstNode> first = find_first_node(context);
+json make_1d_path_json(std::span<const HopAction> actions, const SlotLocation& slot) {
+    const std::optional<FirstNode> first = find_first_node(slot);
     if (!first.has_value()) {
         return json(nullptr);
     }
-    const routing_plane_id_t routing_plane = context.router_ref.key.routing_plane;
+    const routing_plane_id_t routing_plane = slot.router_ref.key.routing_plane;
     std::vector<PathNode> nodes{first->node};
     // A chain: each node reads the next action, and a forward adds the next node. The actions end with one that
     // doesn't forward, so the chain ends there at the latest.
@@ -222,9 +223,9 @@ json make_1d_path_json(std::span<const HopAction> actions, const ValueContext& c
             node.end = node.delivers ? PathEnd::DELIVERED : PathEnd::NO_ACTION;
             break;
         }
-        const eth_chan_directions exit = find_1d_exit_direction(context.rank.geometry, *node.chip, node.facing);
+        const eth_chan_directions exit = find_1d_exit_direction(slot.rank.geometry, *node.chip, node.facing);
         PathNode next = follow_link(
-            context.rank,
+            slot.rank,
             *node.chip,
             exit,
             routing_plane,
@@ -236,13 +237,13 @@ json make_1d_path_json(std::span<const HopAction> actions, const ValueContext& c
     return make_nodes_json(nodes);
 }
 
-json make_2d_path_json(const Route2DMaps& maps, const ValueContext& context) {
-    const std::optional<FirstNode> first = find_first_node(context);
+json make_2d_path_json(const Route2DMaps& maps, const SlotLocation& slot) {
+    const std::optional<FirstNode> first = find_first_node(slot);
     if (!first.has_value()) {
         return json(nullptr);
     }
-    const MeshGeometry& geometry = context.rank.geometry;
-    const routing_plane_id_t routing_plane = context.router_ref.key.routing_plane;
+    const MeshGeometry& geometry = slot.rank.geometry;
+    const routing_plane_id_t routing_plane = slot.router_ref.key.routing_plane;
     std::vector<PathNode> nodes{first->node};
     // Each chip and side a hop reached. Finite, so the walk ends: a hop reaching one again is a loops stop.
     std::set<std::pair<FabricNodeId, eth_chan_directions>> reached;
@@ -277,7 +278,7 @@ json make_2d_path_json(const Route2DMaps& maps, const ValueContext& context) {
                 continue;
             }
             const auto direction = static_cast<eth_chan_directions>(bit);
-            PathNode child = follow_link(context.rank, chip, direction, routing_plane, forwarding_vc);
+            PathNode child = follow_link(slot.rank, chip, direction, routing_plane, forwarding_vc);
             if (!child.end.has_value() && !reached.emplace(*child.chip, child.facing).second) {
                 child = make_stop(child.chip, PathEnd::LOOPS);
             }
@@ -287,6 +288,44 @@ json make_2d_path_json(const Route2DMaps& maps, const ValueContext& context) {
         }
     }
     return make_nodes_json(nodes);
+}
+
+std::vector<RingBufferHeaderSlots> analyze_header_slots(const RouterCapture& capture, const RankContext& rank) {
+    std::vector<RingBufferHeaderSlots> ring_buffers;
+    const manifest::Router& router = capture.get_router();
+    manifest::for_each_router_region(router, [&](std::string_view path, const auto& region) {
+        if constexpr (manifest::is_ring_buffer_v<std::remove_cvref_t<decltype(region)>>) {
+            const SlotLocation slot{.rank = rank, .router = router, .router_ref = capture.get_ref(), .path = path};
+            visit_run_packet_header_type(rank.facts.fabric, [&]<typename Header>(std::type_identity<Header>) {
+                const RegionValues<Header> values = read_ring_buffer<Header>(capture, region);
+                const RegionRead<Header>* read = find_full_read(values);
+                if (read == nullptr) {
+                    return;
+                }
+                RingBufferHeaderSlots ring_buffer{.path = std::string(path)};
+                for (const Header& header : read->elements) {
+                    const bool written = is_slot_written(header);
+                    ring_buffer.slots.push_back(
+                        {.written = written, .path = written ? make_header_path_json(header, slot) : json(nullptr)});
+                }
+                ring_buffers.push_back(std::move(ring_buffer));
+            });
+        }
+    });
+    return ring_buffers;
+}
+
+json make_header_slots_json(const RingBufferHeaderSlots& ring_buffer) {
+    json slots = json::array();
+    for (const HeaderSlot& slot : ring_buffer.slots) {
+        json entry;
+        entry["written"] = slot.written;
+        entry["path"] = slot.path;
+        slots.push_back(std::move(entry));
+    }
+    json out;
+    out["slots"] = std::move(slots);
+    return out;
 }
 
 }  // namespace tt::tt_fabric::decode

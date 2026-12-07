@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -43,6 +44,19 @@ json make_noc_command_json(
 std::vector<RoutingFieldsConstants::LowLatency::HopAction> read_1d_hop_actions(
     uint32_t routing_word, std::span<const uint32_t> extension_words);
 
+// A 1D header's hop actions (read_1d_hop_actions), from its routing word and its extension words.
+template <uint32_t ExtensionWords>
+std::vector<RoutingFieldsConstants::LowLatency::HopAction> read_1d_header_hop_actions(
+    const LowLatencyPacketHeaderT<ExtensionWords>& header) {
+    std::array<uint32_t, ExtensionWords> extension_words{};
+    if constexpr (ExtensionWords > 0) {
+        for (uint32_t index = 0; index < ExtensionWords; ++index) {
+            extension_words[index] = header.routing_fields.route_buffer[index];
+        }
+    }
+    return read_1d_hop_actions(header.routing_fields.value, extension_words);
+}
+
 // A 1D route: { actions }, each hop action's name.
 json make_1d_route_json(std::span<const RoutingFieldsConstants::LowLatency::HopAction> actions);
 
@@ -53,6 +67,17 @@ struct Route2DMaps {
     std::span<const uint8_t> x;
 };
 Route2DMaps split_2d_route_maps(std::span<const uint8_t> route_buffer, const manifest::Mesh& mesh);
+
+// A copy of a 2D header's route buffer, for split_2d_route_maps: the header is packed, and its members aren't bound to
+// by reference.
+template <int RouteBufferSize>
+std::array<uint8_t, RouteBufferSize> copy_2d_route_buffer(const HybridMeshPacketHeaderT<RouteBufferSize>& header) {
+    std::array<uint8_t, RouteBufferSize> route_buffer{};
+    for (size_t index = 0; index < route_buffer.size(); ++index) {
+        route_buffer[index] = header.route_buffer[index];
+    }
+    return route_buffer;
+}
 
 // A 2D action byte as names, lowest bit first: a direction's name for each Ethernet bit (east, west, north, south, z),
 // "local" for local delivery, and "bit6", "bit7" for the reserved bits, so nothing in the byte is hidden.

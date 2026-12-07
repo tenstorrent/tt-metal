@@ -11,7 +11,9 @@
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -41,22 +43,25 @@ std::optional<uint32_t> find_landing_channel_depth(
     return find_channel_depth(sibling->channels.senders[landing.vc][landing.channel].ring_buffer);
 }
 
-// Whether ERISC `erisc` of `router` takes VC `vc`'s packets at first-level ack: the builder feeds each ERISC
-// ENABLE_FIRST_LEVEL_ACK_VC<v>, which the manifest records as the first_level_ack field of the router's sender
+// The credit mode of VC `vc` on ERISC `erisc` of `router`, from the first_level_ack field of the router's sender
 // channels on that VC. Null when the router has no sender channel there.
-std::optional<bool> find_first_level_ack(const manifest::Router& router, size_t vc, size_t erisc) {
+std::optional<CreditMode> find_credit_mode(const manifest::Router& router, size_t vc, size_t erisc) {
     if (vc >= router.channels.senders.size()) {
         return std::nullopt;
     }
     for (const manifest::SenderChannel& sender : router.channels.senders[vc]) {
         if (erisc < sender.fields.size()) {
-            return sender.fields[erisc].first_level_ack;
+            return describe_credit_mode(sender.fields[erisc].first_level_ack);
         }
     }
     return std::nullopt;
 }
 
 }  // namespace
+
+CreditMode describe_credit_mode(bool first_level_ack) {
+    return first_level_ack ? CreditMode::FIRST_LEVEL_ACK : CreditMode::COMPLETION;
+}
 
 StreamRegisterFacts describe_stream_register_facts(
     const manifest::ManifestFacts& facts, const manifest::Router& router, std::string_view path) {
@@ -69,8 +74,7 @@ StreamRegisterFacts describe_stream_register_facts(
         const std::optional<uint32_t> erisc = manifest::find_region_path_erisc(path);
         return StreamRegisterFacts{
             .depth = find_channel_depth(receiver.ring_buffer),
-            .first_level_ack =
-                erisc.has_value() ? find_first_level_ack(router, channel->vc, *erisc) : std::optional<bool>()};
+            .credit_mode = erisc.has_value() ? find_credit_mode(router, channel->vc, *erisc) : std::nullopt};
     }
     if (const std::optional<manifest::RegionPathEdge> where = manifest::find_region_path_edge(path)) {
         const auto& edges = router.intra_chip_downstream_edges.at(where->vc);
@@ -136,11 +140,9 @@ json make_stream_count_json(uint32_t count, StreamRole role, const StreamRegiste
             out["uncredited"] = optional_json(find_slots_not_counted(count, depth));
             break;
         case StreamRole::RECEIVER_PKTS_SENT:
-            if (register_facts.first_level_ack.has_value()) {
-                out["taken_at"] = *register_facts.first_level_ack ? "first_level_ack" : "retire";
-            } else {
-                out["taken_at"] = nullptr;
-            }
+            out["credit_mode"] = register_facts.credit_mode.has_value()
+                                     ? json(visualizer::lower_enum_name(*register_facts.credit_mode))
+                                     : json(nullptr);
             break;
         case StreamRole::SENDER_PKTS_ACKED:
         case StreamRole::SENDER_PKTS_COMPLETED:

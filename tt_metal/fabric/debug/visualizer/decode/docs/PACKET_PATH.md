@@ -1,22 +1,24 @@
 # Packet paths
 
 How decode shows a packet waiting in a ring buffer slot: what it does where it delivers, the route its header holds,
-and the hops that route takes from the router that reads it next. The packet header interpreters write all three
-(see [INTERPRET.md](INTERPRET.md)). The path is walked through `MeshGeometry`, which the rank builds once.
+and the hops that route takes from the router that reads it next. The packet header interpreters write the command and
+the route, as each slot's `decoded` (see [INTERPRET.md](INTERPRET.md)). The path is a conclusion across routers, so
+it's the ring buffer's analysis, written by `analyze_header_slots` in the router stage and walked through
+`MeshGeometry`, which the rank builds once.
 
 ```mermaid
 flowchart LR
     header(["packet header<br/>one slot"]) --> command["make_noc_command_json"]
     header --> route["1D: read_1d_hop_actions<br/>2D: split_2d_route_maps"]
-    route --> path["make_1d_path_json<br/>make_2d_path_json"]
-    context(["ValueContext<br/>router, slot's channel"]) --> path
+    route --> path["make_header_path_json"]
+    location(["SlotLocation<br/>router, slot's channel"]) --> path
     geometry(["MeshGeometry"]) --> path
-    command --> slot(["slot: command, route, path"])
-    route --> slot
-    path --> slot
+    command --> decoded(["slot's decoded:<br/>command, route"])
+    route --> decoded
+    header --> written["is_slot_written"]
+    written --> analysis(["ring buffer's analysis:<br/>slots: written, path"])
+    path --> analysis
 ```
-
-A slot no packet was ever written to is all zero, since routers zero every header at startup. Its `decoded` is null.
 
 ## The slot
 
@@ -25,9 +27,19 @@ A slot no packet was ever written to is all zero, since routers zero every heade
 | `payload_size_bytes`, `noc_send_type`, `src_ch_id` | The members every header type shares |
 | `command` | What the packet does where it delivers: the command member the router reads for its `noc_send_type`, with each NOC address split into `{ x, y, address }` by the manifest's NOC address layout |
 | `route` | The route as the header holds it |
-| `path` | The hops the route takes, or null for a slot outside a channel |
 
-Each part reads the header the way the router kernel does, through the kernel's own types and helpers.
+Each part reads the header the way the router kernel does, through the kernel's own types and helpers. A slot no
+packet was ever written to is all zero, since routers zero every header at startup; its `decoded` shows the zeros as
+read.
+
+## The ring buffer's analysis
+
+Each ring buffer that capture read in full has an `analysis` on its node: `{ slots }`, one per slot, in slot order.
+
+| Key | What it is |
+| --- | --- |
+| `written` | Whether a packet was ever written to the slot: some byte of its header isn't zero (`is_slot_written`) |
+| `path` | The hops the slot's route takes. Null for a slot never written, or outside a channel |
 
 ## The route
 
@@ -82,8 +94,8 @@ tree for a 2D multicast.
 
 ### The first node
 
-The path starts at the router that reads the slot's route next, found from the slot's channel, which the context's
-path names:
+The path starts at the router that reads the slot's route next, found from the slot's channel, which the slot
+location's path names:
 
 ```mermaid
 flowchart TD
