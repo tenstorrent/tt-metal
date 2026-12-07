@@ -1,4 +1,4 @@
-STATUS: current item: six workstreams running (kv8, long1m, buckets, hang, ref131k, deepswe) | started at: 2026-12-07T10:20Z | next item: merge kv8 + long1m, then outcome measurements (decode / prefill / served incl. 1M), accuracy at 131K, gpqa10 + deepswe-short, then long evals by ~04:00Z 12-08 | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
+STATUS: current item: re-plan for USER-NOTE-1 (CI release on agentic-models, draft PR) + 9 workstreams | started at: 2026-12-07T10:48Z | next item: merge kv8 / long1m / buckets; first CI serve + draft PR (ci); pins gap verdict (pins) | decode DRAM util b1 32K: 0.30 (A release, o1_final 6.476 ms) | 1M: not run
 
 # Qwen4-35B-A3B on QB2, combined version (branch `qwen4-ab`, from A's `bringup` release + B's long-context ideas)
 
@@ -24,6 +24,23 @@ exist; the run's own spec matches the prompt's goal (1M served at B 1, DeepSWE v
 - Decode hang (A: ~1 per 250K B=8 steps, GR multicast): DeepSWE is ~4M steps, so it must be fixed or survived (server
   watchdog + harness retry).
 
+
+## Re-plan (2026-12-07 10:48Z, USER-NOTE-1: runs/qwen4-ab/USER-NOTE-1.md)
+New final goal: a draft PR on tenstorrent/agentic-models (vLLM package) as soon as something serves in CI; one release
+run on agentic-models CI (Manual QB2 vLLM Test) with a benchmark matrix (incl. one user up to 1M), full GPQA-198 and a
+4-task DeepSWE set (MiMo's nightly tasks); >= ~150 tok/s per user at one user, A's speeds or better at 1-32 users. The
+full 113-task DeepSWE is dropped as the target (only if time allows). GitHub access and four more QB2s were added.
+- The "DeepSWE on this host" choice above is superseded: CI is reachable now; DeepSWE runs as the 4-task set, locally on
+  p05t01 (B's harness and cached images) while iterating and on CI for the release.
+- Decode buckets become critical (one CI server config must give one user ~150 tok/s): buckets agent gets board priority.
+- Hosts: p06t04 (here) = development of the combined version (board shared by kv8, long1m, buckets, speed, hang);
+  p05t02 = port to the agentic-models pins (tt-metal 37178622) by agent "pins": gap verdict in its first hour;
+  p05t01 = evals / soaks (deepswe agent sets up a build of our branch); p05t05 = CPU fp32 long reference only (ref131k;
+  228 GB RAM). Not used: p05t06's boards (and p05t05's), because both run an active GitHub Actions runner service, so a
+  CI job could take the boards mid-run; p05t06 also has only 124 GB disk (caches alone are ~114 GB).
+- New agents: ci (tt-metal mvasiljevic/qwen4-ab + CI wiring ported from the run-a-ci branch, agentic-models package,
+  tt-inference-server spec / benchmark matrix / GPQA / DeepSWE-4 tasks, CI runs, the draft PR; doc/AB_ci.md), pins
+  (doc/AB_pins.md).
 
 ## Workstreams (agents in detached worktrees /home/ubuntu/bringup/wt/<name>; commits cherry-picked onto qwen4-ab)
 | name | goal | estimate (agent h / board h) | deadline (UTC) | notes |
