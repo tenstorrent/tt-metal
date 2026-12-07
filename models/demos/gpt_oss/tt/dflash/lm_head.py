@@ -32,7 +32,7 @@ def _hf_lm_head():
 
     rounded = env_path("GPT_OSS_DENSE_ROUNDED_DECODE")
     if rounded:
-        return torch.load(rounded, mmap=True)["lm_head.weight"]
+        return torch.load(rounded, mmap=True, weights_only=True)["lm_head.weight"]
 
     model = os.getenv("HF_MODEL", "openai/gpt-oss-20b")
 

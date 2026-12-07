@@ -20,7 +20,7 @@ from .fused_decode.config import fused_decode_supported
 from .fused_decode.inputs import DecodeInputs
 from .fused_decode.terminal import DecodeTerminal, FusedSamplingGenerator
 from .host_readback import DecodeHostReadback, DecodeHostRows
-from .layer import DecoderLayer
+from .layer import DecoderLayer, prefill_residual_bf16
 from .rms_norm import RMSNorm
 from .weight_source import dense_rounded_tag
 
@@ -185,6 +185,7 @@ class Model:
             mesh_config: Mesh configuration for parallelization
         """
         self.mesh_device = mesh_device
+        self.prefill_residual_bf16 = prefill_residual_bf16()  # layer.py: the embedding and the layers read one value
         # Runtime bounds for the post-prefill tail's slice. Allocated here, before any trace
         # exists: created lazily on first use they would themselves be stranded across replays.
         self._tail_slice_start = ttnn.from_torch(
@@ -1408,7 +1409,7 @@ class Model:
             tokens,
             self.embedding_weight,
             layout=ttnn.TILE_LAYOUT,
-            dtype=ttnn.bfloat16 if os.environ.get("GPT_OSS_PREFILL_RESIDUAL_BF16") == "1" else ttnn.bfloat8_b,
+            dtype=ttnn.bfloat16 if self.prefill_residual_bf16 else ttnn.bfloat8_b,
         )
         # Keep `tokens` allocated: trace replay updates this same device buffer via copy_host_to_device.
         # Deallocating it here breaks prefill trace replay with "Buffer must be allocated on device".
@@ -1463,7 +1464,7 @@ class Model:
                 tokens,
                 self.embedding_weight,
                 layout=ttnn.TILE_LAYOUT,
-                dtype=ttnn.bfloat16 if os.environ.get("GPT_OSS_PREFILL_RESIDUAL_BF16") == "1" else ttnn.bfloat8_b,
+                dtype=ttnn.bfloat16 if self.prefill_residual_bf16 else ttnn.bfloat8_b,
             )
             tokens.deallocate(True)
 

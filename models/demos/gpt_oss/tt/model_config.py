@@ -17,6 +17,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 import ttnn
 from models.common.utility_functions import is_blackhole, is_wormhole_b0
+from models.demos.gpt_oss.settings import configure_release_defaults, setting
 from models.demos.gpt_oss.utils.lazy_state_dict import GptOssLazyStateDict
 from models.tt_transformers.tt.common import (
     calculate_prefill_warmup_seq_lens,
@@ -84,6 +85,14 @@ class ModelArgs:
             f"Using GPT-OSS model from: {self.model_path}"
             f"{' (dummy weights — no checkpoint load)' if self.dummy_weights else ''}"
         )
+        # The gpt-oss-20b release settings (settings.py), resolved for this model and mesh before any weight is read.
+        # Environment variables that are set still override them.
+        release = configure_release_defaults(self.model_path, mesh_device, self.dummy_weights)
+        if release:
+            logger.info(
+                f"gpt-oss-20b release settings on ({len(release)} switches without an environment override; "
+                "QuietBox 2 default, GPT_OSS_RELEASE_DEFAULTS=0 turns them off)"
+            )
 
         if self.dummy_weights:
             # Skip loading HF config for testing - use default values
@@ -326,7 +335,7 @@ class ModelArgs:
             return GptOssLazyStateDict(weights_path, head_dim, convert_to_meta_format=True)
 
         # Eager load: HF reference models (convert_to_meta_format=False) and GPT_OSS_EAGER_HF_LOAD=1.
-        if convert_to_meta_format and os.environ.get("GPT_OSS_DENSE_ROUNDED_DECODE", "").strip():
+        if convert_to_meta_format and setting("GPT_OSS_DENSE_ROUNDED_DECODE").strip():
             # The GPTQ-rounded dense weights are served only by the lazy state dict (utils/lazy_state_dict.py), while
             # the TT caches are named by them (weight_source.dense_rounded_tag): an eager build would write checkpoint
             # values into those caches, which later runs would load as the rounded weights.
@@ -399,7 +408,7 @@ class ModelArgs:
     @staticmethod
     def _settings(names):
         """The variables of names that are set (recorded in the weight-cache marker)."""
-        return {k: os.environ[k] for k in names if os.environ.get(k, "").strip()}
+        return {k: setting(k).strip() for k in names if setting(k).strip()}
 
     @staticmethod
     def _built_with(meta, **fields):

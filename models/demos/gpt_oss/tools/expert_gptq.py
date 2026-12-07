@@ -4,7 +4,7 @@
 """GPTQ rounding of gpt-oss-20b's MXFP4 routed experts onto the K-grouped bfloat4_b grid.
 
 This builds GPT_OSS_DECODE_SPLIT_ROUND_DIR (kgptq_experts/layer_<L>.pt), the expert weights the gpt-oss-20b release
-settings read (models/demos/gpt_oss/__init__.py) in the fused decode streams and the routed prefill experts.
+settings read (models/demos/gpt_oss/settings.py) in the fused decode streams and the routed prefill experts.
 
 The grid. A bfloat4_b block is 16 values that share one exponent; each value is a sign and a 3-bit magnitude in steps
 of 2^(e - 2), e the exponent of the block's largest value. tools/gptq_experts.py groups the 16 values along the

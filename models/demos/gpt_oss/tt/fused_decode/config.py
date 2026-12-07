@@ -13,6 +13,7 @@ their results straight into the next op's layout (Q/K/V heads, the flat partial 
 import os
 
 import ttnn
+from models.demos.gpt_oss.settings import flag, setting
 
 # Smallest compute grid the fused decode layout was validated on (residual / all-reduce 10x3, SDPA 8x8, the stream ops'
 # cores next to the 8 DRAM banks of the 11x10 Blackhole grid).
@@ -153,51 +154,64 @@ ROUTER_DECODE_WEIGHT_DTYPE = ttnn.bfloat8_b
 ROUTED_DECODE_BF8_LAYERS_ENV = "GPT_OSS_ROUTED_DECODE_BF8_LAYERS"
 # GPT_OSS_DECODE_EXPERTS_SPLIT holds the routed experts' MXFP4 weights exactly in the decode streams, as a BFP4 part
 # plus a BFP2 part read by the compressed custom_mm (fused_decode/mxfp4_split.py; on in the gpt-oss-20b release
-# settings, models/demos/gpt_oss/__init__.py). Overrides the bf8 expert switch for the streams it covers. Spec: "1" /
+# settings, models/demos/gpt_oss/settings.py). Overrides the bf8 expert switch for the streams it covers. Spec: "1" /
 # "all" (gate|up and down), "gate_up" or "down", optionally ":<comma list of layer ids>" (default every layer); "" / "0"
 # = off.
-DECODE_EXPERTS_SPLIT_SPEC = os.environ.get("GPT_OSS_DECODE_EXPERTS_SPLIT", "0").strip()
-DECODE_EXPERTS_SPLIT = DECODE_EXPERTS_SPLIT_SPEC not in ("", "0")
 
 
-# GPT_OSS_DECODE_SPLIT_RANKS=k or a comma list of k per layer (with GPT_OSS_DECODE_EXPERTS_SPLIT): only each token's top-k
-# routed experts read the exact split parts; the others read a BFP4 rounding (along K) stored after them. Unset: every
-# routed expert is exact.
-_SPLIT_RANKS_SPEC = os.environ.get("GPT_OSS_DECODE_SPLIT_RANKS", "").strip()
-DECODE_SPLIT_RANKS = [int(v) for v in _SPLIT_RANKS_SPEC.split(",")] if _SPLIT_RANKS_SPEC else None
+def decode_experts_split_spec():
+    """The GPT_OSS_DECODE_EXPERTS_SPLIT spec ("" / "0" = off)."""
+    return setting("GPT_OSS_DECODE_EXPERTS_SPLIT", "0").strip()
+
+
 # k counts the token's routed experts (gpt-oss: num_experts_per_tok = 4) that read the exact parts: a larger k would
 # make the kernels read exact blocks past the routed experts'.
 DECODE_ROUTED_EXPERTS_PER_TOKEN = 4
-if DECODE_SPLIT_RANKS is not None and not all(0 <= k <= DECODE_ROUTED_EXPERTS_PER_TOKEN for k in DECODE_SPLIT_RANKS):
-    raise ValueError(
-        f"GPT_OSS_DECODE_SPLIT_RANKS={_SPLIT_RANKS_SPEC!r}: each k must be 0..{DECODE_ROUTED_EXPERTS_PER_TOKEN} "
-        "(the routed experts per token)"
-    )
 
 
-# GPT_OSS_DECODE_SPLIT_ROUND_ONLY=1: a split stream with no exact rank (split_r0) stores only its rounded BFP4 parts,
-# columns contiguous like the BFP4 streams. Its [BFP4][BFP2][rounded BFP4] segments made every read skip the two exact
-# parts it never reads (2.3x the bytes per column apart): the GPTQ base (k0) ran 0.7% slower than the package.
-DECODE_SPLIT_ROUND_ONLY = os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_ONLY", "0") == "1"
+def decode_split_ranks_list():
+    """GPT_OSS_DECODE_SPLIT_RANKS=k or a comma list of k per layer (with GPT_OSS_DECODE_EXPERTS_SPLIT): only each
+    token's top-k routed experts read the exact split parts; the others read a BFP4 rounding (along K) stored after
+    them. None (unset): every routed expert is exact."""
+    spec = setting("GPT_OSS_DECODE_SPLIT_RANKS").strip()
+    if not spec:
+        return None
+    ranks = [int(v) for v in spec.split(",")]
+    if not all(0 <= k <= DECODE_ROUTED_EXPERTS_PER_TOKEN for k in ranks):
+        raise ValueError(
+            f"GPT_OSS_DECODE_SPLIT_RANKS={spec!r}: each k must be 0..{DECODE_ROUTED_EXPERTS_PER_TOKEN} "
+            "(the routed experts per token)"
+        )
+    return ranks
 
 
-# GPT_OSS_DECODE_SPLIT_NATIVE=1 (with GPT_OSS_DECODE_SPLIT_ROUND_ONLY): a round-only rank-0 stream runs as a plain
-# bfloat4_b stream (the package's reader and custom_mm) of transposed tiles: its rounded part is already the package
-# column layout (K tiles + a bias tile, 576-byte BFP4 tiles), only transposed with the bias terms at K 0 and 16.
-DECODE_SPLIT_NATIVE = os.environ.get("GPT_OSS_DECODE_SPLIT_NATIVE", "0") == "1"
+def decode_split_round_only():
+    """GPT_OSS_DECODE_SPLIT_ROUND_ONLY=1: a split stream with no exact rank (split_r0) stores only its rounded BFP4
+    parts, columns contiguous like the BFP4 streams. Its [BFP4][BFP2][rounded BFP4] segments made every read skip the
+    two exact parts it never reads (2.3x the bytes per column apart): the GPTQ base (k0) ran 0.7% slower than the
+    package."""
+    return flag("GPT_OSS_DECODE_SPLIT_ROUND_ONLY")
+
+
+def decode_split_native():
+    """GPT_OSS_DECODE_SPLIT_NATIVE=1 (with GPT_OSS_DECODE_SPLIT_ROUND_ONLY): a round-only rank-0 stream runs as a plain
+    bfloat4_b stream (the package's reader and custom_mm) of transposed tiles: its rounded part is already the package
+    column layout (K tiles + a bias tile, 576-byte BFP4 tiles), only transposed with the bias terms at K 0 and 16."""
+    return flag("GPT_OSS_DECODE_SPLIT_NATIVE")
 
 
 def decode_split_ranks(layer_idx):
     """The exact routed ranks k of a layer (GPT_OSS_DECODE_SPLIT_RANKS), or None (every routed expert exact)."""
-    if DECODE_SPLIT_RANKS is None:
+    ranks = decode_split_ranks_list()
+    if ranks is None:
         return None
-    if len(DECODE_SPLIT_RANKS) == 1:
-        return DECODE_SPLIT_RANKS[0]
+    if len(ranks) == 1:
+        return ranks[0]
     assert layer_idx is not None, "a per-layer GPT_OSS_DECODE_SPLIT_RANKS needs the layer index"
     assert int(layer_idx) < len(
-        DECODE_SPLIT_RANKS
-    ), f"GPT_OSS_DECODE_SPLIT_RANKS lists {len(DECODE_SPLIT_RANKS)} layers; layer {layer_idx} has no entry"
-    return DECODE_SPLIT_RANKS[int(layer_idx)]
+        ranks
+    ), f"GPT_OSS_DECODE_SPLIT_RANKS lists {len(ranks)} layers; layer {layer_idx} has no entry"
+    return ranks[int(layer_idx)]
 
 
 def decode_split_dtype(layer_idx=None, stream=None):
@@ -209,9 +223,10 @@ def decode_split_dtype(layer_idx=None, stream=None):
 
 def decode_experts_split(layer_idx):
     """The decode streams ("gate_up", "down") of a layer held exactly by GPT_OSS_DECODE_EXPERTS_SPLIT."""
-    if not DECODE_EXPERTS_SPLIT:
+    spec = decode_experts_split_spec()
+    if spec in ("", "0"):
         return frozenset()
-    which, _, layers = DECODE_EXPERTS_SPLIT_SPEC.partition(":")
+    which, _, layers = spec.partition(":")
     streams = {"1": ("gate_up", "down"), "all": ("gate_up", "down"), "gate_up": ("gate_up",), "down": ("down",)}[which]
     if layers and (layer_idx is None or int(layer_idx) not in {int(x) for x in layers.split(",")}):
         return frozenset()
@@ -246,7 +261,11 @@ QKV_FUSED_ROPE_KV = os.environ.get("GPT_OSS_QKV_FUSED_ROPE_KV", "1") == "1"
 # GPT_OSS_QKV_ROPE_EXACT=2 (gpt-oss-20b release settings): the fused QKV kernel copies y / cos / sin into DST exactly
 # instead of loading them through LoFi custom_mm (which drops their last BF16 bit); y @ T still goes through LoFi
 # (kernels/stream_qkv_rope_compute.cpp QKV_ROPE_EXACT_LITE). Unset: the LoFi loads.
-QKV_ROPE_EXACT_LITE = os.environ.get("GPT_OSS_QKV_ROPE_EXACT") == "2"
+
+
+def qkv_rope_exact_lite():
+    return flag("GPT_OSS_QKV_ROPE_EXACT", "2")
+
 
 # Decode LM head (fused_decode/terminal.py): a DRAM-streaming copy of the LM-head weight, vocab split evenly over the TP
 # devices, BFP8 x BF16 LoFi like the other dense projections. Readers per DRAM bank (measured standalone: 1 and 2
@@ -281,12 +300,20 @@ SDPA_DECODE_B1_CORES_PER_HEAD = 32
 # inputs, so the gamma DRAM read and the reduce-scaler fill overlap the slot sum instead of gating it (1.4-1.5 us of the
 # 7.2 us router op and of the QKV op's boundary in a device profile, where the slots had long arrived). Same CB bytes:
 # bit-identical.
-DECODE_BOUNDARY_EARLY_SUM = os.environ.get("GPT_OSS_DECODE_BOUNDARY_EARLY_SUM") == "1"
+
+
+def decode_boundary_early_sum():
+    return flag("GPT_OSS_DECODE_BOUNDARY_EARLY_SUM")
+
+
 # GPT_OSS_DECODE_ROUTER_FAST_TOPK=1 (gpt-oss-20b release settings; unset = 4 argmax passes): the one-row decode
 # router's top-4 + softmax (kernels/router_topk.hpp topk_softmax_fast, in the router LinearStream writer) in one pass of
 # register insertions over word reads of the logits; ~1.9 us of the 7.2 us router op ran after its matmul in a device
 # profile. Same ids (ties to the lower id), weights and stage bytes: bit-identical.
-DECODE_ROUTER_FAST_TOPK = os.environ.get("GPT_OSS_DECODE_ROUTER_FAST_TOPK") == "1"
+
+
+def decode_router_fast_topk():
+    return flag("GPT_OSS_DECODE_ROUTER_FAST_TOPK")
 
 
 def sdpa_decode_program_config(sliding_window, one_user=False):

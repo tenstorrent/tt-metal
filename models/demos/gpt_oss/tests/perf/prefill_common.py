@@ -112,6 +112,10 @@ def env_snapshot():
     for k in ENV_KEYS:
         snap.setdefault(k, None)
     snap = dict(sorted(snap.items()))
+    # the gpt-oss-20b release switches in effect (settings.py: environment overrides or release values)
+    from models.demos.gpt_oss import settings
+
+    snap["_release_settings"] = {k: settings.setting(k) for k in settings.RELEASE_DEFAULTS_20B if settings.setting(k)}
     snap["_prompt_mode"] = prompt_mode()
     return snap
 

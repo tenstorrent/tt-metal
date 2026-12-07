@@ -8,10 +8,12 @@ a local path or a Hugging Face Hub location at a pinned revision:
 
     hf://<owner>/<repo>@<revision>[/<path in the repo>]
 
-A Hub location is downloaded once into the Hub cache (huggingface_hub; HF_TOKEN for private repos) and its local path
-returned: the directory's files for a directory, the file for a path ending in a file suffix. The revision is required
-and must be a full commit hash (40 hex digits), not a branch or tag: the weight caches are named by the location as
-given, so a revision that can move would leave caches built from other weights under the same name.
+A Hub location is downloaded once into the Hub cache (huggingface_hub; HF_TOKEN for private repos), each of its files
+checked against the SHA256SUMS file of the same revision, and its local path returned: the directory's files for a
+directory, the file for a path ending in a file suffix. A checked file gets a stamp (GPT_OSS_WEIGHT_CHECK_DIR, default
+~/.cache/tt_gpt_oss/verified), so later loads skip the hash. The revision is required and must be a full commit hash
+(40 hex digits), not a branch or tag: the weight caches are named by the location as given, so a revision that can
+move would leave caches built from other weights under the same name.
 """
 
 import functools
@@ -33,24 +35,93 @@ def _parse(value):
     return f"{owner}/{name}", revision, path.strip("/")
 
 
+SUMS_FILE = "SHA256SUMS"
+
+
+def _read_sums(path):
+    """SHA256SUMS ("<hex digest>  <path in the repo>" per line) -> {path: digest}."""
+    sums = {}
+    with open(path) as f:
+        for line in f:
+            if line.strip():
+                digest, name = line.split(maxsplit=1)
+                sums[name.strip().lstrip("*")] = digest.lower()
+    return sums
+
+
+def _stamp_dir():
+    return os.environ.get("GPT_OSS_WEIGHT_CHECK_DIR") or os.path.join(
+        os.path.expanduser("~"), ".cache", "tt_gpt_oss", "verified"
+    )
+
+
+def _verify(local, digest):
+    """Check a downloaded file against its SHA256SUMS digest. A stamp named by the digest (holding the file's size and
+    mtime) skips the hash on later loads; where the stamp directory is not writable every load hashes the file."""
+    import hashlib
+
+    st = os.stat(local)
+    tag = f"{os.path.realpath(local)} {st.st_size} {st.st_mtime_ns}"
+    stamp = os.path.join(_stamp_dir(), digest)
+    try:
+        with open(stamp) as f:
+            if f.read() == tag:
+                return
+    except OSError:
+        pass
+    h = hashlib.sha256()
+    with open(local, "rb") as f:
+        for block in iter(lambda: f.read(1 << 24), b""):
+            h.update(block)
+    if h.hexdigest() != digest:
+        raise ValueError(
+            f"{local}: SHA256 {h.hexdigest()} does not match {SUMS_FILE} ({digest}); delete it from the Hugging Face "
+            "cache and download it again"
+        )
+    try:
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        with open(stamp, "w") as f:
+            f.write(tag)
+    except OSError:
+        pass
+
+
 @functools.lru_cache(maxsize=None)
 def resolve(value):
-    """The local path of a weight location (see the module docstring); "" and local paths are returned as given."""
+    """The local path of a weight location (see the module docstring); "" and local paths are returned as given. Every
+    file of a Hub location is checked against the SHA256SUMS file at the same revision."""
     value = (value or "").strip()
     if not value.startswith(HUB_PREFIX):
         return value
     repo, revision, path = _parse(value)
     from huggingface_hub import hf_hub_download, snapshot_download
 
+    sums = _read_sums(hf_hub_download(repo, SUMS_FILE, revision=revision))
     if path and os.path.splitext(path)[1]:  # one file
-        return hf_hub_download(repo, path, revision=revision)
-    root = snapshot_download(repo, revision=revision, allow_patterns=[f"{path}/*"] if path else None)
-    return os.path.join(root, path) if path else root
+        names = [path]
+        local = hf_hub_download(repo, path, revision=revision)
+        files = {path: local}
+    else:
+        root = snapshot_download(repo, revision=revision, allow_patterns=[f"{path}/*"] if path else None)
+        local = os.path.join(root, path) if path else root
+        files = {}
+        for d, _, fs in os.walk(local):
+            for f in fs:
+                full = os.path.join(d, f)
+                files[os.path.relpath(full, root)] = full
+        names = [n for n in files if n not in (SUMS_FILE, ".gitattributes", "README.md")]
+    for name in names:
+        if name not in sums:
+            raise ValueError(f"{value!r}: {name} is not listed in the revision's {SUMS_FILE}")
+        _verify(files[name], sums[name])
+    return local
 
 
 def env_path(name):
-    """resolve() of environment variable `name` ("" when unset)."""
-    return resolve(os.environ.get(name, ""))
+    """resolve() of switch `name` (settings.setting: its environment variable or release value; "" when unset)."""
+    from models.demos.gpt_oss.settings import setting
+
+    return resolve(setting(name))
 
 
 def dense_rounded_tag():
@@ -59,5 +130,7 @@ def dense_rounded_tag():
     files), "" when unset."""
     import hashlib
 
-    spec = os.environ.get("GPT_OSS_DENSE_ROUNDED_DECODE", "").strip()
+    from models.demos.gpt_oss.settings import setting
+
+    spec = setting("GPT_OSS_DENSE_ROUNDED_DECODE").strip()
     return "_drnd" + hashlib.sha1(spec.encode()).hexdigest()[:10] if spec else ""

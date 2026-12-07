@@ -45,6 +45,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping, get_ep_mesh_mapper
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert, routed_expert_weight_memory_config
 from models.demos.gpt_oss.config import Mode
+from models.demos.gpt_oss.settings import flag, setting
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
 from .prefill_routed_placement import ROUTED_EXPERT_PLACEMENT, ROUTED_EXPERT_PLACEMENT_DEVICES
@@ -135,7 +136,7 @@ def routed_prefill_bf8_layers():
 
 
 def prefill_gptq_enabled():
-    return os.getenv(PREFILL_GPTQ_ENV, "0") == "1"
+    return flag(PREFILL_GPTQ_ENV)
 
 
 def _weights_tile(transposed):
@@ -388,7 +389,7 @@ class RoutedPrefillExperts:
         # resolved (downloaded) only when the weights are loaded, so a complete cache needs no Hub access.
         gptq_spec = ""
         if self.weights_tile_transposed:
-            gptq_spec = os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip()
+            gptq_spec = setting("GPT_OSS_DECODE_SPLIT_ROUND_DIR").strip()
             assert (
                 gptq_spec and layer_idx is not None
             ), f"{PREFILL_GPTQ_ENV}=1 needs GPT_OSS_DECODE_SPLIT_ROUND_DIR (the GPTQ experts) and the layer index"
@@ -542,7 +543,7 @@ class RoutedPrefillExperts:
                 # GPTQ weights (checkpoint channel order, HF layout); the biases stay the checkpoint's.
                 from ..weight_source import resolve
 
-                rw = torch.load(f"{resolve(gptq_spec)}/layer_{int(layer_idx)}.pt")
+                rw = torch.load(f"{resolve(gptq_spec)}/layer_{int(layer_idx)}.pt", weights_only=True)
                 weights_source = dict(state_dict, gate_up_proj=rw["gate_up_proj"], down_proj=rw["down_proj"])
                 del rw
             torch_weights, _ = prepare_routed_expert_weights(

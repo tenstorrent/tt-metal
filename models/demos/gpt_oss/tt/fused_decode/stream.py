@@ -32,8 +32,9 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.gpt_oss.settings import flag
 
-from .config import DECODE_BOUNDARY_PREFETCH_ALL, QKV_ROPE_EXACT_LITE
+from .config import DECODE_BOUNDARY_PREFETCH_ALL, qkv_rope_exact_lite
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 NBIAS = 4  # residual terms carrying a bias (BFP4: relative error ~ 8^-NBIAS of the 16-value group maximum)
@@ -543,15 +544,15 @@ def _native_defines():
     """W_TRANSPOSED (transposed BFP4 tiles), + W_FP32_FOLD with GPT_OSS_DECODE_SPLIT_NATIVE_FOLD=1 (gpt-oss-20b release
     settings): custom_mm's two split accumulators are folded in FP32 on the SFPU instead of by custom_mm's finalize,
     which passes one of them through SrcB (TF32) (kernels/stream_matmul_compute.cpp)."""
-    fold = os.environ.get("GPT_OSS_DECODE_SPLIT_NATIVE_FOLD", "0") == "1"
+    fold = flag("GPT_OSS_DECODE_SPLIT_NATIVE_FOLD")
     return [("W_TRANSPOSED", "1")] + ([("W_FP32_FOLD", "1")] if fold else [])
 
 
 def _native_round_only(split, ranks):
     """Whether a decode expert stream of this split spec runs natively (GPT_OSS_DECODE_SPLIT_NATIVE)."""
-    from .config import DECODE_SPLIT_NATIVE, DECODE_SPLIT_ROUND_ONLY
+    from .config import decode_split_native, decode_split_round_only
 
-    return split and ranks == 0 and DECODE_SPLIT_ROUND_ONLY and DECODE_SPLIT_NATIVE
+    return split and ranks == 0 and decode_split_round_only() and decode_split_native()
 
 
 class ExpertGateUpStream(_BankStreamOp):
@@ -587,9 +588,9 @@ class ExpertGateUpStream(_BankStreamOp):
             s4, s2 = ms.gate_up_sequences(self.kx)
             self.meta4, self.meta2 = ms.metadata_words(s4), ms.metadata_words(s2)
             self.kt4, self.kt2 = len(s4), len(s2)
-            from .config import DECODE_SPLIT_ROUND_ONLY
+            from .config import decode_split_round_only
 
-            self.round_only = DECODE_SPLIT_ROUND_ONLY and self.ranks == 0  # only the rounded parts stored
+            self.round_only = decode_split_round_only() and self.ranks == 0  # only the rounded parts stored
             self.col_bytes = (
                 self.part4
                 if self.round_only
@@ -617,7 +618,9 @@ class ExpertGateUpStream(_BankStreamOp):
             self._cb(cb_act, ttnn.bfloat16, TINY_BYTES, 4, tiny=True),
         ]
         if self.split:
-            cbs.append(self._cb(cb_w2, ttnn.bfloat8_b, self.part2, 3))
+            # split_r0 (no exact rank): the compute reads the rounded BFP4 part only and the reader fills no cb_w2 page
+            # (kernels/stream_expert_split_reader.cpp), so the CB keeps a token page size, as the down stream's
+            cbs.append(self._cb(cb_w2, ttnn.bfloat8_b, self.part2 if self.ranks != 0 else 64, 3))
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
             reader_rt[core.x][core.y] = [
@@ -700,9 +703,9 @@ class ExpertDownStream(_BankStreamOp):
             s4, s2 = ms.down_sequences(self.seg_tiles - 1, num_sel, self.ranks)
             self.meta4, self.meta2 = ms.metadata_words(s4), ms.metadata_words(s2)
             self.kt4, self.kt2 = len(s4), len(s2)
-            from .config import DECODE_SPLIT_ROUND_ONLY
+            from .config import decode_split_round_only
 
-            self.round_only = DECODE_SPLIT_ROUND_ONLY and self.no_bfp2  # only the rounded parts stored
+            self.round_only = decode_split_round_only() and self.no_bfp2  # only the rounded parts stored
             self.seg_bytes = (
                 self.part4
                 if self.round_only
@@ -991,7 +994,7 @@ class LinearStream(_BankStreamOp):
             compute_rt = ttnn.RuntimeArgs()
             for core, bank, r, vc in self.assignments:
                 compute_rt[core.x][core.y] = self._slot_columns(bank, r, order)
-            defines = [("QKV_ROPE_KV", "1")] + ([("QKV_ROPE_EXACT_LITE", "1")] if QKV_ROPE_EXACT_LITE else [])
+            defines = [("QKV_ROPE_KV", "1")] + ([("QKV_ROPE_EXACT_LITE", "1")] if qkv_rope_exact_lite() else [])
         if M > 1:
             defines = (defines or []) + [("ROWS", str(M))]
         if self.gather_split:

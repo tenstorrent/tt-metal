@@ -110,7 +110,7 @@ def test_old_marker_without_settings(tmp_path, monkeypatch):
 
 
 def _release(monkeypatch, on):
-    """The weight settings of a gpt-oss-20b release build (models/demos/gpt_oss/__init__.py) or a
+    """The weight settings of a gpt-oss-20b release build (models/demos/gpt_oss/settings.py) or a
     GPT_OSS_RELEASE_DEFAULTS=0 one (none set)."""
     for k, v in ((DENSE, "hf://o/r@rev1/dense.pt"), (ROUND_DIR, "hf://o/r@rev1/experts"), (PREFILL_GPTQ, "1")):
         if on:
