@@ -433,7 +433,7 @@ class DecodeStack:
                         _ZERO_HOST[zkey] = r["host"]
             t2 = _t.time()
             pt["zeros"] += t2 - t1
-            for _ in range(64):
+            for _ in range(int(os.environ.get("QWEN4_RESTORE_TRIES", 1024))):  # holes above: one filler each
                 if alloc_only:
                     t = ttnn.allocate_tensor_on_device(r["tspec"], self.mesh)
                 else:
