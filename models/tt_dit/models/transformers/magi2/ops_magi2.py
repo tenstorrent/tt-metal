@@ -30,10 +30,13 @@ fast). CPU references: `reference_magi2.py`.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
 import ttnn
+
+from .reference_magi2 import RefinerWindowGeometry
 
 TILE = 32
 SPARSE_BLOCK = 64
@@ -206,6 +209,7 @@ def swiglu7(gate: ttnn.Tensor, up: ttnn.Tensor, alpha: float = 1.702, limit: flo
 
 
 # ---------------------------------------------------------------- multi-head MoE
+
 
 
 class MultiHeadMoEDense:
