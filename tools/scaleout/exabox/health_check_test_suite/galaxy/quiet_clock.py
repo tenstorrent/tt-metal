@@ -6,7 +6,7 @@
 """quiet_clock.py: the clock check at every quiet.
 
 Every quiet (C4's cold half and its open-mesh idle, the after-sustained step's quiet, the sustained stage's lead quiet and
-the quiet after each chunk) first asks every chip above idle for its idle clock (AICLK_GO_LONG_IDLE, ARC 0x54, as
+the quiet after each chunk) first asks every live chip for its idle clock (AICLK_GO_LONG_IDLE, ARC 0x54, as
 ub0_repro.py's end-of-run go_long_idle does) and polls every chip's tt_aiclk until all read <= 800 MHz: the quiet counts
 only from there. The wait is capped at 5 min (healthy chips: under 1 s, go_long_idle's 0.34-0.39 s for
 32 chips). A chip still above 800 MHz then is one QUIET FAIL line (a finding) naming it by BDF and tray 1-4 with its last
@@ -184,13 +184,14 @@ class QuietClock:
         """Idle request to every live chip, then poll until every chip reads <= IDLE_MHZ (capped at cap_s).
         Returns the record; its 'settle_s' is the time to idle clock, from which the caller counts the quiet."""
         t0 = self.clock()
+        # the vote off every chip, named stuck too, before the first read: busy() puts it back on each chip on the bus
+        self.vote(list(self.ids), False)
         clocks = self.clocks()
         hot = self.hot(clocks)
         # every live chip, not only the hot ones: a chip still throttled at this read rises later
         live = [c for c, v in clocks.items() if alive(v) and c not in self.stuck]
         rec = dict(label=label, chips=len(self.ids), requested=len(live), cap_s=self.cap_s)
         if live:
-            self.vote(live, False)
             r = self.send(live, MSG_GO_LONG_IDLE)
             if r.get("failed") or r.get("error"):
                 rec["send"] = r

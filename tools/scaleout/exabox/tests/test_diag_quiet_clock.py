@@ -84,6 +84,28 @@ class QuietClockTest(unittest.TestCase):
         self.assertEqual((rec["at_idle"], rec["never"]), (4, []))
         self.assertEqual(set(q.clocks().values()), {800})  # later in the quiet, the vote and busy message gone
 
+    def test_a_chip_named_in_an_earlier_quiet_loses_the_vote_at_the_next_quiet(self):
+        chips = FakeChips(4)
+        q = self.quiet(chips)
+        q.settle("q1")
+        q.busy("q1")
+        q.stuck[0] = 1350
+        rec = q.settle("q2")
+        self.assertFalse(chips.vote_on[0])
+        self.assertEqual(q.read(0), 800)
+        self.assertEqual((rec["at_idle"], rec["still_above_named_earlier"]), (4, []))
+        self.assertEqual(chips.sent[-1], (qc.MSG_GO_LONG_IDLE, [1, 2, 3]))  # the idle request only to live chips
+
+    def test_a_chip_named_in_an_earlier_quiet_is_not_reported_above_when_no_other_chip_is_hot(self):
+        chips = FakeChips(4)
+        q = self.quiet(chips)
+        q.settle("q1")
+        q.busy("q1")
+        q.stuck[0] = 1350
+        chips.throttled = {1, 2, 3}  # no poll: the first read is the one reported
+        rec = q.settle("q2")
+        self.assertEqual((rec["at_idle"], rec["still_above_named_earlier"]), (4, []))
+
     def test_kmd_vote_sets_only_the_read_write_fds_of_the_chips_asked(self):
         with tempfile.TemporaryDirectory() as d:
             for c in ("3", "5", "x"):
