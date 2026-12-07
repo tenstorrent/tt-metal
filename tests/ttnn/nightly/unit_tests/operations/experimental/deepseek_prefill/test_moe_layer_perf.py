@@ -358,3 +358,77 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
     if stages:
         for k, v in stages.items():
             logger.info(f"MOE STAGE {k}: {v if isinstance(v, str) else f'{v:.3f} ms'}")
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.parametrize("rows", [512, 7264], ids=["rows512", "rows7264"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_moe_combine_reduce_scatter(mesh_device, device_params, rows):
+    """moe_routed_combine_reduce_scatter (a batch per head) against moe_routed_combine, then the reduce-scatter, on
+    the layer's routed rows: bit for bit on every head and ring position, called straight after the experts (no host
+    sync) with their inputs freed, as a model calls it, several times."""
+    layer = Layer(mesh_device, rows)
+    x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, rows, D])
+    routing = ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE)
+    routing_all = layer.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, rows, 2 * TOP_K]))
+
+    def front():
+        index, x_all = layer.index_gather_rows(routing_all, ops.moe_pack_rows(layer.x))
+        y = layer.experts(x_all, index)
+        for t in (x_all, *index[:3]):
+            ttnn.deallocate(t)
+        return y, index[3]
+
+    y, cri = front()
+    want = layer.to_host(layer.reduce_scatter(ops.moe_routed_combine([y], cri, routing_all, dtype=ttnn.bfloat16)))
+    want = want.float()
+    assert torch.isfinite(want).all()
+    heads_total, ring = want.shape[1], mesh_device.shape[RING_AXIS]
+    own_barrier = ttnn.create_global_semaphore(mesh_device, layer.ccl.ccl_cores, 0)
+    tails = {
+        "fused": lambda y, cri: layer.combine_reduce_scatter(y, (None, None, None, cri), routing_all),
+        "separate": lambda y, cri: layer.reduce_scatter(
+            ops.moe_routed_combine([y], cri, routing_all, dtype=ttnn.bfloat16)
+        ),
+        "fused_own_barrier": lambda y, cri: ttnn.reshape(
+            ops.moe_routed_combine_reduce_scatter(
+                [y],
+                cri,
+                routing_all,
+                RING_AXIS,
+                layer.ccl.get_rs_ping_pong_semaphore(RING_AXIS),
+                barrier_semaphore=own_barrier,
+                num_links=layer.ccl.num_links,
+                topology=layer.ccl.topology,
+                num_batches=HEADS_PER_DEVICE,
+                **layer.ccl.get_rs_hyperparams(None),
+            ),
+            [1, HEADS_PER_DEVICE, rows, D],
+        ),
+    }
+    failures = []
+    for call in range(6):
+        name = list(tails)[call % len(tails)]
+        y, cri = front()
+        out = tails[name](y, cri)
+        for t in (y, cri):
+            ttnn.deallocate(t)
+        got = layer.to_host(out).float()
+        bad = []
+        for h in range(heads_total):
+            for p in range(ring):
+                g = got[0, h, p * rows : (p + 1) * rows]
+                w = want[0, h, p * rows : (p + 1) * rows]
+                if not torch.equal(g, w):
+                    bad.append(f"head {h} ring {p}: max |diff| {(g - w).abs().max().item():.3g}")
+        logger.info(f"rows {rows} call {call} {name}: {len(bad)} of {heads_total * ring} (head, ring) blocks differ")
+        for b in bad[:8]:
+            logger.info(f"  {b}")
+        if bad:
+            failures.append(f"call {call} {name}: {len(bad)} blocks")
+    assert not failures, failures
