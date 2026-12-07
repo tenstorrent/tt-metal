@@ -261,6 +261,13 @@ class DecodeStack:
                     continue
                 seen.add(id(t))
                 out.append(t)
+        # the L1 arena (QMK_ARENA, B >= 16) is in no program's io (programs use slices of it by address): with several
+        # bucket stacks it is parked too, else a parked B 16 stack's arena holds L1 the B 32 stack's restore needs
+        # (served max 32 + bucket 16: "restore_l1: could not place a tensor at 0x16f580")
+        if getattr(self, "keep_shared", False) and self.arena is not None:
+            a = self.arena.base()
+            if a is not None and id(a) not in seen:
+                out.append(a)
         return out
 
     def park_l1(self, save: bool = True):
