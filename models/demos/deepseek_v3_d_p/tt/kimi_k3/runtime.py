@@ -16,11 +16,12 @@
 from __future__ import annotations
 
 import inspect
+import os
+import time
 
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.media.plan import warm_media_refs
 from models.demos.common.prefill.prefill_chunk import validate_chunks, validate_media_refs
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
@@ -38,6 +39,10 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         self.media_embedding_reader = media_embedding_reader
         if media_embedding_reader is not None:
             self.model.media_embedding_reader = media_embedding_reader
+        # Same counter the splice increments. None sink: a bad key is raised. A sink fails only that chunk.
+        self._chunk_failure_sink = None
+        self.media_failures = self.model.media_failures
+        self._media_text_controllers = {}
 
     def _build_model(self, state_dict: dict) -> None:
         # The shared build starts GLM-5.3's MTP predictor before MODEL_CLS runs, so reject here.
@@ -131,33 +136,31 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         if slabs is not None:
             self._check_kda_slabs(slabs, self.model.schedule.rank_kda_layer_ids())
         self.model.kda_states = slabs
-        self._enable_traced_media()
+        self._enable_media()
         super().compile(kv_caches)
-        self._warm_media()
 
-    def _traces_media(self) -> bool:
-        """Whether this rank splices media under trace: a traced packed forward on the first rank with a reader."""
+    def _dual_media_trace(self) -> bool:
+        """Second capture, with the splice left out, so a text-only replay runs no gather. Off:
+        ``PREFILL_MEDIA_DUAL_TRACE=0``; the one capture always runs the splice, including text-only forwards."""
+        return os.environ.get("PREFILL_MEDIA_DUAL_TRACE", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+    def _enable_media(self) -> None:
+        """Allocate the one splice table before compile, for eager and traced. Traced and packed only when
+        the forward is packed: a single-chunk traced runner stages the H2D metadata (with the refs) into the
+        runtime's fixed-size record, which does not fit it. No height ladder and no warm of one table per height.
+        """
         cfg = self.config
-        if getattr(self, "media_embedding_reader", None) is None:
-            return False
-        return bool(cfg.use_trace and cfg.is_first_rank)
-
-    def _enable_traced_media(self) -> None:
-        """Allocate the traced splice's buffers before the shared compile() warms and prepares the capture, which
-        then records the splice in every traced forward. Packed forwards only: a single-chunk traced runner stages
-        the H2D metadata (with the refs) into the runtime's fixed-size record, which does not fit it."""
-        if not self._traces_media():
+        if self.media_embedding_reader is None or not cfg.is_first_rank:
             return
-        cfg = self.config
-        if cfg.forward_chunks < 2:
+        if cfg.use_trace and cfg.forward_chunks < 2:
             raise ValueError(
                 "a traced Kimi media splice needs packed forwards (PREFILL_FORWARD_TOKENS_BUDGET over the chunk size)"
             )
-        # The model's reader is what the traced splice fetches through; keep it the runtime's.
         self.model.media_embedding_reader = self.media_embedding_reader
-        traced = self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
+        media = self.model.enable_media(cfg.forward_chunks * cfg.chunk_size)
         logger.info(
-            f"Kimi media splice traced: one {traced.height}-row table per chip, staged in place before each replay"
+            f"Kimi media splice: one {media.height}-row table per chip, allocated before compile, "
+            f"{'traced' if cfg.use_trace else 'eager'}"
         )
 
     def _arm_media(self, media_refs) -> bool:
@@ -176,24 +179,6 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         self.model.media_refs_hook = tuple(media_refs)
         return True
 
-    def _warm_media(self) -> None:
-        """Compile every splice-table height an eager forward can reach, as MiniMax-M3's runtime does: zero rows, so
-        the store need not be reachable at compile time. Each height's tables are released once warmed. A traced
-        runtime has one fixed table, which compile()'s warm passes already ran."""
-        cfg = self.config
-        if self.media_embedding_reader is None or not cfg.is_first_rank:
-            return
-        if cfg.use_trace:
-            return
-        warmed = []
-        for height, refs in warm_media_refs(cfg.sp_factor, cfg.chunk_size, cfg.forward_chunks, True):
-            self.model.warm_media(refs, cfg.chunk_size, cfg.forward_chunks)
-            splice = self.model._media_splice
-            if splice is not None and splice.buffers is not None:
-                splice.buffers.release_tables()
-            warmed.append(height)
-        logger.info(f"Kimi media splice warmed table heights {warmed}")
-
     def release_trace(self) -> None:
         """The runner's pre-close hook: the shared release, then close the media embedding reader. Idempotent.
         A failed close is logged, not raised, so it cannot abort device teardown."""
@@ -201,11 +186,11 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             super().release_trace()
         finally:
             model = getattr(self, "model", None)
-            traced = getattr(model, "traced_media", None)
+            media = getattr(model, "media", None)
             try:
-                if traced is not None:
-                    model.traced_media = None
-                    traced.release()
+                if media is not None:
+                    model.media = None
+                    media.release()
             finally:
                 reader, self.media_embedding_reader = self.media_embedding_reader, None
                 if reader is not None:
@@ -457,15 +442,19 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             if not c.is_empty:
                 validate_kda_bounds(c.actual_start, c.actual_end)
         media_refs = kwargs.pop("media_refs", ())
-        traced_media = self.model.traced_media if cfg.use_trace else None
-        if traced_media is not None:
+        media = self.model.media if cfg.use_trace else None
+        if media is not None:
             if media_refs:
                 validate_media_refs(media_refs, chunks)
             self._check_traced_media_metadata(kwargs.get("metadata_msg"))
-            # Every forward, refs or not: a refless one clears what the previous forward staged. After the chunk
-            # and ref checks, so a refused forward leaves the buffers as the last replay read them.
-            traced_media.stage(chunks, media_refs)
-            return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+            # After the chunk and ref checks, so a refused forward leaves the buffers as the last replay read them.
+            # Refs: stage, then the capture that runs apply. No refs, and a text-only capture exists for this
+            # real-chunk count: replay that and skip stage (apply is not in it). Otherwise stage, which clears
+            # is_img when the capture always runs apply.
+            text = None if media_refs else self._text_only_controller(chunks)
+            if text is None:
+                media.stage(chunks, media_refs)
+            return self._replay_controller(text, input_tensor, kv_caches, chunks, *args, **kwargs)
         armed = self._arm_media(media_refs)
         try:
             return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
@@ -486,3 +475,117 @@ class TtKimiK3Runtime(TtPrefillRuntime):
                 f"traced media: the forward's metadata {tuple(metadata_msg.shape)} is not the chunk record "
                 f"{tuple(record.shape)}; the runner passes a traced first rank's chunk metadata without the refs"
             )
+
+    def _text_only_controller(self, chunks):
+        """The capture with the splice left out for this forward's real-chunk count, or None to replay the one
+        that runs apply."""
+        n_real = sum(not c.is_empty for c in chunks)
+        return self._media_text_controllers.get(n_real)
+
+    def _replay_controller(self, text, input_tensor, kv_caches, chunks, *args, **kwargs):
+        """Replay ``text`` when it is a text-only capture, else the capture the shared runtime would pick."""
+        if text is None:
+            return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        n_real = sum(not c.is_empty for c in chunks)
+        saved_controller, saved_map = self._controller, self._controllers_by_real_count
+        try:
+            if n_real < self.config.forward_chunks:
+                self._controllers_by_real_count = {n_real: text}
+            else:
+                self._controllers_by_real_count = {}
+                self._controller = text
+            return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        finally:
+            self._controller, self._controllers_by_real_count = saved_controller, saved_map
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Where ``chunk_failed`` goes when a chunk's media cannot be served. The runner calls this for a
+        first rank with media under D2H acks. None (the default) raises the fetch error instead."""
+        self._chunk_failure_sink = sink
+        self.model.chunk_failure_sink = sink
+        media = getattr(self.model, "media", None)
+        if media is not None:
+            media.sink = sink
+            media.failures = self.media_failures
+
+    def set_layer_completion_sink(self, sink) -> None:
+        """The host-callback transport's sink also receives ``chunk_failed``, as MiniMax-M3's does."""
+        super().set_layer_completion_sink(sink)
+        self.set_chunk_failure_sink(sink)
+
+    def _capture_trace_packed(self, kv_caches) -> None:
+        """The shared packed captures, which include the splice, then one more set with it left out when
+        ``PREFILL_MEDIA_DUAL_TRACE`` is on and the trace region can hold them."""
+        if getattr(self.model, "media", None) is not None:
+            self.model.apply_media_in_trace = True
+        super()._capture_trace_packed(kv_caches)
+        if getattr(self.model, "media", None) is None or not self._dual_media_trace():
+            if getattr(self.model, "media", None) is not None:
+                logger.info(
+                    "Kimi media splice: one capture includes the splice (PREFILL_MEDIA_DUAL_TRACE=0); "
+                    "a text-only replay pays the gather and where"
+                )
+            return
+        self._capture_text_only_media(kv_caches)
+
+    def _trace_free_bytes(self) -> int:
+        region = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
+        return region.total_bytes_free_per_bank * region.num_banks
+
+    def _capture_text_only_media(self, kv_caches) -> None:
+        """Record the packed forward again with ``apply`` left out, once per real-chunk count the with-splice
+        captures cover. A capture that does not fit is skipped; that count keeps replaying the splice capture."""
+        from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
+
+        need = getattr(self, "capture_full_bytes", 0) or 0
+        if not need:
+            logger.warning("[trace] media text-only capture skipped: the with-splice capture size was not recorded")
+            return
+        counts = [self.config.forward_chunks, *sorted(self._controllers_by_real_count)]
+        self.model.apply_media_in_trace = False
+        try:
+            for real in counts:
+                self._forward_traced_with_empty_tail(kv_caches, real, capture=False)
+            ttnn.synchronize_device(self.mesh_device)
+            bytes_before = self._controller.trace_bytes()
+            t_all = time.perf_counter()
+            for real in counts:
+                free = self._trace_free_bytes()
+                if free < need:
+                    logger.warning(
+                        f"[trace] {free / 2**20:.1f} MB of the trace region left, less than the splice capture's "
+                        f"{need / 2**20:.1f} MB: real-chunk count {real} and the rest replay the splice capture "
+                        "(raise PREFILL_TRACE_REGION_SIZE, or set PREFILL_MEDIA_DUAL_TRACE=0)"
+                    )
+                    break
+                ctrl = SubDeviceTraceController(self.mesh_device)
+                self.model.set_trace_controller(ctrl)
+                programs_before = self.mesh_device.num_program_cache_entries()
+                t0 = time.perf_counter()
+                ctrl.begin_capture()
+                self._forward_traced_with_empty_tail(kv_caches, real, capture=True)
+                ctrl.end_capture()
+                ttnn.synchronize_device(self.mesh_device)
+                new_programs = self.mesh_device.num_program_cache_entries() - programs_before
+                self._media_text_controllers[real] = ctrl
+                logger.info(
+                    f"[trace] media text-only capture, {real} of {self.config.forward_chunks} chunks real: "
+                    f"{ctrl.num_segments} segments, {new_programs} new programs, {time.perf_counter() - t0:.1f} s"
+                )
+            extra = self._controller.trace_bytes() - bytes_before
+            logger.info(
+                f"[trace] media text-only captures: {len(self._media_text_controllers)} of {len(counts)}, "
+                f"extra {extra / 2**20:.2f} MB, {time.perf_counter() - t_all:.1f} s. "
+                "A text-only replay of a captured count runs no splice; option B (one fused op that returns "
+                "immediately when the image count is zero) would drop this second capture."
+            )
+        finally:
+            self.model.apply_media_in_trace = True
+            self.model.set_trace_controller(self._controller)
+
+    def release_captures(self) -> None:
+        """Release the text-only captures first, while the sub-device managers they were recorded under still exist."""
+        for ctrl in self._media_text_controllers.values():
+            ctrl.release()
+        self._media_text_controllers = {}
+        super().release_captures()

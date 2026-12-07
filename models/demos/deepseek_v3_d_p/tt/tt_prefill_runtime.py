@@ -1154,6 +1154,7 @@ class TtPrefillRuntime:
         controller.end_capture()
         ttnn.synchronize_device(self.mesh_device)
         full_bytes = controller.trace_bytes() - region_before
+        self.capture_full_bytes = full_bytes
         self.capture_new_programs = {n: self.mesh_device.num_program_cache_entries() - programs_before}
         get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
         self._trace_output = out if not self.config.is_last_rank else None

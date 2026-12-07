@@ -33,7 +33,7 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     chip_major_ids,
     chip_major_positions,
 )
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import kimi_media_splice
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
@@ -127,9 +127,18 @@ def test_kimi_embed_splice_on_4x4_is_bit_exact(mesh_device, sp_axis):
     assert_chip_major_placeholders(chip_major_ids(mesh_device, ids, sp_axis), chunks, refs, placeholder_id=PLACEHOLDER)
 
     hidden = ttnn.unsqueeze_to_4D(embed(ids))
-    hidden = KimiMediaSplice(
-        mesh_device, hidden=HIDDEN, sp=sp, mesh_shape=MESH, sp_axis=sp_axis, tp_axis=tp_axis, reader=reader
-    ).apply(hidden, chunks, refs)
+    splice = kimi_media_splice(
+        mesh_device,
+        hidden=HIDDEN,
+        sp=sp,
+        s_total=hidden.shape[2] * sp,
+        mesh_shape=MESH,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        reader=reader,
+    )
+    assert splice.stage(chunks, refs)
+    hidden = splice.apply(hidden)
     got = ttnn.to_torch(
         hidden,
         mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=MESH, dims=composer_dims(sp_axis)),

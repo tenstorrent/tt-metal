@@ -18,15 +18,15 @@ swaps in a walk. Nothing in the layer loop changes between them, which is the po
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Optional
 
-import numpy as np
-import torch
 from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.demos.common.prefill.media.splice import MediaSplice
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res_stream import BLOCK_SIZE, TtAttnResWalk
@@ -35,11 +35,10 @@ from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaStates
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import K3AttnContext, build_attention, build_kda_scalars
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.block import TtKimiK3Block
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.layer_schedule import KimiK3LayerSchedule
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, TracedMediaSplice
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import kimi_media_splice
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import TtAttnResResidual
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import mark_layer_cached
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
-from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import packed_padding
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
@@ -157,10 +156,16 @@ class TtKimiK3Transformer(LightweightModule):
         # into forward / forward_packed do not name media_refs. None leaves the token embedding as-is.
         self.media_embedding_reader = None
         self.media_refs_hook = None
-        self._media_splice: Optional[KimiMediaSplice] = None
-        # A traced packed forward's splice (enable_traced_media): persistent buffers the runtime stages before each
-        # replay, applied by every traced forward_packed. None: a traced forward splices nothing.
-        self.traced_media: Optional[TracedMediaSplice] = None
+        # One splice for eager and traced (enable_media): one table per chip, allocated before compile.
+        # stage() writes it on the host; apply() runs inside the forward. None: this rank splices nothing.
+        self.media: Optional[MediaSplice] = None
+        # Captured forwards record apply() while this is true. A text-only capture sets it false for that
+        # recording only (PREFILL_MEDIA_DUAL_TRACE). Replay does not read it: the trace already chose.
+        self.apply_media_in_trace = True
+        # Set by the runtime from set_chunk_failure_sink / set_layer_completion_sink. enable_media copies
+        # them onto the splice, including when the splice is built after the sink.
+        self.chunk_failure_sink = None
+        self.media_failures = Counter()
         # Resolve once, here, rather than letting `None` reach a collective. The MoE's
         # `reduce_scatter_minimal_async` validates `topology == Ring or Linear` and a None is a
         # TT_FATAL eight frames deep in `all_reduce_async`. Everything below wants the per-axis pair
@@ -453,41 +458,40 @@ class TtKimiK3Transformer(LightweightModule):
             raise ValueError("a Kimi media splice needs the block-cyclic layout; is_balanced=True does not take media")
 
     def _splice_media(self, hidden, chunks, media_refs, rows_of=None):
-        """Replace token embeddings at ``media_refs`` with image rows. First rank only.
+        """Replace token embeddings at ``media_refs`` with image rows. First rank only. Eager: no refs, no ops.
 
-        ``hidden`` is the 1D embedding, ``[1, 1, rows, emb/tp]``. DeepSeek's embedding looks up each SP rank's own
-        positions, so the splice is ``by_position`` (no extra collective). ``rows_of(ref)`` gives a ref's rows; by
-        default they are read from ``media_embedding_reader``.
+        ``hidden`` is the 1D embedding, ``[1, 1, rows, emb/tp]``. DeepSeek's embedding looks up each chip's own
+        positions, so the splice is by position (no extra collective). ``rows_of(ref)`` gives a ref's rows; by
+        default they are read from ``media_embedding_reader``. A chunk whose media cannot be served is dropped
+        when a sink is set, and this returns the embedding unchanged when nothing remains to splice.
         """
         if not media_refs:
             return hidden
         self._check_media(media_refs)
-        if rows_of is None and self.media_embedding_reader is None:
+        if self.media is None:
+            if rows_of is None and self.media_embedding_reader is None:
+                raise ValueError("media refs need a media_embedding_reader")
+            sp = tuple(self.mesh_device.shape)[self.sp_axis]
+            self.enable_media(hidden.shape[2] * sp)
+        elif rows_of is None and self.media.reader is None and self.media_embedding_reader is None:
             raise ValueError("media refs need a media_embedding_reader")
-        if self._media_splice is None:
-            shape = tuple(self.mesh_device.shape)
-            self._media_splice = KimiMediaSplice(
-                self.mesh_device,
-                hidden=self.embed.emb_dim,
-                sp=shape[self.sp_axis],
-                mesh_shape=shape,
-                sp_axis=self.sp_axis,
-                tp_axis=self.tp_axis,
-                reader=self.media_embedding_reader,
-            )
-        return self._media_splice.apply(hidden, chunks, media_refs, rows_of=rows_of)
+        # Eager pays the gather only when a row survives. A trace that always runs apply clears is_img itself.
+        if self.media.stage(list(chunks), list(media_refs), rows_of=rows_of, clear_when_idle=False):
+            embedded, hidden = hidden, self.media.apply(hidden)
+            ttnn.deallocate(embedded)
+        return hidden
 
-    def enable_traced_media(self, s_total: int) -> TracedMediaSplice:
-        """Allocate the traced splice's persistent buffers for a packed forward of ``s_total`` positions. First rank
-        only, and before the runtime's warm passes and capture: a buffer allocated after a capture can land on the
-        trace's intermediates, and the warm pass compiles the splice against these buffers."""
+    def enable_media(self, s_total: int) -> MediaSplice:
+        """Allocate the one splice table for a forward of ``s_total`` positions. First rank only, and before
+        compile's warm passes and capture: a buffer allocated after a capture can land on the trace's
+        intermediates. Eager and traced share this table; there is no per-forward height ladder."""
         if not self.is_first_rank:
             raise ValueError("media is spliced on the first rank only")
         if self.is_balanced:
             raise ValueError("a Kimi media splice needs the block-cyclic layout; is_balanced=True does not take media")
-        if self.traced_media is None:
+        if self.media is None:
             shape = tuple(self.mesh_device.shape)
-            self.traced_media = TracedMediaSplice(
+            self.media = kimi_media_splice(
                 self.mesh_device,
                 hidden=self.embed.emb_dim,
                 sp=shape[self.sp_axis],
@@ -497,38 +501,9 @@ class TtKimiK3Transformer(LightweightModule):
                 tp_axis=self.tp_axis,
                 reader=self.media_embedding_reader,
             )
-        return self.traced_media
-
-    def warm_media(self, refs, chunk_size: int, n_chunks: int) -> None:
-        """Compile the splice for one table height: embed zeros, splice zero rows, free. Does not run the layers or
-        read the store: the program cache keys on shapes only.
-
-        The id block is ``[sp, 1, n * chunk_size / sp]``, sharded on dim 0, the same upload as
-        ``input_prep._upload_ids``.
-        """
-        shape = tuple(self.mesh_device.shape)
-        sp = shape[self.sp_axis]
-        local = n_chunks * chunk_size // sp
-        ids = ttnn.from_torch(
-            torch.zeros(sp, 1, local, dtype=torch.int32),
-            device=self.mesh_device,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                self.mesh_device, mesh_shape=shape, dims=mesh_shard_dims(0, self.sp_axis)
-            ),
-        )
-        zeros = np.zeros((chunk_size, self.embed.emb_dim), np.uint16)
-        hidden = ttnn.unsqueeze_to_4D(self.embed(ids))
-        hidden = self._splice_media(
-            hidden,
-            [PrefillChunk(k, 0, chunk_size) for k in range(n_chunks)],
-            refs,
-            rows_of=lambda ref: zeros[: ref.num_tokens],
-        )
-        ttnn.deallocate(hidden)
-        ttnn.deallocate(ids)
+            self.media.sink = self.chunk_failure_sink
+            self.media.failures = self.media_failures
+        return self.media
 
     def forward(
         self,
@@ -737,7 +712,7 @@ class TtKimiK3Transformer(LightweightModule):
         seed_indexer_indices: part of the shared packed contract (GLM-5.3's indexer reuse). No K3 or K3.1 layer reuses
             another's top-k, so none cross a pipeline boundary and it must be None.
         media_refs: first rank only, stored image rows spliced over the token embeddings at those positions.
-            Empty leaves the embedding unchanged. A traced packed forward takes none: with ``traced_media`` it
+            Empty leaves the embedding unchanged. A traced packed forward takes none: with ``media`` it
             splices what the runtime staged into those buffers before the replay (TtKimiK3Runtime.prefill_forward).
         metadata / padding_config: the traced form. One ``(slot, actual_start, actual_end)`` device triple per
             chunk position replaces ``chunks`` (then None), and the runtime's persistent PackedPadding replaces the
@@ -770,7 +745,7 @@ class TtKimiK3Transformer(LightweightModule):
             raise ValueError("d2h_service and on_layer_complete are mutually exclusive ack transports")
         if media_refs and traced:
             raise ValueError(
-                "a traced Kimi forward takes no media refs; the runtime stages them into traced_media before the replay"
+                "a traced Kimi forward takes no media refs; the runtime stages them into media before the replay"
             )
         self._check_media(media_refs)
 
@@ -785,8 +760,8 @@ class TtKimiK3Transformer(LightweightModule):
             hidden, inherited = ttnn.unsqueeze_to_4D(self.embed(token_ids)), None  # [1, 1, n * chunk_local, emb/tp]
             if media_refs:
                 hidden = self._splice_media(hidden, chunks, media_refs)
-            elif traced and self.traced_media is not None:
-                embedded, hidden = hidden, self.traced_media.apply(hidden)
+            elif traced and self.media is not None and self.apply_media_in_trace:
+                embedded, hidden = hidden, self.media.apply(hidden)
                 ttnn.deallocate(embedded)
             if self.inbound_planes > 1:
                 # A capacity probe past layer 0 (PREFILL_PP_LAYER_OFFSET), as in forward: no upstream rank sends the

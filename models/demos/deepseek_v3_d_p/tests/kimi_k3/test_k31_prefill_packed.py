@@ -24,7 +24,7 @@ counterparts of `test_k3_prefill_multiuser.py`, with the index cache compared be
   four chunks per forward; the handoff rank 0 sends for a forward with an empty tail is compared too. No indexer
   indices cross the boundary.
 * test_k31_packed_traced_media_matches_eager: the traced-against-eager check with images spliced on the first rank
-  (TracedMediaSplice, stub image rows): images inside a chunk, across a chunk boundary inside one forward and across
+  (MediaSplice, stub image rows): images inside a chunk, across a chunk boundary inside one forward and across
   two forwards (the second resumes mid-image), in a partial chunk, filling a whole chunk, and text-only forwards in
   between. Traced media must leave the caches and carries eager media leaves, bit for bit, and differ from a text-only
   eager run of the same tokens (the image rows reached the model).
@@ -628,8 +628,8 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
     splits), and each eager forward's MoE calls must count exactly its real rows' picks (real rows x
     NUM_EXPERTS_PER_TOKEN): a routed pad or empty-position row, or a dropped real row, changes the total.
 
-    ``images`` (`_schedule4_images`): splice stub image rows on the first rank, traced (TracedMediaSplice, staged
-    before each replay) and eager (KimiMediaSplice) alike, then also run the eager forwards text-only into slots
+    ``images`` (`_schedule4_images`): splice stub image rows on the first rank, traced and eager through the
+    same MediaSplice (staged before each traced replay), then also run the eager forwards text-only into slots
     8..11: each user with an image must hold KV that differs from its text-only run."""
     real_moe = model_cfg is not DENSE_FFN_CONFIG
     media = images is not None
@@ -666,7 +666,7 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
         if real_moe:
             _assert_moe_runs_in_one_call(model, mesh_device, forward_chunks)
         if media:
-            assert model.traced_media is not None, "compile() allocated no traced media buffers"
+            assert model.media is not None, "compile() allocated no media splice buffers"
         rt.capture_trace(caches)
         _assert_skip_captures(rt)
         replays = _count_replays(rt)

@@ -19,7 +19,7 @@ import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_media_refs
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import assert_placeholder_positions, chip_major_ids
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import kimi_media_splice
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 from models.experimental.kimi_k3_moonvit_v2.service.format import embeddings
@@ -61,9 +61,19 @@ def _run(mesh_device, embed, reader, table, tokens, refs, chunks):
     # One SP rank, so the id block reads back in natural order.
     assert torch.equal(chip_major_ids(mesh_device, ids, 0), tokens.reshape(1, -1).long())
     hidden = ttnn.unsqueeze_to_4D(embed(ids))
-    hidden = KimiMediaSplice(
-        mesh_device, hidden=HIDDEN, sp=1, mesh_shape=(1, 1), sp_axis=0, tp_axis=1, reader=reader
-    ).apply(hidden, chunks, refs)
+    if refs:
+        splice = kimi_media_splice(
+            mesh_device,
+            hidden=HIDDEN,
+            sp=1,
+            s_total=hidden.shape[2],
+            mesh_shape=(1, 1),
+            sp_axis=0,
+            tp_axis=1,
+            reader=reader,
+        )
+        assert splice.stage(chunks, refs)
+        hidden = splice.apply(hidden)
     got = ttnn.to_torch(hidden, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
     got = got.reshape(len(tokens), HIDDEN).to(torch.bfloat16)
     ttnn.deallocate(hidden)
