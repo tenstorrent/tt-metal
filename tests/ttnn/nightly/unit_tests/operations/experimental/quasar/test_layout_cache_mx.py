@@ -40,6 +40,26 @@ def test_typecast_bf16_mx_round_trip(device, dtype):
     check(ttnn.to_torch(mx), ttnn.to_torch(back), 0.9999)
 
 
+@pytest.mark.parametrize("src, dst", [(ttnn.mxint8, ttnn.mxfp8_e4m3), (ttnn.mxfp8_e4m3, ttnn.mxint8)])
+def test_typecast_mx_to_mx_height_sharded(device, src, dst):
+    # Same-size MX formats would pass the sharded factory's tile-size check, but MX shards must take the general
+    # factory: on the sharded factory this cast never finishes on Quasar.
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    sharded = ttnn.create_sharded_memory_config(
+        (32, 96),
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
+    mx_in = to_device(device, x, src, memory_config=sharded)
+    out = ttnn.typecast(mx_in, dst, memory_config=sharded)
+    assert out.dtype == dst
+    assert out.memory_config().is_sharded()
+    # The device casts through bf16: the expected result is the input's values quantized to the target format.
+    check(mx_round_trip(ttnn.to_torch(mx_in).to(torch.float32), dst), ttnn.to_torch(out), pcc_floor(src, dst))
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_untilize_mx(device, dtype):
     torch.manual_seed(0)

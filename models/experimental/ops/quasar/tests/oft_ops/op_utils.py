@@ -135,12 +135,24 @@ def op(name: str, *, experimental: bool = False):
     objects are rejected on Quasar (``tt_metal/impl/kernels/kernel.hpp``); the ports live in
     ``ttnn.experimental.quasar``. Elsewhere the mainline op (``ttnn.<name>``, or
     ``ttnn.experimental.<name>`` for ``experimental=True``) is used. Ops whose mainline
-    factory is already Metal 2.0 (unary, permute, intimg, interleaved<->sharded) and ops with
+    factory is already Metal 2.0 (unary, permute, intimg, typecast, interleaved<->sharded) and ops with
     no port yet are called directly instead.
     """
     if is_quasar():
         return getattr(ttnn.experimental.quasar, name)
     return getattr(ttnn.experimental if experimental else ttnn, name)
+
+
+def xfail_int32_typecast_on_quasar() -> None:
+    """xfail on Quasar for an int32 ``ttnn.typecast`` (the uint32 stand-in).
+
+    bf16 -> int32 is wrong from the second tile on each core, and int32 -> bf16 unpacks Int32 into the
+    math source registers, which ttsim rejects (``UnimplementedFunctionality: check_unpack_formats``).
+    """
+    xfail_on_quasar(
+        "ttnn.typecast to / from int32 is broken on Quasar: bf16 -> int32 is wrong past a core's first tile, "
+        "int32 -> bf16 unpacks Int32 to SrcA (ttsim: UnimplementedFunctionality check_unpack_formats)"
+    )
 
 
 def xfail_no_quasar_port(op_name: str) -> None:
