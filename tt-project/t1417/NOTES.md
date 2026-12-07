@@ -1,6 +1,6 @@
 # Task 1417 notes (state at 00:20 PST 2026-12-07)
 
-## State after run 5243 (09:45 PST 12-07): all three clips posted, all Beanfield boxes freed. The task is done.
+## State after run 5243 (09:26 PST 12-07): all three clips posted, all Beanfield boxes freed. The task is done.
 
 - cpu-served-s44 (yyz2-c28u02) and cpu-served-s42 (yyz2-c31u02): rows read, crops and diff frames looked at, posted as
   `ROWS olderos-cpu served s44` and `ROWS olderos-cpu served s42` (2 parts each); tables post/cpu-served-s44/ROWS.txt and
@@ -16,7 +16,7 @@
 - Obligation o569: progress and a milestone receipt (key olderos-cpu-reference) recorded.
 - Exabox: folder /data/smarton/fasth3/t1417 (88800 KB, no Slurm job of ours, nothing changed in 6 h) removed with the recorded undo at 09:25 PST; change 7725 closed.
 - Open on purpose: change 7712 (blx04 data folder /home/smarton/fasth3/data/t1417 with the clips and tables; ends 12-20).
-- Seed 43 and the reference-picture clip (q7r): task #1436. No process of this task is left (pgrep read, 09:35 PST).
+- Seed 43 and the reference-picture clip (q7r): task #1436. No process of this task is left (pgrep read, 09:23 PST).
 
 ## State after run 5231 (08:50 PST 12-07): card clip posted, yyz2-c28u08 freed; two served clips left. Read this first.
 
