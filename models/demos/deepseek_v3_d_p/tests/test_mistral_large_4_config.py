@@ -35,6 +35,11 @@ BLACKHOLE_DRAM_BANKS = 8
 MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
 
 KV_CONSUMER_LAYERS = [39, 43, 47, 51, 55, 59, 63, 67, 71]
+# Layers that reuse the previous full layer's top-k; every other layer runs its own indexer.
+SHARED_INDEXER_LAYERS = [
+    *(17, 18, 21, 22, 25, 26, 29, 30, 33, 34, 37, 38, 41, 42),
+    *(45, 46, 49, 50, 53, 54, 57, 58, 61, 62, 65, 66, 69, 70),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -56,10 +61,9 @@ def test_dimensions_are_the_checkpoints():
 def test_indexer_schedule():
     types_ = MistralLarge4Config.indexer_types()
     assert len(types_) == 72
-    assert (types_.count("full"), types_.count("shared")) == (44, 28)
-    assert types_[:17] == ["full"] * 17  # layers 0..16 each run their own indexer
-    assert types_[17:23] == ["shared", "shared", "full", "full", "shared", "shared"]
-    assert types_[68:] == ["full", "shared", "shared", "full"]
+    assert set(types_) == {"full", "shared"}
+    assert len(SHARED_INDEXER_LAYERS) == 28
+    assert [i for i, mode in enumerate(types_) if mode == "shared"] == SHARED_INDEXER_LAYERS
 
 
 def test_no_rope_schedule():

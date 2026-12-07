@@ -121,11 +121,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
                 f"{cfg.NUM_LAYERS} layers"
             )
 
-        for quantity, value in (
-            ("hidden size", cfg.EMB_SIZE),
-            ("attention heads", cfg.NUM_ATTENTION_HEADS),
-            ("indexer top-k", cfg.INDEX_TOPK),
-        ):
+        for quantity, value in (("hidden size", cfg.EMB_SIZE), ("attention heads", cfg.NUM_ATTENTION_HEADS)):
             if value % tp:
                 raise ValueError(f"{what}: {quantity} {value} does not divide over tp={tp}")
         if cfg.NUM_ROUTED_EXPERTS % (sp * tp):
