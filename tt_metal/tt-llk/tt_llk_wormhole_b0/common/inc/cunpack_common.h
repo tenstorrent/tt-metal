@@ -1326,7 +1326,10 @@ __attribute__((noinline)) void are_unpackers_AB_configured_correctly(
     }
 }
 
-// Legacy face_r_dim/num_faces overload, kept for the experimental/2_0 callers.
+/**
+ * @brief Legacy face_r_dim/num_faces overload of @ref are_unpackers_AB_configured_correctly, kept for the experimental/2_0 callers.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_num_faces: num_faces=2 becomes 16x32, never 32x16.
+ */
 template <UnpackerProgramType program_type = UnpackerProgramType::ProgramByTile>
 inline void are_unpackers_AB_configured_correctly(
     const std::uint32_t unpA_src_format,
