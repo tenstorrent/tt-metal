@@ -391,6 +391,7 @@ def stage_captures(output_dir: Path, cfg: dict, lines: list[str]) -> Callable[[s
             *(["--i2c-lock", cfg["i2c_lock"]] if cfg.get("i2c_lock") else []),
             *(["--hsc-clear"] if cfg.get("start_clear_faults") else []),
             *(["--ipmitool", cfg["ipmitool"]] if cfg.get("ipmitool") else []),
+            *(["--hang-guard"] if cfg.get("hang_guard") else []),
         ]
     )
     for stale in ("state.json", "findings.live", "peaks.live"):  # a new run, not the last one's baselines and findings

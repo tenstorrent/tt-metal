@@ -451,6 +451,9 @@ the run before any stage (`tiers.stage_config`):
 - `i2c_lock`: the box-wide I2C lock file (else `$HSC_I2C_LOCK`).
 - `start_clear_faults`: `true` to send CLEAR_FAULTS once per HSC (none when any reads OFF) with the run-start record, before
   the first stage; the before and after state is in the report.
+- `hang_guard`: `true` to take a chip that hangs off PCIe (as root) once its config space and its upstream port's are
+  saved to `captures/hung_<bdf>.txt`, so nothing reads the hung chip's BAR and stalls the CPU. Off by default: the
+  chip is only named, and it needs root.
 - `ipmitool`: the ipmitool command as is for the capture reads (else `ipmitool`, or `sudo -n ipmitool`).
 
 `--hook SCRIPT` is called as `SCRIPT <event> <step> <status> <outdir>` for each event of `HOOK_EVENTS` in

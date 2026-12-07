@@ -348,6 +348,9 @@ def add_args(ap: argparse.ArgumentParser) -> None:
         "--i2c-lock", help="lock file for in-band BMC I2C (default $HSC_I2C_LOCK, else /tmp/tray-bmc-<uid>.lock)"
     )
     g.add_argument("--ipmitool", help="the ipmitool command as is (default ipmitool, or sudo -n ipmitool)")
+    g.add_argument(
+        "--hang-guard", action="store_true", help="take a hung chip off PCIe after saving its state (needs root)"
+    )
 
 
 def _where(k: str) -> str:  # k: "<tray>:<addr>"
@@ -677,22 +680,42 @@ def _evidence(bmc: Bmc, d: Path, what: str, trays: list[int]) -> None:
         log(f"{what}: {ln}")
 
 
-def _guard(st: dict, d: Path, step: str) -> None:
-    """Name the hung chips the poller saw and any found now. A chip the poller saw mid-reset that answers again is not
-    hung; a chip gone from PCIe (no config space) or one still all ones stays."""
+def _remove(bdf: str, d: Path, args) -> str:
+    """Save the hung chip's and its upstream port's config space, then take the chip off PCIe, so nothing reads its BAR:
+    an MMIO read of a hung chip stalls the CPU into a machine check. Only with --hang-guard, and as root."""
+    if not args.hang_guard:
+        return "not removed (--hang-guard off)"
+    if os.geteuid() != 0:
+        return "not removed: needs root"
+    dev = (PCI / bdf).resolve()
+    with suppress(OSError), open(d / f"hung_{bdf}.txt", "w") as f:  # the state is best effort; the access stops either way
+        for name, p in (("chip", dev), ("upstream port", dev.parent)):
+            with suppress(OSError):
+                f.write(f"{name} {p.name} config space:\n{(p / 'config').read_bytes()[:256].hex(' ', 4)}\n")
+    try:
+        (PCI / bdf / "remove").write_text("1")
+        return f"state in hung_{bdf}.txt, removed from PCIe"
+    except OSError as e:
+        return f"not removed: {e}"
+
+
+def _guard(st: dict, d: Path, step: str, args) -> None:
+    """Name the hung chips the poller saw (and took off PCIe with --hang-guard) and any found now. A chip the poller saw
+    mid-reset that answers again is not hung; a chip gone from PCIe (no config space) or one still all ones stays."""
     seen = {}
     with suppress(ValueError):
         for ln in _lines(d / "hung.tsv"):
-            t, b = ln.split("\t")[:2]
-            seen.setdefault(b, float(t))
+            t, b, *how = ln.split("\t")
+            seen.setdefault(b, (float(t), how[0] if how else ""))
     for b in (st.get("stage") or {}).get("chips", []):
         if b not in seen and hung(b):
-            seen[b] = time.time()
-    for b, t in seen.items():
+            seen[b] = (time.time(), _remove(b, d, args))
+    for b, (t, how) in seen.items():
         if answers(b):
             continue
         log(
             f"hang guard: {b} (tray {_tray(b)}) config space reads ffffffff, first seen {_hhmm(t)} ({time.time() - t:.0f} s before the end of {step})"
+            + (f"; {how}" if how else "")
         )
 
 
@@ -834,7 +857,7 @@ def poll(d: Path, watch: int, args, step: str) -> None:
             for b in list(bdfs):
                 if hung(b):
                     bdfs.remove(b)
-                    fh.write(f"{time.time():.0f}\t{b}\n")
+                    fh.write(f"{time.time():.0f}\t{b}\t{_remove(b, d, args)}\n")
                 elif None not in (w := _hwmon(b)):
                     fc.write(f"{time.time():.0f}\t{b}\t{w[0]:.1f}\t{w[1]:.1f}\n")
             if time.time() >= nxt_aer:
@@ -853,6 +876,7 @@ def _poll_start(st: dict, d: Path, args, mode: str = "poll", step: str = "") -> 
     argv = [sys.executable, "-m", "diag.captures", mode, str(d), *([step] if mode == "poll" else [])]
     argv += ["--watch-pgid", str(os.getpgrp())]
     argv += [x for k, v in (("--ipmitool", args.ipmitool), ("--i2c-lock", args.i2c_lock)) if v for x in (k, v)]
+    argv += ["--hang-guard"] * args.hang_guard
     with open(d / f"{mode}.err", "a") as err:
         p = subprocess.Popen(
             argv, cwd=SUITE_DIR, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err
@@ -1035,7 +1059,7 @@ def _after(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[st
     if s and (ln := load_line(d, (s.get("part") or [step, s["t0"]])[1], step)):
         log(ln)
     _drops(bmc, st, d, step, status)
-    _guard(st, d, step)
+    _guard(st, d, step, args)
     part = (s or {}).get("part")
     return load_low(d, part[1], step) if part and part[0] == step and status == "pass" else []
 
