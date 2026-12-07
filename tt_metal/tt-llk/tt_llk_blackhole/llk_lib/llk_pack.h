@@ -384,7 +384,7 @@ namespace llk_pack_internal_bh
  * @note mutex_ADC has to match the value given to @ref _llk_pack_ ; guarding only one of the two
  *       leaves unguarded SETADC issues. Supported for PackMode::Default only.
  */
-template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool mutex_ADC>
+template <PackMode pack_mode, bool zero_output, bool skip_addrmod_config, bool skip_packer_strides, bool mutex_ADC, std::uint32_t live = 0>
 inline void pack_init_apply(
     const std::uint32_t pack_src_format,
     const std::uint32_t face_r_dim,
@@ -430,7 +430,7 @@ inline void pack_init_apply(
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @param partial_face: True if packing a partial (sub-face-row) face.
  */
-template <bool is_fp32_dest_acc_en>
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool inl = false, bool size = false>
 inline void _llk_pack_reconfig_data_format_(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -441,8 +441,16 @@ inline void _llk_pack_reconfig_data_format_(
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
-    reconfig_packer_data_format<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+    reconfig_packer_data_format_and_state<is_fp32_dest_acc_en, skip, inl, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
 }
+
+// Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en): whether the last
+// configured packer output takes _llk_pack_block_ (4 face tiles, not a block float format).
+#ifdef ENABLE_LLK_ASSERT
+inline bool llk_assert_pack_block_ok = true;
+#else
+extern bool llk_assert_pack_block_ok;
+#endif
 
 /**
  * @brief One-time hardware configuration of the packer for a given data format and tile geometry.
@@ -468,7 +476,7 @@ inline void _llk_pack_reconfig_data_format_(
  * @note Establishes the ADDR_MOD_6/7 invariants (dest += 2 / zero advance) this thread's SFPU ops assume.
  *       Any op that reprograms either slot must restore its invariant before returning.
  */
-template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool size = false>
 inline void _llk_pack_hw_configure_(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -482,7 +490,9 @@ inline void _llk_pack_hw_configure_(
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
 
     LLK_ASSERT_BLOCK(llk_assert_fp32_dest_acc_en = is_fp32_dest_acc_en);
-    configure_pack<is_fp32_dest_acc_en, pack_mode>(pack_src_format, pack_dst_format, tile_size, face_r_dim, tile_c_dim, num_faces, partial_face, relu_config);
+    // A later reconfigure onto a block float format (llk_pack_reconfig_data_format) is not seen here.
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_ok = num_faces == 4 && !IS_BFP_FORMAT(pack_dst_format));
+    configure_pack<is_fp32_dest_acc_en, pack_mode, size>(pack_src_format, pack_dst_format, tile_size, face_r_dim, tile_c_dim, num_faces, partial_face, relu_config);
 
     // ADDR_MOD_7 is invariant state: zero advance, so it behaves like a NOOP. SFPU ops also run from this thread.
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
@@ -523,7 +533,8 @@ template <
     bool zero_output         = false,
     bool skip_addrmod_config = false,
     bool skip_packer_strides = false,
-    bool mutex_ADC           = false>
+    bool mutex_ADC           = false,
+    std::uint32_t live       = 0>
 inline void _llk_pack_init_(
     const std::uint32_t pack_src_format,
     const std::uint32_t face_r_dim,
@@ -538,6 +549,7 @@ inline void _llk_pack_init_(
         "which the mutex cannot cover");
 
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_ok = llk_assert_pack_block_ok && num_faces == 4);
     const DataFormat src_format = static_cast<DataFormat>(pack_src_format);
     if (src_format == DataFormat::Float32)
     {
@@ -557,7 +569,7 @@ inline void _llk_pack_init_(
     }
     else
     {
-        llk_pack_internal_bh::pack_init_apply<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
+        llk_pack_internal_bh::pack_init_apply<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC, live>(
             pack_src_format, face_r_dim, tile_c_dim, num_faces, num_tiles);
     }
 }
@@ -575,37 +587,51 @@ inline void _llk_pack_uninit_()
     // No state to restore - Blackhole pack_init sets PAC X counter to FACE_C_DIM - 1 which is the default.
 }
 
-// The fast untilize's uninit, and the close the block packs run if it was not called: back to _llk_pack_init_'s
-// default program, strides, address modes and X counter for 32x32 tiles.
+/**
+ * @brief Return the packer to _llk_pack_init_'s default program for 32x32 tiles: strides (also zeroing the channel-1 Y stride the
+ * fast untilize strided path sets), address modes and the X counter.
+ *
+ * @param pack_src_format: Packer source format of the output.
+ * @note The fast untilize uninit and the block pack close both call it; pairs with _llk_pack_fast_untilize_init_.
+ */
 inline void _llk_pack_restore_default_program_(const std::uint32_t pack_src_format)
 {
     // set_packer_strides also zeroes the channel-1 Y stride the fast untilize strided path programs.
-    set_packer_strides<PackMode::Default>(pack_src_format, TILE_C_DIM);
+    set_packer_strides<PackMode::Default, false, true, true>(pack_src_format, TILE_C_DIM);
     // init owns the X counter and sets it itself; strides are restored just above, so skip them in init.
     _llk_pack_init_<PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, true /* skip_packer_strides */>(
         pack_src_format, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
-    // A restored default program is a closed fast untilize.
-    pack_state[0] = 0;
 }
 
 // Cold, so out of line: the call sites of the block packs carry a load, a branch and a call.
 template <DstSync Dst>
-__attribute__((cold)) inline void pack_close_fast_untilize_slow_()
+__attribute__((cold)) inline void pack_close_fast_untilize_slow_(const std::uint32_t pack_src_format)
 {
-    _llk_pack_restore_default_program_(pack_fast_untilize_src);
+    _llk_pack_restore_default_program_(pack_src_format);
     // Restore the DEST offset registers the fast untilize moved; the offset id flips with the math thread, so it stays.
     _llk_init_packer_dest_offset_registers_<Dst>();
 }
 
-// Closes a fast untilize left open before a block pack; nothing in a kernel without llk_pack_fast_untilize.h.
+/**
+ * @brief Close a fast untilize left open before a block pack: restore the default pack program and the DEST offset registers.
+ *
+ * @tparam Dst: Destination sync mode of the kernel.
+ * @param pack_src_format: Packer source format of the output about to be packed (not the format the fast untilize was
+ *        initialized with, which a reconfigure may have replaced).
+ * @note Only compiled in a kernel that includes llk_pack_fast_untilize.h; a closed or never opened fast untilize costs a
+ *       load and a branch.
+ * @note Pack side only: with Dst = SyncFull the math thread must already be back on SyncFull (the compute API fast untilize
+ *       uninit does it), because the fast untilize init moved it to SyncHalf.
+ * @note Pairs with _llk_pack_fast_untilize_init_ and runs before _llk_pack_block_ and _llk_pack_block_closed_.
+ */
 template <DstSync Dst>
-inline void _llk_pack_close_fast_untilize_()
+inline void _llk_pack_close_fast_untilize_(const std::uint32_t pack_src_format)
 {
     if constexpr (pack_fast_untilize_linked<Dst>)
     {
         if (pack_fast_untilize_seen && LLK_PACK_FAST_UNTILIZE_OPEN())
         {
-            pack_close_fast_untilize_slow_<Dst>();
+            pack_close_fast_untilize_slow_<Dst>(pack_src_format);
         }
     }
 }
@@ -629,7 +655,13 @@ inline void _llk_pack_close_fast_untilize_()
  * @note mutex_ADC has to match the value given to @ref _llk_pack_init_ ; guarding only one of the two
  *       leaves unguarded SETADC issues. Supported for PackMode::Default only, see @ref _llk_pack_init_.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool mutex_ADC = false>
+template <
+    DstSync Dst,
+    bool is_fp32_dest_acc_en,
+    PackMode pack_mode = PackMode::Default,
+    bool mutex_ADC     = false,
+    bool rmw_dest      = (Dst == DstSync::SyncFull && pack_mode == PackMode::Default),
+    bool w_invalidate  = true>
 inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t address)
 {
     static_assert(
@@ -651,7 +683,44 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
     }
 }
 
-// Packs num_tiles consecutive 32x32 tiles to consecutive L1 tiles with one run of the default program.
+// _llk_pack_'s byte-wise default form for a tile whose destination follows prev_address within the same pack call: the
+// address's high byte is written only where it differs from prev_address's, the last value written.
+template <DstSync Dst, bool w_invalidate = true>
+inline void _llk_pack_next_(const std::uint32_t tile_index, const std::uint32_t address, const std::uint32_t prev_address)
+{
+    LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+    if constexpr (w_invalidate)
+    {
+        LLK_PACK_W_INVALIDATE();
+    }
+    TT_RMWCIB0(0xff, address & 0xff, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+    TT_RMWCIB1(0xff, (address >> 8) & 0xff, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+    if (((address ^ prev_address) >> 16) != 0)
+    {
+        TT_INSN(TT_OP_RMWCIB2(0xff, 0, THCON_SEC0_REG1_L1_Dest_addr_ADDR32) + ((address >> 8) & 0xff00));
+    }
+    set_dst_write_addr(tile_index);
+    ckernel::ckernel_template::run();
+}
+
+/**
+ * @brief Pack num_tiles consecutive 32x32 tiles from DEST to consecutive L1 tiles with one run of the default pack program.
+ *
+ * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: True if DEST accumulates in FP32.
+ * @tparam pack_mode: Packing layout, only PackMode::Default.
+ * @tparam rmw_dest: True writes the L1 destination byte-wise (RMWCIB) ahead of the DEST write address, so the config writes
+ *         finish during the pack SEMWAIT; false programs it from GPRs.
+ * @tparam w_invalidate: True calls program_packer_destination (main's name, which a kernel may wrap), false calls the
+ *         unwrapped program_packer_destination_t; both emit the same hardware sequence.
+ * @param start_tile_index: First source tile in DEST.
+ * @param address: L1 destination address of the first tile, in the unit of _llk_pack_.
+ * @param num_tiles: Tiles to pack, from 1 up to the DEST sync region.
+ * @note Needs _llk_pack_init_ with the default 4 face MOP and 32x32 tiles, and a non block float output: the single MOP run
+ *       closes only its last tile, so block float exponent sections and padded pages need _llk_pack_block_closed_.
+ *       (Asserted in builds with ENABLE_LLK_ASSERT, for the format and face count of the last hw configure and init.)
+ * @note Leaves the packer Z counters at 0 (SETADCZW after the run, or the last PACR's ADDR_MOD for rmw_dest).
+ */
 template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool rmw_dest = false, bool w_invalidate = true>
 inline void _llk_pack_block_(const std::uint32_t start_tile_index, const std::uint32_t address, const std::uint32_t num_tiles)
 {
@@ -661,6 +730,7 @@ inline void _llk_pack_block_(const std::uint32_t start_tile_index, const std::ui
     LLK_ASSERT(
         ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
         "The block exceeds the destination register sync region");
+    LLK_ASSERT(llk_assert_pack_block_ok, "_llk_pack_block_ needs 4 face tiles and a non block float output");
 
     if constexpr (rmw_dest)
     {
@@ -692,8 +762,26 @@ inline void _llk_pack_block_(const std::uint32_t start_tile_index, const std::ui
     }
 }
 
-// Packs num_tiles tiles to L1 tiles tile_stride bytes apart (a multiple of 16 below 64 KB), closing every tile so
-// block-float and padded pages stay intact.
+// The packer adds the channel-1 W counter times its stride to the output address and wraps at 256 KB.
+constexpr std::uint32_t PACK_W_REACH_WORDS = 1 << 14;
+
+/**
+ * @brief Pack num_tiles tiles from DEST to L1 tiles tile_stride bytes apart, closing every tile.
+ *
+ * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: True if DEST accumulates in FP32.
+ * @tparam rmw_dest: True writes the L1 destination byte-wise (RMWCIB) ahead of the DEST write address; false programs it from GPRs.
+ * @tparam w_invalidate: True calls program_packer_destination (main's name, which a kernel may wrap), false calls the
+ *         unwrapped program_packer_destination_t; both emit the same hardware sequence.
+ * @param start_tile_index: First source tile in DEST.
+ * @param address: L1 destination address of the first tile, in the unit of _llk_pack_.
+ * @param num_tiles: Tiles to pack, from 1 up to the DEST sync region.
+ * @param tile_stride: Distance between consecutive output tiles in bytes, a multiple of 16 below 64 KB, written to the
+ *        channel-1 W stride (the packer adds W x stride to the L1 address); (num_tiles - 1) x stride must stay below 256 KB.
+ * @param num_faces: Faces per tile, 1, 2 or 4.
+ * @note Closes every tile, so block float exponent sections and padded pages stay intact. The channel-1 W stride register
+ *       keeps tile_stride on exit.
+ */
 template <DstSync Dst, bool is_fp32_dest_acc_en, bool rmw_dest = false, bool w_invalidate = true>
 inline void _llk_pack_block_closed_(
     const std::uint32_t start_tile_index,
@@ -708,6 +796,8 @@ inline void _llk_pack_block_closed_(
         ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
         "The block exceeds the destination register sync region");
     LLK_ASSERT((tile_stride & 0xF) == 0 && tile_stride < 0x10000, "tile_stride must be a multiple of 16 below 64 KB");
+    LLK_ASSERT(
+        (num_tiles - 1) * (tile_stride >> 4) < PACK_W_REACH_WORDS, "the channel 1 W offset of the block exceeds the packer reach of 256 KB");
 
     if constexpr (!rmw_dest)
     {
@@ -724,14 +814,61 @@ inline void _llk_pack_block_closed_(
     }
 
     // The output address adds the packer W counter of channel 1 times this stride; no other pack program moves it.
-    // set_packer_strides clears the register but not the cached stride (the state store of a later PR does), so write it on every call.
-    cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_1_Wstride_RMW>(tile_stride);
-    pack_ch1_w_stride_set(tile_stride);
+    // Rewriting an unchanged stride cost the call up to 8 cycles; a changed one first drains the previous pack, which
+    // reads it.
+    if (tile_stride != pack_ch1_w_stride())
+    {
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+        cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_1_Wstride_RMW>(tile_stride);
+        pack_ch1_w_stride_set(tile_stride);
+    }
 
     if constexpr (rmw_dest)
     {
         set_dst_write_addr(start_tile_index);
     }
+
+    for (std::uint32_t tile = 0; tile < num_tiles; tile++)
+    {
+        ckernel::ckernel_template::run_outer(TT_OP_MOP(1, 0, num_faces << 10));
+        TTI_INCADCZW(p_setadc::PAC, 1, 0, 1, 0);
+    }
+
+    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b1101);
+}
+
+// _llk_pack_block_ with the output out_tile tiles from a W base the caller programmed.
+template <DstSync Dst, bool is_fp32_dest_acc_en>
+inline void _llk_pack_block_w_(const std::uint32_t start_tile_index, const std::uint32_t out_tile, const std::uint32_t num_tiles)
+{
+    LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
+    LLK_ASSERT(
+        ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+        "The block exceeds the destination register sync region");
+
+    set_dst_write_addr(start_tile_index);
+    TT_SETADC(p_setadc::PAC, p_setadc::CH_1, p_setadc::SET_W, out_tile);
+
+    // Template 1 MOP: non-zero bits 19:10 override the programmed outer loop count for this run only.
+    const std::uint32_t outer_loop_len = TILE_NUM_FACES * num_tiles;
+    ckernel::ckernel_template::run_outer(TT_OP_MOP(1, outer_loop_len >> 6, (outer_loop_len & 0x3F) << 10));
+    // Back to W 0 so that packs without the W offset write where they program
+    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b1101);
+}
+
+// _llk_pack_block_closed_ (one MOP run per tile, any shape) with the output out_tile tiles from the W init base.
+template <DstSync Dst, bool is_fp32_dest_acc_en>
+inline void _llk_pack_block_closed_w_mop_(
+    const std::uint32_t start_tile_index, const std::uint32_t out_tile, const std::uint32_t num_tiles, const std::uint32_t num_faces = TILE_NUM_FACES)
+{
+    LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(
+        ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+        "The block exceeds the destination register sync region");
+
+    set_dst_write_addr(start_tile_index);
+    TT_SETADC(p_setadc::PAC, p_setadc::CH_1, p_setadc::SET_W, out_tile);
 
     for (std::uint32_t tile = 0; tile < num_tiles; tile++)
     {
