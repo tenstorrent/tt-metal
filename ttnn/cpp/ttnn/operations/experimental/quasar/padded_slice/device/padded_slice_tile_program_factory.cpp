@@ -21,9 +21,9 @@
 #include <string>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <vector>
 
@@ -426,7 +426,9 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
         output.memory_config().buffer_type() == tt::tt_metal::BufferType::L1,
         "Output buffer should be L1 for padded_slice operation with tiled inputs");
 
-    const uint32_t l1_alignment = ::hal::get_l1_alignment();
+    // The output is L1 (asserted above), so its alignment is the node local mem alignment of the op's device.
+    const auto props = tt::tt_metal::experimental::get_device_properties(*a.device());
+    const uint32_t l1_alignment = props.node_local_mem_alignment();
     TT_FATAL(
         output_row_size_bytes % l1_alignment == 0,
         "Output row size {} must be aligned to the destination buffer {} alignment {}",
