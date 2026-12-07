@@ -34,7 +34,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import PushStep
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set, pass2_kv_cache_seq_len
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
@@ -222,7 +222,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def _pass2_presends_next(self, k: int) -> bool:
         """Whether loop pass-2 step ``k`` pre-sends for the next step: that step is this instance's pass-2 run of the
-        next layer and reuses the same pass-1 top-k set (A5), so it pushes the same rows
+        next layer and reuses the same pass-1 top-k set (A5), so it receives the same rows
         (TtGlm54LoopMLA.pass2_attention)."""
         step = self.steps[k]
         nxt = self.steps[k + 1] if k + 1 < len(self.steps) else None
@@ -281,7 +281,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     attention=functools.partial(layer.mla.pass2_attention, index_set=index_set),
                     # A later loop pass acks under its own id, never under the pass-1 layer's (pass_schedule).
                     ack_layer_idx=loop_ack_id(step.layer, step.loop_pass, self._num_model_layers),
-                    next_step=PushStep(layer_offset=1) if self._pass2_presends_next(k) else None,
+                    next_step=PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None,
                     **{key: value for key, value in kw.items() if key != "index_kv_cache"},
                 )
             else:

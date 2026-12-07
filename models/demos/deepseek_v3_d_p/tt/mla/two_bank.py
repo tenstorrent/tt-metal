@@ -30,7 +30,7 @@ The clipped second copy still writes at least its first row (it starts below ``r
 whole chunks, so the virtual starts rotate the chunk exactly as the pass-1 write of ``start`` does. The carry across
 chunks, per user slot and per layer, is the ring itself: it is part of the slot.
 
-Attention is the GLM-5.3 shared-layer path, the sparse KV push of one natural index list per query row,
+Attention is the GLM-5.3 shared-layer path, the sparse KV dispatch of one natural index list per query row,
 ``[window ids | pass-1 top-k]`` (``W + top-k`` wide). The window ids are ``ring_id(min(p - W + 1 + j, end - 1))``:
 the clamp only touches padding rows (p >= end), which then read rows their own chunk wrote rather than ring rows
 an earlier chunk or request left, so their (unused) outputs do not depend on history. ``start_chunk``
