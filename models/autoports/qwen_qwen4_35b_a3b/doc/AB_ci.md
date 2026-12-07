@@ -93,6 +93,33 @@ Other agent's run-a-ci run 47801893767 failed in 20 min: --impl took the impl_id
       -f inference-server-ref=mvasiljevic/qwen4-ab
 (--ci-mode stays on: GPQA runs all 198 and DeepSWE the 4 tasks.)
 
+## QB2 CI runners (bh-qb-ge), from job logs
+
+From every readable manual-qb2-vllm-test job log, 2026-11-30 .. 12-07 (57 test jobs, all actors; the runner list API
+is 403 for us). Disk = "Free space after cleanup" at the job's end (the root disk; varies with other users' data),
+RAM = setup_host's available RAM, eth = live ethernet links per chip from the runner hook's tt-smi snapshot after its
+reset (healthy: 4 4 4 4). All seven run firmware bundle 19.11.0.0, eth fw 1.11.0.
+
+| Host | Last seen | Jobs (ok) | Free disk GB | RAM GB | KMD | eth | Last result | Failure causes seen |
+|---|---|---|---|---|---|---|---|---|
+| p01t03 | 12-07 12:29 | 8 (5) | 208 | 186 | 2.9.0 | 4 4 4 4 | in use (DeepSWE #14) | disk (before the min_disk fix), checkpoint download (tokenizer, fixed), runner bash start error |
+| p02t02 | 12-07 15:13 | 11 (2) | 218 | 224 | 2.11.0 | 4 4 3 3 at 12-01 10:47 and 12-07 14:01; 4 4 4 4 from 14:59 | excluded by name (being repaired) | device hang (#12), eth links chip 2-3 down after it (fabric init TT_FATAL; also on 12-01), disk |
+| p03t02 | 12-07 14:27 | 7 (3) | 1184 | 109 | 2.9.0 | 4 4 4 4 | in use (benchmarks 47847381192) | RAM 109 < 128 (min_ram_gb now 96), bad --impl (other agent) |
+| p03t07 | 12-07 12:39 | 8 (5) | 835 | 156 | 2.9.0 | 4 4 4 4 | ok (benchmarks #11) | disk (before the fix) |
+| p04t05 | 12-07 12:10 | 12 (5) | 228 | 146 | 2.9.0 | 4 4 4 4 | in use (GPQA 47844913586) | runner bash start errors (12-01), checkpoint download (fixed) |
+| p04t07 | 12-07 14:27 | 2 (0) | ? | ? | ? | ? | runner-side abort in the job-started hook (#16) | cancelled #2; hook abort |
+| p05t05 | 12-07 15:13 | 7 (0) | 46-61 | 202-208 | 2.9.0 | 4 4 4 4 | disk too small; user cleaning Docker data | disk |
+
+Health precheck (am 99925294, "Check the runner host", before the image pull): free disk >= 260 GB less what the
+persistent volumes already hold, MemAvailable >= 96 GB, 4 chips in /dev/tenstorrent, >= 4 live eth links per chip in
+the hook's /tmp/log/smi.log (p02t02's wedge showed 4 4 3 3); p02t02 stays excluded by name until repaired. It fails
+in seconds with the host and the reason.
+
+Six dry-run dispatches 15:00-15:13Z (47848487234, 47848562497, 47848649438, 47849113710, 47849188868, 47849535828)
+all landed on p02t02 / p05t05, the only idle bh-qb-ge runners then (ours held p01t03, p03t02, p04t05; p03t07, p04t07
+busy), and failed the guard in seconds; a fast fail frees the bad host for the next dispatch. Next dispatches wait for
+one of our runs to free a good host.
+
 ## Runner notes
 - Every QB2 job runs the admin job-started hook /opt/tt-forge-infra/scripts/reset.sh (tt-smi -r, ~43 s), so the workflow needs no reset step (3d630911 reverted in 9f1b4a73).
 - p02t02 after the #12 hang: the hook reset succeeds but fabric init fails (TT_FATAL "Expected 2 eth links from physical chip 2 to physical chip 3"); needs a power cycle. Excluded by the workflow guard step (am 75409419), with p05t05 (be6f0cd7).
