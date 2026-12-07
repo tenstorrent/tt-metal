@@ -32,6 +32,7 @@
 #include "jit_build/jit_build_settings.hpp"  // NamedCTArgNamespaces, NamedRuntimeArgNamespaces
 #include <tt-metalium/workload/legacy/kernel_types.hpp>  // DataMovementConfig/ComputeConfig, DataMovementProcessor
 
+#include <tt-metalium/mesh/allocator.hpp>  // Allocator: device->allocator() bank queries below
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/data_formats/face_geometry.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
