@@ -191,3 +191,35 @@ Each of b, c, d gets its own ROWS note. One job of ours in line at a time, about
 - 14:08 PST: the build ended rc 0 (`COMMIT.build` 74d30a3909cd); the sequencer made the link (ledger entry
   7963, ends 12-10 14:08 PST) and chain cC3 submitted broker job 673 (arm L3). The hand-off of run 5315 is
   `state/runs/5315/result.json`, built by `mk_result.py` there from `message.md` (copy both forward).
+
+## State at 14:35 PST 12-07 (run 5326)
+
+- Rule of message 3897 applied (note `update: 3897 applied`, 14:27 PST): `build1442.sh` builds with
+  `CMAKE_BUILD_PARALLEL_LEVEL=8` on CPUs 24-31 under `nice -n 19` and `ionice -c 3`, launched with
+  `ttp detach --cores 8` (the build itself had ended rc 0 at 14:08 PST; `precompile_fw` is a step inside the
+  CMake build with no jobs option of its own). Every later build of this task starts that way.
+- Scoring: `score1442` was stopped at 14:25 PST (`ttp detach --stop score1442`). No VBench scoring of this task
+  starts on blx04 again. Left: motion smoothness of L seed 44 (`vb/L-s44.ms.log` holds a cut-off clip, no `VB`
+  line) and of Lo seeds 44/42/43. The list driver scores on blx04 while its Slurm job is PENDING
+  (`fasth3-score-exabox` line 405) and has no switch against it, so start the list again
+  (`ttp detach score1442 --idle-ok "waits on exabox Slurm jobs" -- bash tt-project/t1442/score1442.sh`) only
+  when exabox job 262538 is no longer PENDING (one call:
+  `tt-project/harness/bin/fasth3-exabox-conn ssh 'squeue -j 262538 -h -o %T; sacct -j 262538 -n -X -o State'`;
+  PENDING at 14:31 PST), or when the coordinator posts the Beanfield route. The driver then takes the job up
+  and scores nothing here. Table: `fasth3-cpu python3 -I -B tt-project/t1442/vbtable1442.py`.
+  Read so far, motion smoothness: L 0.9948 / 0.9944 (seeds 42, 43), served 0.9955 / 0.9952 / 0.9953,
+  50-step 0.9947 / 0.9950 / 0.9934. Lo fast rows: subject 0.9775, background 0.9871, imaging 0.7826 (means).
+- `chain1442.sh` has `flash_wait`: before a submit it reads the broker's QUEUED rows and waits while a job of
+  task #1456 (`flash` / `t1456`) is in the line; a key whose job is in the state file already passes.
+- The sequencer and the watcher were stopped (`ttp detach --stop`, the watcher first) and started again in run
+  5326 at 14:24 PST: rc files `state/runs/5326/seqc1442.rc` and `watchc1442.rc`; `probec1442.sh` reads those.
+  Chain cC3 took job 673 up again (place kept: first in the line at 14:28 PST behind sulphur's job 672).
+  The rc files of run 5315 hold 137 from the stop: ignore them. `obl1442` (run 5315) still runs.
+- Sulphur's serving twin: no clip paths by 14:30 PST (its last note to us is 900f156d4c5691ea of 13:17 PST;
+  read `~/.tt-project/upstream.jsonl` rows from sulphur to FastH3 for `twin` / `nt-lx`). It renders the twin on
+  f302 in its task 9465 after f302's rollout.
+- Worktree `tt-project/worktrees/t1434`: clean (0 changed paths at 14:28 PST). `tp-commit --check`: none.
+- The hand-off of run 5326 is `state/runs/5326/result.json`, built by `mk_result.py` there from `message.md`
+  (copy both forward). Next wake: unchanged from the 14:00 PST section (looks, `ROWS eros-adapters L3`,
+  `touch R/log/judged-cC3`; at the end the one-switch and H rows, `du -sh`, `touch R/log/judged-c`, the final
+  verdict and `ttp obligation receipt o569`), plus the one squeue call above.
