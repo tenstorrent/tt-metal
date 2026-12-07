@@ -136,3 +136,7 @@ dashboards:
       - job: build-sweep-2404-gcc14-release
         when:
           changed: [cmake, any-code, image]
+      # runtime-smoke-tests (cpu-only leg).
+      - job: smoke-cpu-tsan
+        when:
+          changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
