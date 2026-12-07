@@ -16,7 +16,6 @@ and dtype details are in [`README_full.md`](README_full.md).
 |---|---|
 | e2e latency, 2 cams, 5 steps (2CQ) | **24.05 ms** |
 | e2e latency, 3 cams, 5 steps (2CQ) | **26.58 ms** |
-| e2e latency, 3 cams with slot 3 padded (what LIBERO feeds), 5 steps (2CQ) | **24.07 ms** |
 | PCC vs torch | prefill (TP=8) 0.994 · fused denoise layer 0.9999 |
 | LIBERO, 400 episodes | **388/400 (97.0%)**; single chip on the same checkpoint: 389/400 |
 
