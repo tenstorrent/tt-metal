@@ -288,3 +288,40 @@ def test_a_case_that_errors_in_the_rerun_keeps_its_first_run_status(setup):
     assert record.retry == {} and list(record.retry_case_errors) == ["BM/a/k:1/manual_time"]
     golden_doc, comparison = session.evaluate(record, suite)
     assert session.failures(record, suite, golden_doc, comparison) == ["1 REGRESSION"]
+
+
+def test_ci_bot_update_writes_only_cases_faster_in_both_runs(monkeypatch, tmp_path):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    metrics = {"t": session.MetricSpec("s", "lower", "min")}
+    suites = {}
+    for name, enforce in (("gated", True), ("report", False)):
+        golden_path = tmp_path / f"{name}.json"
+        golden = golden_io.Golden(name)
+        golden.environments[ENV] = golden_io.Environment(
+            metrics=metrics, repetitions=2, cases={"a": {"t": 1.0}, "b": {"t": 1.0}}
+        )
+        golden_io.save(golden, golden_path)
+        policy = cmp.Policy(5, 5, enforce=enforce)
+        suites[name] = Suite(name=name, binary=tmp_path / "b", golden=golden_path, policy=policy)
+    runs = {}
+    for run_id, values in ((1, {"a": {"t": 0.5}, "b": {"t": 0.5}}), (2, {"a": {"t": 0.6}, "b": {"t": 1.0}})):
+        runs[run_id] = []
+        for name in suites:
+            path = tmp_path / f"{run_id}_{name}_measurements.json"
+            session.Record(name, ENV, "abc", metrics, values, repetitions=2).save(path)
+            runs[run_id].append(path)
+    report_before = suites["report"].golden.read_text()
+    monkeypatch.setattr(cli, "load_registry", lambda: suites)
+    monkeypatch.setattr(cli, "_download_run", lambda run_id, dest: runs[run_id])
+    monkeypatch.setattr(session, "OUTPUT_ROOT", tmp_path / "generated")
+    summary = tmp_path / "summary.md"
+
+    assert cli.main(["update", "--from-run", "1", "--ci-bot", "--force"]) == 1
+    assert (
+        cli.main(["update", "--from-run", "1", "--confirm-with-run", "2", "--ci-bot", "--summary-out", str(summary)])
+        == 0
+    )
+
+    assert golden_io.load(suites["gated"].golden, "gated").environments[ENV].cases == {"a": {"t": 0.5}, "b": {"t": 1.0}}
+    assert suites["report"].golden.read_text() == report_before
+    assert summary.read_text().splitlines()[2:] == ["| gated | wh_n300_civ2 | `a` | t | 1 | 0.5 | -50.0% |"]

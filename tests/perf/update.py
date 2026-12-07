@@ -5,15 +5,16 @@
 """Updates a golden from a comparison, all or nothing.
 
 Only cases outside tolerance are rewritten, so small drifts cannot accumulate into the golden. A regressed, new,
-missing or errored case refuses the whole update unless forced. Updates never run in CI.
+missing or errored case refuses the whole update unless forced. Updates never run in CI, except in CI-bot mode,
+which cannot force and so only ever writes improvements, for a person to review in a pull request.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from tests.perf.compare import ERROR, MISSING, NEW, REGRESSION, STALE, CaseResult, Comparison
+from tests.perf.compare import ERROR, MISSING, NEW, PASS, REGRESSION, STALE, CaseResult, Comparison
 from tests.perf.contract import MetricSpec
 from tests.perf.golden import Environment, Golden
 
@@ -32,9 +33,21 @@ class UpdatePlan:
         return not (self.written or self.removed or self.replaced_environment)
 
 
-def refuse_in_ci() -> None:
+def refuse_in_ci(*, ci_bot: bool = False) -> None:
+    if ci_bot:
+        return
     if os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"):
         raise UpdateRefused("golden updates are never run in CI; update from a CI run with `--from-run` locally")
+
+
+def keep_confirmed_stale(comparison: Comparison, confirming: Comparison) -> Comparison:
+    """``comparison`` with STALE cases that are not also STALE in ``confirming`` passed, so they are not written."""
+    confirmed = {(r.case, r.metric) for r in confirming.results if r.status == STALE}
+    results = [
+        replace(r, status=PASS, first_status=STALE) if r.status == STALE and (r.case, r.metric) not in confirmed else r
+        for r in comparison.results
+    ]
+    return Comparison(results=results, config_errors=list(comparison.config_errors))
 
 
 def _closest_to_golden(result: CaseResult) -> float:
@@ -57,9 +70,12 @@ def apply(
     provenance: dict[str, str],
     filtered: bool,
     force: bool,
+    ci_bot: bool = False,
 ) -> UpdatePlan:
     """Applies an update to ``golden`` in place and returns what changed. Raises UpdateRefused on refusal."""
-    refuse_in_ci()
+    if ci_bot and force:
+        raise UpdateRefused("the CI bot never forces; regressions, new and missing cases need a person")
+    refuse_in_ci(ci_bot=ci_bot)
     by_status: dict[str, list[CaseResult]] = {}
     for result in comparison.results:
         by_status.setdefault(result.status, []).append(result)
