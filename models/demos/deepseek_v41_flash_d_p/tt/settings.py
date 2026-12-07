@@ -1215,7 +1215,7 @@ TABLE = {
         "hooks.batch_call_apply): the serving entries' ids readback (adapter._run / prefill_packed). on = column 0's "
         "reads and a mesh event enqueued on CQ 0 without a wait (tt/ids_read.PendingIds); the main thread goes straight "
         "on to the setup and layer 0's launches, and ONE native thread (tt/csrc/engram_host.cpp chain_start) waits for "
-        "the event (ttnn mesh_event_wait_handle: no GIL), puts the ids in natural order, writes the slots' id history "
+        "the event (ttnn.bringup.ds41.mesh_event_wait_handle: no GIL), puts the ids in natural order, writes the slots' id history "
         "and every engram layer's new tail, and hashes + tiles the first engram layer's rows into its staging; the "
         "engram worker only waits for it (one GIL release) and uploads. off = one blocking read before any of it (the "
         "old path). The same ids, history, tails and rows either way (host only)",

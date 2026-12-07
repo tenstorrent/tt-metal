@@ -448,7 +448,7 @@ def start_chain(
     keep: list | None = None,
 ) -> Chain:
     """HS.3: start a chunk's chain (tt/csrc/engram_host.cpp chain_start) and return at once. ``wait``: (wait function,
-    event) addresses (ttnn mesh_event_wait_handle; (0, 0): no wait); ``rows``: uint64 addresses of column 0's read
+    event) addresses (ttnn.bringup.ds41.mesh_event_wait_handle; (0, 0): no wait); ``rows``: uint64 addresses of column 0's read
     buffers (uint32, ``w`` ids used a row); ``src`` [chunk] int64: natural row d's flat index r w + j (-1: ``pad``);
     ``nat`` [chunk] int64 (written); ``hist``: (history int64 tensor, start, nat offset, rows); ``tails``: (nat offset,
     rows, valid or -1, the tail before (int64 [tail_len]), the tail it leaves (int64 [tail_len], written)); ``job``:

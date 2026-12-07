@@ -13,3 +13,9 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Bit identity: test_cross_branch at 5120 vs bt_cc1_5120, 0 of 91 entries differ (results/DS.3_report.md).
 - Needed by: deepseek_v41_flash_d_p DS.3
 - Files: the whole folder; history before the move: git log of `ttnn/ttnn/bringup/sdpa`.
+
+### kernel_lib copies (MT.1)
+- What: the compute kernel includes ds41/common/kernel_lib/tilize_helpers.hpp (ds41_compute_kernel_lib::tilize); the writer keeps main's reduce_helpers_dataflow.hpp (calculate_and_prepare_reduce_scaler is identical on main).
+- Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
+- Needed by: deepseek_v41_flash_d_p MT.1
+- Files: device/kernels/compute/sparse_sdpa_compute.cpp

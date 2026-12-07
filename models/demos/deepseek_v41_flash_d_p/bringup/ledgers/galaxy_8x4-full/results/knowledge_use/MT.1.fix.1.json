@@ -1,0 +1,96 @@
+{
+ "used": [
+  {
+   "id": "DS41-512",
+   "how": "named the binding to move (mesh_event_wait_handle, its C wait mesh_event_synchronize_c) and its callers (tt/ids_read.PendingIds -> engram_host.cpp chain_start); its Fix pointer now names ttnn.bringup.ds41.mesh_event_wait_handle",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-479",
+   "how": "the moved binding sits in the existing ds41 namespace_nanobind.cpp (no new nanobind file in the ttnn unity batches) and includes what it uses (ttnn/events.hpp, nanobind/stl/pair.h)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-436",
+   "how": "same reason: no new nanobind source on the ttnn target, so no unity-batch shift",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-512",
+   "evidence": "its Fix named ttnn mesh_event_wait_handle in ttnn-nanobind/events.cpp; MT.1 moved it to ttnn/ttnn/bringup/ds41/namespace_nanobind.cpp (ttnn.bringup.ds41.mesh_event_wait_handle), events.cpp is origin/main's again. Entry updated in place.",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "which kernel_lib files a ds41 kernel reaches and whether they differ from main: no check existed; MT.1 wrote one (results/MT.1_report.md, closure over #include from ttnn/ttnn/bringup/ds41)",
+  "a kernel_lib copy in its own namespace needs main's unchanged helpers through a using-directive (DS41-555)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "MT.1 pads, duplicates or inflates no work: two moves (a binding, kernel_lib headers into ds41's own namespaces), no shape or kernel change"
+  }
+ ],
+ "cited_only": [
+  "DS41-555"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MT.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-07T14:27:59",
+  "head": "51f1f6069e3",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MT.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MT.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MT.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tt/engram_host_cpp.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/ids_read.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/cpp/ttnn-nanobind/events.cpp",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/README.md",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/common_types.hpp",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/mcast/kernel/mcast_args.hpp",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/mcast/kernel/mcast_args.inl",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/mcast/kernel/pipes/chain_pipe.hpp",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/mcast/kernel/pipes/chain_pipe.inl",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/mcast/kernel/pipes/mcast_pipe.hpp",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/mcast/kernel/pipes/mcast_pipe.inl",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/mcast/kernel/pipes/pipe_common.hpp",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/reduce_helpers_compute.hpp",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/reduce_helpers_compute.inl",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/tilize_helpers.hpp",
+   "ttnn/ttnn/bringup/ds41/common/kernel_lib/tilize_helpers.inl",
+   "ttnn/ttnn/bringup/ds41/embedding/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/embedding/device/kernels/compute/tilize_chunked.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/kernels/dataflow/shared_expert_row_dataflow.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/all_to_all/owner_tilize_add_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_tail/device/kernels/all_to_all/worker_tilize_add_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/namespace_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/rms_norm/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/rms_norm/kernels/rms_norm_ttnn_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/rms_norm/kernels/rms_norm_ttnn_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/rms_norm/kernels/rms_norm_ttnn_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/rotary_embedding_indexed/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/rotary_embedding_indexed/device/kernels/chain/compute_rope_chain.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/compute/sparse_sdpa_compute.cpp"
+  ]
+ }
+}

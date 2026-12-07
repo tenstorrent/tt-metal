@@ -14,7 +14,7 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/tilize_helpers.hpp"
 #include "../tail_named_args.hpp"
 
 // (moe_tail_program_factory's all_to_all_cb)
@@ -31,7 +31,7 @@ void kernel_main() {
             row_tile + tilize_ahead < owned_row_tiles ? row_tile + tilize_ahead : owned_row_tiles;
         for (; tilized < ahead_end; ++tilized) {
             // (one row tile, worker_columns tiles wide: waits for / pops CB_ROWS, reserves / pushes CB_TILIZED)
-            compute_kernel_lib::tilize<worker_columns, CB_ROWS, CB_TILIZED>(1);
+            ds41_compute_kernel_lib::tilize<worker_columns, CB_ROWS, CB_TILIZED>(1);
         }
         cb_wait_front(CB_TILIZED, worker_columns);
         cb_wait_front(CB_SHARED_EXPERT, worker_columns);

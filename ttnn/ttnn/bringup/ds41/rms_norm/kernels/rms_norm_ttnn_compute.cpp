@@ -129,12 +129,14 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/broadcast/bcast.hpp"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/reduce_helpers_compute.hpp"
 #include "rms_norm_reduce_local.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 
-namespace ckl = compute_kernel_lib;
+// MT.1: the reduce / tilize copies (ds41/common/kernel_lib); every other ckl:: name is main's compute_kernel_lib
+// (the copy's namespace sees it through a using-directive).
+namespace ckl = ds41_compute_kernel_lib;
 
 // `accumulate_reduce_block` lived in kernel_lib/streaming_reduce_helpers.hpp, which upstream
 // retired ("kernel_lib: drop the streaming-reduce wrappers"). It is a thin router over a reduce + the cross-chunk

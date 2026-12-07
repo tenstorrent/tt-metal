@@ -24,7 +24,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "chain_share.hpp"
 #include "ttnn/ttnn/bringup/ds41/common/kernels/ckv_round_bfp4.hpp"
@@ -65,7 +65,7 @@ void kernel_main() {
 
     for (uint32_t k = 0; k < count; ++k) {
         if constexpr (IN_RM) {
-            compute_kernel_lib::tilize<WT, cb_in, cb_x>(1, 32);
+            ds41_compute_kernel_lib::tilize<WT, cb_in, cb_x>(1, 32);
         }
         cb_wait_front(cb_x, WT);
         cb_wait_front(cb_cos, RT);

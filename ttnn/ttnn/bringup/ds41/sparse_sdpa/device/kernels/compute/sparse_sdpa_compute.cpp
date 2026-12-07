@@ -104,7 +104,7 @@ constexpr bool k_full_tiles = true;
 #else
 constexpr bool k_full_tiles = false;
 #endif
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "api/dataflow/circular_buffer.h"  // CircularBuffer: COMPILE_FOR_TRISC-aware CB lifecycle
 #include "api/tile_constants.h"            // tt::constants::TILE_HEIGHT
@@ -393,7 +393,7 @@ void kernel_main() {
         const bool split_tail = split_k && seg_kind == sparse_sdpa::seg_kind::TAIL;
 
         // tilize Q rows -> [Sqt, DHt]
-        compute_kernel_lib::tilize<DHt, cb_q_rm, cb_q_in>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
+        ds41_compute_kernel_lib::tilize<DHt, cb_q_rm, cb_q_in>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
         if constexpr (fused_dequant) {
             // The fused dequant keeps K latent scaled by 2^FUSED_DEQUANT_EXP_OFFSET; undo it on Q.
             sparse_sdpa::fused_dequant::bringup::ds41::prescale_q_latent<cb_q_in, Sqt, DHt, vDHt>();
@@ -504,7 +504,7 @@ void kernel_main() {
                     row_bfp4_to_tiles<DHt * tt::constants::TILE_WIDTH, Skt, DHt>(cb_k4_rm, cb_k4, cb_k_in);
                 } else
 #endif
-                    compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
+                    ds41_compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
                         /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);
 #endif
             }

@@ -14,7 +14,7 @@
 #include <cstdint>
 
 #include "api/compute/tilize.h"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/tilize_helpers.hpp"
 #include "experimental/kernel_args.h"
 #ifdef OUT_SELF_LOOP
 #include "api/compute/tile_move_copy.h"  // dummy_unpack
@@ -34,32 +34,33 @@ void kernel_main() {
     // last chunk is partial and is tilized separately with its own template
     // tile count.
     if constexpr (last_chunk_tiles == tiles_per_chunk) {
-        compute_kernel_lib::tilize<
+        ds41_compute_kernel_lib::tilize<
             tiles_per_chunk,
             dfb::in,
             dfb::out,
-            compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
-            compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+            ds41_compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+            ds41_compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+            ds41_compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
             per_core_block_cnt * num_chunks);
     } else {
         for (uint32_t b = 0; b < per_core_block_cnt; ++b) {
             if constexpr (num_chunks > 1) {
-                compute_kernel_lib::tilize<
+                ds41_compute_kernel_lib::tilize<
                     tiles_per_chunk,
                     dfb::in,
                     dfb::out,
-                    compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
-                    compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-                    compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(num_chunks - 1);
+                    ds41_compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+                    ds41_compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+                    ds41_compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+                    num_chunks - 1);
             }
-            compute_kernel_lib::tilize<
+            ds41_compute_kernel_lib::tilize<
                 last_chunk_tiles,
                 dfb::in,
                 dfb::out,
-                compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
-                compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-                compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
+                ds41_compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+                ds41_compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+                ds41_compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
         }
     }
 #ifdef OUT_SELF_LOOP

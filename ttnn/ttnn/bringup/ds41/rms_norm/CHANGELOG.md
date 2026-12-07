@@ -13,3 +13,9 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Bit identity: test_cross_branch at 5120 vs bt_cc1_5120, 0 of 91 entries differ (results/DS.3_report.md).
 - Needed by: deepseek_v41_flash_d_p DS.3
 - Files: the whole folder; history before the move: git log of `ttnn/ttnn/bringup/rms_norm_ttnn`.
+
+### kernel_lib copies (MT.1)
+- What: the compute kernel includes ds41/common/kernel_lib/reduce_helpers_compute.hpp and tilize_helpers.hpp (`ckl` = ds41_compute_kernel_lib, which sees main's compute_kernel_lib for the rest); the reader / writer include ds41/common/kernel_lib/mcast/kernel/mcast_args.hpp (ds41_dataflow_kernel_lib::McastArgs). The host keeps main's mcast.hpp (identical but for main's defaulted observers argument).
+- Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
+- Needed by: deepseek_v41_flash_d_p MT.1
+- Files: kernels/rms_norm_ttnn_compute.cpp, kernels/rms_norm_ttnn_reader.cpp, kernels/rms_norm_ttnn_writer.cpp

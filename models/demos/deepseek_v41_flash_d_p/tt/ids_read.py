@@ -8,7 +8,7 @@ the n-gram hash and the table lookup); nothing on the device needs them (the emb
 main thread enqueues the reads of mesh column 0's rows and a mesh event behind them on CQ 0 (``PendingIds``), makes
 the un-shuffle map (``src``: natural row d -> its flat index in the reads; a host table of the chunk header, made as
 the old path made the ids) and goes on with the setup and layer 0's launches. The model's begin then starts ONE C++
-chain (``start``: tt/engram_host_cpp.start_chain): the chain thread waits for the event (ttnn mesh_event_wait_handle,
+chain (``start``: tt/engram_host_cpp.start_chain): the chain thread waits for the event (ttnn.bringup.ds41.mesh_event_wait_handle,
 no GIL), writes the natural-order ids into ``nat``, the slots' id history and every engram layer's new tail, and
 hashes + tiles the first engram layer's rows; no Python runs between the read's completion and the staged rows
 (DS41-511). ``get()`` (any thread) waits for the chain and returns ``nat``; a PendingIds nobody started is started
@@ -53,7 +53,7 @@ class PendingIds:
             self.src = src.contiguous()
             assert self.src.dtype == torch.int64 and int(self.src.max()) < sp * w, (self.src.dtype, sp, w)
         self.nat = torch.empty(self.src.numel(), dtype=torch.int64)
-        self._wait = ttnn._ttnn.events.mesh_event_wait_handle(self._ev)
+        self._wait = ttnn.bringup.ds41.mesh_event_wait_handle(self._ev)
         self._chain = None
         self._lock = threading.Lock()
 

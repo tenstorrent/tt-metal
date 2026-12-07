@@ -2406,3 +2406,29 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   restarts.
 - Per-chunk values (rule 20): none touched (measurement only).
 - Re-run: the report's "Re-run" block.
+
+## MT.1 (fix 1): self-contained model PR maintenance (events binding + kernel_lib copies)
+
+- Events binding: `mesh_event_wait_handle` and its C wait `mesh_event_synchronize_c` moved from
+  `ttnn/cpp/ttnn-nanobind/events.cpp` into `ttnn/ttnn/bringup/ds41/namespace_nanobind.cpp` (`bind_event_helpers`), bound
+  as `ttnn.bringup.ds41.mesh_event_wait_handle`; events.cpp is `origin/main`'s content again (git diff origin/main: empty).
+  Caller: `tt/ids_read.PendingIds` (the engram chain gets the (fn, event) addresses; tt/csrc/engram_host.cpp unchanged).
+  DS41-512 / repo_map row updated. Built with ./build_metal.sh (rc 0).
+- kernel_lib copies (ds41/common/kernel_lib/README.md, DS41-555): the branch's content, in namespaces
+  `ds41_compute_kernel_lib` / `ds41_dataflow_kernel_lib` with a using-directive to main's namespace for the shared
+  helpers. Copied: reduce_helpers_compute.hpp/.inl (reduce(), both forms, with its detail; reduce_mean not copied),
+  common_types.hpp (NoAccumulation, NoOp), tilize_helpers.hpp/.inl (tilize(), tilize_config, its detail), the device
+  mcast: mcast/kernel/mcast_args.hpp/.inl (McastArgs) + pipes/pipe_common.hpp, chain_pipe.hpp/.inl, mcast_pipe.hpp/.inl.
+- Includes switched: indexer_score compute_indexer_score.cpp (reduce); rms_norm rms_norm_ttnn_compute.cpp (reduce,
+  tilize; `ckl` = ds41_compute_kernel_lib), rms_norm_ttnn_reader.cpp / _writer.cpp (mcast_args); sparse_sdpa
+  sparse_sdpa_compute.cpp, embedding tilize_chunked.cpp, rotary compute_rope_chain.cpp, moe_block moe_tail
+  owner_tilize_add_compute.cpp / worker_tilize_add_compute.cpp (tilize); moe_block moe_head
+  shared_expert_row_dataflow.cpp (mcast_args). MoE: includes and the qualified names only.
+- Kept shared (decision, evidence in results/MT.1_report.md): reduce_helpers_dataflow (the branch only adds functions;
+  the ds41 kernels call calculate_and_prepare_reduce_scaler / prepare_reduce_scaler, identical on main);
+  tilize_helpers_dataflow (no ds41 includer); host mcast/host/mcast.hpp (compiled into ttnn; main only adds a defaulted
+  `observers` argument to attach(), empty in every ds41 call, and writes the same wire).
+- Check that nothing else differs: the include closure of every ds41 source (results/MT.1_report.md) reaches only
+  kernel_lib files identical to origin/main, apart from the two shared ones above.
+- Per-chunk values: none touched (headers and a binding move; no op attribute, runtime arg or host transfer changes).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MT.1 --spec $BRINGUP_SPEC --check`.

@@ -485,3 +485,9 @@ tasks.yaml duplicate-id check before start (CL.1 / ST.1 clashes with the archive
 After the reset: box check (chip locks, recover-hosts --skip-mpi-stress-test --skip-reset --skip-sys-triage, test_box with BRINGUP_SPEC),
 RAM baseline, then `orchestrator resume --until IL.2 --attempts 3` (env BRINGUP_HOST_MEM_RESERVE_GB back to default 40 after the reset).
 - 14:0x Pages updated from PL.11 + WD.3: perf v1796650125-7bf3, mainlining v1796649842-53df, provenance v1796650129-b03a (every ladder cell filled, stall-free headline, runner timing, new op breakdown; indexer 5.24 ms a call at 1M). Ready for the reset.
+
+## 2026-12-07 ~13:50 UTC new session after the node reset (job 261212, booted 13:39:38, HEAD 51f1f6069e3)
+- 13:41-13:49 the cluster's own pre_reboot health check held the cards (overall PASS); waited for it.
+- Box: chip locks free; recover-hosts --skip-mpi-stress-test --skip-reset --skip-sys-triage OK (all links healthy); test_box PASS 21 s.
+- RAM baseline: 377 GB total, 43 GB used, 328 GB available, no model loaded (the driver leak is gone).
+- Resume: orchestrator in tmux orch, --until IL.2 --attempts 3, default host-memory reserve. Queue: MT.1 -> IL.2.

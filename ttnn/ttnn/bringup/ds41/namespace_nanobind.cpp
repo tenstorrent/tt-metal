@@ -6,13 +6,18 @@
 // (bringup_nanobind.cpp makes it), attached as ttnn.bringup.ds41. fork_op.py adds one declaration and one call per fork
 // between the markers.
 
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/vector.h>
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+
+#include "ttnn/events.hpp"
 
 namespace nb = nanobind;
 
@@ -120,10 +125,46 @@ void bind_fabric_helpers(nb::module_& mod) {
         )");
 }
 
+// event_synchronize behind a plain C signature, for native code that waits on a mesh event off the Python thread (no
+// GIL): the caller passes the MeshEvent address from ``mesh_event_wait_handle``. Returns 0 when the event completed,
+// 1 when the wait raised (the completion-queue reader failed).
+int mesh_event_synchronize_c(const void* event) noexcept {
+    try {
+        ::ttnn::events::event_synchronize(*static_cast<const ::ttnn::MeshEvent*>(event));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+// ttnn.bringup.ds41.mesh_event_wait_handle (MT.1: was a binding in ttnn-nanobind/events.cpp that main does not have;
+// tt/ids_read.py hands it to the engram chain thread, tt/csrc/engram_host.cpp chain_start).
+void bind_event_helpers(nb::module_& mod) {
+    mod.def(
+        "mesh_event_wait_handle",
+        [](const ::ttnn::MeshEvent& event) {
+            return std::make_pair(
+                reinterpret_cast<uintptr_t>(&mesh_event_synchronize_c), reinterpret_cast<uintptr_t>(&event));
+        },
+        nb::arg("mesh_event"),
+        R"doc(
+            A GIL-free wait on a mesh event for native code: (address of ``int fn(const void* event)``, address of
+            this event). ``fn(event)`` blocks like ``event_synchronize`` (a host poll, no device command) and returns
+            0 when the event completed, 1 when the wait raised. The event object must outlive every call.
+
+            Args:
+                mesh_event (MeshEvent): The mesh event to wait on.
+
+            Returns:
+                Tuple[int, int]: (function address, event address).
+        )doc");
+}
+
 }  // namespace
 
 void py_module(nb::module_& mod) {
     bind_fabric_helpers(mod);
+    bind_event_helpers(mod);
     // BEGIN FORKED OPS (fork_op.py)
     ::ttnn::operations::bringup::ds41::high_bw_all_gather::detail::bind_experimental_high_bw_all_gather_operation(mod);
     ::ttnn::operations::bringup::ds41::bfp_pack::bind_bfp_pack_operation(mod);

@@ -13,7 +13,7 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/tilize_helpers.hpp"
 #include "padded_row_tiles.hpp"
 #include "../tail_named_args.hpp"
 
@@ -42,7 +42,7 @@ void kernel_main() {
             }
             // one row tile: worker_columns tiles wide, one block (waits for / pops CB_ROWS, reserves / pushes the
             // output, reconfigures unpack and pack to the two CBs' formats)
-            compute_kernel_lib::tilize<worker_columns, CB_ROWS, tilize_output_cb>(1);
+            ds41_compute_kernel_lib::tilize<worker_columns, CB_ROWS, tilize_output_cb>(1);
             if constexpr (has_shared_expert) {
                 cb_wait_front(CB_TILIZED, worker_columns);
                 cb_wait_front(CB_SHARED_EXPERT, worker_columns);

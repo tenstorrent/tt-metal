@@ -29,3 +29,9 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Files: rotary_embedding_indexed.{hpp,cpp}, rotary_embedding_indexed_nanobind.cpp,
   device/rotary_embedding_indexed_device_operation.{hpp,cpp}, device/kernels/dataflow/*.cpp,
   device/kernels/chain/compute_rope_chain.cpp, tests/unit/test_chain.py (the refusal's message)
+
+### kernel_lib copies (MT.1)
+- What: compute_rope_chain.cpp includes ds41/common/kernel_lib/tilize_helpers.hpp (ds41_compute_kernel_lib::tilize).
+- Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
+- Needed by: deepseek_v41_flash_d_p MT.1
+- Files: device/kernels/chain/compute_rope_chain.cpp

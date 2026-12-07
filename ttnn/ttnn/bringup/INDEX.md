@@ -47,6 +47,8 @@ first op; each entry as in the legacy list, its folder `<ns>/<op>`. This section
 
 ### `ttnn.bringup.ds41.*` (ds41/): deepseek_v41_flash_d_p
 
+Shared by these forks, not ops: `ds41/common/kernel_lib/` (MT.1: the ds41 kernels' own copies of the kernel_lib pieces that differ from main, README.md there); helpers bound in `ds41/namespace_nanobind.cpp`: `ttnn.bringup.ds41.get_neighbor_eth_directions`, `ttnn.bringup.ds41.mesh_event_wait_handle` (a GIL-free MeshEvent wait for native code, MT.1: moved from ttnn-nanobind/events.cpp).
+
 - `ttnn.bringup.ds41.topk_large_indices` (ds41/topk_large_indices): per-row top-k ids (uint32) of a bf16 ROW_MAJOR tensor, Blackhole; main's own top-k LLK (synced d8954a394ca: MATH / PACK and core-pair row split, #63538 fused join) plus the K' 512 split segmented body (k 512 rows past 32 x 512: Classic -> fused, 1.8-2.4x). Moved from the legacy flat fork by DS.2.
   Consider instead of: ttnn.experimental.topk_large_indices. -> ds41/topk_large_indices/README.md
 - `ttnn.bringup.ds41.update_padded_kv_cache` (ds41/update_padded_kv_cache): the stock KV cache write (synced d8954a394ca: one program for the whole mesh); ROW_MAJOR copy calls may write per-chip stripes / cache depths that are whole rows, not 32-row tiles (TP-dedup ratio-2 caches over 4 columns); the input row window (input_row_offset / input_rows) also with tp_axis; `max_grid`; option targets (`update_padded_kv_cache_targets`, PF.4: n windowed writes into one cache in one program, values as runtime args). Moved from the legacy flat fork by DS.2.

@@ -21,10 +21,11 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "api/debug/kernel_profiler.hpp"
 #include "../padded_rows.hpp"
 using namespace dataflow_kernel_lib;
+using ds41_dataflow_kernel_lib::McastArgs;  // MT.1: the ds41 copy (ds41/common/kernel_lib)
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
 namespace names = moe_head_named_args;

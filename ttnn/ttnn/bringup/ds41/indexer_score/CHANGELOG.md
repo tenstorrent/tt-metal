@@ -72,3 +72,9 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Needed by: deepseek_v41_flash_d_p LC.1.
 - Files: device/indexer_score_device_operation{.cpp,.hpp,_types.hpp}, device/ring_indexer_score_dsa_program_factory.cpp,
   indexer_score_nanobind.cpp, tests/unit/test_qk_transposed.py, README.md.
+
+### kernel_lib copies (MT.1)
+- What: compute_indexer_score.cpp includes ds41/common/kernel_lib/reduce_helpers_compute.hpp (ds41_compute_kernel_lib::reduce); the reader keeps main's reduce_helpers_dataflow.hpp (the functions it calls are identical on main).
+- Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
+- Needed by: deepseek_v41_flash_d_p MT.1
+- Files: device/kernels/compute_indexer_score.cpp

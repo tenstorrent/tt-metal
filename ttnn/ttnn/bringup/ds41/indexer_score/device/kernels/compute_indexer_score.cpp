@@ -26,7 +26,7 @@
 #include "indexer_score_metadata.hpp"
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"  // block-max-pool: compute_kernel_lib::reduce
+#include "ttnn/ttnn/bringup/ds41/common/kernel_lib/reduce_helpers_compute.hpp"  // block-max-pool: ds41_compute_kernel_lib::reduce (MT.1 copy)
 #include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
 #include "api/compute/experimental/indexer_mul_custom.h"
 #include "indexer_score_ranges.hpp"  // bring-up fork (PB.7C): per-device query-row ranges
@@ -996,14 +996,14 @@ void kernel_main() {
                     if constexpr (blocks_per_unit <= 8) {
                         block_max_pool_batched<cb_acc_strip, cb_scaler, cb_out_strip>(unit_strip);
                     } else {
-                        compute_kernel_lib::reduce<
+                        ds41_compute_kernel_lib::reduce<
                             PoolType::MAX,
                             ReduceDim::REDUCE_ROW,
                             cb_acc_strip,
                             cb_scaler,
                             cb_out_strip,
-                            compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(
-                            compute_kernel_lib::ReduceInputBlockShape::of(
+                            ds41_compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(
+                            ds41_compute_kernel_lib::ReduceInputBlockShape::of(
                                 /*rows = blocks/row */ blocks_per_unit,
                                 /*cols = tiles/block */ block_tiles,
                                 /*batches = q-rows */ q_tiles_per_unit));

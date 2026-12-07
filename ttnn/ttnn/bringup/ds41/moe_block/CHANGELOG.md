@@ -223,3 +223,9 @@ flat expert binds inside the moe_block submodule).
   device/sparse_dispatch_2d_program_factory.cpp,device/kernels/{sparse_dispatch_2d_names.hpp,
   dataflow/sparse_dispatch_2d_port_writer.cpp}}, the registration prefixes in the *_nanobind.cpp files,
   tests/test_shared_scatter_columns.py (no core cap)
+
+### kernel_lib copies (MT.1)
+- What: includes only (no behaviour change): the moe_tail owner / worker tilize_add computes include ds41/common/kernel_lib/tilize_helpers.hpp (ds41_compute_kernel_lib::tilize); moe_head's shared_expert_row_dataflow.cpp includes ds41/common/kernel_lib/mcast/kernel/mcast_args.hpp (ds41_dataflow_kernel_lib::McastArgs). The host (head_program_common.hpp, head_workload.cpp) keeps main's mcast.hpp.
+- Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
+- Needed by: deepseek_v41_flash_d_p MT.1
+- Files: moe_tail/device/kernels/all_to_all/owner_tilize_add_compute.cpp, moe_tail/device/kernels/all_to_all/worker_tilize_add_compute.cpp, moe_head/device/kernels/dataflow/shared_expert_row_dataflow.cpp

@@ -28,3 +28,9 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Why: OWNER 2026-12-03, every custom op of DS41 in ttnn/ttnn/bringup/ds41, cleaned to what DS41 uses (DS.1 B1).
 - Needed by: deepseek_v41_flash_d_p DS.2
 - Files: embedding.{hpp,cpp}, embedding_nanobind.cpp, sources.cmake, device/embedding_device_operation{.hpp,.cpp,_types.hpp}
+
+### kernel_lib copies (MT.1)
+- What: tilize_chunked.cpp includes ds41/common/kernel_lib/tilize_helpers.hpp (ds41_compute_kernel_lib::tilize, tilize_config).
+- Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
+- Needed by: deepseek_v41_flash_d_p MT.1
+- Files: device/kernels/compute/tilize_chunked.cpp
