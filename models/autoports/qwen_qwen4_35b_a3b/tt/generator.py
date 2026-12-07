@@ -65,6 +65,18 @@ PLE_LAYER = 1
 NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's submit)
 
 
+def decode_buckets(max_b: int) -> list:
+    """the decode batch buckets of a generator with max_batch_size max_b: QWEN4_DECODE_BUCKETS (comma list of sizes
+    below max_b, e.g. "1" or "1,4"; empty / unset = one bucket, max_b) plus max_b. Each bucket is its own DecodeStack
+    (and trace) over the one DeviceState (doc/SERVING.md 11, doc/AB_buckets.md)"""
+    env = os.environ.get("QWEN4_DECODE_BUCKETS", "").strip()
+    extra = {int(x) for x in env.split(",") if x.strip()} if env else set()
+    bad = [b for b in extra if not 1 <= b < max_b]
+    if bad:
+        raise ValueError(f"QWEN4_DECODE_BUCKETS {sorted(bad)}: each bucket must be in 1..{max_b - 1}")
+    return sorted(extra | {max_b})
+
+
 def _layer_of(name: str) -> int:
     m = re.search(r"layers\.(\d+)\.", name)
     assert m, name
@@ -394,6 +406,13 @@ class Qwen4Generator:
         self.embed = torch.load(f"{PW.ROOT}/head/embed.pt").to(torch.bfloat16)  # [V, 2048] host (stream reloads)
         self.copier = PageCopier(mesh)
         self.state = self.ds = self.pf = None
+        self.buckets = decode_buckets(max_batch_size)  # decode stacks (traces) by batch rows; self.B = the largest
+        self.stacks = {}  # B -> DecodeStack (one resident in L1 at a time: self.ds; the others parked)
+        self.l1_base = {}  # B -> L1 bytes allocated with that stack resident (after capture)
+        self.ring_host = None  # [9, B, 8192] PLE ring rows of the slots the resident stack has no row for (_ring_read)
+        self.hyst = int(os.environ.get("QWEN4_BUCKET_HYST", "32"))  # steps a smaller bucket must hold before going down
+        self._down_n = 0
+        self._last_nb = None
         self.dram_peak = None  # QWEN4_DRAM_PEAK=1: DramPeak from allocate() on
         self.prof = None  # QWEN4_PREFILL_PROFILE=1: PrefillProf (after allocate)
         self.book = GC.SamplingBook(32)
@@ -455,20 +474,26 @@ class Qwen4Generator:
         self.ds = DecodeStack(self.mesh, self.B, st, cache_dir=self.cache_dir, layers=dl, tiny=True,
                               probe=False, head=True, gdn_pos=True, verbose=self.verbose)  # fmt: skip
         self.ple = self.ds.ple_handle.ple
+        self.stacks[self.B] = self.ds
+        t2 = time.time()
+        self.dram_gb["decode"] = _dram_gb(self.mesh)
+        if len(self.buckets) > 1:
+            self._build_buckets(dl)
+            t2 = time.time()
         # QSA batch-sum limit (qsa_common.hpp Plan::make): the active users' compressed-key tile rows, sum of
         # ceil(floor(n / 4) / 32), must fit MAXTR per score core (min NS over the active count); beyond it the step's
         # QSA outputs are NaN. The running context is bounded by min(KV pool, B x max_seq_len): refuse to start when
-        # that bound can exceed the limit on the QSA cores the layers got (layer.py: 64 when the context needs them)
+        # that bound can exceed the limit on the QSA cores the layers got (layer.py: 64 when the context needs them).
+        # Every decode bucket's stack runs up to its B users: checked per stack
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import qsa_ctx_fits, qsa_max_tile_rows
 
-        ctx_bound = min(nvb * GC.VB, self.B * self.max_seq_len)
-        qnc = [len(h.qsa.cores) for L, h in self.ds.handles.items() if L in QSA_LAYERS]
-        if qnc and not qsa_ctx_fits(self.B, min(qnc), ctx_bound):
-            raise ValueError(f"QSA batch-sum limit: up to {ctx_bound} context tokens in flight at B={self.B} on "
-                             f"{min(qnc)} QSA cores need {-(-ctx_bound // 128) + self.B} tile rows > "
-                             f"{qsa_max_tile_rows(self.B, min(qnc))} (lower max_model_len or the pool)")  # fmt: skip
-        t2 = time.time()
-        self.dram_gb["decode"] = _dram_gb(self.mesh)
+        for bk, ds_ in self.stacks.items():
+            ctx_bound = min(nvb * GC.VB, bk * self.max_seq_len)
+            qnc = [len(h.qsa.cores) for L, h in ds_.handles.items() if L in QSA_LAYERS]
+            if qnc and not qsa_ctx_fits(bk, min(qnc), ctx_bound):
+                raise ValueError(f"QSA batch-sum limit: up to {ctx_bound} context tokens in flight at B={bk} on "
+                                 f"{min(qnc)} QSA cores need {-(-ctx_bound // 128) + bk} tile rows > "
+                                 f"{qsa_max_tile_rows(bk, min(qnc))} (lower max_model_len or the pool)")  # fmt: skip
         xp = None
         # QWEN4_PREFILL_XP=loop: v0 per-expert ttnn matmuls (own expert copy; no L1-resident expert block: the experts
         # kernel's ~1.2 MB of static CBs clash with the decode stack's live L1 tensors, see SERVING.md 10)
@@ -525,11 +550,60 @@ class Qwen4Generator:
                     f"blocks), decode stack {t2 - t1:.1f}s, prefill {t3 - t2:.1f}s")  # fmt: skip
         return self
 
-    def capture(self):
-        """run every decode program once (all rows inactive) and capture the step as one trace"""
-        t0 = time.time()
-        if os.environ.get("QWEN4_WARM_PREFILL", "1") == "1":
-            self._warm_prefill()
+    def _build_buckets(self, dl):
+        """the smaller decode buckets' stacks (QWEN4_DECODE_BUCKETS), each built while every other stack is parked
+        (only one stack is resident in L1); they share the DeviceState, the PLE n-gram table and (WC.share_uploads)
+        every weight of the same layout. QWEN4_BUCKET_XL=1 (default): stacks of B <= 8 use the x_local GR W_down
+        (QMK_GR_XL=1), the form the B 8 stack uses, so they load the same ng16x weights (no extra DRAM) and run the
+        same W_down arithmetic"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.decode import DecodeStack
+
+        st = self.state
+        rings = st.ple_rings
+        xl = os.environ.get("QWEN4_BUCKET_XL", "1") == "1"
+        top = self.ds
+        top.park_l1()
+        try:
+            for bk in self.buckets[:-1]:
+                t0 = time.time()
+                env_old = os.environ.get("QMK_GR_XL")
+                if xl and bk <= 8:
+                    os.environ["QMK_GR_XL"] = "1"
+                st.ple_rings = rings[:bk]  # DecodeStack's set_ring: one ring per row of the stack
+                try:
+                    ds = DecodeStack(self.mesh, bk, st, cache_dir=self.cache_dir, layers=dl, tiny=True, probe=False,
+                                     head=True, gdn_pos=True, verbose=self.verbose, ple_table=top.ple_table)  # fmt: skip
+                finally:
+                    st.ple_rings = rings
+                    if env_old is None:
+                        os.environ.pop("QMK_GR_XL", None)
+                    else:
+                        os.environ["QMK_GR_XL"] = env_old
+                ds.park_l1()
+                self.stacks[bk] = ds
+                self.dram_gb[f"decode_b{bk}"] = _dram_gb(self.mesh)
+                logger.info(f"Qwen4 decode bucket B={bk}: stack {time.time() - t0:.1f}s, DRAM per chip "
+                            f"{self.dram_gb[f'decode_b{bk}']:.3f} GB")  # fmt: skip
+        finally:
+            top.restore_l1()
+        # a stack's L1 tensors are freed when it is parked: no L1 tensor may belong to two stacks
+        ids = {}
+        for bk, ds in self.stacks.items():
+            for t in ds.l1_tensors():
+                other = ids.setdefault(id(t), bk)
+                assert other == bk, f"L1 tensor {list(t.shape)} shared by the B={other} and B={bk} stacks"
+        self.ring_host = torch.zeros(9, self.B, 8192)
+
+    def _swap_resident(self, bk):
+        """park the resident stack, restore stack bk (no state transfer: _switch does that)"""
+        if self.ds is self.stacks[bk]:
+            return
+        self.ds.park_l1()
+        self.stacks[bk].restore_l1()
+        self.ds = self.stacks[bk]
+        self.ple = self.ds.ple_handle.ple
+
+    def _capture_one(self):
         self._reset_slot_rows_after_warmup()  # every row idle (POS -1): the warmup step changes no slot's state
         self.ds.run()
         # the per-step output copy (rows -> output ring) is a program too: compile it before the capture
@@ -537,6 +611,30 @@ class Qwen4Generator:
         ttnn.synchronize_device(self.mesh)
         self.ds.capture()
         ttnn.synchronize_device(self.mesh)
+        self.l1_base[self.ds.B] = _alloc_bytes(self.mesh)[1]
+        try:
+            v = ttnn.get_memory_view(self.mesh, ttnn.BufferType.TRACE)
+            self.timing[f"trace_bytes_b{self.ds.B}"] = int(v.num_banks) * int(v.total_bytes_allocated_per_bank)
+        except Exception as ex:  # noqa: BLE001
+            self.timing[f"trace_bytes_b{self.ds.B}"] = f"n/a ({type(ex).__name__})"
+
+    def capture(self):
+        """run every decode program once (all rows inactive) and capture the step as one trace, per decode bucket
+        (the largest last: it stays resident)"""
+        t0 = time.time()
+        if os.environ.get("QWEN4_WARM_PREFILL", "1") == "1":
+            self._warm_prefill()
+        for bk in self.buckets[:-1]:
+            t1 = time.time()
+            self._swap_resident(bk)
+            self._capture_one()
+            logger.info(f"Qwen4 decode trace captured (bucket B={bk}) in {time.time() - t1:.1f}s; "
+                        f"trace bytes {self.timing.get(f'trace_bytes_b{bk}')}")  # fmt: skip
+        self._swap_resident(self.B)
+        self._capture_one()
+        if len(self.buckets) > 1:
+            logger.info(f"Qwen4 decode buckets {self.buckets}: L1 bytes resident per bucket {self.l1_base}; trace "
+                        f"bytes {[self.timing.get(f'trace_bytes_b{b}') for b in self.buckets]}")  # fmt: skip
         self.alloc_base = _alloc_bytes(self.mesh)  # after the bucket warm-up + capture: the steady level
         if self.dram_peak is not None:
             self._dram_peak_log("warm")
@@ -602,8 +700,8 @@ class Qwen4Generator:
             self._dram_peak_log("release")
             self.dram_peak.stop()
             self.dram_peak = None
-        if self.ds is not None:
-            self.ds.release()
+        for ds in {id(d): d for d in list(self.stacks.values()) + [self.ds] if d is not None}.values():
+            ds.release()
 
     # ------------------------------------------------------------------------------------------------ block ops
     def zero_blocks(self, block_ids):
@@ -741,8 +839,9 @@ class Qwen4Generator:
         pc = self.mesh.num_program_cache_entries()
         base, pc_base = self.alloc_base, self.pc_base
         prev, pc_prev = self.alloc_prev, self.pc_prev
-        if now[1] != base[1]:
-            raise RuntimeError(f"L1 allocated changed across a prefill: {base[1]} -> {now[1]} bytes (must be equal)")
+        l1_base = self.l1_base.get(self.ds.B, base[1])  # the resident stack's level (decode buckets differ)
+        if now[1] != l1_base:
+            raise RuntimeError(f"L1 allocated changed across a prefill: {l1_base} -> {now[1]} bytes (must be equal)")
         grew = [n - p for n, p in zip(now, prev)]
         new = pc - pc_prev
         if (grew[0] > 0 or grew[2] > 0) and new <= 0:
@@ -958,14 +1057,22 @@ class Qwen4Generator:
         pl = self.ple
         lay = pl.stream.lay
         NG = lay.NG
+        nb = self.ds.B
         ring = ttnn.to_torch(ttnn.get_device_tensors(pl.ring)[0]).float()
-        dev = torch.stack([lay.from_flat(ring[k * NG : (k + 1) * NG], self.B) for k in range(9)])  # [9, B, 8192]
+        dev = torch.stack([lay.from_flat(ring[k * NG : (k + 1) * NG], nb) for k in range(9)])  # [9, nb, 8192]
+        if nb < self.B:  # decode buckets: the rows past the resident stack's are kept on the host (idle slots)
+            full = self.ring_host.clone()
+            full[:, :nb] = dev
+            dev = full
         return dev, PS.read_step(pl)
 
     def _ring_write(self, dev):
         pl = self.ple
         lay = pl.stream.lay
-        host = torch.cat([lay.to_flat(dev[k]) for k in range(9)])
+        nb = self.ds.B
+        if nb < self.B or self.ring_host is not None:
+            self.ring_host = dev.clone()
+        host = torch.cat([lay.to_flat(dev[k][:nb]) for k in range(9)])
         h = ttnn.from_torch(host.contiguous(), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
         ttnn.copy_host_to_device_tensor(h, pl.ring)
@@ -1072,6 +1179,68 @@ class Qwen4Generator:
         self.timing["remaps"] += 1
         self.timing["state_copy_s"] += time.time() - t0
 
+    def _bucket_for(self, nb):
+        return next(b for b in self.buckets if b >= nb)
+
+    def _bucket_step(self, nb, reload_inputs):
+        """decode buckets: pick the stack for a step of nb rows (the plugin's bucket). Up: at once. Down: once nb has
+        fit a smaller bucket for QWEN4_BUCKET_HYST consecutive steps (the switch costs a park + restore); meanwhile the
+        resident stack runs with its rows past nb idle."""
+        cur = self.ds.B
+        want = self._bucket_for(nb)
+        if not reload_inputs and self._last_nb is not None and nb != self._last_nb:
+            # the plugin reloads on every batch change (decode_layout_changed), so this is not expected; the rows past
+            # nb are made idle so a smaller stack never leaves a row running that the plugin no longer reads
+            logger.warning(f"Qwen4 decode rows {self._last_nb} -> {nb} without reload_inputs")
+            if nb < self._last_nb:
+                from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
+
+                ttnn.synchronize_device(self.mesh)
+                rows = self.state.decode.get(0)
+                rows[nb:, HS.S_POS] = 0xFFFFFFFF
+                self.state.decode.set(rows)
+                self.pos = self.pos[:nb] + [-1] * (len(self.pos) - nb)
+        self._last_nb = nb
+        if want > cur:
+            self._switch(want, reload_inputs)
+            self._down_n = 0
+        elif want < cur:
+            self._down_n += 1
+            if self._down_n >= self.hyst:
+                self._switch(want, reload_inputs)
+                self._down_n = 0
+        else:
+            self._down_n = 0
+
+    def _switch(self, bk, reload_inputs):
+        """make stack bk resident: the PLE ring rows (logical ring: device rows of the old stack + host rows) and its
+        step counter move to the new stack; the new stack's input stream is the device rows' current tokens (with
+        reload_inputs the reload writes it again from the host tokens)"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
+
+        t0 = time.time()
+        ttnn.synchronize_device(self.mesh)
+        ring, _c = self._ring_read()
+        old_step = ttnn.to_torch(ttnn.get_device_tensors(self.ple.step)[0]).to(torch.int64)
+        if not bool((old_step == old_step[0:1]).all()):
+            raise RuntimeError(f"PLE step counters differ across cores: {old_step[:, 0].tolist()}")
+        self._swap_resident(bk)
+        pl = self.ple
+        n_new = int(ttnn.to_torch(ttnn.get_device_tensors(pl.step)[0]).shape[0])
+        stp = ttnn.from_torch(old_step[0:1].expand(n_new, -1).contiguous().to(torch.int32), dtype=ttnn.uint32,
+                              layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        ttnn.copy_host_to_device_tensor(stp, pl.step)
+        self._ring_write(ring)
+        if not reload_inputs:  # steady step: the device rows hold the tokens the previous step sampled
+            rows = self.state.decode.get(0)
+            self.ds.set_input([int(x) for x in rows[:bk, HS.S_TOK]], self.embed)
+        ttnn.synchronize_device(self.mesh)
+        dt = time.time() - t0
+        self.timing["bucket_switches"] = self.timing.get("bucket_switches", 0) + 1
+        self.timing["bucket_switch_s"] = self.timing.get("bucket_switch_s", 0.0) + dt
+        if os.environ.get("QWEN4_BUCKET_LOG", "1") == "1":
+            logger.info(f"Qwen4 decode bucket -> B={bk} in {dt * 1e3:.0f} ms (reload {bool(reload_inputs)})")
+
     def decode(self, tokens, start_pos, page_table, sampling, *, reload_inputs, reload_page_table,
                reload_sampling_params, reset_sampling_state, slot_remap=None):  # fmt: skip
         """one traced step for rows 0..B-1 (B = the bucket = self.B); returns the output-buffer index"""
@@ -1082,6 +1251,8 @@ class Qwen4Generator:
         assert nb <= self.B, f"decode batch {nb} > generator B {self.B}"
         if slot_remap is not None:
             self._remap(slot_remap)
+        if len(self.buckets) > 1:
+            self._bucket_step(nb, reload_inputs)
         if reload_inputs:
             toks = torch.as_tensor(tokens).reshape(nb, -1)[:, 0].tolist()
             sp_ = torch.as_tensor(start_pos).reshape(-1)[:nb].tolist()
@@ -1109,7 +1280,7 @@ class Qwen4Generator:
             rows = HS.DecodeState.rows(tok, [p & 0xFFFFFFFF for p in pos], ctx, b.seed, b.temp, b.top_k, b.top_p)
             st.decode.set(rows)
             self._set_bt_rows({i: page_table[i] for i in range(nb)})
-            self.ds.set_input(tok[: self.B], self.embed)
+            self.ds.set_input(tok[: self.ds.B], self.embed)
         else:
             if reload_page_table:
                 self._set_bt_rows({i: page_table[i] for i in range(nb)})
@@ -1143,7 +1314,7 @@ class Qwen4Generator:
 
         ttnn.synchronize_device(self.mesh)
         hd = self.ds.head.hd
-        return torch.cat([HS.read_logits(hd, self.B, c)[:nb] for c in range(4)], 1)
+        return torch.cat([HS.read_logits(hd, self.ds.B, c)[:nb] for c in range(4)], 1)
 
     def read_tokens(self, h) -> torch.Tensor:
         """sampled tokens [nb] of the step `h` (blocking read of its output buffer)"""

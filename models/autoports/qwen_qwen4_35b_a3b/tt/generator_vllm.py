@@ -507,6 +507,9 @@ class Qwen4TTForCausalLM:
         if self.real and enable_trace and not self.captured:
             self.model.capture()
             self.captured = True
+            # decode buckets (QWEN4_DECODE_BUCKETS): declared only now that every bucket's trace is captured
+            self.tt_supported_decode_batch_sizes = list(getattr(self.model, "buckets", [self.max_batch_size]))
+            logger.info(f"Qwen4 decode buckets declared: {self.tt_supported_decode_batch_sizes}")
 
     def release_request(
         self, slot
