@@ -46,7 +46,13 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache
 export H3_TRANSFORMER_LAYOUT=comfy_pruned H3_SOL_ATTN=0
 STEM=q7a; export H3_TRANSFORMER_FILE=$R/q7a.safetensors MINIMAX_H3_LOWRES_STEPS=0
+EXTRA= MODEL_SUB=transformer; unset H3_TASK H3_WARMUP H3_BUCKET_STEP H3_KEEP_VISION_TOWER H3_EROS_R2V
 case $KIND in
+  R) # serving's reference-picture job (h3-10eros-r2v at ltx-server 6cee3ec2499d): its own file q7r on the ref2va
+     # build, every speed default as the tree has it; serving's picture step and prompt form come from $SERVER
+     STEM=q7r; SERVER=$R/ltx-server-6cee3ec2499d; MODEL_SUB=transformer_ref
+     export H3_TRANSFORMER_FILE=$R/q7r.safetensors H3_TASK=ref2va PYTHONPATH=$PYTHONPATH:$SERVER T1424_SERVER=$SERVER
+     EXTRA="$R/dit_cache/minimax-h3/audio_encoder_split-weight_wp3/TP1_0_mesh4x8_fp32 $SERVER/ltx_server/worker.py $SERVER/ltx_server/h3.py $SERVER/ltx_server/ref_cutout.py $SERVER/tools/ltx_cases.py $R/frames/ex4-ref-source.jpg" ;;
 S) ;;
 O) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 \
      MINIMAX_H3_AGMM_MODE=accurate H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
@@ -57,21 +63,27 @@ agmm) export MINIMAX_H3_AGMM_MODE=accurate ;;
 vaed) export H3_VAE_DECODER_MM_FIDELITY=HiFi4 ;;
 *) echo "T1424_INPUT unknown label $LABEL"; exit 2 ;;
 esac
-export T1424_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_LOWRES_STEPS MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_AGMM_MODE H3_VAE_DECODER_MM_FIDELITY"
+# the speed defaults of ours this task turns off: a label sets some (T1424_LOAD_KEYS) and leaves the rest unset, at
+# the tree's default (T1424_DEFAULT_KEYS); the driver checks both lists
+SET= DEF=
+for k in MINIMAX_H3_SDPA_MM_FIDELITY MINIMAX_H3_QKV_MM_FIDELITY MINIMAX_H3_FF_UP_MM_FIDELITY MINIMAX_H3_AGMM_MODE H3_VAE_DECODER_MM_FIDELITY; do
+  if [ -n "${!k+x}" ]; then SET="$SET $k"; else DEF="$DEF $k"; fi
+done
+export T1424_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_LOWRES_STEPS$SET" T1424_DEFAULT_KEYS="${DEF# }"
 E=$TT_DIT_CACHE_DIR/minimax-h3
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162  # float32, the tree's default
 LEAF=$E/comfy_pruned_${STEM}_$(stat -Lc %s $H3_TRANSFORMER_FILE 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$R/out/$LABEL
 export T1424_ROOT=$O T1424_LABEL=$LABEL T1424_CASES=$R/cases.json T1424_FRAMES=$R/frames T1424_PLAN=$PLAN T1424_OPT=$OPT
-MODEL_DIR=$MINIMAX_H3_MODEL_PATH/transformer
+MODEL_DIR=$MINIMAX_H3_MODEL_PATH/$MODEL_SUB
 for f in $H3_TRANSFORMER_FILE $LEAF ${MINIMAX_H3_LOWRES_UPSCALER:-$LEAF} $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MODEL_DIR \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $E/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_c219b85170ae1 \
-  $ENC $T1424_CASES $R/frames/ex4-first.png $TT_METAL_CACHE; do
+  $ENC $T1424_CASES $R/frames/ex4-first.png $TT_METAL_CACHE $EXTRA; do
   [ -e "$f" ] || { echo "T1424_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1424_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
-SW="$(env | grep -E '^(H3_SOL|H3_TRANSFORMER|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER|REFINE|DYNAMIC|PROMPT)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"
+SW="$(env | grep -E '^(H3_SOL|H3_TASK|H3_TRANSFORMER|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER|REFINE|DYNAMIC|PROMPT)|H3_VAE_DECODER)' | sort | tr '\n' ' ')"
 [ "$BUDGET" != check ] || { echo "T1424 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, load switches $SW"; exit 0; }
 DRIVER=$D/drive_t1424.py
 if [ "${T1424_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened

@@ -14,6 +14,8 @@ Labels (run1332.sh sets the load switches):
   v1t   the low-step ErosMax file with serving's four matmul settings (BASE_MATMUL_ENV), H3_SOL_ATTN=0, and the
         upscaler of the two-pass recipe built at load (used by arm 2p4 only)
   v1tm  the same file with the tree's own matmul defaults (none of serving's four settings)
+  q7r   label R: serving's reference-picture job (h3-10eros-r2v): file q7r on the ref2va build, the picture
+        through serving's own cut-out step, the prompt in the form of serving's tools/ltx_cases.py h3_prompt
   q7a   old Eros (PDD heads) as served: MINIMAX_H3_LOWRES_STEPS=0, H3_SOL_ATTN=0, the tree's pruned-file defaults
   q7ah  old Eros with the pruned-file speed defaults off (the four matmul settings at their high-fidelity values)
   q7am  the q7al test on the landed head 71afe9c2c8b1 (ltx-rt c66a4ba22f62 plus the two commits as rebased)
@@ -59,7 +61,7 @@ import ttnn
 from models.tt_dit.models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from models.tt_dit.pipelines.minimax_h3 import policy
-from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline, MiniMaxH3Reference
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 
@@ -70,10 +72,52 @@ JOB = os.environ.get("T1424_JOB", "")
 PLAN = [t for t in os.environ.get("T1424_PLAN", "").split(",") if t]
 OPT = [t for t in os.environ.get("T1424_OPT", "").split(",") if t]
 LOAD_KEYS = tuple(os.environ.get("T1424_LOAD_KEYS", "").split())
+DEFAULT_KEYS = tuple(os.environ.get("T1424_DEFAULT_KEYS", "").split())  # left at the tree's default by this label
 KIND = LABEL.split("-")[0]
-WANT = {"S": (), "O": ("ff1", "qkv", "sdpa"), "sdpa": ("sdpa",), "qkv": ("qkv",), "ffup": ("ff1",), "agmm": (), "vaed": ()}[KIND]
-MODEL = "q7a"
+WANT = {"S": (), "O": ("ff1", "qkv", "sdpa"), "sdpa": ("sdpa",), "qkv": ("qkv",), "ffup": ("ff1",), "agmm": (), "vaed": (), "R": ()}[KIND]
+REF = KIND == "R"  # serving's reference-picture job (h3-10eros-r2v): file q7r, task ref2va, no PDD heads
+MODEL = "q7r" if REF else "q7a"
 PDD = MODEL == "q7a"
+assert (os.environ.get("H3_TASK") == "ref2va") == REF, "H3_TASK is not the label's"
+
+
+def _cond(c):  # the noise of a request's condition rows (reference pictures); None when it draws none
+    try:
+        if c is None:
+            return None
+        parts = c if isinstance(c, (list, tuple)) else [c]
+        return hashlib.sha256(b"".join(p.float().numpy().tobytes() for p in parts)).hexdigest()[:16]
+    except Exception as e:  # a record only
+        return f"unread: {type(e).__name__}"
+
+
+if REF:  # serving's picture step, prompt form and ladder, from T1424_SERVER (a read-only copy of its github/main)
+    from ltx_server import h3 as srv_h3
+
+    SERVER = Path(os.environ["T1424_SERVER"])
+    LOCKLINE = "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+    assert LOCKLINE in (SERVER / "tools/ltx_cases.py").read_text(), "serving's reference prompt line changed"
+    _worker = (SERVER / "ltx_server/worker.py").read_text()
+    assert "H3_BUCKET_STEP = 2048" in _worker and "H3_DENSE_TOP = 131072" in _worker, "serving's ladder constants changed"
+
+    def h3_prompt(text, cap=4000):  # tools/ltx_cases.py h3_prompt of that copy
+        body = re.sub(r"\s+", " ", text.replace("**", "")).strip()
+        t = f"{LOCKLINE} {body}"
+        if len(t) > cap:
+            t = re.sub(r"(Top|Bottom|Middle|Center) Row (Left|Right|Center|Middle) ?", "", t)
+        return t[:cap]
+
+    def dense_ladder(pipeline):  # ltx_server/worker.py h3_dense_ladder of that copy, with H3_BUCKET_STEP unset
+        ladder, sp, step = getattr(pipeline, "bucket_ladder", None), getattr(pipeline, "sp_factor", None), 2048
+        if (not ladder or not isinstance(sp, int) or getattr(pipeline, "trace_denoise", False)
+                or not getattr(pipeline, "bucket_denoise", False) or getattr(pipeline, "dynamic_length", False)
+                or step % (sp * 32)):  # fmt: skip
+            return False
+        top = min(131072, ladder[-1])
+        extra = {r for r in range(step * -(-ladder[0] // step), top + 1, step)} - set(ladder)
+        if extra:
+            pipeline.bucket_ladder = tuple(sorted(set(ladder) | extra))
+        return True
 REFINE = 3
 OLD_EROS_2P = {"MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIMAX_H3_LOWRES_UPSCALE": "learned", "MINIMAX_H3_REFINE_STEPS": "1",
                "MINIMAX_H3_REFINE_DENOISE": "0.1"}  # fmt: skip
@@ -84,6 +128,7 @@ TWO_PASS = {"MINIMAX_H3_SAMPLER": "lcm", "MINIMAX_H3_LOWRES_STEPS": "4", "MINIMA
 ARMS = {
     # as serving's start-picture job on old Eros: 4 Euler forwards, one pass, the prompt with the picture
     "srv": (4, {"MINIMAX_H3_PROMPT_KEYFRAMES": "1"}, 4, 1, None),
+    "ref": (4, {"MINIMAX_H3_PROMPT_KEYFRAMES": "1"}, 4, 1, None),  # label R: serving's reference-picture request
     "sv": (4, {}, 4, 1, None),
     "lcm4": (4, {"MINIMAX_H3_SAMPLER": "lcm"}, 4, 1, None),
     "e8": (8, {}, 8, 1, None),
@@ -143,7 +188,7 @@ TREE_4X8 = (18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096
 LADDER = tuple(sorted(set(TREE_4X8) | set(range(20480, 70000, 2048)) | {76800, 77824, 120320}))
 # MINIMAX_H3_LOWRES_STEPS is a load switch of the old-Eros modes (serving sets it to 0 at load) and a request one for v1t
 REQUEST_KEYS = ("H3_SOL_DENSE_JOB", "MINIMAX_H3_SAMPLER", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_REFINE_STEPS",
-                "MINIMAX_H3_REFINE_DENOISE", "MINIMAX_H3_LOWRES_UPSCALE", "MINIMAX_H3_PROMPT_KEYFRAMES", "H3_VAE_TILE_OVERLAP") + (() if PDD else ("MINIMAX_H3_LOWRES_STEPS",))  # fmt: skip
+                "MINIMAX_H3_REFINE_DENOISE", "MINIMAX_H3_LOWRES_UPSCALE", "MINIMAX_H3_PROMPT_KEYFRAMES", "H3_VAE_TILE_OVERLAP") + (() if PDD or REF else ("MINIMAX_H3_LOWRES_STEPS",))  # fmt: skip
 WIDTH, HEIGHT = 1344, 768
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile",
         "attention: ", "anchors=", "keyframe", "prompt encode", "ignored", "T1424", "low-res", "lowres", "LoFi",
@@ -215,14 +260,15 @@ def clip_of(token):
     assert (node is not None or arm in MAIN) <= PDD, f"{token}: a PDD-grid arm is for the old-Eros labels"
     assert not PDD or not env or arm in OLD_EROS_ENV, f"{token}: not an arm for a PDD file"
     assert (arm in OLD_EROS_ENV) <= PDD, f"{token}: an old-Eros arm"
+    assert (arm == "ref") == REF, f"{token}: the reference-picture arm goes with label R alone"
     assert arm not in TWO or LABEL in TWO[arm], f"{token}: the two-pass arm runs under {TWO.get(arm)} (the upscaler is a load switch)"
     assert arm not in LOW or LABEL in LOW[arm], f"{token}: the low-res arm runs under {LOW.get(arm)} (the upscaler is a load switch)"
     fr = os.environ["T1424_FRAMES"]
     assert policy.get_num_frames(4) == 107, policy.get_num_frames(4)  # serving's frame count for 4 s
-    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "kind": "start picture",
+    return {"name": f"{LABEL}-{token}", "token": token, "case": case, "dur": dur, "kind": "reference picture" if REF else "start picture",
             "frames": policy.get_num_frames(dur), "forwards": forwards, "env": dict(env), "ran": ran, "draws": draws,
             "node": node, "main": MAIN.get(arm), "arm": arm, "seed": seed,
-            "files": {"image": f"{fr}/{case}-first.png"}}  # fmt: skip
+            "files": {"references": f"{fr}/{case}-ref-source.jpg"} if REF else {"image": f"{fr}/{case}-first.png"}}  # fmt: skip
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
@@ -236,11 +282,13 @@ def test_t1424(mesh_device):
         for k, f in c["files"].items():
             assert f and Path(f).exists(), f"{c['name']}: no picture for {k}"
             with Image.open(f) as im:
-                assert im.size == (WIDTH, HEIGHT), (f, im.size)
+                assert k == "references" or im.size == (WIDTH, HEIGHT), (f, im.size)
     for k in REQUEST_KEYS:
         assert k not in os.environ, f"{k} is a per-request switch here: unset it at load"
     for k in LOAD_KEYS:
         assert k in os.environ, f"load switch {k} is not set"
+    for k in DEFAULT_KEYS:
+        assert k not in os.environ, f"{k} is set, and this label leaves it at the tree's default"
     assert os.environ.get("H3_SOL_ATTN") == "0", "serving loads these modes with H3_SOL_ATTN=0"
     two_pass = any(c["arm"] in TWO or c["arm"] in LOW for c, _ in clips)
     if two_pass:
@@ -272,10 +320,11 @@ def test_t1424(mesh_device):
     pm.cache.load_model = load  # stays for the whole process: a later reload must not write either
     t0 = time.perf_counter()
     pipeline = MiniMaxH3Pipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
-        task="t2va", vae_output_type="yuv420", warmup=False, bucket_ladder=LADDER)  # fmt: skip
+        mesh_device=mesh_device, weights_dir=weights_dir("transformer_ref" if REF else "transformer", "text_encoder", "vae", "audio_vae"),
+        task="ref2va" if REF else "t2va", vae_output_type="yuv420", warmup=False, **({} if REF else {"bucket_ladder": LADDER}))  # fmt: skip
     trace_audio = pipeline.trace_audio
     pipeline._warming_audio_trace, pipeline.trace_audio = trace_audio, False
+    dense = dense_ladder(pipeline) if REF else None  # serving adds its rungs after the build (worker.h3_dense_ladder)
     load_s = round(time.perf_counter() - t0, 1)
     weights, vae = pipeline._lowres_weights(), pipeline._vae
     if two_pass:
@@ -292,10 +341,12 @@ def test_t1424(mesh_device):
             return "unread: " + repr(e)[:120]
 
     _append("setup.jsonl", {
-        "kind": "load", "load_s": load_s, "weights": weights, "task": "t2va", "commit": os.environ.get("T1424_COMMIT"),
+        "kind": "load", "load_s": load_s, "weights": weights, "task": "ref2va" if REF else "t2va",
+        "ladder": _try(lambda: {"rungs": len(pipeline.bucket_ladder), "top": pipeline.bucket_ladder[-1], "served_dense": dense}),
+        "commit": os.environ.get("T1424_COMMIT"),
         "transformer_file": str(getattr(pipeline, "transformer_file", None)), "transformer_cache": cached or None,
         "dit_weight_mode": _try(pipeline._dit_weight_mode), "trace_denoise": _try(lambda: pipeline.trace_denoise),
-        "switches": switches, "load_keys": list(LOAD_KEYS),
+        "switches": switches, "load_keys": list(LOAD_KEYS), "default_keys": list(DEFAULT_KEYS),
         "requested_sol": _try(lambda: str(pipeline._requested_sol_schedule())),
         "sol_schedule": str(getattr(pipeline, "_sol_schedule", None)), "sol_preset": preset,
         "sampler_lcm_default": _try(lambda: repr(dict(policy.SAMPLER_LCM_DEFAULT))[:400]),
@@ -319,6 +370,10 @@ def test_t1424(mesh_device):
         wrong = {k: applied.get(k) for k, v in want.items() if v.lower() not in str(applied.get(k)).lower()}
         _append("setup.jsonl", {"kind": "matmul check", "want": want, "applied": applied, "wrong": wrong})
         assert not wrong, f"T1424 label {LABEL}: the first block's matmul settings are not the label's: {wrong}"
+    elif REF:
+        assert getattr(pipeline, "_pdd", None) is None, "the reference-picture file loaded with PDD heads"
+        assert str(weights).startswith("19bad2c0599b"), weights
+        _append("setup.jsonl", {"kind": "matmul check", "want": "the tree's defaults for a pruned file", "applied": _try(lambda: _applied(pipeline))})  # fmt: skip
     else:
         assert weights == policy.EROS_MAX_V1_TURBO, weights
 
@@ -385,7 +440,7 @@ def test_t1424(mesh_device):
         out = draw0(generator, **kw)
         req.setdefault("noise_sha256", []).append({
             "video": hashlib.sha256(out[1].float().numpy().tobytes()).hexdigest()[:16],
-            "audio": hashlib.sha256(out[2].float().numpy().tobytes()).hexdigest()[:16]})  # fmt: skip
+            "audio": hashlib.sha256(out[2].float().numpy().tobytes()).hexdigest()[:16], "cond": _cond(out[0])})  # fmt: skip
         return out
 
     def dense_step(step, first_stage=False, **kw):
@@ -430,7 +485,17 @@ def test_t1424(mesh_device):
             notes[k] = {"from": Path(f).name, "sha256": _sha(f),
                         "why": "case ex4's %s.jpg of the chat's mode_matrix_inputs, fitted to 1344x768" % k.replace("_image", "").replace("image", "first")}  # fmt: skip
             keys[k] = Image.open(f).convert("RGB")
-        env = {**({} if PDD else {"MINIMAX_H3_LOWRES_STEPS": "0"}), **c["env"]}
+        if REF:  # serving's worker: a picture framed like the output has its subject cut onto a plain backdrop
+            source = keys["references"]
+            served = srv_h3.sheet_reference(source, WIDTH, HEIGHT)
+            served.save(ROOT / f"{name}.ref.png")
+            notes["references"].update(
+                why="case ex4's first.jpg as uploaded; the model gets serving's h3.sheet_reference(picture, 1344, 768) of it",
+                source_size=list(source.size), served_size=list(served.size),
+                served_rgb_sha256=hashlib.sha256(served.convert("RGB").tobytes()).hexdigest()[:16],
+                changed=served.size != source.size or served.convert("RGB").tobytes() != source.tobytes())  # fmt: skip
+            keys = {"references": [MiniMaxH3Reference(image=served)]}
+        env = {**({} if PDD or REF else {"MINIMAX_H3_LOWRES_STEPS": "0"}), **c["env"]}
         two, lowonly, ran_forwards = c["arm"] in TWO, c["arm"] in LOW, c["ran"]
         for k in REQUEST_KEYS:
             os.environ.pop(k, None)
@@ -441,7 +506,7 @@ def test_t1424(mesh_device):
         held.clear()
         vae.last_decode_profile = None
         host, error, out = _host(), None, None
-        prompt = cases[c["case"]]["video_prompt"]
+        prompt = h3_prompt(cases[c["case"]]["video_prompt"]) if REF else cases[c["case"]]["video_prompt"]
         t = clock["t0"] = time.perf_counter()
         try:
             out = pipeline(prompt, seed=c["seed"], on_event=on_event, num_inference_steps=asked, num_frames=c["frames"],
@@ -456,7 +521,7 @@ def test_t1424(mesh_device):
                 req["pdd_nodes_last_stage"] = {m: [int(x) for x in v] for m, v in pipeline._pdd_active[0].items()}
             for k in REQUEST_KEYS:
                 os.environ.pop(k, None)
-            if PDD:  # serving's load value, back after an arm that set it for its clip
+            if PDD or REF:  # serving's load value, back after an arm that set it for its clip
                 os.environ["MINIMAX_H3_LOWRES_STEPS"] = "0"
         start = marks.get("denoising", [t])[0]
         flags, first = req.get("dense_steps", []), req.get("first_stage", [])
@@ -550,6 +615,8 @@ def test_t1424(mesh_device):
             cold += 70.0  # the small shape's programs and traces, the upscaler's, the refine forward's
         if KIND != "S" and not ran:
             cold += 60.0  # matmul programs this build's cache may not hold
+        if REF and not ran:
+            cold += 90.0  # the ref2va shape's programs and traces, unread on this build
         return 16.0 + c["ran"] * 2.5 + cold
 
     try:
