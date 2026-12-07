@@ -1419,8 +1419,8 @@ RingJointQWorkPlan build_q_work_plan(
     return plan;
 }
 
-// program_config.sub_core_grids: its cores outside the compute_with_storage_grid_size rectangle, row-major. They
-// work after the rectangle's cores (e.g. the cores the fused all-gather leaves free). Empty when unset.
+// The cores of program_config.sub_core_grids outside the grid rectangle, row-major. Their worker indices follow the
+// rectangle's.
 std::vector<CoreCoord> extra_worker_cores(
     const std::optional<ttnn::operations::transformer::SDPAProgramConfig>& program_config, CoreCoord grid_size) {
     std::vector<CoreCoord> extra;
@@ -1804,7 +1804,6 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             : true;
 
     auto core_grid = CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1});
-    // Worker index grid_size.x * grid_size.y + j runs on extra_cores[j] (program_config.sub_core_grids).
     const std::vector<CoreCoord> extra_cores = extra_worker_cores(args.program_config, grid_size);
     CoreRangeSet core_grid_set(core_grid);
     for (const auto& c : extra_cores) {
