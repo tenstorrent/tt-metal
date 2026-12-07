@@ -297,7 +297,9 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 40
+      # The branch's run of this group took 35 min on 27 Nov and 43 min (timed out) on 7 Dec, against
+      # ~20 min on main's nightly.
+      timeout: 55
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
