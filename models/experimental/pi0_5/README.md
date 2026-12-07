@@ -440,8 +440,38 @@ PI0_NUM_CAMERAS=2 PI0_VLM_CHUNK_SIZE=768 python_env/bin/pytest -sq $T
 PI0_NUM_CAMERAS=3 PI0_VLM_CHUNK_SIZE=1024 PI05_BENCH_PAD_LAST_CAMERA=1 python_env/bin/pytest -sq $T
 ```
 
+### PCC — 16-chip stages vs torch
+
+There is no single e2e PCC test for this pipeline; check its two halves. Both run on chips from
+the cached rows 0-1 list (the file the chip-selection probe writes; run a perf test once first
+to create it). The prefill test only passes with the flags the 16-chip pipeline uses — with the
+plain `PI0_TP=8` from the older instructions it hits a matmul subblock `TT_FATAL`, and without
+`PI0_CCL_TOPOLOGY=linear` it fails with "no forwarding direction D0→D7":
+
+```bash
+tt-smi -glx_reset
+BDFS=$HOME/.cache/tt-metal/pi05/decode16_visible_devices.json
+ROW0=$(python3 -c "import json;print(','.join(json.load(open('$BDFS'))['bdfs'][:8]))")
+set -a; source _bench_runs/pi05_production.env; set +a
+unset PI0_VLM_MLP_MINIMAL
+export PI05_CHECKPOINT_DIR=$HOME/pi05_cache/pi05_libero_upstream
+
+# row 0: TP=8 VLM prefill vs torch (gate 0.99)
+TT_VISIBLE_DEVICES=$ROW0 PI0_CCL_TOPOLOGY=linear PI0_TP=8 PI0_TP4_ATTN_HEADPAR=1 PI0_MLP_BS=1 PI0_MLP_FUSED_RS=0 \
+  python_env/bin/pytest -sq models/experimental/pi0_5/tests/pcc/test_pcc_tt_bh_glx_stages.py::test_prefill_tp4_pcc
+
+# row 1: one fused denoise layer (matmul_decode, ragged mask) vs oracle, single chip
+TT_VISIBLE_DEVICES=${ROW0%%,*} python_env/bin/pytest -sq \
+  models/experimental/pi0_5/tests/perf/test_denoise_single_layer_l1_vs_dram.py -k "l1_single_layer_pcc"
+```
+
+`tests/pcc/test_pcc_pi05_pipeline_denoise_vs_torch.py` is the older 4-chip ring (P150x4)
+denoise test, not this pipeline; it does not run on the 16-chip layout.
+
 Rollouts use `eval/libero_rollout.py --backend ttnn_16_decode` (see
-[LIBERO simulator rollout](#libero-simulator-rollout)).
+[LIBERO simulator rollout](#libero-simulator-rollout)). That path is not traced yet
+(~200 ms/chunk at 5 steps vs ~24 ms in the perf test above), so rollout wall-clock is not a
+perf measurement.
 
 ---
 
@@ -834,12 +864,18 @@ sudo apt install -y libosmesa6 libegl1-mesa xvfb ffmpeg
 #    libero 0.1.0's import path).
 export UV_CACHE_DIR=$PWD/.tt_metal_cache/uv && mkdir -p $UV_CACHE_DIR
 export VIRTUAL_ENV=$PWD/python_env
-uv pip install "robosuite==1.4.0" mujoco bddl easydict cloudpickle gym imageio-ffmpeg
+#    mujoco must be pinned: an unpinned install pulls 3.17+, which fails robosuite 1.4.0's
+#    joint-type assert (AssertionError in get_joint_qpos_addr) when an env is built.
+uv pip install "robosuite==1.4.0" "mujoco==3.2.3" bddl easydict cloudpickle gym imageio-ffmpeg
 
 # 6. Install the libero package itself (--no-deps to avoid old pin downgrades).
 #    This is an editable install; the package import path uses
 #    $PI05_BASE/libero_repo as a namespace-package root.
 uv pip install --no-deps -e $PI05_BASE/libero_repo
+
+# 7. LIBERO's first import asks "custom dataset path? (Y/N)" on stdin and hangs a
+#    non-interactive run. Answer it once; it writes ~/.libero/config.yaml.
+echo n | python_env/bin/python -c "import libero.libero"
 ```
 
 Verify the install:
@@ -851,7 +887,7 @@ print('ttnn:', 'ok'); print('numpy:', numpy.__version__); print('torch:', torch.
 print('robosuite:', robosuite.__version__); print('mujoco:', mujoco.__version__)
 print('libero env import: ok')
 " 2>&1 | tail -8
-# Expected: numpy 1.26.x, torch ≥2.7, robosuite ≥1.5, mujoco ≥3.x, libero ok.
+# Expected: numpy 1.26.x, torch ≥2.7, robosuite 1.4.0, mujoco 3.2.3, libero ok.
 ```
 
 ### Running a rollout
