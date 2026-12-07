@@ -1010,7 +1010,7 @@ def test_lever_defaults_reach_the_model_build_after_the_modules_are_imported(mon
     assert mb.r_mem() is not mb.DRAM and os.environ["QWEN4_HC_R_L1"] == "1"
     monkeypatch.setenv("QWEN4_HC_R_L1", "0")  # an explicit 0 opts out
     assert mb.r_mem() is mb.DRAM
-    names = {n for n, _ in (*M.LEVER_DEFAULTS, *M.HC_LEVERS, M.V2_ABSORB_LEVER)}
+    names = {n for n, _ in (*M.LEVER_DEFAULTS, *M.HC_LEVERS, M.V2_ABSORB_LEVER, M.QSA_LL_LEVER)}
     frozen = []
     for f in Path(M.__file__).parent.rglob("*.py"):
         for i, line in enumerate(f.read_text().splitlines(), 1):
@@ -1054,6 +1054,52 @@ def test_v2_absorb_default_follows_the_batch_and_k(monkeypatch, capsys):
     M._PRINTED.clear()
     M.apply_lever_defaults(32)
     assert "QWEN4_V2_ABSORB" not in capsys.readouterr().out
+
+
+def test_live_lanes_default_is_the_v2_round_at_k1_for_2_to_16(monkeypatch, capsys):
+    """D-245: ``QWEN4_QSA_LIVE_LANES=1`` is a default for the MTP V2 round only (``v2=True`` / ``best(mtp_lanes=True)`` / the demo's ``--mtp``), 2 <= B <= 16 at k = 1; plain decode, B = 1 and B = 32, k = 2 | 3 and an
+    explicit value are left alone.  The flag is read at call time (``qsa_flag.live_lanes_on`` / ``QsaShard.chain_users``): the modules are imported BEFORE the defaults are applied, as in the demo.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.layer import QsaShard
+
+    name = M.QSA_LL_LEVER[0]
+    for live in (1, 2, 4, 8, 16, 32):
+        _clear_levers(monkeypatch)
+        monkeypatch.delenv(name, raising=False)
+        assert not qsa_flag.live_lanes_on()
+        M.apply_lever_defaults(live, v2=True)
+        want = 2 <= live <= 16
+        assert (os.environ.get(name) == "1") is want and qsa_flag.live_lanes_on() is want, live
+    for kw in ({}, {"mtp_lanes": False}):  # plain decode: no silicon evidence for the flag
+        _clear_levers(monkeypatch)
+        monkeypatch.delenv(name, raising=False)
+        M.ModelOptions.best(live=4, **kw)
+        assert name not in os.environ and not qsa_flag.live_lanes_on()
+    _clear_levers(monkeypatch)
+    monkeypatch.delenv(name, raising=False)
+    M.apply_lever_defaults(4)
+    assert name not in os.environ
+    M.ModelOptions.best(live=4, mtp_lanes=True)  # the V2 options reach it through best()
+    assert os.environ[name] == "1" and qsa_flag.live_lanes_on()
+    assert (
+        QsaShard.chain_users(0, 8, None, 2, qsa_flag.live_lanes_on()) == 2
+    )  # B = 4: 2 users x 2 rows per pair, the pool shrinks (the +168 us)
+    _clear_levers(monkeypatch)
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("QWEN4_MTP_K", "2")  # the k = 2 | 3 rounds were never gated with it
+    M.apply_lever_defaults(4, v2=True)
+    assert name not in os.environ
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv(name, "0")  # an explicit 0 opts out
+    M.apply_lever_defaults(4, v2=True)
+    assert os.environ[name] == "0" and not qsa_flag.live_lanes_on()
+    _clear_levers(monkeypatch)
+    monkeypatch.delenv(name, raising=False)
+    M._PRINTED.clear()
+    capsys.readouterr()
+    M.apply_lever_defaults(4, v2=True)
+    assert f"{name}=1" in capsys.readouterr().out  # the startup on-set print
 
 
 def test_read0_default_on_prints_and_skips_other_k(monkeypatch, capsys):

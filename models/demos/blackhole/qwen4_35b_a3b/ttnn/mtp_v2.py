@@ -493,6 +493,7 @@ class MtpV2Model(Qwen4Model):
         phase("v2_base_model_built")
         o = self.opts
         from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as _mb
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
 
         phase(
             "v2_absorb_effective",
@@ -500,6 +501,7 @@ class MtpV2Model(Qwen4Model):
             hc_absorb=bool(o.hc_absorb),
             v2_absorb=bool(self.v2_absorb),
             r_mem="DRAM" if _mb.r_mem() is _mb.DRAM else "L1",
+            qsa_live_lanes=qsa_flag.live_lanes_on(),
         )  # what the stage traces are built with (D-226: the demo's lever defaults must reach the build)
         if not o.mtp_lanes:
             raise ValueError("MtpV2Model needs ModelOptions(mtp_lanes=True)")

@@ -89,12 +89,16 @@ HC_MAX_LIVE = 16
 # G1' bit-equal at B = 4 / 8 / 16 (traced L40, four draft variants), pre-capture canary intact, L1 margin 231,424 B (need 8,192).  B = 1 (no V2 round) and B = 32 (the HC pair is off there) stay as they were.
 V2_ABSORB_LEVER = ("QWEN4_V2_ABSORB", "1")
 V2_ABSORB_LIVE = (2, HC_MAX_LIVE)
+# D-245: the QSA chain's pool / lanes = the LIVE users of the pair (``QWEN4_QSA_LIVE_LANES``, ``QsaShard.chain_users``; bit-identical, tokens equal in every ABBA cell) is ON by default for the V2 round only (``v2=True``),
+# 2 <= B <= 16 at k = 1: D-85 ABBA B = 4 +168 us (estimate 105, gate 52), B = 8 +111 us (estimate 70, gate 35), tokens equal; at B = 16 every lane is live so the flag changes no program (host test), plain decode has no silicon evidence.
+QSA_LL_LEVER = ("QWEN4_QSA_LIVE_LANES", "1")
+QSA_LL_LIVE = (2, HC_MAX_LIVE)
 _PRINTED: set = set()
 
 
-def apply_lever_defaults(live: int | None = None) -> tuple:
+def apply_lever_defaults(live: int | None = None, v2: bool = False) -> tuple:
     """``os.environ.setdefault`` of ``LEVER_DEFAULTS`` (an explicit value, 0 included, always wins), plus ``HC_LEVERS`` when the live batch ``live`` (default env ``QWEN4_B``, else 32) is <= 16 and
-    ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
+    ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  ``v2`` (the MTP V2 round: the demo's ``--mtp`` ring, ``best(mtp_lanes=True)``) also sets ``QWEN4_QSA_LIVE_LANES`` for 2 <= B <= 16 at k = 1 (D-245).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
     (``QWEN4_GDN_P3=0``: packed taps need it).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
     """
     env = os.environ
@@ -110,7 +114,13 @@ def apply_lever_defaults(live: int | None = None) -> tuple:
             env.setdefault(name, value)
     if k1 and depth and V2_ABSORB_LIVE[0] <= live <= V2_ABSORB_LIVE[1]:
         env.setdefault(*V2_ABSORB_LEVER)
-    on = tuple(f"{n}={env[n]}" for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER) if env.get(n, "0") != "0")
+    if v2 and k1 and QSA_LL_LIVE[0] <= live <= QSA_LL_LIVE[1]:
+        env.setdefault(*QSA_LL_LEVER)
+    on = tuple(
+        f"{n}={env[n]}"
+        for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER, QSA_LL_LEVER)
+        if env.get(n, "0") != "0"
+    )
     key = (live, on)
     if key not in _PRINTED:
         _PRINTED.add(key)
@@ -199,7 +209,7 @@ class ModelOptions:
         import os
 
         apply_lever_defaults(
-            kw.get("live")
+            kw.get("live"), v2=bool(kw.get("mtp_lanes"))
         )  # D-148 / D-151: the bit-identical levers (``LEVER_DEFAULTS``; the HC pair for B <= 16) are on unless their env var says 0
         env = os.environ.get
         kw.setdefault("device_feed", env("QWEN4_DEVICE_FEED", "1") == "1")
