@@ -48,6 +48,40 @@ a{color:var(--acc2)}
 <p><strong>Still missing:</strong> the reruns after the bad endings (E4's rerun, E1, E3, E5, E6, E2) and the 20-minute soak, queued as a chain of short Slurm jobs waiting for a free galaxy pair; the close-under-traffic cells (S1, S2, S4: the gtest is built, test code only, and queued behind the endings); the dead-link close (S11), not built.</p>
 </section>
 
+<section id="today">
+<h2>What main does today<small>the close, the open, and what each one cannot do (read from the code, confirmed by the cells)</small></h2>
+<div class="grid2">
+<div class="card"><h4>A clean close (<code>MeshDevice::close</code>, both hosts)</h4>
+<ol class="tight">
+<li><strong>MPI barrier.</strong> The only cross-host sync in the whole close; the two hosts' closes start within 0.1 s.</li>
+<li><strong>Command queues drained.</strong> Waits for every launched core to go idle, with no bound unless <code>TT_METAL_OPERATION_TIMEOUT_SECONDS</code> is set. A kernel still running blocks the close here, before the routers are told anything (the close-under-load cells).</li>
+<li><strong>Termination word</strong> (IMMEDIATELY_TERMINATE) written to each chip's master router and to the mux; the host does not wait for TERMINATED. The router drains its own NoC transactions, relays the word to its subordinates, writes TERMINATED and exits: no wait for the Ethernet TXQ, no RXQ drain, no queue config restored, no word to the router across the cable.</li>
+<li><strong>Ethernet cores to base</strong> (<code>RiscFirmwareInitializer::teardown</code>): run flag cleared, base-firmware heartbeat waited for, the second ERISC reset. The link is never touched: no port down, no retrain.</li>
+<li><strong>UMD close, MPI_Finalize.</strong></li>
+</ol>
+<p>Measured after every clean close: all 320 active channels per host at base firmware with heartbeat up, no process, holder or lock left, links up, retrain and CRC counters flat.</p></div>
+<div class="card"><h4>A bad ending (SIGTERM, Ctrl-C, a raise, a kill)</h4>
+<ol class="tight">
+<li><strong>The close never runs.</strong> The rank's <code>teardown()</code> prints and <code>_exit</code>s; a killed rank runs nothing. No termination word, no return to base.</li>
+<li><strong>What is left</strong> (E1, E5 measured): the router kernel still running on 212 channels per host, 108 in the firmware loop, none at base; links up, counters flat, no host residue; the UMD lock files name the dead pids.</li>
+</ol></div>
+<div class="card"><h4>The next open (<code>RiscFirmwareInitializer::run_launch_phase</code>, every open)</h4>
+<ol class="tight">
+<li><strong>Exit flag to every active Ethernet core on every chip</strong> (<code>exit_erisc_kernel</code> in the launch message, Blackhole only): a request a router honours only when it gets back to its main loop. The fabric termination word is not written at open.</li>
+<li><strong>NOC state cleared</strong>; the idle Ethernet cores' base firmware waited for.</li>
+<li><strong>Every core held in reset</strong>: Tensix, DRAM, dispatch, idle Ethernet, and each active Ethernet core after <strong>return to base firmware and wait for its heartbeat</strong> (the "Timed out while waiting for active ethernet core … to become active again. Try resetting the board" path). ERISC0, which runs the base firmware, is never reset by tt-metal.</li>
+<li><strong>Firmware loaded, cores released, fabric launched</strong>; 10 s router sync, ready signal.</li>
+</ol>
+<p>Measured: after a SIGTERM during init (E4) every core came back and the rerun passed; after Ctrl-C or a dead daemon with routers running (E1, E5) 316 of 320 cores came back and a fixed few per host (chips 16, 17, 24 core 25-25 on c10u02; chip 25 core 23-25 on c10u08) never did: a router blocked in a wait never reaches the loop that checks the flag, its heartbeat never resumes, and nothing can force it.</p></div>
+<div class="card"><h4>So</h4>
+<ul class="tight">
+<li>A clean exit comes back because every step above ran and left nothing behind.</li>
+<li>A bad ending fails to come back because the close was skipped, not because it failed; the open's own cleanup recovers everything except a router stuck in a blocking wait.</li>
+<li>Links are a separate layer: nothing here trains or retrains them; their faults need the validation tool's retrain or a reset.</li>
+</ul></div>
+</div>
+</section>
+
 <section>
 <h2>Single-host testing first</h2>
 <p>The four-chip Blackhole QuietBox 2 runs a checked TTNN all-gather twice in fresh processes, with a read-only census before, between and after. Ten pairs establish the traffic baseline. Fifty idle opens and closes check drift. The C++ 2D workload records the active router addresses so the census can read their status after exit. The <a href="README.md">README</a> has the commands, the pass criteria and the path to the raw results.</p>
