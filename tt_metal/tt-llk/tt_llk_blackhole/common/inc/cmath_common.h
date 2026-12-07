@@ -56,15 +56,21 @@ static std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the
 static std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
 static std::uint32_t src_zero_flag_srcb_fmt = 0xff;
 
-// The one writer. Out-of-line so the write exists in a single copy (code size — a matmul kernel
-// otherwise overflows its slot).
+// The one writer.
 // No STALLWAIT: every reader (SrcB zero-flag generation, the SrcA MOV path) latches this flag when its
 // FPU instruction issues and carries it down the pipe, so the write cannot change an instruction already
 // in flight. The SFPU never reads it.
-inline __attribute__((noinline)) void _apply_src_zero_flag_(const std::uint32_t value)
+inline __attribute__((always_inline)) void _apply_src_zero_flag_(const std::uint32_t value)
 {
     src_zero_flag_hw = value;
     cfg_reg_rmw_tensix<ALU_ACC_CTRL_Zero_Flag_disabled_src_RMW>(value);
+}
+
+// The writer out-of-line, so the write exists in a single copy (code size — a matmul kernel
+// otherwise overflows its slot).
+inline __attribute__((noinline)) void _apply_src_zero_flag_outline_(const std::uint32_t value)
+{
+    _apply_src_zero_flag_(value);
 }
 
 // Set the flag to `disable`; skip if it already holds that value. The check is inlined at every call
@@ -77,7 +83,7 @@ inline void _configure_src_zero_flag_(const bool disable)
     {
         return;
     }
-    _apply_src_zero_flag_(value);
+    _apply_src_zero_flag_outline_(value);
 }
 
 // A kernel tight on program-config space (e.g. ring-joint SDPA, which reconfigs ~30x) can
@@ -105,7 +111,7 @@ inline LLK_ZEROFLAG_DEFAULT_ATTR void _configure_default_zero_flag_state_()
     {
         return;
     }
-    _apply_src_zero_flag_(value);
+    _apply_src_zero_flag_outline_(value);
 }
 
 // Data-movement ops keep the flag set so values pass through faithfully (bf16 -0.0, 16b/32b ints).
@@ -116,9 +122,14 @@ inline void _configure_preserve_zero_flag_state_()
 
 // ELWADD/ELWSUB/ELWMUL need the flag clear: with it set, SrcB datums get no zero flag, so a SrcB 0.0
 // does not read as an exact zero. The ISA makes that mode UnsupportedFunctionality for these ops.
+// The check and the write are both inline: a Blackhole flag write needs no stall, so the write is two instructions
+// (the tracked value and one RMWCIB), and with no call on the path a hot loop keeps its registers.
 inline void _configure_elw_zero_flag_state_()
 {
-    _configure_src_zero_flag_(false /*disable*/);
+    if (src_zero_flag_hw != 0)
+    {
+        _apply_src_zero_flag_(0);
+    }
 }
 
 // Datacopy zero-flag, chosen by the source (SrcA) format. Default is preserve (keep) so bf16 -0.0 and
