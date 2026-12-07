@@ -979,19 +979,6 @@ def test_grpo_config_accepts_remote_weight_sync_schedule(
     assert cfg.weight_sync_every == weight_sync_every
 
 
-def test_validate_clip_grad_norm_rejects_sharded_params(monkeypatch, expect_error):
-    from ttml.common.utils import validate_clip_grad_norm
-
-    replicated, sharded = object(), object()
-    monkeypatch.setattr(
-        ttml.Sharding, "from_tensor", lambda tensor: SimpleNamespace(is_fully_replicated=tensor is not sharded)
-    )
-
-    validate_clip_grad_norm(SimpleNamespace(parameters=lambda: {"a": replicated, "b": replicated}))
-    with expect_error(ValueError, "not supported with sharded parameters"):
-        validate_clip_grad_norm(SimpleNamespace(parameters=lambda: {"a": replicated, "w": sharded}))
-
-
 @pytest.mark.parametrize(
     "lr_scheduler_type, warmup_steps, total_steps, min_lr_rate, expected",
     [

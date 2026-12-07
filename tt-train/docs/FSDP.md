@@ -384,9 +384,11 @@ In this layout:
   elementwise; running it on a shard would produce a different result
   than running it on the full weight. The constructor errors out if any
   parameter is sharded.
-- **`clip_grad_norm`** raises under FSDP for the same reason it raises
-  under TP: the per-rank L2 norm isn't the global norm. A
-  sharding-aware clip is on the TODO list.
+- **`clip_grad_norm`** gives the norm of the whole model under FSDP,
+  HSDP and TP: it adds up each sharded gradient's sum of squares over
+  the mesh axes its parameter is sharded on and counts a replicated
+  gradient once. Call it after `ttml.sync_gradients`, as `SFTTrainer`
+  and `GRPOTrainer` do, so that replicated gradients already match.
 - **Parameters with no usable or divisible shard dim** (e.g. a `[1, 1, 1, 1]`
   scalar) stay replicated, with a warning.
 
@@ -424,10 +426,6 @@ roughly the order I'd tackle them:
       instead of issuing a fresh gather.
     - Symmetric on backward: `backward_pre` of block `i` triggers async
       gather for block `i-1`.
-
-- [ ] **Sharding-aware `clip_grad_norm`.** Square the per-rank shard
-  grads, all-reduce the squared-sums on the FSDP axis, take the global
-  sqrt, then scale per-rank shards by `min(1, max_norm / global_norm)`.
 
 - [ ] **Lazy init.** The
   current host-roundtrip path is correct but spends ~`num_devices * total_params`

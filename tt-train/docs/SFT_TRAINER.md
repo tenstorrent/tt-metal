@@ -325,6 +325,12 @@ SFTConfig(max_grad_norm=1.0)
 Uses `ttml.core.clip_grad_norm` (L2 norm) after gradient accumulation and before the
 optimizer step. Set to `0.0` (default) to disable.
 
+It runs after `ttml.sync_gradients`, so under DDP, FSDP, HSDP and tensor or
+sequence parallelism (with or without LoRA) it clips by the norm of the whole
+model: the sync averages the data-parallel copies and sums the gradients marked
+partial with `ttml.parallel.mark_partial`, and `clip_grad_norm` adds up each
+sharded gradient's sum of squares over the mesh axes its parameter is sharded on.
+
 ---
 
 ## DDP / Multi-device
