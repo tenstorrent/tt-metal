@@ -148,6 +148,18 @@ def test_sample_row_rotates_the_phase():
     assert r.sample_row(72, 159, 160, knobs) == 159  # row 160 is past the last: clamped
 
 
+def test_sample_offset_rotates_the_start():
+    knobs = dataclasses.replace(SMALL, SAMPLER_STRIDE=8, SAMPLES=32)
+    # topk 2048: step 64, multiplier 64 * 5 / 8 | 1 = 41; sampler k starts at 41 k mod 64.
+    assert [r.sample_offset(c, 2048, knobs) for c in range(0, 80, 8)] == [0, 41, 18, 59, 36, 13, 54, 31, 8, 49]
+    # A row whose picks alternate between blocks 0 and 1 every 32 positions: start 0 sees only block 0, start 41 (in
+    # the second half of each 64-step) only block 1.
+    row = np.array([0 if (k // 32) % 2 == 0 else 1024 for k in range(2048)], dtype=np.uint32)
+    assert set(r.sample_picks(row, 10, knobs, 0)) == {0}
+    assert set(r.sample_picks(row, 10, knobs, 41)) == {1}
+    assert len(r.sample_picks(row, 10, knobs, 41)) == 32
+
+
 def test_plan_nothing_without_blocks():
     assert r.block_plan(SLOTS, nblocks=0, cap=10, shift=10, num_cores=CORES, knobs=SMALL).staged == []
 

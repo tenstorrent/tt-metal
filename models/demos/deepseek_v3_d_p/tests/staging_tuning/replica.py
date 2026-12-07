@@ -360,13 +360,25 @@ def valid_keys(row: np.ndarray) -> int:
     return lo if lo else 1
 
 
-def sample_picks(row: np.ndarray, shift: int, knobs: Knobs) -> list[int]:
-    """sample_picks: blocks of up to SAMPLES evenly spaced picks of one token, clamped to PAST_BLOCKS, stopping at the
-    first sentinel."""
+def sample_step(topk: int, knobs: Knobs) -> int:
+    """kv_stage::sample_step: the stride between a sampler's picks."""
+    return max(topk // knobs.SAMPLES, 1)
+
+
+def sample_offset(core: int, topk: int, knobs: Knobs) -> int:
+    """kv_stage::sample_offset: sampler k = core / SAMPLER_STRIDE starts k * OFFSET_MUL steps' worth into its row,
+    OFFSET_MUL = step * 5 / 8 | 1 (odd, so the offsets reach every position of the step)."""
+    step = sample_step(topk, knobs)
+    return (core // knobs.SAMPLER_STRIDE) * ((step * 5 // 8) | 1) % step
+
+
+def sample_picks(row: np.ndarray, shift: int, knobs: Knobs, offset: int = 0) -> list[int]:
+    """sample_picks: blocks of up to SAMPLES evenly spaced picks of one token from position `offset`, clamped to
+    PAST_BLOCKS, stopping at the first sentinel."""
     topk = len(row)
-    step = max(topk // knobs.SAMPLES, 1)
+    step = sample_step(topk, knobs)
     blocks = []
-    for k in range(0, topk, step):
+    for k in range(offset, topk, step):
         if len(blocks) >= knobs.SAMPLES:
             break
         v = int(row[k])
@@ -393,7 +405,8 @@ def sampler_slots(indices: np.ndarray, work: list[CoreWork], shift: int, knobs: 
     for core in range(0, len(work), knobs.SAMPLER_STRIDE):
         w = work[core]
         row = sample_row(core, w.first_tok, len(indices), knobs)
-        slots.append(sample_picks(indices[row], shift, knobs) if w.first_tok < w.end_tok else [])
+        off = sample_offset(core, indices.shape[1], knobs)
+        slots.append(sample_picks(indices[row], shift, knobs, off) if w.first_tok < w.end_tok else [])
     return slots
 
 

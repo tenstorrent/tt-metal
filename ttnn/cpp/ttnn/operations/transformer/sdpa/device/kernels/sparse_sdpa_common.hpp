@@ -179,6 +179,16 @@ constexpr uint32_t sample_row(uint32_t core, uint32_t first_tok, uint32_t rows) 
     const uint32_t r = first_tok + (core / tuning::SAMPLER_STRIDE) % tuning::SAMPLER_STRIDE;
     return r < rows ? r : rows - 1;
 }
+// The stride between a sampler's picks of its row's top-k list.
+constexpr uint32_t sample_step(uint32_t topk) { return topk / tuning::SAMPLES > 0 ? topk / tuning::SAMPLES : 1; }
+// Where sampler `core` starts in its row's list: sampler k = core / SAMPLER_STRIDE starts at k * (step * 5 / 8 | 1)
+// mod step (odd, so the starts reach every position of the step). A top-k list is ordered (recent tokens, then
+// interleaved runs), so picks at one fixed phase of the step see one region of it: on the GLM-5.3 shared-layer gate
+// (512K, about five blocks touched) every pick of a row landed in one block.
+constexpr uint32_t sample_offset(uint32_t core, uint32_t topk) {
+    const uint32_t step = sample_step(topk);
+    return (core / tuning::SAMPLER_STRIDE) * ((step * 5 / 8) | 1) % step;
+}
 // The plan's copy cost per 1K rows (tuning::COPY_COST_PER_1K_CORE): the op's cores split each block's copy.
 constexpr uint32_t copy_cost_per_1k(uint32_t num_cores) { return tuning::COPY_COST_PER_1K_CORE / num_cores; }
 // A sampler builds its slot in the scratch slot.

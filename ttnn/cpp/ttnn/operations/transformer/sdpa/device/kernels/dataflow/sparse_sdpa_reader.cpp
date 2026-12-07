@@ -179,7 +179,7 @@ __attribute__((cold, noinline)) void stage_kv(
             const uint32_t row = ks::sample_row(core, first_tok, S);  // the main loop reads its own rows again
             noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = row}, {.offset_bytes = 0});
             noc.async_read_barrier();
-            sparse_sdpa::sample_picks<topk, stage_block_shift>(idx_ptr, slot);
+            sparse_sdpa::sample_picks<topk, stage_block_shift>(idx_ptr, slot, ks::sample_offset(core, topk));
         }
         dataflow_kernel_lib::l1_stores_landed(scratch);  // slot[0] is stored last
         noc_async_write(

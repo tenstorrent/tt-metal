@@ -428,15 +428,17 @@ FORCE_INLINE uint32_t clamped_block(uint32_t v) {
 }
 
 // The blocks of one token's picks (kv_stage::sample_row) a sampler sends core 0 (a kv_stage::sample_slot_bytes slot):
-// [0] the count, then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
+// [0] the count, then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks from `first`
+// (kv_stage::sample_offset, below kv_stage::sample_step).
 template <uint32_t TopK, uint32_t BlockShift>
-FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
-    constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
+FORCE_INLINE void sample_picks(
+    const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot, uint32_t first) {
+    constexpr uint32_t STEP = kv_stage::sample_step(TopK);
     compiler_barrier();
     const uint32_t* picks = const_cast<const uint32_t*>(picks_v);  // landed: plain loads the compiler can pipeline
     volatile tt_l1_ptr kv_stage::BlockId* blocks = reinterpret_cast<volatile tt_l1_ptr kv_stage::BlockId*>(slot + 1);
     uint32_t n = 0;
-    for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP, ++n) {
+    for (uint32_t k = first; k < TopK && n < tuning::SAMPLES; k += STEP, ++n) {
         const uint32_t v = picks[k];
         if (v == INDEX_SENTINEL) {
             break;
