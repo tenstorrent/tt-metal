@@ -595,12 +595,14 @@ namespace {
 // row-major form, so that copy is FLOAT32.
 bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
     const auto& tensor_shape = tensor.logical_shape();
+    // Only the padding matters here, so an interleaved config: a shard spec the tensor inherited may not fit the
+    // standard padded shape and would make the spec throw.
     const tt::tt_metal::TensorSpec standard_spec(
         tensor_shape,
         tt::tt_metal::TensorLayout(
             tensor.dtype(),
             tt::tt_metal::PageConfig(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile()),
-            tensor.memory_config()));
+            tt::tt_metal::MemoryConfig(tensor.memory_config().buffer_type())));
     const uint32_t tile_height = tensor.tensor_spec().tile().get_height();
     const uint32_t shape_last_dim = logical_shape.rank() >= 1 ? logical_shape[-1] : 1;
     const uint32_t tensor_shape_last_dim = tensor_shape.rank() >= 1 ? tensor_shape[-1] : 1;
