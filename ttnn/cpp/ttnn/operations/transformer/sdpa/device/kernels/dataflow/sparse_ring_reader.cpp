@@ -235,13 +235,14 @@ void kernel_main() {
     const uint32_t mask_addr = get_arg_val<uint32_t>(sparse_args_base + 0);
     [[maybe_unused]] const uint32_t pooled_k_addr = get_arg_val<uint32_t>(sparse_args_base + 1);
     [[maybe_unused]] const uint32_t pooled_v_addr = get_arg_val<uint32_t>(sparse_args_base + 2);
-    // +3: block counts address (none: geometric counts). Then (load balancing) the balance words, the packed bf16
-    // bias-per-token-count table (pooled_bias_gen::kTableWords words) and the head group's delivery arguments.
+    // +3: block counts address (none: geometric counts), +4: side Q address (none without side queries). Then (load
+    // balancing) the balance words, the packed bf16 bias-per-token-count table (pooled_bias_gen::kTableWords words)
+    // and the head group's delivery arguments.
     [[maybe_unused]] const uint32_t block_counts_addr = get_arg_val<uint32_t>(sparse_args_base + 3);
     // Balance args: +0 core index, +1 cost table, +2 / +3 balance core NoC x / y, +4 / +5 import Q / mask (remote).
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     constexpr bool balance_remote = get_named_compile_time_arg_val("balance_remote") == 1;
-    const uint32_t balance_base = sparse_args_base + 4;
+    const uint32_t balance_base = sparse_args_base + 5;
     constexpr uint32_t kBalanceArgs = balance ? 6 : 0;
     const uint32_t pooled_bias_table_base = balance_base + kBalanceArgs;
     constexpr uint32_t mask_nb = get_named_compile_time_arg_val("mask_nb");
@@ -388,6 +389,14 @@ void kernel_main() {
         TensorAccessor(q_args, balance_remote ? get_arg_val<uint32_t>(balance_base + 4) : 0u), input_q_tile_logical);
     const auto import_mask_reader =
         TensorAccessor(mask_args, balance_remote ? get_arg_val<uint32_t>(balance_base + 5) : 0u);
+    // Side queries: chunks >= side_first are side blocks, read from side_q (Q's layout and memory config, side_Nt rows
+    // of tiles per head) at chunk - side_first.
+    constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
+    constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
+    constexpr uint32_t side_Nt = get_named_compile_time_arg_val("side_Nt");
+    const auto side_q_generator = PaddedAddrGenerator(
+        TensorAccessor(q_args, side_on ? get_arg_val<uint32_t>(sparse_args_base + 4) : 0u),
+        TensorTileShape(B, NH, side_Nt, DHt));
     // Pooled chunks are consumed on the first active ring iteration of every pass.
     bool pooled_pending = true;
     // Real tokens of block b of shard s. Block b is computed exactly iff its mask bit is set and it holds a real
@@ -565,6 +574,12 @@ void kernel_main() {
                 res_nb[i] = d.nb;
                 res_nq[i] = d.nq;
                 res_qc[i] = d.q_chunk;
+                if constexpr (gqa_group > 1 && side_on) {
+                    const auto u = sparse_balance::gqa_side_spread(
+                        unit_at(pass_q_start + i), num_q_chunks, NH, side_first, gqa_group);
+                    res_nq[i] = u.nq;
+                    res_qc[i] = u.q_chunk;
+                }
                 if constexpr (balance_remote) {
                     res_imported |= swapped_in(pass_q_start + i) ? 1u << i : 0u;
                 }
@@ -573,8 +588,9 @@ void kernel_main() {
             // 1. Q, once per pass. The reserve waits until compute has popped the previous pass's Q.
             if (!q_pushed) {
                 for (uint32_t i = 0; i < n_res; ++i) {
-                    const Slice q_slice(
-                        res_nb[i], res_nq[i], res_qc[i] * Sq_chunk_t, res_qc[i] * Sq_chunk_t + Sq_chunk_t, 0, DHt);
+                    const bool is_side = side_on && res_qc[i] >= side_first;
+                    const uint32_t qc = is_side ? res_qc[i] - side_first : res_qc[i];
+                    const Slice q_slice(res_nb[i], res_nq[i], qc * Sq_chunk_t, qc * Sq_chunk_t + Sq_chunk_t, 0, DHt);
                     if constexpr (balance_remote) {
                         if (imported(i) && !imports_ready) {
                             Semaphore<>(get_named_compile_time_arg_val("balance_sem_import")).wait_min(1);
@@ -582,9 +598,9 @@ void kernel_main() {
                         }
                     }
                     read_block(
-                        imported(i) ? import_q_generator : q_generator,
+                        is_side ? side_q_generator : (imported(i) ? import_q_generator : q_generator),
                         q_slice,
-                        q_local_padded_Nt,
+                        is_side ? side_Nt : q_local_padded_Nt,
                         cb_q_in,
                         q_tile_bytes,
                         false,

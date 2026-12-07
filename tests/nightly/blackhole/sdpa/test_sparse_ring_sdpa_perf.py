@@ -395,17 +395,22 @@ LOCAL_ROWS = 16384
 LOCAL_HEADS, LOCAL_KV_HEADS = 8, 2
 WINDOW_TOKENS = 1024
 GLOBAL_TOKENS = 256
-# id: (block_size, GQA, kv_chains, k_chunk, with the global queries)
+# id: (block_size, GQA, kv_chains, k_chunk, global queries: "rows" (ordinary rows on the last device), "side" (side
+# queries on every device) or "none" (window only))
 LOCAL_VARIANTS = {
-    "mha_b64_chains_k256": (64, False, True, 256, True),
-    "mha_b64_k256": (64, False, False, 256, True),
-    "mha_b128_k256": (128, False, False, 256, True),
-    "gqa_b128_k256": (128, True, False, 256, True),
-    "gqa_b128_k128": (128, True, False, 128, True),
-    "window_mha_b64_chains_k256": (64, False, True, 256, False),
-    "window_mha_b64_k256": (64, False, False, 256, False),
-    "window_gqa_b64_k256": (64, True, False, 256, False),
-    "window_gqa_b128_k256": (128, True, False, 256, False),
+    "mha_b64_chains_k256": (64, False, True, 256, "rows"),
+    "mha_b64_k256": (64, False, False, 256, "rows"),
+    "mha_b128_k256": (128, False, False, 256, "rows"),
+    "gqa_b128_k256": (128, True, False, 256, "rows"),
+    "gqa_b128_k128": (128, True, False, 128, "rows"),
+    "mha_b64_k256_side": (64, False, False, 256, "side"),
+    "gqa_b64_k256_side": (64, True, False, 256, "side"),
+    "gqa_b128_k256_side": (128, True, False, 256, "side"),
+    "gqa_b128_k128_side": (128, True, False, 128, "side"),
+    "window_mha_b64_chains_k256": (64, False, True, 256, "none"),
+    "window_mha_b64_k256": (64, False, False, 256, "none"),
+    "window_gqa_b64_k256": (64, True, False, 256, "none"),
+    "window_gqa_b128_k256": (128, True, False, 256, "none"),
 }
 
 
@@ -427,26 +432,33 @@ class LocalBench:
         self.q = case._upload(q, case.seq_dims)
         self.kv_gqa = tuple(case._upload(x, case.seq_dims) for x in (k, v))
         self.kv_mha = tuple(case._upload(x.repeat_interleave(case.group, dim=1), case.seq_dims) for x in (k, v))
+        self.side_q = case._upload(q[:, :, n - GLOBAL_TOKENS :], case.dims(None, 1))
 
     def mask(self, block, glob):
-        """[S, H, nb_pad, S * nb_pad] window mask; with glob, the last device's last GLOBAL_TOKENS queries keep every
-        block."""
+        """[S, H, rows, S * nb_pad] window mask with the global queries as `glob` says (see LOCAL_VARIANTS)."""
+        side = glob == "side"
         geo, S, H = self.geo[block], MESH_CONFIG.sp_size, self.case.H
         nb, nb_pad = geo.nb(), geo.nb_pad()
         w = WINDOW_TOKENS // block
-        q_index = torch.arange(S)[:, None] * nb + torch.arange(nb)[None, :]  # [S, nb] global Q block
+        n_glob = GLOBAL_TOKENS // block
+        q_index = torch.arange(S)[:, None] * nb + torch.arange(nb_pad)[None, :]  # [S, nb_pad] global Q block
         k_index = torch.arange(S * nb_pad)
         k_index = (k_index // nb_pad) * nb + k_index % nb_pad
         live_k = (torch.arange(S * nb_pad) % nb_pad) < nb  # padding blocks past each shard's nb
-        mask = torch.zeros(S, nb_pad, S * nb_pad, dtype=torch.int32)
-        mask[:, :nb] = ((q_index[:, :, None] - k_index[None, None, :]).abs() <= w).to(torch.int32) * live_k
-        if glob:
-            mask[S - 1, nb - GLOBAL_TOKENS // block : nb] = live_k.to(torch.int32)
-        return mask[:, None].expand(S, H, nb_pad, S * nb_pad).contiguous()
+        rows = max(nb_pad, nb + n_glob) if side else nb_pad
+        mask = torch.zeros(S, rows, S * nb_pad, dtype=torch.int32)
+        mask[:, :nb] = ((q_index[:, :nb, None] - k_index[None, None, :]).abs() <= w).to(torch.int32) * live_k
+        if side:  # side block j of every device keeps its own shard's blocks
+            for s in range(S):
+                mask[s, nb : nb + n_glob, s * nb_pad : s * nb_pad + nb] = 1
+        elif glob == "rows":  # the last device's last blocks keep every block
+            mask[S - 1, nb - n_glob : nb] = live_k.to(torch.int32)
+        return mask[:, None].expand(S, H, rows, S * nb_pad).contiguous()
 
     def call(self, variant):
         rt, case = self.rt, self.case
         block, gqa, kv_chains, k_chunk, glob = LOCAL_VARIANTS[variant]
+        side = glob == "side"
         k, v = self.kv_gqa if gqa else self.kv_mha
         bufs = case if gqa else self.mha_case
         t_mask = case._upload(self.mask(block, glob), case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -456,6 +468,11 @@ class LocalBench:
             k_chunk_size=k_chunk,
             exp_approx_mode=False,
         )
+        # The side partials with their stats inline (no side_stats tensor).
+        extra = {}
+        if side:
+            side_out = case._upload(torch.zeros(1, case.H, GLOBAL_TOKENS, D + 64), case.dims(None, 1))
+            extra = dict(side_q=self.side_q, side_out=side_out)
         fn = lambda: ttnn.transformer.sparse_ring_sdpa(  # noqa: E731
             self.q,
             k,
@@ -477,8 +494,9 @@ class LocalBench:
             use_column_major_ccl=True,
             block_size=block,
             kv_chains=kv_chains,
+            **extra,
         )
-        return fn, [t_mask]
+        return fn, [t_mask] + ([extra["side_out"]] if side else [])
 
 
 @pytest.fixture(scope="module")
@@ -489,7 +507,8 @@ def local_bench(runtime):
 @pytest.mark.parametrize("variant", list(LOCAL_VARIANTS))
 def test_local_window_perf(local_bench, results_file, variant):
     """Local-window attention, with or without global queries: MHA with K/V chains against no chains, 128-token
-    blocks, GQA and smaller K pieces."""
+    blocks, GQA, smaller K pieces, and the global queries split over the devices as side queries (their merge is not
+    timed)."""
     fn, tensors = local_bench.call(variant)
     try:
         times = traced_ms(local_bench.rt.mesh_device, fn)

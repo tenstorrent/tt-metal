@@ -110,6 +110,15 @@ struct SparseRingSDPAParams {
 //                 geometric lengths.
 //   logical_n_tensor  optional, uint32 [1, 1, 1, 1] in DRAM: the logical length, read on device. Present: logical_n
 //                 is ignored and leaves the program hash.
+//   side_q / side_out / side_stats  optional, side_q and side_out together ("side" queries): side_q [1, NH, Ts, DH]
+//                 tile in q's dtype, Ts a multiple of block_size: n_side = Ts / block_size extra Q blocks per head,
+//                 after the local ones (mask rows nqb .. nqb + n_side - 1 of each head). Their attention over their
+//                 kept blocks is not written to the output: side_out gets each row's softmax-normalized partial output
+//                 and side_stats ([1, NH, Ts, 64] bf16) its running max (column 0, raw score units) and the sum it was
+//                 normalized by (column 32; 2^-28 times the true sum, the exp headroom, the same in every partial).
+//                 Without side_stats, side_out is [1, NH, Ts, DH + 64] with the two stats tiles after the output
+//                 columns. Partials over disjoint key sets merge exactly as O = sum_s w_s O_s / sum_s w_s,
+//                 w_s = l_s exp(scale (m_s - max_s m_s)). A block that keeps nothing writes zeros (l = 0).
 struct SparseRingSDPAInputs {
     Tensor input_q;
     Tensor input_k;
@@ -121,9 +130,17 @@ struct SparseRingSDPAInputs {
     std::optional<Tensor> pooled_v;
     std::optional<Tensor> block_counts;
     std::optional<Tensor> logical_n_tensor;
+    std::optional<Tensor> side_q;
+    std::optional<Tensor> side_out;
+    std::optional<Tensor> side_stats;
 
     // The pooled route (Sol-Attn's correction for the dropped blocks) runs iff pooled K / V are given.
     bool pooled_route() const { return pooled_k.has_value(); }
+
+    // Side Q blocks per head (0 without side_q).
+    uint32_t side_blocks(uint32_t block_size) const {
+        return side_q.has_value() ? static_cast<uint32_t>(side_q->logical_shape()[2]) / block_size : 0u;
+    }
 
     uint32_t local_kv_seq_len() const { return static_cast<uint32_t>(input_k.logical_shape()[2]); }
 };

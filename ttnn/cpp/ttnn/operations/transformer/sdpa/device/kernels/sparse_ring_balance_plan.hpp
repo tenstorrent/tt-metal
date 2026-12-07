@@ -25,6 +25,33 @@ inline void flush_stores(Ptr p, uint32_t i) {
     (void)p[i];
 }
 
+// GQA with side queries (static unit order, no balancing). A K/V head's group holds group * nqc units in (Q block,
+// query head) order; side blocks (chunks side_first .. nqc - 1) usually attend far more keys than the others, so in
+// that order a side block's query heads would be consecutive units on one core, which then sets the op's pace.
+// Instead each side unit (side block, query head) takes its own evenly spread position of the group, and the other
+// positions hold the local blocks in (Q block, query head) order. Returns flat unit idx's query head and Q chunk.
+struct SideSpreadUnit {
+    uint32_t nq;
+    uint32_t q_chunk;
+};
+inline SideSpreadUnit gqa_side_spread(uint32_t idx, uint32_t nqc, uint32_t nqh, uint32_t side_first, uint32_t group) {
+    const uint32_t r = idx % (nqh * nqc);
+    const uint32_t n = group * nqc;
+    const uint32_t rg = r % n;
+    const uint32_t head0 = (r / n) * group;
+    const uint32_t ns = group * (nqc - side_first);
+    uint32_t before = 0;  // side positions before rg
+    for (uint32_t j = 0; j < ns; ++j) {
+        const uint32_t p = ((2 * j + 1) * n) / (2 * ns);
+        if (p == rg) {
+            return {head0 + j % group, side_first + j / group};
+        }
+        before += p < rg ? 1u : 0u;
+    }
+    const uint32_t t = rg - before;
+    return {head0 + t % group, t / group};
+}
+
 // A unit's cost: its kept blocks holding a real token plus kUnitCost, capped at kMaxUnitCost.
 constexpr uint32_t kUnitCost = 24;
 constexpr uint32_t kMaxUnitCost = 4095;
