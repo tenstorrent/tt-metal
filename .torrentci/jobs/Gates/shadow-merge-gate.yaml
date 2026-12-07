@@ -102,6 +102,12 @@ dashboards:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       - job: check-interleaved-addr-gen-usage
       - job: check-docker-bake-ci
+      - job: pre-commit
+      - job: check-spdx-licenses
+      - job: codeowners-validator
+      - job: cmake-version
+        when:
+          changed: [cmake]
       # build (Release, Ubuntu 22.04).
       - job: release-build
         when:
