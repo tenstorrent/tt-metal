@@ -704,3 +704,194 @@ FAULTS.append(dict(
 ))
 WAITS["hyperflow-speed"] = "No 'after' clip: it waits for task #1429's ranked arms (files under " + FHF + ")."
 LOOKED["hyperflow-speed"] = "Not looked by this task: a speed row, no media."
+
+
+# =====================================================================================================
+# Update of 02:45 PST 12-07 from the coordinator: the 49-forward reading locates the cause of the sign-text
+# shimmer and of the darkening left on ErosMax; rows 'encode' and 'R' for old Eros; owner tasks for the
+# head dip and the pulse; Chili's locked-camera clips for every Chili pair.
+# =====================================================================================================
+_BY = {f["id"]: f for f in FAULTS}
+CHS = CB + "/chstill"
+CAUSE = "Cause located: low-step sampling at 4-5 forwards; no fix yet; a ladder of 8 and 12 forwards is next."
+FVF_ARMS = ("ErosMax 10 s first+last-frame stream clip, hedgehog ex4, 1344x768, blx04, ltx-rt 74d30a3909cd, one start noise per "
+            "seed (task #1422): S = one pass of 4 as served, F = fast 3 small + 1 refine, 5 = 5 full-size steps, 50 = the "
+            "full-steps ErosMax file (v1n) at 49 forwards (seeds 44 and 42 only).")
+DIFFMEAN = [
+    (FVF + "/crops/diffmean-50-s44.jpg",
+     "mean of the diff video over the clip, seed 44; columns: fast 3+1, 5 full-size steps, 50 steps (49 forwards) (task #1422)"),
+    (FVF + "/crops/diffmean-50-s42.jpg", "the same, seed 42 (task #1422)"),
+]
+FVF_DIFFS = [
+    (FVF + "/clips/srv-ex4fl-10-f4-eu-s44-diff.mp4", "task #1422's diff video: S, one pass of 4 as served, seed 44"),
+    (FVF + "/clips/v1n-ex4fl-10-f49-eu-s44-diff.mp4", "task #1422's diff video: full-steps file at 49 forwards, seed 44"),
+]
+LOOK_DIFFMEAN = ("Looked (02:55 PST 12-07) at diffmean-50-s44.jpg: the sign text is lit in the fast and 5-step panels and nearly "
+                 "black in the 50-step panel; the hedgehog is bright in all three (it moves). diffmean-50-s42.jpg and the two diff "
+                 "videos were not opened by this task (task #1422 looked at both seeds).")
+
+# --- (1a) sign-text shimmer: cause located ---------------------------------------------------------------------
+_f = _BY["sign-shimmer"]
+_f["status"] = "cause"
+_f["status_text"] = (
+    CAUSE + " The full-steps ErosMax file at 49 forwards reads sign flicker 0.15-0.17 and leaves 0.11, against 0.45-0.55 and "
+    "0.38-0.40 for every low-step arm from the same noise (task #1422). Two passes only halve it (0.46 to 0.27); the text-alone "
+    "prompt cuts it further on the served 8+3 cell (sign 1.71 to 0.37), and that part is served on f301/f302 only.")
+_f["numbers"] += [
+    ("stream clip, S: one pass of 4 as served (sign / leaves flicker, 3-seed mean, task #1422)", "0.55 / 0.40"),
+    ("stream clip, F: fast 3 small + 1 refine", "0.45 / 0.39"),
+    ("stream clip, 5 full-size steps", "0.53 / 0.38"),
+    ("stream clip, 50 steps: full-steps file at 49 forwards (seeds 44 and 42)", "0.16 / 0.11 (sign per seed: 0.15 and 0.17)"),
+]
+_f["diffs"] = list(_f["diffs"]) + FVF_DIFFS
+_f["crops"] = list(_f["crops"]) + DIFFMEAN
+_f["numbers_src"] += "; " + FVF + "/TABLE.txt (task #1422: " + FVF_ARMS + ")"
+_f["unknown"] = ("Whether 8 or 12 forwards are enough and what they cost in seconds (the ladder is not rendered yet). 49 forwards "
+                 "take 162.5 s a clip, so they are a reference, not a recipe. The every-4th-frame pulse below is a separate part.")
+WAITS["sign-shimmer"] = "No 'after' clip: it waits for the ladder of 8 and 12 forwards (not rendered yet)."
+LOOKED["sign-shimmer"] = LOOKED["sign-shimmer"] + " " + LOOK_DIFFMEAN
+
+# --- (1b) darkening: the encoder fix stays as it is; what remains on ErosMax gets its own block ----------------
+_f = _BY["darkening"]
+_f["status_text"] += (" What remains on ErosMax low-step clips (about 6 grey levels) is the next block: cause located, low-step "
+                      "sampling at 4-5 forwards; no fix yet; a ladder of 8 and 12 forwards is next.")
+_n = dict(_BY["hyperflow-speed"])
+_n.update(
+    id="darkening-erosmax",
+    name="Darkening that remains on ErosMax low-step clips",
+    models="ErosMax (10 s first+last-frame stream clip; one pass of 4, fast 3+1 and 5 full-size steps)",
+    status="cause",
+    status_text=(CAUSE + " The full-steps ErosMax file at 49 forwards reads luma -1.4 to -1.6 grey levels against the picture, "
+                 "against -5.7 to -6.5 for every low-step arm from the same noise (task #1422). The float32 encoder fix above does "
+                 "not remove this part."),
+    fix="None yet. A ladder of 8 and 12 forwards is next.",
+    commits=[],
+    switch="-",
+    served="No fix to serve. Serving runs the low-step arms.",
+    rule=_BY["darkening"]["rule"] + " (the darkening rule; no rule of its own yet for the ladder)",
+    rule_verdict="No fix to judge yet.",
+    pair=dict(before=FVF + "/clips/srv-ex4fl-10-f4-eu-s44-raw.mp4", before_label="low-step: one pass of 4 as served (arm S), seed 44",
+              after=FVF + "/clips/v1n-ex4fl-10-f49-eu-s44-raw.mp4",
+              after_label="reference, not a fix: the full-steps ErosMax file (v1n) at 49 forwards, same noise",
+              seeds="44 (42 is on disk too; 43 was not rendered at 49 forwards)", shape="1344x768, 243 frames, 24 fps, first+last frame",
+              tree="74d30a3909cd", date="00:18 PST and 01:59 PST 12-07", box="blx04 (task #1422)",
+              export="raw x264 veryfast crf 17 mbtree=0, no filter (task #1422's export, both clips)", noise="same start noise (task #1422)",
+              like=False, differs="another weights file (full steps) and 49 forwards: it locates the cause, it is not a fix"),
+    diffs=list(FVF_DIFFS),
+    crops=list(DIFFMEAN),
+    extra=[],
+    numbers=[
+        ("arm (3-seed mean)", "mean luma offset against the picture f0/8/24/120", "flicker sign / leaves"),
+        ("S: one pass of 4 as served", "-6.94/-6.12/-6.64/-6.41", "0.55 / 0.40"),
+        ("F: fast 3 small + 1 refine", "-6.42/-5.82/-6.07/-5.89", "0.45 / 0.39"),
+        ("5 full-size steps", "-6.63/-5.92/-6.38/-6.37", "0.53 / 0.38"),
+        ("50 steps: full-steps file at 49 forwards (seeds 44 and 42)", "-1.51/-1.43/-1.59/-1.56", "0.16 / 0.11"),
+        ("TT Console LightX2V, whole-frame luma f24/f120 (not like for like: another model, start-picture clip)",
+         "s44 -1.9/-4.1; s42 -1.5/-2.3; s43 -1.7/-2.6", "-"),
+        ("Chili, camera locked, head-window luma f8/24/120 (chat agent's rows; not like for like)",
+         "s44 -5.1/-5.6/-4.8; s42 -5.0/-5.5/-3.5; s43 -5.2/-5.7/-3.1", "-"),
+    ],
+    numbers_src=(FVF + "/TABLE.txt (task #1422); Console: /home/smarton/chat-run/cb/b4/page/method.txt l.16-18; Chili: " + CHS +
+                 "/page/perframe-fur.txt"),
+    seen="-",
+    seconds=("Device seconds a clip from task #1422's job logs: fast 3+1 7.4, 5 full-size steps 12.2, 49 forwards 162.5 (denoise "
+             "136.3). Against the 8.0 s line the 49-forward arm is a reference only; the ladder of 8 and 12 forwards has no "
+             "seconds yet."),
+    card=("The 49-forward arm runs the full-steps ErosMax file (v1n); the low-step arms run the served low-step file (v1t). The "
+          "card's two-pass recipe (8 small + 3 full) is in the ErosMax block."),
+    unknown="Whether 8 or 12 forwards bring the luma back, and their seconds. Seed 43 at 49 forwards.",
+)
+FAULTS.insert(FAULTS.index(_BY["darkening"]) + 1, _n)
+_BY["darkening-erosmax"] = _n
+WAITS["darkening-erosmax"] = "No 'after' clip: it waits for the ladder of 8 and 12 forwards (not rendered yet)."
+LOOKED["darkening-erosmax"] = (LOOK_DIFFMEAN + " The two raw clips were not opened side by side by this task: the luma numbers are "
+                               "task #1422's, not checked on stills here.")
+
+# --- (2) old Eros: rows 'encode' and 'R' of the regress table ---------------------------------------------------
+_f = _BY["olderos-soft"]
+_f["numbers"] += [
+    ("encode: raw export of the 10 s S clip, seed 44 (f8/24/96/120)", "0.75/0.88/1.35/1.47", "the frames themselves"),
+    ("encode: the stream encode used before 11-30, identical frames", "1.04/1.29/1.73/1.85",
+     "reads 0.29-0.40 higher on identical frames (PSNR 43.18 dB against raw, PCC 0.9992): part of the gap to clips from before 11-30 is the export"),
+    ("encode: today's stream encode, identical frames", "0.75/0.90/1.34/1.43", "PSNR 44.25 dB, PCC 0.99937: reads like raw"),
+    ("R: reference-picture clips, 4 s, 3 seeds, blx04 job 467 (f8/24/96)", "1.61/1.75/2.20",
+     "they darken late: luma f8/f24/f96 s42 -15.3/-14.5/-46.0, s43 -13.1/-2.7/-19.4, s44 +10.4/+11.2/-5.4, mean -6.0/-2.0/-23.6"),
+]
+_f["numbers_src"] += "; rows enc-raw-S, enc-nov-S, enc-now-S, R-ex4-4-ref-s42/43/44 and MEAN R of " + OE + "/table.txt"
+LOOKED["olderos-soft"] = LOOKED.get("olderos-soft", "") + (" The 'encode' and 'R' rows are task #1424's numbers; this task opened no "
+                                                           "still for them.")
+
+# --- (3) head dip and pulse: owner tasks ------------------------------------------------------------------------
+for _id, _task in (("head-dip", "task #1431"), ("pulse", "task #1432")):
+    _f = _BY[_id]
+    _f["status_text"] = _f["status_text"].replace("No fix yet, and no owner task yet.",
+                                                  "No fix yet. Owner task queued 02:45 PST 12-07 (" + _task + ").")
+    WAITS[_id] = WAITS[_id].replace("No owner task yet.", "Owner task queued 02:45 PST 12-07 (" + _task + ").")
+    assert "queued 02:45 PST" in _f["status_text"] and "queued 02:45 PST" in WAITS[_id], _id
+
+# --- (4) Chili: the locked-camera clips for every Chili pair -----------------------------------------------------
+CHILI_NOTE = ("Chili's ordinary clips have a moving camera, so their diff videos and flicker numbers show camera motion, not "
+              "shimmer (user, message id 3613). The chat agent rendered Chili again with the camera locked by its prompt "
+              "(chlk-s44, chlk-s42, chlk-s43 under " + CHS + ", 02:01 PST 12-07, read only): on its own measure static text drops "
+              "from 2.14-2.32 to 0.50-0.65 and leaves from 1.18-1.40 to 0.40-0.48. The Chili pairs on this page now use the "
+              "locked clips; they stay references from another model and noise, not 'after' clips.")
+CHLK_LABEL = "reference, not an 'after' clip: Chili with the camera locked by its prompt (chat agent's clip, seed 44; read only)"
+CHLK_DIFFS = [(CHS + "/page/diff-chlk-s%d.mp4" % s, "Chili diff, camera locked, seed %d (chat agent's diff video)" % s) for s in (44, 42, 43)]
+CHLK_STILL = (CHS + "/look/d-chlk-s44.png", "one frame of the locked-camera Chili diff video, seed 44 (the chat agent's still; frame not named)")
+LOOK_CHLK = ("Looked (03:00 PST 12-07) at the chat agent's still d-chlk-s44.png: with the camera locked Chili's background is nearly "
+             "black in the diff and the sign text only faint at the far right; the animals' outlines are lit (they move). The "
+             "locked clips themselves were not played by this task.")
+CHLK_METHOD = CHS + "/page/method.txt (the chat agent's own measure, not our tool: not like for like)"
+
+_f = _BY["mystic-shimmer"]
+_f["pair"]["before"] = CHS + "/chlk-s44.mp4"
+_f["pair"]["before_label"] = CHLK_LABEL
+_f["pair"]["date"] = "ours 22:17 PST 12-06; Chili locked 02:01 PST 12-07"
+_f["pair"]["differs"] = ("two renderers, two noises, two exports and two prompts (Chili's locks the camera): a comparison, not a "
+                         "before/after")
+_f["diffs"] = CHLK_DIFFS + [(p, "ours diff" if "myl" in p else lab.replace("Chili diff", "Chili diff, ordinary clip"))
+                            for p, lab in _f["diffs"]]
+_f["crops"] = list(_f["crops"]) + [CHLK_STILL]
+_f["numbers"] += [
+    ("Chili, camera locked: static text / leaves, seeds 44/42/43 (chat agent's measure, not like for like)",
+     "text 0.50/0.65/0.52; leaves 0.40/0.48/0.41 (its moving-camera clips: 2.19/2.14/2.32; 1.30/1.18/1.40)"),
+]
+_f["numbers_src"] += "; " + CHLK_METHOD
+_f["unknown"] = ("Chili's locked-camera clips exist now, but their flicker has not been measured with our tool (the row above is "
+                 "the chat agent's measure), so 'ours against Chili' on shimmer stays open. On start-picture clips (not pinned) "
+                 "Mystic still shimmers more than TT Console (sign 4.05, leaves 4.40 against 0.82, 0.47); the background fault "
+                 "above is the open part.")
+WAITS["mystic-shimmer"] = ("Nothing for a pair. Chili's locked-camera clips arrived at 02:01 PST 12-07; a flicker number with our "
+                           "tool on them is not measured yet.")
+LOOKED["mystic-shimmer"] = LOOK_CHLK
+
+_f = _BY["mystic-bg"]
+_f["pair"]["after"] = CHS + "/chlk-s44.mp4"
+_f["pair"]["after_label"] = CHLK_LABEL
+_f["diffs"] = [(p, lab.replace("Chili diff (camera motion, not shimmer)", "Chili diff, ordinary clip (camera motion, not shimmer)"))
+               for p, lab in _f["diffs"]] + CHLK_DIFFS[:1]
+_f["unknown"] += " kept_min of Chili's locked-camera clips is not measured (the Chili row is its moving-camera clips)."
+LOOKED["mystic-bg"] = LOOKED.get("mystic-bg", "") + " " + LOOK_CHLK
+
+_f = _BY["sharp-chili"]
+_f["extra"] = list(_f["extra"]) + [(CHS + "/chlk-s%d.mp4" % s, "Chili, camera locked, seed %d (reference clip)" % s) for s in (44, 42, 43)]
+_f["diffs"] = list(_f["diffs"]) + CHLK_DIFFS[:1]
+_f["numbers"] += [
+    ("Chili, camera locked (chlk): head fur f8/24/120, per seed", "s44 1.22/1.37/1.13; s42 1.31/1.28/1.58; s43 1.33/1.52/1.42",
+     "chat agent's rows (" + CHS + "/page/perframe-fur.txt); frames, not the chest window of the rows above"),
+]
+LOOKED["sharp-chili"] = LOOKED.get("sharp-chili", "") + " " + LOOK_CHLK
+
+_f = _BY["hyperflow"]
+_f["numbers"] += [
+    ("Chili, camera locked (chat agent's rows; not like for like)", "text 0.50-0.65; leaves 0.40-0.48 (its own measure)",
+     "s44 1.22/1.37/1.13; s42 1.31/1.28/1.58; s43 1.33/1.52/1.42", "-"),
+]
+_f["numbers_src"] += "; Chili locked: " + CHLK_METHOD + ", " + CHS + "/page/perframe-fur.txt"
+
+# every fur-detail header keeps its mark, the new block's too
+for _f in FAULTS:
+    if _f["numbers"]:
+        _h = _f["numbers"][0]
+        _f["numbers"][0] = tuple(c + GRAIN if (("detail" in c or "fur" in c) and "flicker" not in c and GRAIN not in c) else c for c in _h)
+        assert all(len(r) == len(_h) for r in _f["numbers"]), _f["id"]

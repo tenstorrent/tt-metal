@@ -28,10 +28,11 @@ STATUS = {
     "ltxrt": "on ltx-rt, not served",
     "partial": "partial fix on ltx-rt, not served",
     "candidate": "candidate, no fix yet",
+    "cause": "cause located, no fix yet",
     "none": "no fix yet",
     "nofault": "no fault found",
 }
-COLOR = {"served": "#1a7f37", "ltxrt": "#9a6700", "partial": "#9a6700", "candidate": "#bc4c00", "none": "#cf222e", "nofault": "#57606a"}
+COLOR = {"cause": "#bc4c00", "served": "#1a7f37", "ltxrt": "#9a6700", "partial": "#9a6700", "candidate": "#bc4c00", "none": "#cf222e", "nofault": "#57606a"}
 LOOKED = getattr(F, "LOOKED", {})
 NOTES_TOP = [getattr(F, "USER_READ", ""), getattr(F, "GRAIN_NOTE", ""), getattr(F, "CHILI_NOTE", "")]
 MADE = {}  # fault id -> {"diffs": [(path, label)], "crops": [(path, label)]}
@@ -64,6 +65,7 @@ def counts():
         fix_with_pair=len(pair),
         fix_served=len([f for f in F.FAULTS if f["status"] == "served"]),
         candidate=len([f for f in F.FAULTS if f["status"] == "candidate"]),
+        cause=len([f for f in F.FAULTS if f["status"] == "cause"]),
         none=len([f for f in F.FAULTS if f["status"] == "none"]),
         nofault=len([f for f in F.FAULTS if f["status"] == "nofault"]),
     )
@@ -73,7 +75,7 @@ def verdict():
     c = counts()
     return (
         "%(faults)d known faults: %(fix_on_ltxrt)d have a fix on ltx-rt (%(fix_served)d served, %(partial)d partial), %(fix_with_pair)d of them "
-        "with a like-for-like before/after pair on disk; %(candidate)d have a candidate only; %(none)d have no fix; "
+        "with a like-for-like before/after pair on disk; %(candidate)d have a candidate only; %(cause)d have the cause located but no fix yet; %(none)d have no fix; "
         "%(nofault)d showed no fault when checked." % c
     )
 
