@@ -280,3 +280,27 @@ fur detail at 8 / 24 / 96 and the start-noise sha256) and the face scene ex6, se
   `/home/smarton/fasth3/data/t1422/out/<arm>/renders.jsonl` (`render_s`; drop seed 44, the first clip of the process):
   bv 9.93, 9.96; bs 11.24, 12.14; S 9.87, 10.48; O 12.63, 13.45.
 - The chat message of run 5191 carried the ladder answer and the thin-line rows; the next message carries the switch rows.
+
+### State of run 5205 (06:50 PST 12-07): bis1 (bv, bs) judged; bis2 (ba, bf) in blx04's line
+
+- bs (SDPA HiFi2, `MINIMAX_H3_SDPA_MM_FIDELITY=hifi2`, blx04 job 529) carries the still-background flicker gap, more
+  than O: mean against S sign -16.5%, leaves -24.4%, fur -1.2% (O -6.2%, -14.4%, -3.1%); per seed 44/42/43
+  sign/leaves bs 0.46/0.31, 0.46/0.30, 0.45/0.29 against S 0.55/0.40, 0.55/0.40, 0.54/0.39 and O 0.51/0.35,
+  0.52/0.34, 0.51/0.33. Diff-mean stills (`R/log/look-bis1.out`) agree. Warm clip 11.69 s against 10.18 s (+1.5 s,
+  2.25 against 1.89 s a forward): past the 0.3 s line of the 04:30 PST update, so not a landing candidate as it
+  stands. Side rows: sign pulse 3.70 against 2.99, start/end flash 0.84/1.16 against 0.70/0.92, join 2.96 against
+  2.65; fur detail, head dip, kept background unchanged. Still 3x arm 50 (sign 0.46 against 0.15, leaves 0.30
+  against 0.11).
+- bv (decode tile overlap 64, blx04 job 535): no effect (flicker within 1%, 44.0 dB against S, 9.95 s a clip).
+- The table script prints 'not named' for bs: its naming rule keys on O's detail and fur-flicker gain. Per the
+  04:30 PST update the switch to name is the one that carries the leaves gap: bs. Not a fault of the rows.
+- bs alone beats O on sign and leaves, so one of O's other switches (AGMM accurate, FF-up HiFi2, step cache off,
+  assemble-beside-decode off) gives some back: ba (job 549) and bf (job 548) show two of them.
+- Done this run: note `ROWS fast-vs-full erosmax switch-bisect` (first half), `R/log/judged-bis1`, `R/log/wake-by`
+  = 08:40 PST (1796661600), `ttp obligation progress o569` at 06:45 PST.
+- Next wake: probe fires on `R/log/mat-bis2.done` (matwatch pid 2260623 still runs; chains ba pid 938079, bf pid
+  800915; bisect1422.sh pid 4046114) or at 08:40 PST. Read ba and bf the same way (TABLE 'speed defaults',
+  `R/ladder/crisp-all.txt`, `R/log/look-bis2.out`, sheets `R/crops/*-bis2-s*.jpg`, `renders.jsonl` warm seconds),
+  post the second half of the switch note, `touch R/log/judged-bis2`, then the final table and answer, the receipt
+  for o569 and the hand-off `done` with every cell. At a check-in wake with bis2 still queued: rewrite `wake-by`,
+  post `ttp obligation progress o569` (due by 08:45 PST), hand back `waiting`.
