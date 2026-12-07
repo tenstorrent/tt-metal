@@ -17,7 +17,7 @@ import ttnn
 
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
-from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
+from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
 from .weights_minimax_h3 import ALLOW_DOWNLOAD_ENV, WeightsNotFoundError
 
@@ -148,7 +148,9 @@ def resolve_flash_dir(
 
     patterns = [f"{subfolder}/*"]
     try:
-        return Path(snapshot_download(repo_id=FLASH_REPO_ID, allow_patterns=patterns, local_files_only=True))
+        directory = Path(snapshot_download(repo_id=FLASH_REPO_ID, allow_patterns=patterns, local_files_only=True))
+        if (directory / subfolder / "config.json").is_file():  # a cache may hold the other partition only
+            return directory
     except LocalEntryNotFoundError:
         pass
     if allow_download is None:
@@ -164,6 +166,8 @@ def resolve_flash_dir(
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
+        if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():
+            raise ValueError(f"Flash builds from its own folder: unset {_TRANSFORMER_FILE_ENV}")
         self._load_flash(kwargs.get("task", "t2va"), flash_path)
         for name, value, expected in (
             ("video_shift", kwargs.get("video_shift"), VIDEO_SHIFT),
@@ -186,6 +190,9 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             pipeline.__class__ = previous
             raise
         pipeline.video_shift, pipeline.audio_shift = VIDEO_SHIFT, AUDIO_SHIFT
+        # Flash builds from its folder: a single-file model's file, time table and step heads do not carry over.
+        pipeline.transformer_file, pipeline.transformer_layout = None, "diffusers"
+        pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
 
     def _load_flash(self, task: str, flash_path: str | os.PathLike | None) -> None:
         """What a Flash pipeline holds beside the base's state: its folder and layout."""
