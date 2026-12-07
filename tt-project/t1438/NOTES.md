@@ -105,3 +105,27 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
 - Estimates unchanged: forwards 2-4 end about 14:50 PST, CLIP-POSTED about 15:40 PST, chain end about 18:45-19:00 PST.
 - `tp-commit --check` lists tt-project/t1442/post1442.sh: task 1442's file, not ours, left alone.
 - Wait unchanged: `bash /home/smarton/fasth3/tt-metal/tt-project/t1438/probe1438.sh clip 1796693400 || exit 1`.
+
+## Added 15:40 PST (run 5339: the wake after CLIP-POSTED; R1 and R2 judged)
+- R1: present (reference W 8.5 %, M 9.8 %; twin W 6.1 %, M 11.6 %; M mean step 4.00 and 4.09, readable). M: the reference's
+  16 held steps are all among the twin's 19; W: the twin's 10 are all among the reference's 14; reference M by t mod 4
+  [0, 1, 0, 15], twin [0, 3, 0, 16].
+- R2: agrees. Sheets read: 9-21, 43-55, 63-75, 87-99 (of 9), diff tiles ref and twin 63-75: the same near-zero steps at the
+  same frames (f11, f15, f19, f47, f51, f63, f67, f71, f87, f91, f95) in both rows. Verdict for this request: the held pose is
+  in the authors' code in float32 on a host CPU: the model's or the recipe's, not Tenstorrent-side.
+- Posted 15:27 PST: `ROWS held-ref (1/2)` (1,173 characters: 73 over the spec's 1,100; part 2 stays under it), o569 progress.
+- Box at 15:26 PST (one ssh read): render done 15:13 PST (259 min in all; the final decode took 23 min, not the 46 assumed),
+  the decode of x0 after forward 1 running, load 29.8. Chain go1438d running; its log's ssh timeout of 15:22 PST was one drop.
+- Estimates: decodes of x0 after forwards 1-3 at about 23 min each end about 16:25 PST; fetch and post1438.sh about 16:40 PST;
+  conservative 17:15 PST. Wait: `bash /home/smarton/fasth3/tt-metal/tt-project/t1438/probe1438.sh all 1796702400 || exit 1`.
+- Next wake: the section "Next step at the wake after go1438 ended" above, with chain go1438d
+  (`tt-project/state/runs/5272/go1438d.{log,rc}`); machine change id in `/home/smarton/fasth3/data/t1438/change-yyz2-c28u08.txt`
+  or go.state (recorded #7830). The final `message` (the chat's answer, no AI tag) from the draft below plus the R3 line.
+- Draft of the final message: "Held pose, checked against the authors' code: it is in the model, not on our side, for this
+  request. The authors' Diffusers pipeline with the LightX2V v1.3 adapter in float32 on a host CPU (AMD EPYC 9354P, 28
+  threads, 4.3 h), hedgehog ex4, first+last pictures, 4 forwards, seed 44, 175 frames (7.3 s), 1344x768, same start noise
+  as our device clip: held steps 8.5 % whole frame and 9.8 % in the fur window, against 6.1 % and 11.6 % on the device. All
+  16 held fur-window steps of the reference are held on the device too, every 4th frame step. Frame sheets and diff
+  videos show the same. Per forward: <R3 line>. Not known: other seeds, 8 and 10 s, start picture alone, HyperFlow and base
+  H3 at this length, bf16 on a GPU. Files: /home/smarton/fasth3/private/pulse/held-ref/ (ROWS.txt, sheet-*.jpg,
+  stack-ref.mp4, stack-twin.mp4, pair.mp4)."
