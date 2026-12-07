@@ -29,7 +29,6 @@ namespace {
 using namespace operations::experimental::indexer_fused;
 using tt::tt_fabric::Topology;
 using tt::tt_metal::BufferType;
-using tt::tt_metal::ComputeConfigDescriptor;
 using tt::tt_metal::TensorMemoryLayout;
 
 constexpr const char* kRopeKeys[] = {"cos_matrix", "sin_matrix", "trans_matrix"};
@@ -179,7 +178,7 @@ Resolved resolve(
     const std::optional<Tensor>& rotation,
     Topology topology,
     std::optional<int32_t> num_links,
-    const std::optional<ComputeConfigDescriptor>& compute_kernel_config,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     std::optional<int32_t> row_blocks,
     const IndexerFusedResources& resources) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
@@ -190,15 +189,14 @@ Resolved resolve(
         value_error("indexer_fused: rope_tensors and rotation must be given together");
     }
     const bool rope = rope_tensors.has_value();
-    const ComputeConfigDescriptor cfg = compute_kernel_config.has_value()
-                                            ? *compute_kernel_config
-                                            : ComputeConfigDescriptor{
-                                                  .math_fidelity = tt::tt_metal::MathFidelity::HiFi2,
-                                                  .fp32_dest_acc_en = true,
-                                                  .math_approx_mode = false};
 
     auto* mesh = hidden_states.device();
     refuse_unless(mesh->arch() == tt::ARCH::BLACKHOLE, "arch", mesh->arch(), "[BLACKHOLE]");
+    const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
+        ttnn::get_compute_kernel_config_args(
+            mesh->arch(),
+            ttnn::init_device_compute_kernel_config(
+                mesh->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, false, true));
     const auto& mesh_shape = mesh->shape();
     if (mesh_shape.dims() != 2) {
         value_error(fmt::format("indexer_fused: the mesh must be 2D, got {} dims", mesh_shape.dims()));
@@ -235,13 +233,12 @@ Resolved resolve(
         }
     }
     refuse_unless(links == 1 || links == 2, "num_links", links, "[1, 2]");
-    refuse_unless(cfg.fp32_dest_acc_en, "fp32_dest_acc_en", cfg.fp32_dest_acc_en, "[True]");
+    refuse_unless(fp32_dest_acc_en, "fp32_dest_acc_en", fp32_dest_acc_en, "[True]");
     refuse_unless(
-        cfg.math_fidelity == tt::tt_metal::MathFidelity::HiFi2 ||
-            cfg.math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ||
-            cfg.math_fidelity == tt::tt_metal::MathFidelity::HiFi4,
+        math_fidelity == tt::tt_metal::MathFidelity::HiFi2 || math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ||
+            math_fidelity == tt::tt_metal::MathFidelity::HiFi4,
         "math_fidelity",
-        static_cast<int>(cfg.math_fidelity),
+        static_cast<int>(math_fidelity),
         "[HiFi2, HiFi3, HiFi4]");
     refuse_unless(qr.dtype() == DataType::BFLOAT16, "qr dtype", qr.dtype(), "[BFLOAT16]");
     refuse_unless(weights_proj.dtype() == DataType::BFLOAT16, "weights_proj dtype", weights_proj.dtype(), "[BFLOAT16]");
@@ -401,8 +398,8 @@ Resolved resolve(
         .rope = rope,
         .ring = ring,
         .num_links = static_cast<uint32_t>(links),
-        .math_fidelity = cfg.math_fidelity,
-        .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
+        .math_fidelity = math_fidelity,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
         .mesh_rows = mesh_shape[0],
         .mesh_cols = mesh_shape[1],
     };
@@ -460,7 +457,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const std::optional<Tensor>& rotation,
     tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
     std::optional<int32_t> row_blocks) {
     const Resolved r = resolve(
@@ -519,9 +516,14 @@ std::tuple<Tensor, Tensor> indexer_fused(
     return {outputs[0], outputs[1]};
 }
 
-IndexerFusedResources indexer_fused_resources(tt::tt_metal::distributed::MeshDevice& mesh_device) {
+IndexerFusedResources indexer_fused_resources(
+    tt::tt_metal::distributed::MeshDevice& mesh_device, BufferType buffer_type) {
     refuse_unless(mesh_device.arch() == tt::ARCH::BLACKHOLE, "arch", mesh_device.arch(), "[BLACKHOLE]");
-    return operations::experimental::indexer_fused::create_resources(mesh_device);
+    if (buffer_type != BufferType::L1 && buffer_type != BufferType::L1_SMALL) {
+        value_error(fmt::format(
+            "indexer_fused_resources: buffer_type={} not supported; supported: [L1, L1_SMALL]", buffer_type));
+    }
+    return operations::experimental::indexer_fused::create_resources(mesh_device, buffer_type);
 }
 
 }  // namespace ttnn::experimental

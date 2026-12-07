@@ -19,6 +19,7 @@ from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_t
 )
 
 TRACE_REGION_SIZE = 1 << 25
+L1_SMALL_SIZE = 1 << 15
 
 
 def pytest_configure(config):
@@ -26,11 +27,17 @@ def pytest_configure(config):
         "markers",
         "trace_region: open mesh_device with a trace region (the test captures and replays a trace)",
     )
+    config.addinivalue_line("markers", "l1_small: open mesh_device with an L1_SMALL region")
 
 
 def _trace_region_of(item_or_request):
     node = getattr(item_or_request, "node", item_or_request)
     return TRACE_REGION_SIZE if node.get_closest_marker("trace_region") is not None else 0
+
+
+def _l1_small_of(item_or_request):
+    node = getattr(item_or_request, "node", item_or_request)
+    return L1_SMALL_SIZE if node.get_closest_marker("l1_small") is not None else 0
 
 
 def _payload_of(item_or_request):
@@ -71,7 +78,13 @@ def pytest_collection_modifyitems(items):
     slots = [i for i, item in enumerate(items) if str(item.path) in _SHARED]
     mine = sorted(
         (items[i] for i in slots),
-        key=lambda item: (_mesh_shape_of(item), str(_fabric_of(item)), _payload_of(item), _trace_region_of(item)),
+        key=lambda item: (
+            _mesh_shape_of(item),
+            str(_fabric_of(item)),
+            _payload_of(item),
+            _trace_region_of(item),
+            _l1_small_of(item),
+        ),
     )
     for i, item in zip(slots, mine):
         items[i] = item
@@ -93,17 +106,29 @@ class _FabricMeshCache:
     def __init__(self):
         self.mesh_shape = None
         self.trace_region_size = 0
+        self.l1_small_size = 0
         self.payload = None
         self.fabric = None
         self.mesh = None
         self.fabric_open = False
 
-    def get(self, mesh_shape=None, trace_region_size=0, payload=None, fabric=FABRIC_CONFIG):
-        """`trace_region_size` > 0 reserves a trace region (the trace-replay test); the other tests open without one."""
+    def get(self, mesh_shape=None, trace_region_size=0, payload=None, fabric=FABRIC_CONFIG, l1_small_size=0):
+        """`trace_region_size` > 0 reserves a trace region (the trace-replay tests), `l1_small_size` > 0 an L1_SMALL
+        region; the other tests open without them."""
         mesh_shape = tuple(mesh_shape or system_mesh_shape())
         payload = payload or max_payload()
-        key = (mesh_shape, trace_region_size, payload, fabric)
-        if self.mesh is not None and (self.mesh_shape, self.trace_region_size, self.payload, self.fabric) == key:
+        key = (mesh_shape, trace_region_size, payload, fabric, l1_small_size)
+        if (
+            self.mesh is not None
+            and (
+                self.mesh_shape,
+                self.trace_region_size,
+                self.payload,
+                self.fabric,
+                self.l1_small_size,
+            )
+            == key
+        ):
             return self.mesh
         self.close()
         from tt_py_test_utils_common.device_params import get_updated_device_params
@@ -124,8 +149,10 @@ class _FabricMeshCache:
         device_params.pop("fabric_config")
         if trace_region_size:
             device_params["trace_region_size"] = trace_region_size
+        if l1_small_size:
+            device_params["l1_small_size"] = l1_small_size
         self.mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape), **device_params)
-        self.mesh_shape, self.trace_region_size, self.payload, self.fabric = key
+        self.mesh_shape, self.trace_region_size, self.payload, self.fabric, self.l1_small_size = key
         return self.mesh
 
     def close(self):
@@ -136,6 +163,7 @@ class _FabricMeshCache:
             self.mesh = None
             self.mesh_shape = None
             self.trace_region_size = 0
+            self.l1_small_size = 0
             self.payload = None
             self.fabric = None
         if self.fabric_open:
@@ -153,6 +181,7 @@ def indexer_fused_mesh(request):
         trace_region_size=_trace_region_of(request),
         payload=_payload_of(request),
         fabric=_fabric_of(request),
+        l1_small_size=_l1_small_of(request),
     )
 
 

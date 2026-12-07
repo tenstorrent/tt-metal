@@ -83,7 +83,7 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     const std::optional<Tensor>& rotation,
     tt::tt_fabric::Topology topology,
     std::optional<int32_t> num_links,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
     std::optional<int32_t> row_blocks) {
     const auto rope = rope_map_of(rope_tensors);
@@ -125,8 +125,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         "IndexerFusedResources",
         R"doc(
         The state ttnn.experimental.indexer_fused keeps on one mesh between calls: four arrival counters on the A region,
-        the port ready counter and the port mailboxes, in L1_SMALL when the mesh was opened with one (else L1, with a
-        warning). Every call returns the counters to zero, so one object serves any number of calls on its mesh, one at
+        the port ready counter and the port mailboxes, in L1 or L1_SMALL. Every call returns the counters to zero, so one object serves any number of calls on its mesh, one at
         a time. Created by ttnn.experimental.indexer_fused_resources; freed when the last reference goes, which must be
         after the last call that uses it has finished.
         )doc");
@@ -135,10 +134,13 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         mod,
         R"doc(
         Creates the zeroed IndexerFusedResources of mesh_device and waits until they are on device. It writes the
-        device, so call it outside trace capture, once per mesh.
+        device, so call it outside trace capture, once per mesh. buffer_type: ttnn.BufferType.L1 (default) or
+        ttnn.BufferType.L1_SMALL, for a caller that sized its L1_SMALL region to hold them (the op only takes their
+        addresses); anything else raises ValueError.
         )doc",
         &ttnn::experimental::indexer_fused_resources,
-        nb::arg("mesh_device"));
+        nb::arg("mesh_device"),
+        nb::arg("buffer_type") = tt::tt_metal::BufferType::L1);
 
     ttnn::bind_function<"indexer_fused", "ttnn.experimental.">(
         mod,
@@ -181,7 +183,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
                 open fabric to wrap tp_axis with its closing link wired (FABRIC_2D_TORUS_X for axis 1,
                 FABRIC_2D_TORUS_Y for axis 0, FABRIC_2D_TORUS_XY for both); otherwise it is refused (ValueError).
             num_links (int, optional): fabric links per hop, 1 or 2; the usable links up to 2 when None.
-            compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
+            compute_kernel_config (ttnn.WormholeComputeKernelConfig, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
                 higher and fp32_dest_acc_en=True are required.
             output_tensors (list of ttnn.Tensor or None, optional): preallocated [q, weights].
             row_blocks (int, optional): run the rows in this many passes, each holding a 1 / row_blocks share of the

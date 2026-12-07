@@ -11,7 +11,7 @@
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -22,8 +22,11 @@ namespace ttnn::experimental {
 using IndexerFusedResources = operations::experimental::indexer_fused::IndexerFusedResources;
 
 // The resources indexer_fused needs on `mesh_device` (zeroed counters and mailboxes). Writes the device: create them
-// outside trace capture, keep them for every call on that mesh.
-IndexerFusedResources indexer_fused_resources(tt::tt_metal::distributed::MeshDevice& mesh_device);
+// outside trace capture, keep them for every call on that mesh. buffer_type: L1 (default) or L1_SMALL, for a caller
+// that sized its L1_SMALL region to hold them (the op only takes their addresses).
+IndexerFusedResources indexer_fused_resources(
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_metal::BufferType buffer_type = tt::tt_metal::BufferType::L1);
 
 // The fused DSA indexer stem. Per device (s, t), D = 128, r = S / G:
 //   k       = layer_norm(sum_t' hidden @ wk, eps) * k_norm_weight + k_norm_bias -> index_kv_cache (bf8)
@@ -57,7 +60,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const std::optional<Tensor>& rotation = std::nullopt,
     tt::tt_fabric::Topology topology = tt::tt_fabric::Topology::Linear,
     std::optional<int32_t> num_links = std::nullopt,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config = std::nullopt,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt,
     std::optional<int32_t> row_blocks = std::nullopt);
 

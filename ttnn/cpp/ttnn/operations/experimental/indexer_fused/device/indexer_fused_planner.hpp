@@ -28,6 +28,8 @@ namespace ttnn::operations::experimental::indexer_fused::planner {
 constexpr uint32_t kHeadDim = 128;  // D
 constexpr uint32_t kQGridX = 8;     // Q rectangle width, at logical (0, 1)
 constexpr uint32_t kQGridYMax = 8;
+constexpr uint32_t kMaxMatmulCores = 110;  // Blackhole matmul di/dt cap: Q cores + A cells
+static_assert(kQGridX * kQGridYMax < kMaxMatmulCores);
 constexpr uint32_t kKbQMax = 4;
 constexpr uint32_t kKbAMax = 14;
 constexpr uint32_t kDepthQ = 2;
