@@ -1,0 +1,11 @@
+{
+  "dtype": [
+    "BFLOAT16"
+  ],
+  "layout": [
+    "TILE"
+  ],
+  "alignment": [
+    "tile_aligned"
+  ]
+}
