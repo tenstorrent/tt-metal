@@ -32,3 +32,21 @@
   there under the same paths: the checkpoint snapshot (106 GB, ~17 min at 105 MB/s), ref_env, this worktree's model
   folder (git archive), long131_prompt.json. Chain there (ref_ab/remote_prompt.sh): fp32 prompt phase at 14 threads,
   then the v1 emulation prompt phase. The p06t04 run (at layer 5 of 40) is stopped once the remote one runs.
+- 11:33Z: the copy took 42 min (23-35 MB/s, not 105). By then the p06t04 fp32 prompt run (niced 10) was at layer 14
+  of 40 with the host load down (GDN 75-90 s, QSA 700-745 s per layer): ETA ~13:10Z, earlier than a restart on p05t05
+  (~13:40Z), so it is kept; p05t05 instead runs the v1 emulation prompt phase (precision_study long131, 14 threads,
+  started 11:31Z, GDN ~50-65 s per layer there; ETA ~13:00Z). Same prompt ids checked on p05t05.
+  The device response (r131_gen) is still waiting for the board lock (queued 10:27Z).
+- 13:04Z: device response (r131_gen, 12:55-13:04Z, snapshot e3dd893f58e = A's release code): generator init 238 s,
+  served prefill of 131200 tokens in 129 chunks 232 s, 2048 greedy decode steps 7.2 ms/step. The response did not end
+  within 2048 tokens (all thinking): it traces the download flow (snapshot_download -> hf_hub_download ->
+  _get_metadata_or_catch_error -> ... -> _chmod_and_move) and lists candidate bugs citing functions from files that sit
+  60-130K tokens back: coherent, no garble. Frozen as ref_ab/accuracy/long131_response.json (2048 tokens; N = 133248).
+- fp32 prompt phase done 13:03Z (9591 s on p06t04). Resume over the response started 13:06Z on p06t04 (niced; short).
+  v1 prompt phase on p05t05 at layer 31 of 40 at 13:05Z; its resume is chained there.
+  Dry run of the scorer on A's build queued (r131_dry, skeleton positions, no logits needed).
+- 13:08Z: **fp32 reference done**: /home/ubuntu/bringup/ref_ab/accuracy/long131.pt (1.1 GB; N 133248, stored 2304 =
+  256 prompt + 2048 response positions, scored 2303). Resume over the response took 280 s. Sanity: fp32 top-1 vs the
+  port's own response 97.1 % (NLL 0.22), i.e. the fp32 model at 131K agrees with the port's greedy text; on the sampled
+  user-text prompt positions 38.8 % (fp32 argmax is <|endoftext|> at 25-40 % of them, at every range 32K-131K; A's
+  long2 / long3 references show the same at 2-32K: a chat model does not model user text, so those rows are noisy).
