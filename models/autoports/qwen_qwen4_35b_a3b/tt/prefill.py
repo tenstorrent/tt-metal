@@ -149,8 +149,8 @@ class Opts:
         self.moe_dev_plan_first = False
         # inject folded into the next GR head (kernels/prefill/pf_grh -DPFGH_INJ: r_b <- y c_b + r_b, then the norms on
         # it, one program): the inject before a GR is deferred into that GR (same fp32 op order; needs gr_head and
-        # inject_kernel; record runs and the PLE layer / last layer flush it with the inject kernel). Opt-in
-        self.gr_inj = False
+        # inject_kernel; record runs and the PLE layer / last layer flush it with the inject kernel). Default on
+        self.gr_inj = True  # p5_rel512_grinj: TTFT 150 tokens -15 ms, served_check ALL PASS (gr_inj=0 reverts)
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
