@@ -572,7 +572,9 @@ class StackBackend(ModelBackend):
             hfab = FAR.FabricPhase(mesh, max_batch, lanes=hfab.lanes, mode="cb")
             hfab.probe()
         self.head = MKH.MkHead(mesh, lm, norm, t=max_batch, eps=self.cfg.rms_norm_eps, topk=topk, fabric=hfab,
-                               n_prod=self.fl.n_readers if self.fl is not None else None, sample=self.sample)  # fmt: skip
+                               n_prod=self.fl.n_readers if self.fl is not None else None, sample=self.sample,
+                               mask=MKH.device_grammar() and self.sample)  # fmt: skip
+        self._token_mask_set = False
         self._rng_counter = 0
         del lm
         # GLM53_STACK_MM=1 (MKH.mm_extra_rows): the table's extra rows for image input (stage_mm_rows); off: the text
@@ -1230,7 +1232,8 @@ class StackBackend(ModelBackend):
         """
         K = int(os.environ.get("GLM53_SPEC_K", "0") or 0) if self.fl is not None else 0
         drafter = os.environ.get("GLM53_SPEC_KIND") or os.environ.get("GLM53_SPEC_DRAFTER", "mtp")
-        return spec_step_caps(K, drafter, getattr(self.head, "sample", False), int(getattr(self.head, "topk", 1)))
+        return spec_step_caps(K, drafter, getattr(self.head, "sample", False), int(getattr(self.head, "topk", 1)),
+                              head_mask=getattr(self.head, "mask_flags", None) is not None)  # fmt: skip
 
     def allocate_decode_io(self, kv: StackCache) -> DecodeIO:
         B = kv.max_batch
@@ -1456,10 +1459,45 @@ class StackBackend(ModelBackend):
         return page
 
     def _write_page(self, t, page: torch.Tensor) -> None:
-        repl = ttnn.ReplicateTensorToMesh(self.mesh) if self.tp > 1 else None
-        bits = ((page.reshape(1, 128).to(torch.int64) & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000  # uint32 bits as int32
-        host = ttnn.from_torch(bits.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=repl)
+        self._write_u32(t, page.reshape(1, 128), shard=False)
+
+    def _write_u32(self, t, vals: torch.Tensor, shard: bool) -> None:
+        """a ROW_MAJOR uint32 DRAM tensor <- vals (int64 uint32 values): dim 0 sharded over the chips, or replicated"""
+        bits = ((vals.to(torch.int64) & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000  # uint32 bits as int32
+        mapper = None
+        if self.tp > 1:
+            mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(self.mesh)
+        host = ttnn.from_torch(
+            bits.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper
+        )
         ttnn.copy_host_to_device_tensor(host, t)
+
+    def set_token_mask(self, rows: dict) -> None:
+        """GLM53_DEVICE_GRAMMAR (MkHead mask, kernels/mk/topk.hpp MK_TOPK_MASK): the next head launch draws row s only
+        from the tokens rows[s] allows (vLLM's packed grammar bitmask: int32 words, bit j of word w allows token
+        32 w + j; words past the given ones, i.e. the TP padding of the vocabulary, are disallowed); every other row is
+        unconstrained. Written on the command queue ahead of the step; clear_token_mask() after it."""
+        h = self.head
+        if h.mask_flags is None:
+            raise RuntimeError("set_token_mask: the head was built without the vocab mask (GLM53_DEVICE_GRAMMAR=0)")
+        from models.autoports.zai_org_glm_5_3_flash.tt.sampling import mask_pages_host
+
+        words, flags = mask_pages_host(rows, h.tp, h.w)
+        self._write_u32(h.mask_pages, words, shard=True)
+        self._write_u32(h.mask_flags, flags, shard=False)
+        self._token_mask_set = True
+        self.counters["token_mask_steps"] = self.counters.get("token_mask_steps", 0) + 1
+
+    @property
+    def supports_token_mask(self) -> bool:
+        """the sampling head was built with the vocab mask (GLM53_DEVICE_GRAMMAR=1 and the device sampler)"""
+        return getattr(self.head, "mask_flags", None) is not None
+
+    def clear_token_mask(self) -> None:
+        """every row unconstrained again (the flags page only; ordered after the masked step on the command queue)"""
+        if self._token_mask_set:
+            self._write_u32(self.head.mask_flags, torch.zeros(1, 32, dtype=torch.int64), shard=False)
+            self._token_mask_set = False
 
     def _read_rng(self) -> torch.Tensor:
         """the device RNG page (chip 0: every chip draws identically) -> [32, 4] int64 (uint32 values)"""

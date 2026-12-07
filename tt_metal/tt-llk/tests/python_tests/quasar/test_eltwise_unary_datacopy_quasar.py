@@ -13,10 +13,12 @@ from helpers.llk_params import (
     BlocksCalculationAlgorithm,
     DataCopyType,
     DestAccumulation,
+    DestSync,
     PerfRunType,
     UnpackerEngine,
 )
 from helpers.param_config import (
+    DATACOPY_SHARED_INPUT_DIMENSIONS,
     calculate_edgecase_dest_indices,
     flat_axes,
     generate_dest_depth_input_dimensions,
@@ -52,6 +54,10 @@ from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
+# The shared sizes run on the tiles the WH/BH sweep uses (the 1-row tiles would make them 1000+ tiles),
+# once per format and Dest mode: srcA and Half sync are what that sweep exercises.
+SHARED_DIMENSION_TILES = [(16, 16), (16, 32), (32, 32)]
+
 
 def datacopy_dest_acc_modes(fmt: FormatConfig):
     """Dest widths a datacopy of *fmt* can run with."""
@@ -70,6 +76,7 @@ def generate_eltwise_unary_datacopy_combinations(
     is_perf=False,
     tile_sizes=SUPPORTED_TILE_SIZES,
     dimensions_fn=None,
+    shared_dimensions=False,
 ):
     """
     Generate eltwise_unary_datacopy combinations.
@@ -77,6 +84,7 @@ def generate_eltwise_unary_datacopy_combinations(
     Args: List of input-output format pairs
 
     *dimensions_fn* (dest_acc, dest_sync, tile_shape) overrides the reduced dimension set.
+    *shared_dimensions* adds the sizes the WH/BH sweep runs, for the tiles it runs them on.
 
     Returns: List of (format, dest_acc, data_copy_type, input_dimensions, dest_sync, edgecase_dest_index, tile_dimensions) tuples
     """
@@ -110,6 +118,18 @@ def generate_eltwise_unary_datacopy_combinations(
                                 sizing_dest_acc, dest_sync, tile_shape
                             )
                         )
+                        if (
+                            shared_dimensions
+                            and tile_dims in SHARED_DIMENSION_TILES
+                            and dest_sync == DestSync.Half
+                            and data_copy_type == DataCopyType.A2D
+                            and not in_fmt.is_mx_format()
+                        ):
+                            dimensions_list = dimensions_list + [
+                                dims
+                                for dims in DATACOPY_SHARED_INPUT_DIMENSIONS
+                                if dims not in dimensions_list
+                            ]
                         for dimensions in dimensions_list:
                             # calculate_edgecase_dest_indices returns dest_index = 0 when the
                             # matrix is larger than full dest
@@ -144,11 +164,15 @@ def generate_eltwise_unary_datacopy_combinations(
     return combinations
 
 
-DATACOPY_FORMATS = input_output_formats(
-    [
-        DataFormat.Float16_b,
-    ]
-) + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
+DATACOPY_FORMATS = (
+    input_output_formats(
+        [
+            DataFormat.Float16_b,
+        ]
+    )
+    + [InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32)]
+    + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
+)
 # Column names of the tuples ``generate_eltwise_unary_datacopy_combinations`` returns.
 DATACOPY_FLAT_NAMES = (
     "formats",
@@ -160,11 +184,12 @@ DATACOPY_FLAT_NAMES = (
     "tile_dimensions",
 )
 ALL_DATACOPY_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
-    DATACOPY_FORMATS
+    DATACOPY_FORMATS, shared_dimensions=True
 )
 PERF_DATACOPY_COMBINATIONS = generate_eltwise_unary_datacopy_combinations(
     DATACOPY_FORMATS,
     is_perf=True,
+    shared_dimensions=True,
 )
 
 # Float32 reaches SrcA as Tf32 (32-bit Dest) or Float16_b (16-bit Dest).

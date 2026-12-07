@@ -11,15 +11,18 @@ Those three travel together here rather than as switches on the base class.
 The adapter is merged on host in float32 and rounded to bfloat16 stochastically: its deltas are mostly
 below half a bfloat16 ulp of the weights, so a round-to-nearest merge would drop them.
 
-A Turbo file publishes no sampling contract in its header. The caller supplies the step count, and
-`num_inference_steps` counts sigma grid points, so a 4-forward adapter runs at 5 and an 8-forward one
-at 9. The model card's shift for the file goes in `video_shift`; the 768p variants were distilled at
-6 against the checkpoint's 12, and a wrong shift is a valid schedule over the wrong grid.
+A Turbo file publishes no sampling contract in its header. `num_inference_steps` counts sigma grid
+points and defaults to 5, the published 4-forward adapters; an 8-forward one runs at 9. The shifts
+default by task to the published 768p working points (`LIGHTX2V_SHIFTS`): video 6 for t2va/fl2va, the
+checkpoint's 12 for ref2va, audio 3. A wrong shift is a valid schedule over the wrong grid, so an adapter
+distilled elsewhere (the 544p FL2VA file, at video shift 12) needs `video_shift` or
+`MINIMAX_H3_VIDEO_SHIFT`.
 
 A HyperFlow file does publish a contract (see `hyperflow_minimax_h3`): its own sigma grid, and
-interval `(t, r)` conditioning through a second, adapted time embedder. The step count then comes
-from the file and any other is refused, except during warmup, whose output is discarded and which
-keeps its short schedule. Both time embedders are float32 on device and the file ships their adapters
+interval `(t, r)` conditioning through a second, adapted time embedder. `MiniMaxH3HyperFlowPipeline`
+takes such a file at the checkpoint's shifts and refuses a file without the contract. The step count
+then comes from the file and any other is refused, except during warmup, whose output is discarded and
+which keeps its short schedule. Both time embedders are float32 on device and the file ships their adapters
 in float32, so they are fused in float32 and never rounded to bfloat16.
 """
 
@@ -38,13 +41,17 @@ import ttnn
 
 from ...experimental.lora.h3_adapter_loader import h3_host_deltas, iter_h3_dense_edits, iter_h3_host_deltas
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
-from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
+from .hyperflow_minimax_h3 import MARKER_KEY, MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
 from .weights_minimax_h3 import LORA_PATH_ENV, resolve_adapter_settings
 
 #: Forward counts the published adapters were distilled for; `num_inference_steps` is one more.
 TURBO_NUM_FORWARDS = (4, 8)
+#: The published lightx2v adapters' grid: 4 forwards plus the terminal sigma.
+LIGHTX2V_NUM_GRID_POINTS = 5
+#: (video, audio) shift per task of the published 768p lightx2v adapters.
+LIGHTX2V_SHIFTS = {"t2va": (6.0, 3.0), "ref2va": (VIDEO_SHIFT, AUDIO_SHIFT)}
 
 #: A HyperFlow file's float32 targets: the base time embedder and the endpoint copy it adds.
 HYPERFLOW_HOST_PREFIXES = ("time_embedder.", "endpoint_time_embedder.")
@@ -79,12 +86,17 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         lora_strength: float = 1.0,
         **kwargs,
     ) -> None:
-        self.lora_path: Path = resolve_adapter_settings(
+        default_video_shift, default_audio_shift = self._default_shifts(kwargs.get("task", "t2va"))
+        settings = resolve_adapter_settings(
             lora_path=lora_path,
             lora_strength=lora_strength,
-            default_video_shift=VIDEO_SHIFT,
-            default_audio_shift=AUDIO_SHIFT,
-        ).lora_path
+            video_shift=kwargs.get("video_shift"),
+            audio_shift=kwargs.get("audio_shift"),
+            default_video_shift=default_video_shift,
+            default_audio_shift=default_audio_shift,
+        )
+        kwargs["video_shift"], kwargs["audio_shift"] = settings.video_shift, settings.audio_shift
+        self.lora_path: Path = settings.lora_path
         self.lora_strength = float(lora_strength)
         self._lora_digest = _file_digest(self.lora_path)
         # Stay None when the transformer loads from the weight cache, which skips `_read_safetensors`.
@@ -94,13 +106,20 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         self._time_embedder_states: dict[str, dict[str, torch.Tensor]] | None = None
         with safe_open(str(self.lora_path), framework="pt", device="cpu") as handle:
             metadata = handle.metadata()
-        video_shift, audio_shift = kwargs.get("video_shift"), kwargs.get("audio_shift")
         self.hyperflow = MiniMaxH3HyperFlow.from_adapter_metadata(
-            metadata,
-            video_shift=VIDEO_SHIFT if video_shift is None else float(video_shift),
-            audio_shift=AUDIO_SHIFT if audio_shift is None else float(audio_shift),
+            metadata, video_shift=settings.video_shift, audio_shift=settings.audio_shift
         )
+        # Before the weights load: a wrong adapter must fail in seconds, not after warmup.
+        self._check_adapter()
         super().__init__(**kwargs)
+
+    @classmethod
+    def _default_shifts(cls, task: str) -> tuple[float, float]:
+        """The (video, audio) shift the adapter was distilled at, when neither argument nor env sets one."""
+        return LIGHTX2V_SHIFTS.get(task, (VIDEO_SHIFT, AUDIO_SHIFT))
+
+    def _check_adapter(self) -> None:
+        """Refuse an adapter this pipeline does not serve; `self.lora_path` and `self.hyperflow` are set."""
 
     @classmethod
     def create_pipeline(
@@ -115,17 +134,19 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         **kwargs,
     ) -> MiniMaxH3TurboPipeline:
         """`lora_path`, `lora_strength`, `video_shift` and `audio_shift` fall back to `MINIMAX_H3_LORA_PATH`,
-        `MINIMAX_H3_LORA_STRENGTH`, `MINIMAX_H3_VIDEO_SHIFT` and `MINIMAX_H3_AUDIO_SHIFT`.
+        `MINIMAX_H3_LORA_STRENGTH`, `MINIMAX_H3_VIDEO_SHIFT` and `MINIMAX_H3_AUDIO_SHIFT`, then to the
+        adapter's own shifts for the task (`_default_shifts`).
 
         Everything else is `MiniMaxH3Pipeline.create_pipeline`'s.
         """
+        default_video_shift, default_audio_shift = cls._default_shifts(kwargs.get("task", "t2va"))
         settings = resolve_adapter_settings(
             lora_path=lora_path,
             lora_strength=lora_strength,
             video_shift=video_shift,
             audio_shift=audio_shift,
-            default_video_shift=VIDEO_SHIFT,
-            default_audio_shift=AUDIO_SHIFT,
+            default_video_shift=default_video_shift,
+            default_audio_shift=default_audio_shift,
         )
         if settings.lora_path is None:
             raise ValueError(f"the Turbo pipeline needs an adapter: pass lora_path= or set {LORA_PATH_ENV}")
@@ -141,12 +162,10 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
 
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
         """`num_inference_steps=None` takes a HyperFlow adapter's own grid; a plain Turbo adapter
-        publishes none, so it keeps the base pipeline's default."""
-        if num_inference_steps is None and self.hyperflow is not None:
-            num_inference_steps = self.hyperflow.num_grid_points
-        if num_inference_steps is not None:
-            kwargs["num_inference_steps"] = num_inference_steps
-        return super().__call__(prompt, **kwargs)
+        publishes none, so it runs the published adapters' `LIGHTX2V_NUM_GRID_POINTS`."""
+        if num_inference_steps is None:
+            num_inference_steps = LIGHTX2V_NUM_GRID_POINTS if self.hyperflow is None else self.hyperflow.num_grid_points
+        return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _dit_weight_mode(self) -> str:
         return f"{super()._dit_weight_mode()}_{self.lora_path.stem}_{self._lora_digest[:12]}_x{self.lora_strength!r}"
@@ -281,4 +300,26 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         return self.hyperflow.endpoints(scheduler.sigmas), self.hyperflow.endpoints(audio_scheduler.sigmas)
 
 
-__all__ = ["HYPERFLOW_HOST_PREFIXES", "TURBO_NUM_FORWARDS", "MiniMaxH3TurboPipeline"]
+class MiniMaxH3HyperFlowPipeline(MiniMaxH3TurboPipeline):
+    """`MiniMaxH3TurboPipeline` for a HyperFlow adapter only, at the checkpoint's shifts (12 / 3), which
+    the adapter's header asserts."""
+
+    @classmethod
+    def _default_shifts(cls, task: str) -> tuple[float, float]:
+        return VIDEO_SHIFT, AUDIO_SHIFT
+
+    def _check_adapter(self) -> None:
+        if self.hyperflow is None:
+            raise ValueError(
+                f"{self.lora_path} is not a HyperFlow adapter (no `{MARKER_KEY}` header); use the Turbo pipeline"
+            )
+
+
+__all__ = [
+    "HYPERFLOW_HOST_PREFIXES",
+    "LIGHTX2V_NUM_GRID_POINTS",
+    "LIGHTX2V_SHIFTS",
+    "TURBO_NUM_FORWARDS",
+    "MiniMaxH3HyperFlowPipeline",
+    "MiniMaxH3TurboPipeline",
+]

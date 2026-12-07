@@ -24,7 +24,8 @@ FREE_CHUNKS:
     bar alone misses after gate 2).
   - Negative controls: the checks against wiring faults computed on CPU (pass 2 on another layer's weights; gate 2
     with gate 1's weights or reading x0; gate 1 reading its pass output) must fail, or they could not see them.
-  - The device schedule equals the reference schedule, and the first forward makes the expected sparse-KV pushes.
+  - The device schedule equals the reference schedule, and the first forward makes the expected sparse-KV
+    dispatches.
 
 * The model-level bar over the whole context (``stack_floor.py``): per-site and free-running stream bars.
 
@@ -340,7 +341,7 @@ def loop_accuracy(config, weights, dev: dict) -> list[str]:
 @pytest.mark.timeout(0)
 def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_links):
     """The looped stack's accuracy (module docstring). First the step checks (``loop_accuracy``) on the first chunk's
-    rows < ROWS, the schedule and the first forward's sparse-KV pushes; any failure there fails the test.
+    rows < ROWS, the schedule and the first forward's sparse-KV dispatches; any failure there fails the test.
 
     Then the model-level bar: the tier-1 looped stack runs free on device (each step fed the device's previous output)
     over one slot's prompt in FREE_CHUNKS, against ``glm54_stack_reference`` on the same weights and tokens, chunked
@@ -379,10 +380,10 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
 
     steps = step_names(config)
     device = {name: [] for name in ["embed", *steps]}
-    planner = transformer.layers[config.loop_first_layer].mla._push
-    pushes = None
+    planner = transformer.layers[config.loop_first_layer].mla._dispatch
+    sends = None
     for start, end in FREE_CHUNKS:
-        before = dict(planner.pushes)
+        before = dict(planner.dispatches)
         padded = torch.zeros(CHUNK, dtype=torch.int64)
         padded[: end - start] = tokens[start:end]
         tt_tokens = ttnn.from_torch(
@@ -408,8 +409,8 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
             index_kv_cache=index_kv_cache,
         )
         ttnn.synchronize_device(mesh_device)
-        if pushes is None:
-            pushes = {k: planner.pushes[k] - before.get(k, 0) for k in ("ALL", "PREFIX", "REST")}
+        if sends is None:
+            sends = {k: planner.dispatches[k] - before.get(k, 0) for k in ("ALL", "PREFIX", "REST")}
         positions = rotated_chunk_positions(start, sp, chunk_local)
         offsets = torch.tensor([positions[c][r] - start for c in range(sp) for r in range(chunk_local)])
         for name in device:
@@ -423,11 +424,11 @@ def test_glm54_stack_free_running_on_device(mesh_device, device_params, num_link
 
     # --- the step checks, first chunk, rows < ROWS: hard failures.
     step_failures = []
-    # Sparse-KV pushes per forward of the FFSF stack (loop L1..L2, L2 reuses L1's top-k): pass 1's L1 pre-sends L2's
-    # prefix and L2 pushes the rest; pass 2's L1 pushes all its rows and pre-sends L2's bank A, L2 pushes
+    # Sparse-KV dispatches per forward of the FFSF stack (loop L1..L2, L2 reuses L1's top-k): pass 1's L1 pre-sends
+    # L2's prefix and L2 receives the rest; pass 2's L1 receives all its rows and pre-sends L2's bank A, L2 receives
     # its ring rows. Without the pass-2 pre-send it would be ALL 2, PREFIX 1, REST 1.
-    if pushes != {"ALL": 1, "PREFIX": 2, "REST": 2}:
-        step_failures.append(f"sparse-KV pushes per forward {pushes}, expected ALL 1, PREFIX 2, REST 2")
+    if sends != {"ALL": 1, "PREFIX": 2, "REST": 2}:
+        step_failures.append(f"sparse-KV dispatches per forward {sends}, expected ALL 1, PREFIX 2, REST 2")
     step_failures += loop_accuracy(config, weights, {k: v[:ROWS] for k, v in device.items()})
     assert not step_failures, step_failures
 

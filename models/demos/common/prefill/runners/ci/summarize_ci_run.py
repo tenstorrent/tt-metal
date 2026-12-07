@@ -17,14 +17,18 @@ _CHUNK_RETIRE = re.compile(
 )
 # One entry of a CHUNK_RETIRE line's layers= field: layers [a, b) acked t ms after the chunk's first ack.
 _LAYER_ACK = re.compile(r"(\d+)-(\d+)@([\d.]+)")
-# A runner rank's start-up line: the layers [lo, hi) its pipeline stage owns.
-_RANK_LAYERS = re.compile(r"\[pp rank (\d+)/(\d+)\] .*?layers=\[(\d+), (\d+)\)")
+# A runner rank's start-up line: its pipeline stage (when logged) and the layers [lo, hi) that stage owns. A stage can
+# span several ranks (a [RING,RING] seam stage runs on two hosts, one rank each), all logging the same layers.
+_RANK_LAYERS = re.compile(r"\[pp rank (\d+)/(\d+)\] (?:stage=(\d+)/(\d+) )?.*?layers=\[(\d+), (\d+)\)")
 # A stage whose acks are closer than this apart (median gap) acked as a batch, not layer by layer: the producer
 # drains a batch in well under a millisecond, while a layer takes several.
 _MIN_LAYER_ACK_GAP_S = 0.5e-3
-# Each runner rank's start-up line (prefill_runner.py).
+# Each runner rank's start-up line (prefill_runner.py). A looped model's rank also logs the pass positions [plo, phi)
+# it runs, which can exceed its layers (a layer run in several loop passes).
 _RANK_SETUP = re.compile(
-    r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
+    r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] (?:stage=(?P<stage>\d+)/(?P<stages>\d+) host_rank=\d+ )?"
+    r"mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
+    r"(?:passes=\[(?P<plo>\d+), (?P<phi>\d+)\) loop_passes=\([\d, ]*\) )?"
     r"layers=\[(?P<lo>\d+), (?P<hi>\d+)\) .*?chunk_size=(?P<chunk>\d+) forward_chunks=(?P<cpf>\d+) "
     r"max_seq_len=\d+ num_users=(?P<users>\d+) "
     r"sp=(?P<sp>\d+) tp=(?P<tp>\d+) sp_axis=(?P<axis>\d+) traced=(?P<traced>[01])"
@@ -346,17 +350,40 @@ def _stage_metrics(records, stages, notes, chunk_size, probe_chunks=None):
 
 
 def _stage_ranges(root):
-    """Each pipeline stage's layers [lo, hi), in stage order; [] unless every runner rank logged them, or for a
-    looped model: a rank's loop passes ack under ids other than its layers (pass_schedule.loop_ack_id)."""
+    """Each pipeline stage's layers [lo, hi), in stage order, once per stage; [] unless every runner rank logged them,
+    or for a looped model: a rank's loop passes ack under ids other than its layers (pass_schedule.loop_ack_id).
+
+    A stage run by several ranks (a [RING,RING] seam stage: two hosts, one rank each) is one stage: its ranks log the
+    same layers, and timing it once per rank would count its work twice. The rank line's stage= groups them; without
+    it, ranks in a row with the same layers are one stage (two stages never own the same layers)."""
     ranks, num_ranks = {}, 0
     for line in _iter_lines(root):
         m = _RANK_LAYERS.search(line)
         if m:
             if " passes=[" in line:
                 return []
-            ranks[int(m[1])] = (int(m[3]), int(m[4]))
+            stage = (int(m[3]), int(m[4])) if m[3] is not None else None
+            ranks[int(m[1])] = (stage, int(m[5]), int(m[6]))
             num_ranks = int(m[2])
-    return [ranks[r] for r in range(num_ranks)] if sorted(ranks) == list(range(num_ranks)) else []
+    if sorted(ranks) != list(range(num_ranks)):
+        return []
+    tagged = [stage is not None for stage, _lo, _hi in ranks.values()]
+    if any(tagged) and not all(tagged):
+        return []  # (some rank lines name their stage and some do not: no stage split to trust)
+    if all(tagged):
+        seen, declared = {}, {stage[1] for stage, _lo, _hi in ranks.values()}
+        for stage, lo, hi in ranks.values():
+            if seen.setdefault(stage[0], (lo, hi)) != (lo, hi):
+                return []  # (a stage's ranks disagree on its layers)
+        if len(declared) != 1 or sorted(seen) != list(range(declared.pop())):
+            return []  # (the ranks disagree on the stage count, or a declared stage has no rank)
+        return [seen[k] for k in sorted(seen)]
+    out = []
+    for r in range(num_ranks):
+        _stage, lo, hi = ranks[r]
+        if not out or out[-1] != (lo, hi):
+            out.append((lo, hi))
+    return out
 
 
 def _stage_timing(acks, stages):
@@ -364,8 +391,11 @@ def _stage_timing(acks, stages):
 
     Working ms is the stage's first to last layer ack, scaled to all its layers (the first ack's layers count at the
     others' average). Both acks come from the stage's own layers, so a queue in front of it or a busy stage after it
-    does not move them. Only the trunk layers count (an MTP level's acks are outside every stage). NaN when the acks
-    do not show when the stage started: acked as a batch, or in one ack."""
+    does not move them. NaN when the acks do not show when the stage started: acked as a batch, or in one ack.
+
+    The last stage's time also covers its auxiliary tail: acks past the last trunk layer (an MTP level, which acks
+    once per decode level; a DFlash tail), from the trunk's last ack to the tail's last ack, counted once whatever the
+    number of tail acks. Its ms a layer in the per-stage table therefore divides trunk plus tail by the trunk layers."""
     out = []
     for lo, hi in stages:
         own = [(a, b, t) for a, b, t in acks if lo <= a < hi]
@@ -378,6 +408,11 @@ def _stage_timing(acks, stages):
         spread = hi - lo > first_layers and statistics.median(gaps) >= _MIN_LAYER_ACK_GAP_S
         work = (times[-1] - first) * (hi - lo) / (hi - lo - first_layers) * 1000.0 if spread else math.nan
         out.append((work, times[-1]))
+    # The auxiliary tail (see above) is the last stage's work too: trunk's last ack -> tail's last ack, once.
+    tail = [t for a, _b, t in acks if a >= stages[-1][1]]
+    if out and tail and max(tail) > out[-1][1]:
+        work, last = out[-1]
+        out[-1] = (work + (max(tail) - last) * 1000.0, max(tail))
     return out
 
 
@@ -430,11 +465,20 @@ def _setup_from_logs(root):
     if not ranks:
         return ""
     g = ranks[min(ranks)]
+    # (once per stage: a stage's ranks own the same layers; a log without stage= groups ranks by their layers. A
+    # looped stage counts the pass positions it runs.)
+    per_stage = {}
+    for _, r in sorted(ranks.items()):
+        lo, hi = (int(r["plo"]), int(r["phi"])) if r["plo"] is not None else (int(r["lo"]), int(r["hi"]))
+        key = int(r["stage"]) if r["stage"] is not None else (lo, hi)
+        per_stage.setdefault(key, hi - lo)
+    counts = list(per_stage.values())
+    num_stages = int(g["stages"]) if g.get("stages") is not None else len(per_stage)
+    on_ranks = f" on {g['ranks']} ranks" if str(num_stages) != g["ranks"] else ""  # (seam stages: more ranks)
     stages = (
-        f"{g['ranks']} stage{'s' if g['ranks'] != '1' else ''} x [{g['rows']},{g['cols']}]"
+        f"{num_stages} stage{'s' if num_stages != 1 else ''}{on_ranks} x [{g['rows']},{g['cols']}]"
         f" (SP{g['sp']} on mesh axis {g['axis']}, TP{g['tp']})"
     )
-    counts = [int(r["hi"]) - int(r["lo"]) for _, r in sorted(ranks.items())]
     layers = f"{sum(counts)} layers" + (f" as {'+'.join(map(str, counts))}" if len(counts) > 1 else "")
     if len(ranks) < int(g["ranks"]):
         layers += f" ({len(ranks)} of {g['ranks']} ranks reported)"
@@ -507,10 +551,22 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
         # against the time of a 2-chunk tail forward. One chunk per forward leaves lo and hi as they are.
         lo = max((i for i in forward_ends if i <= lo), default=forward_ends[0])
         hi = min((i for i in forward_ends if i >= hi), default=forward_ends[-1])
-        if hi <= lo:  # both ends on one forward end (the first probe, cpf > window): take a neighbour
-            later = [i for i in forward_ends if i > lo]
+        # Every window must hold at least min_fwds retire intervals. Unpacked, one interval is a chunk and a
+        # window clipped at the request's edge still holds four. Packed, a clipped window can hold a single
+        # forward (the first probe: chunks 3 -> 7; the last: 403 -> 407 at 4 a forward), so one slow
+        # interval, such as the first forward after pipeline fill, sets the probe. Widen it away from the
+        # edge to two forwards, as many as an interior window holds at up to 4 chunks a forward (wider packing
+        # can widen interior windows too). A request of two forwards has one interval, and reports it.
+        min_fwds = 2 if cpf > 1 else 1
+        while sum(1 for i in forward_ends if lo < i <= hi) < min_fwds:
+            later = [i for i in forward_ends if i > hi]
             earlier = [i for i in forward_ends if i < lo]
-            lo, hi = (lo, later[0]) if later else ((earlier[-1], lo) if earlier else (lo, hi))
+            if later:
+                hi = later[0]
+            elif earlier:
+                lo = earlier[-1]
+            else:
+                break
         if hi - lo < 1 or end[hi] <= end[lo]:
             out.append(f"  throughput {lbl:>14} (chunk {d:>3}): {'-':>12}")
             continue
@@ -579,6 +635,30 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
             )
         else:
             out.append(f"  latency    {lbl:>14} (chunk {d:>3}): {ms(latency, '.3f'):>12} ms")
+    rec["stages"] = [list(r) for r in stages]
+    if measured and probe_list:
+        # (the balance view: each stage's time a chunk at every probe; ms a layer and share at the deepest probe)
+        deep = probe_list[-1][0]
+        out.append(f"per stage (ms a chunk; ms/layer and share of chunk_time at {deep}):")
+        out.append(
+            f"  {'stage':>5} {'layers':>10} {'n':>3} "
+            + " ".join(f"{lbl:>9}" for lbl, _d in probe_list)
+            + f" {'ms/layer':>9} {'share':>6}"
+        )
+        for k, (lo, hi) in enumerate(stages):
+            vals = [rec["stage_ms"][lbl][k] for lbl, _d in probe_list]
+            last, total = vals[-1], rec["chunk_time_ms"][deep]
+            share = f"{100 * last / total:5.1f}%" if math.isfinite(last) and math.isfinite(total) and total else "n/a"
+            out.append(
+                f"  {k:>5} {f'[{lo}, {hi})':>10} {hi - lo:>3} "
+                + " ".join(f"{ms(v, '.1f'):>9}" for v in vals)
+                + f" {ms(last / (hi - lo) if hi > lo else math.nan, '.2f'):>9} {share:>6}"
+            )
+        if any(a >= stages[-1][1] for span in spans for a, _b, _t in span[3]):
+            out.append(
+                f"  (stage {len(stages) - 1} includes its auxiliary tail, the acks past layer {stages[-1][1]}: an MTP "
+                "level / DFlash tail; its ms/layer divides that by its trunk layers)"
+            )
 
 
 def main():

@@ -284,7 +284,7 @@ NOT_REFERENCE_SOURCES = (
     f"{_DSP}/tt/mla/mla.py",
     f"{_DSP}/tt/mla/mla_config.py",
     f"{_DSP}/tt/mla/rope.py",
-    f"{_DSP}/tt/mla/sparse_kv_push.py",
+    f"{_DSP}/tt/mla/sparse_kv_dispatch.py",
     f"{_DSP}/tt/mla/utils.py",
     f"{_DSP}/tt/moe/init_helpers.py",
     f"{_DSP}/tt/tt_ccl.py",
@@ -293,7 +293,8 @@ NOT_REFERENCE_SOURCES = (
     f"{_DSP}/utils/kv_cache_utils.py",
     f"{_DSP}/utils/weight_cache_dump.py",
     f"{_DSP}/tests/glm54/accuracy.py",
-    f"{_DSP}/tests/kda/kda_test_utils.py",
+    f"{_DSP}/tests/measure/__init__.py",
+    f"{_DSP}/tests/measure/accuracy.py",
 )
 
 

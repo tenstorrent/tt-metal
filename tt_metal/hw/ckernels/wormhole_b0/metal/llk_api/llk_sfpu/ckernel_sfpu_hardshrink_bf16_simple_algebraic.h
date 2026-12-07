@@ -31,7 +31,7 @@ inline void simple_wh_gated_row_tail() {
     TTI_SFP_STOCH_RND(
         sfpi::SFPSTOCHRND_RND_EVEN,
         0,
-        ckernel::p_sfpu::LREG0,
+        ckernel::p_sfpu::LCONST_0,
         ckernel::p_sfpu::LREG2,
         ckernel::p_sfpu::LREG2,
         sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);            // 19

@@ -276,6 +276,9 @@ Tensor gather_dispatch(
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const bool use_codegen) {
+    // The native row-major path reads the buffer alignment from the input's device before the device op's own
+    // validation runs.
+    TT_FATAL(input_tensor.device() != nullptr, "gather requires an allocated device tensor");
     // Every route's writers re-read input and index pages while output pages are being written:
     // native's SingleRowMultiCore and both of codegen's row-splitting factories spread a single row
     // across cores, so one core's reads race another's writes as soon as an operand and the
@@ -411,6 +414,7 @@ Tensor gather_dispatch(
         auto interleaved_same_buffer_type = [](const tt::tt_metal::MemoryConfig& mc) {
             return tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, mc.buffer_type());
         };
+        const auto& device = *padded_input_tensor.device();
         const bool output_is_sharded = optional_output_tensor_value.has_value()
                                            ? optional_output_tensor_value->is_sharded()
                                            : memory_config_value.is_sharded();
@@ -427,20 +431,20 @@ Tensor gather_dispatch(
             } else {
                 native_memory_config = output_spec.memory_config();
             }
-            if (has_subaligned_shard_row(output_spec.memory_config(), output_elem_size) ||
-                needs_interleaved_row_staging(output_spec)) {
+            if (has_subaligned_shard_row(device, output_spec.memory_config(), output_elem_size) ||
+                needs_interleaved_row_staging(device, output_spec)) {
                 rerouted_output_memory_config = output_spec.memory_config();
                 native_memory_config = interleaved_same_buffer_type(output_spec.memory_config());
                 native_output_tensor = std::nullopt;
             }
         }
-        if (has_subaligned_shard_row(padded_input_tensor.memory_config(), padded_input_tensor.element_size()) ||
-            needs_interleaved_row_staging(padded_input_tensor.tensor_spec())) {
+        if (has_subaligned_shard_row(device, padded_input_tensor.memory_config(), padded_input_tensor.element_size()) ||
+            needs_interleaved_row_staging(device, padded_input_tensor.tensor_spec())) {
             padded_input_tensor = ttnn::to_memory_config(
                 padded_input_tensor, interleaved_same_buffer_type(padded_input_tensor.memory_config()));
         }
-        if (has_subaligned_shard_row(padded_index_tensor.memory_config(), padded_index_tensor.element_size()) ||
-            needs_interleaved_row_staging(padded_index_tensor.tensor_spec())) {
+        if (has_subaligned_shard_row(device, padded_index_tensor.memory_config(), padded_index_tensor.element_size()) ||
+            needs_interleaved_row_staging(device, padded_index_tensor.tensor_spec())) {
             padded_index_tensor = ttnn::to_memory_config(
                 padded_index_tensor, interleaved_same_buffer_type(padded_index_tensor.memory_config()));
         }

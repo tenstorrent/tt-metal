@@ -30,7 +30,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import (
     glm_5_4_hf_config,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import nrmse
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import nrmse
 
 # --- config ---------------------------------------------------------------------------------------------------
 
