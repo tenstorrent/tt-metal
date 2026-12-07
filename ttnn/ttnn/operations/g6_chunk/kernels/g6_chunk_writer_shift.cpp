@@ -43,6 +43,46 @@ void assemble(uint32_t dst, uint32_t tile_a, uint32_t tile_b, uint32_t s) {
                 g6_chunk::l1_copy(dst + elem_index(r, c0) * es, src + elem_index(srr, c0) * es, 16 * es);
             }
         }
+    } else if constexpr (es == 2) {
+        // Word-wise: output word j of row r holds elements (2j, 2j+1) = virtual source elements
+        // (s+2j, s+2j+1) of the row [A f_lo | A f_hi | B f_lo | B f_hi] (4 face rows of 8 words).
+        // The 17 source words a row needs are loaded first (plain loads, several in flight),
+        // then 16 words are stored: as-is for even s, funnel-shifted by 16 bits for odd s.
+        const uint32_t w_base = s >> 1;
+        const uint32_t odd = s & 1u;
+        for (uint32_t r = 0; r < 32; ++r) {
+            const uint32_t f = (r >> 4) << 1;
+            const uint32_t roff = (r & 15u) << 4;
+            const uint32_t lo = (f * 256 + roff) * 2;
+            const uint32_t hi = ((f + 1) * 256 + roff) * 2;
+            const uint32_t* blk[4] = {
+                reinterpret_cast<const uint32_t*>(tile_a + lo),
+                reinterpret_cast<const uint32_t*>(tile_a + hi),
+                reinterpret_cast<const uint32_t*>(tile_b + lo),
+                reinterpret_cast<const uint32_t*>(tile_b + hi)};
+            uint32_t v[17];
+#pragma GCC unroll 17
+            for (uint32_t j = 0; j < 17; ++j) {
+                const uint32_t w = w_base + j;
+                v[j] = (w < 32) ? blk[w >> 3][w & 7u] : 0;
+            }
+            auto* d_lo = reinterpret_cast<uint32_t*>(dst + lo);
+            auto* d_hi = reinterpret_cast<uint32_t*>(dst + hi);
+            if (odd) {
+#pragma GCC unroll 8
+                for (uint32_t j = 0; j < 8; ++j) {
+                    d_lo[j] = (v[j] >> 16) | (v[j + 1] << 16);
+                    d_hi[j] = (v[j + 8] >> 16) | (v[j + 9] << 16);
+                }
+            } else {
+#pragma GCC unroll 8
+                for (uint32_t j = 0; j < 8; ++j) {
+                    d_lo[j] = v[j];
+                    d_hi[j] = v[j + 8];
+                }
+            }
+        }
+        g6_chunk::copy_fence();
     } else {
         for (uint32_t r = 0; r < 32; ++r) {
             uint32_t c = 0;

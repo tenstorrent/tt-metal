@@ -74,3 +74,46 @@
 - **Golden test progress**: 11/11 passing (`EVAL_CAPTURE_L1=0`). Unit dir 47/47.
 - **Issues encountered**: None. The read-trid window (L4) was not tried: it is issue-side, the reader is not the binding half, and the sibling op measured it flat.
 - **Tests added**: `test_g6_chunk_perf_sweep.py` covers a knob-sweep and bit-exact check over all knobs (env `G6_SWEEP` / `G6_CASES`), plus the stock `ttnn.chunk` incumbent bench.
+
+## Refinement 2 — g6_chunk answers every ttnn.chunk call itself
+- Date: 2026-12-07
+- What was done:
+  - **Black-box contract of `ttnn.chunk`** (binding `(input_tensor, chunks: int, dim: int)`, no output-tensor arguments), probed and reproduced:
+    - pieces as torch.chunk; `N_d == 0` → `[]`; other zero-volume shapes → empty pieces, no program; `P == 1` → `[x]`;
+    - `dim == -(rank+1)` → views of x itself (count = chunks of the last dim); `dim < -(rank+1)` or `dim >= rank` → RuntimeError; `chunks == 0` → RuntimeError; negative / non-int `chunks`, non-int `dim` → TypeError; host tensor → RuntimeError;
+    - TILE cut inside a tile: bfloat8_b pieces whose start is not tile-aligned come back **bfloat16**; rank-1 bfloat8_b TILE → every piece bfloat16; bfloat4_b / uint8 cut inside a tile (and every rank-1 bfloat4_b / uint8 TILE) → RuntimeError; sharded TILE cut inside a tile → RuntimeError;
+    - sharded x → pieces sharded on the same grid / strategy / orientation with the shard re-derived per piece (`ceil(extent / cores along the sharded axis)`, tile-rounded for TILE).
+  - **SUPPORTED** widened to every dtype (bf16, fp32, bfp8, bfp4, int32, uint32, uint16, uint8), TILE + ROW_MAJOR, DRAM/L1 interleaved and L1/DRAM height/width/block sharded, all three alignments, any rank ≥ 1. `validate()` reproduces the stock error kinds (`ChunkArgumentTypeError(TypeError, ValueError)`, `ChunkRuntimeError(RuntimeError, ValueError)`).
+  - **Reused**: the Phase-0 page-permutation reader/writer, generalized as regime `page_route` (any rank; TILE / ROW_MAJOR page grid incl. width-sharded row segments; aligned page size as a CT arg instead of the CB tile size; a separate last-piece TensorAccessor CT set for sharded pieces).
+  - **Added**: regime `row_split` (ROW_MAJOR cut on the last dim: same reader, new `g6_chunk_writer_rows.cpp` writes each row's segments, gathering misaligned ones through a scratch ring with word funnel-shift copies) and regime `tile_shift` (TILE cut inside a tile: `g6_chunk_reader_shift.cpp` stages the 1–2 source tiles per output tile, `g6_chunk_writer_shift.cpp` merges them into the shifted tile with word copies; bfloat8_b pairs converted to bfloat16 by a `copy` helper compute kernel). Still one program per call; no native ttnn op, no host upload.
+  - **Perf levers** (measured, kept): L1-sharded x runs on its own shard cores (0.37× → 1.65× vs stock); unrolled word / funnel-shift L1 copies (tile_shift W 0.93× → 2.14×, bfp8 0.80× → 1.74×, row gather 0.60× → 1.65×); page_route block clamp `min(BLOCK_TILES, ceil(core_pages_max / CB_DEPTH_BLOCKS))` so short per-core ranges still pipeline (L1 fp32 0.94× → 1.18×; c1/c2 unchanged, block stays 16).
+- **A/B vs stock** (device kernel time, median of 11 calls per side in the same session; stock = sum of its ops per call; `test_g6_chunk_ab_bench.py` + `ab_summary.py`):
+
+  | Case | Stock ops/call | Stock µs | g6 µs | Speedup |
+  |---|---|---|---|---|
+  | c1 (1,1,512,18432) c2 d-1 | 2 | 101.1 | 86.3 | 1.17× |
+  | c3 (1,1,32,2560) | 2 | 2.37 | 1.41 | 1.68× |
+  | TILE rank-5 batch cut | 3 | 34.4 | 30.2 | 1.14× |
+  | TILE fp32 L1 H cut ×4 | 4 | 9.84 | 8.33 | 1.18× |
+  | RM batch cut (8,512,1024) | 2 | 41.0 | 39.3 | 1.04× (tie band) |
+  | TILE L1 height-sharded W cut | 2 | 5.59 | 3.38 | 1.65× |
+  | tile_shift W (1,1,512,18432) c5 | 13 | 1086 | 508 | 2.14× |
+  | tile_shift H (1,1,1000,4096) c3 | 7 | 294 | 138 | 2.13× |
+  | tile_shift bfp8 W (1,1,512,4096) c3 | 7 | 152.6 | 87.7 | 1.74× |
+  | tile_shift fp32 (64,100) c3 | 7 | 32.2 | 13.7 | 2.36× |
+  | row_split aligned (1,1,512,18432) c2 | 2 | 124.0 | 117.5 | 1.06× (tie band) |
+  | row_split gather (1,1,512,18432) c5 | 5 | 337.6 | 204.2 | 1.65× |
+  | row_split fp32 L1 tiny (test_chunk form) | 4 | 3.79 | 0.80 | 4.75× |
+  | rank-1 fp32 L1 (50,) c7 | 7 | 3.72 | 0.72 | 5.14× |
+
+  No case is slower than stock. Ties (inside ~6%): RM batch cut, row_split aligned — both are DRAM-bound page/row copies where stock is also a near-bandwidth copy.
+- **Accuracy achieved**: bit-exact against `ttnn.chunk` (PCC = 1.0, relative RMS = 0) on every case of `test_g6_chunk_ttnn_calls.py` (275 cases: dtypes × layouts × cuts, ranks 1–6, DRAM/L1, height/width/block sharded incl. DRAM width-sharded and COL_MAJOR, zero volume, odd arguments, host tensor) and on c1/c2/c3.
+- **Golden test progress**: 11/11 passing (`EVAL_CAPTURE_L1=0`). Unit dir: test_g6_chunk.py 14, ttnn_calls 275, precision baseline, perf bench/sweep, A/B bench — all green.
+- **ttnn's own tests with the op switched in** (`-p tests.ttnn.unit_tests.operations.g6_chunk.g6_chunk_shim`, no fallback): base_functionality/test_chunk.py (20) + eltwise/test_ternary.py::test_ternary_addcmul_cache_hit_refreshes_operand_addresses — 21 passed, 42 calls answered, 0 refused.
+- **Issues encountered**:
+  - Two Phase-0 unit tests encoded refusals this refinement must lift; updated: `dim_minus5` (stock answers `dim = -(rank+1)` with views → new `test_g6_chunk_dim_minus_rank_minus1`; the error case is now `dim = -6`) and `test_g6_chunk_refuses_non_aligned` → `test_g6_chunk_non_aligned` (bit-exact answer).
+  - `get_tile_size(cb)` returns the format's tile size, not a ROW_MAJOR page size → page sizes now travel as CT args.
+  - The profiler drops device data when one `--profile` run holds too many ops; the A/B bench is run a few cases at a time.
+  - **Remaining gaps vs "every call"** (follow-up Refinement 2b): `P > MAX_PIECES = 256` pieces (piece addresses are writer common RT args; stock answers), a ROW_MAJOR row whose double-buffered staging exceeds the L1 budget (≈ 650 KB rows), and an nd-sharded memory config with no 2D shard spec. All three raise RuntimeError today.
+  - `dim` keeps its Phase-0 default `0` (stock requires `dim`; frozen public API, a superset).
+- **Tests added**: `test_g6_chunk_ttnn_calls.py` (A/B correctness vs `ttnn.chunk`), `test_g6_chunk_ab_bench.py` + `ab_summary.py` (device-time A/B), `g6_chunk_shim.py` (pytest plugin switching `ttnn.chunk` to g6_chunk and counting refusals).

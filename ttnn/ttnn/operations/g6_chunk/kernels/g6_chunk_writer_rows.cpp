@@ -55,13 +55,20 @@ void kernel_main() {
     const uint32_t scratch_base = get_write_ptr(cb_scratch);
     uint32_t scratch_slot = 0;
 
-    // Gather elements [e0, e0 + n) of the staged row at row_base into dst (local L1 copy).
+    // Gather elements [e0, e0 + n) of the staged row at row_base into dst (local L1 copy). A
+    // word-aligned dst takes word (funnel-shift) copies rounded up to 4 bytes — the overrun
+    // stays inside the scratch slot, and a later run overwrites it.
     auto gather = [&](uint32_t dst, uint32_t row_base, uint32_t e0, uint32_t n) {
         while (n > 0) {
             const uint32_t j = e0 / pw_in;
             const uint32_t off = e0 - j * pw_in;
             const uint32_t run = (pw_in - off) < n ? (pw_in - off) : n;
-            g6_chunk::l1_copy(dst, row_base + j * in_stride + off * es, run * es);
+            const uint32_t src = row_base + j * in_stride + off * es;
+            if ((dst & 3u) == 0) {
+                g6_chunk::l1_copy_round4(dst, src, run * es);
+            } else {
+                g6_chunk::l1_copy(dst, src, run * es);
+            }
             dst += run * es;
             e0 += run;
             n -= run;

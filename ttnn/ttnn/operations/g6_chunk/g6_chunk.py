@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""g6_chunk — ttnn.chunk(x, chunks, dim) as one device program.
+"""g6_chunk — the ttnn.chunk op, chunk(x, chunks, dim), as one device program.
 
 Answers every call ttnn.chunk answers, with the same result (values, shape, padded shape,
 dtype, layout, memory config, number and order of outputs), and raises the same kind of error

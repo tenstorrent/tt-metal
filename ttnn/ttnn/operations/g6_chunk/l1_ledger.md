@@ -45,3 +45,26 @@ Totals per tier:
 | c3 | 163840 + 163840 = 327680 B | 0 | as c1 |
 
 > Cheapest-traffic split considered: flat input-page ranges, with a delta of 0 bytes on every tier against the minimum (x once, each piece once). Implemented: the same split, so the implemented split is the cheapest. No traffic-motivated deferral exists. The only `deferred` regime row, the L1 piece-address table for P > MAX_PIECES, has the same traffic.
+
+## Refinement 2 — regimes row_split and tile_shift (and page_route generalized)
+
+`page_route` keeps the single `cb_page_stage` above; its page is now x's *aligned* page (a TILE page, a ROW_MAJOR row, or a width/block-sharded row segment) and `block_tiles = min(BLOCK_TILES, ceil(core_pages_max / CB_DEPTH_BLOCKS))` so even a short per-core range gets ≥ 2 pipelined blocks. For an L1-sharded x the program spans x's shard cores (`work_grid`), so the reads and the pieces' writes are core-local.
+
+| CB | Regime | Capacity (pages) | Page | Producer | Consumer | Lifetime | Shares with / why not |
+|----|--------|------------------|------|----------|----------|----------|-----------------------|
+| `cb_page_stage` (0) | row_split | `CB_DEPTH_BLOCKS * block_rows * n_pin`, `block_rows = max(1, min(rows_per_core, ROW_BLOCK_BYTES // (n_pin * in_stride)))` | x aligned page (row or shard-row) | reader (unchanged `g6_chunk_reader.cpp`) | writer_rows | program | None: the only staged input; double-buffered for read/write overlap. |
+| `cb_scratch` (1) | row_split | `SCRATCH_SLOTS` × `round16(max(pw_main, pw_last) * es)` B | one piece page | writer_rows (private) | writer_rows (NoC write source) | program | Cannot alias `cb_page_stage`: a gathered segment must sit 16-B aligned for the NoC, the staged row slot is not free to rewrite while later segments of the same row are still read from it. Used only for misaligned segments. |
+| `cb_direct` (2) | tile_shift | `CB_DEPTH_BLOCKS * block_tiles` | x tile | reader_shift | writer_shift | program | Separate from `cb_pair` because both are in flight at once across a piece boundary (different pop quanta: 1 vs 2 tiles per output tile). |
+| `cb_pair` (3) | tile_shift | `CB_DEPTH_BLOCKS * 2 * block_tiles` | x tile | reader_shift | writer_shift, or compute when converting | program | See `cb_direct`. |
+| `cb_pair_cvt` (4) | tile_shift, bfloat8_b x only | `CB_DEPTH_BLOCKS * 2 * block_tiles` | bfloat16 tile | compute (`copy` helper) | writer_shift | program | Cannot convert in place: the format (and page size) differs from `cb_pair`. |
+| `cb_scratch` (1) | tile_shift | `SCRATCH_SLOTS` | shifted-piece tile (bf16 when converting) | writer_shift (private) | writer_shift (NoC write source) | program | The merged tile is a new tile built from two staged tiles; no staged slot can hold it. |
+
+Knobs (single source, `g6_chunk_program_descriptor.py`): `ROW_BLOCK_BYTES = BLOCK_TILES * 2048`, `SHIFT_BLOCK_TILES = 8`, `SCRATCH_SLOTS = 8`, plus the Phase-0 `BLOCK_TILES` / `CB_DEPTH_BLOCKS`. `_check_footprint` refuses (RuntimeError) a plan above `L1_BUDGET_BYTES` — reachable only for a ROW_MAJOR row whose double-buffered staging exceeds the budget (≈ 650 KB rows).
+
+### Data-movement budget (Refinement 2 regimes)
+
+| Regime | x DRAM crossings | pieces | Note |
+|--------|------------------|--------|------|
+| page_route | 1 | 1 | unchanged |
+| row_split | 1 | 1 | each row read once, each segment written once |
+| tile_shift | ≤ 2 (each shifted output tile reads its 2 source tiles) | 1 | the second read of a source tile is the price of per-output-tile independence; a sliding window along W would bring it back to 1 (not needed to beat stock, see changelog) |

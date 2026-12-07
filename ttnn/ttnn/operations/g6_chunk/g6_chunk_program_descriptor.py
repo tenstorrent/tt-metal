@@ -241,7 +241,9 @@ def plan_work(total_pages, grid):
         grid, total_pages, row_wise=True
     )
     core_pages_max = max(pages_g1, pages_g2)
-    block_tiles = max(1, min(BLOCK_TILES, core_pages_max))
+    # Clamp so a core gets >= CB_DEPTH_BLOCKS blocks: reads of block i+1 overlap writes of block i
+    # even when the core's range is short (Refinement 2: a one-block core serializes read/write).
+    block_tiles = max(1, min(BLOCK_TILES, -(-core_pages_max // CB_DEPTH_BLOCKS)))
     return {
         "num_cores": num_cores,
         "all_cores": all_cores,
@@ -257,10 +259,22 @@ def plan_work(total_pages, grid):
     }
 
 
+def work_grid(input_tensor):
+    """Cores a program spans: an L1-sharded x's own shard cores (its pages are local there, and
+    the pieces' shards land on the same cores), else the full compute grid."""
+    mem_cfg = input_tensor.memory_config()
+    if mem_cfg.is_sharded() and mem_cfg.buffer_type == ttnn.BufferType.L1 and mem_cfg.shard_spec is not None:
+        return mem_cfg.shard_spec.grid
+    return input_tensor.device().compute_with_storage_grid_size()
+
+
 def _core_ranges(work, grid):
     """[(core, start, count)] in split_work_to_cores' row-wise order."""
     n_g1 = work["group_1"].num_cores()
-    cores = ttnn.grid_to_cores(work["num_cores"], grid.x, grid.y, True)
+    if isinstance(grid, ttnn.CoreRangeSet):
+        cores = ttnn.corerange_to_cores(grid, work["num_cores"], True)
+    else:
+        cores = ttnn.grid_to_cores(work["num_cores"], grid.x, grid.y, True)
     out, start = [], 0
     for idx, core in enumerate(cores):
         count = work["pages_g1"] if idx < n_g1 else work["pages_g2"]
@@ -330,7 +344,7 @@ def _n_pin(input_tensor, shape):
 
 def build_program(input_tensor, pieces, chunks, d, grid=None, plan=None) -> CachedProgram:
     if grid is None:
-        grid = input_tensor.device().compute_with_storage_grid_size()
+        grid = work_grid(input_tensor)
     if plan is None:
         plan = plan_chunk(input_tensor, chunks, d)
     regime = plan["regime"]

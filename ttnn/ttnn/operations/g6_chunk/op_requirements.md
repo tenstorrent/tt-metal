@@ -79,7 +79,7 @@ Keep every knob single-source in `plan_work()` / host constants.
   - **Bottleneck**: the DRAM / NoC endpoint ceiling for the combined read+write stream, 439 GB/s (86% of spec).
   - **Not tried**: the read-trid window (L4). It is issue-side, the sibling op measured it flat, and the reader is not the binding half. Splitting writes over both NoCs would need DM_DYNAMIC_NOC, and NoC0 is already saturated by reads.
 
-### [ ] Refinement 2 — g6_chunk answers every ttnn.chunk call itself
+### [~] Refinement 2 — g6_chunk answers every ttnn.chunk call itself
 
 **Type**: feature
 
@@ -93,3 +93,15 @@ Keep every knob single-source in `plan_work()` / host constants.
 - The golden suite and the unit tests pass on a healthy chip; the golden suite's L1-capture exemptions (conftest) stay by test-name prefix.
 - ttnn's own unit tests that call `ttnn.chunk` pass with the op switched in and every call answered by the op (the shim counts refusals; zero allowed).
 - A/B against stock in device kernel time per call (median of 11 launches, same session): no case that was faster before is slower now; list the cases that tie or lose in the changelog.
+- **Outcome**: Every call form of `ttnn_unit_test_refusals.md` and of the 275-case grid in `test_g6_chunk_ttnn_calls.py` is answered bit-exactly with stock's shape / padded shape / dtype / layout / memory config / view-ness, or raises stock's error kind; ttnn's own chunk tests pass through the shim with 0 refusals; golden 11/11; no A/B case slower than stock (1.04×–5.1× faster; see changelog). Partial because three call classes stock answers still raise: P > 256 pieces, ROW_MAJOR rows above the L1 staging budget, nd-only sharded memory configs → Refinement 2b.
+
+### [ ] Refinement 2b — chunk calls with more than 256 pieces, oversized rows, nd-only sharding
+
+**Type**: feature
+
+**Goal**: close the three classes of `ttnn.chunk` calls Refinement 2 still refuses with RuntimeError:
+- **P > MAX_PIECES (256)**: piece base addresses travel as writer common runtime args (one word per piece; tt-metal's per-kernel runtime-arg budget is 341 words). Lever: give each core only the addresses of the pieces its range touches as unique RT args (page_route / tile_shift ranges touch a contiguous piece range unless they span an outer slab), and split row_split work 2-D over (row block × piece range) so no core needs more than a budgeted window of addresses; the design's deferred "L1 piece-address table" is the alternative if a single core must address every piece.
+- **ROW_MAJOR rows above the L1 staging budget** (≈ 650 KB, `_check_footprint`): stream a row in column blocks (page_route: split the page transfer; row_split: segment-at-a-time staging) instead of staging whole rows.
+- **nd-sharded memory config without a 2D shard spec**: derive the pieces' ND shard spec the way stock does (probe it black-box) and address pages through TensorAccessor as today.
+
+**Done when**: each class has cases in `test_g6_chunk_ttnn_calls.py` that match `ttnn.chunk` (or its error kind), with the Refinement 2 suite still green and no A/B case slower than stock.

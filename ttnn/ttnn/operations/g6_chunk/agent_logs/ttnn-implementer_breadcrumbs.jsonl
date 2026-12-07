@@ -1,3 +1,6 @@
 {"event":"test_run","status":"pass","tests":"test_g6_chunk.py 13/13 plain+dev; golden 11/11","ts":"2026-12-05T03:02:14+01:00"}
 {"event":"perf","c1_ns":87090,"c2_ns":338841,"c3_ns":1343,"cores":"110/110/80","ts":"2026-12-05T03:02:14+01:00"}
 {"event":"test_run","refinement":1,"status":"pass","tests":"unit dir 47/47, golden 11/11, sweep bit-exact","finding":"c1 DRAM/NoC bound: read-only 48.8us, write-only 62.9us, all levers flat","ts":"2026-12-05T03:16:21+01:00"}
+{"event":"test_run","refinement":"2","result":"pass","detail":"ttnn_calls 275/275, golden 11/11, shim 0 refusals","ts":"2026-12-07T12:10:17+01:00"}
+{"event":"fix_applied","refinement":"2","detail":"L1-sharded x runs on shard cores; unrolled word/funnel L1 copies; page_route block clamp ceil(core_pages_max/depth) -> all A/B cases faster than stock","ts":"2026-12-07T12:10:17+01:00"}
+{"event":"hypothesis","refinement":"2b","detail":"P>256 needs per-core piece-address windows or an L1 address table; verified stock answers chunk(4x300 fp32, 300, -1)","ts":"2026-12-07T12:10:17+01:00"}
