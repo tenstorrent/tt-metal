@@ -355,20 +355,23 @@ def do_table(model):
         R[(arm, d["seed"])] = d
     arms = [a for a in ("S", "S'", "S''", "P", "E", "A", "B1", "B2", "B3", "B4", "B5") if any(k[0] == a for k in R)]
     seeds = [s for s in SEEDS if ("S", s) in R]
+    CTL = "P" if any(k[0] == "P" for k in R) else "E"  # Mystic has no P clips: dense E stands in P's place (RULE Addendum 4)
     out, verdict, L = {"model": model, "arms": {}}, {}, []
     L.append(f"{model}, hedgehog ex4 start picture, 10 s 1344x768, start-picture job, seeds {' '.join(map(str, seeds))}; written "
              + time.strftime("%Y-%m-%d %H:%M PST", time.gmtime(time.time() - 8 * 3600)))
     for a in arms:
         L.append(f"  {a}: {LONG[a.rstrip(chr(39))]}")
-    bgp = [(f"{a}-s{s}", R[("P", s)]["clip"], R[(a, s)]["clip"]) for a in arms if a != "P" for s in seeds if ("P", s) in R and (a, s) in R]
+    bgp = [(f"{a}-s{s}", R[(CTL, s)]["clip"], R[(a, s)]["clip"]) for a in arms if a != CTL for s in seeds if (CTL, s) in R and (a, s) in R]
     bg = background(model, bgp) if bgp else {}
+    if CTL != "P":
+        L.append("  control: no P clips, so dense E stands in P's place wherever a row says P (RULE Addendum 4)")
     for a in arms:
         o = out["arms"][a] = {"seeds": {}}
         for s in SEEDS:
             d = R.get((a, s))
             if not d:
                 continue
-            base, ctl = R.get(("S", s)), R.get(("P", s))
+            base, ctl = R.get(("S", s)), R.get((CTL, s))
             q = o["seeds"][s] = {
                 "D": d["R1"]["export"]["D"], "D12": d["R1"]["export"]["D12"], "D_lossless": d["R1"].get("lossless", {}).get("D"),
                 "D12_lossless": d["R1"].get("lossless", {}).get("D12"), "D_picture": d["R1"]["picture"]["D"],
@@ -393,7 +396,7 @@ def do_table(model):
         timed = [q["render_s"] for q in o["seeds"].values() if q["timed"]]
         o["seconds"] = round(mean(timed), 3) if timed else None
         o["seconds_n"] = len(timed)
-    S, P = out["arms"].get("S", {"seeds": {}}), out["arms"].get("P", {"seeds": {}})
+    S, P = out["arms"].get("S", {"seeds": {}}), out["arms"].get(CTL, {"seeds": {}})
 
     def col(a, f):
         return [f(out["arms"][a]["seeds"][s]) if s in out["arms"][a]["seeds"] else None for s in seeds]
