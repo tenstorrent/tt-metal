@@ -392,29 +392,39 @@ class _Stage:
         return nat.view(NUM_SLOTS, len(LOOP_LAYERS), self.capacity, -1)
 
     def fill_rings(self, byte: int) -> None:
-        """Overwrite every slot's window ring rows (natural positions >= RING_BASE, every layer) with ``byte``; bank A
-        is kept. The inverse of striped_cache_to_host: stripe s*tp + t goes back to chip (s, t)."""
+        """Set every byte of every slot's window ring rows (the positions past bank A, every layer) to ``byte`` with
+        the cache's own chunk write, one chunk at a time; bank A is not written. FP8 rows go as their bytes (UINT8), as
+        the handoff sends them, so the fill is bit-exact in both formats: a host round trip through FP32, the only host
+        path into an FP8 tensor, would rewrite 0xFF bytes (bank A's scale and RoPE fields included) as 0x7F."""
         storage = self.cache.storage
-        flat = striped_cache_to_host(storage, self.mesh, self.sp_axis)  # [slots*layers, CAPACITY, row], stripe order
-        ring = blockcyclic_positions(self.shape[0] * self.shape[1], CHUNK, flat.shape[1]) >= RING_BASE
-        flat = flat.contiguous()
-        flat.view(torch.uint8)[:, ring] = byte
+        assert storage.dtype in (ttnn.fp8_e4m3, ttnn.bfloat16), f"no byte fill for a {storage.dtype} cache"
         sp, tp = self.shape[self.sp_axis], self.shape[self.tp_axis]
-        rows = flat.shape[1] // (sp * tp)
-        stripes = flat.view(flat.shape[0], sp, tp, rows, -1)  # stripe s*tp + t at [:, s, t]
-        host = stripes.permute(0, 2, 1, 3, 4).reshape(flat.shape[0], tp, sp * rows, -1)  # chip (s, t) at [:, t, s]
-        dims = [0, 0]
-        dims[self.sp_axis], dims[self.tp_axis] = 2, 1
-        src = ttnn.from_torch(
-            host,
+        row_bytes = storage.shape[-1] * (1 if storage.dtype == ttnn.fp8_e4m3 else 2)
+        host = torch.full((1, 1, CHUNK // (sp * tp), row_bytes), byte, dtype=torch.uint8)
+        rows = ttnn.from_torch(
+            host if storage.dtype == ttnn.fp8_e4m3 else host.view(torch.bfloat16),
             device=self.mesh,
-            dtype=storage.dtype,
+            dtype=ttnn.uint8 if storage.dtype == ttnn.fp8_e4m3 else ttnn.bfloat16,
             layout=storage.layout,
-            memory_config=storage.memory_config(),
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=self.shape, dims=tuple(dims)),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
-        ttnn.copy(src, storage)
-        ttnn.deallocate(src)
+        # Every chip writes its own rows of the chunk, distributed like the cache's sequence dim (complete-mesh mode).
+        rows.update_tensor_topology(storage.tensor_topology())
+        ring_base = self.capacity - ring_rows(CHUNK)
+        for slot in range(NUM_SLOTS):
+            for layer in range(len(LOOP_LAYERS)):
+                for start in range(ring_base, self.capacity, CHUNK):
+                    ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                        storage,
+                        rows,
+                        slot_idx=slot,
+                        layer_idx=layer,
+                        num_layers=len(LOOP_LAYERS),
+                        kv_actual_global=start,
+                        cluster_axis=None,
+                    )
+        ttnn.deallocate(rows)
 
     def logical(self, physical: torch.Tensor) -> torch.Tensor:
         """Physical cache rows [..., row] -> logical bf16 [..., 576]."""
