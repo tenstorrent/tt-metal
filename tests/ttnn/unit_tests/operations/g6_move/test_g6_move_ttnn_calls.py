@@ -295,3 +295,35 @@ def test_argument_errors(device):
             assert o is None
         else:
             assert o is not None and issubclass(o, s), f"stock {s}, g6_move {o}"
+
+
+# ---- 8. every plan of the op, pinned (each also checked against stock) --------------------------
+
+BS_C1_TEST = BS_C1
+_PLAN_CASES = [
+    # id, shape, dtype, mc, hole, out_mc, expected (kind, regime)
+    # 220-tile hole = 2 tiles per L1 bank -> d = 4096 < B = 8704, chain ~2 -> self-move
+    ("l1_self_ordered", (1, 1, 2048, 256), ttnn.bfloat8_b, BS_C1, (1, 1, 32, 7040), None, ("l1_self", None)),
+    ("l1_stage", (1, 1, 1024, 1024), ttnn.float32, L1, (1, 1, 32, 32), None, ("l1_stage", None)),
+    ("dram_residue", (1, 1, 1024, 1024), ttnn.bfloat16, DRAM, (1, 1, 1024, 1024), None, ("dram_stage", "disjoint")),
+    ("dram_sequential", (1, 1, 1024, 1024), ttnn.bfloat16, DRAM, (1, 1, 32, 32), None, ("dram_stage", None)),
+    ("push_stream", (1, 1, 1024, 1024), ttnn.bfloat16, DRAM, None, L1, ("relayout", "stream")),
+    ("push_stash", (1, 1, 2048, 256), ttnn.bfloat16, L1, None, BS_C1, ("relayout", "stash")),
+    ("push_wide_stream", (1, 1, 2048, 256), ttnn.bfloat16, DRAM, None, BS_C1, ("relayout", "stream")),
+    ("pull", (1, 1, 256, 256), ttnn.bfloat16, DRAM, None, HS, ("relayout", "pull")),
+    ("pull_stash", (1, 1, 256, 256), ttnn.bfloat16, L1, None, HS, ("relayout", "pull_stash")),
+    ("two_phase", (1, 1, 256, 256), ttnn.bfloat16, DRAM, None, HS_DRAM, ("relayout", "two_phase")),
+]
+
+
+@pytest.mark.parametrize("case", _PLAN_CASES, ids=[c[0] for c in _PLAN_CASES])
+def test_plans(device, case):
+    from ttnn.operations.g6_move import last_plan
+
+    _, shape, dtype, mc, hole, out_mc, (kind, regime) = case
+    kwargs = {} if out_mc is None else {"memory_config": out_mc}
+    _compare(device, shape, dtype, ttnn.TILE_LAYOUT, mc, hole=hole, kwargs=kwargs, stock_wrong=case[0] == "two_phase")
+    plan = last_plan()
+    assert plan["plan"] == "one_program" and plan["kind"] == kind, plan
+    if regime is not None:
+        assert plan["regime"] == regime, plan

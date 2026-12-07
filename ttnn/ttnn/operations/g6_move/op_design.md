@@ -244,3 +244,24 @@ Host-side mechanisms:
 | `d = 0` launching a program | rule 5 | host returns `out` without `generic_op` |
 | In-flight transactions at kernel exit (BB-03) | next program starts immediately | `retire_all` barrier in every regime |
 | Re-quantization | eltwise copy would pass value tests | no compute kernel at all |
+
+## Refinement 2 — plans for every ttnn.move call
+
+`g6_move(input_tensor, *, memory_config=None)` takes ttnn.move's signature. The output config is
+the input's by default. A sharded input keeps its own shard spec and takes only the requested
+memory layout and buffer type (stock semantics). The plan is fixed by the placement. Only the choice
+between `l1_self` and `l1_stage`, and the relayout mode, depend on the addresses of the call:
+
+| Placement | Plan | Kernels | Hazard handling |
+|-----------|------|---------|-----------------|
+| same placement, `d = 0` or empty | none | — | the output is the storage |
+| same placement, L1 (any sharding / interleaved) | `l1_self` | Phase 0 / Refinement 1 kernel on the bank cores | residue chains, chunk ≤ \|d\| |
+| same, L1, `B/|d| ≥ STAGE_MIN_CHAIN`, ring below both buffers | `l1_stage` | `g6_move_stage_reader/writer` (own L1 bank) | sequential walk through the ring, chunk ≫ \|d\| |
+| same placement, DRAM | `dram_stage` | `g6_move_stage_reader/writer` (DRAM bank) | residue slices (≤ 13 cores per bank) or the sequential walk |
+| another config → L1 shards on ≤ `PULL_MAX_SHARD_CORES` cores | `relayout` pull / pull_stash | `g6_move_relayout_pull` | stash + multicast barrier when an L1 source can be overwritten |
+| another config, otherwise | `relayout` stream / stash / two_phase | `g6_move_relayout_reader/writer` | stash (L1-interleaved source) or two-phase (read all, barrier) when the storage can overlap |
+
+Mirrored stock behaviour: a DRAM-sharded move that has to copy raises (stock: "Only L1 buffers can
+have an associated circular buffer!"). Sharded → interleaved raises. A ROW_MAJOR page cut into
+width/block shards raises. When a program runs, the output carries the input's tensor topology.
+The kernels all walk `kernels/g6_move_walk.hpp`. The profiler zones are opt-in (`PROFILE_ZONES`).

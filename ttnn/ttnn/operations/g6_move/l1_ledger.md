@@ -48,3 +48,23 @@ over NoC0 (NCRISC) and NoC1 (BRISC), each byte still read once and written once.
 > Cheapest-traffic split considered: each core moves its own shard in place — minimum (one local
 > read + one local write per byte, 0 DRAM, 0 cross-core). Implemented: the same split. The
 > implemented split is the cheapest; no deferred alternative exists.
+
+## Refinement 2 — every ttnn.move placement (new plans, their CBs)
+
+The `l1_self` plan above is unchanged (zero CBs; its region is now `B` =
+`TensorSpec.compute_consumed_memory_bytes_per_bank`, the shard grid or every L1 bank core). The
+other plans stage bytes in L1. Every one of their CBs sits in the program CB region at the bottom of
+L1, so the host checks `cb_base + CB bytes <= released L1 source address` (and `<= min(src, dst)`
+for `l1_stage`) before choosing a plan. It falls back to `l1_self`, or refuses if no plan fits.
+
+| CB | Capacity | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
+|----|----------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
+| `cb_stage` (id 0) — `dram_stage` / `l1_stage` | `STAGE_DEPTH` (4) slots × `STAGE_SLOT_BYTES` (16 KiB) = 64 KiB | ≤ 4 walk items | `{bank_region: streams → item ≤ RESIDUE_CHUNK_BYTES (residue slices) or ≤ STAGE_SLOT_BYTES (sequential walk), STAGE_READ_BATCH items per read barrier}` | raw bytes (`page_size` = slot) | stage reader (NCRISC) | stage writer (BRISC) | whole program | Nothing to share: the only buffer of these plans. A self-read cannot reach a DRAM bank, and for L1 it removes the `|d|` chunk bound (reads run ahead, chunk ≫ \|d\|) |
+| `cb_stage` (id 0) — `relayout` push | `RELAYOUT_BLOCK_PAGES × RELAYOUT_DEPTH` pages (stream / stash), or the core's whole page share (two-phase) × `round_up(page, 64)` | 2 blocks / the whole share | `{pages: streams → block of 8 pages, strided core assignment}` | raw page bytes | relayout reader | relayout writer | whole program | Two-phase must hold its whole share (no write before the global barrier). Stream/stash stream through a ring |
+| `cb_stash` (id 1) — `relayout` stash / pull-stash | `round_up(B_src, 16)` | this core's L1-interleaved source bank region | `{source bank region: resident → whole}` | raw bytes | reader / pull kernel (self-read before the barrier) | every core's reads after the barrier (same address on every core) | whole program | Cannot alias `cb_stage`: it is read through the whole streaming phase |
+
+Data movement (new plans): `dram_stage` reads every DRAM byte once and writes it once (2 × the
+tensor's DRAM bytes, plus `B` of L1 transit per item). `l1_stage` does one local read into the
+ring plus one local write per byte. `relayout` push is one read plus one write per page, both
+cross-core. `pull` is one cross-core read per page straight into the shard, with 0 writes. The
+stash variants add one local self-read of the source bank region per core.

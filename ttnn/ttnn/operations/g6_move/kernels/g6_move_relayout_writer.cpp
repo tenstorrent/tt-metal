@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/debug/kernel_profiler.hpp"
+#include "g6_move_zone.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_stage = get_compile_time_arg_val(0);
@@ -25,10 +25,11 @@ void kernel_main() {
     const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t start = get_arg_val<uint32_t>(0);
     const uint32_t n = get_arg_val<uint32_t>(1);
+    const uint32_t page_stride = get_common_arg_val<uint32_t>(1);  // 1: contiguous share; ncores: round-robin
     const uint32_t is_coord = get_arg_val<uint32_t>(2);
 
-    if constexpr (two_phase) {
-        DeviceZoneScopedN("G6_MOVE_RELAYOUT_BARRIER");
+    if constexpr (two_phase == 1) {  // stash mode (2) streams: its reader holds the barrier
+        G6_ZONE("G6_MOVE_RELAYOUT_BARRIER");
         if (is_coord) {
             // RT args 3.. : num_cores, then (noc_x, noc_y) of every participating core.
             const uint32_t num_cores = get_arg_val<uint32_t>(3);
@@ -49,7 +50,7 @@ void kernel_main() {
     }
 
     const auto dst = TensorAccessor(dst_args, dst_addr, page_bytes);
-    DeviceZoneScopedN("G6_MOVE_RELAYOUT_WRITE");
+    G6_ZONE("G6_MOVE_RELAYOUT_WRITE");
     uint32_t page = start;
     uint32_t left = n;
     while (left > 0) {
@@ -59,7 +60,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < blk; ++i) {
             noc_async_write(l1, dst.get_noc_addr(page), page_bytes);
             l1 += slot_stride;
-            ++page;
+            page += page_stride;
         }
         noc_async_writes_flushed();
         cb_pop_front(cb_stage, blk);

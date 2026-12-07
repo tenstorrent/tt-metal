@@ -38,7 +38,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/core_local_mem.h"
-#include "api/debug/kernel_profiler.hpp"
+#include "g6_move_zone.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 
 void kernel_main() {
@@ -72,7 +72,7 @@ void kernel_main() {
     uint32_t chunk_bytes;  // sub-chunk extent inside a segment
     uint32_t window = 1;   // reads in flight (ordered, m > 1)
     {
-        DeviceZoneScopedN("G6_MOVE_PLAN");
+        G6_ZONE("G6_MOVE_PLAN");
         move_up = dst_addr > src_addr;  // d > 0
         const uint32_t dist = move_up ? dst_addr - src_addr : src_addr - dst_addr;
         if (dist == 0) {
@@ -105,7 +105,7 @@ void kernel_main() {
 
     // ---- move_chunk / retire_chunk_if_overlapping ----
     {
-        DeviceZoneScopedN("G6_MOVE_COPY");
+        G6_ZONE("G6_MOVE_COPY");
         // y = position along the copy order: real offset S - y - len (descending) or y (ascending).
         // Flat item loop with incremental cursors: no per-item division or nested min chains.
         uint32_t seg_base = seg_off;
@@ -121,7 +121,7 @@ void kernel_main() {
                     // retire_chunk: the item whose source this one's destination covers
                     const uint32_t trid = (k % window) + 1;  // same trid as item k - W
                     if (k >= window) {
-                        DeviceZoneScopedN("G6_MOVE_TRID_BARRIER");
+                        G6_ZONE("G6_MOVE_TRID_BARRIER");
                         dataflow_kernel_lib::async_read_barrier_with_trid(noc, trid);
                     }
                     dataflow_kernel_lib::set_read_trid(noc, trid);
@@ -136,7 +136,7 @@ void kernel_main() {
                 {.offset_bytes = lo});
             if constexpr (!tagged) {
                 if (overlapping) {
-                    DeviceZoneScopedN("G6_MOVE_BARRIER");
+                    G6_ZONE("G6_MOVE_BARRIER");
                     noc.async_read_barrier();
                 }
             }
@@ -151,7 +151,7 @@ void kernel_main() {
 
     // ---- retire_all ----
     {
-        DeviceZoneScopedN("G6_MOVE_RETIRE");
+        G6_ZONE("G6_MOVE_RETIRE");
         noc.async_read_barrier();
         if constexpr (tagged) {
             if (overlapping) {

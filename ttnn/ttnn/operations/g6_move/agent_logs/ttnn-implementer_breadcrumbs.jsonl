@@ -1,2 +1,4 @@
 {"event":"test_run","status":"pass","tests":"test_g6_move.py (8, plain+dev), golden (9), MAX_CHUNK_BYTES in {S,3264,16}","perf_ns":{"above_half":433,"above_full":367},"ts":"2026-12-05T03:32:16+01:00"}
 {"event":"test_run","status":"pass","tests":"unit dir 171 passed, golden 9/9","perf":"up_half 847-868 -> 809-817 ns with NUM_MOVERS=2; trid m>1 slower (issue-bound), parked m=1","ts":"2026-12-05T04:01:57+01:00"}
+{"event":"test_run","status":"pass","test":"tests/ttnn/unit_tests/operations/g6_move/ + eval/golden_tests/g6_move/ + test_intimg shim","details":"390 unit, 9/9 golden, shim 12 calls 0 refusals","ts":"2026-12-07T13:19:17+01:00"}
+{"event":"fix_applied","what":"perf: staged sequential walk (chunk >> |d|), opt-in zones, pull relayout into few-core shards, stash+mcast barrier","why":"A/B vs stock showed 2.7x losses on small-d DRAM, two-phase relayout; zones cost ~35% of c1","ts":"2026-12-07T13:19:17+01:00"}

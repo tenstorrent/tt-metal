@@ -68,3 +68,82 @@
   - test_g6_move_kernel_regimes.py: parametrized over `depth` m ∈ {1,2,4} × `movers` R ∈ {1,2}
     (60 cases; inverted-order mutation fails 42/60)
   - perf/test_g6_move_depth_sweep.py: device-ns sweep of m × R on up_half/down_half/up_tile/up_full
+
+## Refinement 2 — g6_move answers every ttnn.move call itself
+- Date: 2026-12-07
+- What was done:
+  - Signature is now ttnn.move's: `g6_move(input_tensor, *, memory_config=None)`.
+    - Error kinds mirror stock:
+      - TypeError for a bad argument, a positional memory_config or an unknown keyword (the
+        optional `out` / `output_tensor` / `optional_tensor` outputs are not ttnn.move arguments);
+      - RuntimeError for a host tensor, a released input, sharded → interleaved, sharded across
+        buffer types, a ROW_MAJOR page cut, and a DRAM-sharded move that has to copy (stock
+        refuses that one after the release; mirrored, `DRAM_SHARDED_MOVES` = False).
+    - A sharded input given a sharded memory_config keeps its own shard spec, as stock does.
+    - The output's tensor topology is the input's when a program runs, the fresh allocation's
+      otherwise, as stock does.
+    - SUPPORTED widened to every dtype (bf16, fp32, bf8b, bf4b, uint8/16/32, int32) and both
+      layouts.
+    - Every rank (0–8) and zero volume are handled (no program for an empty buffer).
+  - Reused: the Phase 0 / R1 self-move kernel (`l1_self`).
+    - Its region is now `B = TensorSpec.compute_consumed_memory_bytes_per_bank`.
+    - Its grid is the shard grid (any sharding) or every L1 bank core (L1 interleaved, one bank
+      per worker core).
+  - Added (each a different mechanism, so its own kernel):
+    - `dram_stage` / `l1_stage`: `g6_move_stage_reader/writer.cpp`. Every bank's region is
+      memmoved through a 4 × 16 KiB L1 ring.
+      - It uses the same hazard walk (shared header `g6_move_walk.hpp`): residue slices over up
+        to 13 cores per DRAM bank.
+      - When a bank has one mover, it walks sequentially with chunks ≫ |d|. This is legal once
+        staged: every chunk is in L1 before any of it is written, and reads run ahead in batches
+        of 2.
+      - `l1_stage` is picked per call when B/|d| ≥ 4 and the ring lies below both buffers.
+    - `relayout` (memory_config change), output page p ← input page p:
+      - push (`g6_move_relayout_reader/writer.cpp`, strided page assignment): stream; or
+        **stash** (each L1 bank core self-copies its source region, then a multicast-released
+        global barrier) when an L1-interleaved source may be overwritten; or two-phase (DRAM
+        source overlap);
+      - **pull** (`g6_move_relayout_pull.cpp`): the shard cores read their own pages straight
+        into their shards, for L1 outputs on ≤ 32 cores. Pushing into few shard cores was
+        2–2.6× slower than stock.
+    - Profiler zones are opt-in (`PROFILE_ZONES`, define `G6_MOVE_ZONES`). Compiled in, they cost
+      ~35 % of the c1 kernel time (630 → 411 ns).
+  - Knobs: one source each, all in the Python cache key, swept with
+    `G6_MOVE_KNOBS=... perf/test_g6_move_vs_stock.py`.
+    - STAGE_SLOT_BYTES 16384, RESIDUE_CHUNK_BYTES 4096, STAGE_DEPTH 4, STAGE_READ_BATCH 2,
+      MIN_SEG_BYTES 4096, MOVERS_PER_BANK_MAX 13, STAGE_MIN_CHAIN 4.
+    - RELAYOUT_BLOCK_PAGES 8, RELAYOUT_DEPTH 2, RELAYOUT_STRIDED 1.
+    - PULL_BARRIER_PAGES 0, PULL_MAX_SHARD_CORES 32.
+    - DRAM_LOCAL_CORES 0: bank-nearest cores measured 3–27 % slower; parked.
+- Accuracy achieved: bit-exact (values compared bit for bit against the stored input and against
+  stock's output) on every case of test_g6_move_ttnn_calls.py (202 cases) and the golden suite.
+- Golden test progress: 9/9 passing.
+- A/B vs stock, device kernel ns, median of 11, same session (`perf/test_g6_move_vs_stock.py` +
+  `g6_move_vs_stock_report.py`), g6/stock:
+  - Wins:
+    - DRAM: small-d 0.57–0.59, small tensor 0.59.
+    - L1 interleaved: 0.10–0.35. L1 height-sharded long chain: 0.49.
+    - c1 production (bf8b BS, above_half): 0.86 (411 vs 487).
+    - Relayout:
+      - DRAM→L1 0.93, L1→DRAM 0.93;
+      - DRAM→BS 0.94, DRAM→HS 0.52;
+      - L1→HS (stash pull) 0.73, L1→BS (stash push) 0.87.
+  - Ties (inside the ~3 % noise band):
+    - intimg OFT32 bf16 DRAM 0.99, intimg OFT16 fp32 DRAM 1.03, DRAM 2 MB disjoint 1.02.
+    - All three are disjoint DRAM moves at ~400 GB/s, DRAM-bandwidth bound like stock.
+  - Losses: none. The previously supported case (c1) went from 1.29× stock to 0.86×.
+- Shim: tests/ttnn/unit_tests/operations/reduce/test_intimg.py with ttnn.move → g6_move
+  (shim/g6_move_shim_plugin.py): 12 calls, 0 refusals, 10 passed.
+- Issues encountered:
+  - Stock returns unrelated bytes for two forms, and the op returns the input's values instead:
+    - DRAM interleaved → DRAM sharded (stock allocates at d = 0 and launches nothing);
+    - DRAM ROW_MAJOR → width/block shards (page cut; the op raises, as stock does from L1).
+  - Putting the relayout writer on NoC0 (both DM RISCs on one NoC) hangs; that knob was removed.
+- Tests added:
+  - test_g6_move_ttnn_calls.py: the refusal-file form, test_intimg's pattern, a dtype × layout ×
+    DRAM/L1 × setup grid, ranks 0–8 and zero volume, L1/DRAM sharding, memory_config forms,
+    long chains, argument errors, and every plan pinned; all compared with stock.
+  - test_g6_move.py: `test_g6_move_rejects_non_block_sharded` became
+    `test_g6_move_answers_non_block_sharded`. The refinement overturns that refusal.
+  - perf/test_g6_move_vs_stock.py + perf/g6_move_vs_stock_report.py.
+  - shim/g6_move_shim_plugin.py.

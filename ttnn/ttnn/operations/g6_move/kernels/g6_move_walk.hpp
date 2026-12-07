@@ -15,6 +15,13 @@
 // most `chunk` bytes (chunk <= seg_len <= |d| keeps each transfer's own src/dst disjoint).
 // Item k + 1 of a chain is only ever written over the source of an item <= k, never read
 // after it: the caller must finish reading item k before writing item k + 1.
+//
+// Staged walkers (`staged` = true: every item is read completely into L1 before any of it is
+// written) with a single slice per bank use the sequential walk instead: the whole region in
+// copy order, chunks of `max_chunk` regardless of |d|. Legal because chunk k's destination lies
+// above (d > 0) / below (d < 0) every byte not yet read, and its own overlap with chunk k's
+// source is harmless once chunk k is in L1; reads may run ahead of writes (a pending write only
+// covers bytes already read).
 
 #pragma once
 
@@ -34,7 +41,8 @@ struct BankWalk {
     bool active;
 
     // `align` = buffer alignment (d and B are multiples); `segments_max` = movers per bank;
-    // `min_seg` = smallest slice worth a mover; `max_chunk` = staging slot bytes.
+    // `min_seg` = smallest slice worth a mover; `max_chunk` = largest item of a residue slice;
+    // `seq_chunk` = largest item of a staged sequential walk (the staging slot).
     BankWalk(
         uint32_t src,
         uint32_t dst,
@@ -43,7 +51,9 @@ struct BankWalk {
         uint32_t segments_max,
         uint32_t seg_idx,
         uint32_t min_seg,
-        uint32_t max_chunk) {
+        uint32_t max_chunk,
+        bool staged = false,
+        uint32_t seq_chunk = 0) {
         region = region_bytes;
         move_up = dst > src;
         const uint32_t dist = move_up ? dst - src : src - dst;
@@ -61,8 +71,13 @@ struct BankWalk {
             active = false;
             return;
         }
-        const uint32_t u0 = (uint32_t)(((uint64_t)seg_idx * units) / segments);
-        const uint32_t u1 = (uint32_t)(((uint64_t)(seg_idx + 1) * units) / segments);
+        if (staged && segments == 1) {
+            period = region;  // sequential walk: one slice = the whole region
+            max_chunk = seq_chunk;
+        }
+        const uint32_t all_units = period / align;
+        const uint32_t u0 = (uint32_t)(((uint64_t)seg_idx * all_units) / segments);
+        const uint32_t u1 = (uint32_t)(((uint64_t)(seg_idx + 1) * all_units) / segments);
         const uint32_t seg_off = u0 * align;
         seg_len = (u1 - u0) * align;
         if (seg_len == 0) {

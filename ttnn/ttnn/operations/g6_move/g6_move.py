@@ -24,7 +24,6 @@ import ttnn
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 from . import g6_move_program_descriptor as _pd
-from .g6_move_program_descriptor import build_program
 
 # ---------------------------------------------------------------------------
 # 1. INPUT_TAGGERS — no shape-derived axis
@@ -169,6 +168,7 @@ def _cache_key(input_tensor, plan="l1_self", extra=()):
         _pd.NUM_MOVERS,  # mover-count knob: kernel count + CT arg
         _pd.dram_knobs(),
         _pd.relayout_knobs(),
+        _pd.pull_knobs(),
     ) + tuple(extra)
 
 
@@ -213,10 +213,17 @@ def g6_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | Non
     region = 0 if empty else _pd.region_bytes(input_tensor.spec, device)
     src_info = None
     if same:
-        plan = "l1_self" if in_mc.buffer_type == ttnn.BufferType.L1 else "dram_stage"
+        is_l1 = in_mc.buffer_type == ttnn.BufferType.L1
+        plan = "l1_self" if is_l1 else "dram_stage"
         if not empty and region > 0:
-            build = _pd.build_l1_program if plan == "l1_self" else _pd.build_dram_program
-            program = _cached(_cache_key(input_tensor, plan), lambda: build(input_tensor))
+            if is_l1:
+                program = _cached(_cache_key(input_tensor, "l1_self"), lambda: _pd.build_l1_program(input_tensor))
+                # the L1 staging alternative (chosen per call once d is known)
+                stage_program = _cached(
+                    _cache_key(input_tensor, "l1_stage"), lambda: _pd.build_stage_program(input_tensor)
+                )
+            else:
+                program = _cached(_cache_key(input_tensor, plan), lambda: _pd.build_stage_program(input_tensor))
     else:
         plan = "relayout"
         if not empty:
@@ -243,6 +250,13 @@ def g6_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | Non
             # Stock refuses a DRAM-sharded move that has to copy (after the release, as here).
             ttnn.deallocate(out)
             raise RuntimeError("g6_move: Only L1 buffers can have an associated circular buffer!")
+        if (
+            is_l1
+            and _pd.l1_stage_wins(region, d)
+            and _pd.l1_cb_base(device) + stage_program.cb_bytes <= min(src_addr, dst_addr)
+        ):
+            # long self-move chain: stage through an L1 ring that lies below both buffers
+            plan, program = "l1_stage", stage_program
         if abs(d) >= region:
             regime = "disjoint"
         else:
@@ -256,10 +270,22 @@ def g6_move(input_tensor: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | Non
     if in_bt == out_bt:
         out_region = _pd.region_bytes(out.spec, device)
         overlap = src_addr < dst_addr + out_region and dst_addr < src_addr + region
-    key = relayout_key + (overlap,)
-    program = _cached(key, lambda: _pd.build_relayout_program(src_info, out, overlap))
+    mode = _pd.relayout_mode(src_info, overlap)
+    if _pd.pull_wins(out_mc) and mode != _pd.RELAYOUT_TWO_PHASE:
+        # into L1 shards on few cores: the shard cores pull their pages (stashing an overlapped
+        # L1 source first) instead of every core pushing into the few shard cores
+        stash = mode == _pd.RELAYOUT_STASH
+        mode = "pull_stash" if stash else "pull"
+        program = _cached(relayout_key + (mode,), lambda: _pd.build_pull_program(src_info, out, stash))
+    else:
+        program = _cached(relayout_key + (mode,), lambda: _pd.build_relayout_program(src_info, out, mode))
     if in_bt == ttnn.BufferType.L1 and _pd.l1_cb_base(device) + program.cb_bytes > src_addr:
         # the staging CB region (bottom of L1) would cover bytes of the released source
         raise RuntimeError(f"g6_move: staging {program.cb_bytes} B per core would cover the released L1 source")
-    _LAST_PLAN = {"plan": "one_program", "kind": "relayout", "d": d, "regime": "two_phase" if overlap else "stream"}
+    _LAST_PLAN = {
+        "plan": "one_program",
+        "kind": "relayout",
+        "d": d,
+        "regime": mode if isinstance(mode, str) else ("stream", "two_phase", "stash")[mode],
+    }
     return _dispatch(out, topology, program.descriptor(src_addr, dst_addr))
