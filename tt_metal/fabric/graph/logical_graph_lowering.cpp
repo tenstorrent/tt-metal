@@ -231,9 +231,11 @@ private:
             // the design (#65599) pairs each aux router with one owner: at most two links per plane on a side. An aux
             // router with no owner left has no receive relay, and the peer, knowing nothing of this domain's planes,
             // sends on its link anyway: whatever it sends there for another chip could go nowhere, and its sender
-            // would stall on credits. Refuse the topology at build instead.
+            // would stall on credits. Refuse the topology at build instead. A side with no owner at all is on a chip
+            // with no domain router (live links take the lowest planes, so any routed plane would have an owner): a
+            // domain of that one chip, where every link lands its traffic on the chip and nothing needs relaying.
             TT_FATAL(
-                aux.size() <= owners.size(),
+                owners.empty() || aux.size() <= owners.size(),
                 "fabric graph: {} {} has {} live inter-domain link(s) on no routing plane but only {} owning one: "
                 "more than two links per routing plane on an inter-domain side is not supported (#65599)",
                 side.first,

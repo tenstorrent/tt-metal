@@ -1679,5 +1679,18 @@ TEST(FabricGraphReceiveRelay, MoreThanTwoLinksPerPlaneIsRefused) {
     EXPECT_NO_THROW(lower_with_perimeter(chip0_north({true, true}), /*with_vc1=*/false, /*domain_planes=*/1));
 }
 
+TEST(FabricGraphReceiveRelay, AChipWithNoDomainRouterLandsEverything) {
+    // no domain router on the chip (a domain of that one chip): every link is on no routing plane and there is no
+    // owner, which is fine, as all its traffic is for this chip. No receive relay, nothing refused.
+    const auto [ports, g, rules] =
+        lower_with_perimeter(chip0_north({true, true, true, true}), /*with_vc1=*/false, /*domain_planes=*/0);
+    for (const char* name : {"m0.c0.N.p0", "m0.c0.N.p1", "m0.c0.N.p2", "m0.c0.N.p3"}) {
+        const auto r = g.find_router(name);
+        ASSERT_TRUE(r.has_value()) << name;
+        EXPECT_TRUE(vc2_receiver_noc_edges(g, *r).empty()) << name << " relays nowhere";
+    }
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
 }  // namespace
 }  // namespace tt::tt_fabric::graph
