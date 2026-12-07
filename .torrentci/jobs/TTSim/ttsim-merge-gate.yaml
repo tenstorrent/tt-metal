@@ -1,0 +1,334 @@
+---
+# Merge Gate simulator legs: Quasar on ttsim (ttsim_merge_gate_tests.yaml) and the
+# ttnn sim_* legs (ttnn_merge_gate_tests.yaml), CPU only. One fetch job per simulator
+# library downloads the pinned tenstorrent/ttsim release (tt_metal/ttsim-version) from
+# github.com and publishes it; the legs restore it, as GitHub's fetch-ttsim and
+# setup-ttsim do. The ttnn legs run the command GitHub runs, from the Release wheel,
+# through .torrentci/scripts/run-ttnn-ttsim.sh. Their pip installs need direct egress
+# until the package mirror serves them (tenstorrent/torrentci#2835), so the simulator
+# download stays out of those jobs.
+jobs:
+  - id: ttsim-lib-qsr
+    name: ttsim library qsr
+    description: "Fetch libttsim_qsr.so from the pinned ttsim release and publish it with its install layout"
+    timeout: 10m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '1'
+            memory: 2Gi
+            ephemeral-storage: 5Gi
+          limits:
+            cpu: '1'
+            memory: 2Gi
+            ephemeral-storage: 5Gi
+    artifacts:
+      publish:
+        - name: ttsim-sim-qsr
+          path: sim.tar
+          content-type: application/x-tar
+          retention: dependents
+    steps:
+      - id: fetch
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_qsr.so quasar_32_arch_ttsim.yaml
+            - tar -cf sim.tar sim/libttsim.so sim/soc_descriptor.yaml
+  - id: ttsim-lib-wh
+    name: ttsim library wh
+    description: "Fetch libttsim_wh.so from the pinned ttsim release and publish it with its install layout"
+    timeout: 10m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '1'
+            memory: 2Gi
+            ephemeral-storage: 5Gi
+          limits:
+            cpu: '1'
+            memory: 2Gi
+            ephemeral-storage: 5Gi
+    artifacts:
+      publish:
+        - name: ttsim-sim-wh
+          path: sim.tar
+          content-type: application/x-tar
+          retention: dependents
+    steps:
+      - id: fetch
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_wh.so
+            - tar -cf sim.tar sim/libttsim.so
+  - id: ttsim-lib-bh
+    name: ttsim library bh
+    description: "Fetch libttsim_bh.so from the pinned ttsim release and publish it with its install layout"
+    timeout: 10m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '1'
+            memory: 2Gi
+            ephemeral-storage: 5Gi
+          limits:
+            cpu: '1'
+            memory: 2Gi
+            ephemeral-storage: 5Gi
+    artifacts:
+      publish:
+        - name: ttsim-sim-bh
+          path: sim.tar
+          content-type: application/x-tar
+          retention: dependents
+    steps:
+      - id: fetch
+        kind: shell
+        shell:
+          run:
+            - .torrentci/scripts/setup-ttsim.sh libttsim_bh.so
+            - tar -cf sim.tar sim/libttsim.so
+  - id: ttsim-quasar-cpp-unit-tests
+    name: ttsim Quasar runtime C++ unit tests
+    description: "Run the Merge Gate Quasar runtime C++ unit tests on the ttsim simulator against the Release build"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    needs: [release-build, ttsim-lib-qsr]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: ttsim-lib-qsr
+          name: ttsim-sim-qsr
+          path: sim.tar
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+    env:
+      - name: ARCH_NAME
+        value: quasar
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: TT_METAL_RUNTIME_ROOT
+        value: /workspace
+      - name: TT_METAL_HOME
+        value: /workspace
+      - name: PYTHONPATH
+        value: /workspace
+      - name: LD_LIBRARY_PATH
+        value: /workspace/build/lib
+      - name: GTEST_OUTPUT
+        value: xml:/workspace/generated/test_reports/
+      - name: TTNN_CONFIG_OVERRIDES
+        value: '{"validate_program_args": true}'
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            # Over the checkout, as GitHub's setup-job does.
+            - tar -I zstd -xf ttm_any.tar.zst
+      - id: install-ttsim
+        kind: shell
+        shell:
+          run:
+            - tar -xf sim.tar
+      - id: unit-tests
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p generated/test_reports
+            - |
+              f=HostOnlyTest.Bfp8Conversion;
+              f=$f:UnitMeshFixture.InterleavedL1Buffer;
+              f=$f:UnitMeshFixture.UnalignedReadWriteCore;
+              f=$f:QuasarMeshDeviceSingleCardFixture.DmLoopback;
+              f=$f:QuasarMeshDeviceSingleCardFixture.MultiDmAddTwoInts;
+              f=$f:QuasarMeshDeviceSingleCardFixture.QuasarComputeKernelMultipleThreads;
+              f=$f:QuasarMeshDeviceSingleCardFixture.QuasarComputeKernelSingleThread;
+              f=$f:QuasarMeshDeviceSingleCardFixture.QuasarComputeKernelTLS;
+              f=$f:QuasarMeshDeviceSingleCardFixture.QuasarCreateMultipleComputeKernelsSingleCluster;
+              f=$f:QuasarMeshDeviceSingleCardFixture.SingleDmL1Write;
+              f=$f:RISCVAtomicsFixture.TestAtomicAddFetchRISCV;
+              f=$f:RISCVAtomicsFixture.TestAtomicLoadStoreRISCV;
+              ./build/test/tt_metal/unit_tests_legacy --gtest_filter=$f;
+  - id: ttnn-sim-example-wh
+    name: ttnn example tests on ttsim wormhole
+    description: "Run the Merge Gate ttnn example tests leg on the ttsim simulator against the Release wheel"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    needs: [release-build, ttsim-lib-wh]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: ttsim-lib-wh
+          name: ttsim-sim-wh
+          path: sim.tar
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: PYTHONPATH
+        value: /workspace
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+            - uv pip install pytest-xdist
+      - id: install-ttsim
+        kind: shell
+        shell:
+          run:
+            - tar -xf sim.tar
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - |
+              .torrentci/scripts/run-ttnn-ttsim.sh wormhole_b0 './tests/scripts/run_ttnn_examples.sh'
+  - id: ttnn-sim-example-bh
+    name: ttnn example tests on ttsim blackhole
+    description: "Run the Merge Gate ttnn example tests leg on the ttsim simulator against the Release wheel"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    needs: [release-build, ttsim-lib-bh]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 50Gi
+    artifacts:
+      restore:
+        - from-job: ttsim-lib-bh
+          name: ttsim-sim-bh
+          path: sim.tar
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: PYTHONPATH
+        value: /workspace
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_SIMULATOR_HOME
+        value: /workspace/sim
+      - name: TT_METAL_SIMULATOR
+        value: /workspace/sim/libttsim.so
+      - name: TT_METAL_SLOW_DISPATCH_MODE
+        value: '1'
+      - name: TT_METAL_DISABLE_SFPLOADMACRO
+        value: '1'
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+            - uv pip install pytest-xdist
+      - id: install-ttsim
+        kind: shell
+        shell:
+          run:
+            - tar -xf sim.tar
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - |
+              .torrentci/scripts/run-ttnn-ttsim.sh blackhole './tests/scripts/run_ttnn_examples.sh'

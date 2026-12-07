@@ -58,6 +58,14 @@ TEST(CpShardingTest, ZigZagMatchesHandWrittenLayout) {
         (std::vector<uint32_t>{0, 1, 14, 15, 2, 3, 12, 13, 4, 5, 10, 11, 6, 7, 8, 9}));
 }
 
+TEST(CpShardingTest, ReadCpShardingAcceptsOnlyKnownNames) {
+    EXPECT_EQ(ttml::core::distributed::read_cp_sharding("contiguous"), CpSharding::Contiguous);
+    EXPECT_EQ(ttml::core::distributed::read_cp_sharding("zigzag"), CpSharding::ZigZag);
+    EXPECT_THAT(
+        [] { ttml::core::distributed::read_cp_sharding("zig-zag"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Supported: contiguous, zigzag")));
+}
+
 TEST(CpShardingTest, ZigZagRejectsSequenceNotSplitIntoWholeBlocks) {
     EXPECT_NO_THROW(validate_cp_sequence_length(CpSharding::ZigZag, 32U, 2U));
     EXPECT_NO_THROW(validate_cp_sequence_length(CpSharding::Contiguous, 34U, 2U));

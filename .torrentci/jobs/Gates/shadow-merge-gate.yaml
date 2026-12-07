@@ -12,6 +12,31 @@ dashboards:
     member-conditions:
       evaluate-on: [pull-request, merge-queue]
     members:
+      # llk-unit-tests: the paths GitHub's per-architecture SKU allowlist selects on.
+      - job: llk-unit-tests-wh-fd-0
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-1
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-2
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-fd-3
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-wh-sd
+        when:
+          changed: [llk-wormhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-fd-0
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-fd-1
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
+      - job: llk-unit-tests-bh-sd
+        when:
+          changed: [llk-blackhole, llk-common, llk-sfpi, llk-unit-tests, llk-ci, image]
       # runtime-basic-tests, one card per SKU.
       - job: runtime-basic-n150-asan
         when:
@@ -19,6 +44,19 @@ dashboards:
       - job: runtime-basic-p150b-asan
         when:
           changed: [cmake, tt-metalium, tt-metalium-tests, tt-nn-tests, image]
+      # train-merge-gate-tests, four GTEST shards on one p150b each.
+      - job: train-merge-gate-p150b-0
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-1
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-2
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
+      - job: train-merge-gate-p150b-3
+        when:
+          changed: [tt-train, cmake, tt-metalium, tt-nn, image]
       # ttnn-basic-tests, one card per SKU.
       - job: ttnn-basic-n150-asan
         when:
@@ -26,6 +64,17 @@ dashboards:
       - job: ttnn-basic-p150b-asan
         when:
           changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      # ttnn-merge-gate-tests, simulator legs (CPU only).
+      - job: ttnn-sim-example-wh
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      - job: ttnn-sim-example-bh
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
+      # ttsim-quasar-merge-gate-tests (CPU only).
+      - job: ttsim-quasar-cpp-unit-tests
+        when:
+          changed: [cmake, tt-metalium, llk-quasar, tt-metalium-tests, tt-nn-tests, ttsim-ci, image]
       - job: check-doc
       - job: check-metal-kernel-count
       - job: check-forbidden-imports
@@ -41,3 +90,23 @@ dashboards:
       - job: tsan-build
         when:
           changed: [any-code, image]
+      # Quasar perf tests compile, no card.
+      - job: llk-build-quasar-perf
+        when:
+          changed: [llk-quasar, llk-common, llk-sfpi, llk-perf, llk-ci, image]
+      # Full build across OS, compiler and stdlib combinations.
+      - job: build-sweep-2204-clang20-libstdcpp-debug
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2204-clang20-libcpp-release
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2204-gcc12-release
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2404-clang20-libstdcpp-release-lto
+        when:
+          changed: [cmake, any-code, image]
+      - job: build-sweep-2404-gcc14-release
+        when:
+          changed: [cmake, any-code, image]
