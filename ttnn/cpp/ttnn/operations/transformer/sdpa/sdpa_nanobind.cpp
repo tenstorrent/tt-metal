@@ -964,8 +964,8 @@ void bind_sdpa(nb::module_& mod) {
                 [1, H, Ts, D], or [1, H, Ts, D + 64] with the side_stats columns after it when side_stats is None.
             side_stats (ttnn.Tensor, optional): [1, H, Ts, 64] bf16 TILE in DRAM, written: per side row its running
                 max m (column 0, raw scores) and the sum l its output was normalized by (column 32; 2^-28 times the
-                true sum, a factor every partial shares). Partials s merge
-                as sum_s w_s O_s / sum_s w_s, w_s = l_s exp(scale (m_s - max_s m_s)). A block keeping nothing: zeros.
+                true sum, a factor every partial shares). Partials s merge as sum_s w_s O_s / sum_s w_s,
+                w_s = l_s exp(scale (m_s - max_s m_s)). A block keeping nothing: zeros.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.

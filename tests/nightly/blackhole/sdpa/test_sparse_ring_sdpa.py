@@ -924,7 +924,9 @@ def test_side_queries(runtime, block, geom, heads, kv_heads, kv_chains, inline):
     wr = torch.exp(ref_lse - torch.logsumexp(ref_lse, dim=0, keepdim=True)).nan_to_num(0.0)
     ref_merged = (wr[..., None] * ref_out).sum(0)
     p_merged = _pcc(ref_merged, merged)
-    logger.info(f"[side {geom} b{block}] partial pcc {p_part:.5f}, lse max err {lse_err:.4f}, merged pcc {p_merged:.5f}")
+    logger.info(
+        f"[side {geom} b{block}] partial pcc {p_part:.5f}, lse max err {lse_err:.4f}, merged pcc {p_merged:.5f}"
+    )
     assert p_part > 0.999 and p_merged > 0.999, f"side partial pcc {p_part:.5f}, merged {p_merged:.5f}"
     assert lse_err < 0.05, f"side max / sum off: log-sum-exp error {lse_err:.4f}"
 
