@@ -95,7 +95,35 @@ Other agent's run-a-ci run 47801893767 failed in 20 min: --impl took the impl_id
     gh workflow run manual-qb2-vllm-test.yml -R tenstorrent/agentic-models --ref mvasiljevic/qwen4-ab \
       -f model=qwen4_35b_a3b -f workflow=release -f spec=catalog -f impl=qwen4-35b-a3b-qb2 \
       -f inference-server-ref=mvasiljevic/qwen4-ab
-(--ci-mode stays on: GPQA runs all 198 and DeepSWE the 4 tasks.)
+(--ci-mode stays on: GPQA runs all 198 and DeepSWE the 4 tasks.) This single-profile release keeps working as is.
+
+Three-profile release (am 2c7e10c5, tti mvasiljevic/qwen4-ab-profiles 533eab4f; needs the next CI image: buckets series,
+QWEN4_DECODE_ASYNC_READ, 8-bit n-gram table). One dispatch, a matrix of legs, each its own job on its own runner:
+- leg 0, 16-seat 262K (qwen4-35b-a3b-qb2): benchmarks, then GPQA-198 (extra profile, same impl), then the 1M profile's
+  benchmarks (512K / 1M rows); the benchmark rows are merged as before (merge step unchanged).
+- leg 1, 8-seat agentic (qwen4-35b-a3b-qb2-agentic, 8 seats at 262K, QWEN4_DECODE_BUCKETS=auto, async read): DeepSWE-4
+  at 4 trials at once.
+- optional legs 2-4: DeepSWE-113 shards k/3 on the agentic profile, full evals, 8 trials at once.
+
+    gh workflow run manual-qb2-vllm-test.yml -R tenstorrent/agentic-models --ref mvasiljevic/qwen4-ab \
+      -f model=qwen4_35b_a3b -f spec=catalog -f inference-server-ref=mvasiljevic/qwen4-ab-profiles \
+      -f workflow=benchmarks -f impl=qwen4-35b-a3b-qb2 \
+      -f extra-profiles="qwen4-35b-a3b-qb2:evals qwen4-35b-a3b-qb2-1m:benchmarks" \
+      -f parallel-profiles="qwen4-35b-a3b-qb2-agentic:agentic" \
+      [-f docker-image=<new image>]
+    # + the shards: parallel-profiles="qwen4-35b-a3b-qb2-agentic:agentic qwen4-35b-a3b-qb2-agentic:agentic@1/3
+    #                qwen4-35b-a3b-qb2-agentic:agentic@2/3 qwen4-35b-a3b-qb2-agentic:agentic@3/3"
+
+A parallel leg's impl shares the volume of the impl its id extends (symlink), so it downloads nothing on a host that
+already holds the 16-seat volume. An unhealthy host re-dispatches only that leg, as a run of its own on the same image.
+The agentic profile's KV pool (max_tokens_all_users_override and QWEN4_KV_POOL_TOKENS) is a PLACEHOLDER 589824 until
+the buckets agent reports the measured 8@262144 pool.
+
+Agentic-profile dry run alone (single leg, no new wiring needed):
+
+    gh workflow run manual-qb2-vllm-test.yml -R tenstorrent/agentic-models --ref mvasiljevic/qwen4-ab \
+      -f model=qwen4_35b_a3b -f spec=catalog -f inference-server-ref=mvasiljevic/qwen4-ab-profiles \
+      -f workflow=agentic -f impl=qwen4-35b-a3b-qb2-agentic [-f docker-image=<new image>]
 
 ## QB2 CI runners (bh-qb-ge), from job logs
 
