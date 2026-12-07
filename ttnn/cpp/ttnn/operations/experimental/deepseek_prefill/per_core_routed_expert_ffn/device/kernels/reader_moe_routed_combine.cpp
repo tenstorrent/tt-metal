@@ -41,6 +41,9 @@ constexpr uint32_t W_PAGE = get_named_compile_time_arg_val("weights_page_bytes")
 constexpr uint32_t W_T = get_named_compile_time_arg_val("weights_rows");
 constexpr uint32_t W_T_TILES = (W_T + 31) / 32;
 constexpr uint32_t W_STRIDE = 2 * ROW_STRIDE;  // per token: up to 32 words of weights (or a routing row)
+// whole tiles per head: a token tile's routing is whole faces, read as [column face][32 rows][64 bytes]
+constexpr bool W_FACES = W_TILED && W_T % 32 == 0;
+constexpr uint32_t W_COLUMN_FACES = (2 * K + 15) / 16;
 // scratch layout (bytes)
 constexpr uint32_t O_INDEX = get_named_compile_time_arg_val("o_index");    // 32 combine_row_index rows
 constexpr uint32_t O_WEIGHT = get_named_compile_time_arg_val("o_weight");  // 32 weight rows
@@ -81,10 +84,23 @@ void kernel_main() {
     for (uint32_t u = start; u < start + count; ++u) {
         const uint32_t t0 = u * 32;
         const uint32_t tokens = N - t0 < 32 ? N - t0 : 32;
+        if constexpr (W_FACES) {
+            const uint32_t page = (t0 / W_T) * W_T_TILES + (t0 % W_T) / 32;
+            for (uint32_t f = 0; f < W_COLUMN_FACES; ++f) {
+                for (uint32_t h = 0; h < 2; ++h) {  // rows 0-15, 16-31
+                    noc.async_read(
+                        weight_acc,
+                        CoreLocalMem<uint32_t>(base + O_WEIGHT + f * 2048 + h * 1024),
+                        1024,
+                        {.page_id = page, .offset_bytes = (h * 2 + f) * 1024},
+                        {});
+                }
+            }
+        }
         for (uint32_t i = 0; i < tokens; ++i) {
             noc.async_read(
                 index_acc, CoreLocalMem<uint32_t>(base + O_INDEX + i * ROW_STRIDE), K * 4, {.page_id = t0 + i}, {});
-            if constexpr (W_TILED) {
+            if constexpr (W_TILED && !W_FACES) {
                 // row t of a tile: columns 0-15 in face (t / 16) * 2, 16-31 in the next face, 64 bytes each
                 const uint32_t row = t0 + i, t = row % W_T;
                 const uint32_t page = (row / W_T) * W_T_TILES + t / 32;
@@ -97,7 +113,7 @@ void kernel_main() {
                         {.page_id = page, .offset_bytes = at + f * 1024},
                         {});
                 }
-            } else {
+            } else if constexpr (!W_TILED) {
                 noc.async_read(
                     weight_acc, CoreLocalMem<uint32_t>(base + O_WEIGHT + i * W_STRIDE), K * 4, {.page_id = t0 + i}, {});
             }
@@ -112,12 +128,17 @@ void kernel_main() {
                 continue;
             }
             const uint32_t* index = reinterpret_cast<const uint32_t*>(base + O_INDEX + i * ROW_STRIDE);
-            const uint32_t* weight =
-                reinterpret_cast<const uint32_t*>(base + O_WEIGHT + i * W_STRIDE) + (W_TILED ? K : 0);
+            const uint32_t* row = reinterpret_cast<const uint32_t*>(base + O_WEIGHT + i * (W_FACES ? 64 : W_STRIDE));
+            const auto weight = [&](uint32_t j) {
+                if constexpr (W_FACES) {
+                    return row[((K + j) / 16) * 512 + (K + j) % 16];  // column face (K + j) / 16: 2048 bytes apart
+                }
+                return row[(W_TILED ? K : 0) + j];
+            };
             for (uint32_t j = 0; j < K; ++j) {
                 if (index[j] < Y_ROWS) {  // else not routed to an expert here
                     pair_row[i * K + pairs[i]] = index[j];
-                    pair_weight[i * K + pairs[i]] = weight[j];
+                    pair_weight[i * K + pairs[i]] = weight(j);
                     ++pairs[i];
                 }
             }
