@@ -571,10 +571,13 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
 
+    // The generic chain kernel splits its tiles by thread id, so it alone may run on several compute threads.
+    const bool generic_chain_kernel =
+        bf16_kernel_defines || !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype());
     const std::string compute_path = fmt::format(
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/compute/{}",
-        bf16_kernel_defines ? std::string_view{"eltwise_sfpu_metal2.cpp"}
-                            : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
+        generic_chain_kernel ? std::string_view{"eltwise_sfpu_metal2.cpp"}
+                             : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
 
     DataFormat dfb_data_format_for_input =
         (ops_chain[0].type() == unary::UnaryOpType::BITCAST) ? dfb_data_format_output : dfb_data_format;
@@ -591,8 +594,8 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     constexpr uint32_t kComputeThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
     static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
-    const bool threaded = arch == tt::ARCH::QUASAR && !has_sharding && !rm_interleaved && !dram_flow && !needs_tmp0 &&
-                          compute_path.ends_with("eltwise_sfpu_metal2.cpp");
+    const bool threaded = arch == tt::ARCH::QUASAR && generic_chain_kernel && !has_sharding && !rm_interleaved &&
+                          !dram_flow && !needs_tmp0;
     const uint32_t reader_threads = threaded ? kReaderThreads : 1;
     const uint32_t compute_threads = threaded ? kComputeThreads : 1;
     const uint32_t writer_threads = threaded ? kWriterThreads : 1;
