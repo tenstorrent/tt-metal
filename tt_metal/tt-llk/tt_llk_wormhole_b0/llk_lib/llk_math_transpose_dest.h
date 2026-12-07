@@ -160,6 +160,8 @@ inline void transpose_dest_32b()
  * @param dst_index: Tile index into the destination register.
  * @note Call @ref _llk_math_transpose_dest_init_ with matching template args before this function, and
  *       @ref _llk_math_transpose_dest_uninit_ after it to restore modified state.
+ * @note Init must be re-run if topk or another recorder wrote replay slots [16, 32) since the last init
+ *       (see the replay buffer ownership note of topk_tile_init); asserted for topk only.
  * @note On the unpack thread, the tile must already be in dest (via @ref _llk_unpack_A_ datacopy);
  *       @ref _llk_unpack_set_srcb_dummy_valid_ marks SrcB valid so the MOVB2D/MOVD2B sequence can run.
  * @note <transpose_of_faces=false, is_32bit=false> is not supported.
@@ -366,6 +368,7 @@ inline void transpose_dest_configure_mop()
  * @tparam transpose_of_faces: Also transpose the arrangement of faces, not just elements within a face.
  * @tparam is_32bit: True for 32-bit datums (configures the format-switching transpose path).
  * @note @ref _llk_math_transpose_dest_ runs the configured transpose with matching template args.
+ * @note Records replay slots [16, 32); re-run after topk or another recorder of those slots.
  */
 template <bool transpose_of_faces = true, bool is_32bit = false>
 inline void _llk_math_transpose_dest_init_()

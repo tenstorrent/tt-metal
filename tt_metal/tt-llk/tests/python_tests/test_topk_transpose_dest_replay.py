@@ -1,26 +1,19 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression test for the topk replay-buffer contract on Wormhole.
-
-topk records anywhere in the math thread's replay buffer, including the slots transpose_dest
-recorded at init. The kernel transposes tile 0, runs a topk local sort, re-runs the
-transpose_dest init and transposes tile 1; both tiles must match the golden bit for bit.
-
-Omitting the re-init trips the LLK_ASSERT in _llk_math_transpose_dest_. That variant is not
-swept: an LLK assert leaves the core halted, and conftest reports it as a failure.
-"""
+"""topk overwrites the replay slots transpose_dest records at init; a transpose_dest re-init
+after topk must give a bit exact transpose of both tiles."""
 
 import torch
 from conftest import skip_for_blackhole, skip_for_quasar
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     DataCopyGolden,
     TransposeGolden,
     get_golden_generator,
 )
 from helpers.llk_params import DestAccumulation, Transpose
-from helpers.param_config import input_output_formats, parametrize
+from helpers.param_config import parametrize
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import BuildMode, TestConfig
@@ -34,11 +27,10 @@ pytestmark = [skip_for_blackhole, skip_for_quasar]
 INPUT_DIMENSIONS = [32, 64]
 
 
-@parametrize(
-    formats=input_output_formats([DataFormat.Float32], same=True),
-    math_transpose_faces=[Transpose.Yes, Transpose.No],
-)
-def test_topk_transpose_dest_replay(formats, math_transpose_faces):
+@parametrize(math_transpose_faces=[Transpose.Yes, Transpose.No])
+def test_topk_transpose_dest_replay(math_transpose_faces):
+    # The 32-bit unpack-to-dest transpose path requires Float32.
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=INPUT_DIMENSIONS,
