@@ -112,6 +112,42 @@ plain 2p.
   motion scene ex2 seed 44, then 2e / eh / ep on the first+last fast recipe (f3r1) at seeds 44 42 43; up to 3 jobs,
   T1449_CAP=8. next1449.sh starts it when `jb.done` exists. Log and rc: run 5322's `jc.log`, `jc.rc`.
 
+## State at 15:50 PST 12-07 (newest; read this first)
+- Note `ROWS erosmax-colour cause` (2 parts) posted 15:50 PST with job 686's export rows below; sheet-686.png and one colour strip opened first.
+- Times in the 15:45 section ran a few minutes ahead of the clock (written about 15:32 PST).
+- Note `ROWS erosmax-colour device 1` posted about 15:40 PST (job 676's rows on the export, with the sheet
+  stills/sheet-676.png, stills/gain-676-2x.png and the difference still opened first). New in it: the refine's added
+  colour is a shift, not a gain (sheet1449.py gain, 2x.u.yuv against 2x.yuv: U mean -16.0 to -17.1 from frame 1 on,
+  line 1.00x - 1.0; frame 0 -16.04 to -16.16): a uniform move of each frame's mean, which is what the key puts back.
+  Bicubic is out by eye too (doubled sign text). The lossless frames of out/v1t are deleted (data folder 16G then).
+- Job 686 (chain jb, label v1to = every speed default off) ran 15:37-15:42 PST, exit 0, 3 clips.
+  rows/dev-v1to.{txt,jsonl} (raw decode; chroma / picture at frames 0 1 4 24 120):
+  as served (v1t, job 676)             hand-off 1.050 flat; clip 1.054 1.083 1.100 1.100 1.120 (frame 4 / frame 0 1.044)
+  refine alone at full fidelity (2i)   from v1t's hand-off:  1.045 1.074 1.090 1.085 1.103 (1.043)
+  both passes at full fidelity (2x)    hand-off 1.037 flat; clip 1.044 1.061 1.069 1.064 1.079 (1.024)
+  the same at 5 s (124 frames)         hand-off 1.032 flat; clip 1.043 1.056 1.062 1.056 1.063 at frame 120 (1.018)
+  Reading: (b) no speed default on the refine adds the rise: the refine at full fidelity on the served hand-off rises
+  as served does (1.043 against 1.044). The 2 points between served and all-off come with the small pass's hand-off,
+  so a fidelity switch on the refine alone is no fix. (a) 5 s rises like 10 s from frame 1 on: position, not length.
+  Host-side matches on the all-off final latent (driver _post, decoded): ps (small pass's mean and std per latent
+  frame) and pw (low band from the small pass) read flat 1.04, but luma 1.6 grey levels darker (-5.1 against -3.5);
+  pm (small pass's mean) flat 1.08; pk (pm + one shift to the clean picture latent at frame 0) 1.027 1.044 1.062
+  1.050 1.055: a constant shift does not decode flat over frames 0-8. So for the key: `handoff` should read flat but
+  risks C2; `picture` risks C1 against frame 0. The head job decides.
+- p686.sh (run 5322 `p686.rc`, started 15:47 PST): rule1449.py post of v1to's 2x, 2i, 2x.u and the 5 s clip, then
+  stills/sheet-686.png. after1449.sh posts the other v1to decodes last.
+- Head job: chain jc submitted broker job 694 at 15:43 PST (fifth in line then; up to 3 jobs of 600 s).
+- after1449.sh (detached as `after2`, rc run 5322 `after2.rc`; the first launch `after` was stopped by me to relaunch
+  it): waits for chain jc's end, then writes, with no model wake, /home/smarton/fasth3/data/t1449/rows/
+  fix-post.txt (log), fix-two-pass-{ch,cp}.txt, fix-motion-{ch,cp}.txt, fix-fast-{eh,ep}.txt (rule tables C1-C7,
+  fix against as served, seeds 44 42 43), fix-gain-{ch,cp}.txt, fix-after.head (head rows done), fix-after.done (all
+  done); pictures stills/sheet-fix-two-pass-s44.png, sheet-fix-fast-s44.png, gain-fix-{ch,cp}-s44.png and the
+  `-against-` crop sheets; motion-scene files under the private folder's motion/.
+- Wake: read rows/fix-*.txt, open the sheets, the crop sheets and two difference videos' stills first; check v1th
+  2p-s44 against v1t 2x-s44 (key unset = unchanged); then delete out/v1to/*.yuv and out/v1th/*.yuv and go on with
+  steps 3 and 4 of "Next" below. Obligations o569 and o591: progress recorded about 15:40 and at the hand-off; due
+  again 2 h later.
+
 ## Next (at the wake after chain jc)
 1. Read rows/dev-v1to.txt (job 686: 2x at full fidelity with its pm/ps/pw/pk decodes, 2i = the refine alone at full
    fidelity from v1t's hand-off, the 5 s arm) and post it as an addendum to the cause note. Single-switch jobs
