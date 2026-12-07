@@ -1786,16 +1786,29 @@ _COMPARE_ZERO_INT32_GOLDEN = {
 }
 
 
-# Not run on Wormhole: its calculate_comp_int is a different kernel, and #60989 reports that it
-# loses INT32_MIN in gtz / lez. Drop the skip when that fix lands.
-@skip_for_wormhole
+# Wormhole's calculate_comp_int is a different kernel. #60989 measured it through ttnn at
+# INT32_MIN: eqz / nez / ltz / gez wrong (the sign-magnitude load reads the word as 0), gtz / lez
+# right only because that and a compare overflow cancel. This harness has not been run on
+# Wormhole, so all six are non-strict there until that fix lands.
+_COMPARE_ZERO_INT32_WORMHOLE_REASON = (
+    "Wormhole calculate_comp_int loses INT32_MIN; fix tracked in tt-metal #60989"
+)
+
+
 @pytest.mark.parametrize(
     "mathop", _COMPARE_ZERO_OPS, ids=lambda op: f"mathop:{op.name}"
 )
-def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(mathop: MathOperation):
+def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
+    request, mathop: MathOperation
+):
     """Each Int32 comparison-to-zero op, exactly, on two's-complement words that include
     both ends of the range. The values repeat over every lane, so neighbouring rows differ.
     """
+    if TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE:
+        request.node.add_marker(
+            pytest.mark.xfail(reason=_COMPARE_ZERO_INT32_WORMHOLE_REASON, strict=False)
+        )
+
     formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
     input_dimensions = [64, 64]
     num_elements = input_dimensions[0] * input_dimensions[1]
