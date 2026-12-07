@@ -11,12 +11,12 @@
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
@@ -240,7 +240,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
     // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = (in1_is_locally_sharded || use_global_cb)
@@ -1251,7 +1251,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
     // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
@@ -3251,7 +3251,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     bool row_broadcast_bias = true,
     CoreCoord sub_device_start_core = {0, 0},
     const ttnn::PrefetcherPipeList& prefetcher_pipes = {},
-    ttsl::optional_reference<const McastIn0Sparsity> sparsity = std::nullopt) {
+    ttsl::optional_reference<const McastIn0Sparsity> sparsity = std::nullopt,
+    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
     using tt::tt_metal::num_cores_to_corerangeset_in_subcoregrids;
 
     // currently only support transpose of the full tile
@@ -3276,7 +3277,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
 
     // Mask-mode sparsity (the sparse matmul): the in0 sender and the in1 sender/writer read the mask
     // page and skip the batches it zeroes, and the in0 receivers and compute loop num_batch_compute
-    // times. Their batch loops scan in0_B outer batches of batchB groups each.
+    // times. Their batch loops scan in0_B outer batches of batchB groups each. In indexed mode
+    // (num_active > 0) the "mask" is the group id list instead: the in0 sender reads nothing, the in1
+    // sender/writer reads the ids only to check them, and every kernel loops num_active times.
     const bool use_sparsity = sparsity.has_value();
     if (use_sparsity) {
         TT_FATAL(
@@ -3307,7 +3310,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
     // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size =
@@ -3984,7 +3987,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 {"batchB", use_sparsity ? sparsity->batchB : 0u},
                 {"bcast_A", use_sparsity ? static_cast<uint32_t>(sparsity->bcast_A) : 1u},
                 {"get_batch_from_reader", use_sparsity ? static_cast<uint32_t>(sparsity->get_batch_from_reader) : 0u},
-                {"num_active", 0u},
+                {"num_active", use_sparsity ? sparsity->num_active : 0u},
             };
             if (use_sparsity) {
                 cta.insert({"sparsity_pagesize", mask_aligned_page_size});
@@ -4017,6 +4020,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 };
                 add_sparsity_bindings(k, SPARSITY_IN0_SCRATCH);
                 k.runtime_arg_schema = {.runtime_arg_names = {"in0_tensor_start_tile_id", "last_block_h"}};
+            }
+            if (batch_broadcast.has_value()) {
+                operations::matmul::utilities::add_batch_broadcast_args(k, *batch_broadcast, M * K, std::nullopt);
             }
             return k;
         };
@@ -4118,7 +4124,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                     {"out_subblock_tile_count", out_subblock_w * out_subblock_h},
                     {"MtNt", M * N},
                     {"compact_output", use_sparsity ? static_cast<uint32_t>(sparsity->compact_output) : 0u},
-                    {"num_active", 0u},
+                    {"num_active", use_sparsity ? sparsity->num_active : 0u},
                 },
             .hw_config = in1_sender_hw_config,
         };
@@ -4160,6 +4166,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
             in1_sender_rta_names.push_back("last_num_blocks_w_dim");
         }
         in1_sender.runtime_arg_schema = {.runtime_arg_names = std::move(in1_sender_rta_names)};
+        if (batch_broadcast.has_value()) {
+            operations::matmul::utilities::add_batch_broadcast_args(in1_sender, *batch_broadcast, std::nullopt, K * N);
+        }
         kernels.push_back(std::move(in1_sender));
     }
 
@@ -5105,7 +5114,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     bool output_is_sharded,
     bool untilize_out,
     bool row_broadcast_bias = true,
-    CoreCoord sub_device_start_core = {0, 0}) {
+    CoreCoord sub_device_start_core = {0, 0},
+    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
     // currently only support transpose of the full tile
     bool in0_transpose_tile = in0_tile.get_transpose_of_faces() && in0_tile.get_transpose_within_face();
     bool in1_transpose_tile = in1_tile.get_transpose_of_faces() && in1_tile.get_transpose_within_face();
@@ -5132,7 +5142,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
     // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
@@ -5642,6 +5652,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                 .endpoint_type = DFBEndpointType::CONSUMER,
             });
         }
+        if (batch_broadcast.has_value()) {
+            operations::matmul::utilities::add_batch_broadcast_args(in0_sender, *batch_broadcast, M * K, std::nullopt);
+        }
         kernels.push_back(std::move(in0_sender));
     }
 
@@ -5734,6 +5747,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             in1_sender_rta_names.push_back("last_num_blocks_w_dim");
         }
         in1_sender.runtime_arg_schema = {.runtime_arg_names = std::move(in1_sender_rta_names)};
+        if (batch_broadcast.has_value()) {
+            operations::matmul::utilities::add_batch_broadcast_args(in1_sender, *batch_broadcast, std::nullopt, K * N);
+        }
         kernels.push_back(std::move(in1_sender));
     }
 
@@ -6670,8 +6686,15 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
             operation_attributes.prefetcher_pipes);
     }
 
-    const auto in0_B = fuse_batch ? 1 : get_batch_size(a_shape_padded);
-    const auto in1_B = fuse_batch ? 1 : get_batch_size(b_shape_padded);
+    // Broadcast batch dims are read in place, so the senders loop over the output's batches. A batch-1 A keeps the
+    // mcast_in1 program's in0 reuse, which holds A in L1 for every B batch.
+    const bool in0_reuse =
+        get_batch_size(a_shape_padded) == 1 && !mcast_in0 && !program_config.fused_activation.has_value();
+    const auto batch_broadcast =
+        fuse_batch || in0_reuse ? std::nullopt : get_batch_broadcast(a_shape_padded, b_shape_padded);
+    const uint32_t out_B = get_output_batch_size(a_shape_padded, b_shape_padded);
+    const auto in0_B = fuse_batch ? 1 : (batch_broadcast.has_value() ? out_B : get_batch_size(a_shape_padded));
+    const auto in1_B = fuse_batch ? 1 : (batch_broadcast.has_value() ? out_B : get_batch_size(b_shape_padded));
     const auto Mt = get_M_dim(a_shape_padded, in0_tile, fuse_batch);
     const auto Kt = get_K_dim(a_shape_padded, in0_tile);
     const auto Nt = get_N_dim(b_shape_padded, in1_tile);
@@ -6765,7 +6788,9 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
             fused_op_signaler,
             fused_matmul_bias_row_broadcastable(bias),
             sub_device_start_core,
-            operation_attributes.prefetcher_pipes);
+            operation_attributes.prefetcher_pipes,
+            std::nullopt,
+            batch_broadcast);
     }
     return reuse_mcast_1d_optimized_helpers::create_program_mcast_in1_artifacts(
         a,
@@ -6807,7 +6832,8 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
         output.memory_config().is_sharded(),
         untilize_out,
         fused_matmul_bias_row_broadcastable(bias),
-        sub_device_start_core);
+        sub_device_start_core,
+        batch_broadcast);
 }
 
 MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t matmul_multi_core_reuse_mcast_1d_optimized_helper(

@@ -22,7 +22,7 @@ namespace {
 std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const LogicalGraph& g) {
     std::map<FabricNodeId, PerDirectionCapabilities> chips;
     for (const auto& r : g.routers) {
-        chips[r.port.node].at(*r.port.direction) = r.port.capability;
+        chips[r.port.node].at(*r.port.direction) = stock_capability(r.port.capability, *r.port.direction);
     }
     return chips;
 }
@@ -106,6 +106,11 @@ void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options) 
         }
         for (uint32_t vc = 0; vc < counts.size(); ++vc) {
             counts[vc] = std::max(counts[vc], shape.sender_counts[vc]);
+            // no stock layout to match (a forwarding VC2, an inter-domain router): padding keeps positions, not service
+            if ((vc == 2 && options.vc_config.vc2_forwards) || port.capability == EdgeCapability::INTERDOMAIN ||
+                port.capability == EdgeCapability::INTRADOMAIN) {
+                continue;
+            }
             for (uint32_t i = 0; i < counts[vc]; ++i) {
                 if (!used.contains({vc, i})) {
                     cg.legacy_slots.push_back(LegacySlot{.router = r, .vc = vc, .index = i});
@@ -127,13 +132,14 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
         const auto facing = builder::routing_direction_to_eth_direction(*port.direction);
         const bool express = options.express_axis.contains(port.node.mesh_id);
         const auto queries = express ? ring_queries(port.node) : ProtectedRingQueries{};
-        const NonExpressInjectionPolicy non_express_policy(options.topology, facing);
+        const NonExpressInjectionPolicy non_express_policy(options.topology, facing, options.vc_config.inter_domain);
         const ExpressInjectionPolicy express_policy(queries, caps, z_role_of(caps), *port.direction, port.capability);
         const InjectionPolicy& policy = express ? static_cast<const InjectionPolicy&>(express_policy)
                                                 : static_cast<const InjectionPolicy&>(non_express_policy);
         // no producer: the worker
         const auto enters_ring = [&](uint32_t vc, std::optional<eth_chan_directions> producer) {
-            if (!builder_config::bubble_flow_control_enabled_on_vc(vc) || !policy.participates(vc)) {
+            if (!builder_config::bubble_flow_control_enabled_on_vc(vc, options.vc_config.inter_domain) ||
+                !policy.participates(vc)) {
                 return false;
             }
             return producer ? policy.producer_is_injection(vc, *producer) : policy.worker_is_injection(vc);

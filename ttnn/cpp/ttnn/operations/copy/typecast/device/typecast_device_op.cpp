@@ -6,7 +6,7 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 using namespace tt::tt_metal;
 
@@ -39,7 +39,9 @@ bool can_use_sharded_optimized_factory(const TypecastParams& args, const Typecas
     }
 
     if (args.input_dtype != DataType::BFLOAT8_B && args.input_dtype != DataType::BFLOAT4_B) {
-        if ((shard_spec.shape[1] * tt::datum_size(act_df)) % hal::get_l1_alignment() != 0) {
+        const uint32_t l1_alignment =
+            tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment();
+        if ((shard_spec.shape[1] * tt::datum_size(act_df)) % l1_alignment != 0) {
             return false;
         }
         size_t shard_size_in_bytes = shard_spec.shape[0] * shard_spec.shape[1] * tt::datum_size(act_df);
@@ -112,6 +114,36 @@ void TypecastDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             args.sub_core_grids.has_value() == false,
             "Typecast operation does not support sub_core_grids when input tensor is in Row-Major layout.");
+
+        // RM chunked factory: only inner-H may be padded on input; outer-dim or output inner-W
+        // padding would alias padding into the output. h_logical>0 guards a kernel divide by zero.
+        if (!input_tensor.is_sharded() && !args.sub_core_grids.has_value()) {
+            const auto& logical = input_tensor.logical_shape();
+            const auto& in_padded = input_tensor.padded_shape();
+            const auto out_padded =
+                preallocated_output_tensor.has_value() ? preallocated_output_tensor->padded_shape() : logical;
+            const uint32_t rank = logical.rank();
+            // Zero-volume tensors fall through to skip_launch; only guard non-empty RM inputs.
+            TT_FATAL(
+                rank < 2 || logical[rank - 2] > 0 || logical.volume() == 0,
+                "Typecast RM requires logical rank-2 dim > 0 (got {})",
+                logical);
+            for (int i = 0; i + 2 < static_cast<int>(rank); ++i) {
+                TT_FATAL(
+                    in_padded[i] == logical[i] && out_padded[i] == logical[i],
+                    "Typecast RM does not support outer-dim padding (dim {}): logical={} input_padded={} "
+                    "output_padded={}",
+                    i,
+                    logical[i],
+                    in_padded[i],
+                    out_padded[i]);
+            }
+            TT_FATAL(
+                rank < 1 || out_padded[-1] == logical[-1],
+                "Typecast RM does not support inner-W padding on output: logical W={} output_padded W={}",
+                logical[-1],
+                out_padded[-1]);
+        }
     }
 
     const TensorMemoryLayout& input_tensor_memory_layout = input_tensor.memory_config().memory_layout();
@@ -122,7 +154,8 @@ void TypecastDeviceOperation::validate_on_program_cache_miss(
         out_memory_config.memory_layout());
 
     if (input_tensor.is_sharded()) {
-        const uint32_t l1_alignment = hal::get_l1_alignment();
+        const uint32_t l1_alignment =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
         const uint32_t page_size_bytes = input_tensor.mesh_buffer().page_size();
         TT_FATAL(
             page_size_bytes == input_tensor.mesh_buffer().aligned_page_size(),

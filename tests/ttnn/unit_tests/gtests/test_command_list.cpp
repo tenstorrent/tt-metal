@@ -8,10 +8,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -20,13 +22,14 @@
 
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <internal/mesh_device.hpp>
 
 #include "ttnn/command_list.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/normalization/softmax/device/softmax_device_operation.hpp"
@@ -50,6 +53,69 @@ protected:
             ttnn::Shape{1, 1, 32, 64}, TensorLayout(DataType::BFLOAT16, Layout::TILE, MemoryConfig{}));
         return Tensor::from_vector(values, spec, device_);
     }
+
+    // Records a single-core row-major ttnn::pad, whose factory allocates an L1 pad-value tensor and hands it to the
+    // program cache, then replays the list and checks the output. after_build runs between build() and the replay.
+    void expect_pad_replays(const std::function<void()>& after_build) const {
+        constexpr uint32_t width = 32;
+        constexpr float pad_value = 3.0f;
+        std::vector<float> values(32 * width);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<float>(static_cast<int>(i % 11) - 5);
+        }
+        const Tensor input = Tensor::from_vector(
+            values,
+            TensorSpec(
+                ttnn::Shape{1, 1, 32, width}, TensorLayout(DataType::BFLOAT16, Layout::ROW_MAJOR, MemoryConfig{})),
+            device_);
+
+        // The builder also holds op-owned tensors, so it is destroyed before replay.
+        Tensor output;
+        CommandList command_list = [&] {
+            CommandListBuilder builder(*device_);
+            {
+                auto recording = builder.record_scope();
+                output = ttnn::pad(
+                    input,
+                    ttsl::SmallVector<std::array<uint32_t, 2>>{{0, 0}, {0, 0}, {0, 0}, {0, width}},
+                    pad_value,
+                    /*use_multicore=*/false);
+            }
+            return builder.build(QueueId{0});
+        }();
+        after_build();
+
+        // Same spec as pad's pad-value tensor, so it takes that tensor's L1 if the list let it be freed.
+        const Tensor clobber = Tensor::from_vector(
+            std::vector<uint32_t>(16, 0),
+            TensorSpec(
+                ttnn::Shape{1, 1, 1, 16},
+                TensorLayout(
+                    DataType::UINT32,
+                    Layout::ROW_MAJOR,
+                    MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1})),
+            device_);
+
+        command_list.enqueue(/*blocking=*/true);
+
+        const std::vector<float> result = output.to_vector<float>();
+        ASSERT_EQ(result.size(), values.size() * 2);
+        for (uint32_t row = 0; row < 32; ++row) {
+            for (uint32_t col = 0; col < 2 * width; ++col) {
+                const float expected = col < width ? values[(row * width) + col] : pad_value;
+                EXPECT_EQ(result[(row * 2 * width) + col], expected) << "at row " << row << ", column " << col;
+            }
+        }
+
+        const auto l1_allocated = [&] {
+            return device_->allocator()->get_statistics(BufferType::L1).total_allocated_bytes;
+        };
+        const size_t l1_held = l1_allocated();
+        {
+            [[maybe_unused]] const CommandList released = std::move(command_list);
+        }
+        EXPECT_LT(l1_allocated(), l1_held) << "The list should hold pad's pad-value tensor until it is destroyed";
+    }
 };
 
 TEST_F(CommandListTest, RecordBuildReplay) {
@@ -69,8 +135,7 @@ TEST_F(CommandListTest, RecordBuildReplay) {
     EXPECT_FALSE(builder.is_recording());
 
     CommandList command_list = builder.build(QueueId{0});
-    builder.deallocate();
-    EXPECT_EQ(*command_list.cq_id(), 0);
+    EXPECT_EQ(&command_list.command_queue(), &device_->mesh_command_queue(0));
 
     command_list.enqueue(/*blocking=*/true);
 
@@ -79,20 +144,50 @@ TEST_F(CommandListTest, RecordBuildReplay) {
     for (size_t i = 0; i < values.size(); ++i) {
         EXPECT_EQ(result[i], std::max(values[i], 0.0f)) << "at index " << i;
     }
-    command_list.deallocate();
+}
+
+TEST_F(CommandListTest, PadReplaysAfterProgramCacheClear) {
+    expect_pad_replays([this] { device_->clear_program_cache(); });
+}
+
+TEST_F(CommandListTest, PadReplaysWithProgramCacheDisabled) {
+    device_->disable_and_clear_program_cache();
+    expect_pad_replays([] {});
 }
 
 TEST_F(CommandListTest, LegacyOpIsRejected) {
     const Tensor input = make_input(std::vector<float>(32 * 64, 1.0f));
     CommandListBuilder builder(*device_);
-    auto recording = builder.record_scope();
-    try {
-        (void)ttnn::add(input, input);
-        FAIL() << "Recording a legacy-factory op should throw";
-    } catch (const std::exception& e) {
-        EXPECT_THAT(std::string(e.what()), ::testing::HasSubstr("cannot be recorded into a command list"));
+    {
+        auto recording = builder.record_scope();
+        try {
+            (void)ttnn::add(input, input);
+            FAIL() << "Recording a legacy-factory op should throw";
+        } catch (const std::exception& e) {
+            EXPECT_THAT(std::string(e.what()), ::testing::HasSubstr("cannot be recorded into a command list"));
+        }
+        EXPECT_TRUE(builder.is_recording());
     }
-    EXPECT_TRUE(builder.is_recording());
+    EXPECT_THAT(
+        [&] { (void)builder.build(); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("An error interrupted recording")));
+}
+
+TEST_F(CommandListTest, ExceptionLeavingRecordScopeRequiresClear) {
+    CommandListBuilder builder(*device_);
+    EXPECT_THAT(
+        [&] {
+            auto recording = builder.record_scope();
+            throw std::runtime_error("user error");
+        },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("user error")));
+    EXPECT_THAT(
+        [&] { (void)builder.build(); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("An error interrupted recording")));
+    builder.clear();
+    EXPECT_THAT(
+        [&] { (void)builder.build(); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("Cannot build an empty CommandList")));
 }
 
 TEST_F(CommandListTest, BuilderLifetimeErrors) {
@@ -103,12 +198,14 @@ TEST_F(CommandListTest, BuilderLifetimeErrors) {
         auto recording = builder.record_scope();
         EXPECT_ANY_THROW(builder.begin_recording());
         EXPECT_ANY_THROW(builder.clear());
-        EXPECT_ANY_THROW(builder.deallocate());
     }
-    builder.deallocate();
+    {
+        [[maybe_unused]] const CommandListBuilder released = std::move(builder);
+    }
     EXPECT_THAT(
-        [&] { (void)builder.build(); },
-        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("CommandListBuilder has been deallocated")));
+        [&] { (void)builder.build(); },  // NOLINT(bugprone-use-after-move)
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("CommandListBuilder has been moved from")));
+    EXPECT_NO_THROW(CommandListBuilder replacement(*device_));
 }
 
 CmdListScalar real(double value) { return {value}; }
@@ -381,7 +478,6 @@ TEST_F(CommandListDeviceParamsTest, SoftmaxUpdatesInputAndScaleOnEachQueue) {
     }
     CommandList list_cq0 = builder.build(QueueId{0});
     CommandList list_cq1 = builder.build(QueueId{1});
-    builder.deallocate();
 
     list_cq0.update_args({{"input", input_b}, {"scale", real(0.25)}}, /*blocking=*/true);
     list_cq0.enqueue(/*blocking=*/true);
@@ -397,8 +493,6 @@ TEST_F(CommandListDeviceParamsTest, SoftmaxUpdatesInputAndScaleOnEachQueue) {
     EXPECT_THAT(
         [&] { list_cq0.update_args({{"scale", input_b}}); },
         ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("'scale' is a scalar")));
-    list_cq0.deallocate();
-    list_cq1.deallocate();
 }
 
 // Writes one op argument, "value", to two L1 words with different encodings. With `packed`, writer_a writes it
@@ -493,13 +587,11 @@ TEST_F(CommandListDeviceParamsTest, OneKeywordFansOutToTwoEncodings) {
         binds.finish();
     }
     CommandList list = builder.build(QueueId{0});
-    builder.deallocate();
 
     list.update_args({{"v", integer(0x1234)}}, /*blocking=*/true);
     list.enqueue(/*blocking=*/true);
     EXPECT_EQ(read_word(FanOutDeviceOperation::kAddressA), 0x1234u);
     EXPECT_EQ(read_word(FanOutDeviceOperation::kAddressB), 0x12341234u);
-    list.deallocate();
 }
 
 TEST_F(CommandListDeviceParamsTest, EachProgramKeepsItsOwnEncoder) {
@@ -521,13 +613,11 @@ TEST_F(CommandListDeviceParamsTest, EachProgramKeepsItsOwnEncoder) {
         binds.finish();
     }
     CommandList list = builder.build(QueueId{0});
-    builder.deallocate();
 
     list.update_args({{"v", integer(0x1234)}}, /*blocking=*/true);
     list.enqueue(/*blocking=*/true);
     EXPECT_EQ(read_word(FanOutDeviceOperation::kAddressA), 0x1234u);
     EXPECT_EQ(read_word(FanOutDeviceOperation::kAddressPacked), 0x12341234u);
-    list.deallocate();
 }
 
 }  // namespace ttnn::command_list::test
