@@ -166,7 +166,9 @@ INSTANTIATE_TEST_SUITE_P(
         ConcatCase{3, {2, 1, 32, 1}, {16, 48}, ttnn::Layout::TILE, 0U},
         ConcatCase{3, {2, 1, 32, 1}, {16, 48}, ttnn::Layout::ROW_MAJOR, 0U},
         // Non-rank-4 (rank 3).
-        ConcatCase{2, {2, 32, 1}, {16, 48}, ttnn::Layout::TILE, 0U}),
+        ConcatCase{2, {2, 32, 1}, {16, 48}, ttnn::Layout::TILE, 0U},
+        // Rank 1: every piece takes the untilize-once path.
+        ConcatCase{0, {1}, {16, 48}, ttnn::Layout::TILE, std::nullopt}),
     [](const ::testing::TestParamInfo<ConcatCase>& info) {
         std::string name;
         if (info.param.base.size() != 4U) {
@@ -225,6 +227,7 @@ INSTANTIATE_TEST_SUITE_P(
     SliceAutogradTest,
     ::testing::Values(
         SliceCase{0, {4, 2, 32, 64}, 1, 3},      // dim 0, zeros on both sides
+        SliceCase{0, {4, 2, 32, 64}, 0, 2},      // dim 0, start == 0 (ttnn::pad on an upper dim)
         SliceCase{1, {2, 4, 32, 64}, 1, 3},      // dim 1, zeros on both sides
         SliceCase{2, {1, 2, 128, 64}, 32, 96},   // TILE, start > 0, zeros on both sides
         SliceCase{2, {1, 1, 96, 32}, 64, 96},    // TILE, runs to the end: zeros before only
@@ -239,7 +242,10 @@ INSTANTIATE_TEST_SUITE_P(
         SliceCase{3, {1, 1, 32, 64}, 0, 17, ttnn::Layout::ROW_MAJOR},
         // Non-rank-4 (rank 3): both ttnn::pad (start == 0) and zeros+concat (start > 0).
         SliceCase{2, {2, 32, 64}, 0, 17},
-        SliceCase{2, {2, 32, 64}, 5, 37}),
+        SliceCase{2, {2, 32, 64}, 5, 37},
+        // Rank 1: zeros+concat (start > 0) and ttnn::pad (start == 0).
+        SliceCase{0, {64}, 5, 37},
+        SliceCase{0, {64}, 0, 17}),
     [](const ::testing::TestParamInfo<SliceCase>& info) {
         const auto& p = info.param;
         const auto rank = static_cast<int32_t>(p.shape.size());
