@@ -770,12 +770,12 @@ void kernel_main() {
                             input,
                             acc_cb,
                             indices_cb,
-                            half_item ? split_first_chunk : 0,
+                            /*row_first_chunk*/ half_item ? split_first_chunk : 0,
                             item_chunks,
                             item_tail,
-                            half_item && sends_survivor,
-                            !half_item,
-                            half_item && fused_join);
+                            /*final_ascending*/ half_item && sends_survivor,
+                            /*emit_indices*/ !half_item,
+                            /*keep_fused*/ half_item && fused_join);
                         if (half_item && !two_level_mode) {
                             half_done = true;
                             break;

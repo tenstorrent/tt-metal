@@ -365,12 +365,15 @@ void kernel_main() {
                     two_level_table(indices_cb, search_len, second_half);
                     if (receives_survivor) {
                         // Kept for the row's output at its join: the table CB holds a whole row's table by then.
-                        noc_async_read(
-                            get_noc_addr(table_addr, noc.get_noc_id()),
-                            CircularBuffer(tl_args::cb_split_table).get_write_ptr(),
+                        noc.async_read(
+                            UnicastEndpoint{},
+                            CircularBuffer(tl_args::cb_split_table),
                             table_pages * table_page_bytes,
-                            noc.get_noc_id());
-                        noc_async_read_barrier(noc.get_noc_id());
+                            {.noc_x = static_cast<uint32_t>(my_x[noc.get_noc_id()]),
+                             .noc_y = static_cast<uint32_t>(my_y[noc.get_noc_id()]),
+                             .addr = table_addr},
+                            {.offset_bytes = 0});
+                        noc.async_read_barrier();
                         credit_partner();
                     }
                     continue;
