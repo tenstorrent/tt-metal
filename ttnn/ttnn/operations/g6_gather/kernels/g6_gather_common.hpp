@@ -18,7 +18,6 @@ constexpr uint32_t TILE_DIM = 32;
 constexpr uint32_t TILE_ELEMS = 1024;
 constexpr uint32_t FACE_DIM = 16;
 constexpr uint32_t FACE_ELEMS = 256;
-constexpr uint32_t INDEX_BYTES = 4;
 
 // Common CT args (same order in reader and writer).
 constexpr uint32_t regime = get_compile_time_arg_val(0);
@@ -39,10 +38,14 @@ constexpr uint32_t x_rows_depth = get_compile_time_arg_val(14);         // B: CB
 constexpr uint32_t trisc_select_slots = get_compile_time_arg_val(15);   // B: slots per select TRISC
 constexpr uint32_t cb_select_go = get_compile_time_arg_val(16);         // B: reader -> TRISCs, group landed
 constexpr uint32_t cb_select_done = get_compile_time_arg_val(17);       // B: TRISC t -> writer at +t
-constexpr uint32_t num_common_ct_args = 18;
+constexpr uint32_t idx_bytes = get_compile_time_arg_val(18);            // index element size (uint16 2 / uint32 4)
+constexpr uint32_t num_common_ct_args = 19;
 
 static_assert(elem_bytes == 2 || elem_bytes == 4, "g6_gather: element size must be 2 or 4 bytes");
 using elem_t = std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>;
+static_assert(idx_bytes == 2 || idx_bytes == 4, "g6_gather: index element size must be 2 or 4 bytes");
+using idx_t = std::conditional_t<idx_bytes == 2, uint16_t, uint32_t>;
+constexpr uint32_t INDEX_BYTES = idx_bytes;
 
 // ---- Regime A geometry ----
 constexpr uint32_t seg_div = segment_elems == 0 ? 1 : segment_elems;
@@ -76,6 +79,9 @@ constexpr uint32_t out_slot_bytes = rows_per_half * FACE_DIM * elem_bytes;
 static_assert(TILE_DIM % R == 0, "g6_gather: rows_per_group must divide 32");
 static_assert(R % Q == 0, "g6_gather: row_quantum must divide rows_per_group");
 static_assert(R < TILE_DIM || Q == TILE_DIM, "g6_gather: whole-tile row groups take whole-tile units");
+static_assert(
+    regime != REGIME_ROW_GROUP_STREAM || elem_bytes <= idx_bytes,
+    "g6_gather: out over idx in place needs e <= idx_bytes");
 
 // Rows of the group starting at global row `row`: stops at the range end, at the R-aligned
 // boundary, and — for the core's first group only — after `first_group_rows` rows, so the select
@@ -107,7 +113,7 @@ constexpr uint32_t idx_slot_stride_bytes = R == TILE_DIM ? TILE_ELEMS * INDEX_BY
 constexpr uint32_t NUM_SELECT_TRISCS = 2;
 constexpr uint32_t writer_select_first = reader_select_slots + NUM_SELECT_TRISCS * trisc_select_slots;
 static_assert(writer_select_first <= num_select_slots, "g6_gather: reader + TRISC select slots exceed the group's");
-constexpr uint32_t x_page_bytes = R * width * elem_bytes;
+constexpr uint32_t x_page_bytes = R * tensor_w_tiles * TILE_DIM * elem_bytes;
 constexpr uint32_t idx_page_bytes = R * tensor_k_tiles * TILE_DIM * INDEX_BYTES;
 
 // Compiler-only memory fence: no load/store is moved across it.
@@ -129,7 +135,7 @@ FORCE_INLINE uint32_t group_col_off(uint32_t i) {
 // stores; out[j..j+15] covers bytes [j*e, (j+16)*e), i.e. idx words < j+16, all read by then (rows
 // run in ascending j). The compiler fence pins that order, also for bf16, whose uint16-over-uint32
 // stores strict aliasing would otherwise let the compiler move.
-FORCE_INLINE void select_face_row(const elem_t* x_row, const uint32_t* idx, elem_t* out) {
+FORCE_INLINE void select_face_row(const elem_t* x_row, const idx_t* idx, elem_t* out) {
     elem_t v[FACE_DIM];
 #pragma GCC unroll 16
     for (uint32_t c = 0; c < FACE_DIM; ++c) {
@@ -148,7 +154,7 @@ FORCE_INLINE void select_face_row(const elem_t* x_row, const uint32_t* idx, elem
 FORCE_INLINE void select_slots(uint32_t x_l1, uint32_t idx_l1, uint32_t rows, uint32_t s0, uint32_t s1) {
     const elem_t* x_rows = reinterpret_cast<const elem_t*>(x_l1);
     for (uint32_t s = s0; s < s1; ++s) {
-        const uint32_t* idx = reinterpret_cast<const uint32_t*>(idx_l1 + s * idx_slot_stride_bytes);
+        const idx_t* idx = reinterpret_cast<const idx_t*>(idx_l1 + s * idx_slot_stride_bytes);
         elem_t* out = reinterpret_cast<elem_t*>(idx_l1 + s * idx_slot_stride_bytes);
         if constexpr (R == TILE_DIM) {
             constexpr uint32_t x_half_elems = 2 * FACE_ELEMS;  // second face-row half of a whole tile

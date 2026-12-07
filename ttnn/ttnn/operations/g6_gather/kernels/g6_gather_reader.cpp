@@ -52,7 +52,7 @@ void kernel_main() {
             noc_async_read_barrier();
 
             // issue_windows_block: one window per lookup, read from the idx block in place.
-            volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
+            volatile tt_l1_ptr idx_t* idx = reinterpret_cast<volatile tt_l1_ptr idx_t*>(idx_l1);
             uint32_t win_dst = win_l1;
             uint32_t j = 0;
             for (uint32_t g = g0; g < g_end; ++g) {
@@ -129,7 +129,7 @@ void kernel_main() {
                 }
             } else {
                 const uint32_t x_bytes = rows * FACE_DIM * elem_bytes;
-                const uint32_t idx_bytes = rows * FACE_DIM * INDEX_BYTES;
+                const uint32_t idx_piece_bytes = rows * FACE_DIM * INDEX_BYTES;
                 for (uint32_t wt = 0; wt < tensor_w_tiles; ++wt) {
                     for (uint32_t fc = 0; fc < 2; ++fc) {
                         noc_async_read(
@@ -146,7 +146,7 @@ void kernel_main() {
                             idx_acc.get_noc_addr(
                                 row_tile * tensor_k_tiles + kt, piece_elem_off(fh, fc, rr0) * INDEX_BYTES),
                             idx_l1,
-                            idx_bytes);
+                            idx_piece_bytes);
                         idx_l1 += idx_slot_bytes;
                     }
                 }

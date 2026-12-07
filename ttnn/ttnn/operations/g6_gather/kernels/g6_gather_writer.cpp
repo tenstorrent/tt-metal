@@ -29,7 +29,7 @@ void kernel_main() {
             cb_wait_front(cb_index, nseg);
             cb_wait_front(cb_x, nseg);
             const uint32_t win_l1 = get_read_ptr(cb_x);
-            volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_index));
+            volatile tt_l1_ptr idx_t* idx = reinterpret_cast<volatile tt_l1_ptr idx_t*>(get_read_ptr(cb_index));
 
             // extract_block: element j moves from window j to byte j*e of the window area.
             // Ascending j is safe: dst j*e + e <= (j+1)*window_bytes, the next unread source.

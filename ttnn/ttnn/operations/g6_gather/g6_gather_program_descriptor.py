@@ -10,6 +10,7 @@ runtime args carry only buffer addresses and the per-core unit range.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -23,7 +24,7 @@ TILE_DIM = 32
 TILE_ELEMS = TILE_DIM * TILE_DIM
 FACE_DIM = 16
 FACE_ELEMS = FACE_DIM * FACE_DIM
-INDEX_ELEM_BYTES = 4  # uint32
+INDEX_ELEM_BYTES = 4  # uint32 (the default index element size; uint16 is 2)
 
 # BB-05: L1 the op may use per core.
 L1_BUDGET = 1347776
@@ -83,15 +84,17 @@ class G6GatherPlan:
     total_units: int
     num_cores: int
     footprint_bytes: int
-    grid: tuple
+    grid: tuple  # cores key: (x, y) of the full grid, or ("crs", json) of a sub_core_grids set
+    idx_bytes: int = INDEX_ELEM_BYTES
 
 
 def select_regime(W, K, e, window_bytes):
     return REGIME_WINDOW_LOOKUP if K * window_bytes <= W * e else REGIME_ROW_GROUP_STREAM
 
 
-def _footprint_b(R, W, K, e, index_depth=INDEX_DEPTH, x_rows_depth=X_ROWS_DEPTH):
-    return R * K * INDEX_ELEM_BYTES * index_depth + R * W * e * x_rows_depth
+def _footprint_b(R, W, K, e, index_depth=INDEX_DEPTH, x_rows_depth=X_ROWS_DEPTH, ib=INDEX_ELEM_BYTES):
+    # W, K: tile-padded extents (the CB pages hold whole tiles' face columns).
+    return R * K * ib * index_depth + R * W * e * x_rows_depth
 
 
 def _effective_depth(depth, max_blocks_per_core):
@@ -99,11 +102,22 @@ def _effective_depth(depth, max_blocks_per_core):
     return max(1, min(depth, max_blocks_per_core))
 
 
+def cores_key(device, sub_core_grids=None):
+    """Hashable key of the cores a call may use: the full compute grid, or a sub_core_grids set."""
+    if sub_core_grids is not None:
+        return ("crs", sub_core_grids.to_json())
+    grid = device.compute_with_storage_grid_size()
+    return (int(grid.x), int(grid.y))
+
+
 @lru_cache(maxsize=None)
 def _split(grid, total_units):
     """split_work_to_cores(row_wise=True) -> (num_cores, all_cores, [(x, y, unit_start, num_units)], max per core)."""
-    grid_size = ttnn.CoreCoord(grid[0], grid[1])
-    (num_cores, all_cores, g1, g2, n1, n2) = ttnn.split_work_to_cores(grid_size, total_units, row_wise=True)
+    if grid[0] == "crs":
+        cores = ttnn.CoreRangeSet.from_json(grid[1])
+    else:
+        cores = ttnn.CoreCoord(grid[0], grid[1])
+    (num_cores, all_cores, g1, g2, n1, n2) = ttnn.split_work_to_cores(cores, total_units, row_wise=True)
     assignment = []
     start = 0
     for group, per_core in ((g1, n1), (g2, n2)):
@@ -137,6 +151,7 @@ def compute_plan(
     first_group_rows=None,
     reader_select_slots=None,
     trisc_select_slots=None,
+    idx_bytes=INDEX_ELEM_BYTES,
 ) -> G6GatherPlan:
     """The frozen plan. `rows_per_group` / `row_quantum` / `first_group_rows` / `reader_select_slots`
     force regime B's R / Q / F / reader / TRISC select share (tuning and bench knobs); None = auto."""
@@ -147,6 +162,9 @@ def compute_plan(
     Wt = -(-W // TILE_DIM)
     Kt = -(-K // TILE_DIM)
     num_tile_rows = N * C * Ht
+    ib = idx_bytes
+    Wp = Wt * TILE_DIM  # tile-padded extents (CB page geometry); W, K stay logical (clamp, regime)
+    Kp = Kt * TILE_DIM
     if num_tile_rows * Wt >= 2**32 or num_tile_rows * Kt >= 2**32:
         raise ValueError("g6_gather: page id range exceeds uint32")
     regime = select_regime(W, K, e, window_bytes)
@@ -161,7 +179,7 @@ def compute_plan(
         index_depth = _effective_depth(INDEX_DEPTH, max_blocks)
         window_depth = _effective_depth(WINDOW_DEPTH, max_blocks)
         x_rows_depth = 0
-        footprint = spb * S * (INDEX_ELEM_BYTES * index_depth + window_bytes * window_depth)
+        footprint = spb * S * (ib * index_depth + window_bytes * window_depth)
         R = 0
         Q = 0
         F = 0
@@ -170,11 +188,12 @@ def compute_plan(
     else:
         S = 0
         spb = 0
-        R_min = max(1, window_bytes // (FACE_DIM * e))
-        fits = [r for r in ROW_GROUP_CHOICES if r >= R_min and _footprint_b(r, W, K, e) <= L1_BUDGET]
+        # A piece of R_min face rows is a whole DRAM read window for both x and the index.
+        R_min = max(1, window_bytes // (FACE_DIM * min(e, ib)))
+        fits = [r for r in ROW_GROUP_CHOICES if r >= R_min and _footprint_b(r, Wp, Kp, e, ib=ib) <= L1_BUDGET]
         if not fits:
             raise ValueError(
-                f"g6_gather: row group of {R_min} rows ({_footprint_b(R_min, W, K, e)} B) exceeds the L1 bound {L1_BUDGET} B"
+                f"g6_gather: row group of {R_min} rows ({_footprint_b(R_min, Wp, Kp, e, ib=ib)} B) exceeds the L1 bound {L1_BUDGET} B"
             )
         # Block extent R (CB page rows, NoC piece rows) and work quantum Q (balance) are separate
         # knobs, Q | R. A whole-tile quantum implies a whole-tile group (R = Q = 32).
@@ -216,7 +235,7 @@ def compute_plan(
         ), f"g6_gather: select split reader {reader_slots} + {NUM_SELECT_TRISCS} x TRISC {trisc_slots} > {num_slots} slots"
         # The TRISCs locate group g's pages as g % depth of both CBs.
         assert index_depth == x_rows_depth
-        footprint = _footprint_b(R, W, K, e, index_depth, x_rows_depth)
+        footprint = _footprint_b(R, Wp, Kp, e, index_depth, x_rows_depth, ib)
 
     if footprint > L1_BUDGET:
         raise ValueError(f"g6_gather: L1 footprint {footprint} B exceeds the bound {L1_BUDGET} B")
@@ -244,6 +263,7 @@ def compute_plan(
         num_cores=num_cores,
         footprint_bytes=footprint,
         grid=grid,
+        idx_bytes=ib,
     )
 
 
@@ -273,14 +293,16 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
     if plan.regime == REGIME_WINDOW_LOOKUP:
         S = plan.segment_elems
         cbs = [
-            _cb(CB_INDEX, S * INDEX_ELEM_BYTES, plan.segments_per_block * plan.index_depth, ttnn.uint32, all_cores),
+            _cb(CB_INDEX, S * plan.idx_bytes, plan.segments_per_block * plan.index_depth, index.dtype, all_cores),
             _cb(CB_X, S * plan.window_bytes, plan.segments_per_block * plan.window_depth, x.dtype, all_cores),
         ]
     else:
         R = plan.rows_per_group
         cbs = [
-            _cb(CB_INDEX, R * plan.K * INDEX_ELEM_BYTES, plan.index_depth, ttnn.uint32, all_cores),
-            _cb(CB_X, R * plan.W * e, plan.x_rows_depth, x.dtype, all_cores),
+            _cb(
+                CB_INDEX, R * plan.tensor_k_tiles * TILE_DIM * plan.idx_bytes, plan.index_depth, index.dtype, all_cores
+            ),
+            _cb(CB_X, R * plan.tensor_w_tiles * TILE_DIM * e, plan.x_rows_depth, x.dtype, all_cores),
         ]
         if plan.trisc_select_slots > 0:
             for cb_id in [CB_SELECT_GO] + [CB_SELECT_DONE + t for t in range(NUM_SELECT_TRISCS)]:
@@ -305,6 +327,7 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         plan.trisc_select_slots,
         CB_SELECT_GO,
         CB_SELECT_DONE,
+        plan.idx_bytes,
     ]
     reader_ct = list(common_ct)
     reader_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
@@ -352,7 +375,8 @@ def _build_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
 
 def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.ProgramDescriptor:
     """The cached descriptor of (plan, dtype) with this call's buffer addresses patched in."""
-    key = (plan, x.dtype)
+    # The accessor CT args (DRAM vs L1 interleaved) and the CB formats complete the key.
+    key = (plan, x.dtype, index.dtype, _placement(x), _placement(index), _placement(out))
     cached = _DESCRIPTOR_CACHE.get(key)
     if cached is None:
         pd = _build_program_descriptor(plan, x, index, out)
@@ -370,4 +394,239 @@ def create_program_descriptor(plan: G6GatherPlan, x, index, out) -> ttnn.Program
         r_args[_READER_IDX_ADDR] = idx_addr
         r_args[_READER_OUT_ADDR] = out_addr
         w_args[_WRITER_OUT_ADDR] = out_addr
+    return pd
+
+
+def _placement(t):
+    mc = t.memory_config()
+    return (mc.memory_layout, mc.buffer_type)
+
+
+# ---------------------------------------------------------------------------
+# Generic path "element_window" (Refinement 4): any rank / dim / layout / placement
+# ---------------------------------------------------------------------------
+
+REGIME_ELEMENT_WINDOW = "element_window"
+DIM_W, DIM_H, DIM_B = 0, 1, 2
+MAX_BATCH_DIMS = 6  # must match g6_gather_generic_common.hpp (rank <= 8)
+GENERIC_DEPTH = 2  # CB pages (units in flight) for the index and window CBs
+RM_CHUNK_ELEMS = 1024  # ROW_MAJOR unit: max elements of one row chunk (one CB page)
+CB_G_INDEX = 0
+CB_G_WIN = 1
+CB_G_STAGE = 2
+STAGE_ALIGN = 64  # must match g6g::ALIGN
+
+
+@dataclass(frozen=True)
+class G6GatherGenericPlan:
+    regime: str
+    tiled: bool
+    dim_case: int
+    elem_bytes: int
+    idx_bytes: int
+    window_bytes: int
+    unit_elems: int
+    x_rm_split: bool
+    io_rm_split: bool
+    geometry: tuple  # common runtime args 3.. (everything but the three addresses)
+    total_units: int
+    num_cores: int
+    depth: int
+    footprint_bytes: int
+    grid: tuple
+
+
+def _round_up(v, m):
+    return -(-v // m) * m
+
+
+def _generic_pages(unit_elems, ib, e, window_bytes):
+    """(index, window, staging) CB page bytes: ALIGN-multiples with ALIGN slack for the kernels'
+    rounded page start, plus ALIGN for the same-low-bits offset of a ROW_MAJOR partial page."""
+    idx_page = _round_up(unit_elems * ib, STAGE_ALIGN) + 2 * STAGE_ALIGN
+    win_page = _round_up(unit_elems * window_bytes, STAGE_ALIGN) + STAGE_ALIGN
+    stage_page = _round_up(unit_elems * e, STAGE_ALIGN) + 2 * STAGE_ALIGN
+    return idx_page, win_page, stage_page
+
+
+def _largest_divisor_at_most(n, cap):
+    for d in range(min(n, cap), 0, -1):
+        if n % d == 0:
+            return d
+    return 1
+
+
+def compute_generic_plan(x_shape, idx_shape, dim, tiled, e, ib, window_bytes, grid, x_pages, idx_pages, out_pages):
+    """x_shape / idx_shape: logical shapes of equal rank >= 2; dim in [0, rank).
+
+    x_pages / idx_pages / out_pages: (page_bytes, pages_per_row, aligned_page_bytes) of each buffer.
+    """
+    r = len(x_shape)
+    nb = r - 2
+    assert nb <= MAX_BATCH_DIMS, f"g6_gather: rank {r} > {MAX_BATCH_DIMS + 2}"
+    ob = list(idx_shape[:nb])
+    ib_ext = list(x_shape[:nb])
+    H_o, K_o = idx_shape[-2], idx_shape[-1]
+    H_i, W_i = x_shape[-2], x_shape[-1]
+    D = x_shape[dim]
+    if dim == r - 1:
+        dim_case = DIM_W
+    elif dim == r - 2:
+        dim_case = DIM_H
+    else:
+        dim_case = DIM_B
+    # Input batch strides (in batch units); the gathered batch dim contributes through the index.
+    sb = [0] * nb
+    acc = 1
+    for k in range(nb - 1, -1, -1):
+        sb[k] = acc
+        acc *= ib_ext[k]
+    stride_d = sb[dim] if dim_case == DIM_B else 0
+    if dim_case == DIM_B:
+        sb[dim] = 0
+    B_o = 1
+    for v in ob:
+        B_o *= v
+    if tiled:
+        Hu_o = -(-H_o // TILE_DIM)
+        Ku_o = -(-K_o // TILE_DIM)
+        Hu_i = -(-H_i // TILE_DIM)
+        Wt_i = -(-W_i // TILE_DIM)
+        mul_b = stride_d * Hu_i * Wt_i
+        unit_elems = TILE_ELEMS
+        x_split = io_split = False
+        x_pb = x_ppr = i_pb = i_ppr = o_pb = o_ppr = 0
+    else:
+        x_pb, x_ppr = x_pages[:2]
+        i_pb, i_ppr = idx_pages[:2]
+        o_pb, o_ppr = out_pages[:2]
+        x_split = x_ppr > 1
+        io_split = i_ppr > 1 or o_ppr > 1
+        if io_split:
+            # A chunk never crosses an index or output page: it divides both pages' element counts.
+            pe = math.gcd(i_pb // ib if i_ppr > 1 else K_o, o_pb // e if o_ppr > 1 else K_o)
+            unit_elems = _largest_divisor_at_most(pe, RM_CHUNK_ELEMS)
+        else:
+            unit_elems = max(1, min(RM_CHUNK_ELEMS, K_o))
+        Hu_o = H_o
+        Ku_o = -(-K_o // unit_elems)
+        Hu_i = H_i
+        Wt_i = 1
+        mul_b = stride_d * H_i
+    total_units = B_o * Hu_o * Ku_o
+    geometry = [
+        nb,
+        H_o,
+        K_o,
+        Hu_o,
+        Ku_o,
+        Hu_i,
+        Wt_i,
+        D,
+        mul_b,
+        x_pb,
+        x_ppr,
+        i_pb,
+        i_ppr,
+        o_pb,
+        o_ppr,
+        x_pages[2],
+        idx_pages[2],
+        out_pages[2],
+    ]
+    geometry += ob + [1] * (MAX_BATCH_DIMS - nb)
+    geometry += sb + [0] * (MAX_BATCH_DIMS - nb)
+    num_cores, _, _, max_per_core = _split(grid, total_units)
+    depth = _effective_depth(GENERIC_DEPTH, max_per_core)
+    idx_page, win_page, stage_page = _generic_pages(unit_elems, ib, e, window_bytes)
+    footprint = (idx_page + win_page) * depth + stage_page
+    if footprint > L1_BUDGET:
+        raise ValueError(f"g6_gather: L1 footprint {footprint} B exceeds the bound {L1_BUDGET} B")
+    return G6GatherGenericPlan(
+        regime=REGIME_ELEMENT_WINDOW,
+        tiled=tiled,
+        dim_case=dim_case,
+        elem_bytes=e,
+        idx_bytes=ib,
+        window_bytes=window_bytes,
+        unit_elems=unit_elems,
+        x_rm_split=x_split,
+        io_rm_split=io_split,
+        geometry=tuple(int(v) for v in geometry),
+        total_units=total_units,
+        num_cores=num_cores,
+        depth=depth,
+        footprint_bytes=footprint,
+        grid=grid,
+    )
+
+
+def _build_generic_descriptor(plan: G6GatherGenericPlan, x, index, out) -> ttnn.ProgramDescriptor:
+    _, all_cores, assignment, _ = _split(plan.grid, plan.total_units)
+    ue = plan.unit_elems
+    idx_page, win_page, stage_page = _generic_pages(ue, plan.idx_bytes, plan.elem_bytes, plan.window_bytes)
+    cbs = [
+        _cb(CB_G_INDEX, idx_page, plan.depth, index.dtype, all_cores),
+        _cb(CB_G_WIN, win_page, plan.depth, x.dtype, all_cores),
+        _cb(CB_G_STAGE, stage_page, 1, x.dtype, all_cores),
+    ]
+    ct = [
+        int(plan.tiled),
+        plan.dim_case,
+        plan.elem_bytes,
+        plan.idx_bytes,
+        plan.window_bytes,
+        ue,
+        CB_G_INDEX,
+        CB_G_WIN,
+        CB_G_STAGE,
+        int(plan.x_rm_split),
+        int(plan.io_rm_split),
+    ]
+    reader_ct = list(ct)
+    reader_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+    reader_ct.extend(ttnn.TensorAccessorArgs(index).get_compile_time_args())
+    writer_ct = list(ct)
+    writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    common = [0, 0, 0] + list(plan.geometry)  # addresses patched per call
+    reader_rt = ttnn.RuntimeArgs()
+    writer_rt = ttnn.RuntimeArgs()
+    for cx, cy, start, count in assignment:
+        reader_rt[cx][cy] = [start, count]
+        writer_rt[cx][cy] = [start, count]
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_gather_generic_reader.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=reader_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=common,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "g6_gather_generic_writer.cpp"),
+        core_ranges=all_cores,
+        compile_time_args=writer_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=list(common),
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    return ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+
+
+def _accessor_key(t):
+    return tuple(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+
+def create_generic_program_descriptor(plan: G6GatherGenericPlan, x, index, out) -> ttnn.ProgramDescriptor:
+    """The cached generic descriptor of (plan, dtypes, accessor CT args) with this call's addresses."""
+    key = (plan, x.dtype, index.dtype, _accessor_key(x), _accessor_key(index), _accessor_key(out))
+    pd = _DESCRIPTOR_CACHE.get(key)
+    if pd is None:
+        pd = _build_generic_descriptor(plan, x, index, out)
+        _DESCRIPTOR_CACHE[key] = pd
+    addrs = (x.buffer_address(), index.buffer_address(), out.buffer_address())
+    for k in range(2):
+        args = pd.kernels[k].common_runtime_args
+        for slot, addr in enumerate(addrs):
+            args[slot] = addr
     return pd

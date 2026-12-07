@@ -157,11 +157,12 @@ def _small(
 
 @pytest.mark.parametrize(
     "case",
-    ["rank3", "idx_dtype", "idx_layout", "idx_h_mismatch", "dim_out_of_range"],
+    ["rank_mismatch", "idx_dtype", "idx_layout", "idx_h_mismatch", "dim_out_of_range"],
 )
 def test_g6_gather_validation(device, case, expect_error):
-    if case == "rank3":
-        x, idx = _small(device, (1, 32, 64), (1, 32, 32))
+    # Call forms the native ttnn.gather rejects too (Refinement 4: same error kind, RuntimeError).
+    if case == "rank_mismatch":
+        x, idx = _small(device, (1, 32, 64), (1, 1, 32, 32))
         dim = 2
     elif case == "idx_dtype":
         x, idx = _small(device, idx_dtype=ttnn.int32)
