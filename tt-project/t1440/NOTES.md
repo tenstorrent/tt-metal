@@ -37,16 +37,19 @@ Post step (written and dry-run on decodes of two 11-27 clips at 08:52 PST; 45 s 
   denoise 0.3 at 1344x768, 10% sparse attention). This job, both sides: 4 Euler forwards on nodes 0 8 16 24 32,
   shift 12/3, one pass at 1344x768, dense attention.
 
-Next step (after both chains ended)
-1. Read `out/warm/setup.jsonl`, `out/clips/setup.jsonl`, `renders.jsonl` (capped): matmuls applied, rungs,
-   low-res line in L only, noise_as_checked true, warnings. A failed job: quote its last 20 log lines and
-   first error line (`tt-device-mcp logs`, or `out/<label>/run.last.log`).
-2. `bash tt-project/t1440/post1440.sh > /home/smarton/fasth3/data/t1440/tmp/post.log 2>&1` (about 10 min for 15
-   clips: start it with `ttp detach` if it may pass 5 min), then `tail -c 3000` of `twin/rows.txt`.
-3. Look: `twin/crops/small-f<frames>-s<seed>.png` first, the 2x sheets where the number says softer or sharper,
-   one frame strip of a `win-*.mp4` difference row per length.
-4. Append rows, verdict, limits, model-card and sources lines to `twin/table.txt`; rows to section D of
-   `serving/table.txt`.
-5. `ROWS olderos-twin` notes (at most 3, under 1,100 characters each), result.json with `message`,
-   `ttp obligation receipt o569`, `tp-commit --check`.
-If cells are missing after 3 jobs: report them `cells_unrunnable`, no 4th job.
+Result (run 5261, 12-07 about 10:55 PST): all five cells done, 2 of 3 device jobs used, nothing left to run
+- blx04 jobs 590 (warm, ended 09:51 PST) and 591 (clips, ended 09:55 PST): rc 0; 18 renders, 15 kept (S 10 s,
+  S 6 s, L 6 s; seeds 0-4), none missing, noise_as_checked true on all. Post step rc 0 (`post1440.sh`).
+- `twin/table.txt` now has C2 (job results), R (rows), V (verdict by RULE.txt), N (limits, not known), after
+  A, B, C, M. `serving/table.txt` section D has the UPDATE 12-07 block. RULE.txt unchanged (sha a8f11ff4...b156).
+- Verdict: S (today as served) / NOV (11-27): NOT SOFTER at 10 s (window mean 1.08 1.11 0.97 0.94) or 6 s
+  (1.02 0.98 1.02); the per-seed readings of 0.88-0.89 (10 s s1 f96, s4 f120; 6 s s1 f96) are not softer in the
+  2x crops. Flicker: 10 s level (1.014); 6 s first-pass MORE (1.078, 4 of 5 seeds >= 1.03), not shown by the
+  difference videos (seeds 0 and 3 looked at): reported as a first-pass miss, the coordinator decides.
+- L (look only): not blurrier than NOV; frame 96 reads 1.05-1.77 on all five seeds and the crops agree on
+  seeds 1, 2, 3; it repaints the scene (content differs on 10 of 15 frames).
+- Looked at: all ten 1x sheets; 2x rows f243 s0/s2/s3 fr24, s1 fr96, s4 fr8 and fr120, f158 s1 fr96, s3 fr8;
+  difference strips f158 s0, s3 and f243 s2 (cut-outs in `/home/smarton/fasth3/data/t1440/tmp/look/`).
+- Posted: `ROWS olderos-twin` 1/3, 2/3, 3/3 (texts in `/home/smarton/fasth3/data/t1440/tmp/notes/`).
+- Open, for the coordinator: whether the 6 s flicker miss gets an arm of its own (hifi2 FF-up/to_qkv on the
+  fox 6 s request, one job); not started here.
