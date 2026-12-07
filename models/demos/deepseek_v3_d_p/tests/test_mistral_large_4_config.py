@@ -1,0 +1,294 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host-only tests of Mistral Large 4's config, adapter and 4x4 manifest (no device, no weights).
+
+The expected values are the checkpoint's own (``config.json`` text_config / ``params.json`` of
+mistralai/Mistral-Large-4-1T-A52B), written out here by hand rather than recomputed with the
+config's rules.
+"""
+
+import json
+import os
+import types
+from pathlib import Path
+
+import pytest
+
+from models.demos.common.prefill.adapter import (
+    PrefillModelAdapter,
+    PrefillRunParams,
+    adapter_of_model_config,
+    get_adapter,
+)
+from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
+from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+
+MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
+NUM_STAGES = 8  # SC4: four Galaxies, two 4x4 stages each
+BLACKHOLE_DRAM_BANKS = 8
+MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
+
+KV_CONSUMER_LAYERS = [39, 43, 47, 51, 55, 59, 63, 67, 71]
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+def test_dimensions_are_the_checkpoints():
+    C = MistralLarge4Config
+    assert (C.NUM_LAYERS, C.EMB_SIZE, C.VOCAB_SIZE, C.MAX_POSITION_EMBEDDINGS) == (72, 6144, 204800, 1048576)
+    assert (C.NUM_ATTENTION_HEADS, C.NUM_KEY_VALUE_HEADS, C.Q_LORA_RANK, C.KV_LORA_RANK) == (64, 64, None, 512)
+    assert (C.QK_NOPE_HEAD_DIM, C.QK_ROPE_HEAD_DIM, C.QK_HEAD_DIM, C.V_HEAD_DIM) == (64, 64, 128, 128)
+    assert (C.NUM_DENSE_LAYERS, C.INTERMEDIATE_SIZE, C.MOE_INTERMEDIATE_SIZE) == (1, 24576, 6144)
+    assert (C.NUM_ROUTED_EXPERTS, C.NUM_EXPERTS_PER_TOKEN, C.NUM_SHARED_EXPERTS) == (128, 4, 1)
+    assert (C.NUM_EXPERT_GROUPS, C.NUM_LIMITED_GROUPS, C.ROUTE_SCALE, C.SCORE_FUNC) == (1, 1, 1.0, "softmax")
+    assert (C.INDEX_TOPK, C.INDEX_N_HEADS, C.INDEX_HEAD_DIM, C.INDEX_K_NORM_EPS) == (2048, 32, 128, 1e-6)
+    assert (C.RMS_NORM_EPS, C.ROPE_THETA, C.FINAL_LOGIT_SOFTCAPPING) == (1e-5, 10000.0, 30.0)
+    assert (C.ROPE_SCALING_FACTOR, C.ROPE_SCALING_ORIGINAL_MAX_POSITION_EMBEDDINGS) == (2048.0, 512)
+
+
+def test_indexer_schedule():
+    types_ = MistralLarge4Config.indexer_types()
+    assert len(types_) == 72
+    assert (types_.count("full"), types_.count("shared")) == (44, 28)
+    assert types_[:17] == ["full"] * 17  # layers 0..16 each run their own indexer
+    assert types_[17:23] == ["shared", "shared", "full", "full", "shared", "shared"]
+    assert types_[68:] == ["full", "shared", "shared", "full"]
+
+
+def test_no_rope_schedule():
+    uses_rope = MistralLarge4Config.no_rope_layers()
+    assert len(uses_rope) == 72
+    assert uses_rope[:8] == [1, 1, 1, 0, 1, 1, 1, 0]
+    nope_layers = [i for i, flag in enumerate(uses_rope) if not flag]
+    assert len(nope_layers) == 18
+    assert (nope_layers[0], nope_layers[1], nope_layers[-1]) == (3, 7, 71)
+
+
+def test_kv_sharing_schedule():
+    sources = MistralLarge4Config.kv_source_layers()
+    assert len(sources) == 72
+    consumers = [i for i, source in enumerate(sources) if source != i]
+    assert consumers == KV_CONSUMER_LAYERS
+    assert {sources[i] for i in consumers} == {35}
+    assert sources[35] == 35  # the source owns its KV
+    uses_rope = MistralLarge4Config.no_rope_layers()
+    assert not uses_rope[35] and not any(uses_rope[i] for i in consumers)  # sharing is among NoPE layers only
+
+
+def test_hf_config_carries_the_fields_the_device_reads():
+    cfg = mistral_large_4_hf_config(max_seq=4096)
+    assert cfg.max_seq_len == 4096
+    assert cfg.q_lora_rank is None
+    assert (cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size) == (6144, 72, 204800)
+    assert (cfg.intermediate_size, cfg.moe_intermediate_size, cfg.first_k_dense_replace) == (24576, 6144, 1)
+    assert (cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.n_shared_experts) == (128, 4, 1)
+    assert (cfg.max_position_embeddings, cfg.rope_theta, cfg.final_logit_softcapping) == (1048576, 10000.0, 30.0)
+    assert (cfg.index_n_heads, cfg.index_head_dim, cfg.index_topk, cfg.index_rope_interleave) == (32, 128, 2048, True)
+    # The softmax scale is a plain qk_head_dim ** -0.5 although the YaRN factor is 2048.
+    assert cfg.mla_disable_yarn_mscale is True
+    assert cfg.rope_scaling == {
+        "type": "yarn",
+        "factor": 2048.0,
+        "original_max_position_embeddings": 512,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "mscale": 1.0,
+        "mscale_all_dim": 1.0,
+    }
+    assert (cfg.ssmax_scaling, cfg.lerope) == (True, True)
+    assert cfg.quantization_config["quant_method"] == "fp8"
+    assert cfg.quantization_config["weight_block_size"] == [128, 128]
+    assert {"kv_b_proj", "indexer.wk", "indexer.weights_proj", "kv_a_proj_with_mqa", "lm_head"} <= set(
+        cfg.quantization_config["modules_to_not_convert"]
+    )
+    # One source: the schedules on the HF config are the config class's.
+    assert cfg.indexer_types == MistralLarge4Config.indexer_types()
+    assert cfg.no_rope_layers == MistralLarge4Config.no_rope_layers()
+    assert cfg.kv_source_layers == MistralLarge4Config.kv_source_layers()
+
+
+def test_hf_config_equals_the_checkpoint_config_on_disk():
+    """Every field the builder shares with the checkpoint's text_config, on a host that holds the checkpoint."""
+    adapter = get_adapter("mistral_large_4")
+    path = Path(os.environ.get(adapter.env_var) or adapter.hf_model_default) / "config.json"
+    if not path.is_file():
+        pytest.skip(f"no checkpoint config at {path}")
+    with path.open(encoding="utf-8") as f:
+        checkpoint = json.load(f)
+    text = checkpoint["text_config"]
+    cfg = vars(mistral_large_4_hf_config())
+    shared = sorted(set(cfg) & set(text))
+    assert len(shared) >= 30, shared
+    assert {k: cfg[k] for k in shared} == {k: text[k] for k in shared}
+    rope = text["rope_parameters"]
+    assert cfg["rope_theta"] == rope["rope_theta"]
+    for key in ("factor", "original_max_position_embeddings", "beta_fast", "beta_slow"):
+        assert cfg["rope_scaling"][key] == rope[key], key
+    assert rope["attention_factor"] == 1.0  # what mla_disable_yarn_mscale states
+    for key, value in cfg["quantization_config"].items():
+        assert checkpoint["quantization_config"][key] == value, key
+
+
+# ---------------------------------------------------------------------------
+# Adapter: selection and the defaults it must not take from another model
+# ---------------------------------------------------------------------------
+def test_adapter_is_selected_by_name_and_by_config():
+    adapter = get_adapter("mistral_large_4")
+    assert type(adapter) is MistralLarge4Adapter
+    assert adapter.model_config is MistralLarge4Config
+    assert adapter_of_model_config(MistralLarge4Config) is adapter
+    assert adapter.config_builder is mistral_large_4_hf_config
+    assert adapter.load_hf_config().num_hidden_layers == 72
+
+
+def test_adapter_resolves_the_moe_block_at_the_split_row_payload(monkeypatch):
+    monkeypatch.delenv("MOE_IMPL", raising=False)
+    monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
+    adapter = get_adapter("mistral_large_4")
+    assert moe_impl_of(MistralLarge4Config) == "block"
+    # Half a 6144-wide bf16 row (6144 B) + the 32 B trailer, 64 B aligned.
+    assert moe_block_fabric_payload_size(MistralLarge4Config, adapter.fabric_payload_size()) == 6208
+
+
+def test_adapter_defaults_are_its_own(monkeypatch):
+    adapter = get_adapter("mistral_large_4")
+    assert adapter.hf_model_default == "/mnt/models/mistralai/Mistral-Large-4-1T-A52B"
+    assert adapter.hf_repo_id == "mistralai/Mistral-Large-4-1T-A52B"
+    assert adapter.prefill_trace_default is None and adapter.test_prefill_trace_default is None
+    # No weight cache directory is named, so none is created under another model's cache root.
+    monkeypatch.delenv("PREFILL_TTNN_CACHE", raising=False)
+    assert adapter.ttnn_cache_default == "" and adapter.weight_cache_path((4, 4)) is None
+    assert adapter.builds_missing_weight_cache is False
+    assert adapter.supports_pretrained is False and adapter.pretrained_mla_layer is None
+    assert adapter.default_gate_mode == "GPT_DEVICE"
+    assert adapter.default_sparse_kv_cache_format is MlaKvCacheFormat.SCALED_FP8
+    assert adapter.l1_small_size == 5696 and adapter.routing_use_l1_small_for_semaphores
+    assert adapter.passes_indexer_indices and adapter.supports_tp_shard_kv and adapter.tp_shard_kv_default
+    # Not taken from GLM-5.3: MTP, packed forwards, the D2D relay, and its accuracy bars.
+    assert not (adapter.supports_mtp or adapter.supports_packed_forward or adapter.d2d_relay_default)
+    assert adapter.mla_pcc_threshold == PrefillModelAdapter.mla_pcc_threshold
+    assert adapter.moe_pcc_threshold == PrefillModelAdapter.moe_pcc_threshold
+    # No string default names another model.
+    strings = {k: v for k in dir(adapter) if isinstance(v := getattr(type(adapter), k, None), str)}
+    for key, value in strings.items():
+        assert not any(other in value for other in ("GLM", "zai-org", "Small-4", "MISTRAL4", "Kimi")), (key, value)
+
+
+# ---------------------------------------------------------------------------
+# Manifest and binding
+# ---------------------------------------------------------------------------
+def _manifest_env() -> dict:
+    with MANIFEST.open(encoding="utf-8") as f:
+        return json.load(f)["env"]
+
+
+def _params(first_layer_idx=0, num_layers=9, **overrides) -> PrefillRunParams:
+    env = _manifest_env()
+    fields = dict(
+        mesh_shape=(int(env["PREFILL_SP"]), int(env["PREFILL_TP"])),
+        num_layers=num_layers,
+        first_layer_idx=first_layer_idx,
+        is_first_rank=first_layer_idx == 0,
+        is_last_rank=first_layer_idx + num_layers == MistralLarge4Config.NUM_LAYERS,
+        max_seq_len=int(env["PREFILL_MAX_SEQ_LEN"]),
+        chunk_size=int(env["PREFILL_CHUNK_SIZE"]),
+        num_users=int(env["PREFILL_NUM_USERS"]),
+        capacity_factor=8,
+        num_links=1,
+        gate_mode_name="GPT_DEVICE",
+        kv_only_last_layer=False,
+        weight_cache_path=None,
+        sp_axis=int(env["PREFILL_SP_AXIS"]),
+        tp_axis=1 - int(env["PREFILL_SP_AXIS"]),
+        tp_shard_kv=env["PREFILL_TP_SHARD_KV"] == "1",
+    )
+    fields.update(overrides)
+    return PrefillRunParams(**fields)
+
+
+def test_manifest_selects_the_adapter_on_4x4_stages():
+    env = _manifest_env()
+    assert type(get_adapter(env["PREFILL_MODEL"])) is MistralLarge4Adapter
+    assert (env["PREFILL_SP"], env["PREFILL_TP"], env["PREFILL_SP_AXIS"]) == ("4", "4", "0")
+    assert env["PREFILL_SCALED_FP8_KV_CACHE"] == "1"
+    assert all(isinstance(value, str) for value in env.values())
+
+
+def test_manifest_window_is_the_smallest_that_holds_the_model_limit():
+    """The window is a multiple of the 2560-token chunk and of the 4x4 deduped cache's bank quantum
+    (16 chips x 32 tokens x 8 banks = 4096), so of 20480; one step less no longer holds 1,048,576 positions."""
+    env = _manifest_env()
+    window, chunk = int(env["PREFILL_MAX_SEQ_LEN"]), int(env["PREFILL_CHUNK_SIZE"])
+    assert chunk == 2560
+    assert window % 20480 == 0
+    assert window - 20480 < MistralLarge4Config.MAX_POSITION_EMBEDDINGS <= window
+
+
+def test_default_split_is_eight_stages_of_nine_layers_and_each_binds(monkeypatch):
+    monkeypatch.delenv("PREFILL_PP_LAYER_COUNTS", raising=False)
+    adapter = get_adapter("mistral_large_4")
+    split = compute_layer_split(MistralLarge4Config.NUM_LAYERS, NUM_STAGES, adapter.layer_split_boundaries(72))
+    assert split == [(0, 9), (9, 9), (18, 9), (27, 9), (36, 9), (45, 9), (54, 9), (63, 9)]
+    for first, count in split:
+        adapter.check_binding(_params(first, count), BLACKHOLE_DRAM_BANKS)
+    # Stages that start on a shared indexer layer take the previous stage's top-k indices.
+    indexer_types = MistralLarge4Config.indexer_types()
+    assert [first for first, _ in split if indexer_types[first] == "shared"] == [18, 45, 54]
+    assert adapter.passes_indexer_indices
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        pytest.param(dict(mesh_shape=(4, 5)), "hidden size 6144 does not divide over tp=5", id="hidden-over-tp5"),
+        pytest.param(dict(mesh_shape=(4, 3)), "attention heads 64 does not divide over tp=3", id="heads-over-tp3"),
+        pytest.param(dict(mesh_shape=(6, 4)), "128 routed experts do not divide over 24 chips", id="experts-over-24"),
+        pytest.param(dict(chunk_size=2500), "chunk_size 2500 is not a multiple of sp \\* tp \\* 32 = 512", id="chunk"),
+        pytest.param(
+            dict(max_seq_len=1048576), "max_seq_len 1048576 is not a multiple of chunk_size 2560", id="window-chunks"
+        ),
+        # 410 chunks: 65600 KV rows a chip, not whole runs of 8 banks x 32 tokens.
+        pytest.param(dict(max_seq_len=1049600), "use a multiple of 4096", id="window-bank-quantum"),
+        pytest.param(dict(tp_axis=0), "SP and TP must be the two axes", id="same-axis"),
+        pytest.param(dict(tp_shard_kv=False), "tp_shard_kv=False is not available", id="kv-not-deduped"),
+        pytest.param(dict(first_layer_idx=70, num_layers=9), "layers \\[70, 79\\) are not inside", id="layers"),
+        pytest.param(dict(num_layers=0), "layers \\[0, 0\\) are not inside", id="no-layers"),
+    ],
+)
+def test_binding_rejects_what_does_not_divide(overrides, message, expect_error):
+    adapter = get_adapter("mistral_large_4")
+    with expect_error(ValueError, message):
+        adapter.check_binding(_params(**overrides), BLACKHOLE_DRAM_BANKS)
+
+
+def test_binding_rejects_ttmoe(monkeypatch, expect_error):
+    monkeypatch.setenv("MOE_IMPL", "ttmoe")
+    with expect_error(ValueError, "runs on the MoE block only"):
+        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM_BANKS)
+
+
+def test_build_runtime_checks_the_binding_then_names_what_is_missing(expect_error):
+    adapter = get_adapter("mistral_large_4")
+    hf_config = adapter.load_hf_config()
+    with expect_error(ValueError, "128 routed experts do not divide over 24 chips"):
+        adapter.build_runtime(
+            mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params(mesh_shape=(6, 4))
+        )
+    with expect_error(NotImplementedError, "the device path does not support this model yet") as refusal:
+        adapter.build_runtime(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params())
+    assert mistral_large_4.PENDING_FEATURES
+    for item, feature in mistral_large_4.PENDING_FEATURES:
+        assert item in str(refusal.value) and feature in str(refusal.value)
+
+
+def test_allocate_kv_cache_refuses_until_kv_sharing_has_a_layout(expect_error):
+    adapter = get_adapter("mistral_large_4")
+    with expect_error(NotImplementedError, "tt_metal_tracker-5nmd.2.7"):
+        adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=None, params=_params())

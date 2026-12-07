@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+"""Mistral Large 4 prefill adapter.
+
+A DSA (sparse-attention) MLA + MoE model on the GLM-5.3 path, so it subclasses ``MLAPrefillAdapter``.
+Its config is hand-built by ``mistral_large_4_hf_config`` (see ``reference/mistral_large_4_config.py``),
+which also carries the per-layer schedules (``indexer_types``, ``no_rope_layers``, ``kv_source_layers``)
+the device code reads at construction.
+
+It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoint, weight cache, golden
+trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
+
+Serving is not wired yet. ``check_binding`` validates a stage's mesh, chunk and KV window against the
+model's dimensions; after it, ``build_runtime`` refuses to build while a feature in ``PENDING_FEATURES``
+is missing from the shared device path, and ``allocate_kv_cache`` refuses until the KV layout for shared
+layers exists.
+
+Select it with ``PREFILL_MODEL=mistral_large_4``.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Callable
+
+from models.demos.common.prefill.adapter import PrefillRunParams
+from models.demos.common.prefill.runners.kv_bank_alignment import (
+    NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK,
+    check_kv_bank_aligned,
+)
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
+
+# What the shared device path lacks for this model, each with the work item that adds it. The item that
+# lands a feature removes its entry; build_runtime builds once the tuple is empty.
+PENDING_FEATURES = (
+    ("tt_metal_tracker-5nmd.2.4", "checkpoint loader for the consolidated fp8 files and their weight cache"),
+    ("tt_metal_tracker-5nmd.2.5", "direct-Q attention (q_lora_rank is None)"),
+    ("tt_metal_tracker-5nmd.2.6", "per-layer NoPE (no_rope_layers)"),
+    ("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),
+    ("tt_metal_tracker-5nmd.2.8", "SSMax query scaling and LeRoPE"),
+    ("tt_metal_tracker-5nmd.2.9", "indexer queries from the hidden state"),
+    ("tt_metal_tracker-5nmd.2.10", "softmax top-4 router on the MoE block"),
+)
+
+
+class MistralLarge4Adapter(MLAPrefillAdapter):
+    # --- identity & runner defaults ---
+    name = "mistral_large_4"
+    model_config = MistralLarge4Config
+    hf_model_default = "/mnt/models/mistralai/Mistral-Large-4-1T-A52B"
+    # No TTNN weight cache exists for this model yet; set PREFILL_TTNN_CACHE (serving) or
+    # TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (tests) to a writable dir.
+    ttnn_cache_default = ""
+    # The checkpoint has Mistral-native key names in consolidated-*.safetensors, not the DeepSeek-V3 HF
+    # layout the start-up cache build reads.
+    builds_missing_weight_cache = False
+    # No golden trace has been recorded for this model.
+    prefill_trace_default = None
+
+    # The model's MoE is the MoE block, as GLM-5.3's. The TtMoe fallback gate mode is the softmax
+    # family (softmax over the top-k logits equals softmax, top-k, renormalise); the sigmoid default
+    # would route to the wrong experts without an error.
+    moe_impl = "block"
+    default_gate_mode = "GPT_DEVICE"
+    l1_small_size = MistralLarge4Config.L1_SMALL_SIZE
+    # Single expert group with a device gate: the routing all-gather's semaphores go to L1_SMALL.
+    routing_use_l1_small_for_semaphores = True
+
+    # A stage that starts on a "shared" indexer layer takes the top-k indices from the stage before it
+    # (the default 9-layer stages start on shared layers 18, 45 and 54).
+    passes_indexer_indices = True
+    # Sparse (DSA) MLA always TP-dedups its KVPE and index caches.
+    supports_tp_shard_kv = True
+    tp_shard_kv_default = True
+
+    def load_hf_config(self):
+        """Return the hand-built HF-attribute config. The runner overwrites ``max_seq_len`` after; seed
+        the builder with it so the rope tables are consistent."""
+        max_seq = int(os.environ.get("PREFILL_MAX_SEQ_LEN", 8192))
+        return mistral_large_4_hf_config(max_seq=max_seq)
+
+    @property
+    def config_builder(self) -> Callable:
+        """Tests resolve the config through this; serving goes through ``load_hf_config``. Both hand
+        off to ``mistral_large_4_hf_config``."""
+        return mistral_large_4_hf_config
+
+    @property
+    def default_sparse_kv_cache_format(self):
+        """Scaled-FP8 KVPE cache unless the caller asks for another format, as GLM-5.3."""
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+
+        return MlaKvCacheFormat.SCALED_FP8
+
+    # ------------------------------------------------------------------
+    # Binding a stage
+    # ------------------------------------------------------------------
+    def check_binding(self, params: PrefillRunParams, num_dram_banks: int) -> None:
+        """Reject a stage this model cannot run on: every quantity the stage's mesh, chunk and KV window
+        divide must divide exactly, because the layout code below floor-divides."""
+        from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
+
+        cfg = self.model_config
+        what = f"{self.name}: mesh {tuple(params.mesh_shape)} sp_axis={params.sp_axis} tp_axis={params.tp_axis}"
+
+        if len(params.mesh_shape) != 2 or params.sp_axis not in (0, 1) or params.tp_axis != 1 - params.sp_axis:
+            raise ValueError(f"{what}: SP and TP must be the two axes of a 2D mesh")
+        sp, tp = params.sp_factor, params.tp_factor
+
+        if not params.tp_shard_kv:
+            raise ValueError(f"{what}: sparse MLA always TP-dedups its KV cache; tp_shard_kv=False is not available")
+        if moe_impl_of(self) != BLOCK:
+            raise ValueError(f"{what}: this model runs on the MoE block only (MOE_IMPL={moe_impl_of(self)!r})")
+
+        last_layer = params.first_layer_idx + params.num_layers
+        if params.first_layer_idx < 0 or params.num_layers < 1 or last_layer > cfg.NUM_LAYERS:
+            raise ValueError(
+                f"{what}: layers [{params.first_layer_idx}, {last_layer}) are not inside the model's "
+                f"{cfg.NUM_LAYERS} layers"
+            )
+
+        for quantity, value in (
+            ("hidden size", cfg.EMB_SIZE),
+            ("attention heads", cfg.NUM_ATTENTION_HEADS),
+            ("indexer top-k", cfg.INDEX_TOPK),
+        ):
+            if value % tp:
+                raise ValueError(f"{what}: {quantity} {value} does not divide over tp={tp}")
+        if cfg.NUM_ROUTED_EXPERTS % (sp * tp):
+            raise ValueError(f"{what}: {cfg.NUM_ROUTED_EXPERTS} routed experts do not divide over {sp * tp} chips")
+
+        # A chip's KV rows of one chunk are whole DRAM-bank runs: chunk / sp / tp tokens, in 32-token blocks.
+        stripes = sp * tp
+        if params.chunk_size % (stripes * NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK):
+            raise ValueError(
+                f"{what}: chunk_size {params.chunk_size} is not a multiple of sp * tp * "
+                f"{NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK} = {stripes * NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK}"
+            )
+        if params.max_seq_len % params.chunk_size:
+            raise ValueError(
+                f"{what}: max_seq_len {params.max_seq_len} is not a multiple of chunk_size {params.chunk_size}"
+            )
+        check_kv_bank_aligned(params.max_seq_len, params.max_seq_len // stripes, num_dram_banks)
+
+    def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
+        """Not available: layers that attend to another layer's KV own no cache rows, and that layout is
+        not designed yet. The base class's dense cache would be the wrong one."""
+        raise NotImplementedError(
+            f"{self.name}: no KV cache layout yet for layers that share another layer's KV "
+            "(tt_metal_tracker-5nmd.2.7)"
+        )
+
+    def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
+        from models.demos.common.prefill.runners.migration import get_num_dram_banks
+
+        self.check_binding(params, get_num_dram_banks(mesh_device))
+        if PENDING_FEATURES:
+            missing = "; ".join(f"{feature} ({item})" for item, feature in PENDING_FEATURES)
+            raise NotImplementedError(f"{self.name}: the device path does not support this model yet: {missing}")
+        return super().build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+
+    # --- test metadata ---
+    hf_repo_id = "mistralai/Mistral-Large-4-1T-A52B"
+    env_var = "MISTRAL_LARGE_4_HF_MODEL"
+    ref_cache_env = "TT_MISTRAL_LARGE_4_PREFILL_HOST_REF_CACHE"
+    mla_ref_cache_env = "MISTRAL_LARGE_4_MLA_REF_CACHE"
+    ttnn_cache_env = "TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE"
+    # Real-weight tests are not wired: the shared loaders do not read this checkpoint's key layout, and
+    # conftest's pretrained fixtures would otherwise try to download the whole checkpoint.
+    supports_pretrained = False
+    pretrained_mla_layer = None
+    # Stock tokenizer files and a hand-built config: neither trust_remote_code nor the flat-config copy.
+    tokenizer_trust_remote_code = False
+    needs_flat_config_dir = False
+    # AutoConfig in the pinned transformers cannot load this checkpoint's model type.
+    config_builder_overrides_checkpoint = True
