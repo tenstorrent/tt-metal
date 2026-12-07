@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole, wormhole_only
+from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import (
@@ -1822,12 +1822,11 @@ def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
     res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
     assert res_tensor.shape == golden.shape, "Result and golden differ in length"
     mismatch = torch.nonzero(res_tensor != golden).flatten()
-    assert mismatch.numel() == 0, (
-        f"{mismatch.numel()} of {golden.numel()} words differ; first: "
-        + ", ".join(
-            f"[{i}] in {int(src_A[i])} got {int(res_tensor[i]) & UINT32_MASK:#x} want {int(golden[i])}"
-            for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
-        )
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
+        f"[{i}] in {int(src_A[i])} got {int(res_tensor[i]) & UINT32_MASK:#x} want {int(golden[i])}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
     )
 
 
