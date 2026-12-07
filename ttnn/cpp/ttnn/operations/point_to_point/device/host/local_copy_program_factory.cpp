@@ -14,26 +14,16 @@
 using namespace tt::tt_metal;
 namespace ttnn::operations::point_to_point {
 
-namespace {
-namespace CMAKE_UNIQUE_NAMESPACE {
-
-const KernelSpecName COPY_READER{"copy_reader"};
-const KernelSpecName COPY_WRITER{"copy_writer"};
-
-const DFBSpecName COPY_PAGES{"copy_pages"};
-
-const TensorParamName COPY_INPUT{"input"};
-const TensorParamName COPY_OUTPUT{"output"};
-
-}  // namespace CMAKE_UNIQUE_NAMESPACE
-}  // namespace
-
 // Build a single-device local copy program: input_tensor -> output_tensor on one
 // device, with no fabric. Reuses the op's generic unary reader/writer kernels through
 // one dataflow buffer. Used only for the same-device (send_coord == receive_coord) case.
 ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
     const PointToPointOp::tensor_args_t& tensor_args, PointToPointOp::tensor_return_value_t& output_tensors) {
-    using namespace CMAKE_UNIQUE_NAMESPACE;
+    const KernelSpecName READER{"copy_reader"};
+    const KernelSpecName WRITER{"copy_writer"};
+    const DFBSpecName PAGES{"copy_pages"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
 
     const Tensor& input_tensor = tensor_args.input_tensor;
     const Tensor& output_tensor = output_tensors.at(1);  // final output; intermediate is unused here
@@ -66,33 +56,33 @@ ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
     // One DFB shared reader -> writer.
     constexpr uint32_t dfb_num_pages = 2;
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = COPY_PAGES,
+        .unique_id = PAGES,
         .entry_size = aligned_page_size_bytes,
         .num_entries = dfb_num_pages,
         .data_format_metadata = data_format,
     });
 
     spec.tensor_parameters.push_back(TensorParameter{
-        .unique_id = COPY_INPUT,
+        .unique_id = INPUT,
         .spec = input_mesh_tensor.tensor_spec(),
     });
     spec.tensor_parameters.push_back(TensorParameter{
-        .unique_id = COPY_OUTPUT,
+        .unique_id = OUTPUT,
         .spec = output_mesh_tensor.tensor_spec(),
     });
-    run_args.tensor_args.emplace(COPY_INPUT, input_mesh_tensor);
-    run_args.tensor_args.emplace(COPY_OUTPUT, output_mesh_tensor);
+    run_args.tensor_args.emplace(INPUT, input_mesh_tensor);
+    run_args.tensor_args.emplace(OUTPUT, output_mesh_tensor);
 
     // Reader: input_tensor -> DFB.
     KernelSpec reader{
-        .unique_id = COPY_READER,
+        .unique_id = READER,
         .source =
             "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/"
             "reader_unary_interleaved_start_id_gen_metal2.cpp",
         .dfb_bindings =
             {
                 DFBBinding{
-                    .dfb_spec_name = COPY_PAGES,
+                    .dfb_spec_name = PAGES,
                     .accessor_name = "in0",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
@@ -100,7 +90,7 @@ ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
         .tensor_bindings =
             {
                 TensorBinding{
-                    .tensor_parameter_name = COPY_INPUT,
+                    .tensor_parameter_name = INPUT,
                     .accessor_name = "src",
                 },
             },
@@ -110,14 +100,14 @@ ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
 
     // Writer: DFB -> output_tensor.
     KernelSpec writer{
-        .unique_id = COPY_WRITER,
+        .unique_id = WRITER,
         .source =
             "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/"
             "writer_unary_interleaved_start_id_gen_metal2.cpp",
         .dfb_bindings =
             {
                 DFBBinding{
-                    .dfb_spec_name = COPY_PAGES,
+                    .dfb_spec_name = PAGES,
                     .accessor_name = "out",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
@@ -125,7 +115,7 @@ ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
         .tensor_bindings =
             {
                 TensorBinding{
-                    .tensor_parameter_name = COPY_OUTPUT,
+                    .tensor_parameter_name = OUTPUT,
                     .accessor_name = "dst",
                 },
             },
@@ -135,8 +125,8 @@ ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
 
     // Per core: a disjoint contiguous slice of pages. Arg layout matches the unary kernels:
     // {num_tiles, start_id}.
-    KernelRunArgs reader_run_args{.kernel = COPY_READER};
-    KernelRunArgs writer_run_args{.kernel = COPY_WRITER};
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
     uint32_t start_id = 0;
     for (const CoreCoord& c : corerange_to_cores(all_cores, std::nullopt)) {
         uint32_t core_pages = 0;
@@ -171,7 +161,7 @@ ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
     spec.kernels.push_back(std::move(writer));
     spec.work_units.push_back(WorkUnitSpec{
         .name = "local_copy",
-        .kernels = {COPY_READER, COPY_WRITER},
+        .kernels = {READER, WRITER},
         .target_nodes = all_cores,
     });
 

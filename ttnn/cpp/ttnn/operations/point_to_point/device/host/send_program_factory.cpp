@@ -15,24 +15,6 @@
 
 namespace ttnn::operations::point_to_point {
 
-namespace {
-namespace CMAKE_UNIQUE_NAMESPACE {
-
-const tt::tt_metal::KernelSpecName SEND_READER{"send_reader"};
-const tt::tt_metal::KernelSpecName SEND_WRITER{"send_writer"};
-
-const tt::tt_metal::DFBSpecName SEND_PAGES{"send_pages"};
-const tt::tt_metal::DFBSpecName SEND_PACKET_HEADER{"send_packet_header"};
-const tt::tt_metal::DFBSpecName SEND_PACKET{"send_packet"};
-
-const tt::tt_metal::TensorParamName SEND_INPUT{"input"};
-const tt::tt_metal::TensorParamName SEND_INTERMEDIATE{"intermediate"};
-
-const tt::tt_metal::GlobalSemaphoreParamName SEND_HANDSHAKE{"handshake"};
-
-}  // namespace CMAKE_UNIQUE_NAMESPACE
-}  // namespace
-
 ttnn::device_operation::ProgramArtifacts send_program_factory(
     const PointToPointOp::tensor_args_t& tensor_args,
     const PointToPointOp::operation_attributes_t& operation_attributes,
@@ -41,7 +23,15 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
     PointToPointOp::tensor_return_value_t& output_tensors,
     const tt::tt_metal::GlobalSemaphore& semaphore) {
     using namespace tt::tt_metal;
-    using namespace CMAKE_UNIQUE_NAMESPACE;
+
+    const KernelSpecName READER{"send_reader"};
+    const KernelSpecName WRITER{"send_writer"};
+    const DFBSpecName PAGES{"send_pages"};
+    const DFBSpecName PACKET_HEADER{"send_packet_header"};
+    const DFBSpecName PACKET{"send_packet"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName INTERMEDIATE{"intermediate"};
+    const GlobalSemaphoreParamName HANDSHAKE{"handshake"};
 
     auto* mesh_device = dynamic_cast<MeshDevice*>(tensor_args.input_tensor.device());
     const auto& topology = operation_attributes.topology;
@@ -77,7 +67,7 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
     const uint32_t aligned_input_page_size_bytes = tt::round_up(input_page_size_bytes, dfb_slot_alignment);
     tt::DataFormat input_dataformat = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = SEND_PAGES,
+        .unique_id = PAGES,
         .entry_size = aligned_input_page_size_bytes,
         .num_entries = dfb_num_pages,
         .data_format_metadata = input_dataformat,
@@ -88,7 +78,7 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
     constexpr auto num_packet_headers_storable = 2;
     const auto packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = SEND_PACKET_HEADER,
+        .unique_id = PACKET_HEADER,
         .entry_size = static_cast<uint32_t>(packet_header_size_bytes),
         .num_entries = num_packet_headers_storable * buffering_factor,
         .data_format_metadata = tt::DataFormat::RawUInt32,
@@ -96,37 +86,37 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
 
     // Scratch DFB for coalescing pages into packets
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = SEND_PACKET,
+        .unique_id = PACKET,
         .entry_size = packet_size_bytes,
         .num_entries = 1,
         .data_format_metadata = input_dataformat,
     });
 
     spec.tensor_parameters.push_back(TensorParameter{
-        .unique_id = SEND_INPUT,
+        .unique_id = INPUT,
         .spec = input_mesh_tensor.tensor_spec(),
     });
     spec.tensor_parameters.push_back(TensorParameter{
-        .unique_id = SEND_INTERMEDIATE,
+        .unique_id = INTERMEDIATE,
         .spec = intermediate_mesh_tensor.tensor_spec(),
     });
-    run_args.tensor_args.emplace(SEND_INPUT, input_mesh_tensor);
-    run_args.tensor_args.emplace(SEND_INTERMEDIATE, intermediate_mesh_tensor);
+    run_args.tensor_args.emplace(INPUT, input_mesh_tensor);
+    run_args.tensor_args.emplace(INTERMEDIATE, intermediate_mesh_tensor);
 
     // The GlobalSemaphore the receiver raises when it is ready for the payload.
-    spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = SEND_HANDSHAKE});
-    run_args.global_semaphore_args.emplace(SEND_HANDSHAKE, std::cref(semaphore));
+    spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = HANDSHAKE});
+    run_args.global_semaphore_args.emplace(HANDSHAKE, std::cref(semaphore));
 
     // basic reader kernel set up
     KernelSpec reader{
-        .unique_id = SEND_READER,
+        .unique_id = READER,
         .source =
             "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/"
             "reader_unary_interleaved_start_id_gen_metal2.cpp",
         .dfb_bindings =
             {
                 DFBBinding{
-                    .dfb_spec_name = SEND_PAGES,
+                    .dfb_spec_name = PAGES,
                     .accessor_name = "in0",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
@@ -134,7 +124,7 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
         .tensor_bindings =
             {
                 TensorBinding{
-                    .tensor_parameter_name = SEND_INPUT,
+                    .tensor_parameter_name = INPUT,
                     .accessor_name = "src",
                 },
             },
@@ -148,34 +138,34 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
         detail::fabric_1d_routing(mesh_device, send_coord, receive_coord, topology);
 
     KernelSpec writer{
-        .unique_id = SEND_WRITER,
+        .unique_id = WRITER,
         .source = "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/dataflow/writer_send_metal2.cpp",
         .dfb_bindings =
             {
                 DFBBinding{
-                    .dfb_spec_name = SEND_PAGES,
+                    .dfb_spec_name = PAGES,
                     .accessor_name = "sender",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
                 // The packet header and packet scratch buffers are touched only by this kernel, which both fills
                 // and reads them: one kernel bound as both endpoints.
                 DFBBinding{
-                    .dfb_spec_name = SEND_PACKET_HEADER,
+                    .dfb_spec_name = PACKET_HEADER,
                     .accessor_name = "packet_header",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
                 DFBBinding{
-                    .dfb_spec_name = SEND_PACKET_HEADER,
+                    .dfb_spec_name = PACKET_HEADER,
                     .accessor_name = "packet_header",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
                 DFBBinding{
-                    .dfb_spec_name = SEND_PACKET,
+                    .dfb_spec_name = PACKET,
                     .accessor_name = "packet",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
                 DFBBinding{
-                    .dfb_spec_name = SEND_PACKET,
+                    .dfb_spec_name = PACKET,
                     .accessor_name = "packet",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
@@ -183,14 +173,14 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
         .tensor_bindings =
             {
                 TensorBinding{
-                    .tensor_parameter_name = SEND_INTERMEDIATE,
+                    .tensor_parameter_name = INTERMEDIATE,
                     .accessor_name = "intermediate",
                 },
             },
         .global_semaphore_bindings =
             {
                 GlobalSemaphoreBinding{
-                    .global_semaphore_parameter_name = SEND_HANDSHAKE,
+                    .global_semaphore_parameter_name = HANDSHAKE,
                     .accessor_name = "receive_semaphore",
                 },
             },
@@ -213,8 +203,8 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
     // The writer opens one fabric connection, toward the receiver: forward or backward.
     Table<NodeCoord, uint32_t> fabric_links;
 
-    KernelRunArgs reader_run_args{.kernel = SEND_READER};
-    KernelRunArgs writer_run_args{.kernel = SEND_WRITER};
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
 
     uint32_t page_idx_start = 0, page_idx_end = 0;
     for (auto c : corerange_to_cores(all_cores, std::nullopt)) {
@@ -271,7 +261,7 @@ ttnn::device_operation::ProgramArtifacts send_program_factory(
     spec.kernels.push_back(std::move(writer));
     spec.work_units.push_back(WorkUnitSpec{
         .name = "send",
-        .kernels = {SEND_READER, SEND_WRITER},
+        .kernels = {READER, WRITER},
         .target_nodes = all_cores,
     });
 
