@@ -53,6 +53,8 @@ BOOT_S = 1800  # power loss to the next boot, on top of the leg's own end
 STOP_GRACE_S = 5  # TERM then KILL, inside the wrapper's 10 s TERM-to-KILL
 PCC_RE = re.compile(r"Device (\d+) PCC: (?!1\.0\b)(\S+)")
 XCHIP_RE = re.compile(r"Device (\d+) output differs from the other chips")
+HASH_RE = re.compile(r"Device (\d+): output hash core (\d+),(\d+) 0x([0-9a-fA-F]{8})")  # max_util, per worker core
+VOTE_MIN = 3  # chips that must report a core before its hashes are voted on
 SYNC_RE = re.compile(r"(Start|End) sync device id: (\d+)")
 SYS = Path("/sys")
 GALAXY_DIR = SUITE_DIR / "galaxy"  # the default directory of a "part" step's program (a caller's galaxy_dir)
@@ -167,7 +169,8 @@ def part_ok(argv, gdir: Path | None = None) -> bool:
 
 
 def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path, gdir: Path | None = None) -> tuple[list[str], dict]:
-    """(command, extra env) of a part step: its ``gdir`` program under ttnn's python, {out} its output directory."""
+    """(command, extra env) of a part step: its ``gdir`` program (or one by its full path) under ttnn's python, {out}
+    its output directory."""
     out.mkdir(parents=True, exist_ok=True)
     args = [a.replace("{out}", str(out)) for a in argv[1:]]
     return [resolve_triage_python(tt_metal), str(Path(gdir or GALAXY_DIR) / argv[0]), *args], {}
@@ -247,14 +250,40 @@ def wait_quiet(stop: threading.Event, sys_root: Path = SYS, cap_s: float | None 
         stop.wait(2)
 
 
+def hash_vote(text: str) -> dict[int, list[tuple[int, int]]]:
+    """max_util's per-core output hashes: every core runs the same math, so per core the hash more than half of the
+    chips reporting it agree on (at least VOTE_MIN chips) is right. Device -> the cores where it differs; a core with
+    no majority names no chip."""
+    by_core: dict[tuple[int, int], dict[int, str]] = {}
+    for m in HASH_RE.finditer(text):
+        by_core.setdefault((int(m.group(2)), int(m.group(3))), {})[int(m.group(1))] = m.group(4).lower()
+    bad: dict[int, list[tuple[int, int]]] = {}
+    for core, vals in sorted(by_core.items()):
+        if len(vals) < VOTE_MIN:
+            continue
+        counts = [list(vals.values()).count(v) for v in vals.values()]
+        top = max(counts)
+        if 2 * top <= len(vals):
+            continue
+        right = next(v for v, n in zip(vals.values(), counts) if n == top)
+        for dev, v in vals.items():
+            if v != right:
+                bad.setdefault(dev, []).append(core)
+    return bad
+
+
 def numeric_faults(text: str, bdfs: dict[int, str]) -> dict[str, str]:
-    """Chips a didt log names as wrong (a determinism mismatch or a cross-chip outlier): BDF -> first line."""
+    """Chips a load's log names as wrong (a didt determinism mismatch or cross-chip outlier, or a max_util output hash
+    the other chips outvote): BDF -> first line."""
     out: dict[str, str] = {}
     for line in text.splitlines():
         m = PCC_RE.search(line) or XCHIP_RE.search(line)
         if m:
             dev = int(m.group(1))
             out.setdefault(format_bdf(bdfs.get(dev, f"device {dev}")), line.strip()[-160:])
+    for dev, cores in sorted(hash_vote(text).items()):
+        cs = ", ".join(f"{x},{y}" for x, y in cores[:4]) + (f" and {len(cores) - 4} more" if len(cores) > 4 else "")
+        out.setdefault(format_bdf(bdfs.get(dev, f"device {dev}")), f"Device {dev} output hash outvoted on core {cs}")
     return out
 
 
@@ -404,8 +433,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             env = {**env, **(st.env or {})}
             log(f"busbar {st.name}: {st.load} {st.load_s} s")
             tick = lambda: peak.update({b: max(m, peak.get(b, 0)) for b, m in chip_clocks(sys_root).items()})
-            # a part runs from its galaxy dir: from a tt-metal tree its JIT takes that tree's kernel sources over the runtime's
-            cwd = Path(gdir or GALAXY_DIR) if st.argv else tt_metal
+            # a part runs from its program's dir: from a tt-metal tree its JIT takes that tree's kernel sources over the runtime's
+            cwd = Path(cmd[1]).parent if st.argv else tt_metal
             status, proc = run_group(
                 cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, cwd, STOP_GRACE_S, tick
             )

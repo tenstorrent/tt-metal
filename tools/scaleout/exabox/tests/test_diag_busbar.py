@@ -93,22 +93,80 @@ STEPS = (Step("burst1", 0, "didt", 1), Step("chunk1m", 0, "max_util", 1))
 
 
 class TestSteps(unittest.TestCase):
-    def test_modes_share_load_kinds_and_plain_is_a_few_minutes(self):
-        kinds = {m: {s.load for s in sts} for m, sts in BUSBAR_STEPS.items()}
-        self.assertEqual(kinds["smoke"], kinds["plain"])
+    def test_modes_share_load_kinds_and_get_longer(self):
+        names = {m: [s.name for s in sts] for m, sts in BUSBAR_STEPS.items()}
+        self.assertEqual({s.load for s in BUSBAR_STEPS["smoke"]}, {s.load for s in BUSBAR_STEPS["weekly"]})
+        self.assertEqual(names["smoke"], [n for n in names["weekly"] if n not in ("chunk2m", "chunk3m", "chunk4m")])
+        full = [n for n in names["weekly"] if n != "chunk4m"]
+        full[full.index("chunk3m") + 1 : full.index("chunk3m") + 1] = ["chunk25m", "chunk1m_after"]
+        self.assertEqual(names["full"], full)
+        self.assertTrue(set(names["daily"]) <= set(names["weekly"]))
         total = {m: sum(s.quiet_s + s.load_s for s in sts) for m, sts in BUSBAR_STEPS.items()}
-        self.assertLessEqual(total["plain"], 300)
-        self.assertLess(total["smoke"], total["plain"])
+        self.assertLess(total["smoke"], 120)
+        self.assertLess(total["smoke"], total["daily"])
+        self.assertLessEqual(total["daily"], 19.5 * 60)  # a fleet run's bus-bar stage without its power virus
+        self.assertLess(total["daily"], total["weekly"])
+        self.assertLess(total["weekly"], total["full"])
         self.assertTrue(all(s.load in busbar.LOADS for sts in BUSBAR_STEPS.values() for s in sts))
+
+    def test_default_parts_run_from_metal_whatever_the_galaxy_dir(self):
+        parts = [s for sts in BUSBAR_STEPS.values() for s in sts if s.load == "part"]
+        self.assertTrue(parts)
+        for st in parts:
+            self.assertEqual(Path(st.argv[0]).parent, busbar.GALAXY_DIR)
+            self.assertTrue((busbar.GALAXY_DIR / st.argv[4]).is_file(), st.argv[4])
+            with tempfile.TemporaryDirectory() as tmp:
+                cmd, _env = busbar.part_cmd(Path(tmp), st.argv, Path(tmp) / "o", Path("/elsewhere"))
+            self.assertEqual(cmd[1], st.argv[0])
 
     def test_tiers_and_stage_order(self):
         self.assertEqual(
-            (TIERS["daily"].load_mode, TIERS["weekly"].load_mode, TIERS["full"].load_mode), ("smoke", "plain", "plain")
+            (TIERS["daily"].load_mode, TIERS["weekly"].load_mode, TIERS["full"].load_mode), ("daily", "weekly", "full")
         )
-        self.assertEqual(select_stages(TIERS["weekly"], "reset,busbar,end").load_mode, "plain")
+        self.assertEqual(select_stages(TIERS["weekly"], "reset,busbar,end").load_mode, "weekly")
         self.assertEqual(select_stages(TIERS["weekly"], "reset,end").load_mode, "")
         with self.assertRaises(ValueError):
             select_stages(TIERS["weekly"], "end,busbar")
+
+    def test_the_quiet_jump_the_2s_poll_and_the_recount_stay(self):
+        # The idle-to-burst jump needs every chip at or under 800 MHz before a load; the tray power reads run every 2 s.
+        self.assertEqual((busbar.QUIET_MHZ, sensors.POLL_S), (800, 2.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp)
+            fake_sysfs(sys_root)
+            nodes = sorted((sys_root / "class" / "tenstorrent").iterdir())
+            for i, node in enumerate(nodes):
+                (node / "tt_aiclk").write_text("1350\n" if i == 3 else "800\n")
+            hot = busbar.wait_quiet(threading.Event(), sys_root, cap_s=0)
+            self.assertEqual(len(hot), 1)
+            (nodes[3] / "tt_aiclk").write_text("700\n")
+            self.assertEqual(busbar.wait_quiet(threading.Event(), sys_root, cap_s=0), [])
+
+
+class TestHashVote(unittest.TestCase):
+    @staticmethod
+    def _log(hashes):
+        return "\n".join(f"Device {d}: output hash core {x},{y} 0x{h:08x}" for d, x, y, h in hashes)
+
+    def test_the_outvoted_chip_and_core_are_named(self):
+        text = self._log([(d, 1, 2, 0xAB) for d in range(4)] + [(d, 1, 3, 0xCD if d != 2 else 0xCE) for d in range(4)])
+        self.assertEqual(busbar.hash_vote(text), {2: [(1, 3)]})
+        faults = busbar.numeric_faults(text, {2: "0000:c1:00.0"})
+        self.assertEqual(list(faults), [format_bdf("0000:c1:00.0")])
+        self.assertIn("outvoted on core 1,3", faults[format_bdf("0000:c1:00.0")])
+
+    def test_no_majority_or_too_few_chips_names_no_chip(self):
+        tie = self._log([(0, 1, 1, 1), (1, 1, 1, 1), (2, 1, 1, 2), (3, 1, 1, 2)])
+        two = self._log([(0, 1, 1, 1), (1, 1, 1, 2)])
+        for text in (tie, two, "Device 0: output hash core 1,1 skipped"):
+            with self.subTest(text):
+                self.assertEqual(busbar.hash_vote(text), {})
+                self.assertEqual(busbar.numeric_faults(text, {}), {})
+
+    def test_many_cores_are_cut_to_four(self):
+        text = self._log([(d, x, 0, 8 if d == 0 else 7) for d in range(3) for x in range(6)])
+        self.assertTrue(busbar.numeric_faults(text, {})["device 0"].endswith("on core 0,0, 1,0, 2,0, 3,0 and 2 more"))
+
 
     def test_max_util_runs_under_slow_dispatch_and_ends_before_its_hang_timeout(self):
         # Fast dispatch refuses the active-ETH kernels the test streams DRAM from, so it runs as the DIDT runner's

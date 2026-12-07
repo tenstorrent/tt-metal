@@ -88,10 +88,10 @@ from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
 from diag.triage import TRIAGE_DIR_ENV, TRIAGE_SUBDIR, default_triage_dir, run_triage  # noqa: E402
 from diag.verdict import attribute_causes, verdict_lines  # noqa: E402
 from tiers import (  # noqa: E402
-    BUSBAR_STEPS,
     DEPRECATED_TIER_ALIASES,
     SMOKE_S,
     TIERS,
+    busbar_plan,
     select_stages,
     smoke_cut,
     stage_config,
@@ -734,7 +734,7 @@ def run_diag(
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
             _start("busbar")
-            steps = cfg.get("busbar_steps") or BUSBAR_STEPS[plan.load_mode]
+            steps = busbar_plan(plan.load_mode, cfg, smoke)
             _guarded(
                 busbar_phase,
                 "busbar",
