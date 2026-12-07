@@ -1261,9 +1261,12 @@ class TtDSA(LightweightModule):
     def _absorb_bmm_config(self, N: int, in0_block_w: int):
         """Decode-shaped per-head batched matmul: one core per head (H <= 24 blocks on a 12x2 grid), the
         whole [32 x N] output block per core. tests/test_bmm_sweep.py (chip 0): absorb_q 65.8 -> 24.1 us,
-        absorb_o 106.4 -> 23.2 us (default dispatch puts them on 16 / 8 cores)."""
+        absorb_o 106.4 -> 23.2 us (default dispatch puts them on 16 / 8 cores). The grid follows the
+        device like the sweep test does, so an 11-column chip gets 11x2 instead of an off-grid 12x2."""
+        grid_x = min(12, self.full_grid.x)
+        grid_y = min(self.full_grid.y, -(-self.H // grid_x))
         return ttnn.MatmulMultiCoreReuseProgramConfig(
-            compute_with_storage_grid_size=(12, 2),
+            compute_with_storage_grid_size=(grid_x, grid_y),
             in0_block_w=in0_block_w,
             out_subblock_h=1,
             out_subblock_w=4,
