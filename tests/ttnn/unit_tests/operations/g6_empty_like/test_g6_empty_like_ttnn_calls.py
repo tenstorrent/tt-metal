@@ -12,7 +12,7 @@ g6_empty_like must raise the same exception class.
 Covers (a) every call form of ttnn_unit_test_refusals.md / the ttnn unit tests
 that call ttnn.empty_like (test_creation.py, test_binary_backward_device_op.py),
 and (b) a systematic grid of the documented surface: dtype x layout, ranks 0-8,
-zero volume, DRAM / L1 interleaved, height / width / block sharded, every keyword
+zero volume (ranks other than 4 refused per the golden rank contract), DRAM / L1 interleaved, height / width / block sharded, every keyword
 override, host input with ``device=``, and the error forms.
 """
 
@@ -194,15 +194,27 @@ def test_dtype_layout_grid(device, dtype, layout):
     ids=lambda s: f"rank{len(s)}",
 )
 def test_rank_grid(device, shape, layout):
+    """Rank 4 is answered like the native op. Every other rank is refused with
+    ValueError: the golden suite's test_rank3_raises (read-only) pins the rank-4
+    input contract, which overrides parity with ttnn.empty_like here."""
     x = _make(device, shape, ttnn.bfloat16, layout)
-    _same_call(x)
-    _same_call(x, dtype=ttnn.float32)
+    if len(shape) == 4:
+        _same_call(x)
+        _same_call(x, dtype=ttnn.float32)
+        return
+    for kwargs in ({}, {"dtype": ttnn.float32}):
+        with _EXPECT["fn"](ValueError, "rank"):
+            g6_empty_like(x, **kwargs)
 
 
 @pytest.mark.parametrize("layout", LAYOUTS, ids=["tile", "rm"])
 @pytest.mark.parametrize("shape", [(0, 4), (2, 0, 4), (1, 1, 0, 32), (0,)], ids=str)
 def test_zero_volume(device, shape, layout):
     x = _make(device, shape, ttnn.bfloat16, layout)
+    if len(shape) != 4:  # rank contract, see test_rank_grid
+        with _EXPECT["fn"](ValueError, "rank"):
+            g6_empty_like(x)
+        return
     _same_call(x)
 
 
@@ -292,7 +304,7 @@ def test_no_device_program(device):
     xs = [
         _make(device, (2, 1, 4, 4)),
         _make(device, SHARD_SHAPE, memory_config=MEMORY_CONFIGS["l1_block_sharded"]()),
-        _make(device, (3, 5), layout=ttnn.ROW_MAJOR_LAYOUT),
+        _make(device, (1, 1, 3, 5), layout=ttnn.ROW_MAJOR_LAYOUT),
     ]
     before = device.num_program_cache_entries()
     for x in xs:

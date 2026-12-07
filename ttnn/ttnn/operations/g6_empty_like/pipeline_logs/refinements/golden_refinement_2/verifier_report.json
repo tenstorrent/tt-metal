@@ -1,0 +1,254 @@
+{
+  "summary": {
+    "total": 24,
+    "supported_pass": 22,
+    "supported_fail": 0,
+    "supported_marked_xfail": 0,
+    "supported_skipped": 0,
+    "supported_other": 0,
+    "xfail_expected": 0,
+    "xpass_drift": 0,
+    "xfail_wrong_mode": 0,
+    "xfail_other": 0,
+    "invalid_skipped": 0,
+    "invalid_unexpected": 0,
+    "infeasible_skipped": 0,
+    "no_axes_found": 2
+  },
+  "by_category": {
+    "supported_pass": [
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op[1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op[1x8x1x1280-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op[1x1x16x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op[1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "l1",
+          "in_scheme": "width_sharded"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose0-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "l1",
+          "in_scheme": "width_sharded"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose1-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose2-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose3-1x8x1x1280-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose4-1x1x16x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose5-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "l1",
+          "in_scheme": "width_sharded"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose6-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose7-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "l1",
+          "in_scheme": "width_sharded"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose8-1x1x1x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose9-1x8x1x1280-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose10-1x1x16x5120-dram_interleaved-dtype=BFLOAT16-in_buffer=dram-in_scheme=interleaved-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_golden.py::test_op_loose[loose11-1x1x32x20480-l1_width_sharded-dtype=BFLOAT16-in_buffer=l1-in_scheme=width_sharded-layout=TILE]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "l1",
+          "in_scheme": "width_sharded"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_regression.py::test_metadata_equals_input[1x1x1x5120]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_regression.py::test_metadata_equals_input[1x8x1x1280]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_regression.py::test_metadata_equals_input[1x1x16x5120]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_regression.py::test_metadata_equals_input[1x1x32x20480]",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "l1",
+          "in_scheme": "width_sharded"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_regression.py::test_new_storage_input_unchanged",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_regression.py::test_three_calls_three_buffers",
+        "axes": {
+          "dtype": "BFLOAT16",
+          "layout": "TILE",
+          "in_buffer": "dram",
+          "in_scheme": "interleaved"
+        },
+        "status": "passed"
+      }
+    ],
+    "no_axes_found": [
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_regression.py::test_host_tensor_raises",
+        "test_name": "test_host_tensor_raises",
+        "status": "passed"
+      },
+      {
+        "nodeid": "eval/golden_tests/g6_empty_like/test_regression.py::test_rank3_raises",
+        "test_name": "test_rank3_raises",
+        "status": "failed"
+      }
+    ]
+  }
+}

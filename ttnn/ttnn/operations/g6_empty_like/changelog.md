@@ -41,3 +41,11 @@
 - Host ns per call: c4 op/stock 0.99, c1–c3 op/stock 1.17 (was 1.04). The ~0.9 µs added is the topology read+update needed to match the native op's topology. op/bound is ≤1.21, inside the 1.35× goal.
 - Issues encountered: The native op segfaults on a host tensor with no `device=`. The op raises ValueError instead, and the test does not run the native op on that form.
 - Tests added: `test_g6_empty_like_ttnn_calls.py`. Updated three earlier-phase tests that pinned the old refusals: rank 3 is now accepted, the refusal-stability test now uses the native-refused bfp8+RM form, and the fast-path test now checks that no spec leaks between inputs.
+
+## Refinement 2 — g6_empty_like answers every ttnn.empty_like call itself (debug pass, 2b)
+- Date: 2026-12-07
+- What was done: the completion gate reported a regression. The prior-passing golden cell `test_regression.py::test_rank3_raises` failed because Refinement 2 removed the rank-4 input gate. Restored the gate: `validate()` raises `ValueError("... must be of rank 4 ...")` for any other rank. It is checked on every non-fast-path call; the last-spec fast path only stores rank-4 specs, so its cost is unchanged. Every other Refinement 2 widening stays. Updated the unit tests that pinned rank != 4 acceptance (`test_rank_grid`, `test_zero_volume`, `test_g6_empty_like_rejects_rank_3`, fast-path rank-gate check) to expect the refusal.
+- Accuracy achieved: n/a (allocation; values unspecified). Metadata equals the input's on every golden case.
+- Golden test progress: 24/24 passing (full suite, no hangs).
+- Issues encountered: **conflict for a human.** The golden suite pins "input not of rank 4 is refused", but the refinement goal wants every rank `ttnn.empty_like` takes. The golden suite wins under the gate, so ranks 0-3 and 5-8 are refused although stock answers them. None of ttnn's own unit-test calls are affected; all are rank 4 (shim: 11 calls, 0 refusals). Lifting this needs `test_rank3_raises` and `feature_spec` to be updated first.
+- Tests added: none new; `test_g6_empty_like_ttnn_calls.py` rank/zero-volume grids now assert the rank-4 contract.

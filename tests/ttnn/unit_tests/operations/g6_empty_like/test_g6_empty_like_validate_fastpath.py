@@ -24,12 +24,12 @@ def _device_tensor(device, shape=SHAPE, dtype=ttnn.bfloat16, memory_config=ttnn.
 
 
 def test_fastpath_does_not_leak_a_spec(device, expect_error):
-    """Refinement 2: every input is supported, so the fast path's hazard is returning the
-    previous input's output spec. Alternate inputs that differ in dtype, rank and placement
-    right after a primed call and check each result against its own input."""
+    """The fast path must neither return the previous input's output spec nor skip the
+    rank gate. Alternate inputs that differ in dtype, rank and placement right after a
+    primed call and check each result against its own input."""
     good = _device_tensor(device)
     other_dtype = _device_tensor(device, dtype=ttnn.float32)
-    other_rank = _device_tensor(device, shape=SHAPE[1:])
+    bad_rank = _device_tensor(device, shape=SHAPE[1:])
     host = ttnn.from_torch(torch.randn(SHAPE), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
     for _ in range(2):
@@ -39,8 +39,8 @@ def test_fastpath_does_not_leak_a_spec(device, expect_error):
         y = g6_empty_like(other_dtype)
         assert y.spec == other_dtype.spec
         g6_empty_like(good)
-        y = g6_empty_like(other_rank)
-        assert y.spec == other_rank.spec
+        with expect_error(ValueError, "rank 4"):  # rank gate must not be skipped after a primed call
+            g6_empty_like(bad_rank)
         g6_empty_like(good)
         with expect_error(ValueError, "device tensor"):
             g6_empty_like(host)

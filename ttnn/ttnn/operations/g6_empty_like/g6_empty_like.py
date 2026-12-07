@@ -188,6 +188,21 @@ def _verdict(out_spec):
         return refusal
 
 
+# Input rank contract. The golden suite (eval/golden_tests/g6_empty_like,
+# test_regression.py::test_rank3_raises -- read-only, the external benchmark)
+# pins "input_tensor not of rank 4" as a refused call. Refinement 2 first widened
+# the op to ranks 0-8 (what ttnn.empty_like answers), which regressed that
+# prior-passing golden cell; the debug pass restores the rank-4 contract. Every
+# ttnn unit-test call of ttnn.empty_like is rank 4, so they stay answered.
+SUPPORTED_RANK = 4
+
+
+def _check_rank(spec):
+    rank = len(spec.shape)
+    if rank != SUPPORTED_RANK:
+        raise ValueError(f"g6_empty_like: input_tensor must be of rank {SUPPORTED_RANK}, got rank {rank}")
+
+
 def validate(tensor, dtype=None, layout=None, device=None, memory_config=None):
     """Raise for an unsupported call; return (output_spec, device, topology).
 
@@ -213,7 +228,9 @@ def validate(tensor, dtype=None, layout=None, device=None, memory_config=None):
     spec = tensor.spec
     if dtype is None and layout is None and memory_config is None:
         if spec == _last_input_spec:
+            # Only rank-4 specs are ever stored, so the rank gate is already passed.
             return _last_output_spec, device, topology
+        _check_rank(spec)
         out_spec = _output_spec(spec, None, None, None)
         refusal = _verdict(out_spec)
         if refusal is not None:
@@ -221,6 +238,7 @@ def validate(tensor, dtype=None, layout=None, device=None, memory_config=None):
         _last_input_spec, _last_output_spec = spec, out_spec
         return out_spec, device, topology
 
+    _check_rank(spec)
     out_spec = _output_spec(spec, dtype, layout, memory_config)
     refusal = _verdict(out_spec)
     if refusal is not None:

@@ -115,8 +115,8 @@ def test_g6_empty_like_rejects_host_tensor(expect_error):
         g6_empty_like(x)
 
 
-def test_g6_empty_like_accepts_rank_3(device):
-    """Refinement 2: every rank ttnn.empty_like takes is answered (was refused in Phase 0)."""
+def test_g6_empty_like_rejects_rank_3(device, expect_error):
+    """Rank-4 input contract, pinned by the golden suite's test_rank3_raises (Refinement 2b)."""
     x = ttnn.from_torch(
         torch.randn(1, 1, 5120, dtype=torch.bfloat16),
         dtype=DTYPE,
@@ -124,5 +124,5 @@ def test_g6_empty_like_accepts_rank_3(device):
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    y = g6_empty_like(x)
-    assert y.spec == x.spec and y.buffer_address() != x.buffer_address()
+    with expect_error((ValueError, RuntimeError), "rank"):
+        g6_empty_like(x)

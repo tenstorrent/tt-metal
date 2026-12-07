@@ -1,3 +1,4 @@
 {"event":"test_run","status":"pass","tests":"tests/ttnn/unit_tests/operations/g6_empty_like/test_g6_empty_like.py (7 passed); eval/golden_tests/g6_empty_like (24 passed)","note":"R-alloc: host allocation from input_tensor.spec, zero programs","ts":"2026-12-05T03:10:41+01:00"}
 {"event":"test_run","status":"pass","tests":"unit dir 13/13 + golden 24/24 (capture on/off)","perf":"c1-c3 7540->~6030 ns, c4 op/bound 1.05->1.01","ts":"2026-12-05T03:40:03+01:00"}
 {"event":"test_run","status":"pass","tests":"g6_empty_like unit dir 79 passed; golden 23/24 (test_rank3_raises conflicts with refinement); ttnn shim 19 calls 0 refusals","ts":"2026-12-07T11:35:54+01:00"}
+{"event":"test_run","status":"pass","tests":"golden full 24/24; unit dir 79/79; shim 11 calls 0 refusals","fix":"restored rank-4 input gate pinned by golden test_rank3_raises","ts":"2026-12-07T11:40:10+01:00"}

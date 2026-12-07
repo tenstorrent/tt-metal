@@ -85,3 +85,18 @@ Constraints:
 - A/B against stock in device kernel time per call (median of 11 launches, same session): no case that was faster before is slower now; list the cases that tie or lose in the changelog.
 
 **Outcome**: signature, every dtype x layout, ranks 0-8, zero volume, DRAM/L1 interleaved + height/width/block sharded, every keyword override, host input with `device=`, and the native op's error classes are answered like `ttnn.empty_like` (new `test_g6_empty_like_ttnn_calls.py`, 66 cases); ttnn's own unit tests under a no-fallback shim: 19 calls, 0 refusals. Device kernel time is 0 ns for both (neither launches a program; pinned by a program-cache test), so every case ties. **Conflict for a human**: golden `test_regression.py::test_rank3_raises` pins the Phase-0 rank-4 refusal this refinement removes; it now fails (23/24 golden) and needs to be updated in the read-only golden suite.
+
+
+### [x] Refinement 2b — g6_empty_like answers every ttnn.empty_like call itself (debug: fix gate violations)
+
+**Goal**: fix the hard violation from Refinement 2 so the completion gate's three bullets hold.
+
+**Verifier notes** (mechanical, from the harness completion gate):
+
+```
+Bullet 3 FAIL: REGRESSION — prior-passing golden cells no longer pass (responsible cells 22/22). A prior-passing cell that failed, hung, or never ran (suite hung before reaching it) is a regression.
+```
+
+**Done when**: the gate passes — zero hangs in SUPPORTED, acceptance + refinement tests pass, golden majority with no regression.
+
+**Outcome**: the one regressed cell was golden `test_regression.py::test_rank3_raises` (read-only), which pins the Phase-0 rank-4 input contract that Refinement 2 had removed. Restored it: `validate()` raises `ValueError` for an input of rank != 4 (checked on every slow path; the last-spec fast path only ever stores rank-4 specs). Everything else from Refinement 2 is kept (signature, 9 dtypes x 2 layouts, DRAM/L1 interleaved + height/width/block sharded, overrides, host input with `device=`, topology carry-over, native error classes). Full golden suite 24/24, no hangs; unit dir 79/79; ttnn's own empty_like tests under the no-fallback shim: 11 calls, 0 refusals (all rank 4). Rank 0-3 and 5-8 inputs are now refused where `ttnn.empty_like` answers them. That parity gap is a conflict between this refinement's goal and the golden contract, and it needs a human decision on `feature_spec`/`test_regression.py`.
