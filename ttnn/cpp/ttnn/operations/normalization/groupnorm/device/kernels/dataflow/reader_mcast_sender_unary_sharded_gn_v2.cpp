@@ -151,7 +151,7 @@ void kernel_main() {
     // read each scalar at datum width; bf16 keeps the cheaper full-tile trick.
     constexpr bool stats_fp32_zero_fill = (datum_size_bytes >= 4);
     if constexpr (stats_fp32_zero_fill) {
-        zero_whole_dfb(dfb::ex_external, noc);
+        zero_whole_dfb(dfb_ex_external, noc);
     }
 
 #ifdef COMPUTE_OWNS_EX_PARTIAL
