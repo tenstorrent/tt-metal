@@ -319,7 +319,7 @@ def test_the_sol_default_is_keyed_by_the_job_kinds_that_were_judged(reference_ki
 )
 def test_the_turbo_file_and_the_50_step_builds_are_built_without_the_pruned_speed_defaults(monkeypatch, file, expected):
     pipeline = MagicMock(transformer_file=file and Path(file), _adaln_t_table=None)
-    pipeline.transformer_config = {"patch_size": [1, 2, 2], "num_layers": 1}
+    pipeline._read_config.return_value = {"patch_size": [1, 2, 2], "num_layers": 1}
     monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
     assert MiniMaxH3Pipeline._build_transformer(pipeline)["pruned_speed_defaults"] is expected
 

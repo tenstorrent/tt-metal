@@ -1380,9 +1380,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise FileNotFoundError(f"no {subfolder}/config.json under {self.weights_dir}")
         return {k: v for k, v in json.loads(path.read_text()).items() if not k.startswith("_")}
 
+    def _partition_dir(self, subfolder: str) -> Path:
+        """Where a partition's files are; HyperFlow Flash keeps its transformer in a folder of its own."""
+        return self.weights_dir / subfolder
+
     def _safetensors_files(self, subfolder: str) -> list[Path]:
         """The safetensors files of a partition: the index's shards, else the single file."""
-        directory = self.weights_dir / subfolder
+        directory = self._partition_dir(subfolder)
         index = directory / "diffusion_pytorch_model.safetensors.index.json"
         if index.is_file():
             return [directory / shard for shard in sorted(set(json.loads(index.read_text())["weight_map"].values()))]
@@ -1399,6 +1403,23 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         for path in self._safetensors_files(subfolder):
             state.update(load_file(str(path)))
         return state
+
+    def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
+        """A few named tensors from the transformer partition, without reading the other 62 GB."""
+        from safetensors import safe_open
+
+        directory = self._partition_dir(self.transformer_subfolder)
+        index = directory / "diffusion_pytorch_model.safetensors.index.json"
+        if index.is_file():
+            weight_map = json.loads(index.read_text())["weight_map"]
+            shards = {key: directory / weight_map[key] for key in keys}
+        else:
+            shards = {key: directory / "diffusion_pytorch_model.safetensors" for key in keys}
+        tensors = {}
+        for key, shard in shards.items():
+            with safe_open(str(shard), framework="pt", device="cpu") as handle:
+                tensors[key] = handle.get_tensor(key)
+        return tensors
 
     def _transformer_cache_name(self) -> str:
         if self.transformer_file is None:
@@ -2042,6 +2063,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return "resident_adaln_fsdp" if self.dit_fsdp else "resident_adaln"
 
     def _build_transformer(self) -> MiniMaxH3Transformer3DModel:
+        # Read again: a live pipeline whose class was swapped (HyperFlow Flash prunes the layout) builds its own.
+        self.transformer_config = self._read_config(self.transformer_subfolder)
         config = {k: v for k, v in self.transformer_config.items() if k not in ("rope_freq_dim", "rope_theta")}
         config["patch_size"] = tuple(config["patch_size"])
         if self._adaln_t_table is not None:
