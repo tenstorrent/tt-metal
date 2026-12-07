@@ -1,0 +1,2818 @@
+{
+  "pr": 68524,
+  "checkout": "2a2c0211d3d5ac83c33123a916d05cb82573c299",
+  "hardware_pairs": [
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 1,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 7.7511078550014645,
+        "close_s": 0.005563856000662781
+      },
+      "rerun": {
+        "open_s": 3.2554431010066764,
+        "close_s": 0.0052928229997633025
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 165943535,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 85050169,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 2,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.253165205998812,
+        "close_s": 0.0052840050047961995
+      },
+      "rerun": {
+        "open_s": 0.13251044999924488,
+        "close_s": 0.005248839996056631
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 96098493,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 29023598,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 3,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2547087730054045,
+        "close_s": 0.005290679007885046
+      },
+      "rerun": {
+        "open_s": 3.2541733300022315,
+        "close_s": 0.0052912910032318905
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 73256506,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86708407,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 4,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.254869607000728,
+        "close_s": 0.005310295993695036
+      },
+      "rerun": {
+        "open_s": 3.2553999130032025,
+        "close_s": 0.005298753996612504
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 95026086,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86417703,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 5,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2548264709912473,
+        "close_s": 0.005287082996801473
+      },
+      "rerun": {
+        "open_s": 3.253440062995651,
+        "close_s": 0.005306078994181007
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 94992614,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86810049,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 6,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.1359718210005667,
+        "close_s": 0.0052604420052375644
+      },
+      "rerun": {
+        "open_s": 3.2567856410023523,
+        "close_s": 0.005311720000463538
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 58416921,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 77205711,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 7,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.25601648700831,
+        "close_s": 0.00530923499900382
+      },
+      "rerun": {
+        "open_s": 0.1334606279997388,
+        "close_s": 0.005216039004153572
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 96526005,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 29084200,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 8,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.258502992990543,
+        "close_s": 0.005283466001856141
+      },
+      "rerun": {
+        "open_s": 3.2546101699990686,
+        "close_s": 0.005286161002004519
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 77784221,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 87752045,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 9,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.254829386001802,
+        "close_s": 0.005375360997277312
+      },
+      "rerun": {
+        "open_s": 3.2537877750000916,
+        "close_s": 0.005378617002861574
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 96610433,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 87293757,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S0",
+      "pair": 10,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2565299030102324,
+        "close_s": 0.005285299994284287
+      },
+      "rerun": {
+        "open_s": 3.2538760519964853,
+        "close_s": 0.005341968004358932,
+        "work_s": 0.006944435997866094,
+        "collectives": 1
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 96605144,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 84521661,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 1,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2518736670026556,
+        "close_s": 0.005360914001357742,
+        "work_s": 2.044005668722093e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.257206636990304,
+        "close_s": 0.005341997995856218,
+        "work_s": 1.5320110833272338e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 88448709,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86482611,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 2,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2558538839948596,
+        "close_s": 0.005509636001079343,
+        "work_s": 1.4130055205896497e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.2558111300022574,
+        "close_s": 0.005365363002056256,
+        "work_s": 1.9139988580718637e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 96351082,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 85875484,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 3,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2561081149906386,
+        "close_s": 0.005420317000243813,
+        "work_s": 1.4130055205896497e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.254261669004336,
+        "close_s": 0.0054853609908604994,
+        "work_s": 2.1239975467324257e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 94683061,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86235921,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 4,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2547327320062323,
+        "close_s": 0.005387235010857694,
+        "work_s": 1.9129947759211063e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.2530278350022854,
+        "close_s": 0.005419186010840349,
+        "work_s": 1.471998984925449e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 95281312,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86006231,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 5,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.256061232998036,
+        "close_s": 0.005399568006396294,
+        "work_s": 2.154993126168847e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.2565952689910773,
+        "close_s": 0.005409327000961639,
+        "work_s": 1.963999238796532e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 95356526,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 85905397,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 6,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.257761606000713,
+        "close_s": 0.005364521988667548,
+        "work_s": 1.4830002328380942e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.255286255007377,
+        "close_s": 0.0053171619947534055,
+        "work_s": 1.7730053514242172e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 94336498,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 85420086,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 7,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.1330186639970634,
+        "close_s": 0.005234053998719901,
+        "work_s": 1.9840081222355366e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.25353242798883,
+        "close_s": 0.005584648999501951,
+        "work_s": 2.1840096451342106e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 58402012,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 77221536,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 8,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.255586516999756,
+        "close_s": 0.0053622279956471175,
+        "work_s": 1.6539997886866331e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.2547693149972474,
+        "close_s": 0.005409007004345767,
+        "work_s": 2.4750042939558625e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 95246954,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 82918413,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 9,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2545480800035875,
+        "close_s": 0.005441087996587157,
+        "work_s": 1.962995156645775e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.2541212479991373,
+        "close_s": 0.005472117001772858,
+        "work_s": 1.6330013750120997e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 97157318,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 85735917,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 10,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.253959292997024,
+        "close_s": 0.00537488199188374,
+        "work_s": 1.2719974620267749e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 0.1322885419940576,
+        "close_s": 0.005220680002821609,
+        "work_s": 1.8739956431090832e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 92918183,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 29330091,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 11,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.1314371799962828,
+        "close_s": 0.00521007900533732,
+        "work_s": 1.6130070434883237e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.254581296001561,
+        "close_s": 0.00531018000037875,
+        "work_s": 1.3020035112276673e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 30461528,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 85924992,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 12,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.254172410001047,
+        "close_s": 0.0053851720003876835,
+        "work_s": 1.4230026863515377e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.2539234129944816,
+        "close_s": 0.005347199999960139,
+        "work_s": 2.044005668722093e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 94245467,
+          "TXQ Resends": 429488,
+          "RXQ Drops": 54973952
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 85867314,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 13,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.1321373440005118,
+        "close_s": 0.00512536900350824,
+        "work_s": 1.4130055205896497e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.2546564530057367,
+        "close_s": 0.005344264005543664,
+        "work_s": 1.3229873729869723e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 57736538,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 76569066,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 14,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.13411952600290533,
+        "close_s": 0.005214609001995996,
+        "work_s": 1.7029960872605443e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.254095847994904,
+        "close_s": 0.005323214994859882,
+        "work_s": 1.2820091797038913e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 58008247,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 76581298,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 15,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.13161147199571133,
+        "close_s": 0.005136480991495773,
+        "work_s": 1.7030106391757727e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.254988186992705,
+        "close_s": 0.0054050300095696,
+        "work_s": 1.4730030670762062e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 57650681,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 75498649,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 16,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2547127199941315,
+        "close_s": 0.005384390999097377,
+        "work_s": 1.5530094970017672e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.254315377009334,
+        "close_s": 0.005435318002128042,
+        "work_s": 1.5129917301237583e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 92611570,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 84198867,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 17,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.256079317012336,
+        "close_s": 0.005390081991208717,
+        "work_s": 1.963999238796532e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.255787465008325,
+        "close_s": 0.0053901819919701666,
+        "work_s": 1.7429993022233248e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 94558592,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86325848,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 18,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.132941703996039,
+        "close_s": 0.005171476994291879,
+        "work_s": 1.4230026863515377e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.252645750006195,
+        "close_s": 0.005427002004580572,
+        "work_s": 1.7729907995089889e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 57694916,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 79766615,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 19,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.254154555994319,
+        "close_s": 0.005434374994365498,
+        "work_s": 2.044005668722093e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 0.13702183599525597,
+        "close_s": 0.005197236008825712,
+        "work_s": 1.8139980966225266e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 95730825,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 29137748,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 20,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.255242700004601,
+        "close_s": 0.005354303997592069,
+        "work_s": 1.5330006135627627e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 0.1334786490042461,
+        "close_s": 0.005282006997731514,
+        "work_s": 1.7639977158978581e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 76113019,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 28922931,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 21,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.13242369900399353,
+        "close_s": 0.005179362997296266,
+        "work_s": 1.6529957065358758e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.2550186420121463,
+        "close_s": 0.0053689919877797365,
+        "work_s": 1.7429993022233248e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 30875390,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 84579224,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 22,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.25393210099719,
+        "close_s": 0.005366848999983631,
+        "work_s": 2.244007191620767e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.254779544993653,
+        "close_s": 0.005423747992608696,
+        "work_s": 1.8730061128735542e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 94525882,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86723398,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 23,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 0.13268000198877417,
+        "close_s": 0.005267268992611207,
+        "work_s": 2.0840088836848736e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 0.13346380900475197,
+        "close_s": 0.0051967550098197535,
+        "work_s": 1.6129924915730953e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 57993273,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 29999314,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 24,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2566130199993495,
+        "close_s": 0.005402947994298302,
+        "work_s": 1.4420074876397848e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 3.254617190003046,
+        "close_s": 0.005406493000918999,
+        "work_s": 1.3329990906640887e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 94527161,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 87891761,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S5",
+      "pair": 25,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2537918129964964,
+        "close_s": 0.0053875779994996265,
+        "work_s": 2.164000761695206e-06,
+        "collectives": 0
+      },
+      "rerun": {
+        "open_s": 0.13223192701116204,
+        "close_s": 0.005193381002754904,
+        "work_s": 1.9229919416829944e-06,
+        "collectives": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 93638277,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 28900577,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S6",
+      "pair": 1,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2551878939993912,
+        "close_s": 0.005523680010810494,
+        "work_s": 1800.0001141099929,
+        "collectives": 9251693
+      },
+      "rerun": {
+        "open_s": 0.14011330300127156,
+        "close_s": 0.00546361600572709,
+        "work_s": 0.00800598099885974,
+        "collectives": 1,
+        "queued_before_close": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 27016917502,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 29269694,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S7",
+      "pair": 1,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 4.594460303007509,
+        "close_s": 0.005658821988618001,
+        "work_s": 0.7929059779999079,
+        "collectives": 1
+      },
+      "rerun": {
+        "open_s": 0.11147666000761092,
+        "close_s": 0.004937904988764785,
+        "work_s": 0.006055655001546256,
+        "collectives": 1
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 116584806,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 57899675,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S8",
+      "pair": 1,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.254963111001416,
+        "close_s": 0.005324598998413421,
+        "work_s": 0.006818280991865322,
+        "collectives": 1
+      },
+      "rerun": {
+        "open_s": 3.254608659000951,
+        "close_s": 0.00532425798883196,
+        "work_s": 0.005805881999549456,
+        "collectives": 1
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 90116769,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86186129,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S9-1d",
+      "pair": 1,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 4.946705306996591,
+        "close_s": 0.007193883997388184,
+        "work_s": 0.7309740960045019,
+        "collectives": 1
+      },
+      "rerun": {
+        "open_s": 3.2511019469966413,
+        "close_s": 0.006881120993057266,
+        "work_s": 0.0058782590058399364,
+        "collectives": 1
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 129899168,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 86923639,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "S9-2d",
+      "pair": 1,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 6.435014870992745,
+        "close_s": 0.007278314995346591,
+        "work_s": 0.8775204480043612,
+        "collectives": 1
+      },
+      "rerun": {
+        "open_s": 3.2523492659965996,
+        "close_s": 0.007111629005521536,
+        "work_s": 0.006685450003715232,
+        "collectives": 1
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 153256712,
+          "TXQ Resends": 107372,
+          "RXQ Drops": 13743488
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 84517295,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "native-2d",
+      "pair": 1,
+      "r5": true,
+      "r6": null,
+      "run": {
+        "open_s": null,
+        "process_s": 9.134871385002043,
+        "router_status_words": [
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292
+        ],
+        "expected_terminated_word": 2763310292
+      },
+      "rerun": {
+        "open_s": null,
+        "process_s": 4.270838842989178,
+        "router_status_words": [
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292,
+          2763310292
+        ],
+        "expected_terminated_word": 2763310292
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 149208952,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 73794628,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "queued",
+      "pair": 1,
+      "r5": true,
+      "r6": true,
+      "run": {
+        "open_s": 3.2548661420005374,
+        "close_s": 0.005419032007921487,
+        "work_s": 0.00783496699295938,
+        "collectives": 1,
+        "queued_before_close": 128
+      },
+      "rerun": {
+        "open_s": 0.13445171399507672,
+        "close_s": 0.005220285005634651,
+        "work_s": 0.005875196002307348,
+        "collectives": 1,
+        "queued_before_close": 0
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 81322361,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 29079204,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-04",
+      "case": "two-rank",
+      "pair": 1,
+      "r5": true,
+      "r6": null,
+      "run": {
+        "open_s": null,
+        "process_s": 6.881879145992571,
+        "ranks_passed": [
+          0,
+          1
+        ],
+        "pcie_devices_by_rank": {
+          "0": [
+            0,
+            1
+          ],
+          "1": [
+            2,
+            3
+          ]
+        }
+      },
+      "rerun": {
+        "open_s": null,
+        "process_s": 5.523731541004963,
+        "ranks_passed": [
+          0,
+          1
+        ],
+        "pcie_devices_by_rank": {
+          "0": [
+            0,
+            1
+          ],
+          "1": [
+            2,
+            3
+          ]
+        }
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 100964467,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 90379756,
+          "TXQ Resends": 429488,
+          "RXQ Drops": 54973952
+        }
+      }
+    },
+    {
+      "date": "2026-12-06",
+      "case": "two-rank-one-chip",
+      "pair": 1,
+      "r5": true,
+      "r6": null,
+      "run": {
+        "open_s": null,
+        "process_s": 4.873802304000492,
+        "ranks_passed": [
+          0,
+          1
+        ],
+        "pcie_devices_by_rank": {
+          "0": [
+            0
+          ],
+          "1": [
+            1
+          ]
+        }
+      },
+      "rerun": {
+        "open_s": null,
+        "process_s": 2.1180776729997888,
+        "ranks_passed": [
+          0,
+          1
+        ],
+        "pcie_devices_by_rank": {
+          "0": [
+            0
+          ],
+          "1": [
+            1
+          ]
+        }
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 84870891,
+          "TXQ Resends": 7,
+          "RXQ Drops": 576
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 41697663,
+          "TXQ Resends": 0,
+          "RXQ Drops": 0
+        }
+      }
+    },
+    {
+      "date": "2026-12-06",
+      "case": "two-rank",
+      "pair": 1,
+      "r5": true,
+      "r6": null,
+      "run": {
+        "open_s": null,
+        "process_s": 5.3221951159994205,
+        "ranks_passed": [
+          0,
+          1
+        ],
+        "pcie_devices_by_rank": {
+          "0": [
+            0,
+            1
+          ],
+          "1": [
+            2,
+            3
+          ]
+        }
+      },
+      "rerun": {
+        "open_s": null,
+        "process_s": 5.172333485999843,
+        "ranks_passed": [
+          0,
+          1
+        ],
+        "pcie_devices_by_rank": {
+          "0": [
+            0,
+            1
+          ],
+          "1": [
+            2,
+            3
+          ]
+        }
+      },
+      "C0": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0
+      },
+      "C1": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 72583427,
+          "TXQ Resends": 322116,
+          "RXQ Drops": 41230464
+        }
+      },
+      "C2": {
+        "endpoints": 16,
+        "endpoints_up": 16,
+        "firmware_stages": {
+          "Base FW / In reset": 16
+        },
+        "device_holder_count": 0,
+        "issues": [],
+        "counter_deltas": {
+          "Retrain Count": 0,
+          "CRC Errors": 0,
+          "Uncorr CW": 0,
+          "Corr CW": 78508245,
+          "TXQ Resends": 214744,
+          "RXQ Drops": 27486976
+        }
+      }
+    }
+  ]
+}

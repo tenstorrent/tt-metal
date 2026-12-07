@@ -1,7 +1,7 @@
 # Fabric rerun experiment: can tt-metal main rerun a two-host fabric job without a reset?
 
 The single-host experiment below runs on a four-chip Blackhole QuietBox 2. Sections 1–8 describe the follow-up
-on two cabled Blackhole galaxies. The companion [experiment page](plan.html) records the results.
+on two cabled Blackhole galaxies. The [hardware test report](results/README.md) includes the two-chips-per-rank results and per-pair measurements.
 
 ## Single-host testing first
 
