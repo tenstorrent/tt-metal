@@ -25,6 +25,7 @@ from ttml.modules import AbstractModuleBase, ModuleList, Parameter, RunMode
 from ttml.common.utils import round_up_to_tile, get_tt_metal_runtime_root, create_optimizer
 from ttml.common.config import load_config, TrainingConfig as BaseTrainingConfig
 from ttml.common.data import CharTokenizer
+from ttml.common.schedulers import LambdaScheduler
 
 # Module-level cache for AutoContext singleton (initialized on first use)
 _autograd_ctx = None
@@ -385,7 +386,7 @@ def read_file_to_str(file_path: str) -> str:
         return f.read()
 
 
-def create_warmup_linear_scheduler(optimizer, total_steps: int):
+def create_warmup_linear_scheduler(optimizer, total_steps: int, start_step: int = 0):
     warmup_factor = 0.1
     warmup_steps = int(total_steps * warmup_factor)
     linear_decay_steps = total_steps - warmup_steps
@@ -396,7 +397,9 @@ def create_warmup_linear_scheduler(optimizer, total_steps: int):
         decay_step = step - warmup_steps
         return 1.0 - (0.99 * float(decay_step) / float(linear_decay_steps))
 
-    return scheduler_fn, warmup_steps, linear_decay_steps
+    # The scheduler holds the base LR of every param group and writes base_lr * factor after each step.
+    scheduler = LambdaScheduler(optimizer, lambda step: scheduler_fn(start_step + step))
+    return scheduler, warmup_steps, linear_decay_steps
 
 
 def create_dataset_from_text(
@@ -455,8 +458,7 @@ def get_loss_value(loss: ttml.autograd.Tensor) -> float:
 def train_step(
     model: PrimitiveNanoGPT,
     optimizer: ttml.optimizers.OptimizerBase,
-    scheduler_fn: Optional[callable],
-    scheduler_step: int,
+    scheduler: Optional[LambdaScheduler],
     input_tokens: ttml.autograd.Tensor,
     target_tokens: ttml.autograd.Tensor,
     mask: Optional[ttml.autograd.Tensor],
@@ -500,8 +502,8 @@ def train_step(
                 False,
             )
         optimizer.step()
-        if scheduler_fn is not None:
-            scheduler_fn(scheduler_step)
+        if scheduler is not None:
+            scheduler.step()
 
     step_time = (time.time() - start_time) * 1000
     return loss_float, step_time, should_step
@@ -1028,7 +1030,7 @@ def main():
 
     if args.prompt:
         optimizer = None
-        scheduler_fn = None
+        scheduler = None
         print("\n3. Inference mode - skipping optimizer setup")
     else:
         print("\n3. Setting up optimizer...")
@@ -1038,10 +1040,10 @@ def main():
         print(f"   - Learning rate: {optimizer.get_group_lrs()}")
 
         print("\n4. Setting up learning rate scheduler...")
-        scheduler_fn = None
+        scheduler = None
         if training_config.scheduler_type == "warmup_linear":
-            scheduler_fn, warmup_steps, decay_steps = create_warmup_linear_scheduler(
-                optimizer, training_config.max_steps
+            scheduler, warmup_steps, decay_steps = create_warmup_linear_scheduler(
+                optimizer, training_config.max_steps, start_step
             )
             print(f"   - Scheduler: warmup_linear")
             print(f"   - Warmup steps: {warmup_steps}")
@@ -1095,8 +1097,7 @@ def main():
                 loss_float, step_time, should_step = train_step(
                     model,
                     optimizer,
-                    scheduler_fn,
-                    global_step,
+                    scheduler,
                     input_tokens,
                     target_tokens,
                     mask,
