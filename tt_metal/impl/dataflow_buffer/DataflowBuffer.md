@@ -313,8 +313,7 @@ ALL → BLOCKED is not allowed. Limits: `block_size ≤ 65535` or `≤ 1023` wit
 **Implicit sync with interleaved tensors:** an interleaved tensor's pages are spread over its banks (with 2 DRAM banks, pages 0, 1, 2, 3 sit in banks 0, 1, 0, 1), so one NOC transaction cannot move a block of them. The host picks how an implicit-sync BLOCKED DM side moves such a block:
 
 - **Bank-major ring:** for DRAM tensors with one entry per page, when the DFB allows it, one NOC transaction per DRAM bank, and the ring stores the block grouped by bank (pages 0, 2, 1, 3). The implicit-sync call must use the tensor's `TensorAccessor` (or a `PageView` of it) with `{.page_id}`. Compute ops that work tile by tile are fine; tilize, untilize and a few other ops that walk a whole block in page order trigger a watcher assert, and so do hand-driven `push_back` / `wait_front` / `pop_front`. To keep page order, add the DFB to `disable_dfb_implicit_sync_for` of its BLOCKED DM kernels and move the blocks by hand.
-- **Otherwise** the ring stays in page order and the side moves one entry per transaction.
-- Sharded tensors and tensors with one page per block still move a block in one transaction.
+- **Otherwise** the ring stays in page order. A side whose kernel binds an interleaved tensor with one entry of more than 32 bytes per page moves one entry per transaction, unless its pages sit back to back. Every other side moves a block in one transaction.
 
 **TC count (BLOCKED):**
 
