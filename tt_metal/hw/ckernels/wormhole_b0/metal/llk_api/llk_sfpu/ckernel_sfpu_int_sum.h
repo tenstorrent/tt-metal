@@ -15,71 +15,45 @@ using namespace sfpi;
 namespace ckernel {
 namespace sfpu {
 
-#ifndef SFPU_SIGN_MAG_TO_TWOS_COMP_DEFINED
-#define SFPU_SIGN_MAG_TO_TWOS_COMP_DEFINED
-
-#define BIT_MASK_32 0xFFFFFFFF
-#define SIGN 0x80000000
-#define MAGNITUDE 0x7FFFFFFF
-
-sfpi_inline vInt sfpu_sign_mag_to_twos_comp(vInt value) {
-    v_if(value & SIGN) {
-        vInt magnitude = value & MAGNITUDE;
-        value = (~magnitude + 1) & BIT_MASK_32;
-    }
-    v_endif;
-    return value;
-}
-
-#endif  // SFPU_SIGN_MAG_TO_TWOS_COMP_DEFINED
-
-sfpi_inline vInt sfpu_twos_comp_to_sign_mag(vInt value) {
-    v_if(value & SIGN) {
-        vInt magnitude = (~value + 1) & MAGNITUDE;
-        value = SIGN | magnitude;
-    }
-    v_endif;
-    return value;
-}
+// WH packs int32 tiles into Dest as sign-magnitude. Accessing dst_reg through
+// DataLayout::SM32 selects the INT32_2S_COMP instruction mode, so the hardware
+// converts sign-magnitude <-> two's-complement on every Dest access and the
+// adds below run in plain two's-complement (SFPIADD's native format). This
+// replaces the per-operand software conversions this kernel used to perform;
+// Blackhole's copy of this kernel is the same simplification without the
+// packed-Dest convention.
 
 template <bool APPROXIMATION_MODE>
 inline void calculate_sum_int_col() {
     for (unsigned i = 0; i < 2; ++i) {
-        vInt a = dst_reg[i];
-        a = sfpu_twos_comp_to_sign_mag(a);
+        vInt a = dst_reg[i].mode<DataLayout::SM32>();
 
         for (unsigned j = 2; j < 8; j += 2) {
-            vInt b = dst_reg[i + j];
-            b = sfpu_twos_comp_to_sign_mag(b);
+            vInt b = dst_reg[i + j].mode<DataLayout::SM32>();
             a += b;
         }
 
         for (unsigned j = 16; j < 24; j += 2) {
-            vInt b = dst_reg[i + j];
-            b = sfpu_twos_comp_to_sign_mag(b);
+            vInt b = dst_reg[i + j].mode<DataLayout::SM32>();
             a += b;
         }
 
-        a = sfpu_sign_mag_to_twos_comp(a);
-        dst_reg[i] = a;
+        dst_reg[i].mode<DataLayout::SM32>() = a;
     }
 }
 
 template <bool APPROXIMATION_MODE>
 inline void calculate_sum_int_row() {
     for (unsigned i = 0; i < 8; i += 2) {
-        vInt a = dst_reg[i];
-        a = sfpu_twos_comp_to_sign_mag(a);
+        vInt a = dst_reg[i].mode<DataLayout::SM32>();
 
         int arr[] = {1, 8, 9};
         for (unsigned j = 0; j < sizeof(arr) / sizeof(arr[0]); ++j) {
-            vInt b = dst_reg[i + arr[j]];
-            b = sfpu_twos_comp_to_sign_mag(b);
+            vInt b = dst_reg[i + arr[j]].mode<DataLayout::SM32>();
             a += b;
         }
 
-        a = sfpu_sign_mag_to_twos_comp(a);
-        dst_reg[i] = a;
+        dst_reg[i].mode<DataLayout::SM32>() = a;
     }
 }
 
@@ -92,15 +66,12 @@ template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void add_int(const uint dst_offset) {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        vInt a = dst_reg[0];
-        vInt b = dst_reg[32];
-        a = sfpu_twos_comp_to_sign_mag(a);
-        b = sfpu_sign_mag_to_twos_comp(b);
+        vInt a = dst_reg[0].mode<DataLayout::SM32>();
+        vInt b = dst_reg[32].mode<DataLayout::SM32>();
 
         vInt r = a + b;
-        r = sfpu_sign_mag_to_twos_comp(r);
 
-        dst_reg[0] = r;
+        dst_reg[0].mode<DataLayout::SM32>() = r;
         dst_reg++;
     }
 }
