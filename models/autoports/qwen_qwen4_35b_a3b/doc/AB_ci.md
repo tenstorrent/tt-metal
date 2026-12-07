@@ -124,6 +124,19 @@ all landed on p02t02 / p05t05, the only idle bh-qb-ge runners then (ours held p0
 busy), and failed the guard in seconds; a fast fail frees the bad host for the next dispatch. Next dispatches wait for
 one of our runs to free a good host.
 
+## DeepSWE-113 in 3 shards (12-07 15:5xZ)
+Full DeepSWE at DEEPSWE_COMMIT 0b9fabbb (113 tasks, tti mvasiljevic/qwen4-ab-deepswe-full 2cb83e36): workflow input
+deepswe-shard=k/3 exports QWEN4_DEEPSWE_SHARD; eval_config takes a contiguous chunk of the sorted names (38/38/37),
+n_concurrent_trials 8, 262K spec.
+
+| shard | tasks | run | runner | result |
+|---|---|---|---|---|
+| 1/3 | abs-module-cache-flags .. happy-dom-abort-pending-body-reads (38) | 47858433549 | p02t02 (first job after the exclusion was dropped) | running |
+| 2/3 | happy-dom-deterministic-intersectionobserver .. participle-grammar-conflict-analysis (38) | 47858451882 | queued | |
+| 3/3 | pebble-durability-wait-apis .. ytt-jsonpath-query-api (37) | 47858472224 | queued | |
+
+Merged score: solved / (113 - infra errors) with a 95% Wilson CI; infra-errored tasks listed apart.
+
 ## Runner notes
 - Every QB2 job runs the admin job-started hook /opt/tt-forge-infra/scripts/reset.sh (tt-smi -r, ~43 s), so the workflow needs no reset step (3d630911 reverted in 9f1b4a73).
 - p02t02 after the #12 hang: the hook reset succeeds but fabric init fails (TT_FATAL "Expected 2 eth links from physical chip 2 to physical chip 3"); needs a power cycle. Excluded by the workflow guard step (am 75409419), with p05t05 (be6f0cd7).
