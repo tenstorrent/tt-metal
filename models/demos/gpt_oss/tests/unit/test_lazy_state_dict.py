@@ -140,3 +140,22 @@ def test_dense_rounded_overlay(tmp_path, monkeypatch):
     assert torch.equal(lazy[k_key], plain[k_key])  # not in the file: the checkpoint's (Meta order)
     assert f"{k_key}_decode" not in lazy
     assert set(lazy) == set(plain) | {f"{key}_decode" for key in rounded}
+
+
+def test_dense_rounded_overlay_meta_format_only(tmp_path, monkeypatch):
+    """An HF-order load (convert_to_meta_format=False, a reference model) ignores GPT_OSS_DENSE_ROUNDED_DECODE: the
+    file's q / k are in Meta order and its values are for the TT model only."""
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    config = _write_mxfp4_checkpoint(ckpt, num_shards=1)
+    monkeypatch.delenv("GPT_OSS_DENSE_ROUNDED_DECODE", raising=False)
+    plain = GptOssLazyStateDict(str(ckpt), config.head_dim, convert_to_meta_format=False)
+
+    q_key = "model.layers.0.self_attn.q_proj.weight"
+    torch.save({q_key: torch.randn_like(plain[q_key])}, tmp_path / "dense_gptq_device.pt")
+    monkeypatch.setenv("GPT_OSS_DENSE_ROUNDED_DECODE", str(tmp_path / "dense_gptq_device.pt"))
+    lazy = GptOssLazyStateDict(str(ckpt), config.head_dim, convert_to_meta_format=False)
+
+    assert torch.equal(lazy[q_key], plain[q_key])  # the checkpoint's, in HF order
+    assert f"{q_key}_decode" not in lazy
+    assert set(lazy) == set(plain)
