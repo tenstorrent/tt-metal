@@ -361,4 +361,5 @@ def test_up_gate_swiglu(mesh_device, rows, n):
     assert torch.isfinite(f).all()
     check(f"up_gate_swiglu[{rows}x{n}] fused", f, expected, pcc=0.99999, rmse=BF16_RMSE)
     check(f"up_gate_swiglu[{rows}x{n}] unfused", u, expected, pcc=0.99999, rmse=BF16_RMSE, asserted=False)
-    assert (f - u).abs().max() <= u.abs().max() / 128
+    # the unfused path rounds gate / up to bf16 before the activation: within two bf16 ulps of the largest value
+    assert (f - u).abs().max() <= u.abs().max() / 64

@@ -87,7 +87,7 @@ class RefinerAttention(Module):
         self.compute = hifi4(dev)  # exact 0/1 selection matmuls
         self.kv8 = False  # K / V in bfloat8_b (low precision)
 
-    def attend(self, q_h, k_h, v_h, seq: RefinerSequence) -> ttnn.Tensor:
+    def forward(self, q_h, k_h, v_h, seq: RefinerSequence) -> ttnn.Tensor:
         """q_h [1, hq, R, D], k_h / v_h [1, hkv, R, D] bf16 (raw projections, this device's heads, its shard's rows)
         -> attention [1, hq, R, D] bf16: q / k norm + RoPE, window attention."""
         rope = seq.rope
@@ -123,6 +123,21 @@ class RefinerMLP(Module):
         self.up_gate_proj = MagiLinear(HIDDEN, 2 * INTERMEDIATE, layout=layout, mode="col", num_modality=num_modality,
                                        segments=[INTERMEDIATE] * 2, out_perm=deinterleave_perm(2 * INTERMEDIATE))  # fmt: skip
         self.down_proj = MagiLinear(INTERMEDIATE, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
+
+    def forward(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence, rw: RowWeights) -> ttnn.Tensor:
+        """h [1, 1, R / tp, 4096] fp32 row-split, with the layer's row-split weights -> bf16."""
+        masks, trows = seq.masks, seq.text_rows
+        xn = _norm(self.pre_norm, h, ss, masks)
+        if rw.m == 1:
+            s = up_gate_swiglu(rw, xn)
+        else:
+            u = linear(rw, "up_gate", xn, masks, trows)
+            s = swiglu7_halves(u)
+            ttnn.deallocate(u)
+        ttnn.deallocate(xn)
+        d = linear(rw, "down", s, masks, trows)
+        ttnn.deallocate(s)
+        return d
 
 
 class RefinerLayer(Module):
@@ -160,7 +175,7 @@ class RefinerLayer(Module):
         q_h, k_h, v_h = (all_to_all(lay, t, in_dim=2, out_dim=1) for t in (q_r, k_r, v_r))
         for t in (q_r, k_r, v_r):
             ttnn.deallocate(t)
-        o_h = att.attend(q_h, k_h, v_h, seq)
+        o_h = att(q_h, k_h, v_h, seq)
         o_r = all_to_all(lay, o_h, in_dim=1, out_dim=2)
         ttnn.deallocate(o_h)
         out = ttnn.experimental.nlp_concat_heads(o_r)
@@ -174,19 +189,7 @@ class RefinerLayer(Module):
 
     def mlp_out(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor:
         """mlp(h) bf16 for h [1, 1, R / tp, 4096] fp32 row-split (`ss`: see `_norm`)."""
-        rw = self.weights()
-        masks, trows = seq.masks, seq.text_rows
-        xn = _norm(self.mlp.pre_norm, h, ss, masks)
-        if rw.m == 1:
-            s = up_gate_swiglu(rw, xn)
-        else:
-            u = linear(rw, "up_gate", xn, masks, trows)
-            s = swiglu7_halves(u)
-            ttnn.deallocate(u)
-        ttnn.deallocate(xn)
-        d = linear(rw, "down", s, masks, trows)
-        ttnn.deallocate(s)
-        return d
+        return self.mlp(h, ss, seq, self.weights())
 
     def forward(self, x: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence):
         """x [1, 1, R / tp, 4096] row-split (bf16 for layer 0, else fp32), ss: x's row sums of squares (None for
