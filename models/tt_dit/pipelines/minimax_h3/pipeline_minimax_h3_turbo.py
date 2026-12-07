@@ -295,21 +295,6 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             states[prefix.rstrip(".")] = state
         return states
 
-    def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
-        """A few named tensors from the transformer partition, without reading the other 62 GB."""
-        directory = self.weights_dir / self.transformer_subfolder
-        index = directory / "diffusion_pytorch_model.safetensors.index.json"
-        if index.is_file():
-            weight_map = json.loads(index.read_text())["weight_map"]
-            shards = {key: directory / weight_map[key] for key in keys}
-        else:
-            shards = {key: directory / "diffusion_pytorch_model.safetensors" for key in keys}
-        tensors = {}
-        for key, shard in shards.items():
-            with safe_open(str(shard), framework="pt", device="cpu") as handle:
-                tensors[key] = handle.get_tensor(key)
-        return tensors
-
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         contract = self.hyperflow
         rungs = self.base_timesteps if contract is None else None
