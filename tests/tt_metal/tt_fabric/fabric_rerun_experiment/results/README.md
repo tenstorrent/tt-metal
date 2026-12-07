@@ -94,6 +94,8 @@ Count, CRC Errors and Uncorr CW only, as the single-host report concluded.
 | 260583 | the rest | only one cell ran | `sbatch --export=ALL,"FABRIC_CAMPAIGN_ARGS=--cells a,b,c"` splits on the commas | the variable goes through the shell environment |
 | 260586 | S9-1d | `TT_FATAL: A 1D FabricConfig cannot be used with more than one mesh` | a plan error: 1D is single-mesh only, the dual-galaxy descriptor has two | the cell is dropped from the two-host matrix (the single-host run covers 1D) |
 | 260586 | S6-soak | `Failed to open file ...test_infra/test_yamls/soak_multi_mesh.yaml` | `test_tt_fabric` resolves a relative `--test_config` under its own `test_yamls` | the campaign passes the absolute path |
+| 260597 | S9-2d-mux | `TT_FATAL: The fabric router does not support the Tensix mux extension on a multi-mesh fabric with an inter-mesh VC` | a plan error: S9 has no two-host cell on main at all | dropped; the single-host run covers 1D and the mux |
+| 260597 | S6-soak | tt-run's `--job-timeout 2400` ended it after 40 min of traffic | the soak yaml was sized 32x the short run's FlowControlMultiMesh | iteration counts cut to ~20 min |
 
 Before those, three submissions on the 110a pod never reached a workload (`TMPDIR` on NFS: PMIx segfault in
 the validation's MPI test; nodes that Slurm showed idle but whose devices a leftover `tt-media-inference-server`
@@ -142,6 +144,48 @@ Hosts: `bh-glx-120-c06u02, bh-glx-120-c06u08`; launcher `bh-glx-120-c06u02`; com
 | S9-1d | W3 | none | exit 1 in 18.8s, ranks [] | not run | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | · | · | · | clean run failed |
 | S9-2d-mux | W3 | none | not run | not run | · | · | · | · | skipped: earlier cell of the group failed |
 | S6-soak | W2soak | none | exit 137 in 21.8s, ranks [] | not run | bh-glx-120-c06u02: flat; bh-glx-120-c06u08: flat | · | · | · | clean run failed |
+
+#### Job 260597: S9, S6, E4 (cancelled at 08:04 UTC during E4's rerun)
+
+Hosts: `bh-glx-120-c06u02, bh-glx-120-c06u08`; launcher `bh-glx-120-c06u02`; commit `8c967a7b3e8`.
+
+| validation before | result |
+|---|---|
+| S9 | skipped: validated before the job |
+| S6 | healthy (rc 0, 94 s) |
+| E4 | healthy (rc 0, 68 s) |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| S9-2d-mux | W3 | none | exit 1 in 25.5s, ranks [] | not run | bh-glx-120-c06u02: shm +33; bh-glx-120-c06u08: shm +33 | · | · | · | clean run failed |
+| S6-soak | W2soak | none | exit 241 in 2406.1s, ranks [] | not run | bh-glx-120-c06u02: 16 ch uncorr FEC; bh-glx-120-c06u08: flat | · | · | · | clean run failed |
+
+E4's record is on disk only (the Slurm job was cancelled while its rerun was initializing its control plane, 18 s
+after the run ended, by neither the driver nor the time limit): run `exit 241 in 90.8 s` (tt-run's
+`--job-timeout`: SIGTERM to every rank, every rank exited), C1 below.
+
+### What a SIGTERM ending leaves (E4, and the oversized soak)
+
+The eth firmware stage per channel, both hosts, from the census:
+
+| after | Base FW / In reset, heartbeat Up | Kernel / Kernel, Up | FW loop / FW loop, Released | In reset / In reset, Down (unused) |
+|---|---|---|---|---|
+| a clean close (every S cell, both hosts) | 320 | 0 | 0 | 64 |
+| E4's SIGTERM, c06u02 | 0 | 211 | 108 | 64 |
+| E4's SIGTERM, c06u08 | 0 | 212 | 108 | 64 |
+
+After a clean close every active eth core is back at base firmware with its heartbeat up: H2's eth half holds
+on two hosts (the router status words are not read by the two-host census). After the SIGTERM ending nothing
+was returned: the fabric router kernels are still running on 211 and 212 channels per host and the other 108
+sit in the firmware loop with the heartbeat released. The links stayed up, no counter moved, no process or
+device holder remained on either host, and the UMD `CHIP_IN_USE` lock files name the dead ranks' pids. That is
+the premise of H3 (the routers are left running after a death) seen on both hosts at once; whether the next open
+reclaims them is the part the cancellation cut off.
+
+The S6 soak as sized ran 40 min of cross-host traffic (28 of its 32 FlowControlMultiMesh sweeps) before
+tt-run's `--job-timeout 2400` ended it the same way: an unplanned E4 at 40 min. c06u02's sixteen cross-host
+channels took uncorrected FEC (+14 to +312) during it, the c06u08 ends flat, as in S0-W2. The yaml is resized to
+about 20 min for the next job.
 
 Per-cell logs and censuses: `/data/rsong/jobs/fabric_rerun/job-<id>/campaign/<cell>/` (`run.log`, `rerun.log`,
 `C0/ C1/ C2/` censuses per host), `campaign-summary.json` per job; `build_campaign_report.py` renders the tables.

@@ -41,9 +41,8 @@ cells:
   # slow dispatch brings the devices up one at a time over minutes, so the two hosts reach a cross-host router
   # pair far apart; the 10 s sync window then times out (H4). The same cell with the window at 120 s.
   - {id: S8-slow-dispatch-sync120, group: S8b, workload: W3, env: {TT_METAL_SLOW_DISPATCH_MODE: "1", TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS: "120000"}}
-  # S9: 2D with the mux. 1D is single-mesh only (mesh_graph.cpp: "1D fabric is single-mesh only"), so it has no
-  # two-host cell; the single-host run covers it.
-  - {id: S9-2d-mux, group: S9, workload: W3, env: {TT_PROBE_MUX: "1"}}
+  # S9 has no two-host cell on main: 1D is single-mesh only (mesh_graph.cpp) and the Tensix mux is refused on a
+  # multi-mesh fabric with an inter-mesh VC (fabric_builder_context.cpp). The single-host run covers both.
   # S6: the soak, then close
   - {id: S6-soak, group: S6, workload: W2soak, wall_s: 2700, job_timeout: 2400}
   # The endings: expected to fail on main (routers left running); run with --include-failures, after the clean cells.

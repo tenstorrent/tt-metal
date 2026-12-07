@@ -1,4 +1,5 @@
-# S6: test_fabric_multi_mesh_stability_short_running.yaml with every iteration count multiplied, for a ~20-30 min soak before the clean close.
+# S6: test_fabric_multi_mesh_stability_short_running.yaml with the iteration counts multiplied for a ~20 min soak before the
+# clean close. Sized from job 260597: FlowControlMultiMesh at iterations 4 x top level 8 alone ran past 40 min.
 Tests:
 - name: FlowControlMultiMesh
   enable_flow_control: true
@@ -24,12 +25,12 @@ Tests:
     num_packets: 10000
   patterns:
   - type: all_to_all
-    iterations: 4
-  top_level_iterations: 8
+    iterations: 2
+  top_level_iterations: 4
 - name: MeshLowLatencyLooped
   fabric_setup:
     topology: Mesh
-  top_level_iterations: 40
+  top_level_iterations: 10
   parametrization_params:
     ntype:
     - unicast_write
@@ -47,4 +48,4 @@ Tests:
     num_packets: 10000
   patterns:
   - type: all_to_all
-    iterations: 4
+    iterations: 2
