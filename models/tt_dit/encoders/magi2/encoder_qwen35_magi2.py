@@ -7,8 +7,8 @@
 kept layer, before the final norm. The last `skip_layer` layers are not built.
 
 qwen36 is tuned for decode bandwidth: block-float weights (bfloat4_b MLP gate/up, bfloat8_b elsewhere) and LoFi / HiFi2
-matmuls, about 16 % RMSE per MLP. With `high_precision` (the default) the encoder loads every weight qwen36 would store
-as block float in bf16 and runs its matmuls at HiFi4, without changing qwen36: block-float dtypes passed to
+matmuls, about 16 % RMSE per MLP. The encoder loads every weight qwen36 would store as block float in bf16 and runs its
+matmuls at HiFi4, without changing qwen36: block-float dtypes passed to
 ttnn.as_tensor are swapped for bf16 while the model is built, and the compute configs are swapped on the built
 modules."""
 
@@ -42,12 +42,9 @@ def _hifi4(fp32_dest_acc_en=True, packer_l1_acc=True):
 
 
 @contextlib.contextmanager
-def _high_precision(enabled: bool):
+def _high_precision():
     """While building and running qwen36: bf16 for every block-float ttnn.as_tensor (all qwen36 weight loads go through
     it, tp_common.shard_w included) and HiFi4 for tp_common's shared HiFi2 config."""
-    if not enabled:
-        yield
-        return
     as_tensor, hifi2 = ttnn.as_tensor, tpc.COMPUTE_HIFI2
 
     def as_tensor_bf16(*args, **kwargs):
@@ -79,19 +76,16 @@ class Qwen35TextEncoderMagi2:
         max_seq_len: int = 8192,
         hf_state_dict=None,
         cache_dir=None,
-        high_precision: bool = True,
     ):
         """Config and weights from the checkpoint dir in HF_MODEL (MAGI-2 `text_encoder`). `hf_state_dict`
         (Qwen3_5TextModel or Qwen3_5ForCausalLM keys) replaces the checkpoint weights and then needs a fresh
         `cache_dir` (qwen36 always writes a weight cache). Needs a 1xN mesh (TP)."""
         assert mesh_device.get_num_devices() > 1, "runs the qwen36 TP prefill path"
-        self.high_precision = high_precision
         args = Qwen36ModelArgs(mesh_device=mesh_device, max_batch_size=1, max_seq_len=max_seq_len, enable_mtp=False)
         args.n_layers -= skip_layer
         assert args.n_layers > 0, f"skip_layer {skip_layer} leaves no layers"
-        if high_precision:
-            # Also keeps the checkpoint weight cache apart from qwen36's block-float one (tensor_cache_bf16 suffix).
-            args.weight_dtype = ttnn.bfloat16
+        # Also keeps the checkpoint weight cache apart from qwen36's block-float one (tensor_cache_bf16 suffix).
+        args.weight_dtype = ttnn.bfloat16
         if hf_state_dict is None:
             state_dict, cache_path = args.load_state_dict(), args.weight_cache_path()
         else:
@@ -101,15 +95,14 @@ class Qwen35TextEncoderMagi2:
         # Qwen36Model always builds an LM head; the encoder never runs it.
         state_dict.setdefault("output.weight", torch.zeros(args.vocab_size, args.dim, dtype=torch.bfloat16))
         self.mesh_device = mesh_device
-        with _high_precision(high_precision):
+        with _high_precision():
             self.model = Qwen36Model(mesh_device, args, state_dict, tensor_cache_path=cache_path)
-        if high_precision:
-            for layer in self.model.layers:
-                # The norms: the DistributedNorm wrappers and the RMSNorm each holds as .norm.
-                norms = [layer.attention_norm, layer.ffn_norm]
-                norms += [n.norm for n in norms if hasattr(n, "norm")]
-                for module in [layer.attention, layer.feed_forward, *norms]:
-                    _set_hifi4(module)
+        for layer in self.model.layers:
+            # The norms: the DistributedNorm wrappers and the RMSNorm each holds as .norm.
+            norms = [layer.attention_norm, layer.ffn_norm]
+            norms += [n.norm for n in norms if hasattr(n, "norm")]
+            for module in [layer.attention, layer.feed_forward, *norms]:
+                _set_hifi4(module)
 
     def _to_torch(self, x, T: int) -> torch.Tensor:
         # The TP residual stream is fractured along hidden: [1, 1, T_pad, dim / tp] per device.
@@ -119,7 +112,7 @@ class Qwen35TextEncoderMagi2:
     def encode(self, token_ids: torch.Tensor, *, return_layers: bool = False):
         """token_ids [1, T] -> [1, T, hidden] bf16; with return_layers also the embedding and every kept layer's
         output (indexed as HF hidden_states)."""
-        with _high_precision(self.high_precision):
+        with _high_precision():
             return self._encode(token_ids, return_layers)
 
     def _encode(self, token_ids: torch.Tensor, return_layers: bool):

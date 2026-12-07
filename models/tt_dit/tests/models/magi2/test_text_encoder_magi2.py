@@ -4,59 +4,43 @@
 
 """MAGI-2 text encoder (Qwen3.5-27B, MAGI's hidden_states[-3]) against HF Qwen3_5TextModel.
 
-Real config widths, random seeded weights, 6 layers instead of 64: the encoder keeps layers 0-3 (3 DeltaNet + 1 full
-attention) and skips the last 2, as MAGI keeps 0-61 of 64. Its output is compared with the reference's
-hidden_states[-3]; each kept layer is also logged (not asserted).
+test_text_encoder_magi2: real config widths, random seeded weights, 6 layers instead of 64: the encoder keeps layers
+0-3 (3 DeltaNet + 1 full attention) and skips the last 2, as MAGI keeps 0-61 of 64. Its output is compared with the
+reference's hidden_states[-3].
+
+test_text_encoder_real_weights (opt-in, MAGI2_FULL_SIZE=1: loads the 27B model on the host): the pipeline's prompt
+and negative-prompt features against the reference `qwen35.Qwen35TextEncoder.encode` path run with HF on CPU in bf16.
 
 Galaxy: opens the (4, 8) mesh with FABRIC_1D_RING and runs on a (1, 8) submesh:
   pytest models/tt_dit/tests/models/magi2/test_text_encoder_magi2.py
 """
 
+import os
+
 import pytest
 import torch
-from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.tt_dit.encoders.magi2.encoder_qwen35_magi2 import Qwen35TextEncoderMagi2
-from models.tt_dit.tests.models.magi2.checks_magi2 import BF16_PCC, BF16_RMSE, check
 from models.tt_dit.tests.models.magi2.reference_shim_text_magi2 import build_reference, write_checkpoint_config
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH, PROMPT, checkpoint_dir
+from models.tt_dit.utils.check import assert_quality
 
 NUM_LAYERS = 6
 SKIP_LAYER = 2
 SEQ_LEN = 512
-# Person-approved bar (sosborne, 2026-11-30), vs the fp32 HF reference: the error compounds through the DeltaNet
-# layers, and HF's own bf16 run is 0.99974 / 2.27 % from fp32 at this test's 4 layers (run 246725).
+# Person-approved bar, vs the fp32 HF reference: the error compounds through the DeltaNet layers, and HF's own bf16
+# run is 0.99974 / 2.27 % from fp32 at this test's 4 layers.
 ENCODER_PCC = 0.9995
 ENCODER_RMSE = 0.03
-
-
-def _capture(module, method: str, mesh_device, dim: int) -> dict:
-    """Wraps module.method to keep its first argument and result on host as [1, SEQ_LEN, dim]. TP activations are
-    hidden-fractured (concat gives dim) or replicated (concat gives tp * dim; the first dim columns are one copy)."""
-    fn = getattr(module, method)
-    io = {}
-
-    def host(t):
-        full = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=-1))
-        return full.reshape(-1, full.shape[-1])[:SEQ_LEN, :dim].unsqueeze(0)
-
-    def wrapped(x, *args, **kwargs):
-        io["in"] = host(x)
-        y = fn(x, *args, **kwargs)
-        io["out"] = host(y)
-        return y
-
-    setattr(module, method, wrapped)
-    return io
 
 
 @pytest.mark.timeout(1800)
 @torch.no_grad()
 @pytest.mark.parametrize(
     "device_params",
-    # FABRIC_1D_RING: qwen36's ring collectives on the 1x8 row need its wrap-around link (run 246602: FABRIC_1D found
-    # no route from D0 to D28).
+    # FABRIC_1D_RING: qwen36's ring collectives on the 1x8 row need its wrap-around link.
     [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "l1_small_size": GDN_CONV1D_L1_SMALL_SIZE}],
     indirect=True,
 )
@@ -78,6 +62,7 @@ def test_text_encoder_magi2(mesh_device, tp, tmp_path, monkeypatch, reset_seeds,
         input_ids=ids, attention_mask=torch.ones_like(ids), output_hidden_states=True, return_dict=True
     ).hidden_states
     hf_state_dict = {k: v.to(torch.bfloat16) for k, v in ref_model.state_dict().items()}
+    del ref_model
 
     encoder = Qwen35TextEncoderMagi2(
         mesh_device,
@@ -87,49 +72,29 @@ def test_text_encoder_magi2(mesh_device, tp, tmp_path, monkeypatch, reset_seeds,
         cache_dir=tmp_path / "weight_cache",
     )
     del hf_state_dict
-    dim = ref_model.config.hidden_size
-    layer0 = encoder.model.layers[0]
-    gdn_io = _capture(layer0.attention, "forward_prefill", mesh_device, dim)
-    mlp_io = _capture(layer0.feed_forward, "forward", mesh_device, dim)
-    out, hidden_states = encoder.encode(ids, return_layers=True)
+    out = encoder.encode(ids)
+    expected = ref[-(SKIP_LAYER + 1)]
+    assert out.shape == expected.shape
+    assert_quality(expected, out.float(), pcc=ENCODER_PCC, relative_rmse=ENCODER_RMSE)
 
-    mesh = "x".join(str(d) for d in mesh_device.shape)
-    # Layer 0 step by step, each reference step run on the device's own input to it (diagnostic only).
-    bars = dict(pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False)
-    ref_layer0 = ref_model.layers[0]
-    emb = hidden_states[0].float()
-    check("text_encoder_embedding", emb, ref[0], **bars)
-    check("text_encoder_layer0_input_norm_alone", gdn_io["in"].float(), ref_layer0.input_layernorm(emb), **bars)
-    ref_gdn = ref_layer0.linear_attn(gdn_io["in"].float())
-    ref_gdn = ref_gdn[0] if isinstance(ref_gdn, tuple) else ref_gdn
-    check("text_encoder_layer0_gdn_alone", gdn_io["out"].float(), ref_gdn, **bars)
-    h = emb + gdn_io["out"].float()  # first residual add, in fp32 on host
-    check("text_encoder_layer0_ff_norm_alone", mlp_io["in"].float(), ref_layer0.post_attention_layernorm(h), **bars)
-    check("text_encoder_layer0_mlp_alone", mlp_io["out"].float(), ref_layer0.mlp(mlp_io["in"].float()), **bars)
-    check("text_encoder_layer0_residual_adds", hidden_states[1].float(), h + mlp_io["out"].float(), **bars)
 
-    # MAGI runs the encoder in bf16 on GPU: how far bf16 HF is from fp32 HF, and the device from bf16 HF.
-    try:
-        ref_bf16 = ref_model.to(torch.bfloat16)(
-            input_ids=ids, attention_mask=torch.ones_like(ids), output_hidden_states=True, return_dict=True
-        ).hidden_states
-    except Exception as e:  # CPU bf16 kernel gaps
-        logger.warning(f"bf16 HF reference skipped: {type(e).__name__}: {e}")
-        ref_bf16 = None
-    del ref_model
-    if ref_bf16 is not None:
-        for i in range(1, len(hidden_states)):
-            check(f"text_encoder_hf_bf16_vs_fp32_layer{i - 1}", ref_bf16[i].float(), ref[i], **bars)
-        check("text_encoder_device_vs_hf_bf16_output", out.float(), ref_bf16[-(SKIP_LAYER + 1)].float(), **bars)
+@pytest.mark.skipif(os.environ.get("MAGI2_FULL_SIZE") != "1", reason="set MAGI2_FULL_SIZE=1 (27B model on the host)")
+@MESH
+@pytest.mark.timeout(900)
+@torch.no_grad()
+def test_text_encoder_real_weights(mesh_device):
+    from transformers import Qwen3_5TextModel
 
-    for i, h in enumerate(hidden_states[1:]):
-        check(f"text_encoder_layer{i}", h.float(), ref[i + 1], pcc=BF16_PCC, rmse=BF16_RMSE, asserted=False, mesh=mesh)
-    check(
-        "text_encoder_hidden_states[-3]",
-        out.float(),
-        ref[-(SKIP_LAYER + 1)],
-        pcc=ENCODER_PCC,
-        rmse=ENCODER_RMSE,
-        mesh=mesh,
-        seq_len=SEQ_LEN,
-    )
+    from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
+
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))
+    prompts = [PROMPT, NEGATIVE_PROMPT]
+    features = pipe.encode_prompts(prompts)
+    tok = pipe._tokenizer()
+    model = Qwen3_5TextModel.from_pretrained(pipe.text_encoder_dir, torch_dtype=torch.bfloat16).eval()
+    for prompt, feat in zip(prompts, features):
+        inputs = tok([prompt], return_tensors="pt", padding="longest", max_length=7000, truncation=True)
+        hidden = model(input_ids=inputs["input_ids"], attention_mask=inputs["attention_mask"],
+                       output_hidden_states=True, return_dict=True).hidden_states  # fmt: skip
+        expected = hidden[-(SKIP_LAYER + 1)][0].float()
+        assert_quality(expected, feat.float().reshape(expected.shape), pcc=0.99)
