@@ -25,7 +25,6 @@ from loguru import logger
 import ttnn
 
 from ....layers.module import Module, ModuleList
-from . import ops_magi2 as _om
 from .layers_magi2 import (
     MagiLinear,
     MeshLayout,
@@ -44,6 +43,7 @@ from .layers_magi2 import (
     to_bf16,
     to_f32,
 )
+from . import ops_magi2 as _om
 from .ops_magi2 import SPARSE_BLOCK, RefinerWindowLayout, refiner_window_attention
 from .reference_magi2 import RefinerWindowGeometry
 
@@ -53,9 +53,7 @@ MM_LAYERS = (0, 1, 28, 29)
 NUM_LAYERS = 30
 # configs/magi2_refiner.json attn_config: 8x4x4 window blocks, grid mode, radius 2 on each axis.
 BLOCK_SIZES, RADIUS = (8, 4, 4), (2, 2, 2)
-HEADS_PER_CALL = (
-    4  # q heads per sparse_ring_sdpa call (RefinerAttention default); the routing is uploaded for that many
-)
+HEADS_PER_CALL = 4  # q heads per sparse_ring_sdpa call (RefinerAttention default); the routing is uploaded for that many
 WORKER_GRID = (8, 8)  # stage 1c: heads x blocks per shard must split evenly over the SDPA worker cores
 
 # a45 (stage 4): the refiner layer with fewer, fused ops, same math (lossless). MAGI2_RF=1 turns it on (default off
@@ -300,6 +298,7 @@ class RefinerAttention(Module):
 
     def forward_fast(self, x, rope: PartialRope, masks, routing: dict, logical_n: int) -> ttnn.Tensor:
         """`forward` with fewer ops (a45, RF): same dtypes and fp32 arithmetic."""
+        from . import a36_kernels as a36k
 
         m = masks if self.num_modality > 1 else None
         xn = norm_bf16(self.pre_norm, x, masks)
@@ -404,9 +403,7 @@ class RefinerAttention(Module):
         from . import a36_kernels as a36k
 
         sigmoid = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
-        ref = lambda: ttnn.multiply(
-            to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16
-        )  # noqa: E731
+        ref = lambda: ttnn.multiply(to_f32(out), gate, input_tensor_b_activations=[sigmoid], dtype=ttnn.bfloat16)  # noqa: E731
         got = None
         if a36k.A36.get("rf_gate", True) and a36k._ok(out, ttnn.bfloat16) and a36k._ok(gate, ttnn.float32):
             got = a36k.checked("rf_gate", tuple(out.padded_shape), lambda: a36k.gate_mul(out, gate), ref)
@@ -557,9 +554,7 @@ class Magi2RefinerTransformer(Module):
 
         self.layout = layout
         self.pre_adapter = PreAdapter(layout, width=HIDDEN)
-        self.layers = ModuleList(
-            RefinerLayer(layout, i, k_chunk=k_chunk, worker=WORKER_GRID) for i in range(num_layers)
-        )
+        self.layers = ModuleList(RefinerLayer(layout, i, k_chunk=k_chunk, worker=WORKER_GRID) for i in range(num_layers))
         self.post_adapter = PostAdapter(layout, width=HIDDEN)
         self.k_chunk = k_chunk
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for RefinerSequence
@@ -589,8 +584,7 @@ class Magi2RefinerTransformer(Module):
         again from the new ones."""
         dev = self.layout.mesh_device
         mk = lambda fid, acc=True: ttnn.init_device_compute_kernel_config(  # noqa: E731
-            dev.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=acc, packer_l1_acc=acc
-        )
+            dev.arch(), math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=acc, packer_l1_acc=acc)
         cfg, sdpa_cfg = mk(fidelity), mk(sdpa_fidelity, False)
         if sdpa_approx:
             sdpa_cfg = ttnn.init_device_compute_kernel_config(
@@ -599,9 +593,7 @@ class Magi2RefinerTransformer(Module):
         names = ("linear_qkv", "linear_g", "linear_proj", "up_gate_proj", "down_proj")
         for layer in self.layers:
             att, mlp = layer.attention, layer.mlp
-            for name, lin in zip(
-                names, (att.linear_qkv, att.linear_g, att.linear_proj, mlp.up_gate_proj, mlp.down_proj)
-            ):
+            for name, lin in zip(names, (att.linear_qkv, att.linear_g, att.linear_proj, mlp.up_gate_proj, mlp.down_proj)):
                 lin.compute = cfg
                 if bf8_weights and lin.weight.dtype == ttnn.bfloat16:
                     w = ttnn.typecast(lin.weight.data, ttnn.bfloat8_b)

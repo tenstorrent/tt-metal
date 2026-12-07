@@ -82,8 +82,7 @@ def _g_compact(gate: ttnn.Tensor, lanes: int) -> ttnn.Tensor:
     ep_n, steps = e // 64, d // lanes
     c_n = steps // 4
     hh, ep, ln, ch, s, k, fcp, i, c = torch.meshgrid(
-        *[torch.arange(n) for n in (h, ep_n, lanes, c_n, 4, 2, 4, 4, 8)], indexing="ij"
-    )
+        *[torch.arange(n) for n in (h, ep_n, lanes, c_n, 4, 2, 4, 4, 8)], indexing="ij")
     q = 8 * s + 4 * k + fcp
     page = ((hh * ep_n + ep) * lanes + ln) * c_n + ch
     pos = (q // 8) * 256 + ((q % 8) // 2 * 4 + i) * 16 + 2 * c + q % 2
@@ -118,11 +117,7 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
     _, h, r, d = x_heads.shape
     e = gate.shape[-1]
     rp = x_heads.padded_shape[2]
-    assert list(gate.shape) == [h, d, e] and d % (TILE * 1) == 0 and e % TILE == 0 and rp % TILE == 0, (
-        gate.shape,
-        d,
-        e,
-    )
+    assert list(gate.shape) == [h, d, e] and d % (TILE * 1) == 0 and e % TILE == 0 and rp % TILE == 0, (gate.shape, d, e)
     assert (d // lanes) >= 1 and d % lanes == 0
     device = x_heads.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, r, e]), ttnn.float32, ttnn.TILE_LAYOUT, device,
@@ -143,30 +138,20 @@ def router_logits(x_heads: ttnn.Tensor, gate: ttnn.Tensor, lanes: int = 16, pair
         sfpi = "gc16" if SFPI["xb16"] else "gc"
         gc = _g_compact(gate, lanes)
         io = io[:2] + [gc] + io[2:]
-    key = (
-        (id(device), h, rp, d, e, lanes)
-        + tuple(t.memory_config().buffer_type for t in io)
-        + ((("pair", gr),) if pair else ())
-        + ((("epi",),) if bias is not None else ())
-        + ((("sfpi", sfpi),) if sfpi else ())
-        + ((("dmb",),) if pair and SFPI["dmb"] else ())
-        + ((("b4",),) if sfpi is True and SFPI["b4"] else ())
-        + ((("gres",),) if gc is not None and SFPI["gres"] and gr == 1 else ())
-        + ((("gc4",),) if gc is not None and SFPI["gc4"] and gr == 1 else ())
-    )
+    key = (id(device), h, rp, d, e, lanes) + tuple(t.memory_config().buffer_type for t in io) + (
+        (("pair", gr),) if pair else ()) + ((("epi",),) if bias is not None else ()) + ((("sfpi", sfpi),) if sfpi else ()) + (
+        (("dmb",),) if pair and SFPI["dmb"] else ()) + ((("b4",),) if sfpi is True and SFPI["b4"] else ()) + (
+        (("gres",),) if gc is not None and SFPI["gres"] and gr == 1 else ()) + (
+        (("gc4",),) if gc is not None and SFPI["gc4"] and gr == 1 else ())
     if pair:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build2(key, x_heads, gate, out, h, rp, d, e, lanes, gr,
                                                             bias=bias, out2=out2, sfpi=sfpi, gc=gc)  # fmt: skip
     else:
         kernels, cbs, phash = _PROGRAMS.get(key) or _build(key, x_heads, gate, out, h, rp, d, e, lanes)
-    kernels[0].common_runtime_args = (
-        [gate.buffer_address()]
-        + ([bias.buffer_address()] if bias is not None else [])
-        + ([gc.buffer_address()] if gc is not None else [])
-    )
+    kernels[0].common_runtime_args = [gate.buffer_address()] + ([bias.buffer_address()] if bias is not None else []) + (
+        [gc.buffer_address()] if gc is not None else [])
     kernels[1].common_runtime_args = [x_heads.buffer_address(), out.buffer_address()] + (
-        [out2.buffer_address()] if bias is not None else []
-    )
+        [out2.buffer_address()] if bias is not None else [])
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     program.custom_program_hash = phash
     ttnn.generic_op(io, program)
@@ -199,9 +184,7 @@ def _build(key, x, gate, out, h, rp, d, e, lanes):
     ]
     reader_ct = [CB_GRAW, CB_GB, dt, et, rt, lanes, log_lanes] + ttnn.TensorAccessorArgs(gate).get_compile_time_args()
     writer_ct = [CB_XRAW, CB_XB, CB_OUT, dt, et, lanes, log_lanes]
-    writer_ct += (
-        ttnn.TensorAccessorArgs(x).get_compile_time_args() + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-    )
+    writer_ct += ttnn.TensorAccessorArgs(x).get_compile_time_args() + ttnn.TensorAccessorArgs(out).get_compile_time_args()
     compute_ct = [CB_GB, CB_XB, CB_OUT, dt, lanes]
     compute_cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
     compute_cfg.dst_full_sync_en = True  # 8 fp32 dest tiles: operands + the lane-sum stack
@@ -274,9 +257,7 @@ def _build2(key, x, gate, out, h, rp, d, e, lanes, gr=1, bias=None, out2=None, s
     ]
     reader_ct = [CB_GRAW, CB_GB, dt, et, rt, lanes, log_lanes] + ttnn.TensorAccessorArgs(gate).get_compile_time_args()
     writer_ct = [CB_XRAW, CB_XB, CB_OUT, dt, et, lanes, log_lanes]
-    writer_ct += (
-        ttnn.TensorAccessorArgs(x).get_compile_time_args() + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-    )
+    writer_ct += ttnn.TensorAccessorArgs(x).get_compile_time_args() + ttnn.TensorAccessorArgs(out).get_compile_time_args()
     epi = bias is not None
     if epi:
         reader_ct += ttnn.TensorAccessorArgs(bias).get_compile_time_args()
@@ -344,12 +325,8 @@ def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(list(x.shape)[:-1] + [1]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                          x.memory_config())  # fmt: skip
     io = [x, out]
-    key = (
-        ("sumsq", id(device), rt, wt)
-        + tuple(t.memory_config().buffer_type for t in io)
-        + ((("block", block),) if block > 8 else ())
-        + ((("f32",),) if f32 else ())
-    )
+    key = ("sumsq", id(device), rt, wt) + tuple(t.memory_config().buffer_type for t in io) + (
+        (("block", block),) if block > 8 else ()) + ((("f32",),) if f32 else ())
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()

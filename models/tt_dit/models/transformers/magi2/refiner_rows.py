@@ -522,9 +522,7 @@ def layer_forward_rows(layer, x: ttnn.Tensor, seq, rseq: RowSeq, rf: dict) -> tt
             return res
 
         if a36k.A36.get("gexp", True) and a36k._ok(out, ttnn.bfloat16) and a36k._ok(g, ttnn.bfloat16):
-            gated = a36k.checked(
-                "rf_gexp", tuple(out.padded_shape), lambda: a36k.gate_mul_g(out, g, HEAD_DIM // 32), ref
-            )
+            gated = a36k.checked("rf_gexp", tuple(out.padded_shape), lambda: a36k.gate_mul_g(out, g, HEAD_DIM // 32), ref)
         if gated is None:
             gated = ref()
         ttnn.deallocate(g)
