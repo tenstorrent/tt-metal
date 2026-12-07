@@ -535,6 +535,9 @@ class Qwen4Generator:
         # B 2-7, for a config known to never fill the pool). Capacity per stack: qsa_max_tile_rows x 128 tokens
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import qsa_ctx_fits, qsa_max_tile_rows
 
+        for b_, nc_ in ((2, 23), (4, 23), (7, 23), (8, 64), (1, 59)):  # gen_core's copy sizes the adapter's pool
+            assert GC.qsa_max_tile_rows(b_, nc_) == qsa_max_tile_rows(b_, nc_), "gen_core.qsa_max_tile_rows drifted"
+
         over = []
         for bk, ds_ in sorted(self.stacks.items()):
             ctx_bound = min(nvb * GC.VB, bk * self.max_seq_len)
