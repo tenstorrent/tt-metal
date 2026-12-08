@@ -1117,7 +1117,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if "bucket_ladder" not in preset:
                 raise ValueError(f"mesh shape {shape} has no preset bucket ladder; pass bucket_ladder explicitly")
             bucket_ladder = preset["bucket_ladder"][task]
-        self.bucket_ladder = tuple(bucket_ladder)
+        self.bucket_ladder = self._ladder_with_floor_rungs(tuple(bucket_ladder))
         validate_bucket_ladder(self.bucket_ladder, self.sp_factor * ttnn.TILE_SIZE)
         self.arena_caps = arena_caps or preset.get(f"{task}_arena_caps") or MiniMaxH3ArenaCaps.for_task(task)
         self.arena_caps.validate()
@@ -2065,6 +2065,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _table_floor_rungs(self) -> tuple[int, ...]:
         """The ladder rungs whose fused matmuls read the block table with its floor (`agmm_block_size`): none."""
         return ()
+
+    def _ladder_with_floor_rungs(self, ladder: tuple[int, ...]) -> tuple[int, ...]:
+        """`ladder` with this model's table-floor rungs under its top rung added: a rung nothing is served at reads
+        no table."""
+        if not ladder:
+            return ladder
+        missing = {rung for rung in self._table_floor_rungs() if rung < ladder[-1]} - set(ladder)
+        return tuple(sorted({*ladder, *missing})) if missing else ladder
 
     def _build_transformer(self) -> MiniMaxH3Transformer3DModel:
         # Read again: a live pipeline whose class was swapped (HyperFlow Flash prunes the layout) builds its own.
