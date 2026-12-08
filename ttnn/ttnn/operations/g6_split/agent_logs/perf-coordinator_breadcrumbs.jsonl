@@ -5,3 +5,4 @@
 {"event":"verdict","idea":"B self_contained_dual_risc","verdict":"REGRESSION on interleaved, WIN on HS only with owner placement (385 ns) - superseded by A (219 ns)","ts":"2026-12-08T10:49:11+01:00"}
 {"event":"verdict","idea":"C cheap_issue_path","verdict":"small WIN on <32-tile forms (-30 ns), flat on >32-tile cells; rop (one-packet read)+nfb the only individually real levers","ts":"2026-12-08T10:49:11+01:00"}
 {"event":"graduation","idea":"A","whole_op":{"tile_small":"699->459 vs stock 607","tile_hs_in":"719->218 vs stock 708","tile_l1_to_dram":"1453->1108 vs 1821","prod":"72.9us flat","tile_batch":"5362 flat","rm_small":967,"rm_hs_in":1073},"golden":"10/10","call_surface":"158/158","ts":"2026-12-08T10:49:11+01:00"}
+{"event":"summary","graduated":["A"],"null_or_superseded":["B","C"],"tile_small_ratio":0.756,"tile_hs_in_ratio":0.308,"ts":"2026-12-08T10:50:30+01:00"}

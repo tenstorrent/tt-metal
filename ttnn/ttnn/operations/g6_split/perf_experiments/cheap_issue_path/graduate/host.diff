@@ -1,0 +1,30 @@
+--- ../../../g6_split_program_descriptor.py	2026-12-08 10:21:40.818401631 +0100
++++ g6_split_program_descriptor.py	2026-12-08 10:43:48.330828429 +0100
+@@ -93,6 +93,19 @@
+         b += 1
+
+
++def permute_cursor(p, A_d, inner, page_lens):
++    """Writer cursor (o, i, j, k) of input page p = (o*A_d + i)*inner + r, i = S_k + j: the
++    decode the permute writer would otherwise do on device (divisions + piece search)."""
++    slab = A_d * inner
++    o = p // slab
++    i = (p - o * slab) // inner
++    k, start = 0, 0
++    while k + 1 < len(page_lens) and i >= start + page_lens[k]:
++        start += page_lens[k]
++        k += 1
++    return [o, i, i - start, k]
++
++
+ def plan_work(P, grid, num_dram_banks=1):
+     """Work distribution + effective block knobs. Single source of truth for every knob."""
+     max_cores = max(1, min(grid.x * grid.y, P // max(1, MIN_PAGES_PER_CORE)))
+@@ -282,7 +295,7 @@
+         n = work["pages_g1"] if j < n_g1 else work["pages_g2"]
+         p_begin = walk_start_page(t_begin, P, bank_stride)
+         reader_rt[core.x][core.y] = [p_begin, n]
+-        writer_rt[core.x][core.y] = [p_begin, n]
++        writer_rt[core.x][core.y] = [p_begin, n] + permute_cursor(p_begin, A_d, inner, list(page_lens))
+         t_begin += n
+     assert t_begin == P, f"work split covers {t_begin} of {P} pages"

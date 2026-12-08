@@ -1,0 +1,47 @@
+--- ../../../kernels/g6_split_reader.cpp	2026-12-08 10:21:40.814401666 +0100
++++ g6_split_reader.cpp	2026-12-08 10:43:38.910904219 +0100
+@@ -22,6 +22,11 @@
+ // Every block — including the ragged last one — pushes the nominal block_tiles CB
+ // quantum so the ring always closes; only the number of NoC transfers shrinks.
+ //
++// Issue path (perf idea C): every page read is a ONE-PACKET read (noc_async_read<page size>) when
++// x's aligned page size is a compile-time constant <= NOC_MAX_BURST_SIZE (every TILE page, and RM
++// pages up to 16 KB) — the any-length split loop of noc_async_read_page is compiled out (NCRISC
++// binary 936 -> 696 B on tile_small). The first block skips cb_reserve_back (the ring starts empty).
++//
+ // Raw dataflow API for the page stream: kernel_lib has no "stream interleaved DRAM
+ // pages through a CB" helper (op_design.md, "Helpers considered and rejected"). The
+ // trid tag/wait pair comes from kernel_lib (local_copy_helpers_dataflow.hpp).
+@@ -58,6 +63,14 @@
+     const uint32_t page_size = x_args.AlignedPageSize;
+     const auto x_accessor = TensorAccessor(x_args, x_addr, page_size);
+     const uint32_t num_blocks = (num_pages + block_tiles - 1) / block_tiles;
++    constexpr bool one_packet = x_args.AlignedPageSize != 0 && x_args.AlignedPageSize <= NOC_MAX_BURST_SIZE;
++    auto read_page = [&](uint32_t pg, uint32_t l1) {
++        if constexpr (one_packet) {
++            noc_async_read<x_args.AlignedPageSize>(x_accessor.get_noc_addr(pg), l1, x_args.AlignedPageSize);
++        } else {
++            noc_async_read_page(pg, x_accessor, l1);
++        }
++    };
+
+     // Issue block k's page reads (ragged last block: fewer pages) landing at l1_addr.
+     // Blocks are issued in order, so the walk cursor `page` simply carries over.
+@@ -68,7 +81,7 @@
+         if constexpr (bank_stride == 1) {
+             // Contiguous walk: consecutive pages sit in different banks — nothing to coalesce.
+             for (uint32_t n = 0; n < n_pages; ++n) {
+-                noc_async_read_page(page, x_accessor, l1_addr);
++                read_page(page, l1_addr);
+                 l1_addr += page_size;
+                 ++page;
+             }
+@@ -95,7 +108,7 @@
+
+     if constexpr (read_trids == 0) {
+         for (uint32_t k = 0; k < num_blocks; ++k) {
+-            {
++            if (k != 0) {  // block 0: the ring starts empty
+                 G6_ZONE("reader_reserve");
+                 cb_reserve_back(cb_page_stage, block_tiles);
+             }

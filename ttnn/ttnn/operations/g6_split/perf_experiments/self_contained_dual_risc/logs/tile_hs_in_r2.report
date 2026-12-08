@@ -1,0 +1,18 @@
+RESULT sc:rw_m1_row                 median_ns=      715 min=      707 max=      744 progs/call=1
+RESULT sc:rw_m2_shard               median_ns=      529 min=      516 max=      594 progs/call=1
+RESULT sc:rw_m1_shard               median_ns=      710 min=      694 max=      735 progs/call=1
+RESULT sc:r2_m4_b1_p1_shard         median_ns=      721 min=      678 max=      753 progs/call=1
+RESULT sc:rn_m2_b2_p0_shard         median_ns=      493 min=      475 max=      521 progs/call=1
+RESULT sc:r2_m2_b16_p1_shard        median_ns=      390 min=      374 max=      407 progs/call=1
+RESULT sc:r2_m1_b16_p1_row          median_ns=      790 min=      780 max=      870 progs/call=1
+RESULT g6                           median_ns=      719 min=      708 max=      729 progs/call=1
+RESULT stock                        median_ns=      714 min=      702 max=      727 progs/call=1
+RATIO sc:rw_m1_row                 vs_g6=0.994 vs_stock=1.001
+RATIO sc:rw_m2_shard               vs_g6=0.736 vs_stock=0.741
+RATIO sc:rw_m1_shard               vs_g6=0.987 vs_stock=0.994
+RATIO sc:r2_m4_b1_p1_shard         vs_g6=1.003 vs_stock=1.010
+RATIO sc:rn_m2_b2_p0_shard         vs_g6=0.686 vs_stock=0.690
+RATIO sc:r2_m2_b16_p1_shard        vs_g6=0.542 vs_stock=0.546
+RATIO sc:r2_m1_b16_p1_row          vs_g6=1.099 vs_stock=1.106
+RATIO g6                           vs_stock=1.007
+RATIO stock                        vs_g6=0.993

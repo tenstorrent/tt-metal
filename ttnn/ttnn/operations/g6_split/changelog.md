@@ -92,3 +92,108 @@
   - `test_g6_split_ttnn_calls.py`: 135 grid cases + 5 call-style tests, each against `ttnn.split` on the same input.
   - `test_g6_split_ab_stock.py` + `ab_stock_report.py`: the A/B device-time bench.
   - `test_g6_split.py`: Phase 0 refusal tests turned into positive tests (rank 3, L1 input, list split_size, non-aligned cut). Error-kind tests now match stock (float → TypeError).
+
+## Perf 1
+- Date: 2026-12-08. Board: Blackhole p150b, 1350 MHz. Metric: `DEVICE KERNEL DURATION [ns]`, median of the 11 calls after the first. Stock `ttnn.split` and g6_split ran in the same process (`generated/meta/g6_split/bench/bench_cases.py`, `BENCH_IMPL=both`), stock as a black box.
+- Targets, by the user's exception for this round: `tile_small` (4 tiles) and `tile_hs_in` (8 tiles), the two forms where g6_split did not beat stock. The flagged LOOSE_CASES entry (prod) is a guard.
+
+### Measured breakdown (before)
+Path: permute regime. Reader (NCRISC) NoC-reads each x page into `cb_page_stage`, then a barrier, then a push. Writer (BRISC) waits, decodes the destination, NoC-writes, then a barrier. One tile per core.
+
+Ablation on `tile_small`; stubs keep the CB sync:
+
+| run | ns |
+|---|---|
+| full | 704 |
+| reads stubbed | 431 |
+| writes stubbed | 429 |
+| both stubbed (launch + CB handoff floor) | 133 |
+
+`tile_hs_in`: full 723, reads stubbed 473, writes stubbed 457, both stubbed 176. First-to-last core start was 127 ns (stock ~70).
+
+Zones on `tile_small` (each zone adds ~38 ns):
+
+| zone | ns |
+|---|---|
+| reader_reserve | 35 |
+| reader_issue | 82 |
+| reader_barrier | 216 |
+| writer_wait | 357 (starved by the reader) |
+| writer_issue | 135 |
+| writer_flush | 27 |
+| writer_barrier | 73 |
+
+- **Ranked bottleneck:**
+  1. The L1→L1 read (~285 ns), which runs serially in front of the write.
+  2. The write (~285 ns).
+  3. Launch plus handoff (~133 ns).
+- **Roofline:** none applies. These are 2 KiB transfers, one per core, so the cost is fixed latency, not bandwidth.
+- **Operator's inference:** I confirm the serial chain. The extra ~90 ns over stock is not the CB handoff, though. Ideas B and C measured it as core placement (row 1×4 vs stock's 2×2: distance to the banks) plus ~30 ns of issue-path software.
+- **Instrumentation:** `kernels/g6_split_zones.hpp` `G6_ZONE("<stage>")` is permanent in the reader, writer and owner kernels. It compiles in only with `G6_SPLIT_ZONES=1`, so profiled benches measure zone-free kernels. `perf_instrumentation.hpp` does not exist on this checkout.
+
+### Portfolio and verdicts
+Experiment dirs are under `perf_experiments/`.
+
+| idea | verdict | tile_small (stock / before / cand) | tile_hs_in (stock / before / cand) | domain |
+|---|---|---|---|---|
+| A `source_owner_copy`: the owner core NoC-writes its resident pages straight to the pieces; no read, no CB. Variant br2: pages split BRISC/NCRISC, one-page cores on BRISC | **WIN, graduated** | 604 / 702 / 461 | 706 / 720 / 219 | every L1 x in the permute regime; carve-outs below |
+| B `self_contained_dual_risc`: each RISC reads and writes its own pages from one L1 slot, no cross-RISC CB | REGRESSION on interleaved (tile_small 721, tile_l1_to_dram 1874, tile_batch +13–18%, prod +4–5%). WIN on HS only with owner placement (385 ns). **Superseded by A** (219 ns) | 607 / 704 / 721 | 707 / 720 / 385 | — |
+| C `cheap_issue_path`: one-packet read, skip first reserve, host-decoded cursor, hoisted accessor, one-packet write, no last flush | small WIN on <32-tile forms (all levers 670 / 692). Only one-packet read is individually real. Flat on >32-tile cells (prod 72992 vs 73270, tile_batch 5327 vs 5300). **Not graduated** | 605 / 702 / 670 | 708 / 719 / 692 | after A, its path only serves DRAM x, where every measured >32-tile cell is flat |
+
+Other single-kernel variants measured in C:
+- read+write on one RISC: 751 ns (slower).
+- `nbar` (end on writes flushed, no ack wait): 467 ns. It is **unsafe**: a late ack lands in the next kernel. Rejected as a hazard, not as a precision option.
+
+### What graduated: A (commit "Perf 1: source-owner copy for L1 inputs")
+- **New kernel `kernels/g6_split_owner.cpp`, with `build_program_owner` and `l1_page_owners`.**
+  - Page→owner comes from the allocator's page table, `ttnn._ttnn.reports.get_buffer_pages`. It is read once per program-cache key. Only offsets from the buffer base are kept, so cached programs are patched per call as before.
+  - It is the unqualified path for every L1-resident x in the permute regime: interleaved, and height/width/block/ND sharded.
+- **Carve-outs.** Both are narrow `if cannot: legacy` checks returning `None`:
+  1. **x in DRAM.** There is no owner core, so the pattern has no meaning there. The reader/writer pipeline stays for DRAM x, which keeps it alive; no code was deleted.
+  2. **A core's run table exceeds the runtime-arg budget** (`OWNER_MAX_RT_WORDS` = 300). This is inexpressible as written: a width/block shard taller than ~70 tiles gives one run per shard row. A 2D run encoding would remove the carve-out.
+  - There are no measured-regression carve-outs; A regressed no cell.
+- **Domain sweep (idea A, ns: stock / g6 before / A):**
+
+  | cell | stock | g6 before | A |
+  |---|---|---|---|
+  | big_l1_w [512,1024] | 3507 | 2754 | 1184 |
+  | big_l1_h [1024,512] | 5425 | 2702 | 1067 |
+  | big_hs4 [4096,64], HS on 4 cores | 5565 | 3226 | 1454 |
+  | big_hs32 [4096,256], HS on 32 cores | 11561 | 11953 | 939 |
+  | rm_l1_h [1024,256], ROW_MAJOR | 3244 | 1802 | 697 |
+
+  - Using only the owner cores does not hurt few-core sharded inputs.
+- **Correctness:** golden 10/10. `test_g6_split_ttnn_calls.py` + `test_g6_split.py`: 158/158, including H/W/B-sharded and L1 inputs. Bench forms are bit-exact against `torch.split`.
+- **Whole op after graduation** (same-run BENCH_RATIO g6/stock, one program per call everywhere):
+
+  | case | stock ns | g6_split ns | BENCH_RATIO |
+  |---|---|---|---|
+  | tile_small (target) | 607 | 459 | **0.756** |
+  | tile_hs_in (target) | 708 | 218 | **0.308** |
+  | prod (flagged guard) | 87156 (4 progs) | 72916 | 0.837 |
+  | rm_small | 1843 (2 progs) | 967 | 0.525 |
+  | rm_hs_in | 1309 (2 progs) | 1073 | 0.820 |
+  | tile_l1_to_dram | 1821 | 1108 | 0.608 |
+  | tile_batch | 7889 (4 progs) | 5362 | 0.680 |
+
+- **Guard set: no regression.**
+  - DRAM-input cells (prod, tile_batch) keep the unchanged pipeline and are flat (72.9 µs, 5.36 µs).
+  - rm_small and rm_hs_in take the gather regime, which is unchanged; both are flat.
+  - tile_l1_to_dram improved by 24%.
+- **Breakdown after** (`tile_small`, zones on): owner_issue 114 ns, owner_barrier 198 ns. What remains is one write round trip per page.
+
+### Operator candidates
+- operator candidate 1 (source-owner copy for L1 inputs): **graduated**.
+  - tile_small 699 → 459 ns (stock 607).
+  - tile_hs_in 719 → 218 ns (stock 708).
+- operator candidate 2 (single-RISC tiny path, no cross-RISC CB wait): **not graduated**.
+  - It is slower when it does both read and write on one RISC: tile_small 704 → 717–751 ns, tile_hs_in 720 → 738–790 ns (ideas B and C).
+  - The handoff it removes is worth less than the reader/writer overlap it loses.
+  - The no-read part of the idea lives on in candidate 1 for L1 inputs.
+
+### Helper bypasses — none
+No kernel_lib helper was bypassed. The owner kernel uses the raw `noc_async_write` / `noc_async_write_barrier`, as the op's reader and writer already use the raw page API. kernel_lib has no helper for "write resident pages to a permuted destination", and with no CB there is nothing for a stream helper to wrap. That is a missing helper family, not a bypass of an existing helper.
+
+### Notes
+- Tracy capture intermittently failed (exit 3, no CSV) on some profiled runs. Reruns were clean.
+- The experiment benches import torch inside their test functions; the ttnn global-torch-import hook requires it.

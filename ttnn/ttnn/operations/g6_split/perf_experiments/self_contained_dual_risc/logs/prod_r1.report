@@ -1,0 +1,6 @@
+RESULT g6                           median_ns=    73015 min=    72104 max=    73887 progs/call=1
+RESULT stock                        median_ns=    87569 min=    86696 max=    89976 progs/call=4
+RESULT sc:r2_m1_b16_p1_row          median_ns=    76787 min=    75653 max=    77413 progs/call=1
+RATIO g6                           vs_stock=0.834
+RATIO stock                        vs_g6=1.199
+RATIO sc:r2_m1_b16_p1_row          vs_g6=1.052 vs_stock=0.877

@@ -1,0 +1,10 @@
+RESULT g6                           median_ns=     1766 min=     1714 max=     1797 progs/call=1
+RESULT stock                        median_ns=     1998 min=     1973 max=     2023 progs/call=1
+RESULT sc:rw_m32_shard              median_ns=     2811 min=     2805 max=     2829 progs/call=1
+RESULT sc:r2_m32_b16_p1_shard       median_ns=     1765 min=     1752 max=     1865 progs/call=1
+RESULT sc:r2_m32_b4_p1_shard        median_ns=     2111 min=     2101 max=     2149 progs/call=1
+RATIO g6                           vs_stock=0.884
+RATIO stock                        vs_g6=1.131
+RATIO sc:rw_m32_shard              vs_g6=1.592 vs_stock=1.407
+RATIO sc:r2_m32_b16_p1_shard       vs_g6=0.999 vs_stock=0.883
+RATIO sc:r2_m32_b4_p1_shard        vs_g6=1.195 vs_stock=1.057

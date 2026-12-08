@@ -1,0 +1,12 @@
+RESULT sc:r2_m2_b16_p1_row          median_ns=      734 min=      722 max=      753 progs/call=1
+RESULT sc:rn_m1_b16_p1_row          median_ns=      717 min=      713 max=      747 progs/call=1
+RESULT sc:r2_m1_b16_p1_row          median_ns=      721 min=      715 max=      741 progs/call=1
+RESULT sc:rw_m1_row                 median_ns=      707 min=      688 max=      735 progs/call=1
+RESULT g6                           median_ns=      704 min=      688 max=      722 progs/call=1
+RESULT stock                        median_ns=      607 min=      603 max=      616 progs/call=1
+RATIO sc:r2_m2_b16_p1_row          vs_g6=1.043 vs_stock=1.209
+RATIO sc:rn_m1_b16_p1_row          vs_g6=1.018 vs_stock=1.181
+RATIO sc:r2_m1_b16_p1_row          vs_g6=1.024 vs_stock=1.188
+RATIO sc:rw_m1_row                 vs_g6=1.004 vs_stock=1.165
+RATIO g6                           vs_stock=1.160
+RATIO stock                        vs_g6=0.862

@@ -1,0 +1,119 @@
+--- ../../../kernels/g6_split_writer.cpp	2026-12-08 10:21:40.818401631 +0100
++++ g6_split_writer.cpp	2026-12-08 10:43:38.910904219 +0100
+@@ -11,6 +11,13 @@
+ // aligned page sizes come from the shared piece table (g6_split_pieces.hpp), so int and
+ // list split sizes and pieces with different memory specs take the same path.
+ //
++// Issue path (perf idea C): the host decodes every core's start page into the cursor
++// (o, i, j, k) (per-core RT args [2..5]) — no on-device divisions / piece search at start;
++// when all pieces share one accessor group and aligned page size (compile-time facts) a single
++// base-0 TensorAccessor is built once and the piece base rides as the address offset; pages go
++// out as ONE-PACKET writes (noc_async_write<page_bytes>, page_bytes <= NOC_MAX_BURST_SIZE); the
++// last block skips writes_flushed + cb_pop_front (the final barrier retires it).
++//
+ // Raw dataflow API: kernel_lib has no DRAM page-stream helper (op_design.md).
+ //
+ // CT args:  [0] cb_page_stage, [1] block_tiles, [2] A_d, [3] inner, [4] page_bytes,
+@@ -26,7 +33,7 @@
+ // past P). Consecutive pages whose destination NoC addresses are contiguous are
+ // coalesced into one wider noc_async_write.
+ // Common RT: piece table (base addresses first)
+-// Per-core RT: [0] p_begin, [1] num_pages
++// Per-core RT: [0] p_begin, [1] num_pages, [2] o, [3] i, [4] j, [5] k (host-decoded cursor of p_begin)
+
+ #include <cstdint>
+ #include "api/dataflow/dataflow_api.h"
+@@ -61,6 +68,10 @@
+
+     constexpr uint32_t page_size = stage_page_bytes;  // CB page = x aligned page (not a tile for ROW_MAJOR)
+
++    // One accessor for every piece: same group and aligned page size (base 0, piece base = offset).
++    constexpr bool one_acc = (num_groups == 1) && (Pieces::mode == 0) && (Pieces::apsz_reg == Pieces::apsz_last);
++    const auto acc_one = TensorAccessor(acc0, 0, Pieces::apsz_reg);  // dead unless one_acc
++
+     // Carry cursor over input page p: p = (o*A_d + i)*inner + r, i = S_k + j.
+     constexpr uint32_t slab = A_d * inner;
+     uint32_t p, o, i, r, k, j, lt_k, piece_addr, piece_grp, piece_apsz;
+@@ -68,8 +79,10 @@
+         k = kk;
+         lt_k = Pieces::len(kk);
+         piece_addr = Pieces::addr(kk);
+-        piece_grp = Pieces::group(kk);
+-        piece_apsz = Pieces::apsz(kk);
++        if constexpr (!one_acc) {
++            piece_grp = Pieces::group(kk);
++            piece_apsz = Pieces::apsz(kk);
++        }
+     };
+     auto decode = [&](uint32_t page) {  // full decode: once per kernel and per bank-class wrap
+         p = page;
+@@ -114,7 +127,26 @@
+             }
+         }
+     };
+-    decode(p_begin);
++    // Host-decoded cursor of p_begin (decode() is kept for the bank-class wrap of bank_stride > 1).
++    p = p_begin;
++    o = get_arg_val<uint32_t>(2);
++    i = get_arg_val<uint32_t>(3);
++    j = get_arg_val<uint32_t>(4);
++    r = p_begin - (o * A_d + i) * inner;
++    enter_piece(get_arg_val<uint32_t>(5));
++
++    auto dst_addr = [&](uint32_t q) -> uint64_t {
++        if constexpr (one_acc) {
++            return acc_one.get_noc_addr(q, piece_addr);
++        } else {
++            uint64_t dst = 0;
++            with_piece_accessor<num_groups>(
++                acc0, acc1, acc2, acc3, piece_grp, piece_addr, piece_apsz, [&](const auto& piece_accessor) {
++                    dst = piece_accessor.get_noc_addr(q);
++                });
++            return dst;
++        }
++    };
+
+     const uint32_t num_blocks = (num_pages + block_tiles - 1) / block_tiles;
+
+@@ -127,11 +159,12 @@
+         if constexpr (bank_stride == 1) {
+             // Contiguous walk: consecutive pages sit in different banks — nothing to coalesce.
+             for (uint32_t n = 0; n < n_pages; ++n) {
+-                const uint32_t q = (o * lt_k + j) * inner + r;
+-                with_piece_accessor<num_groups>(
+-                    acc0, acc1, acc2, acc3, piece_grp, piece_addr, piece_apsz, [&](const auto& piece_accessor) {
+-                        noc_async_write_page(q, piece_accessor, l1_addr, page_bytes);
+-                    });
++                const uint64_t dst = dst_addr((o * lt_k + j) * inner + r);
++                if constexpr (page_bytes <= NOC_MAX_BURST_SIZE) {
++                    noc_async_write<page_bytes>(l1_addr, dst, page_bytes);  // one packet
++                } else {
++                    noc_async_write(l1_addr, dst, page_bytes);
++                }
+                 l1_addr += page_size;
+                 step();
+             }
+@@ -139,12 +172,7 @@
+             uint64_t run_dst = 0;
+             uint32_t run_bytes = 0;
+             for (uint32_t n = 0; n < n_pages; ++n) {
+-                const uint32_t q = (o * lt_k + j) * inner + r;
+-                uint64_t dst = 0;
+-                with_piece_accessor<num_groups>(
+-                    acc0, acc1, acc2, acc3, piece_grp, piece_addr, piece_apsz, [&](const auto& piece_accessor) {
+-                        dst = piece_accessor.get_noc_addr(q);
+-                    });
++                const uint64_t dst = dst_addr((o * lt_k + j) * inner + r);
+                 if (run_bytes != 0 && dst != run_dst + run_bytes) {
+                     noc_async_write(l1_addr, run_dst, run_bytes);
+                     l1_addr += run_bytes;
+@@ -170,6 +198,9 @@
+                 G6_ZONE("writer_issue");
+                 write_block(kb, get_read_ptr(cb_page_stage));
+             }
++            if (kb + 1 == num_blocks) {
++                break;  // last block: the final write barrier retires it; nobody refills the CB
++            }
+             {
+                 G6_ZONE("writer_flush");
+                 // Source L1 must be read out before the slot is handed back to the reader.

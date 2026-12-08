@@ -1,0 +1,8 @@
+RESULT sc:r2_m1_b4_p1_row           median_ns=    75947 min=    75041 max=    76513 progs/call=1
+RESULT sc:r2_m1_b8_p1_row           median_ns=    76273 min=    75721 max=    76795 progs/call=1
+RESULT sc:r2_m1_b16_p1_row          median_ns=    76846 min=    76032 max=    77701 progs/call=1
+RESULT g6                           median_ns=    73200 min=    71582 max=    73425 progs/call=1
+RATIO sc:r2_m1_b4_p1_row           vs_g6=1.038
+RATIO sc:r2_m1_b8_p1_row           vs_g6=1.042
+RATIO sc:r2_m1_b16_p1_row          vs_g6=1.050
+RATIO g6
