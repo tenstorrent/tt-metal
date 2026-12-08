@@ -9,7 +9,7 @@
 # KV chunk table, compares them with a Mode R record and shuts the runner down.
 #
 # usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]
-#   Needs TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (the prepared cache root) and the whole Galaxy: it holds the host's
+#   Needs TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (the prepared cache root, read through symlinks) and the whole Galaxy: it holds the host's
 #   device lock (/tmp/tt-device.lock, scripts/run_safe_pytest.sh's) from start to shutdown.
 set -euo pipefail
 
@@ -25,6 +25,19 @@ SERVICE_ID="ml4-mode-c-$$"
 TABLE="${OUT}/kv_chunk_table.pb"
 mkdir -p "${OUT}/ranks" "${OUT}/ttrun-cwd"
 stamp() { echo "[$(date -u +%FT%TZ)] $*"; }
+
+# The runner reads weights from $PREFILL_TTNN_CACHE/mistral_large_4_bh_{N}dev/4x4 (MLAAdapter.weight_cache_path; N is
+# the device count a rank sees, which the whole-Galaxy run may report as 32 where the cache was prepared as 16). Serve
+# it the prepared 16-device 4x4 cache as per-file symlinks under both names in a private root, so whatever start-up
+# writes lands under $OUT, never in the shared cache; the files a run wrote are listed after it.
+REAL_CACHE="${TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE}/mistral_large_4_bh_16dev/4x4"
+[ -n "$(ls -A "${REAL_CACHE}" 2>/dev/null)" ] || { stamp "no prepared cache at ${REAL_CACHE}"; exit 1; }
+LINKED_CACHE="${OUT}/ttnn-cache"
+for n in 16 32; do
+  mkdir -p "${LINKED_CACHE}/mistral_large_4_bh_${n}dev/4x4"
+  find "${REAL_CACHE}" -maxdepth 1 -type f -exec ln -sf -t "${LINKED_CACHE}/mistral_large_4_bh_${n}dev/4x4" {} +
+done
+written_to_cache() { find "${LINKED_CACHE}" -type f | sed "s|^${LINKED_CACHE}/||"; }
 
 exec 9>/tmp/tt-device.lock
 stamp "waiting for the device lock"
@@ -44,6 +57,7 @@ setsid "${PY}" "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" \
     export HF_HUB_OFFLINE=1; \
     export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0; \
     export PREFILL_MANIFEST='${MANIFEST}'; \
+    export PREFILL_TTNN_CACHE='${LINKED_CACHE}'; \
     export PREFILL_H2D_SERVICE_ID='${SERVICE_ID}'; \
     export PREFILL_ENABLE_MIGRATION=0; \
     export PREFILL_MIGRATION_TABLE_PATH='${TABLE}'; \
@@ -80,5 +94,6 @@ RC=${PIPESTATUS[0]}
 set -e
 stamp "client exit ${RC}; waiting for the runner to drain"
 timeout 300 tail --pid="${RUNNER_PID}" -f /dev/null || true
+stamp "files the run wrote to its cache: [$(written_to_cache | tr '\n' ' ')]"
 stamp "done (client ${RC})"
 exit "${RC}"
