@@ -150,3 +150,20 @@ Post `ROWS erosmax-colour pixel-ramp`, `refine`, `fast-pan` (see Log for which a
 - Paths for the two-pass ramp task (pr): scripts `tt-project/t1482/ramp1482.py`, `ramplut1482.py`, `ramp.sh`,
   `ramplut.sh` on this branch; curves and clips `/home/smarton/fasth3/private/erosmax-colour/t1482/ramp/`; rows
   `/home/smarton/fasth3/private/erosmax-colour/t1482/rows`; job 994 clips `/home/smarton/fasth3/data/t1482/out/v1th`.
+
+### Cell fast-landing: state at 00:20 PST 12-08 (run 5517, after the 3rd compaction)
+
+- Land worktree: `/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482-land`, branch `ttp/t1482-land`, base
+  origin/ltx-rt 9ef37adb150f. The task worktree stays on its own branch.
+- Design: key `MINIMAX_H3_REFINE_COLOR` (`const` | `off`), unset = table `REFINE_COLOR_CONST` in policy.py, which lists
+  only ErosMax v1t `((1344, 768), 10, ("first", "last"), 3, 3, 1, "euler")` with first pass (2/3, learned);
+  `policy.refine_color(...)` shares the listing logic with `prompt_keyframes` through `_lists`. The pipeline reads it in
+  `__call__` beside `text_only`, passes `keep_color` to `_denoise_and_decode` and `_denoise_refine`; there the later
+  latent frames get one amount per channel, the plain mean of `(before - before[:1]) - (after - after[:1])` over
+  frames 1 on (1449 used lstsq on a ones column: same value up to float bits, so the device clip may differ from ec in
+  last bits; report byte-equal or max pixel difference and PSNR).
+- Done: policy.py; in the pipeline the import, `frame_color`, the `job` tuple in `__call__`.
+- Left: plumbing and the const step in the pipeline, the tests (test_policy_minimax_h3.py and
+  test_lowres_steps_minimax_h3.py), tests failing on the base, one commit, the CPU check of mean against lstsq, the
+  blx04 job on the exact head (600 s, one in line), ttp checks, the ponytail lane, ttp push --detach, the landed note
+  and the reply to sulphur's note e60ec25e985b0916.
