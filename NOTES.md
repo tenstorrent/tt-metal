@@ -19,18 +19,27 @@
 - Step 1's one as-is job: chain `a1`, label `asis1`, tree 74111facfc6f, broker job 155 (submitted 10:52 EST),
   detached as `chain1489a` (`$TTP_RUN_DIR/chain1489a.rc`; `tt-project/t1489/a1.done`, `a1.log`).
 
+- Step 2 (commit 57a512c81788, task branch): `test_pipeline_flash_minimax_h3.py` builds with `warmup=False` and warms
+  its own request with two `warm_quietly(..., warmup_steps=None)` calls (1st compiles, 2nd captures the denoise trace)
+  before the timed call. Committed with `SKIP=check-models-do-not-import-tests`: that hook fails on
+  models/tt_dit/tools/diffvae_bench.py:756, which is the same on origin/ltx-rt (not mine, LTX tool: left alone).
+- As-is job 155 started 10:57:33 EST; at 11:02:34 it was at prompt layout 40/355 (1.0 s/it): cannot end in time.
+- Rig: `run1489.sh` 4th arg = test key (default `4x8-fl2va-6fwd-10s`), `chain1489.sh <name> <commit> <label> [<key>]`,
+  `drive1489.sh <wait file> <chain args>` (waits for an earlier chain's .done, then runs the chain).
+- Step-3 job: detached `chain1489b` = drive1489.sh a1.done b1 57a512c81788 fit1 (tree copy and CPU collect done).
+  Verdict: /home/smarton/fasth3/data/t1489/out/fit1/e2e.json; `tt-project/t1489/b1.done`.
+- 11:00 EST: task 1488's floor cells ARE on origin/ltx-rt (5bcd3f6c3bd6 tip; TABLE_FLOOR_FLAG in the Flash test
+  file): the lean cuts of review 1515 are in scope for Goal B.
+
 ## Next
-1. Read `/home/smarton/fasth3/data/t1489/out/asis1/e2e.json`. If "passed" with room: Goal A needs no change (say
-   so). Else (expected) step 2: test-only light warm-up in `test_pipeline_flash_minimax_h3.py`:
-   `create_pipeline(..., warmup=False)` + `warm_quietly(pipeline, PROMPT, warmup_steps=None, **gen)` before the
-   timed `run_warm_generation` (precedent: test_pdd_render_minimax_h3.py, test_e2e_wall_minimax_h3.py).
-2. Step 3: `prep1489.sh <head>`, `run1489.sh <head> <label> check`, then
-   `ttp detach <name> --idle-ok "waits on the blx04 broker" -- bash tt-project/t1489/chain1489.sh <n> <head> <label>`;
-   one job of mine in the line at a time. Its clip sha256 is Goal B's base.
-3. Goal B cuts as a second commit (list in the spec and in tt-project/state/runs/5667/ponytail.json), CPU tests
-   (test_flash_minimax_h3.py, tests/unit/test_minimax_h3_adaln_precompute.py, test_minimax_h3_agmm_pins.py)
-   with the build env through `fasth3-cpu`, one device job on that head: clip sha256 equal to the base.
-   Lean cuts of review 1515 only if `git grep -q TABLE_FLOOR_FLAG origin/ltx-rt -- .../test_flash_minimax_h3.py`.
-4. Per commit: land branch off origin/ltx-rt with code commits only, numstat under 400, `ttp checks --target
-   origin/ltx-rt`, `ttp slop`, ponytail lane (fresh opus subagent, `$TTP_RUN_DIR/ponytail.json`), `ttp push
-   --detach`, `ttp note "landed: <sha> ..."`. Then result.json (message in EST with links), obligation o569.
+1. Read out/asis1/e2e.json (step-1 verdict) and out/fit1/e2e.json (Goal A; its clip_sha256 is Goal B's base).
+2. Goal B cuts as a second commit on the task branch (list: spec, tt-project/state/runs/5667/ponytail.json, review
+   1515's two items), CPU tests (test_flash_minimax_h3.py, tests/unit/test_minimax_h3_adaln_precompute.py,
+   test_minimax_h3_agmm_pins.py) with the build env through `fasth3-cpu`; then prep + collect + one device job:
+   `ttp detach chain1489c --idle-ok "waits on the blx04 broker" -- bash tt-project/t1489/drive1489.sh
+   <root>/tt-project/t1489/b1.done c1 <head> cuts1 <key>` (key `4x8` if the one-value parametrize went). Its
+   clip sha256 must equal fit1's.
+3. Per commit: land branch off origin/ltx-rt with the code commit only (57a512c81788, then the cuts), numstat under
+   400, `ttp checks --target origin/ltx-rt`, `ttp slop`, ponytail lane (fresh opus subagent,
+   `$TTP_RUN_DIR/ponytail.json`), `ttp push --detach`, `ttp note "landed: <sha> ..."`. Then result.json (message in
+   EST with links), obligation o569, tp-commit of tt-project/t1489 files (`tp-commit --check`).
