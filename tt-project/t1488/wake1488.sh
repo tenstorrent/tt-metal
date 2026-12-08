@@ -4,7 +4,8 @@
 # chain is done and the Flash port is on origin/ltx-rt (the landing can start).
 R=/home/smarton/fasth3/data/t1488/RESULT.txt
 ROOT=/home/smarton/fasth3/tt-metal
-WAIT="t1488: waits on its device chain (head bd5a77207f8c) and on the Flash port on origin/ltx-rt"
+R15=/home/smarton/fasth3/data/t1488/RESULT15.txt
+WAIT="t1488: waits on its device chains (heads bd5a77207f8c and 59c3debd2a7d) and on the Flash port on origin/ltx-rt"
 done_() { [ "$(tail -1 "$R" 2>/dev/null)" = "CHAIN1488 DONE" ] && grep -q "^CHAIN (head bd5a77207f8c" "$R"; }
 if ! done_; then
   pid=$(cat "$ROOT/tt-project/t1488/chain1488.pid" 2>/dev/null)
@@ -17,4 +18,15 @@ grep -q "TOTAL ON vs LB1474: 3 clips in both, frames and audio byte-identical in
     || { echo "t1488: the chain ended, its pairs need a read"; exit 0; }
 git -C "$ROOT" cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py 2>/dev/null \
     && { echo "t1488: the Flash port is on origin/ltx-rt, the landing can start"; exit 0; }
+# The second chain (chain1488c.sh, the 15 s first + last arms on head 59c3debd2a7d): work when it ended and no
+# worker has read it yet (the reader touches READ15 beside it), or when its driver is gone with no result.
+if [ "$(tail -1 "$R15" 2>/dev/null)" = "CHAIN1488C DONE" ]; then
+  [ -e /home/smarton/fasth3/data/t1488/READ15 ] || { echo "t1488: the 15 s arms ended, their rows need a read"; exit 0; }
+else
+  pid=$(cat "$ROOT/tt-project/t1488/chain1488c.pid" 2>/dev/null)
+  if [ -z "$pid" ] || ! tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "chain1488c.sh "; then
+    [ "$(tail -1 "$R15" 2>/dev/null)" = "CHAIN1488C DONE" ] \
+        || { echo "t1488: the second chain driver is gone with no result: relaunch it (the same command adopts its jobs)"; exit 0; }
+  fi
+fi
 echo "$WAIT"; exit 1
