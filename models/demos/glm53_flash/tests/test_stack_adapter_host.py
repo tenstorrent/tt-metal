@@ -2320,7 +2320,9 @@ def test_multimodal_class_declaration_with_and_without_vllm():
     assert plain.get_placeholder_str("image", 0) == "<|begin_of_image|><|image|><|end_of_image|>"
     with expect_error(ValueError, "Only image"):
         plain.get_placeholder_str("video", 0)
-    assert plain.model_capabilities is GLM53StackForCausalLM.model_capabilities
+    # the text class's capabilities, with prefill_next_token_ids always on (the plugin marks an image prompt's
+    # intermediate chunks: _mm_plan holds them on the grid, with or without speculation)
+    assert plain.model_capabilities == {**GLM53StackForCausalLM.model_capabilities, "prefill_next_token_ids": True}
     assert plain.decode_input_update_contract == 1 and plain.mm_encoder is None
 
     class SupportsMultiModal:
@@ -2470,7 +2472,7 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
     assert "ttnn" not in sys.modules and "vllm" not in sys.modules
 
 
-def test_off_grid_continuation_inside_an_image_reruns_from_zero():
+def test_off_grid_image_continuation_resumes_or_reruns():
     """vLLM may end an image prompt's chunk anywhere (the plugin aligns text prompts only): a continuation off the
     backend's 64-token grid -- here [96, 260) after [0, 96), the cut inside the image item [80, 112) -- re-runs [0, 260)
     from position 0 in the request's own slot, the image's rows from the feature cache (one encoder call in all);
@@ -2525,6 +2527,46 @@ def test_off_grid_continuation_inside_an_image_reruns_from_zero():
                                    (g, 256, 128, "none", False), (g, 384, 16, "last", True)]  # fmt: skip
     assert kv.state[g] == _ledger(img2, 100, 164) and int(out[0][0, 0]) == (img2[-1] + 1) % VOCAB
     assert ad.mm_stats["held"] == 3 and ad.mm_stats["resumes"] == 3 and ad.mm_stats["restarts"] == 1
+
+    def run(prompt, pairs, kw, row_blocks, slot=0):  # (start, end) engine chunks; the last one final
+        outs = []
+        for s, e in pairs:
+            final = e == len(prompt)
+            outs.append(ad.prefill_forward(_history([prompt[: len(prompt) if final else max(e + 1, 0)]]),
+                                           page_table=_table([_blocks(row_blocks, e)], 1), kv_cache=kv,
+                                           prompt_lens=[e], start_pos=[s], empty_slots=[slot],
+                                           sampling_params=_greedy(1) if final else None,
+                                           next_token_ids=torch.tensor([-1 if final else prompt[e]]), **kw))  # fmt: skip
+        return outs
+
+    # the image after the first engine chunk: the leading chunk holds no image token, but the row carries the request's
+    # image item -- it is held on the grid too (before, its continuation re-ran from 0)
+    ad.release_request(0)
+    n0, img3 = len(backend.chunks), _mm_prompt(400, 200, 232, 3)  # (positions below 256: exact in the bf16 rows)
+    run(img3, ((0, 150), (150, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 2)
+    g = ad._alias[0]
+    assert backend.chunks[n0:] == [(g, 0, 128, "last", False), (g, 128, 128, "last", False),
+                                   (g, 256, 128, "none", False), (g, 384, 16, "last", True)]  # fmt: skip
+    assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["held"] == 5 and ad.mm_stats["resumes"] == 5
+    # a short chunk after a resume ([150, 170): no grid position past 128): held whole -- the row stays out of the
+    # call (its head is zeros), the next chunk resumes at 128 as recorded
+    ad.release_request(0)
+    n0 = len(backend.chunks)
+    outs = run(img3, ((0, 150), (150, 170), (170, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 3)
+    g = ad._alias[0]
+    assert backend.chunks[n0:] == [(g, 0, 128, "last", False), (g, 128, 128, "last", False),
+                                   (g, 256, 128, "none", False), (g, 384, 16, "last", True)]  # fmt: skip
+    assert not bool(outs[1].any()) and tuple(outs[1].shape) == (1, 1, VOCAB) and ad.mm_stats["idle"] == 1
+    assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["resumes"] == 8 and ad.mm_stats["restarts"] == 1
+    # the backend's last resumable start (prefill_resume_max, F27) caps the cut: [0, 300) holds at 192, not 256
+    ad.release_request(0)
+    backend.prefill_resume_max = lambda: 192
+    n0 = len(backend.chunks)
+    run(img3, ((0, 300), (300, 400)), _items(200, 32, ident="img-h", fill=4.0), 0)
+    g = ad._alias[0]
+    assert backend.chunks[n0:] == [(g, 0, 128, "none", False), (g, 128, 64, "last", False),
+                                   (g, 192, 128, "none", False), (g, 320, 80, "last", True)]  # fmt: skip
+    assert kv.state[g] == _ledger(img3, 200, 232) and ad.mm_stats["resumes"] == 9
 
 
 def test_failed_image_request_does_not_stop_the_batch_or_the_engine():
@@ -3346,7 +3388,7 @@ def test_spec_refusals():
     with expect_error(ValueError, "greedy sampling"):
         gen.generate_batch([_prompt(10, 1)], 4, spec_k=3, sampling=[SamplingParams(temperature=1.0, seed=1)])
     img_pos = torch.arange(2, 6)
-    with expect_error(ValueError, "a text prompt"):  # (the MTP-cache prefill embeds the placeholder ids)
+    with expect_error(ValueError, "a text prompt"):  # (spec_k on generate_batch: text prompts only)
         gen.generate_batch([_mm_prompt(10, 2, 6, 1)], 4, spec_k=3, mm=[(img_pos, _img_rows(img_pos))])
     plain_gen = Glm53Generator(
         _MockStackBackend(B), tokenizer=SimpleNamespace(stop_token_ids=()), max_batch=B, max_seq_len=SEQ
@@ -4734,6 +4776,52 @@ def test_served_spec_with_the_prefix_cache(monkeypatch):
     assert sc.get("aborts") == 1 and "ttnn" not in sys.modules
 
 
+_MM_BACKEND_CHILD = r"""
+import os
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+sys.modules["ttnn"] = mock.MagicMock()  # stack_model / prefill_tp import ttnn at module level: nothing below calls it
+from models.autoports.zai_org_glm_5_3_flash.tt import prefill_tp as PT
+from models.autoports.zai_org_glm_5_3_flash.tt import stack_model as SM
+
+# StackBackend.mtp_armed_ids: the armed fill's own (mutable) ids per mode
+be = object.__new__(SM.StackBackend)
+t0, t4, t2 = torch.arange(5), torch.arange(6), torch.arange(7)
+be.tpp, be._mtp_pf = SimpleNamespace(mtp_req=dict(slots={0: dict(slot=0, ids=t0, rows=0),
+                                                         4: dict(slot=4, ids=t4, rows=0)})), None
+assert be.mtp_armed_ids(0) is t0 and be.mtp_armed_ids(4) is t4 and be.mtp_armed_ids(2) is None  # GLM53_SPEC_MULTI
+be.mtp_armed_ids(4)[1] = 99
+assert int(be.tpp.mtp_req["slots"][4]["ids"][1]) == 99  # (a write through the returned tensor reaches the fill)
+be.tpp.mtp_req = dict(slot=0, ids=t0, rows=0)  # one armed request (trace mode)
+assert be.mtp_armed_ids(0) is t0 and be.mtp_armed_ids(1) is None
+be.tpp.mtp_req, be._mtp_pf = None, dict(slot=2, ids=t2, rows=0)  # GLM53_SPEC_MTP_PREFILL=launch (M0)
+assert be.mtp_armed_ids(2) is t2 and be.mtp_armed_ids(0) is None
+del be.tpp
+be._mtp_pf = None
+assert be.mtp_armed_ids(0) is None  # (no TP prefill, nothing armed)
+
+# StackBackend.prepare_prefill's continuation grid: the TP prefill's start alignment (its SDPA q tile), and the
+# pooled-key page (128) with sparse_dsa layers -- a 64-aligned start would fail TPPrefill.write_inputs
+assert PT.KPOOL * PT.POOL_PAGE == 128
+os.environ["GLM53_STACK_PREFILL"] = "tp"
+for dsa, q, want in ((True, 64, 128), (False, 64, 64), (True, 256, 256)):
+    fake = mock.MagicMock(start_align=q, sio=None, layers=[])
+    fake.has_dsa.return_value = dsa
+    be = object.__new__(SM.StackBackend)
+    be.tpp, be.counters = None, {}  # (kda_checkpoint_in_replay: a property on the env knob, off here)
+    be._prep_dram = lambda stage: None
+    be._compile_groups = lambda: None
+    with mock.patch.object(PT, "TPPrefill", lambda backend, kv, buckets: fake):
+        be.prepare_prefill(SimpleNamespace())
+    assert be.continuation_align == want, (dsa, q, be.continuation_align)
+print("MM_BACKEND_OK")
+"""
+
+
 def test_served_spec_image_requests_speculate():
     """an image request (the multimodal class) speculates: its MTP-cache fill is armed and the generator points the
     fill's image positions at the staged feature rows (Glm53Generator._mm_stage through mtp_armed_ids) -- MTP position
@@ -4778,18 +4866,40 @@ def test_served_spec_image_requests_speculate():
     a1[: lo + n_img - 129] = [VOCAB + j for j in range(1, 24)]  # positions 128 .. 150 read rows 129 .. 151
     assert backend.mtp_spans[spans:] == [(0, 128, a0), (128, 71, a1)] and ad.spec_stats["seeds"] == 2
     ad.release_request(0)
+    # the same prompt in two engine chunks [0, 150) / [150, 200) (next_token_ids): the first call holds at 128, inside
+    # the image -- its last fill row reads the row at 128 (passed with the call, staged behind the chunk's), and the
+    # resumed call [128, 200) fills from 128 on: the same fill ids as one call
+    table = _table([_blocks(1, 400)], B)
+    stages, spans = len(backend.mm_stages), len(backend.mtp_spans)
+    vocab, ad.vocab_size = ad.vocab_size, IMAGE_TOKEN_ID + 1  # (the model's vocabulary holds the placeholder id: the
+    # held next token, an image row, is embedded -- the mock's VOCAB would drop it in mtp_fill_ids)
+    ad.prefill_forward(_history([img[:151]]), page_table=table[:1], kv_cache=kv, prompt_lens=[150], start_pos=[0],
+                       empty_slots=[0], sampling_params=None, next_token_ids=torch.tensor([img[150]]),
+                       **_items(lo, n_img, fill=1.0))  # fmt: skip
+    out, _ = ad.prefill_forward(_history([img]), page_table=table[:1], kv_cache=kv, prompt_lens=[200], start_pos=[150],
+                                empty_slots=[0], sampling_params=_greedy(1), next_token_ids=torch.tensor([-1]),
+                                **_items(lo, n_img, fill=1.0))  # fmt: skip
+    assert kv.state[ad._alias[0]] == _ledger(img, lo, lo + n_img) and ad._no_spec == set()
+    assert [int(r.shape[0]) for _, r in backend.mm_stages[stages:]] == [9, 24]
+    assert backend.mtp_spans[spans:] == [(0, 128, a0), (128, 71, a1)] and ad.mm_stats["held"] == 1
+    ad.vocab_size = vocab
+    ad.release_request(0)
     # a text request on the multimodal class (pixel_values=[None]): armed, seeded, speculates
     text = _prompt(100, 4)
     table = _table([_blocks(2, 400)], B)
     out, _ = ad.prefill_forward(_history([text]), page_table=table[:1], kv_cache=kv, prompt_lens=[100], start_pos=[0],
                                 empty_slots=[0], sampling_params=_greedy(1), pixel_values=[None], image_grid_thw=[None],
                                 mm_placeholder_offsets=[None], mm_placeholder_lengths=[None])  # fmt: skip
-    assert ad._no_spec == set() and backend.mtp_spans[-1] == (0, 99, list(text[1:100])) and ad.spec_stats["seeds"] == 3
+    assert ad._no_spec == set() and backend.mtp_spans[-1] == (0, 99, list(text[1:100])) and ad.spec_stats["seeds"] == 4
     ids = ad.decode_forward(torch.tensor([[int(out[0, 0])], [0], [0], [0]]), torch.tensor([100, -1, -1, -1]),
                             page_table=table, kv_cache=kv, sampling_params=_greedy(B))  # fmt: skip
     do = ad.propose_draft_tokens(K, *_block({0: ([int(ids[0, 0])], 101)}, K))
     assert do.num_valid.tolist() == [K, 0, 0, 0] and ad.spec_stats["enters"] == 2
     ad.release_request(0)
+    # the real backend's side (a child with a stub ttnn): StackBackend.mtp_armed_ids per fill mode, and the continuation
+    # grid prepare_prefill sets (the pooled-key page with sparse_dsa)
+    _stub_child(_MM_BACKEND_CHILD, "MM_BACKEND_OK")
+    assert "ttnn" not in sys.modules
     assert "ttnn" not in sys.modules and "vllm" not in sys.modules
 
 

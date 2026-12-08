@@ -315,7 +315,7 @@ def spec_multi_gate(live, bases, speculable: dict, no_spec, room: bool, *, parti
     v1 (``partial`` False: batch 2's fixed G): the live generator slots are exactly the G group bases. ``partial`` (the
     backend's Glm53Generator.spec_partial_groups(): an inactive group's verify rows skipped on device, a joining group
     seeded alone): any non-empty subset of the bases. Either way every speculating slot is speculable (greedy, or
-    sampled under spec_ids_are_sampled) and allowed (not in ``no_spec``: a prefix-attached / failed image request), and every
+    sampled under spec_ids_are_sampled) and allowed (not in ``no_spec``: a prefix-attached (without MTP snapshots) / failed image request), and every
     user's next step fits (``room``: GLM53_SPEC_MAX_CTX); a live slot off the bases declines the step for everyone (one
     launch serves every live row). ``idle`` (partial only, GLM53_SPEC_THROUGH_PREFILL): live slots that do not decode
     (a request mid-prefill) -- they stay out of the speculation, each on a base (its group inactive), and the others
@@ -1710,7 +1710,8 @@ class GLM53StackForCausalLM:
 
     model_capabilities = {
         # MODEL_CAPABILITIES.md:56-59 scheduling flags: a prompt split across engine steps resumes through the
-        # generator's continuation chunks (64-aligned, 128 with the TP prefill's SDPA: ``continuation_align``)
+        # generator's continuation chunks (64-aligned; 128 with the TP prefill: its SDPA q tile and, with sparse_dsa, the
+        # pooled-key page: ``continuation_align``)
         "supports_chunked_prefill": True,
         # GLM53_STACK_PREFIX=1: vLLM's prefix cache, its hits confirmed against the device snapshots (StackPrefixCache)
         "supports_prefix_caching": PREFIX_CACHE,
@@ -1742,7 +1743,8 @@ class GLM53StackForCausalLM:
         # (decode_forward(defer_device_sampling=True) + sample_deferred_decode; SPEC_DECODE_CONTRACT.md 4j)
         "supports_spec_device_mask": SPEC_DEVICE_MASK,
         # MODEL_CAPABILITIES.md: prefill_forward takes next_token_ids (an intermediate chunk's next prompt token) -- the
-        # MTP fill of the chunk's last row (mtp_fill_ids)
+        # MTP fill of the chunk's last row (mtp_fill_ids); the multimodal class declares it always (_mm_plan: an image
+        # prompt's intermediate chunks are known and held on the grid)
         "prefill_next_token_ids": SPEC,
     }
 
@@ -2036,11 +2038,55 @@ class GLM53StackForCausalLM:
                                          sampling_params, **kwargs)  # fmt: skip
 
     @staticmethod
-    def _vision_rows(tokens: torch.Tensor, ends: list) -> set:
-        """the rows of a prefill call whose history through their chunk end holds image (or video frame) tokens"""
+    def _image_rows(tokens: torch.Tensor, ends: list, kwargs: dict) -> set:
+        """the rows of a prefill call that belong to an image request: image (or video frame) tokens in the history
+        through the chunk end, or image / video items from the plugin (an image prompt's text-only leading chunks)"""
         from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID
 
-        return {i for i in range(int(tokens.shape[0])) if bool((tokens[i, : int(ends[i])] == IMAGE_TOKEN_ID).any())}
+        out = set()
+        for i in range(int(tokens.shape[0])):
+            if bool((tokens[i, : int(ends[i])] == IMAGE_TOKEN_ID).any()):
+                out.add(i)
+                continue
+            for key in ("pixel_values", "pixel_values_videos"):
+                v = kwargs.get(key)
+                r = v[i] if isinstance(v, (list, tuple)) and i < len(v) else None
+                if r is not None and not (isinstance(r, (list, tuple)) and all(x is None for x in r)):
+                    out.add(i)
+                    break
+        return out
+
+    def _prefill_idle(self, plan: dict, tokens, page_table, kv_cache, enable_trace, prompt_lens, starts, slots,
+                      next_ids):  # fmt: skip
+        """_mm_plan's idle rows (an image request's whole intermediate chunk held: nothing on the grid past the slot's
+        length) stay out of the call: the other rows run as a call of their own with their part of the plan; the idle
+        rows' heads are zeros (an intermediate chunk's head is discarded: such a call is host-sampled)"""
+        B = int(tokens.shape[0])
+        keep = [i for i in range(B) if i not in plan["idle"]]
+        out = None
+        if keep:
+            m = {i: k for k, i in enumerate(keep)}
+            part = dict(starts=[plan["starts"][i] for i in keep], ends=[plan["ends"][i] for i in keep],
+                        held={m[i]: t for i, t in plan["held"].items() if i in m},
+                        rows={m[i]: r for i, r in plan["rows"].items() if i in m},
+                        failed={m[i] for i in plan["failed"] if i in m},
+                        vision={m[i] for i in plan["vision"] if i in m}, idle=set())  # fmt: skip
+            out = self._prefill_forward(
+                tokens[keep],
+                torch.as_tensor(page_table)[keep],
+                kv_cache,
+                enable_trace,
+                [prompt_lens[i] for i in keep],
+                [starts[i] for i in keep],
+                [slots[i] for i in keep],
+                None,
+                _mm_plan_given=part,
+                **({} if next_ids is None else {"next_token_ids": [next_ids[i] for i in keep]}),
+            )
+        full = torch.zeros(B, 1, int(out.shape[-1]) if out is not None else int(self.vocab_size))
+        if out is not None:
+            full[keep] = out
+        return full
 
     def _hit_rows(self, tokens, start_pos, empty_slots, kv_cache) -> dict:
         """a prefill call's NEW requests admitted at start > 0 (``_admit``'s rule: a plugin slot whose generator slot
@@ -2108,12 +2154,13 @@ class GLM53StackForCausalLM:
         # [start, P) with the snapshot at P, an inner call of this method), then continue the rows below at P;
         # GLM53_STACK_PREFIX_CUT: no split -- the chunk runs whole and its pass writes the snapshot at P (plan's cuts)
         inner = bool(kwargs.pop("_exact_inner", False))
+        given = kwargs.pop("_mm_plan_given", None)  # (_prefill_idle's call for the rows that run: the plan is made)
         cuts = {}
-        if self.prefix is not None and self.prefix.exact and not inner:
+        if self.prefix is not None and self.prefix.exact and not inner and given is None:
             # (the multimodal class: every call carries the image kwargs -- a text batch arrives with pixel_values=[None]
-            # * B -- so only the rows that hold image tokens skip the split: the inner head-less call carries no image
-            # input, and image requests never snapshot)
-            skip = self._vision_rows(tokens, ends) if mm else ()
+            # * B -- so only image requests' rows skip the split: the inner head-less call carries no image input,
+            # image requests never snapshot, and their intermediate chunks are held on the grid by _mm_plan)
+            skip = self._image_rows(tokens, ends, kwargs) if mm else ()
             split = self.prefix.exact_splits(starts, ends, skip=skip) if page_table is not None else {}
             if split and self.prefix.cut:
                 cuts = split
@@ -2129,7 +2176,17 @@ class GLM53StackForCausalLM:
         # kept on the grid (an intermediate chunk's off-grid tail held for its next chunk, which resumes at the slot's
         # length), an off-grid continuation otherwise re-run from position 0, the rows of failed image requests; the
         # text class never gets here with one
-        plan = self._mm_plan(tokens, starts, ends, slots, kwargs, next_ids) if mm else None
+        plan = (
+            given
+            if given is not None
+            else (
+                self._mm_plan(tokens, starts, ends, slots, kwargs, next_ids, host=sampling_params is None)
+                if mm
+                else None
+            )
+        )
+        if plan is not None and plan["idle"]:
+            return self._prefill_idle(plan, tokens, page_table, kv_cache, enable_trace, ends, starts, slots, next_ids)
         gen_starts = starts if plan is None else plan["starts"]
         if plan is not None and plan["held"]:  # (the held rows' chunk ends and MTP-fill next tokens)
             ends = list(plan["ends"])
@@ -2523,7 +2580,8 @@ class GLM53StackForCausalLM:
         would lack rows never speculates (its steps decline: plain decode) --
           a prefix-cache attach (GLM53_STACK_PREFIX: ``prefix_attach``) -- its [0, start) came from a snapshot entry
             and vLLM's shared blocks; the MTP cache (private to generator slot 0) never saw those positions for it;
-          a failed image request (``failed``: _mm_plan's rows whose image input failed) -- its chunks ran as text;
+          a failed image request (``failed``: _mm_plan's rows whose image input failed) -- its chunks ran as text and
+            its head returns the stop token (_mm_failed_rows): it never decodes;
         a fresh request (generator start 0) clears its slot's verdict, a continuation keeps it. An image request
         speculates: the generator points its MTP fill's image positions at the staged feature rows (_mm_stage)."""
         # GLM53_SPEC_SNAPSHOT_MTP (StackBackend.snapshot_has_mtp, F20): the snapshots carry the MTP layer's state, so an
@@ -3536,9 +3594,11 @@ def declare_multimodal_class(api=None):
     prefix), the items whose rows meet this chunk encoded once each (``mm_encoder``: ``DeviceVisionEncoder``; the
     features cached by vLLM's identifier across the request's chunks and identical images), the chunk's rows handed to
     the generator as ``mm_rows`` -> the stack's extra embedding rows (``Glm53Generator._mm_stage``, GLM53_STACK_MM=1, set
-    by this class's construction). An off-grid continuation (the plugin leaves an image prompt's chunk ends where vLLM
-    put them) re-runs the request from position 0 in its slot; a request whose image input fails (an encoder error, a
-    video: images only) ends on a stop token while the engine and the other rows go on.
+    by this class's construction). The plugin leaves an image prompt's chunk ends where vLLM put them: an intermediate
+    chunk (the plugin's ``next_token_ids``) runs to the backend's chunk grid and holds its off-grid tail for the
+    request's next chunk, which resumes at the slot's length; any other off-grid continuation re-runs the request from
+    position 0 in its slot (``_mm_plan``). A request whose image input fails (an encoder error, a video: images only)
+    ends on a stop token while the engine and the other rows go on.
 
     ``api``: ``_vllm_multimodal_api()`` (the class gains ``SupportsMultiModal`` and the processor registration, which
     is what makes ``vllm serve`` accept ``image_url`` content) or None (the same flags on a plain subclass)."""
@@ -3553,6 +3613,8 @@ def declare_multimodal_class(api=None):
         supports_mm_device_do_normalize = False
         requires_raw_input_tokens = False
         mm_encoder = None  # the image encoder (initialize_vllm_model: make_mm_encoder)
+        # (the plugin's next_token_ids mark an intermediate chunk: _mm_plan holds an image prompt's on the grid)
+        model_capabilities = {**GLM53StackForCausalLM.model_capabilities, "prefill_next_token_ids": True}
 
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
@@ -3568,11 +3630,13 @@ def declare_multimodal_class(api=None):
                 raise ValueError(f"{MM_CACHE_ENV}={mb}: the image feature cache bound must be >= 0 MB")
             self._feat_bytes_cap = int(mb * 2**20)
             self._mm_failed: set = set()  # generator slots of image requests that failed (their chunks run as text)
+            # generator slot -> the end vLLM gave its held chunk (the next chunk's start): _mm_plan resumes there only
+            self._held: dict = {}
             self.mm_stats = dict(items_encoded=0, cache_hits=0, content_hits=0, evicted=0, rows_staged=0, restarts=0,
-                                 held=0, resumes=0, failed=0, encode_s=0.0)  # fmt: skip
+                                 held=0, idle=0, resumes=0, failed=0, encode_s=0.0)  # fmt: skip
 
         def allocate_kv_cache(self, shape, dtype, num_layers: int):
-            self._mm_failed = set()
+            self._mm_failed, self._held = set(), {}
             return super().allocate_kv_cache(shape, dtype, num_layers)
 
         def release_request(self, slot: int) -> None:
@@ -3580,6 +3644,7 @@ def declare_multimodal_class(api=None):
             super().release_request(slot)  # (raises before any change while a step is held)
             if g is not None:
                 self._mm_failed.discard(g)
+                self._held.pop(g, None)
 
         @classmethod
         def initialize_vllm_model(cls, hf_config, mesh_device, max_batch_size: int, max_seq_len: int, *a, **kw):
@@ -3600,55 +3665,54 @@ def declare_multimodal_class(api=None):
             return model
 
         def _mm_plan(self, tokens: torch.Tensor, starts: list, ends: list, slots: list, kwargs: dict,
-                     next_ids=None) -> dict:  # fmt: skip
+                     next_ids=None, host: bool = True) -> dict:  # fmt: skip
             """The multimodal side of one prefill call (``tokens [B, T]`` = every row's history from 0, row i's chunk
             [starts[i], ends[i])): {"starts" / "ends": the generator's chunk starts / ends, "held": {row: the next
-            token} of the rows whose end was moved, "rows": {row: (positions [m] absolute, rows [m, 4096] bf16)},
-            "failed": rows whose request failed, "vision": rows holding vision tokens (+ the failed ones): the prefix
-            cache neither attaches nor snapshots them}. The plugin leaves an image prompt's chunk ends where vLLM put
-            them (before an image item, at the token budget: 8,256 on the 1M profile), and the slot's state resumes
-            only at a multiple of the backend's continuation_align (128 with the TP prefill's sparse_dsa pages):
-            - An intermediate chunk (``next_ids[i]`` >= 0: the plugin's prefill_next_token_ids) of an image request
-              runs to its last position on the backend's chunk grid (prefill_chunk_tokens, the largest bucket: one
-              bucket per 8,192 tokens, as the plugin's alignment gives a text prompt) when that lies past its start,
-              else to its last continuation_align position: the tail is held (vLLM counts it computed; nothing reads it
-              before this request's next chunk; less than one chunk) and runs at the head of the next chunk, which
-              resumes at the slot's length.
+            token} of the rows whose end was moved, "idle": rows that run nothing this call (_prefill_idle), "rows":
+            {row: (positions [m] absolute, rows [m, 4096] bf16)}, "failed": rows whose request failed, "vision": the
+            image requests' rows (``_image_rows``, + the failed ones): the prefix cache neither attaches nor snapshots
+            them}. The plugin leaves an image prompt's chunk ends where vLLM put them (before an image item, at the token
+            budget: 8,256 on the 1M profile), and the slot's state resumes only at a multiple of the backend's
+            continuation_align (128 with the TP prefill: its SDPA q tile and, with sparse_dsa, the pooled-key page):
+            - An image request's intermediate chunk (``next_ids[i]`` >= 0: the plugin's prefill_next_token_ids, which
+              this class declares) runs to its last position on the backend's chunk grid (prefill_chunk_tokens, the TP
+              prefill's largest bucket: 8,192 on the 1M profile, as the plugin's alignment gives a text prompt) when
+              that lies past its start, else to its last continuation_align position, never past the backend's
+              prefill_resume_max: the tail is held (vLLM counts it computed; nothing reads it before this request's next
+              chunk) and runs at the head of the next chunk, which resumes at the slot's length (``_held``: only a
+              chunk starting at the held one's end resumes). A host-sampled call's chunk with no such position past its
+              start (a short chunk after a resume) is held whole: the row is idle this call.
             - Another off-grid continuation cannot resume the slot's state: the row re-runs [0, end) from position 0 in
               its own slot (the history is in ``tokens``; the earlier images come from the feature cache), wherever the
-              cut lies, an image item included.
+              cut lies, an image item included -- e.g. a short first chunk below the grid (a few tokens again).
             - GLM53_STACK_PREFIX: a NEW image request admitted at start > 0 (a prefix hit; never confirmed, as
               ``confirm`` refuses mm items) re-runs [0, end) from 0 too, so every image row before the start is staged.
             - Image rows: every image item whose prompt rows (``feature_rows`` on the row's prefix) meet the chunk is
-              encoded once per item (``_mm_features``: cached) and its rows inside the chunk staged (M1).
+              encoded once per item (``_mm_features``: cached) and its rows inside the chunk staged (M1), plus the row
+              at the chunk's end when it is an image row (the MTP fill's last row reads it: Glm53Generator._mm_stage).
             - A row whose image input fails (an encoder error, a video, no encoder, no extra rows, inconsistent items)
               fails ITS request, not the engine: the chunk runs as text (its slot stays consistent) and the head
               returns a stop token (``_mm_failed_rows``); its later chunks do the same until the request is released."""
-            from models.demos.glm53_flash.tt.mm_inputs import (
-                IMAGE_TOKEN_ID,
-                feature_rows,
-                items_in_range,
-                mm_items,
-                mm_present,
-            )
+            from models.demos.glm53_flash.tt.mm_inputs import feature_rows, items_in_range, mm_items, mm_present
 
             align = int(getattr(self.gen.backend, "continuation_align", 1) or 1)
             grid = int(getattr(self.gen.backend, "prefill_chunk_tokens", 0) or 0)  # (the largest prefill bucket)
+            rfn = getattr(self.gen.backend, "prefill_resume_max", None)
+            rmax = rfn() if callable(rfn) else None  # (F27: the last start a prefill chunk can take)
+            rcap = int(rmax) // align * align if isinstance(rmax, int) else None
             present = mm_present(kwargs)  # (a text batch on this class arrives with pixel_values=[None] * B)
             alive = set(self.gen.live_slots(self.kv_cache))
             live = alive if self.prefix is not None else None
             b = self.gen._binding(self.kv_cache)
-            gen_starts, gen_ends, held = list(starts), list(ends), {}
-            out, failed, vision = {}, set(), set()
+            vision = self._image_rows(tokens, ends, kwargs)
+            gen_starts, gen_ends, held, idle = list(starts), list(ends), {}, set()
+            out, failed = {}, set()
             for i in range(int(tokens.shape[0])):
                 s, e = starts[i], ends[i]
                 g = self._alias[slots[i]]
-                if bool((tokens[i, :e] == IMAGE_TOKEN_ID).any()):  # (video frames use the same id)
-                    vision.add(i)
-                n_cached = int(b.slots[g].seq_len) if g in alive else -1
-                if (i in vision and s > 0 and n_cached > 0 and n_cached % align == 0
-                        and 0 < s - n_cached < max(align, grid)):  # fmt: skip
-                    gen_starts[i] = n_cached  # the previous chunk's held tail runs first
+                was = self._held.pop(g, None) if g in alive else None
+                if s > 0 and was == s:
+                    gen_starts[i] = int(b.slots[g].seq_len)  # the held tail runs first
                     self.mm_stats["resumes"] += 1
                 elif s > 0 and s % align:
                     gen_starts[i] = 0
@@ -3664,10 +3728,18 @@ def declare_multimodal_class(api=None):
                         f"GLM53 stack MM: plugin slot {slots[i]}: a new image request admitted with [0, {s}) cached: "
                         "prefilled from 0 (image requests take no prefix hit)"
                     )
-                cut = e - e % grid if grid > align and e - e % grid > gen_starts[i] else e - e % align
-                if i in vision and next_ids is not None and int(next_ids[i]) >= 0 and gen_starts[i] < cut < e:
-                    gen_ends[i], held[i], e = cut, int(tokens[i, cut]), cut  # the tail [cut, end) runs next
-                    self.mm_stats["held"] += 1
+                if i in vision and next_ids is not None and int(next_ids[i]) >= 0:  # an intermediate chunk
+                    cut = e - e % grid if grid > align and e - e % grid > gen_starts[i] else e - e % align
+                    cut = cut if rcap is None else min(cut, rcap)
+                    if gen_starts[i] < cut < e:
+                        gen_ends[i], held[i], e = cut, int(tokens[i, cut]), cut  # the tail [cut, end) runs next
+                        self._held[g] = ends[i]
+                        self.mm_stats["held"] += 1
+                    elif cut < e and gen_starts[i] > 0 and host:  # nothing on the grid past the start: wait whole
+                        idle.add(i)
+                        self._held[g] = ends[i]
+                        self.mm_stats["idle"] += 1
+                        continue
                 if s > 0 and g in self._mm_failed:
                     failed.add(i)
                     continue
@@ -3686,10 +3758,12 @@ def declare_multimodal_class(api=None):
                 if rows_i is not None:
                     out[i] = rows_i
                     self.mm_stats["rows_staged"] += int(rows_i[0].numel())
-            return dict(starts=gen_starts, ends=gen_ends, held=held, rows=out, failed=failed, vision=vision | failed)
+            return dict(starts=gen_starts, ends=gen_ends, held=held, idle=idle, rows=out, failed=failed,
+                        vision=vision | failed)  # fmt: skip
 
         def _mm_row(self, tokens, i: int, start: int, end: int, kwargs: dict, fns) -> tuple | None:
-            """row i's (positions, rows) inside [start, end), or None (no image row there)"""
+            """row i's (positions, rows) inside [start, end], or None (no image row there): the row at ``end`` (the
+            next chunk's first position, in the history when this call holds a tail) for the MTP fill's last row"""
             feature_rows, items_in_range, mm_items = fns
             items = mm_items(kwargs, i)
             if not items:
@@ -3699,8 +3773,9 @@ def declare_multimodal_class(api=None):
                 raise NotImplementedError(f"{kinds} items: the stack adapter serves images only")
             if int(getattr(self.gen.backend, "mm_extra_rows", 0) or 0) <= 0:
                 raise NotImplementedError(f"image input needs the stack's extra embedding rows ({MM_ENV}=1)")
-            rows = feature_rows(tokens[i, :end], items)
-            need = items_in_range(rows, start, end)
+            hi = min(int(end) + 1, int(tokens.shape[1]))
+            rows = feature_rows(tokens[i, :hi], items)
+            need = items_in_range(rows, start, hi)
             if not need:
                 return None
             if self.mm_encoder is None:
@@ -3711,7 +3786,7 @@ def declare_multimodal_class(api=None):
                 feats = self._mm_features(items[k], ids[k] if k < len(ids) else None)
                 r = rows[k]
                 f = feats[: int(r.numel())]  # an item the prefix cuts: its rows so far
-                sel = (r >= start) & (r < end)
+                sel = (r >= start) & (r < hi)
                 pos.append(r[sel])
                 vals.append(f[sel])
             p_, v_ = torch.cat(pos).to(torch.int64), torch.cat(vals).to(torch.bfloat16)

@@ -414,10 +414,16 @@ class ModelBackend(ABC):
     prefill_state_io: bool = False
 
     # ---- prompt-supplied input rows (image features; StackBackend under GLM53_STACK_MM=1): the embedding table carries
-    # `mm_extra_rows` rows after the vocabulary. Before a chunk with image positions the generator stages that chunk's
-    # rows there (stage_mm_rows) and gives those positions the ids first, first + 1, ...: the chunk's own embedding
-    # lookup reads them, so the prefill programs and traces are the text ones. 0 = none (image rows are refused).
+    # `mm_extra_rows` rows after the vocabulary. Before a chunk with image positions (or, with the MTP-cache fill armed,
+    # a chunk whose last fill row reads an image row: _mm_stage) the generator stages those rows there (stage_mm_rows)
+    # and gives those positions the ids first, first + 1, ...: the chunk's own embedding lookup reads them, so the
+    # prefill programs and traces are the text ones. 0 = none (image rows are refused).
     mm_extra_rows: int = 0
+
+    def mtp_armed_ids(self, slot: int) -> Optional[torch.Tensor]:
+        """the ids the MTP-cache fill armed for `slot` reads (mutable: _mm_stage points its image positions at the
+        staged extra rows), or None: no fill armed for that slot (the default: a backend without an MTP drafter)"""
+        return None
 
     def stage_mm_rows(self, rows: torch.Tensor) -> int:
         """Write `rows` [m, hidden] (m <= mm_extra_rows; bf16 values) into the extra embedding rows, ordered behind
@@ -2423,8 +2429,10 @@ class Glm53Generator(_ReadinessGenerator):
         return result[..., : self.backend.vocab_size].reshape(1, -1)
 
     def _mm_rows(self, mm: Optional[tuple], start: int, n: int) -> Optional[tuple]:
-        """A prompt's image rows (positions [m], rows [m, hidden]) checked and cut to [start, start + n): None when
-        none falls inside (the call is plain text)"""
+        """A prompt's image rows (positions [m], rows [m, hidden]) checked and cut to [start, start + n]: None when
+        none falls inside (the call is plain text). The row at start + n (the next call's first position) is kept for
+        the MTP-cache fill's last row only (_mm_stage stages it when a fill is armed; the chunk's lookup never reads
+        it)."""
         if mm is None:
             return None
         pos, rows = mm
@@ -2434,7 +2442,7 @@ class Glm53Generator(_ReadinessGenerator):
             raise ValueError(f"image rows {tuple(rows.shape)} for {int(pos.numel())} positions: one [hidden] row each")
         if pos.numel() > 1 and not bool((pos[1:] > pos[:-1]).all()):
             raise ValueError("image row positions must ascend (distinct, in prompt order)")
-        keep = (pos >= int(start)) & (pos < int(start) + int(n))
+        keep = (pos >= int(start)) & (pos <= int(start) + int(n))
         if not bool(keep.any()):
             return None
         if int(getattr(self.backend, "mm_extra_rows", 0) or 0) <= 0:
@@ -2448,12 +2456,12 @@ class Glm53Generator(_ReadinessGenerator):
         The MTP-cache fill armed for `slot` (the backend's mtp_armed_ids: the speculating request's ids; MTP position p
         embeds the token at p + 1) reads the same table in the chunk's replay: its image positions take the same
         staged ids, so the MTP rows embed the feature rows, not the placeholder. The chunk's last fill row takes the
-        token at start + n_valid (the next planned chunk's first): when that is an image row too, its row is staged
-        behind the chunk's (one more extra row) and the fill's id points at it."""
+        token at start + n_valid (the next planned chunk's first, or the next call's: _mm_rows keeps that row): when
+        that is an image row, its row is staged behind the chunk's (one more extra row) and the fill's id points at
+        it. With the extra rows full, that one row keeps the placeholder's embedding (draft quality only)."""
         pos, rows = mm
         sel = torch.nonzero((pos >= start) & (pos < start + n_valid)).reshape(-1)
-        armed = getattr(self.backend, "mtp_armed_ids", None)
-        fill = armed(int(slot)) if slot is not None and callable(armed) else None
+        fill = self.backend.mtp_armed_ids(int(slot)) if slot is not None else None
         nxt = torch.nonzero(pos == start + n_valid).reshape(-1) if fill is not None else sel[:0]
         cap = int(self.backend.mm_extra_rows)
         if int(sel.numel()) > cap:
@@ -3927,8 +3935,9 @@ class Glm53Generator(_ReadinessGenerator):
                     mm=None) -> None:  # fmt: skip
         """generate_batch(spec_k=K)'s preconditions (the backend's speculative step serves ONE greedy user in slot 0)"""
         why = []
-        if mm is not None and any(m is not None for m in mm):  # (the MTP-cache fill embeds token ids, not image rows)
-            why.append("a text prompt (no image rows: the MTP-cache prefill embeds the placeholder ids)")
+        if mm is not None and any(m is not None for m in mm):  # (generate_batch(spec_k) is validated on text prompts;
+            # the served adapter's image requests speculate: _mm_stage points their MTP fill at the staged rows)
+            why.append("a text prompt (image prompts are not validated with spec_k on generate_batch)")
         if self.spec_k_max() != K:
             why.append(
                 f"the backend's speculative step with K = {K} (GLM53_SPEC_K; the backend has {self.spec_k_max()})"
