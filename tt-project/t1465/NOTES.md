@@ -4,6 +4,27 @@ Order o569 (message id 3774). Rows only: no code, no default changes (`no_push`)
 Rule addendum, written before any clip: `/home/smarton/fasth3/private/flash/RULE-add-1465.txt`
 (sha256 710441ad413550be6bff9d1ad9e7f0675a697be88724b82116ae0636747f4513).
 
+## State at the hand-off of run 5396 (12-07 18:50 PST)
+
+- Served job **729** (chain `pan1`) hung at load and left 0 clips: started 18:28:31 PST, no output after the first four
+  permute kernels compiled (3 s after the mesh opened, at the first device program, before the `pin staging` line), ended
+  by the broker's hang detector at 18:34:01 PST (status `hung`, exit 130, 341.3 s). The broker then held the device and
+  reset the mesh itself (hold 741, health-gate 742, fabric-check 743, recovered 18:36:34 PST). Log:
+  `/var/log/tt-device-broker/2026-12-08_020210_729.log`; our side: `/home/smarton/fasth3/data/t1465/out/hffm4/run.last.log`.
+- Cause, as far as it can be shown: not the rig. The next job in the line, 733 of task 1466, used the same build
+  (`worktrees/t1442-build` through the `t1140-land` link), the same upscaler load and compiled the same four permute
+  kernels cold (same hashes) in its own cache, went on and passed (exit 0, 391.3 s). All kernel compiles of 729 had
+  finished (last cache file 18:28:51 PST, no lock files). It reads as a one-off stall of the first device program of
+  that process; host load was about 70 then. Not known: why that program stalled.
+- Retry (one): chain **`pan2`**, same label `hffm4`, same plan, detached as `chain1465s2`
+  (`state/runs/5396/chain1465s2.{log,rc}`); it submitted broker job **746** at 18:46 PST (third in the line then).
+  `after1465.sh pan2 hffm4` runs detached as `post1465s2` and writes `post-served.done`. The old marker is kept as
+  `post-served.done.729`; `probe1465.sh` now names `pan2`. Jobs used: 2 of the task's 8 (729, 746).
+- If 746 hangs the same way: do not retry a third time on this rig. Quote its last 20 lines, and render the served clips
+  with task 1466's cache layout instead (its run script `t1466/run1466.sh` is the passing twin), or hand the cells
+  `served-pan-s42`, `served-pan-s43` back as not run.
+- Task 1463 was still running at 18:46 PST (land head 10155687b2b4): no port job yet.
+
 ## State at the hand-off of run 5380 (12-07 18:13 PST)
 
 1. Served side (update of 17:40 PST: start with the part that needs no final head).
