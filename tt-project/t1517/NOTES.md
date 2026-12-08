@@ -70,8 +70,8 @@
 - blx04 change ledger: entry 8199 (the data folder, ends 12-12).
 - `cmp1517.py` self-test on the reference's own rows: every row cosine 1.0, and the reference's next rows equal
   `x + (sigma_i - sigma_next) * v` with the sigma tables in the script (so the sign and the tables are right).
-- `post1517.sh` writes `/home/smarton/fasth3/data/t1517/rows/dev-vs-ref.{jsonl,txt}` and `rows/bf16-fK.{jsonl,txt}`; it is the
-  wait's `on_pass_cmd`, and it is safe to run again by hand.
+- `post1517.sh` writes `/home/smarton/fasth3/data/t1517/rows/dev-vs-ref.{jsonl,txt}` and `rows/bf16-fK.{jsonl,txt}`; the wake
+  runs it by hand as its first step (it is not an `on_pass_cmd`: the wake must judge the rows), and it is safe to run again.
 
 ### The wake's steps
 1. `cat tt-project/state/runs/5643/dump1517.rc; tail -3 tt-project/t1517/dump1517.log`; in the broker log
