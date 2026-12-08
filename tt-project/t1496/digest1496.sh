@@ -17,6 +17,6 @@ tail -8 $O/run.log 2>/dev/null | cut -c1-300
 Z=$(ls $O/zones.*.csv 2>/dev/null | tail -1)
 [ -z "$Z" ] && { echo "== no zone CSV in $O"; exit 3; }
 J=$(basename $Z | cut -d. -f2)
-echo "== $Z: $(wc -l < $Z) lines, T1496A rows $(grep -c 'T1496A' $Z), host load $(cut -d' ' -f1-3 /proc/loadavg)"
+echo "== $Z: $(wc -l < $Z) lines, T1496B rows $(grep -c 'T1496B' $Z), host load $(cut -d' ' -f1-3 /proc/loadavg)"
 $R/tt-project/harness/bin/fasth3-cpu $R/python_env/bin/python -I $T/reduce1496.py $O $J "$@" > $O/reduce.$J.stdout 2>&1
 echo "== reducer rc $? (whole text: $O/reduce.$J.txt)"; cut -c1-400 $O/reduce.$J.stdout | head -${DIGEST_LINES:-70}

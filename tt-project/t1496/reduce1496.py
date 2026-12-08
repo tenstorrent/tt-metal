@@ -82,9 +82,11 @@ def load_zones(path, chunk=4_000_000):
         c["risc"] = c.risc.str.strip()
         for k, n in c.groupby(["type", "name"]).size().items():
             names[k] = names.get(k, 0) + int(n)
-        d = c[(c.type == "TS_DATA") & c.name.str.startswith("T1496")]
+        # Row A comes out named <RISC>-KERNEL: its descriptor id collides with the kernel zone's in the name
+        # table (blx04 job 087: "5 id collisions"); the values are right (the 12 slots sum to the kernel zone).
+        d = c[(c.type == "TS_DATA") & (c.name.str.startswith("T1496") | c.name.str.endswith("-KERNEL"))]
         if len(d):
-            g = d.name.str[-1].map({"A": 0, "B": 1, "C": 2, "D": 3}).to_numpy()
+            g = d.name.str[-1].map({"L": 0, "A": 0, "B": 1, "C": 2, "D": 3}).to_numpy()
             v = num(d.v).astype(np.uint64)
             o = pd.DataFrame({"chip": num(d.chip), "rid": num(d.rid), "risc": d.risc.to_numpy()})
             f = [((v >> np.uint64(21 * i)) & np.uint64(SAT)).astype(np.int64) for i in range(3)]
