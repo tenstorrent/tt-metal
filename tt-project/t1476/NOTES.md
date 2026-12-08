@@ -265,3 +265,37 @@ from; then the dry run of the three check scripts on origin/ltx-rt under the wra
 - origin/ltx-rt reads 15bb9b9ec960 at 05:47 PST (74d30a3909cd is an ancestor, 2 commits behind at the time of read).
 - Next: (a) seed clone on the host (detached); (b) dry run of the three check scripts on origin/ltx-rt under the
   wrapper (detached, `tt-project/t1476/dry-run.sh`); (c) key list + probe; hand off `waiting`.
+
+### Run 5603, 05:50-06:00 PST: dry run PASSED, key list, probe (order (1) of the 05:33 PST update done)
+
+- Seed: `/mnt/raid/smarton/fasth3-checks/seed.git` on yyz2-d26u02, a full single-branch bare clone of ltx-rt from
+  public GitHub made on the host in about 22 s (no token, nothing through the relay), 729M, not shallow.
+- Dry run (`tt-project/t1476/dry-run.sh`, log `state/runs/5603/dry1476.log`, rc 0) of the three push test scripts on
+  origin/ltx-rt 15bb9b9ec960 under our wrapper, on yyz2-d26u02:
+  ltx-unit-tests 182 passed, 2 skipped (16 s); ltx-ref-tests 126 passed (18 s); h3-host-tests 752 passed, 3 skipped
+  (13 s). Same counts as blx04's own push of that head (`state/pushes/t1487-20261208-132259-2317947.log`), which
+  waited 973 s at the gate. Folder after it: 4.0G; /mnt/raid 21T, 4% used. Ledger entry 8147 covers the folder.
+- Checks env on the host: FastH3's key is 0c594e2e7d0528a0, the env already there. `checks.spill_install` stays unset.
+- Why FastH3 does not spill today: `delivery.checks_spill_hosts` is `[]` (an empty project list turns spill off), and
+  all four push checks start with a path of blx04 (`checkspill.host_path` keeps such a check local).
+- Keys for the coordinator to set (I do not edit project.json; checked with `push.check_list` and
+  `checkspill.spillable`: checks 2-4 spill, check 1 stays on blx04):
+  1. `ttp config FastH3 delivery.push_checks '["/home/smarton/fasth3/tt-metal/tt-project/harness/checks/push-branch-code-only.sh", {"pytest": true, "run": "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/ltx-unit-tests.sh"}, {"pytest": true, "run": "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/ltx-ref-tests.sh"}, {"if_exists": "models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py", "pytest": true, "run": "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/h3-host-tests.sh"}]'`
+  2. `ttp config FastH3 checks.spill_wrap_cmd /mnt/raid/smarton/fasth3-checks/bin/fasth3-checks-wrap`
+  3. `ttp config FastH3 checks.spill_pre_cmd /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-checks-spill-pre`
+  4. `ttp config FastH3 delivery.checks_seed '{"yyz2-d26u02": "/mnt/raid/smarton/fasth3-checks/seed.git"}'`
+  5. `ttp config FastH3 delivery.checks_spill_hosts '["yyz2-d26u02"]'` (last: it is the switch)
+  6. optional: `ttp config FastH3 delivery.checks_spill_exclude '["blx06"]'` (the account pool's only host; the
+     account's `checks.no_spill_hosts` bans it already).
+- Undo: `ttp config FastH3 delivery.checks_spill_hosts '[]'` turns the spill off. Full undo: push_checks back to
+  the absolute paths, `ttp config FastH3 <key> ''` for keys 2-4 and 6, then ledger 8147's undo for the folder.
+- Probe: `tt-project/harness/bin/fasth3-checks-spill-ready` (harness commit 7fc0e6aa, test in
+  `bin/tests/test_fasth3_checks_spill.py`, 9 passed): exit 0 once keys 1, 2, 3 and 5 are set, else 1.
+- Code read (subagent, cites in the run's hand-off): a spilled pytest check gets no plugin and no report file; the
+  verdict is the exit code. The checks env's bin is first on PATH there but the scripts call their own python by
+  absolute path. With spill tried first (default) the run's claim is a bare slot with no test workers and no load
+  gate, so check 1 does not wait at blx04's gate. Not proven by a run yet.
+- NEXT (after the probe passes): spec steps 4-5. `ttp checks --spill-probe yyz2-d26u02`; one real
+  `ttp checks --target origin/ltx-rt` on `t1463-land` (ddc859a8060c at the last read; re-read it) and compare test
+  ids and pass counts with its last blx04 pass; a second run started while blx04's load is over 32 must start
+  within 5 minutes; then the note `CHECKS spill: <host>, <what moved>, <undo>` and the note to Quad if not sent.
