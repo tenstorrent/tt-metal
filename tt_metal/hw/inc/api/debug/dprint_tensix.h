@@ -329,14 +329,12 @@ inline void dprint_tensix_dest_row(DataFormat data_format, uint32_t row) {
 // that rendezvous, so keeping pack off DEST is the caller's responsibility, and the acquire-to-commit
 // window is what provides it: math owns DEST there and pack is still waiting on it. Called outside
 // that window, this races an in-flight pack.
-// With unpack-to-dest there is no rendezvous: math's tile_regs_acquire waits for unpack's tile_regs_commit, so math
-// would never reach its half. Math instead waits on the RISC until unpack has posted the section (UNPACK_MATH), which
-// unpack does only after its DEST writes have drained.
+// With unpack-to-dest, call it after tile_regs_return<MATH, UNPACK>(), and there is no rendezvous: unpack writes DEST
+// only inside a loan, and the return gives the section back to math once unpack's DEST writes have drained.
 inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
     if constexpr (UnpackToDestEn) {
-        // The sync retires the previous section's UNPACK_MATH get, so a nonzero count is this section's post.
+        // The return's wait is a Tensix instruction the math RISC runs ahead of; the sync retires it.
         MATH(ckernel::tensix_sync());
-        MATH(_llk_sync_spin_until_posted_(semaphore::UNPACK_MATH));
     } else {
         UNPACK(ckernel::dbg_thread_halt<ckernel::ThreadId::UnpackThreadId>());
         MATH(ckernel::dbg_thread_halt<ckernel::ThreadId::MathThreadId>());
