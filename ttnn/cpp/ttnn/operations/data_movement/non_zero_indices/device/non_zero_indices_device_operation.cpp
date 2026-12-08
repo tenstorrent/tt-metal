@@ -8,7 +8,6 @@
 #include "ttnn/operations/data_movement/non_zero_indices/device/non_zero_indices_program_factory.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
-#include "ttnn/operations/data_movement/common/common.hpp"
 
 #include <limits>
 #include <tt-metalium/utils/math.hpp>
@@ -68,27 +67,9 @@ void NonZeroIndicesDeviceOperation::validate_on_program_cache_miss(
         tt::round_up(tt::round_up(total_elements * 4 * sizeof(uint32_t), output_alignment), scratchpad_alignment);
     const uint64_t scratchpad_bytes = input_page_bytes + count_bytes + indices_bytes;
 
-    // Free L1 is what lies between the program region's base and the lowest L1 buffer already allocated.
-    // When the outputs go to L1 they are allocated after this check, so leave room for them too.
-    uint64_t free_l1_bytes = ttnn::operations::core::available_program_l1_capacity(device);
-    if (args.output_memory_config.buffer_type() == BufferType::L1) {
-        const auto [count_spec, indices_spec] = compute_output_specs(args, tensor_args);
-        const uint64_t output_bytes = uint64_t{ttnn::operations::data_movement::get_pending_l1_output_reservation(
-                                          input_tensor,
-                                          count_spec.padded_shape(),
-                                          count_spec.memory_config(),
-                                          count_spec.data_type(),
-                                          count_spec.layout(),
-                                          /*require_constructible=*/true)} +
-                                      ttnn::operations::data_movement::get_pending_l1_output_reservation(
-                                          input_tensor,
-                                          indices_spec.padded_shape(),
-                                          indices_spec.memory_config(),
-                                          indices_spec.data_type(),
-                                          indices_spec.layout(),
-                                          /*require_constructible=*/true);
-        free_l1_bytes = free_l1_bytes > output_bytes ? free_l1_bytes - output_bytes : 0;
-    }
+    // Free L1 is what lies between the program region's base and the lowest L1 buffer already allocated. The
+    // launcher allocates the outputs before this check runs, so when they go to L1 they are already counted.
+    const uint64_t free_l1_bytes = ttnn::operations::core::available_program_l1_capacity(device);
     TT_FATAL(
         scratchpad_bytes <= free_l1_bytes,
         "non_zero_indices: needs {} bytes of L1 on one core (input page {}, count {}, indices {} for an input of {} "

@@ -474,6 +474,27 @@ def test_nonzero_l1_check_counts_every_buffer(device, expect_error):
     assert indices <= free < needed, f"indices {indices}, needed {needed}, free {free}"
 
 
+def test_nonzero_l1_output_near_limit_is_accepted(device):
+    """The L1 check does not count L1 outputs twice.
+
+    The outputs are allocated before the check runs, so the free L1 it reads already excludes them.
+    The input (one 2-byte-per-element row in DRAM) is sized so that the reader's buffers (about 18
+    bytes per element) plus the L1 indices output (16 bytes per element) fit, but would not fit if
+    the output were subtracted a second time (16 + 16 + 18 = 50 bytes per element).
+    """
+    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size()
+    volume = (l1_unreserved // 40) // 32 * 32
+    torch_input = torch.ones([1, 1, 1, volume], dtype=torch.bfloat16)
+    ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    count_out, indices_out = ttnn.nonzero(ttnn_input, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    count = int(ttnn.to_torch(count_out)[0, 0, 0, 0].item())
+    assert count == volume
+    tt_indices = ttnn.to_torch(indices_out)[0, 0, 0, : count * 4].reshape(count, 4).int()
+    assert_equal(tt_indices, torch.nonzero(torch_input, as_tuple=False).int())
+
+
 @pytest.mark.parametrize(
     "shape,grid_shape,shard,memory_layout,orientation",
     [
