@@ -835,3 +835,40 @@ Exact next step:
    lane -> `$TTP_RUN_DIR/ponytail.json`.
 4. VBench when a route is up (`fasth3-score-bean up`): `tt-project/t1526/after1526.sh`.
 5. Then the verdict, `ttp push` from the land worktree, the landed note, the gap row, the note to sulphur.
+
+## Run 5857, state at 18:24 EST (after the 5th compaction)
+
+Done since 18:12 EST:
+- chain1526b ended rc 0: jobs 250 (u5, head 4c8f8bd1563f) and 252 (b5, base f2edeb8e48a6), both on blx04, exit 0.
+  `/home/smarton/fasth3/data/t1526/BYTES.txt`: `BYTES TOTAL: 6 of 6 SAME` (5 s text frames 4f8e51c51eb8 both,
+  audio af9b3ac810b5 both, bucket 38912, call 24.564 | 24.593 s). UNCHANGED line complete on the tested head.
+- LINE 9 by eye: HOLD on mo and on sc1 (two readers, 34 images each from `post/look9/` and the pair folders'
+  `look/`). Nothing in ON that OFF lacks on any seed. Both arms: garbled sign and poster text, dash streaks on the
+  stone wall (mo s42 f200 steps), reflections in shop glass. Limit: 7 pair frames and 3 step frames a seed; the
+  PULSE-FULL maxYjump rows cover every frame.
+- Rebased head f56c19aae289 (land worktree, on c7a9095bf2e8): CPU tests test_flash_minimax_h3.py 38 passed
+  (`$TTP_RUN_DIR/out/clip-4.log`; env B = tt-project/worktrees/t1442-build). `ttp checks --target origin/ltx-rt`:
+  4 checks passed on f56c19aae289 (`$TTP_RUN_DIR/checks.log`).
+- Inline review (opus) on f56c19aae289: VERDICT pass, two nits (`scratch/ponytail-f56c19aae289.json`, copied to
+  `$TTP_RUN_DIR/ponytail.json`): test file :523 does not pin last-only and held-first requests; the comment at
+  pipeline_minimax_h3_flash.py:244 still says adopt adds only the table-floor rungs. Plan: f56c19aae289 stays as
+  it is (the device chain runs on it); the nits go in a comment + test-only commit after the landing, or a follow-up.
+- chain1526c launched 18:14 EST (root commit 17f93cf42c1d: chain1526c.sh, bytes1526c.py); job 255 (ron) submitted
+  18:16 EST on blx04. Arms: ron, roff, r15, rb15, r10, r5. Ends with `/home/smarton/fasth3/data/t1526/BYTES-c.txt`
+  and `RESULT-c.txt` (last line `CHAIN1526C DONE`); rc file `$TTP_RUN_DIR/chain1526c.rc`.
+- Update 5861.8 (message id 4245): yyz2-d35u08 is off for all workloads; change 8250's folder there is removed by a
+  clean-up task, not by me. Device jobs on blx04 only.
+- VBench: no route (`fasth3-score-bean up` exit 75, exabox connection down). `post/VB.txt` 0 of 18. Never on blx04
+  on my own.
+
+Exact next steps:
+1. When `$TTP_RUN_DIR/chain1526c.rc` is there: read `tt-project/t1526/chain1526c.results`, `RESULT-c.txt`,
+   `BYTES-c.txt`. Expect SAME rows (or, if daba1be9758b changed bytes, read PSNR against the old clips and the
+   ron/roff seconds at the exact head). tp-commit tracked state files in the root.
+2. VBench when `tt-project/harness/bin/fasth3-score-bean up` or `fasth3-exabox-conn up` passes:
+   `ttp detach --cores 4 after1526 --idle-ok "waits on the scoring host" -- bash tt-project/t1526/after1526.sh`,
+   then `post/VB.txt` against the rule (ON three-seed mean not below OFF's per scene; tolerated miss |OFF - DENSE2|).
+3. If every line allows and origin/ltx-rt is still c7a9095bf2e8 (else rebase): `ttp push --detach` from
+   `tt-project/worktrees/t1526-land`; then the `landed:` note, `bin/fasth3-gap-row`, one note to sulphur, the
+   o569 receipt, close changes 8240 and 8160.
+4. The nits commit (comment + test only) or a follow-up for it.
