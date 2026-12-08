@@ -1,0 +1,65 @@
+2026-12-08 08:53:34.560 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-08 08:53:35.648 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.7.0 -- /home/smarton/fasth3/tt-metal/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/smarton/fasth3/data/t1488/tree-5bf7020359ab
+configfile: pytest.ini
+plugins: split-0.11.0, cov-7.0.0, anyio-4.15.1, repeat-0.9.4, timeout-2.4.0, dash-2.15.0, github-actions-annotate-failures-0.3.0, benchmark-5.2.3
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-12-08 08:53:36.160 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+collected 1 item
+
+<Dir tree-5bf7020359ab>
+  <Dir models>
+    <Dir tt_dit>
+      <Dir tests>
+        <Dir models>
+          <Dir minimax_h3>
+            <Module drive_t1205_servedhead1_collect.py>
+              drive_flash1488.py: task #1488 (the Flash pipeline's own 77824 rung and block-table floor), run1488.sh's driver.
+              A copy of tt-project/t1474/drive_flash1474.py with one change: the LightX2V 4-step adapter (T1205_LIGHTX2V) beside the
+              8-step HyperFlow one. A plan token that starts `l` (after `w`) is a clip of the Turbo pipeline built with that adapter
+              (4 forwards, num_inference_steps=5), as `h` is the HyperFlow clip; T1205_FIRST=lightx2v builds it, as
+              T1205_FIRST=hyperflow builds the HyperFlow pipeline. Nothing here adds a rung or sets the floor: the tree does both by
+              default and MINIMAX_H3_AGMM_TABLE_FLOOR=0 (the job's environment) turns both off. T1488_VSA and T1488_LADDER are
+              task 1474's options, kept but never set by run1488.sh. What follows is task 1474's text.
+              
+              The timing arms D, P, X and V of HyperFlow Flash from the port's head (task 1474's run script).
+              A copy of tt-project/t1444/drive_flash1444.py with three changes: the moving-camera scene `cam` (text alone, as
+              `mo`), room for a first clip of a kind that captures two traces (Sol-Attn), and T1488_VSA=<sparsity>, which builds
+              the pipeline with vsa_config=MiniMaxH3VSAConfig(sparsity=...) (arm V, the author's mechanism). What follows is
+              task 1444's text.
+              
+              
+              From tt-project/t1445/drive_flash1445.py (arm A, the author's branch on main), so a clip of this driver and its
+              arm-A twin share the request, the start-noise record and the kept files. The tree's own MiniMaxH3FlashPipeline
+              (task t2va, dit_fsdp=False, yuv420, warmup=False), weights from MINIMAX_H3_FLASH_PATH (fl2va_bf16). The arm is the
+              job's load-time environment, set by run1444.sh from the label (flashs*, flasho*, flashw*).
+              Plan tokens (T1205_PLAN), in order:
+                [w][h](ex4|mo)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44)   one clip; w = warm-up clip (rendered again in
+                    every process, no row), h = rendered by the 8-step HyperFlow adapter (f8, its own grid) instead of Flash;
+                    e = start + last picture, a = start picture only, t = text alone (the tracking shot, scene mo).
+                swaph | swapf   swap the live pipeline to the 8-step HyperFlow adapter, or to Flash, in this process: the class and
+                    its attributes are put on the live object as serving's hot swap does (Flash through the tree's own
+                    MiniMaxH3FlashPipeline.adopt), then the tree's weights-switch steps of test_transformer_switch_minimax_h3.py.
+              T1205_FIRST=hyperflow builds the 8-step HyperFlow pipeline first (a swap job that goes to Flash).
+              The load wrapper only times each load and refuses to convert a transformer or text encoder that has no leaf (this
+              job writes nothing large). Kept per row clip: frames/<clip>.yuv (lossless yuv420p), frames/<clip>.audio.npy,
+              <clip>.rows.npy, <clip>.mp4 by the tree's exporter and <clip>.json (written last); a warm-up clip keeps its mp4 and
+              json only. Never on a code branch.
+              <Function test_t1205[NOTSET-4x8]>
+
+- generated xml file: /home/smarton/fasth3/data/t1488/tmp/generated/test_reports/most_recent_tests.xml -
+========================== 1 test collected in 0.28s ===========================
+2026-12-08 08:53:38.854 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-08 08:53:40.145 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+T1205 collect pass hyperflow: [('servedhead1-whmos-n124-f8-t-s44', 124, 8, 't', 44, True), ('servedhead1-hmos-n124-f8-t-s44', 124, 8, 't', 44, False)], adapter digest 9297f4505bfd (its leaf is there)
+2026-12-08 08:53:43.135 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+2026-12-08 08:53:44.424 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+T1205 collect pass lightx2v: [('servedhead1-wlmos-n124-f4-t-s44', 124, 4, 't', 44, True), ('servedhead1-lmos-n124-f4-t-s44', 124, 4, 't', 44, False)], adapter digest 97b775707bb5 (its leaf is there)
