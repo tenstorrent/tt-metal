@@ -18,7 +18,7 @@ CHAT=/home/smarton/chat-run
 PIC=$CHAT/chili/ex4-first.jpg          # the start picture the chat-run scripts were run with
 M5=$T/t1345/measure1345.py
 SC=/home/smarton/fasth3/private/sharp-chili
-PULSE=$T/worktrees/t1432/tt-project/t1432/pulse1432.py
+PULSE=$T/t1438/pulse1432.py    # the same file as task 1432's (sha256 9e990c3c7ff9); its worktree was swept
 D=/home/smarton/fasth3/data/t1465; R=$D/post
 P5=/home/smarton/fasth3/data/t1445/post; FR=/home/smarton/fasth3/data/t1445/frames   # task 1445's clips and pictures
 SV=/home/smarton/fasth3/data/t1429                                                    # task 1429's served clips
