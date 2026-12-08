@@ -241,3 +241,24 @@ After landing (task 1457): the lean lane's 6 notes of `runs/5353/ponytail.json` 
   origin/ltx-rt, the daemon runs `tt-project/t1456/landed1456.sh` (done hand-off, no_push, the landing
   commit; `ttp task FastH3 superseded 1456 <sha> --ref origin/ltx-rt` or its follow-up).
   If a model run is woken instead: do by hand only what that script does; never push, never review.
+
+## Run 5506 (12-07 23:20 PST update, order o569): land-head fix and the swap job on it
+
+- Land head now 297e7379abb5fa9e4d31004895664834fcf8151a on local branch ttp/t1456-flash-land (worktree t1456-land), parent
+  ddc859a8060c: 1 file, +1 line in models/tt_dit/tests/unit/test_minimax_h3_adaln_precompute.py (stand-in gets the base
+  _timestep_rows). Not pushed; re-review task 1457 reviews this one commit and pushes.
+- CPU: 29 passed, 0 failed (10 AdaLN + 19 Flash). ttp checks rc 0 on the head (runs/5506/checks.log): 4 checks passed,
+  h3-host-tests 750 passed, 3 skipped; rerun of the added tests skipped (checks collect none).
+- Swap job: rig tt-project/t1456/{launch,chain,job,run,swap}1456w.sh, rows1456w.py, note1-w.txt (tp-commit d467f0943bfd);
+  tree copy /home/smarton/fasth3/data/t1456/tree-297e7379abb5. Detached wrapper swap1456w (pid 311885, log and rc
+  runs/5506/swap1456w.log, .rc). Input check, CPU collect and mesh proof ok (t1456/w1.collect.log, 'T1205 mesh ok');
+  chain w1 submitted blx04 job 004 at 23:31 PST (one 600 s preemptable job, MAXJOBS=1).
+- The wrapper, after the job: pairs + rows1456w.py into /home/smarton/fasth3/data/t1456/postw (summary.txt, note2.txt,
+  rows.err), then sends the 2-part note 'ROWS flash land-head fix' and writes postw/sent.ok. Exit 0 = rows as expected
+  and sent; 20 launch or chain failed, 21 records or pairs missing, 22 a row not as expected, 23 a note part not sent.
+- Wait: probe = swap1456w.rc exists and (not 0, or the Flash file is on origin/ltx-rt); on pass
+  tt-project/t1456/landed1456.sh (tp-commit 3e2042abb9a0) writes the done hand-off only with postw/sent.ok and the
+  test fix on origin/ltx-rt, else exits 3 and a model run wakes.
+- Next step if woken: read runs/5506/swap1456w.rc and postw/summary.txt (or rows.err, t1456/w1.log, the job's last 20
+  log lines in /home/smarton/fasth3/data/t1456/out/flashw1/run.last.log). rc 0 and file not landed: wait again on the
+  same probe. No second device job without a new order (one job only; never 1200).
