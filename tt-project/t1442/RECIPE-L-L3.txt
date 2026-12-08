@@ -1,4 +1,4 @@
-Recipe for arms L and L3 of task 1442 (ErosMax 50-step file + LightX2V), written 15:32 PST 12-07.
+Recipe for arms L, L3 and Ls3 of task 1442 (ErosMax 50-step file + LightX2V), written 15:32 PST 12-07; Ls3 added 17:35 PST (section 10).
 Everything below is read from the job script (run1442.sh), the driver (drive_t1442.py) and the clip
 records of the rendered clips (out/L/*.json, out/L3/*.json). Nothing here is on a serving box.
 
@@ -79,3 +79,28 @@ records of the rendered clips (out/L/*.json, out/L3/*.json). Nothing here is on 
    arm L3  7.85-7.96 s (3 forwards 5.71 s + decode 1.11 + text encoder 0.40 + pictures 0.16 + audio 0.36 + other 0.11)
 
 9. Rows: /home/smarton/fasth3/private/eros-adapters/ROWS-L.txt, ROWS-L3.txt, ROWS-L3-rule.txt, TIMES-L.txt, VERDICT.txt
+
+10. Arm Ls3 (added 17:35 PST 12-07; the coordinator's order of 16:55 PST): arm L3 with one load-time key changed
+   MINIMAX_H3_SDPA_MM_FIDELITY=hifi2   (arms L and L3: lofi)
+   Everything else is arm L3's: sections 1, 2 and 4, the other load-time keys of section 3, 3 forwards with
+   num_inference_steps=4, video sigmas 1.0, 0.92308, 0.75, 0.0, audio sigmas 1.0, 0.85714, 0.6, 0.0, the same
+   converted weights (no new conversion: the key changes the attention matmul's arithmetic, not the weights).
+   Load switches as the job printed them: H3_SOL_ATTN=0 H3_VAE_TILE_OVERLAP=32 MINIMAX_H3_AGMM_MODE=balanced
+     MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_QKV_MM_FIDELITY=hifi2
+     MINIMAX_H3_SDPA_MM_FIDELITY=hifi2
+   Warm: one untimed clip of the shape at 3 forwards after the load (the first clip compiles the hifi2 attention
+     kernels where the kernel cache does not hold them, and carries the trace).
+   Render again: label Ls3, plan ex4fl-10-f3-eu-s44-w,ex4fl-10-f3-eu-s44,ex4fl-10-f3-eu-s42,ex4fl-10-f3-eu-s43
+     (blx04 job 711 of 17:03 PST 12-07; records in /home/smarton/fasth3/data/t1442/out/Ls3/)
+   Start noise: the same as L3's on seeds 44, 42 and 43 (NOISE-Ls3.txt).
+   Seconds, warm 10 s clip: 8.92 / 9.04 / 8.95 s (seeds 44 / 42 / 43): 3 forwards 6.72 s at 2.239 s each + set-up 0.09
+     + tail 0.02 + text encoder 0.36 + pictures 0.16 + audio 0.36 + decode 1.11 + other 0.10. That is 0.92 s OVER the
+     8.0 s target, 1.07 s over L3, 0.82 s under L, 1.26 s under the served file (10.18 s).
+   Rows against the served file, mean of the three seeds (ROWS-Ls3.txt, ROWS-Ls3-rule.txt):
+     sign flicker 0.20 (served 0.55, L3 0.25, L 0.29); leaves 0.15 (0.40, 0.20, 0.19); pulse 0.48 of served (L3 0.58)
+     misses of rule line R3 (not more than 3 % under served): eyes f120 -10.1 %, quills f120 -6.1 %,
+       fur detail f24 -3.8 % (L3 held that row; L3 missed eyes f24, which Ls3 holds)
+     beside the rule, task 1448's head-turn line (limit -14.4 %): Ls3 -18.1 % (-23.2 / -17.5 / -13.4), PAST the
+       limit; L3 -12.5 %, L -13.8 %, served -11.4 %
+   Status: second candidate beside L3, not a verdict. Not to be served before the chained and moving-camera
+     background rows that task 1460 makes for L3 (message id 1532); it has no such rows of its own.

@@ -436,3 +436,26 @@ rewritten; four steps, one note after each.
 - Draft of the final hand-off (cells, tried, follow-ups, key lines for the chat message; fill the `<<Ls3 ...>>`
   marks): `tmp/handoff-draft.json`. Commits of this run: eac997dad28d, 85edab1690d2.
 - Estimate before the job: Ls forward 2.249 s x 3 + stages about 2.2 s = about 8.99 s for Ls3 (L3 7.85-7.96 s).
+
+## State at 17:35 PST 12-07 (run 5373): Ls3 judged, the task is closed
+
+- blx04 job 711 (Ls3, submitted 17:03 PST, exit 0 at 17:21 PST): three timed clips, the same noise as L3's on
+  seeds 44, 42, 43. Crops, the eyes-move strips and the difference frames were opened before the rows were posted.
+- Ls3 by RULE.txt against S (ADDENDA A9), mean of the three seeds: holds R1 (sign 0.20 against 0.55, -64.0 %;
+  leaves 0.15 against 0.40, -62.2 %), R2 (pulse 0.48 of S), R4, R5 (kept_min 0.76), R6 (no dip on the export);
+  misses R3 on eyes f120 -10.1 %, quills f120 -6.1 % (both rows L3 missed) and fur detail f24 -3.8 % (a row L3
+  held; Ls3 holds eyes f24, which L3 missed). Beside the rule: task 1448's head-turn eye row -18.1 %, past its
+  -14.4 % limit (L3 -12.5 %, L -13.8 %, S -11.4 %).
+- Seconds: 8.92 / 9.04 / 8.95 s warm (forward 2.239 s x 3), 0.92 s over the 8.0 s target, 1.07 s over L3.
+- A9's "misses only where L3 missed" was read by rule line (Ls3 misses R3 only, the line L3 missed): Ls3 went to
+  sulphur as a second candidate with every miss and the over-target seconds told, not to be served before task
+  1460's chained and moving-camera rows. By row it has one miss L3 did not have (fur f24) and the head-turn row
+  past the limit: the hand-off says so.
+- Posted: three `ROWS eros-adapters Ls3` notes; section 10 of `RECIPE-L-L3.txt`; the note to sulphur (queued as
+  number 11 in the outbox, to be filed as ae761e8423e997ad; text in run 5373's `sulphur.txt`).
+- Closed: `log/judged-cC2 judged-cH2 judged-cS3 judged-all` touched; no lossless frames left under
+  /home/smarton/fasth3/data/t1442 (find for *.yuv: 0); the folder is 198G (dit_cache-v1n 125G, h3-layout 62G,
+  jit 11G), ledger entries 7831, 7832, 7947, 7963 on blx04 stand until 12-10 PST (the recipe's files; task 1460
+  and serving may read them).
+- Nothing is left for this task. Follow-ups are in the hand-off (the default-on change once task 1460's rows pass,
+  the removal of the data folder, the motion-smoothness scoring).
