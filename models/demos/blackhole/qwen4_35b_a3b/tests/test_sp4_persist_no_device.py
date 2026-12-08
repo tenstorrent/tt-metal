@@ -241,7 +241,7 @@ def test_steady_growth_at_the_first_use_of_a_lane_and_n_is_a_warning_a_repeat_th
     st = persist_guard.Steady(lambda: next(seq))
     st.mark("r", (0, 30))  # the first mark after a capture only stores the baseline
     st.mark("r", (0, 30))  # a repeat, 0 bytes
-    with caplog.at_level(logging.WARNING, logger="qwen4.persist_guard"):
+    with caplog.at_level(logging.WARNING, logger="qwen4.sp4_first_use"):
         st.mark(
             "r", (0, 178)
         )  # first use of (0, 178): +200 B per bank: a warning with the bytes, no raise, not a late allocation
@@ -266,6 +266,39 @@ def test_steady_growth_at_the_first_use_of_a_lane_and_n_is_a_warning_a_repeat_th
     for _ in range(3):
         st2.mark("r", (2, 64))  # without STRICT a repeat that grows only logs
     assert len(persist_guard.LATE) == 2 and persist_guard.FIRST_USE == [((0, 178), 200)]
+
+
+def test_first_use_warning_never_carries_the_gate_string_in_any_log_format_a_leak_error_always_does(
+    monkeypatch, caplog, expect_error
+):
+    """S4 cell A: the TIS server's root logger prints ``%(name)s``; the windows' gate string (``persist_guard`` | the late-allocation message) must match a leak / late ERROR in every format and the D-341 first-use WARNING in none."""
+    import re
+
+    gate = re.compile(
+        r"Traceback|TT_FATAL|no prefill slot|d2d fallback|recompute|persistent device allocation AFTER a decode trace|persist_guard"
+    )
+    fmts = [
+        logging.Formatter("%(message)s"),  # the bare lastResort / vLLM-launch print
+        logging.Formatter(
+            "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+        ),  # TIS (utils.prompt_client basicConfig)
+    ]
+    monkeypatch.setenv(STRICT, "1")
+    seq = iter([(100, 1), (100, 1), (300, 1), (350, 1)])
+    st = persist_guard.Steady(lambda: next(seq))
+    st.mark("r", (0, 30))
+    st.mark("r", (0, 30))
+    with caplog.at_level(logging.WARNING, logger="qwen4.sp4_first_use"):
+        st.mark("r", (0, 178))  # first use, +200 B: the WARNING
+    with caplog.at_level(logging.ERROR, logger="qwen4.persist_guard"):
+        with expect_error(RuntimeError, "already seen"):
+            st.mark("r", (0, 178))  # a repeat that grew: the ERROR
+    first = [r for r in caplog.records if "first use of (0, 178)" in r.getMessage()]
+    leak = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(first) == 1 and len(leak) == 1
+    for f in fmts:
+        assert gate.search(f.format(first[0])) is None
+        assert gate.search(f.format(leak[0])) is not None
 
 
 def test_steady_without_a_key_keeps_the_old_byte_rule(monkeypatch, expect_error):

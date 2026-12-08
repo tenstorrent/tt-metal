@@ -15,6 +15,9 @@ A tensor allocated after ``ttnn.begin_trace_capture`` can land on an address the
   QSA / mask programs are shaped by the exact n, ~57 programs, ~100 KB per bank) are DRAM allocations too, by design unbounded in n, so growth at the FIRST use of a (lane, n) is a WARNING with the bytes
   (``FIRST_USE``), and only growth when that (lane, n) was already seen (a repeat must allocate nothing: a tensor leak) is a ``late`` ERROR that raises under STRICT=1.  ``key=None`` (any other caller)
   keeps the old rule: it raises only with STRICT=1 AND ``QWEN4_PERSIST_BYTES_RAISE=1``.
+  S4 cell A (TIS server): the first-use WARNING goes through its own logger ``qwen4.sp4_first_use``, NOT ``qwen4.persist_guard``.  A server whose root logger prints ``%(name)s`` (the TIS run_vllm_api_server.py does:
+  utils.prompt_client's basicConfig) put the substring ``persist_guard`` into every first-use line and tripped the windows' ``persist_guard`` gate string (S3 / vision windows print the bare message: no match);
+  the gate string stays what D-341 pre-registered: only the ERRORs of ``late`` (message ``persistent device allocation AFTER a decode trace``, stack with this file's name) match.
 """
 
 from __future__ import annotations
@@ -24,6 +27,9 @@ import os
 import traceback
 
 LOG = logging.getLogger("qwen4.persist_guard")
+FIRST_USE_LOG = logging.getLogger(
+    "qwen4.sp4_first_use"
+)  # the first-use growth WARNING: a name WITHOUT the gate string (see the module docstring)
 STRICT_ENV = "QWEN4_PREFILL_STRICT"
 BYTES_RAISE_ENV = "QWEN4_PERSIST_BYTES_RAISE"
 TRACE_ENV = "QWEN4_PERSIST_TRACE"  # 1: print the DRAM bytes per bank and the delta at every step of an SP4 request (attribution of a byte-net hit; diagnostic only)
@@ -109,7 +115,7 @@ class Steady:
                 key is not None and key not in self.seen
             ):  # first use of this (lane, n): the binaries of its new programs
                 FIRST_USE.append((key, cur[0] - prev[0]))
-                LOG.warning(
+                FIRST_USE_LOG.warning(
                     "DRAM growth at the first use of %r (kernel binaries of new programs, SP4_N_PROGRAMS): %s", key, msg
                 )
             elif key is not None:  # a repeat of a seen (lane, n) grew: nothing of it may be new
