@@ -306,3 +306,23 @@ Exact next step (next run):
    off value 0, the cell, the rows), `ttp obligation receipt o569 "<evidence>"`, `ttp push --own --detach` for this
    branch, remove `/home/smarton/fasth3/data/t1487` and close ledger entries 8154 and 8155, remove the land
    worktree, `tp-commit --check`, result.json with `message`, `cells`, `self_check`, `followups`.
+
+### For the final hand-off (so the next run need not re-derive it)
+- self_check: on base 9ef37adb150f with the head's two test files copied in, `scratch/pytest1487.sh <base tree>
+  models/tt_dit/tests/models/minimax_h3/test_decode_order_minimax_h3.py::test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first_frame
+  models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py::test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job`
+  fails (ImportError of `CHROMA_RAMP_TRIM_ENV`, 1 error in 0.35 s); on the head both files pass (190 passed, 46.4 s).
+  The code commit was made with `SKIP=check-models-do-not-import-tests`: that hook fails on ltx-rt's own
+  `models/tt_dit/tools/diffvae_bench.py:756` (an LTX tool, under the LTX stop), every other hook passed.
+- Reused: `sol_ref_job_kind`, `_tile_overlap_weights`, `refine_steps`, the cell pattern of `vae_tile_overlap`.
+- Deviation to name: four device jobs in a row instead of the spec's one 600 s job (four pipeline loads; no base
+  renders of these clips existed, task 1482's are on fa1194d1e2ca; the 600 s rule asks for one config per job).
+- cells: ramp-guard, frame0-read, rule-addendum, ramp-confirm, picture-ref-read (run 5524), build, cpu-tests,
+  checks (this run), device-on-off, unchanged-cells (chain dev1487), push, sulphur-note (open).
+- followups to name: (1) the default-on change: cell ErosMax v1t two-pass start-picture requests at 10 s 1344x768,
+  setting MINIMAX_H3_CHROMA_RAMP_TRIM default on with the bound 0.93-0.990, off switch MINIMAX_H3_CHROMA_RAMP_TRIM=0;
+  (2) other lengths and shapes (5 s, 15 s, portrait, square) with their own pass lines on three seeds; (3) the
+  picture-referenced form (frame 0 sits 4.2 %, 5.0 %, 7.2 % above the start picture; gains 0.906 on two of three
+  clips next to the 0.90 bound; needs its own bound first); (4) from the review: one log line with the gain when a
+  clip is trimmed, and a test pinning that the assembly never rewrites a handed-out frame.
+- The hand-off's `message` is the chat answer for the user: PST times, clickable links, no AI tag.
