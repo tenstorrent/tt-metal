@@ -19,6 +19,19 @@ namespace ttnn::operations::experimental::sparse_kv_dispatch {
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
+// Circular buffers (L1 buffers of every plan core), passed to the kernels as named compile-time args cb_*.
+enum PlanCb : uint32_t {
+    kPlanTableImage = 0,   // this core's bitmap image (a header's room, then the whole bitmap)
+    kPlanIdx = 1,          // this core's indices, rewritten in place
+    kPlanDirtyChunks = 2,  // one flag byte per chunk this core touched
+    kPlanDirtyMaps = 3,    // the PlanDirtyMap arrays
+    kPlanScratch = 4,      // as a reducer: the chunk copies the other cores pushed
+    kPlanPartials = 5,     // [range][owner]: the owner's needed rows in the range
+    kPlanMisc = 6,         // single words shared by the workers (kPlanMisc* in sparse_kv_plan_constants.hpp)
+    kPlanBuckets = 7,      // step 1's buckets, then step 2's copy lists
+    kPlanWordRanks = 8,    // [word]: the owner's needed rows before the word, within its range
+};
+
 constexpr uint32_t kCbAlignBytes = 64;  // CB sizes are rounded up to whole 64 B
 // Kernel handles: create_descriptor pushes the kernels in this order.
 constexpr tt::tt_metal::KernelHandle kPlanKernel = 0;    // BRISC
@@ -165,7 +178,16 @@ tt::tt_metal::ProgramDescriptor SparseKvPlanProgramFactory::create_descriptor(
         {"bucket_cap", bucket_cap},
         {"range_blocks", range_blocks},
         {"rank_page_words", rank_table_page_words(attrs.stripe_chunk)},
-        {"active_from", attrs.active_from}};
+        {"active_from", attrs.active_from},
+        {"cb_table_image", kPlanTableImage},
+        {"cb_idx", kPlanIdx},
+        {"cb_dirty_chunks", kPlanDirtyChunks},
+        {"cb_dirty_maps", kPlanDirtyMaps},
+        {"cb_scratch", kPlanScratch},
+        {"cb_partials", kPlanPartials},
+        {"cb_misc", kPlanMisc},
+        {"cb_buckets", kPlanBuckets},
+        {"cb_word_ranks", kPlanWordRanks}};
     trisc.named_compile_time_args = geometry;
     kernel.named_compile_time_args = geometry;
     kernel.named_compile_time_args.emplace_back("slot_bytes", slot_bytes);
