@@ -790,22 +790,49 @@ ttnn::Tensor reshape_dispatch(
     // reshape programs read tight tiles, so any other reshape first copies the input into tight tiles.
     if ((shape_last_dim != tensor_shape_last_dim || shape_second_last_dim != tensor_shape_second_last_dim) &&
         is_padded_past_next_tile(tensor)) {
+        // A sharded input's shard spec describes its over-padded tiles, not the tight ones, so it first moves to DRAM
+        // interleaved, as an ND-sharded input does above, and its copy and reshape run there. The result then goes
+        // where the reshape of a sharded input puts its output: the caller's config, or the input's sharding
+        // re-derived for the new shape.
+        const bool stage_in_dram = tensor.memory_config().is_sharded();
+        const MemoryConfig dram_interleaved{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+        const Tensor working = stage_in_dram ? ttnn::to_memory_config(tensor, dram_interleaved) : tensor;
         const auto tight_tensor = ttnn::to_layout(
-            ttnn::to_layout(tensor, ttnn::ROW_MAJOR_LAYOUT, std::nullopt, std::nullopt, sub_core_grid),
+            ttnn::to_layout(working, ttnn::ROW_MAJOR_LAYOUT, std::nullopt, std::nullopt, sub_core_grid),
             ttnn::TILE_LAYOUT,
             tensor.dtype(),
             std::nullopt,
             sub_core_grid);
-        return reshape_dispatch(
+        auto result = reshape_dispatch(
             tight_tensor,
             logical_input_shape,
             padded_input_shape,
-            memory_config,
+            stage_in_dram ? std::optional<MemoryConfig>(dram_interleaved) : memory_config,
             pad_value,
             reshape_map_mode,
             sub_core_grid,
             skip_padding_fill,
             impl);
+        if (!stage_in_dram) {
+            return result;
+        }
+        if (!mem_config.is_sharded()) {
+            return ttnn::to_memory_config(result, mem_config);
+        }
+        // As in reshape_tiled: the spec handed to recompute_shard_spec_for_output is interleaved in the output's
+        // buffer type, which the derived shard spec takes.
+        const auto output_spec = tt::tt_metal::TensorSpec(
+            result.logical_shape(),
+            tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+                result.dtype(),
+                result.tensor_spec().page_config(),
+                MemoryConfig{TensorMemoryLayout::INTERLEAVED, mem_config.buffer_type()},
+                result.logical_shape(),
+                result.padded_shape()));
+        return ttnn::to_memory_config(
+            result,
+            recompute_shard_spec_for_output(
+                mem_config, output_spec, explicit_memory_config, tensor.memory_config().shard_spec()));
     }
 
     // A metadata-only view keeps the input's buffer, so it only needs matching sharded-ness and
