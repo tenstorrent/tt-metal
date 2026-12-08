@@ -852,8 +852,10 @@ def get_sdpa_config(seq_len_local: int) -> dict | list | None:
 # is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before reusing it in a classic path.
 # fp32 DEST accumulation (index_score_fp32_dest_acc) doubles the op's qk staging buffer (k_chunk/32 * heads tiles)
 # and accumulator, and the q and gate-weight buffers scale with q_chunk_size, so its L1-bound key chunk is keyed by
-# q_chunk_size too. At 32 heads with bfloat8_b q/K (ring factory CB sizes, against ~1.45 MB of free L1): q_chunk 32
-# fits k_chunk 256 (1.43 MB; 320 needs 1.73 MB), q_chunk 64 fits 192 (1.33 MB; 224 needs 1.48 MB, 256 needs 1.63 MB).
+# q_chunk_size too. At 32 heads with bfloat8_b q/K, 256 (q_chunk 32) and 192 (q_chunk 64) are the largest that fit,
+# measured on Blackhole with 1,460,160 B of L1 free for CBs: q_chunk 32 needs 1,425,408 B at 256 and 1,577,472 B at 288;
+# q_chunk 64 needs 1,325,984 B at 192 and 1,478,144 B at 224 (refused sizes from the op's message, fitting sizes by
+# the same CB sum).
 DSA_INDEXER_CONFIG: dict[int, dict] = {
     64: {"k_chunk_size": 64},  # DeepSeek V3.2
     # GLM 5.2; fp32 by q_chunk_size: Mistral Large 4
