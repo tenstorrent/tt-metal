@@ -143,3 +143,16 @@ every ph<k>, `T1496_STOP_STEP=1`); `chain1496.sh` chain name `warm<k>` takes onl
 
 Order of jobs: `warm1 ph1=ex4s-n243-f6-e-s44` -> read its log (forward 1 done? zone CSV has T1496A..D rows? compile s?)
 -> `ph2 ph2=ex4s-n243-f6-e-s44` -> reduce1496.py + ROWS note -> `ph3 ph3=ex4s-n362-f6-e-s44`.
+
+State at 04:02 PST (run 5567, after the 3rd compaction):
+- Device preamble 03:56 PST: `fasth3-box-health blx04` rc 0 (broker up, device not held); `ttp occupancy blx04 --step test`
+  free; ledger: no hold or pause for FastH3 on blx04; device-lint of `run1496.sh 570 ph1=ex4s-n243-f6-e-s44`
+  (`--timeout 600 --cold 227`) rc 0. Ledger entry #8159 = the data folder `/home/smarton/fasth3/data/t1496`.
+- Warm-up submitted 03:57 PST: chain `warm1` (detached, rc file `tt-project/state/runs/5567/warm1.rc`), broker job 081,
+  at 04:02 PST 4th in the line behind 072 (running), 074, 075, 080. Chain files `warm1.{spec,state,log,ran}` here
+  (ignored by git). 0 of 2 profile jobs used.
+- Next: (a) write `reduce1496.py` and test its ops part on `/home/smarton/fasth3/data/t1491/out/pr2/` (ops.030.csv,
+  prof.030.json); (b) when 081 ends read `/home/smarton/fasth3/data/t1496/out/ph1/run.log` (forward 1 done, compile s,
+  close s, `T1496A..D` rows in `out/ph1/zones.081.csv`); a stall -> drop `tensix_sync()` from `laps()` (see point 1);
+  (c) preamble + device-lint again, then
+  `ttp detach ph2 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1496/chain1496.sh ph2 ph2=ex4s-n243-f6-e-s44`.
