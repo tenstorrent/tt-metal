@@ -10,7 +10,6 @@
 
 #include "ttnn-nanobind/small_vector_caster.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
-#include "ttnn/operations/data_movement/reshape_view/reshape_common.hpp"
 #include "ttnn/operations/data_movement/view/view.hpp"
 #include "ttnn/types.hpp"
 
@@ -18,32 +17,8 @@ namespace ttnn::operations::data_movement {
 
 namespace {
 
-// A TILE input padded past the next tile multiple has padding rows between its slices, which no view that changes
-// the second-to-last dim can skip, so such a view would read padding as values. The docstring leaves it out; reject
-// it at the Python entry, without changing ttnn::view for the ops that call it internally.
-void check_tile_padding(const ttnn::Tensor& tensor, const ttnn::Shape& shape) {
-    const auto& logical = tensor.logical_shape();
-    if (logical.rank() < 2 || shape.rank() < 2 || shape[-2] == logical[-2]) {
-        return;
-    }
-    TT_FATAL(
-        !operations::data_movement::detail::is_padded_past_next_tile(tensor),
-        "view can't change the second-to-last dimension of a TILE tensor padded past the next tile multiple, but "
-        "shape {} padded to {} would become {}",
-        logical,
-        tensor.padded_shape(),
-        shape);
-}
-
-ttnn::Tensor view_shape_wrapper(const ttnn::Tensor& input_tensor, const ttnn::Shape& shape) {
-    check_tile_padding(input_tensor, shape);
-    return ttnn::view(input_tensor, shape);
-}
-
 ttnn::Tensor view_shape_vector_wrapper(const ttnn::Tensor& input_tensor, const ttsl::SmallVector<int32_t>& shape) {
-    const auto inferred = operations::data_movement::detail::infer_dims_for_reshape(input_tensor, shape);
-    check_tile_padding(input_tensor, inferred);
-    return ttnn::view(input_tensor, inferred);
+    return ttnn::view(input_tensor, shape);
 }
 
 }  // namespace
@@ -86,6 +61,9 @@ void bind_view(nb::module_& mod) {
         // Bind first overload: view(Tensor, ttsl::SmallVector<int32_t>)
         ttnn::overload_t(&view_shape_vector_wrapper, nb::arg("input_tensor"), nb::arg("shape")),
         // Bind second overload: view(Tensor, ttsl::SmallVector<int32_t>)
-        ttnn::overload_t(&view_shape_wrapper, nb::arg("input_tensor"), nb::arg("shape")));
+        ttnn::overload_t(
+            nb::overload_cast<const ttnn::Tensor&, const ttnn::Shape&>(&ttnn::view),
+            nb::arg("input_tensor"),
+            nb::arg("shape")));
 }
 }  // namespace ttnn::operations::data_movement
