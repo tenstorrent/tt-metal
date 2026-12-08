@@ -107,3 +107,41 @@ Next step, exactly:
 2. `tt-project/harness/bin/fasth3-box-health blx04`; `ttp occupancy blx04 --step test`.
 3. `ttp detach t1500-chain --idle-ok "waits on the blx04 broker" -- bash tt-project/t1500/chain1500.sh c1 <plan>` (one job, no second).
 4. Wait on `test -e tt-project/t1500/c1.done`; then read out/dn1/telem.<job>.jsonl, results.jsonl, load.txt; write the proposal.
+
+## State at 03:58 PST 12-08 (after compaction 6): the one job is in blx04's line
+
+- Job: blx04 broker job 075, submitted 03:49 PST by chain `c1` (detached as `t1500-chain`, run 5563; rc file
+  `tt-project/state/runs/5563/t1500-chain.rc`). Queued 4th at submit (ahead: 071, 072, 074). Broker log:
+  `/var/log/tt-device-broker/2026-12-08_114931_075.log` (older `*_075.log` files there are other days' jobs).
+- Checks before the submit, all passed: owners' answers re-read 03:50 PST (Quad unchanged, tt-buddy none),
+  fasth3-box-health blx04 rc 0, ttp occupancy rc 0, device-lint rc 0.
+- Box ledger entry #8158 (data folder /home/smarton/fasth3/data/t1500, reflink copies). Still open: the job needs
+  the folder. Close it (`ttp machines change close 8158`) after `rm -rf` of the folder at the final hand-off.
+- Wait probe: `tt-project/t1500/probe1500.sh` (exit 0 once job 075 ended or c1.done exists).
+- After the job: `tt-project/t1500/after1500.sh` copies telem.*.jsonl, results.jsonl, load.txt and the broker
+  log's last 20 lines + first error line into `tt-project/t1500/job/`, runs post1500.py into
+  `job/clock-limit.txt` (last line `post rc=N`), and tp-commits them with the chain files.
+- This is the only job. No second job and no other clock read without the coordinator's word.
+
+### Exact next step (standard tier, once the job ended)
+1. `head -c 3000 tt-project/t1500/job/clock-limit.txt`, then the per-chip table (`sed -n` ranges). If the job
+   failed: quote `job/broker-075.last20.txt` and `job/broker-075.first-error.txt`; no retry of ours.
+2. Check: `get_device_aiclk == tag 14`; sweeps inside forwards (want >= 20); forward s beside 2.225 (task 1491);
+   per-chip clock beside task 1497's (gap over 25 % named); load.txt start/end.
+3. Write the proposal (result.json `message`, PST, links) and the `ROWS blx04 clock limit` note (<= 3 parts,
+   each < 1,100 chars, finding first). Send Quad the per-chip table (promised in reply 1ac3b70d0c00d2ff).
+4. `ttp obligation receipt o569 "<evidence>"`; remove the data folder; close ledger #8158; `tp-commit --check`.
+
+### Proposal skeleton (fill from job/clock-limit.txt)
+- Finding: per chip the clock (tag 14), the lowest max arbiter and its clock (tag 66), the deciding arbiter and
+  reason (tag 69), power (7, 54) and current (8, 39) beside limits (64, 55, 53; hwmon power1_max 160 W from Quad's
+  note bcc23fb59cf9e77e), voltage (6, 9), temperature (11, 12, 13, 51) beside throttle (56).
+- Firmware statements cite: telemetry.hpp ~106-163 (arbiters, "lowest ceiling wins", struct published from
+  firmware 19.7), firmware_info_provider_implementation.cpp 149-189, 300-314 (decode); else "assumption".
+  VREG_TEMPERATURE (12) and INPUT_CURRENT (39) have no decode line there: raw, units an assumption.
+- Who set the 160 W limit: only if a record shows it; otherwise "not known".
+- Options, seconds per 10 s clip, estimates from task 1497 (upper bounds): all chips at 1,350 MHz 2.2 s (gap left
+  4.9 s); mean clock part 1.6 s; chips 15 and 20 up to the mean 0.64 s; up to the third slowest 0.3 s; nothing 0 s.
+- gap: 15.10 s now against 8.0 s, gap 7.1 s. reconcile: 6 forwards 13.46 + decode 1.29 + picture encode 0.16 +
+  rest 0.19 = 15.10 s (task 1497); give this job's forward s x 6 beside it.
+- Not known: list what the tags do not show (e.g. per-arbiter targets other than the lowest, who set limits).
