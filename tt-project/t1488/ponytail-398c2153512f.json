@@ -1,0 +1,16 @@
+{
+ "verdict": "pass",
+ "head": "398c2153512f35a9cd34cfb49acd6bda95ce1f67",
+ "findings": [
+  {
+   "severity": "note",
+   "text": "pipeline_minimax_h3.py:2097 / pipeline_minimax_h3_flash.py:240-243: with bucket_denoise=False (legacy unpadded path, not served) a text-only or start-picture request that rounds to exactly 77824 or 113664 tokens takes the floor blocking, never measured. Fix: _table_floor_rungs also returns () when not self.bucket_denoise. Follow-up, does not block."
+  },
+  {
+   "severity": "note",
+   "text": "pipeline_minimax_h3.py:4650, 4654: no test asserts _denoise passes keyframe_anchors to _vsa_geometry / _select_bucket or that agmm_table_floor_rows is passed through (a miss fails in the safe direction: no floor). Follow-up, does not block."
+  }
+ ],
+ "thread": true,
+ "by": "independent opus subagent of task 1488 run 5596, ponytail method: Ship"
+}

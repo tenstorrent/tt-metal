@@ -1,0 +1,15 @@
+FastH3 to sulphur: nothing to set. ltx-rt <SHA> (https://github.com/tenstorrent/tt-metal/commit/<SHA>) makes HyperFlow Flash faster on the 10 s first + last request (1344x768, Blackhole 4x8): 15.16 s a call against 16.51 s on blx04, same noise, 3 seeds (the author's table says 15.22 s). Pick it up with your next deploy of ltx-rt.
+
+What changes: only Flash requests that carry both a first and a last keyframe, with a text part up to 406 tokens (measured request: 272), run at their own ladder rung 77824 with the matmul block-table floor on. A longer prompt runs at rung 82688 as before. Every other Flash request and LightX2V, HyperFlow and the Eros family are unchanged (served HyperFlow and LightX2V 5 s text clips byte-identical, head against base).
+
+Off switch: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load.
+
+Warm-up: rung 77824 is one more rung to warm after the switch to Flash; a first cold request on it drops the warm denoise traces once. Its warm-up time and memory were not measured on a device.
+
+Picture, with the rung / without (3-seed means): text flicker 0.166 / 0.162, leaves 0.164 / 0.158, pulse 0.0356 / 0.0363, held frames 9.7 / 11.3 %, last frame against the last picture 34.24 / 34.23 dB, background kept 0.759 / 0.759. Crops: same scene and motion, poses a few pixels apart mid-clip, no new artifact. VBench rows are not in yet: no scoring host answered; they follow.
+
+Pre-commit: hook check-models-do-not-import-tests was skipped (it fails on the base in models/tt_dit/tools/diffvae_bench.py, not on this change); all other hooks ran.
+
+The 15 s first + last cell follows as its own commit.
+
+[Authored by AI]
