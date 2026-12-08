@@ -207,3 +207,42 @@ Next run (woken when probe-idle.sh names an idle node N): step 4 as in "Step 4 p
 submit itself refuses (exit 75) if N cannot take the job at once: then submit nothing and wait on the probe again.
 Each job of step 4 (pre-check, then the two smoke clips) needs N free at its own submit: submit the next one only
 after the one before it has ended.
+
+## Run 5699 (12-08, from 11:10 EST): step 4 made mechanical
+
+- 11:11 EST b05u08 read idle; by 11:18 EST it was allocated to job 264780 (amorrison, bh_sc5_B2B9_D12,
+  3 h limit) before a model wake could submit. Lesson: the submits are done by a detached driver.
+- 11:15 EST coordinator update (schedule exabox-automove stays off until one real submit with the
+  never-preempt check is seen clean; is there a submit option or QoS under which our job cannot preempt?).
+  Answer sent as note "NO-PREEMPT OPTION: none.": Slurm 25.05.4, preempt/partition_prio, PreemptMode CANCEL;
+  bh_wan_machines is PriorityTier 2, bh_sc5_B2B9_D12 PriorityTier 1 over the same eight nodes; only QoS
+  `normal`; sbatch has no such option. Residual: the 1-2 s between the `--test-only` answer and the real
+  sbatch. So every submit also needs the node exactly idle with an empty queue (call1516.sh checks it).
+  Read-only evidence: tmp/t1516/readB.txt.
+- `call1516.sh <node> check|stage`: one guarded submit (node in FH_OURS, worktree t1451 at 9ef37adb150f
+  and clean, remote tree twin, node exactly `idle`, queue empty). Exit 75 = nothing submitted; 7 = outcome
+  not known (resolve with `submit.sh jobs`, never guess). Run names in tmp/t1516/chk.run, stage.run.
+- `wait1516.sh`: the detached driver. Launched 11:28:52 EST as
+  `ttp detach wait1516 --idle-ok "..." --resumable -- bash tt-project/t1516/wait1516.sh` (pid 414861),
+  time cap 12-09 03:28 EST. Log `tt-project/state/runs/5699/wait1516.log`, rc `.../wait1516.rc`.
+  State in tt-project/t1516/state/ (end, check.pending, stage.pending, chk.<node>.run, fit.<node>,
+  bad.<node>, stage.run, stage.<n>.done, stage.matched).
+  Exit: 0 match table written, every sum equal; 3/4 the match's own (input missing / a sum differs);
+  6 no idle node before the cap; 8 stage runs used up or a run/fetch that failed; 9 pre-check failed on a
+  node; 10 a set-up check failed; 14 a submit whose outcome is not known.
+  It writes ledger entries itself (`ttp machines change add exabox`, 5 d), the sacct evidence for the
+  AUTOMOVE-FIRST line to tmp/t1516/submit-sacct.txt, the match to /home/smarton/fasth3/data/t1516/match and
+  tt-project/t1516/match.md, and tp-commits tt-project/exabox/JOBS.md after a fetch.
+- 11:30:33 EST the driver read b05u08 idle and started the pre-check submit (check.pending).
+
+### Next step (judging wake, after `ttp detach --check .../runs/5699/wait1516.rc` passes)
+1. Read the tail of wait1516.log and the rc.
+2. rc 0: read tt-project/t1516/match.md (frames, sha256 per clip against blx04's twins), fix any wording
+   left from task 1451 (node name), tp-commit it. Note each Slurm job (job id, node, start, end, purpose;
+   from tt-project/exabox/JOBS.md). Judge tmp/t1516/submit-sacct.txt: no other user's job on the node
+   PREEMPTED or CANCELLED at our submit or start time -> `AUTOMOVE-FIRST: clean`. Check the ledger entries.
+3. rc 9: read the pre-check log (fetched run under /home/smarton/fasth3/data/exabox/), tell Quad of a chip
+   that does not read, never reset; relaunch the driver (it skips bad.<node>).
+4. rc 14: `tt-project/exabox/submit.sh jobs`, settle the pending submit by hand, remove the .pending file,
+   relaunch. rc 6: the lane is stated as not available on bh_wan_machines, with the reason.
+5. Hand-off per the spec's step 5; `tp-commit --check` lists none of ours.
