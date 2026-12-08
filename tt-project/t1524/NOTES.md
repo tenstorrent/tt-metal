@@ -58,3 +58,39 @@ where a faithful copy would itself read -1.9 to -1.2). What differs between thei
   final rows before decode, raw device frames, export.
 - Exact next step: write drive_t1524.py / run1524.sh / blx04-submit.sh / chain1524.sh, CPU start proof, device-lint,
   launch with `ttp detach chain1524 --idle-ok "waits on the blx04 broker"`.
+
+## Step 2 launched (2026-12-08 12:07 EST), step 3 first note sent (12:09 EST)
+
+- Drivers are in commit cefec318bd46 (drive_t1524.py, run1524.sh, chain1524.sh, prep1524.sh, read1524.py, spec-j1..j3.txt,
+  blx04-submit.sh, selftest1524.*). CPU start proof passed for j1, j2, j3; device-lint (host g15blx04) passed; killscan clean.
+- Chain: `ttp detach chain1524 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1524/chain1524.sh` (run 5697).
+  Detach log `tt-project/state/runs/5697/chain1524.log`, rc file `tt-project/state/runs/5697/chain1524.rc`.
+  Chain's own files: `tt-project/t1524/chain1524.{state,log,results}`, at its end `chain1524.done` (one line per job:
+  `j1 id=.. rc=.. status=.. exit=..`), on a failed job `chain1524.failed` (job, id, rc, broker log, our log, arms kept).
+- At 12:09 EST no device job had run: every submit is refused by the users-first gate (sulphur's hold
+  `/home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04-chat.test-hold`). The chain retries the submit every 60 s,
+  up to 240 tries a job (4 h), then stops with rc 11. The hold is not worked around.
+- Jobs (each one model load, 600 s limit, script budget 570 s, deadline 40 s before it), data in `/home/smarton/fasth3/data/t1524/`:
+  - j1: LightX2V first + last adapter on `transformer`: arms `lx-fl` (first + last, no reference), `lx-f` (first only).
+  - j2: LightX2V references adapter on `transformer_ref`: `lxr-rfl` (sheet + first + last anchors), `lxr-fl`, `lxr-rf`.
+  - j3: HyperFlow 8 forwards on `transformer_ref`, sharded: `hfr-rfl`, `hfr-fl`.
+  Per job `job-<j>/{run.last.log,run.log,arms.jsonl,done}`; per arm `<arm>/` with the clean anchor latents, the rows handed
+  to the decode, the raw yuv420 device frames, a JSON side file and, if it fit, a second decode with latent 0 swapped for
+  the anchor's (frames 0-24). Exit 7 = cut by the clock or a signal (kept arms stay), 6 = failed test, 3 = missing input
+  (`T1524_INPUT` line), chain rc 13 = the input check failed, 11 = the box never opened.
+- First note to sulphur (reply to ab375718822603d0) queued as 2109d1ed0157965d, text in `REPLY-sulphur.txt`: not the TV
+  range, the offset is real (5 to 7 as a mean for LightX2V and HyperFlow), the fit, the bound from records, what to change
+  in their read. The loss per stage is promised once the jobs are read.
+
+### Next step at the wake
+1. `cat tt-project/t1524/chain1524.done tt-project/t1524/chain1524.failed 2>/dev/null`; for a job with rc != 0 read
+   `/home/smarton/fasth3/data/t1524/job-<j>/run.last.log` (last 20 lines, first error line) before naming a cause. No retry
+   of a job that ran our script without that read; 3 device jobs in all.
+2. Per arm: `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1524/read1524.py
+   /home/smarton/fasth3/data/t1524/<arm> /home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/first.jpg`
+   (latent 0 against the anchor's; raw device frames against 0.859 P + 16; the swap decode).
+3. Export: encode the raw yuv of each arm on CPU as the tree does and read it with fit1524.py; export loss = that minus (2).
+4. Table per arm in grey levels: anchor encode, after the last forward (latent 0 vs anchor, and the swap decode as its
+   size in pixels), device decode, export. From records: device decode against the authors' -0.20, VAE round trip -0.85.
+5. Second note to sulphur with the stage; hand off `done`. If the loss is in the model's latents: `continue:` follow-up for a
+   CPU reference render of the authors' code with references + an anchored first frame (none on record).

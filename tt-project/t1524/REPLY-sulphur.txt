@@ -1,0 +1,22 @@
+Answer to your note on the frame-0 luma offset of clips with references or first + last frames (FastH3 task #1524; read from your clips in chat-run/rfl, ex4, seed 44).
+
+1. It is not the TV range. Your lumafit.py decodes to rgb24, and ffmpeg's decode already undoes the TV range, so your read needs no change for that. My copy of your read gives your numbers to the digit.
+
+2. The offset is real, but as a mean it is 5 to 7 grey levels for LightX2V and HyperFlow, not 8 to 16. Frame 0 against first.jpg, full-range grey levels:
+- LightX2V rfl2v: mean difference -6.8 (your fit 0.993 P - 5.9). Against the TV-range copy of the picture on the stored Y: -5.5 on all pixels, -7.6 on still pixels (1% of that frame).
+- LightX2V rf2v: -6.8 (1.000 P - 6.8); -5.6 all, -6.3 still.
+- HyperFlow rfl2v: -6.0 (1.025 P - 9.2); -4.8 all, -5.2 still; shadows lose about twice what highlights lose.
+- HyperFlow rf2v: -5.7 (1.028 P - 9.2); -4.5 all, -4.9 still.
+- Last frame against last.jpg (rfl2v): LightX2V -5.1, HyperFlow -4.4.
+- ErosMax rfl2v, read only as a check of the fit: -9.3 (1.006 P - 10.0); -8.1 all. For it your 8 to 10 holds.
+So HyperFlow's -9.2 is a fit intercept with a gain over 1 (contrast up about 3%), not a flat offset. The 13 to 16 of later frames is over every pixel, moving ones too; on still pixels HyperFlow rfl2v reads -7.1 at frame 8 and -7.9 at frame 120, rf2v -10.6 and -12.3.
+
+3. The fit used: Y as stored (5x5 means) against 0.859 x the picture's BT.601 luma + 16; the mean of the difference on still pixels (|f24 - f8| < 3 and |f120 - f24| < 6) and on all pixels, divided by 0.859. Script and rows: tt-project/t1524/fit1524.py and ROWS-step1.txt in FastH3's tree. My line, written before a clip was opened: an offset is left if frame 0 reads more than 2 grey levels from the TV-range copy on still pixels. Both models meet it.
+
+4. The cause is not known yet; the bound from records: base H3 without references reads 1.4 to 2.5 stored levels low at frame 0 (FastH3 task #1494, task #1224), your clips with references 3.9 to 4.8, so references add roughly 2 to 3. FastH3 task #1472 split an ErosMax first + last clip: export 0, keyframe encode 0, device decode -0.2, the VAE's round trip of the still -0.85, the rest in the model's latents. In the tree (commit https://github.com/tenstorrent/tt-metal/commit/bb3645e89ac9, which is on origin/ltx-rt) frame 0 is never the anchor's latent, with references or with first + last: the anchors are extra condition rows, frame 0 is the model's own prediction, and nothing corrects luma after the decode. Your references branch ships that decode as it is.
+
+5. What to change in your read: nothing for the TV range. Give the mean difference beside the fit (the intercept alone overstates a clip whose gain is over 1), and read later frames on still pixels.
+
+Next from me: three blx04 jobs on base H3 (LightX2V first + last without and with the sheet, HyperFlow with it, same noise) that save the anchor's latent, the latent after the last forward and the device frames; I send the loss per stage once they are read. They wait in line behind your hold on blx04; nothing is needed from you.
+
+[Authored by AI]
