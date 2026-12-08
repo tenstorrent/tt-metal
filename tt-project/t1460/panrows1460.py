@@ -46,7 +46,7 @@ for arm in ("R", "L3"):
         f = lambda v: "  -  " if v is None else f"{v:5.3f}"
         txt.append(f" {arm:<3} {s}    {f(vm)} {verdict(vm):<11} {f(vo)} {verdict(vo):<11} {'yes' if counts else 'NO ':<3}{' static-out' if outside else '':<4}"
                    f"  {cd:5.2f}/{ca:5.2f}    {sd:5.3f}/{sa:5.3f}    {f(d.get('swim_mean'))}/{f(a.get('swim_mean'))}/{f(own.get('swim_mean'))}"
-                   f"     {f(d.get('swim_p95'))}/{f(a.get('swim_p95'))}    {f(a.get("mask_iou"))}")  # fmt: skip
+                   f"     {f(d.get('swim_p95'))}/{f(a.get('swim_p95'))}    {f(a.get('mask_iou'))}")  # fmt: skip
         res["pairs"][f"{arm}-s{s}"] = {"ratio_mean": vm, "ratio_own": vo, "BG-S": verdict(vm), "BG-own": verdict(vo), "counts": counts,
                                        "static_outside": outside, "cam_px": [cd, ca], "static_frac": [sd, sa], "mask_iou": a.get("mask_iou"),
                                        "swim_mean": [d.get("swim_mean"), a.get("swim_mean"), own.get("swim_mean")],
