@@ -264,6 +264,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
             executable.chmod(0o755)
         metal = root / "metal"
         metal.mkdir()
+        wrapper = metal / "build/tools/scaleout/tt-run-rank"  # runs the producer as `tt-run-rank -- python3 ...`
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+        wrapper.chmod(0o755)
         mgd_dir = metal / "models/demos/common/prefill/runners/topology_configuration/ci"
         mgd_dir.mkdir(parents=True)
         for system in ("sc1", "sc4"):

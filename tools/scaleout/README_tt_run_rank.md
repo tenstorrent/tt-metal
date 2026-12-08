@@ -39,6 +39,10 @@ mpirun --host "$HOSTS" --mca mpi_ft_enable 1 ... ./build/tools/scaleout/tt-run-r
 # a rank that may take long to close: force it after 300 s instead of 120 s
 mpirun --mca mpi_ft_enable 1 ... tt-run-rank --stop-grace 300 -- python run.py
 
+# a rank whose output a shell tags: tt-run-rank must be the process mpirun starts, so it goes before bash,
+# and bash execs the program (the exabox scripts do this). Inside a container it cannot reach mpirun's PMIx.
+mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- bash -c 'exec ./app > >(sed "s/^/[$(hostname)] /") 2>&1'
+
 # keep the job running when a rank fails; the others are told which rank (see --on-peer-exit)
 mpirun --mca mpi_ft_enable 1 --mca mpi_ft_detector true --mca mpi_ft_detector_period 0.2 \
        --mca mpi_ft_detector_timeout 1 ... tt-run-rank --on-peer-exit notify -- python run.py

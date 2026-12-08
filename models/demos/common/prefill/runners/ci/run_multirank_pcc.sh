@@ -850,7 +850,7 @@ set +e
 "${MPIRUN}" \
   --host "${HOSTS}" "${PRODUCER_PLACEMENT[@]}" --bind-to none --tag-output --allow-run-as-root \
   --output-filename "${RANKLOGS}/producer" \
-  --mca btl self,tcp --mca btl_tcp_if_include "${TCP_INTERFACE}" \
+  --mca btl self,tcp --mca btl_tcp_if_include "${TCP_INTERFACE}" --mca mpi_ft_enable 1 \
   -x PATH -x LD_LIBRARY_PATH \
   bash -lc "cd '${TT_METAL_HOME}'; \
     export PYTHONPATH=${CHILD_PYTHONPATH}; \
@@ -871,7 +871,7 @@ set +e
     ${NUM_LAYERS_ENV} \
     ${PRODUCER_ENV} \
     export LOGURU_LEVEL=INFO; \
-    exec python3 -m models.demos.common.prefill.runners.prefill_producer" 2>&1 | tee "${PRODUCER_LOG}"
+    exec '${TT_METAL_HOME}/build/tools/scaleout/tt-run-rank' -- python3 -m models.demos.common.prefill.runners.prefill_producer" 2>&1 | tee "${PRODUCER_LOG}"
 PROD_RC=${PIPESTATUS[0]}
 set -e
 
