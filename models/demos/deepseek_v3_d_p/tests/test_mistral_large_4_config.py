@@ -363,16 +363,10 @@ def test_tt_mla_layer_config_leaves_models_without_a_schedule_alone():
             assert ttMLA.layer_config(config, layer_idx) is config
 
 
-def test_tt_mla_accepts_a_dense_nope_layer_and_refuses_its_indexer(expect_error):
+def test_tt_mla_accepts_a_nope_layer_with_and_without_its_indexer():
     config = _direct_q_only_config()
-    ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
-    with expect_error(NotImplementedError, "5nmd.2.9"):
-        ttMLA.check_supported(config, 3, has_indexer=True, tp_factor=4)
-    # With a q latent (so direct Q's own indexer refusal is out of the way) the NoPE layer's indexer is still refused.
-    config.q_lora_rank = 2048
-    with expect_error(NotImplementedError, "NoPE layer \\(no_rope_layers\\) with a DSA indexer"):
-        ttMLA.check_supported(config, 3, has_indexer=True, tp_factor=4)
-    ttMLA.check_supported(config, 2, has_indexer=True, tp_factor=4)  # a RoPE layer of the same config
+    for has_indexer in (False, True):
+        ttMLA.check_supported(config, 3, has_indexer=has_indexer, tp_factor=4)
 
 
 def test_tt_mla_refuses_both_nope_layouts_at_once(expect_error):
@@ -382,11 +376,10 @@ def test_tt_mla_refuses_both_nope_layouts_at_once(expect_error):
         ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
 
 
-def test_tt_mla_accepts_a_dense_direct_q_layer_and_refuses_what_direct_q_cannot_do(expect_error):
+def test_tt_mla_accepts_a_direct_q_layer_and_refuses_what_direct_q_cannot_do(expect_error):
     config = _direct_q_only_config()
-    ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
-    with expect_error(NotImplementedError, "5nmd.2.9"):
-        ttMLA.check_supported(config, 0, has_indexer=True, tp_factor=4)
+    for has_indexer in (False, True):  # a direct-Q layer's indexer takes its queries from the hidden state
+        ttMLA.check_supported(config, 0, has_indexer=has_indexer, tp_factor=4)
     with expect_error(ValueError, "tp_factor > 1"):
         ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=1)
     config.mla_merge_qkv_a = True

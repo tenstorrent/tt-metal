@@ -21,7 +21,6 @@ from transformers.modeling_rope_utils import _compute_yarn_parameters
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import mistral4_hf_config
-from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import (
     _llama4_scale_geometry,
     _llama4_scale_host_for,
@@ -29,6 +28,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.rope import (
     has_ssmax,
     lerope_alpha,
     ssmax_position_terms_host,
+    ssmax_weight_host,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_row_of_position
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
@@ -226,7 +226,7 @@ def test_position_term_at_the_last_position_is_ln_2_pow_20_in_bf16():
 
 def test_ssmax_weight_gives_each_q_column_its_heads_scale_and_bias():
     """Hand-sized: 2 heads, 2 q columns per head."""
-    weight = ttMLA.ssmax_weight_host(torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0]), qk_head_dim=2)
+    weight = ssmax_weight_host(torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0]), head_dim=2)
     assert weight.shape == (1, 1, 2, 4)
     assert weight[0, 0].tolist() == [[1.0, 1.0, 2.0, 2.0], [3.0, 3.0, 4.0, 4.0]]
 
@@ -239,7 +239,7 @@ def test_terms_times_weight_is_hf_softmax_scaling():
     scale = (torch.rand(heads, generator=generator) * 0.25 - 0.08).to(torch.bfloat16)
     bias = (torch.rand(heads, generator=generator) * 0.3 + 0.9).to(torch.bfloat16)
     terms = ssmax_position_terms_host(kv_actual, sp, chunk_local)[0, 0]
-    weight = ttMLA.ssmax_weight_host(scale, bias, qk_head_dim)[0, 0]
+    weight = ssmax_weight_host(scale, bias, qk_head_dim)[0, 0]
     multiplier = (terms.float() @ weight.float()).view(sp * chunk_local, heads, qk_head_dim)
     assert (multiplier == multiplier[:, :, :1]).all()  # one factor per head
 

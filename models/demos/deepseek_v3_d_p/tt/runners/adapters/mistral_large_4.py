@@ -37,7 +37,6 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapt
 PENDING_FEATURES = (
     ("tt_metal_tracker-5nmd.2.21", "runtime start-up from the ML4 weight cache (block-mode completeness, owns_kv)"),
     ("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),
-    ("tt_metal_tracker-5nmd.2.9", "indexer queries from the hidden state, and the indexer of a NoPE layer"),
 )
 
 
