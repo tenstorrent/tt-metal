@@ -9,6 +9,7 @@
 
 #include <ttnn/tensor/types.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
@@ -28,8 +29,8 @@ constexpr uint32_t TILE_W = 32;
 //   - geom_args: the reader's named runtime args (name, value); the set depends on the input layout
 //   - aligned_output_bytes: aligned byte size of the output indices buffer page
 uint32_t compute_geometry(
-    const Tensor& input,
-    const Tensor& out_indices,
+    const MeshTensor& input,
+    const MeshTensor& out_indices,
     std::vector<std::pair<std::string, uint32_t>>& geom_args,
     uint32_t& aligned_output_bytes) {
     const bool is_tile = (input.layout() == Layout::TILE);
@@ -95,18 +96,16 @@ uint32_t compute_geometry(
 
 ttnn::device_operation::ProgramArtifacts NonZeroIndicesProgramFactory::create_program_artifacts(
     const NonzeroParams& /*operation_attributes*/, const NonzeroInputs& tensor_args, NonzeroResult& output_tensors) {
-    const auto& input = tensor_args.input;
-    const auto& out_num_indices = std::get<0>(output_tensors);
-    const auto& out_indices = std::get<1>(output_tensors);
-    const auto& input_mesh_tensor = input.mesh_tensor();
-    const auto& out_num_indices_mesh_tensor = out_num_indices.mesh_tensor();
-    const auto& out_indices_mesh_tensor = out_indices.mesh_tensor();
+    const auto& input_mesh_tensor = tensor_args.input.mesh_tensor();
+    const auto& out_num_indices_mesh_tensor = std::get<0>(output_tensors).mesh_tensor();
+    const auto& out_indices_mesh_tensor = std::get<1>(output_tensors).mesh_tensor();
 
-    const bool is_tile = (input.layout() == Layout::TILE);
+    const bool is_tile = (input_mesh_tensor.layout() == Layout::TILE);
 
     std::vector<std::pair<std::string, uint32_t>> geom_args;
     uint32_t aligned_output_bytes = 0;
-    const uint32_t input_page_size = compute_geometry(input, out_indices, geom_args, aligned_output_bytes);
+    const uint32_t input_page_size =
+        compute_geometry(input_mesh_tensor, out_indices_mesh_tensor, geom_args, aligned_output_bytes);
 
     const NodeCoord node = {0, 0};
 
@@ -131,14 +130,14 @@ ttnn::device_operation::ProgramArtifacts NonZeroIndicesProgramFactory::create_pr
     // Every index tuple, staged before one NoC write (worst case: all elements non-zero, volume x 4 x 4 bytes).
     ScratchpadSpec indices_sp{.unique_id = INDICES_SP, .size_per_node = aligned_output_bytes};
 
-    KernelSpec::CompilerOptions::Defines defines = {{"NUM_BYTES", std::to_string(input.element_size())}};
+    KernelSpec::CompilerOptions::Defines defines = {{"NUM_BYTES", std::to_string(input_mesh_tensor.element_size())}};
     if (is_tile) {
         defines.insert({"INPUT_IS_TILE", "1"});
     }
     // IS_FLOAT: -0.0 has a non-zero bit pattern (sign bit set, all others clear).
     // The kernel must mask the sign bit before the != 0 check so that -0.0 is
     // treated as zero, matching torch.nonzero() semantics.
-    if (is_floating_point(input.dtype())) {
+    if (is_floating_point(input_mesh_tensor.dtype())) {
         defines.insert({"IS_FLOAT", "1"});
     }
 
