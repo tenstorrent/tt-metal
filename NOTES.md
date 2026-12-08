@@ -45,15 +45,30 @@
   are ignored) and a convert needs `time_embedder.*` dropped in `flash_state_to_base` (strict load);
   `_timestep_rows` reads both embedders from the checkpoint itself. Nothing written yet at 11:10 EST.
 
+- Goal B written (11:20 EST): commit df018028bd8f on branch `ttp/t1489-cuts`, parent 282bc9b73bfc (+67/-75). Cuts:
+  (a) no device time embedder under `adaln_curve or temb_from_host`, `flash_state_to_base` drops `time_embedder.*`,
+  `pad_time_embed_dim` lost its linear_2 branch; (b) Flash imports `_TIME_EMBEDDER_KEYS, HYPERFLOW_HOST_PREFIXES`
+  from the Turbo module; (c) `_load_flash` sets its fields together at the end + CPU test (second adopt onto a bad
+  folder; fails on the base code, passes on the new); (d) decided: `_timestep_rows` hook STAYS (an override of
+  `_timestep_inputs` would send the legacy precompute site, pipeline_minimax_h3.py:5007, through the
+  `_adaln_t_table` curve branch: not a pure cut, saves about 6 lines, would need a device check of a served pruned
+  model); (e) device test lost ref2va code and one-value parametrizes: id is now `test_flash_end_to_end[blackhole-4x8]`
+  (rig key `4x8`), mp4 name unchanged; review 1515: floor test without MagicMock/stubbed constructor, one assertion
+  `rung // sp_factor <= {9728}`, two docstrings rewrapped.
+  CPU: 65 passed ($TTP_RUN_DIR 5674 cpu-cuts.log); slop clean; build key unchanged (1544d8031e07, build t1442-build).
+  Commits staging models/ use `SKIP=check-models-do-not-import-tests` (hook fails on untouched diffvae_bench.py:756).
+- Rig files committed in the root: tp-commit e8915fb369de. Harness: h3-host-tests.sh collects the Flash test file
+  (harness repo commit 3c04a040; tp-commit refuses harness/ paths).
+- Device (11:25 EST): job 160 (chain b1 = detach chain1489b2, label fit1, tree 282bc9b73bfc) RUNNING. Chain c1
+  (detach chain1489c, run 5674) waits for b1.done, then submits the Goal-B job (label cuts1, tree df018028bd8f, key 4x8).
+
 ## Next
-1. When b1.done exists: read out/fit1/e2e.json (Goal A; its clip_sha256 is Goal B's base). A "failed"/timeout verdict
-   needs a new chain name (b2, label fit2) on the then-warmer cache.
-2. Goal B cuts as a second commit on the LAND branch on top of 282bc9b73bfc (list: spec, tt-project/state/runs/5667/
-   ponytail.json, review 1515's two items), CPU tests (test_flash_minimax_h3.py, tests/unit/
-   test_minimax_h3_adaln_precompute.py, test_minimax_h3_agmm_pins.py) with the build env through `fasth3-cpu`; then
-   prep + collect + one device job: `ttp detach chain1489c --idle-ok "waits on the blx04 broker" -- bash
-   tt-project/t1489/drive1489.sh <root>/tt-project/t1489/b1.done c1 <head> cuts1 4x8`. Its clip sha256 must equal fit1's.
-3. Per commit (282bc9b73bfc first, alone; then the cuts): numstat under 400, `ttp checks --target origin/ltx-rt`,
-   `ttp slop`, ponytail lane (fresh opus subagent, `$TTP_RUN_DIR/ponytail.json`), `ttp push --detach`,
-   `ttp note "landed: <sha> ..."`. Then result.json (message in EST with links), obligation o569, tp-commit of
-   tt-project/t1489 files (`tp-commit --check`), remove the unused tree-57a512c81788.
+1. Read /home/smarton/fasth3/data/t1489/out/fit1/e2e.json (Goal A). Not passed: new chain name b2, label fit2, on the
+   warmer cache (never a longer timeout). Passed with the summary line: on branch `...-land` (282bc9b73bfc; checks
+   4/4 passed on it): `ttp slop --diff origin/ltx-rt..HEAD`, ponytail lane (fresh opus subagent ->
+   `$TTP_RUN_DIR/ponytail.json` on the exact head), `ttp push --detach`, `ttp note "landed: <sha> ..."`.
+2. Read out/cuts1/e2e.json: summary line passed and clip_sha256 equal to fit1's. Then rebase df018028bd8f onto
+   origin/ltx-rt (after Goal A landed; same tree if only the parent moved, say so), numstat under 400,
+   `ttp checks --target origin/ltx-rt`, slop, ponytail, `ttp push --detach` (`--land` if refused), landed note.
+3. tp-commit the new tt-project/t1489 files (b1.*, c1.*, specs), `tp-commit --check`; `ttp obligation receipt o569`;
+   remove /home/smarton/fasth3/data/t1489/tree-* copies; result.json with `message` in EST and links.
