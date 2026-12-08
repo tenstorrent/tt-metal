@@ -93,3 +93,27 @@ Still to do, in order: (1) run `tree1542.py` and a check script in the authors' 
 (noise shas 756ec1996d7212f7 / f5a87675ae07fbcc / 87c0e8f4c39335bb; position ids equal by tensor); (2) the box chain
 from `tt-project/t1536/bean/`; (3) wait model-free on the Beanfield route and a free host; (4) after the render:
 `read1542.py` rows, sheet, PSNR, framing, the verdict and the note to sulphur.
+
+## State (2026-12-08 17:45 EST, after the 6th compaction)
+
+Done: the model-free proof of the hybrid's inputs passes (`check1542.sh`, commit c5b3aace2f5f; record
+`/home/smarton/fasth3/data/t1542/layout/check.json`):
+- position ids after the rewrite equal our tree's by tensor at N=272 (75674 rows, audio from 2288, video from 3098,
+  origin 272.0, last picture at 675.3333, sha dcb5739ccd0ea7a1; 74394 rows differ from the authors' layout) and at
+  N=2288 (77690 rows, last picture at 2691.3333, sha 38d19be774ddf5cd);
+- the seeded noise equals the device arm's: video 756ec1996d7212f7, audio f5a87675ae07fbcc, condition 87c0e8f4c39335bb.
+- The last picture sits at `origin + span - 5/3` (the clip's last pixel frame, inside the last latent frame), not at
+  that latent frame's start: the assert in `anchor1542.py` was wrong and is fixed; the formula always matched.
+- The rewrite depends on N only through the origin, so the box run goes without `--layout-check`; after the render
+  read N from the fetched `layout.pt`, run `tree1542.py <out> <N>` and compare (`check_against_tree`).
+
+Cost of the render (from task 1296's logs): text stage 755 s and 187 GB peak; fp32 run 128 GB resident after load at
+158 frames; the 243-frame run about 200-250 GB and about 230 min a forward at 16 threads, so about 15 h for 4 forwards.
+So: text stage and run both on the Beanfield host (needs `text_encoder` 63 GB, `transformer_ref` 62 GB, `vae` 9.8 GB,
+tokenizer, processor, scheduler, audio parts, and the LightX2V ref2v file 1.3 GB), free memory at least 260 GB there.
+
+Next step: the box chain in `tt-project/t1542/bean/` from `tt-project/t1536/bean/` (stage, job with text + run,
+guard/look/status, go), launched with `ttp detach bean1542 --resumable --idle-ok "waits on the Beanfield route and the
+render" -- bash tt-project/t1542/bean/go1542.sh`; then the hand-off `waiting` on its markers. After the render:
+`read1542.py` rows, sheet (0, 47, 120, 200, 242), PSNR 47 and 120, framing 64-144, the verdict, the note to sulphur
+(`ttp note --reply ab375718822603d0`), the clip's path in the hand-off, the box folder removed and the ledger closed.
