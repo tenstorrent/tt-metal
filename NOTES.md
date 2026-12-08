@@ -37,3 +37,34 @@ Rows (blx04, Flash dense, first+last 1344x768, 6 forwards, seeds 44/42/43, warm 
 Next: when RESULT2.txt has `CHAIN1510B DONE`: `python3 scratch/read1510.py flashq256_15 flashq256b_15 flashq192_15 flashq320k384_15`;
   same-hour check; pick the 15 s pair (q192 +0.35 s so far vs (320,384)); write RULE-1510 before reading clips; qual rows winner vs
   flashq256(b)_15; then table entry 14208 + off switch + CPU test, checks, review, land after 1488's floor is on ltx-rt.
+
+## 12-08 10:50 EST (run 5670, after compaction 4): which cells have an uneven deal, the rule, quality scripts
+
+Per cell (4x8, 110 SDPA cores and 14 heads a device, Q chunk of r tile rows: busiest core = ceil(14*ceil(rows/r)/110)*r):
+
+| cell | rung | rows a device (tile rows) | busiest core q256 | ideal | better pair |
+|---|---|---|---|---|---|
+| 10 s text / first keyframe | 76800 | 9600 (300) | 40 | 38.2 | none (q96: 39, and q96 is 4.2 s slower) |
+| 10 s first + last, floor | 77824 | 9728 (304) | 40 | 38.7 | none |
+| 15 s text / first keyframe | 111616 | 13952 (436) | 56 | 55.5 | none needed: already even |
+| 15 s first + last, floor | 113664 | 14208 (444) | 64 | 56.5 | q192 or q320: 60 |
+| 15 s first + last, no floor | 120320 | 15040 (470) | 64 | 59.8 | q320: 60 |
+
+So the uneven deal exists only in the 15 s first + last cell. The 2.0-2.3 s gaps of 15 s text and first keyframe to the
+author's table are not from the Q deal.
+
+Rule written before any clip of a changed arm: /home/smarton/fasth3/private/flash/RULE-add-1510.txt
+(sha256 d728b764edf0bc6e1d6bd782128ee79117527a6a60a29e6f7fcd8024b8fce746, .sha256 beside it; copy tt-project/t1510/RULE-add-1510.txt).
+Spread file it pins: timings/QUAL-flashld15-vs-flashoff15-n362.txt sha 88c6d620...e8068.
+Quality scripts: tt-project/t1510/qual1510.sh (copy of qual1488.sh, data/t1510/{out,post}), scratch/bgkept1510.sh.
+  ttp detach --cores 4 qual1510 -- env QUAL_ONLY='ex4s-n362-f6-e-*' bash tt-project/t1510/qual1510.sh <ON> <OFF> n362
+  then: bash scratch/bgkept1510.sh <ON> <OFF>
+
+Task 1488 land state (its NOTES, run 5665): Flash port on origin/ltx-rt; floor heads 10 s 2cb1d70adf65, 15 s cd235c0fd478
+(waits on vb15.go). The 14208 table entry matters only when rung 113664 lands; without it the cell runs at 15040 rows
+and needs its own A/B (MINIMAX_H3_AGMM_TABLE_FLOOR=0 and `15040:Q:K` in T1510_Q; run1510.sh does not set 15040 today).
+
+Next: chain b (job 151 flashq256b_15, then flashq320k384_15) -> RESULT2.txt `CHAIN1510B DONE` ->
+`python3 scratch/read1510.py flashq256_15 flashq256b_15 flashq192_15 flashq320k384_15` -> pick by the rule's gain line ->
+qual1510 + bgkept on the winner against its same-hour OFF -> code (table entry 14208 + off switch + CPU test) -> checks,
+review, device job on the head, landing after task 1488's floor is on ltx-rt.

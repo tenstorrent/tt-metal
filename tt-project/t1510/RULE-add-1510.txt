@@ -1,0 +1,29 @@
+RULE addendum, task 1510: ring SDPA chunk pair of dense Flash at 14208 rows a device (the 15 s first + last request on
+floor rung 113664, 1344x768, 6 forwards, blx04). Written 2026-12-08 11:05 EST, before any clip, crop or picture row of
+a changed arm was opened: so far only the step times and the frames_sha256 of jobs 135, 139, 142 and 145 were read.
+
+ARMS. OFF = Q chunk 256 / K chunk 512 (today's pair; labels flashq256_15 and flashq256b_15). ON = one candidate pair
+from the same start noise: Q 192 / K 512 (label flashq192_15) or Q 320 / K 384 (label flashq320k384_15). Seeds 44, 42
+and 43, one warm clip dropped, one blx04 job an arm, ON and its OFF in the same hour.
+
+GAIN LINE. ON counts only when its mean call seconds over the 3 timed clips are 0.1 s or more under its OFF's. Of two
+candidates that count, the one with the lower denoise seconds is judged; the other is not landed.
+
+PICTURE LINES. As RULE-port-add2-1488.txt: ON against OFF from the same noise, lines 1-9 of RULE.txt with OFF in the
+place of "served"; lines 4-7 apply (the request has a start and a last picture). First pass (PSNR, latent PCC, audio
+cosine of ON against OFF, per seed) is posted and decides nothing alone. The 2x fur crops at frames 8 / 24 / 120 and
+the ON-minus-OFF difference video are read before the numbers of line 4 decide (same scene, same motion, no new
+artifact).
+BACKGROUND ROW. bgkept.py background kept share of ON at most 0.01 lower than OFF on the three-seed mean. A clip
+that swims does not land (msg 1532).
+TOLERATED MISS. A line that does not hold as written is tolerated only when it misses by no more than the 15 s dense
+arm-to-arm spread task 1488 measured: for that line's measure, the absolute difference of the three-seed means of its
+two dense arms flashld15 and flashoff15, as printed in timings/QUAL-flashld15-vs-flashoff15-n362.txt (sha256
+88c6d62038a03d74eff83903e2cfb5e0cfc468c2686322ab0e89463b215e8068). A miss beyond that is a MISS and the pair stays
+off. Each tolerated miss is told with its numbers in the note to sulphur and to the user; none is called a hold.
+
+UNCHANGED. The change is one table entry for 14208 rows a device. A CPU test shows every other length keeps its pair;
+on the exact head one blx04 job byte-compares (frames and audio) a Flash 10 s first + last clip and one served 8-step
+HyperFlow clip with the base head's.
+
+VBENCH. Only through fasth3-score, never on blx04; where its rows are not in when the pair is decided, that is said.
