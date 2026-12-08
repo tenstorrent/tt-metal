@@ -28,3 +28,15 @@
 2. Compare per forward with the reference (cell first-parting-forward): cosine and PSNR of x_i and v_i.
 3. Read `bf16-f0/forward00.pt` against the reference's forward00.pt `v` (cell bf16-cpu-forward) and against the device's v_0.
 4. Cell accurate-defaults: arm O's switches named; a job only if something beyond arm O can be set.
+
+## State at 10:01 EST (after the 4th compaction)
+- cpu1517 (bf16 CPU forward 0, blx04, 8 threads) runs: /home/smarton/fasth3/data/t1517/bf16-f0/, rc file $TTP_RUN_DIR/cpu1517.rc
+  (run 5643). When forward00.pt is there: compare its v/va with ref forward00.pt (rows [1008:], audio).
+- Authors' own number format: torch.bfloat16 (pipeline.py:123, :294, :306; README.md:152 at dc67ea77de77). Our
+  reference of task 1446 forced float32 (tt-project/t1446/ref1446.py:253, :358-359).
+- Lane: yyz2-d35u08 gate said "not yet" at 09:42 and 09:57 EST; at 10:00 EST tt-buddy's list reads free with a broker.
+  blx04: broker up, device not held; arm O's build, tree and caches are intact under /home/smarton/fasth3/data/t1445/port/.
+- Dump plan: driver copy of tt-project/t1445/drive_port1445.py that wraps MiniMaxH3Transformer3DModel.forward
+  (keyword inputs video_1BVC, audio_1BAC; returns (video, audio)) and saves per forward x, v, xa, va as npy for the
+  non-warm clip. 0 of 3 device jobs used.
+- Next: write drive_dump1517.py + run1517.sh (+ submit/chain), check mode, lint, submit one job, hand off waiting.
