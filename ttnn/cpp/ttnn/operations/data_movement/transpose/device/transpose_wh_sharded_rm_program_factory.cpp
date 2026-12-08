@@ -149,6 +149,11 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     const bool use_out_staging = output_path.use_out_staging;
     const uint32_t output_row_bytes = H * output_tensor.element_size();
     const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
+    TT_FATAL(
+        !use_narrow_row || output_row_pitch == output_row_bytes,
+        "transpose_wh sharded RM: narrow-row pack needs output rows of {} B to be dense, but the output pitch is {} B",
+        output_row_bytes,
+        output_row_pitch);
 
     ProgramSpec spec{.name = "transpose_wh_sharded_rm"};
 
