@@ -207,3 +207,64 @@ Build of 38050129ed12 is done (rc 0, switch off by default). Kernel body, all un
   seconds a forward, set-up, call (fasth3_ab.py table; off = 2.22 s a forward, 15.04-15.38 s a call); bucket check against task 1501 (114.7 ms a forward at 10 s);
   (3) qual1511.sh picture rows for the 10 s pair, crops and x8 difference videos first, against RULE-add-1511.txt; (4) 15 s pair the same way;
   (5) stop check: under 0.1 s a clip at both lengths -> post rows, land nothing; (6) landing steps as listed in run 5767's notes.
+
+## Run 5799 (from 15:00 EST 12-08)
+
+10 s pair read (Flash dense first + last, 1344x768, 6 forwards, blx04, lazy build f5a25be70de7):
+- off = job 199 (lzoff10a): call 15.384 / 15.108 / 15.035 s (s44/s42/s43), forwards 2.21-2.24 s; hashes = task 1488's.
+- on = job 208 (lzon10a): rc 0, call 15.244 / 14.947 / 14.955 s, forwards 2.197-2.21 s; hashes b4178295a4bb / b00f44f6f441 /
+  d167de78a2b9.
+- Table (`table1511.py` + `fasth3_ab.py table`, 2 steady clips an arm): off clip 15.07 s, forwards 13.37 s, 2230 ms a
+  forward, set-up 0.07; on 14.95 s, 13.23 s, 2205 ms, set-up 0.09. Gain 0.12-0.13 s a clip (16-26 ms a forward clip by clip,
+  warm clips included). Host load1 41-47 (off) and 34-37 (on). Forwards drift up 20-30 ms inside a job in both arms.
+- Bucket check: `fasth3-reconcile bucket "rescale: salad_correct_row + sub_exp_first_col_blocks" 2.44 47 25 ...` exits 1:
+  114.7 ms a forward (task 1501, with marks) against 25 ms saved, gap 89.7 ms. Not settled by a measure. By reading the
+  kernel (compute_streaming.hpp 1268-1335) the accept path is not free: per K chunk and Q chunk it does a sub + pack of the
+  max tiles, a PACK_DONE rendezvous, a column-max reduce + pack, a second rendezvous, tensix_sync + read_tile_value and
+  the sum fold; and task 1501's marks each wait for the math unit to drain, so its rescale bucket also held the tail of the
+  V matmul, which stays. Redo steps are 0.16-0.28 % in the emulation (about 2 ms a forward if the device matches).
+  What settles it: task 1496's marks (patch1496.py) on the lazy kernel, one 10 s profile job.
+15 s off = job 209 (lzoff15a): hashes 8adfa694a674 / 102b98c86283 / 121f169a4ec9 = task 1488's (switch off byte-equal
+at 15 s too); call 29.261 / 29.039 / 29.155 s, forwards 4.40-4.44 s, load1 27-30.
+In the broker line at 15:04 EST: job 215 (lzoff10b, 5th), job 217 (lzon15a, 7th); lzon10b not yet submitted (chain1511tt,
+pid 111405); chain1511tt15 pid 836897.
+Picture rows 10 s: `qual1511.sh lzon10a lzoff10a` detached (run 5799, qual1511-10a.rc); output
+/home/smarton/fasth3/data/t1511/post/lzon10a-vs-lzoff10a/, table /home/smarton/fasth3/private/flash/timings/QUAL-lzon10a-vs-lzoff10a.txt.
+The script's difference videos are frame-to-frame per arm; the rule's ON-minus-OFF x8 video is made apart (look/onoff-s44-x8.mp4).
+VBench: list /home/smarton/fasth3/data/t1511/vb/list10.txt; `fasth3-score --bean --list` gave route none at 15:05 EST (rc 75:
+yyz2-d26u02 does not answer, yyz2-d35u08 busy). Retry when `tt-project/harness/bin/fasth3-score-bean up` passes; never exabox
+(lane withdrawn) and never blx04.
+
+### 10 s cell judged (15:20 EST 12-08): gain 0.12 s a clip, picture lines 1 and 2 MISS, nothing lands at 10 s
+Timing (jobs 199 off, 208 on; first clip of each arm dropped; seeds 44/42/43): off 15.07 s a clip, 2230 ms a forward;
+on 14.95 s, 2205 ms a forward; gain 0.12-0.13 s a clip (just over the 0.1 s gain line).
+Picture rows (qual1511.sh; table /home/smarton/fasth3/private/flash/timings/QUAL-lzon10a-vs-lzoff10a.txt; ON/OFF, 3-seed mean):
+- first pass: luma PSNR 26.43 dB (26.72 / 26.20 / 26.38), latent PCC 0.9816, frames PCC 0.95, start noise equal.
+- 1 flicker sign text 0.331 / 0.166 (per seed 0.354/0.172, 0.322/0.158, 0.316/0.167): MISS, 2.0x (line 1.03x, spread 0.001).
+- 1 flicker leaves 0.323 / 0.164 (0.325/0.181, 0.310/0.131, 0.335/0.180): MISS, 2.0x (spread 0.004).
+- 2 still-area pulse 0.1290 / 0.0356 (0.1299/0.0237, 0.1359/0.0386, 0.1212/0.0446): MISS, 3.6x (spread 0.0003).
+- 3 held frames 5.7 / 9.7 %: hold. 4 fur 2.05/1.97, 2.05/1.91, 2.52/2.44 (frames 8, 24, 120): hold. 5 eyes 1.789/1.768: hold.
+- 6 luma 123.5/123.4, 122.9/122.3, 122.3/121.8, 121.1/120.8 (frames 0, 8, 24, 120): hold. 7 last frame 34.29/34.24 dB: hold.
+- no background-stability or bgkept row came out for this first + last cell (dirs bg, bgkept empty; mos/cams/ex4s -a
+  requests "missing in an arm"): the background measure of the rule is not in.
+Looked at before the numbers (post/lzon10a-vs-lzoff10a/look/): chest, eyes, quills crops of seed 44 are the same picture in
+both arms; onoff-s44-x8.mp4 (ON minus OFF x8) and onoff/onoff-s44-x8-sheet.png: background and sign text differ faintly,
+hedgehog and rabbit strongly (the motion path diverges, as with any numerics change); onoff/tdiff-off-over-on.png
+(frame-to-frame x8, frames 40/41/49/57, OFF on top): ON has visible speckle over the still background where OFF is near black.
+So the extra flicker is real and visible, on all three seeds.
+Not the usual divergence: the sparse kernel with its own lazy rescale reads equal flicker against dense
+(QUAL-flashbd1-vs-flashd1-*.txt: text 0.156/0.156, pulse 0.0431/0.0380). The CPU emulation did not predict it (lazy and
+exact both 2.60 % off float64, lazy against exact 0.85 %), but the emulation is a bf16 model, not the device (emulated exact
+against the device's out 3.7 %). Cause NOT found. Candidates, untested: (a) the dense port accumulates P@V and the sums in
+place through bf16 / the 16-bit DEST, the sparse kernel keeps Float32 slots (its comment at sparse_ring_streaming.hpp 609-618);
+(b) the device's approximate exp (exp_packthread_tile<true, ...>) has an error that depends on the input's offset from 0, and
+the lazy path moves that offset by the growth (up to 16 ln2), per Q chunk and per forward, where the exact path always puts
+the row max at the same input. What settles it: one device job running lazy and exact on the real Flash Q/K/V dumps
+(out/flashondump, out/flashondump15), lazy against exact against float64 per K chunk.
+Decisions: 10 s b blocks dropped (job 215 lzoff10b killed in the queue, chain1511tt stopped by pid; they cannot change the
+outcome); 15 s on arm (job 217, lzon15a) kept: the 15 s gain and rows say whether fixing the port is worth it.
+Next step: when tt-project/t1511/chain1511t-lzon15a.done exists: `python3 tt-project/t1511/table1511.py
+/home/smarton/fasth3/data/t1511/out lzoff15a lzon15a && python3 /home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3_ab.py
+table /home/smarton/fasth3/data/t1511/out/ab-lzoff15a-lzon15a.jsonl`; read QUAL-lzon15a-vs-lzoff15a-n362.txt (waiter
+qual1511-15a of run 5799); make the ON-minus-OFF x8 video for 15 s; final hand-off: nothing landed, follow-ups (device
+numerics on the dumps and the fix; profile with task 1496's marks for the 25 against 114.7 ms gap; VBench once a host is up).
