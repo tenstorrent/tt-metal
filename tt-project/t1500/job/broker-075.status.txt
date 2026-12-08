@@ -1,0 +1,8 @@
+Job:     075
+Owner:   smarton
+Status:  completed
+Command: bash /home/smarton/fasth3/tt-metal/tt-project/t1500/run1500.sh 570 dn1=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,ex4s-n243-f6-e-s42,ex4s-n243-f6-e-s43
+Exit:    0
+Runtime: 151.6s
+Idle:    5.0s with the device held and no device work
+Log:     /var/log/tt-device-broker/2026-12-08_114931_075.log

@@ -1,0 +1,20 @@
+[12:11:42] [stdout] 2026-12-08 12:11:42.040 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
+[12:11:42] [stdout] 2026-12-08 12:11:42.040 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
+[12:11:42] [stdout] 2026-12-08 12:11:42.040 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)
+[12:11:42] [stdout] T1500 load end dn1: 12:11:42 up  6:34,  0 users,  load average: 33.79, 43.26, 51.30
+[12:11:42] [stdout] T1500 dn1: ok
+[12:11:42] [stdout] T1500 job: exit 0
+
+======================================================================
+FINISHED:    2026-12-08T12:11:42.728799
+STATUS:      completed
+EXIT CODE:   0
+WAIT TIME:   1179.2s
+RUNTIME:     151.6s
+DEVICE IDLE: 5.0s
+======================================================================
+[12:11:43] [broker] [health-gate/post-job] host-pci: OK — 32/32 functions bound to tt-kmd with every BAR assigned and no link below its expected width or speed
+[12:11:43] [broker] [health-gate/post-job] heartbeat: HEALTHY — all 32 chips' ARC heartbeat advancing
+[12:11:44] [broker] [health-gate/post-job] snapshot: OK — all 32 chips enumerated with live ARC telemetry
+[12:11:45] [broker] [health-gate/post-job] eth-heartbeat: OK — all active-eth cores advancing (1s)
+[12:11:45] [broker] [health-gate/post-job] device healthy; no reset needed
