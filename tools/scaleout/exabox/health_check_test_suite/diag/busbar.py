@@ -445,6 +445,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
         elif hot:
             named = ", ".join(f"{format_bdf(n['pci'])} {n['mhz']} MHz" for n in qrec["never"])
             why = f"AICLK still over {QUIET_MHZ} MHz after {cap_s:g} s before {st.name}: {named}"
+            if (qrec.get("send") or {}).get("error"):
+                why += f" (the idle request failed: {qrec['send']['error']})"
             _add(phase, BUSBAR_QUIET_CLOCK, WARN, why, data=qrec, parts=hot, ip="asic")
         elif qrec:
             why = f"{qrec['at_idle']}/{qrec['chips']} chips at <= {QUIET_MHZ} MHz {qrec['settle_s']:g} s into the quiet"

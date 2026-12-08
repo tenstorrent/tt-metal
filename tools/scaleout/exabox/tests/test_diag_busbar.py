@@ -596,6 +596,12 @@ class TestStage(BusbarCase):
         _, by = self.run_stage(STEPS[:1])
         self.assertEqual(by["busbar_quiet_clock"].parts, [format_bdf(BDFS[2])])
 
+    def test_a_failed_idle_request_is_named_in_the_warn(self):
+        (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
+        with mock.patch.object(busbar, "_arc_send", lambda *a: {"sent": 0, "failed": [], "error": "no tt_umd"}):
+            _, by = self.run_stage(STEPS[:1])
+        self.assertIn("the idle request failed: no tt_umd", by["busbar_quiet_clock"].details)
+
     def test_every_quiet_sends_the_idle_request_and_is_recorded_a_pass(self):
         # each step's load is its own process; tt-umd's close leaves chips at full clock, so the quiet asks for idle
         phase, _ = self.run_stage(STEPS)
