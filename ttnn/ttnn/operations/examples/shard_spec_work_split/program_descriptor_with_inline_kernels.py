@@ -303,11 +303,11 @@ def shard_grid_cores(device, memory_layout, cores):
     grid = device.compute_with_storage_grid_size()
     if memory_layout == "height":
         if not 1 <= cores <= grid.x * grid.y:
-            raise ValueError(f"resident_shard_locality: {cores} Tensix cores do not fit the {grid.x}x{grid.y} grid")
+            raise ValueError(f"shard_spec_work_split: {cores} Tensix cores do not fit the {grid.x}x{grid.y} grid")
         return [ttnn.CoreCoord(k % grid.x, k // grid.x) for k in range(cores)]
     rows, cols = cores
     if rows > grid.y or cols > grid.x:
-        raise ValueError(f"resident_shard_locality: block grid {rows}x{cols} does not fit {grid.x}x{grid.y}")
+        raise ValueError(f"shard_spec_work_split: block grid {rows}x{cols} does not fit {grid.x}x{grid.y}")
     return [ttnn.CoreCoord(c, r) for r in range(rows) for c in range(cols)]
 
 
@@ -370,26 +370,26 @@ def alias_eligible(shard_rows, shard_width):
 def _geometry(input_tensor):
     mc = input_tensor.memory_config()
     if not mc.is_sharded() or mc.buffer_type != ttnn.BufferType.L1:
-        raise ValueError("resident_shard_locality: input must be L1-sharded")
+        raise ValueError("shard_spec_work_split: input must be L1-sharded")
     if input_tensor.layout != ttnn.ROW_MAJOR_LAYOUT or input_tensor.dtype not in (ttnn.bfloat16, ttnn.float32):
-        raise ValueError("resident_shard_locality: input must be ROW_MAJOR bfloat16 or float32")
+        raise ValueError("shard_spec_work_split: input must be ROW_MAJOR bfloat16 or float32")
     if mc.memory_layout not in (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.TensorMemoryLayout.BLOCK_SHARDED):
-        raise ValueError("resident_shard_locality: only HEIGHT_SHARDED and BLOCK_SHARDED are supported")
+        raise ValueError("shard_spec_work_split: only HEIGHT_SHARDED and BLOCK_SHARDED are supported")
     spec = mc.shard_spec
     if spec.orientation != ttnn.ShardOrientation.ROW_MAJOR:
-        raise ValueError("resident_shard_locality: only ROW_MAJOR shard orientation is supported")
+        raise ValueError("shard_spec_work_split: only ROW_MAJOR shard orientation is supported")
     shard_rows, shard_width = spec.shape
     total_rows, width = list(input_tensor.shape)
     page_cols = width // shard_width
     if total_rows % shard_rows or width % shard_width:
-        raise ValueError("resident_shard_locality: tensor must be a whole number of full shards")
+        raise ValueError("shard_spec_work_split: tensor must be a whole number of full shards")
     return spec, shard_rows, shard_width, total_rows, page_cols
 
 
 def create_program_descriptor(input_tensor, output_tensor, *, variant, kernel_iters=1, swap_nocs=False):
     """swap_nocs: ablation knob - reader on NoC1 / writer on NoC0 instead of the default NoC0 / NoC1."""
     if variant not in VARIANTS:
-        raise ValueError(f"resident_shard_locality: variant must be one of {VARIANTS}, got {variant!r}")
+        raise ValueError(f"shard_spec_work_split: variant must be one of {VARIANTS}, got {variant!r}")
     spec, shard_rows, shard_width, total_rows, page_cols = _geometry(input_tensor)
     grid = spec.grid
     cores = ttnn.corerange_to_cores(grid, None, True)  # shard order (ROW_MAJOR)
@@ -401,7 +401,7 @@ def create_program_descriptor(input_tensor, output_tensor, *, variant, kernel_it
     if variant == "local_alias":
         if not alias_eligible(shard_rows, shard_width):
             raise ValueError(
-                "resident_shard_locality: local_alias needs shard height % 32 == 0 and shard width % 32 == 0 "
+                "shard_spec_work_split: local_alias needs shard height % 32 == 0 and shard width % 32 == 0 "
                 f"(<= {MAX_CHUNK_TILES} tiles), got [{shard_rows}, {shard_width}]"
             )
         ct = shard_width // TILE
@@ -495,14 +495,14 @@ def _compute_config(dtype):
     return cfg
 
 
-def resident_shard_copy(input_tensor, *, variant="local", kernel_iters=1, swap_nocs=False):
+def sharded_row_major_copy(input_tensor, *, variant="local", kernel_iters=1, swap_nocs=False):
     """tilize -> untilize of an L1-sharded ROW_MAJOR bf16/fp32 tensor; output has the input's memory config.
 
     variant: "resplit" (work split ignores the shard spec), "local" (work split = shard spec,
     local copies) or "local_alias" (local, CBs aliased onto the shards; whole-tile shards only).
     swap_nocs: ablation only - run the reader on NoC1 and the writer on NoC0."""
     if kernel_iters < 1:
-        raise ValueError(f"resident_shard_locality: kernel_iters must be >= 1, got {kernel_iters}")
+        raise ValueError(f"shard_spec_work_split: kernel_iters must be >= 1, got {kernel_iters}")
     output_tensor = ttnn.allocate_tensor_on_device(
         ttnn.Shape(list(input_tensor.shape)),
         input_tensor.dtype,
