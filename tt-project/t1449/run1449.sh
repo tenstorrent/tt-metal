@@ -1,9 +1,8 @@
 #!/bin/bash
 # run1449.sh <label> <budget seconds | check> <plan> <optional plan | ->
-# One blx04 broker job of task #1449 (obligation o569, the colour gain of ErosMax clips over their first frames; user
-# message id 3815): one model load of the low-step ErosMax file, then the plan's clips at 10 s 1344x768
+# One device broker job for the colour gain of ErosMax clips over their first frames: one model load of the low-step ErosMax file, then the plan's clips at 10 s 1344x768
 # (drive_t1449.py), kept as lossless yuv420p frames. Rule: /home/smarton/fasth3/private/erosmax-colour/RULE.txt.
-# A copy of task #1431's run1431.sh. The build is task 1140's worktree t1140-land (its C++ sources match the tree);
+# The build is the worktree t1140-land (its C++ sources match the tree);
 # the tree copy, weights and kernel caches are staged by prep1449.sh.
 #   labels  v1t   as served, on the ltx-rt commit 74d30a3909cd      (the ErosMax file /home/sulphur/models/v1/v1t.safetensors)
 #           v1to  the same with every speed default off (as task 1422's label off): all-gather matmul accurate, FF-up

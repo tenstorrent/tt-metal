@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""rule1449.py: the rows of /home/smarton/fasth3/private/erosmax-colour/RULE.txt (C1-C7) for clips of task #1449.
+"""rule1449.py: the rows of /home/smarton/fasth3/private/erosmax-colour/RULE.txt (C1-C7) for this task's clips.
 
   post SRC NAME[.TAG] ...   per clip (SRC/NAME[.TAG].yuv with SRC/NAME.json): the raw export (x264 veryfast crf 17
                             mbtree=0), the colour video over |frame - the one before| x8, 3x fur crops at frames

@@ -1,8 +1,8 @@
 #!/bin/bash
 # chain1449.sh <name> <label> <plan> [<optional plan>|-] [<max jobs, default 1>]
-# Task #1449's chain (the colour gain of ErosMax clips over their first frames, rule
-# /home/smarton/fasth3/private/erosmax-colour/RULE.txt; order of message id 3815), a copy of task #1431's. Jobs of one
-# label on blx04's broker: run1449.sh <label> 570 <plan> <optional plan> (600 s, preemptable); a job that ends with
+# The chain for the colour gain of ErosMax clips over their first frames (rule
+# /home/smarton/fasth3/private/erosmax-colour/RULE.txt). Jobs of one
+# label on the device broker: run1449.sh <label> 570 <plan> <optional plan> (600 s, preemptable); a job that ends with
 # part of its required plan (exit 7) is followed by one more, up to <max jobs>. The task's cap is T1449_CAP jobs that
 # ran (default 6), over all its chains. A job cancelled or expired in the queue never started and is no try; nor is
 # one the broker ended or lost before our script printed a line, up to 3 times a chain.

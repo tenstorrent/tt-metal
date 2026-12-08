@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sheet1449.py: what the eye checks beside task #1449's chroma rows.
+"""sheet1449.py: what the eye checks beside the chroma rows.
 
   sheet OUT.png FRAMES LABEL=CLIP.mp4 ...   a grid, one row per clip and one column per frame (FRAMES like 0,4,24),
                                             each cell at 1/3 size; LABEL=PICTURE.png gives the picture in every column

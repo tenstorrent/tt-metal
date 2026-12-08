@@ -28,9 +28,7 @@ def mod(name, path):
     return m
 
 
-def unpatch(rows, h=LH, w=LW):
-    t = rows.shape[0] // (h * w // 4)
-    return rows.reshape(t, h // 2, w // 2, C, 2, 2).transpose(3, 0, 1, 4, 2, 5).reshape(C, t, h, w)
+unpatch = mod("lat1449", HERE / "lat1449.py").unpatch  # (rows, h, w) -> channels x frames x h x w
 
 
 def blocks(p, k):
@@ -68,7 +66,7 @@ def main():
     for st in fit:
         hand = st.endswith(".u")
         base = st[:-2] if hand else st
-        lat = unpatch(np.load(base + (".up.npy" if hand else ".lat.npy")))[:, -72:]
+        lat = unpatch(np.load(base + (".up.npy" if hand else ".lat.npy")), LH, LW)[:, -72:]
         got = {t: frame(st + ".yuv", round(3.4 * t)) for t in range(0, 72, 2)}
         for t, g in got.items():
             xs.append(lat[:, t].reshape(C, -1).T)
@@ -99,12 +97,12 @@ def main():
     ns = {"torch": torch}
     exec(src[src.index("def _post(") : src.index("INJECT = (")], ns)  # the _post function alone
     full = np.load(stem + ".lat.npy")
-    z = torch.from_numpy(unpatch(full)[None, :, -72:].copy())
+    z = torch.from_numpy(unpatch(full, LH, LW)[None, :, -72:].copy())
     a = torch.from_numpy(unpatch(np.load(stem + ".small.npy"), 32, 56)[None].copy())
     k = torch.from_numpy(
-        unpatch(full[: LH * LW // 4])[:, 0].copy()
+        unpatch(full[: LH * LW // 4], LH, LW)[:, 0].copy()
     )  # the request's keyframe rows (clean picture latent)
-    up = torch.from_numpy(unpatch(np.load(stem + ".up.npy"))[None].copy())
+    up = torch.from_numpy(unpatch(np.load(stem + ".up.npy"), LH, LW)[None].copy())
     rows = {"as it is": z, "hand-off (up)": up}
     for tag in ("pm", "ps", "pk", "pw"):
         rows[tag] = ns["_post"](tag, z, a, k)

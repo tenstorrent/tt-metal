@@ -1,5 +1,5 @@
 #!/bin/bash
-# Task #1449's copy of harness/templates/blx04-submit.sh (task #1359's template): only the names changed.
+# A copy of the harness's device submit template, kept line for line so the two can be diffed: only the names changed.
 # From t1356's copy (task 1324's copy of t1109/blx04-submit.sh; preemptable jobs). Submit one spec
 # (blx03-runner format: ID/TASK/TIMEOUT/WORKDIR/ENV/CMD/NEEDS) as a blx04 (g15blx04) broker job, run on blx04 itself.
 # Refuses while device work is stopped (user #360: no state/user-backup-done), unless fasth3-box-health blx04 passes,

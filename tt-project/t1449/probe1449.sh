@@ -1,5 +1,5 @@
 #!/bin/bash
-# probe1449.sh <chain> [<chain> ...]: wait probe of task #1449 (read-only, seconds). Exit 0 once one of the named
+# probe1449.sh <chain> [<chain> ...]: wait probe of this task's chains (read-only, seconds). Exit 0 once one of the named
 # chains (ja, jb, jc, jd) has ended and the post step of each of its jobs has written its rows (or 30 min have passed
 # since its done file), or once a named chain's driver is gone and left no done file. Else one fixed line and exit 1.
 D=$(cd "$(dirname "$0")" && pwd)

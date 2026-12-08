@@ -1,5 +1,5 @@
 #!/bin/bash
-# prep1449.sh [<commit>]: stage task #1449's data folder (CPU only, reflink copies; run through harness/bin/fasth3-cpu).
+# prep1449.sh [<commit>]: stage this task's data folder (CPU only, reflink copies; run through harness/bin/fasth3-cpu).
 # The tree copy of the ltx-rt commit 74d30a3909cd (or of <commit>, the head to be pushed, beside it), task 1431's
 # weights cache (the v1t leaf serving's load uses) and kernel cache (same tree and build; the two-pass kernels), task
 # 1422's kernel cache on top (the speed-defaults-off kernels, same build), and task 1431's cases.json and frames

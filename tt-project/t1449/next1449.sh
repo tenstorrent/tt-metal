@@ -1,6 +1,6 @@
 #!/bin/bash
 # next1449.sh <chain to wait for> <file that must exist then> <chain1449.sh arguments...>
-# Keeps one job of task #1449 in blx04's line without a model wake: starts the next chain once chain <chain to wait
+# Keeps one job of this task in the device broker's line without a model wake: starts the next chain once chain <chain to wait
 # for> has ended (its .done file) and the file it needs from that chain exists. Exit 4: the file is missing, no submit.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)

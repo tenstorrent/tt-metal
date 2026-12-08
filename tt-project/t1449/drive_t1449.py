@@ -1,10 +1,30 @@
-# READY1449
-"""Task #1449, the colour gain of ErosMax clips over their first frames (rule
-/home/smarton/fasth3/private/erosmax-colour/RULE.txt; user message id 3815). This file is task 1431's driver
-(tt-project/t1431/drive_t1431.py) with its number replaced by 1449, so "task 1449" in the older text below means task
-1431 or the task it copied. Every arm here sends MINIMAX_H3_PROMPT_KEYFRAMES=0, as serving does for these cells.
-Arms added by this task (every two-pass arm also keeps <name>.small.npy, <name>.up.npy and <name>.lat.npy: the small
-pass's latent, the upscaler's output and the final rows; its record holds the refine's re-noise fit):
+"""Device driver for the colour gain of ErosMax clips over their first frames (rule
+/home/smarton/fasth3/private/erosmax-colour/RULE.txt). Every arm here sends MINIMAX_H3_PROMPT_KEYFRAMES=0, as serving
+does for these cells.
+
+One model load of the low-step ErosMax file (label v1t) or of the Mystic fuse (v1tm025), then the plan's clips, 10 s
+at 1344x768 from the ex4 start picture. A plan token is ex4s-10-f<forwards>-<arm>-s<seed>[-w]:
+  arm eu   one pass as serving renders the mode: MINIMAX_H3_SAMPLER=euler, <forwards> forwards at full size, and the
+           per-request switch serving sets for the cell (sulphur ltx_server/h3.py at 53b0d6c93: H3_SOL_DENSE_JOB=1
+           for the Mystic 8-forward start-picture clip, nothing for ErosMax).
+  arm 2p   as served for ErosMax, the card's two-pass recipe as one request: MINIMAX_H3_SAMPLER=lcm,
+           MINIMAX_H3_LOWRES_STEPS=<forwards>, MINIMAX_H3_LOWRES_SCALE=2/3 (896x512, latent 32x56),
+           MINIMAX_H3_LOWRES_UPSCALE=learned (the 2D conv upscaler named at load by MINIMAX_H3_LOWRES_UPSCALER),
+           MINIMAX_H3_REFINE_STEPS=3 at the default denoise 0.3. <forwards> + 3 forwards.
+  arm 2e   arm 2p's keys with MINIMAX_H3_SAMPLER=euler (the Euler step in both passes; the same start noise and
+           refine noise).
+  -w       the warm-up render of the arm (kept, marked untimed): every arm is rendered twice, as a block.
+The upscaler is built at load, so the one-pass clips of a job run in a process that also holds it. An arm whose clip
+raised is not rendered again in the job.
+Kept per clip: lossless yuv420p frames (<name>.yuv), the waveform, the record <name>.json (start-noise sha256 of
+every draw, sigmas, time per step, sections, decode profile, the upscaler and refine lines of the log). Every two-pass
+arm also keeps <name>.small.npy, <name>.up.npy and <name>.lat.npy (the small pass's latent, the upscaler's output and
+the final rows); its record holds the refine's re-noise fit.
+
+Colour arms:
+  ch, cp, c0, cs   arm 2p with MINIMAX_H3_REFINE_COLOR=handoff, picture, frame0, frame0-smooth (COLOR_OF).
+  eh, ep, e0, es   the same four on arm 2e's keys (with f3r1: on the fast stream recipe).
+  2i   the refine alone under this label, from another label's hand-off latent.
   2x   arm 2p with extra decodes: <name>.u.yuv (the hand-off latent) and <name>.pm/ps/pw/pk.yuv, the final latent
        after a match to the small pass's latent (pm: mean per channel and latent frame; ps: mean and std; pw: the low
        band from the small pass; pk: pm, then every frame moved by what latent frame 0 is off the clean picture latent).
@@ -14,7 +34,7 @@ pass's latent, the upscaler's output and the final rows; its record holds the re
            per channel and latent frame; done in this driver's hand-off hook); 2w, 2v: the same under Euler.
   A token f8r1 or f8r2 runs 1 or 2 refines instead of 3 (f3r1: the fast recipe).
   Labels: v1t (as served), v1to (every speed default off), v1th (the head to be pushed).
-Arms of task 1431:
+Head-dip arms (the letters are the head-dip rule's arm names):
   2p   S, as served for ErosMax: 8 LCM forwards at 2/3 size, the learned upscaler, 3 LCM forwards at full size.
   lc   P, the control: one pass of 8 LCM forwards at full size.
   eu   one pass of 8 Euler forwards at full size (what serving sends for a Mystic start-picture job).
@@ -25,33 +45,14 @@ Arms of task 1431:
   2f   B2: arm 2p with the clean full-size encode of the start picture put back at latent frame 0 of the upscaled
        latent before the refine (done in this driver's hand-off hook; the tree has no such switch).
   Every two-pass arm records how far latent frame 0 of the hand-off is from that clean encode (handoff_first_latent).
-  Arms 2a and 2l (MINIMAX_H3_FIRST_LATENT_HOLD=full) belong to task 1369's unlanded branch: never planned here.
+  Arms 2a and 2l (MINIMAX_H3_FIRST_LATENT_HOLD=full) need a value only an unlanded branch has: never planned here.
   2d   B3 (RULE.txt Addendum 3): arm 2p with MINIMAX_H3_REFINE_DENOISE=0.5 (the tree's limit; 0.3 when unset).
   2s   B4: arm 2p with MINIMAX_H3_LOWRES_SCALE=1/2 (the small pass at 672x384, latent 24x42).
   2t   B5: arm 2p with 12 small forwards instead of 8 (the token keeps f8: it names the cell; 12 + 3 forwards run).
   Labels: v1t, v1tb, v1tc (ErosMax, the v1t file); mys, mysb (Mystic 0.25, the v1tm025 file).
-The older text follows.
-Task #1369 (its number reads 1449 below), the device rows of the first-latent hold in the full-size forwards only (rule
-/home/smarton/fasth3/private/head-dip-rate/RULE-HOLD.txt, arm A, and RULE-HOLD-ADD-1449.txt). This file is task 1356's
-driver (tt-project/t1356/drive_t1356.py, jobs 014 and 021) with its number replaced. Added here:
-  arm 2a   arm 2e (8 small + learned upscaler + 3 full, Euler) with MINIMAX_H3_FIRST_LATENT_HOLD=full: the rule's A.
-  arm 2l   arm 2p (the same under the LCM step, what serving sends) with MINIMAX_H3_FIRST_LATENT_HOLD=full.
-  Arms sn and 2n (the clean-keyframe switch) are gone: this task's tree has no such switch.
-  The hand-off latent of the two-pass arms is not decoded here (USHOT is empty). An arm whose clip raised is not
-  rendered again in the job.
-Task 1356 added arms sh and 2h (MINIMAX_H3_FIRST_LATENT_HOLD=1, the hold in both passes). Task 1324's text follows.
-Task #1324, start-picture arms of the head-dip rate (rule /home/smarton/fasth3/private/head-dip-rate/RULE-RATE.txt).
-This file is task 1317's driver (tt-project/t1317/drive_t1317.py, job 723) with its number replaced, so every line below
-that says "task 1324" about arms 2e, 2b, 2q, se and sl was written for task 1317. Added here:
-  arm lc   ONE pass of 8 LCM forwards at 1344x768 (arm eu with MINIMAX_H3_SAMPLER=lcm): the rule's F-L.
-  arm me   ONE pass of 8 Euler forwards at 1120x640 (latent 40x70), through arm se's three hooks at that size: M-E.
-  arm ml   arm me under the LCM step: M-L.
-  The small arms' final rows (<name>.rows.npy) are not kept here.
-Task 1317's text follows (its rule: /home/smarton/fasth3/private/head-dip/RULE-DIP.txt): where the head
-dip of the 8+3 recipe enters. A copy of task 1280's driver with these arms added (ex4s-10-f8-<arm>-s<seed>):
-  arm 2e   the rule's C: 8 small + learned upscaler + 3 full, Euler (as task 1280's 2e).
-  arm 2b   the rule's A: arm 2e with MINIMAX_H3_LOWRES_UPSCALE=bicubic.          arm 2q: arm 2p (LCM) with bicubic.
-  arm se   the rule's B: ONE pass of 8 Euler forwards at 896x512 (latent 32x56) from the small pass's own inputs:
+Older arms the table still holds:
+  arm 2b   arm 2e with MINIMAX_H3_LOWRES_UPSCALE=bicubic.          arm 2q: arm 2p (LCM) with bicubic.
+  arm se   ONE pass of 8 Euler forwards at 896x512 (latent 32x56) from the small pass's own inputs:
            the request is height=512, width=896 with the 1344x768 start picture (the pipeline resizes it with the
            same call the two-pass path uses for its small picture); three hooks, for this arm only, give it what the
            two-pass request's small pass gets: (1) the canvas snap is skipped (896x512 is not a served size);
@@ -59,35 +60,11 @@ dip of the 8+3 recipe enters. A copy of task 1280's driver with these arms added
            and cut with the pipeline's own lowres_noise_rows, conditioning noise included; (3) the prompt is encoded
            with the full-size picture as its keyframe, as the two-pass request does. No low-res or refine key is set.
   arm sl   arm se with MINIMAX_H3_SAMPLER=lcm (the pipeline's own seeded LCM noise).
-  U        the rule's U cannot be asked by keys (MINIMAX_H3_REFINE_STEPS=0 with 8 low-res forwards of 8: the tree
-           renders one pass at full size instead). It is made inside the learned two-pass clips (2e, 2p): the
-           hand-off's return value (the upscaler's output; the hand-off sigma is recorded and is 0, so no noise is
-           added) is decoded once more after the clip's own decode and kept as <name>.u.yuv (untimed part: u_decode_s).
-Kept for the equality check of arm se/sl against the small pass: <name>.small.npy (two-pass clips: the small pass's
-final video rows, the hand-off's first argument) and <name>.rows.npy (small arms: the rows handed to the decode).
-
-Task #1236 (user order, message id 2802): ErosMax one pass against the card's two-pass recipe, from the same seed.
-
-One model load of the low-step ErosMax file (label v1t) or of the Mystic fuse (v1tm025), then the plan's clips, 10 s
-at 1344x768 from the ex4 start picture. A plan token is ex4s-10-f<forwards>-<arm>-s<seed>[-w]:
-  arm eu   one pass as serving renders the mode: MINIMAX_H3_SAMPLER=euler, <forwards> forwards at full size, and the
-           per-request switch serving sets for the cell (sulphur ltx_server/h3.py at 53b0d6c93: H3_SOL_DENSE_JOB=1
-           for the Mystic 8-forward start-picture clip, nothing for ErosMax).
-  arm 2p   the card's two-pass recipe as one request, the settings of task 1106's driver (its L1344, task 1104's
-           request): MINIMAX_H3_SAMPLER=lcm, MINIMAX_H3_LOWRES_STEPS=<forwards>, MINIMAX_H3_LOWRES_SCALE=2/3 (896x512,
-           latent 32x56), MINIMAX_H3_LOWRES_UPSCALE=learned (the 2D conv upscaler named at load by
-           MINIMAX_H3_LOWRES_UPSCALER), MINIMAX_H3_REFINE_STEPS=3 at the default denoise 0.3. <forwards> + 3 forwards.
-  -w       the warm-up render of the arm (kept, marked untimed): every arm is rendered twice, as a block.
-The upscaler is built at load, so the one-pass clips of a job run in a process that also holds it.
-Kept per clip: lossless yuv420p frames (<name>.yuv), the waveform, the record <name>.json (start-noise sha256 of
-every draw, sigmas, time per step, sections, decode profile, the upscaler and refine lines of the log).
-A structure copy of task 1230's drive_t1230.py with task 1106's two-pass request.
-
-Task #1280: a copy of task 1271's driver with the label v1te and the case ex2 (cases1280.json); nothing else differs.
-Task #1271 (the head dip of frames 2-6, tt-project/t1271/RULE-DIP.txt (4)): arm 2e = arm 2p's two-pass keys with
-MINIMAX_H3_SAMPLER=euler (the Euler step in both passes; the same start noise and refine noise), label v1td.
-
-Task #1260 (follow-up of message id 2848 part B): a chain of first+last-frame clips per arm. Token tails:
+  arm me   ONE pass of 8 Euler forwards at 1120x640 (latent 40x70), through arm se's three hooks at that size.
+  arm ml   arm me under the LCM step.
+  arms sh, 2h   MINIMAX_H3_FIRST_LATENT_HOLD=1, the hold in both passes.
+  The small arms' final rows are not kept.
+Chain tokens (first+last-frame clips per arm, each clip starting from the one before). Token tails:
   -w, -w2  warm-up renders of the arm (kept, marked untimed, dropped from the read);
   -c1..-c4 the chain: c1 starts from the case's first picture; cK (K > 1) starts from the last frame of the same
            arm's c(K-1), taken from that clip's lossless frames (<name>.yuv) just before the request and saved as
@@ -152,14 +129,14 @@ SERVED_DENSE = {
     "v1tm025": {("image", 8): None, ("text", 8): 6, ("text", 4): 6},
 }
 ARMS = {
-    "2i": "lcm",  # task 1449: the refine alone under this label, from another label's hand-off latent
+    "2i": "lcm",  # the refine alone under this label, from another label's hand-off latent
     "eu": "euler",
     "2p": "lcm",
-    "2e": "euler",  # task 1271: 2e = the two-pass keys under the Euler step
+    "2e": "euler",  # 2e = the two-pass keys under the Euler step
     "2b": "euler",
     "2q": "lcm",
     "se": "euler",
-    "sl": "lcm",  # task 1317: bicubic two-pass arms, one-pass small arms
+    "sl": "lcm",  # bicubic two-pass arms, one-pass small arms
     "lc": "lcm",
     "me": "euler",
     "ml": "lcm",
@@ -182,15 +159,15 @@ ARMS = {
     "2w": "euler",
     "2v": "euler",
     "2n": "euler",
-    "ch": "lcm",  # task 1449 fix arms: the two-pass keys plus MINIMAX_H3_REFINE_COLOR (COLOR_OF)
+    "ch": "lcm",  # colour arms: the two-pass keys plus MINIMAX_H3_REFINE_COLOR (COLOR_OF)
     "cp": "lcm",
     "eh": "euler",
     "ep": "euler",
-    "c0": "lcm",  # fix2 arms (the coordinator, 16:55 PST 12-07): frame0 and frame0-smooth
+    "c0": "lcm",  # frame0 and frame0-smooth
     "cs": "lcm",
     "e0": "euler",
     "es": "euler",
-}  # task 1449; task 1324: one pass at full size under LCM; one pass at 1120x640
+}  # lc: one pass at full size under LCM; me, ml: one pass at 1120x640
 TWO = (
     "2i",
     "2p",
@@ -230,9 +207,9 @@ SMALL = (
     "me",
     "ml",
     "sh",
-)  # one pass at a small pass's size from the small pass's inputs (task 1324: me, ml)
+)  # one pass at a small pass's size from the small pass's inputs (me, ml too)
 UPSCALE = {"2b": "bicubic", "2q": "bicubic"}  # the other two-pass arms: learned
-USHOT = ("2x", "2n", "2q", "2z", "2w")  # task 1449: these arms also decode their hand-off latent (<name>.u.yuv)
+USHOT = ("2x", "2n", "2q", "2z", "2w")  # these arms also decode their hand-off latent (<name>.u.yuv)
 SCALE_OF = {"2m": "5/6", "2s": "1/2"}  # the small pass's size; the other two-pass arms: 2/3
 DENOISE_OF = {
     "2d": "0.5",
@@ -251,7 +228,7 @@ COLOR_OF = {  # MINIMAX_H3_REFINE_COLOR
 }
 STEPS_OF = {"2t": 12}  # the small pass's forwards, whatever the token's f<n> says
 HALF_LATENT = (24, 42)  # the small pass at 1/2 size, 672x384
-# task 1449 (colour): 2x = 2p and 2n = 2e, each with the extra decodes below; 2c, 2g = refine denoise 0.2, 0.4;
+# 2x = 2p and 2n = 2e, each with the extra decodes below; 2c, 2g = refine denoise 0.2, 0.4;
 # 2z, 2y (LCM) and 2w, 2v (Euler) = the upscaled latent matched to the small-pass latent before the refine
 MATCH = {"2z": "meanstd", "2y": "mean", "2w": "meanstd", "2v": "mean"}  # per channel and latent frame
 POST_TAGS = tuple(t for t in os.environ.get("T1449_POST", "pm,ps,pw,pk").split(",") if t)
@@ -284,7 +261,7 @@ HOLD, HOLD_FULL, HOLD_SMALL = (
     ("sh", "2h", "2k"),
     ("2a", "2l"),
     ("2j",),
-)  # task 1449: the clean-keyframe switch; the first-latent hold  # the learned two-pass arms also decode their hand-off latent (the rule's U)
+)  # the clean-keyframe switch; the first-latent hold  # the learned two-pass arms also decode their hand-off latent (the rule's U)
 SMALL_SIZE, SMALL_LATENT, FULL_LATENT = (896, 512), (32, 56), (48, 84)  # (width, height); latent (height, width)
 MID_SIZE, MID_LATENT = (1120, 640), (40, 70)
 SIZE_OF = {"se": (SMALL_SIZE, SMALL_LATENT), "sl": (SMALL_SIZE, SMALL_LATENT), "me": (MID_SIZE, MID_LATENT), "ml": (MID_SIZE, MID_LATENT),
@@ -306,7 +283,7 @@ FAMILY = {
     "2j": "twoj",
 }  # arms that share compiled shapes
 REFINE = 3
-# task 1106's L1344 (task 1104's request): the card's recipe as one request; MINIMAX_H3_LOWRES_STEPS = the forwards
+# the card's recipe as one request; MINIMAX_H3_LOWRES_STEPS = the forwards
 TWO_PASS = {
     "MINIMAX_H3_LOWRES_SCALE": "2/3",
     "MINIMAX_H3_REFINE_STEPS": str(REFINE),
@@ -431,8 +408,8 @@ def _sha(path):
 
 
 def clip_of(token):
-    # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
-    # task 1260: -w2 a second warm-up, -c1..-c4 the clips of a chain
+    # f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
+    # -w2 a second warm-up, -c1..-c4 the clips of a chain
     m = re.fullmatch(
         rf"(ex4|ex1|ex2)(s|fl)-(10|5)-f(3|4|6|8)(?:r(1|2|3))?-({'|'.join(ARMS)})-s(\d+)(-w2?|-wr|-c[1-4])?",
         token,
@@ -567,7 +544,7 @@ def test_t1449(mesh_device):
         "name": "",
         "picture": None,
         "latent": SMALL_LATENT,
-    }  # task 1324: the clip the hooks act for
+    }  # the clip the hooks act for
     build0, draw0, dense0 = pipeline._build_schedulers, pm.draw_request_latents, pipeline._is_sol_dense_step
     decode0, capture0 = pipeline._decode_video, ttnn.begin_trace_capture
     refine0 = pipeline._refine_schedulers
@@ -577,7 +554,7 @@ def test_t1449(mesh_device):
         pm.lowres_handoff_rows,
     )
 
-    def canvas(height, width):  # task 1324: a small arm's 896x512 is not a served size; it is rendered as asked
+    def canvas(height, width):  # a small arm's 896x512 is not a served size; it is rendered as asked
         if cur["small"]:
             req["canvas_asked"] = [int(height), int(width)]
             return height, width
@@ -598,13 +575,13 @@ def test_t1449(mesh_device):
         req["handoff_sigma"] = float(args[2])
         req["handoff_mode"] = str(args[10]) if len(args) > 10 else str(kw.get("mode"))
         out = handoff0(*args, **kw)
-        try:  # task 1449 (colour): the upscaler's output and what the later matches need
+        try:  # the upscaler's output and what the later matches need
             np.save(ROOT / f"{cur['name']}.up.npy", out.detach().float().cpu().numpy())
             held["small_rows"] = args[0].detach().float().cpu()
             held["dims"] = tuple(args[i] if i == 7 else int(args[i]) for i in (3, 4, 5, 6, 7, 8, 9))  # 7: patch size
         except Exception as e:  # noqa: BLE001  the record only
             req["up_error"] = repr(e)[:200]
-        if cur.get("arm") in INJECT:  # task 1449: this process runs the refine only on its own switches
+        if cur.get("arm") in INJECT:  # this process runs the refine only on its own switches
             src = (
                 ROOT.parent
                 / INJECT_FROM
@@ -672,7 +649,7 @@ def test_t1449(mesh_device):
         if got is not None:
             req["refine_video_sigmas"] = [round(float(x), 5) for x in got[0].sigmas]
             req["refine_audio_sigmas"] = [round(float(x), 5) for x in got[1].sigmas]
-            if not getattr(got[0], "_t1449_renoise", False):  # task 1449 (colour): what the re-noise does to the latent
+            if not getattr(got[0], "_t1449_renoise", False):  # what the re-noise does to the latent
                 noise0 = got[0].scale_noise
 
                 def scale_noise(sample, timestep, noise, *a, **k):
@@ -721,7 +698,7 @@ def test_t1449(mesh_device):
         noise0 = scheduler.scale_noise
 
         def scale_noise(sample, timestep, noise):
-            # task 1449: the keyframe rows' noising (t = MINIMAX_H3_KEYFRAME_NOISE_AUG; the canvas is noised at the
+            # the keyframe rows' noising (t = MINIMAX_H3_KEYFRAME_NOISE_AUG; the canvas is noised at the
             # schedule's first timestep): every arm records the call.
             if not (isinstance(timestep, float) and timestep == pm.MINIMAX_H3_KEYFRAME_NOISE_AUG):
                 return noise0(sample, timestep, noise)
@@ -793,7 +770,7 @@ def test_t1449(mesh_device):
             except Exception as e:  # noqa: BLE001  the clip itself is kept
                 req["u_error"] = f"{type(e).__name__}: {e}"[:300]
             req["u_decode_s"] = round(time.perf_counter() - t1, 3)
-        if POST.get(cur.get("arm")) and held.get("dims") and "x" not in held:  # task 1449 (colour)
+        if POST.get(cur.get("arm")) and held.get("dims") and "x" not in held:  # the colour arms' matched final latents
             held["x"] = {}
             n, hh, ww, ch, ps, lh, lw = held["dims"]
             for tag in POST[cur["arm"]]:
@@ -971,7 +948,7 @@ def test_t1449(mesh_device):
             warnings.append(f"{len(req.get('noise_sha256', []))} noise draws")
         if (ARMS[c["arm"]] == "lcm") != any("sampler: lcm" in x for x in lines):
             warnings.append("the log's sampler line does not match the arm")
-        # task 1449: one noising call for the request's keyframe rows and one for the low-res stage's; under the switch
+        # one noising call for the request's keyframe rows and one for the low-res stage's; under the switch
         # the stage's rows skip the call (arm 2n) or come back as encoded (arm sn); the hold doubles the block
         low_latent = {"2s": HALF_LATENT}.get(c["arm"], MID_LATENT) if c["arm"] in SCALE_OF else SMALL_LATENT
         calls, block = req.get("keyframe_noise", []), low_latent[0] * low_latent[1] // 4
@@ -1018,12 +995,12 @@ def test_t1449(mesh_device):
             try:
                 rec["latent_sha256"] = hashlib.sha256(rows.float().numpy().tobytes()).hexdigest()[:16]
                 rec["latent_shape"] = list(rows.shape)
-                if c["arm"] in TWO:  # task 1449 (colour): the final rows, condition rows first
+                if c["arm"] in TWO:  # the final rows, condition rows first
                     np.save(ROOT / f"{name}.lat.npy", rows.float().numpy())
-                if small_arm:  # task 1324: set beside the two-pass clip's small latent (<name>.small.npy)
+                if small_arm:  # set beside the two-pass clip's small latent (<name>.small.npy)
                     if rec["latent_shape"][0] != (74 if c["arm"] in HOLD else 73) * (
                         lat[0] * lat[1] // 4
-                    ):  # task 1324: the rows are not kept
+                    ):  # the rows are not kept
                         warnings.append(f"small arm: {rec['latent_shape']} rows at the decode")
             except Exception as e:  # noqa: BLE001
                 rec["latent_sha256"] = "unread: " + repr(e)[:120]
@@ -1032,13 +1009,13 @@ def test_t1449(mesh_device):
         frames.tofile(ROOT / f"{name}.yuv")
         rec["raw"] = {"shape": list(frames.shape), "dtype": str(frames.dtype)}
         rec["crc32"] = _crc(frames)
-        if held.get("u") is not None:  # task 1324: the hand-off latent decoded (the rule's arm U), no refine
+        if held.get("u") is not None:  # the hand-off latent decoded (the rule's arm U), no refine
             held["u"].tofile(ROOT / f"{name}.u.yuv")
             rec["u_raw"] = {"shape": list(held["u"].shape), "dtype": str(held["u"].dtype)}
             rec["u_crc32"] = _crc(held["u"])
             if rec["u_crc32"] == rec["crc32"] or rec["u_raw"]["shape"] != rec["raw"]["shape"]:
                 warnings.append("the decode of the hand-off latent equals the clip or differs in shape")
-        for tag, x in (held.get("x") or {}).items():  # task 1449 (colour): the matched final latents decoded
+        for tag, x in (held.get("x") or {}).items():  # the matched final latents decoded
             x.tofile(ROOT / f"{name}.{tag}.yuv")
             rec.setdefault("x_raw", {})[tag] = {"shape": list(x.shape), "crc32": _crc(x)}
         if POST.get(c["arm"]) and (len(held.get("x") or {}) != len(POST[c["arm"]]) or "post_error" in req):
@@ -1055,13 +1032,13 @@ def test_t1449(mesh_device):
             f"T1449 kept {name}: {rec['render_s']} s, steps {rec['step_s']}, captures {req.get('trace_captures')}"
         )
 
-    compiled, skipped, bad_arms = set(), [], set()  # task 1449: bad_arms, the arms a clip of which raised
+    compiled, skipped, bad_arms = set(), [], set()  # bad_arms, the arms a clip of which raised
 
     def need_of(c):
-        # task 1249: a split changes no tensor shape, only the count of forwards; task 1324: nor does the sampler or
+        # a split changes no tensor shape, only the count of forwards; nor does the sampler or
         # the upscaler, so the two-pass arms share one compiled set and the small arms another
         shape = (c["shape"], c["dur"], FAMILY.get(c["arm"], c["arm"]))
-        # task 1449: sized on task 1324's jobs 740, 754 and 795 (a warm 896x512 clip 7.9 s of wall and 27 s when the
+        # sized on measured jobs (a warm 896x512 clip 7.9 s of wall and 27 s when the
         # process is cold, a warm two-pass clip 14 s and 36.5 s cold); an arm with the hold has shapes no job compiled
         cold = (
             0.0
@@ -1069,7 +1046,7 @@ def test_t1449(mesh_device):
             else {"small": 25.0, "smallh": 80.0, "two": 30.0, "twoh": 110.0, "twoa": 110.0, "twom": 130.0}.get(
                 shape[2], 90.0
             )
-            + (0.0 if c["dur"] == 10 else 60.0)  # task 1449: the 5 s shapes, compiled by no earlier job
+            + (0.0 if c["dur"] == 10 else 60.0)  # the 5 s shapes, compiled by no earlier job
         )
         if c["arm"] in TWO:  # low-res forwards, the upscaler, the refine forwards
             return (
@@ -1080,9 +1057,7 @@ def test_t1449(mesh_device):
                 + 6.0 * ((c["arm"] in USHOT) + len(POST.get(c["arm"], ())))
             )
         if c["arm"] in SMALL:  # the forwards of the small size
-            per = (
-                1.0 if FAMILY[c["arm"]] in ("small", "smallh") else 1.6
-            )  # task 1324: 1120x640 has 700 tokens a frame to 448
+            per = 1.0 if FAMILY[c["arm"]] in ("small", "smallh") else 1.6  # 1120x640 has 700 tokens a frame to 448
             return 2.0 + c["forwards"] * per + cold
         return 16.0 + c["forwards"] * 2.5 + (0.0 if shape in compiled else 45.0)
 
