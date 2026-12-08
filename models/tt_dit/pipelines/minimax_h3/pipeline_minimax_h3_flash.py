@@ -238,7 +238,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
 
     def _table_floor_rungs(self) -> tuple[int, ...]:
-        if os.environ.get(TABLE_FLOOR_FLAG) == "0" or not is_blackhole():
+        # The unpadded path is not served and was never measured with the floor.
+        if os.environ.get(TABLE_FLOOR_FLAG) == "0" or not is_blackhole() or not self.bucket_denoise:
             return ()
         return FLASH_TABLE_FLOOR_RUNGS.get((self.task, self.tp_factor, self.sp_factor), ())
 

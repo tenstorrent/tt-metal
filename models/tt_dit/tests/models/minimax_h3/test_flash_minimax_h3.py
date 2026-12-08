@@ -11,6 +11,11 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+import ttnn
+
+from ....models.transformers.minimax_h3 import agmm_config
+from ....models.transformers.minimax_h3 import attention_minimax_h3 as ta
+from ....models.transformers.minimax_h3 import transformer_minimax_h3 as tm
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
@@ -26,6 +31,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     pad_time_embed_dim,
     resolve_flash_dir,
 )
+from .test_trace_release_minimax_h3 import _denoise_until_metadata, _fake_pipeline
 
 FIRST_LAST = ("first", "last")
 FL2VA_CONFIG = {
@@ -222,7 +228,7 @@ def _built_base_pipeline():
     pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
     pipeline.weights_dir, pipeline.transformer_subfolder = Path("base-weights"), "transformer"
     pipeline.video_shift, pipeline.audio_shift = 5.0, 5.0
-    pipeline._warming = False
+    pipeline._warming, pipeline.bucket_denoise = False, True
     return pipeline
 
 
@@ -366,6 +372,48 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
         pipeline._build_schedulers(51)
 
 
+def test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fused_matmul(monkeypatch, expect_error):
+    # `_denoise` hands the keyframes to the rung choice, through `_vsa_geometry` under VSA.
+    pipeline = _fake_pipeline(trace_denoise=False)
+    pipeline.bucket_denoise, pipeline._select_bucket = True, MagicMock(side_effect=LookupError("no rung"))
+    pipeline._vsa_geometry = lambda *args: MiniMaxH3Pipeline._vsa_geometry(pipeline, *args)
+    monkeypatch.setattr(pm, "prefix_segments_from_layout", lambda layout, grid: ())
+    monkeypatch.setattr(pm, "vsa_min_padded_len", lambda segments, grid, sp_factor: 2000)
+    request = dict(condition_rows=2, keyframe_anchors=FIRST_LAST, stops=(LookupError, "no rung"))
+    for vsa_grid, tokens in ((None, 1000), ((1, 2, 2), 2000)):
+        _denoise_until_metadata(pipeline, monkeypatch, expect_error, vsa_grid=vsa_grid, **request)
+        assert pipeline._select_bucket.call_args.args == (tokens, FIRST_LAST)
+
+    # The transformer hands its floor rows to the block and its attention, whose fused matmuls read the table with
+    # them. Built with no device: two patched names upload at construction, and the SDPA config's arguments differ
+    # between builds.
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
+    monkeypatch.setattr(tm, "Timesteps", MagicMock())
+    monkeypatch.setattr(ta, "bf16_tensor", MagicMock())
+    monkeypatch.setattr(ttnn, "SDPAProgramConfig", MagicMock())
+    monkeypatch.setattr(agmm_config, "agmm_block_size", lambda k, n, m, *, floor: (k, n, floor))
+    tp, sp = SimpleNamespace(factor=4, mesh_axis=0), SimpleNamespace(factor=8, mesh_axis=1)
+    floor_rows, other_rows = 77824 // 8, 82688 // 8
+    transformer = tm.MiniMaxH3Transformer3DModel(
+        num_layers=1,
+        mesh_device=SimpleNamespace(
+            shape=(4, 8),
+            arch=lambda: ttnn.device.Arch.BLACKHOLE,
+            compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10),
+        ),
+        ccl_manager=SimpleNamespace(topology=ttnn.Topology.Ring, num_links=2),
+        parallel_config=SimpleNamespace(tensor_parallel=tp, sequence_parallel=sp),
+        agmm_table_floor_rows=frozenset({floor_rows}),
+    )
+    block = transformer.transformer_blocks[0]
+    attn, ff1, to_qkv, to_out = block.attn, (5376, 7168), (5376, 5376), (7168, 1344)  # each layer's (K, N) per device
+    for rows in (floor_rows, other_rows):
+        x = SimpleNamespace(padded_shape=(1, 1, rows, 1))
+        qkv, out = attn._agmm_kwargs(attn._qkv_pins, *to_qkv, x), attn._agmm_kwargs(attn._out_pins, *to_out, x)
+        read = [kwargs["default_block_size"] for kwargs in (block._ff1_kwargs(x), qkv, out)]
+        assert read == [(*layer, rows == floor_rows) for layer in (ff1, to_qkv, to_out)]
+
+
 @pytest.mark.parametrize(
     ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [
@@ -396,6 +444,8 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
     monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
     built = cls._build_transformer(pipeline)
     assert built["agmm_table_floor_rows"] == frozenset(rung // mesh[1] for rung in rungs)
+    pipeline.bucket_denoise = False
+    assert pipeline._table_floor_rungs() == (), "the unpadded path was never measured with the floor"
 
 
 @pytest.mark.parametrize(
