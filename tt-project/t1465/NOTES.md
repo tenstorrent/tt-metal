@@ -241,3 +241,27 @@ Everything measured: no clip of this task exists yet.
   difference videos, then judging RULE.txt lines 1-7 and 9 against served (beside S6 and A4 of task
   1445), then the note `ROWS flash port 4 forwards`. Seconds are read (section of 23:05 PST above).
 - Next wake: `test -e tt-project/t1465/post-s41.done`; then the steps above in that order.
+
+## State at 12-07 23:21 PST (run 5503)
+- DONE: pulse rows of flashs41 (rerun `post-s41b`, rc 0); the look at the stream sheets and frames of seeds 44/42/43
+  (three readers, frames in `/home/smarton/fasth3/data/t1465/post/look/s4?/`); note `ROWS flash port 4 forwards` posted
+  in 3 parts (texts `/home/smarton/fasth3/data/t1465/post/notes/port4-{1,2,3}.txt`). Obligation o569: progress recorded.
+- Verdict of S4 (port, 4 forwards, head ddc859a8060c, job 995) against served, 3-seed means: lines 1, 3, 4, 5 and the
+  stream part of 8 hold; 2 (pulse 0.109 against 0.102), 6 (2.1-2.6 grey levels darker at frames 8/24/120) and 7 (last
+  frame 33.6 dB against 35.9 dB) miss; 9: softer first frames (eyes in frames 1-4, a half-transparent hand on s42).
+  Lines 6 and 7 miss the same way on A4 and S6 (task 1445): Flash's weights, not the port. By eye the darkening and the
+  last frame are not seen. Seconds 11.46-11.54 s, gap to 8.0 s 3.46 s.
+- NOT DONE: VBench of the S4 clips (route down at this time: both Beanfield hosts rc 255; when
+  `tt-project/harness/bin/fasth3-score-bean up` passes:
+  `ttp detach vbs41b --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1465/post/vb/s41.list`).
+- LIVE (run 5488's detached jobs, do not stop): `seq1465b` (chains s42 -> o61 -> m1; blx04 job 999 = s42 running since
+  about 12-07 23:21 PST) and `postall` (writes `tt-project/t1465/post-s42.done`, `post-o61.done`, `post-m1.done`).
+- NEXT, in this order as each `.done` file appears:
+  1) s42: read `/home/smarton/fasth3/data/t1465/post/PAN.txt` (port's own tracking shot at 4 and 6 forwards, line 8 on
+     three seeds), look at the tracking-shot sheets `post/crops/mos-n243-t-s4?-*` first, post a third part to the pan read.
+  2) o61: VBench list of the tracking-shot clips S6 and O6 at seeds 42/43 (subject, background, imaging), bg-stability S
+     against O (as `tt-project/t1445/final1445.sh` lines 51-57), look first, note `ROWS flash vbench port O`.
+  3) m1: `bash tt-project/t1465/postm1465.sh` output in `/home/smarton/fasth3/data/t1465/postm/`, note
+     `ROWS hyperflow host mix` (beside task 1420's CPU reference rows).
+  4) Clean-up at the end: lossless frames under `/home/smarton/fasth3/data/t1465/out/`, the reflinked caches under
+     `port/` and `served/`; post `du -sh`. Receipt on o569 once all three notes exist.
