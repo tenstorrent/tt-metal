@@ -8,6 +8,7 @@
 #include <filesystem>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt_stl/assert.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operation.hpp"
@@ -99,7 +100,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     const uint32_t num_leftover_Y = input_y - (input_y / TILE_HEIGHT * TILE_HEIGHT);
 
     const uint32_t num_input_tiles = num_tiles_per_block;
-    assert(num_input_tiles > 0);
+    TT_FATAL(num_input_tiles > 0, "tilize_with_val_padding: a row must contain at least one tile");
     const uint32_t num_output_tiles = num_tiles_per_block;
 
     uint32_t packed_pad_value = detail::get_packed_value(a, operation_attributes.pad_value);

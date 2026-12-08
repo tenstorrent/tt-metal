@@ -65,19 +65,27 @@ Tensor moreh_clip_grad_norm(
             norm_type);
     }
     auto* device = inputs.at(0).device();
-    const auto compute_kernel_config_val =
-        init_device_compute_kernel_config(device->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4);
+    // fp32 accumulation by default. Wormhole then defaults to HiFi3, as the generic reduce does: HiFi4 with fp32 dest
+    // can give wrong results there (#38306).
+    const auto compute_kernel_config_val = init_device_compute_kernel_config(
+        device->arch(),
+        compute_kernel_config,
+        device->arch() == tt::ARCH::WORMHOLE_B0 ? tt::tt_metal::MathFidelity::HiFi3 : tt::tt_metal::MathFidelity::HiFi4,
+        /*default_approx_mode=*/false,
+        /*default_fp32_acc=*/true);
 
     // Loop variable
     const auto max_num_inputs = operations::moreh::moreh_clip_grad_norm::get_num_device_cores(*device);
     const auto total_num_inputs = static_cast<uint32_t>(inputs.size());
     const auto num_iter = (total_num_inputs + max_num_inputs - 1) / max_num_inputs;
-    // Store intermediate reduction of Sum[|e|^p]
+    // Store intermediate reduction of Sum[|e|^p], in fp32 when step1 and step2 accumulate in fp32
+    const auto pow_sum_dtype =
+        get_fp32_dest_acc_en(compute_kernel_config_val) ? DataType::FLOAT32 : inputs.at(0).dtype();
     auto tmp_pow_sum = create_device_tensor(
         tt::tt_metal::TensorSpec(
             Shape{static_cast<uint32_t>(inputs.size()), 1, 1},
             tt::tt_metal::TensorLayout(
-                inputs.at(0).dtype(),
+                pow_sum_dtype,
                 tt::tt_metal::PageConfig(Layout::TILE),
                 memory_config.value_or(inputs.at(0).memory_config()))),
         device);
@@ -104,13 +112,22 @@ Tensor moreh_clip_grad_norm(
     }
 
     // Run Step 2
-    // Sum[Sum[|e|^p]]^(1/p)
+    // Sum[Sum[|e|^p]]^(1/p). The norm keeps the inputs' dtype: step2 computes it in tmp_pow_sum's precision and
+    // rounds it only when packing it into this output.
     auto output_total_norm = ttnn::prim::moreh_clip_grad_norm_step2(
         tmp_pow_sum,
         norm_type,
-        total_norm,
+        total_norm.has_value() ? *total_norm
+                               : create_device_tensor(
+                                     tt::tt_metal::TensorSpec(
+                                         Shape{1, 1},
+                                         tt::tt_metal::TensorLayout(
+                                             inputs.at(0).dtype(),
+                                             tt::tt_metal::PageConfig(Layout::TILE),
+                                             memory_config.value_or(inputs.at(0).memory_config()))),
+                                     device),
         memory_config,
-        init_device_compute_kernel_config(inputs.at(0).device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4));
+        compute_kernel_config_val);
 
     if (error_if_nonfinite) {
         const auto fp32_total_norm =

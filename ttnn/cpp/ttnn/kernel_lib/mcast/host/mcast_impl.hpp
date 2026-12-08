@@ -29,7 +29,8 @@ public:
         tt::tt_metal::ProgramDescriptor& descriptor,
         std::string_view prefix,
         std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> targets,
-        uint32_t first_semaphore_id) const;
+        uint32_t first_semaphore_id,
+        std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> observers = {}) const;
     uint32_t next_semaphore_id() const;
     void attach(
         tt::tt_metal::ProgramSpec& spec,
