@@ -128,6 +128,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
+// Compile-only: no caller sets light_switch, so these instantiate the throttle switch init, unthrottled and throttled.
+#if defined(ARCH_BLACKHOLE)
+[[maybe_unused]] static auto* const matmul_init_switch_probe     = &_llk_math_matmul_init_switch_<MATH_FIDELITY, THROTTLE_LEVEL>;
+[[maybe_unused]] static auto* const matmul_init_switch_probe_thr = &_llk_math_matmul_init_switch_<MATH_FIDELITY, 1>;
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
