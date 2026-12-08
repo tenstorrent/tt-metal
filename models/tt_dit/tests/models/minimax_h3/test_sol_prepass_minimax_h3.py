@@ -123,6 +123,7 @@ def _check(
     route_unit="auto",
     q_dtype=ttnn.bfloat16,
     kv_dtype=ttnn.bfloat16,
+    stream_k=None,
 ):
     S = geo.shards
     q, k, v = _quantize(q, q_dtype), _quantize(k, kv_dtype), _quantize(v, kv_dtype)
@@ -134,7 +135,14 @@ def _check(
 
     tq = _upload(mesh_device, sp_axis, q, q_dtype)
     tk, tv = (_upload(mesh_device, sp_axis, x, kv_dtype) for x in (k, v))
-    pre = SolPrepass(mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis, tau=tau, route_unit=route_unit)
+    pre = SolPrepass(
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        sp_axis=sp_axis,
+        tau=tau,
+        route_unit=route_unit,
+        stream_k=stream_k,
+    )
     pre.prepare(geo, sink_tokens, scale)
 
     # ---- full pre-pass (both programs are built and launched before any check, so a compile problem shows first)
@@ -167,7 +175,8 @@ def _check(
     dens_dev = dev_mask[:, :, : geo.nb][..., cols].mean().item()
     dens_ref = ref_mask[:, :, : geo.nb][..., cols].mean().item()
     logger.info(
-        f"mask vs mirror ({pre.route_units[0]} route units, units_per_shard {pre.route_units[1]}): agreement all "
+        f"mask vs mirror ({pre.route_units[0]} route units, units_per_shard {pre.route_units[1]}, "
+        f"K streamed {pre.route_k_streamed}): agreement all "
         f"{agree_all:.5f} real {agree_real:.5f}; density dev {dens_dev:.4f} ref {dens_ref:.4f} (reported {pre.last_density:.4f})"
     )
     dump = os.environ.get("SOL_FUSED_DUMP")
@@ -201,7 +210,8 @@ def _check(
     [(1184, 9000), (1184, 9472), (1184, 7000)],
     ids=["mid_shard_cut", "no_cut", "two_padding_shards"],
 )
-@pytest.mark.parametrize("route_unit", ["head_shard", "head_q_tile"])
+# head_q_tile_stream: (head, Q-block tile) units with the pooled K streamed (forced; automatic only past the L1 budget).
+@pytest.mark.parametrize("route_unit", ["head_shard", "head_q_tile", "head_q_tile_stream"])
 def test_sol_prepass(
     mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, rows, logical_n, route_unit, reset_seeds
 ):
@@ -225,7 +235,8 @@ def test_sol_prepass(
         q=q,
         k=k,
         v=v,
-        route_unit=route_unit,
+        route_unit="head_q_tile" if route_unit == "head_q_tile_stream" else route_unit,
+        stream_k=True if route_unit == "head_q_tile_stream" else None,
     )
     # bf16 scores flip blocks near the threshold: the bar is 98.5 % agreement with the fp32 mirror on the real cells.
     assert r["agree_real"] >= 0.985, r
@@ -286,8 +297,10 @@ def _rows_for_shards(rows_8: int, shards: int) -> int:
 @GALAXY_RING
 @pytest.mark.parametrize(
     ("rows", "logical_n"),
-    [(4736, 37800), (9184, 73425), (13664, 109101)],  # working points, as the 8-shard local length
-    ids=["5s", "10s", "15s"],
+    # t2va working points, then the two longest ref2va rungs, as the 8-shard local length; past the L1 budget on
+    # Wormhole's 72 cores the route program streams the pooled K.
+    [(4736, 37800), (9184, 73425), (13664, 109101), (30080, 236000), (40832, 322000)],
+    ids=["5s", "10s", "15s", "ref2va_240640", "ref2va_326656"],
 )
 def test_sol_prepass_bench(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, rows, logical_n, reset_seeds):
     """Production geometries, random data: correctness vs mirror, then wall time of the pre-pass and its parts."""
@@ -295,7 +308,8 @@ def test_sol_prepass_bench(mesh_device, sp_axis, tp_axis, num_links, topology, i
     local_rows = _rows_for_shards(rows, S)
     geo = SolGeometry(shards=S, rows=local_rows, logical_n=logical_n)
     scale = D**-0.5
-    sink_tokens = {13664: 1245, 9184: 849, 4736: 453}[rows]  # real t2va prefix lengths (text + audio) per working point
+    # Real t2va prefix lengths (text + audio) per working point; the ref2va rungs carry a few thousand reference rows.
+    sink_tokens = {13664: 1245, 9184: 849, 4736: 453, 30080: 6000, 40832: 6000}[rows]
     torch.manual_seed(0)
     q, k, v = (torch.randn(S, H, local_rows, D).bfloat16().float() for _ in range(3))
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)

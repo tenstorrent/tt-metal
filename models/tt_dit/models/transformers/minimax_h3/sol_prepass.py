@@ -248,13 +248,19 @@ class SolPrepass(Module):
         mask_reuse: int = 1,
         route_unit: str = "auto",
         pooled_dtype=None,
+        stream_k: bool | None = None,
     ):
         # pooled_dtype: dtype of the returned pooled_k / pooled_v (the sparse ring op wants K's dtype). None: the dtype
         # of the k passed to forward. The route program always scores in bf16; bf8 copies are cast for the caller.
         # route_unit: how the route program splits its work. "head_shard": one core per (head, K shard), the cores of a
         # head exchange partial K moments; "head_q_tile": one core per (head, 32 Q blocks), reading every shard's K;
         # "auto" picks head_shard when it fits (at most 8 shards and heads * shards <= cores). Tests force each kind.
+        # stream_k: (head, Q-block tile) units hold the head's pooled K for every shard in L1 unless it is streamed
+        # through in pieces (three DRAM passes instead of one); None streams only when the resident layout would not
+        # fit L1_CB_BUDGET (Wormhole's 72 cores at the long ref2va rungs). Tests force it.
         assert route_unit in ("auto", "head_shard", "head_q_tile"), route_unit
+        self.stream_k = stream_k
+        self.route_k_streamed = False  # whether the built route program streams K (diagnostics)
         assert thresh_type == "diag", "the pre-pass implements the diag threshold (H3 policy)"
         super().__init__()
         self.route_unit = route_unit
@@ -528,27 +534,45 @@ class SolPrepass(Module):
             sizes.update({14: shard_block_tiles, 23: (num_shards + 3) // 4, 24: 8, 29: 8})
         else:  # 16: mask_out tiles
             sizes[16] = shard_block_tiles
-        cbs = [self._cb(i, n, cores) for i, n in sizes.items()]
         total = sum(sizes.values()) * TILE_BYTES
         block_row_bytes = geo.nb_pad * 4  # one shard's words of a mask row
         if units_per_shard:  # 16: two pages of the 32 row-major uint32 mask rows of (Q-block tile, shard)
-            cbs.append(self._cb(16, 2, cores, page_size=32 * block_row_bytes, dtype=ttnn.uint32))
-            total += 2 * 32 * block_row_bytes
+            extra = 2 * 32 * block_row_bytes
         else:  # 22: the writer's ring of row buffers
+            extra = SCRATCH_PAGES * block_row_bytes
+        total += extra
+        k_stream = False
+        if not units_per_shard:
+            resident_k = sizes[0]
+            k_stream = total > L1_CB_BUDGET if self.stream_k is None else bool(self.stream_k)
+            if k_stream:  # one shard's K for the scoring pass, two in flight when they fit
+                shard_k = shard_block_tiles * head_dim_tiles
+                sizes[0] = shard_k
+                if total - (resident_k - 2 * shard_k) * TILE_BYTES <= L1_CB_BUDGET:
+                    sizes[0] = 2 * shard_k
+                total -= (resident_k - sizes[0]) * TILE_BYTES
+        elif self.stream_k:
+            raise ValueError("stream_k is for (head, Q-block tile) route units")
+        self.route_k_streamed = k_stream
+        cbs = [self._cb(i, n, cores) for i, n in sizes.items()]
+        if units_per_shard:
+            cbs.append(self._cb(16, 2, cores, page_size=32 * block_row_bytes, dtype=ttnn.uint32))
+        else:
             cbs.append(self._cb(22, SCRATCH_PAGES, cores, page_size=block_row_bytes, dtype=ttnn.uint32))
-            total += SCRATCH_PAGES * block_row_bytes
         if total > L1_CB_BUDGET:
             raise ValueError(f"sol_route circular buffers need {total} B of L1 (> {L1_CB_BUDGET}); geometry too large")
         acc_extra = list(ttnn.TensorAccessorArgs(st["shsel"]).get_compile_time_args())
         reader = self._kernel(
             "sol_route_reader.cpp",
             cores,
-            ct + acc_in + acc_extra + [units_per_shard],  # last arg: pooled Q shared over the head's cores
+            ct + acc_in + acc_extra + [units_per_shard, int(k_stream)],  # Q_SHARED, K_STREAM
             [0] * 6 + core_xy,
             ttnn.ReaderConfigDescriptor(),
         )
         writer = self._kernel("sol_route_writer.cpp", cores, ct + acc_out, [0], ttnn.WriterConfigDescriptor())
-        compute = self._kernel("sol_route_compute.cpp", cores, ct, [], self._compute_config(full_sync=True))
+        compute = self._kernel(
+            "sol_route_compute.cpp", cores, ct + [int(k_stream)], [], self._compute_config(full_sync=True)
+        )
         sems = (
             [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)]
             if units_per_shard

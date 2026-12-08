@@ -31,6 +31,8 @@
 //    7 GRID_X, 8 GRID_Y        core grid
 //    9 NUM_UNITS               total units of work
 //   10 UNITS_PER_SHARD         unit kind, see above
+//   11 K_STREAM                (head, Q-block tile) units: the pooled K arrives three times instead of once resident,
+//                              column by column for A and for B, then shard by shard for H (see the reader)
 
 #include <cstdint>
 
@@ -77,6 +79,8 @@ void kernel_main() {
     constexpr uint32_t GRID_Y = get_compile_time_arg_val(8);
     constexpr uint32_t NUM_UNITS = get_compile_time_arg_val(9);
     constexpr uint32_t UNITS_PER_SHARD = get_compile_time_arg_val(10);  // 1: (head, shard); 0: (head, Q-block tile)
+    constexpr uint32_t K_STREAM = get_compile_time_arg_val(11);
+    static_assert(K_STREAM == 0 || UNITS_PER_SHARD == 0, "K streaming is for (head, Q-block tile) units");
 
     constexpr uint32_t ALL_BLOCK_TILES = NUM_SHARDS * SHARD_BLOCK_TILES;
     // Pooled-K block tiles a unit reads: its own shard's, or every shard's.
@@ -115,14 +119,19 @@ void kernel_main() {
         copy_init(cb_k_pooled);
         add_binary_tile_init();
         for (uint32_t k_block_tile = 0; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
-            k_pooled.wait_front((k_block_tile + 1) * HEAD_DIM_TILES);
+            // Resident: the column's tiles sit behind the earlier ones. Streamed: each column arrives alone.
+            const uint32_t column = K_STREAM ? 0 : k_block_tile * HEAD_DIM_TILES;
+            k_pooled.wait_front(K_STREAM ? HEAD_DIM_TILES : (k_block_tile + 1) * HEAD_DIM_TILES);
             for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
                 if (k_block_tile == 0) {
-                    copy_tile(cb_k_pooled, dim_tile, dim_tile);
+                    copy_tile(cb_k_pooled, column + dim_tile, dim_tile);
                 } else {
-                    copy_tile(cb_k_pooled, k_block_tile * HEAD_DIM_TILES + dim_tile, 4);
+                    copy_tile(cb_k_pooled, column + dim_tile, 4);
                     add_binary_tile(dim_tile, 4, dim_tile);
                 }
+            }
+            if constexpr (K_STREAM) {
+                k_pooled.pop_front(HEAD_DIM_TILES);
             }
         }
         tile_regs_commit();
@@ -135,20 +144,34 @@ void kernel_main() {
         // Squares: copy + SFPU multiply.
         tile_regs_acquire();
         copy_init(cb_k_pooled);
+        if constexpr (K_STREAM) {
+            k_pooled.wait_front(HEAD_DIM_TILES);
+        }
         for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
             copy_tile(cb_k_pooled, dim_tile, dim_tile);
+        }
+        if constexpr (K_STREAM) {
+            k_pooled.pop_front(HEAD_DIM_TILES);
         }
         mul_binary_tile_init();
         for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
             mul_binary_tile(dim_tile, dim_tile, dim_tile);
         }
         for (uint32_t k_block_tile = 1; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
+            const uint32_t column = K_STREAM ? 0 : k_block_tile * HEAD_DIM_TILES;
+            if constexpr (K_STREAM) {
+                k_pooled.wait_front(HEAD_DIM_TILES);
+                copy_init(cb_k_pooled);
+            }
             for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
-                copy_tile(cb_k_pooled, k_block_tile * HEAD_DIM_TILES + dim_tile, 4);
+                copy_tile(cb_k_pooled, column + dim_tile, 4);
                 mul_binary_tile_init();
                 mul_binary_tile(4, 4, 4);
                 add_binary_tile_init();
                 add_binary_tile(dim_tile, 4, dim_tile);
+            }
+            if constexpr (K_STREAM) {
+                k_pooled.pop_front(HEAD_DIM_TILES);
             }
         }
         tile_regs_commit();
@@ -320,6 +343,9 @@ void kernel_main() {
             for (uint32_t shard = shard_begin; shard < shard_end; ++shard) {
                 const_or.wait_front(SHARD_BLOCK_TILES);
                 valid_blocks.wait_front(SHARD_BLOCK_TILES);
+                if constexpr (K_STREAM) {
+                    k_pooled.wait_front(SHARD_BLOCK_TILES * HEAD_DIM_TILES);
+                }
 
                 // ---- H: scores against the shard's K blocks, 1 where score > threshold.
                 block_hits.reserve_back(SHARD_BLOCK_TILES);
@@ -330,7 +356,7 @@ void kernel_main() {
                     for (uint32_t col = 0; col < slab_size; ++col) {
                         for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
                             const uint32_t k_tile =
-                                ((UNITS_PER_SHARD ? 0 : shard * SHARD_BLOCK_TILES) + slab_first + col) *
+                                ((UNITS_PER_SHARD || K_STREAM ? 0 : shard * SHARD_BLOCK_TILES) + slab_first + col) *
                                     HEAD_DIM_TILES +
                                 dim_tile;
                             matmul_tiles(cb_q_pooled, cb_k_pooled, first_q_tile + dim_tile, k_tile, col);
@@ -427,6 +453,9 @@ void kernel_main() {
                 block_hits.pop_front(SHARD_BLOCK_TILES);
                 const_or.pop_front(SHARD_BLOCK_TILES);
                 valid_blocks.pop_front(SHARD_BLOCK_TILES);
+                if constexpr (K_STREAM) {
+                    k_pooled.pop_front(SHARD_BLOCK_TILES * HEAD_DIM_TILES);
+                }
             }
 
             q_squared.pop_front(HEAD_DIM_TILES);
@@ -434,7 +463,9 @@ void kernel_main() {
             threshold.pop_front(1);
         }
 
-        k_pooled.pop_front(K_TILES_PER_UNIT);
+        if constexpr (!K_STREAM) {
+            k_pooled.pop_front(K_TILES_PER_UNIT);
+        }
         q_pooled.pop_front(Q_TILES_PER_HEAD);
         moments.pop_front(MOMENT_TILES);
         variance.pop_front(HEAD_DIM_TILES);

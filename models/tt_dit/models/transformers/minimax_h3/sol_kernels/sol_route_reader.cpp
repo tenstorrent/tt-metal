@@ -59,6 +59,11 @@ void kernel_main() {
     constexpr auto shard_select_args = TensorAccessorArgs<ones_args.next_compile_time_args_offset()>();
     // Q_SHARED: the shard-0 core reads the head's Q and sends it to the other cores (semaphore 1).
     constexpr uint32_t Q_SHARED = get_compile_time_arg_val(shard_select_args.next_compile_time_args_offset());
+    // K_STREAM ((head, Q-block tile) units only): the head's pooled K does not fit in L1 whole, so it is pushed three
+    // times: column by column for the sums pass, again for the sums-of-squares pass, then shard by shard beside that
+    // shard's constants for the scoring pass. The compute kernel pops as it goes.
+    constexpr uint32_t K_STREAM = get_compile_time_arg_val(shard_select_args.next_compile_time_args_offset() + 1);
+    static_assert(K_STREAM == 0 || UNITS_PER_SHARD == 0, "K streaming is for (head, Q-block tile) units");
 
     // This core's units, [core_index * NUM_UNITS / NUM_CORES, (core_index + 1) * NUM_UNITS / NUM_CORES).
     constexpr uint32_t NUM_CORES = GRID_X * GRID_Y;
@@ -122,8 +127,8 @@ void kernel_main() {
         q_pooled_cb.reserve_back(Q_TILES_PER_HEAD);
         const uint32_t q_addr = q_pooled_cb.get_write_ptr();  // the same address on every core
         const bool q_from_dram = !(Q_SHARED && UNITS_PER_SHARD) || shard_begin == 0;
-        k_pooled_cb.reserve_back(K_TILES_PER_UNIT);
-        {
+        if constexpr (!K_STREAM) {
+            k_pooled_cb.reserve_back(K_TILES_PER_UNIT);
             const uint32_t first_k_block_tile = UNITS_PER_SHARD ? shard_begin * SHARD_BLOCK_TILES : 0;
             for (uint32_t k_block_tile = 0; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
                 for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
@@ -149,13 +154,15 @@ void kernel_main() {
                     {.trid = 8});
             }
         }
-        for (uint32_t k_block_tile = 0; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
-            if (k_block_tile >= 7) {  // ids wrap every 7 columns
-                noc.async_read_barrier();
-            } else {
-                noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 1 + k_block_tile});
+        if constexpr (!K_STREAM) {
+            for (uint32_t k_block_tile = 0; k_block_tile < K_BLOCK_TILES_PER_UNIT; ++k_block_tile) {
+                if (k_block_tile >= 7) {  // ids wrap every 7 columns
+                    noc.async_read_barrier();
+                } else {
+                    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 1 + k_block_tile});
+                }
+                k_pooled_cb.push_back(HEAD_DIM_TILES);
             }
-            k_pooled_cb.push_back(HEAD_DIM_TILES);
         }
         if (q_from_dram) {
             noc.async_read_barrier<NocOptions::TXN_ID>({.trid = 8});
@@ -175,6 +182,23 @@ void kernel_main() {
             }
         }
         // Receivers push Q after the exchange.
+        if constexpr (K_STREAM) {  // the sums pass, then the sums-of-squares pass, one K column at a time
+            for (uint32_t pass = 0; pass < 2; ++pass) {
+                for (uint32_t k_block_tile = 0; k_block_tile < ALL_BLOCK_TILES; ++k_block_tile) {
+                    k_pooled_cb.reserve_back(HEAD_DIM_TILES);
+                    for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
+                        noc.async_read(
+                            k_pooled,
+                            k_pooled_cb,
+                            TILE_BYTES,
+                            {.page_id = (head * ALL_BLOCK_TILES + k_block_tile) * HEAD_DIM_TILES + dim_tile},
+                            {.offset_bytes = dim_tile * TILE_BYTES});
+                    }
+                    noc.async_read_barrier();
+                    k_pooled_cb.push_back(HEAD_DIM_TILES);
+                }
+            }
+        }
 
         // Per-core constants, read once.
         if (unit == unit_start) {
@@ -271,9 +295,23 @@ void kernel_main() {
                         {.page_id = first_page + k_block_tile},
                         {.offset_bytes = k_block_tile * TILE_BYTES});
                 }
+                if constexpr (K_STREAM) {  // the scoring pass: this shard's K
+                    k_pooled_cb.reserve_back(SHARD_BLOCK_TILES * HEAD_DIM_TILES);
+                    for (uint32_t k_tile = 0; k_tile < SHARD_BLOCK_TILES * HEAD_DIM_TILES; ++k_tile) {
+                        noc.async_read(
+                            k_pooled,
+                            k_pooled_cb,
+                            TILE_BYTES,
+                            {.page_id = (head * ALL_BLOCK_TILES + shard * SHARD_BLOCK_TILES) * HEAD_DIM_TILES + k_tile},
+                            {.offset_bytes = k_tile * TILE_BYTES});
+                    }
+                }
                 noc.async_read_barrier();
                 const_or_cb.push_back(SHARD_BLOCK_TILES);
                 valid_blocks_cb.push_back(SHARD_BLOCK_TILES);
+                if constexpr (K_STREAM) {
+                    k_pooled_cb.push_back(SHARD_BLOCK_TILES * HEAD_DIM_TILES);
+                }
             }
         }
     }
