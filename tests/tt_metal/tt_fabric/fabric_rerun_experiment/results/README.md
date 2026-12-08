@@ -235,5 +235,44 @@ are still sending into, so those senders sit in a transmit-queue wait forever.
 | S4-connect-no-close | W4 | none | exit 0 in 320.1s, ranks [0, 1] | exit 0 in 31.0s, ranks [0, 1] | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | bh-glx-120-c10u08: flat; bh-glx-120-c10u02: flat | ✅ | ✅ | pass |
 | S4-close-after-term | W4 | none | exit 0 in 322.6s, ranks [0, 1] | exit 0 in 30.7s, ranks [0, 1] | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | bh-glx-120-c10u08: flat; bh-glx-120-c10u02: flat | ✅ | ✅ | pass |
 
+### Repeats, with the rule "a cell that failed even once is a failure" (2026-12-08)
+
+Every ending and the close-under-load cells again, each repeat its own job with a fresh validation
+(`aggregate_cells.py`; invalid runs are the ones where the ending never fired or the senders shared a router):
+
+| cell | runs | result | per run (job: verdict) |
+|---|---|---|---|
+| E4-job-timeout | 0 of 3 passed | **FAIL** (expected to fail on main) | 262772: link counters moved; 262868: rerun failed; 263034: rerun failed |
+| E1-ctrl-c | 0 of 2 passed | **FAIL** (expected to fail on main) | 262773: rerun failed; 263031: rerun failed |
+| E3-kill-rank | 0 of 0 passed | not run (expected to fail on main) | 262774: invalid |
+| E5-kill-daemon | 0 of 3 passed | **FAIL** (expected to fail on main) | 262775: rerun failed; 262898: rerun failed; 263032: rerun failed |
+| E6-kill-all | 0 of 2 passed | **FAIL** (expected to fail on main) | 262776: rerun failed; 263033: rerun failed |
+| E2-raise | 0 of 0 passed | not run (expected to fail on main) | 262777: invalid; 262907: invalid |
+| S1-flood-all | 1 of 1 passed | pass | 262778: invalid; 262937: pass |
+| S1-flood-all-tracked | 0 of 0 passed | not run | 262779: invalid; 262938: invalid |
+| S2-flood-remote | 0 of 1 passed | **FAIL** | 262780: invalid; 262939: link counters moved |
+| S2-flood-remote-oneway | 1 of 1 passed | pass | 262781: invalid; 262940: pass |
+| S4-connect-no-close | 2 of 2 passed | pass | 262782: pass; 263035: pass |
+| S4-close-after-term | 1 of 2 passed | **FAIL** | 262783: pass; 263036: link counters moved |
+| S6-soak | 0 of 0 passed | not run | 262784: invalid |
+
+
+What the repeats settle:
+
+- **Every bad ending with routers running fails the same way, every time**: E1 (2 of 2), E5 (3 of 3), E6 (2 of 2)
+  and E4 under traffic (2 of 2) all leave the router kernel on 212 channels per host and the next open throws
+  "Try resetting the board" on a few Ethernet cores near chips 16, 17, 24 (c10u02) and 25 (c10u08). Not luck.
+- **E4 during init** (the one that came back) is the exception that proves it: nothing was running, so the open's
+  own cleanup sufficed.
+- **E2, a raise that still reaches the close**: rank 1's `finally` closed its mesh (0.13 s) before the exception
+  ended the process, rank 0 finished and closed, tt-run ended the job with exit 1, and every core was at base on
+  both hosts. From the device's side it is a clean exit; its rerun was skipped by a driver gap and is queued.
+- **The close under load**: the full intra-mesh flood (S1, 900 M packets in 5 s, close 0.02 s under it), the
+  one-way cross-host flood and the connection left open (S4a, 2 of 2) pass; S2 both ways and S4b's second run
+  are failures under the rule for single-digit uncorrected-FEC counts on c10u08's chip 3 and chip 19 channels,
+  which appear in unrelated cells and point at marginal links on that host rather than at the close.
+- Still to run: the third round of the endings, the resized soak (its first run was clean, its rerun was cut by
+  the driver's clock, fixed), E3 with the fixed kill, E2's rerun, the tracked flood with one program per chip.
+
 Per-cell logs and censuses: `/data/rsong/jobs/fabric_rerun/job-<id>/campaign/<cell>/` (`run.log`, `rerun.log`,
 `C0/ C1/ C2/` censuses per host), `campaign-summary.json` per job; `build_campaign_report.py` renders the tables.

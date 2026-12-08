@@ -47,9 +47,9 @@ R6 counts: a link counter that moved is a failure of the cell even when the reru
 | S9 1D vs 2D, mux | 1D mux, 2D mux: 2/2; native 2D: 1/1 | no two-host cell on main: 1D is single-mesh only, the mux is refused on a multi-mesh fabric with an inter-mesh VC |
 | S10 skew at close | not applicable | the two hosts' closes start within 0.1 s (4 s once: an open 4 s slower on one rank); close 0.02 to 0.14 s |
 | two MPI ranks on one host | 2 chips per rank 2/2, 1 chip per rank 1/1 | the campaign |
-| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | S4a and S4b pass, 1 of 1 each (two more rounds queued); S1 S2 queued with one sender per link |
+| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | S1 flood pass 1 of 1 (900 M packets, close 0.02 s); S2 one-way pass; S4a pass 2 of 2; S2 both ways and S4b **FAIL** on uncorrected-FEC noise of c10u08's chip 3 / chip 19 channels; S1 tracked queued |
 | S11 link down under the close | not run | not built |
-| E1 to E6 the endings | not run | **FAIL**: E4's rerun opened (R5) but R6 moved; E1 E5 E6 need a reset (the same four cores); E3 E2 invalid first time, queued; two more rounds queued |
+| E1 to E6 the endings | not run | **FAIL**, not luck: E1 2 of 2, E5 3 of 3, E6 2 of 2, E4 under traffic 2 of 2 all need a reset (the same few cores); E4 during init came back; E2's raise reached the close and left the device clean (rerun queued); E3 queued |
 
 What the two results say together: the clean path of main meets R5 on one host and on two, for the ttnn path
 and the native fabric path, with or without the mux, in both ERISC modes, under slow dispatch and a bounded
