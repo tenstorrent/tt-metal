@@ -1,0 +1,370 @@
+# Operation Requirements: aten_group_norm
+
+## Definition
+- **Formula**: for each sample n and group g (channels `[g·C/G, (g+1)·C/G)`), over the group's `L = C/G · HxW`
+  elements: `mean = Σx / L`, `var = Σ(x − mean)² / L` (biased), `rstd = 1 / sqrt(var + eps)`,
+  `out[n, c, …] = (x[n, c, …] − mean[n, g]) · rstd[n, g] · weight[c] + bias[c]` (weight / bias optional).
+  mean and rstd are float32 inside; every output is rounded once to x's dtype.
+- **PyTorch Reference** (helpers.pytorch_aten_group_norm):
+  ```python
+  def ref(x, weight, bias, N, C, HxW, group, eps):
+      f64 = lambda t: None if t is None else t.double()
+      out, mean, rstd = torch.native_group_norm(f64(x), f64(weight), f64(bias), N, C, HxW, group, eps)
+      return out.to(x.dtype), mean.to(x.dtype), rstd.to(x.dtype)
+  ```
+  mean / rstd are x's dtype: torch's rule for weight / bias of x's dtype (CPU, CUDA, meta and the refs agree; checked
+  on torch 2.11). Only a bfloat16 x with float32 weight gets float32 statistics, a mixed call this op refuses
+  (torch-tt refuses it too).
+- **Import Path**: `from ttnn.operations.aten_group_norm import aten_group_norm`
+- **Function Signature** (fixed):
+  ```python
+  aten_group_norm(
+      x: ttnn.Tensor,             # bfloat16 | float32, TILE, interleaved DRAM or L1
+      weight: ttnn.Tensor | None, # (C,), TILE, x's dtype
+      bias: ttnn.Tensor | None,   # (C,), TILE, x's dtype
+      N: int, C: int, HxW: int, group: int, eps: float,   # as torch passes them (any eps, negative included)
+      *,
+      return_stats: bool = True,          # True: native_group_norm (out, mean, rstd); False: group_norm (out, None, None)
+      memory_format: str = "contiguous",  # "contiguous": x is (N, C, *), rank >= 2; "channels_last": x is (N, 1, HxW, C)
+      memory_config: ttnn.MemoryConfig = None,  # outputs' placement, default DRAM interleaved
+  ) -> tuple                      # out: x's shape (as given) and dtype, TILE; mean, rstd: (N, group), x's dtype, TILE
+  ```
+  The compute config is fixed (`compute_kernel_config()`: HiFi4, `fp32_dest_acc_en=True`, `math_approx_mode=False`);
+  it is not a parameter.
+- **Contract for every refinement** (not repeated below):
+  - **One program per call**: exactly one `ttnn.generic_op` dispatch; no other ttnn op, no host round trip of any
+    tensor (weight / bias included). `tests/ttnn/unit_tests/operations/aten_group_norm/test_aten_group_norm.py`
+    checks one program and a ttnn trace capture + replay for each supported cell: torch-tt on ttnn replays compiled
+    graphs as traces.
+  - **Padding**: every input's tile padding is garbage (the goldens fill it with NaN) and must never enter a statistic;
+    out's, mean's and rstd's tile padding must be zeros.
+  - **Accuracy** (helpers.py): bfloat16 out within one ULP (rtol 2^-7, atol 1e-5) and ≥ 99% exactly equal to the
+    float64 result rounded once; float32 out rtol 4e-6, atol 1e-5; mean rtol as out + atol 1e-6·σ_group; rstd rtol
+    as out; NaN exactly where torch gives NaN (var + eps < 0). Constant groups give out = bias (needs a centred
+    form: `(x − p)·a + (b − (m − p)·a)` with p a pivot of the group, or `((x − m)·rstd)·w + b`; the fused
+    `x·a + (b − m·a)` of torch's own CPU / GPU kernels misses by ~1e-4 there, see tolerance_study.py).
+  - **No regression**: every channels_last cell that passes stays passing and no slower than recorded; the engine is
+    shared code.
+  - Never modify the tt-metal base outside this op's directories (op-local headers like kernels/adopt_compat_*.hpp
+    are fine).
+
+- **Accuracy bar since 2026-12-04** (the user's policy; supersedes the **Accuracy** bullet of the contract above, the
+  "rounded once" of the formula, and every exactness statement below, completed sections included): the tt-ops-gen
+  pipeline defaults, as `helpers.py` now gates them (`eval/metrics.py` `default_tolerance(dtype,
+  fp32_dest_acc_en=True)`, as `check_output` does): out bfloat16 PCC ≥ 0.995 / relative RMS ≤ 0.04, out float32 PCC
+  ≥ 0.999 / relative RMS ≤ 0.01; mean / rstd at the float32 row (RMS of their per-group relative error ≤ 0.01). No
+  one-ULP / rounded-once / exact-share gate: bfloat16 with HiFi2 and fp32 DEST is the standard, float32 may use the
+  matrix unit with fp32 accumulation (TF32-grade operands pass), and no vector-unit path is to be built just for
+  exactness. Still required: the contract (shapes, dtypes, layouts; mean / rstd (N, group) in x's dtype), zeros in
+  every output's tile padding, NaN input padding never in an output, NaN where torch gives NaN, one program per call.
+  Hardware limits (subnormals flushed, a bfloat16 NaN / -0.0 through the packer) are not misses.
+
+## Provenance (Phase 0)
+
+Adopted, not generated: `aten_group_norm_engine.py`, `aten_group_norm_program_descriptor.py` and `kernels/` are
+tt-op-lib's `gen_group_norm` (github.com/kgrujcic-tt/tt-op-lib, `ops/gen_group_norm/op/`, campaign op-lib-g45,
+generated by tt_ops_code_gen at pipeline 9088faa6fe6 on tt-metal 308bbf675c5). Everything the refinements need is in
+this directory; the provenance is for the record. It mirrors the native `ttnn.group_norm` API on a channels-last `(N, 1, HxW, C)` tensor (982/982 cells of its
+own suite; 1.1-17.6× faster than the native op). Brought onto this base (933469be6f6) as evaluated in
+/localdev/jmitrovic/adopt_eval on bh-lb-14:
+- an op-local shim, `kernels/adopt_compat_compute.hpp` / `adopt_compat_dataflow.hpp`: the DataflowBuffer overloads of
+  kernel_lib's reduce / tilize / untilize / reduce-scaler helpers and the VectorMode forms of the SFPU scalar ops
+  (`add_unary_tile`, `mul_unary_tile`, `rsqrt_tile`) that the op calls at 12 sites, forwarded to this base's forms;
+- the core grid passed explicitly (`_PACKING_GRID`, 1×1): the native grid helper the engine calls without one,
+  `ttnn.determine_expected_group_norm_dram_grid_size`, needs the binding `_find_expected_dram_grid`, which this base
+  no longer has. The grid only sets the native weight / bias packing (n = 1: plain channel order padded to 32), not the
+  work split (the plan uses the device grid);
+- renames: files `gen_group_norm*` → `aten_group_norm_*`; the engine's own registry (the native API's call space) →
+  `NATIVE_INPUT_TAGGERS` / `NATIVE_SUPPORTED` / `NATIVE_EXCLUSIONS` / `validate_native`, so that `aten_group_norm.py`
+  holds the op's only registry. Nothing else in the engine changed. Its history: `adopted/` (changelog, op_requirements,
+  verification report); its design: `op_design.md` (after the ATen-layer section); its L1 model: `l1_ledger.md`.
+
+## Phases
+
+> **Non-regression rule**: Every refinement must pass all tests from prior phases.
+> **Drift signal**: XPASS-strict failures mean the implementer added support but forgot to update SUPPORTED. The implementer fixes by updating SUPPORTED.
+> **Checkbox protocol**: Implementer marks `[x]` when the refinement is complete and all tests pass, `[~]` when real work landed but at least one named axis value is deferred (treated as completed by the queue, surfaced as partial), `[ ]` only when nothing usable was produced.
+> **Refinement ID + follow-up naming (mandatory — the runner parses this)**: Primary refinements are `Refinement N` (e.g. `Refinement 1`, `Refinement 2`). When you ship `[~]` partial and file the sharper follow-up the partial-tick protocol requires, name it by appending a lowercase letter to the parent's number: `Refinement 1b`, `Refinement 1c`, … (never `Refinement 1.5`, `Refinement 1 (follow-up)`, or a fresh number). Order follow-ups immediately after their parent so the queue runs them before later refinements — a partial's remaining-blocker follow-up must be picked next, not leapfrogged. The runner's parser matches exactly `Refinement \d+[a-z]?`; any other shape is invisible to the queue and silently skipped.
+
+Queue (priority order): R1 bfloat16 numerics (no cell can pass before it) → R2 the ATen entry → R3 NCHW (the big
+one) → R4 non-aligned shapes and ranks 2 / 3 → R5 float32 → R6 perf on the SDXL shapes; then one trailing perf
+tournament round. Golden cells per refinement (feature_spec.py comments): R1 3 + 1 numerics, R2 3 + 1, R3 12 + 2
+(8 of the 12 are the SDXL perf cases), R4 8 + 1, R5 3 + 3.
+
+**Perf baseline** (bfloat16, weight + bias; device kernel time, median of 5, chip 7 of bh-lb-14, 2026-12-04). The engine
+on the channels-last form of the same data is the bar the NCHW path must meet; roofline = one read + one write of x at
+512 GB/s. Stock `ttnn.permute` NCHW → NHWC alone costs 2000 µs at (2, 320, 128, 128) and 26.6 ms at (1, 128, 1024, 1024)
+on this base, so NCHW must be native, not a conversion around the engine.
+
+| SDXL call (NCHW) | groups / eps | engine, channels-last (µs) | cores | roofline (µs) |
+|---|---|---|---|---|
+| UNet (2, 320, 128, 128) | 32 / 1e-5 | 149.4 | 110 | 81.9 |
+| UNet (2, 640, 64, 64) | 32 / 1e-5 | 92.6 | 108 | 41.0 |
+| UNet (2, 1280, 32, 32) | 32 / 1e-5 | 57.8 | 104 | 20.5 |
+| UNet (2, 960, 64, 64) | 32 / 1e-5 | 127.7 | 108 | 61.4 |
+| VAE (1, 512, 128, 128) | 32 / 1e-6 | 123.4 | 110 | 65.5 |
+| VAE (1, 512, 256, 256) | 32 / 1e-6 | 423.5 | 108 | 262.1 |
+| VAE (1, 256, 512, 512) | 32 / 1e-6 | 877.1 | 80 | 524.3 |
+| VAE (1, 128, 1024, 1024) | 32 / 1e-6 | 2269.5 | 108 | 1048.6 (2R + 1W: 1572.9) |
+
+Without weight / bias the engine takes 147.9 µs at (2, 320, 128, 128) and 119.5 µs at (1, 512, 128, 128). Small
+channels-last cells (golden runner, device_kernel_ns): (2, 320, 32, 32) G 32 38.9 µs on 64 cores, (2, 64, 32, 32) G 1
+12.4 µs, (1, 64, 16, 16) G 64 7.1 µs.
+
+### [x] Phase 0 — Adopted engine behind the ATen entry (channels_last, nothing claimed)
+
+- **What**: the engine (Provenance above) behind `aten_group_norm(...)`: `validate()` (contract → `ValueError`, then
+  SUPPORTED → `UnsupportedAxisValue`), INPUT_TAGGERS `rank` and `alignment`, and the channels_last path:
+  `memory_format="channels_last"`, `return_stats=False`, no weight / bias → `gen_group_norm(x, num_groups=group,
+  epsilon=eps, core_grid=1×1, inplace=False, output_layout=TILE, compute_kernel_config=compute_kernel_config())`,
+  returning `(out, None, None)`: one program per call, trace-capturable (acceptance test, measured with SUPPORTED
+  temporarily widened).
+- **SUPPORTED**: `dtype: []` (nothing claimed); `layout: [TILE]`, `memory_format: [channels_last]`, `affine: [none]`,
+  `return_stats: [False]`, `rank: ["4+"]`, `alignment: [tile_aligned]` (the rectangle R1 is measured on). EXCLUSIONS
+  `[]`.
+- **Why nothing is claimed** (probe: the golden suite with SUPPORTED widened to bfloat16 / float32 and every
+  alignment, and probe_engine.py on SDXL-like shapes, chip 7): the engine runs these cells but misses the ATen contract.
+  - bfloat16 out: 35-50% of elements are not the float64 result rounded once (the goldens need ≥ 99%), and errors reach
+    0.03-0.06 at unit scale (~2-4 ULPs; 3.8% of elements are > 2 ULPs off at (2, 1, 1024, 320) with weight and bias).
+    PCC 0.999996, relative RMS 0.0027-0.0040: fine by a PCC gate, not by torch's. On the same data 1.4% (no affine) to
+    3% (affine) of elements fail even torch-tt's own bfloat16 check against the GPU (rtol 1.6e-2, atol 1e-5).
+  - float32 out: TF32-grade (relative RMS 7.4e-4, p99.9 relative error 0.18, 97% of elements beyond torch-tt's float32
+    tolerance); the engine's own suite gated float32 at relative RMS 0.02 ("TF32 operand intake on the FPU path").
+  - The 4 R1 cells fail by precision only (no NaN, PCC ≥ 0.999994); non-aligned channels_last shapes (C or HxW not
+    a multiple of 32) also leave NaN or non-zeros in out's tile padding.
+  - The statistics are float32 when `fp32_dest_acc_en=True` (`stat_dtype`), the centring is exact (grid pivot for
+    bfloat16, exact pivot for float32: a constant group gives d = 0), so the loss is most likely in the
+    normalisation: `y = d · a[c] + b[c]` with a, b float32 rows entering the matrix unit (19-bit SrcA / SrcB, truncated
+    to tf32) and bfloat16 intermediates. Refinement 1 confirms or refutes this.
+- **Golden baseline**: 0 / 37 supported_pass, 37 xfail_expected, 0 invalid_skipped; `eval.verify_supported` clean.
+
+### [x] Refinement 1 — Torch-grade bfloat16 numerics on the channels_last path
+
+**Goal**: add `ttnn.bfloat16` to `SUPPORTED["dtype"]`: the engine's channels_last path computes in float32 and rounds
+once, so that out meets the bfloat16 contract (one ULP, ≥ 99% exact) on the cells memory_format channels_last,
+affine none, return_stats False, rank 4+, tile_aligned.
+
+**Implementation skill**: /numeric-formats-metal
+
+**Verifier notes**:
+- **Diagnose first** (Phase 0's numbers above): measure where the error enters — statistics (Σd, Σd², the solve
+  `m = p + e`, `v = s − e²`, rsqrt) or normalisation (`y = d·a + b`). Compare the device's mean / rstd (read them from
+  the root's CBs or a debug copy) with float64 before changing anything.
+- **Likely lever**: no float32 operand through the matrix unit. `d` is exact in bfloat16 (grid pivot); `a` and
+  `b'` are float32 per-channel rows. Either run the normalisation on the vector unit in the fp32 DEST
+  (d unpacked to DEST, `d·a + b'` with a / b' as float32 rows, one rounding at pack) or split a / b' into hi + lo
+  bfloat16 parts for the FPU (`d·a_hi + d·a_lo + b_hi + b_lo` accumulated in DEST: ~2^-16 relative). Same rule for
+  every FPU reduce that sees float32 data (the sum of d² on SrcA truncates to tf32: keep it exact, e.g. reduce d·d
+  products formed in DEST from bfloat16 operands, or on the vector unit).
+- **Keep what works**: the centring (grid pivot / exact pivot) is what keeps constant and large-mean groups exact; do
+  not replace it with a one-pass `E[x²] − mean²` (the earlier generated groupnorm_sc_N_1_HW_C collapsed to rstd =
+  eps^-1/2 at 20σ offsets).
+- **Perf**: the engine's time is the bar for every later refinement. Record before / after device time on the four R1
+  cells and on (2, 1, 16384, 320) / (1, 1, 16384, 512) channels-last with the engine's packed weights (probe the
+  engine directly: Phase 0's numbers 149.4 / 123.4 µs). Accept at most +10% for the accuracy fix; if the vector-unit
+  normalisation costs more, keep both forms behind a knob and record why.
+- **Testing**: `-k "channels_last and affine=none"` slice of the golden suite, plus test_large_mean's channels_last
+  item; the acceptance test's `cl_bf16_none_out` (one program, trace replay).
+
+**Done when**: the 3 R1 golden cells (channels_last (2, 320, 32, 32) G 32, (2, 64, 32, 32) G 1, (1, 64, 16, 16) G 64;
+affine none, out only) and test_large_mean's channels_last item pass; the acceptance test's `cl_bf16_none_out` passes;
+device time recorded as above.
+
+**Result** (2026-12-04): done; 99.63-100 % exact on the four cells, `cl_bf16_none_out` passes. Device time (us,
+native -> R1): R1 cells 38.6 -> 49.7, 11.5 -> 15.3, 6.6 -> 7.6, large mean 39.3 -> 49.8; SDXL channels-last with
+packed weight / bias (2, 16384, 320) 149.8 -> 178.1 (+19 %), (1, 16384, 512) 122.4 -> 142.2 (+16 %). Over +10 %:
+both forms kept behind `EXACT_STATS` / `EXACT_NORMALIZE` (engine; on by default, the contract needs both). Bound: the
+root's exact combine (+11 us on the path every core waits for) and the SFPU normalize's compute floor (45 us per core
+against 16); next levers in changelog.md (FPU normalize on exact parts; packed root statistics).
+
+### [x] Refinement 2 — The ATen entry: [C] weight / bias read by the program, mean / rstd written
+
+**Goal**: add `"weight_bias"`, `"weight"`, `"bias"` to `SUPPORTED["affine"]` and `True` to
+`SUPPORTED["return_stats"]` (channels_last, bfloat16, tile_aligned): torch's call as torch-tt on ttnn makes it.
+
+**Verifier notes**:
+- **weight / bias are the ATen tensors**: shape (C,), TILE, x's dtype, as torch-tt on ttnn holds them (a rank-1 TILE
+  tensor: one tile row, 32 channels per tile; channel c is row 0, column c mod 32 of tile c / 32, i.e. face 0 row 0
+  for columns 0-15 and face 1 row 0 for 16-31; the other rows are padding and hold NaN in the goldens). The reader reads
+  them and builds the per-channel rows the engine uses (today it reads ROW_MAJOR sticks [1, 1, ceil(C/32), 32]). No
+  host packing (`ttnn.create_group_norm_weight_bias_rm`), no to_layout / reshape: one program, trace-capturable.
+  Weight-only and bias-only keep the engine's `has_weight` / `has_bias` forms.
+- **mean / rstd**: two outputs of shape (N, group), x's dtype, TILE, DRAM interleaved (memory_config); the program
+  writes them (the group roots hold m = p + e and rstd after the solve). Several roots may share one 32×32 stat tile
+  (up to 32 samples × 32 groups): write disjoint 16-element face rows (mind the NoC's DRAM / L1 write alignment:
+  .claude/references/noc-alignment-in-tt-metal.md) or gather the rows on one core per tile; zero the tile padding
+  (rows ≥ N, columns ≥ group). return_stats=False writes nothing and returns None for both (the program variant may skip the
+  writes; no dummy allocation needed).
+- Allocate the outputs with `ttnn.allocate_tensor_on_device` and pass all of them to the one `ttnn.generic_op` (the
+  outputs last), as today.
+- The statistics' rounding to bfloat16 is once, from float32.
+
+**Done when**: the 3 R2 golden cells ((2, 320, 32, 32) weight_bias, (1, 512, 32, 32) G 32 weight only, (2, 96, 16, 16)
+G 3 bias only; all return_stats True) and test_constant_groups' channels_last item pass; R1's cells still pass; the
+acceptance test's `cl_bf16_affine_stats` passes (one program, trace).
+
+**Result** (2026-12-04): done; the 3 R2 cells, test_constant_groups' and test_large_mean's channels_last items and
+R1's cells pass (golden channels_last slice 8 / 8), `cl_bf16_affine_stats` passes. weight / bias: the root's reader
+takes row 0 of each (C,) TILE tile (no cost against the packed sticks). mean / rstd: the roots compute them beside
+the solve (rstd is the scale's own value) and each 32-group window's owner root writes whole face rows, ORing the
+rows of the roots that share the window (engine `_stats_roles`). Device time: out only unchanged; statistics +3 us
+at (2, 320, 32, 32) (the mean chain ahead of the multicast), +1-2 % on the SDXL channels-last shapes. Findings of
+the R1 path (changelog.md): one core per sample with groups narrower than a tile column, and large-mean groups with
+weight and bias at (2, 640, 64, 64), leave 0.003-0.03 % of out 2 ULPs off near zero.
+
+### [x] Refinement 3 — NCHW: contiguous (N, C, *) of rank ≥ 4, tile-aligned
+
+**Goal**: add `"contiguous"` to `SUPPORTED["memory_format"]` (rank "4+", tile_aligned, bfloat16, every affine and
+return_stats value): the call torch-tt on ttnn makes, x in torch's own layout, out in the same layout.
+
+**Implementation skill**: /interleaved-parallel
+
+**Verifier notes**:
+- **Scheme-change, not a conversion.** Converting around the engine is out: stock `ttnn.permute` costs 2.0 ms at
+  (2, 320, 128, 128) (13× the engine) and 26.6 ms at (1, 128, 1024, 1024), and a second dispatch breaks the one-program
+  rule. An in-program transpose to the engine's layout is allowed only if it meets R6's bar; the expected design
+  reduces directly on NCHW tiles:
+  - In TILE layout a channel of an (N, C, H, W) tensor is ceil(H/32)·ceil(W/32) whole tiles (rank 5 (N, C, D, H, W):
+    D times that), and a group is a contiguous run of C/G channels' tiles: the statistics are full-tile sums
+    (Σd, Σd² over many tiles, then one within-tile reduce), and the affine is a per-channel SCALAR (one a, b' per
+    plane), not a per-column row: no column broadcast, no spread matrices, no straddling groups.
+  - Work split: N·G groups (64 for the UNet calls, 32 for the VAE) are fewer than the 110 cores, so split each group's
+    tiles over several cores with one cross-core combine per group (the engine's gather → solve → multicast pattern,
+    on (Σd, Σd²) scalars), keep the pivot centring (a group's pivot shared by its cores), and fill the grid.
+  - Groups that do not fit L1 (VAE (1, 128, 1024, 1024): 4 channels × 1 Mi = 8 MiB per group, 268 MB tensor) stream:
+    pass 1 statistics, pass 2 re-read and normalise (2R + 1W), like the engine's streamed_two_pass.
+  - Numerics as R1 (float32 in DEST, one rounding; no float32 operand through SrcA / SrcB).
+- weight / bias / mean / rstd as R2.
+- Keep the channels_last regimes unchanged (shared code: no regression, no slowdown).
+- Measure every SDXL perf cell (device_kernel_ns in the golden results) and record it in the changelog; R6 owns the
+  targets, but a cell slower than 2× its engine baseline is a red flag to note here.
+- If the streamed regime does not land, ship `[~]` with everything else and file `Refinement 3b` for the two VAE cells
+  whose x does not stay in L1, (1, 256, 512, 512) and (1, 128, 1024, 1024), leaving them failing as its baseline.
+
+**Done when**: the 12 R3 golden cells (NCHW (2, 320, 32, 32), the 8 SDXL perf cells, (2, 64, 32, 64) G 1 no affine out
+only, (1, 32, 64, 32) G 32 weight only, rank 5 (1, 64, 4, 32, 32) G 8) and the NCHW items of test_large_mean and
+test_constant_groups pass; all earlier cells still pass; the acceptance test's `nchw_bf16_affine_stats` passes.
+
+**Result** (2026-12-04): done; the 12 R3 cells and the NCHW items of test_large_mean and test_constant_groups pass,
+the 8 channels_last cells still pass (golden bfloat16 tile-aligned slice 22 / 22), `nchw_bf16_affine_stats` passes.
+A program of its own (`aten_group_norm_nchw.py`, `kernels/nchw_group_norm_*`): flat balanced tile runs over the
+whole grid, fp32 SFPU moments in DEST, one combine per group on its first core (float64 solve on the reader), a
+one-pass SFPU centred affine; resident runs, or (the two large VAE calls) a resident prefix plus a twice-streamed
+tail. 99.96-100 % of out exact, mean / rstd equal the reference. Device time (us, NCHW vs engine channels-last):
+119.1 / 149.4, 62.0 / 92.6, 38.2 / 57.8, 90.4 / 127.7, 96.3 / 123.4, 370.3 / 423.5, 737.5 / 877.1 (streamed),
+1658.2 / 2269.5 (streamed): every perf cell under its engine baseline, 1.41-1.58x the roofline except
+(2, 1280, 32, 32) (1.86x, 24 tiles per core). No red flag (none above 2x its baseline).
+
+### [x] Refinement 4 — Non-aligned shapes and ranks 2 / 3
+
+**Goal**: add `"w_non_aligned"`, `"h_non_aligned"` to `SUPPORTED["alignment"]` (both memory formats) and `"2"`, `"3"`
+to `SUPPORTED["rank"]` (contiguous).
+
+**Implementation skill**: /padding-in-ttnn, /partial-scaler-reduce
+
+**Verifier notes**:
+- **Padding**: every input's padding holds garbage (NaN in the goldens): mask it out of Σd and Σd² by selection, not
+  by multiplying (NaN · 0 = NaN), or reduce with partial scalers over the valid rows / columns; the element count L is
+  the logical one. Write zeros into the padding of out (rows ≥ H / columns ≥ W of the last tiles), mean and rstd.
+- **rank 3 (N, C, L)**: the tiles cover (C, L): channels are tile ROWS, so a group of C/G channels is C/G consecutive
+  rows (groups smaller than 32 rows share tiles; per-row masks), and the affine is a per-row (column-broadcast)
+  scale / shift. **rank 2 (N, C)** (HxW = 1): samples are tile rows, channels tile columns: a group is C/G columns of
+  one row (per-row, per-column-range statistics). Both are torch-tt's small golden shapes ((1, 6, 3), (5, 5, 5),
+  (1, 3), (2, 6, 5, 3)) and must not take the large-shape scheme's fixed costs where a one-core path is enough.
+- **channels_last non-aligned** (C or HxW not a multiple of 32): the engine's c_non_aligned / hw_non_aligned paths
+  exist (native-API history in adopted/) but leave non-zeros in out's padding and assume zero padding in x.
+- **Negative eps**: torch's result is NaN where var + eps < 0 (rstd NaN, the group's out NaN, mean finite): rsqrt of a
+  negative must give NaN, not a clamp or garbage (test_negative_eps, torch-tt's GPU golden (2, 6, 3) eps −0.5).
+- A separate small-shape program variant is fine (the harness picks the variant); it must not slow the aligned paths.
+- If ranks 2 / 3 do not land with the padding work, ship `[~]` and file `Refinement 4b` for them (non-aligned rank ≥ 4
+  and channels_last first: SDXL at 512 px has 16×16 and 8×8 maps).
+
+**Done when**: the 8 R4 golden cells ((2, 6, 5, 3) G 2, (2, 1280, 16, 16) G 32, (1, 64, 50, 64) G 8, rank 3 (1, 6, 3)
+eps 0.5 and (2, 64, 1000) G 8, rank 2 (1, 3) and (40, 64) G 16, channels_last (2, 48, 9, 9) G 4) and test_negative_eps'
+bfloat16 item pass; earlier cells still pass; the acceptance test's `nchw_bf16_nonaligned` and `rank3_bf16` pass.
+
+**Result** (2026-12-04): done; the 8 R4 cells and test_negative_eps' bfloat16 item pass (PCC 1.000000000, relative
+RMS <= 4.4e-6, 100.00 % of out equal to the float64 result rounded once; mean / rstd equal the reference), the
+touched paths' earlier cells still pass, `nchw_bf16_nonaligned` and `rank3_bf16` pass. SUPPORTED alignment +=
+w_non_aligned, h_non_aligned (both memory formats), rank += "2", "3"; EXCLUSIONS empty. Rank >= 4 NCHW keeps its
+program: padded lanes selected out of the moments and stored as 0 by the affine (SFPU lane id), compiled out of
+aligned planes (SDXL guards unchanged: 38.1 / 119.2 us vs R3's 38.2 / 119.1). Ranks 2 / 3 and channels_last with
+padding run a third program (`aten_group_norm_lanes.py`): per-lane float32 coefficient tables broadcast into DEST
+without loss, per-row / per-column sums, units of whole statistics (no combine), resident or streamed twice; rank 2's
+N * G statistics are solved on the SFPU. Device time (us): (2, 1280, 16, 16) 46.1, (2, 64, 1000) 61.4 (4 cores),
+(40, 64) 49.1, channels_last (2, 48, 9, 9) 35.0. Findings (changelog.md): padded NCHW tiles ~25 % over aligned ones;
+the lanes path's parallelism is its unit count (a one-sample rank 3 / channels_last runs on one core) and its
+per-tile cost ~1.5-2 us (three lossless broadcasts); GRID beyond ~100 groups does not fit L1.
+
+### [x] Refinement 5 — float32
+
+**Goal**: add `ttnn.float32` to `SUPPORTED["dtype"]` on every path (both memory formats, every rank / alignment).
+
+**Implementation skill**: /numeric-formats-metal
+
+**Verifier notes**:
+- float32 at the default float32 tolerance (PCC ≥ 0.999, relative RMS ≤ 0.01; mean / rstd likewise, helpers.py):
+  fp32 accumulation on the matrix unit is fine (TF32-grade operands through SrcA / SrcB pass); no vector-unit path
+  built just for exactness. The engine's exact pivot (p = an element of the group, m = mean of x − p) is the float32
+  centring to keep.
+- weight / bias / mean / rstd are float32 too.
+- Measure float32 at (2, 320, 128, 128) and (1, 512, 128, 128) NCHW (twice the bytes of bfloat16): record, no target.
+
+**Done when**: the 3 R5 golden cells ((2, 320, 32, 32) NCHW, (2, 6, 5, 3), channels_last (2, 64, 16, 16) G 8) and the
+float32 items of test_large_mean, test_constant_groups and test_negative_eps pass; the golden suite has no
+xfail_expected left; the acceptance test's `nchw_f32_affine_stats` passes.
+
+**Result** (2026-12-05): done; `float32` in SUPPORTED["dtype"] (SUPPORTED now equals feature_spec.TARGET, EXCLUSIONS
+empty, so no golden cell is xfail_expected), the 3 R5 cells and the float32 items of test_large_mean,
+test_constant_groups and test_negative_eps pass, `nchw_f32_affine_stats` passes (plus `cl_f32_affine_stats` and
+`rank3_f32`: one program, trace replay). The three programs were already dtype-generic (every x / out / statistics CB
+sized from x's dtype); the one change is numerical: the NCHW and lanes programs unpack a float32 x straight to DEST
+(`FP32_X_TO_DEST`; their x is read only by CopyTile into the SFPU passes), which takes them from tf32-grade (relative
+RMS 1.6e-4, 3.3e-3 to 4.0e-3 on large-mean groups) to float32-exact (~5e-8; mean / rstd ~1e-8). The engine
+(channels_last, tile-aligned) keeps its float32 numerics: relative RMS ~7e-4, rstd ~1.7e-3, under the bar. Device
+time (float32, weight + bias + statistics, us): NCHW (2, 320, 128, 128) 229.3 (bfloat16 118.1; 1.40x the float32
+roofline 163.8), (1, 512, 128, 128) 184.9 (bfloat16 96.0); through SrcA 224.2 / 180.4 (the lossless unpack: +2-2.5 %,
+the noise band's edge); the engine on the same data channels-last 282.0 / 240.5.
+
+### [x] Refinement 6 — SDXL GroupNorm speed: NCHW at least as fast as the engine's NHWC
+
+**Type**: perf
+
+**Goal**: the 8 SDXL perf cells (NCHW, bfloat16, weight + bias, return_stats True; feature_spec `_PERF`, flagged
+`attention: PERF FOCUS`) at or under the engine's channels-last time on the same data (table above), and toward
+≤ 1.5× the roofline (2R + 1W for the shapes that stream). UNet calls first (dozens per denoising step, ×2 for CFG in N),
+then VAE.
+
+**Verifier notes**:
+- Start from a measured breakdown (/perf-measure; `MaybeDeviceZoneScope` zones per stage) on (2, 320, 128, 128) and
+  (1, 128, 1024, 1024): read-bound, write-bound, combine-bound or compute-bound.
+- Levers measured on an earlier generated group norm (groupnorm_sc_N_1_HW_C; its numbers are quoted here, its code is
+  not part of this tree and is not to be looked up): `DM_NOC_SPLIT` (odd grid rows swap reader / writer NoCs: 77.9 → 67.8 µs on (1, 1, 16384, 320)), the
+  chunk size keyed by cores per sample, a reader "shadow" (constants generated while the first DRAM reads are in
+  flight: 1.45× on the reader), lane-form affine (row tiles, no full-tile broadcasts: 1.22× on the apply), placement
+  of writers next to their DRAM banks (the engine's banked split: 60% → full write rate). Avoid the one-pass variance
+  (its precision failure is documented there).
+- mean / rstd writes and the cross-core combine must not serialise the stream (the VAE calls have only 32 groups).
+- Guard set: one cell per regime (channels_last resident / banked / two-pass, NCHW resident / streamed, small shapes);
+  no supported cell slower than recorded.
+- Precision: the bar under Definition (pipeline defaults). The exact forms built for the old one-ULP bar (the
+  engine's EXACT_STATS / EXACT_NORMALIZE, Refinement 1; the NCHW path's SFPU moments and SFPU affine, Refinement 3)
+  may give way to faster matrix-unit forms (HiFi2, fp32 DEST) wherever the golden suite still passes.
+
+**Done when**: before / after device time of all 8 perf cells and the guard set recorded in the changelog and in an
+**Outcome** line here; every perf cell ≤ its engine baseline, or the measured bound that prevents it named.
+
+**Outcome**: every perf cell under its engine baseline and all but one within 1.5x the roofline. Device us (before ->
+after; engine; x roofline): (2, 320, 128, 128) 117.3 -> 104.8 (149.4; 1.28), (2, 640, 64, 64) 62.7 -> 56.5 (92.6;
+1.38), (2, 1280, 32, 32) 38.5 -> 32.3 (57.8; 1.58), (2, 960, 64, 64) 93.5 -> 80.2 (127.7; 1.31), (1, 512, 128, 128)
+93.9 -> 85.9 (123.4; 1.31), (1, 512, 256, 256) 367.4 -> 327.5 (423.5; 1.25), (1, 256, 512, 512) 749.8 -> 658.4
+(877.1; 1.26, now resident), (1, 128, 1024, 1024) 1680.1 -> 1536.4 (2269.5; 0.98 of 2R + 1W); guard set at or under
+its recorded times (changelog). Levers kept: SFPU moments summed in registers (4 ops a row, was 8), centred affine
+`(x - p) * a + c` (2 ops, was 4), float32 solve with a compile-time 1 / L (no FPU on this RISC), coefficient [w, b]
+half ahead of the combine, `DM_NOC_SPLIT = "cols"` (2-8 % everywhere), the free L1 as the plan budget (1.375 MiB:
+(1, 256, 512, 512) resident, a 613-tile prefix at 1024^2), per-tile write issue; parked: NoC "spread" / "bank"
+policies, "rows" / "checker" (slower, bit-equal). Bound now: the DRAM, measured at ~480 GB/s read and ~356 GB/s write
+(the write rate does not move with both NoCs, bank-adjacent writers or deeper write windows) and ~430 GB/s mixed, plus
+~5 us of combine; (2, 1280, 32, 32) is over 1.5x because that combine and the pipeline fill are ~25 % of its 32 us.
+Next (not done): a two-wave read / write overlap buys at most ~6 % at these rates before paying a second combine; the
+small cells' combine (compute reading the pushed group records, ~0.7 us; the last load batch's moments tail, ~2 us).

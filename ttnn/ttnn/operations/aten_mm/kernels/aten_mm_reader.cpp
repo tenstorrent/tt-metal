@@ -1,0 +1,436 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// aten_mm reader (NCRISC, NoC0) — block operation `load_block_operands`.
+//
+// For each output block (batch_group, m_block, n_block) this core owns, stream the block's whole
+// K range [k_tile_begin, k_tile_end) as `num_k_chunks` windows. One window =
+//   A: bm x k_chunk_tiles tiles  (slot r * k_chunk_tiles + k)   -> cb_a_in (cb_a_chunk, or its alias cb_a_stored)
+//   B: k_chunk_tiles x bn tiles  (slot k * bn + c)              -> cb_b_chunk
+// Both operands' reads are issued back to back behind ONE read barrier per window and NoC. The slot strides stay
+// at the nominal k_chunk_tiles / bn on the ragged last K window and on ragged block edges (mechanism cap
+// C4), and every push is the nominal window: only valid tiles are read, padding slots stay stale and only
+// ever feed output tiles the writer skips (or K steps the compute does not run).
+//
+// Each operand's window fetch is its own function (load_a_window / load_b_window) into a CB at the same
+// L1 address on every core.
+//
+// A multicast along block-rows (regime bf16_out2d_mcast, Refinement 3): when the host attaches the A channel
+// (`a_from_writer`), A is delivered by the WRITER kernel (BRISC, NoC1) — the group's injector reads the A K-panel
+// once and multicasts it — and this reader streams B only, never waiting on A. Otherwise this reader also reads
+// its own A, window by window, exactly as before.
+//
+// K-pad zero-fill (alignment = non_aligned, op_design.md → Dataflow Strategy (R3)). When K % 32 != 0, K tile
+// Kt-1 of each operand carries padding positions k >= K % 32 whose contents are undefined (any finite value
+// or NaN), and garbage x garbage would leak into every valid output, so both operands' K padding is zeroed in
+// L1 before the window is pushed: A tile columns k >= K % 32; B tile rows k >= K % 32 (columns of the stored
+// tile with transpose_b). Only the window holding K tile Kt-1 does this (once per block), and only for the
+// block's valid A rows / B columns (stale slots feed only output tiles the writer skips). M / N padding is
+// never masked: it only feeds output padding. Compile-time gated on K % 32 != 0: aligned K costs nothing.
+//
+// transpose_a (Refinement 4): A is stored (..., K, M); the stored tile (k, m) is read into the logical slot (m, k)
+// (page img * Mt * Kt + k * Mt + m) and its K padding is the stored tile's ROWS k >= K % 32 (NoC zeros only). The
+// window carries stored tiles; the compute kernel transposes them in its own L1 (bfloat16: cb_a_in is cb_a_stored,
+// the alias of cb_a_chunk) or reads them transposed (float32 SFPU engine).
+//
+// The fill's face-granular mechanics (KPadTilePlan) live in aten_mm_dataflow_common.hpp.
+//
+// Row slab (fp32_row_split): the core sweeps padded block rows [row_begin, row_end) only, so it loads only the A tile
+// rows of the block those touch (at their nominal window slots; the others stay stale and are never read).
+//
+// Window schedule: issue a window's reads, one read barrier per NoC used, the K-pad fix-ups, push.
+//   b_issue_rotation (RT, perf lamp L4) — bank stagger: each core starts its B window's issue order at a different K
+//     tile, so the grid's first requests of a window spread over the DRAM banks (stored (N, K) rows start at page
+//     n * Kt: with Kt % num_banks == 0 every core would start on the same bank). 0 = in order.
+//
+// B NoC balance (bf16_wide_n_noc_balance): NoC0 alone carries the whole grid's B read responses, so 1 / b_noc1_period
+// of this core's B tiles leave on NoC1 instead — tile (k, c) of a window iff (k + c + b_noc1_phase) % b_noc1_period ==
+// 0 (k the global K tile, phase = the core's rank: a share that walks every DRAM bank), interleaved with the NoC0 reads
+// in issue order (both NoCs compile-time in every branch), the window retired by one barrier per NoC. The K-padded
+// tile stays on NoC0 (its plan's NoC zeros go through this RISC's Noc object). NoC1 is the writer's (BRISC) NoC, and
+// the two RISCs share its read command buffer and response counter, so this RISC opens its NoC1 share only while BRISC
+// has no NoC1 read of its own in flight, re-syncing its NoC1 read count from the NIU when it opens it (the writer
+// re-syncs BRISC's at its exits):
+//   * no A multicast: BRISC never reads; the share opens at kernel start.
+//   * A multicast (a_from_writer): it opens once this core's whole A panel has landed (cb_a_in's received count): the
+//     injector's NoC1 A reads have all retired then and its slice sends are done, so B never slows them (measured:
+//     B on NoC1 during the panel delivery slowed prefill 10-17%). Until then each window issues its NoC0 share, then
+//     its NoC1-assigned tiles on NoC1 if the panel lands meanwhile, or on NoC0 once the NoC0 share has drained.
+//   Carve-out (host, measured regression): a B stream under B_NOC1_MIN_TILES tiles stays on NoC0 (b_noc1_share = 0).
+// Raw NoC API by necessity: no helper issues one read stream over both NoCs.
+//
+// Split-K (regime bf16_splitk_combine, Refinement 5; the float32 engine's fp32_split_k): the core's K range
+// [k_tile_begin, k_tile_end) is one K slice of its block, and its window count is a runtime arg (the last slice may be
+// shorter). After the K stream, a core with children (bfloat16: the root, Gk - 1 peers; float32: a combine-tree node)
+// runs `gather_partials`: it waits on its semaphore until its children have written their fp32 partials into its
+// cb_partial_gather (NoC writes by the children's writers), then pushes them to compute in one go.
+// Stream-K (fp32_stream_k): block i of the core is one segment of its run, K tiles [i == 0 ? k_tile_begin : 0,
+// i == last ? k_tile_end : Kt); the first segment's window split is the runtime one, the others' derive here; a root
+// (its last segment is a block's K head) gathers after its whole run.
+
+#include <cstdint>
+#include <type_traits>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/debug/assert.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "aten_mm_dataflow_common.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+
+namespace {
+
+using namespace aten_mm;
+
+// Which of a B window's tiles one load_b_window pass issues, and on which NoC (B NoC balance).
+enum class BPass : uint32_t {
+    AllNoc0,          // every tile on NoC0 (no NoC1 share on this core)
+    Balanced,         // every tile on its assigned NoC, in issue order
+    Noc0Share,        // the NoC0-assigned tiles only (NoC1 share not open yet)
+    Noc1ShareOnNoc1,  // the NoC1-assigned tiles only, on NoC1 (the share opened meanwhile)
+    Noc1ShareOnNoc0,  // the NoC1-assigned tiles only, on NoC0 (the NoC0 share drained first)
+};
+
+// B window: K tiles [k0, k0 + k_width), columns [n0, n0 + valid_cols) of the block. With transpose_b the
+// stored tile (n, k) is placed at logical slot (k, n); the compute unpacker transposes it in-tile. With
+// has_k_pad the window's last K tile row is K tile Kt-1 and is loaded through the K-pad plan (NoC0-assigned).
+template <
+    uint32_t tensor_k_tiles,
+    uint32_t tensor_n_tiles,
+    uint32_t bn,
+    bool transpose_b,
+    bool column_major_issue,
+    uint32_t b_noc1_period,
+    BPass pass,
+    typename Accessor>
+FORCE_INLINE void load_b_window(
+    const Accessor& b_acc,
+    uint32_t l1_base,
+    uint32_t tile_bytes,
+    uint32_t b_group_base_page,
+    uint32_t n0,
+    uint32_t valid_cols,
+    uint32_t k0,
+    uint32_t k_width,
+    bool has_k_pad,
+    const KPadTilePlan& k_pad_plan,
+    const Noc& noc,
+    const CircularBuffer& cb,
+    uint32_t k_rotation,
+    uint32_t noc1_phase) {
+    // Issue order within the window starts at K tile k_rotation (< k_width) and wraps (bank stagger, lamp L4):
+    // the slots and the accumulation order are unchanged, only the order the reads leave this core.
+    // column_major_issue (B stored (N, K)): column by column, so consecutive reads are consecutive pages (round-robin
+    // DRAM banks); otherwise K row by K row (consecutive pages when B is stored (K, N)).
+    auto read_tile = [&](uint32_t k, uint32_t c) {
+        const uint32_t page = transpose_b ? b_group_base_page + (n0 + c) * tensor_k_tiles + (k0 + k)
+                                          : b_group_base_page + (k0 + k) * tensor_n_tiles + (n0 + c);
+        const uint32_t tile_l1 = l1_base + (k * bn + c) * tile_bytes;
+#ifndef ATEN_MM_ABLATE_B_READ  // perf-only ablation (host PERF_ABLATION_DEFINES): B payload skipped, sync kept
+        constexpr bool noc1_share_only = pass == BPass::Noc1ShareOnNoc1 || pass == BPass::Noc1ShareOnNoc0;
+        if (has_k_pad && (k == k_width - 1)) {
+            if constexpr (!noc1_share_only) {
+                read_k_padded_tile(b_acc, page, tile_l1, k_pad_plan, noc, cb);
+            }
+            return;
+        }
+        if constexpr (pass == BPass::AllNoc0) {
+            noc_async_read_page(page, b_acc, tile_l1, 0, 0);
+        } else {
+            const bool on_noc1 = (k0 + k + c + noc1_phase) % b_noc1_period == 0;
+            if constexpr (pass == BPass::Balanced) {
+                if (on_noc1) {
+                    noc_async_read_page(page, b_acc, tile_l1, 0, 1);
+                } else {
+                    noc_async_read_page(page, b_acc, tile_l1, 0, 0);
+                }
+            } else if constexpr (pass == BPass::Noc0Share) {
+                if (!on_noc1) {
+                    noc_async_read_page(page, b_acc, tile_l1, 0, 0);
+                }
+            } else if (on_noc1) {
+                noc_async_read_page(page, b_acc, tile_l1, 0, pass == BPass::Noc1ShareOnNoc1 ? 1 : 0);
+            }
+        }
+#else
+        (void)page;
+        (void)tile_l1;
+        (void)noc1_phase;
+#endif
+    };
+    auto rotated = [&](uint32_t kk) {
+        return (kk + k_rotation < k_width) ? kk + k_rotation : kk + k_rotation - k_width;
+    };
+    if constexpr (column_major_issue) {
+        for (uint32_t c = 0; c < valid_cols; ++c) {
+            for (uint32_t kk = 0; kk < k_width; ++kk) {
+                read_tile(rotated(kk), c);
+            }
+        }
+    } else {
+        for (uint32_t kk = 0; kk < k_width; ++kk) {
+            const uint32_t k = rotated(kk);
+            for (uint32_t c = 0; c < valid_cols; ++c) {
+                read_tile(k, c);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void kernel_main() {
+    // Block grid (shared with the writer).
+    constexpr uint32_t bm = get_compile_time_arg_val(0);
+    constexpr uint32_t bn = get_compile_time_arg_val(1);
+    constexpr uint32_t num_blocks_m = get_compile_time_arg_val(2);
+    constexpr uint32_t num_blocks_n = get_compile_time_arg_val(3);
+    constexpr uint32_t group_m_tiles = get_compile_time_arg_val(4);
+    constexpr uint32_t tensor_n_tiles = get_compile_time_arg_val(5);
+    // K streaming (the window size; each core's window count is a runtime arg: split-K slices can differ).
+    constexpr uint32_t tensor_k_tiles = get_compile_time_arg_val(6);
+    constexpr uint32_t k_chunk_tiles = get_compile_time_arg_val(7);
+    // Per-operand batch strides (batch folded into M while B is shared: b stride 0).
+    constexpr uint32_t a_batch_stride_tiles = get_compile_time_arg_val(8);
+    constexpr uint32_t b_batch_stride_tiles = get_compile_time_arg_val(9);
+    constexpr bool transpose_b = get_compile_time_arg_val(10) != 0;
+    // CB ids: single source of truth is the host (aten_mm_program_descriptor.py, CB_*). A lands in cb_a_in: cb_a_chunk,
+    // or (bfloat16 with transpose_a, this reader's own A windows) its alias cb_a_stored, from which compute transposes
+    // each window in place. With the A multicast it is cb_a_chunk, where the writer pushes the panel's windows.
+    constexpr uint32_t cb_a_in = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_b_chunk = get_compile_time_arg_val(12);
+    // K % 32 (0 when K is tile-aligned): number of valid K positions in K tile Kt-1.
+    constexpr uint32_t k_pad_valid = get_compile_time_arg_val(13);
+    // 1: the writer delivers A (A multicast channel attached); this reader streams B only.
+    constexpr bool a_from_writer = get_compile_time_arg_val(14) != 0;
+    // A stored (..., K, M) (Refinement 4): page formula k * Mt + m per image, K padding along the stored tile's rows.
+    constexpr bool transpose_a = get_compile_time_arg_val(15) != 0;
+    constexpr uint32_t m_tiles_per_image = get_compile_time_arg_val(16);
+    // Split-K (Refinement 5): K slices per block (1: no split), the root's gather CB and its semaphore.
+    constexpr uint32_t num_k_slices = get_compile_time_arg_val(17);
+    constexpr uint32_t cb_partial_gather = get_compile_time_arg_val(18);
+    constexpr uint32_t sem_partial_gather = get_compile_time_arg_val(19);
+    // B window issue order (lamp L4): column by column (B stored (N, K): consecutive pages) or K row by K row.
+    constexpr bool b_column_major_issue = get_compile_time_arg_val(20) != 0;
+    // B NoC balance: tile (k, c) of a window on NoC1 iff (k + c + phase) % b_noc1_period == 0 (cores with the share).
+    constexpr uint32_t b_noc1_period = get_compile_time_arg_val(21);
+    constexpr auto a_args = TensorAccessorArgs<22>();
+    constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
+
+    constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
+    constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
+#ifdef ATEN_MM_ABLATE_A_READ  // perf-only ablation (host PERF_ABLATION_DEFINES): A payload skipped, sync kept
+    constexpr bool ablate_a_read = true;
+#else
+    constexpr bool ablate_a_read = false;
+#endif
+    constexpr uint32_t blocks_per_group = num_blocks_m * num_blocks_n;
+
+    const uint32_t a_addr = get_arg_val<uint32_t>(0);
+    const uint32_t b_addr = get_arg_val<uint32_t>(1);
+    const uint32_t block_start = get_arg_val<uint32_t>(2);
+    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(3);
+    const uint32_t k_tile_begin = get_arg_val<uint32_t>(4);
+    const uint32_t k_tile_end = get_arg_val<uint32_t>(5);
+    const uint32_t num_k_chunks = get_arg_val<uint32_t>(6);
+    const uint32_t last_k_chunk_tiles = get_arg_val<uint32_t>(7);
+    [[maybe_unused]] const uint32_t k_slice_role = get_arg_val<uint32_t>(8);  // K_SLICE_* (aten_mm_dataflow_common.hpp)
+    const uint32_t b_issue_rotation = get_arg_val<uint32_t>(9);  // bank stagger: first K tile issued (0: in order)
+    const bool b_noc1_share = get_arg_val<uint32_t>(11) != 0;    // B NoC balance on this core (host carve-out: 0)
+    const uint32_t b_noc1_phase = get_arg_val<uint32_t>(12);     // this core's rank % b_noc1_period
+    // K rotation (Perf 2, fp32_tb1_bank_spread): the first K window this core streams (windows wrap; a stream-K
+    // segment starts at window k_rotation % its own window count). The fp32 compute consumes the windows in the same
+    // rotated order; 0 on the bf16 engine (it consumes in K order).
+    const uint32_t k_rotation = get_arg_val<uint32_t>(13);
+    // Row slab (fp32_row_split): this core's padded block rows [row_begin, row_end); only the A tiles they touch are
+    // loaded (0 / bm * 32 otherwise: every tile).
+    const uint32_t a_tile_begin = get_arg_val<uint32_t>(14) / 32;
+    const uint32_t a_tile_end = (get_arg_val<uint32_t>(15) + 31) / 32;
+    // Segments (fp32_stream_k): block i of this core covers K tiles [i == 0 ? k_tile_begin : 0,
+    // i == last ? k_tile_end : Kt); the host derives the first segment's window split (the others' derive here).
+    ASSERT(
+        num_blocks_this_core > 1 ||
+        k_tile_begin + (num_k_chunks - 1) * k_chunk_tiles + last_k_chunk_tiles == k_tile_end);
+
+    const uint32_t a_tile_bytes = get_tile_size(cb_a_in);
+    const uint32_t b_tile_bytes = get_tile_size(cb_b_chunk);
+    const auto a_acc = TensorAccessor(a_args, a_addr, a_tile_bytes);
+    const auto b_acc = TensorAccessor(b_args, b_addr, b_tile_bytes);
+
+    // K-padded tile plans (A: K along columns unless stored transposed; B: K along rows unless stored transposed).
+    const Noc noc;
+    const CircularBuffer a_cb(cb_a_in), b_cb(cb_b_chunk);
+    KPadTilePlan a_k_pad_plan{}, b_k_pad_plan{};
+    if constexpr (k_pad_valid != 0) {
+        a_k_pad_plan = make_a_k_pad_plan(a_tile_bytes, k_pad_valid, transpose_a);
+        b_k_pad_plan = make_k_pad_plan(b_tile_bytes, k_pad_valid, /*k_along_rows=*/!transpose_b);
+    }
+
+    // B NoC balance: this RISC's NoC1 share opens once BRISC has no NoC1 read in flight (see the header). Opening
+    // re-syncs this RISC's NoC1 read count from the NIU's response counter, so its NoC1 barrier counts its own reads.
+    // With the A multicast that is once the core's whole A panel (num_k_chunks windows) has been pushed to cb_a_in.
+    bool noc1_open = false;
+    auto open_noc1 = [&]() {
+        noc_reads_num_issued[1] = NOC_STATUS_READ_REG(1, NIU_MST_RD_RESP_RECEIVED);
+        noc1_open = true;
+    };
+    // Snapshot at start: the injector's first slice cannot land before this RISC starts (a DRAM read + multicast
+    // later); a late snapshot could only keep the NoC1-assigned tiles on NoC0 (the NoC choice, never the data).
+    const uint32_t a_received_at_start = a_from_writer ? get_cb_tiles_received_ptr(cb_a_in)[0] : 0;
+    const uint32_t a_panel_tiles = num_k_chunks * a_window_tiles;
+    auto a_panel_landed = [&]() {
+        return static_cast<uint16_t>(get_cb_tiles_received_ptr(cb_a_in)[0] - a_received_at_start) >= a_panel_tiles;
+    };
+    if (b_noc1_share && !a_from_writer) {
+        open_noc1();
+    }
+
+    for (uint32_t i = 0; i < num_blocks_this_core; ++i) {
+        const uint32_t block_id = block_start + i;
+        const uint32_t n_block = block_id % num_blocks_n;
+        const uint32_t m_block = (block_id / num_blocks_n) % num_blocks_m;
+        const uint32_t batch_group = block_id / blocks_per_group;
+
+        const uint32_t m0 = m_block * bm;
+        const uint32_t n0 = n_block * bn;
+        const uint32_t valid_rows = (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm;
+        const uint32_t valid_cols = (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn;
+        // The A tile rows this core loads: [a_tile_begin, a_rows_end) of the block's valid tile rows.
+        const uint32_t a_rows_end = a_tile_end < valid_rows ? a_tile_end : valid_rows;
+        const uint32_t a_rows = a_rows_end > a_tile_begin ? a_rows_end - a_tile_begin : 0;
+        const uint32_t a_group_base_page = batch_group * a_batch_stride_tiles;
+        const uint32_t b_group_base_page = batch_group * b_batch_stride_tiles;
+
+        // This segment's K range and windows.
+        const uint32_t seg_k_begin = i == 0 ? k_tile_begin : 0;
+        const uint32_t seg_k_end = i == num_blocks_this_core - 1 ? k_tile_end : tensor_k_tiles;
+        const uint32_t seg_k_chunks =
+            i == 0 ? num_k_chunks : (seg_k_end - seg_k_begin + k_chunk_tiles - 1) / k_chunk_tiles;
+        const uint32_t seg_last_k_chunk_tiles =
+            i == 0 ? last_k_chunk_tiles : seg_k_end - seg_k_begin - (seg_k_chunks - 1) * k_chunk_tiles;
+        // The segment's last window holds K tile Kt-1 (the padded one) iff its K range reaches the end of K.
+        const bool seg_holds_k_pad = (k_pad_valid != 0) && (seg_k_end == tensor_k_tiles);
+
+        // load_block_operands: seg_k_chunks windows covering [seg_k_begin, seg_k_end).
+        // Stage zone (permanent, per block): occupancy of the block's K stream — ring reserves (back-pressure from
+        // compute), read issue and barriers together; split them by ablation (PERF_ABLATION_DEFINES).
+        MaybeDeviceZoneScope("reader_block");
+        // Rotated window order: window seg_rotation first, wrapping; CB slots and the K padding follow the window
+        // index, not the order.
+        const uint32_t seg_rotation = k_rotation < seg_k_chunks ? k_rotation : k_rotation % seg_k_chunks;
+        for (uint32_t step = 0; step < seg_k_chunks; ++step) {
+            const uint32_t chunk =
+                (step + seg_rotation < seg_k_chunks) ? step + seg_rotation : step + seg_rotation - seg_k_chunks;
+            const uint32_t k0 = seg_k_begin + chunk * k_chunk_tiles;
+            const bool last_chunk = chunk == seg_k_chunks - 1;
+            const uint32_t k_width = last_chunk ? seg_last_k_chunk_tiles : k_chunk_tiles;
+            // The window holding K tile Kt-1 (once per block); constant-folded away when K is tile-aligned.
+            const bool has_k_pad = (k_pad_valid != 0) && seg_holds_k_pad && last_chunk;
+
+            if constexpr (!a_from_writer) {
+                cb_reserve_back(cb_a_in, a_window_tiles);
+            }
+            cb_reserve_back(cb_b_chunk, b_window_tiles);
+            const uint32_t a_l1 =
+                a_from_writer ? 0 : get_write_ptr(cb_a_in) + a_tile_begin * k_chunk_tiles * a_tile_bytes;
+            const uint32_t b_l1 = get_write_ptr(cb_b_chunk);
+            if constexpr (!a_from_writer && !ablate_a_read) {
+                load_a_window<tensor_k_tiles, k_chunk_tiles, transpose_a, m_tiles_per_image>(
+                    a_acc,
+                    a_l1,
+                    a_tile_bytes,
+                    a_group_base_page,
+                    m0 + a_tile_begin,
+                    a_rows,
+                    k0,
+                    k_width,
+                    has_k_pad,
+                    a_k_pad_plan,
+                    noc,
+                    a_cb);
+            }
+            // One B issue pass (BPass) over the window.
+            auto issue_b = [&](auto pass) {
+                load_b_window<
+                    tensor_k_tiles,
+                    tensor_n_tiles,
+                    bn,
+                    transpose_b,
+                    b_column_major_issue,
+                    b_noc1_period,
+                    decltype(pass)::value>(
+                    b_acc,
+                    b_l1,
+                    b_tile_bytes,
+                    b_group_base_page,
+                    n0,
+                    valid_cols,
+                    k0,
+                    k_width,
+                    has_k_pad,
+                    b_k_pad_plan,
+                    noc,
+                    b_cb,
+                    b_issue_rotation % k_width,
+                    b_noc1_phase);
+            };
+            if (!b_noc1_share) {
+                issue_b(std::integral_constant<BPass, BPass::AllNoc0>{});
+            } else if (noc1_open) {
+                issue_b(std::integral_constant<BPass, BPass::Balanced>{});
+            } else {
+                // A panel still on its way (A multicast on NoC1): the NoC0 share first, then the NoC1-assigned tiles
+                // on NoC1 as soon as the panel lands, or on NoC0 once the NoC0 share has drained.
+                issue_b(std::integral_constant<BPass, BPass::Noc0Share>{});
+                while (true) {
+                    if (a_panel_landed()) {
+                        open_noc1();
+                        issue_b(std::integral_constant<BPass, BPass::Noc1ShareOnNoc1>{});
+                        break;
+                    }
+                    if (ncrisc_noc_reads_flushed(noc_index)) {
+                        issue_b(std::integral_constant<BPass, BPass::Noc1ShareOnNoc0>{});
+                        break;
+                    }
+                }
+            }
+            noc_async_read_barrier();  // DRAM reads and K-pad NoC zeros of the window (NoC0)
+            if (noc1_open) {
+                noc_async_read_barrier(1);  // the window's NoC1 share
+            }
+
+            if constexpr (k_pad_valid != 0) {
+                if (has_k_pad) {  // partial K columns left to the RISC (A / B only when K runs along the columns)
+                    if constexpr (!a_from_writer) {
+                        zero_a_k_pad_partial_cols<k_chunk_tiles>(a_l1, a_tile_bytes, a_rows, k_width - 1, a_k_pad_plan);
+                    }
+                    if (b_k_pad_plan.cpu_col_byte != 0) {
+                        for (uint32_t c = 0; c < valid_cols; ++c) {
+                            zero_k_pad_partial_cols(b_l1 + ((k_width - 1) * bn + c) * b_tile_bytes, b_k_pad_plan);
+                        }
+                    }
+                }
+            }
+            if constexpr (!a_from_writer) {
+                cb_push_back(cb_a_in, a_window_tiles);
+            }
+            cb_push_back(cb_b_chunk, b_window_tiles);
+        }
+    }
+
+    // gather_partials (split-K node with children, Refinement 5): after this core's own K stream, wait until all its
+    // children's fp32 partials have landed in cb_partial_gather (each child's writer increments this semaphore after
+    // its write completed), then hand them to compute in one push. The child count is a runtime arg: Gk - 1 on the
+    // bfloat16 root (flat combine), the node's children in the float32 combine tree, 0 on a leaf / unsplit core.
+    if constexpr (num_k_slices > 1) {
+        const uint32_t num_children = get_arg_val<uint32_t>(10);
+        if (num_children > 0) {
+            MaybeDeviceZoneScope("reader_gather_wait");  // the slowest child's partial landing
+            const uint32_t gather_tiles = num_children * bm * bn;
+            Semaphore<> gathered(sem_partial_gather);
+            cb_reserve_back(cb_partial_gather, gather_tiles);
+            gathered.wait(num_children);
+            gathered.set(0);
+            cb_push_back(cb_partial_gather, gather_tiles);
+        }
+    }
+}
