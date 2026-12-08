@@ -183,3 +183,21 @@ Post `ROWS erosmax-colour pixel-ramp`, `refine`, `fast-pan` (see Log for which a
   job on the exact head: HEAD.sha = fa1194d1e2ca..., tree copy /home/smarton/fasth3/data/t1482/tree-fa1194d1e2ca
   (prep1482.sh), plan check, device-lint, killscan, CPU start proof, chain_job, ttp detach; (6) ttp checks
   --target origin/ltx-rt, ponytail lane (opus), ttp push --detach; (7) landed note, reply to e60ec25e985b0916.
+
+### Cell fast-landing: state at 00:24 PST 12-08 (run 5517, after the 5th compaction)
+- Done since the last state: (1) head fa1194d1e2ca, three related test files: 362 passed (`state/runs/5517/out/clip-4.log`).
+  (2) base 9ef37adb150f with the head's test file: collection ImportError on `REFINE_COLOR_ENV` (clip-5.log); with a
+  stand-in for that name, `-k "keeps_the_colour or keeps_its_colour or refine_colour"`: 7 failed, 16 passed
+  (clip-6.log; the 16 are the jobs expected False). (3) mean against 1449's fit (`scratch/meanfit1482.py`): equal to
+  8e-17 in double; in float32 on a real pair 1,939,841 of 7,160,832 latent entries differ, at most 4.77e-07; keyframe
+  rows and first frame equal as served in both. Latent rows at 10 s 1344x768: 2016 keyframe rows, then 72 frames x 1008.
+  So the head's default clip may differ from ec in last bits: report byte-equal or frames/max diff/PSNR.
+- Driver (commit 9b832014d2ea): arm `eo` = arm 2e with `MINIMAX_H3_REFINE_COLOR=off`; arm 2e on the head is the
+  default (expects the log's colour line); `req["keeps_color"]` in each record.
+- Next, in order: `tt-project/t1482/HEAD.sha` = full sha of fa1194d1e2ca; tree copy
+  `/home/smarton/fasth3/data/t1482/tree-fa1194d1e2ca` with `COMMIT` (prep1482.sh); CPU proof that `refine_color` is True
+  for the driver's request and False with off; `run1482.sh v1th check <plan> -` and `T1482_COLLECT=1`; plan check;
+  device-lint; killscan; chain_job; `ttp detach`. Plan: `ex4fl-10-f3r1-2e-s44,42,43`, `ex2fl-10-f3r1-2e-s44` (default,
+  against ec clips), `ex4fl-10-f3r1-eo-s44` (against 2e byte for byte), `ex4s-10-f8-2p-s44` (against job 694's twin).
+  Then the HyperFlow 8-step twin as its own job; ttp slop, ttp checks --target origin/ltx-rt, ponytail lane (opus),
+  `SKIP=check-models-do-not-import-tests ttp push --detach`, landed note, reply to e60ec25e985b0916.
