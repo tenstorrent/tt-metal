@@ -61,15 +61,34 @@ job), and which start-picture hold avoids repeated frames on a pan (records). no
   made no measurement): `ttp detach chain1480b` in run 5483, blx04 job **990** submitted 22:21 PST, 600 s preemptable,
   third in line behind FastH3 jobs 988 and 989 (task 1474). This is the task's one rate job; no other is submitted.
 
-## Next step
+## Result (run 5492, 2026-12-07 23:15 PST): task done, nothing left to run
 
-(run after 5483) `bash tt-project/t1480/probe1480.sh jb` exits 0 once the chain ended and the post step ran. Then:
-1. `tail -c 1500 tt-project/t1480/jb.log`, `cat tt-project/t1480/jb.state tt-project/t1480/jb.done tt-project/t1480/jb.post.log`
-   (job id; exit 0 = all 10 clips kept; a failed job: quote its last 20 log lines and first error line).
-2. Open the crops FIRST: Read `/home/smarton/fasth3/private/head-dip/t1480/job/look-<cell>.jpg` (s44-base, s44-p1a, ...,
-   s43-p3b; 1680x640 each); the sheet to report is `look-head-f0-8.jpg` in the same folder.
-3. `python3 -I tt-project/t1480/judge1480.py /home/smarton/fasth3/private/head-dip/t1480/job/rows1480.json`.
-   Base check not met: stop and say the driver differs from serving.
-4. `ttp note "ROWS head-dip rate ..."` (at most 3 parts, each under 1,100 characters), delete the `.yuv` dumps under
-   `/home/smarton/fasth3/data/t1480/out/v1tp`, close or keep ledger entry 8148, write result.json (`message` = the chat
-   answer: rows first, the outcome per seed, then the hold recommendation of step 2: none exists). No further device job.
+Job 990 (the one rate job; submitted 22:21 PST 12-07, ended 22:38 PST, completed, exit 0, 231 s; post step rc 0).
+Crops opened first (`look-<cell>.jpg`, sheet `look-head-f0-8.jpg`), then
+`python3 -I tt-project/t1480/judge1480.py /home/smarton/fasth3/private/head-dip/t1480/job/rows1480.json`.
+
+D px, export | lossless (duck = 3 px or more):
+
+| seed | unchanged | 1 % a | 1 % b | 3 % a | 3 % b | outcome by Addendum 14 |
+|---|---|---|---|---|---|---|
+| 44 | 15 \| 15 (known 13) | 16 \| 16 | 15 \| 15 | 17 \| 17 | 12 \| 12 | fixed |
+| 43 | 9 \| 9 (known 9) | 10 \| 10 | 9 \| 9 | 12 \| 12 | 12 \| 12 | fixed |
+
+- Base check met at both seeds (start-noise hashes of job 706; D within 3 px of the known value). No warnings.
+- Crops agree with the rows: all 10 clips duck. Seed 43's two 3 % clips move the arms another way (a different
+  sample) and the head still sinks 12 px.
+- dy rows: the dip is the front of a larger move: down 15 px (s44) / 9 px (s43) by frame 4, then up to -24 / -22 px by
+  frames 10-12.
+- Limit found in the code after the job (`models/tt_dit/pipelines/minimax_h3/scheduler.py`, `lcm_step` and
+  `lcm_noise_generator`): the LCM step replaces the noise after every forward with a fresh draw from a second
+  generator seeded seed + 1. Those draws were the same in all 5 clips of a seed. The start noise acts only through the
+  first forward's estimate. So the rows say the dip survives 1 % and 3 % changes of the first draw; they say nothing
+  about a change of the step noise.
+- The one next check the rows point to (named, not queued, in the hand-off's follow-ups): the same clips with the LCM
+  step noise redrawn and the start noise kept.
+- Hold variant recommended: none (step 2 rows above).
+- Notes sent: `ROWS head-dip hold variants` (run 5454), `ROWS head-dip rate 1/2` and `2/2` (run 5492).
+- Disk: the ten `.yuv` dumps (3.76 G) and the data folder `/home/smarton/fasth3/data/t1480` are deleted; blx04 ledger
+  entry 8148 is closed. Kept: rows, sheet, 10 crops, 10 exported clips and `records/` (clip records, job logs) under
+  `/home/smarton/fasth3/private/head-dip/t1480/job/`.
+- Nothing of mine runs (chain driver pid 3781114 has exited). No further device job.
