@@ -185,17 +185,13 @@ TEST_F(ConcatSliceMeshTest, ConcatAlongShardedDimIsPerShardInterleaving) {
         const std::string what = "concat along sharded dim " + std::to_string(d);
         EXPECT_EQ(out->get_value().tensor_topology(), a->get_value().tensor_topology()) << what;
 
-        // Gathered along d: each device's [a_i | b_i] in device order.
+        // Gathered along d: each device's [a_i | b_i] in device order, built from the bf16 shards the devices hold.
         const auto out_shards = core::to_xtensor(out->get_value(), core::IdentityComposer{});
         ASSERT_EQ(out_shards.size(), kNumDevices);
+        ASSERT_EQ(a_shards[0].shape()[d], 2U * unit) << what;
+        ASSERT_EQ(b_shards[0].shape()[d], unit) << what;
         xt::xarray<float> gathered = xt::concatenate(xt::xtuple(out_shards[0], out_shards[1]), d);
-        xt::xarray<float> want = xt::concatenate(
-            xt::xtuple(
-                slice_ref(a_host, d, 0U, 2U * unit),
-                slice_ref(b_host, d, 0U, unit),
-                slice_ref(a_host, d, 2U * unit, 4U * unit),
-                slice_ref(b_host, d, unit, 2U * unit)),
-            d);
+        xt::xarray<float> want = xt::concatenate(xt::xtuple(a_shards[0], b_shards[0], a_shards[1], b_shards[1]), d);
         expect_equal(gathered, want, what + " (gathered)");
 
         // Backward hands each device's input its own piece of that device's upstream shard, keeping the label.
