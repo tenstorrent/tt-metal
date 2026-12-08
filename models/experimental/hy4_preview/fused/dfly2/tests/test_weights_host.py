@@ -8,16 +8,21 @@ control.py): the WP2 row of hy4_specs/dfly2_device_spec.md.
   refused. The parts (hidden halves, token tables) equal reference/dfly2.py's ``Folded`` (WP0's device form); the
   mask row of T' is the plain E[mask]. Draft layer i's projections equal the reference's weights in the backbone's
   LayerWeights form.
-* Stamps: the files' stamp round-trips; a conversion that did not finish, a part that was not written, and a stamp
-  with another model (the preview), shard, embedding, RoPE pairing, eps, format or layout are refused; so is a table
-  file whose own stamp differs.
+* Stamps (spec 4.5, revision 3): the files' stamp round-trips; the drafter and the backbone are named apart, with the
+  configuration "hy4" or "mechanical" (the preview's backbone: only when asked for, refused by anything that serves);
+  a conversion that did not finish, a part that was not written, and a stamp with another configuration, shard,
+  RoPE pairing, eps, format or layout are refused; tables of another embedding are refused for the tables part; so
+  is a table file whose own stamp differs. A second conversion under the same stamp merges its parts; the full
+  hashes are verified.
 * Stored formats: the pure-torch BFP8 / BFP4 values equal ttnn's host packing bit for bit; every stream read back
   from its file equals the stored value of its weight exactly and the fp32 weight within the format's bound (BFP8:
   |w - q| <= 2^-7 max|run|; two BFP4 terms: 2^-6 max|run|); the control rounds the attention in the orientation of
   the chips' operands.
-* The host control (device formats, the row's own scalar) against the fp32 reference on random blocks: draft ids
-  equal on >= 95 % of slots at small dims; the constant-scalar control's figure is printed beside it. With shard 245
-  ($HY4_DFLY_SHARD; not on this host) the same on the real drafter's weights.
+* The host control (device formats, the row's own scalar) against the fp32 reference on random blocks (spec
+  revision 3, ruling (c)): a TENSOR bound (z PCC, c PCC with prev forced to the reference's ids, no differing id
+  the logit margin does not explain) on shard 245's weights ($HY4_DFLY_SHARD; with $HY4_DFLY2_BACKBONE the
+  backbone's own embedding and head, else random ones); the free-running fraction of equal ids and the
+  constant-scalar control's figures are printed and gate nothing. At small dims the same machinery as a smoke test.
 * Sizes against the estimates of spec 3.3 (printed).
 
 The stream checks pack BFP tensors with ttnn on the host: they run only with TT_METAL_MOCK_CLUSTER_DESC_PATH set (the
@@ -277,8 +282,8 @@ def test_shard_stamp(tmp_path):
     )
 
 
-def small_want(cfg, embedding, shard, **over):
-    want = WT.drafter_stamp(HY4_CONFIG, shard, WT.embedding_stamp(embedding), revision="r" * 40, cfg=cfg)
+def small_want(cfg, shard, **over):
+    want = WT.drafter_stamp(HY4_CONFIG, shard, drafter_revision="r" * 40, backbone_revision="r" * 40, cfg=cfg)
     want.update(over)
     return want
 
@@ -286,44 +291,54 @@ def small_want(cfg, embedding, shard, **over):
 def test_stamp_round_trip_and_refusals(tmp_path, monkeypatch):
     model = small_model()
     embedding, _ = tables()
+    emb = WT.embedding_stamp(embedding)
     cfg = model.cfg
     shard = WT.shard_stamp(fake_shard(tmp_path / WT.SHARD_FILE), samples=4, chunk=1024)
-    want = small_want(cfg, embedding, shard)
+    want = small_want(cfg, shard)
     out = tmp_path / "out"
     rec = WT.convert(out, WT.Source.from_model(model), want, embedding, parts=("tables",))
     assert rec["complete"] and rec["parts"] == ["tables"]
-    assert WT.check(out, want, "tables")["stamp"] == want
-    # the stamp names everything spec 4.5 asks for
-    for field in ("format", "model", "revision", "rope_pairing", "latent_norm_eps", "shard", "target_layers"):
+    assert WT.check(out, want, "tables", embedding=emb)["stamp"] == want
+    # the stamp names everything spec 4.5 asks for, the two checkpoints apart
+    for field in ("format", "configuration", "drafter", "drafter_config", "backbone", "rope_pairing", "layout"):
         assert field in want, field
-    assert want["model"] == "tencent/Hy4" and want["rope_pairing"] == "interleaved" and want["latent_norm_eps"] == 1e-5
-    assert want["mask_token_id"] == MASK and want["block_size"] == 7 and want["embedding"]["vocab"] == VOCAB
+    assert want["configuration"] == "hy4" and want["drafter"]["name"] == want["backbone"]["name"] == "tencent/Hy4"
+    assert want["rope_pairing"] == "interleaved" and want["drafter_config"]["latent_norm_eps"] == 1e-5
+    assert want["backbone"]["latent_eps"] == 1e-5 and want["drafter"]["shard"] == shard
+    assert want["drafter_config"]["mask_token_id"] == MASK and want["drafter_config"]["block_size"] == 7
+    assert "embedding" not in want and rec["embedding"]["vocab"] == VOCAB and rec["embedding"]["sha256"]
+    WT.refuse_mechanical(want)
     with pytest.raises(AssertionError, match="no dense"):  # allow-pytest.raises: a host assertion, no device
         WT.check(out, want, "dense")
     # every other stamp is refused
-    other_embedding = embedding.clone()
-    other_embedding[0, 0] += 1.0
     for wrong in (
-        dict(want, model="tencent/Hy4-preview"),
-        dict(want, revision="s" * 40),
+        dict(want, configuration="mechanical"),
+        dict(want, drafter=dict(want["drafter"], revision="s" * 40)),
+        dict(want, backbone=dict(want["backbone"], name="tencent/Hy4-preview")),
+        dict(want, backbone=dict(want["backbone"], latent_eps=1e-6)),
         dict(want, rope_pairing="half_split"),
-        dict(want, latent_norm_eps=1e-6),
         dict(want, format=WT.FORMAT + 1),
-        dict(want, shard=dict(shard, sample_sha256="0" * 32)),
-        dict(want, embedding=WT.embedding_stamp(other_embedding)),
-        dict(want, target_layers=[60, 64, 68, 72, 76]),
-        dict(want, mask_token_id=MASK - 1),
+        dict(want, drafter=dict(want["drafter"], shard=dict(shard, sample_sha256="0" * 32))),
+        dict(want, drafter_config=dict(want["drafter_config"], target_layers=[60, 64, 68, 72, 76])),
+        dict(want, drafter_config=dict(want["drafter_config"], mask_token_id=MASK - 1)),
+        dict(want, drafter_config=dict(want["drafter_config"], latent_norm_eps=1e-6)),
         dict(want, layout=dict(want["layout"], halves=dict(want["layout"]["halves"], fmt="bfp4"))),
     ):
         with pytest.raises(AssertionError, match="another drafter"):  # allow-pytest.raises: a host assertion, no device
-            WT.check(out, wrong, "tables")
+            WT.check(out, wrong, "tables", embedding=emb)
         with pytest.raises(AssertionError, match="another drafter"):  # allow-pytest.raises: a host assertion, no device
-            WT.load_tables(out, wrong)
-    # the preview's config is refused where the stamp is made
-    with pytest.raises(  # allow-pytest.raises: a host assertion, no device
-        AssertionError, match="made for tencent/Hy4"
-    ):
-        WT.run_stamp(WT.Source.from_model(model), PREVIEW_CONFIG, embedding)
+            WT.load_tables(out, wrong, embedding=emb)
+    # the tables of another embedding are refused for the tables part only
+    other_embedding = embedding.clone()
+    other_embedding[0, 0] += 1.0
+    with pytest.raises(AssertionError, match="another embedding"):  # allow-pytest.raises: a host assertion, no device
+        WT.load_tables(out, want, embedding=WT.embedding_stamp(other_embedding))
+    # a config that is not tencent/Hy4 as the drafter's is refused where the stamp is made
+    with pytest.raises(AssertionError, match="drafter"):  # allow-pytest.raises: a host assertion, no device
+        WT.drafter_stamp(PREVIEW_CONFIG, shard, cfg=cfg, drafter_revision="r" * 40)
+    # the Hy4 configuration names its revisions
+    with pytest.raises(AssertionError, match="revisions"):  # allow-pytest.raises: a host assertion, no device
+        WT.drafter_stamp(HY4_CONFIG, shard, cfg=cfg)
     # a conversion that did not finish
     record = json.loads((out / WT.STAMP_FILE).read_text())
     (out / WT.STAMP_FILE).write_text(json.dumps(dict(record, complete=False)))
@@ -336,13 +351,66 @@ def test_stamp_round_trip_and_refusals(tmp_path, monkeypatch):
         WT.check(out, want)
 
 
-def small_checkpoint(root: Path, model, embedding) -> Path:
+def test_mechanical_stamp(tmp_path):
+    """The preview's backbone with Hy4's drafter (spec 4.5): refused unless asked for; then its own configuration,
+    the backbone named apart with the preview's latent eps 1e-6, a null revision allowed; a loader of the Hy4
+    configuration refuses its files and anything that serves refuses it."""
+    model = small_model()
+    cfg = model.cfg
+    shard = WT.shard_stamp(fake_shard(tmp_path / WT.SHARD_FILE), samples=4, chunk=1024)
+    with pytest.raises(AssertionError, match="mechanical"):  # allow-pytest.raises: a host assertion, no device
+        WT.drafter_stamp(HY4_CONFIG, shard, PREVIEW_CONFIG, drafter_revision="r" * 40, cfg=cfg)
+    mech = WT.drafter_stamp(HY4_CONFIG, shard, PREVIEW_CONFIG, cfg=cfg, mechanical=True)
+    assert mech["configuration"] == "mechanical" and mech["backbone"]["name"] == "tencent/Hy4-preview"
+    assert mech["backbone"]["latent_eps"] == 1e-6 and mech["backbone"]["revision"] is None
+    assert mech["drafter"]["name"] == "tencent/Hy4" and mech["drafter_config"]["latent_norm_eps"] == 1e-5
+    with pytest.raises(AssertionError, match="serving run"):  # allow-pytest.raises: a host assertion, no device
+        WT.refuse_mechanical(mech)
+    out = tmp_path / "out"
+    WT.convert(out, WT.Source.from_model(model), mech, parts=())
+    WT.check(out, mech)
+    with pytest.raises(AssertionError, match="another drafter"):  # allow-pytest.raises: a host assertion, no device
+        WT.check(out, small_want(cfg, shard))
+
+
+def test_convert_merges_parts(tmp_path, monkeypatch):
+    """spec 4.5 / F2.3: a second conversion under the same stamp keeps the first one's parts (the record is the
+    union; a part written again replaces its own entry); under another stamp the record starts over."""
+    model = small_model()
+    embedding, _ = tables()
+    emb = WT.embedding_stamp(embedding)
+    shard = WT.shard_stamp(fake_shard(tmp_path / WT.SHARD_FILE), samples=4, chunk=1024)
+    want = small_want(model.cfg, shard)
+    out = tmp_path / "out"
+    source = WT.Source.from_model(model)
+
+    rec = WT.convert(out, source, want, parts=())
+    assert rec["parts"] == []
+    rec = WT.convert(out, source, want, embedding, parts=("tables",))
+    assert rec["parts"] == ["tables"] and rec["embedding"]["sha"] == emb["sha"]
+    # a second call with another part (its writer stubbed: the streams are full-dims): both are in the record, and
+    # both checks pass
+    monkeypatch.setattr(WT, "prepare_halves", lambda out_, parts_, chips=None: 123)
+    rec = WT.convert(out, source, want, parts=("halves",))
+    assert rec["parts"] == ["halves", "tables"] and rec["bytes_written"]["halves"] == 123, rec
+    assert rec["embedding"]["sha"] == emb["sha"] and "tables" in rec["bytes_written"]
+    WT.check(out, want, "halves")
+    assert set(WT.load_tables(out, want, embedding=emb)) == set(WT.TABLES)
+    # another stamp: the record starts over
+    other = small_want(model.cfg, shard, drafter=dict(want["drafter"], revision="s" * 40))
+    rec = WT.convert(out, source, other, parts=())
+    assert rec["parts"] == [] and rec["embedding"] is None
+    with pytest.raises(AssertionError, match="has no tables"):  # allow-pytest.raises: a host assertion, no device
+        WT.check(out, other, "tables", embedding=emb)
+
+
+def small_checkpoint(root: Path, model, embedding, config=None) -> Path:
     """A directory shaped like a tencent/Hy4 checkpoint: config.json, the index, the embedding in one shard and the
     drafter in shard 245 (small dims)."""
     from safetensors.torch import save_file
 
     root.mkdir(parents=True)
-    (root / "config.json").write_text(json.dumps(HY4_CONFIG))
+    (root / "config.json").write_text(json.dumps(config or HY4_CONFIG))
     save_file({WT.EMBEDDING: embedding.to(torch.bfloat16).contiguous()}, str(root / "model-00053-of-00245.safetensors"))
     tensors = {
         WT.PREFIX + k: model.get_parameter(p).detach().to(torch.bfloat16).contiguous()
@@ -356,38 +424,59 @@ def small_checkpoint(root: Path, model, embedding) -> Path:
 
 def test_run_stamp_from_a_checkpoint(tmp_path, monkeypatch):
     """The stamp of a run is made from the checkpoint directory: its config (tencent/Hy4), its index (shard 245 found
-    through it), its embedding read by slice; a directory with another embedding gives another stamp."""
+    through it); the embedding is read by slice for the tables part only; a directory with another embedding is
+    refused by the tables' check. With the preview's directory as the backbone: the mechanical configuration, only
+    when asked for. The full hashes are verified (spec 4.5)."""
     model = small_model()
     embedding, _ = tables()
     root = small_checkpoint(tmp_path / "a", model, embedding)
     monkeypatch.setenv("HY4_HF_MODEL", str(root))
     monkeypatch.delenv(WT.SHARD_ENV, raising=False)
+    monkeypatch.delenv("HY4_DFLY_REVISION", raising=False)
     monkeypatch.setenv("HY4_HF_REVISION", "d" * 40)
     assert WT.find_shard() == root / WT.SHARD_FILE
     source = WT.Source.from_shard(cfg=model.cfg)
     want = WT.run_stamp(source)
-    assert want["model"] == WT.MODEL and want["revision"] == "d" * 40
-    assert want["embedding"] == WT.embedding_stamp(embedding) and want["shard"] == WT.shard_stamp(root / WT.SHARD_FILE)
+    assert want["configuration"] == "hy4" and want["drafter"]["revision"] == want["backbone"]["revision"] == "d" * 40
+    assert want["drafter"]["shard"] == WT.shard_stamp(root / WT.SHARD_FILE)
     out = tmp_path / "out"
-    WT.convert(out, source, want, embedding, parts=("tables",))
+    WT.convert(out, source, want, WT.read_embedding(), parts=("tables",))
     assert set(WT.load_tables(out, WT.run_stamp(source))) == set(WT.TABLES)
+    got = WT.verify(out, root / WT.SHARD_FILE, WT.read_embedding())
+    assert set(got) == {"shard_sha256", "embedding_sha256"} and all(a == b for a, b in got.values()), got
+    # a changed byte of the shard: refused by the full hash (the sampled one may not see it)
     other = embedding.clone()
     other[VOCAB // 2, 3] += 1.0  # (a row inside the hashed sample)
-    monkeypatch.setenv("HY4_HF_MODEL", str(small_checkpoint(tmp_path / "b", model, other)))
-    with pytest.raises(AssertionError, match="another drafter"):  # allow-pytest.raises: a host assertion, no device
+    b = small_checkpoint(tmp_path / "b", model, other)
+    with pytest.raises(AssertionError, match="full hashes"):  # allow-pytest.raises: a host assertion, no device
+        WT.verify(out, root / WT.SHARD_FILE, WT.read_embedding(b))
+    monkeypatch.setenv("HY4_HF_MODEL", str(b))
+    with pytest.raises(AssertionError, match="another embedding"):  # allow-pytest.raises: a host assertion, no device
         WT.load_tables(out, WT.run_stamp(WT.Source.from_shard(cfg=model.cfg)))
+    # the preview's directory as the backbone, the drafter's shard named by HY4_DFLY_SHARD
+    preview = small_checkpoint(tmp_path / "p", model, other, config=PREVIEW_CONFIG)
+    monkeypatch.setenv("HY4_HF_MODEL", str(preview))
+    monkeypatch.setenv(WT.SHARD_ENV, str(root / WT.SHARD_FILE))
+    with pytest.raises(AssertionError, match="mechanical"):  # allow-pytest.raises: a host assertion, no device
+        WT.run_stamp(WT.Source.from_shard(cfg=model.cfg))
+    mech = WT.run_stamp(WT.Source.from_shard(cfg=model.cfg), mechanical=True)
+    assert mech["configuration"] == "mechanical" and mech["backbone"]["name"] == "tencent/Hy4-preview"
+    assert (
+        mech["drafter"]["revision"] is None
+    )  # (the drafter's directory records none; HY4_HF_REVISION is the backbone's)
 
 
 def test_tables_files(tmp_path):
     model = small_model()
     embedding, _ = tables()
+    emb = WT.embedding_stamp(embedding)
     shard = WT.shard_stamp(fake_shard(tmp_path / WT.SHARD_FILE), samples=4, chunk=1024)
-    want = small_want(model.cfg, embedding, shard)
+    want = small_want(model.cfg, shard)
     out = tmp_path / "out"
-    with pytest.raises(AssertionError, match="not the stamp's"):  # allow-pytest.raises: a host assertion, no device
-        WT.convert(out, WT.Source.from_model(model), want, embedding + 1, parts=("tables",))
+    with pytest.raises(AssertionError):  # allow-pytest.raises: a host assertion, no device
+        WT.convert(out, WT.Source.from_model(model), want, embedding[:-1], parts=("tables",))
     WT.convert(out, WT.Source.from_model(model), want, embedding, parts=("tables",))
-    got = WT.load_tables(out, want)
+    got = WT.load_tables(out, want, embedding=emb)
     folded = D.Folded(model, embedding)
     ids = torch.arange(VOCAB)
     tg, tu = folded.correction_rows(ids)
@@ -398,7 +487,7 @@ def test_tables_files(tmp_path):
     kept = torch.load(WT.table_path(out, "gate"), weights_only=True)
     torch.save(dict(kept, stamp=dict(kept["stamp"], table="up")), WT.table_path(out, "gate"))
     with pytest.raises(AssertionError, match="another table"):  # allow-pytest.raises: a host assertion, no device
-        WT.load_tables(out, want)
+        WT.load_tables(out, want, embedding=emb)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -579,9 +668,18 @@ def test_control_against_fp32_small():
         f"{result['correction_constant']:.4f}) {result['const']:.4f} {result['const_by_slot']}"
     )
     # The toy drafter's margins are thin (vocab 101, every weight x 20): its figure is 0.85 (2026-12-08: tables alone
-    # 0.98, the halves alone 0.94, the five layers alone 0.89). This bound guards the machinery; the 95 % proof of
-    # the WP2 row is test_shard_control on shard 245's weights.
+    # 0.98, the halves alone 0.94, the five layers alone 0.89). This bound is a smoke test of the machinery and
+    # proves nothing about the formats (spec revision 3, ruling (c)); WP2's proof is test_shard_control's tensor
+    # bound. Here the bound's id rule holds too: no id differs at a margin the logit error does not explain.
     assert result["own"] >= 0.8, result
+    bound = C.tensor_bound(model, embedding, lm_head, blocks=16, anchors=(TOPK + 2, 60), seed=1)
+    own = bound["own"]
+    print(
+        f"HY4_DFLY2 tensor bound, small dims: z PCC min {own['z_pcc_min']:.6f} mean {own['z_pcc_mean']:.6f}; c PCC "
+        f"(prev forced) min {own['c_pcc_min']:.6f}; {len(own['differing'])} of {own['slots']} ids differ, "
+        f"unexplained {own['unexplained']}; free-running equal {own['free_equal']:.4f}"
+    )
+    assert not own["unexplained"], own
 
 
 def test_sizes_against_the_estimates():
@@ -623,7 +721,7 @@ def test_convert_full_dims(tmp_path):
     }
     source = WT.Source(cfg, tensors=tensors)
     shard = WT.shard_stamp(fake_shard(tmp_path / WT.SHARD_FILE), samples=4, chunk=1024)
-    want = WT.drafter_stamp(HY4_CONFIG, shard, {"vocab": cfg.vocab_size, "width": cfg.hidden_size, "sha": "-"}, cfg=cfg)
+    want = WT.drafter_stamp(HY4_CONFIG, shard, drafter_revision="r" * 40, backbone_revision="r" * 40, cfg=cfg)
     out = tmp_path / "out"
     rec = WT.convert(out, source, want, parts=("dense", "halves"))
     print(f"\nHY4_DFLY2 full-dims conversion: {rec['bytes_written']} in {rec['seconds']} s")
@@ -640,7 +738,31 @@ def test_convert_full_dims(tmp_path):
 # ---------------------------------------------------------------------------------------------------------------
 # shard 245 (not on this host: skipped)
 # ---------------------------------------------------------------------------------------------------------------
+def backbone_tables(cfg):
+    """(embedding, lm_head) fp32: the backbone's from $HY4_DFLY2_BACKBONE (a checkpoint directory with an index:
+    tencent/Hy4's shards 53 and 61 on this host), else random ones of the checkpoint's size."""
+    root = os.environ.get("HY4_DFLY2_BACKBONE")
+    if root:
+        import safetensors
+
+        weight_map = json.loads((Path(root) / "model.safetensors.index.json").read_text())["weight_map"]
+        out = []
+        for name in (WT.EMBEDDING, "lm_head.weight"):
+            with safetensors.safe_open(str(Path(root) / weight_map[name]), framework="pt") as f:
+                out.append(f.get_tensor(name).float())
+        return out[0], out[1], f"{root}'s embed_tokens and lm_head"
+    g = torch.Generator().manual_seed(0)
+    embedding = (torch.randn(cfg.vocab_size, cfg.hidden_size, generator=g) * 0.02).to(torch.bfloat16).float()
+    lm_head = (torch.randn(cfg.vocab_size, cfg.hidden_size, generator=g) * 0.02).to(torch.bfloat16).float()
+    return embedding, lm_head, "a random embedding and head"
+
+
 def test_shard_control():
+    """WP2's proof (spec revision 3, ruling (c)): the host control against the fp32 reference on shard 245's weights,
+    random latents / picks / hidden, 12 blocks, as a TENSOR bound: z PCC >= 0.998 every block and >= 0.999 in the
+    mean; c PCC >= 0.997 on every slot with prev forced to the reference's ids; no id that differs at a top-1 /
+    top-2 gap of at least twice the control's logit error. The free-running fraction of equal ids and the
+    constant-scalar control's figures are printed and gate nothing (the 95 % id gate is WP9's, on real rows)."""
     if not SHARD or not Path(SHARD).is_file():
         pytest.skip(f"{WT.SHARD_ENV} does not name shard 245 ({WT.SHARD_FILE})")
     available_gb = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) / 2**20
@@ -655,12 +777,15 @@ def test_shard_control():
     folded = D.Folded(model, torch.zeros(1, model.cfg.hidden_size))
     for name, want in zip(WT.HALVES, (folded.H2, folded.Gh, folded.Uh, folded.D)):
         assert torch.equal(parts.halves()[name], want), name
-    # the backbone's embedding and head are not on the host either: random ones (the control's figure is of the
-    # drafter's formats, not of a real acceptance)
-    g = torch.Generator().manual_seed(0)
-    cfg = model.cfg
-    embedding = (torch.randn(cfg.vocab_size, cfg.hidden_size, generator=g) * 0.02).to(torch.bfloat16).float()
-    lm_head = (torch.randn(cfg.vocab_size, cfg.hidden_size, generator=g) * 0.02).to(torch.bfloat16).float()
-    result = C.agreement(model, embedding, lm_head, blocks=12, anchors=(2100, 3000), hidden_scale=1.0, seed=0)
-    print(f"\nHY4_DFLY2 host control, shard 245: {json.dumps(result)}")
-    assert result["own"] >= 0.95, result
+    embedding, lm_head, which = backbone_tables(model.cfg)
+    t0 = time.time()
+    result = C.tensor_bound(model, embedding, lm_head, blocks=12, anchors=(2100, 3000), hidden_scale=1.0, seed=0)
+    brief = {
+        k: {f: (v if not isinstance(v, float) else round(v, 6)) for f, v in result[k].items()} for k in ("own", "const")
+    }
+    print(
+        f"\nHY4_DFLY2 WP2 tensor bound, shard 245, {which}, {result['blocks']} blocks in {time.time() - t0:.0f} s: "
+        f"{json.dumps(brief)}; constants r(h) {result['fusion_constant']:.4f} r(z) {result['correction_constant']:.4f}"
+    )
+    failures = C.bound_failures(result)
+    assert not failures, failures

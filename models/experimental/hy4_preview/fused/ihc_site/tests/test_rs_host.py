@@ -13,6 +13,7 @@ RS blocks taken out are the committed files, byte for byte).
     pytest models/experimental/hy4_preview/fused/ihc_site/tests/test_rs_host.py
 """
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -145,6 +146,11 @@ RS_BLOCK = re.compile(
 NESTED = re.compile(r"^\s*#\s*(if|ifdef|ifndef|else|elif|endif)\b", re.M)
 
 
+# The commit before the RS blocks were added (the merged decode engine; DFly2 round 1 committed them on top of it):
+# the defines-off text is compared with this one, not with HEAD, which holds the blocks since cc8dbaab8d3.
+BASE = os.environ.get("HY4_RS_BASE", "9207d85b260")
+
+
 def committed(path: Path):
     try:
         root = subprocess.run(
@@ -152,7 +158,7 @@ def committed(path: Path):
         ).stdout.strip()
         rel_path = path.resolve().relative_to(root)
         return subprocess.run(
-            ["git", "-C", root, "show", f"HEAD:{rel_path}"], capture_output=True, text=True, check=True
+            ["git", "-C", root, "show", f"{BASE}:{rel_path}"], capture_output=True, text=True, check=True
         ).stdout
     except (OSError, subprocess.CalledProcessError, ValueError):
         return None

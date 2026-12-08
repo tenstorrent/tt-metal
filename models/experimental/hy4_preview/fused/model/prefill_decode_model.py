@@ -184,6 +184,15 @@ def trace_region_mb(mesh_device) -> tuple:
         return None
 
 
+def prefill_latent_eps() -> float:
+    """The eps of the prefill stack's latent norms (q_a_layernorm, kv_a_layernorm): its config's
+    (models/demos/deepseek_v3_d_p reference/hy4_config.py Hy4Config.LOW_RANK_NORM_EPS, which tt/mla/mla.py
+    ttMLA.low_rank_norm_eps reads as mla_low_rank_norm_eps)."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import Hy4Config
+
+    return float(Hy4Config.LOW_RANK_NORM_EPS)
+
+
 def trace_region_bytes(stacks: int, fused: bool = None) -> int:
     """Bytes of trace region for a model with ``stacks`` prefill stacks: TRACE_REGION / TRACE_REGION_TWO as the
     stack builds by default; with the fused programs (None: by HY4_PF_FUSE) TRACE_STACK_FUSED a stack and TRACE_REST.
@@ -203,6 +212,11 @@ class PrefillDecodeModel:
     prefill_chunk: int = pb.CHUNK  # the most tokens one prefill pass writes
     prefill_grid: int = pb.CHUNK  # a prefill pass starts at a multiple of this
     on_stack_built = None  # tests: called as on_stack_built(model, index) right after a prefill stack's build
+    # tests (the DFly2 drafter's state, fused/dfly2 state.py DraftState): called as on_decode_built(model) right after
+    # the decode model's build, inside its DRAM range and before the warm-up, the restore's image and the step's
+    # capture: what it allocates lies in the decode side's range, its host writes into L1 are in the restore, and
+    # the layer programs it changes (LayerState.snap) are in the captured step
+    on_decode_built = None
 
     def __init__(
         self,
@@ -310,8 +324,9 @@ class PrefillDecodeModel:
         dfly (the workbench + pool form; not with draft_steps): the decode model in the DFly2 backbone form
         (DecodeModel(dfly=True): no MTP layer, so the pool's frames have the workbench's 78 latent slots and the
         decode range no DRAFT_MB; verify blocks of up to 7 rows through ``decode_blocks``, the walk in the DFly2 form).
-        latent_eps: the decode model's latent norms' eps (DecodeModel(latent_eps=); None: the preview's 1e-6). The
-        prefill stack's own latent norms are the stack's (spec 4.3: both sides must use the same value)."""
+        latent_eps: the decode model's latent norms' eps (DecodeModel(latent_eps=); None: the preview's 1e-6). It
+        must equal the prefill stack's (prefill_latent_eps(), 1e-6 today; spec 4.3): asserted at the start, so
+        latent_eps=1e-5 is refused until the stack has Hy4's value (#68938)."""
         t0 = time.perf_counter()
         if prefill_grid is not None:  # (the class default: the stripe period)
             grid = int(prefill_grid)
@@ -381,6 +396,19 @@ class PrefillDecodeModel:
         assert not self.prompt_entries or self.draft_steps is not None, "prompt_entries: the draft form (draft_steps=)"
         self.dfly = bool(dfly)
         assert not self.dfly or (self.pooled and self.draft_steps is None), "dfly: the pool, no MTP draft form"
+        # spec 4.3: the decode side's latent norms and the prefill stack's must use the same eps, or the rows of one
+        # conversation mix two norms. The stack's is its config's (models/demos/deepseek_v3_d_p reference/hy4_config
+        # LOW_RANK_NORM_EPS, 1e-6 today); no override.
+        self.latent_eps = 1e-6 if latent_eps is None else float(latent_eps)
+        self.stack_latent_eps = prefill_latent_eps()
+        logger.info(
+            f"HY4_PDM latent norms' eps: the decode model's backbone {self.latent_eps}, the prefill stack's "
+            f"{self.stack_latent_eps}"
+        )
+        assert self.latent_eps == self.stack_latent_eps, (
+            f"the decode model's latent eps {self.latent_eps} is not the prefill stack's {self.stack_latent_eps} "
+            f"(spec 4.3): a conversation's rows would mix two norms"
+        )
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
         if key_slots is None:
@@ -625,6 +653,8 @@ class PrefillDecodeModel:
                 ),
             )
             self.max_positions, self.supports_logits = dm.max_positions, dm.supports_logits
+            if self.on_decode_built is not None:
+                self.on_decode_built(self)
             if self.draft_steps is not None:
                 self._make_draft()
             # the warm-up inside the range: pass 1 compiles the step; the restore program; pass 2 is the step's capture
@@ -1170,8 +1200,8 @@ class PrefillDecodeModel:
             self.table_s += self.dm.rewrite_tables()
             self.table_writes += 1
             self._tables_stale = False
-        if self.draft_steps is not None:  # (a plain pass of a model with drafts: every row advances by one)
-            self.dm.set_advance(None)
+        if self.draft_steps is not None or self.dfly:  # (a plain pass of a model with blocks: every row advances by
+            self.dm.set_advance(None)  # one; a verify block before left its width)
         tokens, positions = [None] * ROWS, [0] * ROWS
         for row, token, position in steps:
             assert tokens[row] is None, f"row {row} twice in one pass"

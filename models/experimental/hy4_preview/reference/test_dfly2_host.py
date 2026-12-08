@@ -609,6 +609,34 @@ def test_draft_writes_scratch_rows(toy):
     assert all(int(p.max()) < a for p in state.picks)
 
 
+def test_rope_delta_reaches_the_angles(toy, monkeypatch):
+    """A non-zero rope_delta (spec 2.3; WP0's open item F0.3): the draft layers' RoPE angles are those of position +
+    delta, the store addresses stay the token positions. The block with delta 3 equals, bit for bit, the block with
+    delta 0 whose rope() is shifted by 3 by hand, and differs from the block with delta 0; the scratch rows land at
+    a .. a + n in both."""
+    model = small_model(TOPK)
+    toy.reset()
+    rows = toy.run(PROMPTS[0], 0)
+    a = len(PROMPTS[0])
+    state = D.DraftState(int(rows.ids[-1]), a, rows.hidden[-1], [p[-1] for p in rows.picks])
+
+    def block(delta):
+        stores, rec = [s.clone() for s in toy.stores], {}
+        model.draft_block(
+            toy.emb, toy.head, state.bonus, state.hidden, a, stores, state.picks, 6, rope_delta=delta, record=rec
+        )
+        return rec["z"], stores
+
+    z0, _ = block(0)
+    z3, s3 = block(3)
+    rope = model.rope
+    monkeypatch.setattr(model, "rope", lambda positions, rope_delta=0: rope(positions + 3, rope_delta))
+    zs, ss = block(0)
+    assert torch.equal(z3, zs) and not torch.allclose(z0, z3)
+    for i in range(len(s3)):
+        assert torch.equal(s3[i][a : a + 7], ss[i][a : a + 7]) and torch.isnan(s3[i][a + 7 :]).all()
+
+
 def test_walk_is_plans_rule(toy, plain):
     """spec_generate's accepted count of every block is fused/mtp/plan.py's accepted_count of the same rows."""
     from models.experimental.hy4_preview.fused.mtp import plan as P

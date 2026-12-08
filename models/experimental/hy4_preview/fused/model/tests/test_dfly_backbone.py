@@ -74,11 +74,15 @@ def test_dfly_backbone(mesh_device):
     assert model.sin is not None and model.sin.deltas == [0] * 8, "the step pages carry the rows' RoPE deltas"
     if walked:
         assert isinstance(model.wd, W.DflyWalkDriver) and model.rpack.slots == 3
+    from models.experimental.hy4_preview.fused.dfly2.tests import l1_budget as LB
+
     model.set_tables([model.identity_frames(r) for r in range(8)])
     # pass 1: plain, one row a conversation (compiles every program of the pass)
     for r in range(8):
         model.bind_row(r, 0)
-    model.step([11 + r for r in range(8)], [0] * 8)
+    with LB.ProgramBuffers(tuple(mesh_device.shape)) as buffers:
+        model.step([11 + r for r in range(8)], [0] * 8)
+    budget = LB.report(mesh_device, buffers, worker_l1_size()) if is_mock() else LB.report(mesh_device)
     # pass 2: one block of 7 rows on conversation 0's frames (every row bound to the same frame list)
     frames = model.identity_frames(0)
     model.set_tables([frames] * 7 + [model.identity_frames(7)])
@@ -86,16 +90,32 @@ def test_dfly_backbone(mesh_device):
     if walked:
         model.set_draft_page([0] + [200 + j for j in range(1, 7)] + [0])
         block = DBlock(range(7), 21, 1, (), 6, 0, 100, src=0)
+        written, write = [], model.walk_write
+
+        def recording(blocks, tokens, positions, page, forced, rows, source=None):
+            written.append((list(page), list(forced), list(source)))
+            return write(blocks, tokens, positions, page, forced, rows, source=source)
+
+        model.walk_write = recording
         out = model.decode_blocks_walk([block], ahead=True)
+        model.walk_write = write
         c = model.walk_stats()
         assert len(out) == 1 and out[0][2] == () and not model.in_flight and c["host"] == 1, (out, c)
-        assert model._walk_forced[1:7] == [0] * 6 or model._walk_forced[1:7] == [W.DRAFT] * 6
+        # the host-written pass as queued: row 0 the host's token, rows 1 .. 6 DRAFT rows (their tokens the draft
+        # page's), every row of the block with its source row 0, row 7 idle
+        # (the pages the host wrote; the host's copy of the forced page is cleared behind the pass that took it)
+        ((page, forced, source),) = written
+        assert forced[:8] == [W.FORCED | 21] + [W.DRAFT] * 6 + [W.FORCED], forced
+        assert source[:8] == [0] * 7 + [W.NONE], source
+        assert page[8:16] == list(range(1, 8)) + [W.IDLE], page
+        assert model._draft_page[1:7] == [200 + j for j in range(1, 7)], model._draft_page
     else:
         out = model.decode_blocks([DBlock(range(7), 21, 1, tuple(200 + j for j in range(1, 7)), 6)])
         assert len(out) == 1 and out[0][2] == ()
     logger.info(
         f"HY4_DFB {label}: built and {'compiled on the mock' if is_mock() else 'run'}: {len(model.programs) + 2} "
-        f"programs a pass, a block of 7 rows; L1 tensors {model.st.l1_bytes()} B per core; stamp {model.stamp}"
+        f"programs a pass, a block of 7 rows; L1 tensors {model.st.l1_bytes()} B per core; stamp {model.stamp}; "
+        f"the L1 budget on the RING_EXTRA ring (the first pass's programs) {budget}"
     )
 
 
@@ -147,9 +167,9 @@ def test_dfly_workbench_and_pool(mesh_device):
         kv_device.allocate(mesh_device, fr.Store(kind, 1, max_seq // fr.FRAME_TOKENS).geometry, 1)
         for kind in (lat, idx)
     )
-    eps = None if EPS == "preview" else float(EPS)
-    model = PrefillDecodeModel(
-        mesh_device,
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import prefill_latent_eps
+
+    kw = dict(
         layers=LAYERS,
         max_positions=max_seq,
         mlp_split=SPLIT,
@@ -157,14 +177,22 @@ def test_dfly_workbench_and_pool(mesh_device):
         pool_frames=16,
         shard_tables=True,
         dfly=True,
-        latent_eps=eps,
     )
+    # spec 4.3: the decode side's latent eps must be the prefill stack's (1e-6 today): Hy4's 1e-5 is refused at the
+    # start, before anything is allocated, until the stack has it (#68938)
+    assert prefill_latent_eps() == 1e-6
+    with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: the constructor's own check
+        PrefillDecodeModel(mesh_device, latent_eps=1e-5, **kw)
+    eps = None if EPS == "preview" else float(EPS)
+    if eps is not None and eps != prefill_latent_eps():
+        eps = None  # (the stack's value: the only one the workbench + pool form takes today)
+    model = PrefillDecodeModel(mesh_device, latent_eps=eps, **kw)
     try:
         dm = model.dm
         assert model.dfly and dm.dfly and model.max_block == 7 and model.walk == dm.walk
         assert dm.cache_layers == LAYERS and dm.lat_store.kind.layers == LAYERS, (dm.cache_layers, dm.lat_store.kind)
         assert all(st.kind.layers == k.layers for (_, st), k in zip(model.bench, (lat, idx)))
-        assert dm.latent_eps == (1e-6 if eps is None else eps)
+        assert dm.latent_eps == model.stack_latent_eps == 1e-6
         logger.info(
             f"HY4_DFB the workbench + pool form [{LAYERS} layers, walk {'on' if dm.walk else 'off'}]: built on the "
             f"mock, pool {model.pool_frames} frames of {dm.lat_store.kind.layers} latent slots; stamp {dm.stamp}"

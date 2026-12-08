@@ -107,7 +107,7 @@ def ring_worker_l1(draft: bool = False) -> int:
     return max(size, DEFAULT_WORKER_L1 - extra) if draft else size
 
 
-def mesh_requirements(draft: bool = False) -> dict:
+def mesh_requirements(draft: bool = False, dfly_state: bool = False) -> dict:
     """What the 8x4 mesh must be opened with for a DecodeModel (what tests/test_decode_model.py's fixture and
     DecodeModel.open do), as data: a caller that opens the mesh itself (a vLLM plugin class) passes the same.
     Everything not named is the device's default (dispatch cores: type WORKER, axis COL, which is what
@@ -116,7 +116,9 @@ def mesh_requirements(draft: bool = False) -> dict:
     16,384 B longer than the device's default (and its allocatable L1 that much shorter): with the default ring
     about every fourth launch of a pass's trace is recorded with a stall on the program before it (19 us each);
     HY4_RING_EXTRA=0 gives the default ring. draft: for a model with the draft form (mtp=True, set_draft_input):
-    ring_worker_l1(draft=True)."""
+    ring_worker_l1(draft=True). dfly_state: the same ring for the DFly2 form with the drafter's state (fused/dfly2
+    state.py DraftState: the keep's 1,600 B a core do not fit the RING_EXTRA ring; spec 3.4 R6 decision 1). The
+    serving form (PrefillDecodeModel.open) opens the default ring and does not come here."""
     from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
     return {
@@ -130,7 +132,7 @@ def mesh_requirements(draft: bool = False) -> dict:
         "fabric_max_packet_payload_size_bytes": pb.fabric_payload_size(),  # (12,352: the sender's ops are sized by it)
         "l1_small_size": pb.SHARED_L1_SMALL,  # 32,768
         "trace_region_size": TRACE_REGION,  # (with trace=True; a step's trace is far smaller)
-        "worker_l1_size": ring_worker_l1(draft),
+        "worker_l1_size": ring_worker_l1(draft or dfly_state),
         "dispatch_core_type": "WORKER",
         "dispatch_core_axis": "COL",
     }
@@ -784,15 +786,18 @@ class DecodeModel:
         return (ids, self.read_logits()) if want_logits else ids
 
     @classmethod
-    def open(cls, trace_region_size=TRACE_REGION, **kwargs) -> "DecodeModel":
+    def open(cls, trace_region_size=TRACE_REGION, dfly_state=False, **kwargs) -> "DecodeModel":
         """Open the 8x4 mesh the way the tests' fixture does (mesh_requirements) and build the model on it; the mesh
-        is then this object's to close (close()). trace defaults to True here (the mesh has its trace region)."""
+        is then this object's to close (close()). trace defaults to True here (the mesh has its trace region).
+        dfly_state: the model will carry the DFly2 drafter's state (fused/dfly2 state.py DraftState): the draft
+        form's ring, as for mtp=True (spec 3.4 R6 decision 1)."""
         from models.experimental.hy4_preview.tt import prefill_bridge as pb
         from tt_py_test_utils_common.device_params import get_updated_device_params
 
+        assert not dfly_state or kwargs.get("dfly"), "dfly_state: a DecodeModel(dfly=True)"
         # (the longer kernel config ring: mesh_requirements; a caller's own value in pb.device_params stays)
         params = dict(pb.device_params(), trace_region_size=int(trace_region_size))
-        params.setdefault("worker_l1_size", ring_worker_l1(bool(kwargs.get("mtp"))))
+        params.setdefault("worker_l1_size", ring_worker_l1(bool(kwargs.get("mtp")) or bool(dfly_state)))
         params = get_updated_device_params(params)
         fabric_config, reliability = params.pop("fabric_config"), params.pop("reliability_mode")
         router = params.pop("fabric_router_config")
@@ -1554,19 +1559,24 @@ class DecodeModel:
     # pages carry the rows' M-RoPE deltas (set_rope_deltas; 0 for text).
     def _decode_blocks_dfly(self, blocks) -> list:
         """decode_blocks in the DFly2 form, as a pass the host writes whole: blocks of up to max_block rows, every
-        row's token the host's: ``token`` at ``position``, ``drafts`` at position + 1 .. (until the drafter is on the
-        device, WP7, a test's oracle or wrong drafts, or a prompt's tail). No draft tail runs. Returns per block
-        (accepted, the accepted + 1 committed tokens, ()): a = the leading drafts that equal the model's id one row
-        before. The device's own DRAFT rows are the walk's (decode_blocks_walk: walk.py DflyWalkDriver)."""
+        row's token the host's: ``token`` at ``position``, then either ``drafts`` at position + 1 .. (a test's
+        oracle or wrong drafts, until the drafter is on the device, WP7; compared by the accept rule) or ``forced``
+        (Block.forced, a prompt-forced block, spec 3.6.4: no accept rule, plan.py's forced result). No draft tail
+        runs. Returns per block (accepted, the accepted + 1 committed tokens, ()). The device's own DRAFT rows are
+        the walk's (decode_blocks_walk: walk.py DflyWalkDriver)."""
+        from models.experimental.hy4_preview.fused.model import walk as W
         from models.experimental.hy4_preview.fused.mtp import plan as MP
 
         tokens, positions = [None] * ROWS, [0] * ROWS
         advance = [1] * ROWS
         for b in blocks:
-            assert len(b.rows) == 1 + len(b.drafts) <= MP.MAX_WIDTH, (b.rows, b.drafts)
+            drafts, forced = tuple(b.drafts), W._forced(b)
+            assert not (drafts and forced), f"rows {b.rows}: drafts and a prompt's tokens in one block"
+            later = forced[: len(b.rows) - 1] if forced else drafts
+            assert len(b.rows) == 1 + len(later) <= MP.MAX_WIDTH, (b.rows, drafts, forced)
             for j, r in enumerate(b.rows):
                 assert tokens[r] is None, f"row {r} is in two blocks"
-                tokens[r] = int(b.token) if j == 0 else int(b.drafts[j - 1])
+                tokens[r] = int(b.token) if j == 0 else int(later[j - 1])
                 positions[r] = int(b.position) + j
                 advance[r] = len(b.rows)  # (every draft accepted: the next block of the same width needs no write)
                 self.bind_row(r, positions[r])
@@ -1574,6 +1584,11 @@ class DecodeModel:
         ids = self.step(tokens, positions)
         out = []
         for b in blocks:
+            forced = W._forced(b)
+            if forced:
+                a, committed = W.forced_result(forced, [ids[r] for r in b.rows])
+                out.append((a, committed, ()))
+                continue
             a = MP.accepted_count(b.drafts, [ids[r] for r in b.rows[:-1]])
             out.append((a, tuple(ids[r] for r in b.rows[: a + 1]), ()))
         return out

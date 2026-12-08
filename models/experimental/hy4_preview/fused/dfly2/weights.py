@@ -30,24 +30,41 @@ What is made of the 80 tensors the drafter uses (``confidence_head`` is not read
 
 On disk, under ``out`` (``DEFAULT_OUT``, $HY4_DFLY2_WEIGHTS):
 
-    stamp.json                         {"stamp": drafter_stamp(...), "parts": [...], "sizes": ..., "complete": true};
+    stamp.json                         {"stamp": drafter_stamp(...), "parts": [...], "embedding": the tables' embedding
+                                       (sampled stamp + full sha256), "full": {"shard_sha256"}, "sizes": ...,
+                                       "complete": true};
                                        written LAST: a conversion that stopped has none and is not read
     dense/layer<slot>/tp32/            fused/moe's files and manifest.json (its own container stamp inside)
     halves/<name>/chip<cc>.tensorbin   one host BFP8 tensor a chip ([1, 1, 4608, 256]: P.host_shard)
-    tables/<name>.pt                   {"stamp": the drafter's stamp + the table's name, "table": BF16 tensor}
+    tables/<name>.pt                   {"stamp": the drafter's stamp + the table's name + the embedding's sampled
+                                       stamp, "table": BF16 tensor}
 
-The stamp (spec 4.5) names the model (``model_name`` of the checkpoint's config.json: tencent/Hy4, never the
-preview), the Hub revision when it is known, the RoPE pairing (interleaved), the latent and the other norms' eps,
-the format number, shard 245 (size, a hash of its header and of sampled bytes: ``shard_stamp``), the paired backbone
-layers, the mask id, the block size, the embedding the tables are functions of (``embedding_stamp``) and the
-layout of every part. A loader compares the stamp of the files with the one of the run (``check``) and refuses
-any difference: a preview cache, another shard, another embedding, another split or format.
+The stamp (spec 4.5, revision 3: two checkpoints named apart) holds
+    drafter          the checkpoint of shard 245 (always tencent/Hy4), its Hub revision, ``shard``: size, a hash of
+                     its header and of sampled bytes (``shard_stamp``; the identity check of every load)
+    drafter_config   the paired layers, mask id, block size, dims, the norms' and the latent norms' eps: from the
+                     DRAFTER's config.json (the directory of shard 245), never from the backbone's
+    backbone         the checkpoint whose embed_tokens the tables are functions of and whose stores the draft layers
+                     read: name, Hub revision, latent eps (tencent/Hy4 1e-5, the preview 1e-6)
+    configuration    "hy4" iff the backbone is the drafter's checkpoint, else "mechanical" (the preview's backbone
+                     with Hy4's drafter: the machinery's tests; it serves nothing: ``refuse_mechanical``)
+    format, rope_pairing, layout
+A loader compares the stamp of the files with the one of the run (``check``) and refuses any difference. The
+embedding the tables were made of (``embedding_stamp``) is NOT in the stamp: it is filled in when the tables are made
+(the record's "embedding", each table file's own stamp) and compared for the ``tables`` part only, so a conversion
+or a load of ``dense`` / ``halves`` never opens the backbone's embedding shard. A null revision is accepted in the
+mechanical configuration only. The full sha256 of shard 245 and of the embedding are taken once, at the conversion
+(the record's "full"), and recomputed only by ``verify`` / ``--verify`` (spec 4.5: run once on a host before its
+first serving run and after any copy or resumed download). A second ``convert`` under the same stamp merges its
+parts into the record; under another stamp it starts over.
 
 Host only. Writing the streams packs BFP tensors with ttnn on the host: run with TT_METAL_MOCK_CLUSTER_DESC_PATH
 set (ttnn's host conversion creates the device context, which opens the board otherwise):
 
-    TT_METAL_MOCK_CLUSTER_DESC_PATH=... HY4_HF_MODEL=<tencent/Hy4 checkpoint> \\
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=... HY4_HF_MODEL=<backbone checkpoint> \\
         python -m models.experimental.hy4_preview.fused.dfly2.weights --out <dir> [--shard <shard 245>]
+        [--parts dense halves tables] [--mechanical] [--verify]
+(the drafter's config.json is the one beside shard 245; the backbone is $HY4_HF_MODEL, or the drafter's directory)
 """
 
 from __future__ import annotations
@@ -66,7 +83,12 @@ from models.experimental.hy4_preview.reference import dfly2 as D
 from models.experimental.hy4_preview.reference.attention import rms_norm
 
 MODEL = "tencent/Hy4"
-FORMAT = 1  # any change of what a file holds, or of its order, is a new number
+PREVIEW = "tencent/Hy4-preview"
+# any change of what a file holds, of its order or of the stamp's form is a new number (2: two checkpoints named
+# apart, the embedding outside the stamp)
+FORMAT = 2
+CONFIGURATIONS = ("hy4", "mechanical")
+PREVIEW_LATENT_EPS = 1e-6  # the preview's latent norms: HF's RMSNorm default (spec 2.2)
 PREFIX = D.CHECKPOINT_PREFIX
 SHARD_FILE = D.SHARD_FILE
 SHARD_ENV = "HY4_DFLY_SHARD"  # shard 245 itself (else found through $HY4_HF_MODEL's index)
@@ -351,11 +373,12 @@ def read_config(root=None) -> dict:
     return json.loads((Path(root) / "config.json").read_text())
 
 
-def hub_revision(root=None):
-    """The Hub commit a checkpoint directory was downloaded at: $HY4_HF_REVISION, else the snapshot directory's name
-    (an HF cache), else the commit ``hf download --local-dir`` recorded for config.json; None when unknown."""
-    if os.environ.get("HY4_HF_REVISION"):
-        return os.environ["HY4_HF_REVISION"]
+def hub_revision(root=None, env="HY4_HF_REVISION"):
+    """The Hub commit a checkpoint directory was downloaded at: $``env`` (HY4_HF_REVISION; None: no variable), else
+    the snapshot directory's name (an HF cache), else the commit ``hf download --local-dir`` recorded for config.json;
+    None when unknown."""
+    if env and os.environ.get(env):
+        return os.environ[env]
     root = root or os.environ.get("HY4_HF_MODEL")
     if not root:
         return None
@@ -442,33 +465,82 @@ def layout_stamp(cfg: D.Dfly2Config) -> dict:
     }
 
 
-def drafter_stamp(config: dict, shard: dict, embedding: dict, revision=None, cfg: D.Dfly2Config | None = None) -> dict:
-    """The stamp of the drafter's files (spec 4.5), as plain values."""
+def backbone_latent_eps(config: dict) -> float:
+    """The latent norms' eps of a backbone checkpoint (spec 2.2): tencent/Hy4's ``rms_norm_eps`` (1e-5), the
+    preview's 1e-6 (HF's RMSNorm default, which its modeling file and our engine use)."""
+    name = model_name(config)
+    if name == MODEL:
+        c = config.get("text_config", config)
+        return float(c.get("rms_norm_eps", config.get("rms_norm_eps")))
+    return PREVIEW_LATENT_EPS
+
+
+def drafter_stamp(
+    drafter_config: dict,
+    shard: dict,
+    backbone_config: dict | None = None,
+    drafter_revision=None,
+    backbone_revision=None,
+    cfg: D.Dfly2Config | None = None,
+    mechanical: bool = False,
+) -> dict:
+    """The stamp of the drafter's files (spec 4.5), as plain values. ``drafter_config``: the config.json beside shard
+    245 (tencent/Hy4); ``backbone_config``: the backbone checkpoint's (None: the drafter's own, the Hy4
+    configuration). A backbone that is not the drafter's checkpoint is the MECHANICAL configuration and is refused
+    unless ``mechanical``; a null revision is refused in the Hy4 configuration."""
     from models.experimental.hy4_preview.reference.attention import rope_pairing
 
-    cfg = cfg or D.Dfly2Config.from_hf(config)
+    cfg = cfg or D.Dfly2Config.from_hf(drafter_config)
+    drafter = model_name(drafter_config)
+    assert drafter == MODEL, f"shard 245 is {MODEL}'s drafter; its config.json names {drafter}"
+    if backbone_config is None:
+        backbone_config, backbone_revision = drafter_config, drafter_revision
+    backbone = model_name(backbone_config)
+    configuration = "hy4" if backbone == drafter else "mechanical"
+    assert configuration == "hy4" or mechanical, (
+        f"the backbone is {backbone}, not the drafter's {drafter}: the mechanical configuration, made only when asked "
+        f"for (mechanical=True / --mechanical); it serves nothing"
+    )
+    if configuration == "hy4":
+        assert drafter_revision and backbone_revision, (
+            f"the Hy4 configuration names its Hub revisions (drafter {drafter_revision}, backbone {backbone_revision}):"
+            f" set HY4_HF_REVISION or use a directory that records it"
+        )
     return {
         "format": FORMAT,
         "kind": "hy4 dfly2 drafter",
-        "model": model_name(config),
-        "revision": revision,
-        "rope_pairing": rope_pairing(),
-        "latent_norm_eps": cfg.attention.norm_eps,
-        "norm_eps": cfg.norm_eps,
-        "shard": shard,
-        "target_layers": list(cfg.target_layers),
-        "mask_token_id": cfg.mask_token_id,
-        "block_size": cfg.block_size,
-        "embedding": embedding,
-        "dims": {
-            "hidden": cfg.hidden_size,
-            "intermediate": cfg.intermediate_size,
-            "correction": cfg.correction_size,
-            "vocab": cfg.vocab_size,
-            "layers": cfg.num_layers,
+        "configuration": configuration,
+        "drafter": {"name": drafter, "revision": drafter_revision, "shard": shard},
+        "drafter_config": {
+            "target_layers": list(cfg.target_layers),
+            "mask_token_id": cfg.mask_token_id,
+            "block_size": cfg.block_size,
+            "norm_eps": cfg.norm_eps,
+            "latent_norm_eps": cfg.attention.norm_eps,
+            "dims": {
+                "hidden": cfg.hidden_size,
+                "intermediate": cfg.intermediate_size,
+                "correction": cfg.correction_size,
+                "vocab": cfg.vocab_size,
+                "layers": cfg.num_layers,
+            },
         },
+        "backbone": {
+            "name": backbone,
+            "revision": backbone_revision,
+            "latent_eps": backbone_latent_eps(backbone_config),
+        },
+        "rope_pairing": rope_pairing(),
         "layout": layout_stamp(cfg),
     }
+
+
+def refuse_mechanical(stamp: dict) -> None:
+    """What anything that SERVES calls on the stamp it loads (spec 4.5): the mechanical configuration is refused."""
+    assert stamp.get("configuration") == "hy4", (
+        f"the drafter's files are of the {stamp.get('configuration')!r} configuration (backbone "
+        f"{(stamp.get('backbone') or {}).get('name')}): a serving run takes the 'hy4' configuration only"
+    )
 
 
 def difference(have, want) -> dict:
@@ -478,9 +550,15 @@ def difference(have, want) -> dict:
     return {k: (have.get(k), want.get(k)) for k in sorted(set(have) | set(want)) if have.get(k) != want.get(k)}
 
 
-def check(out, want: dict, part: str | None = None) -> dict:
-    """Refuse the files under ``out`` unless their stamp is ``want`` (and ``part`` is among what they hold). Returns
-    the record of stamp.json."""
+def _sampled(embedding: dict | None):
+    """The sampled part of an embedding's stamp (the identity check), without its full hash."""
+    return None if embedding is None else {k: v for k, v in embedding.items() if k != "sha256"}
+
+
+def check(out, want: dict, part: str | None = None, embedding: dict | None = None) -> dict:
+    """Refuse the files under ``out`` unless their stamp is ``want`` (and ``part`` is among what they hold). For the
+    ``tables`` part, ``embedding`` (the run's ``embedding_stamp`` of its backbone) must equal the one the tables were
+    made of. Returns the record of stamp.json."""
     path = Path(out) / STAMP_FILE
     assert path.is_file(), f"{out} holds no complete drafter conversion (no {STAMP_FILE})"
     record = json.loads(path.read_text())
@@ -488,7 +566,52 @@ def check(out, want: dict, part: str | None = None) -> dict:
     diff = difference(record.get("stamp"), want)
     assert not diff, f"{out} holds another drafter's files than this run reads, (on disk, wanted): {diff}"
     assert part is None or part in record.get("parts", ()), f"{out} has no {part} (it holds {record.get('parts')})"
+    if part == "tables":
+        assert embedding is not None, "the tables are checked against the run's embedding (embedding_stamp)"
+        have = _sampled(record.get("embedding"))
+        assert have == _sampled(embedding), (
+            f"{out} holds tables of another embedding than this run's backbone, (on disk, wanted): "
+            f"{(have, _sampled(embedding))}"
+        )
     return record
+
+
+def file_sha256(path, block: int = 64 << 20) -> str:
+    """sha256 of a whole file (shard 245: about 20 s)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(block)
+            if not chunk:
+                return h.hexdigest()
+            h.update(chunk)
+
+
+def tensor_sha256(t: torch.Tensor) -> str:
+    """sha256 of a tensor's BF16 values and shape (the embedding the tables were made of)."""
+    t = t.detach().to(torch.bfloat16).contiguous()
+    h = hashlib.sha256(str(tuple(t.shape)).encode())
+    h.update(t.view(torch.int16).numpy().tobytes())
+    return h.hexdigest()
+
+
+def verify(out, shard=None, embedding: torch.Tensor | None = None) -> dict:
+    """check(full=True) (spec 4.5): recompute the full sha256 of shard 245 (``shard``: its path) and, when the files
+    hold tables and ``embedding`` is handed in, of the embedding, against the ones the conversion stored. Returns
+    {what: (stored, now)}; raises on a difference."""
+    record = json.loads((Path(out) / STAMP_FILE).read_text())
+    full = record.get("full") or {}
+    got = {}
+    if shard is not None:
+        assert full.get("shard_sha256"), f"{out}: the conversion stored no full hash of shard 245"
+        got["shard_sha256"] = (full["shard_sha256"], file_sha256(shard))
+    if embedding is not None and "tables" in record.get("parts", ()):
+        stored = (record.get("embedding") or {}).get("sha256")
+        assert stored, f"{out}: the conversion stored no full hash of the embedding"
+        got["embedding_sha256"] = (stored, tensor_sha256(embedding))
+    bad = {k: v for k, v in got.items() if v[0] != v[1]}
+    assert not bad, f"{out}: the full hashes differ from the conversion's (stored, now): {bad}"
+    return got
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -581,50 +704,91 @@ def prepare_halves(out, parts: Parts, chips=range(CHIPS)) -> int:
     return nbytes
 
 
-def prepare_tables(out, parts: Parts, embedding: torch.Tensor, want: dict, chunk: int = 4096) -> int:
-    """The three token tables, each with the drafter's stamp and its name. Returns the bytes written."""
+def prepare_tables(
+    out, parts: Parts, embedding: torch.Tensor, want: dict, chunk: int = 4096, emb_stamp: dict | None = None
+) -> int:
+    """The three token tables, each with the drafter's stamp, its name and the embedding's sampled stamp. Returns the
+    bytes written."""
+    emb_stamp = _sampled(emb_stamp or embedding_stamp(embedding))
     nbytes = 0
     for name in TABLES:
         path = table_path(out, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # (renamed when whole: a reader never sees half)
-        torch.save({"stamp": dict(want, table=name), "table": parts.table(name, embedding, chunk)}, tmp)
+        stamp = dict(want, table=name, embedding=emb_stamp)
+        torch.save({"stamp": stamp, "table": parts.table(name, embedding, chunk)}, tmp)
         os.replace(tmp, path)
         nbytes += path.stat().st_size
     return nbytes
 
 
-def convert(out, source: Source, want: dict, embedding: torch.Tensor | None = None, parts=PARTS) -> dict:
+def _record_on_disk(out):
+    """The record of a complete conversion under ``out``, or None."""
+    path = Path(out) / STAMP_FILE
+    if not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return record if record.get("complete") is True else None
+
+
+def convert(
+    out,
+    source: Source,
+    want: dict,
+    embedding: torch.Tensor | None = None,
+    parts=PARTS,
+    full: bool = True,
+) -> dict:
     """Write ``parts`` of the drafter under ``out`` and then stamp.json with ``want``. ``embedding``: the backbone's
     embed_tokens [vocab, hidden] (the tables only). The old stamp is removed first, so files of a conversion that
-    stops are never read."""
+    stops are never read. A complete conversion already there under the SAME stamp keeps its parts: the record of
+    this one is the union (the parts written now replace theirs); under another stamp it starts over (spec 4.5).
+    full: store the full sha256 of shard 245 (a Source from the shard) and of the embedding (with the tables) in the
+    record's "full" / "embedding" (``verify`` recomputes them)."""
     from loguru import logger
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / STAMP_FILE).unlink(missing_ok=True)
     assert set(parts) <= set(PARTS), parts
+    old = _record_on_disk(out)
+    kept = old if old is not None and not difference(old.get("stamp"), want) else None
+    (out / STAMP_FILE).unlink(missing_ok=True)
     t0, written = time.time(), {}
     pieces = Parts(source)
+    emb = None
     if "dense" in parts:
         written["dense"] = sum(prepare_dense(out, source, i)["bytes"] for i in range(source.cfg.num_layers))
     if "halves" in parts:
         written["halves"] = prepare_halves(out, pieces)
     if "tables" in parts:
         assert embedding is not None, "the tables are made of the backbone's embedding"
-        assert embedding_stamp(embedding) == want["embedding"], "the embedding handed in is not the stamp's"
-        written["tables"] = prepare_tables(out, pieces, embedding, want)
+        cfg = source.cfg
+        assert tuple(embedding.shape) == (cfg.vocab_size, cfg.hidden_size), tuple(embedding.shape)
+        emb = embedding_stamp(embedding)
+        if full:
+            emb["sha256"] = tensor_sha256(embedding)
+        written["tables"] = prepare_tables(out, pieces, embedding, want, emb_stamp=emb)
+    full_hashes = dict((kept or {}).get("full") or {})
+    if full and source.path is not None and ({"dense", "halves"} & set(parts) or "shard_sha256" not in full_hashes):
+        full_hashes["shard_sha256"] = file_sha256(source.path)
+    all_parts = sorted(set(parts) | set((kept or {}).get("parts", ())))
     record = {
         "stamp": want,
-        "parts": sorted(parts),
-        "bytes_written": written,
+        "parts": all_parts,
+        "bytes_written": dict((kept or {}).get("bytes_written") or {}, **written),
+        "embedding": emb if emb is not None else (kept or {}).get("embedding"),
+        "full": full_hashes,
         "sizes": sizes(source.cfg),
         "seconds": round(time.time() - t0, 1),
         "complete": True,
     }
     (out / STAMP_FILE).write_text(json.dumps(record, indent=1))
     logger.info(
-        f"HY4_DFLY2 weights: {sorted(parts)} of the drafter written under {out} in {record['seconds']} s: {written}"
+        f"HY4_DFLY2 weights: {sorted(parts)} of the drafter written under {out} in {record['seconds']} s: {written}; "
+        f"the record holds {all_parts}{' (merged with the conversion there)' if kept else ''}"
     )
     return record
 
@@ -632,17 +796,21 @@ def convert(out, source: Source, want: dict, embedding: torch.Tensor | None = No
 # ---------------------------------------------------------------------------------------------------------------
 # Loading (every loader checks the stamp first)
 # ---------------------------------------------------------------------------------------------------------------
-def load_tables(out, want: dict) -> dict:
-    """{name: BF16 table} of the three token tables."""
-    check(out, want, "tables")
+def load_tables(out, want: dict, embedding: dict | None = None) -> dict:
+    """{name: BF16 table} of the three token tables. ``embedding``: the run's ``embedding_stamp`` of its backbone
+    (None: read by slice from $HY4_HF_MODEL)."""
+    if embedding is None:
+        embedding = embedding_stamp()
+    check(out, want, "tables", embedding=embedding)
     tables = {}
+    dims = want["drafter_config"]["dims"]
     for name in TABLES:
         kept = torch.load(table_path(out, name), weights_only=True)
-        diff = difference(kept.get("stamp"), dict(want, table=name))
+        diff = difference(kept.get("stamp"), dict(want, table=name, embedding=_sampled(embedding)))
         assert not diff, f"{table_path(out, name)}: another table than this run reads: {diff}"
         t = kept["table"]
-        width = want["dims"]["hidden" if name == "fusion" else "correction"]
-        assert t.dtype == torch.bfloat16 and tuple(t.shape) == (want["dims"]["vocab"], width), (name, t.dtype, t.shape)
+        width = dims["hidden" if name == "fusion" else "correction"]
+        assert t.dtype == torch.bfloat16 and tuple(t.shape) == (dims["vocab"], width), (name, t.dtype, t.shape)
         tables[name] = t
     return tables
 
@@ -671,15 +839,57 @@ def load_dense(mesh_device, out, i: int, want: dict):
     return M.load_streams(mesh_device, DRAFT_SLOTS[i], split=SPLIT, root=str(dense_root(out)), dense=True)
 
 
-def run_stamp(source: Source | None = None, config: dict | None = None, embedding: torch.Tensor | None = None):
-    """The stamp this run reads: of the shard it has, the checkpoint config and embedding in $HY4_HF_MODEL (or
-    handed in), and this tree's layout. Refuses a checkpoint that is not tencent/Hy4."""
+def backbone_root(root=None) -> Path | None:
+    """The backbone checkpoint's directory: ``root``, else $HY4_HF_MODEL; None when neither is set."""
+    root = root or os.environ.get("HY4_HF_MODEL")
+    return Path(root) if root else None
+
+
+def read_embedding(root=None) -> torch.Tensor:
+    """The backbone's embed_tokens [vocab, hidden] (BF16), from the shard its index names."""
+    import safetensors
+
+    root = backbone_root(root)
+    assert root is not None, "the backbone's embedding: set HY4_HF_MODEL"
+    name = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"][EMBEDDING]
+    with safetensors.safe_open(str(root / name), framework="pt") as f:
+        return f.get_tensor(EMBEDDING)
+
+
+def run_stamp(
+    source: Source | None = None,
+    drafter_config: dict | None = None,
+    backbone_config: dict | None = None,
+    mechanical: bool = False,
+    backbone: str | Path | None = None,
+) -> dict:
+    """The stamp this run reads: of the shard it has (``source``; default Source.from_shard()), the DRAFTER's
+    config.json (the one beside shard 245, or handed in), the BACKBONE's config.json (``backbone`` / $HY4_HF_MODEL,
+    or handed in; neither: the drafter's directory, the Hy4 configuration) and this tree's layout. The revisions:
+    the backbone's by hub_revision ($HY4_HF_REVISION first), the drafter's by $HY4_DFLY_REVISION, else its
+    directory's record (the backbone's when the two are one directory). Refuses the mechanical configuration
+    unless ``mechanical`` (spec 4.5). Opens no embedding (the tables' embedding is checked by ``check``)."""
     source = source or Source.from_shard()
-    config = config or read_config()
-    assert model_name(config) == MODEL, f"the drafter's files are made for {MODEL}, not {model_name(config)}"
     assert source.path is not None, "the stamp names shard 245: a Source from the shard"
+    drafter_root = source.path.parent
+    if drafter_config is None:
+        drafter_config = read_config(drafter_root)
+    root = backbone_root(backbone)
+    same = root is None or root.resolve() == drafter_root.resolve()
+    if backbone_config is None:
+        backbone_config = drafter_config if same else read_config(root)
+    backbone_revision = hub_revision(drafter_root if root is None else root)
+    drafter_revision = os.environ.get("HY4_DFLY_REVISION") or (
+        backbone_revision if same else hub_revision(drafter_root, env=None)
+    )
     return drafter_stamp(
-        config, shard_stamp(source.path), embedding_stamp(embedding), revision=hub_revision(), cfg=source.cfg
+        drafter_config,
+        shard_stamp(source.path),
+        backbone_config,
+        drafter_revision=drafter_revision,
+        backbone_revision=backbone_revision,
+        cfg=source.cfg,
+        mechanical=mechanical,
     )
 
 
@@ -687,20 +897,30 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--shard", default=None, help=f"shard 245 (default ${SHARD_ENV}, else $HY4_HF_MODEL's index)")
+    ap.add_argument("--backbone", default=None, help="the backbone checkpoint (default $HY4_HF_MODEL)")
     ap.add_argument("--parts", nargs="+", default=list(PARTS), choices=PARTS)
+    ap.add_argument("--mechanical", action="store_true", help="allow the preview's backbone (spec 4.5)")
+    ap.add_argument("--verify", action="store_true", help="recompute the full hashes of what is under --out")
     args = ap.parse_args()
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
     torch.set_num_threads(16)
-    config = read_config()
-    source = Source.from_shard(args.shard, D.Dfly2Config.from_hf(config))
-    embedding = None
-    if "tables" in args.parts:
-        from models.experimental.hy4_preview.fused.projections import prepare as PP
-
-        embedding = PP.checkpoint_tensors([EMBEDDING])[0]
-    want = run_stamp(source, config, embedding)
+    shard = Path(args.shard) if args.shard else find_shard()
+    drafter_config = read_config(shard.parent)
+    source = Source.from_shard(shard, D.Dfly2Config.from_hf(drafter_config))
+    want = run_stamp(source, drafter_config, mechanical=args.mechanical, backbone=args.backbone)
+    if args.verify:
+        record = check(Path(args.out), want)
+        embedding = read_embedding(args.backbone) if "tables" in record.get("parts", ()) else None
+        got = verify(args.out, shard, embedding)
+        print("HY4_DFLY2 verify", json.dumps({k: v[1] == v[0] for k, v in got.items()}), flush=True)
+        return
+    embedding = read_embedding(args.backbone) if "tables" in args.parts else None
     record = convert(args.out, source, want, embedding, args.parts)
-    print("HY4_DFLY2 weights", json.dumps({k: record[k] for k in ("parts", "bytes_written", "seconds")}), flush=True)
+    print(
+        "HY4_DFLY2 weights",
+        json.dumps({k: record[k] for k in ("parts", "bytes_written", "seconds")} | {"stamp": want["configuration"]}),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

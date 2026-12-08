@@ -8,8 +8,11 @@ hidden half of every row behind the HEAD, gathered, scaled by the row's own scal
     mock (the model is built and every program of a pass with the state compiles; L1 reported; nothing runs):
         HY4_MOCK=1 HY4_DM_PACK=1 HY4_IN_SHARDED=1 pytest <this file>::test_state
     board (NOT run without HY4_DFLY2_BOARD=1; preview weights, the drafter's hidden half random unless
-    HY4_DFLY2_WEIGHTS holds converted files):
+    HY4_DFLY2_WEIGHTS holds converted files, with HY4_DFLY_SHARD naming shard 245):
         HY4_DFLY2_BOARD=1 HY4_DF3_LAYERS=78 pytest <this file>
+The meshes (spec 3.4 R6): test_state, test_e1, test_snapshot_copy, test_state_programs build the bench form
+(DecodeModel) on the draft ring (state.worker_l1()); test_survives builds the serving form (PrefillDecodeModel, the
+state attached inside its build) on the DEFAULT ring, as PrefillDecodeModel.open opens it (HY4_RING_EXTRA, unset: 0).
 
 Board proofs (spec WP3):
   test_state          snapshots equal read_selection taken right behind each paired layer's cut (every row, every
@@ -19,7 +22,8 @@ Board proofs (spec WP3):
   test_e1             logits of three passes bit-equal with and without the capture (snapshot copies, RS-stat in the
                       HEAD's site, the keep behind it): the define changes no backbone site
   test_survives       the snapshots and the kept rows bit-equal before and after a prefill pass and KV copies
-                      between two decode passes (the workbench + pool form)
+                      between two decode passes, and the next decode pass at rest (the workbench + pool form; on the
+                      mock: built, a pass with the state compiled, the L1 budget reported)
 
     HY4_DF3_LAYERS (6; 78 for the paired layers 61, 65, 69, 73, 77; fewer: the model's first full-indexer layers
     stand in for them)  HY4_DF3_SPLIT (tp8g4)
@@ -37,7 +41,7 @@ import ttnn
 from models.experimental.hy4_preview.fused.dfly2 import control as C
 from models.experimental.hy4_preview.fused.dfly2 import state as S
 from models.experimental.hy4_preview.fused.dfly2 import weights as WT
-from models.experimental.hy4_preview.fused.model.program import is_mock
+from models.experimental.hy4_preview.fused.model.program import is_mock, worker_l1_size
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MESH = (8, 4)
@@ -46,6 +50,7 @@ SPLIT = os.environ.get("HY4_DF3_SPLIT", "tp8g4")
 EPS = 1e-5
 BOARD = os.environ.get("HY4_DFLY2_BOARD") == "1"
 TRACE_REGION = 64 << 20
+SERVING_SEQ = 16384  # the workbench + pool form's longest conversation in test_survives (two frames)
 # the draft form's ring (state.worker_l1): on the RING_EXTRA ring the keep's 1,600 B a core do not fit beside the
 # model (its first layer program's buffers clash with the keep's go words by 64 B)
 galaxy = pytest.mark.parametrize(
@@ -54,6 +59,16 @@ galaxy = pytest.mark.parametrize(
     indirect=True,
     ids=["8x4"],
 )
+
+
+def _serving_region() -> int:
+    """PrefillDecodeModel.open's trace region for one prefill stack."""
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import trace_region_bytes
+
+    return trace_region_bytes(1)
+
+
+TRACE_REGION_SERVING = _serving_region()
 board_or_mock = pytest.mark.skipif(not (is_mock() or BOARD), reason="mock (HY4_MOCK=1) or HY4_DFLY2_BOARD=1")
 board_only = pytest.mark.skipif(is_mock() or not BOARD, reason="the board only, with HY4_DFLY2_BOARD=1")
 
@@ -63,9 +78,12 @@ def fusion_half(mesh_device, hidden=6144):
     H'' of the real one's size (the device arithmetic does not depend on which)."""
     out = os.environ.get("HY4_DFLY2_WEIGHTS")
     if out and (Path(out) / WT.STAMP_FILE).is_file():
-        want = WT.run_stamp()
+        # (the mechanical configuration: the preview's backbone in $HY4_HF_MODEL, shard 245 by $HY4_DFLY_SHARD; the
+        # Hy4 one when $HY4_HF_MODEL is tencent/Hy4. Tests refuse neither: spec 4.5)
+        source = WT.Source.from_shard()
+        want = WT.run_stamp(source, mechanical=True)
         stream = WT.load_halves(mesh_device, out, want)["fusion_hidden"]
-        return stream, WT.Parts(WT.Source.from_shard()).halves()["fusion_hidden"]
+        return stream, WT.Parts(source).halves()["fusion_hidden"]
     from models.experimental.hy4_preview.fused.projections import program as P
 
     g = torch.Generator().manual_seed(245)
@@ -135,14 +153,19 @@ def test_state(mesh_device):
     bind(model)
     g = torch.Generator().manual_seed(3)
     tokens = [int(v) for v in torch.randint(100, 100_000, (8,), generator=g)]
-    for p in range(3):
-        tokens, seen = run_pass(model, ds, paired, tokens, [p] * 8)
+    from models.experimental.hy4_preview.fused.dfly2.tests import l1_budget as LB
+
+    with LB.ProgramBuffers(tuple(mesh_device.shape)) as buffers:
+        for p in range(3):
+            tokens, seen = run_pass(model, ds, paired, tokens, [p] * 8)
     if is_mock():
+        budget = LB.report(mesh_device, buffers, S.worker_l1())
         logger.info(
             f"HY4_DF3 state {label}: built and compiled on the mock: snapshot copies behind {paired}, RS-stat in the "
             f"HEAD's site, the keep's three programs; L1 tensors {model.st.l1_bytes()} B per core; DRAM a chip "
-            f"{ds.nbytes()}"
+            f"{ds.nbytes()}; the bench form's L1 budget on the draft ring {budget}"
         )
+        assert budget["margin"] >= 0, budget
         return
     ttnn.synchronize_device(mesh_device)
     status = {**model.status(), **{("keep", c): v for c, v in ds.keep.read_status().items()}}
@@ -207,48 +230,137 @@ def test_e1(mesh_device):
     assert all(same)
 
 
-@galaxy
-@board_only
+# The serving form's mesh (spec 3.4 R6 decision 1): PrefillDecodeModel.open opens the DEFAULT ring (HY4_RING_EXTRA
+# unset) with the trace region of one prefill stack; the PrefillDecodeModel form's own L1 tensors (588,608 B a core
+# at 6 layers) do not fit the draft ring, state or no state (the lead's run of 2026-12-08 on the draft ring: 4,096 B
+# over, dfly_b5_state_L6.log).
+SERVING_RING = int(os.environ.get("HY4_RING_EXTRA", "0"))
+serving = pytest.mark.parametrize(
+    "device_params, mesh_device",
+    [
+        (
+            dict(
+                pb.device_params(), trace_region_size=TRACE_REGION_SERVING, worker_l1_size=worker_l1_size(SERVING_RING)
+            ),
+            MESH,
+        )
+    ],
+    indirect=True,
+    ids=["8x4-serving"],
+)
+
+
+def build_serving(mesh_device):
+    """PrefillDecodeModel(dfly=True) in the workbench + pool form with the drafter's state attached INSIDE its build
+    (PrefillDecodeModel.on_decode_built: the state's DRAM in the decode side's range, its L1 writes in the restore's
+    image, the snapshot copies in the captured step). The latent eps is the prefill stack's (None: 1e-6, the
+    mechanical configuration's backbone; spec 4.3 refuses another). On the mock: the workbench's two tensors handed
+    in, no stack. Returns (pdm, ds, paired, L1 a core before / after the state)."""
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+
+    made = {}
+
+    def attach(pdm):
+        model = pdm.dm
+        paired = tuple(l for l in S.PAIRED if l < LAYERS) if LAYERS > max(S.PAIRED) else tuple(model.full[:5])
+        stream, _ = fusion_half(mesh_device)
+        before = model.st.l1_bytes()
+        ds = S.DraftState(model, stream, layers=paired)
+        assert ds.attach() == list(paired), (paired, model.full)
+        made.update(ds=ds, paired=paired, l1=(before, model.st.l1_bytes()))
+
+    kw = dict(layers=LAYERS, max_positions=SERVING_SEQ, dfly=True, keep_logits=True, mlp_split=SPLIT)
+    if is_mock():
+        from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+        from models.experimental.hy4_preview.fused.kv_store import frames as fr
+        from models.experimental.hy4_preview.fused.projections import prepare as PP
+
+        full = sum(PP.is_full(n) for n in range(LAYERS))
+        lat = fr.Kind("latent", LAYERS, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride)
+        idx = fr.Kind("index", full, fr.INDEX.width, fr.INDEX.shard_bytes, 0)
+        kw["stores"] = tuple(
+            kv_device.allocate(mesh_device, fr.Store(kind, 1, SERVING_SEQ // fr.FRAME_TOKENS).geometry, 1)
+            for kind in (lat, idx)
+        )
+        kw["pool_frames"] = 16
+    else:
+        kw["pool_frames"] = "auto"
+    PrefillDecodeModel.on_decode_built = staticmethod(attach)  # (a plain function on the class would bind)
+    try:
+        pdm = PrefillDecodeModel(mesh_device, **kw)
+    finally:
+        PrefillDecodeModel.on_decode_built = None
+    return pdm, made["ds"], made["paired"], made["l1"]
+
+
+@serving
+@board_or_mock
 @pytest.mark.timeout(0)
 def test_survives(mesh_device):
     """R1: the state of a decode pass is intact after a prefill pass in the workbench and KV copies (out of the
-    workbench, inside the pool) before the next decode pass."""
-    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+    workbench, inside the pool) before the next decode pass; on the serving form's mesh (the default ring). On the
+    mock: built and every program of a pass with the state compiled; the L1 budget reported (spec R6)."""
+    from models.experimental.hy4_preview.fused.dfly2.tests import l1_budget as LB
 
-    pdm = PrefillDecodeModel(mesh_device, layers=LAYERS, max_positions=8192, pool_frames="auto", dfly=True,
-                             latent_eps=EPS, keep_logits=True)  # fmt: skip
+    pdm, ds, paired, (l1_model, l1_state) = build_serving(mesh_device)
     model = pdm.dm
-    paired = tuple(l for l in S.PAIRED if l < LAYERS) if LAYERS > max(S.PAIRED) else tuple(model.full[:5])
-    stream, _ = fusion_half(mesh_device)
-    ds = S.DraftState(model, stream, layers=paired)
-    ds.attach()
-    pdm.set_tables([[r] for r in range(8)])
-    for r in range(8):
-        model.bind_row(r, 0)
-    g = torch.Generator().manual_seed(5)
-    tokens = [int(v) for v in torch.randint(100, 100_000, (8,), generator=g)]
-    for p in range(2):
-        tokens, _ = run_pass(model, ds, paired, tokens, [p] * 8)
+    label = f"[{LAYERS} layers, paired {paired}, the serving form on ring extra {SERVING_RING}]"
+    try:
+        assert model.dfly and model.head.rs_stat and model.latent_eps == pdm.stack_latent_eps
+        # every row bound to a conversation of its own: pool frame 1 + r (frame 0 and the copies' frames stay free)
+        pdm.set_tables([[1 + r] for r in range(8)])
+        for r in range(8):
+            model.bind_row(r, 0)
+        g = torch.Generator().manual_seed(5)
+        tokens = [int(v) for v in torch.randint(100, 100_000, (8,), generator=g)]
+        with LB.ProgramBuffers(tuple(mesh_device.shape)) as seen:
+            for p in range(2):
+                tokens, _ = run_pass(model, ds, paired, tokens, [p] * 8)
+        budget = LB.report(mesh_device, seen, worker_l1_size(SERVING_RING))
+        logger.info(
+            f"HY4_DF3 L1 {label}: the decode model {l1_model} B a core, with the drafter's state {l1_state} B; "
+            f"budget {budget}"
+        )
+        if is_mock():
+            assert budget["margin"] >= 0, budget
+            logger.info(f"HY4_DF3 R1 {label}: built and every program of a pass with the state compiled on the mock")
+            return
 
-    def image():
-        ttnn.synchronize_device(mesh_device)
-        snaps = [ttnn.to_torch(t) for i in range(len(paired)) for t in ttnn.get_device_tensors(ds.snapshots.tables[i])]
-        return snaps, ds.keep.read_kept()
+        def image():
+            ttnn.synchronize_device(mesh_device)
+            snaps = [
+                ttnn.to_torch(t) for i in range(len(paired)) for t in ttnn.get_device_tensors(ds.snapshots.tables[i])
+            ]
+            return snaps, ds.keep.read_kept()
 
-    before = image()
-    prompt = [int(v) for v in torch.randint(100, 100_000, (300,), generator=g)]
-    pdm.prefill_bench(prompt, 0, 256)
-    pdm.copy_out([(0, 9)])
-    pdm.copy_pool([(9, 10)])
-    after = image()
-    same_snaps = all(torch.equal(a, b) for a, b in zip(before[0], after[0]))
-    same_kept = torch.equal(before[1], after[1])
-    tokens, _ = run_pass(model, ds, paired, tokens, [2] * 8)
-    logger.info(
-        f"HY4_DF3 R1 [{LAYERS} layers]: across a prefill pass and two KV copies the snapshots are bit-equal "
-        f"{same_snaps}, the kept rows {same_kept}; the next decode pass ran (ids {tokens})"
-    )
-    assert same_snaps and same_kept
+        status = {**model.status(), **{("keep", c): v for c, v in ds.keep.read_status().items()}}
+        assert not status, f"{label}: not at rest: {str(status)[:600]}"
+        before = image()
+        assert any(bool(t.any()) for t in before[0]) and bool(before[1].any()), "the state is empty: nothing to keep"
+        # a prefill pass in the workbench (its frame 0), then the copies: the workbench's frame 0 into pool frame 9 and
+        # pool frame 9 into pool frame 10 (none of them a decode row's)
+        prompt = [int(v) for v in torch.randint(100, 100_000, (300,), generator=g)]
+        pdm.prefill_bench(prompt, 0, 256)
+        pdm.copy_out([(0, 9)])
+        pdm.copy_pool([(9, 10)])
+        after = image()
+        same_snaps = [bool(torch.equal(a, b)) for a, b in zip(before[0], after[0])]
+        same_kept = bool(torch.equal(before[1], after[1]))
+        # the next decode pass on the same rows: the prefill pass wrote over the L1 the frame tables are in
+        # (PrefillDecodeModel marks them stale; DecodeModel.rewrite_tables puts them back, as pdm.decode does)
+        if pdm._tables_stale:
+            pdm.table_s += model.rewrite_tables()
+            pdm._tables_stale = False
+        tokens, _ = run_pass(model, ds, paired, tokens, [2] * 8)
+        status = {**model.status(), **{("keep", c): v for c, v in ds.keep.read_status().items()}}
+        logger.info(
+            f"HY4_DF3 R1 {label}: across a prefill pass and two KV copies the snapshots are bit-equal "
+            f"{all(same_snaps)} ({same_snaps.count(False)} of {len(same_snaps)} chip tables differ), the kept rows "
+            f"{same_kept}; the next decode pass ran (ids {tokens}), status {str(status)[:200] or 'at rest'}"
+        )
+        assert all(same_snaps) and same_kept and not status
+    finally:
+        pdm.close()
 
 
 @galaxy

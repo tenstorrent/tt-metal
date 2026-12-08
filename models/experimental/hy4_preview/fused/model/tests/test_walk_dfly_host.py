@@ -24,7 +24,7 @@ from models.experimental.hy4_preview.fused.mtp import plan as P
 from models.experimental.hy4_preview.fused.model import walk as W
 
 WRONG = 3
-Block = namedtuple("Block", "rows token position drafts want start last src")
+Block = namedtuple("Block", "rows token position drafts want start last src forced", defaults=((),))
 
 
 def text(start, position):
@@ -248,14 +248,14 @@ def serve(wants, schedule, right, prompt=None, faults=None):
         for v, w in zip(live, widths):
             last = chips.last[v["s"]]
             room = last - v["P"] + 1
-            if v["forced"]:
+            if v["forced"]:  # (a prompt-forced block: Block.forced, spec 3.6.4)
                 k = min(w, 1 + len(v["forced"]), room)
-                drafts = tuple(v["forced"][: k - 1])
+                forced = tuple(v["forced"])
             else:
                 k = min(w, room) if v["src"] >= 0 else 1
-                drafts = ()
+                forced = ()
             blocks.append(
-                Block(tuple(range(first, first + k)), v["token"], v["P"], drafts, w - 1, v["s"], last, v["src"])
+                Block(tuple(range(first, first + k)), v["token"], v["P"], (), w - 1, v["s"], last, v["src"], forced)
             )
             for j in range(w):
                 drafter.owner[first + j] = v["s"]
@@ -359,3 +359,34 @@ def test_dfly_loop_falls_back_on_a_pass_it_cannot_explain():
     wd, chips = serve([120, 100], schedule, MIXED, faults={2: "last", 9: "last"})
     c = wd.c
     assert c["faults"] == 2 and c["mismatch"] == c["fallback"] >= 1 and c["device"] > 0, c
+
+
+def test_dfly_prompt_forced_block_commits_the_prompt():
+    """spec 3.6.4: a prompt-forced block (Block.forced) has no accept rule. With a prompt that is NOT the model's own
+    text (the emulated model's ids are WRONG on every row fed off its text), the block commits the prompt's tokens,
+    and the model's id only for the row behind the prompt's last token; nothing is queued ahead behind it; a block
+    that carries host drafts is refused by the walk's driver; the fallback keeps a prompt-forced block whole."""
+    chips = DflyChips()
+    chips.last[100] = 160
+    wd = W.DflyWalkDriver(chips, log=lambda t: None)
+    prompt = tuple(50_000 + 11 * k for k in range(8))  # the tokens at 101 .. 108: none of them the text's
+    assert not any(t == text(100, 101 + k) for k, t in enumerate(prompt))
+    # rows 0 .. 3 at 100 .. 103, the prompt continues behind the block: every token the prompt's
+    b = Block((0, 1, 2, 3), text(100, 100), 100, (), 3, 100, 160, -1, prompt)
+    ((a, tokens, nxt),) = wd.decode_blocks([b], ahead=True)
+    assert (a, tokens, nxt) == (3, prompt[:4], ()) and not wd.in_flight, (a, tokens, wd.c)
+    assert chips.read.fed[:4] == [text(100, 100)] + list(prompt[:3])  # (the rows were fed the prompt's tokens)
+    # the prompt ends inside the block (2 tokens left for 4 rows): its tokens, then the model's id of the last row
+    b = Block((0, 1, 2), prompt[3], 104, (), 3, 100, 160, -1, prompt[4:6])
+    ((a, tokens, _),) = wd.decode_blocks([b], ahead=True)
+    assert a == 2 and tokens == (prompt[4], prompt[5], chips.read.ids[2]) and not wd.in_flight, (a, tokens)
+    assert tokens[-1] == WRONG  # (the emulated model's id behind a prompt that is not its text)
+    assert W.forced_result((7, 8), [1, 2, 3]) == (2, (7, 8, 3)) and W.forced_result((7, 8, 9), [1, 2]) == (1, (7, 8))
+    # host drafts in a walked block: refused (they go in Block.forced)
+    with pytest.raises(AssertionError, match="Block.forced"):  # allow-pytest.raises: the driver's own check, no device
+        wd.decode_blocks([Block((0, 1), 5, 107, (6,), 3, 100, 160, 0)])
+    # the fallback's cut: a prompt-forced block stays whole, a drafted one keeps its first row with no source
+    cut = W.DflyWalkDriver._cut(
+        [Block((0, 1), 5, 107, (), 1, 100, 160, 0, (6, 7)), Block((2, 3), 5, 9, (), 1, 0, 60, 2)]
+    )
+    assert cut[0].forced == (6, 7) and len(cut[0].rows) == 2 and cut[1].rows == (2,) and cut[1].src == -1

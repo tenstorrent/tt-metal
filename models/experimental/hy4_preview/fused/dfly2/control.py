@@ -16,8 +16,13 @@ fp32 tensor bit for bit: fused/dfly2/tests/test_weights_host.py):
     norms, the fusion gate, the sinks: fp32 (runtime parameters)
 
 What it does not model: the device's arithmetic (accumulation order, the multiplier's fidelity), the FP8 pack of the
-latent rows the draft layers append and read, the BF16 of the rows between programs, our picks against the
-reference's (U5). The scalar of the fusion and the correction is either the row's own 1 / RMS (the first form) or
+latent rows the draft layers append and read (WP5's part), the BF16 of the rows between programs (WP5: x, z; WP7:
+A, B, c), the draft head's format (WP7), our picks against the reference's (U5). Spec section 5's ownership table.
+
+WP2's proof against the fp32 reference (spec revision 3, ruling (c)) is ``tensor_bound`` / ``bound_failures``: a
+tensor bound on random inputs (z PCC, c PCC with ``prev`` forced to the reference's ids, no differing id that the
+logit margin does not explain); the free-running fraction of equal ids is reported only (``agreement`` too). The
+id-agreement gate of 95 % is WP9's, on real rows. The scalar of the fusion and the correction is either the row's own 1 / RMS (the first form) or
 one constant (the fallback of spec 3.4; on random rows its figure prices nothing: U15).
 """
 
@@ -177,3 +182,105 @@ def agreement(
         "fusion_constant": fusion_constant,
         "correction_constant": correction_constant,
     }
+
+
+def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()).clamp(min=1e-300))
+
+
+def tensor_bound(
+    model: D.Hy4Dfly2,
+    embedding: torch.Tensor,
+    lm_head: torch.Tensor,
+    blocks: int = 12,
+    anchors=(40, 400),
+    hidden_scale: float = 1.0,
+    seed: int = 0,
+) -> dict:
+    """WP2's proof (spec revision 3, section 6 row WP2; ruling (c)): the control against the fp32 reference on
+    ``blocks`` random blocks as a TENSOR bound, for the control with the row's own scalar ("own") and with one
+    constant for each scalar ("const"; it prices the fallback of 3.4 only on real rows):
+
+        z        PCC of the control's final hidden against the reference's, every block (gate: >= 0.998 each and
+                 >= 0.999 in the mean)
+        c        with ``prev`` FORCED to the reference's ids (draft_block(prev_ids=)), so a slot stays comparable
+                 after an id that differs: PCC of c on every slot (gate: >= 0.997)
+        ids      with prev forced: every slot whose id differs, with the reference's top-1 / top-2 logit gap and the
+                 control's largest logit error on that slot; "unexplained" = those with gap >= 2 x error (gate:
+                 none: such a slot is a format bug)
+        free     the fraction of equal ids when the control runs free (its own drafts as prev): REPORTED, gates
+                 nothing (on random inputs it measures the random head's margins)
+    """
+    cfg = model.cfg
+    n = cfg.num_speculative_tokens
+    control = control_model(model)
+    own = control_folded(model, embedding)
+    g = torch.Generator().manual_seed(seed)
+    inputs = []
+    for _ in range(blocks):
+        anchor = int(torch.randint(anchors[0], anchors[1] + 1, (1,), generator=g))
+        inputs.append((anchor, *random_block(cfg, g, anchor, hidden_scale)))
+    refs, rh, rz = [], [], []
+    for anchor, bonus, hidden, stores, picks in inputs:
+        rec = {}
+        model.draft_block(embedding, lm_head, bonus, hidden, anchor, [s.clone() for s in stores], picks, record=rec)
+        refs.append(rec)
+        rh.append(D.row_scale(hidden[None])[0])
+        rz.append(D.row_scale(rec["z"][1:]))
+    fusion_constant, correction_constant = float(torch.stack(rh).mean()), float(torch.cat(rz).mean())
+    const = control_folded(model, embedding, fusion_constant, correction_constant)
+
+    def run(folded) -> dict:
+        z_pcc, c_pcc, differ, unexplained, free = [], [], [], [], []
+        for (anchor, bonus, hidden, stores, picks), ref in zip(inputs, refs):
+            rec = {}
+            args = (embedding, lm_head, bonus, hidden, anchor)
+            control.draft_block(
+                *args, [s.clone() for s in stores], picks, folded=folded, record=rec, prev_ids=ref["ids"]
+            )
+            z_pcc.append(_pcc(rec["z"], ref["z"]))
+            for s in range(n):
+                c_pcc.append(_pcc(rec["c"][s], ref["c"][s]))
+                if rec["ids"][s] != ref["ids"][s]:
+                    err = float((rec["logits"][s] - ref["logits"][s]).abs().max())
+                    top = ref["logits"][s].topk(2).values
+                    gap = float(top[0] - top[1])
+                    differ.append((len(z_pcc) - 1, s, round(gap, 5), round(err, 5)))
+                    if gap >= 2 * err:
+                        unexplained.append(differ[-1])
+            got = control.draft_block(*args, [s.clone() for s in stores], picks, folded=folded)
+            free.extend(float(a == b) for a, b in zip(got, ref["ids"]))
+        return {
+            "z_pcc_min": min(z_pcc),
+            "z_pcc_mean": sum(z_pcc) / len(z_pcc),
+            "c_pcc_min": min(c_pcc),
+            "c_pcc_mean": sum(c_pcc) / len(c_pcc),
+            "slots": len(c_pcc),
+            "differing": differ,
+            "unexplained": unexplained,
+            "free_equal": sum(free) / len(free),
+        }
+
+    return {
+        "blocks": blocks,
+        "own": run(own),
+        "const": run(const),
+        "fusion_constant": fusion_constant,
+        "correction_constant": correction_constant,
+    }
+
+
+def bound_failures(result: dict, z_min=0.998, z_mean=0.999, c_min=0.997) -> list:
+    """The gates of WP2's proof on ``tensor_bound``'s "own" figures: [] when every one holds."""
+    own, out = result["own"], []
+    if own["z_pcc_min"] < z_min:
+        out.append(f"z PCC min {own['z_pcc_min']:.6f} < {z_min}")
+    if own["z_pcc_mean"] < z_mean:
+        out.append(f"z PCC mean {own['z_pcc_mean']:.6f} < {z_mean}")
+    if own["c_pcc_min"] < c_min:
+        out.append(f"c PCC min (prev forced) {own['c_pcc_min']:.6f} < {c_min}")
+    if own["unexplained"]:
+        out.append(f"ids that differ at a gap >= 2 x the logit error: {own['unexplained']}")
+    return out

@@ -504,12 +504,16 @@ class Hy4Dfly2(nn.Module):
         form: str = "absorbed",
         folded: "Folded | None" = None,
         record: dict | None = None,
+        prev_ids=None,
     ) -> list:
         """The n drafts of one conversation (spec 1.1 to 1.6). bonus: t_a at position ``anchor``; hidden [hidden]:
         the backbone's final normed hidden of the source row (anchor - 1); stores[i]: backbone layer L[i]'s latent
         rows (scratch rows are written into it); picks[i]: layer L[i]'s selection for the source row (positions,
         best first, -1 unused); embedding / lm_head [vocab, hidden]: the backbone's. ``folded``: run the fusion and
-        the correction in the device's form (spec 3.4) instead. ``record`` receives x, indices, layers, z, c, ids."""
+        the correction in the device's form (spec 3.4) instead. ``record`` receives x, indices, layers, z, c, ids
+        and logits [n, vocab]. ``prev_ids`` (a comparison's form, spec WP2's proof): the ids fed as ``prev`` to
+        steps 1 .. n - 1 in place of this drafter's own drafts (step 0 takes the bonus as always), so that the slots
+        of two drafters stay comparable after an id that differs; the drafts returned are still this drafter's."""
         n = self.cfg.num_speculative_tokens if n is None else n
         W = n + 1
         with torch.no_grad():
@@ -521,18 +525,29 @@ class Hy4Dfly2(nn.Module):
                 x = folded.block_input(bonus, hidden, W)
             layers = []
             z = self.forward_layers(x, positions, stores, indices, rope_delta, form, layers)
-            prev, drafts, cs = int(bonus), [], []
+            prev, drafts, cs, logits = int(bonus), [], [], []
             AB = folded.halves(z) if folded is not None else None
             for s in range(n):
                 if folded is None:
                     c = self.correct(z[s + 1 : s + 2], embedding[[prev]])
                 else:
                     c = folded.step(z[s + 1 : s + 2], AB[0][s + 1 : s + 2], AB[1][s + 1 : s + 2], [prev])
-                prev = int(F.linear(c, lm_head.float()).argmax(-1))
-                drafts.append(prev)
+                row = F.linear(c, lm_head.float())
+                drafts.append(int(row.argmax(-1)))
+                prev = drafts[-1] if prev_ids is None else int(prev_ids[s])
                 cs.append(c[0])
+                if record is not None:
+                    logits.append(row[0])
             if record is not None:
-                record.update(x=x, indices=indices, layers=layers, z=z, c=torch.stack(cs) if cs else None, ids=drafts)
+                record.update(
+                    x=x,
+                    indices=indices,
+                    layers=layers,
+                    z=z,
+                    c=torch.stack(cs) if cs else None,
+                    ids=drafts,
+                    logits=torch.stack(logits) if logits else None,
+                )
         return drafts
 
 

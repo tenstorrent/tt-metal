@@ -469,9 +469,14 @@ class DflyWalkDriver(WalkDriver):
     one pass; a block is (rows, token, position, drafts, want, last, src):
       rows     its live rows (consecutive); the layout's rows of the block are rows[0] .. rows[0] + want;
       token    the token at ``position`` (the bonus token: the last the backbone chose, or a prompt's token);
-      drafts   EMPTY for a drafted block: rows 1 .. are DRAFT rows whose tokens the pass makes; a prompt-forced
-               block (the prompt's tail fed by decode passes) gives every later row's token here instead (a block
-               is either all host tokens or a first row + DRAFT rows, never a mix);
+      drafts   EMPTY (a drafted block's rows 1 .. are DRAFT rows whose tokens the pass makes; ``drafts`` keeps a
+               meaning only in DecodeModel._decode_blocks_dfly, the no-walk test form);
+      forced   (optional, default ()) a PROMPT-FORCED block (spec 3.6.4; the prompt's tail fed by decode passes):
+               the prompt's tokens at position + 1 .., at least len(rows) - 1 of them; row j >= 1 feeds forced[j - 1].
+               Such a block has no DRAFT row and no accept rule: accepted = len(rows) - 1, its tokens are plan.py's
+               forced result (forced[j] while there is one, else the model's id of row j); it is never walked by the
+               device, so no pass is queued ahead behind a pass that holds one. (A block is either all host tokens
+               or a first row + DRAFT rows, never a mix.)
       src      the block's source row (the row of the preceding decode pass its drafts start from: that pass's first
                row of the conversation + the drafts accepted there), or -1 / None: no valid state; such a block
                must be one row wide (or prompt-forced).
@@ -534,7 +539,8 @@ class DflyWalkDriver(WalkDriver):
                 )
         self.c["host" if flight["host"] else "device"] += 1
         fed = self._took(got, flight)
-        if ahead and (ahead is True or ahead()):
+        # (no pass queued ahead behind a prompt-forced block: the device's walk would take its tokens for drafts)
+        if ahead and not any(_forced(b) for b in blocks) and (ahead is True or ahead()):
             nxt = dfly_walk(self.page, got.ids, [0] * 16, [NONE] * 16)
             self._ask_drafts(nxt)
             h = self.dev.walk_queue()
@@ -554,7 +560,7 @@ class DflyWalkDriver(WalkDriver):
         row's draft state, so the source row the loop named is no longer what it was (R3: drafts only from the
         immediately preceding decode pass); a prompt-forced block stays as it is (its rows are host tokens). The
         loop gets (0, (the first row's id,), ()) for a cut block, and its next source row is its first row."""
-        return [b if len(b.drafts) else _FirstRow(b) for b in blocks]
+        return [b if _forced(b) else _FirstRow(b) for b in blocks]
 
     def _ask_drafts(self, mirror) -> None:
         self.drafts = None
@@ -609,9 +615,13 @@ class DflyWalkDriver(WalkDriver):
 
     def _block_rows(self, b):
         """[(row, token or None, position, kind)] of a block's live rows, as the host asks for them."""
-        host = (int(b.token),) + tuple(int(v) for v in b.drafts)
-        if len(host) > 1:
-            assert len(host) == len(b.rows), f"a prompt-forced block gives every row's token: {b.rows}, {host}"
+        assert not tuple(
+            getattr(b, "drafts", ()) or ()
+        ), f"rows {b.rows}: the walk's blocks carry no host drafts (a prompt's tokens go in Block.forced, spec 3.6.4)"
+        forced = _forced(b)
+        host = (int(b.token),) + forced[: len(b.rows) - 1]
+        if forced:
+            assert len(forced) >= len(b.rows) - 1, f"a prompt-forced block gives every row's token: {b.rows}, {forced}"
         else:
             assert (
                 len(b.rows) == 1 or self._src(b) != NONE
@@ -703,16 +713,22 @@ class DflyWalkDriver(WalkDriver):
         return WalkDriver._layout(self, [_AsMtp(b) for b in blocks])
 
     def _results(self, blocks, got, ran) -> list:
-        """Per block (accepted, the accepted + 1 committed tokens, ()): a = the leading rows j >= 1 whose fed token
-        equals HEAD's id of row j - 1 (a prompt-forced block's later rows are the host's tokens, compared alike)."""
+        """Per block (accepted, the accepted + 1 committed tokens, ()): a drafted block's a = the leading rows j >= 1
+        whose fed token equals HEAD's id of row j - 1, its tokens HEAD's ids of rows 0 .. a; a prompt-forced block
+        (spec 3.6.4) has no accept rule: a = len(rows) - 1 and its tokens are plan.py's forced result."""
         out = []
         for b in blocks:
-            a = 0
-            while a + 1 < len(b.rows) and ran[b.rows[a + 1]] == int(got.ids[b.rows[a]]):
-                a += 1
+            forced = _forced(b)
+            if forced:
+                a, tokens = forced_result(forced, [int(got.ids[r]) for r in b.rows])
+            else:
+                a = 0
+                while a + 1 < len(b.rows) and ran[b.rows[a + 1]] == int(got.ids[b.rows[a]]):
+                    a += 1
+                tokens = tuple(int(got.ids[r]) for r in b.rows[: a + 1])
             for k in range(int(b.want) + 1):  # (the conversation's committed position from here on)
                 self.floor[int(b.rows[0]) + k] = int(b.position) + a + 1
-            out.append((a, tuple(int(got.ids[r]) for r in b.rows[: a + 1]), ()))
+            out.append((a, tokens, ()))
         return out
 
 
@@ -724,9 +740,23 @@ class _AsMtp:
         self.drafts = (0,) * (len(self.rows) - 1)
 
 
+def _forced(b) -> tuple:
+    """A block's prompt-forced tokens (Block.forced; () for a drafted block)."""
+    return tuple(int(v) for v in (getattr(b, "forced", ()) or ()))
+
+
+def forced_result(forced, ids) -> tuple:
+    """(accepted, tokens) of a prompt-forced block of len(ids) rows (spec 3.6.4; mtp/plan.py verify with forced
+    tokens): every row is right, accepted = rows - 1; the token after row j is forced[j] while the block has one,
+    else ``ids[j]`` (the model's id: only for the last row, when the prompt ended inside the block)."""
+    rows = len(ids)
+    return rows - 1, tuple(int(forced[j]) if j < len(forced) else int(ids[j]) for j in range(rows))
+
+
 class _FirstRow:
     """A drafted block cut to its first row, with no source (DflyWalkDriver._cut)."""
 
     def __init__(self, b):
         self.rows, self.token, self.position, self.drafts = (b.rows[0],), b.token, b.position, ()
+        self.forced = ()
         self.want, self.last, self.src, self.start = b.want, getattr(b, "last", -1), -1, getattr(b, "start", 0)
