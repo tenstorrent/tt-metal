@@ -1,0 +1,5 @@
+# task 1508: the four jobs (leaf job, ML and ML3 clips, 2pL3, 2pLs3 with L4s seed 43)
+ML|570|ex4fl-10-f4-eu-s44-w,ex4fl-10-f4-eu-s44,ex4fl-10-f4-eu-s42,ex4fl-10-f4-eu-s43,ex4fl-10-f3-eu-s44-w,ex4fl-10-f3-eu-s44,ex4fl-10-f3-eu-s42,ex4fl-10-f3-eu-s43
+ML|570|ex4fl-10-f4-eu-s44-w,ex4fl-10-f4-eu-s44,ex4fl-10-f4-eu-s42,ex4fl-10-f4-eu-s43,ex4fl-10-f3-eu-s44-w,ex4fl-10-f3-eu-s44,ex4fl-10-f3-eu-s42,ex4fl-10-f3-eu-s43
+2pL3|570|ex4fl-10-f4r3-2e-s44-w,ex4fl-10-f4r3-2e-s44,ex4fl-10-f4r3-2e-s42,ex4fl-10-f4r3-2e-s43
+2pLs3|570|ex4fl-10-f4r3-2e-s44-w,ex4fl-10-f4r3-2e-s44,ex4fl-10-f4r3-2e-s42,ex4fl-10-f4r3-2e-s43,ex4fl-10-f4-eu-s43

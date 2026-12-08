@@ -69,5 +69,23 @@ first (the Mystic on/off read is the named goal).
 
 ## State
 
-- 05:20 PST layout build started (ttp detach hybrid1508). Nothing submitted to the device yet.
-- Next: scripts (run1508.sh, drive_t1508.py, blx04-submit.sh, chain1508.sh), device-lint, FIRST note, submit job 3.
+- 05:20 PST layout build started (ttp detach hybrid1508); 05:41 PST done, rc 0: /home/smarton/fasth3/data/t1508/h3-layout/v1nm025
+  (66.3 GB, 51 AdaLN linears, worst relative error 8.01e-04), cache folder /home/smarton/fasth3/data/t1508/dit_cache-v1nm025.
+- Scripts written and committed (9a1ef1db4be9): run1508.sh, drive_t1508.py, blx04-submit.sh, chain1508.sh.
+  `run1508.sh <label> check <plan>` passed for ML, 2pL3, 2pLs3; device-lint rc 0 for the three commands; killscan clean.
+- Job order changed from the plan above (the layout was ready before any submit): one chain, steps file round2.steps:
+  1 ML (leaf write), 2 ML (ML + ML3 clips, same plan, kept clips skipped), 3 2pL3, 4 2pLs3 (+ L4s seed 43).
+  ML first: the Mystic on/off read is the named goal. Budget 570 s a step, job limit 600 s. Cap of 4 jobs is in the chain
+  (jobs.count); a leaf job that fails stops the chain (exit 15) with 3 jobs left.
+- 05:46 PST box checks: broker up, device not held; no live stream; host load 45.7 (the leaf job is sensitive to load).
+- Chain: `ttp detach chain1508 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1508/chain1508.sh tt-project/t1508/round2.steps`
+  Files in tt-project/t1508/: round2.state (job ids), round2.log, round2.results, round2.done (exit code), jobs.count, jobs.list.
+  Clips: /home/smarton/fasth3/data/t1508/out/<label>/ (run.log, renders.jsonl, *.yuv).
+- Wait probe: `test -e /home/smarton/fasth3/tt-metal/tt-project/t1508/round2.done`.
+- Next after the chain: read round2.done and round2.results; in each out/<label>/run.log look for the fallback line
+  "low-res first stage does not run for"; then the post steps through fasth3-cpu (adapt tt-project/t1442/post1442.sh,
+  l3rule1442.py, table*.py, bgtable1442.py, look2_1442.py): raw exports, diff videos, rows for R1-R6, looks first,
+  seconds from renders.jsonl (B5), ROWS notes, pairs and per-seed table under private/eros-adapters/round2, VBench through
+  fasth3-score or 'VBench owed', result.json message for chat c3897f6, obligation receipts o408 and o423.
+- Still owed without clips: eyes-42-43 rows table (from ROWS-L3-rule.txt, ROWS-Ls3-rule.txt, VERDICT.txt, crisp.jsonl),
+  sha256 of the upscaler and of v1nm025.safetensors (fasth3-cpu sha256sum), model-card table from tt-project/t1442/CARD.md.
