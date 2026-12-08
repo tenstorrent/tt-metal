@@ -3,7 +3,7 @@
 
 """The seam between the shared prefill runtime and Kimi-K3's own transformer.
 
-`TtPrefillRuntime._build_model` calls `self.MODEL_CLS(...)` with a fixed keyword list. Kimi-K3's
+`TtPrefillRuntime._build_model` constructs `MODEL_CLS` through `_new_model` with a fixed keyword list. Kimi-K3's
 transformer names the model-level knobs it understands and forwards the rest to `TtKimiK3Block` as
 `**block_kwargs`, so a knob added upstream and NOT named here does not fail at the seam -- it
 silently becomes a block argument and raises `TypeError` on the first layer, after mesh bringup and
@@ -13,8 +13,9 @@ weight load. That is a long way to travel for a signature mismatch, and it is on
 `tp_shard_kv` did exactly this: it arrived with GLM-5.3's 2D KV sharding (#51968), after the branch's
 merge-base, and broke every runner construction until it was named.
 
-Hardware-free: this reads the call site's keyword list out of the source and binds it against the two
-signatures. No mesh, no weights, no checkpoint.
+Hardware-free: this records the keywords that reach `MODEL_CLS` from the real build path, reads the
+other call sites' keyword lists out of the source, and binds them against the signatures. No mesh, no
+weights, no checkpoint.
 """
 
 from __future__ import annotations
@@ -70,8 +71,23 @@ def _bind(func, call: ast.Call, *leading) -> None:
 
 
 def _model_cls_kwargs() -> list[str]:
-    """The keywords `_build_model` passes to `MODEL_CLS`."""
-    return [kw.arg for kw in _call_sites("self.MODEL_CLS")[0].keywords]
+    """The keywords Kimi-K3's runtime passes to `MODEL_CLS`, recorded at the constructor.
+
+    `_new_model` forwards its keywords with `**`, so they cannot be read off one call site; the real
+    `_build_model_layers` runs on a bare runtime with a recording `MODEL_CLS` instead, through whatever
+    `_new_model` Kimi-K3 resolves. The source check keeps that the only build path.
+    """
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    _call_sites("self._new_model")
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.config = Mock(mtp_levels=0)
+    runtime.mesh_device = runtime.hf_config = runtime.mtp_predictor = None
+    runtime.MODEL_CLS = Mock()
+    runtime._build_model_layers(None, {})
+    runtime.MODEL_CLS.assert_called_once()
+    assert not runtime.MODEL_CLS.call_args.args, "MODEL_CLS takes keywords only; the test needs updating"
+    return list(runtime.MODEL_CLS.call_args.kwargs)
 
 
 def test_every_runtime_kwarg_binds_to_the_transformer_or_the_block():
