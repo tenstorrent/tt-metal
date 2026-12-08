@@ -20,6 +20,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     get_max_payload_size,
     moe_fabric_payload_size,
 )
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 
 
 def moe_fabric_payload(model_config):
@@ -33,9 +34,11 @@ MODEL_PAYLOAD_CONFIGS = {"kimi_k3_1": KimiK31Config, "glm_5_3": GLM53Config}
 
 
 def model_fabric_payload(variant_name):
-    """The production fabric packet size for `variant_name`, or None (the arch maximum) for a variant without one."""
+    """The production fabric packet size for `variant_name` - the runner's: TtMoe's payload, through
+    moe_impl.moe_block_fabric_payload_size for a model whose MoE is the MoE block - or None (the arch maximum) for a
+    variant without one."""
     config = MODEL_PAYLOAD_CONFIGS.get(variant_name)
-    return moe_fabric_payload(config) if config else None
+    return moe_block_fabric_payload_size(config, moe_fabric_payload(config)) if config else None
 
 
 def fabric2d_device_params(*, fabric_payload_size=None, **overrides) -> dict:

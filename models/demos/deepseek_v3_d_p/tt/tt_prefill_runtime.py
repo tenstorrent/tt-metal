@@ -1071,8 +1071,10 @@ class TtPrefillRuntime:
                     indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
                     **mtp,
                 )
-                if out is not None:
-                    ttnn.deallocate(out)
+                # (an MTP forward returns a list: the activation and its chunk / lookahead ids)
+                for t in out if isinstance(out, (list, tuple)) else [out]:
+                    if t is not None:
+                        ttnn.deallocate(t)
             ttnn.synchronize_device(self.mesh_device)
         finally:
             self._layer_completion_sink = prev_sink

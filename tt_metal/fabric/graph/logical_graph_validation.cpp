@@ -4,9 +4,14 @@
 
 #include "logical_graph_validation.hpp"
 
-#include "logical_graph_lowering.hpp"
+#include <fmt/format.h>
 
+#include "logical_graph_lowering.hpp"
+#include "tt_metal/fabric/builder/router_wiring_rules.hpp"
+
+#include <algorithm>
 #include <map>
+#include <set>
 #include <utility>
 
 #include <tt_stl/assert.hpp>
@@ -120,6 +125,111 @@ void validate(const LogicalGraph& graph, const WiringRules& rules, const Validat
         all += "\n  " + p;
     }
     TT_THROW("fabric graph: {} validation problem(s):{}", problems.size(), all);
+}
+
+void mark_first_level_acks(LogicalGraph& graph, const RouterVcPredicate& first_level_ack) {
+    for (auto& e : graph.edges) {
+        const auto& sender = graph.channels[e.from];
+        e.first_level_ack =
+            e.transport == Transport::Eth && sender.kind == ChannelKind::Sender && first_level_ack(sender.router, sender.vc);
+    }
+}
+
+std::vector<std::string> first_level_ack_problems(
+    const LogicalGraph& graph,
+    const std::vector<bool>& enters_ring,
+    const RouterVcPredicate& runs_bubble_flow_control,
+    const std::function<bool(uint32_t)>& vc_runs_bubble_flow_control) {
+    std::set<std::pair<RouterIndex, uint32_t>> ring_members;  // (router, vc), on the VCs that need the bubble
+    for (const auto& ring : graph.rings) {
+        if (!vc_runs_bubble_flow_control(ring.vc)) {
+            continue;  // a cycle in the channels that no route takes around (VC2 over the wraps)
+        }
+        for (const auto r : ring.members) {
+            ring_members.emplace(r, ring.vc);
+        }
+    }
+    std::vector<std::string> problems;
+    std::map<std::pair<RouterIndex, uint32_t>, bool> setting;  // (router, vc) -> first-level ACKs
+    for (const auto& e : graph.edges) {
+        if (e.transport != Transport::Eth) {
+            continue;  // ACKs come back over the link a packet crossed
+        }
+        const auto& from = graph.channels[e.from];
+        const auto& to = graph.channels[e.to];
+        const auto edge = [&] {
+            return fmt::format(
+                "{} VC{} {} -> {} VC{}",
+                graph.routers[from.router].id,
+                from.vc,
+                channel_name(from),
+                graph.routers[to.router].id,
+                to.vc);
+        };
+        const bool acks = e.first_level_ack;
+        if (acks && to.vc != from.vc) {
+            problems.push_back(fmt::format("{}: first-level ACKs across VCs", edge()));
+        }
+        const bool on_ring = ring_members.contains({from.router, from.vc}) || ring_members.contains({to.router, to.vc});
+        if (!acks && on_ring) {
+            problems.push_back(fmt::format("{}: on a ring without first-level ACKs", edge()));
+        }
+        const bool bubble_check = enters_ring[e.from] && runs_bubble_flow_control(from.router, from.vc);
+        if (!acks && bubble_check && !on_ring) {
+            problems.push_back(fmt::format("{}: the sender's bubble check is on without first-level ACKs", edge()));
+        }
+        for (const auto& [router, vc] : {std::pair{from.router, from.vc}, std::pair{to.router, to.vc}}) {
+            const auto [it, first] = setting.try_emplace({router, vc}, acks);
+            if (!first && it->second != acks) {
+                problems.push_back(fmt::format(
+                    "{} VC{}: its links disagree on first-level ACKs ({}), but a router has one setting per VC",
+                    graph.routers[router].id,
+                    vc,
+                    edge()));
+            }
+        }
+    }
+    return problems;
+}
+
+std::vector<std::string> bubble_flow_control_problems(
+    const LogicalGraph& graph, const std::vector<bool>& enters_ring, const VcPredicate& runs_bubble_flow_control) {
+    std::vector<std::string> problems;
+    std::set<std::pair<RouterIndex, uint32_t>> ring_members;  // (router, vc)
+    for (const auto& ring : graph.rings) {
+        for (const auto r : ring.members) {
+            ring_members.emplace(r, ring.vc);
+        }
+    }
+    for (const auto& e : graph.edges) {
+        const auto& from = graph.channels[e.from];
+        const auto& to = graph.channels[e.to];
+        if (to.vc < from.vc) {
+            problems.push_back(fmt::format(
+                "{} VC{} {} feeds {}'s VC{}: a lower VC",
+                graph.routers[from.router].id,
+                from.vc,
+                channel_name(from),
+                graph.routers[to.router].id,
+                to.vc));
+        }
+        const bool into_ring = from.kind == ChannelKind::Sender && to.kind == ChannelKind::Receiver &&
+                               from.vc == to.vc && runs_bubble_flow_control(from.vc) &&
+                               ring_members.contains({to.router, to.vc});
+        if (!into_ring || enters_ring[e.from]) {
+            continue;
+        }
+        const auto facing = *graph.routers[from.router].port.direction;
+        const bool continues_along_ring = from.from && **from.from == get_opposite_direction(facing);
+        if (!continues_along_ring) {
+            problems.push_back(fmt::format(
+                "{} VC{} {} enters a ring without bubble flow control",
+                graph.routers[from.router].id,
+                from.vc,
+                channel_name(from)));
+        }
+    }
+    return problems;
 }
 
 }  // namespace tt::tt_fabric::graph

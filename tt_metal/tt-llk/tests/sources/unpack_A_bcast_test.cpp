@@ -159,7 +159,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     if (ckernel::unpacker::is_32bit_input(formats.unpack_A_src, formats.unpack_A_dst))
                     {
                         // Blackhole's _llk_unpack_A_ also hands math one SrcB bank per such tile; the datacopy waits for it.
-                        TTI_UNPACR_NOP(SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+                        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
                     }
                 }
 #endif
@@ -216,8 +216,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_eltwise_unary_datacopy_init_wrapper_<copy_type, is_fp32_dest_acc_en, BROADCAST_TYPE, false /*is_int_fpu_en*/, PackMode::Default>(
-            tensor_shape, formats.math);
+        _llk_math_eltwise_unary_datacopy_init_wrapper_<
+            copy_type,
+            is_fp32_dest_acc_en,
+            BROADCAST_TYPE,
+            false /*is_int_fpu_en*/,
+            PackMode::Default,
+            false /*acc_to_dest*/,
+            EXACT_COL_BCAST>(tensor_shape, formats.math);
+        if constexpr (EXACT_COL_BCAST)
+        {
+            // MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
+            math::_configure_copy_zero_flag_state_(formats.math);
+        }
         PROFILER_SYNC();
     }
     {

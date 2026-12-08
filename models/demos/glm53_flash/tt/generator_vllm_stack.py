@@ -133,6 +133,23 @@ DEVICE_TOP_K = _device_top_k()
 # input work (~3-5 ms per step at ISL 128, py-spy 2026-11-10) overlaps the device step instead of adding to it.
 # GLM53_STACK_ASYNC_DECODE=0: every decode reloads its inputs (no async scheduling)
 ASYNC_DECODE = DEVICE_TOP_K > 1 and os.environ.get("GLM53_STACK_ASYNC_DECODE", "1") == "1"
+# GLM53_DEVICE_GRAMMAR (default 0; tt/mk_head.device_grammar): a structured-output row is sampled on device under
+# vLLM's grammar bitmask (vllm-tt-plugin DEVICE_GRAMMAR_CONTRACT.md): decode_forward(defer_device_sampling=True) holds
+# the step, sample_deferred_decode writes the mask into the sampling head (kernels/mk/topk.hpp MK_TOPK_MASK) and runs
+# it. Needs the device sampler (top-K > 1).
+DEVICE_GRAMMAR = DEVICE_TOP_K > 1 and os.environ.get("GLM53_DEVICE_GRAMMAR", "0") == "1"
+
+
+class _DeferredDecode:
+    """a held decode_forward(defer_device_sampling=True): its rows (tokens, start_pos) and reload commands; spec: a
+    held argmax_ids verify (GLM53_SPEC_DEVICE_MASK), its kw also carry the verify's own keywords"""
+
+    __slots__ = ("args", "kw", "spec")
+
+    def __init__(self, args: tuple, kw: dict, spec: bool = False):
+        self.args, self.kw, self.spec = args, kw, bool(spec)
+
+
 # GLM53_STACK_PREFIX=1 (default off): vLLM's automatic prefix caching served from the stack's device snapshot pool
 # (StackPrefixCache) -- the adapter declares supports_prefix_caching and confirms_prefix_cache_hits (the plugin's
 # scheduler trims vLLM's block-hash hit to a position the device holds a snapshot of). Read at import: the plugin
@@ -264,6 +281,33 @@ SPEC = spec_enabled()
 # head (Glm53Generator.spec_samples(); tt/spec_mtp.py head_clone is top-1 today): the adapter refuses to start with the
 # knob on and a greedy verify head -- it would answer sampled rows with the target argmax.
 SPEC_SAMPLED = SPEC and DEVICE_TOP_K > 1 and os.environ.get("GLM53_SPEC_SAMPLED", "0") == "1"
+# GLM53_SPEC_DEVICE_MASK=1 (default off; vllm-tt-plugin #380: SPEC_DECODE_CONTRACT.md 4j, supports_spec_device_mask): a
+# verify whose rows carry a token control (structured output, allowed_token_ids, bad_words, a pending min_tokens) stays an
+# argmax_ids verify. decode_forward(spec_mode="argmax_ids", defer_device_sampling=True) holds it; sample_deferred_decode
+# maps each constrained row's per-column mask onto the verify head's rows (user u's column j = verify row u (K + 1) + j:
+# tt/spec_mtp.py head_clone(mask=True), kernels/mk/topk.hpp MK_TOPK_MASK) and runs ONE device step (never a
+# GLM53_SPEC_STEPS_PER_CALL chain), the verify head's flags cleared behind it: every column draws from the masked target
+# (a greedy row: the masked argmax), the MTP drafts stay unmasked. Needs the sampled verify (GLM53_SPEC_SAMPLED: the plugin
+# requires spec_ids_are_sampled) and the decode head's mask (GLM53_DEVICE_GRAMMAR: a held verify that cannot run as the
+# fused step falls back to the ordinary decode of column 0, masked there).
+SPEC_DEVICE_MASK_ENV = "GLM53_SPEC_DEVICE_MASK"
+
+
+def spec_device_mask_enabled(env=os.environ) -> bool:
+    """supports_spec_device_mask: GLM53_SPEC_DEVICE_MASK=1 on a speculating launch with the sampled verify
+    (GLM53_SPEC_SAMPLED=1) and the device grammar's head mask (GLM53_DEVICE_GRAMMAR=1), on the device sampler. The
+    knobs come from ``env``; the sampler bound is DEVICE_TOP_K, fixed at import (the mesh shape and
+    GLM53_STACK_DEVICE_SAMPLING), as SPEC_SAMPLED and DEVICE_GRAMMAR read it"""
+    return (
+        spec_enabled(env)
+        and DEVICE_TOP_K > 1
+        and env.get("GLM53_SPEC_SAMPLED", "0") == "1"
+        and env.get("GLM53_DEVICE_GRAMMAR", "0") == "1"
+        and env.get(SPEC_DEVICE_MASK_ENV, "0") == "1"
+    )
+
+
+SPEC_DEVICE_MASK = spec_device_mask_enabled()
 
 
 def spec_multi_gate(live, bases, speculable: dict, no_spec, room: bool, *, partial: bool = False, idle=()):
@@ -734,7 +778,10 @@ def spec_plan_for(max_num_seqs: int, requested_k: int, types: dict, env=os.envir
     ``argmax_ids`` only (greedy: sampled rows decode plainly through ``supports_narrow_decode``), the drafter's state
     on device (no hidden feed: the step reads the head's h itself). GLM53_SPEC_STEPS_PER_CALL = M > 1: effective_k =
     M (K + 1) - 1 (num_speculative_tokens must reach it), every k_by_rows cap k -> M (k + 1) - 1, ``fused_sample``
-    only (the verify chains up to M device steps and returns their committed tokens; synchronous scheduling).
+    (the verify chains up to M device steps and returns their committed tokens; synchronous scheduling), and with
+    GLM53_SPEC_DEVICE_MASK (spec_device_mask_enabled) ``argmax_ids`` beside it: the plugin asks for ``fused_sample``
+    where it is offered and for one token-masked ``argmax_ids`` verify (one device step) on a step whose rows carry a
+    token mask.
     GLM53_SPEC_MULTI: the multi-user caps of the BUILD's rows (spec_multi_k_by_rows(K, max_num_seqs, full=build): 8
     live users x 1 draft on the 16-row build under max_num_seqs 8); refused when the primary step's G (K + 1) or
     GLM53_SPEC_MULTI_ALT's G' (K' + 1) verify rows exceed the build, or the build exceeds GLM53_SPEC_MULTI_W (16)."""
@@ -748,6 +795,8 @@ def spec_plan_for(max_num_seqs: int, requested_k: int, types: dict, env=os.envir
         return types["SpecReject"](reason=str(e))
     M = spec_steps_per_call(env)
     Kp, modes = spec_plugin_k(K, M), (("fused_sample",) if M > 1 else ("argmax_ids",))
+    if M > 1 and spec_device_mask_enabled(env):  # (a token-masked verify: one argmax_ids step, never a chain)
+        modes = ("fused_sample", "argmax_ids")
     if M > 1 and env.get(SPEC_ASYNC_ENV, "0") == "1":
         return types["SpecReject"](reason=f"{STEPS_ENV}={M} chains device steps in a synchronous verify only "
                                    f"({SPEC_ASYNC_ENV}=1 defers one step's readback)")  # fmt: skip
@@ -1634,7 +1683,7 @@ class GLM53StackForCausalLM:
         "supports_sample_on_device": True,
         "max_device_top_k": DEVICE_TOP_K,
         "supports_device_penalties": False,
-        "supports_device_grammar": False,
+        "supports_device_grammar": DEVICE_GRAMMAR,
         "supports_async_decode": ASYNC_DECODE,
         "supports_async_spec_decode": SPEC_ASYNC,
         "supports_compact_host_logits": False,
@@ -1649,6 +1698,9 @@ class GLM53StackForCausalLM:
         "spec_requirements": ["device_propose"] if SPEC else [],
         # GLM53_SPEC_SAMPLED: the verify's ids are the device sampler's per-column draws (sampled requests speculate)
         "spec_ids_are_sampled": SPEC_SAMPLED,
+        # GLM53_SPEC_DEVICE_MASK: an argmax_ids verify defers its sampling and draws under the plugin's token mask
+        # (decode_forward(defer_device_sampling=True) + sample_deferred_decode; SPEC_DECODE_CONTRACT.md 4j)
+        "supports_spec_device_mask": SPEC_DEVICE_MASK,
         # MODEL_CAPABILITIES.md: prefill_forward takes next_token_ids (an intermediate chunk's next prompt token) -- the
         # MTP fill of the chunk's last row (mtp_fill_ids)
         "prefill_next_token_ids": SPEC,
@@ -1662,7 +1714,8 @@ class GLM53StackForCausalLM:
     supports_multimodal = False  # vLLM's ``SupportsMultiModal`` flag: text only
 
     def __init__(self, generator, max_batch_size: int, max_seq_len: int, *, source=None, spec: bool | None = None,
-                 spec_async: bool | None = None, max_num_seqs: int | None = None, **vllm_kwargs):  # fmt: skip
+                 spec_async: bool | None = None, max_num_seqs: int | None = None,
+                 spec_device_mask: bool | None = None, **vllm_kwargs):  # fmt: skip
         # ``**vllm_kwargs`` (``vllm_config`` / ``prefix``) is never used: the plugin constructs the adapter through
         # ``initialize_vllm_model``; vLLM >= 0.30's ``is_vllm_model`` wants the keyword accepted (see the shims below)
         self.gen = generator
@@ -1709,6 +1762,21 @@ class GLM53StackForCausalLM:
                 "(Glm53Generator.spec_samples() False: the sampled verify needs GLM53_SPEC_K > 0, the MTP drafter and "
                 "the device sampler's head with top-k > 1)"
             )
+        # GLM53_SPEC_DEVICE_MASK (supports_spec_device_mask, a class declaration): the token-masked verify needs the
+        # sampled verify, a verify head with its own vocab mask (the step the backend builds: Glm53Generator
+        # .spec_token_masks) and the decode head's mask (the fallback's ordinary decode) -- refused here otherwise
+        want = self.spec and (SPEC_DEVICE_MASK if spec_device_mask is None else bool(spec_device_mask))
+        if want and not self.spec_sampled:
+            raise RuntimeError(
+                "GLM53_SPEC_DEVICE_MASK=1 declares supports_spec_device_mask, which needs the sampled verify "
+                "(GLM53_SPEC_SAMPLED=1: spec_ids_are_sampled)"
+            )
+        if want and not (self.gen.spec_token_masks() and bool(getattr(self.gen.backend, "supports_token_mask", False))):
+            raise RuntimeError(
+                "GLM53_SPEC_DEVICE_MASK=1 declares supports_spec_device_mask, but the backend's verify head or decode head "
+                "carries no vocab mask (GLM53_DEVICE_GRAMMAR=1 with the device sampler, GLM53_SPEC_SAMPLED=1)"
+            )
+        self.spec_device_mask = want
         self._spec_active = None  # GLM53_SPEC_MULTI: the group bases of the running speculation (the gate at its entry)
         # GLM53_SPEC_THROUGH_PREFILL: the decoding users speculate past a request mid-prefill (its slot an idle base);
         # _pf_open = the generator slots whose prefill may still be running (a chunk ran and no decode row has carried
@@ -1850,6 +1918,10 @@ class GLM53StackForCausalLM:
             raise RuntimeError(
                 "GLM53_SPEC_SAMPLED=1: the speculative step built with the cache has a greedy verify head"
             )
+        if self.spec_device_mask and not self.gen.spec_token_masks():
+            raise RuntimeError(
+                "GLM53_SPEC_DEVICE_MASK=1: the speculative step built with the cache has no masked verify head"
+            )
         self._alias = list(range(self.max_batch))  # a fresh cache: every generator slot is free
         self._chain = []
         self._pf_open = set()
@@ -1912,6 +1984,10 @@ class GLM53StackForCausalLM:
         """the plugin's prefill (``_prefill_forward``). GLM53_STACK_PREFIX: the call holds the snapshot entry of every
         new request it admits at a hit until it returns (``StackPrefixCache.holding``; the exact split's inner call is
         part of its outer call)"""
+        if self._device_grammar_failed:  # DEVICE_GRAMMAR_CONTRACT.md 2b.5
+            raise RuntimeError("a deferred decode failed earlier on this adapter: no further decode or prefill")
+        if self._deferred is not None:
+            raise RuntimeError("prefill_forward while a deferred decode is pending: sample_deferred_decode it first")
         hold = contextlib.nullcontext()
         if self.prefix is not None and start_pos is not None and not kwargs.get("_exact_inner", False):
             hold = self.prefix.holding(self._hit_rows(tokens, start_pos, empty_slots, kv_cache))
@@ -2126,6 +2202,27 @@ class GLM53StackForCausalLM:
         (model_runner.py:4239-4245)."""
         if "reset_batch" in kwargs:
             raise TypeError("legacy reset_batch keyword: this adapter declares decode_input_update_contract = 1")
+        if self._device_grammar_failed:  # DEVICE_GRAMMAR_CONTRACT.md 2b.5: a failed deferred step poisons the adapter
+            raise RuntimeError("a deferred decode failed earlier on this adapter: no further decode or prefill")
+        if kwargs.pop("defer_device_sampling", False):
+            if kwargs.get("spec_mode") is not None or kwargs.get("num_valid_drafts") is not None:
+                return self._defer_verify(
+                    (tokens, start_pos),
+                    dict(page_table=page_table, kv_cache=kv_cache, enable_trace=enable_trace, slot_remap=slot_remap,
+                         reload_inputs=reload_inputs, reload_page_table=reload_page_table,
+                         reload_sampling_params=reload_sampling_params, reset_sampling_state=reset_sampling_state,
+                         read_from_device=read_from_device),
+                    sampling_params, kwargs,
+                )  # fmt: skip
+            return self._defer_decode(
+                (tokens, start_pos),
+                dict(page_table=page_table, kv_cache=kv_cache, enable_trace=enable_trace, slot_remap=slot_remap,
+                     reload_inputs=reload_inputs, reload_page_table=reload_page_table,
+                     reload_sampling_params=reload_sampling_params, reset_sampling_state=reset_sampling_state),
+                sampling_params, kwargs,
+            )  # fmt: skip
+        if self._deferred is not None:
+            raise RuntimeError("decode_forward while a deferred decode is pending: sample_deferred_decode it first")
         self._spec_settle()
         if kwargs.get("spec_mode") is not None or kwargs.get("num_valid_drafts") is not None:
             if not self.spec:
@@ -2139,7 +2236,8 @@ class GLM53StackForCausalLM:
                 page_table=page_table, kv_cache=kv_cache, enable_trace=enable_trace, sampling_params=sampling_params,
                 slot_remap=slot_remap, reload_page_table=reload_page_table,
                 reload_sampling_params=reload_sampling_params, reset_sampling_state=reset_sampling_state,
-                read_from_device=read_from_device,
+                read_from_device=read_from_device, token_masks=kwargs.get("_verify_masks"),
+                walk_drafts=kwargs.get("_walk_drafts"),
             )  # fmt: skip
         if self.spec:  # an ordinary decode continues every row from its committed state: no speculation under it
             self._spec_stop(self._kv(kv_cache))
@@ -2160,14 +2258,17 @@ class GLM53StackForCausalLM:
                 page_table if reload_page_table else None,
                 enable_trace,
                 read_from_device,
+                token_mask=kwargs.get("token_mask"),
             )
         return self._reload_decode(
             self._kv(kv_cache), tokens, start_pos, page_table, enable_trace, read_from_device, sampling_params,
             slot_remap, reload_page_table, reload_sampling_params, reset_sampling_state,
+            token_mask=kwargs.get("token_mask"),
         )  # fmt: skip
 
     def _reload_decode(self, kv, tokens, start_pos, page_table, enable_trace, read_from_device, sampling_params,
-                       slot_remap, reload_page_table, reload_sampling_params, reset_sampling_state):  # fmt: skip
+                       slot_remap, reload_page_table, reload_sampling_params, reset_sampling_state,
+                       token_mask=None):  # fmt: skip
         """decode_forward's reload step (every input restaged from the host): see decode_forward"""
         tokens = torch.as_tensor(tokens).reshape(-1).to(torch.int64)
         positions = torch.as_tensor(start_pos).reshape(-1).to(torch.int64)
@@ -2193,6 +2294,8 @@ class GLM53StackForCausalLM:
             reload_sampling_params=reload_sampling_params,
             reset_sampling_state=reset_sampling_state,
         )
+        if token_mask:  # GLM53_DEVICE_GRAMMAR: {plugin row: packed words}, constrained for this step only
+            common["token_mask"] = token_mask
         if sampling_params is None:
             logits = self.gen.decode_forward(tokens, positions, sampling_params=None, read_from_device=True, **common)
             self._alias = alias
@@ -2222,19 +2325,27 @@ class GLM53StackForCausalLM:
             return out
         return self.gen.process_decode_output_host(out, is_tokens=True).to(torch.int32)
 
-    def _chain_decode(self, kv, B: int, page_table, enable_trace: bool, read_from_device: bool):
+    def _chain_decode(self, kv, B: int, page_table, enable_trace: bool, read_from_device: bool, token_mask=None):
         """A resident chain step: the last reload step's decode slots (``_chain``; a request mid-prefill holds an active
         generator slot but is not in the plugin's decode batch until a reload adds it) that are still live decode from
         their device-resident token and position (``Glm53Generator.decode_forward(reload_inputs=False, slots=...)``), in
         the generator's slot order. The plugin reads its
         rows in its own order, so the output rows are the alias (plugin row ``i`` = generator slot ``alias[i]``; the
         layout is the last reload step's: a chain step carries no remap); a page-table refresh
-        (``reload_page_table``) is reordered from plugin rows to the live slots the same way."""
+        (``reload_page_table``) is reordered from plugin rows to the live slots the same way, and so is a
+        ``token_mask`` (GLM53_DEVICE_GRAMMAR: plugin row -> its slot's index among the live slots)."""
         b = self.gen._binding(kv)
         live = [s for s in self._chain if b.slots[s].active and not b.slots[s].finished]
         if not live:
             raise ValueError("a resident chain step (reload_inputs=False) without a live decode row from a reload step")
         live.sort()
+        tm = None
+        if token_mask:
+            idx = {s: j for j, s in enumerate(live)}
+            dead = [int(i) for i in token_mask if self._alias[int(i)] not in idx]
+            if dead:
+                raise ValueError(f"token_mask rows {dead} are not live decode rows of this chain step")
+            tm = {idx[self._alias[int(i)]]: w for i, w in token_mask.items()}
         pt = None
         if page_table is not None:
             rows = trim_page_rows(page_table)
@@ -2257,6 +2368,7 @@ class GLM53StackForCausalLM:
             reload_page_table=pt is not None,
             reload_sampling_params=False,
             reset_sampling_state=False,
+            **({"token_mask": tm} if tm else {}),
         )
         order = self._alias[:B]
         if isinstance(out, DecodeOutput):
@@ -2390,7 +2502,7 @@ class GLM53StackForCausalLM:
 
     def _verify(self, tokens, start_pos, *, num_valid_drafts, spec_mode, page_table, kv_cache, enable_trace,
                 sampling_params, slot_remap, reload_page_table, reload_sampling_params, reset_sampling_state,
-                read_from_device=True):  # fmt: skip
+                read_from_device=True, token_masks=None, walk_drafts=None):  # fmt: skip
         """SPEC_DECODE_CONTRACT.md 4a: ``tokens`` / ``start_pos`` ``[B, 1+K]`` (column 0 the committed token, 1..K the
         drafts), ``num_valid_drafts [B]`` -> ``VerifyOutput(argmax_ids)``: the fused step's ``[B, 1+K]`` (return
         column j = the model's choice after column j; the lone row's K + 1 verify argmax ids, padding rows 0) when the
@@ -2398,13 +2510,21 @@ class GLM53StackForCausalLM:
         other live row); else ``[B, 1]`` from an ordinary decode of column 0 (the plugin commits one token per row:
         model_runner trims the drafts to the answered width). ``read_from_device=False`` on a ``spec_async`` adapter
         (the plugin's async verify): the fused step's ids come back as a ``SpecReadback`` (read_decode_output /
-        process_decode_output_host complete it); the fallback's ids are host ids (no read event)."""
+        process_decode_output_host complete it); the fallback's ids are host ids (no read event).
+        GLM53_SPEC_DEVICE_MASK (a held verify sampled by _sample_deferred_verify): token_masks = {plugin row: {column j:
+        packed words}} draws those columns from the masked target -- the fused step runs ONE device step with them on the
+        verify head (Glm53Generator.spec_step(token_mask=): user u's column j = verify row u (K + 1) + j), the fallback
+        masks its column 0 on the decode head; walk_drafts [B] = the walk's draft counts (at most the block's
+        num_valid_drafts): a speculating row whose walk stops before its K drafts stays fused only when its mask at that
+        column forbids the next device draft (the device walk then stops there too: _mask_stops), else the fallback."""
         from models.demos.glm53_flash.tt.vllm_spec import contract_types
 
         if spec_mode not in ("argmax_ids", "fused_sample"):
             raise NotImplementedError(
                 f"spec_mode {spec_mode!r}: the stack adapter verifies in argmax_ids / fused_sample"
             )
+        if (token_masks or walk_drafts is not None) and spec_mode != "argmax_ids":
+            raise ValueError("a token-masked verify is one device step: argmax_ids, never a fused_sample chain")
         kv = self._kv(kv_cache)
         tok = torch.as_tensor(tokens).to(torch.int64)
         pos = torch.as_tensor(start_pos).to(torch.int64)
@@ -2420,7 +2540,16 @@ class GLM53StackForCausalLM:
         alias = self._permuted(slot_remap)
         self._pf_open.difference_update(alias[i] for i in range(B) if int(pos[i, 0]) >= 0)  # (decode rows)
         fused = self._fused_rows if self.spec_multi_capable else self._fused_row  # (GLM53_SPEC_MULTI: every user's row)
-        r = fused(kv, alias, tok, pos, nv)
+        walk = None if walk_drafts is None else torch.as_tensor(walk_drafts).reshape(-1).to(torch.int64)
+        stops = None if walk is None else (lambda i, drafts, v: self._mask_stops(token_masks, i, drafts, v))
+        r = fused(kv, alias, tok, pos, nv, walk=walk, stops=stops)
+        tm = None  # (the fused step's masks by group base)
+        if r is not None and token_masks:
+            base = r if isinstance(r, dict) else {r: 0}
+            off = sorted(set(token_masks) - set(base))
+            if off:  # (a padding row never carries a mask: _verify_masks keeps the live rows only)
+                raise ValueError(f"token-masked rows {off} are not the speculating rows {sorted(base)}")
+            tm = {base[i]: cols for i, cols in token_masks.items()}
         if r is not None:
             rows = trim_page_rows(page_table)[:B] if page_table is not None else None
             if isinstance(r, dict):  # GLM53_SPEC_MULTI: {plugin row: group base} -> the users' rows
@@ -2433,18 +2562,27 @@ class GLM53StackForCausalLM:
             ):  # GLM53_SPEC_STEPS_PER_CALL: up to M device steps, as many as the block holds
                 m = max(1, min(self.spec_steps_per_call, W // (self.gen.spec_k() + 1)))
                 return self._fused_sample_out(self.gen.spec_step_chain(kv, m, page_row=row), r, B, W)
+            mk = {}
+            if tm:  # GLM53_SPEC_DEVICE_MASK: ONE device step under the rows' masks (the verify head's flags cleared)
+                mk = dict(token_mask=tm)
+                self.spec_stats["masked"] = self.spec_stats.get("masked", 0) + 1
             if (
                 self.spec_async and not read_from_device
             ):  # the deferred readback: the record's copy rides behind the step
-                self._spec_pending = rb = SpecReadback(self.gen.spec_step_submit(kv, page_row=row), r, B, W)
+                self._spec_pending = rb = SpecReadback(self.gen.spec_step_submit(kv, page_row=row, **mk), r, B, W)
                 return VerifyOutput(spec_mode="argmax_ids", argmax_ids=rb)
-            return VerifyOutput(spec_mode="argmax_ids", argmax_ids=self._spec_ids(self.gen.spec_step(kv, page_row=row),
-                                                                                  r, B, W))  # fmt: skip
+            return VerifyOutput(spec_mode="argmax_ids", argmax_ids=self._spec_ids(
+                self.gen.spec_step(kv, page_row=row, **mk), r, B, W))  # fmt: skip
         # not the speculating request's block: the ordinary decode of column 0, one committed token per row
+        # (GLM53_SPEC_DEVICE_MASK: each constrained row's column-0 mask on the decode head's sampling)
+        tm0 = {i: cols[0] for i, cols in (token_masks or {}).items() if 0 in cols}
+        if token_masks:
+            self.spec_stats["masked_fallback"] = self.spec_stats.get("masked_fallback", 0) + 1
         self._spec_stop(kv)
         self.spec_stats["fallback"] += 1
         out = self._reload_decode(kv, tok[:, 0], pos[:, 0], page_table, enable_trace, True, sampling_params, slot_remap,
-                                  reload_page_table, reload_sampling_params, reset_sampling_state)  # fmt: skip
+                                  reload_page_table, reload_sampling_params, reset_sampling_state,
+                                  token_mask=tm0 or None)  # fmt: skip
         if isinstance(out, tuple):  # host route: (logits [B, 1, V], None) -> the greedy rows' argmax
             ids = out[0][:, 0, : self.vocab_size].argmax(dim=-1).to(torch.int32)
         else:
@@ -2489,10 +2627,26 @@ class GLM53StackForCausalLM:
             spec_mode="fused_sample", accepted_token_ids=ids, accepted_counts=counts
         )
 
-    def _fused_row(self, kv, alias, tok, pos, nv):
+    @staticmethod
+    def _walks_fused(i: int, drafts: list, K: int, nv, walk, stops) -> int | None:
+        """the block columns 1..v of plugin row i that must hold the device's drafts (v = its num_valid_drafts), or
+        None when the fused step cannot answer the row: all K drafts, with a walk over all of them (walk None: the
+        block's counts); GLM53_SPEC_DEVICE_MASK: a walk of w < K drafts (the scheduler cut a structured row's drafts at
+        its grammar, or the plugin walks it with fewer) when the row's mask at column w forbids device draft w + 1
+        (stops(i, drafts, w)) -- the device's walk, over all K drafts, then stops at or before w as the plugin's does"""
+        v = int(nv[i])
+        w = v if walk is None else int(walk[i])
+        if not 0 <= w <= v <= K:
+            return None
+        if w == K or (stops is not None and w < len(drafts) and stops(i, drafts, w)):
+            return v
+        return None
+
+    def _fused_row(self, kv, alias, tok, pos, nv, walk=None, stops=None):
         """the plugin row of the speculating request when the verify block is exactly its next step (else None): one
         live row, in generator slot 0, column 0 = the step's bonus at the slot's cache length, the K consecutive
-        positions after it, and all K of the drafts the device made"""
+        positions after it, and all K of the drafts the device made (GLM53_SPEC_DEVICE_MASK: the first v of them, the
+        rest padding, when the row's mask stops the walk -- _walks_fused)"""
         b = self.gen._binding(kv)
         sp = getattr(b, "spec", None)
         K = self.gen.spec_k()
@@ -2502,20 +2656,23 @@ class GLM53StackForCausalLM:
             return None
         r = live[0]
         p0 = int(pos[r, 0])
-        if alias[r] != 0 or int(nv[r]) != K or p0 != int(b.slots[0].seq_len) or int(tok[r, 0]) != int(sp["bonus"]):
+        if alias[r] != 0 or p0 != int(b.slots[0].seq_len) or int(tok[r, 0]) != int(sp["bonus"]):
             return None
-        if [int(v) for v in tok[r, 1 : K + 1].tolist()] != [int(v) for v in sp["drafts"]]:
+        v = self._walks_fused(r, [int(x) for x in sp["drafts"]], K, nv, walk, stops)
+        if v is None:
             return None
-        if [int(v) for v in pos[r, : K + 1].tolist()] != list(range(p0, p0 + K + 1)):
+        if [int(x) for x in tok[r, 1 : v + 1].tolist()] != [int(x) for x in sp["drafts"]][:v]:
             return None
-        if any(int(v) >= 0 for v in pos[r, K + 1 :].tolist()):  # (a padded column carries position -1)
+        if [int(x) for x in pos[r, : v + 1].tolist()] != list(range(p0, p0 + v + 1)):
+            return None
+        if any(int(x) >= 0 for x in pos[r, v + 1 :].tolist()):  # (a padded column carries position -1)
             return None
         return r
 
-    def _fused_rows(self, kv, alias, tok, pos, nv):
+    def _fused_rows(self, kv, alias, tok, pos, nv, walk=None, stops=None):
         """GLM53_SPEC_MULTI: {plugin row: group base} when the verify block is exactly the G users' next step (every
         live row a group base's request, all G of them, each _fused_row's conditions against its own bonus / drafts /
-        cache length), else None"""
+        cache length, the drafts as _walks_fused), else None"""
         b = self.gen._binding(kv)
         sp = getattr(b, "spec", None)
         K = self.gen.spec_k()  # (the CURRENT step's: GLM53_SPEC_MULTI_ALT's alternate drafts fewer than the block's
@@ -2529,13 +2686,17 @@ class GLM53StackForCausalLM:
         for i in live:
             g, p0 = alias[i], int(pos[i, 0])
             mine = sp["groups"][g]
-            if int(nv[i]) != K or p0 != int(b.slots[g].seq_len) or int(tok[i, 0]) != int(mine["bonus"]):
+            if p0 != int(b.slots[g].seq_len) or int(tok[i, 0]) != int(mine["bonus"]):
                 return None
-            if [int(v) for v in tok[i, 1 : K + 1].tolist()] != [int(v) for v in mine["drafts"]][:K]:
+            d = [int(x) for x in mine["drafts"]][:K]
+            v = self._walks_fused(i, d, K, nv, walk, stops)
+            if v is None:
                 return None
-            if [int(v) for v in pos[i, : K + 1].tolist()] != list(range(p0, p0 + K + 1)):
+            if [int(x) for x in tok[i, 1 : v + 1].tolist()] != d[:v]:
                 return None
-            if any(int(v) >= 0 for v in pos[i, K + 1 :].tolist()):  # (a padded column carries position -1)
+            if [int(x) for x in pos[i, : v + 1].tolist()] != list(range(p0, p0 + v + 1)):
+                return None
+            if any(int(x) >= 0 for x in pos[i, v + 1 :].tolist()):  # (a padded column carries position -1)
                 return None
             out[i] = g
         return out
@@ -2560,7 +2721,9 @@ class GLM53StackForCausalLM:
                             f"{st['committed'] / max(1, st['fused'] * len(r)):.2f})")  # fmt: skip
             return ids
         ids = torch.zeros(B, W, dtype=torch.int32)
-        ids[r] = torch.tensor([int(v) for v in rec["a"][:W]], dtype=torch.int32)
+        # the step's K + 1 verify ids; a wider block (argmax_ids on a GLM53_SPEC_STEPS_PER_CALL plan) is 0 past them
+        a = [int(v) for v in rec["a"][:W]]
+        ids[r, : len(a)] = torch.tensor(a, dtype=torch.int32)
         self._spec_n = int(rec["n"])
         self.spec_stats["fused"] += 1
         self.spec_stats["committed"] += int(rec["n"]) + 1
@@ -2590,9 +2753,14 @@ class GLM53StackForCausalLM:
         the lone live greedy request in generator slot 0 (the bootstrap's when it is not speculating yet, else the ones
         the last fused step made, which continue exactly its committed block), 0 for every row otherwise (declining
         leaves the speculation: the next step is an ordinary decode, or the plugin's one verify that resolves a
-        multi-token commit, answered by column 0)"""
+        multi-token commit, answered by column 0). A held step (decode_forward(defer_device_sampling=True)) is
+        sampled first: a proposal before it raises."""
         from models.demos.glm53_flash.tt.vllm_spec import PLACEHOLDER_TOKEN_ID, contract_types
 
+        if self._deferred is not None:
+            raise RuntimeError(
+                "propose_draft_tokens while a deferred decode is pending: sample_deferred_decode it first"
+            )
         DraftOutput = contract_types()["DraftOutput"]
         K = int(num_drafts)
         ct = torch.as_tensor(committed_tokens).to(torch.int64)
@@ -2763,6 +2931,200 @@ class GLM53StackForCausalLM:
         self._alias = alias
         return [alias[s] for s in slots]
 
+    # ================================================================================= device grammar
+    # vllm-tt-plugin DEVICE_GRAMMAR_CONTRACT.md: the plugin builds the grammar bitmask after execute_model submitted the
+    # step. The stack's sampling is fused into the decode trace's head program, so instead of the contract's forward-now
+    # / sample-later split (section 2a.1) decode_forward(defer_device_sampling=True) holds the whole step and
+    # sample_deferred_decode runs it with the mask in the head's top-K scan. The plugin submits no other decode before it
+    # consumes the held step, so holding it moves only the step's start, behind the host's mask fill.
+    device_grammar_enabled = False
+    _deferred = None
+    _device_grammar_failed = False
+
+    def enable_device_grammar(self) -> None:
+        """called once at load when supports_device_grammar is declared: enabled when GLM53_DEVICE_GRAMMAR=1 and the
+        backend's sampling head carries the vocab mask, else left disabled (the plugin then keeps host sampling)"""
+        self.device_grammar_enabled = DEVICE_GRAMMAR and bool(getattr(self.gen.backend, "supports_token_mask", False))
+
+    def _defer_decode(self, args: tuple, kw: dict, sampling_params, extra: dict) -> "_DeferredDecode":
+        """decode_forward(defer_device_sampling=True): validate and hold the step (nothing reaches the device, no seed /
+        remap / sampler state changes) until sample_deferred_decode brings the sampling params and the mask. A reload
+        step and a resident chain step (reload_inputs=False, the plugin's plan when the decode layout is unchanged) are
+        both held and run as they were submitted."""
+        if not self.device_grammar_enabled:
+            raise RuntimeError("defer_device_sampling without enable_device_grammar")
+        if self._device_grammar_failed:
+            raise RuntimeError("a deferred decode failed earlier on this adapter; device grammar is disabled")
+        if self._deferred is not None:
+            raise RuntimeError("a second deferred decode while one is pending")
+        if sampling_params is not None:
+            raise ValueError("a deferred decode takes its sampling params at sample_deferred_decode")
+        if extra.get("spec_mode") is not None or extra.get("num_valid_drafts") is not None:
+            raise ValueError("a deferred decode is an ordinary decode (no verify)")
+        self._deferred = _DeferredDecode(args, kw)
+        return self._deferred
+
+    def _defer_verify(self, args: tuple, kw: dict, sampling_params, extra: dict) -> "_DeferredDecode":
+        """decode_forward(spec_mode="argmax_ids", defer_device_sampling=True) (supports_spec_device_mask,
+        SPEC_DECODE_CONTRACT.md 4j): validate and hold the verify -- nothing reaches the device, no alias / slot /
+        speculation state changes -- until sample_deferred_decode brings the step's sampling params, its token mask and
+        the walk's draft counts. At most one held step (a verify or an ordinary decode); a prefill or another decode
+        before it is sampled raises (prefill_forward / decode_forward)."""
+        if not self.spec_device_mask:
+            raise RuntimeError(
+                "defer_device_sampling on a verify: the adapter declares no supports_spec_device_mask "
+                f"({SPEC_DEVICE_MASK_ENV}=1)"
+            )
+        if self._deferred is not None:
+            raise RuntimeError("a second deferred decode while one is pending")
+        if sampling_params is not None:
+            raise ValueError("a token-masked verify takes its sampling params at sample_deferred_decode")
+        if extra.get("spec_mode") != "argmax_ids":
+            raise ValueError(
+                f"a token-masked verify is an argmax_ids verify (one device step), not spec_mode "
+                f"{extra.get('spec_mode')!r}"
+            )
+        if not kw["reload_inputs"]:
+            raise ValueError("a verify reloads its inputs (DECODE_RELOAD_CONTRACT.md: its block is new every step)")
+        tok, pos = (torch.as_tensor(v) for v in args)
+        if tok.dim() != 2 or tuple(pos.shape) != tuple(tok.shape) or int(tok.shape[1]) < 2:
+            raise ValueError(
+                f"a verify block is [B, 1+K] tokens and positions, got {tuple(tok.shape)} / {tuple(pos.shape)}"
+            )
+        nv = extra.get("num_valid_drafts")
+        nv = None if nv is None else torch.as_tensor(nv).reshape(-1).to(torch.int64).clone()
+        if nv is None or int(nv.numel()) != int(tok.shape[0]) or bool(((nv < 0) | (nv > int(tok.shape[1]) - 1)).any()):
+            raise ValueError(
+                f"a verify's num_valid_drafts: one count in [0, {int(tok.shape[1]) - 1}] per block row, got "
+                f"{None if nv is None else nv.tolist()}"
+            )
+        held = dict(kw, spec_mode="argmax_ids", num_valid_drafts=nv)
+        if extra.get("accepted_counts") is not None:
+            held["accepted_counts"] = extra["accepted_counts"]
+        self._deferred = _DeferredDecode(args, held, spec=True)
+        return self._deferred
+
+    def _verify_masks(self, grammar_bitmask, pos: torch.Tensor, walk: torch.Tensor) -> dict:
+        """a held verify's token mask (int32 [rows, 1+K, ceil(V / 32)] over the block's rows and columns, xgrammar's
+        packing: bit t % 32 of word t // 32 allows token t; a column of -1 words constrains nothing; None: no row
+        constrained) -> {plugin row: {column j: words}} for the constrained columns a live row can commit (j <= its
+        walk's draft count; a later column is never read and stays unconstrained). Another dtype / shape / width, or
+        such a column that allows no token, raises."""
+        if grammar_bitmask is None:
+            return {}
+        B, W = (int(v) for v in pos.shape)
+        V = int(self.gen.backend.vocab_size)
+        nw = -(-V // 32)
+        bm = torch.as_tensor(grammar_bitmask)
+        if bm.dtype != torch.int32 or tuple(bm.shape) != (B, W, nw):
+            raise ValueError(
+                f"grammar_bitmask must be int32 [{B}, {W}, {nw}] (the verify block's rows and columns, ceil(V / 32) "
+                f"words), got {bm.dtype} {tuple(bm.shape)}"
+            )
+        bm = bm.to(torch.int64) & 0xFFFFFFFF
+        last = (1 << (V % 32)) - 1 if V % 32 else 0xFFFFFFFF  # (the last word's bits past the vocabulary)
+        out, empty = {}, []
+        for i in range(B):
+            if int(pos[i, 0]) < 0:  # (a padding row commits nothing)
+                continue
+            for j in range(min(int(walk[i]), W - 1) + 1):
+                col = bm[i, j]
+                if bool((col == 0xFFFFFFFF).all()):
+                    continue
+                if not (bool(col[:-1].any()) or int(col[-1]) & last):
+                    empty.append([i, j])
+                    continue
+                out.setdefault(i, {})[j] = col
+        if empty:
+            raise ValueError(f"grammar_bitmask allows no token at (row, column) {empty}")
+        return out
+
+    @staticmethod
+    def _mask_stops(token_masks, i: int, drafts: list, w: int) -> bool:
+        """plugin row i's mask at column w forbids device draft w + 1 (drafts[w]): its masked draw there never equals
+        it, so the device's walk stops at or before column w"""
+        words = (token_masks or {}).get(i, {}).get(w)
+        if words is None:
+            return False
+        d = int(drafts[w])
+        return 0 <= d < 32 * int(words.numel()) and not (int(words[d // 32]) >> (d % 32)) & 1
+
+    def _sample_deferred_verify(self, payload, sampling_params, grammar_bitmask, num_valid_drafts):
+        """sample_deferred_decode of a held verify (SPEC_DECODE_CONTRACT.md 4j): validated before anything runs -- the
+        step's sampling params, the walk's draft counts (num_valid_drafts [rows], at most the submitted ones), the mask
+        (_verify_masks); a refusal latches the adapter as the ordinary deferred decode's does -- then the verify runs
+        as decode_forward(spec_mode="argmax_ids") with the constrained columns: the same answer as an immediate verify
+        (a SpecReadback under GLM53_STACK_VLLM_SPEC_ASYNC with read_from_device=False, else the host ids). Every failure
+        latches (_device_grammar_failed: no further decode or prefill)."""
+        self._deferred = None
+        tokens, start_pos = payload.args
+        kw = dict(payload.kw)
+        try:
+            if sampling_params is None:
+                raise ValueError(
+                    "a token-masked verify samples on the device: sample_deferred_decode needs sampling_params"
+                )
+            sub = kw["num_valid_drafts"]
+            walk = sub
+            if num_valid_drafts is not None:
+                walk = torch.as_tensor(num_valid_drafts).reshape(-1).to(torch.int64)
+                if int(walk.numel()) != int(sub.numel()) or bool(((walk < 0) | (walk > sub)).any()):
+                    raise ValueError(
+                        f"num_valid_drafts {walk.tolist()} at sampling: one count per row in [0, the submitted "
+                        f"{sub.tolist()}]"
+                    )
+            masks = self._verify_masks(grammar_bitmask, torch.as_tensor(start_pos).to(torch.int64), walk)
+            return self.decode_forward(tokens, start_pos, sampling_params=sampling_params, _verify_masks=masks,
+                                       _walk_drafts=walk, **kw)  # fmt: skip
+        except BaseException:
+            self._device_grammar_failed = True
+            raise
+
+    def _grammar_rows(self, grammar_bitmask, rows: int) -> dict:
+        """vLLM's packed grammar bitmask (int32 [rows, ceil(V / 32)], the padded batch in post-remap order; an
+        unconstrained row is all -1) -> {row: words} for the constrained rows; another dtype or width, or a row that
+        allows no token, raises"""
+        if grammar_bitmask is None:
+            return {}
+        bm = torch.as_tensor(grammar_bitmask)
+        nw = -(-int(self.gen.backend.vocab_size) // 32)
+        if bm.dtype != torch.int32 or bm.dim() != 2 or int(bm.shape[1]) != nw:
+            raise ValueError(f"grammar_bitmask must be int32 [rows, {nw}], got {bm.dtype} {tuple(bm.shape)}")
+        bm = bm.to(torch.int64) & 0xFFFFFFFF
+        out = {}
+        for r in range(min(rows, int(bm.shape[0]))):
+            row = bm[r]
+            if bool((row == 0xFFFFFFFF).all()):
+                continue
+            if not bool(row.any()):
+                raise ValueError(f"grammar_bitmask row {r} allows no token")
+            out[r] = row
+        return out
+
+    def sample_deferred_decode(self, payload, sampling_params=None, grammar_bitmask=None, num_valid_drafts=None,
+                               **kw):  # fmt: skip
+        """the held step with its sampling params and grammar mask: returns what decode_forward(sampling_params=...,
+        read_from_device=False) returns (device tokens; read_decode_output / process_decode_output_host read them).
+        A held verify (GLM53_SPEC_DEVICE_MASK): grammar_bitmask int32 [rows, 1+K, ceil(V / 32)] or None,
+        num_valid_drafts [rows] (at most the submitted counts) -> the verify's unread VerifyOutput
+        (_sample_deferred_verify)"""
+        if payload is None or payload is not self._deferred:
+            raise ValueError("sample_deferred_decode: not the pending deferred decode")
+        if payload.spec:
+            return self._sample_deferred_verify(payload, sampling_params, grammar_bitmask, num_valid_drafts)
+        if sampling_params is None:
+            self._device_grammar_failed = True
+            raise ValueError("sample_deferred_decode needs sampling_params")
+        self._deferred = None
+        tokens, start_pos = payload.args
+        try:
+            token_mask = self._grammar_rows(grammar_bitmask, int(torch.as_tensor(tokens).numel()))
+            return self.decode_forward(tokens, start_pos, sampling_params=sampling_params, read_from_device=False,
+                                       token_mask=token_mask or None, **payload.kw)  # fmt: skip
+        except BaseException:
+            self._device_grammar_failed = True
+            raise
+
     def read_decode_output(self, tt_out, async_read: bool = False, sample_rows=None):
         """async_decode.py:1474-1486 (the async read of a ``read_from_device=False`` submission): the generator
         enqueues the copy of the sampled rows behind the step and returns ``(PendingTokens, events)``; the plugin waits
@@ -2803,7 +3165,10 @@ class GLM53StackForCausalLM:
     def release_request(self, slot: int) -> None:
         """model_runner.py:965-983 / 2880: the request in plugin ``slot`` (its CURRENT slot, after every gather)
         finished or was preempted -> ``Glm53Generator.release_slot`` on its generator slot: the slot stops decoding,
-        its page coverage and (sharded pool) physical blocks are released, the backend's release hook runs once."""
+        its page coverage and (sharded pool) physical blocks are released, the backend's release hook runs once. A
+        held step (decode_forward(defer_device_sampling=True)) is sampled first: a release before it raises."""
+        if self._deferred is not None:
+            raise RuntimeError("release_request while a deferred decode is pending: sample_deferred_decode it first")
         if self.kv_cache is None:
             raise RuntimeError("release_request before allocate_kv_cache")
         if not 0 <= int(slot) < self.max_num_seqs:
@@ -3150,9 +3515,10 @@ def declare_multimodal_class(api=None):
             return super().allocate_kv_cache(shape, dtype, num_layers)
 
         def release_request(self, slot: int) -> None:
-            if self.kv_cache is not None and 0 <= int(slot) < self.max_num_seqs:
-                self._mm_failed.discard(self._alias[int(slot)])
-            super().release_request(slot)
+            g = self._alias[int(slot)] if self.kv_cache is not None and 0 <= int(slot) < self.max_num_seqs else None
+            super().release_request(slot)  # (raises before any change while a step is held)
+            if g is not None:
+                self._mm_failed.discard(g)
 
         @classmethod
         def initialize_vllm_model(cls, hf_config, mesh_device, max_batch_size: int, max_seq_len: int, *a, **kw):
