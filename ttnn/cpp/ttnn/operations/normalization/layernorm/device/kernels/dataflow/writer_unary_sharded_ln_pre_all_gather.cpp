@@ -32,8 +32,7 @@ void kernel_main() {
 
 #ifndef USE_WELFORD
     DataflowBuffer dfb_scaler_global_obj(dfb::scaler_global);
-    // Only the all-to-all group combines across cores, so only its build is given the cross-core
-    // scaler; an `if constexpr` would still look the argument up in the other build.
+    // Not `if constexpr`: only the all-to-all build is given scalar_c.
 #ifdef IS_ALLGATHER_WORKER
     {
         const uint32_t scalar_c_bits = get_arg(args::scalar_c);

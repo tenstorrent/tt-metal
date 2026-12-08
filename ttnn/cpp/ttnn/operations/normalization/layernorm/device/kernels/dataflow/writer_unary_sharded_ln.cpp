@@ -100,8 +100,7 @@ void kernel_main() {
         generate_col_mask(dfb_col_mask_obj, block_w, get_arg(args::logical_K), width_shard_tile_start_id);
 #endif
 
-        // Only the all-to-all group combines across cores, so only its build is given the cross-core
-        // scaler; an `if constexpr` would still look the argument up in the other build.
+        // Not `if constexpr`: only the all-to-all build is given scalar_c.
 #ifdef IS_ALLGATHER_WORKER
         {
             const uint32_t scalar_c_bits = get_arg(args::scalar_c);

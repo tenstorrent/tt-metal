@@ -1349,9 +1349,6 @@ void add_kernel_and_work_unit_specs(
     //----------------------------------------------------------------------
     // Reader receivers
     //----------------------------------------------------------------------
-    // Only a receiver that gathers reads named runtime arguments: where its share of the partials
-    // sits and where its walk over the coordinate block starts. A receiver that only waits for the
-    // multicast needs the sender's coordinate pair and nothing else.
     const m2::KernelSpec::RuntimeArgSchema gathering_receiver_schema{
         .runtime_arg_names = {
             "is_last_all_to_all_worker",
@@ -1365,7 +1362,12 @@ void add_kernel_and_work_unit_specs(
         m2::KernelSpec kernel{
             .unique_id = name,
             .source = c.reader_receiver_path,
-            .compile_time_args = reader_receiver_compile_time_args(grid, workers, core_ranges, c, is_all_to_all_worker),
+            // After the all-gather the receiver only waits for the multicast, so the block height is all
+            // it needs and the two receiver groups run the same build.
+            .compile_time_args =
+                readers_gather
+                    ? reader_receiver_compile_time_args(grid, workers, core_ranges, c, is_all_to_all_worker)
+                    : m2::KernelSpec::CompileTimeArgs{{"block_h", c.block_ht}},
             .runtime_arg_schema = gathers ? gathering_receiver_schema : m2::KernelSpec::RuntimeArgSchema{},
             .hw_config = reader_hw,
         };
@@ -1373,9 +1375,7 @@ void add_kernel_and_work_unit_specs(
             kernel.advanced_options.num_runtime_varargs = is_all_to_all_worker ? sender_num_coords : 2;
         }
         add_reader_defines(kernel, c);
-        // The gathering build reads runtime arguments the other is not given, so the distinction has to
-        // be visible to the preprocessor rather than to `if constexpr` alone.
-        if (is_all_to_all_worker) {
+        if (gathers) {
             kernel.compiler_options.defines.emplace("IS_ALLGATHER_WORKER", "1");
         }
         bind_reader_resources(kernel, c, /*is_all_to_all_worker=*/is_all_to_all_worker);
@@ -1645,9 +1645,7 @@ bool CoreIndices::is_all_to_all(const RuntimeArgsContext& ctx) const {
 
 namespace {
 
-// The multicast range this sender covers. The sender is always the first core of the coordinate block
-// it is given (the grid's start core for a 1D multicast, the head of its own row or column otherwise),
-// so it takes no position within the grid: its walk over the block starts at (0, 0).
+// The multicast range this sender covers.
 std::vector<uint32_t> reader_sender_named_values(
     const CoreCoord& core, const RuntimeArgsContext& ctx, const MeshDevice& device) {
     CoreCoord mcast_start, mcast_end;
@@ -1775,8 +1773,7 @@ RunArgsAndWriterVarargs build_run_args(
         ctx.grid.use_mcast && !ctx.core_ranges.all_to_all_workers_except_sender.empty();
     const bool has_not_all_to_all_workers = ctx.workers.num_none_all_to_all_workers > 0;
 
-    // After the all-gather no reader gathers across cores, so the receivers take no arguments (and so
-    // no KernelRunArgs) and the sender takes no coordinate block.
+    // As in add_kernel_and_work_unit_specs: receivers that take no arguments get no KernelRunArgs.
     const bool readers_gather = !config.is_post_all_gather;
 
     m2::ProgramRunArgs run_args;
@@ -1846,16 +1843,6 @@ RunArgsAndWriterVarargs build_run_args(
         m2::AddRuntimeArgsForNode(
             compute.runtime_arg_values, core, {{"num_reduce_tiles_per_block_h", idx.num_reduce_tiles_per_block_h}});
         if (is_all_to_all) {
-            uint32_t num_rows;
-            if (ctx.grid.use_two_stage_reduce) {
-                num_rows = idx.width_index_two_stage == ctx.workers.num_cores_all_to_all_first_stage - 1
-                               ? ctx.workers.num_rows_per_all_to_all_worker_last
-                               : ctx.workers.num_rows_per_all_to_all_worker;
-            } else {
-                num_rows = idx.width_index == ctx.workers.num_cores_all_to_all - 1
-                               ? ctx.workers.num_rows_per_all_to_all_worker_last
-                               : ctx.workers.num_rows_per_all_to_all_worker;
-            }
             const bool is_second_stage_reader =
                 ctx.grid.use_two_stage_reduce && idx.width_index < ctx.workers.num_cores_all_to_all_first_stage;
             m2::AddRuntimeArgsForNode(
@@ -1863,6 +1850,12 @@ RunArgsAndWriterVarargs build_run_args(
                 core,
                 {{"is_second_stage_reader", static_cast<uint32_t>(is_second_stage_reader)}});
             if (!ctx.is_post_all_gather) {
+                const bool is_last_all_to_all_worker =
+                    ctx.grid.use_two_stage_reduce
+                        ? idx.width_index_two_stage == ctx.workers.num_cores_all_to_all_first_stage - 1
+                        : idx.width_index == ctx.workers.num_cores_all_to_all - 1;
+                const uint32_t num_rows = is_last_all_to_all_worker ? ctx.workers.num_rows_per_all_to_all_worker_last
+                                                                    : ctx.workers.num_rows_per_all_to_all_worker;
                 m2::AddRuntimeArgsForNode(
                     compute.runtime_arg_values, core, {{"num_rows_per_all_to_all_worker", num_rows}});
             }
@@ -1928,7 +1921,6 @@ RunArgsAndWriterVarargs build_run_args(
         //------------------------------------------------------------------
         auto& writer = is_all_to_all ? writer_sender : *writer_receiver;
         if (!config.use_welford && is_all_to_all) {
-            // Only the all-to-all group combines across cores, so only it takes the cross-core scaler.
             // A two-stage reduce's second-stage cores have already had the cross-core average applied
             // by the first stage, so they must not apply it again.
             const uint32_t packed_cinv = (ctx.grid.use_two_stage_reduce &&

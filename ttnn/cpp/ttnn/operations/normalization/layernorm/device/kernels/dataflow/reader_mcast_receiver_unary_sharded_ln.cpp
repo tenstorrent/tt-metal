@@ -44,9 +44,8 @@ void kernel_main() {
     // ---------------------------------------------------------------------------
     constexpr auto num_blocks = get_arg(args::num_blocks);
     constexpr auto block_h = get_arg(args::block_h);
-    // The all-to-all group gathers the other cores' partials; the remaining workers only wait for the
-    // multicast. The gathering build reads runtime arguments the other is not given, so the distinction
-    // has to be visible to the preprocessor rather than to `if constexpr` alone.
+    // Only the all-to-all group gathers the other cores' partials and is given runtime arguments, so
+    // everything that gathers is guarded by the preprocessor.
 #ifdef IS_ALLGATHER_WORKER
     constexpr bool is_all_to_all_worker = true;
 #else
@@ -76,13 +75,7 @@ void kernel_main() {
     const bool is_second_stage_reader = get_arg(args::is_second_stage_reader) == 1;
     const uint32_t start_x = get_arg(args::start_x);
     const uint32_t start_y = get_arg(args::start_y);
-#else
-    // Placeholders: every use sits in a gathering branch, which this build discards.
-    constexpr bool is_last_all_to_all_worker = false;
-    constexpr uint32_t all_to_all_tile_offset_bytes = 0;
-    constexpr bool is_second_stage_reader = false;
-    constexpr uint32_t start_x = 0;
-    constexpr uint32_t start_y = 0;
+    const uint32_t num_tiles_to_read = is_last_all_to_all_worker ? num_tiles_per_worker_last : num_tiles_per_worker;
 #endif
 
     // The NOC coordinates of this core's remote peers arrive as a positional block: num_x X
@@ -109,7 +102,6 @@ void kernel_main() {
     Semaphore<> reduce_second_stage_sem(sem::reduce_second_stage);
     const UnicastEndpoint remote_ep;
 
-    const uint32_t num_tiles_to_read = is_last_all_to_all_worker ? num_tiles_per_worker_last : num_tiles_per_worker;
     // RMSNorm only allocates the Var[x] partial buffer; the host skips the E[x] one.
 #ifdef RMSNORM
     DataflowBuffer dfb_partial_size_ref(dfb::ex_partial2);
@@ -133,27 +125,27 @@ void kernel_main() {
     constexpr df::NumNocAddrs num_remote_noc_addrs_second_stage = use_two_stage_reduce ? num_blocks_second_stage : 1;
     df::RemoteNocCoords<num_remote_noc_addrs_first_stage> remote_coords_first_stage{};
     df::RemoteNocCoords<num_remote_noc_addrs_second_stage> remote_coords_second_stage{};
-    if constexpr (is_all_to_all_worker) {
-        if constexpr (use_two_stage_reduce) {
-            df::compute_two_stage_noc_addrs<
-                row_major,
-                num_remote_noc_addrs_first_stage,
-                num_remote_noc_addrs_second_stage>(
-                remote_coords_first_stage,
-                remote_coords_second_stage,
-                in0_remote_noc_x,
-                in0_remote_noc_y,
-                start_x,
-                start_y,
-                num_x,
-                num_y);
-        } else {
-            df::compute_single_stage_noc_addrs<row_major, num_remote_noc_addrs_first_stage>(
-                remote_coords_first_stage, in0_remote_noc_x, in0_remote_noc_y, start_x, start_y, num_x, num_y);
-        }
+#ifdef IS_ALLGATHER_WORKER
+    if constexpr (use_two_stage_reduce) {
+        df::compute_two_stage_noc_addrs<
+            row_major,
+            num_remote_noc_addrs_first_stage,
+            num_remote_noc_addrs_second_stage>(
+            remote_coords_first_stage,
+            remote_coords_second_stage,
+            in0_remote_noc_x,
+            in0_remote_noc_y,
+            start_x,
+            start_y,
+            num_x,
+            num_y);
     } else {
-        remote_coords_first_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
+        df::compute_single_stage_noc_addrs<row_major, num_remote_noc_addrs_first_stage>(
+            remote_coords_first_stage, in0_remote_noc_x, in0_remote_noc_y, start_x, start_y, num_x, num_y);
     }
+#else
+    remote_coords_first_stage[0] = {.x = in0_remote_noc_x[0], .y = in0_remote_noc_y[0]};
+#endif
 
     // ============================================================================
     // Main kernel worker function
@@ -192,7 +184,8 @@ void kernel_main() {
         // buffer, as it will contain the combined results from the first stage.
         // Combined results written to the E[x] buffer.
         // ============================================================================
-        if constexpr (is_all_to_all_worker) {
+#ifdef IS_ALLGATHER_WORKER
+        {
             uint32_t l1_read_addr_ex_par = dfb_partial_obj.get_read_ptr();
             l1_read_addr_ex_par += all_to_all_tile_offset_bytes * num_tiles_scaler;
             uint32_t l1_read_addr_ex = 0;
@@ -304,6 +297,7 @@ void kernel_main() {
                 reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
             }
         }
+#endif
 
         // ============================================================================
         // Receive the multicasted final results into the global buffer
@@ -322,17 +316,17 @@ void kernel_main() {
         dfb_partial_obj.pop_front(static_cast<uint16_t>(block_h * num_tiles_scaler));
 
         // Pop the same count that was waited for, in the same branch, to leave the buffer balanced.
-        if constexpr (is_all_to_all_worker) {
-            if constexpr (use_two_stage_reduce) {
-                if (is_second_stage_reader) {
-                    dfb_ex_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                } else {
-                    dfb_reduce_first_stage_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                }
-            } else {
+#ifdef IS_ALLGATHER_WORKER
+        if constexpr (use_two_stage_reduce) {
+            if (is_second_stage_reader) {
                 dfb_ex_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
+            } else {
+                dfb_reduce_first_stage_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
             }
+        } else {
+            dfb_ex_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
         }
+#endif
     };
 
     // RMSNorm has no mean to reduce, so its buffers are not declared and the call is compiled out.
