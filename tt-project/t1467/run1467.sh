@@ -25,7 +25,9 @@ BOX=${BOX1467:-yyz2-d26u02}; case $BOX in yyz2-d26u02|yyz2-d35u08) ;; *) echo "B
 T=/mnt/raid/smarton/fasth3-dev1452; D=$T/jobs/_run/$TAG
 rsh() { timeout 45 tt-project/harness/bin/ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "$1" < /dev/null; }
 quiet() { case $(date +%M) in ?7|?8|?9) return 0 ;; esac; return 1; }
-stop() { rsh "p=\$(cat $D/jobpid 2> /dev/null); if [ -n \"\$p\" ]; then kill -TERM \$p && echo \"run1467: TERM sent to job pid \$p\"; else touch $D/cancel && echo 'run1467: the job has not started: cancel file written'; fi"; }
+# No signal once the job has its result (the rc file) or its pid is no longer job1467.sh: a TERM that reached the
+# wrapper 2 s after its script had ended made broker job 049 exit 143 (tt-buddy note 1117a7ba1ad70f6c).
+stop() { rsh "if [ -e $D/rc ]; then echo 'run1467: the job has ended (rc file): no signal sent'; exit 0; fi; p=\$(cat $D/jobpid 2> /dev/null); if [ -z \"\$p\" ]; then touch $D/cancel && echo 'run1467: the job has not started: cancel file written'; elif tr '\\0' ' ' < /proc/\$p/cmdline 2> /dev/null | grep -q 'job1467.sh'; then kill -TERM \$p && echo \"run1467: TERM sent to job pid \$p\"; else echo \"run1467: job pid \$p is gone: no signal sent\"; fi"; }
 if [ "$MODE" = stop ]; then stop; exit $?; fi
 case $MODE in build | clip | own) ;; *) echo "mode: clip, build, own or stop"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }

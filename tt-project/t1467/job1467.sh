@@ -17,24 +17,32 @@
 # kill or reset and changes no setting of the box: it reads /proc and writes under /mnt/raid/smarton/fasth3-dev1452
 # (its own HOME, TMPDIR and caches there). Its text goes to the broker's log and to jobs/_run/TAG/log, its exit code
 # to jobs/_run/TAG/rc.
-# Exit: 0 done, 7 stopped on its time (run the same line with a new tag: it goes on), 6 failed, 3 inputs missing,
-# 4 someone else holds the chips, 75 another FastH3 job runs, cancelled or queued too long, 2 bad arguments or not
-# inside a broker job; 129..159 the device command died by a signal (128 + the signal): that code is passed to the
-# broker as it is, so the broker checks the device by its own rules before the next job.
+# Result (jobs/_run/TAG/rc, which run1467.sh reads): 0 done, 7 stopped on its time (run the same line with a new tag: it
+# goes on), 6 failed, 3 inputs missing, 4 someone else holds the chips, 75 another FastH3 job runs, cancelled or queued
+# too long, 2 bad arguments or not inside a broker job; 129..159 the device command died by a signal (128 + the signal).
+# Exit code, which the broker reads: 0 when the command ended in order (result 0 or 7) or nothing was opened (2, 3, 4,
+# 75; a refusal before the job's folder exists leaves no rc file, and run1467.sh then reports 98); 6 and 129..159 go to the broker as they are, so it checks the device by its own rules before the next job.
+# The broker answers a job that did not exit 0 with its health gate, and one that died by a signal with a mesh reset
+# and a full fabric check: on 12-08 a TERM that came 2 s after job 049's script had ended with rc 0 killed this shell
+# (exit 143), and the reset that followed lost a chip (tt-buddy note 1117a7ba1ad70f6c). So a TERM, HUP or INT never
+# ends this shell by itself, and the shell ends what the command left running before it exits.
 set -uo pipefail
 MODE=${1:?clip, build, own or holders}; JOB=${2:?job tag}; BUDGET=${3:-570}; ARG=${4:--}; NA=${5:-0}
 T=/mnt/raid/smarton/fasth3-dev1452; SHA=74d30a3909cd40dedd637b3e458001c13a5e30f0; B=$T/tt-metal-${SHA:0:12}; W=$B
 O=$T/out; R=$O/srvb; J=$T/jobs/$JOB; RUN=$T/jobs/_run/$JOB; U=$T/models/upscaler/upscaler.safetensors
 START=$(date +%s); LOG=/dev/null
 trap '' PIPE
+# inside a broker job even a refusal exits 0 (its reason is in the log): the broker answers another code with its health gate
+inbroker() { grep -q 'ttdev-job-' /proc/self/cgroup 2> /dev/null || [ -n "${TT_DEVICE_MCP_JOB_TAG:-}" ]; }
+bad() { inbroker && exit 0; exit "$1"; }
 both() { tee -a $LOG; }
 say() { echo "job1467 $(TZ=America/Los_Angeles date '+%H:%M:%S PST'): $*" | both; }
-case $MODE in build|clip|own|holders) ;; *) echo "clip, build, own or holders"; exit 2 ;; esac
-case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; exit 2 ;; esac
-case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
-[ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
-case $NA in ''|*[!0-9]*) echo "not-after: a second of the epoch, or 0"; exit 2 ;; esac
-case $(hostname -s) in bh-glx-803-d35u08) CPUL=16-31,48-63 ;; bh-glx-803-d26u02) CPUL=0,3-5,32,35-47 ;; *) echo "this is $(hostname -s), not a lane box"; exit 2 ;; esac
+case $MODE in build|clip|own|holders) ;; *) echo "clip, build, own or holders"; bad 2 ;; esac
+case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; bad 2 ;; esac
+case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; bad 2 ;; esac
+[ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; bad 2; }
+case $NA in ''|*[!0-9]*) echo "not-after: a second of the epoch, or 0"; bad 2 ;; esac
+case $(hostname -s) in bh-glx-803-d35u08) CPUL=16-31,48-63 ;; bh-glx-803-d26u02) CPUL=0,3-5,32,35-47 ;; *) echo "this is $(hostname -s), not a lane box"; bad 2 ;; esac
 
 holders() {  # read only: who has a chip open. Same account: by open file, or a chip tool as the command itself
   # (Quad's CPU-only suite shards carry the tools' names inside long bash -c texts: they hold no chip).
@@ -72,37 +80,70 @@ fi
 if ! grep -q 'ttdev-job-' /proc/self/cgroup 2> /dev/null && [ -z "${TT_DEVICE_MCP_JOB_TAG:-}" ]; then
   echo "job1467: $MODE runs only inside a job of tt-buddy's broker (tt-device-mcp run-bg); nothing started"; exit 2
 fi
-[ "$(id -un)" = smarton ] || { echo "job1467: runs as smarton, this is $(id -un); nothing started"; exit 2; }
-mkdir -p $RUN $O/home $J $T/tmp/job $T/cache/jit $T/cache/dit || exit 3
+[ "$(id -un)" = smarton ] || { echo "job1467: runs as smarton, this is $(id -un); nothing started"; bad 2; }
+mkdir -p $RUN $O/home $J $T/tmp/job $T/cache/jit $T/cache/dit || bad 3
 LOG=$RUN/log
-trap 'r=$?; echo $r > $RUN/rc' EXIT
+# RC is the lane's result (the rc file); the exit code is the broker's (the header says which is which)
+RC=
+trap 'r=$?; echo ${RC:-$r} > $RUN/rc' EXIT
+# A stop signal before the command starts is remembered, while it runs it goes to the command (which ends itself
+# within seconds), after it ended it is ignored: the default action never runs.
+CPID=; TERMED=
+trap 'TERMED=1; [ -z "$CPID" ] || kill -TERM $CPID 2> /dev/null' TERM HUP INT
+refuse() { RC=$1; exit 0; }  # nothing was opened: the code goes to the rc file, the broker gets 0
 echo $$ > $RUN/jobpid
-[ ! -e $RUN/cancel ] || { say "cancelled before its start; nothing opened"; exit 75; }
-[ "$NA" = 0 ] || [ "$START" -le "$NA" ] || { say "it waited in the queue $((START - NA)) s past its start limit: read the box's status files again and send it anew; nothing opened"; exit 75; }
+[ ! -e $RUN/cancel ] || { say "cancelled before its start; nothing opened"; refuse 75; }
+[ "$NA" = 0 ] || [ "$START" -le "$NA" ] || { say "it waited in the queue $((START - NA)) s past its start limit: read the box's status files again and send it anew; nothing opened"; refuse 75; }
 if [ $MODE = own ]; then
-  case $ARG in ''|-|/*|*..*|*[!A-Za-z0-9_./-]*) say "own: SCRIPT is a path under $T/tasks (letters, digits, _ . / -)"; exit 2 ;; esac
-  [ -f $T/tasks/$ARG ] || { say "missing: $T/tasks/$ARG"; exit 3; }
+  case $ARG in ''|-|/*|*..*|*[!A-Za-z0-9_./-]*) say "own: SCRIPT is a path under $T/tasks (letters, digits, _ . / -)"; refuse 2 ;; esac
+  [ -f $T/tasks/$ARG ] || { say "missing: $T/tasks/$ARG"; refuse 3; }
   PLAN=$ARG
 else
   PLAN=$ARG; [ "$PLAN" = - ] && PLAN=ex4fl-10-f4-eu-s44
-  case $PLAN in ''|*[!a-z0-9,-]*) say "plan: tokens of a-z, 0-9 and -, joined by commas"; exit 2 ;; esac
+  case $PLAN in ''|*[!a-z0-9,-]*) say "plan: tokens of a-z, 0-9 and -, joined by commas"; refuse 2 ;; esac
   for f in $T/DONE-eros $T/DONE-venv $T/DONE-check $T/DONE-parts $T/bin/drive1452.py $T/in/cases.json \
     $T/in/frames/ex4-first.png $T/models/v1/v1t.safetensors $T/models/minimax-h3/model_index.json; do
-    [ -e $f ] || { say "missing: $f"; exit 3; }
+    [ -e $f ] || { say "missing: $f"; refuse 3; }
   done
-  [ $MODE != clip ] || [ -e $T/DONE-upscaler ] || { say "missing: the upscaler file (DONE-upscaler)"; exit 3; }
-  mkdir -p $R || exit 3
+  [ $MODE != clip ] || [ -e $T/DONE-upscaler ] || { say "missing: the upscaler file (DONE-upscaler)"; refuse 3; }
+  mkdir -p $R || refuse 3
 fi
 exec 9> $T/job.lock
-flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; exit 75; }
+flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; refuse 75; }
 H=$(holders)
-if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8 | both; exit 4; fi
+if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8 | both; refuse 4; fi
+# The command runs under `timeout`, which makes a process group of its own for it (id $CPID, never this shell's group):
+# what is still in that group after the command ended is the command's, and it is ended before this shell exits, so
+# nothing of the job is left in the broker's scope.
+read -r MYPG < /proc/$$/stat; MYPG=${MYPG##*) }; MYPG=$(set -- $MYPG; echo $3)
+grp_left() {  # the pids still in the command's process group
+  local d s
+  [ -n "$CPID" ] && [ "$CPID" != "$MYPG" ] || return 0
+  for d in /proc/[0-9]*; do
+    read -r s < $d/stat || continue
+    s=${s##*) }; set -- $s
+    [ "${3:-}" != "$CPID" ] || echo ${d#/proc/}
+  done 2> /dev/null
+  return 0
+}
+reap() {  # TERM to each pid left (by pid, never to a process group), KILL to what is still there some seconds later
+  local L p n lim
+  L=$(grp_left); [ -n "$L" ] || return 0
+  say "left by the command: $(for p in $L; do echo "$p $(tr '\0' ' ' < /proc/$p/cmdline 2> /dev/null | cut -c1-70);"; done | tr '\n' ' ')"
+  kill -TERM $L 2> /dev/null
+  lim=$((START + BUDGET - $(date +%s) - 5)); [ $lim -le 8 ] || lim=8
+  for ((n = 0; n < lim; n++)); do sleep 1; L=$(grp_left); [ -n "$L" ] || return 0; done
+  kill -KILL $L 2> /dev/null; sleep 1
+  L=$(grp_left); [ -z "$L" ] || say "still there after KILL: $(echo $L)"
+  return 0
+}
+[ -z "$TERMED" ] || { say "asked to stop before its start; nothing opened"; refuse 75; }
 
 left=$((START + BUDGET - $(date +%s)))
 # the command stops by itself 60 s before the end; TERM 35 s before it, KILL 10 s before it
 if [ $MODE = own ]; then
   say "own job $JOB: budget $BUDGET s, script tasks/$ARG, chips $(ls /dev/tenstorrent | wc -l)"
-  cd $J || exit 3
+  cd $J || refuse 3
   env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=$O/home TMPDIR=$T/tmp/job LANG=C.UTF-8 T1467_T=$T T1467_JOB=$JOB \
     T1467_JOBDIR=$J T1467_DEADLINE=$((START + BUDGET - 60)) taskset -c $CPUL \
     timeout --preserve-status -s TERM -k 25 $((left - 35)) bash $T/tasks/$ARG > $J/run.log 2>&1 9>&- &
@@ -122,8 +163,8 @@ else
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1467_${JOB//-/_}.py
   PY="$T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -p no:cacheprovider"
   say "$MODE job $JOB: budget $BUDGET s, plan $PLAN, upscaler $([ -e $T/DONE-upscaler ] && echo yes || echo 'not yet'), chips $(ls /dev/tenstorrent | wc -l)"
-  cp $T/bin/drive1452.py $DRV || exit 3
-  cd $O || exit 3
+  cp $T/bin/drive1452.py $DRV || refuse 3
+  cd $O || refuse 3
   rm -f $R/stopped $R/done $R/build-stopped $R/build-loaded
   # an earlier job's clip error would count as "nothing missing" in the driver: it moves to that job's folder
   for f in $R/*.error; do [ -e "$f" ] && mv "$f" "$J/$(basename "$f").before"; done
@@ -131,7 +172,7 @@ else
     timeout --preserve-status -s TERM -k 25 $((left - 35)) $PY -sv --timeout=$((left - 12)) "$DRV" -k test_t1422 > $J/run.log 2>&1 9>&- &
 fi
 CPID=$!
-trap 'kill -TERM $CPID 2> /dev/null' TERM HUP INT
+[ -z "$TERMED" ] || kill -TERM $CPID 2> /dev/null  # a stop that came between the check above and the start
 hb=$(date +%s)
 while kill -0 $CPID 2> /dev/null; do
   sleep 2
@@ -140,9 +181,14 @@ while kill -0 $CPID 2> /dev/null; do
   [ $((now - hb)) -lt 60 ] || { hb=$now; say "running $((now - START)) s: $(tail -c 400 $J/run.log 2> /dev/null | tr '\r' '\n' | grep -a . | tail -n 1 | cut -c1-150)"; }
 done
 wait $CPID; prc=$?
-trap - TERM HUP INT
-ends() {  # the box's state after the job, then the exit
+# from here a stop signal is ignored (never back to the default action: that killed job 049 inside ends)
+trap '' TERM HUP INT
+[ -z "$TERMED" ] || say "a stop signal came while the command ran; it was passed on to it"
+ends() {  # nothing left of the command, the box's state after the job, then the exit (result $1; the broker's code by the header)
+  reap
   say "box after: chips $(ls /dev/tenstorrent | wc -l), still open: $(holders | wc -l), load $(cut -d' ' -f1-3 /proc/loadavg), /mnt/raid free $(df -h --output=avail /mnt/raid | tail -n 1 | tr -d ' ')"
+  RC=$1
+  case $1 in 0 | 7) say "result $1, exit 0 to the broker"; exit 0 ;; esac
   exit "$1"
 }
 errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus' $J/run.log | head -n 3 | cut -c1-260 | both; }
