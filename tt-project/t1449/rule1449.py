@@ -167,6 +167,9 @@ def table(pairs):
         ok = all(0.99 <= f[c]["sat"][x] <= 1.01 for c in ("C1", "C1_f0") for x in fr)
         okc = all(0.99 <= f[c]["chroma"][x] <= 1.01 for c in ("C1", "C1_f0") for x in fr)
         print(f"  C1 saturation inside 0.99-1.01: {mark(ok)} (as chroma magnitude: {mark(okc)})")
+        c0 = f["C1_f0"]["chroma"]  # the addendum of 12-07: the clip's own frame 0; 0.98-1.02 at frame 120
+        ok0 = all((0.98 if x == "120" else 0.99) <= c0[x] <= (1.02 if x == "120" else 1.01) for x in fr if x != "0")
+        print(f"  C0 chroma / the clip's own frame 0 (0.99-1.01 to frame 48, 0.98-1.02 at 120): {mark(ok0)}")
         print("  C2 luma - picture: as served " + " ".join(f"{b['C2'][x]:+.2f}" for x in fr) + " | fix "
               + " ".join(f"{f['C2'][x]:+.2f}" for x in fr) + f": {mark(all(abs(f['C2'][x]) <= abs(b['C2'][x]) for x in fr))}")  # fmt: skip
         d3 = [x for x in ("8", "24", "120") if x in f["C3"] and x in b["C3"]]

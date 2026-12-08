@@ -209,3 +209,37 @@ B. Or decide on C1's "against the picture" half: frame 0 is 5 % over the picture
 C. Or land the default-off key as is (108 lines on ltx-rt's tip 9ef37adb150f): land branch from origin/ltx-rt,
    cherry-pick 52bb287080ce and 5a9cd0910ea7, device run of one clip on that head, `ttp checks`, `ttp push`,
    `landed:` note, reply to sulphur (`ttp note --reply e60ec25e985b0916`), `ttp obligation receipt o569`.
+
+## State at 17:10 PST 12-07 (run 5356; newest; read this first): the fix2 job (chain jd) is armed
+Coordinator's decision of 16:55 PST: handoff and picture do not land. One more job with two variants.
+- Rule addendum written about 17:00 PST, before any new clip: line C0 = chroma magnitude against the clip's own
+  frame 0, inside 0.99-1.01 at frames 2, 4, 8, 24, 48 and 0.98-1.02 at frame 120, each of seeds 44/42/43; C1 against
+  the picture stays its own line. A mode holds when C0 and C2-C7 hold on all three seeds and the pan clip shows no new
+  near-copy frame and no hitch above as served's.
+- Code commit cffb31df0ca1 (on 5a9cd0910ea7): `MINIMAX_H3_REFINE_COLOR=frame0` (V1: the refine's own frame 0 kept,
+  frames 1 on get the hand-off's mean plus frame 0's shift) and `frame0-smooth` (V2: what V1 puts back, averaged over
+  `REFINE_COLOR_WINDOW` = 5 latent frames, frame 0 never). CPU tests: 17 passed on the head
+  (run 5356 `out/clip-8.log`); on 5a9cd0910ea7 the new tests fail (ImportError `follow_first_frame`, clip-9.log;
+  AttributeError `REFINE_COLOR_MODES`, clip-11.log).
+- Driver: arms `c0`/`cs` (two passes 8+3 LCM, frame0 / frame0-smooth) and `e0`/`es` (fast 3+1 Euler). `HEAD.sha` =
+  cffb31df0ca1; tree copy /home/smarton/fasth3/data/t1449/tree-cffb31df0ca1. Label `v1th` again (ids do not collide
+  with chain jc's; jc's rows stay in the private folder's rows/ and are the base of every pair).
+- Chain `jd` (max 1 job; the task's 5th of 6): required c0 and cs on seeds 44/42/43 of ex4s-10-f8; optional c0 and cs
+  on the pan clip ex2s-10-f8 s44, then e0 and es on ex4fl-10-f3r1 seeds 44/42/43. Detached 17:08 PST as `jd`
+  (run 5356 `jd.log`, `jd.rc`); it was `pending` behind other FastH3 jobs (709, 711) at 17:09 PST.
+- Row script `after1449b.sh jd <rc>` detached as `after3` (run 5356 `after3.rc`): post on every new .yuv, tables
+  `fix2-two-pass-{c0,cs}.txt` (base as served, job 694), `...-against-handoff.txt` (base handoff), `fix2-motion-*`,
+  `fix2-fast-{e0,es}.txt`, sheets `stills/sheet-fix2-*.png`; the done file is
+  /home/smarton/fasth3/data/t1449/rows/fix2-after.done. rule1449.py's table now prints the C0 line.
+
+## Next (at the wake after `after3`)
+1. Read rows/fix2-*.txt; open the crops (`stills/*-fur3x.png`), the sheets and the over-diff videos before any number.
+2. Post `ROWS erosmax-colour fix2` (at most 3 parts, each under 1,100 characters; du -sh of the data folder; seconds
+   from job jd's log only, with the reconcile line; handoff and TT Console rows beside). Delete the .yuv of out/v1th.
+3. A mode that holds C0, C2-C7 on three seeds and the pan clip: default on for the ErosMax cells that hold (per-weights
+   default in policy.py, the key stays the off switch), CPU tests, a short device job on that exact head (the task's
+   6th and last job), the ponytail lane on the exact head, `ttp checks --target origin/ltx-rt`, a `-land` branch from
+   origin/ltx-rt with the code commits (52bb287080ce, 5a9cd0910ea7, cffb31df0ca1, the default-on one), `ttp push`,
+   the `landed:` note, one note to sulphur (reply to e60ec25e985b0916, ending [Authored by AI]), o569 receipt.
+   A small miss I would recommend: rows and the recommendation; the coordinator decides. Neither: rows, no landing.
+4. ponytail.json of run 5356 names the old head (stale); checks ended unrun (head replaced): both again on the final head.

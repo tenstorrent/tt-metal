@@ -186,6 +186,10 @@ ARMS = {
     "cp": "lcm",
     "eh": "euler",
     "ep": "euler",
+    "c0": "lcm",  # fix2 arms (the coordinator, 16:55 PST 12-07): frame0 and frame0-smooth
+    "cs": "lcm",
+    "e0": "euler",
+    "es": "euler",
 }  # task 1449; task 1324: one pass at full size under LCM; one pass at 1120x640
 TWO = (
     "2i",
@@ -215,6 +219,10 @@ TWO = (
     "cp",
     "eh",
     "ep",
+    "c0",
+    "cs",
+    "e0",
+    "es",
 )
 SMALL = (
     "se",
@@ -231,7 +239,16 @@ DENOISE_OF = {
     "2c": "0.2",
     "2g": "0.4",
 }  # the refine's denoise (policy: above 0 and at most 0.5; 0.3 when unset)
-COLOR_OF = {"ch": "handoff", "cp": "picture", "eh": "handoff", "ep": "picture"}  # MINIMAX_H3_REFINE_COLOR
+COLOR_OF = {  # MINIMAX_H3_REFINE_COLOR
+    "ch": "handoff",
+    "cp": "picture",
+    "eh": "handoff",
+    "ep": "picture",
+    "c0": "frame0",
+    "cs": "frame0-smooth",
+    "e0": "frame0",
+    "es": "frame0-smooth",
+}
 STEPS_OF = {"2t": 12}  # the small pass's forwards, whatever the token's f<n> says
 HALF_LATENT = (24, 42)  # the small pass at 1/2 size, 672x384
 # task 1449 (colour): 2x = 2p and 2n = 2e, each with the extra decodes below; 2c, 2g = refine denoise 0.2, 0.4;
