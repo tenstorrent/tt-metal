@@ -277,3 +277,7 @@ Left, in this order:
 3. `ttp note "landed: <sha> ..."`; `ttp note --reply e60ec25e985b0916 "... [Authored by AI]"` (commit, key
    `MINIMAX_H3_REFINE_COLOR`, off value `off`, rows, both known misses, the line (i) miss).
 4. result.json with all ten cells; `ttp obligation receipt o569`.
+
+State at 00:52 PST 12-08: chain `jh` launched 00:47 PST, blx04 job 015 (label hffml, the HyperFlow clip on fa1194d1e2ca).
+Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`. Next: `python scratch/comparehf1482.py`
+(equal: go to the push, step 2 above; GitHub ls-remote was still refused at 00:47 PST, rc 128). Jobs that ran: 4 of cap 6.
