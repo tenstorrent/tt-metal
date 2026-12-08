@@ -147,3 +147,21 @@ Budget: about $39 of $60 was spent by 08:30 PST 12-07. Each tool call costs $1.5
   post1438.sh about 15 min more. Cap of the `all` wait 18:00 PST (1796695200).
 - Next step: unchanged, "Next step at the wake after go1438 ended" above (ROWS.txt R3 lines, sheet-forwards, note
   ROWS held-ref (2/2), box clean-up, change #7830 closed, Quad told, o569 receipt, result.json with `message`).
+
+## Added 17:00 PST 12-07 (run 5365: R3 read, box left, task ends)
+- Watcher watch1438e ended rc 0 (16:51 PST 12-07): all four x0 decodes fetched, post1438.sh wrote the final ROWS.txt.
+  Every .pt and .yuv on the box had the sha256 of blx04's copy before anything was removed.
+- R3 (ROWS.txt, per forward, the reference's own x0 decodes): held % W / M after forward 1: 1.8 / 1.8; 2: 5.5 / 6.1;
+  3: 6.1 / 8.5; 4: 8.5 / 9.8 (x0-f4.yuv is ref.yuv, same sha256). Of the finished clip's held frames (W 14, M 16) the
+  decode holds 3 / 1 after forward 1, 9 / 9 after 2, 10 / 14 after 3. By RULE.txt the fault enters at forward 2 of 4.
+  sheet-forwards-63-75.jpg agrees: no 4-frame rhythm after forward 1; after forward 2 the steps at frames 63, 67, 71
+  are 1.1, 1.3, 2.1 against 4-15 between. Note `ROWS held-ref (2/2)` posted (1,089 characters).
+- Another clip, named as such: task #1432 first saw the held step after forward 3 of 4 on a 10 s device clip.
+- Box: `/home/smarton/fasth3-ref1438` (76 G) removed from yyz2-c28u08 at 16:58 PST 12-07 after the checks (no process
+  of ours, `ttp occupancy --step test` free); also the empty `~/.local/share/uv` lock file and folders our `uv venv`
+  had made at 09:09 PST. Sulphur's seed-9583.sh rsync ran there and was not touched. Change #7830 closed; Quad told
+  (note queued as 5f245f11be3e03ae).
+- Kept on blx04 for a later read against device latents: `/home/smarton/fasth3/data/t1438/ref-fetch/` (final-latents.pt,
+  forward00-03.pt, x0-f1..4.pt, the .yuv files, box-rest/ with the start noise and logs); change #7811 (ends 12-21)
+  covers the folder.
+- o569 receipt filed; result.json of run 5365 carries the chat answer. Nothing is left to do in this task.
