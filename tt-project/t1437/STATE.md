@@ -61,7 +61,8 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   adds the largest whole-frame change rows), crops1437.py (importable), so1437.py (S | O | difference sheets),
   tag1437.py (start picture | clips for any window), pair1437.py, bfenc1437.sh (encode on the box).
 - watch1437.sh: run 5246's copy was stopped (`ttp detach --stop`), the fixed one STARTED 16:17 by run 5350
-  (`ttp detach --check tt-project/state/runs/5350/watch1437.rc`; probe1437.sh names the run as WRUN; state in
+  (job watch1437b: `ttp detach --check tt-project/state/runs/5350/watch1437b.rc`; probe1437.sh names the run as
+  WRUN; its 110-minute `ttp obligation` call had the wrong argument order since 09:33 and is fixed; state in
   /home/smarton/fasth3/data/t1437/state). It looks at the box every 5 minutes; at DONE it encodes there, copies the
   clip to data/t1437/ref/mystic-s44/, runs post1437.sh and writes state/FINAL; state/WAKE on FAILED, YIELD, a gone
   driver or no ssh for 90 minutes.

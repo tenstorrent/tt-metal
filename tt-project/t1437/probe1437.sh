@@ -7,7 +7,7 @@
 # Prints one line naming the wait (the same line while it waits); progress goes to $S/probe.txt (not tracked).
 ROOT=/home/smarton/fasth3/tt-metal; S=/home/smarton/fasth3/data/t1437/state; mkdir -p "$S" 2>/dev/null
 BOX=yyz2-d26u02; W="t1437 waits on the Mystic reference render on $BOX"
-# WRUN: the run whose detached watcher is live. $S/since: ISO time of the driver's last restart on the box; FAILED and YIELD
+# WRUN: the run whose detached watcher (job watch1437b) is live. $S/since: ISO time of the driver's last restart on the box; FAILED and YIELD
 # rows older than it are history, and the stall clock starts there (the guard's row reads "YIELD:", with a colon).
 WRUN=5350; SINCE=$(cat "$S/since" 2>/dev/null || echo 0)
 if [ "${1:-render}" = twins ]; then
@@ -20,7 +20,7 @@ if [ "${1:-render}" = final ]; then
   # copies the clip and measures it. Exit 0 once it wrote FINAL or WAKE, or it is gone, or it has not seen the box for
   # 100 minutes; 1 while it runs. No ssh from this mode (the watcher's last look is in $S/results.txt and rows.txt).
   for k in FINAL WAKE; do [ -e "$S/$k" ] && { echo "t1437: the watcher wrote $k: $(head -c 200 "$S/$k")"; exit 0; }; done
-  "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/$WRUN/watch1437.rc" > /dev/null 2>&1; t=$?
+  "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/$WRUN/watch1437b.rc" > /dev/null 2>&1; t=$?
   [ "$t" = 1 ] || { echo "t1437: the watcher is gone without FINAL or WAKE (detach check $t)"; exit 0; }
   seen=$(cat "$S/box.seen" 2>/dev/null || echo 0); now=$(date +%s)
   [ $((now - seen)) -lt 6000 ] || { echo "t1437: the watcher has not seen $BOX for $(( (now - seen) / 60 )) minutes"; exit 0; }
