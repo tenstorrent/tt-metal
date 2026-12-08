@@ -166,22 +166,16 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         cache_format = self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format)
         need = stage_dram(hf_config, params, cache_format, dram.count)
         users = self.kv_cache_slots(params)
-        if need.need(users) > dram.bytes_per_bank:
-            mib = lambda n: f"{n / 2**20:.0f} MiB"  # noqa: E731
-            raise ValueError(
-                f"{what}: layers [{params.first_layer_idx}, {last_layer}) at a {params.max_seq_len}-token window with "
-                f"{users} user slot(s) need {mib(need.need(users))} per DRAM bank (weights {mib(need.weights)}, KV "
-                f"{mib(need.kv_per_user)} a user, runtime buffers {mib(need.runtime)}, forward headroom "
-                f"{mib(need.transient)}); a bank holds {mib(dram.bytes_per_bank)}, so at most "
-                f"{need.max_users(dram.bytes_per_bank)} user slot(s) fit"
-            )
-        logger.info(
-            f"{what}: layers [{params.first_layer_idx}, {last_layer}) need {need.need(users) / 2**20:.0f} of "
-            f"{dram.bytes_per_bank / 2**20:.0f} MiB per DRAM bank for {users} user slot(s) (weights "
-            f"{need.weights / 2**20:.0f}, KV {need.kv_per_user / 2**20:.0f} a user, runtime buffers "
-            f"{need.runtime / 2**20:.0f}, forward headroom {need.transient / 2**20:.0f}); "
-            f"{need.max_users(dram.bytes_per_bank)} user slot(s) fit"
+        mib = lambda n: f"{n / 2**20:.0f} MiB"  # noqa: E731
+        summary = (
+            f"layers [{params.first_layer_idx}, {last_layer}) at a {params.max_seq_len}-token window need "
+            f"{mib(need.need(users))} of {mib(dram.bytes_per_bank)} per DRAM bank for {users} user slot(s) (weights "
+            f"{mib(need.weights)}, KV {mib(need.kv_per_user)} a user, runtime buffers {mib(need.runtime)}, forward "
+            f"headroom {mib(need.transient)}); predicted to fit {need.max_users(dram.bytes_per_bank)} user slot(s)"
         )
+        if need.need(users) > dram.bytes_per_bank:
+            raise ValueError(f"{what}: {summary}")
+        logger.info(f"{what}: {summary}")
 
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
         """The layer's router and shared expert for the MoE block, from the checkpoint at ``hf_model_path``

@@ -200,11 +200,23 @@ def test_the_kv_of_more_users_is_the_kv_of_one_times_the_users():
     assert 0 <= 961_130_496 - 4 * need.kv_per_user <= 4096
 
 
+def test_runtime_buffers_are_the_traced_probe_plus_a_measured_increment_per_layer():
+    # I4 capacity-moe-forward-traced-{8192,1064960}.json, two layers: the residual after this module's charges; one
+    # layer more or less moves it by the eager 1-layer / 2-layer difference at 1M (559,168 B per bank).
+    def runtime(window, count):
+        return stage_dram(ML4, _params(1, count, max_seq_len=window), MlaKvCacheFormat.SCALED_FP8, 8).runtime
+
+    assert runtime(WINDOW_1M, 2) == 146_526_208
+    assert runtime(8192, 2) == 19_578_048
+    assert runtime(WINDOW_1M, 1) == 146_526_208 - 559_168
+    assert runtime(WINDOW_1M, 36) == 146_526_208 + 34 * 559_168
+
+
 @pytest.mark.parametrize(
     "split, max_users",
     [
-        # Stage 0 carries the embedding, so it fits the fewest users of its layout.
-        pytest.param([(0, 36), (36, 36)], [5, 6], id="one-galaxy-2x36"),
+        # Stage 0 carries the embedding, so no stage of its layout fits fewer users.
+        pytest.param([(0, 36), (36, 36)], [5, 5], id="one-galaxy-2x36"),
         pytest.param(
             [(0, 9), (9, 9), (18, 9), (27, 9), (36, 9), (45, 9), (54, 9), (63, 9)],
             [53, 54, 58, 57, 57, 58, 58, 57],
@@ -224,11 +236,11 @@ def test_users_that_fit_each_stage_at_the_1m_window(split, max_users):
 @pytest.mark.parametrize(
     "first, count, overrides, message",
     [
-        pytest.param(0, 72, {}, "at most 0 user slot\\(s\\) fit", id="whole-model-on-one-stage"),
+        pytest.param(0, 72, {}, "predicted to fit 0 user slot\\(s\\)", id="whole-model-on-one-stage"),
         pytest.param(
-            0, 36, dict(num_users=6), "with 6 user slot\\(s\\) need .* at most 5 user slot", id="2x36-6-users"
+            0, 36, dict(num_users=6), "for 6 user slot\\(s\\) .* predicted to fit 5 user slot", id="2x36-6-users"
         ),
-        pytest.param(36, 36, dict(num_users=7), "at most 6 user slot", id="2x36-stage1-7-users"),
+        pytest.param(36, 36, dict(num_users=6), "predicted to fit 5 user slot", id="2x36-stage1-6-users"),
         pytest.param(
             0, 9, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
         ),

@@ -14,20 +14,37 @@ A stage's chips hold, per DRAM bank (``StageDram``):
   down), which grows with the KV window.
 * ``transient``: the largest free block a forward still needs on top of all of that.
 
-Every number is the Mistral Large 4 capacity probe's (tt_metal_tracker-5nmd.2.19, I4: 4x4 tray half, SP 4 on axis 0,
-2560-token chunks, 1 user, 2026-12-08; logs in .orch/logs/ml4-reload/):
+Measured, by the Mistral Large 4 capacity probe (tt_metal_tracker-5nmd.2.19, I4: 4x4 tray half, SP 4 on axis 0, 1 user,
+2026-12-08; logs in .orch/logs/ml4-reload/):
 
 * Weight bytes by layer kind: the host count of the 4x4 cache's tensorbins (``capacity-host-20261208T023906Z.log``),
-  which equals what the loaded tensors occupy on device to the page (``dev5-20261208T024809Z.log``, layers 0 and 1).
-* The KV formula below gives the probe's KV allocation to within 4 KiB per bank, the same for 1 and 4 users
+  which equals what those tensorbins occupy when loaded onto the mesh, to the page (``dev5-20261208T024809Z.log``,
+  layers 0 and 1).
+* KV: the formula below gives the probe's KV allocation to within 4 KiB per bank, the same for 1 and 4 users
   (``capacity-rank{0,1}-1064960-{1,4}u.json``: 240,285,696 and 231,233,536 B per bank for one user on layers 0-35
   and 36-71).
-* ``runtime``: a runtime of two real MoE layers (1, 2) on top of the rest of a resident 36-layer stage, built, compiled
-  and run on the last chunk of the window, less those two layers' weights and KV (``capacity-moe-forward-eager-
-  {8192,1064960}.json``), linear in the window between the two measured windows.
-* ``transient``: the same forward run with the largest free block squeezed to 64 MiB per bank passed at the 1,064,960
-  window and failed at 32 MiB (``dev11-moe-20261208T031305Z.log``); at 8,192 it passed with 1 MiB. 64 MiB is charged
-  at every window.
+* ``runtime``: two real MoE layers (1, 2) built from the cache on top of stand-ins for the rest of a resident 36-layer
+  stage, compiled and trace-captured as the manifest runs them (traced), less what this module charges for those two
+  layers' weights and KV (``capacity-moe-forward-traced-{8192,1064960}.json``: 19,578,048 B per bank at the 8,192
+  window, chunk 2048; 146,526,208 at 1,064,960, chunk 2560). Traced holds more than eager at both windows (by 0.6 and
+  3.3 MB). Linear in the window between the two points. Per layer beyond the probe's two: the eager 1-layer and
+  2-layer probes at 1,064,960 (``capacity-moe-forward-eager-1064960-{1l,2l}.json``) differ by 559,168 B per bank.
+* ``transient``: the eager forward run with the largest free block squeezed to 64 MiB per bank passed at the 1,064,960
+  window and failed at 32 MiB (``dev11-moe-20261208T031305Z.log``); at 8,192 it passed with 1 MiB.
+
+Assumed, not measured:
+
+* The per-layer runtime increment (559,168 B per bank, eager, 1M window) holds at every window and in traced mode, and
+  the rest of ``runtime`` does not depend on the stage's layer count; no stage of more than two real layers was built.
+  The two windows' points were taken at different chunks (2048 and 2560), so the interpolation mixes them.
+* ``runtime`` and ``transient`` do not depend on the user count (the 4-user probe allocated KV only, it ran no
+  forward), and ``transient`` is charged at 64 MiB at every window.
+* The MoE head (router bf16 replicated, shared expert bf8 TP-sharded) is the probe's estimate of what the MoE block
+  prepares, not a measurement. The built two-layer runtime occupied 113,197,312 B per bank before compiling, less than
+  the 146,225,408 the weight table and head charge for those layers; the rest arrives at compile and is inside
+  ``runtime``'s residual, which therefore nets out the difference for two layers only (unexplained; conservative for
+  stages of more layers).
+* The guard's user counts are predictions until a resident 36-layer (or 9-layer) stage is measured.
 
 Applies to the 4x4 stage at chunks up to 2560 tokens (larger chunks grow the MoE buffers and were not measured).
 """
@@ -36,7 +53,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# The probe's chunk; the runtime buffers above were measured at it.
+# The largest chunk the runtime buffers above were measured at (the 1M point; the 8K point used 2048).
 MEASURED_CHUNK_SIZE = 2560
 
 # Cached weight bytes per chip of each layer kind (4x4 stage, SP on axis 0), I4 host count.
@@ -48,8 +65,12 @@ LAYER_WEIGHT_BYTES_PER_CHIP = {
     "moe_kv_consumer": 561_842_176,  # e.g. layer 39: attends to layer 35's KV (no KV branch), own indexer, NoPE
 }
 
-# Runtime buffers per bank at the two measured windows: (built + compiled) - (the two layers' weights and KV).
-_RUNTIME_BYTES_PER_BANK = ((8_192, 18_951_232), (1_064_960, 143_212_416))
+# Runtime buffers per bank of the probe's two-layer stage at its two windows, traced: (built + compiled + captured) -
+# (the two layers' weights and KV as charged here).
+_RUNTIME_LAYERS = 2
+_RUNTIME_BYTES_PER_BANK = ((8_192, 19_578_048), (1_064_960, 146_526_208))
+# What one more layer adds (eager, 1M window: the 2-layer probe's residual less the 1-layer probe's).
+_RUNTIME_BYTES_PER_BANK_PER_LAYER = 559_168
 # The largest free block per bank a forward needed at the measured 1,064,960 window (passed at 64 MiB, not at 32).
 TRANSIENT_BYTES_PER_BANK = 64 * 2**20
 
@@ -144,9 +165,10 @@ def kvpe_row_bytes(config, cache_format) -> int:
     return _row_bytes(width, dtype, tile=cache_format == MlaKvCacheFormat.BFP8_TILE)
 
 
-def _runtime_bytes_per_bank(max_seq_len: int) -> int:
+def _runtime_bytes_per_bank(max_seq_len: int, num_layers: int) -> int:
     (w0, r0), (w1, r1) = _RUNTIME_BYTES_PER_BANK
-    return r0 + (r1 - r0) * (max_seq_len - w0) // (w1 - w0)
+    per_window = r0 + (r1 - r0) * (max_seq_len - w0) // (w1 - w0)
+    return per_window + (num_layers - _RUNTIME_LAYERS) * _RUNTIME_BYTES_PER_BANK_PER_LAYER
 
 
 def stage_dram(config, params, cache_format, num_banks: int) -> StageDram:
@@ -173,6 +195,6 @@ def stage_dram(config, params, cache_format, num_banks: int) -> StageDram:
     return StageDram(
         weights=-(-weights // num_banks),
         kv_per_user=tokens_per_chip * (kv_row + index_row) // num_banks,
-        runtime=_runtime_bytes_per_bank(params.max_seq_len),
+        runtime=_runtime_bytes_per_bank(params.max_seq_len, params.num_layers),
         transient=TRANSIENT_BYTES_PER_BANK,
     )
