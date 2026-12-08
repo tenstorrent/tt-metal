@@ -65,6 +65,9 @@ def supported_T():
         + (8, 12)
         + ((16,) if os.environ.get("DSV41_FUSE_TAIL_T16", "0") == "1" else ())
         + ((24,) if os.environ.get("DSV41_FUSE_TAIL_T24", "0") == "1" else ())
+        # the MTP drafter's T_d = 5 U rows at B = 4 / 8; T_d = 20 (B = 16) runs as two programs and is no faster than RS + AG + post
+        # (60.0 vs 60.6 us per call on the 4x8 mesh)
+        + ((5, 10) if os.environ.get("DSV41_FUSE_TAIL_DRAFT_T", "0") == "1" else ())
     )
     return ts
 
@@ -471,12 +474,12 @@ class FuseTailAR:
         return self.out
 
     def call_post(self, part, x, comb, post, out):
-        """All-reduce + mHC post: out = post * allreduce(part) + comb^T x (the mhc_expand3 result, valid rows), x / comb / post / out as for mhc_expand3 (fp32 TILE, T in 5..16; T = 24 (k=5 at B=16) as two programs:
-        tokens 0..15 (16-row compact tile) and tokens 16..23 (the 8-row variant reading the tile rows 16..23 = faces 2 / 3 of the partial: base address + 1024 B; x / out / comb / post
+        """All-reduce + mHC post: out = post * allreduce(part) + comb^T x (the mhc_expand3 result, valid rows), x / comb / post / out as for mhc_expand3 (fp32 TILE, T in 5..16; T in 17..24 (24: k=5 at B=16) as two programs:
+        tokens 0..15 (16-row compact tile) and tokens 16..T-1 (the 8-row variant reading the tile rows 16..23 = faces 2 / 3 of the partial: base address + 1024 B; x / out / comb / post
         base addresses moved by 16 tokens, see _rebase))."""
         T = int(x.shape[0])
         parts = [(0, T, 0)] if T <= 16 else [(0, 16, 0), (16, T - 16, 1024)]
-        assert T <= 16 or T == 24, T
+        assert T <= 24, T
         for base, n, off in parts:
             mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=n, base=base, part_off=off))
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out], mpd)

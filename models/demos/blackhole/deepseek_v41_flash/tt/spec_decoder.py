@@ -173,6 +173,19 @@ MASK_NEG = (
 
 
 TAP_LAYERS = (37, 38, 39)  # dspark_target_layer_ids
+
+
+def _tapcat_on():
+    return os.environ.get("DSV41_SPEC_TAPCAT", "0") == "1"
+
+
+class _TapHidden:
+    """DSV41_SPEC_TAPMEAN: a tap already written into its columns of the bf16 hidden (``draft_fused.tap_hidden``)."""
+
+    def __init__(self, hidden):
+        self.hidden = hidden
+
+
 TOP2 = (
     os.environ.get("DSV41_SPEC_TOP2", "0") == "1"
 )  # per-round top-2 logits for the demo's near-tie diagnostics (off: the round does not compute them)
@@ -277,8 +290,24 @@ class SpecDecoder(SpecVerifier):
         )
         ttnn.copy_host_to_device_tensor(host, self.cap)
 
-    def _tap(self, x):
+    def _tap_append(self, taps, x):
+        """Appends the hidden tap of the streams x (the unchunked verify loops). DSV41_SPEC_TAPMEAN: written straight into the bf16 hidden
+        (every tap of a round takes the same path: the taps share x's shape and layout)."""
+        if os.environ.get("DSV41_SPEC_TAPMEAN", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            prev = taps[0].hidden if taps and isinstance(taps[0], _TapHidden) else None
+            if (not taps or prev is not None) and _DF.tap_hidden_ok(x, prev, len(TAP_LAYERS)):
+                taps.append(_TapHidden(_DF.tap_hidden(x, len(taps), prev, len(TAP_LAYERS))))
+                return
+            assert prev is None, "DSV41_SPEC_TAPMEAN: a later tap of the round fell back to the stock mean"
+        taps.append(self._tap(x, raw=_tapcat_on()))
+
+    def _tap(self, x, raw=False):
+        """raw: the mean before its reshape (DSV41_SPEC_TAPCAT: ``_hidden`` reshapes, concatenates and casts the taps in one program)."""
         m = ttnn.mean(x, dim=2, keepdim=True)  # [T,1,1,D] fp32 mean over the 4 streams
+        if raw:
+            return m
         return ttnn.reshape(m, [1, 1, x.shape[0], x.shape[3]])
 
     def _chunk_sizes(self, T):
@@ -498,6 +527,18 @@ class SpecDecoder(SpecVerifier):
         return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None)
 
     def _hidden(self, taps, x, xs):
+        if taps and isinstance(taps[0], _TapHidden):
+            assert len(taps) == len(TAP_LAYERS) and all(
+                isinstance(m, _TapHidden) and m.hidden is taps[0].hidden for m in taps
+            )
+            return taps[0].hidden
+        if taps and _tapcat_on() and all(int(m.shape[1]) == 1 and int(m.shape[2]) == 1 for m in taps):
+            # raw [T,1,1,D] taps of the unchunked verify loops (the chunked loop's taps are [1,1,T,D])
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            if _DF.tap_concat_ok(taps):
+                return _DF.tap_concat(taps)
+            taps = [ttnn.reshape(m, [1, 1, int(m.shape[0]), int(m.shape[3])]) for m in taps]
         return ttnn.typecast(
             ttnn.concat(
                 taps or [self._tap(x) if x is not None else ttnn.concat([self._tap(c) for c in xs], dim=2)] * 3, dim=3
@@ -532,7 +573,7 @@ class SpecDecoder(SpecVerifier):
                     if dbg:
                         self._dbg(f"engram {lid}", x)
                 if lid in TAP_LAYERS:
-                    taps.append(self._tap(x))
+                    self._tap_append(taps, x)
                 x, pre = layer.forward(x, pre, states[st], profile=getattr(self, "profile", None))
                 if getattr(self, "gate_mode", None):
                     self._gate_out(lid, layer)
@@ -568,7 +609,7 @@ class SpecDecoder(SpecVerifier):
                     if dbg:
                         self._dbg(f"engram {lid}", x)
                 if lid in TAP_LAYERS:
-                    taps.append(self._tap(x))
+                    self._tap_append(taps, x)
                 x, pre = layer.forward(x, pre, states[st], profile=getattr(self, "profile", None))
                 if getattr(self, "gate_mode", None):
                     self._gate_out(lid, layer)
@@ -599,6 +640,22 @@ class SpecDecoder(SpecVerifier):
         T = U * n
         # ---- accept ----
         rm = ttnn.ROW_MAJOR_LAYOUT
+        fused = None
+        if (
+            os.environ.get("DSV41_SPEC_ACCEPT_FUSE", "0") == "1"
+            and self.stop_after is None
+            and os.environ.get("DSV41_SPEC_COMMIT_GATHER", "0") == "1"
+        ):
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            if _DF.accept_ok(a, tokens, self.pos, self.force, self.cap, U, n):
+                # (idx3, m, t, f) of the chain below in one program
+                fused = _DF.accept_glue(a, tokens, self.pos, self.force, self.cap, U, n, self.keff)
+        if fused is not None:
+            idx3, m_u32, t_u32, f_i32 = fused
+            return self._commit_draft(
+                a, hidden, logits, taps, x, xs, phase, lambda: idx3, lambda: m_u32, lambda: t_u32, lambda: f_i32
+            )
         f32 = lambda t, shape: ttnn.to_layout(ttnn.typecast(ttnn.reshape(t, shape), ttnn.float32), ttnn.TILE_LAYOUT)
         a2 = ttnn.typecast(ttnn.reshape(a, [U, n]), ttnn.float32)  # RM [U,n]
         x2 = ttnn.typecast(ttnn.reshape(tokens, [U, n]), ttnn.float32)
@@ -636,48 +693,69 @@ class SpecDecoder(SpecVerifier):
         if self.stop_after == "accept":
             return t_next
         # ---- commit compressor state, write main_kv of the n rows, draft ----
+        u32 = lambda t: ttnn.typecast(
+            ttnn.to_layout(t, rm), ttnn.uint32
+        )  # noqa: E731  [U,1] fp32 tile -> uint32 row-major
+        return self._commit_draft(
+            a,
+            hidden,
+            logits,
+            taps,
+            x,
+            xs,
+            phase,
+            idx3=lambda: ttnn.repeat(
+                ttnn.reshape(u32(mcount), [U, 1, 1]), [1, 1, 1024]
+            ),  # block index m[u] on every lane
+            m_u32=lambda: u32(mcount),
+            t_u32=lambda: u32(t_next),
+            f_i32=lambda: ttnn.reshape(ttnn.typecast(ttnn.to_layout(f_next, rm), ttnn.int32), [U, 1]),
+            oh3=lambda: ttnn.reshape(ttnn.to_layout(onehot, rm), [U, n, 1]),
+        )
+
+    def _commit_draft(self, a, hidden, logits, taps, x, xs, phase, idx3, m_u32, t_u32, f_i32, oh3=None):
+        """Commit, write_main and draft of a spec round from the accept step's outputs, each a thunk (the stock chain builds every one where it
+        is used; the fused accept step hands back finished tensors)."""
+        U, n = self.U, self.n
+        T = U * n
         if os.environ.get("DSV41_SPEC_COMMIT_GATHER", "0") == "1":
-            mi = ttnn.typecast(ttnn.to_layout(mcount, rm), ttnn.uint32)  # [U,1]
-            idx3 = ttnn.repeat(
-                ttnn.reshape(mi, [U, 1, 1]), [1, 1, 1024]
-            )  # [U,1,1024] uint32: block index m[u] on every lane
+            i3 = idx3()  # [U,1,1024] uint32
             for _, layer, _ in self.layers:
-                layer.attention._commit_idx = idx3
-            self.commit(idx3)
+                layer.attention._commit_idx = i3
+            self.commit(i3)
         else:
-            oh3 = ttnn.reshape(ttnn.to_layout(onehot, rm), [U, n, 1])
-            self.commit(oh3)
+            self.commit(oh3())
         if hidden is None:
             hidden = self._hidden(taps, x, xs)
         dr = self.drafter
-        f_i32 = ttnn.reshape(ttnn.typecast(ttnn.to_layout(f_next, rm), ttnn.int32), [U, 1])
+        f = f_i32()
         dr.write_main_full(
-            hidden, self.pos, f_i32 if (self.draft_on and phase is None) else None
+            hidden, self.pos, f if (self.draft_on and phase is None) else None
         )  # the drafter's RoPE lookups of the verify rows and the draft rows are batched (phase 1 of the split tail: separate, the batched draft state would not survive the trace boundary)
         if (
             not self.draft_on
         ):  # k = 0 'plain' round without drafting (adaptive scheduler's no-spec mode): rings stay current, pack = [a (T), m (U)]
-            m_u32 = ttnn.typecast(ttnn.to_layout(mcount, rm), ttnn.uint32)
-            self.pack = ttnn.concat([ttnn.reshape(a, [1, T]), ttnn.reshape(m_u32, [1, U])], dim=1)
+            m = m_u32()
+            self.pack = ttnn.concat([ttnn.reshape(a, [1, T]), ttnn.reshape(m, [1, U])], dim=1)
             if logits is not None:
                 self.logits = logits
             return self.pack
-        t_u32 = ttnn.typecast(ttnn.to_layout(t_next, rm), ttnn.uint32)  # [U,1]
+        t = t_u32()  # [U,1]
         if phase == 1:
             if (
                 getattr(self, "t_keep", None) is None
             ):  # (first call = the eager compile pass, before any trace exists: persistent buffers)
-                self.t_keep, self.f_keep = ttnn.clone(t_u32), ttnn.clone(f_i32)
+                self.t_keep, self.f_keep = ttnn.clone(t), ttnn.clone(f)
             else:
-                ttnn.copy(t_u32, self.t_keep)
-                ttnn.copy(f_i32, self.f_keep)
-            m_u32 = ttnn.typecast(ttnn.to_layout(mcount, rm), ttnn.uint32)
-            self.pack1 = ttnn.concat([ttnn.reshape(a, [1, T]), ttnn.reshape(m_u32, [1, U])], dim=1)
+                ttnn.copy(t, self.t_keep)
+                ttnn.copy(f, self.f_keep)
+            m = m_u32()
+            self.pack1 = ttnn.concat([ttnn.reshape(a, [1, T]), ttnn.reshape(m, [1, U])], dim=1)
             return self.pack1
-        d, drafts = dr.draft_full(t_u32, f_i32)  # drafts [5U,1] uint32 block-index-major
+        d, drafts = dr.draft_full(t, f)  # drafts [5U,1] uint32 block-index-major
         self.draft_out = d
-        m_u32 = ttnn.typecast(ttnn.to_layout(mcount, rm), ttnn.uint32)  # [U,1]
-        parts = [ttnn.reshape(a, [1, T]), ttnn.reshape(m_u32, [1, U]), ttnn.reshape(drafts, [1, 5 * U])]
+        m = m_u32()  # [U,1]
+        parts = [ttnn.reshape(a, [1, T]), ttnn.reshape(m, [1, U]), ttnn.reshape(drafts, [1, 5 * U])]
         cq = getattr(dr, "conf_q", None)
         if cq is not None:  # + confidence head: 65535 * sigmoid(logit) of the 5 drafts per user (drafts' row order)
             parts.append(cq)

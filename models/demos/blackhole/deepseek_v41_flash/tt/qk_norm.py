@@ -31,7 +31,7 @@ def make_gamma(q_norm, kv_norm):
 
 
 def qk_norm(y, gamma, T, eps=1e-20):
-    assert y.dtype == ttnn.bfloat16 and gamma.dtype == ttnn.bfloat16 and T <= 16
+    assert y.dtype == ttnn.bfloat16 and gamma.dtype == ttnn.bfloat16 and T <= 32
     GQ = int(os.environ.get("DSV41_QKN_GQ", "8"))
     GK = int(os.environ.get("DSV41_QKN_GK", "4"))
     assert 40 % GQ == 0 and 16 % GK == 0

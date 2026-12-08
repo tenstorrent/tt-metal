@@ -22,6 +22,7 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, NH, PAD_HEADS, WINDOW, DSV41Attention
 from models.demos.blackhole.deepseek_v41_flash.tt.ckpt_stamp import ensure_stamp
 from models.demos.blackhole.deepseek_v41_flash.tt.device_head import embed_lookup as _embed_lookup
@@ -193,9 +194,15 @@ class DraftGate:
             core_grid=ttnn.CoreGrid(y=1, x=4),
             memory_config=mc,
         )
-        score = ttnn.add(logits, self._zero, input_tensor_a_activations=acts, memory_config=mc)
-        ttnn.deallocate(logits)
-        rank = ttnn.add(score, self._bias, memory_config=mc)
+        if _DF.flag("DSV41_DRAFT_ROUTER_PRE") and _DF.router_pre_ok(logits, self._zero, self._bias):
+            score, rank = _DF.router_pre(
+                logits, self._zero, self._bias, beta=1.0, threshold=20.0
+            )  # the two adds below as one program
+            ttnn.deallocate(logits)
+        else:
+            score = ttnn.add(logits, self._zero, input_tensor_a_activations=acts, memory_config=mc)
+            ttnn.deallocate(logits)
+            rank = ttnn.add(score, self._bias, memory_config=mc)
         if os.environ.get("DSV41_DRAFT_ROUTER", "fused") == "fused":
             # ONE JIT program (one scalar core per token row) = topk + one-hot select + normalise + layout chain (~13 ops), same maths as DSV41Gate._forward_fused
             from models.demos.blackhole.deepseek_v41_flash.tt.router_select import router_select
@@ -372,7 +379,12 @@ class DraftMoEBlock:
         """True when ``forward(..., fold=partial)`` is supported (fused tail path, DSV41_DRAFT_MOE_TAIL=1)."""
         return hasattr(self.decode, "tail_ok") and self.decode.tail_ok()
 
-    def forward(self, tt_x_gate, tt_x_tokens, forced_routing=None, fold=None):
+    @property
+    def supports_ft_defer(self):
+        """DSV41_FUSE_TAIL_DRAFT_T=1: forward(..., ft_defer=True) may return a FusedPartial (the drafter's MoE tail joins the fused all-reduce)."""
+        return _DF.flag("DSV41_FUSE_TAIL_DRAFT_T")
+
+    def forward(self, tt_x_gate, tt_x_tokens, forced_routing=None, fold=None, ft_defer=False):
         w, idx = self.gate.forward(tt_x_gate)
         if idx.dtype != ttnn.uint16:
             idx = ttnn.typecast(idx, ttnn.uint16)
@@ -386,11 +398,15 @@ class DraftMoEBlock:
             fold is not None
         ):  # DSV41_DRAFT_SHARED_TP=1: this column's partial of the shared expert, added to the routed partial before the reduce_scatter
             self.decode.fold = fold
+        if ft_defer:
+            self.decode.ft_defer = True
         try:
             return self.decode.forward(tt_x=tt_x_tokens, tt_scores=w, tt_indices=idx, layer_id=0)
         finally:
             if fold is not None:
                 self.decode.fold = None
+            if ft_defer:
+                self.decode.ft_defer = False
 
 
 def _ucfg_rows(T):
@@ -550,12 +566,59 @@ class DraftAttention(_PagedMixin, DSV41Attention):
         for idx in idx_j:
             ttnn.experimental.paged_update_cache(self.cache, kv_rows, update_idxs_tensor=idx, page_table=self.pt_v)
 
+    def _qkv_post(self, x, st):
+        """DSV41_DRAFT_QKPOST=1: ``_qkv`` with the slice + q / kv rms_norm as ``qk_norm`` and concat + create_heads + RoPE as ``qk_heads``
+        (both bit-equal to the op chains they replace) -> (q_rot [1,T,9,512] DRAM, the same rows L1 height-sharded for the cache writes).
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt.attn_pre import qk_heads
+        from models.demos.blackhole.deepseek_v41_flash.tt.qk_norm import qk_norm
+
+        T = self.T
+        y = self._lin(x, self.wqkv, "QKV")
+        qr, kvn = qk_norm(y, self.qk_gamma, T, self.eps)
+        ttnn.deallocate(y)
+        q = self._lin(qr, self.wq_b, "QB")
+        ttnn.deallocate(qr)
+        q_rot = qk_heads(kvn, q, st["Ch"], st["Sh"], T)
+        ttnn.deallocate(kvn)
+        ttnn.deallocate(q)
+        return q_rot, (None if _DF.flag("DSV41_DRAFT_KVW") else ttnn.to_memory_config(q_rot, self._ucfg))
+
+    def _finish_post(self, o, st):
+        """DSV41_DRAFT_POSTFUSE=1: ``_finish`` with the inverse RoPE and the head concat as ONE program (draft_fused.post_concat_tiles)."""
+        T = self.T
+        c = _DF.post_concat_tiles(o, st["Ch"], st["nSh"], T, NH)
+        ttnn.deallocate(o)
+        part = self._lin(self._lin(c, self.wo_a, "OA"), self.wo_b, "OB")
+        if getattr(
+            self, "_ft_defer", False
+        ):  # the layer fuses the all-reduce with the mHC post (DSV41_FUSE_TAIL_DRAFT_T=1)
+            self._ft_defer = False
+            from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
+
+            if _FT.applies(self.mesh_device, T, part):
+                return _FT.FusedPartial(part)
+        out = self.mesh_config.allreduce(part, self.ccl, axis=1)
+        return ttnn.reshape(out, (1, 1, T, 5120), (1, 1, 32, 5120))
+
     def forward(self, x, st):
-        q, kv, k = self._qkv(x, st)
-        for idx in self.blk_idx:
-            ttnn.experimental.paged_update_cache(self.cache, kv, update_idxs_tensor=idx, page_table=self.pt)
-        ttnn.deallocate(kv)
-        ttnn.deallocate(k)
+        if _DF.flag("DSV41_DRAFT_QKPOST") and hasattr(self, "qk_gamma") and self.T <= 32:
+            q, kv = self._qkv_post(x, st)
+            k = None
+        else:
+            q, kv, k = self._qkv(x, st)
+        if _DF.flag("DSV41_DRAFT_KVW"):
+            U = self.U
+            _DF.kv_rows_write(
+                self.cache, q, self.blk_idx, self.pt, [[i * U + u for i in range(BLOCK)] for u in range(U)]
+            )
+        else:
+            for idx in self.blk_idx:
+                ttnn.experimental.paged_update_cache(self.cache, kv, update_idxs_tensor=idx, page_table=self.pt)
+        if kv is not None:
+            ttnn.deallocate(kv)
+        if k is not None:
+            ttnn.deallocate(k)
         o = ttnn.transformer.paged_scaled_dot_product_attention_decode(
             q,
             self.cache,
@@ -569,6 +632,14 @@ class DraftAttention(_PagedMixin, DSV41Attention):
             compute_kernel_config=self.ckc_sdpa,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        if (
+            _DF.flag("DSV41_DRAFT_POSTFUSE")
+            and self.T <= 32
+            and o.layout == ttnn.TILE_LAYOUT
+            and not self._skin_on()
+            and (not getattr(self, "_ft_defer", False) or _DF.flag("DSV41_FUSE_TAIL_DRAFT_T"))
+        ):  # (the skinny wo_a / wo_b and fused-tail branches of the stock _finish keep the stock glue)
+            return self._finish_post(o, st)
         return self._finish(o, st)
 
 
@@ -680,9 +751,19 @@ class DraftState:
         if self.rope is None:
             return self.build_verify(pos_v), self.build_draft(f_rows)
         Tv, Td = self.T_v, self.T_d
+        if _DF.flag("DSV41_DRAFT_STATEFUSE") and not self.rope.sharded:
+            return _DF.draft_state(
+                self.rope.t["C"], self.rope.t["S"], self.t["mask"], pos_v, f_rows, self.U, self.n, NH, RING
+            )
         q = self._draft_pos(f_rows)
         idx_v = ttnn.typecast(ttnn.reshape(pos_v, [Tv, 1]), ttnn.uint32)
         idx_d = ttnn.typecast(ttnn.reshape(q, [Td, 1]), ttnn.uint32)
+        if _DF.flag("DSV41_DRAFT_ROPEROWS") and not self.rope.sharded:
+            st = [
+                dict(zip(("Ch", "Sh", "nSh"), o))
+                for o in _DF.rope_rows(self.rope.t["C"], self.rope.t["S"], [idx_v, idx_d])
+            ]
+            return self._finish_verify(st[0], idx_v), self._finish_draft(st[1], f_rows)
         (cv, sv), (cd, sd) = self.rope.lookup([idx_v, idx_d])
         st = []
         for T, c, sn in ((Tv, cv, sv), (Td, cd, sd)):
@@ -1026,26 +1107,72 @@ class DSparkDrafter:
         T = self.T_v
         _l1v(self.md, "write_main start")
         mp = self._main_proj(hidden)
-        main_x = ttnn.rms_norm(mp, weight=self.main_norm, epsilon=1e-20)
+        norms = _DF.flag("DSV41_DRAFT_NORMS") and _DF.row_norm_ok(mp, T)
+        if norms:
+            main_x = _DF.row_norm(mp, self.main_norm, T, [(0, 160, 16)])[0]
+        else:
+            main_x = ttnn.rms_norm(mp, weight=self.main_norm, epsilon=1e-20)
         kvc = ttnn.matmul(
             main_x, self.wkv_cat, compute_kernel_config=self.ckc, core_grid=ttnn.CoreGrid(y=2, x=8), dtype=ttnn.bfloat16
         )
+        kvs = None
+        if norms and _DF.row_norm_ok(kvc, T):
+            kvs = _DF.row_norm(kvc, self._kv_gamma(), T, [(16 * s, 16, 4) for s in range(len(self.attn))])
         for s, a in enumerate(self.attn):
-            kv = ttnn.rms_norm(
-                ttnn.slice(kvc, [0, 0, 0, s * HEAD_DIM], [1, 1, T, (s + 1) * HEAD_DIM]), weight=a.kv_norm, epsilon=1e-20
-            )
-            rm = ttnn.reshape(ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT), [1, T, 1, HEAD_DIM])
-            rows = ttnn.to_layout(
-                ttnn.pad(rm, [(0, 0), (0, 0), (0, 31), (0, 0)], 0.0), ttnn.TILE_LAYOUT
-            )  # [1,T,32,512], row 0 valid
-            rows = a._rope_heads(
-                rows,
-                st_v["Ch"],
-                st_v["Sh"],
-                fused_users=T if os.environ.get("DSV41_DRAFT_WM_FUSED_ROPE", "0") == "1" else None,
-            )  # fused: the partial-RoPE program of the decode attention in place of multiply + 512x512 matmul + addcmul (~55 us per stage)
-            a.write_main_rows(ttnn.to_memory_config(rows, self.ucfg_v), st_v["ring_j"])
+            if kvs is not None:
+                kv = kvs[s]
+            else:
+                kv = ttnn.rms_norm(
+                    ttnn.slice(kvc, [0, 0, 0, s * HEAD_DIM], [1, 1, T, (s + 1) * HEAD_DIM]),
+                    weight=a.kv_norm,
+                    epsilon=1e-20,
+                )
+            if _DF.wm_rows_fused(T):
+                # row 0 of qk_heads' tile row t = the rope_inplace rotation of kv row t (the q rows are zeros, not read by the cache writes)
+                from models.demos.blackhole.deepseek_v41_flash.tt.attn_pre import qk_heads
+
+                rows = qk_heads(kv, self._zero_q(T), st_v["Ch"], st_v["Sh"], T)
+                ttnn.deallocate(kv)
+            else:
+                rm = ttnn.reshape(ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT), [1, T, 1, HEAD_DIM])
+                rows = ttnn.to_layout(
+                    ttnn.pad(rm, [(0, 0), (0, 0), (0, 31), (0, 0)], 0.0), ttnn.TILE_LAYOUT
+                )  # [1,T,32,512], row 0 valid
+                rows = a._rope_heads(
+                    rows,
+                    st_v["Ch"],
+                    st_v["Sh"],
+                    fused_users=T if os.environ.get("DSV41_DRAFT_WM_FUSED_ROPE", "0") == "1" else None,
+                )  # fused: the partial-RoPE program of the decode attention in place of multiply + 512x512 matmul + addcmul (~55 us per stage)
+            if _DF.flag("DSV41_DRAFT_KVW"):
+                U, n = a.U, a.n
+                _DF.kv_rows_write(
+                    a.cache, rows, st_v["ring_j"], a.pt_v, [[u * n + j for j in range(n)] for u in range(U)]
+                )
+            else:
+                a.write_main_rows(ttnn.to_memory_config(rows, self.ucfg_v), st_v["ring_j"])
             _l1v(self.md, f"write_main stage {s} done")
+
+    def _kv_gamma(self):
+        """[1,1,1,3*512] bf16 TILE: the kv_norm weights of the 3 stages side by side (the columns of wkv_cat), built on first use: the eager compile
+        pass runs before any trace capture."""
+        if getattr(self, "_kvg", None) is None:
+            self._kvg = ttnn.concat([a.kv_norm for a in self.attn], dim=3)
+        return self._kvg
+
+    def _conf_bf(self):
+        """(conf_x, conf_m) as bf16 (exact: the checkpoint stores the confidence weights as bf16), built on first use: the eager compile pass runs
+        before any trace capture."""
+        if getattr(self, "_cbf", None) is None:
+            self._cbf = (ttnn.typecast(self.conf_x, ttnn.bfloat16), ttnn.typecast(self.conf_m, ttnn.bfloat16))
+        return self._cbf
+
+    def _zero_q(self, T):
+        """[1,1,T,4096] bf16 zeros (the q input of qk_heads in write_main), created on first use: the eager compile pass runs before any trace capture."""
+        zq = self.__dict__.setdefault("_zq", {})
+        if T not in zq:
+            zq[T] = self._up(torch.zeros(1, 1, T, 8 * HEAD_DIM), ttnn.bfloat16)
+        return zq[T]
 
     # -- draft side --------------------------------------------------------------------------------------------------------
     stop = None  # timing breakdown: 'embed' | 'stage0..2' | 'stages' | 'head' | None (full)
@@ -1071,6 +1198,9 @@ class DSparkDrafter:
                 emb = _embed_lookup(self.embed_w, tok8, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [Tp,1,5120]
                 x = ttnn.repeat(ttnn.typecast(ttnn.reshape(emb, [Tp, 1, 1, 5120]), ttnn.float32), [1, 1, 4, 1])
             pre = self.pre0p
+        elif _DF.flag("DSV41_DRAFT_STREAM4") and _DF.stream4_ok(self.embed_w, tok_rows):
+            x = _DF.stream4(self.embed_w, tok_rows)
+            pre = self.pre0
         elif os.environ.get("DSV41_DRAFT_X_RM2", "0") == "1":
             # bit-identical to the branch below: the 4 stream copies are built in row-major (bf16 table rows are exact in fp32) and tilized once as fp32 (the typecast + 3 repeats of the tile path are ~130 us)
             e = ttnn.reshape(
@@ -1116,7 +1246,10 @@ class DSparkDrafter:
             xb = ttnn.typecast(
                 ttnn.reshape(y, [1, 1, R, 5120]), ttnn.bfloat16
             )  # pre-norm (the confidence head reads this)
-        xn = ttnn.rms_norm(xb, weight=self.norm_w, epsilon=1e-20)
+        if _DF.flag("DSV41_DRAFT_NORMS") and _DF.row_norm_ok(xb, R):
+            xn = _DF.row_norm(xb, self.norm_w, R, [(0, 160, 16)])[0]
+        else:
+            xn = ttnn.rms_norm(xb, weight=self.norm_w, epsilon=1e-20)
         logits = ttnn.matmul(
             xn,
             self.head.head_w if self.head_w_d is None else self.head_w_d,
@@ -1136,7 +1269,8 @@ class DSparkDrafter:
         V8 = logits.shape[3]
         # DSV41_DRAFT_PAIRSEL=1 (bit-identical): the 8-column reduction of the sampler + the markov-embedding lookup of the next step are ONE scalar-core program (pair_select.py)
         pairsel = rm_mode and conf_rm and os.environ.get("DSV41_DRAFT_PAIRSEL", "0") == "1" and U <= 32
-        me_next = None
+        me_next = me_next_t = None
+        sel_tile = pairsel and _DF.flag("DSV41_DRAFT_PAIRSEL_TILE")
         for i in range(BLOCK):
             if conf_rm:
                 if me_next is not None:
@@ -1147,7 +1281,7 @@ class DSparkDrafter:
                         [1, 1, U, 256],
                     )  # row-major
                 mes.append(me_rm)
-                me = ttnn.to_layout(me_rm, ttnn.TILE_LAYOUT)
+                me = me_next_t if me_next_t is not None else ttnn.to_layout(me_rm, ttnn.TILE_LAYOUT)
             else:
                 me = ttnn.reshape(
                     ttnn.embedding(tok, self.embed_m, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16), [1, 1, U, 256]
@@ -1155,16 +1289,41 @@ class DSparkDrafter:
                 mes.append(me)
             bias = ttnn.matmul(me, self.head_m, compute_kernel_config=self.ckc, dtype=ttnn.float32, **self._bias_kw)
             if rm_mode:
-                lg = ttnn.add(
-                    ttnn.slice(lrm, [0, 0, i * U, 0], [1, 1, (i + 1) * U, V8]),
-                    ttnn.to_layout(bias, ttnn.ROW_MAJOR_LAYOUT),
+                tp = os.environ.get("DSV41_DRAFT_PAIRSEL_TILES", "1") == "1"
+                madd = (
+                    pairsel
+                    and tp
+                    and _DF.flag("DSV41_DRAFT_ARGPACK")
+                    and _DF.flag("DSV41_DRAFT_MADD")
+                    and _DF.madd_ok(lrm, bias, U)
                 )
+                lg = None
+                if (
+                    not madd
+                ):  # (with DSV41_DRAFT_MADD the biased logits exist only inside the fused program; nothing reads them)
+                    lg = ttnn.add(
+                        ttnn.slice(lrm, [0, 0, i * U, 0], [1, 1, (i + 1) * U, V8]),
+                        ttnn.to_layout(bias, ttnn.ROW_MAJOR_LAYOUT),
+                    )
                 if pairsel:
                     from models.demos.blackhole.deepseek_v41_flash.tt.pair_select import pair_select
 
-                    tp = os.environ.get("DSV41_DRAFT_PAIRSEL_TILES", "1") == "1"
-                    pair = self.head.sample_pair_rm(lg, self.mesh_config, self.ccl, tile_pairs=tp)
-                    tok, me_next = pair_select(pair, self.head.shard, self.embed_m, tile_pairs=tp)
+                    if madd:
+                        kw = {"lean_ag": True} if getattr(self.mesh_config, "_dsv41_lean", False) else {}
+                        pair = self.mesh_config.allgather(
+                            _DF.madd_argpack(lrm, i * U, bias), self.ccl, axis=1, dim=3, **kw
+                        )
+                    elif tp and _DF.flag("DSV41_DRAFT_ARGPACK") and U <= 16:
+                        kw = {"lean_ag": True} if getattr(self.mesh_config, "_dsv41_lean", False) else {}
+                        pair = self.mesh_config.allgather(_DF.argpack(lg), self.ccl, axis=1, dim=3, **kw)
+                    else:
+                        pair = self.head.sample_pair_rm(lg, self.mesh_config, self.ccl, tile_pairs=tp)
+                    if sel_tile and i + 1 < BLOCK:
+                        tok, me_next, me_next_t = pair_select(
+                            pair, self.head.shard, self.embed_m, tile_pairs=tp, tile_out=True
+                        )
+                    else:
+                        tok, me_next = pair_select(pair, self.head.shard, self.embed_m, tile_pairs=tp)
                 else:
                     tok = self.head.sample_global_rm(lg, self.mesh_config, self.ccl)
             else:
@@ -1172,20 +1331,33 @@ class DSparkDrafter:
                 tok = self.head.sample_global(
                     lg, self.mesh_config, self.ccl
                 )  # [U,1] uint32 row-major, identical on every device
-            lgs.append(lg)
+            if lg is not None:
+                lgs.append(lg)
             toks.append(tok)
-        if conf_rm:  # [R,256] row-major (block-index-major like the rows, zero pad rows up to R), tilized once as fp32
+        # DSV41_DRAFT_CONFBF=1: bf16 operands with an fp32 output. The confidence weights, xb and the markov embeddings hold bf16 values, so the
+        # products and the fp32 sums are those of the fp32 operands (one-chip test confbf) and the typecast of xb goes away.
+        confbf = conf_rm and _DF.flag("DSV41_DRAFT_CONFBF")
+        if conf_rm:  # [R,256] row-major (block-index-major like the rows, zero pad rows up to R), tilized once
             me_all = ttnn.to_layout(
-                ttnn.concat(mes + ([self.me_pad_rm] if R != T else []), dim=2), ttnn.TILE_LAYOUT, dtype=ttnn.float32
+                ttnn.concat(mes + ([self.me_pad_rm] if R != T else []), dim=2),
+                ttnn.TILE_LAYOUT,
+                dtype=ttnn.bfloat16 if confbf else ttnn.float32,
             )  # [1,1,R,256]
         else:
             me_all = ttnn.typecast(ttnn.concat(mes, dim=2), ttnn.float32)  # [1,1,T,256] block-index-major like the rows
             if R != T:
                 me_all = ttnn.concat([me_all, self.me_pad], dim=2)  # [1,1,R,256]: same row count as xb
-        conf = ttnn.add(
-            ttnn.matmul(ttnn.typecast(xb, ttnn.float32), self.conf_x, compute_kernel_config=self.ckc),
-            ttnn.matmul(me_all, self.conf_m, compute_kernel_config=self.ckc),
-        )
+        if confbf:
+            cx, cm = self._conf_bf()
+            conf = ttnn.add(
+                ttnn.matmul(xb, cx, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+                ttnn.matmul(me_all, cm, compute_kernel_config=self.ckc, dtype=ttnn.float32),
+            )
+        else:
+            conf = ttnn.add(
+                ttnn.matmul(ttnn.typecast(xb, ttnn.float32), self.conf_x, compute_kernel_config=self.ckc),
+                ttnn.matmul(me_all, self.conf_m, compute_kernel_config=self.ckc),
+            )
         return {"tokens": toks, "logits": lgs, "conf": conf}
 
     # -- whole-batch entry points used by SpecDecoder (the chunked drafter implements the same two) ----------------------------
@@ -1223,6 +1395,8 @@ class DSparkDrafter:
 
     def _conf_quant(self, conf):
         """conf [1,1,T_d,32] fp32 (col 0 = the confidence logit of draft row i*U+u) -> uint32 [1, 5U] = round(65535 * sigmoid(logit)), same row order as the drafts."""
+        if _DF.flag("DSV41_DRAFT_CONFQ") and _DF.conf_quant_ok(conf, self.T_d):
+            return _DF.conf_quant(conf, self.T_d, 65535.0)
         c = ttnn.slice(conf, [0, 0, 0, 0], [1, 1, self.T_d, 1])
         q = ttnn.multiply(ttnn.sigmoid(c), 65535.0)
         q = ttnn.typecast(ttnn.to_layout(ttnn.reshape(q, [self.T_d, 1]), ttnn.ROW_MAJOR_LAYOUT), ttnn.uint32)

@@ -271,59 +271,60 @@ def _up(md, t, dt=ttnn.float32):
 
 @pytest.mark.timeout(3000)
 def test_fuse_tail_post(mesh_device):
-    """FT_JOBS=post: all-reduce + mHC post in one program against the torch reference (PCC) and against stock RS + AG + mhc_expand3 (traced chain us per op). FT_T (5..8, default 8)."""
+    """FT_JOBS=post: all-reduce + mHC post in one program against the torch reference (PCC) and against stock RS + AG + mhc_expand3 (traced chain us per op). FT_T: comma list of token
+    row counts (5..24, default 8), one FTRES line each."""
     from models.demos.blackhole.deepseek_v41_flash.tt import mhc_stream_pool
     from models.demos.blackhole.deepseek_v41_flash.tt.mhc_expand3 import mhc_expand3
 
     md = mesh_device
-    T = int(os.environ.get("FT_T", "8"))
     host, part = make_part(md, 3, IN_L1)
     _, part_dram = make_part(md, 3)
-    gold = golden(host, max(8, T))[:, :T]  # [4, T, D]
-    torch.manual_seed(11)
-    x = torch.randn(T, 1, 4, D)
-    post = torch.rand(T, 1, 4, 1) * 2
-    comb = torch.rand(T, 1, 4, 4)
-    xt, pt, ct = _up(md, x), _up(md, post), _up(md, comb)
-    buf = mhc_stream_pool.get(md, T, D, "ft", "attn")
     ar = FuseTailAR(md, in_l1=IN_L1, links=LINKS)
-    res = {}
-    ar.call_post(part, xt, ct, pt, buf)
-    ttnn.synchronize_device(md)
+    sems = Sems(md) if "time" in JOBS else None
+    for T in [int(v) for v in os.environ.get("FT_T", "8").split(",")]:
+        gold = golden(host, max(8, T))[:, :T]  # [4, T, D]
+        torch.manual_seed(11)
+        x = torch.randn(T, 1, 4, D)
+        post = torch.rand(T, 1, 4, 1) * 2
+        comb = torch.rand(T, 1, 4, 4)
+        xt, pt, ct = _up(md, x), _up(md, post), _up(md, comb)
+        buf = mhc_stream_pool.get(md, T, D, "ft", "attn")
+        res = {"T": T}
+        ar.call_post(part, xt, ct, pt, buf)
+        ttnn.synchronize_device(md)
 
-    def ref_for(y):  # y [T, D] -> new streams [T, 4, D]
-        return post[:, 0, :, :] * y[:, None, :] + torch.einsum("tij,tid->tjd", comb[:, 0], x[:, 0])
+        def ref_for(y):  # y [T, D] -> new streams [T, 4, D]
+            return post[:, 0, :, :] * y[:, None, :] + torch.einsum("tij,tid->tjd", comb[:, 0], x[:, 0])
 
-    worst = 1.0
-    for idx, t in enumerate(ttnn.get_device_tensors(buf)):
-        got = ttnn.to_torch(t)[:, 0].float()  # [T, 4, D]
-        p = pcc(got, ref_for(gold[idx // 8]))
-        worst = min(worst, p)
-        if p < 0.999:
-            print(f"ft: chip {idx} post pcc {p:.5f}", flush=True)
-            if idx == 0:
-                rf = ref_for(gold[idx // 8])
-                print("ft: row pcc " + str([round(pcc(got[i], rf[i]), 4) for i in range(T)]), flush=True)
-    res["post_pcc_min"] = worst
-    if "time" in JOBS:
-        for _ in range(3):
-            ar.call_post(part, xt, ct, pt, buf)
-        res["fused_post_us"], res["fused_post_n1_us"] = per_iter(
-            md, lambda n: [ar.call_post(part, xt, ct, pt, buf) for _ in range(n)]
-        )
-        sems = Sems(md)
-        yb = mhc_stream_pool.get(md, T, D, "ft", "stock")
+        worst = 1.0
+        for idx, t in enumerate(ttnn.get_device_tensors(buf)):
+            got = ttnn.to_torch(t)[:, 0].float()  # [T, 4, D]
+            p = pcc(got, ref_for(gold[idx // 8]))
+            worst = min(worst, p)
+            if p < 0.999:
+                print(f"ft: T {T} chip {idx} post pcc {p:.5f}", flush=True)
+                if idx == 0:
+                    rf = ref_for(gold[idx // 8])
+                    print("ft: row pcc " + str([round(pcc(got[i], rf[i]), 4) for i in range(T)]), flush=True)
+        res["post_pcc_min"] = worst
+        if "time" in JOBS:
+            for _ in range(3):
+                ar.call_post(part, xt, ct, pt, buf)
+            res["fused_post_us"], res["fused_post_n1_us"] = per_iter(
+                md, lambda n: [ar.call_post(part, xt, ct, pt, buf) for _ in range(n)]
+            )
+            yb = mhc_stream_pool.get(md, T, D, "ft", "stock")
 
-        def stock(n):
-            outs = []
-            for _ in range(n):
-                y = stock_pair(md, sems, part_dram)
-                y = ttnn.reshape(y, (1, 1, T, D), (1, 1, 32, D))
-                outs.append(mhc_expand3(y, xt, pt, ct, yb))
-            return outs
+            def stock(n):
+                outs = []
+                for _ in range(n):
+                    y = stock_pair(md, sems, part_dram)
+                    y = ttnn.reshape(y, (1, 1, T, D), (1, 1, 32, D))
+                    outs.append(mhc_expand3(y, xt, pt, ct, yb))
+                return outs
 
-        res["stock_post_us"], res["stock_post_n1_us"] = per_iter(md, stock)
-    print("FTRES " + json.dumps(res), flush=True)
+            res["stock_post_us"], res["stock_post_n1_us"] = per_iter(md, stock)
+        print("FTRES " + json.dumps(res), flush=True)
 
 
 @pytest.mark.timeout(3000)

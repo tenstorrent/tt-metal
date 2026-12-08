@@ -7,6 +7,9 @@
 // pages) and the markov-embedding row of that token: embed[tok] (row-major bf16 [V,256], 512 B pages) -> emb_out page
 // u. Replaces to_layout / slice / slice / argmax / gather / typecast / multiply / add / typecast / reshape + the
 // embedding lookup of the next step (11 programs).
+// TILE_OUT (DSV41_DRAFT_PAIRSEL_TILE): the same row also into a bf16 TILE [1,1,U,E] (what to_layout(emb, TILE) gives the bias matmul):
+// 32 B row pieces at the row's face offsets, +0.0 for a bf16 zero of either sign (tilize stores zeros as +0.0). The padding rows
+// U..31 of tile c are zeroed by core c % U as one contiguous piece per face: per-row zero writes cost ~20 us at U = 1.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -33,6 +36,9 @@ void kernel_main() {
     constexpr auto t_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
     constexpr auto e_args = TensorAccessorArgs<t_args.next_compile_time_args_offset()>();
     constexpr auto o_args = TensorAccessorArgs<e_args.next_compile_time_args_offset()>();
+    constexpr uint32_t TILE_OUT = get_compile_time_arg_val(o_args.next_compile_time_args_offset());
+    constexpr uint32_t NU = get_compile_time_arg_val(o_args.next_compile_time_args_offset() + 1);
+    constexpr auto ot_args = TensorAccessorArgs<o_args.next_compile_time_args_offset() + 2>();
     constexpr uint32_t TILE = 4096;
 
     const uint32_t u = get_arg_val<uint32_t>(0);
@@ -92,5 +98,38 @@ void kernel_main() {
     noc.async_write(cb, t_acc, 4, {.offset_bytes = OT}, {.page_id = u, .offset_bytes = 0});
     noc.async_read_barrier();
     noc.async_write(cb, o_acc, EMB_PAGE, {.offset_bytes = OT + 64}, {.page_id = u, .offset_bytes = 0});
+    if constexpr (TILE_OUT) {
+        static_assert(NU <= 32);
+        // L1: the row with +0.0 zeros at OC, then 512 B of zeros at OZ; bf16 tile c = columns 32 c .. 32 c + 31
+        constexpr uint32_t OC = OT + 64 + ((EMB_PAGE + 63) / 64) * 64, OZ = OC + ((EMB_PAGE + 63) / 64) * 64;
+        noc.async_write_zeros(cb, 512, {.offset_bytes = OZ});
+        volatile tt_l1_ptr uint32_t* src = pr0 + (OT + 64) / 4;
+        volatile tt_l1_ptr uint32_t* dst = pr0 + OC / 4;
+        for (uint32_t i = 0; i < EMB_PAGE / 4; ++i) {
+            const uint32_t x = src[i];
+            dst[i] = ((x & 0x7FFF0000u) ? (x & 0xFFFF0000u) : 0u) | ((x & 0x7FFFu) ? (x & 0xFFFFu) : 0u);
+        }
+        noc.write_zeros_l1_barrier();
+        const auto t_out = TensorAccessor(ot_args, get_common_arg_val<uint32_t>(4), 2048);
+        constexpr uint32_t NT = EMB_PAGE / 64;
+        const uint32_t own = ((u >> 4) << 10) + ((u & 15) << 5);  // face (u / 16) * 2, row u % 16 (16 bf16 = 32 B)
+        for (uint32_t c = 0; c < NT; ++c) {
+            noc.async_write(cb, t_out, 32, {.offset_bytes = OC + c * 64}, {.page_id = c, .offset_bytes = own});
+            noc.async_write(cb, t_out, 32, {.offset_bytes = OC + c * 64 + 32}, {.page_id = c, .offset_bytes = own + 512});
+        }
+        // faces 2 h and 2 h + 1 hold rows 16 h .. 16 h + 15; their rows >= NU are padding
+        for (uint32_t c = u; c < NT; c += NU) {
+            for (uint32_t h = 0; h < 2; ++h) {
+                const uint32_t lo = NU > 16 * h ? (NU - 16 * h < 16 ? NU - 16 * h : 16) : 0;
+                if (lo == 16) {
+                    continue;
+                }
+                for (uint32_t f = 2 * h; f < 2 * h + 2; ++f) {
+                    noc.async_write(
+                        cb, t_out, (16 - lo) * 32, {.offset_bytes = OZ}, {.page_id = c, .offset_bytes = f * 512 + lo * 32});
+                }
+            }
+        }
+    }
     noc.async_write_barrier();
 }
