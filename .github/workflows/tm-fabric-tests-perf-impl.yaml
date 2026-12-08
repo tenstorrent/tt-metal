@@ -158,6 +158,15 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           prefix: "test_reports_"
+      # Fabric BW / latency summary CSVs (golden format). Uploaded on every
+      # ref so branch runs can be used to (re)generate goldens.
+      - name: Upload fabric perf summary csvs
+        uses: tenstorrent/tt-metal/.github/actions/upload-artifact-with-job-uuid@main
+        timeout-minutes: 10
+        if: ${{ !cancelled() && matrix.test-group.upload_benchmarks == true }}
+        with:
+          prefix: fabric-perf-csv-${{ matrix.test-group.sku }}-
+          path: /work/generated/fabric
       # Coverage: entries that emit fabric BW / latency CSVs opt in via
       # `upload_benchmarks: true` (see fabric_perf_tests.yaml). On main,
       # check for the generated files and SFTP them to the perf dashboard.
