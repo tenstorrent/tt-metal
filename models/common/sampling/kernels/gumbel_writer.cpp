@@ -26,15 +26,19 @@
 
 namespace {
 constexpr int32_t kPosInfKey = 0x7F800000;  // signed key of +inf; larger keys are +NaN
+constexpr int32_t kNegZeroKey = -1;         // signed key of -0.0 (+0.0 has key 0)
 // IEEE-754 bits as int32 -> signed key with the same order as the float values
 inline int32_t signed_key(int32_t b) { return b ^ ((b >> 31) & 0x7FFFFFFF); }
 
+// A new maximum with -0.0's key is kept as +0.0's key: -0.0 == +0.0, so a later +0.0 must not beat it and the pick
+// must see equal keys (a greedy row, noise weight 0, can turn a -0.0 logit into +0.0 on some launches). Done only
+// when the maximum changes: a check per element costs ~11% of the draw time in this scalar scan.
 inline void scan_face_row(
     const volatile tt_l1_ptr int32_t* v, uint32_t cols, uint32_t id0, int32_t& best_key, uint32_t& best_id) {
     for (uint32_t c = 0; c < cols; ++c) {
         const int32_t k = signed_key(v[c]);
         if (k > best_key && k <= kPosInfKey) {
-            best_key = k;
+            best_key = k == kNegZeroKey ? 0 : k;
             best_id = id0 + c;
         }
     }

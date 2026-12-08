@@ -513,6 +513,13 @@ class TTSampling(LightweightModule):
             # Fail loudly: a model that advertises supports_device_full_vocab_sampling without this path would have
             # its unbounded rows clamped to max_top_k, i.e. sampled inexactly without any error.
             raise ValueError(f"full_vocab_device_sampling: {reason}; leave it off on this mesh")
+        for name in ("forward", "reset_params"):
+            if getattr(type(self), name) is not getattr(TTSampling, name):
+                # e.g. a fused sampler with its own forward would never take the path but would get unclamped top-k
+                raise ValueError(
+                    f"full_vocab_device_sampling: {type(self).__name__} overrides TTSampling.{name}, where the path "
+                    "is selected and run; leave it off for this sampler"
+                )
         if self.max_batch_size != 32:
             raise ValueError(
                 f"full-vocab device sampling samples 32 rows per sampling group, got max_batch_size={self.max_batch_size}"

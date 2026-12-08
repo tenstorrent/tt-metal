@@ -190,9 +190,9 @@ class GumbelSampler:
             raise ValueError(f"full-vocab sampling: unsupported logits dtype {logits.dtype}")
 
     def bind(self, logits):
-        """Build the noise program for this logits tensor (host only). A no-op when the tensor's shape, dtype and
-        address match the current program."""
-        spec = (tuple(logits.shape), logits.dtype, logits.buffer_address())
+        """Build the noise program for this logits tensor (host only). A no-op when the tensor's shape, dtype, memory
+        config and address match the current program."""
+        spec = (tuple(logits.shape), logits.dtype, str(logits.memory_config()), logits.buffer_address())
         if spec == self._logits_spec:
             return
         self._check_logits(logits)
@@ -277,7 +277,9 @@ class GumbelSampler:
         self._noise_program = mesh_program
         self._logits_spec = spec
         self.binds += 1
-        logger.debug(f"Full-vocab sampler bound to logits at {spec[2]:#x} ({logits.dtype}), bind #{self.binds}")
+        logger.debug(
+            f"Full-vocab sampler bound to logits at {logits.buffer_address():#x} ({logits.dtype}), bind #{self.binds}"
+        )
 
     def _cb(self, index, pages, page_size, dtype, core_ranges=None):
         return ttnn.CBDescriptor(

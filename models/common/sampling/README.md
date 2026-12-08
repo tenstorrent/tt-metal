@@ -265,7 +265,11 @@ vocabulary with FP32 Gumbel noise `G`: an exact draw from `softmax(logits / T)`.
 - Limits: `max_batch_size` 32 per sampling group; no logprobs; request seeds are not followed (seeded batches
   stay on the top-k path).
 - Validated on Blackhole meshes of 1x1 to 1x4 (P150, P300, QuietBox 2). Elsewhere (Wormhole, 2D meshes, more
-  devices) TTSampling raises `ValueError` when the flag is set; see `full_vocab.unsupported_mesh_reason`.
+  devices) TTSampling raises `ValueError` when the flag is set; see `full_vocab.unsupported_mesh_reason`. It also
+  raises for subclasses that replace `forward` or `reset_params` (the path is selected and run there).
+- Logits must have all 32 rows per device (`[1, 1, 32, vocab shard]`, tile layout); decode buckets with fewer rows
+  are rejected. Callers that bypass `SamplingGenerator` must pass `request_seeded=True` to `reset_params` for
+  batches with request seeds, or those batches take the noise path and ignore the seeds.
 
 ## Pitfalls
 

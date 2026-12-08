@@ -57,8 +57,9 @@ BLACKHOLE_ONLY = pytest.mark.skipif(
     unsupported_mesh_reason(ttnn.get_arch_name(), (1, 1)) is not None,
     reason="full-vocab device sampling is validated on Blackhole only (full_vocab.unsupported_mesh_reason)",
 )
-# Vocabularies of Llama 2 / Mistral, Llama 3, Qwen 2-3, gpt-oss, Gemma 3
-VOCABS = [32000, 128256, 151936, 201088, 262144]
+# Vocabularies of Llama 2 / Mistral, GPT-2 (not a multiple of 32: the last tile is partial), Llama 3, Qwen 2-3,
+# gpt-oss, Gemma 3
+VOCABS = [32000, 50257, 128256, 151936, 201088, 262144]
 FABRIC_DEVICE_PARAMS = [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}] if len(ttnn.get_device_ids()) > 1 else [{}]
 TRACE_DEVICE_PARAMS = [{**FABRIC_DEVICE_PARAMS[0], "trace_region_size": 23887872}]
 # Identical-logit row pairs (same face, across the 16-row face boundary, first / last row)
@@ -84,13 +85,14 @@ class _Args:
     full_vocab_sampling_cores: int = 32
 
 
-def make_args(mesh_device, vocab_size: int, *, full_vocab: bool = True) -> _Args:
-    """Vocab sharded along the long axis of 1-D meshes and along the columns of 2-D meshes (rows replicate)."""
+def make_args(mesh_device, vocab_size: int, *, full_vocab: bool = True, pad_to: int = 32, extra: int = 0) -> _Args:
+    """Vocab sharded along the long axis of 1-D meshes and along the columns of 2-D meshes (rows replicate). Each
+    device's shard is rounded up to a multiple of pad_to, plus `extra` columns (an LM head padded beyond the tile)."""
     shape = tuple(mesh_device.shape)
     axis = 0 if (shape[1] == 1 and shape[0] > 1) else 1
     shards = shape[axis]
     per_device = -(-vocab_size // shards)
-    per_device = -(-per_device // 32) * 32
+    per_device = -(-per_device // pad_to) * pad_to + extra
     grid = mesh_device.compute_with_storage_grid_size()
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
     return _Args(
@@ -257,10 +259,13 @@ def test_format_keeps_unbounded_top_k_only_when_asked():
 @pytest.mark.parametrize("mesh_device", MESHES, indirect=True)
 @pytest.mark.parametrize("device_params", FABRIC_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("vocab_size", VOCABS)
-def test_full_vocab_ids_padding_and_device_agreement(mesh_device, vocab_size):
+# (pad_to, extra): 64 keeps the top-k path's single-device split tile-aligned (padded_vocab_size / 2); the wide case
+# adds 16 whole padded tiles per device.
+@pytest.mark.parametrize("pad_to, extra", [(64, 0), (512, 512)], ids=["tile_pad", "wide_pad"])
+def test_full_vocab_ids_padding_and_device_agreement(mesh_device, vocab_size, pad_to, extra):
     """One dominant token per row (+40 over everything else) at ids on tile, core and shard boundaries: the draw
     must return exactly that global id on every device; padded ids hold PAD_VALUE and must never win."""
-    args = make_args(mesh_device, vocab_size)
+    args = make_args(mesh_device, vocab_size, pad_to=pad_to, extra=extra)
     tt_sampling = TTSampling(mesh_device=mesh_device, tt_ccl=None, args=args)
     sampler = tt_sampling.full_vocab_sampler
     shard_width = sampler.shard_width
@@ -311,6 +316,10 @@ def test_full_vocab_greedy_rows_bit_exact(mesh_device):
         a = (r * 4099) % vocab_size
         b = min(a + width, vocab_size - 1)  # usually another shard
         logits[r, a] = logits[r, b] = 9.0  # exact tie: a must win
+    for r in (28, 30):  # row maximum 0, as -0.0 at the lower id and +0.0 at a higher id (another shard): a must win
+        a, b = 1000 + r, vocab_size - 1 - r
+        logits[r, :vocab_size] = -logits[r, :vocab_size].abs() - 1.0
+        logits[r, a], logits[r, b] = -0.0, 0.0
     temps = [0.0 if r % 2 == 0 else 1.0 for r in range(BATCH_SIZE)]
     reset(sg, openai_params(temperature=temps))
     assert sg.tt_sampling.full_vocab_sampling
