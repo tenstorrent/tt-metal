@@ -26,10 +26,10 @@ State at 20:10 PST 12-07 (run 5427). Read this first; do not redo finished steps
 
 ## What runs
 
-Two chains, started again 20:03 PST 12-07 with `ttp detach` (logs `s1473.log`, `d1473.log` in run folder 5427):
+Two chains, started again 20:01 PST 12-07 with `ttp detach` (logs `s1473.log`, `d1473.log` in run folder 5427):
 
-- `s` = `chain1473.sh s sparse 10 5 15` (keys from s.2)
-- `d` = `chain1473.sh d dense 10 5 15` (keys from d.2)
+- `s` = `chain1473.sh s sparse 10 5 15` (keys from s.2; first job: blx04 job 774, place 6 in line at 20:01 PST)
+- `d` = `chain1473.sh d dense 10 5 15` (keys from d.2; first job: blx04 job 775, place 7 in line)
 
 First start, 19:38 PST (run 5398): jobs 763 (sparse) and 764 (dense) waited 995 s, ran 5.5 s and ended exit 4
 with no test run: `ERROR: not found: ...test_bench_flash_minimax_h3.py::test_flash_bench` after `collected 0
