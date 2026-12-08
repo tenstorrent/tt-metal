@@ -1,0 +1,8 @@
+FastH3 landed a commit on ltx-rt: https://github.com/tenstorrent/tt-metal/commit/@SHA@ (order: message id 3815, ErosMax colours). Nothing to do on your side unless you want it off.
+What it does: ErosMax (v1t) two-pass start-picture clips at 4, 6 and 8 s, 1344x768 now take the same two colour trims as the 10 s and 5 s 1344x768 clips: frames 0-8 are held at the colour of the start picture, and the rest of the clip keeps that level. Luma is not touched. No other length or shape changes with this commit.
+Keys, both on by default, the same as for 10 s: MINIMAX_H3_CHROMA_PICTURE_REF=0 turns off the picture gain alone; MINIMAX_H3_CHROMA_RAMP_TRIM=0 turns both off (the clip as before).
+Rows (blx04 job @JOB@, hedgehog start picture, seeds 42 / 43 / 44, each clip against its trims-off twin from the same noise in the same job; tested head 62f80d88bdf5, the landed commit is its 4, 6 and 8 s commit alone on the ltx-rt tip): colour of the exported clip against the start picture, on / off:
+@ROWS@
+@LUMA@
+Not on ltx-rt: 15 s 1344x768, 768x1344 and 768x768 two-pass clips keep their colour as before (first frame about 4-6 % over the picture); their rows miss the pass line with the trims as they are and their commits wait for a change of the trim or of the line.
+[Authored by AI]

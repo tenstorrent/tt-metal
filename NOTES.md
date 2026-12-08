@@ -210,3 +210,9 @@ of chroma magnitude over the picture's on those blocks, and the share of blocks 
   (through the absolute `fasth3-cpu`); 4) if the rows pass: write sulphur-x.txt, `ttp detach landx --idle-ok "waits on
   the push queue" -- tt-project/t1520/landx.sh`; 5) final hand-off: fill `tt-project/t1520/MESSAGE-draft.md`
   (`rowstable.sh` prints the rows block) into result.json `message`, with `cells`, `no_push` and the three follow-ups.
+
+## State at 16:00 EST, run 5806 hand-off (waiting)
+- blx04 job 220 (j4: 1344x768 at 4, 6 and 8 s) runs; rows driver `rows1520c` writes ROWS.txt lines 31-39 and `tt-project/t1520/rows1520.j4.done`.
+- 5 s push in flight by `land5s` (marker in `tt-project/t1520/5s.marker`); it sends both notes by itself.
+- `tt-project/t1520/sulphur-x.draft.txt`: text for the 4/6/8 s note; fill @JOB@, @ROWS@ (rowstable.sh lines of the three lengths), @LUMA@ (the luma and flicker line from CONTROL.txt), keep @SHA@, save as `sulphur-x.txt` (under 4000 chars), then start `landx` (see "State at 16:00 EST" above).
+- result.json of this run: waiting on `tt-project/t1520/probe1520b.sh`.
