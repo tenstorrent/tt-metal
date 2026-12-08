@@ -64,3 +64,54 @@ Still open: why these do the base cycle count (ring attention op source in B).
 3. Notes to tt-buddy and Quad (ids into this file).
 4. `ttp note` ROWS blx04 chip clock (3 parts max).
 5. fasth3-reconcile bucket lines; `ttp obligation progress o569`; tp-commit --check; result.json.
+
+## State at 03:08 PST 12-08 (after the 4th compaction)
+
+### Step 4, result: the 8 chips are the two columns that hold the box's two slowest chips
+Scripts `eight1497.py`, `start1497.py`; outputs `/home/smarton/fasth3/data/t1497/eight-10s.txt`, `start-10s.txt`
+(job 030, forward [13399, 14524), 47 attention programs on 114 cores).
+- The 8 chips do 35.28 M cycles a program, spread over chips 0.031 M; the 24 do 37.46 M, spread 1.80 M.
+  In the forward's first attention program all 32 chips do the same count (24 over 8: -0.0 %); the extra
+  grows 0.6, 2.0, 2.1, 3.0 % and holds at about 7 % (p50 7.0, max 8.0).
+- No launch stagger inside a program (first-to-last start 0), same gap before it on both groups.
+- Sums a forward: the 8 take 1,384-1,483 ms in attention in step with their own clock; the 24 take
+  1,462-1,517 ms whatever their clock (they busy-wait inside the op: `fused_op_receiver.hpp:57-69`).
+- attention + to_out is the same on all 8 (1,570-1,583 ms). to_out is 92 ms on chips 15 and 20 (the least
+  of all 32) and 149-196 ms on the other six: those six wait in to_out.
+- Chips 15 and 20 are the slowest clocks of the box in that forward: 1,120.8 and 1,124.4 MHz; the third
+  slowest is 1,149.4 (chip 22), box mean 1,177.7.
+- to_out runs along mesh axis 0 (tensor parallel, `models/tt_dit/layers/linear.py:495-506`): its group of 4
+  is a mesh column. Column 3 = chips 3, 7, 15, 11; column 7 = chips 24, 28, 20, 16. So the 8 chips are
+  exactly the two columns of chips 15 and 20.
+- Time line per chip (starts of the forward's first program taken as one moment): from block 6 on, column 3
+  starts attention 9.4 ms and column 7 1.6 ms after the 24's mean; chips 15 and 20 start with their column
+  (0.13 ms) and end 1.3-2.0 ms after its other three. Forward ends agree to 0.12 ms over the 32 chips.
+- Cycles outside attention + to_out: chip 15 628 ms x 1.1208 = 704 M; a chip of the 24 597 ms x 1.177 =
+  703 M. So that part is work with one count on every chip, and chip 15 waits nowhere.
+Reading: the forward's time is its fixed cycle count over the slowest chip's clock (2,200 ms x 1,120.8 MHz
+= 2,466 M cycles). Chips 15 and 20 fall behind over the first 5 blocks; their column mates wait for them in
+to_out and so enter the next attention late with them; the other 24 chips wait in attention for those
+columns' shards. The "extra cycles" bucket is that wait, not work: it is the clock spread seen from the
+faster chips. Ring source (subagent): same schedule for every ring position; nothing in it singles out
+columns 3 and 7.
+Sizes (estimates, model: time = cycles / slowest clock; assumes the count does not grow at a higher clock):
+attention on chip 15: 1,658.3 M / 1,120.8 = 1,479.6 ms against 1,228.3 at 1,350 MHz: +251 ms a forward
+(task 1491's two buckets 183.0 + 65.1 = 248.1). Whole forward: 2,466 M / 1,350 = 1,827 ms: -373 ms a
+forward, 2.2 s a 10 s clip of 6 forwards (upper bound). Split: mean clock 1,350 -> 1,178: 266 ms a forward
+(1.6 s a clip); slowest chips below the mean: 107 ms a forward (0.64 s a clip). If only chips 15 and 20 ran
+at the third slowest's 1,149 MHz: -54 ms a forward, 0.3 s a clip.
+
+### Step 5, the line for task 1486 (not run)
+Profiled cell: keep `ops.csv`; `clock1497.py <ops.csv> <first op id of a forward>` gives each chip's clock
+under load with no setting changed. Add, on one profiled forward only (not a timed one),
+`TT_METAL_STREAMING_PROFILER_SYNC_CHECK=1` (off by default; takes a third idle eth core per chip and fabric
+bandwidth; logs "sync check chip N AICLK: mean, sd, range", `sync/check.cpp:389`). A telemetry read while a
+forward runs (`get_aiclk()`, `get_aiclk_arbitration()`, tag AICLK_ARB_MAX, firmware 19.7 or later;
+`umd/tools/telemetry.cpp:39-57`, Python `py_api_telemetry.cpp:272`) names the winning limit; it is a read,
+but through the box's broker only.
+
+### Next steps, in order
+1. 15 s check: `clock1497.py /home/smarton/fasth3/data/t1491/out/pr3/ops.032.csv <first id>`: are 15 and 20
+   the slowest again.
+2. Notes to tt-buddy and Quad (ids here). 3. `ttp note` ROWS blx04 chip clock (3 parts max).
+4. fasth3-reconcile bucket lines; `ttp obligation progress o569`, then receipt; tp-commit --check; result.json.
