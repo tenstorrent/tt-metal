@@ -104,7 +104,7 @@ bool is_uint16_32_on_quasar(const Tensor& tensor) {
 
 // The two Quasar checks share this error message text, so that a caller who breaks one limit also learns the other
 // one, instead of resolving one message and then hitting the other.
-constexpr std::string_view kQuasarLimits =
+constexpr std::string_view QUASAR_LIMITS =
     "On Quasar, gather supports only the last dimension as dim, and a TILE layout tensor of dtype UINT16 or UINT32 "
     "needs last two dimensions that are multiples of the tile size. Prepare the tensors in this form before they "
     "are moved to the device.";
@@ -123,7 +123,7 @@ void validate_quasar_tile_fill(const Tensor& tensor, std::string_view tensor_nam
         shape,
         tt::constants::TILE_HEIGHT,
         tt::constants::TILE_WIDTH,
-        kQuasarLimits);
+        QUASAR_LIMITS);
 }
 
 /**
@@ -171,7 +171,7 @@ Tensor pre_gather_transform_tensor(
         static_cast<int>(dim),
         tensor_name,
         input_tensor.dtype(),
-        kQuasarLimits);
+        QUASAR_LIMITS);
 
     // If dim is not last dimension transpose it
     Tensor transposed_tensor = reduction_common::perform_transpose(input_tensor, is_dim_last_idx, dim, -1);
