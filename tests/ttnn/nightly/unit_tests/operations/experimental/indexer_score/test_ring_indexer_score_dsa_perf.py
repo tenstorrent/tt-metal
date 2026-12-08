@@ -81,15 +81,16 @@ def _ring_indexer_fabric_router_config():
 # a symmetric relative band. These are warm trace-replay realtime-profiler
 # baselines taken on the complete physical boxes.  A value is deliberately per
 # SKU: the proxy retains the box's actual fabric path rather than treating a 4x1
-# subset of an 8x1 box as equivalent.
+# subset of an 8x1 box as equivalent. The current values are those box baselines
+# scaled by the Galaxy packer-gate gain; re-measure them on the boxes.
 RING_INDEXER_PERF_MARGIN = 0.02
 RING_INDEXER_PERF_REPLAYS = 3
 RING_INDEXER_EXPECTED_FPU_UTIL = {
     # (SP ranks, KV prefix): expected fused-program FPU utilization, percent.
-    (4, GLM53_KV_55K): 55.3,
-    (4, GLM53_KV_512K): 64.9,
-    (8, GLM53_KV_55K): 59.8,
-    (8, GLM53_KV_512K): 62.2,
+    (4, GLM53_KV_55K): 59.2,
+    (4, GLM53_KV_512K): 72.7,
+    (8, GLM53_KV_55K): 64.0,
+    (8, GLM53_KV_512K): 69.7,
 }
 
 _FABRIC_2D_TORUS_DEVICE_PARAMS = {

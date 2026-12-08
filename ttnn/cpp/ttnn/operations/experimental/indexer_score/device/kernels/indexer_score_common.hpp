@@ -54,6 +54,7 @@ constexpr uint32_t cb_scaler = get_compile_time_arg_val(num_dim_args + iscore::c
 constexpr uint32_t cb_pool_scratch = get_compile_time_arg_val(num_dim_args + iscore::cb_pool_scratch_arg);
 constexpr uint32_t cb_block_max = get_compile_time_arg_val(num_dim_args + iscore::cb_block_max_arg);
 constexpr uint32_t cb_max_slice = get_compile_time_arg_val(num_dim_args + iscore::cb_max_slice_arg);
+constexpr uint32_t cb_q_gated = get_compile_time_arg_val(num_dim_args + iscore::cb_q_gated_arg);
 
 // Dim args + CB indices are common to all kernels; per-kernel compile-time args start here.
 constexpr uint32_t num_common_ct_args = num_dim_args + iscore::num_cb_args;
@@ -71,10 +72,24 @@ constexpr bool stream_heads = heads_per_group < num_heads;
 // Shared so the producer (reader) and consumer (compute) granularities can't drift apart.
 constexpr uint32_t mm_col_batch = 8;
 
+// Packer gate (host: packer_gate_for): |w| folded into a bf16 copy of q, each matmul pass of one head over
+// packer_gate_cols k-columns relu-packed into L1-accumulated positive-w-row and negative-w-row sums.
+constexpr bool packer_gate = get_named_compile_time_arg_val("packer_gate") != 0;
+constexpr uint32_t packer_gate_cols = get_named_compile_time_arg_val("packer_gate_cols");
+
 // Derived tile counts for the per-unit circular-buffer blocks.
 constexpr uint32_t q_group_tiles = heads_per_group * q_tiles_per_unit * head_dim_tiles;  // [QC][HB][Dt]
-constexpr uint32_t w_group_tiles = num_heads * q_tiles_per_unit;                         // [QC][Hi]
-constexpr uint32_t k_chunk_tiles = k_tiles_per_unit * head_dim_tiles;                    // [KC][Dt]
+// Gate sign tile (packer gate): word q_row * num_heads + head = the head's negative-w rows of that q tile-row
+// (bit r = tile row r), after the [QC][Hi] gate tiles.
+constexpr uint32_t w_sign_tile = num_heads * q_tiles_per_unit;
+constexpr uint32_t w_group_tiles = w_sign_tile + (packer_gate ? 1 : 0);  // [QC][Hi] (+ sign tile)
+constexpr uint32_t k_chunk_tiles = k_tiles_per_unit * head_dim_tiles;    // [KC][Dt], or [Dt][KC]
+
+// k chunk tile slot of (k column, head-dim step): column-major [KC][Dt], or k-step-major [Dt][KC] on the
+// packer gate so one matmul step reads packer_gate_cols consecutive columns.
+constexpr uint32_t k_chunk_tile(uint32_t k_col, uint32_t dim_tile) {
+    return packer_gate ? dim_tile * k_tiles_per_unit + k_col : k_col * head_dim_tiles + dim_tile;
+}
 
 // Thin wrapper binding the shared work-split formula to this kernel's CT dims: unmasked prefix
 // k-tiles of absolute q-tile-row q_row_abs in a unit. chunk_start_tiles is the per-device runtime
