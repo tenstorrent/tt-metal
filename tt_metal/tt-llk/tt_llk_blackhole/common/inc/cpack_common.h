@@ -450,6 +450,21 @@ struct llk_pack_lofi_api
 {
     static constexpr bool value = false;
 };
+// Specialized from the kernel's CB formats (llk_pack_common_api.h): in0 or in1 is 32 bit, which the unpackers read at twice the
+// bytes of a 16-bit operand.
+template <int api>
+struct llk_pack_in32_api
+{
+    static constexpr bool value = false;
+};
+
+// Specialized from the kernel's pack formats (llk_pack_common_api.h): every pack output is 32 bit.
+template <int api>
+struct llk_pack_out32_api
+{
+    static constexpr bool value = false;
+};
+
 // Only a kernel with a matmul API reaches the matmul contexts; dep, a template parameter of the caller, delays the lookup.
 template <std::uint32_t dep, int... id>
 constexpr bool llk_pack_matmul_any(std::integer_sequence<int, id...>)
@@ -486,6 +501,42 @@ struct llk_pack_shape_set
 };
 
 #pragma GCC diagnostic pop
+// the probe depends on dep, so it reads the marks of the whole kernel (at the end of the unit); a mark is set only where a matmul
+// header instantiates llk_pack_shape_set<N>, so the probe is false in a kernel without one
+template <int N, std::uint32_t dep, typename = decltype(llk_pack_shape_used(llk_pack_shape_tag<N + 0 * dep>{}))>
+constexpr bool llk_pack_shape_marked(int)
+{
+    return true;
+}
+template <int N, std::uint32_t dep>
+constexpr bool llk_pack_shape_marked(...)
+{
+    return false;
+}
+
+// A custom matmul (no MOP) at LoFi with a 32-bit operand or output keeps the early release: its math does not wait on it there.
+template <std::uint32_t dep>
+constexpr bool llk_pack_custom_early()
+{
+    return llk_pack_matmul_api<dep * 0 + 3>::value && llk_pack_lofi_api<dep * 0 + 1>::value &&
+           (llk_pack_in32_api<dep * 0 + 1>::value || llk_pack_out32_api<dep * 0 + 1>::value);
+}
+
+// A matmul kernel other than a norm one, whose unpackers bound it: at half sync with fp32 DEST or at LoFi an earlier pack start
+// costs them L1 grants. Only tall blocks lose them, so a kernel whose constant blocks are all not tall keeps the early start; at LoFi
+// a one-row block of two or more tiles (mark 9) loses them too.
+template <std::uint32_t dep>
+constexpr bool llk_pack_late_start(const bool is_fp32_dest_acc_en)
+{
+    return (is_fp32_dest_acc_en || llk_pack_lofi_api<dep * 0 + 1>::value) && llk_pack_matmul_kernel<dep>() && !llk_pack_norm_api<dep * 0 + 1>::value &&
+           !(llk_pack_shape_marked<5, dep>(0) && !llk_pack_shape_marked<6, dep>(0) &&
+             !(llk_pack_lofi_api<dep * 0 + 1>::value && llk_pack_shape_marked<9, dep>(0) && !llk_pack_shape_marked<11, dep>(0))) &&
+           !llk_pack_custom_early<dep>();
+}
+
+// The capability marker the tt-llk test shim tests for (pack_api_shim.h): llk_pack_late_start exists.
+#define LLK_PACK_LATE_START 1
+
 // Specialized by each header of a pack-thread SFPU init with its own id, 1 to llk_pack_sfpu_api_ids: a kernel that includes
 // one can run SFPU code on the pack thread.
 inline constexpr int llk_pack_sfpu_api_ids = 9;
@@ -582,6 +633,7 @@ inline constexpr PackMode llk_pack_default_mode = PackMode::Default;
 template <PackMode pack_mode = PackMode::Default, bool reconfigured = false, bool store_state = true, bool zero_ch1 = false, bool ch1_u2d = true>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
+    llk_pack_live_forget();
     std::uint32_t x_stride = datum_size_in_bytes(pack_src_format);
     // The state stores first: behind the config writes they wait for them.
     if constexpr (store_state)
@@ -733,6 +785,8 @@ inline constexpr bool pack_strides_writer = false;
 // LLK_PACK_MARK_BASE + LLK_PACK_MARK_RUNTIME for a run time one; and the strides tags of the tilize and untilize headers.
 constexpr int LLK_PACK_MARK_BASE    = 256;
 constexpr int LLK_PACK_MARK_RUNTIME = 0xFF;
+constexpr int LLK_PACK_TAG_UNTILIZE = 1;
+constexpr int LLK_PACK_TAG_TILIZE   = 5;
 // One list of the pack_strides_writer tags (1 to LLK_PACK_STRIDES_WRITER_TAGS). d is 0 through a template parameter of the caller
 // (static_cast<int>(dep) * 0), so the tags are read where the caller is instantiated, after the headers that specialize them.
 constexpr int LLK_PACK_STRIDES_WRITER_TAGS = 10;
@@ -1255,6 +1309,7 @@ __attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const std::uint32_t num_faces,
     const bool partial_face)
 {
+    llk_pack_live_forget();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
     LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
@@ -1678,6 +1733,7 @@ inline void configure_pack(
     const bool partial_face                         = false,
     const std::uint32_t relu_config                 = 0)
 {
+    llk_pack_live_forget();
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_src_format & 0xF), static_cast<DataFormat>(pack_dst_format & 0xF)),
