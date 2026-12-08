@@ -130,3 +130,19 @@ Run 5513 (12-07 23:38 PST start).
   ROWS erosmax-colour ramp-confirm (3 parts under 1,100 characters) with the picture-referenced rows; then build only
   if every fresh clip holds (cell: ErosMax v1t two passes, start picture, 10 s 1344x768; key
   MINIMAX_H3_CHROMA_RAMP_TRIM), else hand the rows back with no code.
+
+## 00:59 PST 12-08 (run 5524, after the 7th compaction): state of the confirm read
+
+- F1 face `v1th-fas-10-f8-2p-s44`: g_8 0.9877, trimmed. Numeric lines G-a to G-d ok for prc; the picture-referenced
+  measure ok too. Played pair viewed (sheet0 frames 0-7, 1x crops of wall and curtain): the 8x difference panel is
+  near black on the static regions; no colour step, no dither or banding pattern, no hue change. C-1 holds by eye.
+- F3 hedgehog seed 45 `v1th-ex4s-10-f8-2p-s45`: g_8 0.9510, trimmed. G-a to G-d ok (rows in `read-<name>.txt`).
+  Played pair viewed (sheet0, 1x crops of sign and leaves): difference panel near black on sign, leaves and ground,
+  a faint outline on the hedgehog and on the saturated green poster at 8x; nothing at 1x. C-1 holds by eye.
+- F2 tracking `v1th-mos-10-f8-2p-s44`: trimmed (a prb export exists); its read was still running at 00:59 PST
+  (`$TTP_RUN_DIR/read1487.rc` absent). Colour against the start picture at 0 2 4 8 24 48 120: as served
+  1.072 1.096 1.093 1.040 1.103 1.532 2.431, prc 1.072 1.070 1.067 1.015 1.075 1.492 2.365, picture-referenced
+  0.994 0.994 0.990 0.941 0.996 1.386 2.200 (the scene changes, so later frames are not a colour-hold read).
+- Next: F2's lines C-1 to C-4 (`X/mo/read-v1th-mos-10-f8-2p-s44.txt`, sheet0 and crops with head and jacket
+  windows), the verdict per clip, the note `ROWS erosmax-colour ramp-confirm`, then the build only if all three hold.
+- No build code written yet. Build design: NOTES section of 01:00 PST and the summary in the run's transcript.
