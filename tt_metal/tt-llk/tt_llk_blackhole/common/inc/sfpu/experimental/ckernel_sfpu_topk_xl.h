@@ -3831,7 +3831,14 @@ inline void _topk_xl_split_transpose_(const std::uint32_t tile_offset)
 {
     // A SrcA/SrcB release just before must land before the transpose tests the banks.
     TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
-    set_dst_write_addr_offset(tile_offset);
+    // In 32-bit Dst, rows 256..511 (bits 9:8 = 01) and 512..767 (bits 9:8 = 10) alias to the same Half B
+    // storage (half = bit 9 | bit 8). transpose_dest_face_32b temporarily clears ALU_ACC_CTRL_Fp32_enabled
+    // for its lo16 MOVA2D writeback, during which Blackhole's issue guard checks bit 9 alone. Addressing Half B
+    // at 512..767 keeps bit 9 == 1 so the guard sees Half B (avoiding both missed Half-B guards and false
+    // Half-A stalls against PACK's Half-A SFPU work).
+    const std::uint32_t dst_addr = ((tile_offset >= 256) ? (tile_offset + 256) : tile_offset) + get_dest_buffer_base();
+    LLK_ASSERT(dst_addr < 2 * DEST_REGISTER_HALF_SIZE, "Address overflow in _topk_xl_split_transpose_");
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, dst_addr);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
     transpose_N_faces<2 * split_row_scale<K>, true, 256, false>();
 }

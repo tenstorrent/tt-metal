@@ -218,10 +218,14 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
             }
             const std::uint32_t step = head ? r : c1 * STEPS_PER_CHUNK + r + slot_step0;
             // Every SFPU part two or more steps back must be done before this copy touches its tiles.
+            // K = 512 with 2 chunks places both chunks in Half A (tiles 0 and 1), so MATH waits for PACK's
+            // previous step (WAIT_SFPU) before issuing same-half FPU/move writes, guaranteeing MATH and PACK
+            // never touch the same Dst half concurrently for any (K, num_chunks).
             // Equivalent to posted - (prev_step_busy ? 1 : 0); it cannot wrap, because prev_step_busy is only
             // set right after posted++
             // below. The two cannot co-occur today, but a wrap here is a hang, not a wrong answer.
-            const std::uint32_t need = ((paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
+            const bool same_half     = (K == 512 && num_chunks == 2);
+            const std::uint32_t need = (same_half || (paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
             for (; taken < need; taken++)
             {
                 take_pack_token();
