@@ -136,4 +136,4 @@ Post `ROWS erosmax-colour pixel-ramp`, `refine`, `fast-pan` (see Log for which a
 
 ## Log
 - 23:24 PST: ROWS erosmax-colour pixel-ramp (3 parts), refine (3 parts), fast-pan (2 parts) posted; o569 progress recorded. Left: tp-commit --check, machine change #8150 kept with a reason, result.json, o569 receipt.
-- 23:34 PST: result.json written in run 5499 (status done, no_push; cells named, fast-landing and landing as cells_unrunnable; two follow-ups: ramp pr landing, fast const landing, each only if the coordinator takes it); o569 receipt recorded. Nothing left for this task.
+- 23:28 PST: result.json written in run 5499 (status done, no_push; cells named, fast-landing and landing as cells_unrunnable; two follow-ups: ramp pr landing, fast const landing, each only if the coordinator takes it); o569 receipt recorded. Nothing left for this task.
