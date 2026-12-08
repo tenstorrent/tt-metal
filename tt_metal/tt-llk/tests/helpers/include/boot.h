@@ -193,6 +193,8 @@ TT_ALWAYS_INLINE void device_setup()
     // Initialize tensix semaphores
     ckernel::t6_semaphore_init(ckernel::semaphore::UNPACK_TO_DEST, 0, 1);
     ckernel::t6_semaphore_init(ckernel::semaphore::MATH_DONE, 0, 1);
+    // The fuser's pack-to-unpack stage token; PACK_DONE is reserved for the profiler barrier (barrier.h).
+    ckernel::t6_semaphore_init(ckernel::semaphore::UNPACK_MATH_DONE, 0, 2);
     // A kernel that ends with a dest section still posted would otherwise stall the next math init.
     ckernel::t6_semaphore_init(ckernel::semaphore::MATH_PACK, 0, 2);
 #if defined(LLK_BARRIER_ON_TRISC)

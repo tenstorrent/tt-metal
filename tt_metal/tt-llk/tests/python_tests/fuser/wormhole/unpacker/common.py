@@ -115,7 +115,7 @@ def unpack_to_dest_section_done(
 def sync_with_packer(config: "GlobalConfig", operation: "L1Operation") -> str:
     if operation.needs_pack_sync:
         return (
-            "t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE);\n"
-            "t6_semaphore_get<>(semaphore::PACK_DONE);\n"
+            "t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::UNPACK_MATH_DONE);\n"
+            "t6_semaphore_get<>(semaphore::UNPACK_MATH_DONE);\n"
         )
     return ""

@@ -97,7 +97,7 @@ def packer_dest_section_done(config: "GlobalConfig", operation: "L1Operation") -
 
 def packer_sync_with_unpacker(config: "GlobalConfig", operation: "L1Operation") -> str:
     if operation.has_pack_consumer:
-        return "t6_semaphore_post<>(semaphore::PACK_DONE);\n\n"
+        return "t6_semaphore_post<>(semaphore::UNPACK_MATH_DONE);\n\n"
     return ""
 
 
