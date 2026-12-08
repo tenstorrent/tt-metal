@@ -548,6 +548,8 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   --detach` of the 15 s cell, marker `tt-project/state/pushes/t1488-20261208-161913-4083944.json` (recorded in
   `data/t1488/land/push-15s.marker`); its checks spilled to yyz2-d26u02 by themselves.
 - Exact next step: `ttp push --result <marker>`. Pushed: `TTP_RESULT=$TTP_RUN_DIR/result.json bash
-  tt-project/t1488/after1488.sh` (landed note, note to sulphur, o569 receipt, the done hand-off), then
-  `ttp obligation receipt o600 "<the commit URL>"` by hand (after1488.sh does not know o600). Exit 5 (the tip kept
-  moving) or a rebase that changes product code under the commit: tell the coordinator, do not chase.
+  tt-project/t1488/after1488.sh` (landed note, note to sulphur, the o569 and o600 receipts, the done hand-off with
+  the spec's gap, reconcile, conclusion and cells lines; root commits 8d9363d285a2 and 420f85678d60). Run 5701 handed
+  off `waiting` (light) on `push-probe1488.sh` with after1488.sh as its on_pass_cmd, so this runs model-free. Its
+  exit 3 (the push did not land, or the tip moved and product code under the landed commit differs from
+  bb3645e89ac9): a standard run reads the push log; a moved tip is told to the coordinator, not chased.
