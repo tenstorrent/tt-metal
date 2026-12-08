@@ -42,9 +42,18 @@ job), and which start-picture hold avoids repeated frames on a pan (records). no
   sulphur task 9560, set 20:37 PST, expires 02:37 PST 12-08 unless lifted earlier): users first, the chain retries
   every 60 s by itself and submits ONE 600 s preemptable job when the hold lifts. No job id yet.
 
+- Run 5473 (21:45 PST 12-07, woken by the host reboot of 21:36 PST: the broker power-cycled blx04 for one chip off
+  the fabric). Nothing had been submitted before it: the old driver was refused 24 times (sulphur's hold, then the
+  broker's recovery) and died with the host; its EXIT trap left `ja.done` at 0 (set aside as `ja.done.reboot-2136`).
+  Fixed in `chain1480.sh` (a killed driver writes no end marker, commit 19aca6ea6fc4). CPU dry starts passed again
+  (`check`, `T1480_COLLECT=1`, `T1480_COLLECT=2`). Chain ja relaunched 21:47 PST: `ttp detach chain1480 --resumable
+  --idle-ok ...` in run 5473 (driver pid in `ja.pid`; keys continue at `ja.2`). Submit still refused, exit 75: sulphur's
+  hold file stands (task 9560, queued again after the reboot; expires 02:37 PST 12-08 unless lifted earlier). The chain
+  retries every 60 s and submits ONE 600 s preemptable job when the hold lifts. No job id yet.
+
 ## Next step
 
-(run after 5454) `bash tt-project/t1480/probe1480.sh ja` exits 0 once the chain ended and the post step ran. Then:
+(run after 5473) `bash tt-project/t1480/probe1480.sh ja` exits 0 once the chain ended and the post step ran. Then:
 1. `tail -c 1500 tt-project/t1480/ja.log`, `cat tt-project/t1480/ja.state tt-project/t1480/ja.done tt-project/t1480/ja.post.log`
    (job id; exit 0 = all 10 clips kept; a failed job: quote its last 20 log lines and first error line).
 2. Open the crops FIRST: Read `/home/smarton/fasth3/private/head-dip/t1480/job/look-<cell>.jpg` (s44-base, s44-p1a, ...,
