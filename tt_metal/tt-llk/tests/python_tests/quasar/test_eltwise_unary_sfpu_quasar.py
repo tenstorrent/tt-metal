@@ -1375,7 +1375,7 @@ def assert_sigmoid_edge_result(
     Silu of -inf and of a NaN is NaN (-inf times a zero sigmoid). Sigmoid of a NaN depends on its sign:
     the kernel negates the input and a negated positive NaN turns the exponential path into a finite
     saturation, so a NaN with the sign bit set returns NaN and one with it clear returns 1.0. That is what
-    the kernel does today, not a contract: a kernel that negates through a different instruction (an
+    the kernel does today, not a contract (tt-metal#68867 tracks it): a kernel that negates through a different instruction (an
     SFPLOADMACRO MAD) can change it, and then this check names the lanes. The sign the datacopy leaves in
     Dest decides which: the 32-bit-Dest FPU datacopy (ELWADD) clears the sign of a negative NaN.
     """
