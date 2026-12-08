@@ -24,14 +24,14 @@ case $QW in ''|*[!0-9]*) echo "RUN1467_QUEUE_S: a number"; exit 2 ;; esac
 [ -n "${TTP_RUN_DIR:-}" ] || { echo "start1528: run it inside a worker run (TTP_RUN_DIR)"; exit 2; }
 BOX=${BOX1467:-yyz2-d26u02}; case $BOX in yyz2-d26u02) ;; *) echo "BOX1467: this lane is yyz2-d26u02 only (yyz2-d35u08: tt-project/t1467)"; exit 2 ;; esac
 P=tt-project/harness/bin; E=tt-project/t1528; T=/mnt/raid/smarton/fasth3-dev1452
-bash $E/gate1528.sh $BOX || exit 1
+bash $E/gate1528.sh $BOX $(tail -n 2 /home/smarton/fasth3/data/t1528/own-jobs 2> /dev/null) || exit 1
 $P/ttp occupancy $BOX --step test || { echo "start1528: not started (ttp occupancy says the box is held)"; exit 75; }
 # no ssh of ours in the minutes of tt-buddy's reach check (minutes ending in 7, 8, 9)
 while case $(date +%M) in ?7|?8|?9) true ;; *) false ;; esac; do sleep 15; done
 H=$(timeout 150 $P/ttp lock --shared $BOX -- $P/ssh -o BatchMode=yes -o ConnectTimeout=45 $BOX "bash $T/bin/job1528.sh holders h$TAG" 2>&1 < /dev/null | tail -n 9 | cut -c1-200)
 echo "$H"
 echo "$H" | grep -q '^holders: none' || { echo "start1528: not started (the chips are held, another job of ours has the lock, or the box gave no answer)"; exit 4; }
-bash $E/gate1528.sh $BOX > /dev/null || { echo "start1528: not started (an owner's file changed to no)"; exit 1; }
+bash $E/gate1528.sh $BOX $(tail -n 2 /home/smarton/fasth3/data/t1528/own-jobs 2> /dev/null) > /dev/null || { echo "start1528: not started (an owner's file changed to no)"; exit 1; }
 NOW=$(TZ=America/Toronto date "+%H:%M EST %m-%d")
 $P/ttp note "$NOW: device job $MODE $TAG ($BUDGET s, ${ARG}) goes to tt-buddy's broker on $BOX under the exclusive lock; both owners' files say yes; holders none." > /dev/null 2>&1
 BOX1467=$BOX RUN1467_QUEUE_S=$QW $P/ttp detach dev$TAG --idle-ok "waits on the box's broker job" -- $P/ttp lock $BOX -- \

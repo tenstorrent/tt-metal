@@ -10,7 +10,7 @@
 # State: /home/smarton/fasth3/data/t1528/chain/state (one line), chain.log, fetch.log. It always exits 0 with state.
 set -uo pipefail
 cd /home/smarton/fasth3/tt-metal || exit 2
-RCF=${1:?the first job's rc file}; TAG=${2:?the first job's tag}
+RCF=${1:?rc file of the first job}; TAG=${2:?tag of the first job}
 P=tt-project/harness/bin; E=tt-project/t1528; BOX=yyz2-d26u02; D=/home/smarton/fasth3/data/t1528/chain
 mkdir -p $D || exit 2
 rm -f $D/state

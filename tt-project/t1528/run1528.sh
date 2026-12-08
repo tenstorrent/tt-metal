@@ -49,13 +49,15 @@ done
 echo "run1528: $MODE $TAG (-t $TO, start limit $QW s) $(echo $out | cut -c1-200)"
 ID=$(echo "$out" | sed -n 's/^id //p' | head -n 1 | tr -dc 0-9)
 [ -n "$ID" ] || { echo "run1528: no broker job id (read $D/submit on the box; send it again with a new tag)"; exit 96; }
+# our own broker ids, for gate1528.sh: tt-buddy's list reads a running broker job's python as an outside holder
+mkdir -p /home/smarton/fasth3/data/t1528 && echo "$ID" >> /home/smarton/fasth3/data/t1528/own-jobs
 trap 'echo "run1528: stop asked"; stop' TERM INT HUP
 t0=$(date +%s); rc=; gone=0; no=0
 while :; do
   sleep 20 &
   wait $!
   [ $(($(date +%s) - t0)) -gt $((QW + BUDGET + 100)) ] && break
-  if bash tt-project/t1528/gate1528.sh $BOX > /dev/null 2>&1; then no=0; else no=$((no + 1)); [ $no -ne 3 ] || { echo "run1528: an owner's file says no for a minute: the job is asked to stop"; stop; }; fi
+  if bash tt-project/t1528/gate1528.sh $BOX $(tail -n 2 /home/smarton/fasth3/data/t1528/own-jobs 2> /dev/null) > /dev/null 2>&1; then no=0; else no=$((no + 1)); [ $no -ne 3 ] || { echo "run1528: an owner's file says no for a minute: the job is asked to stop"; stop; }; fi
   quiet && continue
   r=$(rsh "cat $D/rc 2> /dev/null; echo; tt-device-mcp status -j $ID 2>&1 | grep -E '^(Status|Exit):'" 2> /dev/null) || continue
   c=$(echo "$r" | head -n 1 | tr -cd '0-9' | head -c 3)

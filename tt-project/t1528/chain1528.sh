@@ -35,13 +35,13 @@ while :; do
   else
   [ "$(date +%s)" -lt "$LAST" ] || end "cap: no new job after $(TZ=America/Los_Angeles date -d @$LAST '+%H:%M PST'); $n jobs ran, the clip is not done"
   [ "$n" -lt "$MAX" ] || end "max: $n jobs ran, the clip is not done"
-  bash $E/gate1528.sh $BOX >> $D/chain.log 2>&1 || end "gate: an owner's file says no before job $((n + 1))"
+  bash $E/gate1528.sh $BOX $(tail -n 2 /home/smarton/fasth3/data/t1528/own-jobs 2> /dev/null) >> $D/chain.log 2>&1 || end "gate: an owner's file says no before job $((n + 1))"
   $P/ttp occupancy $BOX --step test >> $D/chain.log 2>&1 || end "occupancy: the box is held before job $((n + 1))"
   quiet
   H=$(timeout 150 $P/ttp lock --shared $BOX -- $P/ssh -o BatchMode=yes -o ConnectTimeout=45 $BOX "bash $T/bin/job1528.sh holders hc$n" 2>&1 < /dev/null | tail -n 9 | cut -c1-200)
   echo "$H" >> $D/chain.log
   echo "$H" | grep -q '^holders: none' || end "holders: the chips are held or the box gave no answer before job $((n + 1))"
-  bash $E/gate1528.sh $BOX > /dev/null 2>&1 || end "gate: an owner's file changed to no before job $((n + 1))"
+  bash $E/gate1528.sh $BOX $(tail -n 2 /home/smarton/fasth3/data/t1528/own-jobs 2> /dev/null) > /dev/null 2>&1 || end "gate: an owner's file changed to no before job $((n + 1))"
   n=$((n + 1)); echo $n > $D/n; TAG=fl${n}t$(TZ=America/Los_Angeles date +%H%M)
   say "job $n ($TAG) goes to the broker on $BOX"
   fi
