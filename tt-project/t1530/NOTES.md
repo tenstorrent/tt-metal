@@ -61,3 +61,13 @@ State at 12:50 EST 2026-12-08 (run 5736).
 3. Clean-up (after the proof): copy cuts6 e2e.json here, undo of machine change 8235, `ttp machines change close 8235`,
    tp-commit `tt-project/t1489/c5.*`, `c6.*`, `spec-c5.txt`, `spec-c6.txt` and this folder.
 4. Hand off for the review to land daba1be9758b; after it: `ttp note "landed: <hash> ... on origin/ltx-rt"`.
+
+## Wait handed to the daemon (run 5769, about 14:05 EST)
+- blx04 job 200 (chain c6, label cuts6, head daba1be9758b) is queued behind jobs 194-199.
+- `finish1530.sh` here is the wait's `on_pass_cmd`: it checks chain rc 0, `out/cuts6/e2e.json` (passed, tree = the head,
+  clip sha256 = a995...698b, the clip re-hashed), checks passed on the head, origin/ltx-rt still 48f9f6a47a13 and no
+  run1489 job left in the broker; then it saves the verdict files here, does the clean-up (undo of machine change 8235,
+  closes it), commits these notes and writes the `done` hand-off. On any difference it prints one line, exits 3 and
+  removes nothing: then a worker reads that line and judges (sha256 differs: one base job on 48f9f6a47a13, label fit2,
+  key 4x8-fl2va-6fwd-10s, after `prep1489.sh 48f9f6a47a13 <worktree>`; ltx-rt moved: rebase and prove again).
+- Its checks were tried on stand-in files against the first proof (cuts5): pass path, a wrong checks head, a chain rc 1.
