@@ -92,6 +92,13 @@ while :; do
     *) state="job ended rc $job" ;;
   esac
   echo "$b arm $ARM: forwards done p1 $p1/8 p2 $p2/3, last forward ${last:--} s; $state; $(echo "$st" | sed -n 's/^log: //p' | head -n 1 | cut -c1-110 | tr ';' ','); job $JOB; read $(pst)" > "$D/progress.tmp" && mv "$D/progress.tmp" "$D/progress"
+  # one result report a kept forward (keeps the task's obligation on time; each key is reported once)
+  mkdir -p "$D/reported"
+  for k in $(seq -f 'p1-%g' 1 "$p1" 2> /dev/null) $(seq -f 'p2-%g' 1 "$p2" 2> /dev/null); do
+    [ -e "$D/reported/$k" ] && continue
+    "$TTP" progress report result --key "t1495-$ARM-$k" "arm $ARM on $b: forward $k kept (p1 $p1/8, p2 $p2/3; last forward ${last:--} s)" > /dev/null 2>&1
+    : > "$D/reported/$k"
+  done
   if [ ! -e "$D/FWD1" ]; then
     s=$(echo "$st" | sed -n 's/^fwd: p1 1\/8: \([0-9.]*\) s.*/\1/p' | head -n 1)
     if [ -n "$s" ]; then
