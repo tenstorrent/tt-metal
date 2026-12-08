@@ -64,3 +64,22 @@ so no second box. No timing is read from these jobs.
 - Job form to copy: `tt-project/t1318/run1318.sh` + `tt-project/t1253/drive_t1253.py` (handles sizes and lengths;
   needs arm 2o added). Task 1519's driver is 1344x768 10 s only. Build for the tip:
   `/home/smarton/fasth3/data/builds/1544d8031e07`. Start pictures: `/home/smarton/fasth3/data/t1253/frames/ex4-first-<W>x<H>.png`.
+- 11:30 EST: still nothing rendered. Done by three helpers: (1) shape commits A 6ea0f5c3c8bf (5 s), B 23501e8128d1
+  (15 s), P 3e1e01077b55 (portrait), S fe4f069a5d00 (square), X 50b83c6e3d63 (16:9 4/6/8 s) on the OLD base
+  7855d92e9333; (2) job kit in `tt-project/t1520/` (drive_t1520.py, run1520.sh, prep1520.sh, chain1520.sh,
+  blx04-submit.sh, plan-j1..4.txt, spec-j1..4.txt, HEAD.sha), data staged in `/home/smarton/fasth3/data/t1520`,
+  lint rc 0 for all four specs (host name for device-lint: g15blx04), nothing submitted; (3) `rows1520.py`
+  (rows, sheet) and `video1520.sh`, self-tested.
+- Coordinator update 11:13 EST: the yuv420-gate test is retired. Instead commit C0 of its own on the ltx-rt tip
+  (bb3645e89ac9, has the lean cuts 5bcd3f6c3bd6): drop the yuv420 check and its docstring sentence in
+  `_decode_on_frames`; `test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job` keeps one negative
+  row per branch; policy.py comments lose the 'Any other value, or unset' clauses. CPU tests only; `ttp push` alone.
+- Build facts: `/home/smarton/fasth3/data/builds/1544d8031e07` is empty. CPU tests ran against
+  `/home/smarton/fasth3/data/builds/38050129ed12`; the device kit uses task 1519's build
+  `/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1140-land`.
+- Next: stack rebuilt on the tip as C0, A, B, P, S, X (no gate test), notes and kit commits on top; HEAD.sha = X;
+  rerun `fasth3-cpu bash tt-project/t1520/prep1520.sh`; push C0 alone (land branch at C0); `fasth3-box-health blx04`;
+  launch `ttp detach chain1520 --step none --idle-ok "waits on the blx04 broker" -- bash <worktree>/tt-project/t1520/chain1520.sh`;
+  hand off waiting on `tt-project/t1520/chain1520.done`. Then rows: `rows1520.py rows NAME W H PICTURE ON.yuv OFF.yuv OUT.json`
+  per shape and seed (clips `/home/smarton/fasth3/data/t1520/out/v1t-<token>.yuv`), sheet + video1520.sh, look, then
+  land each passing shape (branch at its commit), `landed:` note, note to sulphur.
