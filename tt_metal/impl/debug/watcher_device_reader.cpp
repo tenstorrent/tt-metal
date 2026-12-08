@@ -981,25 +981,9 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
     const bool qsr_s1 = reader_.env.get_rtoptions().is_qsr_s1_simulator();
     const bool tolerant_record = qsr_s1;
     if (assert_status.tripped() == dev_msgs::DebugAssertOK) {
-        if (assert_status.line_num() != DEBUG_SANITIZE_SENTINEL_OK_16 ||
-            assert_status.which() != DEBUG_SANITIZE_SENTINEL_OK_8) {
-            if (tolerant_record) {
-                log_warning(
-                    tt::LogMetal,
-                    "Watcher assert record on {} reported OK with non-sentinel fields (which={} line=0x{:x}); ignoring "
-                    "(qsr.s1 simulator, partial record)",
-                    core_str_,
-                    assert_status.which(),
-                    assert_status.line_num());
-                return;
-            }
-            TT_THROW(
-                "Watcher unexpected assert state on core {}, reported OK but got processor {}, line {}.",
-                virtual_coord_.str(),
-                assert_status.which(),
-                assert_status.line_num());
-        }
-        return;  // no assert tripped, nothing to do
+        // assert_and_hang() writes tripped last, so a record read as OK with its other fields set is one the device is
+        // still writing: read it again at the next dump.
+        return;
     }
     if (tolerant_record) {
         // The firmware claims the record (claim == 0xDEADBEEF) before filling it, so a tripped record

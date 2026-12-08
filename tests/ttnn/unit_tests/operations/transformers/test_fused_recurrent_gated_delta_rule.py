@@ -71,7 +71,6 @@ def test_multi_token_equals_chained_single_token(device):
     assert_multi_token_equals_chained(device, B=1, K_draft=3)
 
 
-@hw_only
 @pytest.mark.parametrize(
     "shape, batch, tokens, with_state", [pytest.param(*c, id=golden_case_id(*c)) for c in SANITY_GOLDEN_CASES]
 )
