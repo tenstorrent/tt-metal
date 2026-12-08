@@ -1,8 +1,11 @@
 #!/bin/bash
-# task 1469: the wait probe of the shift 12 reference render's chain (read-only, local files only, about a second).
+# task 1469: the wait probe of the shift 12 reference render's chain (local files only, about a second; its one write
+# is probe-route.up in the data folder, the time it first saw the ssh route up).
 #   probe1469.sh clip|all [CAP_EPOCH] [RATE_BY_EPOCH]
 # Exit 0 once a reader is needed (clip measured, chain ended, render gone or stalled, watcher silent, cap); 1 while not.
-D=/home/smarton/fasth3/data/t1469; CH=go1469d
+D=/home/smarton/fasth3/data/t1469
+# the chain's job name: chain.name when a run had to start it a second time (ttp detach takes a name once a run)
+CH=$(head -c 40 $D/chain.name 2> /dev/null | tr -dc a-z0-9); CH=${CH:-go1469d}
 TTP=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp
 RUN=$(head -c 300 $D/chain.run 2> /dev/null | head -n 1)
 A=$(sed -n 's/^box=//p' $D/go.state 2> /dev/null | tail -n 1); L=$D/watch-$A.last
@@ -24,7 +27,16 @@ if [ -n "$A" ] && [ -f "$L" ]; then
   [ "${fwd:-0}" -lt 4 ] && [ -n "$bu" ] && [ $age -lt 900 ] && [ $((now - bu)) -gt 2700 ] \
     && pass "no transformer block logged on $A for $(((now - bu) / 60)) min with ${fwd:-0} of 4 forwards saved"
   if { [ "$MODE" = clip ] && [ "${rdone:-0}" = 0 ]; } || { [ "$MODE" = all ] && [ "${dn:-0}" = 0 ]; }; then
-    [ $age -gt 3600 ] && pass "the watcher has not read $A for $((age / 60)) min (ssh route or watcher)"
+    # a silent watcher wakes a reader only while the ssh route to the box is up (seen up by this probe for 15 min):
+    # with the route down the watcher retries every 4 min by itself and a reader could do nothing
+    rp=$(ssh -G "$A" 2> /dev/null | awk '$1 == "port" {print $2; exit}')
+    if [ -n "$rp" ] && ss -ltn 2> /dev/null | grep -q "127\.0\.0\.1:$rp "; then
+      [ -s $D/probe-route.up ] || echo $now > $D/probe-route.up
+      up=$((now - $(head -c 12 $D/probe-route.up | tr -dc 0-9)))
+      [ $age -gt 1500 ] && [ $up -gt 900 ] && pass "the watcher has not read $A for $((age / 60)) min with the ssh route up for $((up / 60)) min (watcher)"
+    else
+      rm -f $D/probe-route.up
+    fi
   fi
   [ "$RATEBY" -gt 0 ] && [ $now -ge "$RATEBY" ] && ! grep -q '^rate=1' "$D/watch-$A.state" 2> /dev/null \
     && pass "no RATE from the watcher by $(TZ=America/Los_Angeles date -d @$RATEBY +'%H:%M PST')"

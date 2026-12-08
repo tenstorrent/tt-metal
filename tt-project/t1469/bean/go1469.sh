@@ -2,6 +2,8 @@
 # Task 1469, blx04: the start of the shift 12 reference render and its watch, as one detached chain:
 #   tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" \
 #     go1469d -- bash /home/smarton/fasth3/tt-metal/tt-project/t1469/bean/go1469.sh
+#   (a second start in the same run needs another name: write it to /home/smarton/fasth3/data/t1469/chain.name,
+#   where probe1469.sh reads it)
 # 1. takes yyz2-d30u08, else yyz2-d26u02, once every check of check_box passes (Quad's row free and made with the box
 #    answering, its `until` 2.5 h ahead or open, task 1437 ended on d26u02, occupancy, lock, the read-only look, memory,
 #    disk, weka cores); 2. tells Quad, records the machine change, stages and starts the render; 3. guards it (Quad's

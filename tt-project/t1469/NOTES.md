@@ -119,3 +119,26 @@ Likely clip about 11:30 PST (5.6 h on an idle box), later beside load or a pause
   `/home/smarton/fasth3/private/pulse/held-ref-shift12`, then post ROWS held-pose shift12, the model card beside what
   we run, `du -sh`, the cleanup (box folder by its literal path, change entry 8184, the note to Quad). Chain rc 2 or 1
   again: read why in the chain log first, then relaunch with `RESUME=1` (the forwards saved are kept).
+
+## Run 5706, 12-08 08:35 PST: the watcher never read the box; fixed, chain restarted as go1469e
+
+- Woken by the probe ("the watcher has not read yyz2-d26u02 for 61 min"). The render was fine: forward 1 saved
+  (84.18 min), forward 2 at block 28 of 50 at 16:31:58 UTC. Box job bean1469r0 (pid 3722861 on the box, cores 4-31)
+  was not touched.
+- Cause: the watcher's ssh read ended with `[ -e $T/LEAVE ] && echo ...`, so it returned 1 whenever no LEAVE file
+  existed and the loop skipped every read. It had read the box only during the false-alarm leave of run 5672.
+  Fix in `bean/watch1469.sh`: the read ends with `true`. Also new there: one obligation record per 100 min from the
+  block line (a forward now takes over 2 h, see pace).
+- The ssh route (Mac bridge, 127.0.0.1:2254) was down for a few minutes near 16:30 UTC. `probe1469.sh` now wakes a
+  reader for a silent watcher only when the route has been up for 15 min and the last read is over 25 min old.
+- `ttp detach` takes a job name once a run: the chain runs as **go1469e** (run folder 5706, in
+  `/home/smarton/fasth3/data/t1469/chain.run`; the name in `chain.name`, which the probe reads). The old chains were
+  ended with `ttp detach --stop go1469d`.
+- Pace: 101 s a block in forward 1, about 165 s a block since forward 2's block 20. At 16:33 UTC the box had load 39
+  on 32 cores: our render (2096 % CPU) and five other nice-19 python processes of user smarton at about 145 % each
+  (not this task's; left alone). At this pace: forward 2 ends about 17:32 UTC, forward 3 about 19:50, forward 4 about
+  22:07, the clip is measured on blx04 about 22:50 UTC (17:50 EST); about 21:00 UTC if the other jobs end.
+- Coordinator's question of 08:30 PST: nothing of this task is or was on yyz2-d30u08 (go.state, the change ledger,
+  the state section above).
+- Wait: `bash tt-project/t1469/probe1469.sh clip 1796774400` (cap 2026-12-09 00:00 UTC). Next step unchanged: the
+  section "Exact next step" from CLIP-POSTED on.

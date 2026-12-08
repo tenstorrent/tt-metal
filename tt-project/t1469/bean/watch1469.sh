@@ -22,7 +22,7 @@ rsh() { timeout 90 $SSH "$A" "$1" < /dev/null; }
 # a whole token: "done=" also sits inside "rdone=1", which ended phase all at RENDER-DONE on 12-07 15:27 PST
 field() { echo "$1" | grep -m1 '^sig:' | tr ' ' '\n' | grep -m1 "^$2=" | cut -d= -f2; }
 note() { "$TTP" note "$1" > /dev/null 2>&1; say "note: $1"; }
-rate=0; seen=0; left=0; firstpass=0; perfwd=0; dead=0
+rate=0; seen=0; left=0; firstpass=0; perfwd=0; dead=0; lastbl=; lastrec=$(date +%s)
 [ -f "$ST" ] && . "$ST"
 keep() { printf 'rate=%s; seen=%s; left=%s; firstpass=%s; perfwd=%s\n' $rate $seen $left $firstpass $perfwd > "$ST.tmp" && mv "$ST.tmp" "$ST"; }
 fetch() {  # rsync arguments; 4 tries
@@ -40,9 +40,11 @@ boxrows() {  # the box's own rows beside the twin's row of the table of task 143
   /usr/bin/python3 -I "$E1438/rows1438.py" "$D/box-rows.jsonl" "$1" 2>&1 | head -c 500
 }
 
+# the read ends with `true`: without it the ssh returned 1 whenever no LEAVE file existed, and the watcher read the
+# box only after a leave (12-08: nothing read through forward 2 until run 5706 found it)
 say "watcher start: $A, phase $PHASE, state rate=$rate seen=$seen left=$left firstpass=$firstpass perfwd=$perfwd"
 while :; do
-  st=$(rsh "bash $T/bin/status1469.sh; echo \"job: \$(head -1 $T/detach/$JOB.rc 2> /dev/null | cut -c1-20)\"; p=\$(head -1 $RO/pid 2> /dev/null); [ -n \"\$p\" ] && [ -d /proc/\$p ] && echo alive: 1 || echo alive: 0; [ -e $T/LEAVE ] && echo \"leave: \$(head -c 150 $T/LEAVE | tr '\\n' ' ')\"") || { sleep 240; continue; }
+  st=$(rsh "bash $T/bin/status1469.sh; echo \"job: \$(head -1 $T/detach/$JOB.rc 2> /dev/null | cut -c1-20)\"; p=\$(head -1 $RO/pid 2> /dev/null); [ -n \"\$p\" ] && [ -d /proc/\$p ] && echo alive: 1 || echo alive: 0; [ -e $T/LEAVE ] && echo \"leave: \$(head -c 150 $T/LEAVE | tr '\\n' ' ')\"; true") || { sleep 240; continue; }
   echo "$st" > "$D/watch-$A.last"
   n=$(field "$st" fwd); n=${n:-0}
   while [ "$seen" -lt "$n" ]; do
@@ -51,8 +53,16 @@ while :; do
     say "forward $seen of 4 kept (${m:-read back} min)"
     "$TTP" progress report result --key "bean1469-f$seen" "forward $seen of 4 kept on $A (${m:-?} min)" > /dev/null 2>&1
     "$TTP" obligation progress o569 "task 1469: forward $seen of 4 of the float32 CPU reference at video shift 12 (LightX2V first+last, seed 44, 175 frames) is saved on $A: $RO/forward0$((seen - 1)).pt, ${m:-?} min" --task 1469 > /dev/null 2>&1
-    keep
+    keep; lastrec=$(date +%s)
   done
+  # a forward can outlast the 2 h between records that obligation o569 asks for (other tasks' scoring shares the box's
+  # cores): one record per 100 min from the block line, only when the block moved on
+  bl=$(echo "$st" | grep -m 1 '^blk:' | grep -o '"forward": [0-9]*, "block": [0-9]*' | tr -dc '0-9,')
+  if [ -n "$bl" ] && [ "$bl" != "$lastbl" ] && [ $(($(date +%s) - lastrec)) -ge 6000 ]; then
+    "$TTP" obligation progress o569 "task 1469: the float32 CPU reference at video shift 12 on $A is in forward ${bl%,*} of 4 at block ${bl#*,} of 50 ($n forwards saved in $RO)" --task 1469 > /dev/null 2>&1
+    say "progress record: forward ${bl%,*} block ${bl#*,}"
+    lastbl=$bl; lastrec=$(date +%s)
+  fi
   if [ "$rate" = 0 ] && [ "$n" -ge 1 ]; then
     m=$(echo "$st" | grep '^fwd:' | grep -o 'forward [0-9]*: [0-9.]* min' | head -1 | grep -o '[0-9.]* min' | cut -d' ' -f1)
     if [ -n "$m" ]; then
