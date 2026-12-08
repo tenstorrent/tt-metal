@@ -107,3 +107,27 @@ setup on the box, send the series note, submit the first job.
   changed: tried guarded in the author arm, with a switch to leave it off.
 - Plan: three threads write (1) setup1486.sh + staging on the box, (2) author1486.sh + plug copy, (3) port1486.sh + profiled cell +
   chain1486.sh; then the series note to Quad and tt-buddy, the chain detached, hand-off `waiting` on its done file.
+
+### Run 5629, 07:00 PST 12-08: chain started, hand-off waiting (9 compactions)
+- Staging on yyz2-d35u08 done (ledger 8191): `$T/main-87a83b29395d` (main source + bundle + sfpi 8.4.0), `$T/tree-4bf18ea1f153`
+  (author's Python), DONE-msrc/-mbundle/-msfpi/-mcheck, IMPORT_OK (forwards 6), sampler CPU proof ok (`$T/tasks/t1486/telem-proof.txt`).
+  Second ledger entry 8194: cache/dit-author, cache/jit-author, cache/jit_prof1486, out/t1486, jobs/_run/q86*.
+- Scripts (commit be2aaaec2281): setup1486.sh, stage1486.sh, imp1486.py; author1486.sh + plug1486.py + a1/a2/a3 (use case 1/2/3, dense,
+  10 s, as committed); port1486.sh + drive_flash1486.py + pt/pa/pe (as served; pt uses scene `mo`, the driver refuses a text clip of ex4);
+  pp.sh + prof1486.sh + drive_flash1486p.py + prof1486.py (one profiled first+last clip, fit512 + table floor as blx04's profiled arm,
+  two sends: first compiles and exits 7); chain1486.sh, fetch1486.sh, wait1486.sh; rows1486a.py (author rows; untried on data).
+- Chip telemetry (telem1500.py): on in the port cells (build 74d30a, proven by task 1500); OFF in the author cells unless
+  `$T/tasks/t1486/telem-on-author` exists (unproven with a live device on main's build; a crash would stop the series). Off in pp.
+- Chain: `ttp detach chain1486` (run 5629), cells a1 pt a2 pa a3 pe pp, one <=570 s job at a time through the lane (gate, occupancy,
+  holders, exclusive lock), rc 7 resends (a* 5, p* 3, pp 4), any other rc stops it, gives up after 10 h. It sends the series notes
+  to Quad and tt-buddy itself. State: /home/smarton/fasth3/data/t1486/chain/ (jobs.tsv, <cell>.done, chain.log, DONE; `touch STOP` ends it).
+  Results fetched to /home/smarton/fasth3/data/t1486/box/{author,port,prof,_run}.
+- NEXT (the wake after the chain ends): read chain/DONE and jobs.tsv. If a cell failed: its log in box/_run/<tag>/log, fix the script,
+  relaunch the chain (it adopts finished cells). Then rows: `python3 -I tt-project/t1486/rows1486a.py /home/smarton/fasth3/data/t1486/box/author <out>`;
+  port rows from box/port/q86{t,a,e}/*.json (call_s, step_t, marks, export_s; setup.jsonl; telem.*.jsonl tag 14 = AICLK);
+  profile: box/prof/p86e/ops.csv + prof.<job>.json -> `fasth3-cpu python3 tt-project/t1497/clock1497.py <ops.csv> <first op id of last forward>`
+  and eight1497.py. Rows folder /home/smarton/fasth3/private/flash/timings/quiet-box/. Note `ROWS flash timings quiet-box` (<=2 parts,
+  <1,100 chars each; say the author arm's clock was not read and why), `ttp obligation receipt o569`. Then look at and
+  `rm -rf /home/smarton/fasth3/data/t1473`, `ttp machines change close 8110`, size freed. Tell that task 1495's hold file
+  /home/smarton/fasth3/data/t1495/hold-yyz2-d35u08 is no longer needed by this task. Box clean-up per ledger 8191 and 8194 when rows are final.
+- Not checked: whether ttnn writes /tmp/ttnn on the box (outside the lane folder) at import.
