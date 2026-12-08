@@ -47,3 +47,14 @@
 - Next: result.json only (done; follow-up for A's other 58 frames and the clean-up of ledger 8272).
 
 - 17:33 EST: bridge to yyz2-d35u08 still down (rc 255). Hand-off: done, with a `continue:` follow-up for A's other 58 frames (full-window direction 1) and the clean-up of ledger 8272.
+
+## 2026-12-08 18:20 EST (task 1547, run 5864): direction 1 on the full window, clean-up done
+- Bridge to yyz2-d35u08 up at 18:07 EST. The 107 frames of decode A fetched to /home/smarton/fasth3/data/t1513/A/frames (md5 of the md5 list equal on both sides, 245725bc), encoded by encA.sh (detached encA1513, rc 0) to data/t1513/A/A-s44.mp4 (107 frames, 1344x768); copy at /home/smarton/fasth3/private/mystic-ref/clips/t13-A-s44.mp4 (sha256 7e9aeadd66f706c1...).
+- Table re-made: `TTP_TASK_ID=1547 tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1513/table1513.py /home/smarton/fasth3/data/t1513/A/A-s44.mp4` -> ROWS-1513.txt and rows/table1513.json; only the direction-1 rows changed. The table with the 49-frame A clip is kept beside it as ROWS-1513-A49.txt and rows/table1513-A49.json.
+- Direction 1, frames 24-106 (seed 44): text ref 0.3920, O 0.4522, A 0.4283, B 0.4205: decode share 0.40 (dir 2: 0.47), denoise 0.60 / 0.53; decode moves +6.1 % / +7.3 % of ref, denoise +9.2 % / +8.1 % -> both stages carry it.
+  Leaves ref 0.2520, O 0.2857, A 0.2854, B 0.2555: decode share 0.01 (dir 2: 0.11), denoise 0.99 / 0.89; decode moves +0.1 % / +1.4 %, denoise +13.3 % / +12.0 % -> the denoise carries it.
+  Task 1513's reading holds (frames 24-48 had read 0.35 / 0.46 on the text and 0.16 / 0.07 on the leaves).
+- Look sheets: private/mystic-ref/t1513/look/look-s44-Afull-{f8,f24,f48,f96,meandiff}.png (look1513.py, tag s44-Afull, frames 8,24,48,96, clips ref, A, O, B). Mean-diff frame means: ref 1.04, A 1.16, O 1.16, B 1.04; no seams or artifacts seen in A at frame 96.
+- Note posted 18:17 EST (text in /home/smarton/fasth3/data/t1513/note-rows-1547.txt): `ROWS mystic residue` holds on the full window.
+- Clean-up: the small job logs of the remote folder saved to data/t1513/A/remote-job/; `rm -rf /mnt/raid/smarton/fasth3-t1513` on yyz2-d35u08 done 18:18 EST (test ! -e passed); machine change 8272 closed. Nothing of task 1513 is left on that box.
+- Nothing left to do.
