@@ -33,21 +33,24 @@ namespace groupnorm_kernel_args {
 
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
 namespace cb {
-constexpr uint32_t UNBOUND = 0;
+// Placeholders sit above every real id (at most 25 buffers, ids 0..24) and below the 32 CB slots of Wormhole. The
+// buffers paired in one tilize / untilize instantiation get distinct placeholders: the helpers static_assert that
+// input and output differ even in code a variant never runs.
+constexpr uint32_t UNBOUND = 26;
 #ifdef GN_DFB_INPUT_RM
 constexpr uint32_t INPUT_RM = dfb::input_rm;  // sharded RM: the input shard
 #else
-constexpr uint32_t INPUT_RM = UNBOUND;  // sharded RM: the input shard
+constexpr uint32_t INPUT_RM = UNBOUND + 1;  // sharded RM: the input shard
 #endif
 #ifdef GN_DFB_OUTPUT_RM
 constexpr uint32_t OUTPUT_RM = dfb::output_rm;  // sharded RM: the output shard
 #else
-constexpr uint32_t OUTPUT_RM = UNBOUND;  // sharded RM: the output shard
+constexpr uint32_t OUTPUT_RM = UNBOUND + 4;  // sharded RM: the output shard
 #endif
 #ifdef GN_DFB_INPUT_TILES
 constexpr uint32_t INPUT_TILES = dfb::input_tiles;  // input ring, pass-1 view (alias group A)
 #else
-constexpr uint32_t INPUT_TILES = UNBOUND;  // input ring, pass-1 view (alias group A)
+constexpr uint32_t INPUT_TILES = UNBOUND + 2;  // input ring, pass-1 view (alias group A)
 #endif
 #ifdef GN_DFB_INPUT_KEEP
 constexpr uint32_t INPUT_KEEP = dfb::input_keep;  // input ring, pass-2 view (alias group A)
@@ -138,12 +141,12 @@ constexpr uint32_t GROUP_SHIFT = UNBOUND;
 #ifdef GN_DFB_RM_STAGE_IN
 constexpr uint32_t RM_STAGE_IN = dfb::rm_stage_in;  // alias group F
 #else
-constexpr uint32_t RM_STAGE_IN = UNBOUND;  // alias group F
+constexpr uint32_t RM_STAGE_IN = UNBOUND + 3;  // alias group F
 #endif
 #ifdef GN_DFB_RM_STAGE_OUT
 constexpr uint32_t RM_STAGE_OUT = dfb::rm_stage_out;  // alias group F
 #else
-constexpr uint32_t RM_STAGE_OUT = UNBOUND;  // alias group F
+constexpr uint32_t RM_STAGE_OUT = UNBOUND + 5;  // alias group F
 #endif
 #ifdef GN_DFB_OUTPUT_B
 constexpr uint32_t OUTPUT_B = dfb::output_b;  // interleaved: the reader's output share
