@@ -32,6 +32,21 @@ state() { echo "$(runs) timed runs kept in the $ARM arm"; }
 ran() { sort -u $D/$N.ran-$1 2>/dev/null | grep -c . || true; }
 ran_all() { cat $D/*.ran-* 2>/dev/null | sort -u | grep -c . || true; }
 rows() { flock $D/rows.lock $P/harness/bin/fasth3-cpu python3 -I $D/rows1473.py $R $T >> $D/$N.log 2>&1 || echo "rows1473.py failed" >> $D/$N.log; }
+# Before every submit, on CPU: the input paths, the env file parsed, and the job's exact test id collected in the same
+# tree and environment as one test (coordinator's update of 20:15 PST 12-07: jobs 763 and 764 died in 5.5 s after a
+# wait of 995 s on an id that did not collect).
+preflight() {
+  local out
+  bash $D/run1473.sh $SHA $ARM check $DUR >> $D/$N.log 2>&1 || return 1
+  python3 -I -c 'import sys, yaml; d = yaml.safe_load(open(sys.argv[1])); assert isinstance(d, dict) and d and all(isinstance(k, str) and isinstance(v, str) for k, v in d.items()), d' \
+    $P/t636/env636.yaml >> $D/$N.log 2>&1 || { echo "preflight: env file $P/t636/env636.yaml does not parse to a map of strings" >> $D/$N.log; return 1; }
+  grep -q "^CMD=bash $D/run1473.sh $SHA $ARM 570 $DUR\$" $spec || { echo "preflight: the spec's command is not the one checked" >> $D/$N.log; return 1; }
+  out=$(T1473_COLLECT_ARCH=blackhole flock $D/rows.lock timeout 300 $P/harness/bin/fasth3-cpu bash $D/run1473.sh $SHA $ARM collect $DUR 2>&1 | tail -c 1500)
+  echo "$out" >> $D/$N.log
+  echo "$out" | grep -aqF '<Function test_flash_bench[blackhole-4x8]>' && echo "$out" | grep -aq ' 1 selected' ||
+    { echo "preflight: the job's test id does not collect as exactly one test" >> $D/$N.log; return 1; }
+  echo "preflight ok: $ARM $DUR s (inputs, env file, 1 test collected) $(TZ=America/Los_Angeles date '+%H:%M PST')" >> $D/$N.log
+}
 rows_note() {  # one part of the ROWS note, once, and only when its arm has rows
   local part=$1
   [ ! -e $D/note-$part.posted ] && [ "$(runs)" -gt 0 ] && [ -s $T/NOTE-$part.txt ] || return 0
@@ -81,7 +96,7 @@ for DUR in "$@"; do
     CHAIN_JOB_EXIT=; CHAIN_JOB_STATUS=; CHAIN_JOB_ID=; started=0; t=0
     while [ $t -lt 30 ]; do  # one job that starts; a cancel or an expiry in the queue is no try
       t=$((t + 1)); k=$((k + 1))
-      bash $D/run1473.sh $SHA $ARM check $DUR >> $D/$N.log 2>&1 || { say "$N.$k input check failed (nothing submitted): $(tail -1 $D/$N.log)"; FAIL=13; exit 0; }
+      preflight || { say "$N.$k preflight failed (nothing submitted): $(tail -1 $D/$N.log)"; FAIL=13; exit 0; }
       rc=0; chain_job $N.$k submit $spec < /dev/null || rc=$?
       L=; [ -z "$CHAIN_JOB_ID" ] || L=$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)
       if [ "$CHAIN_JOB_STATUS" = killed ] && [ -n "$L" ] && grep -aq 'CANCELLED before it started' "$L"; then
