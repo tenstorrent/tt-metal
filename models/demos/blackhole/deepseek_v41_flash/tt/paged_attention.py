@@ -19,6 +19,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import attn_fused as AF
+from models.demos.blackhole.deepseek_v41_flash.tt import fused_step_state as _fss
 from models.demos.blackhole.deepseek_v41_flash.tt import paged_ops as P
 from models.demos.blackhole.deepseek_v41_flash.tt import sparse_split as SS
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import (
@@ -67,7 +68,7 @@ class _PagedMixin:
     def _ckc_sp_call(self):
         """DSV41_SPARSE_FID=<HiFi4|HiFi2|LoFi> (call-time arm): fidelity of sparse_sdpa; default = the build-time config (HiFi4 / fp32 accumulation)."""
         f = os.environ.get("DSV41_SPARSE_FID")
-        if not f:
+        if not f or f == "0":  # (0: an A/B harness's off arm)
             return self.ckc_sp
         cache = self.__dict__.setdefault("_ckc_sp_alt", {})
         if f not in cache:
@@ -358,6 +359,12 @@ class DSV41PagedStepState:
 
     def build(self, pos):
         """pos int32 [T] row-major device tensor -> st dict."""
+        if _fss.enabled():
+            st = _fss.build(
+                self, pos
+            )  # DSV41_FUSE_STEP_STATE=1: the build below as one program (None: not covered, stock build)
+            if st is not None:
+                return st
         T, W = self.T, HEAD_DIM
         idx = ttnn.typecast(ttnn.reshape(pos, [T, 1]), ttnn.uint32)
         st = {"pos": pos}

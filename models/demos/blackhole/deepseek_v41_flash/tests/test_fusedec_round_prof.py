@@ -360,7 +360,16 @@ def test_fusedec_round_prof(mesh_device):
             _log(f"FD routes of the round saved: {len(_mb.ROUTE_LOG)} layers")
             dec.restore_states(snaps)
             runner._feed(Xr, base)
-    tids = dict(M=runner.tid, A=runner.tid_a, B=runner.tid_b)
+    tids = dict(
+        M=runner.tid,
+        A=runner.tid_a,
+        B=runner.tid_b,
+        B1=getattr(runner, "tid_b1", None),
+        B2=getattr(runner, "tid_b2", None),
+    )
+    # DSV41_SPLIT_TAIL=1 (the catalog's value) captures trace B as B1 + B2 and leaves tid_b None; FD_ONLY's B selects both halves then
+    tids = {k: v for k, v in tids.items() if v is not None}
+    SEL = [n for n in ("M", "A", "B", "B1", "B2") if n in tids and (n in ONLY or (n in ("B1", "B2") and "B" in ONLY))]
     meta = dict(
         layers=LAYERS,
         B=B,
@@ -388,9 +397,8 @@ def test_fusedec_round_prof(mesh_device):
     # ---- unprofiled wall times
     walls = {}
     if WALL:
-        for name in ("M", "A", "B"):
-            if name in ONLY:
-                walls[name] = _wall(md, replay(name))
+        for name in SEL:
+            walls[name] = _wall(md, replay(name))
         for tag, cfg in (
             ("S_greedy", dict(temperature=0.0, top_k=1, top_p=1.0)),
             ("S_topk20", dict(temperature=1.0, top_k=20, top_p=1.0)),
@@ -404,7 +412,7 @@ def test_fusedec_round_prof(mesh_device):
     if (
         int(os.environ.get("FD_CANARY", "0")) > 0
     ):  # hang canary: replay the traces back to back N times (a fabric deadlock shows as a timeout)
-        for name in [n for n in ("M", "A", "B") if n in ONLY]:
+        for name in SEL:
             f = replay(name)
             for it in range(int(os.environ["FD_CANARY"])):
                 f()
@@ -434,7 +442,7 @@ def test_fusedec_round_prof(mesh_device):
         dec.restore_states(snaps)
     profmap = {}
     if os.environ.get("TT_METAL_DEVICE_PROFILER") == "1":
-        order = [n for n in ("M", "A", "B") if n in ONLY]
+        order = list(SEL)
         if "S" in ONLY:
             order += ["S_greedy", "S_topk20", "S_full"]
         for name in order:

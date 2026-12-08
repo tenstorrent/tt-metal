@@ -15,12 +15,13 @@ def flag(name, default="0"):
     return os.environ.get(name, default) == "1"
 
 
-def _kernel(name, core_set, ct, rt, cfg, common):
+def _kernel(name, core_set, ct, rt, cfg, common, defines=()):
     return ttnn.KernelDescriptor(
         kernel_source=f"{KDIR}/{name}",
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_set,
         compile_time_args=ct,
+        defines=list(defines),
         runtime_args=rt,
         common_runtime_args=common,
         config=cfg,
@@ -151,6 +152,8 @@ def rope_concat(o, c, s, users, nh, compact=False):
         unf and os.environ.get("DSV41_OL_POSTBCAST", "0") == "1" and o.memory_config().buffer_type == ttnn.BufferType.L1
     )  # otherlayers: raw cos / sin tiles broadcast by the unpacker (ol_kernels/post2_reader.cpp, qpost2_compute.cpp)
     rset, pset = _crs(rc), _crs(pc)
+    # DSV41_L4_RC=1: the rope cores build their tiles with plain loads / stores (attn_kernels/post_reader.cpp RC_FAST)
+    rc_fast = not _pbc and os.environ.get("DSV41_L4_RC", "0") == "1"
     cbs = [
         _cb(rset, X, 1, 2048, bf),
         _cb(rset, R, 1, 2048, bf),
@@ -195,6 +198,7 @@ def rope_concat(o, c, s, users, nh, compact=False):
         rt,
         ttnn.ReaderConfigDescriptor(),
         [o.buffer_address(), c.buffer_address(), s.buffer_address()],
+        [("RC_FAST", "1")] if rc_fast else (),
     )
     writer = _kernel(
         "post_writer.cpp",
@@ -222,7 +226,17 @@ def rope_concat(o, c, s, users, nh, compact=False):
     )
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute, passk], semaphores=[], cbs=cbs)
     prog.custom_program_hash = _hash(
-        0xA71, _pbc, T, nh, unf, compact, tuple(_acc(o)), tuple(_acc(c)), tuple(_acc(s)), tuple(_acc(out))
+        0xA71,
+        _pbc,
+        T,
+        nh,
+        unf,
+        compact,
+        tuple(_acc(o)),
+        tuple(_acc(c)),
+        tuple(_acc(s)),
+        tuple(_acc(out)),
+        *(("rcf",) if rc_fast else ()),
     )
     ttnn.generic_op([o, c, s, out], prog)
     return out

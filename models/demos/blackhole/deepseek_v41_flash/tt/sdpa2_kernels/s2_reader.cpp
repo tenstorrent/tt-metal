@@ -44,8 +44,16 @@ void kernel_main() {
     const uint32_t q_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t idx_addr = get_common_arg_val<uint32_t>(2);
+#ifdef S2_NORTA_W
+    // (query row, split) from this core's place in the row-major layout of width S2_NORTA_W: no per-core runtime
+    // arguments for the dispatcher to write
+    const uint32_t core_i = get_absolute_logical_y() * S2_NORTA_W + get_absolute_logical_x();
+    const uint32_t tok = core_i / NSPLIT;
+    const uint32_t split_g = core_i % NSPLIT;
+#else
     const uint32_t tok = get_arg_val<uint32_t>(0);
     const uint32_t split_g = get_arg_val<uint32_t>(1);
+#endif
 
     constexpr uint32_t k_row_bytes = k_dim * kv_elem_bytes;
     constexpr uint32_t idx_row_bytes = topk * 4;

@@ -203,6 +203,8 @@ class OpRecorder:
             return out
 
         wrapper.__name__ = getattr(fn, "__name__", qual)
+        # fabric_compat picks the setup_routing_plane_connection signature from the docstring.
+        wrapper.__doc__ = getattr(fn, "__doc__", None)
         wrapper.__wrapped__ = fn
         return wrapper
 

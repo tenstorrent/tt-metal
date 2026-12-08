@@ -10,6 +10,9 @@
 #include "ttnn/cpp/ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "../sparse_split_kernels/ssplit_common.hpp"
+#ifdef S2_NORTA_W
+#include "internal/firmware_common.h"
+#endif
 
 constexpr uint32_t one_bf16_packed = 0x3F803F80u;
 constexpr uint16_t neg_inf_bf16 = 0xFF80u;
@@ -55,9 +58,18 @@ void kernel_main() {
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t sink_addr = get_common_arg_val<uint32_t>(2);
+#ifdef S2_NORTA_W
+    // the row's leader and mergers are the cores tok * NSPLIT + m of the row-major layout of width S2_NORTA_W
+    const uint32_t tok = (get_absolute_logical_y() * S2_NORTA_W + get_absolute_logical_x()) / NSPLIT;
+    auto core_xy = [&](uint32_t m) {
+        const uint32_t j = tok * NSPLIT + m;
+        return get_virtual_coord_from_worker_logical_coord(j % S2_NORTA_W, j / S2_NORTA_W);
+    };
+#else
     const uint32_t tok = get_arg_val<uint32_t>(0);
     const uint32_t leader_x = get_arg_val<uint32_t>(2);
     const uint32_t leader_y = get_arg_val<uint32_t>(3);
+#endif
 
     constexpr uint32_t row_bytes = vDHt * 32 * out_elem_bytes;
     constexpr uint32_t block_tiles = (H / 32) * vDHt;
@@ -190,8 +202,13 @@ void kernel_main() {
     const uint32_t m_base = r_max.get_write_ptr();
     const uint32_t l_base = r_sum.get_write_ptr();
     const bool merger = split_g < M;
+#ifdef S2_NORTA_W
+    auto mx = [&](uint32_t m) -> uint32_t { return core_xy(m).x; };
+    auto my = [&](uint32_t m) -> uint32_t { return core_xy(m).y; };
+#else
     auto mx = [&](uint32_t m) { return m == 0 ? leader_x : get_arg_val<uint32_t>(4 + 2 * (m - 1)); };
     auto my = [&](uint32_t m) { return m == 0 ? leader_y : get_arg_val<uint32_t>(5 + 2 * (m - 1)); };
+#endif
     const bool in_b = (my_cnt & 1) != 0;
     experimental::CB s_out(in_b ? cb_out_b : cb_out_a), s_max(in_b ? cb_max_b : cb_max_a),
         s_sum(in_b ? cb_sum_b : cb_sum_a);

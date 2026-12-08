@@ -123,6 +123,8 @@ def qk_heads(kvn, q, ch, sh, users):
     assert T <= 32 and q.dtype == ttnn.bfloat16 and kvn.dtype == ttnn.bfloat16
     upc = max(1, min(T, int(os.environ.get("DSV41_QKH_UPC", "8"))))
     upr = max(1, min(T, int(os.environ.get("DSV41_QKH_UPR", "4"))))  # users per RoPE core
+    if os.environ.get("DSV41_L4_QKH", "0") == "1":  # twice the cores, half the users each (same per-tile arithmetic)
+        upc, upr = max(1, upc // 2), max(1, upr // 2)
     assert upc <= 8 and upr <= 8
     mesh = kvn.device()
     out = ttnn.allocate_tensor_on_device(
@@ -140,9 +142,14 @@ def qk_heads(kvn, q, ch, sh, users):
     jobs_b = [(n, t0, min(upr, T - t0)) for n in (14, 15) for t0 in range(0, T, upr)]
     assert len(jobs_a) + len(jobs_b) <= len(allc)
     ca_, cb_ = allc[: len(jobs_a)], allc[len(jobs_a) : len(jobs_a) + len(jobs_b)]
-    cset = lambda cs: ttnn.CoreRangeSet(
-        [ttnn.CoreRange(ttnn.CoreCoord(cx, cy), ttnn.CoreCoord(cx, cy)) for cx, cy in cs]
-    )
+    # DSV41_L4_RANGES=1: row spans instead of one range per core (the dispatcher relays the binaries once per range)
+    l4_ranges = os.environ.get("DSV41_L4_RANGES", "0") == "1"
+    if l4_ranges:
+        from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import _merged_set as cset
+    else:
+        cset = lambda cs: ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(cx, cy), ttnn.CoreCoord(cx, cy)) for cx, cy in cs]
+        )
     seta, setb = cset(ca_), cset(cb_)
     rta, rtb = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (cx, cy), j in zip(ca_, jobs_a):
@@ -174,6 +181,6 @@ def qk_heads(kvn, q, ch, sh, users):
         [],
     )
     prog = ttnn.ProgramDescriptor(kernels=[rdA, rdB, wrB, cpB], semaphores=[], cbs=cbs_a + cbs_b)
-    prog.custom_program_hash = _hash(0xA73, T, upc, upr, tuple(accs))
+    prog.custom_program_hash = _hash(0xA73, T, upc, upr, tuple(accs), *(("l4r",) if l4_ranges else ()))
     ttnn.generic_op([kvn, q, ch, sh, out], prog)
     return out

@@ -20,6 +20,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.reference import ref_kernels
+from models.demos.blackhole.deepseek_v41_flash.tt import fused_engram_gate as _EG
 from models.demos.blackhole.deepseek_v41_flash.tt.host_model import HostEngram
 from models.demos.blackhole.deepseek_v41_flash.tt.moe_weights import _Shards
 
@@ -347,6 +348,10 @@ class DSV41DeviceEngram:
         if self.mesh_config is not None:
             kv = self.mesh_config.allgather(kv, self.ccl, axis=1, dim=3)
         if mode == "matmul":
+            if _EG.enabled():  # DSV41_FUSE_ENGRAM_GATE=1: _gate_matmul as one program (None: not covered, stock chain)
+                out = _EG.gate(self, x, kv)
+                if out is not None:
+                    return out
             return self._gate_matmul(x, kv)
         if rm_key:
             kv = ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT)
