@@ -1682,7 +1682,10 @@ _SHARDED_READBACKS = {
 
 
 @pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
-@pytest.mark.parametrize("readback", list(_SHARDED_READBACKS))
+@pytest.mark.parametrize(
+    "readback",
+    [pytest.param(name, marks=pytest.mark.requires_grid_size(spec[2])) for name, spec in _SHARDED_READBACKS.items()],
+)
 def test_reshape_host_tile_sharded_readback(device, op_name, readback):
     """A host tensor read back from a sharded device tensor keeps its shard spec, sized for its own shape. A host
     reshape that re-tiles it lays the result out for the new shape, so the result goes back to the device as is."""
