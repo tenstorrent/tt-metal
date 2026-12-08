@@ -22,7 +22,6 @@ namespace {
 using test_helpers::MakeFabricConnectionForTest;
 using test_helpers::MakeSpecWithFabricConnectionForTest;
 using test_helpers::ProgramSpecFabric1DTest;
-using test_helpers::ProgramSpecTestQuasar;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
