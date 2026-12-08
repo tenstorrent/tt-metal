@@ -394,6 +394,19 @@ def create_kv_chunk_address_table_block_cyclic(
     )
 
 
+def zeros_like_on_device(tensor: ttnn.Tensor) -> ttnn.Tensor:
+    """ttnn.zeros_like, also for the scaled-FP8 cache format: zeros_like refuses fp8_e4m3 (an output-only dtype), so
+    such a tensor is allocated like ``tensor`` and zero-filled on device (DRAMZeroFill, a device op a trace capture
+    accepts)."""
+    if tensor.dtype != ttnn.fp8_e4m3:
+        return ttnn.zeros_like(tensor)
+    zeros = ttnn.allocate_tensor_on_device(
+        tensor.shape, tensor.dtype, tensor.layout, tensor.device(), tensor.memory_config()
+    )
+    DRAMZeroFill.op(zeros)
+    return zeros
+
+
 def striped_cache_to_host(tensor, mesh_device, sp_axis: int) -> torch.Tensor:
     """Read a cache striped over every mesh coordinate (TP-deduped KV: the rank-2 dim-2 sharding) back to
     host in stripe order. The chip at SP position s and TP position t holds stripe s*tp + t, as ring_mla

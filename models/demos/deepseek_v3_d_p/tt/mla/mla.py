@@ -2273,6 +2273,15 @@ class ttMLA:
         A KV source's stem output is its packed record (_kv_stem), kept in last_kv_record for its consumers.
         Returns (values to write, the unpacked latent or None, kv_intermediates or None)."""
         if kv_record is not None:
+            # The record is the source's packed row of the same cache format (TtPrefillTransformer.kv_record_spec).
+            assert kvpe_cache.format == self.sparse_kv_cache_format and (
+                kv_record.dtype,
+                kv_record.layout,
+                kv_record.shape[-1],
+            ) == (kvpe_cache.storage.dtype, kvpe_cache.storage.layout, kvpe_cache.storage.shape[-1]), (
+                f"ttMLA layer {self.layer_idx}: KV record {kv_record.dtype} {kv_record.layout} {kv_record.shape} "
+                f"does not match its {kvpe_cache.format} cache (layer built for {self.sparse_kv_cache_format})"
+            )
             return kv_record, None, ({} if return_kv_intermediates else None)
         tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
             hidden_states,
@@ -2288,6 +2297,12 @@ class ttMLA:
             assert not isinstance(tt_kvpe, tuple), "a KV source's stem returns its packed record"
             self.last_kv_record = tt_kvpe
         return tt_kvpe, tt_kv_nope, kv_intermediates
+
+    def take_kv_record(self) -> Optional[ttnn.Tensor]:
+        """Hand this KV source's last chunk record (last_kv_record) to the caller, which then owns it; None when
+        the last forward left none."""
+        record, self.last_kv_record = self.last_kv_record, None
+        return record
 
     def _apply_wkv_b2(self, t: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
         return ttnn.linear(
