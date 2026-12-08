@@ -392,7 +392,8 @@ MapperOutput run_mapper(D2DStreamConfig& cfg) {
         // TensorSpec argument, also find tt::tt_metal::make_zero_host_tensor
         // from socket_service_common.hpp (same Unity translation unit) and be ambiguous.
         const auto distributed_dummy = (*mapper)(stream_service_common::make_zero_host_tensor(global_spec));
-        mo.per_shard_specs.push_back(distributed_dummy.tensor_spec());
+        mo.per_shard_specs.push_back(
+            stream_service_common::with_placeholder_dtype(distributed_dummy.tensor_spec(), global_spec));
         mo.topologies.push_back(distributed_dummy.tensor_topology());
     };
     run_one(cfg.global_spec, cfg.mapper);

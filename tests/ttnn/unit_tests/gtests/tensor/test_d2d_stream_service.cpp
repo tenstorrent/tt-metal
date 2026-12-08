@@ -145,9 +145,12 @@ const CoreRange kWorkerCores4{CoreCoord{0, 0}, CoreCoord{1, 1}};
 // per-transfer grants; the lease tests pass true and drive the grant/release
 // handshake explicitly.
 D2DStreamConfig make_config(
-    const std::shared_ptr<MeshDevice>& sender_mesh, const ttnn::Shape& global_shape, bool share_fabric_links = false) {
+    const std::shared_ptr<MeshDevice>& sender_mesh,
+    const ttnn::Shape& global_shape,
+    bool share_fabric_links = false,
+    DataType dtype = DataType::UINT32) {
     const auto tensor_layout = TensorLayout(
-        DataType::UINT32,
+        dtype,
         PageConfig(Layout::ROW_MAJOR),
         MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM, std::nullopt});
     const tt::tt_metal::TensorSpec global_spec(global_shape, tensor_layout);
@@ -237,12 +240,19 @@ void verify_sync_resources(
 // data_ready_counter by num_workers on each sender service core so the
 // persistent sender does exactly one transfer), then polls the receiver backing
 // tensor until it matches.
+// The words are raw bytes to the service whatever `dtype` the stream declares; the per-shard spec and both
+// backing tensors must keep that dtype.
 void verify_transfer(
     const std::shared_ptr<MeshDevice>& sender_mesh,
     const std::shared_ptr<MeshDevice>& receiver_mesh,
-    const ttnn::Shape& global_shape) {
-    auto [sender, receiver] =
-        D2DStreamService::create_pair(sender_mesh, receiver_mesh, make_config(sender_mesh, global_shape));
+    const ttnn::Shape& global_shape,
+    DataType dtype = DataType::UINT32) {
+    auto [sender, receiver] = D2DStreamService::create_pair(
+        sender_mesh, receiver_mesh, make_config(sender_mesh, global_shape, /*share_fabric_links=*/false, dtype));
+    EXPECT_EQ(sender->get_per_shard_spec().data_type(), dtype);
+    EXPECT_EQ(receiver->get_per_shard_spec().data_type(), dtype);
+    EXPECT_EQ(sender->get_backing_tensor().dtype(), dtype);
+    EXPECT_EQ(receiver->get_backing_tensor().dtype(), dtype);
 
     const auto& coords = sender->get_backing_tensor().tensor_topology().mesh_coords();
 
@@ -1996,6 +2006,26 @@ TEST_F(D2DStreamServiceTest, TransferSingleChipPair) {
     auto receiver_mesh = this->mesh_device_->create_submesh(MeshShape(1, 1), coord1);
 
     verify_transfer(sender_mesh, receiver_mesh, ttnn::Shape({1, 1, 32, 512}));
+}
+
+// An FP8_E4M3 ROW_MAJOR stream, shaped as a Mistral Large 4 scaled-FP8 KV record ([1, 1, rows, 656]: 656-byte
+// packed rows): the mapper takes no FP8 host tensor, so the service derives the per-shard spec from a UINT8
+// placeholder and must keep FP8_E4M3 on the spec and backings, and carry the bytes unchanged.
+TEST_F(D2DStreamServiceTest, TransferFp8E4M3RowMajorSingleChipPair) {
+    if (!service_cores_supported()) {
+        GTEST_SKIP() << "D2DStreamService service cores require Blackhole or UBB Galaxy.";
+    }
+    const auto shape = this->mesh_device_->shape();
+    if (shape.dims() != 2 || this->mesh_device_->num_devices() < 2) {
+        GTEST_SKIP() << "Need a 2D mesh with >= 2 devices to carve distinct submeshes; got " << shape;
+    }
+
+    const auto coord0 = MeshCoordinate(0, 0);
+    const auto coord1 = (shape[1] >= 2) ? MeshCoordinate(0, 1) : MeshCoordinate(1, 0);
+    auto sender_mesh = this->mesh_device_->create_submesh(MeshShape(1, 1), coord0);
+    auto receiver_mesh = this->mesh_device_->create_submesh(MeshShape(1, 1), coord1);
+
+    verify_transfer(sender_mesh, receiver_mesh, ttnn::Shape({1, 1, 32, 656}), DataType::FP8_E4M3);
 }
 
 // Same single transfer across a 1x2 row pair (exercises > 1 socket / coord).
