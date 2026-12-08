@@ -77,7 +77,12 @@ class TtPi07:
         layers this instance owns, so a pipeline stage can hold a slice of the expert (see tt/pipeline_16.py).
         expert_l1_mlp keeps the expert's [up | gate] weights in L1 (fits when a chip holds only a few expert layers)."""
         self.device, self.cfg, self.num_cams, self.text_len = device, cfg, num_cams, text_len
-        self.tp = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
+        # Head split / merge parallelize only over tile rows by default (2 cores for the expert's 64 rows); these
+        # tt-metal knobs (π0.5's production settings, read when the program is built) also split over heads:
+        # expert create_qkv_heads 38 -> ~8 us, concat_heads 19 -> ~4 us (pure data movement, exact).
+        for k in ("QWEN_NLP_CREATE_HEADS_HEAD_SPLIT", "QWEN_NLP_CONCAT_HEADS_HEAD_SPLIT", "PI0_MQA_HEAD_SPLIT"):
+            os.environ.setdefault(k, "1")
+        self.tp =device.get_num_devices() if hasattr(device, "get_num_devices") else 1
         assert cfg.num_kv_heads % self.tp == 0 or self.tp % cfg.num_kv_heads == 0, self.tp
         assert self.tp == 1 or num_cams <= self.tp, "vision runs one camera per chip"
         self.prefix_len = num_cams * cfg.tokens_per_image + text_len + 1
