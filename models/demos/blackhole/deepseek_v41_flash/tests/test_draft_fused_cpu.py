@@ -13,7 +13,7 @@
 - a Python mirror of draft_kernels/argpack.cpp (chunk plan of ``argpack``, per-core scan with ttnn argmax's order policy, in-order core
   reduction, pair tile layout) equals torch.argmax / gather / pad / concat at the served U, including ties, signed zeros and -inf rows;
 - the tile writes of pair_select's tile output and of draft_kernels/stream4.cpp equal a tilize of the rows; the row_norm core plan hands the
-  reducer every tile of a segment in column order;
+  reducer every tile of a segment in column order; DSV41_FUSE_TAIL_DRAFT_T adds the drafter's row counts to the fused tail;
 - DraftGate.forward and DSparkDrafter._conf_quant take ``router_pre`` / ``conf_quant`` under their flags only.
 """
 
@@ -678,6 +678,16 @@ def test_row_norm_plan(segs):
             k += 1
         assert [slots[i] for i in range(n)] == list(range(j0, j0 + n))  # the reducer's reduce_tile order = column order
     assert k == sum(c for _, _, c in segs)
+
+
+def test_fuse_tail_drafter_rows(monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as FT
+
+    for f in ("DSV41_FUSE_TAIL_DRAFT_T", "DSV41_FUSE_TAIL_T24"):
+        monkeypatch.delenv(f, raising=False)
+    assert not {5, 10, 20} & set(FT.supported_T())
+    monkeypatch.setenv("DSV41_FUSE_TAIL_DRAFT_T", "1")
+    assert {5, 10} <= set(FT.supported_T()) and 20 not in FT.supported_T()
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------

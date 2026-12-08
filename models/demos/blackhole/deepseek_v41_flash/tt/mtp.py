@@ -377,7 +377,12 @@ class DraftMoEBlock:
         """True when ``forward(..., fold=partial)`` is supported (fused tail path, DSV41_DRAFT_MOE_TAIL=1)."""
         return hasattr(self.decode, "tail_ok") and self.decode.tail_ok()
 
-    def forward(self, tt_x_gate, tt_x_tokens, forced_routing=None, fold=None):
+    @property
+    def supports_ft_defer(self):
+        """DSV41_FUSE_TAIL_DRAFT_T=1: forward(..., ft_defer=True) may return a FusedPartial (the drafter's MoE tail joins the fused all-reduce)."""
+        return _DF.flag("DSV41_FUSE_TAIL_DRAFT_T")
+
+    def forward(self, tt_x_gate, tt_x_tokens, forced_routing=None, fold=None, ft_defer=False):
         w, idx = self.gate.forward(tt_x_gate)
         if idx.dtype != ttnn.uint16:
             idx = ttnn.typecast(idx, ttnn.uint16)
@@ -391,11 +396,15 @@ class DraftMoEBlock:
             fold is not None
         ):  # DSV41_DRAFT_SHARED_TP=1: this column's partial of the shared expert, added to the routed partial before the reduce_scatter
             self.decode.fold = fold
+        if ft_defer:
+            self.decode.ft_defer = True
         try:
             return self.decode.forward(tt_x=tt_x_tokens, tt_scores=w, tt_indices=idx, layer_id=0)
         finally:
             if fold is not None:
                 self.decode.fold = None
+            if ft_defer:
+                self.decode.ft_defer = False
 
 
 def _ucfg_rows(T):
@@ -578,6 +587,12 @@ class DraftAttention(_PagedMixin, DSV41Attention):
         c = _DF.post_concat_tiles(o, st["Ch"], st["nSh"], T, NH)
         ttnn.deallocate(o)
         part = self._lin(self._lin(c, self.wo_a, "OA"), self.wo_b, "OB")
+        if getattr(self, "_ft_defer", False):  # the layer fuses the all-reduce with the mHC post (DSV41_FUSE_TAIL_DRAFT_T=1)
+            self._ft_defer = False
+            from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as _FT
+
+            if _FT.applies(self.mesh_device, T, part):
+                return _FT.FusedPartial(part)
         out = self.mesh_config.allreduce(part, self.ccl, axis=1)
         return ttnn.reshape(out, (1, 1, T, 5120), (1, 1, 32, 5120))
 
@@ -615,7 +630,7 @@ class DraftAttention(_PagedMixin, DSV41Attention):
             and self.T <= 32
             and o.layout == ttnn.TILE_LAYOUT
             and not self._skin_on()
-            and not getattr(self, "_ft_defer", False)
+            and (not getattr(self, "_ft_defer", False) or _DF.flag("DSV41_FUSE_TAIL_DRAFT_T"))
         ):  # (the skinny wo_a / wo_b and fused-tail branches of the stock _finish keep the stock glue)
             return self._finish_post(o, st)
         return self._finish(o, st)

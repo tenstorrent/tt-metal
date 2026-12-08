@@ -723,6 +723,8 @@ class SpecRunner:
             ttnn.synchronize_device(self.md)
             dec.restore_states(self.snaps)
             t["pack_mono"] = dec.pack  # (the output buffer of THIS trace: every capture binds a new one)
+            if os.environ.get("DSV41_KEEP_DRAFT_OUT") == "1":  # (tests: the drafter outputs of this trace, read after a replay)
+                t["draft_mono"] = getattr(dec, "draft_out", None)
             if self.sampled:
                 t["tid_a"] = ttnn.begin_trace_capture(self.md, cq_id=0)
                 dec.forward_verify()
