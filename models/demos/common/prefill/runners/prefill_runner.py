@@ -1651,6 +1651,11 @@ def main() -> None:
             f"{'implements' if hasattr(runtime, 'prefill_forward') else 'does not implement'} prefill_forward."
         )
     kv_caches = ADAPTER.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+    # Every rank has built its model, and with it the cross-chip state its modules make at construction (global
+    # semaphores, exchange buffers peers write by address, e.g. AttnRes's), each reset or filled by a blocking write on
+    # this rank's own chips only. On a mesh several ranks drive, nothing else orders one rank's construction before
+    # another rank's first op that writes into it; a late rank's reset would erase what an early one already sent.
+    ttnn.distributed_context_barrier()
     runtime.compile(kv_caches)
 
     _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
