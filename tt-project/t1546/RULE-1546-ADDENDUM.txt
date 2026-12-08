@@ -1,0 +1,17 @@
+Task 1546, addendum to RULE-1546.txt (sha256 5f29ddcf6656ebd3b2f41ab0b73a746de2568006245fea9b4bc88c2de8d7cbfb), written 18:30 EST 12-08, before any clip of this task exists.
+It changes no line of the rule: measure, lines, arms and verdicts stay as written there.
+
+1. Job 1 also decodes the second latent of the rule's "If an arm PASSes" section
+   (/home/smarton/fasth3/data/t1513/out/O/s44.latent5d.npy) twice in the same process: as served (`o-served`) and with the
+   float output (`o-float`). They are read only as that section says (frames 24-48 against A-s44-f0-48.mp4, the same 3 % line),
+   and only for an arm that PASSes on the first latent; for another arm that PASSes a second job decodes it. `o-served` must
+   give the bytes of /home/smarton/fasth3/data/t1513/out/O/mysacc-ex4-4-E-s44.yuv, else say so.
+2. Every arm is decoded twice. The first decode is the one that is measured; the second gives the warm decode seconds and
+   says whether the bytes repeat. Decode seconds of an arm: its second decode's 'VAE decode profile' line and the driver's
+   wall seconds, beside the same two numbers of `served`.
+3. The driver sets the tile overlap of `served` itself (`vae.set_decode_tile_overlap(32)`), as the pipeline does on each
+   request under H3_VAE_TILE_OVERLAP=32; the control check of the rule (crc32 02a7562c) is the proof that this is as served.
+4. Host-side splits of the float arm (already in the rule) are named: `float-rgb` (rounded RGB, the reference's route),
+   `float-yuvR` (BT.601 limited-range yuv420 on the host in float32, rounded), `float-yuvT` (the same, truncated).
+   The step from `float-yuvT` to `served` is what the device's yuv kernel on a bfloat16 canvas and the uint8 join in time add.
+5. An arm whose decode raises is reported as "did not run" with its error line; it is no verdict.
