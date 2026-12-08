@@ -20,17 +20,25 @@ namespace sfpu {
 // Two sigmoid implementations: the TTI SFPNONLINEAR sequence and the SFPI body `_sfpu_sigmoid_` (used by
 // `clamped_silu_glu` / ttnn swiglu_sfpu). Not bit-equivalent. The TTI sequence has two copies:
 // `_calculate_sigmoid_group_` (`calculate_sigmoid` / `_calculate_sigmoid_`, up to four row pairs interleaved) and
-// `_calculate_silu_group_` (ckernel_sfpu_silu.h, inlined into silu); keep their op sequences in sync.
+// `_calculate_silu_group_` (ckernel_sfpu_silu.h, inlined into silu). With DISABLE_SFPLOADMACRO keep the op sequences of
+// the `#else` branch here and of `_calculate_silu_group_` in sync; with SFPLOADMACRO keep the macro branch here,
+// `_calculate_silu_macro_group_` and `sigmoid_silu_macro_init` in sync.
 
 #ifndef DISABLE_SFPLOADMACRO
-// Sequence 0 of every pair: SFPLOADMACRO loads x into VD, then the MAD slot runs VD = -1*x (delay 0) and the SIMPLE slot
-// VD = EXP(VD) (delay 2); an op with delay d issues d+1 cycles after its load. Programmed by sigmoid_silu_macro_init.
+// Sequence 0 of every pair: SFPLOADMACRO loads x into VD, then the MAD slot runs VD = -1*x and the SIMPLE slot
+// VD = EXP(VD); an op with delay d issues d+1 cycles after its load. Programmed by sigmoid_silu_macro_init.
 constexpr std::uint32_t SIGMOID_MACRO_SEQ_ID = 0;
-// Group of 4 macros: the last MAD slot fires in cycle 4, so the first thread SFPADD waits one slot.
-constexpr int SIGMOID_MACRO_PAD = 1;
+constexpr std::uint32_t SIGMOID_MACRO_EXP_DELAY = 2;
+constexpr std::uint32_t SIGMOID_MACRO_MAD_DELAY = 0;
+constexpr std::uint32_t SIGMOID_MACRO_EXP_TEMPLATE = 4;
+constexpr std::uint32_t SIGMOID_MACRO_MAD_TEMPLATE = 5;
+constexpr std::uint32_t SIGMOID_MACRO_VB_IS_VD = 0x80;
+// Group of 4 macros: the last MAD slot fires in cycle 4 + MAD delay, so the first thread SFPADD waits that many slots.
+constexpr int SIGMOID_MACRO_PAD = 1 + SIGMOID_MACRO_MAD_DELAY;
 #endif
 
-// Stage-ordered group of N row-pairs, pair j on LREG(2j)/LREG(2j+1); same sigmoid ops as _calculate_silu_group_.
+// Stage-ordered group of N row-pairs; same sigmoid ops as _calculate_silu_group_. Pair j uses LREG(j) and LREG(4+j) with
+// SFPLOADMACRO, LREG(2j) and LREG(2j+1) without.
 template <int N>
 inline void _calculate_sigmoid_group_() {
     static_assert(N >= 1 && N <= 4, "group size limited by LREG file (2 regs per pair)");
@@ -45,7 +53,7 @@ inline void _calculate_sigmoid_group_() {
             ADDR_MOD_7,
             0 /*done*/,
             (j * ckernel::math::SFP_ROWS) >> 1,
-            0);
+            0 /*lreg_ind_hi*/);
     }
     // No thread MAD/SIMPLE op while a macro slot fires: pair 0's EXP issues in cycle 3, the last macro's MAD in cycle N.
 #pragma GCC unroll 4
@@ -141,13 +149,15 @@ inline void sigmoid_silu_macro_init() {
     // Template 4 = EXP (VC = VD), template 5 = MAD -1*x+0 (VB = VD, bit 7 of the slot byte).
     TTI_SFPNONLINEAR(p_sfpu::LREG0 /*VC = VD*/, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpnonlinear::EXP_MODE);
     TTI_SFPMAD(p_sfpu::LCONST_neg1, p_sfpu::LREG0 /*VB = VD*/, p_sfpu::LCONST_0, p_sfpu::MACRO_CAPTURE_INSTR5, 0);
-    constexpr std::uint32_t simple_bits = (2 << 3) | 4;
-    constexpr std::uint32_t mad_bits = 0x80 | (0 << 3) | 5;
+    constexpr std::uint32_t simple_bits = (SIGMOID_MACRO_EXP_DELAY << 3) | SIGMOID_MACRO_EXP_TEMPLATE;
+    constexpr std::uint32_t mad_bits =
+        SIGMOID_MACRO_VB_IS_VD | (SIGMOID_MACRO_MAD_DELAY << 3) | SIGMOID_MACRO_MAD_TEMPLATE;
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);
     TTI_SFPCONFIG(0, p_sfpconfig::MACRO_SEQ0 + SIGMOID_MACRO_SEQ_ID, 0);
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
-    // [9:8] WaitForElapsedInstructions, so a stall cannot let a later macro overtake an earlier one.
+    // [5:4] = 3: store format of the macro sequences, unused here (seq 0 has no store slot, seq 1 is not programmed).
+    // [9:8] = 3: WaitForElapsedInstructions, so a stall cannot let a later macro overtake an earlier one.
     TTI_SFPCONFIG((0x3 << 4) | (0x3 << 8), p_sfpconfig::MACRO_CTRL, 1);
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
 #endif

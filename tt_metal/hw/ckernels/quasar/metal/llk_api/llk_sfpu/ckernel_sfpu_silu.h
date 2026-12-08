@@ -30,7 +30,7 @@ inline void _calculate_silu_macro_group_() {
             ADDR_MOD_7,
             0 /*done*/,
             (j * ckernel::math::SFP_ROWS) >> 1,
-            0);
+            0 /*lreg_ind_hi*/);
     }
 #pragma GCC unroll 4
     for (int j = 0; j < N; j++) {
@@ -59,7 +59,8 @@ inline void _calculate_silu_macro_group_() {
 // Issues N independent silu row pairs stage by stage. Pair j uses LREG(3j) as x, LREG(3j+1) as work and LREG(3j+2) as
 // the sigmoid result, so a group of N clobbers LREG0 to LREG(3N-1) (LREG0-5 for N = 2). Row offsets sit in the
 // SFPLOAD/SFPSTORE immediate, one counter advance per group. The per-element op sequence is _calculate_sigmoid_group_'s
-// plus SFPMUL, hence bit-identical; keep the two in sync.
+// plus SFPMUL, hence bit-identical; with DISABLE_SFPLOADMACRO keep it in sync with the `#else` branch of
+// _calculate_sigmoid_group_, with SFPLOADMACRO see _calculate_silu_macro_group_ and sigmoid_silu_macro_init.
 template <int N>
 inline void _calculate_silu_group_() {
     constexpr int REGS_PER_PAIR = 3;
@@ -115,22 +116,24 @@ inline void _calculate_silu_group_() {
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_silu_() {
 #ifndef DISABLE_SFPLOADMACRO
+    constexpr int MACRO_GROUP = 4;
 #pragma GCC unroll 4
-    for (int d = 0; d < ITERATIONS / 4; d++) {
+    for (int d = 0; d < ITERATIONS / MACRO_GROUP; d++) {
         _calculate_silu_macro_group_();
     }
-    if constexpr (ITERATIONS % 4 >= 2) {
+    if constexpr (ITERATIONS % MACRO_GROUP >= 2) {
         _calculate_silu_group_<2>();
     }
     if constexpr (ITERATIONS % 2 != 0) {
         _calculate_silu_group_<1>();
     }
 #else
+    constexpr int GROUP = 2;
 #pragma GCC unroll 4
-    for (int d = 0; d < ITERATIONS / 2; d++) {
-        _calculate_silu_group_<2>();
+    for (int d = 0; d < ITERATIONS / GROUP; d++) {
+        _calculate_silu_group_<GROUP>();
     }
-    if constexpr (ITERATIONS % 2 != 0) {
+    if constexpr (ITERATIONS % GROUP != 0) {
         _calculate_silu_group_<1>();
     }
 #endif
