@@ -66,8 +66,6 @@ inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand, const std:
     _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
         static_cast<DataFormat>(unpack_dst_format[unpA_operand_id]),
         static_cast<DataFormat>(unpack_dst_format[unpB_operand_id]));
-    // Unpacker config carries over from the last program on this core. Drop any stride mask it left behind.
-    _llk_unpack_clear_stride_mask_();
 
     if constexpr (UnpackToDestEn) {
         _llk_unpack_dest_init_();

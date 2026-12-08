@@ -110,6 +110,7 @@ inline void _llk_unpack_reduce_init_(
     const std::uint32_t num_tiles = NUM_TILES,
     const bool clear_data_src     = false)
 {
+    _llk_unpack_clear_stride_mask_();
     static_assert(
         POOL_TYPE != PoolType::MIN,
         "The FPU reduce has no MIN: the unpacker's partial-face fill clears SrcA to zero for every "

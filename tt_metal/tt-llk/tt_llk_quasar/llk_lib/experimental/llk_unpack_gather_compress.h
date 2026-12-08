@@ -75,6 +75,7 @@ inline void _llk_unpack_gather_compress_hw_configure_()
 template <ckernel::GatherCompressModeSelect MODE>
 inline void _llk_unpack_gather_compress_init_(const std::uint32_t buf_desc_id, const DataFormat unpack_dst_format)
 {
+    _llk_unpack_clear_stride_mask_();
     LLK_ASSERT(
         unpack_dst_format == DataFormat::Int8 || unpack_dst_format == DataFormat::UInt8 || unpack_dst_format == DataFormat::Float16_b,
         "Gather/compress supports Int8, UInt8, and Float16_b formats");

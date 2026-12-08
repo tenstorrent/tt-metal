@@ -122,6 +122,7 @@ inline void _llk_unpack_AB_reduce_block_max_row_init_runtime_(
     const std::uint32_t buf_desc_id_1,
     const TensorShape& tensor_shape)
 {
+    _llk_unpack_clear_stride_mask_();
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
     LLK_ASSERT(!respect_trigger, "respect_trigger is not supported on Quasar");
 

@@ -154,6 +154,7 @@ template <BroadcastType BROADCAST_TYPE>
 inline void _llk_unpack_binary_broadcast_operands_init_(
     const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const TensorShape& tensor_shape, const std::uint32_t num_tiles = NUM_TILES)
 {
+    _llk_unpack_clear_stride_mask_();
     LLK_ASSERT(
         tensor_shape.total_num_faces() != NUM_FACES || tensor_shape.face_r_dim == MAX_FACE_R_DIM,
         "Binary broadcast unpack four-face tiles require 16-row faces");

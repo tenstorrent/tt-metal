@@ -260,6 +260,7 @@ inline void _llk_unpack_matmul_init_(
     const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
     const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
 {
+    _llk_unpack_clear_stride_mask_();
     LLK_ASSERT(!TRANSPOSE_EN || src_a_shape.total_num_faces() == NUM_FACES, "matmul SrcA transpose requires a full four-face SrcA operand");
     LLK_ASSERT(validate_matmul_tensor_shapes_(src_b_shape, src_a_shape), "unsupported SrcB/SrcA TensorShape pair for matmul");
 

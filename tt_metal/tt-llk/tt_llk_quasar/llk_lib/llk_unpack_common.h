@@ -243,13 +243,11 @@ inline std::uint32_t retag_insn_for_cleared_srcb(const std::uint32_t buf_desc_id
 /**
  * @brief Clear STRIDE_NO_WRITE and the row mask on unpacker 0.
  *
- * Tiny tile @ref _llk_unpack_reduce_col_tilizeA_strided_init_ sets them and nothing resets them, so they'd leak into
- * the next program on this core and its unpacks would silently skip rows. Called from hw configure at kernel start.
+ * Tiny tile @ref _llk_unpack_reduce_col_tilizeA_strided_init_ sets them, and they stick across ops and programs.
+ * Every other unpack init calls this, so an unpack never skips rows it was not told to skip.
  */
 inline void _llk_unpack_clear_stride_mask_()
 {
-    // Let in-flight unpacks finish before their stride config changes.
-    TTI_STALLWAIT(p_stall::STALL_CFG, 0 /*wait_res_idx_2*/, 0 /*wait_res_idx_1*/, p_stall::UNPACK0);
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
     // ROW_MASK1 is the only row mask any unpack init sets.
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
