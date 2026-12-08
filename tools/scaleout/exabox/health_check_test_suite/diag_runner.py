@@ -358,7 +358,7 @@ def _print_overall(report: dict) -> None:
         if status == PASS:
             print(f"    {phase_name:14} {status}")
             continue
-        bad = [c for c in p["checks"] if c["status"] in (WARN, FAIL)]
+        bad = [c for c in p["checks"] if c["status"] in (WARN, FAIL) or (c.get("data") or {}).get(SETUP_ERROR)]
         if bad:
             items = ", ".join(f"{c.get('ip','other')}:{c['name']}={c['status']}" for c in bad)
             print(f"    {phase_name:14} {status}{note} — {items}")
