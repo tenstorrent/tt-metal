@@ -97,6 +97,7 @@ class TtPi07:
         fid = getattr(ttnn.MathFidelity, os.environ.get("PI07_MM_FIDELITY", "HiFi2"))
         self.mm_cfg = _matmul_cfg(fid, os.environ.get("PI07_MM_FP32ACC", "1") == "1")
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
+        self.norm_ex_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi2, True)
         self.sdpa_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_SDPA_FIDELITY", "HiFi4")), True)
         # PI07_MLP_FIDELITY: backbone gate/up matmuls (compute-bound at 160 rows); down keeps PI07_MM_FIDELITY
         self.mlp_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_MLP_FIDELITY", fid.name)), True)
@@ -462,7 +463,7 @@ class TtPi07:
             weight=weight,
             bias=bias,
             epsilon=self.cfg.eps,
-            compute_kernel_config=self.norm_cfg,
+            compute_kernel_config=self.norm_ex_cfg if x.shape[-2] == SUFFIX_ROWS else self.norm_cfg,
             memory_config=self._mc(x),
         )
 
