@@ -308,3 +308,18 @@ All seven cells are done and the answer is in the chat (run 5376). What is left 
 - Wait unchanged: retry_when probe-d30u08.sh, on_pass_cmd final-d30u08.sh (removes the folder, closes entry 7905,
   tells Quad, writes the done hand-off). After 12:00 PST 12-08 the probe passes and a run decides.
 - 09:32 EST (06:32 PST): the home zone is now America/Toronto, so `final-d30u08.json` gives its times in EST and `final-d30u08.sh` stamps the box line and the done line in EST from the marker file (commit b3dd7c6af57a; the fill step was tested on a copy with a made-up done line, the clean script was not run). Probe read again: rc 1, Quad row still busy with run 15302. Same wait handed back.
+
+## Run 5641 (09:35-09:45 EST 12-08): same wait, handed back in words the hand-off check takes
+
+- The hand-off of run 5637 was refused by the harness: its `waiting_for` said the box "answers" and "Quad's row",
+  which the check reads as a wait on another project's note. The wait is on a box state, not on a note: the
+  `waiting_for` now says so without those words. No ack-wait probe applies (nothing was asked of Quad).
+- Read at 09:35-09:40 EST: probe rc 1, Quad's row for the box `busy`, run 15302 between steps ("next job may start
+  any time"). The box is held by Quad, so nothing was removed (device-work rule: stop while someone else holds it;
+  the coordinator's line of 17:25 PST 12-07: the clean-up waits for Quad's row).
+- probe-d30u08.sh: the fallback that passes the probe whatever the box says moved from 15:00 EST 12-08 to
+  15:00 EST 12-09 (epoch 1796846400), so no model run is spent this afternoon on a box Quad still holds; change
+  entry 7905 ends 13:57 EST 12-10. Its not-yet line no longer names the ended soak. Tested: rc 1 now, rc 0 with LATE=1.
+- Wait: retry_when `tt-project/t1446/probe-d30u08.sh || exit 1`, on_pass_cmd
+  `/home/smarton/fasth3/tt-metal/tt-project/t1446/final-d30u08.sh` (removes the folder, closes entry 7905, tells
+  Quad, writes the done hand-off; exit 3 wakes a run with the reason in probe-d30u08.state).

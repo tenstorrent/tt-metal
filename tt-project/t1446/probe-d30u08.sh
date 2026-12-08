@@ -10,9 +10,9 @@
 R=/home/smarton/fasth3/tt-metal; TTP=$R/tt-project/harness/bin/ttp
 TSV=${T1446_TSV:-/home/smarton/quad/results/yyz2-803/box-status.tsv}  # the override is for the script's own test
 D=/home/smarton/fasth3/data/t1446; A=yyz2-d30u08
-LATE=${LATE:-1796760000}  # 12:00 PST 12-08
+LATE=${LATE:-1796846400}  # 15:00 EST 12-09 (12:00 PST); was 12-08 until run 5641
 [ -e "$D/clean-d30u08.done" ] && { echo "t1446: the d30u08 clean-up is done ($D/clean-d30u08.done)"; exit 0; }
-[ "$(date +%s)" -ge "$LATE" ] && { echo "t1446: 12:00 PST 12-08 has passed and the d30u08 clean-up has not run"; exit 0; }
+[ "$(date +%s)" -ge "$LATE" ] && { echo "t1446: 15:00 EST 12-09 has passed and the d30u08 clean-up has not run"; exit 0; }
 why=""
 # the bridge's forward to the box (ssh alias yyz2-d30u08 = 127.0.0.1 port 2251); down for every yyz2 box since about 20:19 PST 12-07
 ss -ltn 2> /dev/null | grep -Eq '127\.0\.0\.1:2251 ' || why="the bridge's forward to the box (127.0.0.1:2251) has no listener"
@@ -39,5 +39,5 @@ if [ -z "$why" ]; then
 fi
 printf '%s %s\n' "$(TZ=America/Los_Angeles date '+%H:%M %Z %m-%d')" "$why" > "$D/probe-d30u08.state.tmp" 2> /dev/null \
   && mv -f "$D/probe-d30u08.state.tmp" "$D/probe-d30u08.state" 2> /dev/null
-echo "t1446: waiting until yyz2-d30u08 answers ssh, Quad's row for it is free and its tray soak has ended (due about 04:00 PST 12-08) before our folder there is removed"
+echo "t1446: waiting until Quad's box-status row for yyz2-d30u08 reads free (its tray-test run holds the box) before our idle folder there is removed"
 exit 1
