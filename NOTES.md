@@ -116,3 +116,26 @@ review, device job on the head, landing after task 1488's floor is on ltx-rt.
   fasth3-gap-row.
 - Next: read the QUAL table + bgkept + crops and difference video -> verdict/background lines; read RESULT3.txt;
   ponytail review + ttp checks; result.json (waiting on the landing).
+
+## 12-08 11:25 EST (run 5670, after compaction 7): quality rows in, checks fix, waiting on the landing
+
+- Review (opus, ponytail lane): pass on 30b6eb81cc64 (comment-only fix of its should-fix finding; `$TTP_RUN_DIR/ponytail.json`).
+- QUAL table `/home/smarton/fasth3/private/flash/timings/QUAL-flashq192_15-vs-flashq256_15-n362.txt` (qual1510a rc 0):
+  every picture line 1-7 HOLDs on the three-seed mean (ON (192,512) / OFF (256,512)): flicker text 0.167/0.167,
+  leaves 0.148/0.155; pulse 0.0303/0.0313; held frames 2.3/3.3; fur detail f8 2.07/1.97, f24 1.72/1.71, f120 2.13/2.19;
+  thin lines 1.813/1.810; luma f0 123.8/123.8, f8 120.6/120.6, f24 114.3/114.3, f120 112.2/111.5; last frame
+  34.71/34.76 dB, frame 0 36.79/36.77 dB. First pass (decides nothing): luma PSNR 28.63 dB, latent PCC 0.9902.
+- Background row (bgkept, `$TTP_RUN_DIR/bgkept1510.log`): kept share at the clip's end, three-seed mean, ON 0.7583 /
+  OFF 0.7587 (0.0003 lower, line 0.01): HOLD. At 25/50/75 % of the clip ON 0.888/0.901/0.827, OFF 0.886/0.892/0.825.
+- By eye (subagent, stills at frames 8/24/120/240/361 of all three seeds, 2x fur crops, ON-minus-OFF x4 stills):
+  no new artifact in ON; the difference sits on the moving animals (pose), background fixed, fur equally sharp.
+  Files: `/home/smarton/fasth3/data/t1510/post/flashq192_15-vs-flashq256_15/look1510/`.
+- `ttp checks --target origin/ltx-rt` first run: rc 1. My new test failed on the spill host yyz2-d26u02 (9 TypeErrors:
+  that host's ttnn build's SDPAProgramConfig takes fewer arguments than this tree passes); it passed on blx04.
+  Fix 205a293e535a (test only: the config class is a recorder in that test); 17 passed here; checks1510b running
+  (`$TTP_RUN_DIR/checks1510b.rc`).
+- Still running: chain1510c (head check, job 157 on), vb1510 (VBench of the 6 clips on yyz2-d26u02).
+- Landing waits on task 1488's 15 s floor rung (113664) reaching origin/ltx-rt: probe `tt-project/t1510/probe1510.sh`.
+  Then: land branch from origin/ltx-rt, the code commits (1451d26c0d95, 8976856587c6, 30b6eb81cc64, 205a293e535a)
+  squashed into one, CPU tests, exact-head job (chain1510c.sh <land head> <its base>), ttp checks, ponytail on the
+  land head, ttp push, note to sulphur, `ttp note "landed: ..."`, bin/fasth3-gap-row.
