@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""The server launch of one tier (env + ``vllm serve`` argv) in one place, so a window runs the command that the CPU test checked.
+
+``python -m models.demos.blackhole.qwen4_35b_a3b.ttnn.server.launch 4`` prints ``export`` lines and the command for B = 4 (any of 4 / 8 / 16);
+``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3).
+tests/server/test_launch.py feeds it through vLLM's own parser and engine-config build (mock cluster, no chips).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import shlex
+import sys
+from pathlib import Path
+
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter import ADMITTED_B, DEFAULT_ROOT
+
+BLACKHOLE_DIR = (
+    Path(__file__).resolve().parents[3]
+)  # models/demos/blackhole: the PARENT dir the plugin scans for vllm_metadata.json
+REPO_ROOT = BLACKHOLE_DIR.parents[2]
+MODEL_DIR = "/home/ttuser/ssinghal/serving/model_dir"  # real files: config, tokenizer + remote code, tokenizer-compat/
+SERVED_NAME = "Qwen/Qwen4-35B-A3B"
+MAX_MODEL_LEN = 8192  # D-330 6
+TT_CONFIG = {
+    "trace_mode": "decode_only",  # NOT "none": the plugin only passes trace_region_size to the mesh for "all" / "decode_only" (worker.py device_params_from_tt_config)
+    "trace_region_size": 1 << 30,  # 1024 MB: the validated MTP V2 value (the plugin default is 50 MB)
+    "l1_small_size": 4096,  # the validated value (D-110 / D-111: never raise it to fit a kernel)
+    "sample_on_device_mode": "all",
+}
+SPECULATIVE_CONFIG = {
+    "method": "custom_class",
+    "model": "vllm_tt_plugin.model_owned_drafter",
+    "num_speculative_tokens": 1,
+}
+
+
+def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va: bool = False) -> dict:
+    """Everything the server process needs from the environment; every lever explicit (D-330 5), VA 0 unless ``va``."""
+    if B not in ADMITTED_B:
+        raise ValueError(f"B={B}: served tiers are {ADMITTED_B}")
+    env = {
+        "PYTHONPATH": str(REPO_ROOT),
+        "EXTRA_MODELS_DIR": str(BLACKHOLE_DIR),
+        "TT_VLLM_BUILTIN_MODELS": "0",
+        "VLLM_PLUGINS": "tt,tt_model_registry",
+        "MESH_DEVICE": "(1,4)",
+        "ARCH_NAME": "blackhole",
+        "QWEN4_WEIGHTS_ROOT": weights_root,
+    }
+    return env | levers.catalog_env(B, off=off, va=va)
+
+
+def serve_argv(B: int, *, model_dir: str = MODEL_DIR, port: int = 8000) -> list:
+    """``vllm serve``: greedy only (generation_config temperature overridden to 0), prefix cache and chunked prefill off.
+    ``--chat-template`` is required by vLLM 0.34 and its text is ignored by the Qwen4 tokenizer (it renders with its own encoder, exact ids).
+    """
+    if B not in ADMITTED_B:
+        raise ValueError(f"B={B}: served tiers are {ADMITTED_B}")
+    return [
+        "vllm", "serve", model_dir,
+        "--trust-remote-code",
+        "--served-model-name", SERVED_NAME,
+        "--max-model-len", str(MAX_MODEL_LEN),
+        "--max-num-seqs", str(B),
+        "--max-num-batched-tokens", str(MAX_MODEL_LEN),
+        "--no-enable-prefix-caching",
+        "--no-enable-chunked-prefill",
+        "--block-size", "64",
+        "--override-generation-config", json.dumps({"temperature": 0}),
+        "--chat-template", f"{model_dir}/tokenizer-compat/chat_template.jinja",
+        "--tool-call-parser", "qwen3_coder",
+        "--enable-auto-tool-choice",
+        "--reasoning-parser", "qwen3",
+        "--speculative-config", json.dumps(SPECULATIVE_CONFIG),
+        "--additional-config", json.dumps({"tt": TT_CONFIG}),
+        "--port", str(port),
+    ]  # fmt: skip
+
+
+def shell_lines(B: int, **kw) -> list:
+    env_kw = {k: kw.pop(k) for k in ("off", "va", "weights_root") if k in kw}
+    return [f"export {k}={shlex.quote(v)}" for k, v in serve_env(B, **env_kw).items()] + [
+        shlex.join(serve_argv(B, **kw))
+    ]
+
+
+if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    with contextlib.redirect_stdout(
+        sys.stderr
+    ):  # apply_lever_defaults prints a "levers on" line: keep stdout = shell lines only, so it can be eval'd
+        lines = shell_lines(int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv)
+    print("\n".join(lines))
