@@ -115,16 +115,11 @@ std::vector<EriscHandshake> analyze_handshakes(const RouterCapture& capture) {
         }
         const auto values = read_region(capture, *region);
         if (const auto* read = find_full_read(values)) {
-            handshakes.push_back({.erisc = erisc, .complete = is_handshake_complete(read->elements.at(0))});
+            handshakes.push_back(
+                {.erisc = erisc, .analysis = {.complete = is_handshake_complete(read->elements.at(0))}});
         }
     }
     return handshakes;
-}
-
-json make_handshake_json(const EriscHandshake& handshake) {
-    json out;
-    out["complete"] = handshake.complete;
-    return out;
 }
 
 std::vector<EriscCodeProfilingTimers> find_enabled_code_profiling_timers(const manifest::Router& router) {
@@ -138,17 +133,11 @@ std::vector<EriscCodeProfilingTimers> find_enabled_code_profiling_timers(const m
         for (uint32_t bit = 0; bit < fields.code_profiling->num_elements; ++bit) {
             const bool is_enabled =
                 bit < sizeof(uint32_t) * 8 && (fields.code_profiling_timers & (uint32_t{1} << bit)) != 0;
-            timers.enabled.push_back(is_enabled);
+            timers.analysis.enabled.push_back(is_enabled);
         }
         timers_by_erisc.push_back(std::move(timers));
     }
     return timers_by_erisc;
-}
-
-json make_code_profiling_timers_json(const EriscCodeProfilingTimers& timers) {
-    json out;
-    out["enabled"] = timers.enabled;
-    return out;
 }
 
 bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, DynamicStatistics statistic) {
@@ -170,23 +159,6 @@ TelemetryStatistics find_written_telemetry_statistics(const manifest::Router& ro
              .rx_heartbeat = writes_telemetry_statistic(router, erisc, DynamicStatistics::HEARTBEAT_RX)});
     }
     return statistics;
-}
-
-json make_telemetry_statistics_json(const TelemetryStatistics& statistics) {
-    json eriscs = json::array();
-    for (const EriscTelemetryStatistics& erisc : statistics.erisc) {
-        json entry;
-        entry["router_state"] = erisc.router_state;
-        entry["tx_heartbeat"] = erisc.tx_heartbeat;
-        entry["rx_heartbeat"] = erisc.rx_heartbeat;
-        eriscs.push_back(std::move(entry));
-    }
-    json written;
-    written["bandwidth"] = statistics.bandwidth;
-    written["erisc"] = std::move(eriscs);
-    json out;
-    out["written"] = std::move(written);
-    return out;
 }
 
 }  // namespace tt::tt_fabric::decode

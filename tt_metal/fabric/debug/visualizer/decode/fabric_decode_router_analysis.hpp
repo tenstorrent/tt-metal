@@ -53,32 +53,36 @@ json make_directions_json(const std::optional<std::vector<VcDirections>>& direct
 // Whether the peer's handshake reached this core: its local_value is MAGIC_HANDSHAKE_VALUE, which the peer writes.
 bool is_handshake_complete(const erisc::datamover::handshake::handshake_info_t& info);
 
+// An ERISC's handshake region's analysis.
+struct HandshakeAnalysis {
+    // is_handshake_complete of the region's full read.
+    bool complete = false;
+};
+
 // One ERISC's handshake, from its handshake region's full read.
 struct EriscHandshake {
     uint32_t erisc = 0;
-    // is_handshake_complete of the read.
-    bool complete = false;
+    HandshakeAnalysis analysis;
 };
 
 // Each ERISC's handshake, in ERISC order: the ERISCs whose handshake region capture read in full.
 std::vector<EriscHandshake> analyze_handshakes(const RouterCapture& capture);
 
-// An ERISC's handshake region's analysis: { complete }.
-json make_handshake_json(const EriscHandshake& handshake);
-
-// Which of one ERISC's code profiling timers are on, element by element of its code_profiling region.
-struct EriscCodeProfilingTimers {
-    uint32_t erisc = 0;
+// An ERISC's code_profiling region's analysis: which of its timers are on, element by element of the region.
+struct CodeProfilingTimersAnalysis {
     // Element i is timer bit i: whether the bit is set in the ERISC's code_profiling_timers field.
     std::vector<bool> enabled;
+};
+
+// Which of one ERISC's code profiling timers are on.
+struct EriscCodeProfilingTimers {
+    uint32_t erisc = 0;
+    CodeProfilingTimersAnalysis analysis;
 };
 
 // Each ERISC's code profiling timers, in ERISC order: the ERISCs with a code_profiling region. From the manifest
 // alone.
 std::vector<EriscCodeProfilingTimers> find_enabled_code_profiling_timers(const manifest::Router& router);
-
-// An ERISC's code_profiling region's analysis: { enabled }, one flag per element.
-json make_code_profiling_timers_json(const EriscCodeProfilingTimers& timers);
 
 // Whether ERISC `erisc` of `router` writes `statistic` in the router's FabricTelemetry: its telemetry_enabled and
 // telemetry_stats_mask fields. False for an ERISC the router doesn't have.
@@ -103,8 +107,9 @@ struct TelemetryStatistics {
 // Which statistics the router writes, from the manifest alone.
 TelemetryStatistics find_written_telemetry_statistics(const manifest::Router& router);
 
-// The fabric_telemetry area's analysis: { written: { bandwidth, erisc: [{ router_state, tx_heartbeat, rx_heartbeat }]
-// } }.
-json make_telemetry_statistics_json(const TelemetryStatistics& statistics);
+// The fabric_telemetry area's analysis.
+struct TelemetryAnalysis {
+    TelemetryStatistics written;
+};
 
 }  // namespace tt::tt_fabric::decode

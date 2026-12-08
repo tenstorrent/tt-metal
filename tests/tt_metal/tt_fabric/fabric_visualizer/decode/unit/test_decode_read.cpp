@@ -332,10 +332,9 @@ TEST_F(DecodeReadTest, HandshakeIsCompleteWhereThePeerWroteItsMagic) {
 
     ASSERT_EQ(handshakes.size(), 2u);
     EXPECT_EQ(handshakes[0].erisc, 0u);
-    EXPECT_TRUE(handshakes[0].complete);
+    EXPECT_TRUE(handshakes[0].analysis.complete);
     EXPECT_EQ(handshakes[1].erisc, 1u);
-    EXPECT_FALSE(handshakes[1].complete);
-    EXPECT_EQ(make_handshake_json(handshakes[0]), json({{"complete", true}}));
+    EXPECT_FALSE(handshakes[1].analysis.complete);
 }
 
 }  // namespace

@@ -123,8 +123,7 @@ TEST_F(DecodeInterpretTest, CodeProfilingTimersEnabledByTheEriscsField) {
 
     ASSERT_EQ(timers.size(), 1u);
     EXPECT_EQ(timers[0].erisc, 0u);
-    EXPECT_EQ(timers[0].enabled, (std::vector<bool>{false, true, false}));
-    EXPECT_EQ(make_code_profiling_timers_json(timers[0]), json({{"enabled", {false, true, false}}}));
+    EXPECT_EQ(timers[0].analysis.enabled, (std::vector<bool>{false, true, false}));
 }
 
 TEST_F(DecodeInterpretTest, TelemetryStatisticsWrittenByTheEriscsFields) {
