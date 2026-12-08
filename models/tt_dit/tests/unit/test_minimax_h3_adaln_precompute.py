@@ -289,6 +289,7 @@ def _fake_pipeline(monkeypatch, *, coresident=True, enabled=True):
         _host_log=logs.append,
     )
     fake._timestep_inputs = lambda levels: pm.MiniMaxH3Pipeline._timestep_inputs(fake, levels)
+    fake._timestep_rows = lambda timestep, endpoint: pm.MiniMaxH3Pipeline._timestep_rows(fake, timestep, endpoint)
     return fake, logs
 
 
