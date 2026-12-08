@@ -6,7 +6,8 @@ Step 1 done: notes `FIRST: flash S keys` and the sulphur keys note (outbox 2, 9c
 Step 3: land head 297e7379abb5, tree copy data/t1509/port/tree-297e7379abb5 (prepp1509.sh), build = task 1445's port build in place.
 Deviation from the spec's "one job": a model load per arm (keys are load-time), a cold first clip ~95 s: three broker jobs, one per arm
 (o251, o51, s51), run one at a time by seq1509.sh (starts 06:25 PST 12-08, the coordinator's update), each <= 600 s.
-  detached: ttp detach seq1509 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1509/seq1509.sh   (reruns skip done chains)
+  detached: ttp detach seq1509b --idle-ok "waits on the blx04 broker" -- bash tt-project/t1509/seq1509.sh   (reruns skip done chains)
   results: tt-project/t1509/{o251,o51,s51}.results/.done, seq1509.log; clips data/t1509/out/{flasho251,flasho51,flashs51}/
-Next: when "all chains ended" is in seq1509.log: post step (copy post1465.sh pattern for t1509, difference videos, stills 40/120/200),
+Detached run name: seq1509b (rc file in the run dir of attempt 1: state/runs/5621/seq1509b.rc); log tt-project/t1509/seq1509.log.
+Next: when seq1509b.rc exists is in seq1509.log: post step (copy post1465.sh pattern for t1509, difference videos, stills 40/120/200),
 fasth3-score --list (subject, background, imaging), swim rows with the same step as BG-SvO, look, table, ROWS note, sulphur note, result.json.
