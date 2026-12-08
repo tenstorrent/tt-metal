@@ -88,7 +88,7 @@ exact exp chain is ~22 us and the QK matmul ~13 us (its [4 × 1] subblocks reuse
 product vs ~61 for PV's [1 × 4]). Next: split QK into an N = 4 call with [1 × 4] subblocks plus an N = 1 call (needs a
 shared pack target across the two calls), and take the halo neighbours' last 4 rows from the previous band's core.
 
-### [ ] Refinement 4 — Hide the halo wait
+### [x] Refinement 4 — Hide the halo wait
 
 **Type**: perf
 
@@ -99,3 +99,14 @@ and double-buffer the fabric staging (master.md "double_buffer"). Measure the sl
 duration) before and after.
 
 **Done when**: measured device-ns improves on the perf-focus case, golden suite green, no regression on the guard set.
+
+**Outcome**: 198.0 → 192.8 us (median of max over 5 calls; -2.6%, at the noise edge). Kept: the shorter (2-tile) bands
+go to the first cores of each stream, where a steady-state chunk's runs start and the halo wait lands. Measured and
+dropped (flat, extra code): q double-buffering (193.5 us) and a QK split into an N = 4 call with [1 × 4] subblocks +
+an N = 1 call (193.2 us). The whole-op ablation (every eltwise chain and matmul stubbed, CB traffic kept) gives a
+data-movement floor of 116 us (reader p95 ~100 us, writer ~109 us) against 193 us with compute: the op is
+compute-bound, and the exact fp32 exp (~66 us per call per core) is the largest term. Not done: double-buffered
+fabric staging (the fabric cores finish in ~25 us median; the long fabric zones are waits for the peer chip's launch).
+Next levers for a perf round: exp work (a cheaper exact exp formulation, or overlapping the SFPU exp with the next
+block's FPU matmul), then the reader (deeper batching of the per-row DRAM reads toward the ~68 us DRAM floor of this
+traffic).

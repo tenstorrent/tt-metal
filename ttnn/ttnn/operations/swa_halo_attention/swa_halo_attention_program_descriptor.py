@@ -151,11 +151,13 @@ def _coord_with(coord, axis, pos):
 
 
 def _split_bands(num_tiles, num_cores):
-    """[(first tile, count)] per core: the first num_tiles % num_cores cores get one more (split_work_to_cores)."""
+    """[(first tile, count)] per core: the LAST num_tiles % num_cores cores get one more query tile. The first bands of
+    a run (local row 0 for a chunk start on a 2560 boundary, the steady state) wait for the fabric halo, so they get
+    the shorter bands."""
     base, extra = divmod(num_tiles, num_cores)
     out, t = [], 0
     for i in range(num_cores):
-        n = base + (1 if i < extra else 0)
+        n = base + (1 if i >= num_cores - extra else 0)
         out.append((t, n))
         t += n
     return out

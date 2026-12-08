@@ -60,3 +60,13 @@
 - Golden test progress: acceptance 8/8.
 - Issues encountered: a CT-arg list edit silently missed (black-formatted list) — caught by the --dev watcher.
 - Tests added: none.
+
+## Refinement 4 — Hide the halo wait
+- Date: 2026-12-08
+- What was done: the shorter bands go to the first cores of each stream (the steady-state chunk's halo-dependent
+  query tiles). Measured and dropped: q double-buffering, a two-call QK split. Whole-op ablation: DM floor 116 us.
+- Measured: 198.0 → 192.8 us per chip (perf-focus case, median of max over 5 calls).
+- Accuracy achieved: PCC=0.999998; acceptance 8/8.
+- Golden test progress: 8/8 under run_safe_pytest.sh; eval runner 7/8 (trace replay: harness disables the program cache).
+- Issues encountered: none in the op.
+- Tests added: none.

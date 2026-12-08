@@ -25,7 +25,14 @@
 
 Ranking (opgraph, per chip, rank only): kv_reads=1 → 84.2 us (compute 80% busy); kv_reads=2 → 85.8 us; kv_reads=5 → 97.8 us (DRAM 87% busy). Phase 0 builds kv_reads≈5 (each core loads its own band); the lever to ~85 us is sharing kv between the two head-half cores of a band and between neighbouring bands (refinement). Beyond that the pipeline is compute-bound (exp is the largest single term): SOL 58 us needs the softmax cheaper (approx exp, fewer FPU passes), not data movement.
 
-Measured baseline: see `verification_report.md`.
+| Measured | ns per chip |
+|---|---|
+| Phase 0 | ~278,400 |
+| after Refinements 1-4 (head blocks, ring RMW only on partial tiles, band sharing, short halo bands first) | ~192,800 |
+| data-movement floor (all compute stubbed) | ~116,000 |
+
+The calculator's compute term (tile math only) underestimates the device by ~2×: the exact fp32 exp (~1240 cycles
+per tile) and the per-phase fp32 pack / unpack passes are not modelled.
 
 ## Parameters
 

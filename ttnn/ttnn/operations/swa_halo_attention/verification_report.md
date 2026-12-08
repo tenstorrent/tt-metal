@@ -38,10 +38,17 @@ unaffected and equals the composite's 0.999998.
 |---|---|
 | SOL (feature_spec) | 57,940 |
 | opgraph estimate, Phase 0 split (kv ×5) / roofline (kv ×1) | 97,800 / 84,200 |
-| measured (device kernel duration, 5 warm calls, max over chips) | ~278,400 (min chip ~273,600) |
+| measured Phase 0 (device kernel duration, 5 warm calls, max over chips) | ~278,400 (min chip ~273,600) |
+| measured after Refinements 1-4 | ~192,800 (min chip ~186,000) |
+| data-movement floor (compute stubbed) | ~116,000 |
 | composite it replaces | 315,000-335,000 |
 
 The gap to the estimate is per-call compute overhead (~10 helper calls per (query tile, head) item): Refinement 1.
+
+## Final run (generated/solo_golden/swa_halo_attention/final, after Refinements 1-4)
+
+supported_pass 2, supported_fail 0, xfail / xpass / wrong-mode 0; regression tests 5/6 under the eval runner (trace
+replay: same harness issue), 8/8 under `run_safe_pytest.sh`; acceptance 8/8.
 
 ## Recommendations (not refinements)
 
