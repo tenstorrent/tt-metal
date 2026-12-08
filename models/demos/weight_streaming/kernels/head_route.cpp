@@ -22,7 +22,10 @@
 //      GS (n + 1) -> push the slot (CB 5);
 //   weights and records (owner), per owned row tile: the top-K keys (CB 7) and exp of their logits (CB 8), a token a
 //      column: w (t, k) = e_k / sum_k e_k (soft float), each token's w row (16 fp32 words) to w page t (posted);
-//      records t | k << 16 | e << 20. TOKENS_A_PASS tokens a pass, so the soft float does not hold up the other queues.
+//      records t | k << 16 | e << 20. With HEAD_EAST_LANES (layer side_rows; bit g: lane g's cores on the chip's east
+//      half, lane e % HEAD_G) expert k gets slot k' instead (w (t, k'), records t | k' << 16 | e << 20): a slot whose
+//      result row t S + k' sits on a DRAM bank of its lane's half (0-3 west, 4-7 east), or a free one of the other.
+//      TOKENS_A_PASS tokens a pass, so the soft float does not hold up the other queues.
 // A launch starts with this core's state words zeroed (flags, credits, the exchange's counts_in / offsets_in: their L1
 // is another program's between launches), then a barrier over the chip (semaphores 5, 6; the BRISC waits for its go
 // too) before anything is sent. At the end a barrier over the chip (every core's multicasts and gathers done, the
@@ -46,6 +49,15 @@
 void kernel_main() {
     using namespace wsr;
     constexpr uint32_t ct0 = ct_end;
+#ifdef HEAD_EAST_LANES
+    uint32_t west_slots[8];  // [t S mod 8]: bit q set if result row t S + q sits on DRAM banks 0-3 (west)
+    for (uint32_t b = 0; b < 8; ++b) {
+        west_slots[b] = 0;
+        for (uint32_t q = 0; q < S; ++q) {
+            west_slots[b] |= ((b + q) % 8 < 4 ? 1u : 0u) << q;
+        }
+    }
+#endif
     constexpr uint32_t BK = get_compile_time_arg_val(ct0 + 0);
     constexpr uint32_t NX = get_compile_time_arg_val(ct0 + 1);
     constexpr uint32_t KT = get_compile_time_arg_val(ct0 + 2);
@@ -272,16 +284,45 @@ void kernel_main() {
                     sum += v[k];
                 }
                 const float inv = 1.0f / sum;
+                uint32_t slot[K];
+#ifdef HEAD_EAST_LANES
+                {  // (side_rows) expert k's result row t S + slot on a DRAM bank of the half its lane runs on
+                    static_assert(NUM_DRAM_BANKS == 8 && S == K && S <= 16);
+                    uint32_t fr[2] = {west_slots[(t * S) % 8], 0}, left = 0;  // free slots: west, east banks
+                    fr[1] = ((1u << S) - 1) & ~fr[0];
+                    for (uint32_t k = 0; k < K; ++k) {
+                        uint32_t& f = fr[HEAD_EAST_LANES >> ((keys[at(k, col)] & id_mask) % HEAD_G) & 1];
+                        if (f) {
+                            slot[k] = __builtin_ctz(f);
+                            f &= f - 1;
+                        } else {
+                            left |= 1u << k;
+                        }
+                    }
+                    for (; left; left &= left - 1) {  // (its half's slots taken: a free one of the other)
+                        uint32_t& f = fr[fr[0] ? 0 : 1];
+                        slot[__builtin_ctz(left)] = __builtin_ctz(f);
+                        f &= f - 1;
+                    }
+                }
+#else
+                for (uint32_t k = 0; k < K; ++k) {
+                    slot[k] = k;
+                }
+#endif
                 volatile tt_l1_ptr uint32_t* w_row = p<uint32_t>(w_staging + col * W_ROW_BYTES);
                 for (uint32_t k = 0; k < 16; ++k) {
-                    w_row[k] = k < K ? __builtin_bit_cast(uint32_t, v[k] * inv) : 0;
+                    w_row[k] = 0;
+                }
+                for (uint32_t k = 0; k < K; ++k) {
+                    w_row[slot[k]] = __builtin_bit_cast(uint32_t, v[k] * inv);
                 }
                 noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
                     w_staging + col * W_ROW_BYTES,
                     w_out.get_noc_addr(t * W_ROW_BYTES / W_PAGE_BYTES, t * W_ROW_BYTES % W_PAGE_BYTES),
                     W_ROW_BYTES);
                 for (uint32_t k = 0; k < K; ++k) {
-                    p<uint32_t>(records)[n_records++] = t | k << 16 | (keys[at(k, col)] & id_mask) << 20;
+                    p<uint32_t>(records)[n_records++] = t | slot[k] << 16 | (keys[at(k, col)] & id_mask) << 20;
                 }
             }
             w_col = col_end;

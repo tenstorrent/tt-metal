@@ -17,7 +17,8 @@
 //     QR: a done and fully forwarded occupant frees its slot: the credit one hop back (a header-only packet to the
 //         previous chip's CRED, or FREEW for the chip's own next expert), and the slot's next occupant is loaded.
 //   x: Q1 gathers this core's expert rows (q % 5 == C) from the row-major x in DRAM into CB 7 (its K slice, via the
-//     token lists); QX sends the tilized rows the BRISC published to the cores of the row west of column C; QB pushes
+//     token lists; with STREAM_XW (StreamConfig.x_reads) at most that many row reads in flight, else a row tile's 32
+//     at once); QX sends the tilized rows the BRISC published to the cores of the row west of column C; QB pushes
 //     x ring rows into CB 0 as they arrive and credits the row's cores with the rows consumed.
 //   partials: QP sends the row's partials to the owners above row Y (PAVAIL / PDONE with the BRISC); QL (owners)
 //     pushes a landing slot (CB 4) once all 5 contributions are in and credits the rows above.
@@ -32,21 +33,25 @@
 //     13 partial ring rows, 14 partial ring (CB 18), 15 scratch words, 16 KTD, 17 NS, 18 h ring, 19 HFLAGS, 20 HCOLF,
 //     21 HCRED, 22 HCONS, 23 h tile bytes, 24 K (slots), 25 weight slots, 26 WARR, 27 CRED, 28 FREEW, 29 CHT,
 //     30 weight tile bytes, 31 PKE (chunks an expert), 32 RD, 33 counts (L1), 34 slot table (L1),
-//     35 table page bytes, 36 RMAX, 37 x row bytes, 38 lists (L1), 39 NEXP, 40 HT, 41-45 the mux client's (buffers,
-//     buffer bytes, status, termination signal, clients), then TensorAccessorArgs of the result buffer, x, the token
-//     lists, the counts, the tables, the own slices, the destination lists.
+//     35 table page bytes, 36 RMAX, 37 x row bytes, 38 lists (L1), 39 NEXP, 40 HT, 41 the muxes' buffers a channel,
+//     then TensorAccessorArgs of the result buffer, x, the token lists, the counts, the tables, the own slices, the
+//     destination lists.
 // RT: 0 J, 1 g, 2 the lane's experts, 3 result buffer, 4 DS (first down column), 5 mesh id, 6 / 7 the direction-d
 //     neighbour: chip id | (this lane's core J there: x | y << 8) << 8 (a chip may hold a lane on another rectangle
 //     than its neighbours: stream.place_lanes), 8-12 the group's NoC columns, 13-17 its NoC rows, 18 x, 19 token lists,
 //     20 counts, 21 K0 (first K tile), 22 tables, 23 own slices, 24 CH0 (first chunk), 25 destination lists, then the
-//     mux client args of direction 0 and 1 (17 each; with one-way lanes direction 1 a header-only channel of the
-//     partner lane's mux, STREAM_HO_BUFSZ its buffer bytes).
+//     fabric mux V2 client args (FabricMuxV2Sender, 12 words) of direction 0 and 1 (with one-way lanes direction 1 a
+//     header-only channel of the partner lane's mux).
 #include "api/dataflow/dataflow_api.h"
-#include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
+#include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/mesh/api.h"
 using namespace tt::tt_fabric::mesh::experimental;
+
+#ifndef STREAM_ABL
+#define STREAM_ABL 0  // (scratch ablations: stream.py WS_ABL)
+#endif
 
 constexpr uint32_t xr_cb = tt::CBIndex::c_0;
 constexpr uint32_t w_cb = tt::CBIndex::c_1;
@@ -80,11 +85,7 @@ void kernel_main() {
     constexpr uint32_t xrow = get_compile_time_arg_val(37), idx_l1 = get_compile_time_arg_val(38);
     constexpr uint32_t NEXP = get_compile_time_arg_val(39), HT = get_compile_time_arg_val(40);
     constexpr uint8_t mux_nbuf = get_compile_time_arg_val(41);
-    constexpr size_t mux_bufsz = get_compile_time_arg_val(42);
-    constexpr size_t mux_status = get_compile_time_arg_val(43);
-    constexpr size_t mux_term = get_compile_time_arg_val(44);
-    constexpr uint32_t mux_clients = get_compile_time_arg_val(45);
-    constexpr auto oargs = TensorAccessorArgs<46>();
+    constexpr auto oargs = TensorAccessorArgs<42>();
     constexpr auto xargs = TensorAccessorArgs<oargs.next_compile_time_args_offset()>();
     constexpr auto iargs = TensorAccessorArgs<xargs.next_compile_time_args_offset()>();
     constexpr auto cargs = TensorAccessorArgs<iargs.next_compile_time_args_offset()>();
@@ -123,7 +124,7 @@ void kernel_main() {
     const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(22), TB);
     const auto ws = TensorAccessor(wargs, get_arg_val<uint32_t>(23), wtile);
     const auto dls = TensorAccessor(dargs, get_arg_val<uint32_t>(25), RMAX * 32 * 4);
-    constexpr uint32_t MUX_RT = 26;  // (the mux client args: 17 a direction)
+    constexpr uint32_t MUX_RT = 26;  // (the mux client args: 12 a direction)
     auto W = [](uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); };
 
     // ---- the counts and this lane's slot table (word 0 of the counts tells the BRISC and the compute they are in)
@@ -141,48 +142,15 @@ void kernel_main() {
     }
 
     // ---- the mux connections (index d: to the next chip in direction d), packet headers
-    tt::tt_fabric::WorkerToFabricMuxSender<mux_nbuf> mux[2];
-    bool master[2];
-    uint32_t term_sync[2], tmx[2], tmy[2];
-    uint8_t muxx[2], muxy[2];
-    for (uint32_t d = 0; d < 2; ++d) {
-        size_t a_ = MUX_RT + 17 * d;
-        a_++;  // connection valid
-        master[d] = get_arg_val<uint32_t>(a_++) != 0;
-        muxx[d] = get_arg_val<uint32_t>(a_++);
-        muxy[d] = get_arg_val<uint32_t>(a_++);
-        const size_t ch_base = get_arg_val<uint32_t>(a_++), conn_info = get_arg_val<uint32_t>(a_++);
-        const size_t handshake = get_arg_val<uint32_t>(a_++), flow = get_arg_val<uint32_t>(a_++);
-        const size_t bufidx = get_arg_val<uint32_t>(a_++);
-        const uint8_t chan = get_arg_val<uint32_t>(a_++);
-        term_sync[d] = get_semaphore(get_arg_val<uint32_t>(a_++));
-        const uint32_t l_status = get_semaphore(get_arg_val<uint32_t>(a_++));
-        const uint32_t l_flow = get_semaphore(get_arg_val<uint32_t>(a_++));
-        const uint32_t l_teardown = get_semaphore(get_arg_val<uint32_t>(a_++));
-        const uint32_t l_bufidx = get_semaphore(get_arg_val<uint32_t>(a_++));
-        tmx[d] = get_arg_val<uint32_t>(a_++);
-        tmy[d] = get_arg_val<uint32_t>(a_++);
-#ifdef STREAM_HO_BUFSZ
-        const size_t bufsz = d == 1 ? STREAM_HO_BUFSZ : mux_bufsz;
-#else
-        const size_t bufsz = mux_bufsz;
-#endif
-        mux[d] = tt::tt_fabric::build_connection_to_fabric_endpoint<mux_nbuf>(
-            muxx[d],
-            muxy[d],
-            chan,
-            mux_nbuf,
-            bufsz,
-            ch_base,
-            conn_info,
-            handshake,
-            flow,
-            bufidx,
-            l_flow,
-            l_teardown,
-            l_bufidx);
-        tt::tt_fabric::wait_for_fabric_endpoint_ready(muxx[d], muxy[d], mux_status, l_status);
-        tt::tt_fabric::fabric_client_connect(mux[d]);
+    tt::tt_fabric::FabricMuxV2Sender<false, mux_nbuf> mux[2];
+    {
+        size_t a_ = MUX_RT;
+        for (uint32_t d = 0; d < 2; ++d) {
+            mux[d] = tt::tt_fabric::FabricMuxV2Sender<false, mux_nbuf>::build_from_args(a_);
+        }
+        for (uint32_t d = 0; d < 2; ++d) {
+            mux[d].open();
+        }
     }
     PacketHeaderPool::reset();
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr[2] = {
@@ -277,7 +245,7 @@ void kernel_main() {
             if (u == 0 && cred[(d * K + s2) * 4] < k2) {
                 continue;
             }
-            if (!mux[d].edm_has_space_for_packet()) {
+            if (!mux[d].has_space_for_packet()) {
                 continue;
             }
             noc_async_writes_flushed();  // (the previous send's header and payload out of L1)
@@ -313,7 +281,7 @@ void kernel_main() {
             // (the next occupant's kind: 1 the chip's own (FREEW), 2 / 3 arriving on direction 0 / 1 (a credit back
             // on the other direction's connection))
             const uint32_t nk = cur_nk[s], next = occ[s] + 1;
-            if (nk >= 2 && !mux[1 - (nk - 2)].edm_has_space_for_packet()) {
+            if (nk >= 2 && !mux[1 - (nk - 2)].has_space_for_packet()) {
                 continue;
             }
             noc_async_writes_flushed();  // (every forward of the slot has left L1 before it is refilled)
@@ -552,8 +520,20 @@ void kernel_main() {
             uint32_t l1 = get_read_ptr(y_cb);
             const uint32_t m = counts[16 + (order[d_n] & 0xFFFF)] - d_r * 32;
             const uint32_t nr = m < 32 ? m : 32;
-            for (uint32_t r = 0; r < nr; ++r, l1 += seg) {
-                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, os.get_noc_addr(dst[r], DS * 64), seg);
+            if constexpr (STREAM_ABL & 128) {  // (scratch ablation: the same writes into this core's own L1)
+                for (uint32_t r = 0; r < nr; ++r, l1 += seg) {
+                    noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, get_noc_addr(l1), seg);
+                }
+            } else if constexpr (STREAM_ABL & 512) {  // (scratch: each row to a bank on this core's half, timing only)
+                const uint32_t side = get_absolute_logical_x() >= 6 ? 4 : 0;
+                for (uint32_t r = 0; r < nr; ++r, l1 += seg) {
+                    const uint32_t pg = (dst[r] & ~7u) | (dst[r] & 3u) | side;
+                    noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, os.get_noc_addr(pg, DS * 64), seg);
+                }
+            } else if constexpr (!(STREAM_ABL & 32)) {  // (scratch ablation: stream.py WS_ABL)
+                for (uint32_t r = 0; r < nr; ++r, l1 += seg) {
+                    noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, os.get_noc_addr(dst[r], DS * 64), seg);
+                }
             }
             y_state = 2;
             return true;
@@ -575,7 +555,37 @@ void kernel_main() {
     // next row, 1: its 32 token ids requested, 2: its token rows requested)
     const uint32_t koff = K0 * 64;
     uint32_t g_n = 0, g_r = 0, g_q = 0, g_state = 0;
+#ifndef STREAM_XW
+#define STREAM_XW 0
+#endif
+    uint32_t g_i = 0, g_l1 = 0;  // (STREAM_XW: the row tile's reads issued, the next one's L1)
     auto q1 = [&]() -> bool {
+        // (at most STREAM_XW token rows in flight; the scratch ablations that change the x reads use the old path)
+        if (STREAM_XW > 0 && !(STREAM_ABL & (64 | 256 | 2048 | 16384)) && g_state == 1) {
+            if (g_i == 0) {
+                if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, GTRID)) {
+                    return false;
+                }
+                cb_reserve_back(xrm_cb, KSL);
+                g_l1 = get_write_ptr(xrm_cb);
+            }
+            volatile tt_l1_ptr uint32_t* idx = W(idx_l1);
+            bool did = false;
+            noc_async_read_set_trid(GTRID);
+            while (g_i < 32 &&
+                   NOC_MAX_TRANSACTION_ID_COUNT - noc_available_transactions(noc_index, GTRID) < STREAM_XW) {
+                noc_async_read(xs.get_noc_addr(idx[g_i]) + koff, g_l1, KSL * 64);
+                g_l1 += KSL * 64;
+                ++g_i;
+                did = true;
+            }
+            noc_async_read_set_trid(0);
+            if (g_i == 32) {
+                g_i = 0;
+                g_state = 2;
+            }
+            return did;
+        }
         if (g_state == 1) {
             if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, GTRID)) {
                 return false;
@@ -584,8 +594,24 @@ void kernel_main() {
             cb_reserve_back(xrm_cb, KSL);
             uint32_t l1 = get_write_ptr(xrm_cb);
             noc_async_read_set_trid(GTRID);
-            for (uint32_t i = 0; i < 32; ++i, l1 += KSL * 64) {
-                noc_async_read(xs.get_noc_addr(idx[i]) + koff, l1, KSL * 64);
+            if constexpr (STREAM_ABL & 256) {  // (scratch ablation: the same reads from this core's own L1)
+                for (uint32_t i = 0; i < 32; ++i, l1 += KSL * 64) {
+                    noc_async_read(get_noc_addr(l1), l1, KSL * 64);
+                }
+            } else if constexpr (STREAM_ABL & 16384) {  // (scratch, timing only: rows, far half)
+                const uint32_t far = get_absolute_logical_x() >= 6 ? 0 : 4;
+                for (uint32_t i = 0; i < 32; ++i, l1 += KSL * 64) {
+                    noc_async_read(xs.get_noc_addr((idx[i] & ~7u) | (idx[i] & 3u) | far) + koff, l1, KSL * 64);
+                }
+            } else if constexpr (STREAM_ABL & 2048) {  // (scratch, timing only: rows, near half)
+                const uint32_t side = get_absolute_logical_x() >= 6 ? 4 : 0;
+                for (uint32_t i = 0; i < 32; ++i, l1 += KSL * 64) {
+                    noc_async_read(xs.get_noc_addr((idx[i] & ~7u) | (idx[i] & 3u) | side) + koff, l1, KSL * 64);
+                }
+            } else if constexpr (!(STREAM_ABL & 64)) {
+                for (uint32_t i = 0; i < 32; ++i, l1 += KSL * 64) {
+                    noc_async_read(xs.get_noc_addr(idx[i]) + koff, l1, KSL * 64);
+                }
             }
             noc_async_read_set_trid(0);
             g_state = 2;
@@ -690,7 +716,18 @@ void kernel_main() {
             const uint32_t u = o_issued;
             const uint32_t q = entry(s, k)[3] * PKE + CH0 + u;  // (weights.slice_layout's chunk q: one DRAM bank)
             noc_async_read_set_trid(1 + u % RD);
-            noc_async_read(ws.get_noc_addr((q / 8) * CHT * 8 + q % 8), slot_addr(s, u), CHT * wtile);
+            if constexpr (STREAM_ABL & 4096) {                   // (scratch: no weight-chunk reads, timing only)
+            } else if constexpr (STREAM_ABL & (8192 | 32768)) {  // (scratch, timing only: the chunk from a bank of the
+                // other half - NOC1's short response path; 32768: the bank whose NOC1 port is fewest rows south)
+                const uint32_t far = get_absolute_logical_x() >= 6 ? 0 : 4, y = get_absolute_logical_y() + 2;
+                const uint32_t b = (STREAM_ABL & 32768) ? (y <= 4 ? 2 : y <= 7 ? 3 : y <= 10 ? 1 : 0) : q % 4;
+                noc_async_read(ws.get_noc_addr((q / 8) * CHT * 8 + (b | far)), slot_addr(s, u), CHT * wtile);
+            } else if constexpr (STREAM_ABL & 1024) {  // (scratch, timing only: near half)
+                const uint32_t b = (q % 4) | (get_absolute_logical_x() >= 6 ? 4 : 0);
+                noc_async_read(ws.get_noc_addr((q / 8) * CHT * 8 + b), slot_addr(s, u), CHT * wtile);
+            } else {
+                noc_async_read(ws.get_noc_addr((q / 8) * CHT * 8 + q % 8), slot_addr(s, u), CHT * wtile);
+            }
             noc_async_read_set_trid(0);
             ++o_issued;
             did = true;
@@ -711,18 +748,41 @@ void kernel_main() {
         return !o_busy;
     };
 
+#ifdef STREAM_PROF
+    // (WS_PROF: per queue the cycles of calls that did work / of calls that found nothing, at stamp words 64 ..)
+    uint32_t pb[13] = {0}, pn[13] = {0}, pi[13] = {0}, p_iter = 0;
+    auto wall = []() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
+    auto P = [&](uint32_t i, auto& f) -> bool {
+        const uint32_t t0 = wall();
+        const bool r = f();
+        const uint32_t dt = wall() - t0;
+        if (r) {
+            pb[i] += dt;
+            ++pn[i];
+        } else {
+            pi[i] += dt;
+        }
+        return r;
+    };
+    const uint32_t p_t0 = wall();
+#else
+    auto P = [](uint32_t, auto& f) -> bool { return f(); };
+#endif
     while (true) {
         invalidate_l1_cache();
-        bool any = qw() | qf() | qr();
-        any |= qb();
-        any |= ql();
-        any |= qp();
-        any |= qh() | qz();
-        any |= qy();
-        any |= qx();
-        any |= q1();
-        any |= qa();
-        any |= qo();
+#ifdef STREAM_PROF
+        ++p_iter;
+#endif
+        bool any = P(0, qw) | P(1, qf) | P(2, qr);
+        any |= P(3, qb);
+        any |= P(4, ql);
+        any |= P(5, qp);
+        any |= P(6, qh) | P(7, qz);
+        any |= P(8, qy);
+        any |= P(9, qx);
+        any |= P(10, q1);
+        any |= P(11, qa);
+        any |= P(12, qo);
         if (!any && w_n >= nexp_g && w_dn >= nexp_g && freed >= nexp_g && slots_done() && b_s >= total_rows &&
             x_cred >= total_rows && (!OWN || (l_q >= total_rows && l_cons >= total_rows && a_q >= total_rows)) &&
             pq >= total_rows && h_q >= total_rows && h_cons >= total_rows && (J != 0 || z_sent >= total_rows) &&
@@ -730,6 +790,18 @@ void kernel_main() {
             break;
         }
     }
+#ifdef STREAM_PROF
+    {
+        volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(STREAM_PROF);
+        for (uint32_t i = 0; i < 13; ++i) {
+            prof[64 + 2 * i] = pb[i];
+            prof[65 + 2 * i] = pn[i];
+            prof[96 + i] = pi[i];
+        }
+        prof[120] = wall() - p_t0;
+        prof[121] = p_iter;
+    }
+#endif
     noc_async_write_barrier();
     noc_async_atomic_barrier();
     noc_async_posted_writes_flushed();
@@ -739,19 +811,10 @@ void kernel_main() {
         noc_async_write(dst_l1, os.get_noc_addr(STREAM_FENCE_ROW + i), 4);
     }
     noc_async_write_barrier();
-    // (every connection's done signal before any master's wait: with one-way lanes two groups' masters each count the
-    // other group's clients)
+    // (every packet forwarded by its mux before the connection closes; a mux terminates once its last client closed)
     for (uint32_t d = 0; d < 2; ++d) {
-        tt::tt_fabric::fabric_client_disconnect(mux[d]);
-        if (!master[d]) {
-            noc_semaphore_inc(get_noc_addr(tmx[d], tmy[d], term_sync[d]), 1);
-            noc_async_atomic_barrier();
+        while (mux[d].get_num_free_write_slots() != mux_nbuf) {
         }
-    }
-    for (uint32_t d = 0; d < 2; ++d) {
-        if (master[d]) {
-            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(term_sync[d]), mux_clients - 1);
-            tt::tt_fabric::fabric_endpoint_terminate(muxx[d], muxy[d], mux_term);
-        }
+        mux[d].close();
     }
 }

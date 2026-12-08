@@ -9,7 +9,9 @@
 
 Eager runs check every phase against torch and report per-phase device times; traced runs replay the whole layer and
 compare it bit for bit with the eager one; soaks replay it WS_SOAK_ITERS times; test_layer_qb_perf times both QuietBox
-lane kinds in one device open. Environment: WS_PERF=1 (timing only), WS_WARM / WS_MEAS (layers
+lane kinds in one device open. Environment: WS_WDT=bfp8 (bfp8 routed weights: config.bfp8_stream, one-way lanes only),
+WS_FID=lofi / hifi2 / hifi4 (the stream's math fidelity; default LoFi for bfp4, HiFi2 for bfp8), WS_SIDE=1
+(LayerConfig.side_rows: result rows on the DRAM banks of their lane's chip half), WS_PERF=1 (timing only), WS_WARM / WS_MEAS (layers
 or replays), WS_TOKENS (tokens a chip checked), WS_CHIPS (chips checked), WS_T (tokens a chip), WS_HASH=1 (the outputs'
 hashes logged), WS_CHECK=0 / full (eager runs: timing only / every list entry and output row), WS_CAPTURE=<path> (every kernel's build and
 every program's runtime args, CBs and semaphores appended to <path>.kernels / <path>.programs as JSON lines: the
@@ -21,7 +23,14 @@ import os
 import pytest
 
 import ttnn
-from models.demos.weight_streaming.config import LayerConfig, group_config, ring_stream, torus_stream
+from models.demos.weight_streaming.config import (
+    PAYLOAD,
+    LayerConfig,
+    bfp8_stream,
+    group_config,
+    ring_stream,
+    torus_stream,
+)
 from models.demos.weight_streaming.layer import run_layer, run_soak, run_trace
 from models.demos.weight_streaming.schedule import make_tables, replay, slot_packets, slot_types
 
@@ -35,6 +44,10 @@ CHECK = os.environ.get("WS_CHECK", "1") != "0"
 FULL = os.environ.get("WS_CHECK") == "full"
 PERF = os.environ.get("WS_PERF", "0") == "1"
 TRACE_REGION = 64 << 20
+W8 = os.environ.get("WS_WDT", "bfp4") == "bfp8"
+_FID = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}
+FID = _FID[os.environ["WS_FID"]] if os.environ.get("WS_FID") else None
+SIDE = os.environ.get("WS_SIDE") == "1"
 
 
 def _router_cfg(payload):
@@ -43,9 +56,9 @@ def _router_cfg(payload):
     return c
 
 
-# (the stream's weight packets: 20 bfp4 tiles = 11.5 KB; the router's payload 15232 B)
-GALAXY = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "fabric_router_config": _router_cfg(15232)}
-QB_RING = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_X, "fabric_router_config": _router_cfg(15232)}
+# (the stream's weight packets: 20 bfp4 tiles = 11.5 KB, 10 bfp8 tiles = 10.6 KB; the router's payload 15232 B)
+GALAXY = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "fabric_router_config": _router_cfg(PAYLOAD)}
+QB_RING = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_X, "fabric_router_config": _router_cfg(PAYLOAD)}
 
 
 def _chips(default):
@@ -60,13 +73,19 @@ def _assert_ok(res):
 
 
 def _layer(G=4):
-    return LayerConfig(T=int(os.environ.get("WS_T", "31250")), G=G)
+    w_dt = ttnn.bfloat8_b if W8 else ttnn.bfloat4_b
+    return LayerConfig(T=int(os.environ.get("WS_T", "31250")), G=G, w_dt=w_dt, fidelity=FID, side_rows=SIDE)
+
+
+def _weights(sc):
+    """sc for the run's weights (WS_WDT=bfp8: bfp8_stream)."""
+    return bfp8_stream(sc) if W8 else sc
 
 
 def _qb():
     """(LayerConfig, StreamConfig) on the QuietBox ring: one-way lanes (G 4) or, WS_QB_LANES=bidir, bidirectional (G 2)."""
     bidir = os.environ.get("WS_QB_LANES", "oneway") == "bidir"
-    return _layer(2 if bidir else 4), ring_stream(4, oneway=not bidir)
+    return _layer(2 if bidir else 4), _weights(ring_stream(4, oneway=not bidir))
 
 
 # ---------------------------------------------------------------- the no-change capture (WS_CAPTURE)
@@ -130,12 +149,15 @@ if os.environ.get("WS_CAPTURE"):
 # ---------------------------------------------------------------- host only
 
 
-@pytest.mark.parametrize("shape", [(8, 4), (1, 4)], ids=["galaxy", "qb"])
-def test_schedule(shape):
+@pytest.mark.parametrize(
+    "shape, w8", [((8, 4), False), ((1, 4), False), ((1, 4), True)], ids=["galaxy", "qb", "qb-bfp8"]
+)
+def test_schedule(shape, w8):
     """The stream's schedule on the mesh: tables built, every expert computed once a chip, and the schedule replayed
     with random step costs to its end (no deadlock)."""
     lc = torus_stream(shape) if shape[0] >= 3 else ring_stream(shape[1])
-    cfg = group_config(640, 4, 31250)
+    lc = bfp8_stream(lc) if w8 else lc
+    cfg = group_config(640, 4, 31250, ttnn.bfloat8_b if w8 else ttnn.bfloat4_b)
     T = make_tables(shape, cfg, lc)
     assert T["tabs"].shape[:2] == (shape[0] * shape[1], 4)
     GU, P = slot_packets(cfg, lc)
@@ -160,13 +182,14 @@ def test_layer_qb(mesh_device):
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
 @pytest.mark.parametrize("device_params", [QB_RING], indirect=True)
 def test_layer_qb_perf(mesh_device):
-    """Timing only, both lane kinds in one device open: one-way G 4, then bidirectional G 2;
+    """Timing only, both lane kinds in one device open: one-way G 4, then bidirectional G 2 (bfp4 weights only);
     WS_WARM / WS_MEAS default 2 / 3."""
     warm, meas = int(os.environ.get("WS_WARM", "2")), int(os.environ.get("WS_MEAS", "3"))
-    for bidir in (False, True):
+    for bidir in (False,) if W8 else (False, True):
         lc = _layer(2 if bidir else 4)
-        sc = ring_stream(4, oneway=not bidir)
-        run_layer(mesh_device, lc, sc, f"perf qb G {lc.G} e{lc.nexp} T {lc.T}", [], 0, warm, meas)
+        sc = _weights(ring_stream(4, oneway=not bidir))
+        tag = f"perf qb G {lc.G} e{lc.nexp} T {lc.T}" + (" bfp8" if W8 else "")
+        run_layer(mesh_device, lc, sc, tag, [], 0, warm, meas)
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
@@ -184,7 +207,7 @@ def test_layer_trace_qb(mesh_device):
 def test_layer_galaxy(mesh_device):
     lc = _layer()
     tag = f"galaxy e{lc.nexp} T {lc.T}"
-    sc = torus_stream((8, 4))
+    sc = _weights(torus_stream((8, 4)))
     res = run_layer(mesh_device, lc, sc, tag, _chips("0,31"), TOKENS, WARM, MEAS, HASH and not PERF, FULL)
     _assert_ok(res)
 
@@ -194,7 +217,14 @@ def test_layer_galaxy(mesh_device):
 def test_layer_trace_galaxy(mesh_device):
     lc = _layer()
     run_trace(
-        mesh_device, lc, torus_stream((8, 4)), f"trace galaxy e{lc.nexp} T {lc.T}", _chips("0,31"), TOKENS, WARM, MEAS
+        mesh_device,
+        lc,
+        _weights(torus_stream((8, 4))),
+        f"trace galaxy e{lc.nexp} T {lc.T}",
+        _chips("0,31"),
+        TOKENS,
+        WARM,
+        MEAS,
     )
 
 
@@ -203,4 +233,4 @@ def test_layer_trace_galaxy(mesh_device):
 def test_layer_soak_galaxy(mesh_device):
     lc = _layer()
     iters, every = int(os.environ.get("WS_SOAK_ITERS", "10000")), int(os.environ.get("WS_SOAK_CHECK", "500"))
-    run_soak(mesh_device, lc, torus_stream((8, 4)), "soak galaxy", _chips("0,31"), iters, every, WARM)
+    run_soak(mesh_device, lc, _weights(torus_stream((8, 4))), "soak galaxy", _chips("0,31"), iters, every, WARM)

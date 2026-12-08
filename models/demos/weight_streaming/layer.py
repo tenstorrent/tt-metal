@@ -18,6 +18,7 @@ zeroed on device (common.DEVICE_ZERO): the head and the fold clear their own; th
 state, the chips pass a device barrier (no stream's fabric writes may land on a chip before that chip's zeros), and it
 is built again - at the same addresses - and run."""
 
+import os
 import statistics
 import time
 
@@ -39,7 +40,7 @@ from models.demos.weight_streaming.head import (
     top_from_lists,
 )
 from models.demos.weight_streaming.schedule import make_tables, tables_tensor
-from models.demos.weight_streaming.stream import build_stream, stream_span_us
+from models.demos.weight_streaming.stream import build_stream, east_lanes, lane_placement, stream_span_us
 from models.demos.weight_streaming.weights import chunk_base, slice_packets
 
 PHASES = ("head", "stream", "fold")
@@ -57,17 +58,19 @@ def result_buffer(mesh, lc: LayerConfig):
     )
 
 
-# The routed experts' weights: every value k / 8 * W_SCALE (k in -7..7), exact in bfp4, so the device holds exactly the
-# host's values (the reference needs no quantization). Each chip's slices tensor (weights.slice_layout's layout) is a
-# pool of POOL_TILES random tiles repeated on the device: tile p of chip X's slices is pools[X][p % POOL_TILES] - a
-# prime count, so no two experts hold the same tiles in the same places; the host draws ~8 MB, not 4.7 G values.
+# The routed experts' weights: every value k / 8 * W_SCALE (k in -7..7), exact in bfp4 (bfp8 weights: k / 128 *
+# W_SCALE, k in -127..127, exact in bfp8), so the device holds exactly the host's values (the reference needs no
+# quantization). Each chip's slices tensor (weights.slice_layout's layout) is a pool of POOL_TILES random tiles repeated
+# on the device: tile p of chip X's slices is pools[X][p % POOL_TILES] - a prime count, so no two experts hold the same
+# tiles in the same places; the host draws ~8 MB, not 4.7 G values.
 POOL_TILES = 7919
 W_SCALE = 2.0**-6
 
 
-def exact_weights(*shape, gen):
-    """Random weights exact in bfp4 (k / 8 * W_SCALE) as bf16."""
-    return torch.randint(-7, 8, shape, generator=gen, dtype=torch.int8).to(torch.bfloat16) * (W_SCALE / 8)
+def exact_weights(*shape, gen, bits=4):
+    """Random weights exact in bfp4 (bits 4: k / 8 * W_SCALE) or bfp8 (bits 8: k / 128 * W_SCALE) as bf16."""
+    m = 1 << (bits - 1)
+    return torch.randint(1 - m, m, shape, generator=gen, dtype=torch.int8).to(torch.bfloat16) * (W_SCALE / m)
 
 
 def expert_pages(rcfg, sc: StreamConfig, n_own):
@@ -126,9 +129,9 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     dram, rm = ttnn.DRAM_MEMORY_CONFIG, ttnn.ROW_MAJOR_LAYOUT
     wr = (torch.randn(H, E, generator=gen) / H**0.5).to(torch.bfloat16)
     w1, w3, w2 = exact_weights(H, lc.IS, gen=gen), exact_weights(H, lc.IS, gen=gen), exact_weights(lc.IS, H, gen=gen)
-    pools = exact_weights(N, POOL_TILES * 32, 32, gen=gen)
+    pools = exact_weights(N, POOL_TILES * 32, 32, gen=gen, bits=8 if lc.w_dt == ttnn.bfloat8_b else 4)
     scfg = SharedConfig(T=lc.T, H=H, IS=lc.IS, S=lc.S, KSH=lc.K)
-    rcfg = group_config(E, lc.G, lc.T)
+    rcfg = group_config(E, lc.G, lc.T, lc.w_dt, lc.fidelity)
     rtb = make_tables(tuple(mesh.shape), rcfg, sc)
     n_own = {len(o) for o in rtb["own"]}
     assert len(n_own) == 1, "every chip owns as many experts"
@@ -154,7 +157,12 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
 
 
 def head_program(mesh, lc, st):
-    return build_head(mesh, lc, st["x_rm"], st["wrT_t"], st["ids_t"], st["hout"])
+    east = None
+    if lc.side_rows:  # (the stream's lane placement: each chip's east-half lanes)
+        if "perm" not in st:
+            st["perm"] = lane_placement(mesh, st["rcfg"], st["rlc"])
+        east = {rc: east_lanes(st["rlc"], pm) for rc, pm in st["perm"].items()}
+    return build_head(mesh, lc, st["x_rm"], st["wrT_t"], st["ids_t"], st["hout"], east)
 
 
 def stream_program(mesh, lc, st, hd):
@@ -237,6 +245,25 @@ def layer_step(mesh, lc: LayerConfig, st, clk, span_chips=(), trace=False):
         ph[name] = (time.perf_counter() - t0) * 1e3
         if span_chips:
             dev[name] = [spans[name](stamps, ci) / 1e3 for ci in span_chips]
+            if name == "fold" and os.environ.get("WS_FOLDPROF") == "1":  # (scratch: the fold's breakdown, us)
+                get = lambda t: (
+                    ttnn.to_torch(ttnn.get_device_tensors(t)[span_chips[0]]).to(torch.int64) & 0xFFFFFFFF
+                ).reshape(-1, 512)
+                sh, hb, en = (get(t) for t in stamps)
+                b = int(sh[:, 0].min())
+                us = lambda v: v.double() / clk
+                mm = lambda v: f"{float(us(v).max()):.0f}/{float(us(v).mean()):.0f}"
+                logger.info(
+                    f"WSY FOLDPROF shared: compute end {mm(sh[:, 63] - b)} x_wait {mm(sh[:, 41])} h_wait {mm(sh[:, 42])}; "
+                    f"hub: read {mm(hb[:, 1])} space {mm(hb[:, 2])} tilize in {mm(hb[:, 9])} out {mm(hb[:, 10])} "
+                    f"x_mcast {mm(hb[:, 17])} h_mcast {mm(hb[:, 18])} credit {mm(hb[:, 19])} arrival {mm(hb[:, 20])}; "
+                    f"end: compute end {mm(en[:, 63] - b)} in {mm(en[:, 1])} out {mm(en[:, 2])} read_wait {mm(en[:, 3])} "
+                    f"space {mm(en[:, 4])} flag {mm(en[:, 7])} writer wait {mm(en[:, 5])} flush {mm(en[:, 6])} (max/mean us)"
+                )
+            if name == "head" and os.environ.get("WS_HEADPROF") == "1":  # (scratch: the head's breakdown, us)
+                logger.info(
+                    f"WSY HEADPROF {dict((k, round(v, 1)) for k, v in head_span_us(stamps, span_chips[0], clk).items())}"
+                )
         free_l1(io)
         del mpd, io, stamps
         if name == "head":

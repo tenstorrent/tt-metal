@@ -197,16 +197,47 @@ void kernel_main() {
         return true;
     };
 
+#ifdef STREAM_PROF
+    // (WS_PROF: per queue the cycles of calls that did work / found nothing, at stamp words 128 ..)
+    uint32_t pb[4] = {0}, pn[4] = {0}, pi[4] = {0};
+    auto wall = []() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
+    auto P = [&](uint32_t i, auto& f) -> bool {
+        const uint32_t t0 = wall();
+        const bool r = f();
+        const uint32_t dt = wall() - t0;
+        if (r) {
+            pb[i] += dt;
+            ++pn[i];
+        } else {
+            pi[i] += dt;
+        }
+        return r;
+    };
+    const uint32_t p_t0 = wall();
+#else
+    auto P = [](uint32_t, auto& f) -> bool { return f(); };
+#endif
     while (true) {
-        bool any = qx();
-        any |= qp();
-        any |= qc();
-        any |= qm();
+        bool any = P(0, qx);
+        any |= P(1, qp);
+        any |= P(2, qc);
+        any |= P(3, qm);
         if (!any && xq >= total_rows && pq >= total_rows && (!OWN || cr_sent >= total_rows) &&
             (J != 0 || m_q >= total_rows)) {
             break;
         }
     }
+#ifdef STREAM_PROF
+    {
+        volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(STREAM_PROF);
+        for (uint32_t i = 0; i < 4; ++i) {
+            prof[128 + 2 * i] = pb[i];
+            prof[129 + 2 * i] = pn[i];
+            prof[140 + i] = pi[i];
+        }
+        prof[150] = wall() - p_t0;
+    }
+#endif
     noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

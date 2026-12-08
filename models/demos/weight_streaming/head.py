@@ -96,9 +96,10 @@ def head_outputs(mesh, lc):
     )
 
 
-def build_head(mesh, lc, x_rm, wrT, ids_t, outs):
+def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     """The head's mesh program; returns (mesh program, io tensors, stamps). x_rm: [TX, H] bf16 row-major (rows >= T
-    zero); outs: head_outputs."""
+    zero); outs: head_outputs; east (lc.side_rows): chip (r, c) -> its stream's east-half lanes (stream.east_lanes),
+    each expert's result rows then on its lane's half's DRAM banks."""
     K, NE, S, T, H = lc.K, lc.nexp, lc.S, lc.T, lc.H
     NET, KT = NE // 32, H // 32
     NB = KT // BK
@@ -189,7 +190,8 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs):
         + ta(outs["fence_t"])
     )
     idm = 0xFF if NE <= 256 else 0x1FF if NE <= 512 else 0x3FF
-    kernels = [
+    route_defs = lambda m: [] if m is None else [("HEAD_EAST_LANES", str(m)), ("HEAD_G", str(lc.G))]
+    kernels = lambda m: [
         ttnn.KernelDescriptor(
             kernel_source=kernel("head_reader.cpp"),
             core_ranges=cset,
@@ -218,7 +220,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs):
             + [gring.buffer_address(), idm, RTX, NR, relay.buffer_address()]
             + [bufs[k].buffer_address() for k in ("rflags", "rgrant")]
             + ta(logd),
-            defines=[],
+            defines=route_defs(m),
             runtime_args=rt_rt,
             config=dm(1),
         ),
@@ -235,7 +237,13 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs):
         cb(8, ttnn.float32, 1, cset),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cset, initial_value=0) for s in range(7)]
-    mpd = mesh_program(mesh, ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+    if east is None:
+        mpd = mesh_program(mesh, ttnn.ProgramDescriptor(kernels=kernels(None), semaphores=sems, cbs=cbs))
+    else:
+        mpd = ttnn.MeshProgramDescriptor()
+        for (r, c), m in east.items():
+            at = ttnn.MeshCoordinate(r, c)
+            mpd[ttnn.MeshCoordinateRange(at, at)] = ttnn.ProgramDescriptor(kernels=kernels(m), semaphores=sems, cbs=cbs)
     io = [x_rm, wrT, ids_t, wl1, ring, relay, xst, gring, idl1, st] + list(bufs.values())
     io += [outs[k] for k in ("w", "idx_t", "dest_t", "counts_t", "fence_t")]
     return mpd, io, st

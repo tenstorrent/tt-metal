@@ -126,8 +126,13 @@ void kernel_main() {
             t_space_wait += wall() - a;
             const uint32_t buf = issued % NBUF, dst = rows_base + buf * tok_bytes;
             noc_async_read_set_trid(1 + buf);
-            for (uint32_t j = 0; j < K; ++j) {
-                noc_async_read_page(t * K + j, routed_rows, dst + j * TPR * tile_bytes);
+#ifndef FOLD_ABL
+#define FOLD_ABL 0
+#endif
+            if constexpr (!(FOLD_ABL & 1)) {  // (scratch ablation WS_FABL: 1 no routed-row reads, timing only)
+                for (uint32_t j = 0; j < K; ++j) {
+                    noc_async_read_page(t * K + j, routed_rows, dst + j * TPR * tile_bytes);
+                }
             }
             noc_async_read(self | (end_ring + (h * 16 + i % 16) * row_bytes), dst + K * TPR * tile_bytes, row_bytes);
             noc_async_read_page(t, gate_weights, w_scratch + buf * 64);
