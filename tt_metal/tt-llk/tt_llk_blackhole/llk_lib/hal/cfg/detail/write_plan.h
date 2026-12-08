@@ -29,6 +29,7 @@ struct WriteOperandMeta
     bool is_gpr;         ///< Whether this operand transfers GPR contents instead of a field value.
     bool is_constant;    ///< Whether data contains a compile-time field value.
     std::uint32_t data;  ///< Positioned constant field value, or zero for other operands.
+    std::uint32_t shift; ///< Left shift that positions a field value. Zero for GPR transfers.
 };
 
 /**
@@ -44,7 +45,7 @@ inline constexpr WriteOperandMeta write_operand_meta()
 
     if constexpr (is_gpr_write_v<Operation>)
     {
-        return {Operation::scope, Operation::addr, 0xffffffffu, Operation::words, true, false, 0u};
+        return {Operation::scope, Operation::addr, 0xffffffffu, Operation::words, true, false, 0u, 0u};
     }
     else
     {
@@ -53,11 +54,11 @@ inline constexpr WriteOperandMeta write_operand_meta()
 
         if constexpr (is_constant_field_assignment_v<Operation>)
         {
-            return {Operation::scope, Operation::addr, Operation::mask, 1u, false, true, encode<Operation::mask>(Operation {})};
+            return {Operation::scope, Operation::addr, Operation::mask, 1u, false, true, encode<Operation::mask>(Operation {}), Operation::shift};
         }
         else
         {
-            return {Operation::scope, Operation::addr, Operation::mask, 1u, false, false, 0u};
+            return {Operation::scope, Operation::addr, Operation::mask, 1u, false, false, 0u, Operation::shift};
         }
     }
 }
@@ -70,14 +71,16 @@ inline constexpr WriteOperandMeta write_operand_meta()
  */
 struct WriteGroup
 {
-    RegisterScope scope {};            ///< Destination register space.
-    std::uint32_t addr         = 0;    ///< Destination word address, or first word of a GPR transfer.
-    std::uint32_t mask         = 0;    ///< Union of destination bits written by the group's operands.
-    std::uint32_t data         = 0;    ///< OR of already positioned constant field values.
-    std::uint32_t runtime_mask = 0;    ///< Runtime field bits. GPR entries use the full word mask.
-    bool all_constant          = true; ///< True only when every operand is a constant field assignment.
-    std::size_t first          = 0;    ///< Input operand index at which this group emits.
-    std::size_t count          = 0;    ///< Number of input operands assigned to this group.
+    RegisterScope scope {};             ///< Destination register space.
+    std::uint32_t addr         = 0;     ///< Destination word address, or first word of a GPR transfer.
+    std::uint32_t mask         = 0;     ///< Union of destination bits written by the group's operands.
+    std::uint32_t data         = 0;     ///< OR of already positioned constant field values.
+    std::uint32_t runtime_mask = 0;     ///< Runtime field bits. GPR entries use the full word mask.
+    std::uint32_t shift        = 0;     ///< Field shift of the first operand. Used only by single-field groups.
+    bool all_constant          = true;  ///< True only when every operand is a constant field assignment.
+    bool is_gpr                = false; ///< Whether this entry is a standalone GPR transfer.
+    std::size_t first          = 0;     ///< Input operand index at which this group emits.
+    std::size_t count          = 0;     ///< Number of input operands assigned to this group.
 };
 
 /**
@@ -154,8 +157,10 @@ inline constexpr WritePlan<Count> build_write_plan(const std::array<WriteOperand
         std::size_t group = 0;
         if (operand.is_gpr || slot.group == 0)
         {
-            group                    = plan.group_count++;
-            plan.groups[group].first = i;
+            group                     = plan.group_count++;
+            plan.groups[group].first  = i;
+            plan.groups[group].shift  = operand.shift;
+            plan.groups[group].is_gpr = operand.is_gpr;
             if (!operand.is_gpr)
             {
                 slot.group = group + 1u;
