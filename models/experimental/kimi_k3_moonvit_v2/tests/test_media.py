@@ -319,6 +319,7 @@ def test_prepare_does_not_import_ttnn(media_args):
         "from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media\n"
         f"media = KimiK3Media(*{media_args!r})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
+        "assert media.stored_row_layout(item) == (16, 2 * media.hidden)\n"
         "media.stored_nbytes(item)\n"
         "assert 'ttnn' not in sys.modules, 'ttnn imported'\n"
     )
@@ -531,18 +532,24 @@ def test_stub_encode_writes_a_value_prefill_reads(stub_media):
     assert np.array_equal(rows, _stub_rows(item, TEXT_HIDDEN))
 
 
-def test_stub_encode_writes_a_video_value_prefill_reads(stub_media):
-    """A video's stored value: the video header, then one row per <|media_pad|> of its expansion, chunk after chunk."""
-    media = stub_media
-    item = media.prepare("video", np.stack([random_array(56, 84, seed=s) for s in range(7)]), fps=8.0)
+@pytest.mark.parametrize("num_frames", [1, 5, 9])
+def test_stub_encode_writes_a_video_value_prefill_reads(media, num_frames):
+    """Split encode's slot using only the descriptor and pad counts, as the service does for independent refs."""
+    item = media.prepare("video", np.stack([random_array(56, 84, seed=s) for s in range(num_frames)]), fps=8.0)
+    header, row = media.stored_row_layout(item)  # available to expansion before the encoder is loaded
+    counts = [n for token, n in media.expansion(item) if token == media.placeholder_token_ids["video"]]
+    assert counts == [6] * ((num_frames + 3) // 4)
+    assert (header, row) == (16, 2 * TEXT_HIDDEN)
+    media.load(None, "", "video", {"stub_embeddings": True})
     buf = memoryview(bytearray(media.stored_nbytes(item)))
     media.encode([item], [buf])
     media.close()
 
-    fetched = memoryview(bytes(buf))
-    assert media_format.Header.read(fetched).kind == "video"
-    assert bytes(fetched[:16]) == bytes([1]) + bytes(15)  # kind 1 ("video"), then zero padding
-    rows = media_format.embeddings(fetched, TEXT_HIDDEN)
-    pads = sum(n for token, n in media.expansion(item) if token == media.placeholder_token_ids["video"])
-    assert rows.shape == (pads, TEXT_HIDDEN) == (item.n_tokens, TEXT_HIDDEN)
-    assert np.array_equal(rows, _stub_rows(item, TEXT_HIDDEN))
+    expected = _stub_rows(item, TEXT_HIDDEN)
+    first = 0
+    for count in counts:
+        block = memoryview(bytes(buf[:header]) + bytes(buf[header + first * row : header + (first + count) * row]))
+        assert media_format.Header.read(block).kind == "video"
+        np.testing.assert_array_equal(media_format.embeddings(block, TEXT_HIDDEN), expected[first : first + count])
+        first += count
+    assert header + first * row == len(buf)

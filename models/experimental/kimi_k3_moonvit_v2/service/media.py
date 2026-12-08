@@ -342,6 +342,14 @@ class KimiK3Media:
     def stored_nbytes(self, item: K3Item) -> int:
         return media_format.stored_nbytes(item.n_tokens, self.hidden)
 
+    def stored_row_layout(self, item: K3Item) -> tuple[int, int]:
+        """(header bytes, bytes per row) of encode's slot, available before load for images and videos.
+
+        For each contiguous pad run in expansion order the service can store the same kind header followed by
+        just that run's rows. Timestamps have no rows. Each resulting value is a whole block for one prefill ref.
+        """
+        return media_format.stored_row_layout(self.hidden)
+
     def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None:
         """Put the vision weights on `mesh_device`, run the model once for every frame count and capture its traces: the
         encoder trace, and a merge-and-project trace (merger and projector) per frame count t, 1 to `pos_emb_time`.

@@ -493,6 +493,42 @@ def test_the_encoder_stub_encode_decodes_to_its_bf16_rows():
     assert as_bf16.abs().max() > 0 and torch.isfinite(as_bf16.float()).all()
 
 
+def test_image_video_blocks_image_splice_in_prompt_order():
+    """Two video pad runs separated by a timestamp. The first run crosses a prefill chunk boundary:
+    both refs name the same complete block, not two slices or the whole video."""
+    hidden = 8
+    bounds = [(4, 8), (29, 35), (42, 48), (52, 58)]
+    chunks = [PrefillChunk(0, 0, 32), PrefillChunk(0, 32, 64)]
+    values, refs = {}, []
+    expected = np.zeros((64, hidden), np.uint16)
+    for i, ((lo, hi), kind) in enumerate(zip(bounds, ("image", "video", "video", "image")), 1):
+        key = bytes([i]) * 32
+        value = memoryview(bytearray(service_format.stored_nbytes(hi - lo, hidden)))
+        service_format.Header(kind).write(value)
+        expected[lo:hi] = 100 * i + np.arange((hi - lo) * hidden).reshape(-1, hidden)
+        service_format.embeddings(value, hidden)[:] = expected[lo:hi]
+        values[key] = value
+        refs.extend(MediaRef(k, lo, hi, key) for k, c in enumerate(chunks) if lo < c.actual_end and hi > c.actual_start)
+
+    def fetch(requests):
+        assert [(r.media_key, r.offset, r.length) for r in requests] == [(key, 0, -1) for key in values]
+        return list(values.values())
+
+    rows_of = media_rows_of(SimpleNamespace(fetch_batch=fetch), hidden, refs)
+    plan = plan_media_splice(refs, chunks, rows_of, sp=1, chunk_local=32, by_position=True)
+    table = np.zeros((plan.height, hidden), np.uint16)
+    for _, slot, run in plan.runs:
+        table[slot : slot + len(run)] = run
+    np.testing.assert_array_equal(plan.is_img.numpy(), expected[:, 0] != 0)
+    np.testing.assert_array_equal(table[plan.lookup.numpy()[0]], expected)
+
+    # Accidentally sending the old aggregate video value for one pad run must still fail before staging.
+    first, second = list(values.values())[1:3]
+    aggregate = memoryview(bytes(first) + bytes(second[16:]))
+    with pytest.raises(ValueError, match="stored value has 12 tokens, the ref names 6"):
+        media_rows_of(SimpleNamespace(fetch_batch=lambda _: [aggregate]), hidden, [refs[1]])
+
+
 # --- The one-shot hook, balanced layouts, and the warm-up's zero rows ---
 
 
