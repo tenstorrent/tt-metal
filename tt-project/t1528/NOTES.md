@@ -33,19 +33,24 @@
 - Step 5 (lane line, FIRST note): NOT DONE; it waits on the proof clip.
 
 ## Exact next steps
-1. Read the rc: `cat tt-project/state/runs/5746/devfl1t1254.rc` and the log's `job1528`/`run1528`/`flashtask` lines.
-   - rc 0: fetch and compare (not in minutes ending 7, 8, 9):
-     `tt-project/harness/bin/ttp lock --shared yyz2-d26u02 -- bash tt-project/t1528/fetchflash1528.sh bdev1 ex4s-n243-f6-e-s44`
-     prints `TWIN same` or the fields that differ (blx04 twin: task 1474 job 756, latent_sha256 159226131eb4ea20,
-     frames_sha256 29748527ff2509df...). A mismatch is reported with its numbers (add `- pick` for frames 0, 8, 24,
-     120, 240 and `cmp1452.py rows`). No other clip.
-   - rc 7 (stopped on its own time: weight leaves or programs still to build on this box's cold caches): the model-free
-     chain sends it again, each job behind the gate, occupancy and holders checks, at most 4 more jobs, and fetches:
-     `CHAIN1528_LAST=$(( $(date +%s) + 3000 )) CHAIN1528_MAX=4 tt-project/harness/bin/ttp detach chain1528 --idle-ok "waits on the box's broker job" -- bash tt-project/t1528/chain1528.sh`
-     State: /home/smarton/fasth3/data/t1528/chain/state (one line; `done after N jobs: TWIN ...`), chain.log, fetch.log.
-     Hand off `waiting` on `test -e /home/smarton/fasth3/data/t1528/chain/state`.
-   - any other rc: a failure. Quote the log's last 20 lines and first error line, send tt-buddy the job id
-     (`ttp note --to tt-buddy`), reset nothing, start nothing more; the lane is then 'not free' until it is understood.
+The follow-on runs model-free since 12:56 EST (after1528.sh, detached from run 5746; log
+tt-project/state/runs/5746/after1528.log, rc file tt-project/state/runs/5746/after1528.rc): it waits for job 1's rc,
+then on 0 fetches the record and compares it with the blx04 twin; on 7 (stopped on its own time: weight leaves or
+programs still to build on this box's cold caches) chain1528.sh sends the same clip again, each job behind the gate,
+occupancy and holders checks, at most 4 more jobs and none started after 50 minutes, then fetches; on any other rc
+nothing more is sent.
+1. Wait: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5746/after1528.rc`. Then read
+   `cat /home/smarton/fasth3/data/t1528/chain/state` (one line) and `tail /home/smarton/fasth3/data/t1528/chain/chain.log`.
+   - `done after N jobs: TWIN same ...`: the lane is ready (fetch.log has the per-field lines; blx04 twin: task 1474
+     job 756, latent_sha256 159226131eb4ea20, frames_sha256 29748527ff2509df...).
+   - `done ...: TWIN differs: <fields>`: report it with its numbers (`... fetchflash1528.sh bdev1 ex4s-n243-f6-e-s44
+     /home/smarton/fasth3/data/t1528/chain pick` under `ttp lock --shared yyz2-d26u02` fetches frames 0, 8, 24, 120,
+     240 for `cmp1452.py rows`). Never waved through. No other clip.
+   - `cap`/`max`: the clip is not done after the allowed jobs; say how far it got (the <tag>.log files), lane not
+     proven; the decision to send more is the next run's (the caches fill, so more jobs get further).
+   - `gate`/`occupancy`/`holders`: an owner's row or the box said no: lane 'not free' for now, with what was read.
+   - `failed ...`: quote the job log's last 20 lines and first error line, send tt-buddy the job id
+     (`ttp note --to tt-buddy`), reset nothing, start nothing more.
 2. Hand-off: lane line, ledger entries (#8128, #8233, #8236), owners' answers, lane end (the owners named no end date;
    the ledger entries end 12-21); then `ttp note "FIRST: lane yyz2-d26u02: ready|not free; <one line>"`.
 
