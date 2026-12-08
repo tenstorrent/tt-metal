@@ -310,3 +310,25 @@ Next (exact):
    lines missed); (d) outside the marks 45.5. `fasth3-reconcile bucket` for task 1491 and task 840; reconcile line
    (forward x 6 + stages = clip); gap line (15.16-15.51 s against 8.0 s; author's table 15.22 s).
 4. `ttp obligation receipt o569`, `tp-commit --check`, result.json (`message`, `cells`, `no_push`).
+
+### Run 5595, after the 2nd compaction (05:18 PST)
+- Reducer now writes per-chip rows (`chips` in reduce.<job>.json), commit d8cea7c21afe; ph2 re-digest dig2b rc 0,
+  same table as the first run.
+- Per chip, job 091 (10 s): 8 chips (ids 3, 7, 11, 15, 16, 20, 24, 28) wait 1.9-5.3 ms a forward for K and have an op
+  span of 1,809-1,813 M cycles; the other 24 wait 59.7-92.3 ms and have 1,866-1,909 M. Task 1491's stock rows
+  (/home/smarton/fasth3/data/t1491/rows/chips-10s.txt) show 1,658 M on the same 8 chips and 1,744-1,785 M on the
+  others: its "extra cycles on 24 of 32 chips, +65.1 ms, cause not known" is the compute kernel waiting for K from
+  the ring. `fasth3-reconcile bucket` 1.21 ms x 47 against 65.1: rc 0.
+- Patch overhead in cycles: 1,809 M against 1,658 M on the 8 chips that do not wait = +151 M (+9.1 %), about
+  +117 ms there (chip 3: 1,393 -> 1,509 ms); mean chip +87.4 ms (+5.9 %) because job 091's clock ran 1.195 GHz
+  against 1.175 in job 030 and the waiting chips absorb part of it. The marks call tensix_sync() at each phase end,
+  so the overhead is drain time that the stock kernel overlaps with the next phase; it cannot be given to a phase.
+  Stock estimate of a phase = measured x 0.944.
+- Reconcile runs: matmul bucket 23.02 ms a call x 47 = 1,081.9 against task 1491's LoFi saving 345: rc 1, gap 736.9
+  (the A/B removed one of HiFi2's two multiplier phases, not the matmuls; the bucket holds both phases, about 690 ms,
+  plus about 330 ms of unpack, pack, accumulate and loop control). Op bucket 33.27 x 47 against 1,476.4: rc 0.
+- Named cuts drafted (estimates, nothing built): (a) rescale + max reduce on every K chunk, 226 ms a forward
+  (sparse kernel has a lazy rescale, dense does not); (b) wait K, 57 ms mean, 24 of 32 chips; (c) matmul fidelity:
+  measured by task 1491, 345 ms a forward, flicker line missed, not a cut that holds; softmax exp is already the
+  approximate one; outside the kernel 45.5 ms, no cut.
+- Job 095 (15 s) started 05:12:47 PST; its 6 forwards ended (4.58 s apart). Next: dig3, read reduce.095.txt, note 3/3.
