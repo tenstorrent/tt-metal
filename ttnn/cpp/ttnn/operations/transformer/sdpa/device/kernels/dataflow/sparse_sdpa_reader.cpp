@@ -194,7 +194,9 @@ __attribute__((cold, noinline)) void stage_kv(
     if (staged > 0) {  // nothing staged skips the copy and its handshake
         sparse_sdpa::stage_copy_runs<block_cyclic, bc_chunk_local, bc_sp, bc_shard_stride_gap, bc_slab_stride_gap>(
             stage, kv, kv_page_offset, list, staged, core, 0);
-        setup_gathers(xy);
+    }
+    setup_gathers(xy);
+    if (staged > 0) {
         Stage::build_table(list, staged, nblocks);
         noc_async_read_barrier();
         // The writer read the count before it posted: LIVE (on the same flag) cannot reach it first.
@@ -205,8 +207,6 @@ __attribute__((cold, noinline)) void stage_kv(
             stage_sender->send_signal(ks::LIVE);
         }
         stage_mcast.observe_signal(ks::LIVE);
-    } else {
-        setup_gathers(xy);
     }
     stage.rows = staged << stage_block_shift;
 }
