@@ -52,3 +52,11 @@
   pinned end.
 - The one pair that tests it: L, ex2fl, seed 42, same noise, the text as rendered against a text that names the pan
   (camera pans from the first picture's view to the last picture's view); rows: ghost window by eye, camera px a frame.
+
+## Post step (16:24 EST)
+- `ttp detach post1538` (pid 73738) runs post1538.sh: it waits for chain1538.done, then runs after-chain.sh v1tl.
+  Log and rc: tt-project/state/runs/5821/post1538.{log,rc}. Wait on:
+  `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5821/post1538.rc`.
+- At the wake: read chain1538.results and post1538.log; rc 0: go to the reads of step 2 (rows.json, extras.json,
+  measure.log, sheets, strips, crops); else run after-chain.sh by hand after the fix. Commit chain1538.{state,log,
+  results,done} with tp-commit once the chain has ended.
