@@ -30,6 +30,10 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # TABLE_FLOOR_FLAG=0 turns them all off.
 # 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one.
 FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}
+# The rungs only a Flash request without a keyframe (text alone) reads, by the same key, measured on such clips:
+# 109568 serves the 15 s one at 1344x768 in place of 111616. Its 36 tiles a core take the table's 12-tile block as it
+# is, so it reads no floor: the gain is that block and the shorter length. TABLE_FLOOR_FLAG=0 turns it off as well.
+FLASH_TEXT_RUNGS = {("t2va", 4, 8): (109568,)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
@@ -197,6 +201,14 @@ def resolve_flash_dir(
     return Path(snapshot_download(repo_id=FLASH_REPO_ID, allow_patterns=patterns))
 
 
+def _own_rungs(pipeline: MiniMaxH3Pipeline, table: dict) -> tuple[int, ...]:
+    """Flash's own rungs from `table` on this pipeline's task and mesh: none off Blackhole or with the flag at 0."""
+    # The unpadded path is not served and was never measured with them.
+    if os.environ.get(TABLE_FLOOR_FLAG) == "0" or not is_blackhole() or not pipeline.bucket_denoise:
+        return ()
+    return table.get((pipeline.task, pipeline.tp_factor, pipeline.sp_factor), ())
+
+
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():
@@ -229,22 +241,23 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         # Flash builds from its folder: a single-file model's file, time table and step heads do not carry over.
         pipeline.transformer_file, pipeline.transformer_layout = None, "diffusers"
         pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
-        # Flash's ladder has its table-floor rungs: without one served there, none of its requests reads the floor.
+        # Flash's ladder has its table-floor and text rungs: without one served there, none of its requests reads it.
         pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
 
     def _table_floor_rungs(self) -> tuple[int, ...]:
-        # The unpadded path is not served and was never measured with the floor.
-        if os.environ.get(TABLE_FLOOR_FLAG) == "0" or not is_blackhole() or not self.bucket_denoise:
-            return ()
-        return FLASH_TABLE_FLOOR_RUNGS.get((self.task, self.tp_factor, self.sp_factor), ())
+        return _own_rungs(self, FLASH_TABLE_FLOOR_RUNGS)
+
+    def _own_ladder_rungs(self) -> tuple[int, ...]:
+        return self._table_floor_rungs() + _own_rungs(self, FLASH_TEXT_RUNGS)
 
     def _request_ladder(self, keyframe_anchors: Sequence[str]) -> tuple[int, ...]:
-        """A first + last request picks from the whole ladder. Any other keeps the rungs it had: the table-floor
-        rungs under the top one were measured on first + last clips only."""
-        if {"first", "last"} <= set(keyframe_anchors):
-            return self.bucket_ladder
-        floor = self._table_floor_rungs()
-        return tuple(rung for rung in self.bucket_ladder[:-1] if rung not in floor) + self.bucket_ladder[-1:]
+        """The served rungs and, under the top one, the rungs of this request's kind alone: the table-floor rungs for
+        first + last, the text rungs for a request without a keyframe. Each was measured on clips of its kind only,
+        so any other request keeps the rung it had."""
+        floor, text = self._table_floor_rungs(), _own_rungs(self, FLASH_TEXT_RUNGS)
+        own = floor if {"first", "last"} <= set(keyframe_anchors) else () if keyframe_anchors else text
+        skipped = set(floor + text) - set(own)
+        return tuple(rung for rung in self.bucket_ladder[:-1] if rung not in skipped) + self.bucket_ladder[-1:]
 
     @classmethod
     def release(cls, pipeline: MiniMaxH3Pipeline) -> None:

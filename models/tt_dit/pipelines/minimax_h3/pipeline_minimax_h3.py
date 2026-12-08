@@ -2076,12 +2076,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """`_table_floor_rungs` as the transformer reads them: token rows per device."""
         return frozenset(rung // self.sp_factor for rung in self._table_floor_rungs())
 
+    def _own_ladder_rungs(self) -> tuple[int, ...]:
+        """The rungs this model adds to the ladder it is given: its table-floor rungs."""
+        return self._table_floor_rungs()
+
     def _ladder_with_floor_rungs(self, ladder: tuple[int, ...]) -> tuple[int, ...]:
-        """`ladder` with this model's table-floor rungs under its top rung added: a rung nothing is served at reads
-        no table."""
+        """`ladder` with this model's own rungs under its top rung added: a rung nothing is served at reads no
+        table."""
         if not ladder:
             return ladder
-        missing = {rung for rung in self._table_floor_rungs() if rung < ladder[-1]} - set(ladder)
+        missing = {rung for rung in self._own_ladder_rungs() if rung < ladder[-1]} - set(ladder)
         return tuple(sorted({*ladder, *missing})) if missing else ladder
 
     def _build_transformer(self) -> MiniMaxH3Transformer3DModel:
