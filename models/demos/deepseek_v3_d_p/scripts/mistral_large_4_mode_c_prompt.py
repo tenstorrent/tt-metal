@@ -96,8 +96,10 @@ def _compare(mode_c: dict, record: dict, tokens: list) -> list:
     diffs = []
     for layer, c in sorted(mode_c.items()):
         r = record["kvpe"][layer].contiguous().view(torch.uint8).reshape(c.shape[0], -1)
-        if r.shape != c.shape:
+        # A table block holds each row in a DRAM page, which may be wider than the row: compare the row's bytes.
+        if r.shape[0] != c.shape[0] or r.shape[1] > c.shape[1]:
             raise ValueError(f"layer {layer}: Mode R rows {tuple(r.shape)}, Mode C rows {tuple(c.shape)}")
+        c = c[:, : r.shape[1]]
         ne = r != c
         if ne.any():
             diffs.append((layer, int(ne.sum()), ne.any(dim=1).nonzero().flatten().tolist()))
