@@ -197,3 +197,13 @@ Left, in order: (a) `ttp machines change add exabox` for the synced toolkit with
 (b) EXABOX.md lines ~219-228, tp-commit; (c) `ttp note "AUTOMOVE: safe to switch on: yes, ..."` and the step note;
 (d) `tp-commit --check`; result.json: waiting on tt-project/t1516/probe-idle.sh, wake_tier standard; the wake does
 step 4 (pre-check batch on the idle node, then the two smoke clips, sha256 against blx04's twins).
+
+## Run 5668, end (about 11:25 EST): guard step closed, hand-off `waiting` on probe-idle.sh
+Done since the section above: ledger entry #8212 (toolkit on the cluster synced with the never-preempt check; ends
+12-09 10:00 EST, self-closing); EXABOX.md has the rule and what it means on this cluster (bfa5762b8d99); the note
+"AUTOMOVE: safe to switch on: yes, ..." is sent (limits named: no real move seen yet with the check, the seconds
+between Slurm's answer and the start stay open). probe-idle.sh at 11:20 EST: no idle node.
+Next run (woken when probe-idle.sh names an idle node N): step 4 as in "Step 4 plan" above. With the new check the
+submit itself refuses (exit 75) if N cannot take the job at once: then submit nothing and wait on the probe again.
+Each job of step 4 (pre-check, then the two smoke clips) needs N free at its own submit: submit the next one only
+after the one before it has ended.
