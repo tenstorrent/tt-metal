@@ -61,3 +61,24 @@ Next steps, in order (all CPU work as `tt-project/harness/bin/fasth3-cpu <cmd>`,
 7. result.json: `message` for the chat, cells 2pLs3-headdip, 2pLs3-colour, 2pLs3-handover, L-handover, L-pan-pairs,
    note ids, RULE.txt path and sha256, rows, pair folder; follow-ups: trim listing change (if Line B misses), cam1 pair.
    `tt-project/harness/bin/tp-commit --check` must list none of ours.
+
+## State at the hand-off of run 5717 (11:55 EST 12-08): job A done, arm L waits for sulphur's hold on blx04
+
+Run 5717 was a mechanical wake (spec update of 08:44 PST: users-first hold; the coordinator cancelled queued job 167).
+- Job A = blx04 job 164 ended `completed exit 0` at 11:35 EST. On disk, not opened or measured yet:
+  /home/smarton/fasth3/data/t1508/out/2pLs3/2pLs3-ex4s-10-f4r3-2e-s{44,42,43}.yuv (+ .json, .aud.npy), run.log,
+  renders.jsonl. Seconds a clip (renders.jsonl `render_s`, timed clips after one untimed): 11.82 / 11.83 / 11.84 s on
+  seeds 44 / 42 / 43; learned upscale 0.30-0.32 s; refine pass 3 forwards from sigma 0.813.
+- Job B: chain1523 is ALIVE (ttp detach pid 265057, child 265060 `bash chain1523.sh`; rc file
+  tt-project/state/runs/5691/chain1523.rc, not written yet). It recorded job 167 as `B.1 end killed` (the
+  coordinator's cancel: no failed arm, no stop check) and went on to try B.2. B.2's submit is refused by the
+  users-first gate of blx04-submit.sh (sulphur's hold file blx04-chat.test-hold, expires 12:42:06 EST at the latest);
+  chainlib retries the submit every 300 s, 40 tries (to about 15:00 EST), so the live chain submits arm L by itself
+  after the hold lifts. Arm L is not marked failed or skipped; B.3 is left as one more submit.
+- Wait: `tt-project/harness/bin/fasth3-blx04-users-first` passes, then
+  `ttp detach --check tt-project/state/runs/5691/chain1523.rc` (0 = chain ended 0, 4 = died or failed).
+- If the chain is dead when you wake (check exits 4, or chain1523.done holds 11): relaunch it once the users-first
+  probe passes, `ttp detach chain1523 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1523/chain1523.sh`.
+  It reads chain1523.state: A.1 is recorded ended 0 (not submitted again), B.1 ended killed, B.2 `refused` is
+  submitted afresh. Submit nothing on blx04 while the users-first probe fails. Jobs stay preemptable, 600 s, never 1200.
+- Then steps 1-7 of the section above (run 5691), unchanged. Nothing of steps 2-7 is done.
