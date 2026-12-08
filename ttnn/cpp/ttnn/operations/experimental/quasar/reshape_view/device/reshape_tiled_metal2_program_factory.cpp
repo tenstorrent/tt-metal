@@ -14,12 +14,12 @@
 
 #include <functional>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/experimental/quasar/reshape_view/device/reshape_tiled_program_factory.hpp"
@@ -28,7 +28,6 @@
 namespace ttnn::prim::qsr {
 
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace {
 const TensorParamName RT_INPUT{"reshape_tiled_input"};
@@ -68,7 +67,13 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledMetalV2ProgramFactory::
     // recreate_mapping_tensor is intentionally ignored (excluded from the program hash); the mapping
     // depends only on the hashed input/output shapes.
     Tensor mapping_tensor = detail::compute_reshape_mapping_host_tensor(
-                                num_input_pages, num_output_pages, input_shape, output_shape, tile_shape, face_shape)
+                                num_input_pages,
+                                num_output_pages,
+                                input_shape,
+                                output_shape,
+                                tile_shape,
+                                face_shape,
+                                tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment())
                                 .to_device(device);
 
     const uint32_t mapping_page_size = mapping_tensor.logical_shape()[-1];
@@ -92,7 +97,11 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledMetalV2ProgramFactory::
             operation_attributes.sub_core_grid.has_value()
                 ? split_work_to_cores(operation_attributes.sub_core_grid.value(), num_output_pages)
                 : split_work_to_cores(grid, num_output_pages);
-    TT_ASSERT(num_cores <= num_output_pages);
+    TT_FATAL(
+        num_cores <= num_output_pages,
+        "num_cores ({}) should be at most num_output_pages ({}) but isn't",
+        num_cores,
+        num_output_pages);
 
     // ---- ProgramSpec ----
     ProgramSpec spec;

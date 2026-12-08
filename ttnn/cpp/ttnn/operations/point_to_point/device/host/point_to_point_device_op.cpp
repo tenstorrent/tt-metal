@@ -8,6 +8,7 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/global_semaphore.hpp"
 
 #include "point_to_point_device_op.hpp"
@@ -133,7 +134,20 @@ void PointToPointOp::validate(const operation_attributes_t& operation_attributes
             output_tensor.device() == mesh_device,
             "Output tensor must be allocated on same mesh device as input tensor");
     }
-    const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+
+    const auto& optional_intermediate_tensor = tensor_args.optional_intermediate_tensor;
+    if (optional_intermediate_tensor.has_value() &&
+        operation_attributes.send_coord != operation_attributes.receive_coord) {
+        const auto intermediate_spec = compute_output_specs(operation_attributes, tensor_args).at(0);
+        TT_FATAL(
+            optional_intermediate_tensor->tensor_spec() == intermediate_spec,
+            "Intermediate tensor spec {} does not match computed intermediate spec {}",
+            optional_intermediate_tensor->tensor_spec(),
+            intermediate_spec);
+    }
+
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
     const uint32_t input_page_size_bytes = input_tensor.tensor_spec().compute_page_size_bytes();
 
     TT_FATAL(
@@ -166,14 +180,16 @@ PointToPointOp::spec_return_value_t PointToPointOp::compute_output_specs(
             input_tensor.dtype(),
             final_output_spec.compute_page_size_bytes(),
             input_num_pages,
-            ::hal::get_l1_alignment());
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment());
 
-    const uint32_t packet_page_dim =
-        packet_size_bytes / tt::datum_size(datatype_to_dataformat_converter(input_tensor.dtype()));
+    // The intermediate holds raw packet bytes: one ROW_MAJOR page per packet, whatever the input layout or dtype
+    // (including block-float formats, which have no per-element size).
+    const Shape intermediate_shape{total_packets, packet_size_bytes};
 
-    Shape intermediate_shape{total_packets, packet_page_dim};
-
-    tt::tt_metal::TensorSpec intermediate_spec(intermediate_shape, final_output_spec.tensor_layout());
+    const tt::tt_metal::TensorSpec intermediate_spec(
+        intermediate_shape,
+        tt::tt_metal::TensorLayout(
+            DataType::UINT8, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), final_output_spec.memory_config()));
 
     return {intermediate_spec, final_output_spec};
 }

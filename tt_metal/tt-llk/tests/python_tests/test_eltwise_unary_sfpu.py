@@ -8,7 +8,7 @@ from itertools import product
 
 import pytest
 import torch
-from conftest import wormhole_only
+from conftest import skip_for_quasar, skip_for_wormhole, wormhole_only
 from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import (
@@ -62,7 +62,7 @@ from helpers.stimuli_generator import (
     calculate_tile_and_face_counts,
     generate_stimuli,
 )
-from helpers.test_config import TestConfig
+from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     CLAMP_NEGATIVE,
@@ -671,6 +671,86 @@ def test_sqrt_family_negative_zero_regression(
     )
 
 
+def _fp16_lanes(mask, x, got, limit=4):
+    """The first *limit* lanes of *mask* as ``x -> got``."""
+    return ", ".join(
+        f"{x[i].item()!r} -> {got[i].item()!r}"
+        for i in mask.nonzero().flatten()[:limit].tolist()
+    )
+
+
+# For x >= 0, hardmish(x) is x; this checks every positive normal fp16. dest_acc=Yes is a 32-bit Dest, the control.
+# Blackhole skips dest_acc=No because Float16 input with dest accumulation off is unsupported there.
+@pytest.mark.parametrize(
+    "dest_acc",
+    [DestAccumulation.No, DestAccumulation.Yes],
+    ids=lambda d: f"dest_acc_{d.name}",
+)
+def test_hardmish_float16_dest_identity_branch(dest_acc: DestAccumulation):
+    formats = InputOutputFormat(DataFormat.Float16, DataFormat.Float16)
+    _skip_bh_unless_fp32(formats, dest_acc)
+
+    # 32 tiles, so blocks divide evenly at both Dest widths (8 or 4 tiles per half).
+    input_dimensions = [256, 128]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+
+    # 0x0400..0x7BFF: every positive normal fp16, ending at 65504. Subnormals are left out
+    # because the unpack flushes them, which is the unpack and not the op.
+    probes = torch.arange(0x0400, 0x7C00, dtype=torch.int16).view(torch.float16)
+    # Quadratic-branch inputs exact in fp16 and bf16, so they show the op ran whatever the round.
+    sentinels = {-0.5: -0.375, -1.0: -0.5, -1.5: -0.375, -4.0: 0.0}
+    num_sentinel_lanes = num_elements - probes.numel()
+    sentinel_in = torch.tensor(list(sentinels), dtype=torch.float16).repeat(
+        num_sentinel_lanes // len(sentinels)
+    )
+    sentinel_out = torch.tensor(list(sentinels.values()), dtype=torch.float16).repeat(
+        num_sentinel_lanes // len(sentinels)
+    )
+    src_fp16 = torch.cat([probes, sentinel_in])
+    src_A = src_fp16.to(torch.float32)
+    src_B = torch.zeros(num_elements, dtype=torch.float32)
+
+    res = torch.tensor(
+        eltwise_unary_sfpu(
+            formats=formats,
+            dest_acc=dest_acc,
+            approx_mode=ApproximationMode.No,
+            mathop=MathOperation.Hardmish,
+            fast_mode=FastMode.No,
+            input_dimensions=input_dimensions,
+            src_A=src_A,
+            src_B=src_B,
+            unpack_to_dest=False,
+            check_golden=False,
+        ),
+        dtype=torch.float32,
+    ).to(torch.float16)
+    assert res.numel() == num_elements, "result and stimulus differ in length"
+
+    # By value: -4.0 answers a zero whose sign the kernel does not pin.
+    res_sentinel = res[probes.numel() :]
+    off = res_sentinel != sentinel_out
+    num_off = int(off.sum())
+    assert num_off == 0, (
+        f"hardmish missed {num_off} of {off.numel()} quadratic-branch sentinels "
+        f"(dest_acc={dest_acc.name}), e.g. hardmish({sentinel_in[off][0].item()!r}) = "
+        f"{res_sentinel[off][0].item()!r}, expected {sentinel_out[off][0].item()!r}. The "
+        "op did not run on fp16 values, so the identity-branch checks would prove nothing."
+    )
+
+    x, got = probes, res[: probes.numel()]
+    wrong = got.view(torch.int16) != x.view(torch.int16)
+    num_wrong = int(wrong.sum())
+    nonfinite = wrong & ~torch.isfinite(got)
+    assert num_wrong == 0, (
+        f"hardmish(x) != x on {num_wrong} of {x.numel()} positive fp16 inputs "
+        f"(dest_acc={dest_acc.name}), e.g. {_fp16_lanes(wrong, x, got)}; "
+        f"{int(nonfinite.sum())} non-finite: {_fp16_lanes(nonfinite, x, got) or 'none'}. "
+        "For x >= 0 hardmish is the identity; a mismatch on a 16-bit Dest is the result being "
+        "rounded to bf16 although the Dest holds fp16a. See ckernel_sfpu_hardmish.h."
+    )
+
+
 # Integer unary SFPU ops. Each has a dedicated integer kernel and runs through the
 # shared driver with the input unpacked straight to DST (dest_acc=Yes is required for
 # the 32-bit int path). Golden is exact (no PCC/tolerance).
@@ -717,6 +797,26 @@ def _int_unary_stimuli_spec(mathop):
     # sign-magnitude Dst).
     spread = [float(v) for v in range(0, 2001, 125)]
     return StimuliSpec.custom(values=straddle + spread, seed=0)
+
+
+@skip_for_quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    mathop=[MathOperation.GeluTanh],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+)
+def test_eltwise_unary_sfpu_gelu_tanh_bf16_dest(formats, dest_acc, mathop):
+    # Both signs, past the logistic underflow; Blackhole BF16 DEST runs the generated kernel.
+    eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        ApproximationMode.No,
+        mathop,
+        FastMode.No,
+        [64, 64],
+        spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-16.0, high=16.0),
+    )
 
 
 @parametrize(
@@ -862,6 +962,29 @@ def _relu_max_probe_spec(threshold, formats, dest_acc):
             -_FP32_MAX_SUBNORMAL,
         ]
     return StimuliSpec.custom(values=values, seed=0)
+
+
+QUICK_GELU_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    mathop=[MathOperation.QuickGelu],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+)
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(**QUICK_GELU_SWEEP)
+def test_eltwise_unary_sfpu_quick_gelu(formats, dest_acc, mathop):
+    eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        ApproximationMode.No,
+        mathop,
+        FastMode.No,
+        [64, 64],
+        spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-16.0, high=16.0),
+    )
 
 
 @parametrize(
@@ -1565,20 +1688,25 @@ def eltwise_unary_sfpu(
     if return_golden and not check_golden:
         raise ValueError("return_golden needs check_golden=True")
 
-    need_stimuli = src_A is not None or not is_perf or collect_result or check_golden
-    if src_A is None and need_stimuli:
+    if src_A is None:
         # The op's own signed domain, not generate_stimuli's positive-only format default,
         # which would leave the x<0 branch, the knees and the saturation tails unreached.
         if spec_A is None:
-            spec_A = exclude_undefined(
-                mathop,
-                for_op_pipeline(
+            try:
+                spec_A = exclude_undefined(
                     mathop,
-                    formats.input_format,
-                    formats.output_format,
-                    approx_mode=approx_mode,
-                ).spec_A,
-            )
+                    for_op_pipeline(
+                        mathop,
+                        formats.input_format,
+                        formats.output_format,
+                        approx_mode=approx_mode,
+                    ).spec_A,
+                )
+            except KeyError:
+                # An op with no domain entry can only run un-gated; its perf run
+                # measures generate_stimuli's default stimuli.
+                if check_golden:
+                    raise
         src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
             stimuli_format_A=formats.input_format,
             input_dimensions_A=input_dimensions,
@@ -1586,7 +1714,7 @@ def eltwise_unary_sfpu(
             input_dimensions_B=input_dimensions,
             spec_A=spec_A,
         )
-    elif src_A is not None:
+    else:
         computed_A, computed_B, _ = calculate_tile_and_face_counts(
             input_dimensions,
             input_dimensions,
@@ -1599,13 +1727,6 @@ def eltwise_unary_sfpu(
             tile_cnt_B = computed_B
         if src_B is None:
             src_B = torch.zeros_like(src_A)
-    else:
-        tile_cnt_A, tile_cnt_B, _ = calculate_tile_and_face_counts(
-            input_dimensions,
-            input_dimensions,
-            face_r_dim=MAX_FACE_R_DIM,
-            num_faces=MAX_NUM_FACES,
-        )
 
     golden_tensor = None
     if check_golden:
@@ -1645,8 +1766,8 @@ def eltwise_unary_sfpu(
         approx_mode,
         mathop,
         input_dimensions,
-        src_A if need_stimuli else None,
-        src_B if need_stimuli else None,
+        src_A,
+        src_B,
         tile_cnt_A,
         tile_cnt_B,
         test_name=test_name,
@@ -1670,6 +1791,9 @@ def eltwise_unary_sfpu(
     )
 
     if is_perf and not collect_result:
+        # PerfConfig.run writes no stimuli; a compile-only run has no device to write to.
+        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+            configuration.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
         configuration.run(perf_report)
         return None
 
@@ -1750,7 +1874,7 @@ def build_eltwise_unary_sfpu_config(
 
     For callers that need the configuration itself (build-only, or asserting on how it
     was built); everything else goes through eltwise_unary_sfpu. *src_A* / *src_B* may
-    be None for a perf run that writes no stimuli."""
+    be None for a caller that only inspects the config and never runs it."""
     if run_types is None:
         run_types = ALL_PERF_RUN_TYPES if is_perf else [PerfRunType.L1_TO_L1]
     _, _, faces_to_generate = calculate_tile_and_face_counts(
@@ -1828,6 +1952,54 @@ def build_eltwise_unary_sfpu_config(
         run_types=run_types,
         test_config_kwargs=test_config_kwargs,
     )
+
+
+# Inputs at or below this one store 0: the exp leaf's biased exponent 127 - |z| log2(e) drops below 1, so
+# e^-|z| is 0, as in stock's sigmoid. The exact result there is a tiny normal; it is not scored.
+_QUICK_GELU_LOGISTIC_FLUSH_INPUT = -51.5
+# An exact result this close (relative) above the smallest normal may be stored as 0 by the last multiply.
+_QUICK_GELU_BOUNDARY_BAND = 2.0**-12
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@pytest.mark.parametrize("dest_acc", [DestAccumulation.No, DestAccumulation.Yes])
+def test_eltwise_unary_sfpu_quick_gelu_every_bf16_input(dest_acc):
+    # Every finite BF16 input, in the sweep's ascending order with its zero padding last.
+    from helpers.ulp import ulp_distance
+    from helpers.ulp_sweep import sweep_spec
+
+    formats = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    result, golden = eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        ApproximationMode.No,
+        MathOperation.QuickGelu,
+        FastMode.No,
+        [256, 256],
+        spec_A=sweep_spec(DataFormat.Float16_b),
+        return_golden=True,
+    )
+    values = (torch.arange(65536, dtype=torch.int32) << 16).view(torch.float32)
+    values = torch.sort(values[torch.isfinite(values)]).values
+    inputs = torch.cat([values, torch.zeros(65536 - values.numel())])
+    golden, result = golden.flatten().to(torch.bfloat16), result.flatten().to(
+        torch.bfloat16
+    )
+    tiny = torch.finfo(torch.float32).tiny
+    magnitude = golden.float().abs()
+    scored = (
+        (magnitude >= tiny * (1 + _QUICK_GELU_BOUNDARY_BAND))
+        & (inputs > _QUICK_GELU_LOGISTIC_FLUSH_INPUT)
+        & torch.isfinite(golden.float())
+    )
+    scored[values.numel() :] = False
+    steps = ulp_distance(golden, result)[scored]
+    over = int((steps > 1).sum())
+    assert (
+        over == 0
+    ), f"{over} of {int(scored.sum())} scored lanes over 1 BF16 step; max {int(steps.max())}"
 
 
 # Test exponential with APPROX_MODE=true, FAST_MODE=true, and CLAMP_NEGATIVE=true/false

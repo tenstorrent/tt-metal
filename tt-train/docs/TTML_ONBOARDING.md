@@ -17,16 +17,16 @@
 
 ## **Quick Install**
 
-**Prerequisites:** Ensure `tt-metal` is installed first (see [INSTALLING.md](../INSTALLING.md)).
+For prerequisites and full setup instructions, see [INSTALLING_TTML.md](INSTALLING_TTML.md).
 
 ```bash
-# 1. Activate tt-metal Python environment
+# 1. Build tt-train as part of tt-metal
 cd /path/to/tt-metal
-source python_env/bin/activate
+./build_metal.sh --build-tt-train
 
-# 2. Install tt-train
-cd tt-train
-pip install --no-build-isolation -e .
+# 2. Set up the Python environment, including ttml
+./create_venv.sh
+source python_env/bin/activate
 
 # 3. Verify installation
 python -c "import ttml; print('TTML installed successfully')"
@@ -115,11 +115,8 @@ training_config:
 
 4. **Disable wandb** (if desired):
 ```bash
-# Option 1: Use offline mode
+# Use offline mode
 wandb offline
-
-# Option 2: Disable in code (C++ examples)
-# Pass -w 0 flag to disable wandb logging
 ```
 
 **What gets logged:**
@@ -191,7 +188,7 @@ os.chdir(os.path.join(os.environ.get("TT_METAL_HOME", "."), "tt-train"))
 # ============================================================
 # 2. Load Model Configuration
 # ============================================================
-model_config_path = "configs/model_configs/tinyllama.yaml"
+model_config_path = "configs/model_configs/tinyllama_bpe.yaml"
 model_yaml = load_config(model_config_path)
 print(f"Loaded model config: {model_config_path}")
 
@@ -261,21 +258,7 @@ print(f"Generated: {generated_text}")
 ctx.close_device()
 ```
 
-**Quick Command (C++):**
-```bash
-# Build the inference example
-cd $TT_METAL_HOME/tt-train
-cmake --build build --target llama_inference
-
-# Run with pre-trained weights
-./build/sources/examples/nano_gpt/llama_inference \
-  --model-path path/to/model.msgpack \
-  --prompt "1,2,3" \
-  --max-tokens 50
-```
-
 **Next Steps:**
-- See [llm_inference.ipynb](../sources/examples/llm_inference/llm_inference.ipynb) for a complete Jupyter notebook example
 - Try training your own model (see examples below)
 - Explore distributed training with multiple devices
 
@@ -434,15 +417,6 @@ python3 tt-train/sources/examples/train/train.py -c training_shakespeare_nanogpt
 
 # BPE tokenization (full 50k vocab, realistic parameter counts)
 python3 tt-train/sources/examples/train/train.py -c training_shakespeare_nanogpt_bpe.yaml
-```
-
-[Full C++ nanogpt training example](/tt-train/sources/examples/nano_gpt/main.cpp).
-
-To run the nanogpt C++ training example:
-```bash
-export TT_METAL_RUNTIME_ROOT=/path/to/tt-metal
-cd tt-train
-./build/tt-train/sources/examples/nano_gpt/nano_gpt -c ./tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
 A complete language model training example:
@@ -729,38 +703,46 @@ class GPTMLP(AbstractModuleBase):
 
 #### C++ module
 C++ modules are fairly similar to Python modules, with one small difference: they require manual `register_module`, `register_tensor`, and `create_name` calls.
-[linear_module.hpp](/tt-train/sources/ttml/modules/linear_module.hpp), [linear_module.cpp](/tt-train/sources/ttml/modules/linear_module.cpp), [gpt_block.hpp](/tt-train/sources/ttml/modules/gpt_block.hpp), [gpt_block.cpp](/tt-train/sources/ttml/modules/gpt_block.cpp)
+[linear_module.hpp](/tt-train/sources/ttml/modules/linear_module.hpp), [linear_module.cpp](/tt-train/sources/ttml/modules/linear_module.cpp), [multi_layer_perceptron.hpp](/tt-train/sources/ttml/modules/multi_layer_perceptron.hpp), [multi_layer_perceptron.cpp](/tt-train/sources/ttml/modules/multi_layer_perceptron.cpp)
 
 ```cpp
-// gpt_block.hpp
-class GPTMLP : public modules::ModuleBase {
-    std::shared_ptr<LinearLayer> fc1;
-    std::shared_ptr<LinearLayer> fc2;
-    std::shared_ptr<DropoutLayer> dropout;
+// multi_layer_perceptron.hpp
+class MultiLayerPerceptron : public ModuleBase {
+private:
+    std::vector<std::shared_ptr<LinearLayer>> m_layers;
 
 public:
-    GPTMLP(uint32_t embedding_size, float dropout_prob);
+    explicit MultiLayerPerceptron(const MultiLayerPerceptronParameters& params);
 
-    [[nodiscard]] autograd::TensorPtr operator()(const autograd::TensorPtr& input) override;
+    [[nodiscard]] autograd::TensorPtr operator()(const autograd::TensorPtr& tensor) override;
 };
 
-// gpt_block.cpp
-GPTMLP::GPTMLP(uint32_t embedding_size, float dropout_prob) {
-    fc1 = std::make_shared<LinearLayer>(embedding_size, embedding_size * 4);
-    fc2 = std::make_shared<LinearLayer>(embedding_size * 4, embedding_size);
-    dropout = std::make_shared<DropoutLayer>(dropout_prob);
+// multi_layer_perceptron.cpp
+MultiLayerPerceptron::MultiLayerPerceptron(const MultiLayerPerceptronParameters& params) {
+    m_layers.reserve(params.hidden_features.size() + 1UL);
+    uint32_t current_input_features = params.input_features;
+    for (auto hidden_features : params.hidden_features) {
+        add_linear_layer(m_layers, current_input_features, hidden_features);
+        current_input_features = hidden_features;
+    }
+    add_linear_layer(m_layers, current_input_features, params.output_features);
 
-    create_name("gpt_mlp");
-    register_module(fc1, "fc1");
-    register_module(fc2, "fc2");
-    register_module(dropout, "dropout");
+    create_name("mlp");
+
+    for (size_t idx = 0; idx < m_layers.size(); ++idx) {
+        register_module(m_layers[idx], "layer_" + std::to_string(idx));
+    }
 }
 
-autograd::TensorPtr GPTMLP::operator()(const autograd::TensorPtr& input) {
-    auto x = (*fc1)(input);
-    x = ops::gelu(x);
-    x = (*fc2)(x);
-    x = (*dropout)(x);
+autograd::TensorPtr MultiLayerPerceptron::operator()(const autograd::TensorPtr& tensor) {
+    auto x = tensor;
+    for (size_t index = 0; index < m_layers.size(); ++index) {
+        x = (*m_layers[index])(x);
+        if (index + 1 != m_layers.size()) {
+            x = ops::relu(x);
+        }
+    }
+
     return x;
 }
 ```
@@ -1026,9 +1008,12 @@ Profile kernel execution times and identify bottlenecks:
 
 **Run with Tracy:**
 ```bash
+# Run from the tt-metal root directory
+export TT_METAL_RUNTIME_ROOT="$PWD"
 env -u TT_METAL_DPRINT_CORES \
 TT_METAL_WATCHER_NOINLINE=1 \
-python -m tracy -r -v -p ./build/sources/examples/nano_gpt/nano_gpt
+python -m tracy -r -v -p tt-train/sources/examples/train/train.py \
+  --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
 **Output:**
@@ -1096,24 +1081,26 @@ print(f"Samples/s: {samples_per_second:.2f}, Tokens/s: {tokens_per_second:.2f}")
 git clone https://github.com/tenstorrent/tt-metal.git
 cd tt-metal
 git submodule update --init --recursive
-./build_metal.sh
+```
+
+### **Step 2: Build TT-Train and Set Up Python**
+
+```shell
+# Run from the tt-metal root directory
+./build_metal.sh --build-tt-train --debug
 ./create_venv.sh
 source python_env/bin/activate
 ```
 
-### **Step 2: Install TT-Train (Editable)**
+This builds the C++ components and the `_ttml` extension. `create_venv.sh`
+adds the Python sources and built extension to the environment through `.pth`
+files, so Python source changes are reflected immediately. See
+[INSTALLING_TTML.md](INSTALLING_TTML.md) for details.
+
+### **Step 3: Rebuild C++ Components After Changes**
 
 ```shell
-cd tt-train
-pip install --no-build-isolation -e .
-```
-
-The `-e` flag enables editable mode—changes to Python code are reflected immediately.
-
-### **Step 3: Build C++ Components**
-
-```shell
-cmake -DCMAKE_BUILD_TYPE=Debug -B build -GNinja
+# Run from the tt-metal root directory
 cmake --build build
 ```
 
@@ -1141,7 +1128,6 @@ tt-train/
 │   │   │   ├── attention.hpp
 │   │   │   └── distributed/     # TP modules
 │   │   ├── models/              # Full model implementations
-│   │   │   ├── gpt2.hpp
 │   │   │   └── llama.hpp
 │   │   ├── optimizers/          # AdamW, SGD
 │   │   ├── schedulers/          # LR schedulers
@@ -1363,11 +1349,14 @@ ctest --test-dir build -R NIGHTLY_
 ### **Tracy Profiler**
 
 ```shell
+# Run from the tt-metal root directory
+export TT_METAL_RUNTIME_ROOT="$PWD"
 # Build with profiling
 ./build_metal.sh -b Release --build-tt-train
 
 # Run with Tracy
-python -m tracy -r -v -p ./build/sources/examples/nano_gpt/nano_gpt
+python -m tracy -r -v -p tt-train/sources/examples/train/train.py \
+  --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
 ### **Memory Tracking**

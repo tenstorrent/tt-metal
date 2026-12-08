@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -57,6 +58,7 @@ from .packing import (
     MiniMaxH3PackedSequence,
     _spatial_position_grid,
     _temporal_position_grid,
+    align_num_frames,
     resolve_canvas_size,
 )
 
@@ -69,11 +71,21 @@ MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
 MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS = 2.0
 MINIMAX_H3_QWEN_TEMPORAL_PATCH = 2
 
-# Documented per-request limits of the omni-reference task.
+# Documented per-request limits of the omni-reference task, and the duration limits on its video and
+# audio clips. A video reference's soundtrack, when carried, counts as an audio reference toward both
+# the audio count and the combined audio duration.
 MINIMAX_H3_MAX_REFERENCE_IMAGES = 9
 MINIMAX_H3_MAX_REFERENCE_VIDEOS = 3
 MINIMAX_H3_MAX_REFERENCE_AUDIOS = 3
 MINIMAX_H3_MAX_REFERENCES = 12
+MINIMAX_H3_REFERENCE_CLIP_MIN_S = 2.0  # each reference video / audio clip
+MINIMAX_H3_REFERENCE_CLIP_MAX_S = 15.0
+MINIMAX_H3_REFERENCE_CLIPS_MAX_S = 15.0  # all videos together; all audio streams together
+# The clip limits are compared in 24 fps frames, with a maximum aligned up to 17n + 5 like a generated
+# video's, so a 15 s output (362 frames, 15.083 s) can be fed back as a reference.
+_REFERENCE_CLIP_MIN_FRAMES = round(MINIMAX_H3_REFERENCE_CLIP_MIN_S * MINIMAX_H3_FPS)
+_REFERENCE_CLIP_MAX_FRAMES = align_num_frames(round(MINIMAX_H3_REFERENCE_CLIP_MAX_S * MINIMAX_H3_FPS))
+_REFERENCE_CLIPS_MAX_FRAMES = align_num_frames(round(MINIMAX_H3_REFERENCE_CLIPS_MAX_S * MINIMAX_H3_FPS))
 
 
 @dataclass
@@ -188,6 +200,49 @@ def check_reference_kinds(kinds: list[str]) -> None:
         raise ValueError(f"H3 accepts at most {MINIMAX_H3_MAX_REFERENCES} references in total, got {len(kinds)}")
     if set(kinds) == {"audio"}:
         raise ValueError("an audio reference must be paired with at least one image or video reference")
+
+
+@dataclass(frozen=True)
+class MiniMaxH3ReferenceClip:
+    """The facts the clip limits need about one reference."""
+
+    kind: str  # "image" | "video" | "audio"
+    duration_s: float | None  # None for an image, or when unknown
+    has_audio: bool  # a video with a soundtrack, or an audio reference
+
+
+def _clip_frames(duration_s: float | None) -> int:
+    return round((duration_s or 0.0) * MINIMAX_H3_FPS)
+
+
+def check_reference_clip(name: str, kind: str, duration_s: float | None) -> None:
+    """A video or audio reference of known duration must be within the per-clip limits."""
+    if kind not in ("video", "audio") or duration_s is None:
+        return
+    if not _REFERENCE_CLIP_MIN_FRAMES <= _clip_frames(duration_s) <= _REFERENCE_CLIP_MAX_FRAMES:
+        raise ValueError(
+            f"{name} is {duration_s:g} s; each clip must be {MINIMAX_H3_REFERENCE_CLIP_MIN_S:g} to "
+            f"{MINIMAX_H3_REFERENCE_CLIP_MAX_S:g} s"
+        )
+
+
+def check_reference_clips(clips: Sequence[MiniMaxH3ReferenceClip]) -> None:
+    """Combined duration limits, with a video's soundtrack counted as audio."""
+    videos = [clip for clip in clips if clip.kind == "video"]
+    if sum(_clip_frames(clip.duration_s) for clip in videos) > _REFERENCE_CLIPS_MAX_FRAMES:
+        seconds = sum(clip.duration_s or 0.0 for clip in videos)
+        raise ValueError(f"the clips are {seconds:g} s together; at most {MINIMAX_H3_REFERENCE_CLIPS_MAX_S:g} s")
+    sounds = [clip for clip in clips if clip.kind == "audio" or (clip.kind == "video" and clip.has_audio)]
+    if len(sounds) > MINIMAX_H3_MAX_REFERENCE_AUDIOS:
+        raise ValueError(
+            f"with the videos' soundtracks, {len(sounds)} audio references; at most {MINIMAX_H3_MAX_REFERENCE_AUDIOS}"
+        )
+    if sum(_clip_frames(clip.duration_s) for clip in sounds) > _REFERENCE_CLIPS_MAX_FRAMES:
+        total = sum(clip.duration_s or 0.0 for clip in sounds)
+        raise ValueError(
+            f"with the videos' soundtracks, {total:g} s of audio together; "
+            f"at most {MINIMAX_H3_REFERENCE_CLIPS_MAX_S:g} s"
+        )
 
 
 def check_reference_aspect_ratio(name: str, width: int, height: int) -> None:
