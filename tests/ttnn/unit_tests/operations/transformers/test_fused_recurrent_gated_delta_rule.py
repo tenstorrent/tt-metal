@@ -248,6 +248,18 @@ RULES = [
         r"units_per_core must be at least 1",
     ),
     (
+        "output_tensor in initial_state's buffer",  # T = HV = K: o has the state's shape
+        lambda d, x: (lambda s: dict(repl=_inputs(t=32, hv=32, k=32, v=32), initial_state=s, output_tensor=s))(
+            _dev(d, _inputs(t=32, hv=32, k=32, v=32)["initial_state"])
+        ),
+        r"output_tensor must not share initial_state's buffer",
+    ),
+    (
+        "sharded memory_config",
+        lambda d, x: dict(memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1)),
+        r"memory_config must be interleaved, not sharded",
+    ),
+    (
         "units_per_core needs more cores than the grid",
         lambda d, x: dict(
             repl=_inputs(b=16, t=1),
