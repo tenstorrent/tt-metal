@@ -16,6 +16,11 @@ compared bit for bit with the first arm of the same ids (run-to-run determinism)
 MB_RC=1: the model runs the real in-column replicas (DSV41_MOE_RC=R, tt/moe_rc.py); the arms are off (choice table
 without replica entries) and rc on the same real ids, and every rc arm's logits + pack must equal the off arm's bit for
 bit. Every arm also records a sha256 of its logits (cross-boot comparison with a stock boot).
+With DSV41_MOE_RC_DISPATCH=sparse the arms also switch the per-layer dispatch mapping (MB_RC_ARMS, default rc,bc,rcbc):
+off = choice off + plain mapping (the stock sparse dispatch), rc = choice on + home and replica chips, bc = choice off +
+every chip of the column (BROADCAST's traffic), rcbc = choice on + every chip of the column (the bcast design). The
+dispatch output buffer is shared by every layer, so a token missing on the chip that runs it would read another layer's
+row there and break the bit-exact check against off.
 Env: MB_ROUTES, MB_VARIANTS (default every variant of the npz), MB_SEEDS (draws, default 3), MB_ALT (default 3),
 MB_BUDGET_S (no new draw starts after this many seconds from the test start; 0 = no limit), MB_KS (the k values
 timed, default all), MB_DISPATCH (a ttnn.DispatchAlgorithm name for every runner's MoE dispatch, default the
@@ -47,6 +52,8 @@ DISPATCH = os.environ.get("MB_DISPATCH", "")
 RC = os.environ.get("MB_RC", "0") == "1"
 # timed k values (default every runner): one k per boot keeps a device-lock hold short
 KS = [int(v) for v in os.environ.get("MB_KS", "").split(",") if v]
+# MB_RC arms with DSV41_MOE_RC_DISPATCH=sparse: (choice table on, dispatch mapping mode); off = (False, plain)
+RC_ARMS = {"off": (False, "plain"), "rc": (True, "rc"), "bc": (False, "all"), "rcbc": (True, "all")}
 
 
 def _log(m):
@@ -170,6 +177,9 @@ def test_moebal_round_ab(mesh_device):
 
         assert moe_rc.enabled(), "MB_RC=1 needs DSV41_MOE_RC=R"
         variants = ["rc"]
+        if moe_rc.dispatch_mode() == "sparse":
+            variants = [v for v in os.environ.get("MB_RC_ARMS", "rc,bc,rcbc").split(",") if v]
+            assert all(v in RC_ARMS and v != "off" for v in variants), variants
     if DISPATCH:
         alg = getattr(ttnn.DispatchAlgorithm, DISPATCH)
         for r in runners.values():
@@ -204,6 +214,7 @@ def test_moebal_round_ab(mesh_device):
             dispatch=DISPATCH or "default",
             rc=int(os.environ.get("DSV41_MOE_RC", "0") or 0) if RC else 0,
             rc_table=os.environ.get("DSV41_MOE_RC_TABLE", "") if RC else "",
+            rc_dispatch=moe_rc.dispatch_mode() if RC else "",
             host=socket.gethostname(),
         )
     )
@@ -236,7 +247,10 @@ def test_moebal_round_ab(mesh_device):
                 for i, v in enumerate(arms * ALT):
                     routes[k].set(Z[f"off_k{k}_s{s}"] if RC else Z[f"{v}_k{k}_s{s}"])
                     if RC:
-                        moe_rc.set_tables(md, on=(v == "rc"))
+                        on, dmode = RC_ARMS[v]
+                        moe_rc.set_tables(md, on=on)
+                        if moe_rc.dispatch_mode() == "sparse":
+                            moe_rc.set_dispatch(md, dmode)
                     fresh()
                     ttnn.execute_trace(md, r.tid_a, cq_id=0, blocking=False)
                     ttnn.synchronize_device(md)
@@ -264,7 +278,11 @@ def test_moebal_round_ab(mesh_device):
                     _log(f"MB_ARM k={k} s={s} {json.dumps(chk)} M {w:.4f}")
                 dec.restore_states(snaps)
                 med = {v: statistics.median(walls[v]) for v in arms}
-                pkey = lambda v: f"pred_rc{moe_rc.rc_R()}_k{k}_s{s}" if RC and v == "rc" else f"pred_{v}_k{k}_s{s}"
+                pkey = lambda v: (
+                    (f"pred_rc{moe_rc.rc_R()}_k{k}_s{s}" if RC_ARMS[v][0] else f"pred_off_k{k}_s{s}")
+                    if RC
+                    else f"pred_{v}_k{k}_s{s}"
+                )
                 pred = {v: float(Z[pkey(v)].mean()) for v in arms}
                 rs = res[f"k{k}_s{s}"] = dict(
                     n=r.n,
@@ -284,6 +302,8 @@ def test_moebal_round_ab(mesh_device):
             routes[k].set(Z[f"off_k{k}_s0"])
             if RC:
                 moe_rc.set_tables(md, on=True)
+                if moe_rc.dispatch_mode() == "sparse":
+                    moe_rc.set_dispatch(md, "rc")
     finally:
         _timed(f"{AGENT} round A/B B={RP.B}", end=True)
     _log("MB_DONE ok=" + str(ok_all))

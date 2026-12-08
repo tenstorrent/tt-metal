@@ -486,57 +486,73 @@ FORCE_INLINE bool dispatch_token_sparse_multicast_bidirectional(
     for (uint32_t k = 0; k < SelectedExpertsK; k++) {
         uint16_t expert_chosen = token_indices[k];
         uint16_t target_device = expert_mapping[expert_chosen];
+        // An entry 0x5RCC (DeepSeek-V4.1-Flash in-column replicas, DSV41_MOE_RC sparse dispatch) is chip CC whose
+        // mesh column also holds a copy of the expert on the rows of mask R (bit r = row r): the token goes to those
+        // chips too, because which copy runs is chosen after the dispatch. Any other entry is the chip itself, so
+        // the loop below runs once.
+        const uint16_t home_device = (target_device >> 12) == 0x5 ? (target_device & 0xFF) : target_device;
+        uint32_t copy_rows = (target_device >> 12) == 0x5 ? (target_device >> 8) & 0xF : 0;
+        target_device = home_device;
+        while (true) {
+            if (target_device == LinearizedSrcMeshCoord) {
+                // Local device - dispatch once
+                if (!sent_local) {
+                    // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address
+                    noc_async_write(input_token_read_addr, output_token_write_addr, output_page_size);
+                    needs_barrier = true;
+                    sent_local = true;
+                }
+            } else if (is_configured_target<LinearizedSrcMeshCoord, MeshRows, MeshCols, Axis>(target_device)) {
+                // Remote device on our axis - select the direction(s) used to reach it.
+                uint32_t intra_cluster_target_device_id =
+                    get_intra_cluster_id_from_linearized_mesh_coord<MeshRows, MeshCols, Axis>(target_device);
 
-        if (target_device == LinearizedSrcMeshCoord) {
-            // Local device - dispatch once
-            if (!sent_local) {
-                // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address
-                noc_async_write(input_token_read_addr, output_token_write_addr, output_page_size);
-                needs_barrier = true;
-                sent_local = true;
-            }
-        } else if (is_configured_target<LinearizedSrcMeshCoord, MeshRows, MeshCols, Axis>(target_device)) {
-            // Remote device on our axis - select the direction(s) used to reach it.
-            uint32_t intra_cluster_target_device_id =
-                get_intra_cluster_id_from_linearized_mesh_coord<MeshRows, MeshCols, Axis>(target_device);
-
-            if constexpr (ttnn::operations::ccl::common::has_wrap_around<Topology>()) {
-                // Ring/Torus: target is reachable in both directions (one wraps around).
-                // pos_distance: going EAST/SOUTH (ascending, with wrap)
-                // neg_distance: going WEST/NORTH (descending, with wrap)
-                uint32_t pos_distance =
-                    (intra_cluster_target_device_id - intra_cluster_src_device_id + DispatchDevices) % DispatchDevices;
-                uint32_t neg_distance =
-                    (intra_cluster_src_device_id - intra_cluster_target_device_id + DispatchDevices) % DispatchDevices;
-                // Determine shortest path direction
-                if (pos_distance < neg_distance) {
-                    // Shorter via positive direction (EAST/SOUTH)
-                    pos_hop_mask |= (1 << (pos_distance - 1));
-                } else if (neg_distance < pos_distance) {
-                    // Shorter via negative direction (WEST/NORTH)
-                    neg_hop_mask |= (1 << (neg_distance - 1));
+                if constexpr (ttnn::operations::ccl::common::has_wrap_around<Topology>()) {
+                    // Ring/Torus: target is reachable in both directions (one wraps around).
+                    // pos_distance: going EAST/SOUTH (ascending, with wrap)
+                    // neg_distance: going WEST/NORTH (descending, with wrap)
+                    uint32_t pos_distance =
+                        (intra_cluster_target_device_id - intra_cluster_src_device_id + DispatchDevices) %
+                        DispatchDevices;
+                    uint32_t neg_distance =
+                        (intra_cluster_src_device_id - intra_cluster_target_device_id + DispatchDevices) %
+                        DispatchDevices;
+                    // Determine shortest path direction
+                    if (pos_distance < neg_distance) {
+                        // Shorter via positive direction (EAST/SOUTH)
+                        pos_hop_mask |= (1 << (pos_distance - 1));
+                    } else if (neg_distance < pos_distance) {
+                        // Shorter via negative direction (WEST/NORTH)
+                        neg_hop_mask |= (1 << (neg_distance - 1));
+                    } else {
+                        // Antipodal tie - use provided polarity
+                        if (antipodal_polarity == Polarity::POSITIVE) {
+                            pos_hop_mask |= (1 << (pos_distance - 1));
+                        } else {
+                            neg_hop_mask |= (1 << (neg_distance - 1));
+                        }
+                    }
                 } else {
-                    // Antipodal tie - use provided polarity
-                    if (antipodal_polarity == Polarity::POSITIVE) {
+                    // Linear: no wrap-around, so exactly one direction reaches the target.
+                    // Targets ahead of the source (larger id) go positive (EAST/SOUTH); targets
+                    // behind (smaller id) go negative (WEST/NORTH). No antipodal tie is possible.
+                    if (intra_cluster_target_device_id > intra_cluster_src_device_id) {
+                        uint32_t pos_distance = intra_cluster_target_device_id - intra_cluster_src_device_id;
                         pos_hop_mask |= (1 << (pos_distance - 1));
                     } else {
+                        uint32_t neg_distance = intra_cluster_src_device_id - intra_cluster_target_device_id;
                         neg_hop_mask |= (1 << (neg_distance - 1));
                     }
                 }
-            } else {
-                // Linear: no wrap-around, so exactly one direction reaches the target.
-                // Targets ahead of the source (larger id) go positive (EAST/SOUTH); targets
-                // behind (smaller id) go negative (WEST/NORTH). No antipodal tie is possible.
-                if (intra_cluster_target_device_id > intra_cluster_src_device_id) {
-                    uint32_t pos_distance = intra_cluster_target_device_id - intra_cluster_src_device_id;
-                    pos_hop_mask |= (1 << (pos_distance - 1));
-                } else {
-                    uint32_t neg_distance = intra_cluster_src_device_id - intra_cluster_target_device_id;
-                    neg_hop_mask |= (1 << (neg_distance - 1));
-                }
             }
+            // else: target_device is on a different axis - skip (handled by another dispatch on that axis)
+            if (copy_rows == 0) {
+                break;
+            }
+            const uint32_t row = __builtin_ctz(copy_rows);
+            copy_rows &= copy_rows - 1;
+            target_device = row * MeshCols + home_device % MeshCols;
         }
-        // else: target_device is on a different axis - skip (handled by another dispatch on that axis)
     }
 
     // Derive direction constants from Axis template parameter
