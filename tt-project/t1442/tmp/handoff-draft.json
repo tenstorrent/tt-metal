@@ -1,0 +1,155 @@
+{
+ "_how": "draft of the final (done) hand-off of task 1442, written 17:10 PST 12-07 in run 5363 before the Ls3 rows; fill every <<Ls3 ...>> mark from ROWS-Ls3.txt and ROWS-Ls3-rule.txt, drop _how, write to $TTP_RUN_DIR/result.json",
+ "status": "done",
+ "no_push": "rows, clips and notes only; this task changes no tree code",
+ "outcome": "kept",
+ "cells": {
+  "rule": "/home/smarton/fasth3/private/eros-adapters/RULE.txt (R1-R8, written before the first job) with ADDENDA.txt A1-A9 (A9: arm Ls3, 17:00 PST 12-07, before its job)",
+  "builds": "tree ltx-rt 74d30a3909cd for every arm (build worktree t1140-land at e73131f2687c); v1n layout, converted weights and kernel cache under /home/smarton/fasth3/data/t1442; LightX2V file sha256 97b77570...3d2b; model card and sources in tt-project/t1442/CARD.md",
+  "L-s44": "sign 0.29, leaves 0.20, pulse 0.14 (S 0.55 / 0.40 / 0.32); eyes band c f120 1.05 against S 1.39 (the R3 miss); kept_min 0.76; head dip 0",
+  "L-s42": "sign 0.29, leaves 0.19, pulse 0.16 (S 0.55 / 0.40 / 0.31); eyes band c f120 1.46 against S 1.62; kept_min 0.76; head dip 0",
+  "L-s43": "sign 0.29, leaves 0.18, pulse 0.14 (S 0.54 / 0.39 / 0.32); eyes band c f120 1.38 against S 1.03; kept_min 0.76; head dip 0",
+  "Lo-s44": "sign 0.14, leaves 0.11, pulse 0.11; eyes band c f120 1.18 against S 1.39 (mean of three seeds holds R3: 1.36 against 1.34); kept_min 0.76; head dip 0",
+  "Lo-s42": "sign 0.14, leaves 0.10, pulse 0.11; eyes band c f120 1.44 against S 1.62; kept_min 0.76; head dip 0",
+  "Lo-s43": "sign 0.14, leaves 0.09, pulse 0.10; eyes band c f120 1.47 against S 1.03; kept_min 0.76; head dip 0",
+  "H-s44": "sign 0.31, leaves 0.26, pulse 0.24 (R2 miss: 0.75 of S); eyes band c f120 0.93 against S 1.39 (eyes closed at that frame); kept_min 0.76; head dip 0",
+  "H-s42": "sign 0.31, leaves 0.25, pulse 0.24; eyes band c f120 1.48 against S 1.62; kept_min 0.76; head dip 0",
+  "H-s43": "sign 0.31, leaves 0.25, pulse 0.24; eyes band c f120 1.22 against S 1.03; kept_min 0.76; head dip 0",
+  "times": "warm 10 s clip on blx04, least-stalled clip per arm (A5): S 10.18 s, L 9.74 s (forward 1.885 s x 4), L3 7.85-7.96 s, Lo 12.65 s, H 22.81 s (forward 2.550 s x 8), Ls 11.24 s (forward 2.249 s), Lf +0.27 s, La 11.04 s, Lv 9.93 s, Ls3 <<Ls3 seconds>>; reconcile lines in TIMES-*.txt and reconcile-*.txt (residue at most 0.01 s)"
+ },
+ "cells_unrunnable": {
+  "motion": "the spec runs job 3 (the moving scene) only if L or H holds R1-R7 on the still scene; L misses R3 and H misses R2 and R3, so no run of this task may produce it. The head-turn read (R6) and task #1460's chained and moving-camera rows for L3 stand in."
+ },
+ "tried": [
+  {
+   "title": "L: v1n + LightX2V x1.0, 4 forwards, speed defaults on",
+   "outcome": "kept",
+   "result": "sign 0.29 / leaves 0.19 / pulse 0.15 against S 0.55 / 0.40 / 0.32; misses R3 on eyes f120 only (1.30 against 1.34); 9.74 s, +1.74 s to 8.0 s; recipe handed to sulphur (note 81ebcd2436b2b142)"
+  },
+  {
+   "title": "Lo: L with the four speed defaults, step cache and assemble-beside-decode off",
+   "outcome": "shelved",
+   "result": "holds R1-R6 (sign 0.14, leaves 0.10, pulse 0.11) but 12.65 s, +4.65 s to 8.0 s"
+  },
+  {
+   "title": "L3: L at 3 forwards (sigmas 1.0, 0.92308, 0.75, 0.0)",
+   "outcome": "kept",
+   "result": "7.85-7.96 s (under 8.0 s); sign 0.25, leaves 0.21, pulse 0.18 (0.57 of S); misses R3 on eyes f24 -3.4 %, eyes f120 -8.0 %, quills f120 -9.8 %; handed to sulphur as candidate (note d26b61c5e5d44065), background rows by task #1460"
+  },
+  {
+   "title": "Ls: L with only the attention matmul at hifi2",
+   "outcome": "kept",
+   "result": "closes 64 % / 63 % of the sign gap between L and Lo (seeds 44 / 42), 86 % / 80 % of leaves, all of pulse; +1.50 s (11.24 s)"
+  },
+  {
+   "title": "Lf: L with only the feed-forward matmul default off",
+   "outcome": "rejected",
+   "result": "closes nothing, +0.27 s"
+  },
+  {
+   "title": "La: L with only MINIMAX_H3_AGMM_MODE=accurate",
+   "outcome": "rejected",
+   "result": "closes 6 % / -3 % of the sign gap, +1.31 s (11.04 s)"
+  },
+  {
+   "title": "Lv: L with only H3_VAE_TILE_OVERLAP=64",
+   "outcome": "rejected",
+   "result": "closes 0 %, +0.20 s (9.93 s)"
+  },
+  {
+   "title": "H: v1n + HyperFlow x1.0, 8 forwards",
+   "outcome": "rejected",
+   "result": "22.81 s (+14.81 s to 8.0 s); misses R2 (pulse 0.24 = 0.75 of S) and R3 (eyes f120 1.21 against 1.34); bgstab 1.424 against S 1.611, L 1.297"
+  },
+  {
+   "title": "Ls3: L3 with only the attention matmul at hifi2",
+   "outcome": "<<Ls3 outcome>>",
+   "result": "<<Ls3 result>>"
+  }
+ ],
+ "metrics": {
+  "S_warm_s": 10.18,
+  "L_warm_s": 9.74,
+  "L3_warm_s": 7.85,
+  "Lo_warm_s": 12.65,
+  "H_warm_s": 22.81,
+  "Ls_warm_s": 11.24,
+  "Ls3_warm_s": "<<Ls3>>",
+  "target_s": 8.0,
+  "sign_flicker": {
+   "S": 0.55,
+   "L": 0.29,
+   "L3": 0.25,
+   "Lo": 0.14,
+   "H": 0.31,
+   "Ls3": "<<Ls3>>"
+  },
+  "leaves_flicker": {
+   "S": 0.4,
+   "L": 0.19,
+   "L3": 0.21,
+   "Lo": 0.1,
+   "H": 0.25,
+   "Ls3": "<<Ls3>>"
+  },
+  "pulse_amp": {
+   "S": 0.32,
+   "L": 0.15,
+   "L3": 0.18,
+   "Lo": 0.11,
+   "H": 0.24,
+   "Ls3": "<<Ls3>>"
+  },
+  "bgstab_ratio_own": {
+   "S": 1.611,
+   "L": 1.297,
+   "Lo": 1.285,
+   "H": 1.424
+  }
+ },
+ "artifacts": [
+  "/home/smarton/fasth3/private/eros-adapters/RULE.txt",
+  "/home/smarton/fasth3/private/eros-adapters/ADDENDA.txt",
+  "/home/smarton/fasth3/private/eros-adapters/VERDICT.txt",
+  "/home/smarton/fasth3/private/eros-adapters/TABLE.txt",
+  "/home/smarton/fasth3/private/eros-adapters/ROWS-L3.txt",
+  "/home/smarton/fasth3/private/eros-adapters/ROWS-L3-rule.txt",
+  "/home/smarton/fasth3/private/eros-adapters/ROWS-b.txt",
+  "/home/smarton/fasth3/private/eros-adapters/ROWS-H.txt",
+  "/home/smarton/fasth3/private/eros-adapters/ROWS-Ls3.txt",
+  "/home/smarton/fasth3/private/eros-adapters/ROWS-Ls3-rule.txt",
+  "/home/smarton/fasth3/private/eros-adapters/BGSTAB.txt",
+  "/home/smarton/fasth3/private/eros-adapters/COLOUR.txt",
+  "/home/smarton/fasth3/private/eros-adapters/crops",
+  "/home/smarton/fasth3/private/eros-adapters/look",
+  "/home/smarton/fasth3/private/eros-adapters/clips",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1442/RECIPE-L-L3.txt",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1442/CARD.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1442/NOTES.md"
+ ],
+ "context_gaps": [
+  "The coordinator's order of 16:55 PST gives S as 9.75 s; this task's own record of S as served is 10.18 s (TIMES-L.txt). The source of 9.75 s was not in the spec; both are given, each named."
+ ],
+ "followups": [
+  {
+   "title": "ErosMax streams: serve v1n + LightX2V (arm L3 or the arm that holds) by default once task #1460's chained and moving-camera rows pass",
+   "spec": "Default-on change: load MINIMAX_H3_MODEL_PATH=<v1n layout>, lora_path=<LightX2V 4-step file> lora_strength=1.0, load and request keys as tt-project/t1442/RECIPE-L-L3.txt; off switch: the served v1t file with its present keys. Waits for task #1460's rows (message id 1532) and sulphur's own check.",
+   "kind": "code"
+  },
+  {
+   "title": "Remove /home/smarton/fasth3/data/t1442 (198G) once task #1460 and serving no longer read the recipe's files there",
+   "spec": "Ledger entries 7831, 7832, 7947 and 7963 on blx04 (they end 12-10 PST); undo of 7831 removes the folder. Keep the v1n layout and converted weights if serving takes the recipe."
+  },
+  {
+   "title": "Score motion smoothness of L seed 44 and Lo's three seeds if a verdict needs it",
+   "spec": "fasth3-score --list with the clips in /home/smarton/fasth3/private/eros-adapters/clips; exabox job 262538 never started and was cancelled 16:54 PST 12-07; no row of the rule waits for it."
+  }
+ ],
+ "notes_for_message": {
+  "sulphur_crosscheck": "Sulphur measured arm L on their own box with their own measure (note 639f0dfed228034b): sign 0.13 / 0.11 / 0.11 and leaves 0.12 / 0.13 / 0.10 against 0.18-0.21 and 0.14-0.15 for their fast recipe; it agrees in direction with the L row (not set beside the blx04 numbers).",
+  "keys": "RECIPE-L-L3.txt: MINIMAX_H3_MODEL_PATH=/home/smarton/fasth3/data/t1442/h3-layout/v1n; lora_path=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors, lora_strength=1.0; load keys MINIMAX_H3_DYNAMIC_LENGTH=0 H3_SOL_ATTN=0 LTX_TRACED=1 MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi (hifi2 for Ls3) H3_VAE_TILE_OVERLAP=32; request keys MINIMAX_H3_SAMPLER=euler MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_PROMPT_KEYFRAMES=1 MINIMAX_H3_PROMPT_REUSE=0, num_inference_steps = forwards + 1 (5 for L, 4 for L3 and Ls3 with sigmas 1.0, 0.92308, 0.75, 0.0), num_frames 243, 768x1344, video_shift 6.0, audio_shift 3.0",
+  "warm": "one untimed 10 s 1344x768 first+last clip at the arm's forward count after the load (the first clip carries the trace and the AdaLN table write); the converted v1n weights and kernel cache (TT_DIT_CACHE_DIR) must be on the serving box, else the first load converts for minutes",
+  "next_arms": "L3 or Ls3 with the two-pass recipe's small pass in front (if streams may take it), L at 4 forwards with the attention matmul at hifi2 only in the last forward, and the eyes rows on more seeds, since blinks and head tilt move them as much as sharpness does",
+  "not_known": "the moving scene was not rendered (rule condition not met); motion smoothness of L seed 44 and of Lo was not scored (exabox job never started); H and the one-switch arms ran in one job each; stalled clips were left out of the seconds (A5); the eyes rows depend on blinks and head tilt as well as sharpness; background stability rows exist for S, L, Lo and H, not for L3 or Ls3 (task #1460 makes the chained and moving-camera rows)"
+ }
+}
