@@ -28,6 +28,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/vocabulary/device_types.hpp
     api/tt-metalium/mesh/dispatch_core_config.hpp
     api/tt-metalium/execution/distributed.hpp
+    api/tt-metalium/mesh/multihost/distributed_exception.hpp
     api/tt-metalium/mesh/multihost/distributed_context.hpp
     api/tt-metalium/memory/buffer/distributed_host_buffer.hpp
     api/tt-metalium/experimental/sram_arena/sram_arena.hpp

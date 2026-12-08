@@ -319,6 +319,8 @@ tests/perf/ @anirudhsathiyaTT @tenstorrent/metalium-runtime-performance
 tests/tt_metal/distributed/ @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance
 tests/tt_metal/distributed/multiprocess/teardown_sanity/ @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance @Riddy21 @p1-0tr
 tests/tt_metal/distributed/**/CMakeLists.txt @cfjchu @tt-asaigal @tenstorrent/metalium-runtime-performance @tenstorrent/metalium-developers-infra
+tests/tt_metal/distributed/CMakeLists.txt @cfjchu @tt-asaigal @tenstorrent/metalium-runtime-performance @tenstorrent/metalium-developers-infra @Riddy21
+tests/tt_metal/distributed/test_mpi_resource_cleanup.cpp @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance @Riddy21
 tests/tt_metal/distributed/benchmark_mesh_fan_out.cpp @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance @ezaiakinTT
 tests/tt_metal/distributed/*thread_pool* @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance @ezaiakinTT
 tests/tt_metal/microbenchmarks/ethernet/ @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT
