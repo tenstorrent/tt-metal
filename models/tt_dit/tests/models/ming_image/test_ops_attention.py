@@ -1,0 +1,602 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Ming-Image attention ops at the production shapes (2048x2048, one 4x8 Blackhole Galaxy), vs torch fp32.
+
+- DiT main attention: unified [image 16384 ; caption 256 + L_text] with the caption padding masked as keys,
+  (a) whole unified sequence as the ring-sharded sequence + logical_n, (b) image as ring sequence + caption as
+  replicated joint tensors.
+- context refiner: caption only, padding masked (plain SDPA + key bias, or the ring path with logical_n).
+- connector: Qwen2 GQA 12 q / 2 kv heads, 256 tokens, non-causal.
+- VAE mid-block: one head of 384 over 256x256 = 65536 tokens.
+- tanh on the adaLN gates.
+
+Inputs are built from the checkpoint's projection and norm weights (MING_WEIGHTS) applied to random hidden
+states, so that the attention logits have the model's scale; without the weights the tests fall back to unit
+normal q/k/v. Every device input is bf16 and the reference gets the same bf16-rounded values in fp32.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+from loguru import logger
+
+import ttnn
+
+from models.tt_dit.models.transformers.ming_image.ops import key_padding_bias, unified_padded_length
+from models.tt_dit.parallel.manager import CCLManager
+from models.tt_dit.utils import tensor
+from models.tt_dit.utils.test import line_params_req_exact_devices
+
+PCC_BAR = 0.9999
+RRMSE_BAR = 0.01
+
+IMAGE_LEN = 16384  # (2048 / 16) ** 2 latent patches
+CONNECTOR_LEN = 256
+TEXT_LEN = 75  # L_text estimate for the spec prompts (stage 1a)
+CAPTION_LEN = CONNECTOR_LEN + TEXT_LEN  # 331
+CAPTION_PADDED_LEN = -(-CAPTION_LEN // 32) * 32  # 352, the reference's SEQ_MULTI_OF padding
+DIT_DIM = 3840
+DIT_HEADS = 30
+DIT_PADDED_HEADS = 32
+HEAD_DIM = 128
+DIT_LAYER = 15
+
+MESH_LAYOUTS = [
+    pytest.param((4, 8), 0, 1, id="4x8sp0tp1"),  # SP 4 x TP 8, the Qwen-Image BH 4x8 axes
+    pytest.param((4, 8), 1, 0, id="4x8sp1tp0"),  # SP 8 x TP 4
+]
+DEVICE_PARAMS = [{**line_params_req_exact_devices}]
+NUM_LINKS = 2
+
+
+# ----------------------------------------------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------------------------------------------
+
+
+def _bf16(x: torch.Tensor) -> torch.Tensor:
+    return x.to(torch.bfloat16).to(torch.float32)
+
+
+def _metrics(ref: torch.Tensor, out: torch.Tensor) -> tuple[float, float]:
+    a = ref.detach().flatten().to(torch.float64)
+    b = out.detach().flatten().to(torch.float64)
+    if not torch.isfinite(b).all():
+        return float("nan"), float("nan")
+    a0, b0 = a - a.mean(), b - b.mean()
+    pcc = (a0 @ b0 / (a0.norm() * b0.norm())).item()
+    rrmse = ((a - b).pow(2).mean().sqrt() / a.std()).item()
+    return pcc, rrmse
+
+
+class _Results:
+    def __init__(self, test: str) -> None:
+        self.test = test
+        self.failed: list[str] = []
+
+    def check(
+        self, case: str, ref: torch.Tensor, out: torch.Tensor, *, pcc: float = PCC_BAR, rrmse: float = RRMSE_BAR
+    ) -> None:
+        p, r = _metrics(ref, out)
+        ok = p >= pcc and r <= rrmse
+        logger.info(
+            f"RESULT|{self.test}|{case}|shape={list(ref.shape)}|pcc={p:.6f}|rrmse={r * 100:.3f}%|"
+            f"bars=pcc>={pcc},rrmse<={rrmse * 100:.1f}%|{'PASS' if ok else 'FAIL'}"
+        )
+        if not ok:
+            self.failed.append(f"{case}: pcc={p:.6f} rrmse={r * 100:.3f}%")
+
+    def require(self, case: str, cond: bool, what: str) -> None:
+        logger.info(f"RESULT|{self.test}|{case}|{what}|{'PASS' if cond else 'FAIL'}")
+        if not cond:
+            self.failed.append(f"{case}: {what}")
+
+    def finish(self) -> None:
+        assert not self.failed, "; ".join(self.failed)
+
+
+def _load_weights(subdir: str, names: list[str]) -> dict[str, torch.Tensor] | None:
+    root = os.environ.get("MING_WEIGHTS")
+    if not root or not (Path(root) / ".complete").exists():
+        return None
+    from safetensors import safe_open
+
+    folder = Path(root) / subdir
+    index = next(iter(folder.glob("*.safetensors.index.json")), None)
+    if index is not None:
+        weight_map = json.loads(index.read_text())["weight_map"]
+    else:
+        (single,) = folder.glob("*.safetensors")
+        with safe_open(single, "pt") as f:
+            weight_map = {k: single.name for k in f.keys()}
+
+    out = {}
+    for name in names:
+        matches = [k for k in weight_map if k == name or k.endswith(name)]
+        if not matches:
+            logger.warning(f"{subdir}: no weight {name}")
+            return None
+        key = sorted(matches, key=len)[0]
+        with safe_open(folder / weight_map[key], "pt") as f:
+            out[name] = f.get_tensor(key).to(torch.float32)
+        logger.info(f"loaded {subdir}/{key} {list(out[name].shape)}")
+    return out
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    return x * weight if weight is not None else x
+
+
+def _dit_qkv(prefix: str, rows: int, *, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
+    """q, k, v [1, 32, rows, 128] (heads 30, 31 are the zero padding heads) from one Ming DiT attention layer."""
+    gen = torch.Generator().manual_seed(seed)
+    w = _load_weights(
+        "transformer",
+        [f"{prefix}.attention_norm1.weight"]
+        + [f"{prefix}.attention.{n}.weight" for n in ("to_q", "to_k", "to_v", "norm_q", "norm_k")],
+    )
+    if w is None:
+        q, k, v = (torch.randn(1, DIT_HEADS, rows, HEAD_DIM, generator=gen) for _ in range(3))
+        kind = "randn"
+    else:
+        x = torch.randn(rows, DIT_DIM, generator=gen)
+        x = _rms_norm(x, w[f"{prefix}.attention_norm1.weight"], 1e-5)
+
+        def proj(name):
+            y = (x @ w[f"{prefix}.attention.{name}.weight"].T).reshape(rows, DIT_HEADS, HEAD_DIM)
+            return y.permute(1, 0, 2).unsqueeze(0)
+
+        q = _rms_norm(proj("to_q"), w[f"{prefix}.attention.norm_q.weight"], 1e-5)
+        k = _rms_norm(proj("to_k"), w[f"{prefix}.attention.norm_k.weight"], 1e-5)
+        v = proj("to_v")
+        kind = "ckpt"
+    pad = DIT_PADDED_HEADS - DIT_HEADS
+    q, k, v = (_bf16(F.pad(t, (0, 0, 0, 0, 0, pad))) for t in (q, k, v))
+    return q, k, v, kind
+
+
+def _randn_qkv(heads: int, rows: int, *, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    gen = torch.Generator().manual_seed(seed)
+    return tuple(_bf16(torch.randn(1, heads, rows, HEAD_DIM, generator=gen)) for _ in range(3))
+
+
+def _sdpa_ref(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, valid_keys: int) -> torch.Tensor:
+    """Non-causal attention of all q rows over the first valid_keys keys (the others are masked)."""
+    k, v = k[:, :, :valid_keys], v[:, :, :valid_keys]
+    if k.shape[1] != q.shape[1]:  # GQA
+        k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
+        v = v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
+    return F.scaled_dot_product_attention(q, k, v, is_causal=False)
+
+
+def _check_mask_equivalence(q, k, v, *, valid_keys: int) -> None:
+    """The key-dropping reference equals torch SDPA with an explicit boolean key mask (one head, 256 rows)."""
+    q1, k1, v1 = q[:, :1, :256], k[:, :1], v[:, :1]
+    mask = torch.zeros(1, 1, 1, k1.shape[2], dtype=torch.bool)
+    mask[..., :valid_keys] = True
+    masked = F.scaled_dot_product_attention(q1, k1, v1, attn_mask=mask)
+    dropped = _sdpa_ref(q1, k1, v1, valid_keys=valid_keys)
+    torch.testing.assert_close(masked, dropped, rtol=1e-4, atol=1e-5)
+
+
+def _ring_sdpa(
+    q,
+    k,
+    v,
+    jq,
+    jk,
+    jv,
+    *,
+    logical_n: int,
+    mesh_device: ttnn.MeshDevice,
+    ccl_manager: CCLManager,
+    sp_axis: int,
+    fp32_dest_acc: bool,
+    q_chunk_size: int = 128,
+    k_chunk_size: int = 512,
+):
+    """The ring-joint SDPA call of tt_dit blocks/attention.Attention.forward, with its program config."""
+    grid = mesh_device.compute_with_storage_grid_size()
+    worker_grid = (grid.x, grid.y - 1)
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=worker_grid,
+        q_chunk_size=q_chunk_size,
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+        min_blocked_pack_tiles=2,
+    )
+    compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=fp32_dest_acc
+    )
+    return ttnn.transformer.ring_joint_scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        jq,
+        jk,
+        jv,
+        persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis),
+        persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis),
+        joint_strategy="rear",
+        logical_n=logical_n,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+        dim=2,
+        multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(sp_axis),
+        num_links=ccl_manager.num_links,
+        cluster_axis=sp_axis,
+        mesh_device=mesh_device,
+        topology=ccl_manager.topology,
+        subdevice_id=ccl_manager.ccl_sub_device_id,
+        ccl_core_grid_offset=(0, worker_grid[1]),
+    )
+
+
+def _replicas(t: ttnn.Tensor, mesh_device: ttnn.MeshDevice, *, tp_axis: int, head_dim_index: int = 1):
+    """Per SP replica, the head-concatenated tensor of a [b, h/tp, s, d] tensor replicated on the other axis."""
+    rows, cols = tuple(mesh_device.shape)
+    shards = [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
+    tp = (rows, cols)[tp_axis]
+    reps = []
+    for r in range((rows, cols)[1 - tp_axis]):
+        parts = []
+        for i in range(tp):
+            coord = (r, i) if tp_axis == 1 else (i, r)
+            parts.append(shards[coord[0] * cols + coord[1]])
+        reps.append(torch.cat(parts, dim=head_dim_index))
+    return reps
+
+
+def _make_ccl(mesh_device) -> CCLManager:
+    return CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
+
+
+# ----------------------------------------------------------------------------------------------------------
+# 1. DiT main attention, unified [image ; caption] with masked caption padding
+# ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("mesh_device", "sp_axis", "tp_axis"), MESH_LAYOUTS, indirect=["mesh_device"])
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("inputs", ["ckpt", "randn"])
+def test_dit_main_attention(mesh_device, sp_axis, tp_axis, inputs) -> None:
+    sp = tuple(mesh_device.shape)[sp_axis]
+    tp = tuple(mesh_device.shape)[tp_axis]
+    local_heads = DIT_PADDED_HEADS // tp
+    valid = IMAGE_LEN + CAPTION_LEN
+    padded = unified_padded_length(valid, sp)
+    rows = max(padded, IMAGE_LEN + CAPTION_PADDED_LEN)
+    res = _Results(f"dit_main_attention[{inputs},sp{sp}tp{tp}]")
+
+    if inputs == "ckpt":
+        q, k, v, kind = _dit_qkv(f"layers.{DIT_LAYER}", rows, seed=1)
+        if kind != "ckpt":
+            pytest.skip("MING_WEIGHTS not available")
+    else:
+        q, k, v = _randn_qkv(DIT_PADDED_HEADS, rows, seed=1)
+    real = slice(0, DIT_HEADS)  # metrics on the 30 real heads (the 2 padding heads are all zero)
+
+    t0 = time.time()
+    _check_mask_equivalence(q, k, v, valid_keys=valid)
+    ref = _sdpa_ref(q[:, :, :valid], k, v, valid_keys=valid)  # [1, 32, valid, 128]
+    logits_std = (q[:, :DIT_HEADS, :1024] @ k[:, :DIT_HEADS, :1024].transpose(-1, -2) / math.sqrt(HEAD_DIM)).std()
+    logger.info(f"torch reference {time.time() - t0:.1f}s, logits std {logits_std:.2f}, padded {padded}")
+
+    ccl = _make_ccl(mesh_device)
+    seq_axes = [None, tp_axis, sp_axis, None]
+    joint_axes = [None, tp_axis, None, None]
+
+    for fp32_acc in (False, True):
+        # (a) unified sequence on the ring, tail padding (rows valid..padded hold finite garbage) masked by logical_n
+        tq, tk, tv = (tensor.from_torch(t[:, :, :padded], device=mesh_device, mesh_axes=seq_axes) for t in (q, k, v))
+        empty = ttnn.zeros([1, local_heads, 0, HEAD_DIM], device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        out, _, _ = _ring_sdpa(
+            tq, tk, tv, empty, empty, empty,
+            logical_n=valid, mesh_device=mesh_device, ccl_manager=ccl, sp_axis=sp_axis, fp32_dest_acc=fp32_acc,
+        )  # fmt: skip
+        out = tensor.to_torch(out, mesh_axes=seq_axes).float()
+        case = f"a_unified_logical_n_fp32acc{int(fp32_acc)}"
+        res.check(f"{case}_image", ref[:, real, :IMAGE_LEN], out[:, real, :IMAGE_LEN])
+        res.check(f"{case}_caption", ref[:, real, IMAGE_LEN:valid], out[:, real, IMAGE_LEN:valid])
+        res.require(case, bool(torch.isfinite(out[:, :, valid:]).all()), f"padded query rows {valid}..{padded} finite")
+
+        # (b) image on the ring, caption as replicated joint tensors of logical length CAPTION_LEN
+        tq, tk, tv = (tensor.from_torch(t[:, :, :IMAGE_LEN], device=mesh_device, mesh_axes=seq_axes) for t in (q, k, v))
+        jq, jk, jv = (
+            tensor.from_torch(t[:, :, IMAGE_LEN:valid], device=mesh_device, mesh_axes=joint_axes) for t in (q, k, v)
+        )
+        out, jout, _ = _ring_sdpa(
+            tq, tk, tv, jq, jk, jv,
+            logical_n=IMAGE_LEN, mesh_device=mesh_device, ccl_manager=ccl, sp_axis=sp_axis, fp32_dest_acc=fp32_acc,
+        )  # fmt: skip
+        out = tensor.to_torch(out, mesh_axes=seq_axes).float()
+        case = f"b_joint_replicated_fp32acc{int(fp32_acc)}"
+        res.check(f"{case}_image", ref[:, real, :IMAGE_LEN], out[:, real, :IMAGE_LEN])
+        for i, rep in enumerate(_replicas(jout, mesh_device, tp_axis=tp_axis)):
+            res.check(f"{case}_caption_replica{i}", ref[:, real, IMAGE_LEN:valid], rep[:, real, :CAPTION_LEN])
+        ttnn.synchronize_device(mesh_device)
+
+    res.finish()
+
+
+# ----------------------------------------------------------------------------------------------------------
+# 2. context refiner: caption only, padding masked, no modulation
+# ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("mesh_device", "sp_axis", "tp_axis"), MESH_LAYOUTS[:1], indirect=["mesh_device"])
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_context_refiner_attention(mesh_device, sp_axis, tp_axis) -> None:
+    sp = tuple(mesh_device.shape)[sp_axis]
+    tp = tuple(mesh_device.shape)[tp_axis]
+    ring_padded = unified_padded_length(CAPTION_LEN, sp)
+    rows = max(CAPTION_PADDED_LEN, ring_padded)
+    res = _Results(f"context_refiner_attention[sp{sp}tp{tp}]")
+
+    q, k, v, kind = _dit_qkv("context_refiner.0", rows, seed=2)
+    real = slice(0, DIT_HEADS)
+    _check_mask_equivalence(q, k, v, valid_keys=CAPTION_LEN)
+    ref = _sdpa_ref(q[:, :, :CAPTION_LEN], k, v, valid_keys=CAPTION_LEN)
+    logger.info(f"inputs {kind}")
+
+    grid = mesh_device.compute_with_storage_grid_size()
+    head_axes = [None, tp_axis, None, None]
+    bias = key_padding_bias(CAPTION_LEN, CAPTION_PADDED_LEN, device=mesh_device)
+    configs = {
+        "hifi2_fp32acc0": ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
+        ),
+        "hifi4_fp32acc1": ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+        ),
+    }
+
+    # (i) plain SDPA over the 352-token padded caption, heads TP-sharded, additive key-padding bias
+    tq, tk, tv = (tensor.from_torch(t[:, :, :CAPTION_PADDED_LEN], device=mesh_device, mesh_axes=head_axes) for t in (q, k, v))
+    for name, ckc in configs.items():
+        out = ttnn.transformer.scaled_dot_product_attention(
+            tq,
+            tk,
+            tv,
+            attn_mask=bias,
+            is_causal=False,
+            program_config=ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=grid, q_chunk_size=128, k_chunk_size=128, exp_approx_mode=False
+            ),
+            compute_kernel_config=ckc,
+        )
+        out = tensor.to_torch(out, mesh_axes=head_axes).float()
+        res.check(f"i_sdpa_mask_{name}", ref[:, real], out[:, real, :CAPTION_LEN])
+        res.require(f"i_sdpa_mask_{name}", bool(torch.isfinite(out).all()), "padded query rows finite")
+
+    # (ii) the ring path of the main layers: caption as the ring sequence, logical_n masks the tail
+    ccl = _make_ccl(mesh_device)
+    seq_axes = [None, tp_axis, sp_axis, None]
+    tq, tk, tv = (tensor.from_torch(t[:, :, :ring_padded], device=mesh_device, mesh_axes=seq_axes) for t in (q, k, v))
+    empty = ttnn.zeros([1, DIT_PADDED_HEADS // tp, 0, HEAD_DIM], device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+    for fp32_acc in (False, True):
+        out, _, _ = _ring_sdpa(
+            tq, tk, tv, empty, empty, empty,
+            logical_n=CAPTION_LEN, mesh_device=mesh_device, ccl_manager=ccl, sp_axis=sp_axis, fp32_dest_acc=fp32_acc,
+            q_chunk_size=32, k_chunk_size=32,
+        )  # fmt: skip
+        out = tensor.to_torch(out, mesh_axes=seq_axes).float()
+        res.check(f"ii_ring_logical_n_fp32acc{int(fp32_acc)}", ref[:, real], out[:, real, :CAPTION_LEN])
+
+    # (iii) evidence for the mask requirement: plain SDPA on the unpadded 331-token caption, no mask
+    tq, tk, tv = (tensor.from_torch(t[:, :, :CAPTION_LEN], device=mesh_device, mesh_axes=head_axes) for t in (q, k, v))
+    out = ttnn.transformer.scaled_dot_product_attention(
+        tq,
+        tk,
+        tv,
+        is_causal=False,
+        program_config=ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=grid, q_chunk_size=128, k_chunk_size=128, exp_approx_mode=False
+        ),
+        compute_kernel_config=configs["hifi2_fp32acc0"],
+    )
+    out = tensor.to_torch(out, mesh_axes=head_axes).float()
+    p, r = _metrics(ref[:, real], out[:, real, :CAPTION_LEN])
+    logger.info(f"RESULT|{res.test}|iii_sdpa_unpadded_nomask(info)|pcc={p:.6f}|rrmse={r * 100:.3f}%|INFO")
+
+    res.finish()
+
+
+# ----------------------------------------------------------------------------------------------------------
+# 3. connector: Qwen2, 12 q / 2 kv heads, 256 tokens, non-causal
+# ----------------------------------------------------------------------------------------------------------
+
+
+def _connector_qkv(rows: int, *, seed: int):
+    gen = torch.Generator().manual_seed(seed)
+    p = "model.layers.0"
+    names = [f"{p}.input_layernorm.weight"] + [
+        f"{p}.self_attn.{n}_proj.{t}" for n in ("q", "k", "v") for t in ("weight", "bias")
+    ]
+    w = _load_weights("connector", names)
+    if w is None:
+        gen_qkv = [torch.randn(1, h, rows, HEAD_DIM, generator=gen) for h in (12, 2, 2)]
+        return (*(_bf16(t) for t in gen_qkv), "randn")
+    x = _rms_norm(torch.randn(rows, 1536, generator=gen) * 0.5, w[f"{p}.input_layernorm.weight"], 1e-6)
+
+    def proj(n, heads):
+        y = x @ w[f"{p}.self_attn.{n}_proj.weight"].T + w[f"{p}.self_attn.{n}_proj.bias"]
+        return y.reshape(rows, heads, HEAD_DIM).permute(1, 0, 2).unsqueeze(0)
+
+    q, k, v = proj("q", 12), proj("k", 2), proj("v", 2)
+    # 1D rope, theta 1e6, rotate_half layout (Qwen2)
+    inv = 1.0 / (1e6 ** (torch.arange(0, HEAD_DIM, 2).float() / HEAD_DIM))
+    ang = torch.outer(torch.arange(rows).float(), inv)
+    cos, sin = torch.cat([ang.cos()] * 2, -1), torch.cat([ang.sin()] * 2, -1)
+
+    def rope(t):
+        t1, t2 = t[..., : HEAD_DIM // 2], t[..., HEAD_DIM // 2 :]
+        return t * cos + torch.cat([-t2, t1], -1) * sin
+
+    return _bf16(rope(q)), _bf16(rope(k)), _bf16(v), "ckpt"
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_connector_attention(mesh_device) -> None:
+    res = _Results("connector_attention")
+    q, k, v, kind = _connector_qkv(CONNECTOR_LEN, seed=3)
+    logger.info(f"inputs {kind}")
+    ref = _sdpa_ref(q, k, v, valid_keys=CONNECTOR_LEN)
+    causal_ref = F.scaled_dot_product_attention(
+        q, k.repeat_interleave(6, dim=1), v.repeat_interleave(6, dim=1), is_causal=True
+    )
+    p, r = _metrics(ref, causal_ref)
+    logger.info(f"RESULT|{res.test}|causal_vs_noncausal_reference(info)|pcc={p:.6f}|rrmse={r * 100:.3f}%|INFO")
+
+    grid = mesh_device.compute_with_storage_grid_size()
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=grid, q_chunk_size=128, k_chunk_size=128, exp_approx_mode=False
+    )
+    hifi4 = ttnn.WormholeComputeKernelConfig(  # TransformerEncoder._hifi_compute_kernel_config
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    tq, tk, tv = (tensor.from_torch(t, device=mesh_device) for t in (q, k, v))
+
+    out = ttnn.transformer.scaled_dot_product_attention(
+        tq, tk, tv, is_causal=False, program_config=program_config, compute_kernel_config=hifi4
+    )
+    res.check("is_causal_false_gqa_12q2kv", ref, tensor.to_torch(out).float())
+
+    zero_bias = ttnn.from_torch(
+        torch.zeros(1, 1, CONNECTOR_LEN, CONNECTOR_LEN),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    out = ttnn.transformer.scaled_dot_product_attention(
+        tq, tk, tv, attn_mask=zero_bias, is_causal=False, program_config=program_config, compute_kernel_config=hifi4
+    )
+    res.check("zero_mask_gqa_12q2kv", ref, tensor.to_torch(out).float())
+
+    # per-device shape under TP 2 (one kv head per device)
+    out = ttnn.transformer.scaled_dot_product_attention(
+        tensor.from_torch(q[:, :6], device=mesh_device),
+        tensor.from_torch(k[:, :1], device=mesh_device),
+        tensor.from_torch(v[:, :1], device=mesh_device),
+        is_causal=False,
+        program_config=program_config,
+        compute_kernel_config=hifi4,
+    )
+    res.check("is_causal_false_gqa_6q1kv_tp2_shard", ref[:, :6], tensor.to_torch(out).float())
+    res.finish()
+
+
+# ----------------------------------------------------------------------------------------------------------
+# 4. VAE mid-block attention at 2048x2048: 1 head x 384 over 256 x 256 latent tokens
+# ----------------------------------------------------------------------------------------------------------
+
+VAE_DIM = 384
+VAE_TOKENS = 256 * 256
+
+
+def _vae_qkv(seed: int):
+    gen = torch.Generator().manual_seed(seed)
+    pre = "decoder.mid_block.attentions.0"
+    w = _load_weights("vae", [f"{pre}.norm.gamma", f"{pre}.to_qkv.weight", f"{pre}.to_qkv.bias"])
+    if w is None:
+        return (*(_bf16(torch.randn(1, 1, VAE_TOKENS, VAE_DIM, generator=gen)) for _ in range(3)), "randn")
+    x = torch.randn(VAE_TOKENS, VAE_DIM, generator=gen)
+    x = F.normalize(x, dim=-1) * math.sqrt(VAE_DIM) * w[f"{pre}.norm.gamma"].flatten()
+    qkv = x @ w[f"{pre}.to_qkv.weight"].reshape(3 * VAE_DIM, VAE_DIM).T + w[f"{pre}.to_qkv.bias"]
+    q, k, v = (t.reshape(1, 1, VAE_TOKENS, VAE_DIM) for t in qkv.chunk(3, dim=-1))
+    return _bf16(q), _bf16(k), _bf16(v), "ckpt"
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_vae_mid_attention(mesh_device) -> None:
+    res = _Results("vae_mid_attention")
+    q, k, v, kind = _vae_qkv(seed=4)
+    logger.info(f"inputs {kind}")
+
+    # VaeAttention's SDPA settings for 384 channels: chunks (128, 128), HiFi2, fp32 dest acc
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+        q_chunk_size=128,
+        k_chunk_size=128,
+    )
+    ckc = ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    tk, tv = (tensor.from_torch(t, device=mesh_device) for t in (k, v))
+
+    # Rows compared: every 16th query (4096 rows); the full reference would be 65536 x 65536 x 384.
+    sample = torch.arange(0, VAE_TOKENS, 16)
+    ref_sample = _sdpa_ref(q[:, :, sample], k, v, valid_keys=VAE_TOKENS)
+
+    # (i) what WanVaeDecoder2D runs on 4x8 today (h_factor 8, w_factor 4 -> no local-query path): every device
+    # holds the all-gathered H*W and runs the full 65536-query SDPA.
+    tq = tensor.from_torch(q, device=mesh_device)
+    for it in range(2):
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.time()
+        out = ttnn.transformer.scaled_dot_product_attention(
+            tq, tk, tv, is_causal=False, program_config=program_config, compute_kernel_config=ckc
+        )
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"vae full-query sdpa run {it}: {time.time() - t0:.3f}s wall")
+    out = tensor.to_torch(out).float()
+    res.check("full_query_65536x384", ref_sample, out[:, :, sample])
+    res.require("full_query_65536x384", bool(torch.isfinite(out).all()), "all rows finite")
+    del out
+
+    # (ii) local-query shape (VaeAttention local_query_attention, 65536 / 32 = 2048 queries per device) on the
+    # first and last query slabs
+    for start in (0, VAE_TOKENS - 2048):
+        rows = torch.arange(start, start + 2048)
+        tq = tensor.from_torch(q[:, :, rows], device=mesh_device)
+        out = ttnn.transformer.scaled_dot_product_attention(
+            tq, tk, tv, is_causal=False, program_config=program_config, compute_kernel_config=ckc
+        )
+        ref = _sdpa_ref(q[:, :, rows], k, v, valid_keys=VAE_TOKENS)
+        res.check(f"local_query_2048x384_from{start}", ref, tensor.to_torch(out).float())
+
+    res.finish()
+
+
+# ----------------------------------------------------------------------------------------------------------
+# 5. tanh gates
+# ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_tanh_gates(mesh_device) -> None:
+    res = _Results("tanh_gates")
+    gen = torch.Generator().manual_seed(5)
+    for std in (1.0, 3.0):
+        x = _bf16(torch.randn(1, 4 * DIT_DIM, generator=gen) * std)
+        ref = torch.tanh(x)
+        tx = tensor.from_torch(x, device=mesh_device)
+        for fast in (False, True):
+            out = tensor.to_torch(ttnn.tanh(tx, fast_and_approximate_mode=fast)).float()
+            err = (out - ref).abs().max().item()
+            case = f"N(0,{std:g})_{'fast' if fast else 'accurate'}"
+            logger.info(f"RESULT|{res.test}|{case}|max_abs_err={err:.3e}|INFO")
+            if fast:
+                p, r = _metrics(ref, out)
+                logger.info(f"RESULT|{res.test}|{case}|pcc={p:.6f}|rrmse={r * 100:.3f}%|INFO")
+            else:
+                res.check(case, ref, out)
+        tx32 = tensor.from_torch(x, device=mesh_device, dtype=ttnn.float32)
+        out = tensor.to_torch(ttnn.tanh(tx32)).float()
+        res.check(f"N(0,{std:g})_accurate_fp32", ref, out, pcc=0.99999, rrmse=0.005)
+    res.finish()
