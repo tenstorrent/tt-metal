@@ -31,3 +31,21 @@ Run 5513 (12-07 23:38 PST start).
   job kind via `sol_ref_job_kind(reference_kinds, keyframe_anchors) == "image"`; two-pass = `scheduler is not whole_schedule and refine is not None`
   and LOWRES_UPSCALE_ENV == "learned"; weights `EROS_MAX_V1_TURBO` (policy.py:121); tests: test_policy_minimax_h3.py (~715),
   test_decode_order_minimax_h3.py:157 (drives _denoise_and_decode with stubs). Log with `self._log(f"chroma ramp trim: ...")`.
+
+## 00:10 PST 12-08: guard read done, MISS on G2 -> no code (the rule of 23:45 PST)
+- Table: `/home/smarton/fasth3/private/erosmax-colour/t1487/GUARD-TABLE.txt` (python -I tt-project/t1487/guardtable1487.py).
+  Verdict line: G1:holds G2:MISS G3:holds S1:holds S2:MISS G-e:holds -> BUILD does not start.
+- Look first (stills, difference x16 sheets, /home/smarton/fasth3/data/t1487/look): no new artifact in any clip;
+  prb only lowers colour slightly and evenly; frame 0 bit-identical; mp4s not played.
+- G2 (v1te ex2 s44, the 12-04 pan render, served recipe): g_8 0.9914, trimmed; colour/own frame 0 at 48 and 120
+  goes 0.996 0.986 -> 0.987 0.978 (0.009 and 0.008 farther from 1.0, allowance 0.005). Flicker, luma, copies ok.
+- S2 mot-s44 (text stand-in): g_8 0.9916, frame 8 0.952 -> 0.945 (0.007 farther). Others hold or are not trimmed.
+- G-e: hedgehog s44/42/43 g_8 0.9619 0.9544 0.9522, prb export sha = task 1482's pr export.
+- My pick for the coordinator: prb with the bound 0.93 <= g_8 < 0.990 (trim only when the clip's own rise at
+  frame 8 is outside the 0.99-1.01 line). By the rows at hand G2 (0.9914), v1tp s44 (0.9969), mot-s44 (0.9916)
+  stay as served; owl (0.9854), mot-s42 (0.9547), hedgehog stay trimmed and hold. Caveats: a line changed after the
+  clips were opened (needs a new dated addendum and a fresh clip); thin margin G2 0.9914 / owl 0.9854; hedgehog
+  15 s 768x768 (0.9898) still trimmed and moves 0.010 farther at 24-120 on decoded frames.
+- Not built: build, cpu-tests, device-on-off, unchanged-cells, checks, push, sulphur-note.
+- Left in this run: ROWS notes, frame0-read (step 5, CPU, capped), clean-up (keep look sheets in X/look, rm
+  /home/smarton/fasth3/data/t1487, close ledger 8153), tp-commit --check, result.json (hand back with the pick).
