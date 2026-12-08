@@ -528,12 +528,15 @@ def gate_params():
                 marks=pytest.mark.skip(reason="sparse MLA perf gate runs on Blackhole Galaxy and LoudBox only"),
             )
         ]
+    # The model's L1_SMALL: ops keep their carried semaphores there, else they pin general L1 below the layer's tensors.
+    l1_small = {"kimi_k3_1": KimiK31Adapter.l1_small_size, "glm_5_3": GLM53Adapter.l1_small_size}
     params = []
     for case, (variant, _) in GATE_CASES.items():
         dp = BOX.device_params(
             fabric_payload_size=model_fabric_payload(variant),
             worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             trace_region_size=16 * 1024 * 1024,
+            l1_small_size=l1_small[variant],
         )
         params.append(pytest.param(BOX.mesh, dp, variant, case, id=f"{BOX.id}-{case}"))
     return params
