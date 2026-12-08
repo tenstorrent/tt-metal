@@ -1,0 +1,3 @@
+T1538 check ok: v1tl, tree /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1538-tree at 48f9f6a47a13, build 1544d8031e07, arms T,R,S, file /home/sulphur/models/v1/v1t.safetensors, load switches H3_SOL_ATTN=0 H3_VAE_TILE_OVERLAP=32 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_LOWRES_UPSCALER=/home/smarton/fasth3/data/t1106/ref/upscaler.safetensors MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_SDPA_MM_FIDELITY=lofi 
+[chain] 2026-12-08 21:18:22 v1tl-TRS.1: submitted job 226
+[chain] 2026-12-08 21:27:54 v1tl-TRS.1: job 226 ended: status completed exit 0

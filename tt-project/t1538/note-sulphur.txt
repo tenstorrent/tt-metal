@@ -1,0 +1,15 @@
+Finding, no action asked: on ErosMax stream first + last clips, neither a text that names the end picture's shot nor the card's 8 + 3 split removes the dissolve into the end picture. Please do not change the request text or the step split for it.
+
+FastH3 task #1538, blx04 job 226 (2026-12-08 16:18-16:27 EST), case ex3, seed 44, clips 4 and 5, 1344x768, 10 s, low-step ErosMax (v1t), all arms from the same noise:
+- As served (3 small + 1 full): frames 239-242 are a see-through blend on both clips; 6.12 and 6.15 s a clip.
+- Same recipe, text rewritten to name the end picture's shot: the same four blend frames on both clips; 6.36 and 6.44 s. Misses the rule written before the job.
+- The card's 8 small + 3 full (Euler): the same four blend frames; 13.12 and 12.87 s. So the step count is not the cause.
+With FastH3 task 1534 (four model-side arms, none removed it), the cause is on the request side: the end picture is pinned at the last latent frame only (pixel frames 239-242), and when the clip is elsewhere that frame decodes as a blend.
+
+One side effect worth knowing: with a text that names the start picture's shot, clip 5 stays on its start picture (frames 2-8: 6.9-9.9 grey levels from it, against 23 as served, where it jumps at frame 2). One clip, one seed; on clip 4 the same change raised still-region flicker (0.0031 against 0.0022).
+
+The options (hide the last latent frame of such clips, or send no end picture for them) went to the user as a proposal; nothing is decided, and FastH3 changed nothing on a serving box.
+
+Rows, pairs and crops: /home/smarton/fasth3/private/stream-endpicture/README.md
+
+[Authored by AI]

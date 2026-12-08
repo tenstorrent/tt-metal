@@ -60,3 +60,23 @@
 - At the wake: read chain1538.results and post1538.log; rc 0: go to the reads of step 2 (rows.json, extras.json,
   measure.log, sheets, strips, crops); else run after-chain.sh by hand after the fix. Commit chain1538.{state,log,
   results,done} with tp-commit once the chain has ended.
+
+## Result (run 5830, 2026-12-08 about 17:00 EST)
+- Job 226 completed (16:18-16:27 EST), post step rc 0. Outputs: /home/smarton/fasth3/data/t1538/out/v1tl; the copy
+  for the user with its README: /home/smarton/fasth3/private/stream-endpicture/.
+- Arm T MISSES on both clips. Clip 4: lines 1 (2.22 x body p90), 2 (4 see-through frames, 239-242, as many as as
+  served) and 5 (0.0031 against 0.0022 x 1.10) miss; 3 and 4 pass. Clip 5: lines 1 (2.37) and 2 (4 frames) miss;
+  3 (6.538, limit 6.543), 4 and 5 pass.
+- Arm R (8 + 3, Euler) does not hold the end picture: clip 4 line 1 misses (2.22, rising); clip 5 passes line 1 by
+  the numbers only (body p90 4.26) and has the same 4 blend frames by eye. The step count is not the cause.
+- Seconds a clip: S 6.12 / 6.15, T 6.36 / 6.44 (0.2 s of it the text encode of a new text), R 13.12 / 12.87.
+- S of job 226 is bit-identical to task 1534's S clips (job 213).
+- Side effect of T: clip 5 stays on its start picture (frames 2-8: 6.9-9.9 against 23 as served).
+- R clip 5 flickers in still regions: 0.24 on the rule's pixels, 0.13 on its own stillest 10% (flicker_own.py,
+  flicker-own.json), against 0.0018 as served. Cause not read (R is a reference only).
+- Note to sulphur (finding, no action asked): note-sulphur.txt, inbox id ed66b43ebae55d63.
+- No further arm (the rule's stop condition). The proposal for the user is in the README and the hand-off.
+- Clean-up: worktree tt-project/worktrees/t1538-tree and data folder /home/smarton/fasth3/data/t1538 removed after
+  the private copy was compared byte for byte; ledger entry #8270 closed. To re-run the measure scripts, pass
+  /home/smarton/fasth3/private/stream-endpicture/clips as the clip folder.
+- Job 226's outputs named above under /home/smarton/fasth3/data/t1538/out/v1tl now live in the private folder.
