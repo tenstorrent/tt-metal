@@ -28,7 +28,36 @@ ttnn::Tensor slice_write(
 
     bool no_step = std::all_of(step.begin(), step.end(), [](uint32_t s) { return s == 1; });
 
+    const bool can_use_tiled_interleaved = [&]() {
+        if (!no_step || input_tensor.is_sharded() || output_tensor.is_sharded()) {
+            return false;
+        }
+        if (input_tensor.layout() != Layout::TILE || output_tensor.layout() != Layout::TILE) {
+            return false;
+        }
+        if (input_tensor.dtype() != output_tensor.dtype() ||
+            input_tensor.tensor_spec().tile() != output_tensor.tensor_spec().tile()) {
+            return false;
+        }
+        const size_t rank = begins.size();
+        const auto& out_logical = output_tensor.logical_shape();
+        if (rank < 2 || rank > ttnn::MAX_NUM_DIMENSIONS || ends.size() != rank || out_logical.rank() != rank) {
+            return false;
+        }
+        const auto& tile = output_tensor.tensor_spec().tile();
+        const uint32_t tile_h = tile.get_height();
+        const uint32_t tile_w = tile.get_width();
+        if (begins[rank - 2] % tile_h != 0 || begins[rank - 1] % tile_w != 0) {
+            return false;
+        }
+        // Only copy full tiles when trailing partial tiles cannot overwrite live elements past `ends`.
+        const bool end_h_ok = (ends[rank - 2] % tile_h == 0) || (ends[rank - 2] == out_logical[rank - 2]);
+        const bool end_w_ok = (ends[rank - 1] % tile_w == 0) || (ends[rank - 1] == out_logical[rank - 1]);
+        return end_h_ok && end_w_ok;
+    }();
+
     bool rm_only_not_sharded = (input_tensor.layout() == Layout::TILE || output_tensor.layout() == Layout::TILE) &&
+                               !can_use_tiled_interleaved &&
                                !(input_tensor.is_sharded() || (output_tensor.is_sharded() && !no_step));
     ttnn::Tensor input = input_tensor;
     if (rm_only_not_sharded) {
@@ -43,10 +72,11 @@ ttnn::Tensor slice_write(
     if (tiled && ends.size() >= 2) {
         // Only pad the last two dimensions for tiled layout
         size_t rank = ends.size();
-        padded_ends[rank - 2] =
-            std::max(tt::round_up(ends[rank - 2], tt::constants::TILE_HEIGHT), tt::constants::TILE_HEIGHT);
-        padded_ends[rank - 1] =
-            std::max(tt::round_up(ends[rank - 1], tt::constants::TILE_WIDTH), tt::constants::TILE_WIDTH);
+        const auto& tile = output_tensor.tensor_spec().tile();
+        const uint32_t tile_h = tile.get_height();
+        const uint32_t tile_w = tile.get_width();
+        padded_ends[rank - 2] = std::max(tt::round_up(ends[rank - 2], tile_h), tile_h);
+        padded_ends[rank - 1] = std::max(tt::round_up(ends[rank - 1], tile_w), tile_w);
     }
     ttsl::SmallVector<uint32_t> actual_shape_vec;
     ttsl::SmallVector<uint32_t> padded_shape_vec;
