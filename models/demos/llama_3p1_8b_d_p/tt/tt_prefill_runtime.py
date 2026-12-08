@@ -6,11 +6,36 @@ The engine owns tokens, metadata, and KV. A model callable and completion functi
 can be supplied for host contract tests without importing TTNN or loading weights.
 """
 
+import time
 from dataclasses import dataclass
 
 from .prefill_geometry import PREFILL_LAYOUT as layout
 from .prefill_geometry import PrefillGeometry
 from .runners.kv_layout import integer
+
+
+def _program_cache_entries(mesh_device):
+    counter = getattr(mesh_device, "num_program_cache_entries", None)
+    if not callable(counter):
+        return -1
+    try:
+        return int(counter())
+    except (TypeError, ValueError):
+        return -1
+
+
+def _log_program_cache(slot, start, end, before, started, mesh_device):
+    try:
+        from loguru import logger
+    except ImportError:
+        return
+    after = _program_cache_entries(mesh_device)
+    delta = after - before if before >= 0 and after >= 0 else -1
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    logger.info(
+        f"[program-cache] slot={slot} [{start},{end}) entries {before}->{after} "
+        f"delta={delta} dt_ms={elapsed_ms:.1f}"
+    )
 
 
 @dataclass(frozen=True)
@@ -104,6 +129,8 @@ class TtPrefillRuntime:
             self._active = False
 
     def _run(self, tokens, cache, slot, start, end, request, sink):
+        cache_before = _program_cache_entries(self.mesh_device)
+        started = time.perf_counter()
         output = self.model.prefill_chunk(
             tokens, cache, slot_idx=slot, actual_start=start, actual_end=end, skip_lm_head=True
         )
@@ -121,6 +148,7 @@ class TtPrefillRuntime:
         finally:
             if output is not None:
                 output.deallocate(True)
+            _log_program_cache(slot, start, end, cache_before, started, self.mesh_device)
 
     def prefill_chunk(
         self,
