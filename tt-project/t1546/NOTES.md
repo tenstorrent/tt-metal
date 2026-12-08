@@ -20,3 +20,22 @@ Next: RULE-1546.txt (sha256) before any clip; then run1546.sh + drive_t1546.py +
 - Float output on blx04 (one host): strips stitch with a float readback, cross-fade in time in float on the host (no yuv kernel, no truncation, no uint8 join).
 - Job 1 files (this folder): run1546.sh (copy of run1513.sh, names changed, label O = the load of 1513's arm O), drive_t1546.py (no clip rendered; arms in the rule's order, each decoded twice), chain1546.sh (chain_job, at most 2 jobs), blx04-submit.sh (the template). Output /home/smarton/fasth3/data/t1546/out/O: `<arm>.yuv` or `<arm>.f32.npy`, `<arm>.json`, arms.jsonl, run.log.
 - Next: write the driver and chain, `run1546.sh O check <arms>`, the T1546_COLLECT=1 collect, device-lint, box health, `ttp detach chain1546 --idle-ok "waits on the blx04 broker"`, then hand off waiting. After the job: post1546.sh (encodes, host splits, table1546.py, difference videos, crops) into /home/smarton/fasth3/private/mystic-ref/decode/.
+
+## State at 18:20 EST 12-08: job 1 submitted
+
+- Rule addendum (written before any clip): `/home/smarton/fasth3/private/mystic-ref/decode/RULE-1546-ADDENDUM.txt`,
+  sha256 36da0b6a71707165392d58b9dc7ad1b0b37f7a389e926f3fc4e2de7006d683a0 (copy here).
+- Job files committed in 4532cc49eadd: `drive_t1546.py` (one load as arm O of task 1513, then the arms in order
+  served, served2, float, o-served, o-float, ov64, hoststitch, gather, nopack, nobeside, neighbor, hifi4; each arm
+  decoded twice; a kept arm has `<arm>.json`), `run1546.sh`, `chain1546.sh` (2 jobs at most), `blx04-submit.sh`.
+  CPU-only checks passed: `run1546.sh O check ...` and `T1546_COLLECT=1 run1546.sh O 570 ...`.
+- Chain `O` launched 18:17 EST with `ttp detach chain1546` (run 5855): blx04 broker job 256 (O.1).
+  Chain files here: `O.log`, `O.results`, `O.state`, `O.done` (rc when the chain ends).
+  Finish check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5855/chain1546.rc`.
+- Output: `/home/smarton/fasth3/data/t1546/out/O/` (`<arm>.yuv` 107 frames planar yuv420 1344x768, or
+  `<arm>.f32.npy` float RGB (1,3,107,768,1344) in [-1,1]; `<arm>.json`, `arms.jsonl`, `setup.jsonl`, `run.log`).
+- If the job kept only part of the plan (exit 7) the chain submits job 2 for the rest: then no job is left for a
+  combined arm (the spec's cap is 2 jobs).
+- Next: `post1546.sh` (encodes, host-side splits of the float arm, difference videos, crops) and `table1546.py`
+  (flick text/leaves frames 24-106, Laplacian variance of the text window, mean luma; verdicts by RULE-1546.txt),
+  everything under `/home/smarton/fasth3/private/mystic-ref/decode/`; then the stop check and the hand-off.
