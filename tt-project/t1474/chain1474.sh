@@ -26,14 +26,15 @@ echo $$ > $PIDF
 # and O and the 4 s twins.
 CAP=${T1474_CAP:-24}
 case $LABEL in
-flashd*|flashp*|flashx*|flashv*|flashld*|flashlp*|flashlv*|flashlt*|flashbv*) SHA=${T1474_SHA:?the head the job runs}; RUN=run1474.sh; TREE="Flash port head" ;;
+flashd*|flashp*|flashx*|flashv*|flashld*|flashlp*|flashlv*|flashlt*|flashlf*|flashbv*) SHA=${T1474_SHA:?the head the job runs}; RUN=run1474.sh; TREE="Flash port head" ;;
 *) echo "unknown label $LABEL"; exit 2 ;;
 esac
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1
 FAIL=0; nostart=0; FAULTS='fell off the PCIe bus|did NOT come back|did NOT verify healthy|power.cycl'
-trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
+# A driver ended from outside (a reboot, a kill) before its last line leaves 75, never a clean 0.
+ENDED=0; trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; [ $rc != 0 ] || [ $ENDED = 1 ] || rc=75; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
 state() { echo "$(ls $R/out/$LABEL/*.json 2>/dev/null | grep -c . || true) clips kept under $LABEL"; }
@@ -125,4 +126,5 @@ while :; do
   fi
   FAIL=1; say "job $CHAIN_JOB_ID ended ${CHAIN_JOB_EXIT:-unsubmitted}: chain stops, no retry"; break
 done
+ENDED=1
 say "chain done fail=$FAIL jobs=$(ran): $(state)"

@@ -15,6 +15,8 @@
 #   flashlv*  arm LV: arm LD with the author's mechanism on the traced path (T1474_VSA=0.9)
 #   flashlt*  arm LT: arm D with the author's mechanism (T1474_VSA=0.9) and a rung every 512 rows (T1474_LADDER=fit512),
 #             so each cell pads to the shortest length its VSA tiles fit, as the author's branch does
+#   flashlf*  arm LF: arm D with a rung every 512 rows (T1474_LADDER=fit512): the dense port at the author's padded
+#             lengths at every clip length (at 10 s the same three lengths as arm LD)
 #   flashbv*  arm BV: arm D with the author's mechanism on the traced path (T1474_VSA=0.9), the ladder as it is
 # Set for every clip alike: MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 (no warm-up runs anyway). Host load (uptime) is
 # printed at the start and the end of the job and kept in <out>/load.txt.
@@ -59,6 +61,7 @@ flashld*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_LADDER=${T1474_RU
 flashlp*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=1 T1474_LADDER=${T1474_RUNGS:-73728,75776,77824} ;;
 flashlv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 T1474_LADDER=${T1474_RUNGS:-73728,75776,77824} ;;
 flashlt*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 T1474_LADDER=fit512 ;;
+flashlf*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_LADDER=fit512 ;;
 flashbv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
