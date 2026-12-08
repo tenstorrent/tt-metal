@@ -1,0 +1,1 @@
+{"event":"stage","stage":"design","status":"end","summary":"banded window attention, 4 streams (kv group x head half), ring core + num_links fabric cores, persistent DRAM scratch for halo/ring rows; opgraph est 97.8us (kv x5) / 84us (kv x1)","ts":"2026-12-08T13:38:12+00:00"}

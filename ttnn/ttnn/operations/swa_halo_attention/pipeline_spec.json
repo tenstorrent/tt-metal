@@ -1,0 +1,332 @@
+{
+  "spec": {
+    "name": "swa_halo_attention: sliding-window attention (window 128) of a MiMo-V2-Flash prefill sliding layer, fused with the SP halo exchange and the KV ring update, LoudBox 2x4 FABRIC_2D, SP on mesh axis 0. REFUSED by pipeline_spec.py (sharded ring tensors, 2D split, data-dependent key gather): estimated with perf/opgraph_builder.py.",
+    "hyperparams": {
+      "Hq": {
+        "value": 16,
+        "meaning": "query heads per chip (TP rank)"
+      },
+      "G": {
+        "value": 2,
+        "meaning": "kv heads per chip; q head h uses kv head h // 8"
+      },
+      "D": {
+        "value": 192,
+        "meaning": "qk head dim"
+      },
+      "Dv": {
+        "value": 128,
+        "meaning": "v head dim"
+      },
+      "R": {
+        "value": 2560,
+        "meaning": "rows per chip (chunk 5120 over SP=2, block-cyclic in 2560-row blocks)"
+      },
+      "WIN": {
+        "value": 128,
+        "meaning": "sliding window: keys k in (p-128, p]"
+      },
+      "RING": {
+        "value": 128,
+        "meaning": "ring rows per slot (row g % 128 holds position g)"
+      }
+    },
+    "math": "out[i, 128h+v] = sum_{k in (p_i-128, p_i], k<end} exp(s_k - m) V[h//8, k, v] / (sum_k exp(s_k - m) + exp(sink[h] - m)); s_k = scale * sum_d q[h, i, d] K[h//8, k, d]; m = max(max_k s_k, sink[h]); K/V of k from this chip, the SP peer, or the ring (k < start); ring rows [max(start, end-128), end) rewritten",
+    "tensors": {
+      "q": {
+        "about": "queries, RoPE applied",
+        "dir": "in",
+        "axes": [
+          "h",
+          "m",
+          "d"
+        ],
+        "shape": [
+          16,
+          2560,
+          192
+        ],
+        "dtype": "bf16",
+        "page": {
+          "bytes": 2048,
+          "is": "tile"
+        },
+        "where": "dram",
+        "banks": "interleaved",
+        "chips": {
+          "m": "mesh_y"
+        }
+      },
+      "kv": {
+        "about": "this chip's k | v rows",
+        "dir": "in",
+        "axes": [
+          "g",
+          "n",
+          "c"
+        ],
+        "shape": [
+          2,
+          2560,
+          320
+        ],
+        "dtype": "bf16",
+        "page": {
+          "bytes": 2048,
+          "is": "tile"
+        },
+        "where": "dram",
+        "banks": "interleaved",
+        "chips": {
+          "n": "mesh_y"
+        }
+      },
+      "key_ring": {
+        "about": "slot ring of keys (bf8), the same on both SP rows; in place",
+        "dir": "inout",
+        "axes": [
+          "s",
+          "g",
+          "r",
+          "d"
+        ],
+        "shape": [
+          2,
+          2,
+          128,
+          192
+        ],
+        "dtype": "bfp8_b",
+        "page": {
+          "bytes": 1088,
+          "is": "tile"
+        },
+        "where": "dram",
+        "banks": {
+          "sharded": "height",
+          "shard_shape": [
+            1,
+            1,
+            32,
+            192
+          ],
+          "cores": "dram_banks"
+        },
+        "chips": {
+          "g": "replicated"
+        }
+      },
+      "value_ring": {
+        "about": "slot ring of values (bf8); in place",
+        "dir": "inout",
+        "axes": [
+          "s",
+          "g",
+          "r",
+          "v"
+        ],
+        "shape": [
+          2,
+          2,
+          128,
+          128
+        ],
+        "dtype": "bfp8_b",
+        "page": {
+          "bytes": 1088,
+          "is": "tile"
+        },
+        "where": "dram",
+        "banks": {
+          "sharded": "height",
+          "shard_shape": [
+            1,
+            1,
+            32,
+            128
+          ],
+          "cores": "dram_banks"
+        },
+        "chips": {
+          "g": "replicated"
+        }
+      },
+      "sink": {
+        "about": "per-head sink logit",
+        "dir": "in",
+        "axes": [
+          "h",
+          "a",
+          "b"
+        ],
+        "shape": [
+          16,
+          1,
+          1
+        ],
+        "dtype": "fp32",
+        "page": {
+          "bytes": 4096,
+          "is": "tile"
+        },
+        "where": "dram",
+        "banks": "interleaved",
+        "chips": {
+          "h": "replicated"
+        }
+      },
+      "out": {
+        "about": "heads concatenated",
+        "dir": "out",
+        "axes": [
+          "m",
+          "hv"
+        ],
+        "shape": [
+          2560,
+          2048
+        ],
+        "dtype": "bf16",
+        "page": {
+          "bytes": 2048,
+          "is": "tile"
+        },
+        "where": "dram",
+        "banks": "interleaved",
+        "chips": {
+          "m": "mesh_y"
+        }
+      }
+    },
+    "constraints": {
+      "fidelity": "HiFi4",
+      "fp32_dest_acc": true,
+      "approx": false
+    },
+    "hardware": {
+      "system": "bh_loudbox",
+      "links": 2
+    },
+    "reference": {
+      "sol_ns": 57940,
+      "measured_ns": 325000,
+      "source": "eval/golden_tests/swa_halo_attention/feature_spec.py LOOSE_CASES (composite 315-335 us)"
+    }
+  },
+  "pipeline": {
+    "axes": {
+      "h": 16,
+      "m": 80,
+      "d": 6,
+      "n": 80,
+      "v": 4
+    },
+    "groups": {
+      "workers": {
+        "cores": "$cores"
+      },
+      "fabric_tx": {
+        "cores": 2
+      },
+      "ring": {
+        "cores": 1
+      }
+    },
+    "split": {
+      "m": {
+        "over": "workers",
+        "parts": 4
+      }
+    },
+    "unit": {
+      "h": 1,
+      "m": 1
+    },
+    "order": [
+      "m",
+      "h"
+    ],
+    "stages": [
+      {
+        "name": "read_kv",
+        "op": "read",
+        "tensor": "kv",
+        "on": "workers.reader"
+      },
+      {
+        "name": "read_q",
+        "op": "read",
+        "tensor": "q",
+        "on": "workers.reader"
+      },
+      {
+        "name": "qk",
+        "op": "matmul",
+        "on": "workers.math",
+        "after": [
+          "read_q",
+          "read_kv"
+        ],
+        "reduce": "d"
+      },
+      {
+        "name": "softmax_exp",
+        "op": "compute",
+        "fn": "exp",
+        "tensor": "out",
+        "on": "workers.math",
+        "after": "qk"
+      },
+      {
+        "name": "pv",
+        "op": "matmul",
+        "on": "workers.math",
+        "after": "softmax_exp",
+        "reduce": "n"
+      },
+      {
+        "name": "write_out",
+        "op": "write",
+        "tensor": "out",
+        "on": "workers.writer",
+        "after": "pv"
+      },
+      {
+        "name": "halo",
+        "op": "send",
+        "tensor": "kv",
+        "to": "workers",
+        "on": "fabric_tx.eth"
+      }
+    ],
+    "queues": {
+      "read_q->qk": {
+        "depth": 2,
+        "lives_on": "workers"
+      },
+      "pv->write_out": {
+        "depth": 2,
+        "lives_on": "workers"
+      }
+    },
+    "resident": {
+      "kv": {
+        "across": "h",
+        "lives_on": "workers"
+      }
+    },
+    "programs": 1,
+    "fabric": {
+      "axis": 0,
+      "slices": "n",
+      "rounds": "concurrent",
+      "block": 1,
+      "payload": 2048
+    }
+  },
+  "knobs": {
+    "cores": [
+      116
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "swa_halo_attention: one SP line (2 chips) of the LoudBox 2x4, FABRIC_2D, cluster_axis=0",
+  "math": "out[i, 128h:128h+128] = sum_k exp(s_k - m) v_k / (sum_k exp(s_k - m) + exp(sink_h - m)), s_k = scale q[h,i].k_k, k in (p_i-128, p_i]",
+  "shape": {"q": [16, 2560, 192], "kv": [2, 2560, 320], "key_ring": [2, 2, 128, 192], "value_ring": [2, 2, 128, 128], "out": [2560, 2048]},
+  "dtype": {"q": "bf16", "kv": "bf16", "ring": "bfp8_b", "out": "bf16"},
+  "placement": {
+    "q": "every chip: its 2560 rows x 16 heads, DRAM interleaved tiles",
+    "kv": "every chip: its own 2560 rows x 2 kv heads (k|v), DRAM interleaved tiles",
+    "ring": "every chip: the slot's 128-row bf8 ring (replicated over SP), DRAM ND-sharded",
+    "out": "every chip: [2560, 2048] bf16 DRAM interleaved"
+  },
+  "hardware": {"system": "bh_loudbox", "links": 2, "cores": 120},
+  "constraints": {"fidelity": "HiFi4", "fp32_dest_acc": true},
+  "must": {"dram_read_bytes": 38010880, "link_bytes": 983040},
+  "must_about": "per chip: q 15,728,640 + kv 3,276,800 + ring read 87,040 (bf8, both heads) - x 2 chips = 38,183,... (ring read counted in the builder as part of the ring core; must counts q + kv once per chip). link_bytes: each chip sends at most 384 rows x 2 kv heads x 640 B = 491,520 B -> 983,040 for the line.",
+  "reference": {"source": "eval/golden_tests/swa_halo_attention/feature_spec.py LOOSE_CASES (SOL 57,940 ns per chip, DRAM-bound); composite 315-335 us"}
+}
