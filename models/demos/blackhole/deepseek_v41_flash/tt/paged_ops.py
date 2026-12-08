@@ -287,14 +287,32 @@ def paged_kv_step(
     nsplit = int(
         os.environ.get("DSV41_KVSTEP_SPLIT", "1")
     )  # cores per query row (tt/paged_kernels/paged_kv_step_split.cpp); 1 = the single-core kernel
+    l4_split = int(os.environ.get("DSV41_L4_KVSPLIT", "0") or 0)
+    nsplit = l4_split or nsplit  # (a nonzero DSV41_L4_KVSPLIT overrides the split; 0 = DSV41_KVSTEP_SPLIT)
     # the cores are laid out 8 wide: the grid has 10 rows, so at most 80 cores (the old limit 120 put core rows 10..14 outside the worker grid: TT_FATAL at B=16 k=5, rows = 24, nsplit 4);
-    # a split that does not fit falls back to the next smaller one (4 -> 2 -> 1)
-    while nsplit in (4, 8) and rows * nsplit > 80:
+    # with DSV41_L4_KVSPLIT they are laid out over the whole grid width (T = 12 then fits 8 cores per row). A split that does not fit falls back to
+    # the next smaller one (8 -> 4 -> 2 -> 1)
+    gw, cap = 8, 80
+    if l4_split:
+        g = md.compute_with_storage_grid_size()
+        gw, cap = int(g.x), int(g.x) * int(g.y)
+    while nsplit in (4, 8) and rows * nsplit > cap:
         nsplit //= 2
-    if nsplit not in (2, 4, 8) or rows * nsplit > 80 or topk_out % (16 * nsplit):
+    if nsplit not in (2, 4, 8) or rows * nsplit > cap or topk_out % (16 * nsplit):
         nsplit = 1
-    cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(rows * nsplit)]
-    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    cores = [ttnn.CoreCoord(i % gw, i // gw) for i in range(rows * nsplit)]
+    # DSV41_L4_RANGES=1: one rectangle instead of one range per core (the dispatcher relays the binary once per range)
+    l4_ranges = os.environ.get("DSV41_L4_RANGES", "0") == "1"
+    # DSV41_KVSTEP_PTPREFIX=1: read only the page-table prefix up to the row's position (split kernel)
+    pt_prefix = nsplit > 1 and os.environ.get("DSV41_KVSTEP_PTPREFIX", "0") == "1"
+    # DSV41_L4_KVFAST=1: plain (not volatile) scratch pointers in the split kernel's copy / convert / index loops
+    kv_fast = nsplit > 1 and os.environ.get("DSV41_L4_KVFAST", "0") == "1"
+    if l4_ranges:
+        from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import _merged_set
+
+        core_set = _merged_set([(c.x, c.y) for c in cores])
+    else:
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
     pos_b = (rows * 4 + 63) // 64 * 64
     total = pos_b + 16384 + 16384 + (maxp * 4 + 63) // 64 * 64 + 2048 + 1024 + 1024 + topk_out * 4
     total = (total + 63) // 64 * 64
@@ -329,6 +347,7 @@ def paged_kv_step(
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_set,
         compile_time_args=ct,
+        defines=([("KVS_PT_PREFIX", "1")] if pt_prefix else []) + ([("KVS_FAST", "1")] if kv_fast else []),
         runtime_args=rt,
         common_runtime_args=[
             kv.buffer_address(),
@@ -343,7 +362,10 @@ def paged_kv_step(
         config=ttnn.ReaderConfigDescriptor(),
     )
     prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
-    prog.custom_program_hash = (0x9A6 << 40) | (hash((tuple(ct), layer_key)) & ((1 << 40) - 1))
+    key = (tuple(ct), layer_key) + (
+        (l4_ranges, pt_prefix, kv_fast, gw) if (l4_ranges or pt_prefix or kv_fast or l4_split) else ()
+    )
+    prog.custom_program_hash = (0x9A6 << 40) | (hash(key) & ((1 << 40) - 1))
     return ttnn.generic_op([kv, lat_t, pos, page_table, ids_t, pool, out], prog)
 
 

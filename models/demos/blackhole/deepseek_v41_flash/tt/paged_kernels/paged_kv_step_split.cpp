@@ -19,6 +19,16 @@
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
+// KVS_FAST: the scratch rows are plain (not volatile) pointers, so the copy / convert / index loops keep values in
+// registers; KVS_SYNC is a compiler barrier after every NoC read barrier and before every NoC write of that data.
+#ifdef KVS_FAST
+#define KVS_V
+#define KVS_SYNC() asm volatile("" ::: "memory")
+#else
+#define KVS_V volatile
+#define KVS_SYNC()
+#endif
+
 static inline uint32_t bf16_to_e4m3(uint32_t b) {
     const uint32_t sign = (b >> 8) & 0x80;
     const uint32_t e = (b >> 7) & 0xFF, m = b & 0x7F;
@@ -50,13 +60,31 @@ static inline uint32_t bf16_to_e4m3(uint32_t b) {
     return sign | v;
 }
 
+#ifdef KVS_FAST
+// bf16 exponents 121..254 (e4m3 normals and the saturating range) round to nearest even with one add over the 4
+// dropped mantissa bits; zeros, subnormals, inf / nan take the general path. Equal to bf16_to_e4m3 on all 65536 inputs.
+static inline uint32_t bf16_to_e4m3_fast(uint32_t b) {
+    const uint32_t e = (b >> 7) & 0xFF;
+    if (__builtin_expect(e - 121u < 134u, 1)) {
+        const uint32_t x = ((e - 120u) << 7) | (b & 0x7F);
+        const uint32_t v = (x + 7u + ((x >> 4) & 1u)) >> 4;
+        return ((b >> 8) & 0x80) | (v > 0x7E ? 0x7Eu : v);
+    }
+    return bf16_to_e4m3(b);
+}
+#define KVS_E4M3 bf16_to_e4m3_fast
+#else
+#define KVS_E4M3 bf16_to_e4m3
+#endif
+
 // dest words [i0, i1) of the fp8 row (4 e4m3 bytes per word) from source words [2 * i0, 2 * i1) of the bf16 row, in
 // place (disjoint regions for i0 > 0, ascending for i0 = 0)
-static inline void part_to_fp8(volatile tt_l1_ptr uint32_t* w, uint32_t i0, uint32_t i1) {
+template <typename WP>
+static inline void part_to_fp8(WP w, uint32_t i0, uint32_t i1) {
     for (uint32_t i = i0; i < i1; ++i) {
         const uint32_t a = w[2 * i], b = w[2 * i + 1];
-        w[i] = bf16_to_e4m3(a & 0xFFFF) | (bf16_to_e4m3(a >> 16) << 8) | (bf16_to_e4m3(b & 0xFFFF) << 16) |
-               (bf16_to_e4m3(b >> 16) << 24);
+        w[i] =
+            KVS_E4M3(a & 0xFFFF) | (KVS_E4M3(a >> 16) << 8) | (KVS_E4M3(b & 0xFFFF) << 16) | (KVS_E4M3(b >> 16) << 24);
     }
 }
 
@@ -116,20 +144,22 @@ void kernel_main() {
     cb.reserve_back(1);
     const uint32_t base = cb.get_write_ptr();
     volatile tt_l1_ptr int32_t* posb = reinterpret_cast<volatile tt_l1_ptr int32_t*>(base + B_POS);
-    [[maybe_unused]] volatile tt_l1_ptr uint32_t* kvb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + B_KV);
-    [[maybe_unused]] volatile tt_l1_ptr uint32_t* latb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + B_LAT);
-    [[maybe_unused]] volatile tt_l1_ptr int32_t* ptb = reinterpret_cast<volatile tt_l1_ptr int32_t*>(base + B_PT);
-    [[maybe_unused]] volatile tt_l1_ptr uint32_t* idsb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + B_IDS);
-    [[maybe_unused]] volatile tt_l1_ptr uint32_t* rowb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + B_ROW);
-    [[maybe_unused]] volatile tt_l1_ptr uint32_t* row2b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + B_ROW2);
-    volatile tt_l1_ptr uint32_t* outb = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + B_OUT);
+    [[maybe_unused]] KVS_V tt_l1_ptr uint32_t* kvb = reinterpret_cast<KVS_V tt_l1_ptr uint32_t*>(base + B_KV);
+    [[maybe_unused]] KVS_V tt_l1_ptr uint32_t* latb = reinterpret_cast<KVS_V tt_l1_ptr uint32_t*>(base + B_LAT);
+    [[maybe_unused]] KVS_V tt_l1_ptr int32_t* ptb = reinterpret_cast<KVS_V tt_l1_ptr int32_t*>(base + B_PT);
+    [[maybe_unused]] KVS_V tt_l1_ptr uint32_t* idsb = reinterpret_cast<KVS_V tt_l1_ptr uint32_t*>(base + B_IDS);
+    [[maybe_unused]] KVS_V tt_l1_ptr uint32_t* rowb = reinterpret_cast<KVS_V tt_l1_ptr uint32_t*>(base + B_ROW);
+    [[maybe_unused]] KVS_V tt_l1_ptr uint32_t* row2b = reinterpret_cast<KVS_V tt_l1_ptr uint32_t*>(base + B_ROW2);
+    KVS_V tt_l1_ptr uint32_t* outb = reinterpret_cast<KVS_V tt_l1_ptr uint32_t*>(base + B_OUT);
 
     const uint32_t user = row / NQ;
 
     noc.async_read(pos_acc, cb, ROWS * 4, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = B_POS});
+#ifndef KVS_PT_PREFIX
     if constexpr (RATIO > 0) {
         noc.async_read(pt_acc, cb, MAXP * 4, {.page_id = user, .offset_bytes = 0}, {.offset_bytes = B_PT});
     }
+#endif
     [[maybe_unused]] const uint32_t kv_r = (KV_MODE == 0) ? 0 : (row % 32);
     [[maybe_unused]] const uint32_t kv_page0 = (KV_MODE == 0) ? row * 16 : (row / 32) * 16;
     [[maybe_unused]] const uint32_t kv_off = (kv_r >= 16) ? 1024 : 0;
@@ -154,6 +184,7 @@ void kernel_main() {
     constexpr bool NEED_IDS = RATIO > 0;
     // ids row (only read when the selection is the indexer's: N > NCOMP, decided after pos is known)
     noc.async_read_barrier();
+    KVS_SYNC();
 
     const int32_t pos = posb[row];
     const bool active = pos >= 0;
@@ -168,6 +199,19 @@ void kernel_main() {
             noc.async_read(ids_acc, cb, 2048, {.page_id = row, .offset_bytes = 0}, {.offset_bytes = B_IDS});
         }
     }
+#ifdef KVS_PT_PREFIX
+    // Every page this row translates holds a token <= p, so the table prefix [0, p / PAGE_TOK] is enough; the full
+    // row is 32 KiB at a 1M max context and all cores of a user read it from one DRAM bank.
+    if constexpr (RATIO > 0) {
+        const uint32_t pt_b = ((p / PAGE_TOK + 1) * 4 + 63) / 64 * 64;
+        noc.async_read(
+            pt_acc,
+            cb,
+            pt_b < MAXP * 4 ? pt_b : MAXP * 4,
+            {.page_id = user, .offset_bytes = 0},
+            {.offset_bytes = B_PT});
+    }
+#endif
 
     // ---- 1. slice of the ring row
     if constexpr (WRITE_KV) {
@@ -182,6 +226,7 @@ void kernel_main() {
             if constexpr (POOL_FP8) {
                 part_to_fp8(rowb, part * SLICE_W, (part + 1) * SLICE_W);
             }
+            KVS_SYNC();
             noc.async_write(
                 cb,
                 pool_acc,
@@ -190,6 +235,12 @@ void kernel_main() {
                 {.page_id = ring_user + (p % RING), .offset_bytes = part * SLICE_B});
         }
     }
+#ifdef KVS_PT_PREFIX
+    if constexpr (RATIO > 0) {
+        noc.async_read_barrier();
+        KVS_SYNC();
+    }
+#endif
     // ---- 2. slice of the compressed latent row (the group-completing position only)
     if constexpr (HAS_LAT) {
         if (active && ((pos_u + 1) % RATIO == 0)) {
@@ -208,6 +259,7 @@ void kernel_main() {
                 if constexpr (POOL_FP8) {
                     part_to_fp8(row2b, part * SLICE_W, (part + 1) * SLICE_W);
                 }
+                KVS_SYNC();
                 noc.async_write(
                     cb,
                     pool_acc,
@@ -222,6 +274,7 @@ void kernel_main() {
     if constexpr (NEED_IDS) {
         if (N > NCOMP) {
             noc.async_read_barrier();
+            KVS_SYNC();
         }
     }
     const uint32_t nr = (p + 1 < WIN) ? (p + 1) : WIN;
@@ -250,6 +303,7 @@ void kernel_main() {
         }
         outb[o] = v;
     }
+    KVS_SYNC();
     noc.async_write(
         cb, out_acc, OUT_PER * 4, {.offset_bytes = B_OUT + lo * 4}, {.page_id = row, .offset_bytes = lo * 4});
     noc.async_write_barrier();
