@@ -491,7 +491,14 @@ RUN apt-get update && apt-get install -y \
     gosu \
     libgl1 \
     libsndfile1 \
+    # libmlx5, which the Mooncake store client links
+    ibverbs-providers \
     && rm -rf /var/lib/apt/lists/*
+
+# Mooncake store client for the prefill runner's media embedding store
+RUN umask 000 && \
+    uv pip install --no-cache -r models/common/multimedia_store/requirements.txt && \
+    "$PYTHON_ENV_DIR/bin/python3" -c "import mooncake.store"
 
 COPY --from=mig-client \
      /opt/tt-llm-engine/disaggregation/migration/build_RelWithDebInfo/python/ \
