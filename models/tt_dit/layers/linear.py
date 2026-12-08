@@ -771,7 +771,10 @@ class RowParallelLinear(Module):
         ):
             msg = "the fused op does not run a 2-chip Ring axis"
             raise ValueError(msg)
-        if (self.ccl_manager.axis_topology(self.mesh_axis) if topology is None else topology) != ttnn.Topology.Ring:
+        if self.ccl_manager.axis_topology(self.mesh_axis) != ttnn.Topology.Ring or topology not in (
+            None,
+            ttnn.Topology.Ring,
+        ):
             if topology is not None or num_links is not None:
                 msg = "topology / num_links override the fused op only, which is Ring only"
                 raise ValueError(msg)
