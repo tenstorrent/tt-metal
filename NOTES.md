@@ -727,3 +727,52 @@ Exact next step (the wake after `then1526b` ends):
 5. After the landing: `ttp note "landed: <sha> ..."`, `bin/fasth3-gap-row`, one note to sulphur (the commit is on
    origin/ltx-rt; sulphur keeps the off keys on Flash text requests until task 1525 has swim rows),
    `ttp obligation receipt o569`, undo #8250, close #8240 and #8160 (after BYTES.txt is read) or say why they stay.
+
+## Run 5857 (2026-12-08, from 17:50 EST): chain1526 read, GAIN PASS, the 5 s pair again, the judging
+
+chain1526 ended 17:26 EST on blx04 (all jobs on blx04's broker): off-mo 187, on-mo 196, off-sc1 205, on-sc1 214,
+ld-mo 221, ld-sc1 225, u15 229, b15 233 exit 0; u10 231 and b10 236 exit 6.
+
+GAIN PASS (`/home/smarton/fasth3/data/t1526/GAIN.txt`, DENSE.txt, RECON.txt):
+- tracking shot (mo, seeds 44/42/43): OFF (rung 111616) 28.114 / 27.912 / 27.994, mean 28.007 s; ON (rung 109568)
+  26.180 / 26.128 / 26.090, mean 26.133 s; gain 1.874 s a call. sc1 (43/44/45): OFF 27.908, ON 26.162, gain 1.746 s.
+  Dense spread: (a) 0.202 (b) 0.146 (c) 0.098 s. DENSE2 (rung 110592 as a plain rung): 26.301 (mo), 26.159 (sc1).
+- Split (scratch/recon1526.py, three-seed means, mo): steady forward 4.285 -> 3.981 s (x 6: 25.712 -> 23.888,
+  -1.824); set-up 0.090 -> 0.076; encoder 0.076 -> 0.067; denoise tail 0.024 -> 0.016; audio 0.073 -> 0.073; VAE
+  1.909 -> 1.904; residue (between the marks and after the VAE's end) 0.123 -> 0.109; sum = call_s. sc1: forwards
+  -1.801 of -1.746 (residue +0.046).
+- Host load1 during OFF mo 62-77, during ON mo 41-43 (others' builds); OFF sc1 38-44 and ON sc1 50-51 give the same
+  gain, so the load is not the gain.
+- Gap: 26.13 s against the author's table 24.58 s: 1.55 s left; his branch on blx04 27.19 s: we are 1.06 s under.
+
+Picture rows, ON against OFF (QUAL-flashon-*-vs-flashoff-*.txt; DENSE2 against OFF beside):
+- first pass (decides nothing): mo PSNR 18.62 dB, latent PCC 0.848, audio cosine 0.963 (DENSE2: 18.81, 0.851,
+  0.955); sc1 17.55 dB, 0.869, 0.987 (DENSE2: 18.38, 0.888, 0.983). ON is as far from OFF as a second dense arm.
+- mo: line 1 flicker text 13.740/13.734, leaves 15.719/15.568 HOLD; line 3 held 0/0 HOLD; line 8 hitch 1.848/1.789,
+  kept_min 0.116/0.091 HOLD; bgstab ratio_own mean 1.020 (posted).
+- sc1: line 3 held 0/0 HOLD; BACKGROUND ROW ratio_own 0.965 / 0.992 / 1.110, mean 1.022 (<= 1.10), all valid, none
+  outside, static share 0.925/0.926: HOLD.
+- line 2 PULSE: n/a on both scenes: pulse1432.py's still mask (within 3 grey levels of frame 8 at every 24th frame)
+  finds under 2000 still pixels on a text clip. Posted fixed windows, mo: 0.6586/0.5427 and 0.4189/0.2475 (per seed
+  mixed: s44 ON lower in both, s42 ON higher in both, s43 ON lower in both; DENSE2 0.6039 and 0.2034); sc1:
+  0.6184/0.6493 and 0.8297/0.7278 (DENSE2 0.7083 and 0.8351). An UNREAD line: to be told as such.
+  Whole-frame read with the tool's own series()/region(): scratch/pulsefull1526.py ->
+  `/home/smarton/fasth3/data/t1526/post/PULSE-FULL.txt` (posted; also mean Y/U/V and the largest mean-Y jump).
+- AUDIO (post/AUDIO.txt): mo LUFS -46.70 against -46.43 (-0.27 LU), clipped 0 / 0, floor -0.45 dB; sc1 +0.27 LU,
+  clipped 0 / 0, floor -0.13 dB: HOLD on both.
+- line 9 by eye: stills from the pairs and frame-step videos in `/home/smarton/fasth3/data/t1526/post/look9/`
+  (scratch/look1526.sh). Read: see below.
+- VBENCH: 0 of 18 scored, no route (17:51 and 18:00 EST: `fasth3-exabox-conn up` rc 1, `fasth3-score-bean up` rc 75).
+
+UNCHANGED (BYTES.txt of chain1526): 15 s first keyframe, 15 s first + last, 10 s first + last, 10 s text SAME head
+against base; the OFF arm of 15 s text equals the base. The 5 s text row was not compared: jobs 231 and 236 rendered
+the 5 s clip third in a process and the vocoder refused it on head and base alike (`RuntimeError: audio CCL is not
+prepared for this decoder/shape; warm before capture`, vocoder_ltx.py:497): a rig ordering fault. Base of these jobs:
+f2edeb8e48a6, the ltx-rt tip under the head; the rule names bb3645e89ac9, one commit under it (f2edeb8e48a6 drops
+an output-type check of the chroma trims: 12 lines in pipeline_minimax_h3.py and policy.py).
+chain1526b (`tt-project/t1526/chain1526b.sh`, made by scratch/mk1526b.py; root commit 950a3d1b8d7f) renders the 5 s
+clip alone in its process on head and base: detached 18:05 EST, job 250 submitted 17:56 EST behind sulphur's 248 and
+task 1543's 249. rc file `tt-project/state/runs/5857/chain1526b.rc`; it writes BYTES.txt again and RESULT-b.txt.
+
+Serving cost: the new rung's trace 26.0 MB per device; the first 15 s text call of a process 49.85 s (job 196)
+against 26.13 s warm.
