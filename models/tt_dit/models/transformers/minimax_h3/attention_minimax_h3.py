@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Collection
 
 import torch
@@ -12,7 +13,7 @@ import torch
 import ttnn
 from models.common.utility_functions import is_blackhole
 
-from ....layers.linear import ColParallelLinear
+from ....layers.linear import ColParallelLinear, RowParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
@@ -24,6 +25,7 @@ from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor, math_fidelity_from_env
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
 from .length_classes import LENGTH_CLASSES, length_class
+from .mmrs_config import pinned_mmrs_config
 from .sol_prepass import BLOCK as SOL_BLOCK
 from .sol_prepass import SolGeometry, SolPrepass, SolRouteConstants
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
@@ -44,6 +46,15 @@ DYNAMIC_RING_SDPA_CHUNKS: dict[tuple[int, int], dict[str, tuple[int, int]]] = {
 # The sparse op's smallest K piece. The piece grows with the rung so a shard never holds more than the 64 pieces the
 # op tracks.
 VSA_K_CHUNK = 256
+
+
+TO_OUT_ROW_PARALLEL_ENV = "MINIMAX_H3_TO_OUT_ROW_PARALLEL"
+
+
+def to_out_row_parallel() -> bool:
+    """Whether the DiT blocks build to_out row-parallel (off by default). That fractures its weight on the input
+    dim, so the pipeline keeps a separate weight cache for it."""
+    return os.environ.get(TO_OUT_ROW_PARALLEL_ENV, "0") == "1"
 
 
 def vsa_k_chunk_size(rows_per_device: int) -> int:
@@ -196,7 +207,14 @@ class MiniMaxH3Attention(Module):
             fsdp_mesh_axis=fsdp_mesh_axis,
             ccl_manager=ccl_manager,
         )
-        self.to_out = ColParallelLinear(
+        # Row-parallel to_out (off by default): each device multiplies its own heads by its slice of the weight and
+        # one fused matmul + reduce-scatter + addcmul sums the partials, so the attention output is never gathered.
+        self._out_mmrs_pin = None
+        if to_out_row_parallel() and is_sequence_parallel and ccl_manager.topology == ttnn.Topology.Ring:
+            self._out_mmrs_pin = pinned_mmrs_config(
+                self.inner_dim // tp_factor, hidden_size, mesh_device.compute_with_storage_grid_size()
+            )
+        self.to_out = (ColParallelLinear if self._out_mmrs_pin is None else RowParallelLinear)(
             self.inner_dim,
             hidden_size,
             bias=False,
@@ -914,6 +932,18 @@ class MiniMaxH3Attention(Module):
             spatial_1BND = ttnn.addcmul(spatial_1BND, gate_1BND, coarse_1BND)
             ttnn.deallocate(gate_1BND)
             ttnn.deallocate(coarse_1BND)
+
+        if self._out_mmrs_pin is not None:
+            # Row-parallel to_out: no gather, the partial products are summed by the fused reduce-scatter.
+            assert addcmul_residual is not None, "row-parallel to_out needs the gated residual"
+            return self.to_out.forward_fused_addcmul(
+                spatial_1BND,
+                addcmul_residual,
+                addcmul_gate,
+                compute_kernel_config=self.mm_compute_kernel_config,
+                use_persistent_buffer=False,
+                mmrs_config=self._out_mmrs_pin,
+            )
 
         # Each device holds canonical heads [d * n_local, (d+1) * n_local), so gathering on TP
         # rebuilds the full inner_dim in canonical order for to_out -- fused into the matmul when

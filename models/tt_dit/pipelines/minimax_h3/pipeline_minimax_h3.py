@@ -98,7 +98,7 @@ from ...models.transformers.minimax_h3.adaln_schedule_minimax_h3 import (
 )
 from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TILES, tilerow_remap
 from ...models.transformers.minimax_h3.agmm_config import AgmmMode
-from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
+from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables, to_out_row_parallel
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel, prompt_refine_rows
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
@@ -2057,7 +2057,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     # ------------------------------------------------------------------ denoiser
 
     def _dit_weight_mode(self) -> str:
-        return "resident_adaln_fsdp" if self.dit_fsdp else "resident_adaln"
+        mode = "resident_adaln_fsdp" if self.dit_fsdp else "resident_adaln"
+        # Row-parallel to_out fractures its weight on the input dim: never load the default layout's cache for it.
+        return f"{mode}_to_out_rp" if to_out_row_parallel() else mode
 
     def _table_floor_rungs(self) -> tuple[int, ...]:
         """The ladder rungs whose fused matmuls read the block table with its floor (`agmm_block_size`): none."""

@@ -16,6 +16,7 @@ from models.tt_dit.models.transformers.minimax_h3 import attention_minimax_h3 as
 from models.tt_dit.models.transformers.minimax_h3 import transformer_block_minimax_h3 as tb
 from models.tt_dit.models.transformers.minimax_h3 import transformer_minimax_h3 as tm
 from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode
+from models.tt_dit.models.transformers.minimax_h3.mmrs_config import pinned_mmrs_config
 from models.tt_dit.models.vae.minimax_h3 import decoder_minimax_h3 as dm
 from models.tt_dit.models.vae.minimax_h3 import vae_minimax_h3 as vm
 
@@ -23,6 +24,7 @@ SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
 FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
 QKV_FLAG = "MINIMAX_H3_QKV_MM_FIDELITY"
 AGMM_MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
+TO_OUT_RP_FLAG = "MINIMAX_H3_TO_OUT_ROW_PARALLEL"
 
 LOFI, HIFI2 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2
 TINY = dict(hidden_size=8, num_heads=4, head_dim=2)
@@ -114,6 +116,34 @@ def test_bucketed_attention_pins(monkeypatch):
     monkeypatch.setenv(AGMM_MODE_FLAG, "balanced")
     refiner = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT, is_sequence_parallel=False)
     assert refiner._qkv_pins is None and refiner._out_pins is None
+
+
+@pytest.mark.parametrize(
+    ("value", "grid", "kwargs", "row_parallel"),
+    [
+        ("1", BLACKHOLE, {}, True),
+        (None, BLACKHOLE, {}, False),
+        ("0", BLACKHOLE, {}, False),
+        ("1", (11, 10), {}, False),
+        ("1", BLACKHOLE, {"is_sequence_parallel": False}, False),
+    ],
+)
+def test_to_out_row_parallel_flag(monkeypatch, value, grid, kwargs, row_parallel):
+    """MINIMAX_H3_TO_OUT_ROW_PARALLEL=1 builds the DiT blocks' to_out row-parallel on ff2's pinned blocking and gives
+    its weights their own cache; unset, off the Blackhole grid or in the token refiner (not sequence-parallel, no
+    gated residual) to_out stays the gathered matmul."""
+    from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    monkeypatch.delenv(TO_OUT_RP_FLAG, raising=False)
+    if value is not None:
+        monkeypatch.setenv(TO_OUT_RP_FLAG, value)
+    monkeypatch.setattr(am, "RowParallelLinear", lambda *args, **kwargs: args)
+    attention = _attention(monkeypatch, grid=grid, sizes=DIT, **kwargs)
+    assert attention.to_out == ((7168, 5376) if row_parallel else None)
+    ff2_pin = pinned_mmrs_config(3584, 5376, ttnn.CoreCoord(*BLACKHOLE))
+    assert attention._out_mmrs_pin is (ff2_pin if row_parallel else None)
+    cache = MiniMaxH3Pipeline._dit_weight_mode(SimpleNamespace(dit_fsdp=False))
+    assert cache == ("resident_adaln_to_out_rp" if value == "1" else "resident_adaln")
 
 
 @pytest.mark.parametrize(

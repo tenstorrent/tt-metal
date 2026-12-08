@@ -51,6 +51,8 @@ from ....utils.matmul import FusedMMRSConfig, register_fused_mmrs_configs, resol
 # fractures it back to 1344 per device on the way out).
 _K = 3584
 _N = 5376
+# The attention's row-parallel to_out (inner_dim 7168 over TP=4), measured with ff2's pinned blocking on Blackhole.
+_K_TO_OUT = 1792
 
 # Per-M entries for the Ms that have been swept at their own shape; any other M is left
 # unregistered so `get_fused_mmrs_config` resolves it with the v2.3 rules instead. Earlier
@@ -96,9 +98,11 @@ _TILE = 32
 
 
 def pinned_mmrs_config(k: int, n: int, core_grid: ttnn.CoreCoord) -> FusedMMRSConfig | None:
-    """The M-independent fused MM+RS blocking of ff2 on the grid it was fitted for, else None (unfused path)."""
-    if (k, n) == (_K, _N):
-        return _PINNED_BLOCKINGS.get(compute_grid_key(core_grid))
+    """The M-independent fused MM+RS blocking of ff2 on the grid it was fitted for, which the row-parallel to_out
+    reuses on Blackhole, else None (unfused path)."""
+    key = compute_grid_key(core_grid)
+    if (k, n) == (_K, _N) or ((k, n) == (_K_TO_OUT, _N) and key == BLACKHOLE_COMPUTE_GRID):
+        return _PINNED_BLOCKINGS.get(key)
     return None
 
 
