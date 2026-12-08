@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
@@ -157,11 +158,11 @@ json make_node_json(const PathNode& node) {
     out["router"] = node.router_ref.has_value() ? json(manifest::router_path(*node.router_ref)) : json(nullptr);
     out["vc"] = node.vc.has_value() ? json(*node.vc) : json(nullptr);
     out["parent"] = node.parent.has_value() ? json(*node.parent) : json(nullptr);
-    out["via"] = node.via.has_value() ? json(manifest::lower_enum_name(*node.via)) : json(nullptr);
-    out["reads"] = node.reads.has_value() ? json(manifest::lower_enum_name(*node.reads)) : json(nullptr);
+    out["via"] = node.via.has_value() ? json(visualizer::lower_enum_name(*node.via)) : json(nullptr);
+    out["reads"] = node.reads.has_value() ? json(visualizer::lower_enum_name(*node.reads)) : json(nullptr);
     out["action"] = node.action;
     out["delivers"] = node.delivers;
-    out["end"] = node.end.has_value() ? json(manifest::lower_enum_name(*node.end)) : json(nullptr);
+    out["end"] = node.end.has_value() ? json(visualizer::lower_enum_name(*node.end)) : json(nullptr);
     return out;
 }
 

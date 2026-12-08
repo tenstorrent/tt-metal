@@ -23,6 +23,7 @@
 #include <enchantum/enchantum.hpp>
 #include <nlohmann/json.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_enum_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
@@ -82,7 +83,7 @@ std::optional<std::string> find_enum_name(E value) {
         if (enumerator.empty()) {
             return std::nullopt;
         }
-        return manifest::lower_name(enumerator);
+        return visualizer::lower_name(enumerator);
     }
 }
 

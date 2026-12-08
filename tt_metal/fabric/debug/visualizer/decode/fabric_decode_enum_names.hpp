@@ -13,6 +13,7 @@
 
 #include <hostdevcommon/fabric_common.h>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 
@@ -23,7 +24,7 @@ namespace tt::tt_fabric::decode {
 // an enumerator is added.
 inline std::optional<std::string> find_edm_status_name(EDMStatus status) {
 #define FABRIC_DECODE_EDM_STATUS_NAME(enumerator) \
-    case EDMStatus::enumerator: return manifest::lower_name(#enumerator)
+    case EDMStatus::enumerator: return visualizer::lower_name(#enumerator)
     switch (status) {
         FABRIC_DECODE_EDM_STATUS_NAME(STARTED);
         FABRIC_DECODE_EDM_STATUS_NAME(REMOTE_HANDSHAKE_COMPLETE);
@@ -49,7 +50,7 @@ inline std::optional<std::string> find_edm_status_name(EDMStatus status) {
 // find_edm_status_name's are.
 inline std::optional<std::string> find_erisc_sync_step_name(EriscSyncStep step) {
 #define FABRIC_DECODE_ERISC_SYNC_STEP_NAME(enumerator) \
-    case EriscSyncStep::enumerator: return manifest::lower_name(#enumerator)
+    case EriscSyncStep::enumerator: return visualizer::lower_name(#enumerator)
     switch (step) {
         FABRIC_DECODE_ERISC_SYNC_STEP_NAME(IDLE);
         FABRIC_DECODE_ERISC_SYNC_STEP_NAME(START);
