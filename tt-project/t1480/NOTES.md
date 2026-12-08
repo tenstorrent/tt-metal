@@ -35,8 +35,22 @@ job), and which start-picture hold avoids repeated frames on a pan (records). no
   Open the crops FIRST, then `python3 -I t1480/judge1480.py <rows1480.json>` (base check: job 706's first-draw hashes,
   D 10..16 at seed 44 and 6..12 at seed 43; else stop: the driver differs from serving).
 
+- Step 3 launched (21:06 PST 12-07): dry starts passed on CPU (`check`, `T1480_COLLECT=1` collect-only, `T1480_COLLECT=2`
+  plan check; look1480.py and judge1480.py read job 706's two exports as D 15 and 9 with job 706's hashes). Chain `ja`
+  runs detached (`ttp detach chain1480`, driver pid in `ja.pid`, state `ja.state`, log `ja.log`; cap 1 job, max 1 job).
+  Its submit is refused while sulphur holds blx04 (`/home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04.test-hold`,
+  sulphur task 9560, set 20:37 PST, expires 02:37 PST 12-08 unless lifted earlier): users first, the chain retries
+  every 60 s by itself and submits ONE 600 s preemptable job when the hold lifts. No job id yet.
+
 ## Next step
 
-(21:03 PST) Run the collect-only dry start (`T1480_COLLECT=1`), killscan, box health, then launch the chain:
-`ttp detach chain1480 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1480/chain1480.sh ja v1tp "$(cat tt-project/t1480/plan.txt)" - 1`
-(one 600 s preemptable job, never 1200, no second job). Then hand off `waiting` on `probe1480.sh ja`.
+(run after 5454) `bash tt-project/t1480/probe1480.sh ja` exits 0 once the chain ended and the post step ran. Then:
+1. `tail -c 1500 tt-project/t1480/ja.log`, `cat tt-project/t1480/ja.state tt-project/t1480/ja.done tt-project/t1480/ja.post.log`
+   (job id; exit 0 = all 10 clips kept; a failed job: quote its last 20 log lines and first error line).
+2. Open the crops FIRST: Read `/home/smarton/fasth3/private/head-dip/t1480/job/look-<cell>.jpg` (s44-base, s44-p1a, ...,
+   s43-p3b; 1680x640 each); the sheet to report is `look-head-f0-8.jpg` in the same folder.
+3. `python3 -I tt-project/t1480/judge1480.py /home/smarton/fasth3/private/head-dip/t1480/job/rows1480.json`.
+   Base check not met: stop and say the driver differs from serving.
+4. `ttp note "ROWS head-dip rate ..."` (at most 3 parts, each under 1,100 characters), delete the `.yuv` dumps under
+   `/home/smarton/fasth3/data/t1480/out/v1tp`, close or keep ledger entry 8148, write result.json (`message` = the chat
+   answer: rows first, the outcome per seed, then the hold recommendation of step 2: none exists). No further device job.
