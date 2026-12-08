@@ -9,6 +9,9 @@ Projects hidden states to vocabulary logits:
     Input:  [dispatch_group_size, seq_len, emb_dim]
     Output: [dispatch_group_size, TILE_SIZE, vocab_size]
 
+With ``final_logit_softcapping`` set (Mistral Large 4: 30), the logits are soft-capped,
+``cap * tanh(logits / cap)``, as HF's ``final_logit_softcapping``. None (every other model) issues no op.
+
 Two TP strategies are supported via the `is_column_parallel` flag:
 
 - is_column_parallel=True:
@@ -184,6 +187,7 @@ class TtLMHead(LightweightModule):
         is_balanced: bool = False,
         weight_cache_path: Optional[Path] = None,
         is_column_parallel: bool = False,
+        final_logit_softcapping: Optional[float] = None,
     ):
         """
         Initialize TtLMHead module.
@@ -205,6 +209,8 @@ class TtLMHead(LightweightModule):
             is_column_parallel: TP strategy. True - column-parallel (all_gather emb, output
                                 TP-sharded on vocab). False (default) - row-parallel
                                 (matmul partials + all_reduce, output TP-replicated).
+            final_logit_softcapping: The model's logit soft cap (HF ``final_logit_softcapping``): forward returns
+                                ``cap * tanh(logits / cap)``. None (default) leaves the matmul's logits as they are.
         """
         super().__init__()
         self.mesh_device = mesh_device
@@ -223,6 +229,8 @@ class TtLMHead(LightweightModule):
         self.is_balanced = is_balanced
         self.weight_cache_path = weight_cache_path
         self.is_column_parallel = is_column_parallel
+        assert final_logit_softcapping is None or final_logit_softcapping > 0, f"{final_logit_softcapping=}"
+        self.final_logit_softcapping = final_logit_softcapping
 
         logger.debug(f"Initializing TtLMHead with emb_dim={emb_dim}, vocab_size={vocab_size}")
         logger.debug(f"Mesh shape: {mesh_device.shape}, num_devices={self.num_devices}")
@@ -426,6 +434,13 @@ class TtLMHead(LightweightModule):
                 output = partial
             logger.debug(f"[TtLMHead.forward] output (after all_reduce) shape: {output.shape}")
             # output: [1, 1, TILE, vocab], SP-fractured, TP-replicated.
+
+        if self.final_logit_softcapping is not None:
+            # cap * tanh(logits / cap) in one SFPU op (Blackhole only; it rejects other arches). Elementwise, so a
+            # vocab shard is capped as the whole row would be.
+            capped = ttnn.softcap(output, self.final_logit_softcapping)
+            ttnn.deallocate(output)
+            output = capped
 
         # The target token is on SP rank device_id at row token_offset within the tile.
         return output, (device_id, token_offset)

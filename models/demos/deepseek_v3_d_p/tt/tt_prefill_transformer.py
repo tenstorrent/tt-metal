@@ -356,6 +356,8 @@ class TtPrefillTransformer(LightweightModule):
                 is_balanced=is_balanced,
                 weight_cache_path=weight_cache_path,
                 is_column_parallel=lm_head_is_column_parallel,
+                # HF's final_logit_softcapping (Mistral Large 4); absent on every other model's config.
+                final_logit_softcapping=getattr(config, "final_logit_softcapping", None),
             )
             if build_tail
             else None
