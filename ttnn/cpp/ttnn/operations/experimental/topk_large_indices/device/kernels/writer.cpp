@@ -12,8 +12,6 @@
 #include "api/tensor/noc_traits.h"
 #include "topk_large_indices_two_level.hpp"
 
-namespace {
-
 constexpr auto indices_args = TensorAccessorArgs<6>();
 // The split-row args: landing and send CBs, the two semaphores, the survivor's tiles and bytes.
 constexpr uint32_t split_args_base = indices_args.next_compile_time_args_offset();
@@ -260,8 +258,6 @@ __attribute__((noinline)) void two_level_output(
     noc.async_writes_flushed();
     indices_scratch_cb.pop_front(1);
 }
-
-}  // namespace
 
 void kernel_main() {
     const uint32_t indices_addr = get_common_arg_val<uint32_t>(topk_common_args::output_address);

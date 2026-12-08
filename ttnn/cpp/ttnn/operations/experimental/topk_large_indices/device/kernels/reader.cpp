@@ -13,8 +13,6 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "topk_large_indices_two_level.hpp"
 
-namespace {
-
 // The reader's own compile-time args, in the program factory's order.
 constexpr uint32_t cb_in = get_compile_time_arg_val(0);
 constexpr uint32_t chunk_bytes = get_compile_time_arg_val(1);
@@ -419,8 +417,6 @@ FORCE_INLINE void two_level_run(
     }
     two_level_announce(item_end, 0);
 }
-
-}  // namespace
 
 void kernel_main() {
     const uint32_t src_addr = get_common_arg_val<uint32_t>(topk_common_args::input_address);
