@@ -78,6 +78,7 @@ from helpers.test_variant_parameters import (
     SFPU_POWER_ITERATIVE_EXPONENT,
     SFPU_RELU_MAX_INT_THRESHOLD,
     SFPU_RELU_MIN_INT_THRESHOLD,
+    SFPU_TEST_ITERATIONS,
     SFPU_UNARY_MAX_MIN_SCALAR,
     SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE,
     TEST_FACE_DIMS,
@@ -779,8 +780,9 @@ def prepare_comp_inputs(
         signs = torch.where(src_B_float < src_B_float.median(), -1, 1)
         values = (src_A.to(torch.int64) % big) * signs
 
+        seeds = [0, 1, -1, big, -big, 2]
         flat = values.flatten()
-        for i, seed in enumerate([0, 1, -1, big, -big, 2]):
+        for i, seed in enumerate(seeds):
             if i < flat.numel():
                 flat[i] = seed
         return flat.reshape(values.shape).to(input_torch_format)
@@ -1921,6 +1923,7 @@ def run_eltwise_unary_sfpu_quasar(
     power_iterative_runtime=False,
     zero_comp_edges=False,
     int32_case=None,
+    sfpu_iterations=None,
 ):
     """Shared unary SFPU runner for the functional and perf tests.
 
@@ -1932,6 +1935,7 @@ def run_eltwise_unary_sfpu_quasar(
     *zero_comp_edges* swaps it for prepare_zero_comp_edge_inputs and the golden for zero_comp_expected.
     *int32_case* (an :class:`Int32TwosComplementCase`) supplies the stimuli, kernel parameters
     and exact integer reference of a two's-complement Int32 run.
+    *sfpu_iterations* runs that many SFPU iterations per face; the elements past them must come back unchanged.
     """
     if format_variant is None:
         format_variant = resolve_quasar_sfpu_variant(mathop, formats, dest_acc)
@@ -1969,6 +1973,10 @@ def run_eltwise_unary_sfpu_quasar(
         spec_A=spec,
         spec_B=spec,
     )
+
+    if int32_case is not None and int32_case.plant_int_min:
+        face_size = src_A.numel() // (tile_cnt_A * MAX_NUM_FACES)
+        src_A.view(-1, face_size)[:, len(int32_case.values)] = _INT32_MIN
 
     if is_typecast:
         src_A = _prepare_typecast_input(
@@ -2054,6 +2062,15 @@ def run_eltwise_unary_sfpu_quasar(
                     op_res, dtype=format_dict[formats.output_format]
                 )
 
+    if sfpu_iterations is not None:
+        untouched = _untouched_by_iterations(src_A.numel(), sfpu_iterations)
+        if not is_perf:
+            golden_tensor = torch.where(
+                untouched.reshape(golden_tensor.shape),
+                src_A.reshape(golden_tensor.shape).to(golden_tensor.dtype),
+                golden_tensor,
+            )
+
     is_layout_sensitive = mathop in LAYOUT_SENSITIVE_OPS
     device_src_A = (
         get_golden_generator(TilizeGolden)(
@@ -2114,6 +2131,11 @@ def run_eltwise_unary_sfpu_quasar(
             ),
             *([INP_FLOAT32()] if _erf_fp32_table(mathop, formats) else []),
             *(int32_case.templates if int32_case is not None else []),
+            *(
+                [SFPU_TEST_ITERATIONS(sfpu_iterations)]
+                if sfpu_iterations is not None
+                else []
+            ),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -2174,6 +2196,12 @@ def run_eltwise_unary_sfpu_quasar(
         res_tensor,
         formats.output_format,
     ), "Assert against golden failed"
+
+    if sfpu_iterations is not None:
+        kept = res_tensor.flatten()[untouched]
+        assert torch.equal(
+            kept, src_A.flatten()[untouched].to(kept.dtype)
+        ), f"elements past {sfpu_iterations} SFPU iterations changed"
 
     if mathop in INVERSE_TRIG_OPS:
         assert_inverse_trig_result(
@@ -2293,6 +2321,15 @@ def run_eltwise_unary_sfpu_quasar(
         ), "softplus flushed the negative tail to 0"
 
 
+def _untouched_by_iterations(numel: int, sfpu_iterations: int) -> torch.Tensor:
+    """Elements that *sfpu_iterations* SFPU steps per face leave alone. Step t covers face rows
+    4 * (t // 2) to 4 * (t // 2) + 3, the even columns for even t and the odd ones for odd t.
+    """
+    face_offset = torch.arange(numel) % FACE_ELEMS
+    row, col = face_offset // FACE_C_DIM, face_offset % FACE_C_DIM
+    return 2 * (row // 4) + col % 2 >= sfpu_iterations
+
+
 def _dest_depth_variants(mathop) -> List[QuasarSfpuVariant]:
     """Same-format routes of *mathop*: the resolved Unpack-to-Dest ones plus the FPU datacopy ones."""
     same_formats = [
@@ -2361,6 +2398,37 @@ def test_eltwise_unary_sfpu_quasar(
         approx_mode,
         input_dimensions,
         dest_sync,
+    )
+
+
+# Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
+# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
+SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
+    formats=_float_formats_for_mathop,
+    dest_acc=_dest_acc_for_mathop_formats,
+    sfpu_iterations=SFPU_TAIL_ITERATIONS,
+    input_dimensions=runtime([[32, 32]]),
+)
+def test_eltwise_unary_sfpu_tail_iterations_quasar(
+    mathop,
+    formats,
+    dest_acc,
+    sfpu_iterations,
+    input_dimensions,
+):
+    """Fewer SFPU iterations than a face holds: only the elements of the first *sfpu_iterations* steps change."""
+    run_eltwise_unary_sfpu_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        ApproximationMode.No,
+        input_dimensions,
+        sfpu_iterations=sfpu_iterations,
     )
 
 
@@ -2537,10 +2605,13 @@ def test_unary_max_min_scalar_quasar(
 
 
 # Two's-complement Int32 entry points of float ops: negative_tile_int32, relu_tile_int32,
-# relu_min/relu_max_tile_int32 and clamp_tile_int32. The fuser stages Int32 in L1 as sign-magnitude,
-# so their negative inputs and results are only reachable here. Each golden is an exact integer
-# reference, so a wrong compare shows up as a wrong value rather than a tolerance miss.
+# relu_min/relu_max_tile_int32 and clamp_tile_int32, plus the six comparison-to-zero ones
+# ({eqz,nez,ltz,gtz,lez,gez}_tile_int32). The fuser and the comp sweep stage Int32 in L1 as
+# sign-magnitude, so their two's-complement negative inputs and results are only reachable here.
+# Each golden is an exact integer reference, so a wrong compare shows up as a wrong value rather
+# than a tolerance miss.
 _INT32_MAX = 2**31 - 1
+_INT32_MIN = -(2**31)
 
 
 @dataclass(frozen=True)
@@ -2552,13 +2623,15 @@ class Int32TwosComplementCase:
     values: tuple
     reference: object
     templates: tuple = ()
+    # StimuliSpec clamps Int32 at INT_MIN + 1, so the runner writes INT_MIN after *values* in each face.
+    plant_int_min: bool = False
 
     def __str__(self) -> str:
         return self.name
 
 
 def _int32_straddle(*centres: int) -> tuple:
-    """Values straddling each centre, plus both ends of int32 (INT_MIN is not stageable)."""
+    """Values straddling each centre, plus both ends of int32 (INT_MIN only via plant_int_min)."""
     offsets = (-1000, -100, -10, -2, -1, 0, 1, 2, 10, 100, 1000)
     candidates = [c + d for c in centres for d in offsets] + [-_INT32_MAX, _INT32_MAX]
     return tuple(sorted({v for v in candidates if -_INT32_MAX <= v <= _INT32_MAX}))
@@ -2576,6 +2649,17 @@ _CLAMP_INT32_BOUNDS = (
     (5, 100000),
     (-_INT32_MAX, _INT32_MAX),
     (10, -10),
+)
+
+
+# INT_MIN is the word a sign-magnitude reader takes for -0: nonzero and negative here.
+_INT32_ZERO_COMP_REFERENCES = (
+    ("eqz", MathOperation.EqualZero, lambda x: int(x == 0)),
+    ("nez", MathOperation.NotEqualZero, lambda x: int(x != 0)),
+    ("ltz", MathOperation.LessThanZero, lambda x: int(x < 0)),
+    ("gtz", MathOperation.GreaterThanZero, lambda x: int(x > 0)),
+    ("lez", MathOperation.LessThanEqualZero, lambda x: int(x <= 0)),
+    ("gez", MathOperation.GreaterThanEqualZero, lambda x: int(x >= 0)),
 )
 
 
@@ -2622,6 +2706,16 @@ def _int32_twos_complement_cases() -> List[Int32TwosComplementCase]:
                 _int32_straddle(lo, hi, 0),
                 lambda x, lo=lo, hi=hi: min(max(x, lo), hi),
                 (SFPU_CLAMP_INT32_BOUNDS(lo, hi),),
+            )
+        )
+    for name, mathop, reference in _INT32_ZERO_COMP_REFERENCES:
+        cases.append(
+            Int32TwosComplementCase(
+                name,
+                mathop,
+                _int32_straddle(0),
+                reference,
+                plant_int_min=True,
             )
         )
     return cases

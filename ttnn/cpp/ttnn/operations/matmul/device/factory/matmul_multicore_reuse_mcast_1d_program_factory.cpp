@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -3522,6 +3523,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     const DFBSpecName INTERM0_ALIAS_DFB{"intermed0_reload_alias"};
     const DFBSpecName BIAS_DFB{"bias"};
     const DFBSpecName IN0_TRANSPOSED_DFB{"in0_transposed"};
+    const DFBSpecName BATCH_VALID_DFB{"batch_valid"};
 
     const ScratchpadSpecName SPARSITY_IN0_SCRATCH{"sparsity_in0"};
     const ScratchpadSpecName SPARSITY_IN1_SCRATCH{"sparsity_in1"};
@@ -3549,8 +3551,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // the bias add keeps reading the partials buffer via SrcA. The alias is handed to the compute
     // kernel as the MM_PARTIALS_RELOAD_ALIAS define plus its own binding, which selects the alias
     // reload path there. Without bias the reload reads the partials buffer and the flag is set on it.
-    const bool bias_reload_alias =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && bias_tensor.has_value();
+    // Quasar's buffers cannot move the alias's read pointer, so with a fused bias the reload stays on SrcA there
+    // (#67010).
+    const bool reload_partials_to_dest = fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 &&
+                                         !(device.arch() == tt::ARCH::QUASAR && bias_tensor.has_value());
+    const bool bias_reload_alias = reload_partials_to_dest && bias_tensor.has_value();
 
     // ------------------------------------------------------------------
     // Defines
@@ -3564,6 +3569,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     if (use_sparsity) {
         mm_kernel_in0_sender_writer_defines["SPARSITY"] = "1";
         mm_kernel_in1_sender_writer_defines["SPARSITY"] = "1";
+    }
+    // With get_batch_from_reader, each in0 kernel tells the compute kernel on its node, batch by batch,
+    // whether to skip the batch. Quasar has no mailbox from data movement cores to compute, so there the
+    // flags go through the batch_valid buffer (as in the sparse matmul factory).
+    const bool use_batch_valid_dfb =
+        use_sparsity && sparsity->get_batch_from_reader && device.arch() == tt::ARCH::QUASAR;
+    if (use_batch_valid_dfb) {
+        mm_kernel_in0_sender_writer_defines["BATCH_VALID_DFB"] = "1";
+        mm_kernel_defines["BATCH_VALID_DFB"] = "1";
     }
     if (bias_tensor.has_value()) {
         mm_kernel_defines["FUSE_BIAS"] = "1";
@@ -3826,6 +3840,17 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         });
     }
 
+    if (use_batch_valid_dfb) {
+        // One 16-bit flag per entry, read by compute with read_tile_value and never unpacked (Quasar has
+        // RawUInt16 but not UInt16). Two entries let an in0 kernel run a batch ahead of compute.
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = BATCH_VALID_DFB,
+            .entry_size = tt::tt_metal::hal::get_l1_alignment(),
+            .num_entries = 2,
+            .data_format_metadata = tt::DataFormat::RawUInt16,
+        });
+    }
+
     // The mask page, one copy per kernel that scans it. The in0 sender and the in1 sender/writer
     // share a node and each re-reads the mask pages on its own schedule, so each gets its own copy,
     // which it fills and reads itself. No kernel exchanges FIFO credits on a copy, so each copy is a
@@ -4028,6 +4053,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         };
 
     kernels.push_back(make_in0_sender_spec(IN0_SENDER, true, IN0_DFB));
+    // Only with sparsity, whose in0 is interleaved, so no no-work sender exists to bind it.
+    if (use_batch_valid_dfb) {
+        kernels.back().dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = BATCH_VALID_DFB,
+            .accessor_name = "batch_valid",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+    }
 
     // Both no-work senders work the relay buffer, not in0 (see its declaration above).
     if (has_in0_no_work_in_receiver_kernel) {
@@ -4064,6 +4097,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 },
             .hw_config = in0_sender_hw_config,
         });
+        if (use_batch_valid_dfb) {
+            kernels.back().compiler_options.defines["BATCH_VALID_DFB"] = "1";
+            kernels.back().dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = BATCH_VALID_DFB,
+                .accessor_name = "batch_valid",
+                .endpoint_type = DFBEndpointType::PRODUCER,
+            });
+        }
     }
 
     // ---- in1 sender / output writer --------------------------------------
@@ -4199,7 +4240,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         // below: add a Float32 buffer to the compute kernel and it needs one here too.
         if (fp32_dest_acc_en) {
             const DFBSpecName marked = bias_reload_alias ? INTERM0_ALIAS_DFB : INTERM0_DFB;
-            const bool mark = interm0_data_format == tt::DataFormat::Float32;
+            const bool mark = reload_partials_to_dest;
             auto add_if_float32 = [&](const DFBSpecName& name, tt::DataFormat fmt) {
                 if (fmt != tt::DataFormat::Float32) {
                     return;
@@ -4281,6 +4322,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
             compute_dfb_bindings.push_back(DFBBinding{
                 .dfb_spec_name = IN0_TRANSPOSED_DFB,
                 .accessor_name = "in0_transposed",
+                .endpoint_type = DFBEndpointType::CONSUMER,
+            });
+        }
+
+        if (use_batch_valid_dfb) {
+            compute_dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = BATCH_VALID_DFB,
+                .accessor_name = "batch_valid",
                 .endpoint_type = DFBEndpointType::CONSUMER,
             });
         }

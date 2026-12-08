@@ -76,7 +76,8 @@
   category: reduction
 
 - name: ttnn nightly experimental tests (wormhole)
-  # This row and the two blackhole experimental rows below run the whole experimental/ tree - 81
+  # This row and the two blackhole experimental rows below run the whole experimental/ tree
+  # plus tests/ttnn/integration_tests/kda - 81
   # test files from 27 authors - as a single pytest invocation. Under -x that makes them one
   # failure domain: the first failure in collection order silences every file after it, whoever
   # owns it. They use --maxfail instead, which still bails out of a cascade (a wedged device
@@ -89,7 +90,8 @@
   # test_moe_grouped_topk hangs on Wormhole (TODO: file issue + restore). Exclude on WH only.
   # Ignore experimental/fft: WH-B0 only, needs a dedicated per-file job; registering that
   # job requires a time_budget.yaml bump that fork PRs cannot land.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --maxfail=10 --continue-on-collection-errors -v -k "not performance and not test_moe_grouped_topk" -m "not requires_host_iommu" --timeout=600'
+  # test_kda_test_utils.py runs on this wormhole row only.
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --maxfail=10 --continue-on-collection-errors -v -k "not performance and not test_moe_grouped_topk" -m "not requires_host_iommu" --timeout=600'
   skus:
     wh_n150_civ2:
       timeout: 65
@@ -102,7 +104,7 @@
 
 - name: ttnn nightly experimental tests (blackhole)
   # Host-IOMMU tests are selected by the viommu job below and excluded from these non-IOMMU SKUs.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/integration_tests/kda/test_kda_test_utils.py --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
   skus:
     bh_p100:
       timeout: 60
@@ -137,7 +139,9 @@
     pytest \
       tests/ttnn/nightly/unit_tests/operations/data_movement \
       tests/ttnn/nightly/unit_tests/operations/experimental \
+      tests/ttnn/integration_tests/kda \
       --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft \
+      --ignore=tests/ttnn/integration_tests/kda/test_kda_test_utils.py \
       tests/ttnn/nightly/unit_tests/operations/sdpa \
       -m requires_host_iommu --maxfail=10 --continue-on-collection-errors -v --timeout=600
   skus:
@@ -488,7 +492,7 @@
   category: ccl
 
 - name: BH Galaxy CCL tests
-  cmd: pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly
+  cmd: pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly tests/ttnn/integration_tests/wan2_2/test_all_gather_minimal_matmul_variable_chunks_bh.py
   skus:
     bh_galaxy:
       timeout: 40
@@ -581,7 +585,7 @@
   category: fused
 
 - name: ttnn reduce group
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/reduce -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/reduce tests/ttnn/integration_tests/sampling/test_tiebreak_input_adjust.py -xv -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 45
@@ -653,8 +657,8 @@
     # DS_PREFILL_REUSE_MODEL=1 keeps one mesh open across cases (not for the perf gate: its targets were taken without).
     DS_PREFILL_REUSE_MODEL=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py -vvv --tb=short -k "kimi_k3_1 and 2x4" || exit $?
     DS_PREFILL_REUSE_MODEL=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -vvv --tb=short -k kimi_k3_1 || exit $?
-    LOGURU_LEVEL=ERROR TT_METAL_SHM_TRACKING_DISABLED=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k kimi_k3_1 -vvv --tb=short || exit $?
-    LOGURU_LEVEL=ERROR TT_METAL_SHM_TRACKING_DISABLED=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k glm_5_3 -vvv --tb=short || exit $?
+    LOGURU_LEVEL=ERROR pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k kimi_k3_1 -vvv --tb=short || exit $?
+    LOGURU_LEVEL=ERROR pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k glm_5_3 -vvv --tb=short || exit $?
     exit $exit_code
   # The D2DStreamServiceTest gtest negative tests log the TT_FATALs they provoke, unmarked.
   ai_summary:

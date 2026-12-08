@@ -124,6 +124,12 @@ pytest models/experimental/ops/quasar/tests/oft_ops/ -m emulator -v
 
   With no switch set, those cases are expected failures on Quasar. The switches also apply on
   Wormhole / Blackhole.
+- uint32 on Quasar: Quasar has no uint32 format either. With `TTNN_GRAPH_OPS_UINT32_AS_INT32=1`,
+  `test_typecast.py` and `test_cumsum.py` run their uint32 tensors as int32. The tests keep every
+  value below 2^31, so the answers are the same. With the switch unset, those cases are expected
+  failures on Quasar. Like the bfloat8_b switches, it also applies on Wormhole / Blackhole. The
+  typecast cases (and the integral-image chain) stay expected failures on Quasar until the Quasar
+  typecast copy is on Metal 2.0 (#68472).
 
 ## Conventions
 

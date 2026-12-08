@@ -8,6 +8,7 @@ on a galaxy, the K and V a forward with images writes.
 Run: pytest models/demos/minimax_m3/tests/unit/test_media_splice_vs_ref.py
 """
 
+from collections import Counter
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,7 +17,7 @@ import torch
 import torch.nn.functional as F
 
 import ttnn
-from models.common.multimedia_store.reader import FetchRequest, Missing
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.media.plan import plan_media_splice, table_height
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers
@@ -54,7 +55,15 @@ class Store:
         return bytes(buf)
 
     def fetch_batch(self, requests) -> list:
-        return [memoryview(self.values[FetchRequest(*r).media_key]) for r in requests]
+        """Missing in place of each key it does not hold, as the store does."""
+        out = []
+        for media_key, offset, length in (FetchRequest(*r) for r in requests):
+            if media_key not in self.values:
+                out.append(Missing(media_key.hex()))
+                continue
+            value = memoryview(self.values[media_key])[offset:]
+            out.append(value if length == -1 else value[:length])
+        return out
 
 
 class SharedBufferStore(Store):
@@ -69,8 +78,10 @@ class SharedBufferStore(Store):
         self.calls += 1
         self.buf[:] = bytes(len(self.buf))
         views, at = [], 0
-        for r in requests:
-            value = self.values[FetchRequest(*r).media_key]
+        for value in super().fetch_batch(requests):
+            if isinstance(value, Exception):
+                views.append(value)
+                continue
             self.buf[at : at + len(value)] = value
             views.append(memoryview(self.buf)[at : at + len(value)])
             at += len(value)
@@ -91,6 +102,8 @@ def runtime_with(store, *, sp, chunk_size, mesh_shape, mesh_device=None, hidden=
         mesh_device=mesh_device,
         model=SimpleNamespace(embedding=SimpleNamespace(shard_vocab_on_sp=shard_vocab_on_sp)),
         _media_splice_buffers=None,
+        _chunk_failure_sink=None,
+        media_failures=Counter(),
     )
 
 
@@ -407,6 +420,107 @@ def test_warm_media_reaches_packed_forwards(monkeypatch, shard_vocab_on_sp):
     runtime._media_splice_buffers = SimpleNamespace(release_tables=lambda: None)
     TtPrefillRuntime._warm_media(runtime, chunk, n_chunks)
     assert heights[-1] == table_height(n_chunks * chunk // sp + 1)
+
+
+class RejectingStore(Store):
+    """Returns `error` for each request naming `rejected`, as the store does for a key it cannot use (ValueError) or
+    read (StoreUnavailable, e.g. a value with several replicas)."""
+
+    def __init__(self, embs: dict, rejected: bytes, error: Exception):
+        super().__init__(embs)
+        self.rejected, self.error = rejected, error
+
+    def fetch_batch(self, requests) -> list:
+        got = super().fetch_batch(requests)
+        return [self.error if FetchRequest(*r).media_key == self.rejected else g for r, g in zip(requests, got)]
+
+
+@pytest.mark.parametrize("bad", ["missing", "wrong_size", "corrupt_value", "rejected_key", "unreadable_key"])
+def test_bad_media_fails_only_its_chunk(bad):
+    """A packed forward of two slots: the chunk with two images that cannot be served is reported once through the
+    failure sink, by its slot and range, and the other slot's image is still spliced."""
+    sp, chunk = 2, 128
+    good, other = bytes([1]) * 32, bytes([2]) * 32
+    embs = {good: torch.randn(40, HIDDEN).to(torch.bfloat16)}
+    if bad == "wrong_size":
+        embs[other] = torch.randn(10, HIDDEN).to(torch.bfloat16)
+    if bad in ("corrupt_value", "rejected_key", "unreadable_key"):  # stored, unusable or unreadable
+        embs[other] = torch.randn(20, HIDDEN).to(torch.bfloat16)
+    chunks = [PrefillChunk(2, 0, chunk), PrefillChunk(5, 64, 154)]
+    refs = [MediaRef(0, 10, 50, good), MediaRef(1, 84, 104, other), MediaRef(1, 120, 140, other)]
+    errors = {
+        "rejected_key": ValueError("not valid UTF-8"),
+        "unreadable_key": StoreUnavailable("2 replicas"),
+    }
+    store = RejectingStore(embs, other, errors[bad]) if bad in errors else SharedBufferStore(embs)
+    if bad == "corrupt_value":
+        store.values[other] = bytes([7]) + store.values[other][1:]  # an unknown media kind
+    runtime = runtime_with(store, sp=sp, chunk_size=chunk, mesh_shape=(sp, 1))
+    failed, plans, order = [], [], []
+    runtime._chunk_failure_sink = SimpleNamespace(
+        chunk_failed=lambda *chunk_range: (failed.append(chunk_range), order.append("failed"))
+    )
+    runtime._media_splice_buffers = SimpleNamespace(refill=lambda plan: (plans.append(plan), order.append("refill")))
+
+    TtPrefillRuntime._media_splice(runtime, chunks, refs)
+
+    assert failed == [(5, 64, 154)]
+    assert order == ["refill", "failed"], "the report waits on the ring, so the other images are copied first"
+    want = {"missing": "Missing", "unreadable_key": "StoreUnavailable"}
+    assert runtime.media_failures == {want.get(bad, "ValueError"): 1}
+    u16 = lambda r: embs[r.media_key].view(torch.int16).numpy().view(np.uint16)
+    want = plan_media_splice(refs[:1], chunks, u16, sp, chunk // sp)
+    assert len(plans) == 1 and torch.equal(plans[0].lookup, want.lookup)
+
+
+@pytest.mark.parametrize("n_chunks", [1, 2])
+def test_a_forward_whose_every_chunk_fails_reports_them_and_splices_nothing(n_chunks):
+    """At one chunk per forward, the default, any image that cannot be served fails the whole forward's media; in a
+    packed forward every chunk is reported once."""
+    chunks = [PrefillChunk(4, 256, 300), PrefillChunk(7, 0, 90)][:n_chunks]
+    refs = [MediaRef(0, 260, 280, bytes([3]) * 32), MediaRef(1, 10, 30, bytes([4]) * 32)][:n_chunks]
+    runtime = runtime_with(Store({}), sp=2, chunk_size=128, mesh_shape=(2, 1))
+    failed = []
+    runtime._chunk_failure_sink = SimpleNamespace(chunk_failed=lambda *chunk_range: failed.append(chunk_range))
+    runtime._media_splice_buffers = SimpleNamespace(refill=lambda plan: pytest.fail("nothing is left to splice"))
+
+    assert TtPrefillRuntime._media_splice(runtime, chunks, refs) is None
+    assert failed == [(4, 256, 300), (7, 0, 90)][:n_chunks]
+
+
+def test_the_layer_completion_sink_also_takes_chunk_failures():
+    runtime, sink = SimpleNamespace(compiled=True), object()
+    TtPrefillRuntime.set_layer_completion_sink(runtime, sink)
+    assert runtime._chunk_failure_sink is sink
+
+
+class FailingStore(Store):
+    """Raises `error` for every batch, as the store does for what fails a whole batch."""
+
+    def __init__(self, error: Exception):
+        super().__init__({})
+        self.error, self.calls = error, 0
+
+    def fetch_batch(self, requests) -> list:
+        self.calls += 1
+        raise self.error
+
+
+def test_a_batch_wide_store_error_fails_every_chunk_with_media():
+    """One fetch, no retry: every chunk with media fails, each counted under the error's class, the fetch counts once
+    as batch_failed, and the chunk without media is untouched."""
+    chunks = [PrefillChunk(0, 0, CHUNK), PrefillChunk(1, 0, CHUNK), PrefillChunk(2, 0, CHUNK)]
+    refs = [MediaRef(0, 10, 40, bytes([1]) * 32), MediaRef(2, 5, 25, bytes([2]) * 32)]
+    store = FailingStore(StoreUnavailable("master is unreachable"))
+    runtime = runtime_with(store, sp=2, chunk_size=CHUNK, mesh_shape=(2, 1))
+    failed = []
+    runtime._chunk_failure_sink = SimpleNamespace(chunk_failed=lambda *chunk_range: failed.append(chunk_range))
+    runtime._media_splice_buffers = SimpleNamespace(refill=lambda plan: pytest.fail("nothing is left to splice"))
+
+    assert TtPrefillRuntime._media_splice(runtime, chunks, refs) is None
+    assert store.calls == 1
+    assert failed == [(0, 0, CHUNK), (2, 0, CHUNK)]
+    assert runtime.media_failures == {"StoreUnavailable": 2, "batch_failed": 1}
 
 
 @pytest.mark.parametrize("shard_vocab_on_sp", [True, False], ids=["vocab_sharded_2d", "by_position_1d"])

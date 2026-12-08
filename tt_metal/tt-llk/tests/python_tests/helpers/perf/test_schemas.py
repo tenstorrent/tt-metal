@@ -15,13 +15,14 @@ from this catalog.
 
 PERF_TEST_SCHEMAS = {
     "perf_bcast": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
             "broadcast_type",
             "dest_acc",
             "dest_sync",
+            "exact_col_bcast",
             "face_c_dim",
             "face_r_dim",
             "formats.input_A",
@@ -55,10 +56,11 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_bcast": "perf_bcast"},
     },
     "perf_block_max8": {
-        "version": 2,
+        "version": 4,
         "columns": [
             "calls",
             "dest_acc",
+            "dest_sync",
             "dst_index",
             "formats.input_A",
             "formats.input_B",
@@ -71,6 +73,7 @@ PERF_TEST_SCHEMAS = {
             "inject_negative_zero",
             "loop_factor",
             "marker",
+            "out_of_place",
             "tile_cnt",
             "unpack_to_dest",
             "valid_scores",
@@ -1307,7 +1310,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_topk_xl": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -1315,6 +1318,7 @@ PERF_TEST_SCHEMAS = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1345,7 +1349,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_topk_xl": "perf_topk_xl"},
     },
     "perf_topk_xl_split": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -1353,6 +1357,7 @@ PERF_TEST_SCHEMAS = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",

@@ -7,10 +7,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
-#include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
+#include "ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/noc_traits.h"
@@ -65,76 +65,60 @@ void async_read_row_to_tile(
 }
 
 void kernel_main() {
-    constexpr bool is_mcast_sender = get_compile_time_arg_val(0) == 1;
-    constexpr bool fuse_gamma = get_compile_time_arg_val(1) == 1;
-    constexpr bool fuse_beta = get_compile_time_arg_val(2) == 1;
+    constexpr bool is_mcast_sender = get_arg(args::is_mcast_sender) == 1;
 
     // Used only if negative mask is passed in kernel, i.e. if define FUSE_NEGATIVE_MASK is defined
-    constexpr uint32_t num_cols_tile_gamma_beta = get_compile_time_arg_val(3);
+    constexpr uint32_t num_cols_tile_gamma_beta = get_arg(args::num_cols_tile_gamma_beta);
 
-    constexpr uint32_t per_core_N = get_compile_time_arg_val(4);
-    constexpr uint32_t per_core_N_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t per_core_N_bytes_with_stride = get_compile_time_arg_val(6);
+    constexpr uint32_t per_core_N = get_arg(args::per_core_N);
+    constexpr uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
+    constexpr uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
 
-    constexpr uint32_t num_groups_per_core = get_compile_time_arg_val(7);
-    constexpr uint32_t num_batches_per_core = get_compile_time_arg_val(8);
-    constexpr uint32_t block_w = get_compile_time_arg_val(9);
+    constexpr uint32_t num_groups_per_core = get_arg(args::num_groups_per_core);
+    constexpr uint32_t num_batches_per_core = get_arg(args::num_batches_per_core);
+    constexpr uint32_t block_w = get_arg(args::block_w);
 
-    // compile_time_arg 10: size (unused here)
-    constexpr uint32_t reduce_factor_w = get_compile_time_arg_val(11);
-    constexpr uint32_t reduce_factor_c = get_compile_time_arg_val(12);
+    // compile time arg gamma_beta_stick_size: size (unused here)
+    constexpr uint32_t reduce_factor_w = get_arg(args::reduce_factor_w);
+    constexpr uint32_t reduce_factor_c = get_arg(args::reduce_factor_c);
 
-    constexpr auto gamma_args = TensorAccessorArgs<13>();
-    constexpr auto beta_args = TensorAccessorArgs<decltype(gamma_args)::next_compile_time_args_offset()>();
-    constexpr auto input_mask_args = TensorAccessorArgs<decltype(beta_args)::next_compile_time_args_offset()>();
-
-    const uint32_t gamma_addr = get_arg_val<uint32_t>(1);
-    const uint32_t beta_addr = get_arg_val<uint32_t>(2);
-    const uint32_t input_mask_addr = get_arg_val<uint32_t>(3);
-
-    // Used only if negative mask is passed in kernel, i.e. if define FUSE_NEGATIVE_MASK is defined
-    const uint32_t input_negative_mask_addr = get_arg_val<uint32_t>(4);
-    const uint32_t gamma_tile_start_id = get_arg_val<uint32_t>(5);
-    const uint32_t beta_tile_start_id = get_arg_val<uint32_t>(6);
-    const uint32_t input_mask_tile_start_id = get_arg_val<uint32_t>(7);
+    const uint32_t gamma_tile_start_id = get_arg(args::gamma_tile_start_id);
+    const uint32_t beta_tile_start_id = get_arg(args::beta_tile_start_id);
+    const uint32_t input_mask_tile_start_id = get_arg(args::input_mask_tile_start_id);
 
 #ifdef PAD_CORRECTION
-    // Non-tile-aligned H*W: c_7 still carries only the row-0-only column selector; the row
+    // Non-tile-aligned H*W: input_mask still carries only the row-0-only column selector; the row
     // exclusion on each batch's final row-tile is applied by the compute kernel, which composes
-    // the selector with the once-per-core c_18 rowvalid tile synthesized below. Arg 9 carries the
+    // the selector with the once-per-core rowvalid tile synthesized below. Arg 9 carries the
     // per-core valid-row count: rows_in_last_tile on the core holding a batch's final row-tile,
     // and tile_height elsewhere (an all-ones rowvalid tile, making the composition a no-op there).
-    const uint32_t rows_valid_this_core = get_arg_val<uint32_t>(9);
+    const uint32_t rows_valid_this_core = get_arg(args::rows_valid_this_core);
 #endif
-    // c_7 ships one row-0-only column-selector set per (batch, group) in every build.
+    // input_mask ships one row-0-only column-selector set per (batch, group) in every build.
     constexpr uint32_t mask_tiles_per_group = block_w;
 
-    constexpr uint32_t dfb_gamma_id = tt::CBIndex::c_5;
-    constexpr uint32_t dfb_beta_id = tt::CBIndex::c_6;
-    constexpr uint32_t dfb_out0_id = tt::CBIndex::c_16;
-    constexpr uint32_t dfb_input_mask_id = tt::CBIndex::c_7;
-    constexpr uint32_t dfb_ones_id = tt::CBIndex::c_26;
-#ifdef PAD_CORRECTION
-    constexpr uint32_t dfb_rowvalid_id = tt::CBIndex::c_18;
-#endif
-
     const Noc noc;
-    DataflowBuffer dfb_gamma(dfb_gamma_id);
-    DataflowBuffer dfb_beta(dfb_beta_id);
-    DataflowBuffer dfb_input_mask(dfb_input_mask_id);
+#ifdef FUSE_GAMMA
+    DataflowBuffer dfb_gamma(dfb::gamma);
+#endif
+#ifdef FUSE_BETA
+    DataflowBuffer dfb_beta(dfb::beta);
+#endif
+    DataflowBuffer dfb_input_mask(dfb::input_mask);
 
     const uint32_t input_mask_single_tile_size_bytes = dfb_input_mask.get_tile_size();
 
-    const auto mask = TensorAccessor(input_mask_args, input_mask_addr);
+#if !defined(MASK_SYNTHESIZE)
+    const auto mask = TensorAccessor(tensor::input_mask);
+#endif
 
 #if defined(FUSE_NEGATIVE_MASK)
-    constexpr uint32_t dfb_input_negative_mask_id = tt::CBIndex::c_14;
-    DataflowBuffer dfb_input_negative_mask(dfb_input_negative_mask_id);
+    DataflowBuffer dfb_input_negative_mask(dfb::negative_mask);
     const uint32_t input_negative_mask_single_tile_size_bytes = dfb_input_negative_mask.get_tile_size();
 
-    constexpr auto negative_mask_args =
-        TensorAccessorArgs<decltype(input_mask_args)::next_compile_time_args_offset()>();
-    const auto negative_mask_tensor_accessor = TensorAccessor(negative_mask_args, input_negative_mask_addr);
+#if !defined(NEGATIVE_MASK_SYNTHESIZE)
+    const auto negative_mask_tensor_accessor = TensorAccessor(tensor::negative_mask);
+#endif
 #endif
 
 #if defined(MASK_SYNTHESIZE) || defined(NEGATIVE_MASK_SYNTHESIZE) || defined(PAD_CORRECTION)
@@ -144,7 +128,7 @@ void kernel_main() {
     // Full group size (num_channels / num_groups, e.g. 10 for SDXL C=320,
     // num_groups=32). The row_offset wrapping recurrence mirrors
     // groupnorm_input_mask.cpp:60-72.
-    constexpr uint32_t num_channels_per_group = get_named_compile_time_arg_val("num_channels_per_group");
+    constexpr uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
     constexpr uint32_t MASK_GROUP_SIZE_MOD_TILE_W = num_channels_per_group % MASK_TILE_W;
 #endif
 
@@ -229,15 +213,14 @@ void kernel_main() {
 #endif
 
             if (i == 0 and b == 0) {
-                constexpr uint32_t dfb_in_2 = tt::CBIndex::c_2;
+                constexpr uint32_t dfb_in_2 = dfb::scaler;
 #ifdef PAD_CORRECTION
                 // Host-precomputed corrected reduce scaler: the row mask fixes the numerator,
                 // this fixes the denominator.
-                const float pad_corrected_scaler = __builtin_bit_cast(float, get_arg_val<uint32_t>(8));
-                dataflow_kernel_lib::prepare_reduce_scaler<
-                    dfb_in_2,
-                    ckernel::PoolType::AVG,
-                    ckernel::ReduceDim::REDUCE_SCALAR>(pad_corrected_scaler);
+                const float pad_corrected_scaler = __builtin_bit_cast(float, get_arg(args::pad_scaler_bits));
+                dataflow_kernel_lib::
+                    prepare_reduce_scaler<dfb_in_2, ckernel::PoolType::AVG, ckernel::ReduceDim::REDUCE_SCALAR>(
+                        pad_corrected_scaler);
 #else
                 dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
                     dfb_in_2,
@@ -247,13 +230,13 @@ void kernel_main() {
 #endif
 
                 constexpr uint32_t ones = 0x3F803F80;  // 2 packed bfloat16 into 1 uint32_t of value 1.0
-                generate_tile_with_packed_bfloat16_values(dfb_ones_id, ones);
+                generate_tile_with_packed_bfloat16_values(dfb::ones, ones);
 
 #ifdef PAD_CORRECTION
-                // Once-per-core rowvalid tile (c_18): rows < rows_valid_this_core all-ones,
-                // the rest zero. Compute composes it with the c_7 column selectors to build
+                // Once-per-core rowvalid tile: rows < rows_valid_this_core all-ones,
+                // the rest zero. Compute composes it with the input_mask column selectors to build
                 // each batch's final row-tile mask.
-                DataflowBuffer dfb_rowvalid(dfb_rowvalid_id);
+                DataflowBuffer dfb_rowvalid(dfb::rowvalid);
                 dfb_rowvalid.reserve_back(1);
                 tt::tt_metal::groupnorm::synthesize_mask_tile_full_bf16(
                     dfb_rowvalid.get_write_ptr(),
@@ -266,7 +249,7 @@ void kernel_main() {
 #endif
 
                 if constexpr (is_mcast_sender) {
-                    constexpr uint32_t dfb_in_4 = tt::CBIndex::c_4;
+                    constexpr uint32_t dfb_in_4 = dfb::scaler_global;
                     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
                         dfb_in_4,
                         ckernel::PoolType::AVG,
@@ -274,14 +257,15 @@ void kernel_main() {
                         reduce_factor_c>();
                 }
 
-                constexpr uint32_t eps_dfb_id = tt::CBIndex::c_3;
-                const uint32_t eps = get_arg_val<uint32_t>(0);
-                generate_bcast_col_scalar(CircularBuffer(eps_dfb_id), eps);
+                DataflowBuffer dfb_eps(dfb::eps);
+                const uint32_t eps = get_arg(args::eps);
+                generate_bcast_col_scalar(dfb_eps, eps);
 
-                if constexpr (fuse_gamma) {
+#ifdef FUSE_GAMMA
+                {
                     const uint32_t gamma_tile_bytes = dfb_gamma.get_tile_size();
                     const uint32_t gamma_element_bytes = gamma_tile_bytes / tt::constants::TILE_HW;
-                    const auto gamma = TensorAccessor(gamma_args, gamma_addr);
+                    const auto gamma = TensorAccessor(tensor::gamma);
 
                     dfb_gamma.reserve_back(num_cols_tile_gamma_beta);
                     uint32_t l1_write_addr_gamma = dfb_gamma.get_write_ptr();
@@ -293,11 +277,13 @@ void kernel_main() {
                     noc.async_read_barrier();
                     dfb_gamma.push_back(num_cols_tile_gamma_beta);
                 }
+#endif
 
-                if constexpr (fuse_beta) {
+#ifdef FUSE_BETA
+                {
                     const uint32_t beta_tile_bytes = dfb_beta.get_tile_size();
                     const uint32_t beta_element_bytes = beta_tile_bytes / tt::constants::TILE_HW;
-                    const auto beta = TensorAccessor(beta_args, beta_addr);
+                    const auto beta = TensorAccessor(tensor::beta);
 
                     uint32_t l1_write_addr_beta = dfb_beta.get_write_ptr();
                     dfb_beta.reserve_back(num_cols_tile_gamma_beta);
@@ -309,6 +295,7 @@ void kernel_main() {
                     noc.async_read_barrier();
                     dfb_beta.push_back(num_cols_tile_gamma_beta);
                 }
+#endif
             }
         }
     }

@@ -8,6 +8,7 @@
 
 #include "ttnn/common/queue_id.hpp"
 #include "ttnn/tensor/storage.hpp"
+#include "storage_checks.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 #include <algorithm>
@@ -22,7 +23,6 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
-#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tracy/Tracy.hpp>
 #include "ttnn/graph/graph_serialization.hpp"
@@ -80,6 +80,7 @@ TensorTopology replicated_over_mesh(const tt::tt_metal::distributed::MeshShape& 
 // is for a view whose spec places the shards where they are, but in other pages.
 std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_view_buffer(
     const Tensor& source, const TensorSpec& spec, bool shards_from_spec = false) {
+    validate_reinterpretable(source.device_storage());
     const auto& source_buffer = source.device_storage().get_mesh_buffer();
     tt::tt_metal::distributed::DeviceLocalBufferConfig config = source_buffer.device_local_config();
     if (!is_sharded(config.sharding_args.buffer_layout())) {
@@ -491,11 +492,9 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
                         input_memory_config.memory_layout());
                 });
             }
-            // Carried over by hand: the 3-arg ctor drops the allocation flags, and unlike
-            // nd_shard_spec they are not regenerated downstream. They are mutually exclusive, so at
-            // most one of these runs, and both require the L1 sharded config this still is.
-            const bool per_core =
-                tt::tt_metal::experimental::per_core_allocation::is_per_core_allocation(input_memory_config);
+            // Carried over by hand: the 3-arg ctor drops the range lockstep flag, and unlike nd_shard_spec it is
+            // not regenerated downstream. It requires the L1 sharded config this still is. A per-core allocated input
+            // needs no flag here: create_view_buffer rejects it.
             const bool range_lockstep =
                 tt::tt_metal::experimental::range_lockstep_allocation::is_range_lockstep_allocation(
                     input_memory_config);
@@ -503,9 +502,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
                 input_memory_config.memory_layout(),
                 input_memory_config.buffer_type(),
                 input_memory_config.shard_spec()};
-            if (per_core) {
-                tt::tt_metal::experimental::per_core_allocation::set_per_core_allocation(output_memory_config, true);
-            } else if (range_lockstep) {
+            if (range_lockstep) {
                 tt::tt_metal::experimental::range_lockstep_allocation::set_range_lockstep_allocation(
                     output_memory_config, true);
             }
@@ -539,12 +536,6 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
         return Tensor(std::move(view_storage));
     }
 
-    // A per-core allocated buffer has a different address on each core, and this view would take the mesh buffer's
-    // address, which it reports as 0.
-    TT_FATAL(
-        !tt::tt_metal::experimental::per_core_allocation::is_per_core_allocation(input_tensor.memory_config()),
-        "Reshaping a sharded ROW_MAJOR tensor with per-core allocation into a different last dimension is not "
-        "supported");
     auto view_mesh_buffer = ttnn::create_view_buffer(input_tensor, new_spec, /*shards_from_spec=*/true);
 
     ttnn::DeviceStorage view_storage(

@@ -370,6 +370,8 @@ struct RouterGraphInputs {
     bool on_domain_edge = false;
     std::optional<Vc2DomainInputs> vc2_domain;
     std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer;  // a link the control plane does not know
+    // per VC with eth edges here, whether they carry first-level ACKs
+    std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> first_level_ack{};
 };
 
 /*
@@ -591,6 +593,7 @@ public:
     bool on_domain_edge_ = false;
     std::optional<Vc2DomainInputs> vc2_domain_;
     std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer_;
+    std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> graph_first_level_ack_{};
 
     bool build_in_worker_connection_mode = false;
     size_t firmware_context_switch_interval = default_firmware_context_switch_interval;
