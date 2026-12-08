@@ -99,7 +99,7 @@ ttnn:
     bh_p150b_civ2_viommu: 125
     bh_p300: 60
     bh_quietbox_2: 60
-    bh_loudbox: 10
+    bh_loudbox: 3
   package_and_release:
     wh_n150_civ2: 205
     bh_p150b_civ2: 205
