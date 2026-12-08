@@ -71,6 +71,24 @@ constexpr std::uint32_t _llk_pack_untilize_pass_close_addr_mod_(const bool row_e
     return row_ends_stream ? ADDR_MOD_2 : ADDR_MOD_3;
 }
 
+// ADDR_MOD_3 also steps channel 1 Z by one tile row into L1, which ADDR_MOD_1 clears again.
+inline void _llk_pack_untilize_configure_first_tile_stream_addrmod_()
+{
+    addr_mod_pack_t {
+        .y_src = {.incr = 1, .clr = 0},
+        .y_dst = {.incr = 1, .clr = 0},
+        .z_src = {.incr = 0, .clr = 1},
+        .z_dst = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_1);
+
+    addr_mod_pack_t {
+        .z_src = {.incr = 1, .clr = 0},
+        .z_dst = {.incr = 1, .clr = 0},
+    }
+        .set(ADDR_MOD_3);
+}
+
 /*
 block_ct_dim represents the number of input tiles in a block.
 dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or smaller) tiles are packed in a single 32x32 tile region in dest.
@@ -91,14 +109,21 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @param row_ends_stream: True to close every row with Last (rows not contiguous in L1, or 32-bit Dest reads of rows of whole 16-byte units).
  * @param l1_row_step_by_cfg: True to advance the L1 destination address per row with CFGSHIFTMASK, for row strides
  *        the channel 1 Y stride field cannot hold.
+ * @param first_tile_stream: True to write the first tile of every row as its own L1 stream (Last), so that the
+ *        64-datum flush of an 8-bit output lands on the next tile, which the rest of the row then rewrites.
  * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
  */
 template <std::uint32_t block_ct_dim, bool narrow_row = false, bool dense = false, bool pace = false>
 inline void _llk_pack_untilize_mop_config_(
-    const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4, const bool row_ends_stream = true, const bool l1_row_step_by_cfg = false)
+    const std::uint32_t face_r_dim = FACE_R_DIM,
+    const std::uint32_t num_faces  = 4,
+    const bool row_ends_stream     = true,
+    const bool l1_row_step_by_cfg  = false,
+    const bool first_tile_stream   = false)
 {
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
     static_assert(!dense || (!narrow_row), "narrow_row must be false when dense");
+    LLK_ASSERT(!first_tile_stream || (!pace && !dense && block_ct_dim > 1), "first_tile_stream needs a plain row of two or more tiles");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(!dense || (num_faces == 2), "num_faces must be 2 when dense");
     /*
@@ -194,6 +219,22 @@ inline void _llk_pack_untilize_mop_config_(
         {
             tmp.set_start_op(TT_OP_DMANOP);
         }
+        if (first_tile_stream)
+        {
+            tmp.set_start_op(TT_OP_PACR(
+                p_pacr::CFG_CTXT_0,
+                p_pacr::NO_ROW_PAD_ZERO,
+                p_pacr::DST_ACCESS_STRIDED_MODE,
+                ADDR_MOD_3,
+                p_pacr::ADDR_CNT_CTXT_0,
+                0,
+                PACK_INTF_SEL,
+                0,
+                0,
+                p_pacr::NO_CTXT_CTRL,
+                0,
+                1));
+        }
 
         tmp.program();
     };
@@ -204,7 +245,7 @@ inline void _llk_pack_untilize_mop_config_(
     }
     else
     {
-        ckernel::ckernel_template tmp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pacr_op);
+        ckernel::ckernel_template tmp(MOP_OUTER_LOOP, first_tile_stream ? MOP_INNER_LOOP - 1 : MOP_INNER_LOOP, pacr_op);
         program_mop(tmp);
     }
 }
@@ -411,10 +452,12 @@ inline void _llk_pack_untilize_init_sized_(
     constexpr bool l1_rows_contiguous = (full_ct_dim == block_ct_dim);
     // An 8-bit output reaches L1 in 64-datum units: a flush pads a shorter stream with zeros up to the unit.
     // A stream starts on a 16-byte L1 boundary, so a narrow row of another byte size stays in one stream.
-    const bool src_32b          = src_size == 4;
-    const bool unaligned_narrow = narrow_row && (output_addr_offset % 16 != 0);
-    const bool row_ends_stream  = !l1_rows_contiguous || (src_32b && !dst_8bit && !src32_dst16 && !unaligned_narrow);
-    constexpr bool split_row    = narrow_row && (row_num_datums > FACE_C_DIM);
+    const bool src_32b            = src_size == 4;
+    const bool unaligned_narrow   = narrow_row && (output_addr_offset % 16 != 0);
+    const bool row_ends_stream    = !l1_rows_contiguous || (src_32b && !dst_8bit && !src32_dst16 && !unaligned_narrow);
+    constexpr bool odd_block_form = !l1_rows_contiguous && (block_ct_dim % 2 == 1) && (block_ct_dim > 1) && !narrow_row && !dense;
+    const bool first_tile_stream  = odd_block_form && dst_8bit;
+    constexpr bool split_row      = narrow_row && (row_num_datums > FACE_C_DIM);
     LLK_ASSERT(!split_row || (num_faces > 1), "a narrow row wider than a face needs the right faces");
     // The channel 1 Y stride field is 16 bits, and the packer keeps the channel 1 offset only within 256 KiB.
     const std::uint32_t rows_per_call = face_r_dim * ((num_faces > 2) ? 2 : 1);
@@ -442,12 +485,21 @@ inline void _llk_pack_untilize_init_sized_(
         }
         else
         {
-            _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg);
+            _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg, first_tile_stream);
         }
     }
     else
     {
-        _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg);
+        _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg, first_tile_stream);
+    }
+    if constexpr (odd_block_form)
+    {
+        if (first_tile_stream)
+        {
+            _llk_pack_untilize_configure_first_tile_stream_addrmod_();
+            cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_1_Zstride_RMW>(
+                (dst_datum_size != 0) ? dst_datum_size * TILE_C_DIM : SCALE_DATUM_SIZE(pack_dst_format, TILE_C_DIM));
+        }
     }
     if constexpr (!split_row)
     {
@@ -556,10 +608,12 @@ inline void _llk_pack_untilize_init_(
     constexpr bool l1_rows_contiguous = (full_ct_dim == block_ct_dim);
     // An 8-bit output reaches L1 in 64-datum units: a flush pads a shorter stream with zeros up to the unit.
     // A stream starts on a 16-byte L1 boundary, so a narrow row of another byte size stays in one stream.
-    const bool src_32b          = datum_size_in_bytes(pack_src_format) == 4;
-    const bool unaligned_narrow = narrow_row && (output_addr_offset % 16 != 0);
-    const bool row_ends_stream  = !l1_rows_contiguous || (src_32b && !IS_8BIT_FORMAT(pack_dst_format) && !unaligned_narrow);
-    constexpr bool split_row    = narrow_row && (row_num_datums > FACE_C_DIM);
+    const bool src_32b            = datum_size_in_bytes(pack_src_format) == 4;
+    const bool unaligned_narrow   = narrow_row && (output_addr_offset % 16 != 0);
+    const bool row_ends_stream    = !l1_rows_contiguous || (src_32b && !IS_8BIT_FORMAT(pack_dst_format) && !unaligned_narrow);
+    constexpr bool odd_block_form = !l1_rows_contiguous && (block_ct_dim % 2 == 1) && (block_ct_dim > 1) && !narrow_row && !dense;
+    const bool first_tile_stream  = odd_block_form && IS_8BIT_FORMAT(pack_dst_format);
+    constexpr bool split_row      = narrow_row && (row_num_datums > FACE_C_DIM);
     LLK_ASSERT(!split_row || (num_faces > 1), "a narrow row wider than a face needs the right faces");
     // The channel 1 Y stride field is 16 bits, and the packer keeps the channel 1 offset only within 256 KiB.
     const std::uint32_t rows_per_call = face_r_dim * ((num_faces > 2) ? 2 : 1);
@@ -586,12 +640,20 @@ inline void _llk_pack_untilize_init_(
         }
         else
         {
-            _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg);
+            _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg, first_tile_stream);
         }
     }
     else
     {
-        _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg);
+        _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg, first_tile_stream);
+    }
+    if constexpr (odd_block_form)
+    {
+        if (first_tile_stream)
+        {
+            _llk_pack_untilize_configure_first_tile_stream_addrmod_();
+            cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_1_Zstride_RMW>(SCALE_DATUM_SIZE(pack_dst_format, TILE_C_DIM));
+        }
     }
     if constexpr (!split_row)
     {

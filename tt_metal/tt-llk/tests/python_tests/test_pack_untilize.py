@@ -344,15 +344,6 @@ def _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim)
         pytest.skip(
             "An Fp8_e4m3 block row of one tile pads the next 32 bytes, https://github.com/tenstorrent/tt-metal/issues/59140"
         )
-    if (
-        formats.output_format == DataFormat.Fp8_e4m3
-        and block_ct_dim % 2 == 1
-        and block_ct_dim > 1
-        and block_ct_dim * 32 < input_dimensions[1]
-    ):
-        pytest.skip(
-            "An Fp8_e4m3 odd block of a wider row pads the next block, https://github.com/tenstorrent/tt-metal/issues/59140"
-        )
     test_pack_untilize(
         formats,
         dest_acc,
