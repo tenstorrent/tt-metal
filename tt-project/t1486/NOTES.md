@@ -163,3 +163,29 @@ Next step, in order: (1) read job 063's record on the box (Exit: 0, no reset lin
 skips a cell with 3 rows on file), remove chain/a2.done and chain/STOP, then
 `ttp detach chain1486 --idle-ok "waits on the yyz2-d35u08 broker" -- bash tt-project/t1486/chain1486.sh`;
 (5) hand off waiting on chain/DONE; the rows wake does rows, the ROWS note, the t1473 removal (change 8110).
+
+### Run 5713, state at 09:05 PST 12-08 (steps 1-4 above done)
+
+- Proof job 063 (q86proof1): broker `completed`, exit 0, 7.0 s, post-job gate 'device healthy; no reset needed';
+  no process of ours and no ttdev-job scope left. Hold out of run1467.sh: e586be182c02. yyz2-d26u02 has no
+  bin/job1467.sh to replace (a lane user stages the repo's file there). Box ledger entry for the wrapper: #8234.
+- Sent: reply to tt-buddy (their id for it: 4f2b60dde72c95cd; open question in it: why a power cycle after job 012,
+  a plain exit 1) and the `FIRST:` note. Obligation o569 progress recorded 08:57 PST.
+- a2's three rows moved on the box to out/t1486/author/out/dense/bench/fl2va.spoiled-q86a2r1.jsonl (local copy:
+  /home/smarton/fasth3/data/t1486/spoiled/). chain/a2.done and chain/STOP removed.
+- Chain relaunched 09:02 PST as detached job chain1486 of run 5713 (rc file state/runs/5713/chain1486.rc) for
+  a2 (tag q86a2r2), a3, pe, pp. It ends by writing chain/DONE (ok, or `failed <cell> rc N`).
+
+Next step (the rows wake), once `ttp detach --check .../state/runs/5713/chain1486.rc` passes:
+1. `tail -n 20 chain/chain.log`, `cat chain/DONE`, jobs.tsv: every cell rc 0? A cell not done: say why (its job's
+   last 20 log lines, first error line), send only that cell again (remove DONE by relaunching the chain).
+2. `ttp obligation progress o569 "<cells done>"`.
+3. Rows: author arm `python3 -I tt-project/t1486/rows1486a.py /home/smarton/fasth3/data/t1486/box/author <out>`;
+   port arm from box/port/q86{t,a,e}/*.json; clock from telem tag 14 (port cells); profiled cell box/prof/p86e/ops.csv
+   through `fasth3-cpu` with tt-project/t1497/clock1497.py and eight1497.py. Host load per cell beside each row
+   (a1 at load 23 before the 08:12 PST power cycle, pt 15-21, pa 2.5-4.8 after it): say which pairs are same-hour.
+   reconcile, gap and ab-check lines as the spec says. Rows folder /home/smarton/fasth3/private/flash/timings/quiet-box/.
+4. Note `ROWS flash timings quiet-box` (at most 2 parts, each under 1,100 characters). `ttp obligation receipt o569`.
+5. Look at /home/smarton/fasth3/data/t1473, `rm -rf /home/smarton/fasth3/data/t1473`, `ttp machines change close 8110`,
+   post the size freed. Box clean-up per ledger 8191, 8194, 8234; tell Quad the end; task 1495's hold file
+   /home/smarton/fasth3/data/t1495/hold-yyz2-d35u08 is no longer needed.
