@@ -31,7 +31,7 @@ def minimal_config() -> dict:
 
 @pytest.mark.parametrize("value", [True, "1", None, float("nan"), float("inf"), 0, -1, 0.5])
 def test_positive_int_rejects_invalid_values(value):
-    with pytest.raises(SystemExit, match="positive integer"):
+    with pytest.raises(SystemExit, match="positive integer"):  # allow-pytest.raises: root conftest is excluded
         run_sweep._positive_int(Path("test.yaml"), "slot_ms", value)
 
 
@@ -39,14 +39,14 @@ def test_positive_int_rejects_invalid_values(value):
 def test_trim_ms_rejects_invalid_values(tmp_path, value):
     config = minimal_config()
     config["trim_ms"] = value
-    with pytest.raises(SystemExit, match="trim_ms"):
+    with pytest.raises(SystemExit, match="trim_ms"):  # allow-pytest.raises: root conftest is excluded
         run_sweep.load_sweep(write_config(tmp_path, config))
 
 
 def test_naive_vs_blocked_requires_a_real_blocked_run(tmp_path):
     config = minimal_config()
     config["analyses"] = ["naive_vs_blocked"]
-    with pytest.raises(SystemExit, match="needs a blocked run"):
+    with pytest.raises(SystemExit, match="needs a blocked run"):  # allow-pytest.raises: root conftest is excluded
         run_sweep.load_sweep(write_config(tmp_path, config))
 
     config["runs"]["blocks"].append([2, 4])
@@ -54,7 +54,7 @@ def test_naive_vs_blocked_requires_a_real_blocked_run(tmp_path):
     assert any(spec.block == (2, 4) for spec in sweep.runs)
 
     config["analyses"] = [{"naive_vs_blocked": {"blocked": "matmul/regular_b3x2"}}]
-    with pytest.raises(SystemExit, match="must name a blocked run"):
+    with pytest.raises(SystemExit, match="must name a blocked run"):  # allow-pytest.raises: root conftest is excluded
         run_sweep.load_sweep(write_config(tmp_path, config))
 
 
