@@ -1,0 +1,6 @@
+ROWS blx04 chip clock (3/3), task #1497. Sizes, all estimates (time = cycles / slowest clock; assumes the cycle count stays the same at a higher clock, so upper bounds). 10 s first + last clip: 15.10 s = 6 forwards 13.46 + decode 1.29 + picture encode 0.16 + rest 0.19; target 8.0, gap 7.1.
+- All chips at 1,350 MHz: forward 2,200 -> 1,827 ms, 2.2 s a clip (gap left 4.9 s). Of it attention 251 ms a forward; task #1491's two buckets (183 + 65 = 248) are this one cost.
+- Parts: mean clock 1,350 -> 1,178: 1.6 s a clip; chips 15 and 20 below the mean: 0.64 s; those two level with the third slowest: 0.3 s.
+- 15 s: forward 4,398 -> 3,740 ms, 0.66 s a forward.
+- Earlier A/B of the clock on blx04: none on record (tasks #305 and #315 met a 900 MHz host cap on retired boxes, a different limit that logs at open).
+No change to the box is ours to make. Line for task #1486 and scripts: tt-project/t1497/NOTES.md.

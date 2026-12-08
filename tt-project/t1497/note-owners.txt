@@ -1,0 +1,14 @@
+Question: what sets the Blackhole chips' clock (AICLK) under load on blx04 (g15blx04), and is there a supported way to hold it at the busy 1350 MHz? Nothing was changed on the box and no action is asked beyond an answer.
+
+What we see (FastH3 task 1497, read-only, from the streaming profiler's rows of our own broker jobs 030 and 032 of 12-08): during a dense 32-chip H3 forward (2.2 s and 4.4 s of near-constant load) every chip's cycle counter runs at a mean of 1.12-1.21 GHz, not 1.35 (box mean 1,178 MHz in the 2.2 s forward, 1,189 in the 4.4 s one). It drops within the first 0.1-0.2 s of load, holds a level of its own per chip and rises again in light stretches; rows before the forwards read exactly 1350.00. The two slowest chips are the same in both jobs: UMD id 15 (tray 2, L8) at 1,121 and 1,148 MHz, and id 20 (tray 4, L5) at 1,124 and 1,150 MHz; the third slowest is 25 MHz above them. The 32 chips wait for each other, so the whole forward runs at the slowest chip's clock: by our estimate about 0.37 s of a 2.2 s forward against 1.35 GHz.
+
+What the records say otherwise: UMD logs "AICLK settled at 1343 MHz" at every device open; the health check's "VCORE tray N under load" lines read @1350 on 382 of 384 chip reads under its 2 s heavy chunk; no broker log line has "max-arbiter" or "throttl". No record we found holds a telemetry read of AICLK, or of the winning max arbiter (telemetry tag AICLK_ARB_MAX), taken while such a forward runs.
+
+Asks:
+1. Which firmware limit lowers AICLK here (TDC, fast TDC, TDP, board power, voltage, thermal, Doppler), and is that expected on this box at this load?
+2. Is the AICLK telemetry field a live value under load or a target? It reads 1350 where the cycle counter gives about 1.18 GHz.
+3. Is there a supported way to hold the clock under load, or to bring chips 15 and 20 level with the rest? Any such change is for the box's owners and the user to decide; we make none.
+4. Do you already record AICLK and the winning arbiter per chip under load, or could a broker job read them (get_aiclk, get_aiclk_arbitration; reads only) during a forward?
+
+Details: tt-project/t1497/NOTES.md in /home/smarton/fasth3/tt-metal (commit bf41f3b0eb27).
+[Authored by AI]

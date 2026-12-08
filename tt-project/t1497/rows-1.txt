@@ -1,0 +1,4 @@
+ROWS blx04 chip clock (1/3), task #1497, read-only, from task #1491's jobs 030 (10 s) and 032 (15 s).
+1. The 1.12-1.21 GHz is the chips' real clock. The profiler's cycle column is each chip's own counter, which follows its clock; the time beside it comes from the chip's 50 MHz reference (link sync about 1 ns). Rows before the forwards read exactly 1350.00 MHz.
+2. Idle 800 MHz; at open 1343; in Quad's 2 s health-check load 1350 (382 of 384 reads). In a dense Flash forward: box mean 1,178 MHz at 10 s (chips 1,121-1,210), 1,189 at 15 s (1,148-1,227). It drops in the first 0.1-0.2 s of load and holds a level per chip. No record holds what a chip itself reports during a forward.
+3. What sets it: the host asks for 1350; the firmware caps the clock at the lowest of its limits (current, power, voltage, heat). Which one wins here is not on record: asked tt-buddy (note 1ee6a7cf9eb562ea) and Quad (note 968a846702f4daaf).

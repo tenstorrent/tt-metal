@@ -115,3 +115,25 @@ but through the box's broker only.
    the slowest again.
 2. Notes to tt-buddy and Quad (ids here). 3. `ttp note` ROWS blx04 chip clock (3 parts max).
 4. fasth3-reconcile bucket lines; `ttp obligation progress o569`, then receipt; tp-commit --check; result.json.
+
+## State at 03:25 PST 12-08: all five cells answered, notes sent
+
+- 15 s check (job 032, forward [13399, 14524); `/home/smarton/fasth3/data/t1497/clock-15s.txt`, `start-15s.txt`):
+  chips 15 and 20 are again the two slowest (1,148.2 and 1,149.9 MHz; third 1,159.8, chip 22; mean 1,189.2,
+  max 1,226.7); columns 3 and 7 start attention 13.2 and 14.7 ms after the 24's mean from block 6 on;
+  forward ends agree to 0.11 ms (4,397.9 ms). Model: 4,397.9 x 1,148.2 = 5,049.7 M cycles; at 1,350 MHz
+  3,740 ms, 657 ms a forward less (estimate, upper bound).
+- Broker status output (`tt-device-mcp status`, read at 03:20 PST, `/home/smarton/fasth3/data/t1497/broker-status.txt`):
+  35 lines, no clock, MHz or telemetry field.
+- Earlier records of the clock: tasks 305 and 315 (blx01 and blx03, both retired) met "AICLK failed to
+  settle ... observed 900, clamped by max-arbiter index 10" (the host limit); blx04's logs have no such
+  line. No A/B of clip time against the clock on blx04 on record.
+- `fasth3-reconcile bucket "attention at the slowest chip's clock over 1.35 GHz" 5.35 47 248.1 ...`: exit 0
+  (251.5 ms a forward against task 1491's 183.0 + 65.1 = 248.1; a profile, not an A/B).
+- Notes to the owners (text: `note-owners.txt`, 2,207 characters, sha256 ef464096b5f9): tt-buddy
+  1ee6a7cf9eb562ea, Quad 968a846702f4daaf. Not waited for.
+- `ttp note` ROWS blx04 chip clock, 3 parts (`rows-1.txt`, `rows-2.txt`, `rows-3.txt`).
+- A check task 1486 gets for free on a Beanfield box: the chips with the fixed attention count should be
+  the mesh columns of that box's slowest chips (`clock1497.py`, then `eight1497.py` with its list of 8
+  edited). If they are columns 3 and 7 there too with other chips slowest, the slow-chip reading is wrong.
+Next step: result.json, `ttp obligation receipt o569`, `tp-commit --check`.
