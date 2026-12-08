@@ -1,4 +1,4 @@
-# Task 1463 notes (state at the end of run 5469, 2026-12-07 about 21:55 PST)
+# Task 1463 notes (state at the end of run 5469, 2026-12-07 about 21:48 PST)
 
 Land head: branch `t1463-land` = `ddc859a8060ce242068819d82414155ab47a401f` (5335e68f5e7e + the release() fix), local, not
 pushed. The push is re-review task 1457's. The worktree stays on the task's own branch at the same commit.
