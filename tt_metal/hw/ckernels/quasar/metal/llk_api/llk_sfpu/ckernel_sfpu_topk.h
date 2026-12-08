@@ -603,7 +603,6 @@ inline void calculate_bitonic_topk_phases_steps(
                             datums_compared += 16;
                             sort_dir = (datums_compared == sorted_seq_length) ? !sort_dir : sort_dir;
                         }
-                        break;
                     }
                 }
             }
