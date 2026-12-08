@@ -26,17 +26,14 @@ TABLE="${OUT}/kv_chunk_table.pb"
 mkdir -p "${OUT}/ranks" "${OUT}/ttrun-cwd"
 stamp() { echo "[$(date -u +%FT%TZ)] $*"; }
 
-# The runner reads weights from $PREFILL_TTNN_CACHE/mistral_large_4_bh_{N}dev/4x4 (MLAAdapter.weight_cache_path; N is
-# the device count a rank sees, which the whole-Galaxy run may report as 32 where the cache was prepared as 16). Serve
-# it the prepared 16-device 4x4 cache as per-file symlinks under both names in a private root, so whatever start-up
+# The runner reads weights from $PREFILL_TTNN_CACHE/mistral_large_4_bh_16dev/4x4 (MLAAdapter.weight_cache_path; each
+# rank sees its 16 chips). Serve it the prepared cache as per-file symlinks in a private root, so whatever start-up
 # writes lands under $OUT, never in the shared cache; the files a run wrote are listed after it.
 REAL_CACHE="${TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE}/mistral_large_4_bh_16dev/4x4"
 [ -n "$(ls -A "${REAL_CACHE}" 2>/dev/null)" ] || { stamp "no prepared cache at ${REAL_CACHE}"; exit 1; }
 LINKED_CACHE="${OUT}/ttnn-cache"
-for n in 16 32; do
-  mkdir -p "${LINKED_CACHE}/mistral_large_4_bh_${n}dev/4x4"
-  find "${REAL_CACHE}" -maxdepth 1 -type f -exec ln -sf -t "${LINKED_CACHE}/mistral_large_4_bh_${n}dev/4x4" {} +
-done
+mkdir -p "${LINKED_CACHE}/mistral_large_4_bh_16dev/4x4"
+find "${REAL_CACHE}" -maxdepth 1 -type f -exec ln -sf -t "${LINKED_CACHE}/mistral_large_4_bh_16dev/4x4" {} +
 written_to_cache() { find "${LINKED_CACHE}" -type f | sed "s|^${LINKED_CACHE}/||"; }
 
 exec 9>/tmp/tt-device.lock
@@ -78,8 +75,11 @@ trap stop_runner EXIT
 WAIT_SECS="${MODE_C_TABLE_WAIT_SECS:-3600}"
 for ((t = 0; t < WAIT_SECS; t += 30)); do
   [ -f "${TABLE}" ] && break
-  kill -0 "${RUNNER_PID}" 2>/dev/null || { stamp "the runner exited before publishing its KV table"; exit 1; }
-  stamp "runner starting ($(cat "${OUT}"/ranks/runner/*/rank.*/stdout 2>/dev/null | wc -l) rank log lines)"
+  kill -0 "${RUNNER_PID}" 2>/dev/null || {
+    stamp "the runner exited before publishing its KV table; files it wrote to its cache: [$(written_to_cache | tr '\n' ' ')]"
+    exit 1
+  }
+  stamp "runner starting ($(wc -l < "${OUT}/ttrun.log") rank log lines)"
   sleep 30
 done
 [ -f "${TABLE}" ] || { stamp "no KV table within ${WAIT_SECS}s"; exit 1; }
