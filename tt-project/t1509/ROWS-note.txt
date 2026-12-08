@@ -1,0 +1,7 @@
+ROWS flash S against O, cause (task 1509, Flash port at 297e7379abb5, tracking shot from text, 10 s 1344x768, 6 forwards, blx04 jobs 123/134/138).
+VBench background, S minus O and O2 (second dense, padded lengths) minus O: seed 45 S -0.0049, O2 -0.0067; seed 46 S +0.0121, O2 +0.0085; seed 42 O2 +0.0013 (S -0.0139 in task 1465, older head).
+Swim ratios: invalid at seed 46 and for O at seed 45 (no textured static background to fit); seed 45 S 0.982, O2 0.974 are not usable; seed 42 O2/O 1.32 against S/O 1.34 in task 1465.
+Stills: same noise gives different shop fronts in S against O and in O2 against O (seed 45 frame 120 bakery against red door); no smear, slide or seam.
+Rule (RULE-1509, sha256 71986e74...026e): background leg reads like scene divergence (S no worse than O2), swim leg missing => NOT DECIDED. Defaults not shown as the cause, not cleared either.
+Serving: keep the off keys on Flash text requests until swim rows exist. Would decide: O2 at 43, 44 and a scene with a textured static background.
+Pairs: /home/smarton/fasth3/data/t1509/post/pairs/. Table: /home/smarton/fasth3/data/t1509/post/TABLE.txt
