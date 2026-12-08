@@ -1,0 +1,266 @@
+[    0.0s] tree /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1535 head 48f9f6a47a132eb8f95c11758282dfad0ab946db; torch 2.11.0+cpu, threads 4
+[    0.0s] route A: /home/sulphur/models/v1/v1n.safetensors: 534 tensors, layout comfy_pruned, pdd heads False, dtypes ['BF16'], dropped ['adaln_basis', 'adaln_mean', 'rope.inv_freq']
+[    0.0s] route B: /home/smarton/fasth3/data/t1442/h3-layout/v1n/transformer: 14 shards, 638 tensors, dtypes {'BF16': 626, 'F32': 12}, index matches shards True, config.json same as base True
+[    1.1s] adapter: 312 low-rank targets, 0 dense edits; by leaf {"token_refiner.refiner_blocks.N.attn.to_k.weight": 2, "token_refiner.refiner_blocks.N.attn.to_out.0.weight": 2, "token_refiner.refiner_blocks.N.attn.to_q.weight": 2, "token_refiner.refiner_blocks.N.attn.to_v.weight": 2, "token_refiner.refiner_blocks.N.ff.net.0.proj.weight": 2, "token_refiner.refiner_blocks.N.ff.net.2.weight": 2, "transformer_blocks.N.attn.to_k.weight": 50, "transformer_blocks.N.attn.to_out.0.weight": 50, "transformer_blocks.N.attn.to_q.weight": 50, "transformer_blocks.N.attn.to_v.weight": 50, "transformer_blocks.N.ff.net.0.proj.weight": 50, "transformer_blocks.N.ff.net.2.weight": 50}; alpha/rank [0.0625]
+[    1.3s] folder's time_embedder against base H3's: {"time_embedder.linear_1.bias": "bit_identical", "time_embedder.linear_1.weight": "bit_identical", "time_embedder.linear_2.bias": "bit_identical", "time_embedder.linear_2.weight": "bit_identical"}
+[    1.3s] AdaLN timesteps: served {'video_shift6_4fwd': [1.0, 0.947368, 0.857143, 0.666667], 'audio_shift3_4fwd': [1.0, 0.9, 0.75, 0.5]}, 17 grid points, 16 midpoints; table [1025, 8]
+[    1.3s]   audio_proj_in.bias <- audio_patch_proj.bias: value_identical_dtype_differs A [5376] bfloat16 B [5376] float32 max_abs_diff 0.000e+00
+[    1.3s]   audio_proj_in.weight <- audio_patch_proj.weight: value_identical_dtype_differs A [5376, 32] bfloat16 B [5376, 32] float32 max_abs_diff 0.000e+00
+[    1.3s]   transformer_blocks.0.adaln_proj.linear.bias <- blocks.0.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.031e+00
+[    1.3s]   transformer_blocks.0.adaln_proj.linear.weight <- blocks.0.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[    2.2s]   AdaLN transformer_blocks.0.adaln_proj.linear: modulation B against A, all rel 7.55e-04 (bf16 act 8.73e-04), served rel 9.12e-04 max_abs 6.28e-03 of 3.29
+[    3.1s]   transformer_blocks.1.adaln_proj.linear.bias <- blocks.1.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.617e+00
+[    3.1s]   transformer_blocks.1.adaln_proj.linear.weight <- blocks.1.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[    3.9s]   AdaLN transformer_blocks.1.adaln_proj.linear: modulation B against A, all rel 7.69e-04 (bf16 act 9.11e-04), served rel 9.55e-04 max_abs 7.35e-03 of 4.18
+[    4.7s]   transformer_blocks.10.adaln_proj.linear.bias <- blocks.10.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 1.820e+00
+[    4.7s]   transformer_blocks.10.adaln_proj.linear.weight <- blocks.10.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[    5.5s]   AdaLN transformer_blocks.10.adaln_proj.linear: modulation B against A, all rel 7.96e-04 (bf16 act 9.44e-04), served rel 9.87e-04 max_abs 4.44e-03 of 3.21
+[    6.4s]   transformer_blocks.11.adaln_proj.linear.bias <- blocks.11.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 1.844e+00
+[    6.4s]   transformer_blocks.11.adaln_proj.linear.weight <- blocks.11.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[    7.0s]   AdaLN transformer_blocks.11.adaln_proj.linear: modulation B against A, all rel 8.06e-04 (bf16 act 9.55e-04), served rel 9.96e-04 max_abs 4.08e-03 of 2.94
+[    7.9s]   transformer_blocks.12.adaln_proj.linear.bias <- blocks.12.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.422e+00
+[    7.9s]   transformer_blocks.12.adaln_proj.linear.weight <- blocks.12.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[    8.7s]   AdaLN transformer_blocks.12.adaln_proj.linear: modulation B against A, all rel 7.88e-04 (bf16 act 9.24e-04), served rel 9.65e-04 max_abs 5.25e-03 of 3.86
+[    9.5s]   transformer_blocks.13.adaln_proj.linear.bias <- blocks.13.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.719e+00
+[    9.5s]   transformer_blocks.13.adaln_proj.linear.weight <- blocks.13.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   10.2s]   AdaLN transformer_blocks.13.adaln_proj.linear: modulation B against A, all rel 7.90e-04 (bf16 act 9.20e-04), served rel 9.62e-04 max_abs 8.77e-03 of 4.20
+[   11.4s]   transformer_blocks.14.adaln_proj.linear.bias <- blocks.14.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 1.773e+00
+[   11.4s]   transformer_blocks.14.adaln_proj.linear.weight <- blocks.14.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   12.2s]   AdaLN transformer_blocks.14.adaln_proj.linear: modulation B against A, all rel 7.89e-04 (bf16 act 9.19e-04), served rel 9.58e-04 max_abs 4.59e-03 of 2.94
+[   13.0s]   transformer_blocks.15.adaln_proj.linear.bias <- blocks.15.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.695e+00
+[   13.0s]   transformer_blocks.15.adaln_proj.linear.weight <- blocks.15.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   13.9s]   AdaLN transformer_blocks.15.adaln_proj.linear: modulation B against A, all rel 8.02e-04 (bf16 act 9.49e-04), served rel 9.93e-04 max_abs 6.56e-03 of 4.35
+[   15.0s]   transformer_blocks.16.adaln_proj.linear.bias <- blocks.16.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.133e+00
+[   15.0s]   transformer_blocks.16.adaln_proj.linear.weight <- blocks.16.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   16.0s]   AdaLN transformer_blocks.16.adaln_proj.linear: modulation B against A, all rel 8.08e-04 (bf16 act 9.59e-04), served rel 1.00e-03 max_abs 7.87e-03 of 3.37
+[   16.9s]   transformer_blocks.17.adaln_proj.linear.bias <- blocks.17.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.250e+00
+[   16.9s]   transformer_blocks.17.adaln_proj.linear.weight <- blocks.17.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   17.6s]   AdaLN transformer_blocks.17.adaln_proj.linear: modulation B against A, all rel 8.10e-04 (bf16 act 9.40e-04), served rel 9.81e-04 max_abs 7.90e-03 of 3.71
+[   18.4s]   transformer_blocks.18.adaln_proj.linear.bias <- blocks.18.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.891e+00
+[   18.4s]   transformer_blocks.18.adaln_proj.linear.weight <- blocks.18.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   19.2s]   AdaLN transformer_blocks.18.adaln_proj.linear: modulation B against A, all rel 8.05e-04 (bf16 act 9.59e-04), served rel 1.00e-03 max_abs 7.68e-03 of 4.49
+[   20.0s]   transformer_blocks.19.adaln_proj.linear.bias <- blocks.19.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 3.328e+00
+[   20.0s]   transformer_blocks.19.adaln_proj.linear.weight <- blocks.19.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   20.7s]   AdaLN transformer_blocks.19.adaln_proj.linear: modulation B against A, all rel 8.01e-04 (bf16 act 9.58e-04), served rel 9.89e-04 max_abs 7.83e-03 of 5.10
+[   21.9s]   transformer_blocks.2.adaln_proj.linear.bias <- blocks.2.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.766e+00
+[   21.9s]   transformer_blocks.2.adaln_proj.linear.weight <- blocks.2.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   22.6s]   AdaLN transformer_blocks.2.adaln_proj.linear: modulation B against A, all rel 7.74e-04 (bf16 act 9.26e-04), served rel 9.69e-04 max_abs 7.70e-03 of 4.39
+[   23.5s]   transformer_blocks.20.adaln_proj.linear.bias <- blocks.20.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 3.453e+00
+[   23.5s]   transformer_blocks.20.adaln_proj.linear.weight <- blocks.20.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   24.1s]   AdaLN transformer_blocks.20.adaln_proj.linear: modulation B against A, all rel 7.96e-04 (bf16 act 9.52e-04), served rel 9.94e-04 max_abs 7.51e-03 of 5.23
+[   24.9s]   transformer_blocks.21.adaln_proj.linear.bias <- blocks.21.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 3.906e+00
+[   24.9s]   transformer_blocks.21.adaln_proj.linear.weight <- blocks.21.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   25.5s]   AdaLN transformer_blocks.21.adaln_proj.linear: modulation B against A, all rel 8.00e-04 (bf16 act 9.47e-04), served rel 9.88e-04 max_abs 7.43e-03 of 5.98
+[   26.3s]   transformer_blocks.22.adaln_proj.linear.bias <- blocks.22.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 4.203e+00
+[   26.3s]   transformer_blocks.22.adaln_proj.linear.weight <- blocks.22.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   27.4s]   AdaLN transformer_blocks.22.adaln_proj.linear: modulation B against A, all rel 7.82e-04 (bf16 act 9.23e-04), served rel 9.61e-04 max_abs 7.04e-03 of 6.51
+[   28.3s]   transformer_blocks.23.adaln_proj.linear.bias <- blocks.23.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 4.062e+00
+[   28.3s]   transformer_blocks.23.adaln_proj.linear.weight <- blocks.23.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   29.0s]   AdaLN transformer_blocks.23.adaln_proj.linear: modulation B against A, all rel 7.94e-04 (bf16 act 9.44e-04), served rel 9.87e-04 max_abs 1.09e-02 of 6.28
+[   30.5s]   transformer_blocks.24.adaln_proj.linear.bias <- blocks.24.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 3.938e+00
+[   30.5s]   transformer_blocks.24.adaln_proj.linear.weight <- blocks.24.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   31.6s]   AdaLN transformer_blocks.24.adaln_proj.linear: modulation B against A, all rel 7.77e-04 (bf16 act 9.25e-04), served rel 9.62e-04 max_abs 8.17e-03 of 6.13
+[   31.8s] 177/534 file keys, 13.1 GB, 208 compared, rss {"VmHWM": 5981960, "VmRSS": 530312, "RssAnon": 391216, "RssFile": 139096}
+[   32.6s]   transformer_blocks.25.adaln_proj.linear.bias <- blocks.25.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 4.750e+00
+[   32.6s]   transformer_blocks.25.adaln_proj.linear.weight <- blocks.25.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   33.4s]   AdaLN transformer_blocks.25.adaln_proj.linear: modulation B against A, all rel 7.84e-04 (bf16 act 9.31e-04), served rel 9.70e-04 max_abs 1.05e-02 of 7.43
+[   34.4s]   transformer_blocks.26.adaln_proj.linear.bias <- blocks.26.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 5.438e+00
+[   34.4s]   transformer_blocks.26.adaln_proj.linear.weight <- blocks.26.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   35.6s]   AdaLN transformer_blocks.26.adaln_proj.linear: modulation B against A, all rel 7.82e-04 (bf16 act 9.34e-04), served rel 9.69e-04 max_abs 9.00e-03 of 8.49
+[   36.5s]   transformer_blocks.27.adaln_proj.linear.bias <- blocks.27.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 4.719e+00
+[   36.5s]   transformer_blocks.27.adaln_proj.linear.weight <- blocks.27.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   37.4s]   AdaLN transformer_blocks.27.adaln_proj.linear: modulation B against A, all rel 7.72e-04 (bf16 act 9.13e-04), served rel 9.55e-04 max_abs 1.24e-02 of 7.30
+[   38.2s]   transformer_blocks.28.adaln_proj.linear.bias <- blocks.28.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 4.859e+00
+[   38.2s]   transformer_blocks.28.adaln_proj.linear.weight <- blocks.28.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   39.6s]   AdaLN transformer_blocks.28.adaln_proj.linear: modulation B against A, all rel 7.64e-04 (bf16 act 9.04e-04), served rel 9.46e-04 max_abs 1.17e-02 of 7.58
+[   40.7s]   transformer_blocks.29.adaln_proj.linear.bias <- blocks.29.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 4.906e+00
+[   40.8s]   transformer_blocks.29.adaln_proj.linear.weight <- blocks.29.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   41.9s]   AdaLN transformer_blocks.29.adaln_proj.linear: modulation B against A, all rel 7.59e-04 (bf16 act 8.89e-04), served rel 9.28e-04 max_abs 1.12e-02 of 7.57
+[   43.4s]   transformer_blocks.3.adaln_proj.linear.bias <- blocks.3.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.914e+00
+[   43.4s]   transformer_blocks.3.adaln_proj.linear.weight <- blocks.3.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   44.3s]   AdaLN transformer_blocks.3.adaln_proj.linear: modulation B against A, all rel 7.75e-04 (bf16 act 9.30e-04), served rel 9.74e-04 max_abs 7.66e-03 of 4.70
+[   45.2s]   transformer_blocks.30.adaln_proj.linear.bias <- blocks.30.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 5.109e+00
+[   45.2s]   transformer_blocks.30.adaln_proj.linear.weight <- blocks.30.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   46.0s]   AdaLN transformer_blocks.30.adaln_proj.linear: modulation B against A, all rel 7.50e-04 (bf16 act 8.78e-04), served rel 9.19e-04 max_abs 1.18e-02 of 7.78
+[   46.9s]   transformer_blocks.31.adaln_proj.linear.bias <- blocks.31.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 4.859e+00
+[   46.9s]   transformer_blocks.31.adaln_proj.linear.weight <- blocks.31.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   47.6s]   AdaLN transformer_blocks.31.adaln_proj.linear: modulation B against A, all rel 7.47e-04 (bf16 act 8.87e-04), served rel 9.33e-04 max_abs 1.15e-02 of 7.50
+[   48.4s]   transformer_blocks.32.adaln_proj.linear.bias <- blocks.32.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 5.297e+00
+[   48.4s]   transformer_blocks.32.adaln_proj.linear.weight <- blocks.32.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   49.2s]   AdaLN transformer_blocks.32.adaln_proj.linear: modulation B against A, all rel 7.29e-04 (bf16 act 8.70e-04), served rel 9.12e-04 max_abs 2.18e-02 of 8.12
+[   50.1s]   transformer_blocks.33.adaln_proj.linear.bias <- blocks.33.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 5.812e+00
+[   50.1s]   transformer_blocks.33.adaln_proj.linear.weight <- blocks.33.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   50.9s]   AdaLN transformer_blocks.33.adaln_proj.linear: modulation B against A, all rel 7.40e-04 (bf16 act 8.84e-04), served rel 9.28e-04 max_abs 1.22e-02 of 8.91
+[   51.7s]   transformer_blocks.34.adaln_proj.linear.bias <- blocks.34.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 6.844e+00
+[   51.7s]   transformer_blocks.34.adaln_proj.linear.weight <- blocks.34.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   52.2s]   AdaLN transformer_blocks.34.adaln_proj.linear: modulation B against A, all rel 7.61e-04 (bf16 act 9.07e-04), served rel 9.51e-04 max_abs 1.46e-02 of 10.52
+[   53.2s]   transformer_blocks.35.adaln_proj.linear.bias <- blocks.35.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 6.734e+00
+[   53.2s]   transformer_blocks.35.adaln_proj.linear.weight <- blocks.35.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   53.8s]   AdaLN transformer_blocks.35.adaln_proj.linear: modulation B against A, all rel 7.49e-04 (bf16 act 9.01e-04), served rel 9.48e-04 max_abs 2.06e-02 of 10.38
+[   54.8s]   transformer_blocks.36.adaln_proj.linear.bias <- blocks.36.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 7.156e+00
+[   54.8s]   transformer_blocks.36.adaln_proj.linear.weight <- blocks.36.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   55.4s]   AdaLN transformer_blocks.36.adaln_proj.linear: modulation B against A, all rel 7.41e-04 (bf16 act 9.04e-04), served rel 9.52e-04 max_abs 2.03e-02 of 10.97
+[   56.2s]   transformer_blocks.37.adaln_proj.linear.bias <- blocks.37.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 7.672e+00
+[   56.2s]   transformer_blocks.37.adaln_proj.linear.weight <- blocks.37.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   56.9s]   AdaLN transformer_blocks.37.adaln_proj.linear: modulation B against A, all rel 7.45e-04 (bf16 act 9.13e-04), served rel 9.64e-04 max_abs 2.30e-02 of 11.82
+[   57.7s]   transformer_blocks.38.adaln_proj.linear.bias <- blocks.38.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 8.781e+00
+[   57.7s]   transformer_blocks.38.adaln_proj.linear.weight <- blocks.38.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   58.3s]   AdaLN transformer_blocks.38.adaln_proj.linear: modulation B against A, all rel 7.63e-04 (bf16 act 9.35e-04), served rel 9.89e-04 max_abs 2.16e-02 of 13.58
+[   59.1s]   transformer_blocks.39.adaln_proj.linear.bias <- blocks.39.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 9.625e+00
+[   59.1s]   transformer_blocks.39.adaln_proj.linear.weight <- blocks.39.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   59.8s]   AdaLN transformer_blocks.39.adaln_proj.linear: modulation B against A, all rel 7.49e-04 (bf16 act 9.24e-04), served rel 9.72e-04 max_abs 2.72e-02 of 14.79
+[   60.8s]   transformer_blocks.4.adaln_proj.linear.bias <- blocks.4.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.703e+00
+[   60.8s]   transformer_blocks.4.adaln_proj.linear.weight <- blocks.4.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   61.6s]   AdaLN transformer_blocks.4.adaln_proj.linear: modulation B against A, all rel 7.60e-04 (bf16 act 8.99e-04), served rel 9.37e-04 max_abs 5.49e-03 of 4.31
+[   61.9s] 349/534 file keys, 26.3 GB, 414 compared, rss {"VmHWM": 5981960, "VmRSS": 596536, "RssAnon": 382240, "RssFile": 214296}
+[   62.4s]   transformer_blocks.40.adaln_proj.linear.bias <- blocks.40.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 1.097e+01
+[   62.4s]   transformer_blocks.40.adaln_proj.linear.weight <- blocks.40.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   63.2s]   AdaLN transformer_blocks.40.adaln_proj.linear: modulation B against A, all rel 7.40e-04 (bf16 act 9.12e-04), served rel 9.57e-04 max_abs 2.81e-02 of 16.87
+[   64.1s]   transformer_blocks.41.adaln_proj.linear.bias <- blocks.41.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 1.056e+01
+[   64.1s]   transformer_blocks.41.adaln_proj.linear.weight <- blocks.41.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   65.2s]   AdaLN transformer_blocks.41.adaln_proj.linear: modulation B against A, all rel 7.40e-04 (bf16 act 9.10e-04), served rel 9.53e-04 max_abs 2.39e-02 of 16.39
+[   66.1s]   transformer_blocks.42.adaln_proj.linear.bias <- blocks.42.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 1.138e+01
+[   66.2s]   transformer_blocks.42.adaln_proj.linear.weight <- blocks.42.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   67.4s]   AdaLN transformer_blocks.42.adaln_proj.linear: modulation B against A, all rel 7.42e-04 (bf16 act 9.07e-04), served rel 9.51e-04 max_abs 2.96e-02 of 17.52
+[   68.4s]   transformer_blocks.43.adaln_proj.linear.bias <- blocks.43.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 9.344e+00
+[   68.4s]   transformer_blocks.43.adaln_proj.linear.weight <- blocks.43.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   69.8s]   AdaLN transformer_blocks.43.adaln_proj.linear: modulation B against A, all rel 7.37e-04 (bf16 act 9.11e-04), served rel 9.57e-04 max_abs 1.99e-02 of 14.47
+[   70.7s]   transformer_blocks.44.adaln_proj.linear.bias <- blocks.44.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 9.812e+00
+[   70.7s]   transformer_blocks.44.adaln_proj.linear.weight <- blocks.44.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   71.4s]   AdaLN transformer_blocks.44.adaln_proj.linear: modulation B against A, all rel 7.38e-04 (bf16 act 9.08e-04), served rel 9.54e-04 max_abs 3.04e-02 of 15.22
+[   72.7s]   transformer_blocks.45.adaln_proj.linear.bias <- blocks.45.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 9.250e+00
+[   72.7s]   transformer_blocks.45.adaln_proj.linear.weight <- blocks.45.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   73.6s]   AdaLN transformer_blocks.45.adaln_proj.linear: modulation B against A, all rel 7.39e-04 (bf16 act 9.11e-04), served rel 9.56e-04 max_abs 2.10e-02 of 14.40
+[   74.6s]   transformer_blocks.46.adaln_proj.linear.bias <- blocks.46.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 9.531e+00
+[   74.6s]   transformer_blocks.46.adaln_proj.linear.weight <- blocks.46.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   75.5s]   AdaLN transformer_blocks.46.adaln_proj.linear: modulation B against A, all rel 7.47e-04 (bf16 act 9.13e-04), served rel 9.57e-04 max_abs 2.24e-02 of 14.84
+[   76.3s]   transformer_blocks.47.adaln_proj.linear.bias <- blocks.47.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 1.034e+01
+[   76.3s]   transformer_blocks.47.adaln_proj.linear.weight <- blocks.47.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   77.3s]   AdaLN transformer_blocks.47.adaln_proj.linear: modulation B against A, all rel 7.51e-04 (bf16 act 9.18e-04), served rel 9.62e-04 max_abs 2.56e-02 of 16.31
+[   78.4s]   transformer_blocks.48.adaln_proj.linear.bias <- blocks.48.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 9.344e+00
+[   78.4s]   transformer_blocks.48.adaln_proj.linear.weight <- blocks.48.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   79.1s]   AdaLN transformer_blocks.48.adaln_proj.linear: modulation B against A, all rel 7.48e-04 (bf16 act 9.00e-04), served rel 9.39e-04 max_abs 2.79e-02 of 14.76
+[   80.2s]   transformer_blocks.49.adaln_proj.linear.bias <- blocks.49.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 1.056e+01
+[   80.2s]   transformer_blocks.49.adaln_proj.linear.weight <- blocks.49.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   81.4s]   AdaLN transformer_blocks.49.adaln_proj.linear: modulation B against A, all rel 7.71e-04 (bf16 act 9.06e-04), served rel 9.34e-04 max_abs 3.62e-02 of 17.29
+[   82.7s]   transformer_blocks.5.adaln_proj.linear.bias <- blocks.5.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.609e+00
+[   82.8s]   transformer_blocks.5.adaln_proj.linear.weight <- blocks.5.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   83.8s]   AdaLN transformer_blocks.5.adaln_proj.linear: modulation B against A, all rel 7.91e-04 (bf16 act 9.58e-04), served rel 1.00e-03 max_abs 6.59e-03 of 4.14
+[   85.0s]   transformer_blocks.6.adaln_proj.linear.bias <- blocks.6.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 3.086e+00
+[   85.0s]   transformer_blocks.6.adaln_proj.linear.weight <- blocks.6.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   85.9s]   AdaLN transformer_blocks.6.adaln_proj.linear: modulation B against A, all rel 7.76e-04 (bf16 act 9.33e-04), served rel 9.75e-04 max_abs 5.76e-03 of 4.86
+[   86.9s]   transformer_blocks.7.adaln_proj.linear.bias <- blocks.7.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 3.117e+00
+[   86.9s]   transformer_blocks.7.adaln_proj.linear.weight <- blocks.7.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   87.8s]   AdaLN transformer_blocks.7.adaln_proj.linear: modulation B against A, all rel 7.90e-04 (bf16 act 9.37e-04), served rel 9.79e-04 max_abs 5.66e-03 of 5.48
+[   88.6s]   transformer_blocks.8.adaln_proj.linear.bias <- blocks.8.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.078e+00
+[   88.6s]   transformer_blocks.8.adaln_proj.linear.weight <- blocks.8.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   89.7s]   AdaLN transformer_blocks.8.adaln_proj.linear: modulation B against A, all rel 7.93e-04 (bf16 act 9.49e-04), served rel 9.92e-04 max_abs 8.04e-03 of 3.40
+[   90.7s]   transformer_blocks.9.adaln_proj.linear.bias <- blocks.9.adaln_proj.linear.bias: value_differs A [96768] float32 B [96768] bfloat16 max_abs_diff 2.023e+00
+[   90.7s]   transformer_blocks.9.adaln_proj.linear.weight <- blocks.9.adaln_proj.linear.weight: shape_differs A [96768, 32] float32 B [96768, 2688] bfloat16
+[   91.4s]   AdaLN transformer_blocks.9.adaln_proj.linear: modulation B against A, all rel 7.94e-04 (bf16 act 9.44e-04), served rel 9.87e-04 max_abs 4.83e-03 of 3.48
+[   92.1s] 502/534 file keys, 38.5 GB, 599 compared, rss {"VmHWM": 6009588, "VmRSS": 3852916, "RssAnon": 397020, "RssFile": 3455896}
+[   92.3s]   norm_out.linear.bias <- final_layer.adaln_proj.linear.bias: value_differs A [10752] float32 B [10752] bfloat16 max_abs_diff 7.471e-01
+[   92.3s]   norm_out.linear.weight <- final_layer.adaln_proj.linear.weight: shape_differs A [10752, 32] float32 B [10752, 2688] bfloat16
+[   92.4s]   AdaLN norm_out.linear: modulation B against A, all rel 7.01e-04 (bf16 act 7.59e-04), served rel 7.70e-04 max_abs 3.70e-03 of 1.55
+[   92.4s]   audio_proj_out.bias <- final_layer.audio_out.bias: value_identical_dtype_differs A [32] bfloat16 B [32] float32 max_abs_diff 0.000e+00
+[   92.4s]   audio_proj_out.weight <- final_layer.audio_out.weight: value_identical_dtype_differs A [32, 5376] bfloat16 B [32, 5376] float32 max_abs_diff 0.000e+00
+[   92.4s]   proj_out.bias <- final_layer.video_out.bias: value_identical_dtype_differs A [96] bfloat16 B [96] float32 max_abs_diff 0.000e+00
+[   92.4s]   proj_out.weight <- final_layer.video_out.weight: value_identical_dtype_differs A [96, 5376] bfloat16 B [96, 5376] float32 max_abs_diff 0.000e+00
+[   94.1s]   proj_in.bias <- video_patch_proj.bias: value_identical_dtype_differs A [5376] bfloat16 B [5376] float32 max_abs_diff 0.000e+00
+[   94.1s]   proj_in.weight <- video_patch_proj.weight: value_identical_dtype_differs A [5376, 96] bfloat16 B [5376, 96] float32 max_abs_diff 0.000e+00
+[   94.1s] 534/534 file keys, 40.2 GB, 634 compared, rss {"VmHWM": 6009588, "VmRSS": 1292756, "RssAnon": 401720, "RssFile": 891036}
+[   94.2s] adapter fold: 312 targets, not bit identical before the fold on both routes: 0 []; target dtypes ['bfloat16']
+[   94.2s] LOADERCMP1535 {
+ "keys": {
+  "single_file": 634,
+  "folder": 638,
+  "shared": 634,
+  "only_single_file": [],
+  "only_folder": [
+   "time_embedder.linear_1.bias",
+   "time_embedder.linear_1.weight",
+   "time_embedder.linear_2.bias",
+   "time_embedder.linear_2.weight"
+  ]
+ },
+ "classes": {
+  "bit_identical": 524,
+  "shape_differs": 51,
+  "value_differs": 51,
+  "value_identical_dtype_differs": 8
+ },
+ "value_differs_max_abs_diff": 11.375,
+ "rss_kb_end": {
+  "VmHWM": 6009588,
+  "VmRSS": 539032,
+  "RssAnon": 401728,
+  "RssFile": 137304
+ },
+ "wall_s": 94.2,
+ "not_bit_identical": {
+  "shape_differs": [
+   "norm_out.linear.weight",
+   "transformer_blocks.0.adaln_proj.linear.weight",
+   "transformer_blocks.1.adaln_proj.linear.weight",
+   "transformer_blocks.10.adaln_proj.linear.weight",
+   "... 51 in all"
+  ],
+  "value_differs": [
+   "norm_out.linear.bias",
+   "transformer_blocks.0.adaln_proj.linear.bias",
+   "transformer_blocks.1.adaln_proj.linear.bias",
+   "transformer_blocks.10.adaln_proj.linear.bias",
+   "... 51 in all"
+  ],
+  "value_identical_dtype_differs": [
+   "audio_proj_in.bias",
+   "audio_proj_in.weight",
+   "audio_proj_out.bias",
+   "audio_proj_out.weight",
+   "proj_in.bias",
+   "proj_in.weight",
+   "proj_out.bias",
+   "proj_out.weight"
+  ]
+ },
+ "adaln_functional": {
+  "linears": 51,
+  "worst_rel_all_f32": 0.0008098043035715818,
+  "worst_rel_all_act_bf16": 0.0009588257526047528,
+  "worst_point_rel_all_act_bf16": 0.0016232326161116362,
+  "worst_rel_served_f32": 0.0008132364600896835,
+  "worst_rel_served_act_bf16": 0.0010015841107815504,
+  "worst_point_rel_served_act_bf16": 0.0012860429706051946,
+  "worst_max_abs_diff_served_act_bf16": 0.03618144989013672,
+  "mean_served_same_bf16_value_frac": 0.7489855885505676
+ },
+ "adapter_targets": {
+  "low_rank": 312,
+  "dense_edits": 0,
+  "by_leaf": {
+   "token_refiner.refiner_blocks.N.attn.to_k.weight": 2,
+   "token_refiner.refiner_blocks.N.attn.to_out.0.weight": 2,
+   "token_refiner.refiner_blocks.N.attn.to_q.weight": 2,
+   "token_refiner.refiner_blocks.N.attn.to_v.weight": 2,
+   "token_refiner.refiner_blocks.N.ff.net.0.proj.weight": 2,
+   "token_refiner.refiner_blocks.N.ff.net.2.weight": 2,
+   "transformer_blocks.N.attn.to_k.weight": 50,
+   "transformer_blocks.N.attn.to_out.0.weight": 50,
+   "transformer_blocks.N.attn.to_q.weight": 50,
+   "transformer_blocks.N.attn.to_v.weight": 50,
+   "transformer_blocks.N.ff.net.0.proj.weight": 50,
+   "transformer_blocks.N.ff.net.2.weight": 50
+  },
+  "scales": [
+   0.0625
+  ],
+  "dense_kinds": [],
+  "targets_not_bit_identical_pre_fold": [],
+  "targets_shape_mismatch": [],
+  "target_dtypes": [
+   "bfloat16"
+  ],
+  "fold_same_on_both_routes": true
+ }
+}
+[   94.2s] LOADERCMP1535 done: /home/smarton/fasth3/tt-metal/tt-project/t1535/loadercmp1535.json, errors 0

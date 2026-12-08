@@ -1,0 +1,46 @@
+RULE-pop.txt - task 1535, step 1: the start-pop line of 2pLs3.
+Written 2026-12-08 about 14:45 EST, before any row below was measured. Never rewritten; later remarks go in an addendum file.
+
+What was known when this was written (so the line can be judged):
+- Head dy rows (vertical only, search +-24 px) of both arms were on record from tasks 1422, 1431 and 1523 and were read
+  in this task: against the start picture, frames 1-2 give |dy| up to 20 / 2 / 7 px for 2pLs3 (seeds 44 / 42 / 43) and
+  12 / 4 / 5 px for the served recipe. No row with dx, no row with a wider search and no eye row existed.
+  No sheet, pair or clip of either arm was opened in this task before this file; only the start picture was.
+- The 1 px margin and "one seed over = MISS" are copied from tt-project/t1523/RULE.txt (Line A), not fitted to those rows.
+
+Clips: hedgehog start picture, request ex4s, 10 s 1344x768, still camera, seeds 44 / 42 / 43, blx04.
+  2pLs3:  /home/smarton/fasth3/private/eros-adapters/round3/clips/2pLs3-ex4s-10-f4r3-2e-s{seed}-raw.mp4  (job 164, task 1523)
+  served two-pass recipe (v1t, 8 small + 3 full, LCM):
+          /home/smarton/fasth3/private/fast-vs-full/clips/v1t-ex4s-10-f8-2p-s{seed}-raw.mp4              (job 537, task 1431)
+  Both are the same export (x264 crf 17, 1344x768, 243 frames). Luma only, so the colour trims do not enter.
+  Start picture: /home/smarton/fasth3/data/t1442/frames/ex4-first.png, scaled to 1344x768 bicubic, gray.
+
+Measure (tt-project/t1535/pop1535.py):
+  Head: the window x 240, y 328, w 224, h 208 of the start picture (the window of tt-project/t1422/tpdip1422.py).
+    For each frame k = 0..8: the best whole-pixel match (lowest MSE) within +-40 px in x and in y gives the shift
+    (dx_k, dy_k), dy > 0 is down; |s_k| = sqrt(dx_k^2 + dy_k^2). A shift on the +-40 edge is marked "edge".
+    H2 = max |s_k| over k = 1, 2.   H8 = max |s_k| over k = 1..8.
+  Eyes: two boxes on the closed eyes of the start picture, L (x 290, y 416, w 40, h 34) and R (x 362, y 416, w 40, h 34),
+    moved by the frame's head shift. E_k = share of the pixels of the two boxes with luma < 70 (dark pupil).
+    The start picture reads 0.000 (L) and 0.015 (R): E_picture = 0.008.
+    O2 = max |E_k - E_picture| over k = 1, 2.   O8 = the same over k = 1..8.
+  Checks of the measure (a clip that fails one is "not measured", which is not a pass):
+    a) frame 0 of every clip reads shift (0, 0) and |E_0 - E_picture| <= 0.01;
+    b) the dy part alone, with search +-24, gives the downward dip against the start picture that is on record
+       (served 15 / 0 / 9 px, 2pLs3 0 / 0 / 7 px for seeds 44 / 42 / 43) within 1 px;
+    c) 2pLs3's rows from its lossless frames (/home/smarton/fasth3/data/t1508/out/2pLs3/2pLs3-ex4s-10-f4r3-2e-s{seed}.yuv)
+       agree with the rows from its export within 1 px and 0.01.
+
+Pass line, per seed, 2pLs3 against the served recipe on the same seed:
+  head:  H2(2pLs3) <= H2(served) + 1 px    and   H8(2pLs3) <= H8(served) + 1 px
+  eyes:  O2(2pLs3) <= O2(served) + 0.05    and   O8(2pLs3) <= O8(served) + 0.05
+  2pLs3 HOLDS when all four hold on all three seeds. One seed over on any of the four = MISS.
+  The 1 px is the step of the measure (two renders of the same tree differ by 0 px, tt-project/t1523/RULE.txt).
+  The 0.05 is 5 % of the eye boxes' area, about six times the start picture's own reading.
+  Two arms both on the +-40 edge count as equal.
+
+Reported beside the line, not part of it: the per-frame rows, and the largest one-frame step
+  max |s_k - s_(k-1)| over k = 1..8 with s_0 = (0, 0).
+
+On MISS (spec of task 1535): stop. No pan clip, no colour trim. Sulphur is told 2pLs3 is withdrawn as an option,
+and the user gets a proposal with playable pairs and the per-seed table.
