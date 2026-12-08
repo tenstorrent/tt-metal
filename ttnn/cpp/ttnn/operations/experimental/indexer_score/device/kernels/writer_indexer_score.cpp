@@ -247,8 +247,8 @@ inline void write_pooled_strip(
 }
 
 // ---- block maxima output (block_max_out) --------------------------------------------------------------------
-// Compute pushes each q-row's KC pooled tiles, k-tile c's 32 row maxima in column 0 of tile c (row R at
-// (R/16)*POOL_FACE_ROW_STRIDE + (R%16)*FACE_WIDTH). Maxima page = one score row, ceil(T/32) bf16 entries, so k-tile
+// Compute pushes each q-row's block_max_pooled_tiles(KC) tiles, k-tile c's maximum of row R at datum
+// block_max_datum(c, R). Maxima page = one score row, ceil(T/32) bf16 entries, so k-tile
 // t's maximum is entry t. A NoC write keeps each byte at its offset within the 16-byte write-alignment word: each
 // row's run is staged at its destination's offset in that word, in a scratch row of block_max_row_bytes (the host's
 // pitch, for which it sizes the scratch CB): whole words, room for a run and its lead.
@@ -284,18 +284,17 @@ template <uint32_t lanes>
 inline void send_block_maxima(
     Noc noc, const MaximaSlices<lanes>& slices, uint32_t slice_row0, const LogicalRuns& runs) {
     using Slices = MaximaSlices<lanes>;
+    constexpr uint32_t pooled_tiles = indexer_ring_schedule::block_max_pooled_tiles(k_tiles_per_unit);
     CircularBuffer cb(cb_block_max);
-    cb.wait_front(k_tiles_per_unit);
+    cb.wait_front(pooled_tiles);
     const auto* src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb.get_read_ptr());
     const uint32_t scratch_addr = CircularBuffer(cb_pool_scratch).get_write_ptr();
     for (uint32_t run = 0; run < runs.count; ++run) {
         const uint32_t lead = runs.logical[run] * sizeof(uint16_t) % NOC_L1_WRITE_ALIGNMENT_BYTES;
         for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
             auto* row = reinterpret_cast<uint16_t*>(scratch_addr + rr * block_max_row_bytes + lead);
-            const uint32_t datum = (rr / tt::constants::FACE_HEIGHT) * POOL_FACE_ROW_STRIDE +
-                                   (rr % tt::constants::FACE_HEIGHT) * tt::constants::FACE_WIDTH;
             for (uint32_t i = 0; i < runs.width[run]; ++i) {
-                row[i] = src[(runs.col[run] + i) * POOL_TILE_HW + datum];
+                row[i] = src[indexer_ring_schedule::block_max_datum(runs.col[run] + i, rr)];
             }
         }
         wait_l1_store(
@@ -321,7 +320,7 @@ inline void send_block_maxima(
         // Sent before the scratch is restaged or the CB pages are released.
         noc.async_writes_flushed();
     }
-    cb.pop_front(k_tiles_per_unit);
+    cb.pop_front(pooled_tiles);
 }
 
 void kernel_main() {

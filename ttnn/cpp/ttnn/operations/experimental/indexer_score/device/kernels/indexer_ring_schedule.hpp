@@ -26,6 +26,18 @@ struct Geometry {
 // and a lane waits for that before sending phase p + 2 into the same rows.
 constexpr uint32_t block_max_slice_phases(uint32_t group_phases) { return group_phases < 2 ? group_phases : 2; }
 
+// Compute pools a q-row's block maxima into block_max_pooled_tiles(k_tiles) tiles (block_maxima_pool.hpp): k-tile c
+// takes rows_per_k_tile DEST rows, row 8c holding the maxima of query rows 0-15 and row 8c + 4 those of rows 16-31,
+// so query row r's maximum of k-tile c is datum block_max_datum(c, r) of the q-row's tiles.
+constexpr uint32_t block_max_rows_per_k_tile = 8;
+constexpr uint32_t block_max_k_tiles_per_tile = 64 / block_max_rows_per_k_tile;
+constexpr uint32_t block_max_pooled_tiles(uint32_t k_tiles) {
+    return (k_tiles + block_max_k_tiles_per_tile - 1) / block_max_k_tiles_per_tile;
+}
+constexpr uint32_t block_max_datum(uint32_t k_tile, uint32_t row) {
+    return (k_tile * block_max_rows_per_k_tile + (row / 16) * 4) * 16 + row % 16;
+}
+
 constexpr uint32_t block_max_slice_entries(uint32_t k_tiles, uint32_t lanes) {
     constexpr uint32_t entries_per_word = 16 / sizeof(uint16_t);
     const uint32_t per_lane = (k_tiles + lanes - 1) / lanes;

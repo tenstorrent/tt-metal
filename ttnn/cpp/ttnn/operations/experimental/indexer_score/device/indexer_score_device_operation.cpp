@@ -346,6 +346,13 @@ void validate_block_max_output(const operation_attributes_t& attrs, const tensor
     TT_FATAL(
         attrs.num_groups == 1 && attrs.block_size == 0,
         "indexer_score: block_max_output needs one unpooled score plane");
+    // Compute pools a q-row's maxima into one DEST acquire, 8 k-tiles per tile: at most the 8 tiles of half-sync
+    // bf16 DEST (the only mode indexer_score accepts).
+    TT_FATAL(
+        attrs.program_config.k_chunk_size <= 64 * tt::constants::TILE_WIDTH,
+        "indexer_score: block_max_output needs k_chunk_size <= {} (got {})",
+        64 * tt::constants::TILE_WIDTH,
+        attrs.program_config.k_chunk_size);
     TT_FATAL(
         m.storage_type() == StorageType::DEVICE && m.is_allocated() && m.device() == t.q.device(),
         "indexer_score: block_max_output must be allocated on q's mesh device");
