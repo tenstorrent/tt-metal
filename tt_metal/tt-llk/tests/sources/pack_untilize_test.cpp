@@ -19,6 +19,17 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#ifndef PACK_UNTILIZE_ROW_DATUMS
+#define PACK_UNTILIZE_ROW_DATUMS 32
+#endif
+#ifndef PACK_UNTILIZE_SRC_DATUM_SIZE
+#define PACK_UNTILIZE_SRC_DATUM_SIZE 0
+#define PACK_UNTILIZE_DST_DATUM_SIZE 0
+#endif
+
+constexpr bool NARROW_ROW              = PACK_UNTILIZE_ROW_DATUMS < 32;
+constexpr std::uint32_t ROW_NUM_DATUMS = PACK_UNTILIZE_ROW_DATUMS;
+
 static_assert(PACK_UNTILIZE_IS_PERF || PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "Functional pack_untilize only supports L1_TO_L1");
 
 static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
@@ -260,9 +271,15 @@ template <typename T>
 std::uint32_t functional_pack_address(const T& params, std::uint32_t rt, std::uint32_t block_num, std::uint32_t num_faces, std::uint32_t output_format)
 {
     const std::uint32_t num_datums_in_tile = FACE_R_DIM * FACE_C_DIM * num_faces;
-    const std::uint32_t row_stride_16B     = (FULL_CT_DIM * num_datums_in_tile * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
-    const std::uint32_t block_stride_16B =
+    std::uint32_t row_stride_16B           = (FULL_CT_DIM * num_datums_in_tile * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    std::uint32_t block_stride_16B =
         (BLOCK_CT_DIM * ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    if constexpr (NARROW_ROW)
+    {
+        const std::uint32_t rows_per_tile = FACE_R_DIM * ((num_faces > 2) ? 2 : 1);
+        row_stride_16B   = (FULL_CT_DIM * rows_per_tile * ROW_NUM_DATUMS * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+        block_stride_16B = (BLOCK_CT_DIM * ROW_NUM_DATUMS * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    }
     return L1_ADDRESS(params.buffer_Res[0]) + rt * row_stride_16B + block_num * block_stride_16B;
 }
 
@@ -279,10 +296,20 @@ std::uint32_t pack_address(const T& params, std::uint32_t rt, std::uint32_t bloc
     }
 }
 
+template <bool next_block_follows>
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
 {
-    _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, false /* narrow_row */, TILE_C_DIM, TILE_DST_CT_OFFSET>(
-        output_address, output_format, FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
+    _llk_pack_untilize_wrapper_<
+        BLOCK_CT_DIM,
+        FULL_CT_DIM,
+        false /* diagonal */,
+        NARROW_ROW,
+        ROW_NUM_DATUMS,
+        TILE_DST_CT_OFFSET,
+        false /* dense */,
+        PACK_UNTILIZE_SRC_DATUM_SIZE,
+        PACK_UNTILIZE_DST_DATUM_SIZE,
+        next_block_follows>(output_address, output_format, FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -297,7 +324,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
-        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, FACE_R_DIM, num_faces);
+        _llk_pack_untilize_init_wrapper_<
+            BLOCK_CT_DIM,
+            FULL_CT_DIM,
+            false /* diagonal */,
+            NARROW_ROW,
+            ROW_NUM_DATUMS,
+            false /* dense */,
+            unpack_to_dest,
+            PACK_UNTILIZE_SRC_DATUM_SIZE,
+            PACK_UNTILIZE_DST_DATUM_SIZE>(formats.pack_src, formats.pack_dst, FACE_R_DIM, num_faces);
         PROFILER_SYNC();
     }
 
@@ -318,11 +354,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_packer_wait_for_math_done_();
                         }
-                        untilize_block(pack_address(params, rt, block, num_faces, formats.pack_dst), formats.pack_dst, num_faces);
+                        const std::uint32_t pack_addr = pack_address(params, rt, block, num_faces, formats.pack_dst);
+                        if (!PACK_UNTILIZE_IS_PERF && block + 1 < pack_untilize_blocks_per_row())
+                        {
+                            untilize_block<true>(pack_addr, formats.pack_dst, num_faces);
+                        }
+                        else
+                        {
+                            untilize_block<false>(pack_addr, formats.pack_dst, num_faces);
+                        }
                         // Wormhole PACK_ISOLATE also releases every section to drain the packers.
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                         {
+#ifdef ARCH_BLACKHOLE
+                            _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en, true, true>();
+#else
                             _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+#endif
                         }
                     }
                 }

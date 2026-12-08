@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from conftest import skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
     UntilizeGolden,
@@ -32,8 +33,10 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
     PACK_UNTILIZE_BENCHMARK,
+    PACK_UNTILIZE_DATUM_SIZES,
     TILE_COUNT,
     TILE_DST_CT_OFFSET,
+    UNTILIZE_ROW_DATUMS,
     generate_input_dim,
 )
 from helpers.utils import passed_test, result_tensor
@@ -70,6 +73,7 @@ def test_pack_untilize(
     block_ct_dim=None,
     compile_time_formats=False,
     benchmark=PackUntilizeBenchmark.Functional,
+    row_datums=32,
 ):
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
@@ -146,6 +150,10 @@ def test_pack_untilize(
     generate_golden = get_golden_generator(UntilizeGolden)
 
     golden_tensor = generate_golden(src_A, formats.output_format, input_dimensions)
+    if row_datums < 32:
+        golden_tensor = golden_tensor.reshape(
+            input_dimensions[0], input_dimensions[1] // 32, 32
+        )[:, :, :row_datums].flatten()
 
     functional_unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
 
@@ -160,6 +168,14 @@ def test_pack_untilize(
             TILE_DIMENSIONS,
             BlocksCalculationAlgorithm.Untilize,
         )
+
+    unpack_to_dest = (
+        # Match perf_fast_untilize: its Float32 baseline unpacks through
+        # SrcA and performs A2D datacopy instead of unpacking to Dest.
+        False
+        if benchmark == PackUntilizeBenchmark.FastUntilizeBaseline
+        else functional_unpack_to_dest
+    )
 
     test_config_kwargs = {
         "test_name": "sources/pack_untilize_test.cpp",
@@ -176,6 +192,12 @@ def test_pack_untilize(
             NUM_FACES(4),
             TILE_COUNT(tile_cnt_A),
             LOOP_FACTOR(loop_factor),
+            *([UNTILIZE_ROW_DATUMS(row_datums)] if row_datums < 32 else []),
+            *(
+                [PACK_UNTILIZE_DATUM_SIZES(formats, dest_acc, unpack_to_dest)]
+                if get_chip_architecture() == ChipArchitecture.BLACKHOLE
+                else []
+            ),
         ],
         "runtimes": [],
         "variant_stimuli": StimuliConfig(
@@ -190,13 +212,7 @@ def test_pack_untilize(
             sfpu=False,
         ),
         "dest_acc": dest_acc,
-        "unpack_to_dest": (
-            # Match perf_fast_untilize: its Float32 baseline unpacks through
-            # SrcA and performs A2D datacopy instead of unpacking to Dest.
-            False
-            if benchmark == PackUntilizeBenchmark.FastUntilizeBaseline
-            else functional_unpack_to_dest
-        ),
+        "unpack_to_dest": unpack_to_dest,
         "compile_time_formats": compile_time_formats,
     }
 
@@ -210,9 +226,132 @@ def test_pack_untilize(
         return
 
     res_from_L1 = configuration.run().result
+    if row_datums < 32:
+        res_from_L1 = res_from_L1[: len(golden_tensor)]
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+_ALL_FORMATS = input_output_formats(
+    [
+        DataFormat.Float16_b,
+        DataFormat.Float16,
+        DataFormat.Float32,
+        DataFormat.Int32,
+        DataFormat.Bfp8_b,
+        DataFormat.Fp8_e4m3,
+    ]
+)
+_SMOKE_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Fp8_e4m3),
+]
+# Full and split rows, output rows not contiguous in L1; the 68-tile row exceeds the packer's output offset window for 32-bit data.
+_ROW_DIMENSIONS = [
+    [32, 32],
+    [64, 32],
+    [32, 96],
+    [32, 256],
+    [32, 512],
+    [32, 64],
+    [32, 192],
+    [64, 192],
+    [32, 320],
+    [64, 320],
+    [64, 128],
+    [32, 2176],
+]
+
+
+def _row_block_ct_dim(input_dimensions):
+    return [
+        {32: 1, 96: 0, 256: 0, 512: 0, 64: 1, 192: 3, 320: 5, 128: 2, 2176: 4}[
+            input_dimensions[1]
+        ]
+    ]
+
+
+# narrow_row: every tile row keeps its first row_datums datums; widths 5 and 21 give byte sizes mostly not a multiple of 16, and 20, 24, 28 are
+# whole 16-byte units at some data sizes (the packer then steps each tile's row by its own width).
+_NARROW_DIMENSIONS = [[32, 32], [64, 32], [32, 64], [32, 128]]
+_NARROW_ROW_DATUMS = [5, 8, 16, 20, 21, 24, 28]
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=_SMOKE_FORMATS,
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    input_dimensions=_ROW_DIMENSIONS,
+    block_ct_dim=_row_block_ct_dim,
+)
+def test_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim):
+    _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim)
+
+
+@pytest.mark.nightly
+@skip_for_wormhole
+@parametrize(
+    formats=_ALL_FORMATS,
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    input_dimensions=_ROW_DIMENSIONS,
+    block_ct_dim=_row_block_ct_dim,
+)
+def test_pack_untilize_rows_all_formats(
+    formats, dest_acc, input_dimensions, block_ct_dim
+):
+    _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim)
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=_SMOKE_FORMATS,
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    input_dimensions=_NARROW_DIMENSIONS,
+    row_datums=_NARROW_ROW_DATUMS,
+)
+def test_pack_untilize_narrow_row(formats, dest_acc, input_dimensions, row_datums):
+    test_pack_untilize(
+        formats, dest_acc, input_dimensions, DestSync.Half, 0, row_datums=row_datums
+    )
+
+
+@pytest.mark.nightly
+@skip_for_wormhole
+@parametrize(
+    formats=_ALL_FORMATS,
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    input_dimensions=_NARROW_DIMENSIONS,
+    row_datums=_NARROW_ROW_DATUMS,
+)
+def test_pack_untilize_narrow_row_all_formats(
+    formats, dest_acc, input_dimensions, row_datums
+):
+    test_pack_untilize(
+        formats, dest_acc, input_dimensions, DestSync.Half, 0, row_datums=row_datums
+    )
+
+
+def _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim):
+    if dest_acc == DestAccumulation.Yes and block_ct_dim > 4:
+        pytest.skip("A 32-bit DEST half holds four tiles")
+    if (
+        formats.output_format == DataFormat.Fp8_e4m3
+        and block_ct_dim == 1
+        and block_ct_dim * 32 < input_dimensions[1]
+    ):
+        pytest.skip(
+            "An Fp8_e4m3 block row of one tile pads the next 32 bytes and is refused, https://github.com/tenstorrent/tt-metal/issues/59140"
+        )
+    test_pack_untilize(
+        formats,
+        dest_acc,
+        input_dimensions,
+        DestSync.Half,
+        0,
+        block_ct_dim=block_ct_dim or None,
+    )
