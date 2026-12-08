@@ -9,6 +9,7 @@
 
 #include "cfg_defines.h"
 #include "ckernel_ops.h"
+#include "llk_assert.h"
 
 namespace ckernel
 {
@@ -142,6 +143,29 @@ struct addr_mod_t
         TTI_SETC16(addr_mod_src_reg_addr[mod_index], srca.val() | (srcb.val() << 8));
         TTI_SETC16(addr_mod_dest_reg_addr[mod_index], dest.val() | (fidelity.val() << 13));
         TTI_SETC16(addr_mod_bias_reg_addr[mod_index], bias.val());
+    }
+
+    // Program source and dest registers, not the bias register. Only valid for a mod whose bias increment is 0: no Blackhole code
+    // sets a nonzero one, so the bias register of every address mod stays 0 and the caller's mods never need it written.
+    __attribute__((always_inline)) inline void set_no_bias(const std::uint8_t mod_index) const
+    {
+        LLK_ASSERT(bias.val() == 0, "set_no_bias drops the bias increment, which must be 0");
+        TTI_SETC16(addr_mod_src_reg_addr[mod_index], srca.val() | (srcb.val() << 8));
+        TTI_SETC16(addr_mod_dest_reg_addr[mod_index], dest.val() | (fidelity.val() << 13));
+    }
+
+    // write_bias true is set(), which also writes the bias register; false is set_no_bias(), only valid while the mod's bias is 0.
+    template <bool write_bias>
+    __attribute__((always_inline)) inline void set_with_bias(const std::uint8_t mod_index) const
+    {
+        if constexpr (write_bias)
+        {
+            set(mod_index);
+        }
+        else
+        {
+            set_no_bias(mod_index);
+        }
     }
 };
 
