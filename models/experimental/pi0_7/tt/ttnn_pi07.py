@@ -159,6 +159,7 @@ class TtPi07:
     def _init_vision(self, w):
         # pi0.7 accuracy settings for the pi0.5 SigLIP tower (see post_mortem.md, vision entry)
         os.environ.setdefault("PI0_SIGLIP_GELU_APPROX", "0")
+        os.environ.setdefault("PI0_SIGLIP_GELU", "tanh")  # SigLIP's trained activation; 1 ms faster than exact
         os.environ.setdefault("PI0_SIGLIP_ACT_DTYPE", "bf16")
         os.environ.setdefault("PI0_SIGLIP_LN_FP32", "1")
         os.environ.setdefault("PI0_SDPA_HIFI", "4")
@@ -288,9 +289,12 @@ class TtPi07:
         return out
 
     def _pixels(self, px):
+        """Images -> patches unfolded on the host ([N, 1024, 608]); the tower then skips its device permutes."""
+        pe = self.tower.patch_embed
+        px = pe.host_patches(px, self.cfg.patch_size, pe.in_features_padded)
         if self.tp == 1:
             return ttnn.from_torch(px, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
-        px = torch.cat([px, px[:1].expand(self.tp - px.shape[0], -1, -1, -1)])  # pad cameras to one per chip
+        px = torch.cat([px, px[:1].expand(self.tp - px.shape[0], -1, -1)])  # pad cameras to one per chip
         return ttnn.from_torch(
             px,
             ttnn.bfloat16,
@@ -380,7 +384,7 @@ class TtPi07:
         n = pixels.shape[0]
         if n > 3:  # the SigLIP tower's circular buffers clash with L1 at batch 4: run it in batches of 2
             parts = [
-                self.tower.forward(ttnn.slice(pixels, (i, 0, 0, 0), (i + 2, *list(pixels.shape)[1:])))
+                self.tower.forward(ttnn.slice(pixels, (i, 0, 0), (i + 2, *list(pixels.shape)[1:])))
                 for i in range(0, n, 2)
             ]
             feats = ttnn.concat(parts, dim=0)

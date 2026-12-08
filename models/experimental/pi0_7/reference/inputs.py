@@ -6,7 +6,7 @@ import torch
 from models.experimental.pi0_7.reference.torch_pi07 import Pi07Config
 
 PROMPT = "Task: pick up the red cup and put it on the plate. Subtask: reach for the cup. Speed: 5. Quality: 5. Mistake: no. Control Mode: joint.\n"
-MAX_TEXT_TOKENS = 63  # 3*256 image + 63 text + 1 state = 832 = 26 tiles
+MAX_TEXT_TOKENS = 63  # 4*256 image + 63 text + 1 state = 1088 = 34 tiles
 
 
 def example_inputs(cfg: Pi07Config, tokenizer_path, num_cams=4, batch=1, seed=0):

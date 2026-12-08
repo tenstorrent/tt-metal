@@ -40,8 +40,8 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 | Vision, 4 cameras | — | 16.7 ms | same as 1×8 |
 | Prefix, 1,088 tokens | — | 62.1 ms | same as 1×8 |
 | Denoise, 5 steps | — | 5 × 13.5 ms | 5 × ~13.5 ms over 8 chips |
-| **Full forward, traced** | **222.2 ms** | 145.8 ms (before the expert fusions) | **137.7 ms** |
-| Actions PCC vs reference | 0.99953 | 0.99954 | 0.99921 |
+| **Full forward, traced** | **213.6 ms** | 145.8 ms (before the expert fusions) | **136.4 ms** |
+| Actions PCC vs reference | 0.99952 | 0.99954 | 0.99921 |
 
 Earlier 3-camera (832-token) numbers: 1 chip 185.4 ms, 1×4 mesh 131.7 ms, PCC 0.9994.
 
@@ -531,3 +531,39 @@ Tried and dropped (micro-benchmarked at M = 64 first, or measured in place):
 What's left is mostly kernel-bound with stock ops: head split (38 µs on 2 cores), the six norms (~13 µs each on 2 cores),
 softmax, RoPE. Going further means custom kernels (π0.5 wrote fused ones: create-heads + RoPE, norm emitting a sharded
 layout, gated-residual epilogues) or a different row count per op.
+
+### 2026-12-08: Vision tower: host patch unfold + tanh GELU
+
+**Correction:** π0.7 already ran π0.5's tuned SigLIP tower (since the "reuse our π0.5 TT SigLIP" entry). It is slower per
+camera than π0.5's because of the image size, not the code: 448 px gives 1,024 patches per camera vs π0.5's 256. That is
+4× the matmul work and 16× the attention, so π0.5's per-camera vision time is out of reach on one chip per camera.
+
+**Profile** (one camera, one chip, traced 16.2 ms; device kernels 15.8 ms over 363 ops):
+
+| Op | Time | Note |
+|---|---|---|
+| Matmuls | 7.8 ms | FC1 159 µs vs 53 µs for QKV of the same size: the fused exact (erf) GELU costs ~2.9 ms over 27 layers |
+| SDPA (16 heads, 1024², head_dim 72 padded to 96, HiFi4) | 3.4 ms | 128 µs/layer |
+| Patch extraction (2 permutes + 2 reshapes) | 1.25 ms | pure data movement |
+| Head split / concat | 1.7 ms | split on 32 cores |
+| LayerNorm (fp32) | 0.9 ms | |
+
+Kept:
+
+| Change | Tower, traced | PCC vs HF (dog / rand / rand) |
+|---|---|---|
+| baseline | 16.17 ms | 0.9647 / 0.9458 / 0.9602 |
+| + patches unfolded on the host (`PatchEmbeddingTTNN.host_patches`; `forward` takes `[N, 1024, 608]`) | 14.80 ms | bit-exact (max diff 0) |
+| + fused `GELU_TANH` (`PI0_SIGLIP_GELU=tanh`): SigLIP's trained activation is `gelu_pytorch_tanh`; erf was only "closer" | **13.75 ms** | 0.9685 / 0.9431 / 0.9634 (mean 0.9569 → 0.9583) |
+
+Tried and dropped: SDPA HiFi2 (−0.12 ms, PCC −0.005 to −0.01); SDPA chunks 128/256, 256/256, 64/512 (all slower than the
+default 64/256).
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 1 chip | 222.2 ms | **213.6 ms** | 0.99952 (prefix K/V PCC slightly up at every checked layer) |
+| 16-chip pipeline | 137.7 ms | **136.4 ms** | 0.99921 (same) |
+
+**Open:** the 16-chip run gained 1.3 ms, not the ~2.4 ms the tower saved per chip; not yet profiled why.
+Bigger vision cuts need either splitting each camera over the 4 idle row-0 chips (sequence-parallel with a per-layer
+K/V exchange between chip pairs; needs pair-local collectives inside the 1×8 prefix trace) or fused SigLIP kernels.

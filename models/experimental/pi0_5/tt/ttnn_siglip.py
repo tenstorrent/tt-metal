@@ -67,6 +67,11 @@ _SIGLIP_W_DTYPE = ttnn.bfloat16 if os.environ.get("PI0_SIGLIP_W_DTYPE", "bf8") =
 # Fused FC1 GELU: fast/approximate by default (pi0.5). Gemma3's SigLIP drives the MLP far harder; the approximate
 # GELU made its MLP 10-40x less accurate than CPU bf16 and dragged the 27-layer PCC to ~0.88. pi0.7 sets this to 0.
 _SIGLIP_GELU_APPROX = os.environ.get("PI0_SIGLIP_GELU_APPROX", "1") != "0"
+# PI0_SIGLIP_GELU=tanh: fused tanh GELU, the activation SigLIP was trained with (gelu_pytorch_tanh); overrides the above.
+if os.environ.get("PI0_SIGLIP_GELU") == "tanh":
+    _SIGLIP_GELU_ACT = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH)
+else:
+    _SIGLIP_GELU_ACT = (ttnn.UnaryOpType.GELU, _SIGLIP_GELU_APPROX)
 # Matmul fidelity for SigLIP linears (patch embed, QKV/O, MLP). HiFi2 default (pi0.5); pi0.7 may set HiFi4.
 _SIGLIP_FIDELITY = ttnn.MathFidelity.HiFi4 if os.environ.get("PI0_SIGLIP_HIFI4") == "1" else ttnn.MathFidelity.HiFi2
 # PI0_SIGLIP_LN_FP32=1: layer norms accumulate in fp32 (default config accumulates in bf16)
@@ -423,9 +428,39 @@ class PatchEmbeddingTTNN:
 
         x = pixel_values
 
-        if self._use_fold:
+        # already unfolded + padded on the host (see host_patches): straight to the linear
+        x_is_patches = len(x.shape) == 3 and x.shape[-1] == self.in_features_padded
+        if self._use_fold and not x_is_patches:
             return self._forward_fold(x)
 
+        if not x_is_patches:
+            x = self._unfold_device(x)
+        out = ttnn.linear(
+            x,
+            self._linear_weight,
+            bias=self._linear_bias,
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+            compute_kernel_config=self.compute_kernel_config,
+            core_grid=self.core_grid,
+        )
+        if not x_is_patches:
+            ttnn.deallocate(x)
+        return out
+
+    @staticmethod
+    def host_patches(pixel_values: torch.Tensor, patch_size: int, padded_features: int) -> torch.Tensor:
+        """Host-side unfold: (B, C, H, W) -> (B, num_patches, padded_features), same (kh, kw, c) order as the device path.
+
+        Feeding this to forward() skips the device permutes/reshapes (~1.25 ms per 448 px image on Blackhole).
+        """
+        B, C, H, W = pixel_values.shape
+        ph, pw = H // patch_size, W // patch_size
+        x = pixel_values.permute(0, 2, 3, 1).reshape(B, ph, patch_size, pw, patch_size, C)
+        x = x.permute(0, 1, 3, 2, 4, 5).reshape(B, ph * pw, patch_size * patch_size * C)
+        return torch.nn.functional.pad(x, (0, padded_features - x.shape[-1]))
+
+    def _unfold_device(self, x):
         # Step 2: Permute to channel-last: (B, C, H, W) -> (B, H, W, C)
         # Note: This uses generic kernel since last 2 dims move, but unavoidable
         x = ttnn.permute(x, (0, 2, 3, 1))
@@ -439,21 +474,7 @@ class PatchEmbeddingTTNN:
             pad_amount = self.in_features_padded - current_features
             # Use ttnn.pad: pad last dimension
             x = ttnn.pad(x, [(0, 0), (0, 0), (0, pad_amount)], value=0.0)
-
-        # Step 5: TTNN linear (already in TILE - no conversion needed!)
-        out = ttnn.linear(
-            x,
-            self._linear_weight,
-            bias=self._linear_bias,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_kernel_config,
-            core_grid=self.core_grid,
-        )
-
-        ttnn.deallocate(x)
-
-        return out
+        return x
 
 
 # ============================================================================
@@ -657,6 +678,8 @@ class SigLIPAttentionTTNN:
         # both wrong semantically and not consistent with the chunked
         # attention's intended granularity.
         q_chunk, k_chunk = sdpa_prefill_chunk_sizes(n_seq, n_seq)
+        if os.environ.get("PI0_SIGLIP_SDPA_CHUNKS"):  # "q,k": SigLIP-only override (pi0.7 runs 1024 tokens/image)
+            q_chunk, k_chunk = (int(v) for v in os.environ["PI0_SIGLIP_SDPA_CHUNKS"].split(","))
         sdpa_cfg = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.grid_size,
             q_chunk_size=q_chunk,
@@ -965,7 +988,7 @@ class SigLIPMLPTTNN:
             _SIGLIP_INTERMEDIATE_PADDED_TILES,
             gx,
             gy,
-            activation=(ttnn.UnaryOpType.GELU, _SIGLIP_GELU_APPROX),
+            activation=_SIGLIP_GELU_ACT,
             dst_budget=4,
         )
         x = ttnn.linear(
@@ -1033,7 +1056,7 @@ class SigLIPMLPTTNN:
             self.grid_size[0],
             self.grid_size[1],
             in0_block_w=4,
-            activation=(ttnn.UnaryOpType.GELU, _SIGLIP_GELU_APPROX),
+            activation=_SIGLIP_GELU_ACT,
             dst_budget=4,
         )
         fc2_pcfg = build_matmul_pcfg(

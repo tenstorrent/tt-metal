@@ -39,5 +39,5 @@ Knobs: `PI07_MM_FIDELITY` / `PI07_MM_FP32ACC` (matmul accuracy, default HiFi2 + 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 222.2 ms | 145.8 ms | 137.7 ms |
-| Actions PCC vs reference | 0.99953 | 0.99954 | 0.99921 |
+| Full forward | 213.6 ms | 145.8 ms | 136.4 ms |
+| Actions PCC vs reference | 0.99952 | 0.99954 | 0.99921 |
