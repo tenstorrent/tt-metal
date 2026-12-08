@@ -96,6 +96,8 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   case " $NEVER " in *" $b "*) echo "never used by task 1495 (hard-coded)"; return ;; esac
   case " $BOXES " in *" $b "*) ;; *) echo "not one of the three allowed boxes"; return ;; esac
   "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$b\"" || { echo "machines.allowed does not name it"; return; }
+  # a hold FastH3 itself put on the box for this task (file hold-<box> in the data folder, its text is the reason)
+  [ ! -e "$DA/hold-$b" ] || { echo "held for task 1495: $(head -c 160 "$DA/hold-$b" | tr '\n' ' ')"; return; }
   if other_holds $b; then echo "arm $OTHER of this task holds it (one render a host)"; return; fi
   row=$(quad_row $b); [ -n "$row" ] || { echo "no row in Quad's file"; return; }
   IFS='|' read -r st un ot up <<< "$row"
@@ -208,9 +210,12 @@ if [ $mode = start ]; then
   n=$(grep -c '^try=' "$ST" 2> /dev/null); n=${n:-0}
   JOB=bean1495$a; [ "$n" = 0 ] || JOB=bean1495${a}r$n
   verb="starts one CPU-only reference render"; [ $resume = 1 ] && verb="starts its CPU-only reference render again, from its saved forwards,"
-  "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) $verb on $b now; your row for the box reads free. It uses 28 threads on cores 4-31 at nice 19 and idle I/O (CPUs 0-3 and 32-35 and the weka cores stay free), about 90 to 250 GB of RAM (the last third of the run is not measured yet), for about 25 hours, 32 at most; files only under $T (under 100 GB); no chip access, no reset, no sudo. A watcher reads your row for $b every 5 minutes: when it stops reading free, when its until time is under $((LEAVE_S / 60)) minutes ahead, or when your tray soak or a tray test shows on the box, the render leaves once the forward it is in is saved. A forward takes about 75 minutes in the first 10 hours, then an estimated 4 to 5 hours for each of the last three. If you need the box sooner than that, tell FastH3 and we stop it at once. We tell you when it has gone. [Authored by AI]" > "$D/quad-$JOB.txt" 2>&1
+  "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) $verb on $b now; your row for the box read free with others_device_ok yes on two reads 3 minutes apart. It uses 28 threads on cores 4-31 at nice 19 and idle I/O (CPUs 0-3 and 32-35 and the weka cores stay free), about 90 to 250 GB of RAM (the last third of the run is not measured yet), for about 25 hours, 32 at most; files only under $T (under 100 GB); no chip access, no reset, no sudo. A watcher reads your row for $b every 2 minutes: once the row no longer reads free the render is stopped at once (the driver gets TERM, within about 3 minutes of your row's write); when its until time is under $((LEAVE_S / 60)) minutes ahead, or its others_device_ok is no longer yes, it leaves once the forward it is in is saved (about 75 minutes each in the first 10 hours, an estimated 4 to 5 hours for each of the last three). We tell you when it has gone. [Authored by AI]" > "$D/quad-$JOB.txt" 2>&1
   rc=$?; put "quad.$JOB" $rc; say "note to Quad: rc $rc"
   [ $rc = 0 ] || fail 5 "the note to Quad was not sent (rc $rc: $(tail -n 1 "$D/quad-$JOB.txt" | cut -c1-200)): nothing staged or started on $b"
+  # tt-buddy's note 828041bdcd4a2c7f: CPU-only work is not registered with a broker, so tt-buddy is told before the start
+  "$TTP" note --to tt-buddy "FastH3 task 1495 (arm $ARM) $verb on $b now. CPU only, not registered with a broker: 28 threads on cores 4-31 at nice 19 and idle I/O, files only under $T, no chip access, no reset, no sudo; about 25 hours, 32 at most. The machine change ledger has it and Quad is told. A watcher reads Quad's row for $b every 2 minutes and stops the render at once when the row no longer reads free. [Authored by AI]" > "$D/buddy-note-$JOB.txt" 2>&1
+  say "note to tt-buddy: rc $?"
   if ! has "change.$b"; then
     "$TTP" machines change add $b "task 1495: one CPU-only float32 reference render of the card's two-pass workflow on the authors' ComfyUI code (arm $ARM, seed 43, 243 frames, 1344x768) under $T, 28 threads on cores 4-31 at nice 19; removed by tt-project/t1495/bean/clean1495.sh when its files are on blx04" --undo "ssh $b rm -rf $T" --expires 3d > "$D/change-$b.txt" 2>&1; rc=$?
     say "machine change: rc $rc: $(tail -n 2 "$D/change-$b.txt" | cut -c1-200 | tr '\n' ' ')"
