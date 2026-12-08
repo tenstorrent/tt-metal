@@ -537,5 +537,8 @@ TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshAtomicInc) {
 
 // On the sender's own device the NoC increments the word itself, from another core.
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshAtomicIncOwnDevice) {
+    if (devices_[0]->compute_with_storage_grid_size().x < 2) {
+        GTEST_SKIP() << "needs a second core on the device; a column device has one";
+    }
     HorizonFabricAtomicIncCommon(*devices_[0], *devices_[0], 0, 0, CoreCoord{1, 0});
 }
