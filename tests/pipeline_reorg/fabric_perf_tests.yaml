@@ -85,14 +85,15 @@
 # EXPERIMENT ONLY (not for merge): forwarding / local-write NOC A/B on one LB machine.
 - name: LB NOC experiment
   cmd: |
+    mkdir -p generated/fabric
     run() {
-      name=$1; shift
-      env "$@" TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 timeout 600 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/exp_bh_lb_noc_forwarding.yaml > generated/exp_$name.log 2>&1
-      echo "variant $name rc=$?"
+      name=$1; shift; rc=0
+      env "$@" TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 timeout 600 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/exp_bh_lb_noc_forwarding.yaml > generated/exp_$name.log 2>&1 || rc=$?
+      echo "variant $name rc=$rc"
       mkdir -p generated/fabric/exp_$name
       find generated/fabric -maxdepth 1 -type f -exec mv {} generated/fabric/exp_$name/ \;
       cp generated/exp_$name.log generated/fabric/exp_$name/
-      grep -E 'Tests: [0-9]+ executed|TT_FATAL|timed out' generated/exp_$name.log | tail -3
+      grep -E 'Tests: [0-9]+ executed|TT_FATAL|timed out' generated/exp_$name.log | tail -3 || true
     }
     run A
     run B TT_FABRIC_EXP_FWD_NOC=0
