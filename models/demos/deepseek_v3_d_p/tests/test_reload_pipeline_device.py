@@ -261,11 +261,11 @@ def _synthetic_builder(mesh_device, device_params, views):
     return builder, config
 
 
-# DRAM a bank a stage build may leave behind after its teardown. Measured on ML4 MoE layers (dev15, 2026-12-08):
-# 31 small buffers, 177,664 B a bank, every build (1,598,976 B after the first, the mesh's own state with it), held
-# by runtime state outside the stage (proposed work item); a stage's weights, KV caches and forward buffers are
-# ~150 MB a bank, so a teardown that kept any of them fails.
-TEARDOWN_RESIDUE_BOUND = 2 * 2**20
+# DRAM a bank a stage build may leave behind after its teardown: state held outside the stage (proposed work item).
+# Measured (2026-12-08): up to 2,496,576 B for the first build of a process (layers 0-1 and the embedding, with the
+# mesh's own first-use state), 24-530 KB for later ones (dev15-dev17). The smallest stage, dense layer 0, is
+# 19.5 MiB a bank of weights alone, so a teardown that kept any stage's weights fails.
+TEARDOWN_RESIDUE_BOUND = 4 * 2**20
 
 
 def _assert_no_leak(views, stages: int):
