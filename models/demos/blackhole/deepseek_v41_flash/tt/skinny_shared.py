@@ -12,6 +12,7 @@ import struct
 import torch
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
 from models.demos.blackhole.deepseek_v41_flash.tt import skinny as SK
 from models.demos.blackhole.deepseek_v41_flash.tt.skinny import KDIR, NB, TB8, _acc, _core_set, _hash
 
@@ -93,9 +94,6 @@ class SkinnyShared:
                 w2t[c, b] = torch.stack([tl(d, k, 20 * b + j) for j in range(20) for k in range(9)])
         self.w01 = bank_seq_weight(md, w01)
         self.w2 = bank_seq_weight(md, w2t)
-        self.cores = SK.bank_cores(md)
-        self.vcs = SK._vcs(self.cores)
-        self.phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in self.cores]
         self.fp32 = int(os.environ.get("DSV41_SKINNY_FP32", "1"))
         self.ring = 360
 
@@ -104,13 +102,19 @@ class SkinnyShared:
         assert T <= 16
         MT = 1 if T <= 8 else 2
         md = self.md
-        xc = h.layout == ttnn.ROW_MAJOR_LAYOUT
-        cores = self.cores
-        core_set = _core_set(cores)
         if out is None:
             out = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG
             )
+        BP.generic_op(md, [h, self.w01, self.w2, out], lambda cores: self._program(cores, h, MT, out))
+        return out
+
+    def _program(self, cores, h, MT, out):
+        md = self.md
+        xc = h.layout == ttnn.ROW_MAJOR_LAYOUT
+        vcs = SK._vcs(cores)
+        phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
+        core_set = _core_set(cores)
         ring = self.ring
         (
             CB_X,
@@ -159,7 +163,7 @@ class SkinnyShared:
                     kernel_source=f"{KDIR}/sk_reader.cpp",
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=_core_set([cc]),
-                    compile_time_args=SK.reader_ct(CB_W, i, self.vcs[i], ph),
+                    compile_time_args=SK.reader_ct(CB_W, i, vcs[i], ph),
                     runtime_args=ttnn.RuntimeArgs(),
                     common_runtime_args=[],
                     config=ttnn.ReaderConfigDescriptor(),
@@ -173,7 +177,7 @@ class SkinnyShared:
             rt_w[cc.x][cc.y] = [i, i * self.NCOL]
             rt_c[cc.x][cc.y] = [i]
         common_w = [h.buffer_address(), out.buffer_address()]
-        for p in self.phys:
+        for p in phys:
             common_w += [p.x, p.y]
         writer = ttnn.KernelDescriptor(
             kernel_source=f"{KDIR}/sk_sh_writer.cpp",
@@ -267,6 +271,6 @@ class SkinnyShared:
             self.w2.buffer_address(),
             tuple(_acc(h)),
             tuple(_acc(out)),
+            tuple((c.x, c.y) for c in cores),
         )
-        ttnn.generic_op([h, self.w01, self.w2, out], prog)
-        return out
+        return prog

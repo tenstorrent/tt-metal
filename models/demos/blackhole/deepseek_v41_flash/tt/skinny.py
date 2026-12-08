@@ -12,6 +12,7 @@ import os
 import torch
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
 from models.demos.blackhole.deepseek_v41_flash.tt.attn_fused import compact_pb as AFPB
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skinny_kernels")
@@ -203,10 +204,6 @@ class SkinnyWoAB:
         )  # ct_dim: weight columns per custom_mm call (k-major column groups in DRAM; 8.1 ns vs 10.4 ns per tile product)
         self.wa = bank_weight_cols(md, wo_a, ct=self.ctd)
         self.wb = bank_weight_rows(md, wo_b, ct=self.ctd)
-        self.cores = bank_cores(md)
-        assert len(self.cores) == NB
-        self.vcs = _vcs(self.cores)
-        self.phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in self.cores]
         self.ring = int(os.environ.get("DSV41_SKINNY_RING", "384"))
         self.sbk1 = int(os.environ.get("DSV41_SKINNY_SBK1", "64"))
         self.sbk2 = int(os.environ.get("DSV41_SKINNY_SBK2", "32"))
@@ -217,6 +214,20 @@ class SkinnyWoAB:
     def __call__(self, c, T, part=None):
         md = self.md
         assert T <= 16
+        if part is None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import l1act
+
+            part = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, l1act.mc()
+            )  # (DSV41_L1_ACT: L1 interleaved)
+        BP.generic_op(md, [c, self.wa, self.wb, part], lambda cores: self._program(cores, c, T, part))
+        return part
+
+    def _program(self, cores, c, T, part):
+        md = self.md
+        assert len(cores) == NB
+        vcs = _vcs(cores)
+        phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(cc.x, cc.y)) for cc in cores]
         MT, G = (
             1 if T <= 8 else 2
         ), 1  # T = 9..16: two 8-row tiles (compute-bound on one core per bank, see the 2-cores-per-bank variant)
@@ -233,14 +244,7 @@ class SkinnyWoAB:
             SBW1 -= 1
         while PN2 % SBW2:
             SBW2 -= 1
-        cores = self.cores
         core_set = _core_set(cores)
-        if part is None:
-            from models.demos.blackhole.deepseek_v41_flash.tt import l1act
-
-            part = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, 1, 32, 5120]), ttnn.bfloat16, ttnn.TILE_LAYOUT, md, l1act.mc()
-            )  # (DSV41_L1_ACT: L1 interleaved)
         sbk1, sbk2, ring = self.sbk1, self.sbk2, self.ring
         nsub1, nsub2 = self.KT1 // sbk1, self.KT2 // sbk2
         ctd = self.ctd
@@ -276,7 +280,7 @@ class SkinnyWoAB:
                     kernel_source=f"{KDIR}/sk_reader.cpp",
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=_core_set([cc]),
-                    compile_time_args=reader_ct(CB_W, i, self.vcs[i], ph),
+                    compile_time_args=reader_ct(CB_W, i, vcs[i], ph),
                     runtime_args=ttnn.RuntimeArgs(),
                     common_runtime_args=[],
                     config=ttnn.ReaderConfigDescriptor(),
@@ -286,7 +290,7 @@ class SkinnyWoAB:
         for i, cc in enumerate(cores):
             rt_w[cc.x][cc.y] = [i * PN1, i * PN2, i]
         common_w = [c.buffer_address(), part.buffer_address()]
-        for p in self.phys:
+        for p in phys:
             common_w += [p.x, p.y]
         writer = ttnn.KernelDescriptor(
             kernel_source=f"{KDIR}/sk_woab_writer.cpp",
@@ -367,6 +371,6 @@ class SkinnyWoAB:
             self.wb.buffer_address(),
             tuple(_acc(c)),
             tuple(_acc(part)),
+            tuple((cc.x, cc.y) for cc in cores),
         )
-        ttnn.generic_op([c, self.wa, self.wb, part], prog)
-        return part
+        return prog
