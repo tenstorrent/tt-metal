@@ -12,7 +12,7 @@ It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoi
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
 Serving is not wired yet. ``check_binding`` validates a stage's mesh, chunk and KV window against the
-model's dimensions; after it, ``build_runtime`` refuses to build while a feature in ``PENDING_FEATURES``
+model's dimensions, and its layer range against the KV-sharing schedule; after it, ``build_runtime`` refuses to build while a feature in ``PENDING_FEATURES``
 is missing from the shared device path, and ``allocate_kv_cache`` refuses until the KV layout for shared
 layers exists.
 
@@ -36,7 +36,6 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapt
 # lands a feature removes its entry; build_runtime builds once the tuple is empty.
 PENDING_FEATURES = (
     ("tt_metal_tracker-5nmd.2.4", "checkpoint loader for the consolidated fp8 files and their weight cache"),
-    ("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),
     ("tt_metal_tracker-5nmd.2.9", "indexer queries from the hidden state, and the indexer of a NoPE layer"),
 )
 
@@ -93,9 +92,13 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # ------------------------------------------------------------------
     # Binding a stage
     # ------------------------------------------------------------------
-    def check_binding(self, params: PrefillRunParams, num_dram_banks: int) -> None:
+    def check_binding(self, params: PrefillRunParams, num_dram_banks: int, hf_config=None) -> None:
         """Reject a stage this model cannot run on: every quantity the stage's mesh, chunk and KV window
-        divide must divide exactly, because the layout code below floor-divides."""
+        divide must divide exactly, because the layout code below floor-divides; and the KV-sharing schedule
+        (``hf_config``'s, default the model's) must be one prefill relays, with at most one KV record across
+        each of the stage's boundaries. Any layer split is accepted otherwise: a consumer on a later stage than
+        its source takes the source's record across every boundary in between (tt/mla/kv_sharing.py)."""
+        from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
 
         cfg = self.model_config
@@ -136,6 +139,14 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             )
         check_kv_bank_aligned(params.max_seq_len, params.max_seq_len // stripes, num_dram_banks)
 
+        hf_config = hf_config if hf_config is not None else mistral_large_4_hf_config()
+        kv_sharing.check_kv_schedule(hf_config)
+        try:
+            kv_sharing.receives_kv_record(hf_config, params.first_layer_idx)
+            kv_sharing.forwards_kv_record(hf_config, params.first_layer_idx, params.num_layers)
+        except ValueError as error:
+            raise ValueError(f"{what} layers [{params.first_layer_idx}, {last_layer}): {error}") from error
+
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
         """Not available: layers that attend to another layer's KV own no cache rows, and that layout is
         not designed yet. The base class's dense cache would be the wrong one."""
@@ -147,7 +158,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         from models.demos.common.prefill.runners.migration import get_num_dram_banks
 
-        self.check_binding(params, get_num_dram_banks(mesh_device))
+        self.check_binding(params, get_num_dram_banks(mesh_device), hf_config)
         if PENDING_FEATURES:
             missing = "; ".join(f"{feature} ({item})" for item, feature in PENDING_FEATURES)
             raise NotImplementedError(f"{self.name}: the device path does not support this model yet: {missing}")

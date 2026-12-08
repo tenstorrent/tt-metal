@@ -35,6 +35,36 @@ def owns_kv(config, layer_idx: int) -> bool:
     return kv_source(config, layer_idx) == layer_idx
 
 
+def check_kv_schedule(config) -> None:
+    """Refuse a ``kv_source_layers`` schedule prefill cannot run: every consumer reads an earlier layer (the record
+    exists only once its source has run on the chunk), that layer computes its own KV (records are not relayed
+    twice), and both store the same record (both NoPE or both RoPE: a NoPE layer's record has zero rope columns,
+    a RoPE layer's rotated ones; the record width is the model's, the same on every layer)."""
+    sources = getattr(config, "kv_source_layers", None)
+    if sources is None:
+        return
+    num_layers = config.num_hidden_layers
+    if len(sources) != num_layers:
+        raise ValueError(f"KV sharing: kv_source_layers has {len(sources)} entries for {num_layers} layers")
+    uses_rope = getattr(config, "no_rope_layers", None)
+    kind = lambda layer: "RoPE" if uses_rope[layer] else "NoPE"  # noqa: E731
+    for layer, source in enumerate(sources):
+        if source == layer:
+            continue
+        if not 0 <= source < layer:
+            raise ValueError(f"KV sharing: layer {layer} attends to layer {source}'s KV, which is not an earlier layer")
+        if sources[source] != source:
+            raise ValueError(
+                f"KV sharing: layer {layer} attends to layer {source}'s KV, but layer {source} owns none "
+                f"(it attends to layer {sources[source]}'s)"
+            )
+        if uses_rope is not None and uses_rope[layer] != uses_rope[source]:
+            raise ValueError(
+                f"KV sharing: layer {layer} ({kind(layer)}) attends to layer {source}'s ({kind(source)}) KV; "
+                "their records differ in the rope columns"
+            )
+
+
 def kv_record_sources(config) -> frozenset:
     """The layers at least one other layer attends to: each packs and hands on a KV record per chunk."""
     sources = getattr(config, "kv_source_layers", None)

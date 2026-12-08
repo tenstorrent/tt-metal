@@ -282,6 +282,58 @@ def test_binding_rejects_ttmoe(monkeypatch, expect_error):
         get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM_BANKS)
 
 
+def _schedule(edit):
+    config = mistral_large_4_hf_config()
+    sources = list(config.kv_source_layers)
+    edit(sources)
+    config.kv_source_layers = sources
+    return config
+
+
+@pytest.mark.parametrize(
+    "edit, message",
+    [
+        pytest.param(
+            lambda s: s.__setitem__(39, 43), "layer 39 attends to layer 43's KV, which is not an earlier", id="later"
+        ),
+        pytest.param(lambda s: s.__setitem__(39, 39 + 33), "layer 39 attends to layer 72's KV", id="past-the-model"),
+        pytest.param(
+            lambda s: s.__setitem__(43, 39), "layer 39 owns none \\(it attends to layer 35's\\)", id="chained"
+        ),
+        pytest.param(
+            lambda s: s.__setitem__(39, 34), "layer 39 \\(NoPE\\) attends to layer 34's \\(RoPE\\)", id="rope-mismatch"
+        ),
+        pytest.param(lambda s: s.pop(), "kv_source_layers has 71 entries for 72 layers", id="length"),
+    ],
+)
+def test_binding_rejects_a_kv_schedule_prefill_cannot_relay(edit, message, expect_error):
+    with expect_error(ValueError, message):
+        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM_BANKS, _schedule(edit))
+
+
+def test_binding_accepts_any_layer_split_of_the_kv_schedule(monkeypatch):
+    # Uneven and same-stage splits bind; the stage roles themselves are test_kv_sharing.py's.
+    adapter = get_adapter("mistral_large_4")
+    for counts in ([10, 10, 10, 6, 9, 9, 9, 9], [12, 12, 16, 32], [36, 4, 32], [72]):
+        monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", ",".join(map(str, counts)))
+        for first, count in compute_layer_split(MistralLarge4Config.NUM_LAYERS, len(counts)):
+            adapter.check_binding(_params(first, count), BLACKHOLE_DRAM_BANKS)
+
+
+def test_binding_rejects_a_stage_boundary_that_would_carry_two_kv_records(expect_error):
+    # Layer 41 (a RoPE layer, as is 40) attends to layer 40: the cut before layer 41 would carry 35's and 40's records.
+    config = _schedule(lambda sources: sources.__setitem__(41, 40))
+    adapter = get_adapter("mistral_large_4")
+    adapter.check_binding(_params(36, 4), BLACKHOLE_DRAM_BANKS, config)  # cuts before 36 and 40: one record each
+    message = (
+        "layers \\[41, 50\\): KV sharing: the cut before layer 41 would carry the KV records of layers \\[35, 40\\]"
+    )
+    with expect_error(ValueError, message):
+        adapter.check_binding(_params(41, 9), BLACKHOLE_DRAM_BANKS, config)
+    with expect_error(ValueError, "the cut before layer 41"):
+        adapter.check_binding(_params(36, 5), BLACKHOLE_DRAM_BANKS, config)
+
+
 def test_build_runtime_checks_the_binding_then_names_what_is_missing(expect_error):
     adapter = get_adapter("mistral_large_4")
     hf_config = adapter.load_hf_config()
