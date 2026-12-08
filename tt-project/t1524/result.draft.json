@@ -1,0 +1,105 @@
+{
+ "status": "done",
+ "summary": "Yes: with references, frame 0 is darker than the start picture once the TV range is allowed for. On base H3 (ex4, seed 44, 10 s, 1344x768, same noise, tree https://github.com/tenstorrent/tt-metal/commit/bb3645e89ac9, which is on origin/ltx-rt) the exported clip reads -3.7 (LightX2V references adapter, first + last), -4.0 (sheet + first + last), -4.9 (sheet + first), -3.1 and -3.9 (HyperFlow 8 steps on the references transformer) full-range grey levels under the TV-range copy of the picture, against -1.4 for first + last without references (-1.8 first only); sulphur's own clips read -4.5 to -5.6 the same way, and their rgb24 read adds a constant 1.2 to 1.3 that is ffmpeg's conversion (0.00 with -sws_flags accurate_rnd+full_chroma_int). Step 1's line ('an offset is left if frame 0 reads more than 2 grey levels from the TV-range copy of the picture on still pixels') was met, so step 2 ran: blx04 broker jobs 184, 194 and 203, all rc 0. Per stage at frame 0: start-frame encode 0, export 0.1 or less, the model's first latent -0.3 to -1.65, and the decode with the picture's exact latent at frame 0 -1.1 without references but -2.7 to -3.2 with them; the authors' VAE on CPU decodes the same latents to {{YA}} (our device {{SREF}}, device's share {{DEV}}) and a still of the picture to {{HOLD}}, so {{FOLLOW}} is the decoder carrying the darker latents after frame 0 into it. No stage of our pipeline loses it at frame 0: with references the whole clip darkens from frame 1 (LightX2V -14.5 at frame 8 and -40 at frame 24, HyperFlow flat at -6 to -8 from frame 3) and frame 0 is its brightest frame; task #1313 has the LightX2V dimming in the authors' code too. Sulphur has both replies (notes 2109d1ed0157965d and {{ID}}); no code changed. Not known: whether the authors' code on CPU gives the same with references plus an anchored first frame (none on record: the follow-up), HyperFlow sheet + first (not rendered), other scenes and seeds, and sulphur's ffmpeg version.",
+ "cells": [
+  "tv-range-read",
+  "offset-pair",
+  "sulphur-answer"
+ ],
+ "no_push": "notes, drivers and measurements only: the spec orders no code change",
+ "artifacts": [
+  "tt-project/t1524/NOTES.md",
+  "tt-project/t1524/ROWS-step1.txt",
+  "tt-project/t1524/ROWS-step2.txt",
+  "tt-project/t1524/ROWS-export.txt",
+  "tt-project/t1524/ROWS-host.txt",
+  "tt-project/t1524/REPLY-sulphur.txt",
+  "tt-project/t1524/REPLY2-sulphur.txt",
+  "tt-project/t1524/fit1524.py",
+  "tt-project/t1524/host1524.py",
+  "tt-project/t1524/finish1524.py",
+  "/home/smarton/fasth3/data/t1524/"
+ ],
+ "metrics": {
+  "frame0_exported_tv_all_levels": {
+   "lx-fl": -1.45,
+   "lx-f": -1.85,
+   "lxr-rfl": -4.01,
+   "lxr-fl": -3.69,
+   "lxr-rf": -4.92,
+   "hfr-rfl": -3.94,
+   "hfr-fl": -3.14
+  },
+  "frame0_sulphur_read_mean_levels": {
+   "lx-fl": -2.67,
+   "lx-f": -3.07,
+   "lxr-rfl": -5.2,
+   "lxr-fl": -4.89,
+   "lxr-rf": -6.1,
+   "hfr-rfl": -5.14,
+   "hfr-fl": -4.32
+  },
+  "sulphur_clips_frame0_tv_all_levels": {
+   "lightx2v-rfl2v": -5.54,
+   "lightx2v-rf2v": -5.62,
+   "hyperflow-rfl2v": -4.8,
+   "hyperflow-rf2v": -4.48
+  },
+  "stage_levels": {
+   "anchor_encode": 0.0,
+   "export": "-0.05 to -0.10",
+   "model_latent0": "-0.27 to -1.65",
+   "decode_with_anchor_latent_no_refs": "-1.13 to -1.18",
+   "decode_with_anchor_latent_refs": "-2.67 to -3.21",
+   "authors_vae_cpu_lxr-fl": "{{YA}}",
+   "device_minus_authors_lxr-fl": "{{DEV}}",
+   "authors_vae_still_of_picture": "{{HOLD}}",
+   "following_latents_share": "{{FOLLOW}}",
+   "authors_vae_cpu_lx-fl": "{{YFL}}"
+  },
+  "ffmpeg_rgb24_bias_levels": {
+   "default": -1.26,
+   "accurate_rnd": -1.39,
+   "accurate_rnd+full_chroma_int": 0.0
+  },
+  "step1_line_met": true,
+  "device_jobs_blx04": [
+   184,
+   194,
+   203
+  ]
+ },
+ "tried": [
+  {
+   "title": "TV-range read of sulphur's clips from files (step 1)",
+   "outcome": "kept",
+   "result": "4.5 to 5.6 levels left at frame 0 under the TV-range copy; the line of 2 levels on still pixels was met"
+  },
+  {
+   "title": "Same-noise arms on base H3 with and without references, stage split at frame 0 (step 2)",
+   "outcome": "kept",
+   "result": "-1.4 without references, -3.1 to -4.9 with; encode 0, export 0.1, model's latent 0 -0.3 to -1.65, decode the rest"
+  },
+  {
+   "title": "Authors' VAE on CPU on our own latents (swap, still, own latents)",
+   "outcome": "kept",
+   "result": "authors' decode {{YA}} against device {{SREF}} on the references clip; a still of the picture {{HOLD}}"
+  },
+  {
+   "title": "ffmpeg rgb24 conversion check of sulphur's read",
+   "outcome": "kept",
+   "result": "-1.26 levels by default, 0.00 with -sws_flags accurate_rnd+full_chroma_int (ffmpeg 4.4.2)"
+  }
+ ],
+ "context_gaps": [
+  "no clip of the authors' code with references plus an anchored first frame is on record, so 'the adapter's own' is shown only without the anchored frame (task #1313)",
+  "which ffmpeg build sulphur's lumafit.py runs on (the 1.26 was measured with 4.4.2 on blx04)"
+ ],
+ "followups": [
+  {
+   "title": "continue: CPU reference of the authors' code with references + an anchored first frame (ex4, seed 44): is the fall after frame 0 the adapter's own?",
+   "kind": "work",
+   "spec": "Goal: say whether the darkening of base-H3 clips with references after frame 0, and the 3 to 5 grey levels at frame 0 that come with it, are in the authors' code too or only in our tree. Belongs to obligation o569 (message id 3552); from task #1524.\nOn record (tt-project/t1524/NOTES.md, ROWS-step2.txt, ROWS-export.txt, ROWS-host.txt; tree bb3645e89ac9, which is on origin/ltx-rt; ex4, seed 44, 10 s 243 frames, 1344x768, same noise; full-range levels under the TV-range copy of the first picture): LightX2V ref2v v1.0 with first + last and no sheet (arm lxr-fl) reads -3.7 at frame 0, -14.5 at frame 8, -40 at frame 24; sheet + first (lxr-rf) -4.9, -16.9, -14.4; HyperFlow 8 step v1.0 on the references transformer -3.1 to -3.9 at frame 0, then flat at -6 to -8; LightX2V fl2v without references -1.4 at frame 0 and 0 by frame 5. Split at frame 0: start-frame encode 0, export 0.1 or less, the model's first latent -0.3 to -1.65, the rest is the VAE decoder carrying the darker latents after frame 0 into it (authors' VAE on CPU {{YA}} against the device's {{SREF}}; a still of the picture {{HOLD}}). Task #1313 found LightX2V reference clips without an anchored first frame dim past 124 frames in the authors' code too. No clip of the authors' code with references plus an anchored first frame is on record.\nSteps: 1. One CPU render of the authors' code, on the route and hosts of FastH3's CPU reference renders (processor cores only, state saved after each forward), of arm lxr-fl: LightX2V ref2v v1.0, first + last pictures of ex4 (/home/smarton/chat-int/deploy/monitor/mode_matrix_inputs/ex4/), prompt and settings of tt-project/t1524's job 2, the start noise of /home/smarton/fasth3/data/t1524/lxr-fl/ if the authors' pipeline can take it, else its own seed 44. 2. Read frames 0, 1, 2, 4, 8, 24 and 120 as tt-project/t1524/host1524.py's `off` does (mean over the frame less a 16 px border of Y - (0.859 P + 16), divided by 0.859). 3. Conclusion, one of: 'the authors' code falls the same' (within 2 levels at frames 0, 8 and 24): the darkening is the adapter's own, tell sulphur with `ttp note --reply ab375718822603d0`; or 'ours falls more': name the first forward at which our latents leave the reference's, and hand on a code follow-up on `_call_ref2va` in models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py with the loss per forward. HyperFlow on the references transformer only if the first render differs from ours.\nRestrictions: runs under the exception of message id 2334 (LightX2V and HyperFlow on base H3, check against a CPU reference made with the authors' code); no ErosMax, Mystic or other variant clip and no old Eros clip is rendered, read or measured; no device job; no speed measurement; CPU work on blx04 only through fasth3-cpu at nice 19, the render itself on a host the machine list names. No code change in that task."
+  }
+ ]
+}

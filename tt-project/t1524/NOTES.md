@@ -95,7 +95,7 @@ where a faithful copy would itself read -1.9 to -1.2). What differs between thei
 5. Second note to sulphur with the stage; hand off `done`. If the loss is in the model's latents: `continue:` follow-up for a
    CPU reference render of the authors' code with references + an anchored first frame (none on record).
 
-## Step 2 results (2026-12-08 14:55 EST; device part done, CPU reads)
+## Step 2 results (2026-12-08 about 14:48 EST; device part done, CPU reads)
 
 Job rows (blx04 broker, tree bb3645e89ac9, base H3, ex4, seed 44, 10 s 243 frames, 1344x768, same noise in a job):
 - job 184 (j1, ended 13:22 EST, rc 0): LightX2V fl2v v1.3, arms lx-fl (first + last) and lx-f (first only)
@@ -145,7 +145,7 @@ Why S is -2.7 to -3.2 on the ref2va path and -1.1 on the fl2va path (the same pi
   rows below once it has run.
 
 Sulphur's read against the stored-Y read: the rgb mean sits a constant 1.2 below the tv read in every clip, theirs and
-ours, at frame 0 and at the last frame. Measured 15:05 EST on frame 0 of lxr-fl/frames.yuv (ffmpeg 4.4.2 on blx04):
+ours, at frame 0 and at the last frame. Measured about 14:57 EST on frame 0 of lxr-fl/frames.yuv (ffmpeg 4.4.2 on blx04):
 ffmpeg's default yuv420p -> rgb24 conversion reads -1.26 levels against (Y - 16) / 0.859; `-sws_flags accurate_rnd`
 -1.39; `-sws_flags accurate_rnd+full_chroma_int` +0.00. So 1.2 to 1.3 of every offset in their read is the conversion,
 not the clip. This goes to sulphur as the change to their read.
@@ -154,10 +154,10 @@ Later frames, theirs against ours with their read (rgb mean, all pixels): LightX
 -22.3 / -32.0, f120 -25.5 / -35.3. Task 1313's record: LightX2V reference clips of 158 frames dim on 2 of 2 seeds and
 on the CPU reference of the authors' code (there without an anchored first frame).
 
-## Next step at the wake (2) (written 2026-12-08 15:08 EST)
+## Next step at the wake (2) (written 2026-12-08 14:59 EST)
 
 Running detached: `host1524` (units y:lxr-fl hold:lxr-fl y:lx-fl m:lxr-fl; one 7-latent decode with the authors' VAE on
-4 threads at nice 19 takes over 6 minutes; started 14:49 EST). Check:
+4 threads at nice 19 takes over 6 minutes; started 14:50 EST). Check:
 `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5792/host1524.rc`. Rows:
 `grep -n "^(y)\|^(hold)\|^(m)\|decoded" /home/smarton/fasth3/data/t1524/host/host1524.txt | cut -c1-520`
 (`host.done` in that folder is from the earlier ramp/anc call: do not use it as the marker.)
@@ -179,3 +179,22 @@ Running detached: `host1524` (units y:lxr-fl hold:lxr-fl y:lx-fl m:lxr-fl; one 7
    follow-ups: `continue:` CPU reference render of the authors' code with references + an anchored first frame (ex4,
    seed 44; LightX2V ref2v and HyperFlow on the references transformer) to say whether the fall after frame 0 and the
    frame-0 offset are the adapters' own; and for case B or C the code follow-up named there.
+
+### The wake's steps as commands (written 2026-12-08 15:10 EST; they replace steps 1-4 above where they differ)
+
+Wait probe: `tt-project/t1524/wait1524.sh` (exit 0 once y:lxr-fl, hold:lxr-fl and y:lx-fl have their rows, or the job ended).
+1. `python3 -I -B tt-project/t1524/finish1524.py | cut -c1-330`: copies the rows to ROWS-host.txt, prints the frame-0
+   numbers, the split of the device's -2.94 and `CASE A|B|C|unclear|none yet`. For case A it writes REPLY2-sulphur.txt
+   (the draft with its {{HOST}} sentence; must be under 4,000 characters) and result.caseA.json (from result.draft.json).
+2. Case A: `tt-project/harness/bin/ttp note --reply ab375718822603d0 "$(cat tt-project/t1524/REPLY2-sulphur.txt)"`,
+   note the id it prints here and in place of `{{ID}}` in result.caseA.json; `ttp note "t1524: second reply to sulphur
+   sent (<id>): ..."`; tp-commit ROWS-host.txt, REPLY2-sulphur.txt, result.caseA.json, NOTES.md;
+   `tt-project/harness/bin/tp-commit --check`; copy result.caseA.json to `$TTP_RUN_DIR/result.json`.
+   If host1524 still runs its last unit (m:lxr-fl, not needed), leave it: it ends by itself.
+3. Case B, C or unclear: not mechanical. Judge by the rule above, rewrite the reply's short answer and point 2, and
+   name the code follow-up (B: the device VAE decode called from `_decode_video`; C: the picture preparation and
+   encode of `_call_ref2va`; both in models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py). A light wake hands
+   this back asking for the standard tier.
+4. `none yet` with the job ended: read the last 20 lines of tt-project/state/runs/5792/host1524.log and its first
+   error line before naming a cause; a unit can be run again with `ttp detach host1524b --cores 4 -- bash
+   tt-project/t1524/host1524.sh <unit>` (finished units are read from their files).
