@@ -259,7 +259,7 @@ Coordinator's decision of 16:55 PST: handoff and picture do not land. One more j
   note of that job). No other job.
 - The "Next" list above holds as written, with `after4` and job 721 in place of `after3` and job jd.
 
-## State at 18:40 PST 12-07 (run 5395; newest; read this first): fix2 rows posted, neither mode holds, nothing landed
+## State at 18:40 PST 12-07 (run 5395): fix2 rows posted, neither mode holds, nothing landed
 - Job 721 (chain je) ended rc 0 at 18:22 PST: 14 clips (c0, cs on seeds 44/42/43 and the pan clip; e0, es on three
   seeds). `after4` wrote /home/smarton/fasth3/data/t1449/rows/fix2-*.txt. All tables in one file:
   /home/smarton/fasth3/private/erosmax-colour/t1449/ROWS-fix2.txt (its third line says how to read it).
@@ -293,3 +293,47 @@ Coordinator's decision of 16:55 PST: handoff and picture do not land. One more j
   frame0-smooth alone, at a 5-9 % lower fur number, for a 1-2 % colour gain; (3) a new lever inside the refine pass
   (hold the means while sampling rather than shift them after it), which the decision's "no other arm" keeps out of
   this task; (4) whether the default-off key should land at all.
+
+## State at 19:10 PST 12-07 (run 5395; newest; read this first): fix3 (const, line) armed, job 753 in blx04's line
+- The coordinator's decision of 18:50 PST (update of 18:54 PST) replaces "Next" above: one more blx04 job on two new
+  values of the key, `const` and `line`; no hand-off done before its rows; no sharpen, no other arm.
+- Rule: addendum of 18:57 PST in /home/smarton/fasth3/private/erosmax-colour/RULE.txt, written before any clip of
+  the two values existed. It holds the values' form, how they are read, when a value holds (C0 and C2-C7 on three
+  seeds, no new miss on the pan clip) and the stop line (both raise C4 over 3 % or miss C0 on two seeds: rows, no
+  landing, the correction after the refine pass ends as a lever).
+- Form taken (the coordinator's "mean over time of the hand-off's mean minus the refine's mean", read with "frame 0
+  as in frame0"): back = (kept - kept[0]) - (done - done[0]) is what frame0 puts back per latent frame and channel;
+  `const` puts back the mean of back over frames 1 on, `line` its least-squares straight line over time. Frame 0
+  stays the refine's own. Where the refine does not move frame 0 this equals the plain mean of hand-off minus refine.
+- No better form than the two ordered ones follows from the round-2 data (no CPU analysis was spent on it): a 5-frame
+  average of independent per-frame amounts would cut them to about a fifth, and flicker only halved, so part of the
+  rise may come with the size of the shift, not its change from frame to frame. The job tests exactly that.
+- Code: commit b531da7f5201 (local; on top of 52bb287080ce, 5a9cd0910ea7, cffb31df0ca1): policy.REFINE_COLOR_FIT,
+  follow_first_frame(kept, done, window, degree), tests in test_lowres_steps_minimax_h3.py and
+  test_policy_minimax_h3.py. 17 passed (run 5395 out/clip-1.log); the command is in the 17:10 PST section's form with
+  `-k "refine_color or colour or color or first_frame or follow"`.
+- Driver: arms cc, cl (two passes, LCM) and ec, el (fast, Euler) = const, line. `after1449b.sh` takes the round from
+  T1449_ROUND, T1449_TWO, T1449_FAST, T1449_MODES (unset: fix2). HEAD.sha = b531da7f5201; tree copy
+  /home/smarton/fasth3/data/t1449/tree-b531da7f5201 (prep1449.sh). Notes commit da52bdcca4c3.
+- Chain `jf` (max 1 job, label v1th, T1449_CAP=7 by the 18:50 PST decision): detached 19:02 PST (run 5395 `jf.log`,
+  `jf.rc`), blx04 job 753, queued. Required: ex4s-10-f8-cc on seeds 44, 42, 43, then cl on the same. Optional: the pan
+  clip ex2s-10-f8-cc/cl on seed 44, then ex4fl-10-f3r1-ec/el on seeds 44, 42, 43.
+- Row script detached as `after5` (run 5395 `after5.rc`): `T1449_ROUND=fix3 T1449_TWO="cc cl" T1449_FAST="ec el"
+  T1449_MODES="const line" after1449b.sh jf <run 5395>/jf.rc`. It writes /home/smarton/fasth3/data/t1449/rows/fix3-*.txt
+  and fix3-after.done, and the sheets `stills/sheet-fix3-*.png` in the private folder.
+- De-slop send-back (1 of 2): comments fixed and `unpatch` deduped in 5b984e5322ed; what stays and why is in the
+  hand-off (run 5395 result.json, `tried` and summary).
+
+## Next (at the wake after `after5`)
+1. `cat tt-project/t1449/jf.results`; a failed job: quote its first error line and last 20 log lines; no second job.
+2. Before any number: open `stills/sheet-fix3-two-pass-s{44,42,43}.png`, the fur and colour crops under `stills/v1th`
+   for cc / cl, frame 24 of the over-diff videos (`stills/od`), and the sign-text flicker strip
+   (`scratch/flickview1449.py`, as for fix2, with 2p, cc, cl).
+3. Motion lines: `motionrows1449.py` for the pan clip (rule1449.py motion prints only a usage text), appended to
+   rows/fix3-motion-{cc,cl}.txt. Seconds from job 753's renders.jsonl against job 694's.
+4. Stop line first: both values raise C4 over 3 % or miss C0 on two seeds -> one note `ROWS erosmax-colour fix3`
+   (at most 3 parts, each under 1,100 characters), delete the job's .yuv files, hand off done with the rows.
+5. A value holds C0 and C2-C7 on three seeds with no new pan miss -> land as in the 16:55 PST update (default on for
+   the ErosMax cells that hold, CPU tests, a short device job on the exact head, ponytail lane, `ttp checks --target
+   origin/ltx-rt`, a `-land` branch, `ttp push`, `landed:` note, one note to sulphur, o569 receipt); if the budget does
+   not allow it, hand off done with the rows and say the landing needs its own task.
