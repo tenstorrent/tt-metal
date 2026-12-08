@@ -740,8 +740,9 @@ def sweep_matmul_tile_shape_pairs(
     ct_dims: Iterable[int] = (1, 2, 4),
     kt_dims: Iterable[int] = (1, 2),
     dest_sync: DestSync = DestSync.Half,
+    rt_dims: Iterable[int] = (1,),
 ) -> List[MatmulConfig]:
-    """Matmul configs for explicit (in0 tile, in1 tile) shape pairs, with rt_dim = 1.
+    """Matmul configs for explicit (in0 tile, in1 tile) shape pairs, with rt_dim = 1 unless rt_dims says otherwise.
 
     Each tile sits at the top-left of its own 32x32 slot of the stimuli (the rest is zero),
     the same way the tiny-tile sweep models in0 tiles shorter than 32 rows.
@@ -769,11 +770,11 @@ def sweep_matmul_tile_shape_pairs(
                     partial_face_math=in0_tile[0] < FACE_DIM,
                     partial_face_pack=out_tile[0] < TILE_DIM,
                 )
-                for ct_dim in ct_dims:
+                for ct_dim, rt_dim in ((c, r) for c in ct_dims for r in rt_dims):
                     for kt_dim in kt_dims:
                         tile_dims = generate_tile_dims(
                             (
-                                [TILE_DIM, kt_dim * TILE_DIM],
+                                [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
                                 [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
                             ),
                             in0_tile_r_dim=in0_tile[0],

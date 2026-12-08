@@ -6,11 +6,26 @@
 #include <cstdint>
 #include "llk_math_common_api.h"
 #include "llk_math_matmul.h"
+#include "llk_size_mode.h"
 #include "sanitizer/api.h"
 
 /*************************************************************************
  * LLK MATMUL
  *************************************************************************/
+
+// A keyed HiFi2 half-sync fp32 init of one tile row or column keeps the bias word: without it the re-init's writes reach the replay as
+// it starts
+template <MathFidelity math_fidelity, std::uint32_t key_ct, std::uint32_t key_rt>
+constexpr bool llk_math_matmul_bias_class() {
+    return key_ct != 0 && key_rt != 0 && (key_ct == 1 || key_rt == 1) && math_fidelity == MathFidelity::HiFi2 &&
+           DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE;
+}
+
+// Whether the init writes the bias word of its address mods: always for an unkeyed caller (main's init), else only in the bias class.
+template <MathFidelity math_fidelity, std::uint32_t key_ct, std::uint32_t key_rt>
+constexpr bool llk_math_matmul_bias_write() {
+    return key_ct == 0 || key_rt == 0 || llk_math_matmul_bias_class<math_fidelity, key_ct, key_rt>();
+}
 
 // Unified core, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). Matmul math is
 // FORMAT-FREE: it consumes only the in0/in1 tile shapes. The per-source prologue (resolving these from a CB
@@ -37,7 +52,9 @@ inline void llk_math_matmul_init_impl(
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim) {
-    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop, 0, false, false, reuse_dir>(
+    // an unkeyed caller (no block keys) gets main's init exactly: tile MOP, no end fold, the bias word written; the keyed forms keep their opt-ins
+    constexpr bool bias_write = llk_math_matmul_bias_write<math_fidelity, key_ct, key_rt>();
+    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop || LLK_SIZE_MODE, 0, !(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE), false, reuse_dir, row_end_fold, key_ct, key_rt, bias_write, LLK_SIZE_MODE>(
         in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
 }
 
@@ -148,6 +165,20 @@ inline void llk_math_matmul_init(
         StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in1_id)),
         StateDiscard<bool>(get_operand_tile_r_dim(in0_id) < FACE_R_DIM)));
 
+    // the execute runs the row form only where matmul_row_mop_supported (off on ttsim)
+    if constexpr (
+        inline_rows && THROTTLE_LEVEL == 0 && !row_mop && !tile_mop && !LLK_SIZE_MODE && reuse_dir == 0 && matmul_row_mop_supported) {
+        const std::uint32_t in0_tile_r_dim = get_operand_tensor_shape(in0_id).total_row_dim();
+        const std::uint32_t in0_tile_c_dim = get_operand_tensor_shape(in0_id).total_col_dim();
+        const std::uint32_t in1_tile_r_dim = get_operand_tensor_shape(in1_id).total_row_dim();
+        const std::uint32_t in1_tile_c_dim = get_operand_tensor_shape(in1_id).total_col_dim();
+        if ((in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM) && (in1_tile_r_dim > FACE_R_DIM) &&
+            (in1_tile_c_dim > FACE_C_DIM)) {
+            _llk_math_matmul_init_rows_<math_fidelity, row_end_fold, key_ct, key_rt, llk_math_matmul_bias_write<math_fidelity, key_ct, key_rt>()>(
+                transpose, ct_dim, rt_dim);
+            return;
+        }
+    }
     llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop, in1_order, reuse_dir, row_end_fold, half_end_fold, key_ct, key_rt>(
         get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
 }
@@ -289,6 +320,6 @@ inline void llk_math_matmul(
         StateVal<OperationFpuMatmul::RtDim>(rt_dim),
         StateDiscard<std::uint32_t>(dst_index)));
 
-    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop, reuse_dir, row_end_fold>(
+    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop || LLK_SIZE_MODE, reuse_dir, row_end_fold>(
         dst_index, ct_dim, rt_dim, k_steps, held_a);
 }
