@@ -28,7 +28,30 @@ else
   st=10s; N=5; B=ttp/t1488-flash-dense-matmul-block-table-floor-on--land
   REV=ef3e3b2b214ce498bc0e30a6fbd1a1d31adfd483; TEST=bd5a77207f8c1aa422ae811775745e3a4fe2307e
 fi
+# chain1488e.sh's gate: the land head whose own blx04 job was byte-identical with the first tested head's clips.
+[ -s $S/tested-$st.sha ] && TEST=$(cat $S/tested-$st.sha)
 M=$S/push-$st.marker
+handoff_device() {   # the land head's own blx04 job (chain1488e.sh) has no verdict yet: a light wait on it
+  ST=$st HEAD=$(git -C $WT rev-parse HEAD) OUT=$S/handoff-$st-device.json python3 - <<'PY'
+import json, os
+st, head, out = (os.environ[k] for k in ("ST", "HEAD", "OUT"))
+d = "/home/smarton/fasth3/tt-metal/tt-project/t1488"
+r = {"status": "waiting", "wake_tier": "light", "retry_after_s": 600,
+     "waiting_for": f"the 600 s blx04 job on the Flash {st} land head {head[:12]} (chain1488e, through the blx04 broker)",
+     "retry_when": f"bash {d}/probe1488e.sh {st}",
+     "next_step": (f"Run `bash {d}/land1488.sh` again: with the land head's clips byte-identical with the first tested "
+                   "head's it starts the push (exit 0: copy the hand-off file it names to $TTP_RUN_DIR/result.json; "
+                   "3: a standard-tier run reads what it printed)."),
+     "summary": (f"Product code under the Flash {st} land head {head[:12]} differs from the first device-tested head "
+                 "(other landings went in under my commits), so the spec's one 600 s preemptable blx04 job on the "
+                 "land head runs first. Nothing of this cell is landed yet."),
+     "message": (f"The Flash {st} first + last cell waits on one 600 s blx04 job on its exact land head {head[:12]}; "
+                 "the push to ltx-rt starts when its clips match the tested ones byte for byte. Not landed yet."),
+     "self_check": "land1488.sh checked the land worktree, the Flash port on origin/ltx-rt and product code first."}
+json.dump(r, open(out + ".tmp", "w"), indent=1); os.replace(out + ".tmp", out)
+PY
+  echo "hand-off: cp $S/handoff-$st-device.json \$TTP_RUN_DIR/result.json"
+}
 handoff() {   # $1: push | checks; writes $S/handoff-$st-$1.json
   ST=$st KIND=$1 HEAD=$(git -C $WT rev-parse HEAD) RUN=$TTP_RUN_DIR OUT=$S/handoff-$st-$1.json python3 - <<'PY'
 import json, os
@@ -111,6 +134,10 @@ H=$(git rev-parse HEAD)
 if ! git diff --quiet $TEST $H -- "${PROD[@]}" || ! git diff --quiet $FROM $TIP -- "${PROD[@]}"; then
   echo "product code under the $st land head differs from the device-tested head ${TEST:0:12} (tip ${TIP:0:12}):"
   { git diff --stat $TEST $H -- "${PROD[@]}"; git diff --stat $FROM $TIP -- "${PROD[@]}"; } | tail -8
+  if [ -s $S/tested-$st.diff ]; then echo "the land head's own blx04 job did not carry over:"; cut -c1-400 $S/tested-$st.diff; exit 3; fi
+  if [ ! -s $S/tested-$st.sha ] && ! bash $D/probe1488e.sh $st > /dev/null 2>&1; then
+    echo "the 600 s blx04 job on the $st land head (chain1488e) has no verdict yet"; handoff_device; exit 0
+  fi
   echo "one 600 s preemptable blx04 job on my commits over the tip before the push, never 1200"; exit 3
 fi
 added=$(git diff --numstat $FROM $H -- . ':(exclude)tt-project' ':(exclude,glob)**/*.md' | awk '{s += $1} END {print s + 0}')

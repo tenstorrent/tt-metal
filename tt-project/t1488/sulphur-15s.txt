@@ -8,6 +8,8 @@ Off switch: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load turns this rung and the 10 s r
 
 Warm-up: rung 113664 is one more rung to warm; a first cold request on it drops the warm denoise traces once. Its warm-up time and memory were not measured on a device.
 
+<LANDROW>
+
 Pre-commit: hook check-models-do-not-import-tests was skipped (it fails on the base in models/tt_dit/tools/diffvae_bench.py, not on this change); all other hooks ran.
 
 [Authored by AI]

@@ -32,6 +32,12 @@ if sys.argv[1:] == ["15"]:  # chain C: the 15 s first + last pair, and the 10 s 
         ("ON", Q, "flashon1", "head bd5a77207f8c, 10 s first + last (chain 1)"),
     ]
     PAIRS = [("ON15", "OFF15"), ("ON10C", "ON")]
+if len(sys.argv) == 4 and sys.argv[1] == "land":  # chain E: a land head's ON clips against the first tested head's
+    ARMS = [
+        ("LAND", Q, sys.argv[2], "the land head (my commits on the ltx-rt tip), Flash first + last, served keys"),
+        ("REF", Q, sys.argv[3], "the first device-tested head, the same request, seeds and noise"),
+    ]
+    PAIRS = [("LAND", "REF")]
 STAGES = ("encoder", "vae_encode", "denoising", "audio", "vae")
 ONLY = "ex4s-n243-f6-e-s"  # of task 1474's 10 s jobs, the first + last clips alone
 
@@ -93,3 +99,16 @@ for a, b in PAIRS:
         same += r["frames"] == "same" and r["audio"] == "same"
         print(f"  {a} vs {b} {clip}: frames {r['frames']}, audio {r['audio']}, latents {r['latent']}, noise {r['noise']}; call {A[clip]['call_s']:.2f} | {B[clip]['call_s']:.2f}; rows {A[clip].get('latent_shape')} | {B[clip].get('latent_shape')}")
     print(f"  TOTAL {a} vs {b}: {n} clips in both, frames and audio byte-identical in {same}")
+if len(sys.argv) == 4 and sys.argv[1] == "land":  # one line chain1488e.sh's gate reads
+    L = data["LAND"]
+    c = [j["call_s"] for j in L.values()]
+    print(
+        "LANDROW trees=%s jobs=%s calls=%s mean=%s load1max=%s"
+        % (
+            ",".join(sorted({str(j.get("tree")) for j in L.values()})) or "none",
+            ",".join(sorted({str(j.get("job")) for j in L.values()})) or "none",
+            "/".join(f"{x:.2f}" for x in c) or "none",
+            f"{sum(c) / len(c):.2f}" if c else "none",
+            f"{max(j['host']['load1'] for j in L.values()):.1f}" if c else "none",
+        )
+    )

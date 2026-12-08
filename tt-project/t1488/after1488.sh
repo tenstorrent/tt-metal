@@ -17,6 +17,8 @@ case "$TTP_RESULT" in $P/tt-project/state/runs/*/*) ;; *) echo "\$TTP_RESULT is 
 if [ -s $S/landed-15s.sha ]; then st=done
 elif [ -s $S/landed-10s.sha ]; then st=15s; TEST=59c3debd2a7dbb6e6e3137a5be85a105c220bf7e
 else st=10s; TEST=bd5a77207f8c1aa422ae811775745e3a4fe2307e; fi
+# chain1488e.sh's gate: the land head whose own blx04 job was byte-identical with the first tested head's clips.
+ROW=; if [ $st != done ] && [ -s $S/tested-$st.sha ]; then TEST=$(cat $S/tested-$st.sha); ROW=$(cat $S/row-$st.txt 2>/dev/null); fi
 if [ $st != done ]; then
   M=$S/push-$st.marker
   if [ ! -s $M ]; then
@@ -42,6 +44,7 @@ PY
   git -C $P cat-file -e "$sha^{commit}" 2>/dev/null || { echo "the landed commit $sha is not in the repository"; exit 3; }
   same=1; git -C $P diff --quiet $TEST $sha -- "${PROD[@]}" || same=0
   if [ $same = 1 ]; then tested="product code equal to the device-tested head ${TEST:0:12}"
+    [ -z "$ROW" ] || tested="$ROW; product code of the landed commit equal to that head"
   else tested="product code differs from the device-tested head ${TEST:0:12} (another landing went in under it): a 600 s blx04 job on the landed commit is owed before sulphur is told"; fi
   VBL=$(cat $D/vb-$st.txt 2>/dev/null); [ -n "$VBL" ] || VBL="VBench owed"
   if [ ! -e $S/landed-$st.noted ]; then
@@ -57,7 +60,9 @@ PY
                      git -C $P diff --stat $TEST $sha -- "${PROD[@]}" | tail -6
                      echo "one 600 s preemptable blx04 job on $sha (never 1200), then the note to sulphur"; exit 3; }
   if [ ! -e $S/sulphur-$st.noted ]; then
-    text=$(sed "s/<SHA>/$sha/g" $D/sulphur-$st.txt) || exit 4
+    LR=; [ -z "$ROW" ] || LR="The cell was ${ROW}."
+    text=$(LR="$LR" python3 -c 'import os, sys; t = sys.stdin.read().replace("<SHA>", sys.argv[1]); lr = os.environ["LR"]; print(t.replace("<LANDROW>\n\n", lr + "\n\n" if lr else ""), end="")' "$sha" < $D/sulphur-$st.txt) || exit 4
+    case "$text" in *"<LANDROW>"*|*"<SHA>"*) echo "a placeholder is left in the note to sulphur"; exit 4;; esac
     [ ${#text} -le 4000 ] || { echo "the note to sulphur is over 4,000 characters"; exit 4; }
     $TTP note --to sulphur "$text" > $S/sulphur-$st.out 2>&1 || { echo "the note to sulphur was refused:"; tail -5 $S/sulphur-$st.out; exit 4; }
     touch $S/sulphur-$st.noted
