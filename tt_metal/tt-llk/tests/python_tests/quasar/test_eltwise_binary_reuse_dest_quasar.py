@@ -142,7 +142,8 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     input_dimensions=runtime(reuse_dest_input_dimensions),
     output_dimensions=runtime(valid_output_dimensions),
     run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
+    # Two passes run both SyncHalf sections.
+    loop_factor=[2],
 )
 def test_eltwise_binary_reuse_dest_quasar(
     formats,
@@ -401,5 +402,5 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
         input_dimensions,
         output_dimensions,
         [PerfRunType.L1_TO_L1],
-        1,
+        2,
     )
