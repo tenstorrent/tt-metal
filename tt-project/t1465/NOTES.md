@@ -37,6 +37,22 @@ Rule addendum, written before any clip: `/home/smarton/fasth3/private/flash/RULE
   `tt-project/t1420/NOTES.md`.
 - Notes still owed: `ROWS flash port 4 forwards`, `ROWS flash vbench port O`, `ROWS hyperflow host mix`.
 
+### Added 23:10 PST 12-07 (run 5488, after the 5th compaction)
+
+- Wrapper `tt-project/t1465/seq1465.sh` (detached as `seq1465`, rc file `tt-project/state/runs/5488/seq1465.rc`, log
+  `tt-project/t1465/seq1465.log`): waits for `s41.done`, then runs one chain at a time, in this order:
+  `s42` (label flashs42: the port's tracking shot at 4 and 6 forwards, seeds 44/42/43, arm S),
+  `o61` (label flasho61: arm O at 6 forwards, tracking shot, seeds 42 and 43),
+  `m1` (label flashm1: served 8-step HyperFlow, device mix then host float64 mix, 243 and 107 frames, seed 44).
+  Each chain may use 2 jobs; a chain whose `.done` reads 0 is skipped on a relaunch; it stops on rc 99 or 17.
+  Relaunch after a reboot: `ttp detach seq1465 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1465/seq1465.sh`.
+- Driver: the host mix takes its width and freq_dim from the turbo pipeline's fused weights
+  (`_time_embedder_states`: `linear_2.weight.shape[0]`, `linear_1.weight.shape[1]`). The device path and Flash's host
+  class use the same `Timesteps` projection (cos first), so the host arm differs from the device arm only in where
+  and in which precision the two embeddings are mixed. CPU-only collect of the current driver passes (23:08 PST).
+- Next: when `s41.done` exists, post the 4-forward stream clips in `/home/smarton/fasth3/data/t1465/out/flashs41/`
+  (`post1465.sh` through `fasth3-cpu`), note `ROWS flash port 4 forwards`; then wait on `seq1465.rc` and post per chain.
+
 ## State at the hand-off of run 5405 (12-07 19:45 PST)
 
 - Served part DONE: chain pan2, blx04 job 746 (exit 0, 3 clips, `out/hffm4/`), post clean (19:13 PST). Noise hashes match

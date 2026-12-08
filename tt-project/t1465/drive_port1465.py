@@ -268,13 +268,14 @@ def _install_mix(pipeline):
         assert endpoint is not None, "the 8-step adapter gives every forward its endpoint"
         emb = MIX["emb"]
         if emb is None:
-            states, te = pipeline._time_embedder_states, pipeline._transformer.time_embedder
+            states = pipeline._time_embedder_states  # the fused float32 weights the device embedders were loaded from
+            w1, w2 = states["time_embedder"]["linear_1.weight"], states["time_embedder"]["linear_2.weight"]
             emb = MIX["emb"] = MiniMaxH3FlashTimeEmbedding(
                 time=states["time_embedder"],
                 endpoint=states["endpoint_time_embedder"],
                 gate=float(pipeline.hyperflow.gate),
-                width=int(te.linear_2.out_features),
-                freq_dim=int(te.linear_1.in_features),
+                width=int(w2.shape[0]),
+                freq_dim=int(w1.shape[1]),
             )
         out = emb(timestep, endpoint)
         if not MIX["stats"]:
