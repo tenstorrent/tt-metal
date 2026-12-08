@@ -470,7 +470,7 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
   recorded, done hand-off written to run 5684's result.json (cells incl. `landing` = fast-landing; summary and message
   say the push moved the commit and that no device job ran on the landed one). Nothing is left for this task.
 
-## Run 5684, after the hand-off's code scan sent it back once (12-08, about 11:15 EST)
+## Run 5684, after the hand-off's code scan sent it back once (12-08, about 11:00 EST)
 - The scan counts the task branch's notes and drivers (nothing of it is on ltx-rt). Fixed in c591bb0478c1: the header
   comments of done_handoff.py, push.sh, next1482.sh, checks-probe.sh, gh-ssh.sh and scratch/comparehf1482.py say what
   each script does (comment findings 24 -> 15). What stays and why is in result.json (`slop_answer`, also in the summary).
