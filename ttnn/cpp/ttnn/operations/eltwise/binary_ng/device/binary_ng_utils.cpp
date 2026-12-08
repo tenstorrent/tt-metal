@@ -414,12 +414,18 @@ OpConfig::OpConfig(
                 TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
             }
             break;
-        // sqrt(a^2 + b^2)
+        // sqrt(a^2 + b^2). The fused SFPU kernel scales both operands by a power of two before squaring them; the FPU
+        // form, whose squares flush below 2^-63 and overflow from 2^64, is left for the mixed-dtype pairs the SFPU
+        // route does not take.
         case BinaryOpType::HYPOT:
-            process_lhs = unary::UnaryOpType::SQUARE;
-            process_rhs = unary::UnaryOpType::SQUARE;
-            binary_op = EnumT::ADD;
-            postprocess = unary::UnaryOpType::SQRT;
+            if (is_sfpu_op()) {
+                binary_op = SfpuBinaryOp::HYPOT;
+            } else {
+                process_lhs = unary::UnaryOpType::SQUARE;
+                process_rhs = unary::UnaryOpType::SQUARE;
+                binary_op = EnumT::ADD;
+                postprocess = unary::UnaryOpType::SQRT;
+            }
             break;
         case BinaryOpType::ISCLOSE: binary_op = SfpuBinaryOp::ISCLOSE; break;
         // situ_glu(gate=lhs, up=rhs) with Kimi K3's betas compiled into the LLK; see api/compute/situ_glu.h.
@@ -509,6 +515,7 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
         case LCM: return {"lcm_tile_init();", "lcm_tile"};
         case LOGADDEXP: return {"logaddexp_binary_tile_init();", "logaddexp_binary_tile"};
         case LOGADDEXP2: return {"logaddexp2_binary_tile_init();", "logaddexp2_binary_tile"};
+        case HYPOT: return {"hypot_binary_tile_init();", "hypot_binary_tile"};
         case LEFT_SHIFT:
             return {
                 "binary_shift_tile_init();",

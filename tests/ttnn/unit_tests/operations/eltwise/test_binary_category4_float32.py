@@ -31,7 +31,7 @@ Category 4: composite binary math
 | 3  | ttnn.logaddexp2 / logaddexp2_ | log2(2**a + 2**b)      | ULP ≤ 1 for abs(golden) ≥ 1, else abs ≤ 2^-22  |
 | 4  | ttnn.squared_difference / _   | (a - b)**2             | exact vs torch float32                         |
 | 5  | ttnn.xlogy                    | a * log(b)             | abs ≤ abs(a) * 5e-4 (bfloat16-grade log)       |
-| 6  | ttnn.hypot                    | sqrt(a**2 + b**2)      | ULP ≤ 1 where neither square under/overflows   |
+| 6  | ttnn.hypot                    | sqrt(a**2 + b**2)      | ULP ≤ 1 against torch.hypot (full grid)        |
 | 7  | ttnn.bias_gelu / bias_gelu_   | gelu(a + b)            | x = a + b: ULP ≤ 3 (x ≥ 0), ULP ≤ 5            |
 |    |                               |                        | (-1 < x < 0), abs ≤ 1e-6 (x ≤ -1); and bitwise |
 |    |                               |                        | gelu(add(a, b))                                |
@@ -47,7 +47,7 @@ ops share the kernel, the range and the thresholds.
 | logaddexp(2)       | full grid            | full grid              | —                                      |
 | squared_difference | full grid            | full grid              | —                                      |
 | xlogy              | [-1e30, 1e30]        | positive normals       | test_xlogy_nonpositive                 |
-| hypot              | ±[2^-62, 2^62], or 0 | same as a              | test_hypot_outside_square_range        |
+| hypot              | full grid            | full grid              | —                                      |
 | bias_gelu          | [-100, 100]          | [-100, 100]            | —                                      |
 | prelu              | full grid            | full grid, per channel | —                                      |
 
@@ -63,8 +63,9 @@ Most ops lower to a pre-op / binary / post-op chain (OpConfig in
 binary_ng_utils.cpp) that runs on the SFPU with fp32 dest accumulation, so
 the intermediate stays float32 and the bfloat16 file's extra ULP for a
 rounded intermediate does not apply. The chains still inherit their pre-op's
-domain: EXP2 overflows for b ≥ 128, SQUARE flushes or overflows outside
-2^±63.
+domain: EXP2 overflows for b ≥ 128. hypot is a fused SFPU kernel that scales
+both operands by a power of two before squaring them, so it has no such
+domain.
 
 Tensor-scalar overloads — every op except hypot, which has none — are covered
 out-of-place by test_tensor_scalar at the same thresholds.
@@ -80,9 +81,6 @@ LDEXP_MAX_EXPONENT = 127.0
 # nearly constant over b: 4.4e-4 at log(1), at most 4.51e-4 measured. It
 # enters the product scaled by abs(a).
 XLOGY_LOG_ATOL = 5e-4
-
-HYPOT_MIN_OPERAND = 2.0**-62
-HYPOT_MAX_OPERAND = 2.0**62
 
 # Accurate gelu on x = a + b, banded as in the unary category 3 float32 test.
 # That test sweeps bfloat16 inputs only; full-mantissa sums cost one more ULP
@@ -432,43 +430,30 @@ def test_xlogy_nonpositive(device):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# hypot — SQUARE on both operands, add, then a SQRT post-op
+# hypot — a fused SFPU kernel: both operands scaled by a power of two, then squared
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 def test_hypot(device):
-    """Operands restricted to [2^-62, 2^62] plus 0, where both squares stay
-    normal float32 values. Within 1 ULP of float64 hypot."""
-    values = binary_grid_values(
-        -HYPOT_MAX_OPERAND, HYPOT_MAX_OPERAND, min_magnitude=HYPOT_MIN_OPERAND, dtype=torch.float32
-    )
-    input_a, input_b = pairwise_from_values(values)
+    """The full grid against float64 hypot, within 1 ULP. Both operands are scaled by the larger one's power of two
+    before they are squared, so an operand below 2^-63 or from 2^64 up still counts: hypot(2^-126, 2^-126) is
+    1.66e-38, not the 0 of its flushed squares, and the result overflows only where hypot itself does."""
+    input_a, input_b = pairwise_from_values(binary_grid_values(dtype=torch.float32))
     golden, _, result = _run_f64(device, ttnn.hypot, torch.hypot, input_a, input_b)
 
-    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
+    assert (input_a.abs() < 2.0**-63).any() and (input_a.abs() >= 2.0**64).any()
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1, allow_nonfinite=True)
 
 
-def test_hypot_outside_square_range(device):
-    """Over the full grid hypot is sqrt of whatever the SQUARE pre-ops left.
-
-    | Operand      | SQUARE result         | Effect                                        |
-    |--------------|-----------------------|-----------------------------------------------|
-    | abs < 2^-63  | subnormal, flushed    | drops out: hypot(2^-126, b) = abs(b),         |
-    |              |                       | hypot(2^-126, 2^-126) = 0                     |
-    | abs ≥ 2^64   | overflows to +inf     | +inf, well before hypot itself would overflow |
-
-    Checked to 1 ULP against sqrt(ftz(a²) + ftz(b²)) in float32, with the
-    +infs matching.
-    """
-    input_a, input_b = pairwise_from_values(binary_grid_values(dtype=torch.float32))
-    result = ttnn.to_torch(ttnn.hypot(to_float32_tt_tensor(input_a, device), to_float32_tt_tensor(input_b, device)))
-    result = _float32_result(result, "hypot")
-
-    squares = [flush_subnormal_values_to_zero(x * x) for x in (input_a, input_b)]
-    expected = torch.sqrt(squares[0] + squares[1])
-
-    assert (expected == 0).any() and torch.isinf(expected).any(), "expected both boundaries in this sweep"
-    assert_with_ulp(expected_result=expected, actual_result=result, ulp_threshold=1, allow_nonfinite=True)
+def test_hypot_special_values(device):
+    """hypot(±inf, x) is +inf even for a NaN x, a NaN otherwise gives NaN, and hypot(0, 0) is 0."""
+    inf, nan = float("inf"), float("nan")
+    values = torch.tensor([0.0, -0.0, 1.0, -3.0, FLOAT32_TINY, 3.0e38, inf, -inf, nan])
+    input_a, input_b = pairwise_from_values(values)
+    golden, _, result = _run_f64(device, ttnn.hypot, torch.hypot, input_a, input_b)
+    assert torch.equal(torch.isnan(result), torch.isnan(golden)), "hypot: NaN positions differ"
+    kept = ~torch.isnan(golden)
+    assert_with_ulp(expected_result=golden[kept], actual_result=result[kept], ulp_threshold=1, allow_nonfinite=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
