@@ -214,8 +214,8 @@ def _stage_params(cache_path: Path, first_layer: int, num_layers: int):
         first_layer_idx=first_layer,
         is_first_rank=first_layer == 0,
         is_last_rank=True,
-        max_seq_len=5120,
-        chunk_size=2560,
+        max_seq_len=8192,  # (a multiple of 4096: KV slots start on DRAM bank 0)
+        chunk_size=2048,
         num_users=1,
         capacity_factor=2,
         num_links=1,
