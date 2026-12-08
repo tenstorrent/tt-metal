@@ -26,6 +26,7 @@ from models.common.sampling.full_vocab import (
     mesh_coords,
     noise_weights,
     split_tiles,
+    unsupported_mesh_reason,
     vocab_shard_and_group,
 )
 
@@ -191,3 +192,25 @@ def test_core_work_covers_real_ids_once(vocab, padded, shards, cores):
     assert covered[-1][1] == vocab
     for (_, end), (start, _) in zip(covered, covered[1:]):
         assert end == start
+
+
+@pytest.mark.parametrize(
+    "arch, shape, supported",
+    [
+        ("blackhole", (1, 1), True),
+        ("blackhole", (1, 2), True),
+        ("Blackhole", [1, 4], True),
+        ("blackhole", (1, 8), False),
+        ("blackhole", (2, 2), False),
+        ("blackhole", (4, 1), False),
+        ("blackhole", (4, 8), False),
+        ("wormhole_b0", (1, 1), False),
+        ("wormhole_b0", (1, 8), False),
+    ],
+)
+def test_unsupported_mesh_reason(arch, shape, supported):
+    """TTSampling builds the path only on the meshes it is validated on; the reason names the device or mesh."""
+    reason = unsupported_mesh_reason(arch, shape)
+    assert (reason is None) == supported
+    if not supported:
+        assert arch in reason or f"{shape[0]}x{shape[1]}" in reason

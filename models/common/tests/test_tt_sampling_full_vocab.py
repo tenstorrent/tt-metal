@@ -29,7 +29,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.sampling.full_vocab import NO_TOP_K, core_base_seeds, core_work, mesh_coords
+from models.common.sampling.full_vocab import NO_TOP_K, core_base_seeds, core_work, mesh_coords, unsupported_mesh_reason
 from models.common.sampling.generator import SamplingGenerator, SamplingParams, format_sampling_params
 from models.common.sampling.tt_sampling import TTSampling
 
@@ -46,11 +46,17 @@ PAD_VALUE = 100.0  # logit written into every padded vocab id: it must never be 
 
 
 def _mesh(shape):
-    """mesh_device parameter with a readable id (1x1, 1x4, 4x8) for -k selection."""
+    """mesh_device parameter with a readable id (1x1, 1x2, 1x4) for -k selection."""
     return pytest.param(shape, id="1x1" if shape == 1 else f"{shape[0]}x{shape[1]}")
 
 
-MESHES = [_mesh(s) for s in (1, (1, 2), (1, 4), (1, 8), (4, 8))]
+# The meshes TTSampling accepts the path on (full_vocab.unsupported_mesh_reason): Blackhole 1x1 to 1x4. Elsewhere it
+# raises, so the device tests skip on other architectures.
+MESHES = [_mesh(s) for s in (1, (1, 2), (1, 4))]
+BLACKHOLE_ONLY = pytest.mark.skipif(
+    unsupported_mesh_reason(ttnn.get_arch_name(), (1, 1)) is not None,
+    reason="full-vocab device sampling is validated on Blackhole only (full_vocab.unsupported_mesh_reason)",
+)
 # Vocabularies of Llama 2 / Mistral, Llama 3, Qwen 2-3, gpt-oss, Gemma 3
 VOCABS = [32000, 128256, 151936, 201088, 262144]
 FABRIC_DEVICE_PARAMS = [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}] if len(ttnn.get_device_ids()) > 1 else [{}]
@@ -247,6 +253,7 @@ def test_format_keeps_unbounded_top_k_only_when_asked():
 # --- device tests ---
 
 
+@BLACKHOLE_ONLY
 @pytest.mark.parametrize("mesh_device", MESHES, indirect=True)
 @pytest.mark.parametrize("device_params", FABRIC_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("vocab_size", VOCABS)
@@ -287,7 +294,8 @@ def test_full_vocab_ids_padding_and_device_agreement(mesh_device, vocab_size):
         ttnn.deallocate(tt_logits)
 
 
-@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4)), _mesh((1, 8))], indirect=True)
+@BLACKHOLE_ONLY
+@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4))], indirect=True)
 @pytest.mark.parametrize("device_params", FABRIC_DEVICE_PARAMS, indirect=True)
 def test_full_vocab_greedy_rows_bit_exact(mesh_device):
     """A batch mixing greedy (temperature 0) and default rows takes the full-vocab path; greedy rows return the
@@ -316,6 +324,7 @@ def test_full_vocab_greedy_rows_bit_exact(mesh_device):
     sg.reset_trace()
 
 
+@BLACKHOLE_ONLY
 @pytest.mark.parametrize("mesh_device", MESHES, indirect=True)
 @pytest.mark.parametrize("device_params", TRACE_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("vocab_size", [32000, 201088, 262144])
@@ -406,6 +415,7 @@ def test_full_vocab_distribution(mesh_device, vocab_size, batch):
     assert not failures, f"statistical failures: {failures}"
 
 
+@BLACKHOLE_ONLY
 @pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4))], indirect=True)
 @pytest.mark.parametrize("device_params", TRACE_DEVICE_PARAMS, indirect=True)
 def test_full_vocab_noise_state_and_trace_replay(mesh_device):
@@ -443,6 +453,7 @@ def test_full_vocab_noise_state_and_trace_replay(mesh_device):
     sg.reset_trace()
 
 
+@BLACKHOLE_ONLY
 @pytest.mark.parametrize("mesh_device", [_mesh(1)], indirect=True)
 def test_full_vocab_routing(mesh_device):
     """Which batches take the full-vocab path, and that the switch is off by default."""
@@ -478,7 +489,8 @@ def test_full_vocab_routing(mesh_device):
     assert not off.tt_sampling.full_vocab_sampling
 
 
-@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4)), _mesh((1, 8))], indirect=True)
+@BLACKHOLE_ONLY
+@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4))], indirect=True)
 @pytest.mark.parametrize("device_params", TRACE_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("vocab_size", [128256, 201088])
 def test_full_vocab_timing(mesh_device, vocab_size):

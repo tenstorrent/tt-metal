@@ -264,6 +264,8 @@ vocabulary with FP32 Gumbel noise `G`: an exact draw from `softmax(logits / T)`.
 - Models that enable it advertise `supports_device_full_vocab_sampling` (see `models/common/model_capabilities.py`).
 - Limits: `max_batch_size` 32 per sampling group; no logprobs; request seeds are not followed (seeded batches
   stay on the top-k path).
+- Validated on Blackhole meshes of 1x1 to 1x4 (P150, P300, QuietBox 2). Elsewhere (Wormhole, 2D meshes, more
+  devices) TTSampling raises `ValueError` when the flag is set; see `full_vocab.unsupported_mesh_reason`.
 
 ## Pitfalls
 

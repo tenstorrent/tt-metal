@@ -38,6 +38,24 @@ TILE = 32
 
 _MASK32 = 0xFFFFFFFF
 
+# Meshes the path is validated on in hardware (ids, greedy exactness, statistics, trace replay): Blackhole, one row
+# of up to this many devices (P150, P300, QuietBox 2). TTSampling refuses the path elsewhere (unsupported_mesh_reason).
+MAX_VALIDATED_DEVICES = 4
+
+
+def unsupported_mesh_reason(arch_name: str, cluster_shape) -> str | None:
+    """Why the full-vocab path is not validated on this mesh, or None when it is.
+
+    arch_name: ttnn.get_arch_name() ("blackhole", "wormhole_b0", ...); cluster_shape: (rows, cols) of the mesh.
+    Wormhole (other SFPU log / log1p kernels), 2D meshes and more devices (sampling_dp > 1, Galaxy) are not tested.
+    """
+    if "blackhole" not in str(arch_name).lower():
+        return f"validated on Blackhole only, this device is {arch_name}"
+    rows, cols = (int(d) for d in cluster_shape)
+    if rows != 1 or cols > MAX_VALIDATED_DEVICES:
+        return f"validated on Blackhole meshes of 1x1 to 1x{MAX_VALIDATED_DEVICES}, this mesh is {rows}x{cols}"
+    return None
+
 
 def _as_list(values, n: int | None = None) -> list:
     if values is None:

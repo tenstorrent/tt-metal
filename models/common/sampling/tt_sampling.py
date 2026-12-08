@@ -17,7 +17,13 @@ from models.common.sampling._utils import (
     topk_would_route_to_large_indices,
     upper_power_of_2,
 )
-from models.common.sampling.full_vocab import FULL_VOCAB, batch_route, classify_rows, noise_weights
+from models.common.sampling.full_vocab import (
+    FULL_VOCAB,
+    batch_route,
+    classify_rows,
+    noise_weights,
+    unsupported_mesh_reason,
+)
 from models.common.sampling.tt_log_probs import LogProbsCalculator, LogProbsResult
 from models.common.sampling.vocab_padding import (
     build_invalid_vocab_mask,
@@ -142,6 +148,7 @@ class TTSampling(LightweightModule):
             (tt_gumbel.GumbelSampler), which reset_params selects for batches of greedy rows and rows without a
             top-k / top-p filter (see full_vocab.py). Optional companions: full_vocab_sampling_cores (noise cores
             per device, default 32) and full_vocab_sampling_seed (base seed of the noise, default fresh entropy).
+            Validated on Blackhole meshes of 1x1 to 1x4; raises ValueError elsewhere (full_vocab.unsupported_mesh_reason).
 
     Note:
         Uses persistent buffers when CCL supports line_all_gather (llama3_70b_galaxy),
@@ -501,6 +508,11 @@ class TTSampling(LightweightModule):
         their PRNG state being identical across devices; the full-vocab noise is seeded per vocab shard)."""
         from models.common.sampling.tt_gumbel import DEFAULT_NUM_CORES, GumbelSampler
 
+        reason = unsupported_mesh_reason(ttnn.get_arch_name(), self.cluster_shape)
+        if reason is not None:
+            # Fail loudly: a model that advertises supports_device_full_vocab_sampling without this path would have
+            # its unbounded rows clamped to max_top_k, i.e. sampled inexactly without any error.
+            raise ValueError(f"full_vocab_device_sampling: {reason}; leave it off on this mesh")
         if self.max_batch_size != 32:
             raise ValueError(
                 f"full-vocab device sampling samples 32 rows per sampling group, got max_batch_size={self.max_batch_size}"

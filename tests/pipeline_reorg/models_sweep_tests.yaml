@@ -110,6 +110,8 @@
     # test_log_probs_returns_none_when_disabled requires FABRIC_1D (TT_FATAL at
     # fabric_firmware_initializer.cpp:317 on 1-chip hosts), so it stays out of this filter.
     pytest --timeout 600 models/common/tests/test_sampling.py -k "(not log_probs and not logprobs) or test_log_probs_calculation_single_device"
+    # Exact full-vocabulary path (opt-in, Gumbel-max): runs on Blackhole only (1x1 cases on one chip), skips elsewhere.
+    pytest --timeout 600 models/common/tests/test_tt_sampling_full_vocab.py models/common/tests/host/test_full_vocab_sampling.py
   model: sampling-common
   skus:
     wh_n150:
