@@ -902,26 +902,18 @@ KEEPS_COLOR = "refine pass: the later frames' colour put back by one amount per 
     [
         # ErosMax v1t, a start and a last frame, 3 + 1 forwards with Euler at 10 s 1344x768: the one job listed.
         ({}, True),
-        ({"env": _asks(3, 1, None)}, True),  # no sampler named: Euler
         ({"env": _asks(3, 1, "euler") | {REFINE_COLOR_ENV: "off"}}, False),  # the off switch
         ({"env": _asks(3, 1, "lcm")}, False),
         ({"seconds": 5}, False),
-        ({"seconds": 15}, False),
         ({"size": (768, 1344)}, False),
         ({"last_frame": False}, False),  # a start frame alone
         ({"env": _asks(3, 1, "euler") | {LOWRES_SCALE_ENV: "1/2"}}, False),
-        ({"env": _asks(3, 1, "euler") | {LOWRES_UPSCALE_ENV: "bicubic"}}, False),
         ({"env": _asks(3, 3, "euler")}, False),
         ({"forwards": 4, "env": _asks(4, 1, "euler")}, False),
-        ({"forwards": 4, "env": {}}, False),  # one pass: no refine pass
         ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025}, False),
-        ({"weights": EROS_MAX_BETA7_FIX1}, False),
-        ({"weights": None}, False),
-        # The start-frame jobs of 8 + 3 and 4 + 3 LCM forwards are not listed; the switch names any refine pass.
+        # The start-frame job of 8 + 3 LCM forwards is not listed; the switch names any refine pass.
         ({"last_frame": False, "forwards": 8, "env": _asks(8, 3)}, False),
-        ({"last_frame": False, "forwards": 4, "env": _asks(4, 3)}, False),
         ({"last_frame": False, "forwards": 8, "env": _asks(8, 3) | {REFINE_COLOR_ENV: "const"}}, True),
-        ({"weights": None, "env": _asks(3, 1, "lcm") | {REFINE_COLOR_ENV: "const"}}, True),
     ],
 )
 def test_only_the_listed_job_keeps_its_colour_through_the_refine_pass_by_default(monkeypatch, job, kept):

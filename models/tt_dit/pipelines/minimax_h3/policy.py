@@ -585,14 +585,14 @@ def refine_denoise(env: Mapping[str, str]) -> float:
 #: stays, and every later one moves, per channel, by one amount, the mean of what would put each back where it
 #: stood against the first before the pass. `off` leaves the pass's rows alone. Unset, `REFINE_COLOR_CONST` picks.
 #: A job with references does not read it: its refine pass leaves its rows alone.
+#: `const` does nothing on a job with no refine pass, and on the 8 + 3 start-picture job it adds to the trim of
+#: `MINIMAX_H3_CHROMA_RAMP_TRIM`.
 REFINE_COLOR_ENV = "MINIMAX_H3_REFINE_COLOR"
 #: The jobs whose refine pass keeps the colour by default, in `PROMPT_TEXT_ONLY`'s form: ErosMax's 3 + 1 job with a
-#: start and a last frame. Against the same noise without it, on a still scene and three seeds, the chroma against
-#: frame 0 at frame 120 is 1.007-1.015 for 1.020-1.027, the last frame is 0.8-1.0 dB closer to the last picture, and
-#: flicker and seconds are level. Two lines miss there: the chroma against the start picture stays over its line
-#: (1.026-1.048, 1.044-1.073 without), and the fur number is 5-7% lower with no softer fur in the crops. On a pan
-#: (one seed) one more frame near the start copies its neighbour and one near the end no longer does (11 of each).
-#: The 8 + 3 start-frame job is not listed: there it raises the flicker on sign text by 15-24%.
+#: start and a last frame. The 8 + 3 start-frame job is not listed: there it raises the flicker on sign text.
+#: A two-pass entry's low-res first pass is `PROMPT_TEXT_ONLY_FIRST_PASS` (2/3 size, learned upscaler), the one
+#: constant `_lists` reads for both tables: a change of it for the text-only jobs moves this default to a first pass
+#: that is not measured here.
 REFINE_COLOR_CONST: Mapping[
     str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]
 ] = {
