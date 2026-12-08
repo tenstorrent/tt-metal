@@ -1,0 +1,28 @@
+=== c7938e213166 minimax_h3: the block-table floor's short-walk count gets a name and its comment states the rule
+Same behaviour: MINIMAX_H3_AGMM_TABLE_FLOOR stays off by default.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+
+=== f0f2d48955fe minimax_h3: a switch lifts the fused-matmul block table off M_block 2 at 13 and 26 tiles a core
+At 9728 rows per device (26 M-tiles a core) a bucketed HyperFlow Flash forward took 2.40 s
+against 2.19 s with the dynamic path's long pins: the table takes the largest swept count
+that divides the runtime one, and 26 and 13 divide only by 1 and 2.
+MINIMAX_H3_AGMM_TABLE_FLOOR=1 gives such a count the largest swept blocking. Off by
+default: no served length changes.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+
+=== 5bf7020359ab minimax_h3: the block-table floor is HyperFlow Flash's own, by ladder rung
+The switch lifted the table for every model that reads it. The floor is now an argument: a pipeline names the
+ladder rungs that read the table with it, and only Flash names any: rung 77824 (10 s first + last at the author's
+padded length) on the 4x8 mesh. MINIMAX_H3_AGMM_TABLE_FLOOR=0 turns Flash's rungs off; the flag alone lifts nothing.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+
+=== 98a330c029b2 minimax_h3: HyperFlow Flash serves 10 s first + last at its table-floor rung
+Flash's ladder on the 4x8 mesh gets rung 77824, the one its block-table floor entry names: a 10 s first + last
+request (76801 to 77824 tokens) runs there instead of at 82688, with the floor's blocking. A built pipeline that
+adopts Flash gets the rung too, and release gives its ladder back. MINIMAX_H3_AGMM_TABLE_FLOOR=0 leaves Flash's
+ladder as the preset's. Every other model keeps the tuple it was given.
+
+Co-Authored-By: Claude <noreply@anthropic.com>

@@ -1,0 +1,7 @@
+Update from the coordinator, 00:27 PST 12-08 (part of the spec):
+- Commits: cherry-pick only 205e5558cda9 then 968d82851319 from task 1474's branch (2 files, 38 insertions and 2 deletions: agmm_config.py and tests/unit/test_minimax_h3_agmm_pins.py). Not 2038227a9102 (the VSA switch).
+- Scope: the env switch is global today: to_out reads the table for every model and to_qkv / ff1 for every ACCURATE-mode model (LightX2V, HyperFlow, Flash). Make the on state belong to the Flash pipeline only; MINIMAX_H3_AGMM_TABLE_FLOOR=0 turns it off; a CPU test proves LightX2V, HyperFlow and the Eros family read the table as before.
+- Ladder, decided: its own commit after the floor commits, for Flash only and only for the first + last cells (10 s first, 15 s after its rows); first keyframe keeps the served ladder.
+- Only the 10 s first + last cell (rung 77824) is in this diff; the 15 s cells are not part of it (they wait on more device rows).
+- Settled area (Flash pipeline file): the landing goes from a land branch off origin/ltx-rt holding only this task's own commits; the base 297e7379abb5 is the reviewed, not yet landed Flash port (task 1456's commits), which this diff does not touch.
+- Device evidence on the exact head 98a330c029b2 (blx04): floor on 15.16 s a call, off key 16.51 s; off byte-identical to the as-served Flash clip; one served 8-step HyperFlow clip and one LightX2V clip byte-identical head against base.

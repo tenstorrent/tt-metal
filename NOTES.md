@@ -136,3 +136,81 @@ CPU collect proof, device-lint, chain under ttp detach, hand off waiting.
   with adopt, the first request at 77824 runs cold and drops the warm denoise traces once; whether the extra rung fits in
   memory there is not tested on a device. 5 s and 15 s Flash cells are unchanged.
   [Authored by AI]
+
+## 02:08 PST 12-08 (run 5543, after compaction 3): review fix, chain rerun, crop read
+
+Done this run:
+- Review (ponytail lane) blocked head 98a330c029b2 on two findings: (1) rung 77824 was picked by token
+  count, so a 10 s first-keyframe or text request with a short prompt could land on it; (2) the floor key
+  matched on a Wormhole mesh. Both fixed in `bd5a77207f8c` (branch head): `_request_ladder(keyframe_anchors)`
+  gives the table-floor rung only to requests with both a first and a last keyframe; `_table_floor_rungs()`
+  is `()` unless `is_blackhole()`. Committed with `SKIP=check-models-do-not-import-tests` (fails on the base
+  in models/tt_dit/tools/diffvae_bench.py:756, not ours); every other hook ran and passed.
+- CPU tests on bd5a77207f8c (tmp/pt-head.log): 324 passed, 3 skipped. The head's test_flash_minimax_h3.py on
+  the 98a330c029b2 code (tmp/pt-base.log): 14 failed, 18 passed, so the new tests bite.
+- Rung 77824 at 1344x768, 10 s, first + last: measured packed sequence 77690 with a 272-token text part; the
+  rung has room for a text part up to 406 tokens; a longer prompt runs at 82688 as before (no gain, no change).
+- Device chain relaunched on the exact fix head: `ttp detach chain1488b ... chain1488.sh bd5a77207f8c
+  297e7379abb5`, driver pid 119869 (tt-project/t1488/chain1488.pid), log
+  tt-project/state/runs/5543/chain1488b.log. Arm `on` = blx04 job 038 (submitted 01:58 PST; third in line at
+  02:03). `off` and `servedhead` follow one at a time; `servedbase` is adopted from job 028 (base commit
+  unchanged). The earlier head's run is kept in tt-project/t1488/run-98a330c029b2/,
+  /home/smarton/fasth3/data/t1488/out-98a330c029b2/ and RESULT-98a330c029b2.txt.
+  Result file: /home/smarton/fasth3/data/t1488/RESULT.txt (last line `CHAIN1488 DONE`).
+- Wait probe tt-project/t1488/wake1488.sh: exit 1 while the chain runs or the Flash port is not on
+  origin/ltx-rt; exit 0 when the chain ended with a pair that is not byte-identical (needs a read), when the
+  driver is gone with no result (relaunch the same command, it adopts recorded jobs), or when all three pairs
+  hold and the Flash pipeline file is on origin/ltx-rt (land).
+- Crops and difference read (rule addendum, before line 4 decides), from the raw frames of the 98a330c029b2
+  run (ON flashon1, OFF flashoff1), script scratch/look1488.py, output
+  /home/smarton/fasth3/data/t1488/post-look/ (crops-s4x.png, frames-s4x.png, diff.txt, diff-s44.mp4):
+  same scene and composition on all three seeds; same motion, poses a few pixels apart mid-clip (rabbit and
+  hedgehog at f8-f180); no artifact in ON that OFF lacks; fur crop sharpness within about 4 %; no colour or
+  brightness shift (mean signed Y -0.08 / +0.08 / +0.01). Mean abs luma difference 2.95 / 2.53 / 2.77 grey
+  levels (s42 / s43 / s44), max 6.60 / 4.98 / 5.77, PSNR 26.78 / 27.90 / 27.31 dB; frames 0 and 242 differ by
+  0.5-0.7. Not checked: the difference mp4 was not watched end to end, only frames 0, 8, 24, 60, 120, 180 and
+  242 were viewed; audio was not compared by ear.
+- VBench: both routes down at 02:02 PST (`fasth3-score-bean up` rc 75, `fasth3-exabox-conn up` rc 1). The list
+  is ready: /home/smarton/fasth3/data/t1488/vb/list.txt (6 rows: 1474's flashlb1 = floor on, flashd1 = floor
+  off, ex4s seeds 42 / 43 / 44, three fast dimensions). Start it, never on blx04, once
+  `tt-project/harness/bin/fasth3-score-bean up` passes:
+  `ttp detach vb1488 --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1488/vb/list.txt`
+- Task 1491's measured forward split (to the user at 02:00 PST): attention 1,476 ms of a 2,207 ms forward,
+  6 forwards of attention = 8.86 s. Its ranked cut list is not in yet. Not taken (coordinator, 01:35 PST):
+  low-fidelity attention matmuls (flicker 0.304 against 0.166) and Sol attention on Flash text requests.
+
+Exact next step (a later wake, when wake1488.sh exits 0):
+1. Read /home/smarton/fasth3/data/t1488/RESULT.txt: ON = 1474's LB 3 of 3, OFF = 1474's D 3 of 3, head = base
+   2 of 2, byte for byte; ON / OFF call seconds. `tp-commit` the rewritten lint and collect logs in
+   tt-project/t1488/.
+2. Start the VBench list if a route is up (else say it is not in).
+3. Landing, only when `git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`
+   passes: land branch off origin/ltx-rt with only f0f2d48955fe, c7938e213166, 5bf7020359ab, 98a330c029b2,
+   bd5a77207f8c cherry-picked (rerun the cell's job if a file under it changed in the rebase);
+   `git diff --numstat origin/ltx-rt...HEAD` (own change about 250 added lines, under 400);
+   `ttp checks --target origin/ltx-rt`; ponytail lane on the land head; `ttp push --detach`;
+   `ttp note "landed: <sha> ..."` naming the skipped hook and why; `bin/fasth3-gap-row`; the sulphur note
+   below; `ttp obligation receipt o569`.
+4. 15 s cells (rungs 111616 and 113664): rule addendum 2 before any new clip, a second dense arm at 15 s for
+   the spread, then ON / OFF jobs (600 s each, never 1200), 15 s first + last with ladder and floor.
+
+Sulphur note draft (replaces the 01:17 draft; send after the landing, fill <sha>):
+  FastH3: HyperFlow Flash on ltx-rt <sha> runs the 10 s first + last cell (1344x768, Blackhole 4x8) at its own
+  ladder rung 77824 with the matmul block-table floor on. Nothing for you to set. blx04, same noise, 3 seeds:
+  15.16 s a call against 16.51 s as it was (gain 1.36 s; the author's table says 15.22 s).
+  What changes: only Flash requests that carry both a first and a last keyframe, with a text part up to 406
+  tokens (measured request: 272). A longer prompt runs at rung 82688 as before. Every other Flash request and
+  LightX2V, HyperFlow and the Eros family read the table and the ladder as before (served HyperFlow and
+  LightX2V 5 s text clips byte-identical, head against base).
+  Off switch: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load.
+  Warm-up: rung 77824 is one more rung to warm after the switch to Flash; a first request on it cold drops the
+  warm denoise traces once. Its warm-up time and memory were not measured on a device.
+  Picture, on against off (3-seed means): text flicker 0.166 / 0.162, leaves 0.164 / 0.158, pulse 0.0356 /
+  0.0363, held frames 9.7 / 11.3 %, last frame against the last picture 34.24 / 34.23 dB, background kept
+  0.759 / 0.759. Crops: same scene and motion, poses a few pixels apart mid-clip, no new artifact. VBench
+  rows: <in / not in yet>.
+  Left to 8.0 s: about 7.1 s. Task 1491's measured split: attention is 1,476 ms of a 2,207 ms forward; its
+  ranked cut list is not in yet. 15 s cells follow, each with its own rows.
+  Pre-commit: hook check-models-do-not-import-tests was skipped (it fails on the base in
+  models/tt_dit/tools/diffvae_bench.py, not on this change); all other hooks ran.
+  [Authored by AI]
