@@ -311,7 +311,7 @@ class TtPrefillBlock(LightweightModule):
         use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         moe_impl: Optional[str] = None,
-        mla_cls: type = ttMLA,
+        mla_cls: Optional[type] = None,
     ):
         super().__init__()
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
@@ -399,9 +399,10 @@ class TtPrefillBlock(LightweightModule):
         # In chunked prefill the MLA's seq_len sizes the gathered-KV ring buffer (= full per-user
         # cache length), while the block's seq_len is the per-chunk size used by the MoE/FFN dispatch
         # buffers. They are equal in the single-shot path (max_seq_len is None).
-        # mla_cls: ttMLA, or a model variant's subclass of it that adds a mode of the same layer (GLM-5.4's loop
-        # layers, TtGlm54LoopMLA).
-        self.mla = mla_cls(
+        # mla_cls: ttMLA or a model variant's subclass of it that adds a mode of the same layer (GLM-5.4's loop
+        # layers, TtGlm54LoopMLA); None means ttMLA, looked up here at call time rather than bound as the
+        # default at import, so a caller (or test) that replaces this module's ttMLA reaches it.
+        self.mla = (mla_cls or ttMLA)(
             config,
             state_dict.get("mla_weights", {}),  # Empty dict if cache exists
             mesh_device,
