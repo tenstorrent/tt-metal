@@ -1,0 +1,120 @@
+2026-12-08 19:23:51.227 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.231 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.231 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.320 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.323 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.324 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.401 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.404 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.405 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.498 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.502 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.503 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.594 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.598 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.598 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.772 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.774 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.775 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.829 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.834 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.835 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.894 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.897 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.898 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.980 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.983 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:51.984 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:52.076 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:52.080 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:52.081 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:52.172 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:52.175 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:52.176 | warning  |              Op | The following ttnn.all_gather args are deprecated and will be removed in September-2026: num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel, use_l1_small_for_semaphores. (all_gather.cpp:148)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:585 -     readback per wave: min 2 / median 3 / max 11 ms  [8 2 11 4 3 3 2 3 2 2 3 2 3 3]  on (1, 3, 28, 768, 1344) DataType.FLOAT32
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:593 -     device (dispatch) per wave: min 3 / median 4 / max 5 ms  [3 3 4 4 4 4 4 4 3 3 4 5 4 4]
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:599 - VAE decode profile: 1.27 s over 13 waves / 392 units (32 devices, 30.2 units/wave), 8835 page faults, 0.23 s system
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     device (dispatch)   0.71 s  (56.1 %)      55 ms/wave
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     readback            0.05 s  ( 4.2 %)       4 ms/wave
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     readback_join       0.37 s  (29.3 %)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     stitch              0.00 s  ( 0.0 %)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     unpatchify          0.00 s  ( 0.0 %)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     tiling              0.00 s  ( 0.2 %)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     upload              0.03 s  ( 2.1 %)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     host_prep           0.08 s  ( 6.5 %)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     blend               0.01 s  ( 1.1 %)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:620 -     residual            0.01 s  ( 0.5 %)
+2026-12-08 19:23:52.323 | INFO     | models.tt_dit.models.vae.minimax_h3.vae_minimax_h3:_report_profile:621 -     readback volume 0.61 GB
+2026-12-08 19:23:52.327 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1509 - program cache misses: {'encoder': 0, 'vae_encode': 0, 'denoising': 0, 'audio': 0, 'vae': 0}
+2026-12-08 19:23:52.340 | INFO     | models.tt_dit.tests.models.minimax_h3.common_av:log_pipeline_perf:608 - 
+================================================================================
+MINIMAX-H3 PERFORMANCE RESULTS
+================================================================================
+Task: fl2va-flash
+Image Size: 1344x768
+Num Frames: 243 @ 24 fps (10.12 s)
+Inference Steps: 7 (6 denoise steps)
+sequence_length:75449, bucket:76800, waste:1.8%
+DiT Configuration: sp=8 axis 1, tp=4 axis 0
+Mesh Shape: (4, 8)
+Topology: Ring, 2 links
+flash fl2va_bf16, 47 blocks
+--------------------------------------------------------------------------------
+Text Encoding             |   0.0172s
+VAE Encode                |   0.0874s
+Denoising (total)         |  12.9487s
+Denoising (per step)      |   2.1581s
+VAE Decoding              |   1.2796s
+Audio Decoding            |   0.0576s
+Total Pipeline            |  14.4691s
+================================================================================
+2026-12-08 19:23:52.665 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t1489/out/cuts6/home/h3_flash_artifacts/fl2va_flash_1344x768_10s_6fwd.mp4 (243f @ 24fps, yuv420p fast path)
+2026-12-08 19:23:52.666 | INFO     | models.tt_dit.tests.models.minimax_h3.test_pipeline_flash_minimax_h3:test_flash_end_to_end:100 - wrote /home/smarton/fasth3/data/t1489/out/cuts6/home/h3_flash_artifacts/fl2va_flash_1344x768_10s_6fwd.mp4
+PASSED
+==========================================================================
+WALL-TIME LEDGER · models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+weight_load             29.0   24.9%       6   6 HIT / 0 MISS
+untracked               87.5   75.1%
+--------------------------------------------------------------------------
+TOTAL (tracked)         29.0   24.9%
+TOTAL (wall)           116.4  100.0%
+
+ANOMALIES: none
+==========================================================================
+
+
+=============================== warnings summary ===============================
+models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+  /home/smarton/fasth3/data/t1489/tree-daba1be9758b/models/tt_dit/tests/models/minimax_h3/common.py:111: RuntimeWarning: overflow encountered in multiply
+    z = z * z + c
+
+models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+  /home/smarton/fasth3/data/t1489/tree-daba1be9758b/models/tt_dit/tests/models/minimax_h3/common.py:111: RuntimeWarning: invalid value encountered in multiply
+    z = z * z + c
+
+models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+==================================== PASSES ====================================
+- generated xml file: /home/smarton/fasth3/data/t1489/out/cuts6/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+116.44s call     models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+8.39s setup    models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+0.21s teardown models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+=========================== short test summary info ============================
+PASSED ../../tree-daba1be9758b/models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end[blackhole-4x8]
+================== 1 passed, 4 warnings in 126.99s (0:02:06) ===================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-12-08 19:23:55.260 | info     |    BuildKernels | JIT cache stats: 1793/1793 hits (100.0%) [1793 cached, 13542 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-08 19:23:55.260 | info     |    BuildKernels | JIT telemetry: 39 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-08 19:23:55.517 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:628)
+2026-12-08 19:23:55.517 | info     |             UMD | Closing devices in cluster (cluster.cpp:1599)
+2026-12-08 19:23:57.151 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
+2026-12-08 19:23:57.151 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
+2026-12-08 19:23:57.151 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)

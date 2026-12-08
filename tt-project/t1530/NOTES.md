@@ -71,3 +71,10 @@ State at 12:50 EST 2026-12-08 (run 5736).
   removes nothing: then a worker reads that line and judges (sha256 differs: one base job on 48f9f6a47a13, label fit2,
   key 4x8-fl2va-6fwd-10s, after `prep1489.sh 48f9f6a47a13 <worktree>`; ltx-rt moved: rebase and prove again).
 - Its checks were tried on stand-in files against the first proof (cuts5): pass path, a wrong checks head, a chain rc 1.
+
+## Finished model-free (14:25 EST, finish1530.sh)
+- Device job on daba1be9758b: blx04 job 200, `1 passed, 4 warnings in 126.99s (0:02:06)`, job 136 s, clip sha256 a995df8917310813ace676948fbdec45285e58ed2f5561995da253b93018698b = the base's
+  (`cuts6-e2e.json`, `cuts6-run.last.log` here). Checks passed on the same head (`runs/5769/checks.json`).
+- Clean-up done: worktrees wt-cuts and wt-notes removed (branches ttp/t1489-cuts and ttp/t1489-notes kept in git),
+  /home/smarton/fasth3/data/t1489 removed (2.4G), blx04 machine change 8235 closed.
+- Left: the review lands daba1be9758b; then the note `landed: <hash> ... on origin/ltx-rt`.
