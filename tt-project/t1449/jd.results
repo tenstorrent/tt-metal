@@ -1,0 +1,4 @@
+jd.1 job=713 status=failed exit=6 rc=1 box=blx04: 21 clips kept under v1th 17:40 PST
+job 713 ended 6: chain stops, no retry 17:40 PST
+post steps: 1 ended; last line: post after job 713: rc 0 17:40 PST
+chain done fail=1 jobs=1: 21 clips kept under v1th 17:40 PST

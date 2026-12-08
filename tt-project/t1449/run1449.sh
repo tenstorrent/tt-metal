@@ -86,6 +86,14 @@ for f in $H3_TRANSFORMER_FILE $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_
   [ -e "$f" ] || { echo "T1449_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1449_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
+# Every plan token names an arm of the driver (job 713 died 7 s in on arms its token check did not know).
+python3 -I - "$DRIVER" "$PLAN,$OPT" <<'PY' || { echo "T1449_INPUT a plan token names no arm of the driver"; exit 2; }
+import ast, sys
+arms = next(ast.literal_eval(n.value) for n in ast.parse(open(sys.argv[1]).read()).body
+            if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "ARMS")
+bad = [t for t in sys.argv[2].split(",") if t not in ("", "-") and (t.split("-") + [""] * 4)[3] not in arms]
+sys.exit(f"unknown arm in {bad}" if bad else 0)
+PY
 [ "$BUDGET" != check ] || { echo "T1449 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, file $H3_TRANSFORMER_FILE, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER|H3_VAE_TILE)' | sort | tr '\n' ' ')"; exit 0; }
 if [ "${T1449_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1449_${LABEL}_collect.py

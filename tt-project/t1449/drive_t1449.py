@@ -434,7 +434,7 @@ def clip_of(token):
     # task 1249: f<small forwards>r<full forwards> names a split of the two-pass arm (r2 or r3; no r = the card's 3)
     # task 1260: -w2 a second warm-up, -c1..-c4 the clips of a chain
     m = re.fullmatch(
-        r"(ex4|ex1|ex2)(s|fl)-(10|5)-f(3|4|6|8)(?:r(1|2|3))?-(eu|2p|2e|2b|2q|se|sl|lc|me|ml|sh|2h|2a|2l|2m|2k|2f|2d|2s|2t|2j|2c|2g|2z|2y|2x|2w|2v|2n|2i|ch|cp|eh|ep)-s(\d+)(-w2?|-wr|-c[1-4])?",
+        rf"(ex4|ex1|ex2)(s|fl)-(10|5)-f(3|4|6|8)(?:r(1|2|3))?-({'|'.join(ARMS)})-s(\d+)(-w2?|-wr|-c[1-4])?",
         token,
     )
     assert m, f"bad plan token {token}"
