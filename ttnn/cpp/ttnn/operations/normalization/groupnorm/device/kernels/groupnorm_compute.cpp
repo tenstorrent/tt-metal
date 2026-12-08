@@ -67,6 +67,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "vendor/gn_matmul_block_helpers.hpp"
@@ -125,56 +126,53 @@ constexpr uint32_t cb_output_b = gn_args::cb::OUTPUT_B;
 constexpr uint32_t cb_out_seq_a = gn_args::cb::OUT_SEQ_A;  // -> writer
 constexpr uint32_t cb_out_seq_b = gn_args::cb::OUT_SEQ_B;  // -> reader
 constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
-namespace compute_ct = gn_args::compute_ct;
-namespace compute_rt = gn_args::compute_rt;
 
-constexpr uint32_t W = get_compile_time_arg_val(compute_ct::W);
-constexpr uint32_t CHUNK_HT = get_compile_time_arg_val(compute_ct::CHUNK_HT);
-constexpr bool IS_RM = get_compile_time_arg_val(compute_ct::IS_RM) != 0;
-constexpr bool HAS_GAMMA = get_compile_time_arg_val(compute_ct::HAS_GAMMA) != 0;
-constexpr bool HAS_BETA = get_compile_time_arg_val(compute_ct::HAS_BETA) != 0;
-constexpr uint32_t R = get_compile_time_arg_val(compute_ct::R);
+constexpr uint32_t W = get_arg(args::w);
+constexpr uint32_t CHUNK_HT = get_arg(args::chunk_ht);
+constexpr bool IS_RM = get_arg(args::is_rm) != 0;
+constexpr bool HAS_GAMMA = get_arg(args::has_gamma) != 0;
+constexpr bool HAS_BETA = get_arg(args::has_beta) != 0;
+constexpr uint32_t R = get_arg(args::r);
 // The input / output are L1 shards backing their CBs (TILE: the input ring and cb_output_tiles; RM: cb_input_rm
 // and cb_output_rm). Sharded RM untilizes each normalized chunk into the output shard.
-constexpr bool SHARDED = get_compile_time_arg_val(compute_ct::SHARDED) != 0;
+constexpr bool SHARDED = get_arg(args::sharded) != 0;
 constexpr bool UNTILIZE_OUT = SHARDED && IS_RM;
 // One binary per role (the unit root combines and finalizes). Compile-time so the block loop is not unswitched on
 // it (two copies of the whole per-block body would not fit the kernel-config ring under the watcher build).
-constexpr bool IS_ROOT = get_compile_time_arg_val(compute_ct::IS_ROOT) != 0;
+constexpr bool IS_ROOT = get_arg(args::is_root) != 0;
 // Images per statistic unit (sharded: an image band of the grid; interleaved: 1). cb_group_stats holds
 // [rstd, mean*rstd] per image, then e.
-constexpr uint32_t NU = get_compile_time_arg_val(compute_ct::NU);
-constexpr uint32_t P =
-    get_compile_time_arg_val(compute_ct::MAP_PERIOD);  // MAP_PERIOD: channels per slice period (sharded: shard width)
+constexpr uint32_t NU = get_arg(args::nu);
+constexpr uint32_t P = get_arg(args::map_period);  // MAP_PERIOD: channels per slice period (sharded: shard width)
 // Sharded RM with a padded last core column, or an interleaved C % 32 != 0 input (its last column
 // slice is partial): lanes past the slice's valid channels are zeroed after the column collapse (shard padding bytes,
 // TILE padding and never-read RM lanes are not data, possibly not finite: a lane select, not a multiply).
-constexpr bool COL_MASK = get_compile_time_arg_val(compute_ct::COL_MASK) != 0;
-constexpr bool HAS_STAGE = get_compile_time_arg_val(compute_ct::HAS_STAGE) != 0;
+constexpr bool COL_MASK = get_arg(args::col_mask) != 0;
+constexpr bool HAS_STAGE = get_arg(args::has_stage) != 0;
 // Sharded, fully resident: the core's shard is walked as op words (RM core ops / TILE segments), one
 // statistic set per image segment.
-constexpr bool OPS = get_compile_time_arg_val(compute_ct::OPS) != 0;
+constexpr bool OPS = get_arg(args::ops_path) != 0;
 // Interleaved: column slices per image; the last one holds VC_LAST valid channels (P when aligned).
-constexpr uint32_t GX = get_compile_time_arg_val(compute_ct::GX);
-constexpr uint32_t VC_LAST = get_compile_time_arg_val(compute_ct::VC_LAST);
-// Gathered rows per sender (the plan's gather_rows; writer CT 16). 2: the partial travels as hi +
+constexpr uint32_t GX = get_arg(args::gx);
+constexpr uint32_t VC_LAST = get_arg(args::vc_last);
+// Gathered rows per sender (the plan's gather_rows; the writer's gather_rows_per_core). 2: the partial travels as hi +
 // lo rows (exact sender sum); 1 (only plans the extra gathered rows would push off L1): lo folds back into the sums
 // row, which the root's sender sum reads as tf32 (one truncation stage, the collapse stays exact).
-constexpr uint32_t GATHER_ROWS = get_compile_time_arg_val(compute_ct::GATHER_ROWS);
+constexpr uint32_t GATHER_ROWS = get_arg(args::gather_rows);
 static_assert(GATHER_ROWS == 1 || GATHER_ROWS == 2, "gather rows per sender: 1 or 2");
-// The exact moment combine (CT 17; plan.exact_moments, every input dtype). 1: the per-channel moments are split
+// The exact moment combine (plan.exact_moments, every input dtype). 1: the per-channel moments are split
 // hi / lo before the collapse (moments_finish_sfpu) and the collapse post-compute re-splits (GATHER_ROWS 2) or folds
 // (1) its partial. 0: neither - both matmuls read the moments as tf32.
-constexpr bool EXACT_MOMENTS = get_compile_time_arg_val(compute_ct::EXACT_MOMENTS) != 0;
+constexpr bool EXACT_MOMENTS = get_arg(args::exact_moments) != 0;
 static_assert(GATHER_ROWS == 1 || EXACT_MOMENTS, "the hi / lo gathered pair needs the exact moments");
-// The SFPU shift (CT 18; plan.sfpu_shift, a Float32 input's default) keeps x off srcA until it is shifted
+// The SFPU shift (plan.sfpu_shift, a Float32 input's default) keeps x off srcA until it is shifted
 // (fp32_moments_walk, centred_window): srcA holds a Float32 x as tf32, which biases the moments by
 // ~2^-11 * |mean| * |mean - k| and floors the normalize at ~ulp_tf32(|mean|) / std. 0 on Float32 only where its
 // Float32 pilot rows miss L1 (planner solve_uncached): the FPU shift then runs, with that floor.
-constexpr bool SFPU_SHIFT = get_compile_time_arg_val(compute_ct::SFPU_SHIFT) != 0;
+constexpr bool SFPU_SHIFT = get_arg(args::sfpu_shift) != 0;
 static_assert(!SFPU_SHIFT || EXACT_MOMENTS, "the SFPU shift runs on Float32 input, with the exact moments");
-// Gathered rows per image (CT 19; gather_rows x unit cores): the rows the root's sender sum reads.
-constexpr uint32_t GATHERED_ROWS = get_compile_time_arg_val(compute_ct::GATHERED_ROWS);
+// Gathered rows per image (gather_rows x unit cores): the rows the root's sender sum reads.
+constexpr uint32_t GATHERED_ROWS = get_arg(args::gathered_rows);
 static_assert(GATHERED_ROWS >= 1 && GATHERED_ROWS <= 32 * R, "gathered rows: 1 .. 32 per tile");
 constexpr uint32_t OP_ROWS = gn_args::OP_ROWS;
 constexpr uint32_t OP_STAGED = gn_args::OP_STAGED;
@@ -1752,22 +1750,21 @@ ALWI void expand_matmul(uint32_t in0_cb, uint32_t in0_off, uint32_t in1_cb, uint
 }  // namespace
 
 void kernel_main() {
-    const uint32_t num_blocks = get_arg_val<uint32_t>(compute_rt::NUM_BLOCKS);
-    const uint32_t rows_core = get_arg_val<uint32_t>(compute_rt::ROWS_CORE);
-    const uint32_t resident_chunks = get_arg_val<uint32_t>(compute_rt::RESIDENT_CHUNKS);
-    const uint32_t inv_n_bits = get_arg_val<uint32_t>(compute_rt::INV_N_BITS);
-    const uint32_t eps_bits = get_arg_val<uint32_t>(compute_rt::EPS_BITS);
+    const uint32_t num_blocks = get_arg(args::num_blocks);
+    const uint32_t rows_core = get_arg(args::rows_core);
+    const uint32_t resident_chunks = get_arg(args::resident_chunks);
+    const uint32_t inv_n_bits = get_arg(args::inv_n_bits);
+    const uint32_t eps_bits = get_arg(args::eps_bits);  // common to every core; a cache hit rewrites it
     // NU == 1 (every unit holds one image: all even shards, DRAM) folds the per-image loops to their constant trip.
-    const uint32_t n_img_rt = get_arg_val<uint32_t>(compute_rt::N_IMG);  // images of the unit (root: statistic sets)
-    const uint32_t seg_img0_rt =
-        get_arg_val<uint32_t>(compute_rt::SEG_IMG0);  // unit image of this core's first segment
+    const uint32_t n_img_rt = get_arg(args::n_img);        // images of the unit (root: statistic sets)
+    const uint32_t seg_img0_rt = get_arg(args::seg_img0);  // unit image of this core's first segment
     const uint32_t n_img = NU == 1 ? 1 : n_img_rt;
     const uint32_t seg_img0 = NU == 1 ? 0 : seg_img0_rt;
-    const uint32_t w_valid = get_arg_val<uint32_t>(compute_rt::W_VALID);        // TILE: channel tiles holding data
-    const uint32_t vc_arg = get_arg_val<uint32_t>(compute_rt::VC);              // sharded: valid channels of the slice
-    const uint32_t unit_start = get_arg_val<uint32_t>(compute_rt::UNIT_START);  // interleaved: block b's unit
-    const uint32_t n_ops = get_arg_val<uint32_t>(compute_rt::N_OPS);
-    const uint32_t ops_arg = compute_rt::COUNT;
+    const uint32_t w_valid = get_arg(args::w_valid);        // TILE: channel tiles holding data
+    const uint32_t vc_arg = get_arg(args::vc);              // sharded: valid channels of the slice
+    const uint32_t unit_start = get_arg(args::unit_start);  // interleaved: block b's unit
+    const uint32_t n_ops = get_arg(args::n_ops);
+    [[maybe_unused]] const auto ops = get_arg(args::ops);  // n_ops op words
     const uint32_t vc = SHARDED ? vc_arg : P;
 
     CircularBuffer chan_scale_cb(cb_chan_scale);
@@ -1803,7 +1800,7 @@ void kernel_main() {
             if constexpr (IS_RM) {
                 uint32_t ring_rows = 0;
                 for (uint32_t i = 0; i < n_ops; ++i) {
-                    const uint32_t op = get_arg_val<uint32_t>(ops_arg + i);
+                    const uint32_t op = ops[i];
                     if (op & OP_SKIP) {
                         // A staged position the shard FIFO steps over (its rows come from cb_rm_stage_in).
                         cb_wait_front(cb_input_rm, W);
@@ -1823,7 +1820,7 @@ void kernel_main() {
             bool map_ready = false;
             uint32_t row0 = 0, seg_rows = 0;
             for (uint32_t i = 0; i < n_ops; ++i) {
-                const uint32_t op = get_arg_val<uint32_t>(ops_arg + i);
+                const uint32_t op = ops[i];
                 if (op & OP_SKIP) {
                     continue;
                 }
@@ -1872,7 +1869,7 @@ void kernel_main() {
         uint32_t img = seg_img0, xrow = 0;
         bool expanded = false, centred = false;
         for (uint32_t i = 0; i < n_ops; ++i) {
-            const uint32_t op = get_arg_val<uint32_t>(ops_arg + i);
+            const uint32_t op = ops[i];
             if (op & OP_SKIP) {
                 if constexpr (IS_RM) {
                     push_pad(cb_output_rm, W);  // the output shard FIFO steps over the staged position
