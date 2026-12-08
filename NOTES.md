@@ -376,3 +376,33 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
   head; only job 015's HyperFlow clip was not rendered again there.
 - If ltx-rt moves before the push (task 1487's second push was running its checks at 06:18 PST): `ttp push`
   rebases the commit itself; no further device job (stop condition); done_handoff.py's `moved` text says so.
+
+## State at 07:45 PST 12-08 (run 5658)
+
+- The push of 7e2d14559ea1 (started 07:07 PST) ended in a rebase conflict: ltx-rt had moved by seven commits,
+  e1004b93bcb6 (task 1487's `MINIMAX_H3_CHROMA_PICTURE_REF`) and the HyperFlow Flash port (tip 74111facfc6f).
+- Hand rebase in `worktrees/t1482-land` onto 74111facfc6f: landing head is now
+  **3d4f3384d7bf4431e6dc62d26c05b6cd48e325a1** (174 added lines; pipeline 25/2, policy 64/14, test 85/0).
+  One conflict, in `pipeline_minimax_h3.py`, the signature of the shared denoise/decode half: both changes added
+  one keyword parameter at the same spot. Resolved by setting them side by side, no logic line of either change
+  edited, so no new review is needed (coordinator update of 10:16 EST):
+  ```
+          seed: int = 0,
+          start_picture: Image.Image | None = None,   # e1004b93bcb6, task 1487
+          keep_color: bool = False,                    # this task's commit
+      ) -> MiniMaxH3Output:
+  ```
+- On 3d4f3384d7bf: CPU tests of both changes (test_lowres_steps, test_policy, test_decode_order) 364 passed
+  (`runs/5658/cpu3d4f.log`); `ttp checks --target origin/ltx-rt --detach` started 07:44 PST (result: `ttp checks
+  --result .../state/runs/5658`; `/home/smarton/fasth3/data/t1482/checks.run` points there, checks.starts = 1).
+- Done for the device job on the exact head: LAND.sha = 3d4f3384d7bf; job 111's records set aside as
+  `out/v1tl-7e2d14559ea1` and `rows/dev-v1tl-7e2d14559ea1.*`; the stale push marker moved to
+  `push.marker.7e2d14559ea1-rc3`; tree staged (`tree-3d4f3384d7bf`). The base's seven commits touch only
+  models/ Python, so the build `worktrees/t1140-land` stays valid.
+- Next, in order: (1) CPU start proof, killscan, then chain `jo` (the nine clips of jobs 012/111, 600 s
+  preemptable, blx04 broker; the 6th and last job of the task's cap); (2) lean lane on 3d4f3384d7bf ->
+  `tt-project/t1482/ponytail-3d4f3384d7bf.json`; (3) the one reply to sulphur's note ab375718822603d0 from
+  records; (4) `scratch/comparerebase2_1482.py` (8 fast clips byte-equal to job 111's; the two-pass clip: latent,
+  noise equal, frames = job 012's untrimmed frames through the new tree's ChromaRampTrim with the start picture);
+  (5) next1482.sh / push.sh / step1482.sh / after-push.sh / done_handoff.py for chain jo and the new head;
+  (6) waiting hand-off with the step script as on_pass_cmd.
