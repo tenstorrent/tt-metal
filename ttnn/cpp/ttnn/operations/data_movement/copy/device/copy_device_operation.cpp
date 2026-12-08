@@ -157,6 +157,20 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
     }
 }
 
+ttsl::hash::hash_t CopyDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // The row-major program picks its kernels by the L1 that is free when it is built, so two calls with the same
+    // specs can need different programs.
+    bool whole_rows = false;
+    if (std::holds_alternative<DefaultRowMajor>(select_program_factory(operation_attributes, tensor_args))) {
+        const auto output_spec = tensor_args.preallocated_output.has_value()
+                                     ? tensor_args.preallocated_output->tensor_spec()
+                                     : compute_output_specs(operation_attributes, tensor_args);
+        whole_rows = DefaultRowMajor::copies_whole_rows(tensor_args.input, output_spec);
+    }
+    return tt::tt_metal::operation::hash_operation<CopyDeviceOperation>(operation_attributes, tensor_args, whole_rows);
+}
+
 CopyDeviceOperation::spec_return_value_t CopyDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {

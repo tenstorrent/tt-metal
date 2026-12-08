@@ -4,6 +4,7 @@
 
 #include "copy_device_operation.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <numeric>
@@ -23,7 +24,10 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <cstdint>
 
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 namespace ttnn::prim {
 
@@ -42,8 +46,44 @@ constexpr const char* KERNEL_PARALLEL_READER =
     "ttnn/cpp/ttnn/operations/data_movement/copy/device/kernels/redistribute_pages_row_major_parallel_reader.cpp";
 constexpr const char* KERNEL_PARALLEL_WRITER =
     "ttnn/cpp/ttnn/operations/data_movement/copy/device/kernels/redistribute_pages_row_major_parallel_writer.cpp";
+constexpr const char* KERNEL_WHOLE_ROWS_READER =
+    "ttnn/cpp/ttnn/operations/data_movement/copy/device/kernels/copy_whole_rows_batched_reader.cpp";
+constexpr const char* KERNEL_WHOLE_ROWS_WRITER =
+    "ttnn/cpp/ttnn/operations/data_movement/copy/device/kernels/copy_whole_rows_batched_writer.cpp";
+
+// A batch of the whole-row path is at most this many rows and bytes, so the transfers behind one barrier stay
+// bounded in count and in bytes.
+constexpr std::uint32_t WHOLE_ROWS_MAX_ROWS_PER_BATCH = 32;
+constexpr std::uint32_t WHOLE_ROWS_MAX_BATCH_BYTES = 32 * 1024;
+
+std::uint32_t whole_rows_per_batch(std::uint32_t entry_bytes) {
+    return std::min(WHOLE_ROWS_MAX_BATCH_BYTES / entry_bytes, WHOLE_ROWS_MAX_ROWS_PER_BATCH);
+}
 
 }  // namespace
+
+bool CopyDeviceOperation::DefaultRowMajor::copies_whole_rows(
+    const Tensor& input, const tt::tt_metal::TensorSpec& output_spec) {
+    auto* device = input.device();
+    if (device->arch() != tt::ARCH::QUASAR || input.is_sharded() || output_spec.memory_config().is_sharded() ||
+        input.dtype() != output_spec.data_type()) {
+        return false;
+    }
+    const auto props = tt::tt_metal::experimental::get_device_properties(*device);
+    const std::uint32_t output_alignment = output_spec.memory_config().buffer_type() == BufferType::DRAM
+                                               ? props.dram_alignment()
+                                               : props.node_local_mem_alignment();
+    const std::uint32_t entry_bytes = tt::round_up(
+        input.logical_shape()[-1] * input.element_size(),
+        std::max<std::uint32_t>(input.mesh_buffer().alignment(), output_alignment));
+    if (entry_bytes == 0 || entry_bytes > WHOLE_ROWS_MAX_BATCH_BYTES) {
+        return false;
+    }
+    // L1 is asked last, so that the answer, and with it the program hash, does not change with L1 for a copy
+    // that keeps the page-by-page path anyway.
+    const std::uint64_t ring_bytes = std::uint64_t{2} * whole_rows_per_batch(entry_bytes) * entry_bytes;
+    return ring_bytes <= ttnn::operations::core::usable_program_l1_capacity(device);
+}
 
 ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultRowMajor::create_program_artifacts(
     const operation_attributes_t& /*operation_attributes*/,
@@ -231,6 +271,104 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultRowMajor::c
     auto [num_cores, all_cores, core_group_1, core_group_2, num_rows_per_core_group_1, num_rows_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, total_logical_rows);
     std::vector<CoreCoord> ordered_cores = corerange_to_cores(all_cores, num_cores, true);
+
+    // On Quasar an interleaved row-major tensor whose rows fit a batch needs no re-cutting: a row is one page on
+    // both sides, so it is read straight into the ring the writer drains, a batch of rows per barrier. The ring
+    // holds two batches, 64 KB at most, and the copy keeps the general path when tensors leave too little L1 for
+    // it (copies_whole_rows()). A ring entry is the row rounded up to the stricter of the two buffer alignments,
+    // as the general path sizes its entries. Reader and writer sync the ring explicitly, which needs implicit
+    // sync off. The rows are moved as bytes, so the data type must not change. Sharded tensors, rows larger than
+    // a batch and WH/BH keep the general path.
+    const std::uint32_t bytes_per_tensor_row = elements_per_tensor_row * bytes_per_element;
+    const std::uint32_t entry_bytes = tt::round_up(bytes_per_tensor_row, required_alignment);
+    const bool whole_rows = copies_whole_rows(input, output.tensor_spec());
+    if (whole_rows) {
+        const std::uint32_t rows_per_batch = whole_rows_per_batch(entry_bytes);
+
+        const m2::DFBSpecName ROWS{"rows"};
+        const m2::TensorParamName INPUT{"input"};
+        const m2::TensorParamName OUTPUT{"output"};
+        const m2::KernelSpecName READER{"reader"};
+        const m2::KernelSpecName WRITER{"writer"};
+
+        m2::DataflowBufferSpec rows_dfb{
+            .unique_id = ROWS,
+            .entry_size = entry_bytes,
+            .num_entries = 2 * rows_per_batch,
+            .data_format_metadata = tt::tt_metal::datatype_to_dataformat_converter(output.dtype()),
+        };
+
+        m2::KernelSpec reader{
+            .unique_id = READER,
+            .source = KERNEL_WHOLE_ROWS_READER,
+            .dfb_bindings = {m2::DFBBinding{
+                .dfb_spec_name = ROWS,
+                .accessor_name = "rows",
+                .endpoint_type = m2::DFBEndpointType::PRODUCER,
+            }},
+            .tensor_bindings = {m2::TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}},
+            .compile_time_args = {{"rows_per_batch", rows_per_batch}, {"bytes_per_row", bytes_per_tensor_row}},
+            .runtime_arg_schema = {.runtime_arg_names = {"start_row", "num_rows_to_process"}},
+            .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+        };
+
+        m2::KernelSpec writer{
+            .unique_id = WRITER,
+            .source = KERNEL_WHOLE_ROWS_WRITER,
+            .dfb_bindings = {m2::DFBBinding{
+                .dfb_spec_name = ROWS,
+                .accessor_name = "rows",
+                .endpoint_type = m2::DFBEndpointType::CONSUMER,
+            }},
+            .tensor_bindings = {m2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+            .compile_time_args = {{"rows_per_batch", rows_per_batch}, {"bytes_per_row", bytes_per_tensor_row}},
+            .runtime_arg_schema = {.runtime_arg_names = {"start_row", "num_rows_to_process"}},
+            .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+        };
+
+        m2::KernelRunArgs reader_run_args{.kernel = READER};
+        m2::KernelRunArgs writer_run_args{.kernel = WRITER};
+        std::uint32_t start_row_id = 0;
+        for (const auto& core : ordered_cores) {
+            const std::uint32_t rows =
+                core_group_2.contains(core) ? num_rows_per_core_group_2 : num_rows_per_core_group_1;
+            m2::AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values, core, {{"start_row", start_row_id}, {"num_rows_to_process", rows}});
+            m2::AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values, core, {{"start_row", start_row_id}, {"num_rows_to_process", rows}});
+            start_row_id += rows;
+        }
+
+        m2::ProgramSpec spec{
+            .name = "copy_default_row_major_whole_rows",
+            .kernels = {std::move(reader), std::move(writer)},
+            .dataflow_buffers = {std::move(rows_dfb)},
+            .tensor_parameters =
+                {
+                    m2::TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()},
+                    m2::TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()},
+                },
+            .work_units =
+                {
+                    m2::WorkUnitSpec{
+                        .name = "main",
+                        .kernels = {READER, WRITER},
+                        .target_nodes = all_cores,
+                    },
+                },
+        };
+
+        m2::ProgramRunArgs run_params;
+        run_params.kernel_run_args.push_back(std::move(reader_run_args));
+        run_params.kernel_run_args.push_back(std::move(writer_run_args));
+        run_params.tensor_args.emplace(INPUT, m2::TensorArgument{input.mesh_tensor()});
+        run_params.tensor_args.emplace(OUTPUT, m2::TensorArgument{output.mesh_tensor()});
+
+        return ttnn::device_operation::ProgramArtifacts{
+            .spec = std::move(spec),
+            .run_params = std::move(run_params),
+        };
+    }
 
     std::uint32_t input_page_size = input.mesh_buffer().page_size();
     // Since we are double buffering, the output page_size must be aligned so

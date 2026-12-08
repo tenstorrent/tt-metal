@@ -38,6 +38,12 @@ struct CopyDeviceOperation {
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output);
+
+        // Whether the program moves whole rows in batches and not page by page: only on Quasar, only for
+        // interleaved tensors of one data type whose rows fit a batch, and only when the two-batch ring fits the
+        // L1 that is free for program buffers right now. The L1 condition changes with what lives in L1 while the
+        // tensor specs stay the same, so the program hash includes the answer.
+        static bool copies_whole_rows(const Tensor& input, const tt::tt_metal::TensorSpec& output_spec);
     };
 
     struct DefaultTilized {
@@ -56,6 +62,9 @@ struct CopyDeviceOperation {
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
     static spec_return_value_t compute_output_specs(
+        const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
+
+    static ttsl::hash::hash_t compute_program_hash(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
     static tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> create_op_performance_model(
