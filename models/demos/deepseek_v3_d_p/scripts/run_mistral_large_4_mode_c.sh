@@ -41,6 +41,18 @@ stamp "waiting for the device lock"
 flock 9
 stamp "device lock held; rev $(git -C "${TT_METAL_HOME}" rev-parse --short HEAD) dirty: [$(git -C "${TT_METAL_HOME}" status --short | tr '\n' ' ')]"
 
+# scripts/run_safe_pytest.sh's dirty/reset protocol: a run that did not end cleanly leaves the board mid-fabric, so
+# the next holder of the lock resets it first. Reset only here, under the lock; the flag is set before launch and
+# cleared only when both ranks exited 0 after SHUTDOWN.
+DIRTY_FLAG=/tmp/tt-device.dirty
+if [ -f "${DIRTY_FLAG}" ]; then
+  stamp "device marked dirty by an earlier run, resetting (tt-smi -r)"
+  tt-smi -r || { stamp "device reset (tt-smi -r) failed; leaving it marked dirty"; exit 3; }
+  rm -f "${DIRTY_FLAG}"
+  stamp "device reset complete"
+fi
+touch "${DIRTY_FLAG}"
+
 # tt-run forwards only TT_* and a few other prefixes to the ranks: every PREFILL_* goes in the rank command.
 cd "${OUT}/ttrun-cwd"
 setsid "${PY}" "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" \
@@ -93,7 +105,17 @@ PYTHONPATH="${TT_METAL_HOME}" PREFILL_H2D_SERVICE_ID="${SERVICE_ID}" PREFILL_MIG
 RC=${PIPESTATUS[0]}
 set -e
 stamp "client exit ${RC}; waiting for the runner to drain"
-timeout 300 tail --pid="${RUNNER_PID}" -f /dev/null || true
+RUNNER_RC=drain-timeout
+if timeout 300 tail --pid="${RUNNER_PID}" -f /dev/null; then
+  wait "${RUNNER_PID}"
+  RUNNER_RC=$?
+fi
+stamp "runner (tt-run) exit ${RUNNER_RC}"
+if [ "${RUNNER_RC}" = 0 ]; then
+  rm -f "${DIRTY_FLAG}"
+else
+  stamp "the runner did not exit cleanly: the device stays marked dirty for the next run's reset"
+fi
 stamp "files the run wrote to its cache: [$(written_to_cache | tr '\n' ' ')]"
 stamp "done (client ${RC})"
 exit "${RC}"
