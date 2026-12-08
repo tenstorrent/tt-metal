@@ -253,7 +253,7 @@ void overwrite_compute_kernel_name_and_defines(
 // Get operation-specific compute kernel defines
 std::map<std::string, std::string> get_ternary_compute_defines(
     const TernaryDeviceOperation::operation_attributes_t& operation_attributes, ttnn::DataType dtype) {
-    return get_compute_defines(operation_attributes.ternary_op_type, dtype);
+    return get_compute_defines(operation_attributes.ternary_op_type, dtype, operation_attributes.fast_interpolate);
 }
 
 // Helper function to get shape dimensions
@@ -1362,10 +1362,8 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         }
     }
 
-    // The LLK row-broadcast compute kernels stage each row-broadcast operand in a DFB of its own.
-    // The kernel broadcasts the operand's first row into that DFB, then reads the tile back from it.
-    // A staging DFB exists only when one of those kernels runs and that operand is row-broadcast
-    // (BCAST_A / BCAST_B / BCAST_C, which the kernels test before they touch the DFB).
+    // Only the addc row-broadcast kernels stage a row-broadcast operand in its own DFB; the SFPU TTT kernel
+    // broadcasts straight into DEST.
     Group<std::pair<DFBSpecName, std::string>> llk_bcast_dfbs;  // {spec name, accessor name}
     std::map<std::string, std::string> kernel_defines;
     if (variant == TernaryVariant::TTT) {
@@ -1378,6 +1376,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
             CMAKE_UNIQUE_NAMESPACE::overwrite_compute_kernel_name_and_defines(
                 compute_kernel, broadcast_type, operation_attributes.ternary_op_type);
             reader_defines["BCAST_LLK"] = "1";
+            const bool stages_llk_bcast = compute_kernel == KernelName::ComputeRowBcastAddcOp;
 
             auto add_llk_bcast_dfb = [&](const DFBSpecName& name, uint32_t tile_size, DataFormat data_format) {
                 spec.dataflow_buffers.push_back(DataflowBufferSpec{
@@ -1388,13 +1387,13 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
                 });
                 llk_bcast_dfbs.emplace_back(name, name.get());
             };
-            if (pred_is_bcast) {
+            if (stages_llk_bcast && pred_is_bcast) {
                 add_llk_bcast_dfb(BCAST_A_DFB, predicate_single_tile_size, predicate_data_format);
             }
-            if (true_is_bcast) {
+            if (stages_llk_bcast && true_is_bcast) {
                 add_llk_bcast_dfb(BCAST_B_DFB, value_true_single_tile_size, value_true_data_format);
             }
-            if (false_is_bcast) {
+            if (stages_llk_bcast && false_is_bcast) {
                 add_llk_bcast_dfb(BCAST_C_DFB, value_false_single_tile_size, value_false_data_format);
             }
         } else {
@@ -1565,6 +1564,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         kernel_defines["BCAST_A"] = pred_is_bcast ? "1" : "0";
         kernel_defines["BCAST_B"] = true_is_bcast ? "1" : "0";
         kernel_defines["BCAST_C"] = false_is_bcast ? "1" : "0";
+        // where tests the condition's raw bits, so its -0.0 and subnormals must read as +0.0 (false).
+        kernel_defines["BCAST_A_FLUSH_ZEROS"] =
+            operation_attributes.ternary_op_type == TernaryOpType::WHERE ? "1" : "0";
     } else if (
         (variant == TernaryVariant::TTS || variant == TernaryVariant::TST) &&
         (broadcast_type == TernaryBroadcastType::COL_BCAST || broadcast_type == TernaryBroadcastType::ROW_COL_BCAST)) {
@@ -1692,10 +1694,16 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
                 {"scalar_is_true", scalar_is_true_value},
             },
         .runtime_arg_schema = {.runtime_arg_names = runtime_arg_names(kComputeArgNames)},
-        // The legacy config set only these two fields.  Every other field keeps its default, and each
-        // default equals the legacy default.
+        // The legacy config set only enable_32_bit_dest and unpack_modes.  Every other field keeps its default,
+        // and each default equals the legacy default, except fpu_math_fidelity:
+        // due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole,
+        // so the FPU (addcmul/addcdiv) path uses HiFi3 when fp32_dest_acc_en is True on Wormhole.
         .hw_config =
             ComputeHardwareConfig{
+                .fpu_math_fidelity =
+                    (is_fpu && fp32_dest_acc_en && predicate_tensor.device()->arch() == tt::ARCH::WORMHOLE_B0)
+                        ? MathFidelity::HiFi3
+                        : MathFidelity::HiFi4,
                 .enable_32_bit_dest = fp32_dest_acc_en,
                 .unpack_modes = std::move(unpack_modes),
             },

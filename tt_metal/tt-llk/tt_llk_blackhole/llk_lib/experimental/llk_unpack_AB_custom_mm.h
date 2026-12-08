@@ -30,7 +30,7 @@ using namespace ckernel::unpacker;
 inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
 {
     // Unpack SrcA (in1, full tile, uses CFGSHIFTMASK to manipulate L1 addr and keeps SrcA addr fixed at 0)
-    TTI_UNPACR_COMMON(SrcA, 0b00000000, 1); // Also set dvalid
+    TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, 1); // Also set dvalid
 
     // Unpack SrcB (in0, one instruction per face, uses counters to manipulate addresses for both L1 and SrcB)
     // Counters of interest are CH0 Y and Z (both with a stride of a single face in L1
@@ -39,11 +39,11 @@ inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
     // The L1 face index is (Y & 0xff) + (Z & 0xff), so one base address covers CUSTOM_MM_MAX_KT_PER_WALK k-tiles.
     // For SrcB the first unpack lands at row 0 and the second at row 16; CH1 Z is then reset to 0
     // explicitly (SETADCZW below) so no SrcB row past 63 is ever addressed.
-    TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
+    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
     if (!post1)
     {
         // Unpack second face of SrcB before CFGSHIFTMASK in post0 tuning
-        TTI_UNPACR_COMMON(SrcB, 0b00000100, 1); // Also set dvalid
+        TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00000100, 1); // Also set dvalid
     }
 
     // Increment UnpA L1 address
@@ -51,7 +51,7 @@ inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
     if (post1)
     {
         // Unpack second face of SrcB after CFGSHIFTMASK in post1 tuning
-        TTI_UNPACR_COMMON(SrcB, 0b00000100, 1); // Also set dvalid;
+        TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00000100, 1); // Also set dvalid;
     }
     // Rewind the SrcB row counter (CH1 Z) to row 0 for the next k-tile. In post0 this also fills the slot after
     // CFGSHIFTMASK (a 2 cycle instruction) before the next SrcA unpack, which reads the address it updates.
@@ -77,13 +77,13 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
             for (std::uint32_t i = 0; i < 8; i++)
             {
                 // Reuse unpack (unpacks only SrcA, SrcB is reused across width dim)
-                TTI_UNPACR_COMMON(SrcA, 0b00000000, 1); // Also set dvalid
+                TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, 1); // Also set dvalid
                 TTI_CFGSHIFTMASK(1, 3, 32 - 1, 0, 0, THCON_SEC0_REG3_Base_address_ADDR32);
                 TTI_NOP;
             }
 
             // Reuse unpack (unpacks only SrcA, SrcB is reused across width dim)
-            TTI_UNPACR_COMMON(SrcA, 0b00000000, 1); // Also set dvalid
+            TTI_UNPACR_COMMON(p_srcs::SrcA, 0b00000000, 1); // Also set dvalid
             // This last iteration uses inner_increment instead of block_increment
             TTI_CFGSHIFTMASK(1, 3, 32 - 1, 0, 1, THCON_SEC0_REG3_Base_address_ADDR32);
             TTI_NOP;
@@ -165,8 +165,8 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
  * Sets the unpacker X ends, records the MOP and replay buffer the execute runs, and resets the counters.
  *
  * @tparam transpose: Transpose the SrcA read, values = <true/false>
- * @tparam clear_src: Zero both SrcB banks once here, values = <true/false>. Only unpB_face_r_dim rows of each
- *                    SrcB face are unpacked, so zeroing the rest saves FPU power.
+ * @tparam clear_src: Zero both SrcB banks once here, values = <true/false>. Power only. No default: it must match the
+ *                    clear_src of the math init, which gives back the first cleared bank.
  * @param unpB_face_r_dim: Activation rows per face, 1, 2, 4 or 8. Sets unpacker 1's X end.
  * @param unpA_dst_format: Unpack destination format of the weights (SrcA); Bfp4_b selects a tuned sequence.
  * @param ct_dim: Output width in tiles, 1 to 34.
@@ -176,7 +176,7 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
  *       that writes SrcB: the execute does not reprogram the MOP, and the SrcB clear happens only here.
  * @note On the math thread, pair with @ref _llk_math_custom_mm_init_, giving it the same face count.
  */
-template <bool transpose = false, bool clear_src = true>
+template <bool transpose, bool clear_src>
 inline void _llk_unpack_AB_custom_mm_init_(
     const std::uint32_t unpB_face_r_dim,
     const std::uint32_t unpA_dst_format,
@@ -202,12 +202,11 @@ inline void _llk_unpack_AB_custom_mm_init_(
 
     if constexpr (clear_src)
     {
-        // Clear SrcB as we only unpack into 1/8 FPU rows so zeroing them gives power savings
-        // This particular instruction clears both banks after waiting for both of them to be free
-        // It must run alone: a both-bank SrcB clear drops SrcA writes that unpacker 0 makes while it runs
-        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK);
-        TTI_UNPACR_NOP(SrcB, 0, 0, 0, 0, 0, 1, 0, p_unpacr_nop::CLR_SRC);
-        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK1);
+        // Zero both SrcB banks: only unpB_face_r_dim rows per face are unpacked, so the FPU multiplies zeros in the
+        // rest (power only). One bank at a time: the first clear hands its bank to math, whose init gives it back,
+        // and the second clear waits for that and zeroes the other bank.
+        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::CLR_SRC);
+        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::CLR_SRC);
     }
 
     // Reset counters here since reset in the execute API is at the end
