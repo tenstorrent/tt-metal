@@ -50,9 +50,10 @@ from models.demos.deepseek_v3_d_p.tests.test_mla import (
     ssmax_lerope_config_weights,
 )
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
-from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexerBase
+from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, TtIndexerBase
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 
 # case -> (ssmax_lerope_config_weights' case, which sets the hidden width and attention heads; index_topk). "ml4" is
@@ -257,7 +258,9 @@ def _check_chunk(label, positions, k, device_topk, device_logits, expected_topk,
     assert recall >= RECALL_GATE, f"{_GATE_MESSAGE} top-k recall {recall:.4f} < {RECALL_GATE} ({label})"
 
 
-def _run(mesh_device, device_params, monkeypatch, case, layers):
+def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
+    """The layers over _CHUNKS chunks against the oracle (_check_chunk and the output gate). With `weight_cache_path`
+    each layer's TTNN cache is built there first (ttMLA.build_ttnn_cache) and the layers load from it alone."""
     config, chunk = _config(case)
     dims = ML4Dims.from_hf_attr_config(config)
     assert dims.runs_indexer[layers[0]], f"layer {layers[0]} reuses a top-k: start the window at a full layer"
@@ -268,10 +271,21 @@ def _run(mesh_device, device_params, monkeypatch, case, layers):
     expected = _oracle(config, dims, layers, {l: w[0] for l, w in weights.items()}, hidden, chunk)
 
     mesh_shape = list(mesh_device.shape)
+    if weight_cache_path is not None:
+        for layer in layers:
+            ttMLA.build_ttnn_cache(weights[layer][1], weight_cache_path, mesh_device, config, layer, seq_len)
+        init_checker(weight_cache_path)
+        for layer in layers:
+            prefix = f"layer_{layer}.mla"
+            assert ttMLA.check_cache_complete(
+                weight_cache_path, prefix, has_indexer=True, direct_q=True, ssmax=True
+            ), f"layer {layer}: the built cache is incomplete for the layer that reads it"
+            # A q-latent indexer reads another wq_b stem (replicated) and no q_input_norm: this cache is not its.
+            assert not TtIndexer.check_cache_complete(weight_cache_path, prefix), f"layer {layer}: q-latent check"
     mla = [
         ttMLA(
             config,
-            weights[layer][1],
+            {} if weight_cache_path is not None else weights[layer][1],
             mesh_device,
             layer_idx=layer,
             seq_len=seq_len,
@@ -285,6 +299,7 @@ def _run(mesh_device, device_params, monkeypatch, case, layers):
             layer_num=len(layers),
             first_layer_idx=layers[0],
             sparse_kv_cache_format=MlaKvCacheFormat.BF16_RM,
+            weight_cache_path=weight_cache_path,
         )
         for layer in layers
     ]
@@ -395,6 +410,16 @@ def test_ml4_indexer_chunked_prefill(mesh_device, device_params, monkeypatch, ca
     assert [config.indexer_types[l] for l in _SHARED_WINDOW] == ["full", "shared"]
     assert config.no_rope_layers[0] and not config.no_rope_layers[_NOPE_LAYER]
     _run(mesh_device, device_params, monkeypatch, case, layers)
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_ml4_indexer_from_weight_cache(mesh_device, device_params, monkeypatch, tmp_path):
+    """The reduced RoPE row with the layer loaded from its TTNN weight cache alone: the hidden-state query's stems
+    (K-sharded wq_b, q_input_norm, SSMax) are written by the cache build, found by the completeness check, and load
+    the tensors the gates need."""
+    _run(mesh_device, device_params, monkeypatch, "reduced", (0,), weight_cache_path=tmp_path)
 
 
 def _no_ssmax(monkeypatch):
