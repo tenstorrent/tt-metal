@@ -95,3 +95,42 @@
    `/home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s42/ref-s42.mp4` against
    `/home/smarton/fasth3/data/t1446/twins/hfa-ex4s-n107-f6-a-s42-raw.mp4`), cells dump-O, first-parting-forward,
    bf16-cpu-forward, accurate-defaults; `no_push`: a diagnostic read; rows and notes only.
+
+## State at 10:47 EST (run 5677 ends `waiting` on the bf16 CPU forward 0)
+- Step 1 done (cell dump-O): blx04 broker job 141 (device job 1 of at most 3), exit 0, `6 forwards seen by the dump hook`,
+  latent sha 9f1e0417b1171f9b = job 691's. Dump: `/home/smarton/fasth3/data/t1517/out/flasho1517/fwd/flashO-ex4s-n107-f6-a-s42/`.
+- Step 2 done (cell first-parting-forward): the device parts in forward 0 already. Rows: `/home/smarton/fasth3/data/t1517/rows/dev-vs-ref.txt`
+  (`.jsonl` beside it) and `rows/dev-v-where.txt` (from `ana1517.py`).
+  - Forward 0: same start noise (x cosine 0.999999, rel 0.0017 = bf16 rounding); velocity cosine 0.994157, PSNR 39.77 dB, rel 10.9 %.
+  - Velocity rel per forward 0..5: 10.9, 18.1, 20.2, 21.8, 25.5, 32.6 % (cosine 0.9942, 0.9839, 0.9798, 0.9762, 0.9671, 0.9461).
+    Rows entering forwards 1..5 (x rel): 0.37, 2.0, 11.0, 22.6, 27.2 %. No later forward jumps: the drift builds on forward 0's error.
+  - Audio velocity rel: 11.0, 11.7, 28.3, 43.0, 48.8, 43.9 %.
+  - The device's own sampler step equals the float32 step of its own rows (rel about 0.002): the step arithmetic is not the fault.
+  - Forward 0's error by latent frame: 1.9 % next to the start picture, 10.8 % mid, 15.3 % last (worst 15.8 % at frame 30). Not a
+    scale error (best-fit scale 1.0023). Noise-like: low-pass share of the error 0.119 against 0.381 for the reference velocity.
+- Step 3a (cell bf16-cpu-forward) still runs: `cpu1517` at block 16 of 50 at 2279 s (10:37 EST), blx04 load 87-98; likely
+  end 12:00-12:25 EST. Probe: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5643/cpu1517.rc`.
+- Step 3b (cell accurate-defaults): job 141 is arm O, which already sets every accuracy switch the port has:
+  `H3_SOL_ATTN=0 H3_VAE_DECODER_MM_FIDELITY=hifi4 MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_AGMM_MODE=accurate
+  MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_PROMPT_REUSE=0 MINIMAX_H3_QKV_MM_FIDELITY=hifi4
+  MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0`; forward 0 still parts by 10.9 %.
+  Not set by arm O and read in tree 10155687b2b4: `MINIMAX_H3_FOLD_NORM_WEIGHT` (default 1: norm weight folded, transformer_block_minimax_h3.py:243),
+  `H3_VAE_ENCODER_BF16` (default float32 already, pipeline_minimax_h3.py:1246), `MINIMAX_H3_TOWER_HIFI4` (a test's switch only, default 1).
+  Hard-coded, no switch: `attention_minimax_h3.py:253-259` (to_out: HiFi2, approx on), `:322-327` (attention kernel: HiFi2 default,
+  `fp32_dest_acc_en=False`), `transformer_block_minimax_h3.py:181-187` (ff2 / adaLN: HiFi2, approx on); bf16 weights, activations
+  and sampler state. A further device job would need a driver-level override of those (HiFi4, fp32 accumulation; cold kernel
+  compiles inside 600 s are a risk).
+
+### Decision rule for the wake
+1. `bash tt-project/t1517/post1517.sh` (writes `rows/bf16-f0.txt`), then
+   `OMP_NUM_THREADS=1 nice -n 19 /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I tt-project/t1517/ana1517.py /home/smarton/fasth3/data/t1517/out/flasho1517/fwd/flashO-ex4s-n107-f6-a-s42 /home/smarton/fasth3/data/t1446/ref-yyz2-c28u02-s42 /home/smarton/fasth3/data/t1517/bf16-f0 0`
+   (device v and bf16 CPU v against float32 for forward 0, by latent frame, and the cosine of the two errors).
+2. Outcome A: the bf16 CPU velocity parts from float32 about as much as the device's (rel of the device's size, say 7 % or more,
+   same growth toward the last latent frames): stop (spec step 4). Cause = the number format. The authors' own runs are bf16
+   (`pipeline.py:123, :294, :306`, `README.md:152` at dc67ea77de77), so the float32 reference is the odd one out; a fix on the
+   device would need float32 state and weights. Follow-up to offer: one full bf16 CPU clip of seed 42 with the authors' code,
+   to see whether the authors' own format sways too.
+3. Outcome B: the bf16 CPU error is much smaller (4 % or less): the device adds error beyond the format, and the accurate
+   switches (job 141) do not remove it. Then device job 2 with the hard-coded configs overridden (HiFi4 / fp32 accumulation), or a
+   follow-up for a per-block bisect of forward 0.
+4. Final hand-off: `message` for the chat, all four cells, the sway pair paths (above), `no_push`.
