@@ -11,6 +11,8 @@
 # usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]
 #   Needs TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (the prepared cache root, read through symlinks) and the whole Galaxy: it holds the host's
 #   device lock (/tmp/tt-device.lock, scripts/run_safe_pytest.sh's) from start to shutdown.
+# Exits 0 only when the client passed and tt-run exited 0 after SHUTDOWN: a failing client keeps its code, and an
+# unclean runner (non-zero tt-run, or no exit within the 300 s drain) after a passing client exits 4.
 set -euo pipefail
 
 OUT="$(realpath -m "${1:?usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]}")"
@@ -45,12 +47,13 @@ stamp "device lock held; rev $(git -C "${TT_METAL_HOME}" rev-parse --short HEAD)
 # last reset, whole-Galaxy discovery (tt-run's generate_rank_bindings, and run_cluster_validation alike) aborts with
 # unordered_map::at (Mode C runs 5 and 7, after other agents' 4x4 jobs), while a run straight after a reset discovers
 # the Galaxy (run 6). The flag keeps scripts/run_safe_pytest.sh's protocol for the next holder: set before launch,
-# cleared only when both ranks exited 0 after SHUTDOWN.
+# cleared only when both ranks exited 0 after SHUTDOWN. It is set before the ~80 s reset, so a driver killed mid-reset
+# leaves the half-reset board flagged.
 DIRTY_FLAG=/tmp/tt-device.dirty
-stamp "resetting the board before a whole-Galaxy run (tt-smi -r)"
-tt-smi -r || { stamp "device reset (tt-smi -r) failed; leaving it marked dirty"; touch "${DIRTY_FLAG}"; exit 3; }
-stamp "device reset complete"
 touch "${DIRTY_FLAG}"
+stamp "resetting the board before a whole-Galaxy run (tt-smi -r)"
+tt-smi -r || { stamp "device reset (tt-smi -r) failed; leaving it marked dirty"; exit 3; }
+stamp "device reset complete"
 
 # tt-run forwards only TT_* and a few other prefixes to the ranks: every PREFILL_* goes in the rank command.
 cd "${OUT}/ttrun-cwd"
@@ -106,8 +109,7 @@ set -e
 stamp "client exit ${RC}; waiting for the runner to drain"
 RUNNER_RC=drain-timeout
 if timeout 300 tail --pid="${RUNNER_PID}" -f /dev/null; then
-  wait "${RUNNER_PID}"
-  RUNNER_RC=$?
+  wait "${RUNNER_PID}" && RUNNER_RC=0 || RUNNER_RC=$?
 fi
 stamp "runner (tt-run) exit ${RUNNER_RC}"
 if [ "${RUNNER_RC}" = 0 ]; then
@@ -116,5 +118,7 @@ else
   stamp "the runner did not exit cleanly: the device stays marked dirty for the next run's reset"
 fi
 stamp "files the run wrote to its cache: [$(written_to_cache | tr '\n' ' ')]"
-stamp "done (client ${RC})"
+stamp "done (client ${RC}, runner ${RUNNER_RC})"
+# A run passes only when the client passed and both ranks exited 0 after SHUTDOWN; a client failure keeps its code.
+[ "${RC}" = 0 ] && [ "${RUNNER_RC}" != 0 ] && exit 4
 exit "${RC}"
