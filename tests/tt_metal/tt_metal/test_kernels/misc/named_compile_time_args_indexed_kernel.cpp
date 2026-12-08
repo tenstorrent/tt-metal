@@ -26,6 +26,12 @@ constexpr std::array<bool, N> even_indices_with_a_next_channel() {
 //   [1 + NUM_CH, 1 + 2 * NUM_CH)
 //                          for each i, CH_{i + 1}_VAL if the mask above takes i, otherwise 0xFFFFFFFF (the fill
 //                          value for an index that is not read); read with named_ct_arg_array_if, index_offset 1
+//   [1 + 2 * NUM_CH, 1 + 3 * NUM_CH)
+//                          {i}_TAIL for every i: an empty prefix
+//   [1 + 3 * NUM_CH, 1 + 4 * NUM_CH)
+//                          HEAD_{i} for every i: an empty suffix
+//   [1 + 4 * NUM_CH, 1 + 5 * NUM_CH)
+//                          {i} for every i: an empty prefix and suffix
 void kernel_main() {
     constexpr uint32_t num_channels = get_named_compile_time_arg_val("NUM_CH");
     static constexpr auto values = named_ct_arg_array<uint32_t, num_channels>("CH_", "_VAL");
@@ -33,6 +39,9 @@ void kernel_main() {
     static_assert(num_channels < 2 || values[1] == get_named_ct_arg_indexed("CH_", 1, "_VAL"));
     static constexpr auto masked = named_ct_arg_array_if<uint32_t, num_channels>(
         "CH_", "_VAL", even_indices_with_a_next_channel<num_channels>(), 0xFFFFFFFF, /*index_offset=*/1);
+    static constexpr auto no_prefix = named_ct_arg_array<uint32_t, num_channels>("", "_TAIL");
+    static constexpr auto no_suffix = named_ct_arg_array<uint32_t, num_channels>("HEAD_", "");
+    static constexpr auto index_only = named_ct_arg_array<uint32_t, num_channels>("", "");
 
     // Write the number of channels and the values to a buffer.
     volatile uint32_t tt_l1_ptr* l1_ptr = (volatile uint32_t tt_l1_ptr*)WRITE_ADDRESS;
@@ -40,5 +49,8 @@ void kernel_main() {
     for (uint32_t i = 0; i < num_channels; i++) {
         l1_ptr[1 + i] = values[i];
         l1_ptr[1 + num_channels + i] = masked[i];
+        l1_ptr[1 + 2 * num_channels + i] = no_prefix[i];
+        l1_ptr[1 + 3 * num_channels + i] = no_suffix[i];
+        l1_ptr[1 + 4 * num_channels + i] = index_only[i];
     }
 }

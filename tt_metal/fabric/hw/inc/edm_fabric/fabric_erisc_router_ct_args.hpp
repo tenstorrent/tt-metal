@@ -8,7 +8,6 @@
 #include "api/dataflow/dataflow_api.h"
 #include "hostdevcommon/fabric_common.h"
 #include "hostdevcommon/fabric_router_shape.h"
-#include "hostdevcommon/fabric_router_stream_tables.h"
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/compile_time_arg_tmp.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming.hpp"
@@ -223,8 +222,7 @@ constexpr size_t VC2_DOWNSTREAM_EDM_SIZE = NAMED_CT_ARG_OR("VC2_DOWNSTREAM_EDM_S
 constexpr std::array<uint32_t, MAX_NUM_SENDER_CHANNELS> sender_free_slots_streams =
     named_ct_arg_array<uint32_t, MAX_NUM_SENDER_CHANNELS>("SENDER_CHANNEL_", "_FREE_SLOTS_STREAM_ID");
 
-// Downstream entries per VC in the host's tables: one per direction a downstream router can be in
-// (hostdevcommon/fabric_router_stream_tables.h).
+// Downstream entries per VC in the host's tables: one per direction a downstream router can be in.
 constexpr size_t NUM_DOWNSTREAM_ENTRIES_PER_VC = tt::tt_fabric::num_downstream_free_slots_names_per_vc;
 
 // Every downstream entry of a VC when `present`, else none.
@@ -696,9 +694,8 @@ constexpr std::array<uint32_t, MAX_NUM_RECEIVER_CHANNELS> to_receiver_packets_se
 
 // The stream-register credit path's first-level-ack and completion registers, by the link peer's sender position (a
 // receiver credits the peer sender named by the packet's src_id). They are indexed by the peer's positions, not this
-// router's, so the host emits fixed tables rather than this router's channels, sized in
-// hostdevcommon/fabric_router_stream_tables.h. Each entry holds k_unused_stream_id where the VC carries its credits in
-// L1 counters (fabric_stream_assignment.cpp).
+// router's, so the host emits fixed tables rather than this router's channels. Each entry holds k_unused_stream_id
+// where the VC carries its credits in L1 counters.
 constexpr std::array<bool, MAX_NUM_SENDER_CHANNELS> sender_positions_below(size_t count) {
     std::array<bool, MAX_NUM_SENDER_CHANNELS> present{};
     for (size_t position = 0; position < MAX_NUM_SENDER_CHANNELS; position++) {

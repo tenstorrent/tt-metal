@@ -9,7 +9,7 @@
 #include "tt_metal/fabric/fabric_tensix_builder.hpp"
 
 #include <fmt/format.h>
-#include <hostdevcommon/fabric_router_stream_tables.h>
+#include <hostdevcommon/fabric_common.h>
 
 namespace tt::tt_fabric {
 

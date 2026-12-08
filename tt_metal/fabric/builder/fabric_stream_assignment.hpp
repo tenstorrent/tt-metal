@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include <hostdevcommon/fabric_router_stream_tables.h>
+#include <hostdevcommon/fabric_common.h>
 #include <tt_stl/small_vector.hpp>
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
@@ -36,9 +36,9 @@ struct CreditTransportPlan {
 };
 
 struct StreamRegAssignments {
-    // An Ethernet core's stream registers (hostdevcommon/fabric_router_stream_tables.h). Ids 0-29 are computed by the
-    // requirement-driven assignment below (group definitions plus name patterns), so the only register constants that
-    // survive are the pinned region {30, 31}.
+    // An Ethernet core's stream registers. Ids 0-29 are computed by the requirement-driven assignment below
+    // (group definitions plus name patterns), so the only register constants that survive are the pinned region
+    // {30, 31}.
     static constexpr uint32_t num_eth_stream_registers = tt::tt_fabric::num_eth_stream_registers;
 
     // The pinned inc-on-write ids, deliberately multiplexed among mutually exclusive consumers.
@@ -65,9 +65,6 @@ struct StreamRegAssignments {
     };
 };
 
-// The declared name-set extents (num_receiver_pkts_sent_names, num_pkts_acked_names, num_pkts_completed_names,
-// num_downstream_free_slots_names_per_vc) are shared with the router kernel in
-// hostdevcommon/fabric_router_stream_tables.h.
 // Sender free slots: the fabric's sender channel ceiling (builder_config::get_max_sender_channel_count).
 
 // The total declared set size where VC2 doesn't forward: receivers + acked + completed + both VCs' downstream + sender
