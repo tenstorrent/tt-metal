@@ -8,6 +8,7 @@
 // addr, 5.. geometry (see af python).
 
 #include "models/demos/deepseek_v3_b1/unified_kernels/dram_streaming_matmul.hpp"
+#include "models/demos/blackhole/deepseek_v41_flash/tt/skinny_kernels/stream_rt.hpp"
 #include "api/debug/kernel_profiler.hpp"
 
 void kernel_main() {
@@ -33,6 +34,24 @@ void kernel_main() {
     constexpr uint32_t stage = get_compile_time_arg_val(19);
     constexpr uint32_t cb_unused = 31;
 
+#ifdef RT_BANK
+    // DSV41_DENSE_RECT: one reader kernel on whole column spans, bank id / vc as runtime args 0 / 1 (0xFFFFFFFF: idle
+    // core)
+    const uint32_t rt_bank = get_arg_val<uint32_t>(0);
+    const uint32_t rt_vc = get_arg_val<uint32_t>(1);
+    if (rt_bank == 0xFFFFFFFFu) {
+        return;
+    }
+    {
+        DeviceZoneScopedN("N_MM1");
+        dram_stream_rt<cb_w, w1_addr, p1_page, p1_npages, p1_sbk, p1_pn, p1_blk, p1_nsub, nb1>(rt_bank, rt_vc);
+    }
+    if constexpr (stage >= 3) {
+        DeviceZoneScopedN("N_MM2");
+        dram_stream_rt<cb_w, w2_addr, p2_page, p2_npages, p2_sbk, p2_pn, p2_blk, p2_nsub, nb2>(rt_bank, rt_vc);
+    }
+    return;
+#endif
     using MM1 = deepseek_b1_ops::DRAMStreamingMatmul::
         ReaderCTArgs<cb_w, cb_unused, w1_addr, p1_page, p1_npages, p1_sbk, p1_pn, p1_blk, p1_pn, p1_nsub, bank_id, vc>;
     using MM2 = deepseek_b1_ops::DRAMStreamingMatmul::

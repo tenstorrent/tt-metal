@@ -239,7 +239,14 @@ def _program(
     nc = len(cores_all)
     cores_bank = list(cores)
     cores = cores_all
-    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in cores])
+    rect = BP.rect_enabled()  # DSV41_DENSE_RECT: one reader kernel, all kernels on column spans
+    if rect:
+        core_set, idle = BP.spans(cores)
+    else:
+        core_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y)) for c in cores]
+        )
+        idle = []
     phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
     assert G == 1, "the grouped weight layout supports one core per bank only"
     # grouped layout (af_groups.hpp): the shard is streamed as blocks of 80 tiles in memory order
@@ -327,8 +334,19 @@ def _program(
         banks.append(b)
         vcs.append(vc)
     rt_r = ttnn.RuntimeArgs()
+    if rect:
+        for i, c in enumerate(cores):
+            rt_r[c.x][c.y] = [i // G, (vcs[i // G] + (i % G)) & 3]
+        for c in idle:
+            rt_r[c.x][c.y] = [BP.IDLE, 0]
     for i, c in enumerate(cores):
-        cs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y))])
+        if rect and i > 0:
+            break  # one reader kernel for every core (bank id / vc are runtime args 0 / 1)
+        cs = (
+            core_set
+            if rect
+            else ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(c.x, c.y), ttnn.CoreCoord(c.x, c.y))])
+        )
         if G == 2:
             partner = phys[i ^ 1]
             rt_r = ttnn.RuntimeArgs()
@@ -396,16 +414,21 @@ def _program(
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=cs,
                 compile_time_args=ct,
-                runtime_args=ttnn.RuntimeArgs(),
+                runtime_args=rt_r if rect else ttnn.RuntimeArgs(),
                 common_runtime_args=[],
                 config=ttnn.ReaderConfigDescriptor(),
             )
         )
+        if rect:
+            readers[-1].defines = [("RT_BANK", "1")]
     rt_w = ttnn.RuntimeArgs()
     rt_c = ttnn.RuntimeArgs()
     for i, c in enumerate(cores):
         rt_w[c.x][c.y] = [i]
         rt_c[c.x][c.y] = [i]
+    for c in idle:
+        rt_w[c.x][c.y] = [BP.IDLE]
+        rt_c[c.x][c.y] = [BP.IDLE]
     common_w = [
         x.buffer_address(),
         gamma.buffer_address(),
@@ -519,6 +542,9 @@ def _program(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=bool(fp32), math_approx_mode=True
         ),
     )
+    if rect:
+        writer.defines = [("RECT_IDLE", "1")]
+        compute.defines = [("RECT_IDLE", "1")]
     prog = ttnn.ProgramDescriptor(
         kernels=readers + [writer, compute],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(5 + 8)],
@@ -526,6 +552,7 @@ def _program(
     )
     prog.custom_program_hash = _hash(
         0xAF1,
+        int(rect),
         G,
         2 if G == 2 else 0,
         MT,

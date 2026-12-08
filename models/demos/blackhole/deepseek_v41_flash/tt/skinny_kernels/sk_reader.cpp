@@ -8,6 +8,7 @@
 // phase p (0..2) 9 values at 3 + 9 p: addr, page, npages, sbk, pn, blk, nsub, nbuf, (spare)
 
 #include "models/demos/deepseek_v3_b1/unified_kernels/dram_streaming_matmul.hpp"
+#include "models/demos/blackhole/deepseek_v41_flash/tt/skinny_kernels/stream_rt.hpp"
 #include "api/debug/kernel_profiler.hpp"
 
 void kernel_main() {
@@ -15,6 +16,18 @@ void kernel_main() {
     constexpr uint32_t bank_id = get_compile_time_arg_val(1);
     constexpr uint32_t vc = get_compile_time_arg_val(2);
     constexpr uint32_t cb_unused = 31;
+#ifdef RT_BANK
+    // DSV41_DENSE_RECT: one reader kernel on whole column spans, bank id / vc as runtime args 0 / 1 (0xFFFFFFFF: idle
+    // core)
+    const uint32_t rt_bank = get_arg_val<uint32_t>(0);
+    const uint32_t rt_vc = get_arg_val<uint32_t>(1);
+    if (rt_bank == 0xFFFFFFFFu) {
+        return;
+    }
+#define SK_STREAM(p)                                                                                              \
+    dram_stream_rt<cb_w, SKP(p, 0), SKP(p, 1), SKP(p, 2), SKP(p, 3), SKP(p, 4), SKP(p, 5), SKP(p, 6), SKP(p, 7)>( \
+        rt_bank, rt_vc)
+#endif
 
 #ifdef WAIT_SEM
     {
@@ -32,6 +45,11 @@ void kernel_main() {
     constexpr uint32_t pn2 = SKP(2, 4);
 
     if constexpr (pn0 > 0) {
+#ifdef RT_BANK
+        DeviceZoneScopedN("N_P0");
+        SK_STREAM(0);
+    }
+#else
         using MM = deepseek_b1_ops::DRAMStreamingMatmul::ReaderCTArgs<
             cb_w,
             cb_unused,
@@ -49,7 +67,13 @@ void kernel_main() {
         DeviceZoneScopedN("N_P0");
         mm();
     }
+#endif
     if constexpr (pn1 > 0) {
+#ifdef RT_BANK
+        DeviceZoneScopedN("N_P1");
+        SK_STREAM(1);
+    }
+#else
         using MM = deepseek_b1_ops::DRAMStreamingMatmul::ReaderCTArgs<
             cb_w,
             cb_unused,
@@ -67,7 +91,13 @@ void kernel_main() {
         DeviceZoneScopedN("N_P1");
         mm();
     }
+#endif
     if constexpr (pn2 > 0) {
+#ifdef RT_BANK
+        DeviceZoneScopedN("N_P2");
+        SK_STREAM(2);
+    }
+#else
         using MM = deepseek_b1_ops::DRAMStreamingMatmul::ReaderCTArgs<
             cb_w,
             cb_unused,
@@ -85,4 +115,5 @@ void kernel_main() {
         DeviceZoneScopedN("N_P2");
         mm();
     }
+#endif
 }

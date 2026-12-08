@@ -117,7 +117,10 @@ class SkinnyShared:
         xc = h.layout == ttnn.ROW_MAJOR_LAYOUT
         vcs = SK._vcs(cores)
         phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
-        core_set = _core_set(cores)
+        rect = BP.rect_enabled()
+        core_set, idle = (
+            BP.spans(cores) if rect else (_core_set(cores), [])
+        )  # DSV41_DENSE_RECT: kernels on column spans
         ring = self.ring
         (
             CB_X,
@@ -155,12 +158,32 @@ class SkinnyShared:
             _alias_cb(core_set, CB_TMP, CB_TMP16, 2),
         ]
         readers = []
-        for i, cc in enumerate(cores):
-            ph = [
-                dict(addr=self.w01.buffer_address(), sbk=40, pn=2, nsub=4, nbuf=ring // 40),
-                dict(addr=self.w01.buffer_address() + 320 * TB8, sbk=40, pn=1, nsub=1, nbuf=ring // 40),
-                dict(addr=self.w2.buffer_address(), sbk=36, pn=5, nsub=1, nbuf=ring // 36),
-            ]
+        ph = [
+            dict(addr=self.w01.buffer_address(), sbk=40, pn=2, nsub=4, nbuf=ring // 40),
+            dict(addr=self.w01.buffer_address() + 320 * TB8, sbk=40, pn=1, nsub=1, nbuf=ring // 40),
+            dict(addr=self.w2.buffer_address(), sbk=36, pn=5, nsub=1, nbuf=ring // 36),
+        ]
+        if rect:
+            rt_r = ttnn.RuntimeArgs()
+            for i, cc in enumerate(cores):
+                rt_r[cc.x][cc.y] = [i, vcs[i]]
+            for cc in idle:
+                rt_r[cc.x][cc.y] = [BP.IDLE, 0]
+            readers.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=f"{KDIR}/sk_reader.cpp",
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=core_set,
+                    compile_time_args=SK.reader_ct(CB_W, 0, 0, ph),
+                    runtime_args=rt_r,
+                    common_runtime_args=[],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+            )
+            readers[-1].defines = [("RT_BANK", "1")] + (
+                [("WAIT_SEM", str(wait[0])), ("WAIT_COUNT", str(wait[1]))] if wait is not None else []
+            )
+        for i, cc in enumerate([] if rect else cores):
             readers.append(
                 ttnn.KernelDescriptor(
                     kernel_source=f"{KDIR}/sk_reader.cpp",
@@ -181,6 +204,9 @@ class SkinnyShared:
         for i, cc in enumerate(cores):
             rt_w[cc.x][cc.y] = [i, i * self.NCOL]
             rt_c[cc.x][cc.y] = [i]
+        for cc in idle:
+            rt_w[cc.x][cc.y] = [BP.IDLE, 0]
+            rt_c[cc.x][cc.y] = [BP.IDLE]
         common_w = [h.buffer_address(), out.buffer_address()]
         for p in phys:
             common_w += [p.x, p.y]
@@ -259,6 +285,9 @@ class SkinnyShared:
                 math_approx_mode=os.environ.get("DSV41_SKINNY_APPROX", "1") == "1",
             ),
         )
+        if rect:
+            writer.defines = [("RECT_IDLE", "1")]
+            compute.defines = [("RECT_IDLE", "1")]
         prog = ttnn.ProgramDescriptor(
             kernels=readers + [writer, compute],
             semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(3)]
@@ -271,6 +300,7 @@ class SkinnyShared:
         )
         prog.custom_program_hash = _hash(
             0x5B1,
+            int(rect),
             tuple(wait or ()),
             MT,
             xc,

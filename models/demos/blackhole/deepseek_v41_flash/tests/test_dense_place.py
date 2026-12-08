@@ -5,7 +5,10 @@
 
 Per op and row count T: the outputs of every chip with the switch off and on are compared bit for bit, and each arm's trace of DP_N back-to-back
 calls is replayed DP_R times (unprofiled wall per call = the slowest chip plus launch). Results: FD_OUT/dense_place.json and DENSE_PLACE lines.
-Env: DP_T (row counts, default 4,6,8,12,16; SkinnyShared only at T <= 8, its production gate), DP_OPS (af,sk,sh), DP_N (16), DP_R (5).
+Env: DP_T (row counts, default 4,6,8,12,16; SkinnyShared only at T <= 8, its production gate), DP_OPS (af,sk,sh), DP_N (16), DP_R (5),
+DP_FLAG (the switch of the off / on arms, default DSV41_DENSE_PLACE; DSV41_DENSE_RECT for the column-span launch), DP_BASE (K=V,...: set in
+both arms), DP_CHAIN=1 (also time each op right after the fused mHC front (random mHC weights), as in the decode layer, where a big program before it
+can hold the launch: DENSE_CHAIN lines, front + op per call).
 The skinny switches are set to the catalog values (DSV41_SKINNY_CT=2, SBK1 = SBK2 = 32) unless given.
 """
 
@@ -28,6 +31,9 @@ TS = [int(t) for t in os.environ.get("DP_T", "4,6,8,12,16").split(",") if t]
 OPS = os.environ.get("DP_OPS", "af,sk,sh").split(",")
 N = int(os.environ.get("DP_N", "16"))
 R = int(os.environ.get("DP_R", "5"))
+FLAG = os.environ.get("DP_FLAG", "DSV41_DENSE_PLACE")
+for _kv in [v for v in os.environ.get("DP_BASE", "").split(",") if v]:
+    os.environ[_kv.partition("=")[0]] = _kv.partition("=")[2]
 DIM, QL, HD, NQ = 5120, 1280, 512, 32768
 for _k, _v in (("DSV41_SKINNY_CT", "2"), ("DSV41_SKINNY_SBK1", "32"), ("DSV41_SKINNY_SBK2", "32")):
     os.environ.setdefault(_k, _v)
@@ -126,13 +132,13 @@ def test_dense_place(mesh_device):
             run, outs = make(T)
             got, walls = {}, {}
             for arm in ("off", "on", "off2", "on2"):
-                os.environ["DSV41_DENSE_PLACE"] = "1" if arm.startswith("on") else "0"
+                os.environ[FLAG] = "1" if arm.startswith("on") else "0"
                 run()
                 ttnn.synchronize_device(md)
                 if arm in ("off", "on"):
                     got[arm] = [_chips(t) for t in outs]
                 walls[arm] = _wall(md, run)
-            os.environ["DSV41_DENSE_PLACE"] = "0"
+            os.environ[FLAG] = "0"
             eq = [all(_bits_equal(a, b) for a, b in zip(got["off"][i], got["on"][i])) for i in range(len(outs))]
             per_chip = [
                 all(_bits_equal(got["off"][i][d], got["on"][i][d]) for i in range(len(outs))) for d in range(32)
@@ -147,6 +153,40 @@ def test_dense_place(mesh_device):
             print(f"DENSE_PLACE {name} " + json.dumps(r), flush=True)
             for t in outs:
                 ttnn.deallocate(t)
+    if os.environ.get("DP_CHAIN", "0") == "1":
+        from models.demos.blackhole.deepseek_v41_flash.tt.mhc import DSV41MHC
+
+        for k, v in (("DSV41_MHC_LANEPAR", "1"), ("DSV41_MHC_PAR_SINKHORN", "1"), ("DSV41_MHC_PRE16", "1")):
+            os.environ.setdefault(k, v)
+        upf = lambda t: ttnn.from_torch(
+            t,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=md,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=rep,
+        )
+        mhc = DSV41MHC(md, torch.randn(24, 4 * DIM) * 0.02, torch.randn(24) * 0.3, torch.tensor([0.4, 0.3, 0.5]))
+        mw = upf(torch.rand(1, 1, 1, DIM) + 0.5)
+        for name, make in ops.items():
+            for T in [t for t in TS if name != "sh" or t <= 8]:
+                xs, pre = upf(torch.randn(T, 1, 4, DIM)), upf(torch.rand(T, 1, 1, 4))
+                run, outs = make(T)
+                chain = lambda: (mhc.mixes_collapse(xs, pre, mw, 1e-20), run())
+                walls = {}
+                for arm in ("off", "on", "off2", "on2"):
+                    os.environ[FLAG] = "1" if arm.startswith("on") else "0"
+                    chain()
+                    ttnn.synchronize_device(md)
+                    walls[arm] = _wall(md, chain)
+                os.environ[FLAG] = "0"
+                off = statistics.median(walls["off"][1] + walls["off2"][1])
+                on = statistics.median(walls["on"][1] + walls["on2"][1])
+                r = dict(op=name, T=T, off_us=round(off, 2), on_us=round(on, 2), saving_us=round(off - on, 2))
+                res[f"chain_{name}_T{T}"] = r
+                print("DENSE_CHAIN " + json.dumps(r), flush=True)
+                for t in outs:
+                    ttnn.deallocate(t)
     json.dump(res, open(os.path.join(OUT, "dense_place.json"), "w"), indent=1)
     print("DENSE_PLACE_DONE ok=" + str(ok), flush=True)
     assert ok
