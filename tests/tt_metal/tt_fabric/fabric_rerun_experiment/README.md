@@ -25,13 +25,13 @@ from outside during E4's rerun, so the reclaim on the next open and the endings 
 |---|---|---|
 | H1 links stay trained through every ending | holds for the clean close: all 16 endpoints up at all 135 checkpoints, retrain / CRC / uncorrected-FEC deltas 0 | holds on the clean cells but for two one-sided events on c06u02's cross-host channels (S0-W2 rerun: Uncorr CW +12..+606; S5-idle#2: all sixteen down, Retrain +1, Uncorr +8, up again at the next open); the c06u08 ends flat; validation passed before every group |
 | H2 a clean close leaves every router TERMINATED, eth cores at base FW | holds: the native 2D case read TERMINATED on all 16 routers after each exit; firmware stages recorded | the eth half holds: after every clean close all 320 active channels per host read base firmware, heartbeat up (the two-host census does not read the router status words) |
-| H3 after a death the routers are left running and the next open reclaims them | not run (E1 E3 E4 E6) | the premise holds, on both hosts at once: after E4's SIGTERM 211/212 channels per host still run the router kernel and 108 sit in the firmware loop, none at base; the reclaim is untested (job cancelled during E4's rerun); E1 E3 E6 not run |
+| H3 after a death the routers are left running and the next open reclaims them | not run (E1 E3 E4 E6) | measured: after Ctrl-C, a dead daemon or a kill-all with routers running (E1 E5 E6) the next open brings 316 of 320 cores back and fails on the same four ("Try resetting the board"); after a SIGTERM during init (E4) it comes back fully. The reclaim exists and is one fixed set of cores short |
 | H4 startup skew on the rerun exceeds the 10 s sync window at times | not run | seen once on the clean open: slow dispatch, cold compile, one NFS kernel cache for both hosts: the hosts reached the cross-host routers minutes apart, `Fabric Router Sync: Timeout` on both, links flat; gone with a node-local cache (open 308 s on both ranks within 1 ms); also passes with the window at 120 s |
 | H5 a raise hangs until the clock, the survivor dies in close, the rerun opens | not run (E2) | not run (E2) |
 | H6 stale traffic from a dead peer dirties the next session | not run (E3 E5) | not run (E3 E5) |
-| H7 nothing survives any ending on either host | holds for the clean close: no device holder at any checkpoint; the UMD lock filenames that appear after the first close are benign | holds for the clean close and for E4's SIGTERM: no device holder, lock owner or process after any run on either host (the UMD CHIP_IN_USE files name the dead pids after E4) |
+| H7 nothing survives any ending on either host | holds for the clean close: no device holder at any checkpoint; the UMD lock filenames that appear after the first close are benign | holds for every ending measured: no device holder, lock owner or process after E1 E4 E5 E6; the UMD CHIP_IN_USE files name the dead pids |
 | H8 repeated cycles do not degrade | holds: 50 idle opens, open time 3.25 s on cycle 1 and 0.13 s on cycle 50; a 30 min soak then a 0.14 s reopen | S5 ran 2 of its 10 cycles (the second ended the group, H1); open 14 s then 11 s, close 0.14 s; the soak as sized outran its job timeout at 40 min of traffic (resized, to rerun) |
-| H9 a clean close under traffic leaves Ethernet-side residue | partly: 128 all-gathers queued at close reopened fine; but TXQ Resends +7.1 M and RXQ Drops +907 M over the 50 idle opens, and corrected FEC +140 M in a 10 s interval with no workload, with no payload mismatch: the counters are not flat even idle, which the expectation did not foresee | as on one host: Corr CW 10^5..10^7 per cell, RXQ Drops / TXQ Resends 10^6..10^8 in round steps even idle, no retrain, CRC or uncorrected codeword from them; S1 S2 are the close-stress cells, queued |
+| H9 a clean close under traffic leaves Ethernet-side residue | partly: 128 all-gathers queued at close reopened fine; but TXQ Resends +7.1 M and RXQ Drops +907 M over the 50 idle opens, and corrected FEC +140 M in a 10 s interval with no workload, with no payload mismatch: the counters are not flat even idle, which the expectation did not foresee | S4a (connection left open) and S4b (close against a terminated router) pass: close 0.02 s, rerun opens, counters flat; S1 S2 (flood at the termination word) rerun with one sender per link, queued; the idle counters move as on one host |
 | H10 a clean close cannot complete under a dead link | not run (S11) | not built (mailbox port-down helper) |
 
 | cell | single host | two hosts |
@@ -44,16 +44,18 @@ from outside during E4's rerun, so the reclaim on the next open and the endings 
 | S9 1D vs 2D, mux | 1D mux, 2D mux: 2/2; native 2D: 1/1 | no two-host cell on main: 1D is single-mesh only, the mux is refused on a multi-mesh fabric with an inter-mesh VC |
 | S10 skew at close | not applicable | the two hosts' closes start within 0.1 s (4 s once: an open 4 s slower on one rank); close 0.02 to 0.14 s |
 | two MPI ranks on one host | 2 chips per rank 2/2, 1 chip per rank 1/1 | the campaign |
-| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | built (section 6.3): campaign cells S1-flood-all, S1-flood-all-tracked, S2-flood-remote, S2-flood-remote-oneway, S4-connect-no-close, S4-close-after-term, queued after the endings |
+| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | S4a and S4b pass (208 senders per rank); S1 and S2 queued with one sender per link; S3 folded into S1/S2 |
 | S11 link down under the close | not run | not built |
-| E1 to E6 the endings | not run | E4 run done (SIGTERM leaves every router kernel running on both hosts, nothing at base firmware); its rerun and E1 E3 E5 E6 E2 still to run (job cancelled) |
+| E1 to E6 the endings | not run | E4 (SIGTERM during init) comes back; E1 E5 E6 (routers running) need a reset: the same four cores never return to base; E3 E2 invalid first time, queued again |
 
 What the two results say together: the clean path of main meets R5 on one host and on two, for the ttnn path
 and the native fabric path, with or without the mux, in both ERISC modes, under slow dispatch and a bounded
 operation timeout. R6 holds on one host (45 of 45) and on two hosts except for one pair of cables that drops
 one-sidedly at times, which is a link event and not a teardown one. The counters that are not in R6 (corrected
-FEC, resends, drops) move on both. What is still open: the endings' reruns (E4's was cut off; E1 E3 E5 E6 E2 not run), the resized soak, the
-close under traffic (S1 to S4: built, queued) and the close under a dead link (S11, not built).
+FEC, resends, drops) move on both. The endings are measured on the second pair (c10u02/c10u08): a SIGTERM during init comes back; Ctrl-C, a dead
+daemon and a kill-all with routers running do not, failing on the same four Ethernet cores every time. The close
+under load passes for a connection left open and for a close against a terminated router. Still open: the flood
+at the termination word (S1 S2, queued), the soak, E3 and E2 (queued), and the close under a dead link (S11, not built).
 
 ## Single-host testing first
 

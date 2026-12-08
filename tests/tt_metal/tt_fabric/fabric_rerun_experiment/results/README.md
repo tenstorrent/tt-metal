@@ -187,5 +187,53 @@ tt-run's `--job-timeout 2400` ended it the same way: an unplanned E4 at 40 min. 
 channels took uncorrected FEC (+14 to +312) during it, the c06u08 ends flat, as in S0-W2. The yaml is resized to
 about 20 min for the next job.
 
+### The endings and the close under load (2026-12-08, pair bh-glx-120-c10u02 / c10u08)
+
+One short Slurm job per cell (40 min each, chained), cluster validation at the start of every job, never
+between a run and its rerun. The kernel cache is cold in every job (the Slurm epilog clears the node-local
+`/tmp`), so every first open takes about 5 min; the reruns open in 20 to 30 s.
+
+**The endings.** What each one leaves (eth firmware stage per channel, c10u02, 384 active + idle channels) and
+what the rerun with no reset did:
+
+| ending | left after the run | rerun with no reset | verdict |
+|---|---|---|---|
+| E4 SIGTERM at the job timeout, 90 s into a cold open (fabric still initialising) | 384 in the firmware loop, no router kernel | opened, ran 11 min of cross-host traffic, closed; all 320 at base afterwards | **comes back** (R5); R6 only uncorrected-FEC noise on two intra-mesh channels |
+| E1 Ctrl-C with both meshes open after traffic | router kernel running on 212, 172 in the firmware loop | "Timed out while waiting for active ethernet core 25-25 to become active again. Try resetting the board" on chips 16, 17 (c10u02) and 25 (c10u08); 316 of 320 came back, 4 still in the router kernel | **needs a reset** |
+| E5 the PRRTE daemon on c10u08 killed, 5 s after both opened | the same as E1 | the same four cores, the same message | **needs a reset** |
+| E6 every rank and prterun SIGKILLed at once | the same as E1 | the same four cores, the same message | **needs a reset** |
+| E3 SIGKILL rank 1 | not a kill: the driver's ssh found nothing and the trigger fired 60 s late (fixed: kills through `srun` in the allocation, the trigger polled twice a second); queued again | | invalid |
+| E2 rank 1 raises | not a raise: its 180 s job timeout fired during the cold open (timeouts raised; queued again) | | invalid |
+
+The three real bad endings have one signature: the routers are left running on the same 212 channels per host,
+and the next open brings all but the same four cores back (chips 16, 17 and 24 core 25-25 on c10u02, chip 25
+core 23-25 on c10u08). The open's own recovery (exit flag, return-to-base with a heartbeat wait, reset, reload)
+does the rest; those four never return to the base loop, and nothing in tt-metal can force them. The fixed set
+points at a cause rather than chance: most likely one host's open resets Ethernet cores the other host's routers
+are still sending into, so those senders sit in a transmit-queue wait forever.
+
+**The close under load** (`FabricCloseStress.CloseUnderLoad`, one sender per router link, 208 per rank):
+
+| case | what it does | result |
+|---|---|---|
+| S4a connect, no close | every sender sends 64 packets and exits with its router connection open; the mesh closes | **pass**: close 0.02 s, rerun opens in 31 s, counters flat, all 320 at base after both closes |
+| S4b close after TERMINATED | senders flood until their router's status word reads TERMINATED, then close | **pass**: the same |
+| S1 flood own mesh, S1 tracked, S2 flood the other mesh, S2 one way | the first attempt put four senders on one router, whose worker channel takes one connection: every sender "opened, never sent" | invalid; queued again with one sender per link |
+
+| cell | workload | ending | run | rerun (no reset) | after the run (C1) | after the rerun (C2) | R5 | R6 | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| E4-job-timeout | W2 | job_timeout | exit 241 in 96.6s, ranks [] | exit 0 in 707.5s, ranks [0, 1] | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: 2 ch uncorr FEC, shm +33 | bh-glx-120-c10u08: 2 ch uncorr FEC; bh-glx-120-c10u02: 2 ch uncorr FEC | ✅ | ❌ | link counters moved (expected to fail) |
+| E1-ctrl-c | W3 | ctrl_c | exit 130 in 387.1s, ranks []; open r0 318.5s, r1 305.5s | exit 1 in 86.2s, ranks []; **Try resetting the board** | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | bh-glx-120-c10u08: flat; bh-glx-120-c10u02: flat | ❌ | ✅ | rerun failed (expected to fail) |
+| E3-kill-rank | W3 | kill_rank | exit 0 in 393.4s, ranks [0, 1]; open r0 315.9s, r1 319.2s, close skew 7.27s | exit 0 in 92.5s, ranks [0, 1]; open r0 19.1s, r1 11.5s, close skew 3.18s | bh-glx-120-c10u08: 4 ch uncorr FEC, shm +33; bh-glx-120-c10u02: 2 ch uncorr FEC, shm +33 | bh-glx-120-c10u08: flat; bh-glx-120-c10u02: flat | ✅ | ❌ | link counters moved (expected to fail) |
+| E5-kill-daemon | W3 | kill_daemon | exit 1 in 330.6s, ranks []; open r0 317.7s, r1 306.7s | exit 1 in 88.2s, ranks []; **Try resetting the board** | bh-glx-120-c10u08: 2 ch uncorr FEC, shm +33; bh-glx-120-c10u02: 2 ch uncorr FEC, shm +33 | bh-glx-120-c10u08: flat; bh-glx-120-c10u02: flat | ❌ | ❌ | rerun failed (expected to fail) |
+| E6-kill-all | W3 | kill_all | exit -9 in 325.7s, ranks []; open r0 313.5s, r1 305.5s | exit 1 in 82.3s, ranks []; **Try resetting the board** | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | bh-glx-120-c10u08: flat; bh-glx-120-c10u02: flat | ❌ | ✅ | rerun failed (expected to fail) |
+| E2-raise | W3 | none | exit 241 in 186.4s, ranks [] | not run | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | · | · | · | clean run failed (expected to fail) |
+| S1-flood-all | W4 | none | exit 1 in 321.2s, ranks [] | not run | bh-glx-120-c10u08: 2 ch uncorr FEC, shm +33; bh-glx-120-c10u02: shm +33 | · | · | · | clean run failed |
+| S1-flood-all-tracked | W4 | none | exit 1 in 320.5s, ranks [] | not run | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | · | · | · | clean run failed |
+| S2-flood-remote | W4 | none | exit 1 in 316.5s, ranks [] | not run | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | · | · | · | clean run failed |
+| S2-flood-remote-oneway | W4 | none | exit 1 in 317.1s, ranks [1] | not run | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | · | · | · | clean run failed |
+| S4-connect-no-close | W4 | none | exit 0 in 320.1s, ranks [0, 1] | exit 0 in 31.0s, ranks [0, 1] | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | bh-glx-120-c10u08: flat; bh-glx-120-c10u02: flat | ✅ | ✅ | pass |
+| S4-close-after-term | W4 | none | exit 0 in 322.6s, ranks [0, 1] | exit 0 in 30.7s, ranks [0, 1] | bh-glx-120-c10u08: shm +33; bh-glx-120-c10u02: shm +33 | bh-glx-120-c10u08: flat; bh-glx-120-c10u02: flat | ✅ | ✅ | pass |
+
 Per-cell logs and censuses: `/data/rsong/jobs/fabric_rerun/job-<id>/campaign/<cell>/` (`run.log`, `rerun.log`,
 `C0/ C1/ C2/` censuses per host), `campaign-summary.json` per job; `build_campaign_report.py` renders the tables.
