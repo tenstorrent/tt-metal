@@ -30,6 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_indexer_fused_bench impo
     _case,
     _hold_clock,
     _params,
+    _position_tensors,
     _sizes,
 )
 
@@ -163,7 +164,7 @@ def test_indexer_host(request, mesh_device, device_params, variant, rows, config
     qr = mla._q_a_norm_rows(mla._q_a_latent_tp_rows(case.x))
     chunk, cache = _sizes(mesh_device, rows)
     start, end = cache, cache + chunk
-    meta = [idx._fused_position(v) for v in (0, start, end)]
+    meta = _position_tensors(mesh_device, (0, start, end))
     args = (
         case.x,
         qr,

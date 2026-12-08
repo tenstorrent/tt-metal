@@ -73,6 +73,23 @@ SPIN_CYCLES = 1_350_000
 ROWS = (128, 256, 640, 1280, 2560)
 
 
+def _position_tensors(mesh_device, values):
+    """Positions as the traced runtime passes them: uint32 tensors replicated on the mesh, read on device."""
+    return [
+        ttnn.to_device(
+            ttnn.from_torch(
+                torch.tensor([[[[int(v)]]]], dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            ),
+            mesh_device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for v in values
+    ]
+
+
 def _params(meshes, sweep):
     return [
         pytest.param(
@@ -297,7 +314,7 @@ def test_indexer_stem(request, mesh_device, device_params, variant, rows, config
     chunk, cache = _sizes(mesh_device, rows)
     start, end = cache, cache + chunk
     assert case.x.shape[2] == rows
-    meta = [idx._fused_position(v) for v in (0, start, end)]
+    meta = _position_tensors(mesh_device, (0, start, end))
     fused_cache = ttnn.zeros_like(case.index_kv_cache)
 
     def stem_args(cache):

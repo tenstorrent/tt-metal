@@ -886,20 +886,6 @@ class TtIndexerBase:
             )
         ttnn.deallocate(k)
 
-    def _fused_position(self, value: int) -> ttnn.Tensor:
-        # Memoized by value: an eager call under trace capture must not write the device.
-        cache = self.__dict__.setdefault("_fused_positions", {})
-        if value in cache:
-            return cache[value]
-        host = ttnn.from_torch(
-            torch.tensor([[[[int(value)]]]], dtype=torch.int32),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-        )
-        cache[value] = ttnn.to_device(host, self.mesh_device, ttnn.DRAM_MEMORY_CONFIG)
-        return cache[value]
-
     def _chain_stem(
         self,
         hidden_states,
@@ -1014,14 +1000,13 @@ class TtIndexerBase:
         metadata,
     ):
         cache_layer_idx = self._cache_slot(cache_layer_idx)
+        # Positions: the runtime's persistent metadata tensors (read on device, rewritten between trace replays), else
+        # host ints, which allocate nothing and are baked into a trace at capture, as the chain's are.
         if metadata is not None:
             slot, kv, valid = metadata[0], metadata[1], metadata[2]
         else:
             end_pos = start_pos + seq_len * self.sp_factor
-            slot, kv, valid = (
-                self._fused_position(v)
-                for v in (cache_user_id, start_pos, end_pos if actual_end is None else actual_end)
-            )
+            slot, kv, valid = int(cache_user_id), int(start_pos), int(end_pos if actual_end is None else actual_end)
         dram = ttnn.DRAM_MEMORY_CONFIG
         h = hidden_states if hidden_states.memory_config() == dram else ttnn.to_memory_config(hidden_states, dram)
         q_in = qr if qr_tp_local else ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis)
