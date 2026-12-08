@@ -242,3 +242,20 @@ of chroma magnitude over the picture's on those blocks, and the share of blocks 
   `ttp obligation receipt o569 "<the two shas, ROWS.txt>"` and `tt-project/harness/bin/tp-commit --check`.
   When landall.rc is not 0: read landall.log and the push files, fix at standard tier (rerun `landall.sh` detached;
   it skips what has landed).
+
+## Run 5862 (12-08, from 18:05 EST): why landall ended rc=2, the fix, the wait
+
+- Woken by "detached job failed: landall rc=2" (run 5819's helper, 18:06 EST). Cause: the helper rebased the 5 s
+  land branch onto the ltx-rt tip (new head f1871db08677), and `ttp push` lands only a head that `ttp checks`
+  passed on in that worktree (`5s.pushout` has the refusal). Nothing was pushed, nothing lost.
+- Fix (notes commit 1dd1a6ac2d57): `landall.sh` runs `ttp checks --target origin/ltx-rt` on the rebased head
+  (45 min limit, back to the gate on a timeout) before `ttp push --detach`.
+- Helper restarted in this run: log and rc in `tt-project/state/runs/5862/landall.{log,rc}`; checks output
+  of the land heads in `tt-project/t1520/5s.checks` and `x.checks`.
+- `tt-project/t1520/finish1520.sh` is the wait's `on_pass_cmd`: with landall rc 0 it writes the final hand-off
+  (`final1520.py`) to `$TTP_RESULT` and files the o569 receipt (`receipt.done`); else it exits non-zero and the
+  task wakes.
+- Next step when woken: `cat tt-project/state/runs/5862/landall.rc`. 0 and no final hand-off yet:
+  `tt-project/t1520/final1520.py > "$TTP_RUN_DIR/result.json"`, the receipt (see finish1520.sh),
+  `tt-project/harness/bin/tp-commit --check`. Not 0: read `landall.log`, `<prefix>.checks`, `<prefix>.push`,
+  `<prefix>.pushout`; fix; rerun `landall.sh` detached (it skips what has landed).

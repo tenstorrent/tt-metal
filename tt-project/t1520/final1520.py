@@ -158,8 +158,8 @@ result = {
         f"{sx[:12]} (4, 6 and 8 s 1344x768); the task branch holds notes, drivers and the unlanded shape commits"
     ),
     "self_check": (
-        "CPU tests of the policy file passed on each land head (181 passed on the 4/6/8 s head); ttp push ran the project "
-        "checks on each landed head; device rows are from head 62f80d88bdf5, which holds every entry; the ponytail lane "
+        "CPU tests of the policy file passed on each land head (181 passed on the 4/6/8 s head); ttp checks passed on each "
+        "rebased land head before its ttp push; device rows are from head 62f80d88bdf5, which holds every entry; the ponytail lane "
         "(opus helper) read the code stack bb3645e89ac9..62f80d88bdf5, verdict ship, no finding; controls: luma byte-equal "
         "on 39 of 39 pairs (CONTROL.txt), colour on blocks that still show the picture (STILL.txt); the sheet and the "
         "difference video of 6 s seed 42 were looked at. Not checked: no clip was rendered on the landed heads themselves "
