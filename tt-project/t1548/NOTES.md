@@ -62,3 +62,29 @@ State at 18:40 EST 2026-12-08 (run 5868, handed off `waiting` on `tt-project/t15
   (3) close the machine changes (d26u02: 8072 8128 8147 8184 8192 8233 8236 8278 8279; d35u08: 7948 8000 8073
   8146 8234 8250; b20u20: 7944), (4) final per-box `ttp note`, (5) bean-off stays unless Quad's row reads free,
   (6) obligation o612 receipt, result.json.
+
+
+## State at 18:55 EST 12-08 (run 5868, after the 5th compaction)
+
+- yyz2-b20u20: DONE. 36 files (2.7M) kept in `/home/smarton/fasth3/data/t1548-kept/yyz2-b20u20/`, sha256 equal to
+  the box's (`kept-yyz2-b20u20.sha256`, `.check` empty), fasth3-dev1452 (78G) removed 18:50:03 EST,
+  `verify-yyz2-b20u20.txt` at 18:50:46 EST: no folder, 0 FastH3 processes. Change 7944 closed.
+- yyz2-d26u02 and yyz2-d35u08: detached jobs `clean-d26u02` and `clean-d35u08` (started 18:49:49 EST, each holds its
+  box's lock): `clean-box.sh <alias> <folders>` = include-list rsync to `/home/smarton/fasth3/data/t1548-kept/<alias>/`,
+  sha256 of every copied file checked on the box, then `remove-remote.sh` (refuses while a process uses a folder).
+  Logs and rc files: `tt-project/state/runs/5868/clean-<box>.log|.rc`. Nothing is removed unless the check passes;
+  a rerun resumes the copy.
+- When a job has ended with rc 0: `verify-remote.sh` on the box (save `verify-<alias>.txt`), then close
+  d26u02: 8072 8128 8147 8184 8233 8236 8278 8279; d35u08: 7948 8000 8073 8146 8234 8250.
+- Change 8192 (check mirror `~/.tt-project/check-mirrors/ca47aa50289a6761.git` on yyz2-d26u02, 728M, in ttp's cache
+  `/mnt/raid/smarton/ttproject-cache`, outside `fasth3-*`): remove only that mirror with the record's own undo and
+  close 8192 if its `base/*` and `check/*` refs are FastH3's commits; else leave it and report it (record ends
+  2026-12-15 09:39 EST). The other two mirrors there are never touched.
+- Step 5 at 18:51 EST (`look-host.sh`, `look-yyz2-d30u08.txt`, `look-yyz2-c31u02.txt`): Quad's rows of both boxes
+  read busy and tt-buddy's read not free, so nothing is staged and bean-off stays.
+  yyz2-d30u08: 64 cores, load 5.4, 461 of 566 GB memory available, /mnt/raid 21T free, our folder fasth3-t1495.
+  yyz2-c31u02: 64 cores, load 5.5, 486 of 566 GB available, /mnt/raid 774G free, no folder of ours; Quad: tray 4
+  PCIe fault, others may not use it.
+- Owed: final per-box `ttp note`, `ttp obligation receipt o612`, result.json with the per-box table and the line
+  `CHECKS-OVERFLOW: none now - ...` (later candidate yyz2-d30u08; `ttp config FastH3 delivery.checks_spill_hosts
+  '["yyz2-d30u08"]'` once it is staged).

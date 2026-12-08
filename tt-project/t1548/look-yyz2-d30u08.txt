@@ -1,0 +1,20 @@
+host bh-glx-803-d30u08 at 23:51:23Z nproc=64 load=5.39 5.42 5.56
+               total        used        free      shared  buff/cache   available
+Mem:             566          98         286           0         180         461
+/dev/md127       21T  723G   21T   4% /mnt/raid
+folders: /mnt/raid/smarton/fasth3-t1495 
+bash: line 9: /proc/3393396/cmdline: No such file or directory
+bash: line 9: /proc/3393397/cmdline: No such file or directory
+bash: line 9: /proc/3393408/cmdline: No such file or directory
+bash: line 9: /proc/3393426/cmdline: No such file or directory
+bash: line 9: /proc/3393427/cmdline: No such file or directory
+bash: line 9: /proc/3393430/cmdline: No such file or directory
+bash: line 9: /proc/3393438/cmdline: No such file or directory
+bash: line 9: /proc/3393439/cmdline: No such file or directory
+top memory holders:
+USER 0 GB %CPU% COMMAND
+root 1 GB 99.7% wekanode
+root 1 GB 99.9% wekanode
+root 1 GB 5.0% wekanode
+root 0 GB 2.1% trace-dumper
+nobody 0 GB 1.5% kube-state-metr

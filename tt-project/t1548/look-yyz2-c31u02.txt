@@ -1,0 +1,22 @@
+host bh-glx-803-c31u02 at 23:51:31Z nproc=64 load=5.47 7.31 8.99
+               total        used        free      shared  buff/cache   available
+Mem:             566          73         404           0          88         486
+/dev/nvme5n1    880G  107G  774G  13% /mnt/raid
+folders: 
+bash: line 9: /proc/2949885/cmdline: No such file or directory
+bash: line 9: /proc/2949993/cmdline: No such file or directory
+bash: line 9: /proc/2949996/cmdline: No such file or directory
+bash: line 9: /proc/2950020/cmdline: No such file or directory
+bash: line 9: /proc/2950052/cmdline: No such file or directory
+bash: line 9: /proc/2950062/cmdline: No such file or directory
+bash: line 9: /proc/2950071/cmdline: No such file or directory
+bash: line 9: /proc/2950114/cmdline: No such file or directory
+bash: line 9: /proc/2950115/cmdline: No such file or directory
+bash: line 9: /proc/2950122/cmdline: No such file or directory
+top memory holders:
+USER 0 GB %CPU% COMMAND
+root 1 GB 5.3% wekanode
+root 1 GB 99.9% wekanode
+root 1 GB 99.5% wekanode
+root 0 GB 2.2% trace-dumper
+root 0 GB 0.8% alloy

@@ -1,0 +1,4 @@
+rsync error: unexplained error (code 255) at rsync.c(895) [generator=3.2.8]
+rsync: [generator] write error: Broken pipe (32)
+rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at io.c(543) [receiver=3.2.8]
+rsync: [receiver] write error: Broken pipe (32)
