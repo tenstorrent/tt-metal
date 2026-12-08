@@ -1,0 +1,21 @@
+2026-12-08 02:09:09.200 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false,matmul_model_path=,std::nullopt}
+ok   twin p1 rows against p1-x0-7-video.npy, head window: 0.9996 0.9469 0.9880 0.9871 0.9889 0.9891 0.9937 (task 1462: 0.9996 0.9469 0.9880 0.9871 0.9889 0.9891 0.9937)
+ok   twin p1 rows against p1-x0-7-video.npy, whole frame: 0.9996 0.9972 0.9989 0.9976 0.9981 0.9981 0.9970 (task 1462: 0.9996 0.9972 0.9989 0.9976 0.9981 0.9981 0.9970)
+ok   twin up rows against p2-up-video.npy, head window: 0.9989 0.9262 0.9840 0.9840 0.9850 0.9870 0.9906 (task 1462: 0.9989 0.9262 0.9840 0.9840 0.9850 0.9870 0.9906)
+ok   p1-x-in-3-video.npy: driver rows (3136, 96) are the tree's patchify and unrows gives the file back exactly
+ok   p2-x-in-1-video.npy: driver rows (7056, 96) are the tree's patchify and unrows gives the file back exactly
+ok   p1-x0-7-video.npy: driver rows (3136, 96) are the tree's patchify and unrows gives the file back exactly
+ok   head window at latent width 56: slice bounds rows 13-23 cols 10-20 as Addendum 12 and stagecmp1462.py name them (the last excluded: rows 13..22, cols 10..19)
+ok   head window at latent width 84: slice bounds rows 20-34 cols 15-29 as Addendum 12 and stagecmp1462.py name them (the last excluded: rows 20..33, cols 15..28)
+ok   sound: driver rows (74, 32) are channel-major, the tree's unpack_audio_tokens gives the file back, cmp1466's mapping is the same
+ok   our refine picture sigmas [0.813, 0.618, 0.347, 0.0] are the authors'
+ok   pass 1: our sound sigmas [1.0, 0.954545, 0.9, 0.833333, 0.75, 0.642857, 0.5, 0.3, 0.0] are sigma_v / (4 - 3 sigma_v)
+ok   pass 2: our sound sigmas [0.52082, 0.287978, 0.117269, 0.0] are sigma_v / (4 - 3 sigma_v)
+ok   the authors' sound x0 of pass 1's last forward is 4 x their clean sound (largest difference 0.00e+00)
+ok   pass 2's sound starts from that clean sound with their noise (largest difference 2.17e-07)
+ok   sound: the authors' next x-in, scaled to our sound sigma, is our step of their clean sound with their step noise (largest difference 4.80e-06 over 9 steps)
+ok   picture: the authors' next x-in is the LCM step of their x0 with their step noise (largest difference 4.63e-07 over 9 steps)
+ok   pass 2's picture starts from their upscaled latent with their noise (largest difference 2.47e-07)
+note the twin's full-size keyframe rows against the authors' keyframe latent: head 0.9996, whole 0.9993 (ours in both requests, never fed)
+rowmap1466: every line holds
