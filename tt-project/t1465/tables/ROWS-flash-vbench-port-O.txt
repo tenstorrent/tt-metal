@@ -1,0 +1,13 @@
+dimensions: subject_consistency / background_consistency / imaging_quality
+tracking shot, port at 6 forwards, S (speed defaults on) against O (dense)
+seed 44: S 0.8865 / 0.9130 / 0.6866 | O 0.8846 / 0.9261 / 0.6608 | S minus O +0.0019 / -0.0131 / +0.0258 | swim ratio 0.893
+seed 42: S 0.8403 / 0.9148 / 0.6334 | O 0.8413 / 0.9287 / 0.6254 | S minus O -0.0010 / -0.0139 / +0.0080 | swim ratio 1.337
+seed 43: S 0.9169 / 0.8948 / 0.7404 | O 0.9143 / 0.8977 / 0.7353 | S minus O +0.0027 / -0.0029 / +0.0051 | swim ratio 1.039
+3-seed mean of S minus O: +0.0012 / -0.0100 / +0.0130
+rule: mean at least -0.004 on each dimension: MISS; no swim ratio over 1.10: MISS (s44 0.893, s42 1.337, s43 1.039)
+RULE VERDICT: S reads worse than dense
+stream request, hedgehog first+last picture
+seed 44: S4 0.9739 / 0.9817 / 0.7853 | S6 0.9733 / 0.9816 / 0.7838 | A6 0.9730 / 0.9845 / 0.7832
+seed 42: S4 0.9745 / 0.9842 / 0.7841 | S6 0.9762 / 0.9860 / 0.7852 | A6 0.9759 / 0.9863 / 0.7851
+seed 43: S4 0.9744 / 0.9834 / 0.7852 | S6 0.9742 / 0.9832 / 0.7853 | A6 0.9752 / 0.9831 / 0.7842
+served 8-step, seed 44: 0.9754 / 0.9838 / 0.7866

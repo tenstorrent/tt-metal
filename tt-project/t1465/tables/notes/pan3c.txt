@@ -1,0 +1,7 @@
+ROWS flash pan 3 seeds (task #1465, 3/3). The port's own tracking shot on the final head ddc859a8060c (blx04 job 999; 243 frames 1344x768, task #1445's noise). Step / kept on seeds 44, 42, 43, then the mean:
+S4h (4 forwards): 1.72 / 0.142; 1.87 / -0.043; 1.63 / 0.230; mean 1.74 / 0.110.
+S6h (6 forwards): 1.75 / 0.235; 2.05 / 0.118; 1.60 / 0.221; mean 1.80 / 0.191.
+Line 8 at 4 forwards: as written (step under 1.61) it misses on all three seeds. On the three-seed mean the step misses by 0.02 (1.74 against 1.72) and kept holds (limit 0.040); on s42 alone kept is below served (-0.043 against 0.031). The author's branch misses the same way (A4 mean 1.79), so the miss is the 4-forward grid's, not the port's.
+At 6 forwards the final head reads 1.80 where task #1445's head read 1.69: all five Flash arms sit at 1.69-1.80 around the limit 1.72, so the step row does not separate them.
+By eye (centre crops, all seeds; step sheet s42): no seam, double subject or cut; shop-sign text is garbled on the port and on the author's branch alike.
+Table: /home/smarton/fasth3/data/t1465/post/PAN.txt [Authored by AI]

@@ -1,0 +1,4 @@
+PAIR frames D 243 H 243; luma PSNR of H against D mean 30.0 dB, lowest 24.09 dB at frame 57; mean |D-H| 2.318 grey levels (largest frame 4.245); identical frames 0
+PAIR luma H minus D: f8 -0.14 (D 123.82, H 123.68), f24 -0.18 (D 122.91, H 122.73), f120 -0.10 (D 122.08, H 121.98)
+PAIR head_luma H minus D: f8 +0.02 (D 129.04, H 129.06), f24 -0.58 (D 125.06, H 124.48), f120 -0.32 (D 125.06, H 124.74)
+PAIR clip mean luma D 122.41 H 122.33 (-0.09)

@@ -1,0 +1,11 @@
+ROWS flash vbench port O (2/2, scored 05:30 PST 12-08)
+Tracking shot, port at 6 forwards, S (speed defaults on) against O (off, dense). VBench subject / background / imaging:
+seed 42: O 0.8413 / 0.9287 / 0.6254; S minus O -0.0010 / -0.0139 / +0.0080
+seed 43: O 0.9143 / 0.8977 / 0.7353; S minus O +0.0027 / -0.0029 / +0.0051
+seed 44 (task #1445's head): S minus O +0.0019 / -0.0131 / +0.0258
+3-seed mean: +0.0012 / -0.0100 / +0.0130. Swim ratio: 1.337 / 1.039 / 0.893.
+Rule (mean at least -0.004 each, no ratio over 1.10): MISS on both parts, background only.
+Answer: seed 44 was not a one-off: S is below dense on background on all three seeds, so by the rule S reads worse. Not shown to be the speed defaults: at seed 42 the same S one head earlier scored 0.9282, level with O. By eye (stills at frames 40, 120, 200; seeds 42, 43): no smear, doubling, slide or seam in S or O.
+Stream request, 4 forwards minus served 8-step, 3-seed mean: +0.0004 / -0.0011 / -0.0010; largest drop -0.0021: not worse.
+Table: /home/smarton/fasth3/data/t1465/post/vb/ROWS-flash-vbench-port-O.txt
+[Authored by AI]

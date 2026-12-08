@@ -1,0 +1,6 @@
+ROWS flash pan 3 seeds (task #1465, 2/2). Line 8 reads differently on three seeds.
+As written (limit 1.61 from seed 44 alone; kept not lower than served's by more than 0.02): S6 misses the step on s44 (1.67) and s42 (1.79), holds on s43; kept holds on s44 and s43, s42 0.064 against 0.075 misses.
+Three-seed read (addendum RULE-add-1465.txt, fixed before the clips): mean step limit 1.25 x 1.38 = 1.72. S6 1.69 holds; A6 and A4 1.79 miss. Kept on the mean holds for all three arms (limit 0.040). Per seed against served's same seed: S6 misses s44 (1.67 > 1.61) and s42 (1.79 > 1.46), holds s43.
+The two reads disagree for S6: the coordinator decides. By eye (hitch and crop sheets, served s42 and s43): no seam, double subject or cut.
+Not known: swim against served on s42 and s43. The static masks of served and port do not overlap (iou 0.00-0.03), so those ratios are not evidence. The port's own 4-forward tracking shots wait on task #1463's final head.
+Sheets: /home/smarton/fasth3/data/t1465/post/hitch/ and /home/smarton/fasth3/data/t1465/post/crops/ [Authored by AI]

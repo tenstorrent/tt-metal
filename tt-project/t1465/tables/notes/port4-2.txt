@@ -1,0 +1,9 @@
+ROWS flash port 4 forwards (task #1465, 2/3). S4 against served 8-step HyperFlow, 3-seed means; crops and difference videos looked at first. Beside: author's 4 (A4) and port 6 (S6) of task #1445, which decide nothing.
+1 flicker HOLDS: text 0.204, leaves 0.206 against 0.216, 0.206.
+2 pulse MISS: 0.109 against 0.102 (s42 0.100/0.100, s43 0.118/0.095, s44 0.108/0.110). A4 0.097, S6 0.040.
+3 held frames HOLDS: 3 % against 8 %.
+4 fur detail HOLDS: 1.98 / 1.91 / 2.63 at frames 8/24/120 against 1.89 / 1.80 / 1.49; in the crops the extra texture is strands and quills, not grain.
+5 thin lines at the eyes HOLDS: +7.0 %, +1.8 %, +7.9 % (s44, s42, s43); outline and highlights separate, no haze.
+6 luma MISS: 121.4 / 120.7 / 119.9 at frames 8/24/120 against 123.8 / 123.3 / 122.0 (frame 0 equal). A4 121.2 / 120.5 / 119.7, S6 120.9 / 120.5 / 119.6. Not seen by eye in full frames.
+7 last frame MISS: 33.6 dB against 35.9 dB to the last picture. A4 33.7, S6 33.5. By eye both land on the picture.
+8 stream background kept HOLDS: 0.758 against 0.758 (S6 0.758). [Authored by AI]

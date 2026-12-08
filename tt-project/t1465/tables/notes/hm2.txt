@@ -1,0 +1,6 @@
+ROWS hyperflow host mix 2/2 (task #1465). Beside the authors' CPU reference (task #1420: authors' code, float32, AMD EPYC 9354P 28 threads; hedgehog ex4 start picture only, 107 frames, 1344x768, seeds 42/43/44; /home/smarton/fasth3/data/t1420/notes-out/). D and H: that request, seed 44, the reference's own noise (sha256 equal).
+By the rule: NO CLOSER. Luma PSNR against the reference: D 26.04 dB, H 26.36 dB (+0.32; line 0.5). Whole-frame luma at frames 8 / 24: ref 123.0 / 121.8, D 123.1 / 122.3, H 122.6 / 121.8.
+What does move: luma against the start picture, frames 1-12: ref -0.7..-0.4, H -0.7..-0.3, D -0.2..+0.4; PSNR against the reference at frame 8: H 34.1 dB, D 31.7 dB. So the device mix leaves the first half second up to 1 grey level brighter than the reference; from frame 48 on H is no nearer. Fur detail at 8 / 24: ref 1.60 / 1.63, D 1.75 / 1.73, H 1.61 / 1.69.
+Task #1463's read-back: device mix 0.0528 of a row's top value from host float64.
+Not a landing candidate: no line of the rule is passed. Table: /home/smarton/fasth3/data/t1465/postm/ref/ROWS-ref.txt.
+[Authored by AI]

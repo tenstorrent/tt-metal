@@ -1,0 +1,6 @@
+ROWS hyperflow host mix 1/2 (task #1465). Served 8-step HyperFlow, seed 44, 10 s 1344x768: the two-time mix as served on the device (D) against the same mix done on the host in float64 (H), same start noise by sha256; driver only, nothing lands. blx04 jobs 005 (D of the stream pair) and 008.
+Stream request (first+last picture, 243 frames), judged by the rule written first: NOT VISIBLE. Mean luma H minus D at frames 8 / 24 / 120: -0.14 / -0.18 / -0.10 grey levels (line 0.5). Last frame against the last picture: D 35.99 dB, H 35.93 dB (line 1.0). Fur crispness eyes / quills / head: H +1.3 / +0.5 / +2.0 %.
+By eye (head crops at frames 8, 24, 120 and the x8 difference frames): same brightness, sharpness and background; pose and expression differ from about frame 8 on (luma PSNR between the two clips 30.0 dB).
+Tracking shot (measured only): the two clips differ in content (15.9 dB), clip mean luma +2.2 with H.
+Tables: /home/smarton/fasth3/data/t1465/postm/ (VERDICT-P1.txt, PAIR-P1.txt, PAIR-P3.txt, CRISP-P1.txt).
+[Authored by AI]

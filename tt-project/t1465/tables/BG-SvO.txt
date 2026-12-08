@@ -1,0 +1,4 @@
+== /home/smarton/fasth3/data/t1465/post/tmp/bg-SvO.jsonl
+pair                   counts  cam S cam arm  swim S swim arm ratio_own ratio_mean static S    arm   iou
+mos-n243-f6-t-s42:SvO     yes  19.51   19.70   0.495    0.662     1.337      1.337    0.279  0.284  0.71
+mos-n243-f6-t-s43:SvO     yes   8.48    8.56   0.183    0.190     1.039      1.038    0.683  0.680  0.99

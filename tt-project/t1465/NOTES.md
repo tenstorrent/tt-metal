@@ -325,3 +325,23 @@ Next step on a wake (in this order):
    Then `ttp obligation receipt o569 "<the five notes and their times>"`, and the final hand-off `done` with the
    chat `message` of run 5515's result.json brought up to date (its "Not known" paragraph), `cells`, `no_push`.
 3. Ledger entry 8076 (data folder) expires 12-10 17:55 PST; close it at the final hand-off if the folder is removed.
+
+## Final state, run 5604 (12-08 05:45 PST): done
+
+- A scoring route came up; `fasth3-score --list` scored the 7 clips of `o61.list` on yyz2-d26u02 (7 scored, 0 failed,
+  222 s). Table: `/home/smarton/fasth3/data/t1465/post/vb/ROWS-flash-vbench-port-O.txt` (copy in `tables/`).
+- `ROWS flash vbench port O` part 2 of 2 POSTED about 05:36 PST (`tables/notes/vbo2.txt`, 1,095 characters).
+- Result, tracking shot, port at 6 forwards, S minus O (subject / background / imaging):
+  seed 44 +0.0019 / -0.0131 / +0.0258 (S on task 1445's head), seed 42 -0.0010 / -0.0139 / +0.0080,
+  seed 43 +0.0027 / -0.0029 / +0.0051; 3-seed mean +0.0012 / -0.0100 / +0.0130; swim ratio 0.893 / 1.337 / 1.039.
+  Rule fixed before the clips (mean at least -0.004 each, no ratio over 1.10): MISS on both parts, background only.
+  Seed 44 was not a one-off. Not shown to be the speed defaults: S at seed 42 on task 1445's head (10155687b2b4)
+  scored background 0.9282, level with O's 0.9287; on the final head 0.9148. By eye (stills at frames 40, 120, 200,
+  `post/look/svo-s42-OS.jpg`, `svo-s43-OS.jpg`): no smear, doubling, slide or seam in S or O.
+- Stream request, 4 forwards minus served 8-step: s44 -0.0015 / -0.0021 / -0.0013, s42 +0.0015 / +0.0008 / -0.0017,
+  s43 +0.0010 / -0.0020 / -0.0001; mean +0.0004 / -0.0011 / -0.0010: first pass not worse.
+- Clean-up: the three exported source trees (port/, served/) removed; the data folder is 3.5 G (raw clips, post/,
+  postm/). Ledger entry 8076 stays open to its expiry (12-10 17:55 PST): the folder holds the clips and sheets the
+  notes cite. The text tables and the posted notes are copied to `tt-project/t1465/tables/`.
+- o569 receipt recorded. No job or process of mine runs. Nothing is left to do in this task; the proposal to settle
+  the background miss (two more seeds, S and O, on the landed head) is a follow-up for the coordinator.

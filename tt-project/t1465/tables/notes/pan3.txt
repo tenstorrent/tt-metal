@@ -1,0 +1,5 @@
+ROWS flash pan 3 seeds (task #1465, 1/2). Served 8-step HyperFlow tracking shot, blx04 job 746 (tree 74d30a3909cd, 8 forwards, 243 frames 1344x768, task #1445's noise; seed 44 equals job 567's clip, crc32 a7b65813). Line 8 = largest frame step over median, and background kept (kept_min).
+served: s44 1.29 / 0.095; s42 1.17 / 0.031; s43 1.68 / 0.053; mean 1.38 / 0.060. Served s43 has a step every 24 frames (45, 69, 93, 117: 1.47-1.67), so served itself is over the written limit 1.61 there.
+port, 6 forwards (S6, head 10155687b2b4, task #1445's clips): s44 1.67 / 0.271; s42 1.79 / 0.064; s43 1.60 / 0.110; mean 1.69 / 0.148.
+author 6 (A6): 1.94, 1.84, 1.59, mean 1.79 / 0.136. Author 4 (A4): 1.77, 1.87, 1.74, mean 1.79 / 0.159.
+Table: /home/smarton/fasth3/data/t1465/post/PAN.txt [Authored by AI]

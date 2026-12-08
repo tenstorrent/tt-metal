@@ -1,0 +1,61 @@
+HyperFlow Flash rows (task #1445). served = the served 8-step HyperFlow clip of the same request and seed (task #1429).
+text, leaves: still-pixel flicker (method.py); pulse: pulse1432 still.amp; held%: cadence.py; furfl, fur8/24/120: perframe.py head-fur flicker and
+detail against the start picture (TT Console 2.39 / 2.45 / 2.31); Y: mean luma (dark.py); step: largest frame step over
+the median (limit 1.61); kept: bgkept kept_min; pFirst, pLast: luma PSNR of frame 0 / the last frame against the pictures;
+aRms, aClip, aSil: sound level, clipped samples, silent share. '-' = not measured for this request.
+
+clip                          text  leaves   pulse   held%   furfl    fur8   fur24  fur120      Y0      Y8     Y24    Y120    step    kept  pFirst   pLast    aRms   aClip    aSil
+S4 ex4s e s42 n243           0.207   0.222   0.100       1    1.01    1.99    1.94    2.73   123.3   121.3   120.8   119.5    4.42   0.760    36.1    33.7   0.093       0    0.06
+served8 ex4s e s42           0.213   0.196   0.100       9    0.51    1.93    1.80    1.50   123.1   123.8   123.6   122.3    6.57   0.758    35.9    35.9   0.068       0    0.01
+S4 ex4s e s43 n243           0.204   0.218   0.118       0    1.22    1.99    1.90    2.51   122.9   121.3   120.8   120.0    4.04   0.758    35.8    33.7   0.136       0    0.02
+served8 ex4s e s43           0.212   0.200   0.095       7    1.04    1.83    1.76    1.36   123.0   123.7   123.4   121.8    6.19   0.757    35.9    35.9   0.058       0    0.01
+S4 ex4s e s44 n243           0.201   0.179   0.108       7    1.37    1.97    1.90    2.65   123.1   121.5   120.4   120.1    3.40   0.757    36.0    33.6   0.157       1    0.04
+served8 ex4s e s44           0.224   0.221   0.110       7    1.35    1.90    1.85    1.61   123.0   123.9   123.0   121.8    4.33   0.758    36.0    36.0   0.085       0    0.02
+O6 mos t s42 n243                -       -       -       0       -       -       -       -    66.4    69.0    75.3    78.1    1.85   0.202       -       -   0.007       0    0.01
+S4 mos t s42 n243                -       -       -       0       -       -       -       -    62.1    59.8    68.0    96.5    1.87  -0.043       -       -   0.005       0    0.02
+S6 mos t s42 n243                -       -       -       0       -       -       -       -    66.9    68.7    76.8    81.6    2.05   0.118       -       -   0.006       0    0.01
+O6 mos t s43 n243                -       -       -       0       -       -       -       -   110.1   111.1   113.9   106.5    1.61   0.176       -       -   0.022       0    0.01
+S4 mos t s43 n243                -       -       -       0       -       -       -       -   102.5   103.0   102.8   100.1    1.63   0.230       -       -   0.006       0    0.02
+S6 mos t s43 n243                -       -       -       0       -       -       -       -   110.3   111.6   114.3   107.7    1.60   0.221       -       -   0.021       0    0.01
+S4 mos t s44 n243                -       -       -       0       -       -       -       -    71.6    76.6    87.3    94.4    1.72   0.142       -       -   0.004       0    0.02
+served8 mos t s44                -       -       -       0       -       -       -       -    71.9    76.8    68.6    90.8    1.29   0.095       -       -   0.005       0    0.02
+S6 mos t s44 n243                -       -       -       0       -       -       -       -    72.2    75.0    68.3   102.4    1.75   0.235       -       -   0.007       0    0.01
+
+stream request, S4, seeds 44 42 43 (3 of 3):
+S4 mean                      0.204   0.206   0.109       3    1.20    1.98    1.91    2.63   123.1   121.4   120.7   119.9    3.95   0.758    35.9    33.6   0.128       0    0.04
+served8 mean                 0.216   0.206   0.102       8    0.97    1.89    1.80    1.49   123.0   123.8   123.3   122.0    5.70   0.758    35.9    35.9   0.071       0    0.01
+  line 1 flicker (text, leaves <= 1.03 x served): holds
+  line 2 pulse (<= served): MISS
+  line 3 held frames (<= served): holds
+  line 4 fur detail at 8, 24, 120 (not lower by 0.10): holds
+  line 6 luma at 0, 8, 24, 120 (within 1.0): MISS
+  line 7 last frame and frame 0 (not over 1.0 dB under): MISS
+  line 8 stream clip: kept not lower by 0.02: holds
+  lines 5 (thin lines) and 9 (by eye) and the tracking shot of line 8: CRISP-*.txt, BG-*.txt and the sheets
+
+tracking shot O6 s42: line 8 step 1.85 (limit 1.61, served s44 1.29): MISS; kept 0.202 (served s44 0.095): holds; swim: BG-*.txt
+
+tracking shot O6 s43: line 8 step 1.61 (limit 1.61, served s44 1.29): MISS; kept 0.176 (served s44 0.095): holds; swim: BG-*.txt
+
+tracking shot S4 s42: line 8 step 1.87 (limit 1.61, served s44 1.29): MISS; kept -0.043 (served s44 0.095): MISS; swim: BG-*.txt
+
+tracking shot S4 s43: line 8 step 1.63 (limit 1.61, served s44 1.29): MISS; kept 0.230 (served s44 0.095): holds; swim: BG-*.txt
+
+tracking shot S4 s44: line 8 step 1.72 (limit 1.61, served s44 1.29): MISS; kept 0.142 (served s44 0.095): holds; swim: BG-*.txt
+
+tracking shot S6 s42: line 8 step 2.05 (limit 1.61, served s44 1.29): MISS; kept 0.118 (served s44 0.095): holds; swim: BG-*.txt
+
+tracking shot S6 s43: line 8 step 1.60 (limit 1.61, served s44 1.29): holds; kept 0.221 (served s44 0.095): holds; swim: BG-*.txt
+
+tracking shot S6 s44: line 8 step 1.75 (limit 1.61, served s44 1.29): MISS; kept 0.235 (served s44 0.095): holds; swim: BG-*.txt
+
+seconds of each clip (its own record; forward = median gap between denoise events; sections from the pipeline's marks):
+flashS-mos-n243-f6-t-s42: call 14.30 s, export 0.23 s, forwards 6, forward 2.115 s, first event at 2.37, last at 12.94, first of its kind in the process False, job 684
+   encoder 0.00 (from 0.00); denoising 12.88 (from 0.07); audio 0.06 (from 12.95); vae 1.29 (from 13.01)
+   gaps between denoise events: 2.12 2.12 2.11 2.12 2.11
+flashS-mos-n243-f6-t-s43: call 14.24 s, export 0.36 s, forwards 6, forward 2.107 s, first event at 2.34, last at 12.88, first of its kind in the process False, job 684
+   encoder 0.00 (from 0.00); denoising 12.82 (from 0.07); audio 0.06 (from 12.89); vae 1.29 (from 12.95)
+   gaps between denoise events: 2.11 2.11 2.11 2.11 2.11
+flashS-mos-n243-f6-t-s44: call 14.47 s, export 0.29 s, forwards 6, forward 2.110 s, first event at 2.55, last at 13.10, first of its kind in the process False, job 684
+   encoder 0.21 (from 0.00); denoising 12.84 (from 0.27); audio 0.06 (from 13.11); vae 1.30 (from 13.17)
+   gaps between denoise events: 2.11 2.11 2.11 2.11 2.11

@@ -1,0 +1,12 @@
+ROWS flash vbench port O (1/2, interim: seeds 42 and 43 not scored yet)
+Tracking shot, port at 6 forwards, S (speed defaults on) against O (each off, dense), same noise. Seeds 42 and 43 on the final head ddc859a8060c, seed 44 from task #1445 (head 10155687b2b4).
+Background stability, S swim over O swim (line 1.10):
+seed 42: 1.337 (O 0.495, S 0.662) OVER
+seed 43: 1.039 (0.183, 0.190)
+seed 44: 0.893
+mean 1.09
+By the rule fixed before the clips S misses on seed 42. Seen there: S and O are different scenes from the same noise so the ratio compares two backgrounds; in stills at frames 40, 120, 200 and S frames 96-136 neither smears, doubles or slides.
+VBench subject / background / imaging, seed 44 on record: S 0.8865 / 0.9130 / 0.6866, O 0.8846 / 0.9261 / 0.6608, S minus O +0.0019 / -0.0131 / +0.0258.
+Not known: O at seeds 42 and 43, so whether seed 44's background drop was noise. 7 clips wait: no scoring host answers at 00:04 PST (both Beanfield hosts, exabox tunnel); nothing is scored on blx04. Part 2 follows.
+Table: /home/smarton/fasth3/data/t1465/post/BG-SvO.txt
+[Authored by AI]

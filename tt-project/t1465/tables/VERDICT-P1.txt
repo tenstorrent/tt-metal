@@ -1,0 +1,1 @@
+VERDICT P1 NOT VISIBLE: largest luma move at the rule's frames 0.18 grey levels (line 0.5); last frame against the last picture D 35.99 dB, H 35.93 dB (move 0.06 dB, line 1.0)
