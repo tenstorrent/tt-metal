@@ -16,6 +16,14 @@ is at least two wide (a 3-cluster row keeps the third cluster idle; the 2-node e
 both), otherwise ``(1, 2)`` on a column of three. A weight whose N is not a multiple of
 ``2 * tile_width``, or whose per-node slice cannot keep two K-blocks in a 1 MiB pipe, stays on
 the ordinary op.
+
+Limits:
+
+* Device trace is not supported. Each sparse_matmul waits for its mask with a host synchronize, and a weight
+  that is not yet in the two-node layout is read back to the host, both of which a trace region rejects. The
+  demo turns trace off when either switch is set.
+* Multi-device meshes use the ordinary ops: the relayout reads a weight back without a mesh composer, which
+  only works on one device.
 """
 
 from __future__ import annotations
@@ -36,8 +44,14 @@ _MAX_IN0_BLOCK_W = 2
 _SPARSE_FLAG = "PREFETCH_WITH_SPARSE_MATMUL"
 _EXPERIMENTAL_FLAG = "PREFETCH_WITH_EXPERIMENTAL_MATMUL"
 
+# Rows of C one receiver can hold in a single dataflow buffer (the unified matmul planner's limit).
+_C_BUDGET = 1048560
+
 _sessions: dict[int, "_Session"] = {}
 _warned: set[str] = set()
+# Dense weights moved to the two-node layout by `prepare_dense_weight`, keyed by the id of the original. The
+# original is kept so its id is not reused, and so a weight that is passed on every call moves only once.
+_prepared_dense: dict[int, tuple] = {}
 
 
 def sparse_matmul_prefetch_enabled() -> bool:
@@ -55,6 +69,9 @@ class _Session:
         self.space = None
         self.pipes = None
         self.ring_bytes = 0
+        # The largest ring any prepared weight needs. The pipes are made at the first matmul, after every weight
+        # has been prepared, so one ring serves them all.
+        self.required_ring = 0
         self.receivers: list[tuple[int, int]] = []
         self.grid: tuple[int, int] = (1, 1)
 
@@ -63,9 +80,12 @@ def sparse_matmul(input_a, input_b, **kwargs):
     """``ttnn.sparse_matmul``, or the same call over prefetcher pipes when the flag is set."""
     if not sparse_matmul_prefetch_enabled():
         return ttnn.sparse_matmul(input_a, input_b, **kwargs)
+    device = input_a.device()
+    if _multi_device(device):
+        _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
+        return ttnn.sparse_matmul(input_a, input_b, **kwargs)
     weight = _as_grouped_weight(input_b)
     program_config = _sparse_program_config(kwargs.pop("program_config"), weight)
-    device = input_a.device()
     _ensure_started(device)
     pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
     # The prefetcher reads the mask from device memory on its own schedule, after this call has returned, not in
@@ -163,11 +183,14 @@ def prepare_expert_weights(weights):
     """Move gate/up/down onto the two-node receiver-contiguous layout when sparse prefetch is on."""
     if not sparse_matmul_prefetch_enabled():
         return weights
+    device = weights.gate_proj.device()
+    if _multi_device(device):
+        _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
+        return weights
     for field in ("gate_proj", "up_proj", "down_proj"):
         _install(weights, field, grouped=True)
-    device = weights.gate_proj.device()
     _ensure_started(device)
-    _ensure_pipes(device, _expert_ring_bytes(weights.gate_proj))
+    _reserve_ring(device, _expert_ring_bytes(weights.gate_proj))
     return weights
 
 
@@ -175,8 +198,12 @@ def prepare_attention_weights(weights):
     """Move QKV and the output projection onto the two-node layout when experimental prefetch is on."""
     if not experimental_matmul_prefetch_enabled():
         return weights
+    if _multi_device(weights.wqkv.device()):
+        _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
+        return weights
     for field in ("wqkv", "o_proj"):
         _install(weights, field, grouped=False)
+        _reserve_ring(getattr(weights, field).device(), _dense_ring_bytes(getattr(weights, field)))
     return weights
 
 
@@ -186,6 +213,12 @@ def prepare_dense_weight(weight):
         return weight
     if weight.memory_config().nd_shard_spec is not None:
         return weight
+    if _multi_device(weight.device()):
+        _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
+        return weight
+    cached = _prepared_dense.get(id(weight))
+    if cached is not None and cached[0] is weight:
+        return cached[1]
     if not _width_fits(weight):
         _warn_once(
             f"dense {_shape(weight)}",
@@ -194,7 +227,10 @@ def prepare_dense_weight(weight):
             f"slice must fit in {_RING_BUDGET} bytes.",
         )
         return weight
-    return _relayout(weight, grouped=False)
+    prepared = _relayout(weight, grouped=False)
+    _prepared_dense[id(weight)] = (weight, prepared)
+    _reserve_ring(prepared.device(), _dense_ring_bytes(prepared))
+    return prepared
 
 
 def stop(device=None) -> None:
@@ -209,6 +245,8 @@ def stop(device=None) -> None:
         session.pipes = None
         session.space = None
         session.ring_bytes = 0
+        session.required_ring = 0
+    _prepared_dense.clear()
 
 
 def _experimental(op, input_a, weight, **kwargs):
@@ -221,8 +259,28 @@ def _experimental(op, input_a, weight, **kwargs):
     _ensure_started(device)
     n_tiles = _padded_shape(weight)[-1] // _TILE
     per_core_n = n_tiles // NUM_PREFETCH_NODES
-    _ensure_pipes(device, _block_bytes(1, per_core_n, weight.dtype) * 2)
-    return op(input_a, weight, prefetcher_pipes=_sessions[id(device)].pipes, **kwargs)
+    pipes = _ensure_pipes(device, _dense_ring_bytes(weight))
+    # Each receiver holds its slice of C for every row of A in one buffer, so a long A is run in row chunks that
+    # fit, and the outputs are joined.
+    c_tile_bytes = _tile_bytes(kwargs.get("dtype") or input_a.dtype)
+    max_chunk_tiles = _C_BUDGET // (per_core_n * c_tile_bytes)
+    if max_chunk_tiles < 1:
+        raise RuntimeError(f"one row of tiles of C ({per_core_n} N-tiles) does not fit in {_C_BUDGET} bytes")
+    rows = int(input_a.shape[-2])
+    chunk_rows = max_chunk_tiles * _TILE
+    if rows <= chunk_rows:
+        return op(input_a, weight, prefetcher_pipes=pipes, **kwargs)
+    shape = [int(d) for d in input_a.shape]
+    outs = []
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        chunk = ttnn.slice(input_a, [0] * (len(shape) - 2) + [start, 0], shape[:-2] + [end, shape[-1]])
+        outs.append(op(chunk, weight, prefetcher_pipes=pipes, **kwargs))
+        chunk.deallocate(True)
+    out = ttnn.concat(outs, dim=-2)
+    for o in outs:
+        o.deallocate(True)
+    return out
 
 
 def _install(container, field: str, *, grouped: bool) -> None:
@@ -336,6 +394,23 @@ def _expert_ring_bytes(weight) -> int:
     return _block_bytes(block, per_core_n, weight.dtype) * 2
 
 
+def _dense_ring_bytes(weight) -> int:
+    per_core_n = (_padded_shape(weight)[-1] // _TILE) // NUM_PREFETCH_NODES
+    return _block_bytes(1, per_core_n, weight.dtype) * 2
+
+
+def _reserve_ring(device, ring_bytes: int) -> None:
+    session = _sessions.setdefault(id(device), _Session(device))
+    session.required_ring = max(session.required_ring, ring_bytes)
+
+
+def _multi_device(device) -> bool:
+    return hasattr(device, "get_num_devices") and device.get_num_devices() > 1
+
+
+_MULTI_DEVICE_MESSAGE = "prefetch switches are ignored on a multi-device mesh: weights stay on the ordinary ops"
+
+
 def _sparse_ring_bytes(program_config, dtype) -> int:
     return _block_bytes(program_config.in0_block_w, program_config.per_core_N, dtype) * 2
 
@@ -355,7 +430,7 @@ def _ensure_started(device) -> None:
 
 def _ensure_pipes(device, ring_bytes: int):
     session = _sessions.setdefault(id(device), _Session(device))
-    ring_bytes = max(ring_bytes, 4096)
+    ring_bytes = max(ring_bytes, 4096, session.required_ring)
     if session.pipes is not None:
         if session.ring_bytes < ring_bytes:
             raise RuntimeError(
