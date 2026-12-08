@@ -28,10 +28,6 @@ wormhole_b0:
   # takes over 40 minutes on the simulator).
   - tests/ttnn/unit_tests/operations/conv/test_conv3d.py
 
-  # GDN chunk prefill and decode (fused_recurrent_gated_delta_rule) tests: the long cases and the repeat tests.
-  # Time budget only: the simulator runs these cases as on silicon, but they don't fit the simulator legs' 40-minute
-  # jobs. The repeat tests (*_repeats) re-run a bit-exact case 8 times to give a timing race a chance to show.
-  # Issue: https://github.com/tenstorrent/tt-metal/issues/67793
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=0-NC3]
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=0-NC4]
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_gated_delta_attn_seq_vs_golden[s0=rand-NC3]
@@ -61,10 +57,6 @@ blackhole:
   # https://github.com/tenstorrent/ttsim-private/issues/326
   - tests/ttnn/unit_tests/operations/eltwise/test_broadcast_to.py
 
-  # GDN chunk prefill and decode (fused_recurrent_gated_delta_rule) tests: the long cases and the repeat tests.
-  # Time budget only: the simulator runs these cases as on silicon, but they don't fit the simulator legs' 40-minute
-  # jobs. The repeat tests (*_repeats) re-run a bit-exact case 8 times to give a timing race a chance to show.
-  # Issue: https://github.com/tenstorrent/tt-metal/issues/67793
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T128-batch16]
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T128-batch8]
   - tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py::test_chunk_vs_recurrent_reference[s0=0-T256-
