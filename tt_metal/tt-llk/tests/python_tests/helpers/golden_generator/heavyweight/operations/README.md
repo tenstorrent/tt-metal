@@ -426,6 +426,24 @@ def _product(self, srcA, srcB): return srcB @ srcA     # Dest = SrcB @ SrcA
 Both halves are load-bearing and must agree. Either one alone transposes the
 result into something wrong everywhere but still plausible-looking.
 
+### Multi-tile operands
+
+`run(..., rt_dim=1, ct_dim=1, kt_dim=1)` takes A as `rt_dim x kt_dim` tiles and
+B as `kt_dim x ct_dim`, each row-major over its tile grid: A's tile `(r, k)` is
+`r * kt_dim + k` and B's `(k, c)` is `k * ct_dim + c`, the indices
+`_llk_unpack_matmul_` is called with. The result is `rt_dim * ct_dim` tiles in
+the same order, so it compares against `res_from_L1` with no re-tilize.
+
+Each output tile runs one chain with `tiles_per_output = kt_dim`. The kernel
+calls `_llk_math_matmul_block_` once per K tile and each call runs the full
+fidelity MOP, so **K tile is the outermost loop**, outside phase and K face.
+Dest keeps accumulating across K tiles: only the very first write replaces it,
+and every write rounds to the Dest format, so a 16-bit Dest loses precision per
+MVMUL, not per K tile.
+
+Output tiles are independent, so the order the kernel walks them in, and how it
+splits rows into Dest sections, does not reach the numbers.
+
 Flipping *both* is a no-op on the numbers, so a wrong routing paired with a
 wrong order hides itself: with `(Reg.SRC_A, Reg.SRC_B)` and `srcA @ srcB` the product
 is still `arg0 @ arg1`. It stops hiding as soon as the `mantissa_split` is

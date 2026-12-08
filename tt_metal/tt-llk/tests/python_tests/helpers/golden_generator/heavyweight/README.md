@@ -157,6 +157,10 @@ face_r_dim, num_tiles_per_output, dense_layout, trace, **pack_effects)`
 Reuse-dest takes `inner_dim` and `output_tiles_in_block` instead of
 `num_tiles_per_output`, plus `dest_out` to collect the pre-pack Dest.
 
+Matmul takes `rt_dim`, `ct_dim` and `kt_dim` instead of
+`num_tiles_per_output`: A is `rt_dim x kt_dim` tiles, B is `kt_dim x ct_dim`,
+both row-major over the tile grid as `tilize_block` lays them out.
+
 ### One wiring detail
 
 The heavyweight goldens are built **directly**, not through
