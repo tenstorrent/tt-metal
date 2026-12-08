@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -9,5 +9,5 @@
 namespace ttnn::operations::experimental::quasar::detail {
 
 namespace nb = nanobind;
-void bind_typecast(nb::module_& mod);
+void bind_std_var(nb::module_& mod);
 }  // namespace ttnn::operations::experimental::quasar::detail

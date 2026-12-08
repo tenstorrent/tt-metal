@@ -15,10 +15,21 @@
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/compute/pack.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+
+// Quasar bakes the pack destination into the packer at its last PACK init, and none of the inits here
+// (tilize, matmul_block, copy, add, add_bcast_rows) carries one there: every switch of the pack destination
+// needs a pack_init. WH/BH: those inits and pack_reconfig_data_format retarget the packer themselves.
+ALWI void retarget_packer([[maybe_unused]] uint32_t out_dfb) {
+#ifdef ARCH_QUASAR
+    pack_init(out_dfb);
+#endif
+}
 
 // Slightly modified from compute_common.hpp
 void matmul_blocks(
@@ -43,12 +54,13 @@ void matmul_blocks(
     reconfig_data_format(in1_cb, in0_cb);
     matmul_block_init(
         in0_cb, in1_cb, transpose /*transpose*/, subblock_w /*ct_dim*/, subblock_h /*rt_dim*/, in0_block_w /*kt_dim*/);
+    retarget_packer(out_cb);
 
     uint32_t output_num_tiles = M * N;
     uint32_t out_subblock_num_tiles = subblock_h * subblock_w;
     uint32_t in0_index_offset = 0;
 
-    CircularBuffer out_cb_obj(out_cb);
+    DataflowBuffer out_cb_obj(out_cb);
 
     for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; ++in0_subblock) {
         uint32_t in1_index_offset = 0;
@@ -116,11 +128,12 @@ void matmul_blocks_split(
         subblock_w /*ct_dim*/,
         subblock_h /*rt_dim*/,
         in0_block_w /*kt_dim*/);
+    retarget_packer(out_cb);
 
     uint32_t out_subblock_num_tiles = subblock_h * subblock_w;
     uint32_t in0_index_offset = 0;
 
-    CircularBuffer out_cb_obj(out_cb);
+    DataflowBuffer out_cb_obj(out_cb);
 
     const uint32_t in0_cbs[3] = {in0_hi_cb, in0_hi_cb, in0_lo_cb};
     const uint32_t in1_cbs[3] = {in1_hi_cb, in1_lo_cb, in1_hi_cb};
@@ -167,9 +180,9 @@ void matmul_blocks_split(
 // Split fp32 tiles: hi = bf16(x), lo = x - hi; in_cb fp32.
 template <uint32_t num_tiles>
 void split_operand_block(uint32_t in_cb, uint32_t hi_cb, uint32_t lo_cb) {
-    CircularBuffer in_cb_obj(in_cb);
-    CircularBuffer hi_cb_obj(hi_cb);
-    CircularBuffer lo_cb_obj(lo_cb);
+    DataflowBuffer in_cb_obj(in_cb);
+    DataflowBuffer hi_cb_obj(hi_cb);
+    DataflowBuffer lo_cb_obj(lo_cb);
     constexpr uint32_t DST_LO = 0;
     constexpr uint32_t DST_HI = 1;
     in_cb_obj.wait_front(num_tiles);
@@ -190,7 +203,9 @@ void split_operand_block(uint32_t in_cb, uint32_t hi_cb, uint32_t lo_cb) {
         sub_binary_tile(DST_LO, DST_HI, DST_LO);
         tile_regs_commit();
         tile_regs_wait();
+        retarget_packer(hi_cb);
         pack_tile_with_wh_destination_wait(DST_HI, hi_cb, 2 * i);
+        retarget_packer(lo_cb);
         pack_tile_with_wh_destination_wait(DST_LO, lo_cb, 2 * i + 1);
         tile_regs_release();
     }
@@ -203,10 +218,11 @@ template <uint32_t rows, uint32_t cols, uint32_t add_dst_tiles>
 void add_bias_inplace(uint32_t inout_cb, uint32_t bias_cb) {
     constexpr uint32_t num_tiles = rows * cols;
 
-    CircularBuffer inout_cb_obj(inout_cb);
-    CircularBuffer bias_cb_obj(bias_cb);
+    DataflowBuffer inout_cb_obj(inout_cb);
+    DataflowBuffer bias_cb_obj(bias_cb);
 
     add_bcast_rows_init(inout_cb, bias_cb);
+    retarget_packer(inout_cb);
     inout_cb_obj.wait_front(num_tiles);
     bias_cb_obj.wait_front(cols);
     for (uint32_t i = 0; i < rows; ++i) {
@@ -231,10 +247,11 @@ void add_bias_inplace(uint32_t inout_cb, uint32_t bias_cb) {
 
 template <uint32_t num_tiles, uint32_t add_dst_tiles>
 void add_block_inplace_math(uint32_t inout_cb, uint32_t add_cb) {
-    CircularBuffer inout_cb_obj(inout_cb);
-    CircularBuffer add_cb_obj(add_cb);
+    DataflowBuffer inout_cb_obj(inout_cb);
+    DataflowBuffer add_cb_obj(add_cb);
 
     add_init(inout_cb, add_cb);
+    retarget_packer(inout_cb);
     for (uint32_t i = 0; i < num_tiles; i += add_dst_tiles) {
         const uint32_t tiles_cur = std::min(add_dst_tiles, num_tiles - i);
         tile_regs_acquire();
@@ -263,22 +280,23 @@ void add_block_inplace_math(uint32_t inout_cb, uint32_t add_cb) {
 // LLKs and the packer all use logical DST tile indices and observe the same row-address remap.
 template <uint32_t num_tiles>
 void reduce_block_fp32_sfpu(uint32_t local_cb, uint32_t remote_cb, uint32_t acc_cb, uint32_t num_workers) {
-    CircularBuffer local_cb_obj(local_cb);
-    CircularBuffer remote_cb_obj(remote_cb);
-    CircularBuffer acc_cb_obj(acc_cb);
+    DataflowBuffer local_cb_obj(local_cb);
+    DataflowBuffer remote_cb_obj(remote_cb);
+    DataflowBuffer acc_cb_obj(acc_cb);
     constexpr uint32_t DST_ACC = 0;
     constexpr uint32_t DST_OPERAND = 1;
     for (uint32_t w = 0; w < num_workers; ++w) {
         const bool from_local = (w == 0);
         const bool to_local = (w + 1 == num_workers);
         const uint32_t src_cb = from_local ? local_cb : acc_cb;
-        CircularBuffer& src_obj = from_local ? local_cb_obj : acc_cb_obj;
+        auto& src_obj = from_local ? local_cb_obj : acc_cb_obj;
         const uint32_t dst_cb = to_local ? local_cb : acc_cb;
-        CircularBuffer& dst_obj = to_local ? local_cb_obj : acc_cb_obj;
+        auto& dst_obj = to_local ? local_cb_obj : acc_cb_obj;
         remote_cb_obj.wait_front(num_tiles);
         if (!from_local) {
             src_obj.wait_front(num_tiles);
         }
+        retarget_packer(dst_cb);
         for (uint32_t i = 0; i < num_tiles; ++i) {
             tile_regs_acquire();
             copy_init(src_cb);
@@ -311,12 +329,13 @@ void reduce_block_fp32_sfpu(uint32_t local_cb, uint32_t remote_cb, uint32_t acc_
 // dest (tt-llk#1338) and returns garbage on Wormhole. DST: 2 tiles.
 template <uint32_t rows, uint32_t cols>
 void add_bias_inplace_sfpu(uint32_t inout_cb, uint32_t bias_cb) {
-    CircularBuffer inout_cb_obj(inout_cb);
-    CircularBuffer bias_cb_obj(bias_cb);
+    DataflowBuffer inout_cb_obj(inout_cb);
+    DataflowBuffer bias_cb_obj(bias_cb);
     constexpr uint32_t DST_ACC = 0;
     constexpr uint32_t DST_OPERAND = 1;
     inout_cb_obj.wait_front(rows * cols);
     bias_cb_obj.wait_front(cols);
+    retarget_packer(inout_cb);
     for (uint32_t i = 0; i < rows; ++i) {
         for (uint32_t j = 0; j < cols; ++j) {
             tile_regs_acquire();
@@ -345,6 +364,9 @@ void untilize_block() {
     constexpr auto untilize_reconfig_mode =
         fp32_interm ? compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::UnpackReconfigure
                     : compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure;
+    DataflowBuffer in_dfb(in_cb);
+    DataflowBuffer out_dfb(out_cb);
+    retarget_packer(out_cb);
     compute_kernel_lib::untilize<
         cols,
         in_cb,
@@ -352,7 +374,7 @@ void untilize_block() {
         compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::untilize_config::WaitMode::WaitUpfront,
         untilize_reconfig_mode,
-        compute_kernel_lib::untilize_config::RemapMode::AssumeConfigured>(rows);
+        compute_kernel_lib::untilize_config::RemapMode::AssumeConfigured>(in_dfb, out_dfb, rows);
 }
 
 template <
@@ -365,7 +387,7 @@ template <
     uint32_t bias_cb,
     uint32_t out_cb>
 void bias_untilize_fullblock_math() {
-    CircularBuffer inout_cb_obj(inout_cb);
+    DataflowBuffer inout_cb_obj(inout_cb);
     inout_cb_obj.wait_front(rows * cols);
     if constexpr (use_bias) {
         if constexpr (use_fp32_exact) {
@@ -393,8 +415,8 @@ template <
 void reduce_fullblock_inplace_math(uint32_t num_workers) {
     constexpr uint32_t num_tiles = rows * cols;
 
-    CircularBuffer local_cb_obj(local_cb);
-    CircularBuffer remote_cb_obj(remote_cb);
+    DataflowBuffer local_cb_obj(local_cb);
+    DataflowBuffer remote_cb_obj(remote_cb);
 
     local_cb_obj.wait_front(num_tiles);
 
@@ -435,52 +457,56 @@ void reduce_bias_untilize_fullblock(uint32_t num_workers) {
     bias_untilize_fullblock_math<rows, cols, use_fp32_partials, use_fp32_exact, use_bias, local_cb, bias_cb, out_cb>();
 }
 
+// The id of an optional DFB, or `unbound` when the program does not bind it. A pointer test on the
+// token itself fails -Werror both ways (the address is never null / a null `this`), so it is done here.
+template <typename Token>
+constexpr uint32_t dfb_id_or(const Token* token, uint32_t unbound) {
+    return token != nullptr ? static_cast<uint32_t>(*token) : unbound;
+}
+
 void kernel_main() {
-    constexpr uint32_t cb_vol2col_rm = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_vol2col_tiled = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_weight_tiled = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_bias_tiled = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_matmul_interm_tiled = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_matmul_result_rm = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_reduction_tiled = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_worker_ack_back = get_compile_time_arg_val(7);
-    constexpr uint32_t N = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_vol2col_rm = dfb::vol2col_rm;
+    constexpr uint32_t cb_vol2col_tiled = dfb::vol2col_tiled;
+    constexpr uint32_t cb_weight_tiled = dfb::weight_tiled;
+    constexpr uint32_t cb_matmul_interm_tiled = dfb::interm;
+    constexpr uint32_t cb_matmul_result_rm = dfb::result_rm;
+    // The optional DFBs take id 32 when they are not bound; only code paths that never run see it.
+    constexpr uint32_t cb_bias_tiled = dfb_id_or(dfb::get_token_if_present<"bias_tiled">(), 32);
+    constexpr uint32_t cb_reduction_tiled = dfb_id_or(dfb::get_token_if_present<"reduction">(), 32);
+    constexpr uint32_t cb_partials_ready = dfb_id_or(dfb::get_token_if_present<"partials_ready">(), 32);
+    constexpr uint32_t cb_worker_ack_back = dfb_id_or(dfb::get_token_if_present<"worker_ack">(), 32);
+    constexpr uint32_t cb_reduction_acc_tiled = dfb_id_or(dfb::get_token_if_present<"reduction_acc">(), 32);
+    constexpr uint32_t cb_x_hi_tiled = dfb_id_or(dfb::get_token_if_present<"x_hi">(), 32);
+    constexpr uint32_t cb_x_lo_tiled = dfb_id_or(dfb::get_token_if_present<"x_lo">(), 32);
+    constexpr uint32_t cb_weight_lo_tiled = dfb_id_or(dfb::get_token_if_present<"weight_lo_tiled">(), 32);
 
-    constexpr uint32_t num_patches = get_compile_time_arg_val(9);
-    constexpr uint32_t matmul_M_t = get_compile_time_arg_val(10);
-    constexpr uint32_t matmul_K_t = get_compile_time_arg_val(11);
-    constexpr uint32_t matmul_N_t = get_compile_time_arg_val(12);
+    constexpr uint32_t N = get_arg(args::N);
 
-    constexpr bool use_bias = get_compile_time_arg_val(13) == 1;
-    constexpr uint32_t T_out = get_compile_time_arg_val(14);
-    constexpr uint32_t H_out = get_compile_time_arg_val(15);
-    constexpr uint32_t W_out = get_compile_time_arg_val(16);
-    constexpr uint32_t T_block_size = get_compile_time_arg_val(17);
-    constexpr uint32_t H_block_size = get_compile_time_arg_val(18);
-    constexpr uint32_t W_block_size = get_compile_time_arg_val(19);
-    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(20);
+    constexpr uint32_t num_patches = get_arg(args::num_patches);
+    constexpr uint32_t matmul_M_t = get_arg(args::matmul_M_t);
+    constexpr uint32_t matmul_K_t = get_arg(args::matmul_K_t);
+    constexpr uint32_t matmul_N_t = get_arg(args::matmul_N_t);
+
+    constexpr bool use_bias = get_arg(args::use_bias) == 1;
+    constexpr uint32_t T_block_size = get_arg(args::T_block_size);
+    constexpr uint32_t H_block_size = get_arg(args::H_block_size);
+    constexpr uint32_t W_block_size = get_arg(args::W_block_size);
 
     // matmul parameters
-    constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(21);
-    constexpr uint32_t in1_num_subblocks = get_compile_time_arg_val(22);
-    constexpr uint32_t in0_block_w = get_compile_time_arg_val(23);
-    constexpr uint32_t subblock_h = get_compile_time_arg_val(24);
-    constexpr uint32_t subblock_w = get_compile_time_arg_val(25);
+    constexpr uint32_t in0_num_subblocks = get_arg(args::in0_num_subblocks);
+    constexpr uint32_t in1_num_subblocks = get_arg(args::in1_num_subblocks);
+    constexpr uint32_t in0_block_w = get_arg(args::in0_block_w);
+    constexpr uint32_t subblock_h = get_arg(args::subblock_h);
+    constexpr uint32_t subblock_w = get_arg(args::subblock_w);
 
-    constexpr uint32_t semaphore_id = get_compile_time_arg_val(26);
-    // fp32-FORMAT partial CBs (multi-C_in-block with fp32 dest): format reconfigs required around
+    // fp32-FORMAT partial DFBs (multi-C_in-block with fp32 dest): format reconfigs required around
     // the interm reads even when the data dtype is bf16.
-    constexpr bool use_fp32_partials = get_compile_time_arg_val(27) == 1;
+    constexpr bool use_fp32_partials = get_arg(args::use_fp32_partials) == 1;
     // Stream final single-tile C_out rows through bias/untilize when the writer can overlap the compute tail.
-    constexpr bool enable_streaming_output = get_compile_time_arg_val(28) == 1;
-    // fp32 running-partial accumulator for the exact reduction; 32 (invalid) when unused.
-    constexpr uint32_t cb_reduction_acc_tiled = get_compile_time_arg_val(29);
-    // fp32-exact output path: SFPU reduction/bias + UnpackToDestFp32 CB reads (fp32 dtype + fp32 dest).
-    constexpr bool use_fp32_exact = get_compile_time_arg_val(30) == 1;
-    constexpr uint32_t cb_x_hi_tiled = get_compile_time_arg_val(31);
-    constexpr uint32_t cb_x_lo_tiled = get_compile_time_arg_val(32);
-    constexpr uint32_t cb_weight_lo_tiled = get_compile_time_arg_val(33);
-    constexpr bool operand_split = get_compile_time_arg_val(34) == 1;
+    constexpr bool enable_streaming_output = get_arg(args::enable_streaming_output) == 1;
+    // fp32-exact output path: SFPU reduction/bias + UnpackToDest DFB reads (fp32 dtype + fp32 dest).
+    constexpr bool use_fp32_exact = get_arg(args::use_fp32_exact) == 1;
+    constexpr bool operand_split = get_arg(args::operand_split) == 1;
     constexpr uint32_t cb_matmul_in0 = operand_split ? cb_x_hi_tiled : cb_vol2col_tiled;
 
     constexpr uint32_t weight_tiles = matmul_K_t * matmul_N_t;
@@ -488,36 +514,29 @@ void kernel_main() {
     constexpr uint32_t batch_tiles = subblock_h * matmul_K_t;
     constexpr uint32_t subblock_tiles = subblock_h * matmul_N_t;
 
-    CircularBuffer cb_vol2col_rm_cb(cb_vol2col_rm);
-    CircularBuffer cb_vol2col_tiled_cb(cb_vol2col_tiled);
-    CircularBuffer cb_weight_tiled_cb(cb_weight_tiled);
-    CircularBuffer cb_bias_tiled_cb(cb_bias_tiled);
-    CircularBuffer cb_matmul_interm_tiled_cb(cb_matmul_interm_tiled);
-    CircularBuffer cb_matmul_result_rm_cb(cb_matmul_result_rm);
-    CircularBuffer cb_reduction_tiled_cb(cb_reduction_tiled);
-    CircularBuffer cb_worker_ack_back_cb(cb_worker_ack_back);
-    CircularBuffer cb_weight_lo_tiled_cb(operand_split ? cb_weight_lo_tiled : cb_weight_tiled);
-    CircularBuffer cb_x_hi_tiled_cb(operand_split ? cb_x_hi_tiled : cb_vol2col_tiled);
-    CircularBuffer cb_x_lo_tiled_cb(operand_split ? cb_x_lo_tiled : cb_vol2col_tiled);
+    DataflowBuffer cb_vol2col_rm_cb(dfb::vol2col_rm);
+    DataflowBuffer cb_vol2col_tiled_cb(dfb::vol2col_tiled);
+    DataflowBuffer cb_weight_tiled_cb(dfb::weight_tiled);
+    DataflowBuffer cb_matmul_interm_tiled_cb(dfb::interm);
+    DataflowBuffer cb_matmul_result_rm_cb(dfb::result_rm);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_matmul_in0, cb_weight_tiled, cb_matmul_interm_tiled);
     matmul_init(cb_matmul_in0, cb_weight_tiled);
     MATH((llk_math_reconfig_remap(true)));
 
     // Load range parameters
-    uint32_t argidx = 0;
-    const uint32_t c_in_block_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_in_block_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_out_block_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_out_block_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t t_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t t_out_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t h_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t h_out_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t w_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t w_out_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t is_reducer = get_arg_val<uint32_t>(argidx++);
-    const uint32_t num_workers = get_arg_val<uint32_t>(argidx++);
+    const uint32_t c_in_block_start = get_arg(args::c_in_block_start);
+    const uint32_t c_in_block_end = get_arg(args::c_in_block_end);
+    const uint32_t c_out_block_start = get_arg(args::c_out_block_start);
+    const uint32_t c_out_block_end = get_arg(args::c_out_block_end);
+    const uint32_t t_out_start = get_arg(args::t_out_start);
+    const uint32_t t_out_end = get_arg(args::t_out_end);
+    const uint32_t h_out_start = get_arg(args::h_out_start);
+    const uint32_t h_out_end = get_arg(args::h_out_end);
+    const uint32_t w_out_start = get_arg(args::w_out_start);
+    const uint32_t w_out_end = get_arg(args::w_out_end);
+    const uint32_t is_reducer = get_arg(args::is_reducer);
+    const uint32_t num_workers = get_arg(args::num_workers);
 
     // Process each batch element
     for (uint32_t batch_idx = 0; batch_idx < N; batch_idx++) {
@@ -529,7 +548,7 @@ void kernel_main() {
                 // tilize overlaps with BRISC's DRAM weight read.
                 if constexpr (use_bias) {
                     if (is_reducer) {
-                        cb_bias_tiled_cb.wait_front(matmul_N_t);
+                        DataflowBuffer(cb_bias_tiled).wait_front(matmul_N_t);
                     }
                 }
 
@@ -552,6 +571,7 @@ void kernel_main() {
                                             pack_reconfig_data_format(cb_vol2col_tiled);
                                             reconfig_data_format_srca(cb_vol2col_rm);
                                         }
+                                        retarget_packer(cb_vol2col_tiled);
                                         compute_kernel_lib::tilize<
                                             matmul_K_t,
                                             cb_vol2col_rm,
@@ -562,7 +582,7 @@ void kernel_main() {
                                                 NoReconfigure,
                                             compute_kernel_lib::tilize_config::Fp32Mode::Fast,
                                             compute_kernel_lib::tilize_config::RemapMode::AssumeConfigured>(
-                                            1, patches_this_row);
+                                            cb_vol2col_rm_cb, cb_vol2col_tiled_cb, 1, patches_this_row);
                                         patches_left -= patches_this_row;
                                     }
 
@@ -575,7 +595,9 @@ void kernel_main() {
 
                                     // Phase 2: matmul the batch
                                     if constexpr (operand_split) {
-                                        cb_weight_lo_tiled_cb.wait_front(weight_tiles);
+                                        DataflowBuffer cb_x_hi_tiled_cb(cb_x_hi_tiled);
+                                        DataflowBuffer cb_x_lo_tiled_cb(cb_x_lo_tiled);
+                                        DataflowBuffer(cb_weight_lo_tiled).wait_front(weight_tiles);
                                         split_operand_block<batch_tiles>(
                                             cb_vol2col_tiled, cb_x_hi_tiled, cb_x_lo_tiled);
                                         pack_reconfig_data_format(cb_matmul_interm_tiled);
@@ -643,6 +665,7 @@ void kernel_main() {
                                                                  ReconfigureRegisterDatatypeMode::UnpackReconfigure
                                                            : compute_kernel_lib::untilize_config::
                                                                  ReconfigureRegisterDatatypeMode::NoReconfigure;
+                                        retarget_packer(cb_matmul_result_rm);
                                         compute_kernel_lib::untilize<
                                             matmul_N_t,
                                             cb_matmul_interm_tiled,
@@ -651,7 +674,7 @@ void kernel_main() {
                                             compute_kernel_lib::untilize_config::WaitMode::WaitUpfront,
                                             untilize_reconfig_mode_sb,
                                             compute_kernel_lib::untilize_config::RemapMode::AssumeConfigured>(
-                                            subblock_h);
+                                            cb_matmul_interm_tiled_cb, cb_matmul_result_rm_cb, subblock_h);
                                     }
                                 }
                             }
@@ -664,15 +687,22 @@ void kernel_main() {
                                     // not reducer implies that we are a worker and there are multiple workers in this
                                     // reduction group
 
-                                    // Signal to writer that we have partial results
-                                    cb_reduction_tiled_cb.reserve_back(output_tiles);
-                                    cb_reduction_tiled_cb.push_back(output_tiles);
+                                    // Signal to writer that we have partial results. The reserve/push and the
+                                    // wait/pops below carry no data; the dummy pack/unpack order them on Quasar
+                                    // (TEN-4746) and are no-ops on Wormhole/Blackhole.
+                                    DataflowBuffer partials_ready(cb_partials_ready);
+                                    partials_ready.reserve_back(output_tiles);
+                                    dummy_pack(cb_partials_ready);
+                                    partials_ready.push_back(output_tiles);
 
                                     // Wait for writer to ack that our data has been used
-                                    cb_worker_ack_back_cb.wait_front(1);
-                                    cb_worker_ack_back_cb.pop_front(1);
+                                    DataflowBuffer worker_ack(cb_worker_ack_back);
+                                    worker_ack.wait_front(1);
+                                    dummy_unpack(cb_worker_ack_back);
+                                    worker_ack.pop_front(1);
 
                                     // Clear our partial results and continue
+                                    dummy_unpack(cb_matmul_interm_tiled);
                                     cb_matmul_interm_tiled_cb.pop_front(output_tiles);
                                 } else {
                                     // We are a reducer core.
@@ -695,11 +725,11 @@ void kernel_main() {
                 // Free space for next block of weights
                 cb_weight_tiled_cb.pop_front(weight_tiles);
                 if constexpr (operand_split) {
-                    cb_weight_lo_tiled_cb.pop_front(weight_tiles);
+                    DataflowBuffer(cb_weight_lo_tiled).pop_front(weight_tiles);
                 }
                 if constexpr (use_bias) {
                     if (is_reducer) {
-                        cb_bias_tiled_cb.pop_front(matmul_N_t);
+                        DataflowBuffer(cb_bias_tiled).pop_front(matmul_N_t);
                     }
                 }
             }
