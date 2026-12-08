@@ -3,6 +3,8 @@
 """CPU: the lever ledger of the server (catalog env table + boot drift guard) against the frozen decode's ``apply_lever_defaults``."""
 
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -68,3 +70,16 @@ def test_drift_guard_catches_a_lever_added_to_the_decode_table(monkeypatch, expe
             4,
             {n: "1" for n in ("QWEN4_QSA_KSPLIT",)} | {n: "0" for n in levers.lever_names() if n != "QWEN4_NEW_LEVER"},
         )
+
+
+def test_catalog_env_works_in_a_fresh_interpreter():
+    """A launcher builds the catalog env before anything imported ttnn (a first import inside a cleared scratch environment segfaulted)."""
+    code = (
+        "from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers as L; "
+        "e = L.catalog_env(4); print('N', len(e), e['QWEN4_VERDICT_ADVANCE'], e['QWEN4_QSA_KSPLIT'])"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, (r.returncode, r.stderr[-500:])
+    assert any(
+        line.split()[2:] == ["0", "1"] for line in r.stdout.splitlines() if line.startswith("N ")
+    )  # VA 0, K-split on at B=4
