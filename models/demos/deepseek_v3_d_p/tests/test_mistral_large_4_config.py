@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
+from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
@@ -348,10 +349,46 @@ def test_build_runtime_checks_the_binding_then_names_what_is_missing(expect_erro
         assert item in str(refusal.value) and feature in str(refusal.value)
 
 
-def test_allocate_kv_cache_refuses_until_kv_sharing_has_a_layout(expect_error):
+def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_layer(monkeypatch):
+    """The shared DSA allocation (allocate_dsa_kv_caches), in this model's own format: over the eight 9-layer stages,
+    one KVPE slot per layer (72, the nine layers that read layer 35's KV included: each writes the record into its own
+    slot) and one indexer-key slot per full-indexer layer (44: the consumers own an indexer)."""
+    seen = []
+    monkeypatch.setattr(kv_cache_utils, "init_mla_kv_cache", lambda **kw: seen.append(("kvpe", kw)) or "kvpe")
+    monkeypatch.setattr(kv_cache_utils, "init_kvpe_cache", lambda **kw: seen.append(("index", kw)) or "index")
     adapter = get_adapter("mistral_large_4")
-    with expect_error(NotImplementedError, "tt_metal_tracker-5nmd.2.7"):
-        adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=None, params=_params())
+    hf_config = adapter.load_hf_config()
+    kvpe_layers, index_layers = [], []
+    for stage in range(NUM_STAGES):
+        params = _params(9 * stage, 9)
+        seen.clear()
+        caches = adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=params)
+        assert (caches.kvpe, caches.index) == ("kvpe", "index")
+        (_, kvpe), (_, index) = seen
+        assert kvpe["cache_format"] == MlaKvCacheFormat.SCALED_FP8
+        assert index["kvpe_cache_head_dim"] == MistralLarge4Config.INDEX_HEAD_DIM
+        for kw in (kvpe, index):
+            assert (kw["tp_axis"], kw["sp_axis"], kw["num_users"]) == (params.tp_axis, params.sp_axis, params.num_users)
+        kvpe_layers.append(kvpe["num_kvpe_cache_layers"])
+        index_layers.append(index["num_kvpe_cache_layers"])
+    assert kvpe_layers == [9] * NUM_STAGES
+    stage_full = [sum(l not in SHARED_INDEXER_LAYERS for l in range(9 * s, 9 * s + 9)) for s in range(NUM_STAGES)]
+    assert index_layers == stage_full and sum(index_layers) == 72 - len(SHARED_INDEXER_LAYERS)
+
+
+def test_the_table_publishes_every_consumer_on_its_own_rows():
+    """The migration table keeps the model's layer axis: a KV-sharing consumer owns its KVPE slot like any layer
+    (TtPrefillRuntime.kv_table_layer_rows maps nothing), and the index-key config lists every full-indexer layer,
+    consumers included, in the count the caches are sized to."""
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, indexer_layer_is_reused
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    hf_config = get_adapter("mistral_large_4").load_hf_config()
+    assert TtPrefillRuntime.kv_table_layer_rows(None, None) is None
+    # build_kv_chunk_table's index_layer_ids over the model's layers
+    index_layer_ids = [l for l in range(72) if not indexer_layer_is_reused(hf_config, l)]
+    assert set(KV_CONSUMER_LAYERS) <= set(index_layer_ids)
+    assert len(index_layer_ids) == full_indexer_rank(hf_config, 72) == 72 - len(SHARED_INDEXER_LAYERS)
 
 
 # ---------------------------------------------------------------------------------------------------

@@ -12,9 +12,9 @@ It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoi
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
 Serving is not wired yet. ``check_binding`` validates a stage's mesh, chunk and KV window against the
-model's dimensions, and its layer range against the KV-sharing schedule; after it, ``build_runtime`` refuses to build while a feature in ``PENDING_FEATURES``
-is missing from the shared device path, and ``allocate_kv_cache`` refuses until the KV layout for shared
-layers exists.
+model's dimensions, and its layer range against the KV-sharing schedule; after it, ``build_runtime`` refuses to
+build while a feature in ``PENDING_FEATURES`` is missing from the shared device path. ``allocate_kv_cache`` is the
+shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
 """
@@ -151,12 +151,10 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             raise ValueError(f"{what} layers [{params.first_layer_idx}, {last_layer}): {error}") from error
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
-        """Not available: layers that attend to another layer's KV own no cache rows, and that layout is
-        not designed yet. The base class's dense cache would be the wrong one."""
-        raise NotImplementedError(
-            f"{self.name}: no KV cache layout yet for layers that share another layer's KV "
-            "(tt_metal_tracker-5nmd.2.7)"
-        )
+        """The DSA caches (MLAPrefillAdapter.allocate_dsa_kv_caches), not the base class's dense one: one KVPE slot
+        per layer (a layer reading layer 35's KV writes that record into its own slot) and the indexer-key cache
+        sized to the stage's full-indexer layers."""
+        return self.allocate_dsa_kv_caches(mesh_device=mesh_device, hf_config=hf_config, params=params)
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         from models.demos.common.prefill.runners.migration import get_num_dram_banks
