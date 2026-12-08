@@ -12,7 +12,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include "impl/program/program_impl.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 
 using namespace tt;
 using namespace tt::tt_metal;

@@ -14,7 +14,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include "impl/program/program_impl.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>

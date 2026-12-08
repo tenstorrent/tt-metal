@@ -15,7 +15,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include "tt_metal/impl/program/program_impl.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {

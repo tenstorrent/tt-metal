@@ -21,7 +21,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "impl/program/program_impl.hpp"
+#include "tt_metal/test_utils/launch_program.hpp"
 #include "llk_device_fixture.hpp"
 #include "test_golden_impls.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
