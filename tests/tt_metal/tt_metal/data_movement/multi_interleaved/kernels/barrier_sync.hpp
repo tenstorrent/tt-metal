@@ -36,7 +36,11 @@ FORCE_INLINE void barrier_sync_at_addr(
 
     // Poll the coordinator's semaphore until all cores have arrived
     // We read from the coordinator's L1 into our local scratch space
-    volatile tt_l1_ptr uint32_t* local_poll_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_scratch_addr);
+    uint32_t local_poll_addr = local_scratch_addr;
+#ifdef ARCH_QUASAR
+    local_poll_addr += MEM_L1_UNCACHED_BASE;  // the NoC read writes L1 behind the DM data cache
+#endif
+    volatile tt_l1_ptr uint32_t* local_poll_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_poll_addr);
     *local_poll_ptr = 0;
 
     while (*local_poll_ptr < num_cores) {
