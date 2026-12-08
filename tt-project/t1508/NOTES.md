@@ -125,16 +125,21 @@ eyes-42-43 (read from disk, nothing rendered; rows in ROWS-L3-rule.txt / ROWS-Ls
   seeds 44 and 42 (two of three), and partly follows what the eyes do in that frame (gaze, blink).
 - Still to write: round2/EYES-42-43.txt with these rows (the cell's result file).
 
-Next run (reads and judges; standard tier):
-1. `ttp detach --check .../state/runs/5597/postall1508.rc`; read postall1508.log, round2.done, round2.results; if job 122
-   was lost, 2pLs3 and L4s seed 43 are "not rendered: job cap used" (no fifth job).
-2. Look in out/2pL3/run.log and out/2pLs3/run.log for "low-res first stage does not run for" (2pL3: none).
-3. Read crops and diff videos of every arm first, then ROWS-<arm>.txt, TABLE.txt, TIMES.txt, BGSTAB.txt; check the two-pass
-   seconds by hand against renders.jsonl (reconcile: forwards x seconds + stages = clip).
-4. Write round2/EYES-42-43.txt; the model-card table from tt-project/t1442/CARD.md; HyperFlow listed as not built;
-   method part 4 out of scope.
-5. VBench through fasth3-score (Beanfield bridge outage ends 09:00 PST 12-08) or 'VBench owed'.
-6. `ROWS eros stack round 2` notes; if no arm holds R3 on three seeds: the proposal, no further round; an arm that holds
-   every line: the recipe note to sulphur as a candidate. Pairs are built by post1508.sh (S left, arm right).
-7. result.json with `message` for chat c3897f6, `cells` (Lh, 2pL3, 2pLs3, eyes-42-43, ML, ML3), `no_push`;
-   `ttp obligation receipt o408` and `o423` once the deliverable is checked.
+Run 5655 (12-08, from 10:00 EST): read and judged; steps 1-6 of the earlier "Next run" list are done.
+- Result: no arm holds every rule line on three seeds (each misses R3's eye line at frame 120 on the mean). End
+  condition (3): the proposal, no "ready" note to sulphur, no further round named by this task.
+- Proposal with the table, by-eye read, Mystic on/off, times, card table and the per-arm recommendation:
+  /home/smarton/fasth3/private/eros-adapters/round2/PROPOSAL.txt. Pairs: round2/pairs/. Per-seed table: round2/TABLE.txt.
+- Three-seed misses: ML R3 (eyes -4.2 %, quills -6.6 % at f120), 9.76 s; ML3 R2, R3, R7 (ghost rabbit ears at f120/f180
+  on seeds 44 and 43), 7.95 s; 2pL3 R3 (eyes f120 -18.1 %; seed 42 alone R1), 11.09 s; 2pLs3 R3 (eyes f120 -8.2 % only;
+  by eye a blink on seeds 44/43 and a turned head on 42), 12.51 s; L4s R3 (eyes f120 -4.9 % only), about 11.24 s.
+- Mystic on against off: fur at f8 about 10 % lower (ML also -4.6 % at f120); darkening gone (0.97 / 0.63 grey levels).
+- Found on task 1442's clips: L3 has the same ghost ears (seed 43 clear, seed 44 faint); 4-forward and two-pass arms clean.
+- Two-pass seconds checked by hand against renders.jsonl (the upscaler's 0.30 s sits inside the first full forward's
+  step time; 2pL3 seed 42 = 11.113 s, 2pLs3 seed 42 = 12.488 s; lines in PROPOSAL.txt).
+- New scripts: frames1508.sh (frame sheets), endsnap1508.py (end-of-clip step, ENDSNAP.txt), ears1508.sh (rabbit-ear
+  sheets), score1508.sh (VBench list through `fasth3-score --bean`), vbtable1508.py (VBench rows beside S, 50 and L).
+- VBench: `ttp detach score1508` started 10:14 EST on the Beanfield route (19 rows: fast dimensions of every round-2
+  clip, motion_smoothness of the two two-pass arms); log and rc in state/runs/5655/score1508.{log,rc}; rows with
+  `python3 tt-project/t1508/vbtable1508.py`; logs in round2/vb/. No exabox, no blx04 scoring.
+- Left: nothing but reading the VBench rows if the list had not ended at the hand-off.
