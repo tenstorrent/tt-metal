@@ -88,6 +88,33 @@ enum : uint32_t { NOC_DEST_UNLINKED = 0x20000, NOC_DEST_FLAGS = 0x30000 };
 // fault as inject_txn, any destination as inject_x / inject_y.
 enum : uint32_t { NOC_INJECT_ANY = 0xFFFFFFFF };
 
+// Multicast (compile arg mcast = 1, the host's tensix_mcast case): transaction types 16-31. Linked and 64 B keep their
+// unicast bits; multicast writes take the broadcast VCs, so bit 0 picks VC 5 instead of VC 4, and bit 1 is loopback
+// (the sender writes its own slot too: run only where it is inside the rectangle).
+enum : uint32_t {
+    NOC_TXN_MCAST_VC5 = 1u << 0,
+    NOC_TXN_LOOPBACK = 1u << 1,
+    NOC_TXN_MCAST = 1u << 4,
+    NOC_MCAST_VC = 4,
+};
+
+// A multicast entry is NOC_MCAST_ENTRY_WORDS runtime words, one per core read back: x | flags, y | (acks << 16), the
+// slot address (the same in every core), and the rectangle x0 | y0 << 8 | x1 << 16 | y1 << 24 in NoC0 order (start =
+// low corner). A group (the entries from one with NOC_MCAST_FIRST, or from the start of the launch) is multicast once
+// per pattern pass, then each entry is read back. acks: the Tensix cores in the rectangle other than the sender.
+// NOC_MCAST_INSIDE: the sender is in the rectangle (loopback types run, with one more ack). NOC_MCAST_SELF: the entry
+// is the sender's own slot, written only by loopback; NOC_MCAST_LEAK: a core outside the rectangle. Both are poisoned
+// before the multicast, and must still hold NOC_MCAST_POISON after it unless loopback wrote the sender's own slot.
+enum : uint32_t {
+    NOC_MCAST_INSIDE = 0x40000,
+    NOC_MCAST_SELF = 0x80000,
+    NOC_MCAST_LEAK = 0x100000,
+    NOC_MCAST_FIRST = 0x200000,
+    NOC_MCAST_COORD = 0xFFFF,
+    NOC_MCAST_ENTRY_WORDS = 4,
+    NOC_MCAST_POISON = 0x5A5A5A5A,
+};
+
 [[maybe_unused]]
 static const char* noc_pattern_name(uint32_t pattern) {
     switch (pattern) {

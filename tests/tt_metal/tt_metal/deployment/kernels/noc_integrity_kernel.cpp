@@ -21,7 +21,8 @@
     X(uint32_t, txn_mask)      \
     X(uint32_t, inject_txn)    \
     X(uint32_t, inject_x)      \
-    X(uint32_t, inject_y)
+    X(uint32_t, inject_y)      \
+    X(uint32_t, mcast)
 
 // Assumes a ~1.35 GHz wall clock (same as eth/common.hpp)
 constexpr uint64_t CYCLES_PER_MS = 1350000ull;
@@ -183,6 +184,39 @@ static void read_slice(
     }
 }
 
+// One multicast chain: the slice as packets of packet_bytes to every core of the rectangle in dst (from
+// get_noc_multicast_addr), on a broadcast VC with path reservation, as the dataflow API issues multicasts. A linked
+// chain links all but its last packet: the any-length call would link the last one too and leave the chain open, and
+// nothing else may go out on this NOC while it is. Each unlinked packet is a multicast of its own: as dispatch does,
+// its predecessor's acks are waited for first, since path reservation can hang behind a multicast still in flight.
+// Loopback writes the sender's own slot too (SRC_INCLUDE), num_dests counting it. False on an ack timeout.
+static bool mcast_slice(
+    uint32_t src_addr,
+    uint64_t dst,
+    uint32_t slice_bytes,
+    uint32_t packet_bytes,
+    uint32_t vc,
+    bool linked,
+    uint32_t num_dests,
+    bool loopback,
+    uint64_t timeout_cycles) {
+    for (uint32_t offset = 0; offset < slice_bytes; offset += packet_bytes) {
+        if (!linked && offset > 0 && !wait_writes_flushed(timeout_cycles)) {
+            return false;
+        }
+        const uint32_t len = slice_bytes - offset < packet_bytes ? slice_bytes - offset : packet_bytes;
+        const bool link = linked && offset + len < slice_bytes;
+        if (loopback) {
+            ncrisc_noc_fast_write_any_len_loopback_src<noc_mode>(
+                noc_index, write_cmd_buf, src_addr + offset, dst + offset, len, vc, true, link, num_dests, true);
+        } else {
+            ncrisc_noc_fast_write_any_len<noc_mode>(
+                noc_index, write_cmd_buf, src_addr + offset, dst + offset, len, vc, true, link, num_dests, true);
+        }
+    }
+    return true;
+}
+
 // Records where a barrier timed out and marks the kernel aborted; the caller then returns.
 static void abort_on_timeout(
     volatile uint32_t* progress, volatile uint32_t* r, uint32_t status, uint32_t pattern, uint32_t iter, uint32_t txn) {
@@ -191,6 +225,162 @@ static void abort_on_timeout(
     r[NOC_RESULT_ITERATION] = iter;
     r[NOC_RESULT_TXN] = txn;
     progress[NOC_PROGRESS_STATE] = NOC_STATE_ABORTED;
+}
+
+static uint32_t mcast_arg(uint32_t entry, uint32_t word) {
+    return get_arg_val<uint32_t>(2 + entry * NOC_MCAST_ENTRY_WORDS + word);
+}
+
+// The multicast case (compile arg mcast): an entry per core read back (see noc_integrity_types.hpp). Group-outer: for
+// each pattern pass the cores that must not receive are poisoned, the slice is multicast once to the group's rectangle
+// and every ack is waited for, then each entry is read back with unicast reads and compared with what it must hold: the
+// slice, or the poison. One record per entry, as for unicast destinations. False when a barrier timed out.
+static bool run_mcast(
+    uint32_t num_entries,
+    uint32_t seed,
+    uint32_t words,
+    uint32_t src_addr,
+    uint32_t readback_addr,
+    uint32_t slice_size,
+    uint32_t packet_size,
+    uint32_t burst,
+    uint32_t iterations,
+    uint32_t txn_mask,
+    uint64_t timeout_cycles,
+    uint32_t inject_txn,
+    uint32_t inject_x,
+    uint32_t inject_y,
+    volatile uint32_t* progress,
+    volatile uint32_t* results,
+    volatile uint32_t* src,
+    volatile uint32_t* rb) {
+    for (uint32_t g = 0; g < num_entries;) {
+        uint32_t end = g + 1;
+        while (end < num_entries && !(mcast_arg(end, 0) & NOC_MCAST_FIRST)) {
+            end++;
+        }
+        const bool inside = mcast_arg(g, 0) & NOC_MCAST_INSIDE;
+        const uint32_t acks = mcast_arg(g, 1) >> 16;
+        const uint32_t dst_addr = mcast_arg(g, 2);
+        const uint32_t rect = mcast_arg(g, 3);
+        const uint32_t x0 = rect & 0xFF, y0 = (rect >> 8) & 0xFF, x1 = (rect >> 16) & 0xFF, y1 = rect >> 24;
+        // NoC1 runs from the high corner, and nothing below swaps the corners for it
+        const uint64_t mcast_dst = noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, dst_addr)
+                                                  : get_noc_multicast_addr(x1, y1, x0, y0, dst_addr);
+        volatile uint32_t* first = results + g * NOC_RESULT_WORDS;
+        progress[NOC_PROGRESS_DEST] = g;
+
+        for (uint32_t iter = 0; iter < iterations; iter++) {
+            progress[NOC_PROGRESS_ITERATION] = iter;
+            for (uint32_t txn = NOC_TXN_MCAST; txn < 2 * NOC_TXN_MCAST; txn++) {
+                const bool loopback = txn & NOC_TXN_LOOPBACK;
+                if (!(txn_mask & (1u << txn)) || (loopback && !inside)) {
+                    continue;
+                }
+                const uint32_t vc = NOC_MULTICAST_WRITE_VC + (txn & NOC_TXN_MCAST_VC5);
+                const bool linked = txn & NOC_TXN_LINKED;
+                const uint32_t packet_bytes = (txn & NOC_TXN_SMALL) ? NOC_SMALL_PACKET : packet_size;
+                const uint32_t num_dests = acks + (loopback ? 1 : 0);
+                progress[NOC_PROGRESS_TXN] = txn;
+
+                for (uint32_t pattern = 0; pattern < NOC_PATTERN_COUNT; pattern++) {
+                    progress[NOC_PROGRESS_PATTERN] = pattern;
+                    fill_pattern(
+                        src, words, pattern, iter, dst_addr, seed ^ (g << 16) ^ (iter << 8) ^ (txn << 3) ^ pattern);
+
+                    // Poison the slots that must not receive, and the sender's own (written only by loopback)
+                    bool poisoned = false;
+                    for (uint32_t e = g; e < end; e++) {
+                        const uint32_t xw = mcast_arg(e, 0);
+                        if (!(xw & (NOC_MCAST_SELF | NOC_MCAST_LEAK))) {
+                            continue;
+                        }
+                        if (!poisoned) {
+                            for (uint32_t i = 0; i < words; i++) {
+                                rb[i] = NOC_MCAST_POISON;
+                            }
+                            poisoned = true;
+                        }
+                        const uint64_t at =
+                            get_noc_addr(xw & NOC_MCAST_COORD, mcast_arg(e, 1) & NOC_MCAST_COORD, dst_addr);
+                        write_slice(readback_addr, at, slice_size, packet_size, NOC_UNICAST_WRITE_VC, false, false);
+                    }
+                    if (poisoned && !wait_writes_flushed(timeout_cycles)) {
+                        abort_on_timeout(progress, first, NOC_STATUS_WRITE_TIMEOUT, pattern, iter, txn);
+                        return false;
+                    }
+
+                    for (uint32_t b = 0; b < burst; b++) {
+                        if (!mcast_slice(
+                                src_addr,
+                                mcast_dst,
+                                slice_size,
+                                packet_bytes,
+                                vc,
+                                linked,
+                                num_dests,
+                                loopback,
+                                timeout_cycles) ||
+                            !wait_writes_flushed(timeout_cycles)) {
+                            abort_on_timeout(progress, first, NOC_STATUS_WRITE_TIMEOUT, pattern, iter, txn);
+                            return false;
+                        }
+                    }
+
+                    for (uint32_t e = g; e < end; e++) {
+                        const uint32_t xw = mcast_arg(e, 0);
+                        const uint32_t x = xw & NOC_MCAST_COORD, y = mcast_arg(e, 1) & NOC_MCAST_COORD;
+                        volatile uint32_t* r = results + e * NOC_RESULT_WORDS;
+                        progress[NOC_PROGRESS_DEST] = e;
+                        read_slice(
+                            get_noc_addr(x, y, dst_addr),
+                            readback_addr,
+                            slice_size,
+                            packet_bytes,
+                            NOC_DEFAULT_READ_VC,
+                            false);
+                        if (!wait_reads_flushed(timeout_cycles)) {
+                            abort_on_timeout(progress, r, NOC_STATUS_READ_TIMEOUT, pattern, iter, txn);
+                            return false;
+                        }
+                        if (txn == inject_txn && (inject_x == NOC_INJECT_ANY || x == inject_x) &&
+                            (inject_y == NOC_INJECT_ANY || y == inject_y)) {  // test-only fault
+                            rb[0] = rb[0] ^ 1u;
+                        }
+
+                        const bool gets_slice = !(xw & NOC_MCAST_LEAK) && (!(xw & NOC_MCAST_SELF) || loopback);
+                        uint32_t mismatches = 0;
+                        for (uint32_t i = 0; i < words; i++) {
+                            const uint32_t expected = gets_slice ? src[i] : NOC_MCAST_POISON;
+                            const uint32_t actual = rb[i];
+                            if (expected != actual) {
+                                if (r[NOC_RESULT_MISMATCHES] == 0 && mismatches == 0) {
+                                    r[NOC_RESULT_FIRST_OFFSET] = i * sizeof(uint32_t);
+                                    r[NOC_RESULT_EXPECTED] = expected;
+                                    r[NOC_RESULT_ACTUAL] = actual;
+                                    r[NOC_RESULT_PATTERN] = pattern;
+                                    r[NOC_RESULT_ITERATION] = iter;
+                                    r[NOC_RESULT_TXN] = txn;
+                                }
+                                mismatches++;
+                            }
+                        }
+                        r[NOC_RESULT_MISMATCHES] = r[NOC_RESULT_MISMATCHES] + mismatches;
+                        if (mismatches) {
+                            r[NOC_RESULT_TXN_MASK] = r[NOC_RESULT_TXN_MASK] | (1u << txn);
+                        }
+                        r[NOC_RESULT_TRANSFERS] = r[NOC_RESULT_TRANSFERS] + 1;
+                        progress[NOC_PROGRESS_HEARTBEAT] = progress[NOC_PROGRESS_HEARTBEAT] + 1;
+                    }
+                }
+            }
+        }
+        for (uint32_t e = g; e < end; e++) {
+            results[e * NOC_RESULT_WORDS + NOC_RESULT_STATUS] = NOC_STATUS_DONE;
+        }
+        g = end;
+    }
+    return true;
 }
 
 void kernel_main() {
@@ -215,6 +405,33 @@ void kernel_main() {
             r[w] = 0;
         }
         r[NOC_RESULT_STATUS] = NOC_STATUS_NOT_RUN;
+    }
+
+    if constexpr (mcast != 0) {
+        const bool done = run_mcast(
+            num_dests,
+            seed,
+            words,
+            src_addr,
+            readback_addr,
+            slice_size,
+            packet_size,
+            burst,
+            iterations,
+            txn_mask,
+            timeout_cycles,
+            inject_txn,
+            inject_x,
+            inject_y,
+            progress,
+            results,
+            src,
+            rb);
+        reset_noc_trid_barrier_counter();  // multicasts leave the transaction-ID counters non-zero
+        if (done) {
+            progress[NOC_PROGRESS_STATE] = NOC_STATE_DONE;
+        }
+        return;
     }
 
     // Destination-outer, so a later abort can never leave a partially tested destination marked done.
