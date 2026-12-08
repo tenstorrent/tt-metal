@@ -11,6 +11,8 @@
 # usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]
 #   Needs TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (the prepared cache root, read through symlinks) and the whole Galaxy: it holds the host's
 #   device lock (/tmp/tt-device.lock, scripts/run_safe_pytest.sh's) from start to shutdown.
+# Exits 0 only when the client passed and tt-run exited 0 after SHUTDOWN: a failing client keeps its code, and an
+# unclean runner (non-zero tt-run, or no exit within the 300 s drain) after a passing client exits 4.
 set -euo pipefail
 
 OUT="$(realpath -m "${1:?usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]}")"
@@ -106,8 +108,7 @@ set -e
 stamp "client exit ${RC}; waiting for the runner to drain"
 RUNNER_RC=drain-timeout
 if timeout 300 tail --pid="${RUNNER_PID}" -f /dev/null; then
-  wait "${RUNNER_PID}"
-  RUNNER_RC=$?
+  wait "${RUNNER_PID}" && RUNNER_RC=0 || RUNNER_RC=$?
 fi
 stamp "runner (tt-run) exit ${RUNNER_RC}"
 if [ "${RUNNER_RC}" = 0 ]; then
@@ -116,5 +117,7 @@ else
   stamp "the runner did not exit cleanly: the device stays marked dirty for the next run's reset"
 fi
 stamp "files the run wrote to its cache: [$(written_to_cache | tr '\n' ' ')]"
-stamp "done (client ${RC})"
+stamp "done (client ${RC}, runner ${RUNNER_RC})"
+# A run passes only when the client passed and both ranks exited 0 after SHUTDOWN; a client failure keeps its code.
+[ "${RC}" = 0 ] && [ "${RUNNER_RC}" != 0 ] && exit 4
 exit "${RC}"
