@@ -38,7 +38,9 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_DYN_SECTIONS,
     MATMUL_DYN_SWITCH,
+    MATMUL_NEXT_OP_BASE,
     MATMUL_PHASE_ELIDE,
     MATMUL_ROW_END_FOLD,
     MATMUL_ROW_MOP,
@@ -387,3 +389,120 @@ def _dyn_switch(math_fidelity, formats, dims, dest_sync, row_mop, dyn_switch):
         source="sources/matmul_dyn_switch_test.cpp",
         dyn_switch=dyn_switch,
     )
+
+
+# Three consecutive half sync DEST sections of the dynamic switch source on the real buffers, each section's result tiles against the golden: the DEST base
+# hand-off of the single stall section end with next_op_sets_base 0 and 1 and a 16 bit and a 32 bit DEST (test_matmul fixes the 16 bit DEST, one section and
+# derives the flag from the DEST width). Every block fits the four tiles of a half sync 32 bit DEST.
+DYN_SECTIONS = 3
+DYN_SECTIONS_BLOCKS = DYN_SWITCH_BLOCKS[:4]
+
+
+# Smoke pairs LoFi with Float16_b and HiFi2 with Bfp8_b on the dynamic switch, a block for each DEST width and flag, both forms, the nightly runs the rest.
+def _dyn_sections_smoke(
+    math_fidelity, formats, dest_acc, dims, next_op_sets_base, row_mop, dyn_switch
+):
+    return (
+        (math_fidelity == MathFidelity.LoFi) == (formats == DYN_SWITCH_FORMATS[0])
+        and dyn_switch
+        and DYN_SECTIONS_BLOCKS.index(dims)
+        == 2 * (dest_acc == DestAccumulation.Yes) + next_op_sets_base
+    )
+
+
+@blackhole_only
+@parametrize_smoke(
+    _dyn_sections_smoke,
+    math_fidelity=[MathFidelity.LoFi, MathFidelity.HiFi2],
+    formats=DYN_SWITCH_FORMATS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dims=DYN_SECTIONS_BLOCKS,
+    next_op_sets_base=[0, 1],
+    row_mop=[False, True],
+    dyn_switch=[False, True],
+)
+def test_matmul_dyn_switch_sections(
+    math_fidelity, formats, dest_acc, dims, next_op_sets_base, row_mop, dyn_switch
+):
+    rt_dim, kt_dim = (d // TILE_DIM for d in dims[0])
+    ct_dim = dims[1][1] // TILE_DIM
+    input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
+    input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
+    sfpu_false_spec = StimuliSpec.uniform(low=0.0, high=1.0)
+    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_A_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_B_dimensions,
+        spec_A=sfpu_false_spec,
+        spec_B=sfpu_false_spec,
+    )
+    matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
+    golden_tensor = get_golden_generator(MatmulGolden)(
+        src_A,
+        src_B,
+        formats.output_format,
+        math_fidelity,
+        input_A_dimensions=input_A_dimensions,
+        input_B_dimensions=input_B_dimensions,
+        tilize=True,
+        input_A_format=formats.input_format,
+        input_B_format=formats.input_format,
+    )
+    if formats.input_format != DataFormat.Bfp8_b:
+        tilized_A = tilize_block(
+            src_A, dimensions=input_A_dimensions, stimuli_format=formats.input_format
+        )
+        tilized_B = tilize_block(
+            src_B, dimensions=input_B_dimensions, stimuli_format=formats.input_format
+        )
+    else:
+        tilized_A = src_A
+        tilized_B = src_B
+
+    configuration = TestConfig(
+        "sources/matmul_dyn_switch_test.cpp",
+        formats,
+        templates=[
+            MATH_FIDELITY(math_fidelity),
+            *MATMUL_PHASE_ELIDE.for_block(formats, math_fidelity, dest_acc, 0),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+            DEST_SYNC(DestSync.Half),
+            THROTTLE_LEVEL(),
+            MATMUL_DYN_SECTIONS(),
+            MATMUL_NEXT_OP_BASE(next_op_sets_base),
+            *([MATMUL_ROW_MOP()] if row_mop else []),
+            *([MATMUL_DYN_SWITCH()] if dyn_switch else []),
+        ],
+        runtimes=[
+            NUM_FACES(),
+            TILE_COUNT(matmul_dims.output_tile_cnt),
+            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
+            LOOP_FACTOR(DYN_SECTIONS),
+            UNPACK_TRANS_FACES(Transpose.No),
+        ],
+        variant_stimuli=StimuliConfig(
+            tilized_A.flatten(),
+            formats.input_format,
+            tilized_B.flatten(),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_B,
+            tile_count_res=matmul_dims.output_tile_cnt * DYN_SECTIONS,
+        ),
+        dest_acc=dest_acc,
+    )
+    res_from_L1 = configuration.run().result
+
+    section_len = len(golden_tensor)
+    assert (
+        len(res_from_L1) == DYN_SECTIONS * section_len
+    ), "Result tensor and golden tensors are not of the same length"
+    res_tensor = torch.tensor(res_from_L1, dtype=format_dict[formats.output_format])
+    for section in range(DYN_SECTIONS):
+        assert passed_test(
+            golden_tensor,
+            res_tensor[section * section_len : (section + 1) * section_len],
+            formats.output_format,
+        ), f"Section {section} differs from the golden"
