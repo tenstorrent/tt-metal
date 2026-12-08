@@ -1,4 +1,4 @@
-# Task 1528: picture-row device lane on yyz2-d26u02 through tt-buddy's broker (state at 12:12 EST 12-08, run 5722)
+# Task 1528: picture-row device lane on yyz2-d26u02 through tt-buddy's broker (state at 12:13 EST 12-08, run 5722)
 
 ## Where it stands
 - Step 1 (owners' word): ASKED, NO ANSWER YET. Asks sent about 11:55 EST: note 91420af0bab637eb to sulphur, note
@@ -20,12 +20,8 @@
 - Step 4 (proof clip) and step 5 (lane line, FIRST note): NOT DONE; they wait on both answers.
 
 ## Exact next steps
-1. If not done (see the ledger for a `bin/job1528.sh` entry): `bash tt-project/t1528/stage1528.sh wrapper job1528.sh`
-   (not in minutes ending 7, 8, 9), then `ttp machines change add yyz2-d26u02 ...` for bin/job1528.sh (undo: rm -f of
-   that file; ends 2026-12-21T03:00), then the read-only holders check:
-   `timeout 150 tt-project/harness/bin/ttp lock --shared yyz2-d26u02 -- tt-project/harness/bin/ssh -o BatchMode=yes
-   -o ConnectTimeout=45 yyz2-d26u02 "bash /mnt/raid/smarton/fasth3-dev1452/bin/job1528.sh holders hpre1528"`
-   (expect `holders: none`).
+1. DONE 12:11 EST: bin/job1528.sh is on the box (sha256 8082bb7d3d8798d9, ledger #8236, ends 12-21); the read-only
+   holders check there printed `holders: none` (chips 33, load 39, DONE files 9); gate1528.sh rc 0 at 12:10 EST.
 2. Wait: `bash tt-project/t1528/wait1528.sh` (exit 0 once both owners answered). Read both answers. A no, or a busy
    row: hand off 'not free' with what was read, `ttp note "FIRST: lane yyz2-d26u02: not free; ..."`.
 3. Both yes and `bash tt-project/t1528/gate1528.sh` rc 0: ONE Flash proof job, inside a worker run:
