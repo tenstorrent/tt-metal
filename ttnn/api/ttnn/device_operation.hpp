@@ -28,7 +28,6 @@
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
-#include <internal/dry_run.hpp>
 #include <internal/graph_function_abort.hpp>
 #include <type_traits>
 #include "ttnn/mesh_device_operation_adapter.hpp"
@@ -448,7 +447,7 @@ tt::tt_metal::distributed::MeshWorkload& get_cached_workload(CachedProgramFactor
 // Builds the operation's mesh workload with its program factory, type-erased with the factory's index as the program
 // cache stores it.
 // With `may_queue_kernel_builds`, a factory made from ProgramSpecs builds no workload while work for the device is not
-// sent to it (internal/dry_run.hpp): the builds of the kernels the specs lower to are queued and nothing is returned.
+// sent to it (detail::dry_run_active): the builds of the kernels the specs lower to are queued and nothing is returned.
 template <DeviceOperationConcept mesh_device_operation_t>
 std::optional<CachedProgramFactory> create_mesh_workload_or_queue_kernel_builds(
     const typename mesh_device_operation_t::operation_attributes_t& operation_attributes,
@@ -475,7 +474,7 @@ std::optional<CachedProgramFactory> create_mesh_workload_or_queue_kernel_builds(
             mesh_device_operation_utils::launch_ranges(tensor_args, mesh_device);
         // Only the spec adapters of mesh_device_operation_adapter.hpp define queue_kernel_builds.
         if constexpr (requires { &WorkloadFactory::queue_kernel_builds; }) {
-            if (may_queue_kernel_builds && tt::tt_metal::internal::dry_run::active(*mesh_device)) {
+            if (may_queue_kernel_builds && dry_run_active(*mesh_device)) {
                 WorkloadFactory::queue_kernel_builds(
                     operation_attributes, tensor_coords, tensor_args, tensor_return_value);
                 return;
@@ -873,9 +872,9 @@ typename device_operation_t::tensor_return_value_t launch(
  * kernel-configuration buffer. A successfully prepared workload is inserted into the program cache, so the next launch
  * of the same operation is a cache hit. An operation that skips launch is not compiled.
  *
- * While work for the device is not sent (a dry run: internal/dry_run.hpp) nothing is compiled and nothing is checked
- * against the buffer: the builds of the operation's kernels are queued, and an operation made from ProgramSpecs leaves
- * no program cache entry.
+ * While work for the device is not sent (a dry run: tt-metalium/experimental/dry_run.hpp) nothing is compiled and
+ * nothing is checked against the buffer: the builds of the operation's kernels are queued, and an operation made from
+ * ProgramSpecs leaves no program cache entry.
  */
 template <DeviceOperationConcept device_operation_t>
 void prepare(

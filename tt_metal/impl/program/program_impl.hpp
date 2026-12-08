@@ -293,8 +293,8 @@ public:
     void compile(IDevice* device, bool force_slow_dispatch = false);
     // In place of compile(), for a program that will not be launched (experimental/dry_run.hpp): one build job per
     // kernel is listed in the queue of jit_build/kernel_build_job.hpp. Nothing is built or loaded, and neither the
-    // program nor its kernels are changed. Does nothing for a program that is compiled for the device's build key,
-    // and on devices where compile() builds nothing.
+    // program nor its kernels are changed. Does nothing for a program that is compiled for the device's build key.
+    // Only on a mock device.
     void queue_builds(IDevice* device, bool force_slow_dispatch = false);
     void compile_and_allocate(IDevice* device, bool force_slow_dispatch);
     void invalidate_circular_buffer_allocation();

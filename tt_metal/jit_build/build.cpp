@@ -1356,6 +1356,16 @@ void jit_build_for_processors(std::span<const JitBuildState* const> targets, con
     record_elapsed(tok, [&] { primary.build(settings, targets); });
 }
 
+void jit_build_subset(JitBuildStateSubset build_subset, const JitBuildSettings* settings) {
+    std::vector<std::shared_future<void>> events;
+    for (const auto& build : build_subset) {
+        // Capture the necessary objects by reference
+        launch_build_step([&build, settings] { build.build(settings); }, events);
+    }
+
+    sync_build_steps(events);
+}
+
 void launch_build_step(const std::function<void()>& build_func, std::vector<std::shared_future<void>>& events) {
     events.emplace_back(detail::async(build_func));
 }
@@ -1364,7 +1374,7 @@ void sync_build_steps(std::vector<std::shared_future<void>>& events) {
     // Join EVERY build step before returning, even when one throws.
     //
     // A build_func runs asynchronously and captures locals BY REFERENCE — e.g.
-    // build_kernel's `[target, &settings]` over its plan's targets, and
+    // jit_build_subset's `[&build, settings]` over the by-value `build_subset`, and
     // JitBuildState::compile's `[this, &out_dir, ...]`. Those locals are destroyed as soon as
     // the enclosing scope unwinds. If we let the first exception propagate straight out of this
     // loop, the remaining in-flight tasks keep running against references that are about to be

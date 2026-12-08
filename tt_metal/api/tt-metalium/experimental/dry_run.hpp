@@ -16,7 +16,7 @@ namespace tt::tt_metal::experimental::dry_run {
  * builds are queued instead. Everything else on a mock behaves as without a dry run. On a real device a dry run does
  * nothing.
  * A queued build does not start by
- * itself: finish_queued_builds(false) builds everything that is queued, on all CPUs, and returns when it is done. The
+ * itself: finish_queued_builds() builds everything that is queued, on all CPUs, and returns when it is done. The
  * queue outlives the device and holds nothing of the program. Work that follows the dry run does not depend on it: a
  * program that needs a kernel whose build is still queued builds it itself. Dry runs nest.
  *
@@ -47,6 +47,6 @@ struct Scope {
  * failure is logged as a warning, and the program that needs the kernel builds it again when it compiles and reports
  * the error then.
  */
-size_t finish_queued_builds(bool drop_queued = true);
+size_t finish_queued_builds(bool drop_queued = false);
 
 }  // namespace tt::tt_metal::experimental::dry_run

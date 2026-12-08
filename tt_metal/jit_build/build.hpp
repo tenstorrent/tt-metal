@@ -239,6 +239,7 @@ public:
 using JitBuildStateSubset = std::span<const JitBuildState>;
 
 void jit_build(const JitBuildState& build, const JitBuildSettings* settings);
+void jit_build_subset(JitBuildStateSubset build_subset, const JitBuildSettings* settings);
 
 // Build for multiple processors that share the same source: the first target compiles,
 // and all targets (including the first) are linked. Writes the success marker once after all succeed.

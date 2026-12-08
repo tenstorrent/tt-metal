@@ -1283,7 +1283,7 @@ void ComputeKernel::set_build_options(JitBuildOptions& build_options) const {
     build_options.bfp8_pack_precise = this->config_.bfp8_pack_precise;
 }
 
-KernelBuildPlan DataMovementKernel::build_plan(
+std::optional<KernelBuildPlan> DataMovementKernel::build_plan(
     BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     uint32_t tensix_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
@@ -1296,7 +1296,7 @@ KernelBuildPlan DataMovementKernel::build_plan(
         .targets = {&build_state}};
 }
 
-KernelBuildPlan EthernetKernel::build_plan(
+std::optional<KernelBuildPlan> EthernetKernel::build_plan(
     BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     uint32_t erisc_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
@@ -1309,7 +1309,7 @@ KernelBuildPlan EthernetKernel::build_plan(
         .targets = {&build_state}};
 }
 
-KernelBuildPlan DramKernel::build_plan(
+std::optional<KernelBuildPlan> DramKernel::build_plan(
     BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     uint32_t dram_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
@@ -1321,7 +1321,7 @@ KernelBuildPlan DramKernel::build_plan(
         .targets = {&build_state}};
 }
 
-KernelBuildPlan ComputeKernel::build_plan(
+std::optional<KernelBuildPlan> ComputeKernel::build_plan(
     BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     const auto core_type = this->get_kernel_programmable_core_type();
     uint32_t tensix_core_type = hal.get_programmable_core_type_index(core_type);
@@ -1338,11 +1338,18 @@ KernelBuildPlan ComputeKernel::build_plan(
     return plan;
 }
 
+std::optional<KernelBuildPlan> Kernel::build_plan(
+    BuildEnvManager& /*build_env_manager*/, const DeviceBuildEnv& /*device_env*/, const Hal& /*hal*/) const {
+    return std::nullopt;
+}
+
 void Kernel::generate_binaries(IDevice* device, JitBuildOptions& /*build_options*/) const {
     BuildEnvManager& build_env_manager = build_env_manager_for(*device);
     const DeviceBuildEnv& device_env = build_env_manager.get_device_build_env(device->build_id());
     const Hal& hal = MetalContext::instance(this->get_context_id()).hal();
-    build_kernel(device_env.build_env, *this, this->kernel_src_, this->build_plan(build_env_manager, device_env, hal));
+    std::optional<KernelBuildPlan> plan = this->build_plan(build_env_manager, device_env, hal);
+    TT_FATAL(plan.has_value(), "Kernel {} has no build plan and does not override generate_binaries", this->name());
+    build_kernel(device_env.build_env, *this, this->kernel_src_, *plan);
 }
 
 // It is of the kernel's own class, so every JitBuildSettings answer is the one the kernel gives.
@@ -1555,7 +1562,7 @@ uint32_t experimental::quasar::DispatchEngineKernel::get_kernel_processor_type(i
     return enchantum::to_underlying(this->dm_processors_[0]);
 }
 
-KernelBuildPlan experimental::quasar::DispatchEngineKernel::build_plan(
+std::optional<KernelBuildPlan> experimental::quasar::DispatchEngineKernel::build_plan(
     BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     const uint32_t dispatch_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
@@ -1703,7 +1710,7 @@ std::vector<uint32_t> QuasarDataMovementKernel::get_processor_indices_for_binary
     return indices;
 }
 
-KernelBuildPlan QuasarDataMovementKernel::build_plan(
+std::optional<KernelBuildPlan> QuasarDataMovementKernel::build_plan(
     BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     const uint32_t tensix_core_type = hal.get_programmable_core_type_index(this->get_kernel_programmable_core_type());
     const uint32_t dm_class_idx = enchantum::to_underlying(HalProcessorClassType::DM);
@@ -1834,7 +1841,7 @@ std::vector<uint32_t> QuasarComputeKernel::get_processor_indices_for_binary(int 
     return indices;
 }
 
-KernelBuildPlan QuasarComputeKernel::build_plan(
+std::optional<KernelBuildPlan> QuasarComputeKernel::build_plan(
     BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const {
     const auto core_type = this->get_kernel_programmable_core_type();
     const uint32_t tensix_core_type = hal.get_programmable_core_type_index(core_type);

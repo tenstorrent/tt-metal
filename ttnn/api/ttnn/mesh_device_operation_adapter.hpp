@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <internal/dry_run.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -17,6 +16,7 @@
 #include <tt-metalium/workload/run_args/validation_mode.hpp>
 #include "ttnn/per_device_program_merge.hpp"
 #include "ttnn/per_device_run_args.hpp"
+#include "ttnn/device_operation_detail.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -1418,7 +1418,7 @@ public:
                     std::make_shared<std::vector<tt::tt_metal::MeshTensor>>(std::move(artifacts.op_owned_tensors))};
         }
 
-        // In place of create_mesh_workload while work for the device is not sent (internal/dry_run.hpp): the builds
+        // In place of create_mesh_workload while work for the device is not sent (detail::dry_run_active): the builds
         // of the spec's kernels are queued and no workload is constructed. make_shared_variables is not made:
         // GlobalSemaphore bindings are checked and resolved when the workload is created for real.
         static void queue_kernel_builds(
@@ -1430,7 +1430,7 @@ public:
             const auto artifacts = SpecFactory::create_program_artifacts(attrs, tensor_args, tensor_return_value);
             // One spec mapped onto every occupied range, as create_mesh_workload maps it.
             for (const auto& range : tensor_coords.ranges()) {
-                tt::tt_metal::internal::dry_run::queue_kernel_builds(*mesh_device, range, artifacts.spec);
+                ttnn::device_operation::detail::queue_spec_kernel_builds(*mesh_device, range, artifacts.spec);
             }
         }
 
@@ -1819,7 +1819,7 @@ public:
                 attrs, tensor_args, tensor_return_value, tensor_coords);
             TT_FATAL(!artifacts.programs.empty(), "create_mesh_workload_artifacts returned no programs");
             for (const auto& per_coord : artifacts.programs) {
-                tt::tt_metal::internal::dry_run::queue_kernel_builds(*mesh_device, per_coord.range, per_coord.spec);
+                ttnn::device_operation::detail::queue_spec_kernel_builds(*mesh_device, per_coord.range, per_coord.spec);
             }
         }
 
