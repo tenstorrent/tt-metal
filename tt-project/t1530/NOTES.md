@@ -35,3 +35,29 @@ State at 12:50 EST 2026-12-08 (run 5736).
 4. Clean-up: copy e2e.json and run.last.log of cuts5 into `tt-project/t1530/`, then run the undo of blx04 machine
    change 8235 (removes worktrees wt-cuts and wt-notes, both clean, and `/home/smarton/fasth3/data/t1489`) and
    `ttp machines change close 8235`; tp-commit `tt-project/t1489/c5.*`, `spec-c5.txt` and `tt-project/t1530/`.
+
+## Run 5769 (13:45 EST): first proof passed, then ltx-rt moved; proof redone on the rebased head
+- First device proof, head b633b2b7b0ec on 2ce6e4fc4156: blx04 job 190 passed,
+  `1 passed, 4 warnings in 137.16s (0:02:17)`, job 146 s, clip sha256
+  a995df8917310813ace676948fbdec45285e58ed2f5561995da253b93018698b = the base's (`cuts5-e2e.json` here).
+- origin/ltx-rt then moved to 48f9f6a47a13 (Flash: no table floor on the unpadded path, a keyframes test). The cuts
+  commit was rebased onto it: head **daba1be9758b** (task branch). One conflict, in
+  `models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py`: kept the cuts' `_table_floor_rows()` assertion and
+  ltx-rt's two `bucket_denoise` lines; kept `from unittest.mock import MagicMock` (ltx-rt's new test uses it).
+  Range-diff against b633: `tt-project/state/runs/5769/range-diff.txt`. Diff against ltx-rt: 6 files, +73/-75.
+- On daba1be9758b: 56 CPU tests passed (the 55 plus ltx-rt's new one; `runs/5769/cpucuts6.log`), slop clean,
+  ponytail pass (`runs/5769/ponytail.json`), `run1489.sh check`, collect and device-lint passed.
+- Device job for daba1be9758b: blx04 broker job 200 (chain c6, label cuts6), started as `ttp detach chain1530b` in
+  run 5769 (`tt-project/state/runs/5769/chain1530b.log`, `.rc`; state `tt-project/t1489/c6.state`).
+  Verdict file: `/home/smarton/fasth3/data/t1489/out/cuts6/e2e.json` (passed, tree daba1be9758b..., clip sha256 a995...698b).
+- Checks on daba1be9758b against origin/ltx-rt started detached in run 5769
+  (`ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/5769`).
+
+### Next
+1. Read cuts6/e2e.json and the checks result. If the clip sha256 differs: one base job on 48f9f6a47a13
+   (`chain1489.sh <case> 48f9f6a47a13 fit2 4x8-fl2va-6fwd-10s` after `prep1489.sh 48f9f6a47a13 <worktree>`).
+2. If ltx-rt moved again: rebase; if no conflict outside the test file, the proof on daba stands by composition only if
+   the reviewer accepts it, else one more job.
+3. Clean-up (after the proof): copy cuts6 e2e.json here, undo of machine change 8235, `ttp machines change close 8235`,
+   tp-commit `tt-project/t1489/c5.*`, `c6.*`, `spec-c5.txt`, `spec-c6.txt` and this folder.
+4. Hand off for the review to land daba1be9758b; after it: `ttp note "landed: <hash> ... on origin/ltx-rt"`.
