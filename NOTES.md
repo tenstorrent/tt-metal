@@ -31,15 +31,29 @@
 - 11:00 EST: task 1488's floor cells ARE on origin/ltx-rt (5bcd3f6c3bd6 tip; TABLE_FLOOR_FLAG in the Flash test
   file): the lean cuts of review 1515 are in scope for Goal B.
 
+- 11:05 EST: origin/ltx-rt had moved (task 1488's Flash floor commits), so the first driver (`chain1489b`, 57a512c81788)
+  was stopped by its pid before it submitted anything (ignore `chain1489b.rc`). Land branch
+  `ttp/t1489-after-the-flash-push-make-test-flash-end-land` = origin/ltx-rt 5bcd3f6c3bd6 + **282bc9b73bfc** (the step-2
+  change, cherry-picked). Tree copy, `check` and CPU collect done for 282bc9b73bfc.
+- Step 1 verdict (out/asis1/e2e.json): as-is job 155 on the warm cache "not ended in 565 s" (rc 124), cut at prompt
+  layout 317/355 of the construction warm-up, before any clip. The case does not fit as it is.
+- Step-3 job: detached `chain1489b2` = drive1489.sh a1.done b1 282bc9b73bfc fit1; broker job 160 (b1.state).
+  Verdict: /home/smarton/fasth3/data/t1489/out/fit1/e2e.json; `tt-project/t1489/b1.done`.
+  retry_when: `ttp detach --check $TTP_RUN_DIR/chain1489b2.rc` (run 5674).
+- `ttp checks --target origin/ltx-rt --detach` runs on 282bc9b73bfc (`ttp checks --result <run dir 5674>`).
+- Goal B reading: cut (a) is safe on a cache hit (module cache load reads per parameter, extra time_embedder files
+  are ignored) and a convert needs `time_embedder.*` dropped in `flash_state_to_base` (strict load);
+  `_timestep_rows` reads both embedders from the checkpoint itself. Nothing written yet at 11:10 EST.
+
 ## Next
-1. Read out/asis1/e2e.json (step-1 verdict) and out/fit1/e2e.json (Goal A; its clip_sha256 is Goal B's base).
-2. Goal B cuts as a second commit on the task branch (list: spec, tt-project/state/runs/5667/ponytail.json, review
-   1515's two items), CPU tests (test_flash_minimax_h3.py, tests/unit/test_minimax_h3_adaln_precompute.py,
-   test_minimax_h3_agmm_pins.py) with the build env through `fasth3-cpu`; then prep + collect + one device job:
-   `ttp detach chain1489c --idle-ok "waits on the blx04 broker" -- bash tt-project/t1489/drive1489.sh
-   <root>/tt-project/t1489/b1.done c1 <head> cuts1 <key>` (key `4x8` if the one-value parametrize went). Its
-   clip sha256 must equal fit1's.
-3. Per commit: land branch off origin/ltx-rt with the code commit only (57a512c81788, then the cuts), numstat under
-   400, `ttp checks --target origin/ltx-rt`, `ttp slop`, ponytail lane (fresh opus subagent,
-   `$TTP_RUN_DIR/ponytail.json`), `ttp push --detach`, `ttp note "landed: <sha> ..."`. Then result.json (message in
-   EST with links), obligation o569, tp-commit of tt-project/t1489 files (`tp-commit --check`).
+1. When b1.done exists: read out/fit1/e2e.json (Goal A; its clip_sha256 is Goal B's base). A "failed"/timeout verdict
+   needs a new chain name (b2, label fit2) on the then-warmer cache.
+2. Goal B cuts as a second commit on the LAND branch on top of 282bc9b73bfc (list: spec, tt-project/state/runs/5667/
+   ponytail.json, review 1515's two items), CPU tests (test_flash_minimax_h3.py, tests/unit/
+   test_minimax_h3_adaln_precompute.py, test_minimax_h3_agmm_pins.py) with the build env through `fasth3-cpu`; then
+   prep + collect + one device job: `ttp detach chain1489c --idle-ok "waits on the blx04 broker" -- bash
+   tt-project/t1489/drive1489.sh <root>/tt-project/t1489/b1.done c1 <head> cuts1 4x8`. Its clip sha256 must equal fit1's.
+3. Per commit (282bc9b73bfc first, alone; then the cuts): numstat under 400, `ttp checks --target origin/ltx-rt`,
+   `ttp slop`, ponytail lane (fresh opus subagent, `$TTP_RUN_DIR/ponytail.json`), `ttp push --detach`,
+   `ttp note "landed: <sha> ..."`. Then result.json (message in EST with links), obligation o569, tp-commit of
+   tt-project/t1489 files (`tp-commit --check`), remove the unused tree-57a512c81788.
