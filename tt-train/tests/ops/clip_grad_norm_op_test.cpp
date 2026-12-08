@@ -63,7 +63,8 @@ TEST_P(GradPowSumTest, MatchesFp64) {
     EXPECT_NEAR(actual, expected, kNormRtol * expected);
 }
 
-// The kernel variants per data format: |x| for p = 1, x^2 for p = 2, the SFPU power for any other p.
+// The kernel variants per data format: |x| for p = 1 and the SFPU power for any p other than 1 and 2. Every
+// clip_grads test also checks the x^2 path (p = 2).
 INSTANTIATE_TEST_SUITE_P(
     ClipGradNormOp,
     GradPowSumTest,
@@ -71,7 +72,6 @@ INSTANTIATE_TEST_SUITE_P(
         PowSumCase{"bf16_p1", ttnn::DataType::BFLOAT16, 1.0F},
         PowSumCase{"bf16_p3", ttnn::DataType::BFLOAT16, 3.0F},
         PowSumCase{"fp32_p1", ttnn::DataType::FLOAT32, 1.0F},
-        PowSumCase{"fp32_p2", ttnn::DataType::FLOAT32, 2.0F},
         PowSumCase{"fp32_p3", ttnn::DataType::FLOAT32, 3.0F}),
     [](const ::testing::TestParamInfo<PowSumCase>& info) { return info.param.name; });
 
@@ -126,40 +126,148 @@ TEST_F(ClipGradNormOpTest, GradPowSumRejectsInvalidInputs) {
     }
 }
 
+// The clip_grads checks, which run before any kernel is built.
+TEST_F(ClipGradNormOpTest, ClipGradsRejectsInvalidInputs) {
+    using ::testing::HasSubstr;
+    using ::testing::ThrowsMessage;
+    auto* device = &autograd::ctx().get_device();
+    const auto grads =
+        std::vector<ttnn::Tensor>{test_utils::make_padded_grad({1U, 1U, 32U, 32U}, ttnn::DataType::BFLOAT16, 1U)};
+    const auto sum = metal::grad_pow_sum(grads, 2.0F);
+    const auto expect_throw = [&](const std::vector<ttnn::Tensor>& pow_sums, float p, const std::string& message) {
+        EXPECT_THAT(
+            [&] { metal::clip_grads(grads, pow_sums, 1.0F, p); }, ThrowsMessage<std::runtime_error>(HasSubstr(message)))
+            << message;
+    };
+
+    expect_throw({}, 2.0F, "ClipGrads: no partial sums");
+    expect_throw(
+        {core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+            xt::xarray<float>(xt::ones<float>({2U, 1U, 1U, 2U})), device)},
+        2.0F,
+        "partial sums must be [k, 1, 1, 1]");
+    expect_throw(
+        {core::from_xtensor(xt::xarray<float>(xt::ones<float>({1U, 1U, 1U, 1U})), device)},
+        2.0F,
+        "partial sum has unsupported dtype");
+    expect_throw({sum}, 0.0F, "p must be finite and positive");
+}
+
+// A non-finite total must give a non-finite norm for every p, so that clip_grad_norm can refuse it: the SFPU power
+// reads inf and NaN as 2^128, whose cube root is finite.
+TEST_F(ClipGradNormOpTest, NonfiniteSumGivesNonfiniteNorm) {
+    auto* device = &autograd::ctx().get_device();
+    for (const float bad : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        xt::xarray<float> sums = {0.5F, bad, 0.25F};
+        sums.reshape({3U, 1U, 1U, 1U});
+        const auto pow_sums = core::from_xtensor<float, ttnn::DataType::FLOAT32>(sums, device);
+
+        EXPECT_FALSE(std::isfinite(first_value(metal::clip_grads({}, {pow_sums}, 1.0F, 3.0F))))
+            << "partial sum " << bad;
+    }
+}
+
+// fp32 gradients are scaled by one coefficient, in fp32. The bf16 path is in the cache test below.
+TEST_F(ClipGradNormOpTest, ClipGradsScalesFp32Gradients) {
+    auto grads = make_mixed_grads(ttnn::DataType::FLOAT32, 200U);
+    const auto before = test_utils::host_values(grads);
+    const double expected_norm = std::sqrt(test_utils::pow_sum_fp64(before, 2.0));
+    const auto max_norm = static_cast<float>(0.5 * expected_norm);
+
+    const float norm = first_value(metal::clip_grads(grads, {metal::grad_pow_sum(grads, 2.0F)}, max_norm, 2.0F));
+
+    EXPECT_NEAR(norm, expected_norm, kNormRtol * expected_norm);
+    test_utils::expect_scaled_by_one_coefficient(
+        before, test_utils::host_values(grads), max_norm, norm, ttnn::DataType::FLOAT32);
+}
+
+// With max_norm above the norm the coefficient clamps to exactly 1, and the gradients keep their bits.
+TEST_F(ClipGradNormOpTest, NothingToClipLeavesGradientsUntouched) {
+    auto grads = make_mixed_grads(ttnn::DataType::BFLOAT16, 250U);
+    const auto before = test_utils::host_values(grads);
+    const double expected_norm = std::sqrt(test_utils::pow_sum_fp64(before, 2.0));
+
+    const float norm = first_value(
+        metal::clip_grads(grads, {metal::grad_pow_sum(grads, 2.0F)}, static_cast<float>(2.0 * expected_norm), 2.0F));
+
+    EXPECT_NEAR(norm, expected_norm, kNormRtol * expected_norm);
+    for (size_t i = 0; i < grads.size(); ++i) {
+        test_utils::expect_unchanged(grads[i], before[i], fmt::format("gradient {}", i));
+    }
+}
+
+// More partial sums than one tile holds (64), in two tensors whose tile padding holds a large value: only element 0 of
+// each tile may count.
+TEST_F(ClipGradNormOpTest, PartialSumsOverSeveralTiles) {
+    auto* device = &autograd::ctx().get_device();
+    std::vector<ttnn::Tensor> pow_sums;
+    double total = 0.0;
+    for (const uint32_t count : {100U, 30U}) {
+        const auto values = test_utils::make_uniform_xarray<float>(Shape{count, 1U, 1U, 1U}, 0.0F, 1.0F, count);
+        total += test_utils::pow_sum_fp64(values, 1.0);
+        pow_sums.push_back(ttnn::fill_implicit_tile_padding(
+            core::from_xtensor<float, ttnn::DataType::FLOAT32>(values, device), test_utils::kPaddingPoison));
+    }
+
+    EXPECT_NEAR(
+        first_value(metal::clip_grads({}, pow_sums, 1.0F, 2.0F)), std::sqrt(total), kNormRtol * std::sqrt(total));
+    EXPECT_NEAR(first_value(metal::clip_grads({}, pow_sums, 1.0F, 1.0F)), total, kNormRtol * total);
+}
+
 class ClipGradNormOpCacheTest : public test_utils::ProgramCacheSuiteTest {};
 
-// The gradients of one launch and its sum, kept alive so that later launches get other buffers.
-struct SumLaunch {
+// The tensors of one launch of both ops, kept alive so that later launches get other buffers.
+struct Launch {
     std::vector<ttnn::Tensor> grads;
     ttnn::Tensor pow_sum;
+    ttnn::Tensor norm;
 };
 
-SumLaunch sum_and_check(float p, uint32_t seed, test_utils::CacheExpectation expectation, const std::string& label) {
+// Clips fresh bf16 gradients at max_norm = max_norm_ratio * their norm, and checks the norm against fp64 and the
+// gradients against it. The norm-only launch that error_if_nonfinite runs first must give the same norm, bit for bit.
+Launch clip_and_check(
+    float max_norm_ratio, float p, uint32_t seed, test_utils::CacheExpectation expectation, const std::string& label) {
     auto grads = make_mixed_grads(ttnn::DataType::BFLOAT16, seed);
-    const double expected = test_utils::pow_sum_fp64(test_utils::host_values(grads), p);
+    const auto before = test_utils::host_values(grads);
+    const double expected_norm = std::pow(test_utils::pow_sum_fp64(before, p), 1.0 / p);
+    const auto max_norm = static_cast<float>(max_norm_ratio * expected_norm);
     const auto entries = autograd::ctx().get_device().num_program_cache_entries();
 
     auto pow_sum = metal::grad_pow_sum(grads, p);
+    const auto norm_only = metal::clip_grads({}, {pow_sum}, max_norm, p);
+    auto norm = metal::clip_grads(grads, {pow_sum}, max_norm, p);
 
     test_utils::expect_cache(entries, expectation, label);
-    EXPECT_NEAR(first_value(pow_sum), expected, kNormRtol * expected) << label;
-    return SumLaunch{.grads = std::move(grads), .pow_sum = std::move(pow_sum)};
+    const float norm_value = first_value(norm);
+    EXPECT_NEAR(norm_value, expected_norm, kNormRtol * expected_norm) << label;
+    EXPECT_TRUE(test_utils::same_bits(first_value(norm_only), norm_value)) << label << ": norm-only launch";
+    test_utils::expect_scaled_by_one_coefficient(
+        before, test_utils::host_values(grads), max_norm, norm_value, ttnn::DataType::BFLOAT16);
+    return Launch{.grads = std::move(grads), .pow_sum = std::move(pow_sum), .norm = std::move(norm)};
 }
 
-// A cached program re-applies every buffer address; p picks the kernels' code and is in the key. The first launch's
-// tensors stay alive, so the second one's get other buffers: a hit that kept an address of the first would read the
-// first launch's gradients or write its sum.
-TEST_F(ClipGradNormOpCacheTest, GradPowSumKeysPAndPatchesAddresses) {
-    const auto first = sum_and_check(2.0F, 200U, test_utils::CacheExpectation::Miss, "first launch");
+// A cached program re-applies max_norm, which is left out of its key, and every buffer address; p picks the kernels'
+// code and is in the key. The first launch's tensors stay alive, so the second one's get other buffers: a hit that
+// kept an address of the first would read or write the first launch's tensors.
+TEST_F(ClipGradNormOpCacheTest, ProgramCacheKeysPButNotMaxNorm) {
+    const auto first = clip_and_check(0.5F, 2.0F, 200U, test_utils::CacheExpectation::Miss, "first launch");
+    const auto first_grads = test_utils::host_values(first.grads);
     const auto first_pow_sum = core::to_xtensor(first.pow_sum);
+    const auto first_norm = core::to_xtensor(first.norm);
 
-    const auto second = sum_and_check(2.0F, 300U, test_utils::CacheExpectation::Hit, "second launch");
+    const auto second =
+        clip_and_check(0.25F, 2.0F, 300U, test_utils::CacheExpectation::Hit, "second launch, another max_norm");
 
     test_utils::expect_new_buffers(first.grads, second.grads, "gradients");
-    test_utils::expect_new_buffer(first.pow_sum, second.pow_sum, "sum");
-    test_utils::expect_unchanged(first.pow_sum, first_pow_sum, "first launch's sum");
+    test_utils::expect_new_buffer(first.pow_sum, second.pow_sum, "partial sums");
+    test_utils::expect_new_buffer(first.norm, second.norm, "norm");
+    for (size_t i = 0; i < first.grads.size(); ++i) {
+        test_utils::expect_unchanged(first.grads[i], first_grads[i], fmt::format("first launch's gradient {}", i));
+    }
+    test_utils::expect_unchanged(first.pow_sum, first_pow_sum, "first launch's partial sums");
+    test_utils::expect_unchanged(first.norm, first_norm, "first launch's norm");
 
-    sum_and_check(3.0F, 400U, test_utils::CacheExpectation::Miss, "launch at p = 3");
+    clip_and_check(0.5F, 3.0F, 400U, test_utils::CacheExpectation::Miss, "launch at p = 3");
 }
 
 }  // namespace

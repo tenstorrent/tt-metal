@@ -4,13 +4,19 @@
 
 #pragma once
 
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "core/tt_tensor_utils.hpp"
 #include "test_utils/device_tensors.hpp"
+#include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "xtensor/containers/xarray.hpp"
@@ -71,6 +77,55 @@ inline double pow_sum_fp64(const std::vector<xt::xarray<float>>& values, double 
 // Element 0 of a single-device tensor, such as an op's one-value result.
 inline float first_value(const ttnn::Tensor& tensor) {
     return ttml::core::to_vector(tensor).front();
+}
+
+// g * coef as the device computes it: an fp32 product rounded to nearest even, which for bf16 gradients the packer
+// then rounds to bf16 to nearest with ties away from zero.
+inline float device_scaled(float value, float coef, ttnn::DataType dtype) {
+    const float product = value * coef;
+    if (dtype == ttnn::DataType::FLOAT32) {
+        return product;
+    }
+    return std::bit_cast<float>((std::bit_cast<uint32_t>(product) + 0x8000U) & 0xFFFF0000U);
+}
+
+// Every element of `after` must be its element of `before` times one coefficient, rounded as device_scaled() does,
+// bit for bit. The device takes the coefficient max_norm / (norm + 1e-6) in fp32 with its own reciprocal, so it is
+// looked for within two ulps of the host's (an observed bound, not a derived one).
+inline void expect_scaled_by_one_coefficient(
+    const std::vector<xt::xarray<float>>& before,
+    const std::vector<xt::xarray<float>>& after,
+    float max_norm,
+    float norm,
+    ttnn::DataType dtype) {
+    ASSERT_EQ(before.size(), after.size());
+    const float coef = max_norm / (norm + 1e-6F);
+    std::vector<float> candidates{coef};
+    float lower = coef;
+    float upper = coef;
+    for (int ulps = 0; ulps < 2; ++ulps) {
+        lower = std::nextafter(lower, 0.0F);
+        upper = std::nextafter(upper, 2.0F);
+        candidates.push_back(lower);
+        candidates.push_back(upper);
+    }
+    std::size_t fewest_mismatches = 0U;
+    for (std::size_t c = 0; c < candidates.size(); ++c) {
+        std::size_t mismatches = 0U;
+        for (std::size_t t = 0; t < before.size(); ++t) {
+            xt::xarray<float> expected = before[t];
+            std::transform(expected.begin(), expected.end(), expected.begin(), [&](float value) {
+                return device_scaled(value, candidates[c], dtype);
+            });
+            mismatches += count_bit_mismatches(expected, after[t]);
+        }
+        fewest_mismatches = c == 0U ? mismatches : std::min(fewest_mismatches, mismatches);
+        if (fewest_mismatches == 0U) {
+            break;
+        }
+    }
+    EXPECT_EQ(fewest_mismatches, 0U) << "no single coefficient within two ulps of " << coef
+                                     << " explains the scaled gradients";
 }
 
 }  // namespace ttml::test_utils

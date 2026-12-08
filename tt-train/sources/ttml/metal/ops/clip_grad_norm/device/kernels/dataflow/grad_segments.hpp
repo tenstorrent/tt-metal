@@ -141,3 +141,10 @@ inline void read_grad_blocks(uint32_t& arg, uint32_t cb, const AccessorArgs& acc
         push_block();
     }
 }
+
+// Waits for clip_grads' compute to publish the clip coefficient in cb_coef, and tells whether it is exactly 1, in
+// which case nothing is scaled and the reader and writer skip the scale pass with it.
+inline bool coefficient_is_one(uint32_t cb_coef) {
+    cb_wait_front(cb_coef, onetile);
+    return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_coef)) == clip_layout::kNoClipCoefBits;
+}
