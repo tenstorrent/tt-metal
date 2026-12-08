@@ -10,6 +10,11 @@
 #include "api/compute/sentinel/compute_kernel_sentinel.h"
 #include "sanitizer/api.h"
 #include "llk_assert.h"
+#ifdef ARCH_BLACKHOLE
+#include "llk_size_mode.h"
+#include "llk_copy_kernel.h"
+#include "api/compute/matmul_fe_mark.h"
+#endif
 
 #ifdef TRISC_MATH
 #include "llk_math_unary_datacopy_api.h"
@@ -132,8 +137,19 @@ ALWI void copy_tile(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::ui
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
 #endif
+#if defined(ARCH_BLACKHOLE)
+    // The context semaphore is read before the address writes, so the per-tile chain overlaps its latency. Off for: a size-mode kernel;
+    // a kernel with an integer CB (the longer call enlarges the program); a copy kernel (LLK_COPY_KERNEL); a kernel with a plain matmul
+    // call (marks 7 and 8), whose output copy runs one tile per DEST acquire.
+    constexpr bool early_poll = !LLK_SIZE_MODE && !::ckernel::llk_int_cbs(unpack_src_format) && !LLK_COPY_KERNEL &&
+                                !matmul_fe_mark::is_used_d<7, std::integral_constant<bool, is_fp32_dest_acc_en>>(0) &&
+                                !matmul_fe_mark::is_used_d<8, std::integral_constant<bool, is_fp32_dest_acc_en>>(0);
+    UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn, early_poll>(
+        in_cb_id, in_tile_index, dst_tile_index)));
+#else
     UNPACK((llk_unpack_A<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         in_cb_id, in_tile_index, dst_tile_index)));
+#endif
     MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(
         dst_tile_index, in_cb_id)));
 }

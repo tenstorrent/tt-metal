@@ -33,8 +33,16 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #ifndef DATACOPY_RECONFIG_FROM_16B
 #define DATACOPY_RECONFIG_FROM_16B 0
 #endif
+// DATACOPY_EARLY_POLL (driver flag): _llk_unpack_A_ reads the context semaphore early; DATACOPY_MATH_RISC_ACK (driver flag): the math thread takes its
+// MATH_DONE post back itself (main's handshake), with unpack_to_dest waiting on UNPACK_TO_DEST; the two threads must agree
+#ifndef DATACOPY_EARLY_POLL
+#define DATACOPY_EARLY_POLL 0
+#endif
+#ifndef DATACOPY_MATH_RISC_ACK
+#define DATACOPY_MATH_RISC_ACK 0
+#endif
 #ifdef ARCH_BLACKHOLE
-#define DATACOPY_UNPACK_ARGS , DATACOPY_Z_STRIDE_PER_TILE != 0
+#define DATACOPY_UNPACK_ARGS , DATACOPY_Z_STRIDE_PER_TILE != 0, DATACOPY_MATH_RISC_ACK != 0, DATACOPY_EARLY_POLL != 0
 #else
 #define DATACOPY_UNPACK_ARGS
 #endif
@@ -190,6 +198,17 @@ const bool is_int_fpu_en = false;
 #include "params.h"
 
 using namespace ckernel;
+
+#ifndef DATACOPY_MATH_RISC_ACK
+#define DATACOPY_MATH_RISC_ACK 0
+#endif
+#if defined(ARCH_BLACKHOLE)
+template <>
+struct u2d_math_risc_ack<is_fp32_dest_acc_en>
+{
+    static constexpr bool value = DATACOPY_MATH_RISC_ACK != 0;
+};
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
