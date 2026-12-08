@@ -1,4 +1,4 @@
-# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07, run 5246. Times PST.
+# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 18:02 PST 12-07, run 5386. Times PST.
 
 ## Rule (both written before any clip existed; noted by run 5201)
 - RULE.txt sha256 f91b1dce96c6241b44d0cc767fa34bdbb5758456bdd7836cef4968a594b8ebc5
@@ -10,7 +10,7 @@ Sampler: EULER on all three (reference `--one-pass 8 --sampler euler`; device tw
 Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v1 and streams. No arm is named
 'as served' without its sampler.
 
-## Reference render, cell ref-s44: RUNNING AGAIN since 16:15 (run 5350), forward 7 of 8; it had stopped at 15:00 on YIELD
+## Reference render, cell ref-s44: RUNNING AGAIN since 17:57 (run 5386), forward 8 of 8; stopped twice on YIELD (15:00, 17:50)
 - Box yyz2-d26u02 (machine change 7800), folder /home/smarton/fasth3-ref1437, authors' code (ComfyUI), float32,
   26 threads on cores 6-31, start noise of the device twins (291b63a011ae4d3c / 52374fc7a3026b0c), one forward a piece.
 - Started 06:50. Forwards 1-3 kept (4,165.6 / 4,167.6 / 4,215.1 s; pieces 4,216 / 4,181 / 4,227 s), forward 3 ended 10:21.
@@ -44,6 +44,18 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   464b458dd28eaa87, e633bab9c1568f46).
 - Estimate, not a measurement: forward 7 ends about 17:26, forward 8 about 18:36, then the decode (time not known,
   no CPU decode of this clip is on record), the clip on blx04 and measured about 19:10; conservative 20:00.
+- Run 5386 (17:54, deep): forward 7 ended 17:31 (4,560 s; the box also ran scoring), forward 8 was 19 minutes in when
+  the guard stopped the driver at 17:50:50: FastH3's own VBench scoring (fasth3-score's Beanfield route of task 1461,
+  /mnt/raid/smarton/fasth3-score/..., over 6 GB a process) read as a serving worker. The box is the route's first
+  scoring host now, so every scoring list would stop the render. Guard changed (guard1437.sh, on the box too): a
+  process under /mnt/raid/smarton/fasth3-score/ that only holds memory is ours; one with a chip open still stops the
+  render, as does any other process over 6 GB. Old guard 2259320 stopped by its pid, new guard 3317244.
+- Pre-start look 17:56: no serving worker, no chip open, no docker, Quad's row `free` (1 min old), occupancy free, the
+  list names the box; only our scoring (tasks 1460/1461) and a checks process. Restart 17:56:56 (01:56:56Z): driver
+  3318288, forwards 1-7 replayed from disk, forward 8 computing. state/since = 2026-12-08T01:56:48Z; the old WAKE
+  is kept as state/WAKE.5386-yield2. Watcher: job watch1437b of run 5386 (probe1437.sh WRUN=5386).
+- Estimate, not a measurement: forward 8 ends about 19:10-19:20 (4,200-4,700 s; scoring shares the box), then decode
+  (time not known), encode, copy and rows: FINAL about 19:50, conservative 20:45.
 - If it yields again (state/WAKE names the row): read which process it was; if the box now carries device jobs, move
   the kept forwards (ref/mystic-s44 on the box, 371 M) to yyz2-c28u08 once task 1438's render has left it, set up
   there with bfrun1437.sh / bffetch1437.sh (12 min), and finish there.
