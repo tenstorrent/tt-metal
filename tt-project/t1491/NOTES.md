@@ -25,3 +25,14 @@ drivers only. Obligation o569 (progress after each job, receipt once the split a
 
 ## State
 - (updated below after each step)
+- 00:47 PST: job 1 of 7 = blx04 job 014 (chain `lofi1`, blocks dn1 and lo1, each 1 warm + seeds 44 42 43 at
+  10 s first + last). Detach rc file: tt-project/state/runs/5526/lofi1.rc; chain marker tt-project/t1491/lofi1.done.
+  Clips in /home/smarton/fasth3/data/t1491/out/{dn1,lo1}/. Start proof: lofi1.collect.log.
+  Next: `python3 tt-project/t1491/post1491.py --out /home/smarton/fasth3/data/t1491/rows D=dn1 L=lo1`, then the
+  stop condition (fur line 4, flicker line 1 per seed), picture rows with qual1491.sh (a sed copy of
+  t1474/qual1474.sh: /data/t1474/ -> /data/t1491/, TAB under data/t1491/post, QUAL_ONLY='ex4s-n243-f6-e-*'),
+  bgstab by hand (qual runs it only for mos/cams), note `ROWS flash lofi`, `ttp obligation progress o569`.
+- Profile facts (t697): the ops CSV is written only at mesh close; no op names in it (names need a Tracy run with
+  TTNN_OP_PROFILER=1, or the known program order); profiled kernels need their own cache (jit_prof, cold 227 s in
+  t697); teardown about 13 s per 1,000 ops; a silent teardown is ended by the broker (print every 30 s);
+  driver must record ttnn._ttnn.get_device_operation_id() at each step for the step boundaries.
