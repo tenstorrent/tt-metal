@@ -716,6 +716,21 @@ def test_io_weight_l1_fp32(device, kind, M):
     check(f"weight:{kind}:M{M}", w, y, a_q @ ttnn.to_torch(t).float().reshape(K, N), shape=[1, 1, M, N])
 
 
+@pytest.mark.parametrize("N", [1024, 1100])
+@pytest.mark.parametrize("M", [32, 512])
+def test_io_prepare_fp32(device, M, N):
+    """A float32 weight through prepare_weight keeps float32: uploaded DRAM-interleaved and read in place (the strip
+    layout has no float32 tiles; ISR-7's Galaxy CMP hit the old dtype refusal on this path)."""
+    torch.manual_seed(0)
+    w_t = torch.randn(K0, N) / math.sqrt(K0)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.float32, math_fidelity="HiFi4")
+    assert w.W.dtype == ttnn.float32
+    a, a_q = act(device, (1, 1, M, K0))
+    y = amm.linear(a, w)
+    assert not w.last_info["io"], w.last_info["io"]
+    check(f"prepare_fp32:N{N}:M{M}", w, y, a_q @ w_t, shape=[1, 1, M, N])
+
+
 @pytest.mark.parametrize("rect", [(0, 0, 7, 3), (2, 2, 9, 7)])
 @pytest.mark.parametrize("M", [32, 512])
 @pytest.mark.parametrize("w_kind", ["prepared", "raw_il"])

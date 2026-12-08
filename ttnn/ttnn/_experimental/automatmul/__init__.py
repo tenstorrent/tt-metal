@@ -364,7 +364,7 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
             raise ValueError(f"weight must be [1, 1, K, N] or [K, N], got {list(weight.shape)}: a batched second "
                              "operand is ttnn.matmul's")
         host = ttnn.to_torch(weight).reshape(weight.shape[-2], weight.shape[-1])
-        wdt = weight.dtype if weight.dtype in _DTYPES else dtype
+        wdt = weight.dtype if (weight.dtype in _DTYPES or weight.dtype == ttnn.float32) else dtype
         return prepare_weight(device, host, dtype=wdt, math_fidelity=math_fidelity, transpose_b=transpose_b)
     if transpose_b:
         if isinstance(weight, (list, tuple)):
@@ -374,8 +374,22 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
         w = prepare_weight(device, weight, dtype=dtype, math_fidelity=math_fidelity, mesh_shard_dim=mesh_shard_dim)
         w.transposed = True
         return w
+    if dtype == ttnn.float32:
+        # NAT-4 / HRV: a float32 weight keeps its precision: the strip layout has no float32 tiles, so it is uploaded
+        # DRAM-interleaved in float32 and read in place tile by tile (the 1D / 2D programs' TensorAccessor read, as
+        # tt-metal's own programs read a float32 weight). Single device.
+        if nd > 1 or isinstance(weight, (list, tuple)):
+            raise ValueError("a float32 weight is prepared on one device (read in place, DRAM interleaved); for a mesh "
+                             "pass bfloat16 / bfloat8_b / bfloat4_b")
+        if weight.dim() != 2:
+            raise ValueError(f"weight must be [K, N], got {tuple(weight.shape)}")
+        if weight.shape[0] % 32:
+            raise ValueError(f"K = {weight.shape[0]} must be a multiple of 32")
+        W = ttnn.from_torch(weight.contiguous().float(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return AutoMatmulWeight(device, W, N_.automatmul_wrap_weight(W, fid), fid, ttnn.float32, _wrap_checks(W))
     if dtype not in _DTYPES:
-        raise ValueError(f"dtype must be bfloat16, bfloat8_b or bfloat4_b, got {dtype}")
+        raise ValueError(f"dtype must be bfloat16, bfloat8_b, bfloat4_b or float32, got {dtype}")
     if isinstance(weight, (list, tuple)):
         parts = [t.float() for t in weight]
     elif weight.dim() != 2:
