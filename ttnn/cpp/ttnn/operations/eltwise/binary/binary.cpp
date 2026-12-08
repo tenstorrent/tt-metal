@@ -1488,15 +1488,18 @@ namespace {
 // three normal factors of the same direction, so each partial product lies between a and the result: 2^(f + q0) and
 // 2^q1 (and 2^q2), with floor(s) = q0 + q1 (+ q2) and f = s - floor(s). Only the first is rounded; the others are
 // exact powers of two. Returns nothing where the fused kernel is used instead: a non-floating-point tensor,
-// activations, a non-finite s, or |s| of 254 or more, where every normal result saturates.
+// activations, a wider output, a non-finite s, or |s| of 254 or more, where every normal result saturates.
 std::optional<ttsl::SmallVector<float>> ldexp_scalar_multipliers(
     const Tensor& lhs,
     operations::unary::ScalarVariant rhs,
+    const DataType output_dtype,
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations) {
+    // A multiplier is packed in the input's format, so a float32 output from a narrower input takes the kernel, which
+    // reads the exponent as float32 and computes in float32.
     if (!tt::tt_metal::is_floating_point(lhs.dtype()) || !post_activations.empty() || !lhs_activations.empty() ||
-        !rhs_activations.empty()) {
+        !rhs_activations.empty() || (output_dtype == DataType::FLOAT32 && lhs.dtype() != DataType::FLOAT32)) {
         return std::nullopt;
     }
     const double s = std::visit([](auto value) { return static_cast<double>(value); }, rhs);
@@ -1520,14 +1523,6 @@ std::optional<ttsl::SmallVector<float>> ldexp_scalar_multipliers(
     return multipliers;
 }
 
-// A bfloat16 or block-float input widened to a float32 output would have its multiplier packed, and its partial
-// products kept, at the input's precision; the input is taken as float32 instead.
-Tensor ldexp_scalar_source(
-    const Tensor& lhs, const std::optional<const DataType>& output_dtype, const std::optional<Tensor>& output) {
-    const DataType target = output.has_value() ? output->dtype() : output_dtype.value_or(lhs.dtype());
-    return target == DataType::FLOAT32 && lhs.dtype() != DataType::FLOAT32 ? ttnn::typecast(lhs, DataType::FLOAT32)
-                                                                           : lhs;
-}
 }  // namespace
 
 Tensor ldexp(
@@ -1541,9 +1536,10 @@ Tensor ldexp(
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    const DataType result_dtype = output.has_value() ? output->dtype() : output_dtype.value_or(lhs.dtype());
     if (const auto multipliers =
-            ldexp_scalar_multipliers(lhs, rhs, post_activations, lhs_activations, rhs_activations)) {
-        Tensor scaled = ldexp_scalar_source(lhs, output_dtype, output);
+            ldexp_scalar_multipliers(lhs, rhs, result_dtype, post_activations, lhs_activations, rhs_activations)) {
+        Tensor scaled = lhs;
         for (size_t i = 0; i + 1 < multipliers->size(); ++i) {
             scaled = ttnn::multiply(
                 scaled,
@@ -1618,7 +1614,7 @@ Tensor ldexp_(
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
     if (const auto multipliers =
-            ldexp_scalar_multipliers(lhs, rhs, post_activations, lhs_activations, rhs_activations)) {
+            ldexp_scalar_multipliers(lhs, rhs, lhs.dtype(), post_activations, lhs_activations, rhs_activations)) {
         for (const float multiplier : *multipliers) {
             ttnn::multiply_(lhs, multiplier, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
         }
