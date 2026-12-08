@@ -1856,8 +1856,9 @@ class TestConfig:
         cache = os.environ.get("LLK_OBJ_CACHE")
         if not cache:
             if (
-                TestConfig.BUILD_MODE == BuildMode.PRODUCE
+                TestConfig.BUILD_MODE in (BuildMode.PRODUCE, BuildMode.DEFAULT)
                 and self.coverage_build == CoverageBuild.No
+                and os.environ.get("LLK_TRISC_REUSE") != "0"
             ):
                 self._compile_kernel_part_once(compile_command, source)
             else:
@@ -1920,6 +1921,10 @@ class TestConfig:
         Reached names come from the `-E -dD` unit outside build.h, followed through macros.
         Anything the split cannot attribute to one name stays in the key. A failed `-E`
         falls back to a plain compile.
+
+        Headers reached through `-I` are not in the key. This is safe only because the
+        artefacts directory is cleared at session start. A copied ELF keeps the debug info
+        of the variant that built it. Set LLK_TRISC_REUSE=0 to compile every variant.
         """
         variant_dir = TestConfig.ARTEFACTS_DIR / self.test_name / self.variant_id
         command = [
