@@ -11,7 +11,11 @@ reuse). The routed experts stay lazy: one expert is read when it is indexed.
 
 Device side: ``build_layer_cache`` writes the layer's tensorbins through the shared modules' own converters, under
 the same stems as ``TtPrefillBlock.build_ttnn_cache`` and placed for the stage mesh; ``layer_cache_complete`` checks
-them with the modules' own checks. What is cached is what the model's device path reads from a cache today:
+them with the runtime's own start-up check (``TtPrefillBlock.check_cache_complete`` given the config), so the build
+and the start-up cannot disagree. ``build_embedding_cache`` writes the token-embedding table a first stage loads.
+What is cached is what the model's device path reads from a cache today:
+
+    embed_weight                              TtParallelEmbedding (first stage)
 
     layer_{i}.attn_norm / ffn_norm            TtDistributedRmsNorm
     layer_{i}.mla.*  (+ mla_repl.*)           ttMLA: q_proj, the KV branch when the layer owns its KV, wkv_b1/2,
@@ -26,9 +30,11 @@ It differs from ``TtPrefillBlock.build_ttnn_cache`` in three ways, each because 
 * No TtMoe gate or shared-expert tensorbins: the MoE block takes the router and the shared expert from the checkpoint
   (``MistralLarge4Adapter.moe_block_nonrouted_weights``), as GLM-5.3's does, and the TtMoe gate cache needs a score
   correction bias this router does not have.
-* No indexer tensorbins: their device layout belongs to the item that implements the hidden-state indexer query
+* No indexer tensorbins yet: their device layout belongs to the item that implements the hidden-state indexer query
   (tt_metal_tracker-5nmd.2.9). Their host tensors, with the indexer's SSMax, are in the state dict under
-  ``TtIndexer``'s names. LeRoPE has no per-layer weight (``ML4Checkpoint.lerope_alpha`` is model-level).
+  ``TtIndexer``'s names. The start-up check already asks for them on every ``full`` indexer layer, so until the
+  build writes them ``layer_cache_complete`` is False for those layers and the runtime refuses the cache rather
+  than loading placeholders. LeRoPE has no per-layer weight (``ML4Checkpoint.lerope_alpha`` is model-level).
 """
 
 from __future__ import annotations
@@ -244,7 +250,12 @@ def build_layer_cache(
 
 
 def layer_cache_complete(cache_path: Path, layer_idx: int, mesh_device, hf_config, *, sp_axis: int = 0) -> bool:
-    """Whether every tensorbin ``build_layer_cache`` writes for the layer is in ``cache_path``, from one listing."""
+    """Whether the layer's cache is complete, from one listing: what the runtime's start-up check
+    (``TtPrefillBlock.check_cache_complete`` with the config) asks for, which is the one rule for this cache, plus the
+    ``mla_repl.*`` replicas ``build_layer_cache`` writes beside the TP-sharded wkv_b files."""
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+
     cache_path = Path(cache_path)
     if not cache_path.is_dir():
         return False
@@ -252,34 +263,43 @@ def layer_cache_complete(cache_path: Path, layer_idx: int, mesh_device, hf_confi
     flags = _mla_flags(hf_config, mesh_device, 1 - sp_axis)
     init_checker(cache_path)
     try:
-        return (
-            all(
-                TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.{n}")
-                for n in ("attn_norm", "ffn_norm")
-            )
-            # Every stem the converter writes for this layer, its flags derived from the config (direct Q, owns_kv,
-            # SSMax), so this check cannot drift from what the converter writes.
-            and all(
-                pattern_exists(f"{prefix}.mla.{name}*.tensorbin", "MLA")
-                for name in ttMLA.layer_weight_names(hf_config, layer_idx)
-            )
-            # ttMLA.check_cache_complete looks for the TP-sharded wkv_b files only; the replicas are written beside them.
-            and all(
-                pattern_exists(f"{prefix}.mla_repl.{name}*.tensorbin", "MLA")
-                for name in ("wkv_b1", "wkv_b2")
-                if flags[f"replicate_{name}"]
-            )
-            and (
-                TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn")
-                if layer_idx < hf_config.first_k_dense_replace
-                else TtRoutedExpert.check_cache_complete(
-                    cache_path,
-                    f"{prefix}.routed_expert",
-                    experts_per_chip(hf_config, tuple(mesh_device.shape)),
-                    ROUTED_EXPERT_WEIGHTS_DTYPE,
-                )
-            )
+        return TtPrefillBlock.check_cache_complete(
+            cache_path,
+            layer_idx,
+            layer_idx < hf_config.first_k_dense_replace,
+            experts_per_chip(hf_config, tuple(mesh_device.shape)),
+            model_cfg=MistralLarge4Config,
+            routed_expert_weights_dtype=ROUTED_EXPERT_WEIGHTS_DTYPE,
+            hf_config=hf_config,
+        ) and all(
+            pattern_exists(f"{prefix}.mla_repl.{name}*.tensorbin", "MLA")
+            for name in ("wkv_b1", "wkv_b2")
+            if flags[f"replicate_{name}"]
         )
+    finally:
+        report_and_clear()
+
+
+def build_embedding_cache(checkpoint: ML4Checkpoint, cache_path: Path, mesh_device, hf_config, *, sp_axis: int = 0):
+    """Write the token-embedding table's tensorbin (what a first stage loads, ``TtParallelEmbedding``) host-side."""
+    from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
+
+    weight = checkpoint.tensor("tok_embeddings.weight")
+    TtParallelEmbedding.build_ttnn_cache(
+        weight, hf_config.vocab_size, hf_config.hidden_size, mesh_device, Path(cache_path), tp_axis=1 - sp_axis
+    )
+
+
+def embedding_cache_complete(cache_path: Path) -> bool:
+    """Whether the embedding tensorbin is in ``cache_path`` (``TtParallelEmbedding.check_cache_complete``)."""
+    from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
+
+    cache_path = Path(cache_path)
+    if not cache_path.is_dir():
+        return False
+    init_checker(cache_path)
+    try:
+        return TtParallelEmbedding.check_cache_complete(cache_path)
     finally:
         report_and_clear()
 

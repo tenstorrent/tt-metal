@@ -67,6 +67,11 @@ class MistralLarge4Config:
     SCORE_FUNC = "softmax"
     # The router carries only `weight`; there is no auxiliary-loss-free correction bias.
     ROUTER_HAS_CORRECTION_BIAS = False
+    # The model's MoE is the MoE block alone (the adapter refuses MOE_IMPL=ttmoe): TtMoe's gate needs a correction
+    # bias this router does not have. The block reads the router and the shared expert from the checkpoint
+    # (adapter.moe_block_nonrouted_weights), so the weight cache holds a MoE layer's routed experts only, and the
+    # cache-completeness check (TtPrefillBlock.check_cache_complete) asks for nothing else.
+    MOE_BLOCK_ONLY = True
 
     # Model architecture
     NUM_LAYERS = 72  # num_hidden_layers

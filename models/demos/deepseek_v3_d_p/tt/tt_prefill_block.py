@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeM
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import (
     DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
     ROUTED_EXPERT_ACTIVATION_BY_NAME,
+    TtRoutedExpert,
 )
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import ACTIVATION_SILU
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
@@ -94,6 +95,7 @@ class TtPrefillBlock(LightweightModule):
         model_cfg: type | None = None,
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         kv_only: bool = False,
+        hf_config=None,
     ) -> bool:
         """Check if block cache is complete (norms + MLA + FFN/MoE; attn_norm + MLA KV branch when ``kv_only``).
 
@@ -105,8 +107,22 @@ class TtPrefillBlock(LightweightModule):
         as_tensor stamps it into the tensorbin filename, so the completeness check must pin the
         same value it will later request -- otherwise a stale cache at another dtype reports
         complete and the empty placeholder is loaded as the weights.
+
+        ``hf_config`` (the runtime passes it) adds what depends on the layer's place in the config's per-layer
+        schedules, as the converter derives it: no KV branch for a layer that attends to another layer's KV
+        (``ttMLA.owns_kv``), and the indexer tensorbins of a sparse layer that owns an indexer (``full``, not a
+        ``shared`` layer that reuses another's top-k). Without it neither is checked, as before.
+
+        A model whose MoE is the MoE block alone (``MOE_BLOCK_ONLY``) needs only its routed experts in the cache:
+        the block reads the router and the shared expert from the checkpoint.
         """
         prefix = f"layer_{layer_idx}"
+        owns_kv, has_indexer = True, False
+        if hf_config is not None:
+            from models.demos.deepseek_v3_d_p.tt.mla.indexer import indexer_layer_is_reused, resolve_has_indexer
+
+            owns_kv = ttMLA.owns_kv(hf_config, layer_idx)
+            has_indexer = resolve_has_indexer(hf_config) and not indexer_layer_is_reused(hf_config, layer_idx)
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False
@@ -121,6 +137,8 @@ class TtPrefillBlock(LightweightModule):
             # Mistral Large 4 states no q_lora (Q_LORA_RANK None); a config without the constant is a q_lora model.
             direct_q=getattr(model_cfg, "Q_LORA_RANK", 0) is None,
             ssmax=bool(getattr(model_cfg, "SSMAX_SCALING", False)),
+            owns_kv=owns_kv,
+            has_indexer=has_indexer and not kv_only,
         ):
             return False
         if kv_only:  # a kv_only block loads no FFN norm and no FFN/MoE
@@ -130,6 +148,11 @@ class TtPrefillBlock(LightweightModule):
 
         if is_dense:
             if not TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn"):
+                return False
+        elif getattr(model_cfg, "MOE_BLOCK_ONLY", False):
+            if not TtRoutedExpert.check_cache_complete(
+                cache_path, f"{prefix}.routed_expert", experts_per_chip, routed_expert_weights_dtype
+            ):
                 return False
         else:
             if not TtMoe.check_cache_complete(
