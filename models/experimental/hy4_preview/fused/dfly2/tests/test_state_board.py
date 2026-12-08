@@ -293,6 +293,10 @@ def build_serving(mesh_device, drafter=None, layers=None, split=None):
         kw["pool_frames"] = 16
     else:
         kw["pool_frames"] = "auto"
+        # at 78 layers the pool needs layers on one copy of the experts (HY4_PDM_SHARED, as test_board_engine.py)
+        shared = [int(v) for v in os.environ.get("HY4_PDM_SHARED", "").split(",") if v]
+        if shared:
+            kw["shared_layers"] = shared
     PrefillDecodeModel.on_decode_built = staticmethod(attach)  # (a plain function on the class would bind)
     try:
         pdm = PrefillDecodeModel(mesh_device, **kw)
