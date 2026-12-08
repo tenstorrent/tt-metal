@@ -164,3 +164,20 @@ Next step (the wake), in about 5 tool calls:
 5. result.json `done`, `no_push`, `cells` (export-R, export-S, reuse-pair, start-luma, sulphur-note), `message` =
    answer-draft.txt below its rule line with the <<...>> places filled, `followups`: the re-aimed proposal for the
    coordinator to read (not submitted). No new note to sulphur unless a row needs its input.
+
+## Run 5484 (22:17-22:40 PST 12-07): DONE, hand-off written
+- `rest1472.sh` ended 22:18 PST (`rest1472.end`: y=0 face=0 rows=0). Units never run stay named: y:S:c0, k:R:c0,
+  m:R:c1, m:S:c1, m:R:c6, m:S:c6.
+- Rows file `/home/smarton/fasth3/private/fast-vs-full/headturn/stream-export/ROWS-stream-export.txt`: block
+  "ADDED 22:25 PST 12-07" appended (nothing rewritten): (c) the latent-0 swap of R (frame 0 -6.13 = D -0.20 + V -0.85 +
+  latent 0 -3.30 + latents 1-6 -1.78, residue 0; frames 8, 16 lifted 0.52, 0.28; holding latent 0 = a step of about
+  2 grey levels, no repair), the face pairs (no still-camera seed, listed not graded) and the disk line; then the block
+  "STILL-CAMERA DIFFERENCE VIDEO" (`still/diff-ex4fl-s43-S-R-F-x8.mp4`, hedgehog seed 43, S | R | F, x8; frames 23, 119,
+  199 looked at: camera still in all three, wall sign text faint in S and R alike, fainter in F: agrees with the numbers).
+- `ttp note` "ROWS stream export R ..." sent 22:30 PST; `ttp obligation receipt o569` recorded 22:31 PST.
+- Answer: `answer-final.txt` = result.json `message` (corrects the draft: frame 0 is not pinned on streams; sharpen
+  0.5 and 0.25 both read; sulphur's decline of R in the verdict). `answer-draft.txt` marked superseded.
+- Not done, on purpose: no device job submitted (the proposal is a follow-up for the coordinator to read), no new
+  note to sulphur (no row needs its input), no Beanfield folder ever made (nothing to remove, no ledger entry),
+  no VBench. Ledger entry #8084 (data folder /home/smarton/fasth3/data/t1472, 391M) stays open until 12-14.
+- Nothing of this task runs: no detached job, no broker job.

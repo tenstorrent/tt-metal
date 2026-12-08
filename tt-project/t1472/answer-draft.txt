@@ -1,3 +1,6 @@
+SUPERSEDED 22:35 PST 12-07 (run 5484) by answer-final.txt, the text posted as result.json message. This draft's line
+"luma sharpen 0.25, frame 0 pinned" is wrong: the release does not pin frame 0 on streams; arms were read at sharpen 0.5 and 0.25.
+
 DRAFT of result.json "message" (run 5467, 21:50 PST 12-07). The wake fills the two <<...>> places from the rows and
 checks the scene and seed of the export job against NOTES.md Step 2-3 before it posts. Plain language, no AI tag.
 -----------------------------------------------------------------------------------------------------------------
