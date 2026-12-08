@@ -1,0 +1,45 @@
+# Testing CI changes with CI-testing secrets (`/ci-only`)
+
+Use this to run a change to `.github/` on real CI infrastructure, with the
+`CI-testing` environment's secrets, before it merges to `main`. Spec: DSCI-150.
+
+## How to use it
+
+1. Open a PR from a branch in `tenstorrent/tt-metal` into `main`. It may change
+   only files under `.github/`.
+2. Comment `/ci-only add` on the PR. You must be the PR author.
+3. The bot creates `ci-only/pr-<N>` at your PR's head commit as it was when you
+   commented. If you are not in `CI-Editors`, the add waits until a
+   `CI-Editors` member approves the run.
+4. Test by dispatching workflows on that branch:
+   `gh workflow run <workflow> --ref ci-only/pr-<N>`.
+   Runs started by `pull_request` never get the environment or its secrets.
+5. To test newer commits, comment `/ci-only remove`, then `/ci-only add` again.
+   The add re-runs every check on the new head.
+
+`ci-only/pr-<N>` has no PR of its own and is frozen: nobody, admins included,
+can push to it, update it or delete it. Your PR branch is never frozen.
+
+The branch is deleted when you run `/ci-only remove`, 7 days after it was added
+(with no warning), or when the PR closes. Merging follows the normal review.
+
+## Entry checks
+
+| # | Check | If it fails |
+| --- | --- | --- |
+| 1 | The comment author is the PR author | Rejected |
+| 2 | The PR is from this repository and targets `main` | Rejected |
+| 3 | Every path changed since the merge-base is under `.github/` | Rejected |
+| 4 | The PR author is in `CI-Editors` | Waits for a `CI-Editors` approval |
+
+## How it works
+
+- `.github/workflows/ci-only-entry.yaml` handles add, remove and PR close.
+- `.github/workflows/ci-only-expiry.yaml` deletes expired branches daily.
+- Both run only from `main`. The tenstorrent bot's token comes from Vault
+  (`.github/actions/ci-only-bot-token`), and the Vault role issues it only to
+  these two files on `main`.
+- Each branch's state lives in an external store
+  (`.github/scripts/ci-only/state.py`), never in PR comments.
+- The whole feature is off unless the repository variable `CI_ONLY_ENABLED`
+  is `true`.

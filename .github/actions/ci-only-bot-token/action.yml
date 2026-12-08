@@ -1,0 +1,65 @@
+name: CI-only bot token
+description: >-
+  Gets a short-lived tenstorrent GitHub bot token for the CI-only workflows
+  from Vault. The Vault role issues it only to ci-only-entry.yaml and
+  ci-only-expiry.yaml on main (DSCI-150), so a copy of this action or of those
+  workflows on any other branch gets nothing.
+
+inputs:
+  ts-client-id:
+    description: Tailscale OAuth client id for the Vault tailnet (vars.TS_VAULT_OSPO_CLIENT_ID)
+    required: true
+  ts-audience:
+    description: Tailscale workload-identity audience (vars.TS_VAULT_OSPO_AUDIENCE)
+    required: true
+
+outputs:
+  token:
+    description: The bot token, masked in logs
+    value: ${{ steps.vault.outputs.GH_TOKEN }}
+
+runs:
+  using: composite
+  steps:
+    # The cached Tailscale binary would come from a cache a branch can write
+    # to, and it runs as root, so it is never restored.
+    - name: Join tailnet
+      uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+      with:
+        oauth-client-id: ${{ inputs.ts-client-id }}
+        audience: ${{ inputs.ts-audience }}
+        tags: tag:tt-gha-vault-ospo
+        use-cache: "false"
+
+    - name: Wait for Vault
+      shell: bash
+      env:
+        VAULT_URL: https://vault-ospo.eng-svc.aws.tenstorrent.com
+      run: |
+        for attempt in 1 2 3 4 5 6; do
+          curl -fsS --max-time 5 "${VAULT_URL}/v1/sys/health?standbyok=true&uninitcode=204&sealedcode=204" >/dev/null && exit 0
+          sleep 2
+        done
+        echo "::error::Vault ${VAULT_URL} did not become reachable over Tailscale"
+        exit 1
+
+    # Role and secret path are the names requested from OSPO in DSCI-150.
+    - name: Get the bot token from Vault
+      id: vault
+      uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4.0.0
+      with:
+        url: https://vault-ospo.eng-svc.aws.tenstorrent.com
+        method: jwt
+        path: jwt-github
+        role: tenstorrent--tt-metal--ci-only
+        jwtGithubAudience: https://vault-ospo.eng-svc.aws.tenstorrent.com
+        exportEnv: false
+        secrets: |
+          github/token/tenstorrent--tt-metal--ci-only token | GH_TOKEN
+
+    - name: Check the bot token
+      if: ${{ steps.vault.outputs.GH_TOKEN == '' }}
+      shell: bash
+      run: |
+        echo "::error::Vault returned no CI-only bot token. The role is bound to ci-only-entry.yaml and ci-only-expiry.yaml on main only."
+        exit 1

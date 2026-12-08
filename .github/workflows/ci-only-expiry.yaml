@@ -1,0 +1,89 @@
+name: CI-only expiry
+
+# Deletes ci-only/pr-<N> branches 7 days after they were added (DSCI-150, R7),
+# with no advance warning, and deletes any ci-only/ branch that has no state
+# record. Runs daily, or by hand from main. Developer guide: .github/CI_ONLY.md.
+#
+# Like ci-only-entry.yaml, this file must stay uneditable: the Vault role that
+# issues the bot token is bound to it on main, so a copy dispatched on another
+# branch gets no token. It runs whether or not CI_ONLY_ENABLED is set, because
+# cleanup is always safe.
+
+on:
+  schedule:
+    - cron: "23 6 * * *" # daily, 06:23 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-only-expiry
+  cancel-in-progress: false
+
+env:
+  # Unset until the DSCI-150 state store exists; state.py then fails closed.
+  CI_ONLY_STATE_BACKEND: ${{ vars.CI_ONLY_STATE_BACKEND }}
+
+jobs:
+  expire:
+    if: github.repository == 'tenstorrent/tt-metal' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest # joins the tailnet; ubuntu-slim cannot
+    timeout-minutes: 20
+    permissions:
+      contents: read  # checkout of main
+      id-token: write # Tailscale and Vault login
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/ci-only-bot-token
+            .github/scripts/ci-only
+
+      - id: bot
+        uses: ./.github/actions/ci-only-bot-token
+        with:
+          ts-client-id: ${{ vars.TS_VAULT_OSPO_CLIENT_ID }}
+          ts-audience: ${{ vars.TS_VAULT_OSPO_AUDIENCE }}
+
+      - name: Delete branches added 7 or more days ago
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          expired="$(python3 .github/scripts/ci-only/state.py expired --days 7)"
+          status=0
+          for pr in $expired; do
+            bash .github/scripts/ci-only/teardown.sh "$pr" "it expired after 7 days" || status=1
+          done
+          exit "$status"
+
+      # A ci-only/ branch with no state record would never expire. Only the
+      # bot can create these branches, so one without a record is a failed
+      # add or a lost record. A store error leaves the branch alone.
+      - name: Delete ci-only/ branches with no state record
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          refs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/ci-only/" --jq '.[].ref')"
+          status=0
+          for ref in $refs; do
+            branch="${ref#refs/heads/}"
+            if ! [[ "$branch" =~ ^ci-only/pr-([0-9]+)$ ]]; then
+              echo "::warning::Unexpected branch ${branch}; only ci-only/pr-<N> is managed here"
+              continue
+            fi
+            pr="${BASH_REMATCH[1]}"
+            set +e
+            python3 .github/scripts/ci-only/state.py get --pr "$pr" >/dev/null
+            found=$?
+            set -e
+            case "$found" in
+              0) ;;
+              1) bash .github/scripts/ci-only/teardown.sh "$pr" "it had no state record" || status=1 ;;
+              *) echo "::error::State store error for ${branch}; left in place"; status=1 ;;
+            esac
+          done
+          exit "$status"
