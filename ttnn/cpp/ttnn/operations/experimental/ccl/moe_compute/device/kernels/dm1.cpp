@@ -103,6 +103,7 @@ void kernel_main() {
     const auto ring_core_id = get_arg_val<uint32_t>(argidx++);
     const auto ring_neighbor_physical_x = get_arg_val<uint32_t>(argidx++);
     const auto ring_neighbor_physical_y = get_arg_val<uint32_t>(argidx++);
+    MZ_TS("D1_ID", MZ_PACK(ring_core_id, (ring_neighbor_physical_x << 16) | ring_neighbor_physical_y));
     // LOCAL_OUTPUT: the final output and e_t addresses trail dm0's num_banks-entry shard_to_bank table.
     uint32_t local_output_addr = 0;
     uint32_t e_t_addr = 0;
@@ -265,6 +266,107 @@ void kernel_main() {
         NUM_CHUNKS_PER_EXPERT[expert_id] = moe_ring::detail::div_up(num_tokens, tokens_per_chunk);
     }
 
+    // MZ_FLAGS bit 10 (decoupled ring): dm1 forwards each in2 piece as soon as it arrives instead of after compute
+    // popped the previous ring token, and hands compute its tokens without blocking. Bit 11 (with bit 10) makes the
+    // ring bidirectional: slots 1..kFwd arrive from the upstream core, slots kFwd+1..num_cores-1 from the downstream
+    // core, so the longest chain is kFwd hops instead of num_cores - 1. Compute still consumes the slots in order
+    // 0..num_cores-1 (same accumulation order as the stock ring).
+    // The ring semaphore packs the counters (fields below): pieces received from upstream, pieces received from
+    // downstream, and credits = chunks a neighbour has finished reading. A core writes a neighbour's in2 slots for
+    // chunk c only after that neighbour's credit for chunk c - 1; the 1-page token CB gave that ordering before.
+    // No piece goes back to the core it came from, so every slot is written once per chunk.
+    constexpr bool mz_dec = (get_named_compile_time_arg_val("mz_flags") & 1024u) != 0;
+    constexpr bool mz_bidir = mz_dec && (get_named_compile_time_arg_val("mz_flags") & 2048u) != 0;
+    constexpr uint32_t kFwd = mz_bidir ? num_cores / 2 : num_cores - 1;  // slots delivered by the upstream core
+    constexpr uint32_t kBwd = num_cores - 1 - kFwd;                      // slots delivered by the downstream core
+    // Fields: [0, kFieldF) pieces from upstream, [kShiftB, +kFieldB) pieces from downstream, then credits from the
+    // downstream core (gate writes to it), then credits from the upstream core (top field, gates writes to it).
+    constexpr uint32_t kFieldF = mz_bidir ? 10 : 20;
+    constexpr uint32_t kFieldB = mz_bidir ? 10 : 0;
+    constexpr uint32_t kShiftB = kFieldF;
+    constexpr uint32_t kShiftCdn = kShiftB + kFieldB;
+    constexpr uint32_t kFieldC = mz_bidir ? 6 : 12;
+    constexpr uint32_t kShiftCup = mz_bidir ? kShiftCdn + kFieldC : 0;  // unused without backward sends
+    constexpr uint32_t kMaskF = (1u << kFieldF) - 1;
+    constexpr uint32_t kMaskB = (1u << (kFieldB == 0 ? 1 : kFieldB)) - 1;
+    constexpr uint32_t kMaskC = (1u << kFieldC) - 1;
+    uint32_t dec_total_chunks = 0;
+    for (uint32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
+        dec_total_chunks += NUM_CHUNKS_PER_EXPERT[expert_id];
+    }
+    // Every counter must stay inside its field; otherwise the stock ring runs (same decision on every core).
+    const bool dec_on =
+        mz_dec && dec_total_chunks * kFwd <= kMaskF && dec_total_chunks * kBwd <= kMaskB && dec_total_chunks <= kMaskC;
+    uint64_t dec_up_sem_noc_addr = 0, dec_up_base_noc_addr = 0;
+    if constexpr (mz_dec) {
+        constexpr uint32_t dec_num_banks = get_named_compile_time_arg_val("num_banks");
+        // Ring coordinates by ring position trail the bank table (and the local-output addresses).
+        const uint32_t dec_coord_args = 9 + dec_num_banks + (local_output ? 2 : 0);
+        const uint32_t up = (ring_core_id == 0) ? num_cores - 1 : ring_core_id - 1;
+        const uint32_t up_x = get_arg_val<uint32_t>(dec_coord_args + 2 * up);
+        const uint32_t up_y = get_arg_val<uint32_t>(dec_coord_args + 2 * up + 1);
+        dec_up_sem_noc_addr = get_noc_addr(up_x, up_y, semaphore_addr);
+        dec_up_base_noc_addr = get_noc_addr(up_x, up_y, local_base_addr);
+    }
+    volatile tt_l1_ptr uint32_t* dec_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(semaphore_addr);
+    uint32_t dec_chunk = 0;
+
+    // MZ_FLAGS bits 16..18 = J >= 2 (with bit 10, without bit 11): jump ring, every hop in the ring direction. A core
+    // sends its own piece to the J cores after it; a piece that lands in a slot that is a multiple of J goes on to the
+    // next J cores. The longest chain is ceil((num_cores - 1) / J) hops instead of num_cores - 1. Slot s still holds
+    // the piece of the core s positions upstream, so compute's order is unchanged.
+    // Semaphore fields, reset every chunk by this core: field d - 1 counts the pieces from the core d positions
+    // upstream (one sender per field, so they land in order: slots d, J + d, 2J + d, ...), the top field counts the
+    // credits of the J downstream cores.
+    constexpr uint32_t kJump = (get_named_compile_time_arg_val("mz_flags") >> 16) & 7u;
+    constexpr bool mz_jump = mz_dec && !mz_bidir && kJump >= 2;
+    constexpr uint32_t kJ = mz_jump ? kJump : 1u;
+    constexpr uint32_t kJLand = (num_cores - 2) / kJ + 1;  // forwarding slots k * J <= num_cores - 2 (k = 0: own piece)
+    constexpr uint32_t kJBits = [] {
+        uint32_t b = 1;
+        while ((1u << b) <= (kJLand > kJ ? kJLand : kJ)) {
+            ++b;
+        }
+        return b;
+    }();
+    constexpr uint32_t kJCreditShift = kJ * kJBits;
+    static_assert(!mz_jump || kJCreditShift + kJBits <= 32, "jump ring fields exceed the semaphore word");
+    static_assert(!mz_jump || kJ < num_cores, "jump distance must be below the ring size");
+    constexpr uint32_t kJFieldMask = (1u << kJBits) - 1;
+    // Arrivals of one chunk, packed like the fields: from distance d, the slots k * J + d <= num_cores - 1.
+    constexpr uint32_t kJArrivals = [] {
+        uint32_t packed = 0;
+        for (uint32_t d = 1; d <= kJ; ++d) {
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < kJLand; ++k) {
+                n += (k * kJ + d <= num_cores - 1) ? 1u : 0u;
+            }
+            packed += n << ((d - 1) * kJBits);
+        }
+        return packed;
+    }();
+    [[maybe_unused]] uint64_t jump_dst[kJ], jump_dn_sem[kJ], jump_up_sem[kJ], jump_own_sem = 0;
+    if constexpr (mz_jump) {
+        constexpr uint32_t j_num_banks = get_named_compile_time_arg_val("num_banks");
+        const uint32_t j_coord_args = 9 + j_num_banks + (local_output ? 2 : 0);
+        for (uint32_t d = 1; d <= kJ; ++d) {
+            const uint32_t dn = (ring_core_id + d) % num_cores;
+            const uint32_t up = (ring_core_id + num_cores - d) % num_cores;
+            const uint32_t dn_x = get_arg_val<uint32_t>(j_coord_args + 2 * dn);
+            const uint32_t dn_y = get_arg_val<uint32_t>(j_coord_args + 2 * dn + 1);
+            jump_dst[d - 1] = get_noc_addr(dn_x, dn_y, local_base_addr);
+            jump_dn_sem[d - 1] = get_noc_addr(dn_x, dn_y, semaphore_addr);
+            jump_up_sem[d - 1] = get_noc_addr(
+                get_arg_val<uint32_t>(j_coord_args + 2 * up),
+                get_arg_val<uint32_t>(j_coord_args + 2 * up + 1),
+                semaphore_addr);
+        }
+        jump_own_sem = get_noc_addr(
+            get_arg_val<uint32_t>(j_coord_args + 2 * ring_core_id),
+            get_arg_val<uint32_t>(j_coord_args + 2 * ring_core_id + 1),
+            semaphore_addr);
+    }
+
     // Tilize core we signal to that tilize cores can send another chunk of tiles
     // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address
     uint64_t matmul_chunk_available_semaphore_noc_addr = get_noc_addr(
@@ -419,9 +521,156 @@ void kernel_main() {
                 cb_w2c_rdy.push_back(1);
             }
 
+            static_assert(
+                !mz_dec || Cfg::num_a2a_iters == 1 || (get_named_compile_time_arg_val("mz_flags") & 1u) != 0,
+                "decoupled ring rotates the pieces once per chunk");
+            if (mz_jump && !mz_ag && dec_on) {
+                // Same send as below: data, then the counter increment behind it on the same NoC and VC.
+                auto send =
+                    [&](uint64_t dst_base, uint64_t dst_sem, uint32_t src_slot, uint32_t dst_slot, uint32_t inc) {
+                        const uint32_t src = LOCAL_BUFFER_OFFSET[src_slot];
+                        const uint32_t dst = LOCAL_BUFFER_OFFSET[dst_slot];
+                        uint32_t off = 0;
+                        if constexpr (a2a_full_packets > 0) {
+                            noc_async_write_one_packet_set_state</*posted=*/true>(
+                                dst_base, a2a_full_packet_size, /*noc=*/1, vchannel);
+                            for (uint32_t pkt = 0; pkt < a2a_full_packets; ++pkt) {
+                                noc_async_write_one_packet_with_state</*posted=*/true>(src + off, dst + off);
+                                off += a2a_full_packet_size;
+                            }
+                        }
+                        if constexpr (a2a_remainder_tiles > 0) {
+                            noc_async_write_one_packet_set_state</*posted=*/true>(
+                                dst_base, a2a_remainder_size, /*noc=*/1, vchannel);
+                            noc_async_write_one_packet_with_state</*posted=*/true>(src + off, dst + off);
+                        }
+                        noc_semaphore_inc</*posted=*/true>(dst_sem, inc, /*noc_id=*/1, vchannel);
+                    };
+                mz_a = MZ_WALL();
+                if (dec_chunk > 0) {
+                    // The J downstream cores finished reading the previous chunk's slots.
+                    while (((*dec_sem_ptr >> kJCreditShift) & kJFieldMask) < kJ) {
+                        invalidate_l1_cache();
+                    }
+                    noc_semaphore_inc(jump_own_sem, 0u - (kJ << kJCreditShift), /*noc_id=*/1, vchannel);
+                    noc_async_atomic_barrier(1);
+                }
+                // land: next forwarding slot index (slot land * J); tok / td / tidx: next slot handed to compute, the
+                // distance it comes from and its rank among that sender's pieces.
+                uint32_t land = 0, tok = 0, td = 1, tidx = 1;
+                while (land < kJLand || tok < num_cores) {
+                    invalidate_l1_cache();
+                    const uint32_t v = *dec_sem_ptr;
+                    if (land < kJLand && (land == 0 || ((v >> ((kJ - 1) * kJBits)) & kJFieldMask) >= land)) {
+                        const uint32_t s = land * kJ;
+                        for (uint32_t d = 1; d <= kJ && s + d <= num_cores - 1; ++d) {
+                            send(jump_dst[d - 1], jump_dn_sem[d - 1], s, s + d, 1u << ((d - 1) * kJBits));
+                        }
+                        ++land;
+                    }
+                    while (tok < num_cores && cb_w2c_rdy.pages_reservable_at_back(1)) {
+                        if (tok > 0 && ((v >> ((td - 1) * kJBits)) & kJFieldMask) < tidx) {
+                            break;
+                        }
+                        cb_w2c_rdy.reserve_back(1);
+                        cb_w2c_rdy.push_back(1);
+                        if (tok > 0 && ++td > kJ) {
+                            td = 1;
+                            ++tidx;
+                        }
+                        ++tok;
+                    }
+                }
+                noc1_obj.async_writes_flushed<NocOptions::POSTED>();
+                // Every piece of this chunk has landed (compute holds the last token): clear the arrival fields.
+                noc_semaphore_inc(jump_own_sem, 0u - kJArrivals, /*noc_id=*/1, vchannel);
+                noc_async_atomic_barrier(1);
+                mz_ringw += MZ_WALL() - mz_a;
+                if constexpr ((get_named_compile_time_arg_val("mz_flags") & 2u) == 0) {
+                    for (uint32_t i = 1; i < Cfg::num_a2a_iters; ++i) {
+                        for (uint32_t t = 0; t < num_cores; ++t) {
+                            cb_w2c_rdy.reserve_back(1);
+                            cb_w2c_rdy.push_back(1);
+                        }
+                    }
+                }
+            } else if (!mz_ag && dec_on) {
+                // Sends piece `src_slot` to slot `dst_slot` of a neighbour, then bumps one of its counters; the
+                // increment travels behind the data on the same NoC and VC.
+                auto send =
+                    [&](uint64_t dst_base, uint64_t dst_sem, uint32_t src_slot, uint32_t dst_slot, uint32_t inc) {
+                        const uint32_t src = LOCAL_BUFFER_OFFSET[src_slot];
+                        const uint32_t dst = LOCAL_BUFFER_OFFSET[dst_slot];
+                        uint32_t off = 0;
+                        if constexpr (a2a_full_packets > 0) {
+                            noc_async_write_one_packet_set_state</*posted=*/true>(
+                                dst_base, a2a_full_packet_size, /*noc=*/1, vchannel);
+                            for (uint32_t pkt = 0; pkt < a2a_full_packets; ++pkt) {
+                                noc_async_write_one_packet_with_state</*posted=*/true>(src + off, dst + off);
+                                off += a2a_full_packet_size;
+                            }
+                        }
+                        if constexpr (a2a_remainder_tiles > 0) {
+                            noc_async_write_one_packet_set_state</*posted=*/true>(
+                                dst_base, a2a_remainder_size, /*noc=*/1, vchannel);
+                            noc_async_write_one_packet_with_state</*posted=*/true>(src + off, dst + off);
+                        }
+                        noc_semaphore_inc</*posted=*/true>(dst_sem, inc, /*noc_id=*/1, vchannel);
+                    };
+                const uint32_t base_f = dec_chunk * kFwd;
+                const uint32_t base_b = dec_chunk * kBwd;
+                mz_a = MZ_WALL();
+                if (dec_chunk > 0) {
+                    uint32_t v;
+                    do {
+                        invalidate_l1_cache();
+                        v = *dec_sem_ptr;
+                    } while (((v >> kShiftCdn) & kMaskC) < dec_chunk ||
+                             (kBwd > 0 && ((v >> kShiftCup) & kMaskC) < dec_chunk));
+                }
+                // sf: next forward send (slot sf -> downstream slot sf + 1); sb: next backward send (own slot 0, then
+                // slot num_cores - sb, to upstream slot num_cores - 1 - sb); tok: next slot handed to compute.
+                uint32_t sf = 0, sb = 0, tok = 0;
+                while (sf < kFwd || sb < kBwd || tok < num_cores) {
+                    invalidate_l1_cache();
+                    const uint32_t v = *dec_sem_ptr;
+                    const uint32_t got_f = (v & kMaskF) - base_f;
+                    const uint32_t got_b = kBwd > 0 ? ((v >> kShiftB) & kMaskB) - base_b : 0;
+                    if (sf < kFwd && sf <= got_f) {
+                        send(neighbor_base_addr, neighbor_semaphore_noc_addr, sf, sf + 1, 1u);
+                        ++sf;
+                    }
+                    if (sb < kBwd && sb <= got_b) {
+                        send(
+                            dec_up_base_noc_addr,
+                            dec_up_sem_noc_addr,
+                            sb == 0 ? 0 : num_cores - sb,
+                            num_cores - 1 - sb,
+                            1u << kShiftB);
+                        ++sb;
+                    }
+                    while (tok < num_cores && (tok <= kFwd ? tok <= got_f : num_cores - tok <= got_b) &&
+                           cb_w2c_rdy.pages_reservable_at_back(1)) {
+                        cb_w2c_rdy.reserve_back(1);
+                        cb_w2c_rdy.push_back(1);
+                        ++tok;
+                    }
+                }
+                noc1_obj.async_writes_flushed<NocOptions::POSTED>();
+                mz_ringw += MZ_WALL() - mz_a;
+                if constexpr ((get_named_compile_time_arg_val("mz_flags") & 2u) == 0) {
+                    for (uint32_t i = 1; i < Cfg::num_a2a_iters; ++i) {
+                        for (uint32_t t = 0; t < num_cores; ++t) {
+                            cb_w2c_rdy.reserve_back(1);
+                            cb_w2c_rdy.push_back(1);
+                        }
+                    }
+                }
+            }
+
             // Take the data in cb_s2c_in2 and send it to the next core in the ring
             // Ring synchronization: all cores participate regardless of whether they had CB work
-            for (uint32_t i = 0; i < (mz_ag ? 0u : Cfg::num_a2a_iters); ++i) {
+            for (uint32_t i = 0; i < ((mz_ag || dec_on) ? 0u : Cfg::num_a2a_iters); ++i) {
                 for (uint32_t step = 0; step < num_a2a_steps_per_iter; ++step) {
                     // MZ_FLAGS bit 0 (experiment): the in2 pieces rotate around the ring ONCE per chunk (iteration 0);
                     // later W2 iterations reuse the pieces already stored in the in2 buffer (tokens only, no ring wait
@@ -507,6 +756,25 @@ void kernel_main() {
             mz_a = MZ_WALL();
             cb_c2s_out.wait_front(num_w0_w1_tiles_h);
             MZ_TS("D1_OUT", MZ_WALL() - mz_a);
+            if (dec_on) {
+                // Compute has packed this chunk's W2 output, so it no longer reads the in2 slots: credit the
+                // neighbours that write them.
+                if (mz_jump) {
+                    if (++dec_chunk < dec_total_chunks) {
+                        for (uint32_t d = 0; d < kJ; ++d) {
+                            noc_semaphore_inc</*posted=*/true>(
+                                jump_up_sem[d], 1u << kJCreditShift, /*noc_id=*/1, vchannel);
+                        }
+                    }
+                } else if (++dec_chunk < dec_total_chunks) {
+                    noc_semaphore_inc</*posted=*/true>(dec_up_sem_noc_addr, 1u << kShiftCdn, /*noc_id=*/1, vchannel);
+                    if constexpr (kBwd > 0) {
+                        noc_semaphore_inc</*posted=*/true>(
+                            neighbor_semaphore_noc_addr, 1u << kShiftCup, /*noc_id=*/1, vchannel);
+                    }
+                    noc1_obj.async_writes_flushed<NocOptions::POSTED>();
+                }
+            }
 
             const uint32_t source_base_l1_addr = cb_c2s_out.get_read_ptr();
             [[maybe_unused]] const uint32_t elts_per_page = source_width_tiles * tile_width;
