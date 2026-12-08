@@ -9,7 +9,7 @@ ROOT=/home/smarton/fasth3/tt-metal; S=/home/smarton/fasth3/data/t1437/state; mkd
 BOX=yyz2-d26u02; W="t1437 waits on the Mystic reference render on $BOX"
 # WRUN: the run whose detached watcher (job watch1437b) is live. $S/since: ISO time of the driver's last restart on the box; FAILED and YIELD
 # rows older than it are history, and the stall clock starts there (the guard's row reads "YIELD:", with a colon).
-WRUN=5386; SINCE=$(cat "$S/since" 2>/dev/null || echo 0)
+WRUN=5407; SINCE=$(cat "$S/since" 2>/dev/null || echo 0)
 if [ "${1:-render}" = twins ]; then
   W="$W and on the device twins (blx04 broker)"
   "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/5201/twins1437" > /dev/null 2>&1; t=$?

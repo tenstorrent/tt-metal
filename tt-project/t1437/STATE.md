@@ -93,7 +93,8 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
 1. When FINAL is there: read the crops and diff videos of the three clips by eye, then the rows (pair.json too),
    post `ROWS mystic-ref` with the verdict by RULE.txt (L1, L2; L3 a row only) naming hardware, seed, frames, size
    and what is not known; reconcile forwards x seconds + decode; the model-card lines (CARD.txt).
-2. Clean the box (rm -rf /home/smarton/fasth3-ref1437), close machine change 7800, `ttp obligation receipt o569`.
+2. Clean the box (the undo command of machine change 7800: the folder is /mnt/raid/smarton/fasth3-ref1437 since run
+   5407, with a symlink at /home/smarton/fasth3-ref1437 and a log beside it), close 7800, `ttp obligation receipt o569`.
 
 ## Run 5404 (standard wake, 19:14-19:25 PST 12-07): third stop in forward 8, nothing restarted
 - 19:12:01 PST the guard stopped driver 3318288 at once: process 3492505, the broker's own
@@ -108,3 +109,26 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   (write job/stop) and keeps the at-once stop for a serving worker or a chip opened by anything but the broker; then
   restart from forward 7 (move the folder under /mnt/raid/smarton with a symlink first, as noted above), start a
   watcher, wait about 80 minutes.
+
+## Run 5407 (deep wake, 19:16-19:35 PST 12-07): guard changed, folder moved, forward 8 restarted 19:21 PST
+- Decision: the box broker's fabric check (`/opt/tt-device-broker/validator/*/run_cluster_validation`, matched by its
+  full path) is no serving worker and no tray test. guard1437.sh now only holds the driver from starting a new piece
+  while it runs (job/stop marked `[guard-validator]`, withdrawn when the check is gone for 60 s). Anything else over
+  6 GB or with a chip open still stops the driver at once; our scoring stays left out. Simulated on blx04 in a temp
+  folder: validator -> driver kept, stop written and withdrawn; an ltx_server worker -> driver stopped, YIELD row.
+- Box look 19:16 PST: no process over 6 GB, no chip open, no docker, Quad's row `free` (4 min old), occupancy free,
+  the machine list names the box.
+- bfmove1437.sh (new; run detached on the box, log /mnt/raid/smarton/fasth3-ref1437.move.log): stopped the old guard
+  3317244 by its pid, copied the folder to /mnt/raid/smarton/fasth3-ref1437 (49 s; 65,022 files, names and sizes
+  equal, ref/ compared byte for byte), left a symlink at /home/smarton/fasth3-ref1437, did the pre-start look, started
+  guard 3837227 and driver 3837300. run.log: forwards 1-7 replayed from disk, forward 8 computing since 19:21:00 PST.
+  Machine change 7800 edited (new folder, new undo command). state/since = 2026-12-08T03:19:56Z; the old WAKE is
+  state/WAKE.5404-yield3.
+- Watcher: job watch1437b of run 5407 (probe1437.sh WRUN=5407), alive 19:23 PST.
+- Estimate, not a measurement: forward 8 ends about 20:31-20:38 PST (4,200-4,600 s), then the decode (time not
+  known), encode, copy and rows: FINAL about 21:05, conservative 21:45 PST.
+- If the wake reads WAKE with a YIELD again: read the row; if the box is free (bfcheck1437.sh, Quad's row), write
+  state/since (`date -u +%FT%TZ`), move state/WAKE aside, run on the box
+  `setsid nohup bash /home/smarton/fasth3-ref1437/code/bfmove1437.sh > /dev/null 2>&1 < /dev/null &` (safe to run
+  twice: it skips the move, does the look, starts guard and driver; its log's last line starts MOVE-), then start the
+  watcher again as job watch1437b and set WRUN in probe1437.sh to that run.
