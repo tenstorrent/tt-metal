@@ -181,14 +181,14 @@ so no readiness handshake), delivered by the writer on NoC1 (one send per panel)
 is path-gated: one block per core, `num_blocks_n > 1`, panel ≤ 256 KiB, ≥ 1 MiB of A re-reads removed. The blocking
 key counts A once per block-row. Device-ns, DRAM path → multicast, in one session:
 
-| Shape | Before | After |
-|---|---|---|
-| decode target | 32.3 µs | **16.9 µs** (16.7–17.1; SOL 12.3, 1.37×; target 16.0) |
-| wide-N | 109.2 µs | 93.5–94.6 µs (SOL 65.5) |
-| prefill^T | 66.1 µs | 22.3 µs |
-| prefill aligned | 67.3 µs | 22.6 µs |
-| decode 1024² | 11.9 µs | 7.7 µs |
-| decode 3072×1024 | 32.3 µs | 21.7 µs |
+| Shape            | Before   | After                                                 |
+|------------------|----------|-------------------------------------------------------|
+| decode target    | 32.3 µs  | **16.9 µs** (16.7–17.1; SOL 12.3, 1.37×; target 16.0) |
+| wide-N           | 109.2 µs | 93.5–94.6 µs (SOL 65.5)                               |
+| prefill^T        | 66.1 µs  | 22.3 µs                                               |
+| prefill aligned  | 67.3 µs  | 22.6 µs                                               |
+| decode 1024²     | 11.9 µs  | 7.7 µs                                                |
+| decode 3072×1024 | 32.3 µs  | 21.7 µs                                               |
 
 Guard set unchanged (small shapes are gated off; multi-wave and fp32 long-K are absent by structure). Golden
 `ta=False` slice 18/18. The bottleneck now is the B DRAM stream alone: decode equals its B-only floor (17.0 µs with
@@ -264,10 +264,10 @@ multicast composes per (block-row, K slice).
 
 Device-ns, R4 → R5 (same session):
 
-| Shape | R4 | R5 | SOL | R5 / SOL |
-|---|---|---|---|---|
-| (1,1024)@w(1024,1024)^T | 7.7 µs | 7.3–7.4 µs | 4.1 µs | 1.8× |
-| (1,3072)@w(1024,3072)^T | 21.7 µs | 17.4–17.9 µs | 12.3 µs | 1.43× |
+| Shape                   | R4      | R5           | SOL     | R5 / SOL |
+|-------------------------|---------|--------------|---------|----------|
+| (1,1024)@w(1024,1024)^T | 7.7 µs  | 7.3–7.4 µs   | 4.1 µs  | 1.8×     |
+| (1,3072)@w(1024,3072)^T | 21.7 µs | 17.4–17.9 µs | 12.3 µs | 1.43×    |
 
 Also faster: the (15,1000)@w(50,1000)^T guard (5.7 → 3.6 µs), (32,4096)@(4096,32) (15.7 → 5.2 µs) and
 (64,8192)@(8192,512) (84.5 → 46.8 µs). Accuracy is identical to whole-K, the precision baseline passes, the
@@ -328,3 +328,127 @@ HiFi4 FPU rate), then the output burst (2.5 µs). Decode is B-DRAM-bound (14 of 
 Next: per-window A delivery without per-round barriers, or several injectors per group. Either lets compute follow
 the panel; est. prefill ≈ 19 µs, the B stream plus the tail. Not done here: it needs a new multicast data-ready mode
 or topology (a scheme change to R3's channel), not a cheap lamp.
+
+### [~] Refinement 7 — bias: F.linear / addmm with a row bias (both dtypes)
+
+**Goal**: add `True` to `SUPPORTED["bias"]`: `aten_mm(a, b, transpose_a=..., transpose_b=..., bias=bias)` returns
+op(A) @ op(B) + bias, where `bias` is a device tensor of A's dtype, TILE, DRAM interleaved, logical shape `(N,)` or
+`(1, N)`, added to every row of every batch. The contract (validate, `_check_bias`, the `bias` axis) is in place;
+the kernels do not read a bias yet.
+- **Why**: torch-tt on ttnn sends nn.Linear with a bias (and addmm) to stock `ttnn.linear` today, because aten_mm has
+  no bias. In SDXL's UNet step that is 71 ms of 351 ms of device time (312 Linear-with-bias calls), in its CLIP text
+  encoders 16.7 ms; ViT, BGE-M3 (XLM-RoBERTa) and Whisper have the same Linear-with-bias layers.
+- **Numerics**: add the bias to the float32 accumulator in DEST after the last K step, before the single pack (one
+  rounding of the biased result, as torch's addmm rounds once): never as a separate pass over the packed output,
+  and never per K window or per split-K partial (split-K: once, in the combine).
+- **Data movement**: the reader loads the bias tiles of a block's N range once per block (a row tile: row 0 of the
+  stored tile holds the values; the other rows of a 1-D bias tile are padding and may hold anything) and keeps
+  them for every M tile of the block; the broadcast over rows happens in compute (a row-broadcast add into DEST).
+- **Engines**: every regime: bf16_out2d_dram / bf16_out2d_mcast, bf16_splitk_combine, fp32_sfpu_rank1 and
+  fp32_split_k. The float32 engine adds in its SFPU epilogue at float32 accuracy.
+- **Performance conformance**: bias=True costs at most +3% device time over bias=False on the decode target
+  `(1,1024) @ w(3072,1024)^T` and on `(4096,640) @ w(640,640)^T` (SDXL's attention projection), bfloat16; and it is
+  faster than stock `ttnn.linear(x, w, bias=b)` on that SDXL shape (measure both).
+
+**Done when**: every `bias=True` golden cell passes (both dtypes, both transposes, both alignments, single and
+batched B: 24 cells), the `bias=False` cells are unchanged, `supported_fail = 0`, `xpass_drift = 0`; the garbage
+K-padding test (`test_aten_mm_garbage_padding.py`) still passes, and an acceptance test with a 1-D bias whose padding
+rows hold garbage (finite and NaN) passes; the performance conformance above holds.
+
+**Outcome**: partial. The bias landed on every regime. The perf conformance against stock is unmet on SDXL; that gap
+is the base op's schedule, filed as Refinement 7b.
+
+Landed:
+- `SUPPORTED["bias"] = [False, True]`, one dispatch.
+- Reader: row 0 of the block's bias tiles, read with its first K window.
+- bf16: DEST preload (`dest_resident_block`) or the `add_bias_bcast_rows` helper in the downcast.
+- float32: `sfpu_add_bcast_row` on the accumulators in DEST before the single pack.
+- Only the core that finishes a block adds it: never a split-K / stream-K peer.
+
+Tests:
+- Golden bias slice 32/32, which covers all 24 `bias=True` cells and the bias loose case.
+- `test_aten_mm_bias.py` 74/74, including garbage (7.0 / NaN) bias padding on every regime and both spellings.
+- `test_aten_mm_garbage_padding.py` 128/128.
+
+Accuracy:
+- bf16: rel RMS 1.6-1.76e-3, the bias-free level.
+- float32: 1.3-1.5e-7.
+
+Bias overhead (device ns, bias=False → bias=True):
+
+| Shape                        | bias=False | bias=True | Delta                            |
+|------------------------------|------------|-----------|----------------------------------|
+| decode, mean of 5            | 15.76      | 15.53     | −1.5%                            |
+| SDXL (4096,640)@w(640,640)^T | 128.1      | 128.3     | +0.2% (stable no-multicast lens) |
+| SDXL, default path           | —          | —         | inside its ±10–25% noise         |
+| prefill                      | —          | —         | +0.2%                            |
+| (1024)^3                     | —          | —         | −2.4%                            |
+| float32                      | —          | —         | +1..3%                           |
+
+Not met: SDXL with the bias is 69–76 µs (HiFi2 / HiFi4) against stock `ttnn.linear(x, w, bias=b)` at 56–61 µs.
+What binds:
+- B is re-read by 22 block-rows: 17.6 of 28 MB of DRAM traffic.
+- One A injector per block-row. Its reads queue behind that stream, and its sends straggle up to 84 µs.
+- An unoverlapped 5.2 MB output store adds ~16 µs.
+
+Tried and rejected:
+- 12×2 blocks: 66–86 µs.
+- One injector per panel slice (parked knob `A_MCAST_MULTI_INJECTOR`): 94–127 µs.
+- No A multicast: 128 µs.
+
+Next: Refinement 7b.
+
+### [x] Refinement 7b — SDXL tall-M linears: B channel along block-columns (2D multicast) to beat stock ttnn.linear
+
+**Type**: perf
+
+**Goal**: the Refinement 7 conformance left open. SDXL's attention projection `(4096,640) @ w(640,640)^T + bias`
+(bf16) must run faster than stock `ttnn.linear(x, w, bias=b)` at the same compute config, at both the default and
+HiFi4 + fp32 accumulation. Measured in R7 (110 cores):
+- aten_mm: 69–76 µs, swinging ±10–25% run to run.
+- Stock: 56–61 µs.
+- Floor of the current shape: compute alone is 27 µs (HiFi4, 12×2 blocks).
+
+This is the class of SDXL's UNet linears with a bias (312 calls, 71 of 351 ms). No SUPPORTED change.
+
+**Lever** (scheme change, ⭐⭐⭐): a B channel along block-columns, next to the existing A channel along block-rows.
+- Map block (m, n) to core (x = n, y = m) of a grid-aligned sub-grid, so that block-rows and block-columns are single
+  multicast rectangles. For SDXL, 12×2 blocks on 10×11 cores.
+- Each B column panel (Kt × bn tiles, 80 KiB at 12×2) is read once by its column's injector and multicast into
+  resident single-use slots, as the A panel is (Flag channels, no handshake).
+- DRAM traffic drops from 28 MB to 11.2 MB. That also stops the A injectors' DRAM reads from queueing behind 110
+  B streams; their sends are where the variance and the 84 µs stragglers come from.
+- Then overlap the output store, which is +16 µs when unoverlapped. With both panels resident, a core can finish its
+  block in M halves, or per sub-block row DEST-resident, and drain finished rows while the rest computes.
+
+**Verifier notes**: compose with the R3 A channel (prefill / decode keep their 1-D groups when the 2D map does not
+apply), the R1 K-pad fill (on the B injector's panel), transpose_b (stored-page order), and the R7 bias (the bias stays
+a per-block reader load). The L1 budget at 12×2 is A 480 KiB + B 80 KiB + partial 96 KiB + out 48 KiB.
+
+**Done when**: SDXL `(4096,640)@w(640,640)^T` + bias measures below stock `ttnn.linear` at the default and the HiFi4 +
+fp32 configs, the golden suite stays green, and there is no regression on the R3 guard set or the decode / prefill
+targets.
+
+**Outcome**: landed (regime `bf16_out2d_mcast2d`). SDXL `(4096,640)@w(640,640)^T` + bias is 34.0–34.7 µs at HiFi2 and
+39.3–39.4 µs at HiFi4 (the op's default), against stock 58.6–59.5 / 60.3–61.2 µs (56.8–57.1 at stock's own default);
+R7 was 68–73 / 72–99 µs. It runs block (m, n) on core (m, n) of the 11×10 grid (12×2 blocks):
+- B channel along block-columns (reader, NoC0) next to the A channel (writer, NoC1); injectors on the diagonal.
+- The A panel is read by the injector's reader on NoC0 (2 slices ahead), multicast by its writer.
+- Both panels resident whole-K; A in subblock-row slices, multiplied chunk by chunk with the whole K in DEST
+  (`panel_rows_block`), so no fp32 block accumulator.
+
+The same map now also covers SDXL's `(1024,1280)@w(1280,1280)^T` (90 → 39 µs HiFi2, stock 72),
+`(4096,640)@w(2560,640)^T` (345 → 100 µs HiFi2, 375 → 129 HiFi4, stock 172 / 198) and `(1024)^3` (49 → 28 µs). Decode,
+prefill, float32 and the R3 guard set are unchanged.
+
+What binds now: at HiFi2 the A delivery (11 injectors at ~30 GB/s each, last slice ~18.5 µs) and the output store after
+it; at HiFi4 B's arrival (~5.6 µs) plus compute (26.6 µs, 55 ns per tile product, ~4 µs over the FPU rate in chunk
+inits, packs and the bias pass).
+
+Next, and why not here:
+- Overlap the store with the A delivery without the two competing for DRAM (an early drain measured +4.7 µs), e.g. by
+  storing only after the core's own A slice has been sent.
+- Spread the A reads over more cores on NoC0. One injector per slice was slower on NoC1 and was not rebuilt on the
+  reader.
+- `(4096,2560)@w(640,2560)^T` (K = 2560, 406 / 435 µs vs stock 216 / 227) needs K-streamed panels with a per-window
+  handshake: a whole-K A panel is 1.9 MiB. That is a different scheme.

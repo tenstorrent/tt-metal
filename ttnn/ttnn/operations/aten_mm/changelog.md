@@ -26,13 +26,13 @@
 
 #### Verifier perf baseline (Blackhole, DEVICE KERNEL DURATION, median of 5 after warm-up)
 
-| Shape (logical), bf16 | Cores | Measured | SOL (weight @ 512 GB/s) | Gap |
-|-----------------------|-------|----------|-------------------------|-----|
-| (1,1024) @ w(3072,1024)^T: decode target* | 96 | 32.7 µs | 12.3 µs | 2.66× (target ≤ 16.0 µs) |
-| (1,1024) @ w(1024,1024)^T* | 32 | 11.8 µs | 4.1 µs | 2.9× |
-| (1,3072) @ w(1024,3072)^T* | 32 | 32.4 µs | 12.3 µs | 2.6× |
-| (128,1024) @ w(3072,1024)^T: prefill* | 96 | 65.8 µs | 12.3 µs | 5.3× |
-| (1,1024) @ w(16384,1024)^T: wide-N loose case* | 103 | 109.8 µs | 65.5 µs | 1.68× |
+| Shape (logical), bf16                          | Cores | Measured | SOL (weight @ 512 GB/s) | Gap                      |
+|------------------------------------------------|-------|----------|-------------------------|--------------------------|
+| (1,1024) @ w(3072,1024)^T: decode target*      | 96    | 32.7 µs  | 12.3 µs                 | 2.66× (target ≤ 16.0 µs) |
+| (1,1024) @ w(1024,1024)^T*                     | 32    | 11.8 µs  | 4.1 µs                  | 2.9×                     |
+| (1,3072) @ w(1024,3072)^T*                     | 32    | 32.4 µs  | 12.3 µs                 | 2.6×                     |
+| (128,1024) @ w(3072,1024)^T: prefill*          | 96    | 65.8 µs  | 12.3 µs                 | 5.3×                     |
+| (1,1024) @ w(16384,1024)^T: wide-N loose case* | 103   | 109.8 µs | 65.5 µs                 | 1.68×                    |
 
 \* transpose_b / M=1 cells, measured with SUPPORTED widened in-process only (they enter SUPPORTED in Refinement 1).
 
@@ -55,13 +55,13 @@ row's L1) and one `noc_async_write_barrier` at the end, instead of a full barrie
 
 `tests/ttnn/unit_tests/operations/aten_mm/test_aten_mm_perf.py`, non-transposed B (transpose_b is R1).
 
-| Shape (A @ B) | Block, cores, windows | DRAM tiles (scheme) | Kernel ns | Aggregate DRAM GB/s |
-|---------------|-----------------------|---------------------|-----------|---------------------|
-| (128,1024) @ (1024,3072) prefill | 2×2, 96, 4×8 | 12672 (26.0 MB) | 66 977 | 387 |
-| (32,1024) @ (1024,3072) | 1×1, 96, 4×8 | 6240 (12.8 MB) | 34 183 | 374 |
-| (32,1024) @ (1024,1024) | 1×1, 32, 4×8 | 2080 (4.3 MB) | 12 500 | 341 |
-| (4096,512) @ (512,4096) multi-wave | 4×13, 110 (3 waves), 3×6 | 102400 (209.7 MB) | 543 919 | 386 |
-| (1024,1024) @ (1024,1024) | 1×11, 96, 4×8 | 36864 (75.5 MB) | 188 740 | 400 |
+| Shape (A @ B)                      | Block, cores, windows    | DRAM tiles (scheme) | Kernel ns | Aggregate DRAM GB/s |
+|------------------------------------|--------------------------|---------------------|-----------|---------------------|
+| (128,1024) @ (1024,3072) prefill   | 2×2, 96, 4×8             | 12672 (26.0 MB)     | 66 977    | 387                 |
+| (32,1024) @ (1024,3072)            | 1×1, 96, 4×8             | 6240 (12.8 MB)      | 34 183    | 374                 |
+| (32,1024) @ (1024,1024)            | 1×1, 32, 4×8             | 2080 (4.3 MB)       | 12 500    | 341                 |
+| (4096,512) @ (512,4096) multi-wave | 4×13, 110 (3 waves), 3×6 | 102400 (209.7 MB)   | 543 919   | 386                 |
+| (1024,1024) @ (1024,1024)          | 1×11, 96, 4×8            | 36864 (75.5 MB)     | 188 740   | 400                 |
 
 Classification: **DRAM-bandwidth-bound on every shape.** Aggregate DRAM throughput is flat at
 340–400 GB/s while the busiest core's compute load varies 5× (218–1068 ns per tile-matmul), so time
@@ -120,10 +120,10 @@ Lamp findings so far:
 
 #### Measured (Blackhole, `--profile`, DEVICE KERNEL DURATION, one fresh run per variant, default config)
 
-| Shape (logical), bf16 | Cores | No fill (ablation) | RISC-store fill (v1) | Face-granular fill (shipped) | Aligned twin |
-|-----------------------|-------|--------------------|----------------------|------------------------------|--------------|
-| (128,1000) @ w(3072,1000)^T (Kt=32, 4 windows) | 96 | 66.2 µs | 70.7 µs | 66.8 µs | K=1024: 66.2 µs |
-| (2048,40) @ (40,2048) (Kt=2, 6×7 blocks) | 110 | 41.2 µs | 51.6 µs | **38.8 µs** | K=64: 40.5 µs |
+| Shape (logical), bf16                          | Cores | No fill (ablation) | RISC-store fill (v1) | Face-granular fill (shipped) | Aligned twin    |
+|------------------------------------------------|-------|--------------------|----------------------|------------------------------|-----------------|
+| (128,1000) @ w(3072,1000)^T (Kt=32, 4 windows) | 96    | 66.2 µs            | 70.7 µs              | 66.8 µs                      | K=1024: 66.2 µs |
+| (2048,40) @ (40,2048) (Kt=2, 6×7 blocks)       | 110   | 41.2 µs            | 51.6 µs              | **38.8 µs**                  | K=64: 40.5 µs   |
 
 The short-K shape is faster than with no fill at all: the all-padding faces are never read from DRAM.
 
@@ -186,12 +186,12 @@ the selection's fewest-waves-first order picks the fastest.
 
 #### Measured: float32 vs bfloat16 (Blackhole, `--profile`, DEVICE KERNEL DURATION, one fresh run per variant)
 
-| Shape (logical) | fp32 cores, block | fp32 first light | fp32 shipped | bf16 (same run set) | fp32 / bf16 |
-|-----------------|-------------------|------------------|--------------|---------------------|-------------|
-| decode (1,1024) @ w(3072,1024)^T | 96, 1×1 | 360 µs | **296 µs** | 32.5 µs | 9.1× |
-| prefill (128,1024) @ w(3072,1024)^T | 96, 1×4 | 933 µs | **458 µs** | 65.5 µs | 7.0× |
-| attention (16,128,64) @ (16,64,128) | 64, 1×4 | 54 µs | **32 µs** | 5.1 µs (R1) | 6.3× |
-| long-K (64,4096) @ (4096,64) (golden loose) | 4, 1×1 | 1340 µs | **1083 µs** | — | — |
+| Shape (logical)                             | fp32 cores, block | fp32 first light | fp32 shipped | bf16 (same run set) | fp32 / bf16 |
+|---------------------------------------------|-------------------|------------------|--------------|---------------------|-------------|
+| decode (1,1024) @ w(3072,1024)^T            | 96, 1×1           | 360 µs           | **296 µs**   | 32.5 µs             | 9.1×        |
+| prefill (128,1024) @ w(3072,1024)^T         | 96, 1×4           | 933 µs           | **458 µs**   | 65.5 µs             | 7.0×        |
+| attention (16,128,64) @ (16,64,128)         | 64, 1×4           | 54 µs            | **32 µs**    | 5.1 µs (R1)         | 6.3×        |
+| long-K (64,4096) @ (4096,64) (golden loose) | 4, 1×1            | 1340 µs          | **1083 µs**  | —                   | —           |
 
 Per-kernel price (prefill, forced blockings, µs per 32×32×32 tile product): single (bn=1) 8.8, pair (bn=2) 4.7,
 pair + single (bn=3) 6.0, quad (bn=4) 3.5. bf16 perf shapes unchanged by this refinement (prefill 67.4 µs, decode
@@ -256,21 +256,21 @@ RISC (lw/sw pairs instead of build-and-store, est. −30% on the single-tile pat
 
 #### Measured (Blackhole 11×10, `--profile`, DEVICE KERNEL DURATION, one fresh run per arm, same session)
 
-| Shape (logical) | Cores | DRAM path (A_MCAST off) | A multicast | SOL (weight @ 512 GB/s) |
-|-----------------|-------|-------------------------|-------------|-------------------------|
-| **decode (1,1024) @ w(3072,1024)^T** (R3 target) | 96 | 32.3 µs | **16.9 µs** (16.7–17.1 over 4 runs) | 12.3 µs (1.37×; target 16.0) |
-| wide-N (1,1024) @ w(16384,1024)^T (loose) | 103 | 109.2 µs | **93.5–94.6 µs** | 65.5 µs (1.44×) |
-| prefill (128,1024) @ w(3072,1024)^T | 96 | 66.1 µs (2×2) | **22.3 µs** (4×1) | 12.3 µs |
-| decode (1,1024) @ w(1024,1024)^T | 32 | 11.9 µs | 7.7 µs | 4.1 µs |
-| decode (1,3072) @ w(1024,3072)^T | 32 | 32.3 µs | 21.7 µs | 12.3 µs |
-| guard: prefill aligned (128,1024)@(1024,3072) | 96 | 67.3 µs | 22.6 µs | — |
-| guard: (15,1000) @ w(50,1000)^T | 2 | 5.8 µs | 5.7 µs (gated off) | — |
-| guard: batched (16,128,64)@(16,64,128) | 64 | 5.4 µs | 5.3 µs (gated off) | — |
-| guard: fp32 (64,4096)@(4096,64) | 4 | 1083.0 µs | 1083.0 µs (panel > cap) | — |
-| guard: multi-wave (4096,512)@(512,4096) | 110 | 549.0 µs | 532.9 µs (absent; same kernels, noise) | — |
-| P0: (32,1024)@(1024,3072) / (32,1024)@(1024,1024) | 96 / 32 | 33.9 / 12.3 µs | 17.9 / 7.9 µs | — |
-| P0: (1024,1024)@(1024,1024) | 96 | 188.4 µs | 176.3 µs | — |
-| fp32 decode / prefill / attention | 96 / 96 / 64 | 296.4 / 476.1 / 32.0 µs | 283.4 / 448.1 / 31.6 µs | — |
+| Shape (logical)                                   | Cores        | DRAM path (A_MCAST off) | A multicast                            | SOL (weight @ 512 GB/s)      |
+|---------------------------------------------------|--------------|-------------------------|----------------------------------------|------------------------------|
+| **decode (1,1024) @ w(3072,1024)^T** (R3 target)  | 96           | 32.3 µs                 | **16.9 µs** (16.7–17.1 over 4 runs)    | 12.3 µs (1.37×; target 16.0) |
+| wide-N (1,1024) @ w(16384,1024)^T (loose)         | 103          | 109.2 µs                | **93.5–94.6 µs**                       | 65.5 µs (1.44×)              |
+| prefill (128,1024) @ w(3072,1024)^T               | 96           | 66.1 µs (2×2)           | **22.3 µs** (4×1)                      | 12.3 µs                      |
+| decode (1,1024) @ w(1024,1024)^T                  | 32           | 11.9 µs                 | 7.7 µs                                 | 4.1 µs                       |
+| decode (1,3072) @ w(1024,3072)^T                  | 32           | 32.3 µs                 | 21.7 µs                                | 12.3 µs                      |
+| guard: prefill aligned (128,1024)@(1024,3072)     | 96           | 67.3 µs                 | 22.6 µs                                | —                            |
+| guard: (15,1000) @ w(50,1000)^T                   | 2            | 5.8 µs                  | 5.7 µs (gated off)                     | —                            |
+| guard: batched (16,128,64)@(16,64,128)            | 64           | 5.4 µs                  | 5.3 µs (gated off)                     | —                            |
+| guard: fp32 (64,4096)@(4096,64)                   | 4            | 1083.0 µs               | 1083.0 µs (panel > cap)                | —                            |
+| guard: multi-wave (4096,512)@(512,4096)           | 110          | 549.0 µs                | 532.9 µs (absent; same kernels, noise) | —                            |
+| P0: (32,1024)@(1024,3072) / (32,1024)@(1024,1024) | 96 / 32      | 33.9 / 12.3 µs          | 17.9 / 7.9 µs                          | —                            |
+| P0: (1024,1024)@(1024,1024)                       | 96           | 188.4 µs                | 176.3 µs                               | —                            |
+| fp32 decode / prefill / attention                 | 96 / 96 / 64 | 296.4 / 476.1 / 32.0 µs | 283.4 / 448.1 / 31.6 µs                | —                            |
 
 What binds now: the B stream alone. Decode sits on the B-only floor (17.0 µs measured with A's reads stubbed): 6.29 MB
 in ~16 µs on the readers, ~400 GB/s, 78% of the 512 GB/s peak. Each core keeps one 8-tile B window in flight behind
@@ -313,16 +313,16 @@ decode: its 4×1 block does 4× the tile-matmuls per core. Refinement 6 classifi
     is expected to be 30/30. I did not run the full suite myself.
 - **Perf** (Blackhole, `--profile`, DEVICE KERNEL DURATION, one session, `test_aten_mm_perf_r4.py`):
 
-  | Shape (logical) | Cores | ta0 | ta1 | ta1 / ta0 |
-  |-----------------|-------|-----|-----|-----------|
-  | decode (1,1024)@w(3072,1024)^T (R3 target, A multicast) | 96 | 17.1 µs | 17.1 µs | 1.00 |
-  | prefill (128,1024)@w(3072,1024)^T (4×1, multicast) | 96 | 22.4 µs | 25.4 µs | 1.13 |
-  | guard: prefill aligned (128,1024)@(1024,3072) | 96 | 22.2 µs | 25.5 µs | 1.15 |
-  | guard: (15,1000)@w(50,1000)^T | 2 | 5.8 µs | 6.0 µs | 1.03 |
-  | guard: batched (16,128,64)@(16,64,128) | 64 | 5.4 µs | 5.7 µs | 1.04 |
-  | guard: fp32 (64,4096)@(4096,64) | 4 | 1083.0 µs | 1149.6 µs | 1.06 |
-  | guard: multi-wave (4096,512)@(512,4096) | 110 | 533.0 µs | 548.1 µs | 1.03 |
-  | fp32 decode / prefill / attention | 96 / 96 / 64 | 282.8 / 448.5 / 31.7 µs | 317.9 / 476.4 / 34.2 µs | 1.12 / 1.06 / 1.08 |
+  | Shape (logical)                                         | Cores        | ta0                     | ta1                     | ta1 / ta0          |
+  |---------------------------------------------------------|--------------|-------------------------|-------------------------|--------------------|
+  | decode (1,1024)@w(3072,1024)^T (R3 target, A multicast) | 96           | 17.1 µs                 | 17.1 µs                 | 1.00               |
+  | prefill (128,1024)@w(3072,1024)^T (4×1, multicast)      | 96           | 22.4 µs                 | 25.4 µs                 | 1.13               |
+  | guard: prefill aligned (128,1024)@(1024,3072)           | 96           | 22.2 µs                 | 25.5 µs                 | 1.15               |
+  | guard: (15,1000)@w(50,1000)^T                           | 2            | 5.8 µs                  | 6.0 µs                  | 1.03               |
+  | guard: batched (16,128,64)@(16,64,128)                  | 64           | 5.4 µs                  | 5.7 µs                  | 1.04               |
+  | guard: fp32 (64,4096)@(4096,64)                         | 4            | 1083.0 µs               | 1149.6 µs               | 1.06               |
+  | guard: multi-wave (4096,512)@(512,4096)                 | 110          | 533.0 µs                | 548.1 µs                | 1.03               |
+  | fp32 decode / prefill / attention                       | 96 / 96 / 64 | 282.8 / 448.5 / 31.7 µs | 317.9 / 476.4 / 34.2 µs | 1.12 / 1.06 / 1.08 |
 
   - The ta0 column matches the R3 / R2 numbers, so there is no regression.
   - bf16 ta1 costs one unpack + pack per A tile per block. At decode, that hides under the B DRAM stream: the transpose
@@ -377,15 +377,15 @@ decode: its 4×1 block does 4× the tile-matmuls per core. Refinement 6 classifi
 - **Measured** (Blackhole 11×10, `--profile`, DEVICE KERNEL DURATION, `test_aten_mm_perf_r5.py`; whole-K = `SPLIT_K`
   off on the same build; baseline = the R4 code, measured at the start of this session):
 
-  | Shape (bf16, logical) | R4 baseline | whole-K arm | **split-K** | SOL (weight @ 512 GB/s) | gap |
-  |-----------------------|-------------|-------------|-------------|-------------------------|-----|
-  | **(1,1024) @ w(1024,1024)^T** (target) | 7.7 µs / 32 cores | 7.7 | **7.3–7.4 µs** / 96 (Gk 3) | 4.1 µs | 1.8× |
-  | **(1,3072) @ w(1024,3072)^T** (target) | 21.7 µs / 32 | 21.8 | **17.4–17.9 µs** / 96 (Gk 3) | 12.3 µs | 1.43× |
-  | (32,1024) @ (1024,1024) (P0) | 7.8 / 32 | 7.8 | 7.3 / 96 | — | — |
-  | guard (15,1000) @ w(50,1000)^T | 5.7 / 2 | 6.1 | **3.6** / 8 (Gk 4) | — | — |
-  | (2,15,1024) @ w(512,1024)^T | — | 8.7 / 32 | 7.6 / 96 | — | — |
-  | (32,4096) @ (4096,32) (split-K pin) | — | 15.7 / 1 | **5.2** / 16 (Gk 16) | — | — |
-  | (64,8192) @ (8192,512) (precision long-K) | — | 84.5 / 32 | **46.8** / 96 | — | — |
+  | Shape (bf16, logical)                     | R4 baseline       | whole-K arm | **split-K**                  | SOL (weight @ 512 GB/s) | gap   |
+  |-------------------------------------------|-------------------|-------------|------------------------------|-------------------------|-------|
+  | **(1,1024) @ w(1024,1024)^T** (target)    | 7.7 µs / 32 cores | 7.7         | **7.3–7.4 µs** / 96 (Gk 3)   | 4.1 µs                  | 1.8×  |
+  | **(1,3072) @ w(1024,3072)^T** (target)    | 21.7 µs / 32      | 21.8        | **17.4–17.9 µs** / 96 (Gk 3) | 12.3 µs                 | 1.43× |
+  | (32,1024) @ (1024,1024) (P0)              | 7.8 / 32          | 7.8         | 7.3 / 96                     | —                       | —     |
+  | guard (15,1000) @ w(50,1000)^T            | 5.7 / 2           | 6.1         | **3.6** / 8 (Gk 4)           | —                       | —     |
+  | (2,15,1024) @ w(512,1024)^T               | —                 | 8.7 / 32    | 7.6 / 96                     | —                       | —     |
+  | (32,4096) @ (4096,32) (split-K pin)       | —                 | 15.7 / 1    | **5.2** / 16 (Gk 16)         | —                       | —     |
+  | (64,8192) @ (8192,512) (precision long-K) | —                 | 84.5 / 32   | **46.8** / 96                | —                       | —     |
 
   Non-split shapes, same session, before → after:
   - R3 decode target 17.4 → 17.1–17.4 µs.
@@ -397,10 +397,10 @@ decode: its 4×1 block does 4× the tile-matmuls per core. Refinement 6 classifi
 - **Bottleneck now** (cumulative ablation on the split-K arm: full → −peer rendezvous → −A delivery → −B stream →
   −store → −compute):
 
-  | Shape | full | −peer | −A | −B | −store | −compute (sync floor) |
-  |-------|------|-------|----|----|--------|-----------------------|
-  | decode 1024² | 7.4 | 6.4 | 6.6 | 2.0 | 1.7 | 1.1 µs |
-  | decode 3072×1024 | 17.4 | 16.8 | 16.4 | 3.0 | 2.6 | 1.2 µs |
+  | Shape            | full | −peer | −A   | −B  | −store | −compute (sync floor) |
+  |------------------|------|-------|------|-----|--------|-----------------------|
+  | decode 1024²     | 7.4  | 6.4   | 6.6  | 2.0 | 1.7    | 1.1 µs                |
+  | decode 3072×1024 | 17.4 | 16.8  | 16.4 | 3.0 | 2.6    | 1.2 µs                |
 
   - Both targets are DRAM-bound. The B stream takes ≈ 4.6 µs (2.1 MB, ≈ 456 GB/s) and ≈ 13.4 µs (6.29 MB,
     ≈ 470 GB/s): about 90% of the 512 GB/s peak, against ~290–340 GB/s on 32 cores before.
@@ -495,33 +495,33 @@ decode: its 4×1 block does 4× the tile-matmuls per core. Refinement 6 classifi
 - **Measured** (Blackhole 11×10, `--profile`, DEVICE KERNEL DURATION, `test_aten_mm_perf_r6.py`, one session; the
   `r5` arm sets every R6 knob to its pre-R6 value on the same build):
 
-  | Shape (bf16 unless noted) | R5 config | **R6 shipped** | |
-  |---------------------------|-----------|----------------|---|
-  | **prefill (128,1024)@w(3072,1024)^T** (target) | 22.2 µs | **20.6 µs** | −7% |
-  | **decode (1,1024)@w(3072,1024)^T** (R3 target) | 17.2 | 17.1 | = |
-  | decode (1,1024)@w(1024,1024)^T (R5 target) | 7.4 | 7.4 | = |
-  | decode (1,3072)@w(1024,3072)^T (R5 target) | 17.4 | 17.5 | = |
-  | wide-N (1,1024)@w(16384,1024)^T | 93.5 | 86.3 | −8% |
-  | guard: prefill aligned (128,1024)@(1024,3072) | 22.7 | 20.6 | −9% |
-  | guard: (15,1000)@w(50,1000)^T | 4.2 | 4.2 | = |
-  | guard: batched (16,128,64)@(16,64,128) | 5.4 | 5.3 | = |
-  | guard: fp32 (64,4096)@(4096,64) | 1084.6 | 1083.0 | = |
-  | guard: multi-wave (4096,512)@(512,4096) | 540.3 | 462.3 | −14% (4×13 → 8×8) |
-  | P0 (1024,1024)@(1024,1024) | 176.6 | 58.7 | 3.0× (1×11 → 4×3) |
-  | fp32 decode (1,1024)@w(3072,1024)^T | 282.4 | 284.4 | = |
-  | (128,1024)@(1024,4096) | 87.7 | 28.2 | 3.1× (1×5 → 4×2) |
-  | (512,1024)@(1024,2048) | 95.1 | 53.3 | 1.8× (2×5 → 4×3; 50–57 µs across runs) |
-  | (2048,1024)@(1024,1024) | 174.0 | 119.2 | 1.46× (5×4 → 4×6) |
-  | (1024,1024)@(1024,3072) | 210.0 | 168.7 | 1.24× (3×10 → 4×8) |
-  | (64,1024)@(1024,4096) | 45.6 | 24.4 | 1.87× (1×3 → 2×2) |
-  | (256,256)@(256,4096) | 28.4 | 19.7 | 1.44× (2×5 → 8×2) |
+  | Shape (bf16 unless noted)                      | R5 config | **R6 shipped** |                                        |
+  |------------------------------------------------|-----------|----------------|----------------------------------------|
+  | **prefill (128,1024)@w(3072,1024)^T** (target) | 22.2 µs   | **20.6 µs**    | −7%                                    |
+  | **decode (1,1024)@w(3072,1024)^T** (R3 target) | 17.2      | 17.1           | =                                      |
+  | decode (1,1024)@w(1024,1024)^T (R5 target)     | 7.4       | 7.4            | =                                      |
+  | decode (1,3072)@w(1024,3072)^T (R5 target)     | 17.4      | 17.5           | =                                      |
+  | wide-N (1,1024)@w(16384,1024)^T                | 93.5      | 86.3           | −8%                                    |
+  | guard: prefill aligned (128,1024)@(1024,3072)  | 22.7      | 20.6           | −9%                                    |
+  | guard: (15,1000)@w(50,1000)^T                  | 4.2       | 4.2            | =                                      |
+  | guard: batched (16,128,64)@(16,64,128)         | 5.4       | 5.3            | =                                      |
+  | guard: fp32 (64,4096)@(4096,64)                | 1084.6    | 1083.0         | =                                      |
+  | guard: multi-wave (4096,512)@(512,4096)        | 540.3     | 462.3          | −14% (4×13 → 8×8)                      |
+  | P0 (1024,1024)@(1024,1024)                     | 176.6     | 58.7           | 3.0× (1×11 → 4×3)                      |
+  | fp32 decode (1,1024)@w(3072,1024)^T            | 282.4     | 284.4          | =                                      |
+  | (128,1024)@(1024,4096)                         | 87.7      | 28.2           | 3.1× (1×5 → 4×2)                       |
+  | (512,1024)@(1024,2048)                         | 95.1      | 53.3           | 1.8× (2×5 → 4×3; 50–57 µs across runs) |
+  | (2048,1024)@(1024,1024)                        | 174.0     | 119.2          | 1.46× (5×4 → 4×6)                      |
+  | (1024,1024)@(1024,3072)                        | 210.0     | 168.7          | 1.24× (3×10 → 4×8)                     |
+  | (64,1024)@(1024,4096)                          | 45.6      | 24.4           | 1.87× (1×3 → 2×2)                      |
+  | (256,256)@(256,4096)                           | 28.4      | 19.7           | 1.44× (2×5 → 8×2)                      |
 
 - **Bottleneck now** (cumulative ablation on the shipped config: full → −A delivery → −B → −store → −compute):
 
-  | Shape | full | −A | −B | −store | −compute (floor) | solo −B | solo −compute | A delivery alone |
-  |-------|------|----|----|--------|------------------|---------|---------------|------------------|
-  | prefill | 20.6 | 19.4 | 10.2 | 7.7 | 2.0 µs | 20.3 | 18.1 | 13.7 |
-  | decode (R3 target) | 17.0 | 17.2 | 3.2 | 2.5 | 1.3 µs | 6.4 | 16.7 | 4.6 |
+  | Shape              | full | −A   | −B   | −store | −compute (floor) | solo −B | solo −compute | A delivery alone |
+  |--------------------|------|------|------|--------|------------------|---------|---------------|------------------|
+  | prefill            | 20.6 | 19.4 | 10.2 | 7.7    | 2.0 µs           | 20.3    | 18.1          | 13.7             |
+  | decode (R3 target) | 17.0 | 17.2 | 3.2  | 2.5    | 1.3 µs           | 6.4     | 16.7          | 4.6              |
 
   - **Prefill**, as the prompt asks: it is neither DRAM-bound nor compute-bound. Its B stream (6.29 MB, ~13.6 µs) is
     now fully hidden: removing B alone saves 0.3 µs. The wall is a serial chain: the A K-panel delivery (one
@@ -584,15 +584,15 @@ decode: its 4×1 block does 4× the tile-matmuls per core. Refinement 6 classifi
 ### Measured breakdown (start of round)
 Cumulative + single-stage ablation (stub the payload, keep the sync), us:
 
-| cell | base | rank-1 sweep stubbed | all compute stubbed | compute + B stubbed | notes |
-|---|---|---|---|---|---|
-| fp32 decode (1,1024)@(1024,3072) | 286 | 35.9 | 35.9 | 8.5 | 87% rank-1; M = 1: 31 of 32 swept rows are padding |
-| fp32 prefill (128,1024)@(1024,3072) | 454 | 143.8 | 130.5 | 14.4 | rank-1 ~310 us; hidden B floor ~116 us (1x4 blocks read B 4x) |
-| fp32 attention (16,128,64)@(16,64,128) | 32.7 | 12.6 | 10.2 | 6.2 | |
-| fp32 long-K (64,4096)@(4096,64) | 1092 | 32 | 21 | 13.9 | 4 of 110 cores busy |
-| bf16 prefill tb1 | 20.7 | — | 18.2 | 16.1 | peel C,B then A: 16.1 -> 4.7 (A delivery ~11.4 serial); peel A,B,store: 19.2/10.3/7.8 |
-| bf16 wide-N tb1 | 87.1 | — | 84.6 | 8.0 | B alone stubbed 15.6; reader_block 25 us (row 10) .. 83 us (row 3): NoC0 row gradient |
-| bf16 decode tb1 | 17.4 | — | 16.7 | 5.6 | B stubbed 6.6; ~90% of DRAM peak |
+| cell                                   | base | rank-1 sweep stubbed | all compute stubbed | compute + B stubbed | notes                                                                                 |
+|----------------------------------------|------|----------------------|---------------------|---------------------|---------------------------------------------------------------------------------------|
+| fp32 decode (1,1024)@(1024,3072)       | 286  | 35.9                 | 35.9                | 8.5                 | 87% rank-1; M = 1: 31 of 32 swept rows are padding                                    |
+| fp32 prefill (128,1024)@(1024,3072)    | 454  | 143.8                | 130.5               | 14.4                | rank-1 ~310 us; hidden B floor ~116 us (1x4 blocks read B 4x)                         |
+| fp32 attention (16,128,64)@(16,64,128) | 32.7 | 12.6                 | 10.2                | 6.2                 |                                                                                       |
+| fp32 long-K (64,4096)@(4096,64)        | 1092 | 32                   | 21                  | 13.9                | 4 of 110 cores busy                                                                   |
+| bf16 prefill tb1                       | 20.7 | —                    | 18.2                | 16.1                | peel C,B then A: 16.1 -> 4.7 (A delivery ~11.4 serial); peel A,B,store: 19.2/10.3/7.8 |
+| bf16 wide-N tb1                        | 87.1 | —                    | 84.6                | 8.0                 | B alone stubbed 15.6; reader_block 25 us (row 10) .. 83 us (row 3): NoC0 row gradient |
+| bf16 decode tb1                        | 17.4 | —                    | 16.7                | 5.6                 | B stubbed 6.6; ~90% of DRAM peak                                                      |
 
 Ranked by measured headroom (gated by hand: the NoC-estimator CLI is not built here, so DRAM peak 512 GB/s / NoC
 port 64 B/cycle; SFPU MAD roofline 0.76 us per 32x32x32 tile product):
@@ -608,16 +608,16 @@ Re-measured after graduations 1-2 (the round shifted the critical path): fp32 pr
 345 -> 263 us): start-up starvation, floated as idea #8 in wave 3.
 
 ### Portfolio and verdicts
-| # | idea (dir under `perf_experiments/`) | wave | verdict | focus before -> after (isolated) | outcome |
-|---|---|---|---|---|---|
-| 1 | `fp32_rank1_throughput`: unrolled k sweep + A look-ahead, 3-row single splat, SFPLOADMACRO quad | 1 | WIN | per tile product quad 2.69 -> 1.72, pair 3.97 -> 3.04, single 8.21 -> 5.62 us (bench); prefill 454 -> 346 | graduated |
-| 2 | `fp32_valid_rows`: sweep only the A tile's valid rows (exact tails) | 1 | WIN | fp32 decode 287.6 -> 40.3 (coarse tails 59.6); non-aligned M 1.8-2.2x; aligned M flat | graduated via #4 |
-| 3 | `fp32_split_k`: K split for under-filled fp32 grids, tree combine | 1 | WIN | long-K 1092 -> 34.3; (32,4096)@(4096,32) 45x; (15,1000)@w(50,1000)^T 19x | graduated via #4 |
-| 4 | `fp32_compose`: #2 + #3 on #1, row-aware joint plan | 2 | WIN | decode 204 -> 38.6-39.3 (bit-exact); long-K 746 -> 29.0 | graduated |
-| 5 | `bf16_wide_n_noc_balance`: 1/3 of B on NoC1 | 2 | WIN | wide-N 86.73 -> 76.71; decode -5..-9%; (1024)^3 -14% | graduated via #7 |
-| 6 | `bf16_a_multi_injector`: sliced A multicast + transpose-once | 2 | WIN | prefill ta1 -21%, ta0 -4.5..-6.2% | graduated via #7 |
-| 7 | `bf16_compose`: #5 + #6 as one data-movement path | 3 | WIN | prefill 21.0/20.7/25.7/25.6 -> 19.4/19.4/20.4/19.7; wide-N 86.7 -> 76.1 | graduated |
-| 8 | `fp32_prefill_b_startup`: K window / ring / B share | 3 | WIN | prefill 343 -> 266 (1-tile windows), 268-288 with B share | window rule graduated; B share deferred |
+| #   | idea (dir under `perf_experiments/`)                                                            | wave | verdict | focus before -> after (isolated)                                                                          | outcome                                 |
+|-----|-------------------------------------------------------------------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|-----------------------------------------|
+| 1   | `fp32_rank1_throughput`: unrolled k sweep + A look-ahead, 3-row single splat, SFPLOADMACRO quad | 1    | WIN     | per tile product quad 2.69 -> 1.72, pair 3.97 -> 3.04, single 8.21 -> 5.62 us (bench); prefill 454 -> 346 | graduated                               |
+| 2   | `fp32_valid_rows`: sweep only the A tile's valid rows (exact tails)                             | 1    | WIN     | fp32 decode 287.6 -> 40.3 (coarse tails 59.6); non-aligned M 1.8-2.2x; aligned M flat                     | graduated via #4                        |
+| 3   | `fp32_split_k`: K split for under-filled fp32 grids, tree combine                               | 1    | WIN     | long-K 1092 -> 34.3; (32,4096)@(4096,32) 45x; (15,1000)@w(50,1000)^T 19x                                  | graduated via #4                        |
+| 4   | `fp32_compose`: #2 + #3 on #1, row-aware joint plan                                             | 2    | WIN     | decode 204 -> 38.6-39.3 (bit-exact); long-K 746 -> 29.0                                                   | graduated                               |
+| 5   | `bf16_wide_n_noc_balance`: 1/3 of B on NoC1                                                     | 2    | WIN     | wide-N 86.73 -> 76.71; decode -5..-9%; (1024)^3 -14%                                                      | graduated via #7                        |
+| 6   | `bf16_a_multi_injector`: sliced A multicast + transpose-once                                    | 2    | WIN     | prefill ta1 -21%, ta0 -4.5..-6.2%                                                                         | graduated via #7                        |
+| 7   | `bf16_compose`: #5 + #6 as one data-movement path                                               | 3    | WIN     | prefill 21.0/20.7/25.7/25.6 -> 19.4/19.4/20.4/19.7; wide-N 86.7 -> 76.1                                   | graduated                               |
+| 8   | `fp32_prefill_b_startup`: K window / ring / B share                                             | 3    | WIN     | prefill 343 -> 266 (1-tile windows), 268-288 with B share                                                 | window rule graduated; B share deferred |
 
 Nulls and losing options (measured, recorded so they are not re-floated):
 - #1: splat instruction words precomputed off the math thread (host-built upper bound): no gain once the sweep is
@@ -674,27 +674,27 @@ single-m-block plans; its gain was measured before the dual-NoC reader and the s
 round 2 as a measured candidate (ideally as a general B multicast along block-columns).
 
 ### Whole op, before -> after (start of round vs final HEAD, us)
-| cell | ta0tb0 | ta0tb1 | ta1tb0 | ta1tb1 |
-|---|---|---|---|---|
-| bf16 decode (1,1024)@(1024,3072) | 18.0 -> 16.0 | 17.3 -> 15.4 | 18.2 -> 16.4 | 17.3 -> 15.5 |
-| bf16 prefill (128,1024)@(1024,3072) | 20.7 -> 19.4 | 20.7 -> 19.7 | 25.8 -> 20.2 | 25.7 -> 19.8 |
-| bf16 attention (16,128,64)@(16,64,128) | 5.5 -> 5.4 | 5.4 -> 5.5 | 5.8 -> 5.6 | 5.9 -> 5.9 |
-| fp32 decode | 287.1 -> 31.0 | 283.9 -> 34.9 | 315.1 -> 31.2 | 311.0 -> 34.7 |
-| fp32 prefill | 456.5 -> 263.8 | 457.8 -> 295.7 | 480.2 -> 270.0 | 486.8 -> 301.2 |
-| fp32 attention | 33.1 -> 24.1 | 33.8 -> 25.1 | 34.6 -> 24.5 | 35.1 -> 25.5 |
+| cell                                   | ta0tb0         | ta0tb1         | ta1tb0         | ta1tb1         |
+|----------------------------------------|----------------|----------------|----------------|----------------|
+| bf16 decode (1,1024)@(1024,3072)       | 18.0 -> 16.0   | 17.3 -> 15.4   | 18.2 -> 16.4   | 17.3 -> 15.5   |
+| bf16 prefill (128,1024)@(1024,3072)    | 20.7 -> 19.4   | 20.7 -> 19.7   | 25.8 -> 20.2   | 25.7 -> 19.8   |
+| bf16 attention (16,128,64)@(16,64,128) | 5.5 -> 5.4     | 5.4 -> 5.5     | 5.8 -> 5.6     | 5.9 -> 5.9     |
+| fp32 decode                            | 287.1 -> 31.0  | 283.9 -> 34.9  | 315.1 -> 31.2  | 311.0 -> 34.7  |
+| fp32 prefill                           | 456.5 -> 263.8 | 457.8 -> 295.7 | 480.2 -> 270.0 | 486.8 -> 301.2 |
+| fp32 attention                         | 33.1 -> 24.1   | 33.8 -> 25.1   | 34.6 -> 24.5   | 35.1 -> 25.5   |
 
-| loose / guard cell | before | after |
-|---|---|---|
-| bf16 (15,1000)@w(50,1000)^T | 4.4 | 3.7 |
-| bf16 wide-N (1,1024)@w(16384,1024)^T | 86.2 | 76.1 |
-| fp32 long-K (64,4096)@(4096,64) | 1092.1 | 29.0 |
-| bf16 (2,15,1024)@w(512,1024)^T | 7.8 | 7.8 |
-| guard bf16 multi-wave (4096,512)@(512,4096) | 464.3 | 448.7 |
-| guard bf16 (1024)^3 | 58.4 | 53.8 |
-| guard fp32 (32,4096)@(4096,32) | 1091.8 | 18.8 |
-| guard fp32 (1,1024)@w(1024,1024)^T | 277.4 | 15.0 |
-| guard fp32 (2,15,1024)@w(512,1024)^T | 279.4 | 29.0 |
-| guard fp32 (15,1000)@w(50,1000)^T | 271.5 | 8.7 |
+| loose / guard cell                          | before | after |
+|---------------------------------------------|--------|-------|
+| bf16 (15,1000)@w(50,1000)^T                 | 4.4    | 3.7   |
+| bf16 wide-N (1,1024)@w(16384,1024)^T        | 86.2   | 76.1  |
+| fp32 long-K (64,4096)@(4096,64)             | 1092.1 | 29.0  |
+| bf16 (2,15,1024)@w(512,1024)^T              | 7.8    | 7.8   |
+| guard bf16 multi-wave (4096,512)@(512,4096) | 464.3  | 448.7 |
+| guard bf16 (1024)^3                         | 58.4   | 53.8  |
+| guard fp32 (32,4096)@(4096,32)              | 1091.8 | 18.8  |
+| guard fp32 (1,1024)@w(1024,1024)^T          | 277.4  | 15.0  |
+| guard fp32 (2,15,1024)@w(512,1024)^T        | 279.4  | 29.0  |
+| guard fp32 (15,1000)@w(50,1000)^T           | 271.5  | 8.7   |
 
 **Guard set / no regression**: one representative per kernel path x layout x placement (bf16 multicast / no
 multicast / split-K / multi-block / multi-wave / ta1 / K-pad; fp32 quad / pair / single / split / non-aligned M /
@@ -710,11 +710,11 @@ bf16 prefill: A slices land at ~13-14 us (`writer_a_mcast_recv`), the B stream r
 slices ~22 us + the tree combine (`compute_fp32_combine` up to ~12 us on the root path).
 
 ### Helper bypasses
-| helper | kind | what was missing / hard | helper ns | raw ns | site |
-|---|---|---|---|---|---|
-| no helper covers this (SFPU rank-1 / tile-matmul block; family: `matmul_block`) | capability | `matmul_block` is FPU-only (19-bit SrcA/SrcB: float32 accuracy unreachable, measured in R2); no helper exposes a register-resident SFPU rank-1 update, SFPU co-issue (SFPLOADMACRO MAD templates + sequences), or a valid-row bound on an SFPU sweep | — (no fp32-accurate helper) | fp32 prefill 456500 -> 263800; decode 287100 -> 31000 | `aten_mm_compute_fp32.cpp:317` (`quad_loadmacro_config`), `:423` / `:490` / `:575` (`rank1_tile_pair` / `_quad` / `_single`) |
-| no helper covers this (dataflow read helpers; family: `dataflow_kernel_lib` read / trid helpers) | capability | no helper issues one read stream over both NoCs and retires it with one barrier per NoC; none re-syncs a RISC's NoC1 read counter from the NIU (`NIU_MST_RD_RESP_RECEIVED`) when two RISCs share that NoC's read command buffer and response counter — the writer must re-sync at its exits too, or BRISC's end-of-kernel read-flush assert fires under `--dev` | 86200 (single-NoC stream, also raw `noc_async_read_page`) | 76100 (wide-N) | `aten_mm_reader.cpp:258`, `:364`; `aten_mm_writer.cpp:95` |
-| `eltwise_chain` (no Transpose element) | capability | no chain element transposes a tile within itself and packs it back to its own slot (out-of-order pack into the CB it was unpacked from); the injector's once-per-slice transpose uses `transpose_tile` + `pack_tile<out_of_order>`, like the pre-existing per-core `TransposeAWindow` | — | bf16 prefill ta1 25800 -> 20200 (transpose once instead of on 96 cores) | `aten_mm_compute.cpp:227-232` |
+| helper                                                                                           | kind       | what was missing / hard                                                                                                                                                                                                                                                                                                                                         | helper ns                                                 | raw ns                                                                  | site                                                                                                                         |
+|--------------------------------------------------------------------------------------------------|------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------|-------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------|
+| no helper covers this (SFPU rank-1 / tile-matmul block; family: `matmul_block`)                  | capability | `matmul_block` is FPU-only (19-bit SrcA/SrcB: float32 accuracy unreachable, measured in R2); no helper exposes a register-resident SFPU rank-1 update, SFPU co-issue (SFPLOADMACRO MAD templates + sequences), or a valid-row bound on an SFPU sweep                                                                                                            | — (no fp32-accurate helper)                               | fp32 prefill 456500 -> 263800; decode 287100 -> 31000                   | `aten_mm_compute_fp32.cpp:317` (`quad_loadmacro_config`), `:423` / `:490` / `:575` (`rank1_tile_pair` / `_quad` / `_single`) |
+| no helper covers this (dataflow read helpers; family: `dataflow_kernel_lib` read / trid helpers) | capability | no helper issues one read stream over both NoCs and retires it with one barrier per NoC; none re-syncs a RISC's NoC1 read counter from the NIU (`NIU_MST_RD_RESP_RECEIVED`) when two RISCs share that NoC's read command buffer and response counter — the writer must re-sync at its exits too, or BRISC's end-of-kernel read-flush assert fires under `--dev` | 86200 (single-NoC stream, also raw `noc_async_read_page`) | 76100 (wide-N)                                                          | `aten_mm_reader.cpp:258`, `:364`; `aten_mm_writer.cpp:95`                                                                    |
+| `eltwise_chain` (no Transpose element)                                                           | capability | no chain element transposes a tile within itself and packs it back to its own slot (out-of-order pack into the CB it was unpacked from); the injector's once-per-slice transpose uses `transpose_tile` + `pack_tile<out_of_order>`, like the pre-existing per-core `TransposeAWindow`                                                                           | —                                                         | bf16 prefill ta1 25800 -> 20200 (transpose once instead of on 96 cores) | `aten_mm_compute.cpp:227-232`                                                                                                |
 
 Not bypasses (helper used), recorded as helper feedback:
 - `ttnn.Mcast` / `McastArgs` (ergonomics): one channel = one data-ready signal, so S panel slices need S `ttnn.Mcast`
@@ -752,15 +752,15 @@ Not bypasses (helper used), recorded as helper feedback:
 ### Measured breakdown (start of round)
 Cumulative and reverse peels (stub the payload, keep the sync), us:
 
-| cell | base | peel | reverse peel / single | zones |
-|---|---|---|---|---|
-| fp32 prefill tb0 | 263.7 | compute stubbed 106.8; + B 16.2 | rank-1 sweep stubbed 107.3; sweep + B 44.7; B staging stubbed 233.0; A + B stubbed 260.7 | `compute_fp32_kstream` 256-259 on all 96 cores; first wait 4.4 med |
-| fp32 prefill tb1 | 296.7 | compute stubbed 144.8 | staging stubbed 255.3; A + B stubbed 272.7 | first wait 20.5 med / 28.2 max |
-| fp32 decode tb0 / tb1 | 31.9 / 34.8 | compute stubbed 29.4 / 30.6; + B 8.6 / 8.6 | | B 12.6 MB: ~94% of DRAM peak |
-| fp32 attention | 24.3 | A 23.5, + B 21.8, + store 17.5, all 1.9 | compute stubbed 11.8; + B 6.7 | 64 of 110 cores |
-| bf16 prefill | 19.1 | A 18.2, + B 10.4, + store 7.8, all 2.0 | compute stubbed 19.3 (!); + B 16.3 | A lands at ~13-14 us; B ~15 |
-| bf16 decode tb1 | 16.1 | A + B 3.2 | compute + B 5.3 | B ~95% of DRAM peak |
-| wide-N | 76.1 | | compute 73.6; B alone 15.0 | 86% of DRAM peak |
+| cell                  | base        | peel                                       | reverse peel / single                                                                    | zones                                                              |
+|-----------------------|-------------|--------------------------------------------|------------------------------------------------------------------------------------------|--------------------------------------------------------------------|
+| fp32 prefill tb0      | 263.7       | compute stubbed 106.8; + B 16.2            | rank-1 sweep stubbed 107.3; sweep + B 44.7; B staging stubbed 233.0; A + B stubbed 260.7 | `compute_fp32_kstream` 256-259 on all 96 cores; first wait 4.4 med |
+| fp32 prefill tb1      | 296.7       | compute stubbed 144.8                      | staging stubbed 255.3; A + B stubbed 272.7                                               | first wait 20.5 med / 28.2 max                                     |
+| fp32 decode tb0 / tb1 | 31.9 / 34.8 | compute stubbed 29.4 / 30.6; + B 8.6 / 8.6 |                                                                                          | B 12.6 MB: ~94% of DRAM peak                                       |
+| fp32 attention        | 24.3        | A 23.5, + B 21.8, + store 17.5, all 1.9    | compute stubbed 11.8; + B 6.7                                                            | 64 of 110 cores                                                    |
+| bf16 prefill          | 19.1        | A 18.2, + B 10.4, + store 7.8, all 2.0     | compute stubbed 19.3 (!); + B 16.3                                                       | A lands at ~13-14 us; B ~15                                        |
+| bf16 decode tb1       | 16.1        | A + B 3.2                                  | compute + B 5.3                                                                          | B ~95% of DRAM peak                                                |
+| wide-N                | 76.1        |                                            | compute 73.6; B alone 15.0                                                               | 86% of DRAM peak                                                   |
 
 Ranked by measured headroom. Gated by hand: the NoC-estimator CLI is not built here, so DRAM peak was taken as
 512 GB/s and the SFPU MAD roofline as 0.76 us per tile product.
@@ -783,16 +783,16 @@ The round shifted the critical path twice; each re-measure is in the per-graduat
 ### Portfolio and verdicts
 All runs use the same compute config (the op default; the precision contract was never a lever).
 
-| # | idea (dir under `perf_experiments/`) | wave | verdict | focus, isolated (us) | outcome |
-|---|---|---|---|---|---|
-| 1 | `fp32_splat_words`: the UNPACK RISC builds the next K tile's SFPLOADI words | 1 | WIN (marginal) | prefill 263.7 -> 257.0 (-2.5%: in the noise band); ta1 -5.8%, tb1 -3.6%, pairs -6% | graduated via #8 |
-| 2 | `fp32_stream_k`: (block, K tile) units in balanced runs over the whole grid | 1 | WIN | prefill 263.6 -> 236.7; (1024)^3 786.5 -> 609.0 | graduated via #8 |
-| 3 | `fp32_tb1_bank_spread`: per-core K-window rotation | 1 | WIN | prefill tb1 295.7 -> 275.6; decode tb1 35.4 -> 31.4 (carve-out deleted) | graduated |
-| 4 | `fp32_b_staging`: one unpack-to-dest call per K tile + replayed stage pass | 2 | WIN | prefill tb1 296.2 -> 277.3, tb0 263.8 -> 242.9 | graduated |
-| 5 | `bf16_prefill_tail`: DEST-resident accumulation for one-sub-block blocks | 2 | WIN (modest) | prefill 19.33 -> 18.58 (median, n = 14); attention -6..-10% | graduated |
-| 6 | `fp32_row_split`: a block's rows as <= 32-row slabs over idle cores | 3 | WIN | attention 21.46 -> 19.41 (median of 3) | graduated via #7 |
-| 7 | `fp32_row_split_port`: #6 onto the stream-K / words HEAD | 3 | WIN | attention 21.72 -> 19.44 | graduated |
-| 8 | `fp32_compose2`: #2 then #1 onto the staging + rotation HEAD | 3 | WIN | prefill 242.7 -> 217.7 (#2) -> 211.3 (+#1) | graduated as two commits |
+| #   | idea (dir under `perf_experiments/`)                                        | wave | verdict        | focus, isolated (us)                                                               | outcome                  |
+|-----|-----------------------------------------------------------------------------|------|----------------|------------------------------------------------------------------------------------|--------------------------|
+| 1   | `fp32_splat_words`: the UNPACK RISC builds the next K tile's SFPLOADI words | 1    | WIN (marginal) | prefill 263.7 -> 257.0 (-2.5%: in the noise band); ta1 -5.8%, tb1 -3.6%, pairs -6% | graduated via #8         |
+| 2   | `fp32_stream_k`: (block, K tile) units in balanced runs over the whole grid | 1    | WIN            | prefill 263.6 -> 236.7; (1024)^3 786.5 -> 609.0                                    | graduated via #8         |
+| 3   | `fp32_tb1_bank_spread`: per-core K-window rotation                          | 1    | WIN            | prefill tb1 295.7 -> 275.6; decode tb1 35.4 -> 31.4 (carve-out deleted)            | graduated                |
+| 4   | `fp32_b_staging`: one unpack-to-dest call per K tile + replayed stage pass  | 2    | WIN            | prefill tb1 296.2 -> 277.3, tb0 263.8 -> 242.9                                     | graduated                |
+| 5   | `bf16_prefill_tail`: DEST-resident accumulation for one-sub-block blocks    | 2    | WIN (modest)   | prefill 19.33 -> 18.58 (median, n = 14); attention -6..-10%                        | graduated                |
+| 6   | `fp32_row_split`: a block's rows as <= 32-row slabs over idle cores         | 3    | WIN            | attention 21.46 -> 19.41 (median of 3)                                             | graduated via #7         |
+| 7   | `fp32_row_split_port`: #6 onto the stream-K / words HEAD                    | 3    | WIN            | attention 21.72 -> 19.44                                                           | graduated                |
+| 8   | `fp32_compose2`: #2 then #1 onto the staging + rotation HEAD                | 3    | WIN            | prefill 242.7 -> 217.7 (#2) -> 211.3 (+#1)                                         | graduated as two commits |
 
 Nulls and losing options (measured; recorded so they are not re-floated):
 - **#1**:
@@ -899,28 +899,28 @@ Nulls and losing options (measured; recorded so they are not re-floated):
 - No carve-out was erected for an untested regime.
 
 ### Whole op, before -> after (start of round vs final HEAD, us)
-| cell | ta0tb0 | ta0tb1 | ta1tb0 | ta1tb1 |
-|---|---|---|---|---|
-| fp32 prefill (128,1024)@(1024,3072) | 263.9 -> 211.1 (-20.0%) | 296.0 -> 227.1 (-23.3%) | 269.7 -> 212.1 (-21.4%) | 302.1 -> 225.8 (-25.3%) |
-| fp32 attention (16,128,64)@(16,64,128) | 24.3 -> 19.7 (-19.0%) | 25.3 -> 20.6 (-18.7%) | 24.5 -> 19.6 (-20.0%) | 25.6 -> 21.0 (-18.0%) |
-| fp32 decode (1,1024)@(1024,3072) | 31.3 -> 30.4 | 35.8 -> 31.4 (-12.2%) | 31.3 -> 30.9 | 34.8 -> 30.6 (-12.1%) |
-| bf16 prefill | 19.4 -> 18.8 (-3.0%) | 19.5 -> 18.8 (-3.6%) | 20.2 -> 19.5 (-3.6%) | 19.7 -> 19.7 |
-| bf16 attention | 5.45 -> 5.06 (-7.2%) | 5.96 -> 4.96 (-16.8%) | 5.66 -> 6.01 (noise: see guard) | 5.85 -> 5.66 |
-| bf16 decode | 16.5 -> 16.2 | 15.5 -> 15.7 | 16.1 -> 15.5 | 15.7 -> 15.4 |
+| cell                                   | ta0tb0                  | ta0tb1                  | ta1tb0                          | ta1tb1                  |
+|----------------------------------------|-------------------------|-------------------------|---------------------------------|-------------------------|
+| fp32 prefill (128,1024)@(1024,3072)    | 263.9 -> 211.1 (-20.0%) | 296.0 -> 227.1 (-23.3%) | 269.7 -> 212.1 (-21.4%)         | 302.1 -> 225.8 (-25.3%) |
+| fp32 attention (16,128,64)@(16,64,128) | 24.3 -> 19.7 (-19.0%)   | 25.3 -> 20.6 (-18.7%)   | 24.5 -> 19.6 (-20.0%)           | 25.6 -> 21.0 (-18.0%)   |
+| fp32 decode (1,1024)@(1024,3072)       | 31.3 -> 30.4            | 35.8 -> 31.4 (-12.2%)   | 31.3 -> 30.9                    | 34.8 -> 30.6 (-12.1%)   |
+| bf16 prefill                           | 19.4 -> 18.8 (-3.0%)    | 19.5 -> 18.8 (-3.6%)    | 20.2 -> 19.5 (-3.6%)            | 19.7 -> 19.7            |
+| bf16 attention                         | 5.45 -> 5.06 (-7.2%)    | 5.96 -> 4.96 (-16.8%)   | 5.66 -> 6.01 (noise: see guard) | 5.85 -> 5.66            |
+| bf16 decode                            | 16.5 -> 16.2            | 15.5 -> 15.7            | 16.1 -> 15.5                    | 15.7 -> 15.4            |
 
-| loose / guard cell | before | after |
-|---|---|---|
-| fp32 long-K (64,4096)@(4096,64) | 29.0 | 26.3 (-9.3%) |
-| bf16 wide-N (1,1024)@w(16384,1024)^T | 76.5 | 76.3 |
-| bf16 (15,1000)@w(50,1000)^T | 3.73 | 3.70 |
-| bf16 (2,15,1024)@w(512,1024)^T | 7.88 | 8.00 (noise; 7.9-8.1 across the round) |
-| guard bf16 multi-wave (4096,512)@(512,4096) | 452.6 | 452.8 |
-| guard bf16 (1024)^3 | 53.5 | 54.2 (re-measured 53.0 / 53.2: noise) |
-| guard fp32 (32,4096)@(4096,32) | 18.8 | 18.9 |
-| guard fp32 (1,1024)@w(1024,1024)^T | 15.1 | 14.8 |
-| guard fp32 (2,15,1024)@w(512,1024)^T | 29.0 | 26.9 (-7.1%) |
-| guard fp32 (15,1000)@w(50,1000)^T | 8.67 | 8.67 |
-| extra fp32 (1024,1024)@(1024,1024) (compose2 bench) | 711.6 at round-2 HEAD `247266be1e9` (786.5 at round start) | 548.7 |
+| loose / guard cell                                  | before                                                     | after                                  |
+|-----------------------------------------------------|------------------------------------------------------------|----------------------------------------|
+| fp32 long-K (64,4096)@(4096,64)                     | 29.0                                                       | 26.3 (-9.3%)                           |
+| bf16 wide-N (1,1024)@w(16384,1024)^T                | 76.5                                                       | 76.3                                   |
+| bf16 (15,1000)@w(50,1000)^T                         | 3.73                                                       | 3.70                                   |
+| bf16 (2,15,1024)@w(512,1024)^T                      | 7.88                                                       | 8.00 (noise; 7.9-8.1 across the round) |
+| guard bf16 multi-wave (4096,512)@(512,4096)         | 452.6                                                      | 452.8                                  |
+| guard bf16 (1024)^3                                 | 53.5                                                       | 54.2 (re-measured 53.0 / 53.2: noise)  |
+| guard fp32 (32,4096)@(4096,32)                      | 18.8                                                       | 18.9                                   |
+| guard fp32 (1,1024)@w(1024,1024)^T                  | 15.1                                                       | 14.8                                   |
+| guard fp32 (2,15,1024)@w(512,1024)^T                | 29.0                                                       | 26.9 (-7.1%)                           |
+| guard fp32 (15,1000)@w(50,1000)^T                   | 8.67                                                       | 8.67                                   |
+| extra fp32 (1024,1024)@(1024,1024) (compose2 bench) | 711.6 at round-2 HEAD `247266be1e9` (786.5 at round start) | 548.7                                  |
 
 Per-graduation whole-op steps on fp32 prefill tb0 / tb1 / ta1 / ta1tb1:
 - round start: 263.9 / 296.0 / 269.7 / 302.1
@@ -965,15 +965,182 @@ fp32 attention ta0tb0:
 - bf16 decode and wide-N are at 86-95% of DRAM peak.
 
 ### Helper bypasses
-| helper | kind | what was missing / hard | helper ns | raw ns | site |
-|---|---|---|---|---|---|
-| `compute_kernel_lib::matmul_block` | capability | no mode that keeps a one-sub-block output resident in DEST across K blocks while waiting / popping in0 / in1 per K block. It always packs every K block out of DEST: packer-L1-accumulated into an interm partial, or spilled and reloaded with `LastBlockTarget::Out`. The reload variant measured 19510 (flat) because the reload waits for the previous window's pack | 19330 (helper + downcast, median n = 23) | 18580 (median n = 14) | `aten_mm_compute.cpp:176` (`dest_resident_block`), `:311` |
-| `copy_tile` / `transpose_tile` (and `copy_block` / `transpose_block`, which loop the per-tile handshake); family: kernel_lib copy / `eltwise_chain` CopyTile | capability | no API unpacks several consecutive CB pages to consecutive DEST tiles (unpack-to-dest fp32) under ONE UNPACK<->MATH handshake: each call drains the SFPU, mailboxes the DEST address and waits for UNPACK (~140 cycles per tile, serial with the sweep). The rest of this change (the replayed SFPU stage pass) sits inside the already-recorded raw SFPU engine (Perf 1 row) | 263800 (fp32 prefill, per-tile copy_tile) | 257400 (block unpack alone); 242900 with the replayed stage pass | `aten_mm_compute_fp32.cpp:1223` (`unpack_b_to_dest`), `:533` (`math_b_unpacked`), `:488` (`stage_b_rows`) |
-| no helper covers this (a cross-thread SFPU instruction-word producer; family: the SFPU rank-1 / tile-matmul block of the Perf 1 row) | capability | nothing lets one thread build SFPU instruction words (SFPLOADI splat pairs) that another thread's RISC pushes, with a ready/skip handshake on the UNPACK->MATH mailbox. The quad / pair sweeps are bound by the math RISC's word building (~8.35 RISC cycles per 8-slot k-step) | 215800 (fp32 prefill stream-K, splat built on MATH; median of 3) | 211500 (median of 3) | `aten_mm_compute_fp32.cpp:218` (`sw_build_step`), `:257` (`sw_unpack_next`), `:835` / `:889` (`quad_step_words` / `pair_step_words`) |
-| no helper covers this (dataflow write helpers; family: `TensorAccessor` page writes / dataflow write helpers) | capability | no helper writes a byte range of an interleaved page: a row slab stores rows [lo, hi) of each output tile as at most 3 face-row runs (`get_noc_addr(page, offset)` + `noc_async_write`). Other cores write the disjoint rest of the same pages | — (inexpressible with page writes) | 19440 (fp32 attention, vs 21720 on the unsplit plan) | `aten_mm_writer.cpp:106` (`write_tile_rows`), `:382` |
+| helper                                                                                                                                                       | kind       | what was missing / hard                                                                                                                                                                                                                                                                                                                                                       | helper ns                                                        | raw ns                                                           | site                                                                                                                                 |
+|--------------------------------------------------------------------------------------------------------------------------------------------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------|------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------|
+| `compute_kernel_lib::matmul_block`                                                                                                                           | capability | no mode that keeps a one-sub-block output resident in DEST across K blocks while waiting / popping in0 / in1 per K block. It always packs every K block out of DEST: packer-L1-accumulated into an interm partial, or spilled and reloaded with `LastBlockTarget::Out`. The reload variant measured 19510 (flat) because the reload waits for the previous window's pack      | 19330 (helper + downcast, median n = 23)                         | 18580 (median n = 14)                                            | `aten_mm_compute.cpp:176` (`dest_resident_block`), `:311`                                                                            |
+| `copy_tile` / `transpose_tile` (and `copy_block` / `transpose_block`, which loop the per-tile handshake); family: kernel_lib copy / `eltwise_chain` CopyTile | capability | no API unpacks several consecutive CB pages to consecutive DEST tiles (unpack-to-dest fp32) under ONE UNPACK<->MATH handshake: each call drains the SFPU, mailboxes the DEST address and waits for UNPACK (~140 cycles per tile, serial with the sweep). The rest of this change (the replayed SFPU stage pass) sits inside the already-recorded raw SFPU engine (Perf 1 row) | 263800 (fp32 prefill, per-tile copy_tile)                        | 257400 (block unpack alone); 242900 with the replayed stage pass | `aten_mm_compute_fp32.cpp:1223` (`unpack_b_to_dest`), `:533` (`math_b_unpacked`), `:488` (`stage_b_rows`)                            |
+| no helper covers this (a cross-thread SFPU instruction-word producer; family: the SFPU rank-1 / tile-matmul block of the Perf 1 row)                         | capability | nothing lets one thread build SFPU instruction words (SFPLOADI splat pairs) that another thread's RISC pushes, with a ready/skip handshake on the UNPACK->MATH mailbox. The quad / pair sweeps are bound by the math RISC's word building (~8.35 RISC cycles per 8-slot k-step)                                                                                               | 215800 (fp32 prefill stream-K, splat built on MATH; median of 3) | 211500 (median of 3)                                             | `aten_mm_compute_fp32.cpp:218` (`sw_build_step`), `:257` (`sw_unpack_next`), `:835` / `:889` (`quad_step_words` / `pair_step_words`) |
+| no helper covers this (dataflow write helpers; family: `TensorAccessor` page writes / dataflow write helpers)                                                | capability | no helper writes a byte range of an interleaved page: a row slab stores rows [lo, hi) of each output tile as at most 3 face-row runs (`get_noc_addr(page, offset)` + `noc_async_write`). Other cores write the disjoint rest of the same pages                                                                                                                                | — (inexpressible with page writes)                               | 19440 (fp32 attention, vs 21720 on the unsplit plan)             | `aten_mm_writer.cpp:106` (`write_tile_rows`), `:382`                                                                                 |
 
 Not bypasses (helper used), recorded as helper feedback:
 - Stream-K and row slabs reuse the split-K combine (`ckl::eltwise_chain` CopyTile -> PackTile, L1 add-to-existing)
   and the existing raw NoC partial hand-off. They add no new raw mechanism.
 - `ttnn.Mcast` (capability): a group must be disjoint runs of one-block-per-core cores. Stream-K runs that span two
   block-rows would need overlapping groups, so stream-K plans read their own A (worth ~1% on prefill).
+
+## Refinement 7 — bias: F.linear / addmm with a row bias (both dtypes)
+- Date: 2026-12-08
+- What was done:
+  - `SUPPORTED["bias"] = [False, True]`. `aten_mm(..., bias=b)` returns op(A) @ op(B) + b, b of shape (N,) or (1, N),
+    on every regime: bf16_out2d_dram / _mcast, bf16_splitk_combine, fp32_sfpu_rank1, fp32_split_k, stream-K and row
+    slabs. Still one `ttnn.generic_op` per call (the bias is one more input tensor).
+  - Only the core that finishes a block adds the bias: an unsplit core, the split-K / combine-tree root, or a stream-K
+    segment that starts at k = 0. A peer's partial never carries it.
+  - Reader (`load_block_bias`): the block's bn bias tiles (`cb_bias`, id 9, 2 blocks deep) are issued with the block's
+    first K window and retired by that window's read barrier, with no barrier of their own. Only row 0 of each tile is
+    read (face 0 / face 1 row 0, two short reads); rows 1..31 are never read anywhere.
+  - bf16, `dest_resident_block` (one-sub-block blocks: decode, prefill 4x1, attention): DEST is preloaded with the
+    row-broadcast bias (`unary_bcast<ROW>`, exact) before the first K window. The tile products accumulate onto it and
+    the block packs once.
+  - bf16, the matmul_block + downcast path (bigger blocks, split-K root after the combine): the downcast copy is
+    replaced by the `add_bias_bcast_rows` helper. It reads the fp32 partial through SrcA, the bias row broadcast comes
+    from SrcB, and one pack to bf16 follows.
+  - The exact variant is kept as the parked knob `BIAS_DOWNCAST_EXACT`: the partial is reloaded losslessly and the SFPU
+    adds the row (`sfpu_add_bcast_row`). It measured +6% on SDXL (4096,640)@w(640,640)^T and on (1024)^3 (the extra
+    copy init and the SFPU pass per tile pair). The helper variant is within noise and its downcast zone is shorter
+    than the plain copy's (1.0-1.7 vs 2.4-3.2 us on SDXL).
+  - float32 (`bias_epilogue`): after the K stream and the accumulator restore, the bias tiles are staged into the free B
+    stage slots (unpack-to-dest fp32, the existing one-call staging). `sfpu_add_bcast_row` adds them to every
+    accumulator before the block's single pack; a tree root's children then fold on top as before.
+- Accuracy achieved (PCC / relative RMS vs float64, bias ~ 4 x randn):
+  - bf16: PCC 0.9999985-0.9999987, rel RMS 1.60e-3 .. 1.76e-3 on [(1,1024,3072)^T, (128,1024,3072)^T,
+    (1024,1024,1024)^T, (32,4096,32) split-K, (4096,640,640)^T, (15,1000,50)^T]. That is the bias-free level
+    (1.67e-3 .. 1.74e-3), the bf16 rounding floor.
+  - The FPU downcast variant is <= 1% above the exact one (SDXL 1.695e-3 vs 1.685e-3; split-K 1.759e-3 vs 1.742e-3).
+  - float32: rel RMS 1.33e-7 .. 1.49e-7 on [(1,1024,3072)^T, (64,4096,64) split-K, (128,1024,3072) stream-K].
+- Golden test progress: the bias slice is 32/32 (all 24 `bias=True` test_op cells, the bias loose case
+  (2,15,1000)@w(50,1000)^T, and 7 `bias=False` representatives). No XPASS drift: every `bias=True` cell is now
+  supported and passes.
+- Performance (Blackhole, device ns, default compute config, bias=False -> bias=True):
+
+  | Shape                                  | bias=False     | bias=True      | Delta   |
+  |----------------------------------------|----------------|----------------|---------|
+  | decode (1,1024)@w(3072,1024)^T, 5 reps | 15.76 mean     | 15.53 mean     | -1.5%   |
+  | SDXL (4096,640)@w(640,640)^T, no mcast | 128.1 mean (5) | 128.3 mean (5) | +0.2%   |
+  | SDXL, default path                     | 75.0-86.5      | 70.6-85.1      | noise   |
+  | prefill (128,1024)@w(3072,1024)^T      | 18.7-18.8      | 18.8           | +0.2%   |
+  | (1024,1024)@w(1024,1024)^T             | 53.5-54.2      | 52.3-52.8      | -2.4%   |
+  | fp32 decode                            | 31.5-31.7      | 31.8-32.7      | +1..3%  |
+  | fp32 prefill (stream-K)                | 226.2-228.1    | 229.3-229.7    | +1.0%   |
+  | (15,1000)@w(50,1000)^T                 | 3.84           | 3.86           | +0.3%   |
+  | attention (16,128,64)@(16,64,128)      | 4.98           | 5.67           | +0.7 us |
+  | fp32 (64,4096)@(4096,64)               | 26.6           | 26.8           | +0.5%   |
+  | (4096,512)@(512,4096)                  | 457.4          | 442.2          | noise   |
+  | split-K (32,4096)@(4096,32)            | 5.51           | 5.60           | +1.5%   |
+
+  - The default SDXL path swings +-10-25% run to run, also between identical calls in one process. A direct +-3% A/B
+    is not measurable there; the stable no-multicast lens (`A_MCAST=False`) and the downcast zone carry the evidence.
+  - Attention (a bmm, never biased in practice): +0.4 us is the DEST preload's init / uninit on a 4-tile block, +0.3
+    us the bias read. Reading the full 2 KiB bias tile cost +0.8 us there, because 64 cores read the same 4 bias pages;
+    reading row 0 only halved it.
+  - Stock `ttnn.linear(x, w, bias=b)` on the SDXL shape: 56.1-59.3 us (default config) and 60.2-60.9 us (HiFi4 +
+    fp32 accumulation). aten_mm with the bias is 69-76 us at HiFi2 and 71-76 us at HiFi4, so it is still slower than
+    stock there. That gap is the base op's schedule, not the bias (see Issues).
+- Issues encountered:
+  - SDXL (4096,640)@w(640,640)^T is not faster than stock (perf conformance unmet). The breakdown (zones and ablations,
+    110 cores) is below.
+  - 6x4 blocks with the A multicast along block-rows re-read B 22 times: 17.6 of the op's 28 MB of DRAM traffic. The
+    per-core B stream ends at ~41 us median (~440 GB/s aggregate).
+  - Each block-row has a single A injector (240 KiB panel). Its DRAM reads queue behind the B stream (issue alone 6-13
+    us), and its slice sends end at 26 us median, up to 84 us on stragglers. That is the source of the run-to-run
+    variance.
+  - With 12x2 blocks (`A_PANEL_BYTES_MAX` = 512 KiB) the B stream ends at ~29 us, but the 480 KiB panels bind
+    (66-86 us).
+  - Ablations (12x2): A multicast stubbed 58 us; A reads stubbed too 47 us; B reads stubbed too 43 us; stores stubbed
+    too 27 us (compute alone, HiFi4); everything stubbed 5-6 us. So the output store (5.2 MB after each core's single
+    block) adds ~16 us unoverlapped.
+  - Tried and rejected here:
+    - One injector per panel slice (`A_MCAST_MULTI_INJECTOR`, new, parked at False): correct (8/8 with garbage-padded
+      bias), but 94-127 us.
+    - No A multicast: 127-129 us, stable.
+    - `A_MCAST_SLICES_MAX` = 1, and no B NoC1 share: same variance.
+  - The lever is a scheme change, filed as Refinement 7b: a B channel along block-columns (2D multicast on a 2D core
+    mapping, DRAM 28 -> 11.2 MB, which also frees the A injectors' reads), then a store overlapped with compute.
+  - `test_aten_mm_garbage_padding.py` and the old unit-test directory are absent from this checkout. The directory is
+    re-created here with a garbage-padding test (128 cases).
+- Tests added (all in `tests/ttnn/unit_tests/operations/aten_mm/`, with a module-device `conftest.py`):
+  - `test_aten_mm_bias.py`: 74 cases.
+    - The golden INPUTS + the 3-D non-aligned linear, every transpose, both dtypes.
+    - Garbage (7.0 / NaN) in the bias tile's padding rows / columns, both bias spellings, on every regime. The plan
+      each case pins (split-K, stream-K, row slabs) is asserted.
+    - Both downcast variants, and the parked multi-injector knob.
+  - `test_aten_mm_garbage_padding.py`: 128 cases. Garbage K / M / N padding on A and B (plus bias), both dtypes,
+    every transpose, aligned / non-aligned / batched.
+  - `test_aten_mm_bias_perf.py`: perf driver (profile run). Bias off / on, the R3 guard set, stock ttnn.linear at
+    default / HiFi2 / HiFi4, and a variance probe.
+
+## Refinement 7b — SDXL tall-M linears: B channel along block-columns (2D multicast) to beat stock ttnn.linear
+- Date: 2026-12-08
+- What was done (regime `bf16_out2d_mcast2d`; bf16 only, one native dispatch, no SUPPORTED change):
+  - 2D block → core map: when one block per core and the block grid fits the 11×10 grid (`mcast_2d_orientation`),
+    block (m, n) runs on core (n, m) or (m, n) of a sub-grid. A block-row and a block-column are each one multicast
+    rectangle (`plan_mcast_2d`). The blocking key prices A and B as one DRAM crossing each (`mcast_2d_applies`).
+  - B channel along block-columns (`deliver_b_panel`, reader, NoC0): the column's injector reads the whole-K B panel
+    once and multicasts it (Flag channel, single-use slots, no handshake). The A channel along block-rows (R3) is reused
+    with its slice machinery factored into `APanel` / `PanelSliceChannels` (`aten_mm_dataflow_common.hpp`), shared by
+    the writer and the reader.
+  - Injectors on the sub-grid's diagonal (`MCAST_2D_DIAGONAL`; the B diagonal shifted by num_blocks_m / 2,
+    `MCAST_2D_B_SHIFT`). With all A injectors on one row the panel reads queued: SDXL 72 → 47 µs (HiFi2).
+  - A panel read by the injector's READER on NoC0 (`read_a_panel`, `A_READ_ON_READER`), one `cb_a_landed` token per
+    landed slice to the writer, which multicasts on NoC1. Read-ahead of 2 slices (`A_READ_AHEAD_SLICES_2D`):
+    up-front issue held the first send ~11 µs. Compute-bound blocks (modelled, `block_compute_ns` vs the panel at
+    `A_INJECTOR_BYTES_PER_NS`) issue A only after the core's B panel has landed (`A_READ_AFTER_B`).
+  - Row-sliced whole-K panels + `panel_rows_block` (compute): the A panel travels in slices of whole subblock rows
+    (at most `A_MCAST_2D_SLICES_MAX` = 8); per slice one `matmul_block` call (one K block, the whole K in DEST,
+    B kept with `WaitAndRetainOnLastBlock`) packs straight to bf16, or with a bias into an fp32 row chunk that
+    `add_bias_bcast_rows` (or the parked exact SFPU variant) rounds into the output. Compute starts on the first rows;
+    no fp32 block accumulator, no downcast pass.
+  - No C5 accumulator on this map, so its blocks may reach `OUT_BLOCK_2D_TILES_MAX` = 128 tiles within
+    `MCAST_2D_L1_BYTES_MAX` = 1152 KiB (panels + output block + one partial row chunk + bias): SDXL's
+    `(4096,640)@w(2560,640)^T` runs one 12×8 block per core instead of two waves.
+  - Writer: `store_row` with the block geometry decoded once per block (`OutBlock`).
+  - Parked live knobs (correct, tested, measured slower or flat): `A_MCAST_2D_MULTI_INJECTOR` (one injector per
+    slice: 47 → 55 µs), `A_READ_SPLIT_NOCS` (even slices on NoC0, odd on NoC1: 34.2 → 37.4 µs HiFi2),
+    `EARLY_STORE_DRAIN` (receivers store finished rows between A slices: 34.2 → 38.9 µs, the stores compete with the
+    A delivery), `A_ISSUE_STAGGER` (A bank stagger: flat), `MCAST_2D_B_SHIFT=False`, read-ahead 1 / 3 / all,
+    `A_MCAST_2D_SLICES_MAX` 4 / 12 (all within ±3% except slices 4: +10% at HiFi4).
+- Accuracy achieved (bias, vs float64): HiFi4 (the op's default) PCC 0.9999986, rel RMS 1.695e-3 .. 1.701e-3 on
+  [(4096,640,640), (1024,1280,1280), (4096,640,2560), (1024,1024,1024)] — the R7 bias level. HiFi2: PCC 0.9999942,
+  rel RMS 4.34e-3 (PoC bf16 limits 0.995 / 0.04).
+- Performance (Blackhole, device µs, bf16 + bias, transpose_b; same session; HiFi2 / HiFi4 = with fp32 accumulation):
+
+  | Shape                        | Config          | R7          | R7b         | stock ttnn.linear |
+  |------------------------------|-----------------|-------------|-------------|-------------------|
+  | `(4096,640)@w(640,640)^T`    | HiFi2           | 68.2–72.8   | 34.0–34.7   | 58.6–59.5         |
+  | `(4096,640)@w(640,640)^T`    | HiFi4 (default) | 71.8–99.3   | 39.3–39.4   | 60.3–61.2         |
+  | `(4096,640)@w(640,640)^T`    | stock default   | —           | —           | 56.8–57.1         |
+  | `(1024,1280)@w(1280,1280)^T` | HiFi2           | 90.0–90.2   | 38.7–39.9   | 71.4–72.4         |
+  | `(1024,1280)@w(1280,1280)^T` | HiFi4           | 95.6–96.4   | 50.0–50.5   | 73.4–79.6         |
+  | `(4096,640)@w(2560,640)^T`   | HiFi2           | 344.9–347.1 | 99.6–100.2  | 170.4–173.1       |
+  | `(4096,640)@w(2560,640)^T`   | HiFi4           | 371.2–379.3 | 129.2–129.9 | 197.9–199.3       |
+  | `(4096,2560)@w(640,2560)^T`  | HiFi2 / HiFi4   | 406 / 432   | 406 / 435   | 216 / 227         |
+  | `(1024,1024)@w(1024,1024)^T` | HiFi2           | 48.0–49.2   | 28.2–28.4   | 52.0–52.1         |
+  | `(1024,1024)@w(1024,1024)^T` | HiFi4           | 52.7–54.7   | 37.3–37.6   | 54.6–55.0         |
+
+  Unchanged (not on the 2D map): decode 15.9 / 15.4 µs (R7 16.1 / 15.2), prefill 19.2 / 18.9 (19.2 / 19.0),
+  float32 decode 31.8 / 32.4 (31.4 / 31.2), float32 prefill 226.7 / 229.1 (226.4 / 231.9), and the R3 guard set:
+  (15,1000)@w(50,1000)^T 3.8 / 3.9, attention 5.0 / 5.7 (A/B 4× alternated: 5.04 vs 4.98 mean), fp32 long K 26.5,
+  multi-wave 454 / 437, split-K 5.5 / 5.6 — all within noise of R7.
+- What binds now (SDXL `(4096,640)@w(640,640)^T`, zones + ablations): compute alone is 15.2 µs (HiFi2) / 26.6 µs
+  (HiFi4) for 12×2 blocks (55 ns per tile product at HiFi4: ~4 µs of chunk inits, bias pass and packs above the FPU
+  rate). HiFi2 is bound by the A delivery (last slice received ~18.5 µs; 11 injectors at ~30 GB/s each on NoC0) plus
+  the output store after it (5.2 MB, ~400 GB/s). HiFi4 is bound by B's arrival (~5.6 µs) + compute (26.6 µs) + the
+  store tail.
+- Issues encountered:
+  - All A injectors on one row (n_block 0) read their panels at ~11 GB/s each; the diagonal fixed it.
+  - A DRAM reads issued on NoC1 cap at ~200 GB/s aggregate regardless of injector count; NoC0 reads plus read-ahead
+    fixed it.
+  - B's multicast shares NoC0 with the A reads (B landed ~8 µs instead of ~5.6 µs), hence the compute-bound gate.
+  - `(4096,2560)@w(640,2560)^T` (K = 2560) does not fit: a whole-K A panel at 12×2 is 1.9 MiB. It needs K-streamed
+    panels with a per-window handshake (stock's scheme); still 2x slower than stock (finding, not done here).
+  - An `if constexpr` branch in a non-template `kernel_main` is still constant-evaluated: `bm / a_slice_unit_rows`
+    divided by zero on the 1D build (compile error), fixed with a guarded divisor.
+- Golden test progress: bf16 golden slice 28/28 (`-k bfloat16`); unit tests 274/274 (`test_aten_mm_mcast2d.py`
+  72/72, `test_aten_mm_bias.py` 74/74, `test_aten_mm_garbage_padding.py` 128/128).
+- Tests added:
+  - `test_aten_mm_mcast2d.py` (72 cases): small shapes forced onto the 2D map (ragged M / N, K padding with NaN
+    garbage, transpose_a / _b, both orientations, one-sub-block blocks, bias with garbage padding rows), every 2D knob
+    turned away from its default, and SDXL at HiFi2 / HiFi4 (plan asserted: the 2D map, orientation "mn").
+  - `test_aten_mm_mcast2d_perf.py`: perf driver (SDXL's linears, (1024)^3, stock ttnn.linear at default / HiFi2 /
+    HiFi4).
+  - `test_aten_mm_bias.py::test_multi_injector_knob` pins the 1D path (`B_MCAST=False`): it tests a 1D knob.

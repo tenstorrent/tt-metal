@@ -43,6 +43,27 @@ bfloat16 transpose_a: the injector's compute transposes each landed slice in pla
 cb_a_token) before its send, so every core receives LOGICAL tiles and only cores without the multicast transpose per
 window.
 
+2D multicast (regime bf16_out2d_mcast2d, Refinement 7b): B does not vary with m either, so the cores whose blocks share
+n_block need the same B. When every core owns one block and the block grid fits the core grid (`mcast_2d_orientation`:
+num_blocks_n x num_blocks_m on (x, y), or transposed), block (m, n) runs on core (n, m) (or (m, n)) of that sub-grid, so a
+block-row and a block-column are each ONE multicast rectangle (a row or a column of the sub-grid), and A and B each
+cross DRAM once (`mcast_2d_applies` prices both that way in the block-size key). Both K-panels are resident whole-K (one
+K window: cb_a_chunk = bm x K, cb_b_chunk = K x bn, single-use slots):
+    deliver_b_panel   reader (NoC0): the block-column's injector (its m_block (n + num_blocks_m / 2) % num_blocks_m core,
+                      MCAST_2D_DIAGONAL / MCAST_2D_B_SHIFT) reads the B panel once and multicasts it (one Flag channel).
+    read_a_panel      reader (NoC0), the block-row's A injector (its n_block m % num_blocks_n core: the injectors sit on
+                      the sub-grid's diagonal): the A panel's DRAM reads, A_READ_AHEAD_SLICES_2D slices ahead, in row
+                      slices of whole subblock rows (APanel, at most A_MCAST_2D_SLICES_MAX); one cb_a_landed token per
+                      landed slice to the writer (A_READ_ON_READER: NoC1 DRAM reads ran ~200 GB/s aggregate). Compute-
+                      bound blocks (`block_compute_ns` > the panel's delivery) issue them once the core's B has landed.
+    deliver_a_panel   writer (NoC1): multicasts each landed slice along the block-row (one Flag channel per slice).
+    panel_rows_block  compute: per A slice, its rows x bn with the whole K in DEST (matmul_block, one K block), rounded
+                      straight into cb_out_block (with a bias: an fp32 row chunk + add_bias_bcast_rows), so compute
+                      starts on the first rows instead of after the panel and no fp32 block accumulator exists (the
+                      block may exceed C5, up to OUT_BLOCK_2D_TILES_MAX within MCAST_2D_L1_BYTES_MAX).
+    store_block       writer: after the panel's delivery (an earlier drain, EARLY_STORE_DRAIN, competes with it).
+Semaphores: the A channels 0 .. S_a - 1, the B channel S_a (no split-K gather on this map).
+
 B NoC balance (bf16_wide_n_noc_balance): a core's B stream is split over both NoCs — tile (k, c) of a window on NoC1
 iff (k + c + phase) % B_NOC1_PERIOD == 0 (phase = the core's rank), interleaved with the NoC0 reads in issue order, one
 read barrier per NoC per window. With the A multicast the NoC1 share opens only once the core's whole A panel has
@@ -83,6 +104,12 @@ slab rows as face-row runs of the packed tile (at most three NoC writes per tile
 to exactly one slab (padding rows are written as zeros, as unsplit). Slab cores re-read their block's B panel, so their
 B stream always takes the NoC1 share. A slab plan is a one-wave plan of whole-K units, never a split-K or stream-K
 plan: it replaces choose_fp32_plan's pick (stream-K included) only when modelled faster.
+
+Row bias (Refinement 7): op(A) @ op(B) + bias, bias (N,) / (1, N) of A's dtype. Only the core that finishes a block adds
+it (unsplit, the split-K / combine-tree root, a stream-K segment that starts at k = 0): its reader loads the block's bn
+bias row tiles (row 0 only) with the first K window (cb_bias), and its compute adds them to the fp32 sum before the single
+rounding — bf16: preloaded into DEST on dest_resident blocks, in the downcast otherwise (add_bias_bcast_rows); float32:
+an SFPU row-broadcast add on the accumulators in DEST before the block's pack.
 
 Every blocking knob is defined ONCE here (host constant or host-derived value) and reaches the
 kernels as a compile-time / runtime arg; every CB capacity and loop trip count derives from it.
@@ -151,6 +178,74 @@ A_MCAST_SLICES_MAX = 4
 # us), which a small panel cannot hide behind compute: float32 (1,1024)@(1024,1024)^T (split Gk = 3, 44 KiB panel) ran
 # 15.7 us at S = 4, 15.4 at S = 2, 14.8 at S = 1 (HEAD's single send 14.9); 64 KiB panels measured S = 2 >= S = 4.
 A_MCAST_SLICE_BYTES_MIN = 32 * 1024
+# One injector per panel slice (Refinement 7, tall-M linears): slice s's channel has the group's core s % group as its
+# fixed sender, so the panel's DRAM reads and multicasts spread over the group instead of queueing on its first core.
+# Not with transpose_a_slice (the injector's compute transposes every slice). False: one injector per group.
+A_MCAST_MULTI_INJECTOR = False
+
+# 2D multicast (regime bf16_out2d_mcast2d, Refinement 7b): a B channel along block-columns next to the A channel along
+# block-rows, on a 2D block -> core map (`mcast_2d_orientation`). False: the Refinement 7 schedule (A multicast only).
+B_MCAST = True
+B_MCAST_PREFIX = "b_mcast"  # named CT args b_mcast_ct_offset / b_mcast_rt_offset in the reader
+# L1 caps of the resident whole-K panels on the 2D map (A: bm x K, B: K x bn; every slot written once). The A panel cap
+# is wider than the 1D A_PANEL_BYTES_MAX: B no longer streams through B_CHUNK_DEPTH windows next to it.
+A_PANEL_2D_BYTES_MAX = 512 * 1024
+B_PANEL_BYTES_MAX = 384 * 1024
+# L1 budget of the 2D map's per-core buffers: both resident panels, the bf16 output block, one row chunk of fp32 partial
+# (the bias path) and the bias tiles. Compute packs the block chunk of rows by chunk of rows (no fp32 block
+# accumulator), so the block may exceed the 1D cap C5 (OUT_BLOCK_TILES_MAX) up to OUT_BLOCK_2D_TILES_MAX: SDXL's wide
+# linears (N = 2560 at M = 4096) then fit one block per core (12 x 8 on 11 x 10: 1088 KiB) instead of running two waves.
+# 1152 KiB is the op's 1D worst case too (896 KiB + the 256 KiB split-K gather); Blackhole's CB region starts at ~130
+# KiB of its 1536 KiB L1.
+MCAST_2D_L1_BYTES_MAX = 1152 * 1024
+OUT_BLOCK_2D_TILES_MAX = 128
+# B panel slices (one Flag channel each, same rule as the A slices: whole windows, each >= A_MCAST_SLICE_BYTES_MIN). The
+# 2D map's panels are one whole-K window, so B travels in one send.
+B_MCAST_SLICES_MAX = 4
+# A panel slices on the 2D map: the whole-K panel travels in row slices of whole subblock rows (each >=
+# A_MCAST_SLICE_BYTES_MIN, at most this many, one Flag channel each), and compute multiplies each slice's rows as soon as
+# it lands (panel_rows_block), so its output rows reach the writer while the next slice computes.
+A_MCAST_2D_SLICES_MAX = 8
+# Path gate (as A_MCAST_MIN_SAVED_BYTES): the B channel adds one serial hop and wins only by removing DRAM bytes, here
+# the B re-reads of every block-row but one.
+B_MCAST_MIN_SAVED_BYTES = 1024 * 1024
+# Injector placement on the 2D map: True = on the sub-grid's diagonal (block-row m's A injector is its n_block
+# m % num_blocks_n core, block-column n's B injector its m_block n % num_blocks_m core), so the injectors' DRAM reads and
+# sends start from different rows and columns; False = the n_block-0 / m_block-0 cores (one row and one column).
+MCAST_2D_DIAGONAL = True
+# B injector offset on the diagonal map: block-column n's B injector is its m_block (n + shift) % num_blocks_m core, with
+# shift = num_blocks_m // 2 (True) so that no core injects both A and B (an A injector's reader issues the A panel's NoC0
+# reads right behind its B reads and its B multicast), or shift = 0 (False: the A and B diagonals coincide).
+MCAST_2D_B_SHIFT = True
+# One A injector per panel slice on the 2D map (slice s of block-row m injected by its core (s + m) % num_blocks_n with
+# MCAST_2D_DIAGONAL, else s): the panel's DRAM reads spread over S cores of the block-row.
+A_MCAST_2D_MULTI_INJECTOR = False
+# A panel reads on the injector's READER (NCRISC, NoC0) on the 2D map: DRAM reads issued on NoC1 route against the bank
+# geometry (measured ~200 GB/s aggregate for the block-rows' injectors, whatever their count); the reader hands each
+# landed slice to the writer (cb_a_landed token), which multicasts it on NoC1. False: the writer reads A on NoC1.
+A_READ_ON_READER = True
+# With A_READ_ON_READER: the reader reads every slice (False) or the even slices, the writer the odd ones on NoC1 (True:
+# the panel's DRAM reads ride both NoCs, and the B multicast shares NoC0 with half of them).
+A_READ_SPLIT_NOCS = False
+# Injector read-ahead on the 2D map: A slices whose DRAM reads are in flight ahead of the one being sent (the next one
+# issued after each send); 0 = every slice's reads up front (the 1D A multicast's rule). Up-front issue blocks on the
+# NoC's outstanding-read credits, so the first slice was sent only once most of the panel was on the wire.
+A_READ_AHEAD_SLICES_2D = 2
+# A reads after B on the 2D map (A_READ_ON_READER): when the block's compute is modelled longer than its A panel's
+# delivery (compute-bound: the slices keep ahead of compute anyway), the reader issues the A panel's NoC0 reads only once
+# its core's B panel is complete, so the B multicast does not share NoC0 with them and compute starts earlier.
+# Modelled: the block's tile products at BLOCKING_TILE_PRODUCT_NS scaled by the fidelity's phases, vs the panel at
+# A_INJECTOR_BYTES_PER_NS (one injector's NoC0 read rate, measured ~30 B/ns on SDXL's 480 KiB panels).
+A_READ_AFTER_B = True
+A_INJECTOR_BYTES_PER_NS = 30.0
+MATH_FIDELITY_PHASES = {"LoFi": 1, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
+# Early store drain on the 2D map: an A receiver's writer stores the output rows compute has finished between A slices
+# (non-blocking) instead of after the whole panel. Measured on SDXL (4096,640)@w(640,640)^T: the early stores compete
+# with the A delivery (DRAM and NoC1), which binds at HiFi2: 34.2 -> 38.9 us with the injectors draining too.
+EARLY_STORE_DRAIN = False
+# A bank stagger: the A injector of block-row m starts each row's K reads at tile m (wrapping). Block-row panels start
+# on the same DRAM bank whenever bm * Kt % banks == 0, so injectors reading in lock-step queue on one bank at a time.
+A_ISSUE_STAGGER = False
 
 # DRAM-aware output blocking (perf lamps L2 / L9, Refinement 6; regime bf16_out2d_dram / _mcast only). The occupancy-
 # first key (fewest waves, then the busiest core's output tiles) ignores operand re-reads: on (1024)^3 it picks 1x11
@@ -176,6 +271,8 @@ GATHER_TILES_MAX = 64  # cb_partial_gather cap in fp32 tiles: (Gk - 1) * bm * bn
 # the A multicast channels' ids (one Flag channel per panel slice, attached from id 0). The float32 split plans can run
 # the A multicast and the gather at once.
 SEM_PARTIAL_GATHER = A_MCAST_SLICES_MAX
+# The 2D map (Refinement 7b) has no gather: its A channels take ids 0 .. S_a - 1, its B channels the next S_b.
+NUM_PROGRAM_SEMAPHORES = 16  # per-core program semaphores (tt_metal NUM_SEMAPHORES)
 # Role of a core's K slice (compute / reader / writer runtime arg).
 K_SLICE_WHOLE = 0  # no split: the core's K range is the whole K; it downcasts and stores its block
 K_SLICE_ROOT = 1  # split-K root (the last, shortest K slice): gathers the peers' partials, combines, downcasts, stores
@@ -187,6 +284,7 @@ K_SLICE_PEER = 2  # split-K peer: hands its fp32 partial to the root (writer uni
 #   ATEN_MM_ABLATE_A_READ   reader / A-multicast injector: A DRAM reads skipped
 #   ATEN_MM_ABLATE_A_MCAST  writer: no A multicast send / receive (the panel is pushed as is)
 #   ATEN_MM_ABLATE_STORE    writer: output tile writes skipped
+#   ATEN_MM_ABLATE_BIAS_READ reader: row-bias tile reads skipped (reserve / push kept)
 #   SKIP_COMPUTE            matmul_block helper's own switch: the matmul LLK call elided
 PERF_ABLATION_DEFINES = ()
 
@@ -472,6 +570,20 @@ CB_A_TOKEN_PAGE_BYTES = 64  # a token carries no payload
 # A tile: 32 rows x 32 sweep positions x 2 words), built one K tile ahead of the rank-1 sweep.
 CB_SPLAT_WORDS = 8
 SPLAT_WORDS_TILE_BYTES = 8192
+# Row bias (Refinement 7; reader -> compute): the bn bias tiles of a block's N range (row 0 of each stored tile holds the
+# values; the other rows of a 1-D bias tile are padding and never read), loaded once per block that adds the bias and
+# kept for every M tile of the block. Only the core that finishes a block adds it: an unsplit core, the split-K root /
+# combine-tree root, a stream-K segment that starts at k = 0 (never a peer's partial).
+CB_BIAS = 9
+# 2D map with A_READ_ON_READER (Refinement 7b; reader -> writer, A injector only): one "slice landed" token per A panel
+# slice the reader read on NoC0; the writer multicasts the slice once it pops the token.
+CB_A_LANDED = 10
+BIAS_DEPTH_BLOCKS = 2  # cb_bias depth in blocks: the next block's bias lands while this block computes
+# bf16 blocks that downcast through cb_partial_acc (bias_downcast_block). True: the fp32 partial is reloaded losslessly
+# into DEST and the SFPU adds the bias row there (one rounding of the exact fp32 sum). False: the FPU
+# add_bias_bcast_rows helper reads the partial through the 19-bit SrcA. dest_resident blocks always preload the bias
+# into DEST (exact either way).
+BIAS_DOWNCAST_EXACT = False
 
 NUM_CIRCULAR_BUFFERS = 64  # length of the per-CB unpack_to_dest_mode table
 
@@ -548,16 +660,108 @@ def a_mcast_applies(num_blocks, num_grid_cores, num_blocks_n, panel_bytes):
     )
 
 
-def a_mcast_slices(num_k_chunks, panel_bytes):
-    """Slices the A K-panel is multicast in: whole K windows, at most A_MCAST_SLICES_MAX (one channel each), each at
-    least A_MCAST_SLICE_BYTES_MIN (at least one slice: the whole panel)."""
-    return max(1, min(A_MCAST_SLICES_MAX, num_k_chunks, panel_bytes // A_MCAST_SLICE_BYTES_MIN))
+def a_mcast_slices(num_k_chunks, panel_bytes, slices_max=None):
+    """Slices a K-panel is multicast in: whole K windows, at most `slices_max` (A_MCAST_SLICES_MAX for A; one channel
+    each), each at least A_MCAST_SLICE_BYTES_MIN (at least one slice: the whole panel)."""
+    slices_max = A_MCAST_SLICES_MAX if slices_max is None else slices_max
+    return max(1, min(slices_max, num_k_chunks, panel_bytes // A_MCAST_SLICE_BYTES_MIN))
 
 
-def plan_a_mcast(device, all_cores, assignment, num_blocks, num_grid_cores, num_blocks_n, panel_bytes, num_slices):
+def mcast_2d_orientation(num_blocks_m, num_blocks_n, grid_x, grid_y):
+    """Placement of the 2D block -> core map on a sub-grid at the grid's origin: "nm" = block (m, n) on core
+    (x = n, y = m) (block-rows are rows of the sub-grid), "mn" = on core (x = m, y = n) (block-rows are columns), or
+    None when the block grid fits neither way. "nm" first."""
+    if num_blocks_n <= grid_x and num_blocks_m <= grid_y:
+        return "nm"
+    if num_blocks_m <= grid_x and num_blocks_n <= grid_y:
+        return "mn"
+    return None
+
+
+def mcast_2d_applies(batch_groups, num_blocks_m, num_blocks_n, grid_x, grid_y, a_panel, b_panel, block_bytes=0):
+    """The 2D multicast (A along block-rows, B along block-columns) serves a blocking: one shared B (batch folded), one
+    block per core on a sub-grid (`mcast_2d_orientation`), both operands shared (more than one block per row and per
+    column), both resident panels within their L1 caps and, with the block's own buffers (`block_bytes`), within
+    MCAST_2D_L1_BYTES_MAX, and the B re-reads it removes clear B_MCAST_MIN_SAVED_BYTES."""
+    return (
+        A_MCAST
+        and B_MCAST
+        and batch_groups == 1
+        and num_blocks_m > 1
+        and num_blocks_n > 1
+        and mcast_2d_orientation(num_blocks_m, num_blocks_n, grid_x, grid_y) is not None
+        and a_panel <= A_PANEL_2D_BYTES_MAX
+        and b_panel <= B_PANEL_BYTES_MAX
+        and a_panel + b_panel + block_bytes <= MCAST_2D_L1_BYTES_MAX
+        and num_blocks_n * (num_blocks_m - 1) * b_panel >= B_MCAST_MIN_SAVED_BYTES
+    )
+
+
+def mcast_2d_chunk_rows(bm, out_subblock_h, num_slices):
+    """Most rows of one A row slice (panel_rows_block's chunk) on the 2D map: slices of whole subblock rows, cut as
+    a_slice_first_window cuts them (units [s * units / S, (s + 1) * units / S))."""
+    units = bm // out_subblock_h
+    return max((s + 1) * units // num_slices - s * units // num_slices for s in range(num_slices)) * out_subblock_h
+
+
+def mcast_2d_a_sender(slice_index, m_block, num_blocks_n, multi_injector):
+    """n_block of block-row m_block's A injector of panel slice `slice_index` on the 2D map (plan_mcast_2d)."""
+    first = slice_index if multi_injector else 0
+    return (first + (m_block if MCAST_2D_DIAGONAL else 0)) % num_blocks_n
+
+
+def plan_mcast_2d(
+    device, sub_grid, orientation, num_blocks_m, num_blocks_n, num_a_slices, num_b_slices, a_multi_injector=False
+):
+    """The 2D map's channels: A along block-rows (writer, NoC1; groups of num_blocks_n, sender = the n_block-0 core),
+    B along block-columns (reader, NoC0; groups of num_blocks_m, sender = the m_block-0 core). With orientation "nm" the
+    block-rows are the sub-grid's rows (row-major groups) and the block-columns its columns (column-major groups); "mn"
+    swaps the two orders. Flag channels, no handshake: single-use panel slots (see plan_a_mcast). Returns (A channels,
+    B channels)."""
+    row_major, col_major = ttnn.McastCoreOrder.RowMajor, ttnn.McastCoreOrder.ColumnMajor
+    a_order, b_order = (row_major, col_major) if orientation == "nm" else (col_major, row_major)
+
+    # Group g (block-row m = g, or block-column n = g) sends from its core (first + g) % group with the diagonal
+    # placement (Staggered), from its core `first` otherwise.
+    placement = ttnn.McastSenderPlacement.Staggered if MCAST_2D_DIAGONAL else ttnn.McastSenderPlacement.Uniform
+
+    def channels(noc, group_size, order, count, multi_injector, first=0):
+        return [
+            ttnn.Mcast(
+                device,
+                ttnn.McastConfig(noc=noc, handshake=False, data_ready=ttnn.McastDataReady.Flag),
+                sub_grid,
+                group_size,
+                ttnn.McastFixedSenderConfig(
+                    sender_index=((s if multi_injector else 0) + first) % group_size, placement=placement
+                ),
+                order,
+            )
+            for s in range(count)
+        ]
+
+    b_first = num_blocks_m // 2 if (MCAST_2D_DIAGONAL and MCAST_2D_B_SHIFT) else 0
+    return (
+        channels(ttnn.NOC.NOC_1, num_blocks_n, a_order, num_a_slices, a_multi_injector),
+        channels(ttnn.NOC.NOC_0, num_blocks_m, b_order, num_b_slices, False, b_first),
+    )
+
+
+def plan_a_mcast(
+    device,
+    all_cores,
+    assignment,
+    num_blocks,
+    num_grid_cores,
+    num_blocks_n,
+    panel_bytes,
+    num_slices,
+    multi_injector=False,
+):
     """The A channels: one ttnn.Mcast group per block-row (`num_blocks_n` consecutive cores in the row-major order
     split_work_to_cores(row_wise=True) assigns block ids in), its first core the injector, and one channel per panel
-    slice (`num_slices`, same groups and injector). None -> every core reads its own A (channels absent)."""
+    slice (`num_slices`, same groups and injector; `multi_injector`: slice s injected by the group's core
+    s % num_blocks_n). None -> every core reads its own A (channels absent)."""
     if not a_mcast_applies(num_blocks, num_grid_cores, num_blocks_n, panel_bytes):
         return None
     # The Mcast groups the receivers in (y, x) order; block ids must follow that order for the groups to be
@@ -576,10 +780,10 @@ def plan_a_mcast(device, all_cores, assignment, num_blocks, num_grid_cores, num_
                 ttnn.McastConfig(noc=ttnn.NOC.NOC_1, handshake=False, data_ready=ttnn.McastDataReady.Flag),
                 all_cores,
                 num_blocks_n,
-                ttnn.McastFixedSenderConfig(),
+                ttnn.McastFixedSenderConfig(sender_index=(s % num_blocks_n) if multi_injector else 0),
                 ttnn.McastCoreOrder.RowMajor,
             )
-            for _ in range(num_slices)
+            for s in range(num_slices)
         ]
     except RuntimeError:
         # A group spanning more multicast rectangles than the helper supports: fall back to per-core A reads.
@@ -596,6 +800,7 @@ def choose_output_blocking(
     tile_cost=None,
     a_panel=None,
     dram_tile_bytes=None,
+    mcast_2d=None,
 ):
     """Exact block-size selection (op_design.md → Work Distribution), over the blocks `fits` admits
     (always within the C5 bound bm*bn <= OUT_BLOCK_TILES_MAX).
@@ -608,6 +813,7 @@ def choose_output_blocking(
     row-panel from DRAM once, so the DRAM term favours tall blocks (fewer block-rows re-reading B).
     With `dram_tile_bytes` (bf16 without split-K, DRAM_AWARE_BLOCKING; lamps L2 / L9): the default pick is replaced by
     the block with the lowest estimated time (`blocking_cost_ns`) when that is a clear win (see DRAM_AWARE_*).
+    With `mcast_2d(bm, bn)` (Refinement 7b): a candidate the 2D multicast serves reads A and B from DRAM once each.
     """
     best_key = None
     best = None
@@ -616,21 +822,27 @@ def choose_output_blocking(
     cost_ns = {}  # (bm, bn) -> blocking_cost_ns, when priced
     best_cost_key = None
     best_cost = None
-    for bm in range(1, min(tensor_m_tiles, OUT_BLOCK_TILES_MAX) + 1):
-        for bn in range(1, min(tensor_n_tiles, OUT_BLOCK_TILES_MAX // bm) + 1):
-            if not fits(bm, bn):
+    block_cap = OUT_BLOCK_2D_TILES_MAX if mcast_2d is not None else OUT_BLOCK_TILES_MAX
+    for bm in range(1, min(tensor_m_tiles, block_cap) + 1):
+        for bn in range(1, min(tensor_n_tiles, block_cap // bm) + 1):
+            # Above the 1D cap C5 only the 2D map's blocks (no fp32 block accumulator: packed chunk by chunk).
+            if bm * bn > OUT_BLOCK_TILES_MAX and not mcast_2d(bm, bn):
+                continue
+            if bm * bn <= OUT_BLOCK_TILES_MAX and not fits(bm, bn):
                 continue
             num_blocks_m = div_up(tensor_m_tiles, bm)
             num_blocks_n = div_up(tensor_n_tiles, bn)
             num_blocks = batch_groups * num_blocks_m * num_blocks_n
             waves = div_up(num_blocks, num_grid_cores)
             busiest = waves * bm * bn
-            a_shared = a_panel is not None and a_mcast_applies(
-                num_blocks, num_grid_cores, num_blocks_n, a_panel(bm, bn)
+            both_shared = mcast_2d is not None and mcast_2d(bm, bn)
+            a_shared = both_shared or (
+                a_panel is not None and a_mcast_applies(num_blocks, num_grid_cores, num_blocks_n, a_panel(bm, bn))
             )
             a_crossings = 1 if a_shared else num_blocks_n
+            b_crossings = 1 if both_shared else num_blocks_m
             dram_tiles = batch_groups * (
-                a_crossings * tensor_m_tiles * tensor_k_tiles + num_blocks_m * tensor_k_tiles * tensor_n_tiles
+                a_crossings * tensor_m_tiles * tensor_k_tiles + b_crossings * tensor_k_tiles * tensor_n_tiles
             )
             if tile_cost is None:
                 key = (waves, busiest, dram_tiles, abs(bm - bn), -bn)
@@ -652,6 +864,13 @@ def choose_output_blocking(
         if default_ns >= DRAM_AWARE_MIN_NS and default_ns >= DRAM_AWARE_MIN_GAIN * cost_ns[best_cost]:
             return best_cost
     return best
+
+
+def block_compute_ns(block_tiles, tensor_k_tiles, math_fidelity):
+    """Modelled bf16 matmul time of one block: its tile products at BLOCKING_TILE_PRODUCT_NS (HiFi4), scaled by the
+    fidelity's phases."""
+    phases = MATH_FIDELITY_PHASES.get(str(math_fidelity).split(".")[-1], 4)
+    return block_tiles * tensor_k_tiles * BLOCKING_TILE_PRODUCT_NS * phases / 4
 
 
 def blocking_cost_ns(busiest_tiles, tensor_k_tiles, dram_crossing_tiles, tile_bytes):
@@ -1020,9 +1239,13 @@ def _cb(index, dtype, page_size, num_pages, core_ranges, alias_indices=()):
     )
 
 
-def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_a, transpose_b, compute_config):
+def create_program_descriptor(
+    a, b, out, geometry: MatmulGeometry, *, transpose_a, transpose_b, compute_config, bias=None
+):
     """Build the single ProgramDescriptor for one aten_mm call (`bf16_out2d_dram` / `bf16_out2d_mcast`,
-    `bf16_splitk_combine` or `fp32_sfpu_rank1`)."""
+    `bf16_splitk_combine` or `fp32_sfpu_rank1`). `bias`: None, or the (N,) / (1, N) row bias (Refinement 7), added to
+    the fp32 accumulator once per output block by the core that finishes the block."""
+    has_bias = bias is not None
     device = a.device()
     grid_size = device.compute_with_storage_grid_size()
     num_grid_cores = grid_size.x * grid_size.y
@@ -1040,6 +1263,25 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
     full_sync = _full_sync(regime, compute_config)
     dest_tiles = _dest_tiles(full_sync)
 
+    def mcast_2d_fits(bm_, bn_):
+        """Whether the 2D multicast serves a bf16 blocking (`mcast_2d_applies` on its whole-K panels: one K window, its
+        output block, one row chunk of fp32 partial and the bias tiles)."""
+        kt = geometry.tensor_k_tiles
+        h_, _ = choose_subblock(bm_, bn_, dest_tiles)
+        chunk_rows = mcast_2d_chunk_rows(bm_, h_, a_mcast_slices(bm_ // h_, bm_ * kt * tile_a, A_MCAST_2D_SLICES_MAX))
+        return mcast_2d_applies(
+            geometry.batch_groups,
+            div_up(geometry.group_m_tiles, bm_),
+            div_up(geometry.tensor_n_tiles, bn_),
+            grid_size.x,
+            grid_size.y,
+            bm_ * kt * tile_a,
+            kt * bn_ * tile_b,
+            OUT_BLOCK_DEPTH * bm_ * bn_ * tile_out
+            + chunk_rows * bn_ * tile_fp32
+            + (BIAS_DEPTH_BLOCKS * bn_ * bias.buffer_page_size() if has_bias else 0),
+        )
+
     # ---- Output blocking (bm, bn) and the block grid ----
     bm, bn = choose_output_blocking(
         geometry.group_m_tiles,
@@ -1053,6 +1295,8 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
         lambda bm_, bn_: a_panel_bytes(bm_, geometry.tensor_k_tiles, bn_, tile_a, tile_b),
         # dram_tile_bytes: priced (lamps L2 / L9) on the bf16 output split only; split-K fills the grid along K instead.
         tile_a if DRAM_AWARE_BLOCKING and regime == REGIME_BF16_OUT2D_DRAM else None,
+        # 2D multicast (Refinement 7b): bf16 output split only (the float32 engine and split-K keep the 1D channel).
+        mcast_2d_fits if regime == REGIME_BF16_OUT2D_DRAM else None,
     )
 
     # ---- K split: Gk K slices per block, one unit (block, K slice) per core, combined along a tree ----
@@ -1124,27 +1368,86 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
         tree_parent, tree_slot, tree_children = combine_tree(num_k_slices, fan_in)
         max_children = max(len(c) for c in tree_children)
 
-    # ---- K streaming windows: sized for the (largest) K slice; each core's window count is its own (RT) ----
-    # Stream-K runs are long (a core's units ~ the unsplit run): the unsplit window rule.
-    k_chunk_max = fp32_k_chunk_max(bn, num_k_slices > 1 and not stream_k, transpose_b) if fp32_regime else None
-    k_chunk_tiles, num_k_chunks, last_k_chunk_tiles = choose_k_chunking(
-        k_slice_tiles, bm, bn, tile_a, tile_b, k_chunk_max
+    # ---- 2D multicast map (Refinement 7b): block (m, n) on core (n, m) (or (m, n)) of a sub-grid ----
+    mcast_2d = (
+        mcast_2d_orientation(num_blocks_m, num_blocks_n, grid_size.x, grid_size.y)
+        if regime == REGIME_BF16_OUT2D_DRAM and mcast_2d_fits(bm, bn)
+        else None
     )
 
-    # ---- Work split: contiguous runs of units over the full grid ----
-    all_cores, assignment = _block_assignment(grid_size, num_units)
+    # ---- K streaming windows: sized for the (largest) K slice; each core's window count is its own (RT) ----
+    # Stream-K runs are long (a core's units ~ the unsplit run): the unsplit window rule. The 2D map's panels are
+    # resident whole-K: one window (the A panel travels in row slices instead, a_slice_unit_rows).
+    k_chunk_max = fp32_k_chunk_max(bn, num_k_slices > 1 and not stream_k, transpose_b) if fp32_regime else None
+    if mcast_2d is not None:
+        k_chunk_tiles, num_k_chunks, last_k_chunk_tiles = k_slice_tiles, 1, k_slice_tiles
+    else:
+        k_chunk_tiles, num_k_chunks, last_k_chunk_tiles = choose_k_chunking(
+            k_slice_tiles, bm, bn, tile_a, tile_b, k_chunk_max
+        )
+
+    # ---- Work split: contiguous runs of units over the full grid, or the 2D map's one block per core ----
+    if mcast_2d is not None:
+        sub_w, sub_h = (num_blocks_n, num_blocks_m) if mcast_2d == "nm" else (num_blocks_m, num_blocks_n)
+        all_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(sub_w - 1, sub_h - 1))])
+        assignment = []
+        for block in range(num_blocks):
+            m_block, n_block = divmod(block, num_blocks_n)
+            x, y = (n_block, m_block) if mcast_2d == "nm" else (m_block, n_block)
+            assignment.append((ttnn.CoreCoord(x, y), block, 1))
+    else:
+        all_cores, assignment = _block_assignment(grid_size, num_units)
     # ---- A delivery: multicast along block-rows (per K slice) in S panel slices, or every core reads its own A ----
     a_panel = a_panel_bytes(bm, k_slice_tiles, bn, tile_a, tile_b, k_chunk_max)
     num_a_slices = a_mcast_slices(num_k_chunks, a_panel)
+    # bf16 matmul subblock (host-derived from the block + DEST budget, mechanism cap C1).
+    out_subblock_h, out_subblock_w = choose_subblock(bm, bn, dest_tiles)
+    a_slice_unit_rows = 0
+    if mcast_2d is not None:
+        # Row-sliced A panel: units of one subblock row (whole K), at most A_MCAST_2D_SLICES_MAX slices.
+        a_panel = bm * k_chunk_tiles * tile_a
+        a_slice_unit_rows = out_subblock_h
+        num_a_slices = a_mcast_slices(bm // out_subblock_h, a_panel, A_MCAST_2D_SLICES_MAX)
     # Stream-K: a core's run can span two block-rows; row slabs: the multicast groups are block-rows of one-block cores,
     # and a block's slabs read their own A tiles. Both read their own A.
-    a_mcast = (
-        None
-        if stream_k or num_row_slabs > 1
-        else plan_a_mcast(device, all_cores, assignment, num_units, num_grid_cores, num_blocks_n, a_panel, num_a_slices)
+    # One injector per slice: never with the injector-side transpose (bf16 transpose_a: every slice on one core).
+    a_multi_injector = not transpose_a_in_l1 and (
+        A_MCAST_2D_MULTI_INJECTOR if mcast_2d is not None else A_MCAST_MULTI_INJECTOR
     )
+    b_mcast = None
+    num_b_slices = 0
+    if mcast_2d is not None:
+        # B along block-columns next to A along block-rows: each operand crosses DRAM once.
+        num_b_slices = a_mcast_slices(num_k_chunks, k_chunk_tiles * bn * tile_b, B_MCAST_SLICES_MAX)
+        a_mcast, b_mcast = plan_mcast_2d(
+            device, all_cores, mcast_2d, num_blocks_m, num_blocks_n, num_a_slices, num_b_slices, a_multi_injector
+        )
+    elif stream_k or num_row_slabs > 1:
+        a_mcast = None
+    else:
+        a_mcast = plan_a_mcast(
+            device,
+            all_cores,
+            assignment,
+            num_units,
+            num_grid_cores,
+            num_blocks_n,
+            a_panel,
+            num_a_slices,
+            a_multi_injector,
+        )
     if a_mcast is None:
         num_a_slices = 0
+    # read_a_panel (2D map): the A injector's reader reads the panel on NoC0 (not with one injector per slice).
+    num_a_read_slices = num_a_slices if (mcast_2d is not None and A_READ_ON_READER and not a_multi_injector) else 0
+    # Which slices the reader reads (aten_mm::a_reader_reads_slice): 0 none, 1 all, 2 the even ones.
+    a_read_split = 0 if num_a_read_slices == 0 else (2 if A_READ_SPLIT_NOCS else 1)
+    a_read_after_b = (
+        num_a_read_slices > 0
+        and A_READ_AFTER_B
+        and block_compute_ns(bm * bn, geometry.tensor_k_tiles, compute_config.math_fidelity)
+        > bm * k_chunk_tiles * tile_a / A_INJECTOR_BYTES_PER_NS
+    )
     # bf16 transpose_a: with the multicast the injector transposes each slice once before its send (transpose_a_slice)
     # and every core receives logical tiles; without it every core transposes its own windows (transpose_a_window).
     # a_in_cb: the CB A lands in for compute — the reader's own A windows land STORED in the alias cb_a_stored.
@@ -1173,12 +1476,17 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
             all_cores,
             alias_indices=(CB_A_STORED,) if transpose_a_in_l1 else (),
         ),
-        _cb(CB_B_CHUNK, b.dtype, tile_b, B_CHUNK_DEPTH * b_window_tiles, all_cores),
+        # With the B channel, cb_b_chunk is the whole B K-panel (every window's slot written once).
+        _cb(CB_B_CHUNK, b.dtype, tile_b, (num_k_chunks if b_mcast else B_CHUNK_DEPTH) * b_window_tiles, all_cores),
         _cb(CB_OUT_BLOCK, out.dtype, tile_out, OUT_BLOCK_DEPTH * out_block_tiles, all_cores),
     ]
     if not fp32_regime:
         # fp32_sfpu_rank1 keeps its accumulators in DEST for the whole K range: no partial CB.
-        cbs.append(_cb(CB_PARTIAL_ACC, ttnn.float32, tile_fp32, block_tiles, all_cores))
+        # 2D map: one row chunk (panel_rows_block packs and rounds the block chunk by chunk; dest_resident_block none).
+        partial_tiles = (
+            mcast_2d_chunk_rows(bm, out_subblock_h, num_a_slices) * bn if a_slice_unit_rows != 0 else block_tiles
+        )
+        cbs.append(_cb(CB_PARTIAL_ACC, ttnn.float32, tile_fp32, partial_tiles, all_cores))
     if num_k_slices > 1:
         # A node's gather slots for its children (bf16 root: Gk - 1 peers). Allocated on every core so the address is
         # the same everywhere: a child writes into its parent's slot at its own writer's (never advanced) CB base.
@@ -1188,6 +1496,10 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
     if splat_words:
         words_pages = 2 * bm * SPLAT_WORDS_TILE_BYTES // tile_fp32
         cbs.append(_cb(CB_SPLAT_WORDS, ttnn.float32, tile_fp32, words_pages, all_cores))
+    if has_bias:
+        cbs.append(_cb(CB_BIAS, bias.dtype, bias.buffer_page_size(), BIAS_DEPTH_BLOCKS * bn, all_cores))
+    if num_a_read_slices:
+        cbs.append(_cb(CB_A_LANDED, a.dtype, CB_A_TOKEN_PAGE_BYTES, num_a_read_slices, all_cores))
 
     # ---- Shared block-grid CT args (reader and writer decode block ids identically) ----
     block_grid_ct_args = [
@@ -1224,6 +1536,13 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
     )
     reader_ct_args.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
     reader_ct_args.extend(ttnn.TensorAccessorArgs(b).get_compile_time_args())
+    # Row bias: flag, CB, accessor (B's accessor args stand in when there is no bias: the CT layout stays fixed).
+    reader_ct_args.extend([int(has_bias), CB_BIAS])
+    reader_ct_args.extend(ttnn.TensorAccessorArgs(bias if has_bias else b).get_compile_time_args())
+    reader_ct_args.append(num_b_slices)  # B panel slices (one channel each; 0: no B multicast)
+    reader_ct_args.extend([num_a_read_slices, CB_A_LANDED, a_slice_unit_rows])  # read_a_panel (2D map)
+    reader_ct_args.extend([A_READ_AHEAD_SLICES_2D, a_read_split])  # read_a_panel read-ahead, its slices
+    reader_ct_args.append(int(a_read_after_b))  # read_a_panel: the A reads leave after the core's B panel
 
     # ---- Writer ----
     writer_ct_args = (
@@ -1248,6 +1567,13 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
     )
     writer_ct_args.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     writer_ct_args.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
+    writer_ct_args.append(int(a_multi_injector and a_mcast is not None))  # one injector per panel slice
+    writer_ct_args.append(int(A_ISSUE_STAGGER and mcast_2d is not None))  # A bank stagger (2D map's injectors)
+    writer_ct_args.extend([a_read_split, CB_A_LANDED])  # read_a_panel: the slices the reader reads
+    writer_ct_args.append(a_slice_unit_rows)  # the A panel's slice unit: K windows (0) or rows (2D map)
+    a_read_ahead = A_READ_AHEAD_SLICES_2D if mcast_2d is not None else 0
+    writer_ct_args.append(a_read_ahead)  # injector read-ahead in slices (0: all up front)
+    writer_ct_args.append(int(EARLY_STORE_DRAIN))  # 2D map: receivers store ready output rows between A slices
 
     # ---- Compute ----
     if fp32_regime:
@@ -1280,10 +1606,11 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
             CB_SPLAT_WORDS,
             # Row slabs (fp32_row_split): the core's rows of the block fold into one 1 x bn accumulator set.
             int(num_row_slabs > 1),
+            # Row bias: added to the fp32 accumulators in DEST (SFPU row-broadcast add) before the block's pack.
+            int(has_bias),
+            CB_BIAS,
         ]
     else:
-        # Matmul subblock (host-derived from the block + DEST budget, mechanism cap C1).
-        out_subblock_h, out_subblock_w = choose_subblock(bm, bn, dest_tiles)
         compute_kernel_source = KERNEL_DIR / "aten_mm_compute.cpp"
         compute_ct_args = [
             bm // out_subblock_h,  # in0_num_subblocks
@@ -1303,12 +1630,19 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
             int(transpose_a_slice),  # the multicast's injector transposes each panel slice once, before its send
             num_a_slices,
             CB_A_TOKEN,
+            # Row bias: preloaded into DEST (dest_resident_block) or added in the downcast (bias_downcast_block).
+            int(has_bias),
+            CB_BIAS,
+            int(BIAS_DOWNCAST_EXACT),
+            # 2D map: the A panel's row slices (panel_rows_block); 0: K-window slices / no multicast.
+            a_slice_unit_rows,
         ]
 
     reader_rt = ttnn.RuntimeArgs()
     writer_rt = ttnn.RuntimeArgs()
     compute_rt = ttnn.RuntimeArgs()
     a_addr, b_addr, out_addr = a.buffer_address(), b.buffer_address(), out.buffer_address()
+    bias_addr = bias.buffer_address() if has_bias else 0
     unit_cores = {unit_start: core for core, unit_start, _ in assignment}
     dram_grid = device.dram_grid_size()
     num_dram_banks = dram_grid.x * dram_grid.y
@@ -1392,18 +1726,26 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
         )
         b_issue_rotation = rank % k_chunk_tiles if B_BANK_STAGGER else 0
         # The group's first unit (core) is its A injector (fixed sender 0 of every slice channel).
-        a_injector = a_mcast is not None and unit_start % num_blocks_n == 0
+        if mcast_2d is not None:
+            a_injector = unit_start % num_blocks_n == mcast_2d_a_sender(0, unit_start // num_blocks_n, num_blocks_n, False)
+        else:
+            a_injector = a_mcast is not None and unit_start % num_blocks_n == 0
         # B NoC balance: this core's NoC1 share (carve-out: B streams under B_NOC1_MIN_TILES stay on NoC0). Row slabs:
         # on (a block's slabs re-read its B panel; measured attention 20.4 -> 19.4 us).
-        b_noc1_share = (
-            num_units_this_core if stream_k else (k_tile_end - k_tile_begin) * num_blocks_this_core
-        ) * bn >= B_NOC1_MIN_TILES or num_row_slabs > 1
+        # B channel: the injector reads one B panel on NoC0, the others none.
+        b_noc1_share = b_mcast is None and (
+            (num_units_this_core if stream_k else (k_tile_end - k_tile_begin) * num_blocks_this_core) * bn
+            >= B_NOC1_MIN_TILES
+            or num_row_slabs > 1
+        )
         reader_rt[core.x][core.y] = (
             [a_addr, b_addr, block_start, num_blocks_this_core]
             + k_range_rt
             + [b_issue_rotation, num_children, int(b_noc1_share), rank % B_NOC1_PERIOD]
             + [k_rotation]  # first K window streamed (windows wrap)
             + [row_begin, row_end]  # row slab: the A tiles it touches
+            + [bias_addr]
+            + [int(a_injector)]  # read_a_panel: this core reads its block-row's A panel
         )
         writer_rt[core.x][core.y] = (
             [out_addr, block_start, num_blocks_this_core, a_addr]
@@ -1455,6 +1797,12 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
     )
     unpack_modes = [ttnn.UnpackToDestMode.Default] * NUM_CIRCULAR_BUFFERS
     unpack_modes[CB_B_CHUNK if fp32_regime else CB_PARTIAL_ACC] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if has_bias and not fp32_regime and not BIAS_DOWNCAST_EXACT:
+        # The FPU bias add (add_bias_bcast_rows) reads the partial through SrcA: no unpack-to-dest on it.
+        unpack_modes[CB_PARTIAL_ACC] = ttnn.UnpackToDestMode.Default
+    if has_bias and fp32_regime:
+        # The float32 bias tiles are staged into DEST at full precision like B (the SFPU adds them there).
+        unpack_modes[CB_BIAS] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if num_k_slices > 1:
         # A node reloads its children's fp32 partials losslessly too (packer-L1-accumulated onto its own partial).
         unpack_modes[CB_PARTIAL_GATHER] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -1477,11 +1825,21 @@ def create_program_descriptor(a, b, out, geometry: MatmulGeometry, *, transpose_
     if a_mcast is not None:
         # Slice s on channel s (semaphore s): attached back to back, so the writer chains their CT / RT offsets from
         # the first channel's named offsets.
+        # The 2D map has no split-K gather: its A channels may use ids up to the B channels' first.
+        a_sem_limit = num_a_slices if mcast_2d is not None else SEM_PARTIAL_GATHER
         for s, channel in enumerate(a_mcast):
             prefix = A_MCAST_PREFIX if s == 0 else f"{A_MCAST_PREFIX}_s{s}"
             channel.attach(program, prefix, [writer_kernel], s)  # semaphores + channel args, in place
-            assert channel.next_semaphore_id() <= SEM_PARTIAL_GATHER, "aten_mm: A channel semaphores overlap the gather"
+            assert channel.next_semaphore_id() <= a_sem_limit, "aten_mm: A channel semaphores overlap the gather"
     else:
         ttnn.attach_absent_mcast(writer_kernel, A_MCAST_PREFIX)
+    if b_mcast is not None:
+        # B slice s on channel s (semaphore S_a + s), chained from the first channel's offsets in the reader.
+        for s, channel in enumerate(b_mcast):
+            prefix = B_MCAST_PREFIX if s == 0 else f"{B_MCAST_PREFIX}_s{s}"
+            channel.attach(program, prefix, [reader_kernel], num_a_slices + s)
+            assert channel.next_semaphore_id() <= NUM_PROGRAM_SEMAPHORES, "aten_mm: B channel semaphores"
+    else:
+        ttnn.attach_absent_mcast(reader_kernel, B_MCAST_PREFIX)
     program.kernels = [reader_kernel, writer_kernel, compute_kernel]
     return program

@@ -20,6 +20,28 @@
 // once and multicasts it — and this reader streams B only, never waiting on A. Otherwise this reader also reads
 // its own A, window by window, exactly as before.
 //
+// B multicast along block-columns (deliver_b_panel, regime bf16_out2d_mcast2d, Refinement 7b): when the host maps block
+// (m, n) to core (n, m) (or (m, n)) of a sub-grid and attaches the `b_mcast` channels, the cores of a block-column — one
+// row or column of the sub-grid, one multicast rectangle — need the same B, so cb_b_chunk holds the core's whole B
+// K-panel (num_k_chunks windows at the nominal slot layout, every slot written once) and the column's injector (its
+// m_block 0 core) reads it from DRAM once and multicasts it on this RISC's NoC0, in b_mcast_slices slices of whole K
+// windows, one Flag channel each: every slice's reads issued up front (slice s tagged with transaction id s + 1), then
+// per slice: its reads landed, the B K-pad fix-up (K % 32 != 0, the last slice), its send, its windows pushed.
+// Receivers push a slice's windows as soon as its flag arrives. Single-use slots: no readiness handshake, nobody waits
+// on another core's progress. The block's bias row tiles are this core's own reads (transaction id S + 1, issued
+// first). The A channel runs along block-rows on the writer as before, so A and B each cross DRAM once.
+//
+// read_a_panel (2D map, A injector, a_read_slices > 0): the A panel's DRAM reads leave from this RISC on NoC0, the
+// DRAM-read NoC (on NoC1 the read routes wrap against the bank geometry: measured ~200 GB/s aggregate for the
+// block-rows' injectors whatever their count), straight into cb_a_chunk's slots (the writer owns the CB's FIFO and
+// reserved the same bytes); per A slice (transaction id S_b + 2 + s) this RISC hands one cb_a_landed token to the
+// writer once the slice landed (and its K padding is zeroed), and the writer multicasts it on NoC1 as before. The
+// slices are row slices of the whole-K panel (APanel), a_read_ahead of them in flight ahead of the one awaited (up-front
+// issue blocks on the NoC's outstanding-read credits); with K padding they are read one at a time (a full barrier
+// retires the K-pad NoC zeros). a_read_after_b (compute-bound blocks): the first A reads leave only once this core's B
+// panel is complete, so the B multicast has NoC0 to itself and compute starts earlier. a_read_split = 2 (parked):
+// the even slices here, the odd ones by the writer on NoC1.
+//
 // K-pad zero-fill (alignment = non_aligned, op_design.md → Dataflow Strategy (R3)). When K % 32 != 0, K tile
 // Kt-1 of each operand carries padding positions k >= K % 32 whose contents are undefined (any finite value
 // or NaN), and garbage x garbage would leak into every valid output, so both operands' K padding is zeroed in
@@ -67,6 +89,14 @@
 // Stream-K (fp32_stream_k): block i of the core is one segment of its run, K tiles [i == 0 ? k_tile_begin : 0,
 // i == last ? k_tile_end : Kt); the first segment's window split is the runtime one, the others' derive here; a root
 // (its last segment is a block's K head) gathers after its whole run.
+//
+// Row bias (Refinement 7, load_block_bias): a block this core finishes — every segment except a split-K / stream-K
+// peer's first one (a K tail, handed to its parent) — needs its N range's bias tiles (page n0 + c of the (N,) / (1, N)
+// bias: row 0 of each stored tile holds the values, rows 1..31 are padding compute never reads, so only row 0 — face 0
+// and face 1 row 0, two short reads — is fetched; the rest of the slot stays stale). They are issued with the block's
+// first K window and retired by that window's read barrier (no barrier of their own), then pushed as one bn-tile row
+// (ragged N edge: only the valid columns are read, the slot stays nominal); compute keeps them for every M tile of the
+// block.
 
 #include <cstdint>
 #include <type_traits>
@@ -76,6 +106,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "aten_mm_dataflow_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 
 namespace {
 
@@ -176,6 +207,21 @@ FORCE_INLINE void load_b_window(
     }
 }
 
+// load_block_bias: row 0 of the block's valid bias tiles (face 0 / face 1 row 0, two short reads per tile). Compute never
+// reads another row, and many cores read the same few bias pages at once, so the bytes per request decide how long that
+// DRAM hot spot lasts.
+template <typename Accessor>
+FORCE_INLINE void load_bias_row0(
+    const Accessor& bias_acc, uint32_t bias_l1, uint32_t bias_tile_bytes, uint32_t n0, uint32_t valid_cols) {
+    const uint32_t face_bytes = bias_tile_bytes / 4;
+    const uint32_t row_bytes = face_bytes / 16;
+    for (uint32_t c = 0; c < valid_cols; ++c) {
+        const uint32_t l1 = bias_l1 + c * bias_tile_bytes;
+        noc_async_read(bias_acc.get_noc_addr(n0 + c, 0), l1, row_bytes);
+        noc_async_read(bias_acc.get_noc_addr(n0 + c, face_bytes), l1 + face_bytes, row_bytes);
+    }
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -215,6 +261,31 @@ void kernel_main() {
     constexpr uint32_t b_noc1_period = get_compile_time_arg_val(21);
     constexpr auto a_args = TensorAccessorArgs<22>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
+    // Row bias (Refinement 7): flag, CB, accessor (B's args stand in when there is no bias).
+    constexpr uint32_t bias_ct = b_args.next_compile_time_args_offset();
+    constexpr bool has_bias = get_compile_time_arg_val(bias_ct) != 0;
+    constexpr uint32_t cb_bias = get_compile_time_arg_val(bias_ct + 1);
+    [[maybe_unused]] constexpr auto bias_args = TensorAccessorArgs<bias_ct + 2>();
+    // B multicast along block-columns (Refinement 7b): panel slices (one Flag channel each; 0: this reader streams its
+    // own B windows) and the channels, attached by the host from the `b_mcast` offsets (or absent).
+    constexpr uint32_t b_mcast_slices = get_compile_time_arg_val(bias_args.next_compile_time_args_offset());
+    constexpr uint32_t b_mcast_ct_offset = get_named_compile_time_arg_val("b_mcast_ct_offset");
+    constexpr uint32_t b_mcast_rt_offset = get_named_compile_time_arg_val("b_mcast_rt_offset");
+    constexpr auto b_mcast = dataflow_kernel_lib::McastArgs<b_mcast_ct_offset, b_mcast_rt_offset>();
+    static_assert(b_mcast.active == (b_mcast_slices > 0), "aten_mm: one B panel slice per attached B channel");
+    using BSlices [[maybe_unused]] = PanelSliceChannels<b_mcast_ct_offset, b_mcast_rt_offset, b_mcast_slices>;
+    // read_a_panel (2D map): the A panel's slices (0: no A channel on this map), which of them this reader reads for
+    // its writer's A multicast (a_reader_reads_slice), and the reader -> writer "slice landed" token CB.
+    constexpr uint32_t a_read_slices = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 1);
+    constexpr uint32_t cb_a_landed = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 2);
+    // A panel slice unit (2D map): 0 = whole K windows, > 0 = rows of the whole-K window (APanel).
+    constexpr uint32_t a_slice_unit_rows = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 3);
+    // read_a_panel read-ahead: slices in flight ahead of the one awaited (0: all up front; the writer's knob).
+    constexpr uint32_t a_read_ahead = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 4);
+    constexpr uint32_t a_read_split = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 5);
+    // read_a_panel after B (compute-bound blocks): the A reads leave only once this core's B panel is complete, so the
+    // B multicast (NoC0) does not share the links with them and compute starts earlier; A still keeps ahead of compute.
+    constexpr bool a_read_after_b = get_compile_time_arg_val(bias_args.next_compile_time_args_offset() + 6) != 0;
 
     constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
     constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
@@ -245,6 +316,9 @@ void kernel_main() {
     // loaded (0 / bm * 32 otherwise: every tile).
     const uint32_t a_tile_begin = get_arg_val<uint32_t>(14) / 32;
     const uint32_t a_tile_end = (get_arg_val<uint32_t>(15) + 31) / 32;
+    [[maybe_unused]] const uint32_t bias_addr = get_arg_val<uint32_t>(16);
+    // read_a_panel: this core is its block-row's A injector.
+    [[maybe_unused]] const bool a_injector = a_read_slices > 0 && get_arg_val<uint32_t>(17) != 0;
     // Segments (fp32_stream_k): block i of this core covers K tiles [i == 0 ? k_tile_begin : 0,
     // i == last ? k_tile_end : Kt); the host derives the first segment's window split (the others' derive here).
     ASSERT(
@@ -255,6 +329,8 @@ void kernel_main() {
     const uint32_t b_tile_bytes = get_tile_size(cb_b_chunk);
     const auto a_acc = TensorAccessor(a_args, a_addr, a_tile_bytes);
     const auto b_acc = TensorAccessor(b_args, b_addr, b_tile_bytes);
+    [[maybe_unused]] const uint32_t bias_tile_bytes = has_bias ? get_tile_size(cb_bias) : 0;
+    [[maybe_unused]] const auto bias_acc = TensorAccessor(bias_args, bias_addr, bias_tile_bytes);
 
     // K-padded tile plans (A: K along columns unless stored transposed; B: K along rows unless stored transposed).
     const Noc noc;
@@ -284,7 +360,171 @@ void kernel_main() {
         open_noc1();
     }
 
-    for (uint32_t i = 0; i < num_blocks_this_core; ++i) {
+    // ---- deliver_b_panel (B multicast along block-columns, Refinement 7b): one block per core ----
+    if constexpr (b_mcast_slices > 0) {
+        ASSERT(num_blocks_this_core == 1);  // the host attaches the B channels only to the 2D one-block-per-core map
+        const uint32_t n_block = block_start % num_blocks_n;
+        const uint32_t m_block = (block_start / num_blocks_n) % num_blocks_m;
+        const uint32_t batch_group = block_start / blocks_per_group;
+        const uint32_t n0 = n_block * bn;
+        const uint32_t valid_cols = (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn;
+        const uint32_t b_group_base_page = batch_group * b_batch_stride_tiles;
+        const uint32_t b_window_bytes = b_window_tiles * b_tile_bytes;
+        const bool core_holds_k_pad = (k_pad_valid != 0) && (k_tile_end == tensor_k_tiles);
+        // The column shares the K range and its window cut: injector and receivers cut the same slices.
+        auto slice_window = [&](uint32_t slice) { return a_slice_first_window<b_mcast_slices>(slice, num_k_chunks); };
+        // Transaction ids: B slice s -> s + 1, the bias -> S_b + 1, A slice s -> S_b + 2 + s.
+        constexpr uint32_t bias_trid = b_mcast_slices + 1;
+        constexpr uint32_t a_trid0 = bias_trid + 1;
+        // read_a_panel: the block-row's A panel (cb_a_chunk's bytes, reserved by the writer, which owns the FIFO).
+        const APanel<tensor_k_tiles, k_chunk_tiles, bm, transpose_a, m_tiles_per_image, a_read_slices, a_slice_unit_rows,
+                     decltype(a_acc)>
+            a_panel{
+                a_acc,
+                get_write_ptr(cb_a_in),
+                a_tile_bytes,
+                batch_group * a_batch_stride_tiles,
+                m_block * bm,
+                (group_m_tiles - m_block * bm) < bm ? (group_m_tiles - m_block * bm) : bm,
+                k_tile_begin,
+                num_k_chunks,
+                last_k_chunk_tiles,
+                core_holds_k_pad,
+                a_k_pad_plan,
+                0};
+
+        cb_reserve_back(cb_b_chunk, num_k_chunks * b_window_tiles);
+        const uint32_t b_panel_l1 = get_write_ptr(cb_b_chunk);
+        // load_block_bias: this core's own row-0 reads, issued first under their own transaction id.
+        if constexpr (has_bias) {
+            cb_reserve_back(cb_bias, bn);
+            dataflow_kernel_lib::set_read_trid(noc, bias_trid);
+#ifndef ATEN_MM_ABLATE_BIAS_READ
+            load_bias_row0(bias_acc, get_write_ptr(cb_bias), bias_tile_bytes, n0, valid_cols);
+#endif
+        }
+        const bool b_injector = b_mcast.can_send();
+        if (b_injector) {
+            MaybeDeviceZoneScope("reader_b_slice_reads");  // issue only
+            for (uint32_t slice = 0; slice < b_mcast_slices; ++slice) {
+                dataflow_kernel_lib::set_read_trid(noc, slice + 1);
+                for (uint32_t chunk = slice_window(slice); chunk < slice_window(slice + 1); ++chunk) {
+                    const bool last_chunk = chunk == num_k_chunks - 1;
+                    load_b_window<
+                        tensor_k_tiles,
+                        tensor_n_tiles,
+                        bn,
+                        transpose_b,
+                        b_column_major_issue,
+                        b_noc1_period,
+                        BPass::AllNoc0>(
+                        b_acc,
+                        b_panel_l1 + chunk * b_window_bytes,
+                        b_tile_bytes,
+                        b_group_base_page,
+                        n0,
+                        valid_cols,
+                        k_tile_begin + chunk * k_chunk_tiles,
+                        last_chunk ? last_k_chunk_tiles : k_chunk_tiles,
+                        core_holds_k_pad && last_chunk,
+                        b_k_pad_plan,
+                        noc,
+                        b_cb,
+                        0,
+                        0);
+                }
+            }
+        }
+        // read_a_panel, K tile-aligned: every A slice's reads on the wire up front, behind B's (with K padding they are
+        // issued slice by slice below: a full barrier retires the K-pad NoC zeros, and would wait for every slice).
+        constexpr uint32_t a_ahead = a_read_ahead == 0 ? a_read_slices : a_read_ahead;
+        uint32_t a_issued = 0;
+        auto a_issue_upto = [&](uint32_t end) {
+            if constexpr (a_read_slices > 0 && k_pad_valid == 0) {
+                for (; a_issued < end && a_issued < a_read_slices; ++a_issued) {
+                    if (!a_reader_reads_slice<a_read_split>(a_issued)) {
+                        continue;
+                    }
+                    dataflow_kernel_lib::set_read_trid(noc, a_trid0 + a_issued);
+#ifndef ATEN_MM_ABLATE_A_READ
+                    a_panel.read(a_issued, noc, a_cb);
+#endif
+                }
+                dataflow_kernel_lib::set_read_trid(noc, 0);
+            }
+        };
+        if (a_injector && !a_read_after_b) {
+            MaybeDeviceZoneScope("reader_a_slice_reads");  // issue only
+            a_issue_upto(a_ahead);
+        }
+        dataflow_kernel_lib::set_read_trid(noc, 0);  // untagged again
+        if constexpr (has_bias) {
+            dataflow_kernel_lib::async_read_barrier_with_trid(noc, bias_trid);
+            cb_push_back(cb_bias, bn);
+        }
+        {
+            MaybeDeviceZoneScope("reader_b_panel");  // injector: reads landing + sends; receiver: waiting for the slices
+            for (uint32_t slice = 0; slice < b_mcast_slices; ++slice) {
+                const uint32_t w0 = slice_window(slice), w1 = slice_window(slice + 1);
+                if (w0 == w1) {
+                    continue;  // fewer windows than slices
+                }
+                if (b_injector) {
+                    if (core_holds_k_pad && w1 == num_k_chunks) {
+                        noc_async_read_barrier();  // the K-pad tile's NoC zeros are not counted per transaction id
+                        if constexpr (k_pad_valid != 0) {
+                            if (b_k_pad_plan.cpu_col_byte != 0) {  // partial K columns (B stored transposed)
+                                const uint32_t last_row_l1 = b_panel_l1 + (num_k_chunks - 1) * b_window_bytes +
+                                                             (last_k_chunk_tiles - 1) * bn * b_tile_bytes;
+                                for (uint32_t c = 0; c < valid_cols; ++c) {
+                                    zero_k_pad_partial_cols(last_row_l1 + c * b_tile_bytes, b_k_pad_plan);
+                                }
+                            }
+                        }
+                    } else {
+                        dataflow_kernel_lib::async_read_barrier_with_trid(noc, slice + 1);
+                    }
+#ifndef ATEN_MM_ABLATE_B_MCAST  // perf-only ablation: no B multicast (receivers push their slots unfilled)
+                    BSlices::send(slice, noc, b_panel_l1 + w0 * b_window_bytes, (w1 - w0) * b_window_bytes);
+#endif
+                } else {
+#ifndef ATEN_MM_ABLATE_B_MCAST
+                    BSlices::receive(slice, noc);
+#endif
+                }
+                cb_push_back(cb_b_chunk, (w1 - w0) * b_window_tiles);
+            }
+        }
+        // read_a_panel: one cb_a_landed token per landed A slice (K padding zeroed).
+        if constexpr (a_read_slices > 0 && a_read_split != 0) {
+            if (a_injector) {
+                MaybeDeviceZoneScope("reader_a_slices_landed");
+                a_issue_upto(a_ahead);  // a_read_after_b: the first reads leave now
+                for (uint32_t slice = 0; slice < a_read_slices; ++slice) {
+                    if (a_panel.tiles(slice) == 0 || !a_reader_reads_slice<a_read_split>(slice)) {
+                        continue;
+                    }
+                    if constexpr (k_pad_valid != 0) {
+                        // Slice by slice: issue, full barrier (DRAM reads + K-pad NoC zeros), the RISC's K-pad share.
+#ifndef ATEN_MM_ABLATE_A_READ
+                        a_panel.read(slice, noc, a_cb);
+#endif
+                        noc_async_read_barrier();
+                        if (a_panel.holds_k_pad(slice)) {
+                            a_panel.fix_k_pad(slice);
+                        }
+                    } else {
+                        dataflow_kernel_lib::async_read_barrier_with_trid(noc, a_trid0 + slice);
+                        a_issue_upto(slice + 1 + a_ahead);
+                    }
+                    cb_reserve_back(cb_a_landed, 1);
+                    cb_push_back(cb_a_landed, 1);
+                }
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < (b_mcast_slices > 0 ? 0 : num_blocks_this_core); ++i) {
         const uint32_t block_id = block_start + i;
         const uint32_t n_block = block_id % num_blocks_n;
         const uint32_t m_block = (block_id / num_blocks_n) % num_blocks_m;
@@ -309,6 +549,8 @@ void kernel_main() {
             i == 0 ? last_k_chunk_tiles : seg_k_end - seg_k_begin - (seg_k_chunks - 1) * k_chunk_tiles;
         // The segment's last window holds K tile Kt-1 (the padded one) iff its K range reaches the end of K.
         const bool seg_holds_k_pad = (k_pad_valid != 0) && (seg_k_end == tensor_k_tiles);
+        // load_block_bias: this core finishes the block (not a peer's K tail).
+        [[maybe_unused]] const bool seg_bias = has_bias && !(i == 0 && k_slice_role == K_SLICE_PEER);
 
         // load_block_operands: seg_k_chunks windows covering [seg_k_begin, seg_k_end).
         // Stage zone (permanent, per block): occupancy of the block's K stream — ring reserves (back-pressure from
@@ -326,6 +568,17 @@ void kernel_main() {
             // The window holding K tile Kt-1 (once per block); constant-folded away when K is tile-aligned.
             const bool has_k_pad = (k_pad_valid != 0) && seg_holds_k_pad && last_chunk;
 
+            if constexpr (has_bias) {
+                if (seg_bias && step == 0) {  // issued with the block's first window, retired by its barrier
+                    cb_reserve_back(cb_bias, bn);
+                    const uint32_t bias_l1 = get_write_ptr(cb_bias);
+#ifndef ATEN_MM_ABLATE_BIAS_READ  // perf-only ablation (host PERF_ABLATION_DEFINES): bias payload skipped, sync kept
+                    load_bias_row0(bias_acc, bias_l1, bias_tile_bytes, n0, valid_cols);
+#else
+                    (void)bias_l1;
+#endif
+                }
+            }
             if constexpr (!a_from_writer) {
                 cb_reserve_back(cb_a_in, a_window_tiles);
             }
@@ -396,6 +649,11 @@ void kernel_main() {
             noc_async_read_barrier();  // DRAM reads and K-pad NoC zeros of the window (NoC0)
             if (noc1_open) {
                 noc_async_read_barrier(1);  // the window's NoC1 share
+            }
+            if constexpr (has_bias) {
+                if (seg_bias && step == 0) {
+                    cb_push_back(cb_bias, bn);
+                }
             }
 
             if constexpr (k_pad_valid != 0) {

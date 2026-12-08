@@ -47,6 +47,11 @@
 //                  is M % 32 mod 2 / mod 4, a compile-time constant: only that tail is instantiated.
 //   After the K stream the accumulators are rearranged back to the standard tile layout and packed straight into
 //   the Float32 cb_out_block (no cb_partial_acc: pattern "pack into the destination").
+//   Row bias (Refinement 7, bias_epilogue): on a block this core finishes (unsplit, the combine-tree root, a stream-K
+//   segment that starts at k = 0 — never a peer's partial), the bn float32 bias tiles are staged into the free B stage
+//   slots by the same one-call unpack-to-dest as a K tile's B (UnpackToDestFp32: exact), and the SFPU adds row 0 of
+//   bias tile j to every row of each accumulator C(i, j) (sfpu_add_bcast_row, fp32) before the block's single pack;
+//   a tree root's children's partials then fold on top as before. Bias rows 1..31 are padding and never read.
 //   The math RISC's L1 data cache (off at boot) is switched on for each window's A reads and restored after.
 //
 //   Split-K (fp32_split_k, under-filled grids): the core's K range is one K slice of its block (window count / last
@@ -88,6 +93,9 @@
 // a shorter length) under the justification above; measured bit-identical to the full sweep on every valid element.
 // Row slabs (fp32_row_split) add none either: the same kernels (and splat words) with moved row bounds and a
 // different accumulator base; measured bit-identical to the unsplit sweep on every row (<= 2 K windows).
+// Row bias (bias_epilogue) adds no new raw mechanism: the bias tiles are staged with the existing unpack_b_to_dest /
+// math_b_unpacked pair, and the add is the public compute API sfpu_add_bcast_row on the block's DEST (no helper adds a
+// row-broadcast operand to fp32 DEST values in place; the bias helper reads its operand through the 19-bit SrcA).
 // The split-K combine is helper-expressed (ckl::eltwise_chain, as the bf16 root's combine_block): the kernel's own DEST
 // lifecycle is released before it, so the helper owns its acquire / pack / release and the L1-accumulate state.
 //
@@ -132,7 +140,9 @@
 #include "api/compute/transpose.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/pack.h"
+#include "api/compute/sfpu_binary_bcast.h"
 #include "api/debug/assert.h"
+#include "aten_mm_split_k.hpp"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
@@ -1269,6 +1279,9 @@ void kernel_main() {
     // they fold into ONE 1 x bn accumulator set, row r of any of the block's A tiles at accumulator row r).
     constexpr bool row_slabs = get_compile_time_arg_val(22) != 0;
     static_assert(!row_slabs || num_k_slices == 1, "row slabs: whole-K units, one per core");
+    // Row bias (Refinement 7): staged into the B stage slots and added by the SFPU before the block's pack.
+    constexpr bool has_bias = get_compile_time_arg_val(23) != 0;
+    [[maybe_unused]] constexpr uint32_t cb_bias = get_compile_time_arg_val(24);
     static_assert(m_rows_last >= 1 && m_rows_last <= 32, "valid rows of an image's last M tile");
 
     constexpr uint32_t block_tiles = bm * bn;
@@ -1296,6 +1309,7 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t k_tile_end = get_arg_val<uint32_t>(8);
     const uint32_t row_begin = get_arg_val<uint32_t>(9);  // 0 and bm * 32 unless row slabs
     const uint32_t row_end = get_arg_val<uint32_t>(10);
+    [[maybe_unused]] const uint32_t k_slice_role = get_arg_val<uint32_t>(3);  // a peer's first segment adds no bias
 
     compute_kernel_hw_startup(cb_b_chunk, cb_out_block);
     // B staging (unpack-to-dest fp32, plus the in-DEST 32-bit whole-tile transpose for a stored-transposed B) and the
@@ -1306,6 +1320,11 @@ void kernel_main() {
         MATH((llk_math_transpose_dest_init<true, true>()));
     }
     MATH((llk_math_eltwise_binary_sfpu_init<SfpuType::unused>()));
+    if constexpr (has_bias) {
+        // Before math_sfpu_matmul_init: the shared SFPU config reset must not clobber the quad's SFPLOADMACRO setup.
+        // The row broadcast keeps no state; it addresses DEST through ADDR_MOD_7 (zero stride, as AM_FIXED).
+        sfpu_add_bcast_row_init();
+    }
     MATH((math_sfpu_matmul_init<bn, stage_dst>()));
     // Splat words ring: 2 slots of bm A tiles' words (UNPACK resolves the base and mailboxes it to MATH / PACK).
     [[maybe_unused]] uint32_t words_base = 0;
@@ -1458,6 +1477,19 @@ void kernel_main() {
         {
             MaybeDeviceZoneScope("compute_fp32_restore");
             MATH((math_restore_accumulators<acc_tiles>()));
+        }
+        if constexpr (has_bias) {
+            // bias_epilogue: this core finishes the block unless it is a peer's first segment (a K tail).
+            if (!(block == 0 && k_slice_role == aten_mm::K_SLICE_PEER)) {
+                MaybeDeviceZoneScope("compute_fp32_bias");
+                cb_wait_front(cb_bias, bn);
+                UNPACK((unpack_b_to_dest(cb_bias, 0)));  // the block's MOP: 4 * bn faces, one call
+                MATH((math_b_unpacked<stage_dst, bn>()));
+                for (uint32_t t = 0; t < acc_tiles; ++t) {
+                    sfpu_add_bcast_row(t, stage_dst + t % bn);  // C(i, j) += bias_j row 0, every row (fp32)
+                }
+                cb_pop_front(cb_bias, bn);
+            }
         }
         tile_regs_commit();
 

@@ -15,6 +15,10 @@
 //
 // transpose_a (Refinement 4): the A window load reads the STORED (k, m) tile into the logical slot (m, k) (a_row_page)
 // and zeroes its K padding along the stored rows; the compute kernel transposes (bf16) or reads it transposed (fp32).
+//
+// Panel slice channels (PanelSliceChannels): the resident K-panels the multicasts land in — A along block-rows (writer,
+// NoC1, Refinement 3) and B along block-columns (reader, NoC0, Refinement 7b) — travel in slices of whole K windows,
+// one Flag channel per slice.
 
 #pragma once
 
@@ -22,6 +26,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "aten_mm_split_k.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 
 namespace aten_mm {
 
@@ -154,6 +159,9 @@ FORCE_INLINE uint32_t a_row_page(uint32_t a_group_base_page, uint32_t m_global, 
 // A window: rows [m0, m0 + valid_rows) of the block, K tiles [k0, k0 + k_width), landed as STORED tiles at the
 // logical slot r * k_chunk_tiles + k (with transpose_a the compute kernel transposes each tile in its own L1). With
 // has_k_pad the window's last K tile is K tile Kt-1 and is loaded through the K-pad plan.
+// k_rotation (A bank stagger, Refinement 7b): each row's full K tiles are issued starting at tile k_rotation % full_k
+// and wrapping (slots unchanged, only the order the reads leave the core): several injectors whose rows start on the
+// same DRAM bank (row pages m * Kt with Kt * bm % banks == 0) then read different banks at the same time.
 template <
     uint32_t tensor_k_tiles,
     uint32_t k_chunk_tiles,
@@ -172,14 +180,17 @@ FORCE_INLINE void load_a_window(
     bool has_k_pad,
     const KPadTilePlan& k_pad_plan,
     const Noc& noc,
-    const CircularBuffer& cb) {
+    const CircularBuffer& cb,
+    uint32_t k_rotation = 0) {
     const uint32_t full_k = k_width - (has_k_pad ? 1 : 0);
+    const uint32_t rot = full_k != 0 ? k_rotation % full_k : 0;
     for (uint32_t r = 0; r < valid_rows; ++r) {
         uint32_t k_stride;
         const uint32_t row_page =
             a_row_page<tensor_k_tiles, transpose_a, m_tiles_per_image>(a_group_base_page, m0 + r, k0, k_stride);
         const uint32_t row_l1 = l1_base + r * k_chunk_tiles * tile_bytes;
-        for (uint32_t k = 0; k < full_k; ++k) {
+        for (uint32_t kk = 0; kk < full_k; ++kk) {
+            const uint32_t k = kk + rot < full_k ? kk + rot : kk + rot - full_k;
             noc_async_read_page(row_page + k * k_stride, a_acc, row_l1 + k * tile_bytes);
         }
         if (has_k_pad) {
@@ -200,5 +211,159 @@ FORCE_INLINE void zero_a_k_pad_partial_cols(
         zero_k_pad_partial_cols(window_l1 + (r * k_chunk_tiles + last_k) * tile_bytes, p);
     }
 }
+
+// ---- The A K-panel the A multicast delivers ----
+
+// The A K-panel as laid out in cb_a_chunk (shared by the writer's injector and, on the 2D map, the reader that reads it
+// on NoC0): num_k_chunks windows of bm x k_chunk_tiles (slot r * k_chunk_tiles + k within a window). It travels in
+// `num_slices` slices; slice s covers units [first(s), first(s + 1)) (a_slice_first_window) of the panel, where a unit
+// is one K window (unit_rows = 0: compute consumes the panel window by window) or unit_rows rows of the whole-K window
+// (unit_rows > 0, the 2D map's row-sliced panel, num_k_chunks = 1: compute consumes it chunk of rows by chunk of
+// rows). Rows past the tensor are never read (their slots stay stale and only feed output rows the writer skips).
+template <
+    uint32_t tensor_k_tiles,
+    uint32_t k_chunk_tiles,
+    uint32_t bm,
+    bool transpose_a,
+    uint32_t m_tiles_per_image,
+    uint32_t num_slices,
+    uint32_t unit_rows,
+    typename Accessor>
+struct APanel {
+    static constexpr uint32_t window_tiles = bm * k_chunk_tiles;
+    const Accessor& acc;
+    uint32_t l1;  // the panel's base (cb_a_chunk's first slot)
+    uint32_t tile_bytes;
+    uint32_t group_base_page;
+    uint32_t m0;
+    uint32_t valid_rows;
+    uint32_t k_tile_begin;
+    uint32_t num_k_chunks;
+    uint32_t last_k_chunk_tiles;
+    bool core_holds_k_pad;  // the core's K range ends at K tile Kt-1 and K % 32 != 0
+    KPadTilePlan plan;
+    uint32_t issue_rotation;  // A bank stagger (0: in order)
+
+    uint32_t units() const { return unit_rows != 0 ? bm / unit_rows : num_k_chunks; }
+    uint32_t unit_tiles() const { return unit_rows != 0 ? unit_rows * k_chunk_tiles : window_tiles; }
+    uint32_t first_unit(uint32_t slice) const { return a_slice_first_window<num_slices>(slice, units()); }
+    uint32_t first_tile(uint32_t slice) const { return first_unit(slice) * unit_tiles(); }
+    // Tiles of slice `slice` (0 when the panel has fewer units than slices).
+    uint32_t tiles(uint32_t slice) const { return first_tile(slice + 1) - first_tile(slice); }
+    uint32_t slice_l1(uint32_t slice) const { return l1 + first_tile(slice) * tile_bytes; }
+    // Valid rows [r0, r0 + n) of a row slice.
+    uint32_t row0(uint32_t slice) const { return first_unit(slice) * unit_rows; }
+    uint32_t valid_slice_rows(uint32_t slice) const {
+        const uint32_t r0 = row0(slice), r1 = first_unit(slice + 1) * unit_rows;
+        return r0 >= valid_rows ? 0 : (r1 < valid_rows ? r1 : valid_rows) - r0;
+    }
+    // The slice holds K tile Kt-1 (row slices: every one; window slices: the one with the last window).
+    bool holds_k_pad(uint32_t slice) const {
+        return core_holds_k_pad && (unit_rows != 0 || first_unit(slice + 1) == num_k_chunks);
+    }
+
+    // Issue the slice's DRAM reads (and the K-pad tiles' NoC zeros) on `noc`.
+    void read(uint32_t slice, const Noc& noc, const CircularBuffer& cb) const {
+        if constexpr (unit_rows != 0) {
+            const uint32_t r0 = row0(slice);
+            load_a_window<tensor_k_tiles, k_chunk_tiles, transpose_a, m_tiles_per_image>(
+                acc,
+                l1 + r0 * k_chunk_tiles * tile_bytes,
+                tile_bytes,
+                group_base_page,
+                m0 + r0,
+                valid_slice_rows(slice),
+                k_tile_begin,
+                last_k_chunk_tiles,
+                core_holds_k_pad,
+                plan,
+                noc,
+                cb,
+                issue_rotation);
+        } else {
+            for (uint32_t chunk = first_unit(slice); chunk < first_unit(slice + 1); ++chunk) {
+                const bool last_chunk = chunk == num_k_chunks - 1;
+                load_a_window<tensor_k_tiles, k_chunk_tiles, transpose_a, m_tiles_per_image>(
+                    acc,
+                    l1 + chunk * window_tiles * tile_bytes,
+                    tile_bytes,
+                    group_base_page,
+                    m0,
+                    valid_rows,
+                    k_tile_begin + chunk * k_chunk_tiles,
+                    last_chunk ? last_k_chunk_tiles : k_chunk_tiles,
+                    core_holds_k_pad && last_chunk,
+                    plan,
+                    noc,
+                    cb,
+                    issue_rotation);
+            }
+        }
+    }
+
+    // After a full read barrier: the RISC's share of the K-pad fill (partial K columns) of a slice that holds it.
+    void fix_k_pad(uint32_t slice) const {
+        if constexpr (unit_rows != 0) {
+            zero_a_k_pad_partial_cols<k_chunk_tiles>(
+                l1 + row0(slice) * k_chunk_tiles * tile_bytes,
+                tile_bytes,
+                valid_slice_rows(slice),
+                last_k_chunk_tiles - 1,
+                plan);
+        } else {
+            zero_a_k_pad_partial_cols<k_chunk_tiles>(
+                l1 + (num_k_chunks - 1) * window_tiles * tile_bytes,
+                tile_bytes,
+                valid_rows,
+                last_k_chunk_tiles - 1,
+                plan);
+        }
+    }
+};
+
+// ---- Panel slice channels ----
+
+// The panel slices' channels: slice s travels on the s-th of N Flag channels the host attached back to back from one
+// prefix's offsets (`a_mcast`: the A panel along block-rows, writer; `b_mcast`: the B panel along block-columns,
+// reader; each channel a fixed-sender ttnn.Mcast of the same groups). N = 0: no multicast (nothing instantiated).
+// Helper bypass (ergonomics, not capability): McastArgs decodes ONE channel; N channels are N decoders chained by
+// their next-offset methods, indexed at runtime here.
+template <uint32_t CT, uint32_t RT, uint32_t N>
+struct PanelSliceChannels {
+    using Head = dataflow_kernel_lib::McastArgs<CT, RT>;
+    using Next = PanelSliceChannels<Head::next_compile_time_args_offset(), Head::next_runtime_args_offset(), N - 1>;
+    // Multicast [l1, l1 + bytes) into the same address of the group's cores on channel `slice`. The panel's slots are
+    // single-use and never rewritten after their send, and the channel's flag has one writer: no source guard.
+    static void send(uint32_t slice, const Noc& noc, uint32_t l1, uint32_t bytes) {
+        if (slice == 0) {
+            constexpr Head channel{};
+            channel.sender(noc).template send<dataflow_kernel_lib::SourceL1Guard::CallerManaged>(l1, l1, bytes);
+        } else {
+            Next::send(slice - 1, noc, l1, bytes);
+        }
+    }
+    static void receive(uint32_t slice, const Noc& noc) {
+        if (slice == 0) {
+            constexpr Head channel{};
+            channel.receiver(noc).receive();
+        } else {
+            Next::receive(slice - 1, noc);
+        }
+    }
+    // This core is slice `slice`'s sender (one injector per slice: the channels' fixed senders differ).
+    static bool can_send(uint32_t slice) {
+        if (slice == 0) {
+            constexpr Head channel{};
+            return channel.can_send();
+        }
+        return Next::can_send(slice - 1);
+    }
+};
+template <uint32_t CT, uint32_t RT>
+struct PanelSliceChannels<CT, RT, 0> {
+    static void send(uint32_t, const Noc&, uint32_t, uint32_t) {}
+    static void receive(uint32_t, const Noc&) {}
+    static bool can_send(uint32_t) { return false; }
+};
 
 }  // namespace aten_mm

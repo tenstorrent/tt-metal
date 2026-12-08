@@ -20,6 +20,13 @@
 // share opens only after this core's panel has landed), and this RISC is otherwise idle until the output exists.
 // Measured: A on the reader's NoC0 paid 2-10 us of multicast time and a 3.9 us panel read in the B-response traffic.
 //
+// 2D map (regime bf16_out2d_mcast2d, Refinement 7b): the group is one row or column of the sub-grid (one rectangle), its
+// injector the core on the sub-grid's diagonal; the panel is ONE whole-K window cut into row slices (APanel unit_rows =
+// the compute subblock height: compute multiplies each slice's rows as soon as it has them); the injector's READER reads
+// the slices on NoC0 and hands each over with a cb_a_landed token (a_read_split), this RISC only multicasts them; with
+// the writer reading, a_read_ahead slices are in flight ahead of the one sent (up-front issue blocked on the NoC's
+// outstanding-read credits until most of the panel was on the wire, holding the first send).
+//
 // transpose_a_slice (bfloat16 with transpose_a; injector only): the panel carries STORED tiles; before a slice's send,
 // this kernel hands it to its own compute through cb_a_stored (alias of cb_a_chunk: pushed up to the slice's end),
 // which transposes it in place and answers with one cb_a_token page; the slice then travels as LOGICAL tiles, so no
@@ -42,9 +49,11 @@
 // by necessity: no helper writes a byte range of a page (TensorAccessor::get_noc_addr(page, offset) + noc_async_write).
 //
 // store_block: for each output block this core owns, drain cb_out_block one block-row (bn tiles, TileRowMajor) at
-// a time: one wait_front(bn), the row's valid tiles written back to back, one flush, one pop_front(bn). Ragged block
-// edges: rows / columns past the tensor are never written, but every wait / pop stays at the nominal bn so the CB
-// ring closes exactly once per block.
+// a time (store_row): one wait_front(bn), the row's valid tiles written back to back, one flush, one pop_front(bn).
+// Ragged block edges: rows / columns past the tensor are never written, but every wait / pop stays at the nominal bn so
+// the CB ring closes exactly once per block. 2D map, parked knob EARLY_STORE_DRAIN: an A receiver stores the rows
+// compute has finished between A slices (non-blocking, cb_pages_available_at_front); measured slower (the stores
+// compete with the A delivery), so by default the block is stored after the panel.
 //
 // B NoC balance: the reader (NCRISC) issues part of its B stream on this RISC's NoC1, which advances NoC1's
 // read-response counter behind this RISC's back; both exits re-sync this RISC's NoC1 read count from the NIU so the
@@ -57,46 +66,12 @@
 #include "api/debug/assert.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "aten_mm_dataflow_common.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 using namespace aten_mm;
 
 namespace {
-
-// The panel slices' channels: slice s travels on the s-th of N Flag channels the host attached back to back from the
-// `a_mcast` offsets (each a fixed-sender ttnn.Mcast of the same groups). N = 0: no multicast (nothing instantiated).
-// Helper bypass (ergonomics, not capability): McastArgs decodes ONE channel; N channels are N decoders chained by
-// their next-offset methods, indexed at runtime here.
-template <uint32_t CT, uint32_t RT, uint32_t N>
-struct APanelSliceChannels {
-    using Head = dataflow_kernel_lib::McastArgs<CT, RT>;
-    using Next = APanelSliceChannels<Head::next_compile_time_args_offset(), Head::next_runtime_args_offset(), N - 1>;
-    // Multicast [l1, l1 + bytes) into the same address of the group's cores on channel `slice`. The panel's slots are
-    // single-use and never rewritten after their send, and the channel's flag has one writer: no source guard.
-    static void send(uint32_t slice, const Noc& noc, uint32_t l1, uint32_t bytes) {
-        if (slice == 0) {
-            constexpr Head channel{};
-            channel.sender(noc).template send<dataflow_kernel_lib::SourceL1Guard::CallerManaged>(l1, l1, bytes);
-        } else {
-            Next::send(slice - 1, noc, l1, bytes);
-        }
-    }
-    static void receive(uint32_t slice, const Noc& noc) {
-        if (slice == 0) {
-            constexpr Head channel{};
-            channel.receiver(noc).receive();
-        } else {
-            Next::receive(slice - 1, noc);
-        }
-    }
-};
-template <uint32_t CT, uint32_t RT>
-struct APanelSliceChannels<CT, RT, 0> {
-    static void send(uint32_t, const Noc&, uint32_t, uint32_t) {}
-    static void receive(uint32_t, const Noc&) {}
-};
 
 // Row slab (fp32_row_split): padded rows [lo, hi) of the packed tile at l1_tile into output page `page`, at the same
 // offsets. TILE layout: rows 0-15 are faces 0 / 1, rows 16-31 faces 2 / 3; a face row is face_bytes / 16 contiguous
@@ -176,13 +151,33 @@ void kernel_main() {
     constexpr uint32_t cb_a_token = get_compile_time_arg_val(22);
     constexpr auto out_args = TensorAccessorArgs<23>();
     constexpr auto a_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    // One injector per panel slice (A_MCAST_MULTI_INJECTOR): slice s's channel has the group's core s as its fixed
+    // sender, so the panel's DRAM reads and multicasts spread over the group instead of queueing on its first core.
+    constexpr bool a_multi_injector = get_compile_time_arg_val(a_args.next_compile_time_args_offset()) != 0;
+    // A bank stagger (Refinement 7b): the injector of block-row m starts each row's K reads at tile m (wrapping), so the
+    // block-rows' injectors, whose rows all start on the same DRAM bank, spread over the banks. 0: in order.
+    constexpr bool a_issue_stagger = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 1) != 0;
+    // read_a_panel (2D map, Refinement 7b): which A slices the injector's READER reads on NoC0 and hands over with one
+    // cb_a_landed token each (aten_mm::a_reader_reads_slice: 0 none, 1 every slice, 2 the even ones); this kernel reads
+    // the others on NoC1 and multicasts every slice.
+    constexpr uint32_t a_read_split = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 2);
+    constexpr uint32_t cb_a_landed = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 3);
+    // A panel slice unit (2D map, Refinement 7b): 0 = whole K windows; > 0 = this many rows of the whole-K window (the
+    // row-sliced panel compute consumes chunk of rows by chunk of rows).
+    constexpr uint32_t a_slice_unit_rows = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 4);
+    // Injector read-ahead (Refinement 7b): slices whose DRAM reads are in flight before the first send (and, after each
+    // send, the next one issued); 0 = every slice's reads up front. Issuing blocks once the NoC's outstanding-read
+    // credits run out, so up-front issue holds the first send until most of the panel is on the wire.
+    constexpr uint32_t a_read_ahead = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 5);
+    // Early drain of finished output rows between A slices (2D map, receivers; host knob EARLY_STORE_DRAIN).
+    constexpr bool early_drain = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 6) != 0;
     // A multicast channels along block-rows: the first one (slice 0) attached by the host (ttnn.Mcast), the others
     // right after it, or absent (ABSENT tag -> !active, a_mcast_slices = 0).
     constexpr uint32_t a_mcast_ct_offset = get_named_compile_time_arg_val("a_mcast_ct_offset");
     constexpr uint32_t a_mcast_rt_offset = get_named_compile_time_arg_val("a_mcast_rt_offset");
     constexpr auto a_mcast = dataflow_kernel_lib::McastArgs<a_mcast_ct_offset, a_mcast_rt_offset>();
     static_assert(a_mcast.active == (a_mcast_slices > 0), "aten_mm: one panel slice per attached A channel");
-    using ASlices [[maybe_unused]] = APanelSliceChannels<a_mcast_ct_offset, a_mcast_rt_offset, a_mcast_slices>;
+    using ASlices [[maybe_unused]] = PanelSliceChannels<a_mcast_ct_offset, a_mcast_rt_offset, a_mcast_slices>;
 
     constexpr uint32_t blocks_per_group = num_blocks_m * num_blocks_n;
 
@@ -201,6 +196,56 @@ void kernel_main() {
     const uint32_t row_end = get_arg_val<uint32_t>(13);
     const bool row_slabs = get_arg_val<uint32_t>(14) != 0;
 
+    // ---- store_row: output tile row r of block `block_id` (bn tiles at cb_out_block's front, TileRowMajor) ----
+    const uint32_t tile_bytes = get_tile_size(cb_out_block);
+    const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
+    // Rows past the tensor are never written, but every wait / pop stays at the nominal bn so the ring closes exactly
+    // once per block. The block's geometry is decoded once per block (OutBlock), not per row.
+    struct OutBlock {
+        uint32_t first_page;  // page of the block's tile (0, 0)
+        uint32_t valid_rows;
+        uint32_t valid_cols;
+    };
+    auto out_block = [&](uint32_t block_id) {
+        const uint32_t m0 = ((block_id / num_blocks_n) % num_blocks_m) * bm;
+        const uint32_t n0 = (block_id % num_blocks_n) * bn;
+        return OutBlock{
+            (block_id / blocks_per_group) * c_batch_stride_tiles + m0 * tensor_n_tiles + n0,
+            (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm,
+            (tensor_n_tiles - n0) < bn ? (tensor_n_tiles - n0) : bn};
+    };
+    auto store_row = [&](const OutBlock& blk, uint32_t r) {
+        cb_wait_front(cb_out_block, bn);
+        if (r < blk.valid_rows) {
+            const uint32_t l1_row = get_read_ptr(cb_out_block);
+            const uint32_t row_page = blk.first_page + r * tensor_n_tiles;
+#ifndef ATEN_MM_ABLATE_STORE  // perf-only ablation (host PERF_ABLATION_DEFINES): output payload skipped
+            for (uint32_t c = 0; c < blk.valid_cols; ++c) {
+                noc_async_write_page(row_page + c, out_acc, l1_row + c * tile_bytes);
+            }
+#else
+            (void)row_page;
+            (void)l1_row;
+#endif
+            noc_async_writes_flushed();  // the row's L1 source may be reused once flushed
+        }
+        cb_pop_front(cb_out_block, bn);
+    };
+    // Early drain (2D map's row-sliced panels, Refinement 7b): compute finishes the block chunk of rows by chunk of rows
+    // while the A panel is still arriving, so between A slices this RISC stores whatever output rows are ready
+    // (non-blocking) instead of leaving the whole block for after the panel: the 5 MB output store then overlaps the
+    // A delivery and the rest of compute instead of following them as one burst.
+    // Receivers only: on the injector a store's flush would also wait for its outstanding slice multicasts.
+    uint32_t drained_rows = 0;
+    auto drain_ready_rows = [&]() {
+        if constexpr (a_slice_unit_rows != 0 && early_drain) {
+            const OutBlock blk = out_block(block_start);
+            while (drained_rows < bm && cb_pages_available_at_front(cb_out_block, bn)) {
+                store_row(blk, drained_rows++);
+            }
+        }
+    };
+
     // ---- deliver_a_panel (A multicast channels only) ----
     if constexpr (a_mcast_slices > 0) {
         ASSERT(num_blocks_this_core == 1);  // the host attaches the channels only to one-block-per-core splits
@@ -210,86 +255,132 @@ void kernel_main() {
         // shares it, so the injector and its receivers cut the same slices, and skip the same empty ones).
         const uint32_t a_panel_tiles = num_k_chunks * a_window_tiles;
         const uint32_t a_tile_bytes = get_tile_size(cb_a_chunk);
-        const uint32_t a_window_bytes = a_window_tiles * a_tile_bytes;
-        auto slice_window = [&](uint32_t slice) { return a_slice_first_window<a_mcast_slices>(slice, num_k_chunks); };
 
         const Noc noc;
         const CircularBuffer a_cb(cb_a_chunk);
         cb_reserve_back(cb_a_chunk, a_panel_tiles);
-        const uint32_t a_panel_l1 = get_write_ptr(cb_a_chunk);
 
-        if (a_mcast.can_send()) {  // the group's injector (fixed sender of every slice channel)
-            const uint32_t m_block = (block_start / num_blocks_n) % num_blocks_m;
-            const uint32_t batch_group = block_start / blocks_per_group;
-            const uint32_t m0 = m_block * bm;
-            const uint32_t valid_rows = (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm;
-            const uint32_t a_group_base_page = batch_group * a_batch_stride_tiles;
-            const auto a_acc = TensorAccessor(a_args, a_addr, a_tile_bytes);
-            const bool core_holds_k_pad = (k_pad_valid != 0) && (k_tile_end == tensor_k_tiles);
-            KPadTilePlan a_k_pad_plan{};
-            if constexpr (k_pad_valid != 0) {
-                a_k_pad_plan = make_a_k_pad_plan(a_tile_bytes, k_pad_valid, transpose_a);
+        // The group's A rows and K padding (every injector of the group reads from the same panel geometry).
+        const uint32_t m_block = (block_start / num_blocks_n) % num_blocks_m;
+        const uint32_t batch_group = block_start / blocks_per_group;
+        const uint32_t m0 = m_block * bm;
+        const auto a_acc = TensorAccessor(a_args, a_addr, a_tile_bytes);
+        KPadTilePlan a_k_pad_plan{};
+        if constexpr (k_pad_valid != 0) {
+            a_k_pad_plan = make_a_k_pad_plan(a_tile_bytes, k_pad_valid, transpose_a);
+        }
+        const APanel<tensor_k_tiles, k_chunk_tiles, bm, transpose_a, m_tiles_per_image, a_mcast_slices, a_slice_unit_rows,
+                     decltype(a_acc)>
+            panel{
+                a_acc,
+                get_write_ptr(cb_a_chunk),
+                a_tile_bytes,
+                batch_group * a_batch_stride_tiles,
+                m0,
+                (group_m_tiles - m0) < bm ? (group_m_tiles - m0) : bm,
+                k_tile_begin,
+                num_k_chunks,
+                last_k_chunk_tiles,
+                (k_pad_valid != 0) && (k_tile_end == tensor_k_tiles),
+                a_k_pad_plan,
+                a_issue_stagger ? m_block : 0};
+        // Slice `slice`'s DRAM reads, tagged with transaction id slice + 1 (none: the reader reads it).
+        auto read_slice = [&](uint32_t slice) {
+            if (a_reader_reads_slice<a_read_split>(slice)) {
+                return;
             }
+            dataflow_kernel_lib::set_read_trid(noc, slice + 1);
+#ifndef ATEN_MM_ABLATE_A_READ  // perf-only ablation (host PERF_ABLATION_DEFINES): A payload skipped, sync kept
+            panel.read(slice, noc, a_cb);
+#endif
+        };
+        // Slice `slice`'s reads have landed (and its K padding is zeroed when it holds K tile Kt-1).
+        auto slice_landed = [&](uint32_t slice) {
+            if (a_reader_reads_slice<a_read_split>(slice)) {
+                cb_wait_front(cb_a_landed, 1);  // the reader's slice landed (K padding zeroed)
+                cb_pop_front(cb_a_landed, 1);
+                return;
+            }
+            if (panel.holds_k_pad(slice)) {
+                noc_async_read_barrier();  // the K-pad tiles' NoC zeros are not counted per transaction id
+                panel.fix_k_pad(slice);
+            } else {
+                dataflow_kernel_lib::async_read_barrier_with_trid(noc, slice + 1);
+            }
+        };
+
+        if constexpr (a_multi_injector) {
+            // One injector per slice (host: never with transpose_a_slice): read the slices this core injects, send
+            // each as soon as it landed, then push the whole panel in slice order (receiving the others' slices).
             {
-                // Every slice's reads on the wire up front (slice s tagged s + 1; the K-pad tile's NoC zeros of the
-                // last window are not counted per id: that slice is retired by a full barrier).
                 MaybeDeviceZoneScope("writer_a_slice_reads");  // issue only
                 for (uint32_t slice = 0; slice < a_mcast_slices; ++slice) {
-                    dataflow_kernel_lib::set_read_trid(noc, slice + 1);
-                    for (uint32_t chunk = slice_window(slice); chunk < slice_window(slice + 1); ++chunk) {
-#ifndef ATEN_MM_ABLATE_A_READ  // perf-only ablation (host PERF_ABLATION_DEFINES): A payload skipped, sync kept
-                        const bool last_chunk = chunk == num_k_chunks - 1;
-                        load_a_window<tensor_k_tiles, k_chunk_tiles, transpose_a, m_tiles_per_image>(
-                            a_acc,
-                            a_panel_l1 + chunk * a_window_bytes,
-                            a_tile_bytes,
-                            a_group_base_page,
-                            m0,
-                            valid_rows,
-                            k_tile_begin + chunk * k_chunk_tiles,
-                            last_chunk ? last_k_chunk_tiles : k_chunk_tiles,
-                            core_holds_k_pad && last_chunk,
-                            a_k_pad_plan,
-                            noc,
-                            a_cb);
-#endif
+                    if (ASlices::can_send(slice) && panel.tiles(slice) != 0) {
+                        read_slice(slice);
                     }
                 }
-                dataflow_kernel_lib::set_read_trid(noc, 0);  // untagged again (NCRISC's NoC1 B reads share this buffer)
+                dataflow_kernel_lib::set_read_trid(noc, 0);  // untagged again (NCRISC's NoC1 B reads share it)
             }
-            // Multicast slice `slice` (logical or float32-stored tiles by now) and push its windows here.
-            auto send_slice = [&](uint32_t slice) {
-                const uint32_t w0 = slice_window(slice), w1 = slice_window(slice + 1);
-#ifndef ATEN_MM_ABLATE_A_MCAST  // perf-only ablation: no A multicast (receivers push their slots unfilled)
-                ASlices::send(slice, noc, a_panel_l1 + w0 * a_window_bytes, (w1 - w0) * a_window_bytes);
+            {
+                MaybeDeviceZoneScope("writer_a_slice_sends");  // own slices: reads landing, sends
+                for (uint32_t slice = 0; slice < a_mcast_slices; ++slice) {
+                    if (panel.tiles(slice) == 0 || !ASlices::can_send(slice)) {
+                        continue;
+                    }
+                    slice_landed(slice);
+#ifndef ATEN_MM_ABLATE_A_MCAST
+                    ASlices::send(slice, noc, panel.slice_l1(slice), panel.tiles(slice) * a_tile_bytes);
 #endif
-                cb_push_back(cb_a_chunk, (w1 - w0) * a_window_tiles);
+                }
+            }
+            MaybeDeviceZoneScope("writer_a_mcast_recv");  // the other injectors' slices, pushed in slice order
+            for (uint32_t slice = 0; slice < a_mcast_slices; ++slice) {
+                if (panel.tiles(slice) == 0) {
+                    continue;
+                }
+#ifndef ATEN_MM_ABLATE_A_MCAST
+                if (!ASlices::can_send(slice)) {
+                    ASlices::receive(slice, noc);
+                }
+#endif
+                cb_push_back(cb_a_chunk, panel.tiles(slice));
+                drain_ready_rows();
+            }
+        } else if (a_mcast.can_send()) {  // the group's injector (fixed sender of every slice channel)
+            // Slices [0, issued) have their reads on the wire (slice s tagged s + 1; the K-pad tiles' NoC zeros are not
+            // counted per id: a slice holding them is retired by a full barrier).
+            constexpr uint32_t ahead = a_read_ahead == 0 ? a_mcast_slices : a_read_ahead;
+            uint32_t issued = 0;
+            auto issue_upto = [&](uint32_t end) {
+                for (; issued < end && issued < a_mcast_slices; ++issued) {
+                    read_slice(issued);
+                }
+                dataflow_kernel_lib::set_read_trid(noc, 0);  // untagged again (NCRISC's NoC1 B reads share it)
+            };
+            {
+                MaybeDeviceZoneScope("writer_a_slice_reads");  // issue only
+                issue_upto(ahead);
+            }
+            // Multicast slice `slice` (logical or float32-stored tiles by now) and push it here.
+            auto send_slice = [&](uint32_t slice) {
+#ifndef ATEN_MM_ABLATE_A_MCAST  // perf-only ablation: no A multicast (receivers push their slots unfilled)
+                ASlices::send(slice, noc, panel.slice_l1(slice), panel.tiles(slice) * a_tile_bytes);
+#endif
+                cb_push_back(cb_a_chunk, panel.tiles(slice));
             };
             MaybeDeviceZoneScope("writer_a_slice_sends");  // per slice: its reads landing, (transpose), its send
             uint32_t pending = a_mcast_slices;             // transpose_a_slice: the slice its compute is transposing
             for (uint32_t slice = 0; slice < a_mcast_slices; ++slice) {
-                const uint32_t w0 = slice_window(slice), w1 = slice_window(slice + 1);
-                if (w0 == w1) {
+                if (panel.tiles(slice) == 0) {
                     continue;  // a shorter split-K slice: fewer windows than slices
                 }
-                if (core_holds_k_pad && w1 == num_k_chunks) {
-                    noc_async_read_barrier();
-                    if constexpr (k_pad_valid != 0) {
-                        zero_a_k_pad_partial_cols<k_chunk_tiles>(
-                            a_panel_l1 + (num_k_chunks - 1) * a_window_bytes,
-                            a_tile_bytes,
-                            valid_rows,
-                            last_k_chunk_tiles - 1,
-                            a_k_pad_plan);
-                    }
-                } else {
-                    dataflow_kernel_lib::async_read_barrier_with_trid(noc, slice + 1);
-                }
+                slice_landed(slice);
+                issue_upto(slice + 1 + ahead);
                 if constexpr (transpose_a_slice) {
                     // Hand the stored slice to compute (the alias's front stays at the panel base: push up to the
                     // slice's end); send the previous slice once compute has transposed it.
-                    cb_reserve_back(cb_a_stored, (w1 - w0) * a_window_tiles);
-                    cb_push_back(cb_a_stored, (w1 - w0) * a_window_tiles);
+                    cb_reserve_back(cb_a_stored, panel.tiles(slice));
+                    cb_push_back(cb_a_stored, panel.tiles(slice));
                     if (pending < a_mcast_slices) {
                         cb_wait_front(cb_a_token, 1);
                         cb_pop_front(cb_a_token, 1);
@@ -308,14 +399,14 @@ void kernel_main() {
         } else {
             MaybeDeviceZoneScope("writer_a_mcast_recv");  // waiting for the injector's slices (reads + sends)
             for (uint32_t slice = 0; slice < a_mcast_slices; ++slice) {
-                const uint32_t w0 = slice_window(slice), w1 = slice_window(slice + 1);
-                if (w0 == w1) {
+                if (panel.tiles(slice) == 0) {
                     continue;
                 }
 #ifndef ATEN_MM_ABLATE_A_MCAST
                 ASlices::receive(slice, noc);
 #endif
-                cb_push_back(cb_a_chunk, (w1 - w0) * a_window_tiles);
+                cb_push_back(cb_a_chunk, panel.tiles(slice));
+                drain_ready_rows();
             }
         }
     }
@@ -347,9 +438,6 @@ void kernel_main() {
     }
 
     // ---- store_block ----
-    const uint32_t tile_bytes = get_tile_size(cb_out_block);
-    const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
-
     for (uint32_t i = first_stored; i < num_blocks_this_core; ++i) {
         const uint32_t block_id = block_start + i;
         const uint32_t n_block = block_id % num_blocks_n;
@@ -389,22 +477,10 @@ void kernel_main() {
             cb_pop_front(cb_out_block, bn);
             continue;
         }
-        for (uint32_t r = 0; r < bm; ++r) {
-            cb_wait_front(cb_out_block, bn);
-            if (r < valid_rows) {
-                const uint32_t l1_row = get_read_ptr(cb_out_block);
-                const uint32_t row_page = c_group_base_page + (m0 + r) * tensor_n_tiles + n0;
-#ifndef ATEN_MM_ABLATE_STORE  // perf-only ablation (host PERF_ABLATION_DEFINES): output payload skipped
-                for (uint32_t c = 0; c < valid_cols; ++c) {
-                    noc_async_write_page(row_page + c, out_acc, l1_row + c * tile_bytes);
-                }
-#else
-                (void)row_page;
-                (void)l1_row;
-#endif
-                noc_async_writes_flushed();  // the row's L1 source may be reused once flushed
-            }
-            cb_pop_front(cb_out_block, bn);
+        // Rows the 2D map's early drain stored already (first block only).
+        const OutBlock blk = out_block(block_id);
+        for (uint32_t r = (i == 0 ? drained_rows : 0); r < bm; ++r) {
+            store_row(blk, r);
         }
     }
     {

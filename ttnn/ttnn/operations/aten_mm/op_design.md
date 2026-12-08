@@ -305,6 +305,25 @@ downcast pass).
   every core's B responses: a 64 KiB panel send took 2.3 µs, and per-window Counter sends took 10 µs.
 - Result: the A delivery is fully hidden. Decode equals its B-only floor (16.9 vs 17.0 µs with A's reads stubbed).
 
+**R7b as built (`bf16_out2d_mcast2d`, the B channel).** The 2-D core remap R3 lacked: when one block per core and the
+block grid fits the core grid (`mcast_2d_orientation`), block (m, n) runs on core (n, m) or (m, n) of a sub-grid, so a
+block-row and a block-column are each one multicast rectangle (`plan_mcast_2d`: A `RowMajor` / B `ColumnMajor` groups,
+or swapped). Every deviation measured (changelog → Refinement 7b):
+- **Both panels resident whole-K** (one K window), B on the reader's NoC0 (`deliver_b_panel`), A on the writer's NoC1.
+  The injectors sit on the sub-grid's diagonal (A of block-row m: n_block m % num_blocks_n; B shifted by
+  num_blocks_m / 2): with all A injectors on one row the panel reads took 2x longer (SDXL 72 → 47 µs).
+- **A panel read by the injector's reader on NoC0** (`read_a_panel`, cb_a_landed token per slice to the writer):
+  DRAM reads on NoC1 ran ~200 GB/s aggregate whatever the injector count. Read-ahead of 2 slices (up-front issue held
+  the first send ~11 µs on outstanding-read credits). Compute-bound blocks issue A only after the core's B landed.
+- **Row-sliced A panel + `panel_rows_block`**: the panel travels in slices of whole subblock rows and compute
+  multiplies each slice's rows with the whole K in DEST as soon as it lands (`matmul_block`, one K block, packed
+  straight to bf16; bias via an fp32 row chunk + `add_bias_bcast_rows`). No fp32 block accumulator, so blocks may
+  exceed C5 (`OUT_BLOCK_2D_TILES_MAX`, `MCAST_2D_L1_BYTES_MAX`).
+- **Store after the panel**: an early drain of finished rows (parked, `EARLY_STORE_DRAIN`) competed with the A
+  delivery and measured slower.
+- Not covered: K too long for a resident whole-K A panel (SDXL `(4096,2560)@w(640,2560)^T`: 1.9 MiB at 12×2) needs
+  K-streamed panels with a per-window handshake (the stock 2-D multicast's scheme).
+
 **TARGET axes seen as refinements.** TARGET has no placement (`memory_layout`) axis: inputs and output are DRAM interleaved by contract, so the logical shards of the 2-D output split are realized by per-core DRAM reads, never by physical shards.
 
 | TARGET value | What changes | Class | Mechanism |

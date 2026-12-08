@@ -73,6 +73,9 @@ INPUT_TAGGERS = {
 #    several cores per output block (regime bf16_splitk_combine; fp32 partials combined on the block's root core).
 #    Perf (no SUPPORTED change): the float32 engine sweeps only the valid rows of each A tile, and splits K over the
 #    grid with a combine tree when its cost model says an under-filled output wins (fp32_split_k).
+#    Refinement 7: bias=True — a (N,) / (1, N) row bias added to the fp32 sum once per output block by the core that
+#    finishes it (bf16: DEST preload or the downcast's FPU row-broadcast add; float32: SFPU row-broadcast add in DEST),
+#    on every regime above.
 # ---------------------------------------------------------------------------------------------------------------
 
 SUPPORTED = {
@@ -82,6 +85,7 @@ SUPPORTED = {
     "transpose_b": [False, True],
     "alignment": ["tile_aligned", "non_aligned"],
     "weight_batch": ["single", "batched"],
+    "bias": [False, True],
 }
 
 
@@ -124,7 +128,26 @@ def _leading(shape):
     return tuple(lead)
 
 
-def _check_contract(a, b, transpose_a, transpose_b, compute_kernel_config):
+def _check_bias(bias, a, n):
+    """bias: None, or a device tensor of A's dtype and layout, DRAM interleaved, logical shape (N,) or (1, N): added to
+    every row of the product (F.linear's bias, addmm's row bias)."""
+    if bias is None:
+        return
+    if not isinstance(bias, ttnn.Tensor):
+        raise ValueError("aten_mm: bias must be a ttnn.Tensor or None")
+    if bias.dtype != a.dtype or bias.layout != a.layout:
+        raise ValueError(f"aten_mm: bias must have A's dtype and layout, got {bias.dtype} / {bias.layout}")
+    shape = tuple(bias.shape)
+    if shape not in ((n,), (1, n)):
+        raise ValueError(f"aten_mm: bias must have shape ({n},) or (1, {n}), got {list(shape)}")
+    if not ttnn.is_tensor_storage_on_device(bias):
+        raise ValueError("aten_mm: bias must be on device")
+    mc = bias.memory_config()
+    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        raise ValueError(f"aten_mm: bias must be DRAM interleaved, got {mc}")
+
+
+def _check_contract(a, b, transpose_a, transpose_b, compute_kernel_config, bias=None):
     """Contract violations raise ValueError — never a support refusal (checked before SUPPORTED)."""
     if not isinstance(a, ttnn.Tensor) or not isinstance(b, ttnn.Tensor):
         raise ValueError("aten_mm: a and b must be ttnn.Tensor")
@@ -153,14 +176,16 @@ def _check_contract(a, b, transpose_a, transpose_b, compute_kernel_config):
             raise ValueError(f"aten_mm: {name} must be DRAM interleaved, got {mc}")
     if not compute_kernel_config.fp32_dest_acc_en:
         raise ValueError("aten_mm: fp32_dest_acc_en=False is not allowed (the op accumulates in float32)")
+    _check_bias(bias, a, n)
 
 
-def _axes(a, b, transpose_a, transpose_b):
+def _axes(a, b, transpose_a, transpose_b, bias=None):
     axes = {
         "dtype": a.dtype,
         "layout": a.layout,
         "transpose_a": bool(transpose_a),
         "transpose_b": bool(transpose_b),
+        "bias": bias is not None,
     }
     inputs = logical_shapes(a.shape, b.shape, transpose_a, transpose_b)
     for axis_name, tagger in INPUT_TAGGERS.items():
@@ -168,11 +193,11 @@ def _axes(a, b, transpose_a, transpose_b):
     return axes
 
 
-def validate(a, b, *, transpose_a=False, transpose_b=False, compute_kernel_config=None):
+def validate(a, b, *, transpose_a=False, transpose_b=False, bias=None, compute_kernel_config=None):
     """Runtime gate: 1. contract (ValueError), 2. SUPPORTED (UnsupportedAxisValue), 3. EXCLUSIONS (ExcludedCell)."""
-    _check_contract(a, b, transpose_a, transpose_b, _resolve_compute_kernel_config(compute_kernel_config))
+    _check_contract(a, b, transpose_a, transpose_b, _resolve_compute_kernel_config(compute_kernel_config), bias)
 
-    axes = _axes(a, b, transpose_a, transpose_b)
+    axes = _axes(a, b, transpose_a, transpose_b, bias)
     for axis, allowed in SUPPORTED.items():
         if axes[axis] not in allowed:
             raise UnsupportedAxisValue(f"aten_mm: {axis}={axes[axis]!r} not in SUPPORTED {allowed}")
@@ -203,10 +228,13 @@ def aten_mm(
     *,
     transpose_a: bool = False,
     transpose_b: bool = False,
+    bias: ttnn.Tensor = None,
     compute_kernel_config: ttnn.ComputeConfigDescriptor = None,
 ) -> ttnn.Tensor:
-    """C = op(A) @ op(B) (torch.mm / bmm / matmul / F.linear semantics). See module docstring."""
-    axes = validate(a, b, transpose_a=transpose_a, transpose_b=transpose_b, compute_kernel_config=compute_kernel_config)
+    """C = op(A) @ op(B) (+ bias, a row vector added to every row: F.linear / addmm). See module docstring."""
+    axes = validate(
+        a, b, transpose_a=transpose_a, transpose_b=transpose_b, bias=bias, compute_kernel_config=compute_kernel_config
+    )
     compute_config = _resolve_compute_kernel_config(compute_kernel_config)
 
     a_shape, b_shape = logical_shapes(a.shape, b.shape, transpose_a, transpose_b)
@@ -241,6 +269,8 @@ def aten_mm(
         transpose_a=transpose_a,
         transpose_b=transpose_b,
         compute_config=compute_config,
+        bias=bias,
     )
     # Output tensor last.
-    return ttnn.generic_op([a, b, output], program_descriptor)
+    io_tensors = [a, b, output] if bias is None else [a, b, bias, output]
+    return ttnn.generic_op(io_tensors, program_descriptor)

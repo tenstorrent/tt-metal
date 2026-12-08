@@ -34,4 +34,12 @@ inline uint32_t a_slice_first_window(uint32_t slice, uint32_t num_k_chunks) {
     }
 }
 
+// read_a_panel (2D map, Refinement 7b): whether the A injector's READER reads A panel slice `slice` on NoC0 (and hands
+// it to the writer with a cb_a_landed token) rather than the writer on NoC1. split: 0 = the writer reads every slice,
+// 1 = the reader reads every slice, 2 = the reader the even slices, the writer the odd ones (both NoCs carry A).
+template <uint32_t split>
+inline bool a_reader_reads_slice(uint32_t slice) {
+    return split == 1 || (split == 2 && slice % 2 == 0);
+}
+
 }  // namespace aten_mm

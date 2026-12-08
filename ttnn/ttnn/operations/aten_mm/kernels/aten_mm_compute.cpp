@@ -30,6 +30,26 @@
 //                            matmul_accumulate_block: its writer is cb_partial_acc's consumer and sends the partial
 //                            to the root.
 //
+//   row bias (Refinement 7, has_bias): added to the fp32 sum once per block this core finishes, before the single
+//                            rounding — dest_resident_block: DEST is preloaded with the row-broadcast bias before the
+//                            first K window (exact: bf16 bias in SrcB, fp32 DEST) and the tile products accumulate on
+//                            it; bias_downcast_block (every other unsplit block, the split-K root after combine_block):
+//                            the downcast copy is replaced by compute_kernel_lib::add_bias_bcast_rows (FPU: partial
+//                            via SrcA + bias row broadcast from SrcB -> DEST -> one pack), or, with the parked knob
+//                            BIAS_DOWNCAST_EXACT, by bias_downcast_exact (partial reloaded losslessly, SFPU fp32 add).
+//                            A split-K peer never adds it (its partial is not the block's sum).
+//
+//   panel_rows_block         (the 2D map's row-sliced panels, Refinement 7b; replaces the K-major stages above unless
+//                            dest_resident_block applies) both K-panels are resident and whole-K (one window), and the
+//                            A panel arrives in row slices (a_slice_unit_rows rows each). Per A slice, one
+//                            compute_kernel_lib::matmul_block call over its rows x bn with the whole K in DEST (fp32,
+//                            num_k_blocks = 1): packed straight to the output dtype (the single rounding), or, with a
+//                            row bias, to an fp32 chunk of cb_partial_acc that add_bias_bcast_rows rounds into the
+//                            output. B is waited once and kept (WaitAndRetainOnLastBlock) for every chunk, popped after
+//                            the block. So compute starts on the first A rows instead of after the whole panel, and the
+//                            writer drains each finished chunk while the next one computes (the store overlaps the
+//                            rest of the block instead of following it). No fp32 partial accumulation, no downcast.
+//
 //   transpose_a_slice        (bfloat16 transpose_a with the A multicast; the group's injector only, before the block)
 //                            the writer lands each STORED panel slice and pushes the alias cb_a_stored up to the
 //                            slice's end; this kernel transposes the slice's tiles in place (transpose_a_window's
@@ -48,6 +68,13 @@
 //                            restores the matmul unpack/math/pack state after each window's transpose.
 //
 // Raw calls:
+//   * dest_resident_block's bias preload: unary_bcast_init / unary_bcast<ROW> / unary_bcast_uninit into the DEST the
+//     block keeps acquired across its K windows (the raw block above). The kernel_lib UnaryBcast chain element owns its
+//     own acquire / pack, so it cannot seed a DEST that the matmul then accumulates into.
+//   * bias_downcast_exact (parked knob only): copy_tile + sfpu_add_bcast_row + pack_tile<out_of_order>. No helper adds
+//     a row-broadcast operand to an fp32 DEST value without passing that value through the 19-bit SrcA (the bias
+//     helper and the eltwise chain's BinaryFpu / DestReuseBinary all do). Measured +6% on SDXL (4096,640)@w(640,640)^T
+//     and (1024)^3 against the helper, so the helper path is the default.
 //   * dest_resident_block: matmul_block_init / matmul_block / tile_regs_* / pack_tile — bypasses
 //     compute_kernel_lib::matmul_block, which always packs every K block out of DEST (packer-L1-accumulated into an
 //     interm partial, or spilled and reloaded) and has no mode that keeps a single-sub-block output resident in DEST
@@ -72,9 +99,13 @@
 #include "api/compute/transpose.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
+#include "api/compute/bcast.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/sfpu_binary_bcast.h"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/matmul_block_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/bias_add_helpers.hpp"
 #include "aten_mm_split_k.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
@@ -165,6 +196,10 @@ struct ReleaseAStoredWindow {
 // dest_resident_block: see the header. DEST holds the block row-major (r * bn + c), the TileRowMajor output order.
 // Precision: the whole K range accumulates in fp32 DEST (FPU adds) instead of per-window DEST sums packer-added into an
 // fp32 L1 partial; rounded once to the output dtype as before (not bit-identical on multi-window blocks).
+// Row bias (has_bias): before the first K window, DEST tile (r, c) is preloaded with row 0 of bias tile c broadcast over
+// its 32 rows (FPU datacopy B2D, row broadcast: the bf16 bias is exact in SrcB and in fp32 DEST), so every tile product
+// accumulates onto the bias in fp32 and the block packs the biased sum once — the single rounding to the output dtype.
+// The bias rows 1..31 of a 1-D bias tile are never read. Tiles are waited at the block's start and popped after its pack.
 template <
     uint32_t bm,
     uint32_t bn,
@@ -172,16 +207,29 @@ template <
     bool transpose_b,
     uint32_t cb_a,
     uint32_t cb_b,
-    uint32_t cb_out>
+    uint32_t cb_out,
+    bool has_bias,
+    uint32_t cb_bias>
 ALWI void dest_resident_block(uint32_t num_k_chunks, uint32_t last_k_chunk_tiles) {
     constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
     constexpr uint32_t b_window_tiles = k_chunk_tiles * bn;
     constexpr uint32_t block_tiles = bm * bn;
+    tile_regs_acquire();
+    if constexpr (has_bias) {
+        cb_wait_front(cb_bias, bn);
+        reconfig_data_format_srcb(cb_a, cb_bias);
+        unary_bcast_init<BroadcastType::ROW>(cb_bias);
+        for (uint32_t r = 0; r < bm; ++r) {
+            for (uint32_t c = 0; c < bn; ++c) {
+                unary_bcast<BroadcastType::ROW>(cb_bias, c, r * bn + c);
+            }
+        }
+        unary_bcast_uninit<BroadcastType::ROW>(cb_bias);
+    }
     reconfig_data_format(cb_b, cb_a);  // matmul: SrcA <- in1 (B), SrcB <- in0 (A)
     pack_reconfig_data_format(cb_out);
     PACK((llk_pack_reconfig_l1_acc(0)));
     ckernel::matmul_block_init(cb_a, cb_b, transpose_b, bn, bm, k_chunk_tiles);
-    tile_regs_acquire();
     for (uint32_t w = 0; w < num_k_chunks; ++w) {
         const uint32_t k_width = (w == num_k_chunks - 1) ? last_k_chunk_tiles : k_chunk_tiles;
         cb_wait_front(cb_a, a_window_tiles);
@@ -204,6 +252,53 @@ ALWI void dest_resident_block(uint32_t num_k_chunks, uint32_t last_k_chunk_tiles
     }
     tile_regs_release();
     cb_push_back(cb_out, block_tiles);
+    if constexpr (has_bias) {
+        cb_pop_front(cb_bias, bn);
+    }
+}
+
+// bias_downcast_block (row bias, exact variant): the fp32 partial is reloaded losslessly into DEST (UnpackToDestFp32),
+// bias tile c staged next to it (bf16 -> fp32, exact), the SFPU adds row 0 of the bias tile to every row in fp32
+// (sfpu_add_bcast_row), and the biased sum is packed once to the output dtype. DEST holds pairs (partial, bias); the
+// output row is reserved / pushed whole (the writer drains rows) and packed at its slots.
+// `rows`: the partial's tile rows (the block's bm, or one row chunk of the 2D map's panel_rows_block).
+template <uint32_t bn, uint32_t cb_partial, uint32_t cb_bias, uint32_t cb_out>
+ALWI void bias_downcast_exact(uint32_t rows) {
+    constexpr uint32_t pairs = ckl::DEST_AUTO_LIMIT / 2;
+    static_assert(pairs >= 1, "a partial and its bias tile per DEST pair");
+    cb_wait_front(cb_partial, rows * bn);  // compute -> compute: the rows were pushed before this call
+    pack_reconfig_data_format(cb_out);
+    sfpu_add_bcast_row_init();
+    uint32_t srca_cb = cb_partial;
+    for (uint32_t r = 0; r < rows; ++r) {
+        cb_reserve_back(cb_out, bn);
+        for (uint32_t c0 = 0; c0 < bn; c0 += pairs) {
+            const uint32_t n = (bn - c0) < pairs ? (bn - c0) : pairs;
+            tile_regs_acquire();
+            reconfig_data_format_srca(srca_cb, cb_bias);
+            copy_init(cb_bias);
+            for (uint32_t j = 0; j < n; ++j) {
+                copy_tile(cb_bias, c0 + j, 2 * j + 1);
+            }
+            reconfig_data_format_srca(cb_bias, cb_partial);
+            copy_init(cb_partial);
+            srca_cb = cb_partial;
+            for (uint32_t j = 0; j < n; ++j) {
+                copy_tile(cb_partial, r * bn + c0 + j, 2 * j);
+            }
+            for (uint32_t j = 0; j < n; ++j) {
+                sfpu_add_bcast_row(2 * j, 2 * j + 1);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < n; ++j) {
+                pack_tile</*out_of_order_output=*/true>(2 * j, cb_out, c0 + j);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, bn);
+    }
+    cb_pop_front(cb_partial, rows * bn);
 }
 
 }  // namespace
@@ -231,6 +326,14 @@ void kernel_main() {
     constexpr bool transpose_a_slice = get_compile_time_arg_val(14) != 0;
     constexpr uint32_t a_mcast_slices = get_compile_time_arg_val(15);
     constexpr uint32_t cb_a_token = get_compile_time_arg_val(16);
+    // Row bias (Refinement 7): its CB and how the downcast adds it (exact: SFPU fp32 add in DEST; else the FPU
+    // add_bias_bcast_rows helper over the partial).
+    constexpr bool has_bias = get_compile_time_arg_val(17) != 0;
+    constexpr uint32_t cb_bias = get_compile_time_arg_val(18);
+    constexpr bool bias_exact = get_compile_time_arg_val(19) != 0;
+    // The A panel's slice unit (2D map, Refinement 7b): 0 = whole K windows; > 0 = this many rows of the whole-K window
+    // (a multiple of out_subblock_h): panel_rows_block.
+    constexpr uint32_t a_slice_unit_rows = get_compile_time_arg_val(20);
 
     constexpr uint32_t bm = in0_num_subblocks * out_subblock_h;
     constexpr uint32_t bn = in1_num_subblocks * out_subblock_w;
@@ -260,17 +363,19 @@ void kernel_main() {
         const bool a_injector = get_arg_val<uint32_t>(6) != 0;  // this core is its group's A injector
         if (a_injector) {
             MaybeDeviceZoneScope("compute_a_slice_transpose");  // includes waiting for each slice's reads
-            constexpr uint32_t a_window_tiles = bm * k_chunk_tiles;
+            // Slice = units [slice * units / S, (slice + 1) * units / S), as the writer cuts them (APanel; empty:
+            // skipped): K windows, or a_slice_unit_rows rows of the whole-K window.
+            constexpr uint32_t a_unit_tiles =
+                a_slice_unit_rows != 0 ? a_slice_unit_rows * k_chunk_tiles : bm * k_chunk_tiles;
+            const uint32_t a_units = a_slice_unit_rows != 0 ? bm / a_slice_unit_rows : num_k_chunks;
             constexpr uint32_t batch_tiles = ckl::DEST_AUTO_LIMIT;
             reconfig_data_format_srca(cb_a_stored);
             pack_reconfig_data_format(cb_a_stored);
             PACK((llk_pack_reconfig_l1_acc(0)));
             transpose_init(cb_a_stored);
             for (uint32_t slice = 0; slice < a_mcast_slices; ++slice) {
-                // Slice = windows [slice * nk / S, (slice + 1) * nk / S), as the writer cuts them (empty: skipped).
-                const uint32_t t0 = aten_mm::a_slice_first_window<a_mcast_slices>(slice, num_k_chunks) * a_window_tiles;
-                const uint32_t t1 =
-                    aten_mm::a_slice_first_window<a_mcast_slices>(slice + 1, num_k_chunks) * a_window_tiles;
+                const uint32_t t0 = aten_mm::a_slice_first_window<a_mcast_slices>(slice, a_units) * a_unit_tiles;
+                const uint32_t t1 = aten_mm::a_slice_first_window<a_mcast_slices>(slice + 1, a_units) * a_unit_tiles;
                 if (t0 == t1) {
                     continue;
                 }
@@ -305,11 +410,75 @@ void kernel_main() {
     // needs DEST between windows). A split-K slice keeps its fp32 partial (its root combines fp32 partials).
     constexpr bool dest_resident =
         num_k_slices == 1 && in0_num_subblocks == 1 && in1_num_subblocks == 1 && !transpose_a;
+    // panel_rows_block (2D map's row-sliced panels): one block per core.
+    if constexpr (a_slice_unit_rows != 0 && !dest_resident) {
+        static_assert(a_slice_unit_rows % out_subblock_h == 0, "aten_mm: an A row slice is whole sub-block rows");
+        MaybeDeviceZoneScope("compute_panel_rows_block");  // occupancy: includes waiting for each A slice
+        [[maybe_unused]] CircularBuffer bias_buf(cb_bias);
+        if constexpr (has_bias) {
+            bias_buf.wait_front(bn);  // caller-owned bias lifecycle (helper contract), kept for every chunk
+        }
+        constexpr uint32_t a_units = bm / (a_slice_unit_rows != 0 ? a_slice_unit_rows : 1);
+        for (uint32_t slice = 0; slice < a_mcast_slices; ++slice) {
+            const uint32_t u0 = aten_mm::a_slice_first_window<a_mcast_slices>(slice, a_units);
+            const uint32_t u1 = aten_mm::a_slice_first_window<a_mcast_slices>(slice + 1, a_units);
+            if (u0 == u1) {
+                continue;
+            }
+            const uint32_t chunk_subblocks = (u1 - u0) * a_slice_unit_rows / out_subblock_h;
+            const auto chunk_shape = ckl::MatmulBlockShape::of(
+                chunk_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, k_chunk_tiles, 1);
+            if constexpr (has_bias) {
+                ckl::matmul_block<
+                    transpose_b,
+                    /*packer_l1_acc=*/false,
+                    ckl::LastBlockTarget::Interm,
+                    ckl::OutputCBLayout::TileRowMajor,
+                    ckl::matmul_config::InitMode::Short,
+                    ckl::InputPolicy::WaitAndPopPerKBlock,
+                    ckl::InputPolicy::WaitAndRetainOnLastBlock>(
+                    a_buf, b_buf, out_buf, partial_buf, chunk_shape, {}, {}, /*in1_per_core_w=*/bn, /*out_row_width=*/bn);
+                if constexpr (bias_exact) {
+                    bias_downcast_exact<bn, cb_partial_acc, cb_bias, cb_out_block>(chunk_subblocks * out_subblock_h);
+                } else {
+                    ckl::add_bias_bcast_rows<ckl::BiasBroadcast::RowBroadcast, ckl::OutputCBLayout::TileRowMajor>(
+                        partial_buf,
+                        bias_buf,
+                        out_buf,
+                        ckl::BiasAddShape::of(chunk_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, bn));
+                }
+            } else {
+                ckl::matmul_block<
+                    transpose_b,
+                    /*packer_l1_acc=*/false,
+                    ckl::LastBlockTarget::Out,
+                    ckl::OutputCBLayout::TileRowMajor,
+                    ckl::matmul_config::InitMode::Short,
+                    ckl::InputPolicy::WaitAndPopPerKBlock,
+                    ckl::InputPolicy::WaitAndRetainOnLastBlock>(
+                    a_buf, b_buf, out_buf, out_buf, chunk_shape, {}, {}, /*in1_per_core_w=*/bn, /*out_row_width=*/bn);
+            }
+        }
+        b_buf.pop_front(k_chunk_tiles * bn);  // the B panel, kept for every chunk
+        if constexpr (has_bias) {
+            bias_buf.pop_front(bn);
+        }
+        return;
+    }
+
     for (uint32_t block = 0; block < num_blocks_this_core; ++block) {
         if constexpr (dest_resident) {
             MaybeDeviceZoneScope("compute_matmul_block");  // occupancy: includes the per-window A / B waits
-            dest_resident_block<bm, bn, k_chunk_tiles, transpose_b, cb_a_chunk, cb_b_chunk, cb_out_block>(
-                num_k_chunks, last_k_chunk_tiles);
+            dest_resident_block<
+                bm,
+                bn,
+                k_chunk_tiles,
+                transpose_b,
+                cb_a_chunk,
+                cb_b_chunk,
+                cb_out_block,
+                has_bias,
+                cb_bias>(num_k_chunks, last_k_chunk_tiles);
             continue;
         }
         // ---- matmul_accumulate_block: whole K range, fp32 partial resident in cb_partial_acc ----
@@ -384,6 +553,26 @@ void kernel_main() {
 
         // ---- downcast_block: fp32 partial -> output dtype (the single rounding) ----
         MaybeDeviceZoneScope("compute_downcast");
+        if constexpr (has_bias) {
+            // bias_downcast_block: the row bias joins the fp32 sum here, once per block (on the split-K root after the
+            // combine), before the single rounding to the output dtype.
+            if constexpr (bias_exact) {
+                CircularBuffer bias_buf(cb_bias);
+                bias_buf.wait_front(bn);
+                bias_downcast_exact<bn, cb_partial_acc, cb_bias, cb_out_block>(bm);
+                bias_buf.pop_front(bn);
+            } else {
+                CircularBuffer bias_buf(cb_bias);
+                bias_buf.wait_front(bn);  // caller-owned bias lifecycle (helper contract)
+                ckl::add_bias_bcast_rows<ckl::BiasBroadcast::RowBroadcast, ckl::OutputCBLayout::TileRowMajor>(
+                    partial_buf,
+                    bias_buf,
+                    out_buf,
+                    ckl::BiasAddShape::of(in0_num_subblocks, in1_num_subblocks, out_subblock_h, out_subblock_w, bn));
+                bias_buf.pop_front(bn);
+            }
+            continue;
+        }
         ckl::copy<
             ckl::input(cb_partial_acc, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
             ckl::output(cb_out_block, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
