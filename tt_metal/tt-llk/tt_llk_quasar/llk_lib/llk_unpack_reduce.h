@@ -110,6 +110,9 @@ inline void _llk_unpack_reduce_init_(
     const std::uint32_t num_tiles = NUM_TILES,
     const bool clear_data_src     = false)
 {
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     static_assert(
         POOL_TYPE != PoolType::MIN,
         "The FPU reduce has no MIN: the unpacker's partial-face fill clears SrcA to zero for every "
