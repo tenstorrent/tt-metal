@@ -703,7 +703,7 @@ def test_top32_rm_held_addrmod(
 
 @parametrize(
     formats=PRE_SORTED_FORMATS,
-    row_elements=[1024, 1088],
+    row_elements=[1024, 1088, 2048],
 )
 def test_top32_rm_pre_sorted_held_addrmod(
     formats,
