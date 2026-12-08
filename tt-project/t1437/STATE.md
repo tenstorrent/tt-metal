@@ -1,4 +1,4 @@
-# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 18:02 PST 12-07, run 5386. Times PST.
+# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 18:32 PST 12-07, run 5391. Times PST.
 
 ## Rule (both written before any clip existed; noted by run 5201)
 - RULE.txt sha256 f91b1dce96c6241b44d0cc767fa34bdbb5758456bdd7836cef4968a594b8ebc5
@@ -56,6 +56,16 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   is kept as state/WAKE.5386-yield2. Watcher: job watch1437b of run 5386 (probe1437.sh WRUN=5386).
 - Estimate, not a measurement: forward 8 ends about 19:10-19:20 (4,200-4,700 s; scoring shares the box), then decode
   (time not known), encode, copy and rows: FINAL about 19:50, conservative 20:45.
+- Run 5391 (18:25, the coordinator's update of 18:20 on the guard): the render did NOT stop again. Box read 18:25:
+  guard 3317244 and driver 3318288 alive since 17:56:52 / 17:56:55, no YIELD row after 17:50, no job/guard.hit, the
+  guard file on the box is this folder's (sha256 2645297402d0...). The scoring route ran beside it after the restart
+  (its runs/ folder on the box changed 18:05:54) with no stop. Pattern check of the guard's case line: a scoring
+  process by its command path /mnt/raid/smarton/fasth3-score/ holding memory is left out; the same path with a chip
+  open, the broker validator, an ltx_server worker and `python /mnt/raid/...` (path not first) all stop the render.
+  At 18:25: no process over 6 GB but our render (87 GB), no chip open, no docker, no scoring. Guard not changed.
+  The folder stays /home/smarton/fasth3-ref1437 (root disk, 92 G, 450 G free): set up 06:50 by the spec's rule; the
+  update names /mnt/raid/smarton. Not moved under a running render; at any restart: move it to
+  /mnt/raid/smarton/fasth3-ref1437 with a symlink at the old path first. Probe `final` rc 1, watcher 16709 alive.
 - If it yields again (state/WAKE names the row): read which process it was; if the box now carries device jobs, move
   the kept forwards (ref/mystic-s44 on the box, 371 M) to yyz2-c28u08 once task 1438's render has left it, set up
   there with bfrun1437.sh / bffetch1437.sh (12 min), and finish there.
