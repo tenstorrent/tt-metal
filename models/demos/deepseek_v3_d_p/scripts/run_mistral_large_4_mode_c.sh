@@ -47,12 +47,13 @@ stamp "device lock held; rev $(git -C "${TT_METAL_HOME}" rev-parse --short HEAD)
 # last reset, whole-Galaxy discovery (tt-run's generate_rank_bindings, and run_cluster_validation alike) aborts with
 # unordered_map::at (Mode C runs 5 and 7, after other agents' 4x4 jobs), while a run straight after a reset discovers
 # the Galaxy (run 6). The flag keeps scripts/run_safe_pytest.sh's protocol for the next holder: set before launch,
-# cleared only when both ranks exited 0 after SHUTDOWN.
+# cleared only when both ranks exited 0 after SHUTDOWN. It is set before the ~80 s reset, so a driver killed mid-reset
+# leaves the half-reset board flagged.
 DIRTY_FLAG=/tmp/tt-device.dirty
-stamp "resetting the board before a whole-Galaxy run (tt-smi -r)"
-tt-smi -r || { stamp "device reset (tt-smi -r) failed; leaving it marked dirty"; touch "${DIRTY_FLAG}"; exit 3; }
-stamp "device reset complete"
 touch "${DIRTY_FLAG}"
+stamp "resetting the board before a whole-Galaxy run (tt-smi -r)"
+tt-smi -r || { stamp "device reset (tt-smi -r) failed; leaving it marked dirty"; exit 3; }
+stamp "device reset complete"
 
 # tt-run forwards only TT_* and a few other prefixes to the ranks: every PREFILL_* goes in the rank command.
 cd "${OUT}/ttrun-cwd"
