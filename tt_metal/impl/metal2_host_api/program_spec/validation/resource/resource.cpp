@@ -12,7 +12,7 @@ void ValidateResourceBindings(const KernelSpec& kernel, const ValidationContext&
     ValidateScratchpadBindings(kernel);
     ValidateTensorBindings(kernel);
     ValidateGlobalSemaphoreBindings(kernel);
-    ValidateFabricConnectionBindings(kernel, arch);
+    ValidateFabricConnectionBindings(kernel, arch, ctx.uses_flat_addressing);
     ValidatePrefetcherPipeBindings(kernel);
 }
 
@@ -39,7 +39,7 @@ void ValidateResourceSpecs(
         ValidatePrefetcherPipeParameter(pipe, l1_alignment);
     }
     for (const auto& connection : spec.advanced_options.fabric_connections) {
-        ValidateFabricConnectionsSpec(connection);
+        ValidateFabricConnectionsSpec(connection, ctx.uses_flat_addressing);
     }
 }
 

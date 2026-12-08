@@ -434,6 +434,10 @@ LoweredKernel LowerKernel(
                  MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
                 config.defines.emplace(name, value);
             }
+            if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
+                MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
+                config.defines.emplace("FABRIC_2D", "1");
+            }
             auto processors = GetDMProcessorSet(DMProcessorMask{static_cast<uint8_t>(risc_mask & 0xFF)});
             kernel = std::make_shared<experimental::quasar::QuasarDataMovementKernel>(
                 context_id,
