@@ -771,6 +771,10 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
     TT_THROW("Cannot pack a scalar value for dtype {}", dtype);
 }
 
+float numeric_pad_value_to_op_pad_value(DataType dtype, float value) {
+    return dtype == DataType::INT32 ? std::bit_cast<float>(pack_scalar_into_uint32(DataType::INT32, value)) : value;
+}
+
 ttnn::Shape compute_padded_shape(
     ttnn::Shape logical_shape, const uint32_t /*tile_height*/, const uint32_t /*tile_width*/) {
     // Special case: if input tensor is 1D row-major, after tiling output tensor will have
