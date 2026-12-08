@@ -171,3 +171,23 @@ reads `transformer.time_embedding(t, r)` back for the 6 steps' levels and compar
 (`git show 8dd303a1d6d0:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`, `MiniMaxH3FlashTimeEmbedding`),
 then renders ex4s seed 44 with the fix and reads row Y, 5.2, 5.4 and 5.5 again. Open besides: swaps W1 / W2 (rule 5.6),
 one case of the device test file, the 2.44 s forward against the author's 2.18 s on the first+last request.
+
+## Task 1456, state at 16:45 PST 12-07 (run 5359): review round 1 failed; waiting for task 1463 — read this first
+
+Review round 1 (run 5353) failed on two findings, both held by running task 1463 (worktree `tt-project/worktrees/t1463`,
+it starts at land head `10155687b2b4`): (1) the on-device two-time mix reads 1.1-1.7 grey levels darker than the author's
+clip (row Y); (2) the swaps each way (rule 5.6) and one case of the device test file never ran on the landing head.
+The review's follow-ups say "fold this into it, start no second task", so this run changed no code and started no job.
+My chain c1 ended at 15:37 PST (rc 0); no job of mine is in blx04's line.
+
+True size of land head `10155687b2b4` (`git diff --numstat origin/ltx-rt...ttp/t1456-flash-land`): 719 added, 17 deleted:
+base pipeline +24/-1, Flash pipeline file +314, Turbo -15, CPU tests +270, device test +110, test_sol_schedule +1/-1.
+No policy file, no preset, no default-on switch; grids of 4, 6 and 8 forwards; one env var MINIMAX_H3_FLASH_PATH.
+
+NEXT (one wake, when task 1463 has ended): `ttp task FastH3 show 1463 | head -c 3000` and its run's result.json.
+- It names a final land head built on `10155687b2b4`: fast-forward `ttp/t1456-flash-land` to it
+  (`git -C tt-project/worktrees/t1456-land merge --ff-only <sha>`), check its hand-off covers both findings (row Y within
+  0.5 grey levels of the author or shown as spread; swaps passed; device test case run or the file cut; checks, the two
+  CPU unit files and the review lane on that head), and hand off done naming that head, no_push (the push is task 1457's).
+- It failed or ended with (c) "neither matches": hand off done with its rows; the coordinator decides. No device job here.
+After landing (task 1457): the lean lane's 6 notes of `runs/5353/ponytail.json` are a follow-up, not this task.
