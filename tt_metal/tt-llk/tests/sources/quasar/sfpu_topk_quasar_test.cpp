@@ -200,8 +200,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Initialize topk SFPU: base init, ADDR_MOD_6, and the index-tracking LaneConfig bit.
         SFPU_UNARY_INIT_FN(topk_local_sort, sfpu::topk_init, (APPROX));
 
-        // Datacopy 4 tiles (2 value + 2 index) from SRC to DEST; the FPU dvalid
-        // wait gates the writes until pack releases the bank.
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(value_math_format, value_math_format);
         PROFILER_SYNC();
     }

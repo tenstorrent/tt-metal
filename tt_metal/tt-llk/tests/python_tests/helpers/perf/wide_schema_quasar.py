@@ -110,6 +110,18 @@ DB_SCHEMA = [
     Column("output_tile_cnt", "int64", True, "configuration"),
     Column("overlapped_workload", "bool", True, "configuration"),
     Column("pool_type", "string", True, "configuration"),
+    # TopK (perf_topk_quasar): K and the matrix width drive the merge pipeline; the rest are the
+    # mode flags the TOPK template parameter emits, which the Quasar bitonic path asserts off.
+    Column("topk_fused_stable", "bool", True, "configuration"),
+    Column("topk_k", "int64", True, "configuration"),
+    Column("topk_matrix_width", "int64", True, "configuration"),
+    Column("topk_rank_stamped", "bool", True, "configuration"),
+    Column("topk_sort_direction", "string", True, "configuration"),
+    Column("topk_split_phase", "int64", True, "configuration"),
+    Column("topk_split_phase2", "int64", True, "configuration"),
+    Column("topk_split_reinit", "bool", True, "configuration"),
+    Column("topk_stable_sort", "bool", True, "configuration"),
+    Column("topk_tag_bits", "int64", True, "configuration"),
     Column("r_dimm", "int64", True, "configuration"),
     Column("quasar_variant", "string", True, "configuration"),
     Column("relu_config", "int64", True, "configuration"),

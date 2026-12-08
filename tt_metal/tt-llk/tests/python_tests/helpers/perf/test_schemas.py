@@ -3251,6 +3251,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "topk_tag_bits",
             "unpack_to_dest",
         ],
+        "test_name_aliases": {"perf_topk_quasar": "perf_topk_quasar"},
     },
     "perf_sfpu_reduce_quasar": {
         "version": 2,

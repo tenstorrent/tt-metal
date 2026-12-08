@@ -33,7 +33,16 @@ PERF_STABLE_SORT = [False]
 # L1_TO_L1 only. The isolates need per-thread stand-ins this kernel does not have yet: its
 # pipeline feeds back through L1 (pack posts TOPK_L1_WB_SEM, unpack waits on it), so an isolate
 # that drops a thread deadlocks rather than measuring. Adding those stand-ins is tracked
-# separately; L1_TO_L1 is the functional run with LOOP_FACTOR repetitions and is exact.
+# separately; the kernel static_asserts L1_TO_L1 so a sweep cannot ask for them by accident.
+#
+# What the repetitions measure. The same L1 feedback means a pass leaves its intermediates in
+# buffer_A, so for widths above one tile pair (TOPK_NUM_ITERATIONS > 1, i.e. [32,256] here)
+# passes 2..LOOP_FACTOR re-sort the previous pass's write-back rather than the original stimulus.
+# The timing is unaffected: the bitonic network is straight-line code whose cycle count does not
+# depend on the values, and the only data-dependent instruction, SFPSWAP, is fixed-latency. But
+# pass 1 is the only one that repeats the functional run exactly, so this is "the kernel run
+# LOOP_FACTOR times", not "the functional test run LOOP_FACTOR times". Restoring buffer_A per pass
+# would need a pristine copy and the L1 traffic to refill it, which would change what is measured.
 PERF_RUN_TYPES_TOPK_QUASAR = [[PerfRunType.L1_TO_L1]]
 
 
