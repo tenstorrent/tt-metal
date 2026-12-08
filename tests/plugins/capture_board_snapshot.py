@@ -18,14 +18,14 @@ Snapshot keys a mock reads (version 1):
   chips.<id>.active_eth_channels    trained channels, also those without a link entry (the YAML keeps only linked ones)
   chips.<id>.mrisc_noc2axi_ports    telemetry tag 72 -> Blackhole DRAM endpoint relocation
 Recorded for reference only (runtime-only on a mock today, or no consumer): per-chip firmware versions, AICLK, NOC
-translation, unique id, closest MMIO chip, unhealthy devices, health errors, IOMMU and hugepages of the host.
+translation, closest MMIO chip, unhealthy devices, health errors, IOMMU and hugepages of the host. No host name and no
+chip unique ids: a mock reads neither.
 The tool also loads the descriptor it wrote back as a mock would and lists where that differs from the live board.
 """
 
 import argparse
 import datetime
 import os
-import socket
 import sys
 
 import yaml
@@ -67,7 +67,6 @@ def host_facts():
     iommu = os.path.isdir("/sys/class/iommu") and bool(os.listdir("/sys/class/iommu"))
     return {
         "board_name": read_file("/sys/class/dmi/id/board_name"),
-        "hostname": socket.gethostname(),
         "iommu_enabled": iommu,
         "hugepages": meminfo,
     }
@@ -76,7 +75,6 @@ def host_facts():
 def chip_facts(desc, chip_id, device):
     facts = {
         "active_eth_channels": sorted(int(c) for c in desc.get_active_eth_channels(chip_id)),
-        "unique_id": safe(lambda: int(desc.get_chip_unique_ids()[chip_id])),
         "mmio": bool(desc.is_chip_mmio_capable(chip_id)),
         "closest_mmio_chip": safe(lambda: int(desc.get_closest_mmio_capable_chip(chip_id))),
         "mrisc_noc2axi_ports": None,
