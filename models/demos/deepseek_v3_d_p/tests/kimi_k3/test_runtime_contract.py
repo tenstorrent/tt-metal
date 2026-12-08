@@ -52,14 +52,14 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transfor
 _RUNTIME_SRC = Path(__file__).parents[2] / "tt" / "tt_prefill_runtime.py"
 
 
-def _call_sites(callee: str, expected: int = 1) -> list[ast.Call]:
-    """The calls to `callee` in `TtPrefillRuntime`, read off the source."""
+def _call_sites(callee: str, expected: int = 1, *, bindable: bool = True) -> list[ast.Call]:
+    """The calls to `callee` in `TtPrefillRuntime`, read off the source; `bindable=False` only counts them."""
     tree = ast.parse(_RUNTIME_SRC.read_text(encoding="utf-8"))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == callee]
     assert (
         len(calls) == expected
     ), f"expected {expected} {callee} call site(s), found {len(calls)}; the test needs updating, not deleting"
-    for call in calls:
+    for call in calls if bindable else ():
         assert not any(isinstance(arg, ast.Starred) for arg in call.args) and all(
             kw.arg or ast.unparse(kw.value).startswith("self._seed_kwargs(") for kw in call.keywords
         ), f"{callee} is called with */** expansion, which this test cannot bind; the test needs updating"
@@ -75,10 +75,11 @@ def _model_cls_kwargs() -> list[str]:
 
     `_new_model` forwards its keywords with `**`, so they cannot be read off one call site; the real
     `_build_model_layers` runs on a bare runtime with a recording `MODEL_CLS` instead, through whatever
-    `_new_model` Kimi-K3 resolves. The source check keeps that the only build path.
+    `_new_model` Kimi-K3 resolves. The source checks keep that the only build path.
     """
     from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 
+    _call_sites("self.MODEL_CLS", bindable=False)
     _call_sites("self._new_model")
     runtime = object.__new__(TtKimiK3Runtime)
     runtime.config = Mock(mtp_levels=0)
