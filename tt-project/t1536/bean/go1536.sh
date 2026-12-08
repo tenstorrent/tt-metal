@@ -90,11 +90,11 @@ if [ ! -e "$M/ledger" ]; then
 fi
 if [ ! -e "$M/staged" ]; then
   ok=0
-  for try in 1 2 3; do
+  for try in 1 2 3 4 5 6 7 8; do
     timeout 60 $SSH "$A" "mkdir -p $T" < /dev/null && timeout 1500 rsync -a --partial -e "$SSH" "$STAGE"/ "$A:$T"/ >> "$LOG" 2>&1 && { ok=1; break; }
-    say "stage try $try failed"; sleep 60
+    say "stage try $try failed"; sleep 240
   done
-  [ $ok = 1 ] || fail "staging to $A:$T failed 3 times"
+  [ $ok = 1 ] || fail "staging to $A:$T failed 8 times"
   : > "$M/staged"; say "staged to $A:$T"
 fi
 
@@ -142,9 +142,9 @@ done
 
 # 3. the fetch (frames, record, logs, final latents and the per-forward states)
 ok=0
-for try in 1 2 3; do
+for try in 1 2 3 4 5 6 7 8; do
   timeout 3000 rsync -a --partial -e "$SSH" --exclude 'noise-*.pt' --exclude text-state.pt "$A:$T/ref-bf16-s42/" "$F"/ >> "$LOG" 2>&1 && { ok=1; break; }
-  say "fetch try $try failed"; sleep 120
+  say "fetch try $try failed"; sleep 240
 done
 [ $ok = 1 ] && [ -e "$F/DONE" ] && [ "$(ls "$F/frames" 2> /dev/null | wc -l)" = 107 ] || fail "the fetch from $A is incomplete ($(ls "$F/frames" 2> /dev/null | wc -l) frames here)"
 timeout 120 $SSH "$A" "cat $T/detach/bean-bf16.log" > "$F/bean-bf16.log" 2> /dev/null < /dev/null
