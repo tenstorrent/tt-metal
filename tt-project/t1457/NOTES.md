@@ -247,3 +247,21 @@ push now, queue for the ltx-rt lock behind task #1487's push, wait on it with li
   1.039 / 0.893 at seeds 42 / 43 / 44 (line 1.10), mean 1.09. Tables: `/home/smarton/fasth3/data/t1465/post/PAN.txt`,
   `BG-SvO.txt`.
 - `restart-push.sh` and `spill-probe.sh` are obsolete (they waited on the proof file).
+
+## Run 5659, 2026-12-08 10:12 EST: landed
+
+- The push of 09:46 EST did not land: its spill route to yyz2-d26u02 dropped (ssh exit 255), the H3 host tests fell back
+  to blx04 and parked at the host's load gate (82.9 on 32 cores) holding the ltx-rt push lock for 19 min; the coordinator
+  cancelled it at 10:06 EST. No check failed.
+- 10:09 EST: the land worktree was back on 297e7379abb5 (clean), `timeout 14 ssh -o BatchMode=yes -o ConnectTimeout=8
+  yyz2-d26u02 true` answered (rc 0), and `push.sh` started the same push again: marker
+  `tt-project/state/pushes/t1457-20261208-150922-3690208.json`.
+- 10:11 EST: it landed. `ttp push` rebased the six commits onto ltx-rt e1004b93bcb6 (task 1487's two ErosMax
+  colour commits, 15bb9b9ec960 and e1004b93bcb6, landed beneath; they touch the chroma trim of the base pipeline, which
+  Flash's name is not listed for). All three checks ran on yyz2-d26u02 on the rebased head: ltx-unit-tests 182 passed,
+  2 skipped; ltx-ref-tests 126 passed; h3-host-tests 752 passed, 3 skipped.
+- Landed head: 74111facfc6fabe745c9a08fafa7d949bfcb45e7 (origin/ltx-rt tip at 10:12 EST). `git range-diff
+  9ef37adb150f..297e7379abb5 e1004b93bcb6..74111facfc6f`: all six patches `=` (4edcce3a91f9, 0da9e083b936,
+  d8d5d23fbda9, bb07506c3145, 9c118918ca61, 74111facfc6f).
+- `after-push.sh` posted the `landed:` note and the note to sulphur (its inbox id 42db3e88d7349e76).
+- Nothing is left for this task.
