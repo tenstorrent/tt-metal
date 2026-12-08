@@ -88,7 +88,7 @@ a{color:var(--acc2)}
 </section>
 
 <section>
-<h2>Status<small>what is done, what is not (2026-12-07)</small></h2>
+<h2>Status<small>what is done, what is not · a cell that failed even once is a failure, however many repeats passed</small></h2>
 <p>Two campaigns, both on hardware. The <strong>single-host</strong> one (a four-chip Blackhole QuietBox 2, December 4 and 6) ran the clean close only: all 45 immediate reruns passed with no reset, retrain or validation between. The <strong>two-host</strong> one (two cabled Blackhole galaxies, <code>bh-glx-120-c06u02, c06u08</code>, December 7) has run the clean groups S0, S5, S7 and S8 under the protocol (cluster validation before each group, never between a run and its rerun): <strong>every clean rerun opened with no reset (R5)</strong>, including the CI dual-galaxy sanity, eleven minutes of cross-host traffic, the ttnn probe idle, single-ERISC, a 30 s operation timeout, slow dispatch and slow dispatch with a 120 s router sync window; nothing was left on either host. R6 failed twice, both times one-sided on c06u02's sixteen cross-host channels (uncorrected FEC after the W2 rerun; all sixteen down with one retrain after an idle open/close, trained again at the next open) while the c06u08 ends stayed flat: a link event, absorbed by the between-group validation. One tooling lesson became a finding for H4: under slow dispatch with a cold compile into one NFS kernel cache the two hosts reached the cross-host routers minutes apart and both timed out the 10 s router sync; a node-local cache removed it (both ranks open in 308 s within 1 ms). The third job settled that S9 has no two-host cell on main (1D is single-mesh only; the Tensix mux is refused on a multi-mesh fabric), that the soak as sized outran its 40 min job timeout (resized), and, from E4, <strong>what a SIGTERM ending leaves on both hosts: every fabric router kernel still running and no eth core back at base firmware</strong> (after a clean close all 320 active channels per host are at base firmware), with links up, counters flat and nothing left on either host. The job was cancelled from outside during E4's rerun, so the reclaim on the next open and E1 E3 E5 E6 E2 are still to run. The close-stress gtest (S1, S2, S4) is built and queued; S11 (the mailbox port-down) is not built.</p>
 <div class="tbl"><table>
 <tr><th>hypothesis</th><th>single host (done)</th><th>two hosts (c06u02/c06u08, 7 December)</th></tr>
@@ -105,17 +105,17 @@ a{color:var(--acc2)}
 </table></div>
 <div class="tbl"><table>
 <tr><th>cell</th><th>single host</th><th>two hosts</th></tr>
-<tr><td>S0 plain clean close</td><td class="ok">10/10</td><td class="warn">W1 pass; W2 R5 pass, R6 failed (c06u02 uncorrected FEC in the rerun); W3 skipped with the group</td></tr>
-<tr><td>S5 idle open/close loop</td><td class="ok">25 pairs, 50 opens</td><td class="warn">2 of 10: #1 pass; #2 R5 pass, R6 failed (c06u02's 16 cross-host channels down + 1 retrain, up at the rerun)</td></tr>
+<tr><td>S0 plain clean close</td><td class="ok">10/10</td><td class="bad">FAIL: W1 pass; W2's rerun moved c06u02's uncorrected-FEC counters (R6); W3 skipped</td></tr>
+<tr><td>S5 idle open/close loop</td><td class="ok">25 pairs, 50 opens</td><td class="bad">FAIL: 1 of 2; the second dropped c06u02's sixteen cross-host links (R6)</td></tr>
 <tr><td>S6 soak then close</td><td class="ok">30 min, 9.25 M all-gathers</td><td class="bad">40 min of traffic then tt-run's job timeout (an unplanned E4; c06u02 uncorrected FEC again, one-sided); resized to ~20 min, to rerun</td></tr>
 <tr><td>S7 single-ERISC</td><td class="ok">1/1</td><td class="ok">pass (open 234 s cold, 44 s rerun)</td></tr>
 <tr><td>S8 bounded waits / dispatch</td><td class="ok">op timeout 30 s: 1/1</td><td class="ok">op timeout 30 s on W1: pass; slow dispatch on W3: pass with a node-local kernel cache (open 308 s cold, 37 s rerun); slow dispatch + 120 s sync window: pass</td></tr>
 <tr><td>S9 1D vs 2D, mux</td><td class="ok">1D mux, 2D mux, native 2D: 3/3</td><td class="warn">no two-host cell on main: 1D is single-mesh only, the mux is refused on a multi-mesh fabric with an inter-mesh VC</td></tr>
 <tr><td>S10 skew at close</td><td>n/a</td><td class="ok">the two hosts' closes start within 0.1 s (4 s once: an open 4 s slower on one rank); close 0.02 to 0.14 s</td></tr>
 <tr><td>two MPI ranks on one host</td><td class="ok">2 chips per rank 2/2; 1 chip per rank 1/1</td><td class="ok">the campaign: 9 clean cells ran, every rerun opened with no reset</td></tr>
-<tr><td>S1 S2 S3 S4 traffic in flight / backpressure / open connection at close</td><td class="warn">queued-at-close only, 1/1</td><td class="warn">S4a (connection left open) and S4b (close against a terminated router) pass, 208 senders per rank; S1 S2 queued with one sender per link</td></tr>
+<tr><td>S1 S2 S3 S4 traffic in flight / backpressure / open connection at close</td><td class="warn">queued-at-close only, 1/1</td><td class="warn">S4a and S4b pass, 1 of 1 each (two more rounds queued); S1 S2 queued with one sender per link</td></tr>
 <tr><td>S11 link down under the close</td><td class="bad">not run</td><td class="bad">not built</td></tr>
-<tr><td>E1 to E6 the endings</td><td class="bad">not run</td><td class="warn">E4 (SIGTERM during init) comes back; E1 E5 E6 (routers running) need a reset: the same four Ethernet cores never return to base; E3 E2 invalid first time, queued again</td></tr>
+<tr><td>E1 to E6 the endings</td><td class="bad">not run</td><td class="bad">FAIL: E4's rerun opened but R6 moved; E1 E5 E6 need a reset, the same four cores each time; E3 E2 invalid first time and queued; two more rounds queued</td></tr>
 </table></div>
 </section>
 

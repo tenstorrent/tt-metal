@@ -21,6 +21,9 @@ E4, and is resized), and, from E4 itself, **what a SIGTERM ending leaves on both
 kernel still running, no eth core returned to base firmware**, links up and counters flat; the job was cancelled
 from outside during E4's rerun, so the reclaim on the next open and the endings E1 E3 E5 E6 E2 are still to run.
 
+**The rule for every table below: a cell that failed even once is a failure, however many repeats passed.**
+R6 counts: a link counter that moved is a failure of the cell even when the rerun opened.
+
 | hypothesis | single host (done) | two hosts (not run) |
 |---|---|---|
 | H1 links stay trained through every ending | holds for the clean close: all 16 endpoints up at all 135 checkpoints, retrain / CRC / uncorrected-FEC deltas 0 | holds on the clean cells but for two one-sided events on c06u02's cross-host channels (S0-W2 rerun: Uncorr CW +12..+606; S5-idle#2: all sixteen down, Retrain +1, Uncorr +8, up again at the next open); the c06u08 ends flat; validation passed before every group |
@@ -36,17 +39,17 @@ from outside during E4's rerun, so the reclaim on the next open and the endings 
 
 | cell | single host | two hosts |
 |---|---|---|
-| S0 plain clean close | 10/10 all-gather pairs | W1 pass; W2 R5 pass, R6 failed (c06u02 uncorrected FEC in the rerun); W3 skipped with the group |
-| S5 idle open/close loop | 25 pairs, 50 opens | 2 of 10 cycles: #1 pass; #2 R5 pass, R6 failed (c06u02's sixteen cross-host channels down + 1 retrain, up at the rerun) |
+| S0 plain clean close | 10/10 all-gather pairs | **FAIL** (W1 pass; W2's rerun moved c06u02's uncorrected-FEC counters, R6; W3 skipped) |
+| S5 idle open/close loop | 25 pairs, 50 opens | **FAIL** (1 of 2: the second dropped c06u02's sixteen cross-host links, R6) |
 | S6 soak then close | 30 min, 9.25 M all-gathers, rerun 0.14 s | 40 min of traffic then tt-run's job timeout (an unplanned E4, c06u02 uncorrected FEC again, one-sided); resized to ~20 min, to rerun |
 | S7 single-ERISC | 1/1 | pass (open 234 s cold, 44 s rerun) |
 | S8 bounded waits / dispatch | operation timeout 30 s: 1/1 | op timeout 30 s on W1: pass; slow dispatch on W3: pass after the node-local kernel cache (open 308 s cold, 37 s rerun; sync timeout on the shared NFS cache before); slow dispatch with a 120 s sync window: pass |
 | S9 1D vs 2D, mux | 1D mux, 2D mux: 2/2; native 2D: 1/1 | no two-host cell on main: 1D is single-mesh only, the mux is refused on a multi-mesh fabric with an inter-mesh VC |
 | S10 skew at close | not applicable | the two hosts' closes start within 0.1 s (4 s once: an open 4 s slower on one rank); close 0.02 to 0.14 s |
 | two MPI ranks on one host | 2 chips per rank 2/2, 1 chip per rank 1/1 | the campaign |
-| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | S4a and S4b pass (208 senders per rank); S1 and S2 queued with one sender per link; S3 folded into S1/S2 |
+| S1 S2 S3 S4 close under traffic / backpressure / open connection | queued-at-close only (1/1) | S4a and S4b pass, 1 of 1 each (two more rounds queued); S1 S2 queued with one sender per link |
 | S11 link down under the close | not run | not built |
-| E1 to E6 the endings | not run | E4 (SIGTERM during init) comes back; E1 E5 E6 (routers running) need a reset: the same four cores never return to base; E3 E2 invalid first time, queued again |
+| E1 to E6 the endings | not run | **FAIL**: E4's rerun opened (R5) but R6 moved; E1 E5 E6 need a reset (the same four cores); E3 E2 invalid first time, queued; two more rounds queued |
 
 What the two results say together: the clean path of main meets R5 on one host and on two, for the ttnn path
 and the native fabric path, with or without the mux, in both ERISC modes, under slow dispatch and a bounded
