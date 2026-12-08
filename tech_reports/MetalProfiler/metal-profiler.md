@@ -346,5 +346,17 @@ The following image depicts the architectural diagram and program flow for how m
 
 <img src="media/profiler-diagram.png" style="width:200px;">
 
+## NoC trace transfer sizes
+
+`python -m tracy --collect-noc-traces` reports local NoC transfer sizes in the
+`num_bytes` field of `noc_trace_dev*.json`. Sizes are rounded up to 32-byte
+chunks. The value 1,048,544 marks a transfer above the largest reportable
+length of 1,048,512 bytes.
+
+In the packed local NoC event, bit 42 identifies the extended size encoding.
+The chunk count uses bits 48 through 59 for its low 12 bits and bits 61 through
+63 for its high 3 bits. Events with bit 42 clear use the original 12-bit count,
+where 131,040 bytes can mean the size was capped.
+
 ## Extending Tracy to External Applications
 For an example of how metal Tracy is used in another application, please refer to https://github.com/tenstorrent/tt-mlir, specifically https://github.com/tenstorrent/tt-mlir/tree/main/runtime/tools/python (ttrt) - an independent runtime wrapper around metal APIs.
