@@ -249,3 +249,18 @@ the work runs longer; remove the folder and close both at the end.
   hedgehog ex4 seed 44, key on and off from the same noise, off == base bytes, one ErosMax fast stream clip and one
   served 8-step HyperFlow clip == base bytes; then `ttp checks --target origin/ltx-rt`, ponytail review (opus), land
   branch, `ttp push --detach` (GitHub refused: wait on a `git ls-remote` probe), landed note, sulphur note, receipt o569.
+
+## 01:45 PST 12-08 (run 5537, after the 4th compaction): device plan
+
+- No base render of the P3/P4 clips exists: task 1482's stored clips are on fa1194d1e2ca, which is not the base
+  (9ef37adb150f). So base twins are rendered too.
+- One 600 s job cannot hold four pipeline loads (head and base, ErosMax and HyperFlow; a load is 56-94 s, a cold
+  clip 32 s). The chain is four jobs in a row, one in blx04's line at a time, each `TIMEOUT=600`:
+  1. head ErosMax, label `v1tl` (`job/LAND.sha` = a2e43888e430): `ex4s-10-f8-2p-s44` (key on), the same with the
+     new off arm `2o` (`MINIMAX_H3_CHROMA_RAMP_TRIM=0`), a warm on repeat for seconds, `ex4fl-10-f3r1-2e-s44`.
+  2. base ErosMax, label `v1th` (`job/HEAD.sha` = 9ef37adb150f): `ex4s-10-f8-2p-s44`, `ex4fl-10-f3r1-2e-s44`.
+  3., 4. HyperFlow 8 steps head and base: task 1482's `runhf1482.sh` + `tt-project/t1429/drive_t1429.py`
+     (branch `ttp/t1482-erosmax-two-passes-colour-gain-over-the-`), case `mos-n243-S-t-s44`; load 94 s there.
+- Reads after the jobs: off == base bytes; on == `ramp1487.ramp_trim(off)` bytes; fast clip and HyperFlow clip
+  head == base bytes; P3 b-d rows from the raw exports.
+- In parallel: `ttp checks --target origin/ltx-rt`, the opus ponytail lane, `ttp slop --diff 9ef37adb150f..a2e43888e430`.
