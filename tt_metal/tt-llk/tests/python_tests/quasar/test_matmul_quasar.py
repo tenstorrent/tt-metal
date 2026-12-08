@@ -266,21 +266,17 @@ def heavyweight_golden_applies(
     *,
     formats,
     transpose,
-    rt_dim,
-    ct_dim,
-    kt_dim,
     input_A_tile_dimensions,
     input_B_tile_dimensions,
 ):
     """Whether this parametrization is one the heavyweight golden covers.
 
-    One 32x32 tile each way, no transpose, no MX, no 2x register format. That
-    slice is the one compared against hardware by hand, and no CI job rechecks
-    it.
+    Full 32x32 tiles at any rt/ct/kt, no transpose, no MX, no 2x register
+    format. That slice is the one compared against hardware by hand, and no CI
+    job rechecks it.
     """
     return (
-        rt_dim == ct_dim == kt_dim == 1
-        and transpose == Transpose.No
+        transpose == Transpose.No
         and formats.input_format == formats.input_format_B
         and not formats.input_format.is_mx_format()
         and not formats.output_format.is_mx_format()
@@ -462,9 +458,6 @@ def test_matmul(
         use_heavyweight = heavyweight_golden_applies(
             formats=formats,
             transpose=unpack_transpose_faces,
-            rt_dim=rt_dim,
-            ct_dim=ct_dim,
-            kt_dim=kt_dim,
             input_A_tile_dimensions=input_A_tile_dimensions,
             input_B_tile_dimensions=input_B_tile_dimensions,
         )
@@ -494,6 +487,9 @@ def test_matmul(
                     [stimuli_A, stimuli_B],
                     operand_formats,
                     formats.output_format,
+                    rt_dim=rt_dim,
+                    ct_dim=ct_dim,
+                    kt_dim=kt_dim,
                     dest_acc=dest_acc == DestAccumulation.Yes,
                     # A Float32 input does not name its own register family, so
                     # a 16-bit Dest needs the format the harness configured.

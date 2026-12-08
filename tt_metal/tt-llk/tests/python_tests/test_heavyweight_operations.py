@@ -678,6 +678,99 @@ def test_matmul_refuses_a_tile_that_is_not_32x32():
         )
 
 
+def _tilize_grid(matrix):
+    """A logical matrix as row-major 32x32 tiles, the order the kernel indexes."""
+    return tilize_block(
+        matrix.reshape(-1).float(),
+        stimuli_format=DataFormat.Float32,
+        dimensions=list(matrix.shape),
+        tile_dimensions=[32, 32],
+    ).flatten()
+
+
+def _untilize_grid(values, rows, cols):
+    return untilize_block(
+        values.float(),
+        stimuli_format=DataFormat.Float32,
+        dimensions=[rows, cols],
+        tile_dimensions=[32, 32],
+    ).reshape(rows, cols)
+
+
+def test_a_multi_tile_integer_matmul_is_exact():
+    """Int8 in, Int32 Dest: no step rounds, so any tile mis-indexed by the block
+    walk shows up as a wrong integer. Non-square on every axis, so swapping rt
+    and ct, or A's and B's tile strides, cannot cancel out."""
+    torch.manual_seed(0)
+    rt, ct, kt = 2, 3, 4
+    a = torch.randint(-127, 128, (rt * 32, kt * 32)).float()
+    b = torch.randint(-127, 128, (kt * 32, ct * 32)).float()
+    out = MatmulGolden(MathFidelity.LoFi, arch=QUASAR).run(
+        [_tilize_grid(a), _tilize_grid(b)],
+        DataFormat.Int8,
+        DataFormat.Int32,
+        rt_dim=rt,
+        ct_dim=ct,
+        kt_dim=kt,
+        dest_acc=True,
+    )
+    assert torch.equal(_untilize_grid(out.flatten(), rt * 32, ct * 32), a @ b)
+
+
+def test_matmul_k_tiles_are_outermost_and_only_the_first_write_replaces():
+    """The kernel runs the whole fidelity MOP once per K tile, so K tile nests
+    outside phase and K face, and Dest keeps accumulating across K tiles."""
+    golden = MatmulGolden(MathFidelity.HiFi4, arch=QUASAR)
+    golden.run(
+        [torch.ones(2 * TILE)] * 2,
+        DataFormat.Float32,
+        DataFormat.Float32,
+        kt_dim=2,
+        dest_acc=True,
+    )
+    math_steps = [s.name for s in golden.last_chain if s.name.startswith("matmul")]
+    assert math_steps == [
+        f"matmul[t{t}p{p}k{k}]" + ("+=" if (t, p, k) != (0, 0, 0) else "")
+        for t in range(2)
+        for p in range(4)
+        for k in range(2)
+    ]
+
+
+def test_a_16_bit_dest_rounds_between_k_tiles():
+    """Splitting K across tiles must not sum at full precision before the pack.
+
+    With a bf16 Dest every MVMUL's write rounds, so folding two K tiles through
+    Dest differs from one exact 64-deep dot product rounded once."""
+    torch.manual_seed(1)
+    a = torch.rand(32, 64).bfloat16().float()
+    b = torch.rand(64, 32).bfloat16().float()
+    out = MatmulGolden(MathFidelity.LoFi, arch=QUASAR).run(
+        [_tilize_grid(a), _tilize_grid(b)],
+        DataFormat.Float16_b,
+        DataFormat.Float16_b,
+        kt_dim=2,
+    )
+    got = _untilize_grid(out.flatten(), 32, 32)
+    once = (a.double() @ b.double()).float().bfloat16().float()
+    assert not torch.equal(got, once), "K tiles were summed before rounding"
+
+
+def test_matmul_refuses_operands_that_do_not_fit_the_tile_grid():
+    golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="needs \\[2, 6\\]"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(
+            [torch.ones(2 * TILE), torch.ones(2 * TILE)],
+            DataFormat.Float16_b,
+            DataFormat.Float16_b,
+            rt_dim=1,
+            ct_dim=3,
+            kt_dim=2,
+        )
+
+
 def test_matmul_fidelity_changes_the_answer():
     """LoFi keeps 7 mantissa bits of each operand, HiFi4 all four phases, so a
     product needing the low bits must differ between them."""
