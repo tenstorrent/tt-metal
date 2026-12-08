@@ -11,6 +11,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from ....models.transformers.minimax_h3 import attention_minimax_h3 as am
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
@@ -396,6 +397,39 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
     monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
     built = cls._build_transformer(pipeline)
     assert built["agmm_table_floor_rows"] == frozenset(rung // mesh[1] for rung in rungs)
+
+
+@pytest.mark.parametrize(
+    ("floor_rows", "flag", "rows", "pair"),
+    [
+        # Flash's 15 s first + last rung, 14208 rows a device, takes the pair measured there.
+        ((9728, 14208), None, 14208, (320, 384)),
+        ((9728, 14208), "1", 14208, (320, 384)),
+        ((9728, 14208), "0", 14208, (256, 512)),
+        # Its 10 s rung and every length off the floor keep the length-keyed pair.
+        ((9728, 14208), None, 9728, (256, 512)),
+        ((9728, 14208), None, 13952, (256, 512)),
+        ((9728, 14208), None, 15040, (256, 512)),
+        ((9728, 14208), None, 4736, (320, 384)),
+        # A model without floor rungs (every model but Flash) keeps its pair at 14208 rows too, whatever the flag says.
+        ((), None, 14208, (256, 512)),
+        ((), "1", 14208, (256, 512)),
+    ],
+)
+def test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there(monkeypatch, floor_rows, flag, rows, pair):
+    monkeypatch.delenv(am.FLOOR_RUNG_SDPA_CHUNKS_FLAG, raising=False)
+    if flag is not None:
+        monkeypatch.setenv(am.FLOOR_RUNG_SDPA_CHUNKS_FLAG, flag)
+    attention = SimpleNamespace(
+        measured_sdpa_chunk_sizes=am.MiniMaxH3Attention.measured_sdpa_chunk_sizes,
+        agmm_table_floor_rows=frozenset(floor_rows),
+        sdpa_worker_grid=(11, 10),
+        sdpa_matmul_fidelity=None,
+        _sdpa_program_configs={},
+    )
+    config = am.MiniMaxH3Attention._sdpa_program_config(attention, rows, ring=True)
+    assert (config.q_chunk_size, config.k_chunk_size) == pair
+    assert set(am.FLOOR_RUNG_SDPA_CHUNKS) <= {rung // 8 for rung in pf.FLASH_TABLE_FLOOR_RUNGS[("t2va", 4, 8)]}
 
 
 @pytest.mark.parametrize(
