@@ -243,19 +243,27 @@ of chroma magnitude over the picture's on those blocks, and the share of blocks 
   When landall.rc is not 0: read landall.log and the push files, fix at standard tier (rerun `landall.sh` detached;
   it skips what has landed).
 
-## Run 5862 (12-08, from 18:05 EST): why landall ended rc=2, the fix, the wait
+## Run 5862 (12-08, 18:05-18:20 EST): why landall ended rc=2, the fix, the wait
 
 - Woken by "detached job failed: landall rc=2" (run 5819's helper, 18:06 EST). Cause: the helper rebased the 5 s
   land branch onto the ltx-rt tip (new head f1871db08677), and `ttp push` lands only a head that `ttp checks`
   passed on in that worktree (`5s.pushout` has the refusal). Nothing was pushed, nothing lost.
-- Fix (notes commit 1dd1a6ac2d57): `landall.sh` runs `ttp checks --target origin/ltx-rt` on the rebased head
-  (45 min limit, back to the gate on a timeout) before `ttp push --detach`.
-- Helper restarted in this run: log and rc in `tt-project/state/runs/5862/landall.{log,rc}`; checks output
-  of the land heads in `tt-project/t1520/5s.checks` and `x.checks`.
-- `tt-project/t1520/finish1520.sh` is the wait's `on_pass_cmd`: with landall rc 0 it writes the final hand-off
+- Fix: `landall.sh` runs `ttp checks --target origin/ltx-rt` on the rebased head before `ttp push --detach`.
+- Spill host yyz2-d26u02 is banned for every project since about 18:00 EST (the account's
+  `checks.no_spill_hosts`; `ttp checks --host yyz2-d26u02` is refused, `ttp checks --slot-status` lists the ban).
+  So checks and the push's own tests run only on blx04, parked at its load gate (load 33-48 on 32 cores from
+  others' work) with their place kept (this task's run is first in the parked queue, `[owed, p-1]`). The helper
+  no longer waits for the spill host before it starts; it starts a parked run again (at most 3 times) only when
+  the spill host can take it (`spill_ok`: answers, pre-run hook passes, not banned). Stopping a parked run with
+  no spill host to go to would only lose its place. The load limit is not touched.
+- Helper now: `ttp detach landall3` of run 5862, log and rc in `tt-project/state/runs/5862/landall3.{log,rc}`
+  (landall and landall2 of this run are the two stopped tries); checks output in `tt-project/t1520/5s.checks`
+  and `x.checks`; 8 h limit (rc 4).
+- `tt-project/t1520/finish1520.sh` is the wait's `on_pass_cmd`: with landall3 rc 0 it writes the final hand-off
   (`final1520.py`) to `$TTP_RESULT` and files the o569 receipt (`receipt.done`); else it exits non-zero and the
   task wakes.
-- Next step when woken: `cat tt-project/state/runs/5862/landall.rc`. 0 and no final hand-off yet:
+- Next step when woken: `cat tt-project/state/runs/5862/landall3.rc`. 0 and no final hand-off yet:
   `tt-project/t1520/final1520.py > "$TTP_RUN_DIR/result.json"`, the receipt (see finish1520.sh),
-  `tt-project/harness/bin/tp-commit --check`. Not 0: read `landall.log`, `<prefix>.checks`, `<prefix>.push`,
-  `<prefix>.pushout`; fix; rerun `landall.sh` detached (it skips what has landed).
+  `tt-project/harness/bin/tp-commit --check`. Not 0: read `landall3.log`, `<prefix>.checks`, `<prefix>.push`,
+  `<prefix>.pushout`; fix; rerun `landall.sh` detached under a new name and point finish1520.sh's `LANDALL_RC`
+  default at its rc file (it skips what has landed).
