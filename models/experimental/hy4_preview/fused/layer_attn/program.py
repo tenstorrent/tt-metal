@@ -649,10 +649,14 @@ class AttnLayer:
         placed=None,
         fixed_land=None,
         qa2=None,
+        latent_eps=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
-        holds what each chip's page must be. The other kernels run into their bounded waits."""
+        holds what each chip's page must be. The other kernels run into their bounded waits.
+        latent_eps: the eps of the two latent norms (q_a_layernorm in the query group's units, kv_a_layernorm in the
+        append). None: the preview's 1e-6 (reference/attention.py AttentionConfig.norm_eps; the kernels as they were).
+        Hy4's is its rms_norm_eps 1e-5 (spec 2.2): the query group's units are then built with HY4P_NORM_EPS."""
         self.parse_only, self.parsed, self.hand_overs = parse_only, {}, {}
         self.hand_overs2, self.col_groups = (
             {},
@@ -980,9 +984,14 @@ class AttnLayer:
         if post_unicast is None:
             post_unicast = os.environ.get("HY4_ATTN_POST_UNICAST") == "1"
         self.post_unicast = bool(post_unicast)
+        from models.experimental.hy4_preview.reference.attention import AttentionConfig as _AC
+
+        self.latent_eps = float(_AC().norm_eps if latent_eps is None else latent_eps)
         self.proj_kw = dict(
             fmt=fmt,
-            defines=list(proj_defines) + ([("HY4_TIMING", "1")] if timing else [])
+            defines=list(proj_defines)
+            + ([("HY4P_NORM_EPS", f"{self.latent_eps:.9g}f")] if self.latent_eps != _AC().norm_eps else [])
+            + ([("HY4_TIMING", "1")] if timing else [])
             # (timing: the units' stream and release stamps in their cores' transport stamp words: proj_reader.cpp,
             # proj_writer.cpp HY4_RD_STAMP; a unit core runs no kernel that stamps there)
             + ([("HY4_RD_STAMP", f"{self.t.word_address(tp.W_STAMP)}u")] if timing else [])
@@ -1001,7 +1010,8 @@ class AttnLayer:
         self.cache_layer = 0
         self.kv_norm = self.cs = self.positions = self.frames = None
         self.range_start = self.sel_counts = None  # (set_ranges / set_sel_counts)
-        self.kv_norm_eps = 1e-6
+        self.source_pages = None  # (set_source: a DFly2 draft layer's selection)
+        self.kv_norm_eps = self.latent_eps
         if append is not None:
             dram = lambda shape, dtype, layout: ttnn.from_torch(
                 torch.zeros(shape, dtype=torch.float32 if dtype == ttnn.bfloat16 else torch.int32),
@@ -1326,11 +1336,9 @@ class AttnLayer:
         )
         self._programs = {}
         if self.append is not None:  # the layer's kv norm weight goes where the latent row is finished
-            from models.experimental.hy4_preview.reference.attention import AttentionConfig
-
             if free and self.kv_norm is not None:
                 ttnn.deallocate(self.kv_norm)
-            self.set_kv_norm(lw.kv_norm, AttentionConfig().norm_eps)
+            self.set_kv_norm(lw.kv_norm, self.latent_eps)
             if self.full:  # the key LayerNorm's weight and bias go where the key row is finished
                 from models.experimental.hy4_preview.reference.indexer import IndexerConfig
 
@@ -1393,14 +1401,27 @@ class AttnLayer:
         entry for, written when a row is bound; a host write of 64 B a chip, the 8 values in words 8..15). The selection table is then not read in P2 (set_cache's ``sel`` only gives the
         accessors their arguments). None: the table form again. Like ``sel`` this is not a LayerSet field: whoever
         builds a layer's P2 sets it before."""
-        self.range_start, self.sel_counts = starts, None
+        self.range_start, self.sel_counts, self.source_pages = starts, None, None
         self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
 
     def set_sel_counts(self, counts):
         """The count row of the selection from a page of its own (page16: word u = token row u's count on the chip)
         instead of row 0 of the table; the id rows stay the table's (e.g. a static identity table for contexts below
         the top-k, of which only the counts move). None: the table's row 0 again."""
-        self.sel_counts, self.range_start = counts, None
+        self.sel_counts, self.range_start, self.source_pages = counts, None, None
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
+
+    def set_source(self, starts, source):
+        """The SOURCE form of the selection for the P2 descriptors built from here on (a DFly2 draft layer, spec 3.5;
+        sparse_mla attend_program source=): token row u reads the table's row 1 + src_u (``sel`` = the snapshot of
+        the paired backbone layer's selection in the source pass) followed by the stripe rows of its block's
+        positions [start_u, top_u]; top_u is word u of ``self.positions`` as it is when the descriptor is built (as
+        set_ranges), start_u word 8 + u of ``starts`` (page16(values, starts=True): the block's first position),
+        src_u word u of ``source`` (a DRAM page of 16 uint32 on every chip, the walk's source page; 0xFFFFFFFF: no
+        source row). Both None: the table form again."""
+        assert (starts is None) == (source is None)
+        self.source_pages = None if source is None else (starts, source)
+        self.range_start = self.sel_counts = None
         self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
 
     def set_sink(self, sink, new=False):
@@ -2494,8 +2515,22 @@ class AttnLayer:
             ranges = (dev_addr(self.positions), dev_addr(self.range_start), chip)
         elif self.sel_counts is not None:  # the count row from a page of its own (set_sel_counts)
             counts = dev_addr(self.sel_counts)
+        source = None
+        if self.source_pages is not None:  # a DFly2 draft layer's selection (set_source)
+            assert self.positions is not None, "the source form takes a row's own position from the appends' page"
+            starts, pages = self.source_pages
+            source = (dev_addr(self.positions), dev_addr(starts), dev_addr(pages), chip)
         d = sm.attend_program(
-            self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip, ranges=ranges, counts=counts
+            self.kv,
+            self.sel,
+            self.q,
+            self.out,
+            self.cache_layer,
+            layer_io=lio,
+            chip=chip,
+            ranges=ranges,
+            counts=counts,
+            source=source,
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)

@@ -340,3 +340,393 @@ class WalkDriver:
                 self.floor[int(b.rows[0]) + k] = int(b.position) + a + 1
             out.append((a, tuple(int(got.ids[r]) for r in b.rows[: a + 1]), nxt))
         return out
+
+
+# ================================================================================================================
+# THE DFLY2 FORM (Hy4: no MTP layer; the drafter at the head of the verify pass, DecodeModel(dfly=True); spec
+# hy4_specs/dfly2_device_spec.md section 3.6). kernels/embed_hub.cpp HY4_IN_WALK == 2 is ``dfly_walk`` word for word.
+#
+# The split stays: the device walks only a pass whose layout is the pass before's, queued ahead; every other pass is
+# host-written, after the host has read the pass before. What changes: a block's later rows are DRAFT rows whose
+# token the PASS makes (the mask id in the draft section; the draft id page in the verify's IN: host-written until
+# the drafter's steps write it, WP7), in a device pass and in a host-written pass alike; each row carries the SOURCE
+# ROW of its block (the row of the preceding decode pass whose final hidden and selection snapshots the block drafts
+# from: first + accepted there). No fill or step pages.
+#
+#   WALK page   as above (32 words); words 0 .. 7: the tokens the rows RAN (a DRAFT row: the draft the verify fed)
+#   FORCED page (16 words), word r:  FORCED | token: the host's token at the position in the walk page's word 8 + r
+#                                    (the first row of a drafted block, or a prompt-forced row);
+#                                    DRAFT (bit 30, no token): the host placed this row (its position in word 8 + r),
+#                                    its token is the pass's own draft;
+#                                    0: the walk's row (a device pass).   Word 8: STICKY, as above.
+#   SOURCE page (16 words): the host's source row of each host-written row (NONE: no source); the walk's own in a
+#               device pass is first + accepted.
+#   DRAFT page  (16 words): the draft id of each DRAFT row, by the row (row first + j: draft j of its block)
+#   READ pack   slot 0 HEAD's ids | slot 1 the fed page (tokens | positions as the rows ran) | slot 2 the source
+#               page as the walk resolved it (16 words, NONE beyond the 8 rows and for an idle device row)
+
+DRAFT = 1 << 30
+NONE = 0xFFFFFFFF  # a source word: no source row
+TOKEN_BITS = DRAFT - 1  # a forced word's token (the token ids are far below 2**30)
+KIND_IDLE, KIND_TOKEN, KIND_DRAFT = 0, 1, 2
+MASK_ID = 120009  # Hy4's mask token: the token of a DRAFT row in the draft section (spec 1.1)
+
+
+def dfly_walk(page, ids, forced, source):
+    """page: the walk page's 32 words; ids: HEAD's ids of the pass before (>= 8 words); forced: the forced page
+    (>= 8 words); source: the host's source page (>= 8 words). Returns (tokens[8], positions[8], kinds[8], src[8]):
+    a DRAFT row's token is 0 here (the pass's own draft takes its place: ``dfly_fed``)."""
+    fed, pos, wiring, last = page[0:8], page[8:16], page[16:24], page[24:32]
+    tokens, positions, kinds, src = [0] * ROWS, [IDLE] * ROWS, [KIND_IDLE] * ROWS, [NONE] * ROWS
+    for r in range(ROWS):
+        if forced[r] & (FORCED | DRAFT):  # the host's row: its position, its token or the pass's draft
+            src[r] = int(source[r])
+            if pos[r] >= IDLE_FROM:
+                continue
+            positions[r] = pos[r]
+            if forced[r] & FORCED:
+                tokens[r], kinds[r] = forced[r] & TOKEN_BITS, KIND_TOKEN
+            else:
+                kinds[r] = KIND_DRAFT
+            continue
+        first, index, rows = wiring[r] & 0xFF, (wiring[r] >> 8) & 0xFF, (wiring[r] >> 16) & 0xFF
+        if rows == 0 or first + rows > ROWS or pos[first] >= IDLE_FROM:  # not bound, or its block idled
+            continue
+        a = 0
+        while a + 1 < rows and pos[first + a + 1] < IDLE_FROM and fed[first + a + 1] == ids[first + a]:
+            a += 1
+        q = pos[first] + a + 1 + index
+        if q > last[first]:
+            continue
+        positions[r], src[r] = q, first + a
+        if index == 0:
+            tokens[r], kinds[r] = ids[first + a], KIND_TOKEN
+        else:
+            kinds[r] = KIND_DRAFT
+    return tokens, positions, kinds, src
+
+
+def dfly_fed(tokens, kinds, drafts, vocab=None):
+    """The tokens the verify's IN feeds (and writes into the fed page and the walk page's words 0 .. 7): a TOKEN row
+    its token, a DRAFT row its word of the draft page, an idle row 0; an id outside the table (vocab) reads 0, as
+    the kernel's clamp does."""
+    out = []
+    for t, k, d in zip(tokens, kinds, drafts):
+        v = int(t) if k == KIND_TOKEN else int(d) if k == KIND_DRAFT else 0
+        out.append(0 if vocab is not None and v >= vocab else v)
+    return out
+
+
+def dfly_forced_after(forced):
+    """The forced page behind a pass: cleared by the root when a row was the host's (FORCED or DRAFT), unless the
+    page is sticky."""
+    if forced[STICKY] or not any(v & (FORCED | DRAFT) for v in forced[:ROWS]):
+        return list(forced)
+    return [0] * len(forced)
+
+
+def dfly_host_page(tokens, positions, kinds, src, wiring, last, sticky=False):
+    """A pass the HOST writes in the DFly2 form: row r is a TOKEN row (kinds[r] KIND_TOKEN, tokens[r] its token), a
+    DRAFT row (KIND_DRAFT: its token is the pass's draft) or idle (KIND_IDLE, or a position None). src[r]: the row's
+    source row (None: NONE). The writer's invariants (spec 3.6): a DRAFT row's block has a live TOKEN first row in
+    the same pass, its positions are consecutive, and its source is not NONE. Returns (the walk page's 32 words, the
+    forced page's 16 words, the source page's 16 words, (tokens, positions, kinds, src) of ``dfly_walk`` on them)."""
+    assert len(tokens) == len(positions) == len(kinds) == len(src) == len(wiring) == len(last) == ROWS
+    page, forced, source = [0] * 32, [0] * 16, [NONE] * 16
+    live = [positions[r] is not None and kinds[r] != KIND_IDLE for r in range(ROWS)]
+    for r in range(ROWS):
+        page[16 + r], page[24 + r] = int(wiring[r]), int(last[r])
+        source[r] = NONE if src[r] is None else int(src[r])
+        if not live[r]:
+            page[8 + r], forced[r] = IDLE, FORCED  # (an idle host row, as host_page writes one)
+            continue
+        assert 0 <= int(positions[r]) < IDLE_FROM, (r, positions[r])
+        page[8 + r] = int(positions[r])
+        if kinds[r] == KIND_TOKEN:
+            assert 0 <= int(tokens[r]) < DRAFT, (r, tokens[r])
+            page[r], forced[r] = int(tokens[r]), FORCED | int(tokens[r])
+        else:
+            assert kinds[r] == KIND_DRAFT, (r, kinds[r])
+            first = int(wiring[r]) & 0xFF
+            assert source[r] != NONE, f"row {r}: a DRAFT row without a source row"
+            assert first < r and all(
+                live[k] and int(positions[k]) == int(positions[first]) + (k - first) for k in range(first, r + 1)
+            ), f"row {r}: a DRAFT row whose block has no live rows {first} .. {r} on consecutive positions"
+            assert kinds[first] == KIND_TOKEN and source[first] == source[r], (r, first, kinds[first], src)
+            forced[r] = DRAFT
+    forced[STICKY] = int(bool(sticky))
+    return page, forced, source, dfly_walk(page, [0] * ROWS, forced, source)
+
+
+# What one read of the read pack brings in the DFly2 form: HEAD's ids, ``fed``: the fed page's 16 words (tokens |
+# positions as the rows ran; None: no device behind the read, the mock), ``source``: the source page as the walk
+# resolved it (None alike).
+Read2 = namedtuple("Read2", "ids fed source")
+
+
+class DflyWalkDriver(WalkDriver):
+    """WalkDriver in the DFly2 form (spec 3.6, "The walk in the DFly2 form"). ``decode_blocks(blocks, ahead)`` is
+    one pass; a block is (rows, token, position, drafts, want, last, src):
+      rows     its live rows (consecutive); the layout's rows of the block are rows[0] .. rows[0] + want;
+      token    the token at ``position`` (the bonus token: the last the backbone chose, or a prompt's token);
+      drafts   EMPTY for a drafted block: rows 1 .. are DRAFT rows whose tokens the pass makes; a prompt-forced
+               block (the prompt's tail fed by decode passes) gives every later row's token here instead (a block
+               is either all host tokens or a first row + DRAFT rows, never a mix);
+      src      the block's source row (the row of the preceding decode pass its drafts start from: that pass's first
+               row of the conversation + the drafts accepted there), or -1 / None: no valid state; such a block
+               must be one row wide (or prompt-forced).
+    The device (DecodeModel in the DFly2 form; an emulated one in serve/tests/test_device_walk.py):
+      walk_write(blocks, tokens, positions, page, forced, rows, source=) -> h   the host-written pass
+      walk_drafts(words)                      (optional) the draft page's 8 words, written before the next pass is
+                                              queued (host-written until the drafter's steps make the page, WP7)
+      walk_queue(), walk_fed(h, tokens, positions), walk_collect(h) -> Read2, walk_limit(row), walk_sync()  as above
+      walk_mirror(fed)                        (optional) the host's mirror of a pass queued ahead: (tokens,
+                                              positions, kinds, src)
+    ``drafter`` (optional; until WP7): drafter(tokens, positions, kinds, src) -> 8 draft ids by row, asked before
+    every pass for the rows the host's mirror gives (a DRAFT row's id is the draft the verify feeds it); its page is
+    written with the pass (walk_drafts). Without it the draft page is left as the device holds it.
+    The two checks of every pass: the mirror against the blocks (positions, first rows' tokens, the sources), and
+    the read pack against the mirror (positions of every row, tokens of TOKEN rows, the sources; the DRAFT rows'
+    tokens against the draft page when the host wrote it). The DRAFT rows' tokens are then TAKEN FROM THE FED PAGE:
+    a block's ``accepted`` is plan.py's rule on the fed tokens and HEAD's ids. Results per block: (accepted, the
+    accepted + 1 committed tokens, ()): the pass makes the next block's drafts itself; the next block's source row
+    is rows[0] + accepted. A pass that fails a check is used for nothing and the blocks run again host-written, as
+    in WalkDriver, but a drafted block then runs its first row only (``_cut``: the dropped pass rewrote the rows'
+    draft state)."""
+
+    def __init__(self, dev, log=None, drafter=None):
+        super().__init__(dev, log)
+        self.drafter = drafter
+        self.source = [NONE] * 16  # the source page as the last queued pass leaves it (the walk's)
+        self.drafts = None  # the draft page the host wrote for the pass in flight (None: the device's own)
+        self.c["draft_rows"] = 0  # DRAFT rows the passes ran (their tokens from the fed page)
+
+    # ---- one pass ------------------------------------------------------------------------------------------------
+    def decode_blocks(self, blocks, ahead=False) -> list:
+        flight, self.flight = self.flight, None
+        if flight is not None:
+            why = self._explain(flight["fed"], blocks)
+            if why:
+                got = self.dev.walk_collect(flight["h"])
+                self._unexplained(why, flight, got)
+                flight = None
+                blocks = self._cut(blocks)
+        if self.fault == "stop":
+            self.fault = None
+            if flight is not None:
+                self.dev.walk_collect(flight["h"])
+            raise WalkMismatch("HY4_WALK a test's order: the stop path (nothing is queued)")
+        if flight is None:
+            flight = self._host_pass(blocks)
+        got = self.dev.walk_collect(flight["h"])
+        if not self._fed_is(got, flight):
+            if flight["host"]:
+                raise WalkMismatch(
+                    f"HY4_WALK a host-written pass fed {got.fed} / sources {got.source}, the host wrote {flight['fed']}"
+                )
+            self._unexplained("the device fed another pass than the host's walk gives", flight, got)
+            blocks = self._cut(blocks)
+            flight = self._host_pass(blocks)
+            got = self.dev.walk_collect(flight["h"])
+            if not self._fed_is(got, flight):
+                raise WalkMismatch(
+                    f"HY4_WALK a host-written pass fed {got.fed} / sources {got.source}, the host wrote {flight['fed']}"
+                )
+        self.c["host" if flight["host"] else "device"] += 1
+        fed = self._took(got, flight)
+        if ahead and (ahead is True or ahead()):
+            nxt = dfly_walk(self.page, got.ids, [0] * 16, [NONE] * 16)
+            self._ask_drafts(nxt)
+            h = self.dev.walk_queue()
+            self.dev.walk_fed(h, *self._rows(nxt[:2]))
+            if hasattr(self.dev, "walk_mirror"):  # (the model's time_pass replays the pass as the host knows it)
+                self.dev.walk_mirror(nxt)
+            self.page[8:16] = nxt[1]  # (words 0 .. 7: what the rows ran, from the pass's read: _took)
+            self.source[0:8] = nxt[3]
+            self.flight = {"h": h, "fed": nxt, "host": False, "drafts": self.drafts}
+            self.c["ahead"] += 1
+        return self._results(blocks, got, fed)
+
+    @staticmethod
+    def _cut(blocks) -> list:
+        """The blocks of a fallback pass (the same blocks again, host-written, behind a pass that ran and is used for
+        nothing): a drafted block runs its first row only, with no source. The pass that was dropped rewrote every
+        row's draft state, so the source row the loop named is no longer what it was (R3: drafts only from the
+        immediately preceding decode pass); a prompt-forced block stays as it is (its rows are host tokens). The
+        loop gets (0, (the first row's id,), ()) for a cut block, and its next source row is its first row."""
+        return [b if len(b.drafts) else _FirstRow(b) for b in blocks]
+
+    def _ask_drafts(self, mirror) -> None:
+        self.drafts = None
+        if self.drafter is not None:
+            words = [int(v) for v in self.drafter(*mirror)]
+            assert len(words) == ROWS, words
+            self.drafts = words
+            self.dev.walk_drafts(words)
+
+    def _took(self, got, flight) -> list:
+        """The tokens the pass ran: the host's mirror for TOKEN rows, the fed page for DRAFT rows (the mock, which has
+        no fed page: the draft page the host wrote, else 0). The walk page's words 0 .. 7 as the root left them."""
+        tokens, positions, kinds, src = flight["fed"]
+        if got.fed is not None:
+            ran = [int(v) for v in got.fed[0:8]]
+        else:
+            drafts = flight.get("drafts") or [0] * ROWS
+            ran = dfly_fed(tokens, kinds, drafts)
+        self.page[0:8] = ran
+        self.c["draft_rows"] += sum(k == KIND_DRAFT for k in kinds)
+        return ran
+
+    @staticmethod
+    def _rows(fed):
+        tokens, positions = fed[0], fed[1]
+        live = [p < IDLE_FROM for p in positions]
+        return [t if ok else None for t, ok in zip(tokens, live)], [p if ok else None for p, ok in zip(positions, live)]
+
+    @staticmethod
+    def _fed_is(got, flight) -> bool:
+        """The read pack against the mirror: every row's position, the TOKEN rows' tokens, every live row's source;
+        the DRAFT rows' tokens against the draft page when the host wrote one."""
+        if got.fed is None:
+            return True
+        tokens, positions, kinds, src = flight["fed"]
+        if [int(v) for v in got.fed[8:16]] != list(positions):
+            return False
+        drafts = flight.get("drafts")
+        for r in range(ROWS):
+            if kinds[r] == KIND_TOKEN and int(got.fed[r]) != tokens[r]:
+                return False
+            if kinds[r] == KIND_DRAFT and drafts is not None and int(got.fed[r]) != drafts[r]:
+                return False
+            if positions[r] < IDLE_FROM and got.source is not None and int(got.source[r]) != src[r]:
+                return False
+        return True
+
+    @staticmethod
+    def _src(b) -> int:
+        v = getattr(b, "src", None)
+        return NONE if v is None or int(v) < 0 else int(v)
+
+    def _block_rows(self, b):
+        """[(row, token or None, position, kind)] of a block's live rows, as the host asks for them."""
+        host = (int(b.token),) + tuple(int(v) for v in b.drafts)
+        if len(host) > 1:
+            assert len(host) == len(b.rows), f"a prompt-forced block gives every row's token: {b.rows}, {host}"
+        else:
+            assert (
+                len(b.rows) == 1 or self._src(b) != NONE
+            ), f"rows {b.rows}: a block with no source row is one row wide"
+        out = []
+        for j, r in enumerate(b.rows):
+            if j < len(host):
+                out.append((r, host[j], int(b.position) + j, KIND_TOKEN))
+            else:
+                out.append((r, None, int(b.position) + j, KIND_DRAFT))
+        return out
+
+    def _explain(self, fed, blocks) -> str:
+        tokens, positions, kinds, src = fed
+        wiring, last, rows = self._layout(blocks)
+        for b in blocks:
+            first, width = int(b.rows[0]), int(b.want) + 1
+            want = {r: (t, p, k) for r, t, p, k in self._block_rows(b)}
+            for k in range(width):
+                r = first + k
+                if (self.page[16 + r], self.page[24 + r]) != (wiring[r], last[r]):
+                    return f"row {r}: the device's wiring / limit {self.page[16 + r]:#x} / {self.page[24 + r]} are not the block's {wiring[r]:#x} / {last[r]}"
+                if r in want:
+                    t, p, kind = want[r]
+                    if (positions[r], kinds[r]) != (p, kind) or (kind == KIND_TOKEN and tokens[r] != t):
+                        return f"row {r}: the walk feeds {tokens[r]} ({kinds[r]}) at {positions[r]}, the loop asks {t} ({kind}) at {p}"
+                    if self._src(b) != NONE and src[r] != self._src(b):
+                        return f"row {r}: the walk's source row {src[r]}, the loop's {self._src(b)}"
+                elif positions[r] < IDLE_FROM:
+                    return f"row {r}: the walk runs it at {positions[r]}, the loop cut the block to {len(b.rows)} rows"
+        stale = sum(1 for r in range(ROWS) if positions[r] < IDLE_FROM and r not in rows)
+        self.c["stale_rows"] += stale
+        self.c["stale_passes"] += bool(stale)
+        return ""
+
+    def _unexplained(self, why, flight, got) -> None:
+        self.c["mismatch"] += 1
+        ran = [flight["fed"][1]] + ([list(got.fed[8:16])] if got.fed is not None else [])
+        below = [
+            (r, p[r], self.floor[r]) for p in ran for r in range(ROWS) if p[r] < IDLE_FROM and p[r] < self.floor[r]
+        ]
+        self.log(
+            f"HY4_WALK MISMATCH {self.c['mismatch']}: {why}. The host's walk: {flight['fed']}; the device fed: "
+            f"{None if got.fed is None else (list(got.fed[0:8]), list(got.fed[8:16]))}, sources "
+            f"{None if got.source is None else list(got.source[0:8])}; the page {self.page}. The pass is used for "
+            f"nothing; the blocks run again as a host-written pass."
+        )
+        if below:
+            raise WalkMismatch(
+                f"HY4_WALK the unexplained pass ran rows below their committed position (row, position, floor): {below}"
+            )
+        self.c["fallback"] += 1
+
+    def _host_pass(self, blocks) -> dict:
+        if self.fault_at is not None and self.c["host"] + 1 >= self.fault_at[1]:
+            self.fault, self.fault_at = self.fault_at[0], None
+        wiring, last, rows = self._layout(blocks)
+        tokens, positions, kinds, src = [None] * ROWS, [None] * ROWS, [KIND_IDLE] * ROWS, [None] * ROWS
+        self.floor = [IDLE_FROM] * ROWS
+        for b in blocks:
+            for k in range(int(b.want) + 1):
+                self.floor[int(b.rows[0]) + k] = int(b.position)
+            for r, t, p, kind in self._block_rows(b):
+                tokens[r], positions[r], kinds[r] = t, p, kind
+                src[r] = None if self._src(b) == NONE else self._src(b)
+        page, forced, source, fed = dfly_host_page(tokens, positions, kinds, src, wiring, last)
+        device = page
+        if self.fault in ("last", "below") and blocks:
+            first, device = int(blocks[0].rows[0]), list(page)
+            if self.fault == "last":
+                for k in range(int(blocks[0].want) + 1):
+                    device[24 + first + k] = int(blocks[0].position)
+            else:
+                device[8 + first] = max(0, int(blocks[0].position) - 1)
+            self.fault = None
+            self.c["faults"] += 1
+        self._ask_drafts(fed)
+        h = self.dev.walk_write(
+            blocks, self._rows(fed[:2])[0], self._rows(fed[:2])[1], device, forced, rows, source=source
+        )
+        self.page = list(page)
+        self.page[8:16] = fed[1]
+        self.source = list(source)
+        return {"h": h, "fed": fed, "host": True, "drafts": self.drafts}
+
+    def _layout(self, blocks):
+        """WalkDriver._layout on the DFly2 form's blocks (a block's live rows: its first row and DRAFT rows, or a
+        prompt-forced block's rows; the layout's: rows[0] .. rows[0] + want)."""
+        return WalkDriver._layout(self, [_AsMtp(b) for b in blocks])
+
+    def _results(self, blocks, got, ran) -> list:
+        """Per block (accepted, the accepted + 1 committed tokens, ()): a = the leading rows j >= 1 whose fed token
+        equals HEAD's id of row j - 1 (a prompt-forced block's later rows are the host's tokens, compared alike)."""
+        out = []
+        for b in blocks:
+            a = 0
+            while a + 1 < len(b.rows) and ran[b.rows[a + 1]] == int(got.ids[b.rows[a]]):
+                a += 1
+            for k in range(int(b.want) + 1):  # (the conversation's committed position from here on)
+                self.floor[int(b.rows[0]) + k] = int(b.position) + a + 1
+            out.append((a, tuple(int(got.ids[r]) for r in b.rows[: a + 1]), ()))
+        return out
+
+
+class _AsMtp:
+    """A DFly2 block as WalkDriver._layout reads one (rows, want, last; ``drafts`` sized to the rows)."""
+
+    def __init__(self, b):
+        self.rows, self.want, self.last = tuple(b.rows), int(b.want), getattr(b, "last", -1)
+        self.drafts = (0,) * (len(self.rows) - 1)
+
+
+class _FirstRow:
+    """A drafted block cut to its first row, with no source (DflyWalkDriver._cut)."""
+
+    def __init__(self, b):
+        self.rows, self.token, self.position, self.drafts = (b.rows[0],), b.token, b.position, ()
+        self.want, self.last, self.src, self.start = b.want, getattr(b, "last", -1), -1, getattr(b, "start", 0)

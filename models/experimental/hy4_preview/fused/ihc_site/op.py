@@ -493,6 +493,131 @@ class IhcSite:
         page = self._matrix(self.coef)[:, :32]
         return torch.cat([layout.unit_get(page, 30 + g, self.lanes)[:, 0] for g in range(2)])[:T].contiguous()
 
+    # ---- the DFly2 drafter's row scalar (program(rs_stat=True), rs_scale_program; spec 3.4)
+    RS_COLUMN = 16  # face 1, column 0: where a token row's RS-stat scalar is in the statistic page (lane 0, set 0)
+
+    def stat_address(self) -> int:
+        """L1 address of the statistic page on the site cores (the same on each of them)."""
+        if isinstance(self.stat, View):
+            return int(self.stat.tensor.buffer_address()) + int(self.stat.offset)
+        return int(self.stat.buffer_address())
+
+    def rs_to_torch(self, T: int = layout.ROWS, core: int = 0) -> torch.Tensor:
+        """The RS-stat scalars s [T] (rsqrt(mean(x^2) + eps) of the norm's output rows) as core ``core``'s statistic
+        page holds them: face 1, row r, column 0."""
+        page = self._matrix(self.stat)[:, 32 * core : 32 * core + 32]
+        return page[: layout.ROWS, self.RS_COLUMN][:T].contiguous()
+
+    def rows_dram(self, dtype=ttnn.bfloat16, device=None):
+        """An interleaved DRAM tensor of rows pages ([1, 1, 32, C / 4] TILE: page p is rows page p of the site's
+        layout), zero: an RS-scale program's output (the drafter's kept rows, its pages A, B)."""
+        return ttnn.from_torch(
+            torch.zeros(1, 1, 32, self.C // 4),
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=device or self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def rs_scale_program(self, f, out):
+        """(io tensors, ProgramDescriptor) of RS-scale (kernels/ihc_site.cpp HY4_IHC_RS_SCALE): every site core
+        multiplies its rows pages of ``f`` (a rows tensor of the site, or a View: the F a gather summed on the root)
+        by the RS-stat scalar of each token row (face 1 of its statistic page, where a program(rs_stat=True) left it)
+        and writes them, in ``out``'s format (BF16 or fp32; packed by the packer), as pages k py .. k py + py - 1 of
+        ``out`` (rows_dram: an interleaved DRAM tensor of rows pages). F is not changed."""
+        K, b = self.K, self.cb_base
+        cb_f, cb_stat_in, cb_xn = b + CB_F, b + CB_STAT_IN, b + CB_XN
+        f_dtype, o_dtype = f.dtype, out.dtype
+        assert f_dtype in _BYTES and o_dtype in _BYTES, (f_dtype, o_dtype)
+        page = 32 * 32 * _BYTES[o_dtype]
+        out_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb_xn, data_format=o_dtype, page_size=page, tile=ttnn.TileDescriptor(ttnn.Tile([32, 32]))
+        )
+        cbs = [
+            self._cb(cb_f, f, dtype=f_dtype),
+            self._cb(cb_stat_in, self.stat),
+            ttnn.CBDescriptor(total_size=self.py * page, core_ranges=self.grid, format_descriptors=[out_fmt]),
+        ]
+        io = [f, self.stat, out]
+        # (every name the kernel's namespace reads; the RS-scale branch uses cb_f, cb_stat_in, cb_xn and x_pages)
+        ct = [
+            ("cb_x", b + CB_X),
+            ("cb_xmm", b + CB_XMM),
+            ("cb_w", b + CB_W),
+            ("cb_f", cb_f),
+            ("cb_coef", b + CB_COEF),
+            ("cb_const", b + CB_CONST),
+            ("cb_xchg", b + CB_XCHG),
+            ("cb_xchg2", b + CB_XCHG2),
+            ("cb_xout", b + CB_COEF_OUT),
+            ("cb_y", b + CB_Y),
+            ("cb_part", b + CB_PART),
+            ("cb_coef_out", b + CB_COEF_OUT),
+            ("cb_stat", b + CB_STAT),
+            ("cb_dbg", b + CB_DBG),
+            ("cb_coef2", b + CB_COEF2),
+            ("num_cores", K),
+            ("x_pages", self.px),
+            ("do_post", 0),
+            ("do_pre", 0),
+            ("probe", 0),
+            ("f_fp32", int(f_dtype == ttnn.float32)),
+            ("sem_part", self.sem_base),
+            ("sem_stat", self.sem_base + 1),
+            ("sem_coef", self.sem_base + 2),
+            ("root_exchange", int(self.root_exchange)),
+            ("stop_after", 0),
+            ("debug", 0),
+            ("block_unpack", int(self.block_unpack)),
+            ("low_unpack", int(self.low_unpack)),
+            ("mm32", int(self.mm32)),
+            ("site_dram", 0),
+            ("sfpu_proj", int(self.sfpu_proj)),
+            ("empty_program", 0),
+            ("norm_out", 0),
+            ("gamma_dram", 0),
+            ("cb_stat_in", cb_stat_in),
+            ("cb_gamma", b + CB_GAMMA),
+            ("cb_xn", cb_xn),
+            ("norm_wait_limit", 0),
+            ("fetch2", 0),
+            ("stream_table", 0),
+            ("prefetch", 0),
+        ]
+        config = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=True,
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for cb in [cb_stat_in] + ([cb_f] if f_dtype == ttnn.float32 else []):
+            modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        config.unpack_to_dest_mode = modes
+        per_core = PerCoreRuntimeArgsDescriptor(
+            ncrisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
+            brisc_args=[(c, [int(out.buffer_address()), k * self.py]) for k, c in enumerate(self.cores)],
+            trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
+        )
+        kernel = UnifiedKernelDescriptor(
+            kernel_source=KERNEL,
+            core_ranges=self.grid,
+            brisc_compile_time_args=list(ttnn.TensorAccessorArgs(out).get_compile_time_args()),
+            ncrisc_named_compile_time_args=ct,
+            brisc_named_compile_time_args=ct,
+            trisc_named_compile_time_args=ct,
+            trisc_compute_config=config,
+            per_core_runtime_args_descriptor=per_core,
+            defines=[("HY4_IHC_RS_SCALE", str(page))],
+        )
+        descriptor = ttnn.ProgramDescriptor(kernels=kernel.get_kernel_descriptors().kernels, semaphores=[], cbs=cbs)
+        return [t.io if isinstance(t, View) else t for t in io], descriptor
+
+    def rs_scale(self, f, out):
+        """Run RS-scale (rs_scale_program) alone; returns ``out``."""
+        _run(*self.rs_scale_program(f, out))
+        return out
+
     def chain_bytes(self) -> int:
         """Bytes per site core of one site's data as a tail leaves it: constants page | py gamma pages | fn^T pages."""
         return (1 + self.py + 4 * self.px) * PAGE
@@ -553,6 +678,7 @@ class IhcSite:
         pad=0,
         build=None,
         dead=None,
+        rs_stat=False,
     ):
         """The program descriptor and its io tensors. f: post-mix; params (and y): pre-mix. debug (tests): every
         core also leaves its scratch page in self.dbg (layout.debug_from_page). norm_out: the pre-mix also applies
@@ -574,8 +700,16 @@ class IhcSite:
         dead (resident, norm_out, the 8-row form): dict(sem, to): every site core's writer, behind its shard of x,
         adds 1 to program semaphore ``sem`` of core ``to[k]`` (NoC x | y << 16): from then on that core's resident
         data are not read again (what a kernel that writes the next entry over them waits for; the caller declares
-        the semaphore on those cores)."""
+        the semaphore on those cores).
+        rs_stat (norm_out, the 8-row unsplit form without a tail; kernels/ihc_site.cpp HY4_IHC_RS_STAT; the DFly2
+        drafter's row scalar, spec hy4_specs/dfly2_device_spec.md 3.4): behind the hand-over of x the site also
+        derives s = rsqrt(mean(x^2) + eps) per token row from the BF16 x it handed over (eps: the norm's, the
+        constants page's) and leaves the 8 scalars in FACE 1 of the statistic page of every site core (rs_to_torch),
+        where rs_scale_program reads them. Off: the kernels' text as it was."""
         do_post, do_pre = f is not None, params is not None
+        if rs_stat:
+            assert do_pre and norm_out is not None and norm_out.block is None, "rs_stat: norm_out, the 8-row form"
+            assert not split and not terms and not (probe or stop_after or empty), "rs_stat: the unsplit site alone"
         assert terms in (None, "own", "relay", "auto"), terms
         if split:
             assert resident and do_post and norm_out is not None and self.root_exchange and self.sfpu_proj
@@ -606,6 +740,7 @@ class IhcSite:
         if terms == "auto":  # (a caller that does not know whether this program has a tail: "own" when it has)
             terms = "own" if self.split and tail is not None and do_pre else None
         assert terms != "own" or tail is not None, "terms='own': a program whose reader prefetches the next site"
+        assert not (rs_stat and terms), "rs_stat: a program without a tail"
         assert do_post or do_pre
         if dead is not None:
             assert resident and norm_out is not None and norm_out.block is None and len(dead["to"]) == self.K
@@ -843,7 +978,9 @@ class IhcSite:
                     + peers
                     + norm_args(k)
                     + ((site_args(k) if stream else site_args(k)[0:3:2]) if fetch_half else [])
-                    + ([int(dead["to"][k])] if dead is not None else []),
+                    + ([int(dead["to"][k])] if dead is not None else [])
+                    # (rs_stat: the statistic page's L1 address, the last argument: HY4_IHC_RS_STAT's value)
+                    + ([self.stat_address()] if rs_stat else []),
                 )
                 for k, c in enumerate(self.cores)
             ],
@@ -902,7 +1039,23 @@ class IhcSite:
                 if os.environ.get("HY4_IHC_OPT_SIZE", os.environ.get("HY4_OPT_SIZE"))
                 else []
             )
-            + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),
+            + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else [])
+            + (
+                [
+                    (
+                        "HY4_IHC_RS_STAT",
+                        str(
+                            3
+                            + 2 * K
+                            + len(norm_args(0))
+                            + (len(site_args(0) if stream else site_args(0)[0:3:2]) if fetch_half else 0)
+                            + (1 if dead is not None else 0)
+                        ),
+                    )
+                ]
+                if rs_stat
+                else []
+            ),
         )
         semaphores = [
             ttnn.SemaphoreDescriptor(int(SEM_PART), ttnn.CoreType.WORKER, self.grid, 0),

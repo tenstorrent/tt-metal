@@ -943,6 +943,48 @@ inline void probe_rsqrt() {
 
 inline void probe_sigmoid() { sfpi::dst_reg[U_COEF + 7] = ckernel::sfpu::_sfpu_sigmoid_<true>(sfpi::dst_reg[0]); }
 
+#if defined(HY4_IHC_RS_STAT) || defined(HY4_IHC_RS_SCALE)
+// ---------------------------------------------------------------------------------------------------------------
+// The row's own scalar of the DFly2 drafter (ihc_site.cpp HY4_IHC_RS_STAT / HY4_IHC_RS_SCALE; op.py IhcSite
+// program(rs_stat=True) / rs_scale_program; spec hy4_specs/dfly2_device_spec.md 3.4). Only in the builds with one of
+// the two defines: every other site program's text is the one it was.
+
+// RS-stat, one rows page of the norm's OUTPUT x (slot 4: the BF16 page the site handed over, widened exactly) for
+// token rows 4 G ..: x^2 summed per lane into the cells the sum of y^2 uses (U_ACCY + G), so that the exchange with
+// the root and stat_cells<K> are the statistic's own: s = rsqrt(sum / C + eps).
+template <int G>
+inline void rs_rows() {
+    sfpi::vFloat acc = sfpi::dst_reg[U_ACCY + G];
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) {
+#pragma GCC unroll 4
+        for (int hp = 0; hp < 4; hp++) {
+            const int c = cell(G, hp >> 1, hp & 1);
+            sfpi::vFloat x = sfpi::dst_reg[U_ROWS + FACE * k + c];
+            acc = x * x + acc;
+        }
+    }
+    sfpi::dst_reg[U_ACCY + G] = acc;
+}
+
+// RS-scale, one rows page of F (slot 4) for token rows 4 G ..: F *= s of its token row. s: the statistic page in
+// the scratch slot, whose face 1 holds the RS-stat scalars (unit FACE + 2 G, every lane: ihc_site.cpp leaves them
+// there, behind the statistic of y in face 0).
+template <int G>
+inline void rs_scale_rows() {
+    sfpi::vFloat s = sfpi::dst_reg[U_SCR + FACE + 2 * G];
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) {
+#pragma GCC unroll 4
+        for (int hp = 0; hp < 4; hp++) {
+            const int c = cell(G, hp >> 1, hp & 1);
+            sfpi::vFloat f = sfpi::dst_reg[U_ROWS + FACE * k + c];
+            sfpi::dst_reg[U_ROWS + FACE * k + c] = f * s;
+        }
+    }
+}
+#endif
+
 }  // namespace ihc
 
 #endif  // TRISC_MATH

@@ -230,6 +230,8 @@ class PrefillDecodeModel:
         short_scratch="own",
         short_work_mb=None,
         key_slots=None,
+        dfly=False,
+        latent_eps=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -304,7 +306,12 @@ class PrefillDecodeModel:
         max_positions: positions a row holds (frames of 8,192); the stack's caches are allocated for 8 rows of it
         (1,805 B a position a chip over the 78 + 21 layer slots). reserve_gb: the DRAM range of the decode side, per
         chip (default by depth; "use": what the decode side uses plus RESERVE_HEADROOM_MB). stores: only on the mock, where no stack is built: two tensors of the stack's
-        layout (tests)."""
+        layout (tests).
+        dfly (the workbench + pool form; not with draft_steps): the decode model in the DFly2 backbone form
+        (DecodeModel(dfly=True): no MTP layer, so the pool's frames have the workbench's 78 latent slots and the
+        decode range no DRAFT_MB; verify blocks of up to 7 rows through ``decode_blocks``, the walk in the DFly2 form).
+        latent_eps: the decode model's latent norms' eps (DecodeModel(latent_eps=); None: the preview's 1e-6). The
+        prefill stack's own latent norms are the stack's (spec 4.3: both sides must use the same value)."""
         t0 = time.perf_counter()
         if prefill_grid is not None:  # (the class default: the stripe period)
             grid = int(prefill_grid)
@@ -372,6 +379,8 @@ class PrefillDecodeModel:
             prompt_entries = os.environ.get("HY4_PROMPT_ENTRIES", "0") == "1" and self.draft_steps is not None
         self.prompt_entries = bool(prompt_entries)
         assert not self.prompt_entries or self.draft_steps is not None, "prompt_entries: the draft form (draft_steps=)"
+        self.dfly = bool(dfly)
+        assert not self.dfly or (self.pooled and self.draft_steps is None), "dfly: the pool, no MTP draft form"
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
         if key_slots is None:
@@ -593,6 +602,8 @@ class PrefillDecodeModel:
             self.dm = dm = DecodeModel(
                 mesh_device,
                 mtp=self.draft_steps is not None,
+                **({"dfly": True} if self.dfly else {}),
+                **({} if latent_eps is None else {"latent_eps": float(latent_eps)}),
                 layers=self.layers,
                 max_positions=int(max_positions),
                 trace=True,
@@ -934,14 +945,14 @@ class PrefillDecodeModel:
 
     @property
     def max_block(self) -> int:
-        """Rows of the widest verify block (1: the model has no drafts)."""
-        return 1 if self.draft_steps is None else self.dm.max_block
+        """Rows of the widest verify block (1: the model has no drafts; the DFly2 form: 7)."""
+        return 1 if self.draft_steps is None and not self.dfly else self.dm.max_block
 
     @property
     def walk(self) -> bool:
         """The decode model walks the blocks on the device (DecodeModel(walk=True) / HY4_DM_WALK=1): decode_blocks
         takes ``ahead``; ``in_flight``, ``drop_flight``."""
-        return bool(getattr(self.dm, "walk", False)) and self.draft_steps is not None
+        return bool(getattr(self.dm, "walk", False)) and (self.draft_steps is not None or self.dfly)
 
     @property
     def in_flight(self) -> bool:
@@ -964,11 +975,12 @@ class PrefillDecodeModel:
                 self.table_s += dm.rewrite_tables()
                 self.table_writes += 1
                 self._tables_stale = False
-            starts = list(dm.draft_start)
-            for b in blocks:  # (prompt_entries: the layer has its entries of the prompt too: from position 0)
-                for row in range(int(b.rows[0]), int(b.rows[0]) + int(b.want) + 1):
-                    starts[row] = 0 if self.prompt_entries else int(getattr(b, "start", 0))
-            dm.set_draft_starts(starts)
+            if not self.dfly:  # (the MTP layer's starts; the DFly2 form has no layer of its own)
+                starts = list(dm.draft_start)
+                for b in blocks:  # (prompt_entries: the layer has its entries of the prompt too: from position 0)
+                    for row in range(int(b.rows[0]), int(b.rows[0]) + int(b.want) + 1):
+                        starts[row] = 0 if self.prompt_entries else int(getattr(b, "start", 0))
+                dm.set_draft_starts(starts)
         return dm.decode_blocks_walk(blocks, ahead)
 
     def decode_blocks(self, blocks, ahead=False) -> list:
@@ -976,7 +988,9 @@ class PrefillDecodeModel:
         Every row of a block is bound to the block's conversation (set_tables with the same frames). Returns
         [(accepted, tokens, drafts)] in order. ahead (a model with ``walk`` only): the next decode pass queued
         behind this one's read (DecodeModel.decode_blocks_walk)."""
-        assert self.pooled and self.draft_steps is not None, "PrefillDecodeModel(pool_frames=, draft_steps=)"
+        assert self.pooled and (
+            self.draft_steps is not None or self.dfly
+        ), "PrefillDecodeModel(pool_frames=, draft_steps= or dfly=True)"
         if self.walk:
             return self._decode_blocks_walk(blocks, ahead)
         assert not ahead, "ahead: a model built with HY4_DM_WALK=1"
@@ -986,13 +1000,17 @@ class PrefillDecodeModel:
         """decode_blocks as a pass the host writes whole (DecodeModel.decode_blocks): every pass of a model without
         ``walk``; on a model with it (no pass queued ahead) for blocks the walk does not take: a block with
         ``forced`` next tokens (a prompt fed by decode passes: fused/mtp/tests/test_prompt_entries.py)."""
-        assert self.pooled and self.draft_steps is not None, "PrefillDecodeModel(pool_frames=, draft_steps=)"
+        assert self.pooled and (
+            self.draft_steps is not None or self.dfly
+        ), "PrefillDecodeModel(pool_frames=, draft_steps= or dfly=True)"
         assert not self.in_flight, "a decode pass is queued ahead: decode_blocks collects it (or drop_flight)"
         if self._tables_stale:
             self.table_s += self.dm.rewrite_tables()
             self.table_writes += 1
             self._tables_stale = False
         dm = self.dm
+        if self.dfly:  # (no MTP layer: no starts)
+            return dm.decode_blocks(blocks)
         starts = list(dm.draft_start)
         for b in blocks:  # (the MTP layer has entries from the request's first decode position on: the fill's and
             for row in b.rows:  # the steps' range starts there; the chips' page is written when a value changed;

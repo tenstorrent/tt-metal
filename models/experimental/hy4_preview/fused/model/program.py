@@ -879,7 +879,15 @@ class Stack:
         a._programs = {}
         io, desc = mlp_built if mlp_built is not None else self._mlp_program(m, mlp_post)
         m.site_tail_off = False
-        return [("p1", *p1)] + (self.selection_programs(state) if state.full else []) + [("p2", *p2), ("mlp", io, desc)]
+        # (LayerState.snap, set by fused/dfly2 state.py DraftState.attach on the DFly2 drafter's paired layers: the
+        # copy of the selection table this layer's cut left, behind the cut and before anything else writes it)
+        snap = [("snap", *state.snap)] if state.full and getattr(state, "snap", None) is not None else []
+        return (
+            [("p1", *p1)]
+            + (self.selection_programs(state) if state.full else [])
+            + snap
+            + [("p2", *p2), ("mlp", io, desc)]
+        )
 
     def _mlp_program(self, m, mlp_post):
         """(io, MeshProgramDescriptor) of the layer's MLP program as this module assembles it (the canary on the heads;

@@ -290,12 +290,15 @@ def test_layouts():
             assert all(len({r % P.SBLOCKS for r in lay.rows_of(g)}) == width for g in range(lay.groups))
         for n in range(1, rows + 1):
             for first in (0, 3):
-                lay = P.Layout.spread(rows, n, first=first)
-                assert lay.groups == n and sum(lay.widths) <= rows
-                assert max(lay.widths) - min(lay.widths) <= 1 and max(lay.widths) <= P.MAX_WIDTH
-                assert sum(lay.widths) == min(rows, n * P.MAX_WIDTH)
-                live = [r for g in range(n) for r in lay.rows_of(g)]
-                assert lay.shared_sblocks(live) == max(0, len(live) - P.SBLOCKS)  # the fewest possible
+                # (spread's default is the MTP form's 4 rows; the DFly2 form's blocks go up to MAX_WIDTH = 7)
+                for width in range(1, P.MAX_WIDTH + 1):
+                    lay = P.Layout.spread(rows, n, max_width=width, first=first)
+                    assert lay.groups == n and sum(lay.widths) <= rows
+                    assert max(lay.widths) - min(lay.widths) <= 1 and max(lay.widths) <= width
+                    assert sum(lay.widths) == min(rows, n * width)
+                    live = [r for g in range(n) for r in lay.rows_of(g)]
+                    assert lay.shared_sblocks(live) == max(0, len(live) - P.SBLOCKS)  # the fewest possible
+                assert P.Layout.spread(rows, n, first=first) == P.Layout.spread(rows, n, P.MTP_WIDTH, first=first)
     # the layouts of the requirement: 8 users
     assert P.Layout.spread(8, 8).widths == (1,) * 8
     assert P.Layout.spread(16, 8).widths == (2,) * 8
@@ -380,7 +383,7 @@ def test_ring():
 
 
 @pytest.mark.parametrize("rows", (8, 16))
-@pytest.mark.parametrize("width", (2, 3, 4))
+@pytest.mark.parametrize("width", (2, 3, 4, 5, 6, 7))  # (5 .. 7: the DFly2 form's blocks, plan.MAX_WIDTH)
 @pytest.mark.parametrize("n", (1, 2, 3, 5, 8))
 def test_speculative_equals_plain(toy, plain, rows, width, n):
     prompts, want = prompts_of(n), plain[n]

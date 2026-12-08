@@ -48,6 +48,19 @@
 // Further runtime args behind hy4l::feed_reduce's (FEED_ARGS of them; index HY4_IN_WALK_ARGS): 0 the walk page's
 //   address (the root's DRAM), 1 the step page's, 2 / 3 the draft steps' pages' (0: none), 4 the query hub core's
 //   NoC x | y << 16, 5 the address of its word W_GATHER.
+//
+// HY4_IN_WALK == 2: THE DFLY2 FORM (DecodeModel(dfly=True); fused/model/walk.py ``dfly_walk`` / ``dfly_fed`` word
+// for word; spec 3.6). No fill or step pages. The root reads HEAD's ids (the read pack's slot 0), the forced page,
+// the DRAFT PAGE (the draft id of each draft row, by the row) and the host's SOURCE PAGE, and the walk page. Per row:
+//   forced word with bit 31 (FORCED): the host's token at the walk page's position;  bit 30 (DRAFT): the host placed
+//   the row at that position, its token is the draft page's word; either way the row's source is the host's word;
+//   neither: the walk's row: a and the position as above; index 0: token id[first + a], else the draft page's word;
+//   its source first + a. Idle rows: source NONE (0xFFFFFFFF), a host-written idle row the host's word.
+// The root writes the fed tokens | positions into the walk page's first 64 B and into the read pack's slot 1, the
+// rows' sources into its slot 2 (16 words, NONE beyond the 8 rows), and clears the forced page behind a pass that
+// took a host row (FORCED or DRAFT) unless it is sticky. Every chip: its step page's positions, as above (the
+// draft steps' page arguments are 0). Runtime args 6 and 7 behind the walk's: the draft page's and the host's source
+// page's addresses (the root's DRAM).
 
 #include <cstdint>
 
@@ -82,7 +95,7 @@ void kernel_main() {
         const auto forced = TensorAccessor(ids_args, get_arg_val<uint32_t>(6), IDS);
         noc_async_read(ids.get_noc_addr(0), scratch, IDS);
         noc_async_read(forced.get_noc_addr(0), scratch + IDS, IDS);
-#if HY4_IN_WALK
+#if HY4_IN_WALK == 1
         // scratch: [ids | forced | resolved (tokens | positions) | fill | step 1 | step 2 | the walk page (128 B)]
         constexpr uint32_t WALK = 128;
         constexpr uint32_t IDLE_FROM = 1u << 27;
@@ -95,10 +108,92 @@ void kernel_main() {
         const auto walk_page = TensorAccessor(ids_args, walk_addr, WALK);
         noc_async_read(walk_page.get_noc_addr(0), scratch + 6 * IDS, WALK);
 #endif
+#if HY4_IN_WALK == 2
+        // scratch: [ids | forced | resolved (tokens | positions) | drafts | the host's sources | the walk's sources |
+        // the walk page (128 B)]
+        constexpr uint32_t WALK = 128;
+        constexpr uint32_t IDLE_FROM = 1u << 27;
+        constexpr uint32_t NONE = 0xFFFFFFFFu;
+        const uint32_t ids_addr = get_arg_val<uint32_t>(5);
+        const uint32_t walk_addr = get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 0);
+        noc_async_read(
+            TensorAccessor(ids_args, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 6), IDS).get_noc_addr(0),
+            scratch + 3 * IDS,
+            IDS);
+        noc_async_read(
+            TensorAccessor(ids_args, get_arg_val<uint32_t>(HY4_IN_WALK_ARGS + 7), IDS).get_noc_addr(0),
+            scratch + 4 * IDS,
+            IDS);
+        const auto walk_page = TensorAccessor(ids_args, walk_addr, WALK);
+        noc_async_read(walk_page.get_noc_addr(0), scratch + 6 * IDS, WALK);
+#endif
         noc_async_read_barrier();
         invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
-#if HY4_IN_WALK
+#if HY4_IN_WALK == 2
+        {
+            volatile tt_l1_ptr uint32_t* drafts = words + 48;  // the draft page, by the row
+            volatile tt_l1_ptr uint32_t* hsrc = words + 64;    // the host's sources
+            volatile tt_l1_ptr uint32_t* src = words + 80;     // the walk's sources (the read pack's slot 2)
+            volatile tt_l1_ptr uint32_t* fed = words + 96;     // the walk page: fed | pos | wiring | last
+            volatile tt_l1_ptr uint32_t* pos = fed + 8;
+            volatile tt_l1_ptr uint32_t* wiring = fed + 16;
+            volatile tt_l1_ptr uint32_t* last = fed + 24;
+            uint32_t any_host = 0;
+            for (uint32_t r = 0; r < 8; ++r) {
+                uint32_t token = 0;
+                uint32_t position = 0xFFFFFFFFu;
+                uint32_t source = NONE;
+                const uint32_t force = words[16 + r];
+                if (force >> 30) {  // FORCED (bit 31) or DRAFT (bit 30): the host's row
+                    any_host = 1;
+                    source = hsrc[r];
+                    if (pos[r] < IDLE_FROM) {
+                        position = pos[r];
+                        token = (force >> 31) ? (force & 0x3FFFFFFFu) : drafts[r];
+                    }
+                } else {
+                    const uint32_t first = wiring[r] & 0xFFu;
+                    const uint32_t index = (wiring[r] >> 8) & 0xFFu;
+                    const uint32_t width = (wiring[r] >> 16) & 0xFFu;
+                    if (width != 0 && first + width <= 8 && pos[first] < IDLE_FROM) {
+                        uint32_t a = 0;
+                        while (a + 1 < width && pos[first + a + 1] < IDLE_FROM &&
+                               fed[first + a + 1] == words[first + a]) {
+                            ++a;
+                        }
+                        const uint32_t q = pos[first] + a + 1 + index;
+                        if (q <= last[first]) {
+                            position = q;
+                            token = index == 0 ? words[first + a] : drafts[r];
+                            source = first + a;
+                        }
+                    }
+                }
+                if (token >= vocab) {
+                    token = 0;
+                }
+                words[32 + r] = token;
+                words[40 + r] = position;
+                src[r] = source;
+                src[8 + r] = NONE;
+            }
+            // (the page's first 64 B are read above for every row before any is written: the walk's inputs are the
+            // pass before's; they are written back only now)
+            for (uint32_t r = 0; r < 16; ++r) {
+                fed[r] = words[32 + r];
+            }
+            noc_async_write(scratch + 6 * IDS, walk_page.get_noc_addr(0), IDS);
+            noc_async_write(scratch + 2 * IDS, TensorAccessor(ids_args, ids_addr + 1 * IDS, IDS).get_noc_addr(0), IDS);
+            noc_async_write(scratch + 5 * IDS, TensorAccessor(ids_args, ids_addr + 2 * IDS, IDS).get_noc_addr(0), IDS);
+            if (any_host != 0 && words[16 + 8] == 0) {  // (not sticky: the host's rows are this pass's only)
+                for (uint32_t r = 0; r < 16; ++r) {
+                    words[16 + r] = 0;
+                }
+                noc_async_write(scratch + IDS, forced.get_noc_addr(0), IDS);
+            }
+        }
+#elif HY4_IN_WALK
         {
             volatile tt_l1_ptr uint32_t* chain = words + 48;  // fill | step 1 | step 2: 16 words each
             volatile tt_l1_ptr uint32_t* fed = words + 96;    // the walk page: fed | pos | wiring | last

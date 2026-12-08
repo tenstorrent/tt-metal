@@ -187,6 +187,8 @@ class DecodeModel:
         feed=None,
         shard_tables=False,
         walk=None,
+        dfly=False,
+        latent_eps=None,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -239,7 +241,15 @@ class DecodeModel:
         the walk of a pass of verify blocks in the next pass's IN program, so that ``decode_blocks_walk`` can queue
         the next pass right behind a pass's read, with no host write. Needs feed, HY4_DM_PACK=1 and the sharded
         tables. None (the default): the environment's HY4_DM_WALK=1. Off: no kernel text, no program, no page and no
-        path of this model differs (every use is under ``if self.walk``)."""
+        path of this model differs (every use is under ``if self.walk``).
+        dfly: THE DFLY2 BACKBONE FORM (tencent/Hy4; spec hy4_specs/dfly2_device_spec.md 2.1, 3.6; "The DFly2 form"
+        below): no MTP layer (78 latent slots, as without mtp), verify blocks of up to plan.MAX_WIDTH = 7 rows
+        (``decode_blocks`` with no draft tail), the walk in the DFly2 form (walk.py dfly_walk / DflyWalkDriver,
+        kernels/embed_hub.cpp HY4_IN_WALK == 2: DRAFT rows, the source page, the draft page), and the M-RoPE delta
+        word in the step pages (StepInputs(delta=True); 0 for every row unless set_rope_deltas). Needs tables=True;
+        not with mtp. Off: the model as before.
+        latent_eps: the eps of the two latent norms (q_a_layernorm, kv_a_layernorm; fused/layer_attn
+        AttnLayer(latent_eps=)). None: the preview's 1e-6. Hy4: 1e-5 (spec 2.2). Recorded in ``stamp``."""
         assert (
             rope_pairing() == "interleaved"
         ), "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
@@ -261,8 +271,19 @@ class DecodeModel:
         self.tables = bool(tables)
         self.mtp = bool(mtp)
         assert not self.mtp or self.tables, "DecodeModel(mtp=True) reads and writes through frame tables: tables=True"
+        self.dfly = bool(dfly)
+        assert not self.dfly or (self.tables and not self.mtp), "DecodeModel(dfly=True): tables=True, no MTP layer"
+        self.latent_eps = AttentionConfig().norm_eps if latent_eps is None else float(latent_eps)
         self.mtp_streams = mtp_streams
         self.cache_layers = self.layers + int(self.mtp)  # layer slots of the latent store
+        # what this model is, as plain values (spec 4.5: the form, the RoPE pairing, the latent norms' eps, the
+        # latent slots); logged at the build. The weight files keep their own stamps (moe/prepare.py container_stamp).
+        self.stamp = {
+            "form": "dfly2" if self.dfly else "mtp" if self.mtp else "plain",
+            "rope_pairing": rope_pairing(),
+            "latent_eps": self.latent_eps,
+            "latent_slots": self.cache_layers,
+        }
         self.st = st = Stack(
             mesh_device,
             fidelity=fidelity,
@@ -272,6 +293,7 @@ class DecodeModel:
                 append=append,
                 **({} if latent_scale is None else {"latent_scale": float(latent_scale)}),
                 **({"reader_frames": True} if self.tables else {}),
+                **({} if latent_eps is None else {"latent_eps": self.latent_eps}),
             ),
             mlp_split=mlp_split,
             moe_defines=self._shared_defines() if expert_order == "shared" else (),
@@ -389,13 +411,16 @@ class DecodeModel:
                 "(HY4_DM_PACK=1) and the sharded tables (shard_tables=True / HY4_IN_SHARDED=1)"
             )
         if feed and os.environ.get("HY4_DM_PACK", "0") == "1":
-            # (walk: a sixth host-written slot, the walk page; a fifth read slot, what the pass fed)
+            # (walk: a sixth host-written slot, the walk page; a fifth read slot, what the pass fed. The DFly2 form's
+            # walk: write slots 1 and 2 are the draft page and the host's source page (no draft steps' pages), the
+            # read pack is HEAD's ids | what the pass fed | the rows' sources)
             self.wpack = EF.Pack(mesh_device, slots=6 if self.walk else 5, page_words=EF.PAGE_WORDS)
-            self.rpack = EF.Pack(mesh_device, slots=5 if self.walk else 4, page_words=EF.ID_WORDS)
+            reads = (3 if self.dfly else 5) if self.walk else 4
+            self.rpack = EF.Pack(mesh_device, slots=reads, page_words=EF.ID_WORDS)
             self.ids_out = self.rpack.view(0)
         if feed:
             page = None if self.wpack is None else self.wpack.view(0)
-            self.sin = EF.StepInputs.of_stack(st, self.max_positions, page=page)
+            self.sin = EF.StepInputs.of_stack(st, self.max_positions, page=page, delta=self.dfly)
             self.feed = EF.StepFeed(
                 self.ein, self.sin, self.ids_out, root_chip=st.topo.chip(st.topo.root),
                 force=None if self.wpack is None else self.wpack.view(3),
@@ -415,7 +440,7 @@ class DecodeModel:
         if self.walk:
             from models.experimental.hy4_preview.fused.model import walk as W
 
-            self.wd = W.WalkDriver(self, log=logger.error)
+            self.wd = (W.DflyWalkDriver if self.dfly else W.WalkDriver)(self, log=logger.error)
             if os.environ.get(
                 "HY4_WALK_FAULT"
             ):  # (a test: "last:40" / "below:1": WalkDriver.fault at that host-written pass)
@@ -426,6 +451,11 @@ class DecodeModel:
             self._walk_page, self._walk_forced = [0] * 8 + [W.IDLE] * 8 + [0] * 16, [0] * 16
             self.wpack.content[3] = lambda: self._walk_forced  # (the forced page: the host's rows of the next pass)
             self.wpack.content[5] = lambda: self._walk_page
+            if self.dfly:  # (the draft page: host-written until the drafter's steps write it, WP7; the host's sources)
+                self._draft_page, self._walk_source = [0] * 16, [W.NONE] * 16
+                self.wpack.content[1] = lambda: self._draft_page
+                self.wpack.content[2] = lambda: self._walk_source
+                self._dfly_pass = None  # the last pass as the host knows it: (tokens, positions, kinds, src)
         # The host's wait for a pass (feed=True). False: the blocking read of the ids is the wait (ttnn.from_device
         # holds the interpreter lock for as long as it blocks: no other Python thread runs during the pass). True: a
         # synchronize first (it releases the lock while it waits), then the reads find the device at rest: for a
@@ -503,7 +533,7 @@ class DecodeModel:
             f"{self.max_positions} positions a row ({self.frames} frames), append {append}"
             f"{'' if latent_scale is None else f', latent_scale {latent_scale}'}, stores {'its own' if self.own_stores else 'handed in'}, experts {mlp_split}"
             f"{', the MTP layer as layer ' + str(self.layers) if self.mtp else ''}, built in {time.perf_counter() - t0:.0f} s; "
-            f"L1 tensors {st.l1_bytes()} B per core"
+            f"L1 tensors {st.l1_bytes()} B per core; stamp {self.stamp}"
         )
 
     # ------------------------------------------------------------------------------------------ weights
@@ -1004,6 +1034,8 @@ class DecodeModel:
     def _launch_in(self):
         if self.walk:
             pages = {"page": self.wpack.view(5), "steps": [step["sin"].page for step in self.draft_steps]}
+            if self.dfly:  # (the DFly2 form: the draft page and the host's sources; embed_hub.cpp HY4_IN_WALK == 2)
+                pages.update(drafts=self.wpack.view(1), source=self.wpack.view(2))
             self.ein.launch(self.ids_out, self.feed.force, step=self.sin, walk=pages)
         elif self.feed is not None:
             self.ein.launch(self.ids_out, self.feed.force, step=self.sin)
@@ -1443,7 +1475,12 @@ class DecodeModel:
 
     @property
     def max_block(self) -> int:
-        """Rows of the widest verify block a pass's drafts can feed: 1 + the drafts a pass makes (fill + steps)."""
+        """Rows of the widest verify block a pass's drafts can feed: 1 + the drafts a pass makes (fill + steps). The
+        DFly2 form: plan.MAX_WIDTH (7: dfly_block_size)."""
+        if self.dfly:
+            from models.experimental.hy4_preview.fused.mtp import plan as MP
+
+            return MP.MAX_WIDTH
         return 1 + (self.draft_block is not None) + len(self.draft_steps)
 
     def decode_blocks(self, blocks) -> list:
@@ -1458,7 +1495,10 @@ class DecodeModel:
         row (every draft was right) and the model has draft steps, the steps' ids of that row behind it (at most
         ``want`` in all, ``max_block`` - 1).
         The host's part of the pass is this method: the rows' positions, the step rows' three writes a step, one
-        ``step`` (its input writes, the trace, the id read), the drafts' reads, the walk."""
+        ``step`` (its input writes, the trace, the id read), the drafts' reads, the walk.
+        The DFly2 form (dfly=True): _decode_blocks_dfly."""
+        if self.dfly:
+            return self._decode_blocks_dfly(blocks)
         assert self.draft_block is not None, "DecodeModel(mtp=True).set_draft_input first"
         tokens, positions = [None] * ROWS, [0] * ROWS
         for b in blocks:
@@ -1504,6 +1544,40 @@ class DecodeModel:
             out.append((a, tuple(ids[r] for r in b.rows[: a + 1]), nxt))
         return out
 
+    # ------------------------------------------------------------------------------------------ the DFly2 form
+    # DecodeModel(dfly=True): tencent/Hy4's backbone on the decode side (no MTP layer; spec 2.1, 3.1, 3.6). Verify
+    # blocks of up to 7 rows; nothing behind the HEAD yet (the drafter's section comes at the head of the pass, WP3 ..
+    # WP8). With the walk (decode_blocks_walk, walk.py DflyWalkDriver, embed_hub.cpp HY4_IN_WALK == 2) a block's
+    # later rows are DRAFT rows: their tokens are the draft page's (set_draft_page / walk_drafts: host-written until
+    # the drafter's steps write it, WP7), in a device pass and in a host-written one; every row carries its block's
+    # source row (the read pack's slot 2). Without the walk every token is the host's (_decode_blocks_dfly). The step
+    # pages carry the rows' M-RoPE deltas (set_rope_deltas; 0 for text).
+    def _decode_blocks_dfly(self, blocks) -> list:
+        """decode_blocks in the DFly2 form, as a pass the host writes whole: blocks of up to max_block rows, every
+        row's token the host's: ``token`` at ``position``, ``drafts`` at position + 1 .. (until the drafter is on the
+        device, WP7, a test's oracle or wrong drafts, or a prompt's tail). No draft tail runs. Returns per block
+        (accepted, the accepted + 1 committed tokens, ()): a = the leading drafts that equal the model's id one row
+        before. The device's own DRAFT rows are the walk's (decode_blocks_walk: walk.py DflyWalkDriver)."""
+        from models.experimental.hy4_preview.fused.mtp import plan as MP
+
+        tokens, positions = [None] * ROWS, [0] * ROWS
+        advance = [1] * ROWS
+        for b in blocks:
+            assert len(b.rows) == 1 + len(b.drafts) <= MP.MAX_WIDTH, (b.rows, b.drafts)
+            for j, r in enumerate(b.rows):
+                assert tokens[r] is None, f"row {r} is in two blocks"
+                tokens[r] = int(b.token) if j == 0 else int(b.drafts[j - 1])
+                positions[r] = int(b.position) + j
+                advance[r] = len(b.rows)  # (every draft accepted: the next block of the same width needs no write)
+                self.bind_row(r, positions[r])
+        self.set_advance(advance)
+        ids = self.step(tokens, positions)
+        out = []
+        for b in blocks:
+            a = MP.accepted_count(b.drafts, [ids[r] for r in b.rows[:-1]])
+            out.append((a, tuple(ids[r] for r in b.rows[: a + 1]), ()))
+        return out
+
     # ------------------------------------------------------------------------------------------ the walk on the device
     # DecodeModel(walk=True) / HY4_DM_WALK=1 (fused/model/walk.py: the pages, the walk, WalkDriver). The root does the
     # acceptance walk of pass N in pass N + 1's IN program (kernels/embed_hub.cpp HY4_IN_WALK): tokens and positions
@@ -1531,8 +1605,17 @@ class DecodeModel:
         if image is None:
             assert not self.wd.in_flight, "a pass is queued ahead: decode_blocks_walk collects it (or drop_flight)"
             wiring = [W.wiring_word(r, 0, 1) if p is not None else 0 for r, p in enumerate(pos)]
-            image = W.host_page(tokens, pos, wiring, [W.IDLE_FROM - 1] * ROWS, sticky=self._walk_sticky)[:2]
+            if self.dfly:  # (a plain pass: every live row a TOKEN row of a block of one, no source)
+                kinds = [W.KIND_TOKEN if p is not None else W.KIND_IDLE for p in pos]
+                page, forced, source, fed = W.dfly_host_page(
+                    tokens, pos, kinds, [None] * ROWS, wiring, [W.IDLE_FROM - 1] * ROWS, sticky=self._walk_sticky
+                )
+                image, self._dfly_pass = (page, forced, source), fed
+            else:
+                image = W.host_page(tokens, pos, wiring, [W.IDLE_FROM - 1] * ROWS, sticky=self._walk_sticky)[:2]
         self._walk_page, self._walk_forced = list(image[0]), list(image[1])
+        if self.dfly:
+            self._walk_source = list(image[2])
         self.wpack.touch()
         self.feed.writes["force"] += 1
 
@@ -1544,7 +1627,16 @@ class DecodeModel:
 
         assert not self.wd.in_flight, "a pass is queued ahead: collect it before the replays"
         tokens, pos = self._pass
-        page, forced, _ = W.host_page(tokens, pos, self._walk_page[16:24], self._walk_page[24:32], sticky=True)
+        if self.dfly:  # (the same rows and kinds: a DRAFT row takes the draft page as it is at every replay)
+            tokens, pos, kinds, src = self._dfly_pass
+            live = [p < W.IDLE_FROM for p in pos]
+            page, forced, source, _ = W.dfly_host_page(
+                tokens, [p if ok else None for p, ok in zip(pos, live)], kinds,
+                [v if v != W.NONE else None for v in src], self._walk_page[16:24], self._walk_page[24:32], sticky=True,
+            )  # fmt: skip
+            self._walk_source = source
+        else:
+            page, forced, _ = W.host_page(tokens, pos, self._walk_page[16:24], self._walk_page[24:32], sticky=True)
         self._walk_page, self._walk_forced = page, forced
         self.wpack.touch()
         self._flush_pack()
@@ -1589,8 +1681,9 @@ class DecodeModel:
         can = self.traced and self._trace_id is not None and not is_mock()
         return self.wd.decode_blocks(blocks, ahead if can else False)
 
-    def walk_write(self, blocks, tokens, positions, page, forced, rows) -> dict:
-        """WalkDriver: the host-written pass, queued."""
+    def walk_write(self, blocks, tokens, positions, page, forced, rows, source=None) -> dict:
+        """WalkDriver: the host-written pass, queued. source (the DFly2 form): the host's source page; a DRAFT row
+        comes with a position and token None (its token is the draft page's: a placeholder 0 is booked for it)."""
         for b in blocks:
             for j, r in enumerate(b.rows):
                 self.bind_row(r, int(b.position) + j)
@@ -1598,6 +1691,13 @@ class DecodeModel:
             self.draft_block.set_forced([None] * ROWS)
         self.set_advance(None)
         self._walk_image, self._walk_rows = (page, forced), set(rows)
+        if self.dfly:
+            from models.experimental.hy4_preview.fused.model import walk as W
+
+            assert source is not None, "the DFly2 form's host-written pass carries the source page"
+            self._walk_image = (page, forced, source)
+            self._dfly_pass = W.dfly_walk(page, [0] * ROWS, forced, source)
+            tokens = [0 if t is None and p is not None else t for t, p in zip(tokens, positions)]
         positions = [0 if p is None else int(p) for p in positions]
         if not self.traced or self._trace_id is None or is_mock():
             # (the passes that compile and capture, and the mock: the pass runs inside _step, whole tail)
@@ -1624,11 +1724,17 @@ class DecodeModel:
         return {"t0": t0, "level": level, "step": self.steps}
 
     def walk_queue(self) -> dict:
-        """WalkDriver: the next pass as the device's pages make it, queued: no host write."""
+        """WalkDriver: the next pass as the device's pages make it, queued: no host write. The DFly2 form until
+        WP7: a draft page the host wrote for it (walk_drafts) goes out first, in ONE write of the pack, whose walk
+        page is then the driver's mirror of the root's (the pass before is read: the device is at rest)."""
+        if self.dfly and self.wpack.dirty:
+            self._walk_page = list(self.wd.page)
+            self._flush_pack()
         return self._walk_queue(self._walk_level)
 
     def walk_fed(self, h, tokens, positions) -> None:
-        """WalkDriver: what the queued pass h runs (None: an idle row)."""
+        """WalkDriver: what the queued pass h runs (None: an idle row; the DFly2 form: a DRAFT row's token is 0, the
+        pass's own draft)."""
         self._pass = (list(tokens), list(positions))
         h["live"] = sum(p is not None for p in positions)
         h["active"] = [p is not None for p in positions]
@@ -1663,11 +1769,47 @@ class DecodeModel:
             # a pass that compiled or was captured went through _step and was checked there)
             self._check_pass(self._last, h["active"], now - h["t0"], h["step"])
         steps = len(self.draft_steps) if h["level"] >= 2 else 0
+        if self.dfly:  # (HEAD's ids | what the pass fed | the rows' sources)
+            if words is None:
+                return W.Read2([0] * EF.ID_WORDS, None, None)
+            page = lambda slot: words[EF._DRAM_BANKS * slot].tolist()
+            return W.Read2(page(0), page(1), page(2))
         if words is None:  # (the mock: no device behind the read)
             zero = [0] * EF.ID_WORDS
             return W.Read(zero, zero, zero, zero, None, steps)
         page = lambda slot: words[EF._DRAM_BANKS * slot].tolist()
         return W.Read(page(0), page(1), page(2), page(3), page(4), steps)
+
+    def walk_mirror(self, fed) -> None:
+        """DflyWalkDriver: the host's mirror of the pass it queued ahead (tokens, positions, kinds, sources): what
+        time_pass replays."""
+        self._dfly_pass = tuple(list(v) for v in fed)
+
+    def walk_drafts(self, words) -> None:
+        """DflyWalkDriver (the DFly2 form): the draft page's 8 words, the draft ids of the DRAFT rows by the row,
+        written with the next pass's flush (host-written until the drafter's steps make the page, WP7). The same as
+        set_draft_page."""
+        self.set_draft_page(words)
+
+    def set_draft_page(self, words) -> None:
+        """The DFly2 form with the walk: the draft page's words (row r: the draft id a DRAFT row r feeds; None: 0),
+        taken by the next pass (a host write of the pack; until WP7 the only source of the drafts)."""
+        assert self.dfly and self.walk, "DecodeModel(dfly=True, walk=True)"
+        assert not self.wd.in_flight, "a pass is queued ahead: its draft page is the one it was queued with"
+        words = [0 if v is None else int(v) for v in words]
+        assert len(words) <= ROWS and all(0 <= v < self.vocab for v in words), words
+        page = words + [0] * (16 - len(words))
+        if page != self._draft_page:
+            self._draft_page = page
+            self.wpack.touch()
+
+    def set_rope_deltas(self, deltas) -> None:
+        """The DFly2 form (feed): the 8 rows' M-RoPE deltas (spec 2.3; text: 0), taken by the next pass. The
+        positions, the contexts and the store's addresses stay the token index."""
+        assert self.dfly and self.sin is not None and self.sin.deltas is not None, "DecodeModel(dfly=True) with feed"
+        self.sin.set_deltas(deltas)
+        if self.wpack is None:
+            self.sin.held = None  # (a page of its own: the next pass's inputs write it whole)
 
     def walk_step_live(self, row: int, position: int, i: int) -> bool:
         """WalkDriver: a row at ``position`` ran draft step i (its step position lies in what its table maps:

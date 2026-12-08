@@ -97,6 +97,62 @@ inline __attribute__((always_inline)) void read_ranges(uint32_t scratch, uint32_
 #endif
 }
 #endif
+#if defined(SM_SOURCE) && defined(SM_RANGES)
+#error "SM_SOURCE and SM_RANGES are two forms of the selection: one at a time"
+#endif
+#ifdef SM_SOURCE
+// SM_SOURCE = the index, in the kernel's common runtime arguments, of four words: the address of the positions page
+// (words 0..7: the token rows' own positions, 0xFFFFFFFF an idle row; the appends' page), the address of the starts
+// page (words 8..15: the first position of token row u's block, word 8 + u), the address of the source page (words
+// 0..7: the row of the selection table whose picks token row u takes; sm_common.hpp SOURCE_NONE: none) and this
+// chip's index. The table (sel) is the snapshot of the source pass: row 0 its counts, row 1 + s source row s's
+// stripe rows. A token row's list is sm_common.hpp source_list. One read of four pieces into `scratch` (160 bytes,
+// 64-byte aligned): each piece lands at its own offset modulo 64 in its page (sm_dm.hpp read_ranges: a DRAM read
+// into another offset of the 64-byte word delivers the wrong half). Every kernel of the op computes the same counts
+// from the same four pages. hists / firsts / srcs / dropped may be nullptr.
+constexpr uint32_t SOURCE_SCRATCH_BYTES = 160;
+template <uint32_t USERS, typename Accessor>
+inline __attribute__((always_inline)) void read_source(
+    const Accessor& sel,
+    uint32_t scratch,
+    uint32_t* counts,
+    uint32_t* hists,
+    uint32_t* firsts,
+    uint32_t* srcs,
+    uint32_t* dropped) {
+    static_assert(USERS <= 8, "the source form reads pages of 8 words");
+    volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    constexpr uint32_t BYTES = USERS * sizeof(uint32_t);
+    noc_async_read(get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_SOURCE)), scratch, BYTES);
+    noc_async_read(
+        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_SOURCE + 1) + 32), scratch + 32, BYTES);
+    noc_async_read(
+        get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(SM_SOURCE + 2)), scratch + 64, BYTES);
+    noc_async_read(sel.get_noc_addr(0), scratch + 128, BYTES);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const uint32_t chip = get_common_arg_val<uint32_t>(SM_SOURCE + 3);
+    uint32_t cut = 0;
+    for (uint32_t u = 0; u < USERS; ++u) {
+        const uint32_t src = page[16 + u];
+        const uint32_t table_count = src < USERS ? page[32 + src] : 0;
+        const SourceList l = source_list(table_count, src, USERS, page[u], page[8 + u], chip, COUNT_CAP);
+        counts[u] = l.hist + l.own;
+        if (hists != nullptr) {
+            hists[u] = l.hist;
+            firsts[u] = l.first;
+            srcs[u] = src;
+        }
+        cut += l.dropped != 0 ? 1 : 0;
+    }
+    if (dropped != nullptr) {
+        *dropped = cut;
+    }
+#ifdef SM_MASK
+    apply_row_mask<USERS>(counts);
+#endif
+}
+#endif
 
 // The per-user valid counts, row 0 of the selection table, through `scratch_cb` (one page, never pushed).
 // (SM_RANGES: the counts of the range form; SM_COUNTS = the index, in the common runtime arguments, of the address
@@ -125,6 +181,11 @@ inline __attribute__((always_inline)) void read_counts(const Accessor& sel, uint
             return;
         }
     }
+#endif
+#ifdef SM_SOURCE
+    // (scratch_cb's page is SOURCE_SCRATCH_BYTES or more in this form: op.py)
+    read_source<USERS>(sel, reinterpret_cast<uint32_t>(hdr), counts, nullptr, nullptr, nullptr, nullptr);
+    return;
 #endif
 #ifdef SM_RANGES
     (void)sel;

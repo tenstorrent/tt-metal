@@ -356,6 +356,12 @@ void kernel_main() {
     if constexpr (empty_program) {
         return;
     }
+#ifdef HY4_IHC_RS_SCALE
+    // RS-scale (op.py IhcSite.rs_scale_program): F and the statistic page are L1 tensors, complete at the start
+    present(cb_f, py);
+    present(cb_stat_in, 1);
+    return;
+#endif
     const uint32_t is_root = get_arg_val<uint32_t>(0);
 #ifdef HY4_IHC_FETCH_STAMPS
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_IHC_FETCH_STAMPS)[0] = get_timestamp_32b();
@@ -463,6 +469,16 @@ void kernel_main() {
             // (behind this core's last hand-over to its compute kernel: nothing of this site waits for it)
             prefetch_site<0>(gamma_dram ? 11 : 9);
         }
+#ifdef HY4_IHC_RS_STAT
+        // RS-stat (see the compute kernel): the root takes the K cores' sums of x^2, a second round of sem_stat and
+        // cb_xchg2 behind the statistic of y (whose pages its compute has consumed before any core can send these:
+        // a core sends behind its norm, which waits for the statistic the root derived from them)
+        if (is_root) {
+            cb_reserve_back(cb_xchg2, stat_pages);
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stat)), 2 * K);
+            cb_push_back(cb_xchg2, stat_pages);
+        }
+#endif
 #ifdef HY4_IHC_TERMS
 #if HY4_IHC_TERMS == 2
         {
@@ -511,6 +527,25 @@ FORCE_INLINE void fetch_half(uint32_t arg) {
 }
 
 void kernel_main() {
+#ifdef HY4_IHC_RS_SCALE
+    {
+        // RS-scale: this core's scaled rows pages (cb_xn, from its compute) into the output tensor, an interleaved
+        // tensor of rows pages in the site's layout: core k's are pages k py .. k py + py - 1. The define's value: the
+        // bytes of a page. Runtime args 0, 1: the tensor's address, this core's first page.
+        constexpr uint32_t page = HY4_IHC_RS_SCALE;
+        constexpr auto out_args = TensorAccessorArgs<0>();
+        const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(0), page);
+        const uint32_t first = get_arg_val<uint32_t>(1);
+        cb_wait_front(cb_xn, py);
+        const uint32_t src = get_read_ptr(cb_xn);
+        for (uint32_t b = 0; b < py; ++b) {
+            noc_async_write(src + b * page, out.get_noc_addr(first + b), page);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(cb_xn, py);
+        return;
+    }
+#endif
     [[maybe_unused]] const uint32_t started = norm_out ? get_timestamp_32b() : 0;
     if constexpr (fetch2 && site_dram && do_pre && !probe && !empty_program) {
         // runtime args behind the norm's (3 + 2 K, then 7 with norm_out, 2 more with row blocks)
@@ -732,6 +767,48 @@ void kernel_main() {
                 }
             }
         }
+#ifdef HY4_IHC_RS_STAT
+        if constexpr (norm_out && stop_after == 0) {
+            // RS-stat, behind this core's hand-over of x (nothing of x waits for it): this core's lane sums of x^2
+            // to the root as its sum of y^2 went; the root's writer then takes the 8 scalars its compute packed
+            // (face 0 of a cb_part page) and writes them into FACE 1 of the statistic page of every site core (the
+            // define's value: the runtime arg with that page's L1 address, the same on every site core), where an
+            // RS-scale program reads them. Face 0 (1 / RMS(y)) is not touched; every site core read its statistic
+            // page before it sent its sum, so no core reads that page while the root writes it.
+            const uint32_t rx = get_arg_val<uint32_t>(1);
+            const uint32_t ry = get_arg_val<uint32_t>(2);
+            cb_wait_front(cb_part, 1);
+            noc_async_write(
+                get_read_ptr(cb_part) + STAT_OFFSET,
+                get_noc_addr(rx, ry, get_write_ptr(cb_xchg2) + index * STAT_BYTES),
+                STAT_BYTES);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(rx, ry, get_semaphore(sem_stat)), 1);
+            noc_async_atomic_barrier();
+            cb_pop_front(cb_part, 1);
+            if (index == 0) {
+                const uint32_t to = get_arg_val<uint32_t>(HY4_IHC_RS_STAT) + STAT_FACE_BYTES;
+                cb_wait_front(cb_part, 1);
+                const uint32_t src = get_read_ptr(cb_part);
+                noc_async_write(src, get_noc_addr(to), STAT_FACE_BYTES);
+                if constexpr (K > 1) {
+                    // the site's rectangle: its first and its last core (runtime args 3, 4 and 3 + 2 (K - 1), ..)
+                    const uint32_t xs = get_arg_val<uint32_t>(3);
+                    const uint32_t ys = get_arg_val<uint32_t>(4);
+                    const uint32_t xe = get_arg_val<uint32_t>(3 + 2 * (K - 1));
+                    const uint32_t ye = get_arg_val<uint32_t>(4 + 2 * (K - 1));
+                    // this writer's NOC is NOC 1 (the reader's multicasts above are NOC 0): NOC 1 takes the
+                    // rectangle end corner first; with the corners ascending its multicast stalls the sender
+                    // (moe/kernels/moe_dm.hpp grid_mcast_addr)
+                    const uint64_t dst = noc_index == 0 ? get_noc_multicast_addr(xs, ys, xe, ye, to)
+                                                        : get_noc_multicast_addr(xe, ye, xs, ys, to);
+                    noc_async_write_multicast(src, dst, STAT_FACE_BYTES, K - 1);
+                }
+                noc_async_write_barrier();
+                cb_pop_front(cb_part, 1);
+            }
+        }
+#endif
     }
 }
 
@@ -881,6 +958,38 @@ void kernel_main() {
     if constexpr (empty_program) {
         return;
     }
+#ifdef HY4_IHC_RS_SCALE
+    {
+        // ---- RS-scale (the DFly2 drafter's row scalar, spec 3.4): F[r, :] *= s[r] on this core's rows pages, fp32
+        // in the SFPU, packed in the output's format for the writer. s: face 1 of this core's statistic page, where
+        // the root's RS-stat left it (a program before this one; nothing between writes the page).
+        compute_kernel_hw_startup(cb_f, cb_xn);
+        cb_wait_front(cb_stat_in, 1);
+        cb_wait_front(cb_f, py);
+        cb_reserve_back(cb_xn, py);
+        sfpu_setup();
+        for (uint32_t b = 0; b < py; ++b) {
+            tile_regs_acquire();
+            if (b == 0) {
+                copy_from(cb_stat_in);
+                copy_tile(cb_stat_in, 0, 5);  // stays in DEST for the other pages
+            }
+            copy_from(cb_f);
+            copy_tile(cb_f, b, 4);
+            IHC_SFPU(ihc::rs_scale_rows<0>);
+            IHC_SFPU(ihc::rs_scale_rows<1>);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_xn);
+            pack_tile<true>(4, cb_xn, b);
+            IHC_RELEASE();
+        }
+        cb_push_back(cb_xn, py);
+        cb_pop_front(cb_f, py);
+        cb_pop_front(cb_stat_in, 1);
+        return;
+    }
+#endif
     const uint32_t is_root = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_x, cb_xout);
 
@@ -1321,6 +1430,41 @@ void kernel_main() {
         cb_pop_front(cb_stat_in, 1);
         cb_pop_front(cb_gamma, py);
     }
+#ifdef HY4_IHC_RS_STAT
+    if constexpr (do_pre && norm_out && stop_after == 0) {
+        // ---- RS-stat (the DFly2 drafter's row scalar, spec 3.4): s = rsqrt(mean(x^2) + eps) of the norm's OUTPUT
+        // rows, as the consumers of the hand-over read them: this core's BF16 pages of x back into DEST (exact), their
+        // squares summed per lane, the sums to the root (the writer), and on the root the K sums -> s by the
+        // statistic's own sweep (the constants page's 1 / C and the norm's eps). cb_xn is this kernel's own output: its
+        // unpacker waits for what its packer pushed and never pops it (the writer does).
+        cb_wait_front(cb_xn, py);
+        tile_regs_acquire();
+        IHC_SFPU(ihc::zero_y2);
+        copy_from(cb_xn);
+        for (uint32_t b = 0; b < py; ++b) {
+            copy_tile(cb_xn, b, 4);
+            IHC_SFPU(ihc::rs_rows<0>);
+            IHC_SFPU(ihc::rs_rows<1>);
+        }
+        tile_regs_commit();
+        pack_page(5, cb_part);
+        if (is_root) {
+            cb_wait_front(cb_xchg2, stat_pages);
+            tile_regs_acquire();
+            copy_from(cb_xchg2);
+            for (uint32_t i = 0; i < stat_pages; ++i) {
+                copy_tile(cb_xchg2, i, i);
+            }
+            MATH((ckernel::sfpu::sqrt_init<false>()));
+            IHC_SFPU(ihc::stat_cells<K>);
+            tile_regs_commit();
+            // (ihc::STAT_SLOT: norm_out has the root exchange. The writer moves the page's face 0 into face 1 of every
+            // statistic page)
+            pack_page(4, cb_part);
+            cb_pop_front(cb_xchg2, stat_pages);
+        }
+    }
+#endif
 #endif  // HY4_IHC_SPLIT
 #ifdef HY4_IHC_TERMS
     // ---- the tail: the NEXT site's terms (ihc_sfpu.hpp). The one wait: a page of cb_tsig from this core's reader,

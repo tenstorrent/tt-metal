@@ -16,6 +16,8 @@
 // wall clock, low word: 0 this kernel's start, 1 the count row (and the early ids) read, 2 the last row read landed.
 // Words 3 and 7 are sm_mcast.cpp's.
 // SM_ROLE_FROM_ARGS: the S-block index is runtime argument 0 (any set of cores, one converter per S-block).
+// SM_SOURCE (a DFly2 draft row; sm_dm.hpp read_source): a row's ids are its source row's table entries followed by
+// its block's own stripe rows; off for every backbone layer.
 
 #include <stdint.h>
 
@@ -138,6 +140,28 @@ void kernel_main() {
     uint32_t firsts[sm::MAX_USERS];
     static_assert(CHUNK * sizeof(uint32_t) >= 64, "the scratch page's id part holds the two pages of the range form");
     sm::read_ranges<USERS>(reinterpret_cast<uint32_t>(ids), counts, firsts);
+#elif defined(SM_SOURCE)
+    // The source form (sm_dm.hpp read_source, a DFly2 draft row): a row's list on this chip is the source row's table
+    // entries [0, hist) followed by its block's own stripe rows first .. first + own - 1. The ids of a chunk are
+    // assembled in the scratch page: the table part read from row 1 + src, the block part written behind it.
+    (void)early;
+    (void)header;
+    (void)early_ids;
+    uint32_t hists[sm::MAX_USERS], firsts[sm::MAX_USERS], srcs[sm::MAX_USERS];
+    static_assert(CHUNK * sizeof(uint32_t) >= sm::SOURCE_SCRATCH_BYTES, "the scratch page's id part holds the pages");
+    uint32_t cut = 0;
+    sm::read_source<USERS>(sel, reinterpret_cast<uint32_t>(ids), counts, hists, firsts, srcs, &cut);
+#ifdef SM_SOURCE_DROPS
+    // (SM_SOURCE_DROPS: the L1 address, the same on every reader core, of a persistent word: the reader core of
+    // S-block 0, converter 0 adds the token rows whose history was cut this launch; op.py SparseMla.source_drops)
+    if (block == 0 && conv == 0 && cut != 0) {
+        volatile tt_l1_ptr uint32_t* drops = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_SOURCE_DROPS);
+        invalidate_l1_cache();
+        *drops = *drops + cut;
+    }
+#else
+    (void)cut;
+#endif
 #else
 #ifdef SM_COUNTS
     // (the count row from a page of its own, the id rows from the table)
@@ -173,6 +197,22 @@ void kernel_main() {
 #ifdef SM_RANGES
         const uint32_t id0 = firsts[u] + c * CHUNK;  // the chunk's first stripe row
 #define SM_ROW_ID(i) (id0 + (i))
+#elif defined(SM_SOURCE)
+        volatile tt_l1_ptr uint32_t* idx = ids;
+        const uint32_t lo = c * CHUNK;  // the chunk's first list entry
+        const uint32_t from_table = hists[u] > lo ? (hists[u] - lo < valid ? hists[u] - lo : valid) : 0;
+        if (from_table != 0) {
+            noc_async_read(
+                sel.get_noc_addr(1 + srcs[u], lo * sizeof(uint32_t)),
+                reinterpret_cast<uint32_t>(idx),
+                from_table * sizeof(uint32_t));
+            noc_async_read_barrier();
+            invalidate_l1_cache();  // (this page's lines were written by this core for the chunk before)
+        }
+        for (uint32_t i = from_table; i < valid; ++i) {
+            idx[i] = firsts[u] + (lo + i - hists[u]);  // the block's own rows behind the history
+        }
+#define SM_ROW_ID(i) (idx[(i)])
 #else
         volatile tt_l1_ptr uint32_t* idx = early_ids;
         if (!(early && u == block && c == 0)) {
