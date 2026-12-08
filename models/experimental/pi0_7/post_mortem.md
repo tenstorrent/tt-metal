@@ -187,3 +187,37 @@ This matches the paper's 38 ms → 127 ms spread on an H100 and says the full mo
 | C. B + history on more chips | 32 | split each camera's 6-frame history across 2 chips | only if history turns out to dominate |
 
 Plan: measure the single-chip pieces first (Gemma3-4B prefill at ~1k/2k tokens, SigLIP at 448 px), then build A, then B.
+
+### 2026-12-08: Vision: reuse our π0.5 TT SigLIP at 448 px
+
+**Why:** π0.5 (PaliGemma) and Gemma3 ship the same encoder, SigLIP So400m/14 (27 layers, width 1152); only the image size
+differs. Our π0.5 version already runs patch embedding on device, block-shards the encoder and traces.
+**Test:** `tests/pcc/test_pcc_siglip448_pi05tt.py` feeds Gemma3-4B's vision weights at 448 px, compares with HF
+`SiglipVisionModel(interpolate_pos_encoding=True)` in fp32, on `dog.jpg` plus random [-1, 1] images.
+
+**Speed (one P150, traced):** 9.5 ms/image at batch 3 with π0.5's settings, vs ~34 ms/image for Gemma3's own TT vision code.
+
+**Issue 1: `SigLIPVisionTowerTTNN` can't resize its position table** (`fallback_ops.interpolate` returns an object without
+`.permute`). **Fix:** pass it the already-resized 32×32 table (`pi0_7/common/vision.py:interp_pos`, identical to HF's).
+
+**Issue 2: PCC 0.885 (dog) with π0.5's settings.** CPU bf16 on the same input reaches 0.993, so it isn't bf16 itself.
+Localised with `tests/pcc/diag_siglip_layers.py` and `diag_siglip_sublayers.py`:
+- Each layer alone is fine (isolated PCC ≥ 0.9988); the error compounds through layers 12–17 where Gemma3's SigLIP
+  grows huge-norm tokens (residual max ~150–220, a 3,943 outlier at the last layer).
+- Per sublayer, TT's relative error vs CPU bf16's: layernorm ~3×, attention ~5×, **MLP 6–42×**.
+- Not the cause: block-sharded layout (`PI0_SIGLIP_BS=0` same), bf16 weights, bf16 activations, exact softmax exp,
+  fp32 residual stream (each moved the end PCC by < 0.01 on its own).
+- **Root cause of the MLP gap: the fused FC1 GELU runs in fast/approximate mode** (`(UnaryOpType.GELU, True)`).
+  Exact GELU cuts layer-0 MLP error from 8.4% to 2.5%.
+
+**Fix:** new opt-in env knobs in `pi0_5/tt/ttnn_siglip.py`, defaults unchanged for π0.5:
+
+| Knob | π0.5 default | Effect on Gemma3 SigLIP @ 448, batch 3 |
+|---|---|---|
+| `PI0_SIGLIP_GELU_APPROX=0` | approximate | dog PCC 0.868 → 0.947 (12.1 ms/image) |
+| + `PI0_SIGLIP_ACT_DTYPE=bf16` | bf8 | → 0.955 (14.0 ms/image) |
+| + `PI0_SIGLIP_HIFI4=1` | HiFi2 | → 0.961 (17.9 ms/image) |
+| `PI0_SIGLIP_W_DTYPE=bf16` | bf8 | needs `PI0_SIGLIP_BS=0` (L1 clash otherwise); ≈ same as act bf16 |
+
+**Decision:** π0.7 runs SigLIP with `GELU_APPROX=0` and `ACT_DTYPE=bf16` (0.955, 14 ms/image) for now.
+**Open:** the remaining ~3–5× gap in layernorm and attention; judge it by its effect on action PCC once the model runs.

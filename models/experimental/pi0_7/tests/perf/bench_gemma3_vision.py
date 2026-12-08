@@ -19,20 +19,10 @@ import ttnn
 from models.common.utility_functions import comp_pcc
 from models.demos.multimodal.gemma3.tt.gemma_vision_model import TtGemmaTransformerVision
 from models.demos.multimodal.gemma3.tt.model_config import ModelArgs
+from models.experimental.pi0_7.common.vision import interp_pos
 from models.tt_transformers.tt.ccl import TT_CCL
 
 PREFIX = "model.vision_tower.vision_model."
-
-
-def interp_pos(pos, size, patch=14):
-    """[N_old, D] on a square grid -> [(size/patch)^2, D], bicubic, as HF SigLIP does."""
-    n_old, d = pos.shape
-    g_old, g_new = int(n_old**0.5), size // patch
-    if g_new == g_old:
-        return pos
-    grid = pos.reshape(1, g_old, g_old, d).permute(0, 3, 1, 2).float()
-    grid = torch.nn.functional.interpolate(grid, size=(g_new, g_new), mode="bicubic", align_corners=False)
-    return grid.permute(0, 2, 3, 1).reshape(g_new * g_new, d).to(pos.dtype)
 
 
 def main():
