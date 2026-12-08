@@ -66,7 +66,7 @@ class ttMLA:
     Q_LORA_WEIGHT_NAMES = ("q_a_layernorm", "q_a_proj", "q_b_proj")
 
     @staticmethod
-    def weight_names(has_output_gate: bool = False, direct_q: bool = False, ssmax: bool = False) -> list[str]:
+    def weight_names(has_output_gate: bool = False, *, direct_q: bool = False, ssmax: bool = False) -> list[str]:
         """Cache-file stems for this MLA flavour. ``g_proj`` is appended only for gated MLA (Kimi-K3):
         adding it to ``MLA_WEIGHT_NAMES`` unconditionally would make every existing non-gated cache
         report itself incomplete via ``check_cache_complete`` and get rebuilt. ``direct_q`` (Mistral Large 4)
@@ -240,6 +240,7 @@ class ttMLA:
         has_output_gate: bool = False,
         kv_only: bool = False,
         indexer_key_only: bool = False,
+        *,
         direct_q: bool = False,
         ssmax: bool = False,
     ) -> bool:
@@ -258,7 +259,7 @@ class ttMLA:
         globs = (
             {name: pin + ".tensorbin" for name, pin in ttMLA.KV_WEIGHT_GLOBS.items()}
             if kv_only
-            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q, ssmax)}
+            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q=direct_q, ssmax=ssmax)}
         )
         for name, suffix in globs.items():
             if not pattern_exists(f"{cache_name_prefix}.{name}{suffix}", "MLA"):
