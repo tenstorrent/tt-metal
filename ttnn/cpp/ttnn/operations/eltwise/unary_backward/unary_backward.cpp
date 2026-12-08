@@ -2338,6 +2338,8 @@ std::vector<Tensor> prod_bw(
                 updated_grad = ttnn::operations::unary_backward::change_layout_to_tile(updated_grad);
             }
         }
+    } else if (updated_grad.layout() == Layout::ROW_MAJOR && updated_grad.storage_type() == StorageType::DEVICE) {
+        updated_grad = ttnn::operations::unary_backward::change_layout_to_tile(updated_grad);
     }
     Tensor temp = ttnn::multiply(
         prod_result,
