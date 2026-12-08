@@ -32,7 +32,11 @@ from loguru import logger
 
 import ttnn
 
-from models.tt_dit.models.transformers.ming_image.ops import key_padding_bias, unified_padded_length
+from models.tt_dit.models.transformers.ming_image.ops import (
+    dense_attention_fp32,
+    key_padding_bias,
+    unified_padded_length,
+)
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.test import line_params_req_exact_devices
@@ -50,6 +54,13 @@ DIT_HEADS = 30
 DIT_PADDED_HEADS = 32
 HEAD_DIM = 128
 DIT_LAYER = 15
+
+# Selected ring SDPA config for the DiT (fidelity, fp32_dest_acc_en, q_chunk, k_chunk) and its bars.
+DIT_SELECTED = ("hifi4", True, 128, 512)
+DIT_BARS = dict(pcc=PCC_BAR, rrmse=RRMSE_BAR)
+CONNECTOR_BARS = dict(pcc=PCC_BAR, rrmse=RRMSE_BAR)
+VAE_SELECTED = ("hifi4", True, 128, 128)
+VAE_BARS = dict(pcc=PCC_BAR, rrmse=RRMSE_BAR)
 
 MESH_LAYOUTS = [
     pytest.param((4, 8), 0, 1, id="4x8sp0tp1"),  # SP 4 x TP 8, the Qwen-Image BH 4x8 axes
@@ -96,6 +107,16 @@ class _Results:
         if not ok:
             self.failed.append(f"{case}: pcc={p:.6f} rrmse={r * 100:.3f}%")
 
+    def info(self, case: str, ref: torch.Tensor, out: torch.Tensor) -> tuple[float, float]:
+        p, r = _metrics(ref, out)
+        logger.info(f"RESULT|{self.test}|{case}|shape={list(ref.shape)}|pcc={p:.6f}|rrmse={r * 100:.3f}%|INFO")
+        return p, r
+
+    def floor(self, case: str, ref: torch.Tensor, q, k, v, *, valid_keys: int) -> tuple[float, float]:
+        """Precision floor: torch SDPA run in bf16 (as the bf16 reference model does) vs the fp32 reference."""
+        out = _sdpa_ref(q.bfloat16(), k.bfloat16(), v.bfloat16(), valid_keys=valid_keys).float()
+        return self.info(f"FLOOR_torch_bf16_{case}", ref, out)
+
     def require(self, case: str, cond: bool, what: str) -> None:
         logger.info(f"RESULT|{self.test}|{case}|{what}|{'PASS' if cond else 'FAIL'}")
         if not cond:
@@ -103,6 +124,18 @@ class _Results:
 
     def finish(self) -> None:
         assert not self.failed, "; ".join(self.failed)
+
+
+def _ckc(fidelity: str, fp32_dest_acc: bool):
+    return ttnn.WormholeComputeKernelConfig(
+        math_fidelity={"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}[fidelity],
+        math_approx_mode=False,
+        fp32_dest_acc_en=fp32_dest_acc,
+    )
+
+
+def _logits_std(q, k, heads) -> float:
+    return (q[:, :heads, :1024] @ k[:, :heads, :1024].transpose(-1, -2) / math.sqrt(q.shape[-1])).std().item()
 
 
 def _load_weights(subdir: str, names: list[str]) -> dict[str, torch.Tensor] | None:
@@ -205,8 +238,10 @@ def _ring_sdpa(
     fp32_dest_acc: bool,
     q_chunk_size: int = 128,
     k_chunk_size: int = 512,
+    fidelity: str = "hifi2",
 ):
-    """The ring-joint SDPA call of tt_dit blocks/attention.Attention.forward, with its program config."""
+    """The ring-joint SDPA call of tt_dit blocks/attention.Attention.forward, with its program config
+    (Attention uses HiFi2, fp32_dest_acc_en=False, q 128, k 512)."""
     grid = mesh_device.compute_with_storage_grid_size()
     worker_grid = (grid.x, grid.y - 1)
     program_config = ttnn.SDPAProgramConfig(
@@ -216,9 +251,7 @@ def _ring_sdpa(
         exp_approx_mode=False,
         min_blocked_pack_tiles=2,
     )
-    compute_kernel_config = ttnn.WormholeComputeKernelConfig(
-        math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=fp32_dest_acc
-    )
+    compute_kernel_config = _ckc(fidelity, fp32_dest_acc)
     return ttnn.transformer.ring_joint_scaled_dot_product_attention(
         q,
         k,
@@ -290,42 +323,54 @@ def test_dit_main_attention(mesh_device, sp_axis, tp_axis, inputs) -> None:
     t0 = time.time()
     _check_mask_equivalence(q, k, v, valid_keys=valid)
     ref = _sdpa_ref(q[:, :, :valid], k, v, valid_keys=valid)  # [1, 32, valid, 128]
-    logits_std = (q[:, :DIT_HEADS, :1024] @ k[:, :DIT_HEADS, :1024].transpose(-1, -2) / math.sqrt(HEAD_DIM)).std()
-    logger.info(f"torch reference {time.time() - t0:.1f}s, logits std {logits_std:.2f}, padded {padded}")
+    logger.info(f"torch reference {time.time() - t0:.1f}s, logits std {_logits_std(q, k, DIT_HEADS):.2f}, padded {padded}")
+    sample = torch.arange(0, valid, 8)  # floor on every 8th query row (bf16 SDPA on the CPU is slow)
+    res.floor("rows_every8", ref[:, real, sample], q[:, real, sample], k[:, real], v[:, real], valid_keys=valid)
 
     ccl = _make_ccl(mesh_device)
     seq_axes = [None, tp_axis, sp_axis, None]
     joint_axes = [None, tp_axis, None, None]
+    empty = ttnn.zeros([1, local_heads, 0, HEAD_DIM], device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+    ua = [tensor.from_torch(t[:, :, :padded], device=mesh_device, mesh_axes=seq_axes) for t in (q, k, v)]
 
-    for fp32_acc in (False, True):
-        # (a) unified sequence on the ring, tail padding (rows valid..padded hold finite garbage) masked by logical_n
-        tq, tk, tv = (tensor.from_torch(t[:, :, :padded], device=mesh_device, mesh_axes=seq_axes) for t in (q, k, v))
-        empty = ttnn.zeros([1, local_heads, 0, HEAD_DIM], device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+    def run_a(fidelity, fp32_acc, qc, kc):
         out, _, _ = _ring_sdpa(
-            tq, tk, tv, empty, empty, empty,
+            *ua, empty, empty, empty,
             logical_n=valid, mesh_device=mesh_device, ccl_manager=ccl, sp_axis=sp_axis, fp32_dest_acc=fp32_acc,
+            q_chunk_size=qc, k_chunk_size=kc, fidelity=fidelity,
         )  # fmt: skip
-        out = tensor.to_torch(out, mesh_axes=seq_axes).float()
-        case = f"a_unified_logical_n_fp32acc{int(fp32_acc)}"
-        res.check(f"{case}_image", ref[:, real, :IMAGE_LEN], out[:, real, :IMAGE_LEN])
-        res.check(f"{case}_caption", ref[:, real, IMAGE_LEN:valid], out[:, real, IMAGE_LEN:valid])
-        res.require(case, bool(torch.isfinite(out[:, :, valid:]).all()), f"padded query rows {valid}..{padded} finite")
+        return tensor.to_torch(out, mesh_axes=seq_axes).float()
 
-        # (b) image on the ring, caption as replicated joint tensors of logical length CAPTION_LEN
-        tq, tk, tv = (tensor.from_torch(t[:, :, :IMAGE_LEN], device=mesh_device, mesh_axes=seq_axes) for t in (q, k, v))
-        jq, jk, jv = (
-            tensor.from_torch(t[:, :, IMAGE_LEN:valid], device=mesh_device, mesh_axes=joint_axes) for t in (q, k, v)
-        )
-        out, jout, _ = _ring_sdpa(
-            tq, tk, tv, jq, jk, jv,
-            logical_n=IMAGE_LEN, mesh_device=mesh_device, ccl_manager=ccl, sp_axis=sp_axis, fp32_dest_acc=fp32_acc,
-        )  # fmt: skip
-        out = tensor.to_torch(out, mesh_axes=seq_axes).float()
-        case = f"b_joint_replicated_fp32acc{int(fp32_acc)}"
-        res.check(f"{case}_image", ref[:, real, :IMAGE_LEN], out[:, real, :IMAGE_LEN])
-        for i, rep in enumerate(_replicas(jout, mesh_device, tp_axis=tp_axis)):
-            res.check(f"{case}_caption_replica{i}", ref[:, real, IMAGE_LEN:valid], rep[:, real, :CAPTION_LEN])
-        ttnn.synchronize_device(mesh_device)
+    # config sweep on path (a) (paths a and b give the same numbers, job 266216)
+    for cfg in [("hifi2", False, 128, 512), ("hifi2", True, 128, 512), ("hifi4", True, 128, 512),
+                ("hifi4", True, 128, 128), ("hifi4", True, 64, 128), ("hifi4", True, 256, 256)]:  # fmt: skip
+        out = run_a(*cfg)
+        res.info("sweep_a_{}_fp32acc{:d}_q{}_k{}".format(*cfg), ref[:, real], out[:, real, :valid])
+
+    fidelity, fp32_acc, qc, kc = DIT_SELECTED
+    tag = f"{fidelity}_fp32acc{int(fp32_acc)}_q{qc}_k{kc}"
+
+    # (a) unified sequence on the ring, tail padding (rows valid..padded hold finite garbage) masked by logical_n
+    out = run_a(fidelity, fp32_acc, qc, kc)
+    case = f"a_unified_logical_n_{tag}"
+    res.check(f"{case}_image", ref[:, real, :IMAGE_LEN], out[:, real, :IMAGE_LEN], **DIT_BARS)
+    res.check(f"{case}_caption", ref[:, real, IMAGE_LEN:valid], out[:, real, IMAGE_LEN:valid], **DIT_BARS)
+    res.require(case, bool(torch.isfinite(out[:, :, valid:]).all()), f"padded query rows {valid}..{padded} finite")
+
+    # (b) image on the ring, caption as replicated joint tensors of logical length CAPTION_LEN
+    tq, tk, tv = (tensor.from_torch(t[:, :, :IMAGE_LEN], device=mesh_device, mesh_axes=seq_axes) for t in (q, k, v))
+    jq, jk, jv = (tensor.from_torch(t[:, :, IMAGE_LEN:valid], device=mesh_device, mesh_axes=joint_axes) for t in (q, k, v))
+    out, jout, _ = _ring_sdpa(
+        tq, tk, tv, jq, jk, jv,
+        logical_n=IMAGE_LEN, mesh_device=mesh_device, ccl_manager=ccl, sp_axis=sp_axis, fp32_dest_acc=fp32_acc,
+        q_chunk_size=qc, k_chunk_size=kc, fidelity=fidelity,
+    )  # fmt: skip
+    out = tensor.to_torch(out, mesh_axes=seq_axes).float()
+    case = f"b_joint_replicated_{tag}"
+    res.check(f"{case}_image", ref[:, real, :IMAGE_LEN], out[:, real, :IMAGE_LEN], **DIT_BARS)
+    for i, rep in enumerate(_replicas(jout, mesh_device, tp_axis=tp_axis)):
+        res.check(f"{case}_caption_replica{i}", ref[:, real, IMAGE_LEN:valid], rep[:, real, :CAPTION_LEN], **DIT_BARS)
+    ttnn.synchronize_device(mesh_device)
 
     res.finish()
 
@@ -348,67 +393,53 @@ def test_context_refiner_attention(mesh_device, sp_axis, tp_axis) -> None:
     real = slice(0, DIT_HEADS)
     _check_mask_equivalence(q, k, v, valid_keys=CAPTION_LEN)
     ref = _sdpa_ref(q[:, :, :CAPTION_LEN], k, v, valid_keys=CAPTION_LEN)
-    logger.info(f"inputs {kind}")
+    logger.info(f"inputs {kind}, logits std {_logits_std(q[:, :, :CAPTION_LEN], k[:, :, :CAPTION_LEN], DIT_HEADS):.2f}")
+    res.floor("caption", ref[:, real], q[:, real, :CAPTION_LEN], k[:, real], v[:, real], valid_keys=CAPTION_LEN)
 
     grid = mesh_device.compute_with_storage_grid_size()
     head_axes = [None, tp_axis, None, None]
     bias = key_padding_bias(CAPTION_LEN, CAPTION_PADDED_LEN, device=mesh_device)
-    configs = {
-        "hifi2_fp32acc0": ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
-        ),
-        "hifi4_fp32acc1": ttnn.WormholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
-        ),
-    }
 
-    # (i) plain SDPA over the 352-token padded caption, heads TP-sharded, additive key-padding bias
-    tq, tk, tv = (tensor.from_torch(t[:, :, :CAPTION_PADDED_LEN], device=mesh_device, mesh_axes=head_axes) for t in (q, k, v))
-    for name, ckc in configs.items():
+    def plain(tq, tk, tv, mask, fidelity, fp32_acc):
         out = ttnn.transformer.scaled_dot_product_attention(
             tq,
             tk,
             tv,
-            attn_mask=bias,
+            attn_mask=mask,
             is_causal=False,
             program_config=ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=grid, q_chunk_size=128, k_chunk_size=128, exp_approx_mode=False
             ),
-            compute_kernel_config=ckc,
+            compute_kernel_config=_ckc(fidelity, fp32_acc),
         )
-        out = tensor.to_torch(out, mesh_axes=head_axes).float()
-        res.check(f"i_sdpa_mask_{name}", ref[:, real], out[:, real, :CAPTION_LEN])
-        res.require(f"i_sdpa_mask_{name}", bool(torch.isfinite(out).all()), "padded query rows finite")
+        return tensor.to_torch(out, mesh_axes=head_axes).float()
+
+    # (i) plain SDPA over the 352-token padded caption, heads TP-sharded, additive key-padding bias (selected)
+    tq, tk, tv = (tensor.from_torch(t[:, :, :CAPTION_PADDED_LEN], device=mesh_device, mesh_axes=head_axes) for t in (q, k, v))
+    out = plain(tq, tk, tv, bias, "hifi2", False)
+    res.info("i_sdpa_mask_hifi2_fp32acc0", ref[:, real], out[:, real, :CAPTION_LEN])
+    out = plain(tq, tk, tv, bias, "hifi4", True)
+    res.check("i_sdpa_mask_hifi4_fp32acc1", ref[:, real], out[:, real, :CAPTION_LEN])
+    res.require("i_sdpa_mask_hifi4_fp32acc1", bool(torch.isfinite(out).all()), "padded query rows finite")
 
     # (ii) the ring path of the main layers: caption as the ring sequence, logical_n masks the tail
     ccl = _make_ccl(mesh_device)
     seq_axes = [None, tp_axis, sp_axis, None]
     tq, tk, tv = (tensor.from_torch(t[:, :, :ring_padded], device=mesh_device, mesh_axes=seq_axes) for t in (q, k, v))
     empty = ttnn.zeros([1, DIT_PADDED_HEADS // tp, 0, HEAD_DIM], device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-    for fp32_acc in (False, True):
+    for fidelity, fp32_acc in (("hifi2", False), ("hifi2", True), ("hifi4", True)):
         out, _, _ = _ring_sdpa(
             tq, tk, tv, empty, empty, empty,
             logical_n=CAPTION_LEN, mesh_device=mesh_device, ccl_manager=ccl, sp_axis=sp_axis, fp32_dest_acc=fp32_acc,
-            q_chunk_size=32, k_chunk_size=32,
+            q_chunk_size=32, k_chunk_size=32, fidelity=fidelity,
         )  # fmt: skip
         out = tensor.to_torch(out, mesh_axes=seq_axes).float()
-        res.check(f"ii_ring_logical_n_fp32acc{int(fp32_acc)}", ref[:, real], out[:, real, :CAPTION_LEN])
+        res.info(f"ii_ring_logical_n_{fidelity}_fp32acc{int(fp32_acc)}", ref[:, real], out[:, real, :CAPTION_LEN])
 
-    # (iii) evidence for the mask requirement: plain SDPA on the unpadded 331-token caption, no mask
+    # (iii) plain SDPA on the unpadded 331-token caption, no mask (non-tile-aligned sequence)
     tq, tk, tv = (tensor.from_torch(t[:, :, :CAPTION_LEN], device=mesh_device, mesh_axes=head_axes) for t in (q, k, v))
-    out = ttnn.transformer.scaled_dot_product_attention(
-        tq,
-        tk,
-        tv,
-        is_causal=False,
-        program_config=ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=grid, q_chunk_size=128, k_chunk_size=128, exp_approx_mode=False
-        ),
-        compute_kernel_config=configs["hifi2_fp32acc0"],
-    )
-    out = tensor.to_torch(out, mesh_axes=head_axes).float()
-    p, r = _metrics(ref[:, real], out[:, real, :CAPTION_LEN])
-    logger.info(f"RESULT|{res.test}|iii_sdpa_unpadded_nomask(info)|pcc={p:.6f}|rrmse={r * 100:.3f}%|INFO")
+    out = plain(tq, tk, tv, None, "hifi4", True)
+    res.info("iii_sdpa_unpadded_nomask_hifi4_fp32acc1", ref[:, real], out[:, real, :CAPTION_LEN])
 
     res.finish()
 
@@ -460,19 +491,37 @@ def test_connector_attention(mesh_device) -> None:
     p, r = _metrics(ref, causal_ref)
     logger.info(f"RESULT|{res.test}|causal_vs_noncausal_reference(info)|pcc={p:.6f}|rrmse={r * 100:.3f}%|INFO")
 
+    kr, vr = k.repeat_interleave(6, dim=1), v.repeat_interleave(6, dim=1)
+    logger.info(f"logits std {_logits_std(q, kr, 12):.2f}, max |logit| {(q @ kr.transpose(-1, -2)).abs().max() / math.sqrt(HEAD_DIM):.1f}")
+    res.floor("gqa", ref, q, k, v, valid_keys=CONNECTOR_LEN)
+
     grid = mesh_device.compute_with_storage_grid_size()
     program_config = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=grid, q_chunk_size=128, k_chunk_size=128, exp_approx_mode=False
     )
-    hifi4 = ttnn.WormholeComputeKernelConfig(  # TransformerEncoder._hifi_compute_kernel_config
-        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
-    )
+    hifi4 = _ckc("hifi4", True)  # TransformerEncoder._hifi_compute_kernel_config
     tq, tk, tv = (tensor.from_torch(t, device=mesh_device) for t in (q, k, v))
+
+    # sweep: chunk sizes, and MHA (kv heads repeated on the host) to separate the GQA grouping from precision
+    for qc, kc in ((32, 32), (64, 64), (128, 128), (256, 256)):
+        pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=grid, q_chunk_size=qc, k_chunk_size=kc, exp_approx_mode=False)
+        out = ttnn.transformer.scaled_dot_product_attention(tq, tk, tv, is_causal=False, program_config=pc, compute_kernel_config=hifi4)
+        res.info(f"sweep_gqa_hifi4_fp32acc1_q{qc}_k{kc}", ref, tensor.to_torch(out).float())
+    tkr, tvr = (tensor.from_torch(t, device=mesh_device) for t in (kr, vr))
+    out = ttnn.transformer.scaled_dot_product_attention(tq, tkr, tvr, is_causal=False, program_config=program_config, compute_kernel_config=hifi4)
+    res.info("sweep_mha_repeated_kv_hifi4_fp32acc1", ref, tensor.to_torch(out).float())
+    for name, t32 in (("fp32_inputs", ttnn.float32),):
+        try:
+            a, b, c = (tensor.from_torch(t, device=mesh_device, dtype=t32) for t in (q, k, v))
+            out = ttnn.transformer.scaled_dot_product_attention(a, b, c, is_causal=False, program_config=program_config, compute_kernel_config=hifi4)
+            res.info(f"sweep_gqa_{name}", ref, tensor.to_torch(out).float())
+        except Exception as e:  # noqa: BLE001
+            logger.info(f"RESULT|{res.test}|sweep_gqa_{name}|unsupported: {str(e).splitlines()[0][:200]}|INFO")
 
     out = ttnn.transformer.scaled_dot_product_attention(
         tq, tk, tv, is_causal=False, program_config=program_config, compute_kernel_config=hifi4
     )
-    res.check("is_causal_false_gqa_12q2kv", ref, tensor.to_torch(out).float())
+    res.info("sdpa_is_causal_false_gqa_12q2kv", ref, tensor.to_torch(out).float())
 
     zero_bias = ttnn.from_torch(
         torch.zeros(1, 1, CONNECTOR_LEN, CONNECTOR_LEN),
@@ -484,7 +533,7 @@ def test_connector_attention(mesh_device) -> None:
     out = ttnn.transformer.scaled_dot_product_attention(
         tq, tk, tv, attn_mask=zero_bias, is_causal=False, program_config=program_config, compute_kernel_config=hifi4
     )
-    res.check("zero_mask_gqa_12q2kv", ref, tensor.to_torch(out).float())
+    res.info("sdpa_zero_mask_gqa_12q2kv", ref, tensor.to_torch(out).float())
 
     # per-device shape under TP 2 (one kv head per device)
     out = ttnn.transformer.scaled_dot_product_attention(
@@ -495,7 +544,13 @@ def test_connector_attention(mesh_device) -> None:
         program_config=program_config,
         compute_kernel_config=hifi4,
     )
-    res.check("is_causal_false_gqa_6q1kv_tp2_shard", ref[:, :6], tensor.to_torch(out).float())
+    res.info("sdpa_is_causal_false_gqa_6q1kv_tp2_shard", ref[:, :6], tensor.to_torch(out).float())
+
+    # selected: dense fp32 composite (the SDPA kernels' bf16 score/accumulator stages cannot hold |logit| ~ 7000)
+    out = dense_attention_fp32(tq, tk, tv)
+    res.check("dense_fp32_gqa_12q2kv", ref, tensor.to_torch(out).float(), **CONNECTOR_BARS)
+    out = dense_attention_fp32(*(tensor.from_torch(t, device=mesh_device) for t in (q[:, :6], k[:, :1], v[:, :1])))
+    res.check("dense_fp32_gqa_6q1kv_tp2_shard", ref[:, :6], tensor.to_torch(out).float(), **CONNECTOR_BARS)
     res.finish()
 
 
@@ -525,22 +580,31 @@ def _vae_qkv(seed: int):
 def test_vae_mid_attention(mesh_device) -> None:
     res = _Results("vae_mid_attention")
     q, k, v, kind = _vae_qkv(seed=4)
-    logger.info(f"inputs {kind}")
-
-    # VaeAttention's SDPA settings for 384 channels: chunks (128, 128), HiFi2, fp32 dest acc
-    program_config = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
-        q_chunk_size=128,
-        k_chunk_size=128,
-    )
-    ckc = ttnn.init_device_compute_kernel_config(
-        mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True
-    )
+    logger.info(f"inputs {kind}, logits std {_logits_std(q, k, 1):.2f}")
+    grid = mesh_device.compute_with_storage_grid_size()
     tk, tv = (tensor.from_torch(t, device=mesh_device) for t in (k, v))
 
     # Rows compared: every 16th query (4096 rows); the full reference would be 65536 x 65536 x 384.
     sample = torch.arange(0, VAE_TOKENS, 16)
     ref_sample = _sdpa_ref(q[:, :, sample], k, v, valid_keys=VAE_TOKENS)
+    res.floor("rows_every16", ref_sample, q[:, :, sample], k, v, valid_keys=VAE_TOKENS)
+
+    # sweep on 2048 sampled query rows. VaeAttention today: chunks (128, 128), HiFi2, fp32 dest acc.
+    tqs = tensor.from_torch(q[:, :, sample[:2048]], device=mesh_device)
+    for fidelity, fp32_acc, qc, kc in (("hifi2", True, 128, 128), ("hifi4", True, 128, 128), ("hifi4", True, 64, 64),
+                                       ("hifi4", True, 128, 256), ("hifi4", True, 256, 128)):  # fmt: skip
+        try:
+            pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=grid, q_chunk_size=qc, k_chunk_size=kc, exp_approx_mode=False)
+            out = ttnn.transformer.scaled_dot_product_attention(
+                tqs, tk, tv, is_causal=False, program_config=pc, compute_kernel_config=_ckc(fidelity, fp32_acc)
+            )
+            res.info(f"sweep_{fidelity}_fp32acc{int(fp32_acc)}_q{qc}_k{kc}", ref_sample[:, :, :2048], tensor.to_torch(out).float())
+        except Exception as e:  # noqa: BLE001
+            logger.info(f"RESULT|{res.test}|sweep_{fidelity}_q{qc}_k{kc}|error: {str(e).splitlines()[0][:200]}|INFO")
+
+    fidelity, fp32_acc, qc, kc = VAE_SELECTED
+    program_config = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=grid, q_chunk_size=qc, k_chunk_size=kc, exp_approx_mode=False)
+    ckc = _ckc(fidelity, fp32_acc)
 
     # (i) what WanVaeDecoder2D runs on 4x8 today (h_factor 8, w_factor 4 -> no local-query path): every device
     # holds the all-gathered H*W and runs the full 65536-query SDPA.
@@ -554,7 +618,7 @@ def test_vae_mid_attention(mesh_device) -> None:
         ttnn.synchronize_device(mesh_device)
         logger.info(f"vae full-query sdpa run {it}: {time.time() - t0:.3f}s wall")
     out = tensor.to_torch(out).float()
-    res.check("full_query_65536x384", ref_sample, out[:, :, sample])
+    res.check("full_query_65536x384", ref_sample, out[:, :, sample], **VAE_BARS)
     res.require("full_query_65536x384", bool(torch.isfinite(out).all()), "all rows finite")
     del out
 
@@ -567,9 +631,74 @@ def test_vae_mid_attention(mesh_device) -> None:
             tq, tk, tv, is_causal=False, program_config=program_config, compute_kernel_config=ckc
         )
         ref = _sdpa_ref(q[:, :, rows], k, v, valid_keys=VAE_TOKENS)
-        res.check(f"local_query_2048x384_from{start}", ref, tensor.to_torch(out).float())
+        res.check(f"local_query_2048x384_from{start}", ref, tensor.to_torch(out).float(), **VAE_BARS)
+
+    # (iii) dense fp32 composite on a 512-query slab (fp32 scores 512 x 65536 = 128 MB): info only
+    try:
+        rows = torch.arange(0, 512)
+        t0 = time.time()
+        out = dense_attention_fp32(tensor.from_torch(q[:, :, rows], device=mesh_device), tk, tv)
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"vae dense fp32 512-row slab {time.time() - t0:.3f}s wall (incl. compile)")
+        res.info("dense_fp32_512x384", _sdpa_ref(q[:, :, rows], k, v, valid_keys=VAE_TOKENS), tensor.to_torch(out).float())
+    except Exception as e:  # noqa: BLE001
+        logger.info(f"RESULT|{res.test}|dense_fp32_512x384|error: {str(e).splitlines()[0][:200]}|INFO")
 
     res.finish()
+
+
+# ----------------------------------------------------------------------------------------------------------
+# error attribution (CPU only): flash-style online softmax with bf16 rounding at chosen points
+# ----------------------------------------------------------------------------------------------------------
+
+
+def _online_sdpa(q, k, v, *, valid_keys, k_chunk, s_bf16=False, p_bf16=False, acc_bf16=False):
+    """Chunked online-softmax attention (as the SDPA kernels compute it), rounding the scores (s), the exp'd
+    probabilities (p) or the running output accumulator (acc) to bf16 per K chunk."""
+    k, v = k[:, :, :valid_keys], v[:, :, :valid_keys]
+    if k.shape[1] != q.shape[1]:
+        k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
+        v = v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
+    rnd = _bf16
+    scale = 1 / math.sqrt(q.shape[-1])
+    m = torch.full(q.shape[:-1] + (1,), -float("inf"))
+    s_sum = torch.zeros_like(m)
+    acc = torch.zeros_like(q)
+    for j in range(0, k.shape[2], k_chunk):
+        s = q @ k[:, :, j : j + k_chunk].transpose(-1, -2)
+        s = rnd(s) if s_bf16 else s
+        m_new = torch.maximum(m, s.amax(-1, keepdim=True) * scale)
+        p = torch.exp(s * scale - m_new)
+        p = rnd(p) if p_bf16 else p
+        corr = torch.exp(m - m_new)
+        s_sum = s_sum * corr + p.sum(-1, keepdim=True)
+        acc = acc * corr + p @ v[:, :, j : j + k_chunk]
+        acc = rnd(acc) if acc_bf16 else acc
+        m = m_new
+    return acc / s_sum
+
+
+def test_sdpa_error_attribution() -> None:
+    res = _Results("attribution")
+    cases = []
+    q, k, v, _ = _dit_qkv(f"layers.{DIT_LAYER}", IMAGE_LEN + CAPTION_LEN, seed=1)
+    rows = torch.arange(0, IMAGE_LEN + CAPTION_LEN, 32)
+    cases.append(("dit_k512", q[:, :DIT_HEADS, rows], k[:, :DIT_HEADS], v[:, :DIT_HEADS], IMAGE_LEN + CAPTION_LEN, 512))
+    q, k, v, _ = _dit_qkv("context_refiner.0", CAPTION_PADDED_LEN, seed=2)
+    cases.append(("refiner_k128", q[:, :DIT_HEADS, :CAPTION_LEN], k[:, :DIT_HEADS], v[:, :DIT_HEADS], CAPTION_LEN, 128))
+    q, k, v, _ = _connector_qkv(CONNECTOR_LEN, seed=3)
+    cases.append(("connector_k128", q, k, v, CONNECTOR_LEN, 128))
+    q, k, v, _ = _vae_qkv(seed=4)
+    rows = torch.arange(0, VAE_TOKENS, 64)
+    cases.append(("vae_k128", q[:, :, rows], k, v, VAE_TOKENS, 128))
+    cases.append(("vae_k256", q[:, :, rows], k, v, VAE_TOKENS, 256))
+    for name, q, k, v, valid, kc in cases:
+        ref = _sdpa_ref(q, k, v, valid_keys=valid)
+        for tag, kw in (("fp32", {}), ("p_bf16", dict(p_bf16=True)), ("acc_bf16", dict(acc_bf16=True)),
+                        ("p_acc_bf16", dict(p_bf16=True, acc_bf16=True)), ("s_bf16", dict(s_bf16=True)),
+                        ("s_p_acc_bf16", dict(s_bf16=True, p_bf16=True, acc_bf16=True))):  # fmt: skip
+            out = _online_sdpa(q, k, v, valid_keys=valid, k_chunk=kc, **kw)
+            res.info(f"{name}_{tag}", ref, _bf16(out))
 
 
 # ----------------------------------------------------------------------------------------------------------

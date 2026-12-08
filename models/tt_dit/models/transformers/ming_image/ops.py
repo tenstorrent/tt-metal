@@ -16,6 +16,8 @@ device it is expressed as a logical length rather than a dense mask wherever pos
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 import ttnn
@@ -41,6 +43,32 @@ def key_padding_bias_torch(valid_len: int, padded_len: int, *, query_len: int | 
     bias = torch.zeros(1, 1, query_len, padded_len)
     bias[..., valid_len:] = MASK_VALUE
     return bias
+
+
+def dense_attention_fp32(
+    q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, scale: float | None = None
+) -> ttnn.Tensor:
+    """Non-causal attention with fp32 scores and probabilities: matmul -> softmax -> matmul.
+
+    For short sequences whose logits are too large for the SDPA kernels' bf16 intermediates (the Qwen2
+    connector reaches |logit| ~ 7000, where one bf16 step is 32). q [b, h, s, d], k/v [b, h_kv, s_k, d] with
+    h % h_kv == 0 (GQA). Memory is b * h * s * s_k * 4 bytes, so only for small s * s_k.
+    """
+    b, heads, s, d = q.shape
+    kv_heads = k.shape[1]
+    # GQA: query head h uses kv head h // (heads / kv_heads), so fold each group's heads into the rows
+    q = ttnn.reshape(q, [b, kv_heads, heads // kv_heads * s, d])
+    scale = 1.0 / math.sqrt(d) if scale is None else scale
+    ckc = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+    )
+    scores = ttnn.matmul(q, k, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=ckc)
+    scores = ttnn.multiply(scores, scale)
+    probs = ttnn.softmax(scores, dim=-1, numeric_stable=True, compute_kernel_config=ckc)
+    ttnn.deallocate(scores)
+    out = ttnn.matmul(probs, ttnn.typecast(v, ttnn.float32), dtype=ttnn.bfloat16, compute_kernel_config=ckc)
+    ttnn.deallocate(probs)
+    return ttnn.reshape(out, [b, heads, s, d])
 
 
 def key_padding_bias(
