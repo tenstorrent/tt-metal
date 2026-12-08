@@ -177,6 +177,7 @@ from .policy import (
     VAE_TILE_OVERLAP_ENV,
     SolSchedule,
     align_num_frames,
+    chroma_picture_ref,
     chroma_ramp_trim,
     decodable_canvases,
     get_num_frames,
@@ -2882,6 +2883,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             on_audio=on_audio,
             keyframe_anchors=keyframe_anchors,
             lowres_condition_rows=lowres_condition_rows,
+            start_picture=keyframes[0] if keyframes else None,
             step_cache_default=self._step_cache_default(
                 num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
             ),
@@ -3147,6 +3149,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         lowres_condition_rows: torch.Tensor | None = None,
         sampler_noise: torch.Generator | None = None,
         seed: int = 0,
+        start_picture: Image.Image | None = None,
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
@@ -3154,7 +3157,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         (and, for a low-res first stage it asked for, its `lowres_condition_rows`: the frames at that size).
         `sampler_noise` is the request's generator for the noise an LCM step draws (ComfyUI seeds its own with
         the seed plus one), apart from the one the starting latents came off. `seed` is the request's, for the
-        noise of a refine pass (`MINIMAX_H3_REFINE_STEPS`).
+        noise of a refine pass (`MINIMAX_H3_REFINE_STEPS`). `start_picture` is an image job's first keyframe on the
+        canvas, for the colour a `ChromaRampTrim` holds its clip at.
         """
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
@@ -3274,6 +3278,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             latent_height,
             latent_width,
             first_pass if refine is not None else None,
+            start_picture,
         )
         with self._track_cache_misses(on_event, "vae"):
             video = self._decode_video(
@@ -4465,10 +4470,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         latent_height: int,
         latent_width: int,
         first_pass: tuple[int, int, int] | str | None,
+        start_picture: Image.Image | None,
     ) -> Callable[[np.ndarray], None] | None:
         """The video decode's `on_frames` for the job about to decode: the request's own, behind a `ChromaRampTrim`
         for a job `chroma_ramp_trim` lists. `first_pass` is the low-res stage of a job that ran both passes
-        (`_first_pass`), None for any other job. The trim is of the yuv420 planes: no other output type has it."""
+        (`_first_pass`), None for any other job. The trim is of the yuv420 planes: no other output type has it.
+        `start_picture` is the job's first keyframe on the canvas: the trim holds the clip at its colour unless
+        `chroma_picture_ref` says no."""
         ratio = self.vae_config.spatial_compression_ratio
         height, width = latent_height * ratio, latent_width * ratio
         passes = None
@@ -4484,7 +4492,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             height,
             passes,
         )
-        return ChromaRampTrim(height, on_video_frames, self._log) if listed else on_video_frames
+        if not listed:
+            return on_video_frames
+        with_picture = start_picture is not None and chroma_picture_ref(os.environ)
+        picture = np.asarray(start_picture) if with_picture else None
+        return ChromaRampTrim(height, on_video_frames, self._log, picture)
 
     def _warm_vae_decode_overlap_32(self) -> None:
         """Decode each job `VAE_TILE_OVERLAP_32` lists for the loaded weights once at 32 px tile overlap, at its own

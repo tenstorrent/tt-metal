@@ -11,13 +11,16 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 import ttnn
 
 from ....pipelines.events import null_callback
+from ....pipelines.minimax_h3 import chroma_ramp, pipeline_minimax_h3
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import _PROMPT_REUSE_ENV as PROMPT_REUSE_ENV
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.policy import (
+    CHROMA_PICTURE_REF_ENV,
     CHROMA_RAMP_TRIM_ENV,
     EROS_MAX_V1_TURBO,
     EROS_MAX_V1_TURBO_MYSTIC,
@@ -221,16 +224,28 @@ def _chroma_magnitudes(clip: np.ndarray, height: int = 768) -> np.ndarray:
     return np.hypot(u, v).mean(axis=(1, 2))
 
 
+def _picture_of(frame: np.ndarray, scale: float, height: int = 768) -> Image.Image:
+    """An RGB picture at mid grey whose chroma (BT.601 limited range) is `scale` times one planar yuv420 frame's."""
+    u, v = (scale * (plane.reshape(height // 2, -1).astype(np.float32) - 128) for plane in np.split(frame[height:], 2))
+    rgb = np.rint(128 + np.stack([1.596 * v, -0.392 * u - 0.813 * v, 2.017 * u], axis=-1)).astype(np.uint8)
+    return Image.fromarray(rgb.repeat(2, axis=0).repeat(2, axis=1))
+
+
 def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first_frame(monkeypatch):
     """ErosMax's two-pass start-picture clip at 10 s 1344x768 gains colour over its first frames. Its decode scales
     the chroma of frames 1 on back to frame 0's, in the frames the request's `on_video_frames` gets and in the clip
     it returns alike, and leaves frame 0 and the luma. `MINIMAX_H3_CHROMA_RAMP_TRIM=0`, a clip whose colour does not
-    rise or rises too far for a ramp, and every other job decode as before, through the request's own callback."""
+    rise or rises too far for a ramp, and every other job decode as before, through the request's own callback.
+
+    Decoded frame 0 has more colour than the start picture too. With the picture every frame, frame 0 as well,
+    takes the picture's chroma magnitude over frame 0's on top, when that is 0.90 to under 0.990: the clip is held
+    at the picture's colour. `MINIMAX_H3_CHROMA_PICTURE_REF=0` and a picture gain outside the band leave the clip
+    held at its own frame 0, and no other job reads the picture or that key."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the refine pass frees its stand-in prompt
     monkeypatch.setenv(LOWRES_UPSCALE_ENV, "learned")
     monkeypatch.setenv(REFINE_STEPS_ENV, "3")
 
-    def render(clip, weights=EROS_MAX_V1_TURBO, anchors=("first",), stage=(8, 32, 56), streamed=True):
+    def render(clip, weights=EROS_MAX_V1_TURBO, anchors=("first",), stage=(8, 32, 56), streamed=True, picture=None):
         """The clip a two-pass job returns, the frames it handed out, whether the decode got the request's own
         `on_frames`, and the trim's log lines."""
         logs, handed, given = [], [], []
@@ -275,6 +290,7 @@ def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first
             latent_width=84,
             keyframe_anchors=anchors,
             on_video_frames=on_video_frames,
+            start_picture=picture,
         )
         logs = [line for line in logs if line.startswith("chroma ramp trim")]
         return output.video, handed and np.concatenate(handed), given == [on_video_frames], logs
@@ -292,10 +308,37 @@ def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first
     for clip, gain in ((_ramp_clip(1.0), "1.0000"), (_ramp_clip(1.10), "0.9116")):
         video, handed, own, logs = render(clip)
         assert np.array_equal(video, clip) and np.array_equal(handed, clip)
-        assert logs == [f"chroma ramp trim: gain {gain} at frame 8 is outside 0.93 to 0.99; as decoded"]
+        assert logs == [f"chroma ramp trim: gain {gain} at frame 8 is outside 0.93 to 0.99; ramp kept"]
     video, handed, own, logs = render(rising[:8])  # no frame 8 in the first frames out
     assert np.array_equal(video, rising[:8]) and len(logs) == 1
 
+    held_at_frame_0 = render(rising)[0]
+    picture = _picture_of(rising[0], 0.95)
+    picture_gain = chroma_ramp._picture_magnitude(np.asarray(picture)) / chroma_ramp._magnitude(rising[0], 768)
+    assert abs(picture_gain - 0.95) < 0.005, picture_gain
+    video, handed, own, logs = render(rising, picture=picture)
+    assert not own and not logs and np.array_equal(handed, video) and np.array_equal(video[:, :768], rising[:, :768])
+    held = _chroma_magnitudes(video) / _chroma_magnitudes(rising)[0]
+    assert np.abs(held - picture_gain).max() < 0.005, held
+    flat = _ramp_clip(1.0)  # no ramp gain: the picture gain alone, on every frame
+    video, handed, own, logs = render(flat, picture=picture)
+    assert np.array_equal(handed, video) and np.array_equal(video[:, :768], flat[:, :768]) and len(logs) == 1
+    held = _chroma_magnitudes(video) / _chroma_magnitudes(flat)
+    assert np.abs(held - picture_gain).max() < 0.005, held
+    for scale in (1.0, 0.85):  # nothing to take out; not the picture's content
+        video, handed, own, logs = render(rising, picture=_picture_of(rising[0], scale))
+        assert np.array_equal(video, held_at_frame_0) and np.array_equal(handed, video)
+        assert len(logs) == 1 and logs[0].endswith(" is outside 0.9 to 0.99; left out"), logs
+    monkeypatch.setenv(CHROMA_PICTURE_REF_ENV, "0")
+    video, handed, own, logs = render(rising, picture=picture)
+    assert not own and not logs and np.array_equal(video, held_at_frame_0) and np.array_equal(handed, video)
+    monkeypatch.delenv(CHROMA_PICTURE_REF_ENV)
+
+    def unreached(*args, **kwargs):
+        raise AssertionError("a job outside the cell read the picture gain")
+
+    monkeypatch.setattr(pipeline_minimax_h3, "chroma_picture_ref", unreached)
+    monkeypatch.setattr(pipeline_minimax_h3, "ChromaRampTrim", unreached)
     for job in (
         dict(weights=EROS_MAX_V1_TURBO_MYSTIC),
         dict(weights=None),  # an adapter pipeline, the reference weights
@@ -304,8 +347,8 @@ def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first
         dict(stage=(4, 32, 56)),
         dict(stage=None),  # one pass and a refine pass
     ):
-        video, handed, own, logs = render(rising, **job)
+        video, handed, own, logs = render(rising, picture=picture, **job)
         assert own and not logs and np.array_equal(video, rising) and np.array_equal(handed, rising), job
     monkeypatch.setenv(CHROMA_RAMP_TRIM_ENV, "0")
-    video, handed, own, logs = render(rising)
+    video, handed, own, logs = render(rising, picture=picture)
     assert own and not logs and np.array_equal(video, rising) and np.array_equal(handed, rising)

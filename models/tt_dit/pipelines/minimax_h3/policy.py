@@ -473,7 +473,7 @@ def vae_tile_overlap_32_jobs(env: Mapping[str, str], weights: str | None) -> lis
 #: other value, or unset, lets `chroma_ramp_trim` pick per job.
 CHROMA_RAMP_TRIM_ENV = "MINIMAX_H3_CHROMA_RAMP_TRIM"
 
-#: The start-picture jobs whose decoded clip is held at the colour of its own frame 0 (`chroma_ramp.ChromaRampTrim`)
+#: The start-picture jobs whose decoded clip `chroma_ramp.ChromaRampTrim` holds at its frame 0's or picture's colour
 #: unless the env says 0: per transformer file (header digest), each `(seconds, width, height, low-res forwards,
 #: low-res width, low-res height, refine forwards)`, a two-pass job through the learned upscaler. ErosMax's clip
 #: there gains colour over frames 1-8 and keeps it: from frame 2 to 120 its chroma magnitude sits 3% to 5% above
@@ -484,8 +484,18 @@ CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], .
 }
 #: The chroma gains at frame 8, lowest and the bound above, that `CHROMA_RAMP_TRIM` jobs are trimmed at. A clip that
 #: asks for less colour changes colour by itself over those frames (a cut, a light going on), and one from 0.990 up
-#: has no rise to take out: trimmed, a pan's later frames moved further from frame 0. Both stay as decoded.
+#: has no rise to take out: trimmed, a pan's later frames moved further from frame 0. Both keep their ramp.
 CHROMA_RAMP_TRIM_GAINS = (0.93, 0.990)
+
+#: `MINIMAX_H3_CHROMA_PICTURE_REF=0` keeps a `CHROMA_RAMP_TRIM` job's clip at the colour of its own decoded frame 0
+#: (the off switch of the picture gain). Any other value, or unset, holds it at the start picture's.
+CHROMA_PICTURE_REF_ENV = "MINIMAX_H3_CHROMA_PICTURE_REF"
+#: The chroma gains of the start picture over decoded frame 0, lowest and the bound above, at which a
+#: `CHROMA_RAMP_TRIM` job's whole clip takes that gain on top of its ramp gains. ErosMax decodes frame 0 with more
+#: colour than the picture has, so a clip held at its own frame 0 keeps that step over a served first frame that
+#: is the picture. From 0.990 up there is no step to take out, and the gain never adds colour; under 0.90 frame 0
+#: is not the picture's content.
+CHROMA_PICTURE_REF_GAINS = (0.90, 0.990)
 
 
 def chroma_ramp_trim(
@@ -497,7 +507,7 @@ def chroma_ramp_trim(
     height: int,
     passes: tuple[int, int, int, int] | None,
 ) -> bool:
-    """Whether a job's decoded clip is held at the colour of its own frame 0: never when
+    """Whether a job's decoded clip is held at the colour of its own frame 0 or of its start picture: never when
     `MINIMAX_H3_CHROMA_RAMP_TRIM` is 0, else for the start-picture jobs `CHROMA_RAMP_TRIM` lists for `weights`.
     `job_kind` is `sol_ref_job_kind`'s; `passes` is the two passes that ran, as (low-res forwards, low-res width,
     low-res height, refine forwards), None for any other job."""
@@ -508,6 +518,12 @@ def chroma_ramp_trim(
     job = (num_latent_frames, width, height, *passes)
     cells = CHROMA_RAMP_TRIM.get(weights, ())
     return any((video_latent_num_frames(get_num_frames(s)), *cell) == job for s, *cell in cells)
+
+
+def chroma_picture_ref(env: Mapping[str, str]) -> bool:
+    """Whether a job `chroma_ramp_trim` lists also takes the gain of its start picture over decoded frame 0: unless
+    `MINIMAX_H3_CHROMA_PICTURE_REF` is 0."""
+    return env.get(CHROMA_PICTURE_REF_ENV) != "0"
 
 
 #: The fine-grid nodes a job's forwards step through on a file with PDD heads, where they are not the file's plan
