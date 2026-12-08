@@ -545,6 +545,31 @@ inline void bitonic_topk_store16(std::uint32_t dist0, std::uint32_t dist1) {
     }
 }
 
+// Phase-0 load/store windows. Replay slot 0 holds bitonic_topk_load16(4, 8) and slot 8 the
+// matching alt-addr-mod bitonic_topk_store16; fused packed keys halve the footprint, so slots
+// 4-7 / 12-15 simply go unused there. Two sites record them -- the stock phase-0 pass and the
+// fused 32-datum window -- and every TTI_REPLAY(0, ...) / TTI_REPLAY(8, ...) in this file
+// (local sort phases 0-2, the phase-5 tail, rebuild) replays exactly these bodies, so the two
+// records must not drift: record through these helpers, never by hand.
+// EXEC = Exec issues the body while recording it; NoExec records without issuing.
+// Blackhole records only through load_replay_buf, which brackets the window with instruction
+// gathering disabled.
+template <ExecBool EXEC, bool is_fp32_dest_acc_en, bool FUSED, bool RANK_STAMPED>
+inline void topk_record_ld16_window() {
+    constexpr int ldst_count = FUSED ? 4 : 8;
+    load_replay_buf<EXEC>(0 /*start*/, ldst_count, [] {
+        bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(4 /*dist0*/, 8 /*dist1*/);
+    });
+}
+
+template <ExecBool EXEC, bool is_fp32_dest_acc_en, bool FUSED, bool RANK_STAMPED>
+inline void topk_record_st16_window() {
+    constexpr int ldst_count = FUSED ? 4 : 8;
+    load_replay_buf<EXEC>(8 /*start*/, ldst_count, [] {
+        bitonic_topk_store16<is_fp32_dest_acc_en, true /*alt_addr_mod*/, FUSED, RANK_STAMPED>(4 /*dist0*/, 8 /*dist1*/);
+    });
+}
+
 // Stable compare-exchange for one register pair. Values are the primary key; on exact value
 // ties the paired index registers (LREG4+n tracks LREGn) are compare-exchanged so ties resolve
 // by index. VD ^= VC leaves 0 only in tied lanes, providing the tie predicate; the second XOR
@@ -1006,6 +1031,17 @@ inline void _bitonic_topk_phases_steps(
     // other end phases take the stock path.
     if constexpr (FUSED) {
         if (i_start_phase == 0 && (i_end_phase == 4 || i_end_phase == 5)) {
+            // Index tracking (SFPU_CONTROL_REG bit 2) must be 0 for the window: it keeps group
+            // d+1 live in L4-L7, and with tracking on every SWAP(L0..L3) would also permute them.
+            // _init_topk_fused_ clears the bit, but a kernel that ran a tracked-mode init
+            // (_init_topk / _init_topk_rank_stamped_) after it would leak the bit back in with no
+            // SFPU re-init in between, so re-assert it on entry -- the same defensive
+            // re-programming the fuse/defuse/stamp/merge entries already do for LREG12. Three
+            // instructions once per call, not per window. 0x000 is also the fused resting value
+            // of the swap-reversal bit, which bitonic_topk_ph3_st4_to_1 restores.
+            TTI_SFPCONFIG(0x000 /*Imm*/, 0xF /*Index*/, 1 /*Mod1*/);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
             const bool argmin = (static_cast<bool>(idir) == static_cast<bool>(SortDir::ArgMin));
             std::uint32_t win_addr_offset = 0;
             for (int face = 0; face < 2; face++) {
@@ -1023,13 +1059,9 @@ inline void _bitonic_topk_phases_steps(
             // the passes that follow: the phase-5 leg below replays them in its steps-4..1 tail,
             // and it starts above phase 0, so it records nothing itself. Recorded before the
             // split, not inside the i_end_phase == 4 leg only.
-            // Blackhole records only through load_replay_buf (it brackets the window with
-            // gathering disabled); NoExec records without issuing the body.
             if (topk_replay_init >= 0) {
-                load_replay_buf<NoExec>(
-                    0, ldst_count, [] { bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(4, 8); });
-                load_replay_buf<NoExec>(
-                    8, ldst_count, [] { bitonic_topk_store16<is_fp32_dest_acc_en, true, FUSED, RANK_STAMPED>(4, 8); });
+                topk_record_ld16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
+                topk_record_st16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
             }
             topk_replay_init = -1;
             if (i_end_phase == 5) {
@@ -1040,7 +1072,7 @@ inline void _bitonic_topk_phases_steps(
                     STABLE_SORT,
                     FUSED,
                     RANK_STAMPED,
-                    TIE_ORDER>(idir, 5, 5, 4, 6);
+                    TIE_ORDER>(idir, 5 /*i_end_phase*/, 5 /*i_start_phase*/, 4 /*i_end_step*/, 6 /*i_start_step*/);
                 // The inner call restored the ADDR_MOD_6 dest+=2 invariant on its way out.
                 return;
             }
@@ -1068,9 +1100,7 @@ inline void _bitonic_topk_phases_steps(
                         for (int d = 0; d < 4; d++) {
                             // Groups of 16 datums being sorted at the same time
                             if (init_load) {
-                                load_replay_buf<Exec>(0, ldst_count, [] {
-                                    bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(4, 8);
-                                });
+                                topk_record_ld16_window<Exec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
                                 init_load = false;
                             } else {
                                 TTI_REPLAY(0, ldst_count, 0, 0);
@@ -1090,9 +1120,7 @@ inline void _bitonic_topk_phases_steps(
                                 }
                             }
                             if (init_store) {
-                                load_replay_buf<Exec>(8, ldst_count, [] {
-                                    bitonic_topk_store16<is_fp32_dest_acc_en, true, FUSED, RANK_STAMPED>(4, 8);
-                                });
+                                topk_record_st16_window<Exec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
                                 init_store = false;
                             } else {
                                 TTI_REPLAY(8, ldst_count, 0, 0);
