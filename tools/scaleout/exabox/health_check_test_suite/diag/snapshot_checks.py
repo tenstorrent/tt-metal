@@ -290,16 +290,16 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
             status, why = FAIL, "the board revisions on this galaxy expect different values"
         elif not all(_is_newer_ubb_rev(k) for k in unknown):
             status = FAIL
-            why = (
-                f"board_id prefix is not a known UBB revision: {sorted(k for k in unknown if not _is_newer_ubb_rev(k))}"
-            )
+            why = f"board_id prefix not in the revision table: {sorted(k for k in unknown if not _is_newer_ubb_rev(k))}"
         elif "RevA/B" in known:
             status, why = FAIL, f"RevA/B beside a UBB revision newer than the table: {sorted(unknown)}"
         else:
             status = WARN
+            ids = [(d.get("board_info") or {}) for d in devs]
+            first = next(b for b in ids if (b.get("board_id") or "")[:8] in unknown)
             why = (
-                f"UBB board_id prefix newer than the revision table: {sorted(unknown)}; "
-                "GDDR speed and PCIe gen not judged"
+                f"UBB board_id prefix newer than the revision table: {sorted(unknown)} "
+                f"(e.g. {first.get('bus_id', '?')} board_id {first['board_id']}); GDDR speed and PCIe gen not judged"
             )
         phase.add(
             Check(

@@ -433,8 +433,8 @@ def row_of(check: dict) -> tuple[str, Row | None]:
 def attribute_causes(report: dict, causes: dict[int, TrayCause]) -> None:
     """Give each WARN/FAIL lost-chip check its cause. A tray with a power finding (its tray_power cause, else a failed
     check caused by power, like a bus-bar HSC trip): that cause, its reading first in the details. With the tray's HSC
-    read and no finding: a whole tray gone is PCIE/LINK, fewer chips CHIP/BOARD. A bus-bar hang in a step where a tray's HSC
-    latched a trip or under-voltage is that tray's POWER, the hung chip (if one is named) being on it."""
+    read and no finding: a whole tray gone is PCIE/LINK, fewer chips CHIP/BOARD. A bus-bar hang in a step where a
+    tray's HSC latched a trip or under-voltage is that tray's POWER, the hung chip (if one is named) being on it."""
     checks = [c for p in report["phases"].values() for c in p["checks"]]
     power = [c for c in checks if c["name"] == TRAY_POWER]
     unread = set(TRAYS) if not power else set()  # the trays whose 12 V feed was not judged
