@@ -28,6 +28,7 @@ struct MetalEnvDescriptor {
 };
 
 class MetalEnvImpl;
+enum class BufferType;
 
 // Hardware properties of the devices in a MetalEnv, e.g. architecture, memory sizes and alignments.
 //
@@ -53,6 +54,10 @@ public:
 
     /// @return Required address alignment in bytes for node local mem allocations.
     uint32_t node_local_mem_alignment() const;
+
+    /// @return Required address alignment in bytes for allocations of the given buffer type: the DRAM alignment for
+    /// DRAM and TRACE, the node local mem alignment for L1 and L1_SMALL. Throws for other buffer types.
+    uint32_t alignment(BufferType buffer_type) const;
 
     /// @return Maximum number of dataflow buffers per core.
     uint32_t num_dataflow_buffers() const;
