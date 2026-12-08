@@ -553,21 +553,32 @@ ComputeActivations get_compute_activations(
     // Torch wraps these results modulo 256 instead.
     // We mask the lane to its low byte before the pack to get the same result.
     // A caller's post activations must see the wrapped result and not the raw difference or product.
+    // So we wrap the lane before the first activation and after every activation except the last.
+    // The mask after the last activation is the wrap for the pack.
     //   uint8: (d & 0xFF)
     //   int8:  ((d + 128) & 0xFF) - 128, which also sign-extends the byte for relu, abs and other such ops.
     if (int8_wrapping) {
-        if (!post_activations.empty()) {
-            ttsl::SmallVector<unary::EltwiseUnaryWithParam> wrap_first;
+        const auto append_wrap = [&](ttsl::SmallVector<unary::EltwiseUnaryWithParam>& chain) {
             if (a_dtype == DataType::INT8) {
-                wrap_first.emplace_back(unary::UnaryOpType::ADD_UNARY_SFPU, std::int32_t{128});
-                wrap_first.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
-                wrap_first.emplace_back(unary::UnaryOpType::ADD_UNARY_SFPU, std::int32_t{-128});
+                chain.emplace_back(unary::UnaryOpType::ADD_UNARY_SFPU, std::int32_t{128});
+                chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+                chain.emplace_back(unary::UnaryOpType::ADD_UNARY_SFPU, std::int32_t{-128});
             } else {
-                wrap_first.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+                chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
             }
-            post_activations.insert(post_activations.begin(), wrap_first.begin(), wrap_first.end());
+        };
+        ttsl::SmallVector<unary::EltwiseUnaryWithParam> wrapped_chain;
+        if (!post_activations.empty()) {
+            append_wrap(wrapped_chain);
         }
-        post_activations.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+        for (size_t i = 0; i < post_activations.size(); ++i) {
+            wrapped_chain.push_back(post_activations[i]);
+            if (i + 1 < post_activations.size()) {
+                append_wrap(wrapped_chain);
+            }
+        }
+        wrapped_chain.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
+        post_activations = std::move(wrapped_chain);
     }
 
     // A caller's post activations may already cast (e.g. TYPECAST(FLOAT32, UINT8)): cast from the dtype the

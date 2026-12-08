@@ -111,6 +111,59 @@ def test_sub_mul_int8_post_activation(device, ttnn_op, torch_op, ttnn_activation
     assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor)
 
 
+# Torch wraps modulo 256 after every activation.
+# A later activation sees the wrapped value of the earlier one.
+# NEG then RELU is the case that a single wrap before the chain gets wrong: int8 RELU(NEG(-128)) is 0 and not 128.
+POST_ACTIVATION_CHAINS = [
+    (ttnn.UnaryOpType.NEG, ttnn.UnaryOpType.RELU),
+    (ttnn.UnaryOpType.SQUARE, ttnn.UnaryOpType.RELU),
+    (ttnn.UnaryOpType.RELU, ttnn.UnaryOpType.NEG),
+    (ttnn.UnaryOpType.NEG, ttnn.UnaryOpType.SQUARE, ttnn.UnaryOpType.RELU),
+]
+TORCH_ACTIVATIONS = {
+    ttnn.UnaryOpType.RELU: torch.relu,
+    ttnn.UnaryOpType.NEG: torch.neg,
+    ttnn.UnaryOpType.SQUARE: torch.square,
+}
+
+
+@pytest.mark.parametrize("chain", POST_ACTIVATION_CHAINS)
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_sub_mul_int8_post_activation_chain(device, ttnn_op, torch_op, chain):
+    values = torch.arange(-128, 128, dtype=torch.int32)
+    torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.int8).contiguous()
+    torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.int8).contiguous()
+    torch_output_tensor = torch_op(torch_input_tensor_a, torch_input_tensor_b)
+    for activation in chain:
+        torch_output_tensor = TORCH_ACTIVATIONS[activation](torch_output_tensor)
+
+    output_tensor = ttnn_op(
+        _to_device(torch_input_tensor_a, device),
+        _to_device(torch_input_tensor_b, device),
+        activations=list(chain),
+    )
+    assert output_tensor.dtype == ttnn.int8
+    assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor)
+
+
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_sub_mul_int8_post_activation_typecast(device, ttnn_op, torch_op):
+    # The activation validation accepts a cast back to the input dtype.
+    # The lane is already wrapped at that point. The cast must keep the result.
+    values = torch.arange(-128, 128, dtype=torch.int32)
+    torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.int8).contiguous()
+    torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.int8).contiguous()
+    cast = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, ttnn.DataType.INT8.value)
+
+    output_tensor = ttnn_op(
+        _to_device(torch_input_tensor_a, device),
+        _to_device(torch_input_tensor_b, device),
+        activations=[cast],
+    )
+    assert output_tensor.dtype == ttnn.int8
+    assert torch.equal(ttnn.to_torch(output_tensor), torch_op(torch_input_tensor_a, torch_input_tensor_b))
+
+
 @pytest.mark.parametrize("activation_arg", ["input_tensor_a_activations", "input_tensor_b_activations"])
 @pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
 def test_sub_mul_int8_rejects_activations(device, expect_error, ttnn_op, activation_arg):
