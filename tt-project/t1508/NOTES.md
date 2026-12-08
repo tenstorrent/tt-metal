@@ -81,11 +81,60 @@ first (the Mystic on/off read is the named goal).
 - Chain: `ttp detach chain1508 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1508/chain1508.sh tt-project/t1508/round2.steps`
   Files in tt-project/t1508/: round2.state (job ids), round2.log, round2.results, round2.done (exit code), jobs.count, jobs.list.
   Clips: /home/smarton/fasth3/data/t1508/out/<label>/ (run.log, renders.jsonl, *.yuv).
-- Wait probe: `test -e /home/smarton/fasth3/tt-metal/tt-project/t1508/round2.done`.
-- Next after the chain: read round2.done and round2.results; in each out/<label>/run.log look for the fallback line
-  "low-res first stage does not run for"; then the post steps through fasth3-cpu (adapt tt-project/t1442/post1442.sh,
-  l3rule1442.py, table*.py, bgtable1442.py, look2_1442.py): raw exports, diff videos, rows for R1-R6, looks first,
-  seconds from renders.jsonl (B5), ROWS notes, pairs and per-seed table under private/eros-adapters/round2, VBench through
-  fasth3-score or 'VBench owed', result.json message for chat c3897f6, obligation receipts o408 and o423.
-- Still owed without clips: eyes-42-43 rows table (from ROWS-L3-rule.txt, ROWS-Ls3-rule.txt, VERDICT.txt, crisp.jsonl),
-  sha256 of the upscaler and of v1nm025.safetensors (fasth3-cpu sha256sum), model-card table from tt-project/t1442/CARD.md.
+- The first launch failed (the chain saves its steps as <name>.steps, which was the input file). Launched again 05:47 PST as
+  `ttp detach chain1508b --idle-ok "waits on the blx04 broker" -- bash tt-project/t1508/chain1508.sh tt-project/t1508/round2.in round2`
+  (log and rc: state/runs/5597/chain1508b.log, chain1508b.rc; the chain's exit code also lands in round2.done).
+
+## State at 06:32 PST 12-08 (end of run 5597)
+
+Jobs (all blx04 broker, preemptable, 600 s; the cap of 4 is used up, jobs.count = 4):
+- 109, 05:47:57-05:58:31 PST: ML leaf write. Ended by the run script's own clock (exit 7), 0 clips, as planned.
+- 112, 05:59:47-06:09:51 PST: completed, 8 clips kept under out/ML (ML = f4 and ML3 = f3: warm-up + seeds 44, 42, 43).
+- 115, 06:10:06-06:19:39 PST: completed, 4 clips kept under out/2pL3 (warm-up + seeds 44, 42, 43); no fallback line in run.log.
+- 122, submitted 06:19:59 PST: 2pLs3 (warm-up + 44, 42, 43) and L4s seed 43. At 06:31 PST still in the broker's line
+  (no run.log under out/2pLs3). It is the last job this task may submit.
+- Hold missed: the coordinator's update of 05:50 PST (no new blx04 job until 06:25 PST, for the user's chat agent) reached
+  this run only at about 06:30 PST, when a 37-minute subagent call returned. The chain submitted jobs 112, 115 and 122
+  inside the hold. Said in the `update:` note and in the hand-off.
+
+Checksums (fasth3-cpu sha256sum): upscaler.safetensors e45171c819d6e80b288ec10b164160632a0da661833174d5d4d1818e3defe4e9
+(364309088 bytes); /home/sulphur/models/v1/v1nm025.safetensors
+7215ea7012f317e646888da6ef4422fb51161505b03a5987120c60cc097811fc (40222982264 bytes), the same as task 1197 recorded.
+
+Post scripts (written by a subagent of this run, tested on ML): post1508.sh <arm...>, rule1508.py (ROWS-<arm>.txt, TABLE.txt),
+times1508.py (TIMES.txt). Results only under /home/smarton/fasth3/private/eros-adapters/round2/ (clips, crops, look, pairs,
+pulse, rows.jsonl, ROWS-<arm>.txt, TABLE.txt, TIMES.txt, BGSTAB.txt, FILES.txt). About 3.3 CPU minutes a clip.
+- `post1508.sh ML` ran (79 files). The subagent's report, NOT yet checked by me and the crops not yet read:
+  ML misses R3 (eyes and quills at frame 120); B4(b): fur blur remains (frames 8 and 120), darkening does not;
+  warm time 9.76 s. Read ROWS-ML.txt, the crops and the diff videos before any of it is quoted.
+- The rest runs detached: `ttp detach postall1508 -- bash tt-project/t1508/postall1508.sh` (ML3 and 2pL3 now, then it waits
+  for round2.done, then 2pLs3 and L4s). Its exit code: state/runs/5597/postall1508.rc and round2/POSTALL.rc.
+- Subagent's notes: L4s is shown beside L (Ls has no seed 43; seeds 44 and 42 of L4s are Ls itself, read from task 1442's
+  rows); the lossless head dip of Ls, L3 and Ls3 is not re-read (frames deleted by task 1442), it comes from rows.jsonl
+  head.D; the two-pass timing path was tested only on made-up records: check TIMES.txt for 2pL3 against renders.jsonl by hand.
+
+eyes-42-43 (read from disk, nothing rendered; rows in ROWS-L3-rule.txt / ROWS-Ls3-rule.txt, mean (44/42/43)):
+- eyes band c, frame 120: S 1.35 (1.39/1.62/1.03); L 1.30 (1.05/1.46/1.38) -3.6 % MISS; L3 1.24 (0.96/1.39/1.36) -8.0 % MISS;
+  Ls3 1.21 (1.05/1.29/1.29) -10.1 % MISS. Frame 24: L +6.6 %, L3 -3.4 % MISS, Ls3 -0.3 %. Frame 8: all three above S.
+- quills, frame 120: S 0.84 (0.88/0.81/0.84); L 0.82 (0.75/0.78/0.93) -2.6 % holds; L3 0.76 (0.71/0.76/0.81) -9.8 % MISS;
+  Ls3 0.79 (0.76/0.76/0.85) -6.1 % MISS.
+- By eye (crops/s42-eyes.jpg, s43-eyes.jpg, c3-s42-eyes.jpg, cLs3-s43-eyes.jpg): seed 42 frame 120, S and the 50-step file
+  show open eyes with brown irises and a clean lid line; L and L3 show the eyes turned sideways, near-black pupils, softer
+  lids, L3 with colour specks at the pupil edge: the measured miss matches the look. Seed 43 frame 120: S is mid-blink
+  with a smeared lid (1.03), L, L3 and Ls3 have open clean eyes: the arms hold there. So the frame-120 eye miss is on
+  seeds 44 and 42 (two of three), and partly follows what the eyes do in that frame (gaze, blink).
+- Still to write: round2/EYES-42-43.txt with these rows (the cell's result file).
+
+Next run (reads and judges; standard tier):
+1. `ttp detach --check .../state/runs/5597/postall1508.rc`; read postall1508.log, round2.done, round2.results; if job 122
+   was lost, 2pLs3 and L4s seed 43 are "not rendered: job cap used" (no fifth job).
+2. Look in out/2pL3/run.log and out/2pLs3/run.log for "low-res first stage does not run for" (2pL3: none).
+3. Read crops and diff videos of every arm first, then ROWS-<arm>.txt, TABLE.txt, TIMES.txt, BGSTAB.txt; check the two-pass
+   seconds by hand against renders.jsonl (reconcile: forwards x seconds + stages = clip).
+4. Write round2/EYES-42-43.txt; the model-card table from tt-project/t1442/CARD.md; HyperFlow listed as not built;
+   method part 4 out of scope.
+5. VBench through fasth3-score (Beanfield bridge outage ends 09:00 PST 12-08) or 'VBench owed'.
+6. `ROWS eros stack round 2` notes; if no arm holds R3 on three seeds: the proposal, no further round; an arm that holds
+   every line: the recipe note to sulphur as a candidate. Pairs are built by post1508.sh (S left, arm right).
+7. result.json with `message` for chat c3897f6, `cells` (Lh, 2pL3, 2pLs3, eyes-42-43, ML, ML3), `no_push`;
+   `ttp obligation receipt o408` and `o423` once the deliverable is checked.
