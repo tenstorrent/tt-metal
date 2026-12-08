@@ -1,11 +1,8 @@
 #!/bin/bash
-# t1482: start the push of the landing commit 3d4f3384d7bf (colour mode const for the ErosMax fast stream cell)
-# to ltx-rt (ttp push only; it rebases and runs the checks itself). It is the commit fa1194d1e2ca (blx04 jobs 012
-# and 015, the lean lane's pass in ponytail-fa1194d1e2ca.json) rebased by hand, clean and with the same patch id,
-# onto task 1487's 15bb9b9ec960 (7e2d14559ea1, blx04 job 111), then, after that push's rebase conflict, onto ltx-rt
-# 74111facfc6f with one side-by-side hunk; blx04 job 148 ran on it, and the push starts only after comparerebase2_1482.py
-# passed on that job's clips (rebase.pass holds the head). 174 added lines: under the 400 of the size check.
-# Run by a worker run. Safe to run twice.
+# t1482: start the push of the landing head TESTED (colour mode const for the ErosMax fast stream cell) to ltx-rt
+# (ttp push only; it rebases and runs the checks itself). The push starts only when the land worktree is clean
+# and on TESTED and the compare of the device job on TESTED passed (rebase.pass holds that head). NOTES.md has
+# how TESTED was made and which jobs ran on each form of it. Run by a worker run. Safe to run twice.
 # SKIP names one pre-commit hook, the one the commit itself was made under: it fails on ltx-rt's own
 # models/tt_dit/tools/diffvae_bench.py:756, an LTX file this task does not touch. It skips none of ttp push's checks.
 # Exit 0: push started (marker in /home/smarton/fasth3/data/t1482/push.marker) or a push of this head is recorded.

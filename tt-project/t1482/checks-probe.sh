@@ -1,9 +1,9 @@
 #!/bin/bash
-# t1482: retry_when of the wait on the detached `ttp checks` of the landing head and on blx04 job 148 (chain jo,
-# detached in run folder 5658) on it; $1 is <run dir>/checks.rc.
+# t1482: retry_when of the wait on the detached `ttp checks` of the landing head and on the device job on it
+# (chain jo); $1 is <run dir>/checks.rc.
 # Passed checks: exit 0 only once chain jo ended (jo.done) or its driver is gone.
-# Exit 0: the checks ended (passed, failed, stopped, dropped or died), or task 1476's spill proof appeared after
-# they started while they still sit at blx04's load gate (coordinator, 06:18 PST 12-08: restart such a one).
+# Exit 0: the checks ended (passed, failed, stopped, dropped or died), or the spill host's proof appeared after
+# they started while they still sit at the host's load gate: such checks are stopped and started again.
 # Exit 1: not yet. Read-only.
 R=$(dirname "$1")
 /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp checks --result "$R" > /dev/null 2>&1; rc=$?

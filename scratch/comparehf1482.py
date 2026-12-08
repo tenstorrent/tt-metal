@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The served 8-step HyperFlow clip on the landing commit (label hffml, chain jh) against its twin of blx04 job 746
-on 74d30a3909cd (label hffm4): one JSON line per clip, frames (crc32) and final latent (sha256) equal or not."""
+"""The served 8-step HyperFlow clip on the landing commit (HEAD) against its twin on the commit before it (TWIN),
+same noise: one JSON line per clip, frames (crc32) and final latent (sha256) equal or not."""
 import json, os
 
 HEAD = "/home/smarton/fasth3/data/t1482/hf/out/hffml/hffml-%s.json"

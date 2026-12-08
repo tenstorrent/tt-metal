@@ -1,8 +1,8 @@
 #!/bin/bash
-# t1482: the step after blx04 job 148 (chain jo) on the landing head (LAND.sha, 3d4f3384d7bf, the second rebase by
-# hand): compare its clips with job 111's and the two-pass clip with job 012's decoded frames through the new
-# tree's trim (scratch/comparerebase2_1482.py, CPU only, through fasth3-cpu); on its pass write rebase.pass
-# and start the push (push.sh). Run by a worker run. Safe to run twice.
+# t1482: the step after the device job on the landing head (LAND.sha) ended: compare its clips with those of the
+# head before the rebase, and the two-pass clip with its decoded frames put through the new tree's trim
+# (scratch/comparerebase2_1482.py, CPU only, through fasth3-cpu); on its pass write rebase.pass and start the
+# push (push.sh). Run by a worker run. Safe to run twice.
 # Exit 0: push started or already recorded: hand off waiting on push-probe.sh (waiting-on-push.json).
 # 1: the chain has not ended. 3: the chain or the compare failed: read rebase.out and the job's log, then judge.
 # Others: push.sh's.

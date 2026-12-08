@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """t1482: write the done hand-off once the landing commit is on ltx-rt.
 
-Run by after-push.sh with SHA (the landed commit), TESTED (the landing head, rebased twice by hand: blx04 job 148 and 364 CPU tests ran on it; its form 7e2d14559ea1 had job 111;
-its first form fa1194d1e2ca had jobs 012 and 015, ttp checks and the lean lane)
-and TTP_RESULT (where to write). Posts nothing; safe to run twice.
+Run by after-push.sh with SHA (the landed commit), TESTED (the head the device jobs and the CPU tests ran on)
+and TTP_RESULT (where to write). Where SHA is not TESTED, the message says what the push moved it onto.
+Posts nothing; safe to run twice.
 """
 
 import json
