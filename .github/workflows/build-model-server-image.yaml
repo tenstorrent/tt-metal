@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
-      packages: write  # push to ghcr.io, read the package
+      packages: write  # push to ghcr.io
     outputs:
       image: ${{ steps.reference.outputs.image }}
       server-sha: ${{ steps.reference.outputs.server-sha }}
@@ -191,30 +191,6 @@ jobs:
           echo "::error::docker push failed 3 times"
           exit 1
 
-      # A new package takes the visibility of this repository, and the image with the kernels
-      # names a private repository: build-kernels does not start unless the package is private.
-      - name: Require a private package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          IMAGE: ${{ steps.reference.outputs.image }}
-        run: |
-          set -euo pipefail
-          package="${IMAGE#ghcr.io/*/}"
-          package="${package%:*}"
-          for attempt in 1 2 3; do
-            visibility="$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "$GITHUB_API_URL/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/${package//\//%2F}" \
-              | jq -r .visibility)" && break
-            visibility="unknown"
-            echo "the package could not be read, attempt $attempt of 3"
-            sleep 10
-          done
-          if [[ "$visibility" != private ]]; then
-            echo "::error::the package $package is $visibility, not private. An organization admin has to set" \
-              "it to private once, in the settings of the package; then start a new run."
-            exit 1
-          fi
-
   build-kernels:
     needs: build-image
     runs-on:
@@ -227,11 +203,43 @@ jobs:
     timeout-minutes: 240
     permissions:
       contents: read
-      packages: write  # pull from and push to ghcr.io
+      packages: write  # read the package, pull from and push to ghcr.io
       id-token: write  # Hugging Face token through OIDC
     env:
       IMAGE: ${{ needs.build-image.outputs.image }}
     steps:
+      # A new package takes the visibility of this repository, and the image with the kernels
+      # names a private repository. The plain image is pushed already: a re-run goes on from it.
+      - name: Require a private package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys, time, urllib.parse, urllib.request
+
+          package = os.environ["IMAGE"].split("/", 2)[2].rsplit(":", 1)[0]
+          url = "{}/orgs/{}/packages/container/{}".format(
+              os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY_OWNER"], urllib.parse.quote(package, safe="")
+          )
+          headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
+          visibility = "unknown"
+          for attempt in (1, 2, 3):
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as answer:
+                      visibility = str(json.load(answer).get("visibility"))
+                  break
+              except (OSError, ValueError) as error:
+                  print(f"the package could not be read, attempt {attempt} of 3: {error}")
+                  if attempt < 3:
+                      time.sleep(10)
+          if visibility != "private":
+              print(
+                  f"::error::the package {package} is {visibility}, not private. Ask an organization admin to "
+                  "set the package to private, then re-run the failed job: it goes on from the image that is there."
+              )
+              sys.exit(1)
+          EOF
+
       - name: Checkout tt-inference-server
         uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
         timeout-minutes: 20
