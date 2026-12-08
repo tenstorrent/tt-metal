@@ -90,8 +90,11 @@ def plan_media_splice(
     chunk_of = torch.arange(len(chunks)).repeat_interleave(chunk_local).expand(sp, -1)
     flat_pos = positions.flatten()
 
+    ref_rows = [rows_of(ref) for ref in refs]
     flats, ref_id, row_in_ref = [], [], []
     for j, ref in enumerate(refs):
+        if len(ref_rows[j]) != ref.num_tokens:
+            raise ValueError(f"{ref}: rows_of returned {len(ref_rows[j])} rows")
         c = chunks[ref.chunk_index]
         lo, hi = max(ref.start_pos, c.actual_start), min(ref.end_pos, c.actual_end)
         sel = ((chunk_of == ref.chunk_index) & (positions >= lo) & (positions < hi)).flatten().nonzero().flatten()
@@ -133,5 +136,5 @@ def plan_media_splice(
     runs = []
     for a, b in zip(starts, starts[1:] + [flats.numel()]):
         first = int(row_in_ref[a])
-        runs.append(Run(int(sp_row[a]), int(slot[a]), rows_of(refs[int(ref_id[a])])[first : first + b - a]))
+        runs.append(Run(int(sp_row[a]), int(slot[a]), ref_rows[int(ref_id[a])][first : first + b - a]))
     return SplicePlan(height, lookup, is_img, runs)
