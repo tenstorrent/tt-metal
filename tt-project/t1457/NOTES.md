@@ -196,3 +196,21 @@ New land head: 297e7379abb5fa9e4d31004895664834fcf8151a (branch `ttp/t1456-flash
    - Exit 5 (`ttp push` refused): quote its lines; ask for wake tier standard with `retry_after_s` 0.
 2. Never `git push`, never edit the change, never push ddc859a8060c. No follow-up for the lean cuts, the unused
    time_embedder or the device case that does not fit one 600 s job (one queued task holds all four).
+
+## Run 5634, 2026-12-08 09:35 EST: the push of 08:25 EST died, the restart is folded into the wait
+
+- The push (marker `tt-project/state/pushes/t1457-20261208-132548-2542373.json`) ended exit 1 at 09:10 EST:
+  `ttp push: TypeError: for_command() takes 2 positional arguments but 3 were given`. The harness library
+  (`~/.tt-project/lib/current`) moved to 0.2.2065 at 09:01 EST under the running push. It had the lock, had rebased
+  the land branch and had waited 1801 s at the host load gate. No check ran. A harness fault, not a finding.
+- It left `ttp/t1456-flash-land` at 71319025351c on 15bb9b9ec960: the same six patches as the reviewed
+  297e7379abb5 (`git range-diff 9ef37adb150f..297e7379abb5 15bb9b9ec960..71319025351c`: all `=`). 15bb9b9ec960
+  (ErosMax colour hold) touches other hunks of `pipeline_minimax_h3.py` and no Flash path. The verdict stands: pass.
+- Coordinator update of 09:15 EST: start the push again only once task 1476's proof file
+  `/home/smarton/fasth3/data/t1476/spill-proved` exists (push checks then run on yyz2-d26u02). It did not appear in
+  15 minutes, so nothing was changed.
+- The wait: `spill-probe.sh` (proof file, or the deadline 11:32 EST), then `restart-push.sh` (puts the clean land
+  branch back on 297e7379abb5 if it is still on 71319025351c, then `push.sh` with run 5634's folder, where the
+  lane file lies unedited), then `push-probe.sh`, then run 5602's `after-push.sh` (the notes and the done hand-off).
+- A wake means one of these failed: read `restart-push.sh`'s exit (7 no proof by the deadline, 2 land worktree moved,
+  5 or 75 from `push.sh`) or the new push's log, and judge. Never `git push`, never edit the change.
