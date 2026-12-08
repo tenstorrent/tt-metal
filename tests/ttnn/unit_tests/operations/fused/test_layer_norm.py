@@ -1098,3 +1098,78 @@ def test_layer_norm_output_dtype_rejects_integer(device, expect_error):
     input_tensor = ttnn.from_torch(torch.rand((32, 64), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "Output dtype must be FLOAT32, BFLOAT16, BFLOAT8_B or an MX format"):
         ttnn.layer_norm(input_tensor, dtype=ttnn.uint32)
+
+
+@run_for_wormhole_b0_or_blackhole()
+@pytest.mark.parametrize(
+    "shape, has_weight, has_bias, has_residual, offset",
+    [
+        ((1, 1, 64, 17), False, False, False, 0.0),
+        ((1, 1, 64, 32), False, False, False, 0.0),
+        ((1, 1, 128, 256), False, False, False, 1.5),
+        ((1, 1, 128, 256), True, True, False, 1.5),
+        ((1, 1, 128, 256), True, False, False, 0.0),
+        ((1, 1, 128, 256), False, True, False, 0.0),
+        ((1, 1, 128, 256), True, True, True, 50.0),
+        ((1, 1, 64, 512), False, False, False, 100.0),
+        ((1, 1, 64, 4096), False, False, False, 1.5),
+        ((1, 1, 64, 4096), True, True, False, 1.5),
+        ((1, 1, 64, 4096), True, True, True, 1.5),
+    ],
+)
+def test_layer_norm_welford_true_fp32_accuracy(device, shape, has_weight, has_bias, has_residual, offset):
+    """Interleaved FP32 Welford layernorm maintains full IEEE-754 FP32 accuracy (no TF32 truncation)."""
+    torch.manual_seed(0)
+    w = shape[-1]
+    eps = 1e-5
+    torch_input = torch.randn(shape, dtype=torch.float32) * 3.0 + offset
+    torch_residual = torch.randn(shape, dtype=torch.float32) * 0.5 if has_residual else None
+    torch_weight = (torch.randn((w,), dtype=torch.float32) * 0.5 + 1.0) if has_weight else None
+    torch_bias = (torch.randn((w,), dtype=torch.float32) * 0.5) if has_bias else None
+
+    ref_in = torch_input.double() + (torch_residual.double() if has_residual else 0.0)
+    expected = torch.nn.functional.layer_norm(
+        ref_in,
+        normalized_shape=[w],
+        weight=torch_weight.double() if has_weight else None,
+        bias=torch_bias.double() if has_bias else None,
+        eps=eps,
+    ).float()
+
+    tt_in = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_res = (
+        ttnn.from_torch(torch_residual, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        if has_residual
+        else None
+    )
+    tt_w = (
+        ttnn.from_torch(torch_weight, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        if has_weight
+        else None
+    )
+    tt_b = (
+        ttnn.from_torch(torch_bias, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        if has_bias
+        else None
+    )
+    fp32_cfg = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    output = ttnn.layer_norm(
+        tt_in,
+        epsilon=eps,
+        weight=tt_w,
+        bias=tt_b,
+        residual_input_tensor=tt_res,
+        program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=True),
+        compute_kernel_config=fp32_cfg,
+        recip_tensor=create_recip_tensor(device, w, True),
+    )
+    actual = ttnn.to_torch(output).float()
+    rel_l2 = (torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())).item()
+    max_abs = (actual - expected).abs().max().item()
+    assert rel_l2 < 2e-6, f"shape={shape} offset={offset}: rel_l2={rel_l2:.3e} >= 2e-6 (max_abs={max_abs:.3e})"
+    assert max_abs < 2e-5, f"shape={shape} offset={offset}: max_abs={max_abs:.3e} >= 2e-5 (rel_l2={rel_l2:.3e})"
