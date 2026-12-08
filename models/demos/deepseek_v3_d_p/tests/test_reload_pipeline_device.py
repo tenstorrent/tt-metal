@@ -5,8 +5,10 @@
 
 * E2 on device: tensors read off the mesh, dumped and loaded back land on the same chips with the same bits, for a
   bf16 TILE activation, uint32 ROW_MAJOR indices and an fp8_e4m3 ROW_MAJOR KV record holding every byte pattern the reload can rebuild (a record holding an fp8
-  subnormal or 0xFF byte is refused on reload: the host test), each with different values on every chip and a replicated topology label for the tails (the
+  subnormal or 0xFF byte is refused at the dump and on reload: the host tests), each with different values on every chip and a replicated topology label for the tails (the
   runtime's placeholders are made ReplicateTensorToMesh, and dump_tensor would refuse or collapse such a tensor).
+* The stage teardown (AdapterStageBuilder, which the synthetic builder subclasses): a build and teardown returns
+  DRAM to its pre-build view.
 * I1 / E1 (needs the runtime's boundary tails as a list, tt_metal_tracker-5nmd.2.7; skipped before it merges): a
   reduced synthetic stack run through the reload driver split into stages equals the undivided stack bit for bit,
   and every stage's teardown returns DRAM to its pre-build state.
@@ -130,24 +132,42 @@ def _runtime_has_tail_list():
     return hasattr(TtPrefillRuntime, "inbound_tails") and hasattr(TtPrefillRuntime, "outbound_tail_tensors")
 
 
-class SyntheticStageBuilder:
-    """Stages of a reduced synthetic GLM-5.3-shaped stack, built as TtPrefillRuntime directly (the runner's adapter
-    path refuses ML4 until its start-up lands). The state dict is the same for every split."""
+class SyntheticStageBuilder(R.AdapterStageBuilder):
+    """Stages of a reduced synthetic GLM-5.3-shaped stack, constructed as TtPrefillRuntime directly (no checkpoint
+    behind the adapter path); build, release and teardown are AdapterStageBuilder's, the ones a real run uses. The
+    state dict is the same for every split."""
 
     def __init__(self, mesh_device, config, model_cfg, state_dict, topology, dram_log):
-        self.mesh_device, self.mesh_shape, self.chunk_size = mesh_device, tuple(mesh_device.shape), CHUNK
-        self.config, self.model_cfg, self.state_dict, self.topology = config, model_cfg, state_dict, topology
-        self.dram_log = dram_log
+        from models.demos.common.prefill.adapter import PrefillRunParams
 
-    def build(self, stage):
+        params = PrefillRunParams(
+            mesh_shape=tuple(mesh_device.shape),
+            num_layers=NUM_LAYERS,
+            first_layer_idx=0,
+            is_first_rank=True,
+            is_last_rank=False,
+            max_seq_len=CACHE_SEQ,
+            chunk_size=CHUNK,
+            num_users=2,
+            capacity_factor=8,
+            num_links=1,
+            gate_mode_name="GPT_DEVICE",
+            kv_only_last_layer=False,
+            weight_cache_path=None,
+            tp_shard_kv=True,
+            use_trace=False,
+        )
+        super().__init__(None, mesh_device, config, params, dram_log=dram_log)
+        self.model_cfg, self.state_dict, self.topology = model_cfg, state_dict, topology
+
+    def construct(self, params):
         from models.demos.deepseek_v3_d_p.tests.test_kv_sharing_pipeline import _caches
         from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
         from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
-        self.dram_log(f"before build {stage.index}", R.dram_view(self.mesh_device))
         cfg = TtPrefillRuntimeConfig(
-            num_layers=stage.num_layers,
+            num_layers=params.num_layers,
             max_seq_len=CACHE_SEQ,
             mesh_shape=self.mesh_shape,
             chunk_size=CHUNK,
@@ -160,31 +180,76 @@ class SyntheticStageBuilder:
             sparse_kv_cache_format=MlaKvCacheFormat.SCALED_FP8,
             use_trace=False,
             tp_shard_kv=True,
-            first_layer_idx=stage.first_layer,
-            is_first_rank=stage.is_first,
+            first_layer_idx=params.first_layer_idx,
+            is_first_rank=params.is_first_rank,
             is_last_rank=False,
         )
+        first, end = params.first_layer_idx, params.first_layer_idx + params.num_layers
         layers = {
             "embed_weight": self.state_dict["embed_weight"],
-            "layers": [dict(l) for l in self.state_dict["layers"][stage.first_layer : stage.end]],
+            "layers": [dict(l) for l in self.state_dict["layers"][first:end]],
         }
-        runtime = TtPrefillRuntime(self.mesh_device, self.config, layers, cfg)
-        caches = MlaKvCaches(*_caches(self.config, self.mesh_device, stage.num_layers, runtime.config.cache_num_users))
-        runtime.compile(caches)
+        runtime = TtPrefillRuntime(self.mesh_device, self.hf_config, layers, cfg)
+        caches = MlaKvCaches(
+            *_caches(self.hf_config, self.mesh_device, params.num_layers, runtime.config.cache_num_users)
+        )
         return runtime, caches
 
-    def release_forward_outputs(self, runtime, activation, tails):
-        for t in [activation, *tails]:
-            ttnn.deallocate(t)
 
-    def teardown(self, runtime, kv_caches):
-        import gc
+def _synthetic_builder(mesh_device, device_params, views):
+    from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
+    from models.demos.deepseek_v3_d_p.tests.test_kv_sharing_pipeline import _config, _DenseGLM53Config
+    from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
-        runtime.release_trace()
-        ttnn.synchronize_device(self.mesh_device)
-        del runtime, kv_caches
-        gc.collect()
-        self.dram_log("after teardown", R.dram_view(self.mesh_device))
+    config = _config()
+    state_dict = glm_random_transformer_state_dict(config, _DenseGLM53Config, NUM_LAYERS)
+    builder = SyntheticStageBuilder(
+        mesh_device,
+        config,
+        _DenseGLM53Config,
+        state_dict,
+        per_axis_topology(device_params["fabric_config"]),
+        lambda what, v: views.append((what, v)),
+    )
+    return builder, config
+
+
+def _assert_no_leak(views, stages: int):
+    """Every teardown returns DRAM to the state before that stage's build."""
+    befores = [v for w, v in views if w.endswith("before build")]
+    afters = [v for w, v in views if w.endswith("torn down")]
+    assert len(befores) == len(afters) == stages, [w for w, _ in views]
+    for b, a in zip(befores, afters):
+        logger.info(
+            f"[reload] DRAM allocated/bank before build {b['allocated_per_bank']} after teardown {a['allocated_per_bank']}"
+        )
+        assert a["allocated_per_bank"] == b["allocated_per_bank"], "a stage teardown left DRAM allocated"
+
+
+@pytest.mark.parametrize(
+    "mesh_device,device_params",
+    [
+        pytest.param(
+            MESH,
+            DEVICE_PARAMS,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH, topology="mesh-4x4"),
+            id="4x4",
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 tray half")
+@pytest.mark.timeout(0)
+def test_stage_teardown_returns_dram(mesh_device, device_params):
+    """AdapterStageBuilder's build (compile included) and teardown, the path every reload stage takes, twice over
+    the same stages: each teardown leaves the DRAM view it found before the build."""
+    views = []
+    builder, _ = _synthetic_builder(mesh_device, device_params, views)
+    for stage in (R.StageSpec(0, 0, SPLIT[0]), R.StageSpec(1, SPLIT[0], SPLIT[1]), R.StageSpec(0, 0, SPLIT[0])):
+        runtime, kv = builder.build(stage)
+        builder.teardown(runtime, kv)
+        del runtime, kv
+    _assert_no_leak(views, 3)
 
 
 @pytest.mark.parametrize(
@@ -204,21 +269,8 @@ class SyntheticStageBuilder:
 def test_reload_split_matches_undivided(mesh_device, device_params, tmp_path):
     if not _runtime_has_tail_list():
         pytest.skip("needs the runtime's boundary tails as a list (tt_metal_tracker-5nmd.2.7)")
-    from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
-    from models.demos.deepseek_v3_d_p.tests.test_kv_sharing_pipeline import _config, _DenseGLM53Config
-    from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-
-    config = _config()
-    state_dict = glm_random_transformer_state_dict(config, _DenseGLM53Config, NUM_LAYERS)
     views = []
-    builder = SyntheticStageBuilder(
-        mesh_device,
-        config,
-        _DenseGLM53Config,
-        state_dict,
-        per_axis_topology(device_params["fabric_config"]),
-        lambda what, v: views.append((what, v)),
-    )
+    builder, config = _synthetic_builder(mesh_device, device_params, views)
     ids = {
         u: torch.randint(0, config.vocab_size, (CACHE_SEQ,), generator=torch.Generator().manual_seed(7 + u)).tolist()
         for u in range(2)
@@ -238,11 +290,4 @@ def test_reload_split_matches_undivided(mesh_device, device_params, tmp_path):
     for f, (a, b) in enumerate(zip(whole, split)):
         for c, (x, y) in enumerate(zip(_per_chip_torch(a.activation), _per_chip_torch(b.activation))):
             assert torch.equal(_bits(x), _bits(y)), f"forward {f} chip {c}: split != undivided"
-    # leak check: every teardown returns DRAM to the state before that stage's build
-    befores = [v for w, v in views if w.startswith("before build")]
-    afters = [v for w, v in views if w == "after teardown"]
-    for b, a in zip(befores, afters):
-        logger.info(
-            f"[reload] DRAM allocated/bank before build {b['allocated_per_bank']} after teardown {a['allocated_per_bank']}"
-        )
-        assert a["allocated_per_bank"] == b["allocated_per_bank"], "a stage teardown left DRAM allocated"
+    _assert_no_leak(views, 1 + len(SPLIT))

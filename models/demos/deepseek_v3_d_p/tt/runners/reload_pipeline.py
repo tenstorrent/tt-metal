@@ -436,8 +436,10 @@ def dram_view(mesh_device) -> dict:
 class AdapterStageBuilder:
     """Builds a stage as the runner builds a rank (adapter.build_runtime, allocate_kv_cache, compile, capture when
     traced) from ``params`` with the stage's layer range, always as a non-last rank so the last stage returns its
-    hidden state. Tears it down by releasing its traces and dropping every reference; ``dram_log`` gets the DRAM
-    view after every build and teardown (a teardown that does not return to the pre-build view leaks)."""
+    hidden state. Tears it down as the runner does (release_trace, which also releases the captures) and drops every
+    reference. ``dram_log(what, view)`` gets the DRAM view before and after every build and after every teardown:
+    a teardown that does not return to the stage's pre-build view leaks. A test builder overrides ``construct``
+    only, so it runs this build, release and teardown."""
 
     def __init__(self, adapter, mesh_device, hf_config, params, *, dram_log: Optional[Callable] = None) -> None:
         self.adapter = adapter
@@ -458,12 +460,19 @@ class AdapterStageBuilder:
             kv_only_last_layer=False,
         )
 
-    def build(self, stage: StageSpec) -> tuple:
-        params = self.stage_params(stage)
+    def construct(self, params) -> tuple:
+        """The stage's runtime and KV caches, not compiled."""
         runtime = self.adapter.build_runtime(mesh_device=self.mesh_device, hf_config=self.hf_config, params=params)
         kv_caches = self.adapter.allocate_kv_cache(
             mesh_device=self.mesh_device, hf_config=self.hf_config, params=params
         )
+        return runtime, kv_caches
+
+    def build(self, stage: StageSpec) -> tuple:
+        self._stage = stage.index
+        self._log_dram(f"stage {stage.index} before build")
+        params = self.stage_params(stage)
+        runtime, kv_caches = self.construct(params)
         runtime.compile(kv_caches)
         if params.use_trace:
             runtime.capture_trace(kv_caches)
@@ -478,12 +487,11 @@ class AdapterStageBuilder:
             ttnn.deallocate(t)
 
     def teardown(self, runtime, kv_caches) -> None:
-        for release in ("release_captures", "release_trace"):
-            getattr(runtime, release, lambda: None)()
+        runtime.release_trace()
         ttnn.synchronize_device(self.mesh_device)
         del runtime, kv_caches
         gc.collect()
-        self._log_dram("stage torn down")
+        self._log_dram(f"stage {self._stage} torn down")
 
     def _log_dram(self, what: str) -> None:
         if self.dram_log is not None:
