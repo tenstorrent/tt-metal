@@ -169,7 +169,8 @@ def test_l4_one_chip(mesh_device):
             pt = _up(md, pt_h, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
             kv = _up(md, kv_h, ttnn.bfloat16, ttnn.TILE_LAYOUT)
             lat = _up(md, lat_h, ttnn.bfloat16, ttnn.TILE_LAYOUT)
-            for p0 in (8000, 70011, 524287, MAX_CTX - 64 - nq):
+            # the last base keeps every row below the table's end (users at +37 u: a row at or past MAX_CTX looks up a page past the table)
+            for p0 in (8000, 70011, 524287, MAX_CTX - 1 - 37 * (U - 1) - nq):
                 pos_h = torch.tensor([p0 + 37 * u + j for u in range(U) for j in range(nq)], dtype=torch.int32)
                 pos = _up(md, pos_h, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
                 for ratio, src in ((0, 2), (2, 2), (2, 14), (1, 20)):
