@@ -25,7 +25,6 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include "hostdevcommon/kernel_structs.h"  // tt::CBIndex
 
-#include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_fusion.hpp"  // RingSDPAFusedOpSignaler
 #include "ttnn/operations/ccl/ccl_common.hpp"                       // linearized index / neighbor / fwd-bwd config
 #include "ttnn/operations/ccl/common/host/mesh_ring_plan.hpp"
@@ -134,23 +133,10 @@ ProgramDescriptor build_ring_program_descriptor(
     const auto& cfg = args.program_config;
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
     const uint32_t KC = cfg.k_chunk_size / tt::constants::TILE_WIDTH;
-    const uint32_t HB = resolve_head_group(cfg, Hi);
     const uint32_t G = 1;
-    const uint32_t subblock_basis = HB;
-    // Step-E band reorder assumes no head streaming (all heads resident): stream_heads pads the band loop with
-    // phantom q-mcast bands that the reorder would perturb. HB == Hi means head_group_size was 0 or Hi.
-    TT_FATAL(HB == Hi, "indexer_score fused: head_group_size must be 0 or Hi (no head streaming) on the fused path");
 
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(q.device()->arch(), args.compute_kernel_config);
-    const uint32_t dst_size = fp32_dest_acc_en ? 4 : 8;
-    const uint32_t qk_subblock_h =
-        ttnn::prim::detail::determine_largest_subblock_size(subblock_basis, 1, dst_size).first;
-    TT_FATAL(
-        subblock_basis % qk_subblock_h == 0,
-        "head count {} not divisible by qk_subblock_h {}",
-        subblock_basis,
-        qk_subblock_h);
 
     // --- banded-product schedule (DSA: group_count = Sqt/QC), on a grid REDUCED to leave AG worker columns. ---
     const auto phys_grid = q.device()->compute_with_storage_grid_size();
@@ -202,14 +188,6 @@ ProgramDescriptor build_ring_program_descriptor(
             shard = transport_to_tensor_rank(args, shard);
         }
     }
-    // Only the largest lane count is needed on the host; kernels reconstruct physical starts.
-    const indexer_ring_schedule::Geometry schedule_geometry{
-        ring_size, units_per_shard, sll_t, KC, num_blocks, cols_used};
-    uint32_t max_bands = 0;
-    for (uint32_t lane = 0; lane < num_blocks * cols_used; ++lane) {
-        max_bands = std::max(max_bands, indexer_ring_schedule::band_count(schedule_geometry, lane));
-    }
-
     const CoreRange core_rect(CoreCoord{0, 0}, CoreCoord{cols_used - 1, rows_used - 1});
     const CoreRangeSet core_ranges(core_rect);
 
@@ -239,19 +217,14 @@ ProgramDescriptor build_ring_program_descriptor(
     const uint32_t q_valid_sem = q_mcast_on ? push_sem(1) : 0;
 
     const uint32_t bf16_tile = tt::tile_size(tt::DataFormat::Float16_b);
-    const uint32_t fp32_tile = tt::tile_size(tt::DataFormat::Float32);
     const bool q_is_bfp8 = q.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
     const bool k_is_bfp8 = k.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
     const tt::DataFormat q_fmt = q_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
     const tt::DataFormat k_fmt = k_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
     const uint32_t q_tile = tt::tile_size(q_fmt);
     const uint32_t k_tile = tt::tile_size(k_fmt);
-    const tt::DataFormat acc_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    const uint32_t acc_tile = fp32_dest_acc_en ? fp32_tile : bf16_tile;
-    // Provably false under the HB==Hi guard above; kept so the CB sizing below mirrors the classic factory.
-    const bool stream_heads = HB < Hi;
 
-    // CB allocation (DSA: no fuse_single, no block-pool). Slot order == CbArg; index continuous from c_0.
+    // CB allocation (DSA: relu, no block-pool). Slot order == CbArg; index continuous from c_0.
     std::array<uint32_t, num_cb_args> cb_id{};
     uint32_t next_cb_index = tt::CBIndex::c_0;
     auto make_cb = [&](uint32_t slot, uint32_t ntiles, tt::DataFormat fmt, uint32_t tile_bytes) {
@@ -263,38 +236,21 @@ ProgramDescriptor build_ring_program_descriptor(
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = static_cast<uint8_t>(idx), .data_format = fmt, .page_size = tile_bytes}}}});
     };
-    // cb_qk buffers a batch of relu(q.kT) tiles so compute runs the batch's matmuls then mul+accumulates,
-    // hoisting the matmul<->eltwise reinit out of the per-head loop (shared with the classic factory).
-    const auto [qk_batch_heads, qk_col_batch] = dsa_qk_batching(subblock_basis, QC, KC, stream_heads);
-    const PackerGate packer_gate = packer_gate_for(
-        {true /*apply_relu*/,
-         stream_heads,
-         qk_col_batch,
-         qk_batch_heads,
-         QC,
-         KC,
-         HB,
-         Dt,
-         dst_size,
-         acc_tile,
-         bf16_tile});
-
-    make_cb(cb_q_arg, (stream_heads ? 2 : 1) * HB * QC * Dt, q_fmt, q_tile);
+    // All heads stay resident: the gate is folded into a bf16 copy of q (cb_q_gated) once per group.
+    const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
+    make_cb(cb_q_arg, Hi * QC * Dt, q_fmt, q_tile);
     make_cb(cb_k_arg, 2 * KC * Dt, k_fmt, k_tile);
-    // Packer gate: one extra tile carries the reader's per-(q row, head) gate sign masks.
-    make_cb(cb_w_arg, Hi * QC + (packer_gate.enabled ? 1 : 0), tt::DataFormat::Float16_b, bf16_tile);
+    // One extra tile carries the reader's per-(q row, head) gate sign masks.
+    make_cb(cb_w_arg, Hi * QC + 1, tt::DataFormat::Float16_b, bf16_tile);
     make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);
-    // cb_qk: the packer gate's positive/negative-row sums (2 * KC), else the batched relu(q.kT) strip for
-    // the gate-mul phase.
-    make_cb(cb_qk_arg, packer_gate.enabled ? 2 * KC : qk_col_batch * qk_batch_heads, acc_fmt, acc_tile);
+    // The positive-w-row and negative-w-row sums of one q row.
+    make_cb(cb_qk_arg, 2 * KC, tt::DataFormat::Float16_b, bf16_tile);
     // cb_out_strip holds the untilized output, double-buffered (2*KC; no block-pool on the DSA path).
     make_cb(cb_out_strip_arg, 2 * KC, tt::DataFormat::Float16_b, bf16_tile);
     // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
     // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
-    make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
-    if (packer_gate.enabled) {
-        make_cb(cb_q_gated_arg, HB * QC * Dt, tt::DataFormat::Float16_b, bf16_tile);
-    }
+    make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), tt::DataFormat::Float16_b, bf16_tile);
+    make_cb(cb_q_gated_arg, Hi * QC * Dt, tt::DataFormat::Float16_b, bf16_tile);
 
     // The reader publishes one copy of the derived geometry to each single-consumer mailbox. Allocate these
     // after the shared CB slots so the classic factory's indices remain unchanged.
@@ -399,7 +355,6 @@ ProgramDescriptor build_ring_program_descriptor(
         Dt,
         QC,
         KC,
-        HB,
         G,
         /*block_tiles=*/0u,
         args.key_compression_ratio,
@@ -421,8 +376,6 @@ ProgramDescriptor build_ring_program_descriptor(
     reader_ct.push_back(q_send_sem);
     reader_ct.push_back(q_recv_sem);
     reader_ct.push_back(q_valid_sem);
-    reader_ct.push_back(0u);  // fuse_single off (DSA)
-    reader_ct.push_back(0u);  // fused_stream_k off
     reader_ct.push_back(0u);  // synthesize_gate off (reads real weights)
     reader_ct.push_back(0u);  // gate_scale_bits (unused)
     // Block-cyclic (per-SP-shard) K layout, passed as 5 compile-time-constexpr args to match the non-fused
@@ -515,19 +468,12 @@ ProgramDescriptor build_ring_program_descriptor(
         .append_to(writer_ct);
 
     std::vector<uint32_t> compute_ct = common_ct;
-    compute_ct.push_back(qk_subblock_h);
-    compute_ct.push_back(qk_batch_heads);
-    compute_ct.push_back(qk_col_batch);
-    compute_ct.push_back(1u);                  // apply_relu (DSA)
-    compute_ct.push_back(0u);                  // fuse_single off
-    compute_ct.push_back(0u);                  // fused_stream_k off
     compute_ct.push_back(1u);                  // fused_ring on
     compute_ct.push_back(block_cyclic_ct[0]);  // shard-major physical -> logical causal mapping
     compute_ct.push_back(block_cyclic_ct[1]);
     compute_ct.push_back(block_cyclic_ct[2]);  // logical key stripe count (SP * TP for TP-sharded KV)
     compute_ct.push_back(ring_size);           // physical SP shard count
-    // Metadata flag and reader-to-compute mailbox, after main's shard block. #55617 added the logical
-    // stripe count ahead of the physical SP size, so compute reads these at +11/+12 (was +10/+11).
+    // Metadata flag and reader-to-compute mailbox.
     compute_ct.push_back(has_meta ? 1u : 0u);
     compute_ct.push_back(has_meta ? cb_meta_derived : 0u);
 
@@ -558,12 +504,11 @@ ProgramDescriptor build_ring_program_descriptor(
         {"schedule_blocks", num_blocks},
         {"schedule_group_rows", group_rows},
         {"schedule_groups", num_groups},
-        {"schedule_max_bands", max_bands},
         {"schedule_ring_size", ring_size},
         {"schedule_units", units_per_shard},
         {"schedule_cols", cols_used},
-        {"packer_gate", packer_gate.enabled ? 1u : 0u},
-        {"packer_gate_cols", packer_gate.cols}};
+        {"apply_relu", 1u},
+        {"k_cols_per_pass", k_cols_per_pass}};
     reader_kernel.named_compile_time_args = schedule_args;
     writer_kernel.named_compile_time_args = schedule_args;
     compute_kernel.named_compile_time_args = schedule_args;

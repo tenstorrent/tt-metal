@@ -20,18 +20,11 @@
 namespace ttnn::operations::experimental::indexer_score {
 
 // Work-unit knobs (elements, tile-aligned; SDPAProgramConfig analogue).
-// One unit = q_chunk rows x k_chunk keys; heads stream in head_group blocks.
+// One unit = q_chunk rows x k_chunk keys, all heads resident.
 struct IndexerScoreProgramConfig {
     std::size_t q_chunk_size = 32;
     std::size_t k_chunk_size = 32;
-    std::size_t head_group_size = 1;  // heads resident at once; 1 always fits L1, raise for perf (0 = all)
 };
-
-// Resolve head_group_size to a concrete head count (0 = all Hi). Single-sourced so validate and the
-// factory can't drift on the "0 = all" contract.
-inline uint32_t resolve_head_group(const IndexerScoreProgramConfig& cfg, uint32_t Hi) {
-    return cfg.head_group_size == 0 ? Hi : static_cast<uint32_t>(cfg.head_group_size);
-}
 
 // Shared type (sp, chunk_local) with sparse_sdpa / sparse_sdpa_msa — see block_cyclic_layout.hpp; the
 // indexer reader reads K in logical order via this invP (reader_indexer_score.cpp).
@@ -88,12 +81,11 @@ struct operation_attributes_t {
     std::optional<uint32_t> tp_axis() const {
         return seq_shard_axes.size() >= 2 ? std::optional<uint32_t>(seq_shard_axes[1]) : std::nullopt;
     }
-    // ReLU on each per-head q.kT before the gate-mul. true = DSA/GLM (relu(q.k)*w); false = raw dot (M3 MSA).
-    // Compile-time, so the true path is byte-identical to before.
+    // ReLU on each per-head q.kT before the gate. true = DSA/GLM (relu(q.k)*w); false = raw dot (M3 MSA).
+    // Compile-time.
     bool apply_relu{true};
     // Output groups. 1 = sum ALL Hi heads -> [B,1,Sq,T] (DSA/GLM). G>1 = partition into G groups of Hi/G,
-    // sum within each -> [B,G,Sq,T] (M3 per-GQA-group). Compile-time (G==1 byte-identical). G>1 needs all
-    // heads resident (head_group_size 0 or Hi) and the full-strip path (k_chunk_size>=64).
+    // sum within each -> [B,G,Sq,T] (M3 per-GQA-group). Compile-time.
     uint32_t num_groups{1};
     // Block-max-pool width in keys. 0 = no pooling -> [B,G,Sq,T]. >0 = max over each block -> [B,G,Sq,T/bs]
     // (M3 block selection). Compile-time (block_tiles = block_size/TILE_WIDTH; bs==0 byte-identical). >0 needs

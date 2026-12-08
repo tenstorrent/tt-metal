@@ -23,7 +23,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.compressor import TtCSACompressor, rope_table_tokens
-from models.demos.deepseek_v3_d_p.tt.mla.mla_config import get_indexer_key_chunk, get_matmul_config
+from models.demos.deepseek_v3_d_p.tt.mla.mla_config import get_indexer_key_chunk, get_indexer_q_chunk, get_matmul_config
 from models.demos.deepseek_v3_d_p.tt.mla.rope import interleaved_perm_matrix
 from models.demos.deepseek_v3_d_p.tt.mla.utils import l1_if_fits
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
@@ -1001,19 +1001,18 @@ class TtIndexerBase:
             )
         # Q and gate weights now have the same TP×SP query ownership. Scoring still uses the original
         # full-SP cache geometry below; only the input query count and its TP sub-offset are smaller.
-        qc = (64 if sq_local % 64 == 0 else 32) if tpsp else 64
+        qc = get_indexer_q_chunk(a.index_n_heads, (64 if sq_local % 64 == 0 else 32) if tpsp else 64)
 
         # Causality is fused inside indexer_score (future columns -> -inf from chunk_start_idx), so no triu
-        # mask here. All H_idx heads are resident on-chip (wq_b replicated), so head_group_size=0 reads the
-        # key cache ONCE — but that needs L1 headroom, so k_chunk is bounded by resident head count
-        # (DSA_INDEXER_CONFIG, measured per model: DeepSeek@64h=64, GLM@32h=320).
+        # mask here. All H_idx heads are resident on-chip (wq_b replicated), so the key cache is read ONCE --
+        # but that needs L1 headroom, so the chunks are bounded by resident head count (DSA_INDEXER_CONFIG).
         k_chunk = get_indexer_key_chunk(a.index_n_heads)
         # k_chunk_size feeds the HASHED program config, so it must not vary per chunk (a per-chunk value
         # would compile a new program per chunk and defeat trace reuse). min(k_chunk, glob) is chunk-invariant
         # for a fixed config -- glob = seq_len*sp is the same on every chunk -- and keeps short-chunk configs
         # (e.g. 256-token GLM unit tests, where the op rejects k_chunk_size > T) working. The valid extent
         # travels in the hash-excluded kv_len.
-        cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=qc, k_chunk_size=min(k_chunk, glob), head_group_size=0)
+        cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=qc, k_chunk_size=min(k_chunk, glob))
         # TP×SP-sharded queries: each chip scores its S/(sp*tp) rows while the fused ring gathers the
         # remote block-cyclic K slabs into a shared persistent full-T buffer, overlapping gather and compute.
         #
@@ -1690,12 +1689,12 @@ class TtCsaIndexer(TtIndexerBase):
             q_chunk = 64 if sq_local % 64 == 0 else 32
         else:
             q_chunk = 64
+        q_chunk = get_indexer_q_chunk(self.index_args.index_n_heads, q_chunk)
         key_chunk = get_indexer_key_chunk(self.index_args.index_n_heads)
         chunk_keys = seq_len * self.sp_factor // self.compress_rate
         program_config = ttnn.IndexerScoreProgramConfig(
             q_chunk_size=q_chunk,
             k_chunk_size=min(key_chunk, chunk_keys),
-            head_group_size=0,
         )
         gathered_k = self.tt_ccl.get_indexer_ring_k_buffer(local_k=index_kv_cache, sp_axis=self.sp_axis)
         logits = ttnn.experimental.ring_indexer_score_dsa(

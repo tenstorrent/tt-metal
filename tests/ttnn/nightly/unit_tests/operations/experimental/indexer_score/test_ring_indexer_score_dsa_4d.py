@@ -290,7 +290,7 @@ def test_indexer_score_sp1_tp4_seq_subshard(mesh_device):
         "seq_shard_axes": [0, 1],
         "block_cyclic_sp_axis": 0,
         "block_cyclic_chunk_local": chunk,
-        "program_config": ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0),
+        "program_config": ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64),
     }
 
     out = ttnn.experimental.indexer_score_dsa(q_dev, k_dev, w_dev, chunk_start_idx=chunk_start, **kwargs)
@@ -328,7 +328,7 @@ def test_indexer_score_sp2_tp2_seq_subshard_rotated(mesh_device):
         seq_shard_axes=[0, 1],
         block_cyclic_sp_axis=0,
         block_cyclic_chunk_local=chunk // sp,
-        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64, head_group_size=0),
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64),
     )
     shards = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(out.cpu())]
     per_sp = [torch.cat(shards[r * 2 : (r + 1) * 2], dim=2) for r in range(sp)]
@@ -349,7 +349,7 @@ def test_indexer_score_qb_straddle(mesh_device, case_id, heads):
     q_dev = _to_mesh(mesh_device, q_g, ttnn.bfloat16, shard)
     w_dev = to_device(w_g, mesh_device, mesh_mapper=shard)
     k_dev = _to_mesh(mesh_device, k_bc, ttnn.bfloat8_b, ttnn.ReplicateTensorToMesh(mesh_device))
-    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=128, head_group_size=0)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=128)
 
     def run(chunk_start):
         out = ttnn.experimental.indexer_score_dsa(
@@ -422,7 +422,7 @@ def test_indexer_score_qb_msa_block_cyclic_straddle(mesh_device):
         block_size=block_size,
         block_cyclic_sp_axis=0,
         block_cyclic_chunk_local=ST_CHUNK // sp,
-        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0),
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024),
     )
     out_t = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=mesh_shape, dims=(2, 1)))
     ref = _straddle_msa_pooled_ref(q_g, k_nat, sp, ST_CHUNK, ST_CS, ST_MSA_T, M3_QB_SCALE, block_size)
@@ -532,7 +532,7 @@ def test_indexer_score_ring4_true_ring_bfp8_bank_owned_reference_cache_hit(heads
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
-        program_config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=320, head_group_size=0)
+        program_config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=320)
 
         def _score(kv_len):
             chunk_start = kv_len - chunk_global
@@ -645,7 +645,6 @@ def test_indexer_score_ring4_small_capacity_has_no_empty_lane_deadlock():
             program_config=ttnn.IndexerScoreProgramConfig(
                 q_chunk_size=32,
                 k_chunk_size=320,
-                head_group_size=0,
             ),
         )
         ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
@@ -785,7 +784,6 @@ def _run_sptp_tp_sharded_score(
         program_config=ttnn.IndexerScoreProgramConfig(
             q_chunk_size=32,
             k_chunk_size=K_CHUNK_SPTP,
-            head_group_size=0,
         ),
     )
 

@@ -19,7 +19,6 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include "hostdevcommon/kernel_structs.h"  // tt::CBIndex
 
-#include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"  // get_linearized_index_from_physical_coord
 #include "kernels/indexer_score_runtime_args.hpp"
 #include "indexer_score_host_common.hpp"         // shared causal geometry / device index / persistent-cache args
@@ -43,7 +42,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const auto& w = tensors.weights;
 
     // Inputs and knobs are validated in IndexerScoreDeviceOperation::validate_on_program_cache_miss;
-    // here we only derive tile dims and the one build-specific (subblock) constraint.
+    // here we only derive tile dims.
     const uint32_t Hi = q.logical_shape()[1];
     const uint32_t Sq = q.logical_shape()[2];
     const uint32_t D = q.logical_shape()[3];
@@ -67,13 +66,8 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const auto& cfg = args.program_config;
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
     const uint32_t KC = cfg.k_chunk_size / tt::constants::TILE_WIDTH;
-    const uint32_t HB = resolve_head_group(cfg, Hi);
-
-    // num_groups: G==1 sums all heads (DSA/GLM); G>1 sums Hi/G heads per group into G planes (M3). The
-    // subblock height and cb_qk batch key off the per-plane width: HB when G==1, plane_heads when G>1.
+    // num_groups: G==1 sums all heads (DSA/GLM); G>1 sums Hi/G heads per group into G planes (M3).
     const uint32_t G = args.num_groups;
-    const uint32_t plane_heads = Hi / G;
-    const uint32_t subblock_basis = (G > 1) ? plane_heads : HB;
 
     // block-max-pool: 0 = off; >0 = max over each block_size-key block -> [.,.,Sq,T/block_size] (M3).
     // block_tiles k-tiles per block; a unit's KC tiles pool to blocks_per_unit block scores.
@@ -86,18 +80,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(q.device()->arch(), args.compute_kernel_config);
 
-    // qk matmul subblock: heads are output rows, k column is 1 tile wide, so only the subblock height matters.
-    const uint32_t dst_size = fp32_dest_acc_en ? 4 : 8;  // half-sync, as in sdpa_program_factory
-    const uint32_t qk_subblock_h =
-        ttnn::prim::detail::determine_largest_subblock_size(subblock_basis, 1, dst_size).first;
-    TT_FATAL(
-        subblock_basis % qk_subblock_h == 0,
-        "per-plane head count {} must be divisible by qk_subblock_h={}",
-        subblock_basis,
-        qk_subblock_h);
-
-    // QC/KC/HB are verbatim from the config (no auto-tune; caller owns the trade-off, oversized fails at
-    // CB allocation).
+    // QC/KC are verbatim from the config (no auto-tune; oversized fails at CB allocation).
 
     // ---- banded-product schedule -------------------------------------------------------------
     // groups -> rows (phase-stack when group_count > grid_y), bands -> columns (each owns a contiguous chunk).
@@ -121,12 +104,6 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // Phase-stack count: groups dealt round-robin onto the group_rows rows (1 when group_rows == group_count).
     const uint32_t num_groups = group_count / group_rows;
 
-    // Widest cell's band count: the streaming q-mcast pad target (the kernels pad each row to max_bands with
-    // q-only phantom bands so the rendezvous stays uniform). Widest block has ceil(band_count/num_blocks)
-    // bands; its widest column ceil(that/cols_used).
-    const uint32_t bands_in_widest_block = (band_count + num_blocks - 1) / num_blocks;
-    const uint32_t max_bands = (bands_in_widest_block + cols_used - 1) / cols_used;
-
     const CoreRange core_rect(CoreCoord{0, 0}, CoreCoord{cols_used - 1, rows_used - 1});
     const CoreRangeSet core_ranges(core_rect);
 
@@ -138,8 +115,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         }
     }
 
-    // k-mcast shares a block's band-chunk down its group_rows rows; q/w-mcast needs >1 column along a row
-    // (both HB-independent).
+    // k-mcast shares a block's band-chunk down its group_rows rows; q/w-mcast needs >1 column along a row.
     const uint32_t k_mcast_on = (group_rows > 1) ? 1u : 0u;
     const uint32_t q_mcast_on = (cols_used > 1) ? 1u : 0u;
 
@@ -153,19 +129,10 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const uint32_t q_valid_sem = q_mcast_on ? tt::tt_metal::CreateSemaphore(program, core_ranges, 1) : 0;
 
     const uint32_t bf16_tile = tt::tile_size(tt::DataFormat::Float16_b);
-    const uint32_t fp32_tile = tt::tile_size(tt::DataFormat::Float32);
 
     // q (srcB) and k (srcA) are matmul inputs; either may be bfp8_b to halve its footprint (w stays bf16).
     const bool q_is_bfp8 = q.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
     const bool k_is_bfp8 = k.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
-    // Fused single-head fast path: one head/plane, no ReLU, bf16 q -> the matmul writes the gated score
-    // straight to the accumulator (cb_qk sized to 1, cb_out_strip deepened). Composes with the multicast.
-    // bfp8 q is EXCLUDED: the in-place gate-fold (scale_q_by_w_inplace) re-packs gated q to bfp8 and the
-    // matmul then misreads it (PCC ~0, garbage magnitudes) -- bf16 q has no shared-exponent section so it is
-    // unaffected. bfp8 q therefore stays on the non-fused path (gate applied on the fp32 matmul output).
-    const bool fuse_single = (plane_heads == 1) && !args.apply_relu && !q_is_bfp8;
-    // Fused + mcast: K is one block -> wait whole chunk. Fused + no mcast: stream K in column sub-chunks.
-    const bool fused_stream_k = fuse_single && (k_mcast_on == 0) && (q_mcast_on == 0);
     const tt::DataFormat q_fmt = q_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
     const tt::DataFormat k_fmt = k_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
     const uint32_t q_tile = tt::tile_size(q_fmt);
@@ -184,13 +151,11 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
             tt::tt_metal::CircularBufferConfig(ntiles * tile_bytes, {{idx, fmt}}).set_page_size(idx, tile_bytes));
     };
 
-    const bool stream_heads = HB < Hi;
-
     // One-line schedule/mcast summary (per cache miss) for profiling.
     log_debug(
         tt::LogOp,
         "indexer_score schedule: G={} U={} grid={}x{} group_rows={} num_blocks={} rows_used={} cols_used={} "
-        "num_groups={} max_bands={} stream_heads={} k_mcast={} q_mcast={}",
+        "num_groups={} k_mcast={} q_mcast={}",
         group_count,
         band_count,
         grid_x,
@@ -200,43 +165,24 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         rows_used,
         cols_used,
         num_groups,
-        max_bands,
-        stream_heads ? 1 : 0,
         k_mcast_on,
         q_mcast_on);
 
-    // Allocate each CB by its CbArg slot; make_cb assigns the next continuous index.
-    make_cb(cb_q_arg, (stream_heads ? 2 : 1) * HB * QC * Dt, q_fmt, q_tile);
+    // Allocate each CB by its CbArg slot; make_cb assigns the next continuous index. All heads stay resident:
+    // the gate is folded into a bf16 copy of q (cb_q_gated) once per group.
+    const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
+    make_cb(cb_q_arg, Hi * QC * Dt, q_fmt, q_tile);
     make_cb(cb_k_arg, 2 * KC * Dt, k_fmt, k_tile);
-    const tt::DataFormat acc_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    const uint32_t acc_tile = fp32_dest_acc_en ? fp32_tile : bf16_tile;
-    // cb_qk buffers a batch of relu(q.kT) tiles so compute runs the batch's matmuls then mul+accumulates,
-    // hoisting the matmul<->eltwise reinit out of the per-head loop (shared with the fused factory).
-    const auto [qk_batch_heads, qk_col_batch] = dsa_qk_batching(subblock_basis, QC, KC, stream_heads);
-    const PackerGate packer_gate = packer_gate_for(
-        {args.apply_relu, stream_heads, qk_col_batch, qk_batch_heads, QC, KC, HB, Dt, dst_size, acc_tile, bf16_tile});
-    // Packer gate: one extra tile carries the reader's per-(q row, head) gate sign masks.
-    make_cb(cb_w_arg, Hi * QC + (packer_gate.enabled ? 1 : 0), tt::DataFormat::Float16_b, bf16_tile);
+    // relu: one extra tile carries the reader's per-(q row, head) gate sign masks.
+    make_cb(cb_w_arg, Hi * QC + (args.apply_relu ? 1 : 0), tt::DataFormat::Float16_b, bf16_tile);
     make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);
-    // G>1 reuses the full-strip path (the fallback is not wired for groups); only fires if plane_heads
-    // exceeds the batch cap (QC>1 with plane_heads>32).
-    TT_FATAL(
-        G == 1 || qk_col_batch > 1,
-        "num_groups {}>1 requires the full-strip path (got qk_col_batch=1; plane_heads {} likely > batch cap)",
-        G,
-        plane_heads);
-    // cb_qk stages the matmul output for the gate-mul phase; the fused path writes straight to the
-    // accumulator, so cb_qk is unused there (1 tile, L1 spent on a deeper cb_out_strip).
-    // The packer gate keeps only its 2 * KC signed-row sums there.
-    make_cb(
-        cb_qk_arg,
-        fuse_single ? 1u : (packer_gate.enabled ? 2 * KC : qk_col_batch * qk_batch_heads),
-        acc_fmt,
-        acc_tile);
-    // cb_out_strip holds the pooled/untilized output, normally double-buffered. The fused block-pool path
-    // deepens it to the whole unit's blocks so the pool and writer decouple (no 2-row-ring mutual stall).
-    const uint32_t out_strip_tiles =
-        (fuse_single && block_pool) ? (QC * blocks_per_unit) : 2 * (block_pool ? blocks_per_unit : KC);
+    if (args.apply_relu) {
+        // The positive-w-row and negative-w-row sums of one q row.
+        make_cb(cb_qk_arg, 2 * KC, tt::DataFormat::Float16_b, bf16_tile);
+    }
+    // cb_out_strip holds the pooled/untilized output: double-buffered rows, or with pooling a whole unit's
+    // blocks so the pool and writer decouple.
+    const uint32_t out_strip_tiles = block_pool ? std::max(2u, QC) * blocks_per_unit : 2 * KC;
     make_cb(cb_out_strip_arg, out_strip_tiles, tt::DataFormat::Float16_b, bf16_tile);
     // Block-max-pool scratch CBs (only when pooling): cb_scaler = one 1.0 reduce-MAX tile; cb_pool_scratch
     // = the writer's one-tile row-assembly buffer.
@@ -246,14 +192,12 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     }
     // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
     // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
-    make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
-    if (packer_gate.enabled) {
-        make_cb(cb_q_gated_arg, HB * QC * Dt, tt::DataFormat::Float16_b, bf16_tile);
-    }
+    make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), tt::DataFormat::Float16_b, bf16_tile);
+    make_cb(cb_q_gated_arg, Hi * QC * Dt, tt::DataFormat::Float16_b, bf16_tile);
 
     // Common dimensions (including compressed-key ratio), then CB indices. chunk_t stays a runtime arg.
     std::vector<uint32_t> common_ct = {
-        Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio, /*block maxima off*/ 0u, 0u};
+        Hi, Sqt, Tt, Dt, QC, KC, G, block_tiles, args.key_compression_ratio, /*block maxima off*/ 0u, 0u};
     common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
 
     // MSA synthesizes the constant gate in-kernel (no weights tensor / no fill op): the reader fills cb_w
@@ -278,9 +222,6 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     reader_ct.push_back(q_send_sem);
     reader_ct.push_back(q_recv_sem);
     reader_ct.push_back(q_valid_sem);
-    // Fused single-head: reader reads q+w FIRST (the matmul gate needs them), then streams k (when no mcast).
-    reader_ct.push_back(fuse_single ? 1u : 0u);
-    reader_ct.push_back(fused_stream_k ? 1u : 0u);        // fused: stream k (no mcast) vs whole mcast block
     reader_ct.push_back(args.synthesize_gate ? 1u : 0u);  // fill cb_w with gate_scale in L1 vs read DRAM
     reader_ct.push_back(gate_scale_bits);                 // bf16 pair, the in-kernel gate fill value
     // invP KEY remap: keyed on key_stripes()/key_stripe_chunk(), NOT block_cyclic->{sp, chunk_local} -- under KV
@@ -341,14 +282,6 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);  // block maxima off: placeholder accessor
 
     std::vector<uint32_t> compute_ct = common_ct;
-    compute_ct.push_back(qk_subblock_h);
-    compute_ct.push_back(qk_batch_heads);             // head tiles per matmul/mul phase chunk
-    compute_ct.push_back(qk_col_batch);               // k-columns batched per mode switch in the full-strip path
-    compute_ct.push_back(args.apply_relu ? 1u : 0u);  // 1 = relu(q.kT) (DSA/GLM), 0 = raw q.kT (M3)
-    // Fused single-head fast path: plane_heads==1, no ReLU, bf16 q (the gate is applied to q in place, so
-    // bfp8 q falls back). GLM/DSv32 and bfp8-q MSA fall back, byte-identical.
-    compute_ct.push_back(fuse_single ? 1u : 0u);
-    compute_ct.push_back(fused_stream_k ? 1u : 0u);  // fused: incremental k wait (stream) vs whole-chunk
     compute_ct.push_back(0u);                        // fused_ring off
     compute_ct.push_back(0u);                        // shard-major block-cyclic mapping off
     compute_ct.push_back(1u);                        // unused block-cyclic run width
@@ -361,12 +294,11 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         {"schedule_blocks", num_blocks},
         {"schedule_group_rows", group_rows},
         {"schedule_groups", num_groups},
-        {"schedule_max_bands", max_bands},
         {"schedule_ring_size", 1u},
         {"schedule_units", band_count},
         {"schedule_cols", cols_used},
-        {"packer_gate", packer_gate.enabled ? 1u : 0u},
-        {"packer_gate_cols", packer_gate.cols}};
+        {"apply_relu", args.apply_relu ? 1u : 0u},
+        {"k_cols_per_pass", k_cols_per_pass}};
     const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/indexer_score/device/kernels/";
     auto reader_id = tt::tt_metal::CreateKernel(
         program,

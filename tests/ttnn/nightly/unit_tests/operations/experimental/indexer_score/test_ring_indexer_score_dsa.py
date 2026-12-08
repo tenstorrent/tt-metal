@@ -837,9 +837,7 @@ def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size, k_
                 block_cyclic_sp_axis=SP_AXIS,
                 block_cyclic_chunk_local=QB_SQ,
                 kv_len=kv_len,
-                program_config=ttnn.IndexerScoreProgramConfig(
-                    q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size, head_group_size=0
-                ),
+                program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size),
                 block_max_output=block_max,
                 block_max_from_length=2 * CHUNK_GLOBAL,
             )
@@ -1126,7 +1124,6 @@ def _run_sptp_loudbox_score(
         program_config=ttnn.IndexerScoreProgramConfig(
             q_chunk_size=32,
             k_chunk_size=LB_SPTP_K_CHUNK,
-            head_group_size=0,
         ),
     )
 
@@ -1726,7 +1723,6 @@ def test_indexer_score_ring8_partial_readiness_reference_cache_hit(mesh_device):
         program_config = ttnn.IndexerScoreProgramConfig(
             q_chunk_size=32,
             k_chunk_size=320,
-            head_group_size=0,
         )
 
         def _score(kv_len):
@@ -1778,35 +1774,6 @@ def test_indexer_score_ring8_partial_readiness_reference_cache_hit(mesh_device):
     finally:
         mesh_device.reset_sub_device_stall_group()
         mesh_device.clear_loaded_sub_device_manager()
-
-
-def test_indexer_score_ring4_fused_rejects_head_streaming(expect_error):
-    """The fused path requires all heads resident; a streaming config (0 < head_group_size < Hi) must be
-    rejected at validate, not silently mis-scheduled. head-independent -> one representative case."""
-    heads = 16  # head_group_size=8 is a streaming config (0 < 8 < 16)
-    submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
-    try:
-        q_g, k_nat, w_g = _global_inputs(heads, CHUNK_GLOBAL, T, seed=42)
-        q_dev, w_dev, k_local, k_gathered = _fused_dev_inputs(submesh, q_g, w_g, k_nat)
-        base = glx_config(heads)
-        streaming_cfg = ttnn.IndexerScoreProgramConfig(
-            q_chunk_size=base.q_chunk_size, k_chunk_size=base.k_chunk_size, head_group_size=heads // 2
-        )
-        with expect_error(RuntimeError, "head_group_size must be 0 or Hi"):
-            ttnn.experimental.ring_indexer_score_dsa(
-                q_dev,
-                k_gathered,
-                w_dev,
-                k_local,
-                ccl_semaphores,
-                cluster_axis=SP_AXIS,
-                topology=ttnn.Topology.Linear,
-                num_links=1,
-                ag_sub_device_id=subdevice_id,
-                program_config=streaming_cfg,
-            )
-    finally:
-        _close_ring4_ccl(parent, submesh, stall_group)
 
 
 def _vend_ceil32(x: int) -> int:

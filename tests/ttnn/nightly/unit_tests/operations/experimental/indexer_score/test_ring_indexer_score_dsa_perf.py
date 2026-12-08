@@ -178,7 +178,6 @@ def _ring_perf_config():
         # indexer.py chooses 32 when the 160-row TP shard is not divisible by 64.
         q_chunk_size=32,
         k_chunk_size=GLM53_K_CHUNK,
-        head_group_size=0,
     )
 
 

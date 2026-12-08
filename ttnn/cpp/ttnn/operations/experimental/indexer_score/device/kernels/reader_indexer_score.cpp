@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Reader for indexer_score (DMA bottleneck). Walks this core's (group-phase x k-band) rectangle: per
-// group pushes resident w + (if all heads fit) q, per band pushes the k chunk. Builds the [per-residue
+// group pushes resident q and w, per band pushes the k chunk. Builds the [per-residue
 // causal, full] -inf mask tiles once, plus a 1.0 reduce-scaler when block-max-pooling. G-agnostic.
 //
 // Banded-product multicast: a grid ROW shares q/w (q-mcast), a COLUMN shares the k-band (k-mcast). role
@@ -60,14 +60,10 @@ constexpr uint32_t k_valid_sem = get_compile_time_arg_val(mc_ct_base + 4);
 constexpr uint32_t q_send_sem = get_compile_time_arg_val(mc_ct_base + 5);
 constexpr uint32_t q_recv_sem = get_compile_time_arg_val(mc_ct_base + 6);
 constexpr uint32_t q_valid_sem = get_compile_time_arg_val(mc_ct_base + 7);
-// Fused single-head: read q+w first (the matmul gate needs them), then k.
-constexpr uint32_t fuse_single = get_compile_time_arg_val(mc_ct_base + 8);
-// Fused + no mcast: STREAM k in column sub-chunks (overlap the DRAM read). With mcast, read whole.
-constexpr uint32_t fused_stream_k = get_compile_time_arg_val(mc_ct_base + 9);
 // MSA constant gate: fill cb_w with gate_scale in L1 (no DRAM read, no mcast) instead of reading weights.
-constexpr uint32_t synthesize_gate = get_compile_time_arg_val(mc_ct_base + 10);
-constexpr uint32_t gate_scale_bits = get_compile_time_arg_val(mc_ct_base + 11);  // bf16 pair (two per word)
-constexpr uint32_t bc_ct_base = mc_ct_base + 12;
+constexpr uint32_t synthesize_gate = get_compile_time_arg_val(mc_ct_base + 8);
+constexpr uint32_t gate_scale_bits = get_compile_time_arg_val(mc_ct_base + 9);  // bf16 pair (two per word)
+constexpr uint32_t bc_ct_base = mc_ct_base + 10;
 constexpr bool block_cyclic = get_compile_time_arg_val(bc_ct_base) != 0;
 constexpr uint32_t bc_chunk_local = get_compile_time_arg_val(bc_ct_base + 1);
 constexpr uint32_t bc_sp = get_compile_time_arg_val(bc_ct_base + 2);
@@ -182,7 +178,7 @@ inline void mcast_recv(Noc noc, const McastDir& d) {
 
 /** Role-aware block read shared by the q-block, w-group and k-chunk readers. Reserve `ntiles` of cb_id;
  *  receiver waits the sender's mcast and returns; everyone else runs `read_into(addr)` (DRAM read loop),
- *  barriers, and (sender only) broadcasts `bytes`. read_q_rows has its own per-row variant. */
+ *  barriers, and (sender only) broadcasts `bytes`. */
 template <uint32_t cb_id, uint32_t mcast_on, uint32_t send_sem, uint32_t recv_sem, uint32_t valid_sem, typename ReadFn>
 inline void read_block_or_mcast(Noc noc, uint32_t ntiles, uint32_t bytes, const McastDir& dir, ReadFn&& read_into) {
     CircularBuffer cb(cb_id);
@@ -257,60 +253,24 @@ inline void build_mask_tiles(Noc noc) {
     cb.push_back(num_mask_tiles);
 }
 
-/** Read ONE q-row (heads_per_group heads x head_dim_tiles tiles from first_head) into L1 at `ptr`;
- *  returns the advanced ptr. Shared by resident (read_q_rows) and streaming (read_q_block) paths.
- *  q page layout is [Hi][q_len_tiles][head_dim_tiles]. */
+/** q block [QC][Hi][head_dim_tiles] (q page layout [Hi][q_len_tiles][head_dim_tiles]), role-aware (q row
+ *  mcast): one block, one mcast handshake. */
 template <typename QAcc>
-inline uint32_t read_q_row_into(Noc noc, const QAcc& q_acc, uint32_t ptr, uint32_t q_row_abs, uint32_t first_head) {
-    for (uint32_t head = first_head; head < first_head + heads_per_group; ++head) {
-        const uint32_t base = head * q_len_tiles * head_dim_tiles + q_row_abs * head_dim_tiles;
-        for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
-            noc.async_read(q_acc, CoreLocalMem<uint32_t>(ptr), q_tile_bytes, {.page_id = base + dim_tile}, {});
-            ptr += q_tile_bytes;
-        }
-    }
-    return ptr;
-}
-
-/** q head-group block [QC][heads_per_group][head_dim_tiles], role-aware (q row mcast). ONE block / ONE
- *  mcast handshake (unit-0 startup is bound by the rendezvous count). */
-template <typename QAcc>
-inline void read_q_block(Noc noc, const QAcc& q_acc, uint32_t q_row_start, uint32_t first_head, const McastDir& q_dir) {
+inline void read_q_block(Noc noc, const QAcc& q_acc, uint32_t q_row_start, const McastDir& q_dir) {
     read_block_or_mcast<cb_q, q_mcast_on, q_send_sem, q_recv_sem, q_valid_sem>(
         noc, q_group_tiles, q_group_tiles * q_tile_bytes, q_dir, [&](uint32_t addr) {
             uint32_t ptr = addr;
             for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
-                ptr = read_q_row_into(noc, q_acc, ptr, q_row_start + q_row, first_head);
+                for (uint32_t head = 0; head < num_heads; ++head) {
+                    const uint32_t base = (head * q_len_tiles + q_row_start + q_row) * head_dim_tiles;
+                    for (uint32_t dim_tile = 0; dim_tile < head_dim_tiles; ++dim_tile) {
+                        noc.async_read(
+                            q_acc, CoreLocalMem<uint32_t>(ptr), q_tile_bytes, {.page_id = base + dim_tile}, {});
+                        ptr += q_tile_bytes;
+                    }
+                }
             }
         });
-}
-
-/** Resident-heads q, read/mcast ONE q-row at a time (QC pushes) so compute starts row-0 matmuls while
- *  row 1 drains. One mcast rendezvous per row. QC==1 is byte-identical to read_q_block. */
-template <typename QAcc>
-inline void read_q_rows(Noc noc, const QAcc& q_acc, uint32_t q_row_start, const McastDir& q_dir) {
-    constexpr uint32_t row_tiles = heads_per_group * head_dim_tiles;  // one q-row across all resident heads
-    CircularBuffer cb(cb_q);
-    cb.reserve_back(q_group_tiles);
-    const uint32_t base = cb.get_write_ptr();
-    for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
-        const uint32_t row_addr = base + q_row * row_tiles * q_tile_bytes;
-        if constexpr (q_mcast_on) {
-            if (q_dir.role == iscore::mcast_role_receiver) {  // one handshake per row -> row_addr
-                mcast_recv<q_send_sem, q_recv_sem>(noc, q_dir);
-                cb.push_back(row_tiles);
-                continue;
-            }
-        }
-        read_q_row_into(noc, q_acc, row_addr, q_row_start + q_row, /*first_head=*/0);
-        noc.async_read_barrier();
-        if constexpr (q_mcast_on) {
-            if (q_dir.role == iscore::mcast_role_sender) {  // broadcast this row down the grid row
-                mcast_send<q_send_sem, q_recv_sem, q_valid_sem>(noc, q_dir, cb, row_tiles * q_tile_bytes);
-            }
-        }
-        cb.push_back(row_tiles);
-    }
 }
 
 /** MSA constant gate: fill the resident w group with gate_scale in L1 (no DRAM read, no mcast). Every core
@@ -355,13 +315,13 @@ inline void expand_w_group() {
                     addr + (q_row * num_heads + ht * TILE_WIDTH + h) * bf16_tile_bytes);
                 // Extract two BF16 heads per word. Word stores also set the unused column 1;
                 // this avoids narrow L1 accesses.
-                uint32_t negative_rows_lo = 0;  // packer gate: rows of head h with a negative gate
+                uint32_t negative_rows_lo = 0;  // relu: rows of head h with a negative gate
                 uint32_t negative_rows_hi = 0;  // ... and of head h + 1
                 for (uint32_t r = 0; r < TILE_HEIGHT; ++r) {
                     const uint32_t row_offset =
                         (r / FACE_HEIGHT) * (TILE_WIDTH / FACE_WIDTH) * face_words + (r % FACE_HEIGHT) * face_row_words;
                     uint32_t pair = src[row_offset + (h / FACE_WIDTH) * face_words + (h % FACE_WIDTH) / bf16_per_word];
-                    if constexpr (packer_gate) {
+                    if constexpr (apply_relu) {
                         // Keep each gate's sign as a row bit and store |w| (q is scaled by it).
                         negative_rows_lo |= ((pair >> (bf16_bits - 1)) & 1) << r;
                         negative_rows_hi |= (pair >> (2 * bf16_bits - 1)) << r;
@@ -372,7 +332,7 @@ inline void expand_w_group() {
                         dst[tile_words + row_offset] = pair >> bf16_bits;
                     }
                 }
-                if constexpr (packer_gate) {
+                if constexpr (apply_relu) {
                     auto* signs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr + w_sign_tile * bf16_tile_bytes);
                     const uint32_t head = ht * TILE_WIDTH + h;
                     signs[q_row * num_heads + head] = negative_rows_lo;
@@ -416,9 +376,6 @@ inline void read_w_group(Noc noc, const WAcc& w_acc, uint32_t q_row_start, const
         if (q_mcast_on && q_dir.role == iscore::mcast_role_sender) {
             mcast_send<q_send_sem, q_recv_sem, q_valid_sem>(noc, q_dir, cb, input_tiles * bf16_tile_bytes);
         }
-    }
-    if constexpr (stream_heads || fuse_single) {
-        expand_w_group();
     }
 }
 
@@ -605,51 +562,11 @@ struct FusedRingGate {
     }
 };
 
-/** Fused path: read the k chunk in mm_col_batch sub-chunks, pushing each as it lands so compute matmuls
- *  it while the next reads (overlap). Pushes the full k_chunk_tiles (pad cols stale, compute masks them).
- *  No mcast. mm_col_batch is shared with the compute kernel's DEST column batch (indexer_score_common.hpp). */
-template <typename KAcc>
-inline void read_k_chunk_streaming(
-    Noc noc, const KAcc& k_acc, uint32_t k_tile_start, uint32_t k_tiles_in_unit, uint32_t k_batch_page_offset) {
-    // k_batch_page_offset = indexed-cache slot shift (0 when not indexed), applied on top of the (possibly
-    // block-cyclic remapped) intra-slot page -- identical to read_k_chunk; the fused-streaming path must not
-    // drop it, or an indexed slot would silently read slot 0.
-    CircularBuffer cb(cb_k);
-    for (uint32_t cbase = 0; cbase < k_tiles_per_unit; cbase += mm_col_batch) {
-        const uint32_t c_end = (cbase + mm_col_batch <= k_tiles_per_unit) ? (cbase + mm_col_batch) : k_tiles_per_unit;
-        const uint32_t sub_tiles = (c_end - cbase) * head_dim_tiles;
-        cb.reserve_back(sub_tiles);
-        uint32_t ptr = cb.get_write_ptr();
-        for (uint32_t c = cbase; c < c_end; ++c) {
-            if (c < k_tiles_in_unit) {
-                const uint32_t seq_tile = tt::block_cyclic::logical_to_physical_page<
-                    block_cyclic,
-                    bc_chunk_local,
-                    bc_sp,
-                    bc_shard_stride_gap,
-                    bc_slab_stride_gap>(k_tile_start + c);
-                for (uint32_t d = 0; d < head_dim_tiles; ++d) {
-                    noc.async_read(
-                        k_acc,
-                        CoreLocalMem<uint32_t>(ptr),
-                        k_tile_bytes,
-                        {.page_id = k_batch_page_offset + seq_tile * head_dim_tiles + d},
-                        {});
-                    ptr += k_tile_bytes;
-                }
-            }
-        }
-        noc.async_read_barrier();
-        cb.push_back(sub_tiles);
-    }
-}
-
 void kernel_main() {
     constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
     constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
     constexpr uint32_t schedule_groups = get_named_compile_time_arg_val("schedule_groups");
     constexpr uint32_t schedule_group_rows = get_named_compile_time_arg_val("schedule_group_rows");
-    constexpr uint32_t schedule_max_bands = get_named_compile_time_arg_val("schedule_max_bands");
     constexpr uint32_t schedule_ring_size = get_named_compile_time_arg_val("schedule_ring_size");
     constexpr uint32_t schedule_units = get_named_compile_time_arg_val("schedule_units");
     const uint32_t q_addr = get_common_arg_val<uint32_t>(indexer_common::reader::Q);
@@ -664,7 +581,6 @@ void kernel_main() {
     const uint32_t row_group0 = schedule.row_group;
     const uint32_t band0 = schedule.band_start;
     const uint32_t num_bands = schedule.band_count;
-    constexpr uint32_t max_bands = schedule_max_bands;
     constexpr uint32_t fused_common_base = indexer_common::reader::Count + fused_physical_sp;
     constexpr uint32_t x_base =
         fused_ring_enabled ? fused_common_base + indexer_rt::reader::FusedRingWidth : indexer_common::reader::Count;
@@ -718,10 +634,6 @@ void kernel_main() {
     const auto w_acc = TensorAccessor(w_args, w_addr, bf16_tile_bytes);
 
     Noc noc;
-    // The fused path is DSA-only. Keep the invariant compile-time checked without preprocessor-specialized
-    // binaries; the regular path may still use head streaming or the single-head fuse.
-    static_assert(!fused_ring_enabled || !stream_heads, "fused ring requires all heads resident");
-    static_assert(!fused_ring_enabled || fuse_single == 0, "fused ring is incompatible with fuse_single");
 
     // The gate exists only on the fused branch. Passing a pointer into one shared loop keeps all fused runtime
     // argument reads behind if constexpr, so the regular binary never touches the fused-only tail.
@@ -738,25 +650,17 @@ void kernel_main() {
         span.set_valid_k_len_tiles(kv_len_tiles);
         ShardMajorWorkUnitSpan<block_cyclic, bc_chunk_local, bc_sp, fused_physical_sp> shard_span;
         shard_span.set_valid_k_len_tiles(kv_len_tiles);
-        const uint32_t band_iters = stream_heads ? max_bands : num_bands;
         for (uint32_t phase = 0; phase < num_groups; ++phase) {
             auto ring_schedule = indexer_ring_schedule::
                 for_lane<fused_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
             const uint32_t group = row_group0 + phase * group_stride;
             const uint32_t q_row_start = group * q_tiles_per_unit;
-            if constexpr (fuse_single) {
-                read_q_rows(noc, q_acc, q_row_start, q_dir);
-                read_w_group(noc, w_acc, q_row_start, q_dir);
-            }
-            if constexpr (stream_heads) {
-                read_w_group(noc, w_acc, q_row_start, q_dir);
-            }
             if constexpr (fused_ring_enabled) {
                 // Complete q/w multicast before waiting on per-band fabric arrival.
-                read_q_rows(noc, q_acc, q_row_start, q_dir);
+                read_q_block(noc, q_acc, q_row_start, q_dir);
                 read_w_group(noc, w_acc, q_row_start, q_dir);
             }
-            for (uint32_t band_i = 0; band_i < band_iters; ++band_i) {
+            for (uint32_t band = 0; band < num_bands; ++band) {
                 if constexpr (fused_ring_enabled) {
                     uint32_t physical_start = 0;
                     ring_schedule.next(
@@ -769,62 +673,40 @@ void kernel_main() {
                     // q/w were multicasted before this loop. Every row of this K-mcast column has
                     // the same work list, so skipping an empty runtime-prefix unit preserves both
                     // the fabric gate and the local CB protocol.
-                    if (k_tiles_in_unit == 0) {
-                        if (band_i == 0) {
-                            expand_w_group();
+                    if (k_tiles_in_unit != 0) {
+                        uint32_t gathered_shard_tiles = gate->tiles_per_shard;
+                        if constexpr (block_cyclic) {
+                            // Partial-height gathers are enabled only for the ordinary SP-only layout. A
+                            // TP-inner reconstructed cache (bc_sp > ring_size) gathers the full physical
+                            // shard, so its midpoint must stay at half that shard as well.
+                            if (bc_sp == gate->ring_size) {
+                                const uint32_t global_slab_tiles = bc_chunk_local * bc_sp;
+                                const uint32_t valid_slabs = (kv_len_tiles + global_slab_tiles - 1) / global_slab_tiles;
+                                gathered_shard_tiles = std::min(valid_slabs * bc_chunk_local, gate->tiles_per_shard);
+                            }
                         }
-                        continue;
+                        // KEEP IN SYNC with the AG writer's row-aligned midpoint_prefix_pages() and the host's
+                        // gather_valid_height_tiles(). Units crossing this boundary wait for completion.
+                        const uint32_t midpoint_tiles = (gathered_shard_tiles + 1) / 2;
+                        gate->read_k(
+                            noc, k_acc, physical_start, k_tiles_in_unit, midpoint_tiles, k_dir, k_batch_page_offset);
                     }
-                    uint32_t gathered_shard_tiles = gate->tiles_per_shard;
-                    if constexpr (block_cyclic) {
-                        // Partial-height gathers are enabled only for the ordinary SP-only layout. A
-                        // TP-inner reconstructed cache (bc_sp > ring_size) gathers the full physical
-                        // shard, so its midpoint must stay at half that shard as well.
-                        if (bc_sp == gate->ring_size) {
-                            const uint32_t global_slab_tiles = bc_chunk_local * bc_sp;
-                            const uint32_t valid_slabs = (kv_len_tiles + global_slab_tiles - 1) / global_slab_tiles;
-                            gathered_shard_tiles = std::min(valid_slabs * bc_chunk_local, gate->tiles_per_shard);
-                        }
-                    }
-                    // KEEP IN SYNC with the AG writer's row-aligned midpoint_prefix_pages() and the host's
-                    // gather_valid_height_tiles(). Units crossing this boundary wait for completion.
-                    const uint32_t midpoint_tiles = (gathered_shard_tiles + 1) / 2;
-                    gate->read_k(
-                        noc, k_acc, physical_start, k_tiles_in_unit, midpoint_tiles, k_dir, k_batch_page_offset);
                 } else {
-                    const uint32_t band = band_i;
-                    const bool real_band = band < num_bands;
-                    if (real_band) {
-                        span.set(group, band0 + band);
-                        // Resident q/w are multicasted once at each core's first band. This must
-                        // happen even if that core's band falls past kv_len, since another column
-                        // may still be waiting at the shared row rendezvous.
-                        if (band == 0 && !stream_heads && !fuse_single) {
-                            read_q_rows(noc, q_acc, q_row_start, q_dir);
-                            read_w_group(noc, w_acc, q_row_start, q_dir);
-                        }
-                        // Head streaming emits the q blocks below even for an empty K band; the
-                        // compute kernel drains them before moving to the next band.
-                        if (span.k_tiles() != 0) {
-                            if constexpr (fuse_single && fused_stream_k) {
-                                read_k_chunk_streaming(
-                                    noc, k_acc, span.k_tile_start(), span.k_tiles(), k_batch_page_offset);
-                            } else {
-                                read_k_chunk(
-                                    noc, k_acc, span.k_tile_start(), span.k_tiles(), k_dir, k_batch_page_offset);
-                            }
-                        }
+                    span.set(group, band0 + band);
+                    // Resident q/w are multicasted once at each core's first band. This must happen even if
+                    // that core's band falls past kv_len, since another column may still be waiting at the
+                    // shared row rendezvous.
+                    if (band == 0) {
+                        read_q_block(noc, q_acc, q_row_start, q_dir);
+                        read_w_group(noc, w_acc, q_row_start, q_dir);
                     }
-                    if constexpr (stream_heads) {
-                        for (uint32_t tile_idx = 0; tile_idx < q_tiles_per_unit * k_tiles_per_unit; ++tile_idx) {
-                            for (uint32_t first_head = 0; first_head < num_heads; first_head += heads_per_group) {
-                                read_q_block(noc, q_acc, q_row_start, first_head, q_dir);
-                            }
-                        }
+                    if (span.k_tiles() != 0) {
+                        read_k_chunk(noc, k_acc, span.k_tile_start(), span.k_tiles(), k_dir, k_batch_page_offset);
                     }
                 }
-                if constexpr (!synthesize_gate && !stream_heads && !fuse_single) {
-                    if (band_i == 0) {
+                // Prepare the gate columns after the first k read, so the preparation overlaps its transfer.
+                if constexpr (!synthesize_gate) {
+                    if (band == 0) {
                         expand_w_group();
                     }
                 }

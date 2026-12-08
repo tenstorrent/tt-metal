@@ -21,6 +21,7 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"         // get_linearized_index_from_physical_coord
 #include "indexer_score_device_operation_types.hpp"   // operation_attributes_t, Tensor
 #include "kernels/indexer_score_causal_geometry.hpp"  // shared host/device causal closed form
+#include "kernels/indexer_score_work_split.hpp"       // largest_divisor_leq
 
 namespace ttnn::operations::experimental::indexer_score::program {
 
@@ -32,69 +33,10 @@ inline uint32_t ring_size_for(const operation_attributes_t& args, const Tensor& 
                                       : static_cast<uint32_t>(q.device()->get_view().shape().mesh_size());
 }
 
-// relu(q.kT) gate-mul batching that sizes cb_qk (and the compute kernel's DEST batch): batch a tile-row of
-// heads (QC>1, capped at TILE_HEIGHT) or the whole plane's heads (QC==1), and — only on the single-chunk
-// full-strip path (the whole plane batched, KC>=2, no head streaming) — batch the whole k chunk's columns per
-// matmul<->mul switch. `subblock_basis` is the per-plane head count. Identical derivation in both factories
-// (classic + fused), so it lives here; each factory keeps its own cb_qk make-call (the classic overrides it to
-// 1 tile on its fuse_single path). The divisibility invariant is asserted here (only reachable at QC>1 with a
-// >32-head plane; deployed cases never hit the 32-cap).
-struct DsaQkBatching {
-    uint32_t qk_batch_heads;  // heads batched per matmul<->mul switch (multiple of qk_subblock_h)
-    uint32_t qk_col_batch;    // k-chunk columns batched (KC on the single-chunk full-strip path, else 1)
-};
-inline DsaQkBatching dsa_qk_batching(uint32_t subblock_basis, uint32_t QC, uint32_t KC, bool stream_heads) {
-    const uint32_t qk_batch_cap = (QC == 1) ? subblock_basis : tt::constants::TILE_HEIGHT;
-    const uint32_t qk_batch_heads = std::min<uint32_t>(subblock_basis, qk_batch_cap);
-    TT_FATAL(
-        subblock_basis % qk_batch_heads == 0,
-        "indexer_score: per-plane head count {} not divisible by qk_batch_heads {} (QC>1 with >32 heads); reduce "
-        "head_group_size, q_chunk_size, or raise num_groups",
-        subblock_basis,
-        qk_batch_heads);
-    const bool single_chunk = (qk_batch_heads == subblock_basis) && !stream_heads;
-    const uint32_t qk_col_batch = (KC >= 2 && single_chunk) ? KC : 1u;
-    return {qk_batch_heads, qk_col_batch};
-}
-
-// Packer gate (relu path, all heads resident, one k-chunk batch): the gate w is folded into a bf16 copy of q
-// as |w| * q, and each matmul pass of one head over `cols` k-columns relu-packs straight into two
-// L1-accumulated sums -- positive-w rows and negative-w rows -- whose difference is the head-summed score.
-// It replaces the cb_qk staging strip + gate-multiply phase. `cols` divides KC and fits DEST. Below 4
-// columns per pass the per-matmul-call overhead outweighs the removed gate phase. The gated q copy, the two
-// sums and the gate sign tile must fit in the cb_qk strip they replace; otherwise the gate multiply stays.
-struct PackerGate {
-    bool enabled;
-    uint32_t cols;  // k-columns per matmul pass
-};
-struct PackerGateShape {
-    bool apply_relu;
-    bool stream_heads;
-    uint32_t qk_col_batch;
-    uint32_t qk_batch_heads;
-    uint32_t QC;
-    uint32_t KC;
-    uint32_t HB;
-    uint32_t Dt;
-    uint32_t dst_size;
-    uint32_t acc_tile_bytes;
-    uint32_t bf16_tile_bytes;
-};
-inline PackerGate packer_gate_for(const PackerGateShape& s) {
-    uint32_t cols = 1;
-    for (uint32_t c = std::min(s.KC, s.dst_size); c > 1; --c) {
-        if (s.KC % c == 0) {
-            cols = c;
-            break;
-        }
-    }
-    constexpr uint32_t min_cols = 4;
-    const uint64_t gate_bytes =
-        uint64_t{s.HB} * s.QC * s.Dt * s.bf16_tile_bytes + uint64_t{2} * s.KC * s.acc_tile_bytes + s.bf16_tile_bytes;
-    const uint64_t strip_bytes = uint64_t{s.qk_col_batch} * s.qk_batch_heads * s.acc_tile_bytes;
-    const bool enabled =
-        s.apply_relu && !s.stream_heads && s.qk_col_batch > 1 && cols >= min_cols && gate_bytes <= strip_bytes;
-    return {enabled, cols};
+// k columns per matmul DEST pass: the largest divisor of KC that fits the 8-tile half-sync bf16 DEST.
+inline uint32_t k_cols_per_pass_for(uint32_t KC) {
+    constexpr uint32_t dest_tiles = 8;
+    return largest_divisor_leq(KC, dest_tiles);
 }
 
 // Shared physical axis tables preserve harvested/non-contiguous coordinates.
