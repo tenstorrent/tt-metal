@@ -121,6 +121,15 @@ repos:
       files: ^(tests/ttnn/unit_tests/.*\.py|scripts/check_unit_tests_do_not_import_models\.py)$
 - repo: local
   hooks:
+    - id: check-ttnn-tests-do-not-import-shared-helpers
+      name: Forbid tests/ttnn from importing shared helpers through models
+      entry: python3 scripts/check_ttnn_tests_do_not_import_shared_helpers.py
+      language: system
+      pass_filenames: false
+      # Editing the script rescans every tests/ttnn file.
+      files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py)$
+- repo: local
+  hooks:
     - id: check-kernel-cb-ptrs
       name: Forbid get_read_ptr on cb_reserve_back'd CBs (issue #39432)
       entry: python3 scripts/check_kernel_cb_ptrs.py
