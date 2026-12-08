@@ -1,8 +1,8 @@
 name: "Blaze Models Prefill tests"
 
-# TEMPORARY branch, never merged: a dispatch runs ONE job, which derives the Kimi-K3 SP-axis-0 weight cache
-# (kimi_k3_bh_16dev/8fed7e3cb8140565/mesh4x4.tpaxis1) from mesh4x4.tpaxis0 on the Weka cluster the CI workers mount.
-# No build, no tests, no device. See .github/TEMPORARY-k3-axis0-cache-convert/convert.sh.
+# TEMPORARY branch, never merged: a dispatch runs ONE job. Run 48070993771 derived the Kimi-K3 SP-axis-0 weight cache
+# (kimi_k3_bh_16dev/8fed7e3cb8140565/mesh4x4.tpaxis1) with convert.sh; this job now only audits it, read-only
+# (permissions and content counts; audit.sh). No build, no tests, no device, no writes on /mnt/weka.
 
 on:
   workflow_dispatch:
@@ -12,13 +12,13 @@ permissions:
 
 jobs:
   k3-axis0-cache-convert:
-    name: "TEMPORARY Kimi-K3 axis-0 weight cache conversion (no device)"
+    name: "TEMPORARY Kimi-K3 axis-0 weight cache audit, read-only (no device)"
     # The SC1 14 kW pool: its worker mounted the demo Weka cluster (10.32.14.x) in run 47955656757.
     runs-on: exabox-multihost-ci-sc1-14kw
     # The image of run 47955656757's jobs; the container hooks need one to start the worker. Nothing of tt-metal is used.
     container:
       image: ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:082e9f65f3ad1e1994e74ffa0d7427b17acfeaae
-    timeout-minutes: 240
+    timeout-minutes: 60
     env:
       PATH: "/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
       HOME: /home/user
@@ -37,27 +37,27 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p "$K3_WORK/tool" "$K3_WORK/logs"
-          cp .github/TEMPORARY-k3-axis0-cache-convert/*.py .github/TEMPORARY-k3-axis0-cache-convert/convert.sh "$K3_WORK/tool/"
+          cp .github/TEMPORARY-k3-axis0-cache-convert/audit.sh "$K3_WORK/tool/"
           ls -la "$K3_WORK/tool"
           sha256sum "$K3_WORK/tool"/*
           echo "controller: $(hostname) $(id)"
           cat /etc/ttop/hostfile
 
-      - name: Convert on the worker (probe, survey, derive, move, verify, permissions)
-        timeout-minutes: 210
+      - name: Audit the cache on the worker (read-only)
+        timeout-minutes: 30
         run: |
           set -euxo pipefail
           MPIRUN=$(command -v mpirun-ulfm || command -v mpirun)
           HOSTS=$(awk 'NF && $1 !~ /^#/ {printf "%s:1,", $1}' /etc/ttop/hostfile | sed 's/,$//')
           "$MPIRUN" -np 1 --host "$HOSTS" --map-by slot --bind-to none --allow-run-as-root \
-            bash -lc "RUN_TAG=${{ github.run_id }}-${{ github.run_attempt }} bash $K3_WORK/tool/convert.sh $K3_WORK/tool $K3_WORK/logs"
+            bash -lc "bash $K3_WORK/tool/audit.sh $K3_WORK/logs"
 
       - name: Upload logs and manifest
         id: upload
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: k3-axis0-cache-convert-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: k3-axis0-cache-audit-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.K3_WORK }}/logs/
           include-hidden-files: true
           if-no-files-found: warn

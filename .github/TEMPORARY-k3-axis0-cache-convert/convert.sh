@@ -38,8 +38,8 @@ dump_state() {
     echo "--- $d"
     if [ -d "$d" ]; then
       stat "$d" || true
-      ls -la --time-style=full-iso "$d" | head -5 || true
-      find "$d" -mindepth 1 -maxdepth 1 -printf '%s\n' 2>/dev/null | awk '{n++; b+=$1} END {printf "entries=%d bytes=%d\n", n, b}' || true
+      ls -la --time-style=full-iso "$d" | sed -n 1,5p || true
+      find "$d" -mindepth 1 -maxdepth 1 -printf '%s\n' 2>/dev/null | awk '{n++; b+=$1} END {printf "entries=%d bytes=%.0f\n", n, b}' || true
     else
       echo "(absent)"
     fi
@@ -131,7 +131,7 @@ echo "log dir: $LOGDIR"
 set -x
 
 # ---------- heartbeat ----------
-( set +x; while sleep 60; do
+( set +x; set +eE +o pipefail; trap - ERR; while sleep 60; do
     echo "$(ts) [k3convert] HEARTBEAT stage=$(cat "$LOGDIR/.stage" 2>/dev/null) staging_entries=$(find "$STG" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) target_entries=$(find "$TGT" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
   done ) &
 HEARTBEAT_PID=$!
@@ -147,7 +147,7 @@ df -h /mnt/weka
 ls -la --time-style=full-iso "$PARENT"
 stat "$PARENT"
 log "source tensorbins: $(find "$SRC" -mindepth 1 -maxdepth 1 -name '*.tensorbin' | wc -l) markers: $(find "$SRC" -mindepth 1 -maxdepth 1 -name '.layer_*.complete' | wc -l)"
-if [ -e "$TGT" ]; then log "STOP target exists already: $TGT (never overwrite or merge)"; ls -la "$TGT" | head; exit 3; fi
+if [ -e "$TGT" ]; then log "STOP target exists already: $TGT (never overwrite or merge)"; ls -la "$TGT" | sed -n 1,10p; exit 3; fi
 if [ -e "$STG" ]; then log "STOP staging exists already: $STG"; exit 3; fi
 log "target absent: $TGT"
 PROBE=$PARENT/.k3convert-write-probe-$RUN_TAG
@@ -197,7 +197,7 @@ STAGE=permissions
 echo permissions > "$LOGDIR/.stage"
 log "===== STAGE permissions START"
 stat "$TGT"
-ls -la --time-style=full-iso "$TGT" | head -8
+ls -la --time-style=full-iso "$TGT" | sed -n 1,8p  # sed reads all input: no SIGPIPE under pipefail
 ls -la --time-style=full-iso "$TGT" | grep -E 'layer_(0|92)\.complete|embed_weight' || true
 n_file_or=$(find "$TGT" -type f ! -perm -o=r | wc -l)
 n_dir_bad=$(find "$TGT" -type d \( ! -perm -o=rx -o ! -perm -g=s \) | wc -l)
