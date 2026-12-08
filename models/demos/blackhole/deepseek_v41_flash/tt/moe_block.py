@@ -52,7 +52,10 @@ class _TailDecode(TTMoEDecode):
         pass
 
         cfg = self.config
+        rcl = getattr(self.expert_state, "rc_layer", None)  # DSV41_MOE_RC (tt/moe_rc.py): in-column replicas installed
         if not self.tail_ok():
+            if rcl is not None:
+                raise RuntimeError("DSV41_MOE_RC needs the fused tail path (T < 32, DSV41_MOE_TAIL != 0)")
             if self.fold is not None:
                 raise RuntimeError("shared-expert fold needs the fused tail path (T < 32, DSV41_MOE_TAIL != 0)")
             return super().forward(tt_x, tt_scores, tt_indices, layer_id)
@@ -61,15 +64,22 @@ class _TailDecode(TTMoEDecode):
         if not hasattr(self, "_col"):
             self._col = make_col_tensor(self._mesh)
         (x_t, d_x), (i_t, d_i), (s_t, d_s) = self._format_dispatch_inputs(tt_x, tt_indices, tt_scores)
+        disp = cfg.dispatch.model_dump()
+        if rcl is not None:  # the copy is chosen after the dispatch: every chip of the column gets every token
+            disp["dispatch_algorithm"] = ttnn.DispatchAlgorithm.BROADCAST
         sparse, o_idx, o_sc = ttnn.experimental.all_to_all_dispatch_metadata(
             x_t,
             i_t,
             s_t,
             self.expert_state.tt_expert_mapping,
-            **cfg.dispatch.model_dump(),
+            **disp,
             output_tensors=self.buffers.tt_dispatch_output_tensors,
             cross_device_semaphore=self.buffers.dispatch_global_semaphore,
         )
+        if rcl is not None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
+
+            moe_rc.rc_choice(o_idx, moe_rc.tables(self._mesh), rcl)
         if d_x:
             ttnn.deallocate(x_t)
         if d_s:

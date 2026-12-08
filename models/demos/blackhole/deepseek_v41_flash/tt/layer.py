@@ -87,6 +87,14 @@ class DSV41Layer:
             buffers=moe_buffers,
             expert_state=expert_state,
         )
+        if (
+            expert_state is None
+            and os.environ.get("DSV41_MOE_RC", "0") not in ("", "0")
+            and moe_weights.get("cache_dir")
+        ):
+            from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
+
+            moe_rc.install(self.moe, moe_weights["cache_dir"])  # 12 + R expert slots, before the warmup compiles
         # norm weights as fp32 tile rows [1, 1, 1, D]: the norm is composed from small ops (see _norm)
         _d("after moe block (gate+experts+buffers)")
         self._bt("moe block (gate+experts)")
