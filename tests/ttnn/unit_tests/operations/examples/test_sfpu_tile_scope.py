@@ -27,9 +27,11 @@ import socket
 import statistics
 from pathlib import Path
 
+import pytest
 import torch
 import ttnn
 from loguru import logger
+from tests.ttnn.unit_tests.operations.examples.perf_test_utils import check_regime, interleaved_ns
 from ttnn.operations.examples.sfpu_tile_scope import (
     ABLATION,
     BASELINE,
@@ -309,3 +311,134 @@ def _format_report(perf, funcs, variants, *, box, arch, clock, reps, trials):
         "addressing that can't be strided the same way), so its per-vector cost differs slightly from stock recip.",
     ]
     return "\n".join(lines) + "\n"
+
+
+# =============================================================================
+# Regimes: where scoping the SFPU to row 0 (r_iter2) helps vs does not, vs the whole tile (rc)
+# =============================================================================
+# The lever only removes SFPU math cycles. It shows in the MATH-thread zone (reps SFPU calls per launch) but
+# is DILUTED in whole-op `DEVICE KERNEL DURATION [ns]` (reps=1: one SFPU call per tile, unpack/copy/pack/circular-buffer
+# handshake and launch floor stay), and a scope change that keeps the SAME vector count (r vs c: 16 vectors each)
+# gains nothing.
+#
+# Two metrics are sampled: "math_zone" is the profiler ZONE duration of the MATH RISC-V processor (TRISC_1) parsed from
+# the device CSV (this file's own sampling code); "whole_op" is DEVICE KERNEL DURATION through
+# `perf_test_utils.interleaved_ns`. Either way the samples go through `perf_test_utils.check_regime`: the bound is
+# derived from the speedup measured on the architecture the test runs on (`regime_bound`): "helps" asserts half the
+# measured gain but never closer than 10% to the measurement; "does_not_help" asserts <= max(1.0, 1.10 x the highest
+# measured value). An architecture with no number is logged, not asserted, and a missed bound is re-measured once
+# and re-checked on the pooled samples. Numbers per board in README.md; BH values are BH p150b 11x10 = 110 Tensix
+# cores (bh-50-special-adamjanovic-for-reservation-188663, 1350 MHz), min-max of 3 passes. One Tensix core, so no grid
+# guard is needed.
+_REGIME_TRIALS = 11
+
+
+def _interleaved_math_zone_ns(device, runners, reps, trials):
+    """Math-thread (TRISC_1) ns per SFPU call, interleaved A,B,A,B... {key: [ns/call per trial]}."""
+    for run in runners.values():
+        run()
+    ttnn.synchronize_device(device)
+    ttnn.ReadDeviceProfiler(device)
+    samples = {k: [] for k in runners}
+    for _ in range(trials):
+        for key, run in runners.items():
+            offset = _csv_size(_DEVICE_CSV)
+            run()
+            ttnn.synchronize_device(device)
+            ttnn.ReadDeviceProfiler(device)
+            samples[key].append(_zone_engines_for_new_run(_DEVICE_CSV, offset)["math"] / reps)
+    return samples
+
+
+# (id, func, metric, reps, baseline variant, lever variant, kind, measured speedup per architecture).
+# speedup = baseline_ns / lever_ns.
+_REGIMES = [
+    (
+        "helps_rsqrt_math_zone_rc_to_r_iter2",
+        "rsqrt",
+        "math_zone",
+        2000,
+        "rc",
+        "r_iter2",
+        "helps",
+        {"wh": 7.30, "bh": 7.30},
+    ),
+    (
+        "helps_recip_math_zone_rc_to_r_iter2",
+        "recip",
+        "math_zone",
+        2000,
+        "rc",
+        "r_iter2",
+        "helps",
+        {"wh": 6.69, "bh": 5.46},
+    ),
+    (
+        "diluted_rsqrt_whole_op_reps1_rc_to_r_iter2",
+        "rsqrt",
+        "whole_op",
+        1,
+        "rc",
+        "r_iter2",
+        "helps",
+        {"wh": 2.22, "bh": (2.34, 2.4)},
+    ),
+    (
+        "diluted_recip_whole_op_reps1_rc_to_r_iter2",
+        "recip",
+        "whole_op",
+        1,
+        "rc",
+        "r_iter2",
+        "helps",
+        {"wh": 1.61, "bh": (1.37, 1.4)},
+    ),
+    (
+        "not_rsqrt_math_zone_c_to_r_same_16_vectors",
+        "rsqrt",
+        "math_zone",
+        2000,
+        "c",
+        "r",
+        "does_not_help",
+        {"wh": 1.00, "bh": 1.00},
+    ),
+    (
+        "not_recip_math_zone_c_to_r_same_16_vectors",
+        "recip",
+        "math_zone",
+        2000,
+        "c",
+        "r",
+        "does_not_help",
+        {"wh": 1.00, "bh": 1.00},
+    ),
+]
+
+
+@pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
+def test_sfpu_tile_scope_regimes(device, regime):
+    name, func, metric, reps, base_v, lever_v, kind, measured = regime
+    x_dev, golden_in = _make_input(device)
+    for variant in (base_v, lever_v):
+        out = run_op(x_dev, variant=variant, func=func, reps=1)
+        _check(out, golden_in, func, variant, f"{func}/{variant}")
+
+    runners = {v: (lambda v=v: run_op(x_dev, variant=v, func=func, reps=reps)) for v in (base_v, lever_v)}
+
+    def measure():
+        if metric == "math_zone":
+            samples = _interleaved_math_zone_ns(device, runners, reps, _REGIME_TRIALS)
+        else:
+            samples = interleaved_ns(device, runners, trials=_REGIME_TRIALS)
+        return samples[base_v], samples[lever_v]
+
+    unit = "ns per SFPU call (TRISC_1 math zone)" if metric == "math_zone" else "ns per launch (DEVICE KERNEL DURATION)"
+    check_regime(
+        device,
+        name,
+        kind,
+        measured,
+        measure,
+        detail=f"func={func} reps={reps} {base_v} vs {lever_v}, 1 Tensix core, {unit}",
+    )

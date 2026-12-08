@@ -4,8 +4,6 @@
 |---|---|
 | box | `bgd-lab-t3002-special-dnijemcevic-for-reservation-33181` |
 | arch | `wormhole_b0` |
-| commit | `e0a0cb8d2b9` |
-| date | `2026-07-17` |
 | shape | `(1024, 2048) = 2048 tiles` |
 | cores | `8` |
 | params | `block=16, kernel_iters=8, 20 profiled launches averaged` |
@@ -38,3 +36,350 @@
 
 Mirror symmetry: read·NoC0 ≈ write·NoC1, read·NoC1 ≈ write·NoC0 (same links, reversed).
 See `noc_placement_matrix.html` for the per-cell NoC link-demand heatmaps.
+
+## Helps / does-not-help regimes (Wormhole B0 n150)
+
+Source: `test_noc_placement_regimes` — identity copy, `shape=(1024, 2048)` = 2048 bf16 tiles, `kernel_iters=2`,
+baseline/lever interleaved A,B,A,B; one trial = mean of 3 launches; median of 12 trials; metric
+`DEVICE KERNEL DURATION [ns]`. Three independent runs:
+
+```
+regime                           baseline -> lever       run1 base / lever (ns)    run2 base / lever (ns)    run3 base / lever (ns)    speedup r1/r2/r3
+placement_helps_8cores_block16   column -> row (NoC0)    246765 /  84917           246774 /  85072           247115 /  85007           2.91 / 2.90 / 2.91
+placement_flat_2cores_block1     column -> row (NoC0)   1106889 / 1077065         1110298 / 1076975         1108417 / 1077122          1.03 / 1.03 / 1.03
+noc_helps_row_8cores_block16     row: rd NoC1 -> NoC0    278002 /  85066           278070 /  85139           278148 /  84912           3.27 / 3.27 / 3.28
+noc_loses_1core_block16          row: rd NoC1 -> NoC0    404600 / 429238           404699 / 429237           404466 / 429135           0.94 / 0.94 / 0.94
+```
+Run-1 spreads (min–max over 12 trials): placement_helps 246316–247525 / 84155–86778; placement_flat
+1091085–1115261 / 1076902–1077855; noc_helps 276867–279155 / 84521–85694; noc_loses 404361–404747 / 428252–429843.
+
+Probe sweep (tt-probe, `kernel_iters=8` unless noted, 12 trials × 3 launches, medians; baseline -> lever):
+
+```
+op    lever               cores block  payload            base ns    lever ns  speedup
+copy  column -> row         8    16    2048 t            971448     330382    2.94
+copy  column -> row         4    16    2048 t           1027682     466852    2.20
+copy  column -> row         2    16    2048 t           1139232     871032    1.31
+copy  column -> row         8     2    2048 t            980272     698534    1.40
+copy  column -> row         8     1    2048 t           1260383    1160093    1.09
+copy  column -> row         4     1    2048 t           2289500    2194410    1.04
+copy  column -> row         2     1    2048 t           4334477    4304911    1.01
+copy  column -> row         8     1    256 t, iters=1     20733      19106    1.09
+copy  column -> row         8    16    64 t, iters=1       6840       2582    2.65
+copy  column -> row         8    16    16 t, iters=1       2179       1441    1.51
+copy  column -> row         8    16    8 t, iters=1        1604       1254    1.28
+read  row: NoC1 -> NoC0     8    16    2048 t            968546     201563    4.81
+read  row: NoC1 -> NoC0     2    16    2048 t           1202660     726863    1.65
+read  row: NoC1 -> NoC0     1    16    2048 t           1448399    1453198    1.00
+read  row: NoC1 -> NoC0     8     1    2048 t           1037139     969321    1.07
+read  row: NoC1 -> NoC0     2     1    2048 t           3696994    3554184    1.04
+write row: NoC0 -> NoC1     8    16    2048 t           1043928     243406    4.29
+write row: NoC0 -> NoC1     8     1    2048 t           1130006     971170    1.16
+copy  row: rd NoC1 -> NoC0  8    16    2048 t           1091021     327158    3.33
+copy  row: rd NoC1 -> NoC0  8     1    2048 t           1285923    1165302    1.10
+copy  row: rd NoC1 -> NoC0  1    16    2048 t           1613496    1713602    0.94
+```
+The first WH B0 matrix above reproduces on this board (copy column/row 2.94× vs 2.91×; read row NoC0/NoC1 4.81× vs 4.8×;
+write row NoC1/NoC0 4.29× vs 4.3×).
+
+## Blackhole p150b 11×10 — bh-50-special-adamjanovic-for-reservation-188663
+
+| stamp | value |
+|---|---|
+| arch / board | Blackhole p150b, compute grid 11×10 = 110 Tensix cores, 8 DRAM banks (DRAM in NoC columns 0 and 9), CHIP_FREQ 1350 MHz |
+| metric / method | `DEVICE KERNEL DURATION [ns]`, in-process profiler. `test_noc_placement_device_perf`: `shape=(1024, 2048)`, 8 Tensix cores, `block=16`, `kernel_iters=8`, 20 profiled launches averaged. `test_noc_placement_regimes`: interleaved A,B; one trial = mean of 3 launches; median of 12 trials; `kernel_iters=2` for the line regimes, 1 for the full-grid ones; 3 runs. `*_write_split_perf` / `*_swap_columns_perf`: per case every method once per trial, starting method rotated per trial, one sample = mean of 3 launches, median of 5 trials |
+| write-split methods | `base` reads NoC0 / writes NoC1, dedicated · `dynamic` same, `NOC_MODE::DM_DYNAMIC_NOC` (control) · `split4` / `split2` / `split1` every 4th / 2nd / every output page written on NoC0 (dynamic) · `swapped` reads NoC1 / writes NoC0, dedicated |
+| swap-columns methods | `swap_columns=N`: the Tensix cores in the N logical worker columns nearest DRAM read on NoC1 / write on NoC0; the rest keep reads NoC0 / writes NoC1 (dedicated). The device names logical columns 0 and 6 as nearest DRAM on this board. `f<N>` ranks columns from the column next to bank 0 (f3 = 0, 1, 2), `e<N>` from the nearest DRAM-adjacent column (e4 = 0, 1, 5, 6), `all` = every column |
+
+### NoC × operation × placement (`test_noc_placement_device_perf`)
+
+```
+    op     placement     noc0 ns    noc1 ns  faster
+    read   column         291846     152700  NoC1 1.9x
+    read   row            107278     350990  NoC0 3.3x
+    read   diagonal       106434     151591  NoC0 1.4x
+    write  column         194967     371588  NoC0 1.9x
+    write  row            392085     104031  NoC1 3.8x
+    write  diagonal       193842     109800  NoC1 1.8x
+
+    copy (reads noc0 / writes noc1)
+    placement         ns/op  vs column
+    column         383435.5 (baseline)
+    row            164965.5   -> 2.32x
+    diagonal       165927.0   -> 2.31x
+```
+
+Mirror symmetry holds as on WH B0 n150 (read·NoC0 row 107k ≈ write·NoC1 row 104k; read·NoC1 row 351k ≈ write·NoC0
+row 392k), and the canonical reads-NoC0 / writes-NoC1 pairing wins for row and diagonal.
+
+### Regimes (`test_noc_placement_regimes`, 3 runs)
+
+```
+regime                                   baseline -> lever                           base / lever ns (median of runs)   speedup (min-max)  kind on BH
+placement_helps_8cores_block16           column -> row (NoC0), 8 cores                 97734 /  43801                   2.22-2.23x         helps
+placement_flat_2cores_block1             column -> row (NoC0), 2 cores, block=1       852423 / 829269                   1.03x              does_not_help
+noc_helps_row_8cores_block16             row: rd NoC1 -> NoC0, 8 cores                104728 /  43922                   2.38-2.39x         helps
+noc_flat_1core_block16                   row: rd NoC1 -> NoC0, 1 core                 216691 / 211978                   1.02x              does_not_help
+noc_helps_grid_dram                      grid 32 MB: rd NoC1 -> NoC0                  202160 / 150103                   1.35x              helps
+write_split_grid_l1_to_dram_quarter      grid 16 MB L1->DRAM: 1/4 writes on NoC0       61286 /  55682                   1.10-1.11x         helps (logged)
+write_split_grid_dram_half               grid 32 MB DRAM->DRAM: 1/2 on NoC0           150124 / 155747                   0.96x              does_not_help
+write_split_loses_grid_dram_to_l1_half   grid 16 MB DRAM->L1: 1/2 on NoC0              41591 /  48368                   0.86x              does_not_help
+write_split_loses_row8_half              8-core row 4 MB: 1/2 on NoC0                  43955 /  67424                   0.65x              does_not_help
+swap3_grid_8mb                           110 cores, 8 MB, block=16                     20136 /  18700                   1.08x              helps (logged)
+swap3_helps_grid65_64mb                  65 cores, 67 MB, block=16                    153500 / 152493                   1.01x              measure
+swap3_grid_34mb_block64                  110 cores, 34 MB, block=64                    77834 /  73340                   1.06x              helps (logged)
+swap3_grid_176mb                         110 cores, 176 MB, block=16                  391430 / 393322                   0.99-1.00x         does_not_help
+swap3_grid_34mb_block1                   110 cores, 34 MB, block=1                     83044 /  82175                   1.01x              does_not_help
+```
+"logged" = a measured gain under ~1.12× is below the noise margin `perf_test_utils.regime_bound` asserts, so the
+regime logs it. `swap3_helps_grid65_64mb` gained 1.01× on this board, so its BH kind is `measure`.
+
+### Write-split sweep (`test_noc_placement_write_split_perf`)
+
+GB/s = (read + write bytes) / median ns; "vs base" = base ns / method ns.
+
+```
+grid_dram_to_dram_32mb: placement=grid on 110 Tensix cores (grid 11x10) shape=(4096, 4096) (16384 bf16 tiles, 148 tiles per Tensix core) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0      149793     149361-150446       448.0   1.000x
+    dynamic                 0      150859     150345-151328       444.8   0.993x
+    split4                1/4      148944     148265-149201       450.6   1.006x
+    split2                1/2      155518     154728-156172       431.5   0.963x
+    split1                  1      222924     222429-223416       301.0   0.672x
+    swapped        all (swap)      202423     201779-202647       331.5   0.740x
+grid_dram_to_dram_64mb: placement=grid on 110 Tensix cores (grid 11x10) shape=(8192, 4096) (32768 bf16 tiles, 297 tiles per Tensix core) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0      298038     297826-298229       450.3   1.000x
+    dynamic                 0      299291     298882-299627       448.5   0.996x
+    split4                1/4      296548     295442-296647       452.6   1.005x
+    split2                1/2      305251     305072-305936       439.7   0.976x
+    split1                  1      441403     439797-442917       304.1   0.675x
+    swapped        all (swap)      394566     393394-394998       340.2   0.755x
+grid_dram_to_dram_128mb: placement=grid on 110 Tensix cores (grid 11x10) shape=(16384, 4096) (65536 bf16 tiles, 595 tiles per Tensix core) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0      596617     596582-597563       449.9   1.000x
+    dynamic                 0      598339     597548-600473       448.6   0.997x
+    split4                1/4      586354     585945-588233       457.8   1.018x
+    split2                1/2      609058     607827-610865       440.7   0.980x
+    split1                  1      877190     876649-880557       306.0   0.680x
+    swapped        all (swap)      780993     780516-783028       343.7   0.764x
+grid64_dram_to_dram_32mb: placement=grid on 64 Tensix cores (grid 11x10) shape=(4096, 4096) (16384 bf16 tiles, 256 tiles per Tensix core) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0      155010     154758-155867       432.9   1.000x
+    dynamic                 0      155379     154991-155900       431.9   0.998x
+    split4                1/4      153336     153004-154265       437.7   1.011x
+    split2                1/2      158037     157676-158491       424.6   0.981x
+    split1                  1      231064     230546-232217       290.4   0.671x
+    swapped        all (swap)      214543     214282-215823       312.8   0.723x
+grid_l1_to_dram: placement=grid on 110 Tensix cores (grid 11x10) shape=(2048, 4096) (8192 bf16 tiles, 74 tiles per Tensix core) block=16 kernel_iters=1 l1->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0       61493      60627-62976        545.7   1.000x
+    dynamic                 0       60974      60677-61891        550.3   1.009x
+    split4                1/4       55806      55673-57526        601.3   1.102x
+    split2                1/2       64924      64512-65212        516.8   0.947x
+    split1                  1      107106     106800-107629       313.3   0.574x
+    swapped        all (swap)      102034     100608-102738       328.9   0.603x
+grid_dram_to_l1: placement=grid on 110 Tensix cores (grid 11x10) shape=(2048, 4096) (8192 bf16 tiles, 74 tiles per Tensix core) block=16 kernel_iters=1 dram->l1  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0       41588      41461-41630        806.8   1.000x
+    dynamic                 0       41891      41732-42187        801.0   0.993x
+    split4                1/4       45471      45378-45726        737.9   0.915x
+    split2                1/2       48395      48287-48655        693.3   0.859x
+    split1                  1       54769      54370-54904        612.7   0.759x
+    swapped        all (swap)       68293      68033-68404        491.3   0.609x
+grid_l1_to_l1: placement=grid on 110 Tensix cores (grid 11x10) shape=(2048, 4096) (8192 bf16 tiles, 74 tiles per Tensix core) block=16 kernel_iters=1 l1->l1  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0       39504      37683-40764        849.4   1.000x
+    dynamic                 0       35346      33673-39605        949.3   1.118x
+    split4                1/4       47284      43387-48342        709.6   0.835x
+    split2                1/2       51463      49681-53169        652.0   0.768x
+    split1                  1       57526      56322-60152        583.3   0.687x
+    swapped        all (swap)       36644      34089-38333        915.7   1.078x
+row8_dram_to_dram: placement=row on 8 Tensix cores (grid 11x10) shape=(1024, 2048) (2048 bf16 tiles, 256 tiles per Tensix core) block=16 kernel_iters=2 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0       43728      43255-44174        383.7   1.000x
+    dynamic                 0       44669      44024-44695        375.6   0.979x
+    split4                1/4       45246      45058-45813        370.8   0.966x
+    split2                1/2       67563      67234-67701        248.3   0.647x
+    split1                  1      110384     110092-111223       152.0   0.396x
+    swapped        all (swap)      104895     104633-105493       159.9   0.417x
+row2_dram_to_dram: placement=row on 2 Tensix cores (grid 11x10) shape=(1024, 2048) (2048 bf16 tiles, 1024 tiles per Tensix core) block=16 kernel_iters=2 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0      107449     107354-109087       156.1   1.000x
+    dynamic                 0      122326     122200-122483       137.2   0.878x
+    split4                1/4      136157     136082-136212       123.2   0.789x
+    split2                1/2      139763     139711-139868       120.0   0.769x
+    split1                  1      155273     154090-157028       108.0   0.692x
+    swapped        all (swap)      144639     144383-144791       116.0   0.743x
+core1_dram_to_dram: placement=row on 1 Tensix cores (grid 11x10) shape=(1024, 2048) (2048 bf16 tiles, 2048 tiles per Tensix core) block=16 kernel_iters=2 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0      211877     211862-212185        79.2   1.000x
+    dynamic                 0      242912     242889-242954        69.1   0.872x
+    split4                1/4      271223     271115-271395        61.9   0.781x
+    split2                1/2      278153     278039-278216        60.3   0.762x
+    split1                  1      273011     272313-273183        61.5   0.776x
+    swapped        all (swap)      216649     216476-216717        77.4   0.978x
+core1_block64_dram_to_dram: placement=row on 1 Tensix cores (grid 11x10) shape=(1024, 2048) (2048 bf16 tiles, 2048 tiles per Tensix core) block=64 kernel_iters=2 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    method   other-NoC writes   median ns            min-max ns    GB/s  vs base
+    base                    0      136195     136177-136397       123.2   1.000x
+    dynamic                 0      185794     185778-185844        90.3   0.733x
+    split4                1/4      215704     215655-215849        77.8   0.631x
+    split2                1/2      222609     222576-222662        75.4   0.612x
+    split1                  1      195634     195486-195737        85.8   0.696x
+    swapped        all (swap)      135711     135594-135843       123.6   1.004x
+```
+
+### Swap-columns sweep (`test_noc_placement_swap_columns_perf`)
+
+Size = read + write bytes per launch; "vs base" = base ns / method ns.
+
+```
+grid_8mb: placement=grid on 110 Tensix cores (grid 11x10) shape=(1024, 2048) (2048 bf16 tiles, 18 tiles per Tensix core, 8 MB read+write) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                              20200      19948-20266        415.3   1.000x
+    f1     [0]                            19343      19163-19674        433.7   1.044x
+    f2     [0, 1]                         18975      18878-19137        442.1   1.065x
+    f3     [0, 1, 2]                      18583      18515-18643        451.4   1.087x
+    f4     [0, 1, 2, 3]                   19299      19143-19576        434.7   1.047x
+    f6     [0, 1, 2, 3, 4, 5]             20964      20892-21051        400.1   0.964x
+    e2     [0, 6]                         18904      18829-19146        443.7   1.069x
+    e3     [0, 1, 6]                      18580      18568-18591        451.5   1.087x
+    e4     [0, 1, 5, 6]                   19247      19205-19322        435.8   1.049x
+    e6     [0, 1, 2, 5, 6, 7]             21265      21198-21356        394.5   0.950x
+    all    all                            32919      32457-33090        254.8   0.614x
+grid_32mb: placement=grid on 110 Tensix cores (grid 11x10) shape=(2048, 4096) (8192 bf16 tiles, 74 tiles per Tensix core, 34 MB read+write) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                              76270      75721-76318        439.9   1.000x
+    f1     [0]                            75794      75661-76012        442.7   1.006x
+    f2     [0, 1]                         76049      75808-76097        441.2   1.003x
+    f3     [0, 1, 2]                      75085      74964-75297        446.9   1.016x
+    f4     [0, 1, 2, 3]                   73945      73157-74910        453.8   1.031x
+    f6     [0, 1, 2, 3, 4, 5]             80743      80447-80966        415.6   0.945x
+    e2     [0, 6]                         75094      74131-75672        446.8   1.016x
+    e3     [0, 1, 6]                      74859      74353-75167        448.2   1.019x
+    e4     [0, 1, 5, 6]                   73507      73431-73850        456.5   1.038x
+    e6     [0, 1, 2, 5, 6, 7]             78150      77689-78687        429.4   0.976x
+    all    all                           105186     104861-105392       319.0   0.725x
+grid_64mb: placement=grid on 110 Tensix cores (grid 11x10) shape=(4096, 4096) (16384 bf16 tiles, 148 tiles per Tensix core, 67 MB read+write) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                             149863     149332-150229       447.8   1.000x
+    f1     [0]                           150461     149919-150875       446.0   0.996x
+    f2     [0, 1]                        151213     150184-151644       443.8   0.991x
+    f3     [0, 1, 2]                     150185     149589-151285       446.8   0.998x
+    f4     [0, 1, 2, 3]                  147955     146469-148257       453.6   1.013x
+    f6     [0, 1, 2, 3, 4, 5]            159836     159005-160287       419.9   0.938x
+    e2     [0, 6]                        150370     149376-151903       446.3   0.997x
+    e3     [0, 1, 6]                     149831     149629-150897       447.9   1.000x
+    e4     [0, 1, 5, 6]                  147830     147453-148151       454.0   1.014x
+    e6     [0, 1, 2, 5, 6, 7]            155741     154144-156285       430.9   0.962x
+    all    all                           202322     201131-202575       331.7   0.741x
+grid_168mb: placement=grid on 110 Tensix cores (grid 11x10) shape=(10752, 4096) (43008 bf16 tiles, 390 tiles per Tensix core, 176 MB read+write) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                             391618     391231-392175       449.8   1.000x
+    f1     [0]                           392147     391983-392829       449.2   0.999x
+    f2     [0, 1]                        391687     390968-392402       449.7   1.000x
+    f3     [0, 1, 2]                     393161     392350-393363       448.1   0.996x
+    f4     [0, 1, 2, 3]                  387066     385686-390362       455.1   1.012x
+    f6     [0, 1, 2, 3, 4, 5]            416236     415754-417178       423.2   0.941x
+    e2     [0, 6]                        392097     391928-393791       449.3   0.999x
+    e3     [0, 1, 6]                     394035     393294-394601       447.1   0.994x
+    e4     [0, 1, 5, 6]                  386037     385394-387840       456.3   1.014x
+    e6     [0, 1, 2, 5, 6, 7]            402741     402116-403339       437.4   0.972x
+    all    all                           514608     513302-515484       342.3   0.761x
+grid_168mb_block4: placement=grid on 110 Tensix cores (grid 11x10) shape=(10752, 4096) (43008 bf16 tiles, 390 tiles per Tensix core, 176 MB read+write) block=4 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                             397124     395995-398579       443.6   1.000x
+    f1     [0]                           396308     395817-397576       444.5   1.002x
+    f2     [0, 1]                        397172     395978-398442       443.5   1.000x
+    f3     [0, 1, 2]                     400342     399527-402966       440.0   0.992x
+    f4     [0, 1, 2, 3]                  397527     396425-400700       443.1   0.999x
+    f6     [0, 1, 2, 3, 4, 5]            409730     407817-410503       429.9   0.969x
+    e2     [0, 6]                        399357     397945-401279       441.1   0.994x
+    e3     [0, 1, 6]                     402704     401741-404293       437.4   0.986x
+    e4     [0, 1, 5, 6]                  388501     388100-389544       453.4   1.022x
+    e6     [0, 1, 2, 5, 6, 7]            401844     399874-403009       438.4   0.988x
+    all    all                           520559     519766-520653       338.4   0.763x
+grid_168mb_block32: placement=grid on 110 Tensix cores (grid 11x10) shape=(10752, 4096) (43008 bf16 tiles, 390 tiles per Tensix core, 176 MB read+write) block=32 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                             392091     391401-392286       449.3   1.000x
+    f1     [0]                           392001     391788-392313       449.4   1.000x
+    f2     [0, 1]                        395164     393981-396836       445.8   0.992x
+    f3     [0, 1, 2]                     393677     392433-394561       447.5   0.996x
+    f4     [0, 1, 2, 3]                  386575     385630-390505       455.7   1.014x
+    f6     [0, 1, 2, 3, 4, 5]            419261     416211-419978       420.2   0.935x
+    e2     [0, 6]                        393359     392313-393903       447.8   0.997x
+    e3     [0, 1, 6]                     395393     394484-398376       445.5   0.992x
+    e4     [0, 1, 5, 6]                  386756     384128-387299       455.5   1.014x
+    e6     [0, 1, 2, 5, 6, 7]            407788     406977-410018       432.0   0.962x
+    all    all                           512800     511456-514143       343.5   0.765x
+grid_32mb_block1: placement=grid on 110 Tensix cores (grid 11x10) shape=(2048, 4096) (8192 bf16 tiles, 74 tiles per Tensix core, 34 MB read+write) block=1 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                              83187      83001-83230        403.4   1.000x
+    f1     [0]                            83986      83544-84826        399.5   0.990x
+    f2     [0, 1]                         84401      83079-85023        397.6   0.986x
+    f3     [0, 1, 2]                      82517      80601-83693        406.6   1.008x
+    f4     [0, 1, 2, 3]                   78516      78285-79086        427.4   1.059x
+    f6     [0, 1, 2, 3, 4, 5]             82249      82141-83439        408.0   1.011x
+    e2     [0, 6]                         83197      81963-84533        403.3   1.000x
+    e3     [0, 1, 6]                      81515      80608-82261        411.6   1.021x
+    e4     [0, 1, 5, 6]                   80359      78860-80723        417.6   1.035x
+    e6     [0, 1, 2, 5, 6, 7]             82634      81764-82759        406.1   1.007x
+    all    all                           107489     106800-107921       312.2   0.774x
+grid65_64mb: placement=grid on 65 Tensix cores (grid 11x10) shape=(4096, 4096) (16384 bf16 tiles, 252 tiles per Tensix core, 67 MB read+write) block=16 kernel_iters=1 dram->dram  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                             153435     152812-153983       437.4   1.000x
+    f1     [0]                           155632     155210-155947       431.2   0.986x
+    f2     [0, 1]                        154454     154016-155309       434.5   0.993x
+    f3     [0, 1, 2]                     152223     151735-152716       440.9   1.008x
+    f4     [0, 1, 2, 3]                  148936     148134-150418       450.6   1.030x
+    f6     [0, 1, 2, 3, 4, 5]            164640     162411-165385       407.6   0.932x
+    e2     [0, 6]                        154799     154359-155607       433.5   0.991x
+    e3     [0, 1, 6]                     153147     151725-153736       438.2   1.002x
+    e4     [0, 1, 5, 6]                  149195     148564-149642       449.8   1.028x
+    e6     [0, 1, 2, 5, 6, 7]            159023     157748-159626       422.0   0.965x
+    all    all                           211490     209589-212046       317.3   0.725x
+grid_dram_to_l1_32mb: placement=grid on 110 Tensix cores (grid 11x10) shape=(2048, 4096) (8192 bf16 tiles, 74 tiles per Tensix core, 34 MB read+write) block=16 kernel_iters=1 dram->l1  N=5 rotated trials x 3 launches (median)  CHIP_FREQ=1350.0 MHz
+    column order nearest-DRAM first: first=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] every=[0, 6, 1, 5, 7, 2, 4, 8, 3, 9, 10]
+    method swapped cols               median ns            min-max ns    GB/s  vs base
+    base   -                              41504      41458-41641        808.5   1.000x
+    f1     [0]                            39623      39427-39713        846.8   1.047x
+    f2     [0, 1]                         38518      38290-38825        871.1   1.078x
+    f3     [0, 1, 2]                      37468      37379-37611        895.6   1.108x
+    f4     [0, 1, 2, 3]                   39883      39417-40132        841.3   1.041x
+    f6     [0, 1, 2, 3, 4, 5]             43937      43446-44519        763.7   0.945x
+    e2     [0, 6]                         39274      39128-39368        854.4   1.057x
+    e3     [0, 1, 6]                      37693      37451-37799        890.2   1.101x
+    e4     [0, 1, 5, 6]                   37546      37345-38779        893.7   1.105x
+    e6     [0, 1, 2, 5, 6, 7]             44798      43306-45943        749.0   0.926x
+    all    all                            68155      67994-68281        492.3   0.609x
+```
+
+### Reading it
+- **Same verdicts as WH B0 n150 on the line regimes, smaller gains.** Placement column → row: 2.22–2.23× (WH B0
+  2.91×); reads NoC1 → NoC0 on a spread row: 2.38–2.39× (WH B0 3.27×); both latency-bound / single-Tensix-core
+  cases are flat (1.02–1.03×). The column baseline suffers less on BH p150b (97.7 µs vs 246.8 µs on WH B0, while the
+  row lever is 43.8 vs 84.9 µs) — consistent with the 64 B NoC flit (WH 32 B) relieving the shared column links; not
+  isolated. Row ≈ diagonal (copy 2.32× vs 2.31×). The boundary sweep (outstanding reads 4–64) was not run on BH.
+- **Write split.** Every full-grid DRAM→DRAM footprint already runs at ~450 GB/s unsplit (433 GB/s on 64 Tensix
+  cores), and no split moves it past ~458 GB/s: 1/4 is 1.01–1.02×, 1/2 0.96–0.98×. The only case below the ceiling
+  that the split lifts is the write-only L1→DRAM copy (NoC1 writes DRAM at 273 GB/s; a quarter on NoC0 → 301 GB/s,
+  1.10×). A few Tensix cores and L1 destinations lose (1/4 or 1/2: 0.61–0.97×). Dynamic NoC mode alone costs 12–27%
+  on 1–2 Tensix cores and ~nothing on ≥ 8 (the L1→L1 case has a noisy baseline, 37.7–40.8 µs, and is not read).
+- **Swapped pairing:** full grid 32 MB 0.74×, 64–128 MB 0.76×, DRAM copy with L1 on one side 0.60–0.61×, 8-core
+  row 0.42×, 1 Tensix core 0.98–1.00×.
+- **Column swap.** It pays where the usual pairing is below the DRAM ceiling and bandwidth-bound: the 8 MB
+  whole-grid stream (415 GB/s: f3 1.09×), the NoC-bound DRAM→L1 copy (f3 1.11×) and, in the regimes test, the 34 MB
+  copy at 64 pages per barrier (1.06×). A longer whole-grid stream already at ~440–450 GB/s is flat (f3 0.99–1.02×),
+  as is the latency-bound 34 MB copy at 1 page per barrier (1.01×) and the 65-Tensix-core partial grid (1.01×;
+  five full rows of 11 plus 10 Tensix cores of a sixth). 3 columns (f3 / e3) is best on the short and NoC-bound
+  copies, 4 (f4 / e4) elsewhere at 1.01–1.06×; 6 columns lose 0.93–0.97× on every bandwidth-bound copy, and every
+  column (the full swap) loses 0.61–0.77×.
+- **Mechanism:** not isolated. Per-column times were not measured.
