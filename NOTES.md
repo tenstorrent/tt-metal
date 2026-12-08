@@ -429,7 +429,7 @@ after the first is on origin/ltx-rt and after its own CPU tests, `ttp checks` an
 - The read script for the second commit's clips is not written: use `scratch/p0c1494.py` (`load`, `encode`, `read`, `pinned`, `fur`, `STILL`, `picture_frame`) as the steps under "Run 5547, state at 02:36 PST" say.
 - Next: steps 1 and 2 of that section, unchanged.
 
-## Run 5558, hand-off at about 03:20 PST 12-08 (waiting; supersedes the "Exact next step" of run 5547)
+## Run 5558, hand-off at about 03:10 PST 12-08 (waiting; supersedes the "Exact next step" of run 5547)
 ### Done in this run
 - First commit's device rows are judged (read `/home/smarton/fasth3/private/erosmax-colour/t1487/device/read.txt`,
   blx04 jobs 034, 039, 044, 049, head 15bb9b9ec960): P3a pass (key off = base byte for byte, twice, sound too; cold =
