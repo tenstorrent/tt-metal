@@ -4,7 +4,7 @@
 
 """Device-free checks around the denoise of a request. The decode order after it: a coresident pipeline
 decodes the audio first and hands it to `on_audio` before the video VAE starts; elsewhere the video goes
-first. And the step-cache default a request hands to it."""
+first. The step-cache default a request hands to it. And the chroma trim of a listed job's decoded clip."""
 
 from types import SimpleNamespace
 
@@ -17,7 +17,15 @@ import ttnn
 from ....pipelines.events import null_callback
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import _PROMPT_REUSE_ENV as PROMPT_REUSE_ENV
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, MiniMaxH3Pipeline
-from ....pipelines.minimax_h3.policy import EROS_MAX_V1_TURBO, get_num_frames, video_latent_num_frames
+from ....pipelines.minimax_h3.policy import (
+    CHROMA_RAMP_TRIM_ENV,
+    EROS_MAX_V1_TURBO,
+    EROS_MAX_V1_TURBO_MYSTIC,
+    LOWRES_UPSCALE_ENV,
+    REFINE_STEPS_ENV,
+    get_num_frames,
+    video_latent_num_frames,
+)
 
 
 def _pipeline(coresident: bool, calls: list):
@@ -196,3 +204,108 @@ def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
             keyframe_anchors=("first", "last"),
         )
         assert pipeline.overlaps == [(overlap, False)], (forwards, passes)
+
+
+def _ramp_clip(rise: float, num_frames: int = 20, height: int = 768, width: int = 1344) -> np.ndarray:
+    """A planar yuv420 clip whose chroma about 128 grows over frames 1-8 to `rise` times frame 0's and stays there."""
+    rng = np.random.default_rng(0)
+    clip = rng.integers(0, 256, (num_frames, height * 3 // 2, width), dtype=np.uint8)
+    chroma = rng.integers(-60, 61, (height // 2, width)).astype(np.float32)
+    for at in range(num_frames):
+        clip[at, height:] = np.rint(128 + (1 + (rise - 1) * min(at, 8) / 8) * chroma)
+    return clip
+
+
+def _chroma_magnitudes(clip: np.ndarray, height: int = 768) -> np.ndarray:
+    u, v = np.split(clip[:, height:].astype(np.float32) - 128, 2, axis=1)
+    return np.hypot(u, v).mean(axis=(1, 2))
+
+
+def test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first_frame(monkeypatch):
+    """ErosMax's two-pass start-picture clip at 10 s 1344x768 gains colour over its first frames. Its decode scales
+    the chroma of frames 1 on back to frame 0's, in the frames the request's `on_video_frames` gets and in the clip
+    it returns alike, and leaves frame 0 and the luma. `MINIMAX_H3_CHROMA_RAMP_TRIM=0`, a clip whose colour does not
+    rise or rises too far for a ramp, and every other job decode as before, through the request's own callback."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the refine pass frees its stand-in prompt
+    monkeypatch.setenv(LOWRES_UPSCALE_ENV, "learned")
+    monkeypatch.setenv(REFINE_STEPS_ENV, "3")
+
+    def render(clip, weights=EROS_MAX_V1_TURBO, anchors=("first",), stage=(8, 32, 56), streamed=True):
+        """The clip a two-pass job returns, the frames it handed out, whether the decode got the request's own
+        `on_frames`, and the trim's log lines."""
+        logs, handed, given = [], [], []
+        pipeline = _pipeline(True, [])
+        pipeline._log = logs.append
+        pipeline._lowres_weights = lambda: weights
+        pipeline.transformer_config, pipeline._warming = {"patch_size": (1, 2, 2)}, False  # for the low-res gate
+        pipeline._first_pass = lambda *request: stage
+        pipeline._denoise_lowres = (
+            lambda transformer, layout, embeds, video, audio, scheduler, audio_scheduler, *rest, stage: (
+                video,
+                audio,
+                scheduler,
+                audio_scheduler,
+            )
+        )
+        pipeline._refine_schedulers = lambda: ("video schedule", "audio schedule")
+        pipeline._refine_noise = lambda *shape: None
+        pipeline._denoise_refine = lambda transformer, layout, embeds, video, *rest, **kwargs: video
+
+        def decode_video(vae, rows, *args, on_frames=None):
+            # as the VAE: read-only views of the clip it returns, the first of 17 frames
+            given.append(on_frames)
+            out = clip.copy()
+            for start, stop in ((0, 17), (17, len(out))):
+                frames = out[start:stop]
+                frames.flags.writeable = False
+                if on_frames is not None:
+                    on_frames(frames)
+            return out
+
+        pipeline._decode_video = decode_video
+        on_video_frames = (lambda frames: handed.append(frames.copy())) if streamed else None
+        output = _run(
+            pipeline,
+            None,
+            layout=SimpleNamespace(num_condition_video_rows=2, num_condition_audio_rows=0),
+            scheduler=SimpleNamespace(num_inference_steps=8),
+            num_inference_steps=9,
+            num_latent_frames=video_latent_num_frames(get_num_frames(10)),
+            latent_height=48,
+            latent_width=84,
+            keyframe_anchors=anchors,
+            on_video_frames=on_video_frames,
+        )
+        logs = [line for line in logs if line.startswith("chroma ramp trim")]
+        return output.video, handed and np.concatenate(handed), given == [on_video_frames], logs
+
+    rising = _ramp_clip(1.05)
+    assert _chroma_magnitudes(rising)[8:].min() > 1.045 * _chroma_magnitudes(rising)[0]
+    for streamed in (True, False):
+        video, handed, own, logs = render(rising, streamed=streamed)
+        assert not own and not logs
+        assert not streamed or np.array_equal(handed, video)
+        assert np.array_equal(video[0], rising[0]) and np.array_equal(video[:, :768], rising[:, :768])
+        held = _chroma_magnitudes(video) / _chroma_magnitudes(rising)[0]
+        assert np.abs(held - 1).max() < 0.005, held
+
+    for clip, gain in ((_ramp_clip(1.0), "1.0000"), (_ramp_clip(1.10), "0.9116")):
+        video, handed, own, logs = render(clip)
+        assert np.array_equal(video, clip) and np.array_equal(handed, clip)
+        assert logs == [f"chroma ramp trim: gain {gain} at frame 8 is outside 0.93 to 0.99; as decoded"]
+    video, handed, own, logs = render(rising[:8])  # no frame 8 in the first frames out
+    assert np.array_equal(video, rising[:8]) and len(logs) == 1
+
+    for job in (
+        dict(weights=EROS_MAX_V1_TURBO_MYSTIC),
+        dict(weights=None),  # an adapter pipeline, the reference weights
+        dict(anchors=()),
+        dict(anchors=("first", "last")),
+        dict(stage=(4, 32, 56)),
+        dict(stage=None),  # one pass and a refine pass
+    ):
+        video, handed, own, logs = render(rising, **job)
+        assert own and not logs and np.array_equal(video, rising) and np.array_equal(handed, rising), job
+    monkeypatch.setenv(CHROMA_RAMP_TRIM_ENV, "0")
+    video, handed, own, logs = render(rising)
+    assert own and not logs and np.array_equal(video, rising) and np.array_equal(handed, rising)

@@ -116,6 +116,7 @@ from ...utils.tracing import StateTensor, Tracer
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
 from ..pipeline_api import PipelineAPIMixin
 from ..residency import Shard
+from .chroma_ramp import ChromaRampTrim
 from .conditioning import MINIMAX_H3_PIXEL_MEAN as _MINIMAX_H3_PIXEL_MEAN
 from .conditioning import MINIMAX_H3_PIXEL_STD as _MINIMAX_H3_PIXEL_STD
 from .conditioning import encode_keyframes, keyframe_condition_noise
@@ -176,6 +177,7 @@ from .policy import (
     VAE_TILE_OVERLAP_ENV,
     SolSchedule,
     align_num_frames,
+    chroma_ramp_trim,
     decodable_canvases,
     get_num_frames,
     image_keyframe_anchors,
@@ -3264,6 +3266,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             latent_width,
             whole_schedule.num_inference_steps if one_pass else None,
         )
+        on_frames = self._decode_on_frames(
+            on_video_frames,
+            reference_kinds,
+            keyframe_anchors,
+            num_latent_frames,
+            latent_height,
+            latent_width,
+            first_pass if refine is not None else None,
+        )
         with self._track_cache_misses(on_event, "vae"):
             video = self._decode_video(
                 self._vae,
@@ -3272,7 +3283,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 latent_height,
                 latent_width,
                 layout.num_condition_video_rows,
-                on_frames=on_video_frames,
+                on_frames=on_frames,
             )
         if audio is None:
             audio = decode_audio()
@@ -4444,6 +4455,36 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 self._release_denoise_traces()
             self._overlap_32_built |= {job}
         self._vae.set_decode_tile_overlap(overlap)
+
+    def _decode_on_frames(
+        self,
+        on_video_frames: Callable[[np.ndarray], None] | None,
+        reference_kinds: Sequence[str] | None,
+        keyframe_anchors: Sequence[str],
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        first_pass: tuple[int, int, int] | str | None,
+    ) -> Callable[[np.ndarray], None] | None:
+        """The video decode's `on_frames` for the job about to decode: the request's own, behind a `ChromaRampTrim`
+        for a job `chroma_ramp_trim` lists. `first_pass` is the low-res stage of a job that ran both passes
+        (`_first_pass`), None for any other job. The trim is of the yuv420 planes: no other output type has it."""
+        ratio = self.vae_config.spatial_compression_ratio
+        height, width = latent_height * ratio, latent_width * ratio
+        passes = None
+        if isinstance(first_pass, tuple):
+            forwards, low_height, low_width = first_pass
+            passes = (forwards, low_width * ratio, low_height * ratio, refine_steps(os.environ))
+        listed = self.vae_output_type == "yuv420" and chroma_ramp_trim(
+            os.environ,
+            self._tile_overlap_weights(),
+            sol_ref_job_kind(reference_kinds, keyframe_anchors),
+            num_latent_frames,
+            width,
+            height,
+            passes,
+        )
+        return ChromaRampTrim(height, on_video_frames, self._log) if listed else on_video_frames
 
     def _warm_vae_decode_overlap_32(self) -> None:
         """Decode each job `VAE_TILE_OVERLAP_32` lists for the loaded weights once at 32 px tile overlap, at its own
