@@ -1847,7 +1847,11 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t all_heads_num_q_chunks = B * NH * sizing_num_q_chunks;
     const uint32_t max_q_per_core = tt::div_up(all_heads_num_q_chunks, num_cores);
 
-    const uint32_t q_buffer_factor = (max_q_per_core > 1) ? 2 : 1;
+    // lazy_rescale keeps the running output and sum in Float32 slots. At the largest chunk sizes in use
+    // (Q chunk 8 tiles, K chunk 16 tiles, head dim 4 tiles) those slots only fit L1 beside a single Q
+    // buffer, so the reader fetches the next Q chunk when the compute kernel has released the current one.
+    const bool lazy_rescale_slots = args.program_config.has_value() && args.program_config->lazy_rescale;
+    const uint32_t q_buffer_factor = (max_q_per_core > 1 && !lazy_rescale_slots) ? 2 : 1;
 
     log_debug(tt::LogOp, "max_q_per_core: {}", max_q_per_core);
 
@@ -2535,7 +2539,6 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // Lazy rescale (SDPA_LAZY_RESCALE) accumulates every accepted K chunk in place onto the running output and sum
     // slots, so both are Float32 as in the sparse ring kernel: small late increments are not rounded away. With it
     // off every format below is unchanged.
-    const bool lazy_rescale_slots = args.program_config.has_value() && args.program_config->lazy_rescale;
     tt::DataFormat out_im_df = lazy_rescale_slots ? tt::DataFormat::Float32 : im_df;
     tt::DataFormat sum_df =
         (fp32_dest_acc_en || lazy_rescale_slots) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
