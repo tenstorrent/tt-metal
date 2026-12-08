@@ -8,28 +8,41 @@ was tested at.
 A preset holds what depends on the model, the hardware and the method, and not on the job: the mesh and its
 parallelism (``device_config``), the implementation and the runner (``transformer_config``'s ``model_type`` and
 ``runner_type``) and the precision (``training_config.precision``). A job (the data, the hyperparameters, the run
-length, validation and checkpoints) is laid over it:
+length, validation and checkpoints) is laid over it. ``tt-train/configs/training_presets/llama_3_2_1b/p150_lora.yaml``:
 
     preset:
       name: llama-3.2-1b/p150-lora
       models: [meta-llama/Llama-3.2-1B, meta-llama/Llama-3.2-1B-Instruct]
+      hf_config:                      # the values in their config.json the limits depend on: a local directory
+        model_type: llama             # whose config.json has them (a copy or a fine-tune) is covered too
+        hidden_size: 2048
+        intermediate_size: 8192
+        num_hidden_layers: 16
+        num_attention_heads: 32
+        num_key_value_heads: 8
+        vocab_size: 128256
+        tie_word_embeddings: true
       device_type: p150
       method: lora                    # lora: sft_config.lora is set; full: every weight trains
       limits:                         # the largest job it was run at
         max_sequence_length: 2048     # transformer_config.max_sequence_length
-        max_tokens_per_device: 16384  # training_config.batch_size per data-parallel device, times that length
-    device_config: {mesh_shape: [1, 1]}
-    transformer_config: {runner_type: default}
+        max_tokens_per_device: 4096   # training_config.batch_size per data-parallel device, times that length
+    device_config:
+      mesh_shape: [1, 1]
+    transformer_config:
+      runner_type: memory_efficient   # gradient checkpointing: recompute each block in the backward pass
 
 ``register_preset`` registers one, from a YAML file or a mapping: a plug-in registers its own from its plug-in module.
 The built-in ones are the files under ``tt-train/configs/training_presets``. ``apply_preset(name, job)`` lays a job over
 a preset, with no device and before anything is downloaded: the job may not set what the preset sets, its model must
-be one the preset covers and its method the preset's, and it must stay within the limits.
+be one the preset covers (a hub id it names, or a local directory whose ``config.json`` has its ``hf_config``) and its
+method the preset's, and it must stay within the limits.
 """
 
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import math
 import os
@@ -64,6 +77,7 @@ class PresetHeader(Block):
 
     name: str = Field(min_length=1)
     models: list[str] = Field(min_length=1)
+    hf_config: Optional[dict[str, Any]] = Field(default=None, min_length=1)
     device_type: str = Field(min_length=1)
     method: Literal["lora", "full"]
     limits: Limits
@@ -82,6 +96,32 @@ class Preset:
     config: Mapping[str, Any]
     source: str
     description: Optional[str] = None
+    hf_config: Optional[Mapping[str, Any]] = None
+
+    def covers(self, model: str) -> bool:
+        """Whether the preset trains *model*: a name in ``models``, or a local HuggingFace directory whose
+        ``config.json`` has every value ``hf_config`` lists (a copy or a fine-tune of one of them). A hub id is
+        covered by its name only: nothing is downloaded."""
+        return self._not_covered(model) is None
+
+    def _not_covered(self, model: Any) -> Optional[str]:
+        """None when the preset covers *model*; else the end of a refusal saying why ("" when the name says it)."""
+        if model in self.models:
+            return None
+        if self.hf_config is None or not isinstance(model, str) or not Path(model).is_dir():
+            return ""
+        try:
+            config = json.loads((Path(model) / "config.json").read_text())
+        except FileNotFoundError:
+            return ": it has no config.json"
+        except (OSError, ValueError) as error:
+            return f": its config.json can't be read ({error})"
+        wrong = [
+            f"{key} {config[key]!r}, not {value!r}" if key in config else f"no {key}"
+            for key, value in self.hf_config.items()
+            if key not in config or config[key] != value
+        ]
+        return f": its config.json has {'; '.join(wrong)}" if wrong else None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any], source: str) -> "Preset":
@@ -111,6 +151,7 @@ class Preset:
             config=copy.deepcopy(config),
             source=source,
             description=header.description,
+            hf_config=copy.deepcopy(header.hf_config),
         )
 
 
@@ -172,8 +213,9 @@ def get_preset(name: str) -> Preset:
 
 
 def find_presets(model: str, device_type: str, method: str) -> list[Preset]:
-    """The presets that train *model* on *device_type* with *method* (``lora`` or ``full``)."""
-    return [p for p in presets() if model in p.models and p.device_type == device_type.lower() and p.method == method]
+    """The presets that train *model* (a hub id, or a local directory: ``Preset.covers``) on *device_type* with
+    *method* (``lora`` or ``full``)."""
+    return [p for p in presets() if p.device_type == device_type.lower() and p.method == method and p.covers(model)]
 
 
 def method_of(config: Mapping[str, Any]) -> str:
@@ -204,8 +246,10 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
             held.update(copy.deepcopy(dict(fragment)))
     training = config.get("training_config") or {}
     name = f"the preset {preset.name!r}"
-    if training.get("model_source") not in preset.models:
-        raise ValueError(f"{name} trains {list(preset.models)}, not {training.get('model_source')!r}")
+    source = training.get("model_source")
+    if (why := preset._not_covered(source)) is not None:
+        local = " or a local directory whose config.json has its hf_config" if preset.hf_config else ""
+        raise ValueError(f"{name} trains {list(preset.models)}{local}, not {source!r}{why}")
     if (method := method_of(config)) != preset.method:
         raise ValueError(f"{name} is for {preset.method} training, and the job's is {method}")
     length = read_transformer(config).max_sequence_length

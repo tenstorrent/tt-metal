@@ -225,6 +225,15 @@ run at. A job (the data, the hyperparameters, the run length, validation and che
 preset:
   name: llama-3.2-1b/p150-lora
   models: [meta-llama/Llama-3.2-1B, meta-llama/Llama-3.2-1B-Instruct]
+  hf_config:                        # what the limits depend on in the models' config.json
+    model_type: llama
+    hidden_size: 2048
+    intermediate_size: 8192
+    num_hidden_layers: 16
+    num_attention_heads: 32
+    num_key_value_heads: 8
+    vocab_size: 128256
+    tie_word_embeddings: true
   device_type: p150
   method: lora                      # lora: sft_config.lora is set; full: every weight trains
   limits:                           # the largest job it was run at
@@ -247,10 +256,15 @@ downloaded, and refuses a job that sets what the preset sets, whose `model_sourc
 method isn't the preset's, or that is longer or wider than its limits. `find_presets(model, device_type, method)` finds
 the presets for a deployment, which is how a training server picks one.
 
+A preset covers the hub ids in its `models`, and a local directory whose `config.json` has every value its optional
+`hf_config` lists: a copy of one of those models, or a fine-tune of one, such as a `ttml.training.export` directory.
+The limits depend on the architecture and its sizes, not on the name. A hub id it doesn't name isn't looked up: nothing
+is downloaded before the job is accepted.
+
 The built-in presets are the files under `tt-train/configs/training_presets`; a plug-in registers its own with
 `ttml.training.register_preset(path_or_mapping)`. `tests/e2e/test_training_presets.py` runs every built-in preset of
-the machine's device types (`TT_TRAINING_DEVICE_TYPE=p150`) at its limits, and checks that the validation loss falls:
-what a preset's limits claim is what it ran.
+the machine's device types (`TT_TRAINING_DEVICE_TYPE=p150`) at its limits, and checks that the validation loss falls
+and that the preset's `hf_config` is its model's: what a preset's limits claim is what it ran.
 
 | Preset | Mesh | Limits (sequence, tokens a device) |
 |---|---|---|
