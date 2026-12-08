@@ -3,25 +3,30 @@
 
 #include "groupnorm_program_factory.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
-#include <functional>
+#include <cctype>
+#include <filesystem>
+#include <map>
+#include <mutex>
 #include <optional>
-#include <span>
+#include <set>
 #include <string>
-#include <unordered_map>
+#include <tuple>
 #include <utility>
-#include <variant>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
-#include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <fmt/format.h>
+
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "kernels/groupnorm_args.hpp"
+#include "ttnn/core.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
@@ -29,45 +34,12 @@ namespace ttnn::operations::normalization::group_norm {
 
 using namespace tt::tt_metal;
 namespace args = ::groupnorm_kernel_args;
-namespace cb = ::groupnorm_kernel_args::cb;
 
 namespace {
 
 constexpr const char* kFactoryKernelDir = "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/";
-// unpack_to_dest_mode vector length (covers Wormhole 32 / Blackhole 64 CB slots).
-constexpr uint32_t kUnpackModeSlots = 64;
 
-std::string factory_kernel_path(const char* name) { return std::string(kFactoryKernelDir) + name; }
-
-using RtArgs = std::vector<std::variant<uint32_t, Buffer*>>;
-
-CBDescriptor plain_cb(
-    uint32_t total,
-    const CoreRangeSet& cores,
-    std::initializer_list<std::pair<uint32_t, std::pair<tt::DataFormat, uint32_t>>> formats) {
-    CBDescriptor d{.total_size = total, .core_ranges = cores};
-    for (const auto& [idx, fp] : formats) {
-        d.format_descriptors.push_back(CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(idx), .data_format = fp.first, .page_size = fp.second});
-    }
-    return d;
-}
-
-// Zero-copy CB over the core's own shard: tile-sized pages spanning the shard's whole tiles.
-CBDescriptor shard_backed_cb(
-    const Tensor& tensor, const planner::Plan& plan, std::initializer_list<uint32_t> indices, tt::DataFormat df) {
-    const auto& spec = *tensor.memory_config().shard_spec();
-    const uint32_t in_tile = plan.fmt.in_tile;
-    const uint32_t shard_bytes = spec.shape[0] * spec.shape[1] * plan.fmt.in_elem;
-    const uint32_t total = (shard_bytes / in_tile) * in_tile;
-    CBDescriptor d = ttnn::cb_descriptor_from_sharded_tensor(static_cast<uint8_t>(*indices.begin()), tensor, 0, total);
-    d.format_descriptors.clear();
-    for (uint32_t idx : indices) {
-        d.format_descriptors.push_back(
-            CBFormatDescriptor{.buffer_index = static_cast<uint8_t>(idx), .data_format = df, .page_size = in_tile});
-    }
-    return d;
-}
+std::filesystem::path factory_kernel_path(const char* name) { return std::filesystem::path(kFactoryKernelDir) / name; }
 
 CoreRangeSet merged(const std::vector<CoreCoord>& cores) {
     std::vector<CoreRange> ranges;
@@ -76,6 +48,116 @@ CoreRangeSet merged(const std::vector<CoreCoord>& cores) {
         ranges.emplace_back(c, c);
     }
     return CoreRangeSet(ranges).merge_ranges();
+}
+
+std::string upper(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+// Kernel names. The cache hit names kernels again (compute's eps_bits; interleaved: every kernel's addresses), so these
+// must match what the miss created.
+std::string reader_name(uint32_t sw) { return sw != 0 ? "reader_swapped" : "reader"; }
+std::string writer_name(uint32_t role, uint32_t sw) {
+    return std::string(role == 0 ? "writer_root" : "writer_member") + (sw != 0 ? "_swapped" : "");
+}
+std::string compute_name(uint32_t role) { return role == 0 ? "compute_root" : "compute_member"; }
+
+// Every work unit is cpi cores with its root in slot 0, so member cores (and the compute_member kernel) exist exactly
+// when cpi > 1. The cache hit reads this off the memoized plan instead of rebuilding the work list.
+bool has_member_cores(const planner::Plan& plan) { return plan.cpi > 1; }
+
+// The NoC pairing of a core's reader / writer: interleaved members in odd columns swap NoCs.
+uint32_t noc_swap(bool sharded, bool is_root, const CoreCoord& core) {
+    return (!sharded && !is_root && core.x % 2 == 1) ? 1 : 0;
+}
+
+// An interleaved plan's cores and roles, as distribute_work lays them out (core c at (c % grid_x, c / grid_x), a root
+// every cpi cores while U < P, else every core a root), without the per-core work. The cache hit names each kernel's
+// cores with it; the miss checks it against the work list.
+struct NodeRole {
+    CoreCoord core;
+    bool is_root;
+};
+std::vector<NodeRole> interleaved_node_roles(const planner::Plan& plan) {
+    const uint32_t n = plan.U < plan.P ? plan.U * plan.cpi : plan.P;
+    std::vector<NodeRole> roles;
+    roles.reserve(n);
+    for (uint32_t c = 0; c < n; ++c) {
+        roles.push_back(NodeRole{
+            .core = CoreCoord(c % plan.grid_x, c / plan.grid_x), .is_root = plan.U >= plan.P || c % plan.cpi == 0});
+    }
+    return roles;
+}
+
+// Per-node tensor addresses of an interleaved plan (the cache hit sets them again every call). A tensor binding's
+// address would be a common runtime arg, which dispatch writes once per core rectangle of each kernel group, behind
+// a NoC write barrier each; an interleaved plan's swapped columns make tens of rectangles.
+struct TensorAddrs {
+    uint32_t in, out, gamma, beta;
+};
+TensorAddrs tensor_addrs(const GroupNormInputs& t, const Tensor& output) {
+    return TensorAddrs{
+        .in = static_cast<uint32_t>(t.input.buffer()->address()),
+        .out = static_cast<uint32_t>(output.buffer()->address()),
+        .gamma = t.gamma.has_value() ? static_cast<uint32_t>(t.gamma->buffer()->address()) : 0u,
+        .beta = t.beta.has_value() ? static_cast<uint32_t>(t.beta->buffer()->address()) : 0u};
+}
+
+// An interleaved plan's cache-hit run args with every value 0: each kernel's per-node address args and compute's
+// eps_bits. Memoized by core layout: a hit copies it and writes the values in place, because building the entries by
+// name costs tens of us per call on a 96-core plan.
+ProgramRunArgs hit_run_args(const planner::Plan& plan) {
+    using Key = std::array<uint32_t, 4>;
+    static std::mutex mutex;
+    static std::map<Key, ProgramRunArgs> memo;
+    const Key key{plan.grid_x, plan.U, plan.P, plan.cpi};
+    const std::lock_guard lock(mutex);
+    if (auto it = memo.find(key); it != memo.end()) {
+        return it->second;
+    }
+    std::map<std::string, KernelRunArgs> runs;
+    auto run_of = [&runs](const std::string& name) -> KernelRunArgs& {
+        auto [it, inserted] = runs.try_emplace(name);
+        if (inserted) {
+            it->second.kernel = KernelSpecName(name);
+        }
+        return it->second;
+    };
+    for (const NodeRole& node : interleaved_node_roles(plan)) {
+        const uint32_t sw = noc_swap(false, node.is_root, node.core);
+        const uint32_t role = node.is_root ? 0 : 1;
+        AddRuntimeArgsForNode(
+            run_of(reader_name(sw)).runtime_arg_values,
+            node.core,
+            {{"in_addr", 0u}, {"out_addr", 0u}, {"gamma_addr", 0u}, {"beta_addr", 0u}});
+        AddRuntimeArgsForNode(run_of(writer_name(role, sw)).runtime_arg_values, node.core, {{"out_addr", 0u}});
+        AddRuntimeArgsForNode(run_of(compute_name(role)).runtime_arg_values, node.core, {{"eps_bits", 0u}});
+    }
+    ProgramRunArgs args;
+    args.kernel_run_args.reserve(runs.size());
+    for (auto& [name, run] : runs) {
+        args.kernel_run_args.push_back(std::move(run));
+    }
+    // Plans of one process repeat a handful of layouts; the bound only stops a shape sweep from growing it.
+    if (memo.size() >= 64) {
+        memo.clear();
+    }
+    return memo.emplace(key, std::move(args)).first->second;
+}
+
+// Every tensor of the call, by parameter name. An in-place call names the one tensor as both input and output.
+void add_tensor_args(ProgramRunArgs& run_args, const GroupNormInputs& t, const Tensor& output) {
+    run_args.tensor_args.emplace(TensorParamName("input"), t.input.mesh_tensor());
+    run_args.tensor_args.emplace(TensorParamName("output"), output.mesh_tensor());
+    if (t.gamma.has_value()) {
+        run_args.tensor_args.emplace(TensorParamName("gamma"), t.gamma->mesh_tensor());
+    }
+    if (t.beta.has_value()) {
+        run_args.tensor_args.emplace(TensorParamName("beta"), t.beta->mesh_tensor());
+    }
 }
 
 }  // namespace
@@ -132,13 +214,8 @@ planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInp
     return in;
 }
 
-ProgramDescriptor GroupNormProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program_artifacts(
     const GroupNormParams& attrs, const GroupNormInputs& t, Tensor& output) {
-    TT_FATAL(
-        cb::MAX_ID < hal::get_num_dataflow_buffers(),
-        "group_norm: circular-buffer id {} exceeds the {} circular buffers of this architecture",
-        cb::MAX_ID,
-        hal::get_num_dataflow_buffers());
     const Tensor& input = t.input;
     auto* device = input.device();
     const planner::PlanInputs inputs = plan_inputs(attrs, t);
@@ -168,101 +245,135 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     using planner::BF16_TILE_BYTES;
     using planner::F32_TILE_BYTES;
 
-    ProgramDescriptor desc;
-    // ---------------- Circular buffers ----------------
+    ProgramSpec spec{.name = "group_norm"};
+    ProgramRunArgs run_args;
+    const TensorParamName INPUT("input");
+    const TensorParamName OUTPUT("output");
+
+    // ---------------- Dataflow buffers ----------------
+    std::map<std::string, tt::DataFormat> dfb_format;
+    auto add_dfb = [&](const std::string& name,
+                       uint32_t total_size,
+                       uint32_t page_size,
+                       tt::DataFormat data_format,
+                       std::optional<TensorParamName> borrowed_from = std::nullopt) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = DFBSpecName(name),
+            .entry_size = page_size,
+            .num_entries = total_size / page_size,
+            .data_format_metadata = data_format,
+            .borrowed_from = std::move(borrowed_from),
+        });
+        dfb_format.emplace(name, data_format);
+    };
+    // Buffers that share one allocation are declared as alias groups.
+    auto alias_group = [&](const std::vector<std::string>& members) {
+        for (auto& dfb : spec.dataflow_buffers) {
+            if (std::find(members.begin(), members.end(), dfb.unique_id.get()) == members.end()) {
+                continue;
+            }
+            for (const auto& other : members) {
+                if (other != dfb.unique_id.get()) {
+                    dfb.advanced_options.alias_with.push_back(DFBSpecName(other));
+                }
+            }
+        }
+    };
+    // A shard-backed buffer's bytes: tile-sized entries spanning the shard's whole tiles.
+    auto shard_total = [&](const Tensor& tensor) {
+        const auto& shard = *tensor.memory_config().shard_spec();
+        const uint32_t shard_bytes = shard.shape[0] * shard.shape[1] * plan.fmt.in_elem;
+        return (shard_bytes / in_tile) * in_tile;
+    };
+
     if (is_rm) {
         if (sharded) {
-            desc.cbs.push_back(shard_backed_cb(input, plan, {cb::INPUT_RM}, in_df));
-            desc.cbs.push_back(shard_backed_cb(output, plan, {cb::OUTPUT_RM}, in_df));
+            add_dfb("input_rm", shard_total(input), in_tile, in_df, INPUT);
+            add_dfb("output_rm", shard_total(output), in_tile, in_df, OUTPUT);
         } else {
-            desc.cbs.push_back(plain_cb(planner::D_RM * T * in_tile, cores, {{cb::INPUT_RM, {in_df, in_tile}}}));
+            add_dfb("input_rm", planner::D_RM * T * in_tile, in_tile, in_df);
         }
     }
+    // The input ring: one allocation, two FIFO views (alias group A). Float32 adds compute's UnpackToDest view of the
+    // same bytes (f32_view_at reads it at the walked view's read pointer, so it must share the ring's base, size and
+    // page).
+    std::vector<std::string> ring_group = {"input_tiles", "input_keep"};
+    if (plan.sfpu_shift) {
+        ring_group.emplace_back("input_f32");
+    }
     if (sharded && !is_rm) {
-        if (plan.sfpu_shift) {
-            // Float32: compute's UnpackToDestFp32 view of the shard (f32_view_at reads it at the walked view's
-            // read pointer, so it must share the shard's base, size and page).
-            desc.cbs.push_back(shard_backed_cb(input, plan, {cb::INPUT_TILES, cb::INPUT_KEEP, cb::INPUT_F32}, in_df));
-        } else {
-            desc.cbs.push_back(shard_backed_cb(input, plan, {cb::INPUT_TILES, cb::INPUT_KEEP}, in_df));
+        const uint32_t ring_total = shard_total(input);
+        for (const auto& name : ring_group) {
+            add_dfb(name, ring_total, in_tile, in_df, INPUT);
         }
-        desc.cbs.push_back(shard_backed_cb(output, plan, {cb::OUTPUT_TILES}, in_df));
+        add_dfb("output_tiles", shard_total(output), in_tile, in_df, OUTPUT);
     } else {
         const uint32_t ring_pages = plan.ring_pages != 0 ? plan.ring_pages : planner::input_ring_pages(plan);
-        CBDescriptor ring = plain_cb(
-            ring_pages * in_tile, cores, {{cb::INPUT_TILES, {in_df, in_tile}}, {cb::INPUT_KEEP, {in_df, in_tile}}});
-        if (plan.sfpu_shift) {
-            // Float32: compute's UnpackToDestFp32 view of the same bytes (no L1).
-            ring.format_descriptors.push_back(CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb::INPUT_F32), .data_format = in_df, .page_size = in_tile});
+        for (const auto& name : ring_group) {
+            add_dfb(name, ring_pages * in_tile, in_tile, in_df);
         }
-        desc.cbs.push_back(std::move(ring));
         if (!sharded) {
             const uint32_t chunk_bytes = T * in_tile;
             const uint32_t seq_bytes = planner::OUT_SEQ_PAGES * planner::OUT_SEQ_PAGE_BYTES;
-            desc.cbs.push_back(
-                plain_cb(plan.out_writer_chunks * chunk_bytes, cores, {{cb::OUTPUT_TILES, {in_df, in_tile}}}));
-            desc.cbs.push_back(
-                plain_cb(planner::OUT_READER_CHUNKS * chunk_bytes, cores, {{cb::OUTPUT_B, {in_df, in_tile}}}));
-            desc.cbs.push_back(plain_cb(seq_bytes, cores, {{cb::OUT_SEQ_A, {u32_df, planner::OUT_SEQ_PAGE_BYTES}}}));
-            desc.cbs.push_back(plain_cb(seq_bytes, cores, {{cb::OUT_SEQ_B, {u32_df, planner::OUT_SEQ_PAGE_BYTES}}}));
+            add_dfb("output_tiles", plan.out_writer_chunks * chunk_bytes, in_tile, in_df);
+            add_dfb("output_b", planner::OUT_READER_CHUNKS * chunk_bytes, in_tile, in_df);
+            add_dfb("out_seq_a", seq_bytes, planner::OUT_SEQ_PAGE_BYTES, u32_df);
+            add_dfb("out_seq_b", seq_bytes, planner::OUT_SEQ_PAGE_BYTES, u32_df);
         }
     }
-    desc.cbs.push_back(plain_cb(
-        W * F32_TILE_BYTES,
-        cores,
-        {{cb::SUM_ACC, {f32_df, F32_TILE_BYTES}}, {cb::CHAN_SCALE, {f32_df, F32_TILE_BYTES}}}));
-    desc.cbs.push_back(plain_cb(
-        W * F32_TILE_BYTES,
-        cores,
-        {{cb::SUMSQ_ACC, {f32_df, F32_TILE_BYTES}}, {cb::CHAN_WORK, {f32_df, F32_TILE_BYTES}}}));
+    alias_group(ring_group);
+    add_dfb("sum_acc", W * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    add_dfb("chan_scale", W * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    alias_group({"sum_acc", "chan_scale"});
+    add_dfb("sumsq_acc", W * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    add_dfb("chan_work", W * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    alias_group({"sumsq_acc", "chan_work"});
     if (!plan.map_aliased) {
-        desc.cbs.push_back(plain_cb(W * BF16_TILE_BYTES, cores, {{cb::GROUP_MAP, {bf16_df, BF16_TILE_BYTES}}}));
+        add_dfb("group_map", W * BF16_TILE_BYTES, BF16_TILE_BYTES, bf16_df);
     }
     // SFPU shift: the pilot rows hold a Float32 k (compute copies them to DEST; planner::pilot_tile_bytes).
     const uint32_t pilot_tile = planner::pilot_tile_bytes(plan.sfpu_shift);
-    desc.cbs.push_back(
-        plain_cb(W * pilot_tile, cores, {{cb::PILOT_ROWS, {plan.sfpu_shift ? f32_df : bf16_df, pilot_tile}}}));
-    desc.cbs.push_back(plain_cb(BF16_TILE_BYTES, cores, {{cb::NEG_ONE, {bf16_df, BF16_TILE_BYTES}}}));
-    desc.cbs.push_back(plain_cb(F32_TILE_BYTES, cores, {{cb::GROUP_SHIFT, {f32_df, F32_TILE_BYTES}}}));
+    add_dfb("pilot_rows", W * pilot_tile, pilot_tile, plan.sfpu_shift ? f32_df : bf16_df);
+    add_dfb("neg_one", BF16_TILE_BYTES, BF16_TILE_BYTES, bf16_df);
+    add_dfb("group_shift", F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
     if (hg != 0) {
-        CBDescriptor gamma_rows = plain_cb(
-            (hg + hb) * W * fmt.amap_tile,
-            cores,
-            {{cb::GAMMA_ROWS, {datatype_to_dataformat_converter(fmt.amap_dtype), fmt.amap_tile}}});
+        const uint32_t gamma_rows_total = (hg + hb) * W * fmt.amap_tile;
+        add_dfb("gamma_rows", gamma_rows_total, fmt.amap_tile, datatype_to_dataformat_converter(fmt.amap_dtype));
         if (plan.map_aliased) {
             // The group map over the first W bf16 tiles (amap_tile >= BF16_TILE_BYTES, so they fit). The kernels
             // hand the bytes over (GN_MAP_ALIASED): the reader builds the gamma / beta maps after compute pops the map.
-            gamma_rows.format_descriptors.push_back(CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb::GROUP_MAP),
-                .data_format = bf16_df,
-                .page_size = BF16_TILE_BYTES});
+            add_dfb("group_map", gamma_rows_total, BF16_TILE_BYTES, bf16_df);
+            alias_group({"gamma_rows", "group_map"});
         }
-        desc.cbs.push_back(std::move(gamma_rows));
     }
-    desc.cbs.push_back(plain_cb(2 * NSEG * F32_TILE_BYTES, cores, {{cb::LOCAL_PARTIALS, {f32_df, F32_TILE_BYTES}}}));
-    desc.cbs.push_back(
-        plain_cb(2 * R * NU * F32_TILE_BYTES, cores, {{cb::GATHERED_PARTIALS, {f32_df, F32_TILE_BYTES}}}));
-    desc.cbs.push_back(plain_cb(2 * NU * F32_TILE_BYTES, cores, {{cb::STATS_OUT, {f32_df, F32_TILE_BYTES}}}));
-    desc.cbs.push_back(plain_cb((2 * NU + 1) * F32_TILE_BYTES, cores, {{cb::GROUP_STATS, {f32_df, F32_TILE_BYTES}}}));
+    add_dfb("local_partials", 2 * NSEG * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    add_dfb("gathered_partials", 2 * R * NU * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    add_dfb("stats_out", 2 * NU * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    add_dfb("group_stats", (2 * NU + 1) * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
     const uint32_t stage = planner::staging_bytes(plan);
-    desc.cbs.push_back(plain_cb(stage, cores, {{cb::AFFINE_STAGING, {bf16_df, stage}}}));
+    add_dfb("affine_staging", stage, stage, bf16_df);
     const bool has_stage = plan.stage_pages > 0;
     if (has_stage) {
-        desc.cbs.push_back(plain_cb(
-            plan.stage_pages * in_tile,
-            cores,
-            {{cb::RM_STAGE_IN, {in_df, in_tile}}, {cb::RM_STAGE_OUT, {in_df, in_tile}}}));
+        add_dfb("rm_stage_in", plan.stage_pages * in_tile, in_tile, in_df);
+        add_dfb("rm_stage_out", plan.stage_pages * in_tile, in_tile, in_df);
+        alias_group({"rm_stage_in", "rm_stage_out"});
     }
 
     if (plan.out_l1) {
-        // Now that the L1 output exists, hold the static CBs to the real lowest live L1 buffer.
+        // Now that the L1 output exists, hold the static buffers to the real lowest live L1 buffer. An alias group
+        // is one allocation, and a shard-backed buffer is the tensor's own.
         const uint64_t live_budget = planner::l1_cb_budget(device, nullptr);
         uint64_t static_bytes = 0;
-        for (const auto& d : desc.cbs) {
-            if (d.buffer == nullptr) {
-                static_bytes += d.total_size;
+        std::set<std::string> counted;
+        for (const auto& dfb : spec.dataflow_buffers) {
+            if (dfb.borrowed_from.has_value() || counted.contains(dfb.unique_id.get())) {
+                continue;
             }
+            counted.insert(dfb.unique_id.get());
+            for (const auto& other : dfb.advanced_options.alias_with) {
+                counted.insert(other.get());
+            }
+            static_bytes += static_cast<uint64_t>(dfb.entry_size) * dfb.num_entries;
         }
         if (static_bytes > live_budget) {
             throw PlanNotImplemented(fmt::format(
@@ -273,89 +384,109 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         }
     }
 
-    // ---------------- Kernel args ----------------
+    // ---------------- Tensor parameters ----------------
+    // Sharded plans bind the tensors; interleaved plans take addresses as per-node runtime args (TensorAddrs).
+    if (sharded) {
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
+        if (t.gamma.has_value()) {
+            spec.tensor_parameters.push_back(
+                TensorParameter{.unique_id = TensorParamName("gamma"), .spec = t.gamma->tensor_spec()});
+        }
+        if (t.beta.has_value()) {
+            spec.tensor_parameters.push_back(
+                TensorParameter{.unique_id = TensorParamName("beta"), .spec = t.beta->tensor_spec()});
+        }
+        add_tensor_args(run_args, t, output);
+    }
+    const TensorAddrs addrs = tensor_addrs(t, output);
+    auto accessor_varargs = [](std::initializer_list<const Buffer*> buffers) {
+        std::vector<uint32_t> words;
+        for (const Buffer* b : buffers) {
+            const auto cta = TensorAccessorArgs(b).get_compile_time_args();
+            words.insert(words.end(), cta.begin(), cta.end());
+        }
+        return words;
+    };
+    const Buffer* gamma_buffer = t.gamma.has_value() ? t.gamma->buffer() : nullptr;
+    const Buffer* beta_buffer = t.beta.has_value() ? t.beta->buffer() : nullptr;
+
+    // ---------------- Kernel arguments ----------------
     const auto in_page_bytes = static_cast<uint32_t>(input.buffer()->page_size());
     const auto out_page_bytes = static_cast<uint32_t>(output.buffer()->page_size());
     const std::optional<Tensor>& aff_ref = t.gamma.has_value() ? t.gamma : t.beta;
     const uint32_t aff_page_bytes = aff_ref.has_value() ? static_cast<uint32_t>(aff_ref->buffer()->page_size()) : 0u;
-    Buffer* gamma_buf = t.gamma.has_value() ? t.gamma->buffer() : nullptr;
-    Buffer* beta_buf = t.beta.has_value() ? t.beta->buffer() : nullptr;
     const uint32_t vc_last = plan.vc_last != 0 ? plan.vc_last : map_period;
 
-    std::vector<uint32_t> reader_ct(args::reader_ct::COUNT);
-    reader_ct[args::reader_ct::W] = W;
-    reader_ct[args::reader_ct::CHUNK_HT] = h;
-    reader_ct[args::reader_ct::IS_RM] = is_rm ? 1 : 0;
-    reader_ct[args::reader_ct::HAS_GAMMA] = plan.gamma_one ? args::GAMMA_ONES : hg;
-    reader_ct[args::reader_ct::HAS_BETA] = hb;
-    reader_ct[args::reader_ct::R] = R;
-    reader_ct[args::reader_ct::CG] = plan.Cg;
-    reader_ct[args::reader_ct::WT_TOTAL] = plan.Wt;
-    reader_ct[args::reader_ct::HT] = plan.Ht;
-    reader_ct[args::reader_ct::GX] = plan.gx;
-    reader_ct[args::reader_ct::IN_PAGE_BYTES] = in_page_bytes;
-    reader_ct[args::reader_ct::MAP_PERIOD] = map_period;
-    reader_ct[args::reader_ct::SHARDED] = sharded ? 1 : 0;
-    reader_ct[args::reader_ct::HAS_STAGE] = has_stage ? 1 : 0;
-    reader_ct[args::reader_ct::OPS] = plan.ops_path ? 1 : 0;
-    reader_ct[args::reader_ct::IN_TILE_BYTES] = in_tile;
-    reader_ct[args::reader_ct::AFF_ELEM] = fmt.aff_elem;
-    reader_ct[args::reader_ct::AFF_TILE] = fmt.aff_tile ? 1 : 0;
-    reader_ct[args::reader_ct::AFF_PAGE_BYTES] = aff_page_bytes;
-    reader_ct[args::reader_ct::HW] = plan.HW;
-    reader_ct[args::reader_ct::VC_LAST] = vc_last;
-    reader_ct[args::reader_ct::IN_BFP8] = fmt.in_bfp8 ? 1 : 0;
-    reader_ct[args::reader_ct::AFF_BFP8] = fmt.aff_bfp8 ? 1 : 0;
-    reader_ct[args::reader_ct::SFPU_SHIFT] = plan.sfpu_shift ? 1 : 0;
-    TensorAccessorArgs(input.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(gamma_buf).append_to(reader_ct);
-    TensorAccessorArgs(beta_buf).append_to(reader_ct);
-    reader_ct.push_back(out_page_bytes);
-    TensorAccessorArgs(output.buffer()).append_to(reader_ct);
-
+    KernelSpec::CompileTimeArgs reader_ct = {
+        {"w", W},
+        {"chunk_ht", h},
+        {"is_rm", is_rm ? 1u : 0u},
+        {"has_gamma", plan.gamma_one ? args::GAMMA_ONES : hg},
+        {"has_beta", hb},
+        {"r", R},
+        {"cg", plan.Cg},
+        {"wt_total", plan.Wt},
+        {"ht", plan.Ht},
+        {"gx", plan.gx},
+        {"in_page_bytes", in_page_bytes},
+        {"map_period", map_period},
+        {"sharded", sharded ? 1u : 0u},
+        {"has_stage", has_stage ? 1u : 0u},
+        {"ops_path", plan.ops_path ? 1u : 0u},
+        {"in_tile_bytes", in_tile},
+        {"aff_elem", fmt.aff_elem},
+        {"aff_tile", fmt.aff_tile ? 1u : 0u},
+        {"aff_page_bytes", aff_page_bytes},
+        {"hw", plan.HW},
+        {"vc_last", vc_last},
+        {"in_bfp8", fmt.in_bfp8 ? 1u : 0u},
+        {"aff_bfp8", fmt.aff_bfp8 ? 1u : 0u},
+        {"sfpu_shift", plan.sfpu_shift ? 1u : 0u},
+        {"out_page_bytes", out_page_bytes},
+    };
     auto compute_ct = [&](bool is_root) {
-        std::vector<uint32_t> ct(args::compute_ct::COUNT);
-        ct[args::compute_ct::W] = W;
-        ct[args::compute_ct::CHUNK_HT] = h;
-        ct[args::compute_ct::IS_RM] = is_rm ? 1 : 0;
-        ct[args::compute_ct::HAS_GAMMA] = hg;
-        ct[args::compute_ct::HAS_BETA] = hb;
-        ct[args::compute_ct::R] = R;
-        ct[args::compute_ct::SHARDED] = sharded ? 1 : 0;
-        ct[args::compute_ct::IS_ROOT] = is_root ? 1 : 0;
-        ct[args::compute_ct::NU] = NU;
-        ct[args::compute_ct::MAP_PERIOD] = map_period;
-        ct[args::compute_ct::COL_MASK] = plan.col_mask ? 1 : 0;
-        ct[args::compute_ct::HAS_STAGE] = has_stage ? 1 : 0;
-        ct[args::compute_ct::OPS] = plan.ops_path ? 1 : 0;
-        ct[args::compute_ct::GX] = plan.gx;
-        ct[args::compute_ct::VC_LAST] = vc_last;
-        ct[args::compute_ct::GATHER_ROWS] = plan.gather_rows;
-        ct[args::compute_ct::EXACT_MOMENTS] = plan.exact_moments ? 1 : 0;
-        ct[args::compute_ct::SFPU_SHIFT] = plan.sfpu_shift ? 1 : 0;
-        ct[args::compute_ct::GATHERED_ROWS] = plan.gather_rows * plan.cpi;
-        return ct;
+        return KernelSpec::CompileTimeArgs{
+            {"w", W},
+            {"chunk_ht", h},
+            {"is_rm", is_rm ? 1u : 0u},
+            {"has_gamma", hg},
+            {"has_beta", hb},
+            {"r", R},
+            {"sharded", sharded ? 1u : 0u},
+            {"is_root", is_root ? 1u : 0u},
+            {"nu", NU},
+            {"map_period", map_period},
+            {"col_mask", plan.col_mask ? 1u : 0u},
+            {"has_stage", has_stage ? 1u : 0u},
+            {"ops_path", plan.ops_path ? 1u : 0u},
+            {"gx", plan.gx},
+            {"vc_last", vc_last},
+            {"gather_rows", plan.gather_rows},
+            {"exact_moments", plan.exact_moments ? 1u : 0u},
+            {"sfpu_shift", plan.sfpu_shift ? 1u : 0u},
+            {"gathered_rows", plan.gather_rows * plan.cpi},
+        };
     };
     auto writer_ct = [&](bool is_root) {
-        std::vector<uint32_t> ct(args::writer_ct::COUNT);
-        ct[args::writer_ct::W] = W;
-        ct[args::writer_ct::CHUNK_HT] = h;
-        ct[args::writer_ct::R] = R;
-        ct[args::writer_ct::WT_TOTAL] = plan.Wt;
-        ct[args::writer_ct::HT] = plan.Ht;
-        ct[args::writer_ct::GX] = plan.gx;
-        ct[args::writer_ct::OUT_PAGE_BYTES] = out_page_bytes;
-        ct[args::writer_ct::IS_ROOT] = is_root ? 1 : 0;
-        ct[args::writer_ct::IS_RM] = is_rm ? 1 : 0;
-        ct[args::writer_ct::SHARDED] = sharded ? 1 : 0;
-        ct[args::writer_ct::NU] = NU;
-        ct[args::writer_ct::HAS_STAGE] = has_stage ? 1 : 0;
-        ct[args::writer_ct::OPS] = plan.ops_path ? 1 : 0;
-        ct[args::writer_ct::MAP_PERIOD] = map_period;
-        ct[args::writer_ct::VC_LAST] = vc_last;
-        ct[args::writer_ct::GATHER_ROWS_PER_CORE] = plan.gather_rows;
-        TensorAccessorArgs(output.buffer()).append_to(ct);
-        return ct;
+        return KernelSpec::CompileTimeArgs{
+            {"w", W},
+            {"chunk_ht", h},
+            {"r", R},
+            {"wt_total", plan.Wt},
+            {"ht", plan.Ht},
+            {"gx", plan.gx},
+            {"out_page_bytes", out_page_bytes},
+            {"is_root", is_root ? 1u : 0u},
+            {"is_rm", is_rm ? 1u : 0u},
+            {"sharded", sharded ? 1u : 0u},
+            {"nu", NU},
+            {"has_stage", has_stage ? 1u : 0u},
+            {"ops_path", plan.ops_path ? 1u : 0u},
+            {"map_period", map_period},
+            {"vc_last", vc_last},
+            {"gather_rows_per_core", plan.gather_rows},
+        };
     };
 
     // Compute in double, round to fp32 where the value is packed.
@@ -367,184 +498,490 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
     static_assert(std::tuple_size_v<decltype(planner::CoreWork::staged)::value_type> == args::STAGED_ROW_WORDS);
 
     // Kernel groups: readers by NoC pairing (sw), writers / compute by (role, sw) / role.
-    std::array<KernelDescriptor, 2> readers{};
-    std::array<std::vector<CoreCoord>, 2> reader_cores;
-    std::array<std::array<KernelDescriptor, 2>, 2> writers{};  // [root ? 0 : 1][sw]
-    std::array<std::array<std::vector<CoreCoord>, 2>, 2> writer_cores_sw;
-    std::array<KernelDescriptor, 2> computes{};  // [root ? 0 : 1]
-    std::array<std::vector<CoreCoord>, 2> role_cores;
-
+    std::array<std::vector<const planner::CoreWork*>, 2> reader_work;
+    std::array<std::array<std::vector<const planner::CoreWork*>, 2>, 2> writer_work;  // [root ? 0 : 1][sw]
+    std::array<std::vector<const planner::CoreWork*>, 2> compute_work;                // [root ? 0 : 1]
     for (const auto& wk : work) {
-        const uint32_t sw = (!sharded && !wk.is_root && wk.core.x % 2 == 1) ? 1 : 0;
+        const uint32_t sw = noc_swap(sharded, wk.is_root, wk.core);
         const uint32_t role = wk.is_root ? 0 : 1;
-        const uint32_t B_core = tt::div_up(wk.rows_core, h);
-        const uint32_t K_core = std::min(plan.K_alloc, B_core);
-        const CoreCoord root_virt = device->worker_core_from_logical_core(wk.root);
-
-        RtArgs r(args::reader_rt::COUNT, 0u);
-        r[args::reader_rt::IN_ADDR] = input.buffer();
-        r[args::reader_rt::GAMMA_ADDR] = gamma_buf;
-        r[args::reader_rt::BETA_ADDR] = beta_buf;
-        r[args::reader_rt::UNIT_START] = wk.unit_start;
-        r[args::reader_rt::NUM_BLOCKS] = wk.num_blocks;
-        r[args::reader_rt::ROW_START] = wk.row_start;
-        r[args::reader_rt::ROWS_CORE] = wk.rows_core;
-        r[args::reader_rt::RESIDENT_CHUNKS] = K_core;
-        r[args::reader_rt::IS_ROOT] = wk.is_root ? 1u : 0u;
-        r[args::reader_rt::ROOT_X] = static_cast<uint32_t>(root_virt.x);
-        r[args::reader_rt::ROOT_Y] = static_cast<uint32_t>(root_virt.y);
-        r[args::reader_rt::OUT_ADDR] = output.buffer();
-        r[args::reader_rt::XS] = wk.xs;
-        r[args::reader_rt::VC] = wk.vc;
-        r[args::reader_rt::L0] = wk.l0;
-        r[args::reader_rt::OFF0] = wk.off0;
-        r[args::reader_rt::G_UNIT] = wk.g_unit;
-        r[args::reader_rt::RM_CREDIT_PAGES] = wk.rm_credit_pages;
-        r[args::reader_rt::N_COLS] = static_cast<uint32_t>(wk.pilot_cores.size());
-        for (const auto& pc : wk.pilot_cores) {
-            const CoreCoord v = device->worker_core_from_logical_core(pc);
-            r.emplace_back(static_cast<uint32_t>(v.x));
-            r.emplace_back(static_cast<uint32_t>(v.y));
-        }
-        r.emplace_back(static_cast<uint32_t>(wk.staged.size()));
-        for (const auto& trip : wk.staged) {
-            for (uint32_t v : trip) {
-                r.emplace_back(v);
-            }
-        }
-        readers[sw].emplace_runtime_args(wk.core, r);
-        reader_cores[sw].push_back(wk.core);
-
-        RtArgs c(args::compute_rt::COUNT, 0u);
-        c[args::compute_rt::NUM_BLOCKS] = wk.num_blocks;
-        c[args::compute_rt::ROWS_CORE] = wk.rows_core;
-        c[args::compute_rt::RESIDENT_CHUNKS] = K_core;
-        c[args::compute_rt::INV_N_BITS] = inv_n_bits;
-        c[args::compute_rt::EPS_BITS] = eps_bits;
-        c[args::compute_rt::N_IMG] = wk.n_img;
-        c[args::compute_rt::SEG_IMG0] = wk.seg_img0;
-        c[args::compute_rt::W_VALID] = wk.w_valid;
-        c[args::compute_rt::VC] = wk.vc;
-        c[args::compute_rt::UNIT_START] = wk.unit_start;
-        c[args::compute_rt::N_OPS] = static_cast<uint32_t>(wk.ops.size());
-        for (uint32_t op : wk.ops) {
-            c.emplace_back(op);
-        }
-        computes[role].emplace_runtime_args(wk.core, c);
-        role_cores[role].push_back(wk.core);
-
-        RtArgs w(args::writer_rt::COUNT, 0u);
-        w[args::writer_rt::OUT_ADDR] = output.buffer();
-        w[args::writer_rt::UNIT_START] = wk.unit_start;
-        w[args::writer_rt::NUM_BLOCKS] = wk.num_blocks;
-        w[args::writer_rt::ROW_START] = wk.row_start;
-        w[args::writer_rt::ROWS_CORE] = wk.rows_core;
-        w[args::writer_rt::RESIDENT_CHUNKS] = K_core;
-        w[args::writer_rt::SLOT] = wk.slot;
-        w[args::writer_rt::ROOT_X] = static_cast<uint32_t>(root_virt.x);
-        w[args::writer_rt::ROOT_Y] = static_cast<uint32_t>(root_virt.y);
-        w[args::writer_rt::CPI] = plan.cpi;
-        w[args::writer_rt::N_IMG] = wk.n_img;
-        w[args::writer_rt::N_SEG] = wk.n_seg;
-        w[args::writer_rt::SEG_IMG0] = wk.seg_img0;
-        w[args::writer_rt::RM_CREDIT_PAGES] = wk.rm_credit_pages;
-        w[args::writer_rt::N_STAGED] = static_cast<uint32_t>(wk.staged.size());
-        for (const auto& trip : wk.staged) {
-            for (uint32_t v : trip) {
-                w.emplace_back(v);
-            }
-        }
-        writers[role][sw].emplace_runtime_args(wk.core, w);
-        writer_cores_sw[role][sw].push_back(wk.core);
+        reader_work[sw].push_back(&wk);
+        writer_work[role][sw].push_back(&wk);
+        compute_work[role].push_back(&wk);
     }
+    TT_FATAL(
+        compute_work[1].empty() != has_member_cores(plan),
+        "group_norm: member cores must exist exactly when cpi > 1 (cpi {})",
+        plan.cpi);
+    if (!sharded) {
+        const std::vector<NodeRole> roles = interleaved_node_roles(plan);
+        TT_FATAL(
+            std::equal(
+                roles.begin(),
+                roles.end(),
+                work.begin(),
+                work.end(),
+                [](const NodeRole& r, const planner::CoreWork& wk) {
+                    return r.core == wk.core && r.is_root == wk.is_root;
+                }),
+            "group_norm: the cache hit's core roles must match the work list");
+    }
+    // A runtime array holds as many words as the kernel's longest per-core list (at least one); shorter lists pad with
+    // 0.
+    auto longest = [](const std::vector<const planner::CoreWork*>& ws, auto&& words) {
+        size_t n = 1;
+        for (const auto* wk : ws) {
+            n = std::max<size_t>(n, words(*wk));
+        }
+        return static_cast<uint32_t>(n);
+    };
+    auto pilot_words = [](const planner::CoreWork& wk) { return args::PILOT_CORE_WORDS * wk.pilot_cores.size(); };
+    auto staged_words = [](const planner::CoreWork& wk) { return args::STAGED_ROW_WORDS * wk.staged.size(); };
+    auto ops_words = [](const planner::CoreWork& wk) { return wk.ops.size(); };
 
-    std::vector<KernelDescriptor> reader_kernels;
+    // Binds a dataflow buffer to a kernel; the define names it to the kernel's header (args header: GN_DFB_*).
+    auto bind = [](KernelSpec& kernel, const char* dfb, DFBEndpointType endpoint_type) {
+        kernel.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = DFBSpecName(dfb), .accessor_name = dfb, .endpoint_type = endpoint_type});
+        kernel.compiler_options.defines.emplace("GN_DFB_" + upper(dfb), "1");
+    };
+    constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+    constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
+    auto self_loop = [&](KernelSpec& kernel, const char* dfb) {
+        bind(kernel, dfb, PRODUCER);
+        bind(kernel, dfb, CONSUMER);
+    };
+    auto bind_tensor = [](KernelSpec& kernel, const char* parameter, const char* accessor) {
+        kernel.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = TensorParamName(parameter), .accessor_name = accessor});
+    };
+
+    std::vector<KernelSpec> reader_kernels;
+    std::vector<KernelSpec> writer_kernels;
+    std::vector<KernelSpec> compute_kernels;
+    std::vector<KernelRunArgs> reader_run;
+    std::vector<KernelRunArgs> writer_run;
+    std::vector<KernelRunArgs> compute_run;
+
     for (uint32_t sw = 0; sw < 2; ++sw) {
-        if (reader_cores[sw].empty()) {
+        if (reader_work[sw].empty()) {
             continue;
         }
-        auto& k = readers[sw];
-        k.kernel_source = factory_kernel_path("groupnorm_reader.cpp");
-        k.core_ranges = reader_cores[1].empty() ? cores : merged(reader_cores[sw]);
-        k.compile_time_args = reader_ct;
-        k.config = DataMovementConfigDescriptor{
-            .processor = DataMovementProcessor::RISCV_1, .noc = sw != 0 ? NOC::NOC_1 : NOC::NOC_0};
+        KernelSpec::CompilerOptions::Defines defines;
         // Defines, not compile-time args (as GN_PAD_HR): plans without the alias keep their kernel binaries.
         if (plan.map_aliased) {
-            k.defines.emplace_back("GN_MAP_ALIASED", "1");
+            defines["GN_MAP_ALIASED"] = "1";
+        }
+        const uint32_t pilot_size = longest(reader_work[sw], pilot_words);
+        const uint32_t staged_size = longest(reader_work[sw], staged_words);
+        KernelSpec k{
+            .unique_id = KernelSpecName(reader_name(sw)),
+            .source = factory_kernel_path("groupnorm_reader.cpp"),
+            .compiler_options = {.defines = std::move(defines)},
+            .compile_time_args = reader_ct,
+            .runtime_arg_schema =
+                {
+                    .runtime_arg_names =
+                        {"unit_start",
+                         "num_blocks",
+                         "row_start",
+                         "rows_core",
+                         "resident_chunks",
+                         "is_root",
+                         "xs",
+                         "vc",
+                         "l0",
+                         "off0",
+                         "g_unit",
+                         "rm_credit_pages",
+                         "n_cols",
+                         "n_staged"},
+                    .runtime_array_args =
+                        {{.name = "pilot_cores", .size = pilot_size}, {.name = "staged_rows", .size = staged_size}},
+                },
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_1, .noc = sw != 0 ? NOC::NOC_1 : NOC::NOC_0}},
+        };
+        if (is_rm) {
+            bind(k, "input_rm", PRODUCER);
+        } else {
+            bind(k, "input_tiles", PRODUCER);
+            bind(k, "input_keep", PRODUCER);
+        }
+        bind(k, "group_map", PRODUCER);
+        if (hg != 0) {
+            bind(k, "gamma_rows", PRODUCER);
+        }
+        self_loop(k, "affine_staging");
+        bind(k, "pilot_rows", PRODUCER);
+        bind(k, "group_shift", PRODUCER);
+        if (has_stage) {
+            bind(k, "rm_stage_in", PRODUCER);
+        }
+        if (!sharded) {
+            bind(k, "output_b", CONSUMER);
+            bind(k, "out_seq_b", CONSUMER);
+        }
+        if (sharded) {
+            bind_tensor(k, "input", "in");
+            if (t.gamma.has_value()) {
+                bind_tensor(k, "gamma", "gamma");
+            }
+            if (t.beta.has_value()) {
+                bind_tensor(k, "beta", "beta");
+            }
+            bind_tensor(k, "output", "out");
+        } else {
+            k.compiler_options.defines.emplace("GN_ADDR_RTA", "1");
+            for (const char* name : {"in_addr", "out_addr", "gamma_addr", "beta_addr"}) {
+                k.runtime_arg_schema.runtime_arg_names.push_back(name);
+            }
+            k.advanced_options.compile_time_varargs =
+                accessor_varargs({input.buffer(), output.buffer(), gamma_buffer, beta_buffer});
+        }
+
+        KernelRunArgs run{.kernel = k.unique_id};
+        for (const auto* wk : reader_work[sw]) {
+            const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk->rows_core, h));
+            AddRuntimeArgsForNode(
+                run.runtime_arg_values,
+                wk->core,
+                {
+                    {"unit_start", wk->unit_start},
+                    {"num_blocks", wk->num_blocks},
+                    {"row_start", wk->row_start},
+                    {"rows_core", wk->rows_core},
+                    {"resident_chunks", K_core},
+                    {"is_root", wk->is_root ? 1u : 0u},
+                    {"xs", wk->xs},
+                    {"vc", wk->vc},
+                    {"l0", wk->l0},
+                    {"off0", wk->off0},
+                    {"g_unit", wk->g_unit},
+                    {"rm_credit_pages", wk->rm_credit_pages},
+                    {"n_cols", static_cast<uint32_t>(wk->pilot_cores.size())},
+                    {"n_staged", static_cast<uint32_t>(wk->staged.size())},
+                });
+            if (!sharded) {
+                AddRuntimeArgsForNode(
+                    run.runtime_arg_values,
+                    wk->core,
+                    {{"in_addr", addrs.in},
+                     {"out_addr", addrs.out},
+                     {"gamma_addr", addrs.gamma},
+                     {"beta_addr", addrs.beta}});
+            }
+            // The unit's core columns: the band-first core of each (pilot sources), virtual (x, y) pairs.
+            std::vector<uint32_t> pilot(pilot_size, 0u);
+            for (size_t i = 0; i < wk->pilot_cores.size(); ++i) {
+                const CoreCoord v = device->worker_core_from_logical_core(wk->pilot_cores[i]);
+                pilot[args::PILOT_CORE_WORDS * i] = static_cast<uint32_t>(v.x);
+                pilot[args::PILOT_CORE_WORDS * i + 1] = static_cast<uint32_t>(v.y);
+            }
+            std::vector<uint32_t> staged(staged_size, 0u);
+            for (size_t i = 0; i < wk->staged.size(); ++i) {
+                for (size_t j = 0; j < args::STAGED_ROW_WORDS; ++j) {
+                    staged[args::STAGED_ROW_WORDS * i + j] = wk->staged[i][j];
+                }
+            }
+            run.runtime_array_arg_values["pilot_cores"][wk->core] = pilot;
+            run.runtime_array_arg_values["staged_rows"][wk->core] = staged;
         }
         reader_kernels.push_back(std::move(k));
+        reader_run.push_back(std::move(run));
     }
-    std::vector<KernelDescriptor> writer_kernels;
+
     for (uint32_t role = 0; role < 2; ++role) {
         for (uint32_t sw = 0; sw < 2; ++sw) {
-            if (writer_cores_sw[role][sw].empty()) {
+            if (writer_work[role][sw].empty()) {
                 continue;
             }
-            auto& k = writers[role][sw];
-            k.kernel_source = factory_kernel_path("groupnorm_writer.cpp");
-            k.core_ranges = merged(writer_cores_sw[role][sw]);
-            k.compile_time_args = writer_ct(role == 0);
-            k.config = DataMovementConfigDescriptor{
-                .processor = DataMovementProcessor::RISCV_0, .noc = sw != 0 ? NOC::NOC_0 : NOC::NOC_1};
-            writer_kernels.push_back(std::move(k));
-        }
-    }
-    ComputeConfigDescriptor compute_config{
-        .math_fidelity = MathFidelity::HiFi3,
-        .fp32_dest_acc_en = true,
-        .dst_full_sync_en = false,
-        .math_approx_mode = false,
-    };
-    compute_config.unpack_to_dest_mode.assign(kUnpackModeSlots, UnpackToDestMode::Default);
-    compute_config.unpack_to_dest_mode[cb::SUM_ACC] = UnpackToDestMode::UnpackToDestFp32;
-    compute_config.unpack_to_dest_mode[cb::SUMSQ_ACC] = UnpackToDestMode::UnpackToDestFp32;
-    if (plan.sfpu_shift) {
-        // Float32 input: x and -k reach DEST whole (the FPU reads both only after the SFPU has shifted x), and so does
-        // the root's k (mean, which the folded normalize's b' carries).
-        compute_config.unpack_to_dest_mode[cb::INPUT_F32] = UnpackToDestMode::UnpackToDestFp32;
-        compute_config.unpack_to_dest_mode[cb::PILOT_ROWS] = UnpackToDestMode::UnpackToDestFp32;
-        compute_config.unpack_to_dest_mode[cb::GROUP_SHIFT] = UnpackToDestMode::UnpackToDestFp32;
-        if (is_rm) {
-            // Lossless tilize: through srcA the ring would already hold x as tf32. Sharded staged rows tilize from
-            // RM_STAGE_IN; its alias RM_STAGE_OUT is only packed to, so the unpack mode is RM_STAGE_IN's alone.
-            compute_config.unpack_to_dest_mode[cb::INPUT_RM] = UnpackToDestMode::UnpackToDestFp32;
-            if (has_stage) {
-                compute_config.unpack_to_dest_mode[cb::RM_STAGE_IN] = UnpackToDestMode::UnpackToDestFp32;
+            const uint32_t staged_size = longest(writer_work[role][sw], staged_words);
+            KernelSpec k{
+                .unique_id = KernelSpecName(writer_name(role, sw)),
+                .source = factory_kernel_path("groupnorm_writer.cpp"),
+                .compile_time_args = writer_ct(role == 0),
+                .runtime_arg_schema =
+                    {
+                        .runtime_arg_names =
+                            {"unit_start",
+                             "num_blocks",
+                             "row_start",
+                             "rows_core",
+                             "resident_chunks",
+                             "slot",
+                             "root_x",
+                             "root_y",
+                             "cpi",
+                             "n_img",
+                             "n_seg",
+                             "seg_img0",
+                             "rm_credit_pages",
+                             "n_staged"},
+                        .runtime_array_args = {{.name = "staged_rows", .size = staged_size}},
+                    },
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_1xx =
+                            DataMovementHardwareConfig::DataMovement1XXConfig{
+                                .processor = DataMovementProcessor::RISCV_0, .noc = sw != 0 ? NOC::NOC_0 : NOC::NOC_1}},
+            };
+            if (sharded && is_rm) {
+                bind(k, "output_rm", CONSUMER);
+            } else {
+                bind(k, "output_tiles", CONSUMER);
             }
+            bind(k, "local_partials", CONSUMER);
+            bind(k, "gathered_partials", PRODUCER);
+            bind(k, "stats_out", CONSUMER);
+            bind(k, "group_stats", PRODUCER);
+            if (has_stage) {
+                bind(k, "rm_stage_out", CONSUMER);
+            }
+            if (!sharded) {
+                bind(k, "out_seq_a", CONSUMER);
+            }
+            if (sharded) {
+                bind_tensor(k, "output", "out");
+            } else {
+                k.compiler_options.defines.emplace("GN_ADDR_RTA", "1");
+                k.runtime_arg_schema.runtime_arg_names.push_back("out_addr");
+                k.advanced_options.compile_time_varargs = accessor_varargs({output.buffer()});
+            }
+            k.semaphore_bindings.push_back(
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName("gather"), .accessor_name = "gather"});
+
+            KernelRunArgs run{.kernel = k.unique_id};
+            for (const auto* wk : writer_work[role][sw]) {
+                const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk->rows_core, h));
+                const CoreCoord root_virt = device->worker_core_from_logical_core(wk->root);
+                AddRuntimeArgsForNode(
+                    run.runtime_arg_values,
+                    wk->core,
+                    {
+                        {"unit_start", wk->unit_start},
+                        {"num_blocks", wk->num_blocks},
+                        {"row_start", wk->row_start},
+                        {"rows_core", wk->rows_core},
+                        {"resident_chunks", K_core},
+                        {"slot", wk->slot},
+                        {"root_x", static_cast<uint32_t>(root_virt.x)},
+                        {"root_y", static_cast<uint32_t>(root_virt.y)},
+                        {"cpi", plan.cpi},
+                        {"n_img", wk->n_img},
+                        {"n_seg", wk->n_seg},
+                        {"seg_img0", wk->seg_img0},
+                        {"rm_credit_pages", wk->rm_credit_pages},
+                        {"n_staged", static_cast<uint32_t>(wk->staged.size())},
+                    });
+                if (!sharded) {
+                    AddRuntimeArgsForNode(run.runtime_arg_values, wk->core, {{"out_addr", addrs.out}});
+                }
+                std::vector<uint32_t> staged(staged_size, 0u);
+                for (size_t i = 0; i < wk->staged.size(); ++i) {
+                    for (size_t j = 0; j < args::STAGED_ROW_WORDS; ++j) {
+                        staged[args::STAGED_ROW_WORDS * i + j] = wk->staged[i][j];
+                    }
+                }
+                run.runtime_array_arg_values["staged_rows"][wk->core] = staged;
+            }
+            writer_kernels.push_back(std::move(k));
+            writer_run.push_back(std::move(run));
         }
     }
-    std::vector<KernelDescriptor> compute_kernels;
+
+    // Compute in HiFi3, fp32 DEST, precise SFPU: the unpack modes below are per consumed buffer, Float32 ones stated.
+    ComputeHardwareConfig compute_hw{
+        .fpu_math_fidelity = MathFidelity::HiFi3,
+        .sfpu_precision_mode = Precision::Precise,
+        .enable_32_bit_dest = true,
+        .double_buffer_dest = true,
+        .config_1xx = ComputeHardwareConfig::Compute1XXConfig{},
+    };
     for (uint32_t role = 0; role < 2; ++role) {
-        if (role_cores[role].empty()) {
+        if (compute_work[role].empty()) {
             continue;
         }
-        auto& k = computes[role];
-        k.kernel_source = factory_kernel_path("groupnorm_compute.cpp");
-        k.core_ranges = merged(role_cores[role]);
-        k.compile_time_args = compute_ct(role == 0);
-        k.config = compute_config;
+        KernelSpec::CompilerOptions::Defines defines;
         // A define, not a compile-time arg: tile-aligned shapes keep their compile args and defines, so their compute
         // binaries are unchanged.
         if (plan.pad_hr != 0) {
-            k.defines.emplace_back("GN_PAD_HR", std::to_string(plan.pad_hr));
+            defines["GN_PAD_HR"] = std::to_string(plan.pad_hr);
         }
         if (plan.map_aliased) {
-            k.defines.emplace_back("GN_MAP_ALIASED", "1");
+            defines["GN_MAP_ALIASED"] = "1";
+        }
+        const uint32_t ops_size = longest(compute_work[role], ops_words);
+        KernelSpec k{
+            .unique_id = KernelSpecName(compute_name(role)),
+            .source = factory_kernel_path("groupnorm_compute.cpp"),
+            .compiler_options = {.defines = std::move(defines), .opt_level = KernelBuildOptLevel::O3},
+            .compile_time_args = compute_ct(role == 0),
+            .runtime_arg_schema =
+                {
+                    .runtime_arg_names =
+                        {"num_blocks",
+                         "rows_core",
+                         "resident_chunks",
+                         "inv_n_bits",
+                         "n_img",
+                         "seg_img0",
+                         "w_valid",
+                         "vc",
+                         "unit_start",
+                         "n_ops"},
+                    .runtime_array_args = {{.name = "ops", .size = ops_size}},
+                },
+            .hw_config = compute_hw,
+        };
+        if (is_rm) {
+            bind(k, "input_rm", CONSUMER);
+            // RM tilizes into the input ring itself.
+            self_loop(k, "input_tiles");
+            self_loop(k, "input_keep");
+        } else {
+            bind(k, "input_tiles", CONSUMER);
+            bind(k, "input_keep", CONSUMER);
+        }
+        if (plan.sfpu_shift) {
+            self_loop(k, "input_f32");
+        }
+        if (sharded && is_rm) {
+            bind(k, "output_rm", PRODUCER);
+        } else {
+            bind(k, "output_tiles", PRODUCER);
+        }
+        self_loop(k, "neg_one");
+        self_loop(k, "sum_acc");
+        self_loop(k, "sumsq_acc");
+        self_loop(k, "chan_scale");
+        self_loop(k, "chan_work");
+        bind(k, "group_map", CONSUMER);
+        if (hg != 0) {
+            bind(k, "gamma_rows", CONSUMER);
+        }
+        bind(k, "local_partials", PRODUCER);
+        bind(k, "gathered_partials", CONSUMER);
+        bind(k, "stats_out", PRODUCER);
+        bind(k, "group_stats", CONSUMER);
+        bind(k, "pilot_rows", CONSUMER);
+        bind(k, "group_shift", CONSUMER);
+        if (has_stage) {
+            bind(k, "rm_stage_in", CONSUMER);
+            bind(k, "rm_stage_out", PRODUCER);
+        }
+        if (!sharded) {
+            bind(k, "output_b", PRODUCER);
+            bind(k, "out_seq_a", PRODUCER);
+            bind(k, "out_seq_b", PRODUCER);
+        }
+
+        // eps is left out of the program key: a hit rewrites it. Per node where the addresses are (interleaved), for
+        // the same reason as TensorAddrs.
+        if (sharded) {
+            k.runtime_arg_schema.common_runtime_arg_names.push_back("eps_bits");
+        } else {
+            k.runtime_arg_schema.runtime_arg_names.push_back("eps_bits");
+        }
+
+        auto& hw = std::get<ComputeHardwareConfig>(k.hw_config);
+        // UnpackToDest: the statistic sums always; with the SFPU shift the Float32 input's DEST view, the pilot rows,
+        // the group shift and (RM) the tilize source, which goes through srcA as tf32 otherwise. Sharded staged rows
+        // tilize from rm_stage_in; its alias rm_stage_out is only packed to.
+        hw.unpack_modes[DFBSpecName("sum_acc")] = UnpackMode::UnpackToDest;
+        hw.unpack_modes[DFBSpecName("sumsq_acc")] = UnpackMode::UnpackToDest;
+        if (plan.sfpu_shift) {
+            hw.unpack_modes[DFBSpecName("input_f32")] = UnpackMode::UnpackToDest;
+            hw.unpack_modes[DFBSpecName("pilot_rows")] = UnpackMode::UnpackToDest;
+            hw.unpack_modes[DFBSpecName("group_shift")] = UnpackMode::UnpackToDest;
+            if (is_rm) {
+                hw.unpack_modes[DFBSpecName("input_rm")] = UnpackMode::UnpackToDest;
+                if (has_stage) {
+                    hw.unpack_modes[DFBSpecName("rm_stage_in")] = UnpackMode::UnpackToDest;
+                }
+            }
+        }
+        // Every other consumed Float32 buffer unpacks to srcA / srcB, which Metal 2.0 wants stated under fp32 DEST.
+        for (const auto& binding : k.dfb_bindings) {
+            if (binding.endpoint_type == CONSUMER &&
+                dfb_format.at(binding.dfb_spec_name.get()) == tt::DataFormat::Float32 &&
+                !hw.unpack_modes.contains(binding.dfb_spec_name)) {
+                hw.unpack_modes[binding.dfb_spec_name] = UnpackMode::UnpackToSrc;
+            }
+        }
+
+        KernelRunArgs run{.kernel = k.unique_id};
+        if (sharded) {
+            run.common_runtime_arg_values["eps_bits"] = eps_bits;
+        }
+        for (const auto* wk : compute_work[role]) {
+            const uint32_t K_core = std::min(plan.K_alloc, tt::div_up(wk->rows_core, h));
+            AddRuntimeArgsForNode(
+                run.runtime_arg_values,
+                wk->core,
+                {
+                    {"num_blocks", wk->num_blocks},
+                    {"rows_core", wk->rows_core},
+                    {"resident_chunks", K_core},
+                    {"inv_n_bits", inv_n_bits},
+                    {"n_img", wk->n_img},
+                    {"seg_img0", wk->seg_img0},
+                    {"w_valid", wk->w_valid},
+                    {"vc", wk->vc},
+                    {"unit_start", wk->unit_start},
+                    {"n_ops", static_cast<uint32_t>(wk->ops.size())},
+                });
+            if (!sharded) {
+                AddRuntimeArgsForNode(run.runtime_arg_values, wk->core, {{"eps_bits", eps_bits}});
+            }
+            std::vector<uint32_t> ops(ops_size, 0u);
+            std::copy(wk->ops.begin(), wk->ops.end(), ops.begin());
+            run.runtime_array_arg_values["ops"][wk->core] = ops;
         }
         compute_kernels.push_back(std::move(k));
+        compute_run.push_back(std::move(run));
     }
 
-    // Gather semaphore first: its id is the writer's GATHER_SEMAPHORE_ID.
-    const CoreCoord first_core = cores.ranges().front().start_coord;
-    const auto gather_id = desc.find_available_semaphore_id(first_core, tt::CoreType::WORKER);
-    TT_FATAL(
-        gather_id.has_value() && *gather_id == args::GATHER_SEMAPHORE_ID,
-        "group_norm: the gather semaphore must take id {}",
-        args::GATHER_SEMAPHORE_ID);
-    desc.semaphores.push_back(SemaphoreDescriptor{.id = *gather_id, .core_ranges = cores, .initial_value = 0});
-    const auto mcast_first_id = desc.find_available_semaphore_id(first_core, tt::CoreType::WORKER);
-    TT_FATAL(mcast_first_id.has_value(), "group_norm: no semaphore id left for the stats multicast");
+    // ---------------- Assemble ----------------
+    // The gather semaphore: every writer signals its unit root's.
+    spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName("gather"), .target_nodes = cores});
+
+    // One work unit per distinct kernel triple (reader, writer, compute).
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<CoreCoord>> unit_cores;  // (role, sw) -> cores
+    for (const auto& wk : work) {
+        const uint32_t sw = noc_swap(sharded, wk.is_root, wk.core);
+        unit_cores[{wk.is_root ? 0u : 1u, sw}].push_back(wk.core);
+    }
+    for (const auto& [key, unit] : unit_cores) {
+        const auto [role, sw] = key;
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = compute_name(role) + (sw != 0 ? "_swapped" : ""),
+            .kernels =
+                {KernelSpecName(reader_name(sw)),
+                 KernelSpecName(writer_name(role, sw)),
+                 KernelSpecName(compute_name(role))},
+            .target_nodes = merged(unit),
+        });
+    }
+
+    std::vector<KernelSpecName> writer_names;
+    for (auto& k : reader_kernels) {
+        spec.kernels.push_back(std::move(k));
+    }
+    for (auto& k : writer_kernels) {
+        writer_names.push_back(k.unique_id);
+        spec.kernels.push_back(std::move(k));
+    }
+    for (auto& k : compute_kernels) {
+        spec.kernels.push_back(std::move(k));
+    }
+    for (auto* group : {&reader_run, &writer_run, &compute_run}) {
+        for (auto& run : *group) {
+            run_args.kernel_run_args.push_back(std::move(run));
+        }
+    }
 
     // Stats multicast: groups of cpi consecutive cores, sender = slot 0 (the unit root).
     const ttnn::kernel_lib::host::Mcast mcast(
@@ -555,109 +992,48 @@ ProgramDescriptor GroupNormProgramFactory::create_descriptor(
         ttnn::kernel_lib::host::McastFixedSenderConfig{.sender_index = 0},
         sharded && !plan.mcast_row_major ? ttnn::kernel_lib::host::McastCoreOrder::ColumnMajor
                                          : ttnn::kernel_lib::host::McastCoreOrder::RowMajor);
-    std::vector<std::reference_wrapper<KernelDescriptor>> writer_refs(writer_kernels.begin(), writer_kernels.end());
-    mcast.attach(
-        desc, "mcast", std::span<const std::reference_wrapper<KernelDescriptor>>(writer_refs), *mcast_first_id);
+    mcast.attach(spec, run_args, "mcast", writer_names);
 
-    for (auto& k : reader_kernels) {
-        desc.kernels.push_back(std::move(k));
-    }
-    for (auto& k : writer_kernels) {
-        desc.kernels.push_back(std::move(k));
-    }
-    for (auto& k : compute_kernels) {
-        desc.kernels.push_back(std::move(k));
-    }
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-GroupNormMeshWorkloadFactory::cached_mesh_workload_t GroupNormMeshWorkloadFactory::create_mesh_workload(
+ProgramRunArgs GroupNormProgramFactory::override_runtime_arguments(
     const GroupNormParams& attrs,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const GroupNormInputs& t,
-    Tensor& output) {
-    // Every placed core's args of kernel `k`, appended to its role's list.
-    using PlacedArgs = std::vector<std::reference_wrapper<RuntimeArgsData>>;
-    const auto append_placed_args = [](Program& program, uint32_t k, PlacedArgs& placed) {
-        auto& grid = GetRuntimeArgs(program, k);
-        for (auto& column : grid) {
-            for (auto& a : column) {
-                if (a.size() > 0) {
-                    placed.emplace_back(a);
-                }
-            }
+    Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    // The key pins every argument but the tensors and compute's eps_bits (eps is left out of the key). The key solved
+    // this call's plan a moment ago, so this lookup hits the front of the plan memo. The work list, a per-core walk,
+    // is not rebuilt here.
+    ProgramRunArgs run_args;
+    const planner::Plan& plan = planner::solve_plan(plan_inputs(attrs, t));
+    const bool has_member = has_member_cores(plan);
+    const uint32_t eps_bits = std::bit_cast<uint32_t>(static_cast<float>(attrs.eps));
+    if (plan.sharded) {
+        add_tensor_args(run_args, t, output);
+        for (uint32_t role = 0; role < (has_member ? 2u : 1u); ++role) {
+            KernelRunArgs compute{.kernel = KernelSpecName(compute_name(role))};
+            compute.common_runtime_arg_values["eps_bits"] = eps_bits;
+            run_args.kernel_run_args.push_back(std::move(compute));
         }
-    };
-
-    tt::tt_metal::distributed::MeshWorkload workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
-    for (const auto& range : tensor_coords.ranges()) {
-        const ProgramDescriptor desc = GroupNormProgramFactory::create_descriptor(attrs, t, output);
-        Program program{desc};
-        // A kernel's handle is its index in desc.kernels; its role is its processor (args header: kernel order):
-        // the readers run on NCRISC (RISCV_1), the writers on BRISC (RISCV_0), the rest are the compute kernels.
-        shared_variables_t sv;
-        for (uint32_t k = 0; k < desc.kernels.size(); ++k) {
-            const auto* dm = std::get_if<DataMovementConfigDescriptor>(&desc.kernels[k].config);
-            if (dm == nullptr) {
-                append_placed_args(program, k, sv.compute_args);
-            } else if (dm->processor == DataMovementProcessor::RISCV_1) {
-                append_placed_args(program, k, sv.reader_args);
-            } else {
-                append_placed_args(program, k, sv.writer_args);
-            }
-        }
-        for (const auto& circular_buffer : program.circular_buffers()) {
-            if (!circular_buffer->globally_allocated()) {
-                continue;
-            }
-            const auto& idx = circular_buffer->buffer_indices();
-            const bool is_input = idx.contains(cb::INPUT_RM) || idx.contains(cb::INPUT_TILES);
-            std::optional<CBHandle>& slot = is_input ? sv.input_cb : sv.output_cb;
-            TT_FATAL(!slot.has_value(), "group_norm: two shard-backed CBs over one tensor");
-            slot = circular_buffer->id();
-        }
-        workload.add_program(range, std::move(program));
-        shared.emplace(range, std::move(sv));
+        return run_args;
     }
-    return cached_mesh_workload_t{std::move(workload), std::move(shared)};
-}
 
-void GroupNormMeshWorkloadFactory::override_runtime_arguments(
-    cached_mesh_workload_t& cached, const GroupNormParams& attrs, const GroupNormInputs& t, Tensor& output) {
-    // The key pins every slot but these: the tensor address slots (reader IN / GAMMA / BETA / OUT_ADDR, writer
-    // OUT_ADDR), compute EPS_BITS (eps is left out of the key) and the shard-backed CBs' addresses. The call's values,
-    // once for every program.
-    const HitValues values{
-        .in_addr = static_cast<uint32_t>(t.input.buffer()->address()),
-        .gamma_addr = t.gamma.has_value() ? static_cast<uint32_t>(t.gamma->buffer()->address()) : 0u,
-        .beta_addr = t.beta.has_value() ? static_cast<uint32_t>(t.beta->buffer()->address()) : 0u,
-        .out_addr = static_cast<uint32_t>(output.buffer()->address()),
-        .eps_bits = std::bit_cast<uint32_t>(static_cast<float>(attrs.eps)),
-    };
-    for (auto& [range, program] : cached.workload.get_programs()) {
-        auto& sv = cached.shared_variables.at(range);
-        for (auto& a : sv.reader_args) {
-            a.get()[args::reader_rt::IN_ADDR] = values.in_addr;
-            a.get()[args::reader_rt::GAMMA_ADDR] = values.gamma_addr;
-            a.get()[args::reader_rt::BETA_ADDR] = values.beta_addr;
-            a.get()[args::reader_rt::OUT_ADDR] = values.out_addr;
-        }
-        for (auto& a : sv.writer_args) {
-            a.get()[args::writer_rt::OUT_ADDR] = values.out_addr;
-        }
-        for (auto& a : sv.compute_args) {
-            a.get()[args::compute_rt::EPS_BITS] = values.eps_bits;
-        }
-        // Re-point on every hit, even at an unchanged address: the CB config holds a Buffer*, and a new tensor can
-        // reuse a freed tensor's address.
-        if (sv.input_cb.has_value()) {
-            UpdateDynamicCircularBufferAddress(program, *sv.input_cb, *t.input.buffer());
-        }
-        if (sv.output_cb.has_value()) {
-            UpdateDynamicCircularBufferAddress(program, *sv.output_cb, *output.buffer());
+    const TensorAddrs addrs = tensor_addrs(t, output);
+    run_args = hit_run_args(plan);
+    for (auto& run : run_args.kernel_run_args) {
+        for (auto& [name, per_node] : run.runtime_arg_values) {
+            const uint32_t value = name == "in_addr"      ? addrs.in
+                                   : name == "out_addr"   ? addrs.out
+                                   : name == "gamma_addr" ? addrs.gamma
+                                   : name == "beta_addr"  ? addrs.beta
+                                                          : eps_bits;
+            for (auto& [node, v] : per_node) {
+                v = value;
+            }
         }
     }
+    return run_args;
 }
 
 }  // namespace ttnn::operations::normalization::group_norm

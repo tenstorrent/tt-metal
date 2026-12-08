@@ -11,54 +11,185 @@
 #else
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #endif
+#if (defined(KERNEL_BUILD) || defined(FW_BUILD)) && !defined(COMPILE_FOR_TRISC)
+#include "api/tensor/tensor_accessor.h"
+#endif
 
-// Circular buffers, argument slots and kernel order of the group_norm kernels. The kernels and the
-// program factory index every slot through these names.
+// The dataflow buffers, compile-time / runtime argument names and kernel roles of the group_norm kernels. The program
+// factory declares each by the lower_snake name used here; the kernels read them as args::<name>, dfb::<name> and
+// tensor::<name>.
 //
-// Kernel order the program factory must create (and so each kernel's handle in the cached Program): the readers
-// (NCRISC), then the writers (BRISC), then the compute kernels, each group holding only the kernels its variant
-// creates:
+// Every kernel names all of its dataflow buffer ids at namespace scope, including the ones its variant never touches
+// (a discarded if-constexpr branch still names them), but the host binds a buffer to a kernel only where it produces or
+// consumes it. The factory therefore defines GN_DFB_<NAME> on a kernel for each buffer it binds; an unbound id is a
+// placeholder that no executed code reads.
+//
+// Kernels in the program: the readers (NCRISC), the writers (BRISC) and the compute kernels, each group holding only
+// the kernels its variant creates:
 //   readers  [NoC pairing (read NOC0, write NOC1), swapped pairing (read NOC1)]
 //   writers  [root, root swapped, member, member swapped]
 //   compute  [root, member]
-// Every kernel of one role has the same per-core slot layout below, so a program-cache hit can update the runtime
-// arguments of a role's kernels without knowing which variant each one is.
 namespace groupnorm_kernel_args {
 
-// CB ids. CBs commented with the same alias group letter share one allocation.
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
 namespace cb {
-constexpr uint32_t INPUT_RM = 0;
-constexpr uint32_t OUTPUT_RM = 1;     // sharded RM: the output shard
-constexpr uint32_t INPUT_TILES = 2;   // input ring, pass-1 view (alias group A)
-constexpr uint32_t INPUT_KEEP = 3;    // input ring, pass-2 view (alias group A)
-constexpr uint32_t INPUT_F32 = 4;     // input ring, Float32 input's UnpackToDestFp32 view (alias group A)
-constexpr uint32_t OUTPUT_TILES = 5;  // interleaved: the writer's output share; sharded TILE: the output shard
-constexpr uint32_t NEG_ONE = 6;       // constant -1 (bf16)
-constexpr uint32_t SUM_ACC = 7;       // alias group E
-constexpr uint32_t SUMSQ_ACC = 8;     // alias group C
-constexpr uint32_t CHAN_SCALE = 9;    // alias group E
-constexpr uint32_t CHAN_WORK = 10;    // alias group C
-constexpr uint32_t GROUP_MAP = 12;
-constexpr uint32_t GAMMA_ROWS = 13;  // gamma map (+ beta map)
-constexpr uint32_t LOCAL_PARTIALS = 15;
-constexpr uint32_t GATHERED_PARTIALS = 16;
-constexpr uint32_t STATS_OUT = 19;
-constexpr uint32_t GROUP_STATS = 20;
-constexpr uint32_t AFFINE_STAGING = 21;
-constexpr uint32_t PILOT_ROWS = 22;
-constexpr uint32_t GROUP_SHIFT = 24;
-constexpr uint32_t RM_STAGE_IN = 25;   // alias group F
-constexpr uint32_t RM_STAGE_OUT = 26;  // alias group F
-constexpr uint32_t OUTPUT_B = 27;      // interleaved: the reader's output share
-constexpr uint32_t OUT_SEQ_A = 28;     // -> writer
-constexpr uint32_t OUT_SEQ_B = 29;     // -> reader
-constexpr uint32_t MAX_ID = OUT_SEQ_B;
+// Placeholders sit above every real id (at most 25 buffers, ids 0..24) and below the 32 CB slots of Wormhole. The
+// buffers paired in one tilize / untilize instantiation get distinct placeholders: the helpers static_assert that
+// input and output differ even in code a variant never runs.
+constexpr uint32_t UNBOUND = 26;
+#ifdef GN_DFB_INPUT_RM
+constexpr uint32_t INPUT_RM = dfb::input_rm;  // sharded RM: the input shard
+#else
+constexpr uint32_t INPUT_RM = UNBOUND + 1;  // sharded RM: the input shard
+#endif
+#ifdef GN_DFB_OUTPUT_RM
+constexpr uint32_t OUTPUT_RM = dfb::output_rm;  // sharded RM: the output shard
+#else
+constexpr uint32_t OUTPUT_RM = UNBOUND + 4;  // sharded RM: the output shard
+#endif
+#ifdef GN_DFB_INPUT_TILES
+constexpr uint32_t INPUT_TILES = dfb::input_tiles;  // input ring, pass-1 view (alias group A)
+#else
+constexpr uint32_t INPUT_TILES = UNBOUND + 2;  // input ring, pass-1 view (alias group A)
+#endif
+#ifdef GN_DFB_INPUT_KEEP
+constexpr uint32_t INPUT_KEEP = dfb::input_keep;  // input ring, pass-2 view (alias group A)
+#else
+constexpr uint32_t INPUT_KEEP = UNBOUND;  // input ring, pass-2 view (alias group A)
+#endif
+#ifdef GN_DFB_INPUT_F32
+constexpr uint32_t INPUT_F32 = dfb::input_f32;  // input ring, Float32 input's UnpackToDest view (alias group A)
+#else
+constexpr uint32_t INPUT_F32 = UNBOUND;  // input ring, Float32 input's UnpackToDest view (alias group A)
+#endif
+#ifdef GN_DFB_OUTPUT_TILES
+constexpr uint32_t OUTPUT_TILES =
+    dfb::output_tiles;  // interleaved: the writer's output share; sharded TILE: the output shard
+#else
+constexpr uint32_t OUTPUT_TILES = UNBOUND;  // interleaved: the writer's output share; sharded TILE: the output shard
+#endif
+#ifdef GN_DFB_NEG_ONE
+constexpr uint32_t NEG_ONE = dfb::neg_one;  // constant -1 (bf16)
+#else
+constexpr uint32_t NEG_ONE = UNBOUND;  // constant -1 (bf16)
+#endif
+#ifdef GN_DFB_SUM_ACC
+constexpr uint32_t SUM_ACC = dfb::sum_acc;  // alias group E
+#else
+constexpr uint32_t SUM_ACC = UNBOUND;  // alias group E
+#endif
+#ifdef GN_DFB_SUMSQ_ACC
+constexpr uint32_t SUMSQ_ACC = dfb::sumsq_acc;  // alias group C
+#else
+constexpr uint32_t SUMSQ_ACC = UNBOUND;  // alias group C
+#endif
+#ifdef GN_DFB_CHAN_SCALE
+constexpr uint32_t CHAN_SCALE = dfb::chan_scale;  // alias group E
+#else
+constexpr uint32_t CHAN_SCALE = UNBOUND;  // alias group E
+#endif
+#ifdef GN_DFB_CHAN_WORK
+constexpr uint32_t CHAN_WORK = dfb::chan_work;  // alias group C
+#else
+constexpr uint32_t CHAN_WORK = UNBOUND;  // alias group C
+#endif
+#ifdef GN_DFB_GROUP_MAP
+constexpr uint32_t GROUP_MAP = dfb::group_map;
+#else
+constexpr uint32_t GROUP_MAP = UNBOUND;
+#endif
+#ifdef GN_DFB_GAMMA_ROWS
+constexpr uint32_t GAMMA_ROWS = dfb::gamma_rows;  // gamma map (+ beta map)
+#else
+constexpr uint32_t GAMMA_ROWS = UNBOUND;  // gamma map (+ beta map)
+#endif
+#ifdef GN_DFB_LOCAL_PARTIALS
+constexpr uint32_t LOCAL_PARTIALS = dfb::local_partials;
+#else
+constexpr uint32_t LOCAL_PARTIALS = UNBOUND;
+#endif
+#ifdef GN_DFB_GATHERED_PARTIALS
+constexpr uint32_t GATHERED_PARTIALS = dfb::gathered_partials;
+#else
+constexpr uint32_t GATHERED_PARTIALS = UNBOUND;
+#endif
+#ifdef GN_DFB_STATS_OUT
+constexpr uint32_t STATS_OUT = dfb::stats_out;
+#else
+constexpr uint32_t STATS_OUT = UNBOUND;
+#endif
+#ifdef GN_DFB_GROUP_STATS
+constexpr uint32_t GROUP_STATS = dfb::group_stats;
+#else
+constexpr uint32_t GROUP_STATS = UNBOUND;
+#endif
+#ifdef GN_DFB_AFFINE_STAGING
+constexpr uint32_t AFFINE_STAGING = dfb::affine_staging;
+#else
+constexpr uint32_t AFFINE_STAGING = UNBOUND;
+#endif
+#ifdef GN_DFB_PILOT_ROWS
+constexpr uint32_t PILOT_ROWS = dfb::pilot_rows;
+#else
+constexpr uint32_t PILOT_ROWS = UNBOUND;
+#endif
+#ifdef GN_DFB_GROUP_SHIFT
+constexpr uint32_t GROUP_SHIFT = dfb::group_shift;
+#else
+constexpr uint32_t GROUP_SHIFT = UNBOUND;
+#endif
+#ifdef GN_DFB_RM_STAGE_IN
+constexpr uint32_t RM_STAGE_IN = dfb::rm_stage_in;  // alias group F
+#else
+constexpr uint32_t RM_STAGE_IN = UNBOUND + 3;  // alias group F
+#endif
+#ifdef GN_DFB_RM_STAGE_OUT
+constexpr uint32_t RM_STAGE_OUT = dfb::rm_stage_out;  // alias group F
+#else
+constexpr uint32_t RM_STAGE_OUT = UNBOUND + 5;  // alias group F
+#endif
+#ifdef GN_DFB_OUTPUT_B
+constexpr uint32_t OUTPUT_B = dfb::output_b;  // interleaved: the reader's output share
+#else
+constexpr uint32_t OUTPUT_B = UNBOUND;  // interleaved: the reader's output share
+#endif
+#ifdef GN_DFB_OUT_SEQ_A
+constexpr uint32_t OUT_SEQ_A = dfb::out_seq_a;  // -> writer
+#else
+constexpr uint32_t OUT_SEQ_A = UNBOUND;  // -> writer
+#endif
+#ifdef GN_DFB_OUT_SEQ_B
+constexpr uint32_t OUT_SEQ_B = dfb::out_seq_b;  // -> reader
+#else
+constexpr uint32_t OUT_SEQ_B = UNBOUND;  // -> reader
+#endif
 }  // namespace cb
+#endif
+
+#if (defined(KERNEL_BUILD) || defined(FW_BUILD)) && !defined(COMPILE_FOR_TRISC)
+// A tensor binding's accessor at the page size the kernel is given (the tensor's buffer page size, not the binding's
+// aligned page size), and its base address word. An absent binding (tensor::get_token_if_present) builds an accessor
+// that is never used.
+template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
+FORCE_INLINE auto tensor_accessor_of(
+    tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>, uint32_t page_bytes) {
+    return TensorAccessor(
+        TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>{},
+        static_cast<size_t>(get_common_arg_val<uint32_t>(ADDR_CRTA_OFFSET / sizeof(uint32_t))),
+        page_bytes);
+}
+FORCE_INLINE auto tensor_accessor_of(const tensor_accessor::NullTensorBindingToken& token, uint32_t /*page_bytes*/) {
+    return TensorAccessor(token);
+}
+template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
+FORCE_INLINE uint32_t tensor_base_address(tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>) {
+    return get_common_arg_val<uint32_t>(ADDR_CRTA_OFFSET / sizeof(uint32_t));
+}
+FORCE_INLINE uint32_t tensor_base_address(const tensor_accessor::NullTensorBindingToken&) { return 0; }
+#endif
 
 // Sequence word closing a block's output share.
 constexpr uint32_t OUT_SEQ_END = 0xFFFFFFFFu;
-// The writer's gather semaphore: the first semaphore of the descriptor (the factory checks the id it was given).
-constexpr uint32_t GATHER_SEMAPHORE_ID = 0;
 
 // Sharded op words (compute per-core tail): bits 0..15 = tile rows.
 constexpr uint32_t OP_ROWS = 0xFFFFu;
@@ -102,159 +233,10 @@ constexpr uint32_t affine_stage_bytes(
     return aligned + AFFINE_READ_ALIGN;
 }
 
-// ---------------- Compile-time args ----------------
-// Reader: these slots, then TensorAccessorArgs of input, gamma, beta (a placeholder when absent), then
-// OUT_PAGE_BYTES (one word) and the output's TensorAccessorArgs.
-namespace reader_ct {
-enum : uint32_t {
-    W,
-    CHUNK_HT,
-    IS_RM,
-    HAS_GAMMA,
-    HAS_BETA,
-    R,
-    CG,
-    WT_TOTAL,
-    HT,
-    GX,
-    IN_PAGE_BYTES,
-    MAP_PERIOD,
-    SHARDED,
-    HAS_STAGE,
-    OPS,
-    IN_TILE_BYTES,
-    AFF_ELEM,
-    AFF_TILE,
-    AFF_PAGE_BYTES,
-    HW,
-    VC_LAST,
-    IN_BFP8,
-    AFF_BFP8,
-    SFPU_SHIFT,  // compute_ct::SFPU_SHIFT: Float32 k and Float32 pilot rows
-    COUNT        // first TensorAccessorArgs slot (input)
-};
-}  // namespace reader_ct
-
-// reader_ct::HAS_GAMMA value for beta without gamma: the reader writes 1.0 into the gamma map instead of reading a
-// gamma tensor. Compute gets HAS_GAMMA = 1 and runs the gamma + beta program unchanged; its products by 1.0 are exact,
-// so the result is bit-identical to passing gamma = ones.
+// ---------------- Arguments ----------------
+// The reader's has_gamma compile-time argument value for beta without gamma: the reader writes 1.0 into the gamma map
+// instead of reading a gamma tensor. Compute gets has_gamma = 1 and runs the gamma + beta program unchanged; its
+// products by 1.0 are exact, so the result is bit-identical to passing gamma = ones.
 constexpr uint32_t GAMMA_ONES = 2;
-
-namespace compute_ct {
-enum : uint32_t {
-    W,
-    CHUNK_HT,
-    IS_RM,
-    HAS_GAMMA,
-    HAS_BETA,
-    R,
-    SHARDED,
-    IS_ROOT,
-    NU,
-    MAP_PERIOD,
-    COL_MASK,
-    HAS_STAGE,
-    OPS,
-    GX,
-    VC_LAST,
-    GATHER_ROWS,
-    EXACT_MOMENTS,
-    SFPU_SHIFT,
-    GATHERED_ROWS,
-    COUNT
-};
-}  // namespace compute_ct
-
-// Writer: these slots, then the output's TensorAccessorArgs, then the Mcast helper's (named "mcast_ct_offset").
-namespace writer_ct {
-enum : uint32_t {
-    W,
-    CHUNK_HT,
-    R,
-    WT_TOTAL,
-    HT,
-    GX,
-    OUT_PAGE_BYTES,
-    IS_ROOT,
-    IS_RM,
-    SHARDED,
-    NU,
-    HAS_STAGE,
-    OPS,
-    MAP_PERIOD,
-    VC_LAST,
-    GATHER_ROWS_PER_CORE,
-    COUNT  // the output's TensorAccessorArgs
-};
-}  // namespace writer_ct
-
-// ---------------- Per-core runtime args ----------------
-// Reader: these slots, then PILOT_CORE_WORDS per pilot core (N_COLS of them), then the staged-row count and
-// STAGED_ROW_WORDS per staged row.
-namespace reader_rt {
-enum : uint32_t {
-    IN_ADDR,
-    GAMMA_ADDR,
-    BETA_ADDR,
-    UNIT_START,
-    NUM_BLOCKS,
-    ROW_START,
-    ROWS_CORE,
-    RESIDENT_CHUNKS,
-    IS_ROOT,
-    ROOT_X,
-    ROOT_Y,
-    OUT_ADDR,
-    XS,
-    VC,
-    L0,
-    OFF0,
-    G_UNIT,
-    RM_CREDIT_PAGES,
-    N_COLS,
-    COUNT  // first pilot-core word
-};
-}  // namespace reader_rt
-
-// Compute: these slots, then N_OPS op words.
-namespace compute_rt {
-enum : uint32_t {
-    NUM_BLOCKS,
-    ROWS_CORE,
-    RESIDENT_CHUNKS,
-    INV_N_BITS,
-    EPS_BITS,
-    N_IMG,
-    SEG_IMG0,
-    W_VALID,
-    VC,
-    UNIT_START,
-    N_OPS,
-    COUNT  // first op word
-};
-}  // namespace compute_rt
-
-// Writer: these slots, then STAGED_ROW_WORDS per staged row (N_STAGED of them), then the Mcast helper's args
-// (named "mcast_rt_offset"; it pads every core's list to the kernel's longest first).
-namespace writer_rt {
-enum : uint32_t {
-    OUT_ADDR,
-    UNIT_START,
-    NUM_BLOCKS,
-    ROW_START,
-    ROWS_CORE,
-    RESIDENT_CHUNKS,
-    SLOT,
-    ROOT_X,
-    ROOT_Y,
-    CPI,
-    N_IMG,
-    N_SEG,
-    SEG_IMG0,
-    RM_CREDIT_PAGES,
-    N_STAGED,
-    COUNT  // first staged-row word
-};
-}  // namespace writer_rt
 
 }  // namespace groupnorm_kernel_args

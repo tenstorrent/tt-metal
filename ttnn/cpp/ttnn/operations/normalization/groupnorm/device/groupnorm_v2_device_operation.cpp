@@ -353,7 +353,7 @@ GroupNormParams check_support(
 
 GroupNormDeviceOperation::program_factory_t GroupNormDeviceOperation::select_program_factory(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
-    return GroupNormMeshWorkloadFactory{};
+    return GroupNormProgramFactory{};
 }
 
 void GroupNormDeviceOperation::validate_on_program_cache_miss(
@@ -373,7 +373,7 @@ ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     // The plan is solved against the free L1 the entry measured; the key holds the plan, never the budget (l1_budget,
     // footprint and K_max are left out: they change no program). eps is left out too: override_runtime_arguments
-    // re-applies it (compute EPS_BITS).
+    // re-applies it (compute's common eps_bits).
     const planner::Plan p = planner::solve_plan(plan_inputs(attrs, t));
     auto hash = tt::tt_metal::operation::hash_operation<GroupNormDeviceOperation>(
         attrs.num_groups,
