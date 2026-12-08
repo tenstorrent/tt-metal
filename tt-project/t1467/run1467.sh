@@ -30,6 +30,8 @@ quiet() { case $(date +%M) in ?7|?8|?9) return 0 ;; esac; return 1; }
 stop() { rsh "if [ -e $D/rc ]; then echo 'run1467: the job has ended (rc file): no signal sent'; exit 0; fi; p=\$(cat $D/jobpid 2> /dev/null); if [ -z \"\$p\" ]; then touch $D/cancel && echo 'run1467: the job has not started: cancel file written'; elif tr '\\0' ' ' < /proc/\$p/cmdline 2> /dev/null | grep -q 'job1467.sh'; then kill -TERM \$p && echo \"run1467: TERM sent to job pid \$p\"; else echo \"run1467: job pid \$p is gone: no signal sent\"; fi"; }
 if [ "$MODE" = stop ]; then stop; exit $?; fi
 case $MODE in build | clip | own) ;; *) echo "mode: clip, build, own or stop"; exit 2 ;; esac
+# HELD 2026-12-08 (task 1486, coordinator 08:55 PST): until the proof job of the wrapper fix has ended 0 with nothing left, only it is sent
+case $TAG in q86proof*) ;; *) echo "run1467: the lane is held until the proof job of task 1486's wrapper fix (job1467.sh, after broker job 049's exit 143; tt-buddy note 1117a7ba1ad70f6c) has ended 0: nothing sent, send it again later"; exit 75 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
 [ "$QW" -ge 60 ] && [ "$QW" -le 300 ] || { echo "RUN1467_QUEUE_S: 60..300"; exit 2; }
 [ $MODE != own ] || [ "$ARG" != - ] || { echo "own: name the script under $T/tasks"; exit 2; }
