@@ -163,10 +163,11 @@ def test_fused_addcmul_overrides_on_a_line_axis_are_refused(expect_error, overri
     [{"topology": ttnn.Topology.Ring}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
     ids=["ring", "ring_1_link"],
 )
-def test_fused_addcmul_ring_on_a_longer_line_axis_is_refused(expect_error, overrides) -> None:
+@pytest.mark.parametrize("mesh_axis", [0, None], ids=["axis0", "no_axis"])
+def test_fused_addcmul_ring_on_a_longer_line_axis_is_refused(expect_error, overrides, mesh_axis) -> None:
     linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
     linear.ccl_manager = _manager((4, 8), ttnn.Topology.Linear)
-    linear.mesh_axis = 0
+    linear.mesh_axis = mesh_axis
     with expect_error(ValueError, "override the fused op only, which is Ring only"):
         linear.forward_fused_addcmul("x", "a", "b", **overrides)
 
