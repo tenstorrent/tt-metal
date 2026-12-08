@@ -1,0 +1,7 @@
+ID=lazytest-t1511
+TASK=t1511
+CONFIG=lazytest-t1511
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1511
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1511/tt-project/t1511/run-lazytest.sh /home/smarton/fasth3/data/t1511/lazybuild-f5a25be70de7 /home/smarton/fasth3/data/t1511/out/lazytest1

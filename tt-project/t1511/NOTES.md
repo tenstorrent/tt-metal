@@ -160,3 +160,19 @@ Build of 38050129ed12 is done (rc 0, switch off by default). Kernel body, all un
 - Hand back with this design if the body or the first device job does not hold (coordinator 10:06 EST note).
 - Next: (1) queue switch-off Flash 10 s hash-equality job on build 38050129ed12 (cheap); (2) write body; (3) CPU/JIT compile + text size;
   (4) timing pair 10 s/15 s; (5) picture rule file (sha256) before any clip is opened.
+
+### State at run 5695 (08:40 PST): kernel body written, first device test queued behind sulphur's hold
+- Commit f5a25be70de7: the lazy kernel body in compute_streaming.hpp under #ifdef SDPA_LAZY_RESCALE (written by a subagent; +295/-109 lines
+  incl. clang-format; agent says the token stream is identical to HEAD~ with the define absent; NOT compiled, NOT run). Subagent's report:
+  step returns bool + lazy_ok arg; LREG13 shift after the approx init (ring mode only); both exp inits reload LREG13 (ckernel_sfpu_exp.h),
+  so alpha exps are unshifted; decision block with the sparse kernel's threshold; reject with q_num_subblocks>1 pops cb_qkt_im and cur.max and
+  `goto lazy_redo`; accept: V into prev.out via L1 acc, cur.sum folded into prev.sum, `return lazy_accept`; caller `continue`s on accept (no swap/pops);
+  lazy_ok = !use_l1_state_fifo && !(restore_from_staging && KV_chunks_processed == 1). Risks: kernel text size untested, rendezvous, unused alpha init runs on accept.
+- The python switch (host-switch.patch) is still uncommitted (hook).
+- Device test: tt-project/t1511/test_lazy_ring_sdpa.py (lazy on/off on the same inputs; shapes flash_q320_k384 and sq1_q32_k128; data accept / reject; PCC>=0.999).
+  Build copy (reflink of 38050129ed12 with the new hpp): /home/smarton/fasth3/data/t1511/lazybuild-f5a25be70de7. Job script run-lazytest.sh (writes
+  <out>/rc and test.log; out dir data/t1511/out/lazytest1); spec-lazytest.txt; submit-lazytest.sh (writes submit-lazytest.job with job=<id>).
+- Submit refused: sulphur's hold on blx04 (/home/smarton/sulphur/ltx-server/tt-project/state/holds/blx04-chat.test-hold, expires epoch 1796751726 = 09:42 PST).
+  The wait probe: hold file gone or expired; on_pass_cmd = submit-lazytest.sh.
+- Next after the test passes: Flash dense 10 s switch-off hash-equality job + timing pair on/off (needs run script pointing at a build copy; the
+  python tree needs host-switch.patch applied); picture rule file with sha256 before any clip is opened.
