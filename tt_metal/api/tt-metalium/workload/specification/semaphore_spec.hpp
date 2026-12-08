@@ -25,9 +25,8 @@ namespace tt::tt_metal {
 // PLACEMENT: Specified directly via target_nodes. Unlike DFBs, semaphores are
 //   remote resources for kernels. Placement cannot be inferred from kernel
 //   bindings. With a sub-device manager loaded, target_nodes must stay off
-//   the cores of every sub-device but the one the program's kernels run on.
-//   This is checked when the workload is built or enqueued under that
-//   manager, not by ValidateProgramSpec.
+//   other sub-devices' cores. The workload checks this when it is built or
+//   enqueued; ValidateProgramSpec cannot.
 //
 // BINDING SCOPE: Any DM kernel can bind to any semaphore in the ProgramSpec,
 //   regardless of location; any kernel instance can signal any semaphore

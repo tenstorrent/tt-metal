@@ -148,9 +148,8 @@ def test_sub_device_program_mesh(mesh_device):
     run_sub_devices_program(mesh_device)
 
 
-# Watches the runtime args and semaphore that fast dispatch wrote into its kernel-config slot, and reports the first
-# change. Its runtime args open the slot and cover every word another program's misplaced semaphore or circular buffer
-# config would land on, so such a write changes data this kernel reads, never its code.
+# Reports the first change to its runtime args or semaphore. The args cover every word a stray semaphore or circular
+# buffer config could land on, so such a write hits data, not code.
 _WATCHER_KERNEL = r"""
 #include "api/dataflow/dataflow_api.h"
 
@@ -236,10 +235,8 @@ def _spiller(spilled, cores, variant=0):
 @skip_for_slow_dispatch()
 @pytest.mark.parametrize("spilled", ["semaphore", "circular_buffer"])
 def test_a_program_cannot_spill_its_objects_into_a_program_running_on_another_sub_device(device, spilled, expect_error):
-    """Sub-device 1 (the last column) runs a program; a program on sub-device 0's core (0, 0) also places a semaphore
-    or circular buffer on the last column. Fast dispatch wrote that object's initial value or config into sub-device 1's
-    kernel-config ring, over the running program's runtime args, 20 times out of 20 right after a manager load. Metal
-    refuses the second program before anything of it is written."""
+    """A program on sub-device 0 that places a semaphore or circular buffer on sub-device 1 (the last column) is refused
+    before it can overwrite the kernel config of the program running there."""
     grid = device.compute_with_storage_grid_size()
     last, rows = grid.x - 1, grid.y
     sub_device_0, sub_device_1 = _cores((0, 0, last - 1, rows - 1)), _cores((last, 0, last, rows - 1))
@@ -256,9 +253,9 @@ def test_a_program_cannot_spill_its_objects_into_a_program_running_on_another_su
         ),
     )
     out = ttnn.from_torch(torch.zeros(1, 32, dtype=torch.int32), dtype=ttnn.uint32, device=device)
-    io = [report, out]  # generic_op takes an input and an output; neither kernel touches them through it
+    io = [report, out]  # generic_op needs tensors; the kernels don't use them
     watcher = _watcher(last, rows, report.buffer_address())
-    # With no manager loaded both run, one after the other on one sub-device; the run below only dispatches them.
+    # Without a manager both run. This also compiles them, so the run below only dispatches.
     ttnn.generic_op(io, watcher)
     ttnn.generic_op(io, _spiller(spilled, spill))
     ttnn.synchronize_device(device)
@@ -277,7 +274,7 @@ def test_a_program_cannot_spill_its_objects_into_a_program_running_on_another_su
                 assert (
                     not changed
                 ), f"sub-device 1's program saw its kernel config overwritten (row, [kind, index, value]): {changed}"
-        for _ in range(2):  # built under the manager this time, and nothing of a refusal is cached
+        for _ in range(2):  # a new program, built under the manager, is refused every time
             with expect_error(RuntimeError, "outside sub-device 0 where its kernels run"):
                 ttnn.generic_op(io, _spiller(spilled, spill, variant=1))
         # Cores of the kernels' sub-device that run no kernel are fine.

@@ -1906,14 +1906,13 @@ TEST_F(CommandListTest, RejectsWorkloadWithUnboundArenaScratchpad) {
         [&] { builder.add(cq, workload); }, ThrowsMessage<std::runtime_error>(HasSubstr("has no bound SRAMArena")));
 }
 
-// A program whose semaphore reaches another sub-device's cores is refused when it is added under the manager, as it is
-// when enqueued.
+// A semaphore reaching another sub-device is refused when added to a command list, as when enqueued.
 TEST_F(CommandListTest, RefusesAProgramWhoseSemaphoreReachesAnotherSubDevice) {
     auto spec = make_l1_write_spec("semaphore_in_another_sub_device");
     spec.semaphores = {m2::SemaphoreSpec{
         .unique_id = m2::SemaphoreSpecName{"spilled"},
         .target_nodes = CoreRangeSet(std::vector{CoreRange(kNode, kNode), CoreRange({3, 3}, {3, 3})})}};
-    // Built with no manager loaded, where one sub-device holds every core.
+    // Built before the manager is loaded.
     distributed::MeshWorkload workload(*mesh_device_, spec);
     m2::ProgramRunArgs args;
     args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{

@@ -375,8 +375,7 @@ TEST_F(MeshSubDeviceMultiCQTraceTestSuite, SubDeviceSwitchingWhileOtherCQReplays
     mesh_device_->release_mesh_trace(trace_id);
 }
 
-// A workload's programs are placed device by device, in parallel; one whose semaphore reaches another sub-device's
-// cores refuses the whole workload, every time.
+// One program's stray semaphore refuses the whole workload, every time.
 TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefusesItsWorkload) {
     if (mesh_device_->num_devices() < 2) {
         GTEST_SKIP() << "Needs a program per device on two devices";
@@ -412,9 +411,8 @@ TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefu
     mesh_device_->remove_sub_device_manager(sub_device_manager);
 }
 
-// Until a workload is compiled, programs can still be added to it, so where it runs is worked out again each time it is
-// asked, and compiling it drops the answers given before. An answer from before the last program was added would let
-// the workload onto one sub-device's lane while it also runs on another.
+// A sub-device lookup made before the last program was added must not stick, or the workload would be dispatched on
+// one sub-device while it also runs on another.
 TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowardsTheWorkloadsSubDevices) {
     if (mesh_device_->num_devices() < 2) {
         GTEST_SKIP() << "Needs a program per device on two devices";
@@ -433,22 +431,20 @@ TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowards
         return program;
     };
     auto& cq = mesh_device_->mesh_command_queue();
-    // Puts a program on sub-device 0 into the workload, has its sub-devices looked up, then adds one on sub-device 1.
     const auto add_programs_around_a_lookup = [&](MeshWorkload& workload) {
         workload.add_program(MeshCoordinateRange(MeshCoordinate(0, 0)), program_on({0, 0}));
-        // Enqueueing the uncompiled workload looks up its sub-devices, only sub-device 0 so far, then refuses it.
+        // Looks up sub-device 0 only, then refuses the uncompiled workload.
         EXPECT_THAT(
             [&] { cq.enqueue_mesh_workload(workload, false); },
             ::testing::ThrowsMessage<std::runtime_error>(
                 ::testing::HasSubstr("Expected program binaries to be written")));
         workload.add_program(MeshCoordinateRange(MeshCoordinate(0, 1)), program_on({3, 3}));
     };
-    // Asked again before it is compiled, the workload counts the program added since.
+    // Before compiling, the lookup is redone.
     MeshWorkload uncompiled;
     add_programs_around_a_lookup(uncompiled);
     EXPECT_EQ(uncompiled.impl().determine_sub_device_ids(mesh_device_.get()).size(), 2);
-    // Compiling, which writes nothing to the device, drops the earlier lookup. Stop before enqueueing if it still
-    // stands, since the workload would then be dispatched.
+    // Compiling drops the stale lookup. ASSERT, so a stale one stops the test before anything is dispatched.
     MeshWorkload workload;
     add_programs_around_a_lookup(workload);
     workload.impl().compile(mesh_device_.get());
@@ -462,8 +458,7 @@ TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowards
     mesh_device_->remove_sub_device_manager(sub_device_manager);
 }
 
-// A workload whose kernels span two sub-devices is refused before anything of it is written, so it runs once the
-// manager that split the device is cleared.
+// Refused before its binaries are written, the workload can still run once the manager is cleared.
 TEST_F(MeshSubDeviceTestSuite, AWorkloadRefusedForSpanningSubDevicesRunsOnceTheManagerIsCleared) {
     SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
     SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});

@@ -1057,10 +1057,6 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSwitchFromEveryLaunchSlot
     mesh_device->remove_sub_device_manager(manager_b);
 }
 
-// A program's kernels put it on a sub-device. Fast dispatch also writes each of its semaphores' initial values and each
-// circular or dataflow buffer's config into the kernel-config ring of every core the object is placed on, ordered only
-// against the programs of the kernels' sub-device: on another sub-device's cores it would overwrite the configs of a
-// program running there. So the objects must stay off the cores of other sub-devices.
 enum class ProgramObject { semaphore, circular_buffer, dataflow_buffer };
 
 static std::string_view object_name(ProgramObject object) {
@@ -1115,11 +1111,8 @@ static SubDeviceManagerId create_split_manager(distributed::MeshDevice& mesh_dev
         k_local_l1_size);
 }
 
-// A program whose objects reach another sub-device is refused each time it would be placed under the manager, before
-// anything of it is written; with no manager loaded it runs. Objects on cores of the kernels' sub-device that run no
-// kernel are fine: every core of a sub-device takes part in each of its programs, so the slot they are written into is
-// the program's own. So are objects on worker-grid cores in no sub-device, where no program runs while the manager is
-// loaded.
+// Objects reaching another sub-device are refused under the manager, every time; without it the program runs. Idle
+// cores of the kernels' sub-device and worker cores in no sub-device are fine.
 TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramObjectsStayOffOtherSubDevices) {
     using ::testing::AllOf;
     using ::testing::HasSubstr;
@@ -1169,8 +1162,8 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramObjectsStayOffOthe
     mesh_device->remove_sub_device_manager(split);
 }
 
-// A program's sub-device is derived again from the program once it is compiled, under every manager: one derived before
-// would let objects added after it skip the check.
+// The first compile drops sub-devices derived earlier, under every manager, so objects added after a lookup are
+// still checked.
 TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceIdsAreDerivedFromTheCompiledProgram) {
     if (arch_ == tt::ARCH::QUASAR) {
         GTEST_SKIP() << "Quasar rejects legacy kernels, and only a legacy program takes objects after it is created";
@@ -1233,8 +1226,7 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceSemaphoreSpecOnAnotherSub
     mesh_device->remove_sub_device_manager(split);
 }
 
-// Kernels on a core in no sub-device have no lane to launch them, so such a program is refused; the refusal names the
-// program and those cores.
+// The refusal of kernels on cores in no sub-device names the program and those cores.
 TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceKernelsInNoSubDeviceAreRefused) {
     if (arch_ == tt::ARCH::QUASAR) {
         GTEST_SKIP() << "Quasar rejects the legacy kernel this test builds its program from";

@@ -3238,8 +3238,6 @@ uint32_t& detail::ProgramImpl::get_program_config_size(uint32_t programmable_cor
 
 namespace {
 
-// Refuses an object, placed on `object_cores`, of a program whose kernels run on sub-device `own`: it reaches the cores
-// of another sub-device.
 [[noreturn]] void refuse_object_in_another_sub_device(
     const IDevice& device,
     ProgramId program_id,
@@ -3260,10 +3258,8 @@ namespace {
         }
     }
     TT_THROW(
-        "Program {}: its {} on {} reaches {}, outside sub-device {} where its kernels run. Fast dispatch writes its {} "
-        "into the kernel-config ring of every core it is on, ordered only against the programs of sub-device {}, so it "
-        "can overwrite the configs of programs running on the others. Keep it within sub-device {} ({}), together with "
-        "any NoC writes of the program's kernels that target it.",
+        "Program {}: its {} on {} reaches {}, outside sub-device {} where its kernels run. Fast dispatch would "
+        "write its {} over the configs of the programs running there. Keep it within sub-device {} ({}).",
         program_id,
         object,
         object_cores.str(),
@@ -3271,21 +3267,14 @@ namespace {
         *own,
         written,
         *own,
-        *own,
         device.worker_cores(HalProgrammableCoreType::TENSIX, own).str());
 }
 
-// A program's kernels place it on a sub-device, whose lane orders its launch. Fast dispatch also writes each WORKER
-// semaphore's initial value and each circular or dataflow buffer's config to the cores the object is placed on (the
-// semaphore, circular-buffer and dataflow-buffer command generators in dispatch.cpp), into those cores' kernel-config
-// ring, ordered only against the programs of the kernels' sub-device. On another sub-device's cores that would
-// overwrite the configs of a program running there, so the objects must stay off them. The kernels' sub-device's cores
-// that run no kernel are fine: each core of a sub-device takes part in every program on it, so a slot is reused only
-// after all of them finish. So are worker-grid cores in no sub-device: no program runs there while the manager is
-// loaded, and loading another drains every sub-device first. Dispatch cores lie in no sub-device too but do run kernels
-// (fast dispatch's own, and services on claimed cores); objects placed there are not checked here, as they are not with
-// no manager loaded. Any other dispatch write beyond kernel cores must join this check, including ETH semaphores
-// (against worker_cores(ACTIVE_ETH)) if fast dispatch ever writes them.
+// Fast dispatch writes each WORKER semaphore's initial value and each circular or dataflow buffer's config into the
+// kernel-config ring of every core the object is on, ordered only against the kernels' sub-device. On another
+// sub-device's cores, that overwrites the configs of whatever runs there. Idle cores of the kernels' own sub-device are
+// safe, since its ring slots are reused only once the whole sub-device is done, and so are worker cores in no
+// sub-device, where nothing runs. Dispatch cores are not checked, with or without a manager.
 void check_objects_in_sub_device(const detail::ProgramImpl& program, const IDevice& device, SubDeviceId sub_device) {
     CoreRangeSet others;
     for (uint32_t i = 0; i < device.num_sub_devices(); ++i) {
@@ -3543,8 +3532,8 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         return;
     }
     ScopedBusyClock compile_busy(kProgramCompileBusy);
-    // Forget the sub-devices derived before the first compile, under every manager and for every device: they may
-    // predate the program's last kernels and objects, which determine_sub_device_ids also checks.
+    // Forget sub-devices derived before the first compile, for every manager and device: they may predate the program's
+    // last kernels and objects.
     if (compiled_.empty()) {
         this->sub_device_ids_.clear();
     }

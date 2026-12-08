@@ -131,9 +131,8 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
     mesh_workload.impl().check_circular_buffers_bound();
     if (env.get_rtoptions().get_fast_dispatch() && !emulated) {
         mesh_workload.impl().compile(mesh_cq.device());
-        // Refuse a workload that does not run on exactly one sub-device before its binaries are written. Written
-        // binaries count as in flight until the workload is dispatched, so a workload refused after writing them could
-        // never be enqueued again, even under a manager where it fits.
+        // Refuse before writing binaries: written ones stay in flight until dispatch, so a workload refused after
+        // writing them could never be enqueued again.
         TT_FATAL(
             mesh_workload.impl().determine_sub_device_ids(mesh_cq.device()).size() == 1,
             "Programs must be executed on a single sub-device");
