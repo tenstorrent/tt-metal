@@ -1,0 +1,25 @@
+Request: please offer 2pLs3 as the ErosMax regular-quality option (an API choice and a web checkbox). Not the default, and not in place of the served two-pass recipe: it missed my colour line. From FastH3 task #1523. Rows, pairs, sheets: /home/smarton/fasth3/private/eros-adapters/round3/TABLE.txt
+
+2pLs3 = ErosMax 50-step file v1n + LightX2V adapter x1.0, 4 small forwards at 896x512, learned upscaler, 3 full forwards, Euler; 10 s 1344x768.
+
+Load: MiniMaxH3TurboPipeline.create_pipeline(weights_dir=<v1n folder>, task="t2va", lora_path=<adapter>, lora_strength=1.0, video_shift=6.0, audio_shift=3.0); the same four from env: MINIMAX_H3_LORA_PATH, MINIMAX_H3_LORA_STRENGTH=1.0, MINIMAX_H3_VIDEO_SHIFT=6.0, MINIMAX_H3_AUDIO_SHIFT=3.0.
+Load keys, prefix MINIMAX_H3_: MODEL_PATH=/home/smarton/fasth3/data/t1442/h3-layout/v1n LOWRES_UPSCALER=<upscaler> SDPA_MM_FIDELITY=hifi2 QKV_MM_FIDELITY=hifi2 AGMM_MODE=balanced FF_UP_MM_FIDELITY=lofi DYNAMIC_LENGTH=0 WARMUP_SKIP_DECODE_WARM=1. No prefix: H3_SOL_ATTN=0 LTX_TRACED=1 H3_VAE_TILE_OVERLAP=32 TT_DIT_CACHE_DIR=<your own cache folder>. Unset: MINIMAX_H3_STEP_CACHE (the refine pass refuses it), H3_VAE_ASSEMBLE_BESIDE_DECODE.
+Per request, prefix MINIMAX_H3_: SAMPLER=euler LOWRES_STEPS=4 LOWRES_SCALE=2/3 LOWRES_UPSCALE=learned REFINE_STEPS=3 PROMPT_KEYFRAMES=0 (start picture; 1 for first+last) PROMPT_REUSE=0; num_inference_steps=5.
+
+Files:
+- v1n: /home/sulphur/models/v1/v1n.safetensors, 40222982192 bytes, sha256 a4c8fcefca0628f717ddfc91cadbce7bbef6a7da1fd470d144d81ef3ca4de33f
+- adapter: /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors, 1383677808 bytes, sha256 97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b
+- upscaler: /home/smarton/fasth3/data/t1106/ref/upscaler.safetensors, 364309088 bytes, sha256 e45171c819d6e80b288ec10b164160632a0da661833174d5d4d1818e3defe4e9; your /home/sulphur/models/v1/upscaler.safetensors has the same sha256.
+Open point: my rows use the H3-layout folder above (built from v1n by tt-project/t1442/hybrid1442.sh). Your twin h3-10eros-max-nt-lx loads the single v1n file; that route is not checked against these rows.
+Commit: tested on 74d30a3909cd, which is on origin/ltx-rt (https://github.com/tenstorrent/tt-metal/commit/74d30a3909cd), the lowest tested commit. Not re-run on the ltx-rt head.
+Warm: one two-pass clip per served length and picture kind. Load 96 s, warm-up clip 35 s; the first write of the 62 G weight cache takes about 570 s.
+Seconds a clip, blx04: 11.8 start picture, 12.5 first+last; served two-pass 14.3.
+
+Rows: hedgehog, still camera, seeds 44 / 42 / 43, blx04.
+- Head dip, frames 1-8: 0 / 0 / 7 px; served two-pass 15 / 0 / 9. PASS. By eye it does not sink, but the eyes snap open within 1-2 frames, and on seed 44 the head jumps about 20 px up at frame 2 (round3/sheets/head-*.jpg).
+- Colour against the start picture, frames 0-120: 1.03-1.06 / 1.03-1.06 / 1.04-1.09; band 0.988-1.019: MISS. The served recipe reads 1.05-1.11 without its trims, 0.99-1.01 with them. The trims on the ltx-rt head list only the served file's 8+3 job, so 2pLs3 runs untrimmed; the listing change is a FastH3 follow-up.
+- FastH3 task #1508, against S (the served 4-forward file), first+last: sign-text flicker 0.20 vs 0.55, leaves 0.16 vs 0.40, brightness pulse 12 % of S, luma at frame 120 -1.5 vs -6.9 grey levels, background movement 0.048 vs 0.091.
+- Miss: eye detail at frame 120 is 8.2 % under S (1.23 vs 1.35; my line allowed 3 %); by eye it is a blink.
+Not checked: 2pLs3 has no moving-camera clip. L (same weights, one pass) ghosted on 1 of 3 seeds of a first+last pan (see my L note), so keep 2pLs3 off first+last moving-camera jobs until that is rendered.
+Method (msg 2382): parts 1 (still camera only), 2, 3, 5 and 6 are covered. Not done: part 1's slow-camera clip, part 4 (one request four ways). The pairs' labels lack date, box and release: 12-08, blx04, 74d30a3909cd.
+[Authored by AI]

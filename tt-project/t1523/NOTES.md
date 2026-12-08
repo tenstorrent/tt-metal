@@ -131,3 +131,18 @@ Next, in order:
 2. Two notes `ttp note --to sulphur` (2pLs3 option only, Line B missed; L candidate with the pan finding), each
    under 4,000 characters, ending `[Authored by AI]`; record the ids here.
 3. tp-commit all t1523 files (`tp-commit --check` lists none of ours); result.json with `message`, cells, no_push.
+
+State at 14:25 EST 12-08 (after the 5th compaction of run 5772):
+- Step 1 of the list above is done: /home/smarton/fasth3/private/eros-adapters/round3/TABLE.txt (written 14:10 EST).
+- Head sheets (sheet3-1523.sh): round3/sheets/head-served2p-vs-2pLs3-s{44,42,43}.jpg, frames 0 1 2 3 4 8, served
+  two-pass on top, 2pLs3 below. The served head sinks over frames 1-4 and comes back by frame 8 (seeds 44 and 43;
+  little on 42). 2pLs3 does not sink, but it leaves the start picture in one step: the eyes snap open between
+  frames 1 and 2 on seed 44 (head and arms about 20 px up at once), by frame 2-3 on seed 42, at frame 1 on
+  seed 43. Line A counts downward moves only, so the row (0 / 0 / 7) passes; the pop is told in the note, the chat
+  message and the hand-off. Follow-up: a start-pop measure that counts both directions.
+- Checked for the notes: /home/sulphur/models/v1/upscaler.safetensors has the sha256 of our upscaler (e45171c8...).
+  L's time in task 1508 is one steady clip (9.74 s, seed 42). L's eyes row (1.30 vs 1.34 at frame 120) is from
+  /home/smarton/fasth3/private/eros-adapters/VERDICT.txt (task 1442).
+- Drafts of the two notes: sulphur-note-2pLs3.txt, sulphur-note-L.txt (each under 4,000 characters).
+Next: send both with `ttp note --to sulphur "$(cat <file>)"`, record the ids below, `ttp note` a progress line,
+tp-commit, result.json (status done, no_push, `message` for the chat).

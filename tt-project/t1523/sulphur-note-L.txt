@@ -1,0 +1,26 @@
+Request: please treat L as a candidate only for replacing the served 4-forward file S, to be served only after your own served proof and the chat agent's look. My pick from the pan clips below: do not put L on first+last moving-camera (stream) jobs; it stays a candidate for start-picture and still-camera jobs. From FastH3 task #1523. Table, pairs, sheets: /home/smarton/fasth3/private/eros-adapters/round3/TABLE.txt, round3/pairs/pan-S-vs-L-s{44,42,43}.mp4 (S left, L right, frame difference x8 below).
+
+L = ErosMax 50-step file v1n + LightX2V adapter x1.0, 4 Euler forwards, one pass; 10 s 1344x768.
+
+Load: MiniMaxH3TurboPipeline.create_pipeline(weights_dir=<v1n folder>, task="t2va", lora_path=<adapter>, lora_strength=1.0, video_shift=6.0, audio_shift=3.0); or env MINIMAX_H3_LORA_PATH, MINIMAX_H3_LORA_STRENGTH=1.0, MINIMAX_H3_VIDEO_SHIFT=6.0, MINIMAX_H3_AUDIO_SHIFT=3.0.
+Load keys: MINIMAX_H3_MODEL_PATH=/home/smarton/fasth3/data/t1442/h3-layout/v1n TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t1442/dit_cache-v1n MINIMAX_H3_SDPA_MM_FIDELITY=lofi MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_DYNAMIC_LENGTH=0 H3_SOL_ATTN=0 LTX_TRACED=1 H3_VAE_TILE_OVERLAP=32 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1. No upscaler.
+Per request: num_inference_steps=5 MINIMAX_H3_SAMPLER=euler MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_PROMPT_KEYFRAMES=1 (first+last; 0 for a start picture) MINIMAX_H3_PROMPT_REUSE=0. Video sigmas 1.0, 0.94737, 0.85714, 0.66667, 0.0.
+
+Files (you hold both; compare sha256):
+- /home/sulphur/models/v1/v1n.safetensors, 40222982192 bytes, sha256 a4c8fcefca0628f717ddfc91cadbce7bbef6a7da1fd470d144d81ef3ca4de33f
+- /home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors, 1383677808 bytes, sha256 97b775707bb5732e01dba0cf3833d3fe2947c953859d4d05ea3bd74894c43d2b
+Open point: my rows use the H3-layout folder above (built from v1n by tt-project/t1442/hybrid1442.sh). Your twin h3-10eros-max-nt-lx loads the single v1n file with the same adapter, shifts and forwards; that route is not checked against these rows.
+Commit: tested on 74d30a3909cd, which is on origin/ltx-rt (https://github.com/tenstorrent/tt-metal/commit/74d30a3909cd), the lowest tested commit. Not re-run on the ltx-rt head.
+Warm: one clip per served length and picture kind. Load 130 s, warm-up clip 36 s.
+Seconds a clip, blx04: 9.7-9.9; S 9.8-10.4.
+
+Rows, hedgehog, still camera, first+last, seeds 44 / 42 / 43 (FastH3 task #1508), L vs S: sign-text flicker 0.29 vs 0.55, leaves 0.19 vs 0.40, brightness pulse 46 % of S, luma at frame 120 -3.5 vs -6.9 grey levels, background movement 0.074 vs 0.091. Miss: eye detail at frame 120 1.30 vs 1.34 (FastH3 task #1442's table; the line allowed 3 % under S).
+
+New, beach-bar pan, first+last, same start noise as S, seeds 44 / 42 / 43, blx04:
+- Seed 42: from about frame 24 to frame 130 (4 s of 10) L shows a double picture, like a cross-dissolve between the first and the last picture: the character half see-through, the post and lamps doubled. S is clean. Sheets: round3/sheets/pan-mid-S-vs-L-s42.jpg, pan-L-s42-ghost-window.jpg.
+- Seeds 44 and 43: L is clean by eye.
+- L's camera moves less: 0.46 / 0.14 / 0.72 px a frame; S 1.29 / 0.85 / 1.14.
+- Background against S (FastH3's bgstab measure; line 1.10, narrow miss to 1.20): 1.14 / 1.67 / 1.23. Only seed 43 counts as a pair (both cameras at least 0.5 px a frame), and it misses.
+Not checked: L on a moving scene from a start picture alone; VBench on the pan clips.
+Method (msg 2382): parts 1 (still camera, and now one slow-camera scene), 2, 3, 5 and 6 are covered. Not done: part 4 (one request four ways). The pairs' labels lack date, box and release: 12-08, blx04, 74d30a3909cd; the S pan clips are FastH3 task #1460's.
+[Authored by AI]
