@@ -314,7 +314,7 @@ def test_the_vlm_entry_differs_from_the_text_entry_only_in_class_vision_root_and
     ta, va = launch.serve_argv(4), launch.serve_argv(4, vlm=True)
     assert va[: len(ta)] == ta and va[len(ta) :] == [
         "--limit-mm-per-prompt", '{"image": 1, "video": 0}', "--mm-processor-kwargs",
-        '{"size": {"longest_edge": 4194304, "shortest_edge": 65536}}',
+        '{"size": {"longest_edge": 1048576, "shortest_edge": 65536}}',
     ]  # fmt: skip
     lines = launch.shell_lines(4, vlm=True)
     assert (

@@ -33,8 +33,8 @@ VLM_ADAPTER = "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.vlm:Qwen4MTPForC
 VISION_ROOT = "/home/ttuser/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920"  # HF snapshot dir: config + the shards that hold model.visual.* (host tower V2)
 MM_LIMITS = {"image": 1, "video": 0}  # D-326: one image per prompt, no video
 MM_PROCESSOR_KWARGS = {
-    "size": {"longest_edge": 4194304, "shortest_edge": 65536}
-}  # <= 4096 merged image tokens (the supported form of max_pixels 4,194,304)
+    "size": {"longest_edge": 1048576, "shortest_edge": 65536}
+}  # S4: <= 1024 merged image tokens (the supported form of max_pixels 1,048,576).  The host tower costs 0.7 s at 140 tokens, 1.9 s at 300 (both served, vision window V0), 13.0 s at 1,024 (offline, 2 threads) and runs synchronously on the engine thread (every lane waits); the S3 value 4,194,304 (4096 tokens, ~110 s [E]) is withdrawn.  Larger images are silently downscaled by the processor.
 MAX_MODEL_LEN = 8192  # D-330 6
 WIDTH_BUCKETS = "128,256,512,1024,2048,4096"  # D-343: the SP4 chunk widths ever built (powers of two: padding waste < 2x above 128 rows)
 
