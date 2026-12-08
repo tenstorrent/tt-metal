@@ -7,6 +7,9 @@ set -o pipefail
 S=${1:?sequence}; SHA=${2:?sha}; shift 2
 D=$(cd "$(dirname "$0")" && pwd); P=$(dirname $D)
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
+# T1474_AFTER=<file>: start only once that file exists (the chain ahead of this sequence has ended), so at most one
+# job of a lane waits on the broker.
+if [ -n "${T1474_AFTER:-}" ]; then until [ -e "$T1474_AFTER" ]; do sleep 20; done; echo "$S starts after $T1474_AFTER $(now)" >> $D/$S.seq; fi
 for step in "$@"; do
   IFS=: read -r N LABEL MAXJ PLAN <<< "$step"
   [ "$(cat $D/$N.done 2>/dev/null)" != 0 ] || { echo "$N $LABEL kept before $(now)" >> $D/$S.seq; continue; }
@@ -17,6 +20,8 @@ for step in "$@"; do
   T1474_SHA=$SHA bash $D/chain1474.sh $N $LABEL "$PLAN" - $MAXJ || true
   rc=$(cat $D/$N.done 2>/dev/null || echo none)
   echo "$N $LABEL chain ended rc=$rc $(now)" >> $D/$S.seq
+  if [ "$rc" = 0 ]; then $P/harness/bin/ttp progress report result --key "t1474 $N" "$N $LABEL clips kept" > /dev/null 2>&1 || true
+  else $P/harness/bin/ttp progress report failure --key "t1474 $N" "$N $LABEL chain rc=$rc" > /dev/null 2>&1 || true; fi
   [ "$rc" = 0 ] || exit 1
 done
 echo "sequence $S done $(now)" >> $D/$S.seq

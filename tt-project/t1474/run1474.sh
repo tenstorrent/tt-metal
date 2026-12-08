@@ -12,6 +12,8 @@
 #   flashv*   arm V, the author's mechanism: arm X with vsa_config=MiniMaxH3VSAConfig(sparsity=0.9) (T1474_VSA=0.9)
 #   flashld*  arm LD: arm D with the 10 s cells' own padded lengths as extra rungs (T1474_LADDER=73728,75776,77824)
 #   flashlp*  arm LP: arm P with the same extra rungs
+#   flashlv*  arm LV: arm LD with the author's mechanism on the traced path (T1474_VSA=0.9)
+#   flashbv*  arm BV: arm D with the author's mechanism on the traced path (T1474_VSA=0.9), the ladder as it is
 # Set for every clip alike: MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 (no warm-up runs anyway). Host load (uptime) is
 # printed at the start and the end of the job and kept in <out>/load.txt.
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
@@ -53,6 +55,8 @@ flashx*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_DYNAMIC_LENGT
 flashv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_DYNAMIC_LENGTH=1 T1474_VSA=0.9; unset LTX_TRACED ;;
 flashld*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_LADDER=${T1474_RUNGS:-73728,75776,77824} ;;
 flashlp*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=1 T1474_LADDER=${T1474_RUNGS:-73728,75776,77824} ;;
+flashlv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 T1474_LADDER=${T1474_RUNGS:-73728,75776,77824} ;;
+flashbv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 unset T1205_FIRST  # every job builds Flash
