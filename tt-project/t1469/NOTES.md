@@ -89,3 +89,10 @@ Cells: rule (done), host, render, rows, look, cleanup. No device job, nothing la
 3. Cleanup when the rows are in: `ssh yyz2-d26u02 rm -rf /mnt/raid/smarton/fasth3-t1469` (the literal path),
    `ttp machines change close <id>` (the id is in `change-yyz2-d26u02.txt`), one note to Quad at the end.
 4. If the hold goes: follow-up for one device clip at shift 12 (nothing is rendered on a device here).
+
+chain: launched 05:51 PST 12-08 by run 5614 as detached job `go1469d` (log and rc in
+`tt-project/state/runs/5614/`, named by `/home/smarton/fasth3/data/t1469/chain.run`). Box yyz2-d26u02; note to Quad
+queued 05:51 PST (rc 0); machine change #8184 (`ttp machines change close 8184` after the cleanup); 54 files staged
+(commit 1dd2f342aba5); render job `bean1469` started 05:51 PST on the box (venv built 05:52 PST, weights fetching),
+log `/mnt/raid/smarton/fasth3-t1469/detach/bean1469.log`. The probe reads "waits on the reference render ..." rc 1.
+Likely clip about 11:30 PST (5.6 h on an idle box), later beside load or a pause.
