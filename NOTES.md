@@ -319,3 +319,44 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   VBench list, read `/home/smarton/fasth3/data/t1488/vb/*.fast.log`, post the rows, `touch /home/smarton/fasth3/data/t1488/READVB`;
   (b) if the Flash file is on origin/ltx-rt, land ONLY the five 10 s commits (f0f2d48955fe, c7938e213166, 5bf7020359ab,
   98a330c029b2, bd5a77207f8c) per the landing recipe above; 59c3debd2a7d is not cherry-picked.
+
+## 04:30 PST 12-08 (run 5586): the 15 s spread arm is submitted (coordinator order of 04:17 PST)
+- Order: do not leave the 15 s first + last cell "not taken" on rows that compare different poses; run the spread arm
+  of rule addendum 2 as ONE blx04 job (600 s, preemptable, never 1200), compute its rows on CPU, read the three missed
+  lines against the dense-to-dense spread, judge by the addendum as written, post ONE note `ROWS flash floor 15 s spread`.
+  No other new device job. The 10 s stack still lands first; the 15 s read never holds it.
+- Spread arm = label `flashld15` in `tt-project/t1488/run1488.sh` (root, tp-commit 81fb20dce217): head 59c3debd2a7d with
+  `MINIMAX_H3_AGMM_TABLE_FLOOR=0` (no floor, Flash's own rungs off) and `T1488_LADDER=113664` (113664 as a plain rung
+  through the pipeline's `bucket_ladder`), the same model as 1474's arm LD. Plan: 1 warm + seeds 44, 42, 43.
+- Chain `tt-project/t1488/chain1488d.sh` (one arm, no second job on exit 7), launched with ttp detach as `chain1488d`
+  (pid in `tt-project/t1488/chain1488d.pid`, log `chain1488d.log`, state `chain1488d.state`). It submitted blx04 job 085
+  at 04:23 PST (queued behind 082 and 084; host load at submit 171 / 138 / 92, other projects' processes). Result file:
+  `/home/smarton/fasth3/data/t1488/RESULT15S.txt`, last line `CHAIN1488D DONE`. If the driver is gone with no result:
+  relaunch the same command, it adopts job 085 from its state file.
+- CPU rows: `tt-project/t1488/post1488d.sh` (tp-commit 08e65cf84edb), detached as `post1488d` in run 5586: waits for the
+  result file, then `QUAL_ONLY='ex4s-n362-f6-e-*' bash qual1488.sh flashld15 flashoff15 n362` -> table
+  `/home/smarton/fasth3/private/flash/timings/QUAL-flashld15-vs-flashoff15-n362.txt` (cells LD15/OFF15), look files under
+  `/home/smarton/fasth3/data/t1488/post/flashld15-vs-flashoff15/look/`. rc file
+  `tt-project/state/runs/5586/post1488d.rc` (exit 3: no timed clip kept).
+- Probe: `bash tt-project/t1488/wake1488.sh` passes when post1488d ended (until `/home/smarton/fasth3/data/t1488/READ15S`
+  exists), when the driver is gone with no result, when the Flash file is on origin/ltx-rt, or when the VBench list ended.
+- Reader: `python scratch/spread15.py` (python_env) prints the timing split of ON15 / OFF15 / LD15 from the clip records
+  and the three lines against the spread. Already in: ON15 29.41 / 29.26 / 28.88 = 29.18 s (4.410 s a forward x 6 = 26.46
+  + decode 2.11 + set-up 0.08 + before denoise 0.42 + audio 0.07 + tail 0.03, residue 0.00); OFF15 30.00 / 29.78 / 29.59
+  = 29.79 s (4.526 x 6 = 27.16 + decode 2.03 + 0.09 + 0.42 + 0.07 + 0.02, residue 0.00). Gain 0.61 s = 6 x 0.116 = 0.70
+  on forwards, minus 0.08 on decode (host-side, load 46-31 against 31-30). Author's table 27.77 s: gap 1.41 s on, 2.02 off.
+- "Misses by" in the addendum: judged by the stricter reading (the ON - OFF difference of the three-seed means must be no
+  larger than |OFF - LD| of the same measure); the amount past the line's own threshold is printed beside it. Misses to
+  judge: held frames 3.3 / 1.7 % (diff +1.7), fur detail f120 2.19 / 2.36 (diff -0.17, 0.07 past the line), luma f120
+  111.5 / 109.7 (diff +1.8, 0.8 past the line).
+- Ledger: blx04 change #8160 (the data folder, until the task ends).
+- EXACT NEXT STEP (next wake): (1) `cat /home/smarton/fasth3/data/t1488/RESULT15S.txt /home/smarton/fasth3/data/t1488/out/flashld15/load.txt`;
+  validity: `grep -c "bucket 113664" out/flashld15/run.log` (or the job log), clip json `extra_rungs` "113664", switches
+  line with `MINIMAX_H3_AGMM_TABLE_FLOOR=0`. (2) Read the 2x crop sheets and the difference sheet under
+  `post/flashld15-vs-flashoff15/look/` BEFORE the numbers. (3) `python scratch/spread15.py`. (4) Judge by rule addendum 2
+  as written; `touch /home/smarton/fasth3/data/t1488/READ15S`. (5) ONE note `ROWS flash floor 15 s spread`: seconds per
+  clip (on 29.18, off 29.79, LD, author's 27.77), the gaps, the reconcile line, the three lines against the spread, the
+  verdict, host load beside the rows, and whether only 2 timed clips fit. (6) If the cell passes: 59c3debd2a7d joins the
+  land branch as its own commit on top of the five 10 s commits; if a line still misses but going ahead looks right, say
+  so as a recommendation with every number, the coordinator decides. (7) Landing recipe above, once the Flash file is on
+  origin/ltx-rt and GitHub answers. VBench stays owed (fasth3-score only).
