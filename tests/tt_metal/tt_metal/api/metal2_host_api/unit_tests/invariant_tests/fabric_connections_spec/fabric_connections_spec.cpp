@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "metal2_host_api/test_helpers/fabric_mock_fixture.hpp"
+#include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 
 namespace tt::tt_metal {
 namespace {
