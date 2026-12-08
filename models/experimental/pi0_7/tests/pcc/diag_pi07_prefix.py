@@ -57,19 +57,17 @@ def main():
         return ttnn.from_torch(x[:, None].to(torch.bfloat16), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 
     def tt_layer(x, i):
-        L = tt.lm[i]
-        rope = inp["prefix_rope"][cfg.is_global(i)]
-        a, kv = tt._attention(tt._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"])
-        x = ttnn.add(x, tt._norm(a, L["post_attn"]))
-        m = tt._mlp(tt._norm(x, L["pre_ffw"]), L)
-        return ttnn.add(x, tt._norm(m, L["post_ffw"])), kv
+        return tt.backbone_layer(x, i, inp)
 
     x = up(emb) if os.environ.get("PI07_DIAG_TT_EMB") != "1" else tt.embed_prefix(inp)
+    if tt.resid_dtype != ttnn.bfloat16:
+        x = ttnn.typecast(x, tt.resid_dtype)
     print(f"weights {os.environ.get('PI07_WDTYPE', 'bf8')}")
     print("layer  chained  isolated  K_chain  V_chain  ref|max|  ref rms")
     for i in range(cfg.depth):
         x, kv = tt_layer(x, i)
-        iso, _ = tt_layer(up(hs[i]), i)
+        xi = up(hs[i])
+        iso, _ = tt_layer(xi if tt.resid_dtype == ttnn.bfloat16 else ttnn.typecast(xi, tt.resid_dtype), i)
         kc = pcc(ttnn.to_torch(kv[0]).float()[..., valid, :], rkv[i][0][..., valid, :])
         vc = pcc(ttnn.to_torch(kv[1]).float()[..., valid, :], rkv[i][1][..., valid, :])
         r = hs[i + 1][0][valid]

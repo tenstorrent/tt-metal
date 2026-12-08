@@ -37,7 +37,6 @@ from models.experimental.pi0_5.tt.ttnn_common import (
 )
 from models.experimental.pi0_5.tt.ttnn_gemma import build_matmul_pcfg, build_sharded_norm_pcfg, _RMS_NORM_COMPUTE_CONFIG
 
-
 # Tier 2 — ViT-BH-style block-sharded encoder data path for SigLIP.
 # Single env-controllable switch so we can revert at runtime without rebuild.
 #
@@ -70,6 +69,14 @@ _SIGLIP_W_DTYPE = ttnn.bfloat16 if os.environ.get("PI0_SIGLIP_W_DTYPE", "bf8") =
 _SIGLIP_GELU_APPROX = os.environ.get("PI0_SIGLIP_GELU_APPROX", "1") != "0"
 # Matmul fidelity for SigLIP linears (patch embed, QKV/O, MLP). HiFi2 default (pi0.5); pi0.7 may set HiFi4.
 _SIGLIP_FIDELITY = ttnn.MathFidelity.HiFi4 if os.environ.get("PI0_SIGLIP_HIFI4") == "1" else ttnn.MathFidelity.HiFi2
+# PI0_SIGLIP_LN_FP32=1: layer norms accumulate in fp32 (default config accumulates in bf16)
+_SIGLIP_LN_CFG = (
+    ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+    )
+    if os.environ.get("PI0_SIGLIP_LN_FP32") == "1"
+    else _RMS_NORM_COMPUTE_CONFIG
+)
 
 
 def _siglip_bs_enabled() -> bool:
@@ -1226,7 +1233,7 @@ class SigLIPBlockTTNN:
             epsilon=self.config.layer_norm_eps,
             program_config=sh_pc,
             memory_config=sh_mc,
-            compute_kernel_config=_RMS_NORM_COMPUTE_CONFIG,
+            compute_kernel_config=_SIGLIP_LN_CFG,
         )
         if x_sh is not x:
             ttnn.deallocate(x_sh)
@@ -1246,7 +1253,7 @@ class SigLIPBlockTTNN:
             epsilon=self.config.layer_norm_eps,
             program_config=pc,
             memory_config=bs_memcfg,
-            compute_kernel_config=_RMS_NORM_COMPUTE_CONFIG,
+            compute_kernel_config=_SIGLIP_LN_CFG,
         )
 
     def forward_bs(

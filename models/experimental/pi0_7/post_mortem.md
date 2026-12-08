@@ -276,3 +276,39 @@ Vision (π0.5 SigLIP tower, 3 cameras, 448 px) → 2×2 pool as one block-diagon
 - The 0.9993 action PCC is flattered by a random expert that leans on the prefix only weakly. Don't treat it as final until real weights arrive.
 
 Next: close the SigLIP gap, try a higher-precision residual in the backbone, then perf work and the 16-chip pipeline.
+
+### 2026-12-08: Prefix K/V drift, resolved
+
+**Fix 1: matmuls must accumulate in fp32.** With exact embeddings fed in, layer-33 K/V PCC by matmul compute config:
+
+| Matmul config | K | V | Note |
+|---|---|---|---|
+| HiFi2, bf16 accumulation (first version) | 0.984 | 0.912 | |
+| HiFi4, bf16 accumulation | 0.984 | 0.910 | fidelity does nothing |
+| fp32 residual stream (HiFi2, bf16 acc.) | 0.981 | 0.898 | the residual is not the problem |
+| **HiFi2, fp32 accumulation** (new default) | **0.993** | **0.961** | +5 ms end to end |
+| HiFi4, fp32 accumulation | 0.993 | 0.964 | |
+| CPU bf16 reference (floor) | 0.998 | 0.987 | |
+
+K = 2560 and 10240 dot products lose too much when accumulated in bf16. Knobs: `PI07_MM_FIDELITY`, `PI07_MM_FP32ACC`.
+
+**Fix 2: SigLIP tower settings.** New knob `PI0_SIGLIP_LN_FP32=1` (fp32 layernorm accumulation; π0.5 default unchanged), plus `PI0_SDPA_HIFI=4`. Batch 3, per image:
+
+| Settings (on top of exact GELU + bf16 activations) | PCC (dog, rand, rand) | ms/image traced |
+|---|---|---|
+| none | 0.955, 0.947, 0.953 | 14.05 |
+| LN fp32 | 0.959, 0.947, 0.945 | 14.65 |
+| SDPA HiFi4 | 0.963, 0.953, 0.956 | 14.18 |
+| **both** (π0.7 default) | **0.965, 0.971, 0.974** | 14.65 |
+| + bf16 weights (batch 1 only; batch 3 hits an L1 CB clash) | 0.962–0.966 | 16.3–17.4 |
+
+bf16 weights cut sublayer error (MLP 5× → 3× CPU-bf16) but don't move the end-to-end tower PCC, so they stay bf8.
+
+**The rest is not a TT problem.** Adding random noise to the reference image tokens at PCC 0.98, in **fp32 on CPU**, gives layer-33 K/V of 0.939 / 0.707. TT gives 0.935 / 0.703 for the same 0.98 image-token PCC. Text-row K/V stay ≥ 0.998 either way. So Gemma3's image-token K/V are just very sensitive to small input changes, and the TT backbone adds almost nothing on top. K/V PCC on image rows is a harsh metric; action PCC with real weights is what will decide it.
+
+| End to end, one P150 | Before | After |
+|---|---|---|
+| Image tokens | 0.976 | 0.981 |
+| Prefix K / V, layer 33 | 0.928 / 0.674 | 0.935 / 0.703 |
+| Actions | 0.9993 | **0.9994** |
+| Traced latency | 213 ms | 221 ms |

@@ -12,6 +12,7 @@ Everything after the host input prep is device-only, so the whole forward can be
 """
 
 import math
+import os
 
 import torch
 import ttnn
@@ -40,7 +41,11 @@ class TtPi07:
         assert self.prefix_len % 32 == 0, self.prefix_len
         assert self.prefix_len + cfg.action_horizon <= cfg.sliding_window, "local/global masks assumed equal"
         self.w_dtype = w_dtype
-        self.mm_cfg = _matmul_cfg()
+        # Gemma3's residual carries outliers up to ~3e5; PI07_RESID=fp32 keeps the prefix residual stream in fp32
+        self.resid_dtype = ttnn.float32 if os.environ.get("PI07_RESID") == "fp32" else ttnn.bfloat16
+        # matmul accuracy: bf16 accumulation over K=2560/10240 is the main source of prefix K/V drift
+        fid = getattr(ttnn.MathFidelity, os.environ.get("PI07_MM_FIDELITY", "HiFi2"))
+        self.mm_cfg = _matmul_cfg(fid, os.environ.get("PI07_MM_FP32ACC", "1") == "1")
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
         self.sdpa_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
         self.ref = Pi07Reference(cfg, weights)  # host helpers: masks, ropes, time condition
@@ -86,11 +91,11 @@ class TtPi07:
         return L
 
     def _init_vision(self, w):
-        import os
-
         # pi0.7 accuracy settings for the pi0.5 SigLIP tower (see post_mortem.md, vision entry)
         os.environ.setdefault("PI0_SIGLIP_GELU_APPROX", "0")
         os.environ.setdefault("PI0_SIGLIP_ACT_DTYPE", "bf16")
+        os.environ.setdefault("PI0_SIGLIP_LN_FP32", "1")
+        os.environ.setdefault("PI0_SDPA_HIFI", "4")
         from models.experimental.pi0_5.common.configs import SigLIPConfig
         from models.experimental.pi0_5.tt.ttnn_siglip import SigLIPVisionTowerTTNN
         from models.experimental.pi0_7.common.vision import interp_pos
@@ -254,14 +259,20 @@ class TtPi07:
         g = ttnn.gelu(self._linear(x, L["gate"]), fast_and_approximate_mode=False)
         return self._linear(ttnn.multiply(g, self._linear(x, L["up"])), L["down"])
 
+    def backbone_layer(self, x, i, inp):
+        L, rd = self.lm[i], self.resid_dtype
+        rope = inp["prefix_rope"][self.cfg.is_global(i)]
+        a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"])
+        x = ttnn.add(x, self._norm(a, L["post_attn"]), dtype=rd)
+        m = self._mlp(self._norm(x, L["pre_ffw"]), L)
+        return ttnn.add(x, self._norm(m, L["post_ffw"]), dtype=rd), kv
+
     def prefix_forward(self, x, inp):
-        cfg, kvs = self.cfg, []
-        for i, L in enumerate(self.lm):
-            rope = inp["prefix_rope"][cfg.is_global(i)]
-            a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"])
-            x = ttnn.add(x, self._norm(a, L["post_attn"]))
-            m = self._mlp(self._norm(x, L["pre_ffw"]), L)
-            x = ttnn.add(x, self._norm(m, L["post_ffw"]))
+        kvs = []
+        if self.resid_dtype != ttnn.bfloat16:
+            x = ttnn.typecast(x, self.resid_dtype)
+        for i in range(self.cfg.depth):
+            x, kv = self.backbone_layer(x, i, inp)
             kvs.append(kv)
         return kvs, x
 
