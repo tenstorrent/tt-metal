@@ -28,6 +28,52 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
     (({ __asm__ __volatile__(".error \"TT_IP_INSN in non-tensix code\""); }), void(IP), void(ENC), void(FLAGS), void(DST_MASK), void(SRC_MASK))
 #endif
 
+// Layout of the FLAGS operand of the ttinsn builtin:
+//   [0]      SETCC   insn may set the lane flags (CC)
+//   [1]      PUSHCC  insn pushes the CC stack
+//   [2]      POPCC   insn pops the CC stack
+//   [3]      LV      destination's prior value is (known to be) live
+//   [4]      MOD_UNKNOWN   MOD is not a compile-time constant
+//   [5-7]    unused
+//   [8-11]   MOD     instruction modifier (low 4 bits of the insn's MOD field)
+//   [12-19]  OP      the insn's 8-bit opcode
+#define TT_IP_FLAGS_SETCC_SHIFT        0
+#define TT_IP_FLAGS_PUSHCC_SHIFT       1
+#define TT_IP_FLAGS_POPCC_SHIFT        2
+#define TT_IP_FLAGS_LV_SHIFT           3
+#define TT_IP_FLAGS_MOD_UNKNOWN_SHIFT  4
+#define TT_IP_FLAGS_MOD_SHIFT          8
+#define TT_IP_FLAGS_OP_SHIFT           12
+#define TT_IP_REGS_UNKNOWN_MASK        0x10000
+
+// DST_MASK and SRC_MASK are bitmaps of lregs (bit N is LReg[N]) that are
+// written / read.  LReg[8-15] are the read-only constants, and are only valid as sources.
+
+#define TT_IP_FLAGS(OP, MOD, SETCC, PUSHCC, POPCC, LV)                                                                                  \
+    ((unsigned(OP) << TT_IP_FLAGS_OP_SHIFT) | (unsigned(MOD) << TT_IP_FLAGS_MOD_SHIFT) | (unsigned(SETCC) << TT_IP_FLAGS_SETCC_SHIFT) | \
+     (unsigned(PUSHCC) << TT_IP_FLAGS_PUSHCC_SHIFT) | (unsigned(POPCC) << TT_IP_FLAGS_POPCC_SHIFT) | (unsigned(LV) << TT_IP_FLAGS_LV_SHIFT))
+#define TT_IP_FLAGS_UNKNOWN(OP, ANY_SETCC) \
+    ((unsigned(OP) << TT_IP_FLAGS_OP_SHIFT) | (unsigned(ANY_SETCC) << TT_IP_FLAGS_SETCC_SHIFT) | (1u << TT_IP_FLAGS_MOD_UNKNOWN_SHIFT))
+#define TT_IP_FLAGS_MAYBE(OP, MOD, SETCC, PUSHCC, POPCC, LV, ANY_SETCC)                         \
+    ({                                                                                          \
+        unsigned tt_ip_flags_ = TT_IP_FLAGS(OP, MOD, SETCC, PUSHCC, POPCC, LV);                 \
+        __builtin_constant_p(tt_ip_flags_) ? tt_ip_flags_ : TT_IP_FLAGS_UNKNOWN(OP, ANY_SETCC); \
+    })
+#define TT_IP_REGS_MAYBE(REG_MASK)                                                 \
+    ({                                                                             \
+        unsigned tt_ip_regs_ = (REG_MASK);                                         \
+        __builtin_constant_p(tt_ip_regs_) ? tt_ip_regs_ : TT_IP_REGS_UNKNOWN_MASK; \
+    })
+
+// True if bit MOD is set in SYNDROME, i.e. if the MOD value is one of those selected by SYNDROME.
+#define TT_IP_IF(MOD, SYNDROME) bool((1u << unsigned(MOD)) & (SYNDROME))
+// Mask for an lreg, whether it is a source or a destination.
+#define TT_IP_REG(LREG) (1u << unsigned(LREG))
+// As TT_IP_REG, but yields TT_IP_REGS_UNKNOWN_MASK if LREG is not a compile-time constant.
+#define TT_IP_REG_MAYBE(LREG) TT_IP_REGS_MAYBE(TT_IP_REG(LREG))
+// Mask for LREG if MOD is selected by SYNDROME, otherwise nothing.
+#define TT_IP_REG_IF(LREG, MOD, SYNDROME) (TT_IP_IF(MOD, SYNDROME) << unsigned(LREG))
+
 #define TT_INSN(ENC)          TT_IP_INSN(::ckernel::instrn_buffer, (ENC), 0 /*FLAGS*/, 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
 #define TTI_INSN(ENC)         TT_IP_INSN(nullptr, (ENC), 0 /*FLAGS*/, 0 /*DST_MASK*/, 0 /*SRC_MASK*/)
 #define TT_OP(opcode, params) ((opcode << 24) + params)
