@@ -932,9 +932,8 @@ def poll_hsc(bmc: sensors.Bmc, poll: sensors.Poll, stop: threading.Event, period
                 continue
             now = time.monotonic()
             if now - last > 2 * period:
-                poll.gaps.append(
-                    f"HSC poll gap {now - last:.1f} s in {poll.step} (lock held by {blocker or 'unknown'})"
-                )
+                why = f"lock held by {blocker}" if blocker else "no other holder seen"
+                poll.gaps.append(f"HSC poll gap {now - last:.1f} s in {poll.step} ({why})")
                 log(poll.gaps[-1])
             last, blocker = now, ""
             rec.flags.setdefault(key, set()).update(h.flags)

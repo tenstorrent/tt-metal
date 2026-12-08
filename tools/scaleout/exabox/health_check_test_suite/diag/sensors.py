@@ -49,6 +49,7 @@ BRICK_BUS, BRICK_MUX = 0x09, 0xEC
 BRICKS = {f"U{n}": ((n - 1) // 2, 0xC0 if n % 2 else 0xC2) for n in range(1, 9)}
 
 READ_TIMEOUT_S, LOCK_WAIT_S = 5, 10
+LOCK_YIELD_S = 0.02  # after a release: a waiter spin-polls every 5 ms, so a holder that re-locks at once always wins
 BRICK_TRIES = 6  # tries of each brick register read whose mux read-back is not our channel
 
 
@@ -128,6 +129,7 @@ class Bmc:
                 yield True
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
+                time.sleep(LOCK_YIELD_S)
 
     def holder(self) -> str:
         """Who last took the lock, as it wrote itself in; "unknown" for a reader that does not."""

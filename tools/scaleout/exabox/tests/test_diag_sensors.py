@@ -35,6 +35,9 @@ CHIP1 = expected_bdf(1, 1)
 GOOD_VIN = 0x0180  # 12.0 V at 0.03125 V/count
 
 
+LOCK_YIELD_S = sensors.LOCK_YIELD_S
+
+
 class FakeBmc:
     """The I2C devices behind ``ipmitool raw 0x06 0x52``: each HSC's registers, each
     tray CPLD's VR power-good, and a brick mux with two answering bricks.
@@ -101,6 +104,7 @@ class SensorCase(unittest.TestCase):
             mock.patch.object(sensors.subprocess, "run", self.fake.run),
             mock.patch.object(sensors.shutil, "which", lambda _n: "/usr/bin/ipmitool"),
             mock.patch.object(sensors.os, "geteuid", lambda: 1000),
+            mock.patch.object(sensors, "LOCK_YIELD_S", 0),  # a real pause per read would slow every test
             mock.patch.dict(os.environ, {"HSC_I2C_LOCK": str(Path(tmp) / "i2c.lock")}),
         ):
             stack.enter_context(p)
@@ -303,6 +307,32 @@ class TestLostTrayCause(SensorCase):
         self.assertEqual(lines[i + 1], "  Cause: POWER")
         repair = next(ln for ln in lines[i:] if ln.startswith("  Repair"))
         self.assertTrue(repair.startswith("  Repair: replace UBB2's bus bar set"), repair)
+
+
+class TestLockFairness(SensorCase):
+    def test_the_lock_stays_free_a_while_after_each_release(self):
+        """A waiter spin-polls the I2C lock every 5 ms. A holder that locks again straight after each release (the
+        stage's capture poll, a hook's reads) wins every time, and the poller logged 5 s gaps: after the release the
+        lock stays free for longer than one poll."""
+        events, real = [], fcntl.flock
+
+        def flock(f, op):
+            events.append("unlock" if op == fcntl.LOCK_UN else "lock")
+            return real(f, op)
+
+        def sleep(s):
+            events.append(("sleep", s))
+
+        with (
+            mock.patch.object(sensors, "LOCK_YIELD_S", LOCK_YIELD_S),
+            mock.patch.object(sensors.fcntl, "flock", flock),
+            mock.patch.object(sensors.time, "sleep", sleep),
+        ):
+            with sensors.Bmc().locked():
+                self.assertEqual(events, ["lock"])
+        self.assertEqual(events[:2], ["lock", "unlock"])
+        self.assertEqual(len(events), 3, events)
+        self.assertGreater(events[2][1], 0.005, "a waiter polls every 5 ms: the release must outlast it")
 
 
 class TestAerDiff(unittest.TestCase):

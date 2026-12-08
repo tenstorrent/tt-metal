@@ -793,6 +793,21 @@ class TestPoll(SensorCase):
         self.assertTrue(poll.gaps)
         self.assertIn("caller pid 4242", poll.gaps[0])
 
+    def test_a_slow_read_with_no_holder_does_not_blame_the_lock(self):
+        clock, real, n = Clock(lambda t: False, "caller", 0.8), captures.read_hsc, []
+
+        def slow(*a, **k):
+            n.append(1)
+            if len(n) == 5:  # one read answers 0.3 s late
+                clock.sleep(0.3)
+            return real(*a, **k)
+
+        with mock.patch.object(captures, "read_hsc", slow):
+            poll = clock.poll(0.05)
+        self.assertEqual(len(poll.gaps), 1, poll.gaps)
+        self.assertIn("no other holder seen", poll.gaps[0])
+        self.assertNotIn("lock held by", poll.gaps[0])
+
 
 if __name__ == "__main__":
     unittest.main()
