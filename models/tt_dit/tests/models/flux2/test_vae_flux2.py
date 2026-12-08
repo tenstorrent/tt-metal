@@ -260,7 +260,7 @@ def test_vae_flux2_decoder_sharded_output(*, mesh_device: ttnn.MeshDevice, hw_lo
 )
 @pytest.mark.parametrize("activation_fn", [None, "silu"], ids=["plain", "silu"])
 def test_vae_2d_group_norm_low_variance_groups(*, mesh_device: ttnn.MeshDevice, activation_fn: str | None) -> None:
-    """A constant group and a group with |mean| / std = 64 next to unit-normal ones match the fp32 torch GroupNorm."""
+    """Constant, |mean| / std = 64 and 31.5 / 32.5 checkerboard groups next to unit-normal ones match fp32 torch."""
     torch.manual_seed(0)
     h_axis, w_axis = 1, 0
     channels, groups, size = 128, 32, 128
@@ -268,6 +268,8 @@ def test_vae_2d_group_norm_low_variance_groups(*, mesh_device: ttnn.MeshDevice, 
     x = torch.randn(1, channels, size, size)
     x[:, :per_group] = 11.0
     x[:, per_group : 2 * per_group] = 32.0 + 0.5 * torch.randn(1, per_group, size, size)
+    rows, cols = torch.meshgrid(torch.arange(size), torch.arange(size), indexing="ij")
+    x[:, 2 * per_group : 3 * per_group] = torch.where((rows + cols) % 2 == 0, 32.5, 31.5)
     x = x.bfloat16().float()
     weight = torch.full((channels,), 1.1)
     bias = torch.randn(channels) * 0.1
@@ -291,10 +293,10 @@ def test_vae_2d_group_norm_low_variance_groups(*, mesh_device: ttnn.MeshDevice, 
     out = norm.forward(tensor.from_torch(x.permute(0, 2, 3, 1), device=mesh_device, mesh_axes=mesh_axes))
     actual = tensor.to_torch(out, mesh_axes=mesh_axes).permute(0, 3, 1, 2).float()
 
-    # bf16 x * gamma + beta gave 64 for the constant group and errors growing with |mean| / std
-    error = (actual - expected).abs()
-    constant, high_mean = error[:, :per_group].max().item(), error[:, per_group : 2 * per_group].max().item()
-    assert constant < 0.05 and high_mean < 0.05, f"max error: constant group {constant}, high-mean group {high_mean}"
+    # bf16 x * gamma + beta gave 64 for the constant group and errors growing with |mean| / std; unshifted tf32
+    # stats lose the variance of the last two
+    error = [(actual - expected)[:, g * per_group : (g + 1) * per_group].abs().max().item() for g in range(3)]
+    assert max(error) < 0.05, f"max error: constant {error[0]}, high-mean {error[1]}, checkerboard {error[2]}"
     assert_quality(expected, actual, pcc=0.9999)
 
 

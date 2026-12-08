@@ -953,17 +953,23 @@ class _VaeSpatial2dGroupNorm(Module):
         # every device holds an equal h x w shard: the global count is the local one times the shard count
         scale = 1.0 / (c // self.num_groups * h * w * self._ctx.h_factor * self._ctx.w_factor)
         x32 = ttnn.typecast(x, ttnn.float32)
-        mean_g = ttnn.multiply(self._group_sums(x32), scale)
-        sq = ttnn.multiply(x32, x32)
-        # E[x^2] - E[x]^2 can cancel below zero
+        # The FPU reads fp32 sums and matmul operands as tf32, so the stats run on x minus a bf16 estimate of the
+        # group mean: the shift itself passes the 0/1 selector exactly and what is summed stays near the std.
+        shift = ttnn.multiply(self._group_sums(x32), scale)
+        shift = ttnn.typecast(ttnn.typecast(shift, ttnn.bfloat16), ttnn.float32)
+        d = ttnn.subtract(x32, ttnn.matmul(shift, self.from_groups.data))
+        ttnn.deallocate(x32)
+        mean_g = ttnn.multiply(self._group_sums(d), scale)
+        sq = ttnn.multiply(d, d)
+        # E[d^2] - E[d]^2 can cancel below zero
         var_g = ttnn.relu(ttnn.subtract(ttnn.multiply(self._group_sums(sq), scale), ttnn.multiply(mean_g, mean_g)))
         ttnn.deallocate(sq)
-        # fp32 through the add, one cast: x * gamma + (bias - mean * gamma) cancels badly in bf16.
+        # fp32 through the add, one cast: d * gamma + (bias - mean * gamma) cancels badly in bf16.
         inv_g = ttnn.rsqrt(ttnn.add(var_g, self.eps))
         gamma = ttnn.multiply(ttnn.matmul(inv_g, self.from_groups.data), self.weight.data)
         beta = ttnn.subtract(self.bias.data, ttnn.multiply(ttnn.matmul(mean_g, self.from_groups.data), gamma))
-        scaled = ttnn.multiply(x32, gamma)
-        ttnn.deallocate(x32)
+        scaled = ttnn.multiply(d, gamma)
+        ttnn.deallocate(d)
         if self._fused_activation is not None:
             out = ttnn.add(scaled, beta, activations=[self._fused_activation], dtype=x.dtype)
         else:
