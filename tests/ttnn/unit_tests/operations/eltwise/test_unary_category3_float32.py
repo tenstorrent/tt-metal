@@ -64,6 +64,7 @@ Accuracy criteria (SNB = smallest normal bfloat16)
 |                  | both     | x <= -87.5            | exactly 0                    |
 |                  | both     | x >= 89               | +inf (fast mode xfail: NaN)  |
 | erf              | both     | [-10, 10]             | ULP ≤ 1                      |
+|                  | both     | |x| ≥ 3.921875, ±inf  | exactly sign(x)              |
 | gelu             | accurate | x >= 0                | ULP ≤ 2                      |
 |                  | accurate | -1 < x < 0            | ULP ≤ 3                      |
 |                  | accurate | x <= -1               | abs ≤ 4.5e-7                 |
@@ -290,6 +291,29 @@ def test_erf_fast(device):
     result = ttnn.to_torch(ttnn.erf(tt_in, fast_and_approximate_mode=True)).to(torch.float32)
 
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
+
+
+@pytest.mark.parametrize("fast", [False, True], ids=["accurate", "fast"])
+def test_erf_tail(device, fast):
+    """erf saturates to exactly ±1 in the tail, both modes.
+
+    | Input                                  | Check                   |
+    |----------------------------------------|-------------------------|
+    | ±3.921875, ±4, ±10, ±1e30, ±inf        | exactly sign(x) (±1.0)  |
+
+    For |x| ≥ 3.921875, ±inf included, the FP32 kernel returns exactly ±1, so 1 + erf(x)
+    is exactly 0 in the negative tail (decomposed GELU relies on it). The ULP checks above
+    would accept -0.99999994 (1 - 2^-24) for a golden of -1, and their inputs never reach
+    ±inf, so this test checks the saturation branch directly.
+    """
+    tail = torch.tensor([3.921875, 4.0, 10.0, 1e30, float("inf")], dtype=torch.float32)
+    input_tensor = torch.cat([tail, -tail])
+    tt_in = to_float32_tt_tensor(input_tensor, device)
+
+    result = ttnn.to_torch(ttnn.erf(tt_in, fast_and_approximate_mode=fast)).to(torch.float32).reshape(-1)
+    expected = torch.sign(input_tensor)
+
+    assert torch.equal(result, expected), f"erf tail: expected {expected.tolist()}, got {result.tolist()}"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
