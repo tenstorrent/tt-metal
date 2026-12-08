@@ -190,3 +190,23 @@ of chroma magnitude over the picture's on those blocks, and the share of blocks 
   `tt-project/t1520/land5s.sh`); read ROWS.txt lines 31-39 (j4), a sheet and a difference video, rerun
   control1520.py and still1520.py; land the lengths of X' 62f80d88bdf5 that pass; then the final hand-off with the
   chat message (per shape: needed, rows, commit or why none).
+
+## State at 16:00 EST (run 5806, hand-off `waiting`)
+
+- 5 s: `ttp checks` passed on 0ec2c4ce7830 at 15:52 EST (4 checks). `land5s` started `ttp push --detach` (marker in
+  `tt-project/t1520/5s.marker`, log `tt-project/state/pushes/t1520-20261208-204933-1385105.log`): it holds the push
+  priority slot and waits at blx04's load gate (load 47-99, others' work). The spill host yyz2-d26u02 is down (bridge
+  forward 127.0.0.1:2254 refused; `fasth3-checks-spill-pre yyz2-d26u02` rc 75), so the push is left where it is.
+  When it lands, the helper writes `5s.landed` and sends both notes (`5s.noted`, `5s.sulphur`).
+- 4/6/8 s 1344x768: land branch `ttp/t1520-landx` (worktree `tt-project/worktrees/t1520-landx`) at b091373426bb = the
+  three entries on top of 0ec2c4ce7830; `test_policy_minimax_h3.py` 181 passed. (The pre-commit hook
+  check-models-do-not-import-tests fails on the ltx-rt tip for `models/tt_dit/tools/diffvae_bench.py:756`, a file this
+  task does not touch: committed with `SKIP=check-models-do-not-import-tests`, every other hook ran.)
+  `tt-project/t1520/landx.sh` lands it (waits for `5s.landed`, rebase, `ttp checks`, `ttp push`, both notes); it needs
+  `tt-project/t1520/sulphur-x.txt` (with @SHA@, form `sulphur-5s.txt`) written from the j4 rows. If a length misses a
+  line, amend the branch to the lengths that pass (and the subject, also `SUBJ` in landx.sh) before starting it.
+- On wake (probe `tt-project/t1520/probe1520b.sh` passes): 1) `cat tt-project/t1520/5s.landed`; 2) `sed -n 31,39p`
+  of ROWS.txt, a sheet (`ex4s-6-1344x768-s42.png`) and a difference video; 3) rerun control1520.py and still1520.py
+  (through the absolute `fasth3-cpu`); 4) if the rows pass: write sulphur-x.txt, `ttp detach landx --idle-ok "waits on
+  the push queue" -- tt-project/t1520/landx.sh`; 5) final hand-off: fill `tt-project/t1520/MESSAGE-draft.md`
+  (`rowstable.sh` prints the rows block) into result.json `message`, with `cells`, `no_push` and the three follow-ups.

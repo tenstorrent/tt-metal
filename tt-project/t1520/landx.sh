@@ -5,12 +5,15 @@
 # and a difference video were looked at, and sulphur-x.txt (with @SHA@) was written from those rows.
 # Safe to run again: each step leaves a file and is skipped when it is there.
 # Exits 0 landed and noted, 2 checks or push did not pass (x.checks, x.push), 3 the branch is not the expected one,
-# 4 gave up waiting, 5 the 5 s commit is not on ltx-rt yet or sulphur-x.txt is missing.
+# 4 gave up waiting (6 h for the 5 s commit, 6 h for the push), 5 sulphur-x.txt is missing.
 set -u
 T=$(cd "$(dirname "$0")" && pwd)
 LAND=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1520-landx
 SUBJ="ErosMax's colour trims cover the 4, 6 and 8 s 1344x768 two-pass start-picture clips"
-[ -s "$T/5s.landed" ] && [ -s "$T/sulphur-x.txt" ] || { echo "5s.landed or sulphur-x.txt missing"; exit 5; }
+[ -s "$T/sulphur-x.txt" ] || { echo "sulphur-x.txt missing"; exit 5; }
+# The 5 s commit lands first (land5s.sh): this branch sits on it.
+n=0
+until [ -s "$T/5s.landed" ]; do n=$((n + 1)); [ $n -lt 720 ] || exit 4; sleep 30; done
 if [ ! -s "$T/x.landed" ]; then
   cd "$LAND" || exit 3
   if [ ! -s "$T/x.marker" ]; then
