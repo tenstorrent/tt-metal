@@ -240,6 +240,32 @@ def reduce(folder, job, base_ms, unprof_ms, first, P):
               + ("; the sum of its marks" if sd else "") + "): "
               + "; ".join(f"{r} {t[0]:.1f}, {t[1]:.1f}, {t[2]:.1f}; {n}" + (f"; {marks.get(r, 0):.1f}" if sd else "")
                           for r, (t, n) in kt.items()))
+        # where a marked core's op time outside its kernel zone sits: before the kernel starts or after it ends
+        k3 = k2[k2.sd].merge(o, left_on=["chip", "rid"], right_on=["dev", "g"])
+        f3 = k3.ns / (k3.c1 - k3.c0) / 1e6
+        k3["sg"], k3["eg"], k3["dm"] = (k3.t0 - k3.c0) * f3, (k3.c1 - k3.t1) * f3, k3.d * f3
+        k3["fwd"] = 0
+        for k in used:
+            k3.loc[(k3.rid >= fw[k][0]) & (k3.rid < fw[k][1]), "fwd"] = k
+        k3 = k3[k3.fwd > 0]
+        res["outside_split"] = {}
+        P()
+        P("op time outside the kernel zone on a core with marks, ms a forward (mean, fastest, slowest chip): the first "
+          "core's start after the op's start; the later cores' start after the first (mean core); the cores' end before "
+          "the last core's (mean core); the last core's end before the op's end; then the longest core's kernel time "
+          "over the mean core's, and a core's kernel time / the chip's longest (lowest, 10 %, median, 90 % of the cores)")
+        for r, x in k3.groupby("role"):
+            c = x.groupby(["fwd", "chip", "rid"]).agg(sg=("sg", "mean"), sg0=("sg", "min"), eg=("eg", "mean"),
+                                                      eg0=("eg", "min"), dx=("dm", "max"), dn=("dm", "mean"))
+            y = c.groupby(level=[0, 1]).sum()
+            pc = x.groupby(["fwd", "chip", "core"]).dm.sum()
+            q = (pc / pc.groupby(level=[0, 1]).transform("max")).quantile([0, 0.1, 0.5, 0.9]).tolist()
+            row = {"first core starts late": tab(y.sg0), "later cores start after the first": tab(y.sg - y.sg0),
+                   "cores end before the last": tab(y.eg - y.eg0), "last core ends before the op": tab(y.eg0),
+                   "longest core over the mean core": tab(y.dx - y.dn), "core / longest core": q}
+            res["outside_split"][r] = row
+            P(f"  {r:7s} " + "; ".join(f"{t[0]:.1f}, {t[1]:.1f}, {t[2]:.1f}" for t in list(row.values())[:5])
+              + "; " + ", ".join(f"{v:.3f}" for v in q))
     u = res["tables"].get("unpack") or res["tables"].get("math") or {}
     if u:
         mm = sum(v[0] for k, v in u.items() if k.startswith(("Q.K", "softmax", "V matmul")))
