@@ -82,13 +82,16 @@ inline void eltwise_di_binary_func(
     }
 }
 
+// Set by init when each destination-reuse face must issue a non-accumulating phase 0 before its MOP run.
+static bool eltwise_binary_reuse_phase0 = false;
+
 //----------------------
 /**
  * @brief HiFi ELWMUL face with destination reuse in phase-major order: both row groups get phase 0, then both get phase 1, and so on,
  * so a phase that accumulates into the same dest rows issues 2 instructions after its producer instead of back to back.
  *
  * ADDR_MOD_0 steps a row group, ADDR_MOD_2 rewinds to the face's first row group and steps the phase, ADDR_MOD_1 ends the face.
- * Only a non-accumulating phase 0 (acc_to_dest false) needs the replay buffer.
+ * A non-accumulating phase 0 (acc_to_dest false) is issued by @ref _llk_math_eltwise_binary_ before each MOP run, so the replay buffer stays free for SFPU code.
  *
  * @param fidelity: Resolved source-format phase schedule with phase_count > 1.
  * @param acc_to_dest: When true, phase 0 accumulates into dest as well.
@@ -113,14 +116,8 @@ inline void _llk_math_eltwise_binary_reuse_phase_major_(const MathFidelitySchedu
     ckernel_template temp(1, fidelity.phase_count, step, turn);
     if (!acc_to_dest)
     {
-        load_replay_buf<0, 2>(
-            []
-            {
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_0, 0);
-                TTI_ELWMUL(p_elwise::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
-            });
+        eltwise_binary_reuse_phase0 = true;
         temp.set_inner_loop_len(fidelity.phase_count - 1);
-        temp.set_start_op(TT_OP_REPLAY(0, 2, 0, 0, 0, 0));
     }
     temp.set_last_inner_loop_instr(end);
     temp.set_last_outer_loop_instr(end);
@@ -358,6 +355,8 @@ inline void _llk_math_eltwise_binary_init_(
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_binary_init_", tensor_shape);
     _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 
+    eltwise_binary_reuse_phase0 = false;
+
     if constexpr (ENABLE_DIRECT_INDEXING)
     {
         _llk_math_eltwise_di_binary_addrmod_(fidelity);
@@ -405,6 +404,14 @@ inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckerne
         for (std::uint32_t face_num = 0; face_num < tensor_shape.total_num_faces(); face_num++)
         {
             eltwise_binary_reuse_dest_as_src<reuse_dest>(face_dest_rows);
+            if constexpr (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS)
+            {
+                if (eltwise_binary_reuse_phase0)
+                {
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_0, 0);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+                }
+            }
             ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
         }
     }
