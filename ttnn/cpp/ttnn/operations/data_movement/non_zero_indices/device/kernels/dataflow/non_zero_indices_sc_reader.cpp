@@ -77,7 +77,7 @@ void kernel_main() {
             if constexpr (input_is_sharded) {
                 const uint64_t input_noc_addr = s0.get_noc_addr(page_id);
                 input_l1_offset = input_noc_addr & 15;
-                noc_async_read(input_noc_addr, input_cb.get_write_ptr() + input_l1_offset, input_page_bytes);
+                noc.async_read(s0, input_cb, input_page_bytes, {.page_id = page_id}, {.offset_bytes = input_l1_offset});
             } else {
                 noc.async_read(s0, input_cb, aligned_page_size, {.page_id = page_id}, {.offset_bytes = 0});
             }

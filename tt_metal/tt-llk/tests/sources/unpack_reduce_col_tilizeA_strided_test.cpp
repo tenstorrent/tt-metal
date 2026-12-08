@@ -28,7 +28,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 constexpr bool NEGINF_SRCA       = POOL_TYPE == PoolType::MAX;
 constexpr bool ZERO_SRCA         = false;
-constexpr bool ZERO_SRCA_REDUCE  = POOL_TYPE == PoolType::AVG;
+constexpr bool ZERO_SRCA_REDUCE  = POOL_TYPE == PoolType::AVG || POOL_TYPE == PoolType::SUM;
 constexpr std::uint32_t RELOAD_B = true;
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -211,7 +211,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     LLK_ASSERT((tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "tile exceeds max dest tiles");
                     _llk_pack_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>(tile, L1_ADDRESS(buffer_Res[tile]));
                 }
-                if constexpr (sync_with_math)
+                // Wormhole PACK_ISOLATE also releases every section to drain the packers.
+                if constexpr (sync_with_math || PERF_PACK_SECTION_RELEASE)
                 {
                     _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }

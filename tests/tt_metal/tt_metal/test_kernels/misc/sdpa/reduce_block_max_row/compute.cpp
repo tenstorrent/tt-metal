@@ -7,7 +7,6 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reduce_custom.h"
 #include "api/compute/binary_max_min.h"
@@ -28,7 +27,6 @@ void kernel_main() {
 
     // Init compute
     compute_kernel_hw_startup<SrcOrder::Reverse>(qk_im_cb, qk_im_cb, qk_im_cb);
-    matmul_init(qk_im_cb, qk_im_cb);
 
     // Inputs: qk_im (rows * cols tiles), prev_max (rows tiles if used), scale (1 tile)
     cb_push_back(qk_im_cb, Sq_chunk_t * Sk_chunk_t);
@@ -53,7 +51,7 @@ void kernel_main() {
 
     for (std::uint32_t i = 0; i < rows; i++) {
         tile_regs_acquire();
-        reduce_block_max_row_init<cols, /*respect_trigger=*/false>(tensor_shape, out_max_cb);
+        reduce_block_max_row_init<cols, /*respect_trigger=*/false>(tensor_shape, qk_im_cb, scale_cb, out_max_cb);
         reduce_block_max_row<cols, /*respect_trigger=*/false>(
             tensor_shape, qk_im_cb, scale_cb, i * cols, reduce_dst_idx);
         reduce_block_max_row_uninit(qk_im_cb);

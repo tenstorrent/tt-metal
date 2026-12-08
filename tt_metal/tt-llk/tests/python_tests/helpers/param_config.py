@@ -54,6 +54,61 @@ def runtime(value):
     return _RuntimeMarker(value)
 
 
+def flat_axes(names: Tuple[str, ...], combinations: List[tuple]) -> dict:
+    """Split a list of combination tuples into flat, dependent ``parametrize`` axes.
+
+    ``names[i]`` names column ``i`` of every tuple. The returned dict is meant to be
+    splatted into ``parametrize(**flat_axes(...))``: every axis is a callable that
+    depends on all earlier axes and returns the values the combinations allow for
+    them, so the cross product equals ``combinations`` as a set of cases (the order
+    can differ: cases are grouped by first-seen value) while each parameter keeps its harness name. Columns wrapped in
+    ``runtime()`` stay runtime-only axes.
+    """
+    runtime_columns = {
+        i
+        for i in range(len(names))
+        if any(isinstance(combo[i], _RuntimeMarker) for combo in combinations)
+    }
+
+    def plain(value):
+        return value.value if isinstance(value, _RuntimeMarker) else value
+
+    def _same_value(a, b):
+        # Same type too, so 0/False and 1/1.0 stay separate cases.
+        return type(a) is type(b) and a == b
+
+    # Prefix tree: node = [(value, child_node), ...] in first-seen order.
+    root: list = []
+    for combo in combinations:
+        node = root
+        for value in (plain(item) for item in combo):
+            for seen, child in node:
+                if _same_value(seen, value):
+                    node = child
+                    break
+            else:
+                child = []
+                node.append((value, child))
+                node = child
+
+    def make_axis(index: int):
+        def axis(*prefix):
+            node = root
+            for value in prefix:
+                node = next(child for seen, child in node if _same_value(seen, value))
+            return [value for value, _ in node]
+
+        axis.__signature__ = inspect.Signature(
+            [
+                inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                for name in names[:index]
+            ]
+        )
+        return runtime(axis) if index in runtime_columns else axis
+
+    return {name: make_axis(i) for i, name in enumerate(names)}
+
+
 checked_formats_and_dest_acc = {}
 
 DEST_SYNC_TILE_LIMITS = {
@@ -70,7 +125,10 @@ def max_dest_tiles(
 
 
 def quasar_dest_sync_modes(*, is_perf: bool = False) -> List[DestSync]:
-    """Dest sync modes a Quasar test sweeps: Half only for perf runs, else Half and Full."""
+    """Dest sync modes a Quasar test sweeps: Half only for perf runs, else Half and Full.
+
+    Non-MX ``perf_matmul_quasar`` is the exception and also sweeps Full.
+    """
     return [DestSync.Half] if is_perf else [DestSync.Half, DestSync.Full]
 
 
@@ -408,10 +466,16 @@ def parametrize(**kwargs: any):
 
     ids = [build_param_id(parameters, values) for values in parameter_values]
 
+    runtime_axes = tuple(sorted(_rt_names)) + tuple(
+        f"{name}[{index}]"
+        for name, indices in sorted(_combo_rt_indices.items())
+        for index in sorted(indices)
+    )
+
     def decorator(test_function):
         if compile_key_fn is not None:
             test_function = getattr(pytest.mark, RUNTIME_AXES_MARK)(
-                compile_key_fn=compile_key_fn
+                compile_key_fn=compile_key_fn, runtime_axes=runtime_axes
             )(test_function)
         return pytest.mark.parametrize(parameters_string, parameter_values, ids=ids)(
             test_function
@@ -537,6 +601,12 @@ class QuasarSfpuVariant:
     def uses_fpu(self) -> bool:
         return not self.unpack_to_dest
 
+    @property
+    def unpacks_fp32_into_16bit_dest(self) -> bool:
+        """fp32 unpacked straight into a 16-bit Dest: a legal pair that ttsim does not implement
+        and no kernel outside the test harness takes."""
+        return self.formats.input_format.is_32_bit() and not self.sfpu_src.is_32_bit()
+
     def apply_formats(self, formats_config: List[FormatConfig]) -> None:
         """Apply the resolved Dest-facing formats after generic inference."""
         for config in formats_config:
@@ -605,7 +675,14 @@ def _resolve_quasar_typecast_variant(
     ):
         return None
 
-    if output_format.is_integer():
+    if (
+        output_format in (DataFormat.Int8, DataFormat.UInt8)
+        and dest_acc == DestAccumulation.Yes
+    ):
+        # The SFPU leaves an 8-bit result as a whole word in a 32-bit Dest, and the packer narrows it.
+        # Same rule as tt-metal's get_single_pack_src_format (#67232, #67811).
+        pack_src = DataFormat.Int32
+    elif output_format.is_integer():
         pack_src = _quasar_sfpu_hardware_format(output_format)
     elif dest_acc == DestAccumulation.Yes:
         pack_src = DataFormat.Float32
@@ -946,6 +1023,10 @@ def generate_reduced_input_dimensions(
     return [
         [rows * num_tile_rows, columns * num_tile_cols] for rows, columns in tile_counts
     ]
+
+
+# Input sizes the WH/BH and Quasar datacopy sweeps both run, so their rows pair.
+DATACOPY_SHARED_INPUT_DIMENSIONS = [[64, 64], [32, 256], [128, 256]]
 
 
 # Dest sections a dest-depth sweep refills: 4 and 8 blocks walk both Half-sync banks several times.

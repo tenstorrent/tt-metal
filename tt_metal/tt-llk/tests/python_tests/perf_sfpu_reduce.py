@@ -3,20 +3,57 @@
 
 
 import pytest
-from helpers.llk_params import PerfRunType
+from helpers.golden_generators import ELEMENTS_PER_TILE
+from helpers.llk_params import DestAccumulation, PerfRunType, ReducePool
 from helpers.param_config import parametrize
 from test_sfpu_reduce import (
     SFPU_REDUCE_PERF_SWEEP,
     _run_sfpu_reduce,
     _sfpu_reduce_config_kwargs,
+    is_valid_reduce_dimension,
+    use_int32_twos_complement,
 )
+
+SINGLE_TILE = [32, 32]
+# Dest-full blocks that the Quasar perf sweep also times, kept where the functional
+# validity check accepts them.
+MULTI_TILE_DIMENSIONS = [[128, 32], [32, 128], [64, 64]]
+
+# Multi-tile shapes use the single loop factor 50, a point of the existing series.
+SINGLE_TILE_LOOP_FACTORS = list(range(10, 201, 10))
+MULTI_TILE_LOOP_FACTORS = [50]
+
+
+def perf_input_dimensions(mathop, formats):
+    return [SINGLE_TILE] + [
+        dim
+        for dim in MULTI_TILE_DIMENSIONS
+        if is_valid_reduce_dimension(mathop, DestAccumulation.Yes, formats, dim)
+    ]
+
+
+def perf_loop_factors(input_dimensions):
+    return (
+        SINGLE_TILE_LOOP_FACTORS
+        if input_dimensions == SINGLE_TILE
+        else MULTI_TILE_LOOP_FACTORS
+    )
 
 
 @pytest.mark.perf
 @parametrize(
-    **SFPU_REDUCE_PERF_SWEEP,
+    **{
+        **SFPU_REDUCE_PERF_SWEEP,
+        "pool_type": [
+            ReducePool.Max,
+            ReducePool.Sum,
+            ReducePool.Average,
+            ReducePool.Min,
+        ],
+    },
+    input_dimensions=perf_input_dimensions,
     run_types=[[PerfRunType.MATH_ISOLATE]],
-    loop_factor=list(range(10, 201, 10)),
+    loop_factor=perf_loop_factors,
     is_perf=[True],
 )
 def test_perf_sfpu_reduce(
@@ -24,26 +61,27 @@ def test_perf_sfpu_reduce(
     formats,
     dest_acc,
     mathop,
-    reduce_pool,
+    pool_type,
+    input_dimensions,
     run_types,
     loop_factor,
     is_perf,
 ):
-    input_dimensions = [32, 32]
-    tile_count = 1
+    tile_count = input_dimensions[0] * input_dimensions[1] // ELEMENTS_PER_TILE
 
     _run_sfpu_reduce(
         _sfpu_reduce_config_kwargs(
             formats,
             dest_acc,
             mathop,
-            reduce_pool,
+            pool_type,
             input_dimensions,
             tile_count,
             src_A=None,
             src_B=None,
             is_perf=is_perf,
             loop_factor=loop_factor,
+            twos_complement=use_int32_twos_complement(formats, pool_type, mathop),
         ),
         is_perf=is_perf,
         perf_report=perf_report,

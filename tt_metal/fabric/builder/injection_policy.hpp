@@ -36,7 +36,7 @@ public:
 // preservation of the standing decision is the whole point of this class.
 class NonExpressInjectionPolicy : public InjectionPolicy {
 public:
-    NonExpressInjectionPolicy(Topology topology, eth_chan_directions facing);
+    NonExpressInjectionPolicy(Topology topology, eth_chan_directions facing, bool inter_domain = false);
 
     bool participates(uint32_t vc) const override;
     bool worker_is_injection(uint32_t vc) const override;
@@ -45,6 +45,7 @@ public:
 private:
     Topology topology_;
     eth_chan_directions facing_;
+    bool inter_domain_;
 };
 
 // The express derivation, which the axis-turn heuristic cannot represent: at an express node the
