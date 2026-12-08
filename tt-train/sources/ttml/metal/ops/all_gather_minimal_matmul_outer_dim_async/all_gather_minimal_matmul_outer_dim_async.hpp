@@ -22,9 +22,12 @@ namespace ttml::metal {
 // The second operand is stored [N, K] with transpose_b, else [K, N].
 //
 // persistent_gather_buffer is workspace the size of the whole gathered tensor for the remote stripes; the local stripe
-// is read straight from gathered_tensor and never copied into it. Neighbours write into it from the start of a call and
-// can be one call ahead, so: allocate two buffers once and keep them, alternate them between back-to-back calls on the
-// same ring, and don't fill, free or reuse them in between.
+// is read straight from gathered_tensor and copied into it only with copy_local_stripe. Neighbours write into it from
+// the start of a call and can be one call ahead, so: allocate two buffers once and keep them, alternate them between
+// back-to-back calls on the same ring, and don't fill, free or reuse them in between.
+//
+// copy_local_stripe (gather_in0 only) copies the local stripe into persistent_gather_buffer as well, so the buffer
+// holds the whole gathered tensor once the call is done.
 //
 // multi_device_global_semaphore holds one semaphore per ring device, all distinct, starting at 0 and used by this op
 // only. They are never reset: each call takes back only its own counts. One set serves calls of any shape, but not
@@ -42,5 +45,6 @@ ttnn::Tensor all_gather_minimal_matmul_outer_dim_async(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
     uint32_t num_links = 1,
     bool transpose_b = true,
-    bool gather_in0 = false);
+    bool gather_in0 = false,
+    bool copy_local_stripe = false);
 }  // namespace ttml::metal

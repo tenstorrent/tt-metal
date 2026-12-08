@@ -109,11 +109,16 @@ void kernel_main() {
     constexpr uint32_t slot_packets = get_compile_time_arg_val(7);
     constexpr uint32_t slot_header_bytes = get_compile_time_arg_val(8);
     constexpr uint32_t K_block_tiles = get_compile_time_arg_val(9);
+    constexpr uint32_t batch = get_compile_time_arg_val(10);
     static_assert(chunk_tiles % K_block_tiles == 0, "a K chunk is a whole number of K blocks");
     static_assert(slot_packets >= 2 && slot_packets % 2 == 0, "the slots are split into a filling and a sending half");
     static_assert(slot_packets <= 32, "slots are flagged in 32-bit masks");
     constexpr uint32_t packets_per_batch = slot_packets / 2;    // one half fills while the other half is sent
     constexpr uint32_t outer_tiles = stripe_tiles * ring_size;  // the gathered dimension: N of in1 or M of in0
+    // In the gather buffer a stripe's rows of one batch entry are followed by the other stripes' rows of that entry.
+    constexpr uint32_t entry_stripe_tiles = stripe_tiles / batch;
+    constexpr uint32_t entry_gap_rows = gathered_row<stripe_tiles, batch, ring_size>(entry_stripe_tiles) -
+                                        gathered_row<stripe_tiles, batch, ring_size>(entry_stripe_tiles - 1) - 1;
     constexpr ccl_routing_utils::line_unicast_route_info_t route =
         ccl_routing_utils::get_line_unicast_route_info_from_args<kSendFixedCtArgs>();
     constexpr auto shard_args = TensorAccessorArgs<kSendFixedCtArgs + ccl_routing_utils::num_line_unicast_args>();
@@ -217,6 +222,8 @@ void kernel_main() {
     // it.
     uint32_t tiles_left = 0;  // 0: the cursor's unit has not been started
     uint32_t row_left = 0;    // tiles left in the row's K chunk
+    // Rows left in the stripe's part of the batch entry.
+    uint32_t entry_rows_left = 0;
     uint32_t chunk = 0;
     uint32_t page = 0;
     uint32_t source_page = 0;
@@ -233,6 +240,7 @@ void kernel_main() {
                operand_page<outer_first>(0, k_count - 1, K_tiles, tiles);
     };
     const uint32_t page_k_step = k_step(outer_tiles);
+    const uint32_t entry_gap_pages = operand_page<outer_first>(entry_gap_rows, 0, K_tiles, outer_tiles);
 
     // The previous device's sender bumps the high half of our semaphore for a stripe each time a K chunk of the pieces
     // we relay has landed here.
@@ -272,7 +280,11 @@ void kernel_main() {
                 tiles_left = piece.width * chunk;
                 row_left = chunk;
                 page = operand_page<outer_first>(
-                    (seg.stripe * stripe_tiles) + piece.row_offset, cursor.k_start(), K_tiles, outer_tiles);
+                    gathered_row<stripe_tiles, batch, ring_size>((seg.stripe * stripe_tiles) + piece.row_offset),
+                    cursor.k_start(),
+                    K_tiles,
+                    outer_tiles);
+                entry_rows_left = entry_stripe_tiles - (piece.row_offset % entry_stripe_tiles);
                 page_row_step = row_step(outer_tiles, chunk);
                 own_stripe = seg.distance == 0;
                 if (own_stripe) {
@@ -305,6 +317,13 @@ void kernel_main() {
                     row_left = chunk;
                     page += page_row_step;
                     source_page += source_row_step;
+                    if (--entry_rows_left == 0) {  // the next row is in the next batch entry
+                        entry_rows_left = entry_stripe_tiles;
+                        page += entry_gap_pages;
+                        if (!own_stripe) {
+                            source_page += entry_gap_pages;
+                        }
+                    }
                 } else {
                     page += page_k_step;
                     source_page += source_k_step;

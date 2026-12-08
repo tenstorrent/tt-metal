@@ -74,7 +74,7 @@ struct BlockTiles {
     bool rows_real = false;  // false: every row of the block is padding
     bool cols_real = false;
 
-    // A row's place in the output.
+    // A row's place in the gather buffer and in the output.
     static constexpr uint32_t tensor_row(uint32_t row) {
         return gathered_row<stripe_tiles, batch, ring_size>(row);
     }
@@ -106,7 +106,8 @@ struct StripeSource {
     uint32_t stripe_tiles = 0;
 };
 
-// Reads tile (outer, k) of an operand stored [outer, K] (outer_first) or [K, outer].
+// Reads tile (outer, k) of an operand stored [outer, K] (outer_first) or [K, outer]. buffer_outer is the tile's place
+// in the persistent buffer.
 template <bool outer_first, typename ShardAccessor, typename BufferAccessor>
 inline void read_operand_tile(
     const Noc& noc,
@@ -116,6 +117,7 @@ inline void read_operand_tile(
     uint32_t ptr,
     uint32_t tile_bytes,
     uint32_t outer,
+    uint32_t buffer_outer,
     uint32_t k,
     uint32_t K_tiles) {
     if (outer - source.local_first < source.stripe_tiles) {  // inside our own stripe
@@ -130,14 +132,14 @@ inline void read_operand_tile(
             buffer,
             CoreLocalMem<uint32_t>(ptr),
             tile_bytes,
-            {.page_id = operand_page<outer_first>(outer, k, K_tiles, source.outer_tiles)},
+            {.page_id = operand_page<outer_first>(buffer_outer, k, K_tiles, source.outer_tiles)},
             {});
     }
 }
 
 // Reads the real rows of an in0 block ([M, K] tiles, a row after the other) for one K block. Padding rows keep what
 // the buffer held: their output is never written.
-template <uint32_t K_block_tiles, typename ShardAccessor, typename BufferAccessor>
+template <uint32_t K_block_tiles, typename ShardAccessor, typename BufferAccessor, typename Block>
 inline void read_in0_block_rows(
     const ShardAccessor& shard,
     const BufferAccessor& buffer,
@@ -146,27 +148,54 @@ inline void read_in0_block_rows(
     uint32_t tile_bytes,
     uint32_t K_tiles,
     uint32_t k_start,
-    const uint32_t* rows,
-    uint32_t height) {
+    const Block& block) {
     Noc noc;
     CircularBuffer cb(cb_id);
     const uint32_t base = cb.get_write_ptr();
-    for (uint32_t i = 0; i < height; i++) {
+    const uint32_t* rows = block.rows;
+    for (uint32_t i = 0; i < block.height; i++) {
         if (rows[i] == kPaddingIndex) {
             continue;
         }
+        const uint32_t buffer_row = Block::tensor_row(rows[i]);
         uint32_t ptr = base + (i * K_block_tiles * tile_bytes);
         for (uint32_t j = 0; j < K_block_tiles; j++, ptr += tile_bytes) {
             const uint32_t k = k_start + j;
             if (k >= K_tiles) {  // K padding
                 fill_zeros_async(noc, cb, tile_bytes, ptr - base);
             } else {
-                read_operand_tile<true>(noc, shard, buffer, source, ptr, tile_bytes, rows[i], k, K_tiles);
+                read_operand_tile<true>(noc, shard, buffer, source, ptr, tile_bytes, rows[i], buffer_row, k, K_tiles);
             }
         }
     }
     noc.async_read_barrier();
     noc.write_zeros_l1_barrier();
+}
+
+// Writes the real rows of the in0 block just read (at `base`) into the buffer, for one K block. The block must stay
+// in place until the writes have left.
+template <uint32_t K_block_tiles, typename BufferAccessor, typename Block>
+inline void write_in0_block_rows(
+    const BufferAccessor& buffer,
+    uint32_t base,
+    uint32_t tile_bytes,
+    uint32_t K_tiles,
+    uint32_t k_start,
+    const Block& block) {
+    Noc noc;
+    const uint32_t k_end = std::min(k_start + K_block_tiles, K_tiles);
+    const uint32_t* rows = block.rows;
+    for (uint32_t i = 0; i < block.height; i++) {
+        if (rows[i] == kPaddingIndex) {
+            continue;
+        }
+        const uint32_t row_page = Block::tensor_row(rows[i]) * K_tiles;
+        uint32_t ptr = base + (i * K_block_tiles * tile_bytes);
+        for (uint32_t k = k_start; k < k_end; k++, ptr += tile_bytes) {
+            noc.async_write(CoreLocalMem<uint32_t>(ptr), buffer, tile_bytes, {}, {.page_id = row_page + k});
+        }
+    }
+    noc.async_writes_flushed();
 }
 
 // Reads the real columns of an in1 block ([K, N] tiles, a K row after the other) for one K block.
@@ -199,7 +228,8 @@ inline void read_in1_block_columns(
             if (k >= K_tiles) {  // K padding
                 fill_zeros_async(noc, cb, tile_bytes, ptr - base);
             } else {
-                read_operand_tile<transpose_b>(noc, shard, buffer, source, ptr, tile_bytes, cols[j], k, K_tiles);
+                read_operand_tile<transpose_b>(
+                    noc, shard, buffer, source, ptr, tile_bytes, cols[j], cols[j], k, K_tiles);
             }
         }
     }

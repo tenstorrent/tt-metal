@@ -20,6 +20,7 @@
 #include <xtensor-blas/xlinalg.hpp>
 #include <xtensor/containers/xadapt.hpp>
 #include <xtensor/core/xmath.hpp>
+#include <xtensor/views/xstrided_view.hpp>
 #include <xtensor/views/xview.hpp>
 
 #include "autograd/auto_context.hpp"
@@ -208,17 +209,9 @@ void expect_sharded_along(const ttnn::Tensor& y, int dim) {
 // Stripe s of the full gathered tensor: rows of an [N, K] or [M, K] one, columns of a [K, N] one.
 xt::xarray<float> stripe_of(const xt::xarray<float>& full, size_t s, size_t width, bool rows) {
     if (rows) {
-        return xt::view(full, xt::range(s * width, (s + 1) * width), xt::all());
+        return xt::strided_view(full, {xt::ellipsis(), xt::range(s * width, (s + 1) * width), xt::all()});
     }
-    return xt::view(full, xt::all(), xt::range(s * width, (s + 1) * width));
-}
-
-// A device tensor as a matrix: its leading dims fold into the rows.
-xt::xarray<float> to_matrix(const ttnn::Tensor& tensor) {
-    xt::xarray<float> values = ttml::core::to_xtensor(tensor);
-    const size_t columns = values.shape().back();
-    values.reshape({values.size() / columns, columns});
-    return values;
+    return xt::strided_view(full, {xt::ellipsis(), xt::range(s * width, (s + 1) * width)});
 }
 
 std::vector<tt::tt_metal::GlobalSemaphore> make_semaphores(ttnn::distributed::MeshDevice* device) {
@@ -305,7 +298,8 @@ void run_fabric_gather(
     ttnn::ccl::Topology topology,
     const std::optional<Block>& block,
     uint32_t num_calls = kCalls,
-    const std::optional<ttnn::CoreCoord>& matmul_grid = std::nullopt) {
+    const std::optional<ttnn::CoreCoord>& matmul_grid = std::nullopt,
+    bool copy_local_stripe = false) {
     const bool gather_in0 = p.gather_in0;
     auto* device = &ttml::autograd::ctx().get_device();
     const auto grid = device->compute_with_storage_grid_size();
@@ -346,7 +340,8 @@ void run_fabric_gather(
             std::nullopt,
             num_links,
             transpose_b,
-            gather_in0));
+            gather_in0,
+            copy_local_stripe));
     }
     for (uint32_t i = 0; i < num_calls; ++i) {
         SCOPED_TRACE(testing::Message() << "call " << i);
@@ -363,23 +358,24 @@ void run_fabric_gather(
     }
 
     // The gather itself is pure data movement, so each buffer must hold the remote stripes of the last call that used
-    // it bit for bit, in every tile. The local stripe is read from the shard and never lands in the buffer.
+    // it bit for bit, in every tile. The local stripe is read from the shard and lands in the buffer only with
+    // copy_local_stripe.
     const bool rows = stripes_are_rows(transpose_b, gather_in0);
     for (uint32_t b = 0; b < 2 && b < num_calls; ++b) {
         const uint32_t last = (((num_calls - 1 - b) / 2) * 2) + b;
         SCOPED_TRACE(testing::Message() << "buffer " << b << " after call " << last);
         std::vector<xt::xarray<float>> shards;
         for (const auto& shard : ttnn::distributed::get_device_tensors(gathered[last])) {
-            shards.push_back(to_matrix(shard));
+            shards.push_back(ttml::core::to_xtensor(shard));
         }
         const auto gathered = ttnn::distributed::get_device_tensors(buffers[b]);
         for (size_t d = 0; d < gathered.size(); ++d) {
-            const xt::xarray<float> buffer = to_matrix(gathered[d]);
+            const xt::xarray<float> buffer = ttml::core::to_xtensor(gathered[d]);
             for (size_t s = 0; s < shards.size(); ++s) {
-                if (s == d) {
+                if (s == d && !copy_local_stripe) {
                     continue;
                 }
-                const size_t width = shards[s].shape()[rows ? 0 : 1];
+                const size_t width = shards[s].shape()[shards[s].dimension() - (rows ? 2 : 1)];
                 EXPECT_TRUE(xt::all(xt::equal(stripe_of(buffer, s, width, rows), shards[s])))
                     << "device " << d << " stripe " << s;
             }
@@ -750,8 +746,14 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsBatchEntries) {
     Problem p = make_problem({3 * 1024, 256, 128}, true);
     p.batch = 3;
     const Operands operands = make_operands(p, true);
-    for (const auto topology : {ttnn::ccl::Topology::Ring, ttnn::ccl::Topology::Linear}) {
-        run_fabric_gather(p, operands.input, operands.gathered, 2, true, topology, std::nullopt, 2);
+    for (const bool copy_local : {false, true}) {
+        for (const auto topology : {ttnn::ccl::Topology::Ring, ttnn::ccl::Topology::Linear}) {
+            SCOPED_TRACE(
+                testing::Message() << "copy_local_stripe=" << copy_local
+                                   << " ring=" << (topology == ttnn::ccl::Topology::Ring));
+            run_fabric_gather(
+                p, operands.input, operands.gathered, 2, true, topology, std::nullopt, 2, std::nullopt, copy_local);
+        }
     }
 }
 
@@ -789,7 +791,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsShortLastKBlockAfterFu
 
 // Blocks smaller than a chain's piece of the gathered rows and than a core's range of N: a hop region is cut into
 // several M blocks (equal ones with M block 4, unequal with 2), every core has a full and a partial N block, and the
-// subblocks are 2x2 with a short last one. No other gather_in0 test compares a core's second N block.
+// subblocks are 2x2 with a short last one.
 TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSeveralBlocksPerCore) {
     const Problem p = make_problem({4096, 512, 960}, true);
     const Operands operands = make_operands(p, true);
@@ -799,6 +801,21 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSeveralBlocksPerCore) 
                 testing::Message() << "M_block=" << block.M_block
                                    << " ring=" << (topology == ttnn::ccl::Topology::Ring));
             run_fabric_gather(p, operands.input, operands.gathered, 2, true, topology, block, 2);
+        }
+    }
+}
+
+// copy_local_stripe: the buffer holds the whole gathered tensor afterwards, the device's own stripe included. With
+// the default blocks, and with several N blocks per core, where an injector reads its rows once per N block.
+TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsCopiesTheLocalStripe) {
+    const Problem p = make_problem({4096, 512, 960}, true);
+    const Operands operands = make_operands(p, true);
+    for (const std::optional<Block>& block : {std::optional<Block>{}, std::optional<Block>{Block{4, 8, 2, 2, 2}}}) {
+        for (const auto topology : {ttnn::ccl::Topology::Ring, ttnn::ccl::Topology::Linear}) {
+            SCOPED_TRACE(
+                testing::Message() << "blocks=" << (block.has_value() ? "4/8/2" : "default")
+                                   << " ring=" << (topology == ttnn::ccl::Topology::Ring));
+            run_fabric_gather(p, operands.input, operands.gathered, 2, true, topology, block, 2, std::nullopt, true);
         }
     }
 }
