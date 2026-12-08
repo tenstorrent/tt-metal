@@ -49,25 +49,28 @@ step() { STEPS+=("$*"); log "$*"; }
 has() { compgen -G "$ROOT/out/$1/$1-mos-*.json" > /dev/null || compgen -G "$ROOT/out/$1/$1-sc1s-*.json" > /dev/null; }
 log "after1526 start: root $ROOT; done marker: $MARK"
 
-# 1 the picture rows, pair by pair
-for pair in "flashon-mo flashoff-mo" "flashon-sc1 flashoff-sc1" "flashld-mo flashoff-mo" "flashld-sc1 flashoff-sc1"; do
-    read -r a b <<< "$pair"
-    none=; for l in $a $b; do has "$l" || none="$none $l"; done
-    if [ -n "$none" ]; then step "qual1526.sh $a $b: skipped, no timed clip under $ROOT/out of:$none"; continue; fi
-    log "qual1526.sh $a $b starts (its lines: $P/log/qual-$a-vs-$b.out)"
-    bash "$D/qual1526.sh" "$a" "$b" >> "$P/log/qual-$a-vs-$b.out" 2>&1 </dev/null; rc=$?
-    [ $rc = 0 ] || fail=1
-    step "qual1526.sh $a $b: exit $rc; table $P/QUAL-$a-vs-$b.txt$([ -s "$P/QUAL-$a-vs-$b.txt" ] || echo ' (NOT written)')"
-done
+# AFTER1526_VB_ONLY=1: steps 1 and 2 are left as they are on disk (a rerun only for the scores)
+if [ -n "${AFTER1526_VB_ONLY:-}" ]; then step "steps 1 and 2 (picture and audio rows): kept as on disk, AFTER1526_VB_ONLY is set"; else
+    # 1 the picture rows, pair by pair
+    for pair in "flashon-mo flashoff-mo" "flashon-sc1 flashoff-sc1" "flashld-mo flashoff-mo" "flashld-sc1 flashoff-sc1"; do
+        read -r a b <<< "$pair"
+        none=; for l in $a $b; do has "$l" || none="$none $l"; done
+        if [ -n "$none" ]; then step "qual1526.sh $a $b: skipped, no timed clip under $ROOT/out of:$none"; continue; fi
+        log "qual1526.sh $a $b starts (its lines: $P/log/qual-$a-vs-$b.out)"
+        bash "$D/qual1526.sh" "$a" "$b" >> "$P/log/qual-$a-vs-$b.out" 2>&1 </dev/null; rc=$?
+        [ $rc = 0 ] || fail=1
+        step "qual1526.sh $a $b: exit $rc; table $P/QUAL-$a-vs-$b.txt$([ -s "$P/QUAL-$a-vs-$b.txt" ] || echo ' (NOT written)')"
+    done
 
-# 2 the audio rows
-# shellcheck disable=SC2086
-"$CPU" "$PY" -I "$D/audio1526.py" "$ROOT" $LABELS > "$P/tmp/AUDIO.txt" 2>> "$P/log/audio.err" </dev/null; rc=$?
-case $rc in
-    0) mv "$P/tmp/AUDIO.txt" "$P/AUDIO.txt"; step "audio1526.py: exit 0; $P/AUDIO.txt" ;;
-    1) mv "$P/tmp/AUDIO.txt" "$P/AUDIO.txt"; step "audio1526.py: exit 1, no clip with audio read; $P/AUDIO.txt" ;;
-    *) fail=1; step "audio1526.py: FAILED, exit $rc ($P/log/audio.err); AUDIO.txt not written by this run" ;;
-esac
+    # 2 the audio rows
+    # shellcheck disable=SC2086
+    "$CPU" "$PY" -I "$D/audio1526.py" "$ROOT" $LABELS > "$P/tmp/AUDIO.txt" 2>> "$P/log/audio.err" </dev/null; rc=$?
+    case $rc in
+        0) mv "$P/tmp/AUDIO.txt" "$P/AUDIO.txt"; step "audio1526.py: exit 0; $P/AUDIO.txt" ;;
+        1) mv "$P/tmp/AUDIO.txt" "$P/AUDIO.txt"; step "audio1526.py: exit 1, no clip with audio read; $P/AUDIO.txt" ;;
+        *) fail=1; step "audio1526.py: FAILED, exit $rc ($P/log/audio.err); AUDIO.txt not written by this run" ;;
+    esac
+fi
 
 # 3 the VBench clips and the list: <clip.mp4> <tag> <dims> <log file>
 L=$P/vb1526.list; : > "$P/tmp/vb.list"; missing=
