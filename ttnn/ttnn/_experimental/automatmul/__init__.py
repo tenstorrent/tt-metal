@@ -377,16 +377,33 @@ def prepare_weight(device, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi"
     if dtype == ttnn.float32:
         # NAT-4 / HRV: a float32 weight keeps its precision: the strip layout has no float32 tiles, so it is uploaded
         # DRAM-interleaved in float32 and read in place tile by tile (the 1D / 2D programs' TensorAccessor read, as
-        # tt-metal's own programs read a float32 weight). Single device.
-        if nd > 1 or isinstance(weight, (list, tuple)):
-            raise ValueError("a float32 weight is prepared on one device (read in place, DRAM interleaved); for a mesh "
-                             "pass bfloat16 / bfloat8_b / bfloat4_b")
-        if weight.dim() != 2:
+        # tt-metal's own programs read a float32 weight). On a mesh: replicated, or one [K', N'] part per device
+        # (mesh_shard_dim, or a list of per-device tensors), as ttnn.matmul takes a float32 weight on a mesh.
+        if isinstance(weight, (list, tuple)):
+            parts = [t.contiguous().float() for t in weight]
+            if len(parts) != nd:
+                raise ValueError(f"need {nd} per-device weights, got {len(parts)}")
+        elif weight.dim() != 2:
             raise ValueError(f"weight must be [K, N], got {tuple(weight.shape)}")
-        if weight.shape[0] % 32:
-            raise ValueError(f"K = {weight.shape[0]} must be a multiple of 32")
-        W = ttnn.from_torch(weight.contiguous().float(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        elif nd == 1 or mesh_shard_dim is None:
+            parts = None
+        else:
+            dim = mesh_shard_dim % 2
+            if weight.shape[dim] % nd:
+                raise ValueError(f"dim {dim} of {tuple(weight.shape)} does not split over {nd} devices")
+            parts = [t.contiguous().float() for t in weight.chunk(nd, dim=dim)]
+        k = (parts[0] if parts is not None else weight).shape[0]
+        if k % 32:
+            raise ValueError(f"per-device K = {k} must be a multiple of 32")
+        kw = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if parts is not None:
+            import torch
+
+            W = ttnn.from_torch(torch.stack(parts), mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0), **kw)
+        elif nd > 1:
+            W = ttnn.from_torch(weight.contiguous().float(), mesh_mapper=ttnn.ReplicateTensorToMesh(device), **kw)
+        else:
+            W = ttnn.from_torch(weight.contiguous().float(), **kw)
         return AutoMatmulWeight(device, W, N_.automatmul_wrap_weight(W, fid), fid, ttnn.float32, _wrap_checks(W))
     if dtype not in _DTYPES:
         raise ValueError(f"dtype must be bfloat16, bfloat8_b, bfloat4_b or float32, got {dtype}")

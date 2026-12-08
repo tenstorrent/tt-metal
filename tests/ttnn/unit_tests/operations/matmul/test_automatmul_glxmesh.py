@@ -23,6 +23,7 @@ import torch
 import ttnn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_automatmul import mesh_fp32_case as _mesh_fp32_case  # noqa: E402
 from test_automatmul import test_automatmul_mesh as _mesh_case  # noqa: E402
 
 
@@ -41,6 +42,14 @@ pytestmark = pytest.mark.skipif(not _galaxy(), reason="Blackhole Galaxy only")
 @pytest.mark.parametrize("M", [1, 128, 1024])
 def test_automatmul_galaxy_mesh(mesh_device, shard, M):
     _mesh_case(mesh_device, shard, M)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4), (1, 8)], indirect=True)
+@pytest.mark.parametrize("shard", [None, 1, 0], ids=["replicated", "column_parallel", "row_parallel"])
+@pytest.mark.parametrize("M", [32, 512])
+def test_automatmul_galaxy_mesh_fp32(mesh_device, shard, M):
+    """HRV: prepare_weight(dtype=float32) on the Galaxy mesh (as ttnn.matmul takes a float32 weight there)."""
+    _mesh_fp32_case(mesh_device, shard, M)
 
 
 # ------------------------------------------------------------------------------------------------ GCL: collectives

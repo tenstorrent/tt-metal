@@ -191,6 +191,40 @@ def test_automatmul_mesh(mesh_device, shard, M):
         assert p >= PCC["bf8"], f"device {d}: PCC {p:.5f}"
 
 
+def mesh_fp32_case(mesh_device, shard, M):
+    """A float32 weight on a mesh (prepare_weight(dtype=float32): DRAM-interleaved float32 per device, read in place):
+    replicated, column- or row-parallel, as ttnn.matmul takes a float32 weight on a mesh."""
+    nd = mesh_device.get_num_devices()
+    K, N = 1024, 1024 * nd if shard == 1 else 1024
+    K = K * nd if shard == 0 else K
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = ttnn.experimental.automatmul.prepare_weight(mesh_device, w_t, dtype=ttnn.float32, math_fidelity="HiFi4",
+                                                    mesh_shard_dim=shard)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    mapper = ttnn.ShardTensorToMesh(mesh_device, dim=-1) if shard == 0 else ttnn.ReplicateTensorToMesh(mesh_device)
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device, mesh_mapper=mapper)
+    a_q = ttnn.to_torch(a, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).float()
+    y = ttnn.experimental.automatmul.matmul(a, w)
+    got = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).float()
+    for d in range(nd):
+        if shard == 1:
+            ref = a_q[d] @ w_t[:, d * (N // nd) : (d + 1) * (N // nd)]
+        elif shard == 0:
+            ref = a_q[d] @ w_t[d * (K // nd) : (d + 1) * (K // nd)]
+        else:
+            ref = a_q[d] @ w_t
+        p = pcc(got[d], ref)
+        assert p >= 0.999, f"device {d}: PCC {p:.5f}"
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("shard", [None, 1, 0], ids=["replicated", "column_parallel", "row_parallel"])
+@pytest.mark.parametrize("M", [32, 512])
+def test_automatmul_mesh_fp32(mesh_device, shard, M):
+    mesh_fp32_case(mesh_device, shard, M)
+
+
 @pytest.mark.parametrize("K, N", [(2560, 4352), (2560, 256), (4096, 2048)])
 @pytest.mark.parametrize("M", [1, 32, 128, 1024])
 def test_automatmul_dram_sharded(device, M, K, N):
