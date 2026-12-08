@@ -152,6 +152,13 @@ void mm_groups(const uint32_t (&cts)[NG]) {
 }
 
 void kernel_main() {
+#ifdef RECT_IDLE
+    // DSV41_DENSE_RECT: the kernels run on whole column spans (one binary relay per span); cores of a span that hold no
+    // bank shard get 0xFFFFFFFF as their first runtime arg and leave at once
+    if (get_arg_val<uint32_t>(0) == 0xFFFFFFFFu) {
+        return;
+    }
+#endif
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_w = get_compile_time_arg_val(1);
     constexpr uint32_t cb_y = get_compile_time_arg_val(2);

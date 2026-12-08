@@ -67,3 +67,21 @@ def test_two_classes_cover_every_chip_once(calls, monkeypatch):
     covered = [(r, c) for r, c0, c1 in runs for c in range(c0, c1 + 1)]
     assert sorted(covered) == [(r, c) for r in range(4) for c in range(8)]
     assert isinstance(calls[0], ttnn.MeshProgramDescriptor)
+
+
+def test_spans_cover_columns_and_list_idle_cores():
+    cores = [ttnn.CoreCoord(x, y) for x, y in A]
+    rs, idle = BP.spans(cores)
+    got = sorted((r.start.x, r.start.y, r.end.x, r.end.y) for r in rs.ranges())
+    assert got == [(0, 0, 0, 9), (6, 1, 6, 9)]
+    have = {(x, y) for x, y in A}
+    assert sorted((c.x, c.y) for c in idle) == sorted(
+        [(0, y) for y in range(10) if (0, y) not in have] + [(6, y) for y in range(1, 10) if (6, y) not in have]
+    )
+
+
+def test_rect_switch(monkeypatch):
+    monkeypatch.delenv("DSV41_DENSE_RECT", raising=False)
+    assert not BP.rect_enabled()
+    monkeypatch.setenv("DSV41_DENSE_RECT", "1")
+    assert BP.rect_enabled()

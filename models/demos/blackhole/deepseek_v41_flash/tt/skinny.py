@@ -244,7 +244,10 @@ class SkinnyWoAB:
             SBW1 -= 1
         while PN2 % SBW2:
             SBW2 -= 1
-        core_set = _core_set(cores)
+        rect = BP.rect_enabled()
+        core_set, idle = (
+            BP.spans(cores) if rect else (_core_set(cores), [])
+        )  # DSV41_DENSE_RECT: kernels on column spans
         sbk1, sbk2, ring = self.sbk1, self.sbk2, self.ring
         nsub1, nsub2 = self.KT1 // sbk1, self.KT2 // sbk2
         ctd = self.ctd
@@ -270,11 +273,29 @@ class SkinnyWoAB:
             _tiny_cb(core_set, CB_O, PN2 * MT),
         ]
         readers = []
-        for i, cc in enumerate(cores):
-            ph = [
-                dict(addr=self.wa.buffer_address(), sbk=b1, pn=PN1 // ctd, nsub=nsub1, nbuf=nb1),
-                dict(addr=self.wb.buffer_address(), sbk=pair * sbk2, pn=PN2 // pair, nsub=nsub2, nbuf=nb2),
-            ]
+        ph = [
+            dict(addr=self.wa.buffer_address(), sbk=b1, pn=PN1 // ctd, nsub=nsub1, nbuf=nb1),
+            dict(addr=self.wb.buffer_address(), sbk=pair * sbk2, pn=PN2 // pair, nsub=nsub2, nbuf=nb2),
+        ]
+        if rect:
+            rt_r = ttnn.RuntimeArgs()
+            for i, cc in enumerate(cores):
+                rt_r[cc.x][cc.y] = [i, vcs[i]]
+            for cc in idle:
+                rt_r[cc.x][cc.y] = [BP.IDLE, 0]
+            readers.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=f"{KDIR}/sk_reader.cpp",
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=core_set,
+                    compile_time_args=reader_ct(CB_W, 0, 0, ph),
+                    runtime_args=rt_r,
+                    common_runtime_args=[],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+            )
+            readers[-1].defines = [("RT_BANK", "1")]
+        for i, cc in enumerate([] if rect else cores):
             readers.append(
                 ttnn.KernelDescriptor(
                     kernel_source=f"{KDIR}/sk_reader.cpp",
@@ -286,9 +307,13 @@ class SkinnyWoAB:
                     config=ttnn.ReaderConfigDescriptor(),
                 )
             )
-        rt_w = ttnn.RuntimeArgs()
+        rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, cc in enumerate(cores):
             rt_w[cc.x][cc.y] = [i * PN1, i * PN2, i]
+            rt_c[cc.x][cc.y] = [0]
+        for cc in idle:
+            rt_w[cc.x][cc.y] = [BP.IDLE, 0, 0]
+            rt_c[cc.x][cc.y] = [BP.IDLE]
         common_w = [c.buffer_address(), part.buffer_address()]
         for p in phys:
             common_w += [p.x, p.y]
@@ -344,12 +369,15 @@ class SkinnyWoAB:
                 16 if xc else 0,
                 ctd,
             ],
-            runtime_args=ttnn.RuntimeArgs(),
+            runtime_args=rt_c if rect else ttnn.RuntimeArgs(),
             common_runtime_args=[],
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=bool(self.fp32), math_approx_mode=True
             ),
         )
+        if rect:
+            writer.defines = [("RECT_IDLE", "1")]
+            compute.defines = [("RECT_IDLE", "1")]
         prog = ttnn.ProgramDescriptor(
             kernels=readers + [writer, compute],
             semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)],
@@ -357,6 +385,7 @@ class SkinnyWoAB:
         )
         prog.custom_program_hash = _hash(
             0x5A1,
+            int(rect),
             MT,
             G,
             xc,

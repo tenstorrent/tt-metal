@@ -21,6 +21,30 @@ def enabled():
     return os.environ.get("DSV41_DENSE_PLACE", "0") == "1"
 
 
+IDLE = 0xFFFFFFFF  # first runtime arg of a span core that holds no bank shard (DSV41_DENSE_RECT)
+
+
+def rect_enabled():
+    """DSV41_DENSE_RECT=1 (call time): the bank-core programs put ONE reader kernel (bank id / vc as runtime args) and the writer / compute
+    on one span per column instead of one kernel group per core, so the dispatcher relays their binaries once per column, not once per core
+    (the launch gap before af / SkinnyWoAB / SkinnyShared). Same reads, same order on the same cores: bit-identical."""
+    return os.environ.get("DSV41_DENSE_RECT", "0") == "1"
+
+
+def spans(cores):
+    """(CoreRangeSet of one span per column covering ``cores``, the span cores that are not in ``cores``)."""
+    by = {}
+    for c in cores:
+        lo, hi = by.get(c.x, (c.y, c.y))
+        by[c.x] = (min(lo, c.y), max(hi, c.y))
+    have = {(c.x, c.y) for c in cores}
+    rs = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(x, lo), ttnn.CoreCoord(x, hi)) for x, (lo, hi) in sorted(by.items())]
+    )
+    idle = [ttnn.CoreCoord(x, y) for x, (lo, hi) in sorted(by.items()) for y in range(lo, hi + 1) if (x, y) not in have]
+    return rs, idle
+
+
 def front_cores(md):
     """the stock assignment (first local chip), used on every chip when the switch is off."""
     return list(ttnn.get_optimal_dram_bank_to_logical_worker_assignment(md, NOC))
