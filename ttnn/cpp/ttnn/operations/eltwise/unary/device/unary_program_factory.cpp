@@ -594,6 +594,8 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     constexpr uint32_t kComputeThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
     static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
+    // reader_unary / writer_unary tag NoC transfers with trids 0..3 and 4..7, below Quasar's DFB_TXN_ID_BASE.
+    static_assert(kReaderThreads <= 4 && kWriterThreads <= 4);
     const bool threaded = arch == tt::ARCH::QUASAR && generic_chain_kernel && !has_sharding && !rm_interleaved &&
                           !dram_flow && !needs_tmp0;
     const uint32_t reader_threads = threaded ? kReaderThreads : 1;
