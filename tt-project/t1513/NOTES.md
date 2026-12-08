@@ -19,3 +19,7 @@
 - Arm S (job 136) finished 15:04 UTC; loop1513.sh continues SS, SA, SF (about 11 min each). "loop done" in loop1513.log.
 - post1513.sh (clips from clips1513.lst -> private/mystic-ref/{clips,diff,rows}; first1420 flicker, crisp band c) detached as post1513a for O and S three seeds + B-s44. Add new arms' yuv to the list as they arrive (names t13-<arm>-s<seed>; yuv names: O mysacc-ex4-4-E-s*, others mys-ex4-4-E-s*? check).
 - Remaining: crops (CROPS=1 post1513.sh) and look, table + stage split + note per RULE-1513, result.json (no_push).
+
+## 2026-12-08 10:55 EST (run 5678)
+- A decode done (107 frames). Encode of frames (rsync to data/t1513/A/frames, fasth3-cpu ffmpeg same x264 flags; d35u08 venv has no imageio_ffmpeg) detached as encA1513 (tt-project/t1513/encA.sh) -> data/t1513/A/A-s44.mp4; "A-s44|..." added to clips1513.lst.
+- Jobs: S 136, SS 140, SA 144 done, SF 149 submitted 15:29 UTC. Next: when encA rc=0 and "loop done": add SS/SA/SF yuv to clips1513.lst (yuv names under data/t1513/out/<arm>/), run post1513.sh (CROPS=1), look, table, stage split per RULE-1513, ROWS note, result.json.
