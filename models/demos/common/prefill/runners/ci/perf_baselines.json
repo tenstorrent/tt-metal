@@ -878,32 +878,32 @@
         "14kw": {
           "@2k": {
             "throughput_tok_s": 69874,
-            "chunk_time_ms": 70
+            "chunk_time_ms": 67
           },
           "@50k": {
             "throughput_tok_s": 68911,
             "ttft_s": 0.86,
-            "chunk_time_ms": 70
+            "chunk_time_ms": 69
           },
           "@100k": {
             "throughput_tok_s": 66230,
             "ttft_s": 1.62,
-            "chunk_time_ms": 74
+            "chunk_time_ms": 72
           },
           "@252k": {
             "throughput_tok_s": 59613,
             "ttft_s": 4.24,
-            "chunk_time_ms": 82
+            "chunk_time_ms": 80
           },
           "@512k": {
             "throughput_tok_s": 51169,
             "ttft_s": 9.09,
-            "chunk_time_ms": 95
+            "chunk_time_ms": 93
           },
           "@1M": {
             "throughput_tok_s": 39474,
             "ttft_s": 20.61,
-            "chunk_time_ms": 119
+            "chunk_time_ms": 117
           }
         }
       },
