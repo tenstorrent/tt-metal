@@ -164,7 +164,7 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_init_(
 }
 
 /**
- * @brief Undo the stride mask the tiny tile path of @ref _llk_unpack_reduce_col_tilizeA_strided_init_ sets.
+ * @brief Undo the tiny tile stride mask from @ref _llk_unpack_reduce_col_tilizeA_strided_init_.
  */
 inline void _llk_unpack_reduce_col_tilizeA_strided_uninit_()
 {

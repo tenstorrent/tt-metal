@@ -83,7 +83,7 @@ inline void _llk_unpack_tilize_mop_config_(const std::uint32_t buf_desc_id, cons
         std::uint32_t clear_opposite_instrn = set_opposite_dvalid_instrn;
         if constexpr (UNP_SEL == p_unpacr::UNP_A)
         {
-            // Retag SrcB before each clear, so a packed format left by an earlier op is not read back.
+            // Retag SrcB before each clear. An earlier op may have left it in a packed format.
             const std::uint32_t retag_srcb = retag_insn_for_cleared_srcb(buf_desc_id);
             load_replay_buf<0, 2>(
                 [retag_srcb]
@@ -204,8 +204,8 @@ inline void _llk_unpack_tilize_strided_mop_config_(
         constexpr std::uint32_t OPPOSITE_UNP = (UNP_SEL == p_unpacr::UNP_B) ? p_unpacr::UNP_A : p_unpacr::UNP_B;
         constexpr static std::uint32_t set_opposite_dvalid_instrn =
             TT_OP_UNPACR_NOP(OPPOSITE_UNP, 1 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
-        // Only UNP_A reaches here (asserted above). Retag SrcB before each clear, so a packed format left by an
-        // earlier op is not read back. The pair sits in the replay buffer right after the tile's unpacks.
+        // UNP_A only (asserted above). Retag SrcB before each clear, an earlier op may have left it packed.
+        // The pair goes in the replay buffer right after the tile's unpacks.
         const std::uint32_t retag_srcb = retag_insn_for_cleared_srcb(buf_desc_id);
         load_replay_buf(
             replay_buf_len /*start*/,
