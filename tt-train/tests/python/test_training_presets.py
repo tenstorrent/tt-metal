@@ -9,6 +9,7 @@ at their limits."""
 from __future__ import annotations
 
 import importlib
+import json
 import sys
 import uuid
 
@@ -16,6 +17,7 @@ import pytest
 import yaml
 
 from ttml.training import apply_preset, find_presets, get_preset, load_plugins, presets, read_config, register_preset
+from ttml.training.presets import builtin_presets_dir
 
 PRESET = {
     "preset": {
@@ -100,15 +102,45 @@ def test_a_job_the_preset_was_not_run_at_is_refused(registry, job, message, expe
         apply_preset("test/two-devices-lora", job)
 
 
+def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_path, expect_error):
+    """A copy or a fine-tune of a covered model, in a local directory: its config.json has the values the preset's
+    hf_config lists, which its limits depend on. A hub id is covered by its name only: nothing is downloaded."""
+    preset = yaml.safe_load(yaml.safe_dump(PRESET))
+    preset["preset"]["hf_config"] = {"model_type": "llama", "hidden_size": 64, "tie_word_embeddings": False}
+    name = register_preset(preset).name
+
+    def local(directory, **config):
+        (tmp_path / directory).mkdir()
+        if config:
+            (tmp_path / directory / "config.json").write_text(json.dumps(config))
+        return str(tmp_path / directory)
+
+    copy = local("copy", model_type="llama", hidden_size=64, tie_word_embeddings=False, vocab_size=100)
+    assert read_config(apply_preset(name, _job(copy))).model.name == copy
+    assert find_presets(copy, "p150", "lora") == [get_preset(name)] and get_preset(name).covers("org/model")
+    refused = r"trains \['org/model'\] or a local directory whose config.json has its hf_config, not '.*{}'{}$"
+    wider = local("wider", model_type="llama", hidden_size=128)
+    wrong = ": its config.json has hidden_size 128, not 64; no tie_word_embeddings"
+    with expect_error(ValueError, refused.format("wider", wrong)):
+        apply_preset(name, _job(wider))
+    with expect_error(ValueError, refused.format("empty", ": it has no config.json")):
+        apply_preset(name, _job(local("empty")))
+    with expect_error(ValueError, refused.format("org/copy", "")):
+        apply_preset(name, _job("org/copy"))
+    builtin = [p for p in presets() if p.source.startswith(str(builtin_presets_dir()))]
+    assert builtin and all(p.hf_config for p in builtin), "every built-in preset covers local copies of its models"
+
+
 @pytest.mark.parametrize(
     "change,message",
     [
         (lambda p: p["preset"].pop("limits"), "preset.limits: Field required"),
         (lambda p: p["preset"].update(method="qlora"), "preset.method: Input should be 'lora' or 'full'"),
+        (lambda p: p["preset"].update(hf_config={}), "preset.hf_config: Dictionary should have at least 1 item"),
         (lambda p: p.update(data={"provider": "sst2"}), "data is the job's"),
         (lambda p: p["training_config"].update(batch_size=8), r"\['batch_size'\] are the job's"),
     ],
-    ids=["no limits", "method", "a job's block", "a job's key"],
+    ids=["no limits", "method", "an empty hf_config", "a job's block", "a job's key"],
 )
 def test_a_preset_that_sets_more_or_less_than_a_preset_does_is_refused(registry, change, message, expect_error):
     preset = yaml.safe_load(yaml.safe_dump(PRESET))
