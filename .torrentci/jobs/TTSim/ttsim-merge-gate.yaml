@@ -124,7 +124,7 @@ jobs:
         resources:
           requests:
             cpu: '4'
-            memory: 16Gi
+            memory: 1Gi
             ephemeral-storage: 40Gi
           limits:
             cpu: '4'
@@ -202,7 +202,7 @@ jobs:
         resources:
           requests:
             cpu: '4'
-            memory: 16Gi
+            memory: 1Gi
             ephemeral-storage: 40Gi
           limits:
             cpu: '4'
@@ -263,7 +263,7 @@ jobs:
         resources:
           requests:
             cpu: '4'
-            memory: 16Gi
+            memory: 1Gi
             ephemeral-storage: 40Gi
           limits:
             cpu: '4'
@@ -323,7 +323,7 @@ jobs:
         resources:
           requests:
             cpu: '4'
-            memory: 16Gi
+            memory: 3Gi
             ephemeral-storage: 40Gi
           limits:
             cpu: '4'
@@ -395,7 +395,7 @@ jobs:
         resources:
           requests:
             cpu: '4'
-            memory: 16Gi
+            memory: 1Gi
             ephemeral-storage: 40Gi
           limits:
             cpu: '4'
@@ -467,7 +467,7 @@ jobs:
         resources:
           requests:
             cpu: '4'
-            memory: 16Gi
+            memory: 1Gi
             ephemeral-storage: 40Gi
           limits:
             cpu: '4'
@@ -539,7 +539,7 @@ jobs:
         resources:
           requests:
             cpu: '4'
-            memory: 16Gi
+            memory: 1Gi
             ephemeral-storage: 40Gi
           limits:
             cpu: '4'

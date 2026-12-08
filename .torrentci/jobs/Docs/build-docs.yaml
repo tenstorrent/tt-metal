@@ -18,7 +18,7 @@ jobs:
         resources:
           requests:
             cpu: '4'
-            memory: 16Gi
+            memory: 2Gi
             ephemeral-storage: 20Gi
           limits:
             memory: 16Gi
