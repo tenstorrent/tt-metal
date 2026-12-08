@@ -15,8 +15,10 @@ namespace ckernel {
 
 // clang-format off
 /**
- * Performs an elementwise ldexp on two inputs: y = x0 * 2**x1, scaling x0 by 2**x1 through its exponent so that
- * 2**x1 is never formed on its own and the result is exact up to one rounding. Output overwrites odst in DST.
+ * Performs an elementwise ldexp on two inputs: y = x0 * 2**x1, without forming 2**x1 on its own, so the result is
+ * finite whenever the exact one is. With an fp32 DST, x0 is scaled through its exponent and the result is exact up to
+ * one rounding. With a bfloat16 DST, y = (x0 * 2**(x1/2)) * 2**(x1/2), within one bfloat16 ulp. Output overwrites
+ * odst in DST.
  *
  * The DST register buffer must be in acquired state via *acquire_dst* call. This call is blocking and is only available
  * on the compute engine.
@@ -36,7 +38,7 @@ ALWI void ldexp_binary_tile(std::uint32_t idst0, std::uint32_t idst1, std::uint3
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sfpu_ldexp,
-        (APPROX, is_fp32_dest_acc_en, 8 /* ITERATIONS */),
+        (APPROX, is_fp32_dest_acc_en, 8 /*ITERATIONS*/),
         idst0,
         idst1,
         odst,
@@ -46,9 +48,10 @@ ALWI void ldexp_binary_tile(std::uint32_t idst0, std::uint32_t idst1, std::uint3
 /**
  * Please refer to documentation for any_init.
  */
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void ldexp_binary_tile_init() {
     // No SfpuType::ldexp exists; `unused` selects no per-op init state.
-    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::calculate_sfpu_ldexp_init)));
+    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::calculate_sfpu_ldexp_init, (is_fp32_dest_acc_en))));
 }
 
 }  // namespace ckernel

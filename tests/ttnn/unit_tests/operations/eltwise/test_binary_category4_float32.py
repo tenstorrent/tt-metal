@@ -325,6 +325,24 @@ def test_ldexp_exponent_overflow(device):
     _assert_ldexp(golden, reference, result, input_a, input_b)
 
 
+def test_ldexp_special_values(device):
+    """IEEE a * 2**b for ±0, ±inf and NaN in either operand: 0 * 2**inf and inf * 2**-inf are NaN, a NaN b gives
+    NaN, ldexp(x, -inf) is a signed zero for a finite x, and ldexp(±inf, b) is ±inf for any other b."""
+    inf, nan = float("inf"), float("nan")
+    a_vals = torch.tensor([0.0, -0.0, 1.0, -3.0, FLOAT32_TINY, 3.0e38, inf, -inf, nan])
+    b_vals = torch.tensor([inf, -inf, nan, 0.0, -1000.0, 1000.0, -127.5, 127.5])
+    input_a, input_b = pairwise_from_values(a_vals, b_vals)
+    _, result = run_binary(device, ttnn.ldexp, input_a, input_b, input_dtype=ttnn.float32)
+    result = _float32_result(result, "ldexp special values")
+    golden = (input_a.double() * torch.exp2(input_b.double())).to(torch.float32)
+    assert torch.equal(torch.isnan(result), torch.isnan(golden)), "ldexp: NaN positions differ"
+    assert torch.equal(torch.signbit(result[golden == 0]), torch.signbit(golden[golden == 0])), "ldexp: sign of zero"
+    flushed = golden.abs() < FLOAT32_TINY
+    assert (result[flushed] == 0).all(), "ldexp: a result below 2^-126 is flushed to 0"
+    kept = ~torch.isnan(golden) & ~flushed
+    assert_with_ulp(expected_result=golden[kept], actual_result=result[kept], ulp_threshold=1, allow_nonfinite=True)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # logaddexp / logaddexp2 — EXP/EXP2 on both operands, add, then LOG/LOG2
 # ─────────────────────────────────────────────────────────────────────────────

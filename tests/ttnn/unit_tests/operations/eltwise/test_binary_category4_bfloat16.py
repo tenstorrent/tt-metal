@@ -209,6 +209,54 @@ def test_ldexp_exponent_overflow(device):
     _check_ldexp(golden, result, "ldexp exponent overflow")
 
 
+def test_ldexp_exponent_below_minus_252(device):
+    """b in [-254, -252] and below, where 2**(b/2) alone is subnormal: ldexp(2^127, -253) is the normal 2^-126,
+    not 0, and ldexp(±inf, b) stays ±inf."""
+    a_vals = torch.tensor(
+        [2.0**127, -(2.0**127), 3.0e38, -3.0e38, 2.0**126, 1.0, 0.0, float("inf"), -float("inf")]
+    )
+    b_vals = torch.tensor([-252.0, -253.0, -254.0, -1000.0])
+    input_a, input_b = pairwise_from_values(a_vals.to(torch.bfloat16), b_vals.to(torch.bfloat16))
+    result = ttnn.to_torch(ttnn.ldexp(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+    golden = _ldexp_exact(input_a, input_b)
+    _assert_nonfinite_match(golden, result, "ldexp b <= -252")
+    normal = torch.isfinite(golden) & (golden.abs() >= SMALLEST_NORMAL_BF16)
+    assert normal[input_b == -253].any(), "expected normal results at b = -253"
+    assert torch.equal(result[normal], golden[normal]), "ldexp b <= -252: normal results"
+    assert (result[torch.isfinite(golden) & ~normal] == 0).all(), "ldexp b <= -252: subnormal results flush to 0"
+
+
+def test_ldexp_nonfinite_exponent(device):
+    """A non-finite b gives the limit of a * 2**b over finite b: b = +inf scales a nonzero a to ±inf and keeps a
+    zero, b = -inf flushes a finite a to a zero and keeps ±inf. A bfloat16 DST holds no NaN, so 0 * 2**inf and
+    inf * 2**-inf are not NaN as in the float32 test."""
+    inf = float("inf")
+    a_vals = torch.tensor([0.0, -0.0, 1.0, -3.0, 2.0**-126, 3.0e38, inf, -inf])
+    b_vals = torch.tensor([inf, -inf, 0.0, -1000.0, 1000.0])
+    input_a, input_b = pairwise_from_values(a_vals.to(torch.bfloat16), b_vals.to(torch.bfloat16))
+    result = ttnn.to_torch(ttnn.ldexp(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+    golden = torch.where(
+        torch.isinf(input_b) & ((input_a == 0) | torch.isinf(input_a)),
+        input_a,
+        _ldexp_exact(input_a, torch.nan_to_num(input_b, posinf=1000.0, neginf=-1000.0)),
+    )
+    _assert_nonfinite_match(golden, result, "ldexp non-finite b")
+    assert torch.equal(result[torch.isfinite(golden)], golden[torch.isfinite(golden)]), "ldexp non-finite b"
+
+
+def test_ldexp_bfloat8_b(device):
+    """bfloat8_b operands, unpacked to bfloat16 for the same kernel: within one ULP of the exact product of the
+    values the operands hold, written as bfloat16."""
+    generator = torch.Generator().manual_seed(0)
+    input_a = (torch.rand((64, 64), generator=generator) * 200 - 100).to(torch.bfloat16)
+    input_b = torch.randint(-140, 140, (64, 64), generator=generator).to(torch.bfloat16)
+    tt_a = ttnn.from_torch(input_a, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_b = ttnn.from_torch(input_b, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.to_torch(ttnn.ldexp(tt_a, tt_b, dtype=ttnn.bfloat16))
+    golden = _ldexp_exact(ttnn.to_torch(tt_a), ttnn.to_torch(tt_b))
+    _check_ldexp(golden, result, "ldexp bfloat8_b")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # logaddexp / logaddexp2 — EXP/EXP2 on both operands, add, then LOG/LOG2
 # ─────────────────────────────────────────────────────────────────────────────
