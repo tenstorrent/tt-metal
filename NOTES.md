@@ -358,3 +358,34 @@ Coordinator's decision of 16:55 PST: handoff and picture do not land. One more j
   empty round was removed first.
 - The "Next" list above holds with `after6` / `jg` in place of `after5` / `jf`, and the new job's id in place of 753.
   If jg.rc is 75 (gate gave up) no job ran: say so and hand off, the job then needs a new arm.
+
+## State at 21:45 PST 12-07 (run 5457; newest; read this first): fix3 rows posted, the stop line is met, nothing landed
+- Chain jg's job 784 ran clean (rc 0, 14 clips, ended 20:57 PST); `after6` wrote the rows
+  (`/home/smarton/fasth3/data/t1449/rows/fix3-*.txt`). Full table with the summary on top:
+  `/home/smarton/fasth3/private/erosmax-colour/t1449/ROWS-fix3.txt`. Note `ROWS erosmax-colour fix3` (3 parts) posted
+  about 21:40 PST; sheets, the fur crops, a flicker map and frame 24 of the over-diff videos opened first.
+- Two passes (8+3 LCM): `const` and `line` both raise C4 over 3 % on every seed (sign text +15 to +24 %) and miss C0
+  on 2 (const) and 3 (line) of 3 seeds. Stop line of the 18:57 PST addendum: the correction after the refine ends as a
+  lever on two passes. Five modes tried in all: handoff +7-9 % flicker, frame0 +33-43 %, frame0-smooth +16-24 %,
+  const +15-24 %, line +16-23 %.
+- Where the rise is (scratch/flicktime1449.py, scratch/flickmap1449.py, sign window of the mp4 clips): the same in
+  every frame range from frame 8 to the end, so not at the join with frame 0; on the letter edges first (s44 +24.7 %
+  against +15.3 % on flat areas); the window is not crisper; lossless rows and mp4 agree, so not the encoder. Reading
+  (not tested by a decode-only run): a 4-5 point colour shift put on the latent after the refine makes the decode
+  shimmer more.
+- Fast recipe (3+1 Euler): `const` and `line` hold C0, C2, C4, C5, C6, C7 on the three seeds; C1 against the picture
+  misses (as served misses too; frame 0 reads 1.03) and the fur number is 5-7 % lower (the 3x crop of s44 shows no
+  softer fur). As served the fast recipe has no jump in the first 24 frames (at most +0.9 %), only a drift to +2.0-2.7 %
+  at frame 120. No fast pan clip with the fix was rendered.
+- Disk: the 14 .yuv of job 784 deleted 21:35 PST; data folder 20G.
+- Nothing is armed, no job of mine is in blx04's line. The code head with the six modes is b531da7f5201 (task branch
+  only; default off; nothing on ltx-rt).
+
+## Next (the coordinator decides; this task hands off done with the rows)
+- Cause-side levers for a proposal to the user (not run here: "no other arm"): the refine's strength (rise by start
+  sigma, job 686: denoise 0.2 +6 points, 0.3 +5, 0.4 +2, 0.5 0), the refine's sampler (Euler in place of LCM), or
+  holding the means while sampling rather than shifting them after it.
+- If the coordinator takes `const` for the fast recipe: its own task. Land branch from origin/ltx-rt with the refine
+  colour key (commits 52bb287080ce, 5a9cd0910ea7 and the const mode from b531da7f5201), CPU tests, one blx04 job on
+  that exact head with the three hedgehog seeds and a fast pan clip (ex2 s44, arms 2e and ec), `ttp checks --target
+  origin/ltx-rt`, `ttp push`, `landed:` note, reply to sulphur, `ttp obligation receipt o569`.
