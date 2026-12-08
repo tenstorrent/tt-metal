@@ -73,6 +73,22 @@ def _bits(f):
 SS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sparse_split_kernels")
 
 
+def _rect_width(n, G, grid):
+    """Width of a full rectangle of n cores inside the grid, a multiple of G if possible (each query row's G cores share a grid row); 0 if none."""
+    fits = [w for w in range(min(n, grid.x), 0, -1) if n % w == 0 and n // w <= grid.y]
+    return next((w for w in fits if w % G == 0), fits[0] if fits else 0)
+
+
+def _opt_level(name):
+    """KernelBuildOptLevel member by name (the enum is exported by the fabric_mux module)."""
+    if not name:
+        return None
+    E = getattr(ttnn, "KernelBuildOptLevel", None)
+    if E is None:
+        E = ttnn._ttnn.operations.experimental.fabric_mux.KernelBuildOptLevel
+    return getattr(E, name)
+
+
 def sparse_sdpa_v2(
     q,
     kv,
@@ -120,8 +136,17 @@ def sparse_sdpa_v2(
         if (out_l1 or os.environ.get("DSV41_SDPAOUT_L1", os.environ.get("DSV41_SDPA_L1")) == "1")
         else ttnn.DRAM_MEMORY_CONFIG,
     )
-    cores = [(i % grid.x, i // grid.x) for i in range(n_cores)]
-    core_set = _core_set(n_cores, grid.x)
+    # DSV41_L4_RANGES=1: the cores form one rectangle, so the dispatcher relays the 55 KB of binaries once, not once per grid row
+    gw = _rect_width(n_cores, G, grid) if os.environ.get("DSV41_L4_RANGES", "0") == "1" else 0
+    # DSV41_SDPA2_OS=1: the compute kernel built for size (Os instead of O3: 44 KB of TRISC binaries per launch), =2: reader / writer too
+    os_mode = int(os.environ.get("DSV41_SDPA2_OS", "0") or 0)
+    opt_c, opt_dm = ("Os" if os_mode >= 1 else ""), ("Os" if os_mode >= 2 else "")
+    if gw:
+        cores = [(i % gw, i // gw) for i in range(n_cores)]
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gw - 1, n_cores // gw - 1))])
+    else:
+        cores = [(i % grid.x, i // grid.x) for i in range(n_cores)]
+        core_set = _core_set(n_cores, grid.x)
     (Q_RM, Q_IN, K_RM, K_IN, NEGINF, MASK_PART, SCALE, QK_IM, MAX_A, MAX_B, SUM_A, SUM_B, OUT_A, OUT_B, CORR, OUT_IM,
      OUT_RM, IDX, CTRL, COL_ID, RECIP, KREQ, KACK, K_ROPE_RM, K_SCALE_BC, K_LAT_T, K_ROPE_T, SINK, SINK_SCR, RECV_O,
      RECV_M, RECV_S, MA, MB, CORR_R) = range(35)  # fmt: skip
@@ -185,7 +210,14 @@ def sparse_sdpa_v2(
                   SUM_A, SUM_B, OUT_A, OUT_B, CORR, OUT_IM, OUT_RM, CTRL, COL_ID, RECIP, 0, K_ROPE_RM, K_SCALE_BC, K_LAT_T,
                   K_ROPE_T, int(approx), qsb, 0, 1, SINK, G, RECV_O, RECV_M, RECV_S, 0, MA, MB, CORR_R, 1, 1, W, int(stream), int(fuse_m)]  # fmt: skip
     rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for i, (cx, cy) in enumerate(cores):
+    # DSV41_SDPA2_NORTA=1: the reader / writer derive (row, split) and the leader / merger coordinates from the core's place in the
+    # layout (define S2_NORTA_W = layout width), so the program has no per-core runtime arguments (the compute kernel reads none)
+    norta = os.environ.get("DSV41_SDPA2_NORTA", "0") == "1"
+    nr_def = [("S2_NORTA_W", str(gw or grid.x))] if norta else []
+    # the JIT build cache key has no opt level (tt_metal Kernel::compute_hash): a define gives the -Os builds their own entry
+    os_def_c = [("S2_BUILD_OS", "1")] if opt_c else []
+    os_def_dm = [("S2_BUILD_OS", "1")] if opt_dm else []
+    for i, (cx, cy) in enumerate([] if norta else cores):
         t, g = i // G, i % G
         lx, ly = cores[t * G]
         ln = md.worker_core_from_logical_core(ttnn.CoreCoord(lx, ly))
@@ -204,6 +236,8 @@ def sparse_sdpa_v2(
         compile_time_args=reader_ct,
         runtime_args=rt_r,
         common_runtime_args=[q.buffer_address(), kv.buffer_address(), idx.buffer_address()],
+        opt_level=_opt_level(opt_dm),
+        defines=nr_def + os_def_dm,
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -213,6 +247,8 @@ def sparse_sdpa_v2(
         compile_time_args=writer_ct,
         runtime_args=rt_w,
         common_runtime_args=[out.buffer_address(), kv.buffer_address(), sink.buffer_address()],
+        opt_level=_opt_level(opt_dm),
+        defines=nr_def + os_def_dm,
         config=ttnn.WriterConfigDescriptor(),
     )
     cc = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=fp32)
@@ -227,6 +263,8 @@ def sparse_sdpa_v2(
         compile_time_args=compute_ct,
         runtime_args=rt_c,
         common_runtime_args=[],
+        opt_level=_opt_level(opt_c),
+        defines=os_def_c,
         config=cc,
     )
     prog = ttnn.ProgramDescriptor(
@@ -236,7 +274,8 @@ def sparse_sdpa_v2(
     )
     prog.custom_program_hash = (0x5C3 << 40) | (
         hash((tag, W, out_l1, out_rows, stream, fuse_m, S, G, k_chunk, topk, int(fp8), str(fid), int(approx), int(fp32), _bits(scale), qface, tuple(_acc(q)),
-              tuple(_acc(kv)), tuple(_acc(idx)), tuple(_acc(out)), tuple(_acc(sink))))
+              tuple(_acc(kv)), tuple(_acc(idx)), tuple(_acc(out)), tuple(_acc(sink)))
+             + ((gw, opt_c, opt_dm) if (gw or opt_c or opt_dm) else ()) + (("norta",) if norta else ()))
         & ((1 << 40) - 1)
     )  # fmt: skip
     return ttnn.generic_op([q, kv, idx, sink, out], prog)
