@@ -19,6 +19,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "health_check_te
 
 import quiet_clock as qc  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "health_check_test_suite"))
+
+from diag import busbar  # noqa: E402
+
 
 class FakeChips:
     """The firmware's rule: full clock while the driver holds a max-clock vote or the last clock message was busy."""
@@ -135,6 +139,51 @@ class QuietClockTest(unittest.TestCase):
         self.assertEqual({c.args[1] for c in io.call_args_list}, {0xFA0F})
         args = [struct.unpack("<IIBBH14H", c.args[2])[:5] for c in io.call_args_list]
         self.assertEqual(args, [(40, 0, 0, 4, 0xE), (40, 0, 0, 4, 0xF)])
+
+
+class StepQuietTest(unittest.TestCase):
+    """The default load's quiets: each step's load is its own process, and its close leaves chips at full clock."""
+
+    def sysfs(self, d, n):
+        root = Path(d, "class", "tenstorrent")
+        for c in range(n):
+            dev = Path(d, "devices", f"0000:{(0x01, 0x41, 0xC1, 0x81)[c]:02x}:00.0")  # trays 1-4
+            dev.mkdir(parents=True)
+            (root / f"tenstorrent!{c}").mkdir(parents=True)
+            (root / f"tenstorrent!{c}" / "device").symlink_to(dev)
+            (root / f"tenstorrent!{c}" / "tt_aiclk").write_text("1350\n")
+        return root
+
+    def test_a_quiet_after_a_closed_step_sends_the_idle_request_and_reaches_idle(self):
+        sent = []
+
+        def send(cids, code, _python):  # the firmware drops to idle on the idle request
+            sent.append((code, sorted(cids)))
+            for c in cids:
+                (root / f"tenstorrent!{c}" / "tt_aiclk").write_text("800\n")
+            return dict(sent=len(cids), failed=[])
+
+        with tempfile.TemporaryDirectory() as d:
+            root = self.sysfs(d, 4)
+            with mock.patch.object(busbar, "_arc_send", send):
+                rec = busbar.settle_quiet("before chunk1m", busbar.threading.Event(), Path(d), sys.executable, 5)
+        self.assertEqual(sent, [(qc.MSG_GO_LONG_IDLE, [0, 1, 2, 3])])
+        self.assertEqual((rec["at_idle"], rec["never"]), (4, []))
+
+    def test_a_chip_past_the_cap_is_named_by_bdf_and_tray(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.sysfs(d, 2)
+            with mock.patch.object(busbar, "_arc_send", lambda *a: {}):
+                rec = busbar.settle_quiet("q", busbar.threading.Event(), Path(d), sys.executable, 0)
+        never = [(n["pci"], n["tray"], n["mhz"]) for n in rec["never"]]
+        self.assertEqual(never, [("0000:01:00.0", 1, 1350), ("0000:41:00.0", 2, 1350)])
+
+    def test_the_idle_request_runs_under_the_python_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            py = Path(d, "py")
+            py.write_text("#!/bin/sh\necho 'ARC {\"chip\": 0}'\n")
+            py.chmod(0o755)
+            self.assertEqual(qc.arc_send([0], qc.MSG_GO_LONG_IDLE, python=str(py)), dict(sent=1, failed=[]))
 
 
 if __name__ == "__main__":

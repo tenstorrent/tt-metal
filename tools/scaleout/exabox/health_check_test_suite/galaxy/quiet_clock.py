@@ -95,13 +95,13 @@ def kmd_vote(cids, busy):
     return done
 
 
-def arc_send(cids, code, timeout_s=SEND_TIMEOUT_S):
-    """ARC message `code` (no args) to each chip (send_batch) in a child process, under a timeout: a chip that stops
-    answering never blocks the quiet. A sender past the timeout is killed and reaped before this returns, so none of
+def arc_send(cids, code, timeout_s=SEND_TIMEOUT_S, python=None):
+    """ARC message `code` (no args) to each chip (send_batch) in a child process of `python` (default: this one), under
+    a timeout: a chip that stops answering never blocks the quiet. A sender past the timeout is killed and reaped before this returns, so none of
     its requests can reach a chip after the next one (a late GO_LONG_IDLE after busy()'s GO_BUSY). Returns
     dict(sent, failed[, error]); the chips the sender reported before an error are counted."""
     rec = dict(sent=0, failed=[])
-    argv = [sys.executable, os.path.realpath(__file__), "send", str(code), *map(str, cids)]
+    argv = [python or sys.executable, os.path.realpath(__file__), "send", str(code), *map(str, cids)]
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         out, err = p.communicate(timeout=timeout_s)

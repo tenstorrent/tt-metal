@@ -240,14 +240,53 @@ def boot_id() -> str:
         return ""
 
 
-def wait_quiet(stop: threading.Event, sys_root: Path = SYS, cap_s: float | None = None) -> list[str]:
-    """Wait until every chip's AICLK is at or under QUIET_MHZ; the chips still over it at the cap."""
-    deadline = time.monotonic() + (QUIET_CAP_S if cap_s is None else cap_s)
-    while True:
-        hot = sorted(b for b, mhz in chip_clocks(sys_root).items() if mhz > QUIET_MHZ)
-        if not hot or time.monotonic() >= deadline or stop.is_set():
-            return [] if stop.is_set() else hot
-        stop.wait(2)
+class _Stopped(Exception):
+    pass
+
+
+def _quiet_clock():
+    """galaxy/quiet_clock.py, the parts' own quiet check (chunk_sched beside it gives it tray_of)."""
+    if str(SUITE_DIR / "galaxy") not in sys.path:
+        sys.path.append(str(SUITE_DIR / "galaxy"))
+    import quiet_clock
+
+    return quiet_clock
+
+
+def _arc_send(cids: list[int], code: int, python: str) -> dict:
+    return _quiet_clock().arc_send(cids, code, python=python)
+
+
+def settle_quiet(label: str, stop: threading.Event, sys_root: Path, python: str, cap_s: float) -> dict | None:
+    """The parts' quiet check (QuietClock.settle) between two steps: each step's load closed its devices, and tt-umd's
+    close leaves chips at full clock, so every live chip gets the idle request (ARC 0x54, sent from *python*, which has
+    tt-umd) until all read <= QUIET_MHZ, capped at *cap_s*. Its record (chips never at idle by BDF and tray), or None
+    once the run is stopped."""
+    qcm = _quiet_clock()
+    root = sys_root / "class" / "tenstorrent"
+    nodes = {}
+    for n in root.glob("tenstorrent!*"):
+        try:
+            nodes[int(n.name.rsplit("!", 1)[1])] = (n / "device").resolve().name
+        except (ValueError, OSError):
+            continue
+
+    def read(c: int) -> int | None:
+        try:
+            return int((root / f"tenstorrent!{c}" / "tt_aiclk").read_text().split()[0], 0)
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def tick(_what: str) -> None:
+        if stop.is_set():
+            raise _Stopped
+
+    send = lambda cids, code: _arc_send(cids, code, python)
+    qc = qcm.QuietClock(nodes, read=read, send=send, say=log, tick=tick, cap_s=cap_s, sleep=stop.wait)
+    try:
+        return None if stop.is_set() else qc.settle(label)
+    except _Stopped:
+        return None
 
 
 def hash_vote(text: str) -> dict[int, list[tuple[int, int]]]:
@@ -390,6 +429,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
     links0, boot0 = links(sys_root), boot_id()
     sel0 = sel_power_lines(False)
     peak: dict[str, int] = {}  # each chip's highest AICLK during the step's load
+    python = resolve_triage_python(tt_metal)  # the quiet's idle request goes through tt-umd, in metal's python
     LEG_FILE.parent.mkdir(parents=True, exist_ok=True)
     for st in steps:
         if call_hook(hook, "before", st.name, "-", logs_dir, False, tt_metal) == 1:
@@ -397,15 +437,18 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             call_hook(hook, "after", st.name, "skip", logs_dir, False, tt_metal)
             continue
         poll.step = f"{st.name} quiet"
-        hot = wait_quiet(stop, sys_root, quiet_cap_s)
+        cap_s = QUIET_CAP_S if quiet_cap_s is None else quiet_cap_s
+        qrec = settle_quiet(f"before {st.name}", stop, sys_root, python, cap_s)
+        hot = [format_bdf(n["pci"]) for n in (qrec or {}).get("never", [])]
         if hot and quiet_cap_s is not None:
-            log(
-                f"busbar {st.name}: AICLK over {QUIET_MHZ} MHz at the {quiet_cap_s:g} s quiet cap (smoke): "
-                + ", ".join(hot)
-            )
+            log(f"busbar {st.name}: AICLK over {QUIET_MHZ} MHz at the {cap_s:g} s quiet cap (smoke): " + ", ".join(hot))
         elif hot:
-            why = f"AICLK still over {QUIET_MHZ} MHz after {QUIET_CAP_S} s before {st.name}: {', '.join(hot)}"
-            _add(phase, BUSBAR_QUIET_CLOCK, WARN, why, parts=hot, ip="asic")
+            named = ", ".join(f"{format_bdf(n['pci'])} {n['mhz']} MHz" for n in qrec["never"])
+            why = f"AICLK still over {QUIET_MHZ} MHz after {cap_s:g} s before {st.name}: {named}"
+            _add(phase, BUSBAR_QUIET_CLOCK, WARN, why, data=qrec, parts=hot, ip="asic")
+        elif qrec:
+            why = f"{qrec['at_idle']}/{qrec['chips']} chips at <= {QUIET_MHZ} MHz {qrec['settle_s']:g} s into the quiet"
+            _add(phase, BUSBAR_QUIET_CLOCK, PASS, f"{why} before {st.name}", data=qrec)
         stop.wait(st.quiet_s)
         if stop.is_set():
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)

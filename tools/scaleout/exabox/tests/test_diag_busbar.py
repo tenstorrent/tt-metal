@@ -60,7 +60,7 @@ class BusbarCase(SensorCase):
             (dev.resolve() / "current_link_width").write_text("16\n")
             (dev.resolve() / "hwmon" / "hwmon0").mkdir(parents=True)
             (dev.resolve() / "hwmon" / "hwmon0" / "temp1_input").write_text("45000\n")
-        self.loads, self.sel, self.vdd_min = {}, [], {}
+        self.loads, self.sel, self.vdd_min, self.sent = {}, [], {}, []
         for p in (
             # The fake BMC answers ipmitool raw and the sudo list; anything else (the --hook script) really runs.
             mock.patch.object(
@@ -77,6 +77,7 @@ class BusbarCase(SensorCase):
             mock.patch.object(busbar, "boot_id", lambda: "boot-a"),
             mock.patch.object(busbar, "QUIET_CAP_S", 0.2),
             mock.patch.object(busbar, "stored_vdd_min", lambda: self.vdd_min),
+            mock.patch.object(busbar, "_arc_send", lambda cids, code, _py: self.sent.append((code, cids)) or {}),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -138,10 +139,12 @@ class TestSteps(unittest.TestCase):
             nodes = sorted((sys_root / "class" / "tenstorrent").iterdir())
             for i, node in enumerate(nodes):
                 (node / "tt_aiclk").write_text("1350\n" if i == 3 else "800\n")
-            hot = busbar.wait_quiet(threading.Event(), sys_root, cap_s=0)
-            self.assertEqual(len(hot), 1)
-            (nodes[3] / "tt_aiclk").write_text("700\n")
-            self.assertEqual(busbar.wait_quiet(threading.Event(), sys_root, cap_s=0), [])
+            with mock.patch.object(busbar, "_arc_send", lambda *a: {}):
+                rec = busbar.settle_quiet("q", threading.Event(), sys_root, sys.executable, 0)
+                self.assertEqual(len(rec["never"]), 1)
+                (nodes[3] / "tt_aiclk").write_text("700\n")
+                rec = busbar.settle_quiet("q", threading.Event(), sys_root, sys.executable, 0)
+            self.assertEqual(rec["never"], [])
 
 
 class TestGlueCopies(unittest.TestCase):
@@ -592,6 +595,14 @@ class TestStage(BusbarCase):
         (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
         _, by = self.run_stage(STEPS[:1])
         self.assertEqual(by["busbar_quiet_clock"].parts, [format_bdf(BDFS[2])])
+
+    def test_every_quiet_sends_the_idle_request_and_is_recorded_a_pass(self):
+        # each step's load is its own process; tt-umd's close leaves chips at full clock, so the quiet asks for idle
+        phase, _ = self.run_stage(STEPS)
+        quiets = [c for c in phase.checks if c.name == "busbar_quiet_clock"]
+        self.assertEqual([c.status for c in quiets], [PASS, PASS])
+        self.assertEqual([c.data["label"] for c in quiets], ["before burst1", "before chunk1m"])
+        self.assertEqual([(code, len(cids)) for code, cids in self.sent], [(0x54, 32), (0x54, 32)])
 
     def test_a_smoke_quiet_cap_replaces_the_long_wait_and_is_logged_not_warned(self):
         (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
