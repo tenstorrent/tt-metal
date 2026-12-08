@@ -73,9 +73,15 @@ void kernel_main() {
     const uint32_t s_addr = get_common_arg_val<uint32_t>(4);
     // NOC coordinates of logical column n (x) and row s (y)
     // NOC coordinates of core (n, s): logical (n % GX, GY * s + n / GX)
+    // CORE_TABLE: any core list, (x, y) of core n * S + s
     constexpr uint32_t GY = 12 / GX;
-#define CX_(n_) get_common_arg_val<uint32_t>(5 + ((n_) % GX))
+#ifdef CORE_TABLE
+#define CX_(n_, s_) get_common_arg_val<uint32_t>(5 + 2 * ((n_) * S + (s_)))
+#define CY_(n_, s_) get_common_arg_val<uint32_t>(6 + 2 * ((n_) * S + (s_)))
+#else
+#define CX_(n_, s_) get_common_arg_val<uint32_t>(5 + ((n_) % GX))
 #define CY_(n_, s_) get_common_arg_val<uint32_t>(5 + GX + (s_) * GY + (n_) / GX)
+#endif
 
     DeviceZoneScopedN("RW_ALL");
     Noc noc;
@@ -89,9 +95,9 @@ void kernel_main() {
 
     if (s != 0) {
         cbpart.wait_front(1);
-        noc_async_write(cbpart.get_read_ptr(), get_noc_addr(CX_(n), CY_(n, 0), red_base + (s - 1) * TILE), TILE);
+        noc_async_write(cbpart.get_read_ptr(), get_noc_addr(CX_(n, 0), CY_(n, 0), red_base + (s - 1) * TILE), TILE);
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(CX_(n), CY_(n, 0), sem_part), 1);
+        noc_semaphore_inc(get_noc_addr(CX_(n, 0), CY_(n, 0), sem_part), 1);
         noc_async_atomic_barrier();
         cbpart.pop_front(1);
     } else {
@@ -118,7 +124,7 @@ void kernel_main() {
         }
         for (uint32_t t = 0; t < T; ++t) {
             const uint32_t on = t % NT, os = (t / NT) % S;
-            noc_semaphore_inc(get_noc_addr(CX_(on), CY_(on, os), sem_row), 1);
+            noc_semaphore_inc(get_noc_addr(CX_(on, os), CY_(on, os), sem_row), 1);
         }
         noc_async_atomic_barrier();
     }
@@ -152,7 +158,7 @@ void kernel_main() {
     for (uint32_t t = n + NT * s; t < T; t += NT * S) {
         const uint32_t ro = RO(t & 31);  // T <= 32: one tile row
         for (uint32_t c = 0; c < NT; ++c) {
-            const uint32_t x = CX_(c), y = CY_(c, 0);
+            const uint32_t x = CX_(c, 0), y = CY_(c, 0);
             noc_async_read(get_noc_addr(x, y, rank_base + ro), g_rank + c * 128, 64);
             noc_async_read(get_noc_addr(x, y, rank_base + ro + 1024), g_rank + c * 128 + 64, 64);
             noc_async_read(get_noc_addr(x, y, score_base + ro), g_score + c * 128, 64);

@@ -362,12 +362,20 @@ class DSV41Layer:
             if (
                 getattr(self, "skin_sh", None) is not None
                 and os.environ.get("DSV41_SKINNY_SHARED") == "1"
-                and int(h.shape[2]) <= 8
-            ):
+                and int(h.shape[2]) <= (16 if os.environ.get("DSV41_SKINNY_SHARED_T16", "0") == "1" else 8)
+            ):  # DSV41_SKINNY_SHARED_T16=1 (call time): 9..16 rows take the bank kernel too (two row tiles), else the TP path
                 hcm = (
                     _MC.LAST_COMPACT
                 )  # compact copy of h written by the collapse+norm program (DSV41_SKINNY_HC=1), freed right after this consumer
-                part = self.skin_sh(hcm if hcm is not None else h, int(h.shape[2]))
+                rs = None
+                if hcm is None and forced_routing is None and os.environ.get("DSV41_ROUTER_SHARED", "0") == "1":
+                    from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as _RS
+
+                    rs = _RS.run(getattr(self.moe, "gate", None), self.skin_sh, h, int(h.shape[2]))
+                if rs is not None:
+                    part, forced_routing = rs
+                else:
+                    part = self.skin_sh(hcm if hcm is not None else h, int(h.shape[2]))
                 if hcm is not None:
                     ttnn.deallocate(hcm)
                     _MC.LAST_COMPACT = None

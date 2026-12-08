@@ -65,6 +65,31 @@ def router_fused(
     """x bf16 TILE [1,1,T,5120] (T <= 32), wk = relayout_weight(w, S), bias = bias_tile(b) -> (weights bf16 RM [T,1,1,k],
     indices uint16 RM [T,1,1,k]) [, rank, score fp32 tiles when ``dump``].  ``out_l1``: outputs in the layouts the MoE dispatch
     wants (ids L1 interleaved, weights height-sharded L1).  ``half``: SFPU over rows 0..15 only (T <= 16)."""
+    prog, io, outs = router_program(x, wk, bias, S, k, eps, scale, block, dump, out_l1, half, opage, gx, base)
+    ttnn.generic_op(io, prog)
+    return outs
+
+
+def router_program(
+    x,
+    wk,
+    bias,
+    S,
+    k,
+    eps,
+    scale,
+    block=None,
+    dump=False,
+    out_l1=False,
+    half=True,
+    opage=None,
+    gx=None,
+    base=(0, 0),
+    cores=None,
+):
+    """router_fused's program without running it -> (ProgramDescriptor, io tensors, outputs).  ``cores``: 12 * S logical cores, core
+    (n, s) = cores[n * S + s], instead of the gx-wide rectangle at ``base`` (to share a program with kernels on other cores).
+    """
     _, _, T, K = (int(v) for v in x.shape)
     gx = gx or GX
     gy = NT // gx
@@ -88,11 +113,21 @@ def router_fused(
         rank, score = mkt(), mkt()
     else:
         rank, score = bias, bias  # accessor placeholders (never written)
-    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(bx, by), ttnn.CoreCoord(bx + gx - 1, by + gy * S - 1))])
+    if cores is None:
+        cores = [ttnn.CoreCoord(bx + n % gx, by + gy * s + n // gx) for n in range(NT) for s in range(S)]
+        core_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(bx, by), ttnn.CoreCoord(bx + gx - 1, by + gy * S - 1))]
+        )
+        table = None
+    else:
+        assert len(cores) == NT * S
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        phys = [mesh.worker_core_from_logical_core(c) for c in cores]
+        table = [v for p in phys for v in (p.x, p.y)]
     rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for s in range(S):
         for n in range(NT):
-            cx, cy = bx + n % gx, by + gy * s + n // gx
+            cx, cy = cores[n * S + s].x, cores[n * S + s].y
             rt_r[cx][cy] = [n, s]
             rt_w[cx][cy] = [n, s]
             rt_c[cx][cy] = [1 if s == 0 else 0]
@@ -159,9 +194,10 @@ def router_fused(
             rank.buffer_address(),
             score.buffer_address(),
         ]
-        + px
-        + py,
+        + (table if table is not None else px + py),
     )
+    if table is not None:
+        writer.defines = [("CORE_TABLE", "1")]
     cc = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
     )
@@ -198,6 +234,7 @@ def router_fused(
         os.environ.get("RMM_SKIP", ""),
         tuple(px),
         tuple(py),
+        tuple(table or ()),
         tuple(_acc(x)),
         tuple(_acc(wk)),
         tuple(_acc(bias)),
@@ -206,5 +243,5 @@ def router_fused(
         tuple(_acc(rank)),
         tuple(_acc(score)),
     )
-    ttnn.generic_op([x, wk, bias, rank, score, w_out, i_out] if dump else [x, wk, bias, w_out, i_out], prog)
-    return (w_out, i_out, rank, score) if dump else (w_out, i_out)
+    io = [x, wk, bias, rank, score, w_out, i_out] if dump else [x, wk, bias, w_out, i_out]
+    return prog, io, ((w_out, i_out, rank, score) if dump else (w_out, i_out))
