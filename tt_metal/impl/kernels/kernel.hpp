@@ -38,7 +38,11 @@
 
 namespace tt::tt_metal {
 
+class BuildEnvManager;
+class Hal;
 class JitBuildOptions;
+struct DeviceBuildEnv;
+struct KernelBuildPlan;
 namespace detail {
 class ProgramImpl;
 }  // namespace detail
@@ -565,7 +569,15 @@ public:
     bool binaries_exist_on_disk(const IDevice* device, const std::string& binary_root) const;
 
     virtual void set_build_options(JitBuildOptions& /*build_options*/) const {}
-    virtual void generate_binaries(IDevice* device, JitBuildOptions& build_options) const = 0;
+    // Builds this kernel's binaries in the device's build environment, from its build_plan().
+    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const;
+    // How this kernel class is built: the sources to generate and the build states of `device_env` to build, in which
+    // grouping (jit_build/build.hpp). Reads no device, so a build can also be made without one (offline compile, a
+    // kernel build queued by a dry run); `build_env_manager` gives the build states' places in `device_env`.
+    virtual KernelBuildPlan build_plan(
+        BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const = 0;
+    // A private copy of this kernel, of its own class, for a kernel build queued by a dry run to read.
+    virtual std::shared_ptr<Kernel> build_snapshot() const = 0;
     virtual void read_binaries(IDevice* device, const std::string& binary_root) = 0;
 
     void register_kernel_elf_paths_with_watcher(IDevice& device, const std::string& binary_root) const;
@@ -684,7 +696,12 @@ protected:
 
     std::vector<std::string> file_paths(const IDevice& device, const std::string& binary_root) const;
 
+    // For build_snapshot(): a copy of `kernel` without what a build does not read (runtime arguments, binaries).
+    template <typename KernelClass>
+    static std::shared_ptr<Kernel> snapshot_of(const KernelClass& kernel);
+
 private:
+    void forget_run_state();
     void register_kernel_with_watcher();
 };
 
@@ -736,7 +753,9 @@ public:
     ~DataMovementKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    KernelBuildPlan build_plan(
+        BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const override;
+    std::shared_ptr<Kernel> build_snapshot() const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -779,7 +798,9 @@ public:
     ~EthernetKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    KernelBuildPlan build_plan(
+        BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const override;
+    std::shared_ptr<Kernel> build_snapshot() const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -819,7 +840,9 @@ public:
     ~DramKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    KernelBuildPlan build_plan(
+        BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const override;
+    std::shared_ptr<Kernel> build_snapshot() const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -872,7 +895,9 @@ public:
     ~DispatchEngineKernel() override = default;
 
     uint32_t get_kernel_processor_type(int index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    KernelBuildPlan build_plan(
+        BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const override;
+    std::shared_ptr<Kernel> build_snapshot() const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -944,7 +969,9 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     void set_build_options(JitBuildOptions& build_options) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    KernelBuildPlan build_plan(
+        BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const override;
+    std::shared_ptr<Kernel> build_snapshot() const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -1044,7 +1071,9 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     std::vector<uint32_t> get_processor_indices_for_binary(int binary_index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    KernelBuildPlan build_plan(
+        BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const override;
+    std::shared_ptr<Kernel> build_snapshot() const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
@@ -1123,7 +1152,9 @@ public:
 
     uint32_t get_kernel_processor_type(int index) const override;
     std::vector<uint32_t> get_processor_indices_for_binary(int binary_index) const override;
-    void generate_binaries(IDevice* device, JitBuildOptions& build_options) const override;
+    KernelBuildPlan build_plan(
+        BuildEnvManager& build_env_manager, const DeviceBuildEnv& device_env, const Hal& hal) const override;
+    std::shared_ptr<Kernel> build_snapshot() const override;
     void read_binaries(IDevice* device, const std::string& binary_root) override;
 
     bool configure(
