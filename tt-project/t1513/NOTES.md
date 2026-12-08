@@ -24,7 +24,7 @@
 - A decode done (107 frames). Encode of frames (rsync to data/t1513/A/frames, fasth3-cpu ffmpeg same x264 flags; d35u08 venv has no imageio_ffmpeg) detached as encA1513 (tt-project/t1513/encA.sh) -> data/t1513/A/A-s44.mp4; "A-s44|..." added to clips1513.lst.
 - Jobs: S 136, SS 140, SA 144 done, SF 149 submitted 15:29 UTC. Next: when encA rc=0 and "loop done": add SS/SA/SF yuv to clips1513.lst (yuv names under data/t1513/out/<arm>/), run post1513.sh (CROPS=1), look, table, stage split per RULE-1513, ROWS note, result.json.
 
-## 2026-12-08 about 12:40 EST (run 5843): table done, answer being written
+## 2026-12-08 17:25 EST (run 5843): table done, answer being written
 - All jobs done (blx04 broker, tree f0920c13c067): O 125 (also B), S 136, SS 140, SA 144, SF 149. Post, crops, look sheets done for every arm and seed.
 - Table: /home/smarton/fasth3/private/mystic-ref/ROWS-1513.txt (and rows/table1513.json), made by
   `TTP_TASK_ID=1513 tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1513/table1513.py /home/smarton/fasth3/data/t1513/A/A-s44-f0-48.mp4`
@@ -37,6 +37,6 @@
 - Served Mystic at 10 s: one pass, 8 full-size Euler forwards (serving's h3.py on github/main: Mystic not on the two-pass list). SDPA alone: 8 x 2.17 = 17.4 s against 14.5 s, +2.9 s a clip.
 - Beside rows (bg1513.sh): background kept and swim of S+SDPA at 4 s are level with S and O on all three seeds.
 - Task 1430 at 10 s says of SDPA alone: flicker +66/+65/+24 % over served on 44/42/43, background kept falls on 42, 43: the 4 s rows do not speak for 10 s.
-- The other 58 frames of A are on yyz2-d35u08 /mnt/raid/smarton/fasth3-t1513/out/A-s44/frames (bridge down since about 11:00 EST); ledger entry 8272 covers that folder.
+- The other 58 frames of A are on yyz2-d35u08 /mnt/raid/smarton/fasth3-t1513/out/A-s44/frames (bridge down when tried in this run, last at 17:25 EST); ledger entry 8272 covers that folder.
   When the bridge is up: `bash tt-project/t1513/encA.sh` (detached), post for A-s44, table with no argument, `ssh yyz2-d35u08 rm -rf /mnt/raid/smarton/fasth3-t1513`, `ttp machines change close 8272`.
 - Next: the one note `ROWS mystic residue`, tp-commit --check, result.json (done, no_push, the follow-up for A's frames and the proposal).
