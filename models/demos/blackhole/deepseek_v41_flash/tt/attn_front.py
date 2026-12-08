@@ -16,6 +16,7 @@ import struct
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import bank_place as BP
+from models.demos.blackhole.deepseek_v41_flash.tt import comb_defer as CD
 from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _acc, _hash
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "attn_front_kernels")
@@ -182,7 +183,7 @@ def attn_front(
     md = x.device()
     args = (x, w1, w2, gamma, qr, kvn, q, stage, eps, ring_tiles, use_ds_init, fp32, x_split, x_mcast, split, x1, T)
     io = [x, w1, w2, gamma, qr, kvn, q] + ([x1] if x1 is not None else [])
-    BP.generic_op(md, io, lambda cores: _program(cores, *args))
+    BP.generic_op(md, *CD.host(md, io, lambda cores: _program(cores, *args)))  # + a deferred mHC comb Sinkhorn
     return qr, kvn, q
 
 

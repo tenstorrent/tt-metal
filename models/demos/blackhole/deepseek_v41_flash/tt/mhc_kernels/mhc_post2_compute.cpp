@@ -147,6 +147,8 @@ void kernel_main() {
     }
     cb_mixes.pop_front(1);
 
+#ifndef DEFER_COMB  // DEFER_COMB: the writer ships the permuted logits (CB_SKIN); the Sinkhorn runs in a later program
+                    // (comb_sk_*.cpp)
     // ---- Sinkhorn on the SFPU: x = exp(min(logits, 80)); the 4x4 normalisations are lane-wise vector arithmetic ----
     CircularBuffer cb_skin(CB_SKIN), cb_comb(CB_COMB);
     cb_skin.wait_front(1);
@@ -170,4 +172,5 @@ void kernel_main() {
     cb_comb.push_back(1);
     tile_regs_release();
     cb_skin.pop_front(1);
+#endif
 }
