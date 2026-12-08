@@ -445,5 +445,30 @@ TEST(MpiResourceCleanupChild, MpiWorldOfTwo) {
     mark_child_ran(*scratch, *world->rank());
 }
 
+// Run these checks on the ranks themselves. The parent checks the job exit and MPI leftovers.
+class DistributedContextWait : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (!std::getenv("OMPI_COMM_WORLD_SIZE")) {
+            GTEST_SKIP() << "requires a two-rank launch";
+        }
+        const auto& world = DistributedContext::get_current_world();
+        ASSERT_EQ(*world->size(), 2);
+        world->barrier();
+        if (*world->rank() == 1) {
+            std::this_thread::sleep_for(std::chrono::seconds{2});
+        }
+    }
+};
+
+TEST_F(DistributedContextWait, LatePeerWithinDeadline) {
+    DistributedContext::get_current_world()->barrier(std::chrono::seconds{5});
+}
+
+TEST_F(DistributedContextWait, NoDeadlineWithMetalOperationTimeout) {
+    ASSERT_STREQ(std::getenv("TT_METAL_OPERATION_TIMEOUT_SECONDS"), "0.2");
+    DistributedContext::get_current_world()->barrier();
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::distributed

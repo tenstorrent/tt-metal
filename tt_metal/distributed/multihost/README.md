@@ -1,0 +1,97 @@
+# Rank-side teardown: what a rank does when it fails or its job stops
+
+This directory's `DistributedContext` owns how a **rank** leaves a job: leave the MPI call it is in and exit with a
+truthful code, through one place (`teardown`). A rank never signals its peers and never talks to the launcher. Ending the job is
+`tt-run-rank`'s, the wrapper every rank runs in under tt-run or a plain `mpirun ... tt-run-rank -- <cmd>` line
+(tt-metal #65121, `tools/scaleout/README_tt_run_rank.md`).
+
+Target stack: Open MPI 5.0.7 (ULFM build), PRRTE 3.0.8, PMIx 5.0.5.
+
+## Who ends the job
+
+Every stop is SIGTERM to every rank on every host through PRRTE job control (PMIx `PMIX_JOB_CTRL_SIGNAL`): each host's
+daemon signals its own ranks, the job is not aborted and no SIGKILL clock starts. It is sent by:
+
+| Who | When |
+|---|---|
+| tt-run | Ctrl-C or SIGTERM at tt-run, `--job-timeout`, or `--launch-timeout` (a rank never starts its program or gets stuck inside TT-Metal's `MPI_Init_thread`) |
+| `tt-run-rank`, the rank's wrapper | its rank failed (wrote `failed <code> <reason>` on the pipe, or exited non-zero without a stop having reached it) or died (SIGKILL, segfault) |
+
+The wrappers of the failed and the stopped ranks hold their exits until every rank has exited, so the launcher never
+kills a rank that is still closing. A rank still running `--stop-grace` seconds (120) after the stop is killed by its
+wrapper. Under tt-run a second Ctrl-C forces the job at once.
+
+## Rank teardown and peer notification
+
+In-tree Metal workloads include [`"tt_run/mpi_rank_control.hpp"`](../../../tools/scaleout/tt_run/mpi_rank_control.hpp)
+for failure reports, STOP and NOTIFY handling, and `PeerExitError`.
+[Rank control](../../../tools/scaleout/tt_run/mpi_rank_control.cpp) implements both ends of the event pipe
+and records the first local failure.
+The TT-Metal [teardown callback](distributed_termination.cpp) owns local cleanup.
+
+| Trigger | Workload action | Coordination |
+|---|---|---|
+| SIGTERM from the launcher or directly to a rank | The native handler wakes the rank's teardown thread. It logs once, ends remaining child processes, and exits with the first local failure code or 143. This runs during application code, an MPI wait, or finalization. | Wrappers distribute the stop and hold their exits while peers finish, subject to the stop grace. An interrupted rank can exit independently of a missing peer. |
+| Peer failure in STOP mode | Each live rank receives SIGTERM. | The failing wrapper reports the original rank, code and reason. |
+| Peer failure in NOTIFY mode | The wrapper writes the exit record and sends SIGUSR1. Pending MPI waits on a communicator containing that peer raise `PeerExitError`. | Surviving ranks can call `revoke_and_shrink()` together. A recovered communicator excludes the departed rank. If the wrapper cannot deliver the event or the workload has no SIGUSR1 handler, that workload receives SIGTERM. |
+
+Teardown skips collective MPI finalization. Device-level graceful close is a separate step.
+A clean rank still enters its usual finalize fence. A job-wide stop can interrupt that fence.
+ULFM can report a peer failure before the wrapper delivers its event. The MPI adapter gives the wrapper
+up to two seconds and otherwise reports the world ranks MPI knows have failed.
+
+- A blocking context operation accepts an optional timeout. For example, C++ callers can use
+  `ctx.barrier(std::chrono::seconds{5})` and Python callers can use `ttnn.distributed_context_barrier(timeout_seconds=5)`.
+  Omitting the argument waits indefinitely. While a call is pending, SIGTERM and peer exit take precedence over the
+  deadline. On expiry, the call reports a rank failure and throws. The Metal runtime's
+  `TT_METAL_OPERATION_TIMEOUT_SECONDS` does not set a context deadline.
+- TT-Metal sends `MPI_INITIALIZATION` checkpoints before and after `MPI_Init_thread`. The launcher guard uses
+  one `--launch-timeout` budget from launch through program startup and pending MPI initialization.
+- On the launcher's SIGTERM the rank exits 143, without `MPI_Finalize`. A SIGTERM that did not come
+  through the wrapper (`kill`, `scancel` of one task) is reported as this rank's failure first, so the wrapper stops the
+  job for it. A rank that exits 0 finalizes normally and starts nothing.
+- No PMIx in the rank: it sees a pipe and a signal.
+
+## C++ checkpoints
+
+For the C++ API, examples, and the difference between a snapshot and a cursor, see the
+[rank control interface](../../../tools/scaleout/tt_run/README.md).
+
+The [workload sender](../../../tools/scaleout/tt_run/mpi_rank_control.cpp), wrapper, and guard share the [JSON report format](../../../tools/scaleout/tt_run/rank_report_json.cpp).
+Python readers can decode a guard report with `RankReport.from_json(frame)`. Dispatch on `code` for a built-in checkpoint such as `MPI_INITIALIZATION`. For
+`APPLICATION_CHECKPOINT`, read `checkpoint_id` and `checkpoint_state`. Older application reports have no ID.
+`rank` and `host` identify the sender. `detail` is optional text for people.
+
+Python launchers can also pass `on_checkpoint` to `ttnn.distributed.ttrun.run_launcher` to receive each
+decoded `RankReport` directly. The callback runs on the guard report reader thread and should return promptly.
+
+```python
+from ttnn.distributed.ttrun import ReportCode, run_launcher
+
+def on_checkpoint(report):
+    if report.code == ReportCode.APPLICATION_CHECKPOINT and report.checkpoint_id == 17:
+        print(report.rank, report.checkpoint_state.name)
+
+run_launcher(mpi_command, cwd, on_checkpoint=on_checkpoint)
+```
+
+During both online rank binding generation and workload execution, the MPI context calls the same API around
+`MPI_Init_thread`. The checkpoint follows this path:
+
+```text
+MPI context → TT_RUN_RANK_FD → local tt-run-rank wrapper → launcher stderr → tt-run → guard stdin
+```
+
+The wrapper adds the rank and host. The guard applies the startup deadline and returns a timeout report to
+`tt-run` if needed. Application milestones are informational. A connected wrapper sends them as discrete PMIx
+events to the guard, which emits their JSON frames on stdout. If PMIx submission is unavailable, the wrapper uses the
+startup checkpoint relay. A successful workload API call acknowledges the write to the local wrapper pipe. Under direct
+`mpirun` with the wrapper, the wrapper still emits checkpoints on stderr. Without a wrapper the reporting call silently returns `false`.
+
+## Tests
+
+the teardown sanity in `tests/tt_metal/distributed/multiprocess/teardown_sanity` and
+`tests/ttnn/distributed/teardown_sanity` (two ranks under tt-run on the CPU, one fault per row, every ending; level 1 on the
+context alone, level 2 around a mock mesh, each from C++ and from Python), `tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-ttmetal` (the same endings with the failing
+rank on a remote host, SC4), and the raw-MPI gate `test_mpi_delivers_proc_failed_ulfm`. The table of endings is in
+`tests/tt_metal/distributed/multiprocess/teardown_sanity/README.md` ("How a job stops").

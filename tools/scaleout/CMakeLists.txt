@@ -371,7 +371,14 @@ if(ENABLE_DISTRIBUTED)
                 src/tt_run_common.cpp
                 tt_run/rank_report_json.cpp
         )
-        target_include_directories(${tool} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        # mpi_rank_control.hpp uses the public DistributedException and strong Rank types.
+        target_include_directories(
+            ${tool}
+            PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}
+                ${Metalium_SOURCE_DIR}/tt_metal/api
+                ${Metalium_SOURCE_DIR}/tt_stl
+        )
         target_link_libraries(
             ${tool}
             PRIVATE
