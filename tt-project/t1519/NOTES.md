@@ -148,3 +148,63 @@ Eye, seed 44: frame 8 of the pair (both sides and both frame-difference panels l
 `X/pairs/diff-s44.mp4` (a faint, flat difference on coloured surfaces only: lamps, skin, the can; no edges, no
 moving structure).
 At 11:21 EST job 161 was running. result.json of run 5680 is a `waiting` hand-off on post1519.rc.
+
+## Run 5738: job 2 done, all rows, controls, eye pass (12:20 to 12:35 EST 12-08)
+
+Job 2 (broker job 161) ended exit 0 at 11:24 EST; `post1519` rc 0. 2 device jobs used of at most 3; no more renders.
+`read1519.sh table` rerun at 12:24 EST (the seed-44 scoring ended just after the first table): `X/ROWS.md` is whole.
+
+Rows, key off / key on (on - off), pan request ex2, 10 s 1344x768, 243 frames:
+
+| seed | picture gain | swim_mean | static_frac | ratio_own | VBench background | subject | imaging | flicker |
+|---|---|---|---|---|---|---|---|---|
+| 44 | 0.9727 | 0.4455 / 0.4685 (+0.0230) | 0.633 / 0.632 (-0.001) | 1.052 | 0.9173 / 0.9201 (+0.0028) | +0.0004 | +0.0008 | -0.0002 |
+| 42 | 0.9739 | 0.3514 / 0.3349 (-0.0165) | 0.644 / 0.636 (-0.008) | 0.953 | 0.9211 / 0.9247 (+0.0036) | -0.0008 | 0.0000 | -0.0004 |
+| 43 | 0.9726 | 0.3893 / 0.3849 (-0.0044) | 0.661 / 0.657 (-0.004) | 0.989 | 0.9348 / 0.9325 (-0.0023) | -0.0001 | +0.0002 | -0.0003 |
+| floor, seed 44, two key-off renders | - | 0.0000 | 0.000 | 1.000 | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+
+Chroma magnitude against the start picture, key off / key on: frame 0 1.025 / 0.997 (s44), 1.024 / 0.997 (s42),
+1.025 / 0.997 (s43); frame 8 1.030 / 1.002, 1.008 / 0.982, 1.008 / 0.981; frame 24 1.003 / 0.975, 0.977 / 0.951,
+1.001 / 0.974; frame 120 1.037 / 1.009, 1.040 / 1.012, 1.034 / 1.006. `2p-s42-w` (first clip after the load)
+reads the same as `2p-s42` on every row. The ramp trim (15bb9b9ec960) did nothing on these clips.
+
+Gain check, all three seeds (`gaincheck1519.py`, detached as gain1519b, rc 0): luma bytes that differ 0;
+gain median 0.97387 (s42), 0.97256 (s43), 0.97272 (s44), min and max within 0.00004; no chroma byte more than
+1 code off the one-gain prediction. Key on is key off with U and V times one constant, nothing else.
+
+Controls for line 1, the same tool on three readings of the same frames (`X/CONTROLS.md`), swim_mean gap /
+static_frac gap:
+- seed 44: export +0.0230 / -0.001; luma of the export alone -0.0062 / +0.012; device frames wrapped lossless
+  (`lossctl1519.sh`, detached as lossctl1519, rc 0) -0.0274 / +0.008
+- seed 42: export -0.0165 / -0.008; luma alone +0.0023 / +0.005; lossless -0.0002 / 0.000
+- seed 43: export -0.0044 / -0.004; luma alone -0.0111 / 0.000; lossless +0.0022 / -0.001
+The gap changes sign with the reading on every seed, on luma that is the same byte for byte. The tool itself
+moves by up to about 0.03 swim_mean and 0.012 static_frac from the export and from chroma read as grey. The
+floor of 0 (byte-equal renders) did not capture that.
+
+Eye pass (frames cut to `X/look/` with `/tmp/look1519.sh`): pairs of seeds 42, 43, 44 at frames 8, 120, 236:
+both colour panels show the same picture, key on a shade less saturated; the two frame-difference panels look
+the same; labels and layout right. `diff-s42` at 120 and 236, `diff-s43` at 8 and 120, `diff-s44` at 120: a
+faint, flat difference on coloured surfaces only (lamps, sea, sand, skin), no edges, no moving structure.
+Crops `pan-s42-f8.png`, `pan-s43-f120.png`: the same sky, roof and trees on both sides. No swim, pulse or
+colour step in key on that key off does not have.
+
+## Verdict
+
+PAN: misses line 1 (background stability against the floor, by the letter: the floor came out 0, key on reads
+swim_mean +0.0230 on seed 44 and static_frac lower by 0.001, 0.008 and 0.004 on seeds 44, 42 and 43). Lines 2
+(VBench background +0.0028, +0.0036, -0.0023, limit -0.005) and 3 (eye) hold on all three seeds.
+
+What the miss is: the measure, not the picture. Luma is byte-identical, the chroma change is one constant
+gain of 0.973, and the stability gap changes sign with how the same frames are read (seed 44: +0.0230 on the
+export, -0.0274 on the lossless frames). The gain does not make the pan background worse. Task 1487's -0.0098
+VBench background on its seed-44 pan clip is not reproduced on device renders of the landed head (+0.0028).
+
+Smallest change named for the miss, not built: none in ltx-rt. One commit to `tt-project/t990/bgstab.py`, an
+option that reads the Y plane of lossless frames instead of grey made from a lossy export's BGR; a revert
+undoes it. On that reading key on and key off are the same input, so line 1's gap is 0. If the gain is to go
+anyway: the default of `MINIMAX_H3_CHROMA_PICTURE_REF` off in `models/tt_dit/pipelines/minimax_h3/policy.py`,
+one line, which gives back frame 0 at 1.025 of the start picture's chroma; not my pick.
+
+Clean-up: `/home/smarton/fasth3/data/t1519` removed, ledger entry 8213 closed. The six pair clips' device
+frames stay lossless in `X/control/*-lossless.mp4`.
