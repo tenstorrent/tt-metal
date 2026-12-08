@@ -4,17 +4,13 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <optional>
-#include <vector>
 
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
-#include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "groupnorm_device_operation_types.hpp"
 #include "groupnorm_planner.hpp"
 
@@ -25,57 +21,24 @@ namespace ttnn::operations::normalization::group_norm {
 uint64_t l1_budget_before_output(const Tensor& input, const std::optional<Tensor>& output);
 
 // The plan inputs of a call (tensor geometry, formats, attributes, the entry's L1 budget). Shared by
-// compute_program_hash, validation and create_descriptor.
+// compute_program_hash, validation and create_program_artifacts.
 planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInputs& t);
 
 // One program for every variant (interleaved DRAM / L1, block / height sharded, TILE / RM).
-//   create_descriptor  cache miss: looks the plan up (solve_plan), builds the work list, CBs, kernels, semaphores and
-//                      the stats Mcast. Every program of the cache entry comes from it; the cache hit is the mesh
-//                      workload factory's below.
+//   create_program_artifacts   cache miss: looks the plan up (solve_plan), builds the work list, dataflow buffers,
+//                              kernels, the gather semaphore and the stats Mcast. The shard-backed input / output
+//                              buffers borrow the call's tensors, so a hit needs no buffer re-pointing.
+//   override_runtime_arguments cache hit: the call's tensors (all of them: the custom path does not refresh bindings)
+//                              and the compute kernels' common eps_bits. The key pins every other argument.
 struct GroupNormProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const GroupNormParams& attrs, const GroupNormInputs& t, Tensor& output);
-};
 
-// The cache entry: one program per mesh range from create_descriptor (the program does not depend on the
-// coordinate), with what a hit writes found once at creation.
-//   create_mesh_workload       cache miss: builds each range's program and keeps every placed core's runtime-argument
-//                              objects (by role: reader, writer, compute) and its shard-backed CB handles.
-//   override_runtime_arguments cache hit: writes the call's values into every program, unconditionally: the reader
-//                              IN / GAMMA / BETA / OUT_ADDR and writer OUT_ADDR slots, compute EPS_BITS, and the
-//                              shard-backed CBs re-pointed at the call's buffers. The key pins every other slot.
-struct GroupNormMeshWorkloadFactory {
-    using descriptor_factory_t = GroupNormProgramFactory;
-
-    // Every value a hit writes.
-    struct HitValues {
-        uint32_t in_addr = 0;
-        uint32_t gamma_addr = 0;
-        uint32_t beta_addr = 0;
-        uint32_t out_addr = 0;
-        uint32_t eps_bits = 0;
-    };
-
-    struct shared_variables_t {
-        // Every placed core's per-core args, by role. The argument objects, never their data(): dispatch may
-        // relocate the payload.
-        std::vector<std::reference_wrapper<tt::tt_metal::RuntimeArgsData>> reader_args;
-        std::vector<std::reference_wrapper<tt::tt_metal::RuntimeArgsData>> writer_args;
-        std::vector<std::reference_wrapper<tt::tt_metal::RuntimeArgsData>> compute_args;
-        // The shard-backed CBs (sharded variants only): over the input's shard and over the output's.
-        std::optional<tt::tt_metal::CBHandle> input_cb;
-        std::optional<tt::tt_metal::CBHandle> output_cb;
-    };
-    using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
-
-    static cached_mesh_workload_t create_mesh_workload(
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const GroupNormParams& attrs,
-        const ttnn::MeshCoordinateRangeSet& tensor_coords,
         const GroupNormInputs& t,
-        Tensor& output);
-
-    static void override_runtime_arguments(
-        cached_mesh_workload_t& cached, const GroupNormParams& attrs, const GroupNormInputs& t, Tensor& output);
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
 }  // namespace ttnn::operations::normalization::group_norm

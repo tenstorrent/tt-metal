@@ -14,8 +14,8 @@ namespace ttnn::operations::normalization::group_norm {
 
 struct GroupNormParams {
     uint32_t num_groups = 1;
-    // Left out of the program key: it reaches compute as the per-core EPS_BITS slot (fp32 bits of the double), which
-    // override_runtime_arguments rewrites.
+    // Left out of the program key: it reaches compute as the common runtime arg eps_bits (fp32 bits of the double),
+    // which override_runtime_arguments rewrites.
     double eps = 1e-5;
     bool in_place = false;
     // The resolved output memory config: the input's own when sharded, else DRAM or L1 interleaved.

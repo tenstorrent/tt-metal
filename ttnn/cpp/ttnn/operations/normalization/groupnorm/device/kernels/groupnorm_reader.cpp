@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// group_norm reader (NCRISC; NoC0, NoC1 on the DRAM odd-column cores: program descriptor "NoC pairing").
+// group_norm reader (NCRISC; NoC0, NoC1 on the DRAM odd-column cores: the program factory's "NoC pairing").
 //
 // Once per kernel, after block 0's last pass-1 push: group map and the affine map ring zeroed by NoC writes (one
 // tile from MEM_ZEROS, then whole-tile self-copies of it), then the map's one-hot halfword stores. On unit roots,
@@ -54,14 +54,13 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "vendor/gn_perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/groupnorm_args.hpp"
 
 namespace {
 namespace gn_args = ::groupnorm_kernel_args;
-namespace reader_ct = gn_args::reader_ct;
-namespace reader_rt = gn_args::reader_rt;
 constexpr uint32_t cb_input_rm = gn_args::cb::INPUT_RM;
 constexpr uint32_t cb_input_tiles = gn_args::cb::INPUT_TILES;  // input ring, pass-1 view (alias group A)
 constexpr uint32_t cb_input_keep = gn_args::cb::INPUT_KEEP;    // input ring, pass-2 view (pushed in lockstep)
@@ -190,48 +189,43 @@ FORCE_INLINE void copy_run(volatile tt_l1_ptr uint32_t* d, volatile tt_l1_ptr ui
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t W = get_compile_time_arg_val(reader_ct::W);                // Wt_core: channel tiles per block
-    constexpr uint32_t CHUNK_HT = get_compile_time_arg_val(reader_ct::CHUNK_HT);  // h: tile rows per chunk
-    constexpr bool IS_RM = get_compile_time_arg_val(reader_ct::IS_RM) != 0;
-    constexpr bool HAS_GAMMA = get_compile_time_arg_val(reader_ct::HAS_GAMMA) != 0;
-    constexpr bool HAS_BETA = get_compile_time_arg_val(reader_ct::HAS_BETA) != 0;
+    constexpr uint32_t W = get_arg(args::w);                // Wt_core: channel tiles per block
+    constexpr uint32_t CHUNK_HT = get_arg(args::chunk_ht);  // h: tile rows per chunk
+    constexpr bool IS_RM = get_arg(args::is_rm) != 0;
+    constexpr bool HAS_GAMMA = get_arg(args::has_gamma) != 0;
+    constexpr bool HAS_BETA = get_arg(args::has_beta) != 0;
     // Beta without gamma: no gamma tensor; the gamma map holds 1.0 where a gamma value would go (args header).
-    constexpr bool GAMMA_ONE = get_compile_time_arg_val(reader_ct::HAS_GAMMA) == gn_args::GAMMA_ONES;
+    constexpr bool GAMMA_ONE = get_arg(args::has_gamma) == gn_args::GAMMA_ONES;
     static_assert(!GAMMA_ONE || HAS_BETA, "a unit gamma map is only built for beta without gamma");
-    // CT arg reader_ct::R: the gather tile rows (compute / writer only).
-    constexpr uint32_t CG = get_compile_time_arg_val(reader_ct::CG);
-    constexpr uint32_t WT_TOTAL = get_compile_time_arg_val(reader_ct::WT_TOTAL);
-    constexpr uint32_t HT = get_compile_time_arg_val(reader_ct::HT);
-    constexpr uint32_t GX = get_compile_time_arg_val(reader_ct::GX);
-    constexpr uint32_t IN_PAGE_BYTES = get_compile_time_arg_val(reader_ct::IN_PAGE_BYTES);
-    constexpr uint32_t P =
-        get_compile_time_arg_val(reader_ct::MAP_PERIOD);  // channels per slice (sharded: shard width)
-    constexpr bool SHARDED = get_compile_time_arg_val(reader_ct::SHARDED) != 0;
+    // CT arg r: the gather tile rows (compute / writer only).
+    constexpr uint32_t CG = get_arg(args::cg);
+    constexpr uint32_t WT_TOTAL = get_arg(args::wt_total);
+    constexpr uint32_t HT = get_arg(args::ht);
+    constexpr uint32_t GX = get_arg(args::gx);
+    constexpr uint32_t IN_PAGE_BYTES = get_arg(args::in_page_bytes);
+    constexpr uint32_t P = get_arg(args::map_period);  // channels per slice (sharded: shard width)
+    constexpr bool SHARDED = get_arg(args::sharded) != 0;
     // Sharded RM: partial / image-mixed tile rows are staged here (k-filled) for compute to tilize.
-    constexpr bool HAS_STAGE = get_compile_time_arg_val(reader_ct::HAS_STAGE) != 0;
+    constexpr bool HAS_STAGE = get_arg(args::has_stage) != 0;
     // Sharded, fully resident: the shard's pieces are walked once (no pass-2 re-read credits).
-    constexpr bool OPS = get_compile_time_arg_val(reader_ct::OPS) != 0;
+    constexpr bool OPS = get_arg(args::ops_path) != 0;
     // Formats: the input's tile bytes, gamma / beta's element bytes, layout and page bytes.
-    constexpr uint32_t IN_TILE_BYTES = get_compile_time_arg_val(reader_ct::IN_TILE_BYTES);
-    constexpr uint32_t AFF_ELEM = get_compile_time_arg_val(reader_ct::AFF_ELEM);
-    constexpr bool AFF_TILE = get_compile_time_arg_val(reader_ct::AFF_TILE) != 0;
-    constexpr uint32_t AFF_PAGE_BYTES = get_compile_time_arg_val(reader_ct::AFF_PAGE_BYTES);
+    constexpr uint32_t IN_TILE_BYTES = get_arg(args::in_tile_bytes);
+    constexpr uint32_t AFF_ELEM = get_arg(args::aff_elem);
+    constexpr bool AFF_TILE = get_arg(args::aff_tile) != 0;
+    constexpr uint32_t AFF_PAGE_BYTES = get_arg(args::aff_page_bytes);
     // An image's true row count (RM stick paging). HT = ceil(HW / 32) tile rows per image.
-    constexpr uint32_t HW = get_compile_time_arg_val(reader_ct::HW);
+    constexpr uint32_t HW = get_arg(args::hw);
     // c_non_aligned, interleaved: valid channels of the last column slice (P when C % 32 == 0). That
     // slice is partial: VC_LAST channels (whole groups) in ceil(VC_LAST / 32) tiles. Only those are read and written;
     // its pad lanes (RM: never read; TILE: unspecified padding) are lane-masked by compute after the column collapse.
-    constexpr uint32_t VC_LAST = get_compile_time_arg_val(reader_ct::VC_LAST);
+    constexpr uint32_t VC_LAST = get_arg(args::vc_last);
     // bfloat8_b input (TILE, interleaved) / gamma / beta (TILE). Their staged row-0 values (the pilot k,
     // the affine maps' source) are decoded to bf16; the k-fill writes the pad rows in the input's shared-exponent form.
-    constexpr bool IN_BFP8 = get_compile_time_arg_val(reader_ct::IN_BFP8) != 0;
-    constexpr bool AFF_BFP8 = get_compile_time_arg_val(reader_ct::AFF_BFP8) != 0;
-    constexpr auto in_args = TensorAccessorArgs<reader_ct::COUNT>();
-    constexpr auto gamma_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
-    constexpr auto beta_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
+    constexpr bool IN_BFP8 = get_arg(args::in_bfp8) != 0;
+    constexpr bool AFF_BFP8 = get_arg(args::aff_bfp8) != 0;
     // The output (written for this RISC's pass-2 share; DRAM interleaved only).
-    constexpr uint32_t OUT_PAGE_BYTES = get_compile_time_arg_val(beta_args.next_compile_time_args_offset());
-    constexpr auto out_args = TensorAccessorArgs<beta_args.next_compile_time_args_offset() + 1>();
+    constexpr uint32_t OUT_PAGE_BYTES = get_arg(args::out_page_bytes);
 
     // Input element bytes (bf16 2, Float32 4; bfloat8_b: its 1-byte mantissa, the exponents sit in the tile header).
     constexpr uint32_t IN_ELEM = IN_BFP8 ? 1 : IN_TILE_BYTES / 1024;
@@ -241,7 +235,7 @@ void kernel_main() {
     // overflows fp32 for |x| past ~1e20. The root unpacks k to DEST whole: mean = mean' + k feeds b' of the folded
     // normalize, which a Float32 block takes when its pilot sits far from its group mean (compute centred_gate).
     // Without the SFPU shift (a Float32 plan whose Float32 pilot rows miss L1), k is bf16.
-    constexpr bool F32_IN = get_compile_time_arg_val(reader_ct::SFPU_SHIFT) != 0;
+    constexpr bool F32_IN = get_arg(args::sfpu_shift) != 0;
     static_assert(!F32_IN || (!IN_BFP8 && IN_ELEM == 4), "the SFPU shift runs on Float32 input only");
     constexpr uint32_t IN_HDR_BYTES = IN_BFP8 ? BFP8_EXP_BYTES : 0;  // ahead of face 0's elements
     constexpr uint32_t IN_FACE_BYTES = IN_BFP8 ? BFP8_FACE_BYTES : IN_TILE_BYTES / 4;
@@ -285,39 +279,35 @@ void kernel_main() {
     // TILE: row 0 of faces 0 / 1 of each of the slice's W channel tiles, 64 B each (+ bfloat8_b's exponents).
     constexpr uint32_t AFFINE_STAGE_BYTES = gn_args::affine_stage_bytes(AFF_TILE, W, AFF_TILE_STAGE, P, AFF_ELEM);
 
-    const uint32_t in_addr = get_arg_val<uint32_t>(reader_rt::IN_ADDR);
-    const uint32_t gamma_addr = get_arg_val<uint32_t>(reader_rt::GAMMA_ADDR);
-    const uint32_t beta_addr = get_arg_val<uint32_t>(reader_rt::BETA_ADDR);
-    const uint32_t unit_start = get_arg_val<uint32_t>(reader_rt::UNIT_START);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(reader_rt::NUM_BLOCKS);
-    const uint32_t row_start = get_arg_val<uint32_t>(reader_rt::ROW_START);
-    const uint32_t rows_core = get_arg_val<uint32_t>(reader_rt::ROWS_CORE);
-    const uint32_t resident_chunks = get_arg_val<uint32_t>(reader_rt::RESIDENT_CHUNKS);
-    const uint32_t is_root = get_arg_val<uint32_t>(reader_rt::IS_ROOT);
-    // The unit root (virtual). Unused here (the pilot sources carry their own coordinates); kept
-    // so the reader / writer RT layouts stay aligned.
-    [[maybe_unused]] const uint32_t root_x = get_arg_val<uint32_t>(reader_rt::ROOT_X);
-    [[maybe_unused]] const uint32_t root_y = get_arg_val<uint32_t>(reader_rt::ROOT_Y);
-    const uint32_t out_addr = get_arg_val<uint32_t>(reader_rt::OUT_ADDR);
+    const uint32_t in_addr = gn_args::tensor_base_address(tensor::in);
+    const uint32_t unit_start = get_arg(args::unit_start);
+    const uint32_t num_blocks = get_arg(args::num_blocks);
+    const uint32_t row_start = get_arg(args::row_start);
+    const uint32_t rows_core = get_arg(args::rows_core);
+    const uint32_t resident_chunks = get_arg(args::resident_chunks);
+    const uint32_t is_root = get_arg(args::is_root);
     // Sharded slice geometry (interleaved: derived per block below). Lanes count the statistic unit's groups.
-    const uint32_t sh_xs = get_arg_val<uint32_t>(reader_rt::XS);       // first channel of the slice
-    const uint32_t sh_vc = get_arg_val<uint32_t>(reader_rt::VC);       // its valid channels (padded last column: < P)
-    const uint32_t sh_l0 = get_arg_val<uint32_t>(reader_rt::L0);       // group lane of the first channel
-    const uint32_t sh_off0 = get_arg_val<uint32_t>(reader_rt::OFF0);   // its offset inside that group
-    const uint32_t g_unit = get_arg_val<uint32_t>(reader_rt::G_UNIT);  // group lanes of the unit
-    const uint32_t rm_credit_pages = get_arg_val<uint32_t>(reader_rt::RM_CREDIT_PAGES);
+    const uint32_t sh_xs = get_arg(args::xs);       // first channel of the slice
+    const uint32_t sh_vc = get_arg(args::vc);       // its valid channels (padded last column: < P)
+    const uint32_t sh_l0 = get_arg(args::l0);       // group lane of the first channel
+    const uint32_t sh_off0 = get_arg(args::off0);   // its offset inside that group
+    const uint32_t g_unit = get_arg(args::g_unit);  // group lanes of the unit
+    const uint32_t rm_credit_pages = get_arg(args::rm_credit_pages);
     // The unit's core columns: the band-first core of each (pilot sources), virtual (x, y) pairs. A
     // COL_MAJOR / HEIGHT_SHARDED grid places them off the root's physical row, so each carries its own y.
-    const uint32_t n_cols = get_arg_val<uint32_t>(reader_rt::N_COLS);
-    const uint32_t cols_arg = reader_rt::COUNT;
-    const uint32_t n_staged_arg = cols_arg + gn_args::PILOT_CORE_WORDS * n_cols;
-    const uint32_t n_staged = get_arg_val<uint32_t>(n_staged_arg);  // RM staged rows: (shard stick, position, sticks)
-    const uint32_t staged_arg = n_staged_arg + 1;
+    const uint32_t n_cols = get_arg(args::n_cols);
+    [[maybe_unused]] const auto pilot_cores = get_arg(args::pilot_cores);  // n_cols (x, y) pairs
+    const uint32_t n_staged = get_arg(args::n_staged);  // RM staged rows: (shard stick, position, sticks)
+    [[maybe_unused]] const auto staged_rows = get_arg(args::staged_rows);
 
-    const auto in_acc = TensorAccessor(in_args, in_addr, IN_PAGE_BYTES);
-    [[maybe_unused]] const auto out_acc = TensorAccessor(out_args, out_addr, OUT_PAGE_BYTES);
-    [[maybe_unused]] const auto gamma_acc = TensorAccessor(gamma_args, gamma_addr, AFF_PAGE_BYTES);
-    [[maybe_unused]] const auto beta_acc = TensorAccessor(beta_args, beta_addr, AFF_PAGE_BYTES);
+    // The page sizes are the buffers' own (the tensor bindings' aligned page size can differ). Gamma / beta bind
+    // only when given.
+    const auto in_acc = gn_args::tensor_accessor_of(tensor::in, IN_PAGE_BYTES);
+    [[maybe_unused]] const auto out_acc = gn_args::tensor_accessor_of(tensor::out, OUT_PAGE_BYTES);
+    [[maybe_unused]] const auto gamma_acc =
+        gn_args::tensor_accessor_of(*tensor::get_token_if_present<"gamma">(), AFF_PAGE_BYTES);
+    [[maybe_unused]] const auto beta_acc =
+        gn_args::tensor_accessor_of(*tensor::get_token_if_present<"beta">(), AFF_PAGE_BYTES);
 
     const uint32_t num_chunks = (rows_core + CHUNK_HT - 1) / CHUNK_HT;
     const uint32_t K = resident_chunks < num_chunks ? resident_chunks : num_chunks;
@@ -646,8 +636,8 @@ void kernel_main() {
                     }
                     const uint32_t b0 = (kv[lc] * IN_ELEM) & ~15u;
                     const uint32_t b1 = (kv[l - 1] * IN_ELEM + IN_ELEM + 15) & ~15u;
-                    const uint32_t src_x = get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col);
-                    const uint32_t src_y = get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col + 1);
+                    const uint32_t src_x = pilot_cores[gn_args::PILOT_CORE_WORDS * col];
+                    const uint32_t src_y = pilot_cores[gn_args::PILOT_CORE_WORDS * col + 1];
                     noc_async_read(get_noc_addr(src_x, src_y, in_addr + b0), staging + pos, b1 - b0);
                     for (uint32_t j = lc; j < l; ++j) {
                         kv[j] = (pos + kv[j] * IN_ELEM - b0) >> 1;
@@ -668,8 +658,8 @@ void kernel_main() {
                     if (col != state_col) {
                         noc_async_read_one_packet_set_state(
                             get_noc_addr(
-                                get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col),
-                                get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col + 1),
+                                pilot_cores[gn_args::PILOT_CORE_WORDS * col],
+                                pilot_cores[gn_args::PILOT_CORE_WORDS * col + 1],
                                 in_addr),
                             PILOT_SLOT_BYTES);
                         state_col = col;
@@ -703,8 +693,8 @@ void kernel_main() {
                     if (col != state_col) {
                         noc_async_read_one_packet_set_state(
                             get_noc_addr(
-                                get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col),
-                                get_arg_val<uint32_t>(cols_arg + gn_args::PILOT_CORE_WORDS * col + 1),
+                                pilot_cores[gn_args::PILOT_CORE_WORDS * col],
+                                pilot_cores[gn_args::PILOT_CORE_WORDS * col + 1],
                                 in_addr),
                             PILOT_SLOT_BYTES);
                         state_col = col;
@@ -791,10 +781,10 @@ void kernel_main() {
                 noc_async_write_barrier();
             }
             for (uint32_t i = 0; i < n_staged; ++i) {
-                const uint32_t row_arg = staged_arg + gn_args::STAGED_ROW_WORDS * i;
-                const uint32_t src = get_arg_val<uint32_t>(row_arg) * STICK;
-                const uint32_t pos = get_arg_val<uint32_t>(row_arg + 1) * STICK;
-                const uint32_t len = get_arg_val<uint32_t>(row_arg + 2) * STICK;
+                const uint32_t row = gn_args::STAGED_ROW_WORDS * i;
+                const uint32_t src = staged_rows[row] * STICK;
+                const uint32_t pos = staged_rows[row + 1] * STICK;
+                const uint32_t len = staged_rows[row + 2] * STICK;
                 const uint32_t dst = stage_base + i * TR_BYTES;
                 if (pos > 0) {
                     noc_async_write(tmpl, get_noc_addr(dst), pos);
