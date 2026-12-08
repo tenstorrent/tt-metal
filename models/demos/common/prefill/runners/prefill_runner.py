@@ -888,17 +888,15 @@ def _forward_shutdown(
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.create_mesh_mapper(dev, D2D_MAPPER_CONFIG),
         )
-    # The extra segments go as their own backings: the receiver reads no segment of the SHUTDOWN sentinel (it frees
-    # them and exits, run_request_loop), the send op takes an input with the backing's spec (it is one) and copies it
-    # page for page onto itself, and no tensor is built, which zeros_like cannot do for an FP8_E4M3 tail (the
-    # scaled-FP8 KV record). The backings belong to the service, so only the dummy is freed.
-    extras = d2d_out.get_backing_tensors()[1:]
+    # The receiver reads no segment of the SHUTDOWN sentinel (it frees them and exits, run_request_loop), so each extra
+    # segment goes as an unfilled tensor of its backing's spec: the send op takes exactly that spec and a buffer of its
+    # own (not the backing), and zeros_like cannot fill an FP8_E4M3 tail (the scaled-FP8 KV record).
+    extras = [ttnn.allocate_tensor_on_device(b.spec, dev) for b in d2d_out.get_backing_tensors()[1:]]
     sentinel = {
         **_meta_from_words(sentinel_words(SHUTDOWN_METADATA_WORD, FORWARD_CHUNKS)),
         "provided_levels": _no_provided_levels(),
     }
-    _d2d_send(d2d_out, [dummy, *extras], rank, sentinel, deallocate=False)
-    ttnn.deallocate(dummy)
+    _d2d_send(d2d_out, [dummy, *extras], rank, sentinel)
     d2d_out.release_fabric_links()
     logger.info(f"[pp rank {rank}] forwarded SHUTDOWN sentinel to rank {rank + 1}")
 
