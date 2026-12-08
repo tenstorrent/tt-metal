@@ -12,7 +12,7 @@ cmake --build build --target fabric_unit_tests
 ```
 
 The launcher runs `$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests`, so `TT_METAL_HOME` must be set and
-`build` must point at the tree you built.
+`build` must point at the tree you built. `tt-run` must be on `PATH` (the tt-metal Python environment).
 
 Running the binary directly (without `tt-run`) skips every `InterDomain.*` case with "needs two MPI sub-contexts".
 gtest counts a skip as a pass, so a direct run proves nothing.

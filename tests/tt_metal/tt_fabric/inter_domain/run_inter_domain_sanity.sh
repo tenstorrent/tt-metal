@@ -109,10 +109,9 @@ if [[ -n $HOSTS ]]; then
     done > "$OUT/rankfile"
 fi
 
-if command -v tt-run >/dev/null 2>&1; then
-    ttrun=(tt-run)
-else
-    ttrun=(python3 "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py")
+if ! command -v tt-run >/dev/null 2>&1; then
+    echo "tt-run not found: activate the tt-metal Python environment" >&2
+    exit 2
 fi
 
 mpi_args="--oversubscribe"
@@ -162,7 +161,7 @@ cleanup() {
 }
 trap cleanup INT TERM
 
-"${ttrun[@]}" "${cmd[@]}" > "$OUT/ttrun.log" 2>&1 &
+tt-run "${cmd[@]}" > "$OUT/ttrun.log" 2>&1 &
 job_pid=$!
 
 if (( TIMEOUT > 30 && ${#dev_flags[@]} > 0 )); then
