@@ -1,17 +1,23 @@
 #!/bin/bash
 # job1498.sh <commit> <budget s, at most 570>|check <plan>
-# One blx04 broker job of task 1498, two processes (MINIMAX_H3_TO_OUT_ROW_PARALLEL is read when the transformer is
-# built): the SET arm as a block (run1498.sh label flashrp1, key = 1), then the UNSET arm (flashun1, key not in the
-# environment), the same plan from the same noise. A clip whose mp4 exists is skipped, and an arm whose timed clips are
-# all kept starts no process, so a second job renders only what is left.
-# exit: 0 both arms kept, 7 stopped by the clock or a signal (resumable), 6 a test failed, 2/3 bad input.
+# One blx04 broker job of task 1498, three processes as blocks (MINIMAX_H3_TO_OUT_ROW_PARALLEL is read when the
+# transformer is built, so each switch of the key costs a pipeline load and a warm clip, about 100 s; the coordinator's
+# update of 03:06 PST 12-08 asks for base and arm interleaved, and three blocks are what one 600 s job holds):
+#   flashun1  base, the key not in the environment
+#   flashrp1  arm,  key = 1
+#   flashun2  base again (as far as the clock allows; it brackets the arm against a drift of the host)
+# The same plan from the same noise in each. A clip whose mp4 exists is skipped and a block whose timed clips are all
+# kept starts no process, so a job after a preempt renders only what is left. Host load (uptime) at start and end.
+# exit: 0 the first two blocks kept (the third as far as it got), 7 stopped by the clock or a signal before that
+# (resumable), 6 a test failed, 2/3 bad input.
 set -o pipefail
 SHA=${1:?commit}; BUDGET=${2:-570}; PLAN=${3:?plan}
 START=$(date +%s); D=/home/smarton/fasth3/tt-metal/tt-project/t1498; Q=/home/smarton/fasth3/data/t1498
 if [ "$BUDGET" = check ]; then
-  rc=0; for l in flashrp1 flashun1; do bash $D/run1498.sh $SHA $l check "$PLAN" - || rc=$?; done; exit $rc
+  rc=0; for l in flashun1 flashrp1 flashun2; do bash $D/run1498.sh $SHA $l check "$PLAN" - || rc=$?; done; exit $rc
 fi
 [ "$BUDGET" -le 570 ] || { echo "T1205_INPUT budget $BUDGET over 570"; exit 2; }
+up() { echo "T1498 uptime $1: $(uptime | sed 's/^ *//')"; echo "${TT_DEVICE_MCP_JOB_TAG%%-*} $1 $(date +%s) $(cut -d' ' -f1-3 /proc/loadavg)" >> $Q/out/uptime.txt; }
 kept() {  # every timed clip of the plan has its mp4 under the label
   local l=$1 t
   for t in $(echo "$PLAN" | tr ',' ' '); do
@@ -20,18 +26,24 @@ kept() {  # every timed clip of the plan has its mp4 under the label
   done
   return 0
 }
+mkdir -p $Q/out; up start
 rc=0
-if kept flashrp1; then echo "T1498 arm SET (flashrp1): kept already"; else
-  b=$BUDGET; kept flashun1 || b=$((BUDGET - 250))  # leave the UNSET arm 250 s of this job
-  bash $D/run1498.sh $SHA flashrp1 $b "$PLAN" -; r=$?
-  case $r in 0) ;; 7) rc=7 ;; *) echo "T1498 arm SET rc=$r: the job stops"; exit $r ;; esac
-fi
-if kept flashun1; then echo "T1498 arm UNSET (flashun1): kept already"; else
+for l in flashun1 flashrp1; do
+  if kept $l; then echo "T1498 block $l: kept already"; continue; fi
   left=$((START + BUDGET - $(date +%s)))
-  if [ $left -lt 200 ]; then echo "T1498 $left s left before the UNSET arm: resumable"; rc=7; else
-    bash $D/run1498.sh $SHA flashun1 $left "$PLAN" -; r=$?
-    case $r in 0) ;; 7) rc=7 ;; *) echo "T1498 arm UNSET rc=$r"; exit $r ;; esac
+  if [ $left -lt 190 ]; then echo "T1498 $left s left before block $l: resumable"; rc=7; break; fi
+  bash $D/run1498.sh $SHA $l $left "$PLAN" -; r=$?
+  case $r in 0) ;; 7) rc=7; break ;; *) echo "T1498 block $l rc=$r: the job stops"; up end; exit $r ;; esac
+done
+if [ $rc = 0 ]; then
+  echo "T1498 base and arm blocks kept"
+  if kept flashun2; then echo "T1498 block flashun2: kept already"; else
+    left=$((START + BUDGET - $(date +%s)))
+    if [ $left -lt 190 ]; then echo "T1498 $left s left: no second base block in this job"; else
+      bash $D/run1498.sh $SHA flashun2 $left "$PLAN" -; r=$?
+      case $r in 0) echo "T1498 second base block kept" ;; 7) echo "T1498 second base block stopped by the clock, kept as far as it got" ;; *) echo "T1498 block flashun2 rc=$r"; rc=$r ;; esac
+    fi
   fi
 fi
-[ $rc != 0 ] || echo "T1498 both arms kept"
+up end
 exit $rc

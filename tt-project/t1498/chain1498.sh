@@ -1,9 +1,10 @@
 #!/bin/bash
 # chain1498.sh <commit>
 # Task 1498's chain, from t1498/chain1498.sh (its helpers and its one-arm loop, here once): one blx04 broker job in the
-# line at a time, `job1498.sh <commit> 570 <plan>` (600 s, preemptable, through blx04-submit.sh and chain_job): the SET
-# arm (MINIMAX_H3_TO_OUT_ROW_PARALLEL=1, label flashrp1) as a block, then the UNSET arm (flashun1), each a warm clip
-# and three timed calls of the Flash 10 s first + last clip of seed 44 from the same noise.
+# line at a time, `job1498.sh <commit> 570 <plan>` (600 s, preemptable, through blx04-submit.sh and chain_job): three
+# blocks, base (key unset, label flashun1), arm (MINIMAX_H3_TO_OUT_ROW_PARALLEL=1, flashrp1), base again (flashun2, as
+# far as the clock allows), each a warm clip and three timed calls of the Flash 10 s first + last clip of seed 44 from
+# the same noise.
 # The commit needs its tree copy first (mktree1498.sh <commit>). A job that kept only part of its plan (exit 7), or
 # that a preempt or a kill ended, is followed by one more that renders the rest (the driver skips kept clips), up to 3
 # jobs. A job cancelled or expired in the queue never started and is no try. A device fault after one of our jobs
@@ -35,7 +36,7 @@ FAIL=0; STOP=0; nostart=0; FAULTS='fell off the PCIe bus|did NOT come back|did N
 ENDED=0; trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; [ $rc != 0 ] || [ $ENDED = 1 ] || rc=75; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 say() { echo "$* $(now)" >> $D/$N.results; }
-state() { echo "$(ls $R/out/flashrp1/*.json 2>/dev/null | grep -c . || true) clips kept under flashrp1 (SET), $(ls $R/out/flashun1/*.json 2>/dev/null | grep -c . || true) under flashun1 (UNSET)"; }
+state() { echo "clips kept: $(ls $R/out/flashun1/*.json 2>/dev/null | grep -c . || true) under flashun1 (base), $(ls $R/out/flashrp1/*.json 2>/dev/null | grep -c . || true) under flashrp1 (arm), $(ls $R/out/flashun2/*.json 2>/dev/null | grep -c . || true) under flashun2 (base again)"; }
 ran() { sort -u $D/$N.$A.ran 2>/dev/null | grep -c . || true; }
 ran_all() { cat $D/$N.*.ran 2>/dev/null | sort -u | grep -c . || true; }
 device_fault_after() {
@@ -107,7 +108,7 @@ arm() {
       say "device fault after our job $CHAIN_JOB_ID: chain stopped, no retry"
       AFAIL=99; STOP=1; return 0
     fi
-    why=; for l in flashrp1 flashun1; do [ ! -s $R/out/$l/stopped ] || why="$why ($l: $(head -c 200 $R/out/$l/stopped | tr '\n' ' '))"; done
+    why=; for l in flashun1 flashrp1 flashun2; do [ ! -s $R/out/$l/stopped ] || why="$why ($l: $(head -c 200 $R/out/$l/stopped | tr '\n' ' '))"; done
     if [ $new = 1 ]; then
       say "$A.$k job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc box=blx04: $(state)$why"
       ttp note "task #1498 $A: blx04 job $CHAIN_JOB_ID ($LABEL) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)$why" >> $D/$N.log 2>&1 || true
@@ -134,7 +135,7 @@ while read -r a sha label plan what <&3; do
   arm $a $sha $label $plan "$what"
   SUMMARY="$SUMMARY $a=$AFAIL"; [ $AFAIL = 0 ] || FAIL=$AFAIL
 done 3<<EOF
-rpun $HEAD flashrp1+flashun1 $FP Flash, row-parallel to_out set then unset
+rpun $HEAD un-rp-un $FP the port (base, arm, base blocks)
 EOF
 # The post step: files only, CPU light.
 T=$R/RESULT.txt.tmp
