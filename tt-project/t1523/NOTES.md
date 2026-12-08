@@ -82,3 +82,35 @@ Run 5717 was a mechanical wake (spec update of 08:44 PST: users-first hold; the 
   It reads chain1523.state: A.1 is recorded ended 0 (not submitted again), B.1 ended killed, B.2 `refused` is
   submitted afresh. Submit nothing on blx04 while the users-first probe fails. Jobs stay preemptable, 600 s, never 1200.
 - Then steps 1-7 of the section above (run 5691), unchanged. Nothing of steps 2-7 is done.
+
+## Run 5772 (12-08, from 13:45 EST): rows read, CPU post work
+
+Done:
+- Chain ended 0 (chain1523.results): A.1 job 164 (2pLs3, ex4s, seeds 44/42/43) and B.2 job 191 (L, ex2fl pan,
+  seeds 44/42/43), both blx04, tree 74d30a3909cd. B.1 job 167 was the coordinator's cancel, not a failed arm.
+- Line A (head dip, hd-2pLs3.jsonl): 2pLs3 own.D = picture.D = 0 / 0 / 7 px on seeds 44 / 42 / 43; limits
+  16 / 1 / 10; served 15 / 0 / 9. PASS. To tell: on seed 44 the head window's best match moves UP 20 px by
+  frame 2 (the measure counts only downward moves; edge true on all three seeds).
+- Line B (colour, colour-2pLs3.jsonl; measure colour1523.py; raw export, frames 0 1 2 4 8 24 48 120):
+  seed 44: 1.032 1.036 1.043 1.051 1.053 1.049 1.048 1.056 (series 1.032-1.056)
+  seed 42: 1.025 1.030 1.044 1.048 1.055 1.051 1.053 1.060 (series 1.025-1.061)
+  seed 43: 1.037 1.046 1.054 1.061 1.065 1.066 1.067 1.092 (series 1.037-1.092)
+  Band 0.988-1.006 (0.988-1.019 at 120): MISS on all three seeds. No trim line in job 164's log and tree
+  74d30a3909cd has no trim code: the trims do not apply to this job. Check of the measure (colour-check.jsonl):
+  served two-pass, trims off, reads 1.049 ... 1.113 (s44), 1.048 ... 1.109 (s42), 1.046 ... 1.103 (s43), within
+  0.006 of FACTS-served.md 3c; 2pLs3's lossless frames read 0.002-0.010 above its raw export.
+  So: 2pLs3 goes to sulphur as an option only (no "replaces the served two-pass" sentence); follow-up = the
+  one-commit listing change in models/tt_dit/pipelines/minimax_h3/policy.py chroma_ramp_trim (not built).
+- Start noise of S and L on the pan scene: same sha256 on all three seeds. Seconds: S 10.378 / 9.79, L 9.838 /
+  9.941 (seeds 42 / 43; seed 44 was each job's first clip).
+- CPU post work: post1523.sh, detached as post1523 (rc file tt-project/state/runs/5772/post1523.rc; log
+  /home/smarton/fasth3/private/eros-adapters/round3/log/post1523.log). Exports, difference videos and the six
+  pairs are in round3/{clips,pairs}; bgstab (L against S, pan) was the last step, still running at 14:10 EST.
+- Ledger: #8224 (jitL link), #8257 (round3 folder).
+
+Next, in order:
+1. `ttp detach --check tt-project/state/runs/5772/post1523.rc`; read round3/bgstab/rows.jsonl (ratio_mean,
+   ratio_own, cam_px, static_frac; task 1460's line: at most 1.10, narrow miss to 1.20, both cameras >= 0.5 px).
+2. Write round3/TABLE.txt (per-seed table, pairs list, rows of 2pLs3 beside the served two-pass rows).
+3. Two notes `ttp note --to sulphur` (2pLs3 option; L candidate), each under 4,000 characters; record the ids here.
+4. tp-commit all t1523 files; result.json with `message`, cells, no_push.

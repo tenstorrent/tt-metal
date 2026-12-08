@@ -1,0 +1,4 @@
+2026-12-08 11:35 EST A.1 job 164 status completed exit 0 (chain_job rc 0)
+2026-12-08 11:44 EST B.1 job 167 status killed exit - (chain_job rc 1)
+2026-12-08 13:45 EST B.2 job 191 status completed exit 0 (chain_job rc 0)
+2026-12-08 13:45 EST chain ends, fault 0
