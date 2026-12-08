@@ -614,3 +614,63 @@ Next steps, in order:
   `tt-project/harness/bin/fasth3-blx04-users-first >/dev/null 2>&1 || exit 1`.
 - Next: commit R, re-apply the cell on R, commit; rig in `tt-project/t1526/` (copies of 1488's scripts); checks,
   ponytail and push of R; device chain when the box is free.
+
+### Run 5708, state at 12:35 EST (8th compaction, hand-off `waiting` on the blx04 chain)
+
+Done in this run (task 1526, cells `floor-15s-text` and `review-notes`):
+- Rule first: `/home/smarton/fasth3/private/flash/RULE-port-add-1526.txt` (sha256 3c77f27d..., written 11:41 EST, never rewrite).
+- Keying choice: by request type. Flash text requests get a rung of their own, 109568 (15 s text packs to 109151); rung
+  111616 stays as served for 15 s first keyframe. No floor row is needed at 109568 (its table blocks are the same with
+  the floor on or off).
+- Code, two commits, neither is on origin/ltx-rt yet (tip f2edeb8e48a6):
+  - R' a62d02ddad6136fc994622dde87e7c63ce4f727d (review-notes, follow-up 15770), worktree `tt-project/worktrees/t1526-land-r`,
+    branch `ttp/t1526-continue-flash-table-floor-for-the-15-s--land-r`: `_table_floor_rungs` returns () when
+    `not self.bucket_denoise`; one test that `_denoise` hands `keyframe_anchors` to the rung choice and the floor rows to
+    each fused matmul. Flash file 2+/1-, test file 51+/1-.
+  - C' 4c8f8bd1563f43a701639882bf735feb6bad7819 (the cell) on R', worktree `tt-project/worktrees/t1526-land`, branch
+    `...--land`: `FLASH_TEXT_RUNGS = {("t2va", 4, 8): (109568,)}`, `_request_ladder(keyframe_anchors)`. R' + C' against
+    the tip: Flash file 26+/9-, test file 58+/3- (84 added lines).
+  - CPU tests on blx04's build (t1442-build): 33 passed on each head; with R's Flash file under the cell's tests 1 failed
+    (`test_a_ladder_gains...[MiniMaxH3FlashPipeline-None-added0]`), 32 passed.
+- `ttp checks --target origin/ltx-rt` on the first cell head 9e1ef4ea41aa failed on the spill host yyz2-d26u02: its older
+  ttnn has no `matmul_math_fidelity` argument on `ttnn.SDPAProgramConfig`, so R's new test raised TypeError at
+  `attention_minimax_h3.py:339`. Fix: the test patches `ttnn.SDPAProgramConfig` (R amended to a62d02ddad61, C to
+  4c8f8bd1563f). The checks rerun on 4c8f8bd1563f was started detached (pid 4034328) and was still running at 12:33 EST:
+  read it with `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/5708`.
+- Ponytail lane: first round pass on R (37ec0ad005b3), fail on C (9e1ef4ea41aa: a duplicate test); the test was deleted
+  and its pin moved into the ladder test; second round pass on both exact heads. Verdict files are copied to
+  `scratch/ponytail-<sha12>.json` (a later run has another run folder: copy the one for the head being pushed to
+  `$TTP_RUN_DIR/ponytail.json`).
+- Push of R' refused twice, nothing is pushed:
+  - `ttp push --detach` (from t1526-land-r): "task #1526's spec does not ask it to land on origin/ltx-rt, and a plain
+    `ttp push` from its own branch ... would. Publish ... with `ttp push --own --detach`; only if the spec does ask to
+    land on the push branch, say so with `ttp push --land --detach`".
+  - `ttp push --land --detach`: "`--land` needs a passed review of this exact commit (a62d02ddad) ... no passed review
+    covers it. Commit, run `ttp checks` and hand off; the review lands the change".
+  - A `missing-entry` note was sent (12:31 EST) and the plain push retried: same refusal. Left to the hand-off.
+- Device rig, tp-committed as 7ef1a5b0859f on fasth3-opt: `tt-project/t1526/` (chain1526.sh, run1526.sh,
+  drive_flash1526.py, gain1526.py, post1526.py, mktree1526.sh, blx04-submit.sh, cases1526.json). Data folder
+  `/home/smarton/fasth3/data/t1526` (own 18 G kernel cache copy, tree-4c8f8bd1563f, tree-f2edeb8e48a6), ledger change
+  8240 on blx04 (until task 1526 ends).
+- The chain is running since 12:28 EST, detached (pid 364804), all jobs on blx04 through its broker, each preemptable
+  and 570 s: `ttp detach chain1526 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1526/chain1526.sh
+  4c8f8bd1563f f2edeb8e48a6`. At 12:28 EST it waits on sulphur's hold of blx04 (ends 12:44 EST at the latest).
+  Jobs: OFF and ON blocks on `mo` (seeds 44, 42, 43) and `sc1` (43, 44, 45), the gain gate (`GAIN.txt`; on GAIN MISS
+  the chain stops), the DENSE2 spread blocks, the unchanged cells on the head and on the base, the byte compare
+  (`BYTES.txt`), then `/home/smarton/fasth3/data/t1526/RESULT.txt` with last line `CHAIN1526 DONE`.
+  Wake probe: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5708/chain1526.rc`.
+  Not verified before the launch: the driver on a device, whether 4 clips fit in 570 s, the chain end to end.
+- Change 8160 (`/home/smarton/fasth3/data/t1488`, 31 GB) stays open: job 158's clip records there are the rule's
+  reference for the UNCHANGED line. Undo and close it once BYTES.txt is read.
+
+Next step (next run):
+1. Read `chain1526.rc`, `tt-project/t1526/chain1526.log`, `/home/smarton/fasth3/data/t1526/{GAIN,BYTES,RESULT}.txt`.
+   A failed job: its last 20 log lines and first error line before any cause.
+2. GAIN MISS: no commit of the cell; say so with the numbers, land only R'. GAIN PASS: the rule's picture rows (first
+   pass rows, RULE lines, bgstab on `sc1`, VBench through `fasth3-score`, audio rows, side-by-side pairs), the serving
+   cost from the ON job (trace MB per device, warm clip seconds), `fasth3_ab.py table` with `--reconcile`.
+3. Landing: R' first (checks pass, `scratch/ponytail-a62d02ddad61.json`), then C' (`scratch/ponytail-4c8f8bd1563f.json`),
+   each with `ttp push --detach` from its land worktree once the guard takes it, `ttp note "landed: <sha> ..."`,
+   `bin/fasth3-gap-row`, one note to sulphur per commit (it keeps the off keys on Flash text requests until task 1525
+   has swim rows). If the tip moved under the tested head with product-code changes: one more device job on the rebased head.
+4. Close change 8160 and 8240, `tp-commit` the chain's files in `tt-project/t1526/`, `ttp obligation receipt o569`.
