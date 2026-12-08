@@ -863,6 +863,8 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
         assert policy.chroma_ramp_trim(learned, eros, "image", frames[seconds], 1344, 768, passes), seconds
     for seconds in (4, 5, 6, 8):
         assert policy.chroma_ramp_trim(learned, eros, "image", frames[seconds], 768, 1344, (8, 512, 896, 3)), seconds
+    for seconds in (4, 8, 10, 15):
+        assert policy.chroma_ramp_trim(learned, eros, "image", frames[seconds], 768, 768, (8, 512, 512, 3)), seconds
     assert policy.chroma_ramp_trim(
         {**off, policy.CHROMA_RAMP_TRIM_ENV: "1"}, eros, "image", frames[10], 1344, 768, passes
     )
@@ -879,7 +881,7 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
         (learned, eros, "image", 7, 1344, 768, passes),
         (learned, eros, "image", 10, 1536, 672, (8, 1024, 448, 3)),
         (learned, eros, "image", 10, 768, 1344, (8, 512, 896, 3)),
-        (learned, eros, "image", 10, 768, 768, (8, 512, 512, 3)),
+        (learned, eros, "image", 5, 768, 768, (8, 512, 512, 3)),
         (learned, eros, "image", 10, 1344, 768, None),  # one pass, or one of the two alone
         (learned, eros, "image", 10, 1344, 768, (4, 896, 512, 3)),
         (learned, eros, "image", 10, 1344, 768, (8, 896, 512, 2)),
