@@ -35,13 +35,20 @@ class StubEmbeddingReader:
         self._closed = False
 
     def fetch(self, media_key: bytes) -> memoryview:
-        return self.fetch_batch([FetchRequest(media_key)])[0]
+        (got,) = self.fetch_batch([FetchRequest(media_key)])
+        if isinstance(got, Exception):
+            raise got
+        return got
 
-    def fetch_batch(self, requests) -> list[memoryview]:
+    def fetch_batch(self, requests) -> list[memoryview | Exception]:
         self._check_open()
         out = []
         for media_key, offset, length in (FetchRequest(*r) for r in requests):
-            value = self._value(media_key)
+            try:
+                value = self._value(media_key)
+            except Missing as e:
+                out.append(e.with_traceback(None))
+                continue
             out.append(value[offset:] if length == -1 else value[offset : offset + length])
         return out
 
