@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operation.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "device/interleaved_to_sharded_op.hpp"
 #include "interleaved_to_sharded.hpp"
 #include <tt-metalium/utils/work_split.hpp>
@@ -32,7 +33,7 @@ ttnn::Tensor interleaved_to_sharded(
         validate_shard_shape(sharded_memory_config.shard_spec()->shape);
     }
     return ttnn::prim::interleaved_to_sharded(
-        input_tensor,
+        operations::data_movement::with_default_tile_padding(input_tensor),
         sharded_memory_config,
         data_type_arg.value_or(input_tensor.dtype()),
         keep_l1_aligned.value_or(false),
@@ -85,7 +86,7 @@ ttnn::Tensor interleaved_to_sharded(
     MemoryConfig sharded_mem_config = MemoryConfig{shard_scheme, BufferType::L1, shard_spec};
 
     return ttnn::prim::interleaved_to_sharded(
-        input_tensor,
+        operations::data_movement::with_default_tile_padding(input_tensor),
         sharded_mem_config,
         data_type_arg.value_or(input_tensor.dtype()),
         keep_l1_aligned.value_or(false));

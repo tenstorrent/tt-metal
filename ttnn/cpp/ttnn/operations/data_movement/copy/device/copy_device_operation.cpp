@@ -101,6 +101,13 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
         operation_attributes.output_dtype);
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to copy need to be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands to copy need to be allocated in buffers on device!");
+    TT_FATAL(
+        !operation_attributes.output_mem_config.is_sharded() ||
+            !operations::data_movement::has_non_default_tile_padding(input_tensor_a),
+        "Tiles are copied in order onto the sharded output's default tile grid, so the input's padded shape {} must be "
+        "the default one for its logical shape {}; ttnn.copy and ttnn.to_memory_config rebuild it",
+        input_tensor_a.padded_shape(),
+        input_tensor_a.logical_shape());
 
     // Determine the actual output dtype based on preallocated output if present
     DataType output_dtype = operation_attributes.output_dtype;

@@ -740,6 +740,22 @@ uint32_t pack_two_uint16_into_uint32(std::pair<uint16_t, uint16_t> two_uint16s) 
     return (uint32_t)two_uint16s.first | ((uint32_t)two_uint16s.second << 16);
 }
 
+bool has_non_default_tile_padding(const ttnn::Tensor& tensor) {
+    if (tensor.layout() != Layout::TILE || tensor.is_sharded()) {
+        return false;
+    }
+    const auto default_padded_shape =
+        tt::tt_metal::TensorSpec(
+            tensor.logical_shape(),
+            tt::tt_metal::TensorLayout(tensor.dtype(), tensor.tensor_spec().page_config(), MemoryConfig{}))
+            .padded_shape();
+    return tensor.padded_shape() != default_padded_shape;
+}
+
+ttnn::Tensor with_default_tile_padding(const ttnn::Tensor& tensor) {
+    return has_non_default_tile_padding(tensor) ? ttnn::reshape(tensor, tensor.logical_shape()) : tensor;
+}
+
 uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
     // No default, so -Wswitch rejects a new DataType without a case here.
     switch (dtype) {
