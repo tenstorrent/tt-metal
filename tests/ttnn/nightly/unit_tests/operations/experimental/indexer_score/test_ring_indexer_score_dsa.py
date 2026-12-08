@@ -43,12 +43,17 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_in
     ST_T,
 )
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
+    close_mesh_ccl,
+    gather_device_outputs,
+    open_mesh_ccl,
+    run_sptp_score,
+    sptp_inputs,
+    sptp_reference,
     _open_ring4_ccl,
     ring_parent_shape,
     _close_ring4_ccl,
     _persistent_buffer,
     _shard_k,
-    _to_tp_inner_reconstructed,
     RING,
     SP_AXIS,
     CHUNK_GLOBAL,
@@ -92,47 +97,6 @@ def _fused_dev_inputs(submesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
     # Indexed mode gathers one selected input slot into slot 0; batch-1 scratch also covers the ordinary B=1 path.
     k_gathered = _persistent_buffer(submesh, torch.zeros_like(k_host[:1]), dtype=k_dtype)
     return q_dev, w_dev, k_local, k_gathered
-
-
-def _open_full_mesh_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY, trace_region_size=0):
-    """Open the complete physical 2D mesh with the requested fabric configuration."""
-    ttnn.set_fabric_config(
-        fabric_config,
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-    )
-    mesh = None
-    try:
-        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape), trace_region_size=trace_region_size)
-        grid = mesh.compute_with_storage_grid_size()
-        ccl_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-        worker_sub_device = ttnn.SubDevice([ccl_crs])
-        worker_sub_device_id = ttnn.SubDeviceId(0)
-        stall_group = [worker_sub_device_id]
-        manager = mesh.create_sub_device_manager([worker_sub_device], 0)
-        mesh.load_sub_device_manager(manager)
-        mesh.set_sub_device_stall_group(stall_group)
-        semaphores = [ttnn.create_global_semaphore(mesh, ccl_crs, 0) for _ in range(2)]
-        return mesh, semaphores, worker_sub_device_id, stall_group
-    except Exception:
-        if mesh is not None:
-            ttnn.close_mesh_device(mesh)
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
-        raise
-
-
-def _close_full_mesh_ccl(mesh):
-    try:
-        try:
-            mesh.reset_sub_device_stall_group()
-            mesh.clear_loaded_sub_device_manager()
-        finally:
-            ttnn.close_mesh_device(mesh)
-    finally:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
 
 def _full_mesh_inputs(mesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
@@ -898,7 +862,7 @@ def _run_full_mesh_accuracy_case(
         chunk_start = chunk_global
         t_len = 2 * chunk_global
 
-    mesh, semaphores, subdevice_id, stall_group = _open_full_mesh_ccl(mesh_shape, fabric_config=fabric_config)
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(mesh_shape, fabric_config=fabric_config)
     try:
         heads = 8
         q_g, k_nat, w_g = _global_inputs(heads, chunk_global, t_len, seed=2026)
@@ -977,7 +941,7 @@ def _run_full_mesh_accuracy_case(
     finally:
         if mesh is not None:
             mesh.disable_and_clear_program_cache()
-        _close_full_mesh_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 @pytest.mark.parametrize("block_cyclic", [False, True], ids=["contiguous", "block_cyclic_rotated"])
@@ -999,138 +963,7 @@ LB_SPTP_CHUNK_LOCAL = LB_SPTP_CHUNK // LB_SPTP_SP
 LB_SPTP_K_CHUNK = 320
 
 
-def _sptp_loudbox_inputs(
-    mesh,
-    k_capacity,
-    seed,
-    *,
-    sp=LB_SPTP_SP,
-    tp=LB_SPTP_TP,
-    sp_axis=LB_SPTP_SP_AXIS,
-    tp_axis=LB_SPTP_TP_AXIS,
-    heads=LB_SPTP_HEADS,
-    chunk_global=LB_SPTP_CHUNK,
-):
-    chunk_local = chunk_global // sp
-    q_host, k_natural, w_host = _global_inputs(heads, chunk_global, k_capacity, seed=seed)
-    k_reconstructed = _to_tp_inner_reconstructed(k_natural, sp=sp, tp=tp, chunk_local=chunk_local)
-    mesh_shape = [0, 0]
-    mesh_shape[sp_axis] = sp
-    mesh_shape[tp_axis] = tp
-    shard_dims = [None, None]
-    shard_dims[sp_axis] = 2
-    sp_shard = ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh_shape), dims=tuple(shard_dims))
-    k_local = ttnn.from_torch(
-        k_reconstructed,
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
-        mesh_mapper=sp_shard,
-    )
-    k_gathered = ttnn.from_torch(
-        torch.zeros_like(k_natural),
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-    )
-    q_dev = ttnn.from_torch(
-        q_host,
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
-        mesh_mapper=sp_shard,
-    )
-    w_dev = ttnn.from_torch(
-        w_host,
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat16,
-        mesh_mapper=sp_shard,
-    )
-    q_dev = ttnn.mesh_partition(q_dev, dim=2, cluster_axis=tp_axis)
-    w_dev = ttnn.mesh_partition(w_dev, dim=2, cluster_axis=tp_axis)
-    return q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev
-
-
-def _sptp_loudbox_ref(
-    q_host,
-    k_natural,
-    w_host,
-    chunk_start,
-    *,
-    sp=LB_SPTP_SP,
-    tp=LB_SPTP_TP,
-    sp_axis=LB_SPTP_SP_AXIS,
-    tp_axis=LB_SPTP_TP_AXIS,
-):
-    chunk_local = q_host.shape[2] // sp
-    q_per_device = chunk_local // tp
-    mesh_shape = [0, 0]
-    mesh_shape[sp_axis] = sp
-    mesh_shape[tp_axis] = tp
-    refs = []
-    for mesh_row in range(mesh_shape[0]):
-        for mesh_col in range(mesh_shape[1]):
-            coord = (mesh_row, mesh_col)
-            sp_rank = coord[sp_axis]
-            tp_rank = coord[tp_axis]
-            q_start = sp_rank * chunk_local + tp_rank * q_per_device
-            q_slice = slice(q_start, q_start + q_per_device)
-            refs.append(
-                indexer_score_dsa_ref(
-                    q_host[:, :, q_slice, :],
-                    k_natural,
-                    w_host[:, :, q_slice, :],
-                    chunk_start + q_start,
-                )
-            )
-    return torch.cat(refs, dim=2)
-
-
-def _run_sptp_loudbox_score(
-    semaphores,
-    subdevice_id,
-    q_dev,
-    k_local,
-    k_gathered,
-    w_dev,
-    *,
-    chunk_start,
-    kv_len,
-    tp_sharded,
-    sp_axis=LB_SPTP_SP_AXIS,
-    tp_axis=LB_SPTP_TP_AXIS,
-    topology=ttnn.Topology.Linear,
-    num_links=1,
-    chunk_local=LB_SPTP_CHUNK_LOCAL,
-):
-    return ttnn.experimental.ring_indexer_score_dsa(
-        q_dev,
-        k_gathered,
-        w_dev,
-        k_local,
-        semaphores,
-        cluster_axis=sp_axis,
-        topology=topology,
-        num_links=num_links,
-        ag_sub_device_id=subdevice_id,
-        chunk_start_idx=chunk_start,
-        kv_len=kv_len,
-        seq_subshard_axis=tp_axis,
-        block_cyclic_sp_axis=sp_axis,
-        block_cyclic_chunk_local=chunk_local,
-        block_cyclic_cache_tp_sharded=tp_sharded,
-        program_config=ttnn.IndexerScoreProgramConfig(
-            q_chunk_size=32,
-            k_chunk_size=LB_SPTP_K_CHUNK,
-        ),
-    )
-
-
-def _sptp_loudbox_output(out):
-    shards = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(out.cpu())]
-    return torch.cat(shards, dim=2)
+LB_SPTP_GEOMETRY = dict(sp=LB_SPTP_SP, tp=LB_SPTP_TP, sp_axis=LB_SPTP_SP_AXIS, tp_axis=LB_SPTP_TP_AXIS)
 
 
 @pytest.mark.parametrize("tp_sharded", [False, True], ids=["control", "tp_sharded"])
@@ -1142,14 +975,14 @@ def test_indexer_score_sptp_loudbox_tp_sharded_kv_repro(tp_sharded):
     assert LB_SPTP_CHUNK_LOCAL // LB_SPTP_TP == 160
     assert LB_SPTP_K_CHUNK // 32 == 10
 
-    mesh, semaphores, subdevice_id, stall_group = _open_full_mesh_ccl(
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(
         (LB_SPTP_SP, LB_SPTP_TP), fabric_config=ttnn.FabricConfig.FABRIC_1D
     )
     try:
-        q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = _sptp_loudbox_inputs(
-            mesh, LB_SPTP_CHUNK, seed=42
+        q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
+            mesh, LB_SPTP_CHUNK, seed=42, chunk_global=LB_SPTP_CHUNK, heads=LB_SPTP_HEADS, **LB_SPTP_GEOMETRY
         )
-        out = _run_sptp_loudbox_score(
+        out = run_sptp_score(
             semaphores,
             subdevice_id,
             q_dev,
@@ -1159,13 +992,17 @@ def test_indexer_score_sptp_loudbox_tp_sharded_kv_repro(tp_sharded):
             chunk_start=0,
             kv_len=LB_SPTP_CHUNK,
             tp_sharded=tp_sharded,
+            sp_axis=LB_SPTP_SP_AXIS,
+            tp_axis=LB_SPTP_TP_AXIS,
+            chunk_local=LB_SPTP_CHUNK_LOCAL,
+            k_chunk=LB_SPTP_K_CHUNK,
         )
         ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-        out_host = _sptp_loudbox_output(out)
-        reference = _sptp_loudbox_ref(q_host, k_natural, w_host, chunk_start=0)
+        out_host = gather_device_outputs(out)
+        reference = sptp_reference(q_host, k_natural, w_host, 0, **LB_SPTP_GEOMETRY)
         assert_indexer_match(out_host, reference, LB_SPTP_CHUNK, LB_SPTP_CHUNK, check_neg=True)
     finally:
-        _close_full_mesh_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 def test_indexer_score_sptp_loudbox_tp_sharded_multislab_partial_prefix_cache_reuse():
@@ -1177,16 +1014,18 @@ def test_indexer_score_sptp_loudbox_tp_sharded_multislab_partial_prefix_cache_re
     # boundary. At kv_len=960 its first five columns are invalid and its last five reset to valid keys.
     assert (k_capacity // (LB_SPTP_SP * LB_SPTP_TP)) // 32 == 15
 
-    mesh, semaphores, subdevice_id, stall_group = _open_full_mesh_ccl(
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(
         (LB_SPTP_SP, LB_SPTP_TP), fabric_config=ttnn.FabricConfig.FABRIC_1D
     )
     try:
-        q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = _sptp_loudbox_inputs(mesh, k_capacity, seed=43)
+        q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
+            mesh, k_capacity, seed=43, chunk_global=LB_SPTP_CHUNK, heads=LB_SPTP_HEADS, **LB_SPTP_GEOMETRY
+        )
         mesh.enable_program_cache()
         entries_before = mesh.num_program_cache_entries()
         entries_after_compile = None
         for dispatch, (chunk_start, kv_len) in enumerate(((0, 960), (LB_SPTP_CHUNK, 1920))):
-            out = _run_sptp_loudbox_score(
+            out = run_sptp_score(
                 semaphores,
                 subdevice_id,
                 q_dev,
@@ -1196,12 +1035,16 @@ def test_indexer_score_sptp_loudbox_tp_sharded_multislab_partial_prefix_cache_re
                 chunk_start=chunk_start,
                 kv_len=kv_len,
                 tp_sharded=True,
+                sp_axis=LB_SPTP_SP_AXIS,
+                tp_axis=LB_SPTP_TP_AXIS,
+                chunk_local=LB_SPTP_CHUNK_LOCAL,
+                k_chunk=LB_SPTP_K_CHUNK,
             )
             ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-            out_host = _sptp_loudbox_output(out)
+            out_host = gather_device_outputs(out)
             ttnn.deallocate(out)
 
-            reference = _sptp_loudbox_ref(q_host, k_natural[:, :, :kv_len], w_host, chunk_start=chunk_start)
+            reference = sptp_reference(q_host, k_natural[:, :, :kv_len], w_host, chunk_start, **LB_SPTP_GEOMETRY)
             assert_indexer_match(out_host[:, :, :, :kv_len], reference, LB_SPTP_CHUNK, kv_len, check_neg=True)
             if dispatch == 0:
                 entries_after_compile = mesh.num_program_cache_entries()
@@ -1211,7 +1054,7 @@ def test_indexer_score_sptp_loudbox_tp_sharded_multislab_partial_prefix_cache_re
                     mesh.num_program_cache_entries() == entries_after_compile
                 ), "changing kv_len/chunk_start recompiled the fused Ring program"
     finally:
-        _close_full_mesh_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 def test_indexer_score_sptp_loudbox_ring_partial_readiness():
@@ -1227,9 +1070,9 @@ def test_indexer_score_sptp_loudbox_ring_partial_readiness():
     assert chunk_local // tp == 160
     assert (k_capacity // (sp * tp)) // 32 == 15
 
-    mesh, semaphores, subdevice_id, stall_group = _open_full_mesh_ccl((tp, sp))
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl((tp, sp))
     try:
-        q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = _sptp_loudbox_inputs(
+        q_host, k_natural, w_host, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
             mesh,
             k_capacity,
             seed=44,
@@ -1238,6 +1081,7 @@ def test_indexer_score_sptp_loudbox_ring_partial_readiness():
             sp_axis=sp_axis,
             tp_axis=tp_axis,
             chunk_global=chunk_global,
+            heads=LB_SPTP_HEADS,
         )
         usable_topology = ttnn.get_usable_topology(q_dev, cluster_axis=sp_axis)
         if usable_topology not in (ttnn.Topology.Ring, ttnn.Topology.Torus):
@@ -1245,7 +1089,7 @@ def test_indexer_score_sptp_loudbox_ring_partial_readiness():
                 f"the axis-ring readiness gate needs a wrapping SP axis; cluster_axis {sp_axis} of mesh "
                 f"{tuple(mesh.shape)} resolves to {usable_topology}"
             )
-        out = _run_sptp_loudbox_score(
+        out = run_sptp_score(
             semaphores,
             subdevice_id,
             q_dev,
@@ -1257,17 +1101,18 @@ def test_indexer_score_sptp_loudbox_ring_partial_readiness():
             tp_sharded=True,
             sp_axis=sp_axis,
             tp_axis=tp_axis,
+            chunk_local=chunk_local,
+            k_chunk=LB_SPTP_K_CHUNK,
             topology=ttnn.Topology.Ring,
             num_links=2,
-            chunk_local=chunk_local,
         )
         ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-        out_host = _sptp_loudbox_output(out)
-        reference = _sptp_loudbox_ref(
+        out_host = gather_device_outputs(out)
+        reference = sptp_reference(
             q_host,
             k_natural[:, :, :kv_len],
             w_host,
-            chunk_start=0,
+            0,
             sp=sp,
             tp=tp,
             sp_axis=sp_axis,
@@ -1275,7 +1120,7 @@ def test_indexer_score_sptp_loudbox_ring_partial_readiness():
         )
         assert_indexer_match(out_host[:, :, :, :kv_len], reference, chunk_global, kv_len, check_neg=True)
     finally:
-        _close_full_mesh_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 @pytest.mark.skipif(
@@ -1313,7 +1158,7 @@ def test_indexer_score_full_mesh_indexed_bounded_gather_cache_hit_and_determinis
     chunk_global = ring_size * local_sq
     t_alloc = 3 * chunk_global
     local_t = t_alloc // ring_size
-    mesh, semaphores, subdevice_id, stall_group = _open_full_mesh_ccl(mesh_shape)
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl(mesh_shape)
     try:
         q_g, _, w_g = _global_inputs(heads, chunk_global, t_alloc, seed=2027)
         k_nat = torch.cat(
@@ -1392,7 +1237,7 @@ def test_indexer_score_full_mesh_indexed_bounded_gather_cache_hit_and_determinis
     finally:
         if mesh is not None:
             mesh.disable_and_clear_program_cache()
-        _close_full_mesh_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 def test_indexer_score_full_mesh_accepts_stale_shard_placement():
@@ -1410,7 +1255,7 @@ def test_indexer_score_full_mesh_accepts_stale_shard_placement():
     t_len = 2 * chunk_global
     chunk_start = chunk_global
 
-    mesh, semaphores, subdevice_id, stall_group = _open_full_mesh_ccl((2, 4))
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl((2, 4))
     try:
         q_g, k_nat, w_g = _global_inputs(heads, chunk_global, t_len, seed=2029)
         q_dev, w_dev, k_local, k_gathered = _full_mesh_inputs(mesh, q_g, w_g, k_nat)
@@ -1478,7 +1323,7 @@ def test_indexer_score_full_mesh_accepts_stale_shard_placement():
         assert torch.equal(canonical_out, stale_out), "stale shard placement changed the full-mesh score"
         logger.info("full-mesh indexer: dim-0 placement over a dim-2 distribution matched the canonical shard")
     finally:
-        _close_full_mesh_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 def test_indexer_score_full_mesh_traced_slot_metadata_replay():
@@ -1498,7 +1343,7 @@ def test_indexer_score_full_mesh_traced_slot_metadata_replay():
     chunk_start = chunk_global
     kv_len = chunk_start + ring_size * local_sq
 
-    mesh, semaphores, subdevice_id, stall_group = _open_full_mesh_ccl((2, 4), trace_region_size=32 * 1024 * 1024)
+    mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl((2, 4), trace_region_size=32 * 1024 * 1024)
     trace_ids = {}
     try:
         q_g, _, w_g = _global_inputs(heads, chunk_global, t_alloc, seed=2030)
@@ -1600,7 +1445,7 @@ def test_indexer_score_full_mesh_traced_slot_metadata_replay():
             ttnn.release_trace(mesh, trace_id)
         if mesh is not None:
             mesh.disable_and_clear_program_cache()
-        _close_full_mesh_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 def test_indexer_score_full_mesh_rejects_invalid_contracts(expect_error):
@@ -1608,7 +1453,7 @@ def test_indexer_score_full_mesh_rejects_invalid_contracts(expect_error):
     if ttnn.get_num_devices() != 8:
         pytest.skip("complete 2x4 negative coverage requires the exact physical eight-device LoudBox")
 
-    mesh, semaphores, subdevice_id, _ = _open_full_mesh_ccl((2, 4))
+    mesh, semaphores, subdevice_id, _ = open_mesh_ccl((2, 4))
     try:
         heads, local_sq, ring_size = 8, 64, 8
         chunk_global, t_len = ring_size * local_sq, 2 * ring_size * local_sq
@@ -1669,7 +1514,7 @@ def test_indexer_score_full_mesh_rejects_invalid_contracts(expect_error):
         with expect_error(RuntimeError, "persistent gathered K buffer replicated"):
             _call(k=nonreplicated_k)
     finally:
-        _close_full_mesh_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 @pytest.mark.requires_host_iommu
