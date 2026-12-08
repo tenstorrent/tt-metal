@@ -55,15 +55,17 @@ def physical_cores(cpus: set[int]) -> set[frozenset[int]]:
 
 
 def usable_cores(exclude: set[int] = frozenset()) -> set[frozenset[int]]:
-    """Cores this process may use whole, minus any core holding an excluded CPU, as Phase 1 counts them."""
+    """Cores this process may use whole, minus any core holding an excluded CPU. Phase 1 counts the cgroup's cores,
+    which are the same unless the test itself runs under taskset."""
     allowed = os.sched_getaffinity(0)
     return {core for core in physical_cores(allowed) if core <= allowed and not core & exclude}
 
 
-def launch(setup: tuple[Path, Path], *ttrun_args: str) -> tuple[int, str]:
-    """Launch the probe through tt-run and return its exit code and output."""
+def launch(setup: tuple[Path, Path], *ttrun_args: str, prefix: tuple[str, ...] = ()) -> tuple[int, str]:
+    """Launch the probe through tt-run, started under `prefix` if given, and return its exit code and output."""
     mgd, mock_cluster = setup
     cmd = [
+        *prefix,
         sys.executable,
         str(TTRUN),
         "--force-rediscovery",
@@ -80,9 +82,11 @@ def launch(setup: tuple[Path, Path], *ttrun_args: str) -> tuple[int, str]:
     return result.returncode, result.stdout + result.stderr
 
 
-def run_ranks(setup: tuple[Path, Path], *ttrun_args: str) -> tuple[list[set[int]], str]:
+def run_ranks(
+    setup: tuple[Path, Path], *ttrun_args: str, prefix: tuple[str, ...] = ()
+) -> tuple[list[set[int]], str]:
     """Launch the probe through tt-run and return each rank's allowed CPUs, by rank, and tt-run's output."""
-    returncode, output = launch(setup, *ttrun_args)
+    returncode, output = launch(setup, *ttrun_args, prefix=prefix)
     assert returncode == 0, output[-6000:]
     reports = {int(m[1]): m for m in PROBE_LINE.finditer(output)}
     assert sorted(reports) == list(range(RANKS)), output[-6000:]
@@ -154,6 +158,18 @@ def test_too_few_cores_after_the_exclusion(binding):
         allowed, output = run_ranks(DUAL_HOST, *args)
         assert_unbound(allowed, output)
     assert f"has {kept} usable cores for {RANKS} ranks" in output
+
+
+def test_launcher_affinity_does_not_limit_the_ranks():
+    """tt-run started under taskset on just enough cores still splits every usable core, because Phase 1 caches the
+    split and a one-off taskset must not carry over to later runs."""
+    cores = sorted(usable_cores(), key=min)
+    pinned = cores[: RANKS * MIN_CORES_PER_RANK]
+    if len(cores) == len(pinned):
+        pytest.skip("this host has no cores beyond the ones the launcher would be pinned to")
+    cpus = ",".join(map(str, sorted(cpu for core in pinned for cpu in core)))
+    allowed, _ = run_ranks(DUAL_HOST, prefix=("taskset", "-c", cpus))
+    assert_split(allowed, set(cores))
 
 
 def test_excluding_a_cpu_the_host_lacks_fails():

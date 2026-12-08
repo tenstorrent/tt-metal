@@ -498,16 +498,16 @@ void gather_mock_cluster_desc_paths(
 /**
  * @brief This host's usable cores as hwloc logical indexes, the numbering an Open MPI rankfile slot uses.
  *
- * A core is usable when this process may run on all of its CPUs and none of them is in `exclude`, a Linux CPU list
- * such as "1,2" or "0-3".
+ * A core is usable when the host's cgroup allows all of its CPUs and none of them is in `exclude`, a Linux CPU list
+ * such as "1,2" or "0-3". This process's own CPU affinity is ignored: Phase 1 caches the result, so a launcher run
+ * once under taskset must not shrink the cores of later runs.
  */
 std::vector<int> usable_logical_cores(const std::string& exclude) {
     using Bitmap = std::unique_ptr<hwloc_bitmap_s, decltype(&hwloc_bitmap_free)>;
     hwloc_topology_t topology = nullptr;
     hwloc_topology_init(&topology);
     hwloc_topology_load(topology);
-    Bitmap allowed(hwloc_bitmap_dup(hwloc_topology_get_allowed_cpuset(topology)), &hwloc_bitmap_free);
-    hwloc_get_cpubind(topology, allowed.get(), HWLOC_CPUBIND_PROCESS);
+    const hwloc_const_cpuset_t allowed = hwloc_topology_get_allowed_cpuset(topology);
     Bitmap excluded(hwloc_bitmap_alloc(), &hwloc_bitmap_free);
     if (!exclude.empty() && hwloc_bitmap_list_sscanf(excluded.get(), exclude.c_str()) != 0) {
         hwloc_topology_destroy(topology);
@@ -523,7 +523,7 @@ std::vector<int> usable_logical_cores(const std::string& exclude) {
     std::vector<int> cores;
     for (hwloc_obj_t core = hwloc_get_next_obj_by_type(topology, HWLOC_OBJ_CORE, nullptr); core != nullptr;
          core = hwloc_get_next_obj_by_type(topology, HWLOC_OBJ_CORE, core)) {
-        if (hwloc_bitmap_isincluded(core->cpuset, allowed.get()) &&
+        if (hwloc_bitmap_isincluded(core->cpuset, allowed) &&
             !hwloc_bitmap_intersects(core->cpuset, excluded.get())) {
             cores.push_back(static_cast<int>(core->logical_index));
         }
