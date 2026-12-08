@@ -5585,11 +5585,52 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   "automatmul: ... inferred from the DRAM anchor"). (The soc descriptor's translated -> NOC0 map is the direct source,
   but it is tt-metal-internal (MetalContext): ttnn ops include no internal headers.)
 - **Rows.** Blackhole p300c harvests whole Tensix columns only (rows 2-11 are never moved: translated row = physical
-  row, §1.9), so the columns are the whole correction. Galaxy chips: one column disabled (§1.9 GLX); their masks are
-  being captured (ISR-7) to confirm the same column-only harvest.
+  row, §1.9), so the columns are the whole correction.
+- **Galaxy (ISR-7, bh-glx-110-a09u20, jobs 263061 / 263179, fp_model/isr7/out/int_glx/).**
+  - **Harvest:** every one of the 32 chips has exactly one harvested Tensix column (13 enabled). The 12-column grid
+    leaves out the easternmost enabled column. HARVESTING_STATE is 0 and there are 10 translated rows on every chip,
+    so the harvest is by column only.
+  - **Probe vs tt-smi:** on the 5 chips opened (0, 1, 8, 16, 31), the probed phys_x equals the tt-smi decode.
+  - **The old inference:** the anchor inference was wrong on all 5. It is right only when the harvested column is 7,
+    15 or 16, which is 6 of the 32 chips.
 - **Parity.** fp_model/hrv/parity (INT's harness + AMM_PARITY_DIE=<DIE_TENSIX_MASK key>: every record carries phys_x,
   tt-metal's anchor following from it, on both sides); the base / d16 / Galaxy sets unchanged (no phys_x: inferred on
   both sides).
+- **Pick diff, INT -> hrv** (fp_model/hrv/hrv_pickdiff.sh, pickdiff3.py; the parity set's 1434 signatures under each
+  die's true columns. INT infers from the anchor and hrv uses the columns. Plus NAT-4's 70 C++-only cells):
+
+  | die | parity set: picks moved | prices moved | NAT cells moved |
+  |---|---|---|---|
+  | p01t06 d0 | 7 | 86 | 0 |
+  | p01t06 d1 | 0 | 0 | 0 |
+  | p01t06 d2 | 9 | 71 | 0 |
+  | p01t06 d3 | 9 | 84 | 0 |
+  | p04t04 d0 | 2 | 45 | 0 |
+
+  - **d1** gives the same answers because the anchor rule is right on that die.
+  - **Every move is a re-rank by the geometry.** On the true columns a candidate's reader-to-bank NoC0 hops change. The
+    moves are BANDS k1 / k2 / act variant, 1D ibw / pcn / place, MLP placement, and qsa_kv gather -> native 2D.
+  - **Gaps are small where checkable.** Where both picks appear in the candidate lists, the two are within 1.0 % on
+    either side's die model. Example: tiny / mtp_fc M <= 32, where BANDS k1's price falls 0.012-0.024 us on d0 and k2's
+    does not; tiny M=128 on d2 / d3 is 9.04 vs 9.13.
+- **Die 0's 7 moves measured** (exabox job F 263058, qb2-120-p01t06 d0; sigrun.py, fresh processes hrv a / INT a / tt a
+  / tt b / INT b / hrv b, best of the two passes, us):
+
+  | signature | INT | hrv | hrv / INT | tt-metal best | hrv / tt |
+  |---|---|---|---|---|---|
+  | lm_head M=128 L1 1D: ibw8 -> ibw5 | 52.09 | 50.48 | 0.969 | 63.81 | 0.791 |
+  | mlp_bf4 M=1 fused MLP | 52.68 | 52.17 | 0.990 | - | - |
+  | mtp_fc M=1 bf4-in BANDS: k2 -> k1 | 6.547 | 6.551 | 1.001 | 12.44 | 0.526 |
+  | mtp_fc M=32 | 6.546 | 6.551 | 1.001 | 12.46 | 0.526 |
+  | qsa_kv M=128 L1-sharded: gather -> native 2D | 12.91 | 10.52 | 0.815 | 16.57 | 0.635 |
+  | tiny M=1 odt bf4: k2 -> k1 compact | 5.627 | 5.459 | 0.970 | 7.72 | 0.707 |
+  | tiny M=32 | 5.617 | 5.459 | 0.972 | 7.69 | 0.710 |
+
+  - Every move is at or below INT within the 1 % band and below tt-metal. The MLP move is hrv vs INT only, because
+    tt-metal has no fused MLP.
+- **Full suite on hrv** (job E 262851, p01t06 d0, hrv 3d2e1ea288e): green, including int_combos 18 / 18 and ccl 49 /
+  49 with one case per process. The probe equals the tt-smi decode on all 4 dies (no fallback). CMP (73 cells)
+  matches INT's job A on every cell within 0.3 %.
 
 ## 3. Rejected or removed: do not retry
 
