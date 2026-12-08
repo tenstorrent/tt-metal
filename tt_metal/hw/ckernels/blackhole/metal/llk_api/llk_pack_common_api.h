@@ -256,6 +256,15 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t old_output, const 
         (pack_dst_format[new_output_id] != (uint)DataFormat::Invalid)) {
         llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(new_output);
     }
+#ifdef ENABLE_LLK_ASSERT
+    else if (pack_dst_format[new_output_id] != (uint)DataFormat::Invalid) {
+        // Skipped for the same pack format: the block pack flags follow the output now current, not the one reconfigured last.
+        LLK_ASSERT_BLOCK(
+            ckernel::packer::llk_assert_pack_block_faces4 =
+                get_output_num_faces(new_output_id) == 4 && get_output_face_r_dim(new_output_id) == FACE_R_DIM);
+        LLK_ASSERT_BLOCK(ckernel::packer::llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format[new_output_id]));
+    }
+#endif
 }
 
 /**
