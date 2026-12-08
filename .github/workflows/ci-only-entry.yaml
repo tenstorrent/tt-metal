@@ -6,6 +6,9 @@ run-name: "CI-only ${{ github.event_name }} on #${{ github.event.issue.number ||
 #
 #   /ci-only add      snapshot the PR head into a new branch ci-only/pr-<N>,
 #                     after the four entry checks
+#   /ci-only update   move an existing ci-only/pr-<N> to the PR's current head,
+#                     after the same four checks; the 7-day expiry still counts
+#                     from the add
 #   /ci-only remove   delete ci-only/pr-<N>
 #   PR closed         delete ci-only/pr-<N>
 #
@@ -74,13 +77,14 @@ jobs:
           line="${COMMENT_BODY%%$'\n'*}"
           line="${line%$'\r'}"
           read -r command action extra <<< "$line"
+          usage="Expected '/ci-only add', '/ci-only update' or '/ci-only remove'"
           if [ "$command" != "/ci-only" ] || [ -n "${extra:-}" ]; then
-            echo "::error::Expected '/ci-only add' or '/ci-only remove'"
+            echo "::error::${usage}"
             exit 1
           fi
           case "${action:-}" in
-            add|remove) echo "command=${action}" >> "$GITHUB_OUTPUT" ;;
-            *) echo "::error::Expected '/ci-only add' or '/ci-only remove'"; exit 1 ;;
+            add|update|remove) echo "command=${action}" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::${usage}"; exit 1 ;;
           esac
 
       # Check 1 (also gates remove). No allowlist of bots or agents.
@@ -100,11 +104,24 @@ jobs:
             exit 1
           fi
 
+      # Fails early, before anyone is asked to approve, if there is nothing to
+      # update. The update job checks the state record as well.
+      - name: "Update: ci-only/pr-<N> exists"
+        if: steps.parse.outputs.command == 'update'
+        run: |
+          set -euo pipefail
+          err="$RUNNER_TEMP/err"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/ci-only/pr-${PR_NUMBER}" --silent 2>"$err"; then
+            cat "$err" >&2
+            echo "::error::ci-only/pr-${PR_NUMBER} does not exist. Run /ci-only add instead."
+            exit 1
+          fi
+
       # The snapshot is the PR head as this job reads it, seconds after the
       # comment. Everything after this point uses only this SHA.
       - name: "Check 2: same-repo PR into main; take the snapshot"
         id: snapshot
-        if: steps.parse.outputs.command == 'add'
+        if: steps.parse.outputs.command == 'add' || steps.parse.outputs.command == 'update'
         run: |
           set -euo pipefail
           pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
@@ -132,7 +149,7 @@ jobs:
           echo "Snapshot: ${sha}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: "Check 3: every changed path is under .github/"
-        if: steps.parse.outputs.command == 'add'
+        if: steps.parse.outputs.command == 'add' || steps.parse.outputs.command == 'update'
         env:
           SHA: ${{ steps.snapshot.outputs.sha }}
         run: |
@@ -163,7 +180,7 @@ jobs:
   # Check 4 needs org Members read, which only the bot token has.
   membership:
     needs: parse
-    if: needs.parse.outputs.command == 'add'
+    if: needs.parse.outputs.command == 'add' || needs.parse.outputs.command == 'update'
     runs-on: ubuntu-latest # joins the tailnet; ubuntu-slim cannot
     timeout-minutes: 10
     permissions:
@@ -272,7 +289,7 @@ jobs:
                  -f ref="refs/heads/${branch}" -f sha="${SHA}" --silent 2>"$err"; then
             cat "$err" >&2
             if grep -q "Reference already exists" "$err"; then
-              echo "::error::${branch} already exists. Run /ci-only remove first, then /ci-only add."
+              echo "::error::${branch} already exists. Run /ci-only update to move it to this PR's head."
             else
               echo "::error::Could not create ${branch}"
             fi
@@ -304,8 +321,103 @@ jobs:
           \`ci-only/pr-${PR_NUMBER}\` is in the CI-testing environment at ${SHA}.
 
           Test by dispatching workflows on it, for example \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
-          It is frozen: later pushes to this PR are not included. To test newer commits, run \`/ci-only remove\`, then \`/ci-only add\`.
+          It is frozen: later pushes to this PR are not included. To test newer commits, run \`/ci-only update\`.
           It is deleted after 7 days, or when this PR closes.
+          EOF
+          )"
+
+  # Moves the existing branch to the new snapshot. The ruleset lets only the
+  # bot do this. Force, because the PR branch may have been rebased.
+  update:
+    needs: [parse, membership, approve]
+    if: >-
+      always()
+      && needs.parse.result == 'success'
+      && needs.parse.outputs.command == 'update'
+      && needs.membership.result == 'success'
+      && (needs.membership.outputs.editor == 'true' || needs.approve.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ci-only-pr-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PR_NUMBER: ${{ github.event.issue.number }}
+      SHA: ${{ needs.parse.outputs.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/ci-only-bot-token
+            .github/scripts/ci-only
+
+      - id: bot
+        uses: ./.github/actions/ci-only-bot-token
+        with:
+          ts-client-id: ${{ vars.TS_VAULT_OSPO_CLIENT_ID }}
+          ts-audience: ${{ vars.TS_VAULT_OSPO_AUDIENCE }}
+
+      # The state record, not the branch, says the PR is in CI-testing. A
+      # branch with no record is left for the expiry sweep to delete.
+      - name: Check the state record
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          set +e
+          python3 .github/scripts/ci-only/state.py get --pr "$PR_NUMBER" >/dev/null
+          found=$?
+          set -e
+          case "$found" in
+            0) ;;
+            1) echo "::error::PR #${PR_NUMBER} is not in CI-testing. Run /ci-only add instead."; exit 1 ;;
+            *) echo "::error::Could not read the state store"; exit 1 ;;
+          esac
+
+      - name: Move ci-only/pr-${{ github.event.issue.number }} to the snapshot
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          branch="ci-only/pr-${PR_NUMBER}"
+          err="$RUNNER_TEMP/err"
+          if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${branch}" \
+                 -f sha="${SHA}" -F force=true --silent 2>"$err"; then
+            cat "$err" >&2
+            echo "::error::Could not move ${branch}. If it was removed, run /ci-only add."
+            exit 1
+          fi
+          echo "Moved ${branch} to ${SHA}"
+
+      # Fail closed, as in add: if the record does not match the branch, the
+      # branch does not stay.
+      - name: Update the state record
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          if ! python3 .github/scripts/ci-only/state.py update \
+                 --pr "$PR_NUMBER" --sha "$SHA" --run-url "$RUN_URL"; then
+            bash .github/scripts/ci-only/teardown.sh "$PR_NUMBER" "its state could not be updated" || true
+            exit 1
+          fi
+
+      - name: Report on the PR
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+        run: |
+          set -euo pipefail
+          added_at="$(python3 .github/scripts/ci-only/state.py get --pr "$PR_NUMBER" | jq -r .added_at)" \
+            || added_at="see the state store"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
+          \`ci-only/pr-${PR_NUMBER}\` now points at ${SHA}.
+
+          It is still deleted 7 days after it was added (${added_at}), or when this PR closes.
           EOF
           )"
 

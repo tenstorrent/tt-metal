@@ -14,14 +14,26 @@ Use this to run a change to `.github/` on real CI infrastructure, with the
 4. Test by dispatching workflows on that branch:
    `gh workflow run <workflow> --ref ci-only/pr-<N>`.
    Runs started by `pull_request` never get the environment or its secrets.
-5. To test newer commits, comment `/ci-only remove`, then `/ci-only add` again.
-   The add re-runs every check on the new head.
+5. To test newer commits, push them to your PR and comment `/ci-only update`.
+   The bot re-runs every check on the new head, including the `CI-Editors`
+   approval if you need one, then moves `ci-only/pr-<N>` to it.
 
 `ci-only/pr-<N>` has no PR of its own and is frozen: nobody, admins included,
-can push to it, update it or delete it. Your PR branch is never frozen.
+can push to it, update it or delete it. Only the bot moves it, on
+`/ci-only update`. Your PR branch is never frozen.
 
 The branch is deleted when you run `/ci-only remove`, 7 days after it was added
-(with no warning), or when the PR closes. Merging follows the normal review.
+(with no warning), or when the PR closes. `/ci-only update` does not restart
+the 7 days; `/ci-only remove` then `/ci-only add` does. Merging follows the
+normal review.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/ci-only add` | Runs the entry checks, then creates `ci-only/pr-<N>` at your PR's head |
+| `/ci-only update` | Runs the entry checks again, then moves the existing `ci-only/pr-<N>` to your PR's current head |
+| `/ci-only remove` | Deletes `ci-only/pr-<N>` |
 
 ## Entry checks
 
@@ -34,7 +46,8 @@ The branch is deleted when you run `/ci-only remove`, 7 days after it was added
 
 ## How it works
 
-- `.github/workflows/ci-only-entry.yaml` handles add, remove and PR close.
+- `.github/workflows/ci-only-entry.yaml` handles add, update, remove and PR
+  close.
 - `.github/workflows/ci-only-expiry.yaml` deletes expired branches daily.
 - Both run only from `main`. The tenstorrent bot's token comes from Vault
   (`.github/actions/ci-only-bot-token`), and the Vault role issues it only to
