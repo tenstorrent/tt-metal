@@ -11,6 +11,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "ttnn/cpp/ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "api/tensor/noc_traits.h"
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_rc_choice.hpp"
 
 using namespace ttnn::operations::ccl::common;
 
@@ -367,6 +368,9 @@ void kernel_main() {
     // moe_compute's dm1 reads the e_t tensor (token id + k slot per entry) for its output rows as
     // soon as metadata_ready releases it, so the drain publishes that tensor before the release.
     constexpr bool local_output = get_named_compile_time_arg_val("local_output") == 1;
+    // The mapping carries a copy choice table in its last page (tilize_rc_choice.hpp)
+    constexpr bool rc_choice = get_named_compile_time_arg_val("rc_choice") == 1;
+    static_assert(!rc_choice || get_named_compile_time_arg_val("rc_hist_words") == moe_rc::kHistWords);
 
     Semaphore<> partial_metadata_ready_sem(partial_metadata_ready_semaphore_id);
     Semaphore<> metadata_ready_sem(metadata_ready_semaphore_id);
@@ -454,6 +458,8 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t dispatch_index =
         axis == ReplicateGroup::COLS ? linearized_mesh_coord / mesh_cols : linearized_mesh_coord % mesh_cols;
     constexpr uint32_t tokens_per_device = tokens / dispatch_devices;
+    static_assert(
+        !rc_choice || (axis != ReplicateGroup::NONE && experts_per_device <= 32 && mapping_pages > num_devices));
 
     // Aligned row size for expert_activation buffer (in bytes)
     constexpr uint32_t aligned_activation_row_bytes =
@@ -530,12 +536,30 @@ void kernel_main() {
 
     // DEBUG: print_expert_activation_buffer<experts_per_device, l1_alignment>(cb_expert_activation, 0, tokens);
 
+    moe_rc::Group rc_group;
+    bool rc_on = false;
+    uint32_t rc_hist[moe_rc::kGroupMax];
+    if constexpr (rc_choice) {
+        constexpr uint32_t group =
+            axis == ReplicateGroup::COLS ? linearized_mesh_coord % mesh_cols : linearized_mesh_coord / mesh_cols;
+        rc_on = moe_rc::setup(
+            reinterpret_cast<const uint16_t*>(
+                cb_mapping_tensor.get_read_ptr() + num_devices * aligned_mapping_page_size),
+            group,
+            dispatch_index,
+            rc_group);
+        for (uint32_t li = 0; li < moe_rc::kGroupMax; ++li) {
+            rc_hist[li] = 0;
+        }
+    }
+
     // Get pointer to the mapping data
     uint16_t* expert_to_device_map = reinterpret_cast<uint16_t*>(
         cb_mapping_tensor.get_read_ptr() + linearized_mesh_coord * aligned_mapping_page_size);
     uint16_t local_expert_ids[experts_per_device];
     uint32_t local_expert_count = 0;
-    for (uint32_t i = 0; i < experts; i++) {
+    // the copy choice scan finds the local slots through the table instead
+    for (uint32_t i = 0; i < (rc_on ? 0 : experts); i++) {
         uint16_t expert_mesh_coord = expert_to_device_map[i];
         if (expert_mesh_coord == linearized_mesh_coord) {
             if (local_expert_count >= experts_per_device) {
@@ -578,8 +602,46 @@ void kernel_main() {
     uint32_t prev_device_in_group = UINT32_MAX;
     const uint16_t* source_device_mapping = nullptr;
 
+    // Copy choice scan: every id of the group counts in the histogram; an id of an expert this chip may run (home
+    // or copy slot) is recorded as the stock scan records it.
+    if constexpr (rc_choice) {
+        for (uint32_t t = ncrisc_token_start; rc_on && t < ncrisc_token_end; t++) {
+            const uint16_t* token_indices =
+                reinterpret_cast<const uint16_t*>(indices_base + t * aligned_indices_page_size);
+            const uint16_t* token_scores =
+                reinterpret_cast<const uint16_t*>(scores_base + t * aligned_scores_page_size);
+            uint32_t* expert_activation_l1_ptr = nullptr;
+            for (uint32_t k = 0; k < selected_experts_k; k++) {
+                const uint32_t li = token_indices[k] - rc_group.c0;  // ids below c0 wrap past ng
+                if (li >= rc_group.ng) {
+                    continue;
+                }
+                rc_hist[li]++;
+                const uint32_t e = rc_group.slot[li];
+                if (e == moe_rc::kNone) {
+                    continue;
+                }
+                if (expert_activation_l1_ptr == nullptr) {
+                    expert_activation_l1_ptr = reinterpret_cast<uint32_t*>(
+                        expert_activation_base + num_activated_tokens * aligned_activation_row_bytes);
+                    expert_activation_l1_ptr[0] = t;
+                }
+                expert_activation_l1_ptr[1 + e] = k;
+                expert_activation_l1_ptr[1 + experts_per_device + e] = static_cast<uint32_t>(token_scores[k]);
+                uint32_t* e_t_entry = reinterpret_cast<uint32_t*>(
+                    e_t_buffer_base + (e * (tokens + 1) + num_activated_tokens_per_expert[e]) * e_t_entry_size);
+                e_t_entry[0] = t;
+                e_t_entry[1] = k;
+                num_activated_tokens_per_expert[e]++;
+            }
+            if (expert_activation_l1_ptr != nullptr) {
+                num_activated_tokens++;
+            }
+        }
+    }
+
     // NCRISC processes first half of this core's tokens
-    for (uint32_t t = ncrisc_token_start; t < ncrisc_token_end; t++) {
+    for (uint32_t t = ncrisc_token_start; !rc_on && t < ncrisc_token_end; t++) {
         // source_device only changes every tokens_per_device tokens
         const uint32_t device_in_group = t / tokens_per_device;
 
@@ -651,6 +713,11 @@ void kernel_main() {
     cb_brisc_expert_counts.wait_front(one_page);
     volatile tt_l1_ptr uint32_t* brisc_counts =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_brisc_expert_counts.get_read_ptr());
+    if constexpr (rc_choice) {
+        if (rc_on) {
+            moe_rc::add_hist(rc_hist, brisc_counts + experts_per_device);
+        }
+    }
 
     // Wait for BRISC's e_t buffer to be ready
     cb_brisc_e_t.wait_front(one_page);
@@ -733,7 +800,24 @@ void kernel_main() {
         if (num_tilize_cores > 1) {
             // Wait for all non-drain cores to send their counts
             partial_metadata_ready_sem.wait(num_tilize_cores - 1);
+        }
 
+        // Copy choice: bit e set, local slot e's list is dropped (the other chip of the pair runs the expert)
+        uint32_t rc_drop = 0;
+        if constexpr (rc_choice) {
+            if (rc_on) {
+                for (uint32_t core_idx = 1; core_idx < num_tilize_cores; core_idx++) {
+                    moe_rc::add_hist(
+                        rc_hist,
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                            cb_remote_counts.get_read_ptr() + (core_idx - 1) * remote_counts_entry_size) +
+                            experts_per_device + 1);
+                }
+                rc_drop = moe_rc::choose<dispatch_devices, tokens_per_chunk>(rc_group, rc_hist, dispatch_index);
+            }
+        }
+
+        if (num_tilize_cores > 1) {
             // Read counts from each non-drain core and consolidate their buffers
             // tilize_noc_x and tilize_noc_y arrays were populated from runtime args earlier
             const uint32_t remote_counts_base = cb_remote_counts.get_read_ptr();
@@ -757,7 +841,7 @@ void kernel_main() {
                 // Remote core's e_t buffer is at the same CB address, entries start at offset 0 for each expert
                 for (uint32_t e = 0; e < experts_per_device; e++) {
                     uint32_t remote_count = remote_e_t_counts[e];
-                    if (remote_count > 0) {
+                    if (remote_count > 0 && !((rc_drop >> e) & 1)) {
                         // Source: remote core's e_t buffer, expert e's section starts at 0
                         uint32_t remote_e_t_addr = cb_e_t.get_write_ptr() + e * (tokens + 1) * e_t_entry_size;
 
@@ -800,6 +884,14 @@ void kernel_main() {
 
             // Wait for all consolidation reads to complete
             noc_obj.async_read_barrier();
+        }
+
+        if constexpr (rc_choice) {
+            for (uint32_t e = 0; e < experts_per_device; e++) {
+                if ((rc_drop >> e) & 1) {
+                    num_activated_tokens_per_expert[e] = 0;
+                }
+            }
         }
 
         // cap off e_t buffer with -1 (now includes merged counts, 16B aligned entries)
@@ -962,6 +1054,11 @@ void kernel_main() {
             counts_ptr[e] = num_activated_tokens_per_expert[e];
         }
         counts_ptr[experts_per_device] = num_activated_tokens;
+        if constexpr (rc_choice) {
+            if (rc_on) {
+                moe_rc::pack_hist(counts_ptr + experts_per_device + 1, rc_hist);
+            }
+        }
 
         // Write counts to drain core's remote_counts_cb
         noc_obj.async_write(

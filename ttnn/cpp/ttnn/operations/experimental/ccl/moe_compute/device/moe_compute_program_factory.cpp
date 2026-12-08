@@ -394,6 +394,16 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     uint32_t experts = tilize_mapping_shape[-1];
     // physical experts per device, replicated shared experts are counted per device
     uint32_t experts_per_device = tensor_args.matmul_w0_w1_tensor.logical_shape()[2];
+    // MOE_COMPUTE_RC_CHOICE=1 (DSV4.1-Flash DSV41_MOE_RC_CHOICE=tilize): a mapping with one page more than the mesh has
+    // devices carries a copy choice table in that page, and the tilize cores choose between an expert's home and copy
+    // slots (kernels/tilize_rc_choice.hpp). Its histograms travel with the counts the tilize cores already exchange.
+    const bool rc_choice =
+        moe_compute_env_flag("MOE_COMPUTE_RC_CHOICE", false) && tilize_mapping_pages == num_devices + 1;
+    const uint32_t rc_hist_words = rc_choice ? 32u : 0u;  // moe_rc::kHistWords
+    TT_FATAL(
+        !rc_choice || experts_per_device <= 32,
+        "moe_compute: the copy choice drops slots by a 32-bit mask, got {} experts per device",
+        experts_per_device);
     uint32_t selected_experts_k = tilize_indices_shape[-1];
 
     // Output/Combine input core dims, for core selection. These are top-level (lifted) so they
@@ -790,7 +800,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         desc,
         brisc_expert_counts_cb_id,
         tilize_core_range_set,
-        static_cast<uint32_t>(sizeof(uint32_t) * experts_per_device),  // all counts in one page
+        static_cast<uint32_t>(sizeof(uint32_t) * (experts_per_device + rc_hist_words)),  // all counts in one page
         1,
         tt::DataFormat::UInt32);
 
@@ -818,7 +828,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     // CB for receiving counts from non-drain tilize cores (only used on drain core)
     // Each non-drain core sends: [e_t_count_expert0, e_t_count_expert1, activated_count]
     // Layout: 3 values per core × (tilize_num_cores - 1) cores, 16B aligned per core's data
-    uint32_t counts_per_remote_core = experts_per_device + 1;  // e_t counts + activated count
+    uint32_t counts_per_remote_core = experts_per_device + 1 + rc_hist_words;  // e_t counts, activated count, hist
     uint32_t remote_counts_entry_size = tt::align(counts_per_remote_core * sizeof(uint32_t), l1_alignment);
     push_cb(
         desc,
@@ -1075,7 +1085,9 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         {"compute_only", args.path == MoEComputePath::ComputeOnly ? 1u : 0u},
         // SingleCluster: no combine kernels either; the drain publishes the e_t tensor (token id + k
         // slot per entry) before releasing the matmul cores, since dm1 reads it for its output rows.
-        {"local_output", local_output ? 1u : 0u}};
+        {"local_output", local_output ? 1u : 0u},
+        {"rc_choice", rc_choice ? 1u : 0u},
+        {"rc_hist_words", rc_hist_words}};
 
     std::vector<uint32_t> tilize_compile_time_args = {};
     tt::tt_metal::TensorAccessorArgs(tilize_input_tensor.buffer()).append_to(tilize_compile_time_args);

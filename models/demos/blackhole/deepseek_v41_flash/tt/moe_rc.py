@@ -22,6 +22,15 @@ The choice is made after the dispatch, so every chip that may run a token's expe
   to the replica chip (all_to_all_dispatch_metadata's sparse bidirectional writer). The chip that runs the expert after
   the choice always holds the token, and moe_compute / moe_tail keep the plain mapping, so the result is unchanged.
 
+``DSV41_MOE_RC_CHOICE`` picks where the choice is made:
+- ``op`` (default): the ``rc_choice`` op above, between the dispatch and moe_compute.
+- ``tilize``: inside moe_compute's tilize cores, no separate op and no renamed ids. moe_compute gets a per-layer
+  mapping with one extra page, the choice table (``Plan.cmp_page``; layout in moe_compute's
+  kernels/tilize_rc_choice.hpp). Every tilize core counts the group's ids while it scans them and records the tokens of
+  an expert with a copy in both the home and the copy slot. The drain core makes rc_choice's choice from the summed
+  counts and drops the losing slot's token list. The kept list has the tokens and k of the renamed path, so the result
+  is the same bit-exact one.
+
 Weights: ``build_weights`` turns the 12-slot tensors of a layer (cache upload, unchanged) into 12 + R slots on the
 device. The home slots are copied chip-locally. A replica slot is copied from a column-rotated upload of the same
 cache file (per-device host shards permuted, no repacking). No new disk cache.
@@ -43,6 +52,7 @@ E_ALL, ROWS, COLS, EPC = 384, 4, 8, 12
 W_TAB = 576  # u16 entries of one layer's choice table page (rc_choice.cpp layout)
 T_LUT, T_HOME, T_REP, T_ENT = 16, 400, 448, 496
 ENT_W = 4  # u16 per replica entry (li, replica row, replica id, 0): two aligned u32 words for the kernel
+C_HDR = 32  # u16 header of the tilize choice table page (tilize_rc_choice.hpp kTableHeader)
 PR_WORDS = 64  # u32 words of one chip's slot-pair page (rc_copy.cpp)
 
 
@@ -58,6 +68,13 @@ def dispatch_mode():
     """DSV41_MOE_RC_DISPATCH: bcast (BROADCAST in the column, default) or sparse (home + replica chips only)"""
     v = os.environ.get("DSV41_MOE_RC_DISPATCH", "bcast") or "bcast"
     assert v in ("bcast", "sparse"), v
+    return v
+
+
+def choice_mode():
+    """DSV41_MOE_RC_CHOICE: op (the rc_choice op, default) or tilize (inside moe_compute's tilize cores)"""
+    v = os.environ.get("DSV41_MOE_RC_CHOICE", "op") or "op"
+    assert v in ("op", "tilize"), v
     return v
 
 
@@ -125,6 +142,24 @@ class Plan:
                 m[e] = 0x5000 | (1 << (8 + int(self.rep[l, e]) // COLS)) | m[e]
         return m
 
+    def cmp_page(self, l, on=True):
+        """u16 [384 + 32 R] choice table page of layer l for moe_compute's tilize cores (tilize_rc_choice.hpp): [0] experts
+        with a copy (0 = off), [1] EPC, [2] experts per column, [8 + c] first expert of column c, [32 + e] the copy of
+        expert e as (row of its chip << 8) | its local slot, or 0xFFFF"""
+        W = E_ALL + ROWS * COLS * self.R
+        assert C_HDR + E_ALL <= W, W
+        t = np.full(W, 0xFFFF, dtype=np.uint16)
+        t[:C_HDR] = 0
+        t[1], t[2] = EPC, 48
+        t[8 : 8 + COLS] = np.arange(COLS) * 48
+        n = 0
+        for (l2, c, j), e in self.slot_src.items():
+            if l2 == l:
+                t[C_HDR + e] = ((c // COLS) << 8) | (EPC + j)
+                n += 1
+        t[0] = n if on else 0
+        return t
+
     def table(self, l, col, on=True):
         """u16 [W_TAB] choice table of layer l for mesh column col (rc_choice.cpp layout); on=False: no replica entries"""
         t = np.full(W_TAB, 0xFFFF, dtype=np.uint16)
@@ -183,7 +218,7 @@ class Plan:
         return out
 
 
-_STATE = {"plan": None, "tab": None, "disp": {}}
+_STATE = {"plan": None, "tab": None, "disp": {}, "cmp": {}, "on": True}
 
 
 def plan():
@@ -225,11 +260,26 @@ def tables(md):
 
 
 def set_tables(md, on):
-    """switch the replica choice on / off in place (the traces keep the table address)"""
-    host = ttnn.from_torch(
-        table_tensor(md, on=on), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mesh_mapper(md)
-    )
-    ttnn.copy_host_to_device_tensor(host, tables(md))
+    """switch the replica choice on / off in place (the traces keep the table addresses): the rc_choice op's tables and
+    every installed layer's tilize choice page"""
+    _STATE["on"] = bool(on)
+    if _STATE["tab"] is not None:
+        host = ttnn.from_torch(
+            table_tensor(md, on=on), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mesh_mapper(md)
+        )
+        ttnn.copy_host_to_device_tensor(host, _STATE["tab"])
+    for layer, t in sorted(_STATE["cmp"].items()):
+        host = ttnn.from_torch(
+            _cmp_host(layer, on), dtype=t.dtype, layout=t.layout, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
+        )
+        ttnn.copy_host_to_device_tensor(host, t)
+
+
+def _cmp_host(layer, on):
+    """moe_compute's mapping of layer l with the tilize choice table as its last page, [32 + 1, 384 + 32 R]"""
+    p = plan()
+    m = torch.tensor(p.mapping(), dtype=torch.int32).unsqueeze(0).repeat(ROWS * COLS, 1)
+    return torch.cat([m, torch.from_numpy(p.cmp_page(layer, on).astype(np.int32)).unsqueeze(0)], 0)
 
 
 def _disp_host(md, layer, mode):
@@ -461,5 +511,17 @@ def install(block, cache_dir):
             mesh_mapper=ttnn.ReplicateTensorToMesh(md),
         )
         _STATE["disp"][int(layer)] = es.rc_disp_map
+    if choice_mode() == "tilize":
+        os.environ["MOE_COMPUTE_RC_CHOICE"] = "1"  # moe_compute reads the extra mapping page as the choice table
+        es.rc_cmp_map = ttnn.from_torch(
+            _cmp_host(layer, _STATE["on"]),
+            device=md,
+            dtype=old.dtype,
+            layout=old.layout,
+            memory_config=old.memory_config(),
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
+        _STATE["cmp"][int(layer)] = es.rc_cmp_map
+    else:
+        tables(md)
     es.rc_layer = int(layer)
-    tables(md)

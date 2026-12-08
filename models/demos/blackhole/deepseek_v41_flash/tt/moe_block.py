@@ -82,10 +82,15 @@ class _TailDecode(TTMoEDecode):
             output_tensors=self.buffers.tt_dispatch_output_tensors,
             cross_device_semaphore=self.buffers.dispatch_global_semaphore,
         )
+        cmp_map = self.expert_state.tt_expert_mapping
         if rcl is not None:
-            from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
+            # the tilize cores choose (the mapping's extra page is the choice table), or the rc_choice op renames ids
+            cmp_map = getattr(self.expert_state, "rc_cmp_map", None)
+            if cmp_map is None:
+                from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
 
-            moe_rc.rc_choice(o_idx, moe_rc.tables(self._mesh), rcl)
+                moe_rc.rc_choice(o_idx, moe_rc.tables(self._mesh), rcl)
+                cmp_map = self.expert_state.tt_expert_mapping
         if d_x:
             ttnn.deallocate(x_t)
         if d_s:
@@ -94,7 +99,7 @@ class _TailDecode(TTMoEDecode):
             sparse,
             o_idx,
             o_sc,
-            self.expert_state.tt_expert_mapping,
+            cmp_map,
             self.expert_state.tt_w0_w1,
             self.expert_state.tt_w2,
             layer_id=layer_id,

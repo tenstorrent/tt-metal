@@ -15,7 +15,9 @@ compared bit for bit with the first arm of the same ids (run-to-run determinism)
 (the round), median of 3 x 20 replays after 3 warm ones. Results: FD_OUT/moebal_ab.json and MB_AB lines.
 MB_RC=1: the model runs the real in-column replicas (DSV41_MOE_RC=R, tt/moe_rc.py); the arms are off (choice table
 without replica entries) and rc on the same real ids, and every rc arm's logits + pack must equal the off arm's bit for
-bit. Every arm also records a sha256 of its logits (cross-boot comparison with a stock boot).
+bit. Every arm also records a sha256 of its logits (cross-boot comparison with a stock boot). With
+DSV41_MOE_RC_CHOICE=tilize the choice is made inside moe_compute's tilize cores (no rc_choice op in the trace); the
+arms switch its table page the same way.
 With DSV41_MOE_RC_DISPATCH=sparse the arms also switch the per-layer dispatch mapping (MB_RC_ARMS, default rc,bc,rcbc):
 off = choice off + plain mapping (the stock sparse dispatch), rc = choice on + home and replica chips, bc = choice off +
 every chip of the column (BROADCAST's traffic), rcbc = choice on + every chip of the column (the bcast design). The
@@ -215,6 +217,7 @@ def test_moebal_round_ab(mesh_device):
             rc=int(os.environ.get("DSV41_MOE_RC", "0") or 0) if RC else 0,
             rc_table=os.environ.get("DSV41_MOE_RC_TABLE", "") if RC else "",
             rc_dispatch=moe_rc.dispatch_mode() if RC else "",
+            rc_choice=moe_rc.choice_mode() if RC else "",
             host=socket.gethostname(),
         )
     )
