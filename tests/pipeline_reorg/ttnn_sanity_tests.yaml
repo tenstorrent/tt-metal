@@ -31,6 +31,8 @@
     tests/ttnn/unit_tests/operations/data_movement/test_backward_embedding.py::test_embedding_bw_with_program_cache
     tests/ttnn/unit_tests/operations/data_movement/test_gather.py::test_gather_general
     tests/ttnn/unit_tests/operations/data_movement/test_gather.py::test_gather_codegen
+    tests/ttnn/unit_tests/operations/data_movement/test_gather.py::test_gather_native_cache_hit_replacement_allocations
+    tests/ttnn/unit_tests/operations/data_movement/test_gather.py::test_gather_native_rm_multi_core_sharded
     tests/ttnn/unit_tests/operations/data_movement/test_tosa_scatter.py::test_tosa_scatter_normal
     tests/ttnn/unit_tests/operations/data_movement/test_clone.py::test_clone_callback
     tests/ttnn/unit_tests/operations/data_movement/test_sort.py::test_sort_indices
