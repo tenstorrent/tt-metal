@@ -1,0 +1,30 @@
+# Task 1517 notes (Flash seed 42: device arms sway, float32 CPU reference holds)
+
+## State (run 5643, 12-08 10:00 EST)
+- Read-in done. No device job sent yet (0 of 3).
+- Step 3a started for forward 0 (its input is the start noise, the same on every side): detached `cpu1517`
+  (pid 2692526, 09:58 EST), `fasth3-cpu` with 8 threads on blx04 CPUs 16-23, rig `t1517/ref1517.py` (copy of
+  t1446/ref1446.py with `--transformer-dtype bfloat16`), launcher `t1517/cpu1517.sh 0`. Output:
+  `/home/smarton/fasth3/data/t1517/bf16-f0/forward00.pt` and `run.log`. Done marker: run 5643's `cpu1517.rc` (0 = the
+  forward is on disk).
+
+## Facts found
+- The authors' own runs use bfloat16: `src/hyperflow_h3_flash/pipeline.py:294` (components), `:303-308` (transformer,
+  `torch_dtype=torch.bfloat16`), `README.md:152`; repo Video-Rebirth/hyperflow-h3-flash at dc67ea77de77
+  (local: /home/smarton/fasth3/data/t1446/src-gh-flash/repo). Task 1446's reference forced float32
+  (`t1446/ref1446.py:253`, `:358-359`).
+- Reference per-forward files: /home/smarton/fasth3/data/t1446/ref-yyz2-c28u02-s42/forward00..05.pt
+  (`x`, `xa` = input of forward N; `v`, `va` = its velocity; float32; x is (1,33264,96), rows 0..1007 the start picture).
+- Arm O's seed-42 clip (blx04 job 691): /home/smarton/fasth3/data/t1445/out/flasho3/ (rows.npy = final latent).
+- Arm O already sets each accuracy switch the port has (t1445/runp1445.sh, label flasho*). No switch exists for: the
+  to_out/ff2/adaLN matmuls (HiFi2), the attention kernel's fp32 accumulation, bf16 state on the device.
+- Lane yyz2-d35u08: gate1467.sh said "not yet" at 09:45 EST (tt-buddy's list: reachable False). Task 1486 runs timing
+  jobs there.
+
+## Next steps
+1. Device dump of arm O, seed 42 (cell dump-O): own driver copy that wraps MiniMaxH3Transformer3DModel.forward and saves
+   input and velocity of each forward; plan `wex4s-n107-f6-a-s44,ex4s-n107-f6-a-s42`. Lane yyz2-d35u08 through
+   `t1467/start1467.sh own <tag> 570 t1517/<script>`; if taken for over 30 min, blx04 with own blx04-submit.sh (600 s).
+2. Compare per forward with the reference (cell first-parting-forward): cosine and PSNR of x_i and v_i.
+3. Read `bf16-f0/forward00.pt` against the reference's forward00.pt `v` (cell bf16-cpu-forward) and against the device's v_0.
+4. Cell accurate-defaults: arm O's switches named; a job only if something beyond arm O can be set.
