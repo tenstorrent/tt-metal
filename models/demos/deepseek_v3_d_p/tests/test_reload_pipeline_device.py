@@ -276,6 +276,69 @@ RESIDUE_PER_LAYER = 384 * 2**10
 RESIDUE_FIRST_BUILD = 10 * 2**20
 
 
+def _tt_ccl_dram_per_bank(mesh_device) -> int:
+    """DRAM a bank held by the mesh's TT_CCL (tt_ccl.get_tt_ccl, cached per mesh and shared by every runtime built
+    on it by design): its persistent buffers, e.g. sparse MLA's window-sized KV-prefix gather scratch, which a stage
+    allocates on first use and a later stage with the same window reuses."""
+    from models.demos.deepseek_v3_d_p.tt import tt_ccl
+
+    ccl = tt_ccl._tt_ccl_cache.get(mesh_device.id())
+    if ccl is None:
+        return 0
+    held, stack, seen = set(), [vars(ccl)], set()
+    while stack:
+        o = stack.pop()
+        if id(o) in seen:
+            continue
+        seen.add(id(o))
+        if isinstance(o, ttnn.Tensor):
+            if o.storage_type() == ttnn.StorageType.DEVICE and o.is_allocated():
+                held.add(o.buffer_address())
+        elif isinstance(o, dict):
+            stack.extend(o.values())
+        elif isinstance(o, (list, tuple, set)):
+            stack.extend(o)
+    return sum(
+        b.max_size_per_bank
+        for b in ttnn._ttnn.reports.get_buffers(mesh_device)
+        if b.buffer_type == ttnn.BufferType.DRAM and b.address in held
+    )
+
+
+def _dram_recorder(mesh_device, views: list):
+    """AdapterStageBuilder's dram_log for the tests: the DRAM view plus what the mesh's TT_CCL holds of it."""
+
+    def record(what, view):
+        views.append((what, {**view, "tt_ccl_per_bank": _tt_ccl_dram_per_bank(mesh_device)}))
+
+    return record
+
+
+def _teardown_residues(views, layer_counts: list) -> list:
+    """Per stage build in ``views`` (_dram_recorder's, in order): the residue its teardown left beyond what the
+    mesh's TT_CCL grew by (per-mesh state a later stage reuses, logged as tt_ccl_growth), the allowance for its
+    layers, and the DRAM a bank its KV caches held (the view after them less the view after the runtime). Logged."""
+    labels = [w.split(" ", 2)[2] for w, _ in views]
+    builds = len(layer_counts)
+    assert labels == ["before build", "runtime", "kv caches", "built", "torn down"] * builds, labels
+    rows = []
+    for b, layers in enumerate(layer_counts):
+        stage_views = [v for _, v in views[5 * b : 5 * b + 5]]
+        before, runtime, kv, _, after = (v["allocated_per_bank"] for v in stage_views)
+        tt_ccl_growth = stage_views[4]["tt_ccl_per_bank"] - stage_views[0]["tt_ccl_per_bank"]
+        rows.append(
+            {
+                "layers": layers,
+                "residue": after - before - tt_ccl_growth,
+                "tt_ccl_growth": tt_ccl_growth,
+                "allowance": (RESIDUE_FIRST_BUILD if b == 0 else 0) + RESIDUE_PER_LAYER * layers,
+                "kv_caches": kv - runtime,
+            }
+        )
+    logger.info(f"[reload] per stage build, B a bank (residue left by teardown, TT_CCL growth, allowance, KV): {rows}")
+    return rows
+
+
 def _live_device_tensors(min_bytes: int = 2**20) -> list:
     """Python-held device tensors of at least ``min_bytes`` a chip, largest first, each with what refers to it (an
     object's attribute, or a list/tuple and what holds that), up to three levels: who holds DRAM a teardown left."""

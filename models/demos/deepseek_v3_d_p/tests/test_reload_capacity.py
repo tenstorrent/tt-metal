@@ -399,7 +399,7 @@ def test_ml4_moe_forward_on_resident_rank(
         tp_axis=1,
     )
     runtime = adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    built = step(f"runtime of layers {list(probe_layers)} built from the cache")
+    step(f"runtime of layers {list(probe_layers)} built from the cache")
     kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
     step("their KV caches: the rank is resident")
     runtime.compile(kv)
@@ -417,7 +417,6 @@ def test_ml4_moe_forward_on_resident_rank(
         logger.info(f"[capacity] trace {out['trace_bytes'] / 2**20:.1f} MiB of the {TRACE_REGION >> 20} MiB region")
         save()
         runtime.release_trace()
-        del runtime, kv, rest_kv, held
         return
 
     start = max_seq_len - chunk
@@ -460,4 +459,3 @@ def test_ml4_moe_forward_on_resident_rank(
     forward()  # the device still runs a forward after a refused one
     step("forward after the squeeze")
     save()
-    del runtime, kv, rest_kv, held
