@@ -103,7 +103,7 @@ class ttMLA:
         ``mla_kv_a_proj_bf16`` (Mistral Large 4: its kv_a_layernorm weight is near zero except on a few channels, so
         bfloat8_b's shared block exponent on those channels' small weight columns becomes the whole latent's error),
         else bfloat8_b. ``as_tensor`` stamps the dtype into the tensorbin name, so both files share one stem and a file
-        at the other dtype is never read as this one."""
+        at the other dtype is never read as this one. ``config`` None (no model config at hand) is bfloat8_b."""
         return ttnn.bfloat16 if getattr(config, "mla_kv_a_proj_bf16", False) else ttnn.bfloat8_b
 
     @staticmethod

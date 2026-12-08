@@ -64,7 +64,6 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
     and it checks no indexer files, which a ``full``-indexer layer needs (a ``shared`` one owns none). A replicated
     layer whose cache holds only the TP-sharded ``mla.wkv_b1`` is complete too: ttMLA gathers the shards at load.
     """
-    import ttnn
     from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, indexer_layer_is_reused, resolve_has_indexer
     from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
@@ -77,8 +76,7 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
     direct_q = getattr(model_cfg, "Q_LORA_RANK", 0) is None
     ssmax = bool(getattr(model_cfg, "SSMAX_SCALING", False))
     # kv_a_proj_with_mqa is pinned to the dtype it loads at: a file at the other dtype is not this weight.
-    kv_a_proj_dtype = ttnn.bfloat16 if getattr(model_cfg, "KV_A_PROJ_BF16", False) else ttnn.bfloat8_b
-    suffixes = {"kv_a_proj_with_mqa": ttMLA.kv_weight_suffixes(kv_a_proj_dtype)["kv_a_proj_with_mqa"]}
+    suffixes = {"kv_a_proj_with_mqa": ttMLA.kv_weight_suffixes(ttMLA.kv_a_proj_dtype(hf_config))["kv_a_proj_with_mqa"]}
     for name in ttMLA.weight_names(bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)), direct_q=direct_q, ssmax=ssmax):
         stems = [f"{prefix}.mla.{name}"]
         if replicated and name == "wkv_b1":
@@ -111,6 +109,7 @@ def missing_trunk_categories(
     ``embedding`` / ``lm_head`` carry ``[-1]``. Uses the same per-component checks as
     ``TtPrefillTransformer.check_cache_complete``, one category at a time.
     """
+    from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
     from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import TtMoEGatePrefill, gate_bias_centered
     from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
     from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import TtSharedExpert
@@ -138,6 +137,8 @@ def missing_trunk_categories(
             miss(EMBEDDING, -1)
 
     first_k_dense = model_cfg.NUM_DENSE_LAYERS
+    # The KV branch's files, kv_a_proj_with_mqa at the dtype the model loads it at (ttMLA.kv_a_proj_dtype).
+    kv_suffixes = ttMLA.kv_weight_suffixes(ttMLA.kv_a_proj_dtype(hf_config))
     last_layer_idx = first_layer_idx + num_layers - 1
     for layer_idx in range(first_layer_idx, first_layer_idx + num_layers):
         prefix = f"layer_{layer_idx}"
@@ -148,10 +149,7 @@ def missing_trunk_categories(
                 miss(NORMS, layer_idx)
             if not (
                 exists
-                and all(
-                    pattern_exists(f"{prefix}.mla.{name}*.tensorbin", "MLA")
-                    for name in ("kv_a_layernorm", "kv_a_proj_with_mqa")
-                )
+                and all(pattern_exists(f"{prefix}.mla.{name}{suffix}", "MLA") for name, suffix in kv_suffixes.items())
             ):
                 miss(MLA, layer_idx)
             continue

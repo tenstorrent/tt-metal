@@ -147,6 +147,7 @@ class TtPrefillBlock(LightweightModule):
             direct_q = getattr(model_cfg, "Q_LORA_RANK", 0) is None
             ssmax = bool(getattr(model_cfg, "SSMAX_SCALING", False))
             owns_kv, has_indexer = True, False
+            # Without the config, kv_a_proj's dtype follows the model constant the config's flag is built from.
             kv_a_proj_dtype = ttnn.bfloat16 if getattr(model_cfg, "KV_A_PROJ_BF16", False) else ttnn.bfloat8_b
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
