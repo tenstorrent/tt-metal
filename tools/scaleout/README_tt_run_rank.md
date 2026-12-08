@@ -100,8 +100,21 @@ a stop or a mixed MPI install), so the failing rank, its host and the cause show
 - **A rank never outlives its daemon**: if the daemon that started it dies, the rank gets SIGTERM, then SIGKILL the
   stop grace later.
 - **Ctrl-C at mpirun** is still prterun's kill (SIGTERM, then SIGKILL 250 ms later). Only tt-run makes it graceful.
+- **Every rank checks its host, and every rank's result, before any program starts**: the wrapper runs the [host checks](src/tt_run_rank_checks.cpp)
+  that apply to the job (today RoCE: with the UCX PML and an RDMA transport in `UCX_TLS`, as tt-run
+  `--transport roce` sets them, an ACTIVE RDMA port with its own verbs device in `/dev/infiniband`, UCX, and the UCX PML
+  in the Open MPI the rank loads, which may differ from the launcher's). It sends
+  its result to every rank over PMIx and waits for theirs (up to 60 s); if any rank failed, no rank starts its program
+  and the job exits 1. The failed rank prints `[rank R] E101 ROCE_NO_RDMA_PORT: <message> [<detail>] (on HOST, pid P);
+  stopping the job (exit 1)`, and the lowest healthy rank one line naming every failed rank. A rank never heard is
+  reported as E601, and so is a rank without a PMIx connection in a job of several ranks: it cannot take part, so it
+  does not start.
 - **Report codes**: [the private report definitions](tt_run/mpi_rank_report.hpp) define the
-  shared C++ report structure and codes. The hundreds digit identifies the category (5 program, 6 launch, 7 checkpoint). The guard writes reports as JSON lines for tt-run.
+  shared C++ report structure and codes. The hundreds digit identifies the category (1 RoCE, 2 TCP, 3 system,
+  4 dependency, 5 program, 6 launch, 7 checkpoint). The guard writes reports as JSON lines for tt-run.
+- **A UCX rank gets its locked-memory limit**: with `UCX_TLS` set (tt-run `--transport roce`), the rank's soft
+  `RLIMIT_MEMLOCK` is raised to the hard one, since RDMA buffers are registered in locked memory and Slurm hands ranks
+  the submitting shell's soft limit (often 8 MB).
 - **One more process per rank**: the rank is the wrapper's child. Tools that find a rank by its parent pid see the
   wrapper first.
 

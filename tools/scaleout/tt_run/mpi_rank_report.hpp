@@ -12,12 +12,16 @@
 namespace tt::tt_metal::distributed::multihost {
 
 // What a rank's tt-run-rank reports: its stop line's E<code>, and the report the guard passes to tt-run. Stable wire
-// identifiers, grouped by their hundreds digit (5 program, 6 launch,
+// identifiers, grouped by their hundreds digit (1 RoCE, 2 TCP, 3 system, 4 dependency, 5 program, 6 launch,
 // 7 checkpoint). Python mirrors these definitions in ttrun.py (ReportCode); test_ttrun.py fails when the two differ.
 enum class RankReportCode : int {
     NONE = 0,
+    ROCE_NO_RDMA_PORT = 101,
+    ROCE_NO_UCX = 102,
+    ROCE_NO_UCX_PML = 103,
     PROGRAM_FAILED = 501,
     PROGRAM_SIGNALED = 502,
+    RANK_NEVER_CHECKED = 601,
     LAUNCH_TIMEOUT = 602,
     MPI_INIT_TIMEOUT = 603,
     PROGRAM_STARTED = 701,

@@ -20,6 +20,7 @@ from loguru import logger
 class Category(IntEnum):
     """A rank report code's hundreds digit."""
 
+    ROCE = 1
     TCP = 2
     SYSTEM = 3
     DEPENDENCY = 4
@@ -31,8 +32,12 @@ class Category(IntEnum):
 class ReportCode(IntEnum):
     """What tt-run-rank reports. Mirrors mpi_rank_report.hpp."""
 
+    ROCE_NO_RDMA_PORT = 101
+    ROCE_NO_UCX = 102
+    ROCE_NO_UCX_PML = 103
     PROGRAM_FAILED = 501
     PROGRAM_SIGNALED = 502
+    RANK_NEVER_CHECKED = 601
     LAUNCH_TIMEOUT = 602
     MPI_INIT_TIMEOUT = 603
     PROGRAM_STARTED = 701

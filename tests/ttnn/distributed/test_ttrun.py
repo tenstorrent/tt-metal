@@ -628,7 +628,7 @@ class TestLegacyFlow:
         monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: "tt-run-rank")
         args = ["--stop-grace", "8", "--dry-run", "--rank-binding", str(sample_rank_binding_yaml), "echo"]
         with patch("subprocess.run") as launch:
-            result = runner.invoke(main, args)
+            result = runner.invoke(main, ["--transport", "tcp", *args])
         launch.assert_not_called()
         assert result.exit_code == 0, result.output
         assert "tt-run-rank --stop-grace 6 --" in result.output
@@ -1722,7 +1722,10 @@ class TestJobOwnership:
         i = cmd.index(str(wrapper))
         assert cmd[i : i + 6] == [str(wrapper), "--stop-grace", "118", "--", "python3", "train.py"], cmd
         with patch.object(ttrun_module, "run_launcher", return_value=0) as launch:
-            result = runner.invoke(main, ["--rank-binding", str(sample_rank_binding_yaml), "--debug-gdbserver", "echo"])
+            result = runner.invoke(
+                main,
+                ["--transport", "tcp", "--rank-binding", str(sample_rank_binding_yaml), "--debug-gdbserver", "echo"],
+            )
         assert result.exit_code == 0, result.output
         assert str(wrapper) not in launch.call_args.args[0] and launch.call_args.kwargs["launch_timeout"] is None
         monkeypatch.setattr(ttrun_module, "find_tt_run_rank_executable", lambda: None)
@@ -2417,7 +2420,8 @@ class TestJobOwnership:
         out = {}
         text = self._logged(lambda: out.setdefault("args", m.default_multihost_mpi_args(tcp_interface, mpi_args)))
         eager = ["--mca", "btl_tcp_eager_limit", "262144"]  # #67692, unless --mpi-args sets it
-        assert out["args"] == ["--mca", "btl", "self,tcp"] + eager + (["--mca"] + adds if adds else []), out["args"]
+        tcp = ["--mca", "pml", "ob1", "--mca", "btl", "self,tcp"]
+        assert out["args"] == tcp + eager + (["--mca"] + adds if adds else []), out["args"]
         if warns:
             assert warns in text, text
         else:
@@ -2555,7 +2559,7 @@ class TestJobOwnership:
         program = f"printf '%s\\n' {shlex.quote(frame)} >&\"$TT_RUN_RANK_FD\"; sleep 2; exit 3"
         t0 = time.monotonic()
         p = subprocess.Popen([wrapper, "--", "bash", "-c", program], stderr=subprocess.PIPE, text=True)
-        lines = [p.stderr.readline()]  # read until the wrapper reports the failure
+        lines = [p.stderr.readline()]  # the "up" line, the host's MPI versions, then the report
         while lines[-1] and "stopping the job" not in lines[-1]:
             lines.append(p.stderr.readline())
         took = time.monotonic() - t0
@@ -3207,3 +3211,216 @@ class TestRankReport:
         death = line.replace("E502 PROGRAM_SIGNALED: signal 9", "was killed by signal 9 (SIGKILL)")
         stop = m.RankReport.from_stop_line(m._STOP_LINE.search(death))
         assert (stop.code, stop.signal, stop.exit_code) == (m.ReportCode.PROGRAM_SIGNALED, 9, 137)
+
+
+class TestRoceTransport:
+    """--transport: one Transport chosen in main(); RoCE is the UCX PML on the launch line, UCX_TLS in each rank's
+    environment, and no ULFM; TCP is the ob1 PML over the TCP BTL."""
+
+    @pytest.fixture(autouse=True)
+    def tcp_after(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())
+
+    @staticmethod
+    def _warned(fn):
+        """fn's result and what tt-run logged at WARNING (loguru, so caplog does not see it)."""
+        from loguru import logger
+
+        lines = []
+        sink = logger.add(lambda msg: lines.append(str(msg)), level="WARNING")
+        try:
+            return fn(), "".join(lines)
+        finally:
+            logger.remove(sink)
+
+    @staticmethod
+    def _rdma(m, nic="mlx5_0:1 (Ethernet)", ucx=True):
+        return patch.object(m.RoceTransport, "detect_nic", return_value=nic), patch.object(
+            m.RoceTransport, "has_ucx_pml", return_value=ucx
+        )
+
+    def test_tcp_is_ob1_over_the_tcp_btl(self):
+        from ttnn.distributed import ttrun as m
+
+        assert m.Transport.resolve("tcp") == m.TcpTransport()
+        args = m.default_multihost_mpi_args(None, [])
+        assert args[:6] == ["--mca", "pml", "ob1", "--mca", "btl", "self,tcp"], args
+
+    @pytest.mark.parametrize(
+        "nic,ucx,ulfm,why",
+        [
+            ("mlx5_0:1 (Ethernet)", True, True, "ULFM"),
+            ("mlx5_0:1 (Ethernet)", True, "mca", "ULFM"),
+        ],
+        ids=["ulfm", "ulfm_mca"],
+    )
+    def test_without_roce_the_job_falls_back_to_tcp(self, nic, ucx, ulfm, why):
+        """auto takes TCP quietly when the job cannot run RoCE; an explicit --transport roce takes TCP with a WARNING."""
+        from ttnn.distributed import ttrun as m
+
+        mpi_args = {True: ["--with-ft", "ulfm"], "mca": ["--mca", "mpi_ft_enable", "1"]}.get(ulfm, [])
+        a, b = self._rdma(m, nic, ucx)
+        with a, b:
+            assert self._warned(lambda: m.Transport.resolve("auto", None, mpi_args)) == (m.TcpTransport(), "")
+            t, warned = self._warned(lambda: m.Transport.resolve("roce", None, mpi_args))
+        assert t == m.TcpTransport()
+        assert "WHOLE job runs over TCP" in warned and why in warned, warned
+
+    def test_roce_puts_the_ucx_pml_on_the_line_and_ucx_tls_in_each_rank(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        a, b = self._rdma(m)
+        with a, b:
+            t = m.Transport.resolve("auto")
+        assert t == m.RoceTransport()
+        monkeypatch.setattr(m, "TRANSPORT", t)
+        assert m.default_multihost_mpi_args("eth0", []) == ["--mca", "pml", "ucx"]  # no BTL, no TCP interface
+        assert t.rank_env("/lib") == {"UCX_TLS": "rc,sm,self"}
+        assert m.peer_failure_mca_args([], "tt-run-rank") == [], "ULFM crashes the UCX PML"
+
+    def test_roce_home_supplies_the_launcher_and_the_rank_libraries(self, tmp_path, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        a, b = self._rdma(m)
+        with a, b:
+            t = m.Transport.resolve("roce", tmp_path)
+        monkeypatch.setattr(m, "TRANSPORT", t)
+        assert m.get_mpi_launcher() == f"{tmp_path}/ompi-ucx/bin/mpirun"
+        launched = m.LaunchedJob.launch_env(["mpirun"], {"LD_LIBRARY_PATH": "/opt/mpi/lib"})
+        assert (
+            launched["LD_LIBRARY_PATH"] == f"{tmp_path}/ucx/lib:{tmp_path}/ompi-ucx/lib:/opt/mpi/lib"
+        ), "the launcher too"
+        assert t.rank_env("/lib")["LD_LIBRARY_PATH"] == f"{tmp_path}/ucx/lib:{tmp_path}/ompi-ucx/lib:/lib"
+        assert "PATH" not in t.rank_env("/lib") and os.environ.get("OMPI_MCA_pml") != "ucx", "no global env changes"
+
+    def test_ulfm_requested_reads_the_line_over_the_environment(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        monkeypatch.setenv("OMPI_MCA_mpi_ft_enable", "1")
+        assert m.RoceTransport.ulfm_requested([])
+        assert not m.RoceTransport.ulfm_requested(["--mca", "mpi_ft_enable", "0"]), "the line wins"
+        monkeypatch.delenv("OMPI_MCA_mpi_ft_enable")
+        assert not m.RoceTransport.ulfm_requested(["--mca", "btl", "self,tcp"])
+
+    def test_roce_home_defaults_to_tt_run_roce_home(self):
+        from ttnn.distributed import ttrun as m
+
+        option = next(p for p in m.main.params if p.name == "roce_home")
+        assert option.envvar == "TT_RUN_ROCE_HOME"
+        assert option.type.resolve_path, "absolute, so ranks in another directory find it"
+
+    def test_the_environment_cannot_override_the_transport(self):
+        from ttnn.distributed import ttrun as m
+
+        env = {"OMPI_MCA_pml": "ucx", "OMPI_MCA_btl": "self,vader", "UCX_TLS": "tcp"}
+        line = ["mpirun", *m.default_multihost_mpi_args(None, [])]
+        launched = m.LaunchedJob.launch_env(line, env)
+        assert "OMPI_MCA_pml" not in launched and "OMPI_MCA_btl" not in launched, launched
+
+    def test_mpi_args_still_win(self):
+        from ttnn.distributed import ttrun as m
+
+        args = m.default_multihost_mpi_args(None, ["--mca", "pml", "cm"])
+        assert not m.has_mca_param(args, "pml"), args
+
+    def test_detect_rdma_nic_needs_an_active_port_and_its_own_verbs_device(self, tmp_path):
+        from ttnn.distributed import ttrun as m
+
+        sys_, dev, verbs = tmp_path / "sys", tmp_path / "dev", tmp_path / "verbs"
+        for nic, state in (("mlx5_0", "4: ACTIVE"), ("mlx5_1", "1: DOWN")):
+            (sys_ / nic / "ports" / "1").mkdir(parents=True)
+            (sys_ / nic / "ports" / "1" / "state").write_text(state + "\n")
+            (sys_ / nic / "ports" / "1" / "link_layer").write_text("Ethernet\n")
+        dev.mkdir()
+        for node, nic in (("uverbs0", "mlx5_0"), ("uverbs1", "mlx5_1")):
+            (verbs / node).mkdir(parents=True)
+            (verbs / node / "ibdev").write_text(nic + "\n")
+        detect = lambda: m.RoceTransport.detect_nic(sys_, dev, verbs)
+        assert detect() is None, "no verbs device in /dev/infiniband (a container)"
+        (dev / "uverbs1").touch()
+        assert detect() is None, "only the DOWN NIC's verbs device is exposed"
+        (dev / "uverbs0").touch()
+        assert detect() == "mlx5_0:1 (Ethernet)"
+        (sys_ / "mlx5_0" / "ports" / "1" / "state").write_text("1: DOWN\n")
+        assert detect() is None
+
+    def test_notify_mode_keeps_the_job_on_tcp(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        monkeypatch.setattr(m, "ON_PEER_EXIT", "notify")
+        a, b = self._rdma(m)
+        with a, b:
+            assert m.Transport.resolve("auto") == m.TcpTransport()
+            t, warned = self._warned(lambda: m.Transport.resolve("roce"))
+        assert t == m.TcpTransport() and "on-peer-exit notify" in warned, warned
+
+    @pytest.mark.parametrize("choice", ["auto", "roce"])
+    @pytest.mark.parametrize("mca", [["--mca", "pml", "ucx"], ["--mca", "btl", "self,tcp"]], ids=["pml", "btl"])
+    def test_a_pml_or_btl_in_mpi_args_keeps_tt_run_off_roce(self, choice, mca):
+        """The job chose its own MPI transport: tt-run neither picks RoCE nor reruns it over TCP."""
+        from ttnn.distributed import ttrun as m
+
+        a, b = self._rdma(m)
+        with a, b:
+            assert m.Transport.resolve(choice, None, mca) == m.TcpTransport()
+
+    def test_without_a_port_here_auto_takes_tcp_and_roce_leaves_it_to_the_ranks(self):
+        from ttnn.distributed import ttrun as m
+
+        for nic, ucx in ((None, True), ("mlx5_0:1 (Ethernet)", False)):  # no port here; a launcher without the UCX PML
+            a, b = self._rdma(m, nic=nic, ucx=ucx)
+            with a, b:
+                assert m.Transport.resolve("auto") == m.TcpTransport()
+                assert self._warned(lambda: m.Transport.resolve("roce")) == (m.RoceTransport(), "")
+
+    _STOP_LINE = (
+        "[1,1]<stderr>: [rank 1] E101 ROCE_NO_RDMA_PORT: no ACTIVE RDMA port with its verbs device (/dev/infiniband) "
+        "[mlx5_0/1: DOWN] (on nodeB, pid 42); stopping the job (exit 1)"
+    )
+
+    def test_roce_report_identifies_the_failed_host(self):
+        from ttnn.distributed import ttrun as m
+
+        report = m.RankReport.from_json('{"code": 101, "rank": 1, "host": "nodeB"}')
+        stop = m.RankReport.from_stop_line(m._STOP_LINE.search(self._STOP_LINE))
+        for decoded in (report, stop):
+            assert (decoded.code, decoded.rank, decoded.host, decoded.category) == (
+                m.ReportCode.ROCE_NO_RDMA_PORT,
+                1,
+                "nodeB",
+                m.Category.ROCE,
+            )
+
+    def test_a_host_that_cannot_carry_roce_ends_the_launch_with_unusable(self, monkeypatch, expect_error):
+        """A rank stopped a RoCE job on nodeB (code 101): run_launcher hands it to run_flow as Unusable."""
+        from ttnn.distributed import ttrun as m
+
+        monkeypatch.setattr(m, "TRANSPORT", m.RoceTransport())
+        script = f"echo {shlex.quote(self._STOP_LINE)} >&2; exit 1"
+        with expect_error(m.RoceTransport.Unusable, "nodeB: E101 ROCE_NO_RDMA_PORT"):
+            m.run_launcher(["bash", "-c", script], cwd=Path.cwd())
+        monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())  # not a RoCE job: an ordinary rank failure
+        assert m.run_launcher(["bash", "-c", script], cwd=Path.cwd()) == 1
+
+    def test_run_flow_reruns_the_whole_flow_over_tcp_with_a_warning(self, monkeypatch):
+        from ttnn.distributed import ttrun as m
+
+        monkeypatch.setattr(m, "TRANSPORT", m.TcpTransport())
+        ran = []
+
+        def flow():
+            ran.append(m.TRANSPORT)
+            if isinstance(m.TRANSPORT, m.RoceTransport):
+                raise m.RoceTransport.Unusable("nodeB: no ACTIVE RDMA port")
+
+        _, warned = self._warned(lambda: m.run_flow(flow, m.RoceTransport()))
+        assert ran == [m.RoceTransport(), m.TcpTransport()] and m.TRANSPORT == m.TcpTransport(), ran
+        assert "WHOLE job runs over TCP" in warned and "nodeB: no ACTIVE RDMA port" in warned, warned
+
+    def test_the_rerun_line_keeps_the_transport(self, tmp_path):
+        from ttnn.distributed import ttrun as m
+
+        assert m.TcpTransport().cli_args() == ["--transport", "tcp"]
+        assert m.RoceTransport(tmp_path).cli_args() == ["--transport", "roce", "--roce-home", str(tmp_path)]
