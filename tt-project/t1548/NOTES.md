@@ -1,6 +1,6 @@
 # Task 1548: FastH3 off the Beanfield boxes their owner asked back
 
-State at 18:35 EST 2026-12-08 (run 5868).
+State at 18:40 EST 2026-12-08 (run 5868, handed off `waiting` on `tt-project/t1548/probe.sh`).
 
 ## Done
 - Step 1 (18:19 EST): rows per box in `rows-yyz2-*-1.txt`, folder inventories in `inv-yyz2-*-dev1452.txt`.
@@ -34,3 +34,16 @@ State at 18:35 EST 2026-12-08 (run 5868).
    yyz2-b20u20 7944.
 4. Step 4 note with the per-box rows; step 5 only when Quad's row of yyz2-d30u08 or yyz2-c31u02 reads free and no
    render of ours is on it (task 1469's render is on yyz2-d30u08): stage, parity clip, then remove bean-off.
+
+## Added 18:40 EST
+- The wait: `tt-project/t1548/probe.sh [alias]` (read-only; exit 0 once the outage record has a covers value or is
+  gone). At 18:37 EST all three boxes: no covers value.
+- `end-d26u02-remote.sh`: the body for step 1 of the next step, fed to `bash -s` on yyz2-d26u02 under
+  `ttp lock yyz2-d26u02 --` (parents first, TERM, 20 s, KILL, then the list of what is left). killscan: clean.
+- Step 4 note posted 18:37 EST (it says 18:45 EST by mistake) with the per-box rows as they stand.
+- Step 5: not done. Quad's rows of yyz2-d30u08 and yyz2-c31u02 both read busy at 18:31 EST (and task 1469's render
+  is on yyz2-d30u08), so bean-off stays. Its first line is now a text of this task that names none of the ten boxes
+  (the coordinator's first text is kept on line 2), so `fasth3-score-bean up` names none of them.
+- Left alone on purpose: `bin/fasth3-checks-spill-ready` and `-ran` (read-only probes that name yyz2-d26u02),
+  `delivery.checks_spill_hosts` (the user's setting), the machine list in project.json and the memory files.
+- Obligation o612: progress recorded 18:35 EST; the receipt only after the folders are gone and the records closed.
