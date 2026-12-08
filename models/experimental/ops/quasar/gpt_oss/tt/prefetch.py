@@ -154,7 +154,7 @@ def sparse_matmul(input_a, input_b, **kwargs):
                 **kwargs,
             )
         )
-    out = ttnn.concat(outs, dim=1)
+    out = ttnn.concat(outs, dim=1, memory_config=kwargs.get("memory_config"))
     for o in outs:
         o.deallocate(True)
     _release_after_idle(device, temporaries)
@@ -195,7 +195,7 @@ def _sparse_matmul_in_row_chunks(input_a, weight, sparsity, caller_config, progr
             )
         )
         chunk.deallocate(True)
-    out = ttnn.concat(outs, dim=-2)
+    out = ttnn.concat(outs, dim=-2, memory_config=kwargs.get("memory_config"))
     for o in outs:
         o.deallocate(True)
     return out
@@ -357,7 +357,7 @@ def _experimental(op, input_a, weight, **kwargs):
         chunk = ttnn.slice(input_a, [0] * (len(shape) - 2) + [start, 0], shape[:-2] + [end, shape[-1]])
         outs.append(op(chunk, weight, prefetcher_pipes=pipes, **kwargs))
         chunk.deallocate(True)
-    out = ttnn.concat(outs, dim=-2)
+    out = ttnn.concat(outs, dim=-2, memory_config=kwargs.get("memory_config"))
     for o in outs:
         o.deallocate(True)
     return out
