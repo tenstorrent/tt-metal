@@ -406,3 +406,20 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
   noise equal, frames = job 012's untrimmed frames through the new tree's ChromaRampTrim with the start picture);
   (5) next1482.sh / push.sh / step1482.sh / after-push.sh / done_handoff.py for chain jo and the new head;
   (6) waiting hand-off with the step script as on_pass_cmd.
+
+## State at 07:36 PST 12-08 (run 5658, after its 4th compaction)
+
+- Landing head 3d4f3384d7bf (LAND.sha): `ttp checks --target origin/ltx-rt` passed on it (4 checks, run folder 5658,
+  checks.rc 0); 364 CPU tests passed (cpu3d4f.log); lean lane pass, no finding (`tt-project/t1482/ponytail-3d4f3384d7bf.json`,
+  copied to the run folder as ponytail.json).
+- blx04 job 148 (chain jo, 600 s preemptable, submitted 07:27 PST) on that head: still pending in the broker at 07:35 PST.
+  State: `tt-project/t1482/jo.state`; done marker `jo.done` (0 = clean).
+- Compare for job 148: `scratch/comparerebase2_1482.py` (new clips in out/v1tl against job 111's in out/v1tl-7e2d14559ea1;
+  the two-pass clip against job 012's decoded frames through the new tree's trim with the start picture). Dry run on job
+  111's own clips ran to the end (fails only on the commit and the picture gain, as it must).
+- The one reply to sulphur's note ab375718822603d0 is sent (text: `tt-project/t1482/luma-reply.txt`; to be filed as
+  399b3f736e8f1c27). The records name no cause: the hand-off carries 'follow-up: luma offset of anchored clips, cause not
+  on record'.
+- Next: point the step scripts at chain jo and the new head (next1482.sh, push.sh, checks-probe.sh, step1482.sh,
+  wait_handoff.py, after-push.sh, done_handoff.py, sulphur-reply.txt), then hand off waiting on jo.done with next step
+  `bash tt-project/t1482/step1482.sh` (compare, then `ttp push --detach`, then after-push.sh).

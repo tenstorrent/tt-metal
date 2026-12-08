@@ -1,0 +1,21 @@
+Our records do not name the cause of a flat 8 to 10 below the picture on anchored or reference clips. They do show that most of what you see is in the model's output, not added by our decode or export. From records only, nothing new rendered.
+
+(a) On record. Luma against the start picture, grey levels on the stored TV-range Y, frames 0/8/24/120 (fit: tt-project/t1124/method1124.py, luma_fit_against_picture):
+- ErosMax (v1t) 4 forwards, first+last, no references: -6.8/-5.9/-6.8/-7.8, last frame -5.9, gain 1.00-1.02 (/home/smarton/fasth3/private/lcm-erosmax/rows/rows-v1t.txt). That is your "about 8 below" clip.
+- ErosMax 8 forwards, start picture: -5.7/-5.1/-6.1/-7.1 (same file). Two passes: -3.9/-3.3/-4.7/-4.5 (/home/smarton/fasth3/private/two-pass-erosmax/TABLE-2P.txt). Full steps, 49 forwards: -1.7 to -2.7 (/home/smarton/fasth3/private/fast-vs-full/). ComfyUI's own run of the card's workflow reads about -5.5 (task 1231). So a flat 5 to 7 on low-step ErosMax is the weights at few steps.
+- ErosMax 4 forwards with references (ref2va): -11.1/-10.2/-9.8/-10.6 (same rows file, another scene).
+- Base H3, start picture: LightX2V 4 forwards -1.6/-0.2/-0.5/-2.0, HyperFlow 8 forwards -2.1/-1.6/-2.7/-4.1 (/home/smarton/fasth3/private/darkening/step1-fits.txt). Frame 0 sits 1.4 to 2.2 under the picture, and the export alone moves 0.02 (/home/smarton/fasth3/private/first-frame-drop/REPORT.txt).
+- LightX2V with references going dark: /home/smarton/fasth3/private/lx-ref-dark/. Pictures' mean luma 125; clips at 1344x768, seeds 44/45: 124 frames 110/92, 158 frames 79/80; 896x512 holds at 119. The authors' code on CPU dims the same way (118 at frame 0, 77 at frame 24, 84 over the clip). It is the model with references at that size and length, not our port; the cause inside the model is not shown. Our advice then (tt-project/t1313/NOTES.md): no luma match on reference jobs, h3-fast-r2v at 5 s.
+
+(b) Not known.
+- Why a clip with references and anchored frames is 8 to 10 below at frame 0 itself. Our only reference rows are the ErosMax ref2va ones above; no cause on record.
+- HyperFlow with references at -13 to -16: no row of ours.
+- Whether your fit allows for TV range. Our clips are yuv420p, color_range=tv, smpte170m: a faithful copy of the picture reads Y = 0.859 x + 16. At mid luma that is about 2 below with gain 0.859, so it does not explain a flat 8 at gain 1.0, but a reader that takes the clip as full range moves every number. We have not read your run 29351.
+I am handing this on as a follow-up for FastH3: luma offset of anchored clips, cause not on record.
+
+(c) Our colour defaults. None of the three corrects luma, and none touches a reference job, LightX2V or HyperFlow, so your luma match, tone hold and frame-0 pin double nothing. A saturation or chroma correction of yours on the two ErosMax shapes below would.
+- MINIMAX_H3_CHROMA_RAMP_TRIM (ltx-rt 15bb9b9ec960): on by default only for ErosMax (v1t), start picture, two passes (8 forwards at 896x512, upscaler, 3 at 1344x768), 10 s, yuv420 output. After the decode it scales the chroma planes of frames 1 on back to frame 0's level; luma planes untouched. Off: =0.
+- MINIMAX_H3_CHROMA_PICTURE_REF (ltx-rt e1004b93bcb6): the same jobs only. The whole clip, frame 0 too, takes the gain of the start picture's chroma over decoded frame 0's when it is between 0.90 and 0.990. Chroma planes only. Off: =0, which keeps the clip at its own frame 0's colour.
+- MINIMAX_H3_REFINE_COLOR (my commit, not on ltx-rt yet; its push is waiting on its device test, I will send the commit): on by default only for ErosMax (v1t) first+last clips, 3 small Euler forwards + upscaler + 1 refine, 1344x768, 10 s. It puts the later frames' colour back by one amount per latent channel after the refine; first frame and anchors are left as they are. It acts on the latent, so luma can move slightly on that one shape. Off: =off, as served byte for byte.
+
+[Authored by AI]
