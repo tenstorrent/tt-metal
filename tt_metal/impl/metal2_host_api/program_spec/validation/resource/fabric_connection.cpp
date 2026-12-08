@@ -31,7 +31,13 @@ bool HasRepeatedTarget(const std::vector<T>& targets) {
 
 }  // namespace
 
-void ValidateFabricConnectionsSpec(const experimental::FabricConnectionsSpec& connection, bool uses_flat_addressing) {
+void ValidateFabricConnectionsSpec(
+    const experimental::FabricConnectionsSpec& connection, tt::ARCH arch, bool uses_flat_addressing) {
+    TT_FATAL(
+        !is_gen2_arch(arch) || uses_flat_addressing,
+        "FabricConnectionsSpec '{}' is not supported on 2nd-gen architectures yet, except on a fabric with flat "
+        "addressing",
+        connection.unique_id);
     const bool is_empty = std::visit([](const auto& targets) { return targets.empty(); }, connection.targets);
     TT_FATAL(!is_empty, "FabricConnectionsSpec '{}' has no targets", connection.unique_id);
     TT_FATAL(!connection.links.empty(), "FabricConnectionsSpec '{}' has no links", connection.unique_id);
@@ -52,15 +58,10 @@ void ValidateFabricConnectionsSpec(const experimental::FabricConnectionsSpec& co
     }
 }
 
-void ValidateFabricConnectionBindings(const KernelSpec& kernel, tt::ARCH arch, bool uses_flat_addressing) {
+void ValidateFabricConnectionBindings(const KernelSpec& kernel) {
     if (kernel.advanced_options.fabric_connection_bindings.empty()) {
         return;
     }
-    TT_FATAL(
-        !is_gen2_arch(arch) || uses_flat_addressing,
-        "Kernel '{}' binds a FabricConnectionsSpec, but fabric connection bindings are not supported on 2nd-gen "
-        "ethernet-based architectures yet",
-        kernel.unique_id);
     TT_FATAL(
         kernel.is_data_movement_kernel(),
         "Kernel '{}' binds a FabricConnectionsSpec, but only data-movement kernels can bind a FabricConnectionsSpec",
