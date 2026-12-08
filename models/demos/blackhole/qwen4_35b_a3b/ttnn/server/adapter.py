@@ -82,6 +82,12 @@ WARMUP_PARTNERS = os.environ.get("QWEN4_SERVER_WARMUP_PARTNERS") == "1"
 ROUND_LOG = (
     os.environ.get("QWEN4_SERVER_ROUND_LOG") == "1"
 )  # D-339, window only: one INFO line per decode round (live lanes, lanes whose draft was accepted) for the S2 canary attribution
+MEDIA_REFUSED = (
+    "pixel_values_videos",
+    "video_grid_thw",
+    "input_features",
+    "input_features_mask",
+)  # processor fields of the kinds this server refuses (video, audio): any non-None entry is a 4xx
 TRACE_WARMUP_ROUNDS = 6  # the stage traces and the commit trace capture during the first rounds (round 0 eager)
 
 
@@ -246,6 +252,27 @@ class Qwen4MTPForCausalLM:
             mesh_chips=RING_CHIPS,
         )  # device_feed / early_positions off: the round feeds x | d from the host
 
+    VISION = False  # the image-capable subclass (server/vlm.py) sets True: the host tower is loaded once at build
+
+    @classmethod
+    def _make_vision(cls):
+        """``vision`` object of an image-capable entry (PLUGIN_INTERFACE.md section 8): ``encode(pixel_values, grid_thw) -> bf16 [N, 2048]``, ``build(ids, grids, features, context=) -> VisionPrompt``."""
+        if not cls.VISION:
+            return None
+        from models.demos.blackhole.qwen4_35b_a3b import vision
+        from models.demos.blackhole.qwen4_35b_a3b.vision_encoder import VisionEncoder
+
+        t0 = time.perf_counter()
+        enc = VisionEncoder.load(
+            os.environ["QWEN4_VISION_ROOT"], dtype=torch.bfloat16, threads=2
+        )  # HF snapshot dir with the shards, 0.89 GB host RAM
+        logger.info(
+            "[qwen4] vision tower loaded: host SDPA tower (V2), %s, %.1f s",
+            os.environ["QWEN4_VISION_ROOT"],
+            time.perf_counter() - t0,
+        )
+        return SimpleNamespace(encode=enc.encode, build=vision.build)
+
     @classmethod
     def _build(cls, hf_config, mesh, B, context):
         """The demo's SP4 V2 branch (decode_demo.run_mtp_v2) on the plugin's mesh.  Not called by the host tests."""
@@ -275,15 +302,28 @@ class Qwen4MTPForCausalLM:
             os.environ.get("QWEN4_PF_MASK_CHUNKS", "256,128 (default)"),
         )
         driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=4096)
-        return cls(model, driver, io, B, context, mrope=_uses_mrope(hf_config), ms_cls=msl.MeshSlices)
+        return cls(
+            model,
+            driver,
+            io,
+            B,
+            context,
+            mrope=_uses_mrope(hf_config),
+            ms_cls=msl.MeshSlices,
+            vision=cls._make_vision(),
+        )
 
     # ------------------------------------------------------------------------------------------------------------------ instance
-    def __init__(self, model, driver, io, B, context, *, mrope=True, ms_cls=None, **vllm_kwargs):
+    def __init__(self, model, driver, io, B, context, *, mrope=True, ms_cls=None, vision=None, **vllm_kwargs):
         # **vllm_kwargs: vLLM's ``is_vllm_model`` (interfaces_base) needs ``__init__`` to accept ``vllm_config``; without it ModelConfig refuses
         # ``--runner generate`` whenever this class is what an architecture resolves to (the bare arch registered by hand, VLLM_PLUGINS="").  Never
         # passed on the TT path (the plugin builds the model through ``initialize_vllm_model``); accepted and ignored.
         self.model, self.driver, self.io, self.B, self.context = model, driver, io, int(B), int(context)
         self.mrope, self._ms_cls = bool(mrope), ms_cls
+        self.vision = vision  # None: a text-only entry (media is a 4xx)
+        self._S_lane = np.zeros(
+            self.B, dtype=np.int64
+        )  # rope shift S = -rope_delta of the image request in each PHYSICAL lane (0 = text): lane-resident like the rest of the state, so slot_remap never moves it
         self.lanes = LaneTable(self.B)
         self._tags: dict[int, str] = {}  # physical lane -> request tag bound in the SP4 driver
         self._pending = None  # the round awaiting its commit (propose_draft_tokens)
@@ -410,6 +450,18 @@ class Qwen4MTPForCausalLM:
             why = prefill_admissible(ends[i], self.context)
             if why:  # D-348: a request-level error here, not a TT_FATAL in the device op
                 raise Qwen4RequestError(f"prompt of {ends[i]} tokens cannot be prefilled: {why}")
+        media = self._media(
+            kwargs, N
+        )  # after the admission check above: an inadmissible n (placeholders included) never reaches the encoder
+        vps = {}
+        for i in media:  # the encoder runs here, on the request thread, before any lane is touched
+            t1 = time.perf_counter()
+            ids_i = [int(t) for t in tokens[i, : ends[i]]]
+            vps[i] = self._vision_prompt(ids_i, *media[i])
+            logger.info(
+                "[qwen4] vision row=%d/%d n=%d digest=%s img_tokens=%d S=%d encode=%.2f s",
+                i + 1, N, len(ids_i), prompt_digest(ids_i), len(vps[i].lanes), vps[i].shift, time.perf_counter() - t1,
+            )  # fmt: skip
         first = []
         self._calls += 1
         for i in range(N):
@@ -417,7 +469,8 @@ class Qwen4MTPForCausalLM:
             self._release_lane(lane)  # a preempted / resumed request re-prefills into a lane that may still be bound
             ids_i = [int(t) for t in tokens[i, : ends[i]]]
             t1, live_before = time.perf_counter(), sorted(self._tags)
-            first.append(self._bind_and_prefill(lane, ids_i))
+            first.append(self._bind_and_prefill(lane, ids_i, vps.get(i)))
+            self._S_lane[lane] = vps[i].shift if i in vps else 0
             # D-339 (canary attribution): which request (digest) took which slot / lane / QSA pair, in which prefill call and decode round, with which lanes already live
             logger.info(
                 "[qwen4] bind call=%d row=%d/%d slot=%d lane=%d pair=%d n=%d digest=%s round=%d live_before=%s %.2f s",
@@ -425,13 +478,75 @@ class Qwen4MTPForCausalLM:
             )  # fmt: skip
         self._sync()  # S1 audit F3: the host-visible fence entry.prefill_batch has after its prefill loop
         ids = torch.tensor(first, dtype=torch.int32).reshape(N, 1)
-        return (ids, torch.zeros(N, dtype=torch.int64)) if self.mrope else ids  # text-only: zero M-RoPE delta
+        deltas = torch.tensor(
+            [vps[i].delta if i in vps else 0 for i in range(N)], dtype=torch.int64
+        )  # the M-RoPE delta per request (<= 0; 0 for text)
+        return (ids, deltas) if self.mrope else ids
 
-    def _bind_and_prefill(self, lane, ids):
+    def _media(self, kwargs, N):
+        """Rows that carry an image -> (pixel_values, image_grid_thw, placeholder offsets, lengths); video / audio / a second image / a stripped payload / a text-only entry are 4xx."""
+        for name in MEDIA_REFUSED:
+            if any(v is not None for v in (kwargs.get(name) or ())):
+                raise Qwen4RequestError(f"{name}: only images are served")
+        pv, grid = kwargs.get("pixel_values"), kwargs.get("image_grid_thw")
+        offs, lens = kwargs.get("mm_placeholder_offsets"), kwargs.get("mm_placeholder_lengths")
+        rows = {}
+        for i in range(N):
+            if pv is None or pv[i] is None:
+                continue
+            if self.vision is None:
+                raise Qwen4RequestError("images are not enabled on this entry")
+            if len(pv[i]) != 1 or grid is None or grid[i] is None or len(grid[i]) != 1 or any(p is None for p in pv[i]):
+                raise Qwen4RequestError(
+                    "one image with its pixels per request (prefix cache is off, one image per prompt)"
+                )
+            rows[i] = (pv[i], grid[i], None if offs is None else offs[i], None if lens is None else lens[i])
+        return rows
+
+    def _vision_prompt(self, ids, pv, grid, offs, lens):
+        grids = torch.stack(
+            [torch.as_tensor(g).reshape(-1) for g in grid]
+        )  # each item's grid arrives as a 1-D [3] tensor
+        try:
+            vp = self.vision.build(
+                ids,
+                grids.tolist(),
+                self.vision.encode(torch.cat([torch.as_tensor(p) for p in pv]), grids),
+                context=self.context,
+            )
+        except ValueError as e:  # a prompt the engine cannot place (aspect / index block / features): the client's
+            raise Qwen4RequestError(str(e)) from e
+        if (
+            offs is not None
+            and lens is not None
+            and (int(vp.lanes[0]) != int(offs[0]) or len(vp.lanes) != sum(int(n) for n in lens))
+        ):
+            raise ValueError(
+                f"image pads at {int(vp.lanes[0])} x {len(vp.lanes)} != the plugin's placeholders {list(offs)} x {list(lens)}"
+            )  # processor / encoder disagree: engine error
+        return vp
+
+    def _shifts(self, live_lane, deltas):
+        """The per-lane rope shifts the next round runs with: a live lane keeps its request's S, an idle / parked lane (its dummy round sits at PARK_POS, P - S would be negative) gets 0; the model is touched only when
+        that differs from what it holds, so a text-only batch never reaches it.  ``deltas`` (plugin ``rope_deltas_all_users``, slot order, None = unknown) is only cross-checked.
+        """
+        if deltas is not None and (self._S_lane.any() or any(d for d in deltas if d is not None)):
+            for slot, d in enumerate(deltas):
+                if d is not None and -int(d) != int(self._S_lane[self.lanes.lane[slot]]):
+                    raise ValueError(
+                        f"rope delta {int(d)} of slot {slot} != the shift {int(self._S_lane[self.lanes.lane[slot]])} of its lane"
+                    )
+        eff, cur = np.where(live_lane, self._S_lane, 0), getattr(
+            self.model, "rope_shifts", None
+        )  # cur None == all zero
+        if not (np.array_equal(cur, eff) if cur is not None else not eff.any()):
+            self.model.set_rope_shifts(eff)
+
+    def _bind_and_prefill(self, lane, ids, vision=None):
         tag = f"s{self._seq}"
         self._seq += 1
         try:
-            res = self.driver.prefill_forward(ids, tag, user=lane)
+            res = self.driver.prefill_forward(ids, tag, user=lane, **({} if vision is None else {"vision": vision}))
         except Exception:
             self._tags.pop(lane, None)
             logger.error(
@@ -443,6 +558,7 @@ class Qwen4MTPForCausalLM:
         return int(res.first_token)
 
     def _release_lane(self, lane):
+        self._S_lane[lane] = 0
         tag = self._tags.pop(lane, None)
         if tag is not None:
             self.driver.release(tag)
@@ -486,6 +602,7 @@ class Qwen4MTPForCausalLM:
             np.int64
         )  # no draft: the dummy d = 0 (forced-reject round, D-152)
         pos = np.where(live, pos0, PARK_POS)
+        self._shifts(self.lanes.to_lanes(live), kwargs.get("rope_deltas_all_users"))
         ro, ctx_after = self._round(self.lanes.to_lanes(x), self.lanes.to_lanes(d), self.lanes.to_lanes(pos))
         self._pending.update(live=live, nv=nvn)
         y = torch.stack([ro.y0, ro.y1], dim=1).numpy().astype(np.int32)  # [B lanes, 2]

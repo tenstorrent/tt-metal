@@ -3,7 +3,7 @@
 """The server launch of one tier (env + ``vllm serve`` argv) in one place, so a window runs the command that the CPU test checked.
 
 ``python -m models.demos.blackhole.qwen4_35b_a3b.ttnn.server.launch 4`` prints ``export`` lines and the command for B = 4 (any of 4 / 8 / 16);
-``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3).
+``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4).
 tests/server/test_launch.py feeds it through vLLM's own parser and engine-config build (mock cluster, no chips).
 """
 
@@ -28,6 +28,12 @@ ARCH = "Qwen4MoeForConditionalGeneration"  # the checkpoint's architecture = vll
 ADAPTER = (
     "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter:Qwen4MTPForCausalLM"  # = vllm_metadata.json "main_class"
 )
+VLM_ADAPTER = "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.vlm:Qwen4MTPForConditionalGeneration"  # the image entry (qwen4_vlm_b4): same adapter + SupportsMultiModal + the Qwen3-VL processor
+VISION_ROOT = "/home/ttuser/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920"  # HF snapshot dir: config + the shards that hold model.visual.* (host tower V2)
+MM_LIMITS = {"image": 1, "video": 0}  # D-326: one image per prompt, no video
+MM_PROCESSOR_KWARGS = {
+    "size": {"longest_edge": 4194304, "shortest_edge": 65536}
+}  # <= 4096 merged image tokens (the supported form of max_pixels 4,194,304)
 MAX_MODEL_LEN = 8192  # D-330 6
 WIDTH_BUCKETS = "128,256,512,1024,2048,4096"  # D-343: the SP4 chunk widths ever built (powers of two: padding waste < 2x above 128 rows)
 TT_CONFIG = {
@@ -43,7 +49,9 @@ SPECULATIVE_CONFIG = {
 }
 
 
-def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va: bool = False) -> dict:
+def serve_env(
+    B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va: bool = False, vlm: bool = False
+) -> dict:
     """Everything the server process needs from the environment; every lever explicit (D-330 5), VA 0 unless ``va``."""
     if B not in ADMITTED_B:
         raise ValueError(f"B={B}: served tiers are {ADMITTED_B}")
@@ -60,7 +68,7 @@ def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va
         # S2 window 1 (D-335): Qwen4MoeForConditionalGeneration is unknown to upstream vLLM 0.34, so ModelConfig falls back to the Transformers backend (architecture
         # "TransformersMultiModalMoEForCausalLM") and TTWorker.get_kv_cache_spec looked up "TT" + THAT.  The plugin's own override registers the bare name AND the TT name
         # to our class (model_registry.register_tt_models, every process): the singular ModelConfig.architecture stays our name and the TT prefix lands on it.
-        "TT_MODEL_CLASS_OVERRIDES": f"{ARCH}={ADAPTER}",
+        "TT_MODEL_CLASS_OVERRIDES": f"{ARCH}={VLM_ADAPTER if vlm else ADAPTER}",
         # S2 window 2 (D-337): the SP4 prefill SDPA (QsaPrefill, hd 256) at the default 256 / 256 chunks has static CBs ending at 1,318,848 B, above the lowest persistent decode L1 buffer (873,216: ple_rows2,
         # then the committer / taps tiles): TT_THROW 'static circular buffers clash with L1 buffers' at the first prefill of n >= 256 (n = 128 runs the op's default 32 / 32 chunks, CB end 299,072: the demo and
         # every 32-token acceptance prompt never saw it).  Measured CB ends on the mock P150 (the 256 / 256 value reproduces the silicon number to the byte): causal 64 / 64 479,296, masked 64 / 64 491,456,
@@ -77,10 +85,12 @@ def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va
         "QWEN4_PF_WIDTH_BUCKETS": WIDTH_BUCKETS,
     }
     # S1 audit F5: QWEN4_PREFILL_STRICT=1 (a post-capture allocation raises instead of logging) is deliberately NOT here: a raise would kill a production engine; the S2 window script sets it.
+    if vlm:
+        env["QWEN4_VISION_ROOT"] = VISION_ROOT
     return env | levers.catalog_env(B, off=off, va=va)
 
 
-def serve_argv(B: int, *, model_dir: str = MODEL_DIR, port: int = 8000) -> list:
+def serve_argv(B: int, *, model_dir: str = MODEL_DIR, port: int = 8000, vlm: bool = False) -> list:
     """``vllm serve``: greedy only (generation_config temperature overridden to 0), prefix cache and chunked prefill off.
     ``--chat-template`` is required by vLLM 0.34 and its text is ignored by the Qwen4 tokenizer (it renders with its own encoder, exact ids).
     """
@@ -104,12 +114,13 @@ def serve_argv(B: int, *, model_dir: str = MODEL_DIR, port: int = 8000) -> list:
         "--speculative-config", json.dumps(SPECULATIVE_CONFIG),
         "--additional-config", json.dumps({"tt": TT_CONFIG}),
         "--port", str(port),
-    ]  # fmt: skip
+    ] + (["--limit-mm-per-prompt", json.dumps(MM_LIMITS), "--mm-processor-kwargs", json.dumps(MM_PROCESSOR_KWARGS)] if vlm else [])  # fmt: skip
 
 
 def shell_lines(B: int, **kw) -> list:
     env_kw = {k: kw.pop(k) for k in ("off", "va", "weights_root") if k in kw}
-    return [f"export {k}={shlex.quote(v)}" for k, v in serve_env(B, **env_kw).items()] + [
+    vlm = kw.get("vlm", False)
+    return [f"export {k}={shlex.quote(v)}" for k, v in serve_env(B, vlm=vlm, **env_kw).items()] + [
         shlex.join(serve_argv(B, **kw))
     ]
 
@@ -119,5 +130,5 @@ if __name__ == "__main__":
     with contextlib.redirect_stdout(
         sys.stderr
     ):  # apply_lever_defaults prints a "levers on" line: keep stdout = shell lines only, so it can be eval'd
-        lines = shell_lines(int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv)
+        lines = shell_lines(int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv, vlm="--vlm" in sys.argv)
     print("\n".join(lines))

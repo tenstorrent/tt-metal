@@ -6,6 +6,7 @@ engine-config build with the tt plugin and our adapter class.  Needs the prepare
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -221,3 +222,84 @@ def test_modelconfig_accepts_runner_generate_when_the_adapter_is_the_registered_
         [sys.executable, "-c", BARE, str(MODEL_DIR)], capture_output=True, text=True, timeout=600, env=env
     )
     assert run.returncode == 0 and "RESULT generate" in run.stdout, (run.stdout + run.stderr)[-800:]
+
+
+def test_the_vlm_entry_differs_from_the_text_entry_only_in_class_vision_root_and_mm_flags():
+    """qwen4_vlm_b4 (``launch --vlm``): the lever catalog (VA 0, every lever listed) is the text entry's; only the class the bare arch resolves to, the tower's checkpoint dir and the processor flags change."""
+    t, v = launch.serve_env(4), launch.serve_env(4, vlm=True)
+    assert {k for k in v if v[k] != t.get(k)} == {"TT_MODEL_CLASS_OVERRIDES", "QWEN4_VISION_ROOT"}
+    assert (
+        v["TT_MODEL_CLASS_OVERRIDES"] == f"{launch.ARCH}={launch.VLM_ADAPTER}"
+        and v["QWEN4_VISION_ROOT"] == launch.VISION_ROOT
+    )
+    assert v["QWEN4_VERDICT_ADVANCE"] == "0" and levers.check_levers(4, v) == []
+    ta, va = launch.serve_argv(4), launch.serve_argv(4, vlm=True)
+    assert va[: len(ta)] == ta and va[len(ta) :] == [
+        "--limit-mm-per-prompt", '{"image": 1, "video": 0}', "--mm-processor-kwargs",
+        '{"size": {"longest_edge": 4194304, "shortest_edge": 65536}}',
+    ]  # fmt: skip
+    lines = launch.shell_lines(4, vlm=True)
+    assert (
+        lines[-1].startswith("vllm serve ")
+        and "--limit-mm-per-prompt" in lines[-1]
+        and f"export QWEN4_VISION_ROOT={launch.VISION_ROOT}" in lines
+    )
+    assert launch.shell_lines(4)[-1] == shlex.join(ta)  # the text entry is unchanged
+
+
+CHILD_VLM = r"""
+import json, sys, types
+from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.entrypoints.common.cli_args import make_arg_parser
+from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+ns = make_arg_parser(FlexibleArgumentParser()).parse_args(json.loads(sys.argv[1]))
+ns.model = ns.model_tag
+cfg = AsyncEngineArgs.from_cli_args(ns).create_engine_config()
+mc = cfg.model_config
+from vllm.model_executor.models.registry import ModelRegistry
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.tokenizers import cached_tokenizer_from_config
+cls, arch = ModelRegistry.resolve_model_cls(mc.architectures, mc)
+proc = MULTIMODAL_REGISTRY.create_processor(mc, tokenizer=cached_tokenizer_from_config(mc))
+print("RESULT " + json.dumps(dict(
+    architecture=mc.architecture, cls=cls.__name__, multimodal=mc.is_multimodal_model, uses_mrope=mc.uses_mrope,
+    limits={k: getattr(v, "count", v) for k, v in mc.multimodal_config.limit_per_prompt.items()}, mm_kwargs=mc.multimodal_config.mm_processor_kwargs, processor=type(proc).__name__,
+    info_limits=dict(proc.info.get_supported_mm_limits()), hf_processor=type(proc.info.get_hf_processor()).__name__,
+    sched=[cfg.scheduler_config.max_num_seqs, cfg.scheduler_config.max_num_batched_tokens, cfg.scheduler_config.enable_chunked_prefill],
+    cache=cfg.cache_config.enable_prefix_caching, spec=cfg.speculative_config.num_speculative_tokens,
+)))
+"""
+
+
+@needs_model_dir
+def test_vllm_resolves_the_image_class_and_the_qwen3vl_processor_for_the_vlm_entry(tmp_path):
+    """The b8 V1b route through the real launch: the bare arch resolves to the image class (SupportsMultiModal), the processor is Qwen3VLMultiModalProcessor with our info (checkpoint's Qwen4VLProcessor, image 1 / video 0)."""
+    mock = os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH")
+    if not mock:
+        pytest.skip("TT_METAL_MOCK_CLUSTER_DESC_PATH not set: the child would open real devices")
+    argv = launch.serve_argv(4, model_dir=str(MODEL_DIR), vlm=True)
+    env = (
+        os.environ
+        | launch.serve_env(4, vlm=True)
+        | {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "TT_METAL_MOCK_CLUSTER_DESC_PATH": mock}
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", CHILD_VLM, json.dumps(argv[2:])],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert run.returncode == 0, run.stderr[-1500:]
+    got = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("RESULT "))[7:])
+    assert got["architecture"] == launch.ARCH and got["cls"] == "Qwen4MTPForConditionalGeneration"
+    assert got["multimodal"] and got["uses_mrope"]
+    assert got["limits"] == {"image": 1, "video": 0} and got["info_limits"] == {"image": 1, "video": 0}
+    assert (
+        got["mm_kwargs"] == launch.MM_PROCESSOR_KWARGS
+        and got["processor"] == "Qwen3VLMultiModalProcessor"
+        and got["hf_processor"] == "Qwen4VLProcessor"
+    )
+    assert got["sched"] == [4, 8192, False] and got["cache"] is False and got["spec"] == 1
