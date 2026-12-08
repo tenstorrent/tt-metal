@@ -138,3 +138,15 @@ Post `ROWS erosmax-colour pixel-ramp`, `refine`, `fast-pan` (see Log for which a
 - 23:24 PST: ROWS erosmax-colour pixel-ramp (3 parts), refine (3 parts), fast-pan (2 parts) posted; o569 progress recorded. Left: tp-commit --check, machine change #8150 kept with a reason, result.json, o569 receipt.
 - 23:28 PST: result.json written in run 5499 (status done, no_push; cells named, fast-landing and landing as cells_unrunnable; two follow-ups: ramp pr landing, fast const landing, each only if the coordinator takes it); o569 receipt recorded. Nothing left for this task.
 - 23:40 PST: hand-off sent back once by the de-slop scan of the drivers. Fixed in bf15b6de79b5: chroma_planes, half_size, trim_clip, ramp_clip; header comments of 7 drivers state the rule. Checked after the rename: ramp measure on seed 44 equal (r, s, m), table form still byte-identical (0.156 s against 0.434 s). Left as they are, with the reason in result.json: blx04-submit.sh and chain1482.sh (template copies), rule1449.py and sat1449.py (task 1449's row scripts), short names shared with unrelated programs, literals of the rule in one-off drivers.
+
+## Run 5517 (attempt 3), 23:52 PST 12-07 on: the coordinator's 23:32 PST update (fast-last-frame, then the const landing)
+- 23:53 PST: RULE.txt addendum for cell fast-last-frame written before the compute.
+- 23:58 PST: line L holds on all four fast pairs (const 0.76-1.03 dB closer to the last picture; rows
+  `/home/smarton/fasth3/private/erosmax-colour/t1482/rows/fast-last-frame.jsonl`, script `tt-project/t1482/lastframe1482.py`).
+  `ROWS erosmax-colour fast-last-frame` posted.
+- Next: cell fast-landing. Second worktree from origin/ltx-rt (never switch this one), const mode only from
+  b531da7f5201 (cut list `tt-project/state/runs/5470/for-next-task.md`), on by default for the ErosMax fast stream cell
+  only, key `MINIMAX_H3_REFINE_COLOR=off` gives as served. Tests failing on the base; one blx04 job on the exact head.
+- Paths for the two-pass ramp task (pr): scripts `tt-project/t1482/ramp1482.py`, `ramplut1482.py`, `ramp.sh`,
+  `ramplut.sh` on this branch; curves and clips `/home/smarton/fasth3/private/erosmax-colour/t1482/ramp/`; rows
+  `/home/smarton/fasth3/private/erosmax-colour/t1482/rows`; job 994 clips `/home/smarton/fasth3/data/t1482/out/v1th`.
