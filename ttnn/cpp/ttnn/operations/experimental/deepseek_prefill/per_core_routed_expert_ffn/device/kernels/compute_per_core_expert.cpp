@@ -25,11 +25,12 @@
 
 #include "routed_expert_glu.hpp"
 
-// The activation's 2^f polynomial degree and Newton steps (routed_expert_glu.hpp). 2 / 1: 34 SFPU instructions per row
-// instead of 46 (5 / 2, fp32-accurate); h differs from 5 / 2 by one bf16 ulp in ~14 % of values, with no change in the
-// MoE layer error or the MAGI-2 pipeline's CLIP (stage 9 swiglu.md).
+// The activation's 2^f polynomial degree and Newton steps (routed_expert_glu.hpp). 3 / 1: 38 SFPU instructions per row
+// instead of 46 (5 / 2, fp32-accurate); h differs from 5 / 2 by one bf16 ulp in ~0.8 % of values, with no change in the
+// MoE layer error or the MAGI-2 pipeline's CLIP; experts 3.37 -> 3.19 ms per layer (stage 9 swiglu.md). 2 / 1 is no
+// faster at this shape and changes ~14 % of values.
 #ifndef GLU_EXP_DEG
-#define GLU_EXP_DEG 2
+#define GLU_EXP_DEG 3
 #endif
 #ifndef GLU_NEWTON
 #define GLU_NEWTON 1
