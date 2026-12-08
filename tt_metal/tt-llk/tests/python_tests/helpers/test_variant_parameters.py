@@ -591,6 +591,68 @@ class MATMUL_IN1_ALT(TemplateParameter):
         return [MATMUL_IN1_ALT()]
 
 
+class MATMUL_PHASE_ELIDE(TemplateParameter):
+    """Blackhole matmul that runs the fidelity phases its operand formats can use (matmul_phase_fidelity in llk_matmul_forms.h)."""
+
+    def __init__(self, in0: DataFormat, in1: DataFormat):
+        self.in0 = in0
+        self.in1 = in1
+
+    def __repr__(self) -> str:
+        return f"MATMUL_PHASE_ELIDE({self.in0.name}, {self.in1.name})"
+
+    def convert_to_cpp(self) -> str:
+        return (
+            "#define MATMUL_PHASE_ELIDE\n"
+            f"constexpr DataFormat MATMUL_IN0_FORMAT = DataFormat::{self.in0.name};\n"
+            f"constexpr DataFormat MATMUL_IN1_FORMAT = DataFormat::{self.in1.name};"
+        )
+
+    @staticmethod
+    def fidelity(
+        formats, math_fidelity, dest_acc=None, throttle=0, transpose=None, keep=False
+    ):
+        """The fidelity the elided matmul runs, the same rule as matmul_phase_fidelity."""
+        if get_chip_architecture() != ChipArchitecture.BLACKHOLE or keep:
+            return math_fidelity
+        if formats.input_format != formats.input_format_B or transpose == Transpose.Yes:
+            return math_fidelity
+        # Bfp8_b x Bfp8_b HiFi3/HiFi4 with a 32-bit output or DEST runs faster on main's own forms (measured).
+        if (
+            formats.input_format == formats.input_format_B == DataFormat.Bfp8_b
+            and math_fidelity in (MathFidelity.HiFi3, MathFidelity.HiFi4)
+            and throttle == 0
+            and (
+                formats.output_format == DataFormat.Float32
+                or dest_acc == DestAccumulation.Yes
+            )
+        ):
+            return math_fidelity
+        # the operands are equal here: an in0 (SrcB) of Bfp8_b or Bfp4_b has no lo slice, which drops the phases above HiFi2 (Bfp4_b also drops
+        # phase 1, which HiFi2 keeps as a zero add). A high fidelity request never goes below HiFi2, as in matmul_elided_fidelity of matmul.h.
+        if formats.input_format in (DataFormat.Bfp8_b, DataFormat.Bfp4_b):
+            return (
+                MathFidelity.LoFi
+                if math_fidelity == MathFidelity.LoFi
+                else MathFidelity.HiFi2
+            )
+        return math_fidelity
+
+    @staticmethod
+    def for_block(
+        formats, math_fidelity, dest_acc=None, throttle=0, transpose=None, keep=False
+    ) -> list:
+        """[MATMUL_PHASE_ELIDE(in0, in1)] where the elided fidelity is lower than the requested one, else []."""
+        if (
+            MATMUL_PHASE_ELIDE.fidelity(
+                formats, math_fidelity, dest_acc, throttle, transpose, keep
+            )
+            == math_fidelity
+        ):
+            return []
+        return [MATMUL_PHASE_ELIDE(formats.input_format, formats.input_format_B)]
+
+
 @dataclass
 class MATMUL_PROD_KEYS(TemplateParameter):
     """The forms of a cell are the ones the ttnn kernels select (helpers/matmul_prod_keys.py): no fused post flip, which ttnn does not run."""

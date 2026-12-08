@@ -11,6 +11,7 @@
 #include "api/compute/matmul_fe_mark.h"
 #ifdef ARCH_BLACKHOLE
 #include "llk_size_mode.h"
+#include "llk_math_matmul_phases.h"
 #include "llk_matmul_forms.h"
 #endif
 #include "llk_assert.h"
@@ -228,8 +229,13 @@ constexpr std::uint32_t llk_matmul_unpack_ttsync() {
 template <DataFormat in0_format, DataFormat in1_format, DataFormat out_format>
 constexpr MathFidelity matmul_elided_fidelity() {
 #if defined(UCK_CHLKC_MATH) || defined(UCK_CHLKC_UNPACK)
-    // pinned to the requested fidelity until the phase elision lands
-    return MATH_FIDELITY;
+    // an unknown output of a kernel without 32-bit CBs is not Float32, which is all the keep rule asks
+    constexpr DataFormat keep_out =
+        out_format == DataFormat::Invalid && llk_matmul_kernel_no_32bit_cb() ? DataFormat::Float16_b : out_format;
+    constexpr MathFidelity elided =
+        matmul_phase_fidelity<MATH_FIDELITY, in0_format, in1_format, keep_out, DST_ACCUM_MODE, MM_THROTTLE, true>();
+    // a high-fidelity kernel keeps high-fidelity math forms: Bfp4_b x Bfp4_b on the LoFi forms hung bmm with reload
+    return (elided == MathFidelity::LoFi && MATH_FIDELITY != MathFidelity::LoFi) ? MathFidelity::HiFi2 : elided;
 #else
     return MathFidelity::LoFi;  // the pack thread has no MATH_FIDELITY and never reads this
 #endif
@@ -449,6 +455,16 @@ ALWI void matmul_block_math_dynamic_throttle(
             }
             MATH((llk_math_matmul_init_switch<matmul_elided_fidelity<in0_format, in1_format, out_format>(), MM_THROTTLE, row_mop, tile_mop, in1_order, reuse_dir, row_end_fold, half_end_fold, key_ct, key_rt>(
                 in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
+            if constexpr (
+                matmul_kernel_phase_elidable() && MM_THROTTLE == 0 &&
+                is_high_fidelity(matmul_elided_fidelity<in0_format, in1_format, out_format>())) {
+                MATH((matmul_cb_phases(
+                    to_underlying(matmul_elided_fidelity<in0_format, in1_format, out_format>()),
+                    in0_cb_id,
+                    in1_cb_id,
+                    ct_dim,
+                    rt_dim)));
+            }
             throttled_mop_status = 0;
         }
         for (std::uint32_t k = 0; k < k_steps; k++) {
@@ -903,7 +919,6 @@ ALWI void matmul_block_llk_runtime(
  *
  * Template parameters in0_format, in1_format and out_format (Blackhole, ignored elsewhere): the operand and output formats known at
  * compile time (Invalid: unknown), which pick the fidelity whose phases the math runs; the defaults keep the requested fidelity.
- * They are reserved, not read yet.
  *
  * Return value: None
  *
@@ -1092,6 +1107,9 @@ ALWI void matmul_block_main_row_mop(
  * and the packed output format, which pick the unpack and math forms (matmul_default_form); 0 and Invalid keep the
  * forms main runs. The same values in matmul_block.
  *
+ * On Blackhole the phase count of a HiFi3 or HiFi4 kernel follows the cbs of the init: a matmul_block call with cbs of another
+ * format class needs a new init.
+ *
  * Template parameters in1_order, in0_format, in1_format, reuse_dir, stream_z, row_end_fold, block_rt, block_ct, block_kt and
  * form_out_key (Blackhole forms, ignored elsewhere; the defaults keep main's behavior): the DEST row order of in1 32x16 tiles, the operand
  * formats and the output format that keys the forms when out_format is Invalid (Invalid: unknown), the held operand direction
@@ -1204,6 +1222,8 @@ ALWI void matmul_block_init(
  * operand; row_mop, unpack_auto_ttsync and in1_order must be the values matmul_block_init was called with. With row_mop the tiles are
  * full 32x32 and ct_dim and rt_dim must be those of matmul_block_init. The other template parameters are the ones of matmul_block_init, with
  * the same values.
+ * On Blackhole the phase count of a HiFi3 or HiFi4 kernel follows the cbs of the matmul_block_init before it: a call with cbs of
+ * another format class needs a new init.
  *
  * Return value: None
  *
@@ -1689,6 +1709,34 @@ ALWI bool matmul_fe_runtime_tile_block(
     return transpose != 0 && rt_dim == 1 && ct_dim >= MATMUL_FE_BFP_TRANSPOSE_MIN_CT && ((bfp_cbs >> in1_cb_id) & 1);
 }
 
+// The phase count of a math init in a kernel that may drop fidelity phases (llk_math_matmul_phases.h), from its cbs' formats
+template <std::uint32_t in0_cb, std::uint32_t in1_cb>
+ALWI void matmul_fe_phase_init(
+    const std::uint32_t in0_cb_id, const std::uint32_t in1_cb_id, const std::uint32_t ct_dim, const std::uint32_t rt_dim) {
+    if constexpr (matmul_kernel_phase_elidable() && MM_THROTTLE == 0) {
+        if constexpr (in0_cb < sizeof(unpack_src_format) && in1_cb < sizeof(unpack_src_format)) {
+            constexpr DataFormat f = matmul_fe_phase_format<in0_cb, in1_cb>();
+            constexpr MathFidelity form = matmul_elided_fidelity<f, f, DataFormat::Invalid>();
+            if constexpr (is_high_fidelity(form)) {
+                constexpr auto in0 = static_cast<DataFormat>(unpack_src_format[in0_cb]);
+                constexpr auto in1 = static_cast<DataFormat>(unpack_src_format[in1_cb]);
+                constexpr std::uint32_t p = matmul_needed_phases(to_underlying(MATH_FIDELITY), in0, in1);
+                if constexpr (p != to_underlying(form)) {
+                    if constexpr (matmul_phases_one_tile_keep(matmul_is_block_float(in0), matmul_is_block_float(in1))) {
+                        if (ct_dim != 1 || rt_dim != 1) {
+                            matmul_set_mop_phases(p);
+                        }
+                    } else {
+                        matmul_set_mop_phases(p);
+                    }
+                }
+            }
+        } else {
+            // a run-time pair keeps the requested form (matmul_fe_phase_format), so it is high fidelity
+            matmul_cb_phases(to_underlying(MATH_FIDELITY), in0_cb_id, in1_cb_id, ct_dim, rt_dim);
+        }
+    }
+}
 #endif
 
 // True when a CB of the kernel holds Bfp8_b (a Bfp4_b mask CB does not count)
@@ -1750,6 +1798,8 @@ ALWI void matmul_block_init_fe(
             state_configure(in1_cb_id, in0_cb_id, call_line);
             llk_math_matmul_init<MATH_FIDELITY, 0, false, true>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim);
             throttled_mop_status = 0;
+            // the tile init also drops the fidelity phases the cbs' formats do not use
+            matmul_fe_phase_init<in0_cb, in1_cb>(in0_cb_id, in1_cb_id, ct_dim, rt_dim);
             return;
         }
     }
@@ -1769,6 +1819,11 @@ ALWI void matmul_block_init_fe(
         matmul_fe_key<ct, rt>(ct),
         0,
         matmul_fe_out_key<fkey>()>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim, call_line);
+#if defined(UCK_CHLKC_MATH)
+    // a kernel bound by the kernel config buffer keeps main's direction and math, so this folds away for it; the others drop the phases their
+    // cbs' formats do not use
+    matmul_fe_phase_init<in0_cb, in1_cb>(in0_cb_id, in1_cb_id, ct_dim, rt_dim);
+#endif
 }
 
 template <

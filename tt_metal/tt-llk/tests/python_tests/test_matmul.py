@@ -39,6 +39,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATMUL_DYN_SWITCH,
+    MATMUL_PHASE_ELIDE,
     MATMUL_ROW_MOP,
     NUM_FACES,
     PERF_RUN_TYPE,
@@ -169,6 +170,7 @@ def test_matmul(
         formats,
         templates=[
             MATH_FIDELITY(math_fidelity),
+            *MATMUL_PHASE_ELIDE.for_block(formats, math_fidelity, dest_acc, 0),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),

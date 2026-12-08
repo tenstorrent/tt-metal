@@ -8,9 +8,12 @@
 // 89f5366c33a8), verbatim in their own namespace, meant for the row MOP calls (row_mop, matmul_block_k) to compile to
 // main's code.
 //
-// The plain calls (no row MOP) stay on main's llk_math_matmul_api.h, the main the matmul forms were measured against.
+// The plain calls (no row MOP) stay on main's llk_math_matmul_api.h, the main the matmul forms were measured against;
+// this copy drops the fidelity phases the cbs of a kernel with Bfp8_b or Bfp4_b formats do not use after an init that
+// folds at compile time (llk_math_matmul_phases.h)
 #include "llk_math_matmul_api.h"
 #include "llk_math_matmul_main_rm_lib.h"
+#include "llk_math_matmul_phases.h"
 
 namespace mm_main_rm {
 
@@ -124,6 +127,10 @@ ALWI void matmul_block_math_dynamic_throttle(
         if (throttled_mop_status != 0) {
             MATH((llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE, row_mop>(
                 in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
+            // the unthrottled init back: the phases the kernel's cbs do not use are dropped again
+            if constexpr (matmul_kernel_phase_elidable() && MM_THROTTLE == 0) {
+                MATH((matmul_cb_phases(to_underlying(MATH_FIDELITY), in0_cb_id, in1_cb_id, ct_dim, rt_dim)));
+            }
             throttled_mop_status = 0;
         }
         MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE, row_mop>(idst, ct_dim, rt_dim, k_steps)));
