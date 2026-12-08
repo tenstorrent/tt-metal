@@ -571,18 +571,6 @@ ttnn::Tensor invoke_tile(
         return input_tensor.pad(requested_padded_shape, zeros, value);
     }
 
-    // Encoding to block float zeroes the tile padding of a tensor whose width is not a multiple of a face, so a
-    // nonzero fill of the input's padding would not survive. Pad a bfloat16 copy and encode once at the requested
-    // shape, where only lanes outside the result are padding.
-    if (is_block_float(input_tensor.dtype()) && std::bit_cast<uint32_t>(value) != 0 &&
-        input_logical_shape[-1] % tt::constants::FACE_WIDTH != 0) {
-        const ttnn::Tensor decoded =
-            ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
-        const ttnn::Tensor padded =
-            invoke_tile(decoded, padding_vec, value, use_multicore, memory_config_arg, sub_core_grids, route);
-        return ttnn::typecast(padded, input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
-    }
-
     if (route != PadRoute::Native) {
         if (auto output = pad_tile_codegen(
                 input_tensor,
@@ -596,6 +584,19 @@ ttnn::Tensor invoke_tile(
                 route)) {
             return *output;
         }
+    }
+
+    // Encoding to block float zeroes the tile padding of a tensor whose width is not a multiple of a face, so a
+    // nonzero fill of the input's padding would not survive. Pad a bfloat16 copy and encode once at the requested
+    // shape, where only lanes outside the result are padding. Codegen, tried above, composes through bfloat16 the same
+    // way where it applies; the copy here takes the native path that this input would have taken.
+    if (is_block_float(input_tensor.dtype()) && std::bit_cast<uint32_t>(value) != 0 &&
+        input_logical_shape[-1] % tt::constants::FACE_WIDTH != 0) {
+        const ttnn::Tensor decoded =
+            ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
+        const ttnn::Tensor padded = invoke_tile(
+            decoded, padding_vec, value, use_multicore, memory_config_arg, sub_core_grids, PadRoute::Native);
+        return ttnn::typecast(padded, input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
     }
 
     const bool pad_upper_dims = requested_rank > 2 && !std::equal(
