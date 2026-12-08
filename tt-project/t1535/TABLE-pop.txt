@@ -1,0 +1,48 @@
+Task 1535, step 1: the jump off the start picture, 2pLs3 against the served two-pass recipe.
+Hedgehog start-picture request ex4s, 10 s 1344x768, same start noise per seed. Measured 2026-12-08 EST.
+Rule (written and hashed before measuring): tt-project/t1535/RULE-pop.txt
+  sha256 db82ed6540ed8ee9944e60970d5c48256512d85a5ba70445c027b7880ae3dd60
+Measure: tt-project/t1535/pop1535.py   Rows: tt-project/t1535/pop1535.jsonl
+Clips: served = v1t low-step file, LCM, 8 small + 3 full (blx04 job 537, task 1431);
+       2pLs3  = v1n 50-step file + LightX2V x1.0, Euler, 4 small + 3 full (blx04 job 164, task 1523; folder route).
+
+Head move = distance in px of the head window from its place in the start picture, any direction.
+Eye opening = share of dark pixels in the two eye boxes; the start picture reads 0.008 (eyes closed).
+Limit = served + 1 px (head), served + 0.05 (eyes). All four rows must hold on all three seeds.
+
+                                   seed 44            seed 42            seed 43
+head move, frames 1-2 (px)
+  served                            12.0                6.4                5.0
+  2pLs3                             20.9  MISS          3.6  holds         7.0  MISS
+head move, frames 1-8 (px)
+  served                            19.1               36.1                9.0
+  2pLs3                           >=43.1  MISS         26.9  holds        33.2  MISS
+eye opening change, frames 1-2
+  served                            0.020              0.073              0.051
+  2pLs3                             0.233  MISS        0.237  MISS        0.176  MISS
+eye opening change, frames 1-8
+  served                            0.139              0.146              0.170
+  2pLs3                             0.233  MISS        0.267  MISS        0.208  holds
+
+Verdict: MISS (9 of 12 cells over the limit; one is enough).
+
+Beside the line (not part of it):
+  largest move in one frame step (px): served 10.8 / 8.5 / 5.0, 2pLs3 17.7 / 8.2 / 13.9.
+  eye opening per frame 0..4, seed 44: served 0.011 0.022 0.028 0.061 0.128; 2pLs3 0.011 0.050 0.240 0.237 0.237.
+  seed 43: 2pLs3 opens the eyes in frame 1 (0.174); seeds 44 and 42 in frame 2.
+  So the served clip opens the eyes over about 4 frames; 2pLs3 opens them in one frame, with the head moving up.
+  seed 44, 2pLs3, frames 5-8: the head reached the 40 px edge of the search, so 43.1 is a lower bound.
+
+Checks on the measure (all pass):
+  a) frame 0: shift (0,0) and eye opening within 0.01 of the picture, all 6 clips.
+  b) the downward move by frame 24 reproduces task 1523's head-dip rows: served 15/0/9, 2pLs3 0/0/7.
+  c) 2pLs3 from its lossless frames: same shifts, eye opening within 0.004 of the export.
+
+Pairs, served left, 2pLs3 right, labelled:
+  whole clip, 1280x732:  /home/smarton/fasth3/private/eros-adapters/round3/pairs/hedgehog-served2p-vs-2pLs3-s{44,42,43}.mp4
+  first second in slow motion (frames 0-24, 3 frames a second, head crop, 1280x480, frame number in the label):
+                         /home/smarton/fasth3/private/eros-adapters/round3/pairs/hedgehog-pop-slow-served2p-vs-2pLs3-s{44,42,43}.mp4
+  frames 0 1 2 as stills (served top, 2pLs3 bottom):
+                         /home/smarton/fasth3/private/eros-adapters/round3/sheets/pop-frames012-served2p-vs-2pLs3-s{44,42,43}.jpg
+
+Not measured here: sulphur's single-file route was not rendered (see NOTES.md, loader compare).
