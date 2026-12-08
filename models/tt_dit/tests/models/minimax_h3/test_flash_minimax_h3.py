@@ -403,8 +403,8 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
     ("floor_rows", "flag", "rows", "pair"),
     [
         # Flash's 15 s first + last rung, 14208 rows a device, takes the pair measured there.
-        ((9728, 14208), None, 14208, (320, 384)),
-        ((9728, 14208), "1", 14208, (320, 384)),
+        ((9728, 14208), None, 14208, (192, 512)),
+        ((9728, 14208), "1", 14208, (192, 512)),
         ((9728, 14208), "0", 14208, (256, 512)),
         # Its 10 s rung and every length off the floor keep the length-keyed pair.
         ((9728, 14208), None, 9728, (256, 512)),

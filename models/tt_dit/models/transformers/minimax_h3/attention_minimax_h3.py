@@ -45,10 +45,10 @@ DYNAMIC_RING_SDPA_CHUNKS: dict[tuple[int, int], dict[str, tuple[int, int]]] = {
 # Ring SDPA chunk pair at the per-device rows of a block-table floor rung (only Flash has such rungs), where the
 # length-keyed rule's pair deals the Q chunks unevenly to the SDPA cores. 14208 is Flash's 15 s first + last rung
 # (113664 tokens on a 4x8 Blackhole mesh): at Q 256 a head has 56 chunks, so of the 110 cores 14 take 8 chunks and
-# 96 take 7 and then wait for them; at Q 320 a head has 45, a core 6 or 5, and the busiest core 60 tile rows against
+# 96 take 7 and then wait for them; at Q 192 a head has 74, a core 10 or 9, and the busiest core 60 tile rows against
 # 64. The pair moves the chunk edges, so the clip's bytes change: an entry stands only where its picture rows were
 # read. FLOOR_RUNG_SDPA_CHUNKS_FLAG=0 turns them off.
-FLOOR_RUNG_SDPA_CHUNKS = {14208: (320, 384)}
+FLOOR_RUNG_SDPA_CHUNKS = {14208: (192, 512)}
 FLOOR_RUNG_SDPA_CHUNKS_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS"
 
 # The sparse op's smallest K piece. The piece grows with the rung so a shard never holds more than the 64 pieces the
