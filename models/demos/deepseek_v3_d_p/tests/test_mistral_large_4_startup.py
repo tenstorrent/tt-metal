@@ -136,6 +136,25 @@ def test_a_stage_of_several_layers(tmp_path, indexer_cache):
     assert not _start_up_check(tmp_path, 0, 3), "layer 2 is not in the cache"
 
 
+def test_a_kv_only_last_layer_that_attends_to_another_layers_kv_starts_from_the_build(tmp_path, indexer_cache):
+    """A stage ending at layer 71 with kv_only_last_layer (the pipeline's KV-only tail layer) starts from what the
+    build writes: the stage check asks for the last layer's full set under its own KV ownership, so 71 needs no
+    kv_a files."""
+    cache = _cache(tmp_path, _build_files(70) | _build_files(71))
+    assert TtPrefillTransformer.check_cache_complete(
+        cache,
+        2,
+        EXPERTS_PER_CHIP,
+        first_k_dense=MistralLarge4Config.NUM_DENSE_LAYERS,
+        first_layer_idx=70,
+        is_first_rank=False,
+        is_last_rank=True,
+        kv_only_last_layer=True,
+        model_cfg=MistralLarge4Config,
+        hf_config=CONFIG,
+    )
+
+
 def test_without_the_config_the_check_cannot_waive_the_kv_branch(tmp_path, indexer_cache):
     """A caller that passes no hf_config gets the old answer: a KV-sharing layer looks incomplete (no kv_a), the safe
     side; it never accepts a cache the runtime would then fill with placeholders."""

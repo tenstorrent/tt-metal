@@ -11,10 +11,10 @@ the device code reads at construction.
 It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoint, weight cache, golden
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
-Serving is not wired yet. ``check_binding`` validates a stage's mesh, chunk and KV window against the
-model's dimensions; after it, ``build_runtime`` refuses to build while a feature in ``PENDING_FEATURES``
-is missing from the shared device path, and ``allocate_kv_cache`` refuses until the KV layout for shared
-layers exists.
+``check_binding`` validates a stage's mesh, chunk and KV window against the model's dimensions, and its layer
+range against the KV-sharing schedule; after it, ``build_runtime`` refuses to build while a feature in
+``PENDING_FEATURES`` is missing from the shared device path (none is). ``allocate_kv_cache`` is the
+shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
 """
@@ -34,7 +34,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapt
 
 # What the shared device path lacks for this model, each with the work item that adds it. The item that
 # lands a feature removes its entry; build_runtime builds once the tuple is empty.
-PENDING_FEATURES = (("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),)
+PENDING_FEATURES = ()
 
 
 class MistralLarge4Adapter(MLAPrefillAdapter):
@@ -66,6 +66,9 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # A stage that starts on a "shared" indexer layer takes the top-k indices from the stage before it
     # (the default 9-layer stages start on shared layers 18, 45 and 54).
     passes_indexer_indices = True
+    # Its runtime's packed forward carries the KV-sharing record across a boundary (layers 39, 43, ..., 71 attend to
+    # layer 35's KV); that serves F > 1 once the adapter declares supports_packed_forward.
+    supports_packed_forward_kv_record = True
     # Sparse (DSA) MLA always TP-dedups its KVPE and index caches.
     supports_tp_shard_kv = True
     tp_shard_kv_default = True
@@ -92,9 +95,13 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # ------------------------------------------------------------------
     # Binding a stage
     # ------------------------------------------------------------------
-    def check_binding(self, params: PrefillRunParams, num_dram_banks: int) -> None:
+    def check_binding(self, params: PrefillRunParams, num_dram_banks: int, hf_config=None) -> None:
         """Reject a stage this model cannot run on: every quantity the stage's mesh, chunk and KV window
-        divide must divide exactly, because the layout code below floor-divides."""
+        divide must divide exactly, because the layout code below floor-divides; and the KV-sharing schedule
+        (``hf_config``'s, default the model's) must be one prefill relays: one source layer, so every stage
+        boundary carries at most one KV record. Any layer split is accepted otherwise: a consumer on a later stage than
+        its source takes the source's record across every boundary in between (tt/mla/kv_sharing.py)."""
+        from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
 
         cfg = self.model_config
@@ -135,6 +142,9 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             )
         check_kv_bank_aligned(params.max_seq_len, params.max_seq_len // stripes, num_dram_banks)
 
+        hf_config = hf_config if hf_config is not None else mistral_large_4_hf_config()
+        kv_sharing.check_kv_schedule(hf_config)
+
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
         """The layer's router and shared expert for the MoE block, from the checkpoint at ``hf_model_path``
         (fp8 dequantized), as float32. The router has no score correction bias, so ``router_bias`` is left out."""
@@ -150,17 +160,15 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         }
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
-        """Not available: layers that attend to another layer's KV own no cache rows, and that layout is
-        not designed yet. The base class's dense cache would be the wrong one."""
-        raise NotImplementedError(
-            f"{self.name}: no KV cache layout yet for layers that share another layer's KV "
-            "(tt_metal_tracker-5nmd.2.7)"
-        )
+        """The DSA caches (MLAPrefillAdapter.allocate_dsa_kv_caches), not the base class's dense one: one KVPE slot
+        per layer (a layer reading layer 35's KV writes that record into its own slot) and the indexer-key cache
+        sized to the stage's full-indexer layers."""
+        return self.allocate_dsa_kv_caches(mesh_device=mesh_device, hf_config=hf_config, params=params)
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
         from models.demos.common.prefill.runners.migration import get_num_dram_banks
 
-        self.check_binding(params, get_num_dram_banks(mesh_device))
+        self.check_binding(params, get_num_dram_banks(mesh_device), hf_config)
         if PENDING_FEATURES:
             missing = "; ".join(f"{feature} ({item})" for item, feature in PENDING_FEATURES)
             raise NotImplementedError(f"{self.name}: the device path does not support this model yet: {missing}")

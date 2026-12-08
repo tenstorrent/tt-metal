@@ -161,18 +161,21 @@ def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, va
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_mla_direct_q_weights_cold_warm_cache(mesh_device, device_params):
+@pytest.mark.parametrize("layer_idx", [pytest.param(0, id="rope-layer"), pytest.param(3, id="nope-layer")])
+def test_mla_direct_q_weights_cold_warm_cache(mesh_device, device_params, layer_idx):
     """The same contract for a direct-Q layer (``q_lora_rank`` None): the cache holds ``q_proj`` in place of the
-    q_lora weights, and each kind of cache fails the other kind's completeness check."""
-    config, state_dict = direct_q_config_weights("reduced")
+    q_lora weights, and each kind of cache fails the other kind's completeness check. The NoPE layer (no_rope_layers)
+    caches its q_proj and kv_a_proj_with_mqa padded with zero rope columns, under the same names."""
+    config, state_dict = direct_q_config_weights("reduced", layer_idx)
     config.max_seq_len = 1024
     config.has_indexer = False  # a dense layer; the sparse direct-Q query is tt_metal_tracker-5nmd.2.9
     torch.manual_seed(42)
-    _check_cold_warm_cache(mesh_device, config, state_dict, per_axis_topology(device_params["fabric_config"]))
+    _check_cold_warm_cache(
+        mesh_device, config, state_dict, per_axis_topology(device_params["fabric_config"]), layer_idx=layer_idx
+    )
 
 
-def _check_cold_warm_cache(mesh_device, config, state_dict, topology=ttnn.Topology.Linear):
-    layer_idx = 0
+def _check_cold_warm_cache(mesh_device, config, state_dict, topology=ttnn.Topology.Linear, layer_idx=0):
     seq_len = config.max_seq_len
     sp_axis = 0
     tp_axis = 1
