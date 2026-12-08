@@ -1,0 +1,22 @@
+blx04 job 767 (head 5335e68f5e7e), arm e2e2b: the last 20 lines of /home/smarton/fasth3/data/t1463/out/e2e2b/run.last.log, each cut at 230 characters
+2026-12-08 03:55:12.748 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/fasth3/data/t1463/out/e2e2b/home/.cache/ttnn,model_cache_path=/home/smarton/fasth3/data/t1463/out/e2e2b/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=tr
+2026-12-08 03:55:13.718 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.7.0 -- /home/smarton/fasth3/tt-metal/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/smarton/fasth3/data/t1463/tree-5335e68f5e7e
+configfile: pytest.ini
+plugins: split-0.11.0, cov-7.0.0, anyio-4.15.1, repeat-0.9.4, timeout-2.4.0, dash-2.15.0, github-actions-annotate-failures-0.3.0, benchmark-5.2.3
+timeout: 555.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-12-08 03:55:13.777 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+collected 0 items
+
+- generated xml file: /home/smarton/fasth3/data/t1463/out/e2e2b/generated/test_reports/most_recent_tests.xml -
+============================ no tests ran in 1.92s =============================
+ERROR: not found: /home/smarton/fasth3/data/t1463/tree-5335e68f5e7e/models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end
+(no match in any of [<Module test_pipeline_flash_minimax_h3.py>])
+
+first error line: 18:ERROR: not found: /home/smarton/fasth3/data/t1463/tree-5335e68f5e7e/models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py::test_flash_end_to_end

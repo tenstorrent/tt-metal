@@ -1,23 +1,29 @@
-# Task 1463: state at the end of run 5420 (2026-12-07 about 20:00 PST)
+# Task 1463 notes (state at the end of run 5425, 2026-12-07 about 20:40 PST)
 
-Land head: branch `t1463-land` = 5335e68f5e7e52bb6e56464bd7038272416e010c (10155687b2b4 + 2c39be07ba8e host float64 mix +
-5335e68f5e7e adopt's way back and tests). Not pushed: the push is re-review task 1457's.
+Land head: branch `t1463-land` = `ddc859a8060ce242068819d82414155ab47a401f` (5335e68f5e7e + the release() fix), local, not
+pushed. The push is re-review task 1457's. The worktree stays on the task's own branch at the same commit.
 
-Done (rows in `/home/smarton/fasth3/data/t1463/post/measure.out` and `/home/smarton/fasth3/data/t1463/post2/summary.txt`):
-- Outcome (b): the on-device two-time mix darkens Flash: -1.28/-1.11/-0.34 grey levels at frames 8/24/120 against the
-  author's clip, two runs bit-identical (job 716). Host float64 mix: 0.00/+0.02/+0.45 (job 716, and job 748 on the final head).
-- Swaps on the final head (job 748): Flash to the 8-step HyperFlow, clip H1 bit-identical to H0; Flash again after the way
-  back, F2 bit-identical to F1. The rig cleared `_time_embedder_states` by hand before the HyperFlow rebuild.
-- Read-back: the 8-step HyperFlow's device mix is off by 0.0528 of a row's top value (Flash 0.24). LightX2V: no second embedder.
-- The first swaps chain ended rc 2: the rig (chain1463.sh line 122, `ls` under pipefail), fixed in root commit e946218569bc.
+What is settled
+- Outcome (b): the on-device float32 two-time mix darkened Flash (-1.28 / -1.11 / -0.34 grey levels at frames 8 / 24 / 120,
+  job 716); the host float64 mix matches the author's clip (0.00 / +0.02 / +0.45, jobs 716 and 748).
+- Head before the fix (5335e68f5e7e), jobs 748 and 767: `/home/smarton/fasth3/data/t1463/post2/summary.txt` (W1, rule 5.6,
+  W2 by state, row Y). Job 767's device test arm ended with a rig error (pytest rc 4, the id was asked with NOTSET):
+  `job767-e2e-tail.txt`. `run1463.sh` now selects the test with `-k`.
+- Coordinator's order of 19:50 PST, step 1: `release()` clears `_time_embedder_states` (ddc859a8060c, +4 lines, one CPU test
+  that fails without it). Ponytail lane on the exact head: pass (`tt-project/state/runs/5425/ponytail.json`).
 
-Running when run 5420 ended: blx04 job 767 (chain c1463b, label wx2b: the tree's device test case, then swap W2 with the
-served single-file model built and loaded only, then Flash clip F3), detached as `c1463c`; post step detached as `after1463c`
-(both write `.rc` in tt-project/state/runs/5420). This is the last job this task may run (coordinator update 19:25 PST).
+What runs
+- Step 2: ONE blx04 job on ddc859a8060c, job 777 (600 s preemptable), chain `c1463c` (launcher detached as `c1463d` in run
+  5425), arms `e2e3c` (the device test case) then `flashw3c` (H0, adopt, F1, release, H1, adopt, F2; no hand clear, no warm
+  repeats). W2 did not fit in the one job; its rows stay job 767's on the head before the fix.
+- Post step: detached as `after1463d` (run 5425): `post1463.sh 3` writes `/home/smarton/fasth3/data/t1463/post3/summary.txt`.
+- Wait: `probe1463.sh` (exit 0 once `runs/5425/after1463d.rc` exists). On pass the daemon runs `final1463d.sh`: it writes the
+  done hand-off only on a clean pass (chain rc 0, post rc 0, tree ddc859a8060c, device test passed, state checks ok, H1 = H0,
+  F2 = F1, four clips equal job 748's latents and mp4); else it exits 3 and a run wakes.
 
-Next step: `bash tt-project/t1463/probe1463.sh` exits 0 once both ended; then `bash tt-project/t1463/final1463.sh`
-(the on_pass_cmd) writes the done hand-off when everything passed, else exits 3 with the lines. On exit 3: no new job;
-read the job's log (last 20 lines, first error line) and hand the miss to the coordinator with its numbers.
-
-Open point (code read, not fixed here): `MiniMaxH3FlashPipeline.release` does not clear `pipeline._time_embedder_states`;
-Turbo's `_prepare_transformer` attaches `transformer.two_time` only when it is None. Follow-up named in the hand-off.
+On a wake (final1463d.sh exited non-zero)
+- Read `head -c 3000 /home/smarton/fasth3/data/t1463/post3/summary.txt`, `out/e2e3c/e2e.json`, `c1463c.results`.
+- A rig failure: at most one more blx04 job (600 s preemptable, never 1200), then the hand-off. A miss of the head itself
+  goes to the coordinator with its numbers; no new fix round.
+- Hand-off as `final1463d.sh` writes it: final sha, added lines by file (879), the checks line, and the line that the swap
+  rows are from the head after the fix.
