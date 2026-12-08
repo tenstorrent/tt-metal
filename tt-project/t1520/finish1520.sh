@@ -6,7 +6,7 @@ R=/home/smarton/fasth3/tt-metal
 W=$R/tt-project/worktrees/t1520
 T=$W/tt-project/t1520
 TTP=$R/tt-project/harness/bin/ttp
-RC=${LANDALL_RC:-$R/tt-project/state/runs/5862/landall.rc}
+RC=${LANDALL_RC:-$R/tt-project/state/runs/5862/landall2.rc}
 rc=$(cat "$RC" 2>/dev/null)
 [ "$rc" = 0 ] || { echo "finish1520: landall ended rc=${rc:-none}: see its log and $T/*.checks, *.push, *.pushout"; exit 2; }
 [ -n "$TTP_RESULT" ] || { echo "finish1520: TTP_RESULT is not set"; exit 3; }

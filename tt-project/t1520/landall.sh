@@ -18,10 +18,10 @@ say() { echo "$(TZ=America/Toronto date '+%H:%M:%S %Z') $*"; }
 gate() {
   while :; do
     if timeout 14 ssh -o BatchMode=yes -o ConnectTimeout=8 yyz2-d26u02 true 2> /dev/null && "$PRE" yyz2-d26u02 > /dev/null 2>&1; then
-      say "gate: the spill host answers"; return 0
+      CHOST="--host yyz2-d26u02"; say "gate: the spill host answers"; return 0
     fi
     read -r l1 l5 _ < /proc/loadavg
-    if awk -v a="$l1" -v b="$l5" 'BEGIN { exit !(a < 20 && b < 24) }'; then say "gate: blx04 load $l1 $l5"; return 0; fi
+    if awk -v a="$l1" -v b="$l5" 'BEGIN { exit !(a < 20 && b < 24) }'; then CHOST=""; say "gate: blx04 load $l1 $l5"; return 0; fi
     [ "$(date +%s)" -lt "$DEADLINE" ] || return 4
     sleep 90
   done
@@ -43,7 +43,9 @@ land() {
       git rebase -q origin/ltx-rt > "$T/$P.rebase" 2>&1 || { git rebase --abort; say "$P: rebase failed, see $P.rebase"; return 3; }
       [ "$(git log --format=%s origin/ltx-rt..HEAD)" = "minimax_h3: $S" ] || { say "$P: the branch does not hold exactly the one commit"; return 3; }
       # `ttp push` lands only a head that `ttp checks` passed on, and the rebase makes a new head
-      timeout 2700 ttp checks --target origin/ltx-rt > "$T/$P.checks" 2>&1; rc=$?
+      # a waiting checks run does not pick the spill host by itself (run 5862 sat at blx04's load gate): name it
+      say "$P: ttp checks ${CHOST:-here} on $(git rev-parse --short=12 HEAD)"
+      timeout 2700 ttp checks $CHOST --target origin/ltx-rt > "$T/$P.checks" 2>&1; rc=$?
       [ $rc != 124 ] || { say "$P: ttp checks ran out of its 45 min, back to the gate"; sleep 120; continue; }
       [ $rc = 0 ] || { say "$P: ttp checks did not pass (rc $rc), see $P.checks"; return 2; }
       ttp push --detach > "$T/$P.pushout" 2>&1
