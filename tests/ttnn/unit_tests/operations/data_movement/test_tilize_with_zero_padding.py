@@ -15,6 +15,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
     docstring_quasar_dtypes,
+    docstring_sharded_params,
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
@@ -136,3 +137,96 @@ def test_tilize_with_zero_padding_docstring_dtype_conversions(input_dtype, outpu
     assert output.dtype == output_dtype
     assert output.layout == ttnn.TILE_LAYOUT
     assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
+
+
+# Every shard grid is the two cores (0, 0) and (1, 0), so the cases also run on a 2x1 worker grid. A (2, 50, 128) input is
+# 100 x 128 as a 2D tensor. Its WIDTH_SHARDED and BLOCK_SHARDED shards are 64 values wide, a multiple of every buffer's
+# alignment for each listed dtype.
+_SHARD_GRID = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+_SHARDED_INPUT_SHAPE = (2, 50, 128)
+_INPUT_SHARD_SHAPES = {
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED: (50, 128),
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED: (100, 64),
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED: (100, 64),
+}
+# A (2, 50, 100) input pads both of its last two dimensions, to (2, 64, 128): 128 x 128 as a 2D tensor.
+_SHARDED_OUTPUT_INPUT_SHAPE = (2, 50, 100)
+_OUTPUT_SHARD_SHAPES = {
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED: (64, 128),
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED: (128, 64),
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED: (128, 64),
+}
+
+
+def _check_zero_padded(input_tensor, output, dtype, memory_config):
+    """The output is TILE, keeps the dtype, uses memory_config, and holds the input's values with zeros in the padding of
+    the last two dimensions."""
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert output.dtype == dtype
+    assert output.memory_config() == memory_config
+    input_shape = list(input_tensor.shape)
+    assert list(output.shape) == input_shape
+    padded_shape = [*input_shape[:-2], *((size + 31) // 32 * 32 for size in input_shape[-2:])]
+    assert list(output.padded_shape) == padded_shape
+    expected = torch.zeros(padded_shape, dtype=torch.float64)
+    expected[tuple(slice(0, size) for size in input_shape)] = ttnn.to_torch(input_tensor).to(torch.float64)
+    assert_exact(expected, ttnn.from_device(output).to_torch_with_padded_shape())
+
+
+@pytest.mark.parametrize(
+    "memory_layout, buffer_type", docstring_sharded_params(ttnn.tilize_with_zero_padding, "Sharded input")
+)
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.tilize_with_zero_padding))
+def test_tilize_with_zero_padding_docstring_sharded_inputs(
+    memory_layout, buffer_type, dtype, layout, device, expect_error
+):
+    """Runs every dtype and layout the ttnn.tilize_with_zero_padding docstring lists on each shard layout and buffer
+    type of its Sharded input item, with a DRAM interleaved output. The padded height must hold zeros. On Quasar, an
+    input that the docstring's Quasar rule leaves out must raise."""
+    check_readable(memory_layout, buffer_type, dtype, layout)
+    shard_spec = ttnn.ShardSpec(_SHARD_GRID, _INPUT_SHARD_SHAPES[memory_layout], ttnn.ShardOrientation.ROW_MAJOR)
+    input_tensor = ttnn.from_torch(
+        full_range_input(_SHARDED_INPUT_SHAPE, dtype, nan=dtype != ttnn.bfloat16, negative_zero=dtype != ttnn.bfloat16),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.MemoryConfig(memory_layout, buffer_type, shard_spec),
+    )
+    if is_quasar() and dtype not in docstring_quasar_dtypes(ttnn.tilize_with_zero_padding, "input"):
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.tilize_with_zero_padding(input_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return
+    output = ttnn.tilize_with_zero_padding(input_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    _check_zero_padded(input_tensor, output, dtype, ttnn.DRAM_MEMORY_CONFIG)
+
+
+@pytest.mark.parametrize(
+    "memory_layout, buffer_type", docstring_sharded_params(ttnn.tilize_with_zero_padding, "Sharded output")
+)
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.tilize_with_zero_padding))
+def test_tilize_with_zero_padding_docstring_sharded_outputs(
+    memory_layout, buffer_type, dtype, layout, device, expect_error
+):
+    """Runs every dtype and layout the ttnn.tilize_with_zero_padding docstring lists from a DRAM interleaved input to
+    each shard layout and buffer type of its Sharded output item. Both of the last two dimensions are padded, and the
+    padding must hold zeros. On Quasar, an input that the docstring's Quasar rule leaves out must raise."""
+    check_readable(memory_layout, buffer_type, dtype, layout)
+    shard_spec = ttnn.ShardSpec(_SHARD_GRID, _OUTPUT_SHARD_SHAPES[memory_layout], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(memory_layout, buffer_type, shard_spec)
+    input_tensor = ttnn.from_torch(
+        full_range_input(
+            _SHARDED_OUTPUT_INPUT_SHAPE, dtype, nan=dtype != ttnn.bfloat16, negative_zero=dtype != ttnn.bfloat16
+        ),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    if is_quasar() and dtype not in docstring_quasar_dtypes(ttnn.tilize_with_zero_padding, "input"):
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.tilize_with_zero_padding(input_tensor, memory_config=memory_config)
+        return
+    output = ttnn.tilize_with_zero_padding(input_tensor, memory_config=memory_config)
+
+    _check_zero_padded(input_tensor, output, dtype, memory_config)
