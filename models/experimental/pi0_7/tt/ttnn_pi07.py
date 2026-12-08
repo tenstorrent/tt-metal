@@ -9,6 +9,12 @@
     denoise  5 Euler steps on device; per-step adaRMS modulations precomputed at init (fixed time schedule)
 
 Everything after the host input prep is device-only, so the whole forward can be captured in one trace.
+
+On a 1xN mesh (N = 2 or 4, so each chip owns whole KV heads):
+    vision   data parallel, one camera per chip, image tokens all-gathered
+    prefix   tensor parallel: QKV/gate/up column-sharded, o/down row-sharded + all-reduce (reduce-scatter + all-gather)
+    K/V      all-gathered over heads once after each prefix layer
+    expert   replicated (it is op-count bound; TP collectives would only add latency)
 """
 
 import math
@@ -34,9 +40,16 @@ def _matmul_cfg(fidelity=ttnn.MathFidelity.HiFi2, fp32_acc=False):
     )
 
 
+def _ccl_kwargs():
+    return {"num_links": int(os.environ.get("PI07_CCL_LINKS", "1")), "topology": ttnn.Topology.Linear}
+
+
 class TtPi07:
     def __init__(self, device, cfg: Pi07Config, weights, num_cams=3, text_len=63, w_dtype=ttnn.bfloat8_b):
         self.device, self.cfg, self.num_cams, self.text_len = device, cfg, num_cams, text_len
+        self.tp = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
+        assert cfg.num_kv_heads % self.tp == 0, "each chip must own whole KV heads"
+        assert self.tp == 1 or num_cams <= self.tp, "vision runs one camera per chip"
         self.prefix_len = num_cams * cfg.tokens_per_image + text_len + 1
         assert self.prefix_len % 32 == 0, self.prefix_len
         assert self.prefix_len + cfg.action_horizon <= cfg.sliding_window, "local/global masks assumed equal"
@@ -65,23 +78,32 @@ class TtPi07:
         self._init_modulations(w)
 
     # ------------------------------------------------------------ weight upload
-    def _lin(self, wt, dtype=None):
-        """torch [out, in] -> device [in, out]"""
-        return ttnn.from_torch(wt.T.contiguous(), dtype or self.w_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+    def _lin(self, wt, dtype=None, shard_dim=None):
+        """torch [out, in] -> device [in, out]; shard_dim -1 = column parallel, -2 = row parallel"""
+        mapper = ttnn.ShardTensorToMesh(self.device, dim=shard_dim) if shard_dim is not None and self.tp > 1 else None
+        return ttnn.from_torch(
+            wt.T.contiguous(), dtype or self.w_dtype, layout=ttnn.TILE_LAYOUT, device=self.device, mesh_mapper=mapper
+        )
 
     def _vec(self, v):
         return ttnn.from_torch(v.view(1, 1, -1), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
 
     def _layer(self, w, p, ada):
         a = p + "self_attn."
+        tp = 1 if ada else self.tp  # backbone is tensor parallel, expert replicated
+        col, row = (-1, -2) if tp > 1 else (None, None)
+        # fused QKV laid out per chip: [q heads of chip c | k head(s) of chip c | v head(s) of chip c]
+        q, k, v = (w[a + n + "_proj.weight"].chunk(tp, 0) for n in ("q", "k", "v"))
+        qkv = torch.cat([torch.cat([q[c], k[c], v[c]], 0) for c in range(tp)], 0)
         L = {
-            "qkv": self._lin(torch.cat([w[a + "q_proj.weight"], w[a + "k_proj.weight"], w[a + "v_proj.weight"]], 0)),
-            "o": self._lin(w[a + "o_proj.weight"]),
+            "tp": tp,
+            "qkv": self._lin(qkv, shard_dim=col),
+            "o": self._lin(w[a + "o_proj.weight"], shard_dim=row),
             "q_norm": self._vec(1 + w[a + "q_norm.weight"]),
             "k_norm": self._vec(1 + w[a + "k_norm.weight"]),
-            "gate": self._lin(w[p + "mlp.gate_proj.weight"]),
-            "up": self._lin(w[p + "mlp.up_proj.weight"]),
-            "down": self._lin(w[p + "mlp.down_proj.weight"]),
+            "gate": self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
+            "up": self._lin(w[p + "mlp.up_proj.weight"], shard_dim=col),
+            "down": self._lin(w[p + "mlp.down_proj.weight"], shard_dim=row),
             "post_attn": self._vec(1 + w[p + "post_attention_layernorm.weight"]),
             "post_ffw": self._vec(1 + w[p + "post_feedforward_layernorm.weight"]),
         }
@@ -121,7 +143,7 @@ class TtPi07:
         for r in range(side):
             for c in range(side):
                 pool[(r // k) * out_side + c // k, r * side + c] = 1.0 / (k * k)
-        pool = torch.block_diag(*[pool] * self.num_cams)
+        pool = torch.block_diag(*[pool] * (1 if self.tp > 1 else self.num_cams))
         self.pool = ttnn.from_torch(pool[None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
         self.soft_norm = self._vec(1 + w["proj.mm_soft_emb_norm.weight"])
         self.mm_proj = ttnn.from_torch(
@@ -188,7 +210,7 @@ class TtPi07:
         x0 = torch.zeros(B, 1, S, cfg.action_dim)
         x0[:, 0, :H] = noise
         return {
-            "pixels": ttnn.from_torch(images[0].float(), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
+            "pixels": self._pixels(images[0].float()),
             "tokens": ttnn.from_torch(tokens.to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev),
             "state": ttnn.from_torch(state.float()[:, None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
             "noise": ttnn.from_torch(x0, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
@@ -198,7 +220,27 @@ class TtPi07:
             "suffix_rope": ropes(sfx_pos),
         }
 
+    def _pixels(self, px):
+        if self.tp == 1:
+            return ttnn.from_torch(px, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
+        px = torch.cat([px, px[:1].expand(self.tp - px.shape[0], -1, -1, -1)])  # pad cameras to one per chip
+        return ttnn.from_torch(
+            px,
+            ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.device, dim=0),
+        )
+
+    def to_host(self, t):
+        """First chip's copy as a float torch tensor (all outputs are replicated)."""
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()
+
     # ------------------------------------------------------------ device forward
+    def _all_reduce(self, x):
+        x = ttnn.reduce_scatter(x, 3, **_ccl_kwargs())
+        return ttnn.all_gather(x, 3, **_ccl_kwargs())
+
     def _linear(self, x, w, b=None):
         return ttnn.linear(x, w, bias=b, compute_kernel_config=self.mm_cfg, dtype=ttnn.bfloat16)
 
@@ -211,7 +253,11 @@ class TtPi07:
         n, p, c = feats.shape
         feats = ttnn.reshape(feats, (1, 1, n * p, c))
         pooled = ttnn.matmul(self.pool, feats, compute_kernel_config=self.norm_cfg)
-        return ttnn.matmul(self._norm(pooled, self.soft_norm), self.mm_proj, compute_kernel_config=self.mm_cfg)
+        img = ttnn.matmul(self._norm(pooled, self.soft_norm), self.mm_proj, compute_kernel_config=self.mm_cfg)
+        if self.tp > 1:  # one camera per chip -> all cameras on every chip, drop the padding cameras
+            img = ttnn.all_gather(img, 2, **_ccl_kwargs())
+            img = ttnn.slice(img, (0, 0, 0, 0), (1, 1, self.num_cams * cfg.tokens_per_image, cfg.width))
+        return img
 
     def embed_prefix(self, inp):
         cfg = self.cfg
@@ -228,7 +274,7 @@ class TtPi07:
         cfg = self.cfg
         qkv = self._linear(x, L["qkv"])
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            qkv, num_heads=cfg.num_heads, num_kv_heads=cfg.num_kv_heads, transpose_k_heads=False
+            qkv, num_heads=cfg.num_heads // L["tp"], num_kv_heads=cfg.num_kv_heads // L["tp"], transpose_k_heads=False
         )
         q, k = self._norm(q, L["q_norm"]), self._norm(k, L["k_norm"])
         q = ttnn.experimental.rotary_embedding(q, *rope)
@@ -253,11 +299,13 @@ class TtPi07:
             program_config=sdpa,
             compute_kernel_config=self.sdpa_cfg,
         )
-        return self._linear(ttnn.experimental.nlp_concat_heads(a), L["o"]), kv
+        o = self._linear(ttnn.experimental.nlp_concat_heads(a), L["o"])
+        return (self._all_reduce(o) if L["tp"] > 1 else o), kv
 
     def _mlp(self, x, L):
         g = ttnn.gelu(self._linear(x, L["gate"]), fast_and_approximate_mode=False)
-        return self._linear(ttnn.multiply(g, self._linear(x, L["up"])), L["down"])
+        d = self._linear(ttnn.multiply(g, self._linear(x, L["up"])), L["down"])
+        return self._all_reduce(d) if L["tp"] > 1 else d
 
     def backbone_layer(self, x, i, inp):
         L, rd = self.lm[i], self.resid_dtype
@@ -273,6 +321,8 @@ class TtPi07:
             x = ttnn.typecast(x, self.resid_dtype)
         for i in range(self.cfg.depth):
             x, kv = self.backbone_layer(x, i, inp)
+            if self.tp > 1:  # the replicated expert needs every KV head
+                kv = tuple(ttnn.all_gather(t, 1, **_ccl_kwargs()) for t in kv)
             kvs.append(kv)
         return kvs, x
 

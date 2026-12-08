@@ -312,3 +312,40 @@ bf16 weights cut sublayer error (MLP 5× → 3× CPU-bf16) but don't move the en
 | Prefix K / V, layer 33 | 0.928 / 0.674 | 0.935 / 0.703 |
 | Actions | 0.9993 | **0.9994** |
 | Traced latency | 213 ms | 221 ms |
+
+### 2026-12-08: First multi-chip version: 1×4 mesh on the Galaxy
+
+Same `TtPi07` class; when the device is a 1×N mesh (N = 2 or 4, so each chip owns whole KV heads):
+
+| Part | How it is split | Collectives |
+|---|---|---|
+| Vision | one camera per chip (3 cameras padded to 4) | all-gather of 256 image tokens per chip |
+| Prefix | tensor parallel: fused QKV laid out per chip (2 Q heads + 1 KV head), gate/up column-sharded, o/down row-sharded | all-reduce (reduce-scatter + all-gather, as in π0.5's `StagePrefillTP4`) after o and down; 68 per prefix |
+| Prefix K/V | each chip computes its own KV head | all-gather over heads after each layer, so every chip has all 4 heads |
+| Expert + denoise | replicated on every chip | none |
+
+The expert stays replicated on purpose. Its 34 layers × 5 steps are op-count bound, so TP would add 340 all-reduces and save little compute.
+
+Results (chips 0–3, FABRIC_1D, linear topology):
+
+| | 1 chip | 1×4, 1 link | 1×4, 2 links |
+|---|---|---|---|
+| Vision tower (3 cams) | 44.0 | 16.2 | 16.3 |
+| Prefix (34 layers, 832 tok) | 75.6 | 61.4 | 50.0 |
+| One denoise step | 20.1 | 20.1 | 20.1 |
+| **Full forward, traced (ms)** | **220.9** | 178.3 | **166.7** |
+| Actions PCC | 0.99941 | 0.99943 | |
+
+PCC is unchanged by the split (every stage within 0.0005 of one chip).
+
+**Denoise profile (one step, one chip, Tracy):** 853 ops, 20.0 ms of device kernel time. That equals the traced time, so the step is device-bound, not dispatch-bound.
+
+| Op | ms / step | Note |
+|---|---|---|
+| Matmul (172) | 6.8 | M = 64 rows; 30–77 µs each vs ~11 µs DRAM-bandwidth ideal (bf8 weights). Down-proj worst (77 µs, 38 cores) |
+| SDPA (34) | 4.3 | ~130 µs for 64 query rows × 896 keys. Chunk sizes and fidelity (HiFi4/HiFi2/LoFi, fp32 acc on/off) change nothing: the op can't split keys across cores, so only 8–16 cores work |
+| LayerNorm (205) | 3.0 | interleaved, 15 µs each |
+| create_qkv_heads (34) | 1.8 | 53 µs each |
+| RoPE (68), KV concat (68), concat_heads (34), eltwise (238) | 3.0 | |
+
+Next: DRAM-sharded matmuls for the M = 64 expert, and a matmul-based expert attention (GQA heads stacked as rows) so it can use all cores.

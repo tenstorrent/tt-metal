@@ -3,6 +3,8 @@
 """pi0.7 on one Blackhole chip vs the PyTorch reference: PCC per stage, then eager and traced latency.
 
     HF_MODEL=/path/to/gemma-3-4b-it TT_VISIBLE_DEVICES=0 pytest -s models/experimental/pi0_7/tests/pcc/test_pcc_pi07_tt.py
+    # 1x4 mesh: vision one camera per chip, prefix tensor parallel
+    PI07_TP=4 TT_VISIBLE_DEVICES=0,1,2,3 pytest -s models/experimental/pi0_7/tests/pcc/test_pcc_pi07_tt.py
 """
 import os
 import statistics
@@ -30,13 +32,22 @@ def pcc(a, b):
     return float(a @ b / (a.norm() * b.norm()))
 
 
-def to_torch(t, rows=None):
-    x = ttnn.to_torch(t).float()
-    return x if rows is None else x[..., :rows, :]
+TP = int(os.environ.get("PI07_TP", "1"))
 
 
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576, "trace_region_size": 400_000_000}], indirect=True)
-def test_pi07_tt(device):
+@pytest.fixture
+def mesh():
+    if TP > 1:
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    m = ttnn.open_mesh_device(ttnn.MeshShape(1, TP), l1_small_size=24576, trace_region_size=400_000_000)
+    yield m
+    ttnn.close_mesh_device(m)
+    if TP > 1:
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+def test_pi07_tt(mesh):
+    device = mesh
     cfg = Pi07Config()
     weights = {**load_gemma3_weights(CKPT), **init_pi07_heads(cfg)}
     ref = Pi07Reference(cfg, weights)
@@ -44,7 +55,12 @@ def test_pi07_tt(device):
 
     t0 = time.time()
     tt = TtPi07(device, cfg, weights)
-    print(f"\nTT model init {time.time() - t0:.0f}s")
+    print(f"\nTT model init {time.time() - t0:.0f}s, mesh 1x{TP}")
+
+    def to_torch(t, rows=None):
+        x = tt.to_host(t)
+        return x if rows is None else x[..., :rows, :]
+
     inp = tt.prepare_inputs(images, tokens, mask, state, noise)
 
     # ---- stage PCCs (eager)
