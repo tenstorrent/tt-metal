@@ -131,6 +131,9 @@ def test_default_lever_sets_never_turn_it_on(monkeypatch):
     assert FLAG not in [
         n for n, _ in (*M.LEVER_DEFAULTS, *M.HC_LEVERS, M.V2_ABSORB_LEVER, M.QSA_LL_LEVER, *M.STACK_LEVERS, M.F1_LEVER)
     ]
+    monkeypatch.setattr(
+        os, "environ", os.environ.copy()
+    )  # apply_lever_defaults writes os.environ: keep it out of the other tests
     for live in (1, 2, 4, 8, 16, 32):
         for v2 in (False, True):
             for ring in (False, True):
