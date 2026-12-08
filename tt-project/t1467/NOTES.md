@@ -1,4 +1,4 @@
-# Task 1467: Beanfield device lane through tt-buddy's broker (state at 20:27 PST 12-07, run 5441)
+# Task 1467: Beanfield device lane through tt-buddy's broker (state at 05:45 PST 12-08, run 5610)
 
 ## Where it stands
 - Step 1 (release): DONE 17:34:46 PST 12-07. Our direct claim on yyz2-d35u08 was handed back (reply note
@@ -6,21 +6,41 @@
 - Step 2 (broker on): tt-buddy's tt-device-mcp broker is on yyz2-d35u08 since about 18:56 PST 12-07 (tt-buddy's ledger
   entry 8086; recovery and automatic power cycle armed by tt-buddy, entries 8090/8100/8115: a job the broker has to
   kill may get a reset from the broker, so every job of ours ends itself inside its budget).
-- Step 3 (twin) and step 4 (ROWS lane note): OPEN. No device job of ours has run through the broker on either box.
-- BLOCKER at 20:19 PST 12-07 and still at 20:26 PST: the ssh access bridge from blx04 to the Beanfield boxes is down.
-  `ss -ltnH` on blx04 shows no loopback forward on 127.0.0.1:2252/2253/2254 (d35u02/d35u08/d26u02); ssh says
-  "connect to host 127.0.0.1 port 2253: Connection refused". The forwards are kept from the user's workstation, not
-  from blx04. Quad's row and tt-buddy's list both read the boxes as not answering, so gate1467.sh says "not yet".
-  Nothing of ours can be checked or started on the boxes until the forwards are back.
+- The route from blx04 is back (forward on 127.0.0.1:2253). Run 5610, 12-08: gate yes 05:27 PST; the Flash stage of
+  20:19 PST 12-07 had never reached the box, so it was sent again at 05:32 PST (tar over ssh, start-d35u08.sh):
+  port tree $T/tree-ddc859a8060c done 05:32 PST, Flash weights fl2va_bf16 and ref2va_bf16 downloaded and checked by
+  sha256 (DONE flash ref2va_bf16 at 05:37 PST), tasks/t1467/flash.sh and bin/job1467.sh on the box.
+- CPU preflight on the box passed 05:33 PST: `bash -n` of both scripts, `holders: none`, and
+  `pytest --collect-only -k test_t1205` in the job's environment collected 1 test (test_t1205[blackhole-4x8]).
+- Step 3 and 4 RUN DETACHED since 05:41 PST 12-08: `tt-project/t1467/lane1467.sh` (ttp detach lane1467 of run 5610,
+  CHAIN1467_LAST=1796742900 = 07:15 PST 12-08, BOX1467=yyz2-d35u08). It does: A one Flash job (first tag fl1t0541),
+  then `rows1467.sh` posts `ROWS lane beanfield broker` (2 parts) by itself once a job ended with rc 0 or 7;
+  B the spec's ErosMax twin (`clip` job, plan ex4fl-10-f4-eu-s44, up to 3 jobs), fetch1467.sh and cmp1452.py rows
+  against /home/smarton/fasth3/data/t1452/twin.npz; C the Flash twin to its end (chain1467.sh, 5 jobs in all).
+  It waits on the owners' files between steps (Quad's row at 05:38 PST: free until Quad's task at 06:04 PST).
+  Files, all under /home/smarton/fasth3/data/t1467/chain: lane.log, lane-state (written at the end), lane.pid,
+  <tag>.log per job, rows-1.txt, rows-2.txt, rows-posted, eros/srv-ex4fl-10-f4-eu-s44.{npz,json}, eros/pair.jpg,
+  twin-eros.txt, fetch-eros.log, state and fetch.log (the Flash chain, with its TWIN line).
+  Wake probe: `bash tt-project/t1467/wait1467b.sh` (exit 0 once lane-state is there or the driver is gone).
+
+## Exact next step (the wake after the driver ended)
+1. `cat /home/smarton/fasth3/data/t1467/chain/lane-state; tail -n 30 .../lane.log | cut -c1-300`.
+2. rows-posted missing though a job ended with rc 0 or 7: `bash tt-project/t1467/rows1467.sh yyz2-d35u08 TAG RC
+   /home/smarton/fasth3/data/t1467/chain "<what the job was>"` (it posts only the parts not sent yet).
+3. twin-eros.txt there: read its rows (frames 0, 8, 24, 120, 240, the whole-file sha256, the record fields), open
+   eros/pair.jpg, and post the twin row as a second note (`ROWS lane beanfield broker twin`), ending `[Authored by AI]`.
+   The Flash TWIN line of chain/state goes in the same note; blx04's Flash twin (task 1463 job 716) may be from an
+   older port head, so a difference there may be code, not the box.
+4. A step that did not run because an owner's file said no: start the driver again with a new CHAIN1467_LAST
+   (it skips what is done: rows-posted, the fetched ErosMax file, a `done` chain state).
+5. Then `ttp obligation receipt o569`, and yyz2-d26u02 (base folder only, unchecked) as a follow-up.
 
 ## What is staged (T = /mnt/raid/smarton/fasth3-dev1452 on each box)
 yyz2-d35u08 (ledger entries 7948, 8000 from task 1452; 8146 from this task, ends 2026-12-21):
 - VERIFIED by task 1452: $T/tt-metal-74d30a3909cd (ltx-rt 74d30a3909cd source with blx04's built files), $T/venv,
   $T/models/minimax-h3 (base parts), ErosMax v1.0 low-step weights and the learned upscaler, $T/cache/{jit,dit}.
-- PACKED on blx04 at 20:19:48 PST by run 5397 (/home/smarton/fasth3/data/t1467/stage with start-d35u08.sh), in the
-  same minute the route dropped: WHETHER THE SEND REACHED THE BOX IS NOT KNOWN. Treat all of this as not there until
-  the markers are read; if they are missing, send the stage folder again (tar over ssh into $T, then
-  `bash -s < start-d35u08.sh`), which starts the port and both downloads on the box's CPUs: $T/models/flash/{fl2va_bf16,ref2va_bf16} (HyperFlow Flash from public Hugging Face
+- ON THE BOX since 05:32-05:37 PST 12-08 (sent from /home/smarton/fasth3/data/t1467/stage with start-d35u08.sh; the
+  12-07 send had not arrived): $T/models/flash/{fl2va_bf16,ref2va_bf16} (HyperFlow Flash from public Hugging Face
   VideoRebirthAI/hyperflow-h3-flash by curl, no token, sha256 against $T/in/SHA256SUMS.flash; markers
   $T/DONE-flash-fl2va_bf16 and $T/DONE-flash-ref2va_bf16; log $T/hf-flash.log), and the port's Python tree
   $T/tree-ddc859a8060c (8 files of branch t1463-land at ddc859a8060c, the head after its 19:56 PST fix, laid over the
@@ -56,18 +76,6 @@ W=$T/tree-ddc859a8060c, O=$T/out):
 Flash twin plan: label bdev1, plan wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44 (twin of blx04 clip
 mdevb1-ex4s-n243-f6-e-s44, task 1463 job 716). ErosMax twin of the spec: plan ex4fl-10-f4-eu-s44 against
 /home/smarton/fasth3/data/t1452/twin.npz (frame file sha256 01dc79d6e15911a1, latent_sha256 aaceb484c11d1c71).
-
-## Exact next step (one step per run, capped reads only)
-1. `ss -ltnH | grep '127.0.0.1:2253 '` and `bash tt-project/t1467/gate1467.sh yyz2-d35u08`: both must pass.
-2. One short ssh under `ttp lock --shared yyz2-d35u08 --` (not in minutes ending 7, 8, 9): `df -h /mnt/raid | tail -1;
-   ls $T | grep -E '^(DONE|DL)-'; tail -c 600 $T/hf-flash.log; tail -c 300 $T/port.log`. If a DONE-flash or DONE-port
-   marker is missing: `nohup bash $T/bin/flash1467.sh get fl2va_bf16` / `port` again (CPU only, resumes).
-3. CPU preflight on the box that proves the command starts: `bash -n $T/tasks/t1467/flash.sh; bash $T/bin/job1467.sh
-   holders hpre` and the driver's collect-only (`pytest --collect-only -k test_t1205` in the job's environment).
-4. Start the chain above (CHAIN1467_MAX=1 for the first job), hand off `waiting` on its state file.
-5. The moment one Flash job has run: post `ROWS lane beanfield broker` (call, staged paths, environment line, what is
-   not staged: the author's tree; the commit built there: 74d30a3909cd built files + ddc859a8060c Python).
-6. Later run: twin row against blx04, then yyz2-d26u02.
 
 ## Limits (unchanged)
 Device jobs only through tt-buddy's broker; no reset, no power, clock, voltage or PCIe change; hugepages as they are;
