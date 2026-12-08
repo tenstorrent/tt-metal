@@ -1,0 +1,49 @@
+# t1496: Flash dense attention op split into phases (kernel cycle sums)
+
+No push (a measurement). At most 2 device jobs (one 10 s, one 15 s). Never edit `tt-project/worktrees/t1442-build` (B).
+
+## State 02:55 PST 12-08 (run 5554): research done, nothing built or submitted yet
+
+Reuse of task 1491 (`tt-project/t1491/`): `run1491.sh` (env, guards, `check` mode = pytest --collect-only), `chain1491.sh`,
+`blx04-submit.sh`, `drive_flash1491.py` (test `test_t1205`), `prof1491.py` (op-id hooks, Stop at `SectionStart audio`, env
+`T1491_PROF_STOP`). B = `tt-project/worktrees/t1442-build` (HEAD 74d30a3909cd), W = `/home/smarton/fasth3/data/t1491/tree-a918af9bf47e`.
+Profile arm env: `T1474_LADDER=fit512 MINIMAX_H3_AGMM_TABLE_FLOOR=1 TT_METAL_STREAMING_PROFILER=1 ..._OPS_CSV=... ..._FIFO_MB=32
+T1491_PROF=prof1491.py`, `MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0`, plans `pr2=ex4s-n243-f6-e-s44` (10 s), `pr3=ex4s-n362-f6-e-s44` (15 s).
+Job 030 (10 s, warm profiled cache): load 46 s, Stop 85 s after load, mesh close 130 s; capture 127,009,171 frames = 20,977 MB;
+the ops-csv consumer missed 9.78 GB (forwards 1-3 partial, 4-6 whole). Cold profiled kernel cache = 227 s of compile.
+
+Numbers to match: attention 1,476.4 ms of a 2,206.5 ms profiled forward at 10 s (unprofiled 2,225), 3,355.1 of 4,399.1 at 15 s (4,413).
+
+## Design
+
+1. Private kernel root S: `python tt-project/t840/mkroot840.py $B /home/smarton/fasth3/data/t1496/root
+   ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels=<patched copy>`; run with `TT_METAL_RUNTIME_ROOT=$S TT_METAL_HOME=$S`,
+   own `TT_METAL_CACHE`, cwd = a folder with no `ttnn/` (cwd is searched before the root). A new root recompiles every kernel.
+2. Header `t1496_prof.hpp`: static cycle sums per slot (`RISCV_DEBUG_REG_WALL_CLOCK_L[0]`), one
+   `DeviceTimestampedData("T1496", slot<<56 | count<<32 | cycles)` per slot at the end of `kernel_main`, active under
+   `PROFILE_STREAMING` on TRISC UNPACK, NCRISC and BRISC. (`t840/t767_prof.hpp` is compiled out under PROFILE_STREAMING.)
+   Compute marks need `ckernel::tensix_sync()` before each ADD (overhead = its own bucket).
+3. Zone CSV (`TT_METAL_STREAMING_PROFILER_ZONE_CSV`): one row per event (TS_DATA rows carry chip, core, RISC, runtime id, value),
+   rows in host RAM until mesh close. OPEN: volume (every kernel run adds 2 zone rows a RISC) against the 600 s limit.
+
+## Mark points (line numbers in B, from the code read; verify before patching)
+
+K = `ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels`.
+Compute `compute/ring_joint_sdpa.cpp`: kernel_main 36, pre-loop waits 288/322/327, ring loop 429-828, `sdpa_ring_v2` call 630-724.
+`compute/compute_streaming.hpp`: `sdpa_ring_v2` 2012-2834 (Q loop 2298-2786, K loop 2417-2748, step call 2665-2728, signal to writer
+2447-2450, end drains 2791-2833). `sdpa_inner_loop_step` 905-1641: setup 982-1005; wait K 1010; wait Q 1014; sub-max + exp + row-sum
+(`sub_exp_block_bcast_cols` 340-434) at 1076-1092 and 1289-1297; Q.K matmul 1093-1114; mask 1144-1183; max reduce 1196-1216;
+out reserve 1274; wait V 1305-1306; V matmul + accumulate 1308-1349, 1499-1532; rescale (exp 1486-1491, `salad_correct_fused`)
+1535-1583; reciprocal + normalize 1421-1439 (body `sdpa_streaming_common.hpp:431-533`); pops 1224-1228, 1636-1639.
+Sub+exp of row group q-1 is interleaved with the Q.K matmul of row group q per K subblock; the rescale with the V matmul.
+Reader `dataflow/ring_joint_reader.cpp` (kernel_main ~232; ring loop 908-1552, Q loop 1034-1531, K loop 1160-1530): ring wait
+`get_next_ring_id_and_sync()` 933-938; `cb_k.reserve_back` 1295, `cb_v.reserve_back` 1486; chain receive 1299-1302, 1489-1494;
+DRAM read `fetch_k_from_source` 1344-1370, `fetch_v_from_source` 1495-1517; chain forward 1373-1377, 1521-1525; Q read 1412-1442.
+Writer `dataflow/ring_joint_writer.cpp` (kernel_main ~481; ring loop 902-1380, Q loop 1167-1306): ring wait 918-923; wait on compute
+`cb_sig.wait_front(1)` 1260-1264, `cb.wait_front` in `write_block_row_grouped_trid` (`dataflow_common.hpp:1709`), max/sum waits 266-267;
+DRAM write 1710-1724, 1266-1278, saves 235-297; barriers 1043, 1311-1313; restore read 1185-1191, prefetch 1233-1240; setup 817-858.
+K/V transfer between chips = separate all-gather program (4 cores a chip), seen in the SDPA kernels as the ring wait.
+
+## Next step
+
+Settle the zone CSV volume (rows a forward, bytes, close time), then write the header + marks, CPU compile proof, `run1496.sh check`.
