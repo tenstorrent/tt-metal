@@ -111,3 +111,22 @@ Run 5513 (12-07 23:38 PST start).
 - Next: the reader (confirm1487.py): .yuv -> as served / prc frames -> rule1449 post (raw export, rows) -> window
   flickers, played-pair video and frame sheets (read FIRST), then numbers; (c) picture-referenced rows; ROWS note;
   then build or hand the rows back.
+
+## 01:00 PST 12-08 (run 5524): the reader of the fresh clips
+
+- Reader: `tt-project/t1487/confirm1487.py` (frames | read) and `confirm1487.sh` (the three clips). Launched detached
+  as `read1487` through fasth3-cpu about 00:54 PST; log `$TTP_RUN_DIR/read1487.log`, rc `read1487.rc`.
+  Outputs: `/home/smarton/fasth3/private/erosmax-colour/t1487/confirm/{fa,ex4s45,mo}/` (rows/, clips/ with the
+  played pairs, their sheets and crops, `read-<name>.txt` and `.json`).
+- F1 face `v1th-fas-10-f8-2p-s44`: g_8 0.9877 (trim); picture-referenced g_8 0.9477. Raw export, colour against the
+  start picture at 0 2 4 8 24 48 120: as served 1.042 1.053 1.051 1.050 1.051 1.047 1.049; prc 1.042 1.045 1.043
+  1.040 1.040 1.035 1.038; picture-referenced 0.998 1.002 1.001 0.998 0.998 0.993 0.996. The numeric lines of F1
+  print ok for both; the played pair is still to be read (rule: play first, then numbers decide).
+- F3 hedgehog seed 45 `v1th-ex4s-10-f8-2p-s45`: g_8 0.9510 (trim); picture-referenced g_8 0.9064 (trim).
+- F2 tracking `v1th-mos-10-f8-2p-s44`: not read yet. Walker crop windows for its 1 x crops, if it is trimmed:
+  `head=480,150,192,192 jacket=400,500,192,192` (rerun `confirm1487.py read <X>/mo <name> motion <pic> <out> <windows>`).
+- Next: when `read1487.rc` holds 0, view `clips/<name>-prb-played-pair-sheet{0,1,2}.png` and `-crops.png` per trimmed
+  clip first, then `read-<name>.txt`; verdict per clip (F1/F3: G-a..G-d + C-1 by eye; F2: C-1..C-4); post the note
+  ROWS erosmax-colour ramp-confirm (3 parts under 1,100 characters) with the picture-referenced rows; then build only
+  if every fresh clip holds (cell: ErosMax v1t two passes, start picture, 10 s 1344x768; key
+  MINIMAX_H3_CHROMA_RAMP_TRIM), else hand the rows back with no code.
