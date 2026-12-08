@@ -149,11 +149,8 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
     if constexpr (Op::split_release) {
         static_assert(Op::hw_clears_valids, "split_release ops release both SrcS banks with the done bits");
         static_assert(slices >= 2, "the prologue unpacks slices 0 and 1 of tile 0");
-        // Split read-bank release. Slice g's load phase (done=1 on its last SFPLOAD) frees the SrcS read bank. g runs
-        // over num_tiles * slices. 16-bit layouts: the in0 unpack of slice g+2 is issued before that load so its L1
-        // read overlaps it (the SrcS write waits for the bank in hardware), the in1 unpack right after the release.
-        // 32-bit layouts: the whole unpack pair of slice g+3 is issued right after that load, so it waits in the
-        // unpacker for the bank that slice g+1's load frees and its L1 read overlaps the SFPU work.
+        // Split read-bank release: slice g's last SFPLOAD frees the SrcS read bank. 16-bit issues the in0 unpack of g+2
+        // before it, 32-bit the whole pair of g+3 right after it, so the L1 read overlaps the SFPU work.
         constexpr bool early_pair = Op::Layout::is_32bit;
         const std::uint32_t total = num_tiles * slices;
 
