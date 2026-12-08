@@ -167,7 +167,7 @@ stream request (task 1474's rows).
    while compiling cold, blx04 jobs 777 and 992, no failure line; the land head carries one test-side commit made
    after the diff verdict), then `done` with the follow-ups named above, once.
 
-## State at 23:59 PST 12-07 (run 5514): the review is done, verdict pass; only the push is left
+## State at 23:56 PST 12-07 (run 5514): the review is done, verdict pass; only the push is left
 
 New land head: 297e7379abb5fa9e4d31004895664834fcf8151a (branch `ttp/t1456-flash-land`, worktree
 `tt-project/worktrees/t1456-land`, clean; 880 added lines on origin/ltx-rt 9ef37adb150f).
@@ -181,7 +181,7 @@ New land head: 297e7379abb5fa9e4d31004895664834fcf8151a (branch `ttp/t1456-flash
 - Lean lane on the exact head (fresh opus subagent): pass, 3 notes (unused device time_embedder; dead ref2va branches
   in the device test; two overlapping adopt/release tests). Verdict, unedited: `ponytail-297e7379abb5.json` here
   (sha256 7b0a369d9bff...; the same file is run 5514's `ponytail.json`). The queued after-push task holds all three.
-- GitHub ssh from blx04 still refuses (probed 23:45 and 23:52 PST), so nothing is pushed. I submitted no device job.
+- GitHub ssh from blx04 still refuses (probed three times in this run, last at 23:56 PST), so nothing is pushed. I submitted no device job.
 
 ### The wake once `gh-ssh.sh` passes (light tier, two commands)
 
