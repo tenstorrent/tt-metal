@@ -95,7 +95,6 @@ inline void eltwise_di_binary_func(
  */
 inline void _llk_math_eltwise_binary_reuse_phase_major_(const MathFidelitySchedule fidelity, const bool acc_to_dest)
 {
-    static_assert(MAX_FACE_R_DIM / ELTWISE_MATH_ROWS == 2, "phase-major reuse needs two row groups per face");
     constexpr std::uint32_t rewind = ELTWISE_MATH_ROWS;
 
     addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.incr = ELTWISE_MATH_ROWS}, .dest = {.incr = ELTWISE_MATH_ROWS}, .fidelity = {.incr = 0, .clr = 0}}
@@ -154,8 +153,10 @@ inline void _llk_math_eltwise_binary_mop_config_(const MathFidelitySchedule fide
                                                 : eltwise_binary_func<ELTWISE_BINARY_TYPE, p_elwise::CLR_NONE, p_elwise::SRCB_NO_BCAST, ADDR_MOD_0>(EN_DST_ACC);
 
     if constexpr (
-        reuse_dest != EltwiseBinaryReuseDestType::NONE && ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
+        reuse_dest != EltwiseBinaryReuseDestType::NONE && ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi &&
+        MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS)
     {
+        // the schedule issues two row groups per face
         if (__builtin_expect(high_fidelity && rows_per_mop_run == MAX_FACE_R_DIM, 0))
         {
             _llk_math_eltwise_binary_reuse_phase_major_(fidelity, acc_to_dest);
