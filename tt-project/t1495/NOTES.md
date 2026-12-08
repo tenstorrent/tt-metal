@@ -262,3 +262,16 @@ Next step: the wait probe `bash tt-project/t1495/bean/wake1495.sh`; by marker as
 interim rows; CLIP: measures, 8x difference video, Addendum 18 outcome, clean-up; EXIT 7: launch again; EXIT 8: read
 the tail of W/go.log). Arm N: remove the `N/chain` line from /home/smarton/fasth3/data/t1495/handled, then the same
 detach line with N (it never starts ahead of W and takes a second host).
+
+### Run 5649, later (07:06-07:10 PST)
+- The first round on yyz2-d26u02 was refused on "the box's lock is held": a push of ours (task 1457, `ttp push`) holds
+  that lock in shared mode while its checks run there. Commit 7d4ffe01ad51: the lock is read with
+  `ttp lock --probe --shared` (our checks run beside the render; an exclusive holder, rc 75, is a wait and not a
+  counted refusal), and a host left out after 5 refusals comes back after an hour.
+- The idle-cores read works on the hosts: yyz2-d30u08 `cores=4-31 n=28 avg=0 max=2`, yyz2-d26u02
+  `cores=6-31 n=26 avg=82` (task 1469's render).
+- Chains now running, both from run 5649: arm W = detach `go1495wg` (FIND_S=43200), arm N = detach `go1495nb`
+  (FIND_S=86400 WAITW_S=43200; `N/chain` is no longer in $DA/handled). N looks at no host until W's render runs,
+  then takes a second host (one render a host).
+- /home/smarton/fasth3/data/t1495/hold-yyz2-d35u08 stays while task 1486 is open (queued at 07:03 PST); remove it
+  once `ttp task FastH3 show 1486` reads done.
