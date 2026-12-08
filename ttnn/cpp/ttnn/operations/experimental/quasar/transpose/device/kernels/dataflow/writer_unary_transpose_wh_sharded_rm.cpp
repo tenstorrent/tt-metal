@@ -62,32 +62,30 @@ void kernel_main() {
     Noc noc;
     // The host adds this kernel only on the staging path: copy the H datums of each staged row into the
     // output shard at its row pitch.
-    {
-        noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-            UnicastEndpoint{},
-            stick_size_bytes,
-            {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = dst_addr});
+    noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+        UnicastEndpoint{},
+        stick_size_bytes,
+        {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = dst_addr});
 
-        for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
-            for (uint32_t w = 0; w < Wt; ++w) {
-                cb_src.wait_front(Ht);
-                uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
-                for (uint32_t w_datum = 0; w_datum < W_curr; ++w_datum) {
-                    noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                        cb_src,
-                        UnicastEndpoint{},
-                        stick_size_bytes,
-                        {.offset_bytes = w_datum * l1_read_offset_bytes},
-                        {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
-                         .noc_y = (uint32_t)my_y[noc.get_noc_id()],
-                         .addr = dst_addr});
-                    dst_addr += output_row_pitch_bytes;
-                }
-                noc.async_writes_flushed();
-                cb_src.pop_front(Ht);
+    for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
+        for (uint32_t w = 0; w < Wt; ++w) {
+            cb_src.wait_front(Ht);
+            uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
+            for (uint32_t w_datum = 0; w_datum < W_curr; ++w_datum) {
+                noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                    cb_src,
+                    UnicastEndpoint{},
+                    stick_size_bytes,
+                    {.offset_bytes = w_datum * l1_read_offset_bytes},
+                    {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
+                     .noc_y = (uint32_t)my_y[noc.get_noc_id()],
+                     .addr = dst_addr});
+                dst_addr += output_row_pitch_bytes;
             }
+            noc.async_writes_flushed();
+            cb_src.pop_front(Ht);
         }
-        noc.async_write_barrier();
     }
+    noc.async_write_barrier();
 #endif
 }

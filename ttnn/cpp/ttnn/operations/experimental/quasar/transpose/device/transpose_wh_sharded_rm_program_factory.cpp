@@ -6,8 +6,6 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 
@@ -86,7 +84,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     // select_output_path there), so the three can't drift apart. Quasar has no narrow-row pack, so it always
     // stages: compute packs whole tiles and the writer copies each output row out of the padded tile rows.
     const uint32_t output_row_bytes = H * output_tensor.element_size();
-    const uint32_t output_row_pitch = tt::align(output_row_bytes, tt::tt_metal::hal::get_l1_alignment());
+    const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
     const auto output_path =
         ttnn::prim::TransposeWHShardedRMProgramFactory::select_output_path(input_tensor, output_tensor.element_size());
     const bool use_narrow_row = output_path.use_narrow_row;
