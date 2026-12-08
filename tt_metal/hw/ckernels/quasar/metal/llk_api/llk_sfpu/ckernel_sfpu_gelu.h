@@ -274,8 +274,9 @@ sfpi_inline void gelu_fp32_horner(sfpi::vFloat& numer, sfpi::vFloat& denom, sfpi
  * @brief Program the constants the selected GELU implementation reads.
  *
  * @tparam APPROXIMATION_MODE: Select the LUT path (loads the 6-segment table), values = <true/false>
- * @tparam is_fp32_dest_acc_en: For the non-approximate path, select the fp32 rational-erf variant,
- *         which needs the Newton-Raphson constant its reciprocal refines with.
+ * @tparam is_fp32_dest_acc_en: For the non-approximate path, select the fp32 rational-erf variant. It
+ *         programs Newton's 2.0 into vConstFloatPrgm0 and the first three erf coefficients into
+ *         vConstFloatPrgm1..3; an op chained after gelu must program any of them it reads.
  * @note The surrounding @ref llk_math_eltwise_unary_sfpu_init resets the counters, so unlike the
  *       Blackhole kernel this init only programs constants.
  */
@@ -323,8 +324,8 @@ inline void calculate_gelu() {
     if constexpr (APPROXIMATION_MODE) {
         calculate_gelu_appx<ITERATIONS>();
     } else if constexpr (is_fp32_dest_acc_en) {
-        // FP32 accurate mode: GELU(x) = x * (0.5 + 0.5 * erf(x/√2)) with the n16/d16 piecewise rational erf
-        // (MaxULP=1 vs FP64), folded into x^2 as described above gelu_init.
+        // FP32 accurate mode: GELU(x) = x * (0.5 + 0.5 * erf(x/√2)) with an 8/8 rational in t = x^2 from
+        // Blackhole's ERF_LUT (see above gelu_init); test_gelu_accurate_fp32_bounds holds it to FP64.
         // First float above -5.54259443 (0xc0b15cef), the first x where libm erff=-1.0; x below it gives 0.
         constexpr float GELU_SAT_NEXT = -5.54259396f;  // 0xc0b15cee
         const GeluFp32LRegs r = {
@@ -348,15 +349,16 @@ inline void calculate_gelu() {
             y = y * (sfpi::vConstFloatPrgm0 - denom * y);
             y = y * (sfpi::vConstFloatPrgm0 - denom * y);
 
-            // numer * y = 0.5 * erf(x/√2), so phi = 0.5 + numer * y is the CDF.
-            // Blackhole clamps erf_val to [-1, 1] and then guards the stuck-erff level with
+            // numer * y = 0.5 * erf(x/√2), so phi = 0.5 + numer * y is the CDF, from one SFPMAD. Blackhole
+            // rounds erf_val to fp32 first, which puts phi on a 2^-25 grid, and guards the level where it
+            // rounds erf to -1.0 with
             //   v_if (erf_val == -1.0f) { result = x * 2^-25; }
-            // (where the rational rounds erf to -1.0, glibc/torch overestimate erfc, and the first
-            // stuck level is x * 2^-25). Both fold into min/max on phi: the same clamp on [0, 1], with
-            // the 2^-25 floor standing in for the guard.
+            // Without the rounded erf_val, the negative tail here is not bit-identical to Blackhole or
+            // torch fp32. The 2^-25 floor still gives Blackhole's x * 2^-25 where phi falls below it, and
+            // min(phi, 1) stands in for Blackhole's clamp of erf_val at 1.
             constexpr float HALF_ULP_AT_1 = 2.9802322387695313e-08f;  // 2^-25
             sfpi::vFloat phi = numer * y + 0.5f;
-            phi = sfpi::max(phi, HALF_ULP_AT_1);  // erf_val <= -1, incl. the stuck level
+            phi = sfpi::max(phi, HALF_ULP_AT_1);  // phi < 2^-25: Blackhole's erf_val == -1 level
             phi = sfpi::min(phi, 1.0f);           // erf_val >= 1, and x > 10*sqrt(2), where t is clamped but x is not
 
             sfpi::vFloat xr = sfpi::dst_reg[0];
