@@ -234,6 +234,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
         // The output CB over the result buffer, in the 16 byte words of the metal CB pointers.
         pack_api_shim::cb_bind(out, L1_ADDRESS(buffer_Res[0]) + 1, L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]), NUM_BLOCKS * pack_api_tiles);
+        if constexpr (l1_acc_en)
+        {
+            // Packer L1 accumulation: the result tiles start at zero and every pack adds onto them.
+            volatile std::uint32_t* res         = reinterpret_cast<volatile std::uint32_t*>(buffer_Res[0]);
+            const std::uint32_t page_words_4b   = (L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0])) << 2;
+            const std::uint32_t result_words_4b = NUM_BLOCKS * pack_api_tiles * page_words_4b;
+            for (std::uint32_t i = 0; i < result_words_4b; ++i)
+            {
+                res[i] = 0;
+            }
+            reconfigure_packer_l1_acc(1);
+        }
         PROFILER_SYNC();
     }
     {
