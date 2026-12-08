@@ -60,18 +60,19 @@ struct EndpointWords {
     std::uint16_t words[N];
 };
 
-// A grendel_qsr1 endpoint word ((y << 6) | x, package frame) in the descriptor's frame.
-constexpr std::uint16_t in_descriptor_frame(std::uint16_t package_word) {
+// A grendel_qsr1 endpoint word ((y << 6) | x, package frame) moved to the
+// descriptor's frame: the same tile, without grendel_qsr1's frame offset.
+constexpr std::uint16_t package_to_descriptor_frame(std::uint16_t package_word) {
     const std::uint32_t x = (package_word & 0x3f) - qsr1::ATT_NODE_ID_OFFSET_X;
     const std::uint32_t y = (package_word >> 6) - qsr1::ATT_NODE_ID_OFFSET_Y;
     return static_cast<std::uint16_t>((y << 6) | x);
 }
 
 template <std::size_t N>
-constexpr EndpointWords<N> in_descriptor_frame(const std::uint16_t (&package_words)[N]) {
+constexpr EndpointWords<N> package_to_descriptor_frame(const std::uint16_t (&package_words)[N]) {
     EndpointWords<N> descriptor_words{};
     for (std::size_t i = 0; i < N; ++i) {
-        descriptor_words.words[i] = in_descriptor_frame(package_words[i]);
+        descriptor_words.words[i] = package_to_descriptor_frame(package_words[i]);
     }
     return descriptor_words;
 }
@@ -94,9 +95,9 @@ static_assert(every_word_has_a_descriptor_coordinate(qsr1::ATT_FULL_TILE_ENDPOIN
 // rows 256..315. They are both the inverse map a core finds its own selector
 // with and the source the bring-up replay programs the endpoint table from.
 inline constexpr EndpointWords<sizeof(qsr1::ATT_WORKER_ENDPOINT_WORDS) / sizeof(std::uint16_t)> WORKER_ENDPOINTS =
-    in_descriptor_frame(qsr1::ATT_WORKER_ENDPOINT_WORDS);
+    package_to_descriptor_frame(qsr1::ATT_WORKER_ENDPOINT_WORDS);
 inline constexpr EndpointWords<sizeof(qsr1::ATT_FULL_TILE_ENDPOINT_WORDS) / sizeof(std::uint16_t)> FULL_TILE_ENDPOINTS =
-    in_descriptor_frame(qsr1::ATT_FULL_TILE_ENDPOINT_WORDS);
+    package_to_descriptor_frame(qsr1::ATT_FULL_TILE_ENDPOINT_WORDS);
 inline constexpr const auto& ATT_WORKER_ENDPOINT_WORDS = WORKER_ENDPOINTS.words;
 inline constexpr const auto& ATT_FULL_TILE_ENDPOINT_WORDS = FULL_TILE_ENDPOINTS.words;
 
