@@ -2010,7 +2010,7 @@
   model_family: RetinaNet
   skus:
     wh_n150:
-      timeout: 4
+      timeout: 6
       tier: 3
   owner_id: U07J5E9NA9G # Dalar Vartanians
   team: models
