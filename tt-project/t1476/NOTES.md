@@ -171,3 +171,35 @@ No other project's run is preempted or stopped.
    `ttp detach stage1476c --idle-ok "copies to the spill host" -- tt-project/t1476/stage-when-up.sh yyz2-d26u02`.
    rc 75: STAGE_GUARD (a serving worker or a hold on the box): wait on the same probe.
 2. Then steps 4 and 5 as listed above (spill probe, one real checks run of t1463-land's newest head, config keys).
+
+## Run 5491 (12-07, 22:39-22:50 PST): what sets the checks worker count (order of 22:36 PST), read only
+
+Paths under harness/runtime/ttp unless said. Nothing changed: no config, no checks run, no host-wide key.
+- The count is the per-project key `checks.test_run_max`. FastH3 never set it (`ttp config FastH3 --why
+  checks.test_run_max`: "set by default (never set)"), so the host default 8 applies (RUN_MAX, testslots.py:105;
+  sizes(), testslots.py:185-201: a project's value can only lower the host's; per-project key list
+  project.py:1074). The start gate reads the same count (_workers, testslots.py:870-873; start_hot,
+  testslots.py:344-367): held while 1-min load + workers started in the last 60 s + this count >= 32.
+- Our own check commands carry no worker flag: each is one pytest process without `-n`
+  (harness/checks/ltx-unit-tests.sh:55, ltx-ref-tests.sh:21, h3-host-tests.sh:37; 0 xdist lines in the checks
+  logs). The count reaches a check only as env PYTEST_XDIST_AUTO_NUM_WORKERS / TTP_TEST_SLOTS
+  (testslots.py:714), which our scripts do not read. No CPU pin or quota follows the count. So 8 is only what
+  the gate books; the tests run the same at any count.
+- Setting: `ttp config FastH3 checks.test_run_max 1` (starts under load 31) or `... 2` (under load 30); today 8
+  needs under 24. `ttp config --chat-settable checks.test_run_max 1` and `2`: "accepted" (a dry check, sets
+  nothing). Undo: `ttp config FastH3 checks.test_run_max ''` (removes the key; default 8 again).
+  checks.test_run_min follows it down (at most run_max, testslots.py:222-224).
+- Time: unchanged at 1 or 2, about 1.5-2 min. Last complete run 5346 (16:00 PST 12-07, f5d08a9dfcb6, 5 slots
+  granted): 0.6 + 24.3 + 46.0 + 21.6 s for the four checks + 13.4 s rerun of added tests = 106 s; same tests
+  and pass counts (182 passed 2 skipped, 126 passed, 758 passed 3 skipped). Runs 5312 and 5284: 103 and 110 s.
+- A parked run does not pick it up: the project config is read once when the run starts (cli.py:7219 passes it
+  to acquire; Waiter.cfg, testslots.py:840); only env and account settings are re-read each 5 s. Its owner
+  starts it again. Parked at 22:42 PST: run 5489 (task 1457) and run 5486 (task 1484).
+- Load: 51.1 at 22:42 PST, 28.5 at 22:43 PST (5-min 33-37). At 28.5 a count of 1 or 2 starts, 8 does not.
+- Honest count: h3-host-tests.sh pins OMP_NUM_THREADS=1; ltx-unit-tests.sh and ltx-ref-tests.sh do not, so
+  torch may use several threads in large ops there for about 70 s of the run. 2 is the closer number; an
+  OMP_NUM_THREADS=1 line in those two scripts would make 1 exact (not done: the order says change nothing).
+- Not ours: env TTP_TEST_RUN_MAX is the account key's per-process form (testslots.py:178-181); `ttp checks` has
+  no worker flag (cli.py:17655-17720).
+- Route at 22:44 PST: no forward on 127.0.0.1:2252-2254; no stage try has run. The wait goes on, with its
+  marker now tt-project/state/runs/5491/stage1476-once.rc (log beside it); "Next" above is unchanged otherwise.
