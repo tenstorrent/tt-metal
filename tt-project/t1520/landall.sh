@@ -1,9 +1,9 @@
 #!/bin/bash
 # landall.sh: lands the 5 s 1344x768 commit (worktree t1520-land), then the 4, 6 and 8 s one (worktree t1520-landx),
 # each with its own `ttp push`, its `landed:` note and its note to sulphur. Takes the place of land5s.sh and landx.sh.
-# A push starts only once the spill host yyz2-d26u02 answers and its pre-run hook passes (or blx04's own load is far
-# under its limit), and one that then waits over 3 min at blx04's load gate is stopped with `ttp push --stop` and
-# waits for the gate again (the task's push rule; the load limit itself is never touched).
+# `ttp checks` runs on each rebased land head first (`ttp push` lands only a head they passed on). With spill host
+# yyz2-d26u02 banned by the account, checks and pushes park at blx04's load gate and keep their place; one parked
+# there is started again only when the spill host can take it (the task's push rule; the load limit is never touched).
 # Safe to run again: each step leaves a file and is skipped when it is there.
 # Exits 0 both landed and noted, 2 a push did not pass (<prefix>.push has its words), 3 a branch is not the expected
 # one, 4 gave up waiting (8 h), 5 a note text is missing.
@@ -15,15 +15,36 @@ DEADLINE=$(($(date +%s) + 8 * 3600))
 [ -s "$T/sulphur-5s.txt" ] && [ -s "$T/sulphur-x.txt" ] || { echo "a sulphur note text is missing"; exit 5; }
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S %Z') $*"; }
 
-gate() {
+SPILL=yyz2-d26u02
+# The spill host can take a checks run: it answers, its pre-run hook passes and the account's
+# checks.no_spill_hosts does not name it (it did from about 18:00 EST on 12-08: then checks run only on blx04,
+# parked at its load gate with their place kept until the load is under the guard).
+spill_ok() {
+  local st
+  timeout 14 ssh -o BatchMode=yes -o ConnectTimeout=8 $SPILL true 2> /dev/null || return 1
+  "$PRE" $SPILL > /dev/null 2>&1 || return 1
+  st=$(timeout 60 ttp checks --slot-status 2> /dev/null)
+  echo "$st" | grep -q 'check runs per host' || return 1
+  ! echo "$st" | grep 'checks.no_spill_hosts' | grep -q "$SPILL"
+}
+
+# run_checks PREFIX: `ttp checks` on the land head; 0 passed, 4 out of time, else its exit code. A run parked at
+# blx04's load gate keeps its place; it is started again (at most 3 times) only when the spill host can take it.
+run_checks() {
+  local P=$1 pid rc n=0
   while :; do
-    if timeout 14 ssh -o BatchMode=yes -o ConnectTimeout=8 yyz2-d26u02 true 2> /dev/null && "$PRE" yyz2-d26u02 > /dev/null 2>&1; then
-      CHOST="--host yyz2-d26u02"; say "gate: the spill host answers"; return 0
-    fi
-    read -r l1 l5 _ < /proc/loadavg
-    if awk -v a="$l1" -v b="$l5" 'BEGIN { exit !(a < 20 && b < 24) }'; then CHOST=""; say "gate: blx04 load $l1 $l5"; return 0; fi
-    [ "$(date +%s)" -lt "$DEADLINE" ] || return 4
-    sleep 90
+    ttp checks --target origin/ltx-rt > "$T/$P.checks" 2>&1 &
+    pid=$!
+    say "$P: ttp checks (pid $pid) on $(git rev-parse --short=12 HEAD)"
+    while kill -0 $pid 2> /dev/null; do
+      sleep 60
+      if [ "$(date +%s)" -ge "$DEADLINE" ]; then kill $pid; wait $pid; return 4; fi
+      if [ $n -lt 3 ] && tail -n 1 "$T/$P.checks" | grep -q "waiting outside the queue\|checks.load_guard" && spill_ok; then
+        n=$((n + 1)); say "$P: the spill host can take the checks: starting the parked run again ($n)"
+        kill $pid; wait $pid; continue 2
+      fi
+    done
+    wait $pid; return $?
   done
 }
 
@@ -38,15 +59,12 @@ land() {
     [ -n "$sha" ] && break
     [ -z "$pushed" ] || { say "$P: the push says pushed, but the commit is not on origin/ltx-rt"; return 3; }
     if [ ! -s "$T/$P.marker" ]; then
-      gate || return 4
       git fetch -q origin ltx-rt || return 3
       git rebase -q origin/ltx-rt > "$T/$P.rebase" 2>&1 || { git rebase --abort; say "$P: rebase failed, see $P.rebase"; return 3; }
       [ "$(git log --format=%s origin/ltx-rt..HEAD)" = "minimax_h3: $S" ] || { say "$P: the branch does not hold exactly the one commit"; return 3; }
       # `ttp push` lands only a head that `ttp checks` passed on, and the rebase makes a new head
-      # a waiting checks run does not pick the spill host by itself (run 5862 sat at blx04's load gate): name it
-      say "$P: ttp checks ${CHOST:-here} on $(git rev-parse --short=12 HEAD)"
-      timeout 2700 ttp checks $CHOST --target origin/ltx-rt > "$T/$P.checks" 2>&1; rc=$?
-      [ $rc != 124 ] || { say "$P: ttp checks ran out of its 45 min, back to the gate"; sleep 120; continue; }
+      run_checks "$P"; rc=$?
+      [ $rc != 4 ] || { say "$P: out of time waiting for ttp checks"; return 4; }
       [ $rc = 0 ] || { say "$P: ttp checks did not pass (rc $rc), see $P.checks"; return 2; }
       ttp push --detach > "$T/$P.pushout" 2>&1
       grep -o "$ROOT/tt-project/state/pushes/[^ ]*\.json" "$T/$P.pushout" | head -1 > "$T/$P.marker"
@@ -59,11 +77,11 @@ land() {
       sleep 30
       if tail -n 2 "$L" 2> /dev/null | grep -q "waiting to start: the host's load\|no spill host could take the checks"; then
         [ -n "$t0" ] || t0=$(date +%s)
-        if [ $(($(date +%s) - t0)) -ge 200 ]; then
-          ttp push --stop "$M" --why "task 1520: over 3 min at blx04's load gate with no spill host; starts again once yyz2-d26u02 answers" >> "$T/$P.stops" 2>&1
+        if [ $(($(date +%s) - t0)) -ge 200 ] && spill_ok; then
+          ttp push --stop "$M" --why "task 1520: over 3 min at blx04's load gate while spill host yyz2-d26u02 can take the checks; starts again there" >> "$T/$P.stops" 2>&1
           rc=$?
-          if [ $rc = 0 ]; then say "$P: push stopped at the load gate, back to the gate"; mv "$T/$P.marker" "$T/$P.marker.stopped"; sleep 300; continue 2; fi
-          t0=
+          if [ $rc = 0 ]; then say "$P: push stopped at the load gate, back to the gate"; mv "$T/$P.marker" "$T/$P.marker.stopped"; sleep 30; continue 2; fi
+          t0=$(date +%s)
         fi
       else
         t0=
@@ -74,6 +92,7 @@ land() {
   done
   echo "$sha" > "$T/$P.landed"
   say "$P: landed $sha"
+  ttp progress report result --key "t1520-land-$P" "landed $sha on ltx-rt" > /dev/null 2>&1 || true
 }
 
 notes() { # PREFIX "what landed" "rows lines"
