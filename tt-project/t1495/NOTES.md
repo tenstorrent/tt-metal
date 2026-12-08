@@ -116,3 +116,31 @@ The ssh route to the Beanfield hosts is down (the user's Mac sleeps, back about 
 4. Finished clips: measures (D on frames 1-8, sign-window and leaves flicker, background kept, luma and detail
    at frames 0, 8, 24, 120), played with the 8x difference video, then the outcome by Addendum 18 and the
    notes headed `ROWS head-dip authors-cpu`. Remove everything from the hosts; end notes to Quad.
+
+## Added 02:35 PST 12-08 (end of run 5541)
+- `bean/` scripts written by a subagent from task 1469's (836 lines: go1495.sh, job1495.sh, watch1495.sh,
+  stage1495.sh, busy1495.sh, boxstat1495.sh, watchdog1495.sh, status1495.sh, clean1495.sh). Checked only by
+  `bash -n`, `ttp killscan` and a stub test of the piece loop (3 pieces exit 7, then 0; the stop file ends it
+  between pieces with exit 75). NEVER RUN ON A BOX and not read line by line by this run: the next standard run
+  reads go1495.sh, job1495.sh and stage1495.sh once before the first launch.
+  Launch: `tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on
+  its render" go1495W -- bash /home/smarton/fasth3/tt-metal/tt-project/t1495/bean/go1495.sh W` (then `N`).
+  Markers on blx04 in `/home/smarton/fasth3/data/t1495/<ARM>/`: FWD1, P1-FRAMES, CLIP, FAILED, EXIT, `progress`.
+  Leaving a box is graceful only (after the running forward: up to 75 min in pass 1, 4-5 h in pass 2);
+  `touch <ARM>/STOP-NOW` on blx04 is the scripted stop at once (untested). Resume on another box is scripted,
+  untested. Weights come by curl from the pinned revisions with sha256 checks (job1495.sh:54-123).
+- Hosts: yyz2-d35u02 is out for now (`machines.allowed` does not name it; Quad's row reads held until the user
+  releases it). Left: yyz2-d35u08 and yyz2-d30u08 (rows free at 02:33 PST, `until` 02:48 and 04:05 PST).
+  Route probe for those two: ports 2253 and 2251.
+- Card against our tree, this recipe (subagent's table; our side read from origin/ltx-rt 9ef37adb150f
+  `models/tt_dit/pipelines/minimax_h3/` and ltx-server `ltx_server/h3.py`): same: 8 steps simple, lcm, shift 12/3,
+  no CFG, upscaler weights, 3 refines linear_quadratic denoise 0.3, keyframe aug 0.999. Differs:
+  (a) reference feed: card yes (sub11 from n190), ours refused (`policy.py:633-635`) = arms W and N;
+  (b) noise: card one seed for both passes, ours seed+1000 in the refine (`pipeline_minimax_h3.py:248-254`);
+  (c) keyframe latent: card the VAE mean, ours a seed-42 sample (`tt-project/t1490/drive_t1490.py:19-20`);
+  (d) attention: card 10% sparse (n100, CUDA only), ours and this CPU run full;
+  (e) files: card quantized (n30, n15, n3), ours v1t bf16, this CPU run fp32;
+  (f) sizes: card default 0.3 MP then 1 MP, ours and both arms 896x512 then 1344x768 (the served sizes);
+  (g) post: card RTX x1.3 and film grain 0.005, ours a temporal filter; the arms measure lossless frames, no post.
+  (b) and (c) are on the authors' side in both arms; they are the first suspects for the compare if N is clean.
+- Spend: this run used about $31 of the task's $40 (two subagents took about $18).
