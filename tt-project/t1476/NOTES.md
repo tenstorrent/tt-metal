@@ -247,3 +247,21 @@ What the source says (two Explore reads, cites are runtime/ttp files):
 
 Open (next step): read on d26u02 where `~/.tt-project` and /tmp live and whether a tt-metal clone exists to seed
 from; then the dry run of the three check scripts on origin/ltx-rt under the wrapper; then the key list.
+
+### Run 5603, reads of 05:4x PST (after 4 compactions)
+- Route decided: the spill route (`delivery.checks_spill_hosts` + `checks.spill_wrap_cmd` + `checks.spill_pre_cmd`), not
+  `delivery.checks_host`/per-check `host` (those have no wrapper, no pre hook, no fall-back to blx04).
+- On yyz2-d26u02: `~/.tt-project/check-mirrors` and `~/.tt-project/checks-env` are symlinks into
+  `/mnt/raid/smarton/ttproject-cache/`; login shell `TMPDIR=/mnt/raid/smarton/tmp`, `TTP_HOME` empty. So the harness's
+  mirror and per-run checkout land under /mnt/raid/smarton; only the scratch `/tmp/ttp-rc-<id>` (small) is outside.
+- Checks env there: key 0c594e2e7d0528a0, lock sha256 33c62f6c...dae381 = FastH3's bundled `checks-python.lock`, python
+  /usr/bin/python3.10 3.10.12. Expected: FastH3's key is the same, env ready, `checks.spill_install` stays unset.
+- Seed: the only tt-metal clone there (`/mnt/raid/smarton/fasth3-dev1452/tt-metal-74d30a3909cd`, task 1452's) is shallow
+  with no refs, 229 MiB: a poor `delivery.checks_seed`. Without a full seed the first spilled run sends the whole
+  history (6.5 GiB pack, 30041 first-parent commits) with no rate cap. OPEN: a full clone of our own under
+  /mnt/raid/smarton/fasth3-checks (from public GitHub, on the host) to name in `delivery.checks_seed`.
+  `_seed_script` (remotecheck.py:856) fetches `refs/heads/*` and `refs/remotes/*` of the seed, then looks for one of
+  every 25th first-parent commit of our head (first 2000) in the mirror.
+- origin/ltx-rt reads 15bb9b9ec960 at 05:47 PST (74d30a3909cd is an ancestor, 2 commits behind at the time of read).
+- Next: (a) seed clone on the host (detached); (b) dry run of the three check scripts on origin/ltx-rt under the
+  wrapper (detached, `tt-project/t1476/dry-run.sh`); (c) key list + probe; hand off `waiting`.
