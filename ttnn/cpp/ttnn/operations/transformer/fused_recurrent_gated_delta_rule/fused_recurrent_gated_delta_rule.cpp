@@ -338,6 +338,11 @@ uint32_t check_rules(
             output_tensor->dtype(),
             os);
         require_plain_tiles(*output_tensor, "output_tensor");
+        // o's shape can be the state's (T = HV = K): its rows would land in state tiles other units still read.
+        TT_FATAL(
+            !initial_state.has_value() || output_tensor->buffer() != initial_state->buffer(),
+            "{}: output_tensor must not share initial_state's buffer",
+            kOp);
     }
     TT_FATAL(!ring || output_per_token_state, "{}: initial_state_block_idx requires output_per_token_state", kOp);
     return Bs;
@@ -411,6 +416,7 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     // absent, in which case the reader builds a zero state.
     const bool ring = initial_state_block_idx.has_value();
     const auto out_mem = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+    TT_FATAL(!out_mem.is_sharded(), "{}: memory_config must be interleaved, not sharded", kOp);
     const bool want_state = output_final_state || output_per_token_state || inplace_final_state;
     auto res = ttnn::prim::fused_recurrent_gated_delta_rule(
         q_in,
