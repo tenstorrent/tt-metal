@@ -712,8 +712,7 @@ class Orchestrator:
     def decided_picks(self) -> list[str]:
         """F235: perf picks with a recorded accept / reject not yet applied (neither committed nor reverted)."""
         out = []
-        for tid in self.led.tasks():
-            task = self.led.task(tid)
+        for tid, task in self.led.tasks().items():  # F352: one parse, not one a task
             if not self.perf_pick(task) or self.led.status(tid) in ("PASS", "REJECTED"):
                 continue
             rec = self.ab_record(task)

@@ -69,6 +69,24 @@ def _sig6(v):
     return float(f"{v:.6g}") if isinstance(v, float) else v
 
 
+_YAML_CACHE: dict = {}
+
+
+def _load_yaml_cached(path: Path):
+    """F352 (2026-12-08, DeepSeek-V4.1: the orchestrator spent ~10 min a loop re-parsing tasks.yaml and its archive, 337
+    lookups x 1.8 s in decided_picks): the parsed file, cached by (mtime_ns, size, inode); a deep copy each call, so no
+    caller can change the cache."""
+    import copy
+
+    st = Path(path).stat()
+    key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _YAML_CACHE.get(str(path))
+    if hit is None or hit[0] != key:
+        hit = (key, yaml.safe_load(Path(path).read_text()))
+        _YAML_CACHE[str(path)] = hit
+    return copy.deepcopy(hit[1])
+
+
 class LedgerError(ValueError):
     pass
 
@@ -177,13 +195,13 @@ class Ledger:
     def _archived(self) -> list[tuple[Path, list[dict]]]:
         out = []
         for f in self.archive_files():
-            data = yaml.safe_load(f.read_text()) or {}
+            data = _load_yaml_cached(f) or {}
             out.append((f, list(data.get("tasks", []) if isinstance(data, dict) else data)))
         return out
 
     def load_live_spec(self) -> dict:
         """tasks.yaml alone (without the archive)."""
-        return (yaml.safe_load(self.tasks_path.read_text()) or {}) if self.tasks_path.exists() else {"tasks": []}
+        return (_load_yaml_cached(self.tasks_path) or {}) if self.tasks_path.exists() else {"tasks": []}
 
     def load_spec(self) -> dict:
         spec = self.load_live_spec()

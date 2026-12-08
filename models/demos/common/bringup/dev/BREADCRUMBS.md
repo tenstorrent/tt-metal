@@ -3488,3 +3488,10 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 - The watch compared file times: every re-export (same bytes) woke the overseer and a publish came back "unchanged".
   dashboard/links.mark_published records the pages' content hash; stale() is quiet while the hash matches.
   Selftest: test_links.py::test_a_re_export_with_the_same_bytes_is_not_stale.
+
+## F352: the ledger parses its YAML once per change (2026-12-08, DeepSeek-V4.1)
+- Every orchestrator loop took ~10 min before a task started or a run stopped (19:44 -> 19:50, 23:19 -> 23:25 on
+  2026-12-07; profiled: 615 s, 609 s of it yaml): decided_picks called Ledger.task() per task (337), each re-parsing
+  tasks.yaml and the whole tasks.archive (~1.8 s). core/ledger._load_yaml_cached keys the parse on (mtime_ns, size,
+  inode) and returns a deep copy; decided_picks reads tasks() once. A no-op resume: 615 s -> 5.7 s.
+  Selftest: test_ledger_yaml_cache.py.
