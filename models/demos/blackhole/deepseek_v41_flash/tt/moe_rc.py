@@ -209,8 +209,9 @@ def _acc(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
-def rc_choice(o_idx, tab, layer):
-    """rename the moved replicated experts' ids of the dispatch metadata o_idx [1, T4, K] u16 (L1, drain core) in place"""
+def rc_choice(o_idx, tab, layer, npart=None):
+    """rename the moved replicated experts' ids of the dispatch metadata o_idx [1, T4, K] u16 (L1, drain core) in place;
+    npart (default DSV41_MOE_RC_NPART, else 2 when o_idx is one local shard): RISC-Vs that split the id rows"""
     sh = [int(v) for v in o_idx.shape]
     T4, K = sh[-2], sh[-1]
     mc = o_idx.memory_config()
@@ -223,7 +224,10 @@ def rc_choice(o_idx, tab, layer):
     idx_page = (K * 2 + 15) // 16 * 16
     # one shard on this core with every row: the kernel edits the rows in place, no NOC copies
     local = int(mc.shard_spec is not None and core_set.num_cores() == 1 and mc.shard_spec.shape[0] >= T4)
-    scratch = W_TAB * 2 + (0 if local else T4 * idx_page)
+    if npart is None:
+        npart = int(os.environ.get("DSV41_MOE_RC_NPART", "2" if local else "1"))
+    assert npart in (1, 2) and (npart == 1 or local), (npart, local)
+    scratch = npart * (W_TAB * 2 + 128) + (0 if local else T4 * idx_page)
     cb = ttnn.CBDescriptor(
         total_size=(scratch + 63) // 64 * 64,
         core_ranges=core_set,
@@ -231,18 +235,25 @@ def rc_choice(o_idx, tab, layer):
             ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint16, page_size=(scratch + 63) // 64 * 64)
         ],
     )
-    k = ttnn.KernelDescriptor(
-        kernel_source=f"{KDIR}/rc_choice.cpp",
-        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-        core_ranges=core_set,
-        compile_time_args=[0, T4, K, W_TAB, idx_page, local] + _acc(o_idx) + _acc(tab),
-        runtime_args=ttnn.RuntimeArgs(),
-        common_runtime_args=[o_idx.buffer_address(), tab.buffer_address(), int(layer)],
-        config=ttnn.ReaderConfigDescriptor(),
+    configs = [ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/rc_choice.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[0, T4, K, W_TAB, idx_page, local, part, npart, 0] + _acc(o_idx) + _acc(tab),
+            runtime_args=ttnn.RuntimeArgs(),
+            common_runtime_args=[o_idx.buffer_address(), tab.buffer_address(), int(layer)],
+            config=configs[part],
+        )
+        for part in range(npart)
+    ]
+    sems = (
+        [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(2)] if npart == 2 else []
     )
-    prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+    prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=[cb])
     prog.custom_program_hash = (0x7C1 << 40) | (
-        hash((T4, K, W_TAB, local, tuple(_acc(o_idx)), tuple(_acc(tab)))) & ((1 << 40) - 1)
+        hash((T4, K, W_TAB, local, npart, tuple(_acc(o_idx)), tuple(_acc(tab)))) & ((1 << 40) - 1)
     )
     ttnn.generic_op([tab, o_idx], prog)
     return o_idx

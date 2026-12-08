@@ -121,8 +121,12 @@ def test_moe_rc_unit(mesh_device):
             )
             for on in (True, False)
         }
-        for key in ("off_k3_s0", "off_k5_s0"):
-            ids = Z[key].astype(np.int64)
+        for zf, key in [
+            (zf, key)
+            for zf in os.environ.get("MB_TIME_ROUTES", ROUTES).split(",")
+            for key in ("off_k3_s0", "off_k5_s0")
+        ]:
+            ids = np.load(zf)[key].astype(np.int64)
             T4 = ids.shape[1]
             host = [_u16(ids[l].reshape(1, T4, K_TOP)) for l in range(L)]
             o = [ttnn.to_device(h, md, memory_config=_l1_rows(md, T4, K_TOP)) for h in host]
@@ -132,14 +136,14 @@ def test_moe_rc_unit(mesh_device):
                     ttnn.copy_host_to_device_tensor(host[l], o[l])
                 ttnn.synchronize_device(md)
 
-            for on in (True, False):
+            for on, npart in ((True, 1), (True, 2), (False, 1), (False, 2)):
                 for l in range(L):
-                    moe_rc.rc_choice(o[l], tabs[on], l)
+                    moe_rc.rc_choice(o[l], tabs[on], l, npart=npart)
                 wall = {}
                 for n in (1, L):
                     tid = ttnn.begin_trace_capture(md, cq_id=0)
                     for l in range(n):
-                        moe_rc.rc_choice(o[l], tabs[on], l)
+                        moe_rc.rc_choice(o[l], tabs[on], l, npart=npart)
                     ttnn.end_trace_capture(md, tid, cq_id=0)
                     ws = []
                     for _ in range(7):
@@ -155,11 +159,11 @@ def test_moe_rc_unit(mesh_device):
                     # the last replay ran every layer's call on freshly uploaded ids: compare with the reference
                     ok = all(np.array_equal(_np(o[l]).reshape(T4, K_TOP), p.choice_ref(l, ids[l])[0]) for l in range(L))
                 per = (wall[L] - wall[1]) / (L - 1)
-                res[f"time_{key}_{'on' if on else 'off'}"] = dict(
+                res[f"time_{os.path.basename(zf)}_{key}_{'on' if on else 'off'}_p{npart}"] = dict(
                     T4=T4, wall_1_us=wall[1], wall_40_us=wall[L], us_per_call=per, ok=bool(ok)
                 )
                 print(
-                    f"RCU time {key} T4={T4} tables {'on' if on else 'off'}: trace of 1 call {wall[1]:.1f} us, "
+                    f"RCU time {os.path.basename(zf)} {key} T4={T4} tables {'on' if on else 'off'} npart {npart}: trace of 1 call {wall[1]:.1f} us, "
                     f"of {L} calls {wall[L]:.1f} us -> {per:.2f} us per call [M]; traced result = reference {ok}",
                     flush=True,
                 )
