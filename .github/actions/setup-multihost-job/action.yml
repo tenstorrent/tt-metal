@@ -1,9 +1,11 @@
 name: Setup Multihost Job
 description: >
   Shared exabox multihost setup: download build/wheel artifacts into GITHUB_WORKSPACE,
-  rsync the entire workspace to all workers, extract the build archive and install the
-  wheel on every node via mpirun --pernode, run ttop-recovery (runner ConfigMap) to
-  IPMI-reset + validate the cluster, and sanity-check ttnn (and optionally /mnt/models).
+  which lives on the runner's work dir (/home/runner/_work), shared storage that every
+  worker mounts at /ci. Link that path on the workers (no copy), extract the build once,
+  install the wheel on every node via mpirun --pernode, run ttop-recovery (runner
+  ConfigMap) to IPMI-reset + validate the cluster, and sanity-check ttnn (and optionally
+  /mnt/models).
 
 inputs:
   build-artifact-name:
@@ -96,56 +98,61 @@ runs:
         name: ${{ inputs.wheel-artifact-name }}
         path: ${{ github.workspace }}
 
-    - name: Install rsync
+    # The runner's work dir (/home/runner/_work) is shared storage that every worker mounts
+    # at /ci. Link the runner's path to it on each worker so $GITHUB_WORKSPACE and
+    # /home/user/tt-metal resolve to the same tree on every host; nothing is copied.
+    - name: Link shared workspace on runner and workers
       shell: bash
+      env:
+        WORKER_WORK_ROOT: /ci
       run: |
         set -euo pipefail
-        # Install only when missing. A mirror mid-sync makes apt-get update exit 100, so a failed
-        # refresh still tries the install, retried with a growing pause; only a failed install fails.
-        ensure_cmd() {
-          local cmd=$1 pkg=$2 attempt
-          for attempt in 1 2 3 4 5; do
-            command -v "$cmd" >/dev/null 2>&1 && return 0
-            if ((attempt > 1)); then sleep $(((attempt - 1) * 30)); fi
-            sudo apt-get -o Acquire::Retries=3 update || echo "apt-get update failed; trying the install anyway" >&2
-            sudo apt-get install -y --no-install-recommends "$pkg" && return 0
-            echo "installing $pkg failed (attempt $attempt of 5) on $(hostname)" >&2
-          done
-          return 1
-        }
-        ensure_cmd rsync rsync
-        mpirun --pernode bash -c "$(declare -f ensure_cmd); ensure_cmd rsync rsync"
+        RUNNER_WORK_ROOT=$(dirname "$RUNNER_WORKSPACE")
+        case "$GITHUB_WORKSPACE" in
+          "$RUNNER_WORK_ROOT"/*) ;;
+          *) echo "::error::GITHUB_WORKSPACE ($GITHUB_WORKSPACE) is not under the runner work dir ($RUNNER_WORK_ROOT)"; exit 1 ;;
+        esac
+        echo "Runner work dir ${RUNNER_WORK_ROOT} is ${WORKER_WORK_ROOT} on the workers"
 
-    - name: Create /home/user/tt-metal symlink on runner and workers
-      shell: bash
-      run: |
-        set -euo pipefail
         # Runner (local)
         sudo mkdir -p /home/user
         sudo ln -sfn "$GITHUB_WORKSPACE" /home/user/tt-metal
-        # Workers
-        mpirun --pernode bash -c '
-          sudo mkdir -p "$GITHUB_WORKSPACE" && sudo chown user "$GITHUB_WORKSPACE"
+
+        # Every host checks for this file to prove it sees the runner's tree.
+        probe=".shared-workspace-probe-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$$"
+        touch "$GITHUB_WORKSPACE/$probe"
+        trap 'rm -f "$GITHUB_WORKSPACE/$probe"' EXIT
+
+        # Paths are expanded here on the runner; \$ is expanded on each host. A host that
+        # already sees the probe (the runner, if it is one of the ranks) gets no work-root link.
+        if ! mpirun --pernode --tag-output bash -c "
+          set -e
+          if [ ! -f '$GITHUB_WORKSPACE/$probe' ]; then
+            if [ -e '$RUNNER_WORK_ROOT' ] && [ ! -L '$RUNNER_WORK_ROOT' ]; then
+              echo \"\$(hostname): $RUNNER_WORK_ROOT exists and is not a symlink; cannot point it at $WORKER_WORK_ROOT\"
+              exit 1
+            fi
+            sudo mkdir -p \"\$(dirname '$RUNNER_WORK_ROOT')\"
+            sudo ln -sfn '$WORKER_WORK_ROOT' '$RUNNER_WORK_ROOT'
+          fi
           sudo mkdir -p /home/user
-          ln -sfn "$GITHUB_WORKSPACE" /home/user/tt-metal
-        '
+          sudo ln -sfn '$GITHUB_WORKSPACE' /home/user/tt-metal
+          if [ ! -f /home/user/tt-metal/$probe ]; then
+            echo \"\$(hostname): runner workspace not visible at $GITHUB_WORKSPACE\"
+            exit 1
+          fi
+          echo \"\$(hostname): shared workspace OK\"
+        "; then
+          echo "::error::Workers do not see the runner's work dir at ${WORKER_WORK_ROOT}; is the shared volume mounted on this runner pool?"
+          exit 1
+        fi
 
-    - name: Rsync GITHUB_WORKSPACE to workers
+    # The tree is shared, so this runs once; several hosts in one .git would collide on index.lock.
+    - name: Update submodules
       shell: bash
       run: |
         set -euo pipefail
-
-        mapfile -t workers < <(mpirun --pernode hostname | grep -v "$(hostname)" | sort -u)
-        echo "Syncing to workers: ${workers[*]}"
-
-        printf '%s\n' "${workers[@]}" | xargs -P 0 -I{} \
-          rsync -rltW --omit-dir-times --inplace --partial --chmod=777 -e 'ssh -l user -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' "$GITHUB_WORKSPACE/" "{}:${GITHUB_WORKSPACE}/"
-
-    - name: Update submodules on all workers
-      shell: bash
-      run: |
-        set -euo pipefail
-        mpirun --pernode git -C "$GITHUB_WORKSPACE" submodule update --init --recursive
+        git -C "$GITHUB_WORKSPACE" submodule update --init --recursive
 
     - name: Extract build and install wheel on all nodes
       shell: bash
@@ -157,9 +164,10 @@ runs:
         BUILD_ARCHIVE="$GITHUB_WORKSPACE/ttm_any.tar.zst"
         WHEEL=$(ls "$GITHUB_WORKSPACE"/ttnn-*.whl)
 
-        # Workspace (including artifacts) already on every node via rsync
+        # The workspace is shared, so the build is extracted once, here. Extracting it on
+        # several hosts at once would write the same files on shared storage concurrently.
         tar --zstd -xf "$BUILD_ARCHIVE" -C "$GITHUB_WORKSPACE"
-        mpirun --pernode tar --zstd -xf "$BUILD_ARCHIVE" -C "$GITHUB_WORKSPACE"
+        # /opt/venv is local to each host, so the wheel is still installed everywhere.
         mpirun --pernode uv pip install "$WHEEL" ${EXTRA_PIP_PACKAGES}
 
     - name: Put the installed wheel's native libs first on LD_LIBRARY_PATH
