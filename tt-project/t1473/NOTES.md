@@ -1,6 +1,6 @@
 # Task 1473: HyperFlow Flash timings with the author's own branch and bench test
 
-State at 20:45 PST 12-07 (run 5442). Read this first; do not redo finished steps.
+State at 20:38 PST 12-07 (run 5442). Read this first; do not redo finished steps.
 
 ## What is done
 
