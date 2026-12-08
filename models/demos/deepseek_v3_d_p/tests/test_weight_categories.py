@@ -53,6 +53,9 @@ def test_mla_cache_complete_wants_q_proj_only_from_a_direct_q_model(tmp_path):
 
     for name in ttMLA.weight_names(direct_q=True):
         (tmp_path / f"layer_0.mla.{name}_dtype_x.tensorbin").touch()
+    # kv_a_proj_with_mqa counts only at the dtype it loads at: without hf_config, bfloat8_b (see the test below).
+    (tmp_path / "layer_0.mla.kv_a_proj_with_mqa_dtype_x.tensorbin").unlink()
+    (tmp_path / "layer_0.mla.kv_a_proj_with_mqa_dtype_BFLOAT8_B_layout_TILE.tensorbin").touch()
     assert not complete(MistralLarge4Config)  # the model has SSMax (SSMAX_SCALING): its weight is part of the cache
     (tmp_path / "layer_0.mla.ssmax_dtype_x.tensorbin").touch()
     assert complete(MistralLarge4Config)
@@ -66,6 +69,55 @@ def test_mla_cache_complete_wants_q_proj_only_from_a_direct_q_model(tmp_path):
         (tmp_path / f"layer_0.mla.{name}_dtype_x.tensorbin").touch()
     assert complete(MistralSmall4Config)
     assert not complete(MistralLarge4Config)  # a q_lora cache holds no q_proj
+
+
+def test_kv_a_proj_counts_only_at_the_configs_dtype(tmp_path, monkeypatch):
+    """Both runner checks pin kv_a_proj_with_mqa to ttMLA.kv_a_proj_dtype(hf_config): bfloat16 for Mistral Large 4,
+    so a cache holding only its bfloat8_b file is missing the MLA, in the full check and in the kv-only last layer's."""
+    pytest.importorskip("ttnn")
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import (
+        MistralLarge4Config,
+        mistral_large_4_hf_config,
+    )
+    from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
+    from models.demos.deepseek_v3_d_p.utils import fast_cache_checker
+
+    monkeypatch.setattr(TtIndexer, "check_cache_complete", staticmethod(lambda *a, **k: True))  # its own tests
+    hf_config = mistral_large_4_hf_config()
+    for name in ttMLA.weight_names(direct_q=True, ssmax=True):
+        if name != "kv_a_proj_with_mqa":
+            (tmp_path / f"layer_1.mla.{name}_dtype_x.tensorbin").touch()
+    (tmp_path / "layer_1.mla.kv_a_layernorm_dtype_BFLOAT16_layout_ROW_MAJOR.tensorbin").touch()
+    (tmp_path / "layer_1.mla.kv_a_proj_with_mqa_dtype_BFLOAT8_B_layout_TILE.tensorbin").touch()
+
+    def kv_only_mla_missing() -> bool:
+        missing = wc.missing_trunk_categories(
+            tmp_path,
+            num_layers=1,
+            first_layer_idx=1,
+            experts_per_chip=8,
+            model_cfg=MistralLarge4Config,
+            routed_expert_weights_dtype=None,
+            is_first_rank=False,
+            is_last_rank=True,
+            mtp_levels=0,
+            kv_only_last_layer=True,
+            hf_config=hf_config,
+            tp_factor=4,
+        )
+        return 1 in missing.get(wc.MLA, [])
+
+    def full_complete() -> bool:
+        fast_cache_checker.init_checker(tmp_path)
+        try:
+            return wc._mla_cache_complete(tmp_path, "layer_1", 1, MistralLarge4Config, hf_config, 4)
+        finally:
+            fast_cache_checker.report_and_clear()
+
+    assert not full_complete() and kv_only_mla_missing()
+    (tmp_path / "layer_1.mla.kv_a_proj_with_mqa_dtype_BFLOAT16_layout_TILE.tensorbin").touch()
+    assert full_complete() and not kv_only_mla_missing()
 
 
 _OPT_OUT = ("deepseek_v4_pro", "deepseek_v4_flash", "kimi_k3", "kimi_k3_1", "mistral_large_4", "mistral_small_4")

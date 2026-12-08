@@ -9,6 +9,8 @@ loading placeholders. These host tests pin that check against hand-written file 
 (tt/runners/mistral_large_4_weights.py) writes:
 
 * a layer that attends to another layer's KV (39, 43, ..., 71) needs no KV branch;
+* a layer that owns its KV needs kv_a_proj_with_mqa at bfloat16 (``mla_kv_a_proj_bf16``): a bfloat8_b file of the same
+  stem does not count;
 * a MoE layer needs only its routed experts (the MoE block reads router and shared expert from the checkpoint);
 * a ``full`` indexer layer needs its indexer tensorbins (TtIndexer's own check), a ``shared`` one none;
 * a first stage needs the embedding table;
@@ -54,7 +56,7 @@ def _build_files(layer: int) -> set[str]:
     files |= {f"layer_{layer}.mla_repl.{n}{BF8_TILE}" for n in ("wkv_b1", "wkv_b2")}
     files.add(f"layer_{layer}.mla.ssmax{BF16_TILE}")
     if layer not in KV_SHARING_LAYERS:
-        files |= {f"layer_{layer}.mla.kv_a_layernorm{BF16_RM}", f"layer_{layer}.mla.kv_a_proj_with_mqa{BF8_TILE}"}
+        files |= {f"layer_{layer}.mla.kv_a_layernorm{BF16_RM}", f"layer_{layer}.mla.kv_a_proj_with_mqa{BF16_TILE}"}
     if layer == 0:
         files |= {f"layer_0.ffn.{p}_proj{BF8_TILE}" for p in ("gate", "up", "down")}
     else:
@@ -122,6 +124,18 @@ def test_start_up_accepts_exactly_what_the_build_writes(tmp_path, indexer_cache,
         (tmp_path / name).unlink()
         assert not _start_up_check(tmp_path, layer), f"layer {layer}: complete without {name}"
         (tmp_path / name).touch()
+
+
+@pytest.mark.parametrize("layer", (0, 1, 3, 17, 35))
+def test_a_bfloat8_b_kv_a_proj_is_not_the_bfloat16_one(tmp_path, indexer_cache, layer):
+    """A cache built before kv_a_proj_with_mqa moved to bfloat16 holds the bfloat8_b file under the same stem; start-up
+    must refuse it rather than load a placeholder at bfloat16 (or read the bfloat8_b file as the weight)."""
+    files = _build_files(layer) | ({EMBEDDING} if layer == 0 else set())
+    bf16 = f"layer_{layer}.mla.kv_a_proj_with_mqa{BF16_TILE}.tensorbin"
+    cache = _cache(tmp_path, (files - {bf16}) | {f"layer_{layer}.mla.kv_a_proj_with_mqa{BF8_TILE}.tensorbin"})
+    assert not _start_up_check(cache, layer)
+    (cache / bf16).touch()  # both files present (the cache after .2.23 adds the bfloat16 one): complete
+    assert _start_up_check(cache, layer)
 
 
 @pytest.mark.parametrize("layer", (1, 17, 39))

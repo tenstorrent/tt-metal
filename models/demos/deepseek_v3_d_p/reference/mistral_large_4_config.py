@@ -122,6 +122,12 @@ class MistralLarge4Config:
     SSMAX_SCALING = True
     LEROPE = True
 
+    # kv_a_proj_with_mqa is cached and run in bfloat16 (the checkpoint's own dtype), not the bfloat8_b of every other
+    # MLA projection. kv_a_layernorm's weight is near zero except on a few channels (445: 0.71; median |w| 4e-4), so
+    # the latent is effectively those channels, and bfloat8_b's shared block exponent loses up to 6.6% of such a
+    # channel's small weight column (layer 9; latent PCC vs the vLLM trace 0.991, 0.999996 unquantized).
+    KV_A_PROJ_BF16 = True
+
     @classmethod
     def indexer_types(cls) -> list[str]:
         """Per-layer indexer mode (``"full"`` / ``"shared"``), one entry per layer."""
@@ -192,6 +198,8 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
             "mscale_all_dim": 1.0,
         },
         ssmax_scaling=C.SSMAX_SCALING,
+        # kv_a_proj_with_mqa cached and run in bfloat16, not bfloat8_b (ttMLA.kv_a_proj_dtype): see KV_A_PROJ_BF16.
+        mla_kv_a_proj_bf16=C.KV_A_PROJ_BF16,
         lerope=C.LEROPE,
         # LeRoPE's learned tensor (checkpoint `lerope.alpha`, [qk_rope_head_dim / 2]): a weight, but one for the
         # whole model and read where the rope tables are built, so it rides the config. Whoever loads the

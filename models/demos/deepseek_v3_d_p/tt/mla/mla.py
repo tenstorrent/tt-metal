@@ -62,11 +62,8 @@ class ttMLA:
         "wkv_b2",
         "o_proj",
     ]
-    # The KV branch, all a kv_only layer loads (_convert_and_cache_weights), pinned to the dtype and layout it loads at.
-    KV_WEIGHT_GLOBS = {
-        "kv_a_layernorm": "_dtype_BFLOAT16_layout_ROW_MAJOR",
-        "kv_a_proj_with_mqa": "_dtype_BFLOAT8_B_layout_TILE",
-    }
+    # The KV branch, all a kv_only layer loads (_convert_and_cache_weights).
+    KV_WEIGHT_NAMES = ("kv_a_layernorm", "kv_a_proj_with_mqa")
 
     # The q_lora query path's weights. A direct-Q model (q_lora_rank None) has one ``q_proj`` in their place.
     Q_LORA_WEIGHT_NAMES = ("q_a_layernorm", "q_a_proj", "q_b_proj")
@@ -85,7 +82,7 @@ class ttMLA:
         if direct_q:
             names = [name for name in names if name not in ttMLA.Q_LORA_WEIGHT_NAMES] + ["q_proj"]
         if not owns_kv:
-            names = [name for name in names if name not in ttMLA.KV_WEIGHT_GLOBS]
+            names = [name for name in names if name not in ttMLA.KV_WEIGHT_NAMES]
         return names + (["g_proj"] if has_output_gate else []) + (["ssmax"] if ssmax else [])
 
     @staticmethod
@@ -99,6 +96,23 @@ class ttMLA:
             ssmax=has_ssmax(config),
             owns_kv=ttMLA.owns_kv(config, layer_idx),
         )
+
+    @staticmethod
+    def kv_a_proj_dtype(config) -> ttnn.DataType:
+        """The dtype ``kv_a_proj_with_mqa`` is cached and loaded at: bfloat16 when the config sets
+        ``mla_kv_a_proj_bf16`` (Mistral Large 4: its kv_a_layernorm weight is near zero except on a few channels, so
+        bfloat8_b's shared block exponent on those channels' small weight columns becomes the whole latent's error),
+        else bfloat8_b. ``as_tensor`` stamps the dtype into the tensorbin name, so both files share one stem and a file
+        at the other dtype is never read as this one. ``config`` None (no model config at hand) is bfloat8_b."""
+        return ttnn.bfloat16 if getattr(config, "mla_kv_a_proj_bf16", False) else ttnn.bfloat8_b
+
+    @staticmethod
+    def kv_weight_suffixes(kv_a_proj_dtype: ttnn.DataType) -> dict[str, str]:
+        """The KV branch's tensorbin suffixes, each pinned to the dtype and layout it loads at."""
+        return {
+            "kv_a_layernorm": f"_dtype_{ttnn.bfloat16.name}_layout_{ttnn.ROW_MAJOR_LAYOUT.name}.tensorbin",
+            "kv_a_proj_with_mqa": f"_dtype_{kv_a_proj_dtype.name}_layout_{ttnn.TILE_LAYOUT.name}.tensorbin",
+        }
 
     # False for a layer the config's ``kv_source_layers`` points at another layer (Mistral Large 4's KV sharing): it
     # attends to that layer's latent KV and has no KV branch weights (kv_a_proj_with_mqa, kv_a_layernorm) of its own.
@@ -186,6 +200,12 @@ class ttMLA:
                 raise ValueError(
                     f"ttMLA layer {layer_idx}: ssmax_scaling is applied to the rows of a direct Q (q_lora_rank None)"
                 )
+            if ttMLA.kv_a_proj_dtype(config) != ttnn.bfloat8_b and bool(getattr(config, "mla_merge_qkv_a", False)):
+                # _concat_qkv_a_weight stores the merged [q_a | kv_a] weight as bfloat8_b.
+                raise ValueError(
+                    f"ttMLA layer {layer_idx}: mla_merge_qkv_a stores kv_a as bfloat8_b, mla_kv_a_proj_bf16 asks for "
+                    "bfloat16"
+                )
             return
         # Direct Q: q_proj maps the hidden state straight to the heads, so there is no q latent (a DSA indexer then
         # takes its queries from the hidden state, TtIndexer.queries_from_hidden).
@@ -258,6 +278,7 @@ class ttMLA:
         direct_q: bool = False,
         ssmax: bool = False,
         owns_kv: bool = True,
+        kv_a_proj_dtype: ttnn.DataType = ttnn.bfloat8_b,
     ) -> bool:
         """Check that the dense MLA weight cache files exist, plus the indexer tensorbins when sparse.
 
@@ -268,17 +289,18 @@ class ttMLA:
         ``g_proj`` (Kimi-K3). ``kv_only`` checks only the KV branch a kv_only build loads; ``indexer_key_only`` checks
         only the indexer's key side (a layer built with ``indexer_key_only``). ``direct_q`` (config.q_lora_rank is
         None) requires ``q_proj`` in place of the q_lora weights, ``ssmax`` (config.ssmax_scaling) the SSMax
-        weight, and ``owns_kv`` False (``owns_kv``) no KV branch."""
+        weight, and ``owns_kv`` False (``owns_kv``) no KV branch. ``kv_a_proj_dtype`` (``kv_a_proj_dtype``) pins
+        kv_a_proj_with_mqa's file to the dtype it loads at, so a file at the other dtype does not count."""
         from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
 
-        globs = (
-            {name: pin + ".tensorbin" for name, pin in ttMLA.KV_WEIGHT_GLOBS.items()}
-            if kv_only
-            else {
-                name: "*.tensorbin"
-                for name in ttMLA.weight_names(has_output_gate, direct_q=direct_q, ssmax=ssmax, owns_kv=owns_kv)
-            }
-        )
+        kv_suffixes = ttMLA.kv_weight_suffixes(kv_a_proj_dtype)
+        if kv_only:
+            globs = kv_suffixes
+        else:
+            names = ttMLA.weight_names(has_output_gate, direct_q=direct_q, ssmax=ssmax, owns_kv=owns_kv)
+            globs = {name: "*.tensorbin" for name in names}
+            if owns_kv:
+                globs["kv_a_proj_with_mqa"] = kv_suffixes["kv_a_proj_with_mqa"]
         for name, suffix in globs.items():
             if not pattern_exists(f"{cache_name_prefix}.{name}{suffix}", "MLA"):
                 logger.debug(f"TTNN cache missing: {cache_name_prefix}.{name}{suffix}")
@@ -475,7 +497,7 @@ class ttMLA:
             result["kv_a_proj_with_mqa"] = ttnn.as_tensor(
                 kv_a_proj,
                 device=device,
-                dtype=ttnn.bfloat8_b,
+                dtype=ttMLA.kv_a_proj_dtype(config),
                 layout=ttnn.TILE_LAYOUT,
                 memory_config=mem,
                 mesh_mapper=mapper_tp0,

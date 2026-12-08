@@ -75,11 +75,14 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
     replicated = sparse and ttMLA.replicates_wkv_b1(hf_config, tp_factor, sparse)
     direct_q = getattr(model_cfg, "Q_LORA_RANK", 0) is None
     ssmax = bool(getattr(model_cfg, "SSMAX_SCALING", False))
+    # kv_a_proj_with_mqa is pinned to the dtype it loads at: a file at the other dtype is not this weight.
+    suffixes = {"kv_a_proj_with_mqa": ttMLA.kv_weight_suffixes(ttMLA.kv_a_proj_dtype(hf_config))["kv_a_proj_with_mqa"]}
     for name in ttMLA.weight_names(bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)), direct_q=direct_q, ssmax=ssmax):
         stems = [f"{prefix}.mla.{name}"]
         if replicated and name == "wkv_b1":
             stems.insert(0, f"{prefix}.mla_repl.{name}")
-        if not any(pattern_exists(f"{stem}*.tensorbin", "MLA") for stem in stems):
+        suffix = suffixes.get(name, "*.tensorbin")
+        if not any(pattern_exists(f"{stem}{suffix}", "MLA") for stem in stems):
             return False
     return not owns_indexer or TtIndexer.check_cache_complete(
         cache_path, f"{prefix}.mla", direct_q=direct_q, ssmax=ssmax
@@ -106,6 +109,7 @@ def missing_trunk_categories(
     ``embedding`` / ``lm_head`` carry ``[-1]``. Uses the same per-component checks as
     ``TtPrefillTransformer.check_cache_complete``, one category at a time.
     """
+    from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
     from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import TtMoEGatePrefill, gate_bias_centered
     from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
     from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import TtSharedExpert
@@ -133,6 +137,8 @@ def missing_trunk_categories(
             miss(EMBEDDING, -1)
 
     first_k_dense = model_cfg.NUM_DENSE_LAYERS
+    # The KV branch's files, kv_a_proj_with_mqa at the dtype the model loads it at (ttMLA.kv_a_proj_dtype).
+    kv_suffixes = ttMLA.kv_weight_suffixes(ttMLA.kv_a_proj_dtype(hf_config))
     last_layer_idx = first_layer_idx + num_layers - 1
     for layer_idx in range(first_layer_idx, first_layer_idx + num_layers):
         prefix = f"layer_{layer_idx}"
@@ -143,10 +149,7 @@ def missing_trunk_categories(
                 miss(NORMS, layer_idx)
             if not (
                 exists
-                and all(
-                    pattern_exists(f"{prefix}.mla.{name}*.tensorbin", "MLA")
-                    for name in ("kv_a_layernorm", "kv_a_proj_with_mqa")
-                )
+                and all(pattern_exists(f"{prefix}.mla.{name}{suffix}", "MLA") for name, suffix in kv_suffixes.items())
             ):
                 miss(MLA, layer_idx)
             continue

@@ -109,7 +109,7 @@ class TtPrefillBlock(LightweightModule):
         complete and the empty placeholder is loaded as the weights.
 
         ``hf_config`` (the runtime passes it) is the source of every MLA fact, derived as the converter and
-        ``ttMLA.layer_weight_names`` derive them: output gate, direct Q, ssmax, no KV branch for a layer that attends to
+        ``ttMLA.layer_weight_names`` derive them: output gate, direct Q, ssmax, kv_a_proj's dtype, no KV branch for a layer that attends to
         another layer's KV (``ttMLA.owns_kv``), and the indexer tensorbins of a sparse layer whose indexer queries come
         from the hidden state (``TtIndexer.queries_from_hidden``) and that owns an indexer (``full``, not a ``shared``
         layer that reuses another's top-k). Without it the gate, direct-Q and ssmax flags come from ``model_cfg`` and
@@ -133,6 +133,7 @@ class TtPrefillBlock(LightweightModule):
             direct_q = hf_config.q_lora_rank is None
             ssmax = has_ssmax(hf_config)
             owns_kv = ttMLA.owns_kv(hf_config, layer_idx)
+            kv_a_proj_dtype = ttMLA.kv_a_proj_dtype(hf_config)
             has_indexer = (
                 TtIndexer.queries_from_hidden(hf_config)
                 and resolve_has_indexer(hf_config)
@@ -146,6 +147,8 @@ class TtPrefillBlock(LightweightModule):
             direct_q = getattr(model_cfg, "Q_LORA_RANK", 0) is None
             ssmax = bool(getattr(model_cfg, "SSMAX_SCALING", False))
             owns_kv, has_indexer = True, False
+            # Without the config, kv_a_proj's dtype follows the model constant the config's flag is built from.
+            kv_a_proj_dtype = ttnn.bfloat16 if getattr(model_cfg, "KV_A_PROJ_BF16", False) else ttnn.bfloat8_b
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False
@@ -157,6 +160,7 @@ class TtPrefillBlock(LightweightModule):
             direct_q=direct_q,
             ssmax=ssmax,
             owns_kv=owns_kv,
+            kv_a_proj_dtype=kv_a_proj_dtype,
             has_indexer=has_indexer and not kv_only,
         ):
             return False
