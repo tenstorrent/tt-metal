@@ -25,13 +25,13 @@ Rule addendum, written before any clip: `/home/smarton/fasth3/private/flash/RULE
   `PORT_SHA=ddc859a8060ce242068819d82414155ab47a401f`):
   - `flasho61`: `wmos-n243-f6-t-s42,mos-n243-f6-t-s42,mos-n243-f6-t-s43` (arm O, tracking shot)
   - `flashs42`: `wmos-n243-f4-t-s44,mos-n243-f4-t-s44,mos-n243-f4-t-s42,mos-n243-f4-t-s43,wmos-n243-f6-t-s44,mos-n243-f6-t-s44,mos-n243-f6-t-s42,mos-n243-f6-t-s43`
-  - `flashm1` (host-mix pair; label and tokens being added in this run):
-    `whex4s-n243-f8-e-s44,hex4s-n243-f8-e-s44,whex4s-n107-f8-e-s44,hex4s-n107-f8-e-s44,hostmix,whex4s-n243-f8-e-s44-hm,hex4s-n243-f8-e-s44-hm,whex4s-n107-f8-e-s44-hm,hex4s-n107-f8-e-s44-hm`
+  - `flashm1` (host-mix pair; label `flashm*` and tokens `hostmix`/`devmix`/suffix `-hm` are IN the driver and scripts since 22:55 PST; check and CPU-only collect pass; no `w` clips, they keep no lossless frames and no seconds are read):
+    `hex4s-n243-f8-e-s44,hex4s-n107-f8-e-s44,hostmix,hex4s-n243-f8-e-s44-hm,hex4s-n107-f8-e-s44-hm` (about 460 s of 570; the tracking-shot pair P3 has no room in it)
 - Host-mix arm design (driver only): the 8-step pipeline keeps the fused float32 states of both time embedders in
   `pipeline._time_embedder_states` (keys `time_embedder`, `endpoint_time_embedder`). Token `hostmix` builds
   `MiniMaxH3FlashTimeEmbedding(time=..., endpoint=..., gate=pipeline.hyperflow.gate, width=time_embed_dim)`, patches
   `pipeline._timestep_rows` to return `(emb(t, e), None)`, sets `transformer.temb_from_host = True`, releases traces,
-  marks buckets cold and drops the AdaLN row plan (`pipeline._adaln_plan = None`) so no device-mixed row is reused.
+  marks buckets cold and empties the AdaLN row plan's segments (`plan.segments = []`; never `_adaln_plan = None`: tables are not re-allocated while a trace is live), releases only the denoise traces (`_release_denoise_traces`, the audio trace stays) so no device-mixed row is reused.
 - CPU reference on record for 8-step HyperFlow: task 1420, authors' code float32 on CPU (AMD EPYC 9354P, 28 threads),
   hedgehog ex4, 107 frames, 1344x768, seeds 42/43/44: `/home/smarton/fasth3/data/t1420/notes-out/*.txt`,
   `tt-project/t1420/NOTES.md`.

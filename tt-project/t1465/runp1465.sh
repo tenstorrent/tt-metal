@@ -46,10 +46,12 @@ case $LABEL in
 flasho*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 \
   MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 MINIMAX_H3_ADALN_PRECOMPUTE=0 \
   H3_VAE_DECODER_MM_FIDELITY=hifi4 MINIMAX_H3_PROMPT_REUSE=0 ;;
-flashs*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 ;;
+flashs*|flashm*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
-unset T1205_FIRST; case $LABEL in flashs*) NAME=flashS ;; *) NAME=flashO ;; esac  # the clips' name prefix
+unset T1205_FIRST; case $LABEL in flashs*) NAME=flashS ;; flashm*) NAME=flashM; export T1205_FIRST=hyperflow ;; *) NAME=flashO ;; esac  # the clips' name prefix
+# label flashm*: the served 8-step HyperFlow alone, as served, for the pair device mix against host float64 mix (plan
+# tokens hostmix / devmix; RULE-add-1465-hostmix.txt). No Flash model is built in such a job.
 DRIVER=$D/drive_port1465.py
 export T1205_ADAPTER=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
 E=$TT_DIT_CACHE_DIR/minimax-h3

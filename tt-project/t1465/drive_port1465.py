@@ -18,6 +18,12 @@ Plan tokens (T1205_PLAN), in order:
       its attributes are put on the live object as serving's hot swap does (Flash through the tree's own
       MiniMaxH3FlashPipeline.adopt), then the tree's weights-switch steps of test_transformer_switch_minimax_h3.py.
 T1205_FIRST=hyperflow builds the 8-step HyperFlow pipeline first (a swap job that goes to Flash).
+  hostmix | devmix   task 1465, 19:50 PST 12-07: on the live 8-step HyperFlow pipeline (T1205_FIRST=hyperflow, no swap
+      in the plan) do its two-time mix emb_t + gate * (emb_r - emb_t) on host in float64 with the tree's own
+      MiniMaxH3FlashTimeEmbedding over the pipeline's fused float32 embedder states, or go back to the device mix.
+      Driver only: the transformer takes the rows through its temb_from_host switch; the traces are released and the
+      AdaLN table rows dropped so no row of the other mix is reused. A clip rendered under the host mix carries the
+      suffix -hm (hex4s-n243-f8-e-s44-hm): same request, same noise, its own name.
 The load wrapper only times each load and refuses to convert a transformer or text encoder that has no leaf (this
 job writes nothing large). Kept per row clip: frames/<clip>.yuv (lossless yuv420p), frames/<clip>.audio.npy,
 <clip>.rows.npy, <clip>.mp4 by the tree's exporter and <clip>.json (written last); a warm-up clip keeps its mp4 and
@@ -35,6 +41,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 from loguru import logger
 from PIL import Image
 
@@ -43,7 +50,11 @@ from safetensors import safe_open
 import ttnn
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pm
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
-from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_flash import FLASH_SIGMA_GRIDS, MiniMaxH3FlashPipeline
+from models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3_flash import (
+    FLASH_SIGMA_GRIDS,
+    MiniMaxH3FlashPipeline,
+    MiniMaxH3FlashTimeEmbedding,
+)
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils import cache
@@ -85,7 +96,7 @@ ATTRS = (
 )
 
 
-TOKEN = re.compile(r"(w)?(h)?(ex4|mo)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44)(-r[1-9])?")  # task 1465: -r1 = the same request once more under its own name (a second warm call for the seconds; no row)
+TOKEN = re.compile(r"(w)?(h)?(ex4|mo)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44)(-r[1-9])?(-hm)?")  # task 1465: -r1 = the same request once more under its own name (a second warm call for the seconds; no row)
 COLD_S = {107: 60.0, 124: 60.0, 243: 95.0, 362: 135.0}  # time a first clip of its kind must still have
 WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 362: 50.0}
 
@@ -96,15 +107,26 @@ def _plan():
     todo = []
     for tok in PLAN:
         if tok in ("swaph", "swapf"):
-            todo.append(dict(swap={"swaph": "hyperflow", "swapf": "flash"}[tok], name=f"{MODEL}-{tok}"))
+            todo.append(dict(swap={"swaph": "hyperflow", "swapf": "flash"}[tok], toggle=None, name=f"{MODEL}-{tok}"))
+            continue
+        if tok in ("hostmix", "devmix"):
+            todo.append(dict(swap=None, toggle=tok[:-3], warm=True, name=f"{MODEL}-{tok}"))
             continue
         m = TOKEN.fullmatch(tok)
         assert m, f"unknown clip {tok}"
         c = dict(swap=None, warm=bool(m.group(1)), hyper=bool(m.group(2)), scene=m.group(3), frames=int(m.group(4)), forwards=int(m.group(5)), mode=m.group(6), seed=int(m.group(7)), name=f"{MODEL}-{tok}")
+        c.update(toggle=None, mix="host" if m.group(9) else "dev")
+        assert c["hyper"] or c["mix"] == "dev", f"{tok}: the host mix arm is the 8-step HyperFlow adapter's"
         assert c["forwards"] == 8 if c["hyper"] else c["forwards"] in FLASH_SIGMA_GRIDS, f"{tok}: no grid of {c['forwards']} forwards"
         assert (c["scene"] == "mo") == (c["mode"] == "t"), f"{tok}: the tracking shot is text alone, the hedgehog has pictures"
         todo.append(c)
+    mixes = [c for c in todo if c["toggle"]]
+    assert not mixes or (FIRST == "hyperflow" and not any(c["swap"] for c in todo)), "hostmix / devmix: T1205_FIRST=hyperflow and no swap"
     return todo
+
+
+def _kind(c):
+    return (c["hyper"], c["scene"], c["mode"], c["frames"], c["forwards"], c["mix"])
 
 
 class OutOfTime(Exception):
@@ -213,6 +235,79 @@ def _swap(pipeline, to):
     logger.info(f"T1205 swap: {json.dumps(rec)} ({_left():.0f} s left)")
 
 
+MIX = {"on": False, "emb": None, "stats": False}
+
+
+def _mix_stats(emb, t, r, out):
+    """Beside the float64 rows: the same formula in float32 on host (not the device's own rows), once per process."""
+
+    def e32(state, x):
+        hidden = torch.nn.functional.silu(emb.project(x).float() @ state["linear_1.weight"].float().T + state["linear_1.bias"].float())
+        return hidden @ state["linear_2.weight"].float().T + state["linear_2.bias"].float()
+
+    a, b = e32(emb.time, t), e32(emb.endpoint, r)
+    m32 = a + (b - a) * emb.gate
+    m64 = out[:, : m32.shape[1]]
+    top = m64.abs().amax(dim=1).clamp_min(1e-12)
+    rec = {"kind": "hostmix-rows", "rows": int(out.shape[0]), "width": int(out.shape[1]), "gate": emb.gate, "freq_dim": emb.freq_dim}
+    rec.update(t=[round(float(x), 4) for x in t.flatten()[:12]], r=[round(float(x), 4) for x in r.flatten()[:12]])
+    rec.update(emb_t_absmax=float(a.abs().max()), emb_r_absmax=float(b.abs().max()), mix_absmax=float(m64.abs().max()))
+    rec["host_f32_minus_f64_over_row_top_max"] = float(((m32 - m64).abs().amax(dim=1) / top).max())
+    rec["sha256_rows"] = hashlib.sha256(np.ascontiguousarray(out.numpy()).tobytes()).hexdigest()[:16]
+    _append("setup.jsonl", rec)
+    logger.info(f"T1205 host mix rows: {json.dumps(rec)}")
+
+
+def _install_mix(pipeline):
+    """Once per process: the pipeline's time-row hook goes through the host float64 mix while MIX['on'] is set."""
+    rows0 = pipeline._timestep_rows
+
+    def rows(timestep, endpoint):
+        if not MIX["on"]:
+            return rows0(timestep, endpoint)
+        assert endpoint is not None, "the 8-step adapter gives every forward its endpoint"
+        emb = MIX["emb"]
+        if emb is None:
+            states, te = pipeline._time_embedder_states, pipeline._transformer.time_embedder
+            emb = MIX["emb"] = MiniMaxH3FlashTimeEmbedding(
+                time=states["time_embedder"],
+                endpoint=states["endpoint_time_embedder"],
+                gate=float(pipeline.hyperflow.gate),
+                width=int(te.linear_2.out_features),
+                freq_dim=int(te.linear_1.in_features),
+            )
+        out = emb(timestep, endpoint)
+        if not MIX["stats"]:
+            MIX["stats"] = True
+            try:
+                _mix_stats(emb, timestep, endpoint, out)
+            except Exception as e:  # noqa: BLE001 - the clip matters more than this record
+                logger.info(f"T1205 host mix rows: no record ({type(e).__name__}: {e})")
+        return out, None
+
+    pipeline._timestep_rows = rows
+
+
+def _host_mix(pipeline, on):
+    """The two-time mix on host in float64 (on) or on device as served (off), from the next request on."""
+    t0 = time.perf_counter()
+    assert type(pipeline).__name__ == "MiniMaxH3TurboPipeline" and pipeline.hyperflow is not None, type(pipeline).__name__
+    pipeline._release_denoise_traces()  # as the tree does on a Sol-schedule change; the audio trace stays
+    for state in (*pipeline._buckets.values(), pipeline._request_state):
+        state.warm = False
+    plan = getattr(pipeline, "_adaln_plan", None)
+    dropped = None
+    if plan is not None:
+        dropped = len(plan.segments)
+        plan.segments = []  # no table row written under the other mix is reused
+    pipeline._transformer.temb_from_host = bool(on)
+    MIX["on"], MIX["stats"] = bool(on), False
+    rec = {"kind": "mix", "to": "host" if on else "dev", "adaln_segments_dropped": dropped, "temb_from_host": pipeline._transformer.temb_from_host}
+    rec.update(two_time=pipeline._transformer.two_time is not None, gate=float(pipeline.hyperflow.gate), seconds=round(time.perf_counter() - t0, 1))
+    _append("setup.jsonl", rec)
+    logger.info(f"T1205 mix: {json.dumps(rec)} ({_left():.0f} s left)")
+
+
 # ---- the clips ---------------------------------------------------------------------------------------------------
 
 
@@ -275,6 +370,8 @@ def _render(pipeline, c, req, image, first, last):
         "forwards": forwards,
         "steps_passed": forwards + 1,
         "grid": None if c["hyper"] else _plain(FLASH_SIGMA_GRIDS[forwards]),
+        "mix": c["mix"],
+        "temb_from_host": bool(getattr(pipeline._transformer, "temb_from_host", False)),
         "rendered_by": type(pipeline).__name__,
         "events_denoise": len(steps),
         "sigmas": [s["sigma"] for s in steps],
@@ -339,6 +436,9 @@ def _run(mesh_device):
     else:
         pipeline = MiniMaxH3FlashPipeline.create_pipeline(**common, flash_path=FLASH)
     live = FIRST
+    mix = "dev"
+    if any(c["toggle"] for c in todo):
+        _install_mix(pipeline)
     setup = {
         "kind": "load",
         "load_s": round(time.perf_counter() - t0, 3),
@@ -404,15 +504,25 @@ def _run(mesh_device):
                 seen.clear()  # the traces went with the old transformer
                 grids.clear()
                 continue
-            frames, kind = c["frames"], (c["hyper"], c["scene"], c["mode"], c["frames"], c["forwards"])
+            if c["toggle"]:
+                # redone in every process: the clips after it need it
+                if all((ROOT / f"{x['name']}.mp4").exists() for x in todo[i + 1 :] if not x["warm"]):
+                    continue
+                if c["toggle"] != mix:
+                    _host_mix(pipeline, c["toggle"] == "host")
+                    mix = c["toggle"]
+                    grids.clear()  # the table rows went with the other mix
+                continue
+            frames, kind = c["frames"], _kind(c)
             assert c["hyper"] == (live == "hyperflow"), f"{name}: the live model is {live}"
+            assert c["mix"] == mix, f"{name}: the live mix is {mix}"
             if c["warm"]:
                 # rendered again in every process, before the first row clip of its kind that is still to make
                 later = []
                 for x in todo[i + 1 :]:
-                    if x["swap"]:
+                    if x["swap"] or x["toggle"]:
                         break
-                    if not x["warm"] and (x["hyper"], x["scene"], x["mode"], x["frames"], x["forwards"]) == kind:
+                    if not x["warm"] and _kind(x) == kind:
                         later.append(x)
                 if kind in seen or all((ROOT / f"{x['name']}.mp4").exists() for x in later):
                     continue

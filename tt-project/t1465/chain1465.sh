@@ -27,7 +27,7 @@ case $LABEL in
 hffm*) SHA=74d30a3909cd40dedd637b3e458001c13a5e30f0; RUN=runs1465.sh; TREE="ltx-rt as served" ;;
 # the ltx-rt port as served (arm S): the head comes in PORT_SHA
 # labels flasho*: the same port with each speed default off (arm O; the 18:50 PST 12-07 update: tracking shot, seeds 42 and 43)
-flashs*|flasho*) SHA=${PORT_SHA:?the port head}; RUN=runp1465.sh; TREE="the ltx-rt port at ${SHA:0:12}" ;;
+flashs*|flasho*|flashm*) SHA=${PORT_SHA:?the port head}; RUN=runp1465.sh; TREE="the ltx-rt port at ${SHA:0:12}" ;;
 *) echo "unknown label $LABEL"; exit 2 ;;
 esac
 source $P/harness/templates/chain/chainlib.sh
