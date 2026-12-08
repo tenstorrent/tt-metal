@@ -10,7 +10,7 @@ Sampler: EULER on all three (reference `--one-pass 8 --sampler euler`; device tw
 Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v1 and streams. No arm is named
 'as served' without its sampler.
 
-## Reference render, cell ref-s44: RUNS
+## Reference render, cell ref-s44: STOPPED at 15:00 on YIELD, 6 of 8 forwards kept (read by run 5347, 16:02)
 - Box yyz2-d26u02 (machine change 7800), folder /home/smarton/fasth3-ref1437, authors' code (ComfyUI), float32,
   26 threads on cores 6-31, start noise of the device twins (291b63a011ae4d3c / 52374fc7a3026b0c), one forward a piece.
 - Started 06:50. Forwards 1-3 kept (4,165.6 / 4,167.6 / 4,215.1 s; pieces 4,216 / 4,181 / 4,227 s), forward 3 ended 10:21.
@@ -20,6 +20,17 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   at its end the rows are posted in one run and the box folder removed. Render alive (forward 4 since 10:21),
   watcher alive (saw the box 11:16). `probe1437.sh final` reads the watcher's copy of the per-forward rows and
   ends the wait on FINAL, WAKE, a gone watcher, a box unseen for 100 min or no new row for 125 min.
+- Run 5347 (16:02, standard wake): the box guard stopped the render driver at 15:00:32 (results.txt on the box:
+  `YIELD: a process that is not ours (1040064 ... /opt/tt-device-broker/validator/current/build/tools/scaleout/
+  run_cluster_validation ...) looks like a serving worker; render driver 2259317 stopped, state kept per forward`).
+  Forwards 1-6 are on the box (p2-fwd-0..5; forward 6 ended 13:51, pieces 4,205 / 4,198 / 4,217 s); forward 7 was
+  65 s from its end and is lost. No reboot (up 5 days). At 16:01 the validator was gone (the box's tt-device-broker
+  server restarted 15:27), load 2, no serving worker, only our guard 2259320 alive; the machine list names the box.
+- Why nobody woke: watch1437.sh line 40 and probe1437.sh line 33 grep ` (RATE|DONE|FAILED|YIELD) `, the row reads
+  `YIELD:` (a colon, no space), so the watcher never wrote WAKE; the probe's 125-minute stall line ended the wait.
+- Next (deep run): fix that grep in both; check the box read-only (no serving worker, no validator, no render of
+  ours), then start the driver again from forward 7 (bfstart1437.sh; the guard may need a restart with it): about
+  2 x 70 min + decode, clip on blx04 about 2 h 50 min after the start. Then the Left list below.
 
 ## Device twins on blx04, cells dev-S-s44 and dev-O-s44: RENDERED, EXPORTED, READ BY EYE, ROWS POSTED (09:32)
 - dev-S-s44: label mys, job 563, Euler, serving's base matmul (AGMM balanced, FF_UP lofi, SDPA lofi, QKV hifi2).
