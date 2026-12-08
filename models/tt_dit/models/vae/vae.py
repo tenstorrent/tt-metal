@@ -955,21 +955,19 @@ class _VaeSpatial2dGroupNorm(Module):
         x32 = ttnn.typecast(x, ttnn.float32)
         mean_g = ttnn.multiply(self._group_sums(x32), scale)
         sq = ttnn.multiply(x32, x32)
-        ttnn.deallocate(x32)
         # E[x^2] - E[x]^2 can cancel below zero
         var_g = ttnn.relu(ttnn.subtract(ttnn.multiply(self._group_sums(sq), scale), ttnn.multiply(mean_g, mean_g)))
         ttnn.deallocate(sq)
-        # fp32 until the final cast: bias - mean * gamma cancels badly in bf16.
+        # fp32 through the add, one cast: x * gamma + (bias - mean * gamma) cancels badly in bf16.
         inv_g = ttnn.rsqrt(ttnn.add(var_g, self.eps))
         gamma = ttnn.multiply(ttnn.matmul(inv_g, self.from_groups.data), self.weight.data)
         beta = ttnn.subtract(self.bias.data, ttnn.multiply(ttnn.matmul(mean_g, self.from_groups.data), gamma))
-        gamma = ttnn.typecast(gamma, x.dtype)
-        beta = ttnn.typecast(beta, x.dtype)
-        scaled = ttnn.multiply(x, gamma)
+        scaled = ttnn.multiply(x32, gamma)
+        ttnn.deallocate(x32)
         if self._fused_activation is not None:
-            out = ttnn.add(scaled, beta, activations=[self._fused_activation])
+            out = ttnn.add(scaled, beta, activations=[self._fused_activation], dtype=x.dtype)
         else:
-            out = _apply_activation_fn(ttnn.add(scaled, beta), self.activation_fn)
+            out = _apply_activation_fn(ttnn.add(scaled, beta, dtype=x.dtype), self.activation_fn)
         ttnn.deallocate(scaled)
         return ttnn.reshape(out, (n, h, w, c))
 

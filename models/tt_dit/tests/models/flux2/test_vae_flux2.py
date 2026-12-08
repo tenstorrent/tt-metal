@@ -10,7 +10,7 @@ import torch
 import ttnn
 
 from ....layers.normalization import GroupNorm
-from ....models.vae.vae import VaeAttention, _VaeSpatial2dGroupNorm, _VaeSpatialGroupNorm
+from ....models.vae.vae import VaeAttention, VaeContext, _VaeSpatial2dGroupNorm, _VaeSpatialGroupNorm
 from ....models.vae.vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 from ....parallel.config import Flux2VaeParallelConfig
 from ....parallel.manager import CCLManager
@@ -250,6 +250,52 @@ def test_vae_flux2_decoder_sharded_output(*, mesh_device: ttnn.MeshDevice, hw_lo
     )
 
     assert torch.equal(tensor.to_torch(sharded, mesh_axes=[None, h_axis, w_axis, None]), gathered)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [[(2, 2), line_params_flux2], [(4, 8), line_params_flux2]],
+    ids=["2x2", "4x8"],
+    indirect=True,
+)
+@pytest.mark.parametrize("activation_fn", [None, "silu"], ids=["plain", "silu"])
+def test_vae_2d_group_norm_low_variance_groups(*, mesh_device: ttnn.MeshDevice, activation_fn: str | None) -> None:
+    """A constant group and a group with |mean| / std = 64 next to unit-normal ones match the fp32 torch GroupNorm."""
+    torch.manual_seed(0)
+    h_axis, w_axis = 1, 0
+    channels, groups, size = 128, 32, 128
+    per_group = channels // groups
+    x = torch.randn(1, channels, size, size)
+    x[:, :per_group] = 11.0
+    x[:, per_group : 2 * per_group] = 32.0 + 0.5 * torch.randn(1, per_group, size, size)
+    x = x.bfloat16().float()
+    weight = torch.full((channels,), 1.1)
+    bias = torch.randn(channels) * 0.1
+    expected = torch.nn.functional.group_norm(x, groups, weight, bias, eps=1e-6)
+    if activation_fn == "silu":
+        expected = torch.nn.functional.silu(expected)
+
+    ctx = VaeContext(
+        device=mesh_device,
+        tp_axis=None,
+        ccl_manager=CCLManager(mesh_device, topology=ttnn.Topology.Linear),
+        h_mesh_axis=h_axis,
+        h_factor=mesh_device.shape[h_axis],
+        w_mesh_axis=w_axis,
+        w_factor=mesh_device.shape[w_axis],
+        hw_local=True,
+    )
+    norm = _VaeSpatial2dGroupNorm(groups, channels, eps=1e-6, ctx=ctx, activation_fn=activation_fn)
+    norm.load_torch_state_dict({"weight": weight, "bias": bias})
+    mesh_axes = [None, h_axis, w_axis, None]
+    out = norm.forward(tensor.from_torch(x.permute(0, 2, 3, 1), device=mesh_device, mesh_axes=mesh_axes))
+    actual = tensor.to_torch(out, mesh_axes=mesh_axes).permute(0, 3, 1, 2).float()
+
+    # bf16 x * gamma + beta gave 64 for the constant group and errors growing with |mean| / std
+    error = (actual - expected).abs()
+    constant, high_mean = error[:, :per_group].max().item(), error[:, per_group : 2 * per_group].max().item()
+    assert constant < 0.05 and high_mean < 0.05, f"max error: constant group {constant}, high-mean group {high_mean}"
+    assert_quality(expected, actual, pcc=0.9999)
 
 
 @pytest.mark.parametrize(
