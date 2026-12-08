@@ -43,7 +43,7 @@ flat: per-phase zones per call per core are exp chain ~66 us, QK ~39 us (mostly 
 PV ~11, sum ~7, max ~6.5, mask ~5, norm ~5. Next: the exact fp32 exp (~1240 cycles per tile, Refinement 2) and the
 reader feeding the first query tile of each band (Refinements 3-4).
 
-### [ ] Refinement 2 — Cheaper softmax passes
+### [x] Refinement 2 — Cheaper softmax passes
 
 **Type**: perf
 
@@ -55,6 +55,14 @@ the max instead of every element, skip the sink tile's exp on 31 masked columns,
 
 **Done when**: measured device-ns improves on the perf-focus case with PCC ≥ 0.99999 and the golden suite green; no
 regression on the guard set.
+
+**Outcome**: measured null, nothing kept. `Exp<Approx::Fast>`: 197.6 → 160.0 us but PCC 0.99978 (gate 0.99999) —
+rejected. Scale folded into the mask chain (no multiply on the 4 sink tiles per query tile): 197.6 → 194.2 us (-1.7%,
+inside the noise band) with PCC 0.9999979 / rel-RMS 0.0026 (from 0.9999980 / 0.0024) — reverted. Per-phase zones put
+the exact fp32 exp at ~66 us per call per core (72 tiles, ~1240 cycles per tile incl. the bcast sub): inherent at the
+precision contract. The masks cannot be skipped on the middle tiles without moving S into cb_sm another way (the
+add is the copy). Remaining compute headroom is the exp; the next measurable lever is the reader feeding the first
+query tile (QK zone ~39 us per call, ~30 us of it waiting for K / V / Q at startup).
 
 ### [ ] Refinement 3 — Read each kv row once per kv group
 

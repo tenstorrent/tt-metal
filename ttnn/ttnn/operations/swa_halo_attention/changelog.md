@@ -37,3 +37,13 @@
 - Golden test progress: acceptance 8/8; golden slice not re-run (same paths covered by the acceptance chunks).
 - Issues encountered: none.
 - Tests added: none (per-kernel DeviceZoneScopedN zones kept in every kernel for profiling).
+
+## Refinement 2 — Cheaper softmax passes
+- Date: 2026-12-08
+- What was done: measured two levers, kept neither. Fast exp: 160.0 us but PCC 0.99978 < 0.99999 (rejected). Scale
+  folded into the mask chain: 194.2 us vs 197.6 (-1.7%, noise) with slightly lower precision (reverted).
+- Accuracy achieved: unchanged (PCC 0.999998).
+- Golden test progress: unchanged.
+- Issues encountered: the exact fp32 exp is ~1240 cycles per tile (~66 us per call per core): inherent at HiFi4 /
+  math_approx_mode=False.
+- Tests added: none.
