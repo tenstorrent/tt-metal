@@ -395,7 +395,8 @@ present, plain exp set-up restored at 1608, NaN rows always reject.
   (2890570) as the landing rule for a sent-back check says. No test ran, so no result of the checks exists yet.
 - The whole final hand-off (status done, chat message, cells, follow-up) is in tt-project/t1511/final-handoff.json.
 - NEXT STEP (light wake, once the spill host answers or blx04's load is under 28): in this worktree run
-  `ttp checks --detach`; write $TTP_RUN_DIR/result.json as `waiting` with the `retry_when` it prints
-  (`ttp checks --result <run dir>`), `wait_kind` self, and `on_pass` = the content of
-  tt-project/t1511/final-handoff.json (plus top-level no_push, cells, cells_unrunnable, self_check, followups copied
-  from it). Nothing else is left: no device job, no push, no note to sulphur.
+  `bash tt-project/t1511/finish.sh` and stop. It starts `ttp checks --detach` and writes $TTP_RUN_DIR/result.json as
+  `waiting` on `ttp checks --result <run dir>` with `on_pass` = the final hand-off (from
+  tt-project/t1511/checks-wait-handoff.json; the same content as a plain `done` hand-off is in final-handoff.json).
+  The first try (pid 2890570) ended `dropped` by itself when the notes commit abf7fdabdb9c replaced the head it checked.
+  Nothing else is left: no device job, no push, no note to sulphur.
