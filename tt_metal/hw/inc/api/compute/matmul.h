@@ -1085,8 +1085,8 @@ ALWI void matmul_block_main_row_mop(
  * The same value in matmul_block.
  *
  * Template parameters kt_per_section and out_format (ignored outside Blackhole): the matmul_block calls per DEST section
- * and the packed output format, which pick the per row or hoisted unpack (the math forms stay main's); 0 and Invalid keep
- * the unpack main runs. The same values in matmul_block.
+ * and the packed output format, which pick the unpack and math forms (matmul_default_form); 0 and Invalid keep the
+ * forms main runs. The same values in matmul_block.
  *
  * Template parameters in1_order, in0_format, in1_format, reuse_dir, stream_z, row_end_fold, block_rt, block_ct, block_kt and
  * form_out_key (Blackhole forms, ignored elsewhere; the defaults keep main's behavior): the DEST row order of in1 32x16 tiles, the operand
@@ -1147,8 +1147,8 @@ ALWI void matmul_block_init(
         stream_z>();
     // a held operand other than main's runs main's tile form and per-row unpack with the default stream
     constexpr bool keyed = dir == 0 || dir == 3;
-    // the forms key (kt_key) keeps main's value here; form_out follows out_format, or the forced row mop form
-    constexpr std::uint32_t kt_key = 0;
+    constexpr std::uint32_t kt_key =
+        keyed ? llk_matmul_form_key<kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format, MM_THROTTLE>() : 0;
     constexpr char row_mop_form =
         keyed ? llk_matmul_row_mop_form<row_mop, kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr bool row_mop_on =
@@ -1159,8 +1159,8 @@ ALWI void matmul_block_init(
         keyed ? llk_matmul_unpack_ttsync<unpack_auto_ttsync, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr std::uint32_t stream_z_on = keyed ? stream_z : 0;
     constexpr DataFormat form_out = row_mop_form != 0 ? matmul_forced_form_key(row_mop_form)
-                                    : keyed            ? out_format
-                                                       : DataFormat::Invalid;
+                                    : keyed ? (out_format != DataFormat::Invalid ? out_format : form_out_key)
+                                            : DataFormat::Invalid;
 #endif
     LLK_SAN_FUNCTION();
 #ifndef ARCH_QUASAR
@@ -1272,8 +1272,8 @@ ALWI void matmul_block(
         stream_z>();
     // a held operand other than main's runs main's tile form and per-row unpack with the default stream
     constexpr bool keyed = dir == 0 || dir == 3;
-    // the forms key (kt_key) keeps main's value here; form_out follows out_format, or the forced row mop form
-    constexpr std::uint32_t kt_key = 0;
+    constexpr std::uint32_t kt_key =
+        keyed ? llk_matmul_form_key<kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format, MM_THROTTLE>() : 0;
     constexpr char row_mop_form =
         keyed ? llk_matmul_row_mop_form<row_mop, kt_per_section, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr bool row_mop_on =
@@ -1284,8 +1284,8 @@ ALWI void matmul_block(
         keyed ? llk_matmul_unpack_ttsync<unpack_auto_ttsync, block_rt, block_ct, block_kt, in0_format, in1_format, out_format>() : 0;
     constexpr std::uint32_t stream_z_on = keyed ? stream_z : 0;
     constexpr DataFormat form_out = row_mop_form != 0 ? matmul_forced_form_key(row_mop_form)
-                                    : keyed            ? out_format
-                                                       : DataFormat::Invalid;
+                                    : keyed ? (out_format != DataFormat::Invalid ? out_format : form_out_key)
+                                            : DataFormat::Invalid;
 #endif
     LLK_SAN_FUNCTION();
 #ifndef ARCH_QUASAR
@@ -1326,6 +1326,10 @@ ALWI void matmul_block(
  * ct_dim == 1) it writes the DEST offset once for all steps and runs one MOP per step with nothing between the runs.
  *
  * Template parameter row_mop: as at matmul_block_init (default false).
+ *
+ * On Blackhole a call without template arguments is a macro that runs each step through the matmul_block macro, so the steps
+ * carry the front-end key of the matmul_block_init macro before them; matmul_block_k<row_mop>(...) keeps the default keys and
+ * pairs with an init that passes the same template arguments.
  *
  * Return value: None
  *
@@ -1980,4 +1984,22 @@ ALWI void matmul_block_fe(
 #define MATMUL_FE_UBLOCK_10(a, b, i0, i1, d, tr, ct, rt, kt, line) \
     MATMUL_FE_UBCELL(a, b, ct, rt, kt)(line, a, b, i0, i1, d, tr, ct, rt, kt)
 #endif
+// A plain matmul_block_k call (no template arguments): its k_steps matmul_block calls through the matmul_block macro above, so each
+// step carries the kernel's forms key decision and the call site's cell as the init does. A template-qualified call
+// (matmul_block_k<row_mop>) is not a macro call and keeps the default keys.
+#define MATMUL_FE_NARG12(...) MATMUL_FE_NARG12_(__VA_ARGS__, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+#define MATMUL_FE_NARG12_(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, N, ...) N
+#define matmul_block_k(...) MATMUL_FE_CAT(MATMUL_FE_BLOCK_K_, MATMUL_FE_NARG12(__VA_ARGS__))(__VA_ARGS__)
+#define MATMUL_FE_BLOCK_K_11(a, b, i0, i1, d, tr, ct, rt, kt, k_steps, stride)                                  \
+    do {                                                                                                         \
+        for (std::uint32_t matmul_fe_k = 0; matmul_fe_k < (k_steps); matmul_fe_k++) {                            \
+            matmul_block(a, b, (i0) + matmul_fe_k, (i1) + matmul_fe_k * (stride), d, tr, ct, rt, kt);          \
+        }                                                                                                        \
+    } while (0)
+#define MATMUL_FE_BLOCK_K_12(a, b, i0, i1, d, tr, ct, rt, kt, k_steps, stride, line)                            \
+    do {                                                                                                         \
+        for (std::uint32_t matmul_fe_k = 0; matmul_fe_k < (k_steps); matmul_fe_k++) {                            \
+            matmul_block(a, b, (i0) + matmul_fe_k, (i1) + matmul_fe_k * (stride), d, tr, ct, rt, kt, line);    \
+        }                                                                                                        \
+    } while (0)
 #endif
