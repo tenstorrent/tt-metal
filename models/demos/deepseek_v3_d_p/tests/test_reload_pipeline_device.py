@@ -9,11 +9,11 @@
   runtime's placeholders are made ReplicateTensorToMesh, and dump_tensor would refuse or collapse such a tensor).
 * The in-memory hand-off (HostBoundaries) carries a device-made fp8 record holding subnormal bytes unchanged, and
   the dump refuses that record.
-* The stage teardown (AdapterStageBuilder, which every test builder subclasses, overriding only construct): a build
-  of real ML4 MoE layers from the cache and its teardown return DRAM to the pre-build view.
-* I1 / E1 (needs the runtime's boundary tails as a list, tt_metal_tracker-5nmd.2.7; skipped before it merges): a
-  reduced synthetic stack run through the reload driver split into stages equals the undivided stack bit for bit,
-  and every stage's teardown returns DRAM to its pre-build state.
+* The stage teardown (AdapterStageBuilder, the production builder; the synthetic one subclasses it, overriding only
+  construct): a build of real ML4 MoE layers from the cache and its teardown return DRAM to the pre-build view.
+* I1 / E1: a reduced synthetic stack (KV sharing across the cuts, test_kv_sharing_pipeline's) run through the
+  reload driver split into stages, boundaries in memory, equals the undivided stack bit for bit, and every stage's
+  teardown returns DRAM to its pre-build state. (In memory: the scaled-FP8 KV record may hold bytes the dump refuses.)
 """
 
 from __future__ import annotations
@@ -293,32 +293,21 @@ def _assert_no_leak(views, stages: int):
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 tray half")
 @pytest.mark.timeout(0)
 def test_stage_teardown_returns_dram(monkeypatch, tmp_path, mesh_device, device_params):
-    """AdapterStageBuilder's build (build_runtime from the real ML4 cache, compile) and teardown, the path every
-    reload stage takes, over three stages (MoE layers 1, 2, then 1 again): each teardown leaves the DRAM view it
-    found before the build, up to TEARDOWN_RESIDUE_BOUND (the measured per-build residue is logged). Only ``construct`` is the test's: the KV caches come from GLM-5.3's DSA constructor, as
-    in the capacity probe, until the ML4 adapter allocates its own (tt_metal_tracker-5nmd.2.7)."""
+    """AdapterStageBuilder as a reload run uses it (build_runtime from the real ML4 cache, the adapter's DSA KV
+    caches, compile, then teardown), over three stages (MoE layers 1, 2, then 1 again): each teardown leaves the DRAM
+    view it found before the build, up to TEARDOWN_RESIDUE_BOUND (the measured per-build residue is logged)."""
     import os
 
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
 
     root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
     if not root:
         pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of the prepared Mistral Large 4 cache")
-    monkeypatch.setattr(mistral_large_4, "PENDING_FEATURES", ())
     linked = _linked_ml4_cache(monkeypatch, tmp_path, root)
     monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_PROMPT_WINDOW))
     adapter = MistralLarge4Adapter()
-
-    class Builder(R.AdapterStageBuilder):
-        def construct(self, params):
-            runtime = self.adapter.build_runtime(mesh_device=self.mesh_device, hf_config=self.hf_config, params=params)
-            kv = GLM53Adapter().allocate_kv_cache(mesh_device=self.mesh_device, hf_config=self.hf_config, params=params)
-            return runtime, kv
-
     views = []
-    builder = Builder(
+    builder = R.AdapterStageBuilder(
         adapter,
         mesh_device,
         adapter.load_hf_config(),
@@ -354,17 +343,17 @@ def test_reload_split_matches_undivided(mesh_device, device_params, tmp_path):
         for u in range(2)
     }
 
-    def run(counts, root):
+    def run(counts):
         stages, first = [], 0
         for i, n in enumerate(counts):
             stages.append(R.StageSpec(i, first, n))
             first += n
-        pipe = R.ReloadPipeline(builder, stages, R.DiskBoundaries(root))
+        pipe = R.ReloadPipeline(builder, stages, R.HostBoundaries())
         pipe.run_pass(0, FORWARDS, ids)
         return [pipe.final_hidden(0, f) for f in range(len(FORWARDS))]
 
-    whole = run([NUM_LAYERS], tmp_path / "whole")
-    split = run(SPLIT, tmp_path / "split")
+    whole = run([NUM_LAYERS])
+    split = run(SPLIT)
     for f, (a, b) in enumerate(zip(whole, split)):
         for c, (x, y) in enumerate(zip(_per_chip_torch(a.activation), _per_chip_torch(b.activation))):
             assert torch.equal(_bits(x), _bits(y)), f"forward {f} chip {c}: split != undivided"
