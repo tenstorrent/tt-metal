@@ -11,13 +11,13 @@ Dense FFN (TtFfn, as TtPrefillBlock builds it for ML4: fused TP collectives, bfl
   * synthetic weights at the model's shape, one chunk's rows and four chunks' (a packed forward), vs ``ml4_dense_ffn``;
   * real layer-0 weights from the .2.4 TTNN cache, teacher-forced: the trace's layer-0 input, the oracle's attention
     half (the full layer-0 block cannot start yet, .2.21), then the device FFN half vs the oracle's FFN and, with the
-    oracle's residual, vs the trace's layer-0 output. The oracle half is cached on the host
-    (``test_layer0_reference_reproduces_the_trace`` fills the cache; run it on a mock cluster before the device test).
+    oracle's residual, vs the trace's layer-0 output. The oracle half is recomputed on the host by every test that
+    needs it (about 5 s), so it always reflects the current oracle and checkpoint.
 
 Soft cap: the host tail (``execute_tail_host``) on hand values and on the trace; the device LM head (TtLMHead, the
 model's vocab 204800 column-parallel on the 4x4 ring, the checkpoint's weight) on the trace's last-layer hidden
 states. Top-1 does not depend on the cap (tanh is monotonic), so the gate is the error of the log-probabilities at the
-trace's top-100 tokens. The mutation (no cap) must fail it: measured on the host, 16 nats mean error against 0.05.
+trace's top-100 tokens. The mutation (no cap) must fail it: 16-30 nats mean error, against 0.016-0.05 on the host and 0.11 on the device.
 """
 
 from __future__ import annotations
@@ -75,7 +75,8 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
 )
 
 # Gates (proposed by the implementer from the measurements in the work notes; the owner decides).
-# Mean |log p - log p_trace| over the trace's top-100 tokens: host fp32 tail 0.050, no cap 16.1.
+# Mean |log p - log p_trace| over the trace's top-100 tokens: device 0.114 on 32 steps (host 0.054 on the same steps,
+# 0.016-0.050 on 8), no cap 16.1 (host, 8 steps) and 29.9 (device, 32 steps).
 LOGPROB_MEAN_ERROR_GATE = 0.15
 # Top-1 agreement with the trace over the checked rows (the cap does not move it).
 TOP1_AGREEMENT_GATE = 0.9
@@ -107,9 +108,10 @@ def _topk_hidden_rows(reader, steps: int) -> list[int]:
 
 
 def _final_norm(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """HF's RMSNorm in fp32."""
-    x = hidden.float()
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + CONFIG.rms_norm_eps) * weight.float()
+    """The model's final norm in fp32, by the oracle."""
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.attention import rms_norm
+
+    return rms_norm(hidden.float(), weight.float(), CONFIG.rms_norm_eps)
 
 
 def _logprob_error(logits: torch.Tensor, reader, steps: int) -> tuple[float, float, float]:
@@ -238,10 +240,13 @@ def test_ml4_lm_head_softcap_vs_trace(mesh_device, device_params):
     capped, uncapped = (_logprob_error(x, reader, steps) for x in (capped_logits, uncapped_logits))
     # The cap op alone: the device's capped logits against the host cap of the device's own uncapped logits.
     cap = CONFIG.final_logit_softcapping
-    cap_op_error = (capped_logits - torch.tanh(uncapped_logits / cap) * cap).abs().max().item()
+    exact_cap = torch.tanh(uncapped_logits / cap) * cap
+    cap_op_error = (capped_logits - exact_cap).abs().max().item()
+    # The device matmul with an exact cap: capped minus this is the cap op's share of the error against the trace.
+    matmul_floor = _logprob_error(exact_cap, reader, steps)
     logger.info(
         f"device LM head: capped mean/max |dlogp| top1 {capped}; uncapped {uncapped}; "
-        f"softcap op max |error| {cap_op_error:.4f}"
+        f"device matmul + exact cap {matmul_floor}; softcap op max |error| {cap_op_error:.4f}"
     )
     assert capped[0] <= LOGPROB_MEAN_ERROR_GATE and capped[2] >= TOP1_AGREEMENT_GATE, capped
     assert uncapped[0] > LOGPROB_MEAN_ERROR_GATE, f"the uncapped mutation passed the gate: {uncapped}"
@@ -317,15 +322,11 @@ def test_ml4_dense_ffn_synthetic(mesh_device, device_params, chunks):
 def _layer0_reference() -> dict[str, torch.Tensor]:
     """The trace's first LAYER0_TOKENS layer-0 inputs through the oracle's attention half (real layer-0 weights,
     fp32): ``h_mid`` (input + attention), ``ffn_in`` (post-attention norm), ``ffn_out`` (the oracle's dense FFN) and
-    the trace's ``layer_out``, each [tokens, hidden]. Cached under the adapter's host-reference cache directory."""
+    the trace's ``layer_out``, each [tokens, hidden]. Not cached: a cache keyed by less than the oracle's code and
+    the checkpoint could serve a stale reference, and the recompute takes about 5 s."""
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import ML4Dims, ml4_attention, ml4_dense_ffn
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4.attention import rms_norm
 
-    cache_dir = Path(os.environ.get(ADAPTER.ref_cache_env, "/tmp/mistral_large_4_host_ref_cache"))
-    path = cache_dir / f"layer0_ffn_{TRACE_DIR.name}_{LAYER0_TOKENS}.pt"
-    if path.exists():
-        logger.info(f"layer-0 reference from {path}")
-        return torch.load(path, weights_only=True)
     logger.info(f"computing the layer-0 reference over {LAYER0_TOKENS} tokens (CPU, fp32)")
     reader, ckpt = _trace(), _checkpoint()
     dims = ML4Dims.from_hf_attr_config(CONFIG)
@@ -340,22 +341,18 @@ def _layer0_reference() -> dict[str, torch.Tensor]:
     )
     h_mid = x + attention.output
     ffn_in = rms_norm(h_mid, weights["post_attention_layernorm"].float(), dims.rms_norm_eps)
-    reference = {
+    return {
         "h_mid": h_mid[0],
         "ffn_in": ffn_in[0],
         "ffn_out": ml4_dense_ffn(weights["ffn"], ffn_in)[0],
         "layer_out": reader.get_decoder_output(0, rows=slice(0, LAYER0_TOKENS)).float(),
     }
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(reference, path)
-    logger.info(f"layer-0 reference saved to {path}")
-    return reference
 
 
 @needs_checkpoint
 @needs_trace
 def test_layer0_reference_reproduces_the_trace():
-    """Host-only (fills the reference cache the device test reads): the oracle's layer 0 on the trace's input
+    """Host-only: the oracle's layer 0 on the trace's input
     reproduces the trace's layer-0 output, so the reconstructed FFN input is the trace's."""
     ref = _layer0_reference()
     pcc = _pcc(ref["h_mid"] + ref["ffn_out"], ref["layer_out"])
