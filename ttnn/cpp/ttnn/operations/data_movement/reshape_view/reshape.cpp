@@ -36,6 +36,7 @@
 
 #include "reshape.hpp"
 #include "reshape_common.hpp"
+#include "reshape_host_retile.hpp"
 #include "device/reshape_device_operation.hpp"
 #include "reshape_force.hpp"
 #include "codegen/reshape_codegen_device_operation.hpp"
@@ -609,34 +610,6 @@ ttnn::Tensor reshape_tiled(
 namespace ttnn::operations::data_movement::detail {
 namespace {
 
-// A host TILE buffer is stored in tile order, so giving it a new shape is a reshape only when the tiles keep
-// their order: the this_is_view conditions minus the memory-config clauses, since a host tensor has no
-// placement. The input must also have the standard tile padding for its shape: with a caller-chosen padded
-// shape, the buffer holds more tiles than the new shape's spec describes. An ND-only readback is never kept as a
-// view: the host view of an ND-sharded tensor takes no change of padded shape. Otherwise the data goes through
-// row-major on the host and is tiled again with the input's dtype and tile shape. Block and MX formats have no
-// row-major form, so that copy is FLOAT32.
-bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
-    const auto& tensor_shape = tensor.logical_shape();
-    // Only the padding matters here, so an interleaved config: a shard spec the tensor inherited may not fit the
-    // standard padded shape and would make the spec throw.
-    const tt::tt_metal::TensorSpec standard_spec(
-        tensor_shape,
-        tt::tt_metal::TensorLayout(
-            tensor.dtype(),
-            tt::tt_metal::PageConfig(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile()),
-            tt::tt_metal::MemoryConfig(tensor.memory_config().buffer_type())));
-    const uint32_t tile_height = tensor.tensor_spec().tile().get_height();
-    const uint32_t shape_last_dim = logical_shape.rank() >= 1 ? logical_shape[-1] : 1;
-    const uint32_t tensor_shape_last_dim = tensor_shape.rank() >= 1 ? tensor_shape[-1] : 1;
-    const uint32_t shape_second_last_dim = logical_shape.rank() >= 2 ? logical_shape[-2] : 1;
-    const uint32_t tensor_shape_second_last_dim = tensor_shape.rank() >= 2 ? tensor_shape[-2] : 1;
-    return !is_nd_sharded_memory_config(tensor.memory_config()) &&
-           tensor.padded_shape() == standard_spec.padded_shape() && tensor_shape_last_dim == shape_last_dim &&
-           (tensor_shape_second_last_dim == shape_second_last_dim ||
-            (shape_second_last_dim % tile_height == 0 && tensor_shape_second_last_dim % tile_height == 0));
-}
-
 bool is_packed_block_format(tt::tt_metal::DataType dtype) {
     return tt::tt_metal::is_block_float(dtype) || tt::tt_metal::is_mx(dtype);
 }
@@ -693,10 +666,29 @@ ttnn::Tensor host_tensor_to_spec(
     }
 }
 
-// fill is the value for the new shape's tile padding (see the call site); without it the padding is 0. A host
-// readback keeps its device memory config, whose shard spec is sized for the old shape. So the row-major copy is
-// interleaved, and a sharded output gets a shard spec derived for the new shape, as the device reshape derives an
-// inherited one.
+}  // namespace
+
+bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
+    const auto& tensor_shape = tensor.logical_shape();
+    // Only the padding matters here, so an interleaved config: a shard spec the tensor inherited may not fit the
+    // standard padded shape and would make the spec throw.
+    const tt::tt_metal::TensorSpec standard_spec(
+        tensor_shape,
+        tt::tt_metal::TensorLayout(
+            tensor.dtype(),
+            tt::tt_metal::PageConfig(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile()),
+            tt::tt_metal::MemoryConfig(tensor.memory_config().buffer_type())));
+    const uint32_t tile_height = tensor.tensor_spec().tile().get_height();
+    const uint32_t shape_last_dim = logical_shape.rank() >= 1 ? logical_shape[-1] : 1;
+    const uint32_t tensor_shape_last_dim = tensor_shape.rank() >= 1 ? tensor_shape[-1] : 1;
+    const uint32_t shape_second_last_dim = logical_shape.rank() >= 2 ? logical_shape[-2] : 1;
+    const uint32_t tensor_shape_second_last_dim = tensor_shape.rank() >= 2 ? tensor_shape[-2] : 1;
+    return !is_nd_sharded_memory_config(tensor.memory_config()) &&
+           tensor.padded_shape() == standard_spec.padded_shape() && tensor_shape_last_dim == shape_last_dim &&
+           (tensor_shape_second_last_dim == shape_second_last_dim ||
+            (shape_second_last_dim % tile_height == 0 && tensor_shape_second_last_dim % tile_height == 0));
+}
+
 ttnn::Tensor retile_host_tensor(
     const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, std::optional<float> fill) {
     using tt::tt_metal::DataType;
@@ -723,6 +715,8 @@ ttnn::Tensor retile_host_tensor(
     return host_tensor_to_spec(
         reshaped, TensorSpec(logical_shape, TensorLayout(dtype, tile_page, output_mem_config)), fill);
 }
+
+namespace {
 
 enum class ReshapeImpl { ROUTED, NATIVE, CODEGEN };
 
