@@ -459,7 +459,9 @@ inline void pack_init_apply(
  * Used to switch the packer to a new data format without a full HW re-configure.
  *
  * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
- * @tparam skip: Reserved for the reconfigure skip masks of a later form; forwarded unread here, 0 does every write.
+ * @tparam skip: Bit mask of the reconfigure writes the caller proves constant (LLK_PACK_RECONFIG_SKIP_*). LLK_PACK_RECONFIG_SKIP_ALL makes
+ *         the call a no-op (no drain, no config writes, no state store). Precondition: the formats are uniform kernel wide and no other
+ *         writer of those fields runs (see llk_pack_mask_ok in the metal pack API).
  * @tparam inl: True keeps the reconfigure inline at the call site instead of the out-of-line copy.
  * @tparam size: LLK_SIZE_MODE, the smaller reconfigure (main's dest_rd_ctrl branches and strides).
  * @param pack_src_format: Source (dest register) data format.
@@ -480,6 +482,17 @@ inline void _llk_pack_reconfig_data_format_(
     const bool partial_face        = false)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    if constexpr (skip & LLK_PACK_RECONFIG_SKIP_ALL)
+    {
+        // Nothing is written, but _llk_pack_block_ is asserted against the output now current.
+        LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
+        LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
+        LLK_ASSERT(
+            is_pack_reads_per_xy_plane(1),
+            "_llk_pack_reconfig_data_format_: pack_reads_per_xy_plane counter must be 1 before packer reconfig "
+            "(invariant violated; reduce mask should have been cleared via _llk_pack_reduce_mask_clear_).");
+        return;
+    }
 
     reconfig_packer_data_format_and_state<is_fp32_dest_acc_en, skip, inl, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
 }
