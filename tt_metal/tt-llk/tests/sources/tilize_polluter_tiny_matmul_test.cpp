@@ -185,16 +185,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     static constexpr bool TILIZE   = true;
 
     // ---- Run 0: pack the (discarded) regular tilize result to scratch ----
-    int run = 0;
+    int run                                              = 0;
+    constexpr ckernel::TensorShape polluter_tensor_shape = ckernel::make_tensor_shape_from_legacy(POLLUTER_FACE_R_DIM, POLLUTER_NUM_FACES);
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>>(
-        formats_array[run].pack_src,
-        formats_array[run].pack_dst,
-        POLLUTER_FACE_R_DIM * TILE_C_DIM * POLLUTER_NUM_FACES /* tile_size */,
-        POLLUTER_FACE_R_DIM,
-        TILE_C_DIM,
-        POLLUTER_NUM_FACES);
+        formats_array[run].pack_src, formats_array[run].pack_dst, POLLUTER_FACE_R_DIM * TILE_C_DIM * POLLUTER_NUM_FACES /* tile_size */, polluter_tensor_shape);
     _llk_pack_init_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
-        formats_array[run].pack_dst, POLLUTER_FACE_R_DIM, TILE_C_DIM, POLLUTER_NUM_FACES);
+        formats_array[run].pack_dst, polluter_tensor_shape);
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>();
 
     _llk_packer_wait_for_math_done_();
@@ -210,12 +206,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[run].pack_src,
         formats_array[run].pack_dst,
         params.TILE_SIZE_PACK,
-        params.in0_tile_r_dim < FACE_R_DIM ? params.in0_tile_r_dim : FACE_R_DIM,
-        TILE_C_DIM,
-        params.num_faces,
+        ckernel::make_tensor_shape_from_legacy(params.in0_tile_r_dim < FACE_R_DIM ? params.in0_tile_r_dim : FACE_R_DIM, params.num_faces),
         params.PARTIAL_FACE_PACK);
     _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
-        formats_array[run].pack_dst, params.in0_tile_r_dim < FACE_R_DIM ? params.in0_tile_r_dim : FACE_R_DIM, TILE_C_DIM, params.num_faces);
+        formats_array[run].pack_dst,
+        ckernel::make_tensor_shape_from_legacy(params.in0_tile_r_dim < FACE_R_DIM ? params.in0_tile_r_dim : FACE_R_DIM, params.num_faces));
     // NOTE: do NOT re-run `_llk_pack_dest_init_` here. In a two-run SyncHalf kernel the
     // dest-bank counter is initialised once (run-0); re-initialising it in run-1 resets
     // the counter to bank-0 while the math side has already toggled to bank-1, so the
