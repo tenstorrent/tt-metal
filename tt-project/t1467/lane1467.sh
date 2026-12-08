@@ -38,7 +38,9 @@ rows() { [ -e $D/rows-posted ] || bash $E/rows1467.sh $BOX "$1" "$2" $D "$3" >> 
 RCA=none
 if waitgate; then
   log "A: one Flash job"
-  CHAIN1467_MAX=$(($(cat $D/n 2> /dev/null || echo 0) + 1)) bash $E/chain1467.sh >> $D/lane.log 2>&1
+  # LANE1467_ADOPT=TAG: the Flash job TAG is already in the broker (its watcher left it): watch it, send no other
+  M=$(($(cat $D/n 2> /dev/null || echo 0) + 1)); [ -z "${LANE1467_ADOPT:-}" ] || M=$((M - 1))
+  CHAIN1467_ADOPT=${LANE1467_ADOPT:-} CHAIN1467_MAX=$M bash $E/chain1467.sh >> $D/lane.log 2>&1
   F=$(ls -t $D/fl*.log 2> /dev/null | head -n 1); TAG=$(basename "${F:-none}" .log); RCA=$(jobrc "${F:-/dev/null}"); RCA=${RCA:-none}
   log "A: job $TAG rc $RCA; chain: $(head -c 200 $D/state 2> /dev/null)"
   case $RCA in 0|7) rows $TAG $RCA "a HyperFlow Flash clip" ;; esac

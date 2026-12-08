@@ -56,9 +56,10 @@ while :; do
   r=$(rsh "cat $D/rc 2> /dev/null; echo; tt-device-mcp status -j $ID 2>&1 | grep -E '^(Status|Exit):'" 2> /dev/null) || continue
   c=$(echo "$r" | head -n 1 | tr -cd '0-9' | head -c 3)
   [ -n "$c" ] && { rc=$c; break; }
-  st=$(echo "$r" | sed -n 's/^Status: *//p' | head -n 1 | tr -d ' ')
+  # the broker's line may carry a suffix ("Status:  running  [PREEMPTABLE 10min]"): the first word is the state
+  st=$(echo "$r" | sed -n 's/^Status: *\([A-Za-z_-]*\).*/\1/p' | head -n 1 | tr 'A-Z' 'a-z')
   case $st in
-    queued | running | '') gone=0 ;;
+    queued | running | pending | waiting | starting | '') gone=0 ;;
     *)
       gone=$((gone + 1))
       if [ $gone -ge 2 ]; then

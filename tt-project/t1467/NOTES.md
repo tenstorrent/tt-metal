@@ -1,4 +1,4 @@
-# Task 1467: Beanfield device lane through tt-buddy's broker (state at 05:45 PST 12-08, run 5610)
+# Task 1467: Beanfield device lane through tt-buddy's broker (state at 05:48 PST 12-08, run 5610)
 
 ## Where it stands
 - Step 1 (release): DONE 17:34:46 PST 12-07. Our direct claim on yyz2-d35u08 was handed back (reply note
@@ -12,9 +12,10 @@
   sha256 (DONE flash ref2va_bf16 at 05:37 PST), tasks/t1467/flash.sh and bin/job1467.sh on the box.
 - CPU preflight on the box passed 05:33 PST: `bash -n` of both scripts, `holders: none`, and
   `pytest --collect-only -k test_t1205` in the job's environment collected 1 test (test_t1205[blackhole-4x8]).
-- Step 3 and 4 RUN DETACHED since 05:41 PST 12-08: `tt-project/t1467/lane1467.sh` (ttp detach lane1467 of run 5610,
-  CHAIN1467_LAST=1796742900 = 07:15 PST 12-08, BOX1467=yyz2-d35u08). It does: A one Flash job (first tag fl1t0541),
-  then `rows1467.sh` posts `ROWS lane beanfield broker` (2 parts) by itself once a job ended with rc 0 or 7;
+- Step 3 and 4 RUN DETACHED: `tt-project/t1467/lane1467.sh` (now `ttp detach lane1467b` of run 5610, started
+  05:46 PST 12-08 with LANE1467_ADOPT=fl1t0541, CHAIN1467_LAST=1796742900 = 07:15 PST 12-08, BOX1467=yyz2-d35u08).
+  It does: A watch the Flash job fl1t0541 (broker job 025, started on the chips 05:41:46 PST, ends by itself by
+  05:51 PST), then `rows1467.sh` posts `ROWS lane beanfield broker` (2 parts) once a job ended with rc 0 or 7;
   B the spec's ErosMax twin (`clip` job, plan ex4fl-10-f4-eu-s44, up to 3 jobs), fetch1467.sh and cmp1452.py rows
   against /home/smarton/fasth3/data/t1452/twin.npz; C the Flash twin to its end (chain1467.sh, 5 jobs in all).
   It waits on the owners' files between steps (Quad's row at 05:38 PST: free until Quad's task at 06:04 PST).
@@ -22,6 +23,17 @@
   <tag>.log per job, rows-1.txt, rows-2.txt, rows-posted, eros/srv-ex4fl-10-f4-eu-s44.{npz,json}, eros/pair.jpg,
   twin-eros.txt, fetch-eros.log, state and fetch.log (the Flash chain, with its TWIN line).
   Wake probe: `bash tt-project/t1467/wait1467b.sh` (exit 0 once lane-state is there or the driver is gone).
+- What went wrong at 05:42 PST (first driver, `ttp detach lane1467`): run1467.sh read the broker's line
+  `Status:  running  [PREEMPTABLE 10min]` as an unknown state and gave up with rc 98 after 40 s, while broker job
+  025 kept running. The driver took that as a failed job, posted no ROWS note, and queued a second job behind it
+  (clip e1t0542, broker job 026, start limit 120 s). I stopped the driver by its pid at 05:43 PST and wrote
+  $T/jobs/_run/e1t0542/cancel at 05:45 PST: job 026 ends itself with code 75 when the broker starts it and opens
+  no chip. Fixed: run1467.sh takes the first word of the Status line; chain1467.sh has CHAIN1467_ADOPT=TAG and
+  lane1467.sh LANE1467_ADOPT=TAG (watch a job that is already in the broker, send nothing new). The first log is
+  kept as chain/fl1t0541.first.
+- Known gap: `job1467.sh holders` printed `holders: none` at 05:42 PST while job 025 of ours ran (it had not opened
+  the chips yet). What keeps two jobs of ours apart is the exclusive `ttp lock BOX` held by run1467.sh until the
+  job's rc is read; with the parse fixed that holds again.
 
 ## Exact next step (the wake after the driver ended)
 1. `cat /home/smarton/fasth3/data/t1467/chain/lane-state; tail -n 30 .../lane.log | cut -c1-300`.
