@@ -366,19 +366,24 @@ def _direct_q_only_config():
     return config
 
 
-@pytest.mark.parametrize(
-    "layer_idx, edit, item",
-    [
-        # Layer 39 reads layer 35's KV; marked as a RoPE layer here so only that refusal is left.
-        (39, lambda c: setattr(c, "no_rope_layers", [1] * MistralLarge4Config.NUM_LAYERS), "5nmd.2.7"),
-    ],
-    ids=["kv_shared_layer"],
-)
-def test_tt_mla_refuses_each_pending_feature(expect_error, layer_idx, edit, item):
+def test_tt_mla_builds_a_kv_sharing_layer_and_refuses_what_it_cannot_share(expect_error):
+    """Layer 39 attends to layer 35's KV (tt/mla/kv_sharing.py): accepted as a dense direct-Q NoPE layer; refused
+    when the config also merges q_a with a kv_a it does not have."""
     config = _direct_q_only_config()
-    edit(config)
-    with expect_error(NotImplementedError, item):
-        ttMLA.check_supported(config, layer_idx, has_indexer=False, tp_factor=4)
+    assert config.kv_source_layers[39] == 35
+    ttMLA.check_supported(config, 39, has_indexer=False, tp_factor=4)
+    config.mla_merge_qkv_a = True
+    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
+        ttMLA.check_supported(config, 39, has_indexer=False, tp_factor=4)
+
+
+def test_tt_mla_refuses_a_per_layer_nope_layer_with_a_q_latent(expect_error):
+    # pad_nope_layer_weights pads the direct-Q q_proj only: a q latent's q_b_proj would stay 128 wide per head.
+    config = _direct_q_only_config()
+    config.q_lora_rank = 2048
+    with expect_error(ValueError, "a per-layer NoPE layer \\(no_rope_layers\\) needs direct Q"):
+        ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
+    ttMLA.check_supported(config, 2, has_indexer=True, tp_factor=4)  # a RoPE layer of the same config
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -418,13 +423,9 @@ def test_tt_mla_layer_config_leaves_models_without_a_schedule_alone():
 def test_tt_mla_accepts_a_dense_nope_layer_and_refuses_its_indexer(expect_error):
     config = _direct_q_only_config()
     ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
-    with expect_error(NotImplementedError, "5nmd.2.9"):
-        ttMLA.check_supported(config, 3, has_indexer=True, tp_factor=4)
-    # With a q latent (so direct Q's own indexer refusal is out of the way) the NoPE layer's indexer is still refused.
-    config.q_lora_rank = 2048
+    # The NoPE refusal comes before direct Q's own indexer refusal.
     with expect_error(NotImplementedError, "NoPE layer \\(no_rope_layers\\) with a DSA indexer"):
         ttMLA.check_supported(config, 3, has_indexer=True, tp_factor=4)
-    ttMLA.check_supported(config, 2, has_indexer=True, tp_factor=4)  # a RoPE layer of the same config
 
 
 def test_tt_mla_refuses_both_nope_layouts_at_once(expect_error):
@@ -448,12 +449,12 @@ def test_tt_mla_accepts_a_dense_direct_q_layer_and_refuses_what_direct_q_cannot_
 
 def test_tt_mla_constructor_refuses_a_layer_of_the_model_config_it_cannot_build(expect_error):
     """The check is in the constructor and the cache build, before either touches a device: the model config
-    builds no KV-sharing layer (layer 39 reads layer 35's KV)."""
+    builds no NoPE layer with an indexer (layer 39, a NoPE layer that also reads layer 35's KV)."""
     mesh = types.SimpleNamespace(shape=(4, 4), arch=lambda: None)
-    with expect_error(NotImplementedError, "5nmd.2.7"):
-        ttMLA(mistral_large_4_hf_config(), {}, mesh, layer_idx=39, has_indexer=False)
-    with expect_error(NotImplementedError, "5nmd.2.7"):
-        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, mistral_large_4_hf_config(), 39, 2560, has_indexer=False)
+    with expect_error(NotImplementedError, "5nmd.2.9"):
+        ttMLA(mistral_large_4_hf_config(), {}, mesh, layer_idx=39, has_indexer=True)
+    with expect_error(NotImplementedError, "5nmd.2.9"):
+        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, mistral_large_4_hf_config(), 39, 2560, has_indexer=True)
 
 
 def test_tt_mla_accepts_the_model_config_dense_layers_and_keeps_ssmax_on_direct_q(expect_error):
