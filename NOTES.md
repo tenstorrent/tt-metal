@@ -553,3 +553,16 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   off `waiting` (light) on `push-probe1488.sh` with after1488.sh as its on_pass_cmd, so this runs model-free. Its
   exit 3 (the push did not land, or the tip moved and product code under the landed commit differs from
   bb3645e89ac9): a standard run reads the push log; a moved tip is told to the coordinator, not chased.
+
+## Run 5701, end (11:35 EST 12-08): the 15 s first + last cell is landed, the task's hand-off is `done`
+- `ttp push` landed bb3645e89ac9773ff63a0e497a75f1374f98d0e2 on ltx-rt at 11:22 EST with no rebase (the device-tested
+  head itself; 4 checks on yyz2-d26u02). after1488.sh ran by hand in this run (exit 0): landed note, the note to
+  sulphur (queued as 58c1cfdbdff77ff7), the o569 and o600 receipts, the done hand-off in runs/5701/result.json.
+- The hook then refused the hand-off: the spec's cells line has `floor-15s-text`. Added by hand, and to after1488.sh
+  (root commit 64e856d58f79).
+- Open, as a `continue:` follow-up in the hand-off: 15 s from text. Task 1474's rows: 28.08 -> 26.63 s a call, every
+  picture line holds (hitch 1.835 / 1.789, background ratio 1.054). Not on: preset rung 111616 also serves 15 s first
+  keyframe, which misses flicker and fur at frame 120 with the floor, and the block size is baked into a rung's
+  trace. It needs the rung split by request kind (a second trace, or a Flash-only rung for text requests), its own
+  rule addendum before clips, CPU tests, one 600 s blx04 job per arm block, review, its own push and sulphur note.
+- Nothing of this task runs: no detached job, no broker job, no push.
