@@ -49,7 +49,8 @@ def _parse(value):
 
 
 def _is_file(path):
-    return bool(path) and bool(os.path.splitext(path)[1])
+    """A file (fetched alone), not a directory: a path with a file suffix, or the SHA256SUMS file (no suffix)."""
+    return path == SUMS_FILE or (bool(path) and bool(os.path.splitext(path)[1]))
 
 
 def _download_command(repo, revision, path):
