@@ -260,45 +260,134 @@ def _synthetic_builder(mesh_device, device_params, views):
         _DenseGLM53Config,
         state_dict,
         per_axis_topology(device_params["fabric_config"]),
-        lambda what, v: views.append((what, v)),
+        _dram_recorder(mesh_device, views),
     )
     return builder, config
 
 
-# DRAM a bank a stage's build and teardown leave allocated: state held outside the stage, left by every build
-# (rebuilding the same stage leaves the same bytes again) and growing with its layers (proposed work item). Measured
-# (dev15-dev19, B a bank): 177,664 for one ML4 MoE layer, 529,472 for two; 24-33 KB for a synthetic stage; plus
-# 1.6-2.5 MB more on the first build on a freshly opened mesh. Allowed: the first-build term once, then a per-layer
-# rate above the measured one (264,736 B a layer at most).
+# DRAM a bank a stage's build and teardown leave allocated beyond the mesh's TT_CCL (per-mesh, shared by design;
+# sparse MLA's KV-prefix gather scratch alone is 105 MiB a bank at the 1M window, allocated by the first stage and
+# reused by the next): state held outside the stage, left by every build (rebuilding the same stage leaves the same
+# bytes again) and growing with its layers (proposed work item). Measured with TT_CCL included (dev15-dev20, B a
+# bank): 177,664 for one ML4 MoE layer, 529,472 for two; 24-33 KB for a synthetic stage; plus 1.6-2.5 MB more on the
+# first build on a freshly opened mesh. Allowed: the first-build term once, then a per-layer rate above the measured
+# one (264,736 B a layer at most).
 RESIDUE_PER_LAYER = 384 * 2**10
 RESIDUE_FIRST_BUILD = 3 * 2**20
 
 
+def _tt_ccl_dram_per_bank(mesh_device) -> int:
+    """DRAM a bank held by the mesh's TT_CCL (tt_ccl.get_tt_ccl, cached per mesh and shared by every runtime built
+    on it by design): its persistent buffers, e.g. sparse MLA's window-sized KV-prefix gather scratch, which a stage
+    allocates on first use and a later stage with the same window reuses."""
+    from models.demos.deepseek_v3_d_p.tt import tt_ccl
+
+    ccl = tt_ccl._tt_ccl_cache.get(mesh_device.id())
+    if ccl is None:
+        return 0
+    held, stack, seen = set(), [vars(ccl)], set()
+    while stack:
+        o = stack.pop()
+        if id(o) in seen:
+            continue
+        seen.add(id(o))
+        if isinstance(o, ttnn.Tensor):
+            if o.storage_type() == ttnn.StorageType.DEVICE and o.is_allocated():
+                held.add(o.buffer_address())
+        elif isinstance(o, dict):
+            stack.extend(o.values())
+        elif isinstance(o, (list, tuple, set)):
+            stack.extend(o)
+    return sum(
+        b.max_size_per_bank
+        for b in ttnn._ttnn.reports.get_buffers(mesh_device)
+        if b.buffer_type == ttnn.BufferType.DRAM and b.address in held
+    )
+
+
+def _dram_recorder(mesh_device, views: list):
+    """AdapterStageBuilder's dram_log for the tests: the DRAM view plus what the mesh's TT_CCL holds of it."""
+
+    def record(what, view):
+        views.append((what, {**view, "tt_ccl_per_bank": _tt_ccl_dram_per_bank(mesh_device)}))
+
+    return record
+
+
 def _teardown_residues(views, layer_counts: list) -> list:
-    """Per stage build in ``views`` (AdapterStageBuilder's dram_log, in order): the residue its teardown left, the
-    allowance for its layers, and the DRAM a bank its KV caches held (the view after them less the view after the
-    runtime). Logged."""
+    """Per stage build in ``views`` (_dram_recorder's, in order): the residue its teardown left beyond what the
+    mesh's TT_CCL grew by (per-mesh state a later stage reuses, logged as tt_ccl_growth), the allowance for its
+    layers, and the DRAM a bank its KV caches held (the view after them less the view after the runtime). Logged."""
     labels = [w.split(" ", 2)[2] for w, _ in views]
     builds = len(layer_counts)
     assert labels == ["before build", "runtime", "kv caches", "built", "torn down"] * builds, labels
     rows = []
     for b, layers in enumerate(layer_counts):
-        before, runtime, kv, _, after = (v["allocated_per_bank"] for _, v in views[5 * b : 5 * b + 5])
+        stage_views = [v for _, v in views[5 * b : 5 * b + 5]]
+        before, runtime, kv, _, after = (v["allocated_per_bank"] for v in stage_views)
+        tt_ccl_growth = stage_views[4]["tt_ccl_per_bank"] - stage_views[0]["tt_ccl_per_bank"]
         rows.append(
             {
                 "layers": layers,
-                "residue": after - before,
+                "residue": after - before - tt_ccl_growth,
+                "tt_ccl_growth": tt_ccl_growth,
                 "allowance": (RESIDUE_FIRST_BUILD if b == 0 else 0) + RESIDUE_PER_LAYER * layers,
                 "kv_caches": kv - runtime,
             }
         )
-    logger.info(f"[reload] per stage build, B a bank (residue left by teardown, allowance, KV caches): {rows}")
+    logger.info(f"[reload] per stage build, B a bank (residue left by teardown, TT_CCL growth, allowance, KV): {rows}")
     return rows
+
+
+def _live_device_tensors(min_bytes: int = 2**20) -> list:
+    """Python-held device tensors of at least ``min_bytes`` a chip, largest first, each with what refers to it (an
+    object's attribute, or a list/tuple and what holds that), up to three levels: who holds DRAM a teardown left."""
+    import gc
+
+    # ttnn.Tensor (nanobind) is not gc-tracked: find tensors as the referents of tracked containers.
+    seen, candidates = set(), []
+    for o in gc.get_objects():
+        for t in gc.get_referents(o):
+            if isinstance(t, ttnn.Tensor) and id(t) not in seen:
+                seen.add(id(t))
+                candidates.append(t)
+    tensors = [
+        t
+        for t in candidates
+        if isinstance(t, ttnn.Tensor)
+        and t.storage_type() == ttnn.StorageType.DEVICE
+        and t.is_allocated()
+        and t.spec.compute_packed_buffer_size_bytes() >= min_bytes
+    ]
+    mine = {id(tensors)}
+
+    def holders(obj, depth):
+        out = []
+        for r in gc.get_referrers(obj):
+            if id(r) in mine:
+                continue
+            if isinstance(r, dict):
+                key = next((k for k, v in r.items() if v is obj), "?")
+                for o in gc.get_referrers(r):
+                    if getattr(o, "__dict__", None) is r:
+                        up = holders(o, depth - 1) if depth > 1 else []
+                        out.append(f"{type(o).__qualname__}.{key}" + (f" <- {up}" if up else ""))
+            elif isinstance(r, (list, tuple)):
+                up = holders(r, depth - 1) if depth > 1 else []
+                out.append(f"{type(r).__name__}" + (f" <- {up}" if up else ""))
+        return out[:3]
+
+    tensors.sort(key=lambda t: -t.spec.compute_packed_buffer_size_bytes())
+    return [
+        (t.spec.compute_packed_buffer_size_bytes(), tuple(t.shape), str(t.dtype), holders(t, 3)) for t in tensors[:12]
+    ]
 
 
 def _assert_no_leak(views, layer_counts: list) -> list:
     """Every teardown returns DRAM to the view before that stage's build, up to the per-build residue allowance."""
     rows = _teardown_residues(views, layer_counts)
+    if not all(0 <= r["residue"] <= r["allowance"] for r in rows):
+        logger.error(f"[reload] device tensors still held, B a chip (shape, dtype, held by): {_live_device_tensors()}")
     assert all(0 <= r["residue"] <= r["allowance"] for r in rows), f"a stage teardown left DRAM allocated: {rows}"
     return rows
 
@@ -332,15 +421,15 @@ def test_stage_teardown_returns_dram(monkeypatch, tmp_path, mesh_device, device_
     if not root:
         pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of the prepared Mistral Large 4 cache")
     linked = _linked_ml4_cache(monkeypatch, tmp_path, root)
-    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_MANIFEST_WINDOW))
+    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_WINDOW))
     adapter = MistralLarge4Adapter()
     views = []
     builder = R.AdapterStageBuilder(
         adapter,
         mesh_device,
         adapter.load_hf_config(),
-        _ml4_params(linked, ML4_MANIFEST_WINDOW, ML4_MANIFEST_CHUNK),
-        dram_log=lambda what, v: views.append((what, v)),
+        _ml4_params(linked),
+        dram_log=_dram_recorder(mesh_device, views),
     )
     for stage in (R.StageSpec(0, 1, 1), R.StageSpec(1, 2, 1), R.StageSpec(0, 1, 1)):
         builder.teardown(builder.build(stage))
@@ -395,8 +484,18 @@ def test_reload_split_matches_undivided(mesh_device, device_params, tmp_path):
 
 PROMPT = "The capital of France is"  # raw completion after BOS: the CPU oracle's top-1 is " Paris"
 PARIS_ID = 13125  # oracle logits: " Paris" 28.52, runner-up 25.96 (reference/mistral_large_4/run_prompt.py)
-ML4_PROMPT_WINDOW, ML4_PROMPT_CHUNK = 8192, 2048  # the window a multiple of 4096 and of the chunk
-ML4_MANIFEST_WINDOW, ML4_MANIFEST_CHUNK = 1064960, 2560  # mistral_large_4_4x4.json's
+
+
+def _ml4_manifest() -> dict:
+    """mistral_large_4_4x4.json's env: the window and chunk a Mode C run binds, so a Mode R run here runs the same."""
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).parents[1] / "tt" / "runners" / "manifests" / "mistral_large_4_4x4.json"
+    return json.loads(path.read_text())["env"]
+
+
+ML4_WINDOW, ML4_CHUNK = int(_ml4_manifest()["PREFILL_MAX_SEQ_LEN"]), int(_ml4_manifest()["PREFILL_CHUNK_SIZE"])
 
 
 def _linked_ml4_cache(monkeypatch, tmp_path, root):
@@ -413,7 +512,7 @@ def _linked_ml4_cache(monkeypatch, tmp_path, root):
     return linked
 
 
-def _ml4_params(cache, window=ML4_PROMPT_WINDOW, chunk=ML4_PROMPT_CHUNK):
+def _ml4_params(cache):
     from models.demos.common.prefill.adapter import PrefillRunParams
 
     return PrefillRunParams(
@@ -422,8 +521,8 @@ def _ml4_params(cache, window=ML4_PROMPT_WINDOW, chunk=ML4_PROMPT_CHUNK):
         first_layer_idx=0,
         is_first_rank=True,
         is_last_rank=False,
-        max_seq_len=window,
-        chunk_size=chunk,
+        max_seq_len=ML4_WINDOW,
+        chunk_size=ML4_CHUNK,
         num_users=1,
         capacity_factor=8,
         num_links=2,
@@ -435,6 +534,37 @@ def _ml4_params(cache, window=ML4_PROMPT_WINDOW, chunk=ML4_PROMPT_CHUNK):
         tp_shard_kv=True,
         use_trace=False,
     )
+
+
+def _kvpe_rows(mesh_device, built, rows: int) -> dict:
+    """User 0's raw KVPE cache rows of tokens [0, rows) for every layer of a built stage, as stored (the bytes a
+    Mode C run's migration table reads at the same positions): {global layer: uint8/bf16 [rows, row width]}.
+    Tokens [0, rows) are the first rows of stripe 0 (chip (0, 0)) when rows <= chunk / (sp * tp), so only the
+    first 32 rows a chip are read back."""
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
+
+    storage = built.kv_caches.kvpe.storage
+    shape = list(storage.shape)  # a chip's [slots (user-major), 1, rows, row width]
+    assert len(shape) == 4 and rows <= min(32, ML4_CHUNK // (MESH[0] * MESH[1])), (shape, rows)
+    head = ttnn.slice(storage, [0, 0, 0, 0], [shape[0], shape[1], 32, shape[3]])
+    host = striped_cache_to_host(head, mesh_device, sp_axis=0)  # [slots, stripes * 32, row width]
+    ttnn.deallocate(head)
+    first = built.spec.first_layer
+    return {first + l: host[l, :rows].clone() for l in range(built.spec.num_layers)}
+
+
+class KvRecordingStageBuilder(R.AdapterStageBuilder):
+    """AdapterStageBuilder that keeps user 0's raw KVPE rows of the first ``rows`` tokens of every layer before the
+    production teardown runs (``self.kvpe``): the Mode R side of the Mode C KV comparison."""
+
+    def __init__(self, *args, rows: int, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.rows = rows
+        self.kvpe: dict = {}
+
+    def teardown(self, built: R.BuiltStage) -> None:
+        self.kvpe.update(_kvpe_rows(self.mesh_device, built, self.rows))
+        super().teardown(built)
 
 
 @pytest.mark.parametrize(
@@ -469,7 +599,10 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
     layers (``mode-r-2x36``: Mode R, two 36-layer stages one after the other on one tray half, the Mode R evidence;
     the Mode C Paris run is the prefill runner under tt-run over both tray halves): the host tail (final norm, LM
     head, soft cap) of the last token gives " Paris" as top-1, as the CPU oracle does. The teardown residues are
-    logged, not asserted (test_stage_teardown_returns_dram and test_reload_split_matches_undivided own that)."""
+    logged, not asserted (test_stage_teardown_returns_dram and test_reload_split_matches_undivided own that). With
+    RELOAD_KV_RECORD_OUT set, the 72-layer case saves every layer's raw KVPE rows of the prompt there, for the Mode C
+    run's exported KV to be compared with (scripts in the reload work item). The window and chunk are the manifest's,
+    as a Mode C run binds them."""
     import os
 
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
@@ -482,20 +615,24 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
     if not root:
         pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of the prepared Mistral Large 4 cache")
     linked = _linked_ml4_cache(monkeypatch, tmp_path, root)
-    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_PROMPT_WINDOW))
+    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_WINDOW))
     adapter = MistralLarge4Adapter()
     hf_config = adapter.load_hf_config()
-    views = []
-    builder = R.AdapterStageBuilder(
-        adapter, mesh_device, hf_config, _ml4_params(linked), dram_log=lambda what, v: views.append((what, v))
-    )
-
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(adapter.hf_model_path)
     tokens = [tokenizer.bos_token_id] + tokenizer(PROMPT, add_special_tokens=False)["input_ids"]
     chunk = PrefillChunk(0, 0, len(tokens))
     logger.info(f"[reload] prompt tokens {tokens}")
+    views = []
+    builder = KvRecordingStageBuilder(
+        adapter,
+        mesh_device,
+        hf_config,
+        _ml4_params(linked),
+        dram_log=_dram_recorder(mesh_device, views),
+        rows=len(tokens),
+    )
 
     def last_row(stage_counts):
         stages, first = [], 0
@@ -505,10 +642,14 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
         pipe = R.ReloadPipeline(builder, stages, R.HostBoundaries())
         pipe.run_pass(0, [[chunk]], {0: tokens})
         act = pipe.final_hidden(0, 0).activation
-        return act, R.hidden_rows(act, [chunk], ML4_PROMPT_CHUNK, MESH, 0, [(0, len(tokens) - 1)])
+        return act, R.hidden_rows(act, [chunk], ML4_CHUNK, MESH, 0, [(0, len(tokens) - 1)])
 
     act, row = last_row(counts)
     _teardown_residues(views, counts)
+    kv_out = os.environ.get("RELOAD_KV_RECORD_OUT")
+    if kv_out and whole is None:
+        torch.save({"tokens": tokens, "kvpe": builder.kvpe}, kv_out)
+        logger.info(f"[reload] KVPE rows of tokens [0, {len(tokens)}) of {len(builder.kvpe)} layers -> {kv_out}")
     if whole is not None:
         whole_act, _ = last_row(whole)
         for c, (x, y) in enumerate(zip(_per_chip_torch(act), _per_chip_torch(whole_act))):
