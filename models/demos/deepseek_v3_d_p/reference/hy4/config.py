@@ -109,6 +109,12 @@ class Hy4RefConfig:
         rope = raw.get("rope_parameters") or {}
         if rope.get("rope_type", "default") != "default":
             raise NotImplementedError(f"only default RoPE is implemented (Hy4-preview); got {rope}")
+        # Hy4's (hy_v4_vl) text_config is also model_type hy_v4. Its qk_norm and M-RoPE fields are not implemented
+        # here, so it is refused rather than read as Hy4-preview (#68937; reference/hy4_vl_config.py reads it).
+        if raw.get("architectures", ["HYV4ForCausalLM"]) != ["HYV4ForCausalLM"]:
+            raise NotImplementedError(f"architectures {raw.get('architectures')} is not Hy4-preview's HYV4ForCausalLM")
+        if raw.get("qk_norm", False) is not False or any(k.startswith("mrope") for k in rope):
+            raise NotImplementedError("qk_norm / mrope (Hy4's text_config) are not implemented in this reference")
         names = set(cls.__dataclass_fields__)
         kw = {k: v for k, v in raw.items() if k in names}
         if "rope_theta" in rope:
