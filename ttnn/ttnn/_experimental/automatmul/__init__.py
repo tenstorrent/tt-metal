@@ -436,22 +436,32 @@ def input_tile_height(w, M):
     return w.tile_h_for(M)
 
 
-# Raw ttnn weights passed to matmul: wrapped once (in place) and cached per tensor buffer. The key is what the wrapper's
-# programs depend on: device, buffer address, shape, dtype, memory layout and fidelity. Another tensor later allocated
-# at the same address with the same shape and dtype reuses the entry, which is correct: the weight is read in place
-# from that address on every call. The entry does not keep the tensor alive between calls.
+# Raw ttnn weights passed to matmul: wrapped once (in place) and cached per tensor buffer. The key is everything the
+# wrapper (its checks, layout and plans) depends on: device, buffer address, logical and padded shape, dtype, layout
+# (TILE / ROW_MAJOR), tile shape, the whole memory config (layout, buffer type, shard grid / shape / orientation, ND
+# shard spec), fidelity and transpose_b. Another tensor later allocated at the same address with all of these equal
+# reuses the entry, which is correct: the weight is read in place from that address on every call. Any difference
+# (a freed weight's address reused by a different-shaped, -typed, -laid-out or -sharded one) is a new entry, so the
+# refusal checks and the planner run again. The entry does not keep the tensor alive between calls. (The program cache
+# key also carries the weight tensor's spec: native_launch_hash.)
 _RAW = collections.OrderedDict()
 _RAW_MAX = 1024
 RAW_DEFAULT_FIDELITY = "HiFi2"  # ttnn.linear's default for a bf16 activation without a program config
 
 
-def _raw_weight(t, fidelity, transposed=False):
+def _raw_key(t, fid, transposed=False):
+    """_RAW's key of a raw weight tensor (see above). fid: the fidelity name."""
     mc = t.memory_config()
     ss = mc.shard_spec
+    return (id(t.device()), t.buffer_address(), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
+            mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed), t.layout,
+            tuple(t.tile.tile_shape), str(mc))
+
+
+def _raw_weight(t, fidelity, transposed=False):
     fid = _fid_name(fidelity if fidelity is not None else RAW_DEFAULT_FIDELITY)
     dev = t.device()
-    key = (id(dev), t.buffer_address(), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
-           mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed))
+    key = _raw_key(t, fid, transposed)
     w = _RAW.get(key)
     if w is None:
         kind = _wrap_checks(t, transposed)

@@ -246,6 +246,14 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         ttsl::hash::hash_objects_with_default_seed(
             t.a.logical_shape(), t.a.dtype(), t.a.tensor_spec().tile(), t.a.memory_config(), t.output.memory_config(),
             t.output.dtype(), t.output.tensor_spec().tile()));
+    // the weight tensor's spec: a raw weight is read in place through its TensorAccessor, whose compile-time args depend
+    // on its shard spec (an L1-sharded weight's grid); a freed weight's address reused by another spec must not hit
+    combine(h, ttsl::hash::hash_objects_with_default_seed(t.w.logical_shape(), t.w.dtype(), t.w.tensor_spec().tile(),
+                                                         t.w.memory_config()));
+    if (t.w2.has_value()) {
+        combine(h, ttsl::hash::hash_objects_with_default_seed(t.w2->logical_shape(), t.w2->dtype(),
+                                                             t.w2->tensor_spec().tile(), t.w2->memory_config()));
+    }
     if (t.bias.has_value()) {  // NAT: the bias accessor's compile-time args depend on its spec
         combine(h, ttsl::hash::hash_objects_with_default_seed(t.bias->logical_shape(), t.bias->dtype(),
                                                                t.bias->tensor_spec().tile(), t.bias->memory_config()));

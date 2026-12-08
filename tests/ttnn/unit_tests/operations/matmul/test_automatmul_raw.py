@@ -296,6 +296,79 @@ def test_raw_cache(device):
     assert len(amm._RAW) == n0 + 2
 
 
+def _weight(device, w_t, dtype, mc, layout=ttnn.TILE_LAYOUT):
+    return ttnn.from_torch(w_t, dtype=dtype, layout=layout, device=device, memory_config=mc)
+
+
+def _l1_ws(row, k, n):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, row), ttnn.CoreCoord(7, row))})
+    return ttnn.MemoryConfig(TM.WIDTH_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(grid, (k, n // 8), RM))
+
+
+# (A, B): each (K, N, dtype, memory config); A and B take the same bytes in every bank, so B, allocated right after A
+# is freed, lands at A's address (first fit: no hole below A held A's size when A was allocated, and the call on A frees
+# only what it allocated after A)
+DR = ttnn.DRAM_MEMORY_CONFIG
+REUSE = {
+    "shape": ((2048, 2048, ttnn.bfloat8_b, DR), (4096, 1024, ttnn.bfloat8_b, DR)),  # 4096 tiles each
+    "dtype": ((2048, 2048, ttnn.bfloat16, DR), (2048, 1024, ttnn.float32, DR)),  # 1 MiB per bank each
+    "l1_grid": ((1024, 1024, ttnn.bfloat8_b, _l1_ws(0, 1024, 1024)), (1024, 1024, ttnn.bfloat8_b, _l1_ws(1, 1024, 1024))),
+}
+PCC_OF = {ttnn.bfloat8_b: 0.998, ttnn.bfloat16: 0.999, ttnn.float32: 0.999}
+
+
+@pytest.mark.parametrize("case", list(REUSE))
+def test_raw_cache_address_reuse(device, case):
+    """A freed raw weight's address reused by a weight of another shape, dtype or L1 shard grid (same shard shape). The
+    wrapper cache key (_RAW, _raw_key) and the program cache key (native_launch_hash, which carries the weight tensor's
+    spec) both differ, so B is wrapped, planned and built for itself. Its results are right: a stale entry would read
+    B as A. The reuse is asserted, not assumed."""
+    M = 32
+    torch.manual_seed(0)
+    (ka, na, da, ma), (kb, nb, db, mb) = REUSE[case]
+    wa_t = torch.randn(ka, na) / math.sqrt(ka)
+    ta = _weight(device, wa_t, da, ma)
+    addr = ta.buffer_address()
+    key_a = amm._raw_key(ta, "HiFi2")
+    a = ttnn.from_torch(torch.randn(1, 1, M, ka) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    ya = amm.matmul(a, ta, math_fidelity="HiFi2")
+    ttnn.deallocate(ya)
+    ttnn.deallocate(a)
+    n_prog = device.num_program_cache_entries()
+    ttnn.deallocate(ta)
+    wb_t = torch.randn(kb, nb) / math.sqrt(kb)
+    tb = _weight(device, wb_t, db, mb)
+    assert tb.buffer_address() == addr, f"B at {tb.buffer_address():#x}, not A's {addr:#x}: the test's reuse failed"
+    assert amm._raw_key(tb, "HiFi2") != key_a  # the wrapper key tells the two specs apart
+    a_t = torch.randn(1, 1, M, kb) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    yb = amm.matmul(a, tb, math_fidelity="HiFi2")
+    p = pcc(ttnn.to_torch(yb).float()[..., :nb], a_t.float() @ wb_t.float())
+    assert p >= PCC_OF[db], f"B read through A's entry? PCC {p:.5f}"
+    # the program cache key tells them apart too: B's call built its own program (for l1_grid every other input of
+    # the call is the same as A's, so only the weight spec in native_launch_hash can make the entry new)
+    assert device.num_program_cache_entries() > n_prog
+
+
+def test_raw_cache_row_major_reuse(device):
+    """A TILE bf16 weight freed and a ROW_MAJOR bf16 weight of the same shape (the same bytes per bank) allocated at its
+    address: still refused (the refusal checks run on a cache miss; the layout is part of the key)."""
+    K, N, M = 2048, 1024, 32
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    t = _weight(device, w_t, ttnn.bfloat16, DR)
+    addr = t.buffer_address()
+    key_t = amm._raw_key(t, "HiFi2")
+    run(device, M, K, N, w=t, w_t=w_t, wdt="bf16", fid="HiFi2")
+    ttnn.deallocate(t)
+    r = _weight(device, w_t, ttnn.bfloat16, DR, layout=ttnn.ROW_MAJOR_LAYOUT)
+    assert r.buffer_address() == addr, f"R at {r.buffer_address():#x}, not {addr:#x}: the test's reuse failed"
+    assert amm._raw_key(r, "HiFi2") != key_t
+    a = ttnn.from_torch(torch.randn(1, 1, M, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with pytest.raises(ValueError, match="TILE layout"):
+        amm.matmul(a, r, math_fidelity="HiFi2")
+
+
 def test_raw_errors(device):
     K = 2560
     a = ttnn.from_torch(torch.randn(1, 1, 32, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
