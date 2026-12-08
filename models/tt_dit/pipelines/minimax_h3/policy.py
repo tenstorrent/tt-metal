@@ -493,6 +493,9 @@ CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], .
     EROS_MAX_V1_TURBO: (
         (10, 1344, 768, 8, 896, 512, 3),
         (5, 1344, 768, 8, 896, 512, 3),
+        (4, 1344, 768, 8, 896, 512, 3),
+        (6, 1344, 768, 8, 896, 512, 3),
+        (8, 1344, 768, 8, 896, 512, 3),
     ),
 }
 #: The chroma gains at frame 8, lowest and the bound above, that `CHROMA_RAMP_TRIM` jobs are trimmed at. A clip that
