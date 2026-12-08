@@ -5,6 +5,9 @@
   bgstab.py DENSE_DIR ARM_DIR [--out rows.jsonl] [--viz DIR] [--arm-glob G] [--dense-glob G]
   bgstab.py --pairs FILE [--out rows.jsonl] [--viz DIR]     # lines: <label> <dense.mp4> <arm.mp4>
   bgstab.py --one clip.mp4                                   # a clip alone (its own mask)
+  --yplane [--size WxH]   read the luma (Y) plane of raw I420 (.yuv/.i420/.raw, --size needed) or of a clip's
+                          frames (a lossless wrap; ffmpeg extractplanes=y) instead of grey made from the BGR of a
+                          decoded mp4. Default stays the BGR grey: rows without `reading` are that. Task 1531.
 
 Clips pair by the seed in their name (`s<N>`; else by equal file name).
 
@@ -61,18 +64,48 @@ SMOOTH = int(os.environ.get("BGSTAB_SMOOTH", "32"))  # px: the residual is avera
 TEX = 5.0  # local luma std (levels, 15 px window at half size) over which a pixel counts as textured
 
 
-def read_gray(path):
+YPLANE = None  # None: grey from the BGR of the decoded clip (the default, what earlier rows used); else (w, h) or (0, 0)
+
+
+def y_frames(path):
+    """Luma (Y) plane of each frame, untouched by chroma: raw I420 (needs --size) or any clip, through ffmpeg."""
+    import subprocess
+
+    w, h = YPLANE
+    if path.endswith((".yuv", ".i420", ".raw")):
+        if not w:
+            raise SystemExit("--yplane on raw I420 needs --size WxH")
+        n = w * h * 3 // 2
+        with open(path, "rb") as f:
+            while len(buf := f.read(n)) == n:
+                yield np.frombuffer(buf, np.uint8, w * h).reshape(h, w).copy()
+        return
+    if not w:
+        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", path], capture_output=True, text=True, check=True)
+        w, h = map(int, pr.stdout.strip().split(",")[:2])
+    p = subprocess.Popen(["nice", "-n", "19", "ffmpeg", "-v", "error", "-threads", "2", "-i", path, "-vf", "extractplanes=y", "-f", "rawvideo", "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE)
+    while len(buf := p.stdout.read(w * h)) == w * h:
+        yield np.frombuffer(buf, np.uint8).reshape(h, w).copy()
+    p.stdout.close()
+    p.wait()
+
+
+def bgr_frames(path):
     cap = cv2.VideoCapture(path)
-    out = []
     while True:
         ok, f = cap.read()
         if not ok:
             break
-        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+        yield cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+    cap.release()
+
+
+def read_gray(path):
+    out = []
+    for g in (y_frames(path) if YPLANE else bgr_frames(path)):
         if g.shape[1] != W:
             g = cv2.resize(g, (W, int(round(g.shape[0] * W / g.shape[1] / 2)) * 2), interpolation=cv2.INTER_AREA)
         out.append(g)
-    cap.release()
     if len(out) <= max(STRIDES):
         raise SystemExit(f"{path}: {len(out)} frames read")
     return out
@@ -231,7 +264,12 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--viz")
     ap.add_argument("--cell", default="")
+    ap.add_argument("--yplane", action="store_true", help="read the luma (Y) plane of raw I420 (.yuv/.i420/.raw, with --size) or of a clip's frames (lossless wrap), not grey from BGR; rows then carry reading=yplane")
+    ap.add_argument("--size", help="WxH of raw I420 input")
     a = ap.parse_args()
+    global YPLANE
+    if a.yplane:
+        YPLANE = tuple(map(int, a.size.lower().split("x"))) if a.size else (0, 0)
     cv2.setNumThreads(min(4, int(os.environ.get("OMP_NUM_THREADS", "4"))))
     if a.one:
         an, mask = dense_side(a.one)
@@ -241,7 +279,7 @@ def main():
             row["crop"] = crop_box(an, mask)
             if a.viz:
                 viz(a.cell or os.path.basename(a.one)[:-4], [("clip", an)], mask, row["crop"], a.viz)
-        line = json.dumps({"label": a.cell or os.path.basename(a.one)[:-4], "clip": a.one, **row})
+        line = json.dumps({"label": a.cell or os.path.basename(a.one)[:-4], "clip": a.one, **({"reading": "yplane"} if YPLANE else {}), **row})
         print(line)
         if a.out:
             with open(a.out, "a") as f:
@@ -284,7 +322,7 @@ def main():
                 row["crop"] = box
                 if a.viz:
                     viz(label, [("dense", dn), ("arm", ar)], mask, box, a.viz)
-        row = {"label": label, "cell": a.cell, "dense_clip": dense, "arm_clip": arm, **row}
+        row = {"label": label, "cell": a.cell, **({"reading": "yplane"} if YPLANE else {}), "dense_clip": dense, "arm_clip": arm, **row}
         line = json.dumps(row)
         print(line, flush=True)
         if a.out:
