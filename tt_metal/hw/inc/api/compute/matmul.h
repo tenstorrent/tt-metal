@@ -306,8 +306,7 @@ constexpr std::uint32_t matmul_api_reuse_dir() {
         if constexpr (MATH_FIDELITY != MathFidelity::LoFi) {
             return 0;
         } else if constexpr (in0 != DataFormat::Invalid && in1 != DataFormat::Invalid && block_rt != 0 && block_ct != 0) {
-            // one-row directions only: the math runs no two-row body
-            constexpr bool two_row_off = true;
+            constexpr bool two_row_off = MM_THROTTLE != 0 || !llk_matmul_kernel_full_tiles() || (half_f32 && kt_per_section <= 1);
             return matmul_reuse_dir(MATH_FIDELITY, in0, in1, block_ct, block_rt, half_f32, two_row_off, MM_THROTTLE != 0);
         } else if constexpr (row_mop || unpack_auto_ttsync != 0 || stream_z != 0 || kt_per_section != 0) {
             return 0;
@@ -430,13 +429,16 @@ ALWI void matmul_block_math_dynamic_throttle(
                 in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
             throttled_mop_status = 1;
         }
-        MATH((llk_math_matmul<
-              matmul_elided_fidelity<in0_format, in1_format, out_format>(),
-              MM_THROTTLE_MAX,
-              /*row_mop=*/false,
-              4 /*num_faces*/,
-              /*tile_mop=*/true,
-              reuse_dir>(idst, ct_dim, rt_dim, k_steps, held_a)));
+        // the LLK runs one K step per call
+        for (std::uint32_t k = 0; k < k_steps; k++) {
+            MATH((llk_math_matmul<
+                  matmul_elided_fidelity<in0_format, in1_format, out_format>(),
+                  MM_THROTTLE_MAX,
+                  /*row_mop=*/false,
+                  4 /*num_faces*/,
+                  /*tile_mop=*/true,
+                  reuse_dir>(idst, ct_dim, rt_dim, held_a)));
+        }
     } else {
         if (throttled_mop_status != 0) {
             // the held operand of a reuse_dir 3 MOP
@@ -449,14 +451,16 @@ ALWI void matmul_block_math_dynamic_throttle(
                 in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
             throttled_mop_status = 0;
         }
-        MATH((llk_math_matmul<
-              matmul_elided_fidelity<in0_format, in1_format, out_format>(),
-              MM_THROTTLE,
-              row_mop,
-              4 /*num_faces*/,
-              tile_mop,
-              reuse_dir,
-              row_end_fold>(idst, ct_dim, rt_dim, k_steps, held_a)));
+        for (std::uint32_t k = 0; k < k_steps; k++) {
+            MATH((llk_math_matmul<
+                  matmul_elided_fidelity<in0_format, in1_format, out_format>(),
+                  MM_THROTTLE,
+                  row_mop,
+                  4 /*num_faces*/,
+                  tile_mop,
+                  reuse_dir,
+                  row_end_fold>(idst, ct_dim, rt_dim, held_a)));
+        }
     }
 #endif
 }
