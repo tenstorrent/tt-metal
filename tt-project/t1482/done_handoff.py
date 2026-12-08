@@ -62,7 +62,7 @@ Three misses of `const` on the fast recipe, taken with the landing under message
 
 On the landing commit, before its push. On its first base (blx04 jobs 012 and 015): `off` equals as served byte for byte on 4 clips; the ErosMax two-pass clip and the served 8-step HyperFlow clip are byte-identical to their twins; with the key unset the fast clips are one float32 step in the latent from the clips measured above. ltx-rt then took task #1487's commit, so I rebased mine onto it by hand (no conflict, the same patch) and ran one more job on it (blx04 job 111): the eight fast clips, key unset and `off`, are byte-equal to job 012's in frames and latent; the two-pass clip's latent is byte-equal and its frames equal job 012's after task #1487's trim, byte for byte. The HyperFlow clip was not rendered again on the rebased commit. `const` set by hand forces the correction on any refine and is not for serving: on 8 + 3 it raises sign-text flicker 15-24 %.
 
-Left: one comment sentence from the lean review (task #1493). Sulphur has the commit, the key and these rows as a reply to its note."""
+Left: two notes from the lean review, neither a fault (a comment sentence, task #1493; a tuple now also built for text-only jobs). Sulphur has the commit, the key and these rows as a reply to its note."""
 
 summary = (
     f"Landed on ltx-rt as tenstorrent/tt-metal commit {sha[:12]} ({url}){moved}: colour mode `const` under key "
@@ -79,8 +79,8 @@ summary = (
     "364 CPU tests pass on it (the three related files), and blx04 job 111 on it read the eight fast clips (key unset "
     "and `off`, seeds 44, 42, 43 and the pan) byte-equal to job 012's in frames and latent, and the two-pass clip's "
     "latent byte-equal with its frames equal to job 012's after task #1487's trim (scratch/comparerebase1482.py); the "
-    "HyperFlow clip, `ttp checks --target` and the lean lane were not run again on the rebased head; `ttp push` ran "
-    "its own checks on the pushed head. Two passes: only the per-clip ramp trim pr "
+    "lean lane passed on the rebased head too (run 5618, two notes, no block finding) and so did `ttp checks "
+    "--target origin/ltx-rt`; only job 015's HyperFlow clip was not rendered again on the rebased head. Two passes: only the per-clip ramp trim pr "
     "holds every line (chroma 0.998-1.007 at frames 2-48, 1.002-1.019 at 120, flicker within 1 %); I built and "
     "committed nothing of it, task #1487 landed it as 15bb9b9ec960; constant shift, constant gain, the fixed curve and the three refine "
     "arms miss. Device jobs of this task: blx04 994, 010, 012, 015, 111, each 600 s preemptable through the broker; job "
@@ -119,7 +119,7 @@ cells = {
     "the two-pass clip byte-identical (job 012), HyperFlow clip byte-identical (job 015), checks passed (run 5517), "
     f"lean lane pass, 1 note; rebased by hand onto task 1487's 15bb9b9ec960 as {tested[:12]}: 364 CPU tests pass, job "
     "111: the 8 fast clips byte-equal to job 012's, the two-pass latent equal and its frames equal to job 012's after "
-    "task 1487's trim",
+    "task 1487's trim; lean lane pass (2 notes) and ttp checks pass on the rebased head",
 }
 
 out = {
@@ -135,7 +135,9 @@ out = {
         "(REFINE_COLOR_CONST's comment should say its entries read PROMPT_TEXT_ONLY_FIRST_PASS), not applied so the "
         "tested patch stays the pushed one; task #1493 holds it. Device proofs: jobs 012 and 015 on fa1194d1e2ca; "
         f"after the rebase by hand onto task 1487's 15bb9b9ec960 (patch id 51899ef9806241ad before and after), job 111 "
-        f"on the rebased head {tested[:12]}, and the three test files there: 364 passed. "
+        f"on the rebased head {tested[:12]}, the three test files there: 364 passed, the lean lane there: pass, two "
+        "notes (the comment sentence again; the job tuple is now also built for text-only jobs, output unchanged), "
+        "and ttp checks --target origin/ltx-rt there: pass (the push gate asks for both on the exact head). "
         "Added lines 174 (cap 400). Landed only through ttp push; no key, login or tunnel made; no 1200; no old Eros "
         "clip; nothing changed on a serving box."
     ),
@@ -177,6 +179,7 @@ out = {
         url,
         WT + "/NOTES.md",
         WT + "/tt-project/t1482/ponytail-fa1194d1e2ca.json",
+        WT + "/tt-project/t1482/ponytail-7e2d14559ea1.json",
         WT + "/scratch/comparerebase1482.py",
         "/home/smarton/fasth3/data/t1482/rebase.out",
         WT + "/tt-project/t1482/ramp1482.py",
