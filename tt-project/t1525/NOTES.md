@@ -59,4 +59,7 @@ Outputs: `/home/smarton/fasth3/data/t1525/out/<label>/` (`<clip>.mp4`, `<clip>.j
 
 ## Log
 
-- 11:45 EST: set-up done, nothing submitted yet, no clip rendered or opened.
+- 11:39 EST: set-up done and committed (abe024639363); no clip rendered or opened before that.
+- 11:40 EST: `seq1525.sh 1` launched detached from run 5704 (pid 1206729; its rc file is
+  `tt-project/state/runs/5704/seq1525.rc`). Pilot job submitted: blx04 broker job 169 (chain `pilot1`,
+  label `flashob1`). Later job ids: `<chain>.results`.
