@@ -1,0 +1,226 @@
+{
+ "pick": {
+  "label": "full",
+  "fwd": "p1.6",
+  "pass": 1,
+  "i": 6,
+  "leaves": "sfed",
+  "why": "Addendum 13: small forward 7 of request (a), the picture free-running with the authors' sound fed"
+ },
+ "tags": {
+  "ref": {
+   "size": [
+    896,
+    512
+   ],
+   "dy_1_12": [
+    1,
+    0,
+    -2,
+    -5,
+    -10,
+    -14,
+    -15,
+    -14,
+    -10,
+    -4,
+    -1,
+    -1
+   ],
+   "dx_1_12": [
+    -1,
+    -2,
+    -3,
+    -4,
+    -4,
+    -5,
+    -4,
+    -4,
+    -4,
+    -4,
+    -3,
+    -3
+   ],
+   "D": 1,
+   "edge": false
+  },
+  "free": {
+   "size": [
+    896,
+    512
+   ],
+   "dy_1_12": [
+    2,
+    4,
+    3,
+    -1,
+    -7,
+    -12,
+    -14,
+    -13,
+    -10,
+    -3,
+    -2,
+    -2
+   ],
+   "dx_1_12": [
+    -1,
+    -3,
+    -4,
+    -4,
+    -5,
+    -5,
+    -5,
+    -5,
+    -4,
+    -4,
+    -4,
+    -4
+   ],
+   "D": 4,
+   "edge": false
+  },
+  "fed": {
+   "size": [
+    896,
+    512
+   ],
+   "dy_1_12": [
+    1,
+    1,
+    -2,
+    -5,
+    -10,
+    -14,
+    -15,
+    -14,
+    -10,
+    -4,
+    -1,
+    -1
+   ],
+   "dx_1_12": [
+    0,
+    -1,
+    -3,
+    -3,
+    -4,
+    -4,
+    -4,
+    -4,
+    -4,
+    -4,
+    -3,
+    -3
+   ],
+   "D": 1,
+   "edge": false
+  },
+  "sfed": {
+   "size": [
+    896,
+    512
+   ],
+   "dy_1_12": [
+    2,
+    2,
+    1,
+    -3,
+    -8,
+    -12,
+    -13,
+    -13,
+    -10,
+    -4,
+    -1,
+    0
+   ],
+   "dx_1_12": [
+    -1,
+    -2,
+    -3,
+    -4,
+    -5,
+    -5,
+    -5,
+    -5,
+    -4,
+    -4,
+    -4,
+    -4
+   ],
+   "D": 2,
+   "edge": false
+  }
+ },
+ "sheets": [
+  "/home/smarton/fasth3/data/t1466/look-sound/look-head-f0-8.jpg",
+  "/home/smarton/fasth3/data/t1466/look-sound/look-head-f0-4.jpg"
+ ],
+ "note": "dy and D: measure1324's search on decoded x0 frames (the authors' VAE on CPU), not row R1's D of an exported clip",
+ "decode": {
+  "ref": {
+   "latent": [
+    1,
+    24,
+    7,
+    32,
+    56
+   ],
+   "frames": 22,
+   "size": [
+    896,
+    512
+   ],
+   "decode_s": 947.2,
+   "copied_from": "/home/smarton/fasth3/data/t1466/look/ref.frames.npy"
+  },
+  "free": {
+   "latent": [
+    1,
+    24,
+    7,
+    32,
+    56
+   ],
+   "frames": 22,
+   "size": [
+    896,
+    512
+   ],
+   "decode_s": 959.2,
+   "copied_from": "/home/smarton/fasth3/data/t1466/look/free.frames.npy"
+  },
+  "fed": {
+   "latent": [
+    1,
+    24,
+    7,
+    32,
+    56
+   ],
+   "frames": 22,
+   "size": [
+    896,
+    512
+   ],
+   "decode_s": 954.7,
+   "copied_from": "/home/smarton/fasth3/data/t1466/look/fed.frames.npy"
+  },
+  "sfed": {
+   "latent": [
+    1,
+    24,
+    7,
+    32,
+    56
+   ],
+   "frames": 22,
+   "size": [
+    896,
+    512
+   ],
+   "decode_s": 1269.1
+  }
+ }
+}

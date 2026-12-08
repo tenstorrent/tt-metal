@@ -1,0 +1,55 @@
+sound rows of task 1466 (Addendum 13): hedgehog ex4, seed 44, 22 frames, 1344x768; the authors' run: their code, fp32, blx04's CPU
+PCC against the authors' x0 of the same forward; head = the head window of latent frame 1; in = this forward's input against theirs
+jobs: (a) 770, (b) 770, (a) as served 770; free and fed rows: job 733 (forwards1466.json)
+
+
+(a) the picture free, the authors' sound fed (switches off)
+fwd    head(a)  free733  fed733   snd-in(a)  snd-x0(a)  pic-in(a)
+p1.0   0.9989   0.9989   0.9989   1.000000   0.9827     1.000000
+p1.1   0.9989   0.9991   0.9990   1.000000   0.9910     1.000000
+p1.2   0.9991   0.9964   0.9991   1.000000   0.9935     0.999999
+p1.3   0.9980   0.9988   0.9986   1.000000   0.9933     0.999997
+p1.4   0.9985   0.9972   0.9990   1.000000   0.9967     0.999992
+p1.5   0.9933   0.9868   0.9976   1.000000   0.9974     0.999982
+p1.6   0.9854   0.9754   0.9991   1.000000   0.9984     0.999877
+p1.7   0.9741   0.9469   0.9993   1.000000   0.9995     0.999430
+p2.0   0.9307   0.8363   0.9992   1.000000   0.9982     0.999817
+p2.1   0.9371   0.8275   0.9993   1.000000   0.9995     0.998792
+p2.2   0.9334   0.8136   0.9997   1.000000   0.9998     0.996389
+
+(b) the authors' picture fed, the sound free (switches off)
+fwd    head(b)  fed733   under   pic-in(b)  snd-x0(b)  snd-x0 free733  fed733
+p1.0   0.9989   0.9989   0.0000  1.000000   0.9827     0.9827          0.9827
+p1.1   0.9957   0.9990   0.0033  1.000000   0.9888     0.9859          0.9916
+p1.2   0.9989   0.9991   0.0002  1.000000   0.9740     0.9825          0.9900
+p1.3   0.9993   0.9986   -0.0007 1.000000   0.8757     0.9521          0.9928
+p1.4   0.9982   0.9990   0.0008  1.000000   0.7829     0.8398          0.9954
+p1.5   0.9899   0.9976   0.0077  1.000000   0.6842     0.6782          0.9973
+p1.6   0.9985   0.9991   0.0006  1.000000   0.6672     0.6839          0.9986
+p1.7   0.9991   0.9993   0.0002  1.000000   0.6711     0.6883          0.9995
+p2.0   0.9988   0.9992   0.0004  1.000000   0.6261     0.6494          0.9983
+p2.1   0.9993   0.9993   0.0000  1.000000   0.6283     0.6369          0.9994
+p2.2   0.9996   0.9997   0.0001  1.000000   0.6323     0.6382          0.9999
+(b) forwards whose head window is 0.005 or more under job 733's fed row: ['p1.5 0.0077']
+(b) small forwards whose sound x0 PCC is under 0.9: ['p1.3 0.8757', 'p1.4 0.7829', 'p1.5 0.6842', 'p1.6 0.6672', 'p1.7 0.6711']
+(b) forwards whose fed picture input does not count (PCC under 0.9999): none
+
+(a) on the as-served twin (reported as measured, no verdict)
+fwd    head     free733  fed733   snd-in
+p1.0   0.9968   0.9968   0.9968   1.000000
+p1.1   0.9976   0.9956   0.9970   1.000000
+p1.2   0.9968   0.9971   0.9958   1.000000
+p1.3   0.9961   0.9979   0.9972   1.000000
+p1.4   0.9959   0.9967   0.9971   1.000000
+p1.5   0.9913   0.9923   0.9976   1.000000
+p1.6   0.9859   0.9871   0.9972   1.000000
+p1.7   0.9744   0.9760   0.9984   1.000000
+p2.0   0.9213   0.9224   0.9978   1.000000
+p2.1   0.9247   0.9264   0.9977   1.000000
+p2.2   0.9216   0.9233   0.9986   1.000000
+
+decoded head shift D at small forward 7 (p1.6; the authors' VAE on CPU, measure1324's search; px at 1344x768): ref 1, free 4, fed 1, sfed 2
+head dip D of the exported clips (row R1, px): cpu-card 0, full-free 10, full-fed 0, full-sfed 2, full-vfed 0, srv-free 2, srv-fed 0, srv-sfed 3
+
+VERDICT reported as measured, no verdict (between Addendum 13's lines, or one half without the other): head window of latent frame 1 over p1.0-p1.7: lowest 0.9741, after p1.7 0.9741; decoded head shift D at small forward 7: ours 2 px, the authors' 1 px
+not known: other seeds, 10 s clips, the card's 0.54 small size
