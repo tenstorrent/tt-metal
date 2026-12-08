@@ -1,4 +1,4 @@
-# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 21:40 PST 12-07, run 5462 (read the last section first). Times PST.
+# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 21:50 PST 12-07, run 5471 (read the last section first). Times PST.
 
 ## Rule (both written before any clip existed; noted by run 5201)
 - RULE.txt sha256 f91b1dce96c6241b44d0cc767fa34bdbb5758456bdd7836cef4968a594b8ebc5
@@ -152,3 +152,14 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   watcher gone, no new row for 125 minutes while the box is seen).
 - Left: unchanged (section Left). If WAKE says the host was restarted and the render did not start: read
   /mnt/raid/smarton/fasth3-ref1437.move.log's last line on the box, then the steps at the end of Run 5407.
+
+## Run 5471 (standard wake, 21:44-21:52 PST 12-07): blx04 rebooted about 21:37 PST and killed the watcher; restarted
+- Why woken: the probe read "the watcher is gone without FINAL or WAKE". Cause: blx04 itself rebooted (uptime 8 min at
+  21:45 PST), which killed job watch1437b of run 5462. Nothing of the task was lost: state under
+  /home/smarton/fasth3/data/t1437/state is whole (route.down, since, results.txt of 20:13 PST).
+- The route is still down: `ssh yyz2-d26u02 true` at 21:45 PST ends "connect to host 127.0.0.1 port 2254: Connection
+  refused". Forward 8, the decode and a possible host cycle on the box stay unread. No route built or repaired.
+- Watcher: job watch1437b of run 5471, started 21:45 PST with `ttp detach --resumable` (the daemon starts it again after
+  a reboot of blx04, no model run); probe1437.sh WRUN=5471. Its 24 h cap now counts from 21:45 PST; the 14 h no-route
+  WAKE still counts from state/route.down (20:13 PST).
+- Left: unchanged (section Left).
