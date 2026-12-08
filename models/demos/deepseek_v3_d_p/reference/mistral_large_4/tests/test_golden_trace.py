@@ -11,7 +11,8 @@ dynamic fp8 activations and an fp8 KV cache, and the trace is stored in bf16, so
 about 1-6% of a layer's update, and to about 99% of the selected keys, not to rounding.
 
 What this comparison can see was measured on layer 1 (the negative control below): a wrong indexer
-SSMax or LeRoPE alpha drops the selection overlap from 0.99 to 0.87. It cannot see a missing
+SSMax or LeRoPE alpha drops the selection overlap (query rows >= index_topk, 7680 rows) from 0.978 to
+0.68-0.69. It cannot see a missing
 attention SSMax there (update PCC 0.99986 against 0.99989); that is the HF comparison's job.
 
 Skips when the trace (``ML4_TRACE_DIR``, by default the Weka path) or the checkpoint is absent.
@@ -41,7 +42,9 @@ TRACE = "vllm-97854ebb-8193tok"
 # compares, so these values are the reference self-noise beside its values. Rows past index_topk drop keys.
 TOKENS = 3 * 2560
 ROWS = slice(0, TOKENS)
-# Bounds sit below the values measured at 7680 tokens (printed by the test, recorded in .2.20).
+# Bounds sit below the values measured at 7680 tokens on layers 0 1 3 17 35 (printed by the test, recorded in
+# .2.20): update PCC 0.99907-0.99999, selection overlap 0.9777-0.9963, expert agreement 0.9872-0.9971, latent and
+# rotated-key PCC 0.999996 or more.
 MIN_UPDATE_PCC = 0.995
 MIN_LATENT_PCC = 0.9999
 MIN_SELECTION_OVERLAP = 0.97

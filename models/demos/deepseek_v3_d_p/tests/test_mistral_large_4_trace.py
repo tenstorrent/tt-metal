@@ -83,13 +83,13 @@ INDEX_TOPK = MistralLarge4Config.INDEX_TOPK
 # Regression bounds, not accuracy bars (the owner sets those): each sits under the lowest device value of layers 0, 1,
 # 3, 17, 35 over 7680 rows at 8cf3feac6c7 (.2.20 work notes); in brackets the HF-pinned oracle on the same rows
 # (reference self-noise, test_golden_trace.py).
-MIN_UPDATE_PCC = 0.995  # device 0.99681 (layer 17) .. 0.99988; oracle 0.99924 (17) .. 0.99999
+MIN_UPDATE_PCC = 0.995  # device 0.99681 (layer 17) .. 0.99988; oracle 0.99907 (35) .. 0.99999
 MIN_OUTPUT_PCC = 0.9995  # device 0.99979 (layer 35) .. 0.999995
 MIN_LATENT_PCC = 0.9999  # device 0.99993 (35) .. 0.99997; oracle 0.999997
 MIN_ROPE_PCC = 0.9999  # device 0.99997 .. 0.99999 (interleaved basis; the half-split basis reads 0.001 .. 0.06)
 MAX_NOPE_ROPE_ABS = 0.0  # a NoPE layer caches a zero rotated key, as the trace does (device: exactly 0 on 3, 35)
 MIN_SELECTION_OVERLAP = 0.96  # device 0.96823 (layer 1) .. 0.98569; oracle 0.9777 (1) .. 0.9963
-MIN_EXPERT_AGREEMENT = 0.975  # device 0.98206 (layer 35) .. 0.99596; oracle 0.9916 (17) .. 0.9971
+MIN_EXPERT_AGREEMENT = 0.975  # device 0.98206 (layer 35) .. 0.99596; oracle 0.9872 (35) .. 0.9971
 
 CONFIG = mistral_large_4_hf_config(max_seq=MAX_SEQ_LEN)
 DIMS = ML4Dims.from_hf_attr_config(CONFIG)
@@ -350,8 +350,8 @@ def test_ml4_layer_vs_trace(mesh_device, device_params, layer, chunks):
 @pytest.mark.timeout(900)
 def test_ml4_layer_vs_trace_detects_zero_lerope_alpha(mesh_device, device_params, monkeypatch):
     """Mutation control: layer 1 with LeRoPE alpha 0 (the plain YaRN tables) must fall below the rotated-key and
-    selection-overlap bounds of test_ml4_layer_vs_trace (the oracle's selection overlap drops 0.98 -> 0.81 the same
-    way, test_golden_trace.py)."""
+    selection-overlap bounds of test_ml4_layer_vs_trace (the oracle's selection overlap drops 0.978 -> 0.694 the
+    same way, test_golden_trace.py)."""
     if MOCK:
         pytest.skip("device test")
     monkeypatch.setattr(CONFIG, "lerope_alpha", [0.0] * (CONFIG.qk_rope_head_dim // 2), raising=False)
