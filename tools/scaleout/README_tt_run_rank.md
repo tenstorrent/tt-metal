@@ -6,6 +6,10 @@ devices and exits; the job returns the failing rank's own code and names it. It 
 
 `tt-run` adds it to every rank for you. Use it directly only when you launch with `mpirun` yourself.
 
+## Internal C++ interface
+
+See the [C++ rank control interface](tt_run/README.md) for checkpoint types and the wrapper/guard report format.
+
 ## Quick start
 
 Put `tt-run-rank --` in front of the program, and add `--mca mpi_ft_enable 1` to the mpirun line:
@@ -52,9 +56,31 @@ mpirun --mca mpi_ft_enable 1 --mca mpi_ft_detector true --mca mpi_ft_detector_pe
        --mca mpi_ft_detector_timeout 1 ... tt-run-rank --on-peer-exit notify -- python run.py
 ```
 
-Under tt-run the same options are `tt-run --on-peer-exit notify` and `TT_RUN_STOP_GRACE_S`.
+tt-run starts one `tt-run-guard` on the launch host and one `tt-run-rank` per rank.
+For shutdown, pass `--stop-grace <seconds>` to tt-run or either native tool. The default is 120 seconds.
+An explicit argument takes precedence. tt-run and a directly launched tt-run-rank also accept
+`TT_RUN_STOP_GRACE_S` as a fallback. tt-run passes the full interval to the guard and a shorter interval
+to the rank wrappers so they can report a stuck rank before the whole job is forced down.
+Older `tt-run-rank --guard` and `tt-run-rank --uri` commands execute the sibling guard for compatibility.
 
 ## Behaviour
+
+Once its program runs, the wrapper prints two lines, which tt-run reads:
+
+```
+[rank 1] up (on host1, pid 41212)
+[rank 1] mpi: Open MPI v5.0.7rc2, PMIx OpenPMIx 5.0.5 (on host1)
+```
+
+tt-run relays program startup and MPI initialization checkpoints to the guard. One `--launch-timeout` budget
+(120 seconds by default, `0` disables it) begins at launch and covers both starting every rank program and
+finishing any MPI initialization reported as pending by the workload. If startup exceeds that budget, the guard reports the
+affected ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
+
+The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
+MPI version, set by tt-run) differs from the wrapper's version, a third line warns that the mixed install is
+unsupported. The job goes on. A failed exec produces a rank failure with exit code 127, such as
+`cannot run PROGRAM: No such file or directory`.
 
 When a rank fails, its wrapper prints one line, which tt-run reads:
 
@@ -63,7 +89,10 @@ When a rank fails, its wrapper prints one line, which tt-run reads:
 ```
 
 Then every other rank gets SIGTERM, closes and exits (with whatever code it exits on SIGTERM, 143 by default); the job
-returns 137.
+returns 137. The host in every line is the kernel's hostname, or `RUNNER_NAME` when that is a generic container name
+(`localhost`, `mpirun-host`), so a CI annotation names the runner. Under GitHub Actions tt-run also prints its verdict
+as a workflow annotation (`::error title=tt-run: job failed (rank failure, rank 1 on host1)::...`, a `::warning` for
+a stop or a mixed MPI install), so the failing rank, its host and the cause show on the run's summary page.
 
 - **A failure** is a rank that dies (a signal: 128 + the signal), exits non-zero without a stop having reached it, or
   writes `failed <code> <reason>` to `TT_RUN_RANK_FD` (reported at once, before the rank has closed).
@@ -80,6 +109,8 @@ returns 137.
   stop grace later. In a container, where the wrapper's parent is the container's init, the daemon is the one in
   `PMIX_SERVER_TMPDIR`, and its loss is seen as the PMIx connection dropping.
 - **Ctrl-C at mpirun** is still prterun's kill (SIGTERM, then SIGKILL 250 ms later). Only tt-run makes it graceful.
+- **Report codes**: [the private report definitions](tt_run/mpi_rank_report.hpp) define the
+  shared C++ report structure and codes. The hundreds digit identifies the category (5 program, 6 launch, 7 checkpoint). The guard writes reports as JSON lines for tt-run.
 - **One more process per rank**: the rank is the wrapper's child. Tools that find a rank by its parent pid see the
   wrapper first.
 
@@ -87,21 +118,25 @@ returns 137.
 
 ```
 tt-run-rank [--stop-grace <s>] [--on-peer-exit stop|notify] -- <program> [args...]
-tt-run-rank --guard <launcher pid> [<signal tool>] [--stop-grace <s>]
-tt-run-rank --uri <prterun PMIx server URI> --signal <N>
+tt-run-guard <launcher pid> [<signal tool>] [--drain-fd <fd>] [--stop-grace <s>]
+              [--expected-ranks <count> [--launch-timeout <s>]]
+tt-run-guard --uri <prterun PMIx server URI> --signal <N>
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--stop-grace <s>` | 120 | How long the rank has to exit after a stop reached it before the wrapper kills it (137). tt-run passes `max(grace - 2, grace / 2)` of its own `TT_RUN_STOP_GRACE_S`, so the wrapper forces first. |
+| `--stop-grace <s>` | 120 | How long the rank has to exit after a stop reached it before the wrapper kills it (137). tt-run passes `max(grace - 2, grace / 2)` of its resolved stop grace, so the wrapper forces first. |
 | `--on-peer-exit stop` | yes | When another rank fails, write `exit <rank> <code> <signal> <reason>` to `TT_RUN_RANK_EVENTS_FD`, then send this rank SIGTERM: the job stops. |
 | `--on-peer-exit notify` | | The same line, then SIGUSR1 and no SIGTERM: the job goes on and the rank decides. A program with no SIGUSR1 handler (it would die of it) gets the SIGTERM instead. MPI calls on the dead rank fail only with ULFM's heartbeat detector on (the `mpi_ft_detector` options above; tt-run adds them). A collective that included the dead rank returns an error, not data: recover with `MPIX_Comm_revoke` / `MPIX_Comm_shrink`. The failure line ends "the job goes on (exit N)" and the job still returns N. |
-| `--guard` | | Started by tt-run next to the launcher: stops the job gracefully if tt-run itself is killed. |
+| `--launch-timeout <s>` | 120 | Startup deadline when the guard is given `--expected-ranks`. Set to `0` to disable it. |
+| `tt-run-guard <launcher pid>` | | Started by tt-run next to the launcher: stops the job gracefully if tt-run itself is killed. |
 | `--uri ... --signal N` | | Send signal N to every rank of a running prterun job through PRRTE job control (tt-run's stop). Exit 0 on success, 1 on a PMIx error, 2 on bad arguments, 3 without PMIx. |
+
+The wrapper writes a peer's exit record before choosing a signal. In notify mode, a workload with a SIGUSR1 handler can read the record from its event pipe. The wrapper falls back to SIGTERM if it cannot deliver the notification. [C++ interface](tt_run/README.md)
 
 | Variable | Set by | Meaning |
 |---|---|---|
-| `TT_RUN_RANK_FD` | the wrapper, for the rank | Write `failed <code> <reason>` here to report a failure before the rank closes. |
+| `TT_RUN_RANK_FD` | the wrapper, for the rank | One versioned JSON report per line. Checkpoints carry a code and state. Application checkpoints may also carry a numeric `checkpoint_id`. The optional detail is for display. The wrapper supplies rank and host. It publishes application milestones to the guard over PMIx when available. The original `failed <code> <reason>` form is also supported. |
 | `TT_RUN_RANK_EVENTS_FD` | the wrapper, for the rank | Read `exit <rank> <code> <signal> <reason>` lines here when another rank failed. |
 
 The wrapper talks to its PMIx server as a tool (one connection per rank). Without PMIx in the build, or when it cannot

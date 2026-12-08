@@ -110,7 +110,7 @@ elif command -v tt-run >/dev/null 2>&1; then ttrun_cmd=(tt-run)
 else ttrun_cmd=(python3 -m ttnn.distributed.ttrun); fi
 "${ttrun_cmd[@]}" --help >/dev/null 2>&1 || { echo "::error::tt-run is not runnable here: ${ttrun_cmd[*]}"; exit 1; }
 # A stop that has to be forced is forced within the harness's own `timeout 120`.
-export TT_RUN_STOP_GRACE_S="${TT_RUN_STOP_GRACE_S:-30}"
+ttrun_cmd+=(--stop-grace 30)
 
 # One rank per host. tt-run starts one app context per rank, so -np or --map-by node in --mpi-args would multiply
 # the ranks or pile them on the first host; a rankfile places rank r on host r. It sits under the working directory
@@ -324,15 +324,16 @@ echo "       SIGTERM, tt-run returns 130 and Phase 2 never starts."
 tree="$(dirname "$probe")/tree"  # under the probe's directory: removed with it on every host
 repo="${TT_METAL_HOME:-$(pwd)}"
 tt_run_rank="$repo/build/tools/scaleout/tt-run-rank"
+tt_run_guard="$repo/build/tools/scaleout/tt-run-guard"
 p1_log="$(mktemp)"
-if [ ! -x "$tt_run_rank" ]; then
-  echo "::error::  FAIL  multihost_phase1_interrupt  (tt-run-rank is not built: $tt_run_rank)"; failures=$((failures + 1))
+if [ ! -x "$tt_run_rank" ] || [ ! -x "$tt_run_guard" ]; then
+  echo "::error::  FAIL  multihost_phase1_interrupt  (tt-run-rank and tt-run-guard are required)"; failures=$((failures + 1))
 else
   grb="$(mktemp)"; printf '#!/bin/sh\nexec %s\n' "$probe" >"$grb"
   # tt-run looks generate_rank_bindings up on the launch host (CI's runner is not one of the hosts), the ranks on theirs
   mkdir -p "$tree/build/tools/scaleout" && ln -sfn "$repo/tt_metal" "$tree/tt_metal" && ln -sfn "$repo/tests" "$tree/tests" \
     && cp -f "$grb" "$tree/build/tools/scaleout/generate_rank_bindings" && chmod +x "$tree/build/tools/scaleout/generate_rank_bindings" \
-    && cp -f "$tt_run_rank" "$tree/build/tools/scaleout/tt-run-rank" \
+    && cp -f "$tt_run_rank" "$tt_run_guard" "$tree/build/tools/scaleout/" \
     || { echo "::error::could not build the Phase 1 tree on the launch host"; exit 1; }
   for host in $(host_names); do
     remote_sh "$host" "mkdir -p '$tree/build/tools/scaleout' && ln -sfn '$repo/tt_metal' '$tree/tt_metal' && ln -sfn '$repo/tests' '$tree/tests'" \

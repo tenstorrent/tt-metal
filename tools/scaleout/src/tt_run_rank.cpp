@@ -8,65 +8,53 @@
 //   tt-run-rank [--stop-grace <s>] [--on-peer-exit stop|notify] -- <program> [args...]
 //
 // It runs the program as its child and passes it every signal the launcher sends. It connects to its PMIx server as a
-// tool for the whole run. The program fails when it writes "failed <code> <reason>" to TT_RUN_RANK_FD (read at once),
-// or ends non-zero without a stop having reached it: the wrapper prints "[rank R] <reason> (on HOST, pid P); stopping
-// the job (exit CODE)", which tt-run reads, and tells every other wrapper (a PMIx event). Each writes
-// "exit <rank> <code> <signal> <reason>" to its program's TT_RUN_RANK_EVENTS_FD, then sends it SIGTERM (stop) or
-// SIGUSR1 (notify: the job goes on; a program with no SIGUSR1 handler gets the stop instead). A wrapper whose program
-// failed or was stopped holds its own exit until every rank has exited (up to the grace + 10 s when stopping), so the
-// launcher kills no rank still closing; the failed rank's wrapper leaves first, so the launcher returns its code. A
-// program still running --stop-grace seconds (120) after a stop reached it is killed (137). If the daemon that started
-// this wrapper dies, the program is sent SIGTERM, then SIGKILL the stop grace later.
+// tool for the whole run. It sends each failure to the guard as a JSON report.
+// The program fails when it writes "failed <code> <reason>" to TT_RUN_RANK_FD (read at once), or ends non-zero without
+// a stop having reached it: the wrapper prints "[rank R] <reason> (on HOST, pid P); stopping the job (exit CODE)",
+// which tt-run reads, and tells every other wrapper (a PMIx event). Each writes "exit <rank> <code> <signal> <reason>"
+// to its program's TT_RUN_RANK_EVENTS_FD, then sends it SIGTERM (stop) or SIGUSR1 (notify: the job goes on; a program
+// with no SIGUSR1 handler gets the stop instead). A wrapper whose program failed or was stopped holds its own exit
+// until every rank has exited (up to the grace + 10 s when stopping), so the launcher kills no rank still closing; the
+// failed rank's wrapper leaves first, so the launcher returns its code. A program still running --stop-grace seconds
+// (120) after a stop reached it is killed (137). If the daemon that started this wrapper dies, the program is sent
+// SIGTERM, then SIGKILL the stop grace later.
 //
-//   tt-run-rank --guard <launcher pid> [<signal tool>] [--stop-grace <s>]
-//
-// The guard tt-run starts next to the launcher, so the job still stops gracefully when tt-run itself is killed
-// (SIGKILL, an abort, a crash): tt-run cannot act then, and the launcher outlives it in a session of its own. tt-run
-// holds the write end of the guard's stdin and writes "done" once the job is over; it also hands the guard the read end
-// of the launcher's stderr (TT_RUN_GUARD_DRAIN_FD), which the guard drains once tt-run is gone, so prterun never writes
-// into a pipe nobody reads (it aborts the job on SIGPIPE). If stdin closes without "done", tt-run died: while the
-// launcher still runs, send SIGTERM to every rank through PRRTE job control (the signal tool, by default this binary's
-// --uri mode), wait the stop grace for the job to end, then force it through the launcher, as tt-run would have: SIGINT
-// (tt-run starts prterun with SIGTERM blocked), on which prterun kills every rank (SIGTERM, then SIGKILL 250 ms later),
-// and SIGKILL 10 s later if prterun is still there.
-//
-//   tt-run-rank --uri <prterun PMIx server URI> --signal <N>
-//
-// Send signal N to every rank of a running prterun job, on every host, through PRRTE job control: tt-run's stop
-// (SIGTERM) and the signals it passes on. Unlike a signal sent to prterun itself (SIGTERM, then SIGKILL 250 ms later),
-// the job is not aborted and no SIGKILL follows. The URI is the first line of prterun's tool rendezvous file. Exit
-// code: 0 on success, 1 on a PMIx error, 2 on bad arguments, 3 when built without PMIx.
+// Launcher guard and signal command: tt_run_guard.cpp.
 
 // Without PMIx the wrapper still passes signals on, stops a rank whose daemon died and prints the stop line, but leaves
 // ending the job to the launcher; the --uri mode fails, so tt-run and the guard force a stop instead.
+#include "tt_run_common.hpp"
+#include "tt_run/mpi_rank_report.hpp"
 #ifdef TT_RUN_RANK_HAS_PMIX
 #include <pmix.h>
 #include <pmix_tool.h>
 #endif
+#include <filesystem>
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
+#include <dlfcn.h>
 #include <fcntl.h>
-#include <glob.h>
 #include <pthread.h>
 #include <sys/prctl.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+using namespace tt::tt_metal::distributed::multihost;
+using namespace tt::scaleout;
 
 namespace {
 
 constexpr int kDumpBoundTicks = 100;  // 10 s: how long a crash may write its core dump before it is cut short
-
 // Every signal tt-run passes on to the ranks. Caught here so it reaches the program, not this wrapper: SIGALRM would
 // kill the wrapper (and its program with it) and SIGTSTP would pause only the wrapper.
 constexpr int kForwarded[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGTSTP, SIGCONT, SIGWINCH};
@@ -154,288 +142,98 @@ bool core_dumping(pid_t pid) {
     return dumping;
 }
 
-// The process start time (/proc/<pid>/stat field 22), 0 when the process is gone or a zombie: with the pid, it tells
-// the launcher this guard watches from an unrelated process that reused its pid.
-unsigned long long start_time(pid_t pid) {
-    char path[64];
-    std::snprintf(path, sizeof path, "/proc/%d/stat", static_cast<int>(pid));
-    FILE* f = std::fopen(path, "r");
-    if (f == nullptr) {
-        return 0;
-    }
-    char buf[1024] = {};
-    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
-    std::fclose(f);
-    buf[n] = '\0';
-    const char* p = std::strrchr(buf, ')');  // the command name can hold spaces and parentheses
-    if (p == nullptr || p[1] == '\0' || p[2] == 'Z') {
-        return 0;
-    }
-    p += 2;  // field 3, the state
-    for (int field = 3; field < 22 && p != nullptr; ++field) {
-        p = std::strchr(p, ' ');
-        p = p != nullptr ? p + 1 : nullptr;
-    }
-    return p != nullptr ? std::strtoull(p, nullptr, 10) : 0;
-}
-
-// Whether path is this user's own entry, not a symlink: the only kind read from the shared tmpdir.
-bool owned(const char* path) {
-    struct stat st{};
-    return ::lstat(path, &st) == 0 && st.st_uid == ::getuid() && !S_ISLNK(st.st_mode);
-}
-
-// prterun's PMIx server URI for tools: the first line of <tmpdir>/prterun.<host>.<pid>.<uid>/pmix.<host>.tool.<pid>
-// (ttrun.py LaunchedJob.prterun_tool_uri), empty while it is not there. Only this user's directory and file count (by
-// name and by owner): another user cannot point the stop at a server of theirs.
-std::string tool_uri(pid_t pid) {
-    const char* tmp = std::getenv("TMPDIR");
-    // This host's only (TMPDIR may be shared storage, where another host's prterun can have the same pid). PRRTE names
-    // the directory after the host, without its domain by default.
-    char host[256] = {};
-    ::gethostname(host, sizeof host - 1);
-    const std::string full = host, short_name = full.substr(0, full.find('.'));
-    std::string uri;
-    glob_t found{};
-    int globbed = GLOB_NOMATCH;
-    for (const std::string& h : {short_name, full}) {
-        const std::string pattern = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/prterun." + h + "." +
-                                    std::to_string(pid) + "." + std::to_string(::getuid()) + "/pmix.*.tool." +
-                                    std::to_string(pid);
-        if (::glob(pattern.c_str(), globbed == 0 ? GLOB_APPEND : 0, nullptr, &found) == 0) {
-            globbed = 0;
+// ---- this host's MPI install, as the rank will load it -----------------------------------------------------------
+// The Open MPI library this host resolves (dlopen, the same lookup the program's own link will do) and the PMIx library
+// this wrapper is running on. The version token after "Open MPI v" (e.g. 5.0.7rc2), empty when there is no libmpi here.
+std::string host_open_mpi_version() {
+    for (const char* name : {"libmpi.so.40", "libmpi.so"}) {
+        void* lib = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+        if (lib == nullptr) {
+            continue;
         }
-        if (h == full) {
-            break;
-        }
-    }
-    if (globbed == 0) {
-        for (size_t i = 0; i < found.gl_pathc && uri.empty(); ++i) {
-            const std::string file = found.gl_pathv[i];
-            if (!owned(file.substr(0, file.rfind('/')).c_str()) || !owned(file.c_str())) {
-                continue;
-            }
-            if (FILE* f = std::fopen(found.gl_pathv[i], "r")) {
-                char line[1024] = {};
-                if (std::fgets(line, sizeof line, f) != nullptr) {
-                    uri = line;
-                    uri.erase(uri.find_last_not_of(" \r\n") + 1);
+        using get_version_t = int (*)(char*, int*);
+        auto get_version = reinterpret_cast<get_version_t>(::dlsym(lib, "MPI_Get_library_version"));
+        std::string out;
+        if (get_version != nullptr) {
+            char buf[512] = {};
+            int len = 0;
+            if (get_version(buf, &len) == 0) {
+                const std::string text(buf, static_cast<size_t>(std::max(0, std::min(len, 511))));
+                const auto at = text.find("Open MPI v");
+                if (at != std::string::npos) {
+                    const auto end = text.find_first_of(", \n", at + 10);
+                    out = text.substr(at + 10, end == std::string::npos ? std::string::npos : end - (at + 10));
                 }
-                std::fclose(f);
             }
         }
+        ::dlclose(lib);
+        if (!out.empty()) {
+            return out;
+        }
     }
-    ::globfree(&found);
-    return uri;
+    return "";
 }
 
-// Run the signal tool (tt-run-rank --uri) to send SIGTERM to every rank; "" when sent, else why not. Bounded.
-std::string stop_ranks(const char* helper, pid_t launcher) {
-    if (helper == nullptr || *helper == '\0') {
-        return "no signal tool";
-    }
-    std::string uri;
-    for (int i = 0; i < 50 && uri.empty(); ++i) {  // a launcher started a moment ago may not have published it yet
-        uri = tool_uri(launcher);
-        if (uri.empty()) {
-            ::usleep(100000);
-        }
-    }
-    if (uri.empty()) {
-        return "no rendezvous file for prterun pid " + std::to_string(launcher);
-    }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        return std::string("fork: ") + std::strerror(errno);
-    }
-    if (pid == 0) {
-        ::execl(helper, helper, "--uri", uri.c_str(), "--signal", "15", static_cast<char*>(nullptr));
-        ::_exit(127);
-    }
-    int status = 0;
-    for (int i = 0; i < 100; ++i) {  // 10 s
-        if (::waitpid(pid, &status, WNOHANG) == pid) {
-            return WIFEXITED(status) && WEXITSTATUS(status) == 0
-                       ? ""
-                       : "the signal tool exited " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-        }
-        ::usleep(100000);
-    }
-    ::kill(pid, SIGKILL);
-    ::waitpid(pid, &status, 0);
-    return "the signal tool timed out";
-}
-
-int signal_job(int argc, char** argv) {
-    const char* uri = nullptr;
-    int32_t signum = SIGTERM;
-    for (int i = 1; i + 1 < argc; i += 2) {
-        if (std::strcmp(argv[i], "--uri") == 0) {
-            uri = argv[i + 1];
-        } else if (std::strcmp(argv[i], "--signal") == 0) {
-            signum = static_cast<int32_t>(std::atoi(argv[i + 1]));
-        }
-    }
-    if (uri == nullptr) {
-        std::fprintf(stderr, "usage: %s --uri <prterun PMIx URI> --signal <N>\n", argv[0]);
-        return 2;
-    }
-#ifndef TT_RUN_RANK_HAS_PMIX
-    std::fprintf(stderr, "tt-run-rank: built without PMIx; cannot signal the job (signal %d)\n", signum);
-    return 3;
+std::string host_pmix_version() {
+#ifdef TT_RUN_RANK_HAS_PMIX
+    const char* v = PMIx_Get_version();
+    return v != nullptr ? v : "";
 #else
-
-    // Identify as a tool with a namespace of our own, the way PRRTE's own tools (pterm) do.
-    char nspace[PMIX_MAX_NSLEN + 1];
-    std::snprintf(nspace, sizeof nspace, "tt-run-rank.%d", static_cast<int>(::getpid()));
-    pmix_rank_t rank = 0;
-    pmix_info_t init[3];
-    PMIX_INFO_LOAD(&init[0], PMIX_TOOL_NSPACE, nspace, PMIX_STRING);
-    PMIX_INFO_LOAD(&init[1], PMIX_TOOL_RANK, &rank, PMIX_PROC_RANK);
-    PMIX_INFO_LOAD(&init[2], PMIX_SERVER_URI, uri, PMIX_STRING);
-    pmix_proc_t me;
-    pmix_status_t rc = PMIx_tool_init(&me, init, 3);
-    if (rc != PMIX_SUCCESS) {
-        std::fprintf(stderr, "tt-run-rank: PMIx_tool_init(%s): %s\n", uri, PMIx_Error_string(rc));
-        for (auto& info : init) {
-            PMIX_INFO_DESTRUCT(&info);
-        }
-        return 1;
-    }
-
-    // No targets: every rank of the job this prterun runs.
-    pmix_info_t directive;
-    PMIX_INFO_LOAD(&directive, PMIX_JOB_CTRL_SIGNAL, &signum, PMIX_INT32);
-    rc = PMIx_Job_control(nullptr, 0, &directive, 1, nullptr, nullptr);
-    if (rc != PMIX_SUCCESS) {
-        std::fprintf(stderr, "tt-run-rank: PMIx_Job_control(signal %d): %s\n", signum, PMIx_Error_string(rc));
-    }
-    PMIX_INFO_DESTRUCT(&directive);
-    for (auto& info : init) {
-        PMIX_INFO_DESTRUCT(&info);
-    }
-    PMIx_tool_finalize();
-    return rc == PMIX_SUCCESS ? 0 : 1;
+    return "";
 #endif
 }
 
-int guard(int argc, char** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "usage: %s --guard <launcher pid> [<signal tool>] [--stop-grace <s>]\n", argv[0]);
-        return 2;
-    }
-    const pid_t launcher = static_cast<pid_t>(std::atoi(argv[2]));
-    const char* helper = argc > 3 && std::strncmp(argv[3], "--", 2) != 0 ? argv[3] : nullptr;
-    const pid_t ttrun = ::getppid();
-    const unsigned long long started = start_time(launcher);
-    ::signal(SIGPIPE, SIG_IGN);
-    ::signal(SIGHUP, SIG_IGN);
-    ::signal(SIGINT, SIG_IGN);  // a stop at tt-run is tt-run's; this guard acts only when tt-run is gone
-
-    // Block until tt-run says the job is over ("done") or its end of the pipe closes.
-    std::string said;
-    char buf[64];
-    for (;;) {
-        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof buf);
-        if (n > 0) {
-            said.append(buf, static_cast<size_t>(n));
-            if (said.find("done") != std::string::npos) {
-                return 0;
-            }
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
-    const auto launcher_running = [&] { return started != 0 && start_time(launcher) == started; };
-    if (!launcher_running()) {
-        return 0;  // tt-run ended with its job
-    }
-    // tt-run read the launcher's stderr; with tt-run gone nothing does, and prterun aborts the job (SIGKILL to every
-    // rank) after about ten SIGPIPEs. tt-run handed this guard the pipe's read end: drain it to the terminal from now
-    // on, for as long as the launcher writes, so the stop below stays graceful and its output is not lost.
-    if (const char* fd_text = std::getenv("TT_RUN_GUARD_DRAIN_FD"); fd_text != nullptr && *fd_text != '\0') {
-        const int fd = std::atoi(fd_text);
-        std::thread([fd] {
-            char chunk[4096];
-            ssize_t n = 0;
-            while ((n = ::read(fd, chunk, sizeof chunk)) > 0 || (n < 0 && errno == EINTR)) {
-                if (n > 0) {
-                    (void)!::write(STDERR_FILENO, chunk, static_cast<size_t>(n));
-                }
-            }
-        }).detach();
-    }
-
-    const char* g = std::getenv("TT_RUN_STOP_GRACE_S");
-    double grace = (g != nullptr && *g != '\0') ? std::atof(g) : 120.0;
-    for (int i = 3; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--stop-grace") == 0 && std::atof(argv[i + 1]) > 0) {
-            grace = std::atof(argv[i + 1]);
-        }
+// One line with this host's versions, and a HARD warning when its Open MPI differs from the launch host's
+// (TT_RUN_LAUNCH_MPI, set by tt-run from its own mpirun --version). The job goes on: a mixed install may work, and the
+// warning is what names the host when it does not.
+void say_versions(const std::string& host) {
+    const std::string mpi = host_open_mpi_version();
+    const std::string pmix = host_pmix_version();
+    if (mpi.empty() && pmix.empty()) {
+        return;
     }
     std::fprintf(
         stderr,
-        "[tt-run guard] tt-run (pid %d) ended while its job was still running (prterun pid %d): stopping the job\n",
-        static_cast<int>(ttrun),
-        static_cast<int>(launcher));
-    const std::string why = stop_ranks(helper, launcher);
-    if (why.empty()) {
+        "[rank %s] mpi: Open MPI v%s, PMIx %s (on %s)\n",
+        rank_name(),
+        mpi.empty() ? "?" : mpi.c_str(),
+        pmix.empty() ? "?" : pmix.c_str(),
+        host.c_str());
+    const char* launch = std::getenv("TT_RUN_LAUNCH_MPI");
+    if (launch != nullptr && *launch != '\0' && !mpi.empty() && mpi != launch) {
         std::fprintf(
             stderr,
-            "[tt-run guard] sent SIGTERM to all ranks; waiting up to %g s for them to exit, then forcing\n",
-            grace);
-        for (double waited = 0.0; waited < grace; waited += 0.2) {
-            if (!launcher_running()) {
-                std::fprintf(stderr, "[tt-run guard] the job ended after the stop\n");
-                return 0;
-            }
-            ::usleep(200000);
-        }
+            "[rank %s] WARNING: this host runs Open MPI v%s but the launch host runs Open MPI v%s: a mixed MPI install "
+            "is unsupported and may fail or hang later; the job goes on (on %s)\n",
+            rank_name(),
+            mpi.c_str(),
+            launch,
+            host.c_str());
     }
-    if (!launcher_running()) {
-        return 0;
-    }
-    std::fprintf(
-        stderr,
-        "[tt-run guard] job forced down (%s): the launcher kills every rank (SIGTERM, then SIGKILL 250 ms later) "
-        "without "
-        "a graceful shutdown, so devices may be left unhealthy. Run tt-smi -r on the job's hosts before the next "
-        "run.\n",
-        why.empty() ? "ranks did not exit within the stop grace" : why.c_str());
-    ::kill(launcher, SIGINT);  // tt-run starts prterun with SIGTERM blocked; SIGINT is its kill path too
-    for (int i = 0; i < 100 && launcher_running(); ++i) {  // 10 s, tt-run's SIGNAL_FORWARD_GRACE_S
-        ::usleep(100000);
-    }
-    if (launcher_running()) {
-        ::kill(launcher, SIGKILL);
-    }
-    return 1;
+    std::fflush(stderr);
 }
 
 // ---- tt-run-rank -- <program>: running one rank -----------------------------------------------------------------
 struct Job {
     int me = -1;
     std::string nspace;
-    bool notify = false;   // --on-peer-exit notify
-    double grace = 120.0;  // --stop-grace
-    int events_fd = -1;    // the write end of the program's TT_RUN_RANK_EVENTS_FD
-    bool tool = false;     // connected to the PMIx server as a tool
-    bool origin = false;   // this rank failed first-hand (not a report of a failed peer)
-    int reported = 0;      // the code its stop line gave
-    pid_t daemon = -1;     // the launcher's daemon that started this rank
+    bool notify = false;                      // --on-peer-exit notify
+    double grace = kDefaultStopGraceSeconds;  // --stop-grace
+    int events_fd = -1;                       // the write end of the program's TT_RUN_RANK_EVENTS_FD
+    bool tool = false;                        // connected to the PMIx server as a tool
+    bool origin = false;                      // this rank failed first-hand (not a report of a failed peer)
+    int reported = 0;                         // the code its stop line gave
+    pid_t daemon = -1;                        // the launcher's daemon that started this rank
     std::mutex mu;
     std::vector<char> ended;  // the ranks whose program has ended
+#ifdef TT_RUN_RANK_HAS_PMIX
+    void on_peer(const std::string& what);
+
+private:
+    int peer_exit_signal(pid_t child, int rank, int code, int sig, const std::string& reason) const;
+#endif
 };
 Job g_job;
-
-std::string host_name() {
-    char host[256] = "?";
-    ::gethostname(host, sizeof host - 1);
-    return host;
-}
 
 #ifdef TT_RUN_RANK_HAS_PMIX
 // Whether the process has a handler for the signal (/proc/<pid>/status SigCgt).
@@ -455,39 +253,39 @@ bool catches(pid_t pid, int sig) {
     return ((caught >> (sig - 1)) & 1ULL) != 0;
 }
 
-// What a wrapper says of its program: "failed <rank> <code> <signal> <reason>" (stop or notify the others) or
-// "ended <rank> <code>" (count it).
-void on_peer(const std::string& what) {
+// Write the exit record before choosing a signal. An undeliverable notification must stop the rank.
+int Job::peer_exit_signal(pid_t child, int rank, int code, int sig, const std::string& reason) const {
+    const auto line =
+        "exit " + std::to_string(rank) + " " + std::to_string(code) + " " + std::to_string(sig) + " " + reason + "\n";
+    const bool delivered = events_fd >= 0 && write_rank_line(events_fd, line);
+    return notify && delivered && catches(child, SIGUSR1) ? SIGUSR1 : SIGTERM;
+}
+
+void Job::on_peer(const std::string& what) {
     char kind[16] = {};
     int rank = -1, code = 0, sig = 0, used = 0;
     if (std::sscanf(what.c_str(), "%15s %d %d %d %n", kind, &rank, &code, &sig, &used) < 3 || rank < 0) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_job.mu);
+    std::lock_guard<std::mutex> lock(mu);
     if (std::strcmp(kind, "ended") == 0) {
-        if (rank < static_cast<int>(g_job.ended.size())) {
-            g_job.ended[rank] = 1;
+        if (rank < static_cast<int>(ended.size())) {
+            ended[rank] = 1;
         }
         return;
     }
     const pid_t child = static_cast<pid_t>(g_child);  // read once: the main loop may reap the program meanwhile
-    if (rank == g_job.me || child <= 0) {
+    if (std::strcmp(kind, "failed") != 0 || rank == me || child <= 0) {
         return;
     }
-    const std::string line = "exit " + std::to_string(rank) + " " + std::to_string(code) + " " + std::to_string(sig) +
-                             " " + what.substr(static_cast<size_t>(used)) + "\n";
-    if (g_job.events_fd >= 0) {
-        (void)!::write(g_job.events_fd, line.data(), line.size());
-    }
-    if (g_job.notify && catches(child, SIGUSR1)) {
-        ::kill(child, SIGUSR1);
-    } else if (g_stop_signal == 0) {  // stop mode, or a program that would die of SIGUSR1: the stop
-        g_stop_signal = SIGTERM;
-        ::kill(child, SIGTERM);
+    if (g_stop_signal == 0) {
+        const int sig_to_send = peer_exit_signal(child, rank, code, sig, what.substr(static_cast<size_t>(used)));
+        if (sig_to_send == SIGTERM) {
+            g_stop_signal = SIGTERM;
+        }
+        ::kill(child, sig_to_send);
     }
 }
-
-constexpr pmix_status_t kPeerEvent = PMIX_EXTERNAL_ERR_BASE - 4242;  // payload "tt.peer": "<nspace> <what>"
 
 void peer_event(
     size_t,
@@ -503,7 +301,7 @@ void peer_event(
         if (std::strcmp(info[i].key, "tt.peer") == 0 && info[i].value.type == PMIX_STRING) {
             const std::string w = info[i].value.data.string;
             if (w.compare(0, g_job.nspace.size() + 1, g_job.nspace + " ") == 0) {
-                on_peer(w.substr(g_job.nspace.size() + 1));
+                g_job.on_peer(w.substr(g_job.nspace.size() + 1));
             }
         }
     }
@@ -550,7 +348,7 @@ void connect_tool(pid_t daemon) {
         ::globfree(&found);
     }
     std::string uri;
-    if (FILE* f = owned(file.c_str()) ? std::fopen(file.c_str(), "r") : nullptr) {
+    if (FILE* f = is_owned_rendezvous_path(file.c_str()) ? std::fopen(file.c_str(), "r") : nullptr) {
         char line[1024] = {};
         if (std::fgets(line, sizeof line, f) != nullptr) {
             uri = line;
@@ -572,16 +370,7 @@ void connect_tool(pid_t daemon) {
         ::sigaddset(&forwarded, s);
     }
     ::pthread_sigmask(SIG_BLOCK, &forwarded, &previous);
-    pmix_rank_t zero = 0;
-    pmix_info_t init[3];
-    PMIX_INFO_LOAD(&init[0], PMIX_TOOL_NSPACE, tool_ns, PMIX_STRING);
-    PMIX_INFO_LOAD(&init[1], PMIX_TOOL_RANK, &zero, PMIX_PROC_RANK);
-    PMIX_INFO_LOAD(&init[2], PMIX_SERVER_URI, uri.c_str(), PMIX_STRING);
-    pmix_proc_t me;
-    pmix_status_t rc = uri.empty() ? PMIX_ERR_NOT_FOUND : PMIx_tool_init(&me, init, 3);
-    for (auto& i : init) {
-        PMIX_INFO_DESTRUCT(&i);
-    }
+    pmix_status_t rc = uri.empty() ? PMIX_ERR_NOT_FOUND : connect_pmix_tool(tool_ns, uri.c_str());
     pmix_status_t code = kPeerEvent;
     if (rc == PMIX_SUCCESS) {
         rc = PMIx_Register_event_handler(&code, 1, nullptr, 0, peer_event, nullptr, nullptr);
@@ -620,19 +409,26 @@ void connect_tool(pid_t daemon) {
 #endif
 }
 
-// Tell every wrapper of the job (this one included) what became of this rank's program.
-void tell(const std::string& what) {
+// Tell every wrapper of the job (this one included) what became of this rank's program; a report rides along for the
+// guard ("tt.report", which the other wrappers ignore).
+bool tell(const std::string& what, const std::string& report = "") {
 #ifdef TT_RUN_RANK_HAS_PMIX
     if (!g_job.tool) {
-        return;
+        return false;
     }
     const std::string payload = g_job.nspace + " " + what;
-    pmix_info_t info;
-    PMIX_INFO_LOAD(&info, "tt.peer", payload.c_str(), PMIX_STRING);
-    (void)PMIx_Notify_event(kPeerEvent, nullptr, PMIX_RANGE_GLOBAL, &info, 1, nullptr, nullptr);
-    PMIX_INFO_DESTRUCT(&info);
+    pmix_info_t info[2];
+    PMIX_INFO_LOAD(&info[0], "tt.peer", payload.c_str(), PMIX_STRING);
+    PMIX_INFO_LOAD(&info[1], "tt.report", report.c_str(), PMIX_STRING);
+    const auto rc =
+        PMIx_Notify_event(kPeerEvent, nullptr, PMIX_RANGE_GLOBAL, info, report.empty() ? 1 : 2, nullptr, nullptr);
+    PMIX_INFO_DESTRUCT(&info[0]);
+    PMIX_INFO_DESTRUCT(&info[1]);
+    return rc == PMIX_SUCCESS;
 #else
     (void)what;
+    (void)report;
+    return false;
 #endif
 }
 
@@ -666,6 +462,12 @@ void stop_job() {
 
 // This rank's program failed: say so (tt-run reads the line), tell the other wrappers, and stop the job unless notify.
 void report(const std::string& how, int code, int sig, pid_t pid) {
+    RankReport what{sig != 0 ? RankReportCode::PROGRAM_SIGNALED : RankReportCode::PROGRAM_FAILED, host_name(), how};
+    what.rank = g_job.me;
+    what.exit_code = code;
+    what.signal = sig;
+    what.message = how;
+    const std::string json = encode_rank_report(what);
     g_reported = 1;
     g_job.reported = code;
     g_job.origin = how.find("MPI_ERR_PROC_FAILED") == std::string::npos;  // a dead peer's symptom is not the origin
@@ -679,7 +481,9 @@ void report(const std::string& how, int code, int sig, pid_t pid) {
         g_job.notify ? "the job goes on" : "stopping the job",
         code);
     std::fflush(stderr);
-    tell("failed " + std::to_string(g_job.me) + " " + std::to_string(code) + " " + std::to_string(sig) + " " + how);
+    tell(
+        "failed " + std::to_string(g_job.me) + " " + std::to_string(code) + " " + std::to_string(sig) + " " + how,
+        json);
     if (!g_job.notify) {
         if (g_job.tool) {
             ::usleep(200000);  // the event, with its line, reaches the ranks first
@@ -710,20 +514,67 @@ void hold() {
     }
 }
 
-// Read what the program wrote on TT_RUN_RANK_FD; a "failed <code> <reason>" line reports its failure at once.
-void read_words(int fd, std::string& said, pid_t child) {
+// Keep each checkpoint in one write. stdio can split even a short JSON line between writes,
+// allowing MPI output forwarding to interleave another rank's stderr in the middle of the frame.
+void emit_checkpoint(const RankReport& checkpoint, const std::string& prefix = {}) {
+    const std::string json = encode_rank_report(checkpoint);
+    // Application milestones can arrive in bursts. Use the guard's PMIx report channel so MPI stdout/stderr
+    // forwarding cannot splice two events. Keep a local diagnostic for plain mpirun. When submission fails,
+    // the ordinary report prefix tells tt-run to relay the frame through guard stdin.
+    const bool published = checkpoint.code == RankReportCode::APPLICATION_CHECKPOINT && tell("checkpoint", json);
+    const std::string line =
+        prefix + (published ? "[tt-run-rank] PMIx report " : "[tt-run-rank] report ") + json + "\n";
+    if (line.size() > PIPE_BUF) {
+        std::fputs("[tt-run-rank] checkpoint exceeds the atomic pipe write limit\n", stderr);
+        return;
+    }
+    (void)write_rank_line(STDERR_FILENO, line);
+}
+
+std::optional<RankReport> decode_workload_report(const std::string& line) {
+    if (!line.starts_with("failed ")) {
+        return decode_rank_report(line);
+    }
+    int code = 0;
+    int used = 0;
+    if (std::sscanf(line.c_str(), "failed %d %n", &code, &used) != 1) {
+        return std::nullopt;
+    }
+    RankReport report;
+    report.code = RankReportCode::PROGRAM_FAILED;
+    report.exit_code = code;
+    report.message = line.substr(static_cast<size_t>(used));
+    return report;
+}
+
+// Workloads report checkpoints and failures on TT_RUN_RANK_FD. Retain the original failure wire format for older ranks.
+void read_rank_reports(int fd, std::string& buffer, pid_t child) {
     char chunk[512];
     for (ssize_t n = 0; fd >= 0 && (n = ::read(fd, chunk, sizeof chunk)) > 0;) {
-        said.append(chunk, static_cast<size_t>(n));
+        buffer.append(chunk, static_cast<size_t>(n));
     }
-    for (size_t nl = 0; (nl = said.find('\n')) != std::string::npos; said.erase(0, nl + 1)) {
-        int code = 0;
-        int used = 0;
-        const std::string line = said.substr(0, nl);
-        if (g_reported == 0 && std::sscanf(line.c_str(), "failed %d %n", &code, &used) == 1) {
-            const std::string why = line.substr(static_cast<size_t>(used));
-            report(why.empty() ? "failed" : why, code, 0, child);
+    for (size_t nl = 0; (nl = buffer.find('\n')) != std::string::npos; buffer.erase(0, nl + 1)) {
+        if (nl > PIPE_BUF) {
+            continue;
         }
+        const std::string line = buffer.substr(0, nl);
+        if (auto message = decode_workload_report(line)) {
+            if (message->checkpoint_state && message->code != RankReportCode::PROGRAM_STARTED) {
+                // Rank identity comes from the wrapper, never from the workload.
+                message->rank = g_job.me;
+                message->host = host_name();
+                message->exit_code = 0;
+                message->signal = 0;
+                emit_checkpoint(*message);
+            } else if (
+                message->code == RankReportCode::PROGRAM_FAILED && g_reported == 0 && message->exit_code > 0 &&
+                message->exit_code <= 255) {
+                report(message->message.empty() ? "failed" : message->message, message->exit_code, 0, child);
+            }
+        }
+    }
+    if (buffer.size() > PIPE_BUF) {
+        buffer.clear();
     }
 }
 
@@ -738,18 +589,40 @@ void disconnect() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::strcmp(argv[1], "--guard") == 0) {
-        return guard(argc, argv);
+    // Older launchers use these entry points. Replace this process with the installed sibling guard.
+    if (argc > 1 && (std::strcmp(argv[1], "--guard") == 0 || std::strcmp(argv[1], "--uri") == 0)) {
+        std::error_code ec;
+        auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec) {
+            auto guard = self.parent_path() / "tt-run-guard";
+            const bool legacy_guard = std::strcmp(argv[1], "--guard") == 0;
+            std::string name = guard.string();
+            std::vector<char*> args{name.data()};
+            args.insert(args.end(), argv + (legacy_guard ? 2 : 1), argv + argc);
+            char drain_option[] = "--drain-fd";
+            if (legacy_guard) {
+                if (char* fd = std::getenv("TT_RUN_GUARD_DRAIN_FD")) {
+                    args.insert(args.end(), {drain_option, fd});
+                }
+            }
+            args.push_back(nullptr);
+            ::unsetenv("TT_RUN_STOP_GRACE_S");
+            ::execv(name.c_str(), args.data());
+        }
+        std::fprintf(
+            stderr, "tt-run-rank: cannot execute tt-run-guard: %s\n", ec ? ec.message().c_str() : std::strerror(errno));
+        return 127;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--uri") == 0) {
-        return signal_job(argc, argv);
-    }
+    bool explicit_grace = false;
     int first = 1;
-    for (; first + 1 < argc && std::strncmp(argv[first], "--", 2) == 0 && argv[first][2] != '\0'; first += 2) {
-        if (std::strcmp(argv[first], "--stop-grace") == 0 && std::atof(argv[first + 1]) > 0) {
-            g_job.grace = std::atof(argv[first + 1]);
+    for (; first < argc && std::strncmp(argv[first], "--", 2) == 0 && argv[first][2] != '\0'; first += 2) {
+        if (std::strcmp(argv[first], "--stop-grace") == 0) {
+            explicit_grace = true;
+            if (!parse_stop_grace(argv[first + 1], g_job.grace)) {
+                return 2;
+            }
         } else if (
-            std::strcmp(argv[first], "--on-peer-exit") == 0 &&
+            first + 1 < argc && std::strcmp(argv[first], "--on-peer-exit") == 0 &&
             (std::strcmp(argv[first + 1], "stop") == 0 || std::strcmp(argv[first + 1], "notify") == 0)) {
             g_job.notify = std::strcmp(argv[first + 1], "notify") == 0;
         } else {
@@ -765,12 +638,23 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (!explicit_grace) {
+        if (const char* grace = std::getenv("TT_RUN_STOP_GRACE_S")) {
+            parse_stop_grace(grace, g_job.grace, "TT_RUN_STOP_GRACE_S");
+        }
+    }
+
+    ::unsetenv("TT_RUN_STOP_GRACE_S");
     ::signal(SIGCHLD, SIG_DFL);  // inherited as ignored, the kernel would reap the program and hide its status
     ::signal(SIGPIPE, SIG_IGN);  // a dead daemon's pipe must not kill this wrapper before it stops its program
     int status_pipe[2] = {-1, -1};
     int events_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};  // the child's errno if its exec fails; closed by a successful exec (O_CLOEXEC)
     if (::pipe2(status_pipe, O_CLOEXEC) != 0) {
         status_pipe[0] = status_pipe[1] = -1;
+    }
+    if (::pipe2(exec_pipe, O_CLOEXEC) != 0) {
+        exec_pipe[0] = exec_pipe[1] = -1;
     }
     if (::pipe2(events_pipe, O_CLOEXEC) != 0) {
         events_pipe[0] = events_pipe[1] = -1;
@@ -794,6 +678,12 @@ int main(int argc, char** argv) {
 
     const pid_t wrapper = ::getpid();
     const pid_t daemon = ::getppid();  // the launcher's daemon that started this rank
+    g_job.me = std::strcmp(rank_name(), "?") == 0 ? -1 : std::atoi(rank_name());
+    g_job.daemon = daemon;
+    if (const char* n = std::getenv("OMPI_COMM_WORLD_SIZE"); n != nullptr && std::atoi(n) > 0) {
+        const auto size = static_cast<size_t>(std::atoi(n));
+        g_job.ended.assign(size, 0);
+    }
     const pid_t child = ::fork();
     if (child < 0) {
         std::perror("tt-run-rank: fork");
@@ -824,11 +714,43 @@ int main(int argc, char** argv) {
             }
         }
         ::execvp(argv[first], argv + first);
-        std::fprintf(stderr, "tt-run-rank: cannot run %s: %s\n", argv[first], std::strerror(errno));
+        const int err = errno;
+        if (exec_pipe[1] >= 0) {
+            (void)!::write(exec_pipe[1], &err, sizeof err);
+        }
         ::_exit(127);
     }
     g_child = child;
     ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);  // a signal held since startup is forwarded now
+    // Confirm this rank's exec for the startup guard, or report where the program could not be run.
+    std::string exec_error;
+    if (exec_pipe[0] >= 0) {
+        ::close(exec_pipe[1]);
+        int err = 0;
+        ssize_t n = 0;
+        do {
+            n = ::read(exec_pipe[0], &err, sizeof err);
+        } while (n < 0 && errno == EINTR);
+        ::close(exec_pipe[0]);
+        if (n == static_cast<ssize_t>(sizeof err)) {
+            exec_error = std::string("cannot run ") + argv[first] + ": " + std::strerror(err);
+        }
+    }
+    if (exec_error.empty()) {
+        const RankReport started{
+            RankReportCode::PROGRAM_STARTED,
+            host_name(),
+            {},
+            g_job.me,
+            0,
+            0,
+            {},
+            rank_control::CheckpointState::REACHED};
+        emit_checkpoint(
+            started,
+            "[rank " + std::string(rank_name()) + "] up (on " + started.host + ", pid " + std::to_string(child) + ") ");
+        say_versions(host_name());
+    }
     for (const int fd : {status_pipe[1], events_pipe[0]}) {
         if (fd >= 0) {
             ::close(fd);
@@ -841,12 +763,11 @@ int main(int argc, char** argv) {
         ::fcntl(events_pipe[1], F_SETFL, O_NONBLOCK);  // a program that never reads them never blocks this wrapper
     }
     g_job.events_fd = events_pipe[1];
-    g_job.me = std::strcmp(rank_name(), "?") == 0 ? -1 : std::atoi(rank_name());
-    g_job.daemon = daemon;
-    if (const char* n = std::getenv("OMPI_COMM_WORLD_SIZE"); n != nullptr && std::atoi(n) > 0) {
-        g_job.ended.assign(static_cast<size_t>(std::atoi(n)), 0);
-    }
     connect_tool(daemon);
+    if (!exec_error.empty()) {
+        report(
+            exec_error, 127, 0, child);  // the program is not on this host (its environment, the checkout, the build)
+    }
 
     // Wait for the program, reading what it writes on TT_RUN_RANK_FD as it writes it. A crash still writing its core
     // dump is ended after 10 s, at once when the job is stopping. A program still running the stop grace after a stop
@@ -874,7 +795,7 @@ int main(int argc, char** argv) {
             g_child = -1;
             break;
         }
-        read_words(status_pipe[0], said, child);
+        read_rank_reports(status_pipe[0], said, child);
         if (orphaned_ticks < 0 && (::getppid() != daemon || g_daemon_lost != 0)) {
             orphaned_ticks = 0;
             std::fprintf(
@@ -916,7 +837,7 @@ int main(int argc, char** argv) {
         }
         ::usleep(100000);
     }
-    read_words(status_pipe[0], said, child);  // a word written just before the exit
+    read_rank_reports(status_pipe[0], said, child);  // a word written just before the exit
     const bool signalled = wait_errno == 0 && WIFSIGNALED(status);
     const int sig = signalled ? WTERMSIG(status) : 0;
     int code = signalled ? 128 + sig : WEXITSTATUS(status);

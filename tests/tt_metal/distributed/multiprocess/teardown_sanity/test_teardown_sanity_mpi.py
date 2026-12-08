@@ -201,7 +201,11 @@ def _ttrun_stop(sig, case, mpi_prefix=None):
             (cwd / d).symlink_to(ROOT / d)
         env["TT_METAL_HOME"] = str(cwd)
         path = os.environ.get("PATH", "").split(os.pathsep)
-        env["PATH"] = os.pathsep.join(d for d in path if not os.access(os.path.join(d, "tt-run-rank"), os.X_OK))
+        env["PATH"] = os.pathsep.join(
+            d
+            for d in path
+            if not any(os.access(os.path.join(d, name), os.X_OK) for name in ("tt-run-rank", "tt-run-guard"))
+        )
     r = run_case(
         f"ttrun_stop_{signal.Signals(sig).name}_{case}",
         env,
@@ -333,7 +337,7 @@ def test_ttrun_hangup_keeps_the_job():
 
 def test_ttrun_killed_stops_the_ranks():
     """tt-run itself is SIGKILLed (or aborts, or crashes) while the job runs: it can do nothing, but its guard
-    (tt-run-rank --guard) sees it gone and stops the job as tt-run would, SIGTERM to every rank through job control.
+    (tt-run-guard) sees it gone and stops the job as tt-run would, SIGTERM to every rank through job control.
     Every rank receives it and the job ends; nothing is left, the guard included. The ranks write to stderr while they
     stop (30 lines over 3 s): with tt-run gone the guard drains the launcher's stderr, or prterun would abort the job
     on SIGPIPE (SIGKILL to every rank) and the stop would not finish."""
@@ -388,10 +392,11 @@ def phase1_tree() -> Path:
         (tree / d).symlink_to(ROOT / d)
     tools = tree / "build" / "tools" / "scaleout"
     tools.mkdir(parents=True)
-    real = ROOT / "build" / "tools" / "scaleout" / "tt-run-rank"
-    if not os.access(real, os.X_OK):
-        pytest.skip("tt-run-rank is not built")
-    (tools / "tt-run-rank").symlink_to(real)
+    for name in ("tt-run-rank", "tt-run-guard"):
+        real = ROOT / "build" / "tools" / "scaleout" / name
+        if not os.access(real, os.X_OK):
+            pytest.skip(f"{name} is not built")
+        (tools / name).symlink_to(real)
     grb = tools / "generate_rank_bindings"
     grb.write_text(f"#!/bin/sh\nexec '{mpi_probe_path()}'\n")
     grb.chmod(0o755)
@@ -663,7 +668,7 @@ def test_stop_grace(launcher, rank2, grace):
     }
     kw = {}
     if grace and launcher == "tt-run":
-        env["TT_RUN_STOP_GRACE_S"] = grace
+        kw["ttrun_extra"] = ("--stop-grace", grace)
     elif grace:
         kw["wrapper_args"] = ("--stop-grace", grace)
     r = job(f"C_{rank2}_{grace}", launcher, env, DEADLINE_HANG, **kw)
