@@ -98,8 +98,10 @@ def test_a_wrong_tower_name_is_refused(expect_error):
 
 
 def test_the_shipped_device_chunk_keeps_the_tower_sdpa_under_the_decode_l1_floor():
-    """Audit F1: windowed SDPA (hd 96) static-CB end per q / k chunk, measured on the mock P150 (it reproduces the silicon CB numbers to the byte), against the decode persistent L1 floor (mock 872,448; silicon 873,216 B/bank).
-    The stock 256 / 256 (rows >= 2048) ends at 1,239,040 B and TT_THROWs at the prewarm of bucket 2048, i.e. at boot."""
+    """Audit F1: PINS the windowed-SDPA (hd 96) static-CB ends per q / k chunk that the audit measured on the mock P150 (it reproduces the silicon CB numbers to the byte) against the decode persistent L1 floor (mock 872,448; silicon 873,216 B/bank): the shipped
+    value must be one of the two that fit.  The stock 256 / 256 (rows >= 2048) ends at 1,239,040 B and TT_THROWs at the prewarm of bucket 2048, i.e. at boot.  This is a table, NOT a measurement (it cannot notice a change of the tower's SDPA config): the
+    regression check is `v3_cell.py --mock --chunk 128` (T0 / T3 true, exit 1 by construction) and `--chunk 256` (exit 8 with the clash message), see V3_DEVICE_TOWER.md.
+    """
     floor = 872_448
     ends = {"64": 305_152, "128": 550_912, "256": 1_239_040}
     assert ends[launch.serve_env(4, vlm=True, vision_tower="device")["QWEN4_VISION_SDPA_CHUNK"]] < floor <= ends["256"]
