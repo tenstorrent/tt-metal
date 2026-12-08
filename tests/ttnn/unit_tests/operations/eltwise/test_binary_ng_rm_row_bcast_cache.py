@@ -90,22 +90,40 @@ def test_rm_row_bcast_mixed_dtype(device, a_dtype, b_dtype, width, bcast_b):
     _run(device, a_shape, b_shape, a_dtype, b_dtype)
 
 
-def test_rm_row_bcast_program_cache_reuse(device):
-    # The program is keyed on the broadcast page's cache bucket (page rounded up to a power of two, or none above the
-    # 16 KiB cap), so shapes in one bucket share a program and each new bucket adds exactly one.
+@pytest.fixture
+def isolate_program_cache(device):
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
+    yield
+    device.disable_and_clear_program_cache()
+
+
+@pytest.mark.parametrize("bcast_b", [True, False], ids=["bcast_b", "bcast_a"])
+def test_rm_row_bcast_program_cache_reuse(device, isolate_program_cache, bcast_b):
+    # Check program specialization separately from the numerical checks in _run.
     groups = [
-        [(1000, 64), (1000, 65), (1020, 33), (960, 40)],  # bf16 pages of 1920-2040 bytes: the 2048-byte bucket
-        [(9000, 40), (9100, 33)],  # pages above the cap: no L1 buffer, DRAM path
+        [(1000, 64), (1000, 65), (1020, 33), (960, 40)],  # 2048-byte bucket
+        [(2000, 64), (2040, 33)],  # 4096-byte bucket
+        [(9000, 40), (9100, 33)],  # Above the 16 KiB cap
     ]
-    entries = None
-    for group in groups:
-        before = device.num_program_cache_entries()
+    for expected_entries, group in enumerate(groups, start=1):
         for width, height in group:
-            _run(device, (1, 1, height, width), (1, 1, 1, width), ttnn.bfloat16, ttnn.bfloat16)
-        after = device.num_program_cache_entries()
-        assert after > before, "A new bucket must add a program"
-        if entries is None:
-            entries = after - before
-        assert after - before == entries, "Shapes in one bucket must reuse one program"
+            full, row = (1, 1, height, width), (1, 1, 1, width)
+            a_shape, b_shape = (full, row) if bcast_b else (row, full)
+            _run(device, a_shape, b_shape, ttnn.bfloat16, ttnn.bfloat16)
+            assert device.num_program_cache_entries() == expected_entries
+
+
+def test_rm_row_bcast_program_cache_ignores_full_operand_page(device, isolate_program_cache):
+    # Both fp32 broadcast pages exceed the cap. The bf16 full pages straddle it.
+    for width in (5000, 9000):
+        full, row = (1, 1, 40, width), (1, 1, 1, width)
+        _run(device, full, row, ttnn.bfloat16, ttnn.float32)
+        assert device.num_program_cache_entries() == 1
+
+
+def test_rm_no_bcast_program_cache_reuse(device, isolate_program_cache):
+    for width in (1000, 2000):
+        shape = (1, 1, 40, width)
+        _run(device, shape, shape, ttnn.bfloat16, ttnn.bfloat16)
+        assert device.num_program_cache_entries() == 1
