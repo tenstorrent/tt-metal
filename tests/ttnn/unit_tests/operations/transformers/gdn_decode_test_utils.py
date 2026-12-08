@@ -40,11 +40,6 @@ TOKENS = (1, 4, 8, 12)  # decode, and speculative verify with 3, 7 and 11 draft 
 MAX_TOKENS = 32  # the most tokens one call takes
 P150_CORES = 110  # the compute grid the case matrix is sized for; larger grids re-check at run time
 
-# The sanity job that runs the unit_tests directory has simulator SKUs (roughly 100x slower than silicon, and their
-# bits are not the silicon's); tests that only add coverage on hardware carry this mark.
-SIM = bool(os.environ.get("TT_METAL_SIMULATOR"))
-hw_only = pytest.mark.skipif(SIM, reason="hardware test only: too slow on the simulator, or its bits are not silicon's")
-
 # Accuracy gates: PCC, and max |delta| relative to max |reference| as a gross-error guard. The FPU reads fp32 operands
 # truncated to tf32-class precision (9-10 mantissa bits), so the current kernel sits at up to 5e-3 relative error at
 # every token count (1 to 12) while its PCC stays above 0.99999.
