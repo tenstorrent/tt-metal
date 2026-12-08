@@ -1,5 +1,5 @@
 #!/bin/bash
-# look-dev.sh: difference pictures of blx04 job 994's clips (lever B arms against as served; fast pan ec against 2e).
+# look-dev.sh: difference pictures of the device clips: each lever B arm against as served, fast pan ec against 2e.
 D=$(cd "$(dirname "$0")" && pwd); PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 X=/home/smarton/fasth3/private/erosmax-colour/t1482; P9=/home/smarton/fasth3/private/erosmax-colour/t1449; mkdir -p $X/look
 B=v1th-ex4s-10-f8

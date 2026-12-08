@@ -20,14 +20,14 @@ def frames(mp4, ks):
     return dict(zip(ks, a))
 
 
-def half(a):
+def half_size(a):
     return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).resize((W // 2, H // 2), Image.BICUBIC)
 
 
 def row(cells, dst):
     sheet = Image.new("RGB", (len(cells) * W // 2, H // 2))
     for i, c in enumerate(cells):
-        sheet.paste(half(c), (i * W // 2, 0))
+        sheet.paste(half_size(c), (i * W // 2, 0))
     sheet.save(dst)
     print(dst, flush=True)
 

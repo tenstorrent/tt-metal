@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""trim1482.py MP4 JSON DST NAME: lever A of RULE.txt's addendum of 2026-12-07 22:05 PST (CPU only).
+"""trim1482.py MP4 JSON DST NAME: lever A (constant pixel trim) of the colour rule, RULE.txt. CPU only.
 
 Decodes an as-served raw export (MP4, with the clip's record JSON) and writes into DST the frames rule1449.py's
 `post` reads: NAME.a0.yuv (the decoded frames untouched: the base, through the same second export), NAME.ps.yuv

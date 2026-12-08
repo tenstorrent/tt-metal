@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ramp1482.py: cell pixel-ramp of RULE.txt's addendum of 2026-12-07 23:02 PST (CPU only).
+"""ramp1482.py: the pixel-ramp cell of the colour rule (RULE.txt, its pixel-ramp lines). CPU only.
 
   stat MP4 JSON OUT.json            r_k = chroma magnitude(k) / (0) for k = 1..8 (frame minus a 16 px border), the
                                     smoothed s_k and the running maximum m_k, with the CPU seconds of the measure.
@@ -35,13 +35,13 @@ def decode(mp4, rec, frames=None):
     return vid, raw, h32 * 2 // 3, w
 
 
-def planes(f, h, w):
+def chroma_planes(f, h, w):
     q = h // 4
     return [f[a : a + q].reshape(h // 2, w // 2).astype(np.float32) for a in (h, h + q)]
 
 
 def mag(f, h, w):
-    u, v = (p[M:-M, M:-M] for p in planes(f, h, w))
+    u, v = (p[M:-M, M:-M] for p in chroma_planes(f, h, w))
     return float(np.hypot(u - 128, v - 128).mean())
 
 
@@ -69,7 +69,7 @@ def apply(mp4, rec, dst, name, tag, curves):
     new, t0 = vid.copy(), time.perf_counter()
     for k in range(1, n):
         g = 1 / m[min(k, 8) - 1]
-        for p, a in zip(planes(vid[k], h, w), (h, h + q)):
+        for p, a in zip(chroma_planes(vid[k], h, w), (h, h + q)):
             new[k, a : a + q] = np.clip(np.floor(128 + g * (p - 128) + dither), 0, 255).astype(np.uint8).reshape(q, w)
     t = time.perf_counter() - t0
     assert (new[:, :h] == vid[:, :h]).all() and (new[0] == vid[0]).all()

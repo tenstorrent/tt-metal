@@ -12,9 +12,8 @@ find $R/dit_cache -name '*.lock' -delete
 cp -a --reflink=auto $S/cases.json $R/cases.json
 cp -a --reflink=auto $S/frames/. $R/frames/
 [ "$(cat $R/tree-b531da7f5201/COMMIT)" = "$(head -c 40 "$(dirname "$0")/HEAD.sha")" ] || { echo "PREP1482 tree commit differs"; exit 3; }
-# the pan clip's last picture: task 1449 kept none; take the one of task 1460 (its pan row, blx04 jobs 709 and 715; tasks
-# 1280 and 1360 hold an older, different last picture) after checking that every
-# copy on disk is the same file and that its first picture is the one task 1449 used
+# The pan clip's last picture is taken only from a folder whose first picture is byte for byte the as-served pan
+# clip's, and only when every such copy on disk is the same file: a different last picture would change the pair.
 first=$(sha256sum < $S/frames/ex2-first.png); last=
 for t in t1460 t1472; do
   f=$DATA/$t/frames/ex2-last.png; [ -f $f ] || continue

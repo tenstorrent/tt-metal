@@ -1,5 +1,5 @@
 #!/bin/bash
-# rows1482.sh: tables of cell pixel-ramp, then rows and tables of blx04 job 994's clips (lever B arms, fast pan pair).
+# rows1482.sh: tables of the pixel-ramp cell, then rows and tables of the device clips (lever B arms, fast pan pair).
 # CPU only: run it through harness/bin/fasth3-cpu. Tables go to /tmp/t1482/table-*.txt.
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd)
