@@ -1,0 +1,7 @@
+ID=t1482-ja
+TASK=t1482
+CONFIG=t1482-v1th
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1482
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/run1482.sh v1th 570 ex4s-10-f8-2r-s44,ex4s-10-f8-r3-s44,ex4s-10-f8-r4-s44,ex2fl-10-f3r1-2e-s44,ex2fl-10-f3r1-ec-s44 ex4s-10-f8-2r-s42,ex4s-10-f8-2r-s43,ex4s-10-f8-r3-s42

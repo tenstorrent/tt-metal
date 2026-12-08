@@ -59,3 +59,34 @@ Plan: ex4s-10-f8-2r-s44,ex4s-10-f8-r3-s44,ex4s-10-f8-r4-s44,ex2fl-10-f3r1-2e-s44
 Still to write: HEAD.sha (b531da7f520148df501405a563bc2dad1060d6d4), prep1482.sh (reflink staging from data/t1449 to data/t1482: tree-b531da7f5201, dit_cache without *.lock, jit, cases.json, frames + ex2-last.png, tmp), blx04-submit.sh (sed of /tmp/t1482/blx04-submit.sh), chain1482.sh (sed of /tmp/t1482/chain1449.sh; fix its line `SHA=$(cat $R/tree-74d30a3909cd/COMMIT)` -> head -c 40 $D/HEAD.sha).
 Then: run1482.sh v1th check + T1482_COLLECT=1 (CPU start proof), device-lint, killscan, `ttp detach chain1482 --idle-ok "waits on the blx04 broker" -- bash .../chain1482.sh jb v1th <plan> <opt> 1`, hand off waiting (light wake; probe: chain .done marker exists or driver pid dead).
 - 22:26 PST: ROWS erosmax-colour pixel-trim posted (3 parts); o569 progress recorded.
+
+## State at 22:34 PST 12-07 (run 5474, after 7th compaction): the one device job is in the broker's line
+
+- Chain `chain1482.sh ja` launched detached at 22:32 PST (`ttp detach chain1482`, log and rc in run folder 5474;
+  state files `tt-project/t1482/ja.{pid,state,log,results,ran,done}`). It submitted blx04 job **994** (600 s,
+  preemptable), 5th in the line behind 989 (running), 990, 991, 992, 993. Max 2 jobs: a second one only if the
+  first ends before its required plan (a preempt), for the clips left.
+- Plan (label v1th = tree b531da7f5201 of task 1449, colour key off unless the arm sets it, noise of job 694):
+  required `ex4s-10-f8-2r-s44, ex4s-10-f8-r3-s44, ex4s-10-f8-r4-s44, ex2fl-10-f3r1-2e-s44, ex2fl-10-f3r1-ec-s44`;
+  optional `ex4s-10-f8-2r-s42, ex4s-10-f8-2r-s43, ex4s-10-f8-r3-s42`.
+  2r = 8 LCM small + 3 Euler refines; r3 = refine denoise 0.35; r4 = 0.45; 2e = fast recipe as served on the pan
+  clip (3 Euler small + 1 Euler refine, first+last); ec = the same with colour mode const.
+- CPU proofs before the submit: `run1482.sh v1th check` ok, pytest collect rc 0, device-lint rc 0, killscan clean.
+- After the job the chain runs `post1482.sh` (colour rows by `sat1449.py` into
+  `/home/smarton/fasth3/data/t1482/rows/dev-v1th.{txt,jsonl}`); clips in `/home/smarton/fasth3/data/t1482/out/v1th`.
+- Wait probe: `bash tt-project/t1482/probe1482.sh ja || exit 1` (passes on the end marker `ja.done`, or when the
+  driver is gone without one, e.g. after a reboot).
+- **Exact next step (next run)**: read `tt-project/t1482/ja.results`, `ja.log` and the job's log; if the job failed,
+  quote its last 20 log lines and first error line. Rows: colour (C0, join) from `rows/dev-v1th.txt`; C3 fur window
+  by `python -I /home/smarton/chat-run/perframe.py` (BOX=100,330,320,240, MARGIN=16) with the 3x crops read first;
+  C4 sign flicker, C5, C6 by the row scripts of task 1449 in `tt-project/t1482/`; pan rows by
+  `motionrows1482.py`; seconds from the job's own log lines against job 694's. Post `ROWS erosmax-colour refine`
+  and `ROWS erosmax-colour fast-pan` (at most 3 parts, each under 1,100 characters). Then decide by RULE.txt and its
+  addendum of 22:05 PST: an arm that misses C0, C3 or C4 on seed 44 gets no further job. Fast cell: if (i)-(iii)
+  hold, land const alone (cut list `tt-project/state/runs/5470/for-next-task.md`; new CPU tests shown failing on the
+  base commit and passing on the head; exact-head job; checks; opus ponytail; `ttp push --detach`; `landed:` note;
+  `ttp note --reply e60ec25e985b0916`; `ttp obligation receipt o569`).
+- Kept on blx04: `/home/smarton/fasth3/data/t1482` (machine change #8150): the job and its rows need it.
+
+## Log
+- 22:32 PST: chain ja launched, blx04 job 994 queued (5th in line).
