@@ -17,6 +17,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/fabric_dataflow_buffer.h"
 #include "api/debug/assert.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_utils.hpp"
 #include "tt_metal/fabric/hw/inc/yukon/router_types.hpp"
 
 static_assert(sizeof(tt::tt_fabric::yukon::YukonWorkerConnectionL1) == MEM_T6_NEO_WORKER_CONN_STRIDE);
@@ -50,11 +51,11 @@ public:
 
     template <typename HeaderT, bool posted = false>
     void send_header_only_non_blocking_from_address(
-        uint32_t header_source_l1_addr, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t header_source_l1_addr, uint8_t noc = get_fabric_worker_noc()) {
         ASSERT(sizeof(HeaderT) <= buffer_size_bytes);
         const uint32_t slot = slot_base_ + (sent_ % num_slots_) * buffer_size_bytes;
         noc_async_write(
-            header_source_l1_addr, get_noc_addr(router_noc_x_, router_noc_y_, slot, noc), sizeof(HeaderT), noc);
+            to_noc_local_l1_addr(header_source_l1_addr), get_noc_addr(router_noc_x_, router_noc_y_, slot, noc), sizeof(HeaderT), noc);
         // The router may read the slot as soon as the counter moves, so the header must have landed first.
         noc_async_write_barrier(noc);
         noc_semaphore_inc(get_noc_addr(router_noc_x_, router_noc_y_, publish_counter_, noc), 1, noc);

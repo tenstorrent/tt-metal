@@ -312,18 +312,18 @@ struct WorkerToFabricEdmSenderBase {
     }
     template <bool posted = false>
     FORCE_INLINE void send_payload_without_header_non_blocking_from_address(
-        uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         send_payload_without_header_from_address_impl<EDM_IO_BLOCKING_MODE::NON_BLOCKING, posted>(
             source_address, size_bytes, noc);
     }
     template <bool posted = false>
     FORCE_INLINE void send_payload_flush_blocking_from_address(
-        uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         send_payload_from_address_impl<EDM_IO_BLOCKING_MODE::FLUSH_BLOCKING, posted>(source_address, size_bytes, noc);
     }
     template <bool posted = false>
     FORCE_INLINE void send_payload_flush_non_blocking_from_address(
-        uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         send_payload_from_address_impl<EDM_IO_BLOCKING_MODE::NON_BLOCKING, posted>(source_address, size_bytes, noc);
     }
     // Publishes a header with no payload, sized by HeaderT rather than PACKET_HEADER_TYPE. For senders whose
@@ -331,7 +331,7 @@ struct WorkerToFabricEdmSenderBase {
     // PACKET_HEADER_TYPE's size nor validates the bytes as one.
     template <typename HeaderT, bool posted = false>
     FORCE_INLINE void send_header_only_non_blocking_from_address(
-        uint32_t header_source_l1_addr, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t header_source_l1_addr, uint8_t noc = get_fabric_worker_noc()) {
         ASSERT(sizeof(HeaderT) <= this->buffer_size_bytes);
         const uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr(noc);
         send_chunk_from_address<EDM_IO_BLOCKING_MODE::NON_BLOCKING, posted>(
@@ -340,7 +340,7 @@ struct WorkerToFabricEdmSenderBase {
     }
     template <bool posted = false>
     FORCE_INLINE void send_payload_blocking_from_address(
-        uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         send_payload_from_address_impl<EDM_IO_BLOCKING_MODE::BLOCKING, posted>(source_address, size_bytes, noc);
     }
 
@@ -350,7 +350,7 @@ struct WorkerToFabricEdmSenderBase {
     // Does not wait for CB. Assumes caller handles CB data availability
     template <bool posted = false>
     FORCE_INLINE void send_payload_non_blocking_from_address(
-        uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         send_payload_from_address_impl<EDM_IO_BLOCKING_MODE::NON_BLOCKING, posted>(source_address, size_bytes, noc);
     }
 
@@ -358,9 +358,9 @@ struct WorkerToFabricEdmSenderBase {
     // This avoids recomputing the destination EDM slot address for the header write.
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_non_blocking(
-        uint32_t payload_source_l1_addr,
+        uintptr_t payload_source_l1_addr,
         size_t payload_size_bytes,
-        uint32_t header_source_l1_addr,
+        uintptr_t header_source_l1_addr,
         uint8_t noc = get_fabric_worker_noc()) {
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(header_source_l1_addr))));
@@ -393,9 +393,9 @@ struct WorkerToFabricEdmSenderBase {
 
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_stateful_non_blocking(
-        uint32_t payload_source_l1_addr,
+        uintptr_t payload_source_l1_addr,
         uint32_t payload_size_bytes,
-        uint32_t header_source_l1_addr,
+        uintptr_t header_source_l1_addr,
         uint8_t noc = get_fabric_worker_noc()) {
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(header_source_l1_addr))));
@@ -409,20 +409,20 @@ struct WorkerToFabricEdmSenderBase {
 
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_stateful_non_blocking_from_address(
-        uint32_t packet_source_l1_addr, uint32_t packet_size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t packet_source_l1_addr, uint32_t packet_size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         ASSERT(packet_size_bytes <= this->buffer_size_bytes);
         ASSERT(tt::tt_fabric::is_valid(
             *const_cast<PACKET_HEADER_TYPE*>(reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_source_l1_addr))));
 
         const uint32_t slot_l1_addr = this->current_buffer_slot_l1_addr();
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
-            noc, this->data_noc_cmd_buf, packet_source_l1_addr, slot_l1_addr, packet_size_bytes);
+            noc, this->data_noc_cmd_buf, to_noc_local_l1_addr(packet_source_l1_addr), slot_l1_addr, packet_size_bytes);
         this->post_send_payload_increment_pointers</*stateful_api=*/true>(noc);
     }
 
     template <bool posted = false>
     FORCE_INLINE void send_current_slot_stateful_non_blocking_from_address_with_trid(
-        uint32_t packet_source_l1_addr,
+        uintptr_t packet_source_l1_addr,
         uint32_t packet_size_bytes,
         uint32_t trid,
         uint8_t noc = get_fabric_worker_noc()) {
@@ -432,7 +432,12 @@ struct WorkerToFabricEdmSenderBase {
 
         const uint32_t slot_l1_addr = this->current_buffer_slot_l1_addr();
         noc_async_write_one_packet_with_trid_with_state</*update_counter=*/true, posted>(
-            packet_source_l1_addr, slot_l1_addr, packet_size_bytes, trid, this->data_noc_cmd_buf, noc);
+            to_noc_local_l1_addr(packet_source_l1_addr),
+            slot_l1_addr,
+            packet_size_bytes,
+            trid,
+            this->data_noc_cmd_buf,
+            noc);
         this->post_send_payload_increment_pointers</*stateful_api=*/true>(noc);
     }
 
@@ -723,22 +728,26 @@ private:
     template <bool posted = false>
     FORCE_INLINE void issue_payload_to_current_slot_stateful(
         uint32_t slot_l1_addr,
-        uint32_t payload_source_l1_addr,
+        uintptr_t payload_source_l1_addr,
         uint32_t payload_size_bytes,
         uint8_t noc = get_fabric_worker_noc()) const {
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
             noc,
             this->data_noc_cmd_buf,
-            payload_source_l1_addr,
+            to_noc_local_l1_addr(payload_source_l1_addr),
             slot_l1_addr + sizeof(PACKET_HEADER_TYPE),
             payload_size_bytes);
     }
 
     template <bool posted = false>
     FORCE_INLINE void issue_header_to_current_slot_stateful(
-        uint32_t slot_l1_addr, uint32_t header_source_l1_addr, uint8_t noc = get_fabric_worker_noc()) {
+        uint32_t slot_l1_addr, uintptr_t header_source_l1_addr, uint8_t noc = get_fabric_worker_noc()) {
         ncrisc_noc_write_with_state<noc_mode, /*posted=*/posted, /*update_counter=*/true, /*one_packet=*/false>(
-            noc, this->data_noc_cmd_buf, header_source_l1_addr, slot_l1_addr, sizeof(PACKET_HEADER_TYPE));
+            noc,
+            this->data_noc_cmd_buf,
+            to_noc_local_l1_addr(header_source_l1_addr),
+            slot_l1_addr,
+            sizeof(PACKET_HEADER_TYPE));
     }
 
     template <bool stateful_api = false, bool enable_deadlock_avoidance = false>
@@ -749,7 +758,7 @@ private:
 
     template <EDM_IO_BLOCKING_MODE blocking_mode, bool posted = false>
     FORCE_INLINE void send_payload_without_header_from_address_impl(
-        uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr(noc);
 
         // skip past the first part of the buffer which will be occupied by the packet header
@@ -758,7 +767,7 @@ private:
     }
     template <EDM_IO_BLOCKING_MODE blocking_mode, bool posted = false>
     FORCE_INLINE void send_payload_from_address_impl(
-        uint32_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
+        uintptr_t source_address, size_t size_bytes, uint8_t noc = get_fabric_worker_noc()) {
         uint64_t buffer_address = this->compute_dest_buffer_slot_noc_addr(noc);
         ASSERT(size_bytes <= this->buffer_size_bytes);
         ASSERT(tt::tt_fabric::is_valid(
