@@ -27,6 +27,12 @@
 #endif
 #include <type_traits>
 
+#ifdef FUSE_SWIGLU
+constexpr uint32_t out_glu_div = 2;  // a gate/up tile pair packs one output tile
+#else
+constexpr uint32_t out_glu_div = 1;
+#endif
+
 // Program factory options: Blackhole row MOP (one math MOP per reuse row of a subblock), in1 in column chunks of
 // in1_chunk_w columns (0: whole blocks, multicast only), the last K block packed straight to the output.
 constexpr bool row_mop = get_named_compile_time_arg_val("row_mop");
@@ -46,6 +52,9 @@ constexpr expert_activation::Kind glu_activation =
 //
 // With FUSE_BIAS: bias is interleaved identically (tile 2p = gate bias, 2p+1 = up bias)
 // and added via row-broadcast before the activation: out = act(gate + bias_gate, up + bias_up).
+//
+// This epilogue serves where the direct output does not run (bias, a single K block, odd subblocks, ...); with the
+// direct output, the last K block applies the GLU itself (matmul_blocks_k), overlapped with the matmul.
 void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
 #ifdef FUSE_BIAS
     reconfig_data_format(in_cb, bias_cb);
@@ -373,6 +382,11 @@ constexpr bool transpose_gathered = false;
 
 // One K block of an output block (adapted from compute_common.hpp). DIRECT_OUT (last K block) reloads the partials,
 // adds this block and packs to out_cb a subblock at a time. With in1 chunks, accumulating blocks go chunk-major.
+//
+// With FUSE_SWIGLU, DIRECT_OUT also applies the GLU: the subblock's gate/up pairs (DEST 2q, 2q + 1) go through the
+// activation on the PACK thread's SFPU, which packs the subblock_w / 2 results. The MATH thread meanwhile reloads and
+// multiplies the next subblock in the other DEST half, so the activation overlaps the matmul (the flat routed expert's
+// gate/up compute does the same) and the block needs no epilogue pass.
 template <bool DIRECT_OUT>
 void matmul_blocks_k(
     CircularBuffer& in0_cb,
@@ -399,9 +413,9 @@ void matmul_blocks_k(
             const uint32_t M_start = (chunk_major ? inner : outer) * subblock_h;
             const uint32_t N_start = (chunk_major ? outer : inner) * subblock_w;
             if constexpr (DIRECT_OUT) {
-                out_cb.reserve_back(subblock_w);
+                out_cb.reserve_back(subblock_w / out_glu_div);
                 if (M_start >= M_block_tiles || N_start >= N_block_tiles) {
-                    out_cb.push_back(subblock_w);
+                    out_cb.push_back(subblock_w / out_glu_div);
                     continue;
                 }
             }
@@ -460,9 +474,21 @@ void matmul_blocks_k(
             tile_regs_commit();
             tile_regs_wait();
             if constexpr (DIRECT_OUT) {
+#ifdef FUSE_SWIGLU
+                // the PACK thread's SFPU on this DEST half: each pair's activation in place, then the packs
+                PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                for (uint32_t q = 0; q < subblock_w / 2; q++) {
+                    expert_activation::tile_pair<glu_activation>(2 * q);
+                }
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+                for (uint32_t q = 0; q < subblock_w / 2; q++) {
+                    pack_tile<true>(2 * q, out_cb.get_cb_id(), q);
+                }
+#else
                 for (uint32_t w = 0; w < subblock_w; w++) {
                     pack_tile<true>(w, out_cb.get_cb_id(), w);
                 }
+#endif
             } else {
                 uint32_t dst = 0;
 #ifdef GATHER_IN1  // DST holds subblock_w rows of subblock_h tiles
@@ -479,7 +505,7 @@ void matmul_blocks_k(
             }
             tile_regs_release();
             if constexpr (DIRECT_OUT) {
-                out_cb.push_back(subblock_w);
+                out_cb.push_back(subblock_w / out_glu_div);
             }
         }
     }
@@ -497,7 +523,7 @@ void kernel_main() {
     constexpr uint32_t subblock_h = get_compile_time_arg_val(5);
     constexpr uint32_t subblock_w = get_compile_time_arg_val(6);
     static_assert(
-        !direct_out || get_named_compile_time_arg_val("out_piece_w") == subblock_w,
+        !direct_out || get_named_compile_time_arg_val("out_piece_w") == subblock_w / out_glu_div,
         "the writers take the output in the pieces the compute packs");
     constexpr uint32_t in0_parallel_axis_cores = get_compile_time_arg_val(7);
 
@@ -542,6 +568,12 @@ void kernel_main() {
     SFPU_OP_INIT_ACTIVATION
 #endif
 
+#ifdef FUSE_SWIGLU
+    static_assert(!direct_out || subblock_w % 2 == 0, "the direct output's GLU takes whole gate/up pairs");
+#ifdef FUSE_BIAS
+    static_assert(!direct_out, "the direct output adds no bias");
+#endif
+#endif
 #ifdef GATHER_IN1
     static_assert(!direct_out && in1_chunk_w == 0, "gather_in1 takes whole in1 blocks and no direct output");
     compute_kernel_hw_startup<SrcOrder::Reverse>(in1_cb_id, in0_cb_id, intermediate_cb_id);
@@ -617,6 +649,9 @@ void kernel_main() {
                     intermediate_cb.push_back(out_block_num_tiles);
                     PACK((llk_pack_reconfig_l1_acc(0)));
                     pack_reconfig_data_format(out_cb.get_cb_id());
+#ifdef FUSE_SWIGLU
+                    expert_activation::init<glu_activation>();
+#endif
                 }
                 auto run = [&](auto direct) {
                     matmul_blocks_k<decltype(direct)::value>(

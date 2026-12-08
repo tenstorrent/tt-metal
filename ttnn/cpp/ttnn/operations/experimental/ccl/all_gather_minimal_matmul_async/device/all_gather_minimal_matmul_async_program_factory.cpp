@@ -525,15 +525,19 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     // fabric node. The two ends of the line reach each other through it (linear_far_end_coord).
     const bool linear_2d = fabric_2d && topology == ttnn::ccl::Topology::Linear;
     // Direct output: the last K block packs straight to the output over its FP32 partials. Needs a plain output (no
-    // bias, ternary, SwiGLU or activation), 1-tile-high subblocks, whole subblocks per N block.
-    const bool direct_out = !gather_in1 && !fuse_swiglu && !grouped_n && !use_bias && !use_fused_ternary &&
+    // bias, ternary or activation, nor swiglu_last_chunk's grouped split; the GLU is the one epilogue it takes, on
+    // whole gate/up pairs: even subblocks), 1-tile-high subblocks, whole subblocks per N block.
+    const bool direct_out = !gather_in1 && (!fuse_swiglu || subblock_w % 2 == 0) && !grouped_n && !use_bias &&
+                            !use_fused_ternary &&
                             !fused_activation.has_value() && subblock_h == 1 && fp32_dest_acc_en && K_blocks > 1 &&
                             N_tiles_per_core % N_block_tiles == 0 && N_block_tiles % subblock_w == 0;
+    // The GLU halves the output along N: a subblock of subblock_w gate/up tiles packs subblock_w / 2 output tiles.
+    const uint32_t out_glu_div = fuse_swiglu ? 2 : 1;
     // With direct output, a core whose only output block is this one has it packed and written a row at a time, so one
     // row of output buffer is enough; frees M_block - 1 rows of L1 for larger K blocks.
     if (direct_out && N_blocks_per_core == 1 &&
         ttnn::experimental::prim::agmm_single_m_block(M_tiles, M_block_tiles, in0_parallel_axis_cores)) {
-        out_cb_num_tiles = N_block_tiles;
+        out_cb_num_tiles = N_block_tiles / out_glu_div;
     }
     uint32_t interm_cb_num_tiles = out_block_num_tiles;                                         // not double buffered
     uint32_t in2_cb_num_tiles = in2_block_num_tiles;                                            // not double buffered
@@ -828,6 +832,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     log_debug(tt::LogOp, "in0_cb_num_tiles: {}", in0_cb_num_tiles);
     log_debug(tt::LogOp, "in1_cb_num_tiles: {}", in1_cb_num_tiles);
     log_debug(tt::LogOp, "out_cb_num_tiles: {}", out_cb_num_tiles);
+    log_debug(tt::LogOp, "direct_out: {}", direct_out);
     log_debug(tt::LogOp, "interm_cb_num_tiles: {}", interm_cb_num_tiles);
 
     std::map<std::string, std::string> defines;
@@ -909,7 +914,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
         {"row_mop", row_mop},
         {"direct_out", direct_out},
         {"in1_chunk_w", in1_chunk_w},
-        {"out_piece_w", direct_out ? subblock_w : N_block_tiles},
+        {"out_piece_w", (direct_out ? subblock_w : N_block_tiles) / out_glu_div},
         {"in0_cb_blocks", double_buffer_factor}};
     if (grouped_n) {
         defines["GROUPED_N"] = "1";
