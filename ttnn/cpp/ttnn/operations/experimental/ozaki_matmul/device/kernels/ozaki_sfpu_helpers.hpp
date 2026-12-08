@@ -158,6 +158,46 @@ inline void binop_macro_d() {
     TTI_SFPNOP;
 }
 
+// Preload the 12-instruction binop macro replay buffer once before a loop of `binop_macro_d_fast()` calls.
+template <int TILE_STRIDE, bool REVERSE>
+inline void load_binop_macro_replay() {
+    constexpr std::uint32_t kStrideRows = TILE_STRIDE * kDestRowsPerFp32Tile;
+    constexpr std::uint32_t kSrcOperandOffset = REVERSE ? 0u : kStrideRows;
+    constexpr std::uint32_t kDstOperandOffset = REVERSE ? kStrideRows : 0u;
+    constexpr std::uint32_t kSeq2 = 2u << 2;
+    constexpr std::uint32_t kSeq3 = 3u << 2;
+
+    set_binop_addr_mods();
+    load_replay_buf<NoExec>(0, 12, [] {
+        TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_7, kSrcOperandOffset);
+        TTI_SFPLOADMACRO(kSeq2 | 0u, InstrModLoadStore::DEFAULT, ADDR_MOD_6, kDstOperandOffset);
+        TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_7, kSrcOperandOffset);
+        TTI_SFPLOADMACRO(kSeq3 | 1u, InstrModLoadStore::DEFAULT, ADDR_MOD_6, kDstOperandOffset);
+        TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_7, kSrcOperandOffset);
+        TTI_SFPLOADMACRO(kSeq2 | 2u, InstrModLoadStore::DEFAULT, ADDR_MOD_6, kDstOperandOffset);
+        TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_7, kSrcOperandOffset);
+        TTI_SFPLOADMACRO(kSeq3 | 0u, InstrModLoadStore::DEFAULT, ADDR_MOD_6, kDstOperandOffset);
+        TTI_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_7, kSrcOperandOffset);
+        TTI_SFPLOADMACRO(kSeq2 | 1u, InstrModLoadStore::DEFAULT, ADDR_MOD_6, kDstOperandOffset);
+        TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_7, kSrcOperandOffset);
+        TTI_SFPLOADMACRO(kSeq3 | 2u, InstrModLoadStore::DEFAULT, ADDR_MOD_6, kDstOperandOffset);
+    });
+}
+
+// Executes the preloaded binop macro replay buffer across all 32 vectors of the tile (no reload overhead).
+template <int DUMMY = 0>
+inline void binop_macro_d_fast() {
+    TTI_REPLAY(0, 12, 0, 0);
+    TTI_REPLAY(0, 12, 0, 0);
+    TTI_REPLAY(0, 12, 0, 0);
+    TTI_REPLAY(0, 12, 0, 0);
+    TTI_REPLAY(0, 12, 0, 0);
+    TTI_REPLAY(0, 4, 0, 0);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+}
+
 // Computes per-column `max(|x|)` across all 32 rows of DEST[0] and broadcasts the result
 // back to all 32 rows of DEST[0].
 //
@@ -521,6 +561,11 @@ inline void t2_gelu_tile(uint32_t tile_idx) {
 // Run configured binary op between DEST[BASE] and DEST[BASE + TILE_STRIDE] (reversed if REV == true).
 #define OZ_BINOP_D(BASE, TILE_STRIDE, REV) \
     MATH((_llk_math_eltwise_unary_sfpu_params_(ozaki_sfpu::binop_macro_d<TILE_STRIDE, REV>, BASE, VectorMode::RC_custom)))
+
+// Preload replay buffer once before a loop of OZ_BINOP_D_FAST(BASE) calls.
+#define OZ_LOAD_BINOP_REPLAY(TILE_STRIDE, REV) MATH((ozaki_sfpu::load_binop_macro_replay<TILE_STRIDE, REV>()))
+#define OZ_BINOP_D_FAST(BASE) \
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ozaki_sfpu::binop_macro_d_fast<0>, BASE, VectorMode::RC_custom)))
 
 // Run exact-FP32 minimax GELU in-place on FP32 DEST tile `DST`.
 #define OZ_GELU3_TILE(DST) \

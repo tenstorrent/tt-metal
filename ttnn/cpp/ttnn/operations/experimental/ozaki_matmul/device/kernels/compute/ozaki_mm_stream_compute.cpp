@@ -66,75 +66,159 @@ static inline void split_range(uint32_t total, uint32_t parts, uint32_t idx, uin
 }
 
 // Slices one FP32 row-segment of A (`k_tiles_in_block` tiles in `cb_input_a`) into `NUM_SLICES_A`
-// `bfp8_b` slices inside `cb_a_slices`. Uses DEST[0..3] to hold the running FP32 residual across
-// slices (`clear_dest = false`) and DEST[4..7] to unpack the previous bfp8_b slice for subtraction.
+// `bfp8_b` slices inside `cb_a_slices`. Ping-pongs across the two 4-tile DEST halves
+// (Half 0: DEST[0..1] resid + DEST[2..3] prev; Half 1: DEST[4..5] resid + DEST[6..7] prev) using
+// `semaphore::MATH_DONE` (max = 2) so TRISC_PACK overlaps 100% with TRISC_UNPACK + TRISC_MATH.
 template <uint32_t NUM_SLICES_A>
 static inline void slice_input_row_to_bfp8(
     uint32_t cb_input_a,
     uint32_t cb_a_slices,
     uint32_t cb_quantized_slice_tmp,
     uint32_t k_tiles_in_block) {
-    for (uint32_t k_group_start = 0; k_group_start < k_tiles_in_block; k_group_start += kDestHalfTiles) {
-        const uint32_t group_size = min_u32(k_tiles_in_block - k_group_start, kDestHalfTiles);
+    constexpr uint32_t a_slice_pipe_sem = semaphore::UNPACK_MATH_DONE;
+    constexpr uint32_t a_slice_unpack_sem = semaphore::PACK_DONE;
+    pack_reconfig_data_format(cb_a_slices);
 
+    uint32_t k_group_start = 0;
+    if (k_tiles_in_block >= 3u) {
+        tile_regs_acquire();
+        for (; k_group_start + 2u < k_tiles_in_block; k_group_start += kDestHalfTiles) {
+            const uint32_t n0 = 2u;
+            const uint32_t n1 = min_u32(k_tiles_in_block - k_group_start - 2u, 2u);
+
+            for (uint32_t slice_idx = 0; slice_idx < NUM_SLICES_A; ++slice_idx) {
+                if (slice_idx == 0) {
+                    if (k_group_start > 0) {
+                        MATH((TTI_STALLWAIT(p_stall::STALL_MATH | p_stall::STALL_CFG, p_stall::WAIT_SFPU)));
+                    }
+                    reconfig_data_format_srca(cb_input_a);
+#if TRANSPOSE_A
+                    transpose_init(cb_input_a);
+#else
+                    copy_init(cb_input_a);
+#endif
+                } else if (slice_idx == 1) {
+                    reconfig_data_format_srca(cb_a_slices);
+                    copy_init(cb_a_slices);
+                }
+
+                for (uint32_t half = 0; half < 2u; ++half) {
+                    const uint32_t cnt = (half == 0) ? n0 : n1;
+                    const uint32_t dest_base = half * 4u;
+                    const uint32_t tile_base = k_group_start + half * 2u;
+
+                    if (slice_idx == 0) {
+                        MATH((TTI_SEMWAIT(
+                            p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
+                            semaphore::t6_sem(a_slice_pipe_sem),
+                            p_stall::STALL_ON_MAX)));
+#if TRANSPOSE_A
+                        for (uint32_t t = 0; t < cnt; ++t) {
+                            transpose_tile(cb_input_a, tile_base + t, dest_base + t);
+                        }
+#else
+                        for (uint32_t t = 0; t < cnt; ++t) {
+                            copy_tile(cb_input_a, tile_base + t, dest_base + t);
+                        }
+#endif
+                        MATH((t6_semaphore_post<p_stall::MATH>(a_slice_pipe_sem)));
+                    } else {
+                        UNPACK((TTI_SEMWAIT(
+                            p_stall::STALL_UNPACK | p_stall::STALL_SYNC,
+                            semaphore::t6_sem(a_slice_unpack_sem),
+                            p_stall::STALL_ON_ZERO)));
+                        UNPACK((t6_semaphore_get<p_stall::NONE>(a_slice_unpack_sem)));
+                        MATH((TTI_SEMWAIT(
+                            p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
+                            semaphore::t6_sem(a_slice_pipe_sem),
+                            p_stall::STALL_ON_MAX)));
+                        const uint32_t prev_base = (slice_idx - 1u) * k_tiles_in_block + tile_base;
+                        for (uint32_t t = 0; t < cnt; ++t) {
+                            copy_tile(cb_a_slices, prev_base + t, dest_base + 2u + t);
+                        }
+                        if (k_group_start == 0 && slice_idx == 1 && half == 0) {
+                            OZ_CFG_SUB();
+                            OZ_LOAD_BINOP_REPLAY(2, false);
+                        }
+                        for (uint32_t t = 0; t < cnt; ++t) {
+                            // DEST[dest_base + t] -= DEST[dest_base + 2 + t]
+                            OZ_BINOP_D_FAST(dest_base + t);
+                        }
+                        MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
+                        MATH((t6_semaphore_post<p_stall::MATH | p_stall::WAIT_SFPU>(a_slice_pipe_sem)));
+                    }
+
+                    PACK((TTI_SEMWAIT(
+                        p_stall::STALL_TDMA | p_stall::STALL_THCON | p_stall::STALL_SYNC,
+                        semaphore::t6_sem(a_slice_pipe_sem),
+                        p_stall::STALL_ON_ZERO)));
+                    const uint32_t cur_base = slice_idx * k_tiles_in_block + tile_base;
+                    for (uint32_t t = 0; t < cnt; ++t) {
+                        pack_tile<true>(dest_base + t, cb_a_slices, cur_base + t);
+                    }
+                    if (slice_idx + 1 < NUM_SLICES_A) {
+                        PACK((t6_semaphore_post<p_stall::PACK>(a_slice_unpack_sem)));
+                    }
+                    PACK((t6_semaphore_get<p_stall::PACK>(a_slice_pipe_sem)));
+                }
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        tile_regs_release();
+    }
+
+    if (k_group_start < k_tiles_in_block) {
+        // Tail of 1 or 2 tiles: single-half SyncFull fallback.
+        const uint32_t group_size = k_tiles_in_block - k_group_start;
         for (uint32_t slice_idx = 0; slice_idx < NUM_SLICES_A; ++slice_idx) {
             if (slice_idx > 0) {
-                // Always sync a full 4-tile slot on the 4-page `cb_quantized_slice_tmp` CB so its
-                // FIFO read/write pointers wrap cleanly back to 0 even when `group_size < 4`.
-                cb_wait_front(cb_quantized_slice_tmp, kDestHalfTiles);
+                cb_wait_front(cb_quantized_slice_tmp, 1);
             }
-
             tile_regs_acquire();
             if (slice_idx == 0) {
                 reconfig_data_format_srca(cb_input_a);
 #if TRANSPOSE_A
                 transpose_init(cb_input_a);
-                for (uint32_t tile_offset = 0; tile_offset < group_size; ++tile_offset) {
-                    transpose_tile(cb_input_a, k_group_start + tile_offset, tile_offset);
+                for (uint32_t t = 0; t < group_size; ++t) {
+                    transpose_tile(cb_input_a, k_group_start + t, t);
                 }
 #else
                 copy_init(cb_input_a);
-                for (uint32_t tile_offset = 0; tile_offset < group_size; ++tile_offset) {
-                    copy_tile(cb_input_a, k_group_start + tile_offset, tile_offset);
+                for (uint32_t t = 0; t < group_size; ++t) {
+                    copy_tile(cb_input_a, k_group_start + t, t);
                 }
 #endif
             } else {
-                reconfig_data_format_srca(cb_quantized_slice_tmp);
-                copy_init(cb_quantized_slice_tmp);
-                for (uint32_t tile_offset = 0; tile_offset < group_size; ++tile_offset) {
-                    copy_tile(cb_quantized_slice_tmp, tile_offset, kDestHalfTiles + tile_offset);
-                }
                 if (slice_idx == 1) {
+                    reconfig_data_format_srca(cb_a_slices);
+                    copy_init(cb_a_slices);
                     OZ_CFG_SUB();
+                    OZ_LOAD_BINOP_REPLAY(2, false);
                 }
-                for (uint32_t tile_offset = 0; tile_offset < group_size; ++tile_offset) {
-                    // DEST[tile_offset] -= DEST[tile_offset + 4]
-                    OZ_BINOP_D(tile_offset, kDestHalfStride, false);
+                const uint32_t prev_base = (slice_idx - 1u) * k_tiles_in_block + k_group_start;
+                for (uint32_t t = 0; t < group_size; ++t) {
+                    copy_tile(cb_a_slices, prev_base + t, 2u + t);
+                }
+                for (uint32_t t = 0; t < group_size; ++t) {
+                    OZ_BINOP_D_FAST(t);
                 }
             }
             tile_regs_commit();
-
             if (slice_idx > 0) {
-                cb_pop_front(cb_quantized_slice_tmp, kDestHalfTiles);
+                cb_pop_front(cb_quantized_slice_tmp, 1);
             }
             if (slice_idx + 1 < NUM_SLICES_A) {
-                cb_reserve_back(cb_quantized_slice_tmp, kDestHalfTiles);
+                cb_reserve_back(cb_quantized_slice_tmp, 1);
             }
-
             tile_regs_wait();
-            pack_reconfig_data_format(cb_a_slices);
-            for (uint32_t tile_offset = 0; tile_offset < group_size; ++tile_offset) {
-                const uint32_t dst_tile_idx = slice_idx * k_tiles_in_block + k_group_start + tile_offset;
-                pack_tile<true>(tile_offset, cb_a_slices, dst_tile_idx);
+            const uint32_t cur_base = slice_idx * k_tiles_in_block + k_group_start;
+            for (uint32_t t = 0; t < group_size; ++t) {
+                pack_tile<true>(t, cb_a_slices, cur_base + t);
             }
-
             if (slice_idx + 1 < NUM_SLICES_A) {
-                for (uint32_t tile_offset = 0; tile_offset < group_size; ++tile_offset) {
-                    pack_tile<true>(tile_offset, cb_quantized_slice_tmp, tile_offset);
-                }
-                // Release DEST without clearing so FP32 residuals in DEST[0..group_size-1] survive to slice_idx + 1.
                 PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
-                cb_push_back(cb_quantized_slice_tmp, kDestHalfTiles);
+                cb_push_back(cb_quantized_slice_tmp, 1);
             } else {
                 tile_regs_release();
             }
@@ -305,6 +389,11 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a_slices, cb_weight_slices, cb_output);
     MATH((TTI_SFPCONFIG(0, kSfpConfigResetReg, 1)));
+    // Double-buffered Phase-1 A-slicing semaphores:
+    //   UNPACK_MATH_DONE (max = 2): MATH <-> PACK handoff across the two 4-tile DEST halves.
+    //   PACK_DONE (max = 15): hardware PACK -> UNPACK L1 completion signal.
+    MATH((t6_semaphore_init(semaphore::UNPACK_MATH_DONE, 0, 2)));
+    MATH((t6_semaphore_init(semaphore::PACK_DONE, 0, 15)));
 
     const uint32_t blocks_per_batch = m_blocks * n_blocks;
     for (uint32_t block_idx = block_start; block_idx < block_start + num_blocks; ++block_idx) {
