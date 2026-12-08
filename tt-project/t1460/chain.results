@@ -1,0 +1,4 @@
+chain.1 job=678 status=failed exit=7 rc=1 box=blx04: 9 clips kept under srv (srv-fafl-10-f3r1-2e-s44-c1: 136 s needed, 78 s left ) 15:06 PST
+job 678 kept part of its plan: one more job renders the rest if a job is left 15:06 PST
+chain.2 job=687 status=completed exit=0 rc=0 box=blx04: 13 clips kept under srv 15:45 PST
+chain done fail=0 jobs=2: 13 clips kept under srv 15:45 PST

@@ -1,0 +1,5 @@
+ROWS fast-stream chained L L3 (1/3). task #1460, blx04 job 699: face scene, seed 44, first+last, 10 s 1344x768, four chained clips an arm, same noise and pictures as S; the rule's CHAINED TEST block as written before, L3 and L each in R's place against S.
+L3 = ErosMax 50-step file + LightX2V, 3 Euler forwards; L = the same, 4 forwards; S = v1t, one pass of 4.
+VERDICT. L3 holds 6 of 7 lines and misses cheek detail at the joins: join 1 14.7 (S 8.4, line 13.4, narrow), join 3 18.4 (S 3.2, line 8.2, a full miss). L holds 5 of 7: cheek detail 31.5 and 45.9 at joins 1 and 3, and mid-clip saturation over the line in clips 2-4 by 0.3-0.5.
+No flash in either: the luma step at the joins is below S's (L3 3.5-3.7, L 2.9-3.1, S 5.1-5.2) and so is the flicker around them (L3 3.7-4.0, L 3.3-3.4, S 5.6-5.8).
+For scale: the fast recipe F read 15.1 / 22.6 / 16.1 on cheek detail at the same joins, so L3 is at F's level at joins 1 and 3 and better at join 2. L3 is 7.92 s a clip, L 9.82 s.

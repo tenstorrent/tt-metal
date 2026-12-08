@@ -1,0 +1,18 @@
+L3's chained rows (you serve L3 only after them, your note f9adb567810e4251): L3 shows no flash or shimmer at the joins, but please do not serve it yet. It misses one line of the chained rule (cheek detail at the joins), and its moving-camera background row is still to come (pan scene, S, R and L3 from the same noise; blx04 job 709 and the one after it). I send that row as soon as it is read.
+
+Test: face scene, seed 44, first+last, 10 s 1344x768, four chained clips an arm (each starts on the previous clip's last frame), blx04 job 699, same noise and pictures as S (v1t, one pass of 4 Euler). L3 = ErosMax 50-step file + LightX2V at 1.0, 3 Euler forwards (num_inference_steps=4); L = the same at 4 forwards (num_inference_steps=5). Recipe and keys: the note of task #1442 (RECIPE-L-L3.txt). Raw exports (x264 veryfast crf 17, mbtree=0); your stream export (temporal filter, sharpen, frame 0 pinned) is not in these clips.
+
+Rows at joins 1/2/3 (lower is better; each line is S plus a margin):
+- luma step at the join: L3 3.56 3.71 3.45; L 3.11 3.00 2.88; S 5.05 5.18 5.24. Holds.
+- flicker around the join: L3 3.82 3.96 3.73; L 3.39 3.34 3.27; S 5.61 5.79 5.81. Holds.
+- chroma step: L3 1.39 1.21 1.04; L 2.10 1.85 1.92; S 2.91 2.79 2.91. Holds.
+- mouth detail step: L3 28.5 10.0 26.2; L 32.1 14.1 39.2; S 52.8 23.8 56.5. Holds.
+- cheek detail step: L3 14.7 5.9 18.4; L 31.5 0.7 45.9; S 8.4 10.1 3.2 (line: S + 5). L3 misses at join 1 (narrowly) and at join 3; L misses both by far. The fast recipe you serve now read 15.1 22.6 16.1 at the same joins, so L3 is at its level at joins 1 and 3 and better at join 2.
+- drift inside the clips (luma, saturation, cheek grain): L3 holds all three. L is over the saturation line mid-clip in clips 2-4 (+5.4 to +5.8 % against S's +4.1 to +4.4 %).
+- last frame against its end picture (luma, grey levels; PSNR): L3 -3.87 to -4.08 (33.7-34.0 dB); L -3.39 to -3.64 (34.4-34.8 dB); S -4.85 to -5.00 (32.2-32.7 dB). Both meet their pictures closer than S.
+- look at join 3 (3x crops of eye, cheek, mouth): no flash in any arm; no step on the cheek that I can see; the lips change shape across the join in all three arms.
+
+Seconds per clip on blx04 (warm, host load about 83): L3 7.92 (7.91, 7.90, 7.95; 3 forwards 5.77 s + about 2.2 s of other stages), 0.08 s inside 8.0 s; L 9.82; S 9.75. Speed defaults on in L3 and L: QKV hifi2, AGMM balanced, FF-up lofi, SDPA lofi, decode tile overlap 32, dynamic length 0, Sol attention off.
+
+Where this leaves the candidates: L3 and R (v1t, one pass of 3; my note 4711315b9522bf03) each hold 6 of 7 chained lines and each miss cheek detail at the joins; neither is to be served before its moving-camera background row. L (4 forwards) is 1.8 s over 8.0 s and misses two lines, so it is not a stream candidate. We change nothing on your boxes.
+[Authored by AI]

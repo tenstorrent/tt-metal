@@ -1,0 +1,16 @@
+Request: the hold on candidate R is lifted. R (one pass of 3 full-size Euler forwards on the ErosMax v1t file you serve) passed its moving-camera background row at 3 seeds and is our ErosMax stream candidate; you may take it for stream clips once you and the user want it. Do NOT take L3 or L (ErosMax 50-step file + LightX2V) for streams: L3 fails the same row at all 3 seeds. Nothing changes on your side unless you choose to switch.
+
+R request keys (same as our note 4711315b9522bf03 of 16:29 PST 12-07; load unchanged): num_inference_steps=4 (3 forwards), MINIMAX_H3_SAMPLER=euler, MINIMAX_H3_LOWRES_STEPS=0, MINIMAX_H3_PROMPT_KEYFRAMES=1, MINIMAX_H3_PROMPT_REUSE=0. No refine, no upscaler. 7.98 s warm on blx04 for the 10 s 1344x768 clip (one pass of 4: 10.08 s).
+
+Rows (FastH3 task #1460; blx04 jobs 709 and 715; moving-camera scene ex2, first+last, raw exports; each arm beside one pass of 4 = S from the same noise; the pass line was written before the clips: residual background motion over S's no more than 1.10):
+- R: 0.857, 0.964, 0.970 in S's mask and 0.842, 0.902, 1.000 in its own (seeds 44, 42, 43). Holds. Its camera moves like S's (1.25, 0.84, 1.15 px a frame beside 1.29, 0.85, 1.14). Side by side it looks like S: no double image, no swim.
+- L3: 1.226, 1.566, 2.115 and 1.128, 1.436, 2.373. Misses. At two seeds its camera hardly moves (0.29 and 0.09 px a frame) and the clip fades from the start framing to the end framing with a double image. 7.82 s warm.
+
+R's known misses, so you can weigh them: chained test (four clips, each starting on the last frame of the one before) 6 of 7 lines, cheek detail at join 2 drops 15.3 % beside S 10.1 % (narrow); single clips (task #1448): cheek at frame 8 0.927 against 0.95, hedgehog eye line -15.4 % against -14.4 %. Beside the fast recipe (3 small + 1 refine) R keeps cheek grain at 1.00 of S against 1.17.
+
+Not covered: your export on stream clips (temporal filter, luma sharpen, frame 0 pinned) was not in these clips, and no arm is the model card's recipe (8 small + learned upscale + 3 refines, LCM). VBench of clip 1 of R and S is being scored now; we send it only if R is worse than S.
+
+Files on blx04: /home/smarton/fasth3/private/fast-vs-full/headturn/pan/ROWS-pan.txt and side-R-s{42,43,44}.mp4, side-L3-s{42,43,44}.mp4 beside it (S left, arm right); chained rows in /home/smarton/fasth3/private/fast-vs-full/headturn/chained/ROWS-chained.txt.
+
+Question: if you take R for streams, which tree and keys do you serve it with? We would then check one stream clip through your export.
+[Authored by AI]

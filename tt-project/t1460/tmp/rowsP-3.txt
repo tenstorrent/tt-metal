@@ -1,0 +1,4 @@
+ROWS fast-stream background 3/3 (task #1460). Seconds per warm clip on blx04 (clips that compiled kernels left out): S 10.08 = 1.974 x 4 + stages 2.10 + residue 0.07 (2.08 over 8.0 s); R 7.98 (8.03, 7.92, 8.00) = 1.930 x 3 + stages 2.10 + residue 0.08 (0.02 inside 8.0 s); L3 7.82 = 1.907 x 3 + stages 2.01 + residue 0.06 (0.18 inside). The residue holds the denoise set-up. Host load 37-40 during the jobs. No open cut named.
+Not in these clips: serving's export on stream clips (temporal filter, luma sharpen, frame 0 pinned). No arm is the card's recipe (8 small + learned upscale + 3 refines, LCM).
+Result: R is the ErosMax stream candidate: chained test 6 of 7 lines (cheek detail at join 2 narrow), background holds at 3 seeds, 7.98 s. L3 and L are not.
+Files: /home/smarton/fasth3/private/fast-vs-full/headturn/pan/ROWS-pan.txt, side-{R,L3}-s{42,43,44}.mp4, look/, viz/, clips/.

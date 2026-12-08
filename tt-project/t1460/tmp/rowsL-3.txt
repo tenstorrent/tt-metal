@@ -1,0 +1,6 @@
+ROWS fast-stream chained L L3 (3/3). Last frame against its end picture (luma, grey levels; PSNR): L3 -4.08 -4.06 -4.03 -3.87 (34.0 33.7 34.0 34.0 dB); L -3.54 -3.57 -3.64 -3.39 (34.8 34.4 34.4 34.6); S -4.85 to -5.00 (32.2-32.7). Both meet their pictures closer than S.
+Seconds per clip on blx04 (warm, host load about 83): L3 7.92 (7.91, 7.90, 7.95); the last = 3 forwards 5.77 + encoder 0.42 + picture encode 0.17 + audio 0.39 + decode 1.10 + 0.10 set-up and glue; 0.08 s inside 8.0 s. L 9.82 (9.79, 9.84, 9.83). S 9.75.
+Speed defaults on in L3 and L: QKV hifi2, AGMM balanced, FF-up lofi, SDPA lofi, decode tile overlap 32, dynamic length 0, Sol attention off.
+Not in these clips: serving's stream export. VBench not scored (none on blx04; no row waits).
+Next: the moving-camera background row (pan scene; S, R, L3), blx04 job 709 queued; R and L3 are not to be served before it.
+Files: /home/smarton/fasth3/private/fast-vs-full/headturn/chained-L (ROWS-chained-L.txt, join1-3.png, joined-L3.mp4, joined-L.mp4, diff-stills-L.png).
