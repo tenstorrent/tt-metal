@@ -60,3 +60,38 @@
   (`torch.bfloat16`), `README.md:152` (`torch_dtype=torch.bfloat16`); task 1446's reference forced float32 (`t1446/ref1446.py:253`, `:358-359`).
 - Next: collect mode, launch the chain, write `cmp1517.py` (per forward: cosine and PSNR of x, v, xa, va against
   `/home/smarton/fasth3/data/t1446/ref-yyz2-c28u02-s42/forwardNN.pt`), then the bf16 forward against both.
+
+## Hand-off state at 10:11 EST (run 5643 ends `waiting`)
+- Device job 1 of at most 3: blx04 broker job 141 (chain `dump1517`, detached; rc file `tt-project/state/runs/5643/dump1517.rc`,
+  chain log `tt-project/t1517/dump1517.log`, state `dump1517.state`, broker log `/var/log/tt-device-broker/2026-12-08_150700_141.log`).
+  Queued at 10:07 EST behind jobs 138-140 (each at most 10 min). A relaunch of the same chain line adopts job 141.
+- bf16 CPU forward 0 still running (`cpu1517`, rc file `tt-project/state/runs/5643/cpu1517.rc`; the float32 forward took 1383 s on
+  the Beanfield host, so this one may take an hour at 8 threads, nice 19).
+- blx04 change ledger: entry 8199 (the data folder, ends 12-12).
+- `cmp1517.py` self-test on the reference's own rows: every row cosine 1.0, and the reference's next rows equal
+  `x + (sigma_i - sigma_next) * v` with the sigma tables in the script (so the sign and the tables are right).
+- `post1517.sh` writes `/home/smarton/fasth3/data/t1517/rows/dev-vs-ref.{jsonl,txt}` and `rows/bf16-fK.{jsonl,txt}`; it is the
+  wait's `on_pass_cmd`, and it is safe to run again by hand.
+
+### The wake's steps
+1. `cat tt-project/state/runs/5643/dump1517.rc; tail -3 tt-project/t1517/dump1517.log`; in the broker log
+   `grep -a T1517` must say `6 forwards seen by the dump hook` (0 means the hook was not on the call path: then patch
+   `__call__` instead and use device job 2); `flashO-ex4s-n107-f6-a-s42.json` under `/home/smarton/fasth3/data/t1517/out/flasho1517`
+   must carry latent sha 9f1e0417b1171f9b (job 691's).
+2. Step 2: read `rows/dev-vs-ref.txt` (run `post1517.sh` if it is missing). Forward 0's x row is the bf16 rounding of the same noise.
+   Name the first forward whose velocity row (v) parts clearly more than forward 0's, or say the drift builds evenly
+   (x rel grows with the sum of the `added_rms` rows and no forward jumps). The rows "device rows against the float32 step of
+   its own previous rows" show what the bf16 in-place step itself adds. `ttp note` the step.
+3. Step 3a: if the first parting forward is 0 (or the drift is even), forward 0's bf16 CPU run is the test: when
+   `cpu1517.rc` is 0, `post1517.sh` writes `rows/bf16-f0.txt`: is the bf16 CPU error against float32 as large as the
+   device's, and are the two errors correlated (`err_cos`)? If the first parting forward is K > 0:
+   `ttp detach cpu1517k --cores 8 -- env FASTH3_CPU_THREAD_CAP=8 tt-project/harness/bin/fasth3-cpu bash tt-project/t1517/cpu1517.sh K`
+   (it queues behind forward 0 inside fasth3-cpu).
+4. Stop conditions (spec step 4), then 3b only if still needed: arm O already sets every accuracy switch the port has
+   (list above); what has no switch: fp32 accumulation in the attention kernel, to_out / ff2 / adaLN matmuls at HiFi2,
+   bf16 weights, activations and sampler state.
+5. Hand-off: `message` for the chat (forward, cause, fix in reach or not, paths of rows and of the sway pair
+   `/home/smarton/fasth3/data/t1446/look-s42/{stack-ref-s42.png,stack-hfa-s42.png,crops-sheet-s42.png}` and the clips
+   `/home/smarton/fasth3/data/t1446/post-yyz2-c28u02-s42/ref-s42.mp4` against
+   `/home/smarton/fasth3/data/t1446/twins/hfa-ex4s-n107-f6-a-s42-raw.mp4`), cells dump-O, first-parting-forward,
+   bf16-cpu-forward, accurate-defaults; `no_push`: a diagnostic read; rows and notes only.
