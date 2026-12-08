@@ -190,3 +190,4 @@ The ssh route to the Beanfield hosts is down (the user's Mac sleeps, back about 
   - `W/CLIP`: the measures of step 3, the outcome by Addendum 18; if W dips, stop N by its recorded pid.
   - At the end of each arm: `bash tt-project/t1495/bean/clean1495.sh <ARM>`, end note to Quad, close the machine
     change record, `ttp obligation receipt o569`.
+- Wait probe of a hand-off: `bash tt-project/t1495/bean/wake1495.sh` (exit 0 on a marker not listed in `<data>/handled`, or a chain gone without its exit code; 1 while none).
