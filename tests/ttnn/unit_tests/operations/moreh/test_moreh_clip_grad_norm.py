@@ -2,6 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
+import warnings
+
 import pytest
 import torch
 
@@ -179,3 +182,18 @@ def test_moreh_clip_grad_norm_negative_order_zero_element(fp32_dest_acc_en, devi
         compute_kernel_config=get_compute_kernel_options(fp32_dest_acc_en),
     )
     assert ttnn.to_torch(total_norm).reshape(-1)[0].item() == 0.0
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("fast_runtime_mode", [True, False])
+def test_moreh_clip_grad_norm_deprecation_warning_points_at_caller(fast_runtime_mode, device):
+    tt_grad = create_ttnn_tilized_tensor(torch.rand(1, 1, 32, 32).bfloat16(), device, ttnn.bfloat16)
+    with ttnn.manage_config("enable_fast_runtime_mode", fast_runtime_mode):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            call_line = inspect.currentframe().f_lineno + 1
+            ttnn.moreh_clip_grad_norm([tt_grad], 1.0)
+    deprecations = [
+        w for w in record if issubclass(w.category, FutureWarning) and "moreh_clip_grad_norm" in str(w.message)
+    ]
+    assert [(w.filename, w.lineno) for w in deprecations] == [(__file__, call_line)]
