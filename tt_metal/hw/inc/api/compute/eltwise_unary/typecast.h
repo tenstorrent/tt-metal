@@ -109,13 +109,19 @@ ALWI void typecast_tile(uint32_t idst) {
     // would trip this; no such chain is legal today, because those loads need the L1 encoding.
     static_assert(
         !narrow_int_src || UnpackToDestEn, "Quasar Int8, Int16, and UInt8 typecast sources must unpack to Dest");
+    // A Float16_b source in a 32-bit Dest always came through SrcA (an operand narrower than Dest does not unpack
+    // to Dest, see operand_fits_unpack_to_dest), so Dest holds it as a full fp32 (low mantissa zero). Read it as
+    // Float32: the Float16_b load reads wrong values from the second Dest tile in 32-bit mode.
+    constexpr DataFormat sfpu_input_format = (is_fp32_dest_acc_en && effective_input_format == DataFormat::Float16_b)
+                                                 ? DataFormat::Float32
+                                                 : effective_input_format;
     if constexpr (effective_input_format != effective_output_format && !is_sfpu_no_op) {
         // Single unified Quasar typecast kernel, templated on the effective source/destination formats.
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast,
-            (effective_input_format, effective_output_format, is_fp32_dest_acc_en, SFPU_ITERATIONS),
+            (sfpu_input_format, effective_output_format, is_fp32_dest_acc_en, SFPU_ITERATIONS),
             idst,
             VectorMode::RC));
     }

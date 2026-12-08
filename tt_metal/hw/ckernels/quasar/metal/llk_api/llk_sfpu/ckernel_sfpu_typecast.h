@@ -98,9 +98,13 @@ inline VTYPE _typecast_load_() {
 // as two's complement, the native Int32 Dest/L1 encoding.
 // In a 32-bit Dest an 8-bit result is stored as a whole word, sign-magnitude for Int8, because the
 // packer reads it as Int32 and narrows it to the L1 format.
+// A 32-bit Dest holds fp32 for the packer, so an fp16 result (already rounded to fp16) is stored as
+// fp32 there: the fp16 store modes write wrong values into a 32-bit Dest past its first tile.
 template <DataFormat FMT, bool EN_32BIT_DEST, typename TYPE>
 inline void _typecast_store_(TYPE value) {
-    if constexpr (
+    if constexpr (EN_32BIT_DEST && (FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b)) {
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::F32>(ADDR_MOD_6) = sfpi::as<sfpi::vFloat>(value);
+    } else if constexpr (
         FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
         FMT == DataFormat::Tf32) {
         constexpr sfpi::DataLayout layout = FMT == DataFormat::Float16 ? sfpi::DataLayout::F16a
@@ -185,7 +189,8 @@ inline void _calculate_typecast_arith_sfp_rows_() {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(sfpi::convert<sfpi::vUInt16>(value, sfpi::RoundMode::NearestEven));
         } else if constexpr (DST_FMT == DataFormat::Int32) {
             // Float16_b (and MX, routed as Float16_b) has at most 8 significant bits, so the int16
-            // convert cannot change a non-NaN result. Keep the single SFPCAST.
+            // convert cannot change a non-NaN result. Keep the single SFPCAST. (typecast_tile passes
+            // Float32 here instead for a Float16_b input that reached a 32-bit Dest through SrcA.)
             if constexpr (SRC_FMT == DataFormat::Float16_b) {
                 _typecast_store_<DST_FMT, EN_32BIT_DEST>(
                     sfpi::convert<sfpi::vSMag>(value, sfpi::RoundMode::NearestEven));
