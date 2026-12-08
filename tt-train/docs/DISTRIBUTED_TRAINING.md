@@ -391,14 +391,7 @@ You can also find additional MGD files in:
 
 ### Automatic MGD Selection
 
-If `TT_MESH_GRAPH_DESC_PATH` is not set, the training binary (via `get_mgd_path` in `tt-train/sources/ttml/ttnn_fixed/distributed/tt_metal.cpp`) will automatically select an MGD file based on the number of devices:
-- **8 devices**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/t3k_mesh_graph_descriptor.textproto`
-- **32 devices**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/single_galaxy_mesh_graph_descriptor.textproto`
-- Anything else: no default — you must set `TT_MESH_GRAPH_DESC_PATH` explicitly.
-
-Both defaults are Wormhole descriptors, so on Blackhole set `TT_MESH_GRAPH_DESC_PATH` explicitly.
-
-This automatic selection requires `TT_METAL_RUNTIME_ROOT` to be set.
+If `TT_MESH_GRAPH_DESC_PATH` is not set, tt-train enables `FABRIC_2D` and tt-metal finds the topology itself: on one host it discovers the connected devices, and across hosts it uses its default MGD for the detected machine. Set `TT_MESH_GRAPH_DESC_PATH` when you need a different topology, such as a torus or a submesh. On a Galaxy, use a torus descriptor such as `tt-train/configs/mgd/bh_galaxy_8_4_torus_x.textproto`, as tt-train's tests do.
 
 ### MGD File Format
 

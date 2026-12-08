@@ -19,7 +19,6 @@ namespace ttml::ttnn_fixed::distributed {
 
 namespace {
 
-const char* kTTMetalRuntimeRootEnvVar = "TT_METAL_RUNTIME_ROOT";
 const char* kTTMeshGraphDescriptorEnvVar = "TT_MESH_GRAPH_DESC_PATH";
 
 // Convert FabricType (inferred from MGD dim_types) to the appropriate 2D FabricConfig
@@ -64,39 +63,16 @@ tt::tt_fabric::FabricConfig infer_fabric_config_from_mgd(const std::string& mgd_
 
 }  // namespace
 
-std::optional<std::string> get_mgd_path(uint32_t num_devices) {
-    // Check if env var is already set
+std::optional<std::string> get_mgd_path() {
     const char* mgd_path_env = std::getenv(kTTMeshGraphDescriptorEnvVar);
-    if (mgd_path_env) {
-        return std::string(mgd_path_env);
-    }
-
-    // Build default path based on num_devices
-    const char* runtime_root = std::getenv(kTTMetalRuntimeRootEnvVar);
-    if (!runtime_root) {
-        throw std::runtime_error("TT_METAL_RUNTIME_ROOT is not set");
-    }
-
-    std::string mgd_path = std::string(runtime_root) + "/tt_metal/fabric/mesh_graph_descriptors/";
-
-    if (num_devices == 8U) {
-        mgd_path += "t3k_mesh_graph_descriptor.textproto";
-    } else if (num_devices == 32U) {
-        mgd_path += "single_galaxy_mesh_graph_descriptor.textproto";
-    } else {
-        // No default MGD for this device count
+    if (mgd_path_env == nullptr) {
         return std::nullopt;
     }
-
-    // Set environment variable for downstream use
-    setenv(kTTMeshGraphDescriptorEnvVar, mgd_path.c_str(), 1);
-    fmt::println("[tt-train] TT_MESH_GRAPH_DESC_PATH is set to {}", mgd_path);
-
-    return mgd_path;
+    return std::string(mgd_path_env);
 }
 
-void enable_fabric(uint32_t num_devices) {
-    auto mgd_path = get_mgd_path(num_devices);
+void enable_fabric(uint32_t /*num_devices*/) {
+    auto mgd_path = get_mgd_path();
 
     if (mgd_path.has_value()) {
         // Infer the fabric config from the MGD's dim_types (LINE vs RING per axis)
@@ -104,7 +80,8 @@ void enable_fabric(uint32_t num_devices) {
         auto fabric_config = infer_fabric_config_from_mgd(mgd_path.value());
         tt::tt_fabric::SetFabricConfig(fabric_config);
     } else {
-        // No MGD available, use default FABRIC_2D
+        // No MGD: tt-metal finds the topology itself (auto-discovery on one host, its default MGD for the detected
+        // machine across hosts), which is a plain 2D mesh.
         tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_2D);
     }
 }
