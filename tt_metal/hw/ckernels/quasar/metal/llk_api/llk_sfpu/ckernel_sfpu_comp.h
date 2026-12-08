@@ -48,17 +48,17 @@ inline constexpr bool _zero_comp_tests_negative_() {
     return COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_equal_zero;
 }
 
-// Lanes of v (the raw word) that get the non-default result of COMP_MODE; neg_zero is 0x80000000 in every lane.
+// Lanes of v (the raw word) that get the non-default result of COMP_MODE, for eqz/nez/ltz/gtez; gtz/ltez are a lane
+// mask (_zero_comp_is_single_compare_). neg_zero is 0x80000000 in every lane.
 // -0 is INT32_MIN: take the magnitude with SFPSETSGN, not abs(vInt). Integer compares: an Int32 can be a NaN pattern,
 // so a float NaN is signed like any other element (tt-metal#55273).
 template <SfpuType COMP_MODE>
 inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v, [[maybe_unused]] sfpi::vInt neg_zero) {
     static_assert(
         COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
-            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
-            COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
-        "_zero_comp_pred_: COMP_MODE must be one of the six comparison-to-zero SfpuType modes "
-        "(equal_zero/not_equal_zero/less_than_zero/greater_than_zero/less_than_equal_zero/greater_than_equal_zero)");
+            COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
+        "_zero_comp_pred_: COMP_MODE must be equal_zero, not_equal_zero, less_than_zero or greater_than_equal_zero "
+        "(greater_than_zero/less_than_equal_zero take the lane-mask path of ZeroCompMath)");
 
     if constexpr (COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero) {
         // Clear bit 31 (sign) -> magnitude (±0 -> 0) in a single SFPSETSGN; the vInt<->vSMag
@@ -69,19 +69,22 @@ inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v,
         } else {
             return mag != 0;
         }
-    } else if constexpr (_zero_comp_tests_negative_<COMP_MODE>()) {
+    } else {
         // ltz lanes; for gtez the loop defaults 1 and writes 0 here.
         return (v < 0) && (v > neg_zero);
-    } else {
-        // gtz lanes; for ltez the loop defaults 1 and writes 0 here.
-        return v > 0;
     }
 }
 
-// True for gtez / ltez: the result defaults to 1 and 0 is written on ltz / gtz, one SFPU op fewer than an OR-combine.
+// True for gtez: the result defaults to 1 and 0 is written on ltz, one SFPU op fewer than an OR-combine.
 template <SfpuType COMP_MODE>
 inline constexpr bool _zero_comp_writes_zero_() {
-    return COMP_MODE == SfpuType::greater_than_equal_zero || COMP_MODE == SfpuType::less_than_equal_zero;
+    return COMP_MODE == SfpuType::greater_than_equal_zero;
+}
+
+// Whether COMP_MODE is a single integer compare of the raw word (gtz, and ltez as its complement).
+template <SfpuType COMP_MODE>
+inline constexpr bool _zero_comp_is_single_compare_() {
+    return COMP_MODE == SfpuType::greater_than_zero || COMP_MODE == SfpuType::less_than_equal_zero;
 }
 
 // Programs ADDR_MOD_6 (dest.incr=2): the last store of a row advances Dest. Call after _llk_math_eltwise_sfpu_init_.
@@ -103,10 +106,10 @@ struct ZeroCompMath {
     // Result encoding: a float emits 0.0f/1.0f, every integer format emits integer 0/1.
     using result_t = std::conditional_t<std::is_same_v<VALUE, sfpi::vFloat>, sfpi::vFloat, sfpi::vInt>;
 
-    // gtez / ltez default to 1 and write 0 on their strict-sign predicate; the other modes default to 0 and write 1.
+    // gtez defaults to 1 and writes 0 on its strict-sign predicate; eqz/nez/ltz default to 0 and write 1.
     static constexpr bool writes_zero = _zero_comp_writes_zero_<COMP_MODE>();
 
-    // The two results and -0 as a raw word, kept in registers across the rows.
+    // The two results and -0 as a raw word, kept in registers across the rows. gtz/ltez read taken_result (1) only.
     struct Setup {
         result_t default_result;
         result_t taken_result;
@@ -126,13 +129,20 @@ struct ZeroCompMath {
         // The element's raw word for the shared predicate; the reinterprets emit no instruction.
         const sfpi::vInt bits = sfpi::as<sfpi::vInt>(input.load(index));
 
-        // TODO(tt-metal#67405): gtz/lez can store sfpi::mask(bits > 0) & one once ttsim models the
-        // mask form of SFPGT/SFPLE.
-        output.store_noinc(index, sfpi::as<VALUE>(setup.default_result));
-        v_if(_zero_comp_pred_<COMP_MODE>(bits, setup.neg_zero)) {
-            output.store(index, sfpi::as<VALUE>(setup.taken_result));
+        if constexpr (_zero_comp_is_single_compare_<COMP_MODE>()) {
+            // One integer compare of the raw word as a lane mask, ANDed with the bits of 1 and stored once;
+            // ltez is the complement of gtz, so -0 (INT32_MIN) reads as <= 0.
+            const sfpi::vUInt one_bits = sfpi::as<sfpi::vUInt>(setup.taken_result);
+            const sfpi::vUInt lanes =
+                COMP_MODE == SfpuType::greater_than_zero ? sfpi::mask(bits > 0) : sfpi::mask(bits <= 0);
+            output.store(index, sfpi::as<VALUE>(sfpi::as<result_t>(lanes & one_bits)));
+        } else {
+            output.store_noinc(index, sfpi::as<VALUE>(setup.default_result));
+            v_if(_zero_comp_pred_<COMP_MODE>(bits, setup.neg_zero)) {
+                output.store(index, sfpi::as<VALUE>(setup.taken_result));
+            }
+            v_endif;
         }
-        v_endif;
     }
 };
 
@@ -283,25 +293,54 @@ inline void _calculate_comp_unary_int_(int scalar) {
     calculate_comp_unary_int<APPROXIMATION_MODE, COMP_MODE, ITERATIONS>(scalar);
 }
 
-/** @brief Int32 comparison-to-zero math policy: CompUnaryIntMath with the scalar 0; shared by Dest and SrcS. */
-template <SfpuType COMP_MODE, bool SIGN_MAGNITUDE_FORMAT = false>
-struct CompIntZeroMath {
+// 1 in the lanes of the two's-complement Int32 x that satisfy COMP_MODE against zero, else 0. one is integer 1 in
+// every lane; ltz does not read it. eqz/nez take the sign bit separately: sfpi's vInt == reads INT_MIN as -0.
+template <SfpuType COMP_MODE>
+inline __attribute__((always_inline)) sfpi::vUInt _int32_zero_comp_(sfpi::vInt x, [[maybe_unused]] sfpi::vUInt one) {
     static_assert(
         COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
             COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
             COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
-        "CompIntZeroMath: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
-    static constexpr SfpuType scalar_mode = COMP_MODE == SfpuType::equal_zero             ? SfpuType::unary_eq
-                                            : COMP_MODE == SfpuType::not_equal_zero       ? SfpuType::unary_ne
-                                            : COMP_MODE == SfpuType::less_than_zero       ? SfpuType::unary_lt
-                                            : COMP_MODE == SfpuType::greater_than_zero    ? SfpuType::unary_gt
-                                            : COMP_MODE == SfpuType::less_than_equal_zero ? SfpuType::unary_le
-                                                                                          : SfpuType::unary_ge;
+        "_int32_zero_comp_: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
+    if constexpr (COMP_MODE == SfpuType::greater_than_zero) {
+        return sfpi::mask(x > 0) & one;
+    } else if constexpr (COMP_MODE == SfpuType::less_than_equal_zero) {
+        return sfpi::mask(x <= 0) & one;
+    } else {
+        const sfpi::vUInt negative = sfpi::as<sfpi::vUInt>(x) >> 31;
+        if constexpr (COMP_MODE == SfpuType::less_than_zero) {
+            return negative;
+        } else if constexpr (COMP_MODE == SfpuType::greater_than_equal_zero) {
+            return negative ^ one;
+        } else if constexpr (COMP_MODE == SfpuType::equal_zero) {
+            return (sfpi::mask(x <= 0) & one) ^ negative;
+        } else {
+            return (sfpi::mask(x > 0) & one) | negative;
+        }
+    }
+}
+
+/** @brief Int32 comparison-to-zero math policy; a sign-magnitude operand is cast first. Shared by Dest and SrcS. */
+template <SfpuType COMP_MODE, bool SIGN_MAGNITUDE_FORMAT = false>
+struct CompIntZeroMath {
     using value_type = sfpi::vInt;
 
-    sfpi_inline static sfpi::vInt apply(sfpi::vInt x) {
-        using Scalar = CompUnaryIntMath<scalar_mode, SIGN_MAGNITUDE_FORMAT>;
-        return Scalar::apply(Scalar::setup(0), x);
+    // Integer 1, kept in a register across the rows.
+    struct Setup {
+        sfpi::vUInt one;
+    };
+
+    // ltz does not read the 1 and leaves it at 0, which emits nothing.
+    sfpi_inline static Setup setup() {
+        const sfpi::vUInt one = COMP_MODE == SfpuType::less_than_zero ? 0 : 1;
+        return {one};
+    }
+
+    sfpi_inline static sfpi::vInt apply(const Setup& setup, sfpi::vInt x) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            x = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(x));
+        }
+        return sfpi::as<sfpi::vInt>(_int32_zero_comp_<COMP_MODE>(x, setup.one));
     }
 };
 

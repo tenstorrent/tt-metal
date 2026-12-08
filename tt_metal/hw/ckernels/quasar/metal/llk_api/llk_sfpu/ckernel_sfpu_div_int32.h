@@ -77,7 +77,8 @@ inline void calculate_div_int32(
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
     // The inputs are in 2's complement form: the I32 load into vSMag converts them.
     using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vSMag>>;
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
+    // The result is fp32 whatever the Dest width: the store names F32.
+    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::F32, sfpi::vFloat>>;
     const Input in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
     const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
     const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};

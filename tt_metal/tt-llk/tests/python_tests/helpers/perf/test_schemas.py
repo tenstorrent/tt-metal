@@ -15,13 +15,14 @@ from this catalog.
 
 PERF_TEST_SCHEMAS = {
     "perf_bcast": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
             "broadcast_type",
             "dest_acc",
             "dest_sync",
+            "exact_col_bcast",
             "face_c_dim",
             "face_r_dim",
             "formats.input_A",
@@ -55,10 +56,11 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_bcast": "perf_bcast"},
     },
     "perf_block_max8": {
-        "version": 2,
+        "version": 4,
         "columns": [
             "calls",
             "dest_acc",
+            "dest_sync",
             "dst_index",
             "formats.input_A",
             "formats.input_B",
@@ -71,6 +73,7 @@ PERF_TEST_SCHEMAS = {
             "inject_negative_zero",
             "loop_factor",
             "marker",
+            "out_of_place",
             "tile_cnt",
             "unpack_to_dest",
             "valid_scores",
@@ -1307,7 +1310,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_topk_xl": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -1315,6 +1318,7 @@ PERF_TEST_SCHEMAS = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1345,7 +1349,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_topk_xl": "perf_topk_xl"},
     },
     "perf_topk_xl_split": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -1353,6 +1357,7 @@ PERF_TEST_SCHEMAS = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1949,12 +1954,13 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_sfpu_softmax_k": "perf_sfpu_softmax_k"},
     },
     "perf_sfpu_ternary": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "approx_mode",
             "clobber_lregs",
             "dest_acc",
             "dest_sync",
+            "fast_interpolate",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -2170,7 +2176,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_tilize": "perf_unpack_tilize"},
     },
     "perf_unpack_transpose": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "dest_acc",
             "formats.input_A",
@@ -2189,6 +2195,7 @@ PERF_TEST_SCHEMAS = {
             "output_num_blocks",
             "output_num_tiles_in_block",
             "tile_cnt",
+            "unpack_reinit_period",
             "unpack_to_dest",
             "unpack_transpose_faces",
             "unpack_transpose_within_face",
@@ -2197,9 +2204,10 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_transpose": "perf_unpack_transpose"},
     },
     "perf_custom_mm": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "c_dimm",
+            "clear_src",
             "dest_acc",
             "dest_layout",
             "dest_sync",
@@ -2340,9 +2348,10 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_compressed_custom_mm": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "c_dimm",
+            "clear_src",
             "dest_acc",
             "formats.input_A",
             "formats.input_B",
@@ -3234,7 +3243,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_sfpu_reduce_quasar": "perf_sfpu_reduce_quasar"},
     },
-    "perf_sfpu_where_quasar": {
+    "perf_sfpu_ternary_quasar": {
         "version": 3,
         "columns": [
             "approx_mode",
@@ -3263,7 +3272,10 @@ PERF_TEST_SCHEMAS_QSR = {
             "vector_mode",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        "test_name_aliases": {"perf_sfpu_where_quasar": "perf_sfpu_where_quasar"},
+        "test_name_aliases": {
+            "perf_sfpu_where_quasar": "perf_sfpu_ternary_quasar",
+            "perf_sfpu_ternary_quasar": "perf_sfpu_ternary_quasar",
+        },
     },
     "perf_transpose_dest_quasar": {
         "version": 6,

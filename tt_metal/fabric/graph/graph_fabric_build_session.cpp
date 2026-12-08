@@ -34,6 +34,17 @@ const FabricStaticSizedChannelsAllocator& stock_allocator(const FabricContext& f
     return *allocator;
 }
 
+void throw_if_any(const char* what, const std::vector<std::string>& problems) {
+    if (problems.empty()) {
+        return;
+    }
+    std::string all;
+    for (const auto& p : problems) {
+        all += "\n  " + p;
+    }
+    TT_THROW("fabric graph: {} {} problem(s):{}", problems.size(), what, all);
+}
+
 std::map<MeshId, ExpressAxis> express_axes(const ControlPlane& control_plane) {
     std::map<MeshId, ExpressAxis> axes;
     for (MeshId mesh : control_plane.get_mesh_graph().get_mesh_ids()) {
@@ -133,7 +144,26 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
         for (const auto& p : ports) {
             planes[p.node].insert(p.plane);
         }
+        const bool z_ports_get_routers =
+            stock_z_boundary_router_fits(fabric_context.get_builder_context().get_intermesh_vc_config());
+        const auto is_unroutable_z_port = [&](const PerimeterPort& p) {
+            return *p.direction == RoutingDirection::Z && !z_ports_get_routers;
+        };
+        for (const auto& p : perimeter_) {
+            if (is_unroutable_z_port(p)) {
+                log_warning(
+                    tt::LogFabric,
+                    "fabric graph: no inter-domain router on Z port {} chan {} plane {}: it would reuse the stock "
+                    "inter-mesh boundary router, which needs VC1 or intermesh_vc_disabled",
+                    p.node,
+                    p.eth_chan,
+                    p.plane);
+            }
+        }
         const auto routed = [&](const PerimeterPort& p) {
+            if (is_unroutable_z_port(p)) {
+                return false;
+            }
             const auto it = planes.find(p.node);
             return p.link_trained && (it == planes.end() || it->second.contains(p.plane));
         };
@@ -189,6 +219,28 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     mark_ring_entries(channels, options, [&control_plane](const FabricNodeId& node) {
         return make_protected_ring_queries(control_plane, node);
     });
+    // as the router builder decides them
+    const auto deadlock_avoidance = [&](RouterIndex r) {
+        const auto& port = channels.logical.routers[r].port;
+        return port.capability != EdgeCapability::INTERMESH &&
+               fabric_context.need_deadlock_avoidance_support(
+                   control_plane, port.node, control_plane.routing_direction_to_eth_direction(*port.direction));
+    };
+    const auto runs_bubble_flow_control = [&](RouterIndex r, uint32_t vc) {
+        return deadlock_avoidance(r) && builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
+    };
+    // first-level ACKs run exactly where bubble flow control does (ENABLE_FIRST_LEVEL_ACK_VC0 / _VC1)
+    mark_first_level_acks(channels.logical, runs_bubble_flow_control);
+    const auto vc_runs_bubble_flow_control = [&](uint32_t vc) {
+        return builder_config::bubble_flow_control_enabled_on_vc(vc, topology);
+    };
+    throw_if_any(
+        "first-level ACK",
+        first_level_ack_problems(
+            channels.logical, channels.enters_ring, runs_bubble_flow_control, vc_runs_bubble_flow_control));
+    throw_if_any(
+        "bubble flow control",
+        bubble_flow_control_problems(channels.logical, channels.enters_ring, vc_runs_bubble_flow_control));
 
     // physical: addresses from the stock allocator, then the legacy link pairings
     const auto& reference = stock_allocator(fabric_context);
@@ -206,6 +258,10 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     for (const auto& p : domain_ports) {
         perimeter_chans[{p.port.node, *p.port.direction}].push_back(p.eth_chan);
     }
+    throw_if_any(
+        "channel buffer",
+        buffer_overlaps(
+            *graph_, fabric_context.get_builder_context().get_fabric_router_config().channel_buffer_size_bytes));
     graph_->eth_chans = bind_eth_channels(graph_->logical, [&](const FabricNodeId& node, RoutingDirection d) {
         const auto it = perimeter_chans.find({node, d});
         return it != perimeter_chans.end() ? it->second

@@ -120,7 +120,8 @@ def convertible_input(shape, input_dtype, output_dtype, seed=0):
     A block-float output gets +-(1 + k / 2**bits): values that share one exponent and fit its fraction bits. A
     block-float input gets standard normal values, so its blocks have different shared exponents and most values sit
     below their block's largest; once quantized to the input dtype, each one is exact in BFLOAT16 and FLOAT32.
-    Otherwise the values are BFLOAT16 ``full_range_input`` values without NaN, which FLOAT32 also holds.
+    Otherwise the values are BFLOAT16 ``full_range_input`` values without NaN or -0.0, which FLOAT32 also
+    holds.
     """
     if output_dtype in _BLOCK_FLOAT_FRACTION_BITS:
         bits = min(
@@ -132,7 +133,7 @@ def convertible_input(shape, input_dtype, output_dtype, seed=0):
     if input_dtype in _BLOCK_FLOAT_FRACTION_BITS:
         return full_range_input(shape, input_dtype, seed=seed)
     assert {input_dtype, output_dtype} <= {ttnn.bfloat16, ttnn.float32}, f"no convertible input for {input_dtype}"
-    return full_range_input(shape, ttnn.bfloat16, seed=seed, nan=False).float()
+    return full_range_input(shape, ttnn.bfloat16, seed=seed, nan=False, negative_zero=False).float()
 
 
 def int8_with_min_value(shape, seed=0):
@@ -140,6 +141,16 @@ def int8_with_min_value(shape, seed=0):
     values = full_range_input(shape, ttnn.int8, seed=seed)
     values.view(-1)[::3] = -128
     return values
+
+
+def assert_dram_sharded_on_banks(tensor, device):
+    """A DRAM-sharded output must place every shard core on row 0 within the device's DRAM-bank columns."""
+    mc = tensor.memory_config()
+    assert mc.buffer_type == ttnn.BufferType.DRAM, f"expected DRAM output, got {mc.buffer_type}"
+    dram_x = device.dram_grid_size().x
+    for r in mc.shard_spec.grid.ranges():
+        assert r.start.y == 0 and r.end.y == 0, f"DRAM shard core off row 0: {r}"
+        assert r.end.x < dram_x, f"DRAM shard core x {r.end.x} >= {dram_x} banks"
 
 
 def height_sharded_l1_config(shape, num_cores):

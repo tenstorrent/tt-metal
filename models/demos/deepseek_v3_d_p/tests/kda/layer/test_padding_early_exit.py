@@ -9,7 +9,7 @@ import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.layer import KDAReferenceState
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_bit_identical, make_actual_start
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import LayerNrmseThresholds
 from models.demos.deepseek_v3_d_p.tests.kda.utils import assert_matches_reference as _assert_matches_reference
 from models.demos.deepseek_v3_d_p.tests.kda.utils import build_layer as _build_layer
@@ -22,6 +22,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
 )
 from models.demos.deepseek_v3_d_p.tests.kda.utils import reference_case as _reference_case
 from models.demos.deepseek_v3_d_p.tests.kda.utils import to_sp_input as _to_sp_input
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 
 pytestmark = run_for_blackhole()
 
@@ -171,14 +172,14 @@ def test_padding_changing_interval_single_capture(mesh_device, sp_axis, tp_axis,
                         trimmed_carries[length],
                         strict=True,
                     ):
-                        assert_bit_identical(padded, trimmed, name="physically trimmed carry baseline")
+                        assert_equal(padded, trimmed, name="physically trimmed carry baseline", bitwise=True)
                 if length == sequence:
                     for padded, baseline in zip(
                         snapshots((state.recurrent, state.convolution)),
                         full_carries[start],
                         strict=True,
                     ):
-                        assert_bit_identical(padded, baseline, name="full length unbounded carry baseline")
+                        assert_equal(padded, baseline, name="full length unbounded carry baseline", bitwise=True)
                 _assert_matches_reference(
                     output_tt=output,
                     state=state,
@@ -202,10 +203,10 @@ def test_padding_changing_interval_single_capture(mesh_device, sp_axis, tp_axis,
                 current = [valid_output, *snapshots((state.recurrent, state.convolution))]
                 if previous is not None:
                     for a, b in zip(previous, current, strict=True):
-                        assert_bit_identical(a, b, name="padding invariance/repeated replay")
+                        assert_equal(a, b, name="padding invariance/repeated replay", bitwise=True)
                 previous = current
             for a, b in zip(initial_snapshot, snapshots((initial.recurrent, initial.convolution)), strict=True):
-                assert_bit_identical(a, b, name="immutable padding input carry")
+                assert_equal(a, b, name="immutable padding input carry", bitwise=True)
     finally:
         ttnn.release_trace(mesh_device, trace)
         for tensor in (

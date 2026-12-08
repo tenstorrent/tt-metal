@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <array>
-#include <cstdint>
 #include <type_traits>
 
 #include "ckernel.h"
@@ -14,48 +12,30 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_operand.h"
-
-#include "ckernel_sfpu_piecewise_rational.h"
+#include "sfpi.h"
 
 namespace ckernel::sfpu {
 
-// LUT-based erfc via piecewise rational P(x)/Q(x), fit on [0, 5.0]: 2 segments, n4/d5 each; erfc(-x) = 2 - erfc(x).
-// BF16 MaxULP=118, FP32 MaxULP≈9M, 18 FMAs.
+// erfc on |x| clamped to [0, 5], no division; erfc(-x) = 2 - erfc(x):
+//   |x| <= 1.4: 1 + |x| * p(x^2), degree-9 odd minimax polynomial
+//   |x| >  1.4: exp(T0 + T1 |x| + T2 x^2), a quadratic fit to ln(erfc), via the HW-LUT approx_exp;
+//               relative error reaches 0.16 at |x| = 5
+// Max abs error vs fp64 on ttsim: 1.5e-4 (fp32 Dest), 7.9e-3 (bf16 Dest).
 
-constexpr std::uint32_t ERFC_NUM_DEGREE = 4;
-constexpr std::uint32_t ERFC_DEN_DEGREE = 5;
-constexpr std::uint32_t ERFC_NUM_SEGMENTS = 2;
-constexpr std::uint32_t ERFC_LUT_SIZE = 25;
-constexpr std::array<float, ERFC_LUT_SIZE> ERFC_LUT = {{// Breakpoints
-                                                        0.0000000000e+00f,
-                                                        2.5000000000e+00f,
-                                                        5.0000000000e+00f,
-                                                        // Segment 0 [0, 2.5]: numerator (degree 4)
-                                                        1.0000233650e+00f,
-                                                        -1.3375675678e+00f,
-                                                        6.8185544014e-01f,
-                                                        -1.5691982210e-01f,
-                                                        1.3746744953e-02f,
-                                                        // Segment 0 [0, 2.5]: denominator (degree 5)
-                                                        1.0000000000e+00f,
-                                                        -2.0801517367e-01f,
-                                                        4.3667086959e-01f,
-                                                        -3.4568668343e-03f,
-                                                        2.5104774162e-02f,
-                                                        2.8375532478e-02f,
-                                                        // Segment 1 [2.5, 5.0]: numerator (degree 4)
-                                                        -2.5655237550e-05f,
-                                                        2.1275576728e-05f,
-                                                        -6.6162156145e-06f,
-                                                        9.1439767402e-07f,
-                                                        -4.7387182178e-08f,
-                                                        // Segment 1 [2.5, 5.0]: denominator (degree 5)
-                                                        1.0000000000e+00f,
-                                                        -1.6457208991e-01f,
-                                                        -2.0572184026e-01f,
-                                                        -1.3888636231e-01f,
-                                                        1.2677097321e-01f,
-                                                        -2.1375391632e-02f}};
+constexpr float ERFC_SPLIT = 1.4f;
+constexpr float ERFC_CLAMP = 5.0f;
+
+// erfc(x) ≈ 1 + x * (C0 + x^2 * (C1 + x^2 * (C2 + x^2 * (C3 + x^2 * C4)))) on [0, 1.4]
+constexpr float ERFC_C0 = -1.1280402370751552e+00f;
+constexpr float ERFC_C1 = 3.7371973777666340e-01f;
+constexpr float ERFC_C2 = -1.0721786642531614e-01f;
+constexpr float ERFC_C3 = 2.0880786378242314e-02f;
+constexpr float ERFC_C4 = -2.0322072947901400e-03f;
+
+// exp(T0 + T1 * x + T2 * x^2) ≈ erfc(x) on [1.4, 5]
+constexpr float ERFC_T0 = -2.4799106784473000e-01f;
+constexpr float ERFC_T1 = -6.8908792206731810e-01f;
+constexpr float ERFC_T2 = -9.3445399060121030e-01f;
 
 // Whether BF16 DEST runs the generated erfc kernel as one call over the whole tile.
 inline constexpr bool erfc_bf16_whole_tile = false;
@@ -65,11 +45,20 @@ struct ErfcMath {
     using value_type = sfpi::vFloat;
 
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
-        // Clamp |x| to 5.0 before evaluation (avoids extrapolation, saves one branch)
-        sfpi::vFloat ax = sfpi::min(sfpi::abs(x), 5.0f);
-        sfpi::vFloat r =
-            piecewise_rational_eval<ERFC_NUM_DEGREE, ERFC_DEN_DEGREE, ERFC_NUM_SEGMENTS, ERFC_LUT_SIZE, false, true>(
-                ERFC_LUT, ax);
+        // Clamp |x| to 5.0 before evaluation (avoids extrapolation)
+        sfpi::vFloat ax = sfpi::min(sfpi::abs(x), ERFC_CLAMP);
+        sfpi::vFloat x2 = ax * ax;
+        sfpi::vFloat p = ERFC_C4;
+        p = p * x2 + ERFC_C3;
+        p = p * x2 + ERFC_C2;
+        p = p * x2 + ERFC_C1;
+        p = p * x2 + ERFC_C0;
+        sfpi::vFloat r = ax * p + 1.0f;
+        sfpi::vFloat t = (ERFC_T2 * ax + ERFC_T1) * ax + ERFC_T0;
+        // Strict > (a float >= is unreliable at the boundary on Quasar, issue #50208); the polynomial
+        // is accurate at the split point itself.
+        v_if(ax > ERFC_SPLIT) { r = sfpi::approx_exp(t); }
+        v_endif;
         // erfc(-x) = 2 - erfc(x)
         v_if(x < 0.0f) { r = 2.0f - r; }
         v_endif;
@@ -105,7 +94,7 @@ struct SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     static void calculate() { calculate_erfc<ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(); }
 };
 
-// Reset the counters; the LUT-only reciprocal has no constant to program.
+// Reset the counters; erfc has no constant to program.
 template <bool APPROXIMATION_MODE>
 void erfc_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
