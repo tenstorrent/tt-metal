@@ -63,7 +63,7 @@ Select with `TEST` (a gtest pattern under `InterDomain.`, default `Sanity`; `TES
 | `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds per case. |
 | `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Per-round wait for received data and idle routers. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
-| `TCP_INTERFACE` | unset | Passed to `tt-run --tcp-interface` for multi-host runs. |
+| `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 
 CI also sets `TIMEOUT=150 TT_METAL_OPERATION_TIMEOUT_SECONDS=60` so a hang ends inside the CI job timeout with logs.
 

@@ -124,6 +124,11 @@ if [[ -n $HOSTS ]]; then
 fi
 
 cmd=()
+# tt-run's TCP transport excludes only docker0 and lo, so on a host with other bridges (k8s, a second docker network)
+# two local ranks can pick an address they cannot reach and hang in their first collective.
+if [[ -z $HOSTS ]]; then
+    TCP_INTERFACE=${TCP_INTERFACE:-lo}
+fi
 if [[ -n ${TCP_INTERFACE:-} ]]; then
     cmd+=(--tcp-interface "$TCP_INTERFACE")
 fi
