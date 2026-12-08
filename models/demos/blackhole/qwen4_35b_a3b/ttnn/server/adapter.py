@@ -278,11 +278,20 @@ class Qwen4MTPForCausalLM:
     VISION = False  # the image-capable subclass (server/vlm.py) sets True: the host tower is loaded once at build
 
     @classmethod
-    def _make_vision(cls):
-        """``vision`` object of an image-capable entry (PLUGIN_INTERFACE.md section 8): ``encode(pixel_values, grid_thw) -> bf16 [N, 2048]``, ``build(ids, grids, features, context=) -> VisionPrompt``."""
+    def _make_vision(cls, mesh=None):
+        """``vision`` object of an image-capable entry (PLUGIN_INTERFACE.md section 8): ``encode(pixel_values, grid_thw) -> bf16 [N, 2048]``, ``build(ids, grids, features, context=) -> VisionPrompt``.
+        ``QWEN4_VISION_TOWER=device`` (V3, default OFF = the host tower V2) runs the tower on ``mesh``: weights + every row bucket's programs are loaded here, at build, before any decode capture (D-177).
+        """
         if not cls.VISION:
             return None
         from models.demos.blackhole.qwen4_35b_a3b import vision
+
+        if os.environ.get("QWEN4_VISION_TOWER", "host") == "device":
+            from models.demos.blackhole.qwen4_35b_a3b.vision_device import DeviceVisionEncoder
+
+            return SimpleNamespace(
+                encode=DeviceVisionEncoder.load(mesh, os.environ["QWEN4_VISION_ROOT"]).encode, build=vision.build
+            )
         from models.demos.blackhole.qwen4_35b_a3b.vision_encoder import VisionEncoder
 
         t0 = time.perf_counter()
@@ -333,7 +342,7 @@ class Qwen4MTPForCausalLM:
             context,
             mrope=_uses_mrope(hf_config),
             ms_cls=msl.MeshSlices,
-            vision=cls._make_vision(),
+            vision=cls._make_vision(mesh),
         )
 
     # ------------------------------------------------------------------------------------------------------------------ instance

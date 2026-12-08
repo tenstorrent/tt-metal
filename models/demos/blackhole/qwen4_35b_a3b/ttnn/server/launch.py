@@ -3,7 +3,7 @@
 """The server launch of one tier (env + ``vllm serve`` argv) in one place, so a window runs the command that the CPU test checked.
 
 ``python -m models.demos.blackhole.qwen4_35b_a3b.ttnn.server.launch 4`` prints ``export`` lines and the command for B = 4 (any of 4 / 8 / 16);
-``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4);
+``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4; ``--vision-tower=device`` its V3 device tower, default the host tower V2).
 S4 options: ``--max-model-len=N`` (the context tier, N <= adapter.max_servable_context() = 16000; the width buckets follow), ``--interleave-prefill-steps=K`` (plugin decode interleave).
 tests/server/test_launch.py feeds it through vLLM's own parser and engine-config build (mock cluster, no chips).
 """
@@ -72,6 +72,7 @@ def serve_env(
     va: bool = False,
     vlm: bool = False,
     max_model_len: int = MAX_MODEL_LEN,
+    vision_tower: str = "host",
 ) -> dict:
     """Everything the server process needs from the environment; every lever explicit (D-330 5), VA 0 unless ``va``."""
     if B not in ADMITTED_B:
@@ -108,6 +109,10 @@ def serve_env(
     # S1 audit F5: QWEN4_PREFILL_STRICT=1 (a post-capture allocation raises instead of logging) is deliberately NOT here: a raise would kill a production engine; the S2 window script sets it.
     if vlm:
         env["QWEN4_VISION_ROOT"] = VISION_ROOT
+        if vision_tower not in ("host", "device"):
+            raise ValueError(f"vision_tower is 'host' (V2, default) or 'device' (V3), got {vision_tower!r}")
+        if vision_tower == "device":  # V3 flag: OFF by default, the launch lines of every other entry are unchanged
+            env["QWEN4_VISION_TOWER"] = "device"
     return env | levers.catalog_env(B, off=off, va=va)
 
 
@@ -148,10 +153,12 @@ def serve_argv(
 
 def shell_lines(B: int, **kw) -> list:
     env_kw = {k: kw.pop(k) for k in ("off", "va", "weights_root") if k in kw}
-    vlm = kw.get("vlm", False)
+    vlm, tower = kw.get("vlm", False), kw.pop("vision_tower", "host")
     return [
         f"export {k}={shlex.quote(v)}"
-        for k, v in serve_env(B, vlm=vlm, max_model_len=kw.get("max_model_len", MAX_MODEL_LEN), **env_kw).items()
+        for k, v in serve_env(
+            B, vlm=vlm, vision_tower=tower, max_model_len=kw.get("max_model_len", MAX_MODEL_LEN), **env_kw
+        ).items()
     ] + [shlex.join(serve_argv(B, **kw))]
 
 
@@ -165,8 +172,9 @@ if __name__ == "__main__":
             for a in sys.argv[1:]
             if a.startswith(("--max-model-len=", "--interleave-prefill-steps="))
         }
+        tower = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--vision-tower=")), "host")
         lines = shell_lines(
-            int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv, vlm="--vlm" in sys.argv,
+            int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv, vlm="--vlm" in sys.argv, vision_tower=tower,
             **({"max_model_len": opt["--max-model-len"]} if "--max-model-len" in opt else {}),
             **({"interleave_prefill_steps": opt["--interleave-prefill-steps"]} if "--interleave-prefill-steps" in opt else {}),
         )  # fmt: skip

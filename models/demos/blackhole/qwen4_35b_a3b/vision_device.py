@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""V3 (D-363): the image tower on the device, behind the host tower's ``encode`` interface (flag ``QWEN4_VISION_TOWER=device``, default OFF).
+
+qwen38_flash_next's ``VisionTower`` (the SAME 27-block tower: hidden 1152, 16 x 72 heads, GELU-tanh MLP, 2x2 merger; existing ttnn ops only: linear, layer_norm, nlp_create_qkv_heads, rotary_embedding_llama, windowed SDPA, nlp_concat_heads)
+with this checkpoint's config (merger out 2048 = 4 dies x 512 columns).  Placement: every die runs the whole tower on the same replicated input (no collectives: no L1_SMALL semaphores, the ring is not touched); only the merger's fc2 is column-sharded, the host
+reads the four column shards back and concatenates them.  Weights (~1 GB bf16 per die) and the programs of every row bucket are loaded at build, BEFORE any decode capture (D-177); an image runs eagerly padded to a bucket (the padding patches
+attend only among themselves), its activations are transient.  Output = the host tower's contract: bf16 ``[N_patches / 4, 2048]`` in image order (``vision.build`` and the engine are unchanged).
+
+    enc = DeviceVisionEncoder.load(mesh, snapshot_dir)          # weights + prewarm of LADDER
+    feats = enc.encode(pixel_values, image_grid_thw)            # bf16 [N / 4, 2048], N <= LADDER[-1]
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import torch
+from loguru import logger
+
+from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
+from models.demos.blackhole.qwen4_35b_a3b.vision_encoder import CONFIG, PREFIX
+from models.demos.blackhole.qwen38_flash_next.ttnn import vision as tower_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.vision import VisionTower
+from models.demos.blackhole.qwen38_flash_next.ttnn.vision_residency import bucket_rows
+
+# Padded-row buckets: the served cap is longest_edge 4,194,304 px = 16,384 patches = 4,096 merged tokens (launch.MM_PROCESSOR_KWARGS); a larger image is refused (ValueError -> 4xx), it has no program.
+LADDER = (512, 1024, 2048, 4096, 8192, 16384)
+
+
+def _chunk_cap(cap: int):
+    """``sdpa_chunk_size`` with the q / k chunk capped (L1 lever: the stock chunk is 256 from 2048 rows; D-337: a 256 / 256 SDPA clashed with the decode persistent L1)."""
+
+    def chunk(rows: int) -> int:
+        c = cap
+        while rows % c:
+            c //= 2
+        return c
+
+    return chunk
+
+
+class DeviceVisionEncoder:
+    def __init__(self, mesh, state, *, ladder=LADDER, config=CONFIG, tower=None):
+        self.ladder = tuple(sorted(ladder))
+        self.config = config
+        self.mesh = mesh
+        self.tower = tower or VisionTower(mesh, state, config)
+        cap = int(os.environ.get("QWEN4_VISION_SDPA_CHUNK", "0"))
+        if cap:  # lever, default OFF: the module-level chunk function is read at every call
+            tower_module.sdpa_chunk_size = _chunk_cap(cap)
+
+    @classmethod
+    def load(cls, mesh, root, *, ladder=LADDER, prewarm: bool = True, config=CONFIG) -> "DeviceVisionEncoder":
+        """From a checkpoint dir (``config.json`` + the shards that hold ``model.visual.*``): upload the weights, then compile every bucket."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import persist_guard as pg
+
+        ck = Qwen4Checkpoint(root)
+        names = ck.names_with_prefix(PREFIX)
+        t0, d0, l0 = time.perf_counter(), pg.dram_bytes(mesh), pg.l1_small_bytes(mesh)
+        enc = cls(mesh, {n[len(PREFIX) :]: ck.tensor(n) for n in names}, ladder=ladder, config=config)
+        enc.tower.load()
+        t1, d1 = time.perf_counter(), pg.dram_bytes(mesh)
+        if prewarm:
+            enc.prewarm()
+        d2, l2 = pg.dram_bytes(mesh), pg.l1_small_bytes(mesh)
+        logger.info(
+            "[qwen4] vision tower loaded: device tower (V3), %s, ladder %s, weights +%d B/bank (%.1f s), programs +%d B/bank (%.1f s), L1_SMALL +%d B/bank",
+            root,
+            list(enc.ladder),
+            d1 - d0,
+            t1 - t0,
+            d2 - d1,
+            time.perf_counter() - t1,
+            l2 - l0,
+        )
+        return enc
+
+    def prewarm(self) -> dict:
+        """Compile the program set of every bucket (both window forms: a full image and one four patches short) while the allocator is still free to grow."""
+        timing: dict = {}
+        for rows in self.ladder:
+            for k, v in self.tower.prewarm_rows(rows).items():
+                timing[k] = timing.get(k, 0.0) + v
+        return timing
+
+    def encode(self, pixel_values: torch.Tensor, image_grid_thw) -> torch.Tensor:
+        """``pixel_values`` ``[N_patches, patch_dim]`` + ``image_grid_thw`` ``[n_images, 3]`` (the processor's outputs) -> bf16 ``[N_patches / 4, 2048]`` in image order, as ``VisionEncoder.encode``."""
+        grid = torch.as_tensor(image_grid_thw, dtype=torch.int64).reshape(-1, 3)
+        rows = bucket_rows(int(pixel_values.shape[0]), self.ladder)  # ValueError above the ladder: a client error
+        out = self.tower.run_image(pixel_values, grid, rows=rows)
+        try:
+            return self.tower.features_to_torch(out).to(torch.bfloat16)
+        finally:
+            tower_module.ttnn.deallocate(out.features)

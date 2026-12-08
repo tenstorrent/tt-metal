@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""CPU, no device: the V3 flag (``QWEN4_VISION_TOWER=device`` / ``launch --vlm --vision-tower=device``) is OFF by default and touches nothing else.
+
+* the default image entry builds the HOST tower exactly as before (the device module is never imported); ``device`` builds the device tower from the plugin's mesh and hands ``encode`` + ``vision.build`` to the adapter;
+* the launch of every other entry is byte-identical; the device variant adds exactly one export.
+Run from the repo root (serving venv or python_env, mock cluster, ``--confcutdir=.../tests``)."""
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_mtp as fk  # noqa: E402
+
+fk.ensure_spec_decode()
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import adapter as ad  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import launch, levers  # noqa: E402
+
+VD_NAME = "models.demos.blackhole.qwen4_35b_a3b.vision_device"
+VE_NAME = "models.demos.blackhole.qwen4_35b_a3b.vision_encoder"
+
+
+class Img(ad.Qwen4MTPForCausalLM):
+    VISION = True
+
+
+def test_default_builds_the_host_tower_and_never_imports_the_device_one(monkeypatch):
+    class Poison:  # importing / using the device module with the flag unset would be a regression
+        def __getattr__(self, name):
+            raise AssertionError(f"vision_device.{name} touched with QWEN4_VISION_TOWER unset")
+
+    host = SimpleNamespace(encode=lambda pv, g: "host features")
+    seen = []
+    monkeypatch.setitem(sys.modules, VD_NAME, Poison())
+    monkeypatch.setattr(
+        __import__(VE_NAME, fromlist=["VisionEncoder"]).VisionEncoder,
+        "load",
+        classmethod(lambda cls, root, **kw: seen.append((root, kw)) or host),
+    )
+    monkeypatch.setenv("QWEN4_VISION_ROOT", "snap")
+    monkeypatch.delenv("QWEN4_VISION_TOWER", raising=False)
+    for mesh in (None, object()):  # the mesh is ignored by the host tower
+        v = Img._make_vision(mesh)
+        assert v.encode(None, None) == "host features"
+    assert seen == [("snap", {"dtype": __import__("torch").bfloat16, "threads": 2})] * 2
+    monkeypatch.setenv("QWEN4_VISION_TOWER", "host")
+    assert Img._make_vision(None).encode(None, None) == "host features"
+
+
+def test_a_text_entry_has_no_vision_whatever_the_flag(monkeypatch):
+    monkeypatch.setenv("QWEN4_VISION_TOWER", "device")
+    assert ad.Qwen4MTPForCausalLM._make_vision(object()) is None
+
+
+def test_device_flag_builds_the_device_tower_from_the_plugin_mesh(monkeypatch):
+    from models.demos.blackhole.qwen4_35b_a3b import vision
+
+    seen = []
+    mesh = object()
+    fake_enc = SimpleNamespace(encode=lambda pv, g: "device features")
+    fake_mod = SimpleNamespace(
+        DeviceVisionEncoder=SimpleNamespace(load=lambda m, root: seen.append((m, root)) or fake_enc)
+    )
+    monkeypatch.setitem(sys.modules, VD_NAME, fake_mod)
+    monkeypatch.setenv("QWEN4_VISION_ROOT", "snap")
+    monkeypatch.setenv("QWEN4_VISION_TOWER", "device")
+    v = Img._make_vision(mesh)
+    assert seen == [(mesh, "snap")] and v.encode(None, None) == "device features" and v.build is vision.build
+
+
+def test_the_device_launch_differs_from_the_host_launch_by_one_export_and_everything_else_is_unchanged():
+    base, host, dev = (
+        launch.serve_env(4),
+        launch.serve_env(4, vlm=True),
+        launch.serve_env(4, vlm=True, vision_tower="device"),
+    )
+    assert launch.serve_env(4, vlm=True, vision_tower="host") == host and "QWEN4_VISION_TOWER" not in host
+    assert {k for k in dev if dev[k] != host.get(k)} == {"QWEN4_VISION_TOWER"} and dev["QWEN4_VISION_TOWER"] == "device"
+    assert launch.serve_env(4, vision_tower="device") == base  # only the image entry has a tower
+    assert levers.check_levers(4, dev) == []
+    lines = launch.shell_lines(4, vlm=True, vision_tower="device")
+    assert "export QWEN4_VISION_TOWER=device" in lines and lines[-1] == launch.shell_lines(4, vlm=True)[-1]
+    assert [x for x in lines if x != "export QWEN4_VISION_TOWER=device"] == launch.shell_lines(4, vlm=True)
+    assert launch.shell_lines(4) == launch.shell_lines(4, vision_tower="host")
+
+
+def test_a_wrong_tower_name_is_refused(expect_error):
+    with expect_error(ValueError, match="'host' .* or 'device'"):
+        launch.serve_env(4, vlm=True, vision_tower="gpu")
