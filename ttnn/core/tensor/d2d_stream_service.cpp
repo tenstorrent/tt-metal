@@ -32,25 +32,25 @@
 #include <tt_stl/fmt.hpp>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <internal/service/service_core_manager.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
 #include <tt-umd/pcie/pci_device.hpp>
 
@@ -1315,6 +1315,14 @@ const TensorSpec& D2DStreamServiceSender::get_per_shard_spec() const { return im
 
 CoreRange D2DStreamServiceSender::get_worker_cores() const { return impl_->worker_cores; }
 
+bool D2DStreamServiceSender::has_coord(const tt::tt_metal::distributed::MeshCoordinate& coord) const {
+    return impl_->data_ready_counter_addrs.contains(coord);
+}
+
+bool D2DStreamServiceReceiver::has_coord(const tt::tt_metal::distributed::MeshCoordinate& coord) const {
+    return impl_->consumed_counter_addrs.contains(coord);
+}
+
 CoreCoord D2DStreamServiceSender::get_service_core(const tt::tt_metal::distributed::MeshCoordinate& coord) const {
     auto it = impl_->service_cores.find(coord);
     TT_FATAL(
@@ -1364,10 +1372,14 @@ std::shared_ptr<const tt::tt_metal::StreamSenderCoordTable> D2DStreamServiceSend
     TT_FATAL(shape.dims() == 2, "D2DStreamServiceSender::get_sender_coord_table: expects a 2D mesh");
     return impl_->sender_coord_table_cache->get(shape[0], shape[1], [this](uint32_t row, uint32_t col, auto& table) {
         const tt::tt_metal::distributed::MeshCoordinate coord(row, col);
-        table.data_ready_addrs.push_back(static_cast<uint32_t>(get_data_ready_counter_addr(coord)));
-        table.service_cores.push_back(get_service_core(coord));
+        // A service whose mapper covers part of the mesh has no state at the other coordinates: hold their slots
+        // with zeros and mark them, so outbound_socket_service_sync launches only on the covered ones.
+        const bool covered = has_coord(coord);
+        table.participates.push_back(covered ? 1 : 0);
+        table.data_ready_addrs.push_back(covered ? static_cast<uint32_t>(get_data_ready_counter_addr(coord)) : 0u);
+        table.service_cores.push_back(covered ? get_service_core(coord) : CoreCoord{0, 0});
         if (impl_->metadata_size_bytes > 0) {
-            table.metadata_addrs.push_back(static_cast<uint32_t>(get_metadata_addr(coord)));
+            table.metadata_addrs.push_back(covered ? static_cast<uint32_t>(get_metadata_addr(coord)) : 0u);
         }
     });
 }
@@ -2393,7 +2405,7 @@ ReceiverSideResources build_receiver_side(
             .bottom_up = std::nullopt,
             .sub_device_id = std::nullopt,
         };
-        distributed::MeshBufferConfig mesh_config = distributed::ReplicatedBufferConfig{
+        distributed::ReplicatedBufferConfig mesh_config{
             .size = aligned_shard_size * static_cast<DeviceAddr>(num_workers),
         };
         metadata_buffer = distributed::MeshBuffer::create(mesh_config, device_local, mesh.get());

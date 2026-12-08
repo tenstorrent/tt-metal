@@ -44,6 +44,11 @@ option(
 unset(_tt_tracy_wasm_default)
 
 set(TT_EMULE_PATH "" CACHE PATH "Path to a tt-emule checkout providing the tt-emule runtime")
+option(
+    TT_METAL_DEPRECATION_WARNINGS
+    "Report uses of deprecated declarations as warnings (never errors) instead of suppressing them"
+    OFF
+)
 
 if(TT_METAL_USE_EMULE)
     set(TT_UMD_BUILD_EMULE ON)
