@@ -279,3 +279,24 @@ def test_where_bf16_in_fp32_out_row_col_bcast(device, variant, cond_shape, value
 
     result = ttnn.where(_bf16_device(device, cond), *args, output_tensor=_fp32_output(device))
     assert torch.equal(ttnn.to_torch(result), expected)
+
+
+@pytest.mark.parametrize("op_name", ["add", "multiply", "maximum"])
+@pytest.mark.parametrize("bcast_input", ["a", "b"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bf16", "bfp8", "bfp4"])
+def test_binary_row_bcast_fp32_out_unaligned(device, op_name, bcast_input, dtype):
+    """Row broadcast into a float32 output on shapes with tile padding: height 33 and width 50."""
+    torch.manual_seed(0)
+    full_shape, row_shape = (2, 33, 50), (2, 1, 50)
+    full = ttnn.from_torch(
+        torch.randint(-8, 8, full_shape).float(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    small = ttnn.from_torch(
+        torch.randint(-8, 8, row_shape).float(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    lhs, rhs = (small, full) if bcast_input == "a" else (full, small)
+    output = ttnn.from_torch(torch.zeros(full_shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    result = getattr(ttnn, op_name)(lhs, rhs, output_tensor=output)
+    expected = getattr(torch, op_name)(ttnn.to_torch(lhs).float(), ttnn.to_torch(rhs).float())
+    assert torch.equal(ttnn.to_torch(result), expected)
