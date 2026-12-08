@@ -1,0 +1,5 @@
+head15.1 job=183 status=completed exit=0 rc=0 box=blx04: 5 clips kept under flashon15l 10:18 PST
+arm head15 done fail=0 jobs=1: 5 clips kept under flashon15l 10:18 PST
+head10.1 job=193 status=completed exit=0 rc=0 box=blx04: 5 clips kept under head10l 10:53 PST
+arm head10 done fail=0 jobs=1: 5 clips kept under head10l 10:53 PST
+chain done fail=0: head15=0 head10=0 10:53 PST
