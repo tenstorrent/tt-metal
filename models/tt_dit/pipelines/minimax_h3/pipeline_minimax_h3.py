@@ -3102,6 +3102,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Each step's video and audio endpoint `r` for two-time conditioning; None for single-time."""
         return None
 
+    def _timestep_rows(
+        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
+
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
         """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
 
@@ -3948,13 +3953,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The transformer's `timestep` / `endpoint_timestep` host values for one step's per-slot levels."""
         timestep, endpoint = levels
-        if self._adaln_t_table is None:
-            timestep_value = timestep.reshape(1, 1, -1, 1)
-        else:
+        if self._adaln_t_table is not None:
             # Pruned ComfyUI weights: the AdaLN input is the table's curve at these timesteps.
             curve = comfy_h3.adaln_curve_embedding(self._adaln_t_table, timestep.flatten())
             timestep_value = comfy_h3.pad_curve(curve).reshape(1, 1, -1, comfy_h3.CURVE_PAD)
-        return timestep_value, None if endpoint is None else endpoint.reshape(1, 1, -1, 1)
+            return timestep_value, None if endpoint is None else endpoint.reshape(1, 1, -1, 1)
+        # `_timestep_rows` is a subclass's hook: HyperFlow Flash hands over its host temb rows instead.
+        timestep_rows, endpoint_rows = self._timestep_rows(timestep, endpoint)
+        endpoint_value = None if endpoint_rows is None else endpoint_rows.reshape(1, 1, *endpoint_rows.shape)
+        return timestep_rows.reshape(1, 1, *timestep_rows.shape), endpoint_value
 
     def _adaln_segment(
         self,
@@ -4908,7 +4915,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # Resident AdaLN tables for this schedule, or None: every block then projects `temb` on device.
         adaln_segment = self._adaln_segment(transformer, slot_roles, [step_levels(i) for i in range(len(timesteps))])
 
-        def upload_levels(i: int) -> None:
+        def upload_levels(i: int) -> bool:
             timestep_value, endpoint_value = self._timestep_inputs(step_levels(i))
             self._tt_timestep.update(timestep_value, traced=traced, dtype=ttnn.float32, device=self.mesh_device)
             if endpoint_value is not None:
@@ -4919,13 +4926,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 selector = self._adaln_plan.selector(adaln_segment, i, slot_roles)
                 state = self._tt_adaln_selector.setdefault(selector.shape[0], StateTensor())
                 state.update(selector, traced=traced, dtype=ttnn.bfloat16, device=self.mesh_device)
+            return endpoint_value is not None
 
         def adaln_selector_kwargs() -> dict:
             if adaln_segment is None:
                 return {}
             return {"adaln_step_selector": self._tt_adaln_selector[len(slot_roles) * MINIMAX_H3_MODALITY_NUM].value}
 
-        upload_levels(0)
+        has_endpoint = upload_levels(0)
         pdd_steps = None
         if self._pdd is not None and self._pdd_active is not None:
             pdd_steps = self._pdd_device_heads(transformer, *self._pdd_active)
@@ -4954,10 +4962,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     f"{ADALN_PREPARED_ROWS // num_slots} steps or precompute_adaln_modulation=False"
                 )
 
+            step_rows = [self._timestep_rows(*lv) for lv in levels]
+
             def stacked(k: int) -> ttnn.Tensor:
-                rows = torch.cat([lv[k].reshape(-1) for lv in levels])
-                rows = torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
-                return from_torch(rows.reshape(1, 1, -1, 1), device=self.mesh_device, dtype=ttnn.float32)
+                rows = torch.cat([sr[k] for sr in step_rows])
+                rows = torch.nn.functional.pad(rows, (0, 0, 0, ADALN_PREPARED_ROWS - rows.shape[0]))
+                return from_torch(rows.reshape(1, 1, *rows.shape), device=self.mesh_device, dtype=ttnn.float32)
 
             def modulation_row_indices(i: int) -> dict:
                 rows = torch.arange(i * num_slots, (i + 1) * num_slots, dtype=torch.int32)
@@ -4991,7 +5001,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     # Inside the scope, so the FSDP gather pair of the projection is freed with the steps' pairs;
                     # inside the try, so a failed prepare releases the tables already built.
                     stacked_ts = stacked(0)
-                    stacked_ep = None if endpoints is None else stacked(1)
+                    stacked_ep = stacked(1) if has_endpoint else None
                     transformer.prepare_modulation(stacked_ts, stacked_ep)
                     ttnn.deallocate(stacked_ts)
                     if stacked_ep is not None:
@@ -5029,7 +5039,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                             traced=traced,
                             **tilerow_kwargs,
                             **adaln_selector_kwargs(),
-                            **({} if endpoints is None else {"endpoint_timestep": self._tt_endpoint_timestep.value}),
+                            **({"endpoint_timestep": self._tt_endpoint_timestep.value} if has_endpoint else {}),
                             **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
                         )
                     except RuntimeError as err:
