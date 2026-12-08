@@ -401,7 +401,8 @@ constexpr bool direction_as_swap_state = K == 2048;
  * value. A sort finds it clear and clears it at @ref end. Otherwise the order is in the instructions.
  *
  * Neighbouring runs always alternate, so the sort @ref toggle "toggles" the order between them. The constructor,
- * @ref toggle and @ref end issue instructions: never call them inside a replay recording.
+ * @ref toggle and @ref end issue instructions: never call them inside a replay recording, or while a @ref LaneFlip is
+ * set (they write every lane, so they would erase it).
  *
  * @tparam K: Elements per chunk, values = <512/1024/2048>
  * @tparam EARLY_EXIT: The sort stops once each 64-row column is sorted; it keeps the order in the instructions,
@@ -420,7 +421,7 @@ public:
         {
             if (!ascending)
             {
-                set_swap_direction(true);
+                set_swap_direction(true /* inverted */);
             }
         }
     }
@@ -454,7 +455,7 @@ public:
         {
             if (!ascending_)
             {
-                set_swap_direction(false);
+                set_swap_direction(false /* inverted */);
                 ascending_ = true;
             }
         }
@@ -2262,16 +2263,21 @@ inline void canonical_big_block_with_replay([[maybe_unused]] bool dir)
 }
 
 /**
- * @brief Write LaneConfig.EXCHANGE_SRCB_SRCC in the lanes FLIP selects (SFPCONFIG with Imm16 as a lane mask).
+ * @brief Write the LaneConfig of the lanes FLIP selects (SFPCONFIG with Imm16 as a lane mask): EXCHANGE_SRCB_SRCC if
+ * `exchange`, else 0.
+ *
+ * The write replaces the lanes' whole LaneConfig word, so it zeroes their other bits (e.g. the unfused index tracking
+ * bit); like @ref set_swap_direction, it relies on the fused sorts' LaneConfig being otherwise 0.
  *
  * @tparam FLIP: Lanes to write, values = <EVERY_LANE/EVERY_2_LANES/EVERY_4_LANES>
+ * @param exchange: Whether the lanes' swaps are inverted
  * @note Clobbers LREG0.
  */
 template <detail::LaneFlip FLIP>
-inline void write_lane_direction(const bool inverted)
+inline void write_lane_direction(const bool exchange)
 {
     static_assert(FLIP != detail::LaneFlip::NONE, "nothing to flip");
-    if (inverted)
+    if (exchange)
     {
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, detail::LANE_CONFIG_EXCHANGE_SRCB_SRCC);
     }
@@ -2285,20 +2291,27 @@ inline void write_lane_direction(const bool inverted)
 /**
  * @brief Flip the swap direction of the lanes FLIP selects, until @ref clear_lane_flip<FLIP>.
  *
- * @param inverted: The swap state of every lane now (`detail::SortOrder::inverted`); FLIP's lanes take the other one
+ * @tparam FLIP: Lanes to flip, values = <EVERY_LANE/EVERY_2_LANES/EVERY_4_LANES>
+ * @param order: The sort's order; FLIP's lanes take the opposite of `order.inverted()`
  * @note Clobbers LREG0.
  */
-template <detail::LaneFlip FLIP>
-inline void set_lane_flip(const bool inverted)
+template <detail::LaneFlip FLIP, std::uint32_t K, detail::EarlyExit EARLY_EXIT>
+inline void set_lane_flip(const detail::SortOrder<K, EARLY_EXIT>& order)
 {
-    write_lane_direction<FLIP>(!inverted);
+    write_lane_direction<FLIP>(!order.inverted());
 }
 
-/** @brief Undo @ref set_lane_flip<FLIP>, given the same swap state. Clobbers LREG0. */
-template <detail::LaneFlip FLIP>
-inline void clear_lane_flip(const bool inverted)
+/**
+ * @brief Undo @ref set_lane_flip<FLIP>: FLIP's lanes take `order.inverted()` again.
+ *
+ * @tparam FLIP: Lanes to restore, values = <EVERY_LANE/EVERY_2_LANES/EVERY_4_LANES>
+ * @param order: The order passed to @ref set_lane_flip<FLIP>, not toggled since
+ * @note Clobbers LREG0.
+ */
+template <detail::LaneFlip FLIP, std::uint32_t K, detail::EarlyExit EARLY_EXIT>
+inline void clear_lane_flip(const detail::SortOrder<K, EARLY_EXIT>& order)
 {
-    write_lane_direction<FLIP>(inverted);
+    write_lane_direction<FLIP>(order.inverted());
 }
 
 /**
@@ -2452,7 +2465,7 @@ inline void local_sort_head(const std::uint32_t tile_offset, SortOrder<K, EARLY_
     {
         // Length 256: the runs span a lane's even and odd column; flipping every other lane lets one body cover both
         // halves of the merge.
-        set_lane_flip<LaneFlip::EVERY_LANE>(order.inverted());
+        set_lane_flip<LaneFlip::EVERY_LANE>(order);
         const bool merge_dir = order.instruction_order();
 #if TOPK_XL_FUSED_MACRO
         if constexpr (USE_LOADMACRO == UseLoadMacro::Yes)
@@ -2474,7 +2487,7 @@ inline void local_sort_head(const std::uint32_t tile_offset, SortOrder<K, EARLY_
         }
         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
         canonical_big_block_columns<row_scale_factor>(tile_offset, merge_dir);
-        clear_lane_flip<LaneFlip::EVERY_LANE>(order.inverted());
+        clear_lane_flip<LaneFlip::EVERY_LANE>(order);
     }
 }
 
@@ -2670,15 +2683,15 @@ inline void _topk_xl_local_sort_generic_(const std::uint32_t dst_index, const bo
 
         // len = K/4
         sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::FOUR, detail::Stride::TWO>(network_dir);
-        set_lane_flip<detail::LaneFlip::EVERY_2_LANES>(order.inverted());
+        set_lane_flip<detail::LaneFlip::EVERY_2_LANES>(order);
         canonical_big_block_columns<row_scale_factor>(tile_offset, network_dir);
-        clear_lane_flip<detail::LaneFlip::EVERY_2_LANES>(order.inverted());
+        clear_lane_flip<detail::LaneFlip::EVERY_2_LANES>(order);
 
         // len = K/2
         sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::EIGHT, detail::Stride::FOUR>(network_dir);
-        set_lane_flip<detail::LaneFlip::EVERY_4_LANES>(order.inverted());
+        set_lane_flip<detail::LaneFlip::EVERY_4_LANES>(order);
         canonical_big_block_columns<row_scale_factor>(tile_offset, network_dir);
-        clear_lane_flip<detail::LaneFlip::EVERY_4_LANES>(order.inverted());
+        clear_lane_flip<detail::LaneFlip::EVERY_4_LANES>(order);
 
         // len = K
         sort_transposed_column_pairs<row_scale_factor, detail::WindowSize::THIRTY_TWO, detail::Stride::EIGHT>(network_dir);
@@ -3791,12 +3804,12 @@ inline void _topk_xl_split_columns_(const std::uint32_t tile_offset, const bool 
     detail::SortOrder<K> order(dir);
     if constexpr (FLIP != detail::LaneFlip::NONE)
     {
-        set_lane_flip<FLIP>(order.inverted());
+        set_lane_flip<FLIP>(order);
     }
     canonical_big_block_columns<split_row_scale<K>>(tile_offset, order.instruction_order());
     if constexpr (FLIP != detail::LaneFlip::NONE)
     {
-        clear_lane_flip<FLIP>(order.inverted());
+        clear_lane_flip<FLIP>(order);
     }
     order.end();
 }
