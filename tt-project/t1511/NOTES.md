@@ -400,3 +400,53 @@ present, plain exp set-up restored at 1608, NaN rows always reject.
   tt-project/t1511/checks-wait-handoff.json; the same content as a plain `done` hand-off is in final-handoff.json).
   The first try (pid 2890570) ended `dropped` by itself when the notes commit abf7fdabdb9c replaced the head it checked.
   Nothing else is left: no device job, no push, no note to sulphur.
+
+## Run 5834 (2026-12-08, continue hop: one fix round, coordinator update 16:38 EST)
+
+Stop conditions of the update: (1) CPU read of each candidate fix before any device job; (2) one fresh on/off pair
+at 15 s on seeds 44/42/43 judged by RULE-add-1511.txt as written; flicker rows still miss: stop, land nothing.
+
+### Step 1, CPU: frame-to-frame measure (`temporal1511.py`, built on emul1511)
+Measure: for video rows i and i + 1008 (same picture position, next latent frame) the change of the output error
+against float64 between the two frames, relative to the output; also the error, the least-squares gain of the
+output on float64, and the same rows under a Q chunk grid moved by 240 rows.
+Trial cell f4_b23 (10 s), device 3, Q chunks 8..12 (`/home/smarton/fasth3/data/t1511/tmp/temporal-try.md`):
+
+| variant | gain | error | frame-to-frame change | x exact (all) | x exact (still quarter) |
+|---|---|---|---|---|---|
+| exact | 0.9954 | 1.83 % | 2.12 % | 1.00 | 1.00 |
+| lazy as built (nearest) | 0.9958 | 1.84 % | 2.09 % | 0.99 | 0.99 |
+| lazy f32 acc | 0.9995 | 1.06 % | 1.22 % | 0.57 | 0.67 |
+| lazy f32 slots, bf16 reads | 0.9994 | 1.11 % | 1.27 % | 0.60 | 0.70 |
+| lazy, in-place add truncates | 0.8454 | 16.59 % | 12.37 % | 5.85 | 3.21 |
+| lazy row accept | 0.9960 | 1.83 % | 2.08 % | 0.98 | 0.99 |
+| lazy octave max | 0.9963 | 1.82 % | 2.09 % | 0.99 | 0.98 |
+| exact, math exp | 0.9966 | 1.78 % | 2.05 % | 0.97 | 0.96 |
+
+Read: in the emulation the lazy path as built is as accurate and as steady between frames as the exact path. The
+whole-chunk accept decision (row accept) and the fast exp's octave (octave max, math exp) change nothing: the
+hypothesis of the previous run (line "likely cause of the lazy flicker") is not supported, those candidates get no
+device job. Float32 slots lower the error and its change to 0.6x of exact. Redo steps on real data: 4 of 1510.
+
+### Truncation suspect, tested and dropped (`emul_unittest1511.py`)
+A truncating packer add onto the bf16 slot would give gain 0.845 and 3-6x the frame-to-frame change on Flash data.
+Replay of job 188's unit test case sq1_q32_k128/accept (same seed, same tensors) in the emulation:
+- device log: pcc(exact,lazy) 0.999614, pcc(torch,exact) 0.999713, pcc(torch,lazy) 0.999739, 92.7 % elements differ
+- emulation nearest: pcc(exact,lazy) 0.999632, pcc(f64,exact) 0.999769, pcc(f64,lazy) 0.999794, 90.1 % differ
+- emulation truncating: pcc(exact,lazy) 0.999411, pcc(f64,lazy) 0.999549 (below exact), gain 0.961
+The device fits the nearest model (lazy slightly better than exact against the reference, as on the device), not
+the truncating one. So on gaussian data with accepts only the device kernel does what the emulation does.
+
+### What is left as the cause
+The device flicker (2.0-2.9x dense) is not in the emulated algorithm, so the device kernel must differ from the
+emulation on real Flash data. Not covered by job 188: accepts and redo steps mixed with non-zero contributions
+(the "reject" data adds exact zeros on its accepted steps, hence bit-equal), the masked pad rows of the last K
+chunk (logical_n 77690 of 77824), q_num_subblocks > 1 with `goto lazy_redo`, 152 K steps per device.
+
+### Next step (exact)
+1. Device replay of the dumped Flash Q/K/V (`dump/f4_b23`) through the op, lazy off and on, on the existing build
+   `/home/smarton/fasth3/data/t1511/lazybuild-f5a25be70de7` (no rebuild): save both outputs, then on CPU compare
+   device lazy with emulated lazy and with float64 (temporal measure), row by row, to find where they part.
+2. Fix what it shows (or Float32 slots if it is rounding), rebuild, rerun the replay and the unit test.
+3. Only then the one 15 s on/off pair of stop condition 2.
+Full CPU table at 10 s: detached as `temporal10` (run 5834), output `tt-project/t1511/temporal-10s.{md,json}`.
