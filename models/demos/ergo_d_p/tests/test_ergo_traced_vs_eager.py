@@ -64,7 +64,7 @@ def test_traced_matches_eager(mesh_device, device_params):
         prefill.write_metadata(start, end, slot=EAGER_SLOT)
         x = model.embed(prefill.shard_tokens(ids, start))
         out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start)
-        eager.append(prefill.gather_rows(out))
+        eager.append(prefill.gather_rows(out, tp_sharded=True))
         out.deallocate(True)
 
     trace_id, trace_output = capture_chunk_trace(model, prefill)
@@ -75,7 +75,7 @@ def test_traced_matches_eager(mesh_device, device_params):
             prefill.shard_tokens(ids, start)
             ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
             ttnn.synchronize_device(mesh_device)
-            traced.append(prefill.gather_rows(trace_output))
+            traced.append(prefill.gather_rows(trace_output, tp_sharded=True))
     finally:
         ttnn.release_trace(mesh_device, trace_id)
 

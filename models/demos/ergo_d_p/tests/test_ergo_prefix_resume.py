@@ -160,7 +160,7 @@ def test_resume_mid_chunk(mesh_device, device_params, mode, resume_at):
         def run(*args):
             out = layer(*args)
             if capture.on:
-                captured.append(_host_rows(mesh_device, out))
+                captured.append(_host_rows(mesh_device, out, tp_sharded=True))
             return out
 
         return run

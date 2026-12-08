@@ -228,10 +228,10 @@ def _document(mesh_device, runtime, kv, slot, depth):
     def capture(i, layer):
         def run(x, *args):
             if i in CAPTURED_LAYERS and capture.last:
-                captured[i] = {"input": _host_rows(mesh_device, x)}
+                captured[i] = {"input": _host_rows(mesh_device, x, tp_sharded=True)}
             out = layer(x, *args)
             if i in CAPTURED_LAYERS and capture.last:
-                captured[i]["output"] = _host_rows(mesh_device, out)
+                captured[i]["output"] = _host_rows(mesh_device, out, tp_sharded=True)
             return out
 
         return run
