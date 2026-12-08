@@ -35,6 +35,10 @@ constexpr std::uint32_t SIGMOID_MACRO_MAD_TEMPLATE = 5;
 constexpr std::uint32_t SIGMOID_MACRO_VB_IS_VD = 0x80;
 // Group of 4 macros: the last MAD slot fires in cycle 4 + MAD delay, so the first thread SFPADD waits that many slots.
 constexpr int SIGMOID_MACRO_PAD = 1 + SIGMOID_MACRO_MAD_DELAY;
+// The 4 - N NOPs of a 1 to 3 pair group (no PAD) are right only for these delays.
+static_assert(
+    SIGMOID_MACRO_EXP_DELAY == 2 && SIGMOID_MACRO_MAD_DELAY == 0,
+    "the NOP count of _calculate_sigmoid_group_ assumes these delays");
 #endif
 
 // Runs one pipeline stage: f(j) issues the stage op of row pair j, j = 0..N-1, unrolled in the instruction stream.
@@ -46,7 +50,8 @@ inline void _for_each_pair_(F f) {
     }
 }
 
-// Stage-ordered group of N row-pairs; same sigmoid ops as _calculate_silu_group_. Pair j uses LREG(j) and LREG(4+j) with
+// Stage-ordered group of N row-pairs. With DISABLE_SFPLOADMACRO the ops are those of _calculate_silu_group_ (negate
+// with SFPMOV); with SFPLOADMACRO the macro negates with SFPMAD instead. Pair j uses LREG(j) and LREG(4+j) with
 // SFPLOADMACRO, LREG(2j) and LREG(2j+1) without.
 template <int N>
 inline void _calculate_sigmoid_group_() {
@@ -158,7 +163,8 @@ inline void sigmoid_silu_macro_init() {
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
     // [5:4] = 3: store format of the macro sequences, unused here (seq 0 has no store slot, seq 1 is not programmed).
     // [9:8] = 3: WaitForElapsedInstructions, so a stall cannot let a later macro overtake an earlier one.
-    TTI_SFPCONFIG((0x3 << 4) | (0x3 << 8), p_sfpconfig::MACRO_CTRL, 1);
+    constexpr std::uint32_t macro_ctrl = (0x3 << 4) | (0x3 << 8);
+    TTI_SFPCONFIG(macro_ctrl, p_sfpconfig::MACRO_CTRL, 1);
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
 #endif
 }

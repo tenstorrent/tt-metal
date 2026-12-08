@@ -18,7 +18,8 @@ namespace sfpu {
 #ifndef DISABLE_SFPLOADMACRO
 // Four silu row pairs. Pair j: one SFPLOADMACRO leaves exp(-x) in LREG(j) (the sigmoid sequence of
 // ckernel_sfpu_sigmoid.h), LREG(4+j) holds x from a plain reload, then ADD, RECIP, MUL, STORE.
-// Only full groups of four use it; a tail of 1 to 3 pairs runs _calculate_silu_group_ (tail ids hang with the macro).
+// Only full groups of four use it; a tail of 1 to 3 pairs runs _calculate_silu_group_ (a 1-pair silu macro tail hung on
+// the emulator; 2 and 3 pairs untested).
 inline void _calculate_silu_macro_group_() {
     constexpr int N = 4;
     _for_each_pair_<N>([&](int j) {
@@ -53,8 +54,9 @@ inline void _calculate_silu_macro_group_() {
 // Issues N independent silu row pairs stage by stage. Pair j uses LREG(3j) as x, LREG(3j+1) as work and LREG(3j+2) as
 // the sigmoid result, so a group of N clobbers LREG0 to LREG(3N-1) (LREG0-5 for N = 2). Row offsets sit in the
 // SFPLOAD/SFPSTORE immediate, one counter advance per group. The per-element op sequence is _calculate_sigmoid_group_'s
-// plus SFPMUL, hence bit-identical; with DISABLE_SFPLOADMACRO keep it in sync with the `#else` branch of
-// _calculate_sigmoid_group_, with SFPLOADMACRO see _calculate_silu_macro_group_ and sigmoid_silu_macro_init.
+// plus SFPMUL; with DISABLE_SFPLOADMACRO that is bit-identical and must stay in sync with the `#else` branch of
+// _calculate_sigmoid_group_ (both negate with SFPMOV); with SFPLOADMACRO see _calculate_silu_macro_group_ and
+// sigmoid_silu_macro_init (the macro negates with SFPMAD).
 template <int N>
 inline void _calculate_silu_group_() {
     constexpr int REGS_PER_PAIR = 3;
