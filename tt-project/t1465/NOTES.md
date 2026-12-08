@@ -265,3 +265,15 @@ Everything measured: no clip of this task exists yet.
      `ROWS hyperflow host mix` (beside task 1420's CPU reference rows).
   4) Clean-up at the end: lossless frames under `/home/smarton/fasth3/data/t1465/out/`, the reflinked caches under
      `port/` and `served/`; post `du -sh`. Receipt on o569 once all three notes exist.
+
+## State at 12-07 23:59 PST (run 5515, after its 3rd compaction)
+
+Done in this run:
+- `ROWS flash pan 3 seeds` part 3/3 posted 23:54 PST (`/home/smarton/fasth3/data/t1465/post/notes/pan3c.txt`, 1,110 bytes, 10 over the limit; not re-posted). The pan note is complete.
+- Host mix, chain m2: blx04 job 008 completed 23:56 PST, exit 0, all 6 clips under `/home/smarton/fasth3/data/t1465/out/flashm1/` (P1, P2, P3, each arm D and `-hm`). The driver's trace release at a frame-count change fixed job 005's audio shape error. Jobs used: 7 of 8.
+- o569 progress recorded 23:54 PST (next due by 01:50 PST 12-08).
+
+Open:
+1. Host-mix post (`postm1465.sh flashm1`, run by `m2-1465.sh`): its noise step failed (`FAILED noise P1`): line 46 calls system `python3 -I hostmix1465.py noise`, which has no numpy. Fix: project python there (and at line 74, the verdict step); rerun the post (it skips what exists); then read `postm/VERDICT-P1.txt`, `PAIR-P1.txt`, `PAIR-P3.txt`, `CRISP-P1.txt`, `ref/ROWS-ref.txt`, open `postm/crops/P1-*.jpg`, post `ROWS hyperflow host mix` (under 1,100 characters).
+2. S against O, seeds 42/43: bg-stability detached as `bgsvo` (rc 0 at 23:58 PST): read `/home/smarton/fasth3/data/t1465/post/BG-SvO.txt`. VBench: list `/home/smarton/fasth3/data/t1465/post/vb/o61.list` (7 rows) is ready but `fasth3-score --list` ended rc 75, route none (both Beanfield hosts rc 255, exabox connection down). Wait check: `tt-project/harness/bin/fasth3-score-bean up` (75 while down). Then `ttp detach vbo61b --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1465/post/vb/o61.list`, and post `ROWS flash vbench port O`.
+3. Hand-off: result.json in the run folder with the chat `message`, `cells`, `no_push`; clean-up of frames and caches only once every row is written.
