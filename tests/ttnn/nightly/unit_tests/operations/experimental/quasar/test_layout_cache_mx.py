@@ -42,8 +42,8 @@ def test_typecast_bf16_mx_round_trip(device, dtype):
 
 @pytest.mark.parametrize("src, dst", [(ttnn.mxint8, ttnn.mxfp8_e4m3), (ttnn.mxfp8_e4m3, ttnn.mxint8)])
 def test_typecast_mx_to_mx_height_sharded(device, src, dst):
-    # Same-size MX formats would pass the sharded factory's tile-size check, but MX shards must take the general
-    # factory: on the sharded factory this cast never finishes on Quasar.
+    # Same-size MX formats take the sharded factory, whose output buffer the compute kernel must pop itself
+    # (OUT_SELF_LOOP) or the cast never finishes on Quasar (#68923).
     torch.manual_seed(0)
     x = torch.randn(1, 1, 64, 96)
     sharded = ttnn.create_sharded_memory_config(
@@ -58,6 +58,34 @@ def test_typecast_mx_to_mx_height_sharded(device, src, dst):
     assert out.memory_config().is_sharded()
     # The device casts through bf16: the expected result is the input's values quantized to the target format.
     check(mx_round_trip(ttnn.to_torch(mx_in).to(torch.float32), dst), ttnn.to_torch(out), pcc_floor(src, dst))
+
+
+# A tile-size change falls back to the general factory reading the sharded tensor.
+@pytest.mark.parametrize("src, dst", [(ttnn.mxint8, ttnn.bfloat16), (ttnn.bfloat16, ttnn.mxint4)])
+def test_typecast_mx_bf16_height_sharded(device, src, dst):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    shard_grid = ttnn.num_cores_to_corerangeset(2, device.compute_with_storage_grid_size(), True)
+    spec = ttnn.ShardSpec(shard_grid, [32, 96], ttnn.ShardOrientation.ROW_MAJOR)
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+    mx_in = to_device(device, x, src, memory_config=mem_config)
+    out = ttnn.typecast(mx_in, dst)
+    assert out.dtype == dst
+    assert out.memory_config().is_sharded()
+    check(mx_round_trip(ttnn.to_torch(mx_in).float(), dst), ttnn.to_torch(out), pcc_floor(src, dst))
+
+
+@pytest.mark.parametrize(
+    "src_dtype, dst_dtype", [(ttnn.mxint8, ttnn.int32), (ttnn.int32, ttnn.mxint8), (ttnn.mxfp8_e4m3, ttnn.uint8)]
+)
+def test_typecast_mx_integer_rejected(device, src_dtype, dst_dtype, expect_error):
+    x = torch.randint(-50, 50, (1, 1, 32, 32))
+    if src_dtype == ttnn.int32:
+        src = ttnn.from_torch(x.to(torch.int32), dtype=src_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    else:
+        src = to_device(device, x.float(), src_dtype)
+    with expect_error(RuntimeError, "MX data format only to or from bfloat16"):
+        ttnn.typecast(src, dst_dtype)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

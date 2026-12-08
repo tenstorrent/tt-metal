@@ -27,13 +27,6 @@ bool can_use_sharded_optimized_factory(const TypecastParams& args, const Typecas
     }
     const auto& shard_spec = input.shard_spec().value();
 
-    // MX shards take the general factory, which handles them. On the sharded factory a same-size MX to MX cast
-    // (e.g. mxint8 -> mxfp8_e4m3) never finishes on Quasar, and the shard checks below call datum_size(), which
-    // throws for MX.
-    if (is_mx(args.input_dtype) || is_mx(args.output_dtype)) {
-        return false;
-    }
-
     tt::DataFormat act_df = cb_dataformat_for(args.input_dtype);
     tt::DataFormat out_df = cb_dataformat_for(args.output_dtype);
 
@@ -57,7 +50,9 @@ bool can_use_sharded_optimized_factory(const TypecastParams& args, const Typecas
         return false;
     }
 
-    if (args.input_dtype != DataType::BFLOAT8_B && args.input_dtype != DataType::BFLOAT4_B) {
+    // BFP and MX tiles have no per-datum size (datum_size() throws); their shards are whole tiles.
+    if (args.input_dtype != DataType::BFLOAT8_B && args.input_dtype != DataType::BFLOAT4_B &&
+        !is_mx(args.input_dtype)) {
         const uint32_t l1_alignment =
             tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment();
         if ((shard_spec.shape[1] * tt::datum_size(act_df)) % l1_alignment != 0) {

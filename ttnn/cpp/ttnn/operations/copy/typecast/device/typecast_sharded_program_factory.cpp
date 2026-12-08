@@ -62,7 +62,8 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
     // Use dimension-based tile count if either input or output is block format
     bool is_block_format =
         (input.dtype() == DataType::BFLOAT8_B || input.dtype() == DataType::BFLOAT4_B ||
-         output.dtype() == DataType::BFLOAT8_B || output.dtype() == DataType::BFLOAT4_B);
+         output.dtype() == DataType::BFLOAT8_B || output.dtype() == DataType::BFLOAT4_B || is_mx(input.dtype()) ||
+         is_mx(output.dtype()));
 
     if (is_block_format) {
         // For block formats, calculate tile count based on element dimensions
@@ -183,7 +184,9 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = "ttnn/cpp/ttnn/operations/copy/typecast/device/kernels/compute/eltwise_typecast.cpp",
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        // OUT_SELF_LOOP: compute pops what it pushed to the self-looped output DFB, so the DFB is left
+        // empty at kernel exit (Quasar firmware waits there until every bound DFB is empty).
+        .compiler_options = {.defines = {{"OUT_SELF_LOOP", "1"}}, .opt_level = KernelBuildOptLevel::O3},
         // The output DFB has no other toucher — no writer kernel drains it, the borrowed output
         // buffer *is* the result — so compute binds it as both PRODUCER and CONSUMER (self-loop).
         .dfb_bindings =
