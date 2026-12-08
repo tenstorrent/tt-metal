@@ -213,3 +213,28 @@ Next step: when `dn15.rc` exists: read the timed clip's forwards and call from `
 Cut list inputs at 10 s first + last (call 15.10 s = forwards 13.46 + decode 1.29 + picture encode 0.16 + rest 0.19):
 attention op 1.476 s a forward = 8.86 s a clip; ff1 1.39; to_qkv 1.02; to_out 0.71; ff2 0.60; norms 0.30; other ops 0.32;
 host gaps 0.04; outside the forwards 1.64. 8.0 s needs the attention op at 2.0 s a clip or less (-77%) with nothing else cut.
+
+## 02:35 PST 12-08 (run 5549): cut list for the 02:00 PST update
+
+Done this run:
+- job 036 (dn15 chain, 15 s first + last, seed 44, unprofiled): call 29.32 s with text encode; forwards 4.468, 4.387,
+  4.406, 4.416, 4.416, 4.410 s (sum 26.50); text 0.50, picture encode 0.16, audio 0.07, decode 1.90, rest 0.14.
+  Unprofiled forward 4,413 ms -> split-15s rerun with `--unprofiled-ms 4413`: profiled wall 4,399.1, overhead -13.9 ms.
+- `chips1491.py` (commit 83d62d128847) -> `/home/smarton/fasth3/data/t1491/rows/chips-10s.txt`, `chips-15s.txt`.
+- The ops CSV cannot split the attention op into phases (one span a program a chip; every RISC column = the span).
+  What it gives (mean chip; fastest / slowest), ms a forward:
+  10 s: fixed cycles 1,658.2 M at 1.35 GHz = 1,228.3; clock under load (1.12-1.21 GHz) +183.0 (144 / 254);
+        extra cycles on 24 of 32 chips +65.1 (0 / 110); sum 1,476.4. In-kernel share of a core 0.950.
+  15 s: 3,878.8 M = 2,873.2; clock +404.0 (304 / 520); extra +78.5 (0 / 163); sum 3,355.7. In-kernel share 0.883.
+- Chips run in lockstep: the to_out spread (86-199 ms) is waiting for the slowest chip's attention.
+- Cut list (10 s first + last, 15.10 s without text encode): see `/home/smarton/fasth3/data/t1491/post/notes/cut-{1,2,3}.txt`
+  (the note `ROWS flash cut list`, 3 parts, each under 1,100 characters).
+- Floor: every cut that holds its picture lines is in; gap to 8.0 s is 7.1 s; attention would have to go from
+  1,476 to 293 ms a forward.
+- Jobs used: 014, 022, 030, 032, 036 (5 of 7). No job is running or queued.
+
+Not run: the phase-split job (kernel patch with per-phase cycle sums + zone CSV; needs a CPU proof and its own
+TT_METAL_HOME copy of the kernel source): follow-up. No QKV / FF fidelity arm, no other cell of arm L (end condition).
+
+Next step: post the three note parts with `ttp note`, `ttp obligation receipt o569`, `tp-commit --check`,
+write result.json (status done, no_push).
