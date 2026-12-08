@@ -60,3 +60,13 @@ Run 5513 (12-07 23:38 PST start).
 - Look sheets kept: /home/smarton/fasth3/private/erosmax-colour/t1487/look/ (49 files).
 - /home/smarton/fasth3/data/t1487 removed, ledger 8153 closed. Obligation o569 progress recorded.
 - Next: result.json (hand back with the pick; follow-up `continue:` for the build once the coordinator decides).
+
+## Hand-off check send-back (00:30 PST 12-08): driver names and comments
+- The hand-off check's scan named duplicate function names and two dated comment lines in the drivers.
+- Fixed: guard1487.sh `clip` -> `guard_clip`; ramp1487.py `trim` -> `ramp_trim`, `decode` -> `decode_frames`;
+  guardtable1487.py `row` -> `rows_json`, `clip` -> `clip_lines`; the head comments of the three state the rule.
+- Checked: guardtable1487.py prints GUARD-TABLE.txt byte for byte; ramp1487.py info on the hedgehog s44 clip gives
+  g_8 0.9619 as before.
+- Stay: rule1449.py and sat1449.py are byte-identical copies of task 1482's measuring scripts (cmp), kept so the
+  rows match 1482's; the numbers in the drivers are the rule's frames, boxes and thresholds.
+- Next step: write result.json again (scan_fixed, scan_stays, new head) and stop. No build, device job or push.
