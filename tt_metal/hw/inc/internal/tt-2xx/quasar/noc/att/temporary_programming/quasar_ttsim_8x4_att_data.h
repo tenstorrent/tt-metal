@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include "internal/tt-2xx/quasar/noc/att/temporary_programming/att_program_types.h"
@@ -13,52 +12,49 @@
 /**
  * @file
  * @brief The ATT tables the firmware writes at boot on ttsim's Quasar model,
- * which has no boot firmware to program them. The endpoint rows are built from
- * the configuration's tables, the only statement of where each tile is.
+ * which has no boot firmware to program them: the four mask slots of the QSR1
+ * boot image that tt-metal uses, in the image's slots, and their endpoint
+ * rows, in the image's rows. The rows come from the configuration's tables,
+ * the only statement of where each tile is.
+ *
+ * tt-metal addresses nothing through the image's other mask slots, which are
+ * left parked.
  */
 namespace quasar_ttsim_8x4_att_program {
 
 namespace config = quasar_ttsim_8x4_att_config;
 
 inline constexpr noc_att::MaskEntry MASKS[] = {
-    {.slot = 0, .window = config::LOCAL_WINDOW, .bar = 0},
-    {.slot = 1, .window = config::REMOTE_WINDOW, .bar = 0},
-    {.slot = 2, .window = config::DRAM_WINDOW, .bar = 0},
+    {.slot = 4, .window = config::WORKER_WINDOW, .bar = 0},
+    {.slot = 5, .window = config::DRAM_WINDOW, .bar = 0},
+    {.slot = 13, .window = config::LOOPBACK_SCRATCH_WINDOW, .bar = 0},
+    {.slot = 14, .window = config::TILE_WINDOW, .bar = 0},
 };
 
-inline constexpr std::size_t REMOTE_ROW_COUNT = sizeof(config::ATT_FULL_TILE_ENDPOINT_WORDS) / sizeof(std::uint16_t);
-inline constexpr std::size_t DRAM_ROW_COUNT = sizeof(config::ATT_DRAM_ENDPOINT_WORDS) / sizeof(std::uint16_t);
-
-constexpr noc_att::EndpointEntry endpoint_row(std::size_t index, std::uint16_t word) {
-    return {
-        static_cast<std::uint16_t>(index),
-        static_cast<std::uint8_t>(word & 0x3f),
-        static_cast<std::uint8_t>(word >> 6)};
+// Rows 96..97 for the DRAM window, 128..159 for the worker window and 256..315
+// for the full-tile window, from the configuration's tables. Row 256 is then
+// set to the issuing tile, for the local window, by noc_att::program_for_test().
+// The rows are runs over those tables, not a table of their own, because the
+// DM firmware's data region has no room for one.
+template <std::size_t N>
+constexpr noc_att::EndpointRun endpoint_run(const noc_att::Window& window, const std::uint16_t (&words)[N]) {
+    return {words, window.endpoint_table_offset, static_cast<std::uint16_t>(N)};
 }
 
-// Rows 1..35 for the remote window, 36..37 for the DRAM window. Row 0 is
-// patched to the issuing tile for the local window by noc_att::program_for_test().
-constexpr std::array<noc_att::EndpointEntry, REMOTE_ROW_COUNT + DRAM_ROW_COUNT> make_endpoints() {
-    std::array<noc_att::EndpointEntry, REMOTE_ROW_COUNT + DRAM_ROW_COUNT> rows{};
-    for (std::size_t selector = 0; selector < REMOTE_ROW_COUNT; ++selector) {
-        rows[selector] = endpoint_row(
-            config::REMOTE_WINDOW.endpoint_table_offset + selector, config::ATT_FULL_TILE_ENDPOINT_WORDS[selector]);
-    }
-    for (std::size_t selector = 0; selector < DRAM_ROW_COUNT; ++selector) {
-        rows[REMOTE_ROW_COUNT + selector] = endpoint_row(
-            config::DRAM_WINDOW.endpoint_table_offset + selector, config::ATT_DRAM_ENDPOINT_WORDS[selector]);
-    }
-    return rows;
-}
-
-inline constexpr std::array<noc_att::EndpointEntry, REMOTE_ROW_COUNT + DRAM_ROW_COUNT> ENDPOINTS = make_endpoints();
+inline constexpr noc_att::EndpointRun ENDPOINT_RUNS[] = {
+    endpoint_run(config::DRAM_WINDOW, config::ATT_DRAM_ENDPOINT_WORDS),
+    endpoint_run(config::WORKER_WINDOW, config::ATT_WORKER_ENDPOINT_WORDS),
+    endpoint_run(config::TILE_WINDOW, config::ATT_FULL_TILE_ENDPOINT_WORDS),
+};
 
 inline constexpr noc_att::Program PROGRAM_IMAGE{
     .masks = MASKS,
     .mask_count = sizeof(MASKS) / sizeof(MASKS[0]),
-    .endpoints = ENDPOINTS.data(),
-    .endpoint_count = static_cast<std::uint32_t>(ENDPOINTS.size()),
-    .local_endpoint_index = 0,
+    .endpoints = nullptr,
+    .endpoint_count = 0,
+    .local_endpoint_index = config::LOCAL_WINDOW.endpoint_table_offset,
+    .endpoint_runs = ENDPOINT_RUNS,
+    .endpoint_run_count = sizeof(ENDPOINT_RUNS) / sizeof(ENDPOINT_RUNS[0]),
 };
 
 }  // namespace quasar_ttsim_8x4_att_program

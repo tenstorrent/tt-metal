@@ -67,7 +67,7 @@ constexpr const MapInfo* find_map(std::string_view name) {
 ///   (TT_METAL_SIMULATOR_DRAM_UNCAPPED=1).
 /// - horizon_2x3: 64 MiB.
 /// - grendel_qsr1: 8 GiB, larger than the descriptor's DRAM view.
-/// - quasar_ttsim_8x4: 1 GiB, the DRAM the soc descriptor declares.
+/// - quasar_ttsim_8x4: 8 GiB, grendel_qsr1's window, larger than the descriptor's 1 GiB channel.
 constexpr std::uint64_t dram_window_local_address_limit(const MapInfo& info) {
     return noc_att::map_window(info.map, noc_att::WindowClass::Dram).local_address_limit();
 }
@@ -143,9 +143,11 @@ static_assert(worker_banks_form_selector_run(
 static_assert(!worker_banks_form_selector_run(
     find_map("grendel_qsr1")->map, detail::row_major_workers<28>(/*x0=*/2, /*x1=*/8, /*y0=*/2)));
 
-// quasar_ttsim_8x4 numbers the same workers the same way, in the descriptor's frame.
+// quasar_ttsim_8x4 has grendel_qsr1's worker selectors, so the same holds.
 static_assert(worker_banks_form_selector_run(
     find_map("quasar_ttsim_8x4")->map, detail::row_major_workers<32>(/*x0=*/2, /*x1=*/9, /*y0=*/2)));
+static_assert(!worker_banks_form_selector_run(
+    find_map("quasar_ttsim_8x4")->map, detail::row_major_workers<28>(/*x0=*/2, /*x1=*/8, /*y0=*/2)));
 
 constexpr bool every_map_dram_banks_form_selector_run() {
     for (const MapInfo& info : MAPS) {
@@ -172,7 +174,8 @@ static_assert(
     dram_window_local_address_limit(*find_map("grendel_qsr1")) == (std::uint64_t{8} << 30),
     "grendel_qsr1 DRAM window expected to carry 8 GiB of local address");
 static_assert(
-    dram_window_local_address_limit(*find_map("quasar_ttsim_8x4")) == (std::uint64_t{1} << 30),
-    "quasar_ttsim_8x4 DRAM window must carry the 1 GiB of local address the soc descriptor declares");
+    dram_window_local_address_limit(*find_map("quasar_ttsim_8x4")) ==
+        dram_window_local_address_limit(*find_map("grendel_qsr1")),
+    "quasar_ttsim_8x4 DRAM window expected to carry what grendel_qsr1's does");
 
 }  // namespace tt::tt_metal::quasar_att

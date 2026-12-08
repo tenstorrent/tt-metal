@@ -116,6 +116,13 @@ inline void program_for_test(const Program& program) {
         const auto& endpoint = program.endpoints[i];
         write_register(endpoint_register_address(endpoint.index), NOC_XY_COORD(endpoint.x, endpoint.y));
     }
+    for (std::uint32_t i = 0; i < program.endpoint_run_count; ++i) {
+        const auto& run = program.endpoint_runs[i];
+        for (std::uint32_t row = 0; row < run.count; ++row) {
+            // An endpoint word is the register's value: NOC_XY_COORD(x, y).
+            write_register(endpoint_register_address(run.first_index + row), run.words[row]);
+        }
+    }
 
     const std::uint32_t node_id = read_register(NOC_NODE_ID);
     const std::uint32_t local_x = node_id & NOC_NODE_ID_MASK;

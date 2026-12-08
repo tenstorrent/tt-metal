@@ -58,12 +58,23 @@ struct EndpointEntry {
     std::uint8_t y;
 };
 
+/// @brief Consecutive endpoint rows programmed from a table of endpoint words
+/// ((y << 6) | x), the form a configuration holds its tables in: a map with
+/// many rows programs them from those tables instead of from a second copy.
+struct EndpointRun {
+    const std::uint16_t* words;
+    std::uint16_t first_index;
+    std::uint16_t count;
+};
+
 struct Program {
     const MaskEntry* masks;
     std::uint32_t mask_count;
     const EndpointEntry* endpoints;
     std::uint32_t endpoint_count;
     std::uint16_t local_endpoint_index;
+    const EndpointRun* endpoint_runs = nullptr;
+    std::uint32_t endpoint_run_count = 0;
 };
 
 constexpr std::uint32_t MASK_TABLE_ENTRY_COUNT = 16;
