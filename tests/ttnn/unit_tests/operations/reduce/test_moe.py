@@ -114,3 +114,31 @@ def test_moe_rejects_invalid_preallocated_output(out_shape, out_dtype, out_layou
 
     with expect_error(RuntimeError, msg_pattern):
         ttnn.moe(ttnn_input, ttnn_expert_mask, ttnn_topk_mask, k, output_tensor=preallocated_out)
+
+
+@pytest.mark.parametrize("out_shape", [[1, 1, 64, 32], [1, 1, 64, 1]], ids=["tile_width", "reduced_width"])
+def test_moe_preallocated_output(out_shape, device):
+    torch.manual_seed(2005)
+    N, C, H, W, k, E, e = 1, 1, 64, 64, 32, 8, 2
+
+    input_torch = torch.randn([N, C, H, W], dtype=torch.bfloat16)
+    input_torch[:, :, :, E:] = 0
+    expert_mask_torch = torch.zeros([N, C, 1, W], dtype=torch.bfloat16)
+    expert_mask_torch[:, :, :, E:] = float("-inf")
+    topk_mask_torch = torch.zeros([N, C, 1, k], dtype=torch.bfloat16)
+    topk_mask_torch[:, :, :, e:] = float("-inf")
+
+    ttnn_input = ttnn.from_torch(input_torch, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn_expert_mask = ttnn.from_torch(expert_mask_torch, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn_topk_mask = ttnn.from_torch(topk_mask_torch, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+
+    ref_torch = ttnn.to_torch(ttnn.moe(ttnn_input, ttnn_expert_mask, ttnn_topk_mask, k))
+
+    preallocated_out = ttnn.from_torch(
+        torch.full(out_shape, -1.0, dtype=torch.bfloat16), ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device
+    )
+    res = ttnn.moe(ttnn_input, ttnn_expert_mask, ttnn_topk_mask, k, output_tensor=preallocated_out)
+
+    # Non-preallocated ttnn.moe returns logical shape [N, C, H, 1] (column 0 of each output tile).
+    assert torch.equal(ttnn.to_torch(res)[..., :1], ref_torch)
+    assert torch.equal(ttnn.to_torch(preallocated_out)[..., :1], ref_torch)
