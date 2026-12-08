@@ -8,7 +8,6 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -45,17 +44,25 @@ const KernelSpecName COMPUTE{"compute"};
 // block taller than 8 tiles, packs full tile rows into a staging buffer, and the writer copies the H datums of
 // each row into the shard at its row pitch. Quasar has no narrow-row pack, so it always stages and the writer
 // drops each row's padding.
+// Blocks taller than this many tiles always pack through the staging buffer, as on main. #12278 set the limit as a
+// temporary fix until pack_untilize is fully fixed; before it, such blocks couldn't pack_untilize at all, because
+// their tiles didn't fit in DEST.
+constexpr uint32_t MAX_UNSTAGED_HT = 8;
+
 TransposeWHShardedRMProgramFactory::OutputPath TransposeWHShardedRMProgramFactory::select_output_path(
     const Tensor& input_tensor, uint32_t output_element_size) {
     const uint32_t W = input_tensor.logical_shape()[3], H = input_tensor.logical_shape()[2];
     const uint32_t ht = (H + TILE_HEIGHT - 1) / TILE_HEIGHT;
     const bool is_quasar = input_tensor.device()->arch() == tt::ARCH::QUASAR;
     const uint32_t output_row_bytes = H * output_element_size;
+    // This also runs before the output exists (transpose's L1 preflight), so it takes the output's L1 page
+    // alignment from the allocator: the alignment Buffer::aligned_page_size rounds an L1 page to.
+    const uint32_t l1_page_alignment = input_tensor.device()->allocator()->get_alignment(BufferType::L1);
     const uint32_t h_remainder = H % TILE_HEIGHT;
     const bool use_narrow_row = !is_quasar && h_remainder != 0 && ht == 1 && h_remainder <= FACE_WIDTH &&
-                                output_row_bytes == tt::align(output_row_bytes, hal::get_l1_alignment()) &&
+                                output_row_bytes == tt::align(output_row_bytes, l1_page_alignment) &&
                                 W % TILE_WIDTH == 0;
-    const bool use_out_staging = is_quasar || ht > 8 || W % TILE_WIDTH != 0 || (h_remainder != 0 && !use_narrow_row);
+    const bool use_out_staging = is_quasar || ht > MAX_UNSTAGED_HT || W % TILE_WIDTH != 0 || (h_remainder != 0 && !use_narrow_row);
     return {.use_narrow_row = use_narrow_row, .use_out_staging = use_out_staging};
 }
 
@@ -141,7 +148,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     const bool use_narrow_row = output_path.use_narrow_row;
     const bool use_out_staging = output_path.use_out_staging;
     const uint32_t output_row_bytes = H * output_tensor.element_size();
-    const uint32_t output_row_pitch = tt::align(output_row_bytes, hal::get_l1_alignment());
+    const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
 
     ProgramSpec spec{.name = "transpose_wh_sharded_rm"};
 
