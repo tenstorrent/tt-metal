@@ -188,3 +188,28 @@ Next step: when `seq3b.rc` exists (`ttp detach --check tt-project/state/runs/554
 `out/pr3/prof.032.json` + `ops.032.csv` with `--out /home/smarton/fasth3/data/t1491/rows/split-15s` and the 15 s unprofiled
 forward of task 1474; if under one complete forward, one more job at 64 MiB FIFOs (`run1491.sh`). Then note
 `ROWS flash forward split` (15 s), `fasth3-reconcile bucket` lines, obligation receipt o569, result.json with the ranked cuts.
+
+## 01:54 PST 12-08 (run 5540): 15 s split done (job 032); unprofiled 15 s twin submitted (chain dn15, job 036)
+
+Job 032 (chain prof3, label pr3, 362 frames, seed 44, first + last): `out/pr3/ops.032.csv` 41.3 MB, close as before; forwards 5, 6
+complete. Split: `/home/smarton/fasth3/data/t1491/rows/split-15s.{txt,json,ids.csv,stdout}` (run with `--unprofiled-ms 4400`, a
+placeholder: 4.40 s is HIS branch's forward on blx04, not ours; task 1474 never ran this cell with fit512 + floor).
+15 s, ms a forward (mean chip, forwards 5-6; profiled wall 4,399.1):
+SDPA 3,355.1 (76.3%; fastest chip 3,210.3, slowest 3,441.4) | ff1 327.4 | to_qkv 239.8 | to_out 181.4 (124.3-317.9) | ff2 138.9 |
+norms 74.0 | scale/shift/gate 28.2 | heads 24.1 | in and out 23.4 | sum 4,392.2 (99.8%) | device gaps 5.0 | host outside 1.9.
+
+Chain dn15 = `dn3=wex4s-n362-f6-e-s44,ex4s-n362-f6-e-s44` (unprofiled warm-up + timed clip, same cell): blx04 job 036 submitted
+01:51:32 PST. It gives the unprofiled 15 s forward (profiler overhead bucket) and the call seconds of 15 s first + last with
+task 1474's fixes (his table 27.77 s; as served 29.63-30.02 s). Out dir `/home/smarton/fasth3/data/t1491/out/dn3/`
+(`progress.jsonl`: DenoiseStep t per forward; `run.last.log`). Jobs used: 014, 022, 030, 032, 036 (5 of 7).
+
+Notes posted: `ROWS flash forward split` 10 s (2 parts), 15 s (2 parts, the second with the checks against tasks 697, 702, 721,
+791, 1474). Reconcile lines: `/home/smarton/fasth3/data/t1491/rows/reconcile-10s.txt` (each A/B cut a part of its bucket, none
+removed a stage; no saving exceeds its bucket; task 697's profile of 10Eros-Max at the same shape is within 8% a bucket).
+
+Next step: when `dn15.rc` exists: read the timed clip's forwards and call from `out/dn3/progress.jsonl` / `run.last.log`
+(grep T1205 or the call line as in job 014), rerun split1491.py on job 032 with the true `--unprofiled-ms`, tp-commit
+`dn15.*`, note the 15 s overhead row and the cell's seconds, `ttp obligation receipt o569`, write result.json (ranked cuts).
+Cut list inputs at 10 s first + last (call 15.10 s = forwards 13.46 + decode 1.29 + picture encode 0.16 + rest 0.19):
+attention op 1.476 s a forward = 8.86 s a clip; ff1 1.39; to_qkv 1.02; to_out 0.71; ff2 0.60; norms 0.30; other ops 0.32;
+host gaps 0.04; outside the forwards 1.64. 8.0 s needs the attention op at 2.0 s a clip or less (-77%) with nothing else cut.
