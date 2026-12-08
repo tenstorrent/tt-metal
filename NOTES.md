@@ -50,6 +50,17 @@ hides the uneven deal.
 When AB112.txt ends `CHAIN1540B DONE`: read it, apply the lines above, write the hand-off. Budget: the task has
 about $13 left; picture rows and landing do not fit beside the verdict: they go to a `continue:` follow-up.
 
+### State 2026-12-08 18:47 EST, run 5878 (woken by the under-use alarm on build1540; nothing new measured)
+- The build was not hung: its cmake configure was cloning CPM packages from GitHub at about 0.2 MB/s (taskflow,
+  268 MB, took about 20 min) with the host's load at 71. At 18:45 EST it was past taskflow, on capnproto. Left
+  running; marked idle by design (`ttp detach <run 5854>/build1540.rc --idle-ok ...`).
+- chain1540b (pid 1496427) still waits on the build lock. No device job of the 112-core A/B is submitted yet,
+  AB112.txt does not exist, no verdict, nothing landed. No code or driver changed in this run.
+- To keep in mind when the rows are read: with the extra cores the factory turns the rotated Q split off
+  (`sub_core_grids cores are in no mcast row`), which may cost the on arm time.
+- If the build fails, the chain's arms end with "T1205_INPUT no finished build" and AB112.txt is still written:
+  then read /home/smarton/fasth3/data/builds/16490d010193.log for its first error line before anything else.
+
 State 2026-12-08 about 17:05 EST, run 5833. No code changed. Head 1c36a9150127 (task 1510's commit).
 
 ## Numbers at Flash's 15 s first + last rung (113664)
