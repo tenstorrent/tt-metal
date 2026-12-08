@@ -72,6 +72,12 @@ def _lens(name, default):
 # 256 .. 3840).  Overrides (comma lists): QWEN4_SERVER_WARMUP_LENS (lane 0) / QWEN4_SERVER_WARMUP_LENS_PAIR (the other pair's lane), e.g. to trade warm-boot seconds against first-use spikes.
 WARMUP_LENS = _lens("QWEN4_SERVER_WARMUP_LENS", tuple(range(128, 4097, 128)) + (4100, 8000))
 WARMUP_LENS_PAIR = _lens("QWEN4_SERVER_WARMUP_LENS_PAIR", (128, 2048, 4096, 8000))
+# D-339 (b5 SP4_FINISH_ALLOC): every OTHER lane (B = 4: lanes 1 and 3) gets one short prefill before the first capture: GdnPrefill.write_lane builds a lane-dependent concat program, and a program first launched after the
+# capture is a persistent device allocation the persist_guard prints (window 3: '+12288 B / +4096 B per bank since the previous request' in the first requests that landed on lanes 1 and 3).  Override: QWEN4_SERVER_WARMUP_LENS_LANE (empty = none).
+WARMUP_LENS_LANE = _lens("QWEN4_SERVER_WARMUP_LENS_LANE", (128,))
+ROUND_LOG = (
+    os.environ.get("QWEN4_SERVER_ROUND_LOG") == "1"
+)  # D-339, window only: one INFO line per decode round (live lanes, lanes whose draft was accepted) for the S2 canary attribution
 TRACE_WARMUP_ROUNDS = 6  # the stage traces and the commit trace capture during the first rounds (round 0 eager)
 
 
@@ -244,7 +250,13 @@ class Qwen4MTPForCausalLM:
             return
         pair = max(1, self.B // 2)
         t0, done = time.perf_counter(), 0
-        for lane, lens in ((0, WARMUP_LENS), (pair, WARMUP_LENS_PAIR)):  # lane // (B / 2) = QSA pair
+        plan = [(0, WARMUP_LENS), (pair, WARMUP_LENS_PAIR)] + [
+            (ln, WARMUP_LENS_LANE) for ln in range(self.B) if ln not in (0, pair)
+        ]
+        for (
+            lane,
+            lens,
+        ) in plan:  # lane // (B / 2) = QSA pair; D-339: every lane runs write_lane once before the first capture
             for n in sorted({min(n, self.context - 2) for n in lens}):
                 t1 = time.perf_counter()
                 try:
@@ -270,11 +282,13 @@ class Qwen4MTPForCausalLM:
         self._sync()
         self._warmed_prefill = True
         logger.info(
-            "[qwen4] prefill warmup: %d SP4 prefills (lane 0: %d lengths, lane %d: %d) in %.1f s",
+            "[qwen4] prefill warmup: %d SP4 prefills (lane 0: %d lengths, lane %d: %d, the other %d lane(s): %d each) in %.1f s",
             done,
             len(WARMUP_LENS),
             pair,
             len(WARMUP_LENS_PAIR),
+            self.B - len({0, pair}),
+            len(WARMUP_LENS_LANE),
             time.perf_counter() - t0,
         )
 
@@ -340,6 +354,9 @@ class Qwen4MTPForCausalLM:
             res = self.driver.prefill_forward(ids, tag, user=lane)
         except Exception:
             self._tags.pop(lane, None)
+            logger.error(
+                "[qwen4] prefill FAILED: lane %d n=%d tag=%s round=%d", lane, len(ids), tag, self.stats.rounds
+            )  # D-339: a raising persist_guard / device error names its lane and width
             raise
         self._tags[lane] = tag
         self.stats.prefills += 1
@@ -450,6 +467,15 @@ class Qwen4MTPForCausalLM:
             p["lane_of_row"]
         ] = row_acc  # rows -> lanes of THIS round (the table cannot move between decode_forward and propose)
         ro = p["ro"]
+        if (
+            ROUND_LOG
+        ):  # D-339: the acceptance of every live lane in every round (the canary attribution: round alignment of a late-joining user)
+            logger.info(
+                "[qwen4] round %d live lanes %s accepted lanes %s",
+                self.stats.rounds,
+                sorted(p["lane_of_row"][r] for r in np.flatnonzero(live)),
+                np.flatnonzero(acc).tolist(),
+            )
         self._commit(acc)
         nd = (
             torch.where(torch.as_tensor(acc), ro.d1, ro.d0).numpy().astype(np.int32)

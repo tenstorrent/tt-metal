@@ -341,7 +341,9 @@ def test_factory_refuses_unvalidated_configurations(expect_error):
 def test_warmup_covers_both_lane_pairs_then_decode_traces_and_leaves_no_state():
     a, model, drv, _ = make(8)
     a.warmup_model_prefill(None, False)
-    assert {lane for _, lane, _ in drv.log} == {0, 4} and not drv.bound and model.resets == 1
+    assert (
+        {lane for _, lane, _ in drv.log} == set(range(8)) and not drv.bound and model.resets == 1
+    )  # D-339: every lane, not only 0 and B // 2
     n_log = len(drv.log)
     a.warmup_model_prefill(None, True)  # idempotent
     assert len(drv.log) == n_log
@@ -367,6 +369,27 @@ def test_warmup_compiles_every_padded_chunk_width_on_lane_0_and_a_spread_on_the_
     assert len([1 for _, lane, _ in drv2.log if lane == 0]) == len({n for _, lane, n in drv2.log if lane == 0})
 
 
+def test_every_lane_is_warmed_once_before_the_first_capture(monkeypatch):
+    """D-339 (b5 SP4_FINISH_ALLOC): GdnPrefill.write_lane builds a lane-dependent concat program; window 3 warmed lanes 0 and 2 only, so the first requests on lanes 1 and 3 launched new programs AFTER the capture (persist_guard: +12288 / +4096 B per bank)."""
+    a, model, drv, _ = make(4)
+    a.warmup_model_prefill(None, True)
+    by_lane = {}
+    for _, lane, n in drv.log:
+        by_lane.setdefault(lane, []).append(n)
+    assert sorted(by_lane) == [0, 1, 2, 3] and by_lane[1] == by_lane[3] == [
+        128
+    ]  # one short prefill on each of the other lanes
+    assert len(by_lane[0]) == len(ad.WARMUP_LENS) and len(by_lane[2]) == len(
+        ad.WARMUP_LENS_PAIR
+    )  # the ladders are unchanged
+    assert not model.rounds  # ... all of it before any decode round (= before any capture)
+    monkeypatch.setattr(ad, "WARMUP_LENS_LANE", ())  # the override can switch it off
+    b, _, drv2, _ = make(4)
+    b.warmup_model_prefill(None, True)
+    assert {lane for _, lane, _ in drv2.log} == {0, 2}
+    assert ad._lens("QWEN4_SERVER_WARMUP_LENS_LANE", (128,)) == (128,)
+
+
 def test_every_warmup_prefill_logs_its_lane_width_and_seconds(caplog, monkeypatch):
     """D-337: S2 window 2 died inside warmup with nothing in the log naming the width."""
     monkeypatch.setattr(ad, "WARMUP_LENS", (128, 256))
@@ -379,8 +402,16 @@ def test_every_warmup_prefill_logs_its_lane_width_and_seconds(caplog, monkeypatc
         "lane 0 n=128",
         "lane 0 n=256",
         "lane 2 n=128",
+        "lane 1 n=128",
+        "lane 3 n=128",
     ], lines
-    assert all(" s (#" in x for x in lines) and lines[-1].endswith("(#3)")
+    assert all(" s (#" in x for x in lines) and lines[-1].endswith("(#5)")
+    summary = [r.getMessage() for r in caplog.records if "prefill warmup:" in r.getMessage()]
+    assert (
+        len(summary) == 1
+        and summary[0].startswith("[qwen4] prefill warmup: 5 SP4 prefills")
+        and "the other 2 lane(s): 1 each" in summary[0]
+    )
 
 
 def test_a_failing_warmup_prefill_is_named_and_still_raises(caplog, monkeypatch, expect_error):
@@ -425,6 +456,33 @@ def test_bind_release_and_live_rows_are_logged_for_the_canary_attribution(caplog
     assert "live_before=[" in binds[1] and binds[1].count("pair=") == 1
     assert any(m.startswith("[qwen4] release slot=1 ") for m in msgs)
     assert ad.prompt_digest([1, 2, 3]) == hashlib.sha1(b"1,2,3").hexdigest()[:8]
+
+
+def test_a_failing_prefill_names_its_lane_and_width(caplog, expect_error):
+    """D-339: with QWEN4_PERSIST_BYTES_RAISE=1 a post-capture growth raises inside the prefill: the log must name the lane / width."""
+    a, _, drv, _ = make(4)
+    drv.prefill_forward = lambda *x, **k: (_ for _ in ()).throw(
+        RuntimeError("persistent device allocation AFTER a decode trace was captured")
+    )
+    with caplog.at_level("INFO", logger=ad.logger.name), expect_error(RuntimeError, "AFTER a decode trace"):
+        a.prefill_forward(torch.tensor([prompt(1, 20)]), prompt_lens=[20], start_pos=[0], empty_slots=[3])
+    err = [r.getMessage() for r in caplog.records if "prefill FAILED" in r.getMessage()]
+    assert len(err) == 1 and "lane 3 n=20" in err[0] and not a._tags
+
+
+def test_the_round_log_is_off_by_default_and_names_live_and_accepting_lanes(caplog, monkeypatch):
+    assert ad.ROUND_LOG is False  # QWEN4_SERVER_ROUND_LOG=1 is a window-only switch (s2_window.sh)
+    monkeypatch.setattr(ad, "ROUND_LOG", True)
+    a, _, _, _ = make(4)
+    sim = fk.PluginSim(a)
+    with caplog.at_level("INFO", logger=ad.logger.name):
+        sim.prefill(prompt(1, 20), 12)
+        run(sim)
+    rounds = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[qwen4] round ")]
+    assert rounds and all(" live lanes [0] accepted lanes " in m for m in rounds), rounds[:3]
+    assert any("accepted lanes [0]" in m for m in rounds) and any(
+        "accepted lanes []" in m for m in rounds
+    )  # the toy drafter accepts and rejects
 
 
 def test_the_live_row_set_is_logged_when_it_changes(caplog):
