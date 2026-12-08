@@ -202,6 +202,12 @@ ALWI void sdpa_reduce_sum_row(std::uint32_t src_index, std::uint32_t dst_index, 
 // Non-Approx Exp uses 1 constant for recip. TODO: Look into integrating new polynomial exp in
 // ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp
 
+// The chunk exps fold the full fp32 softmax scale into their constants (init_fast_approx_exp_constants), so the
+// online-softmax corrections below (running-max rescale, max/sum merge) apply the same fp32 scale before an unscaled
+// exp. The bf16-truncated scale (scale_fp32 >> 16) is up to 0.78 % off, e.g. 0.54 % low for 1/sqrt(192), which
+// reweights each key by exp(-0.0054 * (row max - its running max at the time) * scale): attention moves away from the
+// keys that set the maximum.
+
 // TODO: Factor this out into a reusable fn in LLK
 template <std::uint32_t scale /* 1.0f in FP32 */>
 inline void init_fast_approx_exp_constants() {
@@ -237,7 +243,7 @@ inline void fast_approx_exp(std::uint32_t dst_index) {
 // TODO: Currently hardcodes the lregs used by red max
 // Could potentially also skip loading prev sum if we manage lregs properly
 // TODO: Try and integrate with calculate_exponential_polynomial instead for perf
-template <bool exp_approx_mode, std::uint16_t scale_bf16>
+template <bool exp_approx_mode, std::uint32_t scale_fp32>
 inline void non_approx_exp_mul_prev(std::uint32_t curr_sum_index, std::uint32_t corr_exp_index) {
     // TODO: Can get rid of this
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, corr_exp_index + get_dest_buffer_base());
@@ -245,14 +251,15 @@ inline void non_approx_exp_mul_prev(std::uint32_t curr_sum_index, std::uint32_t 
     sfpi::vFloat prev_max_bottom_4 = sfpi::l_reg[sfpi::LRegs::LReg3];
     sfpi::vFloat curr_max_top_4 = sfpi::l_reg[sfpi::LRegs::LReg0];
     sfpi::vFloat curr_max_bottom_4 = sfpi::l_reg[sfpi::LRegs::LReg2];
-    sfpi::vFloat sub_top_4 = prev_max_top_4 - curr_max_top_4;
-    sfpi::vFloat sub_bottom_4 = prev_max_bottom_4 - curr_max_bottom_4;
+    constexpr float scale = __builtin_bit_cast(float, scale_fp32);
+    sfpi::vFloat sub_top_4 = (prev_max_top_4 - curr_max_top_4) * scale;
+    sfpi::vFloat sub_bottom_4 = (prev_max_bottom_4 - curr_max_bottom_4) * scale;
     sfpi::vFloat exp_top_4 =
-        sfpu::_ckernel_sfpu_exp_accurate_upper_unclamped_<true /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
-            sub_top_4, scale_bf16);
+        sfpu::_ckernel_sfpu_exp_accurate_upper_unclamped_<false /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
+            sub_top_4, 0);
     sfpi::vFloat exp_bottom_4 =
-        sfpu::_ckernel_sfpu_exp_accurate_upper_unclamped_<true /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
-            sub_bottom_4, scale_bf16);
+        sfpu::_ckernel_sfpu_exp_accurate_upper_unclamped_<false /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
+            sub_bottom_4, 0);
     // Subtract 1. This is because the bcast mul accumulates to dest
     // Without -1: bcast = prev * exp + prev
     // With -1: bcast = prev * (exp - 1) + prev = prev * exp
@@ -340,7 +347,6 @@ void compute_sdpa_chunk(
     bool last_chunk,
     bool mask_chunk,
     std::uint32_t ov_kt_dim = chunk_size) {
-    constexpr std::uint16_t scale_bf16 = scale_fp32 >> 16;
     constexpr std::uint32_t qk_kt = qk_contract_tiles ? qk_contract_tiles : num_tiles_k;
     static_assert(DST_ACCUM_MODE == false, "compute_sdpa_chunk: FP32 destination accumulation mode is not supported");
     static_assert(
@@ -403,7 +409,7 @@ void compute_sdpa_chunk(
         // Exp Sub (SFPU)
         // Signal FPU that tile is ready
         // This should just init an lreg constant and is what's needed for non-approx exp
-        PACK((non_approx_exp_mul_prev<exp_approx_mode, scale_bf16>(sum_dst_offset, corr_exp_dst_offset)));
+        PACK((non_approx_exp_mul_prev<exp_approx_mode, scale_fp32>(sum_dst_offset, corr_exp_dst_offset)));
         PACK((t6_semaphore_post<p_stall::WAIT_SFPU>(SFPU_FPU)));
         // Bcast Mul (FPU)
         // Wait for SFPU that tile is ready (sem is non-zero)
@@ -536,16 +542,19 @@ void compute_sdpa_recip(
  * Wrapper for fused max-sub-exp-add SFPI kernel.
  * Invokes calculate_fused_max_sub_exp_add_tile via the SFPU macro wrapper.
  */
-template <bool SDPA_EXP_APPROX_MODE, VectorMode vector_mode = VectorMode::C, bool final_norm = false>
-void fused_max_sub_exp_add_tile(std::uint32_t idst, int scale_bf16) {
+template <
+    bool SDPA_EXP_APPROX_MODE,
+    std::uint32_t scale_fp32,
+    VectorMode vector_mode = VectorMode::C,
+    bool final_norm = false>
+void fused_max_sub_exp_add_tile(std::uint32_t idst) {
     SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_fused_max_sub_exp_add_tile,
-        (SDPA_EXP_APPROX_MODE, final_norm),
+        (SDPA_EXP_APPROX_MODE, scale_fp32, final_norm),
         idst,
-        vector_mode,
-        scale_bf16);
+        vector_mode);
 }
 #endif
 
@@ -586,8 +595,6 @@ ALWI void sdpa_tail_ms_reduce(
     constexpr std::uint32_t dst_reg_1 = 1;  // worker_ms
     constexpr std::uint32_t dst_reg_2 = 2;  // cur_ms output
 
-    constexpr std::uint16_t scale_bf16 = scale_fp32 >> 16;
-
     tile_regs_acquire();
     copy_tile(cb_prev_ms, 0, dst_reg_0);
     copy_tile(cb_worker_ms, 0, dst_reg_1);
@@ -595,7 +602,7 @@ ALWI void sdpa_tail_ms_reduce(
         cb_pop_front(cb_prev_ms, 1);
         cb_pop_front(cb_worker_ms, 1);
     }
-    MATH((fused_max_sub_exp_add_tile<SDPA_EXP_APPROX_MODE, vector_mode, normalize>(0, scale_bf16)));
+    MATH((fused_max_sub_exp_add_tile<SDPA_EXP_APPROX_MODE, scale_fp32, vector_mode, normalize>(0)));
     // Initialize SRCB reuse for L tile broadcast multiply
     // TODO: Optimize init sequence with copy_tile
     sdpa_mul_bcast_col_reuse_tiles_init<block_size, dense>(cb_l_for_init);
