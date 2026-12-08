@@ -51,3 +51,16 @@ State at 2026-12-08 15:36 EST. Run 5797 handed off `waiting` on the detached pos
 6. result.json: `message` holds the tables themselves (the early read named as first+last), cells, no_push,
    tried (numeric double-picture helpers: rejected), context_gaps (no hedgehog start-picture clip of L existed in
    task 1523; task 1523 has no double-picture measure with a line: it was found by eye).
+
+## End state, 2026-12-08 16:30 EST (run 5826): step 1 MISS, task stops there
+- Chain ended clean: L = blx04 broker job 218 (exit 0), S = job 223 (exit 0). All 6 pairs from the same start noise.
+- Binding table TABLE-pop-L.txt (commit 496cb9a49bdb): MISS. Frames 1-2 over on all three seeds (eye change S 0.037 /
+  0.064 / 0.060, L 0.093 / 0.139 / 0.146; head move S 10.0 / 4.2 / 5.0 px, L 11.2 / 10.2 / 8.1 px); frames 1-8 hold on
+  all three. Checks a, b, c pass on every clip. Seen in the sheets and pairs: L has the eyes open by frame 2, S by about
+  frame 4.
+- By RULE-pop-L.txt's stop the pan clips (ex2s, both arms) stay unopened: no pan row, no step 3. They are on disk at
+  /home/smarton/fasth3/data/t1460/out/L and .../out/srv (yuv + json); a later read needs no device job
+  (`bash tt-project/t1537/post1537.sh nowait` reads them only when pop-verdict.txt says HOLDS: do not edit that file).
+- Seconds per clip (secs1537.txt): L 9.21 s, S 9.22 s on ex4s, warm, mean of 3.
+- Note to sulphur: 3701249e0943eda0 (reply to fb735ff8a237938c). Table, rule and seconds copied to round4/.
+- Nothing lands; no_push.
