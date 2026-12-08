@@ -2323,7 +2323,7 @@ class Glm53Generator(_ReadinessGenerator):
             chunk = torch.zeros(pl.physical, dtype=torch.int64)
             chunk[: pl.n_valid] = ids[pl.offset : pl.offset + pl.n_valid]
             if mm is not None:  # this chunk's image rows -> the extra embedding rows, their positions -> those ids
-                self._mm_stage(chunk, pl.start, pl.n_valid, mm)
+                self._mm_stage(chunk, pl.start, pl.n_valid, mm, slot=slot)
             rows = "all" if all_logits else ("last" if last else "none")
             sio = {}
             if in_trace:
@@ -2442,20 +2442,37 @@ class Glm53Generator(_ReadinessGenerator):
                              "(StackBackend: GLM53_STACK_MM=1)")  # fmt: skip
         return pos[keep], rows[keep]
 
-    def _mm_stage(self, chunk: torch.Tensor, start: int, n_valid: int, mm: tuple) -> None:
+    def _mm_stage(self, chunk: torch.Tensor, start: int, n_valid: int, mm: tuple, slot: Optional[int] = None) -> None:
         """The planned chunk [start, start + n_valid): its image rows into the backend's extra embedding rows, their
-        chunk positions remapped in place to those rows' ids (mm_chunk_ids)"""
+        chunk positions remapped in place to those rows' ids (mm_chunk_ids).
+        The MTP-cache fill armed for `slot` (the backend's mtp_armed_ids: the speculating request's ids; MTP position p
+        embeds the token at p + 1) reads the same table in the chunk's replay: its image positions take the same
+        staged ids, so the MTP rows embed the feature rows, not the placeholder. The chunk's last fill row takes the
+        token at start + n_valid (the next planned chunk's first): when that is an image row too, its row is staged
+        behind the chunk's (one more extra row) and the fill's id points at it."""
         pos, rows = mm
         sel = torch.nonzero((pos >= start) & (pos < start + n_valid)).reshape(-1)
-        if sel.numel() == 0:
-            return
+        armed = getattr(self.backend, "mtp_armed_ids", None)
+        fill = armed(int(slot)) if slot is not None and callable(armed) else None
+        nxt = torch.nonzero(pos == start + n_valid).reshape(-1) if fill is not None else sel[:0]
         cap = int(self.backend.mm_extra_rows)
         if int(sel.numel()) > cap:
             raise ValueError(f"a chunk of {n_valid} tokens holds {int(sel.numel())} image rows > the {cap} extra rows")
-        first = int(self.backend.stage_mm_rows(rows[sel]))
-        mm_chunk_ids(chunk, pos[sel] - start, first)
-        self.counters["mm_chunks"] = self.counters.get("mm_chunks", 0) + 1
-        self.counters["mm_rows"] = self.counters.get("mm_rows", 0) + int(sel.numel())
+        if int(sel.numel()) + int(nxt.numel()) > cap:  # (no room: that one MTP row keeps the placeholder's embedding)
+            nxt = nxt[:0]
+        staged = torch.cat([sel, nxt])
+        if staged.numel() == 0:
+            return
+        first = int(self.backend.stage_mm_rows(rows[staged]))
+        if sel.numel():
+            mm_chunk_ids(chunk, pos[sel] - start, first)
+            self.counters["mm_chunks"] = self.counters.get("mm_chunks", 0) + 1
+            self.counters["mm_rows"] = self.counters.get("mm_rows", 0) + int(sel.numel())
+        if fill is not None:
+            q = pos[staged]
+            inside = q < int(fill.numel())
+            fill[q[inside]] = first + torch.arange(int(staged.numel()), dtype=fill.dtype)[inside]
+            self.counters["mm_mtp_rows"] = self.counters.get("mm_mtp_rows", 0) + int(inside.sum())
 
     def prefill_forward(
         self,
