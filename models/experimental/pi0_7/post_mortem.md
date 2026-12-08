@@ -244,3 +244,35 @@ Our own Apache-2.0 code, written from the paper and the Gemma3 config. Nothing i
 **Issue: the expert is 1.13 B params, not 860 M.** The 1216/4608 sizes give 826 M without the adaRMS dense layers (2 × 3 × 1216² per layer = 302 M). So either the paper's 860 M leaves out the modulation, or the modulation is smaller. Kept as is; it only changes speed, not structure.
 
 **Issue: padding rows with no visible key.** A fully masked row can turn into NaN, and NaN values in padding K/V then leak into valid rows through `0 × NaN`. Fix: padding rows always see themselves; valid rows never see padding.
+
+### 2026-12-08: First single-chip TT model (`tt/ttnn_pi07.py`)
+
+Vision (π0.5 SigLIP tower, 3 cameras, 448 px) → 2×2 pool as one block-diagonal matmul → RMSNorm → 1152→2560 projection → Gemma3-4B prefix (832 tokens, mask and RoPE tables built on the host from the prompt padding, per-layer K/V kept on device) → 34 adaRMS expert layers on 64 rows (50 actions + pad) → 5 Euler steps on device. The adaRMS modulations are precomputed at init, because the time schedule is fixed (same idea as π0.5's bs1 path). Weights are bf8, except the embedding table, projector and action/state heads (bf16).
+
+| Stage (vs reference) | PCC |
+|---|---|
+| Image tokens | 0.976 |
+| Text + state tokens | 1.000 |
+| Prefix K / V, layer 0 | 0.991 / 0.981 |
+| Prefix K / V, layer 33 | 0.928 / 0.674 |
+| Velocity, step 0 | 0.9955 |
+| **Actions after 5 steps** | **0.9993** (traced: same) |
+
+| Latency, one P150 | ms |
+|---|---|
+| Eager | 355 |
+| **Traced** | **213** |
+
+**Issue: the prefix K/V drift.** Diagnosis (`tests/pcc/diag_pi07_prefix.py`):
+
+| Fed into TT backbone | Layer 33 hidden PCC | Layer 33 K / V PCC | Worst V PCC over layers |
+|---|---|---|---|
+| Reference embeddings (no vision error) | 0.993 | 0.984 / 0.912 | 0.906 |
+| TT embeddings (vision error 0.976) | 0.972 | 0.928 / 0.674 | 0.640 |
+
+- Each TT layer alone scores 0.99998, and bf8 vs bf16 weights makes no difference. So the error comes from compounding, not from any one op.
+- Most of the drift comes in with the vision tokens. Closing the SigLIP gap is the first lever.
+- Hidden-state PCC hides the problem: Gemma3's residual has outlier channels up to 2.8e5 against an rms of ~600. Judge by K/V PCC instead.
+- The 0.9993 action PCC is flattered by a random expert that leans on the prefix only weakly. Don't treat it as final until real weights arrive.
+
+Next: close the SigLIP gap, try a higher-precision residual in the backbone, then perf work and the 16-chip pipeline.
