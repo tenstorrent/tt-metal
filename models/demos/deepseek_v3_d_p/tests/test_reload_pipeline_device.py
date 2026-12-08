@@ -4,18 +4,19 @@
 """Reload pipeline on the 4x4 tray half.
 
 * E2 on device: tensors read off the mesh, dumped and loaded back land on the same chips with the same bits, for a
-  bf16 TILE activation, uint32 ROW_MAJOR indices and an fp8_e4m3 ROW_MAJOR KV record holding every byte pattern the reload can rebuild (a record holding an fp8
-  subnormal or 0xFF byte is refused at the dump and on reload: the host tests), each with different values on every chip and a replicated topology label for the tails (the
-  runtime's placeholders are made ReplicateTensorToMesh, and dump_tensor would refuse or collapse such a tensor).
-* The in-memory hand-off (HostBoundaries) carries a device-made fp8 record holding subnormal bytes unchanged, and
-  the dump refuses that record.
+  bf16 TILE activation, uint32 ROW_MAJOR indices and an fp8_e4m3 ROW_MAJOR KV record holding every fp8 byte pattern
+  (subnormals, 0x7F and 0xFF included), each with different values on every chip and a replicated topology label for
+  the tails (the runtime's placeholders are made ReplicateTensorToMesh, and dump_tensor would refuse or collapse such
+  a tensor).
+* A device-made fp8 record holding subnormal bytes crosses both hand-offs unchanged: in memory (HostBoundaries) and
+  through the dump (DiskBoundaries' write_boundary / read_boundary).
 * The stage teardown (AdapterStageBuilder, the production builder; the synthetic one subclasses it, overriding only
   construct_runtime and allocate_kv_caches): a build of real ML4 MoE layers from the cache at the manifest's 1M
   window and its teardown return DRAM to the pre-build view, up to a per-build residue allowance smaller than the
   stage's KV caches, so a teardown that kept them fails.
 * I1 / E1: a reduced synthetic stack (KV sharing across the cuts, test_kv_sharing_pipeline's) run through the
   reload driver split into stages, boundaries in memory, equals the undivided stack bit for bit, and every stage's
-  teardown returns DRAM to its pre-build state. (In memory: the scaled-FP8 KV record may hold bytes the dump refuses.)
+  teardown returns DRAM to its pre-build state.
 """
 
 from __future__ import annotations
@@ -78,11 +79,10 @@ def test_device_boundary_round_trip(mesh_device, tmp_path):
     idx = [torch.randint(0, 2**32, (1, 1, 32, 64), generator=g, dtype=torch.int64).to(torch.uint32) for c in range(n)]
     act_t = _mesh_tensor(mesh_device, act, ttnn.bfloat16, ttnn.TILE_LAYOUT)
     idx_t = _mesh_tensor(mesh_device, idx, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, replicated_label=True)
-    # the fp8 record: every byte pattern the reload can rebuild (NaN, -0 included), different on every chip,
-    # placed on the device and read back through the composer before any dump, so the expected bytes do not come
-    # from the dump's own conversion path
-    ok = torch.tensor([b for b in range(256) if b not in R.FP8_HOST_UNREPRESENTABLE], dtype=torch.uint8)
-    raw = [ok[torch.randint(0, len(ok), (1, 1, 64, 32), generator=g)] for c in range(n)]
+    # the fp8 record: every byte pattern (subnormals, -0, 0x7F and 0xFF included) eight times, in a different order on
+    # every chip, placed on the device and read back through the composer before any dump, so the expected bytes do
+    # not come from the dump's own path
+    raw = [torch.randperm(256 * 8, generator=g).remainder(256).to(torch.uint8).reshape(1, 1, 64, 32) for c in range(n)]
     rec_t = ttnn.to_device(
         ttnn.from_host_shards(R._fp8_from_chip_bytes(raw), ttnn.MeshShape(*MESH)),
         mesh_device,
@@ -115,9 +115,9 @@ def test_device_boundary_round_trip(mesh_device, tmp_path):
     indirect=True,
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 tray half")
-def test_device_fp8_bytes_cross_in_memory_and_are_refused_by_the_dump(mesh_device, tmp_path, expect_error):
-    """An fp8_e4m3 ROW_MAJOR tensor made on the device (typecast), holding subnormal bytes the host cannot make:
-    HostBoundaries hands it to the mesh again with every byte unchanged; the dump refuses it and writes nothing."""
+def test_device_fp8_bytes_cross_in_memory_and_through_the_dump(mesh_device, tmp_path):
+    """An fp8_e4m3 ROW_MAJOR tensor made on the device (typecast), holding subnormal bytes (which from_torch cannot
+    make from float32): HostBoundaries and the dump both hand it to the mesh again with every byte unchanged."""
     n = MESH[0] * MESH[1]
     g = torch.Generator().manual_seed(5)
     # magnitudes from 2^-10 (fp8 subnormals: 2^-9 .. 7 * 2^-9) up to 2^4, both signs, different on every chip
@@ -130,8 +130,9 @@ def test_device_fp8_bytes_cross_in_memory_and_are_refused_by_the_dump(mesh_devic
     rec = ttnn.typecast(bf, ttnn.fp8_e4m3)  # (fp8_e4m3 is ROW_MAJOR only)
     assert rec.dtype == ttnn.fp8_e4m3 and rec.layout == ttnn.ROW_MAJOR_LAYOUT
     want = R._fp8_chip_bytes(R.per_chip_shards(rec), MESH, mesh_device)
-    sub = [int(sum((w == b).sum() for b in R.FP8_HOST_UNREPRESENTABLE)) for w in want]
-    logger.info(f"[reload] device fp8 record: unrebuildable bytes per chip {sub}")
+    subnormal = [*range(0x01, 0x08), *range(0x81, 0x88)]
+    sub = [int(sum((w == b).sum() for b in subnormal)) for w in want]
+    logger.info(f"[reload] device fp8 record: subnormal bytes per chip {sub}")
     assert min(sub) > 0, "the device typecast made no subnormal bytes: the test would prove nothing"
     act = _mesh_tensor(mesh_device, _activation_chips(n), ttnn.bfloat16, ttnn.TILE_LAYOUT)
     chunks = [PrefillChunk(0, 0, 2560)]
@@ -144,9 +145,11 @@ def test_device_fp8_bytes_cross_in_memory_and_are_refused_by_the_dump(mesh_devic
         assert torch.equal(a, b), f"chip {c}: fp8 bytes changed in the in-memory hand-off"
 
     d = R.boundary_dir(tmp_path, 0, 36, 0)
-    with expect_error(NotImplementedError, "subnormals or 0xFF"):
-        R.write_boundary(d, chunks, act, [("kv_record", rec)], MESH)
-    assert not (d / R.CHUNKS_FILE).exists()
+    R.write_boundary(d, chunks, act, [("kv_record", rec)], MESH)
+    got = R.read_boundary(d, mesh_device, expect_tails=["kv_record"])
+    assert got.tails[0][1].storage_type() == ttnn.StorageType.DEVICE
+    for c, (a, b) in enumerate(zip(R._fp8_chip_bytes(R.per_chip_shards(got.tails[0][1]), MESH, mesh_device), want)):
+        assert torch.equal(a, b), f"chip {c}: fp8 bytes changed in the dump round trip"
 
 
 def _activation_chips(n):
