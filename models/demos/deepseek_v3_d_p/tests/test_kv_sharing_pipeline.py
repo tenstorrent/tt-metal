@@ -19,7 +19,9 @@ hold, bit for bit:
 - every global layer's slot of the split == the undivided stack's: the relayed record is the record computed in place;
 - every consumer's slot == the source's slot, in both.
 
-Rows: packed forwards (two chunk positions per forward) and one-chunk forwards (TtPrefillTransformer.forward).
+Rows: packed forwards (two chunk positions per forward) and one-chunk forwards (TtPrefillTransformer.forward); and
+through TtPrefillRuntime, eager and traced, the record crossing as a boundary tail (``tails=`` in,
+``outbound_tail_tensors`` out) as the runner hands it over.
 """
 
 import copy
@@ -36,7 +38,9 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, g
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
 from models.demos.deepseek_v3_d_p.tests.test_mla_kv_sharing import DEVICE_PARAMS
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
+from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCacheFormat,
@@ -76,7 +80,7 @@ def _config():
     return config
 
 
-def _caches(config, mesh_device, num_layers):
+def _caches(config, mesh_device, num_layers, num_slots=NUM_USERS):
     mesh_shape = list(mesh_device.shape)
     kvpe = init_mla_kv_cache(
         cache_format=MlaKvCacheFormat.SCALED_FP8,
@@ -87,7 +91,7 @@ def _caches(config, mesh_device, num_layers):
         sp_axis=SP_AXIS,
         tp_axis=TP_AXIS,
         num_kvpe_cache_layers=num_layers,
-        num_users=NUM_USERS,
+        num_users=num_slots,
     )
     index = init_kvpe_cache(
         kvpe_cache_head_dim=config.index_head_dim,
@@ -97,7 +101,7 @@ def _caches(config, mesh_device, num_layers):
         sp_axis=SP_AXIS,
         tp_axis=TP_AXIS,
         num_kvpe_cache_layers=num_layers,
-        num_users=NUM_USERS,
+        num_users=num_slots,
         dtype=ttnn.bfloat8_b,
     )
     return kvpe, index
@@ -124,7 +128,8 @@ def _tokens(mesh_device, chunks, ids):
 
 
 def _slots(kvpe, mesh_device, num_layers):
-    """[user][local layer] -> that slot's stored rows as raw bytes, all chips' stripes in order."""
+    """[user][local layer] -> that slot's stored rows as raw bytes, all chips' stripes in order (users 0..NUM_USERS-1;
+    a traced runtime's scratch slot after them is not compared)."""
     rows = striped_cache_to_host(kvpe.storage, mesh_device, SP_AXIS).view(torch.uint8)
     return [[rows[u * num_layers + l] for l in range(num_layers)] for u in range(NUM_USERS)]
 
@@ -223,15 +228,18 @@ def test_kv_record_relayed_across_stages_matches_one_stage(mesh_device, device_p
                 h, seed = sent_h, sent_seed
             assert h is None and seed is None
     ttnn.synchronize_device(mesh_device)
+    _assert_split_matches_whole(mesh_device, whole_caches[0], [kvpe for kvpe, _ in stage_caches])
 
-    want = _slots(whole_caches[0], mesh_device, NUM_LAYERS)
+
+def _assert_split_matches_whole(mesh_device, whole_kvpe, stage_kvpes):
+    want = _slots(whole_kvpe, mesh_device, NUM_LAYERS)
     failures = []
     for u in range(NUM_USERS):
         for c in CONSUMERS:
             if not torch.equal(want[u][c], want[u][SOURCE]):
                 failures.append(f"one stage: user {u} consumer {c} slot != source slot")
         assert want[u][SOURCE].count_nonzero() > 0, f"user {u}: the source slot is empty"
-    for (first, n), (kvpe, _) in zip(SPLIT, stage_caches):
+    for (first, n), kvpe in zip(SPLIT, stage_kvpes):
         got = _slots(kvpe, mesh_device, n)
         for u in range(NUM_USERS):
             for l in range(n):
@@ -240,3 +248,114 @@ def test_kv_record_relayed_across_stages_matches_one_stage(mesh_device, device_p
                     failures.append(f"split: user {u} layer {first + l}: {diff} bytes differ from one stage")
     logger.info(f"[kv-share pipeline] {len(failures)} failures")
     assert not failures, "\n".join(failures)
+
+
+TRACE_DEVICE_PARAMS = {**DEVICE_PARAMS, "trace_region_size": 256 * 1024 * 1024}
+
+
+@pytest.mark.parametrize(
+    "mesh_device,device_params",
+    [
+        pytest.param(
+            (4, 4),
+            TRACE_DEVICE_PARAMS,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4-sp0",
+        ),
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("traced", [False, True], ids=["eager", "traced"])
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_kv_record_tail_across_runtimes_matches_one_runtime(mesh_device, device_params, traced):
+    """The same split through TtPrefillRuntime packed forwards: the record is a boundary tail, given as ``tails=``
+    and left in ``outbound_tail_tensors``. Traced: every runtime replays its captures (one per real-chunk count),
+    the record staged into the persistent seed before each replay and read from the persistent outgoing tail after."""
+    config = _config()
+    topology = per_axis_topology(device_params["fabric_config"])
+    state_dict = glm_random_transformer_state_dict(config, _DenseGLM53Config, NUM_LAYERS)
+    mesh_device.enable_program_cache()
+
+    def build(first, n):
+        rt_config = TtPrefillRuntimeConfig(
+            num_layers=n,
+            max_seq_len=CACHE_SEQ,
+            mesh_shape=tuple(mesh_device.shape),
+            chunk_size=CHUNK,
+            forward_tokens_budget=2 * CHUNK,
+            num_users=NUM_USERS,
+            sp_axis=SP_AXIS,
+            tp_axis=TP_AXIS,
+            topology=topology,
+            model_cfg=_DenseGLM53Config,
+            sparse_kv_cache_format=MlaKvCacheFormat.SCALED_FP8,
+            use_trace=traced,
+            tp_shard_kv=True,
+            first_layer_idx=first,
+            is_first_rank=first == 0,
+            is_last_rank=first + n == NUM_LAYERS,
+        )
+        layers = {
+            "embed_weight": state_dict["embed_weight"],
+            "layers": [dict(l) for l in state_dict["layers"][first : first + n]],
+        }
+        return TtPrefillRuntime(mesh_device, config, layers, rt_config)
+
+    whole = build(0, NUM_LAYERS)
+    stages = [build(first, n) for first, n in SPLIT]
+    del state_dict
+    assert not whole.inbound_tails and not whole.outbound_tails
+    assert [(s.inbound_tails, s.outbound_tails) for s in stages] == [
+        ([], ["kv_record"]),
+        (["kv_record"], ["kv_record"]),
+        (["kv_record"], []),
+    ]
+    whole_caches = MlaKvCaches(*_caches(config, mesh_device, NUM_LAYERS, whole.config.cache_num_users))
+    stage_caches = [
+        MlaKvCaches(*_caches(config, mesh_device, n, s.config.cache_num_users)) for (_, n), s in zip(SPLIT, stages)
+    ]
+    ids = [
+        torch.randint(0, config.vocab_size, (CACHE_SEQ,), generator=torch.Generator().manual_seed(7 + u))
+        for u in range(NUM_USERS)
+    ]
+
+    def tokens(runtime, chunks):
+        toks = []
+        for c in chunks:
+            real = [] if c.is_empty else ids[c.slot_id][c.actual_start : c.actual_end].tolist()
+            toks.append(real + [0] * (CHUNK - len(real)))
+        return runtime.make_forward_input(toks, [c.actual_start for c in chunks])
+
+    try:
+        for r, caches in zip([whole, *stages], [whole_caches, *stage_caches]):
+            r.compile(caches)
+        for r, caches in zip([whole, *stages], [whole_caches, *stage_caches]):
+            r.capture_trace(caches)  # no-op when eager
+        for f, chunks in enumerate(FORWARDS):
+            logger.info(f"[kv-share runtimes {'traced' if traced else 'eager'}] forward {f}: {chunks}")
+            assert whole.prefill_forward(tokens(whole, chunks), whole_caches, chunks) is None
+            h, tails = tokens(stages[0], chunks), []
+            for stage, caches in zip(stages, stage_caches):
+                out = stage.prefill_forward(h, caches, chunks, tails=tails)
+                sent = stage.outbound_tail_tensors
+                assert len(sent) == len(stage.outbound_tails) and all(t is not None for t in sent)
+                # What the D2D sockets deliver: copies of the per-chip activation and record. prefill_forward frees
+                # what it was given; an eager stage's outputs are the caller's to free once sent, a traced stage's
+                # are its persistent buffers.
+                h = None if out is None else ttnn.clone(out)
+                tails = [ttnn.clone(t) for t in sent]
+                if not traced:
+                    for t in [out, *sent]:
+                        if t is not None:
+                            ttnn.deallocate(t)
+            assert h is None and tails == []
+        ttnn.synchronize_device(mesh_device)
+        _assert_split_matches_whole(mesh_device, whole_caches.kvpe, [c.kvpe for c in stage_caches])
+    finally:
+        # Every runtime's captures first: each is released under the sub-device managers it was captured with, which
+        # the runtimes on this one mesh share and the first release_trace() removes (release_captures()).
+        for r in [whole, *stages]:
+            r.release_captures()
+        for r in [whole, *stages]:
+            r.release_trace()
