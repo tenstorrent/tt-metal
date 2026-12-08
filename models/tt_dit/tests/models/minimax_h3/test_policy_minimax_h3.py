@@ -849,3 +849,38 @@ def test_vae_tile_overlap_is_32_only_for_a_listed_first_last_job_unless_the_swit
     monkeypatch.setenv(policy.VAE_TILE_OVERLAP_ENV, "32")
     assert decode(anchors=()) == (6, True)
     assert released == []  # nor a first decode to release for: the load's warm-up ran at the switch's overlap
+
+
+def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
+    """A decoded clip is held at the colour of its own first frame only for ErosMax v1t's two-pass start-picture job
+    at 10 s 1344x768: 8 forwards at 896x512, the learned upscaler, 3 refine forwards.
+    `MINIMAX_H3_CHROMA_RAMP_TRIM=0` turns it off. Every other job, recipe and file decodes as before."""
+    frames = {seconds: p.video_latent_num_frames(policy.get_num_frames(seconds)) for seconds in (5, 10, 15)}
+    learned = {policy.LOWRES_UPSCALE_ENV: "learned"}
+    off = {**learned, policy.CHROMA_RAMP_TRIM_ENV: "0"}
+    eros, passes = policy.EROS_MAX_V1_TURBO, (8, 896, 512, 3)
+    assert policy.chroma_ramp_trim(learned, eros, "image", frames[10], 1344, 768, passes)
+    assert policy.chroma_ramp_trim(
+        {**off, policy.CHROMA_RAMP_TRIM_ENV: "1"}, eros, "image", frames[10], 1344, 768, passes
+    )
+    for env, weights, kind, seconds, width, height, ran in (
+        (off, eros, "image", 10, 1344, 768, passes),
+        ({}, eros, "image", 10, 1344, 768, passes),  # not through the learned upscaler
+        (learned, policy.EROS_MAX_V1_TURBO_MYSTIC, "image", 10, 1344, 768, passes),
+        (learned, policy.EROS_MAX_BETA7_FIX1, "image", 10, 1344, 768, passes),
+        (learned, None, "image", 10, 1344, 768, passes),  # an adapter pipeline, the reference weights
+        (learned, eros, "text", 10, 1344, 768, passes),
+        (learned, eros, "last-frame", 10, 1344, 768, passes),
+        (learned, eros, "reference", 10, 1344, 768, passes),
+        (learned, eros, "media-reference", 10, 1344, 768, passes),
+        (learned, eros, "image", 5, 1344, 768, passes),
+        (learned, eros, "image", 15, 1344, 768, passes),
+        (learned, eros, "image", 10, 768, 1344, (8, 512, 896, 3)),
+        (learned, eros, "image", 10, 768, 768, (8, 512, 512, 3)),
+        (learned, eros, "image", 10, 1344, 768, None),  # one pass, or one of the two alone
+        (learned, eros, "image", 10, 1344, 768, (4, 896, 512, 3)),
+        (learned, eros, "image", 10, 1344, 768, (8, 896, 512, 2)),
+        (learned, eros, "image", 10, 1344, 768, (8, 672, 384, 3)),
+    ):
+        job = (env, weights, kind, frames[seconds], width, height, ran)
+        assert not policy.chroma_ramp_trim(*job), job

@@ -469,6 +469,47 @@ def vae_tile_overlap_32_jobs(env: Mapping[str, str], weights: str | None) -> lis
     return sorted({(video_latent_num_frames(get_num_frames(s)), height, width) for s, width, height, _ in cells})
 
 
+#: `MINIMAX_H3_CHROMA_RAMP_TRIM=0` leaves every clip's colour as decoded (the off switch of `CHROMA_RAMP_TRIM`). Any
+#: other value, or unset, lets `chroma_ramp_trim` pick per job.
+CHROMA_RAMP_TRIM_ENV = "MINIMAX_H3_CHROMA_RAMP_TRIM"
+
+#: The start-picture jobs whose decoded clip is held at the colour of its own frame 0 (`chroma_ramp.ChromaRampTrim`)
+#: unless the env says 0: per transformer file (header digest), each `(seconds, width, height, low-res forwards,
+#: low-res width, low-res height, refine forwards)`, a two-pass job through the learned upscaler. ErosMax's clip
+#: there gains colour over frames 1-8 and keeps it: from frame 2 to 120 its chroma magnitude sits 3% to 5% above
+#: frame 0's on a hedgehog clip and 1% above on a face, and within 0.8% of it once trimmed, the still-pixel flicker
+#: within 1% of the untrimmed clip's. No other length, size or recipe is measured.
+CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], ...]] = {
+    EROS_MAX_V1_TURBO: ((10, 1344, 768, 8, 896, 512, 3),),
+}
+#: The chroma gains at frame 8, lowest and the bound above, that `CHROMA_RAMP_TRIM` jobs are trimmed at. A clip that
+#: asks for less colour changes colour by itself over those frames (a cut, a light going on), and one from 0.990 up
+#: has no rise to take out: trimmed, a pan's later frames moved further from frame 0. Both stay as decoded.
+CHROMA_RAMP_TRIM_GAINS = (0.93, 0.990)
+
+
+def chroma_ramp_trim(
+    env: Mapping[str, str],
+    weights: str | None,
+    job_kind: str,
+    num_latent_frames: int,
+    width: int,
+    height: int,
+    passes: tuple[int, int, int, int] | None,
+) -> bool:
+    """Whether a job's decoded clip is held at the colour of its own frame 0: never when
+    `MINIMAX_H3_CHROMA_RAMP_TRIM` is 0, else for the start-picture jobs `CHROMA_RAMP_TRIM` lists for `weights`.
+    `job_kind` is `sol_ref_job_kind`'s; `passes` is the two passes that ran, as (low-res forwards, low-res width,
+    low-res height, refine forwards), None for any other job."""
+    if env.get(CHROMA_RAMP_TRIM_ENV) == "0" or job_kind != "image" or passes is None:
+        return False
+    if env.get(LOWRES_UPSCALE_ENV) != "learned":
+        return False
+    job = (num_latent_frames, width, height, *passes)
+    cells = CHROMA_RAMP_TRIM.get(weights, ())
+    return any((video_latent_num_frames(get_num_frames(s)), *cell) == job for s, *cell in cells)
+
+
 #: The fine-grid nodes a job's forwards step through on a file with PDD heads, where they are not the file's plan
 #: (`pdd_step_indices`: the trained partition, else the balanced subset): per transformer file (header digest),
 #: forwards -> nodes. Old Eros (`h3-10eros`, trained on 0 8 16 24 32) at 3 forwards keeps served's first and last
