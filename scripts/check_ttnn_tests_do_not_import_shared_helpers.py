@@ -6,7 +6,7 @@
 
 Import these from tt_py_test_utils_common. The models.common and models.perf paths are shims.
 ``from models import perf`` loads that same shim package.
-A common alias counts only in scopes that do not bind that name.
+A dotted name counts only where its root is bound to the models package or one of these shims.
 """
 
 import ast
@@ -53,7 +53,7 @@ class _Scope:
     def __init__(self, kind, parent):
         self.kind = kind
         self.parent = parent
-        self.imports = set()
+        self.modules = {}
         self.locals = set()
         self.globals = set()
         self.nonlocals = set()
@@ -72,31 +72,33 @@ def _target_names(node):
     return []
 
 
-def _attribute_name(node):
-    parts = []
+def _attribute_chain(node):
+    attrs = []
     current = node
     while isinstance(current, ast.Attribute):
-        parts.append(current.attr)
+        attrs.append(current.attr)
         current = current.value
     if not isinstance(current, ast.Name):
-        return None
-    parts.reverse()
-    return ".".join([current.id, *parts])
+        return None, ()
+    attrs.reverse()
+    return current.id, tuple(attrs)
 
 
-def _dotted_helper_use(node):
-    if not isinstance(node, ast.Attribute):
-        return None
-    name = _attribute_name(node)
-    if not name or not _is_forbidden(name):
-        return None
-    parent = _attribute_name(node.value)
-    if parent and _is_forbidden(parent):
-        return None
-    return f"use of {name}"
+def _is_tracked_module(module_path):
+    return module_path == "models" or module_path == "models.common" or _is_forbidden(module_path)
 
 
-def _resolves_to_common_import(scope, name):
+def _from_import_module(module, name):
+    if module == "models" and name in ("common", "perf"):
+        return f"models.{name}"
+    if module == "models.common" and name in _COMMON_HELPERS:
+        return f"models.common.{name}"
+    if module == "models.perf" or module.startswith("models.perf."):
+        return f"{module}.{name}"
+    return None
+
+
+def _resolve_module(scope, name):
     # A class body is not an enclosing scope for a function or comprehension.
     while scope is not None:
         if scope.kind != "module" and name in scope.globals:
@@ -109,16 +111,31 @@ def _resolves_to_common_import(scope, name):
                 parent = parent.parent
             scope = parent
             continue
-        if name in scope.imports:
-            return True
+        if name in scope.modules:
+            return scope.modules[name]
         if name in scope.locals:
-            return False
+            return None
         parent = scope.parent
         if scope.kind in ("function", "comp"):
             while parent is not None and parent.kind == "class":
                 parent = parent.parent
         scope = parent
-    return False
+    return None
+
+
+def _resolved_helper_use(node, scope):
+    root, attrs = _attribute_chain(node)
+    if root is None or not attrs:
+        return None
+    module = _resolve_module(scope, root)
+    if module is None:
+        return None
+    full = ".".join((module, *attrs))
+    if not _is_forbidden(full):
+        return None
+    if len(attrs) > 1 and _is_forbidden(".".join((module, *attrs[:-1]))):
+        return None
+    return "use of " + ".".join((root, *attrs))
 
 
 class _ScopeCollector(ast.NodeVisitor):
@@ -191,18 +208,27 @@ class _ScopeCollector(ast.NodeVisitor):
 
     def visit_Import(self, node):
         for alias in node.names:
-            if alias.name == "models.common" and alias.asname:
-                self.scope.imports.add(alias.asname)
+            if alias.asname:
+                bound = alias.asname
+                module_path = alias.name
             else:
-                self._bind_local(alias.asname or alias.name.split(".")[0])
+                bound = alias.name.split(".")[0]
+                module_path = bound
+            if _is_tracked_module(module_path):
+                self.scope.modules[bound] = module_path
+            else:
+                self._bind_local(bound)
 
     def visit_ImportFrom(self, node):
         for alias in node.names:
             if alias.name == "*":
                 continue
             bound = alias.asname or alias.name
-            if node.level == 0 and node.module == "models" and alias.name == "common":
-                self.scope.imports.add(bound)
+            module_path = None
+            if node.level == 0 and node.module:
+                module_path = _from_import_module(node.module, alias.name)
+            if module_path is not None:
+                self.scope.modules[bound] = module_path
             else:
                 self._bind_local(bound)
 
@@ -319,14 +345,7 @@ def _attribute_hits(tree):
     collector.visit(tree)
     found = []
     for node, scope in collector.attributes:
-        statement = _dotted_helper_use(node)
-        if (
-            statement is None
-            and isinstance(node.value, ast.Name)
-            and node.attr in _COMMON_HELPERS
-            and _resolves_to_common_import(scope, node.value.id)
-        ):
-            statement = f"use of {node.value.id}.{node.attr}"
+        statement = _resolved_helper_use(node, scope)
         if statement:
             found.append((node.lineno, statement))
     return found

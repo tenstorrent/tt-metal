@@ -147,6 +147,53 @@ def test_comprehension_target_shadows_the_import():
     assert found == []
 
 
+def test_package_alias_reaches_the_shim_and_a_shadowed_root_does_not():
+    assert (
+        statements(
+            """
+            import models as pkg
+
+            def load():
+                return pkg.common.tensor_utils
+            """
+        )
+        == ["use of pkg.common.tensor_utils"]
+    )
+    assert (
+        statements(
+            """
+            def inspect_fixture(models):
+                return models.common.tensor_utils
+            """
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+            import models
+
+            def inspect_fixture(models):
+                return models.common.tensor_utils
+            """
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+            def load():
+                import models as pkg
+                return pkg.perf.benchmarking_utils
+
+            def inspect_fixture(pkg):
+                return pkg.common.tensor_utils
+            """
+        )
+        == ["use of pkg.perf"]
+    )
+
+
 def test_parent_perf_import_and_dotted_helper_use_are_rejected():
     assert "from models import perf" in statements("from models import perf as perf_shims")
     assert statements("import models\nmodels.common.tensor_utils") == ["use of models.common.tensor_utils"]
