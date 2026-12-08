@@ -458,6 +458,41 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
 
 
 @pytest.mark.parametrize(
+    ("floor_rows", "flag", "rows", "pair"),
+    [
+        # Flash's 15 s first + last rung, 14208 rows a device, takes the pair measured there.
+        ((9728, 14208), None, 14208, (192, 512)),
+        ((9728, 14208), "1", 14208, (192, 512)),
+        ((9728, 14208), "0", 14208, (256, 512)),
+        # Its 10 s rung and every length off the floor keep the length-keyed pair.
+        ((9728, 14208), None, 9728, (256, 512)),
+        ((9728, 14208), None, 13952, (256, 512)),
+        ((9728, 14208), None, 15040, (256, 512)),
+        ((9728, 14208), None, 4736, (320, 384)),
+        # A model without floor rungs (every model but Flash) keeps its pair at 14208 rows too, whatever the flag says.
+        ((), None, 14208, (256, 512)),
+        ((), "1", 14208, (256, 512)),
+    ],
+)
+def test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there(monkeypatch, floor_rows, flag, rows, pair):
+    monkeypatch.delenv(ta.FLOOR_RUNG_SDPA_CHUNKS_FLAG, raising=False)
+    if flag is not None:
+        monkeypatch.setenv(ta.FLOOR_RUNG_SDPA_CHUNKS_FLAG, flag)
+    # Only the pair is under test: the config class of the build at hand may not take every argument of this tree.
+    monkeypatch.setattr(ta.ttnn, "SDPAProgramConfig", lambda **kwargs: SimpleNamespace(**kwargs))
+    attention = SimpleNamespace(
+        measured_sdpa_chunk_sizes=ta.MiniMaxH3Attention.measured_sdpa_chunk_sizes,
+        agmm_table_floor_rows=frozenset(floor_rows),
+        sdpa_worker_grid=(11, 10),
+        sdpa_matmul_fidelity=None,
+        _sdpa_program_configs={},
+    )
+    config = ta.MiniMaxH3Attention._sdpa_program_config(attention, rows, ring=True)
+    assert (config.q_chunk_size, config.k_chunk_size) == pair
+    assert set(ta.FLOOR_RUNG_SDPA_CHUNKS) <= {rung // 8 for rung in pf.FLASH_TABLE_FLOOR_RUNGS[("t2va", 4, 8)]}
+
+
+@pytest.mark.parametrize(
     ("cls", "flag", "added"),
     [
         (MiniMaxH3FlashPipeline, None, (77824, 113664)),

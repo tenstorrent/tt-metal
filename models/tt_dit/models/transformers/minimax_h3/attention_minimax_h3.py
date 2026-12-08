@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Collection
 
 import torch
@@ -40,6 +41,16 @@ DYNAMIC_RING_SDPA_CHUNKS: dict[tuple[int, int], dict[str, tuple[int, int]]] = {
     BLACKHOLE_COMPUTE_GRID: {"short": (320, 384), "long": (256, 512)},
     WORMHOLE_COMPUTE_GRID: {"short": (256, 512), "long": (256, 512)},
 }
+
+# Ring SDPA chunk pair at the per-device rows of a block-table floor rung (only Flash has such rungs), where the
+# length-keyed rule's pair deals the Q chunks unevenly to the SDPA cores. 14208 is Flash's 15 s first + last rung
+# (113664 tokens on a 4x8 Blackhole mesh): at Q 256 a head has 56 chunks, so of the 110 cores 14 take 8 chunks and
+# 96 take 7 and then wait for them; at Q 192 a head has 74, a core 10 or 9, and the busiest core 60 tile rows against
+# 64. The pair moves the chunk edges, so the clip's bytes change: add a rung only with its picture rows measured.
+# Read only with `dynamic_length` off (its pair is fixed at construction); FLOOR_RUNG_SDPA_CHUNKS_FLAG=0 turns the
+# table off, and so does the pipeline's TABLE_FLOOR_FLAG=0, which leaves no floor rungs.
+FLOOR_RUNG_SDPA_CHUNKS = {14208: (192, 512)}
+FLOOR_RUNG_SDPA_CHUNKS_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS"
 
 # The sparse op's smallest K piece. The piece grows with the rung so a shard never holds more than the 64 pieces the
 # op tracks.
@@ -508,6 +519,8 @@ class MiniMaxH3Attention(Module):
         if key not in self._sdpa_program_configs:
             tile = ttnn.TILE_SIZE
             measured = self.measured_sdpa_chunk_sizes.get(seq_local)
+            if seq_local in self.agmm_table_floor_rows and os.environ.get(FLOOR_RUNG_SDPA_CHUNKS_FLAG) != "0":
+                measured = FLOOR_RUNG_SDPA_CHUNKS.get(seq_local, measured)
             if measured is not None:
                 q_chunk, k_chunk = measured
             else:
