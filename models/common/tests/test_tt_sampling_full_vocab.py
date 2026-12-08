@@ -38,7 +38,14 @@ MAX_TOP_K = 32
 NOISE_SEED = 20261207
 Z_FAIL = 4.0
 PAD_VALUE = 100.0  # logit written into every padded vocab id: it must never be drawn
-MESHES = [1, (1, 2), (1, 4), (1, 8), (4, 8)]
+
+
+def _mesh(shape):
+    """mesh_device parameter with a readable id (1x1, 1x4, 4x8) for -k selection."""
+    return pytest.param(shape, id="1x1" if shape == 1 else f"{shape[0]}x{shape[1]}")
+
+
+MESHES = [_mesh(s) for s in (1, (1, 2), (1, 4), (1, 8), (4, 8))]
 # Vocabularies of Llama 2 / Mistral, Llama 3, Qwen 2-3, gpt-oss, Gemma 3
 VOCABS = [32000, 128256, 151936, 201088, 262144]
 FABRIC_DEVICE_PARAMS = [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}] if len(ttnn.get_device_ids()) > 1 else [{}]
@@ -275,7 +282,7 @@ def test_full_vocab_ids_padding_and_device_agreement(mesh_device, vocab_size):
         ttnn.deallocate(tt_logits)
 
 
-@pytest.mark.parametrize("mesh_device", [1, (1, 4), (1, 8)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4)), _mesh((1, 8))], indirect=True)
 @pytest.mark.parametrize("device_params", FABRIC_DEVICE_PARAMS, indirect=True)
 def test_full_vocab_greedy_rows_bit_exact(mesh_device):
     """A batch mixing greedy (temperature 0) and default rows takes the full-vocab path; greedy rows return the
@@ -387,7 +394,7 @@ def test_full_vocab_distribution(mesh_device, vocab_size, batch):
     assert not failures, f"statistical failures: {failures}"
 
 
-@pytest.mark.parametrize("mesh_device", [1, (1, 4)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4))], indirect=True)
 @pytest.mark.parametrize("device_params", TRACE_DEVICE_PARAMS, indirect=True)
 def test_full_vocab_noise_state_and_trace_replay(mesh_device):
     """The per-core seeds reach the device unchanged (uint32), every launch advances the device-side counter by
@@ -424,7 +431,7 @@ def test_full_vocab_noise_state_and_trace_replay(mesh_device):
     sg.reset_trace()
 
 
-@pytest.mark.parametrize("mesh_device", [1], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_mesh(1)], indirect=True)
 def test_full_vocab_routing(mesh_device):
     """Which batches take the full-vocab path, and that the switch is off by default."""
     vocab_size = 32000
@@ -459,7 +466,7 @@ def test_full_vocab_routing(mesh_device):
     assert not off.tt_sampling.full_vocab_sampling
 
 
-@pytest.mark.parametrize("mesh_device", [1, (1, 4), (1, 8)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4)), _mesh((1, 8))], indirect=True)
 @pytest.mark.parametrize("device_params", TRACE_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("vocab_size", [128256, 201088])
 def test_full_vocab_timing(mesh_device, vocab_size):
