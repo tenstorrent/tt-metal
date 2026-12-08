@@ -82,9 +82,7 @@ def launch(setup: tuple[Path, Path], *ttrun_args: str, prefix: tuple[str, ...] =
     return result.returncode, result.stdout + result.stderr
 
 
-def run_ranks(
-    setup: tuple[Path, Path], *ttrun_args: str, prefix: tuple[str, ...] = ()
-) -> tuple[list[set[int]], str]:
+def run_ranks(setup: tuple[Path, Path], *ttrun_args: str, prefix: tuple[str, ...] = ()) -> tuple[list[set[int]], str]:
     """Launch the probe through tt-run and return each rank's allowed CPUs, by rank, and tt-run's output."""
     returncode, output = launch(setup, *ttrun_args, prefix=prefix)
     assert returncode == 0, output[-6000:]
