@@ -76,10 +76,14 @@ inline void llk_math_eltwise_unary_sfpu_init() {
     }
 }
 
-// sfpu_op template parameter is unused, but kept for backwards compatibility
+// sfpu_op only selects the sigmoid / silu macro init; the op's own init is init_func.
 template <SfpuType sfpu_op, class F, class... ARGS>
 inline void llk_math_eltwise_unary_sfpu_init(F&& init_func, ARGS&&... args) {
     _llk_math_eltwise_sfpu_init_();
+    if constexpr (sfpu_op == SfpuType::sigmoid || sfpu_op == SfpuType::silu) {
+        // calculate_sigmoid / calculate_silu need the macro whatever init_func is; sigmoid_init does not program it.
+        sfpu::sigmoid_silu_macro_init();
+    }
     init_func(std::forward<ARGS>(args)...);
 }
 

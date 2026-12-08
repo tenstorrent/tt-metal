@@ -147,8 +147,8 @@ sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
     return result;
 }
 
-// Programs the SFPLOADMACRO sequence the sigmoid and silu group bodies use. Run by the bare
-// llk_math_eltwise_unary_sfpu_init<sigmoid|silu>(), the route sigmoid_tile_init/silu_tile_init take.
+// Programs the SFPLOADMACRO sequence the sigmoid and silu group bodies use. Run by both
+// llk_math_eltwise_unary_sfpu_init<sigmoid|silu> overloads; sigmoid_tile_init/silu_tile_init take the bare one.
 inline void sigmoid_silu_macro_init() {
 #ifndef DISABLE_SFPLOADMACRO
     // Template 4 = EXP (VC = VD), template 5 = MAD -1*x+0 (VB = VD, bit 7 of the slot byte).
@@ -179,6 +179,7 @@ inline void sigmoid_init() {
     }
 }
 
+// Needs llk_math_eltwise_unary_sfpu_init<sigmoid> (either overload) for macro seq 0; sigmoid_init does not set it.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_sigmoid() {
     _calculate_sigmoid_<ITERATIONS>();

@@ -128,6 +128,7 @@ inline void _calculate_silu_() {
 #endif
 }
 
+// Needs llk_math_eltwise_unary_sfpu_init<silu> (either overload) for macro seq 0.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_silu() {
     _calculate_silu_<ITERATIONS>();
