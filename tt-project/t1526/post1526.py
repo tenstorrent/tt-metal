@@ -27,7 +27,7 @@ PAIRS = [  # request, head label, base label
     ("ex4s-n362-f6-e-s44", "flashon-u15", "flashon-b15", "15 s first + last"),
     ("ex4s-n243-f6-e-s44", "flashon-u10", "flashon-b10", "10 s first + last"),
     ("mos-n243-f6-t-s44", "flashon-u10", "flashon-b10", "10 s text"),
-    ("mos-n124-f6-t-s44", "flashon-u10", "flashon-b10", "5 s text"),
+    ("mos-n124-f6-t-s44", "flashon-u5", "flashon-b5", "5 s text"),  # alone in its process
     ("mos-n362-f6-t-s44", "flashoff-mo", "flashon-b15", "15 s text: the OFF arm of the head against the base"),
 ]
 
