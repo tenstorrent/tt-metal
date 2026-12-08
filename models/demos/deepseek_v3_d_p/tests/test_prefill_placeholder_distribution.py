@@ -18,6 +18,7 @@ import pytest
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import _supports_high_bw_all_gather
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
 
 CHUNK = 2560  # a 4x4 stage's chunk: 640 rows a chip
@@ -47,8 +48,7 @@ def test_downstream_placeholder_is_distributed_over_both_mesh_axes(mesh_device, 
 
     rows, width = forward_chunks * CHUNK // mesh_shape[0], GLM53Config.EMB_SIZE // mesh_shape[1]
     assert tuple(placeholder.shape) == (1, 1, rows, width)
-    topology = placeholder.tensor_topology()
-    # One distribution entry and one placement per mesh axis: a gather on mesh axis 1 (TP) is representable.
-    assert tuple(topology.distribution_shape()) == mesh_shape
-    assert len(tuple(topology.placements())) == len(mesh_shape)
+    # The norm's own selector decides the gather; the distribution shape is asserted for the diagnostic on failure.
+    assert tuple(placeholder.tensor_topology().distribution_shape()) == mesh_shape
+    assert _supports_high_bw_all_gather(placeholder, config.tp_axis)
     ttnn.deallocate(placeholder)
