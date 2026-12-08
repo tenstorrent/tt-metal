@@ -17,8 +17,10 @@
 yyz2-d35u08 (ledger entries 7948, 8000 from task 1452; 8146 from this task, ends 2026-12-21):
 - VERIFIED by task 1452: $T/tt-metal-74d30a3909cd (ltx-rt 74d30a3909cd source with blx04's built files), $T/venv,
   $T/models/minimax-h3 (base parts), ErosMax v1.0 low-step weights and the learned upscaler, $T/cache/{jit,dit}.
-- STARTED at about 20:13 PST by run 5397 (start-d35u08.sh in /home/smarton/fasth3/data/t1467/stage), END NOT SEEN
-  because the route dropped: $T/models/flash/{fl2va_bf16,ref2va_bf16} (HyperFlow Flash from public Hugging Face
+- PACKED on blx04 at 20:19:48 PST by run 5397 (/home/smarton/fasth3/data/t1467/stage with start-d35u08.sh), in the
+  same minute the route dropped: WHETHER THE SEND REACHED THE BOX IS NOT KNOWN. Treat all of this as not there until
+  the markers are read; if they are missing, send the stage folder again (tar over ssh into $T, then
+  `bash -s < start-d35u08.sh`), which starts the port and both downloads on the box's CPUs: $T/models/flash/{fl2va_bf16,ref2va_bf16} (HyperFlow Flash from public Hugging Face
   VideoRebirthAI/hyperflow-h3-flash by curl, no token, sha256 against $T/in/SHA256SUMS.flash; markers
   $T/DONE-flash-fl2va_bf16 and $T/DONE-flash-ref2va_bf16; log $T/hf-flash.log), and the port's Python tree
   $T/tree-ddc859a8060c (8 files of branch t1463-land at ddc859a8060c, the head after its 19:56 PST fix, laid over the
@@ -30,7 +32,8 @@ yyz2-d35u08 (ledger entries 7948, 8000 from task 1452; 8146 from this task, ends
   no built files of its own on the box. Local copy on blx04: /home/smarton/fasth3/data/t1445/tree-4bf18ea1f153.
 yyz2-d26u02 (ledger entry 8128, ends 2026-12-21):
 - Base lane folder sent 19:46 PST (send1467b of run 5397, exit 0): tree 74d30a3909cd with built files, sfpi, venv,
-  MiniMax-H3 base parts. Flash weights, port tree, markers there: NOT CHECKED after the send.
+  MiniMax-H3 base parts. Flash weights, port tree (the local stage held port 5335e68f5e7e at 19:50 PST, the older
+  head), markers there: NOT CHECKED after the send.
 
 ## The broker call and the job line
 On the box the job is queued as (run1467.sh does this):
