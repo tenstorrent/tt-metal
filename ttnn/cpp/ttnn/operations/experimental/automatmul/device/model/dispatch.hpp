@@ -7,8 +7,9 @@
 // per destination rectangle, a launch message (and the binaries when not resident) per kernel-group rectangle; each
 // replay adds the reset handshake and its first program's dispatch with binaries. Port of _cost2d.dispatch_cyc /
 // replay_cyc / dispatch_rects_2d / dispatch_terms_2d, _mode1d.dispatch_rects / dispatch_terms and
-// _cost_bands.dispatch_terms_bands. Only the 1D price uses one (max(period, in-replay dispatch)); the others are
-// reported terms (the planner prices the model-like context).
+// _cost_bands.dispatch_terms_bands. FLR (DESIGN.md 2.27): the 1D and 2D prices use the dispatch with binaries as the
+// period's floor (max(period, disp_bin): a model's trace re-sends a program's binaries every call); E is reported only
+// (the planner prices the model-like context).
 
 #pragma once
 

@@ -903,8 +903,11 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
 # negligible per call, and a call measured among other ops (6 other programs per cycle, binaries re-sent every cycle)
 # costs its in-replay period P + 0..0.5 us at every mode and M (fp_model/trc/out/c1). So the planner prices the
 # model-like context: no replay share in t_us; the contract's 10-call protocol adds E / TRACE_CALLS, reported as
-# terms["replay10"]. The in-replay dispatch (cached binaries) is the period's floor when the span is shorter (a program
-# repeated back to back cannot launch faster than its dispatcher writes it): terms["disp"].
+# terms["replay10"]. FLR (2026-12-08): the period's floor is the dispatch WITH binaries, terms["disp_bin"]: in a model's
+# trace a program's binaries are not resident (the 69 KB kernel-config ring holds a few programs; a layer has more), so
+# each call's dispatch re-sends them, serially on dispatch_d, while the previous program runs; next to programs of its
+# own length a call cannot start faster than its dispatcher writes it (was terms["disp"], cached binaries: the 10-call
+# protocol's in-replay context). Binds for 1D rows below ~14.5 us, near ~7.2 us at 1.35 GHz (DESIGN.md 2.27 FLR).
 TRACE_CALLS = 10
 
 
@@ -972,7 +975,7 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, segs=None, f_lo=
     def run(f):
         span, tm = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc)
         tm.update(dispatch_terms(cfg, Nt, w_tb, segs, f))
-        return max(C2.period(span, tm["cores"]), tm.get("disp", 0.0)), tm
+        return max(C2.period(span, tm["cores"]), tm.get("disp_bin", 0.0)), tm  # FLR: the floor is the dispatch with binaries
 
     d16 = bool(cfg.get("dst16"))  # ISR-7: a bf16 Dst's own contour (_cost2d.clock)
     f, T, tm = C2.solve_clock(run, lambda T, tm, f: C2.clock(dtype, fid, tm["busy"] / (T * 1e3), d16), f_lo=f_lo)
@@ -1015,7 +1018,7 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs):
     osc = cfg.get("oscale", 1.0)
     w, door_cyc = out_writer(Mt, Nt, sh * sw * osc, osc, dout, n, cfg, segs, w_tb, f)
     span = max(comp, s0 + blk, s1 + blk, (nb - 1) * blk + max(nsub * w, door_cyc) / fk)
-    return max(C2.period(span, n), dispatch_terms(cfg, Nt, w_tb, segs, f).get("disp", 0.0))
+    return max(C2.period(span, n), dispatch_terms(cfg, Nt, w_tb, segs, f).get("disp_bin", 0.0))
 
 
 TIE = 5e-4

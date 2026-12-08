@@ -66,7 +66,8 @@ shape of `fp_model/vstt/*.jsonl`, so `vstt_an.py` / `cmp67.py` read them; `vs_re
    binaries: automatmul 4.5 k cycles median, tt-metal's runC winners 9.9 k), so the 10-call time is P + E / 10, P = the
    in-replay period. A model's trace holds hundreds of different ops per replay; measured among other ops (other
    automatmul programs whose binaries evict each other, tt-metal matmuls, ttnn.add), a call costs P within +-0.3 us,
-   never E / 10 (§2.18 TRC). **The planner prices P (the model-like context).** Release reports give both: the 10-call
+   never E / 10 (§2.18 TRC). **The planner prices P (the model-like context)**, floored at the program's dispatch with
+   binaries (§2.27 FLR: a model's trace re-sends them every call; the ranking stays P, not P + E / 10). Release reports give both: the 10-call
    ratio as before, and the P ratio from the same plan timed as a 10- and a 40-call trace (P = (40 u40 - 10 u10) / 30);
    on the 125 release pairs of TRC's run the geomean moves 0.836 -> 0.847 and no verdict changes. Adding the 40-call
    timing to `vs_strong.py` is MAIN's (§4 TRC-4).
@@ -418,6 +419,9 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
   cycles, 1D near / 2D 6.3 k, 1D rows 11.1 k (`_cost2d.dispatch_cyc`). Each trace replay pays its first program's whole
   dispatch with binaries + a reset handshake serially (E, `_cost2d.replay_cyc`: BANDS 4.5 k, 1D 11-21 k): once per
   replay, so a model's trace does not see it per call; the contract's 10-call protocol carries E / 10.
+  **FLR (§2.27):** in a model's trace the binaries are re-sent every call, so the 1D / 2D period's floor is the dispatch
+  WITH binaries (`disp_bin`: 1D near 9.7 k, rows 17.6-19.6 k, 2D four groups 9.7 k cycles); rows next to dispatch-bound
+  ops measured 31 us per call (P 13.1).
 
 ## 2. Design decisions
 
@@ -4318,7 +4322,8 @@ before landing. [M unless marked]
     terms) and `_cost_bands.dispatch_terms_bands` (not wired: `_bands.plan` is BSM4's) report `disp` (in-replay
     dispatch), `disp_bin` (with binaries) and `replay10` (E / 10 for contract comparisons). 1D's period gains the
     in-replay dispatch as its floor (`max(C2.period, disp)`, a program repeated back to back cannot launch faster than
-    its dispatcher writes it; binds only below ~4.7 us near / 8.2 us rows); 2D keeps C2.period's FLOOR, BANDS its
+    its dispatcher writes it; binds only below ~4.7 us near / 8.2 us rows; **FLR (§2.27) replaced it by `disp_bin`,
+    the dispatch with binaries, in 1D and 2D**); 2D keeps C2.period's FLOOR, BANDS its
     launch_floor (both the same mechanism, measured).
   - **Mode picks** (offline, p03t08 geometry, rc7b M = 33-512, `n15/pd.py`, `trc/pd_start_cand.txt`): 23 of 200 change,
     all back to the pre-N16 1D picks at M = 64-128 (gdn_out M=64 DRAM / L1, bf16_hifi2 M=128 DRAM / L1, qkv4k M=64 / 128
@@ -5632,6 +5637,52 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   49 with one case per process. The probe equals the tt-smi decode on all 4 dies (no fallback). CMP (73 cells)
   matches INT's job A on every cell within 0.3 %.
 
+### 2.27 The period's floor is the dispatch with binaries (FLR, 2026-12-08)
+
+- **Decision.** A 1D or 2D program's price is `max(period, disp_bin)`. `disp_bin` is the program's launch as dispatch_d
+  writes it with its binaries (`_cost2d.dispatch_cyc(n_cfg, n_kg, True)`, §1.10 / §2.18 TRC). It was `disp`, the same
+  launch with the binaries resident. The ranking stays P, the model-like context of §0.1 item 8, not P + E / 10. BANDS
+  is unchanged: its one-rectangle `disp_bin` (3.07 k cycles, 2.3 us at 1.35 GHz) is below every BANDS price.
+- **Mechanism.** A model's trace holds more programs per layer than the 69 KB kernel-config ring holds binaries
+  (SimpleTraceAllocator re-sends a program's binaries whenever its region was evicted), so in a model every call's
+  dispatch carries its binaries. dispatch_d writes one program at a time while the previous one runs. Next to
+  programs of its own length, a call cannot start before its own dispatch with binaries is written. TRC's c1 contexts
+  (§2.18) had P 18-60 us, above every `disp_bin`, so "a call costs P" held there. A 1D program with many kernel-group
+  rectangles and a short P breaks it: rows placement has 8-9 rectangles, and its `disp_bin` is 19.6 k cycles = 14.5 us
+  at 1.35 GHz.
+- **Measured (job F 263058, qb2-120-p01t06 die 0, hrv 3d2e1ea288e, `fp_model/nat/r4/hrvq/scripts/trc_tra.py`).**
+  - **Case and method:** tra_m32 (32 x 2048 x 2048 bf8 HiFi2, activation [K, M], transpose_a) on a prepare_weight
+    strip weight, with 1D placement forced through AMM_1D_PLACE. Each A was measured alone (10 / 40-call split) and by
+    its marginal cost among 6 tt-metal programs with distinct binaries, ABBA, fresh processes.
+  - **Contexts:** ttev (32 x 2048 x 256j, long neighbours: cycle 187 us) and short (32 x 256 x 256j, dispatch-bound:
+    cycle 41.9 us).
+
+  | A | alone: P / E | sustained, 10 calls | ttev marginal | short marginal |
+  |---|---|---|---|---|
+  | near, pcn2 ibw8, 4 rectangles | 12.72 / 7.55 | 13.47 | 12.69-12.72 | 5.36 |
+  | rows, pcn2 ibw16, 9 rectangles | 13.07 / 14.94 | 14.56 | 13.28-13.30 | 31.1 |
+  | tt 1d_in0 g11x4 ibw8 pcn2 | 13.71-13.85 / 8.4-9.8 | 14.69 | 13.66-13.86 | 7.43-7.49 |
+
+  - **Long neighbours:** every A costs about its P; rows pays +0.2 us.
+  - **Dispatch-bound neighbours:**
+    - rows costs 31 us per call. That is about its `disp_bin` (14.5) plus its own run (13). The arithmetic suggests
+      the next op's dispatch did not overlap rows' run; this was not profiled.
+    - near costs 5.4 us: it runs under the other ops' dispatch.
+  - The floor ranks the pair as both contexts and the 10-call protocol do (near < rows < tt). It under-states rows in
+    the dispatch-bound context (14.5 vs 31), a neighbour-dependent cost no per-program price carries; §4 FLR-1.
+  - TRC's E is right for these programs: rows 21.0 k cycles priced (15.6 us) vs 14.9-15.2 measured on QB2 and on
+    Galaxy (ISR-7 261815); near 11.1 k (8.2 us) vs 7.5.
+- **What moved.** Nothing in the parity set: 1434 signatures, on the QB2 grid and on the Galaxy grid (75 W, WLAT),
+  same picks and same prices. Nothing in NAT-4's 70 C++-only cells on p01t06 die 0 or the Galaxy grid. The one move is
+  tra_m32 on a prepare_weight strip weight on the Galaxy grid (12 wide): rows pcn2 ibw16 (13.16 + floor 14.6) -> near
+  pcn1 ibw16 (13.30). The QB2 dies already picked near pcn2 ibw8 (12.97-13.00).
+  - **Galaxy, ISR-7 261815 (a09u20):** rows measured P 13.03, E 15.1-15.2, 10-call 14.55, which is 1.031 vs tt's
+    1d_in0 g12x3 at 14.10-14.17. near's prediction is 13.30 + E / 10 (0.75-0.82): a tie with tt, to be measured in the
+    hrv Galaxy pass. The il read-model fix may open a better strips candidate.
+- **Parity.** _pyref `_mode1d.estimate` / `lower_bound` and `_cost2d.estimate` (both run() returns) match C++
+  `cost1d::estimate` / `lower_bound` and `cost2d::estimate`. The parity runs are fp_model/hrv/parity with the base, d16
+  and Galaxy sets.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -6470,7 +6521,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **TRC-3: dispatch-bound runs.** A call's dispatch hides behind the previous program only when that program runs
   longer; ttnn.add 32 x 5120 is dispatch-bound alone (7.1 k cycles of dispatch, 4.5 k of them unique per-core RTAs). A
   model with runs of short ops would see each op's dispatch with binaries (`disp_bin`: BANDS 3.1 k, 1D near 9.7 k, rows
-  17.6 k cycles). Not priced (the neighbours are unknown); 1D's period floor uses the cached dispatch.
+  17.6 k cycles). Not priced (the neighbours are unknown). Since FLR (§2.27) the 1D / 2D period's floor is `disp_bin`
+  (the program's own dispatch with binaries), not the cached dispatch.
+- **FLR-1: the dispatch-bound context costs more than the floor.** tra_m32 1D rows among six short tt-metal ops costs
+  31 us per call (about its `disp_bin` 14.5 + its run 13; the non-overlap is inferred, not profiled); near costs 5.4 (it
+  runs under the other ops' dispatch). The price is per program; the neighbours decide the rest. A model-level dispatch
+  schedule (sum of dispatches vs sum of runs per layer) would carry it.
 - **TRC-4 (for MAIN): the contract's model-like number.** Add the 40-call timing to `vs_strong.py` (P = (40 u40 - 10
   u10) / 30 per side) and report the P ratio beside the 10-call one (§0.1 item 8).
 - **TRC-5 (for BSM4): wire `_cost_bands.dispatch_terms_bands(pl, f)` into the BANDS plan terms** (`_bands.plan` builds

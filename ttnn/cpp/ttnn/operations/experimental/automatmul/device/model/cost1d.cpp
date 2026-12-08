@@ -1282,7 +1282,7 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
     auto run = [&](double f) {
         auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc);
         tm.disp = dispatch_terms(cfg, Nt, w_tb, segs, f);
-        const double per = cost2d::period(span, tm.cores), d = tm.disp ? tm.disp->disp : 0.0;
+        const double per = cost2d::period(span, tm.cores), d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
         return std::make_pair(d > per ? d : per, tm);
     };
     auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
@@ -1334,7 +1334,7 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
                                   double(nb - 1) * blk + std::max(double(nsub) * w, door_cyc) / fk});
     const double per = cost2d::period(span, uint32_t(n));
     const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
-    const double d = dt ? dt->disp : 0.0;
+    const double d = dt ? dt->disp_bin : 0.0;  // FLR
     return d > per ? d : per;
 }
 

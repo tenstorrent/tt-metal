@@ -1558,6 +1558,9 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, f_lo=None, act_c
         return min(cfg.get("atb", 2048) * f / c_pg_dram(nby), agg / max(1.0, n0s * nby * rho))
 
     warm = [1.0]  # the duty found at the previous clock of this solve
+    n_cfg_, n_kg_ = dispatch_rects_2d(Mt, Nt, cfg)
+    # FLR (DESIGN.md 2.27): the period's floor is the launch's dispatch with binaries (a model's trace re-sends them)
+    disp_bin = lambda f: dispatch_cyc(n_cfg_, n_kg_, True) / (f * 1e3)
 
     def run(f):
         rho = 1.0
@@ -1578,7 +1581,7 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, f_lo=None, act_c
                 rho = r
                 span, tm = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, rho, act_cyc)
             warm[0] = rho
-            return period(span, tm["cores"]), tm
+            return max(period(span, tm["cores"]), disp_bin(f)), tm
         span, tm = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, rho, act_cyc)
         if din:
             for _ in range(4):
@@ -1589,15 +1592,15 @@ def estimate(Mt, Kt, Nt, dtype, fid, cfg, io="dram", w_tb=None, f_lo=None, act_c
                 if r0(f, new) != r0(f, rho):  # same rate: the same simulation
                     span, tm = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, new, act_cyc)
                 rho = new
-        return period(span, tm["cores"]), tm
+        return max(period(span, tm["cores"]), disp_bin(f)), tm
 
     if f_at is not None:
         T, tm = run(f_at)
-        tm.update(dispatch_terms_2d(Mt, Nt, cfg, f_at))  # TRC: reported, not priced (model-like context)
+        tm.update(dispatch_terms_2d(Mt, Nt, cfg, f_at))  # TRC: reported (disp_bin: the period's floor, FLR)
         return T, tm
     d16 = bool(cfg.get("dst16"))  # ISR-7: a bf16 Dst's own contour
     f, T, tm = solve_clock(run, lambda T, tm, f: clock(dtype, fid, tm["busy"] / (T * 1e3), d16), f_lo=f_lo)
-    tm.update(dispatch_terms_2d(Mt, Nt, cfg, f))  # TRC: reported, not priced (model-like context)
+    tm.update(dispatch_terms_2d(Mt, Nt, cfg, f))  # TRC: reported (disp_bin: the period's floor, FLR)
     return T, tm
 
 

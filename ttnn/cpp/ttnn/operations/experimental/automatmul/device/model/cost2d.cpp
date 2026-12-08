@@ -956,6 +956,10 @@ std::pair<double, Terms> estimate(
         return std::min(C::LINK_B_CLK * f, agg / (1.0 + double(n0s * nby - 1) * std::min(1.0, rho)));
     };
     double warm = 1.0;
+    // FLR (DESIGN.md 2.27): the period's floor is the launch's dispatch with binaries (a model's trace re-sends them)
+    const auto [n_cfg_, n_kg_] = dispatch_rects_2d(Mt, Nt, cfg);
+    const double bin_cyc = dispatch::dispatch_cyc(n_cfg_, n_kg_, true);
+    auto per = [&](double span, uint32_t cores, double f) { return std::max(period(span, cores), bin_cyc / (f * 1e3)); };
     auto run = [&](double f) {
         double rho = 1.0;
         if (din) {  // IN0_CONC
@@ -974,19 +978,19 @@ std::pair<double, Terms> estimate(
                 std::tie(span, tm) = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, rho, act_cyc);
             }
             warm = rho;
-            return std::make_pair(period(span, tm.cores), tm);
+            return std::make_pair(per(span, tm.cores, f), tm);
         }
         auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, rho, act_cyc);
-        return std::make_pair(period(span, tm.cores), tm);
+        return std::make_pair(per(span, tm.cores, f), tm);
     };
     if (f_at) {
         auto r = run(*f_at);
-        r.second.disp = dispatch_terms_2d(Mt, Nt, cfg, *f_at);  // TRC: reported, not priced
+        r.second.disp = dispatch_terms_2d(Mt, Nt, cfg, *f_at);  // TRC: reported (disp_bin: the period's floor, FLR)
         return r;
     }
     auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
     auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
-    r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);  // TRC: reported, not priced
+    r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);  // TRC: reported (disp_bin: the period's floor, FLR)
     return {r.T, r.state};
 }
 
