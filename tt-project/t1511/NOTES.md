@@ -130,3 +130,16 @@ from tests.scripts.common import ..." (an LTX file, the same line is in 59c3debd
 models/ file is staged). I did not skip the hook and did not edit the LTX file (LTX stop). The change is in the worktree
 (4 files modified) and saved as tt-project/t1511/host-switch.patch (`git apply` on 59c3debd2a7d). Where "code commit" is
 written above, read: this patch. The coordinator decides how commits under models/ pass this hook.
+
+### State at the hand-off of run 5632 (10:32 EST) — this replaces the two sections above where they differ
+- Code commit 38050129ed12: the 3 C++ files of the switch (sdpa_config.hpp, transformer_nanobind.cpp,
+  ring_joint_sdpa_program_factory.cpp). The hook only runs when a models/*.py file is staged, so this commit passed.
+- Not committed: the Python switch in attention_minimax_h3.py (modified in the worktree; host-switch.patch now holds
+  only this file, `git apply` on 38050129ed12). Its commit hits the hook above; needed only for the landing commit
+  (device runs take the worktree's Python over the build).
+- Tree build of 38050129ed12 started detached at 10:31 EST: `fasth3-build --tree 38050129ed12`, 8 jobs, nice 19;
+  log and rc: /home/smarton/fasth3/tt-metal/tt-project/state/runs/5632/build1511.{log,rc};
+  result /home/smarton/fasth3/data/builds/38050129ed12 (last log line `BUILD <path> key=... built`).
+- Next: when the build is there, (1) one Flash dense 10 s run on it with the switch off, clip hash equal to task 1488's
+  (run1511.sh compares it; point its tree at the new build as prep1511.sh does); (2) the kernel body under
+  `#ifdef SDPA_LAZY_RESCALE` in compute_streaming.hpp; then the steps of "Exact next step" above.
