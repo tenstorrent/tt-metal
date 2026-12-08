@@ -11,6 +11,7 @@
 #          ff<k>  Dn + MINIMAX_H3_FF_UP_MM_FIDELITY=lofi  (arm F)
 #          dd<k>  task 1474's plain dense D;  dl<k>  D + MINIMAX_H3_SDPA_MM_FIDELITY=lofi
 #          pr<k>  Dn under the streaming profiler (own kernel cache jit_prof, ops CSV, teardown watch)
+#                 the clip stops when the audio section starts; host FIFOs of 32 MiB keep the mesh close under about 130 s
 #   plan   the driver's tokens, comma separated (tt-project/t1474/PLAN10.txt), e.g. wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44
 # T1205_COLLECT=1: CPU only, pytest --collect-only of the driver in the tree copy (the start proof before a submit).
 # Blocks run in the order given; a block whose clips are all on disk is skipped by the driver in seconds (resume).
@@ -45,7 +46,8 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
   MINIMAX_H3_ADALN_MIXED_TILES TT_DIT_SPLIT_LOAD TT_DIT_HOST_WEIGHT_CACHE TT_DIT_WARM_BUILD_ONLY H3_VAE_ENCODER_BF16 \
   MINIMAX_H3_DRAM_PROBE MINIMAX_H3_ALLOW_DOWNLOAD T1474_VSA T1474_LADDER T1205_FIRST T1205_OPT \
   TT_METAL_STREAMING_PROFILER TT_METAL_STREAMING_PROFILER_OPS_CSV TT_METAL_STREAMING_PROFILER_ZONE_CSV \
-  TT_METAL_STREAMING_PROFILER_TRACY TTNN_OP_PROFILER TRACY_PORT TT_METAL_DEVICE_PROFILER
+  TT_METAL_STREAMING_PROFILER_TRACY TTNN_OP_PROFILER TRACY_PORT TT_METAL_DEVICE_PROFILER TT_METAL_STREAMING_PROFILER_FIFO_MB \
+  TT_METAL_STREAMING_PROFILER_DRAM_MB TT_METAL_STREAMING_PROFILER_SYNC_EVENTS T1491_PROF_STOP
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache MINIMAX_H3_FLASH_PATH=/home/smarton/fasth3/data/flash
 DRIVER=$D/drive_flash1491.py
@@ -76,7 +78,8 @@ arm() {  # the load-time switches of a label, exported (called inside a block's 
   dd[0-9]*) ;;
   dl[0-9]*) export MINIMAX_H3_SDPA_MM_FIDELITY=lofi ;;
   pr[0-9]*) export T1474_LADDER=fit512 MINIMAX_H3_AGMM_TABLE_FLOOR=1 TT_METAL_CACHE=$Q/jit_prof TT_METAL_STREAMING_PROFILER=1 \
-      TT_METAL_STREAMING_PROFILER_OPS_CSV=$Q/out/$1/ops.${T1205_JOB:-nojob}.csv T1491_PROF=$D/prof1491.py ;;
+      TT_METAL_STREAMING_PROFILER_OPS_CSV=$Q/out/$1/ops.${T1205_JOB:-nojob}.csv T1491_PROF=$D/prof1491.py \
+      TT_METAL_STREAMING_PROFILER_FIFO_MB=32 ;;  # 288 host FIFOs: the close decodes at most 7/8 of them, about 4 s per MiB
   *) return 2 ;;
   esac
   [ -d "$TT_METAL_CACHE" ] || return 3

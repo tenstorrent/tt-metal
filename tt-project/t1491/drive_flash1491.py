@@ -60,6 +60,7 @@ if os.environ.get("T1491_PROF"):
     _ps.loader.exec_module(PROF)
     PROF.install()
 PROF_NEED = float(os.environ.get("T1491_PROF_NEED", "350"))  # s left to start a further profiled clip (clip + CSV write)
+PROF_STOP = os.environ.get("T1491_PROF_STOP", "audio")  # a profiled clip ends when this section starts (after the last forward)
 
 ROOT = Path(os.environ["T1205_ROOT"])
 DEADLINE = float(os.environ["T1205_DEADLINE"])
@@ -272,6 +273,10 @@ def _render(pipeline, c, req, image, first, last):
             PROF.mark(name, rec)
         with open(ROOT / "progress.jsonl", "a") as f:
             f.write(json.dumps(rec) + "\n")
+        if PROF and kind == "SectionStart" and rec.get("name") == PROF_STOP:
+            # every op after the forwards only adds frames the ops-csv consumer must decode at mesh close (job 022: the
+            # close was cut after 155 s with no CSV, and the broker then reset the box)
+            raise PROF.Stop
 
     pics = {} if mode == "t" else {"image": image} if mode == "a" else {"image": image, "last_image": last}
     steps_kw = {} if c["hyper"] else {"num_inference_steps": forwards + 1}  # the adapter runs its own grid
