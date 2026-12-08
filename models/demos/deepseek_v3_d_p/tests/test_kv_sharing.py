@@ -83,6 +83,12 @@ def test_ml4_boundary_kv_source(boundary, crossing):
             [(False, True), (True, False)],
             id="source-not-last-of-its-stage",
         ),
+        pytest.param(
+            [36, 36],
+            # One Galaxy's two tray halves: 0-35(source last) 36-71(every consumer)
+            [(False, True), (True, False)],
+            id="one-galaxy-2x36",
+        ),
         pytest.param([72], [(False, False)], id="undivided"),
         pytest.param(
             [36, 4, 32],

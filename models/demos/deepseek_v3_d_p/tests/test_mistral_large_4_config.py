@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
+from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_capacity import DramBanks
 from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
@@ -38,6 +39,8 @@ MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_la
 NUM_STAGES = 8  # SC4: four Galaxies, two 4x4 stages each
 BLACKHOLE_DRAM_BANKS = 8
 MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
+# A Blackhole chip's DRAM as the runner's mesh (256 MiB trace region) reports it (I4, capacity-moe-forward-*.json).
+BLACKHOLE_DRAM = DramBanks(BLACKHOLE_DRAM_BANKS, 4_238_786_944)
 
 KV_CONSUMER_LAYERS = [39, 43, 47, 51, 55, 59, 63, 67, 71]
 # Layers that reuse the previous full layer's top-k; every other layer runs its own indexer.
@@ -243,47 +246,38 @@ def test_manifest_window_is_the_smallest_that_holds_the_model_limit():
     assert window - 20480 < MistralLarge4Config.MAX_POSITION_EMBEDDINGS <= window
 
 
-def test_default_split_is_eight_stages_of_nine_layers_and_each_binds(monkeypatch):
-    monkeypatch.delenv("PREFILL_PP_LAYER_COUNTS", raising=False)
-    adapter = get_adapter("mistral_large_4")
-    split = compute_layer_split(MistralLarge4Config.NUM_LAYERS, NUM_STAGES, adapter.layer_split_boundaries(72))
-    assert split == [(0, 9), (9, 9), (18, 9), (27, 9), (36, 9), (45, 9), (54, 9), (63, 9)]
-    for first, count in split:
-        adapter.check_binding(_params(first, count), BLACKHOLE_DRAM_BANKS)
-    # Stages that start on a shared indexer layer take the previous stage's top-k indices.
-    indexer_types = MistralLarge4Config.indexer_types()
-    assert [first for first, _ in split if indexer_types[first] == "shared"] == [18, 45, 54]
-    assert adapter.passes_indexer_indices
-
-
 @pytest.mark.parametrize(
     "overrides, message",
     [
-        pytest.param(dict(mesh_shape=(4, 5)), "hidden size 6144 does not divide over tp=5", id="hidden-over-tp5"),
-        pytest.param(dict(mesh_shape=(4, 3)), "attention heads 64 does not divide over tp=3", id="heads-over-tp3"),
-        pytest.param(dict(mesh_shape=(6, 4)), "128 routed experts do not divide over 24 chips", id="experts-over-24"),
+        # Only the 4x4 tray half with SP on the line (axis 0) and TP on the ring.
+        pytest.param(dict(mesh_shape=(8, 4)), "runs on 4x4 tray-half stages", id="8x4"),
+        pytest.param(dict(mesh_shape=(2, 8)), "runs on 4x4 tray-half stages", id="2x8"),
+        pytest.param(dict(mesh_shape=(6, 4)), "runs on 4x4 tray-half stages", id="6x4"),
+        pytest.param(
+            dict(sp_axis=1, tp_axis=0), "with SP on mesh axis 0 and TP on the ring \\(axis 1\\)", id="sp-on-ring"
+        ),
         pytest.param(dict(chunk_size=2500), "chunk_size 2500 is not a multiple of sp \\* tp \\* 32 = 512", id="chunk"),
         pytest.param(
             dict(max_seq_len=1048576), "max_seq_len 1048576 is not a multiple of chunk_size 2560", id="window-chunks"
         ),
         # 410 chunks: 65600 KV rows a chip, not whole runs of 8 banks x 32 tokens.
         pytest.param(dict(max_seq_len=1049600), "use a multiple of 4096", id="window-bank-quantum"),
-        pytest.param(dict(tp_axis=0), "SP and TP must be the two axes", id="same-axis"),
+        pytest.param(dict(tp_axis=0), "runs on 4x4 tray-half stages", id="same-axis"),
         pytest.param(dict(tp_shard_kv=False), "tp_shard_kv=False is not available", id="kv-not-deduped"),
         pytest.param(dict(first_layer_idx=70, num_layers=9), "layers \\[70, 79\\) are not inside", id="layers"),
         pytest.param(dict(num_layers=0), "layers \\[0, 0\\) are not inside", id="no-layers"),
     ],
 )
-def test_binding_rejects_what_does_not_divide(overrides, message, expect_error):
+def test_binding_rejects_what_it_does_not_run(overrides, message, expect_error):
     adapter = get_adapter("mistral_large_4")
     with expect_error(ValueError, message):
-        adapter.check_binding(_params(**overrides), BLACKHOLE_DRAM_BANKS)
+        adapter.check_binding(_params(**overrides), BLACKHOLE_DRAM)
 
 
 def test_binding_rejects_ttmoe(monkeypatch, expect_error):
     monkeypatch.setenv("MOE_IMPL", "ttmoe")
     with expect_error(ValueError, "runs on the MoE block only"):
-        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM_BANKS)
+        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM)
 
 
 def _schedule(edit):
@@ -318,23 +312,25 @@ def _schedule(edit):
 )
 def test_binding_rejects_a_kv_schedule_prefill_cannot_relay(edit, message, expect_error):
     with expect_error(ValueError, message):
-        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM_BANKS, _schedule(edit))
+        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM, _schedule(edit))
 
 
 def test_binding_accepts_any_layer_split_of_the_kv_schedule(monkeypatch):
-    # Uneven and same-stage splits bind; the stage roles themselves are test_kv_sharing.py's.
+    # Uneven and same-stage splits bind; the stage roles themselves are test_kv_sharing.py's, and a split whose stage
+    # does not fit its DRAM is test_mistral_large_4_layout.py's.
     adapter = get_adapter("mistral_large_4")
-    for counts in ([10, 10, 10, 6, 9, 9, 9, 9], [12, 12, 16, 32], [36, 4, 32], [72]):
+    for counts in ([10, 10, 10, 6, 9, 9, 9, 9], [12, 12, 16, 32], [36, 4, 32]):
         monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", ",".join(map(str, counts)))
         for first, count in compute_layer_split(MistralLarge4Config.NUM_LAYERS, len(counts)):
-            adapter.check_binding(_params(first, count), BLACKHOLE_DRAM_BANKS)
+            adapter.check_binding(_params(first, count), BLACKHOLE_DRAM)
 
 
-def test_build_runtime_checks_the_binding_and_nothing_is_pending(expect_error):
+def test_build_runtime_checks_the_binding_and_nothing_is_pending(monkeypatch, expect_error):
     # KV sharing (.2.7) was the last pending feature; build_runtime's start-up is test_mistral_large_4_startup.py's.
+    monkeypatch.setattr(DramBanks, "of", classmethod(lambda cls, mesh_device: BLACKHOLE_DRAM))
     adapter = get_adapter("mistral_large_4")
     hf_config = adapter.load_hf_config()
-    with expect_error(ValueError, "128 routed experts do not divide over 24 chips"):
+    with expect_error(ValueError, "runs on 4x4 tray-half stages"):
         adapter.build_runtime(
             mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params(mesh_shape=(6, 4))
         )
