@@ -28,6 +28,11 @@ constexpr uint32_t shared_control_region_base_address =
 constexpr uint32_t credit_notify_scratch_region_base_address =
     FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_credit_notify_scratch_region_base_address");
 constexpr uint32_t channel_buffer_size_bytes = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_channel_buffer_size_bytes");
+// Channels 0 .. num_full_size_channels - 1 are full-size (channel_buffer_size_bytes a buffer), the rest header-only
+// (header_only_buffer_size_bytes a buffer: one packet header).
+constexpr uint32_t num_full_size_channels = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_num_full_size_channels");
+constexpr uint32_t header_only_buffer_size_bytes =
+    FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_header_only_buffer_size_bytes");
 constexpr uint32_t per_channel_scalar_region_stride_bytes =
     FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux_v2_per_channel_scalar_region_stride_bytes");
 constexpr uint32_t forwarder_service_burst_size =
@@ -44,6 +49,8 @@ constexpr uint32_t l1_base_semaphore_id = FABRIC_MUX_V2_NAMED_CT_ARG("fabric_mux
 
 static_assert(num_buffers_per_channel > 0, "FabricMuxV2 num_buffers_per_channel must be greater than zero");
 static_assert(num_channels > 0, "FabricMuxV2 num_channels must be greater than zero");
+static_assert(num_full_size_channels <= num_channels, "FabricMuxV2 full-size channels exceed num_channels");
+constexpr uint32_t num_header_only_channels = num_channels - num_full_size_channels;
 static_assert(channel_buffer_size_bytes > 0, "FabricMuxV2 channel_buffer_size_bytes must be greater than zero");
 static_assert(
     per_channel_scalar_region_stride_bytes > 0,

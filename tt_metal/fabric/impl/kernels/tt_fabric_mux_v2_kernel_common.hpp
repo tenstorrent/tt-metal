@@ -27,13 +27,18 @@ struct ForwarderChannel {
     uint32_t pending_packets_stream_id = 0;
     uint32_t channel_base_address = 0;
     uint32_t next_send_slot = 0;
+    uint32_t slot_size_bytes = ct_args::channel_buffer_size_bytes;  // (header-only channels: one header)
 
     bool has_pending_packets() const {
         return get_ptr_val(pending_packets_stream_id) != static_cast<int32_t>(ct_args::num_buffers_per_channel);
     }
 
     uint32_t get_slot_address(uint32_t slot_index) const {
-        return channel_base_address + (slot_index * ct_args::channel_buffer_size_bytes);
+        if constexpr (ct_args::num_header_only_channels == 0) {
+            return channel_base_address + (slot_index * ct_args::channel_buffer_size_bytes);
+        } else {
+            return channel_base_address + (slot_index * slot_size_bytes);
+        }
     }
 
     uint32_t get_current_slot_address() const { return get_slot_address(next_send_slot); }
@@ -69,11 +74,19 @@ FORCE_INLINE uint32_t map_address(uint32_t map_offset) {
 constexpr ForwarderContext make_forwarder_context() {
     ForwarderContext context{};
     const uint32_t channel_stride_bytes = ct_args::num_buffers_per_channel * ct_args::channel_buffer_size_bytes;
+    const uint32_t header_only_stride_bytes = ct_args::num_buffers_per_channel * ct_args::header_only_buffer_size_bytes;
 
     for (uint32_t channel_idx = 0; channel_idx < ct_args::num_channels; ++channel_idx) {
         auto& channel = context.channels[channel_idx];
         channel.pending_packets_stream_id = channel_idx;
-        channel.channel_base_address = ct_args::channel_region_base_address + (channel_idx * channel_stride_bytes);
+        if (channel_idx < ct_args::num_full_size_channels) {
+            channel.channel_base_address = ct_args::channel_region_base_address + (channel_idx * channel_stride_bytes);
+        } else {  // (header-only channels after the full-size ones)
+            channel.channel_base_address = ct_args::channel_region_base_address +
+                                           (ct_args::num_full_size_channels * channel_stride_bytes) +
+                                           ((channel_idx - ct_args::num_full_size_channels) * header_only_stride_bytes);
+            channel.slot_size_bytes = ct_args::header_only_buffer_size_bytes;
+        }
     }
 
     return context;

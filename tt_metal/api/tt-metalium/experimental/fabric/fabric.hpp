@@ -436,8 +436,11 @@ private:
 /*
  * Transient dual-RISC fabric mux (forwarder on RISCV_0, manager on RISCV_1).
  * Auto-terminates after all clients disconnect. Supports up to 64 logical
- * channels. Uses the full WH/BH NOC transaction-ID pool for the shared TRID
- * ring (kTridRingCapacity).
+ * channels: num_channels full-size ones (ids 0 .. num_channels - 1), then
+ * num_header_only_channels whose buffers hold one packet header each (for
+ * clients that send header-only packets, e.g. atomic incs or inline writes).
+ * Uses the full WH/BH NOC transaction-ID pool for the shared TRID ring
+ * (kTridRingCapacity).
  *
  * Host surface is intentionally narrow so callers wire through
  * append_client_connection_rt_args + add_fabric_mux_v2_to_program and the
@@ -464,7 +467,10 @@ public:
         // Highest L1 address the memory map may reach, exclusive. 0 means "use the physical end of L1".
         // Unlike V1 there is no shrink loop here, so a ceiling that binds is a hard error rather than a
         // smaller mux.
-        size_t usable_l1_end_address = 0);
+        size_t usable_l1_end_address = 0,
+        // Header-only channels after the num_channels full-size ones (logical ids num_channels ..): each buffer
+        // holds one packet header, with num_buffers_per_channel buffers a channel.
+        uint8_t num_header_only_channels = 0);
 
     void append_client_connection_rt_args(
         const tt::tt_metal::CoreCoord& mux_virtual_core,
@@ -519,6 +525,9 @@ private:
         tt::tt_metal::NOC forwarder_noc);
 
     std::unordered_map<std::string, uint32_t> get_fabric_mux_v2_named_compile_time_args() const;
+    // A channel's buffer size and its first buffer's address (full-size channels first, then header-only).
+    size_t get_channel_buffer_size_bytes(uint8_t logical_channel_id) const;
+    size_t get_channel_base_address(uint8_t logical_channel_id) const;
     void validate_logical_channel_id(uint8_t logical_channel_id) const;
     // Checks that this config can move to program-local L1 and returns the size of the circular buffer that holds it.
     uint32_t validate_program_local_l1_placement() const;
@@ -536,9 +545,11 @@ private:
     };
 
     size_t noc_aligned_address_size_bytes_ = 0;
-    uint8_t num_channels_ = 0;
+    uint8_t num_channels_ = 0;  // (every logical channel: full-size, then header-only)
+    uint8_t num_full_size_channels_ = 0;
     uint8_t num_buffers_per_channel_ = 0;
     size_t channel_buffer_size_bytes_ = 0;
+    size_t header_only_buffer_size_bytes_ = 0;
     size_t per_channel_scalar_region_stride_bytes_ = 0;
     uint32_t forwarder_service_burst_size_ = 0;
     uint32_t trid_ring_capacity_ = 0;

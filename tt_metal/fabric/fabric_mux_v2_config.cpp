@@ -118,13 +118,21 @@ FabricMuxV2Config::FabricMuxV2Config(
     uint8_t num_buffers_per_channel,
     size_t channel_buffer_size_bytes,
     size_t base_l1_address,
-    size_t usable_l1_end_address) :
-    num_channels_(num_channels),
+    size_t usable_l1_end_address,
+    uint8_t num_header_only_channels) :
+    num_channels_(static_cast<uint8_t>(std::min<uint32_t>(
+        static_cast<uint32_t>(num_channels) + num_header_only_channels, std::numeric_limits<uint8_t>::max()))),
+    num_full_size_channels_(num_channels),
     num_buffers_per_channel_(num_buffers_per_channel),
     channel_buffer_size_bytes_(channel_buffer_size_bytes),
     forwarder_service_burst_size_(kForwarderServiceBurstSize),
     trid_ring_capacity_(kTridRingCapacity) {
     TT_FATAL(num_channels_ > 0, "FabricMuxV2Config requires at least one logical channel");
+    TT_FATAL(
+        static_cast<uint32_t>(num_channels) + num_header_only_channels <= std::numeric_limits<uint8_t>::max(),
+        "FabricMuxV2Config: {} full-size + {} header-only channels exceed the channel id range",
+        static_cast<uint32_t>(num_channels),
+        static_cast<uint32_t>(num_header_only_channels));
     TT_FATAL(num_buffers_per_channel_ > 0, "FabricMuxV2Config requires at least one buffer per channel");
     validate_forwarder_service_burst_size(forwarder_service_burst_size_);
 
@@ -145,12 +153,15 @@ FabricMuxV2Config::FabricMuxV2Config(
         "FabricMuxV2 channel buffer size must be L1-aligned ({}), got {}",
         noc_aligned_address_size_bytes_,
         channel_buffer_size_bytes_);
+    header_only_buffer_size_bytes_ = align_up(
+        metal_env.get_control_plane().get_fabric_context().get_fabric_packet_header_size_bytes(),
+        noc_aligned_address_size_bytes_);
 
     // One stream register per logical channel for forwarder-visible backlog tracking.
     const uint32_t total_reserved_stream_ids = static_cast<uint32_t>(num_channels_);
     TT_FATAL(
         total_reserved_stream_ids <= kTensixWorkerStreamRegisterCount,
-        "FabricMuxV2 requires num_channels ({}) <= {}",
+        "FabricMuxV2 requires full-size + header-only channels ({}) <= {}",
         static_cast<uint32_t>(num_channels_),
         kTensixWorkerStreamRegisterCount);
 
@@ -176,8 +187,12 @@ FabricMuxV2Config::FabricMuxV2Config(
     current_address = shared_ring_region_.get_end_address();
 
     current_address = align_up(current_address, noc_aligned_address_size_bytes_);
-    const size_t channel_stride_bytes = static_cast<size_t>(num_buffers_per_channel_) * channel_buffer_size_bytes_;
-    channel_region_ = MemoryRegion(current_address, channel_stride_bytes, num_channels_);
+    // Full-size channels, then header-only ones (one region; get_channel_base_address gives a channel's first buffer)
+    const size_t channel_region_size_bytes =
+        static_cast<size_t>(num_buffers_per_channel_) *
+        ((num_full_size_channels_ * channel_buffer_size_bytes_) +
+         ((num_channels_ - num_full_size_channels_) * header_only_buffer_size_bytes_));
+    channel_region_ = MemoryRegion(current_address, channel_region_size_bytes, 1);
     current_address = channel_region_.get_end_address();
 
     current_address = align_up(current_address, noc_aligned_address_size_bytes_);
@@ -199,9 +214,8 @@ FabricMuxV2Config::FabricMuxV2Config(
 
     // A caller-supplied ceiling only ever tightens the bound; it can never license the map to run past the
     // physical end of L1.
-    const size_t l1_end_address = usable_l1_end_address == 0
-                                      ? physical_l1_end_address
-                                      : std::min(usable_l1_end_address, physical_l1_end_address);
+    const size_t l1_end_address =
+        usable_l1_end_address == 0 ? physical_l1_end_address : std::min(usable_l1_end_address, physical_l1_end_address);
     TT_FATAL(
         memory_map_end_address_ <= l1_end_address,
         "FabricMuxV2 memory map end address {} exceeds usable worker L1 end address {} (physical L1 end: {})",
@@ -223,9 +237,9 @@ void FabricMuxV2Config::append_client_connection_rt_args(
     connection_rt_args.logical_channel_id = logical_channel_id;
     connection_rt_args.num_buffers_per_channel = static_cast<uint32_t>(num_buffers_per_channel_);
     connection_rt_args.channel_buffer_size_bytes =
-        to_uint32_checked(channel_buffer_size_bytes_, "channel_buffer_size_bytes");
+        to_uint32_checked(get_channel_buffer_size_bytes(logical_channel_id), "channel_buffer_size_bytes");
     connection_rt_args.channel_base_address =
-        to_uint32_checked(channel_region_.get_address(logical_channel_id), "channel_base_address");
+        to_uint32_checked(get_channel_base_address(logical_channel_id), "channel_base_address");
     connection_rt_args.connection_info_address =
         to_uint32_checked(connection_info_region_.get_address(logical_channel_id), "connection_info_address");
     connection_rt_args.connection_handshake_address =
@@ -241,8 +255,24 @@ void FabricMuxV2Config::append_client_connection_rt_args(
     worker_args.insert(worker_args.end(), serialized_rt_args.begin(), serialized_rt_args.end());
 }
 
+size_t FabricMuxV2Config::get_channel_buffer_size_bytes(uint8_t logical_channel_id) const {
+    return logical_channel_id < num_full_size_channels_ ? channel_buffer_size_bytes_ : header_only_buffer_size_bytes_;
+}
+
+size_t FabricMuxV2Config::get_channel_base_address(uint8_t logical_channel_id) const {
+    validate_logical_channel_id(logical_channel_id);
+    const size_t full = std::min(logical_channel_id, num_full_size_channels_);
+    const size_t header_only = logical_channel_id - full;
+    return channel_region_.get_address() +
+           (num_buffers_per_channel_ *
+            ((full * channel_buffer_size_bytes_) + (header_only * header_only_buffer_size_bytes_)));
+}
+
 std::unordered_map<std::string, uint32_t> FabricMuxV2Config::get_fabric_mux_v2_named_compile_time_args() const {
     return {
+        {"fabric_mux_v2_num_full_size_channels", static_cast<uint32_t>(num_full_size_channels_)},
+        {"fabric_mux_v2_header_only_buffer_size_bytes",
+         to_uint32_checked(header_only_buffer_size_bytes_, "header_only_buffer_size_bytes")},
         {"fabric_mux_v2_num_buffers_per_channel", static_cast<uint32_t>(num_buffers_per_channel_)},
         {"fabric_mux_v2_num_channels", static_cast<uint32_t>(num_channels_)},
         {"fabric_mux_v2_mux_status_address", to_uint32_checked(status_region_.get_address(), "mux_status_address")},
