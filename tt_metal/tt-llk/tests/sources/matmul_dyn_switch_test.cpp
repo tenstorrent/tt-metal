@@ -26,6 +26,14 @@ static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest
 // reuse direction of the block (llk_matmul_forms.h matmul_reuse_dir): the default order
 constexpr std::uint32_t matmul_reuse_dir_k = 0;
 
+// MATMUL_DYN_SECTIONS: the LOOP_FACTOR sections are a functional run on the real buffers (every section reads the stimuli and packs onto the next result
+// tiles), not the perf ring
+#ifdef MATMUL_DYN_SECTIONS
+[[maybe_unused]] constexpr bool matmul_dyn_sections = true;
+#else
+[[maybe_unused]] constexpr bool matmul_dyn_sections = false;
+#endif
+
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_PHASE_ELIDE)
 #include "llk_matmul_forms.h"
 constexpr ckernel::MathFidelity MATMUL_FIDELITY = ckernel::matmul_phase_fidelity<MATH_FIDELITY, MATMUL_IN0_FORMAT, MATMUL_IN1_FORMAT>();
@@ -120,7 +128,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // _llk_unpack_AB_matmul_ still MOP-strides the THCON base (A by
                     // kt per extra output row, B by 1 per extra output column). The
                     // sweep keeps that walk inside PERF_RING_TILES.
-                    const bool perf_ring       = LOOP_FACTOR > 1;
+                    const bool perf_ring       = LOOP_FACTOR > 1 && !matmul_dyn_sections;
                     const std::uint32_t addr_a = perf_ring ? PERF_ADDRESS(PERF_INPUT_A, 0) : L1_ADDRESS(buffer_A[0]);
                     const std::uint32_t addr_b = perf_ring ? PERF_ADDRESS(PERF_INPUT_B, 0) : L1_ADDRESS(buffer_B[0]);
                     const std::uint32_t tile_a = perf_ring ? 0 : j;
@@ -168,7 +176,12 @@ constexpr bool matmul_row_end_fold_k = true;
 #else
 constexpr bool matmul_row_end_fold_k = false;
 #endif
+// Wormhole and Quasar _llk_math_dest_section_done_ has no next_op_sets_base or main_section_end: they take main's template arguments
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en, next_op_sets_base, false /*main_section_end*/
+#else
 #define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
+#endif
 #ifdef ARCH_BLACKHOLE
 #define MATMUL_MATH_DEFAULT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, true, matmul_reuse_dir_k, matmul_row_end_fold_k
 #define MATMUL_MATH_DEFAULT_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, true, 0, false, false, matmul_reuse_dir_k, matmul_row_end_fold_k
@@ -282,6 +295,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     DYN_MATMUL(j);
                 }
+#ifdef MATMUL_NEXT_OP_BASE
+                    // the test forces the flag (0 or 1) whatever the DEST width, to run both section ends
+                    [[maybe_unused]] constexpr bool next_op_sets_base = MATMUL_NEXT_OP_BASE != 0;
+#else
+                    [[maybe_unused]] constexpr bool next_op_sets_base = !is_fp32_dest_acc_en;
+#endif
                 _llk_math_dest_section_done_<MATMUL_DEST_DONE_ARGS>();
             }
         }
@@ -354,10 +373,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     LLK_ASSERT((i < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "i exceeds max dest tiles");
                     // Golden packs unique result tiles. Perf K=32 dest-fill Float32
                     // places buffer_Res past L1; use the PERF_ADDRESS ring like matmul_perf.
-                    const std::uint32_t addr = LOOP_FACTOR > 1 ? PERF_ADDRESS(PERF_OUTPUT, i) : L1_ADDRESS(buffer_Res[i]);
-                    if (LOOP_FACTOR == 1)
+                    // the sections of MATMUL_DYN_SECTIONS pack onto the next result tiles of the real buffer
+                    const std::uint32_t res_tile = matmul_dyn_sections ? loop * CT_DIM * RT_DIM + i : i;
+                    const std::uint32_t addr     = LOOP_FACTOR > 1 && !matmul_dyn_sections ? PERF_ADDRESS(PERF_OUTPUT, i) : L1_ADDRESS(buffer_Res[res_tile]);
+                    if (LOOP_FACTOR == 1 || matmul_dyn_sections)
                     {
-                        LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_Res[i])), "pack result real-buffer address is outside L1");
+                        LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_Res[res_tile])), "pack result real-buffer address is outside L1");
                     }
                     _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(i, addr);
                 }
