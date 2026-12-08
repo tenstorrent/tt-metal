@@ -266,12 +266,16 @@ TRACE_DEVICE_PARAMS = {**DEVICE_PARAMS, "trace_region_size": 256 * 1024 * 1024}
     indirect=True,
 )
 @pytest.mark.parametrize("traced", [False, True], ids=["eager", "traced"])
+@pytest.mark.parametrize("forward_chunks", [2, 1], ids=["packed", "one-chunk"])
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(0)
-def test_kv_record_tail_across_runtimes_matches_one_runtime(mesh_device, device_params, traced):
-    """The same split through TtPrefillRuntime packed forwards: the record is a boundary tail, given as ``tails=``
-    and left in ``outbound_tail_tensors``. Traced: every runtime replays its captures (one per real-chunk count),
-    the record staged into the persistent seed before each replay and read from the persistent outgoing tail after."""
+def test_kv_record_tail_across_runtimes_matches_one_runtime(mesh_device, device_params, traced, forward_chunks):
+    """The same split through TtPrefillRuntime: the record is a boundary tail, given as ``tails=`` and left in
+    ``outbound_tail_tensors``. Packed: prefill_forward per forward. One-chunk (forward_tokens_budget = chunk, the path
+    an adapter without supports_packed_forward serves): prefill_chunk per non-empty chunk. Traced: every runtime
+    replays its captures (packed: one per real-chunk count), the record staged into the persistent seed before each
+    replay and read from the persistent outgoing tail after; on the stage with no source that tail is the seed."""
+    packed = forward_chunks > 1
     config = _config()
     topology = per_axis_topology(device_params["fabric_config"])
     state_dict = glm_random_transformer_state_dict(config, _DenseGLM53Config, NUM_LAYERS)
@@ -283,7 +287,7 @@ def test_kv_record_tail_across_runtimes_matches_one_runtime(mesh_device, device_
             max_seq_len=CACHE_SEQ,
             mesh_shape=tuple(mesh_device.shape),
             chunk_size=CHUNK,
-            forward_tokens_budget=2 * CHUNK,
+            forward_tokens_budget=forward_chunks * CHUNK,
             num_users=NUM_USERS,
             sp_axis=SP_AXIS,
             tp_axis=TP_AXIS,
@@ -325,22 +329,35 @@ def test_kv_record_tail_across_runtimes_matches_one_runtime(mesh_device, device_
         for c in chunks:
             real = [] if c.is_empty else ids[c.slot_id][c.actual_start : c.actual_end].tolist()
             toks.append(real + [0] * (CHUNK - len(real)))
-        return runtime.make_forward_input(toks, [c.actual_start for c in chunks])
+        if packed:
+            return runtime.make_forward_input(toks, [c.actual_start for c in chunks])
+        (chunk_tokens,) = toks
+        return runtime.make_chunk_input(chunk_tokens)
+
+    def run(runtime, x, caches, chunks, tails):
+        if packed:
+            return runtime.prefill_forward(x, caches, chunks, tails=tails)
+        (c,) = chunks
+        return runtime.prefill_chunk(x, caches, c.slot_id, c.actual_start, c.actual_end, tails=tails)
+
+    def calls(chunks):
+        return [chunks] if packed else [[c] for c in chunks if not c.is_empty]
 
     try:
         for r, caches in zip([whole, *stages], [whole_caches, *stage_caches]):
             r.compile(caches)
         for r, caches in zip([whole, *stages], [whole_caches, *stage_caches]):
             r.capture_trace(caches)  # no-op when eager
-        for f, chunks in enumerate(FORWARDS):
-            logger.info(f"[kv-share runtimes {'traced' if traced else 'eager'}] forward {f}: {chunks}")
-            assert whole.prefill_forward(tokens(whole, chunks), whole_caches, chunks) is None
+        mode = f"{'traced' if traced else 'eager'} {'packed' if packed else 'one-chunk'}"
+        for f, chunks in [(f, call) for f, forward in enumerate(FORWARDS) for call in calls(forward)]:
+            logger.info(f"[kv-share runtimes {mode}] forward {f}: {chunks}")
+            assert run(whole, tokens(whole, chunks), whole_caches, chunks, []) is None
             h, tails = tokens(stages[0], chunks), []
             for stage, caches in zip(stages, stage_caches):
-                out = stage.prefill_forward(h, caches, chunks, tails=tails)
+                out = run(stage, h, caches, chunks, tails)
                 sent = stage.outbound_tail_tensors
                 assert len(sent) == len(stage.outbound_tails) and all(t is not None for t in sent)
-                # What the D2D sockets deliver: copies of the per-chip activation and record. prefill_forward frees
+                # What the D2D sockets deliver: copies of the per-chip activation and record. The runtime frees
                 # what it was given; an eager stage's outputs are the caller's to free once sent, a traced stage's
                 # are its persistent buffers.
                 h = None if out is None else ttnn.clone(out)

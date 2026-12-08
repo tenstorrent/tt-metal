@@ -135,9 +135,12 @@ def _host(t, mesh_device):
     indirect=True,
 )
 @pytest.mark.parametrize("case", list(CASES))
+# kv-only: the consumer as a stage's last layer under kv_only_last_layer (ML4's layer 71 is a consumer) writes the
+# record and stops before attention (_forward_kv_only).
+@pytest.mark.parametrize("kv_only", [False, True], ids=["full", "kv-only"])
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(0)
-def test_mla_kv_consumer_slot_is_the_source_slot(mesh_device, device_params, case):
+def test_mla_kv_consumer_slot_is_the_source_slot(mesh_device, device_params, case, kv_only):
     spec = CASES[case]()
     config = spec["config"]
     config.max_seq_len = CACHE_SEQ
@@ -223,7 +226,10 @@ def test_mla_kv_consumer_slot_is_the_source_slot(mesh_device, device_params, cas
         out_source = source.forward(tt_hidden, cache_layer_idx=SOURCE_SLOT, **common)
         record = source.last_kv_record
         assert record is not None, "the source left no KV record"
-        out_consumer = consumer.forward(tt_hidden, cache_layer_idx=CONSUMER_SLOT, kv_record=record, **common)
+        out_consumer = consumer.forward(
+            tt_hidden, cache_layer_idx=CONSUMER_SLOT, kv_record=record, force_kv_only=kv_only, **common
+        )
+        assert (out_consumer is None) == kv_only
         out_twin = twin.forward(tt_hidden, cache_layer_idx=TWIN_SLOT, **common)
         assert twin.last_kv_record is None and consumer.last_kv_record is None
         ttnn.synchronize_device(mesh_device)
@@ -233,15 +239,18 @@ def test_mla_kv_consumer_slot_is_the_source_slot(mesh_device, device_params, cas
         assert torch.equal(src, con), f"chunk {k}: consumer slot != source slot"
         assert torch.equal(src, twn), f"chunk {k}: twin slot != source slot"
         assert src.count_nonzero() > 0, f"chunk {k}: the source slot is empty"
-        got, want = _host(out_consumer, mesh_device), _host(out_twin, mesh_device)
-        assert torch.isfinite(got).all(), f"chunk {k}: non-finite consumer output"
-        assert torch.equal(
-            got, want
-        ), f"chunk {k}: consumer output != twin output (max abs diff {(got.float() - want.float()).abs().max()})"
+        if not kv_only:
+            got, want = _host(out_consumer, mesh_device), _host(out_twin, mesh_device)
+            assert torch.isfinite(got).all(), f"chunk {k}: non-finite consumer output"
+            assert torch.equal(
+                got, want
+            ), f"chunk {k}: consumer output != twin output (max abs diff {(got.float() - want.float()).abs().max()})"
         logger.info(
-            f"[{case}] chunk {k} (valid {valid}): consumer == twin == source slot ({src.count_nonzero()} nonzero), "
-            f"consumer output == twin output; source output finite {bool(torch.isfinite(_host(out_source, mesh_device)).all())}"
+            f"[{case} {'kv-only' if kv_only else 'full'}] chunk {k} (valid {valid}): consumer == twin == source slot "
+            f"({src.count_nonzero()} nonzero); source output finite "
+            f"{bool(torch.isfinite(_host(out_source, mesh_device)).all())}"
         )
         for t in (out_source, out_consumer, out_twin, record, tt_hidden):
-            ttnn.deallocate(t)
+            if t is not None:
+                ttnn.deallocate(t)
         start += valid

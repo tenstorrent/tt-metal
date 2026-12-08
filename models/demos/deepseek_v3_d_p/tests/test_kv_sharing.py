@@ -111,11 +111,9 @@ def test_models_without_a_schedule_share_nothing():
             assert not kv_sharing.forwards_kv_record(config, first, count)
 
 
-def test_two_records_across_one_cut_are_refused(expect_error):
-    # Layers 2 and 3 attend to layers 0 and 1: the cut before layer 2 would carry two records.
-    config = types.SimpleNamespace(kv_source_layers=[0, 1, 0, 1])
+def test_a_second_source_is_refused(expect_error):
+    # Layers 2 and 3 attend to layers 0 and 1: the model tracks one live record, so two sources cannot run.
+    config = types.SimpleNamespace(kv_source_layers=[0, 1, 0, 1], num_hidden_layers=4)
     assert kv_sharing.kv_record_sources(config) == {0, 1}
-    with expect_error(ValueError, r"the cut before layer 2 would carry the KV records of layers \[0, 1\]"):
-        kv_sharing.boundary_kv_source(config, 2)
-    # A cut with one live source is fine: before layer 1 only layer 0's record is live.
-    assert kv_sharing.boundary_kv_source(config, 1) == 0
+    with expect_error(ValueError, r"layers \[0, 1\] are each attended to; prefill relays one KV source"):
+        kv_sharing.check_kv_schedule(config)

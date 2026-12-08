@@ -98,8 +98,8 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     def check_binding(self, params: PrefillRunParams, num_dram_banks: int, hf_config=None) -> None:
         """Reject a stage this model cannot run on: every quantity the stage's mesh, chunk and KV window
         divide must divide exactly, because the layout code below floor-divides; and the KV-sharing schedule
-        (``hf_config``'s, default the model's) must be one prefill relays, with at most one KV record across
-        each of the stage's boundaries. Any layer split is accepted otherwise: a consumer on a later stage than
+        (``hf_config``'s, default the model's) must be one prefill relays: one source layer, so every stage
+        boundary carries at most one KV record. Any layer split is accepted otherwise: a consumer on a later stage than
         its source takes the source's record across every boundary in between (tt/mla/kv_sharing.py)."""
         from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
@@ -144,11 +144,6 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
 
         hf_config = hf_config if hf_config is not None else mistral_large_4_hf_config()
         kv_sharing.check_kv_schedule(hf_config)
-        try:
-            kv_sharing.receives_kv_record(hf_config, params.first_layer_idx)
-            kv_sharing.forwards_kv_record(hf_config, params.first_layer_idx, params.num_layers)
-        except ValueError as error:
-            raise ValueError(f"{what} layers [{params.first_layer_idx}, {last_layer}): {error}") from error
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
         """The DSA caches (MLAPrefillAdapter.allocate_dsa_kv_caches), not the base class's dense one: one KVPE slot

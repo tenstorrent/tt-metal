@@ -305,6 +305,12 @@ def _schedule(edit):
             lambda s: s.__setitem__(39, 34), "layer 39 \\(NoPE\\) attends to layer 34's \\(RoPE\\)", id="rope-mismatch"
         ),
         pytest.param(lambda s: s.pop(), "kv_source_layers has 71 entries for 72 layers", id="length"),
+        pytest.param(
+            # Layer 41 (a RoPE layer, as is 40) attends to layer 40: a second source next to layer 35.
+            lambda s: s.__setitem__(41, 40),
+            "layers \\[35, 40\\] are each attended to; prefill relays one KV source",
+            id="two-sources",
+        ),
     ],
 )
 def test_binding_rejects_a_kv_schedule_prefill_cannot_relay(edit, message, expect_error):
@@ -319,20 +325,6 @@ def test_binding_accepts_any_layer_split_of_the_kv_schedule(monkeypatch):
         monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", ",".join(map(str, counts)))
         for first, count in compute_layer_split(MistralLarge4Config.NUM_LAYERS, len(counts)):
             adapter.check_binding(_params(first, count), BLACKHOLE_DRAM_BANKS)
-
-
-def test_binding_rejects_a_stage_boundary_that_would_carry_two_kv_records(expect_error):
-    # Layer 41 (a RoPE layer, as is 40) attends to layer 40: the cut before layer 41 would carry 35's and 40's records.
-    config = _schedule(lambda sources: sources.__setitem__(41, 40))
-    adapter = get_adapter("mistral_large_4")
-    adapter.check_binding(_params(36, 4), BLACKHOLE_DRAM_BANKS, config)  # cuts before 36 and 40: one record each
-    message = (
-        "layers \\[41, 50\\): KV sharing: the cut before layer 41 would carry the KV records of layers \\[35, 40\\]"
-    )
-    with expect_error(ValueError, message):
-        adapter.check_binding(_params(41, 9), BLACKHOLE_DRAM_BANKS, config)
-    with expect_error(ValueError, "the cut before layer 41"):
-        adapter.check_binding(_params(36, 5), BLACKHOLE_DRAM_BANKS, config)
 
 
 def test_build_runtime_checks_the_binding_then_names_what_is_missing(expect_error):

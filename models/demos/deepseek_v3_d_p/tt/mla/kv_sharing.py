@@ -36,10 +36,11 @@ def owns_kv(config, layer_idx: int) -> bool:
 
 
 def check_kv_schedule(config) -> None:
-    """Refuse a ``kv_source_layers`` schedule prefill cannot run: every consumer reads an earlier layer (the record
-    exists only once its source has run on the chunk), that layer computes its own KV (records are not relayed
-    twice), and both store the same record (both NoPE or both RoPE: a NoPE layer's record has zero rope columns,
-    a RoPE layer's rotated ones; the record width is the model's, the same on every layer)."""
+    """Refuse a ``kv_source_layers`` schedule prefill cannot run: one source layer (the model tracks one live record,
+    and a stage boundary carries one), every consumer reads an earlier layer (the record exists only once its source
+    has run on the chunk), that layer computes its own KV (records are not relayed twice), and both store the same
+    record (both NoPE or both RoPE: a NoPE layer's record has zero rope columns, a RoPE layer's rotated ones; the
+    record width is the model's, the same on every layer)."""
     sources = getattr(config, "kv_source_layers", None)
     if sources is None:
         return
@@ -63,6 +64,9 @@ def check_kv_schedule(config) -> None:
                 f"KV sharing: layer {layer} ({kind(layer)}) attends to layer {source}'s ({kind(source)}) KV; "
                 "their records differ in the rope columns"
             )
+    record_sources = sorted(kv_record_sources(config))
+    if len(record_sources) > 1:
+        raise ValueError(f"KV sharing: layers {record_sources} are each attended to; prefill relays one KV source")
 
 
 def kv_record_sources(config) -> frozenset:
@@ -76,20 +80,12 @@ def kv_record_sources(config) -> frozenset:
 def boundary_kv_source(config, boundary: int) -> Optional[int]:
     """The source layer whose KV record crosses the cut just before layer ``boundary`` (between layers
     ``boundary - 1`` and ``boundary``): a source below the cut with a consumer at or above it. None when no record
-    crosses there.
-
-    A stage boundary carries at most one record (one tail segment); a config with two sources live across one cut
-    is refused here, so a split that needs two records fails at bind instead of attending to the wrong KV."""
+    crosses there. The schedule has one source (check_kv_schedule)."""
     sources = getattr(config, "kv_source_layers", None)
     if sources is None:
         return None
-    crossing = sorted({s for layer, s in enumerate(sources) if s != layer and s < boundary <= layer})
-    if len(crossing) > 1:
-        raise ValueError(
-            f"KV sharing: the cut before layer {boundary} would carry the KV records of layers {crossing}; a stage "
-            "boundary carries at most one"
-        )
-    return crossing[0] if crossing else None
+    crossing = {s for layer, s in enumerate(sources) if s != layer and s < boundary <= layer}
+    return next(iter(crossing), None)
 
 
 def receives_kv_record(config, first_layer_idx: int) -> bool:
