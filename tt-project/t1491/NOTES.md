@@ -72,3 +72,19 @@ drivers only. Obligation o569 (progress after each job, receipt once the split a
 - NEXT: write prof1491.py + driver hooks + pr* heartbeat, CPU collect proof, device-lint --cold, submit
   `ttp detach prof1 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1491/chain1491.sh prof1 pr1=<plan>`;
   then pr2 at 362 frames; table + note `ROWS flash forward split`; cut list; result.json; obligation receipt o569.
+
+## 01:13 PST 12-08: profile mode written, job A submitted
+- Code committed 448829be5787: prof1491.py (op-id hooks on tt_dit Module.__call__ and ttnn FastOperation/Operation.__call__,
+  Stop before the VAE decode, mark, dump), drive_flash1491.py (T1491_PROF install at import, dump per clip, PROF_NEED gate),
+  run1491.sh (pr* labels: jit_prof cache, streaming profiler + ops CSV named by job, 30 s heartbeat).
+- The driver builds the pipeline with warmup=False: programs compile and traces are captured in the warm (w) clip; replays
+  repeat the capture-time GLOBAL CALL COUNT ids. TTNN_OP_PROFILER is left off (t697 used it only for the Tracy names pass);
+  op names come from my hooks (records in out/pr<k>/prof.<job>.json).
+- CPU proof (collect-only, 1 test, rc 0) for pr1 (243 frames) and pr3 (362 frames) at 01:08 PST; box checks at 01:09 PST fine.
+- Coordinator update 01:10 PST: next note carries one line on what the 2x crop sheets and the played pair with the 8x
+  difference video (seed 44, sign text, leaves) show by eye. Commit chain log and state files after each chain step.
+- Job plan (cap 7, 1 used by lofi1): A prof1 pr1 243 cold (submitted 01:12 PST, detach rc file state/runs/5526/prof1.rc),
+  B prof2 pr2 243 warm cache, C prof3 pr3 362 cold, D prof4 pr4 362 warm. One job in the line at a time.
+- NEXT: while A runs, the by-eye line and split1491.py (analysis: section "profile design" above). After A: check
+  out/pr1/ops.<job>.csv (non-empty), prof.<job>.json, run.last.log; tp-commit prof1.{log,state,spec,ran,done,refused}; run
+  split1491.py through fasth3-cpu; then B (or C when A's CSV already holds a steady forward).
