@@ -9,6 +9,7 @@ The table of task 1513 from the exported clips of /home/smarton/fasth3/private/m
   stage split at seed 44 by the rule's two directions (B full window; A on the frames given, if a partial clip is given).
   seconds a forward at 4 s from the job records (step_s; first step apart).
 Writes ROWS-1513.txt and rows/table1513.json there."""
+import hashlib
 import json, statistics, subprocess, sys
 import numpy as np
 
@@ -57,6 +58,30 @@ def bandc(r, lo=1, hi=107):
     return {w: float(np.mean(r["win"][w]["c"][lo:hi])) for w in ("eyes", "quill")}
 
 
+def sha(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def same(arm):
+    """Says whether this task's seed 44 render of the arm exports to the very bytes of task 1437's clip."""
+    a, b = sha(f"{P}/clips/dev-{arm}-s44.mp4"), sha(f"{P}/clips/t13-{arm}-s44.mp4")
+    return "; this task's render of it exports byte for byte the same file: run to run 0" if a == b else "; this task's render of it differs: run to run"
+
+
+def verdict(fr, fo, fa, fb):
+    """RULE-1513's wording for one window from the four flicker values (ref, O, A, B)."""
+    R = fo - fr
+    if 100 * R / fr <= 3:
+        return "no residue to assign"
+    d1, d2 = (fo - fa) / R, (fb - fr) / R
+    if abs(d1 - d2) > 0.30:
+        return "not separable (interaction): the two directions differ by %.2f" % abs(d1 - d2)
+    dec = min(d1, d2) >= 0.30 and min(fo - fa, fb - fr) / fr > 0.03
+    den = min(1 - d1, 1 - d2) >= 0.30 and min(fa - fr, fo - fb) / fr > 0.03
+    return {(True, True): "both stages carry it", (True, False): "the decode carries it", (False, True): "the denoise carries it",
+            (False, False): "neither stage reaches the rule's line"}[(dec, den)]  # fmt: skip
+
+
 def main():
     apart = sys.argv[1] if len(sys.argv) > 1 else None
     cr = crisp_rows(f"{P}/rows/crisp.jsonl")
@@ -82,10 +107,10 @@ def main():
         if s == 44:
             say("%-14s %-4d %7.3f %7.3f  %7s %7s" % ("reference", 44, base["eyes"], base["quill"], "1.000", "1.000"))
             c = C["dev-O-s44"]
-            say("%-14s %-4d %7.3f %7.3f  %7.3f %7.3f  (1437's O clip, the same arm rendered again: run-to-run)" % (
-                "O of 1437", 44, c["eyes"], c["quill"], c["eyes"] / base["eyes"], c["quill"] / base["quill"]))  # fmt: skip
+            say("%-14s %-4d %7.3f %7.3f  %7.3f %7.3f  (1437's O clip%s)" % (
+                "O of 1437", 44, c["eyes"], c["quill"], c["eyes"] / base["eyes"], c["quill"] / base["quill"], same("O")))  # fmt: skip
             c = C["dev-S-s44"]
-            say("%-14s %-4d %7.3f %7.3f  %7.3f %7.3f  (1437's S clip)" % ("S of 1437", 44, c["eyes"], c["quill"], c["eyes"] / base["eyes"], c["quill"] / base["quill"]))
+            say("%-14s %-4d %7.3f %7.3f  %7.3f %7.3f  (1437's S clip%s)" % ("S of 1437", 44, c["eyes"], c["quill"], c["eyes"] / base["eyes"], c["quill"] / base["quill"], same("S")))
         for a in ARMS:
             c = C[f"t13-{a}-s{s}"]
             re, rq = c["eyes"] / base["eyes"], c["quill"] / base["quill"]
@@ -127,6 +152,8 @@ def main():
         n = len(ya)
         say("  direction 1 (A = authors' float32 decode, host CPU of yyz2-d35u08, of the device O latent): %d of 107 frames here; window frames 24-%d only," % (n, n - 1))
         say("  every clip on that same window (a partial reading; the full window cannot be told until the other frames are fetched):")
+        if n >= 107:
+            out[-2:] = ["  direction 1 (A = authors' float32 decode, host CPU of yyz2-d35u08, of the device O latent): all 107 frames; window frames 24-106:"]
         pa = {}
         for w in ("text", "leaves"):
             fa = flick(ya, 24, n)[w]
@@ -136,8 +163,11 @@ def main():
             d2 = (fb - fr) / R if R else float("nan")
             pa[w] = {"frames": [24, n - 1], "ref": fr, "O": fo, "A": fa, "B": fb, "R": R, "R_pct": 100 * R / fr, "decode_share_dir1": d1, "denoise_share_dir1": 1 - d1,
                      "decode_share_dir2": d2, "denoise_share_dir2": 1 - d2}  # fmt: skip
+            pa[w]["verdict"] = verdict(fr, fo, fa, fb)
             say("  %-6s ref %.4f  O %.4f  A %.4f  B %.4f  R %+.4f (%+.1f %%)  decode share dir 1 %.2f, dir 2 %.2f; denoise share dir 1 %.2f, dir 2 %.2f" % (
                 w, fr, fo, fa, fb, R, 100 * R / fr, d1, d2, 1 - d1, 1 - d2))  # fmt: skip
+            say("         decode moves %+.1f %% / %+.1f %% of ref (dir 1 / dir 2), denoise moves %+.1f %% / %+.1f %%  ->  on these frames: %s" % (
+                100 * (fo - fa) / fr, 100 * (fb - fr) / fr, 100 * (fa - fr) / fr, 100 * (fo - fb) / fr, pa[w]["verdict"]))  # fmt: skip
         split["partial"] = pa
     else:
         say("  direction 1 (A): no clip given: cannot be told here.")
@@ -163,6 +193,32 @@ def main():
     say("steady medians over the three seeds: " + ", ".join("%s %.3f" % (NAME[a], sec[a]) for a in ARMS))
     say("over S: " + ", ".join("%s %+.3f s (%+.0f %%)" % (NAME[a], sec[a] - sec["S"], 100 * (sec[a] / sec["S"] - 1)) for a in ARMS if a != "S"))
     res["seconds_4s"] = sec
+    say("")
+    say("Shown beside (they decide nothing): background kept (kept_min; 1.00 = the start picture's background is all there) and swim (px a second).")
+    say("%-14s %-4s %8s %8s %8s" % ("arm", "seed", "kept_min", "swim", "wobble"))
+    bes = {}
+    for s in SEEDS:
+        for lab, n in ([("reference", "ref-s44"), ("B ref latent, our decode", "t13-B-s44")] if s == 44 else []) + [(NAME[a], f"t13-{a}-s{s}") for a in ARMS]:
+            try:
+                b, sw = json.load(open(f"{P}/rows/{n}.bg.json")), json.load(open(f"{P}/rows/{n}.swim.json"))
+            except (OSError, ValueError):
+                say("%-14s %-4d  no row" % (lab[:24], s))
+                continue
+            bes[n] = {"kept_min": b["kept_min"], "swim_px_s": sw["swim_px_s"], "wobble_px_s": sw["wobble_px_s"]}
+            say("%-14s %-4d %8.3f %8.2f %8.2f" % (lab[:24], s, b["kept_min"], sw["swim_px_s"], sw["wobble_px_s"]))
+    res["beside"] = bes
+    say("")
+    say("Cost at 10 s, from task 1430's records only (/home/smarton/fasth3/private/sharp-chili/EUL-STEP.txt, ONE-STEP.txt, NOTE-eul-2.txt; blx04, same tree; no new job):")
+    say("  Euler step, the sampler serving runs for Mystic (EUL-SIDE.txt line 2): served 1.807-1.808 s a forward (job 609), SDPA HiFi2 alone 2.163-2.179 (job 610),")
+    say("  all three 2.265-2.287 (job 611). All-gather alone and FF-up alone: not on record at 10 s.")
+    say("  8 forwards a clip: served 8 x 1.81 = 14.5 s, SDPA alone 8 x 2.17 = 17.4 s (+2.9 s), all three 8 x 2.27 = 18.2 s (+3.7 s).")
+    say("  Against 1430's whole-clip render rows: served 16.4-19.9 s, SDPA alone 19.2-19.8 s, all three 20.0-21.3 s; the lowest rows leave 2.0, 1.8 and 1.8 s")
+    say("  for the rest of the clip (encode, decode), so the forwards account for the difference.")
+    say("  res_multistep rows (not the served picture): served 1.93-1.96, SDPA alone 2.27-2.31, all three 2.40 s a forward.")
+    say("  The 4 s clip of this task: +0.082 s a forward for SDPA alone (+14 %); at 10 s +0.36 s (+20 %).")
+    say("What 1430's 10 s rows say of SDPA alone (Euler, against the served clip of the same noise): band c above served on 44, 42, 43; against all three")
+    say("  its ratio is 1.036/1.105 (s44), 0.972/0.963 (s42), 0.993/1.050 (s43): by this rule's 0.97 line a narrow miss on the quills of seed 42;")
+    say("  still-pixel flicker +66 %, +65 %, +24 % over served on 44/42/43; background kept falls on 42 and 43 (0.61 to 0.40, 0.55 to 0.30).")
     open(f"{P}/ROWS-1513.txt", "w").write("\n".join(out) + "\n")
     json.dump(res, open(f"{P}/rows/table1513.json", "w"), indent=1)
     print("\n".join(out))

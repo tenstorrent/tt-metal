@@ -27,14 +27,16 @@ def main():
             rows.append(c.hstack([c.cell(got[n][f][y : y + h, x : x + w], f"{n} f{f} {win}") for win, (x, y, w, h) in c.WINS.items()]))
         c.vstack(rows).save(f"{out}/look-{tag}-f{f}.png")
     cells = []
+    ys = {n: c.luma(p) for n, p in clips}
+    last = min(len(y) for y in ys.values())  # every clip of a sheet on the same frames (a partial clip sets the window)
     for n, p in clips:
-        y = c.luma(p)
+        y = ys[n][:last]
         m = np.abs(np.diff(y[24:], axis=0)).mean(0)
         im = Image.fromarray(np.clip(m * 16, 0, 255).astype(np.uint8)).convert("RGB")
         d = ImageDraw.Draw(im)
         for x0, y0, s in ((1150, 300, 192), (0, 270, 192)):
             d.rectangle((x0 // 2, y0 // 2, (x0 + s) // 2 - 1, (y0 + s) // 2 - 1), outline=(255, 64, 64))
-        cells.append(c.cell(np.asarray(im), f"{n}: mean |Y[t]-Y[t-1]| f24.., x16 (frame mean {m.mean():.2f})", 1))
+        cells.append(c.cell(np.asarray(im), f"{n}: mean |Y[t]-Y[t-1]| f24..{last - 1}, x16 (frame mean {m.mean():.2f})", 1))
     rows = [c.hstack(cells[i : i + 2]) for i in range(0, len(cells), 2)]
     c.vstack(rows).save(f"{out}/look-{tag}-meandiff.png")
     print("look sheets written:", tag, ", ".join(n for n, _ in clips))
