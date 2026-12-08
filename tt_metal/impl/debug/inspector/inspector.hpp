@@ -6,14 +6,20 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 #include "impl/context/context_types.hpp"
 #include "impl/program/program_impl.hpp"
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 #include "impl/dispatch/dispatch_core_common.hpp"
 
 namespace tt::tt_metal {
+
+class MeshTensor;
 
 namespace distributed {
 class MeshBuffer;
@@ -26,6 +32,7 @@ struct MeshCoreCoord;
 namespace inspector {
 class Data;
 class RpcServer;  // NOLINT(cppcoreguidelines-virtual-class-destructor)
+struct OperationTensorData;
 }  // namespace inspector
 
 class Inspector {
@@ -56,6 +63,8 @@ public:
         const distributed::MeshDeviceImpl* mesh_device, std::optional<int> parent_mesh_id) noexcept;
     static void mesh_device_destroyed(const distributed::MeshDeviceImpl* mesh_device) noexcept;
     static void mesh_device_initialized(const distributed::MeshDeviceImpl* mesh_device) noexcept;
+    // Drops the tracked tensors of the mesh: its close frees their memory.
+    static void mesh_device_closed(const distributed::MeshDeviceImpl* mesh_device) noexcept;
 
     static void mesh_buffer_allocated(const distributed::MeshBuffer* mesh_buffer) noexcept;
     static void mesh_buffer_deallocated(const distributed::MeshBuffer* mesh_buffer) noexcept;
@@ -71,11 +80,21 @@ public:
     static void global_semaphore_created(const distributed::MeshBuffer* buffer, const CoreRangeSet& cores) noexcept;
     static void global_semaphore_reset(const distributed::MeshBuffer* buffer, uint32_t value) noexcept;
 
+    static bool tensor_tracked(
+        const MeshTensor& tensor,
+        std::string_view name,
+        std::optional<uint64_t> allocation_id,
+        std::span<const distributed::MeshCoordinate> device_coords) noexcept;
+    static void tensor_untracked(
+        const MeshTensor& tensor,
+        std::optional<uint64_t> allocation_id,
+        std::span<const distributed::MeshCoordinate> device_coords) noexcept;
+
     static void emit_debug_entry(
         const distributed::MeshWorkloadImpl* mesh_workload,
         uint64_t runtime_id,
         std::string_view operation_name,
-        std::vector<TensorSpec> tensor_specs,
+        std::vector<inspector::OperationTensorData> tensors,
         std::optional<distributed::MeshTraceId> trace_id = std::nullopt) noexcept;
     static void release_trace(distributed::MeshTraceId trace_id) noexcept;
 

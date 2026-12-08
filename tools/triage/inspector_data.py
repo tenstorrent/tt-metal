@@ -88,7 +88,8 @@ class InspectorRpcController(InspectorData):
             async with capnp.kj_loop():  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
                 try:
                     connection = await capnp.AsyncIoStream.create_connection(host=self.host, port=self.port)
-                    client = capnp.TwoPartyClient(connection)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+                    # No read limit: a big message, such as many tracked tensors, passes the default 64 MiB.
+                    client = capnp.TwoPartyClient(connection, traversal_limit_in_words=2**62)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
                     self.inspector_rpc = client.bootstrap().cast_as(inspector_capnp.capnp_scheme.Inspector)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
                     self.running = True
                 except:
@@ -122,6 +123,7 @@ class InspectorRpcController(InspectorData):
                 if e.description.startswith(InspectorRpcController.REMOTE_EXCEPTION_TEXT_START):
                     message = e.description[len(InspectorRpcController.REMOTE_EXCEPTION_TEXT_START) :]
                     raise InspectorRpcRemoteException(message)
+                raise
 
         return method
 
@@ -154,13 +156,15 @@ class InspectorRpcSerialized(InspectorData):
                 )
             method_name_cap = method_name[0].upper() + method_name[1:]
             with open(serialized_path, "rb") as f:
-                results_schema = self.__methods[method_name].result_type
-                results_name = f"{method_name_cap}Results"
-                results_struct = capnp.lib.capnp._StructModule(results_schema, results_name)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-                message = results_struct.read_packed(f)
-                method = lambda: message
-                setattr(self, method_name, method)
-                return method
+                serialized = f.read()
+            results_schema = self.__methods[method_name].result_type
+            results_name = f"{method_name_cap}Results"
+            results_struct = capnp.lib.capnp._StructModule(results_schema, results_name)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+            # Parsed from memory: read_packed(f) reads lazily, and fails on a bigger message once f is closed.
+            message = results_struct.from_bytes_packed(serialized, traversal_limit_in_words=2**62)
+            method = lambda: message
+            setattr(self, method_name, method)
+            return method
         else:
             raise AttributeError(f"Method {method_name} not found in Inspector RPC interface")
 

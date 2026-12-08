@@ -18,6 +18,7 @@ Description:
       - One row per unique **Op Id** currently observed on at least one inspected core
         (Op Id == dispatcher host_assigned_id).
       - Includes current Op Id/Name/Params, previous Op (Prev Op Id/Name/Params), and device/core coverage:
+          - Op Params: the op's tensors, each with its role, address, size (bytes on each device) and spec
           - Device Cnt / Core Cnt: total unique devices/cores running this Op Id
           - Devices / Cores: enumerated lists (may be truncated with "..." for readability)
           - CT Args / Common RT Args: one line per kernel the op runs, with its compile-time args and

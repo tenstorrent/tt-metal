@@ -4,6 +4,7 @@
 
 #include <tt_stl/reflection.hpp>
 #include "data.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <iterator>
 #include <map>
@@ -25,19 +26,28 @@
 
 namespace tt::tt_metal::inspector {
 
-std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) {
-    if (tensor_specs.empty()) {
+std::string stringify_operation_tensors(const std::vector<OperationTensorData>& tensors) {
+    if (tensors.empty()) {
         return "Not captured";
     }
 
     constexpr size_t TENSOR_ARGS_BUFFER_SIZE = 4096;
     fmt::memory_buffer buf;
     buf.reserve(TENSOR_ARGS_BUFFER_SIZE);
-    for (size_t i = 0; i < tensor_specs.size(); ++i) {
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const auto& tensor = tensors[i];
         if (i > 0) {
             fmt::format_to(std::back_inserter(buf), ", ");
         }
-        fmt::format_to(std::back_inserter(buf), "[{}]: {}", i, tensor_specs[i]);
+        // Tensor(role=input, address=0x2d4c40, size=2048, spec=TensorSpec(...)); no address without device memory.
+        // size is the buffer's bytes on each device.
+        fmt::format_to(std::back_inserter(buf), "[{}]: Tensor(role={}", i, tensor.is_output ? "output" : "input");
+        if (tensor.address) {
+            fmt::format_to(std::back_inserter(buf), ", address={:#x}, size={}", *tensor.address, tensor.size);
+        } else if (tensor.per_core) {
+            fmt::format_to(std::back_inserter(buf), ", address=per-core, size={}", tensor.size);
+        }
+        fmt::format_to(std::back_inserter(buf), ", spec={})", tensor.spec);
     }
     return std::string(buf.data(), buf.size());
 }
@@ -65,6 +75,8 @@ Data::Data(std::optional<int> rank, ContextId context_id) :
             get_rpc_server().setGetSocketsCallback([this](auto result) { this->rpc_get_sockets(result); });
             get_rpc_server().setGetGlobalSemaphoresCallback(
                 [this](auto result) { this->rpc_get_global_semaphores(result); });
+            get_rpc_server().setGetTrackedTensorsCallback(
+                [this](auto result) { this->rpc_get_tracked_tensors(result); });
             get_rpc_server().setGetMeshWorkloadRuntimeEntriesCallback(
                 [this](auto result) { this->rpc_get_mesh_workload_runtime_entries(result); });
             get_rpc_server().setGetDevicesInUseCallback([this](auto result) { this->rpc_get_devices_in_use(result); });
@@ -223,6 +235,87 @@ void Data::rpc_get_global_semaphores(rpc::Inspector::GetGlobalSemaphoresResults:
     }
 }
 
+namespace {
+
+template <typename ListBuilder, typename Container>
+void populate_uint32_list(ListBuilder list, const Container& values) {
+    uint32_t i = 0;
+    for (const auto value : values) {
+        list.set(i++, value);
+    }
+}
+
+void populate_tracked_tensor_regions(
+    ::capnp::List<rpc::TrackedTensorRegion>::Builder list, const std::vector<TrackedTensorRegion>& regions) {
+    uint32_t i = 0;
+    for (const auto& region_data : regions) {
+        auto region = list[i++];
+        region.setCoreX(region_data.core_x);
+        region.setCoreY(region_data.core_y);
+        region.setIsDram(region_data.is_dram);
+        region.setAddress(region_data.address);
+        region.setHostPageStart(region_data.host_page_start);
+        region.setNumPages(region_data.num_pages);
+        region.setHostPageStride(region_data.host_page_stride);
+        region.setHasShardCore(region_data.shard_core.has_value());
+        if (region_data.shard_core.has_value()) {
+            auto shard_core = region.initShardCore();
+            shard_core.setX(region_data.shard_core->x);
+            shard_core.setY(region_data.shard_core->y);
+        }
+        region.setNoc1CoreX(region_data.noc1_core_x);
+        region.setNoc1CoreY(region_data.noc1_core_y);
+        region.setDevicePage(region_data.device_page);
+    }
+}
+
+}  // namespace
+
+void Data::rpc_get_tracked_tensors(rpc::Inspector::GetTrackedTensorsResults::Builder& results) {
+    std::lock_guard<std::mutex> lock(mesh_buffers_mutex);
+    // Listed while its allocation lives, if it follows one. A closed mesh's tensors are already dropped.
+    // Collected first: initTensors needs the count.
+    std::vector<const TrackedTensorData*> listed;
+    for (const auto& tensor_data : tracked_tensors_data) {
+        if (!tensor_data.key.allocation_id || live_allocations.contains(*tensor_data.key.allocation_id)) {
+            listed.push_back(&tensor_data);
+        }
+    }
+    auto tensors = results.initTensors(listed.size());
+    uint32_t i = 0;
+    for (const TrackedTensorData* listed_tensor : listed) {
+        const TrackedTensorData& tensor_data = *listed_tensor;
+        auto tensor = tensors[i++];
+        tensor.setName(tensor_data.name);
+        tensor.setAddress(tensor_data.address);
+        tensor.setDataType(tensor_data.data_type);
+        tensor.setLayout(tensor_data.layout);
+        tensor.setBufferType(tensor_data.buffer_type);
+        tensor.setMemoryLayout(tensor_data.memory_layout);
+        populate_uint32_list(tensor.initLogicalShape(tensor_data.logical_shape.size()), tensor_data.logical_shape);
+        populate_uint32_list(tensor.initPaddedShape(tensor_data.padded_shape.size()), tensor_data.padded_shape);
+        populate_uint32_list(tensor.initPhysicalShape(tensor_data.physical_shape.size()), tensor_data.physical_shape);
+        populate_uint32_list(tensor.initTileShape(tensor_data.tile_shape.size()), tensor_data.tile_shape);
+        populate_uint32_list(tensor.initFaceShape(tensor_data.face_shape.size()), tensor_data.face_shape);
+        tensor.setTransposeWithinFace(tensor_data.transpose_within_face);
+        tensor.setTransposeOfFaces(tensor_data.transpose_of_faces);
+        tensor.setPageSize(tensor_data.page_size);
+        tensor.setAlignedPageSize(tensor_data.aligned_page_size);
+        tensor.setNumPages(tensor_data.num_pages);
+        populate_uint32_list(
+            tensor.initShardShapeInPages(tensor_data.shard_shape_in_pages.size()), tensor_data.shard_shape_in_pages);
+        populate_uint32_list(tensor.initChipIds(tensor_data.chip_ids.size()), tensor_data.chip_ids);
+        populate_tracked_tensor_regions(tensor.initRegions(tensor_data.regions.size()), tensor_data.regions);
+        auto chip_regions = tensor.initChipRegions(tensor_data.chip_regions.size());
+        uint32_t j = 0;
+        for (const auto& chip_data : tensor_data.chip_regions) {
+            auto chip = chip_regions[j++];
+            chip.setChipId(chip_data.chip_id);
+            populate_tracked_tensor_regions(chip.initRegions(chip_data.regions.size()), chip_data.regions);
+        }
+    }
+}
+
 void Data::rpc_get_mesh_workload_runtime_entries(
     rpc::Inspector::GetMeshWorkloadRuntimeEntriesResults::Builder& results) {
     std::lock_guard<std::mutex> ring_lock(runtime_entries_mutex);
@@ -245,7 +338,7 @@ void Data::rpc_get_mesh_workload_runtime_entries(
         entry.setWorkloadId(re.workload_id);
         entry.setRuntimeId(re.runtime_id);
         entry.setOperationName(std::string(re.operation_name));
-        entry.setOperationParameters(stringify_tensor_specs(re.tensor_specs));
+        entry.setOperationParameters(stringify_operation_tensors(re.tensors));
         entry.setTraceId(re.trace_id.has_value() ? **re.trace_id : kNoTraceId);
     };
 
