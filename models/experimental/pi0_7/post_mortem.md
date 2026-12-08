@@ -1,0 +1,189 @@
+# π0.7 on Tenstorrent: post-mortem and running log
+
+A running record of the π0.7 bring-up on Blackhole: what we are building, where each piece comes from,
+what went wrong and how we fixed it. Newest entries at the bottom of the log. Written to be shared.
+
+- Started: 2026-12-08
+- Machine: 32-chip Blackhole Galaxy (BH GLX), single-chip runs use one chip as `MESH_DEVICE=P150`
+- Code: tt-metal branch `sdawle/pi07_bh_glx`, cloned to `/home/user/sdawle/pi07`, branched from our 16-chip π0.5 branch
+  `sdawle/pi05_tiny_tile_integration` at `bf6798b76e` so the socket pipeline code is there to reuse
+- This file: `models/experimental/pi0_7/post_mortem.md`; benchmarks in `models/experimental/pi0_7/tests/perf/`
+- Logs (not in git): `/home/user/sdawle/pi07_logs/`
+- Reference code (not in git): `/home/user/sdawle/pi07/reference/acastapaloma_pi` — the repo has **no license**, so we
+  read and run it locally but never copy it into tt-metal
+
+---
+
+## 1. What we are building
+
+π0.7 (Physical Intelligence, arXiv 2604.15483v2) is the π0.5 layout scaled up and given a richer prompt.
+We build **only the VLA policy**. The high-level subtask policy and the 14B world model that draws subgoal
+images are out of scope; their outputs (subtask text, subgoal images) are treated as inputs.
+
+| Block | π0.7 (paper) | Status | Where it comes from |
+|---|---|---|---|
+| Vision encoder | SigLIP So400m from Gemma3, 448×448, MEM history (≤6 frames, 1 s stride) | to build | Gemma3 vision in tt-metal (`models/demos/multimodal/gemma3/tt/`) + new MEM temporal attention |
+| Projector | Gemma3 multimodal projector (pool → 256 tokens, RMSNorm, linear to 2560) | exists | Gemma3 demo; pool 2×2 at 448 px instead of 4×4 at 896 px |
+| Language model | Gemma3 4B text (34 layers, width 2560, 8 Q / 4 KV heads, 5 local : 1 global) | exists, prefill only | Gemma3 demo / `tt_transformers` |
+| Action expert | 860M, flow matching, adaRMS, 50 action tokens, 5 steps | to build | our π0.5 expert (`tt_pipeline/denoise_block.py`) resized |
+| State tokens | linear projection, 1 token per history frame | to build | new, small |
+| Attention mask | block-causal + subgoal block, action tokens never see FAST | to build | our π0.5 `PI0_UPSTREAM_MASKS` path + subgoal block |
+| Torch reference | full model at paper sizes | exists (third party) | [AcastaPaloma/pi](https://github.com/AcastaPaloma/pi) `pi_model/`, commit `ae1e994` |
+| Weights | none official | — | Gemma3-4B public weights + random expert until PI releases weights |
+
+## 2. Sources
+
+| Source | Used for | Trust |
+|---|---|---|
+| π0.7 paper, arXiv 2604.15483v2 (Sec. V–VII, App. A-B, A-D) | architecture, prompt, runtime, latency | ground truth |
+| pi.website/blog/pi07, pi07.pdf | — | blocked by a Vercel bot check when fetched |
+| AcastaPaloma/pi `pi_model/` + `docs/PI07_IMPLEMENTATION.md` | sizes the paper omits (expert 34 layers × 1216, MEM every 4th layer, 256 tokens/image) | assumption, label as such |
+| tt-metal `models/demos/multimodal/gemma3/` | Gemma3 text + vision on TT | Tenstorrent code |
+| Our π0.5 16-chip branch | prefill/denoise split, sockets, KV migration, adaRMS expert | our code |
+| HF `unsloth/gemma-3-4b-it` | Gemma3-4B weights (official repo is gated) | mirror, file sizes match official |
+
+## 3. Assumptions to revisit when official weights arrive
+
+| Assumption | Value used | Source |
+|---|---|---|
+| Expert layers / width / MLP | 34 / 1216 / 4608 | AcastaPaloma |
+| Tokens per image at 448 px | 256 (2×2 pool) | AcastaPaloma, Gemma3 projector math |
+| MEM temporal layers | every 4th SigLIP layer, past frames dropped after layer 24 | AcastaPaloma |
+| Action dim | 32 | π0.5 convention |
+| Vision position embedding | Gemma3's 64×64 grid interpolated to 32×32 | AcastaPaloma `weights.py` |
+
+---
+
+## 4. Log
+
+### 2026-12-08: Is π0.7 already anywhere?
+
+- **Searched:** all 13,534 tt-metal branches, GitHub, Hugging Face.
+- **Found:** no π0.7 in tt-metal (only `sfpi-7.9x` false positives). No official weights; openpi has π0, π0-FAST, π0.5 only.
+  Hugging Face "pi07" checkpoints are π0.5-shaped models trained with π0.7's prompt format.
+- **Decision:** build from the paper; use AcastaPaloma/pi as the PyTorch reference for PCC.
+
+### 2026-12-08: Is Gemma3-4B on Blackhole already done?
+
+- **main:** `models/demos/multimodal/gemma3/` has text + vision. PERF.md lists Gemma3-4B **P150 accuracy only**
+  (top-1 86 / top-5 97.6 performance mode); speed is "N/A"; no vision numbers on Blackhole.
+  CI runs the 4B e2e and unit tests on WH N150 only; BH P150 runs only the seqlen sweep.
+- **Branches:** 110 named gemma3, of which 101 (`mvasiljevic/gemma31b-*`) are Gemma **4** 31B. The real Gemma3 ones:
+  - `gtobar/tt-opt-gemma3-p150-decode` (2026-10-02): decode matmul tuning on one P150, **12B** (dims 3840/15360).
+  - `tvardhineni/gemma3_perf_handover` (2026-08-07): BH numbers for 12B/27B, e.g. 12B on 1× P150: TTFT 68.1 ms, 31.42 tok/s.
+  - `tvardhineni/gemma3_optims` (2026-07-31): per-op profile; matmul is 60–75% of decode time.
+- **Issue found in the handover notes:** Gemma3 **vision OOMs in L1 on Blackhole** in `nlp_concat_heads`
+  (needs 786 KB/bank, 642 KB free). Not fixed on main as of 2026-12-08. Same encoder π0.7 needs.
+- **Takeaway:** decode tuning doesn't help π0.7 (no token-by-token generation). Prefill and the 448 px vision encoder
+  are what matter, and neither has Blackhole numbers.
+
+### 2026-12-08: Gemma3-4B weights
+
+- **Issue:** `google/gemma-3-4b-it` is gated (HTTP 401); no HF token on the box.
+- **Resolution:** downloaded the public mirror `unsloth/gemma-3-4b-it` to `/home/user/hf_models/gemma-3-4b-it`
+  (8.1 GB). Both safetensors shards match the official repo byte-for-byte in size (4,961,251,752 and 3,639,026,128);
+  the official LFS hashes are hidden behind the gate, so verify hashes once a token is available.
+
+### 2026-12-08: Gemma3-4B baseline on one BH chip
+
+Setup: `TT_VISIBLE_DEVICES=0 MESH_DEVICE=P150`, Gemma3 code as of tt-metal `bf6bf0a240` (2026-07-02, inherited by our branch),
+`performance` precision (BFP4 MLP, BFP8 attention). Runs were made with the pi05 tree's build (same commit) while the pi07
+tree was still building, so eager (untraced) numbers carry some host noise; traced numbers are device-bound.
+
+**Stock text demo** (`text_demo.py -k "performance and batch-1"`, 128-token prompt): TTFT 61.4 ms, decode 33.8 tok/s/user
+(29.6 ms/token). PASSED. Decode is irrelevant for π0.7; TTFT here is untraced prefill and mostly host dispatch.
+
+**Issue:** `-k long-context-1k` dies with `Fatal Python error: Floating point exception` in the decode warmup
+(`attention.py:692 forward_decode`, page table shape `[1, 0]`). Prefill warmups at 1024 and 2048 finished first.
+**Resolution:** not fixed (decode only, π0.7 never decodes). Wrote our own prefill benchmark instead:
+`tests/perf/bench_gemma3_4b_prefill.py` (calls `Transformer.ttnn_prefill_forward` with `get_last_token=-1`, which returns
+before the final norm and LM head, i.e. exactly the 34 layers π0.7 needs for its KV).
+
+**Prefill, 34 layers, batch 1, median of 10:**
+
+| Tokens | Eager | Traced | ≈ TFLOP/s |
+|---|---|---|---|
+| 128 | 44.2 ms | 29.6 ms | dispatch-bound |
+| 1,024 | 68.8 ms | **68.3 ms** | ~97 |
+| 2,048 | 143.0 ms | **142.7 ms** | ~92 |
+
+π0.7's prefix is ~830 (minimal) to ~1,860 tokens (4 cams + 3 subgoals), so stock Gemma3-4B alone costs **~60–130 ms on one
+chip**. For comparison our tuned π0.5 Gemma-2B prefill runs at roughly twice the FLOP rate, so the π0.5 prefill tricks
+(tile-16 / fused MLP / matmul configs) should carry over.
+
+**Vision encoder + projector** (`tests/perf/bench_gemma3_vision.py`, eager, includes host patch unfold + upload):
+
+| Size | Batch | Time | Per image | Encoder PCC vs HF |
+|---|---|---|---|---|
+| 896 px (stock) | 1 | 369 ms | 369 ms | 0.979 |
+| 896 px | 4 | 1,381 ms | 345 ms | — |
+| 448 px (π0.7) | 1 | 47.5 ms | 47.5 ms | 0.949 |
+| 448 px | 4 | 135.7 ms | 33.9 ms | — |
+
+- **No L1 OOM on one P150**, at 896 or 448 px. The OOM in the handover notes was on a multi-chip (P300) config.
+- **448 px works by config alone:** set `vision_chunk_size=448` and interpolate the 64×64 position embedding to 32×32
+  (bicubic, as HF does); the projector then pools 2×2 and still emits 256 tokens per image.
+- **Issue:** encoder PCC drops from 0.979 (896) to 0.949 (448).
+  **Checked:** our interpolation is exact. On CPU, HF with our 32×32 table vs HF `interpolate_pos_encoding=True` gives
+  PCC 1.000000, max abs diff 0.0 (the checkpoint stores the table in fp32). So the drop is on-device numerics, not the
+  weights. **Open:** per-layer PCC at 448 px; the test also feeds `torch.rand` in [0, 1], not normalised [-1, 1] pixels.
+- **Issue:** vision is far too slow for π0.7 (4 images ≈ 136 ms, untraced, host unfold). Needs the π0.5 SigLIP treatment:
+  on-device patch embedding, trace, per-camera chips.
+
+**Single-chip budget so far (stock code):** 3 cams × ~34 ms vision + ~60 ms prefill (830 tokens) + expert ≈ 170+ ms,
+vs the paper's 38 ms on an H100. The model fits on one chip; speed is the problem, which is what the pipeline is for.
+
+---
+
+## 5. Design notes: reusing the π0.5 16-chip socket pipeline
+
+### What π0.5 taught us (from `tt_bh_glx/TRACED_PIPELINE_JOURNEY.md` and the 16-chip work)
+
+| Lesson | Consequence for π0.7 |
+|---|---|
+| One trace per **stage mesh**, not per chip; ops on 1×1 child submeshes record empty traces and deadlock at capture | keep the stage-mesh pattern: vision mesh, prefill mesh, denoise mesh |
+| Inside a stage: `point_to_point`; between stages: `send_direct_async` sockets | same split |
+| FABRIC_1D sockets only reach a **direct, collinear neighbour**; FABRIC_2D `point_to_point` hangs | lay stages out as adjacent rows/columns so every hand-off is one hop |
+| On-device KV migration replaced a 265 ms host bounce with ~11 ms | essential: π0.7's KV is 6–14× bigger (below) |
+| `point_to_point` doesn't take bf8_b: send bf16, typecast after | same constraint for the bigger KV |
+| Production 16-chip: row 0 TP=8 prefill, row 1 8-stage `matmul_decode` denoise → 24 ms (π0.5, 3 cams, 5 steps) | the template to start from |
+
+### Size of the job (rough FLOPs per inference, assumed sizes)
+
+| | Vision | Language model prefill | Expert (5 steps) | Total | KV (bf16) |
+|---|---|---|---|---|---|
+| π0.5, 3 cams (our runs) | 0.7 TF | 4.0 TF | 0.3 TF (10 steps) | ~5 TF | 18 MB |
+| π0.7 minimal, 3 cams, ~830 tokens | 2.9 TF | 5.5 TF | 0.4 TF | ~8.8 TF | 116 MB |
+| π0.7 4 cams + 3 subgoals, ~1,860 tokens | 6.8 TF | 12.9 TF | 0.4 TF | ~20 TF | 259 MB |
+| + MEM history (4 cams × 6 frames) | +~21 TF | | | ~41 TF | |
+
+π0.5 ran ~5 TF in 33 ms on one chip. Scaling naively: π0.7 minimal ≈ 60 ms on one chip, full context with history ≈ 250+ ms.
+This matches the paper's 38 ms → 127 ms spread on an H100 and says the full model needs the Galaxy.
+
+### Structure that makes π0.7 a good fit for a pipeline
+
+1. **Vision is independent per camera.** Each camera (with its history) can run on its own chip with no communication;
+   only 256 tokens × 2560 per camera move on to the language model. π0.5 already has `vision_slice.SigLIPCameraSlice`.
+2. **Subgoal images change at most every ~4 s** (world-model refresh), while the policy runs every ~0.3 s.
+   Encode them once when they arrive, on spare chips, and keep the 3 × 256 tokens resident: removes ~40% of vision work
+   from the per-inference path.
+3. **The expert is memory-bound and small enough to live in L1 across 8 chips:** 0.86 GB bf8 / 8 ≈ 107 MB per chip, plus
+   15–32 MB of KV per stage, against ~180 MB L1 per Blackhole chip (120 banks × 1.5 MB). Same trick as π0.5's 8-stage denoise,
+   now 34 layers (~4–5 per stage) instead of 18.
+4. **KV hand-off grows 6–14×.** Split over 8 adjacent row-to-row sockets it is 15–32 MB per link; at tens of GB/s per
+   Ethernet link that is about a millisecond, if the on-device migration path from π0.5 is reused.
+5. **Prefill TP=8 maps cleanly:** Gemma3-4B has 8 query heads (one per chip) and 4 KV heads (each replicated on 2 chips;
+   π0.5's single KV head was replicated on all 8). MLP 10,240 / 8 = 1,280 per chip.
+6. **MEM history is the expensive part and probably not cacheable:** in the reference, temporal attention is causal in time but
+   the time code is relative to "now", and the frames slide each inference, so past-frame activations change every call.
+   Confirm against the MEM paper before designing around it.
+
+### Candidate layouts
+
+| Option | Chips | Rows | Notes |
+|---|---|---|---|
+| A. π0.5 layout as is | 16 | row 0: vision + prefill TP=8; row 1: 8-stage expert | smallest change; vision serialised before prefill |
+| B. Three-stage | 24 | row 0: vision, one camera per chip (+ async subgoal encode on spare chips); row 1: prefill TP=8; row 2: 8-stage expert | every hand-off is row-to-row adjacent, as FABRIC_1D sockets need |
+| C. B + history on more chips | 32 | split each camera's 6-frame history across 2 chips | only if history turns out to dominate |
+
+Plan: measure the single-chip pieces first (Gemma3-4B prefill at ~1k/2k tokens, SigLIP at 448 px), then build A, then B.
