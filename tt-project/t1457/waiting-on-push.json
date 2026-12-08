@@ -1,20 +1,23 @@
 {
  "status": "waiting",
- "summary": "The push of the reviewed Flash land head 297e7379abb5 to ltx-rt is started: `ttp push --detach` in tt-project/worktrees/t1456-land, after GitHub ssh from blx04 answered. The review verdict is pass (run 5514): the delta ddc859a8060c..297e7379abb5 is one test-side line, the checks passed on the exact head (run 5506), task #1456's swap job on it read state check ok with both clip pairs bit-identical, and the lean lane passed with 3 notes. When the push lands, tt-project/t1457/after-push.sh posts the landed note and the note to sulphur with the told misses and records done; a push that does not land wakes this task.",
- "waiting_for": "the detached `ttp push` of land head 297e7379abb5 to ltx-rt (its checks, then the push)",
+ "summary": "The review verdict is unchanged: pass on task #1456's Flash land head 297e7379abb5 (local branch ttp/t1456-flash-land, 880 added lines; checks passed in run 5506, the swap job blx04 004 passed, lean lane pass with 3 notes). As the coordinator's updates of 06:30 and 06:42 PST order, I started its push to ltx-rt again at 09:46 EST with `ttp push --detach` (pid 1502985, marker tt-project/state/pushes/t1457-20261208-144620-1500349.json), after putting the land branch back from the dead push's rebased twin 71319025351c (range-diff: all six patches equal) onto the reviewed head. Task #1476's finding says a fresh push is not affected by the TypeError that killed the push of 08:25 EST. The push queues for the ltx-rt lock behind task #1487's push, which still waited at blx04's host load gate at 09:49 EST (load 42-85 on 32 cores); if that push still holds the lock at about 10:01 EST, mine gives up on the lock (exit 75) and the wait then sleeps until the lock is free. The note to sulphur and the landed hand-off now carry the final-head rows: tracking-shot hitch 1.75 / 2.05 / 1.60 (mean 1.80) against the line 1.61, and task #1465's background rows on text requests (speed defaults on over off: 1.337 / 1.039 / 0.893 at seeds 42 / 43 / 44, mean 1.09, line 1.10). I changed no code, loosened no gate, submitted no device job and propose no follow-up.",
+ "waiting_for": "the detached `ttp push` of land head 297e7379abb5 to ltx-rt: its turn at the ltx-rt push lock (held by task #1487's push, which waits at blx04's load gate), then its checks and the push",
  "retry_when": "bash /home/smarton/fasth3/tt-metal/tt-project/t1457/push-probe.sh",
  "on_pass_cmd": "bash /home/smarton/fasth3/tt-metal/tt-project/t1457/after-push.sh",
  "retry_after_s": 900,
  "wake_tier": "light",
- "next_step": "Only if after-push.sh exits non-zero: run `bash tt-project/t1457/push-probe.sh` and read its line. `not pushed` with exit 4 (a check failed): hand off failed with the output. Exit 3 (rebase conflict) or 5 (the branch kept moving): ask for wake tier standard with retry_after_s 0. Killed (no outcome): `bash tt-project/t1457/push.sh` once more. A refused note: post it by hand from tt-project/t1457/sulphur-note.txt.",
+ "next_step": "after-push.sh ends the task itself when the push landed (landed note, note to sulphur, done hand-off). Woken only if it exits non-zero: read `tail -5` of the push log named in /home/smarton/fasth3/data/t1457/push.marker. (a) It ends with the give-up on the ltx-rt push lock (exit 75) and `ttp push --free` passes: if `git -C tt-project/worktrees/t1456-land rev-parse HEAD` is not 297e7379abb5fa9e4d31004895664834fcf8151a but a clean rebased twin (git range-diff all `=`), `git -C tt-project/worktrees/t1456-land reset -q --hard 297e7379abb5fa9e4d31004895664834fcf8151a`; then `bash tt-project/t1457/push.sh` once and hand off waiting with this same retry_when, on_pass_cmd and wake_tier light. Never restart a push that waits at the load gate or runs its checks. (b) A check failed (exit 4): change no code, `ttp note` the failing test ids, `ttp notify` at normal, hand off failed. (c) A traceback of ttp push itself: no loop; `ttp notify` at normal starting 'PUSH BROKEN:' with the last frames, keep the head. (d) Rebase conflict (exit 3) or the branch kept moving (exit 5): ask for wake tier standard. Details: tt-project/t1457/NOTES.md, section 'Run 5644'.",
  "artifacts": [
   "/home/smarton/fasth3/tt-metal/tt-project/t1457/NOTES.md",
-  "/home/smarton/fasth3/tt-metal/tt-project/t1457/ponytail-297e7379abb5.json"
+  "/home/smarton/fasth3/tt-metal/tt-project/t1457/ponytail-297e7379abb5.json",
+  "/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1457-20261208-144620-1500349.log"
  ],
  "metrics": {
   "reviewed_head": "297e7379abb5fa9e4d31004895664834fcf8151a",
   "added_lines": 880,
   "lean_lane": "pass, 3 notes",
-  "checks_run": 5506
- }
+  "checks_run": 5506,
+  "push_started": "09:46 EST 2026-12-08"
+ },
+ "followups": []
 }

@@ -6,7 +6,8 @@ Tested on blx04 on this exact code (job 004 of FastH3 task #1456): the switch to
 
 What it misses, told with the landing so you know before you serve it:
 - Latent PCC against the author's code is 0.98867, under our line of 0.99.
-- The hitch rows read 1.67 / 1.79 / 1.60 against our line of 1.61.
+- On a tracking shot Flash hitches more than the 8-step HyperFlow you serve. The largest frame step over the clip's median, on the landed code at 6 forwards, seeds 44 / 42 / 43: 1.75 / 2.05 / 1.60 (mean 1.80) against our line of 1.61; served 8-step reads a mean of 1.38. By eye there is no seam, double subject or cut. Background kept on those clips: 0.235 / 0.118 / 0.221 (mean 0.191).
+- Text requests, background (the tracking shot from text, 6 forwards, same noise; FastH3 task #1465's rows): with the tree's speed defaults on over off, the background stability ratio is 1.337 at seed 42, over our line of 1.10 (the two arms are different scenes there, and stills at frames 40, 120 and 200 show no smear, doubling or slide), 1.039 at seed 43 and 0.893 at seed 44, mean 1.09.
 - With the tree's speed defaults on (as 8-step HyperFlow is served) against the same clip with them off, the picture rows miss our lines.
 - The switch from a pipeline that has the HyperFlow adapter is checked by state only, with no clip.
 - The device test case test_flash_end_to_end[blackhole-4x8-fl2va-6fwd-10s] has not passed yet: it was cut three times (blx04 jobs 777, 992 and 997) while compiling and warming cold, with no failure line. It cannot finish cold inside one 600 s job; a FastH3 task is queued to make it fit. Until then the swap clips above are its device test.

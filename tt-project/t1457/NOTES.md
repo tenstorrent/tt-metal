@@ -214,3 +214,36 @@ New land head: 297e7379abb5fa9e4d31004895664834fcf8151a (branch `ttp/t1456-flash
   lane file lies unedited), then `push-probe.sh`, then run 5602's `after-push.sh` (the notes and the done hand-off).
 - A wake means one of these failed: read `restart-push.sh`'s exit (7 no proof by the deadline, 2 land worktree moved,
   5 or 75 from `push.sh`) or the new push's log, and judge. Never `git push`, never edit the change.
+
+## Run 5644, 2026-12-08 09:45 EST: the push runs again
+
+Woken by the coordinator's updates of 06:30 and 06:42 PST 12-08: the proof file gates no push any more (task #1476's
+finding: the TypeError came from a harness update under the waiting push; a fresh push is not affected); start the
+push now, queue for the ltx-rt lock behind task #1487's push, wait on it with light wakes.
+
+- The dead push of 08:25 EST had left the land branch on its rebased twin 71319025351c (range-diff: six patches, all
+  `=`). Put back on the reviewed head 297e7379abb5 (clean worktree), then `push.sh`.
+- Push started 09:46 EST: pid 1502985, marker `tt-project/state/pushes/t1457-20261208-144620-1500349.json` (also in
+  `/home/smarton/fasth3/data/t1457/push.marker`), log beside it. It waits for the ltx-rt push lock, held by task
+  #1487's push since 09:10 EST, which sits at blx04's host load gate (load 42-85 on 32 cores at 09:49 EST).
+  The lock wait is 900 s once first in line: if task #1487's push still holds the lock at about 10:01 EST, mine
+  ends with exit 75. That is no failure of the change.
+- `push-probe.sh` (the `retry_when`) now covers that: it stays "not yet" with one fixed line while the push runs
+  and, after a give-up on the lock, while another push holds the lock. It passes when the push landed, when the push
+  gave up and the lock is free, or when the push ended any other way.
+- `after-push.sh` (the `on_pass_cmd`): landed, it posts the `landed:` note and the note to sulphur and writes the
+  done hand-off. Not landed, it exits 3 and a light run is woken:
+  - log ends with the lock give-up (exit 75): the lock is free; if the land worktree is on a rebased twin of the
+    reviewed head (check with `git range-diff`, all `=`) and clean, reset it to 297e7379abb5; run
+    `bash tt-project/t1457/push.sh` once (it needs the run's `$TTP_RUN_DIR`); hand off waiting on `push-probe.sh`
+    with `after-push.sh` again. Never restart a push that waits at the load gate or runs its checks.
+  - a check failed (exit 4): change no code, note the failing test ids, `ttp notify` at normal, hand off `failed`.
+  - a traceback like the TypeError again: no loop; `ttp notify` at normal starting `PUSH BROKEN:` with the last
+    frames; keep the head.
+  - rebase conflict (3) or the branch kept moving (5): a standard run judges.
+- `sulphur-note.txt` and the summary in `after-push.sh` now carry the final-head rows (coordinator, 00:12 and 00:15
+  PST 12-08): tracking-shot hitch 1.75 / 2.05 / 1.60 (mean 1.80) against the line 1.61, served 8-step mean 1.38,
+  background kept 0.235 / 0.118 / 0.221; text requests, background ratio with speed defaults on over off 1.337 /
+  1.039 / 0.893 at seeds 42 / 43 / 44 (line 1.10), mean 1.09. Tables: `/home/smarton/fasth3/data/t1465/post/PAN.txt`,
+  `BG-SvO.txt`.
+- `restart-push.sh` and `spill-probe.sh` are obsolete (they waited on the proof file).

@@ -11,7 +11,7 @@ REVIEWED=297e7379abb5fa9e4d31004895664834fcf8151a
 case "$TTP_RESULT" in $P/tt-project/state/runs/*/*) ;; *) echo "\$TTP_RESULT is outside the project's run folder"; exit 6;; esac
 [ -s $S/push.marker ] || { echo "no push was started (no $S/push.marker)"; exit 3; }
 $TTP push --result "$(cat $S/push.marker)" --pushed; rc=$?
-[ $rc = 0 ] || { echo "the push did not land (ttp push --result --pushed rc $rc): read its log and judge"; exit 3; }
+[ $rc = 0 ] || { echo "the push did not land (ttp push --result --pushed rc $rc). If its log ends with the give-up on the ltx-rt push lock (exit 75): the lock is free now, start it again once with: bash $D/push.sh (a run's step; reset the land worktree to $REVIEWED first if the dead push left its rebased twin there), then hand off waiting on push-probe.sh again. Else read its log and judge."; exit 3; }
 # The landed commit: the push record's `sha` (it differs from the reviewed head when ttp push rebased); without a
 # readable record, the land worktree's head, if origin/ltx-rt holds it.
 m=$(cat $S/push.marker); mf=$m; [ -f "$mf" ] || mf=$P/tt-project/state/pushes/$m.json
@@ -52,7 +52,10 @@ summary = (
     "swap job (blx04 job 004) read state check ok, H1 bit-identical to H0 and F2 bit-identical to F1, and the lean "
     "lane passed with 3 notes (unused device time_embedder, dead ref2va branches in the device test, two "
     "overlapping adopt/release tests), all held by the task queued for after the push. Told with the push and in "
-    "the note to sulphur: hitch 1.67 / 1.79 / 1.60 against the line 1.61; latent PCC 0.98867 against 0.99; the "
+    "the note to sulphur: tracking-shot hitch 1.75 / 2.05 / 1.60 (mean 1.80) against the line 1.61 and "
+    "served 8-step's 1.38, with no seam, double subject or cut by eye; task #1465's background rows on text "
+    "requests (speed defaults on over off: 1.337 at seed 42, over the 1.10 line, 1.039 and 0.893 at seeds 43 "
+    "and 44, mean 1.09); latent PCC 0.98867 against 0.99; the "
     "S-against-O picture rows miss; swap W2 checked by state only; the device test case "
     "test_flash_end_to_end[blackhole-4x8-fl2va-6fwd-10s] was cut three times (blx04 jobs 777, 992, 997) while "
     "compiling and warming cold, with no failure line, and cannot finish cold inside one 600 s job; the land head "
