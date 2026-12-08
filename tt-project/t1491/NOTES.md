@@ -148,3 +148,43 @@ step table), 721 (ff1/to_qkv LoFi), 791 (to_out), 648 (AdaLN), 1474 (floor 2.40 
   more job at 64 MiB). 2) rewrite `split1491.py` for forwards by op-id range from the DenoiseStep marks (median over
   the complete forwards), run via `fasth3-cpu` with `python -I`, `--out /home/smarton/fasth3/data/t1491/rows/split-10s`.
   3) same for the 15 s job. 4) reconcile, notes `ROWS flash forward split`, cut list, result.json.
+
+## 01:50 PST 12-08 (run 5540): job 030 (10 s) split done; job 032 (15 s) running
+
+Job 030 (chain prof2, label pr2, 243 frames, seed 44, first + last): CSV written (`/home/smarton/fasth3/data/t1491/out/pr2/ops.030.csv`,
+35.7 MB, 343,605 rows; marks in `prof.030.json`). Mesh close with 32 MiB FIFOs took 130 s (01:40:13 to 01:42:23 PST); the consumer
+missed 9.78 GB of frames, so forwards 1-3 are partial and forwards 4, 5, 6 have every row (1,125 ids x 32 chips = 36,000 rows each).
+
+`split1491.py` rewritten: a forward = the 1,125 op ids before each DenoiseStep mark (op ids 8899, 10024, ... 14524; CSV id = hook id,
+shift 0), names from the hook records, median over the complete forwards. Run:
+`tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1491/split1491.py <prof.json> <ops.csv> --unprofiled-ms N --out <prefix>`
+Output of 10 s: `/home/smarton/fasth3/data/t1491/rows/split-10s.{txt,json,ids.csv}`.
+
+10 s, ms a forward (mean chip, forwards 4-6; profiled wall 2,206.5; unprofiled 2,225 from task 1474):
+| bucket | programs | ms | share | fastest chip | slowest chip |
+| attention SDPA op (ring matmuls, softmax, ring gather) | 47 | 1,476.4 | 66.9% | 1,382.1 | 1,528.0 |
+| ff1 (gather + matmul) | 47 | 230.9 | 10.5% | 225.8 | 238.8 |
+| to_qkv (gather + matmul) | 47 | 170.7 | 7.7% | 160.2 | 190.3 |
+| to_out (gather + matmul) | 47 | 118.1 | 5.4% | 85.7 | 198.9 |
+| ff2 (matmul + reduce-scatter) | 47 | 99.8 | 4.5% | 95.6 | 107.3 |
+| norms (norm1, norm2, norm_q, norm_k, norm_out) | 189 | 50.1 | 2.3% | 48.0 | 53.6 |
+| in and out (projections, embeddings, AdaLN-out, sampler step) | 43 | 18.3 | 0.8% | | |
+| scale, shift and gate matmuls (12 a block) | 564 | 17.9 | 0.8% | | |
+| heads split and join | 94 | 16.8 | 0.8% | | |
+| sum of op buckets | 1,125 | 2,199.0 | 99.7% | | |
+| device gaps between kernels | | 5.9 | 0.3% | | |
+| host outside the device span | | 1.5 | 0.1% | | |
+| profiler overhead (profiled - unprofiled) | | -18.5 | (inside run-to-run spread) | | |
+
+Finding: the chips' cycle counters do not run at one rate (1.35 cycles per ns idle, 1.12-1.21 inside a forward), so the split uses
+the CSV's ns column; cycles only size the gaps, at each chip's own rate over the forward. Kernels do not overlap on a chip.
+The forward is device-bound: 99.7% is kernel time, host gaps about 7 ms.
+
+State: chain prof2 done (`prof2.done`). `seq3b` started chain prof3 = `pr3=ex4s-n362-f6-e-s44` (15 s): blx04 job 032 submitted
+01:43:19 PST, running at 01:47 PST (out dir `/home/smarton/fasth3/data/t1491/out/pr3/`, `ops.032.csv` 0 bytes until mesh close).
+Jobs used: 014, 022, 030, 032 (4 of 7).
+
+Next step: when `seq3b.rc` exists (`ttp detach --check tt-project/state/runs/5540/seq3b.rc`): run split1491.py on
+`out/pr3/prof.032.json` + `ops.032.csv` with `--out /home/smarton/fasth3/data/t1491/rows/split-15s` and the 15 s unprofiled
+forward of task 1474; if under one complete forward, one more job at 64 MiB FIFOs (`run1491.sh`). Then note
+`ROWS flash forward split` (15 s), `fasth3-reconcile bucket` lines, obligation receipt o569, result.json with the ranked cuts.
