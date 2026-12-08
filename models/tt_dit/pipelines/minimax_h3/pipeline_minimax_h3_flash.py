@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,8 +15,8 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 
-from ...models.transformers.minimax_h3.agmm_config import TABLE_FLOOR_FLAG
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
@@ -23,9 +24,11 @@ from .weights_minimax_h3 import ALLOW_DOWNLOAD_ENV, WeightsNotFoundError
 
 FLASH_REPO_ID = "VideoRebirthAI/hyperflow-h3-flash"
 FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
-# The ladder rungs, by (task, TP, SP), where Flash reads the fused-matmul block table with its floor: each was
-# measured on that mesh to save 0.2 s or more a clip with the picture held. TABLE_FLOOR_FLAG=0 turns them all off.
+# The ladder rungs, by (task, TP, SP) of a Blackhole mesh, where Flash reads the fused-matmul block table with its
+# floor: each was measured there, on first + last clips, to save 0.2 s or more a clip with the picture held.
+# TABLE_FLOOR_FLAG=0 turns them all off.
 FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824,)}
+TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
 
@@ -234,9 +237,17 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
 
     def _table_floor_rungs(self) -> tuple[int, ...]:
-        if os.environ.get(TABLE_FLOOR_FLAG) == "0":
+        if os.environ.get(TABLE_FLOOR_FLAG) == "0" or not is_blackhole():
             return ()
         return FLASH_TABLE_FLOOR_RUNGS.get((self.task, self.tp_factor, self.sp_factor), ())
+
+    def _request_ladder(self, keyframe_anchors: Sequence[str]) -> tuple[int, ...]:
+        """A first + last request picks from the whole ladder. Any other keeps the rungs it had: the table-floor
+        rungs under the top one were measured on first + last clips only."""
+        if {"first", "last"} <= set(keyframe_anchors):
+            return self.bucket_ladder
+        floor = self._table_floor_rungs()
+        return tuple(rung for rung in self.bucket_ladder[:-1] if rung not in floor) + self.bucket_ladder[-1:]
 
     @classmethod
     def release(cls, pipeline: MiniMaxH3Pipeline) -> None:
