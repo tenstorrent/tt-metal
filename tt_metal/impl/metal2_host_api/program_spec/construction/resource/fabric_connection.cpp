@@ -71,6 +71,7 @@ bool IsFabricNodeOfSystem(const tt::tt_fabric::ControlPlane& control_plane, cons
 std::vector<ResolvedFabricConnectionTarget> ResolveTargets(
     const tt::tt_fabric::ControlPlane& control_plane,
     bool is_2d_fabric,
+    bool is_flat_addr,
     const FabricNodeId& src,
     const experimental::FabricConnectionsSpec& connection) {
     std::vector<ResolvedFabricConnectionTarget> resolved;
@@ -110,14 +111,16 @@ std::vector<ResolvedFabricConnectionTarget> ResolveTargets(
         }
     }
 
-    std::set<RoutingDirection> directions;
-    for (const auto& target : resolved) {
-        TT_FATAL(
-            directions.insert(target.direction).second,
-            "FabricConnectionsSpec '{}': two targets resolve to direction {} on fabric node {}",
-            connection.unique_id,
-            target.direction,
-            src);
+    if (!is_flat_addr) {
+        std::set<RoutingDirection> directions;
+        for (const auto& target : resolved) {
+            TT_FATAL(
+                directions.insert(target.direction).second,
+                "FabricConnectionsSpec '{}': two targets resolve to direction {} on fabric node {}",
+                connection.unique_id,
+                target.direction,
+                src);
+        }
     }
     return resolved;
 }
@@ -181,14 +184,14 @@ FabricConnectionsBySpec RegisterFabricConnections(
     const bool exclusive_links = !spec.advanced_options.fabric_connection_options.disable_exclusive_fabric_link_check;
     std::vector<std::set<std::pair<RoutingDirection, uint32_t>>> used_links_by_device(srcs.size());
 
+    const bool is_flat_addr = control_plane.fabric_uses_flat_addressing();
     for (const auto& connection : spec.advanced_options.fabric_connections) {
         std::vector<std::vector<ResolvedFabricConnectionTarget>> targets_by_device;
         std::ranges::transform(srcs, std::back_inserter(targets_by_device), [&](const FabricNodeId& src) {
-            return ResolveTargets(control_plane, is_2d_fabric, src, connection);
+            return ResolveTargets(control_plane, is_2d_fabric, is_flat_addr, src, connection);
         });
         ResolvedFabricConnection& resolved = connections[connection.unique_id];
         resolved.num_targets = static_cast<uint32_t>(targets_by_device.front().size());
-        const bool is_flat_addr = control_plane.fabric_uses_flat_addressing();
         resolved.words_per_target = is_flat_addr ? 2u
                                                  : (is_2d_fabric ? FabricConnectionBindingHandle::kWordsPerTarget2D
                                                                  : FabricConnectionBindingHandle::kWordsPerTarget1D);
