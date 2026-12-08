@@ -9,16 +9,21 @@ import sys
 
 D = os.path.dirname(os.path.abspath(__file__))
 PAIRS = [  # label, arm tag, as-served tag
-    ("device ramp trim (commit 1)", "t1487-dev-on", "t1487-dev-off"),
-    ("device picture gain (commit 2)", "t1487-p0c-on", "t1487-p0c-off"),
-    ("CPU p0c hedgehog s44", "t1487-c1494-H44-p0c", "t1487-c1494-H44-a0"),
-    ("CPU p0c face", "t1487-c1494-F1-p0c", "t1487-c1494-F1-a0"),
-    ("CPU p0c still camera s44", "t1487-c1494-G1-44-p0c", "t1487-c1494-G1-44-a0"),
+    ("ramp trim on blx04 (first commit)", "t1487-dev-on", "t1487-dev-off"),
+    ("picture gain on blx04 (second commit)", "t1487-p0c-on", "t1487-p0c-off"),
+    ("picture gain on CPU, hedgehog seed 44", "t1487-c1494-H44-p0c", "t1487-c1494-H44-a0"),
+    ("picture gain on CPU, face", "t1487-c1494-F1-p0c", "t1487-c1494-F1-a0"),
+    ("picture gain on CPU, pan seed 44", "t1487-c1494-G1-44-p0c", "t1487-c1494-G1-44-a0"),
+    # second list (score2.list; RULE.txt addendum of 05:34 PST 12-08, line V-3)
+    ("picture gain on CPU, pan seed 42", "t1487-c1494-G1-42-p0c", "t1487-c1494-G1-42-a0"),
+    ("picture gain on CPU, pan seed 43", "t1487-c1494-G1-43-p0c", "t1487-c1494-G1-43-a0"),
+    ("picture gain on CPU, pan render of 12-04", "t1487-c1494-G2-p0c", "t1487-c1494-G2-a0"),
+    ("picture gain on CPU, owl", "t1487-c1494-G3-p0c", "t1487-c1494-G3-a0"),
 ]
 DIMS = ["subject_consistency", "background_consistency", "imaging_quality"]
 
 rows, missing = {}, []
-for line in open(os.path.join(D, "score.list")):
+for line in open(os.path.join(D, "score.list")).readlines() + open(os.path.join(D, "score2.list")).readlines():
     clip, tag, _dims, log = line.split()
     vb = [l for l in open(log, errors="replace") if l.startswith("VB ")] if os.path.exists(log) else []
     if vb:
