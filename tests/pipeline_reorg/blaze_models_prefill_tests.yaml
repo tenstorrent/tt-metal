@@ -1622,13 +1622,43 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
-  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc4_perf]
+  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc4_perf, sp_axis0_confirm]
   test_group: disagg_prefill
   skus:
     bh_sc4:
       timeout: 90
       tier: 1
       release_ready: true
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: shield
+  budget_type: demo
+  sp_config: sc4
+
+
+# TEMPORARY (confirmation dispatch, removed before review): a launcher config no CI job runs.
+- name: "TEMPORARY confirmation: GLM-5.3 sc4_rr packed, 8x[4,4] SC4"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 85 * 60 ))  # the bh_sc4 timeout below
+    export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses, checked at the end
+    echo "===== [1/1] run_multirank_pcc.sh glm53 sc4_rr --variant packed ====="
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant packed || exit $?
+    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
+    echo "===== all runs passed ====="
+  test_type: sp_axis0_confirm
+  test_tags: [sp_axis0_confirm]
+  test_group: disagg_prefill
+  skus:
+    bh_sc4:
+      timeout: 85
+      tier: 1
+      release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: shield
   budget_type: demo

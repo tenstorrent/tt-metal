@@ -51,10 +51,10 @@ on:
         type: boolean
         default: false
         description: "Mistral4: every Mistral4 leg (also pulls kv_cache_table)"
-      llama31:
+      sp_axis0_confirm:
         type: boolean
         default: false
-        description: "Llama3.1: every Llama3.1 leg"
+        description: "TEMPORARY: SP-axis-0 confirmation legs (replaces the llama31 box on this branch only)"
       gpt_oss_prefill_suite:
         type: boolean
         default: false
