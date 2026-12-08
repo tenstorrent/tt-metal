@@ -174,7 +174,7 @@ def test_fabric_all_gather(mesh_device):
     and link utilization = the busiest hop's bytes / (links x time) as a fraction of one link direction's rate."""
     rows, cols = tuple(mesh_device.shape)
     link_gbps = float(_LINK_GBPS_ENV) if _LINK_GBPS_ENV else (27.0 if rows * cols == 32 else 48.5)
-    fabric = str(ttnn.get_fabric_config()).split(".")[-1]
+    fabric = str(ttnn.get_fabric_config(mesh_device)).split(".")[-1]
     if not _REPORT:
         _emit(
             f"\n=== fabric_all_gather  box={socket.gethostname()}  arch={mesh_device.arch()}  payload={PAYLOAD}B  "

@@ -54,11 +54,11 @@ def ring_coords(mesh):
 
 def _first_hop_dir(mesh, src, dst, nxt, prv):
     """FWD / BWD: the port whose connection carries the first hop of the fabric's route src -> dst."""
-    d = ttnn.get_eth_forwarding_direction(_node(mesh, src), _node(mesh, dst))
+    d = ttnn.get_eth_forwarding_direction(mesh, _node(mesh, src), _node(mesh, dst))
     if d is None:
         return None
     for port, nb in ((FWD, nxt), (BWD, prv)):
-        if d == ttnn.get_eth_forwarding_direction(_node(mesh, src), _node(mesh, nb)):
+        if d == ttnn.get_eth_forwarding_direction(mesh, _node(mesh, src), _node(mesh, nb)):
             return port
     return None
 
@@ -260,8 +260,8 @@ def create_mesh_program_descriptor(res: Resources, variant: str, payload: int):
                 args += [seg] * res.num_waves
                 if has_conn:
                     pn = _node(mesh, peer_of[d])
-                    link_ids = ttnn.get_forwarding_link_indices(_node(mesh, coord), pn)
-                    args += list(ttnn.setup_fabric_connection(_node(mesh, coord), pn, link_ids[l], program, core))
+                    link_ids = ttnn.get_forwarding_link_indices(mesh, _node(mesh, coord), pn)
+                    args += list(ttnn.setup_fabric_connection(mesh, _node(mesh, coord), pn, link_ids[l], program, core))
                 port_rt[core.x][core.y] = args
         program.kernels = [
             ttnn.KernelDescriptor(

@@ -264,8 +264,8 @@ void kernel_main() {
     }
     const uint32_t cb_b = has_b ? 1 : 2;
     const bool three = has_b && has_c;
-    binary_op_init_common(0, cb_b, 16);
-    add_tiles_init(0, cb_b);
+    compute_kernel_hw_startup(0, cb_b, 16);
+    add_init(0, cb_b);
     for (uint32_t i = 0; i < n; ++i) {
         cb_wait_front(0, R);
         cb_wait_front(cb_b, R);
@@ -277,7 +277,7 @@ void kernel_main() {
             const uint32_t m = R - j0 < DST ? R - j0 : DST;
             tile_regs_acquire();
             if (three) {
-                add_tiles_init(0, cb_b);
+                add_init(0, cb_b);
             }
             for (uint32_t j = 0; j < m; ++j) {
                 add_tiles(0, cb_b, j0 + j, j0 + j, j);
@@ -363,7 +363,7 @@ _PORT_SENDER = (
     r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "fabric/fabric_edm_packet_header.hpp"
+#include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
@@ -705,7 +705,7 @@ def create_mesh_program_descriptor(
         def _connection(program, coord, peer_node, link, core, d, l, w):
             """The sender's fabric connection args: straight to the link's router (1 worker), or to the mux (W > 1)."""
             if W == 1:
-                return list(ttnn.setup_fabric_connection(node(coord), peer_node, link, program, core))
+                return list(ttnn.setup_fabric_connection(mesh_device, node(coord), peer_node, link, program, core))
             master = wk[(d, l, 0)]
             rt = list(
                 fm.client_runtime_args(
