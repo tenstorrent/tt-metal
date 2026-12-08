@@ -209,7 +209,13 @@ result = {
             "result": "0.91-1.09 at frame 24 or later, 12 of 12 miss",
         },
     ],
-    "context_gaps": [],
+    "context_gaps": [
+        "the spec's push rule and the charter's landing rule send a push or checks run that waits at blx04's load gate "
+        "back to spill host yyz2-d26u02; from about 18:00 EST on 12-08 the account's checks.no_spill_hosts banned that "
+        "host for every project, so the rule had nowhere to send the run and each landing waited at blx04's load gate",
+        "`ttp push` lands only a head that `ttp checks` passed on in that worktree, so a land branch rebased onto a "
+        "moved ltx-rt needs its checks run again before the push; the spec's landing step did not say so",
+    ],
     "followups": followups,
 }
 json.dump(result, sys.stdout, indent=1)
