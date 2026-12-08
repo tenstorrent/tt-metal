@@ -1,0 +1,29 @@
+{
+  "eval/golden_tests/g6_tilize_with_zero_padding/test_golden.py::test_op_loose[1x1x1000x512-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR0]": {
+    "gate": "exact",
+    "math_fidelity": null,
+    "input_fill": "randn"
+  },
+  "eval/golden_tests/g6_tilize_with_zero_padding/test_golden.py::test_op_loose[1x1x33x64-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR0]": {
+    "gate": "exact",
+    "math_fidelity": null,
+    "input_fill": "randn",
+    "stale_buffers": true
+  },
+  "eval/golden_tests/g6_tilize_with_zero_padding/test_golden.py::test_op_loose[1x1x1000x512-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR1]": {
+    "gate": "exact",
+    "math_fidelity": null,
+    "input_fill": "randn",
+    "stale_buffers": true
+  },
+  "eval/golden_tests/g6_tilize_with_zero_padding/test_golden.py::test_op_loose[1x1x33x64-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR1]": {
+    "gate": "exact",
+    "math_fidelity": null,
+    "input_fill": "special_bits"
+  },
+  "eval/golden_tests/g6_tilize_with_zero_padding/test_golden.py::test_op_loose[1x1x33x64-alignment=h_non_aligned-dtype=BFLOAT16-layout=ROW_MAJOR2]": {
+    "gate": "exact",
+    "math_fidelity": null,
+    "input_fill": "negative_zero"
+  }
+}

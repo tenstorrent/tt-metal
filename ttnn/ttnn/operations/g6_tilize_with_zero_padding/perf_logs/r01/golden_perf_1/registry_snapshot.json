@@ -1,0 +1,22 @@
+{
+  "supported": {
+    "dtype": [
+      "BFLOAT16",
+      "FLOAT32",
+      "INT32",
+      "UINT32",
+      "UINT16"
+    ],
+    "layout": [
+      "ROW_MAJOR",
+      "TILE"
+    ],
+    "alignment": [
+      "h_non_aligned",
+      "w_non_aligned",
+      "tile_aligned"
+    ]
+  },
+  "exclusions": [],
+  "invalid": []
+}
