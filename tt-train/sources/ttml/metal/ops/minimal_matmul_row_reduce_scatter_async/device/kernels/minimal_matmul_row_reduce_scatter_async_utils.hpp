@@ -13,7 +13,7 @@ namespace mmrs {
 inline constexpr uint32_t kForward = 0;
 inline constexpr uint32_t kBackward = 1;
 // Compile-time args of the data movers and of send_on_grid.cpp before their tensor accessors (and the sender's route).
-inline constexpr uint32_t kDmScalarCtArgs = 30;
+inline constexpr uint32_t kDmScalarCtArgs = 31;
 inline constexpr uint32_t kSendScalarCtArgs = 18;
 // Devices use different Ethernet cores for the same link, so the layout is per device.
 // DST tiles every compute config has (fp32 accumulation, half sync).
@@ -98,6 +98,16 @@ constexpr uint32_t blocks_in_direction(uint32_t N_blocks, uint32_t num_dirs, uin
 
 constexpr uint32_t nth_block_in_direction(uint32_t i, uint32_t num_dirs, uint32_t dir) {
     return num_dirs == 2 ? (2 * i) + dir : i;
+}
+
+// Every device keeps a part of each batch entry of the product. The kernels count the product's rows device after
+// device, while in0 holds them batch entry after batch entry. Returns in0's row for the kernels' row `row`.
+template <uint32_t stripe_tiles, uint32_t batch, uint32_t ring_size>
+constexpr uint32_t input_row(uint32_t row) {
+    constexpr uint32_t entry_stripe_tiles = stripe_tiles / batch;  // a device's rows of one entry
+    const uint32_t in_stripe = row % stripe_tiles;
+    return ((in_stripe / entry_stripe_tiles) * entry_stripe_tiles * ring_size) +
+           ((row / stripe_tiles) * entry_stripe_tiles) + (in_stripe % entry_stripe_tiles);
 }
 
 // Page of tile (m, k) of the first operand, stored [M, K] or, with transpose_a, [K, M].
