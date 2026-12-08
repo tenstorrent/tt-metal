@@ -15,6 +15,8 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 
+#include <tt-metalium/data_formats/tile_constants.hpp>
+
 namespace ttnn {
 
 ttnn::Tensor roll(
@@ -41,26 +43,6 @@ ttnn::Tensor roll(
             num_dims - 1);
     }
 
-    // A BFLOAT8_B roll keeps its dtype and values only when it moves whole tiles in the last two dims.
-    if (input_tensor.dtype() == DataType::BFLOAT8_B) {
-        constexpr int tile_dim = 32;
-        for (size_t i = 0; i < shifts.size(); ++i) {
-            const int dim = input_dims[i] < 0 ? input_dims[i] + num_dims : input_dims[i];
-            if (dim < num_dims - 2) {
-                continue;
-            }
-            const int dim_size = static_cast<int>(size[dim]);
-            TT_FATAL(
-                dim_size % tile_dim == 0 && shifts[i] % tile_dim == 0,
-                "Roll of a BFLOAT8_B tensor needs each rolled dimension among the last two to have a size and a shift "
-                "that are multiples of {}; got size {} and shift {} for dimension {}",
-                tile_dim,
-                dim_size,
-                shifts[i],
-                input_dims[i]);
-        }
-    }
-
     if (input_tensor.logical_volume() == 0) {
         return memory_config.has_value() ? ttnn::to_memory_config(input_tensor, *memory_config, std::nullopt)
                                          : input_tensor;
@@ -74,6 +56,28 @@ ttnn::Tensor roll(
 
         int shift_size = input_tensor.logical_shape()[dim];
         adjusted_shifts[i] = ((shift % shift_size) + shift_size) % shift_size;
+    }
+
+    // A BFLOAT8_B roll keeps its dtype and values only when it moves whole tiles in the last two dims. A dim whose
+    // shift is a multiple of its size moves nothing, so it needs no check.
+    if (input_tensor.dtype() == DataType::BFLOAT8_B) {
+        for (size_t i = 0; i < shifts.size(); ++i) {
+            const int dim = input_dims[i] < 0 ? input_dims[i] + num_dims : input_dims[i];
+            if (dim < num_dims - 2 || adjusted_shifts[i] == 0) {
+                continue;
+            }
+            const int tile_dim = static_cast<int>(
+                dim == num_dims - 1 ? tt::constants::TILE_WIDTH : tt::constants::TILE_HEIGHT);
+            const int dim_size = static_cast<int>(size[dim]);
+            TT_FATAL(
+                dim_size % tile_dim == 0 && adjusted_shifts[i] % tile_dim == 0,
+                "Roll of a BFLOAT8_B tensor needs each rolled dimension among the last two to have a size and a shift "
+                "that are multiples of {}; got size {} and shift {} for dimension {}",
+                tile_dim,
+                dim_size,
+                shifts[i],
+                input_dims[i]);
+        }
     }
 
     const ttsl::SmallVector<int> stride_vector(num_dims, 1);
