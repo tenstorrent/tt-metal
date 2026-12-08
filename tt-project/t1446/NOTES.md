@@ -295,3 +295,15 @@ All seven cells are done and the answer is in the chat (run 5376). What is left 
 - Next step for a woken run: read probe-d30u08.state and the finalizer's output tail; if the box is reachable and
   Quad holds it for its next task (15302, from 04:05 PST 12-08), wait on the same probe again; never remove the
   folder while a soak or another Quad run is on the box.
+
+## Run 5637 (06:26-06:35 PST 12-08, light wake): still waiting, Quad's run 15302 holds the box
+
+- Woken by the coordinator's host-order update of 06:00 PST 12-08 (task 1495 waits for the host).
+- Read at 06:27-06:29 PST: the bridge is back (listener on 127.0.0.1:2251), yyz2-d30u08 answers, our folder
+  /home/smarton/fasth3-ref1446 is still there (not under /mnt/raid, where task 1495's 06:09 PST read looked),
+  tray-reliability.service inactive, the box's lock free, Quad's row `busy | #15302 run.sh | until 06:27 PST`.
+  probe-d30u08.sh: not yet ("Quad's row is not free"). Nothing was removed.
+- Note posted: task 1446 has only clean-up left on the box, no render; task 1495 can take the host once Quad's row
+  is free twice (its render and our rm at nice 19 on the root disk do not meet).
+- Wait unchanged: retry_when probe-d30u08.sh, on_pass_cmd final-d30u08.sh (removes the folder, closes entry 7905,
+  tells Quad, writes the done hand-off). After 12:00 PST 12-08 the probe passes and a run decides.
