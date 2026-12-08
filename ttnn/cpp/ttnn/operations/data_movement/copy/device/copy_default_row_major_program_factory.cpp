@@ -24,8 +24,6 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <cstdint>
 
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
-
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 
@@ -56,33 +54,38 @@ constexpr const char* KERNEL_WHOLE_ROWS_WRITER =
 constexpr std::uint32_t WHOLE_ROWS_MAX_ROWS_PER_BATCH = 32;
 constexpr std::uint32_t WHOLE_ROWS_MAX_BATCH_BYTES = 32 * 1024;
 
-std::uint32_t whole_rows_per_batch(std::uint32_t entry_bytes) {
-    return std::min(WHOLE_ROWS_MAX_BATCH_BYTES / entry_bytes, WHOLE_ROWS_MAX_ROWS_PER_BATCH);
-}
-
 }  // namespace
 
-bool CopyDeviceOperation::DefaultRowMajor::copies_whole_rows(
-    const Tensor& input, const tt::tt_metal::TensorSpec& output_spec) {
+CopyDeviceOperation::DefaultRowMajor::WholeRowPlan CopyDeviceOperation::DefaultRowMajor::whole_row_plan(
+    const Tensor& input, const tt::tt_metal::MemoryConfig& output_memory_config, tt::tt_metal::DataType output_dtype) {
     auto* device = input.device();
-    if (device->arch() != tt::ARCH::QUASAR || input.is_sharded() || output_spec.memory_config().is_sharded() ||
-        input.dtype() != output_spec.data_type()) {
-        return false;
+    if (device->arch() != tt::ARCH::QUASAR || input.is_sharded() || output_memory_config.is_sharded() ||
+        input.dtype() != output_dtype) {
+        return {};
     }
-    const auto props = tt::tt_metal::experimental::get_device_properties(*device);
-    const std::uint32_t output_alignment = output_spec.memory_config().buffer_type() == BufferType::DRAM
-                                               ? props.dram_alignment()
-                                               : props.node_local_mem_alignment();
-    const std::uint32_t entry_bytes = tt::round_up(
-        input.logical_shape()[-1] * input.element_size(),
-        std::max<std::uint32_t>(input.mesh_buffer().alignment(), output_alignment));
-    if (entry_bytes == 0 || entry_bytes > WHOLE_ROWS_MAX_BATCH_BYTES) {
-        return false;
+    // A ring entry is the row rounded up to the stricter of the two buffer alignments, so that a row keeps its
+    // low address bits from the source page through the ring to the destination page. The output's alignment
+    // comes from the allocator by buffer type, which is the value its buffer gets, because the program hash asks
+    // before it has an output tensor to look at.
+    const std::uint32_t alignment = std::max<std::uint32_t>(
+        input.mesh_buffer().alignment(), device->allocator()->get_alignment(output_memory_config.buffer_type()));
+    const std::uint64_t row_bytes = std::uint64_t{input.logical_shape()[-1]} * input.element_size();
+    if (row_bytes == 0 || row_bytes > WHOLE_ROWS_MAX_BATCH_BYTES) {
+        return {};
     }
+    const std::uint32_t entry_bytes = tt::round_up(static_cast<std::uint32_t>(row_bytes), alignment);
+    if (entry_bytes > WHOLE_ROWS_MAX_BATCH_BYTES) {
+        return {};
+    }
+    const std::uint32_t rows_per_batch =
+        std::min(WHOLE_ROWS_MAX_BATCH_BYTES / entry_bytes, WHOLE_ROWS_MAX_ROWS_PER_BATCH);
     // L1 is asked last, so that the answer, and with it the program hash, does not change with L1 for a copy
     // that keeps the page-by-page path anyway.
-    const std::uint64_t ring_bytes = std::uint64_t{2} * whole_rows_per_batch(entry_bytes) * entry_bytes;
-    return ring_bytes <= ttnn::operations::core::usable_program_l1_capacity(device);
+    const std::uint64_t ring_bytes = std::uint64_t{2} * rows_per_batch * entry_bytes;
+    if (ring_bytes > ttnn::operations::core::usable_program_l1_capacity(device)) {
+        return {};
+    }
+    return {.entry_bytes = entry_bytes, .rows_per_batch = rows_per_batch};
 }
 
 ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultRowMajor::create_program_artifacts(
@@ -275,15 +278,14 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultRowMajor::c
     // On Quasar an interleaved row-major tensor whose rows fit a batch needs no re-cutting: a row is one page on
     // both sides, so it is read straight into the ring the writer drains, a batch of rows per barrier. The ring
     // holds two batches, 64 KB at most, and the copy keeps the general path when tensors leave too little L1 for
-    // it (copies_whole_rows()). A ring entry is the row rounded up to the stricter of the two buffer alignments,
-    // as the general path sizes its entries. Reader and writer sync the ring explicitly, which needs implicit
-    // sync off. The rows are moved as bytes, so the data type must not change. Sharded tensors, rows larger than
-    // a batch and WH/BH keep the general path.
-    const std::uint32_t bytes_per_tensor_row = elements_per_tensor_row * bytes_per_element;
-    const std::uint32_t entry_bytes = tt::round_up(bytes_per_tensor_row, required_alignment);
-    const bool whole_rows = copies_whole_rows(input, output.tensor_spec());
-    if (whole_rows) {
-        const std::uint32_t rows_per_batch = whole_rows_per_batch(entry_bytes);
+    // it (whole_row_plan()). Reader and writer sync the ring explicitly, which needs implicit sync off. The rows
+    // are moved as bytes, so the data type must not change. Sharded tensors, rows larger than a batch and WH/BH
+    // keep the general path. The path is reached only when the page split above was not taken.
+    const WholeRowPlan whole_rows = whole_row_plan(input, output.memory_config(), output.dtype());
+    if (whole_rows.rows_per_batch != 0) {
+        const std::uint32_t bytes_per_tensor_row = elements_per_tensor_row * bytes_per_element;
+        const std::uint32_t entry_bytes = whole_rows.entry_bytes;
+        const std::uint32_t rows_per_batch = whole_rows.rows_per_batch;
 
         const m2::DFBSpecName ROWS{"rows"};
         const m2::TensorParamName INPUT{"input"};

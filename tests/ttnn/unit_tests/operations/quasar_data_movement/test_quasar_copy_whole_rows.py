@@ -10,8 +10,8 @@ WHAT IT COVERS
 Quasar copies an interleaved row-major tensor whose rows are at most 32 KB as whole rows: one reader and one
 writer per cluster move a batch of rows per barrier (at most 32 rows and 32 KB) through a ring that holds two
 batches. The cases walk the paths where batching and the ring can go wrong. Tensor heights follow the device
-grid, so the row counts per core hold on the 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2")
-and on a full grid alike:
+grid, so the row counts per cluster hold on the 2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2")
+and on a full grid alike. "Per core" below means per cluster: the grid has one compute core per cluster.
 
   - 1 row per core, one short batch;
   - 32 rows per core, exactly one full batch, and 40, a full batch and a short one;
@@ -21,14 +21,17 @@ and on a full grid alike:
   - 7 rows and 1 row in the whole tensor, so cores get unequal shares or nothing;
   - the same copy twice with a buffer allocated in between, so the second run is a program-cache hit that finds
     its tensors at other addresses;
-  - rows of 120 bytes, which sit in ring entries rounded up to the buffer alignment;
-  - rows of 16,000 bytes, of which a batch holds two, and of 32,000 bytes, where every row is its own batch;
+  - rows of 120, 122 and 80 bytes, which sit in ring entries rounded up to the buffer alignment and, in L1, start
+    at different offsets within an alignment unit;
+  - rows of 16,000 bytes, of which a batch holds two, and of 32,000 and 32,768 bytes, where every row is its own
+    batch; 32,768 bytes is the largest row the path takes;
   - a leading batch dimension;
-  - float32 and int32;
+  - float32, int32 and uint8;
   - both directions between DRAM and L1;
+  - an output tensor the caller allocated, through `ttnn.copy`;
   - rows of 40,000 bytes, too large for this path, which take the general page-redistribution kernels;
-  - the same copy with L1 free and with L1 filled until the two-batch ring no longer fits, where the program
-    must fall back to the general kernels and so be another program.
+  - the same copy, in each direction, with L1 free and with L1 filled until the two-batch ring no longer fits,
+    where the program must fall back to the general kernels and so be another program.
 
 The cases are skipped on other architectures, whose kernels this change leaves alone.
 
@@ -63,6 +66,8 @@ _seeds = itertools.count(1)
 
 
 def _random_input(shape, dtype):
+    if dtype == ttnn.uint8:
+        return torch.randint(0, 256, shape, dtype=torch.uint8)
     if dtype == ttnn.int32:
         return torch.randint(-1000, 1000, shape, dtype=torch.int32)
     if dtype == ttnn.float32:
@@ -70,14 +75,18 @@ def _random_input(shape, dtype):
     return torch.randn(shape).to(torch.bfloat16)
 
 
-def _run_copy(device, shape, dtype, source, destination):
+def _run_copy(device, shape, dtype, source, destination, preallocated_output=False):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip("the cases cover kernels that only Quasar builds")
     torch.manual_seed(next(_seeds))
     x = _random_input(shape, dtype)
     tt_in = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=source)
 
-    out = ttnn.to_memory_config(tt_in, destination)
+    if preallocated_output:
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.ROW_MAJOR_LAYOUT, device, destination)
+        ttnn.copy(tt_in, out)
+    else:
+        out = ttnn.to_memory_config(tt_in, destination)
 
     assert out.layout == ttnn.ROW_MAJOR_LAYOUT
     assert out.memory_config().buffer_type == destination.buffer_type
@@ -118,8 +127,11 @@ def _rows(device, rows_per_core):
         pytest.param(100, 256, id="100_rows_per_core_ring_wraps"),
         pytest.param(40, 1024, id="2048_byte_rows_16_per_batch"),
         pytest.param(40, 60, id="120_byte_rows_rounded_entries"),
+        pytest.param(40, 61, id="122_byte_rows_rounded_entries"),
+        pytest.param(40, 40, id="80_byte_rows_rounded_entries"),
         pytest.param(7, 8000, id="16000_byte_rows_two_per_batch"),
         pytest.param(5, 16000, id="32000_byte_rows_one_per_batch"),
+        pytest.param(3, 16384, id="32768_byte_rows_largest_row"),
     ],
 )
 @pytest.mark.parametrize(
@@ -154,6 +166,21 @@ def test_quasar_copy_whole_rows_32bit(device, dtype):
     _run_copy(device, (1, 1, _rows(device, 100), 256), dtype, ttnn.DRAM_MEMORY_CONFIG, L1_INTERLEAVED)
 
 
+def test_quasar_copy_whole_rows_uint8(device):
+    _run_copy(device, (1, 1, _rows(device, 100), 250), ttnn.uint8, L1_INTERLEAVED, ttnn.DRAM_MEMORY_CONFIG)
+
+
+def test_quasar_copy_whole_rows_preallocated_output(device):
+    _run_copy(
+        device,
+        (1, 1, _rows(device, 100), 256),
+        ttnn.bfloat16,
+        ttnn.DRAM_MEMORY_CONFIG,
+        L1_INTERLEAVED,
+        preallocated_output=True,
+    )
+
+
 def test_quasar_copy_rows_too_large_for_whole_rows(device):
     _run_copy(device, (1, 1, _rows(device, 4), 20000), ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, L1_INTERLEAVED)
 
@@ -171,20 +198,32 @@ def _fill_l1_leaving(device, bytes_per_core):
     )
 
 
-def test_quasar_copy_general_kernels_when_l1_is_short(device):
-    # Rows of 512 bytes get a ring of two 32-row batches, 32 KB. The input lives in L1, 4 KB of it per core. With
-    # 20 KB to 22 KB left per core before the input is written, the ring no longer fits and the general kernels,
-    # which need about three rows of L1, still do.
-    def call():
-        _run_copy(device, (1, 1, _rows(device, 8), 256), ttnn.bfloat16, L1_INTERLEAVED, ttnn.DRAM_MEMORY_CONFIG)
-
+def _programs_added_under_l1_pressure(device, call, bytes_per_core):
+    """Run `call` with L1 free and again with about `bytes_per_core` of L1 left on every core. Return how many
+    programs the second run added to the cache, or None when the program cache is off."""
     call()
     programs_with_l1_free = device.num_program_cache_entries()
-    filler = _fill_l1_leaving(device, 20000)
+    filler = _fill_l1_leaving(device, bytes_per_core)
     try:
         call()
         added = device.num_program_cache_entries() - programs_with_l1_free
     finally:
         ttnn.deallocate(filler)
-    if programs_with_l1_free:
-        assert added == 1
+    return added if programs_with_l1_free else None
+
+
+@pytest.mark.parametrize(
+    "source, destination",
+    [
+        pytest.param(L1_INTERLEAVED, ttnn.DRAM_MEMORY_CONFIG, id="l1_to_dram"),
+        pytest.param(ttnn.DRAM_MEMORY_CONFIG, L1_INTERLEAVED, id="dram_to_l1"),
+    ],
+)
+def test_quasar_copy_general_kernels_when_l1_is_short(device, source, destination):
+    # Rows of 512 bytes get a ring of two 32-row batches, 32 KB. One of the two tensors lives in L1, 4 KB of it
+    # per core. With 20 KB to 22 KB left per core before that tensor is allocated, the ring no longer fits and the
+    # general kernels, which need about three rows of L1, still do.
+    added = _programs_added_under_l1_pressure(
+        device, lambda: _run_copy(device, (1, 1, _rows(device, 8), 256), ttnn.bfloat16, source, destination), 20000
+    )
+    assert added is None or added == 1

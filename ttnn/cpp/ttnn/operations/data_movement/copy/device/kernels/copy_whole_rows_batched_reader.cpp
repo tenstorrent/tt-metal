@@ -24,6 +24,7 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer dfb_rows(dfb::rows);
     const uint32_t entry_bytes = dfb_rows.get_entry_size();
+    ASSERT(dfb_rows.get_total_num_entries() % rows_per_batch == 0);
 
     const auto src = TensorAccessor(tensor::src);
 
