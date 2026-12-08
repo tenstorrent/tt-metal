@@ -50,3 +50,25 @@ drivers only. Obligation o569 (progress after each job, receipt once the split a
   forward, pr* block needs a 30 s heartbeat during teardown, mkdir /home/smarton/fasth3/data/t1491/jit_prof, device-lint --cold, skip decode
   if safe; analysis maps replay rows by GLOBAL CALL COUNT + EXECUTION to buckets. One length a job (pr1 243 frames, pr2 362 frames).
   Jobs used: 1 of 7.
+
+## 01:07 PST 12-08: step 2 closed, step 3 (profile) design
+- Picture verdict of L (SDPA matmuls LoFi) against Dn, 10 s first + last, seeds 44 42 43: flicker line 1 MISS on 3 of 3 seeds
+  (static_text 0.304 against 0.166, static_leaves 0.304 against 0.164), pulse MISS (0.0863 against 0.0356), fur/eyes/luma/last
+  frame HOLD. Background stability (bg1491a, rows post/lo1-vs-dn1/bgstab/rows.jsonl): ratio_own 1.307 | 1.029 | 1.229,
+  mean 1.19 against the line 1.10: MISS. VBench not run (both Beanfield scoring hosts rc 255).
+  STOP CONDITION TRIGGERED: lofi-other-cells and qkv-ff-arms do not run (cells_unrunnable). Note `ROWS flash lofi` posted 01:03 PST.
+- Seconds: Dn call 15.10 s (forward 2.23 s), L 13.04 s (forward 1.88 s), -2.06 s a clip. His dense 15.22, sparse 12.87.
+- Jobs used: 1 of 7 (job 014). The stop frees the fidelity jobs: up to 2 jobs a length for the profile.
+- Profile design (pr<k> blocks of run1491.sh, env T1491_PROF=1 → drive_flash1491.py imports prof1491.py):
+  * traces are captured at pipeline warm-up (load), so the op-id hooks go in BEFORE create_pipeline: class patches of tt_dit
+    Module.__call__ and ttnn FastOperation.__call__ recording (name, op id before/after); dump JSON after load and per clip.
+  * profiled clips skip the decode: the driver's decode wrapper raises prof1491.Stop, caught around _render (teardown writes
+    the ops CSV only at mesh close, about 13 s per 1,000 ops; a silent teardown is ended as hung → 30 s heartbeat in pr*).
+  * own kernel cache /home/smarton/fasth3/data/t1491/jit_prof (mkdir first; cold: device-lint --cold).
+  * analysis split1491.py: ids with >1 EXECUTION are trace replays; per id median over replays of the device mean of
+    DEVICE KERNEL DURATION [ns]; id → module path / op name from the hook records; buckets sum beside the unprofiled
+    forward (2.23 s at 10 s); overhead = profiled forward - unprofiled forward; fasth3-reconcile bucket against the measured
+    LoFi saving (0.345 s a forward) and tasks 702/847/1474.
+- NEXT: write prof1491.py + driver hooks + pr* heartbeat, CPU collect proof, device-lint --cold, submit
+  `ttp detach prof1 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1491/chain1491.sh prof1 pr1=<plan>`;
+  then pr2 at 362 frames; table + note `ROWS flash forward split`; cut list; result.json; obligation receipt o569.
