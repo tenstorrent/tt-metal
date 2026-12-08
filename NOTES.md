@@ -200,3 +200,23 @@ Exact next step: write that commit; then the device on/off job on the exact head
 `HEAD.sha`, `blx04-submit.sh`, `chain1487.sh`, a spec like `spec-confirm.txt`; lines P3/P4 of RULE.txt), checks with
 `--target origin/ltx-rt`, the ponytail review, the land branch and `ttp push --detach`, the landed note, the note to
 sulphur. Ledger entries 8154 and 8155 on blx04 keep `/home/smarton/fasth3/data/t1487` (the job tree, dit_cache, jit).
+
+## 01:09 PST 12-08 (run 5524): handed off `waiting` on crops1487b; what the next run does
+
+A `done` hand-off with open cells is refused, so run 5524 ends `waiting` on its own detached read `crops1487b`
+(rc file `tt-project/state/runs/5524/crops1487b.rc`). The next run, in order:
+1. View `/home/smarton/fasth3/private/erosmax-colour/t1487/confirm/mo/clips/v1th-mos-10-f8-2p-s44-prb-played-pair-crops.png`
+   (head and jacket of the tracking shot at 1x): completes line C-1 for F2. A new artifact there: no code, rows to the
+   coordinator. (If the file is missing: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-cpu bash
+   tt-project/t1487/confirm1487.sh head=480,150,192,192 jacket=400,500,192,192`, absolute path to fasth3-cpu.)
+2. The build of the section above, the CPU tests that fail on base, the device on/off job (P3/P4), checks, ponytail
+   review, land branch, push, landed note, note to sulphur, `ttp obligation receipt o569`.
+The user's chat got the state of 01:10 PST through result.json `message` of run 5524 (rows of the three clips, the two
+small misses, the 10 s 1344x768 limit, frame 0 above the picture, the label slip).
+Follow-ups to name in the final hand-off: the default-on change (cell ErosMax v1t two-pass start-picture requests at
+10 s 1344x768; setting MINIMAX_H3_CHROMA_RAMP_TRIM default on with the bound 0.93-0.990; off switch
+MINIMAX_H3_CHROMA_RAMP_TRIM=0); other lengths and shapes (5 s, 15 s, portrait, square) with their own pass lines on
+three seeds; the picture-referenced form (frame 0 sits 4.2 %, 5.0 %, 7.2 % above the start picture; gains 0.906 on two
+of three clips next to the 0.90 bound, so it needs its own bound first).
+Ledger 8154 (ends 06:27 PST) and 8155 (about 12:50 PST) on blx04 keep `/home/smarton/fasth3/data/t1487`: extend one if
+the work runs longer; remove the folder and close both at the end.
