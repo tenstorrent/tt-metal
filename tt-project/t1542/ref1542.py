@@ -828,13 +828,16 @@ except Exception as error:  # the lossless frames are the record
 # The device clips' export: x264 veryfast crf 17 from the lossless frames, no sharpen.
 yuv, clip = out / "lossless.yuv", out / "cpu.mp4"
 ffmpeg = ["/usr/bin/ffmpeg", "-y", "-loglevel", "error", "-threads", "4"]
-subprocess.run(ffmpeg + ["-start_number", "0", "-i", str(frames_dir / "%04d.png"), "-f", "rawvideo",
-                         "-pix_fmt", "yuv420p", str(yuv)], check=True)
-subprocess.run(ffmpeg + ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{a.width}x{a.height}", "-r", "24",
-                         "-i", str(yuv), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
-                         "-pix_fmt", "yuv420p", "-x264-params",
-                         "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv", "-r", "24", str(clip)],
-               check=True)
+try:  # a box without ffmpeg: the lossless frames are the record, the clip is made from them after the fetch
+    subprocess.run(ffmpeg + ["-start_number", "0", "-i", str(frames_dir / "%04d.png"), "-f", "rawvideo",
+                             "-pix_fmt", "yuv420p", str(yuv)], check=True)
+    subprocess.run(ffmpeg + ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{a.width}x{a.height}", "-r", "24",
+                             "-i", str(yuv), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                             "-pix_fmt", "yuv420p", "-x264-params",
+                             "colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv", "-r", "24", str(clip)],
+                   check=True)
+except (OSError, subprocess.CalledProcessError) as error:
+    say(f"no clip written here ({error!r}): make it from {frames_dir} after the fetch")
 record.update(frames=len(video), clip=str(clip), lossless=str(yuv), minutes=round((time.time() - T0) / 60, 1))
 (out / "record.json").write_text(json.dumps(record, indent=1) + "\n")
 status_line(f"{a.num_frames} frames: clip written; {forward.get('compare', '')}")
