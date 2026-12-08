@@ -8,6 +8,7 @@ and TTP_RESULT (where to write). Posts nothing; safe to run twice.
 
 import json
 import os
+import subprocess
 
 sha, tested = os.environ["SHA"], os.environ["TESTED"]
 url = "https://github.com/tenstorrent/tt-metal/commit/" + sha
@@ -16,12 +17,28 @@ moved_msg = (
     ""
     if sha == tested
     else (
-        f" The device jobs ran on {tested[:12]}; `ttp push` then rebased that commit, with no conflict, onto commits that"
-        " reached ltx-rt first, and its CPU checks ran on the rebased commit linked above: no device job ran on that one."
+        f" The device jobs ran on {tested[:12]}; `ttp push` then moved that commit once more, with no conflict, onto commits"
+        " that reached ltx-rt first. Its CPU checks ran on the landed commit linked above; no device job ran on the landed"
+        " commit."
     )
 )
 P = "/home/smarton/fasth3/tt-metal"
 WT = P + "/tt-project/worktrees/t1482"
+# Run 5684 read the diff of the five commits ltx-rt gained before this push (74111facfc6f..2cb1d70adf65): they
+# change the block-table read of the HyperFlow Flash pipeline class only. Said only when the landed commit sits on them.
+READ_BASE = "2cb1d70adf6513be7f7c47df874d0a66f63bef3c"
+try:
+    parent = subprocess.run(
+        ["git", "-C", WT, "rev-parse", sha + "~1"], capture_output=True, text=True, timeout=30
+    ).stdout.strip()
+except Exception:
+    parent = ""
+if moved_msg and parent == READ_BASE:
+    moved_msg += (
+        f" Those commits (five, the last is https://github.com/tenstorrent/tt-metal/commit/{READ_BASE}) change which"
+        " block table HyperFlow Flash reads; read in their diff, not rendered: ErosMax and the other models run the"
+        " same code as before."
+    )
 PRIV = "/home/smarton/fasth3/private/erosmax-colour"
 
 AS_SERVED = {
