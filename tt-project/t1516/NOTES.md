@@ -136,3 +136,33 @@ Left, in order:
 - On the wake: read the probe's line, `ttp machines change list exabox`, `ttp lock exabox -- tt-project/exabox/
   submit.sh ...` as in "Left, in order" item 3 above; one ledger entry per new run folder; table under
   tt-project/t1516/match.md; then result.json with cells match-1pass4 and match-fast.
+
+## Run 5668 (12-08, woken by the urgent update: never preempt) — state after its 3rd compaction (about 11:00 EST)
+Order of the update: the submit path and the move script first ask Slurm with `sbatch --test-only` for the same
+request and refuse, exit 75 with one line naming the job ids, when the answer says it preempts; no option overrides
+it; the move script never takes a pending job to a node whose state is not exactly idle. CPU test of the answer
+parser; on the cluster only `--test-only` calls, no job submitted. Then the note 'AUTOMOVE: safe to switch on: yes|no'.
+Done and committed:
+- root commit 412575b009d4 (fasth3-opt): `fh_preempts` (answer parser: `ok` | `preempts <ids>` | `error <text>`) and
+  `fh_no_preempt <what> <sbatch request>` in remote/fh-lib.sh (fails closed: no start time in the answer = refused);
+  called in remote/fh-submit.sh directly before the only real `sbatch --parsable`, and in remote/fh-move.sh before
+  `scontrol update ... ReqNodeList` with the job's own time limit (`squeue -o %l`); fh-move.sh takes candidate nodes
+  only in sinfo state exactly `idle` and reads the state again right before the move; new CPU test
+  tt-project/exabox/test_no_preempt.sh (17 ok).
+- harness repo commit e017051f: bin/tests/test_fh_yield.py stubs answer `--test-only`; 5 new tests (submit refused on
+  a preempting answer and on an answer with no start time, no option or variable overrides, move refused in manual,
+  --auto and --dry, move only to exactly idle among 9 other states). 24 passed, 5 skipped (old skips).
+- All toolkit tests rerun green: test_guard_part.sh, test_submit_time.sh, test_automove_time.sh, test_allones.sh,
+  test_refrender_time.sh, pytest test_exabox_* / test_fasth3_score / test_fasth3_exabox_conn (49 passed).
+Residual limit (to go in EXABOX.md and the hand-off, not closed): Slurm's answer is of the moment. A job of ours that
+is queued and waits (behind a same-tier job, or a scoring job that waits on our own device job) could still preempt a
+lower-tier job that starts on its node later. No idle-only rule was added to submits: the user's rule (msg 1027) is
+to queue at once with no idle condition. Moves go only to exactly idle nodes after an ok answer, so they start at once.
+Left in this run, in order:
+1. cluster proof, `--test-only` calls only: sync the toolkit (rsync as submit.sh does), then ONE ssh call with
+   tmp/t1516/step5.sh: alloc.log lines and our queue rows before/after (must not change), `fh_no_preempt` for the
+   plain request and per b-row node with -w, the raw answer with `--dependency=afterany:<id>` (does test-only take
+   it?), `scontrol show partition bh_wan_machines`, preempt lines of `scontrol show config`, `fh-move.sh --auto --dry`.
+2. `ttp machines change add exabox` for the toolkit sync; EXABOX.md lines ~219-228; tp-commit.
+3. `ttp note "AUTOMOVE: safe to switch on: yes|no, <why>"`; NOTES.md; `tp-commit --check`; result.json: waiting on
+   tt-project/t1516/probe-idle.sh (step 4, the byte match, still waits for an exactly idle bh_wan_machines node).
