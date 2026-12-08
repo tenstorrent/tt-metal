@@ -62,13 +62,35 @@
 - Device (11:25 EST): job 160 (chain b1 = detach chain1489b2, label fit1, tree 282bc9b73bfc) RUNNING. Chain c1
   (detach chain1489c, run 5674) waits for b1.done, then submits the Goal-B job (label cuts1, tree df018028bd8f, key 4x8).
 
+## State at 12:00 EST 12-08 (run 5711)
+- Results on the previous parent: fit1 (job 160, Goal A code) "1 passed, 4 warnings in 137.39s", job 146 s, clip sha256
+  a995df8917310813ace676948fbdec45285e58ed2f5561995da253b93018698b; cuts1 (job 163, cuts) "1 passed ... 141.16s", 151 s,
+  same clip sha256; asis1 (job 155) not ended in 565 s (layout 317/355). All under /home/smarton/fasth3/data/t1489/out/.
+- ltx-rt moved to bb3645e89ac9: both commits rebased.
+  - Commit A = 70d44a336312, branch `...-land` (t1489 worktree, must stay checked out there while checks/push run).
+    Ponytail found a block (comment/message named a denoise trace; on 4x8 the denoise is untraced, the trace is the audio
+    decode trace of the first call): fixed in this head; a second fresh opus review: no block. Notes left: no
+    assert_warm on the timed call; run_warm_generation's docstring. `ttp checks --target origin/ltx-rt --detach` runs
+    on it (probe: `ttp checks --result <run dir>`).
+  - Commit B = ff0107c6dbff, branch `ttp/t1489-cuts`, worktree /home/smarton/fasth3/data/t1489/wt-cuts, parent A.
+    Ponytail block (the rows assertion did arithmetic on the test's own numbers): fixed with `_table_floor_rows()` in
+    pipeline_minimax_h3.py, used by `_build_transformer`, asserted in the floor test. Second fresh opus review on
+    731b7b3b0882: no block; its notes applied in ff0107c6dbff: one assertion (norm_out padded to (24, 32) in
+    test_flash_state_to_base_end_to_end) and one message line. Left: the ladder test's flag "1" rows for base and Turbo.
+    84 added lines against origin/ltx-rt for A + B.
+- Device: job 168 (old head) was cancelled in the queue for sulphur's hold on blx04 (blx04-chat.test-hold, until 12:44 EST
+  at the latest). Chain c4 (detach chain1489f, run 5711; label cuts4, head ff0107c6dbff, key 4x8) is alive and its
+  submits are refused while `tt-project/harness/bin/fasth3-blx04-users-first` exits 75 (40 tries about 67 s apart;
+  if it gave up: relaunch as c5/cuts5 once users-first exits 0).
+- CPU tests on ff0107c6dbff: detach cpucuts4 (`$TTP_RUN_DIR/cpu-cuts4.sh`), 55 passed expected (55 passed on 731b7b3b0882).
+
 ## Next
-1. Read /home/smarton/fasth3/data/t1489/out/fit1/e2e.json (Goal A). Not passed: new chain name b2, label fit2, on the
-   warmer cache (never a longer timeout). Passed with the summary line: on branch `...-land` (282bc9b73bfc; checks
-   4/4 passed on it): `ttp slop --diff origin/ltx-rt..HEAD`, ponytail lane (fresh opus subagent ->
-   `$TTP_RUN_DIR/ponytail.json` on the exact head), `ttp push --detach`, `ttp note "landed: <sha> ..."`.
-2. Read out/cuts1/e2e.json: summary line passed and clip_sha256 equal to fit1's. Then rebase df018028bd8f onto
-   origin/ltx-rt (after Goal A landed; same tree if only the parent moved, say so), numstat under 400,
-   `ttp checks --target origin/ltx-rt`, slop, ponytail, `ttp push --detach` (`--land` if refused), landed note.
-3. tp-commit the new tt-project/t1489 files (b1.*, c1.*, specs), `tp-commit --check`; `ttp obligation receipt o569`;
-   remove /home/smarton/fasth3/data/t1489/tree-* copies; result.json with `message` in EST and links.
+1. A: when checks show 4 passed on 70d44a336312, write `$TTP_RUN_DIR/ponytail.json` (verdict pass, full sha), then in the
+   t1489 worktree `ttp push --detach` (`--land` if refused for no landing step); `ttp note "landed: <sha> ..."`.
+2. B: read /home/smarton/fasth3/data/t1489/out/cuts4/e2e.json: passed and clip_sha256 a995df89... (else a base job on
+   70d44a336312, key 4x8-fl2va-6fwd-10s, label fit2, to tell apart). After A landed: rebase `ttp/t1489-cuts` onto
+   origin/ltx-rt (a no-op if A landed unchanged), slop, `ttp checks --target origin/ltx-rt --detach` on B's head (the
+   checked worktree must be on that head), ponytail.json for B's exact head, `ttp push --detach`, landed note.
+3. run1489.sh default TESTK -> 4x8 (rename a temp file over it); tp-commit new tt-project/t1489 files (b1.*, c1.* ... c4.*,
+   spec-*.txt); `tp-commit --check`; `git worktree remove` wt-cuts and wt-notes; remove tree-ff0107c6dbff;
+   `ttp obligation receipt o569`; result.json with `message` in EST and links.
