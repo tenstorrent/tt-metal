@@ -132,7 +132,10 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
   case "$bl " in "ok: "*" free=True "*) ;; *) echo "tt-buddy's row does not read free: $bl"; return ;; esac
   ROWOK=1
   timeout 60 "$TTP" occupancy $b --step test > "$D/occ-$b.txt" 2>&1 || { echo "ttp occupancy --step test: $(tail -n 1 "$D/occ-$b.txt" | cut -c1-200)"; return; }
-  timeout 30 "$TTP" lock --probe $b > /dev/null 2>&1 || { echo "the box's lock is held or could not be read"; return; }
+  # the box's lock in shared mode: our push checks hold it shared on yyz2-d26u02 and run beside the render; an
+  # exclusive holder (rc 75) is a wait, not a refusal
+  timeout 30 "$TTP" lock --probe --shared $b > "$D/lock-$b.txt" 2>&1; lrc=$?
+  [ $lrc = 0 ] || { [ $lrc != 75 ] || ROWOK=0; echo "the box's lock is held or could not be read (rc $lrc): $(tail -n 1 "$D/lock-$b.txt" | cut -c1-160)"; return; }
   look=$(on_box $b look); lrc=$?
   [ $lrc = 0 ] || { echo "the look failed (rc $lrc): $(echo "$look" | head -n 1 | cut -c1-200)"; return; }
   echo "$look" > "$D/look-$b.txt"
@@ -178,6 +181,8 @@ find_box() {  # tries the boxes of CAND in order until one passes; puts box and 
       [ $waitw = 0 ] || { t0=$(date +%s); waitw=0; }
       for b in $CAND; do
         n=$(head -n 1 "$D/refused-$b" 2> /dev/null); n=${n:-0}
+        # a box left out comes back after an hour (the bridge or a check of ours may have been in the way)
+        if [ "$n" -ge 5 ] && [ -z "$(find "$D/refused-$b" -mmin -60 2> /dev/null)" ]; then rm -f "$D/refused-$b"; n=0; fi
         if [ "$n" -ge 5 ]; then echo "$b: refused 5 times with Quad's row giving it, left out ($(head -c 200 "$D/why-$b.txt" | tr '\n' ' '))" >> "$D/wait.tmp"; continue; fi
         live=1
         check_box $b > "$D/why-$b.txt"; why=$(head -c 300 "$D/why-$b.txt" | tr '\n' ' ')
