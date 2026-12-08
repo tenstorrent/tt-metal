@@ -42,6 +42,11 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.reduce_perf_matrix import reduce_to_one_modes
+from helpers.reduce_result import (
+    ReduceStimuliConfig,
+    reduce_result_golden,
+    reduce_result_tile_shape,
+)
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
@@ -53,6 +58,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
+    REDUCE_COL_ROW_OUTPUT,
     REDUCE_TO_ONE,
     TEST_FACE_DIMS,
     TILE_COUNT,
@@ -177,8 +183,15 @@ def test_reduce_quasar(
     unpack_num_tiles=1,
     distinct_tile_magnitudes=False,
     input_dimensions=None,
+    col_row_output=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
+    # With col_row_output a column reduce result is packed as a 1xN tile; otherwise as the input tile shape.
+    res_tile_shape = (
+        reduce_result_tile_shape(reduce_dim, tile_shape)
+        if col_row_output
+        else tile_shape
+    )
 
     if input_dimensions is None:
         input_dimensions = [tile_dimensions[0] * 2, tile_dimensions[1] * 2]
@@ -255,6 +268,10 @@ def test_reduce_quasar(
                     .sum(dim=0)
                     .to(format_dict[formats.output_format])
                 )
+        if col_row_output:
+            golden_tensor = reduce_result_golden(
+                golden_tensor, reduce_dim, tile_shape, output_tile_cnt
+            )
 
     mathop = mathop_mapping[reduce_dim]
 
@@ -279,24 +296,26 @@ def test_reduce_quasar(
             TILE_COUNT(tile_cnt),
             NUM_TILES_IN_BLOCK(input_num_tiles_in_block=unpack_num_tiles),
             REDUCE_TO_ONE(is_reduce_to_one),
+            REDUCE_COL_ROW_OUTPUT(col_row_output),
             TEST_FACE_DIMS(tile_shape.face_r_dim, tile_shape.face_c_dim),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             NUM_FACES(tile_shape.total_num_faces()),
             LOOP_FACTOR(loop_factor),
         ],
-        "variant_stimuli": StimuliConfig(
+        "variant_stimuli": ReduceStimuliConfig(
             src_A,
             formats.input_format,
             src_B,
             formats.input_format,
             formats.output_format,
+            input_tile_shape=tile_shape,
             tile_count_A=tile_cnt,
             tile_count_B=1,
             tile_count_res=output_tile_cnt,
-            num_faces=tile_shape.total_num_faces(),
-            face_r_dim=tile_shape.face_r_dim,
-            tile_dimensions=tile_dimensions,
+            num_faces=res_tile_shape.total_num_faces(),
+            face_r_dim=res_tile_shape.face_r_dim,
+            tile_dimensions=res_tile_shape.tile_dims,
             use_dense_tile_dimensions=True,
         ),
         # Reduce needs its operands in SrcA/SrcB; it never unpacks to Dest.
@@ -321,7 +340,7 @@ def test_reduce_quasar(
         golden_tensor,
         res_tensor,
         formats.output_format,
-        tile_shape=tile_shape,
+        tile_shape=res_tile_shape,
         print_errors=True,
     ), "Assert against golden failed"
 
@@ -427,6 +446,50 @@ def test_reduce_quasar_dest_depth(
     )
 
 
+# Input tiles whose column reduce result is a narrower 1xN tile (1x32, or 1x16 for 32x16).
+COL_ROW_OUTPUT_TILE_DIMENSIONS = [(32, 32), (16, 32), (32, 16)]
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
+    ],
+    tile_dimensions=COL_ROW_OUTPUT_TILE_DIMENSIONS,
+    dest_acc=reduce_dest_acc_modes,
+    pool_type=lambda formats: reduce_pool_types(formats, ReduceDimension.Column),
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+)
+def test_reduce_quasar_col_row_output(
+    formats,
+    tile_dimensions,
+    dest_acc,
+    pool_type,
+    dest_sync,
+):
+    """Column reduce packed as a 1xN tile: math lays out the result for the output tile shape.
+
+    Functional only: the dest layout is what changes, not the reduce MOP, so perf stays on the
+    output == input shape sweep. 4x4 input tiles span more than one Dest section in every mode.
+    """
+    test_reduce_quasar(
+        formats,
+        tile_dimensions,
+        dest_acc,
+        ReduceDimension.Column,
+        pool_type,
+        MathFidelity.LoFi,
+        False,
+        dest_sync,
+        [PerfRunType.L1_TO_L1],
+        1,
+        input_dimensions=[tile_dimensions[0] * 4, tile_dimensions[1] * 4],
+        col_row_output=True,
+    )
+
+
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 
 _ARCH = get_chip_architecture()
@@ -529,6 +592,7 @@ def test_reduce_quasar_mxfp4_2x_gapool(
             TILE_COUNT(tile_cnt),
             NUM_TILES_IN_BLOCK(),
             REDUCE_TO_ONE(False),
+            REDUCE_COL_ROW_OUTPUT(False),
             TEST_FACE_DIMS(tile_shape.face_r_dim, tile_shape.face_c_dim),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),

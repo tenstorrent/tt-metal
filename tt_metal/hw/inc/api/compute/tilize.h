@@ -81,6 +81,10 @@ ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_
 }
 
 #if (defined(REDUCE_OP) and defined(REDUCE_DIM)) or defined(__DOXYGEN__)
+// Default ocb for tilizeA_B_reduce_init when the caller does not name the pack target.
+// Quasar then uses icb0's tile shape; other architectures ignore ocb.
+constexpr uint32_t TILIZE_REDUCE_OCB_UNSPECIFIED = 0xFFFFFFFF;
+
 // clang-format off
 /**
  * Short initializes the tilize operation with reduction.
@@ -92,18 +96,33 @@ ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_
  * | Function   | icb0             | Input circular buffer A identifier   | uint32_t | 0 to 31     | True     |
  * | Function   | icb1_scaler      | Input circular buffer for scaler     | uint32_t | 0 to 31     | True     |
  * | Function   | block            | Size of tile block to work on        | uint32_t | > 0         | True     |
+ * | Function   | ocb              | Output CB the reduce result is packed into (Quasar only, see below) | uint32_t | 0 to 31 | False |
  *
  * Unpack face geometry for operand A comes from circular-buffer metadata (JIT unpack_tile_* arrays), e.g.
  * set_unpack_face_geometry / set_tile_dims on the host.
+ *
+ * On Quasar a column reduce lays out its result in dest for the tile shape of the CB it is packed into, which is the
+ * layout pack reads for that CB. Pass that CB as ocb; when it is left out, the result is laid out as the input tile
+ * shape. Ignored on other architectures, where dest always holds full tiles.
  */
 // clang-format on
 template <bool neginf_srcA = true, bool zero_srcA_reduce = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tilizeA_B_reduce_init(
-    uint32_t icb0, uint32_t icb1_scaler, uint32_t block, uint32_t call_line = __builtin_LINE()) {
+    uint32_t icb0,
+    uint32_t icb1_scaler,
+    uint32_t block,
+    uint32_t ocb = TILIZE_REDUCE_OCB_UNSPECIFIED,
+    uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1_scaler, call_line);
     UNPACK((llk_unpack_tilizeA_B_init<neginf_srcA, true /*reload_srcB*/, false /*zero_srcA*/, zero_srcA_reduce>(
         icb0, icb1_scaler, block)));
+#ifdef ARCH_QUASAR
+    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(
+        icb0, icb1_scaler, ocb == TILIZE_REDUCE_OCB_UNSPECIFIED ? icb0 : ocb)));
+#else
+    (void)ocb;
     MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(icb0, icb1_scaler)));
+#endif
 }
 #endif  // (REDUCE_OP && REDUCE_DIM) || __DOXYGEN__
 

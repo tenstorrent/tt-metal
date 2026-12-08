@@ -102,9 +102,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const bool IS_REDUCE_TO_ONE     = params.IS_REDUCE_TO_ONE;
+    const bool IS_COL_ROW_OUTPUT    = params.IS_COL_ROW_OUTPUT;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
-    constexpr std::uint32_t max_tiles_dest    = is_fp32_dest_acc_en ? 4 : 8;
+    const ckernel::TensorShape tensor_shape_res =
+        (REDUCE_DIM == ckernel::ReduceDim::REDUCE_COL && IS_COL_ROW_OUTPUT)
+            // A column reduce result packed as a 1xN tile, one row per input face column; math lays it out for this shape.
+            ? ckernel::make_tensor_shape(1 /*face_r_dim*/, tensor_shape_A.face_c_dim, 1 /*num_faces_r_dim*/, tensor_shape_A.num_faces_c_dim)
+            : tensor_shape_A;
+    constexpr std::uint32_t max_tiles_dest = is_fp32_dest_acc_en ? 4 : 8;
     // Reduce-to-one folds every tile into DEST index 0 inside one section, the production REDUCE_ROW shape.
     const std::uint32_t tiles_per_section = IS_REDUCE_TO_ONE ? TILE_CNT : max_tiles_dest;
 
@@ -119,7 +125,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
 
         _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A);
+            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A, tensor_shape_res);
         PROFILER_SYNC();
     }
     {
@@ -180,11 +186,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const bool IS_REDUCE_TO_ONE     = params.IS_REDUCE_TO_ONE;
+    const bool IS_COL_ROW_OUTPUT    = params.IS_COL_ROW_OUTPUT;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
-    constexpr std::uint32_t max_tiles_dest    = is_fp32_dest_acc_en ? 4 : 8;
-    const std::uint32_t output_tile_cnt       = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
+    const ckernel::TensorShape tensor_shape_res =
+        (REDUCE_DIM == ckernel::ReduceDim::REDUCE_COL && IS_COL_ROW_OUTPUT)
+            // A column reduce result packed as a 1xN tile, one row per input face column; math lays it out for this shape.
+            ? ckernel::make_tensor_shape(1 /*face_r_dim*/, tensor_shape_A.face_c_dim, 1 /*num_faces_r_dim*/, tensor_shape_A.num_faces_c_dim)
+            : tensor_shape_A;
+    constexpr std::uint32_t max_tiles_dest = is_fp32_dest_acc_en ? 4 : 8;
+    const std::uint32_t output_tile_cnt    = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
 
     {
         START_PERF_MEASURE("INIT")
@@ -199,11 +211,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
         }
 
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape_A, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape_res, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(bfd_pack, tensor_shape_A, 1 /*num_tiles_per_pack*/);
-        _llk_pack_reduce_mask_config_<REDUCE_DIM>(tensor_shape_A);
+        _llk_pack_init_(bfd_pack, tensor_shape_res, 1 /*num_tiles_per_pack*/);
+        _llk_pack_reduce_mask_config_<REDUCE_DIM>(tensor_shape_res);
         PROFILER_SYNC();
     }
     {
@@ -220,7 +232,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     const std::uint32_t block_tiles = std::min(output_tile_cnt - block_start, max_tiles_dest);
                     for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
                     {
-                        _llk_pack_(block_tile, block_start + block_tile, tensor_shape_A);
+                        _llk_pack_(block_tile, block_start + block_tile, tensor_shape_res);
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
                     {

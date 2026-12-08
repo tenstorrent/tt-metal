@@ -215,13 +215,12 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
  * @brief Sets up addrmods for REDUCE_COL.
  *
  * @param fidelity: Resolved source-format phase schedule.
- * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @param out_tensor_shape: Tile shape the result is packed as. Its faces are placed padded_face_rows(out_tensor_shape) rows apart
+ *        in dest, the same face spacing pack uses for that shape.
  */
-inline void _llk_math_reduce_col_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
+inline void _llk_math_reduce_col_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& out_tensor_shape)
 {
-    // For face_r_dim < 8, dest will be sparse with faces placed every 8 rows.
-    // For face_r_dim >= 8, dest in a dense manner faces placed every tensor_shape.face_r_dim rows
-    const std::uint16_t dest_face_incr = static_cast<std::uint16_t>((tensor_shape.face_r_dim < (FACE_R_DIM >> 1)) ? MAX_FPU_ROWS : tensor_shape.face_r_dim);
+    const std::uint16_t dest_face_incr = static_cast<std::uint16_t>(padded_face_rows(out_tensor_shape));
 
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = dest_face_incr}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_0);
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_1);
@@ -416,7 +415,11 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity for SUM/AVG; MAX always runs LoFi, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @param src_a_format: Effective SrcA register format for the data operand (scaler for REDUCE_ROW SUM/AVG).
  * @param src_b_format: Effective SrcB register format for the scaler operand (data for REDUCE_ROW SUM/AVG).
- * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ * @param tensor_shape: Contains all the information of the input tile shape: num faces, face row/col dim, etc
+ * @param out_tensor_shape: Tile shape the result is packed as (the output DFB's shape). REDUCE_COL lays out its result in dest for
+ *        this shape, faces padded_face_rows() and tiles padded_tile_rows() apart, so math and pack agree on the dest layout: a 32x32
+ *        output keeps the full-tile layout, a 1x32 output gets the dense 1x32 layout. It must have as many face columns as the input.
+ *        REDUCE_ROW and REDUCE_SCALAR ignore it.
  * @note On the unpack thread, pair with @ref _llk_unpack_reduce_init_ (T0); on the pack thread, pair with @ref _llk_pack_reduce_mask_config_ (T2).
  * @note @ref _llk_math_reduce_ runs the configured reduction with matching template args.
  * @note Pass the source register formats: for SUM/AVG, init lowers the fidelity to the highest one they can use and skips phases they
@@ -426,7 +429,8 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @note Int8 scalar SUM/AVG is not supported because the partials saturate in SrcB. Use the SFPU reduce instead.
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool EN_32BIT_DEST, ckernel::MathFidelity MATH_FIDELITY_TYPE>
-inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape tensor_shape)
+inline void _llk_math_reduce_init_(
+    const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape tensor_shape, const TensorShape out_tensor_shape)
 {
     constexpr MathFidelity FIDELITY = POOL_TYPE == PoolType::MAX ? MathFidelity::LoFi : MATH_FIDELITY_TYPE;
     // There is no min-pool instruction - the FPU has GMPOOL (max) and GAPOOL (average/sum) - so MIN
@@ -438,6 +442,10 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
         "Use the SFPU reduce instead (ckernel_sfpu_reduce.h::calculate_reduce).");
 
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
+    LLK_ASSERT(
+        REDUCE_DIMENSION != ReduceDim::REDUCE_COL ||
+            (validate_tensor_shape_tile_dependent_ops_(out_tensor_shape) && out_tensor_shape.num_faces_c_dim == tensor_shape.num_faces_c_dim),
+        "REDUCE_COL output tile shape must be valid and have as many face columns as the input");
     LLK_ASSERT(
         src_a_format != DataFormat::Int8 || REDUCE_DIMENSION != ReduceDim::REDUCE_SCALAR || POOL_TYPE == PoolType::MAX,
         "Int8 scalar SUM is not supported, partials do not fit back into source registers");
@@ -455,7 +463,7 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_COL)
     {
-        _llk_math_reduce_col_addrmod_(fidelity, tensor_shape);
+        _llk_math_reduce_col_addrmod_(fidelity, out_tensor_shape);
         _llk_math_reduce_col_mop_config_<POOL_TYPE>(fidelity, tensor_shape);
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_SCALAR)
@@ -465,12 +473,31 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
         _llk_math_reduce_scalar_mop_config_<POOL_TYPE, EN_32BIT_DEST>(fidelity, final_fidelity, tensor_shape);
     }
 
-    // For face_r_dim >= 8, dest is dense with tiles. For face_r_dim < 8, dest is sparse with tiles and tiles are placed every 8 rows.
-    // If num_rows_per_tile is less than that of face_r_dim = 8, replace it to ensure face_r_dim = 8 sparse layout.
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
+    if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_COL)
+    {
+        // Result tiles are placed for the output tile shape, the same tile spacing pack uses for it.
+        _set_tile_shape_idx_gpr_(padded_tile_rows(out_tensor_shape));
+    }
+    else
+    {
+        // For face_r_dim >= 8, dest is dense with tiles. For face_r_dim < 8, dest is sparse with tiles and tiles are placed every 8 rows.
+        // If num_rows_per_tile is less than that of face_r_dim = 8, replace it to ensure face_r_dim = 8 sparse layout.
+        _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
+    }
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
+}
+
+/**
+ * @brief Reduce init with the result packed as the input tile shape (output tile shape == input tile shape).
+ *
+ * See the 4-argument @ref _llk_math_reduce_init_.
+ */
+template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool EN_32BIT_DEST, ckernel::MathFidelity MATH_FIDELITY_TYPE>
+inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape tensor_shape)
+{
+    _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIMENSION, EN_32BIT_DEST, MATH_FIDELITY_TYPE>(src_a_format, src_b_format, tensor_shape, tensor_shape);
 }
 
 /**

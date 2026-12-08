@@ -74,7 +74,12 @@ ALWI void reduce_init(
         state_configure(icb, icb_scaler, ocb, call_line);
     }
     UNPACK((llk_unpack_AB_reduce_init<reduce_type, reduce_dim>(icb, icb_scaler)));
+#ifdef ARCH_QUASAR
+    // Quasar math lays out a column reduce's result in dest for ocb's tile shape, the layout pack reads for ocb.
+    MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler, ocb)));
+#else
     MATH((llk_math_reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(icb, icb_scaler)));
+#endif
     PACK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(ocb)));
 }
 

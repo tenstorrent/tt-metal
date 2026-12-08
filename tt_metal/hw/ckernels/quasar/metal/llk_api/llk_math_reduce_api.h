@@ -22,13 +22,20 @@
  * precision of multiplication
  * @param operandA: The input operand Data Flow Buffer identifier
  * @param operandB: The scaler input operand Data Flow Buffer identifier
+ * @param output: The Data Flow Buffer the result is packed into. A column reduce lays out its result in dest for this
+ * DFB's tile shape, which is the layout pack reads for it (e.g. a 1x32 output gets the dense 1x32 layout). Defaults to
+ * operandA, i.e. the result is packed as the input tile shape.
  *
  */
 template <PoolType pool_type, ReduceDim reduce_dim, const bool EN_32BIT_DEST, ckernel::MathFidelity math_fidelity>
-inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32_t operandB) {
+inline void llk_math_reduce_init(
+    const std::uint32_t operandA, const std::uint32_t operandB, const std::uint32_t output) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
     const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operandA_id);
+    // The per-DFB tile shape arrays the math thread sees are built from the same DFB metadata as pack's, so this is the
+    // shape pack uses for the output.
+    const ckernel::TensorShape out_tensor_shape = get_operand_tensor_shape(get_operand_id(output));
     constexpr bool swap_operands = reduce_swaps_operands<pool_type, reduce_dim>();
     // Only column SUM and AVG with MxFp4 data and scaler run on MxFp4_2x_B, like matmul.
     const bool src_2x = pool_type != PoolType::MAX && reduce_dim == ReduceDim::REDUCE_COL &&
@@ -49,7 +56,13 @@ inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32
     };
 
     _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(alu_format(srcA_format), alu_format(srcB_format));
-    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity>(srcA_format, srcB_format, tensor_shape);
+    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity>(
+        srcA_format, srcB_format, tensor_shape, out_tensor_shape);
+}
+
+template <PoolType pool_type, ReduceDim reduce_dim, const bool EN_32BIT_DEST, ckernel::MathFidelity math_fidelity>
+inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32_t operandB) {
+    llk_math_reduce_init<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity>(operandA, operandB, operandA);
 }
 
 /**

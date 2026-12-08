@@ -2103,6 +2103,21 @@ class REDUCE_TO_ONE(RuntimeParameter):
 
 
 @dataclass
+class REDUCE_COL_ROW_OUTPUT(RuntimeParameter):
+    """Pack a column reduce result as a 1xN tile instead of the input tile shape."""
+
+    is_col_row_output: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool IS_COL_ROW_OUTPUT = {str(self.is_col_row_output).lower()};"
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "bool IS_COL_ROW_OUTPUT;", "?"
+
+
+@dataclass
 class SRCA_REUSE_COUNT(RuntimeParameter):
     srca_reuse_count: int = 0
 
