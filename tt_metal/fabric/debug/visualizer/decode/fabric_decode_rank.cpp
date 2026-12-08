@@ -22,6 +22,7 @@
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_routing_table.hpp"
@@ -225,7 +226,7 @@ void place_uncredited_at_peer(std::span<const SenderChannelUncredited> channels,
             "Fabric decode: the manifest's JSON has no sender channel node at {}",
             channel_pointer.to_string());
         manifest_json[channel_pointer]["analysis"]["uncredited_at_peer"] =
-            make_uncredited_at_peer_json(entry.uncredited_at_peer);
+            visualizer::write_json(entry.uncredited_at_peer);
     }
 }
 
