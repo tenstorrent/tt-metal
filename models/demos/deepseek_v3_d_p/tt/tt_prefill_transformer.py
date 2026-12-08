@@ -99,6 +99,7 @@ class TtPrefillTransformer(LightweightModule):
         model_cfg: type | None = None,
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         mtp_levels: int = 0,
+        hf_config=None,
     ) -> bool:
         """
         Top-level cache completeness check for the full transformer.
@@ -130,6 +131,8 @@ class TtPrefillTransformer(LightweightModule):
                 latent-projection cache files and reports a cache missing them as complete.
             mtp_levels: K, the MTP levels this model runs (0 = none). A last rank running MTP loads
                 the embedding table too, so pass the config value and let rank_loads_embedding() decide.
+            hf_config: the model's config, forwarded to the per-block check, which then also checks what follows
+                from the config's per-layer schedules (KV ownership, indexer ownership). The runtime passes it.
 
         Returns:
             True if all expected cache files exist, False otherwise
@@ -157,6 +160,7 @@ class TtPrefillTransformer(LightweightModule):
                 experts_per_chip,
                 model_cfg=model_cfg,
                 routed_expert_weights_dtype=routed_expert_weights_dtype,
+                hf_config=hf_config,
             ):
                 return False
 
@@ -356,6 +360,8 @@ class TtPrefillTransformer(LightweightModule):
                 is_balanced=is_balanced,
                 weight_cache_path=weight_cache_path,
                 is_column_parallel=lm_head_is_column_parallel,
+                # HF's final_logit_softcapping (Mistral Large 4); absent on every other model's config.
+                final_logit_softcapping=getattr(config, "final_logit_softcapping", None),
             )
             if build_tail
             else None
