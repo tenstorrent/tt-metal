@@ -328,3 +328,25 @@ def test_full_result_slot_keeps_the_legacy_stride(monkeypatch):
     got, reads = _collect_res(cfg, image, monkeypatch)
     assert reads == [(cfg.buf_res_addr, 2 * slot)]
     assert torch.equal(got, torch.cat(tiles))
+
+
+def test_parametrize_smoke_rejects_runtime_axes():
+    from helpers.param_config import parametrize_smoke, runtime
+
+    try:
+        parametrize_smoke(lambda **params: True, size=runtime([1, 2]))
+    except ValueError:
+        return
+    pytest.fail("parametrize_smoke took a runtime axis")
+
+
+def test_parametrize_smoke_rejects_runtime_in_combo_axes():
+    """parametrize takes runtime(...) elements inside the tuples of a combo axis; parametrize_smoke must not pass them on unwrapped."""
+    from helpers.param_config import parametrize_smoke, runtime
+
+    combos = [(1, runtime(2)), (3, runtime(4))]
+    try:
+        parametrize_smoke(lambda **params: True, size=combos)
+    except ValueError:
+        return
+    pytest.fail("parametrize_smoke took a runtime element of a combo axis")
