@@ -22,8 +22,9 @@ arm also keeps <name>.small.npy, <name>.up.npy and <name>.lat.npy (the small pas
 the final rows); its record holds the refine's re-noise fit.
 
 Colour arms:
-  ch, cp, c0, cs   arm 2p with MINIMAX_H3_REFINE_COLOR=handoff, picture, frame0, frame0-smooth (COLOR_OF).
-  eh, ep, e0, es   the same four on arm 2e's keys (with f3r1: on the fast stream recipe).
+  ch, cp, c0, cs, cc, cl   arm 2p with MINIMAX_H3_REFINE_COLOR=handoff, picture, frame0, frame0-smooth, const,
+       line (COLOR_OF).
+  eh, ep, e0, es, ec, el   the same six on arm 2e's keys (with f3r1: on the fast stream recipe).
   2i   the refine alone under this label, from another label's hand-off latent.
   2x   arm 2p with extra decodes: <name>.u.yuv (the hand-off latent) and <name>.pm/ps/pw/pk.yuv, the final latent
        after a match to the small pass's latent (pm: mean per channel and latent frame; ps: mean and std; pw: the low
@@ -167,6 +168,10 @@ ARMS = {
     "cs": "lcm",
     "e0": "euler",
     "es": "euler",
+    "cc": "lcm",  # const and line
+    "cl": "lcm",
+    "ec": "euler",
+    "el": "euler",
 }  # lc: one pass at full size under LCM; me, ml: one pass at 1120x640
 TWO = (
     "2i",
@@ -200,6 +205,10 @@ TWO = (
     "cs",
     "e0",
     "es",
+    "cc",
+    "cl",
+    "ec",
+    "el",
 )
 SMALL = (
     "se",
@@ -225,6 +234,10 @@ COLOR_OF = {  # MINIMAX_H3_REFINE_COLOR
     "cs": "frame0-smooth",
     "e0": "frame0",
     "es": "frame0-smooth",
+    "cc": "const",
+    "cl": "line",
+    "ec": "const",
+    "el": "line",
 }
 STEPS_OF = {"2t": 12}  # the small pass's forwards, whatever the token's f<n> says
 HALF_LATENT = (24, 42)  # the small pass at 1/2 size, 672x384
