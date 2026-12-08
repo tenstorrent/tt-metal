@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/transformer/sdpa/device/sparse_ring_sdpa_program_factory.hpp"
 
+#include <cmath>
 #include <numeric>
 #include <string>
 #include "ttnn/operation.hpp"
@@ -591,7 +592,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         if (q < 3) {
             return 1u;
         }
-        const auto target = static_cast<uint32_t>(static_cast<double>(q) * 0.6180339887498949 + 0.5);
+        const auto target = static_cast<uint32_t>(std::lround(static_cast<double>(q) * 0.6180339887498949));
         for (uint32_t d = 0; d < q; ++d) {
             for (const uint32_t s : {target + d, target - d}) {
                 if (s > 1 && s < q && std::gcd(s, q) == 1) {
