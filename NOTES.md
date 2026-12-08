@@ -405,7 +405,7 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   ponytail.json only over 400 added lines. Others' unlanded commits would ride along: the land head must sit on
   origin/ltx-rt with only my commits (land1488.sh picks my commits onto the tip when the base is not on it).
 - `ttp checks --target origin/ltx-rt --detach --worktree .../t1488-land` on ef3e3b2b214c: pid 2060217, run dir
-  `tt-project/state/runs/5596` (checks.out / .rc / .log), was waiting for a host checks slot at 05:45 PST.
+  `tt-project/state/runs/5596` (checks.out / .rc / .log), was waiting for a host checks slot at 05:30 PST.
   The 15 s head has no checks pass yet: land1488.sh starts them in its 15 s stage.
 - Landing scripts in the project root, `tt-project/t1488/` (state in `/home/smarton/fasth3/data/t1488/land/`):
   - `land1488.sh` (a worker run only): stage 10s, then 15s once `landed-10s.sha` exists. Exit 0 = push or checks
@@ -421,3 +421,9 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   scoring host answered. Owed for both cells; read `vb/*.fast.log`, post rows, `touch data/t1488/READVB`.
 - Exact next step: when `bash tt-project/t1488/wake1488.sh` exits 0 with the Flash line, run
   `bash /home/smarton/fasth3/tt-metal/tt-project/t1488/land1488.sh` and copy the hand-off file it names.
+- Hand-off of run 5596 (05:35 PST): scripts committed in the root as 6c59b5fc26c0 (tp-commit); state files
+  `data/t1488/land/checks-10s.run` / `.head` name run 5596's detached checks on ef3e3b2b214c (still waiting for a
+  host slot); land1488.sh writes `handoff-<stage>-push.json` or `handoff-<stage>-checks.json` there. Milestone note
+  and o569 progress posted. Waiting on `bash tt-project/t1488/wake1488.sh`, wake tier light. Dry runs done:
+  the probe (exit 1), land1488.sh's checks-running branch, after1488.sh's refusals; the pick and push branches have
+  not run (the Flash port is not on origin/ltx-rt).
