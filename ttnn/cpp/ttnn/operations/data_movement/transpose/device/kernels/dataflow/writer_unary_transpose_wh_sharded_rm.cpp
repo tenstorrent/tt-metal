@@ -40,6 +40,7 @@ void kernel_main() {
     // pack straight into the output shard, which is always on Quasar; otherwise there is nothing for this
     // kernel to move. Each output row is H_size_bytes of data at the shard's row pitch.
 #if defined(OUT_STAGING) && defined(ARCH_QUASAR)
+    // Quasar writes the rows back to back here, not at output_row_pitch_bytes: #68751.
     for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
         for (uint32_t w = 0; w < Wt; ++w) {
             dfb_src.wait_front(Ht);
