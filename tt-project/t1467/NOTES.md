@@ -1,4 +1,4 @@
-# Task 1467: Beanfield device lane through tt-buddy's broker (state at 05:53 PST 12-08, run 5610)
+# Task 1467: Beanfield device lane through tt-buddy's broker (DONE; state at 05:58 PST 12-08, run 5610)
 
 ## Where it stands
 - Step 1 (release): DONE 17:34:46 PST 12-07. Our direct claim on yyz2-d35u08 was handed back (reply note
@@ -12,17 +12,10 @@
   sha256 (DONE flash ref2va_bf16 at 05:37 PST), tasks/t1467/flash.sh and bin/job1467.sh on the box.
 - CPU preflight on the box passed 05:33 PST: `bash -n` of both scripts, `holders: none`, and
   `pytest --collect-only -k test_t1205` in the job's environment collected 1 test (test_t1205[blackhole-4x8]).
-- Step 3 and 4 RUN DETACHED: `tt-project/t1467/lane1467.sh` (now `ttp detach lane1467b` of run 5610, started
-  05:46 PST 12-08 with LANE1467_ADOPT=fl1t0541, CHAIN1467_LAST=1796742900 = 07:15 PST 12-08, BOX1467=yyz2-d35u08).
-  It does: A watch the Flash job fl1t0541 (broker job 025, started on the chips 05:41:46 PST, ends by itself by
-  05:51 PST), then `rows1467.sh` posts `ROWS lane beanfield broker` (2 parts) once a job ended with rc 0 or 7;
-  B the spec's ErosMax twin (`clip` job, plan ex4fl-10-f4-eu-s44, up to 3 jobs), fetch1467.sh and cmp1452.py rows
-  against /home/smarton/fasth3/data/t1452/twin.npz; C the Flash twin to its end (chain1467.sh, 5 jobs in all).
-  It waits on the owners' files between steps (Quad's row at 05:38 PST: free until Quad's task at 06:04 PST).
-  Files, all under /home/smarton/fasth3/data/t1467/chain: lane.log, lane-state (written at the end), lane.pid,
-  <tag>.log per job, rows-1.txt, rows-2.txt, rows-posted, eros/srv-ex4fl-10-f4-eu-s44.{npz,json}, eros/pair.jpg,
-  twin-eros.txt, fetch-eros.log, state and fetch.log (the Flash chain, with its TWIN line).
-  Wake probe: `bash tt-project/t1467/wait1467b.sh` (exit 0 once lane-state is there or the driver is gone).
+- Step 3 (twin) and step 4 (notes): DONE 12-08. The detached driver `tt-project/t1467/lane1467.sh` (`ttp detach
+  lane1467b` of run 5610) ended by itself at 05:52:31 PST; nothing of this task runs on blx04 or on the box.
+  Its files are under /home/smarton/fasth3/data/t1467/chain (lane.log, lane-state, <tag>.log per job, rows-1.txt,
+  rows-2.txt, rows-twin.txt, eros/, twin-eros.txt, twin-flash.txt, state, fetch.log).
 - What went wrong at 05:42 PST (first driver, `ttp detach lane1467`): run1467.sh read the broker's line
   `Status:  running  [PREEMPTABLE 10min]` as an unknown state and gave up with rc 98 after 40 s, while broker job
   025 kept running. The driver took that as a failed job, posted no ROWS note, and queued a second job behind it
@@ -31,33 +24,38 @@
   no chip. Fixed: run1467.sh takes the first word of the Status line; chain1467.sh has CHAIN1467_ADOPT=TAG and
   lane1467.sh LANE1467_ADOPT=TAG (watch a job that is already in the broker, send nothing new). The first log is
   kept as chain/fl1t0541.first.
-- Known gap: `job1467.sh holders` printed `holders: none` at 05:42 PST while job 025 of ours ran (it had not opened
-  the chips yet). What keeps two jobs of ours apart is the exclusive `ttp lock BOX` held by run1467.sh until the
-  job's rc is read; with the parse fixed that holds again.
+- The gap behind it, closed at 05:56 PST: `job1467.sh holders` printed `holders: none` at 05:42 PST while job 025
+  of ours ran (it had not opened the chips yet). The holders read now also prints `ours: job TAG ...` for a job
+  folder with a broker id and no rc file younger than 1000 s, so start1467.sh, chain1467.sh and lane1467.sh refuse
+  to send a second job (they want `holders: none`). The new job1467.sh is on yyz2-d35u08 ($T/bin, old copy
+  945e87befe1a0efb, new 6f9b9dabb5a23a5b; `holders: none` read there at 05:56:38 PST); yyz2-d26u02 still has the old
+  copy. The exclusive `ttp lock BOX` held by run1467.sh until the job's rc is read stays the first guard.
 
-## Results so far (12-08, PST)
+## Results (12-08, PST)
 - First job through tt-buddy's broker on yyz2-d35u08: Flash, tag fl1t0541, broker job 025, on the chips 05:41:46,
   DONE 05:46:35, rc 0, broker Runtime 294.1 s, chips 33 before and after, none left open.
-- `ROWS lane beanfield broker` posted in 2 parts at 05:50 (rows-1.txt, rows-2.txt, markers *.sent, rows-posted).
+- `ROWS lane beanfield broker` posted in 2 parts at 05:50 (rows-1.txt, rows-2.txt); `ROWS lane beanfield broker
+  twin` posted at 05:55 (rows-twin.txt). Receipt on obligation o569 recorded 05:55.
+- ErosMax twin (spec step 3): clip job e1t0550 = broker job 027, rc 0, broker Runtime 89.6 s. The frame file is
+  identical to blx04's twin of task 1452 by whole-file sha256 (243 frames), latent_sha256 aaceb484c11d1c71 on both;
+  frames 0, 8, 24, 120, 240: luma 118.17, 119.08, 118.27, 117.10, 118.00 on both, fur and sign detail equal,
+  PSNR(Y) 99.0 dB (the cap). Crop pair chain/eros/pair.jpg opened: same picture. Rows: chain/twin-eros.txt.
 - Flash twin: SAME. The box clip (record chain/bdev1-ex4s-n243-f6-e-s44.json, tree ddc859a8060c, seed 44, 6
   forwards, 243 frames 1344x768) has latent_sha256 159226131eb4ea20 and frames_sha256 29748527ff2509df..., equal to
   blx04's clips of the same token from task 1474 (flashd1, job 756, port head 5335e68f5e7e, the parent line of
-  ddc859a8060c) and task 1463 (mhost1). The chain's own TWIN line says `differs` because its default twin was task
-  1463's mdevb1 (older head 10155687b2b4, another mix arm): that is code, not the box. Lines: chain/twin-flash.txt.
-- Broker job 026 (clip e1t0542, queued by mistake at 05:42): cancel file written 05:45; its end still to be read.
-- ErosMax twin (spec step 3): clip job e1t0550 = broker job 027, queued 05:50:25 (position 0), budget 570 s.
+  ddc859a8060c) and task 1463 (mhost1). The chain's own TWIN line said `differs` because its default twin was task
+  1463's mdevb1 (older head 10155687b2b4, another mix arm): code, not the box. fetchflash1467.sh's default twin is
+  now task 1474's flashd1 record. Lines: chain/twin-flash.txt.
+- Broker job 026 (clip e1t0542, queued by mistake at 05:42): cancelled; the broker shows failed, exit 75, Runtime
+  0.2 s; its log: "cancelled before its start; nothing opened".
+- The 20:29 PST 12-07 update about changed scripts in tt-project/worktrees/t1434/tt-project/t1467: that folder is no
+  git worktree and holds none of the lane scripts; nothing to undo.
 
-## Exact next step (the wake after the driver ended)
-1. `cat /home/smarton/fasth3/data/t1467/chain/lane-state; tail -n 30 .../lane.log | cut -c1-300`.
-2. rows-posted missing though a job ended with rc 0 or 7: `bash tt-project/t1467/rows1467.sh yyz2-d35u08 TAG RC
-   /home/smarton/fasth3/data/t1467/chain "<what the job was>"` (it posts only the parts not sent yet).
-3. twin-eros.txt there: read its rows (frames 0, 8, 24, 120, 240, the whole-file sha256, the record fields), open
-   eros/pair.jpg, and post the twin row as a second note (`ROWS lane beanfield broker twin`), ending `[Authored by AI]`.
-   The Flash TWIN line of chain/state goes in the same note; blx04's Flash twin (task 1463 job 716) may be from an
-   older port head, so a difference there may be code, not the box.
-4. A step that did not run because an owner's file said no: start the driver again with a new CHAIN1467_LAST
-   (it skips what is done: rows-posted, the fetched ErosMax file, a `done` chain state).
-5. Then `ttp obligation receipt o569`, and yyz2-d26u02 (base folder only, unchecked) as a follow-up.
+## Left for follow-ups (not done here)
+1. The author's tree 4bf18ea1f153 is not staged or built on yyz2-d35u08 (task 1486 needs it).
+2. yyz2-d26u02 for picture-only jobs: base folder only, not checked after the send; it needs the Flash weights, the
+   port tree, the lane scripts of today (job1467.sh with the own-job check) and one twin job through its broker.
+3. No job has run with the ref2va Flash weights on the box (staged and checked by sha256 only).
 
 ## What is staged (T = /mnt/raid/smarton/fasth3-dev1452 on each box)
 yyz2-d35u08 (ledger entries 7948, 8000 from task 1452; 8146 from this task, ends 2026-12-21):
@@ -98,7 +96,7 @@ W=$T/tree-ddc859a8060c, O=$T/out):
   MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_FLASH_PATH=$T/models/flash
   MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0
 Flash twin plan: label bdev1, plan wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44 (twin of blx04 clip
-mdevb1-ex4s-n243-f6-e-s44, task 1463 job 716). ErosMax twin of the spec: plan ex4fl-10-f4-eu-s44 against
+flashd1-ex4s-n243-f6-e-s44, task 1474 job 756). ErosMax twin of the spec: plan ex4fl-10-f4-eu-s44 against
 /home/smarton/fasth3/data/t1452/twin.npz (frame file sha256 01dc79d6e15911a1, latent_sha256 aaceb484c11d1c71).
 
 ## Limits (unchanged)

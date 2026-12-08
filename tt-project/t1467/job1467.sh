@@ -57,7 +57,14 @@ holders() {  # read only: who has a chip open. Same account: by open file, or a 
   done
 }
 if [ $MODE = holders ]; then
-  H=$(holders); echo "${H:-holders: none}" | head -n 8 | cut -c1-200
+  H=$(holders)
+  # a job of ours that is in the broker and has not ended (it may not have opened a chip yet): a job folder with a
+  # broker id and no rc file, younger than the longest a job can last (queue 300 s + 570 s + 30 s)
+  for d in $T/jobs/_run/*/; do
+    [ -s "${d}jobid" ] && [ ! -e "${d}rc" ] && [ $(($(date +%s) - $(stat -c %Y "${d}jobid"))) -lt 1000 ] \
+      && H="${H}${H:+$'\n'}ours: job $(basename "$d") (broker job $(head -c 8 "${d}jobid")) is in the broker and has not ended"
+  done
+  echo "${H:-holders: none}" | head -n 8 | cut -c1-200
   say "chips $(ls /dev/tenstorrent | wc -l), load $(cut -d' ' -f1-3 /proc/loadavg), DONE files $(ls $T | grep -c '^DONE-')"; exit 0
 fi
 
