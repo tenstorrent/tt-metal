@@ -25,14 +25,18 @@
   unless fasth3-score finds a route at the reading wake.
 - Wait probe: bash tt-project/t1492/wait1492.sh (lane pid gone and no job of p45/d45 live at the broker).
 
-## Next step (the wake after the lane ended)
-1. Read state/runs/5528/lane1492.log (one line a step), lanea.seq, p45.done, d45.done. A chain that did not end 0:
-   quote the job log's last 20 lines and first error line (data/t1492/out/<label>/run.log), then decide by the addendum
-   (a clip is rendered again only when its job failed or was preempted before the clip was written).
-2. Stop condition first (addendum). Then LOOK before numbers: data/t1492/post/flashp1-vs-flashd1/look/
-   (<k>-page.mp4, <k>-dense-sparse.mp4, <label>-<k>-diff.mp4, crops <k>-{centre,left,right,ground}.png, k = cams-n243-f6-t-s45..47),
-   through a viewer subagent that has not seen the numbers.
-3. Numbers: /home/smarton/fasth3/private/flash/timings/ROWS-flash-sol-text-1492.txt (six-seed line, detail),
-   QUAL-flashp1-vs-flashd1-cams-s45-47.txt (first pass, pulse), ROWS-port-1492.txt (seconds, stage split).
-4. VBench only through fasth3-score if a host answers. Note "ROWS flash sol text" (3 parts at most), ttp obligation
-   receipt o569, result.json with message, cells, no_push, gap and reconcile lines; on a pass a landing follow-up.
+
+## Result 2026-12-08 01:20 PST (run 5535): MISS on line a, task ended
+- Lane ended clean 01:07 PST (state/runs/5528/lane1492.log): P = broker job 016 (00:48-00:58 PST, exit 0),
+  D = job 018 (00:59-01:03 PST, exit 0); seq, qual, rows, post all rc 0.
+- Look first, before any number (stills only: look1492.sh page frames, difference frames, crop pieces; burst1492.sh
+  five-frame strips; three viewer subagents that had not seen numbers): clean on 45, 46, 47
+  (data/t1492/post/flashp1-vs-flashd1/lookpng/s4{5,6,7}/LOOK.txt). The pair videos were not played by anyone.
+- Background ratio P over D (raw exports): 44, 42, 43 = 1.146, 1.011, 1.160 (task 1474); 45, 46, 47 = 1.168, 1.174,
+  1.198. Six-seed mean 1.143 against the line 1.100: MISS. Look and number disagree; the look can only decide against.
+- Line c holds: noise sha equal; static_frac 0.830/0.830, 0.864/0.863, 0.885/0.886; pulse n/a; fine detail P/D
+  1.06-1.08 at frames 8, 24, 120 (lossless frames).
+- Seconds per warm clip (decide nothing): P 11.516, D 14.137, saving 2.62 (ROWS-port-1492.txt).
+- VBench not run: fasth3-score-bean up at 01:14 PST, both Beanfield hosts rc 255.
+- Stop condition applies: no further Sol job on Flash by this task or a follow-up. Flash text requests stay dense.
+- Note "ROWS flash sol text" posted in 3 parts at 01:20 PST. Nothing left to do in this task.
