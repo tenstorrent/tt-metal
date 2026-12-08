@@ -14,7 +14,6 @@
 #include <tt-metalium/device.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/tensor/tensor_types.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/fabric_edm_packet_header.hpp"
