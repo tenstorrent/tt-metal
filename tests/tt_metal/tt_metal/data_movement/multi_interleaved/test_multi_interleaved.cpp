@@ -11,6 +11,9 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <algorithm>
 
 namespace tt::tt_metal {
 
@@ -99,18 +102,11 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
         (uint32_t)test_config.grid_size.x,
         (uint32_t)test_config.grid_size.y};
 
-    if (sync) {
-        // Create circular buffers - each core only needs space for its own data
-        CircularBufferConfig l1_cb_config =
-            CircularBufferConfig(per_core_size_bytes, {{l1_cb_index, test_config.l1_data_format}})
-                .set_page_size(l1_cb_index, test_config.page_size_bytes);
-        CreateCircularBuffer(program, test_config.cores, l1_cb_config);
-    }
-
     std::vector<uint32_t> l1_addrs;
     std::vector<CoreCoord> core_list = corerange_to_cores(test_config.cores);
     constexpr uint32_t noc_l1_alignment = 16u;
-    constexpr uint32_t barrier_scratch_bytes = 2u * noc_l1_alignment;
+    // Two polling words, plus on Quasar the two barrier counters
+    const uint32_t barrier_scratch_bytes = (mesh_device.arch() == tt::ARCH::QUASAR ? 4u : 2u) * noc_l1_alignment;
     const uint32_t required_l1_bytes = per_core_size_bytes + barrier_scratch_bytes;
     for (auto& core : core_list) {
         auto [l1_addr, l1_size] = get_l1_address_and_size(mesh_device, core);
@@ -124,81 +120,203 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
         l1_addrs.push_back(l1_addr);
     }
 
-    // ===== Barrier synchronization setup =====
-    // CreateSemaphore allocates semaphores on all specified cores (same ID maps to same L1 offset).
-    // We only use the coordinator's semaphore - all cores increment it via NOC and poll until num_cores.
-    // Creating on all cores ensures get_semaphore(id) works correctly on every core.
     CoreCoord coordinator_core = core_list[0];
     CoreCoord coordinator_phys = mesh_device.worker_core_from_logical_core(coordinator_core);
 
-    uint32_t reader_barrier_sem_id = 0;
-    uint32_t writer_barrier_sem_id = 0;
+    const std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/multi_interleaved/kernels/";
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        // Quasar has no legacy kernels: the same reader and writer as a Metal 2.0 program, with named args and a DFB
+        // in place of the CB. Each barrier counter is an L1 word on the coordinator core, after the polling words,
+        // zeroed by the host before launch.
+        const uint32_t reader_barrier_addr = l1_addrs[0] + per_core_size_bytes + 2u * noc_l1_alignment;
+        const uint32_t writer_barrier_addr = reader_barrier_addr + noc_l1_alignment;
+        vector<uint32_t> zero(2u * noc_l1_alignment / sizeof(uint32_t), 0);
+        slow_dispatch::WriteToL1(mesh_device, coordinator_core, reader_barrier_addr, zero);
+        MetalContext::instance().get_cluster().l1_barrier(mesh_device.get_device_ids().front());
 
-    if (test_config.read_kernel) {
-        reader_barrier_sem_id = CreateSemaphore(program, test_config.cores, 0);
-    }
-    if (test_config.write_kernel) {
-        writer_barrier_sem_id = CreateSemaphore(program, test_config.cores, 0);
-    }
-
-    // Kernels
-    if (test_config.read_kernel) {
-        TensorAccessorArgs(*input_buffer).append_to(reader_compile_args);
-        auto reader_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/data_movement/multi_interleaved/kernels/multi_interleaved_read.cpp",
-            test_config.cores,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_0_default,  // NOC0 should be used when reading from DRAM into Tensix core L1
-                .compile_args = reader_compile_args});
-
-        for (size_t i = 0; i < num_cores; ++i) {
-            // Each core reads from different pages to distribute across DRAM banks
-            uint32_t page_offset = i * test_config.num_pages;
-            // Use the end of L1 data buffer as scratch space for polling
-            uint32_t local_barrier_addr = l1_addrs[i] + per_core_size_bytes;
-
-            std::vector<uint32_t> reader_run_time_args = {
-                input_buffer_address,
-                l1_addrs[i],
-                page_offset,
-                reader_barrier_sem_id,  // Semaphore ID, kernel will call get_semaphore() to get address
-                coordinator_phys.x,
-                coordinator_phys.y,
-                num_cores,
-                local_barrier_addr};
-            tt::tt_metal::SetRuntimeArgs(program, reader_kernel, core_list[i], reader_run_time_args);
+        const DFBSpecName l1_dfb{"l1_dfb"};
+        KernelSpec::CompilerOptions compiler_options;
+        if (sync) {
+            compiler_options.defines = {{"SYNC", "1"}};
         }
-    }
-
-    if (test_config.write_kernel) {
-        TensorAccessorArgs(*output_buffer).append_to(writer_compile_args);
-        auto writer_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/data_movement/multi_interleaved/kernels/multi_interleaved_write.cpp",
-            test_config.cores,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_1_default,  // NOC1 should be used when writing from Tensix core L1 into DRAM
-                .compile_args = writer_compile_args});
-
-        for (size_t i = 0; i < num_cores; ++i) {
-            // Each core writes to different pages to distribute across DRAM banks
-            uint32_t page_offset = i * test_config.num_pages;
-            // Use the end of L1 data buffer as scratch space for polling
-            uint32_t local_barrier_addr = l1_addrs[i] + per_core_size_bytes + noc_l1_alignment;
-
-            std::vector<uint32_t> writer_run_time_args = {
+        const KernelSpec::CompileTimeArgs compile_time_args = {
+            {"num_of_transactions", test_config.num_of_transactions},
+            {"num_pages", test_config.num_pages},
+            {"page_size_bytes", test_config.page_size_bytes},
+            {"test_id", test_config.test_id},
+            {"grid_size_x", (uint32_t)test_config.grid_size.x},
+            {"grid_size_y", (uint32_t)test_config.grid_size.y}};
+        Group<KernelSpec> kernels;
+        ProgramRunArgs run_args;
+        auto add_kernel = [&](const std::string& name,
+                              const std::string& source,
+                              const KernelSpec::DFBBinding& dfb_binding,
+                              uint32_t dram_addr,
+                              uint32_t barrier_addr,
+                              uint32_t local_barrier_offset) {
+            KernelSpec spec{
+                .unique_id = KernelSpecName{name},
+                .source = kernels_dir + source,
+                .num_threads = 1,
+                .compiler_options = compiler_options,
+                .compile_time_args = compile_time_args,
+                .runtime_arg_schema =
+                    {.runtime_arg_names =
+                         {"dram_addr",
+                          "l1_addr",
+                          "page_offset",
+                          "barrier_addr",
+                          "barrier_coord_x",
+                          "barrier_coord_y",
+                          "num_cores",
+                          "local_barrier_addr"}},
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_2xx =
+                            DataMovementHardwareConfig::DataMovement2XXConfig{
+                                .disable_dfb_implicit_sync_for_all = true}},
+            };
+            if (sync) {
+                spec.dfb_bindings.push_back(dfb_binding);
+            }
+            ProgramRunArgs::KernelRunArgs kernel_run_args{.kernel = spec.unique_id};
+            for (size_t i = 0; i < num_cores; ++i) {
+                AddRuntimeArgsForNode(
+                    kernel_run_args.runtime_arg_values,
+                    core_list[i],
+                    {{"dram_addr", dram_addr},
+                     {"l1_addr", l1_addrs[i]},
+                     {"page_offset", (uint32_t)(i * test_config.num_pages)},
+                     {"barrier_addr", barrier_addr},
+                     {"barrier_coord_x", (uint32_t)coordinator_phys.x},
+                     {"barrier_coord_y", (uint32_t)coordinator_phys.y},
+                     {"num_cores", num_cores},
+                     {"local_barrier_addr", l1_addrs[i] + per_core_size_bytes + local_barrier_offset}});
+            }
+            kernels.push_back(std::move(spec));
+            run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+        };
+        if (test_config.read_kernel) {
+            add_kernel(
+                "reader",
+                "multi_interleaved_read_2_0.cpp",
+                ProducerOf(l1_dfb, "l1"),
+                input_buffer_address,
+                reader_barrier_addr,
+                0);
+        }
+        if (test_config.write_kernel) {
+            add_kernel(
+                "writer",
+                "multi_interleaved_write_2_0.cpp",
+                ConsumerOf(l1_dfb, "l1"),
                 output_buffer_address,
-                l1_addrs[i],
-                page_offset,
-                writer_barrier_sem_id,  // Semaphore ID, kernel will call get_semaphore() to get address
-                coordinator_phys.x,
-                coordinator_phys.y,
-                num_cores,
-                local_barrier_addr};
-            tt::tt_metal::SetRuntimeArgs(program, writer_kernel, core_list[i], writer_run_time_args);
+                writer_barrier_addr,
+                noc_l1_alignment);
+        }
+        WorkUnitSpec work_unit{.name = "cores", .target_nodes = test_config.cores};
+        for (const auto& kernel : kernels) {
+            work_unit.kernels.push_back(kernel.unique_id);
+        }
+        Group<DataflowBufferSpec> dataflow_buffers;
+        if (sync) {
+            // Each core only needs space for its own data
+            dataflow_buffers.push_back(DataflowBufferSpec{
+                .unique_id = l1_dfb,
+                .entry_size = test_config.page_size_bytes,
+                .num_entries = test_config.num_pages,
+                .data_format_metadata = test_config.l1_data_format});
+        }
+        program = Program(
+            mesh_device,
+            ProgramSpec{
+                .name = "multi_interleaved_test",
+                .kernels = kernels,
+                .dataflow_buffers = dataflow_buffers,
+                .work_units = {work_unit}});
+        program.set_program_run_args(run_args);
+    } else {
+        if (sync) {
+            // Create circular buffers - each core only needs space for its own data
+            CircularBufferConfig l1_cb_config =
+                CircularBufferConfig(per_core_size_bytes, {{l1_cb_index, test_config.l1_data_format}})
+                    .set_page_size(l1_cb_index, test_config.page_size_bytes);
+            CreateCircularBuffer(program, test_config.cores, l1_cb_config);
+        }
+
+        // ===== Barrier synchronization setup =====
+        // CreateSemaphore allocates semaphores on all specified cores (same ID maps to same L1 offset).
+        // We only use the coordinator's semaphore - all cores increment it via NOC and poll until num_cores.
+        // Creating on all cores ensures get_semaphore(id) works correctly on every core.
+        uint32_t reader_barrier_sem_id = 0;
+        uint32_t writer_barrier_sem_id = 0;
+
+        if (test_config.read_kernel) {
+            reader_barrier_sem_id = CreateSemaphore(program, test_config.cores, 0);
+        }
+        if (test_config.write_kernel) {
+            writer_barrier_sem_id = CreateSemaphore(program, test_config.cores, 0);
+        }
+
+        // Kernels
+        if (test_config.read_kernel) {
+            TensorAccessorArgs(*input_buffer).append_to(reader_compile_args);
+            auto reader_kernel = CreateKernel(
+                program,
+                kernels_dir + "multi_interleaved_read.cpp",
+                test_config.cores,
+                DataMovementConfig{
+                    .processor = DataMovementProcessor::RISCV_0,
+                    .noc = NOC::RISCV_0_default,  // NOC0 should be used when reading from DRAM into Tensix core L1
+                    .compile_args = reader_compile_args});
+
+            for (size_t i = 0; i < num_cores; ++i) {
+                // Each core reads from different pages to distribute across DRAM banks
+                uint32_t page_offset = i * test_config.num_pages;
+                // Use the end of L1 data buffer as scratch space for polling
+                uint32_t local_barrier_addr = l1_addrs[i] + per_core_size_bytes;
+
+                std::vector<uint32_t> reader_run_time_args = {
+                    input_buffer_address,
+                    l1_addrs[i],
+                    page_offset,
+                    reader_barrier_sem_id,  // Semaphore ID, kernel will call get_semaphore() to get address
+                    coordinator_phys.x,
+                    coordinator_phys.y,
+                    num_cores,
+                    local_barrier_addr};
+                tt::tt_metal::SetRuntimeArgs(program, reader_kernel, core_list[i], reader_run_time_args);
+            }
+        }
+
+        if (test_config.write_kernel) {
+            TensorAccessorArgs(*output_buffer).append_to(writer_compile_args);
+            auto writer_kernel = CreateKernel(
+                program,
+                kernels_dir + "multi_interleaved_write.cpp",
+                test_config.cores,
+                DataMovementConfig{
+                    .processor = DataMovementProcessor::RISCV_1,
+                    .noc = NOC::RISCV_1_default,  // NOC1 should be used when writing from Tensix core L1 into DRAM
+                    .compile_args = writer_compile_args});
+
+            for (size_t i = 0; i < num_cores; ++i) {
+                // Each core writes to different pages to distribute across DRAM banks
+                uint32_t page_offset = i * test_config.num_pages;
+                // Use the end of L1 data buffer as scratch space for polling
+                uint32_t local_barrier_addr = l1_addrs[i] + per_core_size_bytes + noc_l1_alignment;
+
+                std::vector<uint32_t> writer_run_time_args = {
+                    output_buffer_address,
+                    l1_addrs[i],
+                    page_offset,
+                    writer_barrier_sem_id,  // Semaphore ID, kernel will call get_semaphore() to get address
+                    coordinator_phys.x,
+                    coordinator_phys.y,
+                    num_cores,
+                    local_barrier_addr};
+                tt::tt_metal::SetRuntimeArgs(program, writer_kernel, core_list[i], writer_run_time_args);
+            }
         }
     }
 
@@ -264,6 +382,12 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
         }
     }
     return is_equal;
+}
+
+// grid_size, clamped to the compute grid so that it fits on smaller devices (Quasar's is 7x4).
+CoreCoord fit_to_compute_grid(distributed::MeshDevice& mesh_device, CoreCoord grid_size) {
+    CoreCoord compute_grid = mesh_device.compute_with_storage_grid_size();
+    return {std::min(grid_size.x, compute_grid.x), std::min(grid_size.y, compute_grid.y)};
 }
 
 void directed_ideal_test(
@@ -360,7 +484,7 @@ void grid_packet_sizes_test(distributed::MeshDevice& mesh_device, uint32_t test_
     uint32_t max_num_pages = 256;
 
     CoreCoord full_grid = mesh_device.compute_with_storage_grid_size();
-    std::vector<CoreCoord> grid_sizes = {{2, 2}, {6, 6}, full_grid};
+    std::vector<CoreCoord> grid_sizes = {{2, 2}, fit_to_compute_grid(mesh_device, {6, 6}), full_grid};
 
     for (auto& grid_size : grid_sizes) {
         CoreCoord start_coord = {0, 0};
@@ -507,7 +631,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement2x2MultiInterleavedWriteSi
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedDirectedIdeal) {
     uint32_t test_case_id = 122;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = {6, 6};
+    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
     unit_tests::dm::multi_interleaved::directed_ideal_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, true, true);
 }
@@ -515,7 +639,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedDirecte
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedSizes) {
     uint32_t test_case_id = 123;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = {6, 6};
+    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
     unit_tests::dm::multi_interleaved::packet_sizes_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, true, true);
 }
@@ -523,7 +647,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedSizes) 
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedReadDirectedIdeal) {
     uint32_t test_case_id = 124;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = {6, 6};
+    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
     unit_tests::dm::multi_interleaved::directed_ideal_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, true, false);
 }
@@ -531,7 +655,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedReadDir
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedReadSizes) {
     uint32_t test_case_id = 125;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = {6, 6};
+    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
     unit_tests::dm::multi_interleaved::packet_sizes_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, true, false);
 }
@@ -539,7 +663,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedReadSiz
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedWriteDirectedIdeal) {
     uint32_t test_case_id = 126;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = {6, 6};
+    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
     unit_tests::dm::multi_interleaved::directed_ideal_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, false, true);
 }
@@ -547,7 +671,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedWriteDi
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedWriteSizes) {
     uint32_t test_case_id = 127;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = {6, 6};
+    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
     unit_tests::dm::multi_interleaved::packet_sizes_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, false, true);
 }
