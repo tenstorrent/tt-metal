@@ -128,6 +128,15 @@ class MistralLarge4Config:
     # channel's small weight column (layer 9; latent PCC vs the vLLM trace 0.991, 0.999996 unquantized).
     KV_A_PROJ_BF16 = True
 
+    # Indexer score op precision (indexer.score_compute_kernel_config): HiFi2 with fp32 DEST instead of the op's
+    # default LoFi with bf16 DEST. L8's 32 heads sum to a common offset (cut near 37, adjacent ranks 1.5e-3 apart) and
+    # L10's largest heads cancel (-25 and -16 to about -1), so the bf16 head sum and LoFi lose top-k ranks: trace
+    # overlap L8 / L10 / L71 0.9534 / 0.9388 / 0.9575 at LoFi, 0.9576 / 0.9571 / 0.9735 at HiFi2, 0.9632 / 0.9644 /
+    # 0.9777 with fp32 DEST, against the stored-format oracle's 0.9676 / 0.9657 / 0.9793. fp32 DEST needs a smaller
+    # score key chunk (DSA_INDEXER_CONFIG).
+    INDEX_SCORE_MATH_FIDELITY = "HiFi2"
+    INDEX_SCORE_FP32_DEST_ACC = True
+
     @classmethod
     def indexer_types(cls) -> list[str]:
         """Per-layer indexer mode (``"full"`` / ``"shared"``), one entry per layer."""
@@ -212,6 +221,9 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         index_rope_interleave=True,
         index_rope_dim=C.INDEX_ROPE_DIM,
         index_k_norm_eps=C.INDEX_K_NORM_EPS,
+        # Indexer score precision (MistralLarge4Config.INDEX_SCORE_*); other models omit both and keep the op default.
+        index_score_math_fidelity=C.INDEX_SCORE_MATH_FIDELITY,
+        index_score_fp32_dest_acc=C.INDEX_SCORE_FP32_DEST_ACC,
         # Per-layer schedules.
         indexer_types=C.indexer_types(),
         no_rope_layers=C.no_rope_layers(),

@@ -39,6 +39,28 @@ from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_du
 _fused_ring_host_timing = {"calls": 0, "seconds": 0.0}
 
 
+def score_compute_kernel_config(config, arch):
+    """The indexer score op's compute config from the model config, or None for the op's defaults (LoFi for
+    bfp8 q and k, bf16 DEST), which every model keeps unless it states both ``index_score_math_fidelity`` (a
+    ``ttnn.MathFidelity`` name) and ``index_score_fp32_dest_acc``. fp32 DEST makes the q.k and head-sum
+    accumulation fp32 (Mistral Large 4: the 32-head sum builds a large common offset on some layers)."""
+    fidelity = getattr(config, "index_score_math_fidelity", None)
+    fp32_dest_acc = getattr(config, "index_score_fp32_dest_acc", None)
+    if fidelity is None and fp32_dest_acc is None:
+        return None
+    assert fidelity is not None and fp32_dest_acc is not None, (
+        "index_score_math_fidelity and index_score_fp32_dest_acc are set together; "
+        f"got {fidelity!r} / {fp32_dest_acc!r}"
+    )
+    return ttnn.init_device_compute_kernel_config(
+        arch,
+        math_fidelity=getattr(ttnn.MathFidelity, fidelity),
+        math_approx_mode=False,
+        fp32_dest_acc_en=bool(fp32_dest_acc),
+        packer_l1_acc=False,
+    )
+
+
 @dataclass(frozen=True)
 class IndexerSelectionState:
     """Device score output and the runtime metadata needed to finish index selection.
@@ -147,6 +169,12 @@ class TtIndexerBase:
         "indexer.q_input_norm.weight": "q_input_norm",
         "indexer.q_input_norm.bias": "q_input_norm_bias",
     }
+
+    def _init_score_precision(self, config, mesh_device) -> None:
+        """Score-op precision (score_compute_kernel_config); fp32 DEST also selects the score's L1-bound key chunk."""
+        self._score_compute_kernel_config = score_compute_kernel_config(config, mesh_device.arch())
+        self._score_fp32_dest_acc = bool(getattr(config, "index_score_fp32_dest_acc", False))
+
     SSMAX_KEYS = {"indexer.softmax_scaling.scale": "ssmax_scale", "indexer.softmax_scaling.bias": "ssmax_bias"}
     # Config fields that mark a runtime config as DSA-sparse (index_rope_interleave is optional and
     # defaults to False; the three below are the discriminator vs a dense DeepSeek-V3 / R1 config).
@@ -517,6 +545,7 @@ class TtIndexerBase:
         # model without a q latent has it (ttMLA.check_supported), so it scales the hidden-state queries' bf16 rows.
         self._ssmax = has_ssmax(config)
         assert not self._ssmax or self._queries_from_hidden, "indexer SSMax is applied to hidden-state queries only"
+        self._init_score_precision(config, mesh_device)
         self.seq_len = seq_len
         # Keep the index tensor width fixed at the configured maximum, except on small-cache test /
         # deployment configurations where the cache itself cannot contain that many entries.  This
@@ -1200,8 +1229,8 @@ class TtIndexerBase:
         # Causality is fused inside indexer_score (future columns -> -inf from chunk_start_idx), so no triu
         # mask here. All H_idx heads are resident on-chip (wq_b replicated), so head_group_size=0 reads the
         # key cache ONCE — but that needs L1 headroom, so k_chunk is bounded by resident head count
-        # (DSA_INDEXER_CONFIG, measured per model: DeepSeek@64h=64, GLM@32h=320).
-        k_chunk = get_indexer_key_chunk(a.index_n_heads)
+        # (DSA_INDEXER_CONFIG, measured per model: DeepSeek@64h=64, GLM@32h=320, 256 with fp32 DEST).
+        k_chunk = get_indexer_key_chunk(a.index_n_heads, fp32_dest_acc=self._score_fp32_dest_acc)
         # k_chunk_size feeds the HASHED program config, so it must not vary per chunk (a per-chunk value
         # would compile a new program per chunk and defeat trace reuse). min(k_chunk, glob) is chunk-invariant
         # for a fixed config -- glob = seq_len*sp is the same on every chunk -- and keeps short-chunk configs
@@ -1265,6 +1294,7 @@ class TtIndexerBase:
             # Q rows and the index cache are SP-major (sp_coord*tp + tp_coord): row-major on the mesh at
             # sp_axis=0, column-major at sp_axis=1.
             full_mesh_outer_axis=self.sp_axis,
+            compute_kernel_config=self._score_compute_kernel_config,
         )
         if host_start is not None:
             _fused_ring_host_timing["calls"] += 1
@@ -1592,6 +1622,7 @@ class TtCsaIndexer(TtIndexerBase):
 
         self.config = config
         self.mesh_device = mesh_device
+        self._init_score_precision(config, mesh_device)
         self.sp_axis = sp_axis
         self.tp_axis = tp_axis
         self.sp_factor = mesh_device.shape[sp_axis]
@@ -1859,7 +1890,7 @@ class TtCsaIndexer(TtIndexerBase):
             q_chunk = 64 if sq_local % 64 == 0 else 32
         else:
             q_chunk = 64
-        key_chunk = get_indexer_key_chunk(self.index_args.index_n_heads)
+        key_chunk = get_indexer_key_chunk(self.index_args.index_n_heads, fp32_dest_acc=self._score_fp32_dest_acc)
         chunk_keys = seq_len * self.sp_factor // self.compress_rate
         program_config = ttnn.IndexerScoreProgramConfig(
             q_chunk_size=q_chunk,
@@ -1884,6 +1915,7 @@ class TtCsaIndexer(TtIndexerBase):
             block_cyclic_chunk_local=seq_len,
             kv_len=valid_keys,
             key_compression_ratio=self.compress_rate,
+            compute_kernel_config=self._score_compute_kernel_config,
         )
         idx = ttnn.experimental.topk_large_indices(logits, k=self.index_topk_capacity, valid_length=valid_keys)
         if self.tp_factor > 1:

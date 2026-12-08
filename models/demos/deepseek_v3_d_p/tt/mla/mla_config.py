@@ -850,20 +850,24 @@ def get_sdpa_config(seq_len_local: int) -> dict | list | None:
 # DeepSeek is flat at 64. GLM's fused ring path uses five-tile block-cyclic runs, so KC=10 avoids
 # splitting a run across work units while remaining fast at both 55K and 512K prefixes. The 320 value
 # is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before reusing it in a classic path.
+# fp32 DEST accumulation (index_score_fp32_dest_acc) doubles the op's qk staging buffer (k_chunk/32 * heads tiles)
+# and accumulator, so it has its own L1-bound key chunk: at 32 heads 320 overflows L1 (1.84 MB of CBs) and 256 fits.
 DSA_INDEXER_CONFIG: dict[int, dict[str, int]] = {
     64: {"k_chunk_size": 64},  # DeepSeek V3.2
-    32: {"k_chunk_size": 320},  # GLM 5.2
+    32: {"k_chunk_size": 320, "k_chunk_size_fp32_dest_acc": 256},  # GLM 5.2; fp32: Mistral Large 4
 }
 
 
-def get_indexer_key_chunk(index_n_heads: int) -> int:
-    """Indexer_score k_chunk_size for a resident index-head count. Raises on an unmapped head count:
-    k_chunk is L1-bound and a too-large value OOMs, so a new model must be swept (largest L1-safe
-    k_chunk) and added to DSA_INDEXER_CONFIG rather than silently defaulted."""
-    cfg = DSA_INDEXER_CONFIG.get(index_n_heads)
-    if cfg is None:
+def get_indexer_key_chunk(index_n_heads: int, *, fp32_dest_acc: bool = False) -> int:
+    """Indexer_score k_chunk_size for a resident index-head count, with the score op's DEST at bf16 or, when
+    ``fp32_dest_acc``, at fp32. Raises on an unmapped head count or accumulation: k_chunk is L1-bound and a
+    too-large value OOMs, so a new model must be swept (largest L1-safe k_chunk) and added to
+    DSA_INDEXER_CONFIG rather than silently defaulted."""
+    key = "k_chunk_size_fp32_dest_acc" if fp32_dest_acc else "k_chunk_size"
+    chunk = DSA_INDEXER_CONFIG.get(index_n_heads, {}).get(key)
+    if chunk is None:
         raise KeyError(
-            f"No DSA indexer k_chunk_size tuned for index_n_heads={index_n_heads}; sweep the largest "
-            f"L1-safe k_chunk and add it to DSA_INDEXER_CONFIG (tuned: {sorted(DSA_INDEXER_CONFIG)})."
+            f"No DSA indexer {key} tuned for index_n_heads={index_n_heads}; sweep the largest "
+            f"L1-safe k_chunk and add it to DSA_INDEXER_CONFIG (tuned: {DSA_INDEXER_CONFIG})."
         )
-    return cfg["k_chunk_size"]
+    return chunk

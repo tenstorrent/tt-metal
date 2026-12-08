@@ -49,7 +49,8 @@ from models.demos.deepseek_v3_d_p.tests.test_mla import (
     ssmax_lerope_config_weights,
 )
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
-from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, TtIndexerBase
+from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, TtIndexerBase, score_compute_kernel_config
+from models.demos.deepseek_v3_d_p.tt.mla.mla_config import get_indexer_key_chunk
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
@@ -358,6 +359,46 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
             assert output_pcc >= OUTPUT_PCC_GATE, f"attention output PCC {output_pcc:.5f} ({label})"
         ttnn.deallocate(indices)
     ttnn.synchronize_device(mesh_device)
+
+
+def test_ml4_indexer_score_precision_is_this_model_only(expect_error):
+    """Mistral Large 4's config asks the indexer score op for HiFi2 with fp32 DEST and the fp32 key chunk; every other
+    DSA model states neither field and keeps the op's default (LoFi, bf16 DEST) and its 320 key chunk. Host-only."""
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v3_2_config import deepseek_v32_hf_config
+    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
+    from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
+    from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_hf_config
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
+    from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import mistral4_hf_config
+
+    arch = ttnn.Arch.BLACKHOLE
+    ml4 = mistral_large_4_hf_config()
+    cfg = score_compute_kernel_config(ml4, arch)
+    assert cfg.math_fidelity == ttnn.MathFidelity.HiFi2
+    assert cfg.fp32_dest_acc_en and not cfg.packer_l1_acc and not cfg.math_approx_mode
+    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=ml4.index_score_fp32_dest_acc) == 256
+
+    for build in (
+        glm_5_3_hf_config,
+        kimi_k3_1_hf_config,
+        kimi_k3_hf_config,
+        mistral4_hf_config,
+        deepseek_v32_hf_config,
+    ):
+        config = build()
+        assert not hasattr(config, "index_score_math_fidelity"), build.__name__
+        assert not hasattr(config, "index_score_fp32_dest_acc"), build.__name__
+        assert score_compute_kernel_config(config, arch) is None, build.__name__
+    assert get_indexer_key_chunk(32) == 320
+    assert get_indexer_key_chunk(64) == 64
+
+    # Half a precision statement is refused, and so is an fp32 key chunk nobody has sized.
+    half = copy.copy(ml4)
+    del half.index_score_fp32_dest_acc
+    with expect_error(AssertionError, "set together"):
+        score_compute_kernel_config(half, arch)
+    with expect_error(KeyError, "k_chunk_size_fp32_dest_acc"):
+        get_indexer_key_chunk(64, fp32_dest_acc=True)
 
 
 _NOPE_LAYER = 3
