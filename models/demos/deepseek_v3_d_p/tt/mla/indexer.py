@@ -173,7 +173,9 @@ class TtIndexerBase:
     def _init_score_precision(self, config, mesh_device) -> None:
         """Score-op precision (score_compute_kernel_config); fp32 DEST also selects the score's L1-bound key chunk."""
         self._score_compute_kernel_config = score_compute_kernel_config(config, mesh_device.arch())
-        self._score_fp32_dest_acc = bool(getattr(config, "index_score_fp32_dest_acc", False))
+        self._score_fp32_dest_acc = (
+            self._score_compute_kernel_config is not None and self._score_compute_kernel_config.fp32_dest_acc_en
+        )
 
     SSMAX_KEYS = {"indexer.softmax_scaling.scale": "ssmax_scale", "indexer.softmax_scaling.bias": "ssmax_bias"}
     # Config fields that mark a runtime config as DSA-sparse (index_rope_interleave is optional and
@@ -1229,8 +1231,9 @@ class TtIndexerBase:
         # Causality is fused inside indexer_score (future columns -> -inf from chunk_start_idx), so no triu
         # mask here. All H_idx heads are resident on-chip (wq_b replicated), so head_group_size=0 reads the
         # key cache ONCE — but that needs L1 headroom, so k_chunk is bounded by resident head count
-        # (DSA_INDEXER_CONFIG, measured per model: DeepSeek@64h=64, GLM@32h=320, 256 with fp32 DEST).
-        k_chunk = get_indexer_key_chunk(a.index_n_heads, fp32_dest_acc=self._score_fp32_dest_acc)
+        # (DSA_INDEXER_CONFIG, measured per model: DeepSeek@64h=64, GLM@32h=320; fp32 DEST
+        # keys it by q_chunk too).
+        k_chunk = get_indexer_key_chunk(a.index_n_heads, fp32_dest_acc=self._score_fp32_dest_acc, q_chunk_size=qc)
         # k_chunk_size feeds the HASHED program config, so it must not vary per chunk (a per-chunk value
         # would compile a new program per chunk and defeat trace reuse). min(k_chunk, glob) is chunk-invariant
         # for a fixed config -- glob = seq_len*sp is the same on every chunk -- and keeps short-chunk configs
@@ -1890,7 +1893,9 @@ class TtCsaIndexer(TtIndexerBase):
             q_chunk = 64 if sq_local % 64 == 0 else 32
         else:
             q_chunk = 64
-        key_chunk = get_indexer_key_chunk(self.index_args.index_n_heads, fp32_dest_acc=self._score_fp32_dest_acc)
+        key_chunk = get_indexer_key_chunk(
+            self.index_args.index_n_heads, fp32_dest_acc=self._score_fp32_dest_acc, q_chunk_size=q_chunk
+        )
         chunk_keys = seq_len * self.sp_factor // self.compress_rate
         program_config = ttnn.IndexerScoreProgramConfig(
             q_chunk_size=q_chunk,

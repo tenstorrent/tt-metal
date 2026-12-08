@@ -851,20 +851,31 @@ def get_sdpa_config(seq_len_local: int) -> dict | list | None:
 # splitting a run across work units while remaining fast at both 55K and 512K prefixes. The 320 value
 # is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before reusing it in a classic path.
 # fp32 DEST accumulation (index_score_fp32_dest_acc) doubles the op's qk staging buffer (k_chunk/32 * heads tiles)
-# and accumulator, so it has its own L1-bound key chunk: at 32 heads 320 overflows L1 (1.84 MB of CBs) and 256 fits.
-DSA_INDEXER_CONFIG: dict[int, dict[str, int]] = {
+# and accumulator, and the q and gate-weight buffers scale with q_chunk_size, so its L1-bound key chunk is keyed by
+# q_chunk_size too. At 32 heads with bfloat8_b q/K (ring factory CB sizes, against ~1.45 MB of free L1): q_chunk 32
+# fits k_chunk 256 (1.43 MB; 320 needs 1.73 MB), q_chunk 64 fits 192 (1.33 MB; 224 needs 1.48 MB, 256 needs 1.63 MB).
+DSA_INDEXER_CONFIG: dict[int, dict] = {
     64: {"k_chunk_size": 64},  # DeepSeek V3.2
-    32: {"k_chunk_size": 320, "k_chunk_size_fp32_dest_acc": 256},  # GLM 5.2; fp32: Mistral Large 4
+    # GLM 5.2; fp32 by q_chunk_size: Mistral Large 4
+    32: {"k_chunk_size": 320, "k_chunk_size_fp32_dest_acc": {32: 256, 64: 192}},
 }
 
 
-def get_indexer_key_chunk(index_n_heads: int, *, fp32_dest_acc: bool = False) -> int:
+def get_indexer_key_chunk(index_n_heads: int, *, fp32_dest_acc: bool = False, q_chunk_size: int | None = None) -> int:
     """Indexer_score k_chunk_size for a resident index-head count, with the score op's DEST at bf16 or, when
-    ``fp32_dest_acc``, at fp32. Raises on an unmapped head count or accumulation: k_chunk is L1-bound and a
-    too-large value OOMs, so a new model must be swept (largest L1-safe k_chunk) and added to
-    DSA_INDEXER_CONFIG rather than silently defaulted."""
-    key = "k_chunk_size_fp32_dest_acc" if fp32_dest_acc else "k_chunk_size"
-    chunk = DSA_INDEXER_CONFIG.get(index_n_heads, {}).get(key)
+    ``fp32_dest_acc``, at fp32 for the given ``q_chunk_size`` (required then: the fp32 buffers that bound the key
+    chunk scale with it; the bf16 values fit at every q_chunk_size the indexer uses). Raises on an unmapped head
+    count, accumulation or q chunk: k_chunk is L1-bound and a too-large value OOMs, so a new model must be swept
+    (largest L1-safe k_chunk) and added to DSA_INDEXER_CONFIG rather than silently defaulted."""
+    entry = DSA_INDEXER_CONFIG.get(index_n_heads, {})
+    if fp32_dest_acc:
+        if q_chunk_size is None:
+            raise ValueError("get_indexer_key_chunk: fp32_dest_acc needs q_chunk_size (its L1 bound depends on it)")
+        key = f"k_chunk_size_fp32_dest_acc[q_chunk_size={q_chunk_size}]"
+        chunk = entry.get("k_chunk_size_fp32_dest_acc", {}).get(q_chunk_size)
+    else:
+        key = "k_chunk_size"
+        chunk = entry.get(key)
     if chunk is None:
         raise KeyError(
             f"No DSA indexer {key} tuned for index_n_heads={index_n_heads}; sweep the largest "

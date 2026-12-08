@@ -376,7 +376,10 @@ def test_ml4_indexer_score_precision_is_this_model_only(expect_error):
     cfg = score_compute_kernel_config(ml4, arch)
     assert cfg.math_fidelity == ttnn.MathFidelity.HiFi2
     assert cfg.fp32_dest_acc_en and not cfg.packer_l1_acc and not cfg.math_approx_mode
-    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=ml4.index_score_fp32_dest_acc) == 256
+    # The fp32 key chunk follows the score's q_chunk_size (indexer.py picks 32 or 64 per chunk shape).
+    fp32 = ml4.index_score_fp32_dest_acc
+    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=fp32, q_chunk_size=32) == 256
+    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=fp32, q_chunk_size=64) == 192
 
     for build in (
         glm_5_3_hf_config,
@@ -398,7 +401,11 @@ def test_ml4_indexer_score_precision_is_this_model_only(expect_error):
     with expect_error(AssertionError, "set together"):
         score_compute_kernel_config(half, arch)
     with expect_error(KeyError, "k_chunk_size_fp32_dest_acc"):
-        get_indexer_key_chunk(64, fp32_dest_acc=True)
+        get_indexer_key_chunk(64, fp32_dest_acc=True, q_chunk_size=32)
+    with expect_error(KeyError, "q_chunk_size=128"):
+        get_indexer_key_chunk(32, fp32_dest_acc=True, q_chunk_size=128)
+    with expect_error(ValueError, "needs q_chunk_size"):
+        get_indexer_key_chunk(32, fp32_dest_acc=True)
 
 
 _NOPE_LAYER = 3

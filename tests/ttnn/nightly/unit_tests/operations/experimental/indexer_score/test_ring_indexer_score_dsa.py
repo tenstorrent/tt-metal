@@ -2095,10 +2095,16 @@ def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-# Mistral Large 4's score shape: 32 resident heads, bfloat8_b q and K, one 32-row q tile per work unit; k_chunk 256 is
-# the largest the fp32-DEST circular buffers fit in L1 at 32 heads (DSA_INDEXER_CONFIG).
+# Mistral Large 4's score shape: 32 resident heads, bfloat8_b q and K. The fp32-DEST circular buffers bound the key
+# chunk, and the q and gate-weight buffers scale with q_chunk_size, so each q chunk has its own largest key chunk
+# (DSA_INDEXER_CONFIG): 256 at q_chunk 32, 192 at 64; one key tile more (288 / 224) does not fit L1. A one-tile key
+# chunk (KC=1) takes the compute kernel's unbatched (qk_col_batch 1) head accumulation.
 _FP32_DEST_HEADS = 32
-_FP32_DEST_CONFIG = dict(q_chunk_size=32, k_chunk_size=256, head_group_size=0)
+_FP32_DEST_CASES = (
+    pytest.param(32, 256, 288, id="qc32-kc256"),
+    pytest.param(64, 192, 224, id="qc64-kc192"),
+    pytest.param(32, 32, None, id="qc32-kc32"),
+)
 
 
 def _bfp8_round_trip(t):
@@ -2106,11 +2112,14 @@ def _bfp8_round_trip(t):
     return ttnn.to_torch(ttnn.from_torch(t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).to(t.dtype)
 
 
-def test_indexer_score_ring4_fused_fp32_dest_acc_beats_bf16(expect_error):
+@pytest.mark.parametrize("q_chunk_size, k_chunk_size, k_chunk_too_large", _FP32_DEST_CASES)
+def test_indexer_score_ring4_fused_fp32_dest_acc_beats_bf16(
+    expect_error, q_chunk_size, k_chunk_size, k_chunk_too_large
+):
     """fp32 DEST (compute_kernel_config.fp32_dest_acc_en) accumulates q.k and the 32-head sum in fp32: on inputs whose
     heads add to a large common offset (as Mistral Large 4's layer 8 does), its error against an exact score of the
-    same bfloat8_b q and K is at most half of bf16 DEST's, with the same -inf map; both at HiFi2. A k_chunk_size sized
-    for bf16 DEST (320) is refused with the knob named, since the fp32 buffers do not fit L1."""
+    same bfloat8_b q and K is at most half of bf16 DEST's, with the same -inf map; both at HiFi2. One key tile past the
+    largest fitting k_chunk_size is refused with the knob named, since the fp32 buffers do not fit L1."""
     heads = _FP32_DEST_HEADS
     chunk_start = QB_HISTORY
     g = torch.Generator().manual_seed(2025)
@@ -2131,8 +2140,7 @@ def test_indexer_score_ring4_fused_fp32_dest_acc_beats_bf16(expect_error):
         k_local = _shard_k(submesh, k_nat, dtype=ttnn.bfloat8_b)
         k_gathered = _persistent_buffer(submesh, torch.zeros_like(k_nat), dtype=ttnn.bfloat8_b)
 
-        def score(fp32_dest_acc, k_chunk_size=_FP32_DEST_CONFIG["k_chunk_size"]):
-            cfg = dict(_FP32_DEST_CONFIG, k_chunk_size=k_chunk_size)
+        def score(fp32_dest_acc, k_chunk_size=k_chunk_size):
             out = ttnn.experimental.ring_indexer_score_dsa(
                 q_dev,
                 k_gathered,
@@ -2144,7 +2152,9 @@ def test_indexer_score_ring4_fused_fp32_dest_acc_beats_bf16(expect_error):
                 num_links=1,
                 ag_sub_device_id=subdevice_id,
                 chunk_start_idx=chunk_start,
-                program_config=ttnn.IndexerScoreProgramConfig(**cfg),
+                program_config=ttnn.IndexerScoreProgramConfig(
+                    q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size, head_group_size=0
+                ),
                 compute_kernel_config=ttnn.init_device_compute_kernel_config(
                     submesh.arch(),
                     math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -2163,12 +2173,13 @@ def test_indexer_score_ring4_fused_fp32_dest_acc_beats_bf16(expect_error):
             rms[fp32_dest_acc] = (out[~masked] - ref[~masked]).pow(2).mean().sqrt().item()
         offset = ref[~masked].mean().item()
         logger.info(
-            f"ring4 fused fp32 DEST: error rms bf16 DEST {rms[False]:.4f} vs fp32 DEST {rms[True]:.4f} "
+            f"ring4 fused fp32 DEST q_chunk {q_chunk_size} k_chunk {k_chunk_size}: error rms bf16 DEST {rms[False]:.4f} vs fp32 DEST {rms[True]:.4f} "
             f"(mean score {offset:.2f}, bf16 ulp there {2.0 ** (torch.tensor(offset).log2().floor().item() - 7):.4f})"
         )
         assert rms[True] <= 0.5 * rms[False], f"fp32 DEST error {rms[True]} not below half of bf16's {rms[False]}"
 
-        with expect_error(RuntimeError, "reduce k_chunk_size"):
-            score(True, k_chunk_size=320)
+        if k_chunk_too_large is not None:
+            with expect_error(RuntimeError, "reduce k_chunk_size"):
+                score(True, k_chunk_size=k_chunk_too_large)
     finally:
         _close_ring4_ccl(parent, submesh, stall_group)
