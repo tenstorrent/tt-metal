@@ -566,3 +566,34 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   trace. It needs the rung split by request kind (a second trace, or a Flash-only rung for text requests), its own
   rule addendum before clips, CPU tests, one 600 s blx04 job per arm block, review, its own push and sulphur note.
 - Nothing of this task runs: no detached job, no broker job, no push.
+
+# Task 1526 (run 5708, 2026-12-08): Flash, the 15 s from-text cell
+
+State at 11:44 EST (after the 3rd compaction):
+- Decided (step 1): Flash serves the 15 s from-text request (packed 109151) at a rung of its own, 109568,
+  read only by requests without a keyframe (keyed by request type; coordinator item 2). 111616 and the
+  15 s first keyframe stay as they are. At 109568 a core has 36 tiles, so the 12-tile block comes from
+  the swept table; the floor rule itself changes nothing there. The flag MINIMAX_H3_AGMM_TABLE_FLOOR=0
+  removes the rung (base clip at 111616).
+- Rule first (step 2): /home/smarton/fasth3/private/flash/RULE-port-add-1526.txt, sha256
+  3c77f27db4c0bf94970c24cf4180a2a3777fb8dc4fc259f857ef90dafa7e3436, written before any clip. Never rewrite.
+  Arms: ON = head, OFF = head + flag 0, DENSE2 = OFF + rung 110592 (spread arm). Scenes: mo seeds
+  44/42/43, sc1 (task 1525's cases1525.json) seeds 43/44/45. Gain line, picture lines, unchanged cells
+  and serving cost are in the rule file.
+- Land worktree: tt-project/worktrees/t1526-land, branch ttp/t1526-continue-flash-table-floor-for-the-15-s--land,
+  off origin/ltx-rt bb3645e89ac9. No code committed yet.
+- Coordinator updates acked: 11:31 (rule first, key by request type, background row on sc1, verdict,
+  gap, review-notes commit of follow-up 15770 as its own landing), 11:35/11:39 (machine change 8160 is
+  mine to close at hand-off; no jobs on yyz2-d35u08).
+- Obligation o569: progress recorded once (rule file); receipt owed when the deliverable is checked.
+
+Next steps, in order:
+1. Code on the land branch: FLASH_TABLE_FLOOR_RUNGS keyed by request kind (first + last: 77824, 113664;
+   text: 109568), _request_ladder gives each kind only its rungs; CPU tests in
+   models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py that fail on the base.
+2. Review-notes commit (own land branch): _table_floor_rungs returns () when not bucket_denoise; one
+   _denoise pass-through test.
+3. Rig in the project root tt-project/t1526/ (copies of t1488's driver/run/chain, own blx04-submit.sh
+   from the template), tp-commit; device-lint; chain on the blx04 broker via ttp detach.
+4. Rows per the rule, ttp checks --target origin/ltx-rt, ponytail lane, ttp push, landed note, gap row,
+   sulphur note (sulphur keeps the off keys on Flash text requests until task 1525 has swim rows).
