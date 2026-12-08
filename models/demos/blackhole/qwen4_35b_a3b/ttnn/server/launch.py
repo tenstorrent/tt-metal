@@ -64,6 +64,10 @@ def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va
         # then the committer / taps tiles): TT_THROW 'static circular buffers clash with L1 buffers' at the first prefill of n >= 256 (n = 128 runs the op's default 32 / 32 chunks, CB end 299,072: the demo and
         # every 32-token acceptance prompt never saw it).  Measured CB ends on the mock P150 (the 256 / 256 value reproduces the silicon number to the byte): causal 64 / 64 479,296, masked 64 / 64 491,456,
         # against 917,568 for causal 128 / 128 at n >= 256 (b6's 128 windows set QWEN4_GDN_RING_DRAM=1, which lifts the floor by the taps' 245,760 B; the decode catalog keeps its taps in L1).
+        # S2 window 3 (D-339): vLLM's `--shutdown-timeout` defaults to 0 = abort, and the process manager then force-kills the EngineCore in the same second as its SIGTERM ('Process manager: force killing remaining
+        # process EngineCore'), so TTWorker.shutdown -> TTModelRunner.shutdown -> release_persistent_capture -> close_mesh_device never ran (0 'release_persistent_capture' lines in both logs); the plugin's own docstring says a
+        # mesh left open can wedge the board's ethernet cores for the next process.  A set VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS is the grace window the process manager gives the EngineCore for exactly that (vllm/v1/engine/utils.py).
+        "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS": "60",
         "QWEN4_PF_SDPA_CHUNK": "64",
         "QWEN4_PF_MASK_CHUNKS": "64,64",
     }

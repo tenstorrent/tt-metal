@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -59,6 +60,22 @@ def test_the_catalog_env_passes_the_drift_guard_with_va_off_and_every_lever_list
     assert env["QWEN4_VERDICT_ADVANCE"] == "0"  # D-330 4
     assert set(env) >= set(levers.lever_names()) - levers.PARAMS
     assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"  # S1 audit F1: cold boot 5-10 min vs the 600 s default
+    assert (
+        env["VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"] == "60"
+    )  # D-339: the EngineCore gets a grace window to run TTWorker.shutdown (release_persistent_capture + close the mesh)
+    from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
+
+    with mock.patch.dict(
+        os.environ, {"VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS": env["VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"]}
+    ):
+        assert (
+            get_engine_process_shutdown_timeout(0, 0) == 60.0
+        )  # --shutdown-timeout 0 (abort) with the env set: the process manager waits 60 s before force-killing
+    with mock.patch.dict(os.environ):
+        os.environ.pop("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", None)
+        assert (
+            get_engine_process_shutdown_timeout(0, 0) == 0
+        )  # without it: SIGTERM and kill in the same second (S2 window 3)
     assert "QWEN4_PREFILL_STRICT" not in env  # S1 audit F5: window-only, never a production default
     meta = json.loads((launch.BLACKHOLE_DIR / "qwen4_35b_a3b" / "vllm_metadata.json").read_text())
     assert (meta["arch"], meta["main_class"]) == (launch.ARCH, launch.ADAPTER)

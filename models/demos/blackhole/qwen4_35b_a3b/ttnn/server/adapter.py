@@ -14,6 +14,7 @@ Nothing here allocates device memory after warmup (D-177): SP4 constants are war
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -41,7 +42,15 @@ try:
 except ImportError:  # no ttnn: capability dict only matters on a chip host
     ttnn, _FABRIC = None, None
 
-logger = logging.getLogger(__name__)
+# S2 window 3 (D-339): the '[qwen4]' INFO lines never reached the server log.  vLLM configures only its own "vllm" logger tree in the EngineCore process (a plain module-name logger gets the root
+# logger's WARNING lastResort); a child of "vllm" inherits its handler and INFO level, like the plugin's own lines.
+logger = logging.getLogger("vllm.qwen4.adapter")
+
+
+def prompt_digest(ids) -> str:
+    """8 hex chars of the sha1 of the comma-joined token ids: the key that joins a '[qwen4] bind' log line to a client request (s2_client.py computes the same)."""
+    return hashlib.sha1(",".join(str(int(t)) for t in ids).encode()).hexdigest()[:8]
+
 
 ADMITTED_B = (
     4,
@@ -212,6 +221,10 @@ class Qwen4MTPForCausalLM:
         self._tags: dict[int, str] = {}  # physical lane -> request tag bound in the SP4 driver
         self._pending = None  # the round awaiting its commit (propose_draft_tokens)
         self._seq = 0
+        self._calls = (
+            0  # prefill_forward calls (a bind line names its call: rows of one call were prefilled back to back)
+        )
+        self._live_log = None  # live-lane set of the last decode round (logged when it changes)
         self._warmed_prefill = False
         self.stats = SimpleNamespace(rounds=0, prefills=0, flushes=0)
 
@@ -304,10 +317,18 @@ class Qwen4MTPForCausalLM:
             if not 0 <= slots[i] < self.B:
                 raise ValueError(f"empty slot {slots[i]} outside 0..{self.B - 1}")
         first = []
+        self._calls += 1
         for i in range(N):
             lane = self.lanes.lane[slots[i]]
             self._release_lane(lane)  # a preempted / resumed request re-prefills into a lane that may still be bound
-            first.append(self._bind_and_prefill(lane, [int(t) for t in tokens[i, : ends[i]]]))
+            ids_i = [int(t) for t in tokens[i, : ends[i]]]
+            t1, live_before = time.perf_counter(), sorted(self._tags)
+            first.append(self._bind_and_prefill(lane, ids_i))
+            # D-339 (canary attribution): which request (digest) took which slot / lane / QSA pair, in which prefill call and decode round, with which lanes already live
+            logger.info(
+                "[qwen4] bind call=%d row=%d/%d slot=%d lane=%d pair=%d n=%d digest=%s round=%d live_before=%s %.2f s",
+                self._calls, i + 1, N, slots[i], lane, lane // max(1, self.B // 2), len(ids_i), prompt_digest(ids_i), self.stats.rounds, live_before, time.perf_counter() - t1,
+            )  # fmt: skip
         self._sync()  # S1 audit F3: the host-visible fence entry.prefill_batch has after its prefill loop
         ids = torch.tensor(first, dtype=torch.int32).reshape(N, 1)
         return (ids, torch.zeros(N, dtype=torch.int64)) if self.mrope else ids  # text-only: zero M-RoPE delta
@@ -350,6 +371,16 @@ class Qwen4MTPForCausalLM:
         sd.check_spec_side_tensors(nv, acc_prev, self.B, 1)
         self._flush()
         self.lanes.remap(slot_remap)
+        lv = tuple(int(x) for x in np.flatnonzero(start_pos[:, 0].numpy() >= 0))
+        if lv != self._live_log:  # logged on change only: the round at which a request's rows start / stop decoding
+            logger.info(
+                "[qwen4] live rows %s -> %s (lanes %s) at round %d",
+                self._live_log,
+                lv,
+                [self.lanes.lane[r] for r in lv],
+                self.stats.rounds,
+            )
+            self._live_log = lv
         pos0, live, nvn = start_pos[:, 0].numpy().astype(np.int64), start_pos[:, 0].numpy() >= 0, nv.numpy()
         if live.any() and int(pos0[live].max()) + 2 > self.context:
             raise Qwen4RequestError(f"position {int(pos0[live].max())} + 2 exceeds the context {self.context}")
@@ -430,7 +461,11 @@ class Qwen4MTPForCausalLM:
 
     # ------------------------------------------------------------------------------------------------------------------ lifecycle
     def release_request(self, slot):
-        self._release_lane(self.lanes.lane[int(slot)])  # host free only: the next prefill overwrites the lane's state
+        lane = self.lanes.lane[int(slot)]
+        logger.info(
+            "[qwen4] release slot=%d lane=%d tag=%s round=%d", int(slot), lane, self._tags.get(lane), self.stats.rounds
+        )
+        self._release_lane(lane)  # host free only: the next prefill overwrites the lane's state
 
     def note_state_slots_moved(self, moves):
         """decode_forward already moved the slot -> lane table; the lane-resident state never moves."""

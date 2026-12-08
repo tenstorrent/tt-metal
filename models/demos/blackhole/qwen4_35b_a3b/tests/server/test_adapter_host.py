@@ -3,6 +3,7 @@
 """CPU, no device: the plugin adapter of the MTP V2 decode against a per-lane toy model (fake_mtp.py).  The same file runs in python_env (stand-in plugin classes) and in the serving venv (the real
 vllm_tt_plugin spec_decode classes and vllm's VLLMValidationError)."""
 
+import hashlib
 import random
 import sys
 from pathlib import Path
@@ -399,6 +400,43 @@ def test_a_failing_warmup_prefill_is_named_and_still_raises(caplog, monkeypatch,
     err = [r.getMessage() for r in caplog.records if "prefill warmup FAILED" in r.getMessage()]
     assert len(err) == 1 and "lane 0 n=256 (prefill #2" in err[0] and "clash" in err[0]
     assert not a._warmed_prefill  # nothing is half-marked as warmed
+
+
+def test_the_adapter_logger_is_in_the_vllm_tree_so_the_engine_core_prints_it():
+    """D-339: a plain module-name logger never reached the server log (vLLM configures only its own 'vllm' tree)."""
+    assert ad.logger.name.startswith("vllm.")
+
+
+def test_bind_release_and_live_rows_are_logged_for_the_canary_attribution(caplog):
+    a, model, drv, _ = make(4)
+    with caplog.at_level("INFO", logger=ad.logger.name):
+        tok = torch.tensor([prompt(1, 20), prompt(2, 20)])
+        a.prefill_forward(tok, prompt_lens=[20, 20], start_pos=[0, 0], empty_slots=[1, 3])
+        a.release_request(1)
+    msgs = [r.getMessage() for r in caplog.records]
+    binds = [m for m in msgs if m.startswith("[qwen4] bind ")]
+    assert len(binds) == 2 and "call=1 row=1/2 slot=1" in binds[0] and "call=1 row=2/2 slot=3" in binds[1]
+    assert (
+        f"digest={ad.prompt_digest(prompt(1, 20))}" in binds[0]
+        and "n=20" in binds[0]
+        and "round=0" in binds[0]
+        and "live_before=[]" in binds[0]
+    )
+    assert "live_before=[" in binds[1] and binds[1].count("pair=") == 1
+    assert any(m.startswith("[qwen4] release slot=1 ") for m in msgs)
+    assert ad.prompt_digest([1, 2, 3]) == hashlib.sha1(b"1,2,3").hexdigest()[:8]
+
+
+def test_the_live_row_set_is_logged_when_it_changes(caplog):
+    a, _, _, _ = make(4)
+    sim = fk.PluginSim(a)
+    with caplog.at_level("INFO", logger=ad.logger.name):
+        sim.prefill(prompt(1, 20), 6)
+        run(sim)
+    live = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[qwen4] live rows")]
+    assert (
+        len(live) == 1 and live[0].startswith("[qwen4] live rows None -> (0,)") and " at round " in live[0]
+    ), live  # logged once: the set does not change while the row decodes
 
 
 def test_the_warmup_lengths_can_be_overridden_by_env(monkeypatch):
