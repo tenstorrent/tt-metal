@@ -49,8 +49,14 @@ static constexpr std::uint32_t MAX_TILES_DEST          = ckernel::get_dest_max_t
 static constexpr ckernel::BroadcastType BROADCAST_TYPE = ckernel::BroadcastType::NONE;
 
 #if defined(ARCH_BLACKHOLE)
-// Production runs main's per-tile handshake in every kernel at this prefix (llk_size_mode.h LLK_U2D_MAIN_HANDSHAKE).
-constexpr bool u2d_main_handshake = true;
+// The unpack to dest handshake a production kernel with these CBs takes (llk_size_mode.h LLK_U2D_MAIN_HANDSHAKE): main's at 16-bit
+// DEST and in a 32-bit DEST kernel with an integer CB. Size-mode and DHT_GRANULARITY kernels are not modeled by this harness.
+constexpr bool typecast_int_format(const DataFormat f)
+{
+    return f == DataFormat::Int32 || f == DataFormat::UInt32 || f == DataFormat::UInt16 || f == DataFormat::UInt8 || f == DataFormat::Int8;
+}
+
+constexpr bool u2d_main_handshake = !is_fp32_dest_acc_en || typecast_int_format(TYPECAST_IN_FORMAT) || typecast_int_format(TYPECAST_OUT_FORMAT);
 #define TYPECAST_U2D_UNPACK_ARGS , false /*z_stride_per_tile*/, u2d_main_handshake
 #else
 #define TYPECAST_U2D_UNPACK_ARGS

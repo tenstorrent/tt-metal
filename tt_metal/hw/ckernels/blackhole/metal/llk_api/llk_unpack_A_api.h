@@ -175,6 +175,38 @@ inline void llk_unpack_A_block(
         StateDiscard<std::uint32_t>(start_tile_index),
         StateDiscard<std::uint32_t>(ntiles)));
 
+    // A kernel on main's handshake (LLK_U2D_MAIN_HANDSHAKE, also decided by llk_math_eltwise_unary_datacopy_block) keeps main's per-tile loop. The block steps the CB page between tiles: a page larger than the tile costs one
+    // base address write per tile inside the block's single handshake (the math thread cannot see the page size).
+    if constexpr (
+        !LLK_U2D_MAIN_HANDSHAKE && (BType == BroadcastType::NONE) && !acc_to_dest &&
+        (binary_reuse_dest == EltwiseBinaryReuseDestType::NONE)) {
+        // Two or more four-face tiles take one handshake, as the math thread decides.
+        if constexpr (DST_ACCUM_MODE && unpack_to_dest) {
+            if (ntiles >= 2 &&
+                should_unpack_to_dest(unpack_to_dest, unpack_src_format[operand_id], unpack_dst_format[operand_id]) &&
+                get_operand_num_faces(operand_id) == 4) {
+                WAYPOINT("UPAW");
+                _llk_unpack_A_block_<
+                    BType,
+                    acc_to_dest,
+                    binary_reuse_dest,
+                    unpack_to_dest,
+                    false /*tiles_back_to_back*/,
+                    false /*math_risc_ack*/,
+                    DST_ACCUM_MODE>(
+                    address,
+                    ntiles,
+                    offset_address,
+                    unpack_src_format[operand_id],
+                    unpack_dst_format[operand_id],
+                    4 /*num_faces*/,
+                    get_operand_face_r_dim(operand_id));
+                WAYPOINT("UPAD");
+                return;
+            }
+        }
+    }
+
     for (std::uint32_t tile_index = start_tile_index; tile_index < start_tile_index + ntiles; tile_index++) {
         WAYPOINT("UPAW");
         _llk_unpack_A_<
