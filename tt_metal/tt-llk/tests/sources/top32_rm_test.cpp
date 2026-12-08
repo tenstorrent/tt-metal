@@ -8,7 +8,7 @@
 //   llk_lib/experimental/llk_unpack_A_top32_rm.h      _llk_unpack_A_top32_rm_init_ / _
 //   llk_lib/experimental/llk_math_top32_rm.h          _llk_math_top32_rm_init_ / _
 //   sfpu/experimental/ckernel_sfpu_deepseek_top32_rm.h
-//       _top32_rm_init_ (and _top32_rm_configure_addrmod_ through it),
+//       _top32_rm_init_,
 //       _bitonic_top32_phases_steps_, _bitonic_top32_merge_, _bitonic_top32_rebuild_
 // Before this file every one of them was uncalled from tests/sources -- the only occurrence
 // of _top32_rm_init_ in the test tree was inside a comment in sort_headers_coexist_test.cpp.
@@ -333,12 +333,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t chunk = 0; chunk < num_tile_chunks; chunk++)
                     {
-                        // transpose_init, per api/compute/transpose.h: transpose_of_faces always;
-                        // within-face 16x16 and acc_to_dest only on the non-32-bit path, where the
-                        // unpacker does the whole 32x32 by itself (acc_to_dest with unpack_to_dest is
-                        // static_asserted out in llk_unpack_A.h). Re-run per chunk to stay in step with
-                        // the math thread's own re-init.
-                        _llk_unpack_A_init_<BroadcastType::NONE, !unpack_to_dest /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+                        // transpose_init, per api/compute/transpose.h: transpose_of_faces always, acc_to_dest
+                        // false, within-face 16x16 only on the non-32-bit path where the unpacker does the whole
+                        // 32x32 by itself. Re-run per chunk to stay in step with the math thread's own re-init.
+                        _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
                             1 /* transpose_of_faces */,
                             unpack_to_dest ? 0 : 1 /* within_face_16x16_transpose */,
                             ckernel::DEFAULT_TENSOR_SHAPE,
@@ -675,10 +673,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_wait_for_dest_available_<DST_SYNC>();
                 }
 
-                // _top32_rm_init_ programs this family's ADDR_MODs, MOP and REPLAY buffer. It cannot
-                // coexist with _topk_xl_init_<K, fused>() in one kernel -- they overlap in all three
-                // (measured on BH p100a: the math thread hangs) -- which is why nothing here touches
-                // the topk_xl family.
+                // _top32_rm_init_ programs this family's ADDR_MODs (each execute sets and restores ADDR_MOD_6),
+                // MOP and REPLAY buffer. It cannot coexist with _topk_xl_init_<K, fused>() in one kernel -- they
+                // overlap in all three (measured on BH p100a: the math thread hangs) -- which is why nothing here
+                // touches the topk_xl family.
                 if constexpr (PRE_SORTED_MODE)
                 {
                     // Chunk 0 seeds the running top32. The transpose init is re-run before every

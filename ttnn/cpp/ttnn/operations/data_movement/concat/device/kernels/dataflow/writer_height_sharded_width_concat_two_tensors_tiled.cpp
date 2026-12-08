@@ -10,6 +10,7 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
@@ -27,37 +28,28 @@ void kernel_main() {
     constexpr uint32_t width_len_bytes = tile_size * (input0_num_tiles_width + input1_num_tiles_width);
 
     Noc noc;
-    // output borrows the output tensor's shard memory. This kernel is its only toucher — it fills
-    // the resident shard and nothing downstream drains it — so the host binds this one kernel as
-    // both the buffer's producer and its consumer.
-    DataflowBuffer output_dfb(dfb::output);
+    // The output shard is in this core's L1 and nothing downstream drains it, so it is reached as
+    // node-local tensor memory rather than through a dataflow buffer.
+    const LocalTensorAccessor<uint32_t> output(tensor::output);
     DataflowBuffer output_transpose_dfb(dfb::output_transpose);
 
-    const uint32_t base_l1_write_addr = output_dfb.get_write_ptr();
-    uint32_t l1_write_addr = base_l1_write_addr;
+    uint32_t write_offset = 0;
     for (uint32_t i = 0; i < input0_num_tiles_height; i++) {
-        output_dfb.reserve_back(input0_num_tiles_width + input1_num_tiles_width);
         output_transpose_dfb.wait_front(input0_num_tiles_width + input1_num_tiles_width);
 
         const uint32_t base_l1_read_addr_0 = output_transpose_dfb.get_read_ptr();
-        CoreLocalMem<uint32_t> dst(l1_write_addr);
         noc.async_read(
             UnicastEndpoint{},
-            dst,
+            output,
             width_len_bytes,
             {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
              .noc_y = (uint32_t)my_y[noc.get_noc_id()],
              .addr = base_l1_read_addr_0},
-            {.offset_bytes = 0});
-        l1_write_addr += width_len_bytes;
+            {.offset_bytes = write_offset});
+        write_offset += width_len_bytes;
 
         noc.async_read_barrier();
 
         output_transpose_dfb.pop_front(input0_num_tiles_width + input1_num_tiles_width);
-        output_dfb.push_back(input0_num_tiles_width + input1_num_tiles_width);
-        // This kernel is the output's only producer and consumer; pop the row it just pushed so the buffer
-        // is left balanced (the data stays in the resident shard).
-        output_dfb.wait_front(input0_num_tiles_width + input1_num_tiles_width);
-        output_dfb.pop_front(input0_num_tiles_width + input1_num_tiles_width);
     }
 }
