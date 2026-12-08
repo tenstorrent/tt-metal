@@ -12,7 +12,10 @@ trace is the adapter's (``test_prefill_trace_default``, PREFILL_TRACE_DIR overri
 * ``decoder_output_layer_L``: PCC of the layer's update (output minus input: the residual stream dominates the
   output and hides the layer), and of the output itself;
 * ``kv_post_transform_layer_L`` (layers that own a cache): the latent (512, after kv_a_layernorm) and the rotated key
-  (64; zero on a NoPE layer) from the layer's BF16 KVPE cache, TP-deduped as the model allocates it;
+  (64; zero on a NoPE layer) from the layer's BF16 KVPE cache, TP-deduped as the model allocates it. A layer that
+  attends to another layer's KV (39, 43, ..., 71 read layer 35's) owns no KV stream in the trace: it is given the
+  source's trace KV as its chunk's KV record (as a stage boundary relays it) and its slot must hold that record
+  exactly;
 * ``dsa_topk_indices`` (full indexer layers): the fraction of the trace's selected (query, key) pairs the device also
   selected, over query rows ``>= index_topk`` only (an earlier row selects all its keys either way). A shared layer
   takes the trace's selection of the last full layer as its input indices, as a stage boundary passes them;
@@ -26,8 +29,7 @@ trace on the same rows (reference/mistral_large_4/tests/test_golden_trace.py): h
 model's semantics gets to vLLM's bf16 / fp8 numerics.
 
 Rows: one layer per item, ``layer`` over all 72 layers so the sweep extends as the cache fills. A row skips when its
-layer is not in the cache, and a layer that reads another layer's KV (39, 43, ..., 71) skips until KV sharing
-(tt_metal_tracker-5nmd.2.7) lands.
+layer is not in the cache.
 """
 
 from __future__ import annotations
@@ -72,7 +74,12 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeM
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
-from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, interleave_pe
+from models.demos.deepseek_v3_d_p.utils.test_utils import (
+    cache_half_pccs,
+    gather_cache_natural,
+    interleave_pe,
+    unrotate_cache_layer,
+)
 
 CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
 # The cache window: a multiple of the chunk whose rows per chip (over the 16 TP-deduped stripes) start every slot on
@@ -81,14 +88,14 @@ MAX_SEQ_LEN = 20480
 INDEX_TOPK = MistralLarge4Config.INDEX_TOPK
 
 # Regression bounds, not accuracy bars (the owner sets those): each sits under the lowest device value of layers 0, 1,
-# 3, 17, 35 over 7680 rows at 8cf3feac6c7 (.2.20 work notes); in brackets the HF-pinned oracle on the same rows
-# (reference self-noise, test_golden_trace.py).
-MIN_UPDATE_PCC = 0.995  # device 0.99681 (layer 17) .. 0.99988; oracle 0.99907 (35) .. 0.99999
+# 3, 17, 35, 39 over 7680 rows (.2.20 work notes); in brackets the HF-pinned oracle on the same rows (reference
+# self-noise, test_golden_trace.py). A consumer's relayed KV slot must equal its source's record exactly.
+MIN_UPDATE_PCC = 0.993  # device 0.99488 (layer 39) .. 0.99988; oracle 0.99850 (39) .. 0.99999
 MIN_OUTPUT_PCC = 0.9995  # device 0.99979 (layer 35) .. 0.999995
 MIN_LATENT_PCC = 0.9999  # device 0.99993 (35) .. 0.99997; oracle 0.999997
-MIN_ROPE_PCC = 0.9999  # device 0.99997 .. 0.99999 (interleaved basis; the half-split basis reads 0.001 .. 0.06)
+MIN_ROPE_PCC = 0.9999  # device 0.99997 .. 0.99999 (interleaved basis; the half-split basis read 0.001 .. 0.06)
 MAX_NOPE_ROPE_ABS = 0.0  # a NoPE layer caches a zero rotated key, as the trace does (device: exactly 0 on 3, 35)
-MIN_SELECTION_OVERLAP = 0.96  # device 0.96823 (layer 1) .. 0.98569; oracle 0.9777 (1) .. 0.9963
+MIN_SELECTION_OVERLAP = 0.96  # device 0.96823 (layer 1) .. 0.98569; oracle 0.9777 (1) .. 0.9963 (39: 0.9775 / 0.9865)
 MIN_EXPERT_AGREEMENT = 0.975  # device 0.98206 (layer 35) .. 0.99596; oracle 0.9872 (35) .. 0.9971
 
 CONFIG = mistral_large_4_hf_config(max_seq=MAX_SEQ_LEN)
@@ -144,14 +151,30 @@ def _indices_to_mesh(mesh_device, selection: torch.Tensor, shape: tuple):
     )
 
 
+def _kv_record_to_mesh(mesh_device, kv: torch.Tensor, rows_per_chip: int):
+    """A chunk's trace KV ``[chunk, 576]`` (latent || rotated key in HF's half-split order) as the KV record a KV
+    source's stem leaves for its consumers (TtPrefillTransformer.kv_record_spec, BF16 row-major cache format): the
+    chunk's rows over SP, TP-replicated (the stem all-gathers over TP), the rotated key in the cache's interleaved
+    order."""
+    lora = CONFIG.kv_lora_rank
+    record = torch.cat([kv[:, :lora], interleave_pe(kv[:, lora:])], dim=-1).to(torch.bfloat16)
+    assert record.shape[0] == rows_per_chip * MESH_SHAPE[SP_AXIS], f"{record.shape[0]} rows, {rows_per_chip} a chip"
+    dims = [None, None]
+    dims[SP_AXIS] = -2
+    return ttnn.from_torch(
+        record.reshape(1, 1, *record.shape),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=tuple(dims)),
+    )
+
+
 def _kv_rows(mesh_device, kvpe_cache, rows: int) -> torch.Tensor:
     """The layer's KVPE cache slot as float32 ``[rows, 576]`` in token order (latent || rotated key)."""
     gathered, stripes = gather_cache_natural(kvpe_cache, mesh_device, tp_shard_kv=True, sp_axis=SP_AXIS)
-    positions = blockcyclic_positions(stripes, CHUNK, gathered.shape[1])
-    held = positions < rows
-    natural = torch.zeros(rows, gathered.shape[-1])
-    natural[positions[held]] = gathered[0, held]
-    return natural
+    return unrotate_cache_layer(gathered[0], blockcyclic_positions(stripes, CHUNK, gathered.shape[1]), rows)
 
 
 def _trace_selection(reader, layer: int, rows: slice) -> torch.Tensor:
@@ -176,7 +199,8 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
     layer_input = reader.get_decoder_input(layer, rows=rows).float()
     expected = reader.get_decoder_output(layer, rows=rows).float()
     trace_selection = _trace_selection(reader, layer, rows)
-    trace_kv = reader.get_kv(layer, rows=rows).float() if owns_kv else None
+    # A consumer's slot is checked against its source's KV, which it is given.
+    trace_kv = reader.get_kv(layer if owns_kv else DIMS.kv_source_layers[layer], rows=rows)
     trace_experts = reader.get_expert_ids(layer, rows=rows).long() if is_moe else None
     logger.info(f"layer {layer}: trace streams read in {time.perf_counter() - t0:.1f}s ({tokens} rows)")
 
@@ -246,6 +270,9 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
             if runs_indexer
             else _indices_to_mesh(mesh_device, trace_selection[chunk_rows], block.mla.indexer_indices_shape())
         )
+        record = (
+            None if owns_kv else _kv_record_to_mesh(mesh_device, trace_kv[chunk_rows], block.mla.active_seq_len_local)
+        )
         result = block.forward(
             tt_x,
             rope_tensors,
@@ -257,8 +284,11 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
             index_kv_cache=index_kv_cache,
             indexer_indices=injected,
             return_indexer_indices=runs_indexer,
+            kv_record=record,
         )
         ttnn.deallocate(tt_x)
+        if record is not None:
+            ttnn.deallocate(record)
         out = result[0]
         if runs_indexer:
             selection[chunk_rows] = device_selection(topk_rows(mesh_device, result[2], CHUNK, SP_AXIS))
@@ -282,15 +312,18 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
         "update_pcc": _pcc(output - layer_input, expected - layer_input),
         "output_pcc": _pcc(output, expected),
     }
-    if owns_kv:
-        kv = _kv_rows(mesh_device, kvpe_cache, tokens)
-        lora = CONFIG.kv_lora_rank
-        measured["latent_pcc"] = _pcc(kv[:, :lora], trace_kv[:, :lora])
+    kv = _kv_rows(mesh_device, kvpe_cache, tokens)
+    lora = CONFIG.kv_lora_rank
+    trace_kv = trace_kv.float()
+    if not owns_kv:
+        relayed = torch.cat([trace_kv[:, :lora], interleave_pe(trace_kv[:, lora:])], dim=-1)
+        measured["relayed_kv_max_abs"] = (kv - relayed).abs().max().item()
+    else:
+        # The trace's rotated key is in HF's half-split order, the cache's interleaved (cache_half_pccs' convention).
+        latent_pcc, rope_pcc = cache_half_pccs(trace_kv, kv, lora, pe_interleave=True)
+        measured["latent_pcc"] = latent_pcc
         if DIMS.rope_dim(layer):
-            # The trace's rotated key is in HF's half-split channel order, the device's in the interleaved one
-            # (cache_half_pccs' convention); the other basis is logged to show which one the cache holds.
-            measured["rope_pcc"] = _pcc(kv[:, lora:], interleave_pe(trace_kv[:, lora:]))
-            measured["rope_pcc_half_split_basis"] = _pcc(kv[:, lora:], trace_kv[:, lora:])
+            measured["rope_pcc"] = rope_pcc
         else:
             measured["nope_rope_max_abs"] = kv[:, lora:].abs().max().item()
     if runs_indexer:
@@ -312,6 +345,8 @@ def _check(layer: int, measured: dict) -> None:
     message = f"layer {layer}: {measured}"
     assert measured["update_pcc"] >= MIN_UPDATE_PCC, message
     assert measured["output_pcc"] >= MIN_OUTPUT_PCC, message
+    if "relayed_kv_max_abs" in measured:
+        assert measured["relayed_kv_max_abs"] == 0.0, message  # the record is written as it is
     if "latent_pcc" in measured:
         assert measured["latent_pcc"] >= MIN_LATENT_PCC, message
     if "rope_pcc" in measured:
@@ -324,11 +359,15 @@ def _check(layer: int, measured: dict) -> None:
         assert measured["expert_agreement"] >= MIN_EXPERT_AGREEMENT, message
 
 
+# Every layer over three chunks (the cross-chunk path through the caches), and layer 1 over its first chunk alone, the
+# cheapest device rung.
+_LAYER_ROWS = [(layer, 3) for layer in range(MistralLarge4Config.NUM_LAYERS)] + [(1, 1)]
+
+
 @_ML4_STAGE_4X4
 @needs_checkpoint
 @needs_trace
-@pytest.mark.parametrize("chunks", [1, 3], ids=["chunks1", "chunks3"])
-@pytest.mark.parametrize("layer", range(MistralLarge4Config.NUM_LAYERS), ids=lambda layer: f"L{layer}")
+@pytest.mark.parametrize("layer,chunks", _LAYER_ROWS, ids=[f"L{layer}-chunks{chunks}" for layer, chunks in _LAYER_ROWS])
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(900)
 def test_ml4_layer_vs_trace(mesh_device, device_params, layer, chunks):
@@ -336,10 +375,6 @@ def test_ml4_layer_vs_trace(mesh_device, device_params, layer, chunks):
     KV, top-k selection and routing against the trace's."""
     if MOCK:
         pytest.skip("device test")
-    if DIMS.shares_kv(layer):
-        pytest.skip(
-            f"layer {layer} reads layer {DIMS.kv_source_layers[layer]}'s KV: KV sharing (tt_metal_tracker-5nmd.2.7)"
-        )
     _check(layer, _run_layer(mesh_device, device_params, layer, chunks))
 
 
