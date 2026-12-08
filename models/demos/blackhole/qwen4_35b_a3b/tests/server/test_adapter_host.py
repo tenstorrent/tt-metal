@@ -165,12 +165,16 @@ def test_request_errors_are_4xx_and_value_errors(expect_error):
     a, model, _, _ = make(4)
     for kw, match in (
         (dict(start_pos=np.array([128]), prompt_lens=np.array([200])), "starts at 0"),
-        (dict(start_pos=np.array([0]), prompt_lens=np.array([8191])), "need 1.."),
+        (dict(start_pos=np.array([0]), prompt_lens=np.array([8192])), "need 1..8191"),
         (dict(start_pos=np.array([0]), prompt_lens=np.array([0])), "need 1.."),
     ):
         with expect_error(Qwen4RequestError, match):
             a.prefill_forward(torch.zeros(1, 8200, dtype=torch.int64), None, None, empty_slots=[0], **kw)
     assert not model.s.any()  # nothing touched
+    out = a.prefill_forward(
+        torch.ones(1, 8191, dtype=torch.int64), None, None, empty_slots=[0]
+    )  # vLLM's longest admitted prompt
+    assert out[0].shape == (1, 1) and a.stats.prefills == 1
     assert issubclass(Qwen4RequestError, (ValueError, ad.VLLMValidationError))  # a 4xx, and a ValueError
     sp = torch.full((4, 2), -1, dtype=torch.int32)
     sp[0, 0] = 8191

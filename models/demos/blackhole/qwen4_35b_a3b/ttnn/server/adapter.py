@@ -240,9 +240,11 @@ class Qwen4MTPForCausalLM:
                 raise Qwen4RequestError(
                     f"prefill resumes from position {starts[i]}: SP4 starts at 0 (prefix cache and chunked prefill are off)"
                 )
-            if not 1 <= ends[i] <= self.context - 2:
+            if (
+                not 1 <= ends[i] <= self.context - 1
+            ):  # vLLM admits 1..max_model_len - 1; a prompt of context - 1 needs no decode round (the cap is max_model_len)
                 raise Qwen4RequestError(
-                    f"prompt of {ends[i]} tokens: need 1..{self.context - 2} (max_model_len {self.context})"
+                    f"prompt of {ends[i]} tokens: need 1..{self.context - 1} (max_model_len {self.context})"
                 )
             if not 0 <= slots[i] < self.B:
                 raise ValueError(f"empty slot {slots[i]} outside 0..{self.B - 1}")
