@@ -115,3 +115,31 @@ Next step (exact):
    /home/smarton/fasth3/tt-metal/tt-project/t1496/run1496.sh 570 ph2=ex4s-n243-f6-e-s44`
 4. `ttp detach ph2 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1496/chain1496.sh ph2 ph2=ex4s-n243-f6-e-s44`
 5. Reducer `reduce1496.py` (not written yet) over `out/ph2/zones.<job>.csv` + ops CSV; then ph3 the same way.
+
+## Task 1501 (run 5567, 2026-12-08 from 03:44 PST): the three open points, then the jobs
+
+Open points of task 1496's hand-off, settled before the submit:
+1. Sync marks cannot add a stall (by reading). `T1496_LAPS` = `ckernel::tensix_sync()` (waits for this thread's own
+   queued Tensix instructions) + one clock read. A sync can only add a deadlock when a wait cycle holds a RISC-level
+   cross-thread signal. In the dense path every cross-thread signal is itself a queued Tensix instruction: the kernel's
+   semaphores (UNPACK_MATH_DONE, FPU_SFPU, PACK_DONE) go through `t6_semaphore_post / wait_on_zero / wait_on_max`, CB
+   push/pop on a TRISC are `STALLWAIT` + `STOREREG` (`llk_io_pack.h:65-71`, `llk_io_unpack.h:49-51`). The only RISC-level
+   signals are the mailbox handshakes inside one LLK call (`cmath_common.h:278`, `cunpack_common.h:1000`,
+   `llk_fp32_dest_acc.h:51-77`), and no mark sits inside an LLK or API call. RISC-level semaphore spins exist only in
+   the sparse path (`sparse_ring_streaming.hpp:755`). The marks stay; the warm-up job is the device proof. Fallback if it
+   stalls: drop `tensix_sync()` from `laps()` (then Q.K matmul, softmax, V matmul, rescale and normalize are issue times
+   only and merge into one "compute issue + wait" bucket).
+2. Extra rows fit (by reading `tt_metal/hw/inc/internal/profiler/kernel_profiler_streaming.hpp`): the L1 ring is
+   lossless, a full ring blocks the producer and writes a stall zone, a relay drains it. 4 rows = 20-24 words a RISC a
+   kernel run. Fields saturate at 2^27 cycles (0x1FFFFF), above one call at 10 s and 15 s.
+3. Cold build in one 600 s job: 227 (task 1491, unverified for this root) + 46 + 85 + 65..130 = 423-488 s of the test's
+   555 s: too close, and a timeout loses every row (CSVs are written at mesh close). So: one build-only warm-up job
+   first (coordinator's update of 03:47 PST), outside the cap of 2.
+
+Changes for it (this run): `drive_flash1496.py` `T1496_STOP_STEP` (a profiled clip ends after that forward);
+`run1496.sh` label `ph1` = warm-up (same switches and `TT_METAL_CACHE=/home/smarton/fasth3/data/t1496/jit_prof` as
+every ph<k>, `T1496_STOP_STEP=1`); `chain1496.sh` chain name `warm<k>` takes only ph1 blocks, at most 1, outside the cap.
+`run1496.sh check ph1=ex4s-n243-f6-e-s44`: rc 0, 1 test collected (`/home/smarton/fasth3/data/t1496/tmp/check_ph1.log`).
+
+Order of jobs: `warm1 ph1=ex4s-n243-f6-e-s44` -> read its log (forward 1 done? zone CSV has T1496A..D rows? compile s?)
+-> `ph2 ph2=ex4s-n243-f6-e-s44` -> reduce1496.py + ROWS note -> `ph3 ph3=ex4s-n362-f6-e-s44`.
