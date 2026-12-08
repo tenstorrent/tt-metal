@@ -34,3 +34,44 @@ Nothing built, nothing on a device, nothing landed. Estimated work for a correct
 kernel (point 3), a per-Q-chunk growth sync (point 1), JIT iteration on blx04 (hangs likely), then the picture rows.
 Gain bound (task 1501): 0.65 s (10 s clip), 1.4 s (15 s clip); the real gain is below it by the prev+cur combine pass
 and the sync, not measurable without the kernel.
+
+## Run 5632 (12-08): design settled, dump jobs prepared
+Coordinator update 09:24 EST: go; every other caller of the dense op stays byte-for-byte (a parameter only the Flash dense
+path sets); numerics first on real Q/K/V at 10 s and 15 s; timing pairs on blx04 only; no exabox job.
+
+### Facts found
+- Flash dense runs `ttnn.transformer.ring_joint_scaled_dot_product_attention` (attention_minimax_h3.py ~862, `elif self.use_ring`),
+  kernel compute/ring_joint_sdpa.cpp -> `sdpa_ring_v2` -> `sdpa_inner_loop_step` (compute_streaming.hpp 905-1641).
+- Kernel defines are set in ring_joint_sdpa_program_factory.cpp 2467-2508 from program_config fields (one line each, e.g.
+  SDPA_MIN_BLOCKED_PACK_TILES at 2490): the switch = one program_config field + one define line, set only by Flash dense.
+- Kernel text is tight: task 1501 hit "Program size (75872) too large for kernel config buffer (70688)" with profile marks;
+  the small 9-tile SDPA call has 3,744 B of room. The lazy code must be compiled in only under the define.
+
+### Design: speculate + redo (keeps the Phase 1 exp/matmul overlap)
+- Lazy mode, K chunk after the first: Phase 1 exps subtract prev.max (stored max) with LREG13 lowered by 256*28 (the sparse
+  kernel's shift, set after the Phase 1 `exp_packthread_tile_init<true, scale_fp32, InputClamping::None>()`); row sums go
+  to cur.sum as today; `reduce_c_row_group` still writes cur.max = max(prev.max, chunk max).
+- After the last q_subblock max: d = cur.max - prev.max into cb_exp_max_diff, PACK_DONE rendezvous, column-max reduce to
+  one tile, PACK_DONE post + tensix_sync + poll + invalidate_l1_cache on UNPACK, `read_tile_value`, signed int16 compare
+  with kLazyThrBits (code of sparse_ring_streaming.hpp S2b, 600-790, copied as is; threshold kept: task 767).
+- Lazy confirmed: drain exps against prev.max; V matmul L1-accumulates onto prev.out in place; cur.sum folded onto
+  prev.sum; cur.max dropped; no swap, no salad_correct_row, no sub_exp_first_col_blocks.
+- Growth above the threshold: pop the speculative cb_qkt_im and cur.max tiles, rerun Phase 1 against cur.max, then
+  today's Phase 2 (rescale). Loop shape `for (bool spec = lazy && !is_first_iter;; spec = false) {...}`.
+- First K chunk: exps against cur.max with the shifted constant, so the whole state is scaled 2^-28 (cancels in out/sum).
+- The Phase 2 init at L1472 (`exp_packthread_tile_init<EXP_APPROX_MODE>()`, alpha) stays unshifted.
+- Still to verify in code before building: accumulator CB page counts in ring_joint_sdpa_program_factory.cpp (in-place
+  L1 accumulation onto prev.out needs wr_ptr handling as sparse's `sdpa_pack_tile_ooo`/`cb_push_back_hold_wr_ptr`),
+  cb_exp_max_diff capacity >= Sq_chunk_t, how sdpa_ring_v2 (2082-2834; step call 2665-2728, swap 2741) passes
+  save_out_cb/save_max_cb, mirror_cb dual-write and reduce_trigger/overlap_first_half state on a redo.
+
+### Dump jobs (first step of the continue order)
+- Drivers here: run1511.sh, drive_flash1511.py (hook under T1511_DUMP_DIR only), prep1511.sh, blx04-submit.sh (template
+  copy, names only), chain1511a.sh (one job a cell through chain_job, 600 s preemptable, at most 2 jobs),
+  chain1511ab.sh (10 s cell, then 15 s cell). Tree copy /home/smarton/fasth3/data/t1511/tree-59c3debd2a7d over task
+  1442's build.
+- Dumps: /home/smarton/fasth3/data/t1511/dump (10 s, ex4s-n243-f6-e-s44) and dump15 (15 s, ex4s-n362-f6-e-s44):
+  f{1,4}_b{00,23,46}/{q,k,v,out}_r0c{0..7}.pt (bf16, first 2 local heads, the 8 ring devices) + meta.json (program
+  config, chunk sizes, logical_n, kernel config); DONE.json at the end. RESULT.txt / RESULT15.txt end with `CHAIN1511A DONE`.
+- Next step once the dumps are there: CPU bf16 emulation of exact against lazy (through fasth3-cpu): max and mean error of
+  the op output, share of K-chunk steps over the threshold (redo rate); stop if the error is above what the sparse rule gives.
