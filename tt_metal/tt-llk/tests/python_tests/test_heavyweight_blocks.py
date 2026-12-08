@@ -31,6 +31,7 @@ from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     WORMHOLE,
     DataCopyGolden,
+    Dest,
     EltwiseBinaryGolden,
     In,
     OpConfig,
@@ -196,4 +197,4 @@ def test_both_src_registers_dispatch(arch):
         (golden.l1_to_srcB, golden.dest_to_srcB, Reg.SRC_B, 1),
     ):
         assert from_l1(cfg, source=In(0), into=register, index=index)
-        assert from_dest(cfg, source=Reg.DEST, into=register)
+        assert from_dest(cfg, source=Dest(), into=register)
