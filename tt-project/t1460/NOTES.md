@@ -1,3 +1,37 @@
+# Task 1460 notes: state at the hand-off of run 5341 (17:02 PST 12-07)
+
+## Resume here
+1. Wait for the pan sequencer (detached as panseq1460, started 16:56 PST 12-07): tt-project/t1460/probe1460.sh detached
+   /home/smarton/fasth3/tt-metal/tt-project/state/runs/5341/panseq1460.rc. It runs tt-project/t1460/seqP1460.sh:
+   chain panS (srv load; pan scene ex2, first+last, 10 s 1344x768; S f4-eu and R f3-eu at seed 44, then 42 and 43 if they fit;
+   first job 709), then chain panL (L load; L3 f3-eu, same seeds), then postP1460.sh (CPU read). It ends by writing
+   tt-project/t1460/seq-pan.done ("panS rc=.. panL rc=.. post rc=..").
+2. Read /home/smarton/fasth3/private/fast-vs-full/headturn/pan/ROWS-pan.txt (head -c 3000), bgstab-pan.jsonl and tt-project/t1460/post-pan.log.
+   Rule: MOVING-CAMERA BACKGROUND block of /home/smarton/fasth3/private/fast-vs-full/headturn/RULE-headturn.txt, appended 16:35 PST 12-07 before any pan clip existed
+   (file sha256 ac5ec410afe7...27a9; head -170 is the older text, sha256 89fbc8b25035...da61). Never rewritten.
+   BG-S ratio_mean <= 1.10 and BG-own ratio_own <= 1.10 at each seed read, S as the dense side; a narrow miss is one line at
+   one seed inside 1.10-1.20; a pair that does not count (a camera under 0.5 px a frame, or not within 3x) is said and the
+   side video /home/smarton/fasth3/private/fast-vs-full/headturn/pan/side-<label>.mp4 decides it.
+3. Post "ROWS fast-stream background" (parts under 1,100 characters), then one note to sulphur with the outcome for R and L3
+   (ending [Authored by AI]): R and L3 are held until this row.
+4. Disk: delete /home/smarton/fasth3/data/t1460/out/*/*ex2fl*.yuv and /home/smarton/fasth3/data/t1460/jitL (11G) once the
+   rows are written; post du -sh.
+5. tp-commit the t1460 files, tp-commit --check, obligation o569 progress and receipt; result.json.
+If a chain failed: head -c 3000 of panS.log or panL.log, the job's last 20 log lines and its first error line. Job cap 10
+task-wide (used: 678, 687, 699, 709 and what the pan chains add). postP1460.sh is idempotent: bash tt-project/t1460/postP1460.sh.
+
+## Done
+- Chained S, R, F (jobs 678, 687): rows in /home/smarton/fasth3/private/fast-vs-full/headturn/chained/ROWS-chained.txt, posted 16:02 PST 12-07 as "ROWS fast-stream chained".
+  R holds 6 of 7 lines, one narrow miss (cheek detail, join 2). R's keys went to sulphur as a candidate with its misses and
+  the hold sentence (16:29 PST, note 4711315b9522bf03).
+- Chained L, L3 (job 699): rows in /home/smarton/fasth3/private/fast-vs-full/headturn/chained-L/ROWS-chained-L.txt, posted 16:58 PST 12-07 as "ROWS fast-stream chained L L3".
+  L3 holds 6 of 7 (cheek detail: join 1 narrow, join 3 a full miss), 7.92 s warm; L holds 5 of 7, 9.82 s warm.
+  Note to sulphur with these rows: e515c5fdd8ebf8d3.
+- Disk: the 20 lossless chained clips were deleted after the rows were posted; the data folder holds 11G (jitL).
+- VBench: no route was up (fasth3-score exit 75); no row waits; list in tmp/score-list.txt.
+
+---- older notes (run 5323) below ----
+
 # t1460: one pass of 3 Euler forwards (R) as the ErosMax stream candidate: the chained test
 
 State at 14:45 PST 12-07 (run 5323).
