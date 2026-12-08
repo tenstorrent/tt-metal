@@ -203,3 +203,47 @@ Paths under harness/runtime/ttp unless said. Nothing changed: no config, no chec
   no worker flag (cli.py:17655-17720).
 - Route at 22:44 PST: no forward on 127.0.0.1:2252-2254; no stage try has run. The wait goes on, with its
   marker now tt-project/state/runs/5491/stage1476-once.rc (log beside it); "Next" above is unchanged otherwise.
+
+## Run 5603 (05:23 PST 12-08)
+
+Done:
+- Route to yyz2-d26u02 is back. Stage finished: `STAGE_OK yyz2-d26u02:/mnt/raid/smarton/fasth3-checks 05:29:19 PST`,
+  du 3.2G, df /mnt/raid 4% (log: state/runs/5603/stage1476d.log). The import check passed there
+  (Python 3.10.19, torch 2.11.0+cpu, pytest 9.0.3, ttnn from the stage's tree, cores 4,5,36-41).
+- Harness commit f3d92d4e19da is the coordinator's `checks.test_run_max 2`, not this task's edit.
+- The project's own `delivery.checks_spill_hosts` comes before the account pool (checkspill.py:572): the account
+  pool needs no entry. d26u02 is not in `checks.no_spill_hosts`.
+- Coordinator update of 05:33 PST: (1) smallest key set that lets `ttp push` run the push checks off blx04 plus one
+  dry run of the check commands on origin/ltx-rt (9ef37adb150f); (2) hand off `waiting` with the exact keys for the
+  coordinator to apply. I edit no project.json. The load gate stays as it is.
+
+What the source says (two Explore reads, cites are runtime/ttp files):
+- The three pytest push checks name `/home/smarton/...` scripts: `host_path` keeps them here, and `spill: true`
+  does not override it (checkspill.py:965-984, 1047-1081). The form
+  `"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}"/ltx-unit-tests.sh` is not a host
+  path and spills; check 1 (push-branch-code-only.sh) then runs here beside them (`stays_here`, :1084-1107).
+- The spill wrapper goes in front of `bash -e -o pipefail -c '<run>'`, cwd = the per-run checkout; a missing wrapper
+  is a host fault (exit 96), a refusal (75 + $TTP_WRAP_REFUSED) sends the run elsewhere (remotecheck.py:498-564).
+  Local runs never use it (push.py:321-331, 640-651).
+- `delivery.checks_host` and a per-check `host` get no wrapper, no pre hook and no fall-back to blx04 (an
+  unreachable host is an environment fault: the run waits and retries). An all-remote run skips the local start
+  gate (cli.py:6685-6745). The spill route: tried first (`checks_spill_first` defaults true), and a run parked by
+  the gate tries the pool again every 60 s (push.py:1213-1230, cli.py:6847-6886).
+- Transport: a git bundle into a bare mirror `${TTP_HOME:-$HOME/.tt-project}/check-mirrors/<16hex>.git` on the
+  host; the first run sends the WHOLE history in steps of 500 first-parent commits, no rate cap, 540 s per attempt
+  (remotecheck.py:906-974). `delivery.checks_seed` = {host: clone path there} fetches from a clone on the host
+  first (:844-866). `TTP_REMOTE_TREE_COPY=1` sends `git archive | tar` instead (:977-1000).
+- Per-run checkout: full tree at `${TMPDIR:-/tmp}/ttp-check.*`, scratch `/tmp/ttp-rc-<id>`, deleted after the run
+  (:611-616, 774-781). Only the host's login TTP_HOME/TMPDIR or a symlinked `~/.tt-project` moves them; no key does.
+- Python env: always needed, built on the host at `$TTP_HOME/checks-env/<key>` by venv + pip from the bundled
+  lock (pytest, pytest-xdist); `checks.spill_install` false and no ready env takes the host off our pool for 1800 s
+  (runnerenv.py:54-82, 319-418; remotecheck.py:1155-1160).
+- `ttp checks --spill-probe` on a host that is not quarantined only prints "not quarantined", exit 0. No flag
+  forces a host or overrides config for one run.
+- A pass of a spilled `ttp checks` run is keyed by host; `ttp push --own` does not reuse it and runs its own
+  checks (which spill the same way) (pushpass.py:189-190, 342; push.py:4342, 5520).
+- ttproject and sulphur already spill to yyz2-d26u02 with `spill_install: true` and wrappers under
+  `$HOME/.tt-project` there.
+
+Open (next step): read on d26u02 where `~/.tt-project` and /tmp live and whether a tt-metal clone exists to seed
+from; then the dry run of the three check scripts on origin/ltx-rt under the wrapper; then the key list.
