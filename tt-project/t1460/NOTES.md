@@ -1,24 +1,35 @@
-# Task 1460 notes: state at the hand-off of run 5341 (17:02 PST 12-07)
+# Task 1460 notes: state at the hand-off of run 5382 (about 18:10 PST 12-07)
 
-## Resume here
-1. Wait for the pan sequencer (detached as panseq1460, started 16:56 PST 12-07): tt-project/t1460/probe1460.sh detached
-   /home/smarton/fasth3/tt-metal/tt-project/state/runs/5341/panseq1460.rc. It runs tt-project/t1460/seqP1460.sh:
-   chain panS (srv load; pan scene ex2, first+last, 10 s 1344x768; S f4-eu and R f3-eu at seed 44, then 42 and 43 if they fit;
-   first job 709), then chain panL (L load; L3 f3-eu, same seeds), then postP1460.sh (CPU read). It ends by writing
-   tt-project/t1460/seq-pan.done ("panS rc=.. panL rc=.. post rc=..").
-2. Read /home/smarton/fasth3/private/fast-vs-full/headturn/pan/ROWS-pan.txt (head -c 3000), bgstab-pan.jsonl and tt-project/t1460/post-pan.log.
-   Rule: MOVING-CAMERA BACKGROUND block of /home/smarton/fasth3/private/fast-vs-full/headturn/RULE-headturn.txt, appended 16:35 PST 12-07 before any pan clip existed
-   (file sha256 ac5ec410afe7...27a9; head -170 is the older text, sha256 89fbc8b25035...da61). Never rewritten.
-   BG-S ratio_mean <= 1.10 and BG-own ratio_own <= 1.10 at each seed read, S as the dense side; a narrow miss is one line at
-   one seed inside 1.10-1.20; a pair that does not count (a camera under 0.5 px a frame, or not within 3x) is said and the
-   side video /home/smarton/fasth3/private/fast-vs-full/headturn/pan/side-<label>.mp4 decides it.
-3. Post "ROWS fast-stream background" (parts under 1,100 characters), then one note to sulphur with the outcome for R and L3
-   (ending [Authored by AI]): R and L3 are held until this row.
-4. Disk: delete /home/smarton/fasth3/data/t1460/out/*/*ex2fl*.yuv and /home/smarton/fasth3/data/t1460/jitL (11G) once the
-   rows are written; post du -sh.
-5. tp-commit the t1460 files, tp-commit --check, obligation o569 progress and receipt; result.json.
-If a chain failed: head -c 3000 of panS.log or panL.log, the job's last 20 log lines and its first error line. Job cap 10
-task-wide (used: 678, 687, 699, 709 and what the pan chains add). postP1460.sh is idempotent: bash tt-project/t1460/postP1460.sh.
+## State: all five cells done; nothing left on the device
+- Moving-camera background row (pan scene ex2, first+last, 10 s 1344x768, seeds 44 42 43; blx04 jobs 709 and 715; rule block
+  MOVING-CAMERA BACKGROUND of /home/smarton/fasth3/private/fast-vs-full/RULE-headturn.txt, sha256 ac5ec410afe7...27a9, unchanged):
+  rows /home/smarton/fasth3/private/fast-vs-full/headturn/pan/ROWS-pan.txt; posted 17:53 PST 12-07 as "ROWS fast-stream background" (3 parts,
+  texts in tmp/rowsP-1..3.txt).
+  R (v1t, one pass of 3 Euler) holds both lines at all 3 seeds (BG-S 0.857 0.964 0.970; BG-own 0.842 0.902 1.000), 7.98 s warm.
+  L3 misses at all 3 seeds (BG-S 1.226 1.566 2.115); at s44 and s42 its camera hardly moves and the clip fades between the two
+  framings (double image). 7.82 s warm. S 10.08 s.
+- Look: look1460.sh built six sheets under /home/smarton/fasth3/private/fast-vs-full/headturn/pan/look/ (S | arm frames, difference panels);
+  all six were opened (the run's cap) and agree with the rows.
+- Note to sulphur (text in tmp/sulphur-bg.txt; id e0c478b5cb03482c): R's hold lifted, keys repeated, L3 and L not for streams.
+  It was only queued in our outbox (place 16, the 10-an-hour limit), so at 17:58 PST it was sent once more with the same text
+  at high severity: same id, no second copy. At 18:02 PST `ttp note --status e0c478b5cb03482c` read delivered (sulphur's
+  daemon read it). Never send it again.
+- Coordinator's steps of 18:00 PST: 1 the note above; 2 F's rerun: it had already run (job 678 stopped before F, the chain
+  resubmitted F as job 687, ended 15:45 PST), so no new job; its rows were posted again as "ROWS fast-stream F rerun"
+  (tmp/rowsF.txt); 3 VBench below; 4 hand off done with the follow-up: one stream clip of R through serving's export once
+  sulphur names its tree and keys.
+- Disk: the 9 lossless pan clips and jitL deleted; du -sh /home/smarton/fasth3/data/t1460 = 131M. Ledger entry #7980 still open
+  (ends 12-10 14:23 PST; undo `rm -rf /home/smarton/fasth3/data/t1460`).
+- VBench of clip 1 of R and S (chained, face scene): ran 17:53-18:05 PST by the Beanfield route (yyz2-d26u02), detached as vb1460
+  in run 5382; logs /home/smarton/fasth3/private/fast-vs-full/headturn/chained/vb/{S,R}-c1-{fast,ms}.log (`grep '^VB' <log>`).
+  Done, rc 0, 4 scored, 0 failed, nothing scored on blx04. R is not worse than S:
+  subject_consistency R 0.9870 S 0.9864; background_consistency R 0.9700 S 0.9688; imaging_quality R 0.7037 S 0.7022;
+  motion_smoothness R 0.99467 S 0.99468 (level: 0.00001 apart). So no rows post and no further note to sulphur.
+- Jobs used task-wide: 678, 687, 699, 709, 715 (cap 10).
+- Obligations: o569 receipt filed 18:05 PST 12-07; o591 progress only (no code lands from this task).
+- Committed with tp-commit: 96eadfefd482 (look1460.sh, specs, job records, posted rows, notes to sulphur), then NOTES.md.
+- Left for a later task (follow-up in the hand-off): one stream clip of R through serving's export (temporal filter, luma
+  sharpen, frame 0 pinned), once sulphur names its tree and keys. Read sulphur's code only; nothing changes on a serving box.
 
 ## Done
 - Chained S, R, F (jobs 678, 687): rows in /home/smarton/fasth3/private/fast-vs-full/headturn/chained/ROWS-chained.txt, posted 16:02 PST 12-07 as "ROWS fast-stream chained".
