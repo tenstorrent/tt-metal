@@ -1,4 +1,4 @@
-# Task 1498: Flash to_out row-parallel, timed arm (finished 04:05 PST 2026-12-08: NOT TAKEN)
+# Task 1498: Flash to_out row-parallel, timed arm (finished 03:46 PST 2026-12-08: NOT TAKEN)
 
 Done
 - Rule addenda (before any clip): /home/smarton/fasth3/private/flash/RULE-add-1498.txt (picture lines, first pass,
@@ -38,8 +38,25 @@ Result (blx04 broker job 067, exit 0; /home/smarton/fasth3/data/t1498/RESULT.txt
 - ab-check: task 791's single-op measure 29.8 ms a step; in the whole forward 14-15 ms a forward. fasth3-reconcile
   bucket passes (15 ms apart, bar 20 ms).
 - Notes sent: "ROWS flash to_out arm" parts 1/3 to 3/3.
-- Deleted from /home/smarton/fasth3/data/t1498 at 04:00 PST: out/*/frames (lossless yuv), tmp, jit (copy of task
+- Deleted from /home/smarton/fasth3/data/t1498 at about 03:45 PST: out/*/frames (lossless yuv), tmp, jit (copy of task
   1488's kernel cache), dit_cache (the arm's weight leaf; rebuild with tt-project/t1498/mkleaf1498.py), the tree copy
   (rebuild with mktree1498.sh). Kept (516 M): RESULT.txt, post/ (summary, look sheets, raw exports), out/ (mp4, json,
   rows). Ledger entry #8157 stays open for what is kept, until 2026-12-15 03:13 PST.
 - No second job, no push, no landing follow-up. Branch ttp/t1498-flash-to-out-rp stays local (code 7f747c276d2a).
+
+## Send-back of the hand-off check (run 5570, 03:50-04:00 PST 2026-12-08)
+- The check's de-slop scan (models: magic +4; scratch: globals +3, magic +12) measures origin/ltx-rt (9ef37adb150f)
+  to HEAD, since the task has no recorded fork point. `ttp slop --diff 9ef37adb150f..bd5a77207f8c` (the unlanded Flash
+  stack this branch sits on by the spec, with task 1488's scratch) prints the same two lines;
+  `ttp slop --diff bd5a77207f8c..HEAD` prints "the change adds none of what the scan counts". Nothing of this task
+  to fix; they stay for those tasks' own reviews. This branch is no_push.
+- New test fails on the base: HEAD's test file over bd5a77207f8c's attention_minimax_h3.py, mmrs_config.py and
+  pipeline_minimax_h3.py (scratch copy, deleted), `python -m pytest --rootdir=. --confcutdir=. -q -p no:cacheprovider
+  models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py -k test_to_out_row_parallel_flag`: 5 failed, 17 deselected
+  (AttributeError: attention_minimax_h3 has no attribute 'RowParallelLinear'). On HEAD: 5 passed, 17 deselected.
+- Ponytail lane (opus, fresh context) on 7f747c276d2a: pass, no block finding. Notes only: the `_to_out_rp` cache
+  suffix is added whenever the key is 1, also where row-parallel does not switch on (non-Blackhole grid, Line
+  topology); there the key does nothing and no log line says so. Both carried from task 791; left as is (not landing).
+- `ttp checks --target origin/ltx-rt --detach` started on the notes head after this commit; result with
+  `ttp checks --result tt-project/state/runs/5570`.
+- Times above corrected: the earlier header said 04:05 PST and the deletion 04:00 PST; the commit was at 03:46 PST.
