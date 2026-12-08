@@ -13,3 +13,10 @@ Facts for the job:
   vae.decoder.register_eviction_hook(vae._release_decode_caches); vae.modules = (decoder, image_encoder, video_encoder) non-None.
   vae._release_decode_caches() between switches.
 Next: RULE-1546.txt (sha256) before any clip; then run1546.sh + drive_t1546.py + chain1546.sh, device-lint, submit job 1.
+
+## State at 18:25 EST 12-08 (after the 5th compaction of run 5855)
+- Done: step 1 (OPTIONS.md), step 2 (RULE-1546.txt, sha256 5f29ddcf6656ebd3b2f41ab0b73a746de2568006245fea9b4bc88c2de8d7cbfb; never rewritten; additions go in RULE-1546-ADDENDUM.txt with its own sha256).
+- Found in the code: the tile overlap is set per request (`pipeline._set_decode_tile_overlap` -> `vae.set_decode_tile_overlap`), not at load. A decode-only driver must call `vae.set_decode_tile_overlap(32)` to be as served; the crc32 02a7562c of the `served` arm proves it.
+- Float output on blx04 (one host): strips stitch with a float readback, cross-fade in time in float on the host (no yuv kernel, no truncation, no uint8 join).
+- Job 1 files (this folder): run1546.sh (copy of run1513.sh, names changed, label O = the load of 1513's arm O), drive_t1546.py (no clip rendered; arms in the rule's order, each decoded twice), chain1546.sh (chain_job, at most 2 jobs), blx04-submit.sh (the template). Output /home/smarton/fasth3/data/t1546/out/O: `<arm>.yuv` or `<arm>.f32.npy`, `<arm>.json`, arms.jsonl, run.log.
+- Next: write the driver and chain, `run1546.sh O check <arms>`, the T1546_COLLECT=1 collect, device-lint, box health, `ttp detach chain1546 --idle-ok "waits on the blx04 broker"`, then hand off waiting. After the job: post1546.sh (encodes, host splits, table1546.py, difference videos, crops) into /home/smarton/fasth3/private/mystic-ref/decode/.
