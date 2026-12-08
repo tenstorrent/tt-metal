@@ -208,6 +208,18 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
 
 ## Rules (the wrapper enforces the ones it can)
 
+**Only `bh_wan_machines` (task 1516, the coordinator's decision of 06:18 PST 2026-12-08).** FastH3 submits exabox
+jobs only to partition `bh_wan_machines`, on its eight nodes `bh-glx-120-b0{2,3,4,5}u{02,08}` (`FH_OURS` in
+`remote/fh-lib.sh`), and only while `sinfo -p bh_wan_machines -N` lists the node. `fh_guard` in `remote/fh-lib.sh`
+checks it; `submit.sh`, `remote/fh-submit.sh` (the only `sbatch` caller) and `remote/fh-move.sh` end with one
+`[fh-guard] refused: ...` line and exit 75 for any other partition or node, before any `sbatch` or `scontrol`.
+`fh-submit.sh --guard [--node N]` runs the check alone; `test_guard_part.sh` proves it against stubs. The lane on
+bh-glx-110-a09u20 (`bh_110a_sc16`, jobs 263449 and 263726 of task 1451) is withdrawn and no row from it counts.
+The a-hosts `bh-glx-120-a0{6,7,8,9}u{02,08}` are in `bh_rev_c_sp4_A2A9` since 12-08 and are not ours until the
+coordinator adds them to `FH_OURS`. The partition preempts by cancelling (`PreemptMode=CANCEL`): a job whose
+order says to displace nobody names a node that `sinfo` shows idle at submit time. Where older text below names
+`FH_FALLBACK`, `FH_STAGED_PART`, a fallback node or another partition, this rule wins.
+
 - Only through `tt-project/exabox/submit.sh`: every job is one self-ending `sbatch` job on one whole node.
   No `salloc`, no interactive `srun`, nothing device-related on the login node.
 - Every job is queued with plain `sbatch` as soon as it is ready, and Slurm decides when it starts. There is
@@ -264,8 +276,8 @@ behind it. On 11-27 between 01:35 and 03:16 PST six trees were built with the bu
   `remote/fh-lib.sh`, checked by `test_allones.sh`; exit 32: too little memory) and the run then moves to the
   next candidate (at most 2 more nodes per run).
 - Never a node that is drained, down, reserved, in maintenance or held for others; never `scontrol update`,
-  a reservation flag or another user's job. Partition `bh_wan_machines` first, then the fallback nodes in
-  other partitions (`FH_FALLBACK`); never `bh_sc36_2`. A node whose last CI health job
+  a reservation flag or another user's job. Only partition `bh_wan_machines`, only its eight nodes
+  (`FH_OURS`); no fallback node in another partition (task 1516, 2026-12-08). A node whose last CI health job
   (`fabric-health-<node>`, user `ci-provisioner`) did not pass is skipped.
 - The cluster runs a health check when a job starts on a node (Slurm prolog). If it fails, the cluster drains
   the node and requeues the job. The run's driver then cancels our pending job, logs the node in
@@ -506,6 +518,9 @@ A drained node is never resumed by us; a keep-off node leaves `FH_KEEP_OFF` only
 repaired it and the cluster's own health check passes again.
 
 ### Fallback nodes in other partitions (read 23:07 PST 2026-11-26)
+
+**Withdrawn on 2026-12-08 (task 1516): no FastH3 job goes to another partition. `FH_FALLBACK` is empty and
+`fh_guard` refuses every node below with exit 75. The text and table of this section are history.**
 
 `--node auto` (the default) goes through the four candidates above first, then the fallback nodes below in this
 order. It takes the first idle one that passes every check (state, health record, memory); when none is idle
