@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 18 are used.
+      # workflow_dispatch allows at most 25 inputs; 17 are used.
       kimi_k3:
         type: boolean
         default: false
@@ -22,10 +22,11 @@ on:
         type: boolean
         default: false
         description: "K3 > k3_accuracy_suite"
-      k3_prefill_runner_24l:
-        type: boolean
-        default: false
-        description: "K3 > k3_prefill_runner_24l"
+      # TODO: turn on once data is on weka (the axis-0 Kimi-K3 weight cache)
+      # k3_prefill_runner_24l:
+      #   type: boolean
+      #   default: false
+      #   description: "K3 > k3_prefill_runner_24l"
       k31_runner:
         type: boolean
         default: false
