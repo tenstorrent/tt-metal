@@ -20,7 +20,6 @@
 #include <set>
 #include <vector>
 
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -31,6 +30,7 @@
 #include "kernels/fused_recurrent_gdn_cb.hpp"
 #include "kernels/fused_recurrent_gdn_units.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
@@ -188,12 +188,14 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
         "fused_recurrent_gated_delta_rule: the CBs take {} B, and the plan the op's pick uses counts {} B",
         cb_bytes,
         cb::unit_l1_bytes(Kt, Vs, state_S_nbuf, out_bf16, any_bf16, blk_page_bytes));
+    // What the device has for CBs now (the outputs are allocated already): the bound the op's pick used.
+    const uint64_t l1_for_cbs = ttnn::operations::core::available_program_l1_capacity(device);
     TT_FATAL(
-        cb_bytes <= tt::tt_metal::hal::get_max_worker_l1_unreserved_size(),
+        cb_bytes <= l1_for_cbs,
         "fused_recurrent_gated_delta_rule: one unit's buffers take {} B of L1 and a core has {} B: K {} with V / "
         "num_slices {} is too large",
         cb_bytes,
-        tt::tt_metal::hal::get_max_worker_l1_unreserved_size(),
+        l1_for_cbs,
         attrs.key_dim,
         attrs.val_dim / NV);
 
