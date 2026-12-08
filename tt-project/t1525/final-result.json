@@ -1,0 +1,248 @@
+{
+ "status": "done",
+ "outcome": "kept",
+ "no_push": "renders, measures and notes only; no code change",
+ "conclusion": "by RULE-1509, do Flash's speed defaults make the background swim on text requests: not decided. Swim ratio S against O beside O2 against O: seed 43 1.009 beside 1.163; seed 44 0.926 beside 0.979; seed 45 2.270 beside 4.401 (no gap); VBench background reads S lower than both dense renders at seeds 43 and 44 (S-O -0.0547 and -0.0286 beside O2-O -0.0179 and +0.0153), so one measure misses and the other does not.",
+ "summary": "Verdict by RULE-1509 as written: NOT DECIDED on the export and the lossless reading. The swim ratio shows no gap at any seed (S/O 1.009, 0.926, 2.270 beside O2/O 1.163, 0.979, 4.401), and the pair videos and stills show a rigid wall in every arm, but VBench background reads S below both dense renders at seeds 43 and 44 (-0.0547 and -0.0286 against O2-O of -0.0179 and +0.0153). 8 of 9 VBench rows are scored; S at seed 45 is not, because the scoring route went off (message id 4245), and it cannot change the verdict: the table now prints that. Sulphur was told to keep the off keys (note 79cde9a7022a4abd); the proposal with the pairs, the cost (about 7.5 s per clip) and what would decide it is PROPOSAL.md in the pairs folder; no fourth device job was run (not a clear miss by the rule). The missing row and the term split are a `continue:` follow-up that starts model-free once `fasth3-score-bean up` passes; the detached `vb1525` job of run 5801 is left for the daemon to stop, the coordinator's updates were acked in notes, and no `ttp notify` was sent (the chat message carries the answer).",
+ "message": "Flash speed defaults on text requests (task #1525): by RULE-1509 the verdict is NOT DECIDED. The two measures disagree, and what I see in the clips sides with the one that shows no swim.\n\nS = speed defaults on, O = every speed default off, O2 = a second render with them off. Same start noise per seed; 10 s 1344x768, 6 forwards, a brick wall with posters under a slow sideways pan.\n\n- Swim ratio, S against O beside O2 against O: seed 43 1.009 beside 1.163; seed 44 0.926 beside 0.979; seed 45 2.270 beside 4.401. No gap: the speed defaults are no further from O than a second render of O is. Seed 45's high numbers are the tool slipping by one brick on the repeating wall in 1 of 58 frame pairs (S) and 4 to 5 (O2); read frame by frame they are 0.99 and 0.94.\n- VBench background, S minus O beside O2 minus O: seed 43 -0.0547 beside -0.0179; seed 44 -0.0286 beside +0.0153; seed 45 not scored beside -0.0083. S reads lower than both dense renders at seeds 43 and 44.\n- The look: in all six pair videos and their stills the wall is sharp and rigid in every arm, the difference panels show the same pattern left and right, no seams. The three arms of a seed are three different pictures of the same prompt from frame 0 on (other posters, letters, doors). The pan is the same length in the three arms (2.3% apart at most), so a longer pan does not explain the lower VBench score.\n\nS at seed 45 has no VBench row: the scoring hosts were withdrawn (message id 4245) before it ran. Whatever it reads, the verdict stays NOT DECIDED.\n\nSeconds per clip on the device: S 14.28, 14.12, 14.10; O 21.71, 21.53, 21.70. Keeping the defaults off costs about 7.5 s on each 10 s Flash text clip.\n\nSulphur was told to keep sending the off keys on Flash text requests: MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 MINIMAX_H3_ADALN_PRECOMPUTE=0 H3_VAE_DECODER_MM_FIDELITY=hifi4 MINIMAX_H3_PROMPT_REUSE=0\n\nWhat would decide it: split VBench's background score into its two terms for the nine clips (each frame against the one before; each frame against the first), on a scoring host once one is back. If S's gap sits only in the against-the-first term, it is the different picture, not swim. If it sits in the frame-to-frame term, it is a real miss, and one blx04 job with each speed default on alone at seeds 43 and 44 then names the default. My pick: the split and the missing row as soon as a scoring host is back, the per-default job only if the split reads a miss. That is queued as a follow-up that waits on the scoring route.\n\nTable: /home/smarton/fasth3/data/t1525/post-sc1/TABLE.txt\nPairs and the proposal: /home/smarton/fasth3/private/flash/background-text/ (PROPOSAL.md, six pair videos, stills/)\nblx04 broker jobs: 182 (pilot), 189, 198, 207.\n\nSide finding, not from the speed defaults: in all nine clips the pan steps twice as far once every 24 frames. It gets its own task.",
+ "cells": {
+  "scene-pilot": {
+   "job": 182,
+   "row": "O seed 43 rendered; scene accepted: still, textured brick wall under a slow pan"
+  },
+  "swim-s43": {
+   "S_over_O": 1.009,
+   "O2_over_O": 1.163,
+   "lossless": [
+    1.005,
+    1.179
+   ]
+  },
+  "swim-s44": {
+   "S_over_O": 0.926,
+   "O2_over_O": 0.979,
+   "lossless": [
+    0.977,
+    1.0
+   ]
+  },
+  "swim-s45": {
+   "S_over_O": 2.27,
+   "O2_over_O": 4.401,
+   "lossless": [
+    2.248,
+    4.564
+   ],
+   "frame_by_frame": [
+    0.988,
+    0.939
+   ]
+  },
+  "vbench-background": {
+   "valid": false,
+   "why": "8 of 9 rows scored; S seed 45 not scored: the scoring route is off (message id 4245); in the continue follow-up",
+   "dS": {
+    "43": -0.0547,
+    "44": -0.0286
+   },
+   "d2": {
+    "43": -0.0179,
+    "44": 0.0153,
+    "45": -0.0083
+   }
+  },
+  "sulphur-note": {
+   "note": "79cde9a7022a4abd",
+   "row": "keep sending the off keys on Flash text requests; rows and keys quoted"
+  }
+ },
+ "artifacts": [
+  "/home/smarton/fasth3/private/flash/background-text/",
+  "/home/smarton/fasth3/private/flash/background-text/TABLE.txt",
+  "/home/smarton/fasth3/data/t1525/post-sc1/TABLE.txt",
+  "/home/smarton/fasth3/data/t1525/post-sc1/BG.txt",
+  "/home/smarton/fasth3/data/t1525/post-sc1/BG-yplane.txt",
+  "/home/smarton/fasth3/data/t1525/post-sc1/SAME.txt",
+  "/home/smarton/fasth3/data/t1525/post-sc1/check/flow.json",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1525/NOTES.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1525/RULE-1509.txt",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1525/SCENE-1525.txt",
+  "/home/smarton/fasth3/private/flash/background-text/PROPOSAL.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1525/table1525.py",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1525/TABLE-HEAD.txt"
+ ],
+ "metrics": {
+  "swim_ratio_S_over_O_export": {
+   "43": 1.009,
+   "44": 0.926,
+   "45": 2.27
+  },
+  "swim_ratio_O2_over_O_export": {
+   "43": 1.163,
+   "44": 0.979,
+   "45": 4.401
+  },
+  "swim_ratio_S_over_O_lossless": {
+   "43": 1.005,
+   "44": 0.977,
+   "45": 2.248
+  },
+  "swim_ratio_O2_over_O_lossless": {
+   "43": 1.179,
+   "44": 1.0,
+   "45": 4.564
+  },
+  "frame_by_frame_S_over_O": {
+   "43": 1.0,
+   "44": 0.892,
+   "45": 0.988
+  },
+  "frame_by_frame_O2_over_O": {
+   "43": 1.022,
+   "44": 0.899,
+   "45": 0.939
+  },
+  "seconds_per_clip_S": [
+   14.28,
+   14.12,
+   14.1
+  ],
+  "seconds_per_clip_O": [
+   21.71,
+   21.53,
+   21.7
+  ],
+  "seconds_per_clip_O2": [
+   23.94,
+   24.0,
+   24.03
+  ],
+  "broker_jobs_blx04": [
+   182,
+   189,
+   198,
+   207
+  ],
+  "device_jobs_beyond_pilot": 3,
+  "vbench_rows_scored": 8,
+  "vbench_background": {
+   "43": {
+    "O": 0.8859,
+    "O2": 0.868,
+    "S": 0.8312
+   },
+   "44": {
+    "O": 0.9023,
+    "O2": 0.9176,
+    "S": 0.8737
+   },
+   "45": {
+    "O": 0.8934,
+    "O2": 0.8851,
+    "S": null
+   }
+  },
+  "vbench_subject": {
+   "43": {
+    "O": 0.9067,
+    "O2": 0.9095,
+    "S": 0.906
+   },
+   "44": {
+    "O": 0.8941,
+    "O2": 0.8997,
+    "S": 0.8746
+   },
+   "45": {
+    "O": 0.8743,
+    "O2": 0.8854,
+    "S": null
+   }
+  },
+  "vbench_imaging": {
+   "43": {
+    "O": 0.7743,
+    "O2": 0.7828,
+    "S": 0.7768
+   },
+   "44": {
+    "O": 0.7776,
+    "O2": 0.7864,
+    "S": 0.7818
+   },
+   "45": {
+    "O": 0.7886,
+    "O2": 0.7922,
+    "S": null
+   }
+  },
+  "background_S_minus_O": {
+   "43": -0.0547,
+   "44": -0.0286,
+   "45": null
+  },
+  "background_O2_minus_O": {
+   "43": -0.0179,
+   "44": 0.0153,
+   "45": -0.0083
+  },
+  "pan_length_S_over_O": {
+   "43": 1.015,
+   "44": 0.997,
+   "45": 1.023
+  },
+  "pan_length_O2_over_O": {
+   "43": 1.009,
+   "44": 0.994,
+   "45": 1.008
+  },
+  "seconds_per_clip_defaults_off_cost": 7.5,
+  "verdict_rule_1509": "NOT DECIDED"
+ },
+ "tried": [
+  {
+   "title": "swim ratio by RULE-1509 on the mp4 export and on the lossless luma",
+   "outcome": "kept",
+   "result": "cause leg fails at all 3 seeds on both readings"
+  },
+  {
+   "title": "frame-by-frame flow reading (flow1525.py) as a second look at seed 45",
+   "outcome": "kept",
+   "result": "S/O 0.99, O2/O 0.94 at seed 45: the 12-frame reading's 2.27 and 4.40 come from 1 and 4-5 of 58 pairs"
+  },
+  {
+   "title": "VBench background rows through fasth3-score",
+   "outcome": "kept",
+   "result": "8 of 9 rows; S below both dense renders at seeds 43 and 44; S seed 45 not scored (route off, message id 4245)"
+  },
+  {
+   "title": "pan length per arm from the fitted camera path, as the reason for S's lower VBench background",
+   "outcome": "rejected",
+   "result": "S/O 1.015, 0.997, 1.023; O2/O 1.009, 0.994, 1.008: the pan is the same length"
+  },
+  {
+   "title": "fourth device job, each speed default on alone",
+   "outcome": "shelved",
+   "result": "not run: the rule's verdict is not a clear miss, and the read that would call for it needs the scoring route"
+  }
+ ],
+ "context_gaps": [
+  "RULE-1509 has no line for a verdict that is already fixed while a background row is missing; table1525.py now prints it, the rule file is untouched",
+  "splitting VBench's background score into its two terms needs a script in the VBench environment; fasth3-score --py runs only under the --blx04 switch, which a worker may not pass on its own"
+ ],
+ "followups": [
+  {
+   "title": "continue: task #1525's missing VBench row (S, seed 45) and the split of the VBench background score that would decide it",
+   "spec": "Goal: finish what task #1525 left open on whether HyperFlow Flash's speed defaults make the background swim on text requests: the one missing VBench row (S, seed 45) and the read that would turn its verdict NOT DECIDED into a yes or a no. Order: message id 3774, the user's words (verbatim): 'get hyperflow flash in. verify quality as you have been. and speed of course.' Background rule, message id 1532, the user's words (verbatim): 'A speed gain that makes the background swim does not ship.'\ncells: vbench-background, term-split, sulphur-note\nState (task #1525, run 5869, 18:30 EST 12-08): verdict by RULE-1509 (tt-project/t1525/RULE-1509.txt, sha256 begins 71986e74, never rewritten) is NOT DECIDED on both readings. Swim ratio S/O beside O2/O: 1.009 beside 1.163, 0.926 beside 0.979, 2.270 beside 4.401 (seeds 43, 44, 45): no gap. VBench background S-O beside O2-O: -0.0547 beside -0.0179, -0.0286 beside +0.0153, not scored beside -0.0083. The clips show no swim and no seams; the arms of a seed are different pictures from frame 0; the pan is the same length in the arms of a seed. 8 of 9 VBench rows are scored; the log of the missing one is the 0-byte file /home/smarton/fasth3/data/t1525/post-sc1/vb/flashS-sc1s-n243-f6-t-s45.log. Everything is in tt-project/t1525/ (NOTES.md first), /home/smarton/fasth3/data/t1525/post-sc1/TABLE.txt and /home/smarton/fasth3/private/flash/background-text/ (PROPOSAL.md).\nSteps:\n1. Scoring goes only through tt-project/harness/bin/fasth3-score with no route option (never --bean or --blx04 on your own, never on blx04, nothing on yyz2-d26u02 or yyz2-d35u08: their owner asked for every workload there to stop, message id 4245). Run `tt-project/t1525/vb1525.sh` (detached with `ttp detach ... --idle-ok \"waits on the scoring host\"`): it scores the rows still missing and rebuilds TABLE.txt in both folders. Exit 75: hand off waiting on `tt-project/harness/bin/fasth3-score-bean up`.\n2. Term split. Before any number, write a rule file beside RULE-1509.txt (hash it in NOTES.md) that says how the split is read: VBench's background score is the mean of two CLIP similarities per frame, against the frame before and against the first frame; per seed, take S-O and O2-O of each term; S's gap beyond O2's (margin 0.004, as in RULE-1509) only in the against-the-first term reads 'different picture, not swim'; a gap in the frame-to-frame term reads 'a real miss'. Then compute both terms for the nine raw clips of /home/smarton/fasth3/data/t1525/post-sc1/clips/ with a script in the VBench environment on the scoring host. `fasth3-score --py` runs today only under the --blx04 switch, which only a spec of the coordinator may name: if no route runs the script, say so in the hand-off and ask the coordinator for the line; do not pass the switch on your own.\n3. Only if step 2 reads a real miss: one preemptable blx04 broker job (device-lint first, at most 600 s, never 1200, never on a box serving users) at land head 297e7379abb5 with each speed default on alone over O at seeds 43 and 44, same noise, scored the same way, to name the default. Job scripts and env files of task #1525 are in tt-project/t1525/. No sulphur-variant clip is rendered or read.\n4. Update TABLE.txt and PROPOSAL.md. A number is quoted only after the difference videos and stills show the same thing. If the split reads 'different picture, not swim' at seeds 43 and 44 and the swim ratio still shows no gap, write that as a proposal for the user to drop the off keys on Flash text requests (never as a landing or a note that it is ready: RULE-1509's own verdict stays NOT DECIDED as written, message id 1701). On a real miss: sulphur keeps the off keys; name the default. Either way send sulphur one `ttp note --to sulphur` with the rows and what it should send. The off keys: MINIMAX_H3_AGMM_MODE=accurate MINIMAX_H3_QKV_MM_FIDELITY=hifi4 MINIMAX_H3_FF_UP_MM_FIDELITY=hifi4 MINIMAX_H3_SDPA_MM_FIDELITY=hifi4 MINIMAX_H3_STEP_CACHE=0 MINIMAX_H3_ADALN_PRECOMPUTE=0 H3_VAE_DECODER_MM_FIDELITY=hifi4 MINIMAX_H3_PROMPT_REUSE=0\nNo code change: a pipeline cause becomes a `continue:` follow-up. Commit tracked tt-project/ files with tp-commit. Times for the user in EST.\ngap: clip time against the target (3.7 s for the 10 s clip): S 14.1 to 14.3 s, O 21.5 to 21.7 s on a Flash text clip (measured, blx04 jobs 198, 182, 207); the open cut here is the speed defaults on text requests, about 7.5 s per clip, measured; the gap left with it is about 10.5 s.\nReply to the chat with the verdict of the split, the per-seed rows, the paths and what sulphur was told.",
+   "start_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-score-bean up"
+  },
+  {
+   "title": "continue: Flash text clips: the pan steps twice as far once every 24 frames in every arm; find where the frame is lost",
+   "spec": "Task #1525 found, in all nine of its Flash text clips (10 s 1344x768, 243 frames, brick wall under a slow sideways pan; arms O dense, S speed defaults on, O2 second dense; seeds 43, 44, 45), that the camera step doubles once every 24 frames, at frames 52, 76, 100, 124, 148, 172, 196, 220 (2.0-2.3 times the median step; e.g. seed 45 O, frame 195 to 196: 20 px against 9-10). Two methods agree (tt-project/t1525/camcheck1525.py phase correlation, tt-project/t1525/step1525.py template match, scores 0.98-0.997) and a strip still shows it (/home/smarton/fasth3/private/flash/background-text/stills/step-O45-f192-199.jpg). It is in the dense arms too, so not from the speed defaults. Not known: the cause (a frame dropped each second as in a 25 to 24 frames-a-second conversion, the decode's chunk joins, or the model itself) and whether HyperFlow, LightX2V or the authors' code show it. Steps, read-only first: (1) run step1525.py on the lossless frames /home/smarton/fasth3/data/t1525/out/<label>/frames/*.yuv against the mp4 export to rule the export out; (2) read the pipeline for the frame count and rate of a 10 s Flash clip (latent frames to decoded frames, any resample to 24 fps); (3) run the same check on existing HyperFlow and LightX2V pan clips and on the authors' CPU reference clip if one with a pan exists; (4) name the stage; a code fix is its own task with CPU tests, device tests and a review. No device job is needed for steps 1-3."
+  },
+  {
+   "title": "bgstab.py: the 12-frame flow slips by one period on a repeating texture; add a median-of-pairs line and a frame-by-frame reading",
+   "spec": "In task #1525 the swim_mean of tt-project/t990/bgstab.py at seed 45 read 2.27 (S against O) and 4.40 (O2 against O) because 1 and 4-5 of the 58 frame pairs (12 frames apart, camera step 115-125 px) slipped by one brick on the wall (bands along the brick rows in /home/smarton/fasth3/data/t1525/post-sc1/bgviz-y/s45-O2vO.swim.jpg), while the median of the pairs read 1.05 and 0.90 and a frame-by-frame reading (tt-project/t1525/flow1525.py) 0.99 and 0.94. Add to bgstab.py's row, beside the fields rules already use and without changing them: the median of the per-pair swim, the count of pairs over 1 px, and an optional stride-1 reading (flow1525.py's method). Rules written so far keep their fields; a new rule may name the new ones before its clips exist. CPU only; test on the nine t1525 clips that the existing fields stay byte-equal."
+  }
+ ]
+}

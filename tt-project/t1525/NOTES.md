@@ -199,3 +199,24 @@ Written and sent:
 Exact next step (a follow-up, not this run): once `tt-project/harness/bin/fasth3-score-bean up` exits 0, run
 `tt-project/t1525/vb1525.sh` (it scores only the missing row and rebuilds TABLE.txt in both folders). Then the
 term split of VBench background named in PROPOSAL.md, and the per-default job only if that split reads a real miss.
+
+### 18:40 EST (run 5869): the done hand-off was refused; the task waits on the scoring route and finishes model-free
+
+- The runtime's cell check refused a `done` hand-off while the cell `vbench-background` has one of nine rows
+  missing (S, seed 45), even though that row cannot change the verdict. `cells_unrunnable` would be false (a run can
+  produce the row), so the task hands off `waiting` instead, as the coordinator's update of 18:10 EST says.
+- The detached retry job `vb1525` of run 5801 was stopped at 18:35 EST with `ttp detach --stop` (it called
+  fasth3-score every 5 min while the route is off).
+- Wait: `retry_when` is `tt-project/harness/bin/fasth3-score-bean up` (exit 75 while the route is off).
+- `on_pass_cmd`: `tt-project/t1525/fin1525.sh`. Model-free, from the project root: (1) `vb1525.sh` scores the missing
+  row through fasth3-score with no route option and rebuilds TABLE.txt in both folders; (2) `fin1525.py` checks the
+  row is there and both VERDICT lines still read NOT DECIDED, patches the table head's sentence on the missing row
+  and PROPOSAL.md (always from the copy `post-sc1/PROPOSAL.pre-s45.md` it makes on its first run), and writes the
+  done hand-off to `$TTP_RESULT` from `final-result.json` (the refused done hand-off) with the row filled in and the
+  term-split follow-up. Tested on a copy with a made-up row (0.8500 and 0.8900): the hand-off passes the runtime's
+  `hook.handoff_problem` with the six cells, and `onpassdry.check` says ok.
+- If a model run is woken instead (the script exited non-zero or timed out at 600 s): read the tail it was given.
+  Exit 75: the route went off again; hand off `waiting` on the same check with the same `on_pass_cmd`. Exit 3:
+  fin1525.py's line says which check failed (a verdict other than NOT DECIDED needs a new read of the table and a
+  new message, by RULE-1509 as written). A timeout: run `tt-project/t1525/vb1525.sh` detached (it resumes), then
+  `python3 tt-project/t1525/fin1525.py $TTP_RUN_DIR/result.json`, read the result and hand off.
