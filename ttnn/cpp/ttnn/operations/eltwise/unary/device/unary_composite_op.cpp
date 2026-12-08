@@ -30,11 +30,36 @@
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/tensor/storage.hpp"
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include "ttnn/operations/reduction/generic/device/reduce_op.hpp"
 #include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
 namespace ttnn::detail {
 
 namespace {
+
+// t as another dtype of the same size, without running a program: FLOAT32 and UINT32, or BFLOAT16 and UINT16,
+// tiles hold the same bytes in the same pages, so the view shares t's buffer, the way
+// ttnn::unchecked_reinterpret_layout shares it for another layout. ttnn::bitcast instead runs a program that copies
+// the tile.
+Tensor _view_as(const Tensor& t, DataType dtype) {
+    const auto& layout = t.tensor_spec().tensor_layout();
+    const tt::tt_metal::TensorSpec spec(
+        t.logical_shape(), tt::tt_metal::TensorLayout(dtype, layout.get_page_config(), layout.get_memory_config()));
+    const auto& buffer = t.device_storage().get_mesh_buffer();
+    TT_FATAL(
+        spec.compute_page_size_bytes() == buffer.page_size(),
+        "Viewing a {} tensor as {} would change its page size from {} to {} bytes",
+        t.dtype(),
+        dtype,
+        buffer.page_size(),
+        spec.compute_page_size_bytes());
+    auto view = tt::tt_metal::distributed::MeshBuffer::create(
+        buffer.global_config(), buffer.device_local_config(), buffer.device(), buffer.address());
+    return Tensor(DeviceStorage(
+        t.device_storage(),
+        tt::tt_metal::mesh_tensor_from_buffer_with_topology(std::move(*view), spec, t.tensor_topology())));
+}
 
 // d = y - mean(y) is scaled before squaring: d^2 underflows to zero below |d| = sqrt(FLT_MIN) =
 // 1.0842e-19, and the sum of squares saturates or overflows far below the largest representable
@@ -42,15 +67,12 @@ namespace {
 //
 // The scale s is a power of two within a factor of two of max|d|, read from the exponent bits of
 // max|d|, and at most 2^126. 1 / s is formed from the same bits, so d / s is exact. A constant
-// plane has no deviation and gets s = 1. The max is over the last two dimensions, whatever the
-// rank, and ttnn::max fills the tile padding with -inf first, so only logical elements set the
-// scale.
+// plane has no deviation: its s is 0 and its 1 / s is 2^127, and every d / s there is 0. The max is
+// over the last two dimensions, whatever the rank, and ttnn::max fills the tile padding with -inf
+// first, so only logical elements set the scale.
 //
-// The scale is FLOAT32 for a FLOAT32 input and bfloat16 for any other. A bfloat8_b tile shares one
-// exponent across each 16 values of a row, so on these [..., 1, 1] tensors the tile padding next to
-// the one real value can flush it to 0: the where below writes 1.0 there, which turns a bfloat8_b
-// max below about 2^-7 into 0. So the max goes to bfloat16 before the where, and the scale stays
-// bfloat16.
+// The scale is FLOAT32 for a FLOAT32 input and bfloat16 for any other: its exponent is read from
+// each value's own bits, and bfloat8_b shares one exponent across each 16 values of a tile row.
 //
 // Returns the bits of s: UINT32 for FLOAT32 and UINT16 for bfloat16.
 Tensor _deviation_scale_bits(const Tensor& abs_deviation, const std::optional<MemoryConfig>& output_mem_config) {
@@ -59,16 +81,13 @@ Tensor _deviation_scale_bits(const Tensor& abs_deviation, const std::optional<Me
     if (m.dtype() != DataType::FLOAT32 && m.dtype() != DataType::BFLOAT16) {
         m = ttnn::typecast(m, DataType::BFLOAT16, output_mem_config);
     }
-    m = ttnn::where(m, m, 1.0f, output_mem_config);
     // From max|d| = 2^127 up, s = 2^127 would put 1 / s below FLT_MIN, and _reciprocal_from_bits would give 0, so every
     // d / s, and the result, would be 0. Capped at 2^126, 1 / s stays a normal float and every |d| / s is below 4.
     m = ttnn::minimum(m, 0x1p126f, std::nullopt, output_mem_config);
     const bool float32 = m.dtype() == DataType::FLOAT32;
     const int32_t exponent_bits = float32 ? 0x7F800000 : 0x7F80;
     return ttnn::bitwise_and(
-        ttnn::bitcast(m, float32 ? DataType::UINT32 : DataType::UINT16, output_mem_config),
-        exponent_bits,
-        output_mem_config);
+        _view_as(m, float32 ? DataType::UINT32 : DataType::UINT16), exponent_bits, output_mem_config);
 }
 
 DataType _float_dtype_of_bits(const Tensor& bits) {
@@ -76,21 +95,17 @@ DataType _float_dtype_of_bits(const Tensor& bits) {
 }
 
 // s from the bits that _deviation_scale_bits returns.
-Tensor _scale_from_bits(const Tensor& scale_bits, const std::optional<MemoryConfig>& output_mem_config) {
-    return ttnn::bitcast(scale_bits, _float_dtype_of_bits(scale_bits), output_mem_config);
-}
+Tensor _scale_from_bits(const Tensor& scale_bits) { return _view_as(scale_bits, _float_dtype_of_bits(scale_bits)); }
 
 // 1 / s from the bits of s, exactly. For s = 2^k the biased exponent of 2^-k is 254 minus that of
 // 2^k, so bits(1 / s) = 0x7F000000 - bits(s) in FLOAT32 and 0x7F00 - bits(s) in bfloat16. That
-// holds while 2^-k is a normal float, which the cap of s at 2^126 keeps. The reciprocal op is not
-// exact there: in ttsim's Blackhole model its FLOAT32 result for 2^k is 2^-k * (1 - 2^-8) for
-// k = 119 to 125, and 0 from k = 126.
+// holds while 2^-k is a normal float, which the cap of s at 2^126 keeps; s = 0 gives 2^127. The
+// reciprocal op is not exact there: in ttsim's Blackhole model its FLOAT32 result for 2^k is
+// 2^-k * (1 - 2^-8) for k = 119 to 125, and 0 from k = 126.
 Tensor _reciprocal_from_bits(const Tensor& scale_bits, const std::optional<MemoryConfig>& output_mem_config) {
     const uint32_t reciprocal_bits = scale_bits.dtype() == DataType::UINT32 ? 0x7F000000u : 0x7F00u;
-    return ttnn::bitcast(
-        ttnn::subtract(reciprocal_bits, scale_bits, std::nullopt, output_mem_config),
-        _float_dtype_of_bits(scale_bits),
-        output_mem_config);
+    return _view_as(
+        ttnn::subtract(reciprocal_bits, scale_bits, std::nullopt, output_mem_config), _float_dtype_of_bits(scale_bits));
 }
 
 // mean((d / scale)^2) over H x W, from |d|: every |d| / scale is below 2, or below 4 where the
@@ -119,8 +134,9 @@ Tensor _mean_of_squares(
 
 // ttnn::var and ttnn::std over H and W run as one program, but give each (N, C) plane to a single core, and they
 // square the deviation unscaled (#55159). The composite below spreads a plane over the grid and rescales the deviation
-// before squaring it: var_hw takes 17 programs and std_hw 16 (six more when H or W is not a multiple of 32, since each
-// ttnn::mean and the ttnn::max then also copy their input and fill its tile padding), and they read the input twice
+// before squaring it: var_hw takes 13 programs and std_hw 12 (one more for bfloat8_b; when H or W is not a
+// multiple of 32, each ttnn::mean and the ttnn::max also copy their input and fill its tile padding, which
+// adds six programs, or twelve for bfloat8_b), and they read the input twice
 // and make five passes over an input-sized intermediate: two writes, the second in place, and three reads. The limits
 // were measured before the rescale, when the composite took five programs: the one program was faster for planes of at
 // most 64 tiles, and for larger planes from 10 planes up, on both an 8x8 Wormhole and a 120-core Blackhole. The
@@ -198,7 +214,8 @@ struct ScaledMeanSquaredDeviation {
     // mean((d / scale)^2) with d = y - mean(y). Below 4, since every |d| / scale is below 2, or below 16 where the
     // scale is capped at 2^126.
     Tensor mean_square;
-    // The scale of |d| from _deviation_scale_bits: a power of two within a factor of two of max|d|, but at most 2^126.
+    // The scale of |d| from _deviation_scale_bits: a power of two within a factor of two of max|d|, but at most 2^126,
+    // or 0 for a constant plane.
     Tensor scale;
 };
 
@@ -223,7 +240,7 @@ ScaledMeanSquaredDeviation _mean_squared_deviation_hw(const Tensor& y) {
         operations::unary::EltwiseUnaryWithParam{operations::unary::UnaryOpType::SQUARE}};
     Tensor scaled_square =
         ttnn::multiply_(abs_deviation, _reciprocal_from_bits(scale_bits, std::nullopt), square_of_scaled);
-    return {ttnn::mean(scaled_square, dims, true), _scale_from_bits(scale_bits, std::nullopt)};
+    return {ttnn::mean(scaled_square, dims, true), _scale_from_bits(scale_bits)};
 }
 
 std::vector<Tensor> split_tensor_for_glu(
