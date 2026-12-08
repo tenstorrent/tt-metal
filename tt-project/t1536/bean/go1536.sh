@@ -36,7 +36,7 @@ deadline() {  # $1 file, $2 seconds, $3 what
   if [ "$(date +%s)" -ge "$(head -c 20 "$1")" ]; then echo "$3" > "$M/DEADLINE"; say "DEADLINE: $3"; exit 3; fi
 }
 look() {  # $1 alias: one read-only look at the host (look1536.sh)
-  timeout 90 $SSH "$1" bash -s < "$R/tt-project/t1536/bean/look1536.sh"
+  timeout "${LOOK_S:-90}" $SSH "$1" bash -s < "$R/tt-project/t1536/bean/look1536.sh"
 }
 claimed() {  # $1 alias: 0 when another task's chain here has taken this host (its host marker with no end marker beside it); the reason is left in $why
   local a=$1 f t
@@ -65,6 +65,7 @@ free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $w
   return 0
 }
 if [ "${1:-}" = --probe ]; then  # the task's wake check (coordinator update of 18:26 EST 12-08): one look at each host, starts nothing
+  LOOK_S=25  # the whole check stays under a minute when a host hangs
   for a in $CAND; do free "$a" && { echo "task 1536: $a reads free now: relaunch the chain to stage the render there"; exit 0; }; echo "$why" > "$D/go1536.probe.$a"; done
   echo "task 1536: waits for yyz2-c31u02 or yyz2-d30u08 to read free (Quad's row, memory, disk, no other task's render or claim)"; exit 1
 fi
