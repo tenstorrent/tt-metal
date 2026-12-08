@@ -43,7 +43,9 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be), se
   [ $b != yyz2-d26u02 ] || [ -e /home/smarton/fasth3/data/t1437/state/FINAL ] || { echo "task 1437 has not ended there"; return; }
   ROWOK=1
   timeout 60 "$TTP" occupancy $b --step test > "$D/occ-$b.txt" 2>&1 || { echo "ttp occupancy --step test: $(tail -n 1 "$D/occ-$b.txt" | cut -c1-200)"; return; }
-  timeout 30 "$TTP" lock --probe $b > /dev/null 2>&1 || { echo "the box's lock is held or could not be read"; return; }
+  # a shared probe: since 12-08 the box is a shared CPU host and our scoring and checks hold its lock in shared mode
+  # nearly all the time; an exclusive holder or a pause still refuses the start
+  timeout 30 "$TTP" lock --probe --shared $b > /dev/null 2>&1 || { echo "the box's lock is held exclusively, paused or could not be read"; return; }
   look=$(look_at $b); lrc=$?
   [ $lrc = 0 ] || { echo "the look failed (rc $lrc): $(echo "$look" | head -n 1 | cut -c1-200)"; return; }
   echo "$look" > "$D/look-$b.txt"

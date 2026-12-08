@@ -16,6 +16,10 @@
 #   info: broker validator ...(run_cluster_validation, fabric-check or the validator's build in tt-device-broker-stage)
 #   info: the user's other CPU work ... (a process, or one below a process, of /mnt/raid/smarton, cpu-spill-wrap.sh or
 #                              ttp-check: the harness' checks spilled from blx04, builds; 12-08: its pytest is no tray test)
+#                              also the wrapper of the harness' own `ttp detach --remote` (user smarton, it reads
+#                              /proc/$$/stat) and what runs below it, unless it names tt-smi, burnin or stress-ng:
+#                              12-08 06:22 PST such a wrapper of a spilled check, with pytest in its arguments, read
+#                              as a tray test sign and the render left after forward 1
 # An archive or copy tool (gzip, tar, rsync ...) on cpu alone is not a sign (12-07 10:39 PST: Quad's log archive).
 T=/mnt/raid/smarton/fasth3-t1469
 systemctl is-active --quiet tray-reliability.service 2> /dev/null && echo "quad soak: unit tray-reliability.service is active"
@@ -31,6 +35,7 @@ systemctl is-active --quiet tray-reliability.service 2> /dev/null && echo "quad 
       if (s ~ /ref14[0-9][0-9]\.py/) return "other FastH3 render"
       if (q != p && s ~ /tt_device_mcp\.server/) brk = 1
       if (s ~ /\/mnt\/raid\/smarton\/|cpu-spill-wrap\.sh|ttp-check/) usr = 1
+      if (us[q] == "smarton" && index(full[q], "/proc/$$/stat 2>/dev/null | cut -d") && full[q] !~ /tt-smi|burnin|stress-ng/) usr = 1
       q = pp[q]; d++
     }
     s = full[p] " " cw[p]
