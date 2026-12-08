@@ -597,3 +597,20 @@ Next steps, in order:
    from the template), tp-commit; device-lint; chain on the blx04 broker via ttp detach.
 4. Rows per the rule, ttp checks --target origin/ltx-rt, ponytail lane, ttp push, landed note, gap row,
    sulphur note (sulphur keeps the off keys on Flash text requests until task 1525 has swim rows).
+
+### Run 5708, state at 12:00 EST (5th compaction)
+- Land worktree `tt-project/worktrees/t1526-land` (branch `ttp/t1526-continue-flash-table-floor-for-the-15-s--land`, base bb3645e89ac9).
+- Review-notes commit R (follow-up 15770): Flash `_table_floor_rungs` returns () when `not self.bucket_denoise`; tests in
+  `test_flash_minimax_h3.py`: `_built_base_pipeline()` sets `bucket_denoise = True`, two lines in `test_only_flash_reads_...`,
+  new `test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fused_matmul` (38 lines). 33 pass on head;
+  2 ids of `test_only_flash_reads_...` fail with the base Flash file; 10 one-line mutations each fail the new test.
+  Not covered (needs a device): the forward call sites that hand the kwargs to the linears.
+- Cell change (text rung 109568, `FLASH_TEXT_RUNGS`, keyed by request kind): `scratch/cell-1526.patch` (made against
+  bb3645e89ac9; goes on top of R; `_own_rungs` must carry the `not pipeline.bucket_denoise` clause). Proven before:
+  35 pass on head, 2 fail with the base Flash file.
+- Block check: at rows 13696 (rung 109568) the swept table gives (4,6,16), (4,3,16), (6,8,8) with the floor on or off,
+  the same as the floor blocks at 111616: the rung needs no floor row.
+- blx04 is held for users until about 12:44 EST (coordinator 11:57 EST): CPU steps first, then waiting on
+  `tt-project/harness/bin/fasth3-blx04-users-first >/dev/null 2>&1 || exit 1`.
+- Next: commit R, re-apply the cell on R, commit; rig in `tt-project/t1526/` (copies of 1488's scripts); checks,
+  ponytail and push of R; device chain when the box is free.
