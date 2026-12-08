@@ -30,7 +30,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import INDEX_FILE, ML4Checkpoint
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
@@ -104,7 +104,7 @@ def test_expected_layer_shapes(layer, kv_a, kv_b, indexer, ffn):
     assert ("ffn_weights/gate_proj" in shapes) == (layer == 0)
 
 
-def test_owns_kv_follows_the_kv_sharing_schedule():
+def test_owns_kv_follows_the_kv_sharing_schedule(expect_error):
     """Layers 39, 43, ..., 71 read layer 35's KV and own no KV branch; their cache stems have no kv_a."""
     assert [i for i in range(72) if not ttMLA.owns_kv(CONFIG, i)] == list(range(39, 72, 4))
     names = ttMLA.weight_names(direct_q=True, owns_kv=False)
@@ -112,6 +112,12 @@ def test_owns_kv_follows_the_kv_sharing_schedule():
     assert ttMLA.weight_names(direct_q=True) == ["kv_a_layernorm", "kv_a_proj_with_mqa"] + names
     # A config without the schedule (every other model) owns every layer's KV.
     assert ttMLA.owns_kv(types.SimpleNamespace(), 39)
+    # The ML4 stems, every flag derived from the config: direct Q, SSMax on every layer, kv_a where the layer owns KV.
+    assert ttMLA.layer_weight_names(CONFIG, 39) == names + ["ssmax"]
+    assert ttMLA.layer_weight_names(CONFIG, 35) == ["kv_a_layernorm", "kv_a_proj_with_mqa"] + names + ["ssmax"]
+    # ssmax and owns_kv are keyword-only: a third positional flag must not reach either.
+    with expect_error(TypeError, "positional argument"):
+        ttMLA.weight_names(False, True, False)
 
 
 def test_mla_weights_names_the_indexer_k_norm_bias_as_ttindexer_does():
@@ -201,7 +207,7 @@ def mock_mesh():
 
 def _expected_stems(layer: int) -> set[str]:
     """Hand-written: what the 4x4 SP-axis-0 cache of a layer holds (cache stems, before ``_dtype_``)."""
-    mla = {"mla.q_proj", "mla.wkv_b1", "mla.wkv_b2", "mla.o_proj", "mla_repl.wkv_b1", "mla_repl.wkv_b2"}
+    mla = {"mla.q_proj", "mla.wkv_b1", "mla.wkv_b2", "mla.o_proj", "mla.ssmax", "mla_repl.wkv_b1", "mla_repl.wkv_b2"}
     if layer not in range(39, 72, 4):
         mla |= {"mla.kv_a_layernorm", "mla.kv_a_proj_with_mqa"}
     ffn = (
@@ -233,7 +239,7 @@ def test_routed_expert_slot_holds_the_block_expert(monkeypatch, mock_mesh, check
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import block_order_perm
 
     cache = _cache_path(monkeypatch)
-    epc = W.experts_per_chip(MistralLarge4Config, MESH_SHAPE)
+    epc = W.experts_per_chip(CONFIG, MESH_SHAPE)
     perm = block_order_perm(mock_mesh, epc, SP_AXIS)
     for proj, native in (("gate", "w1"), ("up", "w3"), ("down", "w2")):
         cached = ttnn.load_tensor(
@@ -261,11 +267,14 @@ def _per_chip(tensor) -> list[torch.Tensor]:
 
 
 # Per-chip shapes on the 4x4 mesh, TP 4 on axis 1, hand-written: q_proj and kv_a K-sharded (6144 / 4 = 1536 rows),
-# o_proj K-sharded (8192 / 4), wkv_b TP-sharded over the heads (64 / 4) and replicated (all 64).
+# o_proj K-sharded (8192 / 4), wkv_b TP-sharded over the heads (64 / 4) and replicated (all 64), the SSMax weight
+# N-sharded over the q columns (8192 / 4, or 12288 / 4 for a NoPE layer's padded q).
 def _mla_shapes(layer: int) -> dict[str, tuple]:
     nope = 128 if layer % 4 == 3 else 64
+    q_columns = 12288 if nope == 128 else 8192  # a NoPE layer's q is padded to 64 x 192 columns
     shapes = {
-        "q_proj": (1536, 12288 if nope == 128 else 8192),  # a NoPE layer's q is padded to 64 x 192 columns
+        "q_proj": (1536, q_columns),
+        "ssmax": (1, 1, 2, q_columns // 4),
         "wkv_b1": (1, 64, nope, 512),
         "wkv_b2": (1, 64, 512, 128),
         "o_proj": (2048, 6144),
@@ -362,7 +371,7 @@ def test_device_load_real_layers(monkeypatch, mesh_device, checkpoint):
             for name in cached:
                 assert all(torch.equal(a, b) for a, b in zip(_per_chip(cached[name]), _per_chip(direct[name]))), name
         else:
-            srcs = device_sources(mesh_device, layer, W.experts_per_chip(MistralLarge4Config, MESH_SHAPE), cache)
+            srcs = device_sources(mesh_device, layer, W.experts_per_chip(CONFIG, MESH_SHAPE), cache)
             assert len(srcs) == 8 * 3
             assert all(tuple(t.shape)[-2:] == (6144, 6144) and t.dtype == ttnn.bfloat4_b for t in srcs)
             for t in srcs:

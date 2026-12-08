@@ -14,21 +14,21 @@ the same stems as ``TtPrefillBlock.build_ttnn_cache`` and placed for the stage m
 them with the modules' own checks. What is cached is what the model's device path reads from a cache today:
 
     layer_{i}.attn_norm / ffn_norm            TtDistributedRmsNorm
-    layer_{i}.mla.*  (+ mla_repl.*)           ttMLA: q_proj, the KV branch when the layer owns its KV, wkv_b1/2, o_proj
+    layer_{i}.mla.*  (+ mla_repl.*)           ttMLA: q_proj, the KV branch when the layer owns its KV, wkv_b1/2,
+                                              o_proj, the SSMax weight (ttMLA.layer_weight_names)
     layer_{i}.ffn.*                           TtFfn, the dense layer 0
     layer_{i}.routed_expert.local_{le}_*      TtRoutedExpert at bfloat4_b, which the MoE block reads (moe_block_ffn)
 
 It differs from ``TtPrefillBlock.build_ttnn_cache`` in three ways, each because of what the model is:
 
 * ttMLA's weights are converted without ``ttMLA.check_supported``. That check refuses layers whose forward is not
-  implemented yet (SSMax, LeRoPE, the hidden-state indexer query, KV sharing); the weights it converts do not depend
-  on any of them.
+  implemented yet (the hidden-state indexer query, KV sharing); the weights it converts do not depend on them.
 * No TtMoe gate or shared-expert tensorbins: the MoE block takes the router and the shared expert from the checkpoint
   (``MistralLarge4Adapter.moe_block_nonrouted_weights``), as GLM-5.3's does, and the TtMoe gate cache needs a score
   correction bias this router does not have.
-* No indexer, SSMax or LeRoPE tensorbins: their device layout belongs to the items that implement them
-  (tt_metal_tracker-5nmd.2.9 and .2.8). Their host tensors are in the state dict, under ``TtIndexer``'s names where
-  it has one.
+* No indexer tensorbins: their device layout belongs to the item that implements the hidden-state indexer query
+  (tt_metal_tracker-5nmd.2.9). Their host tensors, with the indexer's SSMax, are in the state dict under
+  ``TtIndexer``'s names. LeRoPE has no per-layer weight (``ML4Checkpoint.lerope_alpha`` is model-level).
 """
 
 from __future__ import annotations
@@ -41,7 +41,6 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE, TtRoutedExpert
@@ -169,12 +168,12 @@ def check_layer_state_dict(state_dict: dict, hf_config, layer_idx: int, *, exper
         raise ValueError(f"layer {layer_idx} state dict does not match the config: " + "; ".join(problems))
 
 
-def experts_per_chip(model_cfg, mesh_shape) -> int:
+def experts_per_chip(hf_config, mesh_shape) -> int:
     """Routed experts each chip holds: the experts spread evenly over every chip of the stage mesh."""
     chips = int(mesh_shape[0]) * int(mesh_shape[1])
-    if model_cfg.NUM_ROUTED_EXPERTS % chips:
-        raise ValueError(f"{model_cfg.NUM_ROUTED_EXPERTS} routed experts do not divide over {chips} chips")
-    return model_cfg.NUM_ROUTED_EXPERTS // chips
+    if hf_config.n_routed_experts % chips:
+        raise ValueError(f"{hf_config.n_routed_experts} routed experts do not divide over {chips} chips")
+    return hf_config.n_routed_experts // chips
 
 
 def _mla_flags(hf_config, mesh_device, tp_axis: int) -> dict:
@@ -196,7 +195,6 @@ def build_layer_cache(
     mesh_device,
     hf_config,
     *,
-    model_cfg=MistralLarge4Config,
     sp_axis: int = 0,
 ) -> None:
     """Write the layer's tensorbins (see the module docstring) host-side, without touching device memory."""
@@ -223,7 +221,7 @@ def build_layer_cache(
         device=None,
         **_mla_flags(hf_config, mesh_device, tp_axis),
     )
-    if layer_idx < model_cfg.NUM_DENSE_LAYERS:
+    if layer_idx < hf_config.first_k_dense_replace:
         TtFfn.build_ttnn_cache(
             torch_weights=state_dict["ffn_weights"],
             mesh_device=mesh_device,
@@ -236,7 +234,7 @@ def build_layer_cache(
     else:
         TtRoutedExpert.build_ttnn_cache(
             state_dict["routed_expert_weights"],
-            experts_per_chip(model_cfg, tuple(mesh_device.shape)),
+            experts_per_chip(hf_config, tuple(mesh_device.shape)),
             mesh_device,
             ROUTED_EXPERT_WEIGHTS_DTYPE,
             cache_path,
@@ -245,9 +243,7 @@ def build_layer_cache(
         )
 
 
-def layer_cache_complete(
-    cache_path: Path, layer_idx: int, mesh_device, hf_config, *, model_cfg=MistralLarge4Config, sp_axis: int = 0
-) -> bool:
+def layer_cache_complete(cache_path: Path, layer_idx: int, mesh_device, hf_config, *, sp_axis: int = 0) -> bool:
     """Whether every tensorbin ``build_layer_cache`` writes for the layer is in ``cache_path``, from one listing."""
     cache_path = Path(cache_path)
     if not cache_path.is_dir():
@@ -261,11 +257,11 @@ def layer_cache_complete(
                 TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.{n}")
                 for n in ("attn_norm", "ffn_norm")
             )
-            and ttMLA.check_cache_complete(
-                cache_path,
-                f"{prefix}.mla",
-                direct_q=hf_config.q_lora_rank is None,
-                owns_kv=ttMLA.owns_kv(hf_config, layer_idx),
+            # Every stem the converter writes for this layer, its flags derived from the config (direct Q, owns_kv,
+            # SSMax), so this check cannot drift from what the converter writes.
+            and all(
+                pattern_exists(f"{prefix}.mla.{name}*.tensorbin", "MLA")
+                for name in ttMLA.layer_weight_names(hf_config, layer_idx)
             )
             # ttMLA.check_cache_complete looks for the TP-sharded wkv_b files only; the replicas are written beside them.
             and all(
@@ -275,11 +271,11 @@ def layer_cache_complete(
             )
             and (
                 TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn")
-                if layer_idx < model_cfg.NUM_DENSE_LAYERS
+                if layer_idx < hf_config.first_k_dense_replace
                 else TtRoutedExpert.check_cache_complete(
                     cache_path,
                     f"{prefix}.routed_expert",
-                    experts_per_chip(model_cfg, tuple(mesh_device.shape)),
+                    experts_per_chip(hf_config, tuple(mesh_device.shape)),
                     ROUTED_EXPERT_WEIGHTS_DTYPE,
                 )
             )
@@ -295,26 +291,21 @@ def build_missing_layer_caches(
     mesh_device,
     hf_config,
     *,
-    model_cfg=MistralLarge4Config,
     sp_axis: int = 0,
 ) -> list[int]:
     """Build the cache of every layer in ``layers`` whose cache is incomplete, one layer in host memory at a time.
     Returns the layers built."""
     built = []
     for layer_idx in layers:
-        if layer_cache_complete(cache_path, layer_idx, mesh_device, hf_config, model_cfg=model_cfg, sp_axis=sp_axis):
+        if layer_cache_complete(cache_path, layer_idx, mesh_device, hf_config, sp_axis=sp_axis):
             logger.info(f"layer {layer_idx}: cache complete at {cache_path}")
             continue
         logger.info(f"layer {layer_idx}: reading the checkpoint and building the cache at {cache_path}")
         state_dict = layer_state_dict(checkpoint, layer_idx)
         check_layer_state_dict(state_dict, hf_config, layer_idx)
-        build_layer_cache(
-            state_dict, layer_idx, cache_path, mesh_device, hf_config, model_cfg=model_cfg, sp_axis=sp_axis
-        )
+        build_layer_cache(state_dict, layer_idx, cache_path, mesh_device, hf_config, sp_axis=sp_axis)
         del state_dict
-        if not layer_cache_complete(
-            cache_path, layer_idx, mesh_device, hf_config, model_cfg=model_cfg, sp_axis=sp_axis
-        ):
+        if not layer_cache_complete(cache_path, layer_idx, mesh_device, hf_config, sp_axis=sp_axis):
             raise RuntimeError(f"layer {layer_idx}: cache still incomplete at {cache_path} after the build")
         built.append(layer_idx)
     return built

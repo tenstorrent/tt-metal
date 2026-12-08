@@ -66,7 +66,7 @@ def main() -> None:
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(rows, cols))
     try:
         cache_path = adapter.weight_cache_path((rows, cols), args.sp_axis)
-        logger.info(f"checkpoint {checkpoint.directory} (index identity {checkpoint.identity}), cache {cache_path}")
+        logger.info(f"checkpoint {checkpoint.directory}, cache {cache_path}")
         for layer_idx in args.layers:
             state["stage"] = f"layer {layer_idx}"
             layer_started = time.time()
