@@ -369,3 +369,17 @@ Rule used (`_pc64`): the widest in0 block that divides K (max 16 tiles), and the
 | Full forward, 1 chip | 220.9 ms | **193.4 ms** |
 | Full forward, 1×4 mesh (2 links, now default) | 166.7 ms | **139.6 ms** |
 | Actions PCC | 0.99941 | 0.99941 |
+
+### 2026-12-08: Expert attention as matmuls, fused GeGLU
+
+- **SDPA → batched matmuls.** Each KV head's two query heads are stacked as 128 rows: `Q·Kᵀ` (`transpose_b`), then `attention_softmax_` (scale + mask + softmax in one op), then `·V`. Micro-benchmark: 114 µs (SDPA) → 80 µs, PCC 0.99978 vs 0.99972. Note: SDPA insists its mask lives in DRAM.
+- **gate + up → one `[up | gate]` matmul + `ttnn.geglu`** (= `up * gelu(gate)`, PCC 0.99986 for the op alone).
+
+| | before | after |
+|---|---|---|
+| Denoise step, device time | 14.7 ms | **12.9 ms** (923 ops) |
+| Full forward, 1 chip | 193.4 ms | **185.4 ms** |
+| Full forward, 1×4 mesh | 139.6 ms | **131.7 ms** |
+| Actions PCC | 0.99941 | 0.99940 |
+
+What's left per step: matmuls 5.3 ms, layernorms 2.8 (205 × 13 µs), create_qkv_heads 1.3, RoPE 0.9, concat_heads 0.65, softmax 0.65, KV concat 0.64. Mostly a floor of ~10–40 µs per op × 27 ops per layer.

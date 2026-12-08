@@ -102,8 +102,12 @@ class TtPi07:
             "o": self._lin(w[a + "o_proj.weight"], shard_dim=row),
             "q_norm": self._vec(1 + w[a + "q_norm.weight"]),
             "k_norm": self._vec(1 + w[a + "k_norm.weight"]),
-            "gate": self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
-            "up": self._lin(w[p + "mlp.up_proj.weight"], shard_dim=col),
+            "gate": None if ada else self._lin(w[p + "mlp.gate_proj.weight"], shard_dim=col),
+            "up": None if ada else self._lin(w[p + "mlp.up_proj.weight"], shard_dim=col),
+            # expert: one [up | gate] matmul feeding ttnn.geglu (= up * gelu(gate))
+            "upgate": (
+                self._lin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0)) if ada else None
+            ),
             "down": self._lin(w[p + "mlp.down_proj.weight"], shard_dim=row),
             "post_attn": self._vec(1 + w[p + "post_attention_layernorm.weight"]),
             "post_ffw": self._vec(1 + w[p + "post_feedforward_layernorm.weight"]),
@@ -216,7 +220,7 @@ class TtPi07:
             "state": ttnn.from_torch(state.float()[:, None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
             "noise": ttnn.from_torch(x0, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
             "prefix_mask": additive(pre_mask),
-            "suffix_mask": additive(full),
+            "suffix_mask": additive(full.repeat(1, cfg.num_heads // cfg.num_kv_heads, 1)),  # rows per stacked head
             "prefix_rope": ropes(pre_pos),
             "suffix_rope": ropes(sfx_pos),
         }
@@ -331,6 +335,17 @@ class TtPi07:
         if kv_prefix is not None:
             k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
             v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
+        if kv_prefix is not None:
+            # expert: 64 query rows can't spread SDPA over cores; stack each KV head's 2 query heads as 128 rows and
+            # run QK^T -> fused scale+mask softmax -> PV as batched matmuls (80 vs 114 us, same PCC)
+            rep_ = cfg.num_heads // cfg.num_kv_heads
+            qs = ttnn.reshape(q, (1, cfg.num_kv_heads, rep_ * q.shape[-2], cfg.head_dim))
+            sc = ttnn.matmul(qs, k, transpose_b=True, compute_kernel_config=self.mm_cfg, memory_config=mc)
+            sc = ttnn.transformer.attention_softmax_(sc, head_size=int(cfg.query_pre_attn_scalar), attention_mask=mask)
+            a = ttnn.matmul(sc, v, compute_kernel_config=self.mm_cfg, memory_config=mc)
+            a = ttnn.reshape(a, (1, cfg.num_heads, q.shape[-2], cfg.head_dim))
+            o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"])
+            return o, kv
         sdpa = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
             q_chunk_size=64,
@@ -353,6 +368,8 @@ class TtPi07:
 
     def _mlp(self, x, L):
         mc = self._mc(x)
+        if L["upgate"] is not None:
+            return self._linear(ttnn.geglu(self._linear(x, L["upgate"]), memory_config=mc), L["down"])
         g = ttnn.gelu(self._linear(x, L["gate"]), fast_and_approximate_mode=False, memory_config=mc)
         d = self._linear(ttnn.multiply(g, self._linear(x, L["up"]), memory_config=mc), L["down"])
         return self._all_reduce(d) if L["tp"] > 1 else d
