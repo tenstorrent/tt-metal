@@ -39,3 +39,23 @@ the probe arm must come in at 32.8 s a call or less for the split to pass the 60
 
 ## Next step
 See the end of this file (updated as the probe goes).
+
+## Probe launched 2026-12-08 17:27 EST (lines written before any result was read)
+- Chain: `ttp detach chain1540 ... bash tt-project/t1540/chain1540.sh` from run 5833; state in tt-project/t1540/chain1540.*;
+  result file /home/smarton/fasth3/data/t1540/PROBE.txt (last line `CHAIN1540 DONE`).
+- Arms: flashq608k192_15 and flashq608k160_15, one blx04 broker job each (600 s, preemptable), tree
+  /home/smarton/fasth3/data/t1510/tree-59c3debd2a7d (1510's tree for its Q 320 / K 384 arm), plan = 1510's
+  (1 warm clip seed 44, timed seeds 44, 42, 43; 6 forwards a call).
+- Reference rows of 1510 on the same tree (seconds; call / first forward / later forwards each):
+  Q 192: 28.826 / 4.447 / 4.358 (job 145); Q 256: 29.088 / 4.507 / 4.416 (job 142); Q 320 K 384: 28.812 / 4.441 / 4.373 (job 154).
+- Projection for the two-variant program, per forward: attention = max(7/8 x (A + 0.058), 3/4 x (A + f608 - 4.358)),
+  A = attention at Q 192, about 2.66 s a forward (2.4 to 3.0 from 1501's idle profile). Gain = A - that.
+- PASS line (60 ms a forward): f608 (later forwards of the better Q 608 arm) at most 5.08 s: passes at every A in the range.
+- MISS line: f608 5.28 s or more, or neither arm fits L1: misses at every A in the range.
+- Between 5.08 and 5.28 s: open, reported as such.
+- Either way this task lands nothing: the two-variant program is over the 400-line landing check and has no
+  `why this size:` line in this spec. A pass goes on as a follow-up with that line; a miss closes the cut.
+
+## Exact next step
+Read /home/smarton/fasth3/data/t1540/PROBE.txt, set f608 against the lines above, write result.json (cells
+kernel-split-15s, kernel-split-10s, landing; no_push), `ttp obligation progress o569`, `tp-commit --check`.
