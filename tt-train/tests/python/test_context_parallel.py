@@ -100,7 +100,7 @@ def _grads(model):
 
 
 def _backward_loss(logits, labels):
-    ttml.ops.loss.cross_entropy_loss(logits, labels, ttml.ops.ReduceType.MEAN).backward(False)
+    ttml.parallel.cross_entropy_loss(logits, labels, ttml.ops.ReduceType.MEAN).backward(False)
 
 
 def _llama_tokens():
@@ -145,6 +145,16 @@ def test_parallelism_context_puts_cp_on_mesh_axis(cp_mesh):
     assert pctx.get_cp_axis() == cp_mesh[0].axis_index("cp")
     assert pctx.get_cp_size() == 2
     assert pctx.get_cp_config().sharding == ttml.autograd.CpSharding.ZigZag
+
+
+@pytest.mark.requires_device
+@pytest.mark.parametrize(
+    "names", [None, ("dp", "tp"), ("cp", "dp")], ids=["no_named_mesh", "no_cp_axis", "cp_on_axis_0"]
+)
+def test_sync_gradients_rejects_a_cp_axis_name_off_the_context(cp_mesh, monkeypatch, names):
+    monkeypatch.setattr(ttml._mesh, "maybe_mesh", lambda: names and ttml.Mesh((1, 2), names))
+    with pytest.raises(ValueError, match="named 'cp'"):
+        ttml.sync_gradients({})
 
 
 @pytest.mark.requires_device
@@ -220,7 +230,7 @@ def test_llama_under_cp_matches_llama_without_cp(cp_mesh):
     _backward_loss(logits, batch.labels)
     ttml.sync_gradients(model.parameters())
     order = np.asarray(_pctx().cp_token_order(LLAMA_SEQ))
-    got_logits = logits.to_numpy(composer=_concat(2))[:, :, np.argsort(order), :]
+    got_logits = _gather(logits)[:, :, np.argsort(order), :]
     got_grads = _grads(model)
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
