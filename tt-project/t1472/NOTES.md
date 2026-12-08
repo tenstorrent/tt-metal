@@ -80,15 +80,54 @@ frame-0 luma. No line is rewritten after a frame of this job is opened.
 - The first job `stage1472` (all 13 units) was stopped by its own pids after `m:R:c0` to put these three first; its
   rc 143 is that stop. Units not run and named as such: y:S:c0, k:R:c0, m:R:c1, m:S:c1, m:R:c6, m:S:c6.
 
-## Next step (the wake after stage1472b)
-1. rc not 0: quote the log's last 20 lines and first error line, fix, rerun the failed unit through
-   `ttp detach` from inside `/home/smarton/fasth3/data/t1472/stage` (`--results '*.npz'` needs a relative glob).
-2. Read the last block of `stage/stage1472.txt`: lines `(V)`, `(M)`, `(D)`, `(total)` for R and S and the `y:R:c0`
-   row. Rule (block "STREAM EXPORT, PROMPT REUSE, CLIP-START LUMA" of RULE-headturn.txt): a stage is the cause when it
-   carries at least half of the frame-0 offset of both arms; 1.0 grey level or more is named as a part; under 0.5
-   counts as none. Beside them: task 1224 (V -0.87 on the hedgehog still, whole offset 2.07 CPU / 2.50 device) and
-   task 1231 (ComfyUI's own ErosMax run about 5.5 levels dark from frame 0).
-3. Write (c) and NOT KNOWN in the rows file; one `ROWS stream export R` note with (c); one short note to sulphur
-   only if (c) changes what it should do (ends `[Authored by AI]`); `timeout 60 du -xsh` of the data folder in the note.
-4. `ttp progress report result --key start-luma`, `ttp obligation receipt o569 "<evidence>"`, NOTES.md, tp-commit,
-   `tp-commit --check`, result.json `done` with the three answers, rows, paths and the sulphur note ids.
+## Coordinator updates 20:15 and 20:17 PST 12-07 (run 5434)
+- 20:15: sulphur declined R (its note ce6facea19c3955e: R 8.5-8.7 s against 4.9-5.6 s for the live fast recipe on its
+  stream boxes; the camera moved on 2 of 3 still-camera seeds; stream sharpen stays 0.25). R is no longer recommended
+  by us; the rows stand as measured. Four steps ordered: (1) still-camera read from records, (2) one note to sulphur,
+  (3) sizing of what fits between the fast recipe and 8.0 s, (4) a proposal for ONE blx04 job, **not submitted**.
+- 20:17: move stage1472b to yyz2-d26u02's host CPU, or leave it if the move takes longer than what is left. The route
+  (127.0.0.1:2254) refused at 20:18, 20:19, 20:22 and 20:28 PST (Quad's status 20:24 PST: box did not answer ssh):
+  the job stays on blx04; said in a `ttp note`. No Beanfield folder made, no ledger entry opened.
+- Rule first: block "STILL-CAMERA READ FROM RECORDS AND THE ONE PROPOSED JOB" appended to
+  `/home/smarton/fasth3/private/fast-vs-full/RULE-headturn.txt` at 20:29 PST (sha256 in
+  `RULE-headturn.t1472b.sha256`): SC-cam, SC-bg, SC-kept, what "swims" means, how the candidate is picked, the pass
+  lines of the proposed job.
+- (2) done: `notes/reply3.txt` = note 283cbc94cd4025e7 (reply to ce6facea19c3955e): its still scenes and request
+  shape, its measure for a moved camera, seconds by stage of R and the live recipe.
+- (3) done, in the rows file (block "ADDED 20:35 PST"): blx04 parts model from task 1448's `srv-*.json`
+  (clip = 2.22 + 0.78 + (small-1) x 0.64 + 2.30 + (full-1) x 1.88): F 6.58, Y 7.18, B 7.22, X 7.82, R 7.84, A 8.46
+  (over). Stream-box figures are estimates (two models, ranges B 5.2-6.2, Y 5.4-7.3, X 5.8-7.6, A 6.3-8.1). By the
+  rule's part (2): A fails the seconds; B, Y, L fail a line F holds; X (2 small + 2 full) holds every line F holds and
+  none F misses. No split repairs F's misses (head dip, colour climb, face mouth and grain).
+- (4) written, in the rows file (block "PROPOSAL: ONE blx04 JOB"): X, F, S on task 1277's locked-off alley as a
+  first + last request and on the face scene, seeds 44, 42, 43, 21 clips, one 600 s preemptable job. Not submitted.
+- (1) running: detached CPU job **still1472** (`still1472.sh` + `stillrows1472.py`; started 20:30 PST): bgstab
+  (`tt-project/t990/bgstab.py`) on 24 hedgehog pairs (S dense against R, F, X, Y, A, B, L; F dense against R; seeds
+  44, 42, 43) and 5 face pairs, from task 1448's raw exports. Output folder
+  `/home/smarton/fasth3/private/fast-vs-full/headturn/stream-export/still/`: `bgstab-{hedgehog,face}.jsonl`,
+  `viz/`, `ROWS-still.txt`, `rows-still.json`, markers `hedgehog.done`, `face.done`, `still.done`.
+  Log and rc: `tt-project/state/runs/5434/still1472.log`, `still1472.rc`. It shares the task's fasth3-cpu lock with
+  stage1472b, so its two bgstab calls run between that job's units.
+
+## Next step (the wake after stage1472b and still1472)
+Probe: `ttp detach --check .../runs/5403/stage1472b.rc && ttp detach --check .../runs/5434/still1472.rc`.
+1. An rc not 0: quote the log's last 20 lines and first error line, fix, rerun the failed unit through `ttp detach`
+   (stage units from inside `/home/smarton/fasth3/data/t1472/stage`; `still1472.sh` resumes from its markers).
+2. (c): read the last block of `stage/stage1472.txt`: lines `(V)`, `(M)`, `(D)`, `(total)` for R and S and the
+   `y:R:c0` row. Rule (block "STREAM EXPORT, PROMPT REUSE, CLIP-START LUMA" of RULE-headturn.txt): a stage is the
+   cause when it carries at least half of the frame-0 offset of both arms; 1.0 grey level or more is named as a part;
+   under 0.5 counts as none. Beside them: task 1224 (V -0.87 on the hedgehog still, whole offset 2.07 CPU / 2.50
+   device) and task 1231 (ComfyUI's own ErosMax run about 5.5 levels dark from frame 0). Write (c) and NOT KNOWN in
+   the rows file (replace nothing: add a dated block).
+3. Still read: `still/ROWS-still.txt` (the script grades SC-cam and SC-bg and prints a verdict line per arm). Add
+   SC-kept from task 1448's kept-background rows (all 0.754-0.762, line 0.73). Write a block "STILL-CAMERA READ" in the
+   rows file: does R, F or X move the camera or background against S and R against F; why our earlier rows did not
+   show sulphur's finding (one still scene only, pinned at both ends by pictures, only the kept share read, no
+   camera measure; sulphur's scenes and seeds unknown); settle part (2)(ii) for X and say so in the proposal block
+   (a dated line under it). A narrow miss: look at the pair's picture in `still/viz/` before the verdict.
+4. One `ROWS stream export R` note with (c), the still read and `timeout 60 du -xsh /home/smarton/fasth3/data/t1472`;
+   a note to sulphur only if (c) or the still read changes what it should do (ends `[Authored by AI]`).
+5. `ttp progress report result --key start-luma`, `ttp obligation receipt o569 "<evidence>"`, NOTES.md, tp-commit,
+   `tp-commit --check`, result.json `done` with `message` = the whole chat answer ((a), (b), (c), the four steps of
+   the 20:15 update, the lines gap / reconcile / background, rows, paths, sulphur note ids 7c081e15e863f2a9,
+   8145c760453efdbc, 283cbc94cd4025e7) and the proposal as a `followups` entry. Do not submit the proposed job.
