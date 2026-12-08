@@ -8,7 +8,12 @@ from itertools import product
 
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole, wormhole_only
+from conftest import (
+    skip_for_blackhole,
+    skip_for_quasar,
+    skip_for_wormhole,
+    wormhole_only,
+)
 from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import (
@@ -1343,6 +1348,8 @@ _IDENTITY_INT32_VALUES = [
 ]
 
 
+# The Blackhole harness keeps identity on the vFloat copy only (sfpu_operations.h).
+@skip_for_blackhole
 def test_eltwise_unary_sfpu_identity_int32():
     """Identity on Int32 Dest takes the vUInt copy and returns every input word unchanged.
 
