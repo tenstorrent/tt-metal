@@ -90,7 +90,7 @@ Note that support for this has not been propagated to the ttnn tensor level, pen
 
 The apis for creating and interacting with programs remain unchanged compared to not using sub-devices. Users still create a program and target a specific device with it. The infrastructure will automatically determine the program's sub-device from the cores its kernels run on and set/track the appropriate state needed for dispatching the program.
 
-A program's semaphores and circular/dataflow buffers must stay off other sub-devices' cores. Fast dispatch writes their configs to every core they are placed on, ordered only against the program's own sub-device, so on another sub-device they would overwrite the configs of the program running there. Such a program is refused when it is enqueued or added to a command list, or, if built from a `ProgramSpec` under the manager, when it is built. Kernels' own NoC writes are not checked, so keep those inside the sub-device too.
+A program's semaphores and circular/dataflow buffers must stay off other sub-devices' cores. Fast dispatch writes their configs to every core they are placed on, ordered only against the program's own sub-device, so on another sub-device they would overwrite the configs of the program running there. Such a program is refused when it is enqueued or added to a command list, or, if built from a `ProgramSpec` under the manager, when it is built. Kernels' own NoC writes are not checked; to signal another sub-device, write to a global semaphore or circular buffer (sections 2 and 3).
 
 Currently a program can only span one sub-device.
 

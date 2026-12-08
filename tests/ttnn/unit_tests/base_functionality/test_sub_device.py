@@ -5,7 +5,7 @@
 import pytest
 import torch
 import ttnn
-from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
+from tt_py_test_utils_common.utility_functions import is_quasar, skip_for_slow_dispatch
 
 
 def run_sub_devices(device):
@@ -233,6 +233,7 @@ def _spiller(spilled, cores, variant=0):
 
 
 @skip_for_slow_dispatch()
+@pytest.mark.skipif(is_quasar(), reason="Quasar rejects the legacy kernels this test builds its programs from")
 @pytest.mark.parametrize("spilled", ["semaphore", "circular_buffer"])
 def test_a_program_cannot_spill_its_objects_into_a_program_running_on_another_sub_device(device, spilled, expect_error):
     """A program on sub-device 0 that places a semaphore or circular buffer on sub-device 1 (the last column) is refused

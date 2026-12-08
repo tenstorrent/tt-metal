@@ -11,6 +11,7 @@
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <array>
 #include <cstddef>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -377,9 +378,15 @@ TEST_F(MeshSubDeviceMultiCQTraceTestSuite, SubDeviceSwitchingWhileOtherCQReplays
 
 // One program's stray semaphore refuses the whole workload, every time.
 TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefusesItsWorkload) {
+    if (mesh_device_->arch() == ::tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar rejects the legacy kernels this test builds its programs from";
+    }
     if (mesh_device_->num_devices() < 2) {
         GTEST_SKIP() << "Needs a program per device on two devices";
     }
+    const MeshCoordinateRange devices(mesh_device_->shape());
+    const MeshCoordinate first_device = *devices.begin();
+    const MeshCoordinate second_device = *std::next(devices.begin());
     SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
     SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});
     auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device_1, sub_device_2}, 3200);
@@ -396,9 +403,9 @@ TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefu
     };
     MeshWorkload workload;
     workload.add_program(
-        MeshCoordinateRange(MeshCoordinate(0, 0)), program_with_semaphore_on(CoreRangeSet(CoreRange({0, 0}, {0, 0}))));
+        MeshCoordinateRange(first_device), program_with_semaphore_on(CoreRangeSet(CoreRange({0, 0}, {0, 0}))));
     workload.add_program(
-        MeshCoordinateRange(MeshCoordinate(0, 1)),
+        MeshCoordinateRange(second_device),
         program_with_semaphore_on(CoreRangeSet(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({3, 3}, {3, 3})})));
     for (int attempt = 0; attempt < 2; ++attempt) {
         EXPECT_THAT(
@@ -414,9 +421,15 @@ TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefu
 // A sub-device lookup made before the last program was added must not stick, or the workload would be dispatched on
 // one sub-device while it also runs on another.
 TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowardsTheWorkloadsSubDevices) {
+    if (mesh_device_->arch() == ::tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar rejects the legacy kernels this test builds its programs from";
+    }
     if (mesh_device_->num_devices() < 2) {
         GTEST_SKIP() << "Needs a program per device on two devices";
     }
+    const MeshCoordinateRange devices(mesh_device_->shape());
+    const MeshCoordinate first_device = *devices.begin();
+    const MeshCoordinate second_device = *std::next(devices.begin());
     SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
     SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});
     auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device_1, sub_device_2}, 3200);
@@ -432,13 +445,13 @@ TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowards
     };
     auto& cq = mesh_device_->mesh_command_queue();
     const auto add_programs_around_a_lookup = [&](MeshWorkload& workload) {
-        workload.add_program(MeshCoordinateRange(MeshCoordinate(0, 0)), program_on({0, 0}));
+        workload.add_program(MeshCoordinateRange(first_device), program_on({0, 0}));
         // Looks up sub-device 0 only, then refuses the uncompiled workload.
         EXPECT_THAT(
             [&] { cq.enqueue_mesh_workload(workload, false); },
             ::testing::ThrowsMessage<std::runtime_error>(
                 ::testing::HasSubstr("Expected program binaries to be written")));
-        workload.add_program(MeshCoordinateRange(MeshCoordinate(0, 1)), program_on({3, 3}));
+        workload.add_program(MeshCoordinateRange(second_device), program_on({3, 3}));
     };
     // Before compiling, the lookup is redone.
     MeshWorkload uncompiled;
@@ -460,6 +473,9 @@ TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowards
 
 // Refused before its binaries are written, the workload can still run once the manager is cleared.
 TEST_F(MeshSubDeviceTestSuite, AWorkloadRefusedForSpanningSubDevicesRunsOnceTheManagerIsCleared) {
+    if (mesh_device_->arch() == ::tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar rejects the legacy kernel this test builds its program from";
+    }
     SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
     SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});
     auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device_1, sub_device_2}, 3200);
