@@ -168,3 +168,25 @@ Likely clip about 11:30 PST (5.6 h on an idle box), later beside load or a pause
   rows uses them): authors-export.mp4 (835,267 bytes), final-audio-latents.pt (76,413 bytes), text-state.pt and the
   noise files (those came from blx04).
 - **No device follow-up:** step 5 names one only if the hold goes; it does not.
+
+## Run 5865, 12-08 18:40 EST: the copy is checked, the task is off yyz2-d26u02, the rows are complete
+
+- The chain go1469e ended rc 0 at 18:31 EST ("phase all done (post rc 0)"); no fetch try failed.
+- `bash tt-project/t1469/off1469.sh` (output: `/home/smarton/fasth3/data/t1469/OFF-CHECK.txt`): every check holds. Sizes of
+  18 files against the box's listing, sha256 of the 5 raw frame files against the box's own `yuv.sha256`, the 175 PNG
+  frames gave ref.yuv byte for byte, and the rows after each forward measured on blx04 equal the box's.
+- Rows after each forward on blx04 (ROWS.txt): W 1.8, 4.9, 5.5, 9.8 %; M 1.8, 6.7, 6.1, 9.1 %. Of the finished
+  reference's 16 W held frames 3, 7, 9, 16 are held after forwards 1-4; of its 15 M held frames 1, 10, 10, 15.
+  Looked at `sheet-forwards-63-75.jpg`: after forward 1 the frames are soft and every step is small (1.3-4.2); from
+  forward 2 on, frames 63, 67 and 71 stand between large steps (forward 2: 1.6, 2.3, 2.4 against 6-17; forward 4:
+  0.7, 1.3, 1.4 against 7-19), the same frames as at shift 6 (1.1, 1.3, 1.5) and in the device twin (0.9, 1.1, 1.5).
+- Posted: note `t1469: off yyz2-d26u02`, ROWS held-pose shift12 3/3 (text: `/home/smarton/fasth3/data/t1469/notes/p3.txt`),
+  the end note to Quad (queued as 99bde0671349b031).
+- Disk: the 175 lossless PNG frames are deleted; `/home/smarton/fasth3/data/t1469` is 1.4G (the raw decodes ref.yuv and
+  x0-f1..3.yuv, 1.08G, are kept: their source box is gone for us), the output folder
+  `/home/smarton/fasth3/private/pulse/held-ref-shift12` is 244M.
+- Left for the coordinator's clean-up task (update of 18:18 EST): the folder `/mnt/raid/smarton/fasth3-t1469` on
+  yyz2-d26u02 and machine change 8184. The harness refuses ssh to the box, so this run could not remove it.
+- Not copied from the box and not used by any row: authors-export.mp4, final-audio-latents.pt, watchdog.log, held-*.list.
+- Verdict (rule of 12-07): the hold is still there at video shift 12. No device clip at shift 12 is named as a
+  follow-up (step 5 applies only if the hold goes). Nothing is left to do in this task.
