@@ -55,3 +55,70 @@ Next:
 3. Name the fix (step 5), or the list of recipe rows as the choices left (a proposal to the user).
 4. `rm -rf /home/smarton/fasth3/data/t1480`, `ttp machines change close 8152`, `tp-commit --check`,
    `ttp obligation receipt o569`, result.json with `message`, `cells`, `no_push`.
+
+## Result (2026-12-07 23:45 PST): the dip follows the LCM step noise
+
+Broker job 001 on blx04 (23:28-23:32 PST 12-07, completed, exit 0; log
+`/var/log/tt-device-broker/2026-12-08_070643_001.log`), tree 1159a1ab1349, 9 clips, hedgehog ex4, 10 s, 1344x768,
+ErosMax v1t two passes as served. Rows `/home/smarton/fasth3/private/head-dip/t1485/job/rows1485.json`, crops
+`look-head-f0-8.jpg` there (opened before the numbers). judge1485.py: check ok, outcome 'follows the step noise'
+(seeds 44 and 42; export and lossless agree on every clip).
+
+D in px, frames 1-8 (step-noise generators small pass / refine):
+
+| start noise | unchanged | redraw n2 | redraw n3 |
+| --- | --- | --- | --- |
+| seed 44 | 15 (45 / 1045) | 0 (46 / 1046) | 0 (47 / 1047) |
+| seed 43 | 9 (44 / 1044) | 15 (45 / 1045) | 7 (46 / 1046) |
+| seed 42 | 0 (43 / 1043) | 12 (44 / 1044) | 21 (45 / 1045) |
+
+By generator pair over the start noises: 43/1043: 0. 44/1044: 9, 12. 45/1045: 15, 15, 21. 46/1046: 0, 7. 47/1047: 0.
+6 of 9 clips read 6 px or more. Seconds per clip from the job log: 29.7 (first, cold), then 13.6-13.9: a redraw
+costs nothing. The rows' `job` field is empty (the driver did not fill it); the job is broker job 001.
+Not known: other scenes, other seeds, more than two redraws a seed, a redraw of one pass alone.
+
+Beside it on record: task 1480 (1 and 3 % start-noise changes left D at 12-17 and 9-12); task 1280
+(RULE-DIP.txt:12, TABLE-DIP.txt:7-18): with the Euler step, which draws no step noise, seed 42 reads 18 and seed 44
+reads 0, and one small pass alone shows it. So the dip needs no step noise: it is an early motion the model takes on
+about half of the draws at this recipe; under LCM the step-noise draws pick it, under Euler the start noise does.
+
+## Step 5: what the rows and the source read point to
+
+Source read (comfy-noise-read.md): the LCM formula and the rows that take step noise are the same in ours and in
+ComfyUI. Only drawn values differ: (1) refine pass seeds (ours seed + 1000 re-noise, seed + 1001 step noise; theirs
+the request seed again in both), (2) one packed draw a step (picture then sound) against our two draws, (3) small
+start noise drawn at the small shape against our low frequencies of the full-size noise, (4) keyframe latent mean
+against our seed-42 sample through fp16. And with the start picture on the workflow also feeds it as a reference
+image (node 11); ours and the authors' CPU run of task 1466 (0 px) did not.
+
+So no defect in our noise path is named. The one code change the rows and the read name:
+- `MINIMAX_H3_LCM_NOISE=comfy` (off by default): draw as the card's ComfyUI does.
+  Where: `models/.../scheduler.py` `lcm_noise_generator`, `lcm_step` (184-203); `pipeline_minimax_h3.py` step-noise
+  call sites (2892, 3056, 4218, 4997-5004), refine re-noise and `_refine_seed` (about 4228), small start noise
+  (about 4363); optional `conditioning.py:55-66` (keyframe mean). About 50 lines and a test file.
+  CPU test: with the switch on, the start noise, the 8 + 3 step draws and the pass-2 re-noise of seeds 42-44 equal
+  the tensors of ComfyUI's `prepare_noise` and `default_noise_sampler` bit for bit; with it off the draw hashes in
+  rows1485.json stay. Then task 1466's 22-frame CPU twin without its noise swap reads its swapped D (2 px).
+  Cost: 0 s a clip. Every seed's clip changes, so the rule's S row (sign-text flicker, fur detail on
+  BOX=100,330,320,240 MARGIN=16, pan repeats) is read again on one job. Nothing is held: no pan repeats expected.
+  What it does not promise: fewer dips. It changes which seeds dip and makes the authors' CPU run a same-noise twin.
+- What would settle whose dip it is: one blx04 job with the switch on (seeds 42-47, 9 clips), then the authors' code
+  on a CPU host on one seed that dips there, 10 s (up to 8 h). Theirs dips too: the released model does this under the
+  card's recipe and only recipe rows are left. Theirs reads 0: a port difference in the pass glue is left to find.
+- Recipe rows on record (rows-ErosMax.txt of tasks 1431 and 1459), D seeds 44 | 42 | 43 and seconds a clip: as served
+  15 | 0 | 9 at 14.25; B1 start picture held through the small pass 1 | 0 | 0 at 13.86, repeats on every pan seed;
+  B6 `MINIMAX_H3_FIRST_LATENT_HOLD=small` 3 | - | 0 at 16.91; P one pass of 8 full-size forwards 1 | 0 | 0 at 17.29,
+  sign shimmer 2.03 against 0.35; A small pass at 5/6 size 7 | 0 | 5 at 18.28.
+- Not proposed: one fixed step-noise stream for every request (43/1043 and 47/1047 read 0 on one start noise each;
+  the step noise sets the early motion, so every seed of one picture would start alike).
+
+Card beside ours (README lines 20, 25, 36, 61; workflow nodes in comfy-noise-read.md:146-176):
+sampler LCM/simple 8-12 steps, workflow 8 + 3 (linear_quadratic, denoise 0.3): ours 8 + 3 LCM, same. Shift 12 / 3:
+same. Upscale pass with the learned upscaler: same. First pass 0.4-0.6 MP (README), 0.3 MP at 4:3 in the workflow
+file: ours 896x512 = 0.46 MP; arm A (5/6 size) on record, 0.3 MP has no arm. Final 1 MP: ours 1344x768 = 1.03 MP.
+Sparsity 10 % VSA (README start 0.2, workflow start 0, dense blocks 0,1): ours the served speed switches; task
+1466's switches-on and switches-off arms cover it. Length 15 s in the file: ours 10 s. Reference image with the start
+picture on: ours keyframe rows and a text-only prompt; no arm on record. Seed: one for both passes: ours + 1000.
+
+## Left
+The note `ROWS head-dip step-noise`, data dir removal and ledger #8152 close, result.json.
