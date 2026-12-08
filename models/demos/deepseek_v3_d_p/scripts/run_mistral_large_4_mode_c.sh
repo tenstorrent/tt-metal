@@ -41,16 +41,15 @@ stamp "waiting for the device lock"
 flock 9
 stamp "device lock held; rev $(git -C "${TT_METAL_HOME}" rev-parse --short HEAD) dirty: [$(git -C "${TT_METAL_HOME}" status --short | tr '\n' ' ')]"
 
-# scripts/run_safe_pytest.sh's dirty/reset protocol: a run that did not end cleanly leaves the board mid-fabric, so
-# the next holder of the lock resets it first. Reset only here, under the lock; the flag is set before launch and
+# Reset under the lock before every launch, whatever /tmp/tt-device.dirty says: after a 4x4 tray-half job since the
+# last reset, whole-Galaxy discovery (tt-run's generate_rank_bindings, and run_cluster_validation alike) aborts with
+# unordered_map::at (Mode C runs 5 and 7, after other agents' 4x4 jobs), while a run straight after a reset discovers
+# the Galaxy (run 6). The flag keeps scripts/run_safe_pytest.sh's protocol for the next holder: set before launch,
 # cleared only when both ranks exited 0 after SHUTDOWN.
 DIRTY_FLAG=/tmp/tt-device.dirty
-if [ -f "${DIRTY_FLAG}" ]; then
-  stamp "device marked dirty by an earlier run, resetting (tt-smi -r)"
-  tt-smi -r || { stamp "device reset (tt-smi -r) failed; leaving it marked dirty"; exit 3; }
-  rm -f "${DIRTY_FLAG}"
-  stamp "device reset complete"
-fi
+stamp "resetting the board before a whole-Galaxy run (tt-smi -r)"
+tt-smi -r || { stamp "device reset (tt-smi -r) failed; leaving it marked dirty"; touch "${DIRTY_FLAG}"; exit 3; }
+stamp "device reset complete"
 touch "${DIRTY_FLAG}"
 
 # tt-run forwards only TT_* and a few other prefixes to the ranks: every PREFILL_* goes in the rank command.
