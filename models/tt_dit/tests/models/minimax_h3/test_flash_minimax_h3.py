@@ -420,6 +420,8 @@ def test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there(monkeypatch,
     monkeypatch.delenv(am.FLOOR_RUNG_SDPA_CHUNKS_FLAG, raising=False)
     if flag is not None:
         monkeypatch.setenv(am.FLOOR_RUNG_SDPA_CHUNKS_FLAG, flag)
+    # Only the pair is under test: the config class of the build at hand may not take every argument of this tree.
+    monkeypatch.setattr(am.ttnn, "SDPAProgramConfig", lambda **kwargs: SimpleNamespace(**kwargs))
     attention = SimpleNamespace(
         measured_sdpa_chunk_sizes=am.MiniMaxH3Attention.measured_sdpa_chunk_sizes,
         agmm_table_floor_rows=frozenset(floor_rows),
