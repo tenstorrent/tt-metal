@@ -323,6 +323,13 @@ ProgramDescriptor build_ring_program_descriptor(
             tt::DataFormat::Float16_b,
             bf16_tile);
         make_cb(cb_block_max_arg, KC, tt::DataFormat::Float16_b, bf16_tile);
+        // The core's maxima slice of the query rows its q-group row produces in up to two group phases.
+        const uint32_t slice_rows =
+            indexer_ring_schedule::block_max_slice_phases(num_groups) * QC * tt::constants::TILE_HEIGHT;
+        const uint32_t slice_bytes =
+            indexer_ring_schedule::block_max_slice_entries(Tt, num_blocks * cols_used) * sizeof(uint16_t);
+        make_cb(
+            cb_max_slice_arg, tt::div_up(slice_rows * slice_bytes, bf16_tile), tt::DataFormat::Float16_b, bf16_tile);
     }
 
     // Fused-op signal semaphores + consumer signaler (inlined init_fused_op against desc; MULTI). ring_size / rw
@@ -351,6 +358,14 @@ ProgramDescriptor build_ring_program_descriptor(
     }
     for (const auto& core : signal_cores) {
         sdpa_sig.fused_op_receiver_cores_noc.push_back(q.device()->worker_core_from_logical_core(core));
+    }
+    // Block maxima, per slice slot (a group phase's rows): the lanes whose maxima have landed in the core's slice, and
+    // the slice cores that have written the slot out of theirs (freeing it for reuse). Unused slots get id 0.
+    const uint32_t slice_slots = has_block_max ? indexer_ring_schedule::block_max_slice_phases(num_groups) : 0;
+    std::array<uint32_t, 2> slice_landed_sems{}, slice_freed_sems{};
+    for (uint32_t slot = 0; slot < slice_slots; ++slot) {
+        slice_landed_sems[slot] = push_sem(0);
+        slice_freed_sems[slot] = push_sem(0);
     }
     const uint32_t fused_sem0 = push_sem(0);
     const uint32_t fused_sem1 = push_sem(0);
@@ -626,6 +641,10 @@ ProgramDescriptor build_ring_program_descriptor(
         TT_FATAL(
             shard_order.size() == ring_size, "indexer_score fused: shard order has {} entries", shard_order.size());
         writer_common.push_back(tensors.block_max_output->buffer());
+        // Then the slice semaphores and the physical axes, from which the writer finds each slice's core.
+        append_scalars(writer_common, slice_landed_sems);
+        append_scalars(writer_common, slice_freed_sems);
+        append_multicast_axes(writer_common, phys);
     }
     writer_kernel.emplace_common_runtime_args(writer_common);
     KernelDescriptor::RTArgList compute_common;

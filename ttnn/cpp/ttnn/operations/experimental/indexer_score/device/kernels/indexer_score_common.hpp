@@ -53,6 +53,7 @@ constexpr uint32_t cb_out_strip = get_compile_time_arg_val(num_dim_args + iscore
 constexpr uint32_t cb_scaler = get_compile_time_arg_val(num_dim_args + iscore::cb_scaler_arg);
 constexpr uint32_t cb_pool_scratch = get_compile_time_arg_val(num_dim_args + iscore::cb_pool_scratch_arg);
 constexpr uint32_t cb_block_max = get_compile_time_arg_val(num_dim_args + iscore::cb_block_max_arg);
+constexpr uint32_t cb_max_slice = get_compile_time_arg_val(num_dim_args + iscore::cb_max_slice_arg);
 
 // Dim args + CB indices are common to all kernels; per-kernel compile-time args start here.
 constexpr uint32_t num_common_ct_args = num_dim_args + iscore::num_cb_args;

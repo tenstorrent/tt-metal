@@ -18,6 +18,20 @@ struct Geometry {
     uint32_t cols;
 };
 
+// Block maxima: each lane core of a q-group row assembles the maxima of one slice of the k-tiles (entries) of that
+// row's queries, sent by every lane of the row, and writes it to DRAM in long runs. Slice l is entries
+// [l * slice, (l + 1) * slice); a whole number of 16-byte NoC write-alignment words of bf16 entries, so a slice row
+// starts at the same offset in that word in L1 and in its DRAM page.
+// A slice holds the rows of at most two group phases: the slice core writes phase p out at the end of phase p + 1,
+// and a lane waits for that before sending phase p + 2 into the same rows.
+constexpr uint32_t block_max_slice_phases(uint32_t group_phases) { return group_phases < 2 ? group_phases : 2; }
+
+constexpr uint32_t block_max_slice_entries(uint32_t k_tiles, uint32_t lanes) {
+    constexpr uint32_t entries_per_word = 16 / sizeof(uint16_t);
+    const uint32_t per_lane = (k_tiles + lanes - 1) / lanes;
+    return (per_lane + entries_per_word - 1) / entries_per_word * entries_per_word;
+}
+
 // Global round-robin over arrival order: every (wave, unit, shard-of-wave) item gets one running index and
 // lane l takes the items whose index is l mod lane_count. Each wave starts where the previous one stopped, so
 // the lanes share the remainders of all waves and the busiest lane carries ceil(items / lanes) units. Restarting
