@@ -40,8 +40,8 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 | Vision, 4 cameras | — | 16.7 ms | same as 1×8 |
 | Prefix, 1,088 tokens | — | 62.1 ms | same as 1×8 |
 | Denoise, 5 steps | — | 5 × 13.5 ms | 5 × ~13.5 ms over 8 chips |
-| **Full forward, traced** | **228.2 ms** | **145.8 ms** | **143.8 ms** (L1-resident up\|gate + prefix K/V) |
-| Actions PCC vs reference | 0.99954 | 0.99954 | 0.99921 |
+| **Full forward, traced** | **222.2 ms** | 145.8 ms (before the expert fusions) | **137.7 ms** |
+| Actions PCC vs reference | 0.99953 | 0.99954 | 0.99921 |
 
 Earlier 3-camera (832-token) numbers: 1 chip 185.4 ms, 1×4 mesh 131.7 ms, PCC 0.9994.
 
@@ -489,3 +489,45 @@ port π0.5's resident-weight path, and kept what measured as a win:
 L1 per denoise chip: ~60 MB of up|gate weights + ~22 MB of K/V on the 5-layer chips. Switches: `Pi07Pipeline16(...,
 l1_mlp=, l1_kv=)`, `PI07_L1_MLP` / `PI07_L1_KV` in the test (default on). The remaining per-step time is op count
 (~900 ops per step), not weight placement.
+
+### 2026-12-08: Cutting the expert's per-layer cost
+
+Profile of one denoise chip (5 layers, pipeline settings): ~372 µs of device time per layer in 27 ops. The time is not
+spread over the op count; a few ops dominate, mostly ones that get only 2 cores because 64 rows is 2 tile rows:
+
+| Per layer | µs |
+|---|---|
+| PV matmul `[4,128,1152]·[4,1152,256]` (default config) | 48 |
+| 4 RMSNorms on [64, 1216] (2 cores each) | 68 |
+| `nlp_create_qkv_heads` (2 cores) | 38 |
+| QKᵀ / softmax / `nlp_concat_heads` | 23 / 21 / 19.5 |
+| 2 RoPE + 2 q/k norms | 38 |
+| 4 weight matmuls | 87 |
+
+Kept (both exact):
+
+| Change | Effect |
+|---|---|
+| PV matmul with an explicit `MatmulMultiCoreReuseProgramConfig` (one core per 32 score rows, whole head_dim) | 49 → 20 µs |
+| adaRMS gate folded into the plain post norm's weight: `x + g·(norm(a)·w)` = `x + norm(a)·(w∘g)`, precomputed per step and layer | 2 multiplies fewer per layer |
+| Stage device time (5 layers) | 1.86 → 1.68 ms; 27 → 25 ops per layer |
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 16-chip pipeline | 143.8 ms | **137.7 ms** | 0.99921 (same) |
+| 1 chip | 228.2 ms | **222.2 ms** | 0.99953 |
+
+Tried and dropped (micro-benchmarked at M = 64 first, or measured in place):
+
+| Try | Result |
+|---|---|
+| Width-sharded RMSNorm | sharded layernorm needs a rectangular core grid; 1216 = 38 tiles = 2 × 19 has no useful one |
+| 16×32 tiles (pi0.5's tiny tiles) | head split/concat and RoPE unchanged (kernel-bound, not row-bound); RMSNorm rejects the weight tile |
+| QKV as `repeat` + batched per-head matmul (no `create_heads`) | 53.6 vs 65.7 µs, but q/k/v slices eat most of it |
+| o-proj as batched per-head matmul + sum (no `concat_heads`) | faster than untuned `linear` in isolation, but 37.6 vs 32 µs against our tuned o-proj in the real stage: reverted |
+| `rotary_embedding_llama` with q/k dims permuted to interleaved pairs | 26.3 vs 12.1 µs and PCC 0.985 |
+| `matmul_decode` (see the L1 entry) | slower or wrong at 64 rows |
+
+What's left is mostly kernel-bound with stock ops: head split (38 µs on 2 cores), the six norms (~13 µs each on 2 cores),
+softmax, RoPE. Going further means custom kernels (π0.5 wrote fused ones: create-heads + RoPE, norm emitting a sharded
+layout, gated-residual epilogues) or a different row count per op.

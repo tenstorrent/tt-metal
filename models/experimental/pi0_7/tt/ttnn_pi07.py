@@ -148,10 +148,10 @@ class TtPi07:
                 else None
             ),
             "down": self._lin(w[p + "mlp.down_proj.weight"], shard_dim=row),
-            "post_attn": self._vec(1 + w[p + "post_attention_layernorm.weight"]),
-            "post_ffw": self._vec(1 + w[p + "post_feedforward_layernorm.weight"]),
         }
-        if not ada:
+        if not ada:  # the expert's post norms carry its adaRMS gate, so they live in self.mods
+            L["post_attn"] = self._vec(1 + w[p + "post_attention_layernorm.weight"])
+            L["post_ffw"] = self._vec(1 + w[p + "post_feedforward_layernorm.weight"])
             L["in_norm"] = self._vec(1 + w[p + "input_layernorm.weight"])
             L["pre_ffw"] = self._vec(1 + w[p + "pre_feedforward_layernorm.weight"])
         return L
@@ -204,11 +204,16 @@ class TtPi07:
             for i in self.ex_layers:
                 p = f"expert.layers.{i}."
                 m = {}
-                for n in ("input_layernorm", "pre_feedforward_layernorm"):
+                # the gate multiplies the plain post norm's output, so fold it into that norm's weight:
+                # x + g * (norm(a) * w) == x + norm(a) * (w * g)
+                for n, post in (
+                    ("input_layernorm", "post_attention_layernorm"),
+                    ("pre_feedforward_layernorm", "post_feedforward_layernorm"),
+                ):
                     sc, sh, g = torch.nn.functional.linear(
                         cond, w[p + n + ".dense.weight"], w[p + n + ".dense.bias"]
                     ).chunk(3, -1)
-                    m[n] = (self._vec(1 + sc), self._vec(sh), self._vec(g))
+                    m[n] = (self._vec(1 + sc), self._vec(sh), self._vec((1 + w[p + post + ".weight"]) * g))
                 per_layer.append(m)
             self.mods.append(per_layer)
             sc, sh = torch.nn.functional.linear(cond, w["expert.norm.dense.weight"], w["expert.norm.dense.bias"]).chunk(
@@ -329,6 +334,22 @@ class TtPi07:
             )
         return self._pc_cache[key]
 
+    def _pc_pv(self, scores):
+        """[kv_heads, 128, S] x [kv_heads, S, 256]: one core per 32 score rows with the whole head_dim (49 -> 20 us)"""
+        key = ("pv", scores.shape[-1])
+        if key not in self._pc_cache:
+            kt = scores.shape[-1] // 32
+            g = self.device.compute_with_storage_grid_size()
+            self._pc_cache[key] = ttnn.MatmulMultiCoreReuseProgramConfig(
+                compute_with_storage_grid_size=(g.x, g.y),
+                in0_block_w=max(d for d in (1, 2, 4) if kt % d == 0),
+                out_subblock_h=1,
+                out_subblock_w=4,
+                per_core_M=1,
+                per_core_N=self.cfg.head_dim // 32,
+            )
+        return self._pc_cache[key]
+
     def _linear(self, x, w, b=None):
         pc = None
         if x.shape[-2] == SUFFIX_ROWS and b is None:  # weights read from L1 like more cores (48 vs 40)
@@ -410,7 +431,7 @@ class TtPi07:
             qs = ttnn.reshape(q, (1, cfg.num_kv_heads, rep_ * q.shape[-2], cfg.head_dim))
             sc = ttnn.matmul(qs, k, transpose_b=True, compute_kernel_config=self.mm_cfg, memory_config=mc)
             sc = ttnn.transformer.attention_softmax_(sc, head_size=int(cfg.query_pre_attn_scalar), attention_mask=mask)
-            a = ttnn.matmul(sc, v, compute_kernel_config=self.mm_cfg, memory_config=mc)
+            a = ttnn.matmul(sc, v, program_config=self._pc_pv(sc), compute_kernel_config=self.mm_cfg, memory_config=mc)
             a = ttnn.reshape(a, (1, cfg.num_heads, q.shape[-2], cfg.head_dim))
             o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"])
             return o, kv
@@ -482,10 +503,10 @@ class TtPi07:
             mask = inp["suffix_mask"][cfg.is_global(i)]
             a, _ = self._attention(self._norm(x, sc, sh), L, rope, mask, kv_prefix=kvs[j])
             L1 = ttnn.L1_MEMORY_CONFIG
-            x = ttnn.add(x, ttnn.multiply(self._norm(a, L["post_attn"]), g, memory_config=L1), memory_config=L1)
+            x = ttnn.add(x, self._norm(a, g), memory_config=L1)  # g = post-attn norm weight * gate
             sc, sh, g = m["pre_feedforward_layernorm"]
             f = self._mlp(self._norm(x, sc, sh), L)
-            x = ttnn.add(x, ttnn.multiply(self._norm(f, L["post_ffw"]), g, memory_config=L1), memory_config=L1)
+            x = ttnn.add(x, self._norm(f, g), memory_config=L1)
         if not self.has_act_out:
             return x
         sc, sh = self.final_mods[step]
