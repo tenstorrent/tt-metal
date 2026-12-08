@@ -615,3 +615,94 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
         TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101); // reset z counters
     }
 }
+
+// Packs num_tiles consecutive 32x32 tiles to consecutive L1 tiles with one run of the default program.
+template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool rmw_dest = false, bool w_invalidate = true>
+inline void _llk_pack_block_(const std::uint32_t start_tile_index, const std::uint32_t address, const std::uint32_t num_tiles)
+{
+    static_assert(pack_mode == PackMode::Default, "Blackhole: _llk_pack_block_ supports PackMode::Default only");
+
+    LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
+    LLK_ASSERT(
+        ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+        "The block exceeds the destination register sync region");
+
+    if constexpr (rmw_dest)
+    {
+        program_packer_destination_t<false, w_invalidate>(address);
+    }
+
+    set_dst_write_addr(start_tile_index);
+
+    if constexpr (!rmw_dest)
+    {
+        if constexpr (w_invalidate)
+        {
+            program_packer_destination(address); // main's call, which a kernel may wrap
+        }
+        else
+        {
+            program_packer_destination_t<true, false>(address);
+        }
+    }
+
+    // Template 1 MOP: non-zero bits 19:10 override the programmed outer loop count for this run only.
+    const std::uint32_t outer_loop_len = TILE_NUM_FACES * num_tiles;
+    ckernel::ckernel_template::run_outer(TT_OP_MOP(1, outer_loop_len >> 6, (outer_loop_len & 0x3F) << 10));
+
+    // The byte-wise destination write leaves the Z counters to the last PACR's ADDR_MOD, which ends every pack at Z 0.
+    if constexpr (!rmw_dest)
+    {
+        TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0101);
+    }
+}
+
+// Packs num_tiles tiles to L1 tiles tile_stride bytes apart (a multiple of 16 below 64 KB), closing every tile so
+// block-float and padded pages stay intact.
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool rmw_dest = false, bool w_invalidate = true>
+inline void _llk_pack_block_closed_(
+    const std::uint32_t start_tile_index,
+    const std::uint32_t address,
+    const std::uint32_t num_tiles,
+    const std::uint32_t tile_stride,
+    const std::uint32_t num_faces = TILE_NUM_FACES)
+{
+    LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
+    LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT(
+        ((start_tile_index + num_tiles) <= get_dest_max_tiles<Dst, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+        "The block exceeds the destination register sync region");
+    LLK_ASSERT((tile_stride & 0xF) == 0 && tile_stride < 0x10000, "tile_stride must be a multiple of 16 below 64 KB");
+
+    if constexpr (!rmw_dest)
+    {
+        set_dst_write_addr(start_tile_index);
+    }
+
+    if constexpr (!rmw_dest && w_invalidate)
+    {
+        program_packer_destination(address); // main's call, which a kernel may wrap
+    }
+    else
+    {
+        program_packer_destination_t<!rmw_dest, w_invalidate>(address);
+    }
+
+    // The output address adds the packer W counter of channel 1 times this stride; no other pack program moves it.
+    // set_packer_strides clears the register but not the cached stride (the state store of a later PR does), so write it on every call.
+    cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_1_Wstride_RMW>(tile_stride);
+    pack_ch1_w_stride_set(tile_stride);
+
+    if constexpr (rmw_dest)
+    {
+        set_dst_write_addr(start_tile_index);
+    }
+
+    for (std::uint32_t tile = 0; tile < num_tiles; tile++)
+    {
+        ckernel::ckernel_template::run_outer(TT_OP_MOP(1, 0, num_faces << 10));
+        TTI_INCADCZW(p_setadc::PAC, 1, 0, 1, 0);
+    }
+
+    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b1101);
+}
