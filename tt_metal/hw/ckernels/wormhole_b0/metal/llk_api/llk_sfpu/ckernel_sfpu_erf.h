@@ -39,8 +39,7 @@ namespace ckernel::sfpu {
 //            0 in the negative tail (decomposed GELU and other composite ops rely on it).
 // Checked on every positive FP32 input (erf is odd) with a bit-exact SFPMAD model of Blackhole and
 // Wormhole: at most 1 ULP from erf computed in double precision. There is no reciprocal, so the
-// approximate mode is as accurate as the exact one. Fit, model and exhaustive check:
-// https://github.com/Maher75017/tt-erf-fp32
+// approximate mode is as accurate as the exact one.
 constexpr float ERF_INPUT_CLAMP = 3.921875f;
 constexpr float ERF_SPLIT = 1.0f;
 constexpr float ERF_CENTER = 2.46875f;
