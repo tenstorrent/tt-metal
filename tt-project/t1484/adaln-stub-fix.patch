@@ -1,0 +1,10 @@
+--- a/models/tt_dit/tests/unit/test_minimax_h3_adaln_precompute.py
++++ b/models/tt_dit/tests/unit/test_minimax_h3_adaln_precompute.py
+@@ -288,6 +288,7 @@
+         _log=logs.append,
+         _host_log=logs.append,
+     )
++    fake._timestep_rows = lambda timestep, endpoint: pm.MiniMaxH3Pipeline._timestep_rows(fake, timestep, endpoint)
+     fake._timestep_inputs = lambda levels: pm.MiniMaxH3Pipeline._timestep_inputs(fake, levels)
+     return fake, logs
+ 
