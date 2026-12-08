@@ -50,6 +50,8 @@ flasho*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_MODE=acc
 flashs*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
+# job 2 of task 1517: a label with h4all sets the driver's HiFi4 switch for every transformer compute config
+case $LABEL in *h4all*) export T1517_HIFI4_ALL=1 ;; *) unset T1517_HIFI4_ALL ;; esac
 unset T1205_FIRST; case $LABEL in flashs*) NAME=flashS ;; *) NAME=flashO ;; esac  # the clips' name prefix
 DRIVER=$P/t1517/drive_dump1517.py
 export T1205_ADAPTER=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors

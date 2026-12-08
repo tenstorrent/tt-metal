@@ -13,8 +13,11 @@ now() { TZ=America/Toronto date '+%H:%M %Z'; }
 say() { echo "$(now) $*" | tee -a $D/$N.log; }
 mkdir -p $R17/out $R17/tmp
 spec=$D/spec-$N.txt
-printf 'ID=flash-t1517-%s\nTASK=t1517\nCONFIG=flash-t1517-%s\nTIMEOUT=450\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1517.sh %s %s 400 %s -\n' \
-  $N $LABEL $R17 $P/t636/env636.yaml $D $SHA $LABEL "$PLAN" > $spec.tmp && mv $spec.tmp $spec
+# T1517_TIMEOUT: the broker time limit of a job (450 as job 141 ran; 600, the cap, for an arm whose device time is not
+# measured yet); run1517.sh gets 50 s less as its own budget.
+TMO=${T1517_TIMEOUT:-450}; case $TMO in 450|600) ;; *) echo "T1517_TIMEOUT is 450 or 600" >&2; exit 2 ;; esac
+printf 'ID=flash-t1517-%s\nTASK=t1517\nCONFIG=flash-t1517-%s\nTIMEOUT=%s\nWORKDIR=%s\nENV=%s\nCMD=bash %s/run1517.sh %s %s %s %s -\n' \
+  $N $LABEL $TMO $R17 $P/t636/env636.yaml $D $SHA $LABEL $((TMO - 50)) "$PLAN" > $spec.tmp && mv $spec.tmp $spec
 FAIL=1
 for k in $(seq 1 $MAX); do
   bash $D/run1517.sh $SHA $LABEL check "$PLAN" - >> $D/$N.log 2>&1 || { say "$N.$k input check failed (nothing submitted): $(tail -1 $D/$N.log)"; FAIL=13; break; }

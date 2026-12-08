@@ -55,7 +55,7 @@ from models.tt_dit.models.transformers.minimax_h3 import transformer_minimax_h3 
 from models.tt_dit.utils.tensor import local_device_to_torch as _to_torch1517
 
 DUMP = {"name": None, "i": 0, "errors": []}
-_DUMP_ROWS = {"x": 34272, "v": 34272, "xa": 512, "va": 512}  # a little past the 32256 video and 356 audio rows in use
+_DUMP_ROWS = {"x": 34272, "v": 34272, "xa": 512, "va": 512, "p": 8192, "cv": 4096, "ca": 4096}  # a little past the 32256 video and 356 audio rows in use
 _forward1517 = _tm1517.MiniMaxH3Transformer3DModel.forward
 
 
@@ -85,6 +85,57 @@ def _forward_dump1517(self, *, traced=False, **inputs):
 
 
 _tm1517.MiniMaxH3Transformer3DModel.forward = _forward_dump1517
+
+# Job 2 (a): the step-invariant inputs of a request (prompt rows, start-picture rows), kept once per dumped clip, so they
+# can be set beside the reference's text state and condition rows.
+_sources1517 = _tm1517.MiniMaxH3Transformer3DModel.prepare_static_sources
+
+
+def _sources_dump1517(self, **kw):
+    if DUMP["name"] is not None and DUMP.get("src") != DUMP["name"]:
+        DUMP["src"] = DUMP["name"]
+        for kind, key in (("p", "prompt_1BLP"), ("cv", "condition_video_1BKC"), ("ca", "condition_audio_1BKC")):
+            if kw.get(key) is not None:
+                _keep1517(kind, 0, kw[key])
+        try:
+            d = Path(os.environ["T1205_ROOT"]) / "fwd" / DUMP["name"]
+            d.mkdir(parents=True, exist_ok=True)
+            meta = {k: (list(v.shape) if hasattr(v, "shape") else v) for k, v in kw.items() if k != "traced"}
+            (d / "sources.json").write_text(json.dumps(meta, default=str, indent=1) + "\n")
+        except Exception as e:  # noqa: BLE001
+            DUMP["errors"].append(f"sources.json: {type(e).__name__}: {e}"[:300])
+    return _sources1517(self, **kw)
+
+
+_tm1517.MiniMaxH3Transformer3DModel.prepare_static_sources = _sources_dump1517
+
+# Job 2 (b), T1517_HIFI4_ALL=1: every compute kernel config made by code under transformers/minimax_h3/ (or by a layer it
+# builds) runs HiFi4 with approx mode off. The fp32 accumulation flags stay as the tree sets them. The VAE, the text
+# encoder and the audio path keep their own configs, so only the transformer differs from job 141.
+HIFI1517 = {"on": os.environ.get("T1517_HIFI4_ALL") == "1", "sites": {}}
+if HIFI1517["on"]:
+    import sys as _sys1517
+
+    _cfg1517 = ttnn.init_device_compute_kernel_config
+
+    def _cfg_hifi1517(*a, **kw):
+        f, site, inside, depth = _sys1517._getframe(1), None, False, 0
+        while f is not None and depth < 60:
+            fn = f.f_code.co_filename
+            if site is None:
+                site = f"{fn.rsplit('/', 1)[-1]}:{f.f_lineno}"
+            if "/transformers/minimax_h3/" in fn:
+                inside = True
+                break
+            f, depth = f.f_back, depth + 1
+        if inside:
+            key = f"{site} was {kw.get('math_fidelity')} approx {kw.get('math_approx_mode')}"
+            kw["math_fidelity"] = ttnn.MathFidelity.HiFi4
+            kw["math_approx_mode"] = False
+            HIFI1517["sites"][key] = HIFI1517["sites"].get(key, 0) + 1
+        return _cfg1517(*a, **kw)
+
+    ttnn.init_device_compute_kernel_config = _cfg_hifi1517
 # --- end of task 1517's change, but for the two lines around the pipeline call in _render ---
 
 ROOT = Path(os.environ["T1205_ROOT"])
@@ -182,7 +233,7 @@ def _plain(v):
 
 
 def _switches():
-    return {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "TT_DIT_"))}
+    return {k: v for k, v in sorted(os.environ.items()) if k.startswith(("MINIMAX_H3_", "H3_", "LTX_", "TT_DIT_", "T1517_"))}
 
 
 def _host():
@@ -305,6 +356,7 @@ def _render(pipeline, c, req, image, first, last):
     if DUMP["errors"]:
         logger.warning(f"T1517 dump errors: {DUMP['errors']}")
     logger.info(f"T1517 {name}: {DUMP['i']} forwards seen by the dump hook")
+    logger.info(f"T1517 hifi4-all {HIFI1517['on']}: {sum(HIFI1517['sites'].values())} configs set: {json.dumps(HIFI1517['sites'])}")
     call_s = time.perf_counter() - t
     video = out.video
     video = video.result() if hasattr(video, "result") else video
