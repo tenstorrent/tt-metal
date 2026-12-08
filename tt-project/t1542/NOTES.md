@@ -77,3 +77,19 @@ against our tree's `packing_ref2va.build_ref2va_packed_sequence` at bb3645e89ac9
 Next step: write `ref1542.py` (copy of `tt-project/t1296/ref1296.py` + the seeded noise + the layout
 patch + 243 frames), test noise shas and layout on blx04 through `fasth3-cpu`, write the box chain from
 `tt-project/t1536/bean/`, wait model-free on the Beanfield route and a free host.
+
+## State (2026-12-08 17:50 EST, after the 5th compaction)
+
+Written, compile under the authors' venv python, not yet run:
+- `ref1542.py`: copy of `tt-project/t1296/ref1296.py` + 243 frames + `--our-noise 1` (the four draws replaced by our
+  arm's noise by seed, sha check against `--arm-json`) + `--anchored 1` (the authors' `build_ref2va_packed_sequence`
+  wrapped: position ids rewritten to our anchored layout, `layout.pt` saved, `--layout-check <layout-tree-N.pt>`
+  compares with our tree's by tensor). Stages `--stage text|probe|run` as in task 1296; forwards saved and replayed.
+- `anchor1542.py`: the layout rewrite (`anchor_position_ids`), `check_against_tree`, `OurNoise`, `noise_rows_sha`.
+- `tree1542.py <out> <N,N,...>`: in our tree's environment (bb3645e89ac9), no model: our packed sequence for two
+  pictures anchored first and last at N text rows -> `layout-tree-<N>.pt`, and the noise shas by the tree's own draws.
+
+Still to do, in order: (1) run `tree1542.py` and a check script in the authors' venv on blx04 through `fasth3-cpu`
+(noise shas 756ec1996d7212f7 / f5a87675ae07fbcc / 87c0e8f4c39335bb; position ids equal by tensor); (2) the box chain
+from `tt-project/t1536/bean/`; (3) wait model-free on the Beanfield route and a free host; (4) after the render:
+`read1542.py` rows, sheet, PSNR, framing, the verdict and the note to sulphur.
