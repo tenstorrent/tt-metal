@@ -262,9 +262,11 @@ def packed_forward_refusals(
     use_trace: bool = False,
     d2h_acks: bool = False,
     indexer_indices: bool = False,
+    kv_record: bool = False,
     traced_forward: bool = False,
     forward_d2h_acks: bool = False,
     forward_indexer_indices: bool = False,
+    forward_kv_record: bool = False,
     forward_mtp: bool = False,
 ) -> list:
     """Why a configuration cannot run ``forward_chunks`` chunks per forward (empty list: it can).
@@ -277,7 +279,11 @@ def packed_forward_refusals(
       KV-writing layer.
     - ``forward_indexer_indices`` (supports_packed_forward_indexer_indices): it takes and leaves a pipeline
       boundary's indexer indices for every chunk of the forward, packed in one tensor of the runtime's
-      indexer_indices_shape().
+      tail_spec("indexer_indices").
+    - ``forward_kv_record`` (supports_packed_forward_kv_record): it takes and leaves a pipeline boundary's KV-sharing
+      record (tt/mla/kv_sharing.py) for every chunk of the forward, packed in one tensor of tail_spec("kv_record").
+      Without a packed prefill_forward the runner runs the chunks one by one through prefill_chunk, which carries
+      no boundary tail.
     - ``forward_mtp`` (supports_packed_forward_mtp): its prefill_forward takes one MTP lookahead block and one
       provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``)."""
     if forward_chunks == 1:
@@ -296,6 +302,11 @@ def packed_forward_refusals(
             "a multi-rank runtime passes indexer indices between ranks, which this adapter's packed forward does not "
             "carry"
         )
+    if kv_record and not (supports_packed_forward and forward_kv_record):
+        reasons.append(
+            "a multi-rank runtime passes a KV-sharing record between ranks, which this adapter's packed forward does "
+            "not carry"
+        )
     return reasons
 
 
@@ -307,6 +318,7 @@ def packed_forward_capabilities(adapter) -> dict:
         "traced_forward": adapter.supports_packed_forward_trace,
         "forward_d2h_acks": adapter.supports_packed_forward_d2h_acks,
         "forward_indexer_indices": adapter.supports_packed_forward_indexer_indices,
+        "forward_kv_record": adapter.supports_packed_forward_kv_record,
         "forward_mtp": adapter.supports_packed_forward_mtp,
     }
 

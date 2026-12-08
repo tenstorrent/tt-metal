@@ -271,6 +271,16 @@ def test_packed_forward_refusals():
         4, supports_packed_forward=False, indexer_indices=True, forward_indexer_indices=True
     )
     assert "indexer indices" in reason
+    # A KV-sharing record between ranks: lifted only by a prefill_forward that carries every chunk's; the one-by-one
+    # prefill_chunk path carries none.
+    assert packed_forward_refusals(4, kv_record=True, forward_kv_record=True, **lifted) == []
+    assert packed_forward_refusals(1, supports_packed_forward=False, kv_record=True) == []
+    (reason,) = packed_forward_refusals(4, supports_packed_forward=True, kv_record=True)
+    assert "KV-sharing record" in reason
+    (reason,) = packed_forward_refusals(4, supports_packed_forward=False, kv_record=True, forward_kv_record=True)
+    assert "KV-sharing record" in reason
+    reasons = packed_forward_refusals(4, supports_packed_forward=True, indexer_indices=True, kv_record=True)
+    assert len(reasons) == 2
 
 
 def test_packed_forward_mtp_refusal():
@@ -306,6 +316,7 @@ def test_packed_forward_capabilities_name_every_flag():
         supports_packed_forward_trace=True,
         supports_packed_forward_d2h_acks=False,
         supports_packed_forward_indexer_indices=True,
+        supports_packed_forward_kv_record=False,
         supports_packed_forward_mtp=False,
     )
     caps = packed_forward_capabilities(adapter)
@@ -314,6 +325,7 @@ def test_packed_forward_capabilities_name_every_flag():
         "traced_forward": True,
         "forward_d2h_acks": False,
         "forward_indexer_indices": True,
+        "forward_kv_record": False,
         "forward_mtp": False,
     }
     (reason,) = packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps)
