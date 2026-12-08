@@ -268,3 +268,22 @@ Next step: when tt-project/t1511/chain1511t-lzon15a.done exists: `python3 tt-pro
 table /home/smarton/fasth3/data/t1511/out/ab-lzoff15a-lzon15a.jsonl`; read QUAL-lzon15a-vs-lzoff15a-n362.txt (waiter
 qual1511-15a of run 5799); make the ON-minus-OFF x8 video for 15 s; final hand-off: nothing landed, follow-ups (device
 numerics on the dumps and the fix; profile with task 1496's marks for the 25 against 114.7 ms gap; VBench once a host is up).
+
+### Likely cause of the flicker (15:35 EST 12-08; from the code, not yet shown by a measure)
+- The Phase 1 exp of the dense kernel is the fast exp (exp_packthread_tile_init<true, scale, InputClamping::None>;
+  ckernel_sfpu_exp.h: bits = int16(x * 256/ln2 * scale + 32500.818) << 15): 2^floor * (1 + fraction), i.e. linear inside
+  each octave. Its relative error (about +-3 %) is a function of the input's position inside the octave only.
+- Exact path: every row's exp input is s - (the row's running max), so the row's peak sits at the same place in the
+  octave every time; for a still token the error is the same in every frame (a fixed bias, no flicker).
+- Lazy accept path: the input is s - (a stale max of an earlier, unrelated K chunk), so the peak's place in the octave is
+  shifted by the row's own growth, which differs from row to row and frame to frame: the same +-3 % error, but no longer
+  fixed in time. That reads as equal error against float64 and more flicker on still areas, which is what the clips show.
+- Why the CPU table of step 3 did not see it: numerics-10s.md / numerics-15s.md were made with `--exp math` (their
+  "options:" line), not the device's fast exp. emul1511.py has `--exp fast`; run started 15:33 EST on f1_b00, f1_b23
+  (detached emul1511-fast of run 5799, out /home/smarton/fasth3/data/t1511/tmp/numerics-10s-fastexp.md).
+- Why the sparse kernel does not show it (guess): its first member chunk of a row holds the row's own neighbourhood, so the
+  stale max is already the peak; in the dense ring the first K chunk is rows 0-511 of the device's slice.
+- Fix candidates for a follow-up (CPU emulation first, with a still-token frame-to-frame measure, then the kernel):
+  (1) round the lazy reference max up to a whole octave (ln2 / scale), so every chunk of a row is computed at one fixed
+  place in the octave whatever the reference; (2) feed each Q chunk its own K chunk first; (3) the exact exp in
+  Phase 1 on the lazy path (costs time; may eat the gain).
