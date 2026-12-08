@@ -1,0 +1,11 @@
+23:39:00 UTC start on bh-glx-803-d26u02
+pid 625502 TERM (smarton: bash -c env CPUS=16-31 THREADS=16 NEED_GB=240 bash /mnt/raid/smarton/fasth3-t1542/bin/job1542.sh >> bean-ref.log 2>&1; echo $? > bean-ref.rc )
+pid 625503 TERM (smarton: /mnt/raid/smarton/fasth3-t1542/venv/bin/python -I /mnt/raid/smarton/fasth3-t1542/bin/ref1542.py --stage run --out /mnt/raid/smarton/fasth3-t1542/ref-lxr-fl-s44 --prompt-file /mnt/raid/smarton/fasth3-t)
+pid 638132 TERM (smarton: bash -c env CPUS=16-31 THREADS=16 bash /mnt/raid/smarton/fasth3-t1536/bin/job1536.sh >> bean-bf16.log 2>&1; echo $? > bean-bf16.rc )
+pid 660894 TERM (smarton: bash /mnt/raid/smarton/fasth3-t1542/bin/guard1542.sh 625503 )
+pid 645834 TERM (smarton: bash /mnt/raid/smarton/fasth3-t1536/bin/guard1536.sh 638133 )
+pid 660896 left alone (gone)
+pid 638133 TERM (smarton: /mnt/raid/smarton/fasth3-t1536/venv/bin/python -I /mnt/raid/smarton/fasth3-t1536/bin/ref1517.py flash --out /mnt/raid/smarton/fasth3-t1536/ref-bf16-s42 --prompt-file /mnt/raid/smarton/fasth3-t1536/in/)
+23:39:22 UTC after
+FastH3 processes left (command lines naming /mnt/raid/smarton/fasth3-):
+END left

@@ -47,3 +47,18 @@ State at 18:40 EST 2026-12-08 (run 5868, handed off `waiting` on `tt-project/t15
 - Left alone on purpose: `bin/fasth3-checks-spill-ready` and `-ran` (read-only probes that name yyz2-d26u02),
   `delivery.checks_spill_hosts` (the user's setting), the machine list in project.json and the memory files.
 - Obligation o612: progress recorded 18:35 EST; the receipt only after the folders are gone and the records closed.
+
+
+## State at 18:42 EST 12-08 (run 5868, after the 4th compaction)
+
+- Outage records of the three boxes got `covers: workloads` at 18:37 EST: clean-up ssh passes.
+- yyz2-d26u02: six processes of tasks 1542 and 1536 ended by TERM at 18:39:00 EST (log `end-yyz2-d26u02.log`),
+  none left at 18:39:22 EST. Note posted.
+- Sizes inside the six folders on yyz2-d26u02: `du-yyz2-d26u02.txt`.
+- Next, in this order: (1) copy the small result folders to `/home/smarton/fasth3/data/t1548-kept/<box>/`
+  (d26u02: score/runs, checks/checks, t1536 ref-bf16-s42+detach, t1542 ref-lxr-fl-s44+detach, t1469 detach,
+  dev1452 out+tmp+in+logs; d35u08: dev1452 out, jobs, tasks, detach, logs; b20u20: nothing),
+  (2) remove the `/mnt/raid/smarton/fasth3-*` folders on each box (detached), `ls -d` after,
+  (3) close the machine changes (d26u02: 8072 8128 8147 8184 8192 8233 8236 8278 8279; d35u08: 7948 8000 8073
+  8146 8234 8250; b20u20: 7944), (4) final per-box `ttp note`, (5) bean-off stays unless Quad's row reads free,
+  (6) obligation o612 receipt, result.json.
