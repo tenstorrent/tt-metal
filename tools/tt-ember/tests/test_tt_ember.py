@@ -166,9 +166,9 @@ def test_equivalent_environment_settings_compare_equal():
 
 
 def test_positive_int_rejects_zero_and_negative_values():
-    with pytest.raises(argparse.ArgumentTypeError):
+    with pytest.raises(argparse.ArgumentTypeError):  # allow-pytest.raises: root conftest is excluded
         common.positive_int("0")
-    with pytest.raises(argparse.ArgumentTypeError):
+    with pytest.raises(argparse.ArgumentTypeError):  # allow-pytest.raises: root conftest is excluded
         common.positive_int("-1")
     assert common.positive_int("1") == 1
 
