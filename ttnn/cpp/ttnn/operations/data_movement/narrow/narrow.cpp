@@ -72,10 +72,14 @@ ttnn::Tensor narrow(
         tt::constants::TILE_HEIGHT,
         start,
         length);
+    const uint64_t start_bytes = static_cast<uint64_t>(start) * input_tensor.element_size();
     TT_FATAL(
-        input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width || start % buffer->alignment() == 0,
-        "Narrowing on width for ROW_MAJOR layout requires start ({}) to be aligned to buffer alignment ({})",
+        input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width || start_bytes % buffer->alignment() == 0,
+        "Narrowing on width for ROW_MAJOR layout requires the start byte offset ({} = start {} * element size {}) "
+        "to be aligned to buffer alignment ({} bytes)",
+        start_bytes,
         start,
+        input_tensor.element_size(),
         buffer->alignment());
 
     // Update global config for narrowed tensor. Only replicated MeshBuffers are supported:
@@ -87,6 +91,13 @@ ttnn::Tensor narrow(
     // Handle INTERLEAVED DRAM buffers
     if (input_tensor.memory_config().buffer_type() == ttnn::BufferType::DRAM &&
         input_tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
+        TT_FATAL(
+            input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width,
+            "Narrowing on the last dimension is not supported for ROW_MAJOR DRAM INTERLEAVED tensors, since each page "
+            "holds a full row. Got dimension {} of a rank-{} tensor.",
+            dim,
+            input_tensor_shape.size());
+
         // For DRAM interleaved, narrowing is only supported on the first non-trivial dimension
         // (dimensions with size > 1). All preceding dimensions must be of size 1.
         bool all_preceding_dims_trivial = true;
@@ -147,6 +158,12 @@ ttnn::Tensor narrow(
 
     // Handle sharded L1 buffers
     if (input_tensor.memory_config().buffer_type() == ttnn::BufferType::L1 && input_tensor.is_sharded()) {
+        TT_FATAL(
+            input_tensor.shard_spec().has_value(),
+            "Narrowing is not supported for ND-sharded L1 tensors (memory layout {}); only HEIGHT, WIDTH and BLOCK "
+            "sharded tensors with a 2D shard spec are supported",
+            input_tensor.memory_config().memory_layout());
+
         // Compute internal block size for non-last dimensions
         uint64_t elements_per_row = 1;
         for (uint32_t i = dim + 1; i < input_tensor_shape.size() - 1; ++i) {
@@ -166,6 +183,15 @@ ttnn::Tensor narrow(
         // Process narrowing based on dimension
         if (narrow_width) {
             // Narrowing on last dimension
+            TT_FATAL(
+                input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT ||
+                    (start % current_shard_shape[1] == 0 && length % current_shard_shape[1] == 0),
+                "Narrowing on last dimension for ROW_MAJOR L1 sharded tensor only supports full shards, since each "
+                "page holds a full shard row. Got start {} and length {} with shard shape ({}, {})",
+                start,
+                length,
+                current_shard_shape[0],
+                current_shard_shape[1]);
             if (current_shard_shape[0] == page_shape[0] &&
                 (start % current_shard_shape[1] + length) <= current_shard_shape[1]) {
                 // Splitting shard on last dimension

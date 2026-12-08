@@ -323,6 +323,122 @@ def test_narrow_rejects_window_into_tile_padding(input_shape, dim, start, length
 
 
 @pytest.mark.parametrize(
+    "dtype, shard_width",
+    [(ttnn.uint8, 16), (ttnn.bfloat16, 8), (ttnn.float32, 4)],
+    ids=["uint8", "bfloat16", "float32"],
+)
+@pytest.mark.parametrize("start_shard, num_shards", [(1, 1), (2, 1), (4, 2)])
+def test_narrow_row_major_width_sharded_byte_aligned_start(dtype, shard_width, start_shard, num_shards, device):
+    # Regression for #68326: start is in elements, the buffer alignment is in bytes.
+    # Every shard here is 16 bytes wide, so each start below is 16-byte aligned for all dtypes.
+    input_shape = (1, 1, 32, 8 * shard_width)
+    start = start_shard * shard_width
+    length = num_shards * shard_width
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))}),
+            (32, shard_width),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    torch_input_tensor = torch.randint(0, 128, input_shape, dtype=tt_dtype_to_torch_dtype[dtype])
+    torch_result = torch.narrow(torch_input_tensor, 3, start, length)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=dtype, device=device, memory_config=memory_config)
+    ttnn_output = ttnn.narrow(input_tensor, 3, start, length)
+
+    output = ttnn.to_torch(ttnn.to_memory_config(ttnn_output, ttnn.DRAM_MEMORY_CONFIG))
+    assert_equal(torch_result, output)
+
+
+def _l1_sharded_memory_config(memory_layout, shard_shape):
+    return ttnn.MemoryConfig(
+        memory_layout,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))}),
+            shard_shape,
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "input_shape, dim, start, length, layout, memory_config, message",
+    [
+        (
+            (1, 64),
+            -1,
+            32,
+            32,
+            ttnn.ROW_MAJOR_LAYOUT,
+            ttnn.DRAM_MEMORY_CONFIG,
+            "not supported for ROW_MAJOR DRAM INTERLEAVED",
+        ),
+        (
+            (64,),
+            0,
+            32,
+            32,
+            ttnn.ROW_MAJOR_LAYOUT,
+            ttnn.DRAM_MEMORY_CONFIG,
+            "not supported for ROW_MAJOR DRAM INTERLEAVED",
+        ),
+        (
+            (4, 64, 64),
+            0,
+            0,
+            2,
+            ttnn.TILE_LAYOUT,
+            ttnn.MemoryConfig(
+                ttnn.BufferType.L1,
+                ttnn.NdShardSpec(
+                    ttnn.Shape([1, 32, 32]),
+                    ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))}),
+                ),
+            ),
+            "not supported for ND-sharded",
+        ),
+        (
+            (1, 1, 8, 64),
+            -1,
+            0,
+            32,
+            ttnn.ROW_MAJOR_LAYOUT,
+            _l1_sharded_memory_config(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (1, 64)),
+            "ROW_MAJOR L1 sharded tensor only supports full shards",
+        ),
+        (
+            (1, 1, 32, 64),
+            -1,
+            4,
+            8,
+            ttnn.ROW_MAJOR_LAYOUT,
+            _l1_sharded_memory_config(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (32, 8)),
+            "aligned to buffer alignment",
+        ),
+    ],
+    ids=[
+        "dram_rm_last_dim",
+        "dram_rm_rank1",
+        "l1_nd_sharded",
+        "l1_height_sharded_rm_width_inside_shard",
+        "l1_width_sharded_rm_unaligned_start",
+    ],
+)
+def test_narrow_rejects_unsupported_input(
+    input_shape, dim, start, length, layout, memory_config, message, device, expect_error
+):
+    # Regression for #68326: these used to fail with low-level buffer/tensor-spec errors instead of a narrow error.
+    torch_input_tensor = torch.rand(input_shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input_tensor, layout=layout, device=device, memory_config=memory_config)
+    with expect_error(RuntimeError, message):
+        ttnn.narrow(input_tensor, dim, start, length)
+
+
+@pytest.mark.parametrize(
     "input_shape, dim, start, length",
     [
         ((1, 1, 40, 64), 2, 0, 32),
