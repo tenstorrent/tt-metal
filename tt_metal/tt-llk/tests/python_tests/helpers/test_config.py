@@ -2109,12 +2109,10 @@ class TestConfig:
         )
         built = trisc_dir / f"{sha256(fixed.encode()).hexdigest()}.elf"
         check = os.environ.get("LLK_TRISC_REUSE") == "check"
-        with FileLock(f"{built}.lock"):
-            if built.exists() and not check:
-                shutil.copyfile(built, command[-1])
-                return
+        if check:
             run_shell_command(command, cwd, source)
-            if built.exists():
+        with FileLock(f"{built}.lock"):
+            if built.exists() and check:
                 stripped = []
                 for elf, suffix in ((built, ".reused"), (command[-1], ".built")):
                     out = built.with_suffix(suffix)
@@ -2127,6 +2125,11 @@ class TestConfig:
                         f"LLK_TRISC_REUSE=check: {command[-1]} differs from the ELF reuse gives"
                     )
                 return
+            if built.exists():
+                shutil.copyfile(built, command[-1])
+                return
+            if not check:
+                run_shell_command(command, cwd, source)
             partial = Path(f"{built}.tmp")
             shutil.copyfile(command[-1], partial)
             os.replace(partial, built)
