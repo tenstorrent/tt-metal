@@ -258,6 +258,52 @@ path-groups:
             - tt_metal/sfpi-info.sh
             - tt_metal/sfpi-version
           groups: [image]
+    # llk-perf-inputs-changed.sh's case: one scan of its own, because the LLK
+    # perf legs must not inherit the main scan's narrower `llk-perf` rule. Arms
+    # keep the script's order, first match wins, patterns verbatim.
+    # `llk-perf-exempt` marks the arms the script answers false for and that no
+    # member reads (a rule needs a group).
+    # Superset: the script keeps a tests/python_tests/test_*.py edit only when
+    # a perf_*.py imports that module, read from the tree; a path rule cannot,
+    # so every such edit counts. The script also leaves deletions out;
+    # TorrentCI counts them.
+    - rules:
+        - paths: [tt_metal/tt-llk/tests/python_tests/test_*.py]
+          groups: [llk-perf-inputs]
+        - paths:
+            - tt_metal/tt-llk/tt_llk_quasar/**
+            - tt_metal/hw/ckernels/quasar/**
+            - tt_metal/tt-llk/tests/python_tests/accuracy/**
+            - tt_metal/tt-llk/tests/hardware_free/**
+            - tt_metal/tt-llk/tests/run_hardware_free.sh
+            - tt_metal/tt-llk/tests/run_quasar_regression.sh
+            - tt_metal/tt-llk/tests/run_ttsim_regression.sh
+            - tt_metal/tt-llk/tests/render_ttsim_report.py
+            - '*.md'
+          groups: [llk-perf-exempt]
+        - paths: [tt_metal/tt-llk/tests/*/quasar/**]
+          groups: [llk-perf-exempt]
+        - paths: [tt_metal/tt-llk/tests/helpers/*/*quasar*]
+          groups: [llk-perf-exempt]
+        - paths:
+            - tt_metal/sfpi-info.sh
+            - tt_metal/sfpi-version
+            - tt_metal/tt-llk/tests/requirements.txt
+            - tt_metal/tt-llk/tt_llk_wormhole_b0/**
+            - tt_metal/hw/ckernels/wormhole_b0/**
+            - tt_metal/tt-llk/tt_llk_blackhole/**
+            - tt_metal/hw/ckernels/blackhole/**
+            - tt_metal/tt-llk/common/**
+            - tt_metal/tt-llk/tests/**
+            - tt_metal/hw/inc/internal/tt-1xx/wormhole/**
+            - tt_metal/hw/inc/internal/tt-1xx/blackhole/**
+            - tt_metal/hw/inc/internal/risc_attribs.h
+            - tt_metal/tt-llk/perf/**
+            - .github/workflows/llk-perf-impl.yaml
+            - .github/workflows/llk-perf-gate-impl.yaml
+            - .github/scripts/llk-perf-*.sh
+            - tests/pipeline_reorg/llk_perf_merge_gate_tests.yaml
+          groups: [llk-perf-inputs]
   implies:
     submodule: [tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, tt-train, tools, any-code, cmake, tt-metalium-api-headers]
     workflows: [tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, tt-train, tools, any-code, cmake]
