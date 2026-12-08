@@ -30,8 +30,8 @@ projection in updated mode) bytes per activation (and pJ/byte) do depend on the 
 
 LONG_MATMUL_MODE (see tools/tt-ember/README.md) selects the op list and the batch sizing:
 
-  * updated (default): the full SwiGLU block -- gate and up projections, silu(gate) * up, and
-    both residual adds, with distinct operands. Every op's batch is sized before the first
+  * updated (default): the 14-op SwiGLU variant -- gate and up projections, silu(gate) * up,
+    and both residual adds, with distinct operands. Every op's batch is sized before the first
     interval and refined from the timing at the chosen batch, so the idle gaps (where parser.py
     measures the baseline) hold only one allocation and one warm-up call;
   * legacy: the 12 ops the published Table 4 measured (no gate projection, no second residual
@@ -40,6 +40,7 @@ LONG_MATMUL_MODE (see tools/tt-ember/README.md) selects the op list and the batc
 
 The workload always runs on device 0.
 """
+
 import argparse
 import os
 import sys

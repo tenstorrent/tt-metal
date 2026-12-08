@@ -1,15 +1,18 @@
 # Per-op power and energy breakdown of a transformer decoder block
 
-Measures every op of a Llama-style decoder block separately and reports, per op, its dynamic
+Measures the main ops of a Llama-style decoder block separately and reports, per op, its dynamic
 power, its energy per activation, and its energy per FLOP.
 
 `LONG_MATMUL_MODE` (see `tools/tt-ember/README.md`) picks the op list:
 
-* `updated` (default): the full SwiGLU block — `matmul_ffn_gate` and `matmul_ffn_up`,
-  `silu`, `gate_mul` on two distinct tensors, and both residual adds (14 ops);
+* `updated` (default): the 14-op SwiGLU variant — `matmul_ffn_gate` and `matmul_ffn_up`,
+  `silu`, `gate_mul` on two distinct tensors, and both residual adds;
 * `legacy`: the 12 ops the published p100a results measured. That list has no gate projection
   and no second residual add, and `residual_add` and `gate_mul` use one tensor as both
   operands, so its sum is not a full block. Use it to reproduce the published numbers.
+
+Neither list includes RoPE, attention scaling or a causal mask, or head split/merge. The summed
+totals and per-op shares cover only the listed ops.
 
 Updated mode also sizes every op's batch before the first interval, so the idle gaps, where
 `parser.py` measures the baseline, hold only one allocation and one warm-up call. Legacy sizes

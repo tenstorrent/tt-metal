@@ -24,16 +24,21 @@ so they go with the legacy list:
     TT_METAL_DEVICE_PROFILER=1 LONG_MATMUL_MODE=legacy python3 probe_op_core_grids.py \\
         --seq 1024 --hidden 2048 --ffn 8192 --heads 16 --batches 32,7,7,7,3,14,21,35,5,9,10,5
 """
+
 import argparse
 import csv
 import os
 import sys
 from pathlib import Path
 
+# common.py lives one directory up. Import it before ttnn so the environment check comes first.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common import tt_metal_env_enabled  # noqa: E402
+
 if not os.environ.get("TT_METAL_HOME"):
     sys.stderr.write("TT_METAL_HOME is not set.\n")
     raise SystemExit(2)
-if os.environ.get("TT_METAL_DEVICE_PROFILER") != "1":
+if not tt_metal_env_enabled("TT_METAL_DEVICE_PROFILER"):
     sys.stderr.write("Set TT_METAL_DEVICE_PROFILER=1 so the device profiler records anything.\n")
     raise SystemExit(2)
 # Without it ReadDeviceProfiler() keeps the records until the device closes, and every op would
@@ -109,17 +114,19 @@ def main():
         for idx, (name, factory) in enumerate(factories, start=1):
             b = batches[idx - 1] if idx - 1 < len(batches) else 1
             while True:
+                fn = None
                 try:
                     fn, _, _ = factory(b)
+                    for _ in range(args.reps):
+                        fn()
+                    ttnn.synchronize_device(device)
                     break
                 except Exception as e:
+                    fn = None  # free this batch's tensors before allocating another
                     if b == 1 or not wl.is_out_of_memory(e):
                         raise
                     b = max(1, b // 2)
 
-            for _ in range(args.reps):
-                fn()
-            ttnn.synchronize_device(device)
             ttnn.ReadDeviceProfiler(device)
 
             hdr, rows = read_csv_rows()
