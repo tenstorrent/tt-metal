@@ -94,13 +94,12 @@ class MiniMaxH3TransformerBlock(Module):
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
-        """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
-        no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`, with a pruned checkpoint's default
-        under `adaln_curve`), read with the block table's floor at the `agmm_table_floor_rows`.
-        `pruned_speed_defaults` False leaves a pruned checkpoint the pins and matmul
-        fidelities of a full one, flags aside. `ff1_output_dtype` is the dtype of the feed-forward's ff1 -> ff2
-        intermediate (None: bfloat16)."""
+        """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so no
+        per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`, with a pruned checkpoint's default under
+        `adaln_curve`), read with the block table's floor at the `agmm_table_floor_rows`. `pruned_speed_defaults` False
+        leaves a pruned checkpoint the pins and matmul fidelities of a full one, flags aside. `ff1_output_dtype` is the
+        dtype of the feed-forward's ff1 -> ff2 intermediate (None: bfloat16)."""
         super().__init__()
 
         grid = mesh_device.compute_with_storage_grid_size()

@@ -2072,6 +2072,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The ladder rungs whose fused matmuls read the block table with its floor (`agmm_block_size`): none."""
         return ()
 
+    def _table_floor_rows(self) -> frozenset[int]:
+        """`_table_floor_rungs` as the transformer reads them: token rows per device."""
+        return frozenset(rung // self.sp_factor for rung in self._table_floor_rungs())
+
     def _ladder_with_floor_rungs(self, ladder: tuple[int, ...]) -> tuple[int, ...]:
         """`ladder` with this model's table-floor rungs under its top rung added: a rung nothing is served at reads
         no table."""
@@ -2103,7 +2107,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             kv_gather_capacity=self.kv_gather_capacity,
             dynamic_length=self.dynamic_length,
             agmm_mode=self.agmm_mode,
-            agmm_table_floor_rows=frozenset(rung // self.sp_factor for rung in self._table_floor_rungs()),
+            agmm_table_floor_rows=self._table_floor_rows(),
             pruned_speed_defaults=self.transformer_file is None
             or self.transformer_file.stem not in PRUNED_SPEED_DEFAULTS_OFF,
             ff1_output_dtype=self.ff1_output_dtype,
