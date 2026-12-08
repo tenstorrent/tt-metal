@@ -120,3 +120,19 @@ Left, in order:
    exa-smoke1451.sh, match1451.py, drive_t1451.py; tree and weights under /data/smarton/fasth3/t1451), each job at
    most 30 min and never 20, device-lint first, sha256 against blx04's twins
    (/home/smarton/fasth3/data/t1451/match/match.md is task 1451's table for the withdrawn node).
+
+## Hand-off of run 5636 (10:08 EST 12-08): waiting on tt-project/t1516/probe-idle.sh
+
+- Quad note sent (d3878ac78a7c1721): the facts of our jobs on bh-glx-110-a09u20 and bh-glx-110-a08u14. Task 1451 had
+  already told Quad of the unread chips on b05u08 and b04u08 (notes 3bdf4a8d5691948c, 135e1a693e59f887).
+- Queue of bh_wan_machines at 10:03 EST: b04u02 runs job 261394 (cglagovich, cg_glx_hold, 7-day limit, 6 days left);
+  b04u08 and b05u08 run other jobs; nine jobs pend (eight of sosborne, 2.5-3.75 h each, and gsplat-chat1 of another
+  project of the user's); five nodes drained. An idle node is unlikely today.
+- A plain submit there is not harmless: `sbatch --test-only` answered "Preempts: 263967" with a start at 13:20 EST,
+  although fh-submit.sh's header says "we never preempt". Step 4 therefore submits only with --node on a node the
+  probe names idle. Whether fh-submit.sh should refuse a submit that --test-only says preempts is a follow-up.
+- probe-idle.sh (commit 5f50c20b47ce): exit 0 and the node's name when one of FH_OURS, not on FH_KEEP_OFF or FH_HELD,
+  shows state exactly "idle"; detail of the last read in tmp/t1516/probe-idle.last.
+- On the wake: read the probe's line, `ttp machines change list exabox`, `ttp lock exabox -- tt-project/exabox/
+  submit.sh ...` as in "Left, in order" item 3 above; one ledger entry per new run folder; table under
+  tt-project/t1516/match.md; then result.json with cells match-1pass4 and match-fast.
