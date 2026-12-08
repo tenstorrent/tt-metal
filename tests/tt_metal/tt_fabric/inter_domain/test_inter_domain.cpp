@@ -347,7 +347,7 @@ protected:
         rto.set_fabric_inter_domain(true);
         const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
         if (info != nullptr && std::string_view(info->name()) == "AllAtOnce") {
-            rto.set_enable_fabric_telemetry(true);
+            rto.set_enable_all_telemetry();
         }
 
         // TT_INTER_DOMAIN_FABRIC: FABRIC_2D by default, or a torus
