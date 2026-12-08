@@ -128,14 +128,16 @@ class MistralLarge4Config:
     # channel's small weight column (layer 9; latent PCC vs the vLLM trace 0.991, 0.999996 unquantized).
     KV_A_PROJ_BF16 = True
 
-    # Indexer score op precision (indexer.score_compute_kernel_config): HiFi2 with fp32 DEST instead of the op's
-    # default LoFi with bf16 DEST. L8's 32 heads sum to a common offset (cut near 37, adjacent ranks 1.5e-3 apart) and
-    # L10's largest heads cancel (-25 and -16 to about -1), so the bf16 head sum and LoFi lose top-k ranks: trace
-    # overlap L8 / L10 / L71 0.9534 / 0.9388 / 0.9575 at LoFi, 0.9576 / 0.9571 / 0.9735 at HiFi2, 0.9632 / 0.9644 /
-    # 0.9777 with fp32 DEST, against the stored-format oracle's 0.9676 / 0.9657 / 0.9793. fp32 DEST needs a smaller
-    # score key chunk (DSA_INDEXER_CONFIG).
-    INDEX_SCORE_MATH_FIDELITY = "HiFi2"
-    INDEX_SCORE_FP32_DEST_ACC = True
+    # Indexer score op precision (indexer.score_compute_kernel_config), stated at the op's default: LoFi, bf16 DEST.
+    # HiFi2 with fp32 DEST recovers top-k ranks that the bf16 head sum and LoFi lose (L8's 32 heads sum to a common
+    # offset, L10's largest heads cancel): trace overlap L8 / L10 / L71 0.9534 / 0.9388 / 0.9575 at LoFi, 0.9576 /
+    # 0.9571 / 0.9735 at HiFi2, 0.9632 / 0.9644 / 0.9777 with fp32 DEST, against the stored-format oracle's 0.9676 /
+    # 0.9657 / 0.9793. It is not the default because of its cost: at a 1,044,480-position chunk the score takes 3.41 ms
+    # per full-indexer layer at LoFi, 5.82 ms at HiFi2 and 6.28 ms at HiFi2 + fp32 DEST (device profiler, 4x4 stage):
+    # over a stage's 9 full layers that adds about 15% / 18% to a 146 ms 8x9 chunk (.3.1 model). fp32 DEST also takes
+    # the smaller fp32 score key chunk (DSA_INDEXER_CONFIG).
+    INDEX_SCORE_MATH_FIDELITY = "LoFi"
+    INDEX_SCORE_FP32_DEST_ACC = False
 
     @classmethod
     def indexer_types(cls) -> list[str]:

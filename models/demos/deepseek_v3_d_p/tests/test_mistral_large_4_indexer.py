@@ -362,8 +362,9 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
 
 
 def test_ml4_indexer_score_precision_is_this_model_only(expect_error):
-    """Mistral Large 4's config asks the indexer score op for HiFi2 with fp32 DEST and the fp32 key chunk; every other
-    DSA model states neither field and keeps the op's default (LoFi, bf16 DEST) and its 320 key chunk. Host-only."""
+    """Mistral Large 4's config states the indexer score op's precision, today the op's default (LoFi, bf16 DEST, the
+    320 key chunk); its HiFi2 + fp32 DEST option gives that compute config and the fp32 key chunk. Every other DSA
+    model states neither field and keeps the op's default and its 320 key chunk. Host-only."""
     from models.demos.deepseek_v3_d_p.reference.deepseek_v3_2_config import deepseek_v32_hf_config
     from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
@@ -374,12 +375,18 @@ def test_ml4_indexer_score_precision_is_this_model_only(expect_error):
     arch = ttnn.Arch.BLACKHOLE
     ml4 = mistral_large_4_hf_config()
     cfg = score_compute_kernel_config(ml4, arch)
+    assert cfg.math_fidelity == ttnn.MathFidelity.LoFi
+    assert not cfg.fp32_dest_acc_en and not cfg.packer_l1_acc and not cfg.math_approx_mode
+    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=ml4.index_score_fp32_dest_acc, q_chunk_size=32) == 320
+
+    # The HiFi2 + fp32 DEST option; its key chunk follows the score's q_chunk_size (indexer.py picks 32 or 64).
+    precise = copy.copy(ml4)
+    precise.index_score_math_fidelity, precise.index_score_fp32_dest_acc = "HiFi2", True
+    cfg = score_compute_kernel_config(precise, arch)
     assert cfg.math_fidelity == ttnn.MathFidelity.HiFi2
     assert cfg.fp32_dest_acc_en and not cfg.packer_l1_acc and not cfg.math_approx_mode
-    # The fp32 key chunk follows the score's q_chunk_size (indexer.py picks 32 or 64 per chunk shape).
-    fp32 = ml4.index_score_fp32_dest_acc
-    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=fp32, q_chunk_size=32) == 256
-    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=fp32, q_chunk_size=64) == 192
+    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=True, q_chunk_size=32) == 256
+    assert get_indexer_key_chunk(ml4.index_n_heads, fp32_dest_acc=True, q_chunk_size=64) == 192
 
     for build in (
         glm_5_3_hf_config,
