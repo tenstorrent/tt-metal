@@ -15,7 +15,7 @@ import pytest
 
 from models.demos.gpt_oss.tt import weight_source
 
-REPO, REV = "jerrywangTT/gpt-oss-20b-qb2-kgptq", "110a7d8d43e2a0ec9ac12bea3f6b681e2c2d0961"
+REPO, REV = "Tenstorrent/gpt-oss-20b-qb2-gptq", "110a7d8d43e2a0ec9ac12bea3f6b681e2c2d0961"
 
 
 @pytest.fixture(autouse=True)
