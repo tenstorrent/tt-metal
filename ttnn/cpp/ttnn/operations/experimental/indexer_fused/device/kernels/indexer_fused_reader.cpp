@@ -52,6 +52,7 @@ void kernel_main() {
     constexpr uint32_t hidden_tile_bytes = get_compile_time_arg_val(ct::HIDDEN_TILE_BYTES);
     constexpr uint32_t affine_tile_bytes = get_compile_time_arg_val(ct::AFFINE_TILE_BYTES);
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
+    constexpr bool pos_scalar = get_compile_time_arg_val(ct::POS_IS_SCALAR) != 0;
     constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
     constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(ct::CB_ROPE_CS);
     constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
@@ -90,14 +91,19 @@ void kernel_main() {
         return;
     }
 
-    // Positions: read on device every call (trace replay rewrites the tensor in place).
+    // Positions: the value itself in scalar mode, else read on device every call (trace replay rewrites the tensor in
+    // place).
     cb_reserve_back(cb_meta, 1);
     const uint32_t meta = get_write_ptr(cb_meta);
-    const auto kv_t = TensorAccessor(pos_args, kv_addr, pos_page_bytes);
-    noc_async_read(kv_t.get_noc_addr(0), meta, sizeof(uint32_t));
-    noc_async_read_barrier();
-    invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* meta_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
+    if constexpr (pos_scalar) {
+        meta_words[0] = kv_addr;
+    } else {
+        const auto kv_t = TensorAccessor(pos_args, kv_addr, pos_page_bytes);
+        noc_async_read(kv_t.get_noc_addr(0), meta, sizeof(uint32_t));
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+    }
     const uint32_t kv = meta_words[0];
     const Geometry geo{G, p, S_t, Rb, ring != 0, rotation_tiles(kv, S, sp, s)};
     meta_words[0] = geo.o_t;

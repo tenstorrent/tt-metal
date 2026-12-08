@@ -172,7 +172,17 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     const Tensor& wq_b = tensors.wq_b;
     const Tensor& wp = tensors.weights_proj;
     const Tensor& cache = tensors.index_kv_cache;
-    const Tensor& kv = tensors.kv_actual_global;
+    // Positions: tensor mode reads element 0 of the three position tensors on device; scalar mode passes the values in
+    // the same common-arg slots, and a placeholder accessor (gamma) keeps the accessor chains' offsets.
+    const bool pos_scalar = attrs.pos_scalar;
+    Buffer* const pos_ta = pos_scalar ? gamma.buffer() : tensors.kv_actual_global->buffer();
+    auto pos_arg = [pos_scalar](const std::optional<Tensor>& x, uint32_t value) -> std::variant<uint32_t, Buffer*> {
+        if (pos_scalar) {
+            return value;
+        }
+        return x->buffer();
+    };
+    const auto kv_arg = pos_arg(tensors.kv_actual_global, attrs.kv_value);
     const Tensor& q_out = outputs.at(0);
     const Tensor& w_out = outputs.at(1);
 
@@ -186,7 +196,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     const uint32_t row_blocks = plan.blocking.row_blocks;
     const uint32_t num_kb_q = plan.Kt_q / kb_q;
     const uint32_t ring_flag = plan.ring ? 1u : 0u;
-    const uint32_t pos_page = static_cast<uint32_t>(kv.buffer()->aligned_page_size());
+    const uint32_t pos_page = pos_scalar ? 0u : static_cast<uint32_t>(pos_ta->aligned_page_size());
     const uint32_t bf16_tile = dtype_tile_bytes(DataType::BFLOAT16);
     const uint32_t bf8_tile = dtype_tile_bytes(DataType::BFLOAT8_B);
     const uint32_t xtile = dtype_tile_bytes(pl::kExchangeDtype);
@@ -286,11 +296,12 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::S] = plan.in.S;
         c[ct::SP] = plan.sp;
         c[ct::POS_PAGE_BYTES] = pos_page;
+        c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;
         c[ct::ROPE_ROWS] = plan.q_out_rows;
         c[ct::CS_DEPTH] = plan.q_out_depth;
         c[ct::ROW_BLOCKS] = row_blocks;
         TensorAccessorArgs(*qr.buffer()).append_to(c);
-        TensorAccessorArgs(*kv.buffer()).append_to(c);
+        TensorAccessorArgs(*pos_ta).append_to(c);
         TensorAccessorArgs(*cos_ta).append_to(c);
         TensorAccessorArgs(*sin_ta).append_to(c);
         TensorAccessorArgs(*rot_ta).append_to(c);
@@ -298,7 +309,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         qr_inj.compile_time_args = std::move(c);
         ArgVec common(cm::COUNT, 0u);
         common[cm::QR_ADDR] = qr.buffer();
-        common[cm::KV_ADDR] = kv.buffer();
+        common[cm::KV_ADDR] = kv_arg;
         common[cm::COS_ADDR] = cos_buf;
         common[cm::SIN_ADDR] = sin_buf;
         common[cm::ROT_ADDR] = rot_buf;
@@ -481,6 +492,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::HIDDEN_TILE_BYTES] = dtype_tile_bytes(hidden.dtype());
         c[ct::AFFINE_TILE_BYTES] = dtype_tile_bytes(gamma.dtype());
         c[ct::POS_PAGE_BYTES] = pos_page;
+        c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;
         c[ct::ROPE] = rope_flag;
         c[ct::CB_ROPE_CS] = ifa::cb::A_ROPE_CS;
         c[ct::CB_ROT] = ifa::cb::A_ROT;
@@ -490,7 +502,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         TensorAccessorArgs(*hidden.buffer()).append_to(c);
         TensorAccessorArgs(*gamma.buffer()).append_to(c);
         TensorAccessorArgs(*beta.buffer()).append_to(c);
-        TensorAccessorArgs(*kv.buffer()).append_to(c);
+        TensorAccessorArgs(*pos_ta).append_to(c);
         TensorAccessorArgs(*cos_ta).append_to(c);
         TensorAccessorArgs(*sin_ta).append_to(c);
         a_reader.compile_time_args = std::move(c);
@@ -498,7 +510,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         common[cm::HIDDEN_ADDR] = hidden.buffer();
         common[cm::GAMMA_ADDR] = gamma.buffer();
         common[cm::BETA_ADDR] = beta.buffer();
-        common[cm::KV_ADDR] = kv.buffer();
+        common[cm::KV_ADDR] = kv_arg;
         common[cm::P] = t;
         common[cm::S] = s;
         common[cm::COS_ADDR] = cos_buf;
@@ -582,6 +594,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CACHE_TILE_BYTES] = bf8_tile;
         c[ct::WEIGHTS_TILE_BYTES] = bf16_tile;
         c[ct::POS_PAGE_BYTES] = pos_page;
+        c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;
         c[ct::T_LOCAL_TILES] = T_local_tiles;
         c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_STRIDE] = pl::kMetaStride;
@@ -589,14 +602,14 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::ROW_BLOCKS] = row_blocks;
         TensorAccessorArgs(*cache.buffer()).append_to(c);
         TensorAccessorArgs(*w_out.buffer()).append_to(c);
-        TensorAccessorArgs(*kv.buffer()).append_to(c);
+        TensorAccessorArgs(*pos_ta).append_to(c);
         a_writer.compile_time_args = std::move(c);
         ArgVec common(cm::PORTS, 0u);
         common[cm::CACHE_ADDR] = cache.buffer();
         common[cm::WEIGHTS_ADDR] = w_out.buffer();
-        common[cm::SLOT_ADDR] = tensors.slot_idx.buffer();
-        common[cm::KV_ADDR] = kv.buffer();
-        common[cm::VALID_ADDR] = tensors.valid_global.buffer();
+        common[cm::SLOT_ADDR] = pos_arg(tensors.slot_idx, attrs.slot_value);
+        common[cm::KV_ADDR] = kv_arg;
+        common[cm::VALID_ADDR] = pos_arg(tensors.valid_global, attrs.valid_value);
         common[cm::LAYER_IDX] = attrs.layer_idx;
         common[cm::NUM_LAYERS] = attrs.num_layers;
         common[cm::P] = t;
@@ -695,15 +708,16 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::XTILE_BYTES] = xtile;
         c[ct::SLOT_TILES] = plan.slot_tiles;
         c[ct::POS_PAGE_BYTES] = pos_page;
+        c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;
         c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_HEAD_BYTES] = pl::kMetaStride;
         c[ct::DEPTH] = pl::kDepthPort;
         c[ct::ROW_BLOCKS] = row_blocks;
         c[ct::PULLED_SEM] = pulled_sem;
-        TensorAccessorArgs(*kv.buffer()).append_to(c);
+        TensorAccessorArgs(*pos_ta).append_to(c);
         port_reader.compile_time_args = std::move(c);
         ArgVec common(cm::CELLS, 0u);
-        common[cm::KV_ADDR] = kv.buffer();
+        common[cm::KV_ADDR] = kv_arg;
         common[cm::P] = t;
         common[cm::S] = s;
         common[cm::MAILBOX_ADDR] = tensors.mailbox.buffer();
@@ -795,16 +809,20 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     const IndexerFusedInputs& tensors,
     IndexerFusedOutputs& outputs) {
     // The key pins every compile-time arg, the per-core args (work split, ports, fabric connections), (p, s) and
-    // the mailbox and counter addresses (per-mesh, stable). A hit writes every tensor address, layer_idx and
-    // num_layers. Every slot below holds what the miss or the last hit wrote, so a call whose values all equal them
-    // writes nothing.
+    // the mailbox and counter addresses (per-mesh, stable). A hit writes every tensor address, layer_idx,
+    // num_layers and the positions (their tensors' addresses, or in scalar mode their values: a value left unwritten
+    // here would write the next call's rows at the last call's positions). Every slot below holds what the miss or the
+    // last hit wrote, so a call whose values all equal them writes nothing.
     const pl::Plan& plan = plan_of(attrs, tensors);
     const auto n = static_cast<uint32_t>(plan.q_noc_groups.size());
     auto addr_of = [](const Tensor& x) { return static_cast<uint32_t>(x.buffer()->address()); };
     auto opt_addr_of = [](const std::optional<Tensor>& x) {
         return x.has_value() ? static_cast<uint32_t>(x->buffer()->address()) : 0u;
     };
-    const uint32_t kv = addr_of(tensors.kv_actual_global);
+    auto pos_of = [&attrs](const std::optional<Tensor>& x, uint32_t value) {
+        return attrs.pos_scalar ? value : static_cast<uint32_t>(x->buffer()->address());
+    };
+    const uint32_t kv = pos_of(tensors.kv_actual_global, attrs.kv_value);
     const uint32_t cos = opt_addr_of(tensors.cos_matrix);
     const uint32_t sin = opt_addr_of(tensors.sin_matrix);
     const uint32_t rot = opt_addr_of(tensors.rotation);
@@ -857,9 +875,9 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
             add(ifa::kernel_index::a_writer(n),
                 {{cm::CACHE_ADDR, addr_of(tensors.index_kv_cache)},
                  {cm::WEIGHTS_ADDR, addr_of(outputs.at(1))},
-                 {cm::SLOT_ADDR, addr_of(tensors.slot_idx)},
+                 {cm::SLOT_ADDR, pos_of(tensors.slot_idx, attrs.slot_value)},
                  {cm::KV_ADDR, kv},
-                 {cm::VALID_ADDR, addr_of(tensors.valid_global)},
+                 {cm::VALID_ADDR, pos_of(tensors.valid_global, attrs.valid_value)},
                  {cm::LAYER_IDX, attrs.layer_idx},
                  {cm::NUM_LAYERS, attrs.num_layers}});
         }

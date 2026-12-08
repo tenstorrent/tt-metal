@@ -29,15 +29,22 @@ struct IndexerFusedResources {
 
 // What the public entry resolved before launch. Every field is a scalar.
 //
-// Key (IndexerFusedDeviceOperation::compute_program_hash): every field below except layer_idx and
-// num_layers, which the A writer reads as common runtime args (a_writer_common::LAYER_IDX / NUM_LAYERS) and
-// the factory's override_runtime_arguments re-applies on every hit, plus the tensor specs of every input.
+// Key (IndexerFusedDeviceOperation::compute_program_hash): every field below except layer_idx, num_layers and the
+// three position values, which the kernels read as common runtime args (a_writer_common::LAYER_IDX / NUM_LAYERS, the
+// position slots) and the factory's override_runtime_arguments re-applies on every hit, plus the tensor specs of every
+// input (the position tensors' only in tensor mode). Hashing a position value would build a program per position.
 // kb_q / rope_rows / depth_wp / row_blocks are the blocking the entry solved against the mesh's free L1 (planner
 // header), so the key holds the solved plan and never the device state. The resources' addresses are in the key: a call
 // with another resources object builds its own program.
 struct IndexerFusedParams {
     uint32_t layer_idx = 0;   // per call: runtime arg, out of the key
     uint32_t num_layers = 1;  // per call: runtime arg, out of the key
+    // Positions given as host ints (scalar mode): the kernels take the values from their common args instead of
+    // reading the position tensors. The flag is in the key; the values are per call, out of the key.
+    bool pos_scalar = false;
+    uint32_t slot_value = 0;   // scalar mode: slot_idx
+    uint32_t kv_value = 0;     // scalar mode: kv_actual_global
+    uint32_t valid_value = 0;  // scalar mode: valid_global
     uint32_t sp_axis = 0;
     uint32_t tp_axis = 1;
     double epsilon = 1e-6;  // packed to fp32 bits for the A compute (compile-time)
@@ -72,9 +79,11 @@ struct IndexerFusedInputs {
     const Tensor& wq_b;
     const Tensor& weights_proj;
     const Tensor& index_kv_cache;
-    const Tensor& slot_idx;
-    const Tensor& kv_actual_global;
-    const Tensor& valid_global;
+    // Position tensors (uint32 ROW_MAJOR DRAM, element 0 read on device): all three given, or all absent in scalar
+    // mode (IndexerFusedParams::pos_scalar).
+    const std::optional<Tensor>& slot_idx;
+    const std::optional<Tensor>& kv_actual_global;
+    const std::optional<Tensor>& valid_global;
     // rope_hadamard only (all four present, or all absent).
     const std::optional<Tensor>& cos_matrix;
     const std::optional<Tensor>& sin_matrix;

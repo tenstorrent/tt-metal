@@ -68,6 +68,11 @@ constexpr uint32_t port_sender(uint32_t n) { return 7 + (2 * n); }
 constexpr uint32_t count(uint32_t n) { return 8 + (2 * n); }
 }  // namespace kernel_index
 
+// Positions (slot_idx, kv_actual_global, valid_global): with POS_IS_SCALAR = 0 the SLOT_ADDR / KV_ADDR / VALID_ADDR
+// common args are the addresses of uint32 tensors, read on device every call (a trace replay sees what the caller wrote
+// into them); with POS_IS_SCALAR = 1 they are the values themselves, written by the host on every call (baked into a
+// trace at capture). The kv tensor's TensorAccessorArgs stay in the chains either way (a placeholder in scalar mode).
+
 // ---- qr_injector.cpp ----
 // ct: then TensorAccessorArgs of qr, kv_actual_global, cos, sin, rotation, trans (gamma placeholders under nope).
 namespace qr_inj_ct {
@@ -86,8 +91,9 @@ enum : uint32_t {
     S,
     SP,
     POS_PAGE_BYTES,
-    ROPE_ROWS,  // q_out_rows
-    CS_DEPTH,   // q_out_depth
+    POS_IS_SCALAR,  // 1: the position common args (SLOT/KV/VALID_ADDR) hold the values, not tensor addresses
+    ROPE_ROWS,      // q_out_rows
+    CS_DEPTH,       // q_out_depth
     ROW_BLOCKS,
     COUNT
 };
@@ -205,6 +211,7 @@ enum : uint32_t {
     HIDDEN_TILE_BYTES,
     AFFINE_TILE_BYTES,
     POS_PAGE_BYTES,
+    POS_IS_SCALAR,  // 1: the position common args (SLOT/KV/VALID_ADDR) hold the values, not tensor addresses
     ROPE,
     CB_ROPE_CS,
     CB_ROT,
@@ -285,6 +292,7 @@ enum : uint32_t {
     CACHE_TILE_BYTES,
     WEIGHTS_TILE_BYTES,
     POS_PAGE_BYTES,
+    POS_IS_SCALAR,  // 1: the position common args (SLOT/KV/VALID_ADDR) hold the values, not tensor addresses
     T_LOCAL_TILES,
     MAILBOX_SLOT_BYTES,
     META_STRIDE,
@@ -338,6 +346,7 @@ enum : uint32_t {
     XTILE_BYTES,
     SLOT_TILES,
     POS_PAGE_BYTES,
+    POS_IS_SCALAR,  // 1: the position common args (SLOT/KV/VALID_ADDR) hold the values, not tensor addresses
     MAILBOX_SLOT_BYTES,
     META_HEAD_BYTES,
     DEPTH,

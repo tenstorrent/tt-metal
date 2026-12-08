@@ -23,6 +23,8 @@
 - post_commit marks the fast tier: one production cell per model on the TP ring, a Ring refusal and the input refusals.
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
   determinism, and a captured trace replayed over the chunk schedule.
+- Positions as host ints (scalar mode): bit-identical to tensors over the schedule, one program for every int
+  position, a captured int call replayed, no DRAM left allocated by new positions; a mix of forms is refused.
 - Contract: the refusals (support contract, default 32x32 tiles, tensors on every device of the mesh), resources that
   hold no L1 between calls, and the outputs' placement labels (those of the ops the stem replaces).
 """
@@ -670,6 +672,13 @@ def _refusals():
         case.tt_slot = ttnn.combine_device_tensors(tensors=ttnn.get_device_tensors(case.tt_slot)[:1])
         return {}
 
+    def positions_mixed(case):
+        return {"positions": (case.slot, case.tt_kv_actual, case.tt_valid)}
+
+    def kv_int_unaligned(case):
+        kv, valid = case.schedule[0]
+        return {"positions": (case.slot, kv + 16, valid)}
+
     return [
         pytest.param(fp32_dest_off, NotImplementedError, "fp32_dest_acc_en", id="fp32_dest_off"),
         pytest.param(lofi, NotImplementedError, "math_fidelity", id="lofi"),
@@ -682,6 +691,8 @@ def _refusals():
         pytest.param(weights_proj_row_major, NotImplementedError, "weights_proj must use the default", id="wp_rm"),
         pytest.param(slot_on_one_device, ValueError, "slot_idx must be stored on every device", id="slot_part"),
         pytest.param(row_blocks_not_dividing, ValueError, "row_blocks=3 must divide", id="row_blocks"),
+        pytest.param(positions_mixed, ValueError, "must all be tensors or all ints", id="positions_mixed"),
+        pytest.param(kv_int_unaligned, ValueError, "must be a multiple of 32", id="kv_int_unaligned"),
     ]
 
 
@@ -742,6 +753,118 @@ def test_trace_replay(sp_axis, mesh_device):
     finally:
         ttnn.release_trace(mesh, tid)
         ttnn.deallocate(tt_marker)
+
+
+# ---- positions as host ints (scalar mode) ----
+# The layer's eager path passes the positions as ints: they allocate nothing (a tensor per position value would grow DRAM
+# with every new prompt length) and are written into the program on every call, out of the program cache key.
+
+_SCALAR_AXES = {**_REGRESSION_AXES, "num_links": 2}
+
+
+def _scalar_cells():
+    """One cell per variant (nope: Kimi K3.1 dims, rope_hadamard: GLM-5.3 dims), on the first SP axis this mesh runs."""
+    cells = []
+    for inputs, variant in ((_inputs(256, _K31), "nope"), (_inputs(256, _GLM), "rope_hadamard")):
+        sp_axes = [
+            a for a in (0, 1) if cell_feasible(inputs, {**_SCALAR_AXES, "variant": variant, "sp_axis": a}) is None
+        ]
+        if sp_axes:
+            cells.append(pytest.param(inputs, variant, sp_axes[0], id=f"{variant}-sp{sp_axes[0]}"))
+    return cells
+
+
+SCALAR_CELLS = _scalar_cells()
+
+
+def _scalar_case(mesh_device, inputs, variant, sp_axis):
+    return IndexerCase(inputs, mesh_device=mesh_device, sp_axis=sp_axis, **{**_SCALAR_AXES, "variant": variant})
+
+
+def _snapshot(case, output):
+    q, w = output
+    snap = (device_torch(q, case.mesh_shape), device_torch(w, case.mesh_shape), case.read_cache())
+    for t in output:
+        ttnn.deallocate(t)
+    return snap
+
+
+def _assert_equal(a, b, what):
+    for name, x, y in zip(("q", "weights", "cache"), a, b):
+        for dev in x:
+            assert torch.equal(x[dev], y[dev]), f"{what}: device {dev}: {name} differs"
+
+
+@pytest.mark.post_commit
+@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS)
+def test_scalar_positions(inputs, variant, sp_axis, mesh_device):
+    """Positions as ints against the same positions as tensors, over the chunk schedule, on two cases with the same
+    data: q, head weights and the cache bit-identical (the same rows written), and the int calls match the reference."""
+    by_tensor = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    by_int = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    for chunk in range(len(by_tensor.schedule)):
+        by_tensor.load_chunk(chunk)
+        by_int.load_chunk(chunk)
+        before = by_int.read_cache()
+        a = _snapshot(by_tensor, by_tensor.call())
+        output = by_int.call(scalar=True)
+        by_int.check(output, chunk, before)
+        _assert_equal(a, _snapshot(by_int, output), f"chunk {chunk}, ints vs tensors")
+
+
+@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS[:1])
+def test_scalar_positions_program_cache(inputs, variant, sp_axis, mesh_device):
+    """Every chunk of the schedule, positions as ints: one program for all of them (the values are out of the key), and
+    each call writes its own chunk's rows (a cache hit that kept the previous call's values would write the next chunk
+    at the last chunk's positions)."""
+    case = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    entries = None
+    for chunk in range(len(case.schedule)):
+        case.load_chunk(chunk)
+        before = case.read_cache()
+        output = case.call(scalar=True)
+        case.check(output, chunk, before)
+        for t in output:
+            ttnn.deallocate(t)
+        if entries is None:
+            entries = mesh_device.num_program_cache_entries()
+    assert mesh_device.num_program_cache_entries() == entries, "a call with new int positions built another program"
+
+
+@pytest.mark.trace_region
+@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS[:1])
+def test_scalar_positions_trace_replay(inputs, variant, sp_axis, mesh_device):
+    """A call with int positions captured and replayed: the replay writes the captured positions' rows and matches the
+    eager call bit for bit."""
+    case = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    eager = case.call(scalar=True)  # compiles outside the capture; its outputs are reused
+    expected = (device_torch(eager[0], case.mesh_shape), device_torch(eager[1], case.mesh_shape), case.read_cache())
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    case.call(scalar=True, output_tensors=list(eager))
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    try:
+        before = case.read_cache()
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+        case.check(eager, 0, before)
+        replayed = (device_torch(eager[0], case.mesh_shape), device_torch(eager[1], case.mesh_shape), case.read_cache())
+        _assert_equal(expected, replayed, "replay vs eager")
+    finally:
+        ttnn.release_trace(mesh_device, tid)
+
+
+@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS[:1])
+def test_scalar_positions_allocate_no_dram(inputs, variant, sp_axis, mesh_device):
+    """Calls with new int positions every time (as an eager runtime sees new prompt lengths) leave DRAM where it was
+    once their outputs are freed."""
+    case = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    for t in case.call(scalar=True):  # compile; the program's own allocations, if any, happen here
+        ttnn.deallocate(t)
+    dram = _allocated(mesh_device, ttnn.BufferType.DRAM)
+    kv, _ = case.schedule[0]
+    for i in range(8):
+        for t in case.call(positions=(case.slot, kv, kv + 1 + 3 * i)):
+            ttnn.deallocate(t)
+    assert _allocated(mesh_device, ttnn.BufferType.DRAM) == dram, "calls with int positions left DRAM allocated"
 
 
 def _allocated(mesh_device, buffer_type):

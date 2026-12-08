@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <variant>
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
@@ -20,6 +21,11 @@
 namespace ttnn::experimental {
 
 using IndexerFusedResources = operations::experimental::indexer_fused::IndexerFusedResources;
+
+// A cache position (slot_idx, kv_actual_global, valid_global): a uint32 tensor whose element 0 the kernels read on
+// device every call (a trace replay sees what the caller writes into it), or the value as a host int (written into the
+// program on every call, baked into a trace at capture). All three positions of a call take the same form.
+using IndexerFusedPosition = std::variant<Tensor, uint32_t>;
 
 // The resources indexer_fused needs on `mesh_device` (zeroed counters and mailboxes). Writes the device: create them
 // outside trace capture, keep them for every call on that mesh. buffer_type: L1 (default) or L1_SMALL, for a caller
@@ -35,6 +41,7 @@ IndexerFusedResources indexer_fused_resources(
 // rope_hadamard (rope_tensors {cos_matrix, sin_matrix, trans_matrix} + rotation): interleaved RoPE then @ rotation.
 //
 // resources: the mesh's indexer_fused_resources.
+// slot_idx / kv_actual_global / valid_global: all tensors or all host ints (IndexerFusedPosition); a mix is refused.
 // output_tensors: preallocated [q, weights], either may be None.
 // row_blocks: run the rows in this many passes (it must divide S / (32 * G)); the fewest that fit L1 when absent.
 // Returns (q, weights). Refusals: UnsupportedAxisValue (support contract), std::invalid_argument (ValueError).
@@ -47,9 +54,9 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const Tensor& wq_b,
     const Tensor& weights_proj,
     const Tensor& index_kv_cache,
-    const Tensor& slot_idx,
-    const Tensor& kv_actual_global,
-    const Tensor& valid_global,
+    const IndexerFusedPosition& slot_idx,
+    const IndexerFusedPosition& kv_actual_global,
+    const IndexerFusedPosition& valid_global,
     const IndexerFusedResources& resources,
     int32_t layer_idx,
     int32_t num_layers,

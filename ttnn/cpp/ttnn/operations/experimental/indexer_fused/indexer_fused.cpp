@@ -7,11 +7,13 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -96,6 +98,43 @@ void check_positions(
             value_error(fmt::format("indexer_fused: {} must be a uint32 ROW_MAJOR DRAM interleaved tensor", name));
         }
     }
+}
+
+// The positions as the device op takes them: three tensors (checked), or in scalar mode three values and no tensors.
+struct Positions {
+    std::optional<Tensor> slot, kv, valid;
+    bool scalar = false;
+    uint32_t slot_value = 0, kv_value = 0, valid_value = 0;
+};
+
+Positions resolve_positions(
+    const tt::tt_metal::distributed::MeshDevice* mesh,
+    const ttnn::experimental::IndexerFusedPosition& slot_idx,
+    const ttnn::experimental::IndexerFusedPosition& kv_actual_global,
+    const ttnn::experimental::IndexerFusedPosition& valid_global) {
+    const int tensors = int(std::holds_alternative<Tensor>(slot_idx)) +
+                        int(std::holds_alternative<Tensor>(kv_actual_global)) +
+                        int(std::holds_alternative<Tensor>(valid_global));
+    if (tensors != 0 && tensors != 3) {
+        value_error(
+            "indexer_fused: slot_idx, kv_actual_global and valid_global must all be tensors or all ints, not a mix");
+    }
+    Positions p;
+    if (tensors == 3) {
+        p.slot = std::get<Tensor>(slot_idx);
+        p.kv = std::get<Tensor>(kv_actual_global);
+        p.valid = std::get<Tensor>(valid_global);
+        check_positions(mesh, *p.slot, *p.kv, *p.valid);
+        return p;
+    }
+    p.scalar = true;
+    p.slot_value = std::get<uint32_t>(slot_idx);
+    p.kv_value = std::get<uint32_t>(kv_actual_global);
+    p.valid_value = std::get<uint32_t>(valid_global);
+    if (p.kv_value % tt::constants::TILE_HEIGHT != 0) {
+        value_error(fmt::format("indexer_fused: kv_actual_global={} must be a multiple of 32", p.kv_value));
+    }
+    return p;
 }
 
 // The resources must be this mesh's: the mailbox's spec follows the mesh's grid, the counters sit on its A region and
@@ -444,9 +483,9 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const Tensor& wq_b,
     const Tensor& weights_proj,
     const Tensor& index_kv_cache,
-    const Tensor& slot_idx,
-    const Tensor& kv_actual_global,
-    const Tensor& valid_global,
+    const IndexerFusedPosition& slot_idx,
+    const IndexerFusedPosition& kv_actual_global,
+    const IndexerFusedPosition& valid_global,
     const IndexerFusedResources& resources,
     int32_t layer_idx,
     int32_t num_layers,
@@ -491,7 +530,12 @@ std::tuple<Tensor, Tensor> indexer_fused(
         q_output = (*output_tensors)[0];
         weights_output = (*output_tensors)[1];
     }
-    check_positions(r.mesh, slot_idx, kv_actual_global, valid_global);
+    const Positions positions = resolve_positions(r.mesh, slot_idx, kv_actual_global, valid_global);
+    IndexerFusedParams params = r.params;
+    params.pos_scalar = positions.scalar;
+    params.slot_value = positions.slot_value;
+    params.kv_value = positions.kv_value;
+    params.valid_value = positions.valid_value;
     const IndexerFusedInputs inputs{
         .hidden_states = hidden_states,
         .qr = qr,
@@ -501,9 +545,9 @@ std::tuple<Tensor, Tensor> indexer_fused(
         .wq_b = wq_b,
         .weights_proj = weights_proj,
         .index_kv_cache = index_kv_cache,
-        .slot_idx = slot_idx,
-        .kv_actual_global = kv_actual_global,
-        .valid_global = valid_global,
+        .slot_idx = positions.slot,
+        .kv_actual_global = positions.kv,
+        .valid_global = positions.valid,
         .cos_matrix = r.cos,
         .sin_matrix = r.sin,
         .trans_matrix = r.trans,
@@ -512,7 +556,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         .weights_output = weights_output,
         .mailbox = resources.mailbox,
     };
-    auto outputs = ttnn::prim::indexer_fused(r.params, inputs);
+    auto outputs = ttnn::prim::indexer_fused(params, inputs);
     return {outputs[0], outputs[1]};
 }
 

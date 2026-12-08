@@ -82,7 +82,7 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         return;
     }
     const Buffer* out = given->buffer();
-    const std::array<const Tensor*, 12> inputs{
+    const std::array<const Tensor*, 9> inputs{
         &t.hidden_states,
         &t.qr,
         &t.wk,
@@ -91,14 +91,18 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         &t.wq_b,
         &t.weights_proj,
         &t.index_kv_cache,
-        &t.slot_idx,
-        &t.kv_actual_global,
-        &t.valid_global,
         &t.mailbox};
     for (const Tensor* in : inputs) {
         require(in->buffer() != out, "indexer_fused: output_tensor ({}) must not share a buffer with an input", name);
     }
-    for (const auto* opt : {&t.cos_matrix, &t.sin_matrix, &t.trans_matrix, &t.rotation}) {
+    for (const auto* opt :
+         {&t.slot_idx,
+          &t.kv_actual_global,
+          &t.valid_global,
+          &t.cos_matrix,
+          &t.sin_matrix,
+          &t.trans_matrix,
+          &t.rotation}) {
         require(
             !opt->has_value() || (*opt)->buffer() != out,
             "indexer_fused: output_tensor ({}) must not share a buffer with an input",
@@ -127,13 +131,13 @@ void check_on_full_mesh(const IndexerFusedInputs& t) {
              {"k_norm_bias", &t.k_norm_bias},
              {"wq_b", &t.wq_b},
              {"weights_proj", &t.weights_proj},
-             {"index_kv_cache", &t.index_kv_cache},
-             {"slot_idx", &t.slot_idx},
-             {"kv_actual_global", &t.kv_actual_global},
-             {"valid_global", &t.valid_global}}) {
+             {"index_kv_cache", &t.index_kv_cache}}) {
         check(*x, name);
     }
     for (const auto& [name, opt] : std::initializer_list<std::pair<std::string_view, const std::optional<Tensor>*>>{
+             {"slot_idx", &t.slot_idx},
+             {"kv_actual_global", &t.kv_actual_global},
+             {"valid_global", &t.valid_global},
              {"cos_matrix", &t.cos_matrix},
              {"sin_matrix", &t.sin_matrix},
              {"trans_matrix", &t.trans_matrix},
@@ -233,12 +237,14 @@ void IndexerFusedDeviceOperation::validate_on_program_cache_hit(
 
 ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
-    // layer_idx and num_layers are left out: the factory's override_runtime_arguments re-applies them
-    // (a_writer_common::LAYER_IDX / NUM_LAYERS) on every hit. Every other attribute is structural and hashed.
+    // layer_idx, num_layers and the position values are left out: the factory's override_runtime_arguments re-applies
+    // them (a_writer_common::LAYER_IDX / NUM_LAYERS, the position slots) on every hit. Every other attribute is
+    // structural and hashed, pos_scalar included.
     auto hash = tt::tt_metal::operation::hash_operation<IndexerFusedDeviceOperation>(
         attrs.sp_axis,
         attrs.tp_axis,
         attrs.epsilon,
+        attrs.pos_scalar,
         attrs.rope,
         attrs.ring,
         attrs.num_links,
@@ -264,11 +270,16 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         t.k_norm_bias.tensor_spec(),
         t.wq_b.tensor_spec(),
         t.weights_proj.tensor_spec(),
-        t.index_kv_cache.tensor_spec(),
-        t.slot_idx.tensor_spec(),
-        t.kv_actual_global.tensor_spec(),
-        t.valid_global.tensor_spec());
-    for (const auto* opt : {&t.cos_matrix, &t.sin_matrix, &t.trans_matrix, &t.rotation}) {
+        t.index_kv_cache.tensor_spec());
+    // Tensor mode: the position tensors' specs (their page size is a compile-time arg). Scalar mode: nothing more.
+    for (const auto* opt :
+         {&t.slot_idx,
+          &t.kv_actual_global,
+          &t.valid_global,
+          &t.cos_matrix,
+          &t.sin_matrix,
+          &t.trans_matrix,
+          &t.rotation}) {
         hash = ttsl::hash::hash_objects(hash, opt->has_value());
         if (opt->has_value()) {
             hash = ttsl::hash::hash_objects(hash, (*opt)->tensor_spec());
