@@ -78,3 +78,28 @@ Next: RULE-1546.txt (sha256) before any clip; then run1546.sh + drive_t1546.py +
   (appends the job 2 section to ROWS-1546.txt), then `map1546.py o-hifi4 /home/smarton/fasth3/data/t1513/A/A-s44-f0-48.mp4
   <decode>/clips/t46-o-served.mp4 <decode>/clips/t46-o-hifi4.mp4 24 49`, look at the map, then the hand-off (result.json: the
   option, key, off value, rows, seconds, the rule's sha256, chunk-join fix 988af3f8762d + 1f60777b73a1; a follow-up for the landing).
+
+## State at 18:50 EST 12-08 (run 5875): job 2 read, hand-off next
+- Job 2 (blx04 broker job 263, 18:39-18:41 EST, 96.3 s, exit 0; the second and last allowed job) is read:
+  `post1546b.py` wrote the section `===== job 2 (label P) =====` of `decode/ROWS-1546.txt`.
+- Bytes come back in a second process: served crc 02a7562c, o-served e9df60f2, hifi4 d1e73dfa are job 1's.
+- Second latent (task 1513's device latent of arm O, seed 44, frames 24-48) against the authors' decode A (text 0.3955, leaves 0.2748,
+  sharp 165.32, luma 119.97): o-served text 0.4151 (+5.0 %), leaves 0.2795, sharp 167.89, luma 119.92; **o-hifi4 text 0.3885 (-1.8 %),
+  leaves 0.2797 (+0.0002 over o-served), sharp 165.30, luma 119.71: PASS, the leaves inside the first latent's 0.5 % allowance only**
+  (the rule's words are "leaves not raised"; with no allowance 0.2797 > 0.2795 by less than one part in a thousand).
+- The one combined arm, HiFi4 + float output, first latent: rgb text 0.3940 (+0.5 %), leaves 0.2484, sharp 164.71, luma 118.77; its warm
+  decode reads 1.6-1.9 s: a reading, not proposed.
+- Decode seconds, warm, 4 s clip, from the jobs' own lines (host load1 40-57: a reading, not a timing): profile total served 0.5083 /
+  0.5087 / 0.5092 s, HiFi4 0.6875 / 0.6876 / 0.6938 s: +0.18 s a decode in both jobs; wall 0.70-0.75 s against 0.55-0.58 s. First decode
+  after the rebuild 6.7 s (job 1) and 2.5 s (job 2).
+  CORRECTION of the 18:45 section: job 1 showed the device part equal (0.2325 against 0.2318 s), job 2 shows 0.2602 against 0.2353 s with
+  the rest in `readback_join` (0.3455 against 0.1811 s). The phases are `device_synced False`, so the split between device and host is
+  not known; only the +0.18 s total stands. The 10 s clip was not decoded.
+- Luma: HiFi4 reads about 0.2 grey levels under served on both latents (118.65 against 118.84; 119.71 against 119.92; the authors'
+  118.92 and 119.97). Inside the rule's 0.5; cause not read.
+- Maps (`map1546.py`): `decode/pairs/t46-map-hifi4.png` (first latent: text frame steps lower than served 56 of 82),
+  `t46-map-o-hifi4.png` (second: 21 of 24; served above A in 18 of 24, o-hifi4 above A in 10 of 24; 58 % of text pixels lower than
+  served; by eye the signed panels are a red-blue mix with more blue on the letters in the arm-minus-served panel: a faint effect),
+  `t46-map-hifi4-float.png`. Difference stacks: `decode/diff/t46-{served,hifi4,o-served,o-hifi4}-stack.mp4`.
+- Left: the hand-off only (result.json of run 5875). No device job is left to this task (2 of 2 used). No landing here: the
+  follow-up names the default-on change (HiFi4 decoder matmuls, key `H3_VAE_DECODER_MM_FIDELITY`), with background rows.
