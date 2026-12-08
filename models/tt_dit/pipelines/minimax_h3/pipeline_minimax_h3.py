@@ -2062,6 +2062,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _dit_weight_mode(self) -> str:
         return "resident_adaln_fsdp" if self.dit_fsdp else "resident_adaln"
 
+    def _table_floor_rungs(self) -> tuple[int, ...]:
+        """The ladder rungs whose fused matmuls read the block table with its floor (`agmm_block_size`): none."""
+        return ()
+
     def _build_transformer(self) -> MiniMaxH3Transformer3DModel:
         # Read again: a live pipeline whose class was swapped (HyperFlow Flash prunes the layout) builds its own.
         self.transformer_config = self._read_config(self.transformer_subfolder)
@@ -2085,6 +2089,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             kv_gather_capacity=self.kv_gather_capacity,
             dynamic_length=self.dynamic_length,
             agmm_mode=self.agmm_mode,
+            agmm_table_floor_rows=frozenset(rung // self.sp_factor for rung in self._table_floor_rungs()),
             pruned_speed_defaults=self.transformer_file is None
             or self.transformer_file.stem not in PRUNED_SPEED_DEFAULTS_OFF,
             ff1_output_dtype=self.ff1_output_dtype,

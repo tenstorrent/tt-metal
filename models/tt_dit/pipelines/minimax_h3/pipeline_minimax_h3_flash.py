@@ -15,6 +15,7 @@ from loguru import logger
 
 import ttnn
 
+from ...models.transformers.minimax_h3.agmm_config import TABLE_FLOOR_FLAG
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
@@ -22,6 +23,9 @@ from .weights_minimax_h3 import ALLOW_DOWNLOAD_ENV, WeightsNotFoundError
 
 FLASH_REPO_ID = "VideoRebirthAI/hyperflow-h3-flash"
 FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
+# The ladder rungs, by (task, TP, SP), where Flash reads the fused-matmul block table with its floor: each was
+# measured on that mesh to save 0.2 s or more a clip with the picture held. TABLE_FLOOR_FLAG=0 turns them all off.
+FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824,)}
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
 
@@ -224,6 +228,11 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         # Flash builds from its folder: a single-file model's file, time table and step heads do not carry over.
         pipeline.transformer_file, pipeline.transformer_layout = None, "diffusers"
         pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
+
+    def _table_floor_rungs(self) -> tuple[int, ...]:
+        if os.environ.get(TABLE_FLOOR_FLAG) == "0":
+            return ()
+        return FLASH_TABLE_FLOOR_RUNGS.get((self.task, self.tp_factor, self.sp_factor), ())
 
     @classmethod
     def release(cls, pipeline: MiniMaxH3Pipeline) -> None:
