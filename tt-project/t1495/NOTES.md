@@ -159,7 +159,7 @@ The ssh route to the Beanfield hosts is down (the user's Mac sleeps, back about 
   unreachable); tt-buddy's row of 05:27 PST reads reachable, free. The chain looks again every 4 min.
 - One-line state, no ssh: `bash tt-project/t1495/bean/status1495.sh W` (and `N`).
 
-## Added 05:40 PST 12-08 (run 5606: the chains that wait now; this replaces the launch above)
+## Added 05:36 PST 12-08 (run 5606: the chains that wait now; this replaces the launch above)
 - No host could be taken at 05:32 PST. Quad's rows (file of 05:29 PST): d35u08 `free` but only until 05:56 PST
   (next Quad task #15240, moving tray-test caches off the root disk, files only); d30u08 `busy` (run.sh pid 879,
   until unknown); d35u02 held (lent to SysEng) and not in `machines.allowed`. The chain takes a box only when the
