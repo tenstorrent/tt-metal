@@ -573,10 +573,34 @@ def build_trisc(tmp_path, monkeypatch):
         ),
         pytest.param(
             "",
-            lambda v: "constexpr int B[] = {1,\n" + "\n" * v + "2};\n"
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
             "constexpr int A = __LINE__;",
             "A",
             id="line",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
+            "constexpr int A = __builtin_LINE();",
+            "A",
+            id="builtin-line",
+        ),
+        pytest.param(
+            "",
+            lambda v: (
+                "#define M 1\nconstexpr int A = M\n#undef M\n#define M 2\n+ 0;\n"
+                if v == 1
+                else "#define M 1\n#undef M\n#define M 2\nconstexpr int A = M\n+ 0;\n"
+            ),
+            "A",
+            id="directive-in-statement",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR(\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="multi-line-macro-call",
         ),
         pytest.param(
             "",
@@ -621,6 +645,28 @@ def test_files_the_compile_reads_are_keyed_by_content(build_trisc, tmp_path, whe
         outputs.append(build_trisc(variant, "", prelude, "X", files, flags))
     (first, _), (second, fresh) = outputs
     assert second == fresh != first
+
+
+def test_the_driver_is_keyed_by_content(build_trisc):
+    first, _ = build_trisc("first", "", "", "1")
+    second, fresh = build_trisc("second", "", "", "2")
+    assert second == fresh != first
+
+
+def test_check_mode_fails_on_a_wrong_reused_trisc(build_trisc, tmp_path, monkeypatch):
+    objcopy = SFPI_GXX.with_name("riscv-tt-elf-objcopy")
+    if not SFPI_GXX.exists():
+        objcopy = shutil.which("objcopy") or pytest.skip("no objcopy")
+    monkeypatch.setattr(TestConfig, "OBJCOPY", str(objcopy), raising=False)
+    monkeypatch.setenv("LLK_TRISC_REUSE", "check")
+    build_trisc("first", "constexpr int A = 1;", "", "A")
+    build_trisc("second", "constexpr int A = 1;", "", "A")
+    (cached,) = (tmp_path / "artefacts" / "trisc").glob("*.elf")
+    cached.write_bytes(build_trisc("third", "constexpr int A = 2;", "", "A")[0])
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        RuntimeError, match="LLK_TRISC_REUSE=check"
+    ):
+        build_trisc("fourth", "constexpr int A = 1;", "", "A")
 
 
 def test_a_constant_no_trisc_uses_reuses_the_trisc(build_trisc, tmp_path):
