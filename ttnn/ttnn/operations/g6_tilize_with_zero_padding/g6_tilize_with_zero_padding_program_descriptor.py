@@ -98,12 +98,35 @@ def padded_shape(shape):
     return tuple(lead) + (_div_up(h, TILE_HEIGHT) * TILE_HEIGHT, _div_up(w, TILE_WIDTH) * TILE_WIDTH)
 
 
-def select_split(num_row_blocks, width_tiles, num_cores, column_bytes=0):
-    """Pinned split-selection function (op_design.md): returns num_col_blocks.
+# Chip-wide cost of one DRAM input row-read request, in byte-equivalents of the busiest core's traffic
+# (Perf 1, fitted on Blackhole by a k-sweep: b3 needs >= 26 to pick k=1, c1 keeps k=2 below 36).
+DRAM_READ_REQUEST_BYTES = 32
 
-    column_bytes = L1 bytes one tile column of a block costs across both CBs (all depths); a block
-    must fit CB_L1_BUDGET. The MIN_BLOCK_WIDTH_TILES floor is dropped only when no divisor at or above
-    it fits (e.g. a prime tile width far wider than L1: Refinement 3).
+
+def select_split(
+    num_row_blocks,
+    width_tiles,
+    num_cores,
+    column_bytes=0,
+    *,
+    live_rows,
+    elem_bytes,
+    out_tile_bytes,
+    page_bytes,
+    input_dram,
+):
+    """Pinned split-selection function (op_design.md): returns num_col_blocks k.
+
+    Picks the k minimizing  busiest-core bytes + DRAM_READ_REQUEST_BYTES * chip-wide DRAM row reads
+    (Perf 1; it replaced "fewest tiles on the busiest core", which ignored the read size and picked
+    256 B row chunks: b3 -27 %, (1,1,4000,512) -46 %, (1000,1000) -39 %, c1 unchanged at k=2).
+      busiest-core bytes = units per core * (live rows per unit * row chunk bytes + block tiles * out tile bytes)
+      chip-wide row reads = live_rows * k * (input pages one row chunk spans); they cost only when the
+      input is in DRAM (an L1 input is spread over every worker core's L1).
+    Candidates: divisors of Wt whose block fits CB_L1_BUDGET (column_bytes = L1 bytes one tile column of
+    a block costs across both CBs, all depths) and is at least MIN_BLOCK_WIDTH_TILES wide (floor dropped
+    only when no divisor at or above it fits, e.g. a prime tile width far wider than L1). Ties keep the
+    smaller k (coarser block).
     """
     if FORCE_NUM_COL_BLOCKS is not None:
         assert width_tiles % FORCE_NUM_COL_BLOCKS == 0
@@ -112,9 +135,16 @@ def select_split(num_row_blocks, width_tiles, num_cores, column_bytes=0):
     divisors = [k for k in range(1, width_tiles + 1) if width_tiles % k == 0]
     fits = [k for k in divisors if (width_tiles // k) * column_bytes <= CB_L1_BUDGET] or divisors[-1:]
     candidates = [k for k in fits if width_tiles // k >= floor] or fits
+    rows_per_unit = live_rows / num_row_blocks
+    request_bytes = DRAM_READ_REQUEST_BYTES if input_dram else 0
     best = None
     for k in candidates:
-        cost = _div_up(num_row_blocks * k, num_cores) * BLOCK_TILE_ROWS * (width_tiles // k)
+        bw = width_tiles // k
+        chunk = bw * TILE_WIDTH * elem_bytes
+        units_per_core = _div_up(num_row_blocks * k, num_cores)
+        core_bytes = units_per_core * BLOCK_TILE_ROWS * (rows_per_unit * chunk + bw * out_tile_bytes)
+        requests = live_rows * k * _div_up(chunk, page_bytes)
+        cost = core_bytes + request_bytes * requests
         if best is None or cost < best[0]:  # strict: ties keep the smaller k (coarser block)
             best = (cost, k)
     return best[1]
@@ -135,15 +165,26 @@ def geometry(input_tensor):
     return n_images, shape[-2], shape[-1], padded[-2]
 
 
-def plan(geom, num_cores, column_bytes=0):
-    """Blocking plan (BB-08): exposed for inspection. geom = geometry(input_tensor); column_bytes as
-    in select_split."""
+def plan(geom, num_cores, column_bytes=0, elem_bytes=2, out_tile_bytes=2048, page_bytes=None, input_dram=True):
+    """Blocking plan (BB-08): exposed for inspection. geom = geometry(input_tensor); column_bytes,
+    elem_bytes (input element), out_tile_bytes, page_bytes (input page; None = one row) and input_dram
+    as in select_split."""
     n_images, h, w, rows_per_image = geom
     tile_rows_per_image = _div_up(h, TILE_HEIGHT)
     tensor_tile_rows = n_images * tile_rows_per_image
     width_tiles = _div_up(w, TILE_WIDTH)
     num_row_blocks = _div_up(tensor_tile_rows, BLOCK_TILE_ROWS)
-    num_col_blocks = select_split(num_row_blocks, width_tiles, num_cores, column_bytes)
+    num_col_blocks = select_split(
+        num_row_blocks,
+        width_tiles,
+        num_cores,
+        column_bytes,
+        live_rows=n_images * h,
+        elem_bytes=elem_bytes,
+        out_tile_bytes=out_tile_bytes,
+        page_bytes=page_bytes or w * elem_bytes,
+        input_dram=input_dram,
+    )
     block_width_tiles = width_tiles // num_col_blocks
     num_units = num_row_blocks * num_col_blocks
     sub_blocks = max(d for d in range(1, min(SUB_BLOCKS, block_width_tiles) + 1) if block_width_tiles % d == 0)
@@ -230,7 +271,15 @@ def _build(input_tensor, out, grid_size, sub_core_grids):
     in_tile_bytes = ttnn.tile_size(in_fmt)
     out_tile_bytes = ttnn.tile_size(out_fmt)
     column_bytes = BLOCK_TILE_ROWS * (IN_DEPTH_BLOCKS * in_tile_bytes + OUT_DEPTH_BLOCKS * out_tile_bytes)
-    p = plan(geometry(input_tensor), num_cores, column_bytes)
+    p = plan(
+        geometry(input_tensor),
+        num_cores,
+        column_bytes,
+        input_tensor.element_size(),
+        out_tile_bytes,
+        input_tensor.buffer_page_size(),
+        input_tensor.memory_config().buffer_type == ttnn.BufferType.DRAM,
+    )
     bw = p["block_width_tiles"]
     elem_bytes = input_tensor.element_size()
     chunk_bytes = bw * TILE_WIDTH * elem_bytes  # one input row's share of a column block
@@ -439,6 +488,7 @@ def get_program_descriptor(device, input_tensor, out, sub_core_grids=None):
         SUB_BLOCKS,
         READ_TRIDS,
         STAGGER,
+        DRAM_READ_REQUEST_BYTES,
         DEVICE_ZONES,
     )
     entry = _DESCRIPTOR_CACHE.get(key)
