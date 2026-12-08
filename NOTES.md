@@ -428,3 +428,51 @@ after the first is on origin/ltx-rt and after its own CPU tests, `ttp checks` an
 - Second chain `p0c1487` (detached in run 5547) waits for `tt-project/t1487/dev1487.done`, then submits `spec-p1.txt`; if it died with run 5547, relaunch `tt-project/t1487/chain1487p.sh` with `ttp detach p0c1487 --idle-ok "waits on the blx04 broker"` (chain_job adopts a submitted job).
 - The read script for the second commit's clips is not written: use `scratch/p0c1494.py` (`load`, `encode`, `read`, `pinned`, `fur`, `STILL`, `picture_frame`) as the steps under "Run 5547, state at 02:36 PST" say.
 - Next: steps 1 and 2 of that section, unchanged.
+
+## Run 5558, hand-off at about 03:20 PST 12-08 (waiting; supersedes the "Exact next step" of run 5547)
+### Done in this run
+- First commit's device rows are judged (read `/home/smarton/fasth3/private/erosmax-colour/t1487/device/read.txt`,
+  blx04 jobs 034, 039, 044, 049, head 15bb9b9ec960): P3a pass (key off = base byte for byte, twice, sound too; cold =
+  warm; same request twice equal), P3b pass (colour / own frame 0 at 1, 2, 4, 8, 24, 48, 120: on 0.9972 1.0019 0.9994
+  0.9995 0.9982 0.9996 1.0162; off 1.0277 1.0394 1.0439 1.0453 1.0439 1.0453 1.0627), P3c pass (luma identical;
+  flicker sign 0.356 -> 0.359, leaves 0.290 -> 0.292; fur 1.400/2.140/2.700 against 1.400/2.150/2.690; head dip 15 =
+  15 px; background 0.831 = 0.831; near-copy [23] = [23]), P4 pass (fast stream clip and HyperFlow 8-step clip equal
+  to base). P3d: pairs +0.43 s and -0.13 s (line 0.3 s); stage split of pair 1: text encode +0.27 s, denoise +0.15 s,
+  decode stage +0.004 s (pair 2 +0.009 s), host load 27-47: the trim itself costs about 0.01 s a clip. The first
+  commit goes ahead. Colour against the start picture with it: 1.047-1.065 (frame 0 1.051): that is what p0c removes.
+  ROWS notes posted in 2 parts (`tmp/rows1.txt`, `tmp/rows2.txt`), o569 progress sent 02:59 PST.
+- Not pushed: GitHub from blx04 still refuses (`tt-project/t1487/gh1487.sh` rc 1 at 03:03 PST).
+- No VBench: `fasth3-score-bean up` says no usable host (yyz2-d26u02, yyz2-d35u08 do not answer); nothing scored on
+  blx04. VBench is owed.
+- Second commit's device job is blx04 job 055 (queued 02:52 PST, behind 052-054), chain `p0c1487` alive, marker
+  `tt-project/t1487/p0c1487.done`. Its read is written and dry-run on stand-in files (rc 0):
+  `tt-project/t1487/readp1487.sh` (`readp1487.py` rows B1-B3, T, P-1..P-5 on the raw and the pinned export, crops,
+  played pair; `readp1487e.py` B4 = the device clip against the tree's own trim on CPU). Launched detached in run 5558
+  as `readp1487` (`readafter1487p.sh` waits for the marker; rc `tt-project/state/runs/5558/readp1487.rc`, log beside
+  it; outputs `/home/smarton/fasth3/private/erosmax-colour/t1487/device-p0c/` with `read.txt`).
+- Push tooling: `tt-project/t1487/push1487.sh 1|2` (run inside a worker run; `ttp push --detach` from the land
+  worktree on its reviewed head, marker in `push<N>.marker`; 2 is refused until the first commit's subject is on
+  origin/ltx-rt; it copies `ponytail-<head>.json` into `$TTP_RUN_DIR/ponytail.json`; exit 75 while GitHub refuses),
+  `pushed1487.sh 1|2` (retry_when of the wait on that push), `gh1487.sh` (GitHub probe), `wake1487.sh` (this
+  hand-off's retry_when: the read ended, or GitHub answers while push 1 is not started).
+  Note texts for after each push: `tt-project/t1487/after-push.md`.
+
+### Exact next step
+1. `bash tt-project/t1487/gh1487.sh`. If it passes: `bash tt-project/t1487/push1487.sh 1` (if `ttp push` refuses
+   for "no landing step", add `--land` by hand), then wait on `bash tt-project/t1487/pushed1487.sh 1` (light).
+   After it lands: the landed note, the sulphur note (texts in `after-push.md`, sha from `ttp push --result`),
+   `ttp obligation receipt o569`.
+2. When `tt-project/state/runs/5558/readp1487.rc` exists: rc 4 = the device job failed (last 20 lines and first
+   error line of `/var/log/tt-device-broker/2026-12-08_105251_055.log` first). Else look at
+   `device-p0c/crops/v1tp-crops.png` and the played pair sheets first, then `device-p0c/read.txt` (capped):
+   B1 (key off = the first commit's clip, byte for byte, twice, sound too), B2, B3 (luma identical), B4 (device =
+   tree on CPU), P-1..P-5 on the raw export and on the pinned export (an emulation of serving's pin: say so), T lines
+   for seconds. Post `ttp note` "ROWS erosmax-colour picture-ref build" (at most 3 parts under 1,100 characters).
+   A miss: no push of the second commit; hand the rows over.
+3. Second commit's push: only after push 1 is on origin/ltx-rt: `bash tt-project/t1487/push1487.sh 2`, wait on
+   `pushed1487.sh 2`, landed note, sulphur note naming both keys (text in `after-push.md`).
+4. VBench: the three pairs of `fasth3-opt:tt-project/t1494/score.list` through `fasth3-score` once
+   `tt-project/harness/bin/fasth3-score-bean up` says usable; else say it is owed in the landed note.
+5. End: `ttp push --own --detach` for the task branch, remove `/home/smarton/fasth3/data/t1487`, close ledger
+   entries 8154 and 8155, remove the land worktrees, `tp-commit --check`, result.json with the "For the final
+   hand-off" block (line 310) and a `message` for the chat.

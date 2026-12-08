@@ -1,0 +1,23 @@
+{
+  "verdict": "pass",
+  "head": "15bb9b9ec960",
+  "reviewed": "9ef37adb150f..15bb9b9ec960 (one commit; 321 added lines; models/tt_dit/utils/video.py untouched). Both new CPU tests run on the head: 2 passed. Load assumed: one served request at a time per pipeline; the trim runs on the VAE's single hand-out thread.",
+  "findings": [
+    {
+      "severity": "note",
+      "text": "models/tt_dit/pipelines/minimax_h3/chroma_ramp.py:82-87: the Bayer build is a round trip. The 4x4 matrix holds 0..15 once each, so np.argsort(np.argsort(...)) gives the matrix back and the sorted levels are just (np.arange(16) + 0.5) / 16. Build the integer matrix, tile it, shift by 8, and use that levels line: same tables, about 3 lines fewer and readable."
+    },
+    {
+      "severity": "note",
+      "text": "models/tt_dit/pipelines/minimax_h3/chroma_ramp.py:54-61: the trim turns writes back on for the VAE's read-only hand-out views and edits them in place. That is safe today only because StreamingClipAssembly (temporal_minimax_h3.py:256-274) never rewrites a frame once handed out and calls back on its one thread. No test ties the two: if the assembly ever hands out frames before their cross-fade is final, the later write silently undoes part of the trim."
+    },
+    {
+      "severity": "note",
+      "text": "models/tt_dit/tests/models/minimax_h3/test_decode_order_minimax_h3.py:355-364: the six other-job cases repeat the gating the policy test already covers. One non-listed job plus the off switch would prove the wiring; about 8 lines fewer."
+    },
+    {
+      "severity": "note",
+      "text": "A trimmed clip logs nothing; only skipped clips log. The applied g_8 cannot be read from the server log on device runs, only from the output bytes."
+    }
+  ]
+}

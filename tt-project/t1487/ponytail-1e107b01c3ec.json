@@ -1,0 +1,6 @@
+{
+  "verdict": "pass",
+  "head": "1e107b01c3ec",
+  "reviewed": "Range 15bb9b9ec960..1e107b01c3ec (+141/-21 over chroma_ramp.py, pipeline_minimax_h3.py, policy.py and two tests). I reviewed it in full at 422d7503bfd1, reading the callers and running the CPU tests (test_decode_order -k colour 1 passed, test_policy -k chroma 2 passed). The 3-line change from 422d7503bfd1 touches only comments and docstrings. Load assumed: one served request at a time per pipeline, with the trim on the VAE's single hand-out thread.",
+  "findings": []
+}
