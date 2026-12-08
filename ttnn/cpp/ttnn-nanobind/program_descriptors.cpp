@@ -1172,6 +1172,80 @@ void py_module_types(nb::module_& mod) {
             },
             "Cores that walk the reload table; every other core in the program ignores it");
 
+    // A descriptor cache in Python (ttnn/operations/_descriptor_cache.py) re-points a cached descriptor at a call's
+    // buffers by rewriting the runtime-arg values that are buffer addresses, instead of rebuilding the descriptor.
+    // The flat order of every runtime-arg value: per kernel, its per-core runtime args in order, then its common ones.
+    mod.def(
+        "program_descriptor_runtime_args_layout",
+        [](const tt::tt_metal::ProgramDescriptor& d) {
+            std::vector<uint32_t> out;
+            out.push_back(static_cast<uint32_t>(d.kernels.size()));
+            for (const auto& k : d.kernels) {
+                out.push_back(static_cast<uint32_t>(k.runtime_args.size()));
+                for (const auto& [core, args] : k.runtime_args) {
+                    out.push_back(static_cast<uint32_t>(core.x));
+                    out.push_back(static_cast<uint32_t>(core.y));
+                    out.push_back(static_cast<uint32_t>(args.size()));
+                }
+                out.push_back(static_cast<uint32_t>(k.common_runtime_args.size()));
+            }
+            return out;
+        },
+        nb::arg("descriptor"),
+        R"pbdoc(
+            The runtime args' structure: [kernels, per kernel: cores, per core (x, y, count), common count].
+        )pbdoc");
+
+    mod.def(
+        "program_descriptor_runtime_args_values",
+        [](const tt::tt_metal::ProgramDescriptor& d) {
+            std::vector<uint32_t> out;
+            for (const auto& k : d.kernels) {
+                for (const auto& [core, args] : k.runtime_args) {
+                    out.insert(out.end(), args.begin(), args.end());
+                }
+                out.insert(out.end(), k.common_runtime_args.begin(), k.common_runtime_args.end());
+            }
+            return out;
+        },
+        nb::arg("descriptor"),
+        R"pbdoc(
+            Every runtime-arg value in flat order: per kernel, its per-core args core by core, then its common args.
+        )pbdoc");
+
+    mod.def(
+        "program_descriptor_set_runtime_args_at",
+        [](tt::tt_metal::ProgramDescriptor& d,
+           const std::vector<uint32_t>& positions,
+           const std::vector<uint32_t>& values) {
+            TT_FATAL(positions.size() == values.size(), "{} positions but {} values", positions.size(), values.size());
+            size_t i = 0;
+            size_t base = 0;
+            auto apply = [&](std::vector<uint32_t>& vec) {
+                const size_t end = base + vec.size();
+                while (i < positions.size() && positions[i] < end) {
+                    TT_FATAL(positions[i] >= base, "positions must be ascending (position {})", positions[i]);
+                    vec[positions[i] - base] = values[i];
+                    ++i;
+                }
+                base = end;
+            };
+            for (auto& k : d.kernels) {
+                for (auto& [core, args] : k.runtime_args) {
+                    apply(args);
+                }
+                apply(k.common_runtime_args);
+            }
+            TT_FATAL(i == positions.size(), "position beyond the {} runtime-arg values", base);
+        },
+        nb::arg("descriptor"),
+        nb::arg("positions"),
+        nb::arg("values"),
+        R"pbdoc(
+            Set runtime-arg values in place: values[i] at flat position positions[i] (ascending), the order of
+            program_descriptor_runtime_args_values.
+        )pbdoc");
+
     mod.def(
         "merge_program_descriptors",
         &tt::tt_metal::merge_program_descriptors,
