@@ -39,3 +39,19 @@ Next: RULE-1546.txt (sha256) before any clip; then run1546.sh + drive_t1546.py +
 - Next: `post1546.sh` (encodes, host-side splits of the float arm, difference videos, crops) and `table1546.py`
   (flick text/leaves frames 24-106, Laplacian variance of the text window, mean luma; verdicts by RULE-1546.txt),
   everything under `/home/smarton/fasth3/private/mystic-ref/decode/`; then the stop check and the hand-off.
+
+## State at 18:27 EST 12-08: post script ready, job 256 still queued
+
+- `post1546.py` (this folder) is written and self-tested: its `measures` gives text 0.3920 / leaves 0.2520 for ref-s44.mp4 and
+  0.4205 / 0.2555 for t13-B-s44.mp4 (ROWS-1513's numbers); sharpness of the text window 167.72 (ref) and 169.80 (t13-B); mean luma
+  118.92 and 118.84. The encode routes (rgb24, host yuv rounded, host yuv truncated) and the difference / pair videos ran on 4 frames.
+  Host truncation alone lowers the mean grey by about 0.6 level (self-test).
+- Next step, once chain O has ended (`ttp detach --check tt-project/state/runs/5855/chain1546.rc`; a later run: read `O.results`,
+  `O.done` and `/home/smarton/fasth3/data/t1546/out/O/arms.jsonl`):
+  1. a failed job: quote its last 20 log lines and first error line (`tt-device-mcp logs -j <id>`), then decide on job 2 (cap 2 in all).
+  2. `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1546/post1546.py` -> clips, `ROWS-1546.txt` and verdicts
+     under /home/smarton/fasth3/private/mystic-ref/decode/. A float arm is judged by its `-rgb` row.
+  3. stop check by RULE-1546.txt. If an arm PASSes: rerun with `second` (frames 24-48 of the second latent against A-s44-f0-48.mp4).
+  4. method videos: rerun with `pairs:served,<each arm that MOVES or PASSes>` (colour over difference x8 in diff/, text window 2x of
+     ref | served | arm in pairs/); look at them and at the frame-48 PNG before quoting a number.
+  5. hand-off: result.json with `message`, cells, no_push; `ttp obligation receipt o569` once the table and pairs exist and are checked.

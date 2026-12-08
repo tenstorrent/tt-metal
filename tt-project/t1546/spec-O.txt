@@ -1,0 +1,7 @@
+ID=t1546-O
+TASK=t1546
+CONFIG=t1546-O
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1546
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1546/run1546.sh O 570 served,served2,float,o-served,o-float,ov64,hoststitch,gather,nopack,nobeside,neighbor,hifi4 -
