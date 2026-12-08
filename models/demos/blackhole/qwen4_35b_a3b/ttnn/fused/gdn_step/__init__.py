@@ -605,6 +605,10 @@ def run(
         lane, head = items[w.start]
         return 0 if lane else 1 | (2 if head % (HEADS // QK_HEADS) == 0 else 0)
 
+    reader_defines = [*head_defines, *out_defines]
+    # F1: reader only (the writer and compute keep their defines and binaries); fill_words stores 16 words per pass, bit-identical
+    if int(os.environ.get("QWEN4_GDN_FILL_UNROLL", "0")):
+        reader_defines.append(("GDN_FILL_UNROLL", "1"))
     reader = fp.reader_kernel(
         READER,
         cores,
@@ -613,7 +617,7 @@ def run(
             (w.core, [*reader_addrs, w.count, write_flags(w), *reader_state_out, *reader_row_base, *pairs(w)])
             for w in work
         ],
-        defines=[*head_defines, *out_defines],
+        defines=reader_defines,
     )
     writer = fp.writer_kernel(
         WRITER,
