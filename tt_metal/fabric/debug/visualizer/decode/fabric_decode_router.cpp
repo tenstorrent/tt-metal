@@ -143,7 +143,7 @@ DecodedRouter decode_router(const RouterCapture& capture, const RankContext& ran
     decoded.directions = find_router_directions(router);
     decoded.handshakes = analyze_handshakes(capture);
     decoded.code_profiling_timers = find_enabled_code_profiling_timers(router);
-    decoded.telemetry_statistics = find_written_telemetry_statistics(router);
+    decoded.telemetry = {.written = find_written_telemetry_statistics(router)};
     decoded.header_slots = analyze_header_slots(capture, rank);
 
     decoded.findings = find_capture_findings(capture);
