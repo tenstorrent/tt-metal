@@ -51,6 +51,14 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 | MEM temporal layers | every 4th SigLIP layer, past frames dropped after layer 24 | AcastaPaloma |
 | Action dim | 32 | π0.5 convention |
 | Vision position embedding | Gemma3's 64×64 grid interpolated to 32×32 | AcastaPaloma `weights.py` |
+| Expert norms | adaRMS with scale/shift/**gate** on input and pre-FFW norms (gated residual, as in π0.5); Gemma3 post-attn/post-FFW norms kept plain; final norm adaRMS without gate | π0.5 + Gemma3 layer layout (AcastaPaloma uses scale/shift without gate) |
+| Expert attention | Per layer, action queries attend to the same layer's prefix K/V plus their own; same head layout as Gemma3 (8 Q / 4 KV / 256) | paper (shared attention), π0.5 |
+| Time conditioning | sinusoidal (4e-3..4.0) → Linear → SiLU → Linear → SiLU, one condition per sample | π0.5 |
+| Prefix mask | image tokens bidirectional; text and state causal; actions see the whole valid prefix and each other | paper (block-causal) |
+| State | one token, `Linear(32 → 2560)`, placed after the text | paper ("linear projection") |
+| Prompt | fixed 63 text tokens (so 3×256 + 63 + 1 = 832 = 26 tiles), right-padded | ours |
+| Sampling | 5 Euler steps, t = 1 → 0 | paper (5 steps), π0.5 |
+| Unreleased weights | expert, state projection, action/time heads and adaRMS dense layers are seeded random (`init_pi07_heads`, seed 0) | ours |
 
 ---
 
@@ -221,3 +229,18 @@ Localised with `tests/pcc/diag_siglip_layers.py` and `diag_siglip_sublayers.py`:
 
 **Decision:** π0.7 runs SigLIP with `GELU_APPROX=0` and `ACT_DTYPE=bf16` (0.955, 14 ms/image) for now.
 **Open:** the remaining ~3–5× gap in layernorm and attention; judge it by its effect on action PCC once the model runs.
+
+### 2026-12-08: PyTorch reference (`reference/torch_pi07.py`)
+
+Our own Apache-2.0 code, written from the paper and the Gemma3 config. Nothing is copied from AcastaPaloma (it has no license); we only read it to compare assumptions.
+
+| Piece | How it is built | Check |
+|---|---|---|
+| SigLIP + projector | HF `SiglipVisionModel` with Gemma3 weights, 2×2 avg pool, Gemma RMSNorm (1+w), `x @ mm_input_projection_weight` | vs HF `Gemma3Model.get_image_features` at 896 px: **max diff 0** |
+| Gemma3-4B backbone | own layer: 4 norms, q/k norm, scale 1/16, RoPE 1e4 local / 1e6÷8 global (every 6th layer), window 1024, tanh-GELU GeGLU | vs HF `Gemma3TextModel`, causal prompt: **max diff 0**; changing RoPE scale or window breaks it (24 / 77 max diff), so the check is real |
+| Action expert | 34 layers, width 1216, adaRMS + gated residuals, joint attention over prefix K/V | runs; no external reference exists |
+| End to end | 3 cameras + 63 text + state = 832 prefix tokens, 50×32 actions, 5 steps | 9.7 s on CPU (fp32) |
+
+**Issue: the expert is 1.13 B params, not 860 M.** The 1216/4608 sizes give 826 M without the adaRMS dense layers (2 × 3 × 1216² per layer = 302 M). So either the paper's 860 M leaves out the modulation, or the modulation is smaller. Kept as is; it only changes speed, not structure.
+
+**Issue: padding rows with no visible key.** A fully masked row can turn into NaN, and NaN values in padding K/V then leak into valid rows through `0 × NaN`. Fix: padding rows always see themselves; valid rows never see padding.

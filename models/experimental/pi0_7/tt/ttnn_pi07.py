@@ -1,0 +1,290 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""pi0.7 minimal variant on one Blackhole chip (TTNN). Mirrors reference/torch_pi07.py.
+
+    vision   pi0.5 SigLIP tower (448 px) -> 2x2 pool (block-diagonal matmul) -> RMSNorm -> 1152->2560
+    prefix   [images | text | state], Gemma3-4B 34 layers, host-built block mask, per-layer K/V kept on device
+    expert   34 adaRMS layers on 64 rows (50 actions + pad), joint attention over prefix K/V + own K/V
+    denoise  5 Euler steps on device; per-step adaRMS modulations precomputed at init (fixed time schedule)
+
+Everything after the host input prep is device-only, so the whole forward can be captured in one trace.
+"""
+
+import math
+
+import torch
+import ttnn
+
+from models.experimental.pi0_7.reference.torch_pi07 import (
+    Pi07Config,
+    Pi07Reference,
+    make_att_2d,
+    rope_cos_sin,
+)
+
+SUFFIX_ROWS = 64  # 50 action tokens padded to two tiles
+NEG = -1e9
+
+
+def _matmul_cfg(fidelity=ttnn.MathFidelity.HiFi2, fp32_acc=False):
+    return ttnn.WormholeComputeKernelConfig(
+        math_fidelity=fidelity, math_approx_mode=False, fp32_dest_acc_en=fp32_acc, packer_l1_acc=True
+    )
+
+
+class TtPi07:
+    def __init__(self, device, cfg: Pi07Config, weights, num_cams=3, text_len=63, w_dtype=ttnn.bfloat8_b):
+        self.device, self.cfg, self.num_cams, self.text_len = device, cfg, num_cams, text_len
+        self.prefix_len = num_cams * cfg.tokens_per_image + text_len + 1
+        assert self.prefix_len % 32 == 0, self.prefix_len
+        assert self.prefix_len + cfg.action_horizon <= cfg.sliding_window, "local/global masks assumed equal"
+        self.w_dtype = w_dtype
+        self.mm_cfg = _matmul_cfg()
+        self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
+        self.sdpa_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
+        self.ref = Pi07Reference(cfg, weights)  # host helpers: masks, ropes, time condition
+        w = self.ref.w
+
+        self._init_vision(w)
+        self.embed = ttnn.from_torch(
+            w["lm.embed_tokens.weight"].to(torch.bfloat16), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+        )
+        self.state_w, self.state_b = self._lin(w["state_proj.weight"], ttnn.bfloat16), self._vec(w["state_proj.bias"])
+        self.lm = [self._layer(w, f"lm.layers.{i}.", ada=False) for i in range(cfg.depth)]
+        self.ex = [self._layer(w, f"expert.layers.{i}.", ada=True) for i in range(cfg.depth)]
+        self.act_in_w = self._lin(w["action_in_proj.weight"], ttnn.bfloat16)
+        self.act_in_b = self._vec(w["action_in_proj.bias"])
+        self.act_out_w = self._lin(w["action_out_proj.weight"], ttnn.bfloat16)
+        self.act_out_b = self._vec(w["action_out_proj.bias"])
+        self._init_modulations(w)
+
+    # ------------------------------------------------------------ weight upload
+    def _lin(self, wt, dtype=None):
+        """torch [out, in] -> device [in, out]"""
+        return ttnn.from_torch(wt.T.contiguous(), dtype or self.w_dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+
+    def _vec(self, v):
+        return ttnn.from_torch(v.view(1, 1, -1), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
+
+    def _layer(self, w, p, ada):
+        a = p + "self_attn."
+        L = {
+            "qkv": self._lin(torch.cat([w[a + "q_proj.weight"], w[a + "k_proj.weight"], w[a + "v_proj.weight"]], 0)),
+            "o": self._lin(w[a + "o_proj.weight"]),
+            "q_norm": self._vec(1 + w[a + "q_norm.weight"]),
+            "k_norm": self._vec(1 + w[a + "k_norm.weight"]),
+            "gate": self._lin(w[p + "mlp.gate_proj.weight"]),
+            "up": self._lin(w[p + "mlp.up_proj.weight"]),
+            "down": self._lin(w[p + "mlp.down_proj.weight"]),
+            "post_attn": self._vec(1 + w[p + "post_attention_layernorm.weight"]),
+            "post_ffw": self._vec(1 + w[p + "post_feedforward_layernorm.weight"]),
+        }
+        if not ada:
+            L["in_norm"] = self._vec(1 + w[p + "input_layernorm.weight"])
+            L["pre_ffw"] = self._vec(1 + w[p + "pre_feedforward_layernorm.weight"])
+        return L
+
+    def _init_vision(self, w):
+        import os
+
+        # pi0.7 accuracy settings for the pi0.5 SigLIP tower (see post_mortem.md, vision entry)
+        os.environ.setdefault("PI0_SIGLIP_GELU_APPROX", "0")
+        os.environ.setdefault("PI0_SIGLIP_ACT_DTYPE", "bf16")
+        from models.experimental.pi0_5.common.configs import SigLIPConfig
+        from models.experimental.pi0_5.tt.ttnn_siglip import SigLIPVisionTowerTTNN
+        from models.experimental.pi0_7.common.vision import interp_pos
+
+        cfg = self.cfg
+        vw = {"vision_model." + k[len("vision.") :]: v for k, v in w.items() if k.startswith("vision.")}
+        key = "vision_model.embeddings.position_embedding.weight"
+        vw[key] = interp_pos(vw[key], cfg.image_size)
+        scfg = SigLIPConfig(
+            hidden_size=cfg.vision_width,
+            intermediate_size=4304,
+            num_hidden_layers=27,
+            num_attention_heads=16,
+            image_size=cfg.image_size,
+            patch_size=cfg.patch_size,
+        )
+        self.tower = SigLIPVisionTowerTTNN(scfg, vw, self.device)
+        # 2x2 average pool of the 32x32 patch grid as one block-diagonal matmul over all cameras
+        side = cfg.image_size // cfg.patch_size
+        out_side = int(cfg.tokens_per_image**0.5)
+        k = side // out_side
+        pool = torch.zeros(cfg.tokens_per_image, side * side)
+        for r in range(side):
+            for c in range(side):
+                pool[(r // k) * out_side + c // k, r * side + c] = 1.0 / (k * k)
+        pool = torch.block_diag(*[pool] * self.num_cams)
+        self.pool = ttnn.from_torch(pool[None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
+        self.soft_norm = self._vec(1 + w["proj.mm_soft_emb_norm.weight"])
+        self.mm_proj = ttnn.from_torch(
+            w["proj.mm_input_projection_weight"], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device
+        )
+
+    def _init_modulations(self, w):
+        """adaRMS (1+scale, shift, gate) per step and layer: constants, since the time schedule is fixed."""
+        cfg = self.cfg
+        self.mods, self.final_mods = [], []
+        for s in range(cfg.num_steps):
+            cond = self.ref.time_cond(torch.tensor([1.0 - s / cfg.num_steps]))
+            per_layer = []
+            for i in range(cfg.depth):
+                p = f"expert.layers.{i}."
+                m = {}
+                for n in ("input_layernorm", "pre_feedforward_layernorm"):
+                    sc, sh, g = torch.nn.functional.linear(
+                        cond, w[p + n + ".dense.weight"], w[p + n + ".dense.bias"]
+                    ).chunk(3, -1)
+                    m[n] = (self._vec(1 + sc), self._vec(sh), self._vec(g))
+                per_layer.append(m)
+            self.mods.append(per_layer)
+            sc, sh = torch.nn.functional.linear(cond, w["expert.norm.dense.weight"], w["expert.norm.dense.bias"]).chunk(
+                2, -1
+            )
+            self.final_mods.append((self._vec(1 + sc), self._vec(sh)))
+
+    # ------------------------------------------------------------ host input prep
+    def prepare_inputs(self, images, tokens, token_mask, state, noise):
+        """Host tensors -> dict of device tensors. Masks and RoPE tables depend on the prompt padding."""
+        cfg, dev = self.cfg, self.device
+        assert tokens.shape == (1, self.text_len), tokens.shape
+        B = 1
+        Ni = self.num_cams * cfg.tokens_per_image
+        pad = torch.cat([torch.ones(B, Ni, dtype=torch.bool), token_mask.bool(), torch.ones(B, 1, dtype=torch.bool)], 1)
+        ar = torch.cat([torch.zeros(B, Ni, dtype=torch.bool), torch.ones(B, self.text_len + 1, dtype=torch.bool)], 1)
+        pre_pos = torch.cumsum(pad.long(), 1) - 1
+        pre_mask = make_att_2d(pad, ar)
+
+        (sfx_mask, _), sfx_pos = self.ref.suffix_masks(pad)
+        H = cfg.action_horizon
+        S = SUFFIX_ROWS
+        # pad suffix rows/keys to 64: pad action rows copy row 0's visibility; pad action keys are hidden
+        full = torch.zeros(B, S, self.prefix_len + S, dtype=torch.bool)
+        full[:, :H, : self.prefix_len + H] = sfx_mask
+        full[:, H:] = full[:, :1]
+        sfx_pos = torch.cat([sfx_pos, sfx_pos[:, -1:] + 1 + torch.arange(S - H)[None]], 1)
+
+        def additive(m):
+            return ttnn.from_torch(
+                torch.where(m, 0.0, NEG)[:, None].to(torch.bfloat16), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev
+            )
+
+        def ropes(pos):
+            out = []
+            for base, scale in ((cfg.rope_local_base, 1.0), (cfg.rope_global_base, cfg.rope_global_scale)):
+                c, s = rope_cos_sin(pos, cfg.head_dim, base, scale)
+                out.append(
+                    tuple(ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev) for t in (c, s))
+                )
+            return out
+
+        x0 = torch.zeros(B, 1, S, cfg.action_dim)
+        x0[:, 0, :H] = noise
+        return {
+            "pixels": ttnn.from_torch(images[0].float(), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
+            "tokens": ttnn.from_torch(tokens.to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev),
+            "state": ttnn.from_torch(state.float()[:, None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
+            "noise": ttnn.from_torch(x0, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
+            "prefix_mask": additive(pre_mask),
+            "suffix_mask": additive(full),
+            "prefix_rope": ropes(pre_pos),
+            "suffix_rope": ropes(sfx_pos),
+        }
+
+    # ------------------------------------------------------------ device forward
+    def _linear(self, x, w, b=None):
+        return ttnn.linear(x, w, bias=b, compute_kernel_config=self.mm_cfg, dtype=ttnn.bfloat16)
+
+    def _norm(self, x, weight, bias=None):
+        return ttnn.rms_norm(x, weight=weight, bias=bias, epsilon=self.cfg.eps, compute_kernel_config=self.norm_cfg)
+
+    def embed_images(self, pixels):
+        cfg = self.cfg
+        feats = self.tower.forward(pixels)  # [N, 1024, 1152]
+        n, p, c = feats.shape
+        feats = ttnn.reshape(feats, (1, 1, n * p, c))
+        pooled = ttnn.matmul(self.pool, feats, compute_kernel_config=self.norm_cfg)
+        return ttnn.matmul(self._norm(pooled, self.soft_norm), self.mm_proj, compute_kernel_config=self.mm_cfg)
+
+    def embed_prefix(self, inp):
+        cfg = self.cfg
+        img = self.embed_images(inp["pixels"])  # [1,1,768,2560]
+        txt = ttnn.embedding(inp["tokens"], self.embed, layout=ttnn.ROW_MAJOR_LAYOUT)  # [1,T,2560]
+        txt = ttnn.multiply(txt, math.sqrt(cfg.width))
+        st = self._linear(inp["state"], self.state_w, self.state_b)  # [1,1,1,2560]
+        txt = ttnn.reshape(txt, (1, 1, self.text_len, cfg.width))
+        st = ttnn.to_layout(st, ttnn.ROW_MAJOR_LAYOUT)
+        tail = ttnn.to_layout(ttnn.concat([txt, st], dim=2), ttnn.TILE_LAYOUT)
+        return ttnn.concat([img, tail], dim=2)
+
+    def _attention(self, x, L, rope, mask, kv_prefix=None):
+        cfg = self.cfg
+        qkv = self._linear(x, L["qkv"])
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv, num_heads=cfg.num_heads, num_kv_heads=cfg.num_kv_heads, transpose_k_heads=False
+        )
+        q, k = self._norm(q, L["q_norm"]), self._norm(k, L["k_norm"])
+        q = ttnn.experimental.rotary_embedding(q, *rope)
+        k = ttnn.experimental.rotary_embedding(k, *rope)
+        kv = (k, v)
+        if kv_prefix is not None:
+            k = ttnn.concat([kv_prefix[0], k], dim=2)
+            v = ttnn.concat([kv_prefix[1], v], dim=2)
+        sdpa = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
+            q_chunk_size=64,
+            k_chunk_size=64,
+            exp_approx_mode=False,
+        )
+        a = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=mask,
+            is_causal=False,
+            scale=cfg.query_pre_attn_scalar**-0.5,
+            program_config=sdpa,
+            compute_kernel_config=self.sdpa_cfg,
+        )
+        return self._linear(ttnn.experimental.nlp_concat_heads(a), L["o"]), kv
+
+    def _mlp(self, x, L):
+        g = ttnn.gelu(self._linear(x, L["gate"]), fast_and_approximate_mode=False)
+        return self._linear(ttnn.multiply(g, self._linear(x, L["up"])), L["down"])
+
+    def prefix_forward(self, x, inp):
+        cfg, kvs = self.cfg, []
+        for i, L in enumerate(self.lm):
+            rope = inp["prefix_rope"][cfg.is_global(i)]
+            a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"])
+            x = ttnn.add(x, self._norm(a, L["post_attn"]))
+            m = self._mlp(self._norm(x, L["pre_ffw"]), L)
+            x = ttnn.add(x, self._norm(m, L["post_ffw"]))
+            kvs.append(kv)
+        return kvs, x
+
+    def velocity(self, x_t, step, kvs, inp):
+        cfg = self.cfg
+        x = self._linear(x_t, self.act_in_w, self.act_in_b)
+        for i, L in enumerate(self.ex):
+            m = self.mods[step][i]
+            rope = inp["suffix_rope"][cfg.is_global(i)]
+            sc, sh, g = m["input_layernorm"]
+            a, _ = self._attention(self._norm(x, sc, sh), L, rope, inp["suffix_mask"], kv_prefix=kvs[i])
+            x = ttnn.add(x, ttnn.multiply(self._norm(a, L["post_attn"]), g))
+            sc, sh, g = m["pre_feedforward_layernorm"]
+            f = self._mlp(self._norm(x, sc, sh), L)
+            x = ttnn.add(x, ttnn.multiply(self._norm(f, L["post_ffw"]), g))
+        sc, sh = self.final_mods[step]
+        return self._linear(self._norm(x, sc, sh), self.act_out_w, self.act_out_b)
+
+    def forward(self, inp):
+        """-> actions [1,1,64,32] on device (first 50 rows valid)"""
+        cfg = self.cfg
+        kvs, _ = self.prefix_forward(self.embed_prefix(inp), inp)
+        x, dt = inp["noise"], -1.0 / cfg.num_steps
+        for s in range(cfg.num_steps):
+            x = ttnn.add(x, ttnn.multiply(self.velocity(x, s, kvs, inp), dt))
+        return x

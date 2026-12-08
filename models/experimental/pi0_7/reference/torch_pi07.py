@@ -190,7 +190,9 @@ def make_att_2d(pad, ar):
     ar=0 joins the previous block (bidirectional), ar=1 starts a new causal step."""
     cum = torch.cumsum(ar.long(), dim=1)
     att = cum[:, None, :] <= cum[:, :, None]
-    return att & pad[:, None, :] & pad[:, :, None]
+    att = att & pad[:, None, :] & pad[:, :, None]
+    # padding rows see only themselves (keeps softmax finite; valid rows never see padding)
+    return att | torch.eye(att.shape[-1], dtype=torch.bool)[None]
 
 
 def window_mask(pos_q, pos_k, window):
