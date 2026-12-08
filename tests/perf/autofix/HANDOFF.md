@@ -69,8 +69,9 @@ Defaults in the workflow `env` blocks: reviewers `msudumbrekar`, Slack owner `U0
   `nightly.yaml`).
 - skrsticTT and Miguel Tairum: their autofix prompts and lessons. Miguel's
   [tenstorrent/skills](https://github.com/tenstorrent/skills) `tt-autodebug` plugin (`autodebug`, `autofix`) is
-  for interactive debugging with hardware; the issue body points owners to it. Its inspection-only
-  `AUTODEBUG_PROMPT.md` could replace the agent's prompt later.
+  for interactive debugging with hardware; the issue body points owners to it. The autofix agent follows the
+  same AutoDebug and AutoFix method, fetched at the commit pinned by `TT_SKILLS_SHA` in
+  `runtime-perf-autofix-agent.yaml`; bump it to pick up their improvements.
 
 ## Working on it
 

@@ -6,6 +6,8 @@ run-name: "Runtime perf autofix — issue #${{ inputs.issue-number }} at ${{ inp
 # bisect-dispatch.yaml starts this workflow after it posts a culprit on an issue opened by
 # runtime-perf-watch.yaml. A person can also start it from the Actions tab.
 #
+# The agent follows the AutoDebug and AutoFix skills of tenstorrent/skills, pinned by TT_SKILLS_SHA.
+#
 # The AI reads commit text that anyone with a merged commit wrote, so it is kept read-only:
 #   * fixed steps check that the issue and the culprit came from the perf bots, and write
 #     everything the AI may read about them as files;
@@ -40,6 +42,8 @@ env:
   BRANCH: auto/runtime-perf-fix/${{ inputs.issue-number }}
   ISSUE_LABEL: runtime-perf-regression
   FIX_PR_REVIEWERS: msudumbrekar
+  # The investigation and repair method come from the AutoDebug and AutoFix skills of tenstorrent/skills.
+  TT_SKILLS_SHA: 3fd20ccbf69155a3024671fa5db358a511875f3b
 
 jobs:
   draft:
@@ -113,6 +117,10 @@ jobs:
           git fetch --no-tags --depth=2 origin "$CULPRIT"
           git show --no-color --format=fuller --stat --patch "$CULPRIT" | head -c 400000 > "$INPUT_DIR/culprit.diff"
           read -r suite environment < <(sed -n 's/^<!-- runtime-perf:\([^:]*\):\([^ ]*\) -->$/\1 \2/p' "$INPUT_DIR/issue.md" | head -n 1)
+          skills="https://raw.githubusercontent.com/tenstorrent/skills/${TT_SKILLS_SHA}/plugins/tt-autodebug/skills"
+          curl -fsSL --max-time 30 "$skills/autodebug/references/AUTODEBUG_PROMPT.md" -o "$RUNNER_TEMP/autodebug.md"
+          curl -fsSL --max-time 30 "$skills/autofix/SKILL.md" -o "$RUNNER_TEMP/autofix.md"
+          problem="\`${suite}\` on \`${environment}\` got slower than its golden at commit ${CULPRIT}; see .autofix-input/issue.md and .autofix-input/culprit.diff."
           {
             echo "# Runtime perf regression autofix"
             echo
@@ -145,6 +153,17 @@ jobs:
             echo "Return JSON: \`decision\`; \`title\`, a one-line PR title without a prefix; \`summary\`, what"
             echo "causes the slowdown and what the change does, citing files and functions; \`confidence\`,"
             echo "low, medium or high; and \`test_plan\`, what a reviewer should run or check."
+            echo
+            echo "## Method"
+            echo "Investigate with the AutoDebug method and repair with the AutoFix rules below, from"
+            echo "tenstorrent/skills. You cannot run code or reach hardware here, so state what only a perf run can"
+            echo "confirm. Write AUTODEBUG.md and AUTOFIX.md under \`.autofix-input/\`, never in the checkout;"
+            echo "put their conclusions in \`summary\`. Where the skills say to launch AutoDebug, investigate"
+            echo "in this session instead."
+            echo
+            sed -e 's/{{FOCUS_PATH_SECTION}}//' -e "s|{{PROBLEM}}|${problem}|" "$RUNNER_TEMP/autodebug.md"
+            echo
+            sed '1,/^---$/{/^---$/!d};/^---$/d' "$RUNNER_TEMP/autofix.md"
           } > "$INPUT_DIR/prompt.md"
           {
             echo "SUITE=$suite"
@@ -180,8 +199,8 @@ jobs:
             --effort high
             --restricted
             --strict-mcp-config
-            --tools "Read,Grep,Glob,Edit,Write"
-            --allowedTools "Read,Grep,Glob,Edit,Write"
+            --tools "Agent,Task,Read,Grep,Glob,Edit,Write"
+            --allowedTools "Agent,Task,Read,Grep,Glob,Edit,Write"
             --disallowedTools "Read(//proc/**),Read(//sys/**),Read(//home/runner/work/_temp/**),Read(//home/runner/.*/**),Read(//etc/**),Edit(.github/**),Write(.github/**),Edit(**/goldens/**),Write(**/goldens/**),Read(.git/**),Edit(.git/**),Write(.git/**)"
             --max-turns 80
             --json-schema '{"type":"object","properties":{"decision":{"type":"string","enum":["fix","revert","no_fix"]},"title":{"type":"string"},"summary":{"type":"string"},"confidence":{"type":"string","enum":["low","medium","high"]},"test_plan":{"type":"string"}},"required":["decision","title","summary","confidence","test_plan"]}'
