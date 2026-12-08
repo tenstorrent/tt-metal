@@ -105,12 +105,29 @@ Done:
   9.941 (seeds 42 / 43; seed 44 was each job's first clip).
 - CPU post work: post1523.sh, detached as post1523 (rc file tt-project/state/runs/5772/post1523.rc; log
   /home/smarton/fasth3/private/eros-adapters/round3/log/post1523.log). Exports, difference videos and the six
-  pairs are in round3/{clips,pairs}; bgstab (L against S, pan) was the last step, still running at 14:10 EST.
+  pairs are in round3/{clips,pairs}; bgstab (L against S, pan) was the last step. The job ended rc 0 at
+  13:56 EST (an earlier line here said "still running at 14:10 EST": wrong).
 - Ledger: #8224 (jitL link), #8257 (round3 folder).
+- Background rows, L against S on the pan scene ex2fl (round3/bgstab/rows.jsonl; tt-project/t990/bgstab.py, S on
+  the dense side; seeds 44 / 42 / 43, blx04, 10 s 1344x768):
+    BG-S (ratio_mean) 1.142 / 1.673 / 1.232      BG-own (ratio_own) 1.06 / 1.343 / 1.147
+    camera px a frame: S 1.294 / 0.848 / 1.142,  L 0.464 / 0.141 / 0.723
+    swim_mean S 0.653 / 0.581 / 0.351, L 0.746 / 0.972 / 0.433; warp_err S 6.82 / 7.17 / 5.66, L 7.55 / 11.14 / 6.75
+    static share S 0.345 / 0.337 / 0.313, L 0.276 / 0.208 / 0.29; mask_iou 0.771 / 0.573 / 0.801
+  Task 1460's line (at most 1.10, narrow miss to 1.20; a pair counts only when both cameras move >= 0.5 px a
+  frame and are within 3x): seeds 44 and 42 do not count (L's camera under 0.5 px); seed 43 counts and misses
+  BG-S (1.232), BG-own a narrow miss (1.147). L misses the background line on the moving-camera scene.
+- By eye (sheets in round3/sheets/, made by sheet1523.sh, sheet2-1523.sh and one direct fasth3-cpu ffmpeg call
+  for pan-L-s42-ghost-window.jpg): on seed 42 L shows a ghosted double picture (a cross-dissolve: the character
+  half see-through, the post and lamps doubled, a veil at the left edge) from about frame 24 to about frame 130,
+  strongest at frames 45-90, about 4 s of the 10 s clip; clean at frames 8-16 and from about frame 150. S from
+  the same noise is clean. Seeds 44 and 43: L's frames 45-90 are clean, its camera moves less than S's.
+  So: L is a candidate only; my pick is not to replace S on first+last moving-camera jobs. 2pLs3 (same weights
+  and adapter) has no moving-camera clip at all: unchecked, named as a follow-up.
 
 Next, in order:
-1. `ttp detach --check tt-project/state/runs/5772/post1523.rc`; read round3/bgstab/rows.jsonl (ratio_mean,
-   ratio_own, cam_px, static_frac; task 1460's line: at most 1.10, narrow miss to 1.20, both cameras >= 0.5 px).
-2. Write round3/TABLE.txt (per-seed table, pairs list, rows of 2pLs3 beside the served two-pass rows).
-3. Two notes `ttp note --to sulphur` (2pLs3 option; L candidate), each under 4,000 characters; record the ids here.
-4. tp-commit all t1523 files; result.json with `message`, cells, no_push.
+1. Write round3/TABLE.txt (per-seed pan table, pairs and sheets list, rows of 2pLs3 beside the served two-pass
+   rows, rule verdicts, render date / box / tree).
+2. Two notes `ttp note --to sulphur` (2pLs3 option only, Line B missed; L candidate with the pan finding), each
+   under 4,000 characters, ending `[Authored by AI]`; record the ids here.
+3. tp-commit all t1523 files (`tp-commit --check` lists none of ours); result.json with `message`, cells, no_push.
