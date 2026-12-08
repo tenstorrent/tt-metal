@@ -29,6 +29,56 @@ Not done or not verified:
 - The autofix PR body has no CI badge links (PLAN.md lists them).
 - Later scope from PLAN.md (runtime unit tests, issue-only) is not started.
 
+PLAN.md's to-do list says every item is completed. That means the code exists; the Phase 0 items (owner
+agreement, Vault token) are only drafted.
+
+## Decisions and their reasons
+
+- **Why this started.** Almeet suggested tt-metal get auto-fix like the model repos and tt-blaze. Manish asked
+  Camilo Vega (tt-blaze bot PRs for perf baselines) and Miguel Tairum (model-side auto-fix). Miguel pointed
+  to [tenstorrent/skills](https://github.com/tenstorrent/skills).
+- **Perf only in this PR.** Perf cases have numbers and goldens, so the bot can judge them and a speedup has a
+  mechanical fix. Other suites are a follow-up (see below), kept out so the `--ci-bot` change gets a focused
+  review.
+- **Why `--ci-bot` exists.** Goldens are measured, not chosen: every golden records the CI run it was copied
+  from. Tolerances in `tests/perf/suites.yaml` are what test writers decide, and the bot never touches them.
+  A test also fails when a case gets more than its tolerance faster (STALE), so after a real speedup someone must
+  re-record the golden; Anirudh does it by hand today (#67816). `--ci-bot` lets a bot propose that re-recording
+  in a PR, only for speedups seen in two runs. If Anirudh declines, drop `--ci-bot` and the `golden-pr` job and
+  have the watcher comment the command to run on the issue instead.
+- **TT-Skills for the agent.** Manish wants the agent to use Miguel's skills rather than a custom prompt. The
+  agent fetches AutoDebug and AutoFix at `TT_SKILLS_SHA` and keeps only the perf inputs, the decision, the
+  protected paths and the JSON output.
+- **Agent never re-baselines.** It cannot edit goldens, tolerances or workflows; that stays a human `--force`.
+- **Dry run by default.** Nothing writes to GitHub or Slack until `RUNTIME_PERF_WATCH_LIVE=true`.
+- **Existing alerts.** The perf jobs already post a Slack alert per failed job (`slack-report`). The watcher
+  adds deduplicated issues, bisects, and alerts when the workflow never starts, which today alerts no one.
+
+## Beyond perf (follow-up, not started)
+
+Main, Nov 7 to Dec 7 2026:
+
+| Workflow | Runs | Passed | Failed | Never started | Repeated failures |
+|---|---|---|---|---|---|
+| (Runtime) Performance Tests | 100 | 20 | 12 | 58 | covered here |
+| (Runtime) Unit Tests (nightly) | 29 | 5 | 5 | 19 | `runtime_sd_debug_tools_device_dispatch` on `wh_n300_civ2` and `wh_n150_civ2` |
+| (Runtime) Integration Tests (nightly) | 26 | 2 | 7 | 17 | `galaxy_trace_exec_buf_end`, `galaxy_eth` on Galaxy |
+| (Runtime) Sanity Tests (nightly) | 29 | 23 | 1 | 5 | none |
+
+In order of value:
+
+1. "Never started" alerts for all four: make `health` in `runtime_perf_watch.py` take a list of workflows.
+2. One issue per test job failing in two nightly runs in a row, from the GitHub jobs API (no artifacts needed).
+3. Bisect those with the failing job's command on N150/N300 runners.
+4. Drafted fixes for functional failures with the same TT-Skills agent, fed the failure logs.
+5. Galaxy integration failures: issue only, routed to infrastructure triage.
+
+## PR description
+
+Template sections: PR Category (Feature), Summary, Notes for reviewers, Verification, Code owners. Title:
+`[Feature] Runtime perf auto-fix: watch scheduled perf runs, auto-bisect regressions, bot PRs for goldens and
+drafted fixes`. Leave the code-owner ping unticked until Anirudh has seen `--ci-bot`.
+
 ## How it flows
 
 1. `(Runtime) Performance Tests` finishes a scheduled run on main; `runtime-perf-watch.yaml` starts.
