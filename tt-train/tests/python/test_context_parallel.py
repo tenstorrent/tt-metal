@@ -145,7 +145,6 @@ def test_parallelism_context_puts_cp_on_mesh_axis(cp_mesh):
     assert pctx.get_cp_axis() == cp_mesh[0].axis_index("cp")
     assert pctx.get_cp_size() == 2
     assert pctx.get_cp_config().sharding == ttml.autograd.CpSharding.ZigZag
-    assert ttml.autograd.AutoContext.get_instance().is_distributed_context_initialized()
 
 
 @pytest.mark.requires_device

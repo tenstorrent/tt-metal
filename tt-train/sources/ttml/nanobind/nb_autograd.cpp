@@ -317,10 +317,6 @@ void py_module(nb::module_& m) {
             nb::arg("args"),
             "Initialize distributed context");
         py_auto_context.def(
-            "is_distributed_context_initialized",
-            &AutoContext::is_distributed_context_initialized,
-            "Check if the distributed context has been initialized");
-        py_auto_context.def(
             "get_distributed_context",
             [](AutoContext& self) -> tt::tt_metal::distributed::multihost::DistributedContext* {
                 return self.get_distributed_context().get();
