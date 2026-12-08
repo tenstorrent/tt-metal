@@ -90,3 +90,48 @@ Then: run1482.sh v1th check + T1482_COLLECT=1 (CPU start proof), device-lint, ki
 
 ## Log
 - 22:32 PST: chain ja launched, blx04 job 994 queued (5th in line).
+
+## State at 23:22 PST 12-07 (run 5499, after 3rd compaction): everything measured and read, notes to post
+
+Job 994 on blx04 completed 22:59 PST (8 clips, label v1th). Clips `/home/smarton/fasth3/data/t1482/out/v1th`, rows JSON
+`/home/smarton/fasth3/private/erosmax-colour/t1482/rows`, tables `/tmp/t1482/table-{pr,pf,pan-pr,pan-pf,2r,r3,r4,fastpan}.txt`,
+`motion-{pr,pf,fastpan}.txt`, look pictures `.../t1482/look`, crop sheets `.../t1482/stills`. RULE.txt addendum for the
+pixel-ramp written 23:02 PST, before its compute. Looks were read first (two opus subagents), numbers after.
+
+### Pixel-ramp (CPU only, fasth3-cpu at nice 19; Beanfield route down)
+- pr (per-clip gain from frames 1-8, held after 8): C0 at 2,4,8,24,48,120: s44 1.007 1.004 1.002 1.001 1.003 1.019;
+  s42 1.007 1.002 1.002 0.998 1.005 1.008; s43 1.006 1.003 1.001 1.001 1.003 1.002 (all hold). Join 0.997 on 3 seeds
+  (a0 1.017 1.016 1.024). Luma identical; fur mean 1.483 1.937 2.140 (a0 1.483 1.933 2.140); sign flicker 0.301 0.294
+  0.298 (a0 0.300 0.295 0.296); head dip, background same. Pan (ex2 s44): chroma/frame 0 moves at most 0.003, no
+  near-copy frame, hitch 8.726 -> 8.713, kept 0.38: no guard needed.
+- pf (fixed curve, leave one seed out): s44 1.005 1.001 0.994 0.992 0.994 1.009; s42 1.002 1.000 1.004 1.002 1.008
+  1.011; s43 1.012 1.009 1.008 1.009 1.010 1.009 (one miss, s43 frame 2, by 0.002). Joins 0.994 0.993 1.004. Pan
+  chroma/frame 0 0.972 0.963 0.961 0.932 0.939 0.965: guard needed.
+- C7: float form 0.42-0.50 s a clip (over the 0.3 s line); table form (`ramplut1482.py`) 0.130-0.164 s, byte-identical
+  on all 4 clips, two rounds; measuring the gains 0.02-0.03 s.
+- Look: no softer fur, no colour step 0->1, no banding; difference about 2 RGB levels mean.
+- Verdict: pr is a candidate (holds every line), pf only with a guard. Not committed, not landed: coordinator decides.
+
+### Lever B (refine settings), against as served from the same noise
+- 2r (Euler refines): C0 s44 1.029 1.035 1.037 1.038 1.040 1.052; s42 1.035 1.039 1.049 1.045 1.050 1.055; s43 1.036
+  1.041 1.047 1.048 1.050 1.049: miss. Sign flicker 0.356->0.425, 0.348->0.443, 0.347->0.413 (+19-27 %): miss.
+- r3 (denoise 0.35): C0 s44 1.011 1.012 1.017 1.016 1.018 1.031; s42 1.012 1.015 1.024 1.025 1.031 1.034: miss. Sign
+  flicker 0.356->0.387, 0.348->0.380 (+9 %): miss. Fur number 1.21 1.78 2.28 against 1.40 2.15 2.69 on s44.
+- r4 (denoise 0.45), s44: C0 1.000 1.003 1.002 0.996 0.997 0.999 holds; sign flicker 0.356->0.420 (+18 %) miss; fur
+  number 1.41 1.36 1.62 against 1.40 2.15 2.69 (-37 %, -40 % at 24, 120); look: smoother, paler fur, other motion,
+  price tag on the sign changes at frame 120.
+- Seconds (job 994's renders.jsonl): steady 2r 13.81, 13.51; r3 13.74; as served 14.54, 14.10 (task 1449's rows).
+- Verdict: no arm holds every line; the refine's settings end as a lever; no further colour device job.
+
+### Fast pan pair (ex2 first+last, seed 44): 2e as served -> ec (colour mode const)
+- Near-copy frames 2e [1,13,16,25,58,67,118,127,169,220,229] -> ec [1,13,16,25,31,58,67,118,127,169,229]: frame 31 new,
+  220 leaves (11 -> 11). Frame 31 step 4.051 (cut 3.989) -> 3.867 (cut 4.013). Line (i) misses by the letter.
+- Hitch 8.268 -> 8.269; kept_min 0.254 same; sign flicker 1.479 -> 1.465, leaves 1.639 -> 1.613; head dip 11 px same;
+  chroma/frame 0 at 120 1.043 -> 1.039; seconds 7.144 -> 6.35 (both first clip of their arm). Look: same as 2e.
+- Verdict: by the spec nothing lands for the fast cell; near miss told with rows, coordinator decides.
+
+### Exact next step
+Post `ROWS erosmax-colour pixel-ramp`, `refine`, `fast-pan` (see Log for which are out), `ttp obligation progress` and
+`receipt o569`, `tp-commit --check`, machine change #8150 kept with a reason, write result.json (done, `no_push`).
+
+## Log
