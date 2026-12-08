@@ -217,6 +217,9 @@ tt_metal/impl/flatbuffer/ @cfjchu @kmabeeTT @nsmithtt
 tt_metal/impl/graph/ @tenstorrent/metalium-developers-ttnn-core
 tt_metal/impl/host_api/ @abhullar-tt @jbaumanTT @akerteszTT @kstevensTT
 tt_metal/impl/host_api/tt_metal.cpp @abhullar-tt @jbaumanTT @tt-asaigal @tt-aho @aliuTT
+tt_metal/impl/internal/cluster_noc_helpers.cpp @abhullar-tt @aliuTT @tt-asaigal @tt-aho @cfjchu @nnyamagoudar-TT @jbaumanTT
+tt_metal/impl/internal/mesh_device.cpp @cfjchu @aliuTT @tt-asaigal @tenstorrent/metalium-runtime-performance
+tt_metal/impl/internal/reload_table.cpp @yugaoTT @abhullar-tt @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
 tt_metal/impl/internal/disaggregation/ @SeanNijjar @ubcheema # disaggregation internal impl (moved from experimental in #48638)
 tt_metal/impl/internal/service/ @tt-asaigal @tenstorrent/metalium-runtime-performance
 tt_metal/impl/jit_server/ @ruizhangTT @tenstorrent/metalium-runtime
