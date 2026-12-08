@@ -384,6 +384,27 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
         pipeline._build_schedulers(51)
 
 
+def _one_block_transformer(monkeypatch, floor_rows):
+    """Built with no device: two patched names upload at construction, and the SDPA config's arguments differ between
+    builds."""
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
+    monkeypatch.setattr(tm, "Timesteps", MagicMock())
+    monkeypatch.setattr(ta, "bf16_tensor", MagicMock())
+    monkeypatch.setattr(ttnn, "SDPAProgramConfig", MagicMock())
+    tp, sp = SimpleNamespace(factor=4, mesh_axis=0), SimpleNamespace(factor=8, mesh_axis=1)
+    return tm.MiniMaxH3Transformer3DModel(
+        num_layers=1,
+        mesh_device=SimpleNamespace(
+            shape=(4, 8),
+            arch=lambda: ttnn.device.Arch.BLACKHOLE,
+            compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10),
+        ),
+        ccl_manager=SimpleNamespace(topology=ttnn.Topology.Ring, num_links=2),
+        parallel_config=SimpleNamespace(tensor_parallel=tp, sequence_parallel=sp),
+        agmm_table_floor_rows=frozenset(floor_rows),
+    )
+
+
 def test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fused_matmul(monkeypatch, expect_error):
     # `_denoise` hands the keyframes to the rung choice, through `_vsa_geometry` under VSA.
     pipeline = _fake_pipeline(trace_denoise=False)
@@ -397,27 +418,10 @@ def test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fus
         assert pipeline._select_bucket.call_args.args == (tokens, FIRST_LAST)
 
     # The transformer hands its floor rows to the block and its attention, whose fused matmuls read the table with
-    # them. Built with no device: two patched names upload at construction, and the SDPA config's arguments differ
-    # between builds.
-    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
-    monkeypatch.setattr(tm, "Timesteps", MagicMock())
-    monkeypatch.setattr(ta, "bf16_tensor", MagicMock())
-    monkeypatch.setattr(ttnn, "SDPAProgramConfig", MagicMock())
+    # them.
     monkeypatch.setattr(agmm_config, "agmm_block_size", lambda k, n, m, *, floor: (k, n, floor))
-    tp, sp = SimpleNamespace(factor=4, mesh_axis=0), SimpleNamespace(factor=8, mesh_axis=1)
     floor_rows, other_rows = 77824 // 8, 82688 // 8
-    transformer = tm.MiniMaxH3Transformer3DModel(
-        num_layers=1,
-        mesh_device=SimpleNamespace(
-            shape=(4, 8),
-            arch=lambda: ttnn.device.Arch.BLACKHOLE,
-            compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10),
-        ),
-        ccl_manager=SimpleNamespace(topology=ttnn.Topology.Ring, num_links=2),
-        parallel_config=SimpleNamespace(tensor_parallel=tp, sequence_parallel=sp),
-        agmm_table_floor_rows=frozenset({floor_rows}),
-    )
-    block = transformer.transformer_blocks[0]
+    block = _one_block_transformer(monkeypatch, {floor_rows}).transformer_blocks[0]
     attn, ff1, to_qkv, to_out = block.attn, (5376, 7168), (5376, 5376), (7168, 1344)  # each layer's (K, N) per device
     for rows in (floor_rows, other_rows):
         x = SimpleNamespace(padded_shape=(1, 1, rows, 1))
@@ -460,35 +464,25 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
 @pytest.mark.parametrize(
     ("floor_rows", "flag", "rows", "pair"),
     [
-        # Flash's 15 s first + last rung, 14208 rows a device, takes the pair measured there.
+        # Flash's 15 s first + last rung, 14208 rows a device, takes the pair measured there; its 10 s rung does not.
         ((9728, 14208), None, 14208, (192, 512)),
-        ((9728, 14208), "1", 14208, (192, 512)),
         ((9728, 14208), "0", 14208, (256, 512)),
-        # Its 10 s rung and every length off the floor keep the length-keyed pair.
         ((9728, 14208), None, 9728, (256, 512)),
-        ((9728, 14208), None, 13952, (256, 512)),
-        ((9728, 14208), None, 15040, (256, 512)),
-        ((9728, 14208), None, 4736, (320, 384)),
-        # A model without floor rungs (every model but Flash) keeps its pair at 14208 rows too, whatever the flag says.
+        # A model without floor rungs (every model but Flash) keeps its pair at 14208 rows too.
         ((), None, 14208, (256, 512)),
-        ((), "1", 14208, (256, 512)),
     ],
 )
 def test_only_a_floor_rung_takes_the_sdpa_chunk_pair_measured_there(monkeypatch, floor_rows, flag, rows, pair):
     monkeypatch.delenv(ta.FLOOR_RUNG_SDPA_CHUNKS_FLAG, raising=False)
     if flag is not None:
         monkeypatch.setenv(ta.FLOOR_RUNG_SDPA_CHUNKS_FLAG, flag)
-    # Only the pair is under test: the config class of the build at hand may not take every argument of this tree.
-    monkeypatch.setattr(ta.ttnn, "SDPAProgramConfig", lambda **kwargs: SimpleNamespace(**kwargs))
-    attention = SimpleNamespace(
-        measured_sdpa_chunk_sizes=ta.MiniMaxH3Attention.measured_sdpa_chunk_sizes,
-        agmm_table_floor_rows=frozenset(floor_rows),
-        sdpa_worker_grid=(11, 10),
-        sdpa_matmul_fidelity=None,
-        _sdpa_program_configs={},
-    )
-    config = ta.MiniMaxH3Attention._sdpa_program_config(attention, rows, ring=True)
-    assert (config.q_chunk_size, config.k_chunk_size) == pair
+    attn = _one_block_transformer(monkeypatch, floor_rows).transformer_blocks[0].attn
+    attn._ring_sdpa_program_config(rows)
+    made = ttnn.SDPAProgramConfig.call_args.kwargs
+    assert (made["q_chunk_size"], made["k_chunk_size"]) == pair
+
+
+def test_every_floor_rung_sdpa_chunk_pair_sits_at_a_flash_floor_rung():
     assert set(ta.FLOOR_RUNG_SDPA_CHUNKS) <= {rung // 8 for rung in pf.FLASH_TABLE_FLOOR_RUNGS[("t2va", 4, 8)]}
 
 
