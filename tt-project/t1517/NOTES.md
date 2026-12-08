@@ -40,3 +40,23 @@
   (keyword inputs video_1BVC, audio_1BAC; returns (video, audio)) and saves per forward x, v, xa, va as npy for the
   non-warm clip. 0 of 3 device jobs used.
 - Next: write drive_dump1517.py + run1517.sh (+ submit/chain), check mode, lint, submit one job, hand off waiting.
+
+## State at 10:06 EST (run 5643, after the 5th compaction)
+- Lane: yyz2-d35u08 has been held by task 1486's timing chain (chain1486) since 09:42 EST by the gate and since 10:00 EST by the
+  lock; the dump goes to blx04 through its broker (arm O's own head 10155687b2b4, warm caches, same build as job 691).
+- Files of the dump job (0 of 3 device jobs used so far):
+  - `drive_dump1517.py`: task 1445's port driver plus a hook on `MiniMaxH3Transformer3DModel.forward` that keeps, per forward
+    of a measured clip, the rows before the forward (`fNN-x.npy`, `fNN-xa.npy`) and the raw velocity (`fNN-v.npy`, `fNN-va.npy`)
+    under `/home/smarton/fasth3/data/t1517/out/<label>/fwd/<clip>/` (float32; video rows [:32256] are the reference's rows
+    [1008:], audio rows [:356]).
+  - `run1517.sh`: task 1445's job script with that driver, output in `/home/smarton/fasth3/data/t1517/out/<label>`.
+  - `blx04-submit.sh`: the template, names only. `chain1517.sh <name> <label> <plan> [max jobs]`: one broker job (TIMEOUT 450,
+    budget 400), a second only on exit 7.
+  - Input check passed: `run1517.sh 10155687b2b4... flasho1517 check wex4s-n107-f6-a-s44,ex4s-n107-f6-a-s42 -`.
+- Launch: `ttp detach dump1517 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1517/chain1517.sh dump1517 flasho1517 wex4s-n107-f6-a-s44,ex4s-n107-f6-a-s42`
+- The dump job's `flashO-ex4s-n107-f6-a-s42.json` latent sha must equal job 691's 9f1e0417b1171f9b (same tree, same noise).
+- bf16 CPU forward 0 (`cpu1517`, pid 2692526) still in its forward at 10:05 EST; rc file `state/runs/5643/cpu1517.rc`.
+- Authors' number format (step 4's citation, read at dc67ea77de77): `src/hyperflow_h3_flash/pipeline.py:123`, `:294`, `:306`
+  (`torch.bfloat16`), `README.md:152` (`torch_dtype=torch.bfloat16`); task 1446's reference forced float32 (`t1446/ref1446.py:253`, `:358-359`).
+- Next: collect mode, launch the chain, write `cmp1517.py` (per forward: cosine and PSNR of x, v, xa, va against
+  `/home/smarton/fasth3/data/t1446/ref-yyz2-c28u02-s42/forwardNN.pt`), then the bf16 forward against both.
