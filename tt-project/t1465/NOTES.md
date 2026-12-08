@@ -53,6 +53,18 @@ Rule addendum, written before any clip: `/home/smarton/fasth3/private/flash/RULE
 - Next: when `s41.done` exists, post the 4-forward stream clips in `/home/smarton/fasth3/data/t1465/out/flashs41/`
   (`post1465.sh` through `fasth3-cpu`), note `ROWS flash port 4 forwards`; then wait on `seq1465.rc` and post per chain.
 
+### Added 23:25 PST 12-07: P2 of the host-mix pair is the start-picture request
+
+- Task 1420's CPU reference is the hedgehog ex4 START PICTURE ONLY request (`ref1420.py --image`, fl2va, no last
+  picture), 107 frames. The rule's P2 line named two different requests. Correction written before any host-mix clip:
+  `/home/smarton/fasth3/private/flash/RULE-add-1465-hostmix-P2.txt`
+  (sha256 86650a80eb3e01b4a7c46b700bb40178f5cf95599a6fadb0035e7c93fc1b8d93): P2 = `hex4s-n107-f8-a-s44` and its `-hm`
+  twin; pixel rows against the reference only if the clip's start-noise sha256 equals
+  `/home/smarton/fasth3/data/t1420/noise-s44/noise.json` (video 5c0f495aef45..., audio 52374fc7a302...).
+- Chain m1's plan is now `hex4s-n243-f8-e-s44,hex4s-n107-f8-a-s44,hostmix,hex4s-n243-f8-e-s44-hm,hex4s-n107-f8-a-s44-hm`
+  (input check and collect pass). The wrapper was stopped (`seq1465`, rc 137 by my own stop) and started again as
+  detached job `seq1465b`: rc file `tt-project/state/runs/5488/seq1465b.rc`.
+
 ## State at the hand-off of run 5405 (12-07 19:45 PST)
 
 - Served part DONE: chain pan2, blx04 job 746 (exit 0, 3 clips, `out/hffm4/`), post clean (19:13 PST). Noise hashes match

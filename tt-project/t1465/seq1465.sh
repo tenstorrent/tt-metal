@@ -21,6 +21,6 @@ while read -r name label plan; do
 done <<'PLANS'
 s42 flashs42 wmos-n243-f4-t-s44,mos-n243-f4-t-s44,mos-n243-f4-t-s42,mos-n243-f4-t-s43,wmos-n243-f6-t-s44,mos-n243-f6-t-s44,mos-n243-f6-t-s42,mos-n243-f6-t-s43
 o61 flasho61 wmos-n243-f6-t-s42,mos-n243-f6-t-s42,mos-n243-f6-t-s43
-m1 flashm1 hex4s-n243-f8-e-s44,hex4s-n107-f8-e-s44,hostmix,hex4s-n243-f8-e-s44-hm,hex4s-n107-f8-e-s44-hm
+m1 flashm1 hex4s-n243-f8-e-s44,hex4s-n107-f8-a-s44,hostmix,hex4s-n243-f8-e-s44-hm,hex4s-n107-f8-a-s44-hm
 PLANS
 log "all chains ended"
