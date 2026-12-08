@@ -103,3 +103,36 @@ CPU collect proof, device-lint, chain under ttp detach, hand off waiting.
   (`git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`), land branch with
   the four code commits only, checks, ponytail lane, push, landed note, gap row, sulphur note.
 - VBench of the floor pair still waits: `fasth3-score-bean up` not usable at 01:05 PST (both hosts rc 255).
+
+## 01:17 PST 12-08: ON / OFF read, hand-off state
+
+- Job 021 (OFF, key MINIMAX_H3_AGMM_TABLE_FLOOR=0, rung 82688): calls s42 16.41, s43 16.39, s44 16.74 (mean 16.51; denoise
+  14.77, forwards 2.52 then 2.45; load1 31-37). ON mean 15.16: gain 1.36 s a call, the addendum's 0.2 s line holds.
+- Bytes: OFF = 1474's D arm (job 756, as served) frames, audio, latents on 3 of 3 seeds. ON = 1474's LB on 3 of 3.
+- Picture rows ON against as served D (LB from QUAL-flashlb1-vs-flashld1.txt, D from QUAL-flashld1-vs-flashd1.txt, 3-seed
+  means): flicker text 0.166/0.162 HOLD (line 0.167); leaves 0.164/0.158 MISS by 0.001, tolerated (0.004); pulse
+  0.0356/0.0363; held 9.7/11.3; fur 1.97/2.01, 1.91/1.89, 2.44/2.41; luma f120 120.8/120.7; last frame 34.24/34.23 dB;
+  background kept 0.759/0.759 (LB against LD, GAP-port-1474.txt line 89). Rows from the raw export of lossless frames.
+- Job 023 (servedhead) queued 01:12 PST behind task 1491's job 022; servedbase follows. Post step by hand:
+  `cd /home/smarton/fasth3/tt-metal/tt-project && harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python t1488/post1488.py`
+  (the chain runs it itself at the end and writes RESULT.txt).
+- Hand-off writer: `python3 scratch/handoff1488.py chain|land "<unchanged-cells sentence>"` writes $TTP_RUN_DIR/result.json
+  (run it with the NEW run's TTP_RUN_DIR; fix its times and facts first).
+- Draft of the sulphur note (send at the landing, with the landed sha; under 4,000 characters):
+
+  Request: when you deploy an ltx-rt head that has <sha> (HyperFlow Flash, matmul table floor), warm one more Flash ladder
+  rung, 77824, used by 10 s first + last clips. Nothing else changes on your side.
+  What it does: for Flash requests only, the 4x8 ladder gains rung 77824 and the attention matmuls at that rung read the
+  block table with a floor. A 10 s first + last clip (243 frames, 1344x768) runs at 77824 instead of 82688.
+  Off key: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load gives the old clip byte for byte (blx04, 3 seeds).
+  Seconds per call on blx04 (1 warm + 3 timed, seeds 42/43/44): on 15.06 / 15.02 / 15.39, off 16.41 / 16.39 / 16.74.
+  Picture, 3-seed means, on / as served: flicker text 0.166 / 0.162, leaves 0.164 / 0.158 (0.001 over the 3 % line, inside
+  the spread of two dense runs), pulse 0.0356 / 0.0363, held frames 9.7 / 11.3 %, fur 1.97 / 2.01, 1.91 / 1.89, 2.44 / 2.41,
+  last frame 34.24 / 34.23 dB, background kept 0.759 / 0.759. The clip differs from the same noise (other padded length);
+  by eye the same.
+  Other models: LightX2V, HyperFlow and the Eros family read the table as before (CPU test; device clips head against
+  base: <result of the unchanged-cell jobs>).
+  To know: it needs the bucketed path (MINIMAX_H3_DYNAMIC_LENGTH=0, as you serve). If you put Flash on a warmed pipeline
+  with adopt, the first request at 77824 runs cold and drops the warm denoise traces once; whether the extra rung fits in
+  memory there is not tested on a device. 5 s and 15 s Flash cells are unchanged.
+  [Authored by AI]
