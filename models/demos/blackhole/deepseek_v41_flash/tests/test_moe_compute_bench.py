@@ -13,7 +13,9 @@ n (active experts on the chip) the routing tensors are rewritten in place and th
 
 Env: MB_TOKENS (16,24,32,48,64,96), MB_NEXP (1,2,3,4,5,6), MB_REPS (10), MB_REPLAYS (5), MB_OUT (output dir),
 MB_DUMP=1 (one eager call per (N, n) into a zeroed output; outputs saved for bit-equality checks), MB_PROF=1 (eager
-calls only, device profiler read per config), MB_TAG (label), MB_WCACHE (prepared host weights cache dir), MB_FP32.
+calls only, device profiler read per config), MB_TAG (label), MB_WCACHE (prepared host weights cache dir), MB_FP32,
+MB_CHIP=r,c (run on that chip: a 1x1 submesh of the 4x8 mesh; the galaxy's chips come in two harvesting classes whose
+DRAM-bank worker cores differ, and the 1x1 mesh is always the first chip).
 """
 import json
 import os
@@ -38,6 +40,7 @@ PROF = os.environ.get("MB_PROF", "0") == "1"
 # Production decode passes neither math_fidelity nor fp32_dest_acc_en: LoFi, fp32 DEST off.
 FP32 = os.environ.get("MB_FP32", "0") == "1"
 WCACHE = os.environ.get("MB_WCACHE", "")
+CHIP = os.environ.get("MB_CHIP", "")
 # (token, local expert) pairs per active expert, from the real-route statistics of the roofline note (B=4 ~2, B=8 ~2.5,
 # B=16 ~4.3 tokens per active expert on a chip)
 TOK_PER_EXPERT = {16: 2, 24: 2, 32: 3, 48: 3, 64: 4, 96: 4}
@@ -108,7 +111,7 @@ def prepared_weights(md):
     return ttnn.to_device(h01, md, memory_config=wmc.w0_w1), ttnn.to_device(h2, md, memory_config=wmc.w2), ring
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(4, 8) if CHIP else (1, 1)], indirect=True)
 @pytest.mark.parametrize(
     "device_params", [pytest.param({"l1_small_size": 16384, "trace_region_size": 64_000_000}, id="t")], indirect=True
 )
@@ -116,6 +119,11 @@ def prepared_weights(md):
 @torch.no_grad()
 def test_moe_compute_bench(mesh_device):
     md = mesh_device
+    if CHIP:
+        r, c = (int(v) for v in CHIP.split(","))
+        md = mesh_device.create_submesh(ttnn.MeshShape(1, 1), ttnn.MeshCoordinate(r, c))
+    banks = ttnn.get_optimal_dram_bank_to_logical_worker_assignment(md, ttnn.NOC.RISCV_0_default)
+    print(f"MB chip {CHIP or 'first'} bank worker cores {[(int(b.x), int(b.y)) for b in banks]}", flush=True)
     os.makedirs(OUT, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k.startswith(("MOE_COMPUTE", "MZ_", "TT_METAL_MOE", "MB_"))}
     t0 = time.time()

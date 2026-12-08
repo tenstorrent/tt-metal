@@ -50,14 +50,49 @@ def _moe_compute_ab(*args, **kwargs):
 ttnn.experimental.moe_compute = _moe_compute_ab
 
 
+# The catalog env may already set a key of the set (e.g. MOE_COMPUTE_PIN_EAST_X=7): the stock arm gets its value back.
+_ORIG = {k: os.environ.get(k) for k, _, _ in SET}
+
+
 def _variant(on):
     global _variant_on
     _variant_on = on
     for k, _, v in SET:
         if on:
             os.environ[k] = v
-        else:
+        elif _ORIG[k] is None:
             os.environ.pop(k, None)
+        else:
+            os.environ[k] = _ORIG[k]
+
+
+# The model shards the routing inputs on the tilize drain core it asks for at setup; a variant that moves the core
+# placement (MOE_COMPUTE_PIN_EAST_X) must keep that core, or its tilize program reads another core's L1.
+_drain_calls = []
+_drain_core = ttnn.experimental.get_moe_tilize_drain_core
+
+
+def _drain_core_rec(*args, **kwargs):
+    r = _drain_core(*args, **kwargs)
+    _drain_calls.append((args, kwargs, (int(r.x), int(r.y))))
+    return r
+
+
+ttnn.experimental.get_moe_tilize_drain_core = _drain_core_rec
+
+
+def _check_drain_core():
+    _variant(True)
+    try:
+        moved = []
+        for args, kwargs, ref in _drain_calls:
+            r = _drain_core(*args, **kwargs)
+            if (int(r.x), int(r.y)) != ref:
+                moved.append((ref, (int(r.x), int(r.y))))
+    finally:
+        _variant(False)
+    _log(f"MOERING drain core check: {len(_drain_calls)} setup calls, moved {moved}")
+    assert _drain_calls and not moved, "the variant moves the tilize drain core (or the setup never asked for it)"
 
 
 def _log(m):
@@ -122,6 +157,7 @@ def test_moe_ring_round_ab(mesh_device):
     master = spec.seedr if hasattr(spec, "seedr") else runner
     Xw = torch.cat([X, X[:, :1].repeat(1, 8)], dim=1)[:, :8]
     _log(f"MOERING setup done: runners {sorted(runners)} base {base.tolist()} set {SET}")
+    _check_drain_core()
     t0 = time.time()
     _variant(True)
     for k, r in runners.items():
