@@ -20,7 +20,7 @@ else
   [ -n "$SHA1" ] || { echo "task 1487: the first commit is not on origin/ltx-rt"; exit 1; }
   [ "$N" = 1 ] || [ -n "$SHA2" ] || { echo "task 1487: the second commit is not on origin/ltx-rt"; exit 1; }
 fi
-VB=$(tr -d '|&\\\n' < $D/vbench.line 2>/dev/null); : ${VB:=VBench is owed: its scoring started at 05:24 PST 12-08 on the Beanfield host, nothing is scored on blx04}
+VB=$(tr -d '|&\\\n' 2>/dev/null < $D/vbench.line); : ${VB:=VBench is owed: its scoring started at 05:24 PST 12-08 on the Beanfield host, nothing is scored on blx04}
 if [ "$N" = 1 ]; then
   LANDED="landed: ${SHA1:0:12} minimax_h3: ErosMax two-pass start-picture clips are held at the colour of their own first frame (per-clip chroma trim after the decode; key MINIMAX_H3_CHROMA_RAMP_TRIM, off at 0; https://github.com/tenstorrent/tt-metal/commit/$SHA1; device rows on head 15bb9b9ec960 pass; $VB)"
   OBL="progress"; EV="task 1487: first commit on ltx-rt, https://github.com/tenstorrent/tt-metal/commit/$SHA1 (key MINIMAX_H3_CHROMA_RAMP_TRIM); rows /home/smarton/fasth3/private/erosmax-colour/t1487; sulphur told; the second commit (picture gain) is pushed next"

@@ -622,3 +622,27 @@ void arm-2q result and are NOT job 070's. Nothing was judged, `readq1487.judged`
    `/home/smarton/fasth3/data/t1487`, close ledger entries 8154 and 8155, remove the land worktrees,
    `tp-commit --check`), the `done` hand-off with the chat message (PST, links to both commits, both keys, the rows,
    the 2.3-6.9 % and 0.981-0.983 against 1.006 lines, VBench owed) and the follow-ups listed there.
+
+## Run 5601 (05:22 PST 12-08 on): GitHub answers, push 1 started, VBench scoring started
+
+- Spec's latest Update (about 04:55 PST): review task 1504 passed, nothing new is owed before the push; the six lean
+  cuts are task 1505's, after the landing. So the heads stay 15bb9b9ec960 and e1004b93bcb6.
+- 05:23 PST: `step1487.sh` started push 1 (15bb9b9ec960, 321 added lines, origin/ltx-rt was 9ef37adb150f).
+  Marker: `tt-project/t1487/push1.marker` -> `tt-project/state/pushes/t1487-20261208-132259-2317947.json` (log beside
+  it). It first waited on the host's load guard (load about 37-43 on 32 cores): not to be worked around.
+- 05:24 PST: the Beanfield scoring route is up (`fasth3-score-bean up`), so the owed VBench started, detached as
+  `vb1487` (run folder 5601: `vb1487.log`, `.rc`), list `tt-project/t1487/score.list` (10 clips, the three fast
+  dimensions), logs `/home/smarton/fasth3/data/t1487/vb/*.log`. Nothing is scored on blx04.
+- 05:26 PST: pass lines written before any score was read: RULE.txt addendum (V-1: an arm is not below its as-served
+  twin by more than 0.005 on the 0-1 scale; V-2: a miss blocks nothing by itself, one over 0.02 is told to the
+  coordinator before the second push).
+- Reader: `python3 -I tt-project/t1487/vb1487.py` (exit 1 names missing rows).
+- The notes no longer say "no scoring route was up": `notes1487.sh` takes its VBench sentence from
+  `tt-project/t1487/vbench.line` (one line, no `|` or `&`); without that file it says the scoring started at 05:24 PST.
+
+### Exact next step
+1. Scoring done (`vb1487.rc` in run folder 5601 exists, or all 10 logs have a `VB ` line): run the reader, judge V-1
+   and V-2, write `tt-project/t1487/vbench.line`, `ttp note` the rows, `ttp obligation progress o569`.
+2. `bash tt-project/t1487/step1487.sh` as before (WAIT: commit markers and `.sent` files, same wait; LANDED: end
+   steps of "For the final hand-off", then the `done` hand-off; before it, keep the VB rows in this file, since
+   `/home/smarton/fasth3/data/t1487` is removed).
