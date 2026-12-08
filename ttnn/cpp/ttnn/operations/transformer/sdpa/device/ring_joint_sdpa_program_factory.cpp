@@ -3402,6 +3402,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     reader_kernel.named_compile_time_args.emplace_back(
         "v_row_Wt", input_tensor_v.padded_shape()[3] / tt::constants::TILE_WIDTH);
     compute_kernel.defines = kernel_defines;
+    // Compute kernel only: the reader and writer share `defines` and do not read this one.
+    if (args.program_config.has_value() && args.program_config->lazy_rescale) {
+        compute_kernel.defines.emplace_back("SDPA_LAZY_RESCALE", "1");
+    }
     compute_kernel.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
