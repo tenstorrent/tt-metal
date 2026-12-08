@@ -313,3 +313,78 @@ numerics on the dumps and the fix; profile with task 1496's marks for the 25 aga
   QUAL file and look/onoff/*.png; then the final hand-off: nothing landed unless the 15 s cell holds every line;
   follow-ups: (1) continue: the temporal measure (a) and the device check (b), then the fix and a fresh pair; (2) profile
   with task 1496's marks on the lazy kernel for the 25 ms against 114.7 ms gap; (3) VBench rows once a scoring host is up.
+
+### 15 s cell judged (run 5815, 15:55 EST 12-08): gain 0.44 s a clip, lines 1 and 2 miss, nothing lands at 15 s either
+- Jobs: switch off = broker job 209 (lzoff15a), switch on = broker job 217 (lzon15a, rc 0, ended 15:40 EST). Start-noise
+  hashes equal per seed in both arms; switch off's clip hashes = task 1488's 15 s clips (8adfa694a674 / 102b98c86283 /
+  121f169a4ec9 for seeds 44 / 42 / 43): switch off is byte-equal at 15 s too.
+- Table /home/smarton/fasth3/data/t1511/out/table15.txt (records ab-lzoff15a-lzon15a.jsonl; 2 steady clips an arm, the
+  first dropped):
+  | arm | forwards | a forward | set-up | clip (call) | host load |
+  | off | 26.56 s | 4427 ms | 0.10 s | 29.10 s | 28-30 |
+  | on  | 26.08 s | 4347 ms | 0.09 s | 28.66 s | 48-48 |
+  Gain 80 ms a forward, 0.44 s a clip (task 1501's upper bound 249.2 ms a forward, 1.4 s a clip). The on arm ran under
+  a higher host load (48 against 28-30), so its decode joining is not comparable; the forwards are.
+- Picture rows /home/smarton/fasth3/private/flash/timings/QUAL-lzon15a-vs-lzoff15a-n362.txt (on / off, mean of 3 seeds):
+  | line | on | off | rule | result |
+  | flicker sign text | 0.478 | 0.167 | within 1.03x | MISS (2.9x; per seed 0.485/0.199, 0.483/0.148, 0.467/0.155) |
+  | flicker leaves | 0.456 | 0.155 | within 1.03x | MISS (2.9x) |
+  | still pulse | 0.1415 | 0.0313 | not above dense | MISS (4.5x) |
+  | held frames | 2.0 % | 3.3 % | | HOLD |
+  | fur f8 / f24 / f120 | 2.04 / 1.76 / 2.46 | 1.97 / 1.71 / 2.19 | | HOLD |
+  | eyes | 1.819 | 1.810 | | HOLD |
+  | luma f0 | 123.6 | 123.8 | within 1.0 | HOLD |
+  | luma f8 / f24 / f120 | 123.3 / 122.3 / 122.7 | 120.6 / 114.3 / 111.5 | within 1.0 | MISS by the rule's letter (see below) |
+  | last frame against the last picture | 34.11 dB | 34.76 dB | | HOLD |
+  | frame 0 against the start picture | 35.67 dB | 36.77 dB | | MISS (1.1 dB) |
+  First pass: luma PSNR on against off 22.79 dB (17.57 / 25.43 / 25.36), latent PCC 0.9645, frames PCC 0.9172.
+  The luma miss is the dense arm's own seed-44 clip going dark (99.2 at f24, 90.9 at f120; the same dark clip as in
+  task 1488's 15 s tables), the switch-on clip stays at 122.6 / 123.0: the rule compares against dense, so it reads MISS,
+  but it is not a harm the switch does. Lines 1 and 2 are.
+- By eye (look/onoff/onoff-s44-x8-sheet.png, look/onoff/tdiff-off-over-on.png under
+  /home/smarton/fasth3/data/t1511/post/lzon15a-vs-lzoff15a/): the frame-to-frame difference sheets show more speckle
+  bands over the still background with the switch on; the chest crop is the same picture in both arms.
+- Not measured: background-stability row (qual1511.sh has none for the first + last cell), VBench (scoring route none
+  earlier; cannot change the verdict), the mos / cams / ex4s-a requests (missing in an arm).
+- VERDICT: nothing lands. 10 s: 0.12 s a clip gained, flicker 2.0x, pulse 3.6x. 15 s: 0.44 s gained, flicker 2.9x,
+  pulse 4.5x. Spec step 5 allows a landing only for cells that hold every line. ltx-rt is unchanged by this task.
+- Bucket check, 15 s: `fasth3-reconcile bucket "rescale step (salad_correct_row + sub_exp_first_col_blocks)" 249.2 1 80
+  "t1511 15 s on/off"` exits 1 (gap 169.2 ms a forward); 10 s: 114.7 against 25 (gap 89.7). Not settled by a measure.
+  Reading: the accept path is not free (sub + pack of the max tiles, two PACK_DONE waits, column-max reduce,
+  tensix_sync + read_tile_value, sum fold), every reject recomputes QK^T and the row max, and task 1501's marks waited
+  for the math unit to drain, so its bucket also held the tail of the V matmul. The profile with task 1496's marks
+  (patch1496.py) on the lazy kernel settles it: in the follow-up.
+- Host switch: models/tt_dit/models/transformers/minimax_h3/attention_minimax_h3.py restored to HEAD (the uncommitted
+  env switch equals tt-project/t1511/host-switch.patch; `git apply` it for a device job). Not committed: the repo's
+  pre-commit hook check-models-do-not-import-tests fails on an LTX file in the base, which this task may not touch.
+
+### Review lane (tt-ponytail-review, run 5815) on 59c3debd2a7d..4a146cc3a136, ttnn/ only: verdict block
+Input $TTP_RUN_DIR/ponytail-input.md. Block findings, none fixed in this run (each needs a kernel build and device jobs):
+1. compute_streaming.hpp:1387 and 1791-1806: accepted chunks add P@V and the row sums in place onto bf16 prev.out /
+   prev.sum (ring_joint_sdpa_program_factory.cpp:2525-2532); the sparse kernel keeps Float32 slots for this
+   (sparse_ring_sdpa_program_factory.cpp:1026-1028). First candidate for the flicker.
+2. compute_streaming.hpp:1322: accept / reject is one decision for a whole Q chunk per K chunk; a chunk near the
+   16 ln2 growth flips between two rounding patterns from step to step.
+3. :1275-1279, 1031-1043, 1268-1335 copy sparse_ring_streaming.hpp:619-627, 876-887, 714-764: one shared helper for
+   threshold, exp headroom and the test.
+4. No test compares lazy on / off against a float reference with accepts and rejects in one run; none covers
+   q_num_subblocks > 1 (the only case that takes `goto lazy_redo` at 1331).
+Notes: the sum fold repeats add_block_inplace (compute_common.hpp:687); SDPA_LAZY_MAX could be a local const; the
+`#ifdef` that splits the call at 2862-2905 made clang-format rewrite about 60 lines (white space only; switch-off tokens
+equal the base); the define goes to the compute kernel only (factory 3406-3407) and lazy_rescale is in the program cache
+key (ring_joint_sdpa_device_operation.cpp:1301); commit titles of 38050129ed12 and f5a25be70de7 are stale ("uncompiled,
+untested"): reword before a landing; the env host patch must not land as is (it changes a cached config object); not
+checked: segmented_accumulation with lazy on (the accept path's `continue` at 2909 skips the swap before
+last_call_k_chunks is read, ring_joint_sdpa.cpp:729). Fine: threshold bits equal the sparse kernel's, PACK_DONE waits
+present, plain exp set-up restored at 1608, NaN rows always reject.
+
+### State at the hand-off of run 5815
+- Branch ttp/t1511-dense-ring-sdpa-compute-kernel-lazy-resc, base 59c3debd2a7d. Code commits 38050129ed12 (config field)
+  and f5a25be70de7 (kernel body under SDPA_LAZY_RESCALE), both off by default; all else is notes and drivers here.
+- No device job of this task is queued or running; no detached process is left.
+- NEXT (follow-up task, not this one): (1) Float32 prev.out / prev.sum on the lazy path as the sparse kernel has;
+  (2) in emul1511.py the frame-to-frame measure of the error for still tokens (exact against lazy, bf16 against Float32
+  accumulators, octave-grid reference max), to pick the fix on CPU first; (3) per-row or hysteresis accept decision if
+  (2) shows the flip matters; (4) shared helper with the sparse kernel, tests with accepts + rejects and
+  q_num_subblocks > 1, segmented_accumulation check; (5) fresh on / off pair at 10 s and 15 s with the rule's rows;
+  (6) profile with task 1496's marks for the bucket gap; (7) VBench through fasth3-score once a scoring host is up.
