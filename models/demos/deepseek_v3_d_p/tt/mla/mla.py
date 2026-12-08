@@ -14,6 +14,7 @@ from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.kda.kda import tp_gather_mux_buffers, tp_gather_resources
+from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     NullIndexer,
     ReuseIndexer,
@@ -99,13 +100,10 @@ class ttMLA:
             owns_kv=ttMLA.owns_kv(config, layer_idx),
         )
 
-    @staticmethod
-    def owns_kv(config, layer_idx: int) -> bool:
-        """False for a layer the config's ``kv_source_layers`` points at another layer (Mistral Large 4's KV
-        sharing): it attends to that layer's latent KV and has no KV branch weights (kv_a_proj_with_mqa,
-        kv_a_layernorm) of its own."""
-        kv_source = getattr(config, "kv_source_layers", None)
-        return kv_source is None or kv_source[layer_idx] == layer_idx
+    # False for a layer the config's ``kv_source_layers`` points at another layer (Mistral Large 4's KV sharing): it
+    # attends to that layer's latent KV and has no KV branch weights (kv_a_proj_with_mqa, kv_a_layernorm) of its own.
+    # One definition, kv_sharing's, which the transformer, runtime and adapter checks also read.
+    owns_kv = staticmethod(kv_sharing.owns_kv)
 
     @staticmethod
     def is_nope_layer(config, layer_idx: int) -> bool:
@@ -168,22 +166,21 @@ class ttMLA:
     @staticmethod
     def check_supported(config, layer_idx: int, has_indexer: bool, tp_factor: int) -> None:
         """Refuse a layer whose config asks for something this class does not compute, so it cannot run as a
-        different layer without an error. Each refusal of a pending feature names the work item that adds it;
-        that item removes its refusal."""
-
-        def pending(item: str, feature: str):
-            return NotImplementedError(
-                f"ttMLA layer {layer_idx}: {feature} is not implemented yet (tt_metal_tracker-5nmd.{item})"
-            )
-
+        different layer without an error."""
         if ttMLA.is_nope_layer(config, layer_idx):
             if getattr(config, "mla_use_nope", False):
                 raise ValueError(
                     f"ttMLA layer {layer_idx}: mla_use_nope (every layer NoPE, rope columns kept) and no_rope_layers "
                     "(per-layer NoPE, no rope columns) are different layouts; a config states one"
                 )
-        if not ttMLA.owns_kv(config, layer_idx):
-            raise pending("2.7", f"attending to layer {config.kv_source_layers[layer_idx]}'s KV (kv_source_layers)")
+            if config.q_lora_rank is not None:
+                # pad_nope_layer_weights pads q_proj, the direct-Q weight; a q latent's q_b_proj would stay unpadded.
+                raise ValueError(f"ttMLA layer {layer_idx}: a per-layer NoPE layer (no_rope_layers) needs direct Q")
+        if not ttMLA.owns_kv(config, layer_idx) and bool(getattr(config, "mla_merge_qkv_a", False)):
+            raise ValueError(
+                f"ttMLA layer {layer_idx}: attends to layer {kv_sharing.kv_source(config, layer_idx)}'s KV, so it has "
+                "no kv_a to merge with q_a (mla_merge_qkv_a)"
+            )
         if config.q_lora_rank is not None:
             if has_ssmax(config):
                 raise ValueError(
@@ -329,8 +326,8 @@ class ttMLA:
             Dict of ttnn.Tensor if device is not None, else None
         """
         # A layer attending to another layer's KV (owns_kv) has no KV branch: nothing of it is read, cached or loaded.
+        # A kv_only consumer then loads nothing here: it writes its source's KV record (_forward_kv_only).
         owns_kv = ttMLA.owns_kv(config, layer_idx)
-        assert owns_kv or not kv_only, f"MLA layer {layer_idx}: kv_only, but the layer owns no KV branch"
         if ttMLA.is_nope_layer(config, layer_idx):
             state_dict = ttMLA.pad_nope_layer_weights(config, state_dict)
             config = ttMLA.layer_config(config, layer_idx)
@@ -714,6 +711,17 @@ class ttMLA:
             cache_name_prefix=f"layer_{layer_idx}.mla",
         )
         ttMLA.check_supported(model_config, layer_idx, self._has_indexer, mesh_device.shape[tp_axis])
+        # KV sharing (kv_sharing.py): a layer that attends to another layer's KV has no KV stem; it writes that
+        # layer's KV record (forward's kv_record) into its own slot. A layer other layers attend to packs its chunk's
+        # record once, writes its own slot from it and leaves it in last_kv_record for the caller to hand on.
+        self._owns_kv = kv_sharing.owns_kv(model_config, layer_idx)
+        self.is_kv_source = layer_idx in kv_sharing.kv_record_sources(model_config)
+        self.last_kv_record = None
+        if not self._owns_kv:
+            assert is_chunked or self._has_indexer, (
+                f"ttMLA layer {layer_idx} attends to another layer's KV: only the chunked cache write takes a KV "
+                "record (single-shot dense attention reads the unpacked latent, which a record does not carry)"
+            )
 
         # The RoPE op is fixed by the configured mode. It is bound AFTER self._has_indexer is resolved
         # (below), because sparse always runs the block-cyclic path (single-shot is one full-seq chunk at
@@ -971,8 +979,9 @@ class ttMLA:
             ),
             tp_shard_q_a_norm=self._q_distnorm,
         )
-        self.kv_a_layernorm_weight = weights["kv_a_layernorm"]
-        self.kv_a_proj_with_mqa_weight = weights["kv_a_proj_with_mqa"]
+        if self._owns_kv:
+            self.kv_a_layernorm_weight = weights["kv_a_layernorm"]
+            self.kv_a_proj_with_mqa_weight = weights["kv_a_proj_with_mqa"]
         if not kv_only:
             if self._direct_q:
                 self.q_proj_weight = weights["q_proj"]
@@ -1225,10 +1234,10 @@ class ttMLA:
         return kvpe_cache.unpack_host(host)
 
     def get_weight_shapes(self) -> dict[str, tuple]:
-        shapes = {
-            "kv_a_proj_with_mqa.weight": tuple(self.kv_a_proj_with_mqa_weight.shape),
-            "kv_a_layernorm.weight": tuple(self.kv_a_layernorm_weight.shape),
-        }
+        shapes = {}
+        if self._owns_kv:
+            shapes["kv_a_proj_with_mqa.weight"] = tuple(self.kv_a_proj_with_mqa_weight.shape)
+            shapes["kv_a_layernorm.weight"] = tuple(self.kv_a_layernorm_weight.shape)
         if not self.kv_only and self._direct_q:
             shapes["q_proj.weight"] = tuple(self.q_proj_weight.shape)
             if self._ssmax:
@@ -2182,7 +2191,13 @@ class ttMLA:
         cache writes. Sparse attention consumes the written cache; dense attention consumes packed values.
         """
         tt_kv = self._kv_a_proj(hidden_states, seq_len_local) if kv_a is None else None
-        kv_mem = ttnn.L1_MEMORY_CONFIG if self._has_indexer and not return_kv_intermediates else ttnn.DRAM_MEMORY_CONFIG
+        # A KV source's fields go to DRAM: it packs them (pack_scaled_fp8_kv_cache reads DRAM) into a record that
+        # outlives this layer.
+        kv_mem = (
+            ttnn.L1_MEMORY_CONFIG
+            if self._has_indexer and not return_kv_intermediates and not self.is_kv_source
+            else ttnn.DRAM_MEMORY_CONFIG
+        )
         if kv_a is not None:
             tt_kv_nope, tt_kv_rope = kv_a
             kv_intermediates = (
@@ -2239,8 +2254,9 @@ class ttMLA:
             kv_intermediates["tt_kv_nope"] = ttnn.clone(tt_kv_nope)
             kv_intermediates["tt_kv_rope"] = ttnn.clone(tt_kv_rope)
 
-        if self._has_indexer and not return_kv_intermediates:
-            # Keep separate fields alive until the cache writer packs them directly into storage.
+        if self._has_indexer and not return_kv_intermediates and not self.is_kv_source:
+            # Keep separate fields alive until the cache writer packs them directly into storage. A KV source
+            # packs them below instead: the packed record is what it writes and what its consumers write.
             if kvpe_cache.format == MlaKvCacheFormat.BF16_RM:
                 return (tt_kv_nope, tt_kv_rope), None, None
             if kvpe_cache.format == MlaKvCacheFormat.SCALED_FP8:
@@ -2257,6 +2273,54 @@ class ttMLA:
             tt_kv_nope = None
 
         return tt_kvpe, tt_kv_nope, kv_intermediates
+
+    def _kv_stem_or_record(
+        self,
+        hidden_states,
+        rope_tensors,
+        kv_actual_isl,
+        seq_len_local,
+        return_kv_intermediates,
+        kvpe_cache,
+        *,
+        metadata=None,
+        kv_a=None,
+        kv_record=None,
+    ):
+        """This chunk's cache values: the KV record of the layer this one attends to, or this layer's own KV stem.
+        A KV source's stem output is its packed record (_kv_stem), kept in last_kv_record for its consumers.
+        Returns (values to write, the unpacked latent or None, kv_intermediates or None)."""
+        if kv_record is not None:
+            # The record is the source's packed row of the same cache format (TtPrefillTransformer.kv_record_spec).
+            assert kvpe_cache.format == self.sparse_kv_cache_format and (
+                kv_record.dtype,
+                kv_record.layout,
+                kv_record.shape[-1],
+            ) == (kvpe_cache.storage.dtype, kvpe_cache.storage.layout, kvpe_cache.storage.shape[-1]), (
+                f"ttMLA layer {self.layer_idx}: KV record {kv_record.dtype} {kv_record.layout} {kv_record.shape} "
+                f"does not match its {kvpe_cache.format} cache (layer built for {self.sparse_kv_cache_format})"
+            )
+            return kv_record, None, ({} if return_kv_intermediates else None)
+        tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
+            hidden_states,
+            rope_tensors,
+            kv_actual_isl,
+            seq_len_local,
+            return_kv_intermediates,
+            kvpe_cache,
+            metadata=metadata,
+            kv_a=kv_a,
+        )
+        if self.is_kv_source:
+            assert not isinstance(tt_kvpe, tuple), "a KV source's stem returns its packed record"
+            self.last_kv_record = tt_kvpe
+        return tt_kvpe, tt_kv_nope, kv_intermediates
+
+    def take_kv_record(self) -> Optional[ttnn.Tensor]:
+        """Hand this KV source's last chunk record (last_kv_record) to the caller, which then owns it; None when
+        the last forward left none."""
+        record, self.last_kv_record = self.last_kv_record, None
+        return record
 
     def _apply_wkv_b2(self, t: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
         return ttnn.linear(
@@ -2548,12 +2612,16 @@ class ttMLA:
         force_kv_only: bool = False,
         next_step: "PresendStep | str | None" = SAME_CHUNK_NEXT_LAYER,
         new_indices: Optional[bool] = None,
+        kv_record: Optional[ttnn.Tensor] = None,
     ) -> "ttnn.Tensor | tuple[ttnn.Tensor, Optional[dict]]":
         # next_step: the attention step after this one, whose prefix rows this step sends beside its attention when
         # that step is a dispatched (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step
         # on this chunk. A packed forward passes its next step (PresendStep), or None for no pre-send.
         # new_indices: whether injected indices are new to the dispatch planner. A pipeline stage's first layer
         # receives new ones per forward; in a packed forward only its first step does (None: every call).
+        # kv_record: this chunk's KV record of the layer this one attends to (kv_sharing.py), exactly when this layer
+        # owns no KV. It is written into this layer's slot as it is and stays the caller's (not deallocated here).
+        # A KV source (is_kv_source) leaves its own chunk's record in last_kv_record, replacing the previous one.
         #
         # Trace-safe metadata path: a 3-tuple of 1-element uint32 DRAM tensors (slot_id, actual_start,
         # actual_end) passed in from outside. When provided, the chunked-prefill ops (update_padded_kv_cache,
@@ -2570,6 +2638,11 @@ class ttMLA:
         )
         if kvpe_cache.geometry != self.kv_cache_geometry:
             raise ValueError(f"MLA configured for KV geometry {self.kv_cache_geometry}, got {kvpe_cache.geometry}")
+        assert (kv_record is None) == self._owns_kv, (
+            f"ttMLA layer {self.layer_idx}: a KV record is passed exactly when the layer attends to another layer's "
+            f"KV (owns_kv={self._owns_kv})"
+        )
+        self.last_kv_record = None
 
         if self.kv_only or force_kv_only:
             return self._forward_kv_only(
@@ -2583,6 +2656,7 @@ class ttMLA:
                 index_kv_cache=index_kv_cache,
                 indexer_indices=indexer_indices,
                 metadata=metadata,
+                kv_record=kv_record,
             )
 
         seq_len_local = hidden_states.shape[2]
@@ -2695,7 +2769,7 @@ class ttMLA:
                 metadata=metadata,
                 qr_borrowed=self._is_q_gather_buffer(qr),
             )
-        tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
+        tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem_or_record(
             hidden_states,
             rope_tensors,
             kv_actual_isl,
@@ -2704,6 +2778,7 @@ class ttMLA:
             kvpe_cache,
             metadata=metadata,
             kv_a=kv_a,
+            kv_record=kv_record,
         )
 
         attention_kwargs = dict(
@@ -2720,6 +2795,7 @@ class ttMLA:
             metadata=metadata,
             injected=indexer_indices is not None,
             next_step=next_step,
+            kvpe_borrowed=kv_record is not None or self.is_kv_source,
         )
         if selection_state is not None:
             attn_out, indices = self._sparse_chunked_attn_overlapped(
@@ -2826,12 +2902,14 @@ class ttMLA:
         metadata=None,
         injected=False,
         next_step=SAME_CHUNK_NEXT_LAYER,
+        kvpe_borrowed=False,
         **_,
     ):
         assert indices is not None, "sparse MLA forward requires indexer top-k indices"
         if injected and self._dispatch is not None:  # fed another layer's top-k: a shared layer
             return self._sparse_dispatched_attn(
                 next_step=next_step,
+                kvpe_borrowed=kvpe_borrowed,
                 tt_q=tt_q,
                 tt_kvpe=tt_kvpe,
                 indices=indices,
@@ -2844,6 +2922,7 @@ class ttMLA:
                 metadata=metadata,
             )
         cache_batch_idx, populated_global = self._prepare_sparse_kv_prefix(
+            kvpe_borrowed=kvpe_borrowed,
             tt_kvpe=tt_kvpe,
             kvpe_cache=kvpe_cache,
             cache_user_id=cache_user_id,
@@ -2882,10 +2961,12 @@ class ttMLA:
         actual_end=None,
         metadata=None,
         next_step=SAME_CHUNK_NEXT_LAYER,
+        kvpe_borrowed=False,
     ):
         """Sparse attention over only the KV rows `indices` reference, sent by their owners into a compact buffer.
         Trace-safe on the metadata path: the KV write, chunk start and dispatched slot are all read on device."""
         cache_batch_idx, _ = self._prepare_sparse_kv_prefix(
+            kvpe_borrowed=kvpe_borrowed,
             tt_kvpe=tt_kvpe,
             kvpe_cache=kvpe_cache,
             cache_user_id=cache_user_id,
@@ -3089,8 +3170,11 @@ class ttMLA:
         seq_len_local,
         actual_end=None,
         metadata=None,
+        kvpe_borrowed=False,
     ):
-        """Write the current KVPE chunk and return the selected slot plus populated global prefix."""
+        """Write the current KVPE chunk and return the selected slot plus populated global prefix. ``kvpe_borrowed``:
+        the values are a KV record its owner still holds (forward's kv_record, or a source's last_kv_record), so they
+        are not deallocated after the write."""
         cache_batch_idx = self._cache_batch_idx(cache_user_id, cache_layer_idx)
         self._update_kv_cache(
             kvpe_cache,
@@ -3104,7 +3188,7 @@ class ttMLA:
             # captured kv_actual_isl (None -> 0), stacking all chunks on top of chunk 0's KV region.
             metadata=metadata,
         )
-        for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
+        for value in () if kvpe_borrowed else tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
         # The write above is clamped to the chunk's real tokens, so on the last chunk KV is populated to
         # ceil32(actual_end), not the padded window. The gather needs only that prefix — top-k indices never
@@ -3222,10 +3306,12 @@ class ttMLA:
         actual_end=None,
         metadata=None,
         next_step=SAME_CHUNK_NEXT_LAYER,
+        kvpe_borrowed=False,
         **_,
     ):
         """Full-indexer sparse attention with local top-k || SP KV-prefix gather."""
         cache_batch_idx, populated_global = self._prepare_sparse_kv_prefix(
+            kvpe_borrowed=kvpe_borrowed,
             tt_kvpe=tt_kvpe,
             kvpe_cache=kvpe_cache,
             cache_user_id=cache_user_id,
@@ -3277,8 +3363,10 @@ class ttMLA:
         actual_end: Optional[int] = None,
         metadata: Optional[ttnn.Tensor] = None,
         indexer_indices: Optional[ttnn.Tensor] = None,
+        kv_record: Optional[ttnn.Tensor] = None,
     ) -> None:
         """Last-layer fast path: fill the migratable KVPE cache, then stop before query/attention/output.
+        A layer that attends to another layer's KV writes that layer's ``kv_record`` instead of its own stem.
 
         A sparse full-indexer layer also writes its index-key chunk to the caller-owned ``index_kv_cache``;
         a shared/reuse-indexer layer deliberately skips that write because it owns no indexer state. The
@@ -3307,7 +3395,7 @@ class ttMLA:
 
         # Reuse the regular KV stem so kv_only and full attention cannot drift in normalization,
         # RoPE, quantization, or cache packing behavior.
-        tt_kvpe, tt_kv_nope, _ = self._kv_stem(
+        tt_kvpe, tt_kv_nope, _ = self._kv_stem_or_record(
             hidden_states,
             rope_tensors,
             kv_actual_isl,
@@ -3315,6 +3403,7 @@ class ttMLA:
             return_kv_intermediates=False,
             kvpe_cache=kvpe_cache,
             metadata=metadata,
+            kv_record=kv_record,
         )
         if tt_kv_nope is not None:
             ttnn.deallocate(tt_kv_nope)
@@ -3331,7 +3420,8 @@ class ttMLA:
             metadata=metadata,
             tp_axis=self.tp_shard_kv_axis,  # KV dedup: write only this chip's 1/tp window
         )
-        for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
+        borrowed = kv_record is not None or self.is_kv_source  # a KV record stays its owner's
+        for value in () if borrowed else tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
 
         ttnn.tracy_message("`TT_SIGNPOST: MLA_END`")

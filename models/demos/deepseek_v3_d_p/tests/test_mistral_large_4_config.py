@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
+from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
@@ -284,24 +285,101 @@ def test_binding_rejects_ttmoe(monkeypatch, expect_error):
         get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM_BANKS)
 
 
-def test_build_runtime_checks_the_binding_then_names_what_is_missing(expect_error):
+def _schedule(edit):
+    config = mistral_large_4_hf_config()
+    sources = list(config.kv_source_layers)
+    edit(sources)
+    config.kv_source_layers = sources
+    return config
+
+
+@pytest.mark.parametrize(
+    "edit, message",
+    [
+        pytest.param(
+            lambda s: s.__setitem__(39, 43), "layer 39 attends to layer 43's KV, which is not an earlier", id="later"
+        ),
+        pytest.param(lambda s: s.__setitem__(39, 39 + 33), "layer 39 attends to layer 72's KV", id="past-the-model"),
+        pytest.param(
+            lambda s: s.__setitem__(43, 39), "layer 39 owns none \\(it attends to layer 35's\\)", id="chained"
+        ),
+        pytest.param(
+            lambda s: s.__setitem__(39, 34), "layer 39 \\(NoPE\\) attends to layer 34's \\(RoPE\\)", id="rope-mismatch"
+        ),
+        pytest.param(lambda s: s.pop(), "kv_source_layers has 71 entries for 72 layers", id="length"),
+        pytest.param(
+            # Layer 41 (a RoPE layer, as is 40) attends to layer 40: a second source next to layer 35.
+            lambda s: s.__setitem__(41, 40),
+            "layers \\[35, 40\\] are each attended to; prefill relays one KV source",
+            id="two-sources",
+        ),
+    ],
+)
+def test_binding_rejects_a_kv_schedule_prefill_cannot_relay(edit, message, expect_error):
+    with expect_error(ValueError, message):
+        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM_BANKS, _schedule(edit))
+
+
+def test_binding_accepts_any_layer_split_of_the_kv_schedule(monkeypatch):
+    # Uneven and same-stage splits bind; the stage roles themselves are test_kv_sharing.py's.
+    adapter = get_adapter("mistral_large_4")
+    for counts in ([10, 10, 10, 6, 9, 9, 9, 9], [12, 12, 16, 32], [36, 4, 32], [72]):
+        monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", ",".join(map(str, counts)))
+        for first, count in compute_layer_split(MistralLarge4Config.NUM_LAYERS, len(counts)):
+            adapter.check_binding(_params(first, count), BLACKHOLE_DRAM_BANKS)
+
+
+def test_build_runtime_checks_the_binding_and_nothing_is_pending(expect_error):
+    # KV sharing (.2.7) was the last pending feature; build_runtime's start-up is test_mistral_large_4_startup.py's.
     adapter = get_adapter("mistral_large_4")
     hf_config = adapter.load_hf_config()
     with expect_error(ValueError, "128 routed experts do not divide over 24 chips"):
         adapter.build_runtime(
             mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params(mesh_shape=(6, 4))
         )
-    with expect_error(NotImplementedError, "the device path does not support this model yet") as refusal:
-        adapter.build_runtime(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params())
-    assert mistral_large_4.PENDING_FEATURES
-    for item, feature in mistral_large_4.PENDING_FEATURES:
-        assert item in str(refusal.value) and feature in str(refusal.value)
+    assert mistral_large_4.PENDING_FEATURES == ()
 
 
-def test_allocate_kv_cache_refuses_until_kv_sharing_has_a_layout(expect_error):
+def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_layer(monkeypatch):
+    """The shared DSA allocation (allocate_dsa_kv_caches), in this model's own format: over the eight 9-layer stages,
+    one KVPE slot per layer (72, the nine layers that read layer 35's KV included: each writes the record into its own
+    slot) and one indexer-key slot per full-indexer layer (44: the consumers own an indexer)."""
+    seen = []
+    monkeypatch.setattr(kv_cache_utils, "init_mla_kv_cache", lambda **kw: seen.append(("kvpe", kw)) or "kvpe")
+    monkeypatch.setattr(kv_cache_utils, "init_kvpe_cache", lambda **kw: seen.append(("index", kw)) or "index")
     adapter = get_adapter("mistral_large_4")
-    with expect_error(NotImplementedError, "tt_metal_tracker-5nmd.2.7"):
-        adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=None, params=_params())
+    hf_config = adapter.load_hf_config()
+    kvpe_layers, index_layers = [], []
+    for stage in range(NUM_STAGES):
+        params = _params(9 * stage, 9)
+        seen.clear()
+        caches = adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=params)
+        assert (caches.kvpe, caches.index) == ("kvpe", "index")
+        (_, kvpe), (_, index) = seen
+        assert kvpe["cache_format"] == MlaKvCacheFormat.SCALED_FP8
+        assert index["kvpe_cache_head_dim"] == MistralLarge4Config.INDEX_HEAD_DIM
+        for kw in (kvpe, index):
+            assert (kw["tp_axis"], kw["sp_axis"], kw["num_users"]) == (params.tp_axis, params.sp_axis, params.num_users)
+        kvpe_layers.append(kvpe["num_kvpe_cache_layers"])
+        index_layers.append(index["num_kvpe_cache_layers"])
+    assert kvpe_layers == [9] * NUM_STAGES
+    stage_full = [sum(l not in SHARED_INDEXER_LAYERS for l in range(9 * s, 9 * s + 9)) for s in range(NUM_STAGES)]
+    assert index_layers == stage_full and sum(index_layers) == 72 - len(SHARED_INDEXER_LAYERS)
+
+
+def test_the_table_publishes_every_consumer_on_its_own_rows():
+    """The migration table keeps the model's layer axis: a KV-sharing consumer owns its KVPE slot like any layer
+    (TtPrefillRuntime.kv_table_layer_rows maps nothing), and the index-key config lists every full-indexer layer,
+    consumers included, in the count the caches are sized to."""
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, indexer_layer_is_reused
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    hf_config = get_adapter("mistral_large_4").load_hf_config()
+    assert TtPrefillRuntime.kv_table_layer_rows(None, None) is None
+    # build_kv_chunk_table's index_layer_ids over the model's layers
+    index_layer_ids = [l for l in range(72) if not indexer_layer_is_reused(hf_config, l)]
+    assert set(KV_CONSUMER_LAYERS) <= set(index_layer_ids)
+    assert len(index_layer_ids) == full_indexer_rank(hf_config, 72) == 72 - len(SHARED_INDEXER_LAYERS)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -316,19 +394,24 @@ def _direct_q_only_config():
     return config
 
 
-@pytest.mark.parametrize(
-    "layer_idx, edit, item",
-    [
-        # Layer 39 reads layer 35's KV; marked as a RoPE layer here so only that refusal is left.
-        (39, lambda c: setattr(c, "no_rope_layers", [1] * MistralLarge4Config.NUM_LAYERS), "5nmd.2.7"),
-    ],
-    ids=["kv_shared_layer"],
-)
-def test_tt_mla_refuses_each_pending_feature(expect_error, layer_idx, edit, item):
+def test_tt_mla_builds_a_kv_sharing_layer_and_refuses_what_it_cannot_share(expect_error):
+    """Layer 39 attends to layer 35's KV (tt/mla/kv_sharing.py): accepted as a dense direct-Q NoPE layer; refused
+    when the config also merges q_a with a kv_a it does not have."""
     config = _direct_q_only_config()
-    edit(config)
-    with expect_error(NotImplementedError, item):
-        ttMLA.check_supported(config, layer_idx, has_indexer=False, tp_factor=4)
+    assert config.kv_source_layers[39] == 35
+    ttMLA.check_supported(config, 39, has_indexer=False, tp_factor=4)
+    config.mla_merge_qkv_a = True
+    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
+        ttMLA.check_supported(config, 39, has_indexer=False, tp_factor=4)
+
+
+def test_tt_mla_refuses_a_per_layer_nope_layer_with_a_q_latent(expect_error):
+    # pad_nope_layer_weights pads the direct-Q q_proj only: a q latent's q_b_proj would stay 128 wide per head.
+    config = _direct_q_only_config()
+    config.q_lora_rank = 2048
+    with expect_error(ValueError, "a per-layer NoPE layer \\(no_rope_layers\\) needs direct Q"):
+        ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
+    ttMLA.check_supported(config, 2, has_indexer=True, tp_factor=4)  # a RoPE layer of the same config
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -390,13 +473,15 @@ def test_tt_mla_accepts_a_direct_q_layer_and_refuses_what_direct_q_cannot_do(exp
 
 
 def test_tt_mla_constructor_refuses_a_layer_of_the_model_config_it_cannot_build(expect_error):
-    """The check is in the constructor and the cache build, before either touches a device: the model config
-    builds no KV-sharing layer (layer 39 reads layer 35's KV)."""
+    """The check is in the constructor and the cache build, before either touches a device: layer 39 reads layer 35's
+    KV, so a config that merges q_a with kv_a cannot build it."""
     mesh = types.SimpleNamespace(shape=(4, 4), arch=lambda: None)
-    with expect_error(NotImplementedError, "5nmd.2.7"):
-        ttMLA(mistral_large_4_hf_config(), {}, mesh, layer_idx=39, has_indexer=False)
-    with expect_error(NotImplementedError, "5nmd.2.7"):
-        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, mistral_large_4_hf_config(), 39, 2560, has_indexer=False)
+    config = mistral_large_4_hf_config()
+    config.mla_merge_qkv_a = True
+    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
+        ttMLA(config, {}, mesh, layer_idx=39, has_indexer=True)
+    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
+        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, config, 39, 2560, has_indexer=True)
 
 
 def test_tt_mla_accepts_the_model_config_dense_layers_and_keeps_ssmax_on_direct_q(expect_error):

@@ -265,13 +265,18 @@ position that a traced capture still runs sends `(INVALID_SLOT, 0, 0)`, the same
 metadata's empty positions; the service skips those records. Any other record on `INVALID_SLOT`, or one with an
 empty range (`actual_end <= actual_start`), fails the run.
 
-A pipeline split that passes indexer indices between ranks (`passes_indexer_indices`, GLM-5.3's cross-layer reuse) is
-refused at F > 1 too, unless `supports_packed_forward_indexer_indices = True`: the runtime's
-`indexer_indices_shape()` then covers all F chunks (GLM-5.3 stacks them chunk-major along rows), `prefill_forward`
-takes the upstream rank's as `indexer_indices=`, and `outbound_indexer_indices` holds its own for every chunk, so the
-runner sends one index tensor per forward exactly as it does per chunk at F = 1. On any rank but the first,
-`prefill_forward` takes the upstream rank's packed activation (every chunk's rows back to back on each chip) and a
-non-last rank returns its own.
+What a pipeline boundary carries after the activation (and MTP's ids) are the runtime's *boundary tails*
+(`BOUNDARY_TAILS` in `tt_prefill_runtime.py`): GLM-5.3's indexer indices (cross-layer reuse, `passes_indexer_indices`)
+and a KV-sharing record (Mistral Large 4's `kv_source_layers`, `tt/mla/kv_sharing.py`). A rank declares the ones it
+takes and hands on as `inbound_tails` / `outbound_tails` (names, in segment order), each with its per-chip
+`(shape, dtype, layout)` from `tail_spec(name)`; `prefill_chunk` and `prefill_forward` take the upstream rank's as
+`tails=[...]` in that order, and `outbound_tail_tensors` holds the rank's own after the call (its persistent buffers
+when traced). The runner sends and receives them as D2D segments after the activation, one per name, so a new tail
+needs no runner change. At F > 1 a split that passes a tail is refused unless the adapter's `prefill_forward` carries
+it for every chunk: `supports_packed_forward_indexer_indices = True` / `supports_packed_forward_kv_record = True`; the
+tail's spec then covers all F chunks (stacked chunk-major along rows), so the runner still sends one tensor per tail
+per forward. On any rank but the first, `prefill_forward` takes the upstream rank's packed activation (every chunk's
+rows back to back on each chip) and a non-last rank returns its own.
 
 MTP is refused at F > 1 too, unless `supports_packed_forward_mtp = True` (GLM-5.3), eager or traced. A packed
 forward then carries every chunk's MTP lookahead, chunk by chunk:
