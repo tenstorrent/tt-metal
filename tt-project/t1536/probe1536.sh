@@ -7,6 +7,7 @@ for f in fetched FAILED DEADLINE; do
   [ -e "$M/$f" ] && { echo "task 1536: the chain ended ($f)"; exit 0; }
 done
 RC=${1:-}
-[ -n "$RC" ] && [ -s "$RC" ] && { echo "task 1536: the chain ended with rc $(head -c 8 "$RC" | tr -dc 0-9) and no marker"; exit 0; }
+# no marker: the harness's own check of the chain's job (prints "go1536: running" and exits 1 while it runs; 0 once it ended)
+[ -n "$RC" ] && exec /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check "$RC"
 echo "task 1536: waiting on the bf16 render (the route to its Beanfield host, then 6 forwards)"
 exit 1
