@@ -189,10 +189,49 @@ ERF_SPECIAL_VALUES = (
 )
 
 
-def _plant_erf_special_values(src_A: torch.Tensor) -> torch.Tensor:
+# Erfc inputs on both sides of the |x| = 1.4 polynomial / exp split, in the exp tail and around the
+# |x| = 5 clamp, huge, infinite and ±0 (all but 1e5 and 3e38 exact in Float16_b). NaN is left out,
+# as for erf.
+ERFC_SPECIAL_VALUES = (
+    0.0,
+    -0.0,
+    1.3984375,
+    -1.3984375,
+    1.40625,
+    -1.40625,
+    1.5,
+    2.0,
+    2.5,
+    3.0,
+    4.0,
+    4.96875,
+    -4.96875,
+    5.0,
+    -5.0,
+    5.03125,
+    -5.03125,
+    1.0e5,
+    -1.0e5,
+    3.0e38,
+    -3.0e38,
+    math.inf,
+    -math.inf,
+)
+
+# Relative bound on the planted erfc inputs in (1.4, 5]: the exp tail's relative error reaches 0.16
+# at x = 5, which the absolute bound cannot see once erfc(x) < 0.05.
+ERFC_TAIL_RTOL = 0.17
+
+ERF_ERFC_SPECIAL_VALUES = {
+    MathOperation.Erf: ERF_SPECIAL_VALUES,
+    MathOperation.Erfc: ERFC_SPECIAL_VALUES,
+}
+
+
+def _plant_erf_special_values(src_A: torch.Tensor, mathop) -> torch.Tensor:
+    values = ERF_ERFC_SPECIAL_VALUES[mathop]
     flat = src_A.flatten().clone()
-    n = len(ERF_SPECIAL_VALUES)
-    flat[:n] = torch.tensor(ERF_SPECIAL_VALUES, dtype=torch.float32).to(flat.dtype)
+    flat[: len(values)] = torch.tensor(values, dtype=torch.float32).to(flat.dtype)
     return flat.view(src_A.shape)
 
 
@@ -636,8 +675,8 @@ def prepare_inputs_for_operation(
         max_val = spec.high
         src_A = min_val + src_A.to(torch.float32) * (max_val - min_val)
         src_A = src_A.to(torch_format)
-        if mathop == MathOperation.Erf:
-            src_A = _plant_erf_special_values(src_A)
+        if mathop in ERF_ERFC_SPECIAL_VALUES:
+            src_A = _plant_erf_special_values(src_A, mathop)
         if mathop == MathOperation.Tanhshrink:
             src_A = _plant_tanhshrink_special_values(src_A)
     elif mathop in ROUNDING_OPS:
@@ -2316,14 +2355,23 @@ def run_eltwise_unary_sfpu_quasar(
             mathop, approx_mode, formats
         ), f"{mathop.name} is {err} from the golden"
 
-    if mathop == MathOperation.Erf:
-        n = len(ERF_SPECIAL_VALUES)
+    if mathop in ERF_ERFC_SPECIAL_VALUES:
+        values = ERF_ERFC_SPECIAL_VALUES[mathop]
+        n = len(values)
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
         bad = ~((got - want).abs() <= _erf_erfc_atol(mathop, approx_mode, formats))
         assert not bool(
             bad.any()
-        ), f"Erf special inputs {[ERF_SPECIAL_VALUES[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+        ), f"{mathop.name} special inputs {[values[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+        if mathop == MathOperation.Erfc:
+            x = torch.tensor(values, dtype=torch.float64)
+            tail = (x > 1.4) & (x <= 5.0)
+            off = (got - want).abs() > ERFC_TAIL_RTOL * want.abs()
+            bad = tail & off
+            assert not bool(
+                bad.any()
+            ), f"Erfc tail inputs {x[bad].tolist()}: got {got[bad].tolist()}, want {want[bad].tolist()}"
 
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)
