@@ -321,11 +321,14 @@ FlatProgramHandles add_flat_routed_expert_program(
     const uint32_t rs = p.ring_source;
     options["ring_source"] = rs;
     options["ring_w2_rows"] = rs ? p.ring_w2_rows_per_expert : 0u;
+    options["ring_w2_experts"] = 0;  // (ring_source: set below from the weight shards)
     // the bank each weight shard sits in (ring_source): the tensor's shard grid in its orientation (a DRAM shard core's
     // x is its bank); a gate/up weight slot r reads the shard in bank r
     std::vector<uint32_t> gu_shard_bank, gu_bank_shard, dn_shard_bank;
     if (rs) {
-        auto shard_banks = [&](const Tensor& w, uint32_t shard_rows, const char* name) {
+        // rel7's tensors may hold S >= E expert slots a chip (DSV41_MOE_RC: the home experts in slots 0..E-1, replicas
+        // after them, never routed here): S comes from the shard, and the w2 reader strides by it
+        auto shard_banks = [&](const Tensor& w, uint32_t slot_rows, const char* name, uint32_t& slots) {
             const auto& mc = w.memory_config();
             TT_FATAL(
                 w.dtype() == tt::tt_metal::DataType::BFLOAT4_B && w.layout() == tt::tt_metal::Layout::TILE &&
@@ -334,13 +337,15 @@ FlatProgramHandles add_flat_routed_expert_program(
                 "flat_routed_expert ring_source: {} must be rel7's bfp4 TILE tensor HEIGHT_SHARDED over the DRAM banks",
                 name);
             const auto& spec = *mc.shard_spec();
+            slots = spec.shape[0] / slot_rows;
             TT_FATAL(
-                spec.shape[0] == shard_rows && spec.shape[1] == 4 * 32,
-                "flat_routed_expert ring_source: {} shards [{}, {}], want [{}, 128] (L 1, {} experts a chip)",
+                spec.shape[1] == 4 * 32 && spec.shape[0] % slot_rows == 0 && slots >= E && slots <= 64,
+                "flat_routed_expert ring_source: {} shards [{}, {}], want [S x {}, 128] (L 1, S >= {} expert slots a "
+                "chip)",
                 name,
                 spec.shape[0],
                 spec.shape[1],
-                shard_rows,
+                slot_rows,
                 E);
             const auto cores = corerange_to_cores(
                 spec.grid, std::nullopt, spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
@@ -357,9 +362,16 @@ FlatProgramHandles add_flat_routed_expert_program(
             }
             return out;
         };
-        gu_shard_bank = shard_banks(t.gate_up_weights, E * p.ring_bank_rows_per_expert * 32, "gate_up_weights");
-        dn_shard_bank =
-            shard_banks(t.down_weights, p.ring_cores_per_bank * E * p.ring_w2_rows_per_expert * 32, "down_weights");
+        uint32_t gu_slots = 0, dn_slots = 0;
+        gu_shard_bank = shard_banks(t.gate_up_weights, p.ring_bank_rows_per_expert * 32, "gate_up_weights", gu_slots);
+        dn_shard_bank = shard_banks(
+            t.down_weights, p.ring_cores_per_bank * p.ring_w2_rows_per_expert * 32, "down_weights", dn_slots);
+        TT_FATAL(
+            gu_slots == dn_slots,
+            "flat_routed_expert ring_source: gate_up_weights hold {} expert slots a chip, down_weights {}",
+            gu_slots,
+            dn_slots);
+        options["ring_w2_experts"] = dn_slots;
         gu_bank_shard.assign(banks, banks);
         for (uint32_t s = 0; s < banks; ++s) {
             gu_bank_shard[gu_shard_bank[s]] = s;
@@ -371,12 +383,14 @@ FlatProgramHandles add_flat_routed_expert_program(
         log_info(
             tt::LogOp,
             "flat_routed_expert: ring_source {} (rel7's ring tensors in place): {} gate/up cores ({} a bank), {} down "
-            "cores x {} columns, w0_w1 shard banks {}, w2 shard banks {}",
+            "cores x {} columns, {} expert slots a chip ({} routed), w0_w1 shard banks {}, w2 shard banks {}",
             rs,
             gate_up_core_count,
             p.ring_cores_per_bank,
             down_core_count,
             p.down_columns_per_core.empty() ? 0u : p.down_columns_per_core[0],
+            dn_slots,
+            E,
             fmt::join(gu_shard_bank, ","),
             fmt::join(dn_shard_bank, ","));
     }
