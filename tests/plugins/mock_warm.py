@@ -10,7 +10,8 @@ On a MOCK cluster it turns the run into a cache warm:
                    (tt-metalium/experimental/dry_run.hpp), and ttnn.from_torch onto the mock skips converting the
                    data (ttnn/core/tensor/py_to_tt_tensor.cpp); torch's random data functions return zeros
                    (_zero_random_inputs)
-  pyfunc_call      the test function runs inside try/except: KeyboardInterrupt is raised again; any other exception
+  pyfunc_call      the test function runs inside try/except: KeyboardInterrupt, SystemExit and pytest.exit are raised
+                   again; any other exception
                    (failed check, error, skip, xfail) is counted by kind, its frames are cleared
                    (traceback.clear_frames) and it is NOT raised, so pytest never holds it; then gc.collect(1) at once,
                    while the body's objects are still young (a full collection is ~0.2 s per test), so the mock's
@@ -137,7 +138,7 @@ def pytest_pyfunc_call(pyfuncitem):
     try:
         yield
         _caught["ran to its end"] += 1
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit, pytest.exit.Exception):
         raise
     except BaseException as error:
         name = type(error).__name__
