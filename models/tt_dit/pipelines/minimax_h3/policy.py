@@ -517,16 +517,19 @@ def refine_denoise(env: Mapping[str, str]) -> float:
 
 #: `MINIMAX_H3_REFINE_COLOR` keeps the refine pass from moving the clip's colours; unset, it may.
 REFINE_COLOR_ENV = "MINIMAX_H3_REFINE_COLOR"
-REFINE_COLOR_MODES = ("handoff", "picture", "frame0", "frame0-smooth")
+REFINE_COLOR_MODES = ("handoff", "picture", "frame0", "frame0-smooth", "const", "line")
 #: The latent frames `frame0-smooth` averages what it puts back over (5 of a 10 s clip's 72: 0.7 s).
 REFINE_COLOR_WINDOW = 5
+#: The degree of the fit over time that `const` and `line` put back in place of each later frame's own amount.
+REFINE_COLOR_FIT = {"const": 0, "line": 1}
 
 
 def refine_color(env: Mapping[str, str]) -> str:
     """Whose mean per channel each latent frame has after the refine pass: its own (""), the one the pass started
     from ("handoff"), that one moved so the first frame has the start picture's ("picture"), or that one moved by
     what the pass moved the first frame, which stays the pass's ("frame0"; "frame0-smooth" averages what is put back
-    over `REFINE_COLOR_WINDOW` latent frames)."""
+    over `REFINE_COLOR_WINDOW` latent frames; "const" puts back its mean over the later frames and "line" its
+    straight line over time, so no later frame moves apart from its neighbours)."""
     mode = env.get(REFINE_COLOR_ENV, "")
     if mode not in ("", *REFINE_COLOR_MODES):
         raise ValueError(f"{REFINE_COLOR_ENV} is one of {', '.join(REFINE_COLOR_MODES)}, got {mode!r}")

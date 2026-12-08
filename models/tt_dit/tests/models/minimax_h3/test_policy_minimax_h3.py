@@ -654,11 +654,14 @@ def test_refine_denoise_is_the_cards_unless_the_switch_names_one_on_the_quadrati
 
 def test_refine_color_is_the_passes_own_unless_the_switch_names_a_mode(expect_error):
     assert policy.refine_color({}) == ""
-    assert policy.REFINE_COLOR_MODES == ("handoff", "picture", "frame0", "frame0-smooth")
+    assert policy.REFINE_COLOR_MODES == ("handoff", "picture", "frame0", "frame0-smooth", "const", "line")
+    assert policy.REFINE_COLOR_FIT == {"const": 0, "line": 1}
     for mode in policy.REFINE_COLOR_MODES:
         assert policy.refine_color({policy.REFINE_COLOR_ENV: mode}) == mode
     for raw in ("0", "1", "on", "small", "frame0-", "frame"):
-        with expect_error(ValueError, "MINIMAX_H3_REFINE_COLOR is one of handoff, picture, frame0, frame0-smooth"):
+        with expect_error(
+            ValueError, "MINIMAX_H3_REFINE_COLOR is one of handoff, picture, frame0, frame0-smooth, const, line"
+        ):
             policy.refine_color({policy.REFINE_COLOR_ENV: raw})
 
 

@@ -53,6 +53,7 @@ from ....pipelines.minimax_h3.policy import (
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
     REFINE_COLOR_ENV,
+    REFINE_COLOR_FIT,
     REFINE_COLOR_WINDOW,
     REFINE_DENOISE_ENV,
     REFINE_STEPS_ENV,
@@ -837,7 +838,9 @@ def test_a_colour_mode_the_refine_pass_has_no_form_for_is_refused_before_any_dev
     monkeypatch.setenv(REFINE_COLOR_ENV, "on")
     pipeline = _refine_pipeline()
     pipeline.vae_output_type, pipeline._force_bucket, pipeline._force_pad_to = "pt", None, None
-    with expect_error(ValueError, f"{REFINE_COLOR_ENV} is one of handoff, picture, frame0, frame0-smooth, got 'on'"):
+    with expect_error(
+        ValueError, f"{REFINE_COLOR_ENV} is one of handoff, picture, frame0, frame0-smooth, const, line, got 'on'"
+    ):
         pipeline("a prompt")
 
 
@@ -922,6 +925,16 @@ def _back_over_time(back, window):
     return smooth
 
 
+def _fit_over_time(back, degree):
+    """`back` with the frames after the first on their least-squares mean (degree 0) or straight line (degree 1)
+    over time, per channel, from the closed form."""
+    later = back[1:].double()
+    time = torch.arange(len(later), dtype=torch.float64)[:, None]
+    centred = time - time.mean()
+    slope = degree * (centred * (later - later.mean(0))).sum(0) / (centred**2).sum()
+    return torch.cat([back[:1], (later.mean(0) + centred * slope).to(back.dtype)])
+
+
 def test_following_the_first_frame_leaves_it_alone_and_moves_the_later_frames_means_by_what_it_moved():
     frames = 8
     kept = torch.randn((frames, CHANNELS), generator=torch.Generator().manual_seed(8))
@@ -941,7 +954,36 @@ def test_following_the_first_frame_leaves_it_alone_and_moves_the_later_frames_me
     assert torch.equal(follow_first_frame(kept[:1], done[:1], REFINE_COLOR_WINDOW), done[:1])
 
 
-@pytest.mark.parametrize("mode", ["frame0", "frame0-smooth"])
+def test_following_the_first_frame_by_one_amount_or_one_line_adds_no_change_between_the_later_frames():
+    frames = 8
+    kept = torch.randn((frames, CHANNELS), generator=torch.Generator().manual_seed(8))
+    done = torch.randn((frames, CHANNELS), generator=torch.Generator().manual_seed(9))
+    plain = follow_first_frame(kept, done)
+
+    # const: the pass's own means plus, on every later frame, the mean of what the plain form changes there.
+    const = follow_first_frame(kept, done, degree=REFINE_COLOR_FIT["const"])
+    assert torch.equal(const[0], done[0])
+    assert torch.allclose(const, done + _fit_over_time(plain - done, 0), atol=1e-5)
+    assert torch.allclose(const[1:] - done[1:], (plain - done)[1:].mean(0).expand(frames - 1, CHANNELS), atol=1e-5)
+    assert torch.allclose(const[2:] - const[1:-1], done[2:] - done[1:-1], atol=1e-5)
+
+    # line: their straight line over time in its place, so the step from frame to frame changes by one amount.
+    line = follow_first_frame(kept, done, degree=REFINE_COLOR_FIT["line"])
+    assert torch.equal(line[0], done[0])
+    assert torch.allclose(line, done + _fit_over_time(plain - done, 1), atol=1e-5)
+    steps = (line - done)[2:] - (line - done)[1:-1]
+    assert torch.allclose(steps, steps[:1].expand_as(steps), atol=1e-5)
+    assert not torch.allclose(line, const, atol=1e-3) and not torch.allclose(line, plain, atol=1e-3)
+    # What already lies on a line over the later frames comes back as it is.
+    ramp = done + torch.arange(frames, dtype=done.dtype)[:, None] * torch.ones(CHANNELS)
+    assert torch.allclose(follow_first_frame(ramp, done, degree=REFINE_COLOR_FIT["line"]), ramp, atol=1e-5)
+    # Too few later frames for the fit leave the plain form.
+    two = follow_first_frame(kept[:2], done[:2])
+    assert torch.equal(follow_first_frame(kept[:2], done[:2], degree=REFINE_COLOR_FIT["line"]), two)
+    assert torch.equal(follow_first_frame(kept[:1], done[:1], degree=REFINE_COLOR_FIT["const"]), done[:1])
+
+
+@pytest.mark.parametrize("mode", ["frame0", "frame0-smooth", "const", "line"])
 @pytest.mark.parametrize("anchors", [("first",), ()])
 def test_a_refine_pass_asked_to_follow_its_first_frame_keeps_that_frame_and_moves_the_rest_with_it(
     monkeypatch, mode, anchors
@@ -966,6 +1008,8 @@ def test_a_refine_pass_asked_to_follow_its_first_frame_keeps_that_frame_and_move
     back = kept + (2.0 - kept[:1]) - 2.0
     if mode == "frame0-smooth":
         back = _back_over_time(back, 5)
+    if mode in REFINE_COLOR_FIT:
+        back = _fit_over_time(back, REFINE_COLOR_FIT[mode])
     flat = (2.0 + back)[:, None, :, None].expand(FRAMES, block, CHANNELS, 4)
     assert torch.equal(result[first : first + block], torch.full_like(result[first : first + block], 2.0))
     assert torch.allclose(result[first:].reshape(FRAMES, block, CHANNELS, 4), flat, atol=1e-6)

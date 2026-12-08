@@ -166,6 +166,7 @@ from .policy import (
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
     PRUNED_SPEED_DEFAULTS_OFF,
+    REFINE_COLOR_FIT,
     REFINE_COLOR_WINDOW,
     REFINE_STEPS_ENV,
     SOL_DEFAULT_ON_REF,
@@ -805,11 +806,18 @@ def keep_frame_color(rows: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
     )
 
 
-def follow_first_frame(kept: torch.Tensor, done: torch.Tensor, window: int = 1) -> torch.Tensor:
+def follow_first_frame(
+    kept: torch.Tensor, done: torch.Tensor, window: int = 1, degree: int | None = None
+) -> torch.Tensor:
     """The means, `(frames, channels)`, that leave `done`'s first frame as it is and give each later frame `kept`'s
     moved by what the first moved. A `window` above 1 averages what that changes of `done` over that many latent
-    frames around each (fewer at the ends, never the first)."""
+    frames around each (fewer at the ends, never the first). A `degree` puts its least-squares polynomial of that
+    degree over the later frames in its place: their mean (0) or their straight line (1), per channel."""
     back = (kept - kept[:1]) - (done - done[:1])  # the first frame's is 0.0, exactly
+    if degree is not None and len(back) - 1 > degree:
+        time = torch.arange(len(back) - 1, dtype=back.dtype)
+        powers = torch.stack([time**power for power in range(degree + 1)], dim=1)
+        back[1:] = powers @ torch.linalg.lstsq(powers, back[1:]).solution
     if window > 1 and len(back) > 1:
         over_time = back[1:].T[None]
         back[1:] = torch.nn.functional.avg_pool1d(over_time, window, 1, window // 2, count_include_pad=False)[0].T
@@ -4217,7 +4225,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # The pass's low-step forwards work below the sigmas one pass visits and move each latent frame's mean per
         # channel (10Eros-Max: 5 points of chroma by frame 4). `MINIMAX_H3_REFINE_COLOR` puts back the one the pass
         # started from; `picture` also moves every frame by what the first is off the start picture's own rows, and
-        # `frame0` by what the pass moves the first frame, which then stays the pass's own.
+        # `frame0` by what the pass moves the first frame, which then stays the pass's own (`const` and `line`: one
+        # amount, or one straight line over time, for all the later frames).
         color, target, channels = (
             refine_color(os.environ),
             layout.num_condition_video_rows,
@@ -4252,9 +4261,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             **job,
         )
         if color:
-            if color.startswith("frame0"):
+            if color not in ("handoff", "picture"):
                 done = frame_color(video_rows[target:], num_latent_frames, channels)
-                kept = follow_first_frame(kept, done, REFINE_COLOR_WINDOW if color == "frame0-smooth" else 1)
+                window = REFINE_COLOR_WINDOW if color == "frame0-smooth" else 1
+                kept = follow_first_frame(kept, done, window, REFINE_COLOR_FIT.get(color))
             video_rows[target:] = keep_frame_color(video_rows[target:], kept)
             self._log(f"refine pass: latent frame means kept ({color})")
         return video_rows
