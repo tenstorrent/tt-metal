@@ -245,13 +245,14 @@ FORWARDS = [
 TOKENS = {0: list(range(1, 2 * CHUNK + 1)), 1: list(range(500, 500 + 2 * CHUNK))}
 
 
-def _final(tmp_path, counts):
+def _final(tmp_path, counts, boundaries=None):
     stages, first = [], 0
     for i, n in enumerate(counts):
         stages.append(R.StageSpec(i, first, n))
         first += n
     builder = FakeBuilder()
-    pipe = R.ReloadPipeline(builder, stages, tmp_path, log=lambda _: None)
+    boundaries = R.DiskBoundaries(tmp_path) if boundaries is None else boundaries
+    pipe = R.ReloadPipeline(builder, stages, boundaries, log=lambda _: None)
     pipe.run_pass(0, FORWARDS, TOKENS)
     return [pipe.final_hidden(0, f) for f in range(len(FORWARDS))], builder
 
@@ -277,6 +278,24 @@ def test_split_pass_equals_undivided_pass(tmp_path):
         assert [t["name"] for t in m["tails"]] == names
 
 
+def test_host_boundaries_give_the_disk_result(tmp_path, expect_error):
+    """The in-memory hand-off (one process) and the dumps give the same final hidden state, tails included."""
+    disk, _ = _final(tmp_path / "disk", [3, 3, 3, 3])
+    held = R.HostBoundaries()
+    host, _ = _final(None, [3, 3, 3, 3], held)
+    for a, b in zip(disk, host):
+        assert a.chunks == b.chunks
+        assert_same_bits(chips(a.activation), chips(b.activation))
+    for b, names in FAKE_TAILS.items():
+        assert [n for n, _ in held.read((0, b, 1)).tails] == names
+    with expect_error(ValueError, "receiving stage takes"):
+        held.read((0, 3, 0), expect_tails=["kv_record"])
+    with expect_error(FileExistsError, "exists"):
+        held.write((0, 3, 0), FORWARDS[0], disk[0].activation, [], MESH)
+    with expect_error(ValueError, "chip shards"):
+        held.write((0, 99, 0), FORWARDS[0], disk[0].activation, [], (2, 4))
+
+
 def test_stage_keeps_kv_over_the_pass(tmp_path):
     """A driver that rebuilt the stage per forward would lose the KV sums: the split result would differ from the
     whole. Checked by breaking it on purpose."""
@@ -295,7 +314,7 @@ def test_stage_keeps_kv_over_the_pass(tmp_path):
             return rt, kv
 
     stages = [R.StageSpec(0, 0, 6), R.StageSpec(1, 6, 6)]
-    pipe = R.ReloadPipeline(Forgetful(), stages, tmp_path / "forget", log=lambda _: None)
+    pipe = R.ReloadPipeline(Forgetful(), stages, R.DiskBoundaries(tmp_path / "forget"), log=lambda _: None)
     pipe.run_pass(0, FORWARDS, TOKENS)
     last = pipe.final_hidden(0, 2)
     assert not all(torch.equal(_bits(a), _bits(b)) for a, b in zip(chips(last.activation), chips(whole[2].activation)))
@@ -303,7 +322,7 @@ def test_stage_keeps_kv_over_the_pass(tmp_path):
 
 def test_driver_refuses_a_non_contiguous_plan(tmp_path, expect_error):
     with expect_error(ValueError, "contiguous"):
-        R.ReloadPipeline(FakeBuilder(), [R.StageSpec(0, 0, 3), R.StageSpec(1, 4, 3)], tmp_path)
+        R.ReloadPipeline(FakeBuilder(), [R.StageSpec(0, 0, 3), R.StageSpec(1, 4, 3)], R.DiskBoundaries(tmp_path))
 
 
 def test_chunk_tokens_pad_to_the_chunk():

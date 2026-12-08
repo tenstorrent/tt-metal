@@ -7,6 +7,8 @@
   bf16 TILE activation, uint32 ROW_MAJOR indices and an fp8_e4m3 ROW_MAJOR KV record holding every byte pattern the reload can rebuild (a record holding an fp8
   subnormal or 0xFF byte is refused at the dump and on reload: the host tests), each with different values on every chip and a replicated topology label for the tails (the
   runtime's placeholders are made ReplicateTensorToMesh, and dump_tensor would refuse or collapse such a tensor).
+* The in-memory hand-off (HostBoundaries) carries a device-made fp8 record holding subnormal bytes unchanged, and
+  the dump refuses that record.
 * The stage teardown (AdapterStageBuilder, which the synthetic builder subclasses): a build and teardown returns
   DRAM to its pre-build view.
 * I1 / E1 (needs the runtime's boundary tails as a list, tt_metal_tracker-5nmd.2.7; skipped before it merges): a
@@ -103,6 +105,51 @@ def test_device_boundary_round_trip(mesh_device, tmp_path):
         assert torch.equal(a, b), f"kv record chip {i}"
     m = (d / R.CHUNKS_FILE).read_text()
     assert '"stored_as": "uint8 bytes"' in m
+
+
+@pytest.mark.parametrize(
+    "mesh_device",
+    [pytest.param(MESH, marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH, topology="mesh-4x4"), id="4x4")],
+    indirect=True,
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 tray half")
+def test_device_fp8_bytes_cross_in_memory_and_are_refused_by_the_dump(mesh_device, tmp_path, expect_error):
+    """An fp8_e4m3 ROW_MAJOR tensor made on the device (typecast), holding subnormal bytes the host cannot make:
+    HostBoundaries hands it to the mesh again with every byte unchanged; the dump refuses it and writes nothing."""
+    n = MESH[0] * MESH[1]
+    g = torch.Generator().manual_seed(5)
+    # magnitudes from 2^-10 (fp8 subnormals: 2^-9 .. 7 * 2^-9) up to 2^4, both signs, different on every chip
+    vals = [
+        (torch.sign(torch.randn(1, 1, 32, 64, generator=g)) * 2.0 ** (torch.rand(1, 1, 32, 64, generator=g) * 14 - 10))
+        * (1 + c / 64)
+        for c in range(n)
+    ]
+    bf = _mesh_tensor(mesh_device, [v.to(torch.bfloat16) for v in vals], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    rec = ttnn.to_layout(ttnn.typecast(bf, ttnn.fp8_e4m3), ttnn.ROW_MAJOR_LAYOUT)
+    assert rec.dtype == ttnn.fp8_e4m3 and rec.layout == ttnn.ROW_MAJOR_LAYOUT
+    want = R._fp8_chip_bytes(R.per_chip_shards(rec), MESH, mesh_device)
+    sub = [int(sum((w == b).sum() for b in R.FP8_HOST_UNREPRESENTABLE)) for w in want]
+    logger.info(f"[reload] device fp8 record: unrebuildable bytes per chip {sub}")
+    assert min(sub) > 0, "the device typecast made no subnormal bytes: the test would prove nothing"
+    act = _mesh_tensor(mesh_device, _activation_chips(n), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    chunks = [PrefillChunk(0, 0, 2560)]
+
+    held = R.HostBoundaries()
+    held.write((0, 36, 0), chunks, act, [("kv_record", rec)], MESH)
+    got = held.read((0, 36, 0), mesh_device, expect_tails=["kv_record"])
+    assert got.tails[0][1].storage_type() == ttnn.StorageType.DEVICE
+    for c, (a, b) in enumerate(zip(R._fp8_chip_bytes(R.per_chip_shards(got.tails[0][1]), MESH, mesh_device), want)):
+        assert torch.equal(a, b), f"chip {c}: fp8 bytes changed in the in-memory hand-off"
+
+    d = R.boundary_dir(tmp_path, 0, 36, 0)
+    with expect_error(NotImplementedError, "subnormals or 0xFF"):
+        R.write_boundary(d, chunks, act, [("kv_record", rec)], MESH)
+    assert not (d / R.CHUNKS_FILE).exists()
+
+
+def _activation_chips(n):
+    g = torch.Generator().manual_seed(3)
+    return [torch.randn(1, 1, 64, 96, generator=g).to(torch.bfloat16) for _ in range(n)]
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -281,7 +328,7 @@ def test_reload_split_matches_undivided(mesh_device, device_params, tmp_path):
         for i, n in enumerate(counts):
             stages.append(R.StageSpec(i, first, n))
             first += n
-        pipe = R.ReloadPipeline(builder, stages, root)
+        pipe = R.ReloadPipeline(builder, stages, R.DiskBoundaries(root))
         pipe.run_pass(0, FORWARDS, ids)
         return [pipe.final_hidden(0, f) for f in range(len(FORWARDS))]
 

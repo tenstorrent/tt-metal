@@ -217,6 +217,59 @@ def read_boundary(directory: Path, mesh_device=None, expect_tails: Optional[Sequ
     )
 
 
+class DiskBoundaries:
+    """Boundaries as dumps under ``root`` (write_boundary / read_boundary): they outlive the process, but an fp8
+    tensor holding bytes ttnn cannot rebuild on the host is refused."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+
+    def write(self, key: tuple, chunks, activation, tails: list, mesh_shape: tuple) -> None:
+        write_boundary(boundary_dir(self.root, *key), chunks, activation, tails, mesh_shape)
+
+    def read(self, key: tuple, mesh_device=None, expect_tails=None) -> BoundaryRecord:
+        return read_boundary(boundary_dir(self.root, *key), mesh_device, expect_tails)
+
+
+class HostBoundaries:
+    """Boundaries kept in host memory as per-chip host shards (read back from the device, copied back onto the
+    next stage's mesh): no serialization and no dtype conversion, so every fp8 byte crosses unchanged. For a run
+    whose stages live in one process."""
+
+    def __init__(self) -> None:
+        self._held: dict = {}
+
+    def write(self, key: tuple, chunks, activation, tails: list, mesh_shape: tuple) -> None:
+        if key in self._held:
+            raise FileExistsError(f"boundary {key} exists")
+
+        def host(t):
+            shards = per_chip_shards(t)
+            if len(shards) != mesh_shape[0] * mesh_shape[1]:
+                raise ValueError(f"{len(shards)} chip shards for a {mesh_shape} mesh")
+            return ttnn.from_host_shards(shards, ttnn.MeshShape(*mesh_shape))
+
+        self._held[key] = (
+            tuple(mesh_shape),
+            BoundaryRecord(list(chunks), host(activation), [(n, host(t)) for n, t in tails]),
+        )
+
+    def read(self, key: tuple, mesh_device=None, expect_tails=None) -> BoundaryRecord:
+        mesh_shape, record = self._held[key]
+        names = [n for n, _ in record.tails]
+        if expect_tails is not None and list(expect_tails) != names:
+            raise ValueError(f"boundary {key}: holds tails {names}, the receiving stage takes {list(expect_tails)}")
+        if mesh_device is None:
+            return record
+        if tuple(mesh_device.shape) != mesh_shape:
+            raise ValueError(f"boundary {key}: from a {mesh_shape} mesh, loading onto {tuple(mesh_device.shape)}")
+
+        def dev(t):
+            return ttnn.to_device(t, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+        return BoundaryRecord(list(record.chunks), dev(record.activation), [(n, dev(t)) for n, t in record.tails])
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Driver (I2)
 # ----------------------------------------------------------------------------------------------------------------
@@ -278,17 +331,17 @@ class StageBuilder(Protocol):
 
 
 class ReloadPipeline:
-    """Runs a pass of forwards through ``stages`` one stage at a time, every boundary through a dump under
-    ``root``. ``forwards``: one list of PrefillChunk per forward, as the runtime packs them (forward_chunks
+    """Runs a pass of forwards through ``stages`` one stage at a time, every boundary through ``boundaries``
+    (DiskBoundaries or HostBoundaries), keyed (pass, boundary layer, forward). ``forwards``: one list of PrefillChunk per forward, as the runtime packs them (forward_chunks
     each); ``tokens``: slot id -> that slot's token ids (natural order), read for the first stage's input.
 
-    The dumps are the pass's record: boundary ``s.end`` of each stage, the last one the final hidden state."""
+    The boundaries are the pass's record: boundary ``s.end`` of each stage, the last one the final hidden state."""
 
     def __init__(
         self,
         builder: StageBuilder,
         stages: Sequence[StageSpec],
-        root: Path,
+        boundaries,
         *,
         log: Callable[[str], None] = logger.info,
     ) -> None:
@@ -296,7 +349,7 @@ class ReloadPipeline:
             raise ValueError(f"stages {stages} are not a contiguous split starting at layer 0")
         self.builder = builder
         self.stages = list(stages)
-        self.root = Path(root)
+        self.boundaries = boundaries
         self.log = log
 
     @property
@@ -321,8 +374,8 @@ class ReloadPipeline:
                     )
                     tails = []
                 else:
-                    record = read_boundary(
-                        boundary_dir(self.root, pass_idx, stage.first_layer, f),
+                    record = self.boundaries.read(
+                        (pass_idx, stage.first_layer, f),
                         self.builder.mesh_device,
                         expect_tails=runtime.inbound_tails,
                     )
@@ -333,14 +386,14 @@ class ReloadPipeline:
                 if out is None:
                     raise RuntimeError(f"stage {stage.index} returned no activation (built as a last rank?)")
                 sent = list(runtime.outbound_tail_tensors)
-                write_boundary(
-                    boundary_dir(self.root, pass_idx, stage.end, f),
+                self.boundaries.write(
+                    (pass_idx, stage.end, f),
                     chunks,
                     out,
                     list(zip(runtime.outbound_tails, sent, strict=True)),
                     self.builder.mesh_shape,
                 )
-                self.log(f"[reload] pass {pass_idx} stage {stage.index} forward {f}: dumped boundary {stage.end}")
+                self.log(f"[reload] pass {pass_idx} stage {stage.index} forward {f}: boundary {stage.end} written")
                 self.builder.release_forward_outputs(runtime, out, sent)
         finally:
             t2 = time.monotonic()
@@ -355,7 +408,7 @@ class ReloadPipeline:
 
     def final_hidden(self, pass_idx: int, forward: int) -> BoundaryRecord:
         """The last layer's hidden state of one forward, as host tensors."""
-        return read_boundary(boundary_dir(self.root, pass_idx, self.final_boundary, forward))
+        return self.boundaries.read((pass_idx, self.final_boundary, forward))
 
 
 def chunk_tokens(chunks: Sequence[PrefillChunk], tokens: dict, chunk_size: int) -> list:
