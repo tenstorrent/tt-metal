@@ -466,7 +466,7 @@ void device_module(nb::module_& m_device) {
             nb::gil_scoped_release release;
             return tt::tt_metal::experimental::dry_run::finish_queued_builds(drop_queued);
         },
-        nb::arg("drop_queued") = true,
+        nb::arg("drop_queued") = false,
         "End the kernel builds dry runs queued: built now with drop_queued=False, dropped with drop_queued=True. "
         "Returns how many kernels the queued builds have built in this process.");
     m_device.def(
