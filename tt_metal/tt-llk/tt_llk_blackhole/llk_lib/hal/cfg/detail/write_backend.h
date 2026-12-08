@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "../../utils/helpers.h"
@@ -313,103 +314,189 @@ inline __attribute__((always_inline)) void write_gpr(const GprWrite<F, S, GprInd
 }
 
 /**
- * @brief Check a runtime field value and accumulate it when its destination group has multiple fields.
- *
- * LLK_ASSERT checks the unshifted value against the field width. Constants are
- * already combined in Plan. Single fields and GPR transfers are handled at emission.
- *
- * @tparam Plan: Compile-time write plan matching the operation sequence.
- * @tparam Index: Position of operation in that sequence.
- * @tparam Operation: Field-assignment or GPR-transfer type, deduced from operation.
- * @param data: Zero-initialized per-group words into which runtime fields are ORed.
- * @param operation: Input operand at Index.
+ * @brief How one planned group is emitted.
  */
-template <const auto& Plan, std::size_t Index, typename Operation>
-inline __attribute__((always_inline)) void accumulate_write_data(std::array<std::uint32_t, Plan.group_count>& data, const Operation& operation)
+enum class WriteGroupKind
 {
-    if constexpr (is_field_assignment_v<Operation> && !is_constant_field_assignment_v<Operation>)
+    Constant, ///< Every operand is a compile-time constant.
+    Gpr,      ///< Standalone GPR transfer.
+    Single,   ///< One runtime field, shifted at emission.
+    RmwState, ///< Several fields in a state-CFG word written with RMWCIB.
+    Packed,   ///< Several fields packed into one word write.
+};
+
+/**
+ * @brief Select the emission path for a planned group.
+ *
+ * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
+ * @param group: Planned group.
+ * @return The emission path used by @ref write_group.
+ */
+template <Access A>
+inline constexpr WriteGroupKind write_group_kind(const WriteGroup& group)
+{
+    if (group.all_constant)
     {
-        LLK_ASSERT(operation.value <= (Operation::mask >> Operation::shift), "value exceeds field width");
-        if constexpr (Plan.groups[Plan.group_of[Index]].count > 1)
-        {
-            data[Plan.group_of[Index]] |= encode<Plan.groups[Plan.group_of[Index]].mask>(operation);
-        }
+        return WriteGroupKind::Constant;
     }
+    if (group.is_gpr)
+    {
+        return WriteGroupKind::Gpr;
+    }
+    if (group.count == 1)
+    {
+        return WriteGroupKind::Single;
+    }
+    if (A == Access::TensixCfgUnit && group.scope == RegisterScope::State)
+    {
+        return WriteGroupKind::RmwState;
+    }
+    return WriteGroupKind::Packed;
 }
 
 /**
- * @brief Emit an operand's destination group only when the operand is the group's first member.
+ * @brief Check an operand's runtime value and store it in its group's runtime word.
  *
- * Combine precomputed constants with accumulated runtime fields. For state CFG,
- * mixed groups can use immediate RMWCIB instructions for constant-only bytes.
+ * LLK_ASSERT checks a runtime field value against the field width. A group with
+ * several fields ORs the encoded value. A single-field group keeps the unshifted
+ * value, which is shifted at emission. A runtime-indexed GPR transfer keeps the
+ * GPR index. Constants are already combined in the plan and store nothing.
  *
- * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
- * @tparam Plan: Compile-time write plan matching the operation sequence.
- * @tparam Index: Position of operation in that sequence.
+ * The template arguments are the group's position and layout, not the whole plan,
+ * so batches that place the same field the same way share one instantiation.
+ *
+ * @tparam Group: Index of the operand's group in the plan.
+ * @tparam Count: Number of operands in that group.
+ * @tparam GroupMask: Union of destination bits written by that group.
  * @tparam Operation: Field-assignment or GPR-transfer type, deduced from operation.
- * @param cfg: State-CFG bank base for MMIO. Unused for Tensix instructions.
- * @param data: Runtime group data prepared by @ref accumulate_write_data.
- * @param operation: Operand at Index, including the value or GPR identity for direct emission.
+ * @tparam GroupCount: Number of groups in the plan, deduced from runtime.
+ * @param runtime: Zero-initialized per-group runtime words.
+ * @param operation: Input operand.
  */
-template <Access A, const auto& Plan, std::size_t Index, typename Operation>
-inline __attribute__((always_inline)) void write_planned_operation(
-    volatile std::uint32_t* tt_reg_ptr cfg, const std::array<std::uint32_t, Plan.group_count>& data, const Operation& operation)
+template <std::size_t Group, std::size_t Count, std::uint32_t GroupMask, typename Operation, std::size_t GroupCount>
+inline __attribute__((always_inline)) void store_runtime_value(
+    [[maybe_unused]] std::array<std::uint32_t, GroupCount>& runtime, [[maybe_unused]] const Operation& operation)
 {
-    constexpr std::size_t group_index = Plan.group_of[Index];
-    constexpr auto& group             = Plan.groups[group_index];
-    if constexpr (group.first == Index)
+    if constexpr (is_gpr_write_v<Operation>)
     {
-        if constexpr (group.all_constant)
+        if constexpr (std::is_same_v<std::remove_cv_t<decltype(operation.source)>, hal::Gpr<hal::detail::DynamicGprIndex>>)
         {
-            if constexpr (A == Access::TensixCfgUnit)
-            {
-                write_word<group.scope, group.addr, group.mask, group.data>();
-            }
-            else
-            {
-                write_word<A, group.scope, group.addr, 0 /*Shamt*/, group.mask>(group.data, cfg);
-            }
+            runtime[Group] = operation.source.index;
         }
-        else if constexpr (is_gpr_write_v<Operation>)
+    }
+    else if constexpr (!is_constant_field_assignment_v<Operation>)
+    {
+        LLK_ASSERT(operation.value <= (Operation::mask >> Operation::shift), "value exceeds field width");
+        if constexpr (Count > 1)
         {
-            write_gpr<A>(operation);
-        }
-        else if constexpr (group.count == 1)
-        {
-            // Preserve the single-field path: shift the value only at emission.
-            write_word<A, group.scope, group.addr, Operation::shift, group.mask>(operation.value, cfg);
-        }
-        else if constexpr (A == Access::TensixCfgUnit && group.scope == RegisterScope::State)
-        {
-            rmw_write_word<group.addr, 0 /*Shamt*/, group.mask, group.runtime_mask, group.data>(group.data | data[group_index]);
+            runtime[Group] |= encode<GroupMask>(operation);
         }
         else
         {
-            write_word<A, group.scope, group.addr, 0 /*Shamt*/, group.mask>(group.data | data[group_index], cfg);
+            runtime[Group] = operation.value;
         }
     }
 }
 
 /**
- * @brief Accumulate runtime fields, then emit groups in first-occurrence order.
+ * @brief Emit one planned group.
  *
- * The unnamed index-sequence argument pairs each operation with its position in Plan.
- * All runtime field checks and accumulation precede the first emitted write.
+ * Combine precomputed constants with the group's runtime word. For state CFG,
+ * mixed groups can use immediate RMWCIB instructions for constant-only bytes.
+ * Every template argument is a plain value except GprOperation, so groups with
+ * the same layout share one instantiation across batches.
+ *
+ * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
+ * @tparam Kind: Emission path from @ref write_group_kind.
+ * @tparam Scope: Destination register space.
+ * @tparam Addr: Destination word address within Scope.
+ * @tparam Shift: Field shift for WriteGroupKind::Single. Zero otherwise.
+ * @tparam Mask: Union of destination bits written by the group.
+ * @tparam RuntimeMask: Bits written by runtime fields.
+ * @tparam Data: OR of the group's positioned constant field values.
+ * @tparam GprOperation: GprWrite type for WriteGroupKind::Gpr. void otherwise.
+ * @param cfg: State-CFG bank base for MMIO. Unused for Tensix instructions.
+ * @param runtime: Group runtime word from @ref store_runtime_value.
+ */
+template <
+    Access A,
+    WriteGroupKind Kind,
+    RegisterScope Scope,
+    std::uint32_t Addr,
+    std::uint32_t Shift,
+    std::uint32_t Mask,
+    std::uint32_t RuntimeMask,
+    std::uint32_t Data,
+    typename GprOperation>
+inline __attribute__((always_inline)) void write_group([[maybe_unused]] volatile std::uint32_t* tt_reg_ptr cfg, [[maybe_unused]] const std::uint32_t runtime)
+{
+    if constexpr (Kind == WriteGroupKind::Constant)
+    {
+        if constexpr (A == Access::TensixCfgUnit)
+        {
+            write_word<Scope, Addr, Mask, Data>();
+        }
+        else
+        {
+            write_word<A, Scope, Addr, 0 /*Shamt*/, Mask>(Data, cfg);
+        }
+    }
+    else if constexpr (Kind == WriteGroupKind::Gpr)
+    {
+        GprOperation transfer {};
+        if constexpr (std::is_same_v<decltype(transfer.source), hal::Gpr<hal::detail::DynamicGprIndex>>)
+        {
+            transfer.source.index = runtime;
+        }
+        write_gpr<A>(transfer);
+    }
+    else if constexpr (Kind == WriteGroupKind::Single)
+    {
+        // Preserve the single-field path: shift the value only at emission.
+        write_word<A, Scope, Addr, Shift, Mask>(runtime, cfg);
+    }
+    else if constexpr (Kind == WriteGroupKind::RmwState)
+    {
+        rmw_write_word<Addr, 0 /*Shamt*/, Mask, RuntimeMask, Data>(Data | runtime);
+    }
+    else
+    {
+        write_word<A, Scope, Addr, 0 /*Shamt*/, Mask>(Data | runtime, cfg);
+    }
+}
+
+/**
+ * @brief Store runtime values, then emit groups in first-occurrence order.
+ *
+ * The two unnamed index-sequence arguments give each operand its position in Plan
+ * and enumerate Plan's groups. All runtime field checks precede the first emitted write.
  *
  * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
  * @tparam Plan: Compile-time write plan matching Operations.
  * @tparam Indices: Consecutive operand positions starting at zero.
+ * @tparam Groups: Consecutive group positions starting at zero.
  * @tparam Operations: Field-assignment and GPR-transfer types in call order.
  * @param cfg: State-CFG bank base for MMIO. Unused for Tensix instructions.
  * @param operations: Input operands in the order used to construct Plan.
  */
-template <Access A, const auto& Plan, std::size_t... Indices, typename... Operations>
+template <Access A, const auto& Plan, std::size_t... Indices, std::size_t... Groups, typename... Operations>
 inline __attribute__((always_inline)) void write_planned_operations(
-    volatile std::uint32_t* tt_reg_ptr cfg, std::index_sequence<Indices...>, const Operations&... operations)
+    volatile std::uint32_t* tt_reg_ptr cfg, std::index_sequence<Indices...>, std::index_sequence<Groups...>, const Operations&... operations)
 {
-    std::array<std::uint32_t, Plan.group_count> data {};
-    (accumulate_write_data<Plan, Indices>(data, operations), ...);
-    (write_planned_operation<A, Plan, Indices>(cfg, data, operations), ...);
+    std::array<std::uint32_t, Plan.group_count> runtime {};
+    (store_runtime_value<Plan.group_of[Indices], Plan.groups[Plan.group_of[Indices]].count, Plan.groups[Plan.group_of[Indices]].mask>(runtime, operations),
+     ...);
+    (write_group<
+         A,
+         write_group_kind<A>(Plan.groups[Groups]),
+         Plan.groups[Groups].scope,
+         Plan.groups[Groups].addr,
+         Plan.groups[Groups].shift,
+         Plan.groups[Groups].mask,
+         Plan.groups[Groups].runtime_mask,
+         Plan.groups[Groups].data,
+         std::conditional_t<Plan.groups[Groups].is_gpr, __type_pack_element<Plan.groups[Groups].first, Operations...>, void>>(cfg, runtime[Groups]),
+     ...);
 }
 
 /**
@@ -445,7 +532,7 @@ inline __attribute__((always_inline)) void write_operations(const Operations&...
         static_assert(((Operations::scope == RegisterScope::State) && ...), "Access::MMIO cannot write thread CFG assignments");
         cfg = state_cfg_bank();
     }
-    write_planned_operations<A, plan>(cfg, std::index_sequence_for<Operations...> {}, operations...);
+    write_planned_operations<A, plan>(cfg, std::index_sequence_for<Operations...> {}, std::make_index_sequence<plan.group_count> {}, operations...);
 }
 
 } // namespace hal::cfg::detail
