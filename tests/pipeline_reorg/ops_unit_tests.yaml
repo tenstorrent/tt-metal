@@ -422,7 +422,7 @@
   cmd: 'pytest tests/ttnn/unit_tests/operations/ccl/test_send_recv_direct.py -xv --timeout=300'
   skus:
     bh_loudbox:
-      timeout: 10
+      timeout: 3
   owner_id: U05ACKAJTHS # Naif Tarafdar
   team: ttnn
   budget_type: unit
