@@ -433,4 +433,6 @@ rewritten; four steps, one note after each.
   5. Close: `touch eros-adapters/log/judged-cC2 judged-cH2 judged-cS3 judged-all`; lossless clips gone
      (`ls /home/smarton/fasth3/data/t1442/out/Ls3/*.yuv` empty), `du -sh` in a note; `tp-commit`; obligations o569
      (progress and receipt) and o591 (progress); result.json `done` with the chat message and the cells.
+- Draft of the final hand-off (cells, tried, follow-ups, key lines for the chat message; fill the `<<Ls3 ...>>`
+  marks): `tmp/handoff-draft.json`. Commits of this run: eac997dad28d, 85edab1690d2.
 - Estimate before the job: Ls forward 2.249 s x 3 + stages about 2.2 s = about 8.99 s for Ls3 (L3 7.85-7.96 s).
