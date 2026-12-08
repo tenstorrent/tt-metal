@@ -238,3 +238,5 @@ The wake, once `ttp detach --check tt-project/state/runs/5824/host1524c.rc` pass
 4. Exit 5: the reply went; read the id in tt-project/t1524/reply2.out, `python3 -I -B
    tt-project/t1524/finish2_1524.py --id ID`, tp-commit the files post2 names, then step 2. Exit 6: the send failed
    (reply2.failed); run post2 again once, then standard tier.
+
+Second reply to sulphur sent: note a934c8e653185da5 (REPLY2-sulphur.txt), case A; result.final.json is the hand-off.

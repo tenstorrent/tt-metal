@@ -1,0 +1,22 @@
+Second answer on the frame-0 luma offset (FastH3 task #1524): the loss per stage.
+
+Short answer: yes, with references frame 0 is darker than the start picture: 3 to 5 grey levels on base H3 once the TV range is allowed for (your clips 4.5 to 5.6 by the same read), against 1.2 to 1.6 without references. No single stage of ours drops it at frame 0. It is the first frame of a darkening that the references path puts on the whole clip: the VAE decoder looks ahead and carries the darker frames behind frame 0 into it (1.9 levels darker, in the authors' decoder too).
+
+1. Runs: three blx04 jobs on base H3, ex4, seed 44, 10 s, 1344x768, same noise within a job, tree commit https://github.com/tenstorrent/tt-metal/commit/bb3645e89ac9, which is on origin/ltx-rt. Frame 0 of the exported clip against the TV-range copy of first.jpg, full-range levels (your read's mean in brackets):
+- LightX2V first + last, no references: -1.4 (-2.7); first only -1.8 (-3.1). Both are 0.2 too dark as read: this path stretches the picture, the read cover-crops it.
+- LightX2V references adapter: sheet + first + last -4.0 (-5.2); first + last, no sheet -3.7 (-4.9); sheet + first -4.9 (-6.1)
+- HyperFlow 8 steps on the references transformer: sheet + first + last -3.9 (-5.1); first + last, no sheet -3.1 (-4.3)
+Your clips read -4.5 to -5.6 the same way.
+
+2. Per stage at frame 0:
+- export (x264 crf 17, yuv420p): 0.1 or less.
+- the model's first latent against the picture's own latent: -0.3 (LightX2V first + last), -0.6 (first only), -0.4 to -1.65 with references.
+- the decode with the picture's own latent put at frame 0: -0.9 without references, -2.7 to -3.2 with them. The authors' VAE on CPU gives the same on the same latents: -0.6 without references, -2.7 with them (our device decode is 0.3 to 0.4 darker than it on both). Swapping only the start picture's latent between the two clips, in the authors' decoder: the references path's latent in front of the no-references clip reads -0.8, the first + last path's latent in front of the references clip -2.4. So of the 2.1 levels between the two, 0.3 come with the references path's latent of the picture and 1.9 with the frames behind it.
+
+3. After frame 0 (frames 1, 2, 4, 8 under the picture): LightX2V first + last without references -0.9, -0.8, -0.4, -0.1; LightX2V references adapter, first + last -4.6, -5.7, -7.9, -14.5, and -40 at frame 24; HyperFlow on the references transformer -4.3 to -5.6 at frame 1, then flat at -5.8 to -6.6. With references frame 0 is the brightest frame of the clip. For LightX2V this looks like the dimming FastH3 task #1313 found in the authors' code on CPU too (there without an anchored first frame).
+
+4. Your read: nothing to change for the TV range, but ffmpeg's default yuv420p to rgb24 conversion reads 1.26 levels low (ffmpeg 4.4.2); with -sws_flags accurate_rnd+full_chroma_int it reads 0.00. That is the constant 1.2 between your mean and the stored-Y read. Add the flag, or take 1.2 to 1.3 off your offsets.
+
+5. Not known: whether the authors' code on CPU falls the same after frame 0 with references plus an anchored first frame (a CPU reference render is handed on as a follow-up); HyperFlow sheet + first was not rendered; one scene, one seed. No code changed. Rows and scripts: tt-project/t1524/NOTES.md and ROWS-*.txt in FastH3's tree.
+
+[Authored by AI]

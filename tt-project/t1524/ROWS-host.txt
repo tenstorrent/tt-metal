@@ -26,3 +26,11 @@ decoded hold lxr-fl: 7 latents -> 22 frames, 1644 s
 decoded y lx-fl: 7 latents -> 22 frames, 1588 s
 (y) lx-fl, authors' decode on CPU (latent 0 = the picture's clean rows, latents 1-6 the arm's): frames 0-16 under the picture: -0.77 -0.34 -0.24 -0.31 -0.01 +0.23 +0.19 +0.14 +0.12 +0.11 +0.23 +0.22 +0.18 +0.17 +0.12 +0.10 +0.11
 (y) lx-fl frame 0: the device's frame -1.13 under the picture, the authors' decode of the same latents -0.77, device minus authors' -0.36 full-range levels (PSNR of the two 52.4 dB)
+decoded one lxr-fl: 1 latents -> 4 frames, 152 s
+(one) lxr-fl, authors' decode on CPU (1 latent: the picture's clean rows alone): frames 0-16 under the picture: -34.45 -35.20 -34.07 -32.70
+decoded one lx-fl: 1 latents -> 4 frames, 244 s
+(one) lx-fl, authors' decode on CPU (1 latent: the picture's clean rows alone): frames 0-16 under the picture: -34.40 -35.10 -34.00 -32.65
+decoded x lx-fl: 7 latents -> 22 frames, 1490 s
+(x) lx-fl, authors' decode on CPU (latent 0 = the OTHER path's clean rows of the picture, latents 1-6 the arm's): frames 0-16 under the picture: -0.81 -0.34 -0.20 -0.31 -0.00 +0.23 +0.19 +0.13 +0.12 +0.11 +0.24 +0.22 +0.19 +0.18 +0.12 +0.10 +0.12
+decoded x lxr-fl: 7 latents -> 22 frames, 1537 s
+(x) lxr-fl, authors' decode on CPU (latent 0 = the OTHER path's clean rows of the picture, latents 1-6 the arm's): frames 0-16 under the picture: -2.64 -3.75 -5.28 -6.42 -7.56 -10.09 -10.96 -12.35 -14.25 -16.62 -18.53 -19.84 -21.62 -23.43 -25.02 -26.49 -28.41
