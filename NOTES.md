@@ -671,10 +671,18 @@ Verdict by the lines written first: V-1 8 of 9 pairs pass; V-2 not reached (larg
 was not held; V-3 1 of 4 pan pairs is over the line, so it is one clip's row. Said plainly in the notes: 3 of the 4
 pan pairs read lower on background consistency with the picture gain (0.003 to 0.010), none higher than +0.001.
 
+### Housekeeping done in run 5601 (about 05:49-05:55 PST 12-08)
+- `/home/smarton/fasth3/data/t1487` (38 G) is removed (no process used it); ledger entries 8154 and 8155 are closed.
+  The VBench rows are kept in `tt-project/t1487/vbench-rows.jsonl` (`vb1487.py`'s logs went with the folder).
+- Obligation o599 (the chat's "neither trim is on ltx-rt yet", this task owns it): progress recorded 05:53 PST;
+  `final1487.sh` records its receipt once both are on ltx-rt.
+- Push 2 (pid 206042) still waited on the push lock at 05:51 PST (held by task 1457's push, run 5602).
+
 ### Exact next step
 1. `bash tt-project/t1487/wake1487.sh` exits 0 (push 2 ended): `export TTP_RUN_DIR=<this run's folder>;
    bash tt-project/t1487/step1487.sh`. LANDED: it sent the second commit's notes (landed note, sulphur note, receipt
-   on o569). Exit 3: read the push log, never go around the checks.
-2. After LANDED: commit `notes2.sent`, then the end steps of "For the final hand-off" above (task branch push,
-   remove `/home/smarton/fasth3/data/t1487`, close ledger entries 8154 and 8155, remove the two land worktrees,
-   `tp-commit --check`) and the `done` hand-off with the chat `message`.
+   on o569). Exit 3: read the push log (`push2.marker` names it), never go around the checks; a lost turn on the
+   push lock is a retry (`bash tt-project/t1487/push1487.sh 2` after removing `push2.marker`).
+2. After LANDED: `bash tt-project/t1487/final1487.sh` (commits `notes2.sent`, receipt on o599, removes the two land
+   worktrees, prints `tp-commit --check`), then `python3 -I tt-project/t1487/done1487.py` writes the `done`
+   result.json with the chat `message` (read the printed message once; `--dry` shows it now).
