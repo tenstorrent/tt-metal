@@ -77,6 +77,11 @@ struct PermuteDeviceOperation {
         // Number of tile-sized XW blocks the work is split over; may exceed uint32_t for very large tensors.
         static uint64_t compute_xw_blocks(
             const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
+
+        // Whether the program runs the Quasar reader and not the one the other architectures run. For an input
+        // whose lines can be misaligned that reader needs a larger scratchpad, so the answer depends on the L1
+        // that is free for program buffers right now, and the program hash includes it.
+        static bool uses_quasar_reader(const tensor_args_t& tensor_args);
     };
 
     using program_factory_t = std::variant<
@@ -95,6 +100,7 @@ struct PermuteDeviceOperation {
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
 
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
     static tt::tt_metal::operation::OpPerformanceModelGeneral<tensor_return_value_t> create_op_performance_model(
         const operation_attributes_t&, const tensor_args_t&, const Tensor&);
 };
