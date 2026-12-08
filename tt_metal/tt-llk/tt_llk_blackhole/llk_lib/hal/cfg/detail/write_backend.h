@@ -360,7 +360,7 @@ inline constexpr WriteGroupKind write_group_kind(const WriteGroup& group)
  * LLK_ASSERT checks a runtime field value against the field width. A group with
  * several fields ORs the encoded value. A single-field group keeps the unshifted
  * value, which is shifted at emission. A runtime-indexed GPR transfer keeps the
- * GPR index. Constants are already combined in the plan and store nothing.
+ * GPR index. Constant fields never reach this function: the plan already holds their data.
  *
  * The template arguments are the group's position and layout, not the whole plan,
  * so batches that place the same field the same way share one instantiation.
@@ -384,8 +384,9 @@ inline __attribute__((always_inline)) void store_runtime_value(
             runtime[Group] = operation.source.index;
         }
     }
-    else if constexpr (!is_constant_field_assignment_v<Operation>)
+    else
     {
+        static_assert(!is_constant_field_assignment_v<Operation>, "constant fields are combined in the plan and carry no runtime value");
         LLK_ASSERT(operation.value <= (Operation::mask >> Operation::shift), "value exceeds field width");
         if constexpr (Count > 1)
         {
@@ -468,23 +469,29 @@ inline __attribute__((always_inline)) void write_group([[maybe_unused]] volatile
 /**
  * @brief Store runtime values, then emit groups in first-occurrence order.
  *
- * The two unnamed index-sequence arguments give each operand its position in Plan
- * and enumerate Plan's groups. All runtime field checks precede the first emitted write.
+ * The first unnamed index sequence enumerates Plan.runtime_operands, so constant
+ * operands instantiate nothing here. The second enumerates Plan's groups. All
+ * runtime field checks precede the first emitted write.
  *
  * @tparam A: Access::MMIO or Access::TensixCfgUnit, validated for the batch.
  * @tparam Plan: Compile-time write plan matching Operations.
- * @tparam Indices: Consecutive operand positions starting at zero.
+ * @tparam Runtime: Consecutive positions in Plan.runtime_operands starting at zero.
  * @tparam Groups: Consecutive group positions starting at zero.
  * @tparam Operations: Field-assignment and GPR-transfer types in call order.
  * @param cfg: State-CFG bank base for MMIO. Unused for Tensix instructions.
  * @param operations: Input operands in the order used to construct Plan.
  */
-template <Access A, const auto& Plan, std::size_t... Indices, std::size_t... Groups, typename... Operations>
+template <Access A, const auto& Plan, std::size_t... Runtime, std::size_t... Groups, typename... Operations>
 inline __attribute__((always_inline)) void write_planned_operations(
-    volatile std::uint32_t* tt_reg_ptr cfg, std::index_sequence<Indices...>, std::index_sequence<Groups...>, const Operations&... operations)
+    volatile std::uint32_t* tt_reg_ptr cfg, std::index_sequence<Runtime...>, std::index_sequence<Groups...>, const Operations&... operations)
 {
+    [[maybe_unused]] const void* const operands[] = {&operations...};
     std::array<std::uint32_t, Plan.group_count> runtime {};
-    (store_runtime_value<Plan.group_of[Indices], Plan.groups[Plan.group_of[Indices]].count, Plan.groups[Plan.group_of[Indices]].mask>(runtime, operations),
+    (store_runtime_value<
+         Plan.group_of[Plan.runtime_operands[Runtime]],
+         Plan.groups[Plan.group_of[Plan.runtime_operands[Runtime]]].count,
+         Plan.groups[Plan.group_of[Plan.runtime_operands[Runtime]]].mask>(
+         runtime, *static_cast<const __type_pack_element<Plan.runtime_operands[Runtime], Operations...>*>(operands[Plan.runtime_operands[Runtime]])),
      ...);
     (write_group<
          A,
@@ -532,7 +539,7 @@ inline __attribute__((always_inline)) void write_operations(const Operations&...
         static_assert(((Operations::scope == RegisterScope::State) && ...), "Access::MMIO cannot write thread CFG assignments");
         cfg = state_cfg_bank();
     }
-    write_planned_operations<A, plan>(cfg, std::index_sequence_for<Operations...> {}, std::make_index_sequence<plan.group_count> {}, operations...);
+    write_planned_operations<A, plan>(cfg, std::make_index_sequence<plan.runtime_count> {}, std::make_index_sequence<plan.group_count> {}, operations...);
 }
 
 } // namespace hal::cfg::detail
