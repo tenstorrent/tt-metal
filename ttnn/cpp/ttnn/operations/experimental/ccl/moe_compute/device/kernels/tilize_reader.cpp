@@ -10,8 +10,8 @@
 #include "api/core_local_mem.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "ttnn/cpp/ttnn/operations/ccl/common/kernels/moe_utils.hpp"
-#include "api/tensor/noc_traits.h"
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_rc_choice.hpp"
+#include "api/tensor/noc_traits.h"
 
 using namespace ttnn::operations::ccl::common;
 
@@ -796,28 +796,29 @@ void kernel_main() {
     // Non-drain cores: send counts to drain and wait for consolidated buffer
     // Drain core: receive from non-drain, consolidate, multicast
     if (is_drain_tilize_core) {
+        // Copy choice: bit e set, local slot e's list is dropped (the other chip of the pair runs the expert). Made
+        // from every tilize core's histogram before the merge, so a dropped list is not copied.
+        uint32_t rc_drop = 0;
+        auto rc_decide = [&]() {
+            if constexpr (rc_choice) {
+                if (rc_on) {
+                    for (uint32_t core_idx = 1; core_idx < num_tilize_cores; core_idx++) {
+                        moe_rc::add_hist(
+                            rc_hist,
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                                cb_remote_counts.get_read_ptr() + (core_idx - 1) * remote_counts_entry_size) +
+                                experts_per_device + 1);
+                    }
+                    rc_drop = moe_rc::choose<dispatch_devices, tokens_per_chunk>(rc_group, rc_hist, dispatch_index);
+                }
+            }
+        };
         // ========== Step 5: Drain receives counts from non-drain cores and consolidates ==========
         if (num_tilize_cores > 1) {
             // Wait for all non-drain cores to send their counts
             partial_metadata_ready_sem.wait(num_tilize_cores - 1);
-        }
 
-        // Copy choice: bit e set, local slot e's list is dropped (the other chip of the pair runs the expert)
-        uint32_t rc_drop = 0;
-        if constexpr (rc_choice) {
-            if (rc_on) {
-                for (uint32_t core_idx = 1; core_idx < num_tilize_cores; core_idx++) {
-                    moe_rc::add_hist(
-                        rc_hist,
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                            cb_remote_counts.get_read_ptr() + (core_idx - 1) * remote_counts_entry_size) +
-                            experts_per_device + 1);
-                }
-                rc_drop = moe_rc::choose<dispatch_devices, tokens_per_chunk>(rc_group, rc_hist, dispatch_index);
-            }
-        }
-
-        if (num_tilize_cores > 1) {
+            rc_decide();
             // Read counts from each non-drain core and consolidate their buffers
             // tilize_noc_x and tilize_noc_y arrays were populated from runtime args earlier
             const uint32_t remote_counts_base = cb_remote_counts.get_read_ptr();
@@ -887,6 +888,9 @@ void kernel_main() {
         }
 
         if constexpr (rc_choice) {
+            if constexpr (num_tilize_cores == 1) {
+                rc_decide();
+            }
             for (uint32_t e = 0; e < experts_per_device; e++) {
                 if ((rc_drop >> e) & 1) {
                     num_activated_tokens_per_expert[e] = 0;
