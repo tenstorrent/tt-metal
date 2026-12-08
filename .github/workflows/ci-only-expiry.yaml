@@ -1,18 +1,7 @@
 name: CI-only expiry
 
-# Runs once a day, or by hand from main, and deletes a ci-only/pr-<N> branch
-# (DSCI-150, R7 and R8), with no advance warning, when:
-#   - it was added 7 or more days ago,
-#   - its PR is closed or merged,
-#   - its PR's own branch has been deleted (tt-metal deletes it on merge), or
-#   - it has no state record.
-# So a branch can last up to a day past any of these. Developer guide:
-# .github/CI_ONLY.md.
-#
-# Like ci-only-entry.yaml, this file must stay uneditable: the Vault role that
-# issues the bot token is bound to it on main, so a copy dispatched on another
-# branch gets no token. It runs whether or not CI_ONLY_ENABLED is set, because
-# cleanup is always safe.
+# Daily sweep of ci-only/pr-<N> branches (DSCI-150). Guide: .github/CI_ONLY.md.
+# Must stay uneditable: the bot's Vault role is bound to this file on main.
 
 on:
   schedule:
@@ -26,17 +15,16 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Unset until the DSCI-150 state store exists; state.py then fails closed.
   CI_ONLY_STATE_BACKEND: ${{ vars.CI_ONLY_STATE_BACKEND }}
 
 jobs:
   expire:
     if: github.repository == 'tenstorrent/tt-metal' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest # joins the tailnet; ubuntu-slim cannot
+    runs-on: ubuntu-latest # ubuntu-slim can't join the tailnet
     timeout-minutes: 20
     permissions:
-      contents: read  # checkout of main
-      id-token: write # Tailscale and Vault login
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -61,11 +49,7 @@ jobs:
           done
           exit "$status"
 
-      # Replaces the PR-close trigger. The PR checks come first and need no
-      # state store, so a closed or merged PR's branch goes even if the store
-      # is down. Only the bot can create these branches, so one with no
-      # record is a failed add or a lost record. An API or store error leaves
-      # the branch alone and fails the run.
+      # PR checks first, so closed PRs are cleaned up even if the store is down.
       - name: Delete branches whose PR closed or merged, or that have no state record
         if: ${{ !cancelled() }}
         env:
@@ -84,7 +68,6 @@ jobs:
             fi
             pr="${BASH_REMATCH[1]}"
 
-            # 1. The PR is closed (a merged PR is closed too).
             if ! pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}")"; then
               echo "::error::Could not read PR #${pr}; ${branch} left in place"
               status=1
@@ -95,7 +78,6 @@ jobs:
               continue
             fi
 
-            # 2. The PR's own branch is gone. Each path segment is URL-encoded.
             head_path="$(jq -r '.head.ref | split("/") | map(@uri) | join("/")' <<< "$pr_json")"
             if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${head_path}" --silent 2>"$err"; then
               if grep -q "HTTP 404" "$err"; then
@@ -108,7 +90,6 @@ jobs:
               continue
             fi
 
-            # 3. No state record.
             set +e
             python3 .github/scripts/ci-only/state.py get --pr "$pr" >/dev/null
             found=$?

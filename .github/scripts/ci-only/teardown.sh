@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
-# Takes a PR out of the CI-testing environment (DSCI-150, R6 to R8): deletes
-# its ci-only/pr-<N> branch, its state record and the ci-only label, and says
-# why on the PR. The PR and its own branch are never touched. Safe to run twice.
-#
 # Usage: teardown.sh <pr-number> <reason>
-# Needs GH_TOKEN (the bot token, the only actor the ruleset lets delete
-# ci-only/ branches) and GITHUB_REPOSITORY.
+# Deletes ci-only/pr-<N>, its state record and label, and comments the reason. Idempotent.
+# Needs GH_TOKEN (the bot token) and GITHUB_REPOSITORY.
 set -euo pipefail
 
 pr="${1:?pr number}"

@@ -1,31 +1,13 @@
 #!/usr/bin/env python3
-"""State store client for CI-only branches (DSCI-150, requirement R9).
+"""State store client for ci-only/pr-<N> branches (DSCI-150). Fails closed (exit 2) until a backend is set.
 
-Each ci-only/pr-<N> branch has exactly one record:
+Record: {pr, ref, author, sha, added_at, updated_at, run_url}. update never changes added_at.
 
-    {"pr": 123, "ref": "ci-only/pr-123", "author": "<login>",
-     "sha": "<40-hex snapshot SHA>", "added_at": "2026-12-08T12:00:00Z",
-     "updated_at": "2026-12-09T09:00:00Z" or null,
-     "run_url": "<run that added or last updated it>"}
-
-/ci-only update changes sha, updated_at and run_url only. added_at never
-changes, so the 7-day expiry counts from the add.
-
-Records live in an external store kept by an agent, never in PR comments, so
-nobody can forge or reset one by posting a comment. Which store and which
-agent is still an open item in DSCI-150. Until a backend is configured every
-command fails closed: an add creates nothing that outlives the run, and the
-expiry sweep deletes nothing it cannot account for.
-
-Usage:
     state.py put --pr N --author LOGIN --sha SHA --run-url URL
-    state.py update --pr N --sha SHA --run-url URL
-                                exit 1 if there is no record to update
-    state.py get --pr N         print the record; exit 1 if there is none
-    state.py delete --pr N      exit 0 whether or not a record existed
-    state.py expired --days 7   print the PR number of each expired record
-
-Exit status 2 means the store could not be read or written.
+    state.py update --pr N --sha SHA --run-url URL   exit 1 if no record
+    state.py get --pr N                              exit 1 if no record
+    state.py delete --pr N
+    state.py expired --days 7                        prints expired PR numbers
 """
 
 from __future__ import annotations
@@ -42,26 +24,17 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 class StoreError(Exception):
-    """The state store could not be used."""
+    pass
 
 
 class UnconfiguredStore:
-    """Placeholder until the DSCI-150 state store and its agent exist."""
-
     def _refuse(self, *_args, **_kwargs):
-        raise StoreError(
-            "the CI-only state store is not configured "
-            "(CI_ONLY_STATE_BACKEND is unset; open item in DSCI-150)"
-        )
+        raise StoreError("CI_ONLY_STATE_BACKEND is not set")
 
     put = get = delete = records = _refuse
 
 
-# A backend implements:
-#   put(record: dict) -> None
-#   get(pr: int) -> dict | None
-#   delete(pr: int) -> None          (no error if absent)
-#   records() -> list[dict]
+# A backend implements put(record), get(pr) -> dict | None, delete(pr) and records() -> list[dict].
 BACKENDS = {"": UnconfiguredStore}
 
 

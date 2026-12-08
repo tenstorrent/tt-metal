@@ -1,28 +1,8 @@
 name: CI-only entry
 run-name: "CI-only command on #${{ github.event.issue.number }}"
 
-# Puts a PR's CI changes into the CI-testing environment, and takes them out.
-# Spec: DSCI-150. Developer guide: .github/CI_ONLY.md.
-#
-#   /ci-only add      snapshot the PR head into a new branch ci-only/pr-<N>,
-#                     after the four entry checks
-#   /ci-only update   move an existing ci-only/pr-<N> to the PR's current head,
-#                     after the same four checks; the 7-day expiry still counts
-#                     from the add
-#   /ci-only remove   delete ci-only/pr-<N>
-#
-# When the PR closes or merges, the daily ci-only-expiry.yaml run deletes the
-# branch.
-#
-# Only the first line of the comment is read. ci-only/pr-<N> has no PR of its
-# own and is frozen by the org ruleset on refs/heads/ci-only/**: only the
-# tenstorrent bot can create or delete it, and nobody can push to it.
-#
-# This file and ci-only-expiry.yaml must stay uneditable. issue_comment
-# always runs the copy on main, and the Vault role that
-# issues the bot token is bound to these files on main, so a copy on any other
-# branch gets no token. Nothing here checks out, builds or runs PR code: every
-# check reads the PR through the API.
+# /ci-only add | update | remove on a PR (DSCI-150). Guide: .github/CI_ONLY.md.
+# Must stay uneditable: the bot's Vault role is bound to this file on main.
 
 on:
   issue_comment:
@@ -31,16 +11,11 @@ on:
 permissions: {}
 
 env:
-  # Slug of the CI-Editors team (entry check 4).
   CI_EDITORS_TEAM: ci-editors
-  # Unset until the DSCI-150 state store exists; state.py then fails closed.
   CI_ONLY_STATE_BACKEND: ${{ vars.CI_ONLY_STATE_BACKEND }}
 
 jobs:
-  # No secrets: parses the command and runs checks 1 to 3 with the built-in token.
   parse:
-    # Cheap pre-filter so unrelated comments start no job. The steps below are
-    # the real checks.
     if: >-
       github.repository == 'tenstorrent/tt-metal'
       && github.event.issue.pull_request != null
@@ -49,8 +24,8 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
-      contents: read       # compare API for check 3
-      pull-requests: write # read the PR; react to the command
+      contents: read
+      pull-requests: write
     outputs:
       command: ${{ steps.parse.outputs.command }}
       sha: ${{ steps.snapshot.outputs.sha }}
@@ -69,7 +44,7 @@ jobs:
       - name: Parse the command
         id: parse
         env:
-          # Attacker-controlled: read through env, never interpolated.
+          # Untrusted: read via env only.
           COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           set -euo pipefail
@@ -86,7 +61,6 @@ jobs:
             *) echo "::error::${usage}"; exit 1 ;;
           esac
 
-      # Check 1 (also gates remove). No allowlist of bots or agents.
       - name: "Check 1: the PR author ran the command"
         env:
           COMMENTER: ${{ github.event.comment.user.login }}
@@ -103,8 +77,6 @@ jobs:
             exit 1
           fi
 
-      # Fails early, before anyone is asked to approve, if there is nothing to
-      # update. The update job checks the state record as well.
       - name: "Update: ci-only/pr-<N> exists"
         if: steps.parse.outputs.command == 'update'
         run: |
@@ -112,12 +84,11 @@ jobs:
           err="$RUNNER_TEMP/err"
           if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/ci-only/pr-${PR_NUMBER}" --silent 2>"$err"; then
             cat "$err" >&2
-            echo "::error::ci-only/pr-${PR_NUMBER} does not exist. Run /ci-only add instead."
+            echo "::error::ci-only/pr-${PR_NUMBER} does not exist; use /ci-only add."
             exit 1
           fi
 
-      # The snapshot is the PR head as this job reads it, seconds after the
-      # comment. Everything after this point uses only this SHA.
+      # Every later check uses only this SHA.
       - name: "Check 2: same-repo PR into main; take the snapshot"
         id: snapshot
         if: steps.parse.outputs.command == 'add' || steps.parse.outputs.command == 'update'
@@ -154,7 +125,7 @@ jobs:
         run: |
           set -euo pipefail
           paths="$RUNNER_TEMP/paths"
-          # Changes since the merge-base; a rename counts both its old and new path.
+          # A rename counts both paths.
           gh api --paginate "repos/${GITHUB_REPOSITORY}/compare/main...${SHA}?per_page=100" \
             --jq '.files[] | .filename, (.previous_filename // empty)' > "$paths"
           count="$(sort -u "$paths" | wc -l)"
@@ -162,28 +133,26 @@ jobs:
             echo "::error::The snapshot changes nothing relative to main"
             exit 1
           fi
-          # The compare API stops listing files at 3000; fail closed rather
-          # than miss a path past the cut.
+          # The compare API lists at most 3000 files.
           if [ "$(wc -l < "$paths")" -ge 3000 ]; then
             echo "::error::Too many changed files to check"
             exit 1
           fi
           outside="$(grep -v '^\.github/' "$paths" | sort -u || true)"
           if [ -n "$outside" ]; then
-            echo "::error::Only changes under .github/ can enter CI-testing. Outside it:"
+            echo "::error::Only .github/ changes are allowed. Outside it:"
             head -20 <<< "$outside"
             exit 1
           fi
           echo "${count} changed paths, all under .github/"
 
-  # Check 4 needs org Members read, which only the bot token has.
   membership:
     needs: parse
     if: needs.parse.outputs.command == 'add' || needs.parse.outputs.command == 'update'
-    runs-on: ubuntu-latest # joins the tailnet; ubuntu-slim cannot
+    runs-on: ubuntu-latest # ubuntu-slim can't join the tailnet
     timeout-minutes: 10
     permissions:
-      id-token: write # Tailscale and Vault login
+      id-token: write
     outputs:
       editor: ${{ steps.check.outputs.editor }}
     steps:
@@ -219,9 +188,7 @@ jobs:
             echo "${AUTHOR} is not in ${CI_EDITORS_TEAM}: waiting for a CI-Editors approval"
           fi
 
-  # The only way past check 4. Required reviewers on ci-only-approve are
-  # CI-Editors. The approval covers the snapshot SHA in the job summary; a
-  # later push is never included.
+  # The only way past check 4; CI-Editors are the required reviewers.
   approve:
     needs: [parse, membership]
     if: needs.membership.outputs.editor == 'false'
@@ -280,7 +247,7 @@ jobs:
                  -f ref="refs/heads/${branch}" -f sha="${SHA}" --silent 2>"$err"; then
             cat "$err" >&2
             if grep -q "Reference already exists" "$err"; then
-              echo "::error::${branch} already exists. Run /ci-only update to move it to this PR's head."
+              echo "::error::${branch} already exists; use /ci-only update."
             else
               echo "::error::Could not create ${branch}"
             fi
@@ -288,8 +255,7 @@ jobs:
           fi
           echo "Created ${branch} at ${SHA}"
 
-      # Fail closed: without a state record nothing can expire the branch,
-      # so it does not stay.
+      # Without a record nothing expires the branch, so delete it.
       - name: Record the branch in the state store
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
@@ -309,16 +275,12 @@ jobs:
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" \
             -f "labels[]=ci-only" --silent || true
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
-          \`ci-only/pr-${PR_NUMBER}\` is in the CI-testing environment at ${SHA}.
-
-          Test by dispatching workflows on it, for example \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
-          It is frozen: later pushes to this PR are not included. To test newer commits, run \`/ci-only update\`.
-          It is deleted after 7 days, or within a day of this PR closing or merging.
+          \`ci-only/pr-${PR_NUMBER}\` is in CI-testing at ${SHA}.
+          Run workflows with \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
+          New commits need \`/ci-only update\`. It is deleted after 7 days or once this PR closes.
           EOF
           )"
 
-  # Moves the existing branch to the new snapshot. The ruleset lets only the
-  # bot do this. Force, because the PR branch may have been rebased.
   update:
     needs: [parse, membership, approve]
     if: >-
@@ -351,8 +313,6 @@ jobs:
           role: tenstorrent--tt-metal--ci-only
           github-token: tenstorrent--tt-metal--ci-only
 
-      # The state record, not the branch, says the PR is in CI-testing. A
-      # branch with no record is left for the expiry sweep to delete.
       - name: Check the state record
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
@@ -364,10 +324,11 @@ jobs:
           set -e
           case "$found" in
             0) ;;
-            1) echo "::error::PR #${PR_NUMBER} is not in CI-testing. Run /ci-only add instead."; exit 1 ;;
+            1) echo "::error::PR #${PR_NUMBER} is not in CI-testing; use /ci-only add."; exit 1 ;;
             *) echo "::error::Could not read the state store"; exit 1 ;;
           esac
 
+      # Force: the PR branch may have been rebased.
       - name: Move ci-only/pr-${{ github.event.issue.number }} to the snapshot
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
@@ -378,13 +339,11 @@ jobs:
           if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${branch}" \
                  -f sha="${SHA}" -F force=true --silent 2>"$err"; then
             cat "$err" >&2
-            echo "::error::Could not move ${branch}. If it was removed, run /ci-only add."
+            echo "::error::Could not move ${branch}"
             exit 1
           fi
           echo "Moved ${branch} to ${SHA}"
 
-      # Fail closed, as in add: if the record does not match the branch, the
-      # branch does not stay.
       - name: Update the state record
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
@@ -402,11 +361,9 @@ jobs:
         run: |
           set -euo pipefail
           added_at="$(python3 .github/scripts/ci-only/state.py get --pr "$PR_NUMBER" | jq -r .added_at)" \
-            || added_at="see the state store"
+            || added_at="it was added"
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
-          \`ci-only/pr-${PR_NUMBER}\` now points at ${SHA}.
-
-          It is still deleted 7 days after it was added (${added_at}), or within a day of this PR closing or merging.
+          \`ci-only/pr-${PR_NUMBER}\` now points at ${SHA}. It still expires 7 days after ${added_at}.
           EOF
           )"
 
