@@ -7,14 +7,16 @@
 // ascending id order, goes whole to its replica chip when that chip's running load is lower than its home chip's (ties
 // stay home). A moved expert's ids are renamed to its replica id, so the stock moe_compute runs it from the replica
 // slot and its output lands in the same top-k slot (the combine places rows by the k recorded at tilize). Table page of
-// this layer (u16): [0] = number of replica entries NR; [16 + e] = column-local index of expert e or 0xFFFF; [400 + li]
-// = home row of li; [448 + li] = replica entry of li or 0xFFFF; [496 + 3i ..] = entry i: li, replica row, replica id
-// (entries in ascending expert id).
+// this layer (u16): [0] = number of replica entries NR; [1] = first expert id of the column c0 (column-local index
+// li = e - c0); [16 + e] = li of expert e or 0xFFFF; [400 + li] = home row of li (li / 12); [448 + li] = replica entry
+// of li or 0xFFFF; [496 + 4i ..] = entry i: li, replica row, replica id, 0 (entries in ascending expert id).
+// The kernel is bound by uncached L1 loads (about 10 ns each): it reads each id row once, the table header and entries
+// as u32 words, keeps its per-layer state in local memory, and re-reads only the rows that hold a replicated expert.
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
-typedef volatile tt_l1_ptr uint16_t* PW16;
+typedef volatile tt_l1_ptr uint32_t* PW32;
 
 void kernel_main() {
     constexpr uint32_t cb_tmp = get_compile_time_arg_val(0);
@@ -22,13 +24,18 @@ void kernel_main() {
     constexpr uint32_t K = get_compile_time_arg_val(2);
     constexpr uint32_t W = get_compile_time_arg_val(3);
     constexpr uint32_t idx_page = get_compile_time_arg_val(4);  // L1-aligned page of one o_idx row (K u16 + pad)
-    constexpr uint32_t ROW = idx_page;                          // scratch stride of one row
+    // o_idx is a single shard on this core holding every row: the rows are used in place at their L1 address, with
+    // no NOC copy in or out
+    constexpr bool LOCAL = get_compile_time_arg_val(5) != 0;
+    constexpr uint32_t ROW = idx_page;
     static_assert(K * 2 <= idx_page && idx_page % 16 == 0, "o_idx rows are read as whole L1-aligned pages");
-    constexpr auto idx_args = TensorAccessorArgs<5>();
+    static_assert(K % 2 == 0 && K <= 8, "rows are scanned as u32 pairs of ids, positions fit a byte mask");
+    constexpr uint32_t KW = K / 2;
+    constexpr auto idx_args = TensorAccessorArgs<6>();
     constexpr auto tab_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
     constexpr uint32_t OFF_IDX = W * 2;
-    constexpr uint32_t E_ALL = 384, NCOL = 48;
-    constexpr uint32_t T_LUT = 16, T_HOME = 400, T_REP = 448, T_ENT = 496;
+    constexpr uint32_t NCOL = 48, EPC = 12, NR_MAX = 20;
+    constexpr uint32_t T_ENT = 496;
 
     Noc noc;
     const auto idxA = TensorAccessor(idx_args, get_common_arg_val<uint32_t>(0), idx_page);
@@ -39,46 +46,81 @@ void kernel_main() {
     const uint32_t base = tmp.get_write_ptr();
 
     noc.async_read(tabA, tmp, W * 2, {.page_id = layer, .offset_bytes = 0}, {.offset_bytes = 0});
-    for (uint32_t t = 0; t < T4; ++t) {
-        noc.async_read(idxA, tmp, idx_page, {.page_id = t, .offset_bytes = 0}, {.offset_bytes = OFF_IDX + t * ROW});
+    if constexpr (!LOCAL) {
+        for (uint32_t t = 0; t < T4; ++t) {
+            noc.async_read(idxA, tmp, idx_page, {.page_id = t, .offset_bytes = 0}, {.offset_bytes = OFF_IDX + t * ROW});
+        }
     }
     noc.async_read_barrier();
+    invalidate_l1_cache();
 
-    PW16 tab = reinterpret_cast<PW16>(base);
-    const uint32_t NR = tab[0];
+    PW32 tab32 = reinterpret_cast<PW32>(base);
+    const uint32_t h0 = tab32[0];
+    const uint32_t NR = h0 & 0xFFFF;
     if (NR == 0) {
         return;
     }
-    uint32_t cnt[NCOL];
-    for (uint32_t i = 0; i < NCOL; ++i) {
-        cnt[i] = 0;
+    const uint32_t c0 = h0 >> 16;
+    const uint32_t rows = LOCAL ? get_common_arg_val<uint32_t>(0) : base + OFF_IDX;
+
+    // per column-local expert: 0, or 0x80 | its replica entry
+    uint8_t rep[NCOL];
+    for (uint32_t li = 0; li < NCOL; ++li) {
+        rep[li] = 0;
     }
+    uint32_t e_li[NR_MAX], e_rr[NR_MAX], e_gid[NR_MAX];
+    for (uint32_t i = 0; i < NR; ++i) {
+        const uint32_t a = tab32[(T_ENT >> 1) + 2 * i], b = tab32[(T_ENT >> 1) + 2 * i + 1];
+        e_li[i] = a & 0xFFFF;
+        e_rr[i] = (a >> 16) & 3;
+        e_gid[i] = b & 0xFFFF;
+        rep[e_li[i]] = 0x80 | i;
+    }
+    uint32_t cnt[NCOL];
+    for (uint32_t li = 0; li < NCOL; ++li) {
+        cnt[li] = 0;
+    }
+    // per row: bit k = position k holds a replicated expert
+    uint8_t hit[T4];
+    bool any_rep = false;
     for (uint32_t t = 0; t < T4; ++t) {
-        PW16 row = reinterpret_cast<PW16>(base + OFF_IDX + t * ROW);
-        for (uint32_t k = 0; k < K; ++k) {
-            const uint32_t e = row[k];
-            if (e < E_ALL) {
-                const uint32_t li = tab[T_LUT + e];
-                if (li < NCOL) {
-                    cnt[li]++;
-                }
+        PW32 row = reinterpret_cast<PW32>(rows + t * ROW);
+        uint32_t m = 0;
+        for (uint32_t w = 0; w < KW; ++w) {
+            const uint32_t v = row[w];
+            const uint32_t l0 = (v & 0xFFFF) - c0, l1 = (v >> 16) - c0;  // ids below c0 wrap to >= NCOL
+            if (l0 < NCOL) {
+                cnt[l0]++;
+                m |= (rep[l0] != 0) << (2 * w);
+            }
+            if (l1 < NCOL) {
+                cnt[l1]++;
+                m |= (rep[l1] != 0) << (2 * w + 1);
+            }
+        }
+        hit[t] = m;
+        any_rep |= m != 0;
+    }
+    if (!any_rep) {
+        return;
+    }
+    uint32_t ld[4] = {0, 0, 0, 0};
+    for (uint32_t r = 0; r < 4; ++r) {
+        for (uint32_t j = 0; j < EPC; ++j) {
+            const uint32_t li = r * EPC + j;
+            if (rep[li] == 0) {
+                ld[r] += (cnt[li] + 31) >> 5;
             }
         }
     }
-    uint32_t ld[4] = {0, 0, 0, 0};
-    for (uint32_t li = 0; li < NCOL; ++li) {
-        if (tab[T_REP + li] == 0xFFFF) {
-            ld[tab[T_HOME + li] & 3] += (cnt[li] + 31) >> 5;
-        }
-    }
-    uint32_t moved = 0;  // bit i: entry i runs on its replica this round (NR <= 32)
+    uint32_t moved = 0;  // bit i: entry i runs on its replica this round
     for (uint32_t i = 0; i < NR; ++i) {
-        const uint32_t li = tab[T_ENT + 3 * i];
+        const uint32_t li = e_li[i];
         const uint32_t u = (cnt[li] + 31) >> 5;
         if (u == 0) {
             continue;
         }
-        const uint32_t h = tab[T_HOME + li] & 3, r = tab[T_ENT + 3 * i + 1] & 3;
+        const uint32_t h = li / EPC, r = e_rr[i];
         if (ld[r] < ld[h]) {
             ld[r] += u;
             moved |= 1u << i;
@@ -90,27 +132,47 @@ void kernel_main() {
         return;
     }
     for (uint32_t t = 0; t < T4; ++t) {
-        PW16 row = reinterpret_cast<PW16>(base + OFF_IDX + t * ROW);
-        bool hit = false;
-        for (uint32_t k = 0; k < K; ++k) {
-            const uint32_t e = row[k];
-            if (e >= E_ALL) {
+        const uint32_t m = hit[t];
+        if (m == 0) {
+            continue;
+        }
+        PW32 row = reinterpret_cast<PW32>(rows + t * ROW);
+        bool changed = false;
+        for (uint32_t w = 0; w < KW; ++w) {
+            if (((m >> (2 * w)) & 3) == 0) {
                 continue;
             }
-            const uint32_t li = tab[T_LUT + e];
-            if (li >= NCOL) {
-                continue;
+            const uint32_t v = row[w];
+            uint32_t lo = v & 0xFFFF, hi = v >> 16;
+            if ((m >> (2 * w)) & 1) {
+                const uint32_t i = rep[lo - c0] & 0x1F;
+                if ((moved >> i) & 1) {
+                    lo = e_gid[i];
+                }
             }
-            const uint32_t ri = tab[T_REP + li];
-            if (ri != 0xFFFF && ((moved >> ri) & 1u)) {
-                row[k] = tab[T_ENT + 3 * ri + 2];
-                hit = true;
+            if ((m >> (2 * w + 1)) & 1) {
+                const uint32_t i = rep[hi - c0] & 0x1F;
+                if ((moved >> i) & 1) {
+                    hi = e_gid[i];
+                }
+            }
+            const uint32_t nv = lo | (hi << 16);
+            if (nv != v) {
+                row[w] = nv;
+                changed = true;
             }
         }
-        if (hit) {
-            noc.async_write(
-                tmp, idxA, idx_page, {.offset_bytes = OFF_IDX + t * ROW}, {.page_id = t, .offset_bytes = 0});
+        if constexpr (!LOCAL) {
+            if (changed) {
+                noc.async_write(
+                    tmp, idxA, idx_page, {.offset_bytes = OFF_IDX + t * ROW}, {.page_id = t, .offset_bytes = 0});
+            }
+        } else {
+            (void)changed;
         }
     }
-    noc.async_write_barrier();
+    if constexpr (!LOCAL) {
+        noc.async_write_barrier();
+    }
+    asm volatile("fence" ::: "memory");
 }

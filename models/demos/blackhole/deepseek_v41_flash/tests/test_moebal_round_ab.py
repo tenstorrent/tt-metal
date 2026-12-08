@@ -17,8 +17,9 @@ MB_RC=1: the model runs the real in-column replicas (DSV41_MOE_RC=R, tt/moe_rc.p
 without replica entries) and rc on the same real ids, and every rc arm's logits + pack must equal the off arm's bit for
 bit. Every arm also records a sha256 of its logits (cross-boot comparison with a stock boot).
 Env: MB_ROUTES, MB_VARIANTS (default every variant of the npz), MB_SEEDS (draws, default 3), MB_ALT (default 3),
-MB_BUDGET_S (no new draw starts after this many seconds from the test start; 0 = no limit), MB_DISPATCH (a
-ttnn.DispatchAlgorithm name for every runner's MoE dispatch, default the config's), MB_HOSTS_FILE / MB_AGENT
+MB_BUDGET_S (no new draw starts after this many seconds from the test start; 0 = no limit), MB_KS (the k values
+timed, default all), MB_DISPATCH (a ttnn.DispatchAlgorithm name for every runner's MoE dispatch, default the
+config's), MB_HOSTS_FILE / MB_AGENT
 (TIMED start / end lines around the timing loops), plus the FD_* variables of test_fusedec_round_prof.py except FD_ROUTES.
 """
 
@@ -44,6 +45,8 @@ HOST_IP = os.environ.get("MB_HOST_IP", "10.82.97.43")
 AGENT = os.environ.get("MB_AGENT", "moebal")
 DISPATCH = os.environ.get("MB_DISPATCH", "")
 RC = os.environ.get("MB_RC", "0") == "1"
+# timed k values (default every runner): one k per boot keeps a device-lock hold short
+KS = [int(v) for v in os.environ.get("MB_KS", "").split(",") if v]
 
 
 def _log(m):
@@ -208,6 +211,8 @@ def test_moebal_round_ab(mesh_device):
     _timed(f"{AGENT} round A/B B={RP.B} variants {variants}")
     try:
         for k in sorted(runners):
+            if KS and k not in KS:
+                continue
             r = runners[k]
             dec = r.dec
             Xr = Xw[:, : r.n]

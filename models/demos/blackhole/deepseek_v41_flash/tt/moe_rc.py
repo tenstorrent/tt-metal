@@ -37,6 +37,7 @@ KDIR = str(Path(__file__).resolve().parent / "moe_rc_kernels")
 E_ALL, ROWS, COLS, EPC = 384, 4, 8, 12
 W_TAB = 576  # u16 entries of one layer's choice table page (rc_choice.cpp layout)
 T_LUT, T_HOME, T_REP, T_ENT = 16, 400, 448, 496
+ENT_W = 4  # u16 per replica entry (li, replica row, replica id, 0): two aligned u32 words for the kernel
 PR_WORDS = 64  # u32 words of one chip's slot-pair page (rc_copy.cpp)
 
 
@@ -101,6 +102,7 @@ class Plan:
         """u16 [W_TAB] choice table of layer l for mesh column col (rc_choice.cpp layout); on=False: no replica entries"""
         t = np.full(W_TAB, 0xFFFF, dtype=np.uint16)
         t[0:T_LUT] = 0
+        t[1] = col * 48
         es = np.arange(col * 48, col * 48 + 48)
         t[T_LUT + es] = np.arange(48)
         t[T_HOME : T_HOME + 48] = np.arange(48) // EPC
@@ -109,11 +111,11 @@ class Plan:
             for (l2, c, j), e in sorted(self.slot_src.items(), key=lambda kv: kv[1]):
                 if l2 == l and c % COLS == col:
                     ents.append((e - col * 48, c // COLS, self.gid(c, j)))
-        assert len(ents) <= 32 and T_ENT + 3 * len(ents) <= W_TAB
+        assert T_ENT + ENT_W * len(ents) <= W_TAB
         t[0] = len(ents)
         for i, (li, rr, g) in enumerate(ents):
             t[T_REP + li] = i
-            t[T_ENT + 3 * i : T_ENT + 3 * i + 3] = (li, rr, g)
+            t[T_ENT + ENT_W * i : T_ENT + ENT_W * i + 4] = (li, rr, g, 0)
         return t
 
     def choice_ref(self, l, ids):
@@ -135,7 +137,7 @@ class Plan:
                         ld[t[T_HOME + li]] += u[li]
                 moved = set()
                 for i in range(nr):
-                    li, rr = int(t[T_ENT + 3 * i]), int(t[T_ENT + 3 * i + 1])
+                    li, rr = int(t[T_ENT + ENT_W * i]), int(t[T_ENT + ENT_W * i + 1])
                     if u[li] == 0:
                         continue
                     h = int(t[T_HOME + li])
@@ -149,7 +151,7 @@ class Plan:
                     if e < E_ALL and t[T_LUT + e] < 48:
                         ri = int(t[T_REP + t[T_LUT + e]])
                         if ri != 0xFFFF and ri in moved:
-                            x[idx] = t[T_ENT + 3 * ri + 2]
+                            x[idx] = t[T_ENT + ENT_W * ri + 2]
             out[col] = x
         return out
 
@@ -219,7 +221,9 @@ def rc_choice(o_idx, tab, layer):
     # the rows of the L1 shard sit at the L1-aligned page size (16 B), as moe_compute's tilize reads them
     assert mc.buffer_type == ttnn.BufferType.L1, mc
     idx_page = (K * 2 + 15) // 16 * 16
-    scratch = W_TAB * 2 + T4 * idx_page
+    # one shard on this core with every row: the kernel edits the rows in place, no NOC copies
+    local = int(mc.shard_spec is not None and core_set.num_cores() == 1 and mc.shard_spec.shape[0] >= T4)
+    scratch = W_TAB * 2 + (0 if local else T4 * idx_page)
     cb = ttnn.CBDescriptor(
         total_size=(scratch + 63) // 64 * 64,
         core_ranges=core_set,
@@ -231,14 +235,14 @@ def rc_choice(o_idx, tab, layer):
         kernel_source=f"{KDIR}/rc_choice.cpp",
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_set,
-        compile_time_args=[0, T4, K, W_TAB, idx_page] + _acc(o_idx) + _acc(tab),
+        compile_time_args=[0, T4, K, W_TAB, idx_page, local] + _acc(o_idx) + _acc(tab),
         runtime_args=ttnn.RuntimeArgs(),
         common_runtime_args=[o_idx.buffer_address(), tab.buffer_address(), int(layer)],
         config=ttnn.ReaderConfigDescriptor(),
     )
     prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
     prog.custom_program_hash = (0x7C1 << 40) | (
-        hash((T4, K, W_TAB, tuple(_acc(o_idx)), tuple(_acc(tab)))) & ((1 << 40) - 1)
+        hash((T4, K, W_TAB, local, tuple(_acc(o_idx)), tuple(_acc(tab)))) & ((1 << 40) - 1)
     )
     ttnn.generic_op([tab, o_idx], prog)
     return o_idx
