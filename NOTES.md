@@ -513,3 +513,28 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   `data/t1488/land/tested-15s.sha` written by the chain's gate it starts the push: copy the hand-off file it names
   (its on_pass_cmd after1488.sh posts the notes, the o569 receipt and writes the done hand-off). A
   `tested-15s.diff` instead: a standard-tier run judges.
+
+### Run 5681, later (11:10 EST 12-08): the tip moved under the 15 s land head, one more 600 s job
+
+- blx04 job 152 (flashon15t, the 15 s land head cd235c0fd478, 600 s): completed, exit 0, 10:52 EST. 29.34 / 29.29 /
+  29.33 s a call (mean 29.32, host load up to 73.2), frames and audio byte-identical 3 of 3 with the first tested
+  head's clips (flashon15). `ttp checks --target origin/ltx-rt` passed on cd235c0fd478 (4 checks, run dir 5681).
+- Before its push the ltx-rt tip moved to 5bcd3f6c3bd6: 7855d92e9333 (ErosMax's 3 + 1 first-and-last-frame job keeps
+  its colour through the refine pass) and 5bcd3f6c3bd6 (the chroma trim's dither set-up) changed chroma_ramp.py,
+  pipeline_minimax_h3.py and policy.py under my commit. land1488.sh re-picked the 15 s commit onto the tip
+  (land head bb3645e89ac9, branch ...--land15, still 1 commit, 8 added lines) and exited 3: product code under it
+  differs from the tested head, so the spec's one 600 s preemptable blx04 job runs on bb3645e89ac9 first.
+- Started for bb3645e89ac9:
+  - tree copy /home/smarton/fasth3/data/t1488/tree-bb3645e89ac9 (mktree1488.sh), build key 74d30a3909cd reused.
+  - `tt-project/t1488/chain1488f.sh <H15> <H15>` (chain1488e.sh for one arm: on15u, label flashon15u, compared with
+    flashon15), detached as `chain1488f` from run 5681; blx04 job 158 submitted 11:03 EST, third in line behind
+    jobs 156 and 157 of other tasks. Its gate writes /home/smarton/fasth3/data/t1488/land/tested-15s.sha (pass) or
+    tested-15s.diff. The cd235c0fd478 verdict files are kept as tested-15s.sha.cd235c0fd478 and row-15s.txt.cd235c0fd478.
+  - `ttp checks --target origin/ltx-rt --detach` on bb3645e89ac9 (run dir 5681; checks-15s.run/.head updated).
+  - root commit 12daea20264f holds chain1488f.sh and probe1488f.sh.
+- Exact next step: once `bash tt-project/t1488/probe1488f.sh 15s` exits 0, run `bash tt-project/t1488/land1488.sh`.
+  With tested-15s.sha = bb3645e89ac9 and the tip unchanged in product code it starts `ttp push --detach` and names
+  the hand-off file to copy to $TTP_RUN_DIR/result.json (its on_pass_cmd after1488.sh posts the landed note, the
+  note to sulphur, the o569 receipt and the done hand-off). Exit 3 again means the tip moved once more under the
+  commit (task 1489's lean cuts touch the Flash pipeline file itself): then tell the coordinator rather than chase;
+  the landing order of the two tasks is theirs to set.
