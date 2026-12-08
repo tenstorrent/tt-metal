@@ -1980,7 +1980,10 @@ void DeviceProfiler::readDeviceMarkerData(
     uint64_t data,
     uint32_t timer_id,
     uint64_t timestamp) {
-    ZoneScoped;
+    // No ZoneScoped here: this runs once per device marker, so a host zone here outnumbers every
+    // other zone in the capture ~2400:1 per op per chip (99.1% of 1.21M zones for 500 adds on one
+    // chip). A 32-chip mesh then streams billions of them into tracy-capture, which segfaults on
+    // save and leaves no .tracy. The callers' zones still time the read as a whole.
 
     nlohmann::json meta_data;
     if (const auto sub_device_meta_data = getProgramSubDeviceMetaData(run_host_id)) {
@@ -2055,7 +2058,10 @@ void DeviceProfiler::readTsData16BMarkerData(
     const std::vector<uint64_t>& trailer_data,
     uint32_t timer_id,
     uint64_t timestamp) {
-    ZoneScoped;
+    // No ZoneScoped here: this runs once per device marker, so a host zone here outnumbers every
+    // other zone in the capture ~2400:1 per op per chip (99.1% of 1.21M zones for 500 adds on one
+    // chip). A 32-chip mesh then streams billions of them into tracy-capture, which segfaults on
+    // save and leaves no .tracy. The callers' zones still time the read as a whole.
 
     nlohmann::json meta_data;
     [[maybe_unused]] std::optional<NOCDebugEvent> noc_debug_event;
