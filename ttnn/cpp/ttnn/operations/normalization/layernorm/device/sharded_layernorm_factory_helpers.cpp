@@ -1383,14 +1383,15 @@ void add_kernel_and_work_unit_specs(
     //----------------------------------------------------------------------
     // The pre-all-gather writer reads the packed scalers and, only when it generates a column mask,
     // this core's width offset. The other two additionally read epsilon, and the write-back build
-    // reads the segment block's two scalars.
+    // reads the segment block's two scalars. The width scaler and epsilon are the same on every node,
+    // so they are common; the cross-core scaler differs on a two-stage reduce's second-stage cores.
     auto writer_schema = [&]() {
         m2::KernelSpec::RuntimeArgSchema schema;
         if (!c.use_welford) {
             schema.runtime_arg_names.push_back("scalar_c");
-            schema.runtime_arg_names.push_back("scalar_w");
+            schema.common_runtime_arg_names.push_back("scalar_w");
             if (!c.is_pre_all_gather) {
-                schema.runtime_arg_names.push_back("eps");
+                schema.common_runtime_arg_names.push_back("eps");
             }
         }
         if (!c.is_pre_all_gather || c.do_col_mask) {
@@ -1433,16 +1434,16 @@ void add_kernel_and_work_unit_specs(
         schema.runtime_arg_names.push_back("num_reduce_tiles_per_block_h");
         if (is_all_to_all_worker) {
             schema.runtime_arg_names.push_back("num_rows_per_all_to_all_worker");
-            schema.runtime_arg_names.push_back("use_two_stage_reduce");
+            schema.common_runtime_arg_names.push_back("use_two_stage_reduce");
             schema.runtime_arg_names.push_back("is_second_stage_reader");
             if (c.is_post_all_gather) {
-                schema.runtime_arg_names.push_back("num_distributed_blocks");
+                schema.common_runtime_arg_names.push_back("num_distributed_blocks");
             }
         }
         if (c.use_welford) {
             schema.runtime_arg_names.push_back("welford_reduce_w");
             if (is_all_to_all_worker) {
-                schema.runtime_arg_names.push_back("boundary_width_index");
+                schema.common_runtime_arg_names.push_back("boundary_width_index");
                 schema.runtime_arg_names.push_back("my_width_index");
             }
         }
@@ -1789,6 +1790,31 @@ RunArgsAndWriterVarargs build_run_args(
     auto* writer_receiver = find_run_args(run_args, WRITER_RECEIVER);
     auto* compute_not_all_to_all = find_run_args(run_args, COMPUTE_NOT_ALL_TO_ALL);
 
+    // Values that are the same on every node a kernel runs on are common runtime arguments: set once
+    // per kernel here, not once per node in the loop below.
+    if (!config.use_welford) {
+        for (auto* writer : {&writer_sender, writer_receiver}) {
+            if (writer == nullptr) {
+                continue;
+            }
+            writer->common_runtime_arg_values.emplace("scalar_w", ctx.packed_winv_value);
+            if (!config.is_pre_all_gather) {
+                writer->common_runtime_arg_values.emplace("eps", ctx.eps_u);
+            }
+        }
+    }
+    compute_all_to_all.common_runtime_arg_values.emplace(
+        "use_two_stage_reduce", static_cast<uint32_t>(ctx.grid.use_two_stage_reduce));
+    if (ctx.is_post_all_gather) {
+        compute_all_to_all.common_runtime_arg_values.emplace("num_distributed_blocks", ctx.num_distributed_devices);
+    }
+    if (config.use_welford) {
+        // The global width-block index of the last real (partial) block. The Welford cross-core combine
+        // weights each combined block or row by its true logical width, and the partial block sits at
+        // this single global position, not in every row.
+        compute_all_to_all.common_runtime_arg_values.emplace("boundary_width_index", ctx.last_core_width_index);
+    }
+
     uint32_t current_storage_core = 0;
     uint32_t current_storage_core_offset = 0;
 
@@ -1820,24 +1846,14 @@ RunArgsAndWriterVarargs build_run_args(
                 compute.runtime_arg_values,
                 core,
                 {{"num_rows_per_all_to_all_worker", num_rows},
-                 {"use_two_stage_reduce", static_cast<uint32_t>(ctx.grid.use_two_stage_reduce)},
                  {"is_second_stage_reader", static_cast<uint32_t>(is_second_stage_reader)}});
-            if (ctx.is_post_all_gather) {
-                m2::AddRuntimeArgsForNode(
-                    compute.runtime_arg_values, core, {{"num_distributed_blocks", ctx.num_distributed_devices}});
-            }
         }
         if (config.use_welford) {
             m2::AddRuntimeArgsForNode(compute.runtime_arg_values, core, {{"welford_reduce_w", idx.welford_reduce_w}});
             if (is_all_to_all) {
-                // The global width-block index of the last real (partial) block, and this core's own
-                // width-block index. The Welford cross-core combine uses these to weight each combined
-                // block or row by its true logical width: the partial block sits at a single global
-                // position, not in every row.
-                m2::AddRuntimeArgsForNode(
-                    compute.runtime_arg_values,
-                    core,
-                    {{"boundary_width_index", ctx.last_core_width_index}, {"my_width_index", idx.width_index}});
+                // This core's own width-block index, which the Welford cross-core combine compares
+                // with the common boundary_width_index.
+                m2::AddRuntimeArgsForNode(compute.runtime_arg_values, core, {{"my_width_index", idx.width_index}});
             }
         }
 
@@ -1905,11 +1921,7 @@ RunArgsAndWriterVarargs build_run_args(
                                           idx.width_index >= ctx.workers.num_cores_all_to_all_first_stage)
                                              ? ctx.packed_cinv_value_one
                                              : ctx.packed_cinv_value;
-            m2::AddRuntimeArgsForNode(
-                writer.runtime_arg_values, core, {{"scalar_c", packed_cinv}, {"scalar_w", ctx.packed_winv_value}});
-            if (!config.is_pre_all_gather) {
-                m2::AddRuntimeArgsForNode(writer.runtime_arg_values, core, {{"eps", ctx.eps_u}});
-            }
+            m2::AddRuntimeArgsForNode(writer.runtime_arg_values, core, {{"scalar_c", packed_cinv}});
         }
         if (!config.is_pre_all_gather || config.do_col_mask) {
             m2::AddRuntimeArgsForNode(
