@@ -50,6 +50,8 @@ agreement, Vault token) are only drafted.
   agent fetches AutoDebug and AutoFix at `TT_SKILLS_SHA` and keeps only the perf inputs, the decision, the
   protected paths and the JSON output.
 - **Agent never re-baselines.** It cannot edit goldens, tolerances or workflows; that stays a human `--force`.
+  It also cannot edit the perf harness or the benchmark sources, so it cannot make a case pass by measuring
+  less work.
 - **Dry run by default.** Nothing writes to GitHub or Slack until `RUNTIME_PERF_WATCH_LIVE=true`.
 - **Existing alerts.** The perf jobs already post a Slack alert per failed job (`slack-report`). The watcher
   adds deduplicated issues, bisects, and alerts when the workflow never starts, which today alerts no one.
@@ -90,8 +92,9 @@ drafted fixes`. Leave the code-owner ping unticked until Anirudh has seen `--ci-
    and closes it after two passing runs. For a new issue it finds the last good and first red commits and, on
    `wh_n300_perf` or `bh_p150_perf`, starts `bisect-dispatch.yaml` with the harness and golden pinned.
 4. `bisect-dispatch.yaml` posts the culprit on the issue and starts `runtime-perf-autofix-agent.yaml`, which
-   drafts a fix, revert or "no fix". A separate job refuses diffs to workflows, goldens, `suites.yaml` and
-   instruction files, then opens a draft `[autofix · needs human review]` PR. Nothing merges automatically.
+   drafts a fix, revert or "no fix". A separate job refuses diffs to workflows, goldens, `tests/perf/` (harness
+   and tolerances), the benchmark sources and instruction files, then opens a draft
+   `[autofix · needs human review]` PR. Nothing merges automatically.
 5. When the same cases are STALE (faster than golden) in both runs, the `golden-pr` job runs
    `python -m tests.perf update --ci-bot --confirm-with-run` and opens a PR from `auto/runtime-perf-goldens`.
 6. Daily: Slack alert if no scheduled run passed in 24 h. Weekly: metrics in the job summary.

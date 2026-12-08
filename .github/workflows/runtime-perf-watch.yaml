@@ -82,7 +82,7 @@ jobs:
           [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run-id must be a number"; exit 1; }
           python3 .github/scripts/runtime_perf_watch.py classify --run-id "$RUN_ID" --out decision.json
       - name: Open, update or close issues and start bisects
-        run: python3 .github/scripts/runtime_perf_watch.py act --decision decision.json $DRY_RUN
+        run: python3 .github/scripts/runtime_perf_watch.py act --decision decision.json ${DRY_RUN:+"$DRY_RUN"}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -224,7 +224,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - run: pip3 install PyYAML
       - name: Alert when no scheduled perf run passed in 24 h
-        run: python3 .github/scripts/runtime_perf_watch.py health --hours 24 $DRY_RUN
+        run: python3 .github/scripts/runtime_perf_watch.py health --hours 24 ${DRY_RUN:+"$DRY_RUN"}
 
   metrics:
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 15 * * 1'

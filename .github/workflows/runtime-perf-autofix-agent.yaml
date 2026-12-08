@@ -14,8 +14,8 @@ run-name: "Runtime perf autofix — issue #${{ inputs.issue-number }} at ${{ inp
 #   * the AI step has file tools only, confined to the workspace: no shell, no GitHub access
 #     and no MCP servers. It may edit the checkout and returns its decision as JSON;
 #   * the job `post` never runs the AI. It re-checks the diff, refuses changes to workflows,
-#     goldens and tolerances, and opens a draft PR that a person must review. Nothing here
-#     merges.
+#     goldens, tolerances, the perf harness and the benchmarks, and opens a draft PR that a
+#     person must review. Nothing here merges.
 
 on:
   workflow_dispatch:
@@ -146,8 +146,10 @@ jobs:
             echo "   - \`revert\`: the culprit should be reverted as a whole. Do not edit files; the workflow reverts it."
             echo "   - \`no_fix\`: you cannot tell what causes the slowdown, or the slowdown is the intended cost of"
             echo "     the change. Do not edit files."
-            echo "3. Never edit \`.github/\`, any \`goldens/\` file, \`tests/perf/suites.yaml\`, or instruction files"
-            echo "   such as CLAUDE.md. Making the test pass by loosening its bar is not a fix; such a diff is refused."
+            echo "3. Never edit \`.github/\`, any \`goldens/\` file, \`tests/perf/\`, the benchmark sources"
+            echo "   (\`tests/tt_metal/tt_metal/perf_microbenchmark/\`, \`tests/tt_metal/tt_metal/jit_build/\`,"
+            echo "   \`tt_metal/tools/mem_bench/\`), or instruction files such as CLAUDE.md. Making the test pass by"
+            echo "   loosening its bar or measuring less work is not a fix; such a diff is refused."
             echo
             echo "## Output"
             echo "Return JSON: \`decision\`; \`title\`, a one-line PR title without a prefix; \`summary\`, what"
@@ -201,7 +203,7 @@ jobs:
             --strict-mcp-config
             --tools "Agent,Task,Read,Grep,Glob,Edit,Write"
             --allowedTools "Agent,Task,Read,Grep,Glob,Edit,Write"
-            --disallowedTools "Read(//proc/**),Read(//sys/**),Read(//home/runner/work/_temp/**),Read(//home/runner/.*/**),Read(//etc/**),Edit(.github/**),Write(.github/**),Edit(**/goldens/**),Write(**/goldens/**),Read(.git/**),Edit(.git/**),Write(.git/**)"
+            --disallowedTools "Read(//proc/**),Read(//sys/**),Read(//home/runner/work/_temp/**),Read(//home/runner/.*/**),Read(//etc/**),Edit(.github/**),Write(.github/**),Edit(**/goldens/**),Write(**/goldens/**),Edit(tests/perf/**),Write(tests/perf/**),Edit(tests/tt_metal/tt_metal/perf_microbenchmark/**),Write(tests/tt_metal/tt_metal/perf_microbenchmark/**),Edit(tests/tt_metal/tt_metal/jit_build/**),Write(tests/tt_metal/tt_metal/jit_build/**),Edit(tt_metal/tools/mem_bench/**),Write(tt_metal/tools/mem_bench/**),Read(.git/**),Edit(.git/**),Write(.git/**)"
             --max-turns 80
             --json-schema '{"type":"object","properties":{"decision":{"type":"string","enum":["fix","revert","no_fix"]},"title":{"type":"string"},"summary":{"type":"string"},"confidence":{"type":"string","enum":["low","medium","high"]},"test_plan":{"type":"string"}},"required":["decision","title","summary","confidence","test_plan"]}'
             --append-system-prompt-file ${{ github.workspace }}/.autofix-input/prompt.md
@@ -239,8 +241,12 @@ jobs:
           decision=$(jq -r .decision "$out/decision.json")
           if [ "$decision" = "revert" ]; then
             git reset -q --hard && git clean -fdq
-            git -c user.name=autofix -c user.email=autofix@invalid revert --no-commit "$CULPRIT" ||
-              { echo "::warning::the culprit does not revert cleanly on main"; git revert --abort || true; }
+            if ! git -c user.name=autofix -c user.email=autofix@invalid revert --no-commit "$CULPRIT"; then
+              echo "::warning::the culprit does not revert cleanly on main"
+              git revert --abort || true
+              jq '. + {revert_failed: true}' "$out/decision.json" > "$out/decision.tmp"
+              mv "$out/decision.tmp" "$out/decision.json"
+            fi
           fi
           git add -A
           git diff --cached --binary > "$out/fix.diff"
@@ -297,11 +303,11 @@ jobs:
             exit 0
           fi
           git apply --index "$POST_DIR/fix.diff"
-          forbidden='^(\.github/|\.gitmodules$|CODEOWNERS$|tests/perf/suites\.yaml$)|(^|/)(goldens/|\.claude/|CLAUDE(\.local)?\.md$|AGENTS\.md$)'
+          forbidden='^(\.github/|\.gitmodules$|CODEOWNERS$|tests/perf/|tests/tt_metal/tt_metal/(perf_microbenchmark|jit_build)/|tt_metal/tools/mem_bench/)|(^|/)(goldens/|\.claude/|CLAUDE(\.local)?\.md$|AGENTS\.md$)'
           bad=$(git diff --cached --no-renames --name-only | grep -E "$forbidden" || true)
           if [ -n "$bad" ]; then
             echo "::error::the diff touches paths the autofix may not change:"; echo "$bad"
-            echo "reason=it touches $(echo "$bad" | wc -l) protected path(s) (workflows, goldens or tolerances)" >> "$GITHUB_OUTPUT"
+            echo "reason=it touches $(echo "$bad" | wc -l) protected path(s) (workflows, goldens, tolerances, the perf harness or benchmarks)" >> "$GITHUB_OUTPUT"
             echo "changed=refused" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -334,6 +340,8 @@ jobs:
           summary=$(jq -r .summary "$POST_DIR/decision.json" | head -c 4000)
           if [ -n "${REASON:-}" ]; then
             head="The autofix agent drafted a change for ${CULPRIT}, but it was refused: ${REASON}."
+          elif [ "$(jq -r '.revert_failed // false' "$POST_DIR/decision.json")" = "true" ]; then
+            head="The autofix agent chose to revert ${CULPRIT}, but it does not revert cleanly on main."
           else
             head="The autofix agent found no fix for ${CULPRIT} ($(jq -r .decision "$POST_DIR/decision.json"))."
           fi

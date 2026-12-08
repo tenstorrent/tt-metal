@@ -84,6 +84,36 @@ def test_commit_range_is_last_good_to_first_bad_skipping_runs_without_results():
     assert watch.commit_range(KEY, ["a"], [(run(5), {KEY: evaluation({"a": "PASS"})})]) is None
 
 
+def test_classify_downloads_only_up_to_the_previous_run_with_results(monkeypatch):
+    class FakeGitHub:
+        def __init__(self, runs):
+            self.runs, self.downloaded = runs, []
+
+        def scheduled_runs(self, limit):
+            return self.runs
+
+        def records(self, run_id, cache):
+            self.downloaded.append(run_id)
+            return [] if run_id == 6 else [run_id]
+
+    monkeypatch.setattr(watch, "evaluate", lambda records, suites: {KEY: records} if records else {})
+    current = run(8)
+    gh = FakeGitHub(
+        [
+            run(9),  # newer than the run being classified
+            current,
+            watch.Run(7, "s", "cancelled", "2026-12-07T12:00:00Z", "u"),
+            watch.Run(17, "s", "startup_failure", "2026-12-07T00:00:00Z", "u"),
+            run(6),  # failed before uploading results
+            run(5),
+            run(4),
+        ]
+    )
+    previous_run, evaluations = watch.previous_with_results(gh, current, Path("unused"), None)
+    assert (previous_run.id, evaluations) == (5, {KEY: [5]})
+    assert gh.downloaded == [6, 5]
+
+
 def test_bisect_script_pins_harness_and_golden_and_selects_exact_cases():
     suite = watch.registry.load()["pgm_dispatch"]
     script = watch.bisect_script(suite, "wh_n300_perf", ["b/k:2", "a/k:1"], "f" * 40)

@@ -23,6 +23,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import statistics
 import subprocess
 import sys
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -360,7 +362,7 @@ class GitHub:
         return records
 
     def open_issues(self) -> list[dict]:
-        out = self.gh("issue", "list", "--repo", self.repo, "--label", ISSUE_LABEL, "--state", "open") and self.gh(
+        out = self.gh(
             "issue",
             "list",
             "--repo",
@@ -485,21 +487,26 @@ def write_outputs(**values: str) -> None:
 # ---------------------------------------------------------------- commands
 
 
-def history(gh: GitHub, run: Run, cache: Path, suites) -> list[tuple[Run, dict[Key, Evaluation]]]:
-    """``run`` and the scheduled runs before it that produced results, newest first."""
-    runs = [
-        r for r in gh.scheduled_runs(100) if r.id != run.id and parse_time(r.created_at) < parse_time(run.created_at)
-    ]
-    out = [(run, evaluate(gh.records(run.id, cache), suites))]
-    for r in runs:
-        if len(out) > BISECT_LOOKBACK_RUNS:
-            break
-        if r.conclusion in NO_RESULTS:
+def earlier_with_results(gh: GitHub, run: Run, cache: Path, suites) -> Iterator[tuple[Run, dict[Key, Evaluation]]]:
+    """Scheduled runs before ``run`` that produced results, newest first, downloaded one at a time."""
+    for r in gh.scheduled_runs(100):
+        if r.id == run.id or parse_time(r.created_at) >= parse_time(run.created_at) or r.conclusion in NO_RESULTS:
             continue
         evaluations = evaluate(gh.records(r.id, cache), suites)
         if evaluations:
-            out.append((r, evaluations))
+            yield r, evaluations
+
+
+def history(gh: GitHub, run: Run, cache: Path, suites) -> list[tuple[Run, dict[Key, Evaluation]]]:
+    """``run`` and the scheduled runs before it that produced results, newest first."""
+    out = [(run, evaluate(gh.records(run.id, cache), suites))]
+    out += itertools.islice(earlier_with_results(gh, run, cache, suites), BISECT_LOOKBACK_RUNS)
     return out
+
+
+def previous_with_results(gh: GitHub, run: Run, cache: Path, suites) -> tuple[Run, dict[Key, Evaluation]] | None:
+    """The newest scheduled run before ``run`` that produced results."""
+    return next(earlier_with_results(gh, run, cache, suites), None)
 
 
 def cmd_classify(args) -> int:
@@ -508,9 +515,7 @@ def cmd_classify(args) -> int:
     suites = registry.load()
     run = gh.run(args.run_id)
     current = evaluate(gh.records(run.id, cache), suites)
-    previous_run, previous = None, {}
-    for _, (r, evaluations) in zip(range(1), history(gh, run, cache, suites)[1:2]):
-        previous_run, previous = r, evaluations
+    previous_run, previous = previous_with_results(gh, run, cache, suites) or (None, {})
     skip = {e for e in args.skip_environments.split(",") if e}
     decision = {"run": dataclasses.asdict(run), "previous": previous_run and dataclasses.asdict(previous_run)}
     decision.update(decide(current, previous, skip))
@@ -543,7 +548,7 @@ def cmd_act(args) -> int:
     suites = registry.load()
     dry = args.dry_run
     actions = []
-    open_issues = {} if dry and not args.read_issues else {}
+    open_issues = {}
     try:
         for issue in gh.open_issues():
             for value in markers_in(issue["body"], "runtime-perf"):
@@ -651,7 +656,7 @@ def main(argv=None) -> int:
     p.add_argument("--decision", default="decision.json")
     p.add_argument("--cache", default="perf-artifacts")
     p.add_argument("--dry-run", action="store_true", help="only report what would be done")
-    p.set_defaults(func=cmd_act, read_issues=True)
+    p.set_defaults(func=cmd_act)
     p = sub.add_parser("health", help="alert when no scheduled run passed recently")
     p.add_argument("--hours", type=int, default=24)
     p.add_argument("--dry-run", action="store_true", help="do not post to Slack")
