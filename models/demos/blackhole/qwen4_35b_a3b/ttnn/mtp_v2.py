@@ -107,6 +107,16 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
     return lp
 
 
+def lane_shifts(shift, B: int, h: int) -> list[int]:
+    """The 32 per-lane rope shifts ``S`` of the full tile in the layout of ``lane_positions`` (user u: both rows at ``shift[u]``; dead lanes 0): image requests (D-329), ``QsaShard.set_rope_shift``."""
+    ls = [0] * ROWS
+    for pair in (0, 1):
+        for k, u in enumerate(users_of_pair(pair, B, h)):
+            for r in range(2):
+                ls[lane_row(pair, k, r)] = int(shift[u])
+    return ls
+
+
 # ---- WP5: dead rows that route like a live row -------------------------------------------------------------------------------------------------
 # The rows 2B..31 of the carrier are dead (their outputs are never read).  After the PLE injection they are EXACTLY zero (``keep_x`` + ``down`` only carry the live rows), so from layer 1
 # on every dead row has the same all-zero router input, whose top-k is a fixed set of ~7 experts in the id range 0..63: chip 0 works on ~6 more experts per layer than the others at
@@ -517,6 +527,7 @@ class MtpV2Model(Qwen4Model):
         None  # the host pos of the round being read: its verdict wait also reads ``pos_dev`` (identity check)
     )
     _pending = False  # a round ran and is not committed yet: ``commit`` is NOT idempotent (it rolls the GDN ring roles / flips ``sel``), see ``round`` / ``commit``
+    rope_shifts = None  # image requests (D-329): int64 [B] per-user rope shift S (None = text only: every table is the text path's, byte for byte), see ``set_rope_shifts``
 
     def __init__(self, *a, draft_factory=None, **kw):
         """``draft_factory(build, parts) -> MtpDraft`` (default ``MtpDraft``; a mesh passes ``mesh_slices.draft_factory(ms)`` so the draft layer has per-device slice weights)."""
@@ -608,9 +619,36 @@ class MtpV2Model(Qwen4Model):
         self.expert_log = log
         self.draft.moe_hook = None if log is None else log.record
 
+    def set_rope_shifts(self, shifts) -> None:
+        """Per-user rope shift ``S = -rope_delta >= 0`` of the batch's image requests (``vision.VisionPrompt.shift``; 0 for a text user); None / all zero = the text path.  The lane tables of the HOST feed
+        read their RoPE rows at ``P - S`` (``host_lanes`` / ``LaneTables``); the device-fed verdict advance has no per-user offset, so a generation with a shifted user runs the host path
+        (D-329 option B, ``_rope_shift_refusal``).  Call it at lane assignment, before the generation's first round; ``reset_state`` clears it.
+        """
+        B = self.B
+        sh = np.zeros(B, dtype=np.int64) if shifts is None else np.asarray(shifts, dtype=np.int64).reshape(-1)
+        if sh.shape != (B,) or (sh < 0).any():
+            raise ValueError(f"rope shifts must be {B} non-negative ints, got {np.asarray(shifts).tolist()}")
+        if sh.any() and self._va_active and self._va_seeded:
+            raise RuntimeError(
+                "rope shifts changed while a device-advanced generation is running (the lane tables are device-written)"
+            )
+        self.rope_shifts = sh.copy() if sh.any() else None
+        ls = None if self.rope_shifts is None else lane_shifts(self.rope_shifts, B, self.h)
+        for layer in [*self.layers, self.draft.layer]:
+            layer.set_rope_shift(ls)
+        self._drop_prefetch()  # worker-built tables carry the old shifts
+
+    def _rope_shift_refusal(self):
+        """The reason the verdict advance cannot serve this generation because of an image user (None = no shifted user): P2 reads the rope rows at ``pos_dev`` with no per-user offset."""
+        if self.rope_shifts is None:
+            return None
+        return "rope shift: an image request has S != 0 and the device-fed P2 tables have no per-user rope offset (D-329 option B: host path)"
+
     def reset_state(self):
         self._drop_prefetch()
         super().reset_state()
+        if self.rope_shifts is not None:
+            self.set_rope_shifts(None)
         self._pending = False
         self._va_seeded = False  # the device-held next-round feeds belong to the state that was just reset
         self.draft.reset()
@@ -737,7 +775,8 @@ class MtpV2Model(Qwen4Model):
     def _feed_key(self, x, d, pos) -> tuple:
         n = len(x)
         ctx = self.parts.ple_host.contexts[:n].tobytes() if self.uses_ple else b""
-        return (np.asarray(x).tobytes(), np.asarray(d).tobytes(), np.asarray(pos, dtype=np.int64).tobytes(), ctx)
+        key = (np.asarray(x).tobytes(), np.asarray(d).tobytes(), np.asarray(pos, dtype=np.int64).tobytes(), ctx)
+        return key if self.rope_shifts is None else key + (self.rope_shifts.tobytes(),)
 
     def prefetch_feeds(self, x: torch.Tensor, d: torch.Tensor, pos) -> None:
         """``QWEN4_V2_FEED_THREAD`` c2 / c3: start the worker jobs of the NEXT round ``round(x, d, pos)``.  Call it right after ``commit`` returned (the worker never runs while the commit
@@ -1040,6 +1079,8 @@ class MtpV2Model(Qwen4Model):
             why.append("a mutation-sanity knob is set (lane_mutation / feed_pairs / mutate_ring)")
         if not 1 <= self.B <= 16:
             why.append(f"B = {self.B} (1..16)")
+        if self._rope_shift_refusal():
+            why.append(self._rope_shift_refusal())
         if self.va_level >= 2:
             if self.pairs is None or self.v2.pd is None:
                 why.append("S2 needs the 1x4 ring with per-device QSA pairs")
@@ -1305,6 +1346,10 @@ class MtpV2Model(Qwen4Model):
             raise ValueError(f"{B} prompts of one length")
         if max(len(p) for p in prompts) + new_tokens + 2 > self.opts.context:
             raise ValueError("context too small")
+        if (
+            getattr(prefilled, "rope_shift", None) is not None
+        ):  # image users of the batch (``prefill_batch(vision=)``; its ``reset_state`` cleared the previous batch's shifts)
+            self.set_rope_shifts(prefilled.rope_shift)
         if prefilled is not None:
             x, d, pos, prefill_s = (
                 prefilled.x.clone(),
@@ -1324,6 +1369,13 @@ class MtpV2Model(Qwen4Model):
             if va_mod.strict():
                 raise ValueError("QWEN4_VERDICT_ADVANCE with a draft_hook (the hook's drafts are host values)")
             logger.warning("QWEN4_VERDICT_ADVANCE: draft_hook given, this generation runs the host path")
+            use_va = False
+        if (
+            use_va and self._rope_shift_refusal()
+        ):  # an image user: the device-fed P2 has no per-user rope offset (D-329 option B)
+            if va_mod.strict():
+                raise ValueError("QWEN4_VERDICT_ADVANCE: " + self._rope_shift_refusal())
+            logger.warning("QWEN4_VERDICT_ADVANCE: %s; this generation runs the host path", self._rope_shift_refusal())
             use_va = False
         self._va_active, self._va_seeded = use_va, False  # the first round of the generation is host-fed (the seed)
         try:

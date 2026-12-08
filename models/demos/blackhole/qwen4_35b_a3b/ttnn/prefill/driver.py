@@ -23,7 +23,7 @@ import os
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 
@@ -312,6 +312,7 @@ class ChunkInputs:
     chunk: Chunk
     tokens: np.ndarray  # int64 [n_pad]: the chunk's token ids, EOS in the pad
     ple_rows: np.ndarray | None  # int16 [n_pad, 2048] bf16 bits (zero in the pad) or None when the PLE host path is off
+    vision: Any = None  # ``vision.VisionPrompt`` of an image request (None = text: the code path before images existed): the backend adds its feature rows to the embedding and reads 3-D RoPE rows
 
 
 class Backend(Protocol):
@@ -378,19 +379,28 @@ class PrefillDriver:
         """Honoured between chunks (a chunk is the unit of work); the lane is aborted and freed."""
         self._cancel.add(request_id)
 
-    def _inputs(self, chunk: Chunk, prompt: np.ndarray, rows: np.ndarray | None) -> ChunkInputs:
+    def _inputs(self, chunk: Chunk, prompt: np.ndarray, rows: np.ndarray | None, vision=None) -> ChunkInputs:
         toks = np.full(chunk.n_pad, self.eos, dtype=np.int64)
         toks[: chunk.n_real] = prompt[chunk.start : chunk.end]
         if rows is not None:
             full = np.zeros((chunk.n_pad, rows.shape[1]), dtype=np.int16)
             full[: chunk.n_real] = rows
             rows = full
-        return ChunkInputs(chunk, toks, rows)
+        return ChunkInputs(chunk, toks, rows, vision) if vision is not None else ChunkInputs(chunk, toks, rows)
 
     def prefill_forward(
-        self, prompt_ids: Sequence[int], request_id: str, *, max_new_tokens: int = 0, user: int | None = None
+        self,
+        prompt_ids: Sequence[int],
+        request_id: str,
+        *,
+        max_new_tokens: int = 0,
+        user: int | None = None,
+        vision=None,
     ) -> PrefillResult:
+        """``vision`` = ``vision.VisionPrompt`` of an image request (its ``n`` must be the prompt length); the PLE rows are looked up on the RAW ids, placeholders included."""
         prompt = np.asarray(prompt_ids, dtype=np.int64)
+        if vision is not None and vision.n != prompt.size:
+            raise ValueError(f"vision prompt covers {vision.n} tokens, the prompt has {prompt.size}")
         self.slots.fit(prompt.size, max_new_tokens)
         plan = plan_chunks(prompt.size, self.chunk, self.slots.slot_rows)
         binding = self.slots.bind(request_id, user)
@@ -410,7 +420,7 @@ class PrefillDriver:
                         n = plan[c.index + 1]
                         nxt = self.ple.submit(prompt[n.start : n.end], tail)
                 t0 = time.perf_counter()
-                self.backend.run_chunk(binding, self._inputs(c, prompt, rows))
+                self.backend.run_chunk(binding, self._inputs(c, prompt, rows, vision))
                 self.hooks.sync()
                 timings[f"chunk{c.index}_s"] = time.perf_counter() - t0
             token, report = self.backend.finish(binding, prompt.size)

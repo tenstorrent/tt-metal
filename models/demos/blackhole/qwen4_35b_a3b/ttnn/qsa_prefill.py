@@ -264,9 +264,11 @@ class QsaPrefill:
         """Rows of the padded chunk: the SDPA chunk multiple once T reaches it, else the next tile."""
         return _ceil(t, self.sdpa_chunk) if t > self.sdpa_chunk else _ceil(t, TILE)
 
-    def prepare(self, p0: int, t: int, sparse_blocks: bool = False):
-        """Host tensors of one chunk (positions p0..p0+t-1), uploaded once and cached by (p0, t)."""
-        key = (p0, t)
+    def prepare(self, p0: int, t: int, sparse_blocks: bool = False, vision=None):
+        """Host tensors of one chunk (positions p0..p0+t-1), uploaded once and cached by (p0, t).  ``vision`` (``vision.VisionPrompt``, an image request): the RoPE rows are the 3-D rows of the prompt
+        tokens (``vision.rope_rows``: image tokens by (t, h, w), text after an image at index - S), cached per request under ``(p0, t, id(vision))`` and freed with it (``free_prepared(vision_only=True)``).
+        """
+        key = (p0, t) if vision is None else (p0, t, id(vision))
         if key in self._prep:
             return self._prep[key]
         s = self.s
@@ -279,10 +281,14 @@ class QsaPrefill:
         def up(x):
             return ttnn.from_torch(x.bfloat16(), **bf)
 
+        rows = (
+            (lambda idx: (self.cos[idx], self.sin[idx])) if vision is None else self._vision_rows(vision)
+        )  # (cos, sin) rows of prompt token indices
+        c, sn = rows(pos)
         prep = dict(
             tp=tp,
-            cos=up(self.cos[pos].reshape(1, 1, tp, -1)),
-            sin=up(self.sin[pos].reshape(1, 1, tp, -1)),
+            cos=up(c.reshape(1, 1, tp, -1)),
+            sin=up(sn.reshape(1, 1, tp, -1)),
         )
         m = p0 % s.ratio
         n = m + t  # raw index-key rows from the chunk's first open block start
@@ -291,14 +297,15 @@ class QsaPrefill:
         nbp = _ceil(max(nb, 1), TILE)
         starts = (b0 + torch.arange(nbp)) * s.ratio
         starts = starts.clamp(max=len(self.cos) - 1)
+        c, sn = rows(starts)
         prep.update(
             m=m,
             n=n,
             nb=nb,
             b0=b0,
             nbp=nbp,
-            cosb=up(self.cos[starts].reshape(1, 1, nbp, -1)),
-            sinb=up(self.sin[starts].reshape(1, 1, nbp, -1)),
+            cosb=up(c.reshape(1, 1, nbp, -1)),
+            sinb=up(sn.reshape(1, 1, nbp, -1)),
         )
         sparse_mode = self.sparse and p0 + t > DENSE_CTX
         if (
@@ -324,11 +331,12 @@ class QsaPrefill:
             r0 = p0 % TILE
             sq = _ceil(r0 + tp, TILE)
             pos_i = (p0 - r0 + torch.arange(sq)).clamp(max=len(self.cos) - 1)
+            c, sn = rows(pos_i)
             prep.update(
                 r0=r0,
                 sq=sq,
-                cos_i=up(self.cos[pos_i].reshape(1, 1, sq, -1)),
-                sin_i=up(self.sin[pos_i].reshape(1, 1, sq, -1)),
+                cos_i=up(c.reshape(1, 1, sq, -1)),
+                sin_i=up(sn.reshape(1, 1, sq, -1)),
                 lk=lk,
                 kvl=kvl,
                 cmb=up(cmb.reshape(1, 1, tp, lk)),
@@ -346,20 +354,26 @@ class QsaPrefill:
         self._prep[key] = prep
         return prep
 
+    def _vision_rows(self, vision):
+        from models.demos.blackhole.qwen4_35b_a3b import vision as vis
+
+        return lambda idx: vis.rope_rows(self.cos, self.sin, idx, vision)
+
     def kv_rows(self, p0: int, t: int) -> int:
         """History rows read back for the chunk's attention: through the last chunk row, rounded to the SDPA chunk (capped at the pool slot)."""
         return min(_ceil(p0 + t, self.sdpa_chunk), self.s.ctx)
 
-    def free_prepared(self):
-        """Free the lazily created per-(p0, t) tables and the per-key expander matrices (both are persistent device tensors created at the first use of a new chunk shape)."""
-        for p in self._prep.values():
-            for v in p.values():
+    def free_prepared(self, vision_only: bool = False):
+        """Free the lazily created per-(p0, t) tables and the per-key expander matrices (both are persistent device tensors created at the first use of a new chunk shape).
+        ``vision_only``: only the request-specific tables of an image request (key of length 3)."""
+        for key in [k for k in self._prep if not vision_only or len(k) == 3]:
+            for v in self._prep.pop(key).values():
                 if isinstance(v, ttnn.Tensor):
                     ttnn.deallocate(v)
-        self._prep.clear()
-        for v in self._expm.values():
-            ttnn.deallocate(v)
-        self._expm.clear()
+        if not vision_only:
+            for v in self._expm.values():
+                ttnn.deallocate(v)
+            self._expm.clear()
 
     def _mm(self, x, w, k, n):
         """[1,1,M,K] TILE x weight [K,N] -> [1,1,M,N] bf16 TILE DRAM."""
@@ -425,23 +439,24 @@ class QsaPrefill:
             if x is not None:
                 ttnn.deallocate(x)
 
-    def forward(self, x_dev, user: int, p0: int, t: int, sparse_ok: bool = False):
+    def forward(self, x_dev, user: int, p0: int, t: int, sparse_ok: bool = False, vision=None):
         """Prefill one chunk of ``t`` tokens (``x_dev`` = ``upload`` result) for pool slot ``user`` at positions p0..p0+t-1. Returns the layer output
-        ``[1,1,Tp,hidden]`` (rows >= t are padding). Writes kv / idx / ring of that slot only."""
+        ``[1,1,Tp,hidden]`` (rows >= t are padding). Writes kv / idx / ring of that slot only.  ``vision``: an image request (3-D RoPE rows, see ``prepare``).
+        """
         if p0 + t > DENSE_CTX and not (self.sparse or sparse_ok):
             raise NotImplementedError(
                 f"QsaPrefill dense regime only: context {p0 + t} > {DENSE_CTX} (top-512-block selection starts to drop tokens); "
                 "build QsaPrefill(sparse=True) for the indexer_score_dsa + topk + scatter-mask path (sparse_ok=True times the dense ops only)"
             )
-        for name, fn in self.steps(x_dev, user, p0, t):
+        for name, fn in self.steps(x_dev, user, p0, t, vision):
             fn()
         out = self.t.pop("out")
         self._free(*list(self.t))
         return out
 
-    def steps(self, x_dev, user: int, p0: int, t: int):
+    def steps(self, x_dev, user: int, p0: int, t: int, vision=None):
         s, T = self.s, self.t
-        pr = self.prepare(p0, t)
+        pr = self.prepare(p0, t, vision=vision)
         sparse_mode = "kvl" in pr
         tp, m, n, nb, b0, nbp = pr["tp"], pr["m"], pr["n"], pr["nb"], pr["b0"], pr["nbp"]
         rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT

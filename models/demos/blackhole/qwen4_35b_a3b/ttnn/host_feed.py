@@ -102,7 +102,7 @@ class LaneTables:
             dead[0, 0] = self.ctx - 1  # the one all-zero KV row
             self.fill_t = np.vstack([np.where(below, 0, SENT), dead]).astype(np.uint32)
 
-    def __call__(self, lane_pos) -> dict:
+    def __call__(self, lane_pos, rope_shift=None) -> dict:
         s, r0, nlive, ratio, ctx = self.s, self.r0, self.nlive, self.ratio, self.ctx
         lp = np.asarray([int(p) for p in lane_pos], dtype=np.int64)
         if lp.size != nlive:
@@ -120,8 +120,20 @@ class LaneTables:
         length = lp + 1
         cb = length // ratio  # complete blocks of every live lane
         if names & {"cos", "sin", "cosb32", "sinb32"}:
-            Pt = torch.from_numpy(P)
-            Pb = torch.from_numpy((P // ratio) * ratio)
+            Pr, Pbr = (
+                P,
+                (P // ratio) * ratio,
+            )  # the rows the RoPE tables are read at (``rope_shift``: image requests, rows of P - S / block start - S; None = the text path)
+            if rope_shift is not None:
+                S = np.zeros(TILE, dtype=np.int64)
+                S[r0 : r0 + nlive] = [int(v) for v in rope_shift]
+                Pr, Pbr = P - S, Pbr - S
+                if (S < 0).any() or (Pbr < 0).any():
+                    raise ValueError(
+                        f"rope shift must be 0 <= S <= block start of the lane position: S {S[r0 : r0 + nlive].tolist()}, lanes {lp.tolist()}"
+                    )
+            Pt = torch.from_numpy(Pr)
+            Pb = torch.from_numpy(Pbr)
             if "cos" in names:
                 out["cos"] = (self.cos16[Pt].reshape(1, 1, TILE, -1).contiguous(), bf, ttnn.TILE_LAYOUT)
             if "sin" in names:

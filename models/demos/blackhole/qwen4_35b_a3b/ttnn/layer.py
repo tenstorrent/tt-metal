@@ -781,6 +781,18 @@ class FileDense(qs.Dense):
         self.k, self.n, self.w, self.act_mc, self.pc, self.ckc = lin.k, lin.n, lin.w, lin.act_mc, lin.pc, lin.ckc
 
 
+def _shift_kw(shift, start: int, n: int) -> dict:
+    """``rope_shift`` keyword of the table builders for the lanes ``start .. start + n`` of the tile (``shift`` None = the text path: empty)."""
+    return {} if shift is None else {"rope_shift": shift[start : start + n]}
+
+
+def _no_shift(shift, what: str) -> None:
+    if shift is not None:
+        raise NotImplementedError(
+            f"{what}: per-user rope shifts (image requests) are fed by the V2 lane path (set_lane_pos) only"
+        )
+
+
 class QsaShard:
     """One chip-slice of the QSA mixer: chip = (pair p, kv head h) = (chip // 2, chip % 2) serves the 16 users of rows 16p..16p+15 with
     kv head h and its 8 q heads (the 4-head indexer is replicated); every other row of its partial is exactly zero, so the sum of the 4
@@ -920,8 +932,15 @@ class QsaShard:
         """``shift`` = ``mtp_rows.RowShift``; ``inp2`` = the dict of the pass-2 step inputs (position + 1), shared by the layers of this chip."""
         self.shift, self.chain.inp2 = shift, inp2
 
+    rope_shift = None  # image requests (D-329): None = the text path; else a list of 32 per-tile-row shifts S in ``lane_pos`` layout (``mtp_v2.lane_shifts``), set by ``set_rope_shift``
+
+    def set_rope_shift(self, lane_shift) -> None:
+        """RoPE rows of the lane tables are read at ``P - S`` (and the block start ``- S``); None (or all zero) = the text path, byte for byte.  Only the per-lane V2 feed (``set_lane_pos``) carries it."""
+        self.rope_shift = None if lane_shift is None or not any(lane_shift) else [int(v) for v in lane_shift]
+
     def set_pos2(self, pos: int, cos, sin):
         """Pass-2 inputs: the d rows (moved to lanes 0..B-1) sit at position ``pos + 1``."""
+        _no_shift(getattr(self, "rope_shift", None), "set_pos2")
         saved, self.chain.inp = self.chain.inp, self.chain.inp2
         try:
             self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live).host(pos + 1))
@@ -967,6 +986,7 @@ class QsaShard:
 
     def set_pos(self, pos: int, cos, sin):
         """Refresh the position-dependent device inputs in place (outside a trace). Every user at ``pos`` (MTP: row 0 at ``pos``, row 1 at ``pos + 1``)."""
+        _no_shift(getattr(self, "rope_shift", None), "set_pos")
         self.chain.set_inputs(qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu).host(pos))
 
     def set_lane_pos(self, lane_pos, cos, sin, pd=None, pairs=None, hosts=None):
@@ -983,7 +1003,7 @@ class QsaShard:
             lp = lane_pos[self.global_row0 : self.global_row0 + n]
             si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
             self.chain.set_inputs(
-                self._lane_tables(si, cos)(lp)
+                self._lane_tables(si, cos)(lp, **_shift_kw(getattr(self, "rope_shift", None), self.global_row0, n))
             )  # WP7a: after the first feed only the tables the chain reads
             self._tables_created = True
             return
@@ -999,7 +1019,13 @@ class QsaShard:
         n = self.live * self.rpu
         si = qs.StepInputs(self.shape, self.row0, cos, sin, self.live, self.rpu)
         build = self._lane_tables(si, cos)
-        by_pair = {p: build(lane_pos[self.block * p : self.block * p + n]) for p in set(pairs)}
+        by_pair = {
+            p: build(
+                lane_pos[self.block * p : self.block * p + n],
+                **_shift_kw(getattr(self, "rope_shift", None), self.block * p, n),
+            )
+            for p in set(pairs)
+        }
         return [by_pair[p] for p in pairs]
 
     def lane_pos_hosts(self, lane_pos, cos, sin, pairs):
@@ -1073,6 +1099,7 @@ class QsaShard:
     def set_lane_pos_pass(self, i: int, lane_pos, cos, sin):
         """Pass ``i`` (1-based extra pass): ``lane_pos`` = the PASS-1 lane positions of ``set_lane_pos``, the lanes run at position + ``i``; written into the pass dict (every tensor of it)."""
         n = self.live * self.rpu
+        _no_shift(getattr(self, "rope_shift", None), "set_lane_pos_pass")
         lp = [int(x) for x in lane_pos[self.global_row0 : self.global_row0 + n]]
         if self.perm_in is not None:
             raise NotImplementedError(

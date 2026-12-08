@@ -60,6 +60,9 @@ class Prefilled:
     prefill_s: float = 0.0
     policy: dict = field(default_factory=dict)
     fell_back: bool = False
+    rope_shift: Any = (
+        None  # V2 + media: per-user mRoPE shift S = -rope_delta (int64 [B], >= 0); None = every lane is plain text
+    )
 
 
 def _sync(io) -> None:
@@ -86,13 +89,33 @@ def prefill_batch(
     strict: bool | None = None,
     rec=None,
     rid: str = "b",
+    vision=None,
 ) -> Prefilled:
-    """Prefill ``prompts`` (one per lane, lane u = prompts[u]) into ``model``'s decode state; see the module doc.  ``requested``: plain only, a hand-off position <= min(len); ``floor_``: the n floor (default ``floor()``)."""
+    """Prefill ``prompts`` (one per lane, lane u = prompts[u]) into ``model``'s decode state; see the module doc.  ``requested``: plain only, a hand-off position <= min(len); ``floor_``: the n floor (default ``floor()``).
+    ``vision``: per-lane ``vision.VisionPrompt | None`` (a request that carries media).  Image lanes need V2 (the plain lockstep decode shares ONE RoPE row) and the SP4 driver, never fall back to the old feed
+    (it has no feature injection), and hand their shift S to the model (``set_rope_shifts``) + ``Prefilled.rope_shift``; ``vision`` None / all None = the text path, unchanged.
+    """
     rec = rec or (lambda **kw: None)
     v2 = hasattr(model, "feed_prompts")
     lens = [len(x) for x in prompts]
     if not lens or min(lens) == 0:
         raise ValueError("empty prompt")
+    if vision is not None and all(v is None for v in vision):
+        vision = None
+    if vision is not None:
+        if len(vision) != len(prompts):
+            raise ValueError(f"vision: {len(vision)} entries for {len(prompts)} prompts")
+        if not v2:
+            raise ValueError(
+                "vision: image requests need the V2 (per-user position) model; plain lockstep decode shares one RoPE row"
+            )
+        if driver is None or mode(mode_) == "decode":
+            raise ValueError(
+                f"vision: image requests need the SP4 prefill ({PREFILL_ENV}=sp4|auto and the driver); the old prompt feed cannot inject features"
+            )
+        bad = [u for u, v in enumerate(vision) if v is not None and v.n != lens[u]]
+        if bad:
+            raise ValueError(f"vision: lanes {bad} carry vision tensors of another length than their prompt")
     t0 = time.perf_counter()
     m = mode(mode_)
     if m == "decode":
@@ -102,6 +125,9 @@ def prefill_batch(
     if driver is None:
         raise ValueError(f"{PREFILL_ENV}=sp4 needs the SP4 driver (entry.attach)")
     p, policy = lockstep.choose_p(lens, None if v2 else requested, floor(m, len(prompts)) if floor_ is None else floor_)
+    if vision is not None and not p:  # image lanes: SP4 whatever the length (auto's floor is a TTFT heuristic)
+        p, policy = lockstep.choose_p(lens, None, 0)
+        policy["reason"] += " (image lanes: no decode-feed route)"
     if not p and v2 and len(set(lens)) > 1:  # the old V2 feed needs ONE length: SP4 (per-user n) is the only route
         p, policy = lockstep.choose_p(lens, None, 0)
         policy["reason"] += " (V2 mixed lengths: no decode-feed route)"
@@ -116,7 +142,12 @@ def prefill_batch(
     tags = [f"{rid}{u}" for u in range(len(prompts))]
     try:
         first = [
-            driver.prefill_forward(list(x) if v2 else list(x[:p]), tags[u], user=u).first_token
+            driver.prefill_forward(
+                list(x) if v2 else list(x[:p]),
+                tags[u],
+                user=u,
+                **({"vision": vision[u]} if vision and vision[u] is not None else {}),
+            ).first_token
             for u, x in enumerate(prompts)
         ]
         _sync(io)
@@ -129,8 +160,8 @@ def prefill_batch(
         )
         for r in list(driver.slots.bound.values()):
             driver.release(r)
-        if strict if strict is not None else os.environ.get(STRICT_ENV) == "1":
-            raise
+        if vision is not None or (strict if strict is not None else os.environ.get(STRICT_ENV) == "1"):
+            raise  # image lanes never fall back: the old feed would silently drop the image
         model.reset_state()
         _sync(io)
         return _old_feed(model, prompts, v2, t0, policy, fell_back=True)
@@ -140,6 +171,11 @@ def prefill_batch(
         return Prefilled("sp4", p=p, first=first, prefill_s=s, policy=policy)
     import torch
 
+    shifts = None
+    if vision is not None:
+        shifts = np.asarray([0 if v is None else v.shift for v in vision], dtype=np.int64)
+        model.set_rope_shifts(shifts)  # after the prefills (reset_state above cleared the previous batch's)
+        rec(ev="rope_shift", shifts=shifts.tolist())
     return Prefilled(
         "sp4",
         p=p,
@@ -149,6 +185,7 @@ def prefill_batch(
         pos=np.asarray(lens, dtype=np.int64),
         prefill_s=s,
         policy=policy,
+        rope_shift=shifts,
     )
 
 
