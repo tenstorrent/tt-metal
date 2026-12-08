@@ -5,7 +5,7 @@
 R=/home/smarton/fasth3/data/t1488/RESULT.txt
 ROOT=/home/smarton/fasth3/tt-metal
 R15=/home/smarton/fasth3/data/t1488/RESULT15.txt
-WAIT="t1488: waits on the Flash port on origin/ltx-rt, on GitHub from blx04 and on a VBench scoring route"
+WAIT="t1488: waits on the Flash port on origin/ltx-rt and on GitHub from blx04"
 done_() { [ "$(tail -1 "$R" 2>/dev/null)" = "CHAIN1488 DONE" ] && grep -q "^CHAIN (head bd5a77207f8c" "$R"; }
 if ! done_; then
   pid=$(cat "$ROOT/tt-project/t1488/chain1488.pid" 2>/dev/null)
