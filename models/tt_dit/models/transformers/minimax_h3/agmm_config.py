@@ -292,6 +292,9 @@ def agmm_kwargs(
     return pins[length_class(rows).name]._asdict()
 
 
+TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
+
+
 def agmm_block_size(k: int, n: int, m: int) -> tuple[int, int, int] | None:
     """Block sizes for an all-gather matmul of this `(K, N)` at sequence length `M`, or None to let
     the generic path decide. Uses the largest swept `per_core_M` that divides the runtime one.
@@ -301,4 +304,11 @@ def agmm_block_size(k: int, n: int, m: int) -> tuple[int, int, int] | None:
     divisors = [pcm for pcm in swept if per_core_m % pcm == 0]
     if not divisors:
         return None
-    return AGMM_BLOCK_SIZES[(k, n, max(divisors))]
+    best = max(divisors)
+    # A per-core count past the swept ones whose only swept divisors are 1 and 2 (13, 26, ...) lands on the
+    # blocking swept for a one- or two-tile walk, M_block 2: at 9728 rows per device (26 a core) a bucketed forward
+    # took 2.40 s against 2.19 s with the dynamic path's long pins (T1474). MINIMAX_H3_AGMM_TABLE_FLOOR=1 gives
+    # such a count the largest swept one's blocking instead; off by default, so no served length changes.
+    if best <= 2 < per_core_m and os.environ.get(TABLE_FLOOR_FLAG) == "1":
+        best = max(swept)
+    return AGMM_BLOCK_SIZES[(k, n, best)]

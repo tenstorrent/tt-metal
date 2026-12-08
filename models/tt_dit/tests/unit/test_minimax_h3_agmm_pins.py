@@ -9,7 +9,13 @@ from __future__ import annotations
 import pytest
 
 import ttnn
-from models.tt_dit.models.transformers.minimax_h3.agmm_config import AgmmMode, agmm_pins
+from models.tt_dit.models.transformers.minimax_h3.agmm_config import (
+    AGMM_BLOCK_SIZES,
+    TABLE_FLOOR_FLAG,
+    AgmmMode,
+    agmm_block_size,
+    agmm_pins,
+)
 
 MODE_FLAG = "MINIMAX_H3_AGMM_MODE"
 BLACKHOLE, WORMHOLE = ttnn.CoreCoord(12, 10), ttnn.CoreCoord(8, 9)
@@ -84,3 +90,22 @@ def test_bucketed_path_elsewhere_keeps_the_table(grid, mode):
     """Only pins marked `bucketed` reach the bucketed path: none of Wormhole's, and none on an unpinned grid."""
     for layer in (TO_QKV, FF1, TO_OUT):
         assert _pins(layer, grid=grid, mode=mode, dynamic_length=False) is None
+
+
+@pytest.mark.parametrize(
+    "layer, rows, small",
+    [(TO_QKV, 9728, 2), (FF1, 9728, 2), (TO_OUT, 9728, 2), (TO_OUT, 4864, 1)],
+)
+def test_table_floor_lifts_a_count_with_only_small_divisors(monkeypatch, layer, rows, small):
+    """26 and 13 M-tiles a core divide by no swept count above 2: the table hands them an M_block of 2 unless the
+    floor flag is on, which gives the largest swept count's blocking."""
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    assert agmm_block_size(*layer, rows) == AGMM_BLOCK_SIZES[(*layer, small)]
+    monkeypatch.setenv(TABLE_FLOOR_FLAG, "1")
+    assert agmm_block_size(*layer, rows) == AGMM_BLOCK_SIZES[(*layer, 12)]
+
+
+@pytest.mark.parametrize("rows, per_core", [(9216, 12), (9472, 5), (9600, 5), (10336, 9), (64, 1), (640, 2)])
+def test_table_floor_leaves_the_other_counts(monkeypatch, rows, per_core):
+    monkeypatch.setenv(TABLE_FLOOR_FLAG, "1")
+    assert agmm_block_size(*TO_QKV, rows) == AGMM_BLOCK_SIZES[(*TO_QKV, per_core)]
