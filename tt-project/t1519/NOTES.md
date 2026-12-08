@@ -135,7 +135,7 @@ scoring exit 75: wait on `tt-project/harness/bin/fasth3-score-bean up`, rerun th
 `X/pairs/pan-s42.mp4`, `pan-s43.mp4`, `pan-s44.mp4`, the `diff-s<seed>.mp4` videos and `X/crops/`; write the
 verdict line here; remove `/home/smarton/fasth3/data/t1519` and close ledger entry 8213; result.json.
 
-## Luma control, seed 44 (11:24 EST 12-08)
+## Luma control, seed 44 (11:22 EST 12-08)
 
 `lumactl1519.sh 44` (detached as lumactl1519a, rc 0; rows in `X/control/bgstab-luma.jsonl`): the same stability
 tool on each export's luma plane alone (chroma set to 128, lossless).
