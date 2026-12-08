@@ -850,7 +850,7 @@ TTML uses a **unified mesh API** where a single process manages all devices on a
 **Example: Single Device Optimization**
 
 ```python
-# Single device (N150/N300)
+# Single device (P100/P150)
 device_config:
   mesh_shape: [1, 1]  # Single device
   enable_ddp: false
@@ -947,8 +947,8 @@ multihost_config:
 ```
 
 **Device Mesh Shapes:**
-- **Single device**: `[1, 1]` (N150, P150) - 1 process, 1 device
-- **Dual device**: `[1, 2]` (N300, P300) - 1 process, 2 devices
+- **Single device**: `[1, 1]` (P100, P150) - 1 process, 1 device
+- **Dual device**: `[1, 2]` (P300) - 1 process, 2 devices
 - **LoudBox**: `[1, 8]` (8 devices) - 1 process, 8 devices
 - **Galaxy**: `[1, 32]` (32 devices) - 1 process, 32 devices
 - **Multi-host**: Multiple processes (1 per host), each managing its own device mesh

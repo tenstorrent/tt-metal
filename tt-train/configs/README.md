@@ -110,8 +110,8 @@ Device mesh and distributed training configuration.
 - For SP: the sequence length must be divisible by (TP devices * 32)
 
 ### Device Mesh Shapes
-- Single-device (N150, P150): [1, 1]
-- Dual-device (N300, P300): [1, 2]
+- Single-device (P100, P150): [1, 1]
+- Dual-device (P300): [1, 2]
 - LoudBox: [1, 8]
 - Single Galaxy: [1, 32]
 
