@@ -258,11 +258,11 @@
     }
 
     run_section --timeout 20 "Per-mesh heterogeneous-config sanity" heterogeneous_sanity
-    run_section --timeout 15 "MPI teardown tests" mpi_teardown
+    run_section --timeout 12 "MPI teardown tests" mpi_teardown
     finish_sections
   skus:
     bh_sc4:
-      timeout: 35  # 2 sections: 20 + 15 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
+      timeout: 32  # 2 sections: 20 + 12 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar (heterogeneous); teardown: U08RRAU5E15 Ridvan Song
   team: scaleout
   budget_type: e2e
