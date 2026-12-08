@@ -34,7 +34,7 @@ NAMES = {"S": "S as served (3+1)", "T": "T text names the end shot (3+1)", "R": 
 def frames_of(path, first, width, height):
     """Frames first..242 of the clip as rgb24 at width x height."""
     cmd = ["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"select=gte(n\\,{first}),scale={width}:{height}"]
-    cmd += ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    cmd += ["-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     raw = subprocess.run(cmd, capture_output=True, check=True).stdout
     out = np.frombuffer(raw, np.uint8).reshape(-1, height, width, 3)
     assert out.shape[0] == FRAMES - first, f"{path}: {out.shape[0]} frames from {first}, {FRAMES - first} expected"

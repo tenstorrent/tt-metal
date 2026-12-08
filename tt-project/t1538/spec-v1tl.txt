@@ -1,0 +1,7 @@
+ID=t1538-v1tl
+TASK=t1538
+CONFIG=t1538-v1tl
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1538
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1538/run1538.sh v1tl 570 T,R,S
