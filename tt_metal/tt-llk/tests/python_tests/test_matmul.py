@@ -40,6 +40,7 @@ from helpers.test_variant_parameters import (
     MATH_FIDELITY,
     MATMUL_DYN_SWITCH,
     MATMUL_PHASE_ELIDE,
+    MATMUL_ROW_END_FOLD,
     MATMUL_ROW_MOP,
     NUM_FACES,
     PERF_RUN_TYPE,
@@ -176,6 +177,7 @@ def test_matmul(
             THROTTLE_LEVEL(),
             *([MATMUL_ROW_MOP()] if row_mop else []),
             *([MATMUL_DYN_SWITCH()] if dyn_switch else []),
+            *MATMUL_ROW_END_FOLD.for_block(matmul_dims.ct_dim, matmul_dims.rt_dim),
         ],
         runtimes=[
             NUM_FACES(),
