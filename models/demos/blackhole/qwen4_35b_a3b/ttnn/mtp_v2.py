@@ -66,6 +66,13 @@ def _upload(t: torch.Tensor, buf):
     )
 
 
+def ple_tap_mem():
+    """``QWEN4_PLE_TAP_L1=1`` (env unset = DRAM, the WP2b form; ``model.apply_lever_defaults`` sets it for the V2 ring round at k = 1, B = 4 | 8 | 16, D-310; ``=0`` opts out): the 4.7 MB ``multiply`` output of ``PleLaneRing.tap`` ([9,4,32,2048] bf16, ~43 KB per L1 bank on 110 banks, freed right after the
+    ``sum``) goes to L1 instead of DRAM (D-301 / D-302 unit U1).  Read once per ``PleLaneRing`` construction (an eager pass and a capture of a stage must agree); the ``sum`` output stays in DRAM.
+    """
+    return ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_PLE_TAP_L1") == "1" else DRAM
+
+
 def users_of_pair(pair: int, B: int, h: int) -> list[int]:
     """Users served by QSA ``pair``: ``[pair * h, min((pair + 1) * h, B))``."""
     return list(range(pair * h, min((pair + 1) * h, B)))
@@ -333,8 +340,11 @@ class V2Ctx:
 class PleLaneRing:
     """The PLE conv ring with a per-lane slot: ``ring`` [9,4,32,2048], taps gathered by one-hot masks, writes by the commit (``PleDevice.lane_hook``)."""
 
+    tap_mem = DRAM  # the k = 1 constructor below reads ``QWEN4_PLE_TAP_L1``; ``PleLaneRingK`` (k >= 2, not measured) does not call it and stays in DRAM
+
     def __init__(self, mesh, B: int):
         self.mesh, self.B = mesh, B
+        self.tap_mem = ple_tap_mem()
         z = lambda s: _dev(mesh, torch.zeros(s))  # noqa: E731
         self.ring = z((SLOTS, STREAMS, ROWS, HIDDEN))
         self.stash_buf = [z((1, STREAMS, ROWS, HIDDEN)) for _ in range(2)]
@@ -383,7 +393,7 @@ class PleLaneRing:
 
     # ---- PleDevice hooks
     def tap(self, j: int):
-        prod = ttnn.multiply(self.ring, self.tap_masks[self.call][j], memory_config=DRAM)
+        prod = ttnn.multiply(self.ring, self.tap_masks[self.call][j], memory_config=self.tap_mem)
         g = ttnn.sum(prod, dim=0, keepdim=True, memory_config=DRAM)
         ttnn.deallocate(prod)
         self._tmp.append(g)
@@ -561,6 +571,7 @@ class MtpV2Model(Qwen4Model):
         if self.uses_ple:
             self.ple_rows2 = self.parts.alloc_ple_rows()
             self.ple_lane = PleLaneRing(self.mesh, B)
+            phase("ple_tap_mem", mem="L1" if self.ple_lane.tap_mem == ttnn.L1_MEMORY_CONFIG else "DRAM")
             self.parts.ple.lane_hook = self.ple_lane
         self._cm = None  # the commit trace
         self._override = None  # prefill rounds (eager): (lane u tokens, lane B + u tokens | None) for the MTP token row

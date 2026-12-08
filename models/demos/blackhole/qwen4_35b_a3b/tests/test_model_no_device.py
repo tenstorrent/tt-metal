@@ -904,6 +904,7 @@ def _clear_levers(monkeypatch):
         *(n for n, _ in M.STACK_LEVERS),
         M.QSA_LL_LEVER[0],
         M.F1_LEVER[0],
+        M.U1_LEVER[0],
     ):
         monkeypatch.delenv(k, raising=False)
 
@@ -1281,3 +1282,89 @@ def test_f1_fill_unroll_default_is_b4_b8_v2_ring_k1_only(monkeypatch, capsys):
     M.apply_lever_defaults(4, v2=True, ring=True)
     out = capsys.readouterr().out
     assert name not in out.split("[")[0] and "D-292/D-294" not in out  # opted out: no F1 claim in the line
+
+
+def test_u1_ple_tap_l1_default_is_b4_b8_b16_v2_ring_k1_only(monkeypatch, capsys):
+    """D-310: U1 (``QWEN4_PLE_TAP_L1``, the PLE tap product in L1, placement only) is ON by default for B = 4, 8 and 16 in the V2 ring round at k = 1 (the U1 window's PASS cells at B = 4 / 16, B = 8 bracketed) and nowhere else: B = 1 / 2 / 5 / 12 / 32,
+    the slice mode (no ring), plain decode and k = 2 | 3 keep DRAM; an explicit value (0 included) always wins; the startup line shows U1 and the reason; ``ModelOptions.best()`` (the demo / server path) sets it the same way.
+    """
+    name = M.U1_LEVER[0]
+    assert M.U1_LEVER == ("QWEN4_PLE_TAP_L1", "1") and M.U1_LIVE == (4, 8, 16)
+    assert name not in [n for n, _ in M.LEVER_DEFAULTS]  # not part of the base set: opt-in elsewhere
+    for live in (4, 8, 16):
+        _clear_levers(monkeypatch)
+        on = M.apply_lever_defaults(live, v2=True, ring=True)
+        assert os.environ[name] == "1" and f"{name}=1" in on, live
+    for kw in (
+        dict(live=1, v2=True, ring=True),  # B = 2 stays OFF too (D1 refused, D2 measured report-only)
+        dict(live=2, v2=True, ring=True),
+        dict(live=5, v2=True, ring=True),
+        dict(live=12, v2=True, ring=True),
+        dict(live=32, v2=True, ring=True),
+        dict(live=4, v2=True, ring=False),  # slice mode
+        dict(live=8, v2=True, ring=False),
+        dict(live=16, v2=True, ring=False),
+        dict(live=4, v2=False, ring=True),  # plain decode
+        dict(live=16, v2=False, ring=True),
+        dict(live=4, v2=False, ring=False),
+    ):
+        _clear_levers(monkeypatch)
+        on = M.apply_lever_defaults(**kw)
+        assert name not in os.environ and not any(o.startswith(name) for o in on), kw
+    for live in (4, 8, 16):
+        for k in ("2", "3"):  # PleLaneRingK (k >= 2) never reads the flag, and the k >= 2 rounds were never measured
+            _clear_levers(monkeypatch)
+            monkeypatch.setenv("QWEN4_MTP_K", k)
+            M.apply_lever_defaults(live, v2=True, ring=True)
+            assert name not in os.environ, (live, k)
+    for live in (4, 8, 16):  # the reverse switch (an explicit 0 wins) and an explicit 1 elsewhere
+        _clear_levers(monkeypatch)
+        monkeypatch.setenv(name, "0")
+        on = M.apply_lever_defaults(live, v2=True, ring=True)
+        assert os.environ[name] == "0" and not any(o.startswith(name) for o in on)
+    for kw in (dict(live=2, v2=True, ring=True), dict(live=4, v2=False, ring=False), dict(live=32)):
+        _clear_levers(monkeypatch)
+        monkeypatch.setenv(name, "1")
+        on = M.apply_lever_defaults(**kw)
+        assert os.environ[name] == "1" and f"{name}=1" in on, kw
+    # through best(): the demo / server path (ModelOptions.best(ring_devices > 1, mtp_lanes))
+    for live, ring_devices, want in (
+        (4, 4, "1"),
+        (8, 4, "1"),
+        (16, 4, "1"),
+        (2, 4, None),
+        (4, 1, None),
+        (4, None, None),
+    ):
+        _clear_levers(monkeypatch)
+        M.ModelOptions.best(live=live, mtp_lanes=True, ring_devices=ring_devices)
+        assert os.environ.get(name) == want, (live, ring_devices)
+    # F1 and U1 are independent defaults: B = 16 has U1 but not F1, B = 4 / 8 have both
+    for live, f1 in ((4, True), (8, True), (16, False)):
+        _clear_levers(monkeypatch)
+        on = M.apply_lever_defaults(live, v2=True, ring=True)
+        assert (f"{M.F1_LEVER[0]}=1" in on) == f1 and f"{name}=1" in on, live
+    # the startup line shows U1 and the reason (once per configuration)
+    for live in (4, 8, 16):
+        _clear_levers(monkeypatch)
+        capsys.readouterr()
+        M._PRINTED.clear()
+        M.apply_lever_defaults(live, v2=True, ring=True)
+        out = capsys.readouterr().out
+        assert (
+            out.startswith(f"levers on (B={live}")
+            and f"{name}=1" in out.split("[")[0]
+            and "D-310" in out
+            and f"{name}=0" in out
+        ), out
+        M.apply_lever_defaults(live, v2=True, ring=True)
+        assert capsys.readouterr().out == ""
+    _clear_levers(monkeypatch)
+    M.apply_lever_defaults(2, v2=True, ring=True)
+    out = capsys.readouterr().out
+    assert name not in out.split("[")[0] and "D-310" not in out
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv(name, "0")
+    M.apply_lever_defaults(4, v2=True, ring=True)
+    out = capsys.readouterr().out
+    assert name not in out.split("[")[0] and "D-310" not in out  # opted out: no U1 claim in the line

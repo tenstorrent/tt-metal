@@ -112,13 +112,23 @@ F1_NOTE = (
     "  [D-292/D-294: F1 (gdn_step reader fill unroll x16, bit-identical) is ON by default at B = 4 / 8 in the V2 ring round; "
     "QWEN4_GDN_FILL_UNROLL=0 turns it off, B = 16 / plain decode / slice mode / k >= 2 keep it opt-in]"
 )
+# D-310: U1 (``QWEN4_PLE_TAP_L1``: the 4.7 MB ``multiply`` output of ``PleLaneRing.tap`` in L1 instead of DRAM; placement only, no value changes) is ON by default for B = 4, 8 and 16 in the V2 ring round at k = 1.  Evidence: the D-310
+# U1 window (B = 4 and 16, both ABBA pairs): P-trace -95.1 / -95.2 us (B = 4) and -96.1 / -96.2 us (B = 16), tokens bit-equal ON vs OFF, G tracker max_buffers 5, no L1 buffer allocated after a capture, canary margins 231,424 B
+# (B <= 8, GDN CB end 642,048 B) / 165,888 B (B = 16, GDN CB end 707,584 B); B = 8 is bracketed by the two PASS cells (the mechanism and the 43,008 B transient per bank are flat in B, the margin at B = 8 equals B = 4's).  B = 2, plain decode,
+# the slice mode (no ring), every other B and k = 2 | 3 (``PleLaneRingK`` never reads the flag) stay as before.  The reverse switch is ``QWEN4_PLE_TAP_L1=0`` (an explicit value, 0 included, always wins).
+U1_LEVER = ("QWEN4_PLE_TAP_L1", "1")
+U1_LIVE = (4, 8, 16)
+U1_NOTE = (
+    "  [D-310: U1 (PleLaneRing.tap product in L1, placement only) is ON by default at B = 4 / 8 / 16 in the V2 ring round at k = 1; "
+    "QWEN4_PLE_TAP_L1=0 turns it off, B = 2 / plain decode / slice mode / k >= 2 keep DRAM]"
+)
 _PRINTED: set = set()
 
 
 def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool = False) -> tuple:
     """``os.environ.setdefault`` of ``LEVER_DEFAULTS`` (an explicit value, 0 included, always wins), plus ``HC_LEVERS`` when the live batch ``live`` (default env ``QWEN4_B``, else 32) is <= 16 and
     ``QWEN4_GDN_DEPTH_IN_ITEMS`` is on (R in L1 needs the freed state-in CBs).  ``v2`` (the MTP V2 round: the demo's ``--mtp`` ring, ``best(mtp_lanes=True)``) also sets ``QWEN4_QSA_LIVE_LANES`` for 2 <= B <= 16 at k = 1 (D-245).  Skipped: the k = 1 levers when ``QWEN4_MTP_K`` is 2 | 3, ``QWEN4_GDN_TAPS_PACKED`` when the p3 preset is off
-    (``QWEN4_GDN_P3=0``: packed taps need it).  ``v2`` + ``ring`` (the demo's ``--mtp --ring`` / ``ModelOptions(ring_devices > 1)``) at B = 4, k = 1 also set ``STACK_LEVERS`` (K-split X = 50 + the K2a stream, D-274), and ``v2`` + ``ring`` at B = 4 | 8, k = 1 set ``F1_LEVER`` (the gdn_step fill unroll, D-292 / D-294; ``QWEN4_GDN_FILL_UNROLL=0`` opts out).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
+    (``QWEN4_GDN_P3=0``: packed taps need it).  ``v2`` + ``ring`` (the demo's ``--mtp --ring`` / ``ModelOptions(ring_devices > 1)``) at B = 4, k = 1 also set ``STACK_LEVERS`` (K-split X = 50 + the K2a stream, D-274), and ``v2`` + ``ring`` at B = 4 | 8, k = 1 set ``F1_LEVER`` (the gdn_step fill unroll, D-292 / D-294; ``QWEN4_GDN_FILL_UNROLL=0`` opts out), and ``v2`` + ``ring`` at B = 4 | 8 | 16, k = 1 set ``U1_LEVER`` (the PLE tap product in L1, D-310; ``QWEN4_PLE_TAP_L1=0`` opts out).  ``QWEN4_V2_ABSORB`` (``V2_ABSORB_LEVER``): only for 2 <= B <= 16 at k = 1 with DEPTH_IN_ITEMS on (D-226; B = 1 and B = 32 unchanged).  Idempotent; call before the model is built (the demo does, ``ModelOptions.best()`` does).  Prints the on-set once per process; returns it.
     """
     env = os.environ
     live = int(env.get("QWEN4_B", USERS)) if live is None else int(live)
@@ -144,13 +154,19 @@ def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool =
     )  # D-292 / D-294: the tested configuration only (B = 4 and 8; not 5..7, not 16)
     if f1:
         env.setdefault(*F1_LEVER)
+    u1 = (
+        v2 and ring and k1 and live in U1_LIVE
+    )  # D-310: the measured configuration only (B = 4 / 16 measured, 8 bracketed; not 2, not 5..7, not 9..15)
+    if u1:
+        env.setdefault(*U1_LEVER)
     on = tuple(
         f"{n}={env[n]}"
-        for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER, QSA_LL_LEVER, *STACK_LEVERS, F1_LEVER)
+        for n, _ in (*LEVER_DEFAULTS, *HC_LEVERS, V2_ABSORB_LEVER, QSA_LL_LEVER, *STACK_LEVERS, F1_LEVER, U1_LEVER)
         if env.get(n, "0") != "0"
     )
     f1_note = f1 and env.get(F1_LEVER[0], "0") != "0"
-    key = (live, on, stack, f1_note)
+    u1_note = u1 and env.get(U1_LEVER[0], "0") != "0"
+    key = (live, on, stack, f1_note, u1_note)
     if key not in _PRINTED:
         _PRINTED.add(key)
         note = (
@@ -161,6 +177,7 @@ def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool =
             )
             + (STACK_NOTE if stack else "")
             + (F1_NOTE if f1_note else "")
+            + (U1_NOTE if u1_note else "")
         )
         print(f"levers on (B={live}, D-148/D-151; env NAME=0 opts out): {' '.join(on) or 'none'}{note}", flush=True)
     return on
