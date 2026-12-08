@@ -490,6 +490,7 @@ def _run(mesh_device):
     pipeline._decode_video = decode
     pm.draw_request_latents = draw
     rendered = 0
+    shape_frames = None
     seen, grids = set(), set()
     try:
         for i, c in enumerate(todo):
@@ -529,6 +530,15 @@ def _run(mesh_device):
                     continue
             elif (ROOT / f"{name}.mp4").exists():
                 continue
+            if c["hyper"] and shape_frames not in (None, frames):
+                # task 1465, job 005: the 8-step pipeline's audio decoder refuses a new shape while a trace of another
+                # shape is live ("audio CCL is not prepared for this decoder/shape"): release, as a swap does
+                pipeline.release_traces()
+                for state in (*pipeline._buckets.values(), pipeline._request_state):
+                    state.warm = False
+                seen.clear()
+                _append("setup.jsonl", {"kind": "frames-change", "from": shape_frames, "to": frames})
+            shape_frames = frames
             REQUEST["num_frames"] = frames
             key = f"clip_s_{'h' if c['hyper'] else ''}n{frames}_f{c['forwards']}_{c['mode']}"
             # the first clip of a process compiles or loads every program: it starts with whatever time is left

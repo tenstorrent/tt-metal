@@ -52,11 +52,15 @@ pair() {  # pair <P1|P2> <plan token of arm D> <frames>
     dh=$R/clips/$p-DminusH-x8.mp4
     [ -s $dh ] || { "$CPU" ffmpeg -v error -y -threads 4 $RAW -i $d $RAW -i $h -filter_complex "$AMP" $X264 -an $R/tmp/$p-dh.mp4 </dev/null 2>> $R/log/ffmpeg.err && mv $R/tmp/$p-dh.mp4 $dh || log "FAILED difference video $p"; }
     extra=(); [ $p = P2 ] && extra=("ref=$REFCLIP")
-    for w in head:$BOX quills:240,280,240,90 eyes:280,340,180,90 chest:280,480,180,110 sign:1150,300,192,192 leaves:0,270,192,192; do
+    wins="head:$BOX quills:240,280,240,90 eyes:280,340,180,90 chest:280,480,180,110 sign:1150,300,192,192 leaves:0,270,192,192"
+    # P3 (run 5515): the tracking shot has no start picture: the windows of post1465.sh's tracking-shot sheets, pair rows only
+    [ $p != P3 ] || wins="centre:576,264,192,240 left:150,250,240,200 right:950,250,240,200 ground:500,560,300,160"
+    for w in $wins; do
         sheet "$p-${w%%:*}" "${w#*:}" $fr "D=$R/clips/$dn-raw.mp4" "H=$R/clips/$hn-raw.mp4" "DminusHx8=$dh" "${extra[@]}"
     done
     [ -s $R/PAIR-$p.json ] || { "$CPU" "$PY" -I $T/t1465/hostmix1465.py pair $R/tmp/PAIR-$p.json $d $h $fr > $R/tmp/PAIR-$p.txt 2>> $R/log/rows.err </dev/null \
         && mv $R/tmp/PAIR-$p.txt $R/PAIR-$p.txt && mv $R/tmp/PAIR-$p.json $R/PAIR-$p.json || log "FAILED pair rows $p"; }
+    [ $p != P3 ] || { log "measured $p ($dn, $hn)"; return 0; }
     for n in $dn $hn; do
         c=$R/clips/$n-raw.mp4
         tool pf-fur "BOX=$BOX MARGIN=16" perframe.py $c; tool first "T1419=1" first.py $c; tool dark "T1419=1" dark.py $c
@@ -92,4 +96,5 @@ pair() {  # pair <P1|P2> <plan token of arm D> <frames>
 log "post start: $label"
 pair P1 hex4s-n243-f8-e-s44 8,24,120
 pair P2 hex4s-n107-f8-a-s44 8,24,96
+ls $F/*-hmos-n243-f8-t-s44-hm.yuv > /dev/null 2>&1 && pair P3 hmos-n243-f8-t-s44 8,24,60,120,180,235
 log "post done: $label ($(ls $R/clips/*-raw.mp4 2>/dev/null | wc -l) clips, $(grep -c FAILED "$R/log/post.log") failed steps in the log)"
