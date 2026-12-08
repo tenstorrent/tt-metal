@@ -18,6 +18,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -419,16 +420,12 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(tensor_return_value.dtype());
     // Partials vs intermediates deliberately differ in format; the compute
     // kernel pack-reconfigs between them (partials <-> intermed) explicitly.
-    //   * partials_gu/partials_d are Float16_b: they hold the K-loop matmul
-    //     accumulator (PACKER_L1_ACC adds each K-block's result into the same L1
-    //     tiles), so block-float bf8 would lose precision across K-blocks. bf16
-    //     keeps a per-element mantissa for the running sum.
+    //   * partials hold the PACKER_L1_ACC K-loop sum: fp32 with fp32 DEST.
     //   * intermediates (gate_intermed, activated) and the tilized row-major x
     //     take op.intermediate_dtype: Bfp8_b halves their L1 and NoC bytes,
     //     Float16_b keeps a per-element exponent for the next matmul.
     const tt::DataFormat intermed_df = tt::tt_metal::datatype_to_dataformat_converter(op.intermediate_dtype);
-    const tt::DataFormat partials_gu_df = tt::DataFormat::Float16_b;
-    const tt::DataFormat partials_d_df = tt::DataFormat::Float16_b;
+    const tt::DataFormat partials_df = kFp32DestAccEn ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
 
     // cb_in0_x holds the tilize output on the row-major path, else x's tiles.
     const tt::DataFormat in0_x_df = op.x_is_row_major ? intermed_df : x_df;
@@ -438,8 +435,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     const uint32_t down_tile_size = tt::tile_size(down_df);
     const uint32_t out_tile_size = tt::tile_size(out_df);
     const uint32_t intermed_tile_size = tt::tile_size(intermed_df);
-    const uint32_t partials_gu_tile_size = tt::tile_size(partials_gu_df);
-    const uint32_t partials_d_tile_size = tt::tile_size(partials_d_df);
+    const uint32_t partials_tile_size = tt::tile_size(partials_df);
 
     // ---------------------- adaptive L1-budget sizing ---------------------
     // Per-core CB footprint scales with per_core_M (= chunk_M_tiles / GRID_Y)
@@ -459,19 +455,19 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         uint64_t total = 0;
         total += static_cast<uint64_t>(M * w_gu * 2) * in0_x_tile_size;  // cb_in0_x
         if (op.x_is_row_major) {
-            total += static_cast<uint64_t>(M * w_gu) * partials_gu_tile_size;  // cb_x_rm (bf16 staging)
-            total += static_cast<uint64_t>(M * w_gu) * in0_x_tile_size;        // cb_x_tilized (bf8_b)
+            total += static_cast<uint64_t>(M * w_gu) * tt::tile_size(tt::DataFormat::Float16_b);  // cb_x_rm
+            total += static_cast<uint64_t>(M * w_gu) * in0_x_tile_size;  // cb_x_tilized (bf8_b)
         }
         if (gated) {
             total += static_cast<uint64_t>(w_gu * per_core_N_gu * 2) * gate_tile_size;  // cb_in1_gate
             total += static_cast<uint64_t>(M * per_core_N_gu) * intermed_tile_size;     // cb_gate_intermed
-            total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;  // cb_mm_partials_gu
+            total += static_cast<uint64_t>(M * per_core_N_gu) * partials_tile_size;     // cb_mm_partials_gu
         }
         total += static_cast<uint64_t>(w_gu * per_core_N_gu * 2) * up_tile_size;            // cb_in1_up
         total += static_cast<uint64_t>(in0_block_w_d * per_core_N_d * 2) * down_tile_size;  // cb_in1_down
         total += static_cast<uint64_t>(M * per_core_N_gu) * intermed_tile_size;             // cb_activated
-        total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;          // cb_mm_partials_up
-        total += static_cast<uint64_t>(M * per_core_N_d) * partials_d_tile_size;            // cb_mm_partials_d
+        total += static_cast<uint64_t>(M * per_core_N_gu) * partials_tile_size;             // cb_mm_partials_up
+        total += static_cast<uint64_t>(M * per_core_N_d) * partials_tile_size;              // cb_mm_partials_d
         total += static_cast<uint64_t>(cb_out_tiles) * out_tile_size;                       // cb_out
         total += static_cast<uint64_t>(M * in0_block_w_d * 2) * intermed_tile_size;         // cb_in0_down_full
         // Bias CBs (FUSE_BIAS): single-buffered, per_core_N_gu (gate/up) + per_core_N_d
@@ -807,18 +803,18 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     if (gated) {
         make_cb(
             CB_PARTIALS_GU,
-            partials_gu_df,
+            partials_df,
             /*tiles=*/gu_out_block_num_tiles,
-            partials_gu_tile_size);
+            partials_tile_size);
     }
     // Second gate/up matmul accumulator (cb_partials_up), used by the fused
     // gate+up phase to share x reads across both matmuls.
-    make_cb(CB_PARTIALS_UP, partials_gu_df, /*tiles=*/gu_out_block_num_tiles, partials_gu_tile_size);
+    make_cb(CB_PARTIALS_UP, partials_df, /*tiles=*/gu_out_block_num_tiles, partials_tile_size);
     make_cb(
         CB_PARTIALS_D,
-        partials_d_df,
+        partials_df,
         /*tiles=*/d_out_block_num_tiles,
-        partials_d_tile_size);
+        partials_tile_size);
     make_cb(
         CB_OUT,
         out_df,
@@ -1269,6 +1265,15 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         compute_defines.emplace_back("OUT_ROW_MAJOR", "1");
     }
 
+    // Unrounded fp32 partials reads; bias adds need SrcA.
+    std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
+        NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+    if (partials_df == tt::DataFormat::Float32 && !fuse_bias) {
+        for (const uint32_t cb : {CB_PARTIALS_GU, CB_PARTIALS_UP, CB_PARTIALS_D}) {
+            unpack_to_dest_mode[cb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        }
+    }
+
     tt::tt_metal::KernelDescriptor compute_kernel_desc;
     compute_kernel_desc.kernel_source =
         "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/"
@@ -1282,6 +1287,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         .math_fidelity = op.math_fidelity,
         .fp32_dest_acc_en = kFp32DestAccEn,
         .dst_full_sync_en = false,
+        .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
         .math_approx_mode = false,
     };
 
