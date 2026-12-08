@@ -298,6 +298,12 @@ class Qwen4MTPForCausalLM:
             else ()
         )
         lens_pair, bw = WARMUP_LENS_PAIR, bucket_warmup_lens(self.context)
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as _drv
+
+        logger.info(
+            "[qwen4] SP4 width buckets %s (QWEN4_PF_WIDTH_BUCKETS; [] = the natural 128-aligned widths)",
+            list(_drv.width_buckets()),
+        )
         if (
             bw is not None and os.environ.get("QWEN4_SERVER_WARMUP_LENS") is None
         ):  # D-343: exactly the bucket widths (the lens env keeps the last word)

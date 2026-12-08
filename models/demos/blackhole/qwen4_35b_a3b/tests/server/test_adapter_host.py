@@ -625,6 +625,16 @@ def test_warmup_lens_follow_the_bucket_list(monkeypatch):
     )  # 12 prefills + the two multi-chunk shapes: ~the 12-prefill 5.5 s warm warmup of window 4 plus ~2 long prefills
 
 
+def test_warmup_logs_the_bucket_list_for_the_window_report(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
+    a, model, drv, _ = make(4)
+    with caplog.at_level(logging.INFO, logger="vllm.qwen4.adapter"):
+        a.warmup_model_prefill()
+    assert "[qwen4] SP4 width buckets [128, 256, 512, 1024, 2048, 4096]" in caplog.text
+
+
 def test_warmup_lens_env_keeps_the_last_word_with_buckets(monkeypatch):
     monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
     monkeypatch.setenv("QWEN4_SERVER_WARMUP_LENS", "128,1024")
