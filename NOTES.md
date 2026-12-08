@@ -214,3 +214,36 @@ Sulphur note draft (replaces the 01:17 draft; send after the landing, fill <sha>
   Pre-commit: hook check-models-do-not-import-tests was skipped (it fails on the base in
   models/tt_dit/tools/diffvae_bench.py, not on this change); all other hooks ran.
   [Authored by AI]
+
+## 02:14 PST 12-08 (run 5543, after compaction 4): the 15 s first + last cell prepared
+
+Done since 02:08 PST:
+- Code commit `59c3debd2a7d` (branch head): `FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 113664)}` and its
+  tests. `tmp/pt-c6.log`: test_flash_minimax_h3.py + test_minimax_h3_agmm_pins.py, 55 passed. The five-file run on
+  this head is not done yet. Made with `SKIP=check-models-do-not-import-tests` (base failure in
+  models/tt_dit/tools/diffvae_bench.py:756, not ours), all other hooks ran.
+  It is cell 2: it lands alone, after the 10 s cell, and only if its rows pass rule addendum 2.
+- Rule addendum 2, written 02:09 PST before any 15 s clip: `/home/smarton/fasth3/private/flash/RULE-port-add2-1488.txt`.
+  ON = head, OFF = head with MINIMAX_H3_AGMM_TABLE_FLOOR=0. Valid arm: ON log shows bucket 113664, OFF 120320.
+  Gain line 0.2 s on 3 timed clips. A picture miss at 15 s is tolerated only within the spread of two dense
+  no-floor arms at 15 s (OFF at 120320 and 1474's arm LD at 362 frames, rung 113664 without floor, with 1474's rig);
+  until that arm has run every miss is a MISS. Unchanged: 10 s clips on this head byte-identical to bd5a77207f8c's.
+- Tree copy `/home/smarton/fasth3/data/t1488/tree-59c3debd2a7d`; `run1488.sh ... check` ok for flashon15, flashoff15.
+- Second chain driver `tt-project/t1488/chain1488c.sh <head> <head>` (root): waits for chain 1's RESULT.txt
+  (`CHAIN1488 DONE`), then arms on15, off15 (plan wex4s-n362-f6-e-s44 + seeds 44, 42, 43) and on10c (the 10 s plan);
+  600 s jobs, preemptable; ends with `/home/smarton/fasth3/data/t1488/RESULT15.txt`, last line `CHAIN1488C DONE`.
+  Launch: `ttp detach chain1488c --idle-ok "waits on the blx04 broker" -- bash tt-project/t1488/chain1488c.sh 59c3debd2a7d 59c3debd2a7d`
+- Chain 1 (`chain1488b`, head bd5a77207f8c): arm on.1 = blx04 job 038, pending at 02:12 PST.
+
+Exact next step (a wake):
+1. Chain 1: read `/home/smarton/fasth3/data/t1488/RESULT.txt` (pairs on / off / served head against base). tp-commit
+   changed and new rig files in the root.
+2. Chain C: read `RESULT15.txt`; check the buckets in the job logs (113664 on15, 120320 off15); seconds a call on15
+   against off15 (3 timed clips each); on10c byte-compare with chain 1's flashon1 clips; picture rows and crops
+   (rule addendum 2) before any line decides; the LD15 spread arm with 1474's rig if a row misses.
+3. VBench: `fasth3-score-bean up`, then the `ttp detach vb1488 ...` line of the 02:08 section.
+4. Landing, once `git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`:
+   land branch off origin/ltx-rt with f0f2d48955fe, c7938e213166, 5bf7020359ab, 98a330c029b2, bd5a77207f8c only;
+   `ttp checks --target origin/ltx-rt`; ponytail lane on the land head; `ttp push --detach`; landed note (names the
+   skipped hook); `bin/fasth3-gap-row`; sulphur note; `ttp obligation receipt o569`. Then 59c3debd2a7d alone if its
+   rows pass.
