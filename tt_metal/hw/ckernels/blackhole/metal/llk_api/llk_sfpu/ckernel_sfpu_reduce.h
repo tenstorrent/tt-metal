@@ -508,6 +508,16 @@ inline void init_row_merge_masks() {
     TTI_SFPCONFIG(0, ROW_MERGE_MASK_BIT1, 0);
 }
 
+/**
+ * @brief Rewrite ROW_MERGE_MASK_ODD only, for the column path that borrows LREG13 for the UInt32 map.
+ *        LREG14 is never borrowed, so re-deriving it would be two wasted instructions per tile.
+ *        Clobbers LREG0.
+ */
+inline void restore_row_merge_mask_odd() {
+    TTI_SFPSHFT(ROW_MERGE_ODD_SHIFT, p_sfpu::LTILEID, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_USE_VC);
+    TTI_SFPCONFIG(0, ROW_MERGE_MASK_ODD, 0);
+}
+
 // Programmable constant register holding 0x7FFFFFFF for the Int32 and UInt32 swap-order maps. Written by
 // init_reduce_max_min_int32_signed; LREG12 holds the UInt16 mask or the float AVG 1/32 only in other inits.
 constexpr std::uint32_t INT32_SWAP_ORDER_REG = p_sfpu::LREG12;
@@ -531,8 +541,11 @@ inline void int32_to_swap_order() {
  *
  * UInt32 needs bit 31 flipped before int32_to_swap_order. The two XORs fold into one conditional XOR with
  * 0x7FFFFFFF: flip bit 31 then XOR the lanes that became negative == complement every lane then XOR the
- * lanes now non-negative. One SFPNOT over the Int32 map, and no second constant register, which matters
- * because the column reduce has all of LREG0-7 spoken for.
+ * lanes now non-negative. One SFPNOT over the Int32 map, and no second constant register.
+ *
+ * The ROW path uses this: it runs the merged face-pair butterfly, whose column masks occupy LREG13 and
+ * LREG14, so no programmable constant is free for 0x80000000. The column path borrows LREG13 and takes
+ * uint32_swap_order_bit31 instead, which drops the SFPNOT.
  *
  * @note Unlike int32_to_swap_order this is not an involution; uint32_from_swap_order is its inverse.
  */
@@ -556,11 +569,6 @@ inline void uint32_from_swap_order() {
     TTI_SFPNOT(0, reg, reg, 0);
 }
 
-/**
- * @brief Map one operand in @p reg into SFPSWAP(VEC_MIN_MAX) order and back, as UInt32 when @p flip_sign
- *        is set and two's-complement Int32 otherwise. The MAX/MIN reduces run one kernel for both formats,
- *        differing only in which pair they pick.
- */
 // Programmable constant register holding 0x80000000 for the 3-instruction UInt32 swap-order map
 // (uint32_swap_order_bit31). Adding 0x80000000 flips bit 31 and, through SFPIADD's condition-code mod, enables
 // the lanes the following XOR must complement -- the separate SFPNOT and SFPSETCC of uint32_to_swap_order
@@ -588,6 +596,14 @@ inline void uint32_swap_order_bit31() {
     TTI_SFPENCC(0, 0, 0, 0);
 }
 
+/**
+ * @brief Map one operand in @p reg into SFPSWAP(VEC_MIN_MAX) order and back, as UInt32 when @p flip_sign
+ *        is set and two's-complement Int32 otherwise. The MAX/MIN reduces run one kernel for both formats,
+ *        differing only in which pair they pick.
+ * @tparam bit31_in_lreg UInt32 only: take the 3-instruction map (uint32_swap_order_bit31), which requires
+ *         UINT32_SWAP_ORDER_REG (LREG13) to hold 0x80000000. Only the column path can promise that; the
+ *         row path leaves it false and keeps the 4-instruction map.
+ */
 template <std::uint32_t reg, bool flip_sign, bool bit31_in_lreg = false>
 inline void to_swap_order() {
     if constexpr (flip_sign) {
@@ -2216,6 +2232,11 @@ inline void init_reduce_max_min_int32_signed() {
  * @tparam reduce_dim The reduction dimension; must be REDUCE_COL for this helper.
  * @tparam flip_sign UInt32: fold the bit-31 flip into the order maps, so this path needs no separate
  *         pass over Dest around it.
+ *
+ * @note UInt32 (flip_sign) borrows UINT32_SWAP_ORDER_REG (LREG13) on entry for the 3-instruction map and
+ *       rewrites ROW_MERGE_MASK_ODD before returning, so a row reduce under the same init still finds its
+ *       mask; init_reduce has no reduce_dim, so that ordering is the only guarantee. Both the borrow and
+ *       the restore clobber LREG0, which is dead at each point.
  */
 template <PoolType pool_type, ReduceDim reduce_dim, bool flip_sign>
 inline void calculate_reduce_max_min_int32_col() {
@@ -2233,7 +2254,11 @@ inline void calculate_reduce_max_min_int32_col() {
     // owns LREG13; the masks are restored below, before any row reduce under the same init can read them.
     constexpr bool bit31_in_lreg = flip_sign;
     if constexpr (bit31_in_lreg) {
-        _sfpu_load_config32_(UINT32_SWAP_ORDER_REG, UINT32_SWAP_ORDER_BIT31 >> 16, UINT32_SWAP_ORDER_BIT31 & 0xFFFF);
+        // bf16 0x8000 << 16 == fp32 0x80000000, so one SFPLOADI covers the whole word where
+        // _sfpu_load_config32_ would spend two (its low half is zero here). Same pattern as
+        // _restore_lconst_neg1_. Clobbers LREG0, which is dead on entry.
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, UINT32_SWAP_ORDER_BIT31 >> 16);
+        TTI_SFPCONFIG(0 /* Immediate */, UINT32_SWAP_ORDER_REG, sfpi::SFPCONFIG_MOD1_SRC_R0_LREG0);
     }
 
     // Reduce each face within itself, collected in its column register in LREG0-3 without a dest round-trip.
@@ -2258,8 +2283,10 @@ inline void calculate_reduce_max_min_int32_col() {
 
     if constexpr (bit31_in_lreg) {
         // Give LREG13 back to the merged row butterfly: init_reduce has no reduce_dim, so a row reduce can
-        // follow this call under the same init (multidim ColRow). Clobbers LREG0, dead after the stores.
-        init_row_merge_masks();
+        // follow this call under the same init (multidim ColRow). Only LREG13 was borrowed, so only its
+        // mask is rewritten; LREG14 still holds what init_reduce wrote. Clobbers LREG0, dead after the
+        // stores.
+        restore_row_merge_mask_odd();
     }
 }
 
@@ -2428,8 +2455,9 @@ inline void calculate_reduce(
                 LLK_ASSERT(
                     block_ct_dim == 1 && block_rt_dim == 1,
                     "Int32/UInt32 column MAX/MIN reduce is single-tile (block_ct_dim == block_rt_dim == 1)");
-                // UInt32 folds the bit-31 flip into this kernel's own order maps: one extra SFPNOT per
-                // mapped operand, and no second constant register.
+                // UInt32 folds the bit-31 flip into this kernel's own order maps. The column path
+                // borrows LREG13 for 0x80000000 and maps in 3 instructions; the row path has LREG13/14
+                // tied up by the merged butterfly and pays an extra SFPNOT per mapped operand.
                 calculate_reduce_max_min_int32_col<pool_type, reduce_dim, uint32_max_min>();
             } else {
                 static_assert(
