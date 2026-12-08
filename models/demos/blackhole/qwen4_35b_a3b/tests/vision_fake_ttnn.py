@@ -20,8 +20,8 @@ DIES = 4
 
 
 class FT:
-    def __init__(self, parts, replicated=True):
-        self.parts, self.replicated, self.freed = list(parts), replicated, False
+    def __init__(self, parts, replicated=True, dtype="bf16"):
+        self.parts, self.replicated, self.freed, self.dtype = list(parts), replicated, False, dtype
 
     @property
     def shape(self):
@@ -40,6 +40,11 @@ def bf(t):
     return t.to(torch.bfloat16).to(torch.float32)
 
 
+def rd(dtype, t):
+    """round to the output dtype of an op: "fp32" keeps the fp32 values, anything else is BF16 (D-408: the fp32 residual and the math attention)."""
+    return t if dtype == "fp32" else bf(t)
+
+
 def make():
     """-> (fake ttnn namespace, mesh stand-in, record)."""
     rec = types.SimpleNamespace(calls=[], windows=[])
@@ -53,9 +58,9 @@ def make():
         ]
         return outs, not sharded
 
-    def one(name, fn, *args):
+    def one(name, fn, *args, dtype="bf16"):
         outs, rep = apply(name, fn, *args)
-        return FT(outs, rep)
+        return FT(outs, rep, dtype)
 
     def linear(x, w, bias=None, memory_config=None, dtype=None, compute_kernel_config=None, activation=None):
         def f(x, w, b):
@@ -65,17 +70,41 @@ def make():
 
         return one("linear", f, x, w, bias)
 
-    def layer_norm(x, epsilon, weight, bias, memory_config=None, compute_kernel_config=None):
+    def layer_norm(x, epsilon, weight, bias, memory_config=None, compute_kernel_config=None, dtype=None):
+        out = dtype or x.dtype  # the op's output dtype is the input's unless given
         return one(
             "layer_norm",
-            lambda x, w, b: bf(F.layer_norm(x, (x.shape[-1],), w.flatten(), b.flatten(), epsilon)),
+            lambda x, w, b: rd(out, F.layer_norm(x, (x.shape[-1],), w.flatten(), b.flatten(), epsilon)),
             x,
             weight,
             bias,
+            dtype=out,
         )
 
-    def add(a, b, memory_config=None):
-        return one("add", lambda a, b: bf(a + b), a, b)
+    def add(a, b, memory_config=None, dtype=None):
+        out = dtype or a.dtype  # as ttnn: the output takes the dtype of A unless given
+        return one("add", lambda a, b: rd(out, a + b), a, b, dtype=out)
+
+    def matmul(a, b, dtype=None, memory_config=None, compute_kernel_config=None):
+        out = dtype or a.dtype
+        return one("matmul", lambda a, b: rd(out, a @ b), a, b, dtype=out)
+
+    def multiply(a, scalar, memory_config=None):
+        return one("multiply", lambda x: rd(a.dtype, x * scalar), a, dtype=a.dtype)
+
+    def softmax(x, dim=-1, numeric_stable=True, memory_config=None, compute_kernel_config=None):
+        return one("softmax", lambda x: rd(x.dtype, torch.softmax(x, dim=dim)), x, dtype=x.dtype)
+
+    def transpose(x, d0, d1):
+        return one("transpose", lambda x: x.transpose(d0, d1).contiguous(), x, dtype=x.dtype)
+
+    def slice_(x, starts, ends):
+        return one("slice", lambda x: x[tuple(slice(a, b) for a, b in zip(starts, ends))].clone(), x, dtype=x.dtype)
+
+    def concat(tensors, dim=0, memory_config=None):
+        assert all(t.replicated for t in tensors)
+        rec.calls.append("concat")
+        return FT([torch.cat([t.parts[0] for t in tensors], dim=dim)], True, tensors[0].dtype)
 
     def create_qkv_heads(qkv, num_heads, num_kv_heads, transpose_k_heads=False, memory_config=None):
         def split(i):
@@ -118,23 +147,24 @@ def make():
         return one("nlp_concat_heads", lambda x: x.transpose(1, 2).reshape(1, 1, x.shape[2], -1), x)
 
     def to_layout(x, layout, **_):
-        return one("to_layout", lambda x: x.clone(), x)
+        return one("to_layout", lambda x: x.clone(), x, dtype=x.dtype)
 
     def reshape(x, shape):
-        return one("reshape", lambda x: x.reshape(*shape), x)
+        return one("reshape", lambda x: x.reshape(*shape), x, dtype=x.dtype)
 
     def clone(x, memory_config=None):
-        return one("clone", lambda x: x.clone(), x)
+        return one("clone", lambda x: x.clone(), x, dtype=x.dtype)
 
     def deallocate(x):
         x.freed = True
 
     def from_torch(host, dtype=None, layout=None, device=None, memory_config=None, mesh_mapper=None):
-        host = host.to(torch.int32) if dtype == "int32" else bf(host.to(torch.float32))
+        host = host.to(torch.int32) if dtype == "int32" else rd(dtype, host.to(torch.float32))
         rec.calls.append("from_torch")
+        kept = "fp32" if dtype == "fp32" else "bf16"
         if mesh_mapper == "shard":
-            return FT(torch.chunk(host, DIES, dim=3), replicated=False)
-        return FT([host.clone()])
+            return FT(torch.chunk(host, DIES, dim=3), replicated=False, dtype=kept)
+        return FT([host.clone()], dtype=kept)
 
     def get_device_tensors(x):
         return [_Die(p) for p in (x.parts if not x.replicated else x.parts * DIES)]
@@ -146,6 +176,12 @@ def make():
         linear=linear,
         layer_norm=layer_norm,
         add=add,
+        matmul=matmul,
+        multiply=multiply,
+        softmax=softmax,
+        transpose=transpose,
+        slice=slice_,
+        concat=concat,
         to_layout=to_layout,
         reshape=reshape,
         clone=clone,
@@ -161,6 +197,7 @@ def make():
         PlacementShard=lambda d: ("shard", d),
         SDPAProgramConfig=lambda **kw: types.SimpleNamespace(**kw),
         bfloat16="bf16",
+        float32="fp32",
         int32="int32",
         TILE_LAYOUT="tile",
         ROW_MAJOR_LAYOUT="rm",

@@ -19,7 +19,13 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.tools.checkpoint_budget import vision_resident_layout
-from models.demos.blackhole.qwen38_flash_next.ttnn.vision_layout import TILE, device_cos_sin, padded_rows, tower_layout
+from models.demos.blackhole.qwen38_flash_next.ttnn.vision_layout import (
+    PADDED_HEAD_DIM,
+    TILE,
+    device_cos_sin,
+    padded_rows,
+    tower_layout,
+)
 from models.demos.blackhole.qwen38_flash_next.vision_reference import (
     VisionTowerConfig,
     attention_segments,
@@ -39,6 +45,13 @@ LINEAR_COMPUTE = ttnn.WormholeComputeKernelConfig(
 EXACT_COMPUTE = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
 )
+# D-408 levers, both default OFF (= the shipped numerics: the same ttnn calls, the same programs), module globals read at call time like LINEAR_COMPUTE:
+#   ATTENTION "math": fp32 scores + fp32 softmax per block of MATH_ROWS query rows (a DeepSeek-V4.1 ViT idea), used only for rows <= MATH_MAX_ROWS and one real attention segment, else the flash kernel runs;
+#   RESIDUAL "fp32": the residual stream (patch-embed add, the two adds per block) is carried in fp32; the LayerNorm outputs and every matmul operand stay BF16.
+ATTENTION = "flash"
+MATH_ROWS = 256
+MATH_MAX_ROWS = 4096
+RESIDUAL = "bf16"
 
 
 @dataclass
@@ -53,6 +66,7 @@ class VisionHostInputs:
     patches: int
     rows: int
     tokens: int
+    key_mask: torch.Tensor | None = None  # [1, 1, 1, rows] FP32, 0 for real keys and -inf for the padding keys: only for ATTENTION == "math" (one real segment, rows <= MATH_MAX_ROWS)
 
 
 @dataclass
@@ -152,6 +166,9 @@ class VisionTower:
             ),
         )
         self.weights: _Weights | None = None
+        self._key_mask: ttnn.Tensor | None = (
+            None  # the math attention's pad-key mask of the image being run (set by _upload_inputs)
+        )
 
     # ------------------------------------------------------------------------------------------------------------------
     # Residency
@@ -273,6 +290,10 @@ class VisionTower:
         if rows != patches:
             boundaries.append(rows)
         windows = torch.tensor(boundaries, dtype=torch.int32)
+        key_mask = None
+        if ATTENTION == "math" and len(segments) == 1 and rows <= MATH_MAX_ROWS:
+            key_mask = torch.zeros(1, 1, 1, rows, dtype=torch.float32)
+            key_mask[..., patches:] = float("-inf")
         return VisionHostInputs(
             pixels=pixels.reshape(1, 1, rows, config.patch_dim),
             position_embedding=position.reshape(1, 1, rows, config.hidden_size),
@@ -282,10 +303,11 @@ class VisionTower:
             patches=patches,
             rows=rows,
             tokens=patches // config.merge_unit,
+            key_mask=key_mask,
         )
 
     def _upload_inputs(self, inputs: VisionHostInputs) -> dict[str, ttnn.Tensor | None]:
-        return {
+        uploaded = {
             "pixels": self._upload_activation(inputs.pixels),
             "position_embedding": self._upload_activation(inputs.position_embedding),
             "cos": self._upload_activation(inputs.cos),
@@ -302,7 +324,12 @@ class VisionTower:
                     mesh_mapper=self._replicate,
                 )
             ),
+            "key_mask": None
+            if inputs.key_mask is None
+            else self._upload_activation(inputs.key_mask, dtype=ttnn.float32),
         }
+        self._key_mask = uploaded["key_mask"]
+        return uploaded
 
     def _upload_activation(self, host: torch.Tensor, dtype=ttnn.bfloat16) -> ttnn.Tensor:
         return ttnn.from_torch(
@@ -332,6 +359,8 @@ class VisionTower:
         )
 
     def _layer_norm(self, x: ttnn.Tensor, weight: ttnn.Tensor, bias: ttnn.Tensor) -> ttnn.Tensor:
+        # an fp32 residual stream is normalised into a BF16 operand (the matmuls' input stays BF16 as in the shipped numerics)
+        extra = {"dtype": ttnn.bfloat16} if RESIDUAL == "fp32" else {}
         return ttnn.layer_norm(
             x,
             epsilon=self.config.layer_norm_eps,
@@ -339,12 +368,50 @@ class VisionTower:
             bias=bias,
             memory_config=DRAM,
             compute_kernel_config=EXACT_COMPUTE,
+            **extra,
         )
+
+    def _residual_add(self, a: ttnn.Tensor, b: ttnn.Tensor) -> ttnn.Tensor:
+        if RESIDUAL == "fp32":
+            return ttnn.add(a, b, memory_config=DRAM, dtype=ttnn.float32)
+        return ttnn.add(a, b, memory_config=DRAM)  # the shipped call, unchanged
+
+    def _math_attention(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, rows: int) -> ttnn.Tensor:
+        """softmax(q k^T * scale + key mask) v with FP32 scores and an FP32 softmax per block of MATH_ROWS query rows (no bf16 running accumulator
+        as in the flash kernel; the DeepSeek-V4.1 ViT's ``_math_attention``).  The padding keys are masked, so padding query rows attend the real keys
+        (finite, and no real row ever reads a padding row)."""
+        heads = self.config.num_heads
+        kt = ttnn.transpose(k, -2, -1)
+        blocks = []
+        for r0 in range(0, rows, MATH_ROWS):
+            r1 = min(rows, r0 + MATH_ROWS)
+            qc = ttnn.slice(q, [0, 0, r0, 0], [1, heads, r1, PADDED_HEAD_DIM])
+            scores = ttnn.matmul(qc, kt, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=EXACT_COMPUTE)
+            ttnn.deallocate(qc)
+            scaled = ttnn.multiply(scores, self.scale, memory_config=DRAM)
+            ttnn.deallocate(scores)
+            masked = ttnn.add(scaled, self._key_mask, memory_config=DRAM, dtype=ttnn.float32)
+            ttnn.deallocate(scaled)
+            probs = ttnn.softmax(
+                masked, dim=-1, numeric_stable=True, memory_config=DRAM, compute_kernel_config=EXACT_COMPUTE
+            )
+            ttnn.deallocate(masked)
+            blocks.append(
+                ttnn.matmul(probs, v, dtype=ttnn.bfloat16, memory_config=DRAM, compute_kernel_config=EXACT_COMPUTE)
+            )
+            ttnn.deallocate(probs)
+        ttnn.deallocate(kt)
+        if len(blocks) == 1:
+            return blocks[0]
+        attended = ttnn.concat(blocks, dim=2, memory_config=DRAM)
+        for block in blocks:
+            ttnn.deallocate(block)
+        return attended
 
     def embed_patches(self, pixels: ttnn.Tensor, position_embedding: ttnn.Tensor) -> ttnn.Tensor:
         weights = self._require_weights()
         projected = self._linear(pixels, weights.patch_weight, weights.patch_bias)
-        hidden = ttnn.add(projected, position_embedding, memory_config=DRAM)
+        hidden = self._residual_add(projected, position_embedding)
         ttnn.deallocate(projected)
         return hidden
 
@@ -387,17 +454,22 @@ class VisionTower:
         )
         if probe is not None:
             probe(f"block{index}.rotary")
-        attended = ttnn.transformer.scaled_dot_product_attention(
-            q_rot,
-            k_rot,
-            v,
-            is_causal=False,
-            scale=self.scale,
-            program_config=program_config,
-            compute_kernel_config=EXACT_COMPUTE,
-            memory_config=DRAM,
-            cu_window_seqlens=windows,
-        )
+        if (
+            ATTENTION == "math" and self._key_mask is not None
+        ):  # D-408 lever (default OFF); the mask exists only for rows <= MATH_MAX_ROWS and one real segment
+            attended = self._math_attention(q_rot, k_rot, v, rows)
+        else:
+            attended = ttnn.transformer.scaled_dot_product_attention(
+                q_rot,
+                k_rot,
+                v,
+                is_causal=False,
+                scale=self.scale,
+                program_config=program_config,
+                compute_kernel_config=EXACT_COMPUTE,
+                memory_config=DRAM,
+                cu_window_seqlens=windows,
+            )
         if probe is not None:
             probe(f"block{index}.sdpa")
         ttnn.deallocate(q_rot)
@@ -434,13 +506,13 @@ class VisionTower:
         normed = self._layer_norm(hidden, block.norm1_weight, block.norm1_bias)
         attended = self.attention_block(index, normed, cos, sin, windows, probe)
         ttnn.deallocate(normed)
-        residual = ttnn.add(hidden, attended, memory_config=DRAM)
+        residual = self._residual_add(hidden, attended)
         ttnn.deallocate(attended)
         ttnn.deallocate(hidden)
         normed = self._layer_norm(residual, block.norm2_weight, block.norm2_bias)
         mlp = self.mlp_block(index, normed, probe)
         ttnn.deallocate(normed)
-        output = ttnn.add(residual, mlp, memory_config=DRAM)
+        output = self._residual_add(residual, mlp)
         ttnn.deallocate(mlp)
         ttnn.deallocate(residual)
         return output
@@ -507,7 +579,7 @@ class VisionTower:
         features = self.merge_patches(hidden, probe)
         if not trace:
             ttnn.deallocate(hidden)
-        for tensor in (cos, sin, windows):
+        for tensor in (cos, sin, windows, device_inputs["key_mask"]):
             if tensor is not None:
                 ttnn.deallocate(tensor)
         if probe is not None:

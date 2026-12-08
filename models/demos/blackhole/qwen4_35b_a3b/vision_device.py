@@ -63,6 +63,19 @@ class DeviceVisionEncoder:
             raise ValueError(f"QWEN4_VISION_FIDELITY is 'HiFi2' (default) or 'HiFi4', got {fid!r}")
         tower_module.LINEAR_COMPUTE = _LINEAR_FIDELITY[fid]
         self.fidelity = fid
+        # D-408 levers, default OFF (flash attention, bf16 residual = the shipped numerics); module globals the tower reads at every call
+        att = os.environ.get("QWEN4_VISION_ATTENTION", "flash")
+        if att not in ("flash", "math"):
+            raise ValueError(f"QWEN4_VISION_ATTENTION is 'flash' (default) or 'math', got {att!r}")
+        res = os.environ.get("QWEN4_VISION_RESIDUAL", "bf16")
+        if res not in ("bf16", "fp32"):
+            raise ValueError(f"QWEN4_VISION_RESIDUAL is 'bf16' (default) or 'fp32', got {res!r}")
+        math_rows = int(os.environ.get("QWEN4_VISION_MATH_ROWS", "256"))
+        if math_rows <= 0 or math_rows % 32:
+            raise ValueError(f"QWEN4_VISION_MATH_ROWS must be a positive multiple of 32, got {math_rows}")
+        tower_module.ATTENTION, tower_module.RESIDUAL, tower_module.MATH_ROWS = att, res, math_rows
+        tower_module.MATH_MAX_ROWS = int(os.environ.get("QWEN4_VISION_MATH_MAX_ROWS", "4096"))
+        self.attention, self.residual = att, res
 
     @classmethod
     def load(cls, mesh, root, *, ladder=LADDER, prewarm: bool = True, config=CONFIG) -> "DeviceVisionEncoder":
@@ -79,7 +92,7 @@ class DeviceVisionEncoder:
             enc.prewarm()
         d2, l2 = pg.dram_bytes(mesh), pg.l1_small_bytes(mesh)
         logger.info(
-            "[qwen4] vision tower loaded: device tower (V3), %s, ladder %s, weights +%d B/bank (%.1f s), programs +%d B/bank (%.1f s), L1_SMALL +%d B/bank, linears %s",
+            "[qwen4] vision tower loaded: device tower (V3), %s, ladder %s, weights +%d B/bank (%.1f s), programs +%d B/bank (%.1f s), L1_SMALL +%d B/bank, linears %s, attention %s, residual %s",
             root,
             list(enc.ladder),
             d1 - d0,
@@ -88,6 +101,8 @@ class DeviceVisionEncoder:
             time.perf_counter() - t1,
             l2 - l0,
             enc.fidelity,
+            enc.attention,
+            enc.residual,
         )
         return enc
 
