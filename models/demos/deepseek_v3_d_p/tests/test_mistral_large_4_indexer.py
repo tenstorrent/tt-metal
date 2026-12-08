@@ -248,7 +248,12 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
         for layer in layers:
             prefix = f"layer_{layer}.mla"
             assert ttMLA.check_cache_complete(
-                weight_cache_path, prefix, has_indexer=True, direct_q=True, ssmax=True
+                weight_cache_path,
+                prefix,
+                has_indexer=True,
+                direct_q=True,
+                ssmax=True,
+                kv_a_proj_dtype=ttMLA.kv_a_proj_dtype(config),
             ), f"layer {layer}: the built cache is incomplete for the layer that reads it"
             # A q-latent indexer reads another wq_b stem (replicated) and no q_input_norm: this cache is not its.
             assert not TtIndexer.check_cache_complete(weight_cache_path, prefix), f"layer {layer}: q-latent check"
