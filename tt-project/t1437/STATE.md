@@ -94,3 +94,17 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
    post `ROWS mystic-ref` with the verdict by RULE.txt (L1, L2; L3 a row only) naming hardware, seed, frames, size
    and what is not known; reconcile forwards x seconds + decode; the model-card lines (CARD.txt).
 2. Clean the box (rm -rf /home/smarton/fasth3-ref1437), close machine change 7800, `ttp obligation receipt o569`.
+
+## Run 5404 (standard wake, 19:14-19:25 PST 12-07): third stop in forward 8, nothing restarted
+- 19:12:01 PST the guard stopped driver 3318288 at once: process 3492505, the broker's own
+  `run_cluster_validation --cabling-descriptor-path ...` (the box's tt-device-broker server was restarted: its pid is
+  now 3489544). Forward 8 had started 17:56 PST and needs about 4,560 s, so it was about a minute from its end.
+- Read on the box at 19:15 PST: forwards kept 7 (newest p2-x0-6, p2-fwd-6.json), no p2-fwd-7; the validator is gone,
+  no ltx_server worker, no process of the render; other python at nice 19 is tt-project's checks-env (about 1 G each).
+  The watcher 16709 ended after writing state/WAKE. Stops so far in forward 8: 17:50 (our own scoring), 19:12 (validator).
+- For the deep run that follows: the spec says leave at once only for a warmed serving worker, and for a Quad tray
+  test "at the next saved forward". A seconds-long broker validation at a broker restart is neither; with one forward
+  left, "the next saved forward" is the end. Decide whether the guard treats the validator as leave-after-the-forward
+  (write job/stop) and keeps the at-once stop for a serving worker or a chip opened by anything but the broker; then
+  restart from forward 7 (move the folder under /mnt/raid/smarton with a symlink first, as noted above), start a
+  watcher, wait about 80 minutes.
