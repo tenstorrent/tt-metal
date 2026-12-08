@@ -36,6 +36,11 @@ from models.common.sampling.tt_sampling import TTSampling
 BATCH_SIZE = 32
 MAX_TOP_K = 32
 NOISE_SEED = 20261207
+# The TV check compares against TV_REFS torch.multinomial samples (seeded, so a run is reproducible). With 10 the
+# std estimate is so noisy that an exact sampler trips tv_z > Z_FAIL in ~0.2 % of rows, about every other run of
+# the ~300 rows here (QB2: 2 of 18 cells; the same rows at 4x the draws and 3 other noise seeds stay below z 3).
+# With 100 it is ~2 % of runs.
+TV_REFS = 100
 Z_FAIL = 4.0
 PAD_VALUE = 100.0  # logit written into every padded vocab id: it must never be drawn
 
@@ -332,6 +337,7 @@ def test_full_vocab_distribution(mesh_device, vocab_size, batch):
 
     assert int(tokens.min()) >= 0 and int(tokens.max()) < vocab_size, "padded or invalid id drawn"
     failures = []
+    ref_gen = torch.Generator().manual_seed(NOISE_SEED)
     for r in range(BATCH_SIZE):
         row = tokens[:, r]
         if kinds[r] == "greedy":
@@ -352,11 +358,17 @@ def test_full_vocab_distribution(mesh_device, vocab_size, batch):
         refs = [
             0.5
             * float(
-                (torch.bincount(torch.multinomial(p, draws, replacement=True), minlength=vocab_size) / draws - p)
+                (
+                    torch.bincount(
+                        torch.multinomial(p, draws, replacement=True, generator=ref_gen), minlength=vocab_size
+                    )
+                    / draws
+                    - p
+                )
                 .abs()
                 .sum()
             )
-            for _ in range(10)
+            for _ in range(TV_REFS)
         ]
         ref_mean = sum(refs) / len(refs)
         ref_std = (sum((x - ref_mean) ** 2 for x in refs) / (len(refs) - 1)) ** 0.5
