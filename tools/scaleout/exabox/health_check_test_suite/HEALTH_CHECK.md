@@ -398,7 +398,9 @@ After the tests, `daily`, `weekly` and `full` run `diag/busbar.py`, the steps of
 chips) and didt matmul (the `diag.xchip` plugin names a chip whose output differs from the rest), the all-gather matmul, PCIe
 bandwidth, a caller's `part` programs, and `hook:<name>` loads through `--hook` (else a SKIP). The bricks are read once at idle (under 12.1 V is a
 WARN); a thread polls the tray HSCs every 2 s under the shared I2C lock (a trip not set before the stage is a FAIL).
-Before each step AICLK must fall to 800 MHz within 5 min; after it the chips are recounted (a loss FAILs and ends the
+Before each step every live chip gets the idle request (ARC 0x54, as `galaxy/quiet_clock.py` sends it: a step's closed
+process leaves its chips at full clock) and AICLK must fall to 800 MHz within 5 min: each quiet is a `busbar_quiet_clock`
+PASS with its settle time, or a WARN naming the chips still over it by BDF and tray. After it the chips are recounted (a loss FAILs and ends the
 stage), PCIe links, wrong output and the SEL re-read; a reboot or new SEL power line is a FAIL. A load past its length
 is a hang: SEL and kernel log captured, the chip named, its process group stopped.
 
