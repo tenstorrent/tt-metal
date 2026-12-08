@@ -76,3 +76,34 @@ Done since 03:38:
 Next: (4) run1500.sh names + outputs under data/t1500, tree copy of my own (254 M) so the driver copy is not written
 into task 1491's folder; decide jit (read task 1491's warm cache in place); chain1500.sh, blx04-submit.sh names;
 (5) the two CPU checks; (6) answers once more, box-health, occupancy, device-lint, ONE 600 s job.
+
+## State at 03:49 PST (after compaction 5): cpu-proof done, scripts ready
+
+Cell cpu-proof: done. Results (logs in run dir 5563: collect.log, cpuproof.log, jitcopy.log):
+- `bash tt-project/t1500/run1500.sh check dn1=<plan>` -> `T1500 check ok: dn1 on a918af9bf47e..., build 74d30a3909cd..., flash leaf 914cbb9c38f9,
+  load switches H3_SOL_ATTN=0 LTX_TRACED=1 MINIMAX_H3_AGMM_TABLE_FLOOR=1 MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_LOWRES_STEPS=0 T1474_LADDER=fit512
+  TT_METAL_CACHE=/home/smarton/fasth3/data/t1500/jit`.
+- Collect-only (`T1205_COLLECT=1 bash run1500.sh 570 <plan>`, CPU, driver loaded with T1500_TELEM set): rc 0, `collected 1 item`,
+  `<Function test_t1205[NOTSET-4x8]>`: the test's own mesh parameters (GALAXY_MESHES[:1], 4x8), as in task 1491's driver.
+- Sampler proof (`telem1500.py` main under the job's environment, devices masked): rc 0; LIBS = t1442-build libtt_metal.so and libtt-umd.so.0.9.17;
+  `SYMBOLS 9`; `CONTEXT0_EXISTS False`; `ATTACH_WITHOUT_DEVICE False RuntimeError('no MetalContext 0 in this process')`; an `off` row written.
+- device-lint.sh g15blx04 --workdir t1500 --env t636/env636.yaml --timeout 600 t1500 bash run1500.sh 570 <plan>: rc 0.
+
+Scripts (all `bash -n` ok, `ttp killscan` clean):
+- run1500.sh: run1491.sh with names changed to 1500, own data folder /home/smarton/fasth3/data/t1500, profiler arm removed (pr labels refused),
+  exports T1500_TELEM and T1500_TELEM_OUT=$O/telem.<job>.jsonl in device mode. Writes uptime at start and end to out/<label>/load.txt.
+- chain1500.sh: chain1491.sh with names changed, CAP=1 (one job only). Spec: TIMEOUT=600, ENV=t636/env636.yaml, CMD=bash run1500.sh 570 <blocks>.
+- blx04-submit.sh: the harness template, lines 2 and 12 (names) changed only.
+
+Data folder /home/smarton/fasth3/data/t1500 (btrfs): `jit` and `tree-a918af9bf47e` are reflink copies (cp -a --reflink=always) of task 1491's
+(18 G and 254 M apparent, shared extents, almost no new disk use). Remove both and tmp/ at hand-off, after copying the job's
+telem.<job>.jsonl, results.jsonl and load.txt into tt-project/t1500/.
+
+Plan for the one job: `dn1=wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,ex4s-n243-f6-e-s42,ex4s-n243-f6-e-s43` (task 1491's dn1: 1 warm + 3 measured
+dense 10 s first + last clips; its run took about 149 s), budget 570, timeout 600.
+
+Next step, exactly:
+1. Read the owners' answers once more (ackwait.replies for tt-buddy 1ee6a7cf9eb562ea, Quad 968a846702f4daaf).
+2. `tt-project/harness/bin/fasth3-box-health blx04`; `ttp occupancy blx04 --step test`.
+3. `ttp detach t1500-chain --idle-ok "waits on the blx04 broker" -- bash tt-project/t1500/chain1500.sh c1 <plan>` (one job, no second).
+4. Wait on `test -e tt-project/t1500/c1.done`; then read out/dn1/telem.<job>.jsonl, results.jsonl, load.txt; write the proposal.

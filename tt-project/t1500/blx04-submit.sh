@@ -1,5 +1,5 @@
 #!/bin/bash
-# TEMPLATE (task #1359): copy as tt-project/t<TASKID>/blx04-submit.sh and change only the names marked <...>.
+# Task 1500: copy of tt-project/harness/templates/blx04-submit.sh (task #1359), only the names changed.
 # From t1356's copy (task 1324's copy of t1109/blx04-submit.sh; preemptable jobs). Submit one spec
 # (blx03-runner format: ID/TASK/TIMEOUT/WORKDIR/ENV/CMD/NEEDS) as a blx04 (g15blx04) broker job, run on blx04 itself.
 # Refuses while device work is stopped (user #360: no state/user-backup-done), unless fasth3-box-health blx04 passes,
@@ -9,7 +9,7 @@ set -eo pipefail
 S=${1:?spec}; P=/home/smarton/fasth3/tt-metal/tt-project; R=$P/harness
 get() { sed -n "s/^$1=//p" "$S" | head -1; }
 WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(get NEEDS); TASK=$(get TASK); ID=$(get ID)
-# <runTASKID.sh> ends every job itself before its limit: 600 s, never more (user msg #945).
+# run1500.sh ends every job itself before its limit: 600 s, never more (user msg #945).
 # The device lock ranks the chains (fasth3-blx04-locked-run, inside the lock, refuses with exit 75 while a chain of
 # a better rank waits), and the broker itself is first in, first out. Nothing here goes around the lock.
 CAP=600
