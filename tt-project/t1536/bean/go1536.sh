@@ -14,7 +14,7 @@ F=$D/ref-bf16-s42
 M=$D/started
 LOG=$D/go1536.log
 T=/mnt/raid/smarton/fasth3-t1536
-CAND=${CAND:-"yyz2-d30u08 yyz2-c31u02"}  # the two hosts left after user msg 4245 (18:06 EST 12-08)
+CAND=${CAND:-"yyz2-c31u02 yyz2-d30u08"}  # the two hosts left after user msg 4245 (18:06 EST 12-08); task 1542's chain tries yyz2-d30u08 first
 # user msg 4245: these ten boxes go to a customer; nothing of ours starts on them, whatever CAND or a marker says
 GONE="yyz2-b20u08 yyz2-c28u02 yyz2-c31u08 yyz2-d27u08 yyz2-c21u02 yyz2-d30u20 yyz2-b20u20 yyz2-d35u08 yyz2-d26u02 yyz2-c28u08"
 CPUS=${CPUS:-16-31}; THREADS=${THREADS:-16}
@@ -38,9 +38,19 @@ deadline() {  # $1 file, $2 seconds, $3 what
 look() {  # $1 alias: one read-only look at the host (look1536.sh)
   timeout 90 $SSH "$1" bash -s < "$R/tt-project/t1536/bean/look1536.sh"
 }
+claimed() {  # $1 alias: 0 when another task's chain here has taken this host (its host marker with no end marker beside it); the reason is left in $why
+  local a=$1 f t
+  for f in /home/smarton/fasth3/data/t*/started/host; do
+    [ -s "$f" ] && [ "$f" != "$M/host" ] || continue
+    t=${f%/host}; [ -e "$t/fetched" ] || [ -e "$t/FAILED" ] || [ -e "$t/DEADLINE" ] && continue
+    [ "$(head -c 40 "$f" | tr -d ' \n')" = "$a" ] && { t=${t%/started}; why="$a: taken by task ${t##*/t} (its host marker)"; return 0; }
+  done
+  return 1
+}
 free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $why
   local a=$1 l mem disk
   case " $GONE " in *" $a "*) why="$a: withdrawn (user msg 4245)"; return 1 ;; esac
+  claimed "$a" && return 1
   "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$a\"" || { why="$a: not in machines.allowed"; return 1; }
   l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1 | cut -c1-200) ; case $l in ok:*) ;; *) why="$a: box rows: $l"; return 1 ;; esac
   l=$(look "$a") || { why="$a: no route (ssh failed)"; return 1; }
@@ -54,6 +64,10 @@ free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $w
   "$TTP" occupancy "$a" --step test > "$D/go1536.occ" 2>&1; [ $? = 75 ] && { why="$a: occupancy held: $(head -c 160 "$D/go1536.occ")"; return 1; }
   return 0
 }
+if [ "${1:-}" = --probe ]; then  # the task's wake check (coordinator update of 18:26 EST 12-08): one look at each host, starts nothing
+  for a in $CAND; do free "$a" && { echo "task 1536: $a reads free now: relaunch the chain to stage the render there"; exit 0; }; echo "$why" > "$D/go1536.probe.$a"; done
+  echo "task 1536: waits for yyz2-c31u02 or yyz2-d30u08 to read free (Quad's row, memory, disk, no other task's render or claim)"; exit 1
+fi
 waitfree() {  # $1 the aliases to try: two free looks in a row on one of them; the alias is left in $A
   local a n last=
   while :; do
@@ -68,8 +82,15 @@ waitfree() {  # $1 the aliases to try: two free looks in a row on one of them; t
     sleep 150
   done
 }
-launch() {
-  timeout 60 $SSH "$A" "mkdir -p $T/detach && cd $T/detach && rm -f bean-bf16.rc && { setsid nohup bash -c 'env CPUS=$CPUS THREADS=$THREADS bash $T/bin/job1536.sh >> bean-bf16.log 2>&1; echo \$? > bean-bf16.rc' > /dev/null 2>&1 < /dev/null & }" < /dev/null
+claim() {  # a sleeping process on $A whose command line the looks of other tasks' chains count as a render (ref1517.py), so none of them
+  # takes the host between this chain's second free look and its launch; it holds nothing else and ends by itself after an hour
+  timeout 60 $SSH "$A" "mkdir -p $T && cd $T && { setsid nohup bash -c ': claim of fasth3-t1536 for ref1517.py; sleep 3600; :' > /dev/null 2>&1 < /dev/null & echo \$! > claim.pid; }" < /dev/null
+}
+unclaim() {  # ends that process by its own pid, only while the pid is still the claim
+  timeout 60 $SSH "$A" "p=\$(cat $T/claim.pid 2> /dev/null); [ -n \"\$p\" ] && grep -qa 'claim of fasth3-t1536' /proc/\$p/cmdline 2> /dev/null && { kill -- -\$p 2> /dev/null || kill \$p; }; rm -f $T/claim.pid" < /dev/null
+}
+launch() {  # the job shell's command line names ref1517.py from its first second, so other chains' looks see the set-up too
+  timeout 60 $SSH "$A" "mkdir -p $T/detach && cd $T/detach && rm -f bean-bf16.rc && { setsid nohup bash -c ': ref1517.py of fasth3-t1536; env CPUS=$CPUS THREADS=$THREADS bash $T/bin/job1536.sh >> bean-bf16.log 2>&1; echo \$? > bean-bf16.rc' > /dev/null 2>&1 < /dev/null & }" < /dev/null
 }
 
 [ -e "$M/fetched" ] && { say "already fetched"; exit 0; }
@@ -78,7 +99,14 @@ launch() {
 
 # 1. the host
 if [ -s "$M/host" ]; then A=$(head -c 40 "$M/host"); else
-  waitfree "$CAND"; echo "$A" > "$M/host"; say "host: $A ($why)"
+  while :; do  # two free looks, then the claim; a tie with another task's chain goes to the other task
+    waitfree "$CAND"; h=$why
+    claim || { say "claim: ssh to $A failed"; sleep 150; continue; }
+    sleep 30  # a look of another chain that began before the claim showed has written its host marker by now
+    if claimed "$A"; then :; elif l=$(look "$A") && echo "$l" | grep -q 'otherref=0 '; then break; else why="$A: after the claim: ${l:-no route}"; fi
+    say "claim on $A given back ($why)"; unclaim; sleep 150
+  done
+  echo "$A" > "$M/host"; say "host: $A ($h)"
 fi
 case " $GONE " in *" $A "*) fail "the host marker names $A, a box withdrawn by user msg 4245: move $M aside first" ;; esac
 BOX=$(echo "$A" | sed 's/^yyz2-/bh-glx-803-/')
@@ -125,7 +153,7 @@ while :; do
   if [ "$alive" = 1 ]; then sleep 240; continue; fi
   if [ -z "$rc" ]; then
     if [ ! -e "$M/launched" ]; then launch || { say "launch: ssh failed"; sleep 120; continue; }
-      : > "$M/launched"; say "launched on $A"; sleep 120; continue; fi
+      : > "$M/launched"; say "launched on $A"; unclaim || say "unclaim: ssh failed (the claim ends by itself)"; sleep 120; continue; fi
     # launched, not alive, no exit code yet: the set-up runs under the job shell, whose pid is written only before the render
     if echo "$s" | grep -q 'setup=0'; then sleep 240; continue; fi
     n=$(( $(cat "$D/go1536.gone" 2> /dev/null || echo 0) + 1 )); echo $n > "$D/go1536.gone"
