@@ -51,3 +51,31 @@ flat after frame 3, i.e. a 5 % step over frames 0-4 remains; only a picture-refe
 ## Next: step 4
 Write tt-project/t1494/p0c1494.py (import ramp1487/confirm1487 from worktrees/t1487/tt-project/t1487, read only):
 p0c on the 11 clips of RULE.txt's addendum, rows against P-1..P-6 / Q-0, C-1..C-4, played pairs for three clips.
+
+## Step 4 (01:50 PST 12-08): form p0c on 11 ErosMax two-pass start-picture clips, machine rows done
+
+Script `tt-project/t1494/p0c1494.py` (rows | pair | table). Rows: `/home/smarton/fasth3/data/t1494/rows/<label>.json`;
+table body `/home/smarton/fasth3/private/erosmax-colour/t1494/rows-p0c.txt.body`; crop sheets `.../t1494/crops/`;
+played pairs (H44, F1, G1-44) `.../t1494/pairs/<label>-p0c-played-pair.mp4` + sheets. All machine lines pass on all 11.
+
+label  g_0   g_8   total | colour over picture at 0 2 4 8 24 48 120, as served | p0c | frame 8 after serving's pin (emulated): as served, prc, p0c
+H44   0.954 0.962 0.917 | 1.048 1.078 1.084 1.089 1.091 1.093 1.110 | 0.998 1.006 1.004 1.003 1.002 1.004 1.019 | 1.091 1.049 1.001
+H42   0.954 0.954 0.911 | 1.047 1.074 1.082 1.096 1.097 1.103 1.107 | 0.998 1.005 1.002 1.002 1.000 1.005 1.008 | 1.099 1.049 1.001
+H43   0.956 0.952 0.911 | 1.045 1.080 1.087 1.097 1.100 1.101 1.101 | 0.998 1.006 1.004 1.003 1.002 1.004 1.002 | 1.099 1.046 1.001
+F3    0.953 0.951 0.906 | 1.047 1.081 1.088 1.096 1.094 1.103 1.104 | 0.997 0.996 0.998 0.998 0.993 1.000 1.002 | 1.103 1.049 1.001
+F1    0.959 0.988 0.948 | 1.042 1.053 1.051 1.050 1.051 1.047 1.049 | 1.001 1.003 1.001 0.998 0.998 0.993 0.996 | 1.052 1.039 0.997
+G3    0.961 0.985 0.947 | 1.039 1.047 1.051 1.055 1.060 1.060 1.067 | 1.002 1.006 1.006 1.005 1.006 1.007 1.013 | 1.056 1.041 1.001
+G1-44 0.975 0.997 0.975 | 1.025 1.020 1.019 1.028 0.999 1.006 1.035 | 1.000 0.996 0.994 1.003 0.975 0.982 1.010 | 1.030 1.030 1.005
+G1-42 0.977 1.004 0.977 | 1.023 1.019 1.015 1.006 0.974 1.014 1.037 | 1.000 0.995 0.991 0.983 0.951 0.990 1.012 | 1.008 1.008 0.985
+G1-43 0.975 1.003 0.975 | 1.025 1.021 1.014 1.006 0.999 1.010 1.031 | 1.000 0.996 0.989 0.981 0.975 0.985 1.006 | 1.009 1.009 0.984
+G2    0.973 0.991 0.973 | 1.028 1.028 1.030 1.034 1.063 1.023 1.014 | 1.000 1.001 1.002 1.006 1.034 0.995 0.986 | 1.036 1.036 1.008
+F2    0.931 0.973 0.906 | 1.070 1.093 1.090 1.038 1.100 1.528 2.425 | 0.998 0.993 0.988 0.938 0.995 1.382 2.194 | 1.048 1.021 0.950
+
+First pass (trimmed against as served, raw export): PSNR luma 46.3-48.7 dB, PCC chroma 0.9978-0.9991. Flicker ratio
+1.000-1.005. Luma max diff 0.002-0.013. U and V apart at frame 0 after p0c 0.001-0.017 (< 0.03). Fur window detail
+p0c / as served at 8 24 120: H44 1.000 1.000 0.996, H42 1.007 1.000 1.006, H43 1.000 1.005 1.000, F3 1.000 1.005 1.000.
+The pin rows are my emulation of serving's pin step alone (cosine over 4 frames); on H44 it reads 1.025 1.057 at
+frames 1 2 where the web downloads read 0.999 1.018.
+
+Next: look at the crop sheets and one pair sheet per clip (P-6, C-1, pan background), write rows-p0c.txt (header +
+body), step-4 note, step 5 recommendation, ROWS note, obligation receipt, result.json.
