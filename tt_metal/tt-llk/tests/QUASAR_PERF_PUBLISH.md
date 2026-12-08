@@ -10,9 +10,20 @@ The tool is `helpers/perf/publish_manual.py`. Every file it writes has
 start time. If you publish the same run again, the new copy replaces the old one.
 
 Every file also records what executed the run: `platform` (`emulator`,
-`simulator` or `silicon`) and `platform_version` (its build, for example the
-emulator image). `platform` is mandatory. Numbers from two platforms must never
-share a trend.
+`simulator` or `silicon`) and its environment, the settings that change the
+numbers. Give each setting with `--env KEY=VALUE`:
+
+| Platform | Mandatory | Optional |
+| --- | --- | --- |
+| `emulator` | `l1_hash` (`on` or `off`) | `build` |
+| `simulator` | `l1_hash` (`on` or `off`), `model` (for example `stock`) | `build` |
+| `silicon` | | `l1_hash`, `fw` |
+
+The dashboard compares only runs with the same platform and the same
+environment. A change of environment starts a new trend line. The tool writes
+the environment to `platform_version` in one form, for example
+`build=<image>;l1_hash=on`. To add a setting, add its key to `ENV_KEYS` in
+`publish_manual.py`.
 
 ## Who can upload
 
@@ -28,7 +39,7 @@ writes the Parquet file and does not send it. Ask a listed person to send it.
 
    ```bash
    python -m helpers.perf.publish_manual publish \
-       --platform emulator --platform-version <build>
+       --platform emulator --env l1_hash=on --env build=<image>
    ```
 
    The default input is `perf_data/latest`, which is the last run. Use
@@ -37,7 +48,7 @@ writes the Parquet file and does not send it. Ask a listed person to send it.
 
    ```bash
    python -m helpers.perf.publish_manual publish \
-       --platform emulator --platform-version <build> \
+       --platform emulator --env l1_hash=on --env build=<image> \
        --upload --key ~/.ssh/<key>
    ```
 
@@ -61,14 +72,15 @@ column to that schema.
      "timestamp": "2026-08-14T09:00:00Z",
      "commit_sha": "<sha of the run>",
      "platform": "emulator",
-     "platform_version": "<build>"
+     "platform_version": "build=<image>;l1_hash=on"
    }
    ```
 
    `timestamp` is mandatory. It sets the run id and the run's position in the
-   trend. Without `commit_sha`, the run loads with commit `unknown`. If all
-   runs used the same platform, you can give `--platform` and
-   `--platform-version` to `backfill` instead.
+   trend. Without `commit_sha`, the run loads with commit `unknown`.
+   `platform_version` is the environment, in the form above. If all runs used
+   the same platform and environment, you can give `--platform` and `--env` to
+   `backfill` instead.
 3. Convert:
 
    ```bash

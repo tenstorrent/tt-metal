@@ -21,8 +21,12 @@ time of publishing, so publishing one run twice replaces it in the warehouse
 (the loader replays by RUN_ID) instead of adding a second copy.
 
 Every file also says what executed the run: ``platform`` (emulator,
-simulator or silicon) and ``platform_version`` (its build). Numbers from two
-platforms must never share a trend, so ``platform`` is mandatory here.
+simulator or silicon) and its environment, the settings that change the
+numbers (``--env l1_hash=on --env build=<image>``). Only runs with the same
+platform and environment share a trend. ``ENV_KEYS`` lists the keys each
+platform takes and ``REQUIRED_ENV`` the ones it must have; the tool writes the
+environment to ``platform_version`` in one form, ``build=<image>;l1_hash=on``,
+so two runs on one environment always match.
 
 Before a file leaves the machine, ``check_file`` applies the rules of the
 warehouse loader (data_airflow ``dags/pipelines/llk_perf_run``): the run
@@ -56,6 +60,21 @@ from .publish_run import _VALID_ARCHES, _run_csvs
 PIPELINE = "manual"
 
 PLATFORMS = ("emulator", "simulator", "silicon")
+
+# The environment keys of each platform: a tuple of allowed values, or None
+# for a free value such as a build. A new setting that changes the numbers is
+# a new key here.
+ENV_KEYS = {
+    "emulator": {"l1_hash": ("on", "off"), "build": None},
+    "simulator": {"l1_hash": ("on", "off"), "model": None, "build": None},
+    "silicon": {"l1_hash": ("on", "off"), "fw": None},
+}
+REQUIRED_ENV = {
+    "emulator": ("l1_hash",),
+    "simulator": ("l1_hash", "model"),
+    "silicon": (),
+}
+_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 
 # Same shape as core.RUN_ID_TEMPLATE. Not imported: core reaches the device
 # libraries, and this tool must run where they are absent.
@@ -170,6 +189,39 @@ def _check_platform(platform):
         raise ValueError(f"platform must be one of {PLATFORMS}, got {platform!r}")
 
 
+def parse_env(text):
+    """``"build=z1;l1_hash=on"`` (or ``["l1_hash=on", ...]``) -> a dict."""
+    pairs = text.split(";") if isinstance(text, str) else list(text or ())
+    env = {}
+    for pair in filter(None, (p.strip() for p in pairs)):
+        key, sep, value = pair.partition("=")
+        if not sep:
+            raise ValueError(f"environment entry is not key=value: {pair!r}")
+        if key.strip() in env:
+            raise ValueError(f"environment key {key.strip()!r} is given twice")
+        env[key.strip()] = value.strip()
+    return env
+
+
+def env_version(platform, env):
+    """``platform_version`` for ``env``, after checking it against ``ENV_KEYS``."""
+    keys = ENV_KEYS[platform]
+    for key, value in env.items():
+        if key not in keys:
+            raise ValueError(
+                f"{platform} has no environment key {key!r}; known: {sorted(keys)}"
+            )
+        allowed = keys[key]
+        if (allowed and value not in allowed) or not _ENV_VALUE_RE.match(value):
+            raise ValueError(
+                f"{key}={value!r} is not allowed; use {allowed or _ENV_VALUE_RE.pattern}"
+            )
+    missing = [k for k in REQUIRED_ENV[platform] if k not in env]
+    if missing:
+        raise ValueError(f"{platform} needs --env for {missing}")
+    return ";".join(f"{k}={env[k]}" for k in sorted(env)) or None
+
+
 def publish(
     run_dir,
     out_dir,
@@ -177,7 +229,7 @@ def publish(
     *,
     commit_sha,
     platform,
-    platform_version=None,
+    env=None,
     timestamp=None,
 ):
     """Convert one local run's CSVs to ``out_dir/llk_perf_<run_id>.parquet``.
@@ -188,6 +240,7 @@ def publish(
     if arch not in _VALID_ARCHES:
         raise ValueError(f"arch must be one of {_VALID_ARCHES}, got {arch!r}")
     _check_platform(platform)
+    platform_version = env_version(platform, env or {})
     csvs = _run_csvs(str(run_dir))
     if not csvs:
         raise ValueError(f"no CSVs under {str(run_dir)!r}")
@@ -211,15 +264,17 @@ def publish(
     return out, len(csvs)
 
 
-def plan_backfill(archive_root, arch, platform=None, platform_version=None):
+def plan_backfill(archive_root, arch, platform=None, env=None):
     """The runs under ``archive_root``, each with a ``manual`` run_id.
 
     Every run directory needs a ``run_meta.json`` with ``timestamp``: it fixes
     the run_id and the run's place in the trend. ``commit_sha`` should be
     there too; without it the run loads as commit ``unknown``. ``arch``
     defaults to ``arch`` when neither the sidecar nor the directory name says,
-    and ``platform`` / ``platform_version`` to the given values when the
-    sidecar omits them. A run must end up with a platform.
+    and ``platform`` / the environment to the given values when the sidecar
+    omits them. The sidecar's ``platform_version`` is an environment in the
+    ``build=<image>;l1_hash=on`` form. A run must end up with a platform and
+    a valid environment.
     """
     runs = []
     for run in discover_runs(archive_root, pipeline=PIPELINE):
@@ -238,6 +293,13 @@ def plan_backfill(archive_root, arch, platform=None, platform_version=None):
             raise ValueError(
                 f"{run.run_id}: {e} (set it in run_meta.json or pass --platform)"
             ) from None
+        try:
+            run_env = parse_env(run.platform_version) if run.platform_version else env
+            platform_version = env_version(run_platform, run_env or {})
+        except ValueError as e:
+            raise ValueError(
+                f"{run.run_id}: {e} (set platform_version in run_meta.json or pass --env)"
+            ) from None
         runs.append(
             replace(
                 run,
@@ -245,7 +307,7 @@ def plan_backfill(archive_root, arch, platform=None, platform_version=None):
                 pipeline=PIPELINE,
                 run_id=manual_run_id(run.timestamp, run_arch),
                 platform=run_platform,
-                platform_version=run.platform_version or platform_version,
+                platform_version=platform_version,
             )
         )
     ids = [r.run_id for r in runs]
@@ -317,6 +379,15 @@ def check_file(path):
     platform = run.get("platform")
     if platform not in PLATFORMS:
         problems.append(f"platform {platform!r} is not one of {PLATFORMS}")
+    else:
+        version = run.get("platform_version")
+        try:
+            if env_version(platform, parse_env(version or "")) != version:
+                problems.append(
+                    f"platform_version {version!r} is not in the canonical form"
+                )
+        except ValueError as e:
+            problems.append(f"platform_version {version!r}: {e}")
 
     timestamp = run.get("timestamp")
     try:
@@ -440,14 +511,12 @@ def _cmd_publish(a):
             a.arch,
             commit_sha=sha,
             platform=a.platform,
-            platform_version=a.platform_version,
+            env=parse_env(a.env),
             timestamp=a.timestamp,
         )
     except ValueError as e:
         raise SystemExit(f"publish: {e}")
     print(f"publish: wrote {out} from {n} CSV(s), commit {sha}, {a.platform}")
-    if not a.platform_version:
-        print("warning: no --platform-version; runs on two builds will look alike")
     if not a.upload:
         print("publish: not uploaded (pass --upload to send it)")
         return 0
@@ -456,7 +525,7 @@ def _cmd_publish(a):
 
 def _cmd_backfill(a):
     try:
-        runs = plan_backfill(a.archive, a.arch, a.platform, a.platform_version)
+        runs = plan_backfill(a.archive, a.arch, a.platform, parse_env(a.env))
     except ValueError as e:
         raise SystemExit(f"backfill: {e}")
     if not runs:
@@ -466,8 +535,6 @@ def _cmd_backfill(a):
     for run in runs:
         if run.commit_sha == "unknown":
             print(f"warning: {run.run_id}: no commit_sha; it loads as 'unknown'")
-        if not run.platform_version:
-            print(f"warning: {run.run_id}: no platform_version")
     failed = [r for r, e in report.items() if e.get("failed")]
     print(
         f"backfill: {len(runs) - len(failed)} of {len(runs)} run(s) written to "
@@ -493,6 +560,9 @@ def _cmd_check(a):
     return 1 if bad else 0
 
 
+_ENV_HELP = "a setting that changes the numbers, repeatable; see ENV_KEYS"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -516,7 +586,7 @@ def main(argv=None):
     p.add_argument(
         "--platform", required=True, choices=PLATFORMS, help="what executed the run"
     )
-    p.add_argument("--platform-version", help="its build, e.g. the emulator image")
+    p.add_argument("--env", action="append", metavar="KEY=VALUE", help=_ENV_HELP)
     p.add_argument(
         "--upload", action="store_true", help="also send it to the warehouse"
     )
@@ -534,7 +604,12 @@ def main(argv=None):
     b.add_argument(
         "--platform", choices=PLATFORMS, help="for runs whose run_meta.json omits it"
     )
-    b.add_argument("--platform-version", help="for runs whose run_meta.json omits it")
+    b.add_argument(
+        "--env",
+        action="append",
+        metavar="KEY=VALUE",
+        help="for runs whose run_meta.json omits platform_version; " + _ENV_HELP,
+    )
     b.set_defaults(func=_cmd_backfill)
 
     c = sub.add_parser("check", help="apply the loader's rules; send nothing")

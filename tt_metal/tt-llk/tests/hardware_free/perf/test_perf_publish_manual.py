@@ -8,12 +8,15 @@ Needs pandas + pyarrow and git, no chip. Nothing here opens an SFTP session.
 """
 
 import json
+import re
 import subprocess
 
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 from helpers.perf import publish_manual as pm
+
+ENV = {"l1_hash": "on"}
 
 
 def _csv(dir_, name, df):
@@ -77,7 +80,7 @@ def test_publish_writes_a_manual_quasar_file(tmp_path):
         "quasar",
         commit_sha="abc123",
         platform="emulator",
-        platform_version="zebu-2026.09",
+        env={"l1_hash": "on", "build": "zebu-2026.09"},
     )
 
     assert n == 1
@@ -89,7 +92,7 @@ def test_publish_writes_a_manual_quasar_file(tmp_path):
     assert set(df["commit_sha"]) == {"abc123"}
     assert df["pr_number"].isna().all()
     assert set(df["platform"]) == {"emulator"}
-    assert set(df["platform_version"]) == {"zebu-2026.09"}
+    assert set(df["platform_version"]) == {"build=zebu-2026.09;l1_hash=on"}
     # The Quasar-only metrics survive into the file the warehouse reads.
     assert "mean(SFPU_ISOLATE)" in df.columns
     assert "mean(L1_TO_L1[FPU])" in df.columns
@@ -100,10 +103,10 @@ def test_publish_twice_gives_the_same_run_id(tmp_path):
     run = tmp_path / "local-20261005T143012Z"
     _csv(run / "perf_pack_quasar", "perf_pack_quasar", _quasar_rows())
     first, _ = pm.publish(
-        run, tmp_path / "a", "quasar", commit_sha="abc123", platform="emulator"
+        run, tmp_path / "a", "quasar", commit_sha="abc123", platform="emulator", env=ENV
     )
     second, _ = pm.publish(
-        run, tmp_path / "b", "quasar", commit_sha="abc123", platform="emulator"
+        run, tmp_path / "b", "quasar", commit_sha="abc123", platform="emulator", env=ENV
     )
     assert first.name == second.name
 
@@ -116,7 +119,12 @@ def test_publish_is_strict_about_unknown_columns(tmp_path):
         ValueError, match="not_a_schema_column"
     ):
         pm.publish(
-            run, tmp_path / "out", "quasar", commit_sha="abc123", platform="emulator"
+            run,
+            tmp_path / "out",
+            "quasar",
+            commit_sha="abc123",
+            platform="emulator",
+            env=ENV,
         )
     assert not list((tmp_path / "out").glob("*.parquet"))
 
@@ -130,6 +138,43 @@ def test_publish_needs_a_known_platform(tmp_path):
         pm.publish(run, tmp_path / "out", "quasar", commit_sha="abc", platform="fpga")
 
 
+@pytest.mark.parametrize(
+    "env, expected",
+    [
+        ({}, "needs --env for ['l1_hash']"),
+        ({"l1_hash": "maybe"}, "l1_hash='maybe' is not allowed"),
+        ({"l1_hash": "on", "colour": "red"}, "no environment key 'colour'"),
+        ({"l1_hash": "on", "build": "a;b"}, "build='a;b' is not allowed"),
+    ],
+)
+def test_publish_refuses_a_bad_environment(tmp_path, env, expected):
+    run = tmp_path / "local-20261005T143012Z"
+    _csv(run / "perf_pack_quasar", "perf_pack_quasar", _quasar_rows())
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        ValueError, match=re.escape(expected)
+    ):
+        pm.publish(
+            run,
+            tmp_path / "out",
+            "quasar",
+            commit_sha="a",
+            platform="emulator",
+            env=env,
+        )
+
+
+def test_parse_env_reads_both_forms():
+    assert pm.parse_env("build=z1;l1_hash=on") == {"build": "z1", "l1_hash": "on"}
+    assert pm.parse_env(["l1_hash=on", "build=z1"]) == {"build": "z1", "l1_hash": "on"}
+    assert pm.parse_env(None) == {}
+
+
+@pytest.mark.parametrize("text", ["l1_hash", "l1_hash=on;l1_hash=off"])
+def test_parse_env_refuses_a_bad_entry(text):
+    with pytest.raises(ValueError):  # allow-pytest.raises: no expect_error in LLK suite
+        pm.parse_env(text)
+
+
 def test_publish_rejects_an_empty_run(tmp_path):
     run = tmp_path / "local-20261005T143012Z"
     run.mkdir()
@@ -137,7 +182,12 @@ def test_publish_rejects_an_empty_run(tmp_path):
         ValueError, match="no CSVs"
     ):
         pm.publish(
-            run, tmp_path / "out", "quasar", commit_sha="abc123", platform="emulator"
+            run,
+            tmp_path / "out",
+            "quasar",
+            commit_sha="abc123",
+            platform="emulator",
+            env=ENV,
         )
 
 
@@ -155,7 +205,7 @@ def test_plan_backfill_names_runs_from_their_timestamp(tmp_path):
         "batch_2026_08_14",
         {"timestamp": "2026-08-14T09:00:00Z", "commit_sha": "c1"},
     )
-    (run,) = pm.plan_backfill(tmp_path, "quasar", "emulator")
+    (run,) = pm.plan_backfill(tmp_path, "quasar", "emulator", ENV)
     assert run.run_id == "manual-20260814-20260814T090000Z-quasar"
     assert run.pipeline == "manual"
     assert run.arch == "quasar"  # neither the sidecar nor the name says
@@ -167,17 +217,29 @@ def test_plan_backfill_prefers_the_sidecar_platform(tmp_path):
     meta = {
         "timestamp": "2026-08-14T09:00:00Z",
         "platform": "simulator",
-        "platform_version": "v7",
+        "platform_version": "model=stock;l1_hash=off",
     }
     _archive_run(tmp_path, "batch_a", meta)
-    (run,) = pm.plan_backfill(tmp_path, "quasar", "emulator", "z1")
-    assert (run.platform, run.platform_version) == ("simulator", "v7")
+    (run,) = pm.plan_backfill(tmp_path, "quasar", "emulator", ENV)
+    assert (run.platform, run.platform_version) == (
+        "simulator",
+        "l1_hash=off;model=stock",
+    )
+
+
+def test_plan_backfill_checks_the_sidecar_environment(tmp_path):
+    meta = {"timestamp": "2026-08-14T09:00:00Z", "platform_version": "zebu-2026.09"}
+    _archive_run(tmp_path, "batch_a", meta)
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        ValueError, match="batch_a: .*key=value"
+    ):
+        pm.plan_backfill(tmp_path, "quasar", "emulator", ENV)
 
 
 def test_plan_backfill_lowercases_the_sidecar_arch(tmp_path):
     meta = {"timestamp": "2026-08-14T09:00:00Z", "arch": " Quasar "}
     _archive_run(tmp_path, "batch_a", meta)
-    (run,) = pm.plan_backfill(tmp_path, "quasar", "Emulator")
+    (run,) = pm.plan_backfill(tmp_path, "quasar", "Emulator", ENV)
     assert (run.arch, run.platform) == ("quasar", "emulator")
     assert run.run_id.endswith("-quasar")
 
@@ -188,7 +250,7 @@ def test_plan_backfill_rejects_an_unknown_arch(tmp_path):
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
         ValueError, match="arch must be one of"
     ):
-        pm.plan_backfill(tmp_path, "quasar", "emulator")
+        pm.plan_backfill(tmp_path, "quasar", "emulator", ENV)
 
 
 def test_plan_backfill_needs_a_platform(tmp_path):
@@ -204,7 +266,7 @@ def test_plan_backfill_needs_a_timestamp(tmp_path):
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
         ValueError, match="no timestamp"
     ):
-        pm.plan_backfill(tmp_path, "quasar", "emulator")
+        pm.plan_backfill(tmp_path, "quasar", "emulator", ENV)
 
 
 def test_plan_backfill_rejects_two_runs_with_one_timestamp(tmp_path):
@@ -214,7 +276,7 @@ def test_plan_backfill_rejects_two_runs_with_one_timestamp(tmp_path):
     with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
         ValueError, match="share a timestamp"
     ):
-        pm.plan_backfill(tmp_path, "quasar", "emulator")
+        pm.plan_backfill(tmp_path, "quasar", "emulator", ENV)
 
 
 def test_backfill_cli_writes_one_file_per_run(tmp_path):
@@ -229,7 +291,7 @@ def test_backfill_cli_writes_one_file_per_run(tmp_path):
     out_dir = tmp_path / "out"
     rc = pm.main(
         ["backfill", "--archive", str(archive), "--out-dir", str(out_dir)]
-        + ["--platform", "emulator"]
+        + ["--platform", "emulator", "--env", "l1_hash=on"]
     )
 
     assert rc == 0
@@ -240,6 +302,7 @@ def test_backfill_cli_writes_one_file_per_run(tmp_path):
     ]
     df = pq.read_table(out_dir / names[0]).to_pandas()
     assert set(df["platform"]) == {"emulator"}
+    assert set(df["platform_version"]) == {"l1_hash=on"}
 
 
 def _git(cwd, *args):
@@ -295,7 +358,12 @@ def _published(tmp_path, stamp="20261005T143012Z"):
     run = tmp_path / f"local-{stamp}"
     _csv(run / "perf_pack_quasar", "perf_pack_quasar", _quasar_rows())
     out, _ = pm.publish(
-        run, tmp_path / "out", "quasar", commit_sha="abc123", platform="emulator"
+        run,
+        tmp_path / "out",
+        "quasar",
+        commit_sha="abc123",
+        platform="emulator",
+        env=ENV,
     )
     return out
 
@@ -347,6 +415,8 @@ def test_check_passes_a_published_file(tmp_path):
         ({"pipeline": "  "}, "'pipeline' is blank"),
         ({"run_id": "manual-20261005-20261005T143012Z-wormhole"}, "does not agree"),
         ({"platform": None}, "platform None"),
+        ({"platform_version": None}, "needs --env for ['l1_hash']"),
+        ({"platform_version": "l1_hash=on;build=z1"}, "not in the canonical form"),
         ({"timestamp": "1970-01-01T00:00:00Z"}, "outside 2020..2100"),
     ],
 )
