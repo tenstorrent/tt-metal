@@ -173,8 +173,10 @@ inline bool groupnorm_sharded_splits_groups(
     }
     const uint32_t group_size = width / num_groups;
     const uint32_t num_cores_c = width / per_core_width;
-    return (per_core_width % group_size != 0) ||
-           (num_groups >= num_cores_c ? num_groups % num_cores_c != 0 : num_cores_c % num_groups != 0);
+    const bool core_edge_cuts_a_group = per_core_width % group_size != 0;
+    const bool cores_do_not_split_groups_evenly =
+        num_groups >= num_cores_c ? num_groups % num_cores_c != 0 : num_cores_c % num_groups != 0;
+    return core_edge_cuts_a_group || cores_do_not_split_groups_evenly;
 }
 
 // Tiles the row-major path keeps resident in c_17 for one per-core group.

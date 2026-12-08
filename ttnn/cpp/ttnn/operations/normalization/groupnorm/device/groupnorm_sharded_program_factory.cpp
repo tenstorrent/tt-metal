@@ -141,8 +141,8 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
 
     // Groups that straddle channel cores (#40280): a channel core whose edges are not group edges. Each
     // core takes its channels as segments (see GroupNormSplitLayout); a group cut by a core edge is
-    // reduced in two parts and the two column senders swap their gathered partials. These layouts were
-    // rejected before, so every other layout keeps the code path it had.
+    // reduced in two parts and the two column senders swap their gathered partials. Only layouts the
+    // one-group-per-core checks below cannot express take this path; every other layout keeps its path.
     const bool split_groups = groupnorm_sharded_splits_groups(W, per_core_N, num_groups, is_height_sharding);
     GroupNormSplitLayout split_layout;
     if (split_groups) {
@@ -154,7 +154,11 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
             per_core_N);
         TT_FATAL(
             shard_orientation == ShardOrientation::ROW_MAJOR,
-            "group_norm: groups that span channel cores need a ROW_MAJOR shard orientation");
+            "group_norm: groups that span channel cores (num_groups={}, {} channels per core) need a ROW_MAJOR shard "
+            "orientation (got COL_MAJOR). Shard the input with ShardOrientation.ROW_MAJOR, or use a grid whose channel "
+            "cores divide num_groups.",
+            num_groups,
+            per_core_N);
         TT_FATAL(
             a.logical_shape()[3] == W,
             "group_norm: groups that span channel cores need a tile-aligned channel count (C={}, padded {})",
@@ -162,20 +166,31 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
             W);
         TT_FATAL(
             !input_mask.has_value(),
-            "group_norm: groups that span channel cores need input_mask=None; the kernel builds the masks");
+            "group_norm: groups that span channel cores (num_groups={}, {} channels per core) need input_mask=None "
+            "because the kernel builds the masks. Do not pass a mask from create_group_norm_input_mask for this grid.",
+            num_groups,
+            per_core_N);
         // The neighbour swap runs in the sender's gather loop, which only exists when a batch spans 2+ row cores.
         // With one, compute uses the core's own partial as the statistic and a shared group would miss its other half.
         TT_FATAL(
             num_cores_per_batch > 1,
-            "group_norm: groups that span channel cores need at least 2 cores per batch along the height ({} row "
-            "cores for {} batches)",
+            "group_norm: groups that span channel cores need at least 2 cores per batch along the height (got {} row "
+            "cores for {} batches). Use a grid with more cores along the height.",
             num_shards_r,
             num_batches);
         split_layout =
             make_groupnorm_split_layout(num_shards_c, per_core_N, num_datum_row_per_group, num_groups, tile_width);
         num_groups_per_core = split_layout.segments[0].size();
         num_cores_per_group = 1;  // every channel core is its own reduction column
-        TT_FATAL(per_core_Nt <= 32, "group_norm: at most 32 tiles per core when groups span channel cores");
+        // The compute kernel marks the output tiles it has written with one bit each in a uint32_t.
+        constexpr uint32_t max_split_tiles_per_core = 32;
+        TT_FATAL(
+            per_core_Nt <= max_split_tiles_per_core,
+            "group_norm: groups that span channel cores need at most {} tiles per core along the channels (got {}, "
+            "{} channels per core). Use more channel cores.",
+            max_split_tiles_per_core,
+            per_core_Nt,
+            per_core_N);
     }
 
     TT_FATAL(
@@ -676,10 +691,14 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     }
     if (split_groups) {
         TT_FATAL(
-            !pad.active, "group_norm: groups that span channel cores need a tile-aligned H*W (multiple of 32 rows)");
+            !pad.active,
+            "group_norm: groups that span channel cores need H*W to be a multiple of the tile height (got {}). Pad "
+            "H*W to a multiple of 32.",
+            pad.logical_hw);
         TT_FATAL(
             !negative_mask.has_value(),
-            "group_norm: groups that span channel cores need negative_mask=None; the kernel builds the masks");
+            "group_norm: groups that span channel cores need negative_mask=None because the kernel builds the masks. "
+            "Do not pass a negative mask for this grid.");
         writer_defines["GN_SPLIT_GROUPS"] = "1";
     }
     // writer compile time args
@@ -1216,11 +1235,15 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     // Split groups: neighbour-slot area on each column sender. Layout:
     // [from left: mean | var][from right: mean | var], each 2 * num_cores_per_mcast_group slots.
     if (split_groups) {
-        const uint32_t split_nbr_bytes = 4 * 2 * num_cores_per_mcast_group * 16;  // 16 = slot pitch
+        constexpr uint32_t split_slot_pitch_bytes = 16;
+        const uint32_t split_nbr_bytes = 4 * 2 * num_cores_per_mcast_group * split_slot_pitch_bytes;
         TT_FATAL(
             split_nbr_bytes <= static_cb.split_nbr_CB_size,
-            "group_norm: {} cores per column is too many for the neighbour slots of groups that span channel cores",
-            num_cores_per_mcast_group);
+            "group_norm: groups that span channel cores keep {} bytes of neighbour slots for {} cores per column, but "
+            "the circular buffer holds {}. Use fewer cores along the height.",
+            split_nbr_bytes,
+            num_cores_per_mcast_group,
+            static_cb.split_nbr_CB_size);
         constexpr uint32_t split_nbr_cb_index = tt::CBIndex::c_24;
         desc.cbs.push_back(CBDescriptor{
             .total_size = static_cb.split_nbr_CB_size,  // counted in GroupNormShardedStaticCbSizes::total

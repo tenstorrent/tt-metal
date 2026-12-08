@@ -2897,7 +2897,8 @@ SPLIT_GROUPS_VARIANTS = [
 
 
 def _split_groups_torch_input(N, C, H, W, num_groups, seed=0):
-    # Give every group its own mean and scale, so a channel normalized with a neighbour group's statistics shows up.
+    """NCHW bf16 input where every group has its own mean and scale, so a channel normalized with a neighbour
+    group's statistics shows up in the output."""
     torch.manual_seed(seed)
     torch_input = torch.randn((N, C, H, W))
     group_size = C // num_groups
@@ -2908,6 +2909,7 @@ def _split_groups_torch_input(N, C, H, W, num_groups, seed=0):
 
 
 def _split_groups_sharded_mem_config(rows, C, grid_x, grid_y):
+    """BLOCK_SHARDED, ROW_MAJOR-orientation L1 config over a grid_x (channel cores) by grid_y (row cores) grid."""
     shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
     shard_spec = ttnn.ShardSpec(shard_grid, (rows // grid_y, C // grid_x), ttnn.ShardOrientation.ROW_MAJOR)
     return ttnn.MemoryConfig(ttnn.types.TensorMemoryLayout.BLOCK_SHARDED, ttnn.types.BufferType.L1, shard_spec)
@@ -2917,6 +2919,8 @@ def _split_groups_sharded_mem_config(rows, C, grid_x, grid_y):
 @pytest.mark.parametrize("C, num_groups, grid_x, grid_y", SPLIT_GROUPS_SHAPES)
 @pytest.mark.parametrize("N, affine, layout, inplace", SPLIT_GROUPS_VARIANTS)
 def test_group_norm_sharded_split_groups(device, C, num_groups, grid_x, grid_y, N, affine, layout, inplace):
+    """Block-sharded group_norm where the channel cores do not split num_groups evenly, so some groups span two
+    cores. Output must match torch for ROW_MAJOR and TILE input, with and without gamma/beta, in place or not."""
     if layout == ttnn.TILE_LAYOUT and (C // grid_x) % 32 != 0:
         pytest.skip("TILE block shards need a tile-aligned shard width")
     H, W = 32, 32
@@ -3037,7 +3041,7 @@ def test_group_norm_sharded_split_groups_rejects_unaligned_hw(device, expect_err
     sharded_mem_config = _split_groups_sharded_mem_config(padded_hw, C, grid_x, grid_y)
     tt_input = ttnn.to_memory_config(tt_input, sharded_mem_config)
 
-    with expect_error(RuntimeError, "multiple of 32 rows"):
+    with expect_error(RuntimeError, "span channel cores need H.W to be a multiple of the tile height"):
         ttnn.group_norm(
             tt_input,
             num_groups=num_groups,
