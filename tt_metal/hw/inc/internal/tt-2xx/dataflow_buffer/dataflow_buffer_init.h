@@ -487,8 +487,8 @@ FORCE_INLINE DfbImplicitSyncTxnMasks setup_dfb_implicit_sync(uint32_t tt_l1_ptr*
     const uint32_t t_after_cmdbuf = rdcycle();
 
     const uint32_t t_before_ie = rdcycle();
-    // A pending bit outlives its program. A later program without implicit sync still raises it with its writes,
-    // and the handler serves every pending bit, enabled or not. Clear the whole DFB id range (W0C) before enabling.
+    // Pending bits survive across programs. A program without implicit sync still raises them on DFB ids, and the
+    // handler serves every pending bit, enabled or not, acking tiles nobody posted. Wipe the DFB id range (W0C) first.
     constexpr uint64_t dfb_txn_id_bits = 0xFFFFFFFFULL & ~((1ULL << DFB_TXN_ID_BASE) - 1);
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         OVERLAY_RD_CMD_BUF,

@@ -565,8 +565,9 @@ extern "C" uint32_t _start1() {
                 asm volatile("fence w, w" ::: "memory");
                 g_remapper_configurator.reset_pair_high_watermark();
 #if defined(NOC_API_V1)
-                // The v1 command buffers are shared by every DM, and plain reads and writes reuse the transaction id
-                // left on them. With all DMs done, put back the 0 that firmware set at boot.
+                // Plain reads/writes reuse whatever trid is left on the cmd buf, and firmware only zeroes it at boot.
+                // v1 cmd bufs are shared by all DMs, so reset here once everyone is done. Doing it at one kernel's
+                // exit hangs the DMs still running.
                 ncrisc_noc_set_transaction_id(noc_index, OVERLAY_RD_CMD_BUF, 0 /*trid*/);
                 ncrisc_noc_set_transaction_id(noc_index, OVERLAY_WR_CMD_BUF, 0 /*trid*/);
 #endif
