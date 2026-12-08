@@ -24,11 +24,11 @@ struct AttnResBlockMixItem {
 // The split, from the named compile-time args every kernel of the op gets.
 template <typename Body>
 inline void for_each_attn_res_block_mix_item(Body body) {
-    constexpr uint32_t grid_x = get_named_compile_time_arg_val("grid_x");
-    constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-    constexpr uint32_t num_items = get_named_compile_time_arg_val("num_items");
-    constexpr uint32_t chunks_per_row = get_named_compile_time_arg_val("chunks_per_row");
-    constexpr uint32_t Wt = get_named_compile_time_arg_val("Wt");
+    constexpr uint32_t grid_x = get_arg(args::grid_x);
+    constexpr uint32_t num_cores = get_arg(args::num_cores);
+    constexpr uint32_t num_items = get_arg(args::num_items);
+    constexpr uint32_t chunks_per_row = get_arg(args::chunks_per_row);
+    constexpr uint32_t Wt = get_arg(args::Wt);
 
     const uint32_t core = get_absolute_logical_y() * grid_x + get_absolute_logical_x();
     for (uint32_t item = core; item < num_items; item += num_cores) {
