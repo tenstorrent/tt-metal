@@ -25,6 +25,7 @@
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/reflection.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -141,7 +142,7 @@ void check_list_sizes(const T& value, const RouterListSizes& sizes, const std::s
         if (value.has_value()) {
             check_list_sizes(*value, sizes, path, violations);
         }
-    } else if constexpr (ttsl::is_specialization_v<T, std::vector> || detail::is_std_array_v<T>) {
+    } else if constexpr (ttsl::is_specialization_v<T, std::vector> || visualizer::is_std_array_v<T>) {
         check_each(value, [](size_t index) { return std::to_string(index); });
     } else if constexpr (ttsl::is_specialization_v<T, std::variant>) {
         std::visit([&](const auto& alternative) { check_list_sizes(alternative, sizes, path, violations); }, value);
@@ -152,7 +153,7 @@ void check_list_sizes(const T& value, const RouterListSizes& sizes, const std::s
     } else if constexpr (ttsl::concepts::Reflectable<T>) {
         reflect::for_each(
             [&](auto index) {
-                if constexpr (!detail::is_key_v<detail::member_type_t<index, T>>) {
+                if constexpr (!detail::is_key_v<visualizer::member_type_t<index, T>>) {
                     check_list_sizes(
                         reflect::get<index>(value),
                         sizes,
