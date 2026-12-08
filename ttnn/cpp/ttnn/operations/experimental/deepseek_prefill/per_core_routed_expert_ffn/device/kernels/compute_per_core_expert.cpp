@@ -25,12 +25,14 @@
 
 #include "routed_expert_glu.hpp"
 
-// The activation's 2^f polynomial degree and Newton steps (routed_expert_glu.hpp).
+// The activation's 2^f polynomial degree and Newton steps (routed_expert_glu.hpp). 2 / 1: 34 SFPU instructions per row
+// instead of 46 (5 / 2, fp32-accurate); h differs from 5 / 2 by one bf16 ulp in ~14 % of values, with no change in the
+// MoE layer error or the MAGI-2 pipeline's CLIP (stage 9 swiglu.md).
 #ifndef GLU_EXP_DEG
-#define GLU_EXP_DEG 5
+#define GLU_EXP_DEG 2
 #endif
 #ifndef GLU_NEWTON
-#define GLU_NEWTON 2
+#define GLU_NEWTON 1
 #endif
 
 namespace {
