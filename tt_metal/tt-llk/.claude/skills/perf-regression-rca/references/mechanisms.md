@@ -13,6 +13,7 @@ where it looks. Each entry: where it shows, its **signature** in gate data and c
 | Same work per thread, a few cy/tile, both directions across configs | PHASE-OP-CUT, WH-PACK-PHASE |
 | Unpack RISC-V end wait grows, issue rate unchanged | the Tensix side became the bottleneck: PHASE-OP-CUT, a data or address change |
 | Every isolate the same or faster, `L1_TO_L1` slower; unpack faster | the threads meet at a new phase: PHASE-OP-CUT |
+| One op moves; the PR claims a gain with runtime arguments; the test passes literals | BINDING |
 | Test arguments changed in the PR | crossed arms first (SKILL step 5) |
 
 ## WH-LAYOUT: code position on Wormhole (internal IDs WH-1, WH-2, WH-3, WH-P)
@@ -72,3 +73,20 @@ where it looks. Each entry: where it shows, its **signature** in gate data and c
 - **Public write-up:** the #61665 comment (issuecomment-7362347651).
 - **Also seen:** #68413 (test change, Blackhole matmul 2x2x1 LoFi Bfp8_b): unpack -7.26, math
   -1.77, pack +0.02 cy/tile in the isolates, `L1_TO_L1` +0.70 cy/tile. Mechanism not proven.
+
+## BINDING: the test folds what production passes at runtime
+
+- **What:** the perf test calls an LLK function with literal arguments, so the compiler folds
+  the address and loop constants; production passes the same arguments at runtime. A change
+  that cuts instruction issue (replay, fewer RISC-V instructions per Tensix instruction) helps
+  the runtime binding, where issue is the limit, and can add cycles to the folded binding, where
+  the Tensix unit is the limit and the change adds slots.
+- **Signature:** only the changed op moves; the slowdown scales with the added slots per group
+  over the body length; rows that stay issue-bound in the test (for example 32-bit Dest) get
+  faster.
+- **Test:** measure the op with the arguments read through a `volatile` (runtime binding) on base
+  and head. Count the added Tensix instructions per group in the disassembly.
+- **Seen in:** #62767 (Wormhole topk merge replay: fused +13.5 %, stable +3 to +6 %, Float32 with
+  32-bit Dest -4 to -6 % in the test; -17 to -52 % with runtime arguments, from the PR).
+- **Verdict:** MORE-WORK in the test binding; justified by runtime-binding numbers. Ask for a
+  perf variant with runtime arguments, so the gate measures the production binding.

@@ -41,6 +41,18 @@
   `baseline_match_ref` in `merge-gate.yaml` to that main commit in the same commit. Then
   `gh workflow run merge-gate.yaml --ref <trial branch>`. The push needs the `workflow` scope.
 
+- **Merge queue:** a group's base can be the group commit of the PR ahead of it in the queue.
+  With a stale baseline, stage 1 then also flags that PR's regressions; stage 2 measures the
+  group base and reports them as "not reproduced". To isolate one PR, compare the
+  `points.csv` of two consecutive group heads that have the same baseline.
+- Before you analyse a queue run, check that the group commit holds the PR's latest commit
+  (`git merge-base --is-ancestor <pr commit> <group commit>`); the author may have pushed a fix
+  after the group was made. A re-queued group with the same PR code gives the same numbers.
+- The report labels a baseline "stale" only when it finds none for the group base. A
+  "merge baseline" can still be some commits older: count them and diff the LLK paths.
+- Only Blackhole blocks (`fail_on_regression` in `merge-gate.yaml`). A Wormhole regression
+  is reported to Slack and the PR merges. Check the PR state before you post a comment.
+
 ## Comparing code
 
 - `scripts/elfcmp.sh <arch> <node-file> <tree-a> <tree-b> <out>` builds one test on two trees

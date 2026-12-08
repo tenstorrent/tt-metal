@@ -62,7 +62,10 @@ Done when: every flagged row belongs to a cluster with a representative.
 ### 2. Split the diff
 
 Classify every hunk that can reach a measured kernel: LLK code on the measured path; test source
-or test argument; harness / profiler / firmware; toolchain; unreachable for this test.
+or test argument; harness / profiler / firmware; toolchain; unreachable for this test. A hunk in a
+shared test helper (`tests/helpers/include/`) reaches both arches, even in a PR for one arch.
+Compare how the test calls the code with how production calls it: a literal argument in the test
+folds at compile time, a runtime argument in production does not.
 
 Then compare the code of base and head for each representative with `scripts/elfcmp.sh` and
 `scripts/fdiff.py` (per-function disassembly diff, addresses ignored). This automates steps 1–3
