@@ -146,8 +146,9 @@ def _index_keys(dims, layer, weights, x, cos_sin, previous_keys):
     return k if previous_keys is None else torch.cat([previous_keys, k])
 
 
-def _select(dims, layer, weights, x, positions, cos_sin, keys):
-    """Top-k key positions ``[tokens, index_topk]`` of each query in ``x`` over the causal part of ``keys``."""
+def _index_score_blocks(dims, layer, weights, x, positions, cos_sin, keys):
+    """The indexer's score of each query in ``x`` against ``keys``, -inf past the query's position, as
+    ``(rows, scores [block, keys])`` blocks of queries."""
     dtype = x.dtype
     heads, width = dims.index_n_heads, dims.index_head_dim
 
@@ -163,8 +164,6 @@ def _select(dims, layer, weights, x, positions, cos_sin, keys):
 
     head_weights = (x @ w("weights_proj.weight").T) * heads**-0.5  # [tokens, heads]
     num_keys = keys.shape[0]
-    k_select = min(dims.index_topk, num_keys)
-    topk = torch.full((x.shape[0], dims.index_topk), -1, dtype=torch.int64)
     block = max(1, _MAX_SCORE_ELEMENTS // (heads * num_keys))
     key_positions = torch.arange(num_keys)
     keys_t = keys.T
@@ -172,7 +171,20 @@ def _select(dims, layer, weights, x, positions, cos_sin, keys):
         rows = slice(begin, begin + block)
         scores = F.relu(torch.matmul(q[rows], keys_t) * width**-0.5)  # [block, heads, keys]
         scores = torch.matmul(head_weights[rows, None, :], scores).squeeze(1)  # [block, keys]
-        scores = scores.masked_fill(key_positions[None, :] > positions[rows, None], float("-inf"))
+        yield rows, scores.masked_fill(key_positions[None, :] > positions[rows, None], float("-inf"))
+
+
+def index_scores(dims, layer, weights, x, positions, cos_sin, keys) -> torch.Tensor:
+    """The indexer's score ``[tokens, keys]`` that ``_select`` ranks (arguments as ``_select``'s), for tests that
+    compare scores rather than selections."""
+    return torch.cat([scores for _, scores in _index_score_blocks(dims, layer, weights, x, positions, cos_sin, keys)])
+
+
+def _select(dims, layer, weights, x, positions, cos_sin, keys):
+    """Top-k key positions ``[tokens, index_topk]`` of each query in ``x`` over the causal part of ``keys``."""
+    k_select = min(dims.index_topk, keys.shape[0])
+    topk = torch.full((x.shape[0], dims.index_topk), -1, dtype=torch.int64)
+    for rows, scores in _index_score_blocks(dims, layer, weights, x, positions, cos_sin, keys):
         values, indices = scores.topk(k_select, dim=-1)
         topk[rows, :k_select] = indices.masked_fill(values == float("-inf"), -1)
     return topk

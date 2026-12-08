@@ -29,13 +29,12 @@ import time
 
 import pytest
 import torch
-import torch.nn.functional as F
 from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import attention as oracle
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import INDEX_NORM_EPS, ML4Dims
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
@@ -139,31 +138,9 @@ def _config(case):
     return config, chunk
 
 
-def _scores(dims, layer, weights, x, positions, alpha, keys):
-    """The oracle's indexer score [tokens, keys] (_select's, before its top-k), -inf past each row's position."""
-    heads, width = dims.index_n_heads, dims.index_head_dim
-
-    def w(name):
-        return weights[f"indexer.{name}"].to(x.dtype)
-
-    q = F.layer_norm(x, (dims.hidden_size,), w("q_input_norm.weight"), w("q_input_norm.bias"), INDEX_NORM_EPS)
-    q = (q @ w("wq_b.weight").T).view(-1, heads, width)
-    q = oracle.ssmax_scale(q, positions, w("softmax_scaling.scale"), w("softmax_scaling.bias"))
-    rope = dims.rope_dim(layer)
-    if rope:
-        cos_sin = oracle._cos_sin(dims, layer, alpha, positions, x.dtype)
-        q = torch.cat([oracle.rotate_interleaved(q[..., :rope], *cos_sin), q[..., rope:]], dim=-1)
-    head_weights = (x @ w("weights_proj.weight").T) * heads**-0.5
-    out = torch.empty(x.shape[0], keys.shape[0])
-    for begin in range(0, x.shape[0], 256):
-        rows = slice(begin, begin + 256)
-        s = F.relu(torch.einsum("thd,kd->thk", q[rows], keys) * width**-0.5)
-        out[rows] = torch.einsum("th,thk->tk", head_weights[rows], s)
-    return out.masked_fill(torch.arange(keys.shape[0])[None, :] > positions[:, None], float("-inf"))
-
-
 def _oracle(config, dims, layers, weights, hidden, chunk):
-    """{(chunk index, layer): (output [chunk, hidden], topk [chunk, k], scores [chunk, keys] or None)} in fp32."""
+    """{(chunk index, layer): (output [chunk, hidden], topk [chunk, k], scores [chunk, keys] or None)} in fp32: the
+    oracle's attention, and on a full layer the indexer score its top-k ranks (index_scores)."""
     alpha = torch.as_tensor(config.lerope_alpha)
     states, result = {layer: None for layer in layers}, {}
     t0 = time.perf_counter()
@@ -188,18 +165,11 @@ def _oracle(config, dims, layers, weights, hidden, chunk):
             scores = None
             if runs:
                 topk = r.topk[0]
-                scores = _scores(dims, layer, weights[layer], x[0], positions, alpha, r.state.index_keys)
-                # The score above is the oracle's own: its top-k is the oracle's selection.
-                pinned = _recall(_topk(scores, dims.index_topk), topk, _full_rows(positions, dims.index_topk))
-                assert pinned > 0.999, f"the test's score composition drifted from the oracle's _select: {pinned}"
+                cos_sin = oracle._cos_sin(dims, layer, alpha, positions, x.dtype)
+                scores = oracle.index_scores(dims, layer, weights[layer], x[0], positions, cos_sin, r.state.index_keys)
             result[(c, layer)] = (r.output[0], topk, scores)
         logger.info(f"oracle: chunk {c} of layers {layers} in {time.perf_counter() - t0:.1f}s")
     return result
-
-
-def _topk(scores, k):
-    values, indices = scores.topk(min(k, scores.shape[-1]), dim=-1)
-    return indices.masked_fill(values == float("-inf"), -1)
 
 
 def _full_rows(positions, k):
