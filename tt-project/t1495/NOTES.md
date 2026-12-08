@@ -333,3 +333,34 @@ yyz2-d30u08 busy (Quad), yyz2-d26u02 task 1469's render, yyz2-c31u02 busy. 0 cli
 With TAKE_S=14400 and the cap of 19:15 PST in `until-yyz2-d35u08`, that host can still be taken today only if its row
 reads free again (two reads) before about 15:15 PST; after that another host or another day.
 Chains alive: go1495wi (pid file W/chain.pid, FIND_S=43200 from 10:39 PST) and go1495nc (N/chain.pid).
+
+## Run 5866 (12-08, 15:18-15:40 PST = 18:18-18:40 EST): the ten boxes of user message id 4245 are out
+The update: the owner of ten Beanfield boxes asked for all workloads on them to stop (yyz2-b20u08, c28u02, c31u08,
+d27u08, c21u02, d30u20, b20u20, d35u08, d26u02, c28u08). Hosts left for this task: yyz2-d30u08 and yyz2-c31u02.
+
+Done
+- Hold files `hold-<box>` for the ten in /home/smarton/fasth3/data/t1495 (check_box reads them each round).
+- Commit 44bb0f666bf6: go1495.sh `NEVER` names the ten, `PREF` is "yyz2-d30u08 yyz2-c31u02"; stage1495.sh refuses
+  the ten. The chain's host list is now `yyz2-d30u08 yyz2-c31u02` (go.log line of 15:20:18 PST).
+- Old chains stopped with `ttp detach --stop` (go1495wi, go1495nc of run 5765). New ones from run 5866:
+  go1495wj (arm W, FIND_S=172800 = 48 h from 15:20 PST) and go1495nd (arm N, FIND_S=259200 WAITW_S=172800); launch
+  lines as in "Launch line (arm W)" above, N with `--results` on N/state.
+- Nothing of ours on the ten: yyz2-d26u02 never got a file (stage1495.sh refused it before any copy at 07:23 PST,
+  go.state has no staged line for it; the coordinator read at 18:12 EST that the folder is not there and no process of
+  ours runs). Machine change #8207 closed with that evidence. yyz2-d35u08 was never taken, no change record.
+  ssh to yyz2-d26u02 is refused by the hook now (known outage: withdrawn), so no read of our own was made.
+- Still open: machine change #8178 (yyz2-d30u08: staged folder /mnt/raid/smarton/fasth3-t1495, no process); the
+  chain uses it when it takes that host; `clean1495.sh W` removes it at the end.
+- `until-yyz2-d35u08` in the data folder is dead text now (the hold file and NEVER win).
+
+State: 0 clips, 0 saved forwards. 15:20 PST: yyz2-d30u08 busy (Quad #15165 parity, next check 15:21 PST),
+yyz2-c31u02 busy (Quad #15372 run.sh; others_device_ok no: tray 4 PCIe fault until DC's DIIM-916 repair, which the
+chain's check also refuses). The chain reads both every 4 minutes.
+
+Exact next step: unchanged. Wait probe `bash tt-project/t1495/bean/wake1495.sh`; by marker under
+/home/smarton/fasth3/data/t1495/W: P1-FRAMES -> interim rows, CLIP -> rows and look, outcome by Addendum 18,
+`clean1495.sh W`, end notes to Quad. EXIT 7 (no box in 48 h) -> launch again; EXIT 8 -> read the tail of W/go.log.
+If the user hands one of the ten back: remove its `hold-<box>` file and take it out of NEVER in go1495.sh and of the
+case line in stage1495.sh, then launch the chains again.
+Budget: the task had about $17 left at the start of this run; the reading run after a clip (rows, look, outcome) needs
+most of that, so a second arm's reading may need more budget from the coordinator.
