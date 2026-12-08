@@ -277,6 +277,7 @@ class MiniMaxH3Transformer3DModel(Module):
         freq_dim: int = 256,
         time_embed_hidden_dim: int = 5376,
         time_embed_dim: int = 2688,
+        temb_from_host: bool = False,
         # `rope_freq_dim` sets how many of each head's channels rotate: the reference builds cos/sin
         # of width 2 * 3 * rope_freq_dim and passes the rest of the head through. The tables
         # themselves are still the caller's job (see `prepare_rope_tables`), but attention needs the
@@ -386,6 +387,7 @@ class MiniMaxH3Transformer3DModel(Module):
             )
         )
         self.two_time: MiniMaxH3TwoTime | None = None
+        self.temb_from_host = temb_from_host
 
         # 3. Text stream refiner. It runs before the packed sequence is fractured, so its text stream
         # is replicated on SP and attention is local.
@@ -585,6 +587,7 @@ class MiniMaxH3Transformer3DModel(Module):
         timestep: [1, 1, num_slots, 1] float32, replicated. Unscaled, in [0, 1].
             With `adaln_curve`, `timestep` is the curve embedding instead:
             [1, 1, num_slots, CURVE_PAD] float32, see `adaln_curve_embedding`.
+            With `temb_from_host`, the [1, 1, num_slots, time_embed_dim] temb from host instead.
         endpoint_timestep: like `timestep`, each slot's step endpoint `r`. Required when `two_time` is set.
         adaln_indices: [1, 1, 1, S_padded_local] integers, `timestep_indices * 3 + token_tags`, built
             for the padded global sequence and sharded on SP
@@ -751,7 +754,7 @@ class MiniMaxH3Transformer3DModel(Module):
     def prepare_modulation(self, timesteps: ttnn.Tensor, endpoint_timesteps: ttnn.Tensor | None = None) -> None:
         """Project every block's adaLN tables for a whole denoise at once (see the block's `prepare_modulation`).
 
-        timesteps / endpoint_timesteps: [1, 1, rows, 1] float32, replicated: the `timestep` (and
+        timesteps / endpoint_timesteps: [1, 1, rows, width] float32, replicated: the `timestep` (and
         `endpoint_timestep`) forward inputs of every step stacked, plus any padding rows. A forward then passes
         the row numbers of its step as `modulation_row_indices`. Release with `release_modulation`.
         """
@@ -872,6 +875,9 @@ class MiniMaxH3Transformer3DModel(Module):
 
     def time_embedding(self, timestep: ttnn.Tensor, endpoint_timestep: ttnn.Tensor | None = None) -> ttnn.Tensor:
         """`temb` for `forward`'s `timestep` / `endpoint_timestep` inputs: `[1, 1, num_slots, time_embed_dim]`."""
+        if self.temb_from_host:
+            # HyperFlow Flash: the pipeline embeds both times on host, so `timestep` is the whole temb.
+            return timestep
         if self.adaln_curve:
             # Pruned ComfyUI weights: `timestep` already carries the curve embedding.
             temb = timestep

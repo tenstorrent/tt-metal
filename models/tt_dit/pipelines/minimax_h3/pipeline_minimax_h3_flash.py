@@ -15,7 +15,6 @@ from loguru import logger
 
 import ttnn
 
-from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
@@ -77,7 +76,41 @@ class MiniMaxH3FlashLayout:
         base = {k: v for k, v in config.items() if k not in _FLASH_CONFIG_KEYS}
         base["num_layers"] = len(self.kept_blocks)
         base["time_embed_dim"] = self.padded_time_embed_dim
+        base["temb_from_host"] = True
         return base
+
+
+@dataclass(frozen=True)
+class MiniMaxH3FlashTimeEmbedding:
+    """Flash's two-time `temb` on host in float64: `emb_t + gate * (emb_r - emb_t)`, padded to `width`.
+
+    The two embeddings are hundreds of units apart and the mix is what is left of them (tens), so the mix
+    loses about two digits: float64 on host keeps the 16 channels every block reads exact to float32.
+    """
+
+    time: dict[str, torch.Tensor]
+    endpoint: dict[str, torch.Tensor]
+    gate: float
+    width: int
+    freq_dim: int = 256
+    max_period: float = 10000.0
+
+    def project(self, t: torch.Tensor) -> torch.Tensor:
+        half = self.freq_dim // 2
+        freqs = torch.exp(-torch.log(torch.tensor(self.max_period, dtype=torch.float64)) * torch.arange(half) / half)
+        arg = t.double().reshape(-1, 1) * freqs
+        return torch.cat([torch.cos(arg), torch.sin(arg)], dim=-1)
+
+    @staticmethod
+    def _embed(state: dict[str, torch.Tensor], freq: torch.Tensor) -> torch.Tensor:
+        hidden = torch.nn.functional.silu(freq @ state["linear_1.weight"].double().T + state["linear_1.bias"].double())
+        return hidden @ state["linear_2.weight"].double().T + state["linear_2.bias"].double()
+
+    def __call__(self, t: torch.Tensor, r: torch.Tensor) -> torch.Tensor:
+        emb_t = self._embed(self.time, self.project(t))
+        emb_r = self._embed(self.endpoint, self.project(r))
+        temb = emb_t + self.gate * (emb_r - emb_t)
+        return torch.nn.functional.pad(temb, (0, self.width - temb.shape[1])).float()
 
 
 def densify_lowrank(state: dict[str, torch.Tensor]) -> int:
@@ -210,6 +243,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
                 if (directory / name).is_file()
             )
         ).hexdigest()
+        self._flash_time_embedding: MiniMaxH3FlashTimeEmbedding | None = None
 
     @classmethod
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
@@ -260,27 +294,23 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         """Flash's own name in the tables of per-weights defaults: the plain model's rows are not Flash's."""
         return self._flash_digest
 
-    def _prepare_transformer(self):
-        transformer = super()._prepare_transformer()
-        if transformer.two_time is None:
-            # The device mixes both times, as for the 8-step HyperFlow. The endpoint embedder is read from the
-            # checkpoint and not from the converted cache, so it is there on a cache hit too.
-            time = transformer.time_embedder
-            endpoint = MiniMaxH3TimestepEmbedding(
-                in_channels=time.linear_1.in_features,
-                hidden_dim=time.linear_1.out_features,
-                out_dim=time.linear_2.out_features,
-                mesh_device=self.mesh_device,
+    def _timestep_rows(
+        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if endpoint is None:
+            raise ValueError("Flash has no single-time mode: every step needs its endpoints")
+        if self._flash_time_embedding is None:
+            # Read from the checkpoint and not from the converted cache, so it is there on a cache hit too.
+            keys = [prefix + key for prefix in ("time_embedder.", _ENDPOINT_PREFIX) for key in _TIME_EMBEDDER_KEYS]
+            stored = self._read_checkpoint_tensors(keys)
+            self._flash_time_embedding = MiniMaxH3FlashTimeEmbedding(
+                time={key: stored["time_embedder." + key] for key in _TIME_EMBEDDER_KEYS},
+                endpoint={key: stored[_ENDPOINT_PREFIX + key] for key in _TIME_EMBEDDER_KEYS},
+                gate=self.flash_layout.gate,
+                width=self.flash_layout.padded_time_embed_dim,
+                freq_dim=int(self._flash_config["freq_dim"]),
             )
-            endpoint.load_torch_state_dict(self._endpoint_embedder_state())
-            transformer.two_time = MiniMaxH3TwoTime(embedder=endpoint, gate=self.flash_layout.gate)
-        return transformer
-
-    def _endpoint_embedder_state(self) -> dict[str, torch.Tensor]:
-        """The endpoint embedder's float32 state, padded like the time embedder it is mixed with."""
-        state = self._read_checkpoint_tensors([_ENDPOINT_PREFIX + key for key in _TIME_EMBEDDER_KEYS])
-        pad_time_embed_dim(state, self.flash_layout.padded_time_embed_dim)
-        return {key[len(_ENDPOINT_PREFIX) :]: weight.float() for key, weight in state.items()}
+        return self._flash_time_embedding(timestep, endpoint), None
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         if self._warming:
@@ -306,6 +336,7 @@ __all__ = [
     "FLASH_SUBFOLDERS",
     "MiniMaxH3FlashLayout",
     "MiniMaxH3FlashPipeline",
+    "MiniMaxH3FlashTimeEmbedding",
     "compact_blocks",
     "densify_lowrank",
     "flash_state_to_base",
