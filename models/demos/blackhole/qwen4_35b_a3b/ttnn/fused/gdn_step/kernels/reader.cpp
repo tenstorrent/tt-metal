@@ -37,6 +37,13 @@ constexpr uint32_t gqa = value_heads / qk_heads;
 #ifndef GDN_ABLATE
 #define GDN_ABLATE 0
 #endif
+// F1 (QWEN4_GDN_FILL_UNROLL=1, perf only, bit-identical): fill_words stores 16 words per loop pass instead of 1. The
+// rolled loop is sw / addi / bne (3 instructions per word, 16.9 k instructions per call at B = 4 for the 5,632 words
+// the reader fills); unrolled it is 18 per 16 words. Same words, same value, same ascending order; the default (0)
+// keeps the original function text.
+#ifndef GDN_FILL_UNROLL
+#define GDN_FILL_UNROLL 0
+#endif
 #ifndef GDN_STATE_IN_WRITER
 #define GDN_STATE_IN_WRITER 0
 #endif
@@ -124,12 +131,40 @@ void read_pages(uint32_t cb_id, const Accessor& tensor, const uint32_t* page_ids
     }
 }
 
+#if GDN_FILL_UNROLL
+void fill_words(uint32_t l1_addr, uint32_t words, uint32_t value) {
+    CoreLocalMem<volatile uint32_t> dst(l1_addr);
+    uint32_t k = 0;
+    for (; k + 16 <= words; k += 16) {
+        dst[k + 0] = value;
+        dst[k + 1] = value;
+        dst[k + 2] = value;
+        dst[k + 3] = value;
+        dst[k + 4] = value;
+        dst[k + 5] = value;
+        dst[k + 6] = value;
+        dst[k + 7] = value;
+        dst[k + 8] = value;
+        dst[k + 9] = value;
+        dst[k + 10] = value;
+        dst[k + 11] = value;
+        dst[k + 12] = value;
+        dst[k + 13] = value;
+        dst[k + 14] = value;
+        dst[k + 15] = value;
+    }
+    for (; k < words; ++k) {  // the remainder (empty at every call site: the word counts are multiples of 16)
+        dst[k] = value;
+    }
+}
+#else
 void fill_words(uint32_t l1_addr, uint32_t words, uint32_t value) {
     CoreLocalMem<volatile uint32_t> dst(l1_addr);
     for (uint32_t k = 0; k < words; ++k) {
         dst[k] = value;
     }
 }
+#endif
 
 // Byte offset of tile row r (32 x 32 bf16 tile = 4 faces of 16 x 16): its left 16 columns, the right 16 are one face
 // (512 B) further.
