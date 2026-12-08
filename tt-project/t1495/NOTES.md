@@ -324,3 +324,12 @@ Exact next step: unchanged. Wait probe `bash tt-project/t1495/bean/wake1495.sh`;
 `clean1495.sh W` (closes the change records of yyz2-d30u08 #8178, yyz2-d26u02 #8207 and the one of yyz2-d35u08),
 end notes to Quad. After 19:15 PST 12-08 remove `until-yyz2-d35u08` only when the coordinator or Quad's row says the
 host is free again (the file ignores itself after 22:15 PST).
+
+State at the hand-off of run 5765 (10:50 PST = 13:50 EST 12-08): yyz2-d35u08 was NOT taken. Chain W's first free
+read of it was at 10:39:53 PST; at 10:45 PST Quad's row turned to `cpu-only` (Quad CPU-only test shard, no device,
+pid 2515699, until unknown, others_device_ok yes), so check_box refuses it ("Quad's row is not free (cpu-only)"),
+as the update orders (a row that is not free wins). Nothing staged there, no change record for it. Other hosts:
+yyz2-d30u08 busy (Quad), yyz2-d26u02 task 1469's render, yyz2-c31u02 busy. 0 clips, 0 saved forwards.
+With TAKE_S=14400 and the cap of 19:15 PST in `until-yyz2-d35u08`, that host can still be taken today only if its row
+reads free again (two reads) before about 15:15 PST; after that another host or another day.
+Chains alive: go1495wi (pid file W/chain.pid, FIND_S=43200 from 10:39 PST) and go1495nc (N/chain.pid).
