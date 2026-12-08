@@ -20,6 +20,10 @@ WP4 (the real 1x4 ring): the same round over ``Hooks`` = ``RingHooks`` (82 all-r
 pair d // 2), the per-lane QSA step inputs are per-device host feeds (``mesh_slices.PerDevice``); GDN / PLE / masks are replicated.  The verdict / draft token rows come from the gathered head: every
 round asserts they are IDENTICAL on all devices (``ChipMismatch``).
 
+Device-side verdict advance (``QWEN4_VERDICT_ADVANCE`` = 1 | 2, default OFF; ``fused/verdict_advance``, VERDICT_ADVANCE_DESIGN.md): the commit trace gets P1 (acc flags, next ids4, next positions, PLE write mask 1) in front of
+the GDN commit and, at level 2, P2 (the 7 PLE masks + the 8 QSA lane tables of the next round) behind the PLE ring commit; ``generate_mtp`` then feeds only the PLE rows of a round (a SEEDED round: the first round of a
+generation, and every round after a host-committed one, is host-fed as before and writes ``pos_dev``).  Unsupported modes (``va_refusals``) fall back to the host path with a warning; ``QWEN4_VERDICT_ADVANCE_STRICT=1`` raises instead.
+
 Prefill = forced-accept rounds over the prompt pairs (x = p[t], d = p[t+1], the MTP token row overridden by the true tokens so the draft KV is filled), one forced-reject round for an odd tail.
 ``generate_mtp(prefill="forced_traced")`` (B7 H5b): the forced pair rounds REPLAY a stage-B trace variant ``Bf`` whose draft reads the HOST-FED persistent ``forced_row`` instead of the
 resolved token row (same ops, no mid-stage read, no new sync); only the last pair of an even prompt (its d-row draft needs the model's own verdict) stays eager.
@@ -43,6 +47,7 @@ from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import moe_front_flag, page_cache, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import verdict_advance as va_mod
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp import MtpDraft
@@ -486,6 +491,15 @@ class MtpV2Model(Qwen4Model):
     _prefetch = None  # ``FeedPrefetch`` of the next round (``QWEN4_V2_FEED_THREAD`` c2 / c3), consumed by its ``round``
     _worker = None  # ``FeedWorker``, created by the first prefetch
     _addr_checked = False  # this round's ``GdnCommit.check_addresses`` already ran in the verdict wait (``QWEN4_V2_FEED_THREAD=c1``): ``commit`` skips it
+    va_level = 0  # QWEN4_VERDICT_ADVANCE actually in effect (0 = host path; refusals reset it)
+    va_p1 = va_p2 = None  # ``verdict_advance.AdvanceP1`` / ``TablesP2`` (S2)
+    va_refusal = ()  # why the flag was refused (empty = accepted or not requested)
+    _va_active = False  # ``generate_mtp`` runs the device-advanced loop (no draft_hook)
+    _va_seeded = False  # the device holds the NEXT round's feeds (the last commit was a device-advancing one)
+    _cm_va = None  # the device-advancing commit trace (P1 | GDN commit | PLE ring commit | P2)
+    _va_pos_expect = (
+        None  # the host pos of the round being read: its verdict wait also reads ``pos_dev`` (identity check)
+    )
     _pending = False  # a round ran and is not committed yet: ``commit`` is NOT idempotent (it rolls the GDN ring roles / flips ``sel``), see ``round`` / ``commit``
 
     def __init__(self, *a, draft_factory=None, **kw):
@@ -571,6 +585,7 @@ class MtpV2Model(Qwen4Model):
         self._bypass = False  # the current round runs EAGER even if a trace of its stage exists (an eager override round must not replay)
         self.lane_mutation = 0  # mutation sanity: QSA lane positions of user 1 off by this much
         self._write0_pos = None  # positions of the round whose PLE write mask of row 0 is already on the device (``round`` feeds it, ``commit`` consumes it)
+        self._init_va()
 
     def set_expert_log(self, log) -> None:
         self.expert_log = log
@@ -580,6 +595,7 @@ class MtpV2Model(Qwen4Model):
         self._drop_prefetch()
         super().reset_state()
         self._pending = False
+        self._va_seeded = False  # the device-held next-round feeds belong to the state that was just reset
         self.draft.reset()
         if self.ple_lane is not None:
             self.ple_lane.reset()
@@ -769,15 +785,32 @@ class MtpV2Model(Qwen4Model):
             raise ValueError(f"position {int(pos.max())} + 2 exceeds the context {self.opts.context}")
         pre = self._take_prefetch(x, d, pos)
         tp = time.perf_counter()
-        ids = torch.zeros(users, dtype=torch.int64)
-        ids[:n], ids[B : B + n] = x, d
-        self.parts.upload_ids(ids, self.ids4)
+        dev_fed = (
+            self._va_active and self._va_seeded
+        )  # the last commit was a device-advancing one: ids4 (and at level 2 the lane tables / PLE masks) are on the device
+        dev_tables = dev_fed and self.va_level >= 2
+        if dev_fed:
+            if self.lane_mutation or self.feed_pairs is not None:
+                raise RuntimeError("QWEN4_VERDICT_ADVANCE: a mutation-sanity knob was set after the loop was seeded")
+        else:
+            ids = torch.zeros(users, dtype=torch.int64)
+            ids[:n], ids[B : B + n] = x, d
+            self.parts.upload_ids(ids, self.ids4)
+            if (
+                self._va_active
+            ):  # the SEED: pos_dev <- the positions of this round (the commit trace's P1 advances it from here)
+                self.va_p1.seed(pos)
+        self._va_pos_expect = pos[:B].copy() if self._va_active else None
         tp = self._ph("ids", tp)
-        if pre is None or pre.lanes is None:
+        if dev_tables:
+            pass  # P2 of the previous commit wrote the 8 lane tables
+        elif pre is None or pre.lanes is None:
             self._feed_positions(pos)
         else:
             self._feed_positions(pos, join_feed(pre.lanes, "the lane tables"))
         tp = self._ph("lane_pos", tp)
+        if self._va_active and not dev_fed and self.va_level >= 2:
+            self._va_prepare_p2()  # after the first host feed created the step-input tensors
         ctx_after = None
         if self.uses_ple:
             if pre is None or pre.ple is None:
@@ -785,14 +818,17 @@ class MtpV2Model(Qwen4Model):
             else:
                 ctx_after = self._feed_ple_round(x, d, join_feed(pre.ple, "the PLE rows"))
             tp = self._ph("ple_rows", tp)
-            if pre is None or pre.taps is None:
+            if dev_tables:
+                self._write0_pos = None  # write0 and the 6 tap masks: P2 of the previous commit
+            elif pre is None or pre.taps is None:
                 self.ple_lane.set_taps(pos)
                 self.ple_lane.set_write0(pos)
+                self._write0_pos = pos.copy()
             else:
                 taps, write0 = join_feed(pre.taps, "the PLE masks")
                 self.ple_lane.set_taps(pos, taps)
                 self.ple_lane.set_write0(pos, write0)
-            self._write0_pos = pos.copy()
+                self._write0_pos = pos.copy()
             tp = self._ph("ple_taps", tp)
         ctx = StepCtx(0, 0, 0)  # no variant depends on a position
         if forced is not None:
@@ -832,18 +868,21 @@ class MtpV2Model(Qwen4Model):
                 logger.warning("QWEN4_V2_READ0: device-0 read unavailable (%s: %s): full reads", type(e).__name__, e)
         if y is None:
             pending = None
+            extra = (
+                (self.va_p1.pos_dev,) if self._va_pos_expect is not None else ()
+            )  # VA: pos_dev joins the identity check (A5)
             if (
                 self.check_chips and self.async_read
             ):  # the D2H of both rows queues behind the stage launches: one wake-up instead of two blocking reads
                 try:
-                    pending = self.parts.read_all_async((self.token_row, self.draft.draft_row))
+                    pending = self.parts.read_all_async((self.token_row, self.draft.draft_row, *extra))
                 except (
                     Exception
                 ) as e:  # noqa: BLE001 - an API problem must not cost the round: fall back to the blocking reads for good
                     self.async_read = False
                     logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
             if self.check_chips:
-                y, dd = self._read_rows_checked(pending)
+                y, dd = self._read_rows_checked(pending, with_pos=bool(extra))
             else:
                 y = self.parts.read_tokens(self.token_row, self._cand, self.chip)
                 dd = self.draft.read_rows(self.chip)
@@ -863,7 +902,7 @@ class MtpV2Model(Qwen4Model):
         if getattr(self, "check_chips", False) and self.read0:  # (host tests drive generate_mtp on fakes)
             self._read_rows_checked(None)
 
-    def _read_rows_checked(self, pending=None):
+    def _read_rows_checked(self, pending=None, with_pos=False):
         """The verdict (``token_row``) and draft (``draft_row``) rows of every device: they come from the gathered head, so all devices must hold the same ids, else
         the host's accept flags (read from device 0) would not describe the other devices' state.  Fails loudly.  ``pending`` = ``parts.read_all_async`` of both rows.
         """
@@ -879,6 +918,16 @@ class MtpV2Model(Qwen4Model):
                     f"d0 {a[0][: 2 * self.B].tolist()} vs {[a[d][: 2 * self.B].tolist() for d in bad]}"
                 )
             out.append(a[0])
+        if with_pos:  # VA: ``pos_dev`` of every device == the host's positions of this round, overflow word 0
+            a = got[2] if got is not None else self.parts.read_tokens_all(self.va_p1.pos_dev)
+            bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
+            if bad:
+                raise ChipMismatch(f"pos_dev differs on device(s) {bad} vs device 0 (round {self.stats['steps']})")
+            want = torch.as_tensor(self._va_pos_expect, dtype=torch.int64)
+            if not torch.equal(a[0][: self.B], want) or int(a[0][31]) != 0:
+                raise va_mod.VerdictAdvanceMismatch(
+                    f"pos_dev {a[0][: self.B].tolist()} (overflow word {int(a[0][31])}) != the host positions {want.tolist()} (round {self.stats['steps']})"
+                )
         y, dd = out
         return y, dd
 
@@ -892,13 +941,19 @@ class MtpV2Model(Qwen4Model):
         if self.ple_lane is not None:
             self.ple_lane.commit()
 
-    def commit(self, pos, acc):
+    def commit(self, pos, acc, advance=False):
         """Per-lane commit of the round just run: ``acc`` [B] bool (advanced 2), ``pos`` [B] = the round's positions.  One trace once traces are on.
-        Exactly once per round (audit 3, Q8): a second commit would roll the ring roles / flip ``sel`` again."""
+        Exactly once per round (audit 3, Q8): a second commit would roll the ring roles / flip ``sel`` again.
+        ``advance`` (``generate_mtp`` under ``QWEN4_VERDICT_ADVANCE``): the DEVICE derives acc / ids / positions (and at level 2 the masks and lane tables of the next round) from its own verdict rows in the
+        commit trace; the host uploads nothing (``acc`` / ``pos`` are only the host mirror)."""
         tp = time.perf_counter()
         if not self._pending:
             raise RuntimeError("MtpV2Model.commit: no uncommitted round (a commit is not idempotent)")
         self._pending = False
+        if advance:
+            self._commit_va(pos, acc, tp)
+            return
+        self._va_seeded = False  # a host-committed round: the device does not hold the next round's feeds
         steps = getattr(self, "stats", {}).get("steps", 0)  # (host tests build the model with __new__)
         if steps <= 3:
             phase("commit_start", n=steps - 1, committer=self.committer is not None)
@@ -936,6 +991,135 @@ class MtpV2Model(Qwen4Model):
         else:
             self._commit_body()
 
+    # ---- device-side verdict advance (QWEN4_VERDICT_ADVANCE, fused/verdict_advance) -------------------------------------------------------------------------
+    def va_refusals(self) -> list:
+        """Why the verdict advance cannot run on this model (empty = it can): every mode whose host feed the device programs do not reproduce bit for bit."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_flag
+
+        why = []
+        if getattr(self.opts, "mtp_k", 1) != 1:
+            why.append(f"MTP k = {self.opts.mtp_k} (k = 1 only)")
+        if self.committer is None:
+            why.append("QWEN4_GDN_COMMIT is off (the accept flags live in the GDN commit table)")
+        elif self.committer.rows != self.B:
+            why.append(f"the GDN commit has {self.committer.rows} lanes, the round {self.B} users")
+        if getattr(self.draft, "prune", None) is not None:
+            why.append("K5 pruned draft head (QWEN4_K5_SET): the draft row is not in token ids")
+        if qsa_flag.one_index_on():
+            why.append("K1 (QWEN4_QSA_ONE_INDEX=1)")
+        if self.lane_mutation or self.feed_pairs is not None or self.v2.mutate_ring:
+            why.append("a mutation-sanity knob is set (lane_mutation / feed_pairs / mutate_ring)")
+        if not 1 <= self.B <= 16:
+            why.append(f"B = {self.B} (1..16)")
+        if self.va_level >= 2:
+            if self.pairs is None or self.v2.pd is None:
+                why.append("S2 needs the 1x4 ring with per-device QSA pairs")
+            if not self.uses_ple or self.ple_lane is None:
+                why.append("S2 needs the PLE lane ring")
+        return why
+
+    def _va_refuse(self, why) -> None:
+        msg = f"QWEN4_VERDICT_ADVANCE={self.va_level} refused: " + "; ".join(why)
+        if va_mod.strict():
+            raise ValueError(msg)
+        logger.warning("%s (host path)", msg)
+        phase("va_refused", reasons=list(why))
+        self.va_level, self.va_refusal, self.va_p1, self.va_p2 = 0, tuple(why), None, None
+
+    def _init_va(self) -> None:
+        self.va_level = va_mod.level()
+        self.va_p1 = self.va_p2 = None
+        self.va_refusal = ()
+        self._va_active = self._va_seeded = False
+        if not self.va_level:
+            return
+        why = self.va_refusals()
+        if why:
+            self._va_refuse(why)
+            return
+        self.va_p1 = va_mod.AdvanceP1(
+            self.mesh, self.B, self.committer.rows, self.opts.context, self.token_row, self.draft.draft_row, self.ids4,
+            self.committer.table, self.ple_lane.write_masks[1] if self.ple_lane is not None else None,
+        )  # fmt: skip
+        phase("va_init", level=self.va_level, p1_l1_bytes=va_mod.l1_bytes())
+
+    def _va_prepare_p2(self) -> None:
+        """Level 2: build P2 once, after the first host feed created the step-input tensors it writes (idempotent; the P2 persistent tensors were allocated at build)."""
+        if self.va_p2 is not None or self.va_level < 2:
+            return
+        raise NotImplementedError(
+            "verdict advance level 2 (P2) is not built yet"
+        )  # S2: filled in with fused/verdict_advance/tables.py
+
+    def _commit_body_va(self):
+        """The device-advancing commit trace: P1 (flags, next ids4 / pos_dev, write mask 1) | GDN commit | PLE ring commit | P2 (level 2: masks + lane tables of the next round)."""
+        self.va_p1.run()
+        self.committer.run()
+        if self.ple_lane is not None:
+            self.ple_lane.commit()
+        if self.va_p2 is not None:
+            self.va_p2.run()
+
+    def _commit_va(self, pos, acc, tp) -> None:
+        if not (self._va_active and self.va_p1 is not None):
+            raise RuntimeError("MtpV2Model.commit(advance=True) outside a QWEN4_VERDICT_ADVANCE generation")
+        if self._addr_checked:  # checked in this round's verdict wait (c1)
+            self._addr_checked = False
+        else:
+            self.committer.check_addresses()  # audit M2: every round, as ``set_accept`` does on the host path
+        self.committer._host[: self.committer.rows] = (np.asarray(acc) != 0).astype(
+            np.int32
+        )  # the host mirror of the table words (the device wrote them)
+        self._write0_pos = None
+        tp = self._ph("accept_masks", tp)  # nothing is built or uploaded: ~0
+        if self.opts.use_trace and self.driver is not None:
+            if self._cm_va is None:
+                phase("commit_va_eager_start")
+                self._commit_body_va()  # eager (compile), a real commit
+                self.driver.sync()
+                phase("commit_va_eager_done")
+                self._cm_va, _ = self.driver.capture(self._commit_body_va)  # records only
+                phase("commit_va_captured")
+            else:
+                self.driver.replay(self._cm_va, blocking=False)
+                self._ph("commit_launch", tp)
+        else:
+            self._commit_body_va()
+        self._va_seeded = True
+
+    def _va_check(self, pos, acc, nx, nd, npos) -> None:
+        """``QWEN4_VERDICT_ADVANCE_CHECK=1``: after the commit, every device-written buffer of every device == the bytes the host path would have uploaded for the next round (``VerdictAdvanceMismatch``).
+        Slow (a device sync + readbacks every round): the silicon CHECK cell, never a timing cell."""
+        if self.driver is not None:
+            self.driver.sync()
+        B, bad = self.B, []
+        n = lambda t: self.parts.read_all(t)  # noqa: E731  [devices, *shape]
+        want_ids = torch.from_numpy(va_mod.host_ids_row(nx, nd, B).astype(np.int64))
+        for dev, a in enumerate(n(self.ids4).to(torch.int64) & 0xFFFFFFFF):
+            if not torch.equal(a.reshape(4, -1), want_ids.reshape(1, -1).expand(4, -1)):
+                bad.append(f"ids4 dev {dev}")
+        want_pos = torch.zeros(32, dtype=torch.int64)
+        want_pos[:B] = torch.as_tensor(np.asarray(npos), dtype=torch.int64)
+        for dev, a in enumerate(n(self.va_p1.pos_dev).to(torch.int64) & 0xFFFFFFFF):
+            if not torch.equal(a.reshape(32), want_pos):
+                bad.append(f"pos_dev dev {dev}")
+        want_flags = torch.zeros(va_mod.FLAG_WORDS, dtype=torch.int64)
+        want_flags[:B] = torch.as_tensor((np.asarray(acc) != 0).astype(np.int64))
+        for dev, a in enumerate(n(self.committer.table).to(torch.int64) & 0xFFFFFFFF):
+            if not torch.equal(a.reshape(-1)[: va_mod.FLAG_WORDS], want_flags):
+                bad.append(f"commit flags dev {dev}")
+        if self.ple_lane is not None:
+            want = self.ple_lane._onehot([int(p) + 1 if a else None for p, a in zip(pos, acc)]).bfloat16()
+            for dev, a in enumerate(n(self.ple_lane.write_masks[1])):
+                if not torch.equal(a.reshape(want.shape).view(torch.int16), want.view(torch.int16)):
+                    bad.append(f"PLE write mask 1 dev {dev}")
+        if self.va_p2 is not None:
+            bad += self.va_p2.check(self, npos)
+        if bad:
+            raise va_mod.VerdictAdvanceMismatch(
+                f"round {self.stats['steps']}: the device-written feeds differ from the host build: {bad}"
+            )
+
     def round_us(self, reps: int = 20, windows: int = 5, with_min: bool = False):
         """Replay-only microseconds of (the stage traces back to back, the commit trace); both must have been captured.  Median over the windows; ``with_min`` appends the two minima."""
 
@@ -953,7 +1137,10 @@ class MtpV2Model(Qwen4Model):
 
         handles = [self._traces[st.key(StepCtx(0, 0, 0))][0] for st in self.stages]
         rnd, rnd_min = timed(lambda: [self.driver.replay(h, blocking=False) for h in handles])
-        com, com_min = timed(lambda: self.driver.replay(self._cm, blocking=False))
+        cm = (
+            self._cm_va if self._cm_va is not None else self._cm
+        )  # VA: the loop's commit trace (replays advance pos_dev: timing only)
+        com, com_min = timed(lambda: self.driver.replay(cm, blocking=False))
         return (rnd, com, rnd_min, com_min) if with_min else (rnd, com)
 
     def close(self):
@@ -964,6 +1151,9 @@ class MtpV2Model(Qwen4Model):
         if self._cm is not None:
             self.driver.release(self._cm)
             self._cm = None
+        if self._cm_va is not None:
+            self.driver.release(self._cm_va)
+            self._cm_va = None
         for handle, _ in self._traces.values():
             self.driver.release(handle)
         self._traces.clear()
@@ -1049,10 +1239,43 @@ class MtpV2Model(Qwen4Model):
         rounds = []
         glue4 = "c4" in feed_levels()  # QWEN4_V2_FEED_THREAD c4: one tolist per row instead of 4 tensor reads per user
         more = lambda: min(len(e) for e in emitted) < new_tokens  # noqa: E731
+        use_va = self.va_level > 0 and self.va_p1 is not None
+        if use_va and draft_hook is not None:  # the hook replaces d with a value the device cannot know: the host path
+            if va_mod.strict():
+                raise ValueError("QWEN4_VERDICT_ADVANCE with a draft_hook (the hook's drafts are host values)")
+            logger.warning("QWEN4_VERDICT_ADVANCE: draft_hook given, this generation runs the host path")
+            use_va = False
+        self._va_active, self._va_seeded = use_va, False  # the first round of the generation is host-fed (the seed)
+        try:
+            return self._generate_loop(
+                B,
+                host,
+                x,
+                d,
+                pos,
+                emitted,
+                rounds,
+                glue4,
+                more,
+                tr,
+                prefill_s,
+                new_tokens,
+                draft_hook,
+                on_round,
+                use_va,
+            )
+        finally:
+            self._va_active = self._va_seeded = False
+            self._va_pos_expect = None
+
+    def _generate_loop(
+        self, B, host, x, d, pos, emitted, rounds, glue4, more, tr, prefill_s, new_tokens, draft_hook, on_round, use_va
+    ):
         if (
             draft_hook is not None and more()
         ):  # (the hook runs once per round that runs, at the end of the previous round: the prefetch needs the final d)
             d = draft_hook(0, emitted, d)
+        check = use_va and va_mod.check_enabled()
         while more():
             ro, ctx_after = self.round(x, d, pos)
             acc = (ro.y0 == d).numpy()
@@ -1061,7 +1284,14 @@ class MtpV2Model(Qwen4Model):
             nx, nd, npos = torch.where(at, ro.y1, ro.y0), torch.where(at, ro.d1, ro.d0), pos + adv
             if host is not None:
                 host.contexts[:B] = ctx_after[np.arange(B), adv]
-            self.commit(pos, acc)
+            if use_va:
+                self.commit(pos, acc, advance=True)
+            else:
+                self.commit(
+                    pos, acc
+                )  # (the flag-off call is unchanged: test fakes / harness wrappers keep their signature)
+            if check:
+                self._va_check(pos, acc, nx, nd, npos)
             if draft_hook is None:  # (with a hook the prefetch follows it, below)
                 self.prefetch_feeds(nx, nd, npos)  # c2 / c3: after the commit launch; no-op without the flag
             if glue4:
