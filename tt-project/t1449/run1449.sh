@@ -93,6 +93,7 @@ arms = next(ast.literal_eval(n.value) for n in ast.parse(open(sys.argv[1]).read(
 bad = [t for t in sys.argv[2].split(",") if t not in ("", "-") and (t.split("-") + [""] * 4)[3] not in arms]
 sys.exit(f"unknown arm in {bad}" if bad else 0)
 PY
+grep -q '^# READY1449' $DRIVER 2>/dev/null || { echo "T1449_INPUT the driver $DRIVER is not ready"; exit 3; }
 [ "$BUDGET" != check ] || { echo "T1449 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, file $H3_TRANSFORMER_FILE, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER|H3_VAE_TILE)' | sort | tr '\n' ' ')"; exit 0; }
 if [ "${T1449_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1449_${LABEL}_collect.py
@@ -100,7 +101,6 @@ if [ "${T1449_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and name
   (cd $R/tmp && T1449_ROOT=$R/tmp/collect T1449_DEADLINE=0 python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$DRV" -k test_t1449) || rc=$?
   exit $rc  # the driver copy stays in the data tree; the next run writes over it
 fi
-grep -q '^# READY1449' $DRIVER 2>/dev/null || { echo "T1449_INPUT the driver $DRIVER is not ready"; exit 3; }
 left=$((START + BUDGET - $(date +%s)))
 mkdir -p $O/home $R/tmp; cd $O || exit 3
 for f in stopped done; do [ ! -e $O/$f ] || mv -f $O/$f $O/$f.old; done

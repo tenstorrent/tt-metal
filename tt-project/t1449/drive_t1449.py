@@ -1,3 +1,4 @@
+# READY1449
 """Device driver for the colour gain of ErosMax clips over their first frames (rule
 /home/smarton/fasth3/private/erosmax-colour/RULE.txt). Every arm here sends MINIMAX_H3_PROMPT_KEYFRAMES=0, as serving
 does for these cells.
