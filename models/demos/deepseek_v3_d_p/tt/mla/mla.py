@@ -22,7 +22,12 @@ from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     resolve_has_indexer,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.mla_config import MLA_AGMM_CONFIG, MLA_MATMUL_CONFIG, MLA_SDPA_CONFIG
-from models.demos.deepseek_v3_d_p.tt.mla.rope import has_ssmax, identity_rope_tensors_indexed, ssmax_position_terms_host
+from models.demos.deepseek_v3_d_p.tt.mla.rope import (
+    has_ssmax,
+    identity_rope_tensors_indexed,
+    ssmax_position_terms_host,
+    ssmax_weight_host,
+)
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
     SAME_CHUNK_NEXT_LAYER,
     PresendStep,
@@ -93,18 +98,6 @@ class ttMLA:
             ssmax=has_ssmax(config),
             owns_kv=ttMLA.owns_kv(config, layer_idx),
         )
-
-    @staticmethod
-    def ssmax_weight_host(scale: torch.Tensor, bias: torch.Tensor, qk_head_dim: int) -> torch.Tensor:
-        """A layer's SSMax weight [1, 1, 2, heads * qk_head_dim] from its per-head ``softmax_scaling.scale`` and
-        ``.bias`` ([heads] each): row 0 is the scale and row 1 the bias of the head that owns each Q column (head h
-        owns columns [h * qk_head_dim, (h + 1) * qk_head_dim), q_proj's output layout). Against a row
-        ``[ln(pos + 1), 1]`` (rope.ssmax_position_terms_host) one matmul gives every column its head's
-        ``scale * ln(pos + 1) + bias``."""
-        assert (
-            scale.shape == bias.shape and scale.ndim == 1
-        ), f"SSMax scale {tuple(scale.shape)}, bias {tuple(bias.shape)}"
-        return torch.stack((scale, bias)).repeat_interleave(qk_head_dim, dim=-1).reshape(1, 1, 2, -1)
 
     @staticmethod
     def owns_kv(config, layer_idx: int) -> bool:
@@ -189,8 +182,6 @@ class ttMLA:
                     f"ttMLA layer {layer_idx}: mla_use_nope (every layer NoPE, rope columns kept) and no_rope_layers "
                     "(per-layer NoPE, no rope columns) are different layouts; a config states one"
                 )
-            if has_indexer:
-                raise pending("2.9", "a per-layer NoPE layer (no_rope_layers) with a DSA indexer")
         if not ttMLA.owns_kv(config, layer_idx):
             raise pending("2.7", f"attending to layer {config.kv_source_layers[layer_idx]}'s KV (kv_source_layers)")
         if config.q_lora_rank is not None:
@@ -199,9 +190,8 @@ class ttMLA:
                     f"ttMLA layer {layer_idx}: ssmax_scaling is applied to the rows of a direct Q (q_lora_rank None)"
                 )
             return
-        # Direct Q: q_proj maps the hidden state straight to the heads, so there is no q latent.
-        if has_indexer:
-            raise pending("2.9", "direct Q (q_lora_rank None) with a DSA indexer, whose queries come from the q latent")
+        # Direct Q: q_proj maps the hidden state straight to the heads, so there is no q latent (a DSA indexer then
+        # takes its queries from the hidden state, TtIndexer.queries_from_hidden).
         rope_scaling = getattr(config, "rope_scaling", None) or {}
         # (This also keeps llama_4_scaling_beta apart from ssmax_scaling: one per-chunk query-scale buffer.)
         for flag, set_ in (
@@ -296,7 +286,9 @@ class ttMLA:
             if not pattern_exists(f"{cache_name_prefix}.{name}{suffix}", "MLA"):
                 logger.debug(f"TTNN cache missing: {cache_name_prefix}.{name}{suffix}")
                 return False
-        if has_indexer and not TtIndexer.check_cache_complete(cache_path, cache_name_prefix, key_only=indexer_key_only):
+        if has_indexer and not TtIndexer.check_cache_complete(
+            cache_path, cache_name_prefix, key_only=indexer_key_only, direct_q=direct_q, ssmax=ssmax
+        ):
             return False
         return True
 
@@ -377,7 +369,7 @@ class ttMLA:
             # Kimi-K3 output gate: [hidden, num_heads * v_head_dim], same size as o_proj transposed.
             g_proj = state_dict["g_proj.weight"].transpose(-2, -1) if use_gate else None
             if ssmax:
-                ssmax_weight = ttMLA.ssmax_weight_host(
+                ssmax_weight = ssmax_weight_host(
                     state_dict["softmax_scaling.scale"], state_dict["softmax_scaling.bias"], qk_head_dim
                 )
         else:
@@ -2626,13 +2618,16 @@ class ttMLA:
         else:
             qr, kv_a = self._q_a_latent(hidden_states, seq_len_local, q_norm_mem_config), None
         indexer_qr, indexer_qr_kwargs = qr, {}
+        if self._ssmax and indexer_indices is None:
+            # The indexer's SSMax reads the same per-chunk position terms as this layer's (_ssmax_scale).
+            indexer_qr_kwargs["query_scale_terms"] = self._llama4_scale(kv_actual_isl, seq_len_local, metadata)
         if qr_rows is not None:
             # RMSNorm is per row, so each rank normalizes only its own rows: the indexer (if it runs) reads them, and the
             # same tensor is gathered for _q_stem afterwards instead of gathering raw rows and normalizing all of them.
             qr_local = self._q_a_norm_rows(qr_rows)
             ttnn.deallocate(qr_rows)
             if indexer_indices is None:
-                indexer_qr, indexer_qr_kwargs = qr_local, {"qr_tp_local": True}
+                indexer_qr, indexer_qr_kwargs = qr_local, {**indexer_qr_kwargs, "qr_tp_local": True}
 
         # DSA dispatch (v3.2 / GLM): the op graph is fixed by CONFIG — self._indexer and self._attention
         # are bound once at construction (sparsity × chunking), never by the runtime sequence length.

@@ -81,7 +81,9 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
             stems.insert(0, f"{prefix}.mla_repl.{name}")
         if not any(pattern_exists(f"{stem}*.tensorbin", "MLA") for stem in stems):
             return False
-    return not owns_indexer or TtIndexer.check_cache_complete(cache_path, f"{prefix}.mla")
+    return not owns_indexer or TtIndexer.check_cache_complete(
+        cache_path, f"{prefix}.mla", direct_q=direct_q, ssmax=ssmax
+    )
 
 
 def missing_trunk_categories(

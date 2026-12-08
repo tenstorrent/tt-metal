@@ -34,10 +34,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapt
 
 # What the shared device path lacks for this model, each with the work item that adds it. The item that
 # lands a feature removes its entry; build_runtime builds once the tuple is empty.
-PENDING_FEATURES = (
-    ("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),
-    ("tt_metal_tracker-5nmd.2.9", "indexer queries from the hidden state, and the indexer of a NoPE layer"),
-)
+PENDING_FEATURES = (("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),)
 
 
 class MistralLarge4Adapter(MLAPrefillAdapter):
