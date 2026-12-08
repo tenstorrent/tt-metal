@@ -237,6 +237,7 @@ DB_SCHEMA = [
     Column("valid_scores", "int64", True, "configuration"),
     Column("vector_mode", "string", True, "configuration"),
     Column("via_wrappers", "bool", True, "configuration"),
+    Column("held_addrmod", "bool", True, "configuration"),
     Column("use_runtime", "bool", True, "configuration"),
     Column("value_bits", "int64", True, "configuration"),
     Column("zero_point_bits", "int64", True, "configuration"),

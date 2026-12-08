@@ -1260,7 +1260,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_sfpu_zero_pad": "perf_sfpu_zero_pad"},
     },
     "perf_top32_rm": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "datum_bytes",
             "dest_acc",
@@ -1271,6 +1271,7 @@ PERF_TEST_SCHEMAS = {
             "formats.register_B",
             "formats.sfpu_dst",
             "formats.sfpu_src",
+            "held_addrmod",
             "loop_factor",
             "marker",
             "row_elements",

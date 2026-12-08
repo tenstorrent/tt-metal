@@ -13,6 +13,7 @@ from test_top32_rm import (
     ROW_ELEMENTS,
 )
 from test_top32_rm import test_top32_rm as _test_top32_rm
+from test_top32_rm import test_top32_rm_held_addrmod as _test_top32_rm_held_addrmod
 from test_top32_rm import test_top32_rm_pre_sorted as _test_top32_rm_pre_sorted
 from test_top32_rm import (
     test_top32_rm_pre_sorted_via_metal_wrappers as _test_top32_rm_pre_sorted_via_metal_wrappers,
@@ -97,6 +98,27 @@ def test_perf_top32_rm_pre_sorted_via_metal_wrappers(
     _test_top32_rm_pre_sorted_via_metal_wrappers(
         formats,
         row_elements,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    formats=FORMATS,
+    row_elements=[64, 160],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    **PERF_MEASUREMENT_AXES,
+)
+def test_perf_top32_rm_held_addrmod(
+    perf_report, formats, row_elements, dest_acc, run_types, loop_factor, is_perf
+):
+    _test_top32_rm_held_addrmod(
+        formats,
+        row_elements,
+        dest_acc,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
