@@ -274,3 +274,24 @@ renders them.
 
 Context row, task 1420 (8-step HyperFlow, seed 42, arm A twin against its CPU reference, export clips): luma PSNR
 mean 29.19 dB, PCC 0.9716, lowest 22.11 dB at frame 79 (pass1446.py, /home/smarton/fasth3/data/t1446/pass/s42-8step.json).
+
+## Run 5439 (20:19-20:40 PST 12-07): the d30u08 clean-up is folded into the wait
+
+All seven cells are done and the answer is in the chat (run 5376). What is left is mechanical: remove our idle folder
+/home/smarton/fasth3-ref1446 on yyz2-d30u08 (change entry 7905), close the entry, tell Quad.
+
+- The old probe passed at 20:19 PST on Quad's row reading `free`, but that row was made while the box did not answer
+  ssh (column 6: "no: box did not answer ssh (state unknown; read again next refresh)"): the bridge to every yyz2 box
+  dropped about 20:19 PST (no listener on 127.0.0.1:2251), and Quad's 12 h soak on the box (Quad task 15263, unit
+  tray-reliability.service, reliability.sh) is due to run until about 04:00 PST 12-08. Nothing was removed.
+- probe-d30u08.sh now passes only when the forward has a listener, Quad's row is free and was made with the box
+  answering, the box's lock is free, the box answers our ssh, and no tray soak runs on it (unit inactive, no
+  reliability.sh process); or when the clean-up's marker exists; or after 12:00 PST 12-08 (a run then decides).
+  Its not-yet reason is in /home/smarton/fasth3/data/t1446/probe-d30u08.state.
+- clean-d30u08.sh has the same guards on its own side (it reads the box again before the rm) and refuses with exit 3.
+- final-d30u08.sh is the wait's on_pass_cmd: it runs clean-d30u08.sh and, only on exit 0 with the marker
+  clean-d30u08.done, writes the done hand-off to $TTP_RESULT from final-d30u08.json (the full chat answer with the
+  box line filled in). Exit 3 wakes a run with the reason.
+- Next step for a woken run: read probe-d30u08.state and the finalizer's output tail; if the box is reachable and
+  Quad holds it for its next task (15302, from 04:05 PST 12-08), wait on the same probe again; never remove the
+  folder while a soak or another Quad run is on the box.
