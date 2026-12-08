@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """vb1487.py: read the VBench rows of task 1487's score list and print each pair (arm | as-served twin) with the
 V-1 line of RULE.txt's addendum of 05:26 PST 12-08 (the arm is not below its twin by more than 0.005 on a 0-1 scale,
-0.5 on a 0-100 scale). Reads only. Run with python3 -I. Exit 0: every row is there; 1: a row is missing (named)."""
+0.5 on a 0-100 scale). Reads only. Run with python3 -I. Exit 0: every row is there; 1: a row is missing (named).
+--line: one sentence for the notes instead of the table; exit 4 when an arm is over 0.02 below its twin (V-2)."""
 import json
 import os
 import sys
@@ -27,7 +28,7 @@ for line in open(os.path.join(D, "score.list")):
 if missing:
     print("missing rows:", " ".join(missing))
     sys.exit(1)
-worst = 0.0
+worst, out, misses = 0.0, [], []
 for label, arm, base in PAIRS:
     cells, ok = [], True
     for d in DIMS:
@@ -35,7 +36,20 @@ for label, arm, base in PAIRS:
         scale = 100.0 if max(a, b) > 1.5 else 1.0
         drop = (b - a) / scale
         worst = max(worst, drop)
-        ok = ok and drop <= 0.005
+        if drop > 0.005:
+            ok = False
+            misses.append("%s %s %.4f against %.4f" % (label, d.replace("_", " "), a, b))
         cells.append("%s %.4f | %.4f" % (d, a, b))
-    print("V-1 %s  %s: %s" % ("pass" if ok else "MISS", label, "; ".join(cells)))
+    out.append("V-1 %s  %s: %s" % ("pass" if ok else "MISS", label, "; ".join(cells)))
+if "--line" in sys.argv:  # one sentence for the notes (no | or &); exit 4: a drop over 0.02 (rule V-2)
+    head = (
+        "VBench (subject consistency, background consistency, imaging quality; %d pairs, each arm against its as-served twin, scored on the Beanfield host): "
+        % len(PAIRS)
+    )
+    if misses:
+        print(head + "below the twin by more than 0.005: " + "; ".join(misses) + "; largest drop %.4f" % worst)
+    else:
+        print(head + "no arm is below its twin by more than 0.005 (largest drop %.4f)" % worst)
+    sys.exit(4 if worst > 0.02 else 0)
+print("\n".join(out))
 print("largest drop of an arm under its twin: %.4f (line 0.005; told to the coordinator over 0.02)" % worst)
