@@ -327,6 +327,27 @@
         "noc_every_tensix"
       ],
       "note": "NOC data integrity, every Tensix core to every Ethernet core and the four corners to every destination, all 16 transaction types, burst 1, sources in waves: the C++ test's Noc01 since #66133. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_every_tensix reruns it for 5 passes with every Tensix core as a source to every destination, for more routes into each tile"
+    },
+    {
+      "key": "nd:noc-integrity-tensix-mcast",
+      "runner": "pytest",
+      "ids": [
+        "tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-tensix_mcast]"
+      ],
+      "opts": [
+        "--didt-workload-iterations=20",
+        "--determinism-check-interval=5",
+        "--timeout=1200"
+      ],
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1"
+      },
+      "timeout": 2400,
+      "check": "nd_report",
+      "fallbacks": [
+        "vf_sweep"
+      ],
+      "note": "NOC data integrity, multicast: every Tensix core to its next core in each NOC's direction (a chain over every router hop, through harvested and non-worker columns: SYS-5241), the four corners to the grid, their own row and column and the opposite ones; all 16 multicast transaction types (VC 4 and 5, linked or not, 2048 B and 64 B, with and without loopback), burst 1, every receiver read back. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept. No diagnostic reruns: every type and every Tensix core already run"
     }
   ]
 }

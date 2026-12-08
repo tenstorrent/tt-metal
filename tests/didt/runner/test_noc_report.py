@@ -14,6 +14,8 @@ ETH = "nd:noc-integrity-eth"
 REPORT = (TESTDATA / "noc_link_report_qbge20.txt").read_text()
 ALL_FAIL = (TESTDATA / "noc_link_report_all_fail_qbge20.txt").read_text()
 SOME_ROUTES = (TESTDATA / "noc_link_report_k15u08.txt").read_text()
+MCAST = (TESTDATA / "noc_mcast_link_report_qbge20.txt").read_text()
+MCAST_STEP = "nd:noc-integrity-tensix-mcast"
 SWEEP = (TESTDATA / "vf_sweep_noc_qbge20.txt").read_text()
 WEDGE = (TESTDATA / "noc_hang_vf_sweep_qbge20.txt").read_text()
 SIGNATURE = "vc 2, linked, 2048 B only (1 of 16 run)"
@@ -74,6 +76,31 @@ def test_a_tile_that_fails_on_some_routes_is_named():
         # each corner fails into the tile once, so no source is listed
         assert link["endpoints"] == [{"side": "dst", "endpoint": tile, **_counts(2, 4, "0x0004", only)}]
         assert link["endpoints_failing"] == 1
+
+
+def test_a_multicast_fault_is_named_by_shape_tile_and_type():
+    # A test-only fault on one multicast type (vc 4, loopback, linked, 2048 B) into core 2-2: loopback runs only where the
+    # sender is inside its rectangle, so 7 of the 904 cores read back fail on each NOC, all at that tile
+    sig = "vc 4, linked, 2048 B, loopback only (1 of 16 run)"
+    (report,) = noc_link_report(MCAST).values()
+    for n, link in enumerate(report["noc_links"]):
+        assert (link["noc"], link["fail"], link["pairs"], link["mask"]) == (n, 7, 904, "0x400000")
+        assert link["dst"] == {"tensix-mcast": _counts(7, 904, "0x400000", sig)}
+        assert link["shape"] == {
+            "column leak": _counts(1, 4, "0x400000", sig),
+            "grid": _counts(4, 476, "0x400000", sig),
+            "row": _counts(2, 44, "0x400000", sig),
+        }
+        tile = {"side": "dst", "endpoint": "tensix [logical 1-0, virtual 2-2]", **_counts(7, 11, "0x400000", sig)}
+        assert link["endpoints"][0] == tile and link["endpoints_failing"] == 3
+    assert report["txn"] == {"mask": "0x400000", "types": sig}
+
+
+def test_the_multicast_step_status_has_its_shapes(tmp_path):
+    _, steps, _ = _run(tmp_path, [MCAST_STEP], outcomes={"nd/noc-integrity-tensix-mcast": (MCAST, 1)})
+    s = steps[MCAST_STEP]
+    (d,) = s["devices"]
+    assert s["status"] == "FAIL" and d["noc_links"][1]["shape"]["grid"]["fail"] == 4
 
 
 def test_the_nd_device_carries_its_link_report():

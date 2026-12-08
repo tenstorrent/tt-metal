@@ -99,4 +99,10 @@ noc_link_report_k15u08.txt
   other 2 corners reach without a failure. The last check's FAILURE SUMMARY (pass 20), Chip map, ND summary (5/5
   checks), NOC link report, verdict.
 
+noc_mcast_link_report_qbge20.txt
+  bh-qbge-20 (QuietBox, 2x p300c) /localdev/avelickov/noc-runs/20261208-161540-mc/inject-loopback-2-2.log, the FAILURE
+  SUMMARY, Chip map, ND summary, NOC link report and verdict: tests/didt/test_noc_integrity.py::test_noc_integrity
+  [blackhole-1chips-tensix_mcast] on chip 0 alone, 1 pass, with a test-only fault on one multicast type
+  (NOC_TEST_INJECT_TXN=22: vc 4, loopback, linked, 2048 B) into core 2-2.
+
 Trailing spaces are stripped from the qbge20 and k15u08 files (pre-commit trailing-whitespace).
