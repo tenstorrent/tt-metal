@@ -4,11 +4,13 @@
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_SIGMA_GRIDS,
@@ -289,6 +291,39 @@ def test_a_file_model_that_adopts_flash_drops_its_file_until_release(tmp_path):
 
     MiniMaxH3FlashPipeline.release(pipeline)
     assert vars(pipeline) == before, "the file, its layout, time table and step heads are the model's own again"
+
+
+class _Embedder:
+    def __init__(self, **kwargs):
+        self.linear_1 = SimpleNamespace(in_features=256, out_features=40)
+        self.linear_2 = SimpleNamespace(out_features=16)
+        self.state = None
+
+    def load_torch_state_dict(self, state):
+        self.state = state
+
+
+def test_release_to_the_8_step_hyperflow_gets_both_time_embedders_on_the_next_transformer(tmp_path, monkeypatch):
+    """A server swapping Flash out with `release` alone: the transformer it builds next is the adapter's first again."""
+    states = {"time_embedder": {"t": 1}, "endpoint_time_embedder": {"r": 1}}
+    pipeline = _built_base_pipeline()
+    pipeline.__class__ = pt.MiniMaxH3TurboPipeline
+    pipeline.mesh_device, pipeline.coresident = None, True
+    pipeline.hyperflow = SimpleNamespace(
+        gate=0.25, num_forwards=8, assert_supports_task=lambda task: None, assert_supports_subfolder=lambda sub: None
+    )
+    pipeline._time_embedder_states = states  # fused and attached to the transformer Flash is about to replace
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    MiniMaxH3FlashPipeline.release(pipeline)
+
+    transformer = SimpleNamespace(time_embedder=_Embedder(), two_time=None)  # the caller's `_build_transformer`
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_prepare_transformer", lambda self: transformer)
+    monkeypatch.setattr(pt.MiniMaxH3TurboPipeline, "_fused_time_embedder_states", lambda self: states)
+    monkeypatch.setattr(pt, "MiniMaxH3TimestepEmbedding", _Embedder)
+    assert pipeline._prepare_transformer() is transformer
+    assert transformer.time_embedder.state == states["time_embedder"]
+    assert transformer.two_time is not None, "the 8-step model would run with one time embedder"
+    assert (transformer.two_time.embedder.state, transformer.two_time.gate) == (states["endpoint_time_embedder"], 0.25)
 
 
 def test_a_cache_without_the_partition_is_not_taken_for_flash(tmp_path, monkeypatch, expect_error):

@@ -235,6 +235,10 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         for name, value in overwritten.items():
             setattr(pipeline, name, value)
         pipeline.__class__ = previous
+        if hasattr(pipeline, "_time_embedder_states"):
+            # A HyperFlow adapter's fused embedders went with the transformer Flash replaced: the adapter fuses and
+            # attaches them again on the transformer the caller builds next.
+            pipeline._time_embedder_states = None
 
     def _load_flash(self, task: str, flash_path: str | os.PathLike | None) -> None:
         """What a Flash pipeline holds beside the base's state: its folder and layout."""
