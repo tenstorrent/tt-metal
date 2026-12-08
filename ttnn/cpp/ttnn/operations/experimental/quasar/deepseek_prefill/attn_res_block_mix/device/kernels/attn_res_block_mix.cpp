@@ -29,8 +29,8 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/minmax.hpp"
@@ -50,33 +50,33 @@ using attn_res::unroll;
 
 namespace {
 
-constexpr uint32_t cb_stats = get_named_compile_time_arg_val("cb_stats");
-constexpr uint32_t cb_rr = get_named_compile_time_arg_val("cb_rr");
-constexpr uint32_t cb_scores = get_named_compile_time_arg_val("cb_scores");
-constexpr uint32_t cb_shift = get_named_compile_time_arg_val("cb_shift");
-constexpr uint32_t cb_summed = get_named_compile_time_arg_val("cb_summed");
-constexpr uint32_t cb_exp = get_named_compile_time_arg_val("cb_exp");
-constexpr uint32_t cb_values = get_named_compile_time_arg_val("cb_values");
-constexpr uint32_t cb_weights = get_named_compile_time_arg_val("cb_weights");
-constexpr uint32_t cb_mass = get_named_compile_time_arg_val("cb_mass");
-constexpr uint32_t cb_closed_mask = get_named_compile_time_arg_val("cb_closed_mask");
-constexpr uint32_t cb_factor = get_named_compile_time_arg_val("cb_factor");
-constexpr uint32_t cb_shift_out = get_named_compile_time_arg_val("cb_shift_out");
-constexpr uint32_t cb_mass_out = get_named_compile_time_arg_val("cb_mass_out");
-constexpr uint32_t cb_partials = get_named_compile_time_arg_val("cb_partials");  // even site groups, for the writer
-constexpr uint32_t cb_partials_odd =
-    get_named_compile_time_arg_val("cb_partials_odd");  // odd site groups, for the reader
-
-constexpr uint32_t num_candidates = get_named_compile_time_arg_val("num_candidates");
-constexpr uint32_t num_partials = get_named_compile_time_arg_val("num_partials");
-constexpr uint32_t num_sites = get_named_compile_time_arg_val("num_sites");
+constexpr uint32_t num_candidates = get_arg(args::num_candidates);
+constexpr uint32_t num_partials = get_arg(args::num_partials);
+constexpr uint32_t num_sites = get_arg(args::num_sites);
 // fp32 bit patterns, which is what the SFPU scalar binops take.
-constexpr uint32_t inv_hidden_size = get_named_compile_time_arg_val("inv_hidden_size");
-constexpr uint32_t eps = get_named_compile_time_arg_val("eps");
-constexpr uint32_t sites_per_group = get_named_compile_time_arg_val("sites_per_group");
-constexpr uint32_t num_groups = get_named_compile_time_arg_val("num_groups");
-constexpr uint32_t num_closed_sites = get_named_compile_time_arg_val("num_closed_sites");
+constexpr uint32_t inv_hidden_size = get_arg(args::inv_hidden_size);
+constexpr uint32_t eps = get_arg(args::eps);
+constexpr uint32_t sites_per_group = get_arg(args::sites_per_group);
+constexpr uint32_t num_groups = get_arg(args::num_groups);
+constexpr uint32_t num_closed_sites = get_arg(args::num_closed_sites);
 constexpr bool has_closed_sites = num_closed_sites > 0;
+
+constexpr uint32_t cb_stats = dfb::stats;
+constexpr uint32_t cb_rr = dfb::rr;
+constexpr uint32_t cb_scores = dfb::scores;
+constexpr uint32_t cb_shift = dfb::shift;
+constexpr uint32_t cb_summed = dfb::summed;
+constexpr uint32_t cb_exp = dfb::exps;
+constexpr uint32_t cb_values = dfb::values;
+constexpr uint32_t cb_weights = dfb::weights;
+// Bound only with closed sites; without them nothing reads these ids.
+constexpr uint32_t cb_mass = has_closed_sites ? uint32_t{*dfb::get_token_if_present<"mass">()} : 0;
+constexpr uint32_t cb_closed_mask = has_closed_sites ? uint32_t{*dfb::get_token_if_present<"closed_mask">()} : 0;
+constexpr uint32_t cb_factor = has_closed_sites ? uint32_t{*dfb::get_token_if_present<"factor">()} : 0;
+constexpr uint32_t cb_shift_out = dfb::shift_out;
+constexpr uint32_t cb_mass_out = dfb::mass_out;
+constexpr uint32_t cb_partials = dfb::partials;          // even site groups, for the writer
+constexpr uint32_t cb_partials_odd = dfb::partials_odd;  // odd site groups, for the reader
 constexpr uint32_t kOne = 0x3F800000;  // 1.0f
 
 using Buffer = DataflowBufferFor<dfb::AccessPattern::UNKNOWN, dfb::AccessPattern::UNKNOWN>;
@@ -214,10 +214,10 @@ void score_row(ScoreBuffers& b) {
 // group, the group's weights for site s on candidate c at s * C + c, the run's candidate
 // tiles held for every group at w * C + c.
 void mix_run(uint32_t num_tiles) {
-    CircularBuffer cb_values_obj(cb_values);
-    CircularBuffer cb_weights_obj(cb_weights);
-    CircularBuffer cb_partials_obj(cb_partials);
-    CircularBuffer cb_partials_odd_obj(cb_partials_odd);
+    DataflowBuffer cb_values_obj(dfb::values);
+    DataflowBuffer cb_weights_obj(dfb::weights);
+    DataflowBuffer cb_partials_obj(dfb::partials);
+    DataflowBuffer cb_partials_odd_obj(dfb::partials_odd);
 
     // acc_to_dest turns each broadcast multiply into a MAC against its accumulator. The
     // accumulators start at zero: the packer clears a dest section on every release.
@@ -239,7 +239,7 @@ void mix_run(uint32_t num_tiles) {
             tile_regs_commit();
             // Odd groups go out on the reader's NoC; see attn_res_block_mix_partials.hpp.
             const bool odd = reader_writes_group(group);
-            CircularBuffer& out_obj = odd ? cb_partials_odd_obj : cb_partials_obj;
+            auto& out_obj = odd ? cb_partials_odd_obj : cb_partials_obj;
             const auto out = odd ? cb_partials_odd : cb_partials;
             out_obj.reserve_back(sites_per_group);
             tile_regs_wait();
@@ -267,4 +267,8 @@ void kernel_main() {
         score_row(buffers);
         mix_run(item.num_tiles());
     });
+    if constexpr (has_closed_sites) {
+        // Popped once every row is done, so the DFB ends drained.
+        buffers.closed_mask.pop_front(1);
+    }
 }
