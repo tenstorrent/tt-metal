@@ -455,13 +455,26 @@ class TestRunEthStatus(unittest.TestCase):
             self.assertIn(f"--inspector-log-path={self.logs / 'eth_status_no_inspector'}", read["command"])
         self.assertFalse((self.logs / "eth_status_no_inspector").exists())
 
-    def test_missing_triage_requirements_skip(self):
+    def test_missing_triage_requirements_warn(self):
         fake_sysfs(self.sys_root)
         with mock.patch.object(eth_status, "TRIAGE_IMPORTS", "import ttexalens_not_installed_here"):
             checks = self.run_phase()
-        self.assertEqual(checks["eth_status_read"].status, SKIP)
+        self.assertEqual(checks["eth_status_read"].status, WARN)
         self.assertIn("ttexalens_not_installed_here", checks["eth_status_read"].details)
+        self.assertEqual(checks["eth_status_pcie_gate"].status, PASS)
         self.assertFalse(self.ran.exists())
+
+    def test_unread_links_never_roll_up_to_pass(self):
+        # A passing PCIe gate beside a read that could not run must not make the phase a PASS.
+        fake_sysfs(self.sys_root)
+        phase = Phase(name="eth_status")
+        with mock.patch.object(eth_status, "TRIAGE_IMPORTS", "import ttexalens_not_installed_here"):
+            with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                run_eth_status(self.tt_metal, phase, False, self.logs, sys_root=self.sys_root, interval_s=0)
+        phase.rollup()
+        self.assertEqual(by_name(phase.checks)["eth_status_pcie_gate"].status, PASS)
+        self.assertEqual(phase.status, WARN)
+        self.assertIn("links not read", by_name(phase.checks)["eth_status_read"].details)
 
     def test_falls_back_to_dev_tenstorrent_order_without_device_info(self):
         fake_sysfs(self.sys_root)

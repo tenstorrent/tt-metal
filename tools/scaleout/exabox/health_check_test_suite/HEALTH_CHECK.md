@@ -624,7 +624,7 @@ container of its own. `<python>` is `python_env/bin/python` where it exists
 (`create_venv.sh` installs `tools/triage/requirements.txt` there), else the
 python running the suite, which in the `exabox-tools` image is its venv. Before
 the first read the phase checks that this python can import triage's
-requirements, and SKIPs naming the missing module if it cannot.
+requirements, and WARNs naming the missing module if it cannot.
 
 - **Inspector is kept out.** Triage asks a running Inspector RPC server
   (`localhost:50051`, reachable from the container through `--network host`)
@@ -679,10 +679,11 @@ cabled alike.
 
 ### Statuses
 
-- **SKIP** — no reading: triage is not in the tree, its requirements do not
-  import, no chip is on PCIe, one dropped off it, or one's PCIe state could not
-  be read.
-- **WARN on `eth_status_read`** — triage ran but listed no eth core (its last
+- **SKIP** — no reading: triage is not in the tree, no chip is on PCIe, one
+  dropped off it, or one's PCIe state could not be read.
+- **WARN on `eth_status_read`** — triage's requirements do not import, so the
+  links were not read (the phase is WARN, never PASS, whatever the PCIe gate
+  says), or triage ran but listed no eth core (its last
   output lines are in `details`; a chip that stopped answering shows up as a
   register timeout there), or only the first read did, and the counters were
   judged on one read. Lost coverage, not a statement about the links.
@@ -1174,7 +1175,7 @@ for how they are taken and the thresholds. Links are named
 | Check | Rule | On fail |
 |---|---|---|
 | `eth_status_pcie_gate` | Every Tenstorrent PCI function answers in config space with memory decoding on. Read from sysfs before any chip is opened. | **FAIL**, naming the chips, and the links are not read. **WARN** when a chip's config space cannot be read, and the links are not read either. **SKIP** with no chip on PCIe. |
-| `eth_status_read` | Both triage reads listed eth cores | **WARN** when triage listed none (with its last output lines) or only the first read did. **SKIP** when it could not start: triage absent, its requirements missing, or the PCIe gate stopped it. |
+| `eth_status_read` | Both triage reads listed eth cores | **WARN** when triage listed none (with its last output lines) or only the first read did. **WARN** when triage's requirements are missing (nothing was read). **SKIP** when it could not start: triage absent, or the PCIe gate stopped it. |
 | `eth_status_links_down` | Every listed link not on an unused port is up and readable, and none went away between the reads | **FAIL**, naming the links |
 | `eth_status_heartbeat` | No eth core's heartbeat stood still between triage's two samples (a core released to metal is fine) | **FAIL** — the core has stopped |
 | `eth_status_port_state` | No port reports `Unknown`, `Invalid` or `Unsupported FW` | **WARN** |

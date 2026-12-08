@@ -972,11 +972,13 @@ def run_eth_status(
 ) -> None:
     """Read every on-host ETH link twice and judge the two reads.
 
-    * **SKIP** — no reading taken: triage is not in this checkout or cannot
-      import its requirements, no chip is on PCIe, or one has dropped off it
-      (``eth_status_pcie_gate`` then FAILs and says which).
-    * **WARN** on ``eth_status_read`` — triage ran but listed no eth core, or
-      only the first read did. Lost coverage, not a statement about the links.
+    * **SKIP** — no reading taken: triage is not in this checkout, no chip is
+      on PCIe, or one has dropped off it (``eth_status_pcie_gate`` then FAILs
+      and says which).
+    * **WARN** on ``eth_status_read`` — triage cannot import its requirements,
+      listed no eth core, or only the first read did. Lost coverage, not a
+      statement about the links; the passing PCIe gate beside it never makes
+      the phase a PASS.
     * Every other check is a finding about the links; see judge_eth_status.
     """
     script = tt_metal / TRIAGE_SCRIPT
@@ -1021,8 +1023,8 @@ def run_eth_status(
         phase.add(
             Check(
                 name=f"{ETH_STATUS}read",
-                status=SKIP,
-                details=f"triage cannot run under {python}: {reason[:200]}. Install {TRIAGE_REQUIREMENTS} "
+                status=WARN,
+                details=f"links not read: triage cannot run under {python}: {reason[:200]}. Install {TRIAGE_REQUIREMENTS} "
                 f"(create_venv.sh does)",
                 ip="other",
             )
