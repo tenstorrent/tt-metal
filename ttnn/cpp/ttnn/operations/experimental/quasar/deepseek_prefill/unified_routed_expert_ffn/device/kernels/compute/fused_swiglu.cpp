@@ -59,9 +59,10 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/debug/assert.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/bmm_fused_activation.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/adaptive_chunk.hpp"
@@ -197,10 +198,10 @@ FORCE_INLINE void matmul_phase(
     PACK((llk_pack_reconfig_l1_acc(0)));  // block 0 must overwrite, not accumulate
 #endif
 
-    CircularBuffer in0_cb(in0_cb_id);
-    CircularBuffer in1_cb(in1_cb_id);
-    CircularBuffer partials_cb(partials_cb_id);
-    CircularBuffer final_cb(final_cb_id);
+    DataflowBuffer in0_cb(in0_cb_id);
+    DataflowBuffer in1_cb(in1_cb_id);
+    DataflowBuffer partials_cb(partials_cb_id);
+    DataflowBuffer final_cb(final_cb_id);
 
     // Reserve the partials block ONCE. pack_tile with an absolute output_tile_index
     // writes fixed slots and WrPtr does not advance until the push_back after the
@@ -321,7 +322,7 @@ FORCE_INLINE void matmul_phase(
     // holds this core's per_core_N_d columns (read once by the reader). d out
     // subblock height is 1, so the flat tile index gives col = flat % d_per_core_N.
     (void)in1_cb_id;
-    CircularBuffer down_bias_cb(down_bias_cb_id);
+    DataflowBuffer down_bias_cb(down_bias_cb_id);
     down_bias_cb.wait_front(d_per_core_N);
     // Down matmul left SrcA on down weights (bf4), SrcB on activated (bf8).
     // Reconfig SrcA=partials (Float16_b), SrcB=down_bias before the bcast init.
@@ -440,7 +441,6 @@ FORCE_INLINE void matmul_phase_fused_gu(
     uint32_t partials_gu_cb_id,
     uint32_t partials_up_cb_id,
     uint32_t gate_intermed_cb_id,
-    uint32_t up_intermed_cb_id,
     uint32_t m_subblocks,
     uint32_t n_subblocks,
     uint32_t my_gx,
@@ -473,12 +473,12 @@ FORCE_INLINE void matmul_phase_fused_gu(
     PACK((llk_pack_reconfig_l1_acc(0)));
 #endif
 
-    CircularBuffer x_cb(x_cb_id);
-    CircularBuffer gate_cb(gate_cb_id);
-    CircularBuffer up_cb(up_cb_id);
-    CircularBuffer partials_gu_cb(partials_gu_cb_id);
-    CircularBuffer partials_up_cb(partials_up_cb_id);
-    CircularBuffer gate_intermed_cb(gate_intermed_cb_id);
+    DataflowBuffer x_cb(x_cb_id);
+    DataflowBuffer gate_cb(gate_cb_id);
+    DataflowBuffer up_cb(up_cb_id);
+    DataflowBuffer partials_gu_cb(partials_gu_cb_id);
+    DataflowBuffer partials_up_cb(partials_up_cb_id);
+    DataflowBuffer gate_intermed_cb(gate_intermed_cb_id);
 
     // Reserve both partials CBs once for the FULL max block. pack_tile with
     // output_tile_index writes to absolute slots; WrPtr doesn't advance until
@@ -525,8 +525,8 @@ FORCE_INLINE void matmul_phase_fused_gu(
         // moves a constant-size block.
         const uint32_t x_pad = X_BLOCK_TILES_MAX - x_block_tiles;
         if (x_pad > 0) {
-            CircularBuffer x_rm_cb(x_rm_cb_id);
-            CircularBuffer x_tilized_cb(x_tilized_cb_id);
+            DataflowBuffer x_rm_cb(x_rm_cb_id);
+            DataflowBuffer x_tilized_cb(x_tilized_cb_id);
             x_rm_cb.wait_front(x_pad);
             x_rm_cb.pop_front(x_pad);
             x_tilized_cb.reserve_back(x_pad);
@@ -666,7 +666,6 @@ FORCE_INLINE void matmul_phase_fused_gu(
     // Leave both partials pushed (bf16) so binary_activation_phase() can read raw gate and
     // up together. Activating off the bf8 gate_intermed would lose precision first.
     (void)gate_intermed_cb_id;
-    (void)up_intermed_cb_id;
 #else
     // Gate partials → gate_intermed (silu applied via MATH-thread SFPU on dst,
     // NOT packer-fused). Per subblock:
@@ -717,7 +716,6 @@ FORCE_INLINE void matmul_phase_fused_gu(
     // phase reads cb_partials_up directly (bf16) and pairs each tile with
     // cb_gate_intermed (bf8 after silu+pack). Skipping the copy saves 48KB of
     // L1 and lets cb_in0_down_full stay double-buffered.
-    (void)up_intermed_cb_id;
 #endif
 }
 
@@ -784,9 +782,9 @@ FORCE_INLINE void binary_activation_phase(
     constexpr uint32_t kDstCapacity = kFp32DestAccEn ? 4u : 8u;
     constexpr uint32_t kActChunk = kDstCapacity / 2;
 
-    CircularBuffer gate_partials_cb(gate_partials_cb_id);
-    CircularBuffer up_partials_cb(up_partials_cb_id);
-    CircularBuffer activated_cb(activated_cb_id);
+    DataflowBuffer gate_partials_cb(gate_partials_cb_id);
+    DataflowBuffer up_partials_cb(up_partials_cb_id);
+    DataflowBuffer activated_cb(activated_cb_id);
 
     gate_partials_cb.wait_front(EFF_OUT_MAX);
     up_partials_cb.wait_front(EFF_OUT_MAX);
@@ -803,8 +801,8 @@ FORCE_INLINE void binary_activation_phase(
     // NOT popped here (reused across chunks). add_bcast_rows sets SrcA=partials,
     // SrcB=bias — same format for gate and up, so one init covers both.
     (void)prev_srcA_cb_id;
-    CircularBuffer gate_bias_cb(gate_bias_cb_id);
-    CircularBuffer up_bias_cb(up_bias_cb_id);
+    DataflowBuffer gate_bias_cb(gate_bias_cb_id);
+    DataflowBuffer up_bias_cb(up_bias_cb_id);
     gate_bias_cb.wait_front(per_core_N_gu);
     up_bias_cb.wait_front(per_core_N_gu);
     // The gate/up matmul left SrcA on the up weights (bf4) and SrcB on x (bf8).
@@ -868,9 +866,9 @@ FORCE_INLINE void binary_activation_phase(
 template <uint32_t out_block_num_tiles, uint32_t out_subblock_num_tiles>
 FORCE_INLINE void multiply_phase(
     uint32_t gate_cb_id, uint32_t up_cb_id, uint32_t activated_cb_id, uint32_t eff_out_tiles) {
-    CircularBuffer gate_cb(gate_cb_id);
-    CircularBuffer up_cb(up_cb_id);
-    CircularBuffer activated_cb(activated_cb_id);
+    DataflowBuffer gate_cb(gate_cb_id);
+    DataflowBuffer up_cb(up_cb_id);
+    DataflowBuffer activated_cb(activated_cb_id);
 
     const uint32_t EFF_OUT = eff_out_tiles;
     // CB blocks are the constant compile-time max (see matmul_phase_fused_gu);
@@ -928,103 +926,105 @@ void kernel_main() {
     // highest-gx cores own phantom output columns whose weights were never fetched;
     // these bound the MAC to the subblocks holding real columns. Runtime (not
     // compile-time) because they vary per core and one kernel serves the whole grid.
-    const uint32_t gu_valid_n_subblocks = get_arg_val<uint32_t>(0);
-    const uint32_t d_valid_n_subblocks = get_arg_val<uint32_t>(1);
+    const uint32_t gu_valid_n_subblocks = get_arg(args::gu_valid_n_subblocks);
+    const uint32_t d_valid_n_subblocks = get_arg(args::d_valid_n_subblocks);
     // Row-major x: this core's column and row, and the row width. The core owns (tilizes)
     // gate/up K-block b iff adaptive_chunk::x_owner_col picks it; see matmul_phase_fused_gu.
-    const uint32_t my_gx = get_arg_val<uint32_t>(2);
-    const uint32_t grid_x = get_arg_val<uint32_t>(3);
-    const uint32_t my_gy = get_arg_val<uint32_t>(4);
+    const uint32_t my_gx = get_arg(args::my_gx);
+    const uint32_t grid_x = get_arg(args::grid_x);
+    const uint32_t my_gy = get_arg(args::my_gy);
 
     // Phase 1 (gate)
-    constexpr uint32_t g_in0_block_w = get_compile_time_arg_val(0);
-    constexpr uint32_t g_in0_num_subblocks = get_compile_time_arg_val(1);
-    constexpr uint32_t g_in0_block_num_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t g_in0_subblock_num_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t g_in1_num_subblocks = get_compile_time_arg_val(4);
-    constexpr uint32_t g_in1_block_num_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t g_in1_per_core_w = get_compile_time_arg_val(6);
-    constexpr uint32_t g_num_blocks = get_compile_time_arg_val(7);
+    constexpr uint32_t g_in0_block_w = get_arg(args::g_in0_block_w);
+    constexpr uint32_t g_in0_num_subblocks = get_arg(args::g_in0_num_subblocks);
+    constexpr uint32_t g_in0_block_num_tiles = get_arg(args::g_in0_block_num_tiles);
+    constexpr uint32_t g_in0_subblock_num_tiles = get_arg(args::g_in0_subblock_num_tiles);
+    constexpr uint32_t g_in1_num_subblocks = get_arg(args::g_in1_num_subblocks);
+    constexpr uint32_t g_in1_block_num_tiles = get_arg(args::g_in1_block_num_tiles);
+    constexpr uint32_t g_in1_per_core_w = get_arg(args::g_in1_per_core_w);
+    constexpr uint32_t g_num_blocks = get_arg(args::g_num_blocks);
     // Phase 2 (up)
-    constexpr uint32_t u_in0_block_w = get_compile_time_arg_val(8);
-    constexpr uint32_t u_in0_num_subblocks = get_compile_time_arg_val(9);
-    constexpr uint32_t u_in0_block_num_tiles = get_compile_time_arg_val(10);
-    constexpr uint32_t u_in0_subblock_num_tiles = get_compile_time_arg_val(11);
-    constexpr uint32_t u_in1_num_subblocks = get_compile_time_arg_val(12);
-    constexpr uint32_t u_in1_block_num_tiles = get_compile_time_arg_val(13);
-    constexpr uint32_t u_in1_per_core_w = get_compile_time_arg_val(14);
-    constexpr uint32_t u_num_blocks = get_compile_time_arg_val(15);
+    constexpr uint32_t u_in0_block_w = get_arg(args::u_in0_block_w);
+    constexpr uint32_t u_in0_num_subblocks = get_arg(args::u_in0_num_subblocks);
+    constexpr uint32_t u_in0_block_num_tiles = get_arg(args::u_in0_block_num_tiles);
+    constexpr uint32_t u_in0_subblock_num_tiles = get_arg(args::u_in0_subblock_num_tiles);
+    constexpr uint32_t u_in1_num_subblocks = get_arg(args::u_in1_num_subblocks);
+    constexpr uint32_t u_in1_block_num_tiles = get_arg(args::u_in1_block_num_tiles);
+    constexpr uint32_t u_in1_per_core_w = get_arg(args::u_in1_per_core_w);
+    constexpr uint32_t u_num_blocks = get_arg(args::u_num_blocks);
     // Phase 4 (down)
-    constexpr uint32_t d_in0_block_w = get_compile_time_arg_val(16);
-    constexpr uint32_t d_in0_num_subblocks = get_compile_time_arg_val(17);
-    constexpr uint32_t d_in0_block_num_tiles = get_compile_time_arg_val(18);
-    constexpr uint32_t d_in0_subblock_num_tiles = get_compile_time_arg_val(19);
-    constexpr uint32_t d_in1_num_subblocks = get_compile_time_arg_val(20);
-    constexpr uint32_t d_in1_block_num_tiles = get_compile_time_arg_val(21);
-    constexpr uint32_t d_in1_per_core_w = get_compile_time_arg_val(22);
-    constexpr uint32_t d_num_blocks = get_compile_time_arg_val(23);
+    constexpr uint32_t d_in0_block_w = get_arg(args::d_in0_block_w);
+    constexpr uint32_t d_in0_num_subblocks = get_arg(args::d_in0_num_subblocks);
+    constexpr uint32_t d_in0_block_num_tiles = get_arg(args::d_in0_block_num_tiles);
+    constexpr uint32_t d_in0_subblock_num_tiles = get_arg(args::d_in0_subblock_num_tiles);
+    constexpr uint32_t d_in1_num_subblocks = get_arg(args::d_in1_num_subblocks);
+    constexpr uint32_t d_in1_block_num_tiles = get_arg(args::d_in1_block_num_tiles);
+    constexpr uint32_t d_in1_per_core_w = get_arg(args::d_in1_per_core_w);
+    constexpr uint32_t d_num_blocks = get_arg(args::d_num_blocks);
     // Subblock dims
-    constexpr uint32_t gu_out_subblock_h = get_compile_time_arg_val(24);
-    constexpr uint32_t gu_out_subblock_w = get_compile_time_arg_val(25);
+    constexpr uint32_t gu_out_subblock_h = get_arg(args::gu_out_subblock_h);
+    constexpr uint32_t gu_out_subblock_w = get_arg(args::gu_out_subblock_w);
     constexpr uint32_t gu_out_subblock_num_tiles = gu_out_subblock_h * gu_out_subblock_w;
-    constexpr uint32_t gu_out_block_num_tiles = get_compile_time_arg_val(26);
-    constexpr uint32_t d_out_subblock_h = get_compile_time_arg_val(27);
-    constexpr uint32_t d_out_subblock_w = get_compile_time_arg_val(28);
+    constexpr uint32_t gu_out_block_num_tiles = get_arg(args::gu_out_block_num_tiles);
+    constexpr uint32_t d_out_subblock_h = get_arg(args::d_out_subblock_h);
+    constexpr uint32_t d_out_subblock_w = get_arg(args::d_out_subblock_w);
     // Width of the LAST down N-subblock. Equals d_out_subblock_w unless the down subblock grid
     // is ragged -- which the program factory allows only when no divisor of per_core_N_d clears
     // the 3-tile width where the matmul goes unpack-bound.
-    constexpr uint32_t d_out_subblock_w_tail = get_compile_time_arg_val(29);
+    constexpr uint32_t d_out_subblock_w_tail = get_arg(args::d_out_subblock_w_tail);
     constexpr uint32_t d_out_subblock_num_tiles = d_out_subblock_h * d_out_subblock_w;
-    constexpr uint32_t d_out_block_num_tiles = get_compile_time_arg_val(30);
+    constexpr uint32_t d_out_block_num_tiles = get_arg(args::d_out_block_num_tiles);
     // Multi-chunk: the number of chunks is chosen at RUNTIME from each expert's
     // device token count (see the picker below). num_chunks_max is the compile-time
     // upper bound (host = ceil(M_tiles_full / min_chunk)) used only to clamp the
     // runtime chunk count defensively. chunk_M_max is the CB-sized maximum
     // chunk (per_core_M_max * GRID_Y); the picker never returns more than this.
-    constexpr uint32_t num_chunks_max = get_compile_time_arg_val(31);
-    constexpr uint32_t experts_per_chip = get_compile_time_arg_val(32);
+    constexpr uint32_t num_chunks_max = get_arg(args::num_chunks_max);
+    constexpr uint32_t experts_per_chip = get_arg(args::experts_per_chip);
     // chunk_M_max is the CB-sized MAXIMUM chunk (per_core_M_max * GRID_Y). The
     // runtime picker (adaptive_chunk::num_chunks) sizes the actual chunk to the
     // device token count and never exceeds this.
-    constexpr uint32_t chunk_M_max = get_compile_time_arg_val(33);
+    constexpr uint32_t chunk_M_max = get_arg(args::chunk_M_max);
     // x_is_row_major: tilize cb_x_rm -> cb_in0_x before the gate/up matmul.
     // 0 => x already TILE in cb_in0_x.
-    constexpr uint32_t x_is_row_major = get_compile_time_arg_val(34);
+    constexpr uint32_t x_is_row_major = get_arg(args::x_is_row_major);
     // Real (unpadded) down-K tiles. The down K-loop runs over the GRID-padded
     // extent (K_down_tiles_padded), and the down phase skips every K position at
     // or past this count — whole padded blocks and the partial tail alike. That
     // is what lets the reader and writer leave the padded down weights and the
     // padded hidden (gate/up N-OOB) columns unwritten: nothing ever reduces them.
-    constexpr uint32_t d_K_down_tiles = get_compile_time_arg_val(35);
-    constexpr uint32_t min_active_tokens = get_compile_time_arg_val(36);
-    constexpr uint32_t max_active_tokens = get_compile_time_arg_val(37);
+    constexpr uint32_t d_K_down_tiles = get_arg(args::d_K_down_tiles);
+    constexpr uint32_t min_active_tokens = get_arg(args::min_active_tokens);
+    constexpr uint32_t max_active_tokens = get_arg(args::max_active_tokens);
 
     // CBs
-    constexpr uint32_t cb_in0_x = get_named_compile_time_arg_val("cb_in0_x");
-    constexpr uint32_t cb_in1_gate = get_named_compile_time_arg_val("cb_in1_gate");
-    constexpr uint32_t cb_in1_up = get_named_compile_time_arg_val("cb_in1_up");
-    constexpr uint32_t cb_in1_down = get_named_compile_time_arg_val("cb_in1_down");
-    constexpr uint32_t cb_gate_intermed = get_named_compile_time_arg_val("cb_gate_intermed");
-    constexpr uint32_t cb_up_intermed = get_named_compile_time_arg_val("cb_up_intermed");
-    constexpr uint32_t cb_activated = get_named_compile_time_arg_val("cb_activated");
-    constexpr uint32_t cb_in0_down_full = get_named_compile_time_arg_val("cb_in0_down_full");
-    constexpr uint32_t cb_partials_gu = get_named_compile_time_arg_val("cb_mm_partials_gu");
-    constexpr uint32_t cb_partials_up = get_named_compile_time_arg_val("cb_mm_partials_up");
-    constexpr uint32_t cb_partials_d = get_named_compile_time_arg_val("cb_mm_partials_d");
-    constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
-    constexpr uint32_t cb_counts_scratch = get_named_compile_time_arg_val("cb_counts_scratch");
-    constexpr uint32_t cb_idx_scratch = get_named_compile_time_arg_val("cb_idx_scratch");
+    constexpr uint32_t cb_in0_x = dfb::in0_x;
+    constexpr uint32_t cb_in1_gate = dfb::in1_gate;
+    constexpr uint32_t cb_in1_up = dfb::in1_up;
+    constexpr uint32_t cb_in1_down = dfb::in1_down;
+    constexpr uint32_t cb_gate_intermed = dfb::gate_intermed;
+    constexpr uint32_t cb_activated = dfb::activated;
+    constexpr uint32_t cb_in0_down_full = dfb::in0_down_full;
+    constexpr uint32_t cb_partials_gu = dfb::mm_partials_gu;
+    constexpr uint32_t cb_partials_up = dfb::mm_partials_up;
+    constexpr uint32_t cb_partials_d = dfb::mm_partials_d;
+    constexpr uint32_t cb_out = dfb::out;
     // This expert's region size in tile-rows; caps the device-provided count.
-    constexpr uint32_t m_tiles_full = get_named_compile_time_arg_val("m_tiles_full");
-    // Row-major bf16 x staging (x_is_row_major only); tilize input CB. Unused
-    // when x is TILE.
-    constexpr uint32_t cb_x_rm = get_named_compile_time_arg_val("cb_x_rm");
+    constexpr uint32_t m_tiles_full = get_arg(args::m_tiles_full);
+#ifdef X_IS_ROW_MAJOR
+    // Row-major bf16 x staging (x_is_row_major only); tilize input CB.
+    constexpr uint32_t cb_x_rm = dfb::x_rm;
     // bf8_b staging an owner core tilizes into; its reader multicasts it to the M-row.
-    constexpr uint32_t cb_x_tilized = get_named_compile_time_arg_val("cb_x_tilized");
+    constexpr uint32_t cb_x_tilized = dfb::x_tilized;
+#else
+    // Not bound when x is TILE and never touched, but the tilize helper needs two distinct ids.
+    constexpr uint32_t cb_x_rm = 0;
+    constexpr uint32_t cb_x_tilized = 1;
+#endif
 #ifdef FUSE_BIAS
-    constexpr uint32_t cb_gate_bias = get_named_compile_time_arg_val("cb_gate_bias");
-    constexpr uint32_t cb_up_bias = get_named_compile_time_arg_val("cb_up_bias");
-    constexpr uint32_t cb_down_bias = get_named_compile_time_arg_val("cb_down_bias");
+    constexpr uint32_t cb_gate_bias = dfb::gate_bias;
+    constexpr uint32_t cb_up_bias = dfb::up_bias;
+    constexpr uint32_t cb_down_bias = dfb::down_bias;
 #else
     constexpr uint32_t cb_gate_bias = 0;
     constexpr uint32_t cb_up_bias = 0;
@@ -1037,8 +1037,8 @@ void kernel_main() {
     // the vConstFloatPrgm registers the activation reads back on every tile).
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0_x, cb_in1_gate, cb_partials_gu);
 
-    CircularBuffer counts_scratch_cb(cb_counts_scratch);
-    CircularBuffer idx_scratch_cb(cb_idx_scratch);
+    DataflowBuffer counts_scratch_cb(dfb::counts_scratch);
+    DataflowBuffer idx_scratch_cb(dfb::idx_scratch);
 
     // Wait for the reader (NCRISC) to push the counts/idx into shared L1. They
     // are pushed ONCE and stay resident, so UNPACK can re-index them per expert.
@@ -1070,8 +1070,8 @@ void kernel_main() {
         // loop body is skipped entirely.
         uint32_t count_value = 0;
         UNPACK(({
-            const uint32_t counts_l1_addr = get_local_cb_interface(cb_counts_scratch).fifo_rd_ptr << 4;
-            const uint32_t idx_l1_addr = get_local_cb_interface(cb_idx_scratch).fifo_rd_ptr << 4;
+            const uint32_t counts_l1_addr = counts_scratch_cb.get_read_ptr() << 4;
+            const uint32_t idx_l1_addr = idx_scratch_cb.get_read_ptr() << 4;
             const volatile tt_l1_ptr uint32_t* counts_ptr =
                 reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(counts_l1_addr);
             const volatile tt_l1_ptr uint32_t* idx_ptr =
@@ -1155,7 +1155,6 @@ void kernel_main() {
                 cb_partials_gu,
                 cb_partials_up,
                 cb_gate_intermed,
-                cb_up_intermed,
                 /*m_subblocks=*/re_m_valid,
                 /*n_subblocks=*/gu_valid_n_subblocks,
                 my_gx,
@@ -1169,7 +1168,6 @@ void kernel_main() {
             binary_activation_phase<gu_out_block_num_tiles, g_in1_per_core_w>(
                 cb_in1_up, cb_partials_gu, cb_partials_up, cb_activated, re_eff_out_gu, cb_gate_bias, cb_up_bias);
             (void)cb_gate_intermed;
-            (void)cb_up_intermed;
 #else
             // Phase 3: elementwise multiply (cb_gate_intermed is silu(partials_gu)
             // in bf8; cb_partials_up is the up matmul accumulator in bf16). The
@@ -1178,7 +1176,6 @@ void kernel_main() {
             // formats.
             multiply_phase<gu_out_block_num_tiles, gu_out_subblock_num_tiles>(
                 cb_gate_intermed, cb_partials_up, cb_activated, re_eff_out_gu);
-            (void)cb_up_intermed;
 #endif
 
             // Phase 4: down matmul, output to cb_out.
@@ -1223,12 +1220,12 @@ void kernel_main() {
         // Pop this expert's biases so the reader can refill for the next expert. An expert
         // with no chunks never waited on them above, so wait first: a pop ahead of the
         // reader's push would let the next expert's wait_front pass early.
-        CircularBuffer(cb_gate_bias).wait_front(g_in1_per_core_w);
-        CircularBuffer(cb_up_bias).wait_front(g_in1_per_core_w);
-        CircularBuffer(cb_down_bias).wait_front(d_in1_per_core_w);
-        CircularBuffer(cb_gate_bias).pop_front(g_in1_per_core_w);
-        CircularBuffer(cb_up_bias).pop_front(g_in1_per_core_w);
-        CircularBuffer(cb_down_bias).pop_front(d_in1_per_core_w);
+        DataflowBuffer(cb_gate_bias).wait_front(g_in1_per_core_w);
+        DataflowBuffer(cb_up_bias).wait_front(g_in1_per_core_w);
+        DataflowBuffer(cb_down_bias).wait_front(d_in1_per_core_w);
+        DataflowBuffer(cb_gate_bias).pop_front(g_in1_per_core_w);
+        DataflowBuffer(cb_up_bias).pop_front(g_in1_per_core_w);
+        DataflowBuffer(cb_down_bias).pop_front(d_in1_per_core_w);
 #endif
     }  // end per-local-expert loop
 }
