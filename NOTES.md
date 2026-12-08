@@ -703,3 +703,35 @@ pan pairs read lower on background consistency with the picture gain (0.003 to 0
    Last line WAIT: the push was started again after a lost turn; hand off waiting with the same probe.
    Last line LANDED: `bash tt-project/t1487/final1487.sh`, then `python3 -I tt-project/t1487/done1487.py`
    (writes the done result.json with the chat message). Exit 3: read the push log, never go around the checks.
+
+## Run 5651, 09:54-10:10 EST 12-08: the parked push stopped, push 2 started again, 3-minute rule model-free
+- Update of 09:54 EST (06:54 PST), steps 1-2 done: the push started at 09:06 EST had held the push lock at
+  blx04's load gate for 49 min; stopped with `ttp push --stop` at 09:56 EST and push 2 of e1004b93bcb6 started
+  again at once (marker `tt-project/state/pushes/t1487-20261208-145614-2627602.json`, pid 2632269). origin/ltx-rt
+  is still at 15bb9b9ec960 plus task 1457's pending push.
+- State at 10:05 EST: it waits on the push lock behind task 1457's push (lock since 09:55 EST). That push spilled
+  two check scripts to yyz2-d26u02, then the route dropped (ssh exit 255) and `h3-host-tests.sh` came back to
+  blx04, where it waits at `checks.load_guard` (load 60-83 on 32 cores; the largest users are FastH3 pytest runs
+  at nice 0 on 13-16 cores from `data/t1437` and `data/t1509`). The spill host flaps: refused at 09:58 EST,
+  answering at 10:00 and 10:05 EST. Ours loses its 900 s turn at about 10:11 EST unless task 1457's push ends.
+  FINDING note sent to the coordinator at 10:05 EST.
+- Step 3 of the update without a model run: `tt-project/t1487/watch1487.sh <N>` (detached, started by
+  `step1487.sh` after each push start; this run started `watch1487-2` by hand) stops our own push when it has the
+  lock and its last log line has been the load-gate or no-spill-host line for over 180 s: `ttp push --stop`,
+  the note `FINDING: fresh push does not spill` with the log lines, `push<N>.nospill`, marker set aside as
+  `push<N>.marker.nospill.<t>`.
+- `wake1487.sh`: a withdrawn push (`no detached push marker`) and a lost turn both count as "not started"; it
+  passes for a start only when the push would run its checks: blx04's 1-minute load under 26, or no other task's
+  push holds the ltx-rt lock and `fasth3-checks-spill-pre yyz2-d26u02` exits 0; and GitHub answers. So a wake is
+  not spent on a push that would park. `ttp push --free` exits 0 even while task 1457's push holds the lock, so
+  the lock file is read instead (read-only).
+- Measured exit codes: `ttp push --result` on a running push 1 ("still running"), on a withdrawn marker 2;
+  `ttp detach` wants its options before the name (`ttp detach --step none --idle-ok "<why>" <name> -- <cmd>`).
+
+### Exact next step
+1. `bash tt-project/t1487/wake1487.sh` exits 0 ("push 2 ended" or "push 2 is not started"):
+   `cd tt-project/worktrees/t1487 && bash tt-project/t1487/step1487.sh` (TTP_RUN_DIR exported).
+   Last line WAIT: the push was started again (and its watcher); hand off waiting with the same probe, light.
+   Last line LANDED: `bash tt-project/t1487/final1487.sh`, then `python3 -I tt-project/t1487/done1487.py`.
+   Exit 3: a check failed or the push ended otherwise: read the log; on a failed test change no code and
+   `ttp notify` with the failing test id and the host it ran on.

@@ -19,7 +19,8 @@ fi
 for N in 1 2; do
   if ! grep -q '^obligation ' $D/notes$N.sent 2>/dev/null; then
     # a push that lost its 900 s turn on the push lock (exit 75) is a retry: its marker is set aside
-    if [ -s $D/push$N.marker ] && $TTP push --result "$(cat $D/push$N.marker)" 2>&1 | grep -F "not pushed (exit 75)" >/dev/null; then
+    # so is one withdrawn with `ttp push --stop` (its state file is gone: "no detached push marker")
+    if [ -s $D/push$N.marker ] && $TTP push --result "$(cat $D/push$N.marker)" 2>&1 | grep -E "not pushed \(exit 75\)|no detached push marker" >/dev/null; then
       mv $D/push$N.marker $D/push$N.marker.lost-turn.$(date +%s)
     fi
     if [ ! -s $D/push$N.marker ]; then
@@ -29,6 +30,10 @@ for N in 1 2; do
       fi
       bash $D/push1487.sh $N; rc=$?
       [ $rc = 0 ] || { echo "push1487.sh $N: rc $rc"; exit $rc; }
+      # the 3-minute rule (update of 09:54 EST 12-08) is kept without a model run: watch1487.sh stops our own push
+      # when it holds the push lock parked before its checks for over 180 s, and writes push<N>.nospill
+      [ ! -e $D/push$N.nospill ] || mv $D/push$N.nospill $D/push$N.nospill.done.$(date +%s)
+      $TTP detach --step none --idle-ok "waits on the ltx-rt push lock and the push checks" watch1487-$N-$(date +%H%M%S) -- bash $D/watch1487.sh $N 2>&1 | tail -2
       echo "WAIT on push $N of task 1487 (bash $D/wake1487.sh)"; exit 0
     fi
     $TTP push --result "$(cat $D/push$N.marker)" --pushed >/dev/null 2>&1; rc=$?
