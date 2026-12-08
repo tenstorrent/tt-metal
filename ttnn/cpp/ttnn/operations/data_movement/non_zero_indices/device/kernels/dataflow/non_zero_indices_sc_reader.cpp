@@ -106,17 +106,16 @@ void kernel_main() {
         for (uint32_t shard_col = 0; shard_col < shards_per_row; ++shard_col) {
             const uint32_t page_id = r * shards_per_row + shard_col;
 
-            uint32_t input_l1_offset = 0;
+            // A shard page starts at its bank's base plus whole aligned pages, so it is always L1-aligned and
+            // lands at the start of the scratchpad.
             if constexpr (input_is_sharded) {
-                const uint64_t input_noc_addr = s0.get_noc_addr(page_id);
-                input_l1_offset = input_noc_addr & 15;
-                noc.async_read(s0, input_sp, input_page_bytes, {.page_id = page_id}, {.offset_bytes = input_l1_offset});
+                noc.async_read(s0, input_sp, input_page_bytes, {.page_id = page_id}, {.offset_bytes = 0});
             } else {
                 noc.async_read(s0, input_sp, aligned_page_size, {.page_id = page_id}, {.offset_bytes = 0});
             }
             noc.async_read_barrier();
 
-            const uintptr_t input_l1_addr = input_read_addr + input_l1_offset;
+            const uintptr_t input_l1_addr = input_read_addr;
 // nonzero_mask strips the IEEE sign bit for float dtypes so that -0.0
 // (sign bit set, all others clear) compares equal to zero.  For integer
 // dtypes IS_FLOAT is not defined and the mask is all-ones (no-op).
