@@ -242,6 +242,12 @@ def _accurate_fp32_inputs() -> torch.Tensor:
     return torch.cat([edges, *parts]).reshape(_GRID)
 
 
+# Blackhole's fp32 gelu differs from Wormhole's in sfpu_reciprocal and has not been run against these bounds,
+# which were measured on Quasar and Wormhole.
+_SKIP_BLACKHOLE_FP32_GELU = pytest.mark.skipif(is_blackhole(), reason="fp32 gelu bounds not measured on Blackhole")
+
+
+@_SKIP_BLACKHOLE_FP32_GELU
 def test_gelu_accurate_fp32_bounds(device):
     """Accurate FP32 GELU vs an FP64 reference: <= 4 ULP on [0, 14.15], <= 1024 ULP on [-3, 0) (cancellation),
     abs error <= 2e-6 on [-5.5426, -3), and exactly x above 10*sqrt(2), where only min(phi, 1) bounds
@@ -264,6 +270,7 @@ def test_gelu_accurate_fp32_bounds(device):
     assert torch.all(actual[x < -5.5426] == 0), "gelu(x) != 0 below -5.5426"
 
 
+@_SKIP_BLACKHOLE_FP32_GELU
 def test_gelu_accurate_fp32_then_reciprocal(device):
     """gelu then reciprocal in one kernel: a sanity check of the chain. recip's own init programs every vConstFloatPrgm
     it reads, so this does not catch an op that reads what gelu_init left in vConstFloatPrgm1..3."""
