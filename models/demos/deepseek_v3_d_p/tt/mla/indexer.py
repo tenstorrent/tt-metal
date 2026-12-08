@@ -189,7 +189,7 @@ class TtIndexerBase:
     SSMAX_STEM = "ssmax"
 
     @classmethod
-    def _cache_files(cls, key_only: bool, direct_q: bool, ssmax: bool) -> dict:
+    def _cache_files(cls, *, key_only: bool, direct_q: bool, ssmax: bool) -> dict:
         """Cache stem -> device dtype of every indexer tensorbin a layer of this kind loads. ``direct_q``
         (queries_from_hidden) swaps wq_b's stem and adds the q_input_norm pair; ``ssmax`` adds the SSMax weight.
         A key-only layer loads neither."""
@@ -208,7 +208,7 @@ class TtIndexerBase:
 
     @classmethod
     def cache_globs(
-        cls, cache_name_prefix: str, key_only: bool = False, direct_q: bool = False, ssmax: bool = False
+        cls, cache_name_prefix: str, key_only: bool = False, *, direct_q: bool = False, ssmax: bool = False
     ) -> tuple[str, ...]:
         """One glob per indexer tensorbin under cache_name_prefix (e.g. 'layer_0.mla'), AT ITS EXPECTED DTYPE.
         The glob pins ``_dtype_{name}_`` (WEIGHT_DTYPES) because as_tensor encodes dtype in the filename: a
@@ -218,12 +218,12 @@ class TtIndexerBase:
         ``ssmax`` are the model's (ttMLA.check_cache_complete's flags of the same names); see ``_cache_files``."""
         return tuple(
             f"{cache_name_prefix}.indexer_{short}_dtype_{dtype.name}_*.tensorbin"
-            for short, dtype in cls._cache_files(key_only, direct_q, ssmax).items()
+            for short, dtype in cls._cache_files(key_only=key_only, direct_q=direct_q, ssmax=ssmax).items()
         )
 
     @classmethod
     def check_cache_complete(
-        cls, cache_path, cache_name_prefix: str, key_only: bool = False, direct_q: bool = False, ssmax: bool = False
+        cls, cache_path, cache_name_prefix: str, key_only: bool = False, *, direct_q: bool = False, ssmax: bool = False
     ) -> bool:
         """True iff every indexer tensorbin of ``cache_globs`` exists. Lists the directory once with its own
         FastCacheChecker (no `init_checker`/global-state dependency) because this also runs at ttMLA
@@ -511,6 +511,8 @@ class TtIndexerBase:
         # this layer's hidden state (Mistral Large 4, no q latent). Both land this TP rank's query rows, every head,
         # at the same point of score(); everything after it is one path.
         self._queries_from_hidden = self.queries_from_hidden(config)
+        # Their LayerNorm and wq_b are split over TP (_hidden_query_rows); ttMLA builds direct Q at TP > 1 only.
+        assert not self._queries_from_hidden or self.tp_factor > 1, "hidden-state indexer queries need tp_factor > 1"
         # SSMax on the indexer queries (Mistral Large 4): per head, scale * ln(pos + 1) + bias, before RoPE. Only a
         # model without a q latent has it (ttMLA.check_supported), so it scales the hidden-state queries' bf16 rows.
         self._ssmax = has_ssmax(config)
@@ -864,24 +866,22 @@ class TtIndexerBase:
         stats = ttnn.layer_norm_pre_all_gather(
             hidden_states, compute_kernel_config=self.hifi4_fp32_compute_kernel_config, dtype=ttnn.float32
         )
-        gathered = stats
-        if self.tp_factor > 1:
-            *outer, width = list(stats.shape)
-            self._q_norm_stats_gather_output = self._get_high_bw_all_gather_buffer(
-                name="indexer_q_norm_stats",
-                shape=[*outer, width * self.tp_factor],
-                dtype=stats.dtype,
-                layout=ttnn.TILE_LAYOUT,
-                device=stats.device(),
-            )
-            gathered = ttnn.experimental.high_bw_all_gather(
-                stats,
-                dim=3,
-                output_tensor=self._q_norm_stats_gather_output,
-                num_links=self.ccl_num_links,
-                cluster_axis=self.tp_axis,
-            )
-            ttnn.deallocate(stats)
+        *outer, width = list(stats.shape)
+        self._q_norm_stats_gather_output = self._get_high_bw_all_gather_buffer(
+            name="indexer_q_norm_stats",
+            shape=[*outer, width * self.tp_factor],
+            dtype=stats.dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=stats.device(),
+        )
+        gathered = ttnn.experimental.high_bw_all_gather(
+            stats,
+            dim=3,
+            output_tensor=self._q_norm_stats_gather_output,
+            num_links=self.ccl_num_links,
+            cluster_axis=self.tp_axis,
+        )
+        ttnn.deallocate(stats)
         normed = ttnn.layer_norm_post_all_gather(
             hidden_states,
             gathered,
@@ -892,25 +892,14 @@ class TtIndexerBase:
             dtype=ttnn.bfloat16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        if gathered is stats:
-            ttnn.deallocate(stats)
-        if self.tp_factor > 1:
-            q = ttnn.experimental.matmul_reduce_scatter_prefill(
-                normed,
-                self._idx_wq_b,
-                cluster_axis=self.tp_axis,
-                scatter_dim=-2,
-                topology=self.tp_ccl_topology,
-                num_links=self.ccl_num_links,
-            )
-        else:
-            q = ttnn.linear(
-                normed,
-                self._idx_wq_b,
-                compute_kernel_config=self.default_compute_kernel_config,
-                dtype=ttnn.bfloat16,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
+        q = ttnn.experimental.matmul_reduce_scatter_prefill(
+            normed,
+            self._idx_wq_b,
+            cluster_axis=self.tp_axis,
+            scatter_dim=-2,
+            topology=self.tp_ccl_topology,
+            num_links=self.ccl_num_links,
+        )
         ttnn.deallocate(normed)
         return q
 
@@ -923,19 +912,14 @@ class TtIndexerBase:
         [2, H_idx*D_idx] weight makes the multiplier, as in ttMLA._ssmax_scale. Applied before the head split, though
         HF applies it before RoPE on the heads: the factor is one scalar per (row, head), so it commutes with the
         head split, RoPE (a rotation inside a head) and the per-head Hadamard."""
-        rows = (
-            ttnn.mesh_partition(position_terms, dim=2, cluster_axis=self.tp_axis)
-            if self.tp_factor > 1
-            else position_terms
-        )
+        rows = ttnn.mesh_partition(position_terms, dim=2, cluster_axis=self.tp_axis)
         multiplier = ttnn.matmul(
             rows,
             self._idx_ssmax,
             compute_kernel_config=self.hifi4_fp32_compute_kernel_config,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        if rows is not position_terms:
-            ttnn.deallocate(rows)
+        ttnn.deallocate(rows)
         scaled = ttnn.multiply(q, multiplier, dtype=dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(multiplier)
         ttnn.deallocate(q)
