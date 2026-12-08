@@ -17,6 +17,8 @@ verify device-side local sourcing.
 Run:  scripts/run_safe_pytest.sh tests/ttnn/nightly/unit_tests/operations/experimental/indexer_score/test_ring_indexer_score_dsa_4d.py
 """
 
+import functools
+
 import pytest
 import torch
 from loguru import logger
@@ -62,7 +64,12 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_ri
     _run_full_mesh_accuracy_case,
 )
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
-    _to_tp_inner_reconstructed,
+    close_mesh_ccl,
+    gather_device_outputs,
+    open_mesh_ccl,
+    run_sptp_score,
+    sptp_inputs,
+    sptp_reference,
 )
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -73,48 +80,8 @@ pytestmark = [
 ]
 
 
-def _open_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_1D):
-    """Open `mesh_shape` directly (no parent carve), load a worker sub-device, make 2 ccl semaphores (the two
-    ring directions). Mirrors ring_indexer_score_test_utils._open_ring4_ccl without the (2,4)->(1,4) submesh
-    step, so it
-    runs on a 4-chip box. Returns (mesh, ccl_semaphores, worker_sub_device_id, stall_group)."""
-    ttnn.set_fabric_config(
-        fabric_config,
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-    )
-    mesh = None
-    try:
-        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape))
-        grid = mesh.compute_with_storage_grid_size()
-        ccl_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-        worker_sub_device = ttnn.SubDevice([ccl_crs])
-        worker_sub_device_id = ttnn.SubDeviceId(0)
-        stall_group = [worker_sub_device_id]
-        mgr = mesh.create_sub_device_manager([worker_sub_device], 0)
-        mesh.load_sub_device_manager(mgr)
-        mesh.set_sub_device_stall_group(stall_group)
-        ccl_semaphores = [ttnn.create_global_semaphore(mesh, ccl_crs, 0) for _ in range(2)]
-        return mesh, ccl_semaphores, worker_sub_device_id, stall_group
-    except Exception:
-        if mesh is not None:
-            ttnn.close_mesh_device(mesh)
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
-        raise
-
-
-def _close_ccl(mesh):
-    try:
-        try:
-            mesh.reset_sub_device_stall_group()
-            mesh.clear_loaded_sub_device_manager()
-        finally:
-            ttnn.close_mesh_device(mesh)
-    finally:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+# Opens the 4-chip mesh directly (no submesh carve); FABRIC_1D unless a test asks for another fabric.
+_open_ccl = functools.partial(open_mesh_ccl, fabric_config=ttnn.FabricConfig.FABRIC_1D)
 
 
 # ---- Classic multi-device frontend ---------------------------------------------------------------
@@ -488,7 +455,7 @@ def test_indexer_score_ring4_fused_4d(case_id, heads, block_cyclic):
         layout = "block_cyclic" if block_cyclic else "contiguous"
         logger.info(f"4d ring4 fused {layout} (heads={heads}): matched reference")
     finally:
-        _close_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 @pytest.mark.requires_host_iommu
@@ -585,7 +552,7 @@ def test_indexer_score_ring4_true_ring_bfp8_bank_owned_reference_cache_hit(heads
         assert saw_negative_reference, "sampled rows must include a negative valid score"
         logger.info("True Ring-4 BFP8 bank-owned partial readiness matched sampled reference across a cache hit")
     finally:
-        _close_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 @pytest.mark.requires_host_iommu
@@ -666,7 +633,7 @@ def test_indexer_score_ring4_small_capacity_has_no_empty_lane_deadlock():
                 assert_indexer_match(out_t[:, :, row, :], ref, sq=1, t=k_capacity, check_neg=True)
         logger.info("True Ring-4 small-capacity multi-phase schedule matched sampled reference without a hang")
     finally:
-        _close_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 # ---- 2D SP×TP on a (2, 2) mesh: sp=2 ring × tp=2 sequence sub-shard ---------------------------------
@@ -679,117 +646,7 @@ T_SPTP = QB_HISTORY + CHUNK_SPTP  # 26880 keys
 K_CHUNK_SPTP = 320
 
 
-def _per_sp_tp_ref(q_g, k_g, w_g, sp, tp, history, sq_sp):
-    """Reference for a 2D SP×TP seq sub-shard, in row-major device order (SP outer). Device (r, t) owns query
-    rows [r*sq_sp + t*sq_dev, r*sq_sp + (t+1)*sq_dev) and scores from causal start history + that row base."""
-    sq_dev = sq_sp // tp
-    refs = []
-    for r in range(sp):
-        for t in range(tp):
-            g0 = r * sq_sp + t * sq_dev
-            sl = slice(g0, g0 + sq_dev)
-            refs.append(indexer_score_dsa_ref(q_g[:, :, sl, :], k_g, w_g[:, :, sl, :], history + g0))
-    return torch.cat(refs, dim=2)
-
-
-def _sptp_tp_sharded_inputs(
-    mesh,
-    k_capacity,
-    seed,
-    *,
-    chunk_global=CHUNK_SPTP,
-    sp=SP2,
-    tp=TP2,
-    sp_axis=SP2_AXIS,
-    tp_axis=TP2_AXIS,
-):
-    """Build SP x TP query shards and a TP-inner reconstructed K cache."""
-    chunk_local = chunk_global // sp
-    q_g, k_nat, w_g = _global_inputs(32, chunk_global, k_capacity, seed=seed)
-    k_reconstructed = _to_tp_inner_reconstructed(k_nat, sp=sp, tp=tp, chunk_local=chunk_local)
-    mesh_shape = [0, 0]
-    mesh_shape[sp_axis] = sp
-    mesh_shape[tp_axis] = tp
-    shard_dims = [None, None]
-    shard_dims[sp_axis] = 2
-    sp_shard = ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh_shape), dims=tuple(shard_dims))
-    k_local = ttnn.from_torch(
-        k_reconstructed,
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
-        mesh_mapper=sp_shard,
-    )
-    k_gathered = ttnn.from_torch(
-        torch.zeros_like(k_nat),
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-    )
-    q_dev = ttnn.from_torch(
-        q_g,
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
-        mesh_mapper=sp_shard,
-    )
-    w_dev = ttnn.from_torch(
-        w_g,
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat16,
-        mesh_mapper=sp_shard,
-    )
-    if tp > 1:
-        q_dev = ttnn.mesh_partition(q_dev, dim=2, cluster_axis=tp_axis)
-        w_dev = ttnn.mesh_partition(w_dev, dim=2, cluster_axis=tp_axis)
-    return q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev
-
-
-def _run_sptp_tp_sharded_score(
-    ccl_semaphores,
-    subdevice_id,
-    q_dev,
-    k_local,
-    k_gathered,
-    w_dev,
-    *,
-    chunk_start,
-    kv_len,
-    tp_sharded,
-    chunk_global=CHUNK_SPTP,
-    topology=ttnn.Topology.Linear,
-    num_links=1,
-    sp=SP2,
-    sp_axis=SP2_AXIS,
-    tp_axis=TP2_AXIS,
-):
-    return ttnn.experimental.ring_indexer_score_dsa(
-        q_dev,
-        k_gathered,
-        w_dev,
-        k_local,
-        ccl_semaphores,
-        cluster_axis=sp_axis,
-        topology=topology,
-        num_links=num_links,
-        ag_sub_device_id=subdevice_id,
-        chunk_start_idx=chunk_start,
-        kv_len=kv_len,
-        seq_subshard_axis=tp_axis,
-        block_cyclic_sp_axis=sp_axis,
-        block_cyclic_chunk_local=chunk_global // sp,
-        block_cyclic_cache_tp_sharded=tp_sharded,
-        program_config=ttnn.IndexerScoreProgramConfig(
-            q_chunk_size=32,
-            k_chunk_size=K_CHUNK_SPTP,
-        ),
-    )
-
-
-def _sptp_output(out):
-    return torch.cat([ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(out.cpu())], dim=2)
+SPTP_GEOMETRY = dict(sp=SP2, tp=TP2, sp_axis=SP2_AXIS, tp_axis=TP2_AXIS)
 
 
 @pytest.mark.parametrize("tp_sharded", [False, True], ids=["control", "tp_sharded"])
@@ -802,8 +659,10 @@ def test_indexer_score_sptp_tp_sharded_kv_repro_4d(tp_sharded):
 
     mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl((SP2, TP2))
     try:
-        q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = _sptp_tp_sharded_inputs(mesh, CHUNK_SPTP, seed=45)
-        out = _run_sptp_tp_sharded_score(
+        q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
+            mesh, CHUNK_SPTP, seed=45, chunk_global=CHUNK_SPTP, **SPTP_GEOMETRY
+        )
+        out = run_sptp_score(
             ccl_semaphores,
             subdevice_id,
             q_dev,
@@ -813,13 +672,17 @@ def test_indexer_score_sptp_tp_sharded_kv_repro_4d(tp_sharded):
             chunk_start=0,
             kv_len=CHUNK_SPTP,
             tp_sharded=tp_sharded,
+            sp_axis=SP2_AXIS,
+            tp_axis=TP2_AXIS,
+            chunk_local=chunk_local,
+            k_chunk=K_CHUNK_SPTP,
         )
         ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-        out_t = _sptp_output(out)
-        ref = _per_sp_tp_ref(q_g, k_nat, w_g, SP2, TP2, history=0, sq_sp=chunk_local)
+        out_t = gather_device_outputs(out)
+        ref = sptp_reference(q_g, k_nat, w_g, 0, **SPTP_GEOMETRY)
         assert_indexer_match(out_t, ref, CHUNK_SPTP, CHUNK_SPTP, check_neg=True)
     finally:
-        _close_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 def test_indexer_score_sptp_tp_sharded_multislab_partial_prefix_cache_reuse_4d():
@@ -834,14 +697,14 @@ def test_indexer_score_sptp_tp_sharded_multislab_partial_prefix_cache_reuse_4d()
 
     mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl((SP2, TP2))
     try:
-        q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = _sptp_tp_sharded_inputs(
-            mesh, k_capacity, seed=46, chunk_global=chunk_global
+        q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
+            mesh, k_capacity, seed=46, chunk_global=chunk_global, **SPTP_GEOMETRY
         )
         mesh.enable_program_cache()
         entries_before = mesh.num_program_cache_entries()
         entries_after_compile = None
         for dispatch, (chunk_start, kv_len) in enumerate(kv_cases):
-            out = _run_sptp_tp_sharded_score(
+            out = run_sptp_score(
                 ccl_semaphores,
                 subdevice_id,
                 q_dev,
@@ -851,20 +714,15 @@ def test_indexer_score_sptp_tp_sharded_multislab_partial_prefix_cache_reuse_4d()
                 chunk_start=chunk_start,
                 kv_len=kv_len,
                 tp_sharded=True,
-                chunk_global=chunk_global,
+                sp_axis=SP2_AXIS,
+                tp_axis=TP2_AXIS,
+                chunk_local=chunk_local,
+                k_chunk=K_CHUNK_SPTP,
             )
             ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-            out_t = _sptp_output(out)
+            out_t = gather_device_outputs(out)
             ttnn.deallocate(out)
-            ref = _per_sp_tp_ref(
-                q_g,
-                k_nat[:, :, :kv_len],
-                w_g,
-                SP2,
-                TP2,
-                history=chunk_start,
-                sq_sp=chunk_local,
-            )
+            ref = sptp_reference(q_g, k_nat[:, :, :kv_len], w_g, chunk_start, **SPTP_GEOMETRY)
             assert_indexer_match(out_t[:, :, :, :kv_len], ref, chunk_global, kv_len, check_neg=True)
             if dispatch == 0:
                 entries_after_compile = mesh.num_program_cache_entries()
@@ -875,7 +733,7 @@ def test_indexer_score_sptp_tp_sharded_multislab_partial_prefix_cache_reuse_4d()
                 ), "changing kv_len/chunk_start recompiled the QuietBox fused Ring program"
     finally:
         mesh.disable_and_clear_program_cache()
-        _close_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 def test_indexer_score_ring_partial_readiness_4d():
@@ -891,7 +749,7 @@ def test_indexer_score_ring_partial_readiness_4d():
         (tp, sp), fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY
     )
     try:
-        q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = _sptp_tp_sharded_inputs(
+        q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
             mesh,
             k_capacity,
             seed=47,
@@ -899,8 +757,9 @@ def test_indexer_score_ring_partial_readiness_4d():
             tp=tp,
             sp_axis=sp_axis,
             tp_axis=tp_axis,
+            chunk_global=chunk_global,
         )
-        out = _run_sptp_tp_sharded_score(
+        out = run_sptp_score(
             ccl_semaphores,
             subdevice_id,
             q_dev,
@@ -910,26 +769,19 @@ def test_indexer_score_ring_partial_readiness_4d():
             chunk_start=0,
             kv_len=kv_len,
             tp_sharded=False,
-            topology=ttnn.Topology.Ring,
-            num_links=2,
-            sp=sp,
             sp_axis=sp_axis,
             tp_axis=None,
+            chunk_local=chunk_local,
+            k_chunk=K_CHUNK_SPTP,
+            topology=ttnn.Topology.Ring,
+            num_links=2,
         )
         ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-        out_t = _sptp_output(out)
-        ref = _per_sp_tp_ref(
-            q_g,
-            k_nat[:, :, :kv_len],
-            w_g,
-            sp,
-            tp,
-            history=0,
-            sq_sp=chunk_local,
-        )
+        out_t = gather_device_outputs(out)
+        ref = sptp_reference(q_g, k_nat[:, :, :kv_len], w_g, 0, sp=sp, tp=tp, sp_axis=sp_axis, tp_axis=tp_axis)
         assert_indexer_match(out_t[:, :, :, :kv_len], ref, chunk_global, kv_len, check_neg=True)
     finally:
-        _close_ccl(mesh)
+        close_mesh_ccl(mesh)
 
 
 @pytest.mark.parametrize("case_id, heads", QB_CASES, ids=QB_IDS)
@@ -980,12 +832,9 @@ def test_indexer_score_sptp_fused_4d(case_id, heads):
             program_config=glx_config(heads),
         )
         ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-        # Compose device shards back to global chunk order (row-major: SP outer, TP inner).
-        shards = [ttnn.to_torch(s) for s in ttnn.get_device_tensors(out.cpu())]
-        out_t = torch.cat(shards, dim=2)
-
-        ref = _per_sp_tp_ref(q_g, k_nat, w_g, SP2, TP2, chunk_start, chunk_local)
+        out_t = gather_device_outputs(out)  # row-major: SP outer, TP inner
+        ref = sptp_reference(q_g, k_nat, w_g, chunk_start, **SPTP_GEOMETRY)
         assert_indexer_match(out_t, ref, CHUNK_SPTP, T_SPTP, check_neg=True)
         logger.info(f"4d SP×TP fused (heads={heads}): sp2 ring × tp2 seq sub-shard matched reference")
     finally:
-        _close_ccl(mesh)
+        close_mesh_ccl(mesh)

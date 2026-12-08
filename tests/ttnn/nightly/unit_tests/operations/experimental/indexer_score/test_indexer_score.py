@@ -307,19 +307,16 @@ def test_indexer_score_dsa_gate_sign_patterns(device):
     cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=320)
     q, k, w = make_inputs(heads, dim, sq, t)
     rows = torch.arange(sq)
+    patterns = [
+        lambda c: c,  # random signs
+        lambda c: c.abs(),  # all positive
+        lambda c: -c.abs(),  # all negative
+        lambda c: torch.where(rows % 2 == 0, c.abs(), -c.abs()),  # row-alternating
+        lambda c: torch.zeros_like(c),  # zero
+        lambda c: torch.where(rows % 32 < 16, c.abs(), -c.abs()),  # flip at the face boundary
+    ]
     for head in range(heads):
-        magnitude = w[0, 0, :, head].abs()
-        pattern = head % 6
-        if pattern == 1:
-            w[0, 0, :, head] = magnitude
-        elif pattern == 2:
-            w[0, 0, :, head] = -magnitude
-        elif pattern == 3:
-            w[0, 0, :, head] = torch.where(rows % 2 == 0, magnitude, -magnitude)
-        elif pattern == 4:
-            w[0, 0, :, head] = 0
-        elif pattern == 5:
-            w[0, 0, :, head] = torch.where(rows % 32 < 16, magnitude, -magnitude)
+        w[0, 0, :, head] = patterns[head % len(patterns)](w[0, 0, :, head])
     out = run_dsa(q, k, w, chunk_start, device, program_config=cfg)
     ref = indexer_score_dsa_ref(q, k, w, chunk_start)
     assert_indexer_match(out, ref, sq, t, check_neg=True)
