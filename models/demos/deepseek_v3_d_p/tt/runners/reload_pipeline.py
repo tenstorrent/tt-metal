@@ -218,8 +218,11 @@ def read_boundary(directory: Path, mesh_device=None, expect_tails: Optional[Sequ
 
 
 class DiskBoundaries:
-    """Boundaries as dumps under ``root`` (write_boundary / read_boundary): they outlive the process, but an fp8
-    tensor holding bytes ttnn cannot rebuild on the host is refused."""
+    """Boundaries as dumps under ``root`` (write_boundary / read_boundary): they outlive the process, so a Mode R run
+    can dump a stage's results and reload them in another process (a sweep resumed across processes, one process a
+    stage). That consumer is blocked: the scaled-FP8 KV record crossing every ML4 cut from layer 36 holds bytes ttnn
+    cannot rebuild on the host (subnormals, 0xFF), which the dump refuses, until tt_metal_tracker-5nmd.2.22 (rebuild
+    an fp8 tensor from raw bytes) lands. In one process, HostBoundaries hands over the same records exactly."""
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -492,10 +495,11 @@ class AdapterStageBuilder:
     """Builds a stage as the runner builds a rank (adapter.build_runtime, allocate_kv_cache, compile, capture when
     traced) from ``params`` with the stage's layer range, always as a non-last rank so the last stage returns its
     hidden state. Tears it down as the runner does (release_trace, which also releases the captures) and clears the
-    BuiltStage, the only holder of the runtime and caches. ``dram_log(what, view)`` gets the DRAM view before and
-    after every build and after every teardown: a teardown that does not return to the stage's pre-build view leaks
-    (beyond the mesh's own once-per-process state, see test_stage_teardown_returns_dram). A test builder overrides ``construct``
-    only, so it runs this build, release and teardown."""
+    BuiltStage, the only holder of the runtime and caches. ``dram_log(what, view)`` gets the DRAM view before every
+    build, after its runtime, after its KV caches (the difference is what the caches hold a bank), after the build
+    and after every teardown: a teardown that does not return to the stage's pre-build view leaks (beyond the
+    per-build residue test_stage_teardown_returns_dram bounds). A test builder overrides ``construct_runtime`` and
+    ``allocate_kv_caches`` only, so it runs this build, release and teardown."""
 
     def __init__(self, adapter, mesh_device, hf_config, params, *, dram_log: Optional[Callable] = None) -> None:
         self.adapter = adapter
@@ -516,18 +520,22 @@ class AdapterStageBuilder:
             kv_only_last_layer=False,
         )
 
-    def construct(self, params) -> tuple:
-        """The stage's runtime and KV caches, not compiled."""
-        runtime = self.adapter.build_runtime(mesh_device=self.mesh_device, hf_config=self.hf_config, params=params)
-        kv_caches = self.adapter.allocate_kv_cache(
-            mesh_device=self.mesh_device, hf_config=self.hf_config, params=params
-        )
-        return runtime, kv_caches
+    def construct_runtime(self, params):
+        """The stage's runtime, not compiled."""
+        return self.adapter.build_runtime(mesh_device=self.mesh_device, hf_config=self.hf_config, params=params)
+
+    def allocate_kv_caches(self, params, runtime):
+        """The stage's KV caches."""
+        return self.adapter.allocate_kv_cache(mesh_device=self.mesh_device, hf_config=self.hf_config, params=params)
 
     def build(self, stage: StageSpec) -> BuiltStage:
         self._log_dram(f"stage {stage.index} before build")
         params = self.stage_params(stage)
-        built = BuiltStage(stage, *self.construct(params))
+        runtime = self.construct_runtime(params)
+        self._log_dram(f"stage {stage.index} runtime")
+        built = BuiltStage(stage, runtime, self.allocate_kv_caches(params, runtime))
+        del runtime
+        self._log_dram(f"stage {stage.index} kv caches")
         built.runtime.compile(built.kv_caches)
         if params.use_trace:
             built.runtime.capture_trace(built.kv_caches)

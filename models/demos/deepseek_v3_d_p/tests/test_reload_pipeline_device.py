@@ -10,7 +10,9 @@
 * The in-memory hand-off (HostBoundaries) carries a device-made fp8 record holding subnormal bytes unchanged, and
   the dump refuses that record.
 * The stage teardown (AdapterStageBuilder, the production builder; the synthetic one subclasses it, overriding only
-  construct): a build of real ML4 MoE layers from the cache and its teardown return DRAM to the pre-build view.
+  construct_runtime and allocate_kv_caches): a build of real ML4 MoE layers from the cache at the manifest's 1M
+  window and its teardown return DRAM to the pre-build view, up to a per-build residue allowance smaller than the
+  stage's KV caches, so a teardown that kept them fails.
 * I1 / E1: a reduced synthetic stack (KV sharing across the cuts, test_kv_sharing_pipeline's) run through the
   reload driver split into stages, boundaries in memory, equals the undivided stack bit for bit, and every stage's
   teardown returns DRAM to its pre-build state. (In memory: the scaled-FP8 KV record may hold bytes the dump refuses.)
@@ -207,9 +209,7 @@ class SyntheticStageBuilder(R.AdapterStageBuilder):
         super().__init__(None, mesh_device, config, params, dram_log=dram_log)
         self.model_cfg, self.state_dict, self.topology = model_cfg, state_dict, topology
 
-    def construct(self, params):
-        from models.demos.deepseek_v3_d_p.tests.test_kv_sharing_pipeline import _caches
-        from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
+    def construct_runtime(self, params):
         from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
@@ -236,11 +236,15 @@ class SyntheticStageBuilder(R.AdapterStageBuilder):
             "embed_weight": self.state_dict["embed_weight"],
             "layers": [dict(l) for l in self.state_dict["layers"][first:end]],
         }
-        runtime = TtPrefillRuntime(self.mesh_device, self.hf_config, layers, cfg)
-        caches = MlaKvCaches(
+        return TtPrefillRuntime(self.mesh_device, self.hf_config, layers, cfg)
+
+    def allocate_kv_caches(self, params, runtime):
+        from models.demos.deepseek_v3_d_p.tests.test_kv_sharing_pipeline import _caches
+        from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
+
+        return MlaKvCaches(
             *_caches(self.hf_config, self.mesh_device, params.num_layers, runtime.config.cache_num_users)
         )
-        return runtime, caches
 
 
 def _synthetic_builder(mesh_device, device_params, views):
@@ -261,21 +265,42 @@ def _synthetic_builder(mesh_device, device_params, views):
     return builder, config
 
 
-# DRAM a bank a stage build may leave behind after its teardown: state held outside the stage (proposed work item).
-# Measured (2026-12-08): up to 2,496,576 B for the first build of a process (layers 0-1 and the embedding, with the
-# mesh's own first-use state), 24-530 KB for later ones (dev15-dev17). The smallest stage, dense layer 0, is
-# 19.5 MiB a bank of weights alone, so a teardown that kept any stage's weights fails.
-TEARDOWN_RESIDUE_BOUND = 4 * 2**20
+# DRAM a bank a stage's build and teardown leave allocated: state held outside the stage, left by every build
+# (rebuilding the same stage leaves the same bytes again) and growing with its layers (proposed work item). Measured
+# (dev15-dev19, B a bank): 177,664 for one ML4 MoE layer, 529,472 for two; 24-33 KB for a synthetic stage; plus
+# 1.6-2.5 MB more on the first build on a freshly opened mesh. Allowed: the first-build term once, then a per-layer
+# rate above the measured one (264,736 B a layer at most).
+RESIDUE_PER_LAYER = 384 * 2**10
+RESIDUE_FIRST_BUILD = 3 * 2**20
 
 
-def _assert_no_leak(views, stages: int):
-    """Every teardown returns DRAM to the state before that stage's build, up to TEARDOWN_RESIDUE_BOUND."""
-    befores = [v for w, v in views if w.endswith("before build")]
-    afters = [v for w, v in views if w.endswith("torn down")]
-    assert len(befores) == len(afters) == stages, [w for w, _ in views]
-    residues = [a["allocated_per_bank"] - b["allocated_per_bank"] for b, a in zip(befores, afters)]
-    logger.info(f"[reload] DRAM a bank left by each stage's build and teardown: {residues} B")
-    assert all(0 <= r <= TEARDOWN_RESIDUE_BOUND for r in residues), f"a stage teardown left DRAM allocated: {residues}"
+def _teardown_residues(views, layer_counts: list) -> list:
+    """Per stage build in ``views`` (AdapterStageBuilder's dram_log, in order): the residue its teardown left, the
+    allowance for its layers, and the DRAM a bank its KV caches held (the view after them less the view after the
+    runtime). Logged."""
+    labels = [w.split(" ", 2)[2] for w, _ in views]
+    builds = len(layer_counts)
+    assert labels == ["before build", "runtime", "kv caches", "built", "torn down"] * builds, labels
+    rows = []
+    for b, layers in enumerate(layer_counts):
+        before, runtime, kv, _, after = (v["allocated_per_bank"] for _, v in views[5 * b : 5 * b + 5])
+        rows.append(
+            {
+                "layers": layers,
+                "residue": after - before,
+                "allowance": (RESIDUE_FIRST_BUILD if b == 0 else 0) + RESIDUE_PER_LAYER * layers,
+                "kv_caches": kv - runtime,
+            }
+        )
+    logger.info(f"[reload] per stage build, B a bank (residue left by teardown, allowance, KV caches): {rows}")
+    return rows
+
+
+def _assert_no_leak(views, layer_counts: list) -> list:
+    """Every teardown returns DRAM to the view before that stage's build, up to the per-build residue allowance."""
+    rows = _teardown_residues(views, layer_counts)
+    assert all(0 <= r["residue"] <= r["allowance"] for r in rows), f"a stage teardown left DRAM allocated: {rows}"
+    return rows
 
 
 @pytest.mark.parametrize(
@@ -294,8 +319,11 @@ def _assert_no_leak(views, stages: int):
 @pytest.mark.timeout(0)
 def test_stage_teardown_returns_dram(monkeypatch, tmp_path, mesh_device, device_params):
     """AdapterStageBuilder as a reload run uses it (build_runtime from the real ML4 cache, the adapter's DSA KV
-    caches, compile, then teardown), over three stages (MoE layers 1, 2, then 1 again): each teardown leaves the DRAM
-    view it found before the build, up to TEARDOWN_RESIDUE_BOUND (the measured per-build residue is logged)."""
+    caches, compile, then teardown), over three stages (MoE layers 1, 2, then 1 again) at the manifest's 1M window:
+    each teardown leaves the DRAM view it found before the build, up to the per-build residue allowance, and that
+    allowance is below what the stage's KV caches hold (about 6 MiB a bank a layer), so a teardown that kept them
+    fails. (A kept eager forward output, 0.2 MiB a bank, is below the residue's resolution: the driver's references
+    are the host test's, test_driver_keeps_no_reference_to_a_torn_down_stage.)"""
     import os
 
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
@@ -304,19 +332,20 @@ def test_stage_teardown_returns_dram(monkeypatch, tmp_path, mesh_device, device_
     if not root:
         pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of the prepared Mistral Large 4 cache")
     linked = _linked_ml4_cache(monkeypatch, tmp_path, root)
-    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_PROMPT_WINDOW))
+    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_MANIFEST_WINDOW))
     adapter = MistralLarge4Adapter()
     views = []
     builder = R.AdapterStageBuilder(
         adapter,
         mesh_device,
         adapter.load_hf_config(),
-        _ml4_params(linked),
+        _ml4_params(linked, ML4_MANIFEST_WINDOW, ML4_MANIFEST_CHUNK),
         dram_log=lambda what, v: views.append((what, v)),
     )
     for stage in (R.StageSpec(0, 1, 1), R.StageSpec(1, 2, 1), R.StageSpec(0, 1, 1)):
         builder.teardown(builder.build(stage))
-    _assert_no_leak(views, 3)
+    rows = _assert_no_leak(views, [1, 1, 1])
+    assert all(r["allowance"] < r["kv_caches"] for r in rows), f"the allowance would pass a kept KV cache: {rows}"
 
 
 @pytest.mark.parametrize(
@@ -357,16 +386,17 @@ def test_reload_split_matches_undivided(mesh_device, device_params, tmp_path):
     for f, (a, b) in enumerate(zip(whole, split)):
         for c, (x, y) in enumerate(zip(_per_chip_torch(a.activation), _per_chip_torch(b.activation))):
             assert torch.equal(_bits(x), _bits(y)), f"forward {f} chip {c}: split != undivided"
-    _assert_no_leak(views, 1 + len(SPLIT))
+    _assert_no_leak(views, [NUM_LAYERS, *SPLIT])
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# I3: Mistral Large 4 from the real cache through the driver, stages in one process, boundaries in memory
+# Mistral Large 4 from the real cache through the Mode R driver, stages in one process, boundaries in memory
 # ----------------------------------------------------------------------------------------------------------------
 
 PROMPT = "The capital of France is"  # raw completion after BOS: the CPU oracle's top-1 is " Paris"
 PARIS_ID = 13125  # oracle logits: " Paris" 28.52, runner-up 25.96 (reference/mistral_large_4/run_prompt.py)
 ML4_PROMPT_WINDOW, ML4_PROMPT_CHUNK = 8192, 2048  # the window a multiple of 4096 and of the chunk
+ML4_MANIFEST_WINDOW, ML4_MANIFEST_CHUNK = 1064960, 2560  # mistral_large_4_4x4.json's
 
 
 def _linked_ml4_cache(monkeypatch, tmp_path, root):
@@ -383,7 +413,7 @@ def _linked_ml4_cache(monkeypatch, tmp_path, root):
     return linked
 
 
-def _ml4_params(cache):
+def _ml4_params(cache, window=ML4_PROMPT_WINDOW, chunk=ML4_PROMPT_CHUNK):
     from models.demos.common.prefill.adapter import PrefillRunParams
 
     return PrefillRunParams(
@@ -392,8 +422,8 @@ def _ml4_params(cache):
         first_layer_idx=0,
         is_first_rank=True,
         is_last_rank=False,
-        max_seq_len=ML4_PROMPT_WINDOW,
-        chunk_size=ML4_PROMPT_CHUNK,
+        max_seq_len=window,
+        chunk_size=chunk,
         num_users=1,
         capacity_factor=8,
         num_links=2,
@@ -425,7 +455,7 @@ def _ml4_params(cache):
     "counts, whole",
     [
         pytest.param([2, 2], [4], id="layers0-4-split-equals-whole"),  # E3: real weights, a cheap rung first
-        pytest.param([36, 36], None, id="paris-2x36"),
+        pytest.param([36, 36], None, id="mode-r-2x36"),
     ],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 tray half")
@@ -436,8 +466,10 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
     the tails (indexer indices, the scaled-FP8 KV record) handed over in memory (HostBoundaries).
 
     ``whole``: the same layers as one stage must give the same last hidden state bit for bit (E3). The full 72
-    layers (``paris-2x36``, the resident Mode C split run stage by stage): the host tail (final norm, LM head, soft
-    cap) of the last token gives " Paris" as top-1, as the CPU oracle does."""
+    layers (``mode-r-2x36``: Mode R, two 36-layer stages one after the other on one tray half, the Mode R evidence;
+    the Mode C Paris run is the prefill runner under tt-run over both tray halves): the host tail (final norm, LM
+    head, soft cap) of the last token gives " Paris" as top-1, as the CPU oracle does. The teardown residues are
+    logged, not asserted (test_stage_teardown_returns_dram and test_reload_split_matches_undivided own that)."""
     import os
 
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
@@ -476,7 +508,7 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
         return act, R.hidden_rows(act, [chunk], ML4_PROMPT_CHUNK, MESH, 0, [(0, len(tokens) - 1)])
 
     act, row = last_row(counts)
-    _assert_no_leak(views, len(counts))
+    _teardown_residues(views, counts)
     if whole is not None:
         whole_act, _ = last_row(whole)
         for c, (x, y) in enumerate(zip(_per_chip_torch(act), _per_chip_torch(whole_act))):
