@@ -1,0 +1,12 @@
+start pid=831669 ref_ids=1058
+box up
+seeded: MIRROR_OK linked /home/smarton/.tt-project/check-mirrors/ca47aa50289a6761.git 15bb9b9ec9601964cb74102a7e5b4be672dc876e
+ledger rc=0 recorded #8192 yyz2-d26u02: FastH3 task #1476: ttp's check mirror /home/smarton/.tt-project/check-mirrors/ca47aa50289a67
+probe ok after 2 waits: ttp checks: spill host yyz2-d26u02: its known-good run of 15bb9b9ec9601964cb74102a7e5b4be672dc876e passed: back in the spill pool
+D reached yyz2-d26u02 after 30s (load 39.33 at its start)
+D rc=0 wall=1446s reached=30 ids=1058 load=39.33 counts=182 passed, 2 skipped;126 passed;182 passed, 2 skipped;182 passed, 2 skipped;126 passed;750 passed, 3 skipped;
+E reached yyz2-d26u02 after 20s (load 81.73 at its start)
+E rc=0 wall=205s reached=20 ids=1058 load=81.73 counts=182 passed, 2 skipped;126 passed;750 passed, 3 skipped;
+proved
+note rc=0
+end rc=0 proved: D 1446s reached 30s load 39.33; E 205s reached 20s load 81.73

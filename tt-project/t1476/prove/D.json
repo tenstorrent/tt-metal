@@ -1,0 +1,29 @@
+{
+  "checks_from": "delivery.push_checks",
+  "commands": [
+    "/home/smarton/fasth3/tt-metal/tt-project/harness/checks/push-branch-code-only.sh",
+    "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/ltx-unit-tests.sh",
+    "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/ltx-ref-tests.sh",
+    "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/h3-host-tests.sh"
+  ],
+  "cpu_s": 12.2,
+  "head": "297e7379abb5fa9e4d31004895664834fcf8151a",
+  "hosts": {
+    "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/h3-host-tests.sh": "yyz2-d26u02",
+    "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/ltx-ref-tests.sh": "yyz2-d26u02",
+    "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/ltx-unit-tests.sh": "yyz2-d26u02"
+  },
+  "passed": true,
+  "purpose": "candidate",
+  "python_env": {
+    "key": "de551eb1b2a5538c",
+    "lock_sha256": "33c62f6cb1abb217c3781d6634b579fcde98a093ce5fd00c2d07031181dae381",
+    "pytest": "8.4.2",
+    "python": "3.10.12"
+  },
+  "skipped": [],
+  "spilled_to": "yyz2-d26u02",
+  "ts": 1796742334.2723298,
+  "wall_s": 166.6,
+  "worktree": "/home/smarton/fasth3/data/t1476/wt"
+}

@@ -358,3 +358,47 @@ Next step for the wake: read `/home/smarton/fasth3/data/t1476/prove/done` and `r
 checks (one note), write the conclusion (what runs where, seconds on the host against 198 s, the undo, what waits), hand off
 done. rc 3: start the prover again the same way (`ttp detach prove1476 --idle-ok "..." -- bash tt-project/t1476/prove.sh`)
 or wait on the route. rc 1: check the SPILL OFF notify went out, name the failing step, hand off with the fix as a follow-up.
+
+## Run 5656 (12-08, 09:50-10:35 EST = 06:50-07:35 PST): the spill is proved; why a check still parks; the rule; what waits
+
+Result (files in `tt-project/t1476/prove/`: `result.txt`, `D.json`, `E.json`, `ids.txt`, `probe.out`, `ledger.out`, `seed.out`):
+- Run E: `ttp checks --target origin/ltx-rt` on head 297e7379abb5, started at blx04 load 81.73, was on yyz2-d26u02 20 s after
+  its start and passed in 205 s (ttp's record: 202.5 s wall, `spilled_to` yyz2-d26u02). The same checks on blx04: 198.1 s
+  (run 5506). 1058 unique passed test ids, none differing from run 5506's.
+- Run D: passed on the host, 1058 ids, none differing; on the host 30 s after its start (load 39.33). 1446 s in all, because
+  the route to the host dropped twice (09:18 and 09:44 EST) and each drop sent the run back to blx04's gate; its last try took
+  166.6 s.
+- The prover's proof file: `/home/smarton/fasth3/data/t1476/spill-proved` (10:09 EST).
+
+What runs where now: check 1 (`push-branch-code-only.sh`, under a second) on blx04; the three pytest checks
+(`ltx-unit-tests.sh`, `ltx-ref-tests.sh`, `h3-host-tests.sh`) on yyz2-d26u02's host CPUs at nice 19 on cores 4,5,36-41 with 2
+workers, through `checks.spill_wrap_cmd`, only while Quad's row and tt-buddy read the box free (`checks.spill_pre_cmd`).
+Undo: `ttp config FastH3 delivery.checks_spill_hosts '[]'` (checks then run on blx04 as before); the host's files: ledger
+8147 (`rm -rf /mnt/raid/smarton/fasth3-checks`) and 8192 (the check mirror).
+
+Why a check still parks (coordinator's orders of 09:57 and 10:08 EST):
+- A dropped route (the loopback forward 127.0.0.1:2254 through the owner's Mac flapped at 09:18, 09:44-09:49 and about 10:03
+  EST) ends the remote check with exit 75; ttp runs all checks again, on blx04 if the host is out, and `checks.load_guard`
+  parks them there.
+- The host stays out through (1) ttp's probe back-off after failed ssh probes, 60 s doubling to 900 s, hard-coded, no key, no
+  clear command (`runtime/ttp/checkspill.py:179`, `:1692`); (2) our pre command's veto while tt-buddy's row reads
+  'unreachable', up to tt-buddy's next 10-min poll (`bin/fasth3-checks-spill-pre`, `buddy()`). Not changed: Quad's go is
+  'only while Quad's row and tt-buddy read it free'. Asked Quad (note 9a335dd98666f9f9) whether a fresh read of the box
+  (`fasth3-checks-wrap --guard`) may stand in for an 'unreachable' row.
+- A plain `ttp checks` run tries the spill pool again every 60 s and leaves for the host by itself (run D did at 10:00:40 EST).
+  A `ttp push` does not: its sent-back check runs on blx04 once (`runtime/ttp/push.py:1240` `_run_or_here`, message at :1270,
+  call sites :4515 and :4922) and waits at the gate (task 1457's push: 19 min). No key changes that; no ttp command starts a
+  push's checks straight on the spill host. Upstream follow-up in the hand-off.
+- Until that is fixed: one bullet in `prompts/worker.md` under 'Landing on ltx-rt' (harness commit 5ed5a831; undo
+  `git revert 5ed5a831`): a push or checks run of yours that fell back and waits over 3 min at the gate is stopped and
+  started again once `ssh -o BatchMode=yes -o ConnectTimeout=10 yyz2-d26u02 true &&
+  tt-project/harness/bin/fasth3-checks-spill-pre yyz2-d26u02` passes and any `next try at` time is over.
+
+blx04's load, read 10:03-10:20 EST (load 59.6-94.6 on a gate of 32): CPU by unit over 15 s (cgroup cpu.stat, about 30 cores
+busy): ttproject's service 4.9 cores (2.2 in another sample), FastH3's own workers about 7 (task 1517's CPU reference render
+3.8, task 1482's land checks 1.8, task 1511 1.4), sulphur's workers 6.7 and its service 1.2, Quad 1.2, device job 142 2.3.
+Host forks 400-2,200 a second, not split by project. So ttproject's t11182 run is the largest single unit, not the main part.
+Note to ttproject with these facts and the question (job count down, or a Beanfield host): 514cbe2c4b2ebf64.
+
+Left: the upstream fix (a push's sent-back check waits for or returns to its spill host); Quad's answer on the fresh read;
+the route itself (the Mac bridge) is the weak part: every flap costs a rerun of all checks.
