@@ -73,3 +73,45 @@ Settle the zone CSV volume (rows a forward, bytes, close time), then write the h
      `run1496.sh check` = pytest collect-only with the test's mesh parameters.
 - Next: write `t1496_prof.hpp` + `patch1496.py`, build S, compile proof; then `run1496.sh`, `chain1496.sh`,
   `blx04-submit.sh`, `reduce1496.py`. 0 of 2 jobs used.
+
+## 03:45 PST: CPU proof passed (cell cpu-proof); 0 of 2 jobs used; hand-off before the submit
+
+Done by two helpers, checked by me:
+- `t1496_prof.hpp` (12 cycle-sum slots a RISC, lap style, on only with PROFILE_KERNEL + PROFILE_STREAMING + T1496_KEEP;
+  emitted once a kernel run as four `DeviceTimestampedData("T1496A".."T1496D")` rows, three sums each in units of 64 cycles,
+  21 bits a field, saturating). Zone CSV: value in column 7 (`data`), name in column 11, type `TS_DATA` in column 12.
+- `patch1496.py` copies the sdpa kernels, the all-gather kernels and the firmware wrappers from the build tree
+  (74d30a3909cd) to `/home/smarton/fasth3/data/t1496/src`, inserts the marks by line + expected text and builds the root
+  `/home/smarton/fasth3/data/t1496/root` (`root.ok` = build head). Marks: compute_streaming.hpp 22, reader 17, writer 16,
+  dataflow_common.hpp 3. Nothing written in the shared build tree.
+- Gate: `#define T1496_KEEP 1` at the top of the 3 sdpa and 2 all-gather kernel sources; the wrappers (trisck/ncrisck/brisck)
+  keep the `*-KERNEL` zone only under it. Launch markers of other kernels stay (wrapper-level gate, option i), so the FIFO
+  volume is about job 030's; FIFO set to 16 MiB.
+- Slots. Compute: 0 other, 1 wait K, 2 wait Q, 3 wait V (1-3 mean something on TRISC0 only), 4 Q.K matmul, 5 softmax,
+  6 max reduce, 7 mask, 8 V matmul, 9 rescale, 10 reciprocal + normalize, 11 out reserve / signal / drains.
+  Reader: 0 other, 1 ring wait, 2 reserve K, 3 reserve V, 4 chain receive, 5 DRAM read K, 6 DRAM read V, 7 chain forward,
+  8 Q read, 9 set-up. Writer: 0 other, 1 ring wait, 2 wait on compute, 3 DRAM write, 4 barriers, 5 restore/prefetch, 6 set-up.
+- Compile proof: `fasth3-cpu python3 tt-project/t1496/cc1496.py` replays the JIT compile and link commands; 20 kernels x
+  (stock, patched) all rc 0, stock rebuilds match the cached .text sizes of task 1491's cache; summary
+  `/home/smarton/fasth3/data/t1496/cc/result.json`. Compute kernel at 243 frames: TRISC0 13,476 -> 15,408 B, TRISC1 13,004 ->
+  15,104, TRISC2 16,024 -> 18,064 (limit 1,497 KiB).
+- Harness: `run1496.sh` (labels ph2 = 10 s, ph3 = 15 s), `chain1496.sh` (chain_job, cap 2), `blx04-submit.sh` (template copy),
+  `drive_flash1496.py`, `prof1496.py`. `run1496.sh check ph2=ex4s-n243-f6-e-s44` with the root ready: rc 0, collects
+  `test_t1205[NOTSET-4x8]`, log `/home/smarton/fasth3/data/t1496/check.ph2.log`.
+
+Not proven on CPU (read before the submit):
+1. That the `tensix_sync()` marks in compute cannot stall (argued: it waits only for the calling thread's own instructions).
+2. Firmware built from the root (only cached firmware was linked against); the new root compiles all kernels cold (about 227 s).
+3. Ring load: 4 data rows = 20-24 ring words a RISC a launch; a full ring blocks the kernel until drained.
+4. Job time: cold compile 227 + load 46 + clip to forward 6 about 90 + close (130 s at 32 MiB in job 030) is close to 570 s.
+   Options: stop after forward 3 (`T1491_PROF_STOP`), or warm the kernel cache in the job and take the rows from a second job
+   (that would use both jobs for 10 s).
+
+Next step (exact):
+1. Read the marks once for item 1 (`diff -r` of `/home/smarton/fasth3/data/t1496/src/sdpa_kernels` against the build tree).
+2. Device preamble: `tt-project/harness/bin/fasth3-box-health blx04`, `ttp machines change list blx04`, broker job list.
+3. `bash tt-project/harness/templates/device-lint.sh g15blx04 --workdir /home/smarton/fasth3/tt-metal/tt-project/t1496 --env
+   /home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml --timeout 600 --cold 227 t1496 bash
+   /home/smarton/fasth3/tt-metal/tt-project/t1496/run1496.sh 570 ph2=ex4s-n243-f6-e-s44`
+4. `ttp detach ph2 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1496/chain1496.sh ph2 ph2=ex4s-n243-f6-e-s44`
+5. Reducer `reduce1496.py` (not written yet) over `out/ph2/zones.<job>.csv` + ops CSV; then ph3 the same way.
