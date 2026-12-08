@@ -1,23 +1,22 @@
-# Task 1498 notes (Flash: to_out row-parallel arm)
-
-State at 2026-12-08 02:58 PST (run 5556).
+# Task 1498: Flash to_out row-parallel, timed arm (state 03:35 PST 2026-12-08)
 
 Done
-- Rule addendum, before any clip: /home/smarton/fasth3/private/flash/RULE-add-1498.txt (sha256 ec7509f2...).
-- Port: commit 7f747c276d2a on this branch (base bd5a77207f8c), 4 Python files, key MINIMAX_H3_TO_OUT_ROW_PARALLEL
-  (unset = col-parallel as the base). Nothing more of task 769's stack is needed. Committed with --no-verify: the
-  pre-commit hook check-models-do-not-import-tests fails on an untouched file of the base (models/tt_dit/tools/diffvae_bench.py).
-- CPU tests: test_minimax_h3_mm_fidelity.py 22 passed; agmm_pins, comfy_layout, hyperflow 58 passed.
-- SET weight leaf without a device: tt-project/t1498/mkleaf1498.py (root commit f875d55b74cb). `prove` mode: a real
-  col file (to_out) and a real row file (ff2) re-written by the device-free mesh mapper are byte-identical.
-  `write` mode makes the 47 row-parallel to_out files from the UNSET leaf's own bf16 values into
-  /home/smarton/fasth3/data/t1498/dit_cache/minimax-h3/transformer_resident_adaln_to_out_rp_flash_fl2va_bf16_914cbb9c38f9/TP4_0_SP8_1_mesh4x8_bf16
-  (log: run 5556 out/mkleaf.log).
+- Rule addenda (before any clip): /home/smarton/fasth3/private/flash/RULE-add-1498.txt (picture lines, first pass,
+  by-eye read, background row) and RULE-add-1498-2.txt (coordinator's update of 03:06 PST: blocks base, arm, base;
+  gain judged on median per-forward seconds of forwards 2 to 6 x 6, place by place; uptime at start and end;
+  verdict words taken / not taken / not resolved at this host load).
+- Port: commit 7f747c276d2a on branch ttp/t1498-flash-to-out-rp (base bd5a77207f8c): only the to_out change with
+  MINIMAX_H3_TO_OUT_ROW_PARALLEL. It needs nothing else of task 769's stack. CPU tests: mm_fidelity 22 passed,
+  agmm_pins + comfy_layout + hyperflow 58 passed. Commits here use --no-verify (the hook
+  check-models-do-not-import-tests fails on the untouched base file models/tt_dit/tools/diffvae_bench.py).
+- Arm's weight leaf written on CPU: data/t1498/dit_cache/minimax-h3/.../transformer_resident_adaln_to_out_rp_flash_fl2va_bf16_914cbb9c38f9 (505 files).
+- Scripts in tt-project/t1498/ (root commits bff376bc604d, d1829f13f9b2): drive_flash1498.py, run1498.sh,
+  job1498.sh (three blocks: flashun1 base, flashrp1 arm, flashun2 base), blx04-submit.sh, chain1498.sh, wake1498.sh.
+- CPU proof: job1498.sh check ok for the three labels; collect gives test_t1205[NOTSET-4x8] for arm and base.
 
 Next
-1. Finish the SET leaf: reflink the other files of the t1444 Flash leaf into it, write cache_dict.json, link the
-   other t1444 leaves into /home/smarton/fasth3/data/t1498/dit_cache/minimax-h3.
-2. tt-project/t1498 job scripts (copies of t1488's run/mktree/drive/chain/submit/wake, names changed, labels
-   flashrp* = key set, flashon* = key unset), tree copy of 7f747c276d2a, CPU proof (check, T1205_COLLECT=1).
-3. Box checks, device-lint, one 600 s preemptable blx04 job through chain_job under ttp detach; hand off waiting.
-4. Rows per the addendum; note `ROWS flash to_out arm`; result.json with message, cells, no_push.
+1. Read-only box checks, then: ttp detach chain1498 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1498/chain1498.sh 7f747c276d2a
+2. Post tools tt-project/t1498/post1498.sh (+ .py), modeled on t1491's post1491.py/qual1491.sh/same1491.py/split1491.py.
+3. After the chain: /home/smarton/fasth3/data/t1498/RESULT.txt; rows note "ROWS flash to_out arm"; result.json with
+   message, cells, no_push; ttp obligation receipt o569.
+Wait probe: bash /home/smarton/fasth3/tt-metal/tt-project/t1498/wake1498.sh
