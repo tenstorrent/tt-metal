@@ -156,3 +156,20 @@ State at 04:02 PST (run 5567, after the 3rd compaction):
   close s, `T1496A..D` rows in `out/ph1/zones.081.csv`); a stall -> drop `tensix_sync()` from `laps()` (see point 1);
   (c) preamble + device-lint again, then
   `ttp detach ph2 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1496/chain1496.sh ph2 ph2=ex4s-n243-f6-e-s44`.
+
+## State at 04:06 PST (run 5567, after the 4th compaction)
+
+- Reducer written: `tt-project/t1496/reduce1496.py <folder> <job> [--base-ms 1476.4] [--unprofiled-ms 2225] [--first]`
+  (15 s: `--base-ms 3355.1 --unprofiled-ms 4413`). `--selftest` passes (synthetic zone CSV, ops CSV and marks).
+  Run it as `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1496/reduce1496.py /home/smarton/fasth3/data/t1496/out/ph2 <job>`.
+  It writes `reduce.<job>.txt` and `.json` in the block folder.
+- Its method: attention call = run host id with T1496 rows; forward ranges from the DenoiseStep marks of
+  `prof.<job>.json` (task 1491's rule); a slot's cycles become ms as its share of the op's cycle span on that chip
+  (ops CSV end - start cycle) times the op's ns there; mean over the kernel's cores; sum over a forward's calls;
+  median over the used forwards (complete, not forward 1 unless `--first`); mean, fastest, slowest chip.
+  Tables: unpack (TRISC0, the only thread with wait K/Q/V), math, pack, reader, writer; each sums to the op with the
+  row "op time outside this kernel's marks". The patch's own overhead = this job's attention bucket - 1,476.4 ms.
+- Warm-up job 081 still in the line at 04:05 PST (074 running, then 075, 080, 081).
+- Next: (a) when 081 ends read `tt-project/t1496/warm1.done`, `out/ph1/run.log`; run the reducer on `out/ph1` with
+  `--first` (checks the RISC names and which RISC has the reader's slots 0-9 and the writer's 0-6);
+  (b) preamble + device-lint + `ttp detach ph2 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1496/chain1496.sh ph2 ph2=ex4s-n243-f6-e-s44`.
