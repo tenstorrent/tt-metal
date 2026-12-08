@@ -449,15 +449,15 @@ jobs:
           echo "exit-code=${BISECT_EXIT_CODE}" >> "$GITHUB_OUTPUT"
 
           # Handle exit codes
-          if [ $BISECT_EXIT_CODE -eq 2 ]; then
+          if [ "$BISECT_EXIT_CODE" -eq 2 ]; then
             echo "════════════════════════════════════════════════════════════════"
             echo "Bisect completed with exit code 2"
             echo "Likely outcome: No problematic commit found, only skipped commits remain"
             echo "════════════════════════════════════════════════════════════════"
             exit 0
-          elif [ $BISECT_EXIT_CODE -ne 0 ]; then
+          elif [ "$BISECT_EXIT_CODE" -ne 0 ]; then
             echo "Bisect failed with exit code $BISECT_EXIT_CODE"
-            exit $BISECT_EXIT_CODE
+            exit "$BISECT_EXIT_CODE"
           fi
 
       - name: Upload ND results CSV

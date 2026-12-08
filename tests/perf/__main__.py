@@ -196,9 +196,7 @@ def main(argv=None) -> int:
         action="store_true",
         help="allow running in CI for the golden-update bot; cannot force and skips report-only suites",
     )
-    up.add_argument(
-        "--confirm-with-run", type=int, help="only write improvements that this other run also measured"
-    )
+    up.add_argument("--confirm-with-run", type=int, help="only write improvements that this other run also measured")
     up.add_argument("--summary-out", type=Path, help="write a markdown table of the written values here")
     up.set_defaults(func=cmd_update)
     rep = sub.add_parser("report", help="compare a run against its golden, or against another run")
