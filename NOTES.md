@@ -382,3 +382,42 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
 - Next step: wake on `bash tt-project/t1488/wake1488.sh`. Flash file on origin/ltx-rt and GitHub answers: land the five
   10 s commits only (recipe above, lines 185-250). 59c3debd2a7d joins only on the coordinator's word. VBench list
   ended: read the logs, post the rows, `touch /home/smarton/fasth3/data/t1488/READVB`.
+
+## Run 5596 (12-08, from 05:00 PST): the 15 s cell is taken, both cells built as land heads, landing scripts
+
+- Coordinator's word of 05:00 PST (spec `## Update`): the 15 s first + last cell is taken under the user's standing
+  rule (msg 3135), with the miss told: luma at frame 120 +1.80 grey levels against a dense spread of 0.63; held frames
+  and fur at frame 120 inside the spread; VBench owed. Each cell lands alone; off key `MINIMAX_H3_AGMM_TABLE_FLOOR=0`.
+- 15 s background row (asked before it goes on): holds, lowest share kept per seed with / without the rung
+  0.758 / 0.758, 0.759 / 0.759, 0.759 / 0.759. Note `ROWS flash floor 15 s background` posted.
+- Land heads (local only, nothing pushed), both on the Flash land head 297e7379abb5 (task 1456's, task 1457 pushes it):
+  - 10 s: branch `...--land`, head ef3e3b2b214c, 5 commits, 217 added lines, checked out in worktree
+    `tt-project/worktrees/t1488-land`. Product code equal to the device-tested head bd5a77207f8c.
+  - 15 s: branch `...--land15`, head 398c2153512f = ef3e3b2b214c + 1 commit (message: data/t1488/land/msg15.txt,
+    states the luma miss and that VBench is owed). Product code equal to the device-tested head 59c3debd2a7d.
+- Independent review (opus subagent, ponytail method): Ship on both heads. Two non-blocking notes on the 10 s change:
+  (1) with `bucket_denoise=False` (legacy, not served) a text-only or start-picture request that rounds to exactly
+  77824 or 113664 tokens takes the floor blocking, never measured: `_table_floor_rungs` should also return `()` then;
+  (2) no test asserts `_denoise` passes `keyframe_anchors` / `agmm_table_floor_rows` through. Both are a follow-up.
+- `ttp push` gate (read in harness `runtime/ttp/push.py`): pushes the cwd worktree's HEAD, rebases onto the fetched
+  tip itself, runs the checks on the rebased head. Plain `ttp push` from a code task needs `ttp checks` passed on
+  exactly HEAD in that worktree by a run of this task; `--land` needs a harness-recorded review (not mine to make).
+  ponytail.json only over 400 added lines. Others' unlanded commits would ride along: the land head must sit on
+  origin/ltx-rt with only my commits (land1488.sh picks my commits onto the tip when the base is not on it).
+- `ttp checks --target origin/ltx-rt --detach --worktree .../t1488-land` on ef3e3b2b214c: pid 2060217, run dir
+  `tt-project/state/runs/5596` (checks.out / .rc / .log), was waiting for a host checks slot at 05:45 PST.
+  The 15 s head has no checks pass yet: land1488.sh starts them in its 15 s stage.
+- Landing scripts in the project root, `tt-project/t1488/` (state in `/home/smarton/fasth3/data/t1488/land/`):
+  - `land1488.sh` (a worker run only): stage 10s, then 15s once `landed-10s.sha` exists. Exit 0 = push or checks
+    started, it names the hand-off file to copy to `$TTP_RUN_DIR/result.json`; 1 Flash port not on origin/ltx-rt;
+    75 GitHub silent; 2 worktree dirty; 3 a standard-tier run must judge (product code differs from the tested head:
+    one 600 s preemptable blx04 job, never 1200; pick conflict; failed checks); 5 refused; 7 both landed.
+  - `push-probe1488.sh` (retry_when of the push wait), `after1488.sh` (on_pass_cmd: landed note, note to sulphur from
+    `sulphur-10s.txt` / `sulphur-15s.txt`, obligation o569 progress or receipt; exit 10 after the 10 s cell = run
+    land1488.sh again for the 15 s cell).
+  - `wake1488.sh`: now also needs GitHub to answer before it reports the Flash port.
+- Gap table: no Flash row in `fasth3-rows-owners.json`, so no `fasth3-gap-row` call applies.
+- VBench: 12 rows in `/home/smarton/fasth3/data/t1488/vb/list.txt`, waiter `vbwait1488.sh` (pid 2789385) alive, no
+  scoring host answered. Owed for both cells; read `vb/*.fast.log`, post rows, `touch data/t1488/READVB`.
+- Exact next step: when `bash tt-project/t1488/wake1488.sh` exits 0 with the Flash line, run
+  `bash /home/smarton/fasth3/tt-metal/tt-project/t1488/land1488.sh` and copy the hand-off file it names.
