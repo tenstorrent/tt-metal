@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import shutil
 from dataclasses import dataclass, field
 from functools import reduce
@@ -154,32 +155,19 @@ class FuserConfig(TestConfig):
                 "pack-thread SFPU requires a stable math format throughout a 16-bit Dst pipeline"
             )
 
-    def generate_variant_hash(self):
-        NON_COMPILATION_ARGUMENTS = [
-            "run_configs",
-            "variant_id",
-            "runtime_arguments_struct",
-            "runtime_format",
-            "passed_templates",
-            "passed_runtimes",
-            "current_run_type",
-            "temp_elfs",
-            "pipeline",
-            "pipeline_plans",
-            "global_config",
-            "operand_registry",
-            "_kernel_sources",
-            # Host-side determinism-check opt-out; does not affect the compiled kernel.
-            "expected_nondeterministic",
-        ]
+    # The test hash keys code shift, asserts, counters and search dirs; these fields are keyed below or not compiled.
+    VARIANT_HASH_SKIP = (
+        "runtime_arguments_struct",
+        "pipeline",
+        "pipeline_plans",
+        "global_config",
+        "operand_registry",
+        "_kernel_sources",
+    )
 
-        temp_str = [
-            str(value)
-            for field_name, value in self.__dict__.items()
-            if field_name not in NON_COMPILATION_ARGUMENTS
-        ]
-
-        self.variant_id = sha256(str(" | ".join(temp_str)).encode()).hexdigest()
+    def _variant_hash_inputs(self):
+        # The perf kernel compiles the loop count in.
+        return [f"loop_factor={self.global_config.loop_factor}"]
 
     def generate_and_build_test(self):
         from .kernel_generator import FusedKernelGenerator
@@ -187,6 +175,15 @@ class FuserConfig(TestConfig):
         code_generator = FusedKernelGenerator(self)
         self._kernel_sources = code_generator.write_kernel(self.test_name)
         self.build_elfs()
+
+    def _path_free(self, options):
+        """The compile options with the build and checkout roots replaced by placeholders."""
+        tags = {root: tag for tag, roots in self.path_roots().items() for root in roots}
+        # Longest first: the alternation takes the first root that matches, and one root can hold another.
+        roots = re.compile(
+            "|".join(map(re.escape, sorted(tags, key=len, reverse=True)))
+        )
+        return [roots.sub(lambda match: tags[match.group()], arg) for arg in options]
 
     def _compile_kernel_part(self, name, compile_command, source):
         if (
@@ -203,7 +200,9 @@ class FuserConfig(TestConfig):
         kernel = self._kernel_sources[name]
         source_include = self._kernel_source_include()
         expanded_source = source.replace(source_include, kernel)
-        key = sha256(repr((options, expanded_source)).encode()).hexdigest()
+        key = sha256(
+            repr((self._path_free(options), expanded_source)).encode()
+        ).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"

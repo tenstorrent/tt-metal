@@ -143,6 +143,16 @@ def int8_with_min_value(shape, seed=0):
     return values
 
 
+def assert_dram_sharded_on_banks(tensor, device):
+    """A DRAM-sharded output must place every shard core on row 0 within the device's DRAM-bank columns."""
+    mc = tensor.memory_config()
+    assert mc.buffer_type == ttnn.BufferType.DRAM, f"expected DRAM output, got {mc.buffer_type}"
+    dram_x = device.dram_grid_size().x
+    for r in mc.shard_spec.grid.ranges():
+        assert r.start.y == 0 and r.end.y == 0, f"DRAM shard core off row 0: {r}"
+        assert r.end.x < dram_x, f"DRAM shard core x {r.end.x} >= {dram_x} banks"
+
+
 def height_sharded_l1_config(shape, num_cores):
     """L1 height-sharded config that splits the rows of the 4D ``shape`` evenly over ``num_cores`` cores in one row."""
     rows = shape[0] * shape[1] * shape[2]

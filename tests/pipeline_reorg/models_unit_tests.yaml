@@ -837,6 +837,41 @@
   team: models
   budget_type: unit
 
+# Kimi-K3.1 prefill image splice: the host tests plus the 1x1 embed + splice, eager and traced, on bh_p150.
+# 2 minutes: the host tests take seconds and each device file runs one test on a (1, 1) mesh. With it the
+# Models bh_p150 tier-1 unit legs use 27 of the 27-minute budget.
+# Stub embeddings only; the encoder service is not started.
+# The paths below are named so that verify-changed-tests reruns this leg when they change.
+- name: Kimi-K3.1 media splice unit tests (1-card)
+  cmd: |
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_splice.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_stub_reader.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py
+    # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_packed.json
+    # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json
+    # models/demos/deepseek_v3_d_p/reference/kimi_k3_config.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/media_helpers.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_4x4.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py
+    # models/demos/common/prefill/media/plan.py
+    # models/demos/common/prefill/media/splice.py
+    # models/demos/common/prefill/media/stub_keys.py
+    # models/experimental/kimi_k3_moonvit_v2/service/format.py
+    # models/experimental/kimi_k3_moonvit_v2/service/media.py
+    pytest --timeout 90 models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_host.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py::test_traced_splice_1x1_matches_torch
+  model: kimi-k3.1
+  model_family: Kimi
+  skus:
+    bh_p150:
+      timeout: 2
+      tier: 1
+  owner_id: U0C6T5R03FD # Bogdan Burlacu
+  team: models
+  budget_type: unit
+
 # MiniMax-M3 unit tests — random-weight module PCC only (no HF_MODEL / M3_CKPT).
 # test_msa_layer_vs_ref is real-weights and opt-in locally; excluded from CI so Tier-1
 # does not silently skip. Synthetic MSA prefill coverage: test_msa_prefill_vs_ref.
@@ -1823,12 +1858,24 @@
     export PYTHONPATH="$H3_DIFFUSERS${PYTHONPATH:+:$PYTHONPATH}"
     # Stop at the first failed command: the devices are not reset between commands (#57706).
     run() { mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" python3 -m pytest --timeout 1800 "$@" || exit $?; }
+    # VSA vs dense attention: on the cases VSA must win (15s-1344x768, and the REF2VA-L 15 s campaign request, whose layout
+    # comes from vsa_campaign.LOGGED_LAYOUTS in CI) test_vsa_attention[vsa_vs_dense] times both arms and fails when VSA is
+    # not at least its VSA_MIN_SPEEDUP margin faster (15 %, against measured margins of 25-59 %).
+    # TODO: the guard rides in the first pytest invocation only so that it and the component tests always all report:
+    # lint_pipeline_cmds rejects a block that keeps running after a failed command (`|| rc=1`, #57706), and a separate
+    # bh_sc1 leg goes over the unit tier-1 time budget. The real fix is a reviewed way to bypass that lint for an entry
+    # (an opt-out marker in .github/scripts/utils/lint_pipeline_cmds.py), so each invocation can run and report even after
+    # another fails; then give the guard its own invocation again.
+    export VSA_ATTENTION_REPEATS=5
+    VSA=models/tt_dit/tests/models/minimax_h3/test_vsa_attention_minimax_h3.py::test_vsa_attention
     run models/tt_dit/tests/models/minimax_h3/test_packing_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_scheduler_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_length_classes_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_adaln_tilerow_minimax_h3.py \
-      models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py
+      models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py \
+      "$VSA[blackhole-vsa_vs_dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]" \
+      "$VSA[blackhole-vsa_vs_dense-perf_only-ref2va-l-15s-4x8sp1tp0nl2_ring_is_fsdp0]"
     run models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py \
       -k "4x8sp1tp0nl2_ring_is_fsdp0 and not perf and not prod_768p and not real_weights and not ref2va"
   model: minimax-h3

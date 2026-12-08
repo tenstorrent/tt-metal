@@ -397,11 +397,11 @@ MemoryConfig derive_effective_override_memory_config(
     const uint32_t cols = shape[3];
     const auto layout = override_memory_config.memory_layout();
 
-    // Matching-layout override → rescale the input's own spec (patch_size = stride_h*stride_w). Preserves grid +
-    // orientation even when the composite staged input through L1 interleaved (sub-align W/B RM), so fold_output
-    // has no spec of its own. Mirrors compute_output_specs' rescale.
+    // Matching-layout, same-buffer-type override → rescale the input's own spec (patch_size =
+    // stride_h*stride_w), preserving grid + orientation. A buffer-type change synthesizes fresh below.
     if (input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-        input_tensor.memory_config().memory_layout() == layout) {
+        input_tensor.memory_config().memory_layout() == layout &&
+        input_tensor.memory_config().buffer_type() == override_memory_config.buffer_type()) {
         auto s = input_tensor.shard_spec().value();
         const uint32_t patch_size = stride_h * stride_w;
         s.shape[0] = s.shape[0] / patch_size;
@@ -413,7 +413,7 @@ MemoryConfig derive_effective_override_memory_config(
     return MemoryConfig(
         layout,
         override_memory_config.buffer_type(),
-        synthesize_fold_output_shard_spec(input_tensor, layout, rows, cols));
+        synthesize_fold_output_shard_spec(input_tensor, layout, rows, cols, override_memory_config.buffer_type()));
 }
 
 }  // namespace ttnn::operations::data_movement
