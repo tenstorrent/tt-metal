@@ -307,3 +307,4 @@ All seven cells are done and the answer is in the chat (run 5376). What is left 
   is free twice (its render and our rm at nice 19 on the root disk do not meet).
 - Wait unchanged: retry_when probe-d30u08.sh, on_pass_cmd final-d30u08.sh (removes the folder, closes entry 7905,
   tells Quad, writes the done hand-off). After 12:00 PST 12-08 the probe passes and a run decides.
+- 09:32 EST (06:32 PST): the home zone is now America/Toronto, so `final-d30u08.json` gives its times in EST and `final-d30u08.sh` stamps the box line and the done line in EST from the marker file (commit b3dd7c6af57a; the fill step was tested on a copy with a made-up done line, the clean script was not run). Probe read again: rc 1, Quad row still busy with run 15302. Same wait handed back.
