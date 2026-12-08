@@ -23,7 +23,6 @@ void kernel_main() {
     const volatile uint32_t subblock_w_volatile = get_arg(args::subblock_w);
     constexpr auto num_subblocks_w = get_arg(args::num_subblocks_w);
     constexpr auto num_tiles_per_block = get_arg(args::num_tiles_per_block);
-    constexpr bool FLOAT32_DTYPE = get_arg(args::float32_dtype) == 1;
     // gamma and beta each gate a buffer that only exists when their tensor was supplied, so the flag
     // has to reach the preprocessor as well as `if constexpr`.
 #ifdef FUSE_GAMMA
@@ -43,7 +42,6 @@ void kernel_main() {
     // runtime arguments and touch its three buffers, so the distinction is a compile-time one and
     // everything the reduction needs lives inside it.
 #ifdef IS_ALLGATHER_WORKER
-    const uint32_t num_tiles_per_allgather_worker = get_arg(args::num_rows_per_all_to_all_worker);
     const bool use_two_stage_reduce = get_arg(args::use_two_stage_reduce) == 1;
     const bool is_second_stage_reader = get_arg(args::is_second_stage_reader) == 1;
     const uint32_t num_distributed_blocks = get_arg(args::num_distributed_blocks);
