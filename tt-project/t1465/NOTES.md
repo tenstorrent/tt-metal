@@ -303,3 +303,25 @@ Open:
 3. Clean-up (frames under out/*/frames, caches under port/ and served/), `du -sh`, `tp-commit --check`.
 4. o569: progress due by about 01:50 PST; receipt only when the vbench-port-O note is complete.
 5. result.json of this run: `waiting` on the scoring route, standard wake.
+
+## Hand-off of run 5515 (12-08 00:12 PST): `waiting` on a scoring route
+
+Done in this run after the state above: `ROWS flash vbench port O` part 1 of 2 POSTED at 00:08 PST
+(`/home/smarton/fasth3/data/t1465/post/notes/vbo1.txt`, 1,095 characters); frames and caches deleted
+(`/home/smarton/fasth3/data/t1465` is 4.2 G: post/, postm/, raw clips, three source trees); o569 progress recorded
+at 00:09 PST. All five cells have rows. No job or process of mine runs.
+
+The wait: `fasth3-score-bean up` or `fasth3-exabox-conn up` (either one, exit 0).
+
+Next step on a wake (in this order):
+1. Light wake, one command, then hand off `waiting` on the probe it prints, `wake_tier` standard:
+   `ttp detach vbo61b --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1465/post/vb/o61.list`
+   (7 rows; scored clips are skipped, so a rerun resumes; exit 75 = no route again: wait on the same probe.)
+2. Standard wake: `python3 -I tt-project/t1465/vbo1465.py` (exit 3 while a row is missing) prints O per seed,
+   S minus O per seed and as a 3-seed mean, the rule line and the S4 stream rows beside S6, A6 and served.
+   The rule's background part already misses (seed 42 swim ratio 1.337 over 1.10).
+   Post `ROWS flash vbench port O` part 2 of 2 (under 1,100 characters, ends `[Authored by AI]`): the table and one
+   sentence on whether seed 44's background drop (-0.0131) was noise. Say that seed 44's S is on task 1445's head.
+   Then `ttp obligation receipt o569 "<the five notes and their times>"`, and the final hand-off `done` with the
+   chat `message` of run 5515's result.json brought up to date (its "Not known" paragraph), `cells`, `no_push`.
+3. Ledger entry 8076 (data folder) expires 12-10 17:55 PST; close it at the final hand-off if the folder is removed.
