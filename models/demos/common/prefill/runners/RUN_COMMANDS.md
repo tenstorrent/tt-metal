@@ -91,11 +91,56 @@ run it somewhere writable.
 `--mpi-args -x` it reaches only the local rank, and the other ranks fall back to
 defaults — which shows up much later as a D2D chunk plan mismatch.
 
-## 3b. GLM-5.3 from a static rank binding
+## 3a. GLM-5.3 (MTP) and Kimi-K3.1 on SC4 [RING,RING]
 
-Deployments that pin hosts instead of running discovery launch from
-`topology_configuration/glm53_4rank.yaml`. Rank N runs mesh N of `ci/sc4_mgd.textproto`,
-the same descriptor CI uses.
+The SC4 configuration CI gates for both models: eight [4,4] stages, every stage a ring on
+both mesh axes, 2560-token chunks. Four stages sit inside a Galaxy; the other four (seam
+stages) span two neighbouring hosts, so the pod runs **12 ranks** on 4 hosts. tt-run
+discovery binds them against `ci/sc4_4x4_rr_mgd.textproto`; a static 4-rank binding cannot
+express a two-host stage.
+
+Each configuration is one manifest. It holds the stage layout and the fabric and socket
+settings, so the launch adds nothing to it:
+
+| Manifest | Model | Chunks per forward | Users |
+|---|---|---|---|
+| `glm53_sc4_rr_mtp_kv_share.json` | GLM-5.3, MTP, scaled FP8 KV | 1 | 52 |
+| `glm53_sc4_rr_mtp_kv_share_packed.json` | GLM-5.3, MTP, scaled FP8 KV | 4 | 51 |
+| `kimi_k3_1_sc4_rr.json` | Kimi-K3.1, scaled FP8 KV | 1 | 100 |
+| `kimi_k3_1_sc4_rr_packed.json` | Kimi-K3.1, scaled FP8 KV | 4 | 90 |
+
+Chunks per forward is `PREFILL_FORWARD_TOKENS_BUDGET / PREFILL_CHUNK_SIZE` (10240 / 2560
+for the `_packed` ones). Up to that many 2560-token chunks, from one request or several,
+run in one forward. The producer reads the budget from the same manifest
+(`PREFILL_PRODUCER_MANIFEST`), and a scheduler that builds forwards itself must use the
+same budget, chunk size and `PREFILL_STAGE_HOSTS`.
+
+```bash
+export MANIFEST=$TT_METAL_HOME/models/demos/deepseek_v3_d_p/tt/runners/manifests/glm53_sc4_rr_mtp_kv_share.json
+python3 $TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py \
+  --mesh-graph-descriptor $TT_METAL_HOME/models/demos/common/prefill/runners/topology_configuration/ci/sc4_4x4_rr_mgd.textproto \
+  --hosts $HOSTS \
+  --tcp-interface ens5f0np0 \
+  --force-rediscovery \
+  --mpi-args "-x PATH --tag-output" \
+  bash -lc "cd $TT_METAL_HOME; \
+    export PYTHONPATH=$TT_METAL_HOME; \
+    export PREFILL_MANIFEST=$MANIFEST; \
+    exec python3 -m models.demos.common.prefill.runners.prefill_runner"
+```
+
+The hosts can be listed in any order; discovery finds the ring. The weight caches are the
+adapters' defaults (`PREFILL_TTNN_CACHE` overrides): GLM-5.3 reads
+`glm_5_3_bh_16dev/4x4_sp1` under its cache root, and Kimi-K3.1 reads its 4x4 cache at TP axis
+0 under `Kimi-K3.1-Cache-prefill`. The manifest also sets `TT_METAL_*` runtime options.
+The runner applies them before the device opens, so they do not need exporting. As with
+every manifest, a variable already set in the environment wins, so leave these unset.
+
+## 3b. GLM-5.3 8x4 from a static rank binding
+
+The one-stage-per-Galaxy 8x4 layout at 5120-token chunks. CI no longer gates it on SC4;
+use 3a. Deployments that pin hosts instead of running discovery launch it from
+`topology_configuration/glm53_4rank.yaml`. Rank N runs mesh N of `ci/sc4_mgd.textproto`.
 
 Pick the variant by its manifest name:
 
@@ -184,8 +229,9 @@ set; a rank that differs fails later with a D2D chunk plan mismatch.
 Remove any variable the manifest or the runner already decides, since the
 container environment wins over both.
 
-Use `ci/sc4_mgd.textproto` (4×[8,4] `RING,RING`) as the mesh-graph descriptor,
-not a `LINE,RING` copy.
+For the 8x4 layout (3b), use `ci/sc4_mgd.textproto` (4×[8,4] `RING,RING`) as the
+mesh-graph descriptor, not a `LINE,RING` copy. The [RING,RING] 4x4 layout (3a) needs 12
+ranks and the bindings that discovery produces; it has no per-rank container recipe yet.
 
 ## Teardown
 
