@@ -42,7 +42,7 @@ clip is worse than its twin (swim_mean higher, or static_frac lower) by no more 
 key-off renders of seed 44 differ from each other on the same number; it misses when the
 gap in the worse direction is larger than that floor.
 
-## Staging and jobs (11:10 EST 12-08, before any clip exists)
+## Staging and jobs (about 10:54 EST 12-08, before any clip exists)
 
 - Data folder on blx04: `/home/smarton/fasth3/data/t1519` (ledger entry #8213; `rm -rf` it and close the entry when
   the reads are done). Staged by `prep1519.sh` (through fasth3-cpu): the tree of e1004b93bcb6 (P0C.sha), reflink
@@ -58,10 +58,27 @@ gap in the worse direction is larger than that floor.
   - j2 (`spec-j2.txt`), seeds 42 and 43: key on (first clip after the load, -w), then key on and key off of 42, key
     on and key off of 43. The pairs use the clips without -w.
   - a third job only as the resume of the one that ended with exit 7 (same spec: kept clips are skipped).
-- Box: blx04. At 11:05 EST its broker held sulphur's serving job and two FastH3 jobs queued (154, 155);
+- Box: blx04. At about 10:52 EST its broker held sulphur's serving job and two FastH3 jobs queued (154, 155);
   yyz2-d35u08's line was empty, but what is staged there (task 1452) is another driver on another tree commit with
   cold caches for this recipe, so the first job there would be a set-up job, and this task has 3 jobs in all.
   Everything this job needs is warm on blx04, and both clips of every pair come from the same box.
 - Chain: `ttp detach chain1519 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1519/chain1519.sh`;
   it writes `chain1519.results` (one line per job), `chain1519.state` and, at its end, `chain1519.done`.
 - Clips land in `/home/smarton/fasth3/data/t1519/out/v1tp/` (`<name>.json` record with chroma_log, lossless frames).
+
+## Launch (10:55 EST 12-08) and state at 10:58 EST
+
+- Correction of times: this section's header and the box line first said 11:10 and 11:05 EST; both were
+  mis-read clocks. The commits are the record: pass lines ff1f652230ae at 10:47 EST (15:47 UTC), erratum,
+  staging and specs b697999916ec at 10:55 EST. The pass-lines header says 10:50 EST; its commit is 10:47 EST.
+  No clip of this task existed at either commit (the first job was submitted after both).
+- Chain launched 10:55 EST: `ttp detach chain1519 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1519/chain1519.sh`
+  (run 5680). Its own log: tt-project/t1519/chain1519.log; one line per finished job in
+  tt-project/t1519/chain1519.results; job ids in chain1519.state; chain1519.done holds the worst rc at its end.
+- Job 1 of at most 3: blx04 broker job 156 (spec-j1.txt), submitted 10:55:33 EST, queued behind FastH3's
+  own 154 (t1510, running) and 155 (t1489). Job 2 (spec-j2.txt) is submitted by the chain after job 156 ends.
+- Wait check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5680/chain1519.rc`.
+- Next step after the chain ends: read chain1519.results (a job exit other than 0 or 7: quote the last 20
+  lines and the first error line of /home/smarton/fasth3/data/t1519/out/v1tp/run.last.log), check each
+  record's chroma_log (gain used or not, g_0), then `bash tt-project/t1519/read1519.sh` (measures), then the
+  eye pass on the pairs and difference videos, then the verdict line here.
