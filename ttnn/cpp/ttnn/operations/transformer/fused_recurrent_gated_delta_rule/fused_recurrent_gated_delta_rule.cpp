@@ -17,13 +17,13 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 
 #include "device/fused_recurrent_gated_delta_rule_device_operation.hpp"
 #include "device/kernels/fused_recurrent_gdn_cb.hpp"
 #include "device/kernels/fused_recurrent_gdn_units.hpp"
 
 #include "ttnn/device.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 using namespace tt::tt_metal;
 
@@ -388,10 +388,13 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
         config = config.value_or(FusedRecurrentGdnProgramConfig{});
         config->num_slices = 1;
     }
-    // The geometry, with the program config's rules.
+    // The geometry, with the program config's rules. The pick's L1 is what this device has for CBs at this call: from
+    // the CB base up to the lowest allocated L1 buffer, within the L1 bank (the device's worker_l1_size and
+    // l1_small_size move it). The largest L1 a device can be opened with is more than that, and a unit sized by it
+    // would pass here and fail when the program's CBs are placed.
     const auto grid = dev->compute_with_storage_grid_size();
     const FusedRecurrentGdnGeometry geo = resolve_fused_recurrent_gdn_geometry(
-        B, HV, K, d.V, T, grid.x, grid.y, config, tt::tt_metal::hal::get_max_worker_l1_unreserved_size());
+        B, HV, K, d.V, T, grid.x, grid.y, config, ttnn::operations::core::available_program_l1_capacity(dev));
     const auto kernel_cfg = init_device_compute_kernel_config(
         dev->arch(),
         compute_kernel_config,

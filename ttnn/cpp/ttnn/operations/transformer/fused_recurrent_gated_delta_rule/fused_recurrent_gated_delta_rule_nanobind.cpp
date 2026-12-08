@@ -126,11 +126,12 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
             value_dim (int): V, a multiple of 32.
             grid_size (ttnn.CoreCoord): the compute grid.
             num_tokens (int): T. Default 1.
-            key_dim (int, optional): K, a multiple of 32. Default value_dim. It enters the time estimate only.
+            key_dim (int, optional): K, a multiple of 32. Default value_dim. It enters the time estimate and,
+                with l1_size, the size of a unit's buffers.
             program_config (ttnn.transformer.FusedRecurrentGdnProgramConfig, optional): as the op takes it.
             l1_size (int, optional): a core's L1 for buffers. The op's pick of the slices skips a count whose
-                buffers do not fit it; the op passes ttnn.get_max_worker_l1_unreserved_size(). Default: not
-                checked.
+                buffers do not fit it; the op passes what its device has for circular buffers at the call (from
+                the L1 allocator's base up to the lowest allocated L1 buffer). Default: not checked.
 
         Returns:
             ttnn.transformer.FusedRecurrentGdnGeometry)doc");
