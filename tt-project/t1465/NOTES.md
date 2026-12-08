@@ -1,0 +1,68 @@
+# Task 1465: Flash port at its 4-forward grid on the stream request; served tracking shot on seeds 42 and 43
+
+Order o569 (message id 3774). Rows only: no code, no default changes (`no_push`). Times are PST.
+Rule addendum, written before any clip: `/home/smarton/fasth3/private/flash/RULE-add-1465.txt`
+(sha256 710441ad413550be6bff9d1ad9e7f0675a697be88724b82116ae0636747f4513).
+
+## State at the hand-off of run 5380 (12-07 18:15 PST)
+
+1. Served side (update of 17:40 PST: start with the part that needs no final head).
+   - Chain `pan1` (detached as `chain1465s`, `state/runs/5380/chain1465s.{log,rc}`) submitted blx04 broker job **729**
+     at 18:02 PST: label `hffm4` (the served driver wants a label starting `hf`; the broker ID and CONFIG are
+     `flash-t1465-pan1` / `flash-t1465-hffm4`), tree 74d30a3909cd (as served, 8 full-size forwards), plan
+     `mos-n243-S-t-s44,mos-n243-S-t-s42,mos-n243-S-t-s43`, 600 s preemptable. Queued behind other tenants at 18:10 PST.
+     Seed 44 comes first as the twin of task 1429's job 567 (crc32 a7b65813, step 1.29, kept_min 0.095) and warms the
+     process; seeds 42 and 43 are the new cells.
+   - `after1465.sh pan1 hffm4` (detached as `post1465s`) waits for `t1465/pan1.done`, runs `post1465.sh hffm4`
+     (CPU, fasth3-cpu per command) and writes `t1465/post-served.done` = "<chain rc> <post rc or none>".
+   - Outputs: clips and records `/home/smarton/fasth3/data/t1465/out/hffm4/`; rows `/home/smarton/fasth3/data/t1465/post/`
+     (`PAN.txt` = line 8 on three seeds from `pan1465.py`, `HITCH-hffm4.txt`, `BG-mos-*.txt`, `ROWS.txt`, `log/post.log`).
+   - Expected start noise (first 16 hex digits in the records): seed 42 video 3fde9827836fc7a0, audio 5db5528fac75b9a4;
+     seed 43 video 79fed4900cfd250f, audio 0b593d9e242395f4; seed 44 video 756ec1996d7212f7, audio f5a87675ae07fbcc.
+     A clip whose noise differs is not a row.
+   - Load far over 97 s = the kernel cache was cold (the build path string must be `tt-project/worktrees/t1140-land`).
+2. Port side: waits on task 1463's final head (10155687b2b4 if its verdict leaves the land head unchanged; ltx-rt if
+   Flash has landed by then). Ready, not yet run:
+   - `prepp1465.sh <head>` (through `fasth3-cpu`): tree copy `data/t1465/port/tree-<12>`, reflink copies of task 1445's
+     weight leaves and kernel cache into `data/t1465/port/`.
+   - `runp1465.sh <head> <label flashs*> <budget>|check <plan> [<optional>|-]`: task 1445's port run script with names
+     changed; build read in place from `/home/smarton/fasth3/data/t1445/port/build` (commit 8dd303a1d6d0; no C++
+     difference to 10155687b2b4: `git diff --stat 8dd303a1d6d0 10155687b2b4 -- ttnn tt_metal` is empty; the run script
+     checks this for the head given). If the final head changes ttnn/ or tt_metal/: `fasth3-build --tree <head>` and
+     point `B` at it (a cold kernel cache then; say so).
+   - `drive_port1465.py`: task 1445's driver; one change: a plan token may end in `-r1` (the same request rendered
+     again under its own name, for the second warm call on seed 44; `post1465.sh` gives it no row).
+   - Job 1 (label `flashs41`):
+     `wex4s-n243-f4-e-s44,ex4s-n243-f4-e-s44,ex4s-n243-f4-e-s42,ex4s-n243-f4-e-s43,ex4s-n243-f4-e-s44-r1`
+     (load about 97 s, warm-up clip, then about 12 s a clip by estimate). Seconds come from the clips that are not the
+     process's first of their kind: s44 and s44-r1 are the two warm calls.
+   - Job 2 (label `flashs42`), the port's tracking shots on the final head:
+     `wmos-n243-f4-t-s44,mos-n243-f4-t-s44,mos-n243-f4-t-s42,mos-n243-f4-t-s43` and, as the optional plan,
+     `wmos-n243-f6-t-s44,mos-n243-f6-t-s44,mos-n243-f6-t-s42,mos-n243-f6-t-s43`.
+   - Launch (only when no job of this task is in blx04's line):
+     `PORT_SHA=<head> ttp detach <name> --idle-ok "waits on the blx04 broker" -- bash tt-project/t1465/chain1465.sh <name> flashs41 <plan> - 2`
+   - Then `post1465.sh flashs41 [flashs42]` (rows of RULE.txt lines 1-7 and 9 against served, beside S6 and A4;
+     background; seconds with the stage split and the `fasth3-reconcile` line; gap to 8.0 s), VBench only through
+     `fasth3-score` (off the box).
+
+## Wake probe
+
+`bash tt-project/t1465/probe1465.sh` exits 0 when the served job's post has ended (`post-served.done`), when the chain
+ended over an hour ago with no post result, or when task 1463 has ended. A wake writes what it has read into
+`t1465/consumed` (one word a line: `served`, `t1463`), so the probe goes back to waiting on the other.
+
+## Next steps
+
+- Probe says served ended: check `out/hffm4/*.json` (three clips, `done`), the noise hashes, the seed-44 twin against
+  job 567, the load time. Open the crop sheets, hitch sheets and difference videos BEFORE quoting a number. Read
+  `post/PAN.txt`. Post the note `ROWS flash pan 3 seeds` (served rows; the port's rows from task 1445 beside them; line 8
+  read as written and on three seeds per the addendum). `echo served >> t1465/consumed`. A failed job: quote the last 20
+  lines of its log and its first error line before naming a cause.
+- Probe says task 1463 ended: `echo t1463 >> t1465/consumed`; final head from `ttp task FastH3 show 1463`; prep, check,
+  launch job 1, hand off waiting; then job 2; then the post and the note `ROWS flash port 4 forwards`.
+- At the end: delete the lossless frames under `data/t1465/out/*/` once the rows are written, post `du -sh`, close
+  ledger entry 8076 (blx04) or leave it to its expiry (12-10 17:55 PST); `ttp obligation receipt o569`.
+
+## Not known yet
+
+Everything measured: no clip of this task exists yet.
