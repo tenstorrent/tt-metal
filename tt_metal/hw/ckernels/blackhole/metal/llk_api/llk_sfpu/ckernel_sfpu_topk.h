@@ -426,47 +426,53 @@ inline void _topk_finalize_hi16_index_tile_(std::uint32_t dst_tile_index) {
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 }
 
+// DEST row holding run position `pos`. Rows are contiguous within a face (FACE_R_DIM of them)
+// and the next face starts 32 rows on, so a flat position splits into an in-face row and a face
+// stride. The merge's run-to-run re-base maps its run origin through here too.
+inline std::uint32_t topk_dest_row_of_pos(std::uint32_t pos) {
+    constexpr std::uint32_t rows_per_face_pair = 32;  // two 16-row faces of the tile pair
+    return (pos & (FACE_R_DIM - 1)) + (pos / FACE_R_DIM) * rows_per_face_pair;
+}
+
+// Loads one 8-datum group: two value registers `dist` DEST rows apart, plus the paired index
+// registers when the indices live in their own tiles. Addresses are Imm10 + RWC.Dst, so the
+// caller positions the group by walking RWC.Dst.
 template <bool is_fp32_dest_acc_en, bool FUSED = false, bool RANK_STAMPED = false>
-inline void bitonic_topk_load8(std::uint32_t offset, std::uint32_t dist) {
+inline void bitonic_topk_load8(std::uint32_t dist) {
     constexpr std::uint32_t dst_indices_offset = 128;  // 2 tile x 64 rows per tile
     constexpr InstrModLoadStore instr_mod_index =
         is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
     constexpr InstrModLoadStore instr_mod_value =
         (TOPK_UINT16_IN_FP32_DEST || FUSED || RANK_STAMPED) ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT;
 
-    std::uint32_t face_offset = offset >> 4;
-    std::uint32_t ld_offset = (offset & 0xF) + face_offset * 32;
-
     // Load 16 consecutive numbers
-    TT_SFPLOAD(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, ld_offset);
-    TT_SFPLOAD(p_sfpu::LREG1, instr_mod_value, ADDR_MOD_7, ld_offset + dist);
+    TTI_SFPLOAD(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, 0);
+    TT_SFPLOAD(p_sfpu::LREG1, instr_mod_value, ADDR_MOD_7, dist);
 
     if constexpr (!FUSED) {
         // Load 16 consecutive indices
-        TT_SFPLOAD(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset + ld_offset);
-        TT_SFPLOAD(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_7, dst_indices_offset + ld_offset + dist);
+        TTI_SFPLOAD(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset);
+        TT_SFPLOAD(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_7, dst_indices_offset + dist);
     }
 }
 
+// Stores the group bitonic_topk_load8 loaded, to the same rows.
 template <bool is_fp32_dest_acc_en, bool FUSED = false, bool RANK_STAMPED = false>
-inline void bitonic_topk_store8(std::uint32_t offset, std::uint32_t dist) {
+inline void bitonic_topk_store8(std::uint32_t dist) {
     constexpr std::uint32_t dst_indices_offset = 128;  // 2 tile x 64 rows per tile
     constexpr InstrModLoadStore instr_mod_index =
         is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
     constexpr InstrModLoadStore instr_mod_value =
         (TOPK_UINT16_IN_FP32_DEST || FUSED || RANK_STAMPED) ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT;
 
-    std::uint32_t face_offset = offset >> 4;
-    std::uint32_t ld_offset = (offset & 0xF) + face_offset * 32;
-
-    // Load 16 consecutive numbers
-    TT_SFPSTORE(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, ld_offset);
-    TT_SFPSTORE(p_sfpu::LREG1, instr_mod_value, ADDR_MOD_7, ld_offset + dist);
+    // Store 16 consecutive numbers
+    TTI_SFPSTORE(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, 0);
+    TT_SFPSTORE(p_sfpu::LREG1, instr_mod_value, ADDR_MOD_7, dist);
 
     if constexpr (!FUSED) {
-        // Load 16 consecutive indices
-        TT_SFPSTORE(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset + ld_offset + 0);
-        TT_SFPSTORE(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_7, dst_indices_offset + ld_offset + dist);
+        // Store 16 consecutive indices
+        TTI_SFPSTORE(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset);
+        TT_SFPSTORE(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_7, dst_indices_offset + dist);
     }
 }
 
@@ -1359,11 +1365,27 @@ inline void _bitonic_topk_phases_steps(
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
-// Head of the recorded merge group body: load8, plus the left run's rank stamp when
-// rank-stamped. Issues bitonic_topk_ldst8_count<FUSED> (+5) instructions.
+// Instructions bitonic_topk_merge_head issues for the left run's rank stamp, RANK_STAMPED only:
+// SFPAND, SFPOR, SFPSETCC, SFPXOR, SFPENCC. Keep in sync with the body below -- the recorded
+// window length is counted from these constants, and the static_assert on merge_body only bounds
+// it from above, so a miscount silently records or replays the wrong number of instructions.
+constexpr int topk_merge_left_stamp_count = 5;
+
+// Instructions bitonic_topk_merge_tail issues for the compare-exchange: SFPIADD + SFPSWAP when
+// rank-stamped, the stable comparator otherwise, else a bare SFPSWAP. Keep in sync with the body
+// below and with topk_cmp_swap_stable_count.
+template <bool STABLE_SORT, bool RANK_STAMPED>
+constexpr int topk_merge_cmp_count = RANK_STAMPED ? 2 : (STABLE_SORT ? topk_cmp_swap_stable_count : 1);
+
+// The INCRWC that walks Dst onto the next group, at the end of bitonic_topk_merge_tail.
+constexpr int topk_merge_walk_count = 1;
+
+// Head of the recorded merge group body: load8, plus the left run's rank stamp when rank-stamped.
+// Issues bitonic_topk_ldst8_count<FUSED> instructions, + topk_merge_left_stamp_count when
+// RANK_STAMPED.
 template <bool is_fp32_dest_acc_en, bool top_min, bool FUSED, bool RANK_STAMPED>
 TT_ALWAYS_INLINE void bitonic_topk_merge_head(std::uint32_t ld_dist) {
-    bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_dist);
+    bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_dist);
     if constexpr (RANK_STAMPED) {
         // largest = !top_min: complement the lanes whose sign matches the kept extreme,
         // exactly as the fused-key conditioning does. The true indices are live in LREG4/5
@@ -1379,7 +1401,9 @@ TT_ALWAYS_INLINE void bitonic_topk_merge_head(std::uint32_t ld_dist) {
 }
 
 // Tail of the recorded merge group body: [rank advance,] compare-exchange, store8, and the
-// Dst += 4 walk onto the next group. Issues merge_cmp + bitonic_topk_ldst8_count<FUSED> + 1.
+// Dst += 4 walk onto the next group. Issues topk_merge_cmp_count<STABLE_SORT, RANK_STAMPED>
+// (2 rank-stamped / 6 stable / 1 otherwise) + bitonic_topk_ldst8_count<FUSED> +
+// topk_merge_walk_count instructions.
 template <
     bool is_fp32_dest_acc_en,
     bool top_min,
@@ -1416,8 +1440,9 @@ TT_ALWAYS_INLINE void bitonic_topk_merge_tail(std::uint32_t ld_dist) {
             top_min ? p_sfpu::LREG0 : p_sfpu::LREG1,
             p_sfpswap::ALL_ROWS_MAX);
     }
-    bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_dist);
-    TTI_INCRWC(0, 4, 0, 0);  // next group: Dst += 4 rows
+    bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_dist);
+    // Walk onto the next group: Dst += 4 rows. Counted by topk_merge_walk_count.
+    TTI_INCRWC(0 /*rwc_cr*/, 4 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/);
 }
 
 template <
@@ -1463,10 +1488,10 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
     // slots, so it replays two windows around an inline right-run stamp.
     // Window lengths must match the instructions recorded below.
     constexpr int merge_ldst = bitonic_topk_ldst8_count<FUSED>;
-    constexpr int merge_left_stamp = RANK_STAMPED ? 5 : 0;  // AND, OR, SETCC, XOR, ENCC
-    constexpr int merge_cmp = RANK_STAMPED ? 2 /* IADD + SWAP */ : (STABLE_SORT ? topk_cmp_swap_stable_count : 1);
+    constexpr int merge_left_stamp = RANK_STAMPED ? topk_merge_left_stamp_count : 0;
+    constexpr int merge_cmp = topk_merge_cmp_count<STABLE_SORT, RANK_STAMPED>;
     constexpr int merge_head = merge_ldst + merge_left_stamp;  // slots [0, merge_head)
-    constexpr int merge_body = merge_head + merge_cmp + merge_ldst + 1;
+    constexpr int merge_body = merge_head + merge_cmp + merge_ldst + topk_merge_walk_count;
     static_assert(
         merge_body <= static_cast<int>(ckernel::math::replay_buf_offset),
         "merge replay windows must stay in the SFPU half of the replay buffer");
@@ -1487,6 +1512,12 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
                                                                 // there's always at least 2*K datums
             std::uint32_t dist = (k_max << m_iter) > 32 ? 32 : (k_max << m_iter);  // min(32, k*2^k)
             std::uint32_t ld_dist = (dist < 16) ? dist : 2 * dist;  // Accounts for face offsets within a tile
+            // Recorded twice: at the end of the single non-rank-stamped window, and as its own
+            // window after the inline right-run stamp.
+            const auto emit_tail = [ld_dist] {
+                bitonic_topk_merge_tail<is_fp32_dest_acc_en, top_min, STABLE_SORT, FUSED, RANK_STAMPED, TIE_ORDER>(
+                    ld_dist);
+            };
             std::uint32_t datums_compared = 0;
             std::uint32_t dst_offset = 0;
             std::uint32_t dst_cr = 0;
@@ -1509,20 +1540,16 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
                     if (record_body) {
                         // Blackhole records only through load_replay_buf: it brackets the window
                         // with instruction gathering disabled (raw TT_REPLAY would drop slots).
-                        load_replay_buf<Exec>(0, head_win, [ld_dist] {
+                        // It is gnu::flatten, so emit_tail and everything it calls are inlined
+                        // into the window rather than left as a call.
+                        load_replay_buf<Exec>(0 /*start_idx*/, head_win /*len*/, [ld_dist, &emit_tail] {
                             bitonic_topk_merge_head<is_fp32_dest_acc_en, top_min, FUSED, RANK_STAMPED>(ld_dist);
                             if constexpr (!RANK_STAMPED) {
-                                bitonic_topk_merge_tail<
-                                    is_fp32_dest_acc_en,
-                                    top_min,
-                                    STABLE_SORT,
-                                    FUSED,
-                                    RANK_STAMPED,
-                                    TIE_ORDER>(ld_dist);
+                                emit_tail();
                             }
                         });
                     } else {
-                        TTI_REPLAY(0, head_win, 0, 0);
+                        TTI_REPLAY(0 /*start_idx*/, head_win /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
                     }
                     if constexpr (RANK_STAMPED) {
                         // Right run: mirror direction, upper range -- rank' = (2K-1) - rank, a
@@ -1537,17 +1564,13 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
                         TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);
                         TOPK_SFPENCC_ALL_LANES_ON();
                         if (record_body) {
-                            load_replay_buf<Exec>(merge_head, merge_tail, [ld_dist] {
-                                bitonic_topk_merge_tail<
-                                    is_fp32_dest_acc_en,
-                                    top_min,
-                                    STABLE_SORT,
-                                    FUSED,
-                                    RANK_STAMPED,
-                                    TIE_ORDER>(ld_dist);
-                            });
+                            load_replay_buf<Exec>(merge_head /*start_idx*/, merge_tail /*len*/, emit_tail);
                         } else {
-                            TTI_REPLAY(merge_head, merge_tail, 0, 0);
+                            TTI_REPLAY(
+                                merge_head /*start_idx*/,
+                                merge_tail /*len*/,
+                                0 /*execute_while_loading*/,
+                                0 /*load_mode*/);
                         }
                     }
                     record_body = false;
@@ -1557,15 +1580,16 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
                         dst_offset = dst_cr;
                         if (datums_compared < total_datums_to_compare) {
                             // Run-to-run jump: re-base the Dst pointer at the next run's first row.
-                            set_dst_write_addr(dst_addr_offset + (dst_offset & 0xF) + (dst_offset >> 4) * 32);
+                            set_dst_write_addr(dst_addr_offset + topk_dest_row_of_pos(dst_offset));
                             TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
                         }
                     } else {
                         dst_offset += 4;
-                        if ((dst_offset & 0xF) == 0) {
-                            // Face skip inside a run: +16 rows beyond the body's +4.
-                            TTI_INCRWC(0, 8, 0, 0);
-                            TTI_INCRWC(0, 8, 0, 0);
+                        if ((dst_offset % FACE_R_DIM) == 0) {
+                            // Face skip inside a run: +16 rows beyond the body's +4. rwc_d is a
+                            // 4-bit field, so the 16-row step takes two INCRWCs of 8.
+                            TTI_INCRWC(0 /*rwc_cr*/, 8 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/);
+                            TTI_INCRWC(0 /*rwc_cr*/, 8 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/);
                         }
                     }
                 }
@@ -1642,16 +1666,16 @@ inline void _bitonic_topk_rebuild(
                         while (datums_compared < total_datums_to_compare) {
                             // Groups of 8 datums being sorted at the same time
                             if constexpr (STABLE_SORT) {
-                                bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_offset);
+                                bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_offset);
                                 bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER>();
-                                bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_offset);
+                                bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_offset);
                                 bitonic_topk_inc_x8_dest(64, false);
                             } else {
                                 if (init_rebuild) {
                                     load_replay_buf<Exec>(0, rebuild_win_ld8, [ld_offset] {
-                                        bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_offset);
+                                        bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_offset);
                                         bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER>();
-                                        bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(0, ld_offset);
+                                        bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_offset);
                                         bitonic_topk_inc_x8_dest(64, false);
                                     });
                                     init_rebuild = false;
