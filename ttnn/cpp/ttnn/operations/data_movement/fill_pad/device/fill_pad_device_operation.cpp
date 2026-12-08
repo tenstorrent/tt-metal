@@ -34,7 +34,7 @@ void FillPadDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         !(device != nullptr && device->arch() == tt::ARCH::QUASAR && input_tensor.dtype() == DataType::INT32),
         "ttnn.fill_implicit_tile_padding does not support INT32 on Quasar (the Quasar LLK for where_tile supports "
-        "floating-point data only).");
+        "floating-point data only; see issue #69015).");
 }
 
 tt::tt_metal::TensorSpec FillPadDeviceOperation::compute_output_specs(
