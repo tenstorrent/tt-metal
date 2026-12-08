@@ -3,7 +3,8 @@
 # the release() fix (chain c1463c: the device test case, then swap W1 with no hand step in the rig) and the post step.
 # It writes the done hand-off to $TTP_RESULT only when the chain and the post step ended 0, the job ran tree
 # ddc859a8060c, the device test passed, the state checks after each swap are ok, H1 is identical to H0, F2 to F1, and
-# all four clips have the latents and the mp4 of job 748 on the head before the fix. Anything else: exit 3 with the
+# all four clips have the latents and the mp4 of job 748 on the head before the fix, and the checks of run 5425 passed
+# or still wait. Anything else: exit 3 with the
 # lines, which wakes a run. Reads rows only; safe to run twice.
 set -o pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; D=$P/t1463; Q=/home/smarton/fasth3/data/t1463; S=$Q/post3/summary.txt
@@ -37,8 +38,11 @@ if [ -n "$bad" ]; then
   echo "final1463d: not a clean pass:$bad"; head -c 2600 $S 2>/dev/null
   tail -3 $D/c1463c.results 2>/dev/null | cut -c1-300; tail -3 $D/c1463c.log 2>/dev/null | cut -c1-300; exit 3
 fi
-ck=$(timeout 30 ttp checks --result $RUN 2>&1 | tail -3); ckrc=$?
+ck=$(timeout 30 ttp checks --result $RUN --passed 2>&1 | tail -3); ckrc=$?
 if [ $ckrc = 0 ]; then checks="passed on this head (run folder tt-project/state/runs/5425)"
+elif timeout 30 ttp checks --result $RUN > /dev/null 2>&1; then
+  echo "final1463d: the job's rows pass, but the checks on $SHORT ended without a pass (a run must read them):"
+  echo "$ck" | cut -c1-500; tail -5 $RUN/checks.out 2>/dev/null | cut -c1-300; exit 3
 elif echo "$ck" | grep -qE 'waiting_slot|checks slot'; then
   checks="started for this head in run 5425 and still parked on blx04's host load when this was written (waiting for a checks slot); re-review task #1457 runs the push checks with its push"
 else checks="started for this head in run 5425, not ended or not passed when this was written (tt-project/state/runs/5425/checks.out); re-review task #1457 runs the push checks with its push"; fi
