@@ -50,20 +50,18 @@ void NonZeroIndicesDeviceOperation::validate_on_program_cache_miss(
         total_elements <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()),
         "non_zero_indices: input volume {} exceeds uint32_t representable range",
         total_elements);
-    // The output indices CB stages all indices in L1 before writing to DRAM.
-    // Each non-zero element emits 4 uint32 values (b, n, h, c), so the worst-case
-    // CB size is 2 × tt::round_up(volume × 4 × sizeof(uint32_t), 32).
-    const uint64_t aligned_output_bytes =
-        static_cast<uint64_t>(tt::round_up(static_cast<uint32_t>(total_elements * 4 * sizeof(uint32_t)), 32u));
-    const uint64_t indices_cb_bytes = 2 * aligned_output_bytes;
+    // The indices scratchpad stages all indices in L1 before one write to the output tensor.
+    // Each non-zero element emits 4 uint32 values (b, n, h, c), so the worst case is
+    // round_up(volume x 4 x sizeof(uint32_t), 32) bytes. Computed in 64 bits so a large volume can't wrap.
+    const uint64_t indices_scratchpad_bytes = tt::round_up(total_elements * 4 * sizeof(uint32_t), uint64_t{32});
     const uint64_t l1_size = input_tensor.device()->l1_size_per_core();
     TT_FATAL(
-        indices_cb_bytes <= l1_size,
+        indices_scratchpad_bytes <= l1_size,
         "non_zero_indices: indices staging buffer requires {} L1 bytes but per-core L1 is {} bytes; "
         "maximum supported volume is ~{} elements",
-        indices_cb_bytes,
+        indices_scratchpad_bytes,
         l1_size,
-        l1_size / (2 * 4 * sizeof(uint32_t)));
+        l1_size / (4 * sizeof(uint32_t)));
 }
 
 NonzeroResultSpec NonZeroIndicesDeviceOperation::compute_output_specs(
