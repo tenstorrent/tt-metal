@@ -9,12 +9,9 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
-#include "ttnn/mesh_device_operation_adapter.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::update_padded_kv_cache {
@@ -76,42 +73,21 @@ struct UpdatePaddedKvCacheDeviceOperation {
     using tensor_return_value_t = Tensor;
     using topology_return_value_t = std::vector<tt::tt_metal::TensorTopology>;
 
-    struct ProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+    // One program per coordinate, or one per range with a whole-mesh chip table. A cache hit refreshes every
+    // tensor binding and the per-call common runtime args: the slot_idx/kv_actual_global/valid_global scalars
+    // (scalar path) and the input row window's offset.
+    struct MeshWorkloadFactory {
+        static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
             const operation_attributes_t& args,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output,
-            const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
-    };
+            const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    // Minimal operation-shaped helper so the descriptor factory can be adapted into a mesh workload.
-    struct DescriptorAdapterOperation {
-        using operation_attributes_t = UpdatePaddedKvCacheDeviceOperation::operation_attributes_t;
-        using tensor_args_t = UpdatePaddedKvCacheDeviceOperation::tensor_args_t;
-        using spec_return_value_t = UpdatePaddedKvCacheDeviceOperation::spec_return_value_t;
-        using tensor_return_value_t = UpdatePaddedKvCacheDeviceOperation::tensor_return_value_t;
-    };
-
-    // Wraps the ProgramDescriptor factory so the default adapter patches buffer bindings on cache
-    // hits, and override_runtime_arguments additionally patches the per-call common runtime args the
-    // buffer-binding fast path would leave stale: the slot_idx/kv_actual_global/valid_global
-    // scalars (scalar path). The metadata tensors are buffer bindings, so the adapter refreshes them.
-    struct MeshWorkloadFactory {
-        using descriptor_adapter_t = ttnn::device_operation::MeshDeviceOperationAdapter<
-            DescriptorAdapterOperation>::DescriptorMeshWorkloadAdapter<ProgramFactory>;
-        using cached_mesh_workload_t = typename descriptor_adapter_t::cached_mesh_workload_t;
-
-        static cached_mesh_workload_t create_mesh_workload(
-            const operation_attributes_t& args,
-            const ttnn::MeshCoordinateRangeSet& tensor_coords,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& output);
-
-        static void override_runtime_arguments(
-            cached_mesh_workload_t& cached_workload,
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& args,
             const tensor_args_t& tensor_args,
-            tensor_return_value_t& output);
+            tensor_return_value_t& output,
+            const ttnn::MeshCoordinateRange& range);
     };
 
     using program_factory_t = std::variant<MeshWorkloadFactory>;

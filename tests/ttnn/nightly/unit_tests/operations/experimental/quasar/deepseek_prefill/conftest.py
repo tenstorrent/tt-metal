@@ -30,6 +30,7 @@ QUASAR_DEEPSEEK_PREFILL_COPIES = (
     "per_token_cast_to_fp8",
     "post_combine_reduce",
     "rotary_embedding_indexed",
+    "update_padded_kv_cache",
 )
 
 
