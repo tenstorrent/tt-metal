@@ -31,7 +31,7 @@ from helpers.golden_generator.heavyweight.operations import (
     In,
     MatmulGolden,
     Op,
-    Reg,
+    Out,
     Registers,
     get_golden,
     profile_for,
@@ -398,38 +398,56 @@ def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
     assert said == ["eltwise:elwmul"]
 
 
-def test_reuse_dest_stages_only_the_operand_its_chain_reads(monkeypatch):
-    """The other register is fed by the Dest feedback, so packing both wastes half.
-
-    `DEST_TO_SRCA` streams operand 1 and `DEST_TO_SRCB` streams operand 0, and
-    either way the seed is one more tile on top.
-    """
-    inner_dim = 4
-    for reuse_dest_type in EltwiseBinaryReuseDestType:
-        if reuse_dest_type is EltwiseBinaryReuseDestType.NONE:
-            continue
-        golden = EltwiseBinaryReuseDestGolden(
-            MathOperation.Elwmul,
-            MathFidelity.LoFi,
-            reuse_dest_type=reuse_dest_type,
-            arch=QUASAR,
+@pytest.mark.parametrize(
+    "make, kwargs",
+    [
+        (
+            lambda: EltwiseBinaryGolden(
+                MathOperation.Elwmul, MathFidelity.LoFi, arch=QUASAR
+            ),
+            dict(num_tiles_per_output=2),
+        ),
+        (lambda: MatmulGolden(MathFidelity.LoFi, arch=QUASAR), dict(kt_dim=4)),
+    ]
+    + [
+        (
+            lambda reuse_dest_type=reuse_dest_type: EltwiseBinaryReuseDestGolden(
+                MathOperation.Elwmul,
+                MathFidelity.LoFi,
+                reuse_dest_type=reuse_dest_type,
+                arch=QUASAR,
+            ),
+            dict(inner_dim=4),
         )
-        packed = []
-        original = golden.blocks.pack_to_l1
-        monkeypatch.setattr(
-            golden.blocks,
-            "pack_to_l1",
-            lambda *a, **k: (packed.append(1), original(*a, **k))[1],
+        for reuse_dest_type in (
+            EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+            EltwiseBinaryReuseDestType.DEST_TO_SRCB,
         )
-        values = torch.arange(TILE * inner_dim, dtype=torch.float32) % 7 - 3
-        golden.run(
-            [values, values],
-            DataFormat.Float16_b,
-            DataFormat.Float16_b,
-            inner_dim=inner_dim,
-            dense_layout=True,
-        )
-        assert len(packed) == inner_dim + 1, reuse_dest_type
+    ],
+    ids=["eltwise", "matmul", "reuse_dest_srcA", "reuse_dest_srcB"],
+)
+def test_run_packs_each_operand_once_however_the_chain_reads_it(
+    monkeypatch, make, kwargs
+):
+    """A tile's bytes do not depend on its neighbours, so each operand is packed
+    whole and sliced, never repacked per tile the chain reads."""
+    golden = make()
+    packed = []
+    original = golden.blocks.pack_to_l1
+    monkeypatch.setattr(
+        golden.blocks,
+        "pack_to_l1",
+        lambda *a, **k: (packed.append(1), original(*a, **k))[1],
+    )
+    values = torch.arange(TILE * 4, dtype=torch.float32) % 7 - 3
+    golden.run(
+        [values, values],
+        DataFormat.Float16_b,
+        DataFormat.Float16_b,
+        dense_layout=True,
+        **kwargs,
+    )
+    assert len(packed) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -460,10 +478,10 @@ def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
         dest_acc=True,
         pack_effects={},
     )
-    chain = Chain([golden.l1_to_dest(cfg), golden.dest_to_l1(cfg, into=Reg.OUT)])
+    chain = Chain([golden.l1_to_dest(cfg), golden.dest_to_l1(cfg, into=Out())])
     values = torch.arange(TILE, dtype=torch.float32) - TILE // 2
     l1 = golden.blocks.pack_to_l1(values, l1_format, **geometry)
-    out = chain.run(Registers({In(0): l1}), result=Reg.OUT)
+    out = chain.run(Registers({In(0): l1}), result=Out())
     back = golden.blocks.unpack_from_l1(out, l1_format, **geometry).float()
     assert torch.equal(back, values)
 
@@ -516,7 +534,7 @@ def test_run_l1_takes_named_tile_slots_for_a_folding_chain():
     assert _unpacked(golden, out) == [33.0]
 
 
-def test_run_l1_takes_the_reuse_dest_seed_by_name():
+def test_run_l1_takes_the_reuse_dest_seed_as_operand_0s_own_tile():
     golden = EltwiseBinaryReuseDestGolden(
         MathOperation.Elwadd,
         MathFidelity.LoFi,
@@ -525,7 +543,7 @@ def test_run_l1_takes_the_reuse_dest_seed_by_name():
     )
     # DEST_TO_SRCA feeds A back from Dest, so the chain reads only the seed and B.
     buffers = {
-        golden.SEED: _l1(golden, 1),
+        golden.source(0, 0): _l1(golden, 1),
         golden.source(1, 0): _l1(golden, 2),
         golden.source(1, 1): _l1(golden, 20),
     }

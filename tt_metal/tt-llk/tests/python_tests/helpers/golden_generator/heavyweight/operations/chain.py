@@ -43,9 +43,6 @@ class Reg(Enum):
     SRC_A = "srcA"
     SRC_B = "srcB"
     SRC_S = "srcS"
-    DEST = "dest"
-    SEED = "seed"
-    OUT = "out"
 
     def __str__(self) -> str:
         return self.value
@@ -53,10 +50,10 @@ class Reg(Enum):
 
 @dataclass(frozen=True)
 class In:
-    """An input slot: one operand's L1 buffer for one tile of a block.
+    """An input slot: one tile of one operand's L1 buffer.
 
-    The one slot name a chain computes rather than spells. Tile 0 keeps the
-    plain name, so an op that does not accumulate reads ``in0``/``in1``.
+    `tile` indexes the operand's tiles in L1 order. Tile 0 keeps the plain
+    name, so a single-tile chain reads ``in0``/``in1``.
     """
 
     operand: int
@@ -68,8 +65,28 @@ class In:
         return f"in{self.operand}_t{self.tile}"
 
 
+@dataclass(frozen=True)
+class Dest:
+    """One Dest tile, indexed by the output tile it accumulates."""
+
+    tile: int = 0
+
+    def __str__(self) -> str:
+        return "dest" if self.tile == 0 else f"dest_t{self.tile}"
+
+
+@dataclass(frozen=True)
+class Out:
+    """One packed output tile in L1, in output order."""
+
+    tile: int = 0
+
+    def __str__(self) -> str:
+        return "out" if self.tile == 0 else f"out_t{self.tile}"
+
+
 #: Anything that names a register slot.
-Slot = Union[Reg, In]
+Slot = Union[Reg, In, Dest, Out]
 
 
 class Registers:
