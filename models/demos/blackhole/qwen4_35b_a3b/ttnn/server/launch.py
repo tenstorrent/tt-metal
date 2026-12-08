@@ -3,7 +3,8 @@
 """The server launch of one tier (env + ``vllm serve`` argv) in one place, so a window runs the command that the CPU test checked.
 
 ``python -m models.demos.blackhole.qwen4_35b_a3b.ttnn.server.launch 4`` prints ``export`` lines and the command for B = 4 (any of 4 / 8 / 16);
-``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4).
+``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4);
+S4 options: ``--max-model-len=N`` (the context tier, N <= adapter.max_servable_context() = 16000; the width buckets follow), ``--interleave-prefill-steps=K`` (plugin decode interleave).
 tests/server/test_launch.py feeds it through vLLM's own parser and engine-config build (mock cluster, no chips).
 """
 
@@ -36,6 +37,20 @@ MM_PROCESSOR_KWARGS = {
 }  # <= 4096 merged image tokens (the supported form of max_pixels 4,194,304)
 MAX_MODEL_LEN = 8192  # D-330 6
 WIDTH_BUCKETS = "128,256,512,1024,2048,4096"  # D-343: the SP4 chunk widths ever built (powers of two: padding waste < 2x above 128 rows)
+
+
+def width_buckets_for(max_model_len: int) -> str:
+    """The widths of one context tier.  Up to 12288 the six launch widths plan every prompt inside its slot; above it the last chunk of a 4-chunk prompt (n - 12288 tokens, up to max_model_len - 1 - 12288) padded to 4096 would
+    end past the slot (S4 b, ``s4/s4_bucket_search.py``: 16000 needs exactly ONE extra width, ``max_model_len - 12288`` = 3712): 7 widths x 256 B = 1792 B/bank of L1_SMALL, inside the 8 widths measured (D-342).
+    """
+    extra, base = max_model_len - 3 * 4096, WIDTH_BUCKETS.split(",")
+    return (
+        WIDTH_BUCKETS
+        if extra <= 0 or extra >= 4096 or str(extra) in base
+        else ",".join(sorted([*base, str(extra)], key=int))
+    )
+
+
 TT_CONFIG = {
     "trace_mode": "decode_only",  # NOT "none": the plugin only passes trace_region_size to the mesh for "all" / "decode_only" (worker.py device_params_from_tt_config)
     "trace_region_size": 1 << 30,  # 1024 MB: the validated MTP V2 value (the plugin default is 50 MB)
@@ -50,7 +65,13 @@ SPECULATIVE_CONFIG = {
 
 
 def serve_env(
-    B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va: bool = False, vlm: bool = False
+    B: int,
+    *,
+    weights_root: str = DEFAULT_ROOT,
+    off: bool = False,
+    va: bool = False,
+    vlm: bool = False,
+    max_model_len: int = MAX_MODEL_LEN,
 ) -> dict:
     """Everything the server process needs from the environment; every lever explicit (D-330 5), VA 0 unless ``va``."""
     if B not in ADMITTED_B:
@@ -82,7 +103,7 @@ def serve_env(
         # S2 window 5 (D-342 / D-343, SP4_L1SMALL.md): every NEW padded chunk width pins 256 B/bank of L1_SMALL (the 2 global semaphores of each width-shaped all_gather) until the engine dies; the 4096 B region holds ~8 of
         # the 32 widths n <= 8192 can have (the 9th, n = 1025, killed window 5 with TT_FATAL).  Every SP4 chunk is padded UP to one of these 6 built widths (driver.plan_chunks, at most 2x the rows for n > 128; a prompt of
         # n > 4096 = a 4096 chunk + a chunk padded to a bucket): 6 widths x 256 B = 1536 B/bank for every n, the warmup builds exactly these.  Unset = the plain 128-aligned widths (the lever's code default).
-        "QWEN4_PF_WIDTH_BUCKETS": WIDTH_BUCKETS,
+        "QWEN4_PF_WIDTH_BUCKETS": width_buckets_for(max_model_len),
     }
     # S1 audit F5: QWEN4_PREFILL_STRICT=1 (a post-capture allocation raises instead of logging) is deliberately NOT here: a raise would kill a production engine; the S2 window script sets it.
     if vlm:
@@ -90,7 +111,15 @@ def serve_env(
     return env | levers.catalog_env(B, off=off, va=va)
 
 
-def serve_argv(B: int, *, model_dir: str = MODEL_DIR, port: int = 8000, vlm: bool = False) -> list:
+def serve_argv(
+    B: int,
+    *,
+    model_dir: str = MODEL_DIR,
+    port: int = 8000,
+    vlm: bool = False,
+    max_model_len: int = MAX_MODEL_LEN,
+    interleave_prefill_steps: int | None = None,
+) -> list:
     """``vllm serve``: greedy only (generation_config temperature overridden to 0), prefix cache and chunked prefill off.
     ``--chat-template`` is required by vLLM 0.34 and its text is ignored by the Qwen4 tokenizer (it renders with its own encoder, exact ids).
     """
@@ -100,9 +129,9 @@ def serve_argv(B: int, *, model_dir: str = MODEL_DIR, port: int = 8000, vlm: boo
         "vllm", "serve", model_dir,
         "--trust-remote-code",
         "--served-model-name", SERVED_NAME,
-        "--max-model-len", str(MAX_MODEL_LEN),
+        "--max-model-len", str(max_model_len),
         "--max-num-seqs", str(B),
-        "--max-num-batched-tokens", str(MAX_MODEL_LEN),
+        "--max-num-batched-tokens", str(max_model_len),
         "--no-enable-prefix-caching",
         "--no-enable-chunked-prefill",
         "--block-size", "64",
@@ -112,7 +141,7 @@ def serve_argv(B: int, *, model_dir: str = MODEL_DIR, port: int = 8000, vlm: boo
         "--enable-auto-tool-choice",
         "--reasoning-parser", "qwen3",
         "--speculative-config", json.dumps(SPECULATIVE_CONFIG),
-        "--additional-config", json.dumps({"tt": TT_CONFIG}),
+        "--additional-config", json.dumps({"tt": TT_CONFIG | ({} if interleave_prefill_steps is None else {"decode_interleave_prefill_steps": interleave_prefill_steps})}),
         "--port", str(port),
     ] + (["--limit-mm-per-prompt", json.dumps(MM_LIMITS), "--mm-processor-kwargs", json.dumps(MM_PROCESSOR_KWARGS)] if vlm else [])  # fmt: skip
 
@@ -120,9 +149,10 @@ def serve_argv(B: int, *, model_dir: str = MODEL_DIR, port: int = 8000, vlm: boo
 def shell_lines(B: int, **kw) -> list:
     env_kw = {k: kw.pop(k) for k in ("off", "va", "weights_root") if k in kw}
     vlm = kw.get("vlm", False)
-    return [f"export {k}={shlex.quote(v)}" for k, v in serve_env(B, vlm=vlm, **env_kw).items()] + [
-        shlex.join(serve_argv(B, **kw))
-    ]
+    return [
+        f"export {k}={shlex.quote(v)}"
+        for k, v in serve_env(B, vlm=vlm, max_model_len=kw.get("max_model_len", MAX_MODEL_LEN), **env_kw).items()
+    ] + [shlex.join(serve_argv(B, **kw))]
 
 
 if __name__ == "__main__":
@@ -130,5 +160,14 @@ if __name__ == "__main__":
     with contextlib.redirect_stdout(
         sys.stderr
     ):  # apply_lever_defaults prints a "levers on" line: keep stdout = shell lines only, so it can be eval'd
-        lines = shell_lines(int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv, vlm="--vlm" in sys.argv)
+        opt = {
+            a.split("=", 1)[0]: int(a.split("=", 1)[1])
+            for a in sys.argv[1:]
+            if a.startswith(("--max-model-len=", "--interleave-prefill-steps="))
+        }
+        lines = shell_lines(
+            int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv, vlm="--vlm" in sys.argv,
+            **({"max_model_len": opt["--max-model-len"]} if "--max-model-len" in opt else {}),
+            **({"interleave_prefill_steps": opt["--interleave-prefill-steps"]} if "--interleave-prefill-steps" in opt else {}),
+        )  # fmt: skip
     print("\n".join(lines))

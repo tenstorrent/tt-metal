@@ -128,6 +128,25 @@ def check_width_buckets(max_model_len):
             ) from e
 
 
+def max_servable_context():
+    """S4 (b): the largest ``max_model_len`` the SP4 QSA prefill can serve.  Its block mask is ``qsa_prefill.BLK_COLS`` wide and needs ``ctx // 4 + TILE < BLK_COLS`` compressed rows for a pool of ``ctx = context + 128`` rows,
+    so with BLK_COLS = 4096 the bound is context 16127 -> 16000 (a multiple of 128): 16384 is NOT servable (``chunk_violation`` refuses every prompt above 2051 tokens), 32K needs BLK_COLS 16384 (host-side op composition).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import BLK_COLS, TILE
+
+    ctx_max = (BLK_COLS - 1 - TILE) * 4 + 3  # block_rows = ctx // 4 + TILE <= BLK_COLS - 1
+    return (ctx_max - driver.DECODE_WINDOW) // 128 * 128
+
+
+def check_context_admissible(max_model_len):
+    """Boot check (``initialize_vllm_model``): replay ``prefill_admissible`` over EVERY prompt length 1 .. max_model_len - 1 (microseconds each); the first refusal is a configuration error, not a request error."""
+    for n in range(1, int(max_model_len)):
+        why = prefill_admissible(n, max_model_len)
+        if why:
+            raise ValueError(f"max_model_len {max_model_len}: a prompt of {n} tokens is not admissible: {why}")
+
+
 def prefill_admissible(n, context, chunk=4096):
     """D-348: None when a prompt of ``n`` tokens can be prefilled, else the reason.  Host replay of the SP4 planner (``driver.plan_chunks`` on the slot) and of every device-op precondition of its QSA chunks
     (``qsa_prefill.chunk_violation``): a violated one is a TT_FATAL inside the prefill, which kills the whole EngineCore (S2 window 7: n = 4097).  Costs microseconds, touches no device.
@@ -223,16 +242,20 @@ class Qwen4MTPForCausalLM:
             )
         if max_batch_size not in ADMITTED_B:
             raise ValueError(f"max_num_seqs {max_batch_size} not in {ADMITTED_B}")
+        limit = max_servable_context()
         if (
-            max_seq_len % 128 or not 256 <= max_seq_len <= 8192
-        ):  # SP4 SlotTable / plan_chunks need a multiple of 128 (driver.py), build_driver max_ctx is 8192 (S1 audit F7)
+            max_seq_len % 128 or not 256 <= max_seq_len <= limit
+        ):  # SP4 SlotTable / plan_chunks need a multiple of 128 (driver.py); S4: the upper bound is the QSA prefill block mask (``max_servable_context``), no longer a build_driver constant
             raise ValueError(
-                f"max_model_len {max_seq_len}: need a multiple of 128 in 256..8192 (D-330 6: 16K / 32K are an S4 validation item)"
+                f"max_model_len {max_seq_len}: need a multiple of 128 in 256..{limit} (S4: the SP4 QSA prefill block mask is {limit + 128} pool rows wide at most, qsa_prefill.BLK_COLS; 32K needs a wider mask)"
             )
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers
 
         levers.check_levers(max_batch_size)  # D-330 5: a stale catalog fails the boot
         check_width_buckets(max_seq_len)  # D-343: every prompt length must plan inside its slot at the bucket widths
+        check_context_admissible(
+            max_seq_len
+        )  # S4: ... and every chunk of every prompt must satisfy the QSA prefill op preconditions (a tier that would 4xx every long prompt is refused at boot)
         return cls._build(hf_config, mesh_device, max_batch_size, max_seq_len)
 
     @staticmethod
@@ -301,7 +324,7 @@ class Qwen4MTPForCausalLM:
             os.environ.get("QWEN4_PF_SDPA_CHUNK", "256 (default)"),
             os.environ.get("QWEN4_PF_MASK_CHUNKS", "256,128 (default)"),
         )
-        driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=4096)
+        driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=4096, max_ctx=context)
         return cls(
             model,
             driver,

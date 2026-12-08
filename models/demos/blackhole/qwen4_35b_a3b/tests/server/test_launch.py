@@ -35,6 +35,7 @@ cfg = AsyncEngineArgs.from_cli_args(ns).create_engine_config()
 ac = cfg.additional_config
 import types
 from vllm_tt_plugin.worker import TTWorker
+from vllm_tt_plugin.config import get_tt_decode_interleave_config
 mc = cfg.model_config
 w = types.SimpleNamespace(model_config=mc, vllm_config=cfg, parallel_config=cfg.parallel_config, cache_config=cfg.cache_config, uses_token_kv_cache=True)
 w._try_get_spec_from_model_hook = lambda: TTWorker._try_get_spec_from_model_hook(w)
@@ -49,6 +50,7 @@ print("RESULT " + json.dumps(dict(
     spec=[cfg.speculative_config.model, cfg.speculative_config.num_speculative_tokens],
     arch=cfg.model_config.architectures,
     max_len=cfg.model_config.max_model_len,
+    interleave=list(get_tt_decode_interleave_config(cfg)),
     sampling=cfg.model_config.get_diff_sampling_param(),
 )))
 """
@@ -127,6 +129,54 @@ def test_other_batches_are_not_served(expect_error):
             launch.serve_argv(B)
 
 
+def test_s4_tiers_default_argv_is_unchanged_and_the_tier_and_interleave_options_land_where_they_should():
+    """S4 (b, c): ``serve_argv`` / ``serve_env`` with no option are byte-identical to the S3 launch; a context tier changes --max-model-len, --max-num-batched-tokens and the width buckets (16000: one extra width), the
+    interleave option adds exactly one key to the tt additional-config."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import adapter
+
+    base = launch.serve_argv(8)
+    assert (
+        base[base.index("--max-model-len") + 1] == "8192" and base[base.index("--max-num-batched-tokens") + 1] == "8192"
+    )
+    assert json.loads(base[base.index("--additional-config") + 1]) == {"tt": launch.TT_CONFIG}
+    assert launch.serve_env(8)["QWEN4_PF_WIDTH_BUCKETS"] == "128,256,512,1024,2048,4096"
+    t = launch.serve_argv(8, max_model_len=16000, interleave_prefill_steps=1)
+    assert t[t.index("--max-model-len") + 1] == "16000" and t[t.index("--max-num-batched-tokens") + 1] == "16000"
+    assert json.loads(t[t.index("--additional-config") + 1]) == {
+        "tt": launch.TT_CONFIG | {"decode_interleave_prefill_steps": 1}
+    }
+    drop = [
+        i for i, a in enumerate(base) if a in ("--max-model-len", "--max-num-batched-tokens", "--additional-config")
+    ]
+    assert [a for i, a in enumerate(base) if i not in {j + k for j in drop for k in (0, 1)}] == [
+        a for i, a in enumerate(t) if i not in {j + k for j in drop for k in (0, 1)}
+    ]  # nothing else moves
+    assert launch.serve_env(8, max_model_len=16000)["QWEN4_PF_WIDTH_BUCKETS"] == "128,256,512,1024,2048,3712,4096"
+    assert launch.serve_env(8, max_model_len=12288)["QWEN4_PF_WIDTH_BUCKETS"] == launch.WIDTH_BUCKETS
+    assert (
+        launch.serve_env(8, max_model_len=12416)["QWEN4_PF_WIDTH_BUCKETS"] == launch.WIDTH_BUCKETS
+    )  # extra width 128 is already a bucket
+    for ctx in (
+        8192,
+        12288,
+        12416,
+        13312,
+        14336,
+        15360,
+        15872,
+        16000,
+    ):  # the generated buckets plan EVERY prompt of the tier and pass the QSA chunk preconditions
+        with mock.patch.dict(
+            os.environ, {"QWEN4_PF_WIDTH_BUCKETS": launch.serve_env(8, max_model_len=ctx)["QWEN4_PF_WIDTH_BUCKETS"]}
+        ):
+            adapter.check_width_buckets(ctx)
+            adapter.check_context_admissible(ctx)
+            assert (
+                len(launch.serve_env(8, max_model_len=ctx)["QWEN4_PF_WIDTH_BUCKETS"].split(",")) <= 7
+            )  # <= 7 widths x 256 B (8 fit, D-342)
+    assert launch.shell_lines(4, max_model_len=16000)[-1].count("--max-model-len 16000") == 1
+
+
 @needs_model_dir
 @pytest.mark.parametrize("B", [4, 16])
 def test_vllm_accepts_the_launch_and_the_plugin_admits_the_speculative_plan(B, tmp_path):
@@ -162,9 +212,37 @@ def test_vllm_accepts_the_launch_and_the_plugin_admits_the_speculative_plan(B, t
     assert got["cache"] == [64, False]
     assert got["spec"] == [launch.SPECULATIVE_CONFIG["model"], 1]
     assert got["arch"] == ["Qwen4MoeForConditionalGeneration"] and got["max_len"] == 8192
+    assert got["interleave"] == [True, 2, 1]  # the plugin default (S4 c: 2 prefill steps, then 1 decode step)
     assert (
         got["sampling"]["temperature"] == 0
     )  # greedy by default; top_k / top_p come along and are ignored at temperature 0
+
+
+@needs_model_dir
+def test_vllm_accepts_the_16000_tier_and_the_plugin_reads_the_interleave_knob(tmp_path):
+    """S4: vLLM's own engine-config build with max_model_len 16000 (token budget = max_model_len, chunked prefill off) and the plugin's decode-interleave config (1 prefill step, default 1 decode step)."""
+    mock = os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH")
+    if not mock:
+        pytest.skip("TT_METAL_MOCK_CLUSTER_DESC_PATH not set: the child would open real devices")
+    argv = launch.serve_argv(8, model_dir=str(MODEL_DIR), max_model_len=16000, interleave_prefill_steps=1)
+    env = (
+        os.environ
+        | launch.serve_env(8, max_model_len=16000)
+        | {"HF_HUB_OFFLINE": "1", "TT_METAL_MOCK_CLUSTER_DESC_PATH": mock}
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", CHILD, json.dumps(argv[2:])],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert run.returncode == 0, run.stderr[-1500:]
+    got = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("RESULT "))[7:])
+    assert got["sched"] == [8, 16000, False, False] and got["max_len"] == 16000
+    assert got["interleave"] == [True, 1, 1]
+    assert got["tt"] == launch.TT_CONFIG | {"decode_interleave_prefill_steps": 1}
 
 
 @needs_model_dir

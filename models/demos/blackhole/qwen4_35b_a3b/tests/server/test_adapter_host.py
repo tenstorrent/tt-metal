@@ -325,14 +325,21 @@ def test_factory_refuses_unvalidated_configurations(expect_error):
         ((bad_mesh, 4, 8192), "MeshShape"),
         ((mesh, 32, 8192), "not in"),
         ((mesh, 5, 8192), "not in"),
-        ((mesh, 4, 16384), "multiple of 128 in 256..8192"),
+        (
+            (mesh, 4, 16384),
+            "multiple of 128 in 256..16000",
+        ),  # S4: the QSA prefill block mask (BLK_COLS 4096) bounds the context at 16000
+        ((mesh, 4, 32768), "multiple of 128 in 256..16000"),
         (
             (mesh, 4, 8000),
-            "multiple of 128 in 256..8192",
+            "multiple of 128 in 256..16000",
         ),  # S1 audit F7: SlotTable / plan_chunks need a multiple of 128
-        ((mesh, 4, 8320), "multiple of 128 in 256..8192"),
-        ((mesh, 4, 128), "multiple of 128 in 256..8192"),
-        ((mesh, 4, 0), "multiple of 128 in 256..8192"),
+        (
+            (mesh, 4, 16128),
+            "multiple of 128 in 256..16000",
+        ),  # 16128 + 128 pool rows = 4096 compressed rows: the first width the mask cannot hold
+        ((mesh, 4, 128), "multiple of 128 in 256..16000"),
+        ((mesh, 4, 0), "multiple of 128 in 256..16000"),
     ):
         with expect_error(ValueError, match):
             Qwen4MTPForCausalLM.initialize_vllm_model(None, *args)
@@ -685,6 +692,32 @@ def test_boot_check_every_prompt_length_plans_inside_the_slot(monkeypatch, expec
         ad.check_width_buckets(1536)  # n = 1100: bucket 2048 > the 1536 + 128 slot rows
     monkeypatch.delenv("QWEN4_PF_WIDTH_BUCKETS")
     ad.check_width_buckets(1536)  # lever off: nothing to check
+
+
+def test_max_servable_context_is_the_qsa_prefill_block_mask_bound():
+    """S4 (b): 16000 is the largest multiple of 128 whose pool (context + 128 rows) keeps ctx // 4 + 32 compressed rows below qsa_prefill.BLK_COLS (4096)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_prefill as q
+
+    lim = ad.max_servable_context()
+    assert lim == 16000 and lim % 128 == 0
+    assert (lim + 128) // 4 + q.TILE < q.BLK_COLS <= (lim + 256) // 4 + q.TILE
+    assert q.chunk_violation(4096, 4096, lim + 128) is None and q.chunk_violation(4096, 4096, lim + 256) is not None
+
+
+def test_boot_check_every_prompt_is_admissible_per_context_tier(monkeypatch, expect_error):
+    """S4 (b): the tiers 8192 and 12288 pass with the six launch widths, 16000 needs ONE extra width (3712), 16384 is not servable at all."""
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
+    for ctx in (256, 8192, 12288):
+        ad.check_context_admissible(ctx)
+    with expect_error(ValueError, "not admissible"):
+        ad.check_context_admissible(16000)  # n = 14337: the last chunk pads to 4096, ends at 16384 > 16128 slot rows
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV + ",3712")
+    ad.check_width_buckets(16000)
+    ad.check_context_admissible(16000)
+    with expect_error(ValueError, "not admissible"):
+        ad.check_context_admissible(
+            16384
+        )  # every prompt above 2051 tokens: the 4160 compressed rows do not fit the block mask
 
 
 # D-348: the admission check replays the SP4 planner and the QSA chunk preconditions on the host (n = 4097 .. 4099 killed S2 window 7)

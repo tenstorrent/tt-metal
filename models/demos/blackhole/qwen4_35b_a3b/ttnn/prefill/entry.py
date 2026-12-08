@@ -212,14 +212,16 @@ def attach_lanes(model) -> int:
     return model.opts.live if hasattr(model, "feed_prompts") else model.opts.users
 
 
-def attach(model, mesh, ms, chips, holder, topo, *, chunk: int = 4096, g_offset=None):
-    """After the model is built: the SP4 ``PrefillDriver`` (lanes = ``attach_lanes``) + its ``MeshIO``.  ``topo`` = the ring topology the decode hooks use.  -> (driver, io)."""
+def attach(model, mesh, ms, chips, holder, topo, *, chunk: int = 4096, g_offset=None, max_ctx: int = 8192):
+    """After the model is built: the SP4 ``PrefillDriver`` (lanes = ``attach_lanes``) + its ``MeshIO``.  ``topo`` = the ring topology the decode hooks use.  ``max_ctx`` = the SlotTable context = the model's
+    ``context`` (S4: the server passes its max_model_len; 8192 keeps every existing caller unchanged).  -> (driver, io).
+    """
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4_dev
 
     io = sp4_dev.MeshIO(mesh, list(chips), ms.topology, topo)
     holder["io"] = io
     g = sp4_dev.PRODUCT_G_OFFSET if g_offset is None else g_offset
-    driver, _, _ = sp4_dev.build_driver(model, io, chunk, lanes=attach_lanes(model), g_offset=g)
+    driver, _, _ = sp4_dev.build_driver(model, io, chunk, lanes=attach_lanes(model), g_offset=g, max_ctx=max_ctx)
     return driver, io
 
 
