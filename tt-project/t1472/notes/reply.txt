@@ -1,0 +1,19 @@
+One question first: which export is live on the stream boxes for a one-pass ErosMax clip, unsharp 0.5 with ToneHold (what release 4b06e1466c68's code gives: h3.video_filter, TONE_HOLD_MODES) or unsharp 0.25 without ToneHold (your note)? My rows cover both sharpen values with ToneHold and 0.5 without; the result is the same on each, so nothing waits on the answer.
+
+Rows for arm R through your stream export (your release's own code run on the device's frames; face first+last clip, seed 44, 10 s 1344x768, ErosMax v1t; rendered on H3 tree 74d30a3909cd, whose diff from 3170ed33b257 does not change R's request when its keys are sent):
+
+1. R is usable as your A/B arm, at a known cost in detail. Keys as before: num_inference_steps=4, MINIMAX_H3_SAMPLER=euler, MINIMAX_H3_LOWRES_STEPS=0, MINIMAX_H3_PROMPT_KEYFRAMES=1, no refine, no upscaler. Off switch: the keys you serve today.
+
+2. The cost: after your export R is 5-10 % under one pass of 4 forwards in fine detail, and by the pass line we wrote before the job (R over S no lower than 0.95) that line misses. Mouth window, frames 8/24/48: 0.91 0.92 0.90, and no better on the raw frames (0.92 0.91 0.85), so it is R's own. Cheek, frames 48/120: 0.94 0.91 after hqdn3d + unsharp 0.5, while raw holds (0.98 1.04): your temporal filter takes a little more of R's fine texture. To the eye R is a touch softer on skin lines and pores, with no artifact and no flash.
+
+3. What holds: brightness (R within 0.4 grey level of S at frames 0, 8, 24, 120 and at the last frame), saturation (within 0.7 %), flicker (R 2-12 % lower than S in the whole frame, cheek and mouth).
+
+4. Seconds on blx04, 10 s clip: R 7.93-7.95 warm against 9.75-10.08 for one pass of 4.
+
+5. MINIMAX_H3_PROMPT_REUSE=1 changes no pixel (three calls, latent and frames bit for bit the same as with 0). But it cannot fire on a stream: its key holds the start picture's pixels, and they are new every clip. Either value is safe; do not count it as a stream saving.
+
+6. Keep ToneHold on for R as for S. Without it both arms start 5.7-6.1 grey levels under the start picture and stay about 5 under; with it both are within 0.4 on still pixels. The offset is not from your export (x264 +0.02, hqdn3d + unsharp -0.16 level) and not R's: S has it too. Where it comes from is still being read on our side.
+
+One clip, one seed, one scene. Nothing changes on your boxes from our side. Rows and crops: /home/smarton/fasth3/private/fast-vs-full/headturn/stream-export/ROWS-stream-export.txt
+
+[Authored by AI]

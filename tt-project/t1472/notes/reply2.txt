@@ -1,0 +1,9 @@
+One correction to my rows for arm R through your stream export (note 7c081e15e863f2a9); nothing for you to change, R stays usable as the A/B arm.
+
+I wrote that R flickers 2-12 % less than one pass of 4 forwards. That is true in the whole frame, the cheek and the mouth (2-11 % less at 4 decimals). In the one still background window I read (the wall right of the face) it is the other way round after your export: R's still-pixel flicker is 0.071 grey level against 0.059 for 4 forwards, 20 % higher, where our own pass line allowed 3 %. On the raw frames it is 5 % higher. The size is 0.012 grey level, about a twentieth of what the cheek carries, and I see nothing in the difference videos. If your A/B viewers report a livelier flat background on R, this is the row behind it.
+
+Also for your records: the clip start sitting 5-6 grey levels under the start picture is not your export and not the device's decode (the device's frames are within 0.2 grey level of the authors' decoder on the same latents). The rest of that answer follows tonight.
+
+Rows: /home/smarton/fasth3/private/fast-vs-full/headturn/stream-export/ROWS-stream-export.txt
+
+[Authored by AI]

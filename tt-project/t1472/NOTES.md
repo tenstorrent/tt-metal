@@ -42,25 +42,53 @@ frame-0 luma. No line is rewritten after a frame of this job is opened.
   and blx04's line long: `tt-device-mcp kill`/the chain's own stop for 749 only, then the job line of task 1467's note.
 - Probe: `bash tt-project/t1472/probe1472.sh stream` (exit 0 once `seq-stream.done` exists).
 
-## Next step (step 4, CPU only, after the job)
-1. Read `out/srv/renders.jsonl` and each `<name>.json`: warnings, noise sha256, latent sha256, render_s and stage split.
-   A clip the job did not keep: say so; the chain already ran one more job for the rest (cap 2).
-2. Reuse pair: `latent_sha256_full` of R0, R1a, R1b, R1c (and task 1460's R c1 46b87b7e4c75bdc7, S c1
-   fcb65bf7c26453f8 as cross-process controls); `prompt_log` of R1c must hold "prompt encode reused".
-3. Exports of S and R0 from the .yuv. Serving's code is not ported but run: release 4b06e1466c68's `ltx_server`
-   package is unpacked (git archive, read only from /home/smarton/sulphur/ltx-server) at
-   `/home/smarton/fasth3/data/t1472/ltx-server-4b06e1466c68`, and `export1472.py` (tested on 30 synthetic frames in run
-   5392) calls its `h3.tone_hold`, `h3.video_filter`, `h3.x264_args` and `h3_stream.encode_cmds`:
-   `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1472/export1472.py
-   out/srv/<name>.yuv out/srv/fa-first.png /home/smarton/fasth3/data/t1472/exp <name>`
-   writes `<name>-e50.mp4` (ToneHold + hqdn3d + unsharp 0.5: what the code gives one-pass h3-10eros-max),
-   `-e25.mp4` (unsharp 0.25, sulphur's note), `-e50nt.mp4` (no ToneHold), `-x264.mp4` (x264 alone) and
-   `<name>-export.json` (ToneHold's lift and chroma gain per frame). Read at the release: `h3.video_filter(m)` =
-   `hqdn3d=0.0001:0.0001:6:4.5,unsharp=5:5:0.5:5:5:0`; `m in h3.TONE_HOLD_MODES` true; `h3.pins_start(True)` false
-   (frame 0 is not pinned on streams); x264 `veryfast crf 17 ... bframes=0:mbtree=0`.
-   Raw arm as task 1460: `tt-project/t1345/measure1345.py export <yuv> <first.png> <outdir> --arms raw`.
-4. Crops and difference videos opened first, then rows XD, XL, XK (perframe.py, MARGIN=16), listed lines (series.py,
-   grain1448.py), stages V, M, D, X with `.lat.npy` and `.key.npy`, seconds against 8.0 s.
-5. Delete the .yuv files once rows are written; `du -sh /home/smarton/fasth3/data/t1472`.
-6. Step 5: notes `ROWS stream export R` (at most 3 parts, each under 1,100 characters), then
-   `ttp note --reply dca8b31c929b3470 "... [Authored by AI]"`.
+## Step 4 (CPU only; run 5403, 12-07 19:15-20:05 PST): done but for three decodes
+- Job 749 ended exit 0 at 19:11 PST; five clips kept (S, R0, R1a, R1b, R1c); `out/srv/renders.jsonl`.
+- Rows file: `/home/smarton/fasth3/private/fast-vs-full/headturn/stream-export/ROWS-stream-export.txt`
+  (clips, difference videos, look sheets and logs beside it; `post.done` there). Scripts: `post1472.sh` (exports,
+  perframe, series, grain, luma, looks), `fine1472.sh` + `fine1472.py` (XD and XK at 4 decimals, `log/fine.txt`),
+  `stage1472.sh` + `stage1472.py` (stages of the clip-start luma with the authors' VAE on the CPU).
+- (a) by the lines written first R does NOT hold beside S through serving's export: XL holds (R at most 0.4 grey
+  level further from the picture); XK holds in whole frame, cheek, mouth (R 2-11 % under S) and misses in the still
+  wall window (R 0.071 against S 0.059 grey level on e50, 20 % above; 5 % on raw); XD misses (mouth 0.90-0.93 at
+  frames 8-48 on every arm, raw and lossless too; cheek 0.947 0.942 0.910 at frames 24, 48, 120 on e50, raw holds).
+  R goes ahead as an A/B arm with the numbers told (message id 3135). VBench not run.
+- (b) `MINIMAX_H3_PROMPT_REUSE=1` changes no pixel: latents and frames of R0, R1a, R1b, R1c bit-identical; it saves
+  about 0.4 s from the third identical call on and cannot fire on a stream (the key holds the keyframes' pixels).
+- Seconds: R 7.93-7.95 s warm, S 9.75-10.08 s (task 1460); R 0.06 s under the 8.0 s line, 4.24 s over 3.7 s.
+- (c) so far: X (export) not the cause; the device's keyframe encode not the cause; D (device decode) for R not the
+  cause: device frame 0 minus the authors' decode of the same latents -0.20 grey level (-0.17 to -0.24 over frames
+  0-16), and the authors' decode of R's latents is -5.93 against the picture. Latent 0 of R against the CPU-encoded
+  picture: mean -0.032, rms 0.164, cosine 0.989 (task 1224's base H3: rms 0.079, cosine 0.997). Open: V (the VAE's
+  own round trip of the still), S's D, and the latent-0 swap.
+- The lossless .yuv files are deleted (19:54 PST); `du -xsh /home/smarton/fasth3/data/t1472` = 270M at 20:00 PST.
+
+## Step 5 (notes): sent
+- Four `ROWS stream export R` notes (texts in `notes/n1.txt` .. `n4.txt`; n4 corrects n1's wall flicker cell).
+- Sulphur: reply `notes/reply.txt` = note 7c081e15e863f2a9; correction `notes/reply2.txt` (wall flicker row; the
+  clip-start offset is not its export and not the device's decode) queued as 8145c760453efdbc.
+- `ttp obligation progress o569` recorded at 20:02 PST; the receipt is due when (c) closes.
+
+## Running: CPU job stage1472b (detached from run 5403, started 19:58 PST 12-07)
+- Units `still m:S:c0 y:R:c0`, one `fasth3-cpu` call each (about 24 minutes a 7-latent decode at 4 threads):
+  `still` = the authors' VAE encode + decode of the start picture alone (stage V); `m:S:c0` = the authors' decode of
+  S's latents 0-6 (S's stage D and M); `y:R:c0` = R's latents with latent 0 swapped for the CPU-encoded picture.
+- Outputs: `/home/smarton/fasth3/data/t1472/stage/{still.enc,still.dec,m.S.c0,y.R.c0}.npz`, rows appended as a
+  whole block per unit to `stage/stage1472.txt` (read the last block: `tail -c 4000`), `stage/stage.done` at the end.
+- Log and rc: `tt-project/state/runs/5403/stage1472b.log`, `stage1472b.rc`. Probe:
+  `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5403/stage1472b.rc`.
+- The first job `stage1472` (all 13 units) was stopped by its own pids after `m:R:c0` to put these three first; its
+  rc 143 is that stop. Units not run and named as such: y:S:c0, k:R:c0, m:R:c1, m:S:c1, m:R:c6, m:S:c6.
+
+## Next step (the wake after stage1472b)
+1. rc not 0: quote the log's last 20 lines and first error line, fix, rerun the failed unit through
+   `ttp detach` from inside `/home/smarton/fasth3/data/t1472/stage` (`--results '*.npz'` needs a relative glob).
+2. Read the last block of `stage/stage1472.txt`: lines `(V)`, `(M)`, `(D)`, `(total)` for R and S and the `y:R:c0`
+   row. Rule (block "STREAM EXPORT, PROMPT REUSE, CLIP-START LUMA" of RULE-headturn.txt): a stage is the cause when it
+   carries at least half of the frame-0 offset of both arms; 1.0 grey level or more is named as a part; under 0.5
+   counts as none. Beside them: task 1224 (V -0.87 on the hedgehog still, whole offset 2.07 CPU / 2.50 device) and
+   task 1231 (ComfyUI's own ErosMax run about 5.5 levels dark from frame 0).
+3. Write (c) and NOT KNOWN in the rows file; one `ROWS stream export R` note with (c); one short note to sulphur
+   only if (c) changes what it should do (ends `[Authored by AI]`); `timeout 60 du -xsh` of the data folder in the note.
+4. `ttp progress report result --key start-luma`, `ttp obligation receipt o569 "<evidence>"`, NOTES.md, tp-commit,
+   `tp-commit --check`, result.json `done` with the three answers, rows, paths and the sulphur note ids.
