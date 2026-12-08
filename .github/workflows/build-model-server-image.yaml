@@ -1,33 +1,36 @@
 name: "Build model server image"
 run-name: "Build model server image: ${{ inputs.model }} on ${{ inputs.device-type }}"
 
-# Builds the media inference server image for one model and device type: tt-metal at
-# this commit plus tt-media-server. A device runner then starts the server once, puts
-# the kernels that start compiled into the image, checks that a start from the new
-# image compiles nothing and pushes it. The converted weights go to Hugging Face.
+# Builds the media inference server image for one model: tt-metal at this commit plus
+# tt-media-server, with the kernels a server start compiles, made on a device runner.
 
 on:
   workflow_dispatch:
     inputs:
       model:
-        description: "Model, as the tt-inference-server model specs name it, e.g. <org>/<model>"
+        description: "Model as <org>/<model>, as the tt-inference-server model specs name it"
         required: true
         type: string
       device-type:
         description: "Device type, as tt-inference-server names it"
         required: false
-        type: string
+        type: choice
         default: "blackhole_galaxy"
+        options:
+          - blackhole_galaxy
       inference-server-ref:
-        description: "tt-inference-server branch, tag or commit"
+        description: "tt-inference-server branch, tag or commit; it has to be on main when the weights are published"
         required: false
         type: string
         default: "main"
       tt-weights-repo:
-        description: "Converted weights repo: auto (normal), none (image only) or ORG/NAME (shows in the run's UI)"
+        description: "Converted weights: auto publishes them to their private repo, none builds the image only"
         required: false
-        type: string
+        type: choice
         default: "auto"
+        options:
+          - auto
+          - none
 
 permissions:
   contents: read
@@ -45,8 +48,8 @@ env:
   MODEL: ${{ inputs.model }}
   DEVICE_TYPE: ${{ inputs.device-type }}
   TT_WEIGHTS_REPO: ${{ inputs.tt-weights-repo }}
-  # Folder that persists on the runner for the weights; to be confirmed by the infra team.
-  HOST_VOLUME: /mnt/MLPerf/tt-metal/model-server-volume
+  # Folder on the device runner that keeps the weights between runs.
+  HOST_VOLUME: ${{ vars.MODEL_SERVER_HOST_VOLUME }}
 
 jobs:
   build-image:
@@ -54,7 +57,7 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
-      packages: write  # push to ghcr.io
+      packages: write  # push to ghcr.io, read the package
     outputs:
       image: ${{ steps.reference.outputs.image }}
       server-sha: ${{ steps.reference.outputs.server-sha }}
@@ -62,17 +65,21 @@ jobs:
       - name: Validate inputs
         env:
           SERVER_REF: ${{ inputs.inference-server-ref }}
+          HAS_UPLOAD_TOKEN: ${{ secrets.HF_TT_WEIGHTS_TOKEN != '' }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           id='[A-Za-z0-9][A-Za-z0-9._-]*'
-          model_re="^(${id}/)?${id}$"
-          repo_re="^(auto|none|${id}/${id})$"
+          model_re="^${id}/${id}$"
           ref_re='^[A-Za-z0-9][A-Za-z0-9._/-]*$'
-          [[ "$MODEL" =~ $model_re ]] || fail "model must be [<org>/]<model>, as the model specs name it"
-          [[ "$DEVICE_TYPE" == blackhole_galaxy ]] || fail "device-type: build-kernels runs on blackhole_galaxy only"
+          # build-kernels gets its Hugging Face read token on main only.
+          [[ "$GITHUB_REF" == refs/heads/main ]] || fail "this workflow runs on main only"
+          [[ "$MODEL" =~ $model_re ]] || fail "model must be <org>/<model>, as the model specs name it"
           [[ "$SERVER_REF" =~ $ref_re ]] || fail "inference-server-ref must be a branch, tag or commit"
-          [[ "$TT_WEIGHTS_REPO" =~ $repo_re ]] || fail "tt-weights-repo must be auto, none or ORG/NAME"
+          [[ "$HOST_VOLUME" == /* ]] || fail "the repository variable MODEL_SERVER_HOST_VOLUME is not set to a folder"
+          if [[ "$TT_WEIGHTS_REPO" == auto && "$HAS_UPLOAD_TOKEN" != true ]]; then
+            fail "tt-weights-repo auto needs the secret HF_TT_WEIGHTS_TOKEN; none builds the image only"
+          fi
 
       - name: Checkout tt-inference-server
         uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
@@ -83,6 +90,38 @@ jobs:
           path: tt-inference-server
           fetch-depth: 1
           persist-credentials: false
+
+      # The upload has a write token: only tool code that is on main runs with it.
+      - name: Require a tt-inference-server commit on main for the upload
+        if: ${{ inputs.tt-weights-repo == 'auto' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C tt-inference-server rev-parse HEAD)"
+          status="$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/tenstorrent/tt-inference-server/compare/main...$sha" \
+            | jq -r .status)" || status="unknown"
+          if [[ "$status" != behind && "$status" != identical ]]; then
+            echo "::error::tt-inference-server $sha is not on its main ($status):" \
+              "the weights are published with merged code only; tt-weights-repo none takes any ref"
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.10"
+
+      # Before the build: a model the specs do not have stops the run in seconds.
+      - name: Check the model against the model specs
+        working-directory: tt-inference-server
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pyyaml==6.0.3
+          "$RUNNER_TEMP/venv/bin/python" scripts/prebuilt_artifacts.py model-info --model "$MODEL" \
+            --device "$DEVICE_TYPE" --dev-mode --out "$RUNNER_TEMP/model_info.json" > /dev/null
 
       - name: Resolve the image reference
         id: reference
@@ -112,6 +151,17 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # A re-run of all jobs would put a plain image over the finished image of this run.
+      - name: Refuse a tag that is already in the registry
+        env:
+          IMAGE: ${{ steps.reference.outputs.image }}
+        run: |
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "::error::the image tag of this run is already in the registry: start a new run" \
+              "(to repeat a failed build-kernels, re-run the failed jobs only)"
+            exit 1
+          fi
+
       # Only on the ephemeral VM runners: their image cache is a per-job copy.
       - name: Free the pre-seeded images the build does not use
         run: |
@@ -140,6 +190,30 @@ jobs:
           done
           echo "::error::docker push failed 3 times"
           exit 1
+
+      # A new package takes the visibility of this repository, and the image with the kernels
+      # names a private repository: build-kernels does not start unless the package is private.
+      - name: Require a private package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.reference.outputs.image }}
+        run: |
+          set -euo pipefail
+          package="${IMAGE#ghcr.io/*/}"
+          package="${package%:*}"
+          for attempt in 1 2 3; do
+            visibility="$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/${package//\//%2F}" \
+              | jq -r .visibility)" && break
+            visibility="unknown"
+            echo "the package could not be read, attempt $attempt of 3"
+            sleep 10
+          done
+          if [[ "$visibility" != private ]]; then
+            echo "::error::the package $package is $visibility, not private. An organization admin has to set" \
+              "it to private once, in the settings of the package; then start a new run."
+            exit 1
+          fi
 
   build-kernels:
     needs: build-image
@@ -204,7 +278,8 @@ jobs:
         working-directory: tt-inference-server
         env:
           HF_TOKEN: ${{ steps.hf-oidc.outputs.token }}
-          HF_TT_WEIGHTS_TOKEN: ${{ secrets.HF_TT_WEIGHTS_TOKEN }}
+          # Only a run that publishes weights gets the write token: none takes any tool ref.
+          HF_TT_WEIGHTS_TOKEN: ${{ inputs.tt-weights-repo == 'auto' && secrets.HF_TT_WEIGHTS_TOKEN || '' }}
           SERVER_SHA: ${{ needs.build-image.outputs.server-sha }}
           TT_WEIGHTS_ORG: Tenstorrent
         run: |
@@ -216,21 +291,12 @@ jobs:
           echo "::add-mask::$JWT_SECRET"
           export JWT_SECRET
           # The weights repo is private: its name stays out of the log.
-          case "$TT_WEIGHTS_REPO" in
-            none) ;;
-            auto)
-              "$python" scripts/prebuilt_artifacts.py model-info --model "$MODEL" --device "$DEVICE_TYPE" \
-                --dev-mode --out "$RUNNER_TEMP/model_info.json" > /dev/null
-              name="$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["weights_repo_name"])' \
-                "$RUNNER_TEMP/model_info.json")"
-              echo "::add-mask::$TT_WEIGHTS_ORG/$name"
-              echo "::add-mask::$name"
-              ;;
-            *)
-              echo "::add-mask::$TT_WEIGHTS_REPO"
-              echo "::add-mask::${TT_WEIGHTS_REPO#*/}"
-              ;;
-          esac
+          "$python" scripts/prebuilt_artifacts.py model-info --model "$MODEL" --device "$DEVICE_TYPE" \
+            --dev-mode --out "$RUNNER_TEMP/model_info.json" > /dev/null
+          name="$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["weights_repo_name"])' \
+            "$RUNNER_TEMP/model_info.json")"
+          echo "::add-mask::$TT_WEIGHTS_ORG/$name"
+          echo "::add-mask::$name"
           mkdir -p "$HOST_VOLUME"
           "$python" scripts/prebuilt_artifacts.py build \
             --model "$MODEL" --device "$DEVICE_TYPE" --dev-mode --ci-mode \
@@ -240,7 +306,7 @@ jobs:
             --out-dir "$RUNNER_TEMP/build-out" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
-      # The record names the private weights repo, so only this much of it is shown.
+      # What a test of the image is started with. The record also names the private weights repo.
       - name: Write the image and the state of the weights to the job summary
         run: |
           "$RUNNER_TEMP/venv/bin/python" - "$RUNNER_TEMP/build-out/build_record.json" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
@@ -255,21 +321,37 @@ jobs:
           else:
               state = "unchanged (already published)"
           print("### Model server image")
+          print(f"- model: `{record['model']}`")
+          print(f"- device type: `{record['device']}`")
           print(f"- image: `{record['image']['reference']}`")
           print(f"- digest: `{record['image']['digest']}`")
+          print(f"- tt-metal commit: `{record['tt_metal_sha']}`")
+          print(f"- tt-inference-server commit: `{record['server_sha']}`")
           print(f"- converted weights: {state}")
           EOF
 
-      - name: Remove the .env file and the local images
+      - name: Stop the server, remove the build folder and the local images
         if: always()
         env:
           PULLED_IMAGE_ID: ${{ steps.pull.outputs.image-id }}
         run: |
           rm -f tt-inference-server/.env
-          # The pushed reference, the name of the baked image before the push, the image as pulled.
-          images=("$IMAGE" "local-only.invalid/${IMAGE#*/}" ${PULLED_IMAGE_ID:+"$PULLED_IMAGE_ID"})
-          # A cancelled start can leave its server running, and its image cannot go before it.
+          # The images of this job: the ones with this run's tag, under any name, and the one pulled.
+          images=(${PULLED_IMAGE_ID:+"$PULLED_IMAGE_ID"})
+          while read -r id; do
+            [ "$id" = "$PULLED_IMAGE_ID" ] || images+=("$id")
+          done < <(docker image ls --no-trunc --format '{{.ID}} {{.Tag}}' \
+            | awk -v tag="${IMAGE##*:}" '$2 == tag { print $1 }')
+          # A cancelled start leaves its server running: run.py names it tt-inference-server-<id>.
           for image in "${images[@]}"; do
-            docker ps --quiet --filter "ancestor=$image" | xargs -r docker stop || true
+            docker ps --quiet --filter name=tt-inference-server- --filter "ancestor=$image" \
+              | xargs -r docker stop || true
           done
-          docker image rm --force "${images[@]}" || true
+          # A killed build leaves files of the server's user: a root container gives them back.
+          out="${RUNNER_TEMP:?}/build-out"
+          if [ -d "$out" ] && [ -n "$PULLED_IMAGE_ID" ]; then
+            docker run --rm --network none --user 0:0 --entrypoint chown --volume "$out:/out" \
+              "$PULLED_IMAGE_ID" -hR "$(id -u):$(id -g)" /out || true
+          fi
+          rm -rf "$out" || true
+          docker image rm --force "$IMAGE" "${images[@]}" || true
