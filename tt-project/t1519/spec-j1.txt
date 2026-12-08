@@ -1,0 +1,7 @@
+ID=t1519-j1
+TASK=t1519
+CONFIG=t1519-v1tp
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1519
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/data/t1519/job/run1519p.sh v1tp 570 ex2s-10-f8-po-s44-w,ex2s-10-f8-2p-s44,ex2s-10-f8-po-s44,ex2s-10-f8-po-s44-w2 -
