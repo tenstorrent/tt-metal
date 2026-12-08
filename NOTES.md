@@ -246,3 +246,34 @@ refused: then waiting on a `git ls-remote` probe) -> `landed:` note, reply to su
   PLAN `ex4fl-10-f3r1-2e-s44,ex4fl-10-f3r1-eo-s44,ex4s-10-f8-2p-s44,ex2fl-10-f3r1-2e-s44,ex4fl-10-f3r1-2e-s42,ex4fl-10-f3r1-2e-s43`
   OPT `ex4fl-10-f3r1-eo-s42,ex4fl-10-f3r1-eo-s43,ex2fl-10-f3r1-eo-s44`
 - Then: compare v1tl records with the twins (ec: s44 crc 37690938, s42 b89af33f, s43 5a959ca7, pan 01a88071; 2e: s44 f71cb1e3, pan 333612f4; 2p s44 ba839d36), the HyperFlow job on the head (twin crc 9c321789), the checks result, `ttp push --detach` from the land worktree, the `landed:` note and the reply to sulphur's note e60ec25e985b0916.
+
+## Cell fast-landing: state at 00:50 PST 12-08 (run 5517, after the 8th compaction)
+
+Landing commit: fa1194d1e2ca39bfb6d9d1f4c8fa1359a9c4a7cf, branch `ttp/t1482-land`, worktree `tt-project/worktrees/t1482-land`
+(base origin/ltx-rt 9ef37adb150f, 174 added lines). `ttp checks --target origin/ltx-rt`: passed (rc 0, 4 checks, the 3
+added tests rerun 5 times). Ponytail lane: pass. NOT pushed yet.
+
+blx04 job 012 (chain jm, label v1tl, on fa1194d1e2ca): completed rc 0, 9 clips, 00:40-00:43 PST. Compare
+(`scratch/compareland1482.py`, `scratch/latdiff1482.py`, same noise in every pair):
+- key `off` (arm eo) against as served (arm 2e twin): frames AND final latent byte-equal on all 4 clips
+  (s44 f71cb1e3, s42 1a1e5158, s43 54d60763, pan 333612f4).
+- two passes (ex4s-10-f8-2p-s44): frames and latent byte-equal to the twin (ba839d36).
+- default (key unset) against 1449's const clip (arm ec twin): final latent differs by at most 2.38e-07 (one float32
+  step; 21-30 % of entries; ec against as served differs by up to 0.12-0.15). Frames byte-equal on s42 (b89af33f)
+  and the pan (01a88071); crc differs on s44 (993a4dc7 against 37690938) and s43 (a9f20734 against 5a959ca7). The ec
+  twins of s44/s43 kept no lossless frames, so the pixel difference is not measured; cause: the landed code takes
+  the per-channel mean, 1449's code a fit, equal in double, one float32 step apart.
+- log line "colour put back by one amount per channel": 4 times (the 4 default clips), not on eo, not on 2p.
+- 2e twins were rendered on b531da7f5201 (base plus 1449's code, key unset), not on 9ef37adb150f itself.
+
+Left, in this order:
+1. HyperFlow as served on the head: chain `jh`, label hffml (launch command in the section above; plan check first).
+   Records: `/home/smarton/fasth3/data/t1482/hf/out/hffml/hffml-mos-n243-S-t-s44.json` (twin crc a7b65813, latent
+   5ba027ef39eccf09) and `-s42` (twin 9c321789, latent 5e80e215e225b132), twins under
+   `/home/smarton/fasth3/data/t1465/out/hffm4/`. Differs: one base-tree job (9ef37adb150f) tells whose change it is.
+2. `cd tt-project/worktrees/t1482-land && SKIP=check-models-do-not-import-tests ttp push --detach` (`--land` if it is
+   refused for no landing step). GitHub refused from blx04: hand off waiting on
+   `timeout 20 git -C /home/smarton/fasth3/tt-metal ls-remote origin refs/heads/ltx-rt >/dev/null 2>&1`, light.
+3. `ttp note "landed: <sha> ..."`; `ttp note --reply e60ec25e985b0916 "... [Authored by AI]"` (commit, key
+   `MINIMAX_H3_REFINE_COLOR`, off value `off`, rows, both known misses, the line (i) miss).
+4. result.json with all ten cells; `ttp obligation receipt o569`.
