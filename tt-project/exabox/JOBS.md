@@ -347,3 +347,4 @@ partitions below are from before that day; that lane is withdrawn.
 | 265152 | bh-glx-120-b05u08 | bh_wan_machines | device | 12-08 08:31:35 PST | 12-08 08:31:36 PST | FAILED rc=30 | t1516 pre-check of bh-glx-120-b05u08 (bh wan machines), seconds, no device use: every chip read, host memory |
 | 265162 | bh-glx-120-b05u08 | bh_wan_machines | device | 12-08 08:38:11 PST | 12-08 08:38:11 PST | FAILED rc=30 | t1516 pre-check of bh-glx-120-b05u08 (bh wan machines), seconds, no device use: every chip read, host memory |
 | 265198 | bh-glx-120-b05u08 | bh_wan_machines | device | 12-08 08:45:41 PST | 12-08 08:45:41 PST | FAILED rc=30 | t1516 pre-check of bh-glx-120-b05u08 (bh wan machines), seconds, no device use: every chip read, host memory |
+| 265230 | bh-glx-120-b05u08 | bh_wan_machines | device | never started | - | PENDING exit=0:0 | t1516 pre-check of bh-glx-120-b05u08 (bh wan machines), seconds, no device use: every chip read, host memory |
