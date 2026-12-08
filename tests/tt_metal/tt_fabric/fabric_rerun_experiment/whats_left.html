@@ -156,18 +156,18 @@ a{color:var(--acc2)}
 <h2>The flow<small>eight calendar weeks from today, with the dependencies</small></h2>
 <figure>
 <div class="gantt">
-<svg viewBox="0 0 1000 440" role="img" aria-label="Eight calendar weeks from today: PR2 first; the device close and open gated on it, with the exploration running now inside those rows; links, blaze and mapper from week 0; verification after">
+<svg viewBox="0 0 1000 452" role="img" aria-label="Eight calendar weeks from today with dependency arrows: PR2 feeds the device close, the device open and blaze; the close and the open feed their verification on the pair; that verification and the links feed the final campaign">
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
 <g font-family="IBM Plex Mono, ui-monospace, monospace" font-size="11" fill="currentColor"><g stroke="currentColor" stroke-opacity=".18">
-<line x1="236" y1="28" x2="236" y2="390"/>
-<line x1="327" y1="28" x2="327" y2="390"/>
-<line x1="418" y1="28" x2="418" y2="390"/>
-<line x1="509" y1="28" x2="509" y2="390"/>
-<line x1="600" y1="28" x2="600" y2="390"/>
-<line x1="691" y1="28" x2="691" y2="390"/>
-<line x1="782" y1="28" x2="782" y2="390"/>
-<line x1="873" y1="28" x2="873" y2="390"/>
-<line x1="964" y1="28" x2="964" y2="390"/>
+<line x1="236" y1="28" x2="236" y2="400"/>
+<line x1="327" y1="28" x2="327" y2="400"/>
+<line x1="418" y1="28" x2="418" y2="400"/>
+<line x1="509" y1="28" x2="509" y2="400"/>
+<line x1="600" y1="28" x2="600" y2="400"/>
+<line x1="691" y1="28" x2="691" y2="400"/>
+<line x1="782" y1="28" x2="782" y2="400"/>
+<line x1="873" y1="28" x2="873" y2="400"/>
+<line x1="964" y1="28" x2="964" y2="400"/>
 </g><g text-anchor="middle" fill-opacity=".75">
 <text x="236" y="20">now</text>
 <text x="327" y="20">wk 1</text>
@@ -182,44 +182,39 @@ a{color:var(--acc2)}
 <text x="8" y="53" font-weight="600">PR2 lands · rank side</text>
 <rect x="236" y="38" width="182" height="34" rx="4" style="fill:var(--acc)"/>
 <text x="242" y="52" font-size="11" style="fill:#fff">PR2 merged: teardown() on runs</text><text x="242" y="65" font-size="11" style="fill:#fff">every ending; close no collective after a failure; timeout default</text>
-<text x="8" y="97" font-weight="600">1 · Device close: fabric teardown</text>
-<rect x="236" y="82" width="91" height="34" rx="4" style="fill:var(--ok)"/>
-<text x="242" y="96" font-size="11" style="fill:var(--okfg)">exploring now:</text><text x="242" y="109" font-size="11" style="fill:var(--okfg)">S cells, close under load</text>
-<rect x="418" y="82" width="273" height="34" rx="4" style="fill:var(--acc)"/>
-<text x="424" y="96" font-size="11" style="fill:#fff">the close runs from teardown() on every eth</text><text x="424" y="109" font-size="11" style="fill:#fff">ending; running kernels stopped; routers confirmed TERMINATED; cores verified at base; cold exits</text>
-<text x="8" y="141" font-weight="600">2 · Device open: fabric recovery</text>
-<rect x="236" y="126" width="91" height="34" rx="4" style="fill:var(--ok)"/>
-<text x="242" y="140" font-size="11" style="fill:var(--okfg)">exploring now:</text><text x="242" y="153" font-size="11" style="fill:var(--okfg)">E1–E6, which cores stick</text>
-<rect x="509" y="126" width="273" height="34" rx="4" style="fill:var(--acc)"/>
-<text x="515" y="140" font-size="11" style="fill:#fff">termination word and host order at open; for</text><text x="515" y="153" font-size="11" style="fill:#fff">forced return-to-base stuck cores; retry with the cores named; re-zero</text>
-<text x="8" y="185" font-weight="600">verify 1 + 2 on the pair</text>
-<rect x="782" y="170" width="91" height="34" rx="4" style="fill:var(--warn)"/>
-<text x="788" y="184" font-size="11" style="fill:var(--warnfg)">E1–E6 and the S</text><text x="788" y="197" font-size="11" style="fill:var(--warnfg)">cells rerun: no reset needed</text>
-<text x="8" y="229" font-weight="600">3 · Ethernet links: retrain</text>
-<rect x="236" y="214" width="455" height="34" rx="4" style="fill:var(--acc2)"/>
-<text x="242" y="228" font-size="11" style="fill:#fff">start-time retrain landed (#67080 #67092 #67098); launch-time retry; a dead</text><text x="242" y="241" font-size="11" style="fill:#fff">link ends the job, named; S11 cell</text>
-<text x="8" y="273" font-weight="600">4 · Blaze</text>
-<rect x="236" y="258" width="182" height="34" rx="4" style="fill:var(--acc2)"/>
-<text x="242" y="272" font-size="11" style="fill:#fff">termination-aware socket waits</text><text x="242" y="285" font-size="11" style="fill:#fff"></text>
-<rect x="418" y="258" width="273" height="34" rx="4" style="fill:var(--acc2)"/>
-<text x="424" y="272" font-size="11" style="fill:#fff">pin bump to PR2; symmetric terminate; CLI</text><text x="424" y="285" font-size="11" style="fill:#fff">close; hang watcher; exit codes</text>
-<text x="8" y="317" font-weight="600">5 · Mapper (mock)</text>
-<rect x="236" y="302" width="182" height="34" rx="4" style="fill:var(--acc2)"/>
-<text x="242" y="316" font-size="11" style="fill:#fff">UNSAT ends the job; one clock;</text><text x="242" y="329" font-size="11" style="fill:#fff">MGD hash; three verdicts; cache</text>
-<text x="8" y="361" font-weight="600">final verification</text>
-<rect x="873" y="346" width="91" height="34" rx="4" style="fill:var(--warn)"/>
-<text x="879" y="360" font-size="11" style="fill:var(--warnfg)">full campaign 2</text><text x="879" y="373" font-size="11" style="fill:var(--warnfg)">on galaxies; link rows; a nightly CI row</text>
-<g stroke="currentColor" stroke-width="1.8" fill="none" marker-end="url(#arr)" stroke-opacity=".85">
-<path d="M418 55 H428 V99 H416"/>
-<path d="M418 55 H499 V143 H507"/>
-<path d="M418 55 H428 V275 H416"/>
-<path d="M691 99 H772 V187 H780"/>
-<path d="M782 143 H792 V187 H780"/>
-<path d="M873 187 H883 V363 H871"/>
-<path d="M691 231 H863 V363 H871"/>
-</g>
-<text x="8" y="404" font-size="11.5" fill-opacity=".85">Arrows run from the end of a bar to the start of the bar that needs it: PR2 → the close, the open and blaze's pin bump; the close and the open → their verification on the pair; that verification and the links → the final campaign.</text>
-<text x="8" y="422" font-size="11.5" fill-opacity=".85">Green: done or running now (the exploration sits inside the two fabric rows). Two engineers with agents: one on PR2, then the close, then the open; one on the links, blaze and the mapper. A galaxy pair from week 6.</text>
+<text x="8" y="99" font-weight="600">1 · Device close: fabric teardown</text>
+<rect x="236" y="84" width="91" height="34" rx="4" style="fill:var(--ok)"/>
+<text x="242" y="98" font-size="11" style="fill:var(--okfg)">exploring now:</text><text x="242" y="111" font-size="11" style="fill:var(--okfg)">S cells, close under load</text>
+<rect x="418" y="84" width="273" height="34" rx="4" style="fill:var(--acc)"/>
+<text x="424" y="98" font-size="11" style="fill:#fff">the close runs from teardown() on every eth</text><text x="424" y="111" font-size="11" style="fill:#fff">ending; running kernels stopped; routers confirmed TERMINATED; cores verified at base; cold exits</text>
+<text x="8" y="145" font-weight="600">2 · Device open: fabric recovery</text>
+<rect x="236" y="130" width="91" height="34" rx="4" style="fill:var(--ok)"/>
+<text x="242" y="144" font-size="11" style="fill:var(--okfg)">exploring now:</text><text x="242" y="157" font-size="11" style="fill:var(--okfg)">E1–E6, which cores stick</text>
+<rect x="509" y="130" width="273" height="34" rx="4" style="fill:var(--acc)"/>
+<text x="515" y="144" font-size="11" style="fill:#fff">termination word and host order at open; for</text><text x="515" y="157" font-size="11" style="fill:#fff">forced return-to-base stuck cores; retry with the cores named; re-zero</text>
+<text x="8" y="191" font-weight="600">verify 1 + 2 on the pair</text>
+<rect x="782" y="176" width="91" height="34" rx="4" style="fill:var(--warn)"/>
+<text x="788" y="190" font-size="11" style="fill:var(--warnfg)">E1–E6 and the S</text><text x="788" y="203" font-size="11" style="fill:var(--warnfg)">cells rerun: no reset needed</text>
+<text x="8" y="237" font-weight="600">final verification</text>
+<rect x="873" y="222" width="91" height="34" rx="4" style="fill:var(--warn)"/>
+<text x="879" y="236" font-size="11" style="fill:var(--warnfg)">full campaign 2</text><text x="879" y="249" font-size="11" style="fill:var(--warnfg)">on galaxies; link rows; a nightly CI row</text>
+<text x="8" y="283" font-weight="600">4 · Blaze</text>
+<rect x="236" y="268" width="182" height="34" rx="4" style="fill:var(--acc2)"/>
+<text x="242" y="282" font-size="11" style="fill:#fff">termination-aware socket waits</text><text x="242" y="295" font-size="11" style="fill:#fff"></text>
+<rect x="418" y="268" width="273" height="34" rx="4" style="fill:var(--acc2)"/>
+<text x="424" y="282" font-size="11" style="fill:#fff">pin bump to PR2; symmetric terminate; CLI</text><text x="424" y="295" font-size="11" style="fill:#fff">close; hang watcher; exit codes</text>
+<text x="8" y="329" font-weight="600">3 · Ethernet links: retrain</text>
+<rect x="236" y="314" width="455" height="34" rx="4" style="fill:var(--acc2)"/>
+<text x="242" y="328" font-size="11" style="fill:#fff">start-time retrain landed (#67080 #67092 #67098); launch-time retry; a dead</text><text x="242" y="341" font-size="11" style="fill:#fff">link ends the job, named; S11 cell</text>
+<text x="8" y="375" font-weight="600">5 · Mapper (mock)</text>
+<rect x="236" y="360" width="182" height="34" rx="4" style="fill:var(--acc2)"/>
+<text x="242" y="374" font-size="11" style="fill:#fff">UNSAT ends the job; one clock;</text><text x="242" y="387" font-size="11" style="fill:#fff">MGD hash; three verdicts; cache</text>
+<g stroke="currentColor" stroke-width="1.8" fill="none" marker-end="url(#arr)" stroke-opacity=".85"><path d="M418 55 H406 V81"/><path d="M406 121 V147 H506"/><path d="M406 167 V285 H415"/><path d="M691 101 H768 V173"/><path d="M776 164 V173"/><path d="M867 210 V219"/><path d="M691 331 H859 V259"/></g>
+<text x="402" y="51" font-size="10" text-anchor="end" fill-opacity=".8">PR2 feeds 1, 2 and blaze</text>
+<text x="764" y="168" font-size="10" text-anchor="end" fill-opacity=".8">1 and 2 land → verify on the pair</text>
+<text x="855" y="270" font-size="10" text-anchor="end" fill-opacity=".8">verified pair + links → final</text>
+<text x="8" y="416" font-size="11.5" fill-opacity=".85">An arrow leaves the end of a bar and enters the bar that cannot start without it. Green: done or running now (the fabric exploration sits inside rows 1 and 2).</text>
+<text x="8" y="434" font-size="11.5" fill-opacity=".85">Two engineers with agents: one on PR2, then the close, then the open; one on blaze, the links and the mapper. A galaxy pair from week 6.</text>
 </g></svg></div>
 <figcaption>Milestones: wk 1 exploration done (every ending and stress measured, the stuck cores named); wk 2 PR2 merged, mapper done; wk 5 the close in review, links done; wk 6 the open in review; wk 7 no reset after a failure measured on the pair; wk 8 full campaign, link rows, CI row.</figcaption>
 </figure>
