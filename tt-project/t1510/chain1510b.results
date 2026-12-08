@@ -1,0 +1,5 @@
+b15b.1 job=151 status=completed exit=0 rc=0 box=blx04: 5 clips kept under flashq256b_15 07:49 PST
+arm b15b done fail=0 jobs=1: 5 clips kept under flashq256b_15 07:49 PST
+q320k384_15.1 job=154 status=completed exit=0 rc=0 box=blx04: 5 clips kept under flashq320k384_15 07:57 PST
+arm q320k384_15 done fail=0 jobs=1: 5 clips kept under flashq320k384_15 07:57 PST
+chain done fail=0: b15b=0 q320k384_15=0 07:57 PST

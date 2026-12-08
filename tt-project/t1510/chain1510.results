@@ -1,0 +1,9 @@
+b10.1 job=126 cancelled in the queue (no try); waits for job 125 to end 06:41 PST
+b10.2 job=135 status=completed exit=0 rc=0 box=blx04: 5 clips kept under flashq256_10 07:02 PST
+arm b10 done fail=0 jobs=1: 5 clips kept under flashq256_10 07:03 PST
+q96_10.1 job=139 status=completed exit=0 rc=0 box=blx04: 5 clips kept under flashq96_10 07:13 PST
+arm q96_10 done fail=0 jobs=1: 5 clips kept under flashq96_10 07:13 PST
+b15.1 job=142 status=completed exit=0 rc=0 box=blx04: 5 clips kept under flashq256_15 07:21 PST
+arm b15 done fail=0 jobs=1: 5 clips kept under flashq256_15 07:21 PST
+q192_15.1 job=145 status=completed exit=0 rc=0 box=blx04: 5 clips kept under flashq192_15 07:32 PST
+arm q192_15 done fail=0 jobs=1: 5 clips kept under flashq192_15 07:32 PST

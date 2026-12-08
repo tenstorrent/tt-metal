@@ -1,0 +1,33 @@
+b10.1	pending
+b10.1	job	126
+b10.1	end	126	killed	-
+b10.2	pending
+b10.2	refused
+b10.2	pending
+b10.2	refused
+b10.2	pending
+b10.2	refused
+b10.2	pending
+b10.2	refused
+b10.2	pending
+b10.2	refused
+b10.2	pending
+b10.2	refused
+b10.2	pending
+b10.2	refused
+b10.2	pending
+b10.2	refused
+b10.2	pending
+b10.2	job	135
+b10.2	end	135	completed	0
+q96_10.1	pending
+q96_10.1	job	139
+q96_10.1	end	139	completed	0
+b15.1	pending
+b15.1	job	142
+b15.1	end	142	completed	0
+q192_15.1	pending
+q192_15.1	job	145
+q192_15.1	end	145	completed	0
+q96_15.1	pending
+q96_15.1	job	150
