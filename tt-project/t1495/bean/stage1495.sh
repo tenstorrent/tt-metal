@@ -15,6 +15,8 @@ case "$ARM" in W | N) ;; *) echo "stage1495: arm W or N" >&2; exit 4 ;; esac
 # a Beanfield host that machines.allowed names, never a serving box (go1495.sh's check_box decides the rest)
 case "$A" in
   yyz2-c28u02 | yyz2-c28u08 | yyz2-b20u20 | yyz2-d26u08) echo "stage1495: $A is a serving or closed box" >&2; exit 4 ;;
+  yyz2-b20u08 | yyz2-c31u08 | yyz2-d27u08 | yyz2-c21u02 | yyz2-d30u20 | yyz2-d35u08 | yyz2-d26u02)
+    echo "stage1495: $A is withdrawn (user message id 4245, 18:06 EST 12-08): nothing of ours goes there" >&2; exit 4 ;;
   yyz2-*) /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp config FastH3 machines.allowed 2> /dev/null | grep -q "\"$A\"" \
     || { echo "stage1495: machines.allowed does not name $A" >&2; exit 4; } ;;
   *) echo "stage1495: $A is not a Beanfield host" >&2; exit 4 ;;

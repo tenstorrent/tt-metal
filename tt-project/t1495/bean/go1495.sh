@@ -37,8 +37,10 @@ R=/home/smarton/fasth3/tt-metal; TTP=$R/tt-project/harness/bin/ttp; E=$R/tt-proj
 DA=/home/smarton/fasth3/data/t1495; D=$DA/$ARM; T=/mnt/raid/smarton/fasth3-t1495; ST=$D/go.state
 TSV=/home/smarton/quad/results/yyz2-803/box-status.tsv
 BUDDY=/home/smarton/tt-buddy-work/tt-project/state/free-device-boxes.json
-PREF="yyz2-d30u08 yyz2-d26u02 yyz2-d35u08"
-NEVER="yyz2-c28u02 yyz2-c28u08 yyz2-b20u20"  # serving boxes: sulphur and tt-buddy only (Quad's and tt-buddy's rows)
+PREF="yyz2-d30u08 yyz2-c31u02"
+# never: the serving boxes, and the ten boxes whose owner asked for every workload to stop (user message id 4245,
+# 18:06 EST 12-08: b20u08 c28u02 c31u08 d27u08 c21u02 d30u20 b20u20 d35u08 d26u02 c28u08), until the user hands one back
+NEVER="yyz2-c28u02 yyz2-c28u08 yyz2-b20u20 yyz2-b20u08 yyz2-c31u08 yyz2-d27u08 yyz2-c21u02 yyz2-d30u20 yyz2-d35u08 yyz2-d26u02"
 ALLOWED=$("$TTP" config FastH3 machines.allowed 2> /dev/null | grep -o '"yyz2-[a-z0-9]*"' | tr -d '"' | tr '\n' ' ')
 BOXES=
 for x in $PREF $ALLOWED; do
