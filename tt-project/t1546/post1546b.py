@@ -96,6 +96,11 @@ def main():
         say(f"{n:50s} text {m['text']:.4f} ({100 * (m['text'] / a48['text'] - 1):+.1f}%) leaves {m['leaves']:.4f} ({100 * (m['leaves'] / a48['leaves'] - 1):+.1f}%) sharp {m['sharp']:.2f} luma {m['luma']:.2f}  {v}")  # fmt: skip
     say("")
     say("second-latent verdict of hifi4: " + str(verdict))
+    say("")
+    say("the whole device clip (the O latent, 107 frames), frames 24-106, against the authors' whole clip (ref; the latents differ, so the")
+    say("denoise's own share is in these rows too; not a row of the rule):")
+    for n, m in [("o-served", old["o-served"]["m"])] + [(n, rows[n]["m"]) for n in rows if n.startswith("o-") and rows[n]["m"]]:
+        say(f"{n:44s} text {m['text']:.4f} ({100 * (m['text'] / m1['text'] - 1):+.1f}%) leaves {m['leaves']:.4f} ({100 * (m['leaves'] / m1['leaves'] - 1):+.1f}%) sharp {m['sharp']:.2f} luma {m['luma']:.2f}")  # fmt: skip
     rowsf = P / "ROWS-1546.txt"
     head = rowsf.read_text().split(MARK)[0].rstrip("\n") + "\n\n"
     tmp = rowsf.with_suffix(".tmp")
