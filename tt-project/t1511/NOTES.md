@@ -176,3 +176,7 @@ Build of 38050129ed12 is done (rc 0, switch off by default). Kernel body, all un
   The wait probe: hold file gone or expired; on_pass_cmd = submit-lazytest.sh.
 - Next after the test passes: Flash dense 10 s switch-off hash-equality job + timing pair on/off (needs run script pointing at a build copy; the
   python tree needs host-switch.patch applied); picture rule file with sha256 before any clip is opened.
+
+### Run 5754 (13:14 EST 12-08): hold over, lazy device test submitted
+- blx04 job 188 (lazytest-t1511), queued at position 6; out dir /home/smarton/fasth3/data/t1511/out/lazytest1 (rc, test.log).
+- Next: read test.log (compile / kernel text size / hang / PCC accept+reject cases). If it passes: Flash dense 10 s switch-off hash job, timing pair, picture rule file (sha256) first, rows, landing. If compile or size fails: fix in compute_streaming.hpp or hand back with the design.
