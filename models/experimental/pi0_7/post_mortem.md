@@ -40,8 +40,8 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 | Vision, 4 cameras | — | 16.7 ms | same as 1×8 |
 | Prefix, 1,088 tokens | — | 62.1 ms | same as 1×8 |
 | Denoise, 5 steps | — | 5 × 13.5 ms | 5 × ~13.5 ms over 8 chips |
-| **Full forward, traced** | **213.6 ms** | 137.5 ms | **136.5 ms** |
-| Actions PCC vs reference | 0.99952 | 0.99954 | 0.99921 |
+| **Full forward, traced** | **211.7 ms** | **105.5 ms** | **104.2 ms** |
+| Actions PCC vs reference | 0.99953 | 0.99953 | 0.99920 |
 
 Earlier 3-camera (832-token) numbers: 1 chip 185.4 ms, 1×4 mesh 131.7 ms, PCC 0.9994.
 
@@ -578,3 +578,48 @@ step 12.3, full forward **137.5 ms** (was 145.8 before the expert fusions and vi
 **Finding:** the 16-chip pipeline is now only ~1 ms faster than one 8-chip row. The expert's cost per step is the same
 34-layer chain either way (11.8 vs 12.3 ms), so spreading it over a second row buys nothing for latency; it would for
 throughput, with inferences overlapped.
+
+### 2026-12-08: Sequence-parallel prefix (62.1 -> 30.0 ms)
+
+**Profile of the TP=8 prefix** (per chip, 34 layers, 60.9 ms of device time): CCL 26.5 ms (2 all-reduces per layer at
+~275 us each + the K/V all-gathers), matmuls 13.8 ms (40-85 TFLOP/s), norms 7.0 ms (2560-wide norms on 34 cores),
+SDPA 5.2 ms (one head per chip), adds 4.3 ms. The matmul FLOPs alone are ~5 ms.
+
+**CCL tuning first, all dead ends:** only 2 ethernet links between neighbours (`num_links=4` -> "2 ethernet channels
+available"); ring / torus are out on a carved row (π0.5's `RING_TORUS_PREFILL_INVESTIGATION.md`); π0.5's RS/AG worker
+settings hung the device; CCL outputs in L1: -0.65 ms.
+
+**Change of layout: sequence parallelism.** Each chip keeps a full copy of the backbone weights (3.4 GB bf8, DRAM has
+32 GB) and owns 160 of the 1,088 prefix rows (tile-padded to 8 x 160 = 1,280). Per layer the only collective is the
+K/V all-gather over the sequence, which the replicated expert needs anyway. Pieces:
+- rows: the replicated embedding times a per-chip one-hot selection matrix (exact; rows past 1,088 are zero);
+- masks / RoPE: padded to 1,280 on the host (pad keys hidden, pad query rows copy row 0) and sharded by query row;
+- attention: SDPA on 8 local query heads x 160 rows against the gathered 4 KV heads x 1,280 keys;
+- K/V for the expert: gathered tensors sliced back to 1,088 (replaces the TP path's head-dedup slices).
+`PI07_PREFIX_PAR=tp` keeps the old layout.
+
+| Step | Prefix, traced (1×8) | Note |
+|---|---|---|
+| TP=8 baseline | 62.1 ms | |
+| sequence parallel | 46.9 ms | K/V PCC vs the TP run 0.97-0.99 (the usual image-token K/V sensitivity); vs reference: same as 1 chip |
+| + tuned 1D matmul configs for 160 rows (`_SP_MM`) + fused tanh GELU in the gate matmul | 38.9 ms | qkv 76 -> 47 us, o 62 -> 32, down 274 -> 124; Gemma3's MLP is `gelu_pytorch_tanh`, we ran erf before |
+| + K/V all-gather with 2 workers per link (`PI07_KV_WORKERS`) | 36.0 ms | 130 -> 85 us per gather, exact |
+| + block-sharded RMSNorm (8×5 grid) | 33.6 ms | 32 -> 14.7 us per norm with both layout conversions |
+| + 160-row activations in L1 (`PI07_SP_L1`) | 30.8 ms | head split 57 -> 41 us, merge 29 -> 21 us; gathered K/V stay in DRAM (~180 MB) |
+| + residual stream / norm outputs in L1 | **30.0 ms** | exact |
+
+Tried and dropped: merged K+V gather (time scales with bytes: bandwidth-bound) and bf8 K/V gather (no gain);
+`all_gather_async` (same 85 us as `all_gather` with 2 workers); SDPA chunk sizes (q 32-160, k 64-512: none beats ~150 us);
+batched-matmul attention (205 us, PCC 0.968); HiFi2 SDPA and LoFi gate/up (-0.13 / -0.15 ms, both cost accuracy);
+`split_query_key_value_and_split_heads` (rejects this shape); a re-sweep of matmul configs with L1 activations (same picks).
+
+| Traced | before | after | Actions PCC |
+|---|---|---|---|
+| 1×8 full forward | 137.5 ms | **105.5 ms** | 0.99953 (K/V per layer equal to 1 chip) |
+| 16-chip pipeline | 136.5 ms | **104.2 ms** | 0.99920 (new noise 0.99934); row 0 done at 45.4 ms (was 77.6) |
+| 1 chip (only the GELU change applies) | 213.6 ms | 211.7 ms | 0.99953 |
+
+**What's left in the prefix** (29.4 ms device per chip): matmuls 12.3 ms (~1.6-2× the DRAM floor with stock configs),
+K/V gathers 5.5 ms (bandwidth-bound on 2 links), SDPA 5.1 ms, head split/merge 2.0, norms 1.9, RoPE 1.1, K/V trim
+slices 0.9. Next levers: overlap the K/V gather with compute (CCL on its own sub-device, or ring attention), and the
+denoise row (58.8 ms) is now the larger half of the 16-chip pipeline.

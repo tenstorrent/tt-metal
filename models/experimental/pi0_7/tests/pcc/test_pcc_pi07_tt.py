@@ -74,7 +74,10 @@ def test_pi07_tt(mesh):
 
     results = {}
     tt_emb = tt.embed_prefix(inp)
-    e = to_torch(tt_emb)[0, 0]
+    if tt.sp:  # sequence-parallel prefix: each chip holds its own rows; stitch them back in chip order
+        e = torch.cat([ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(tt_emb)], 2)[0, 0, : tt.prefix_len]
+    else:
+        e = to_torch(tt_emb)[0, 0]
     Ni = tt.num_cams * cfg.tokens_per_image
     results["image tokens"] = pcc(e[:Ni], emb[0, :Ni])
     valid = pad[0]

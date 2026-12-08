@@ -33,6 +33,10 @@ from models.experimental.pi0_7.reference.torch_pi07 import (
 
 SUFFIX_ROWS = 64  # 50 action tokens padded to two tiles
 NEG = -1e9
+# Sequence-parallel prefix (160 rows per chip): best 1D multicast config per weight shape (K, N) -> (per_core_N,
+# in0_block_w), from a one-chip sweep (post_mortem.md, "sequence-parallel prefix"): qkv 76 -> 47 us, o 62 -> 32,
+# down 274 -> 124; gate/up stays ~96 (the config is kept so GELU can be fused into it).
+_SP_MM = {(2560, 4096): (2, 8), (2048, 2560): (1, 16), (2560, 10240): (4, 2), (10240, 2560): (2, 16)}
 
 
 def _matmul_cfg(fidelity=ttnn.MathFidelity.HiFi2, fp32_acc=False):
@@ -41,8 +45,19 @@ def _matmul_cfg(fidelity=ttnn.MathFidelity.HiFi2, fp32_acc=False):
     )
 
 
-def _ccl_kwargs():
-    return {"num_links": int(os.environ.get("PI07_CCL_LINKS", "2")), "topology": ttnn.Topology.Linear}
+def _ccl_kwargs(kind=None):
+    """kind: "rs" / "ag" / "kv" picks the per-op worker count (PI07_RS_WORKERS / PI07_AG_WORKERS / PI07_KV_WORKERS);
+    L1 output via PI07_CCL_L1. The sequence-parallel K/V gather defaults to 2 workers per link (130 -> 85 us)."""
+    kw = {"num_links": int(os.environ.get("PI07_CCL_LINKS", "2")), "topology": ttnn.Topology.Linear}
+    env = {"rs": "PI07_RS_WORKERS", "ag": "PI07_AG_WORKERS", "kv": "PI07_KV_WORKERS"}.get(kind, "")
+    workers = os.environ.get(env, "2" if kind == "kv" else "")
+    if workers:
+        kw["num_workers_per_link"] = int(workers)
+    if os.environ.get("PI07_CCL_BUFFERS"):
+        kw["num_buffers_per_channel"] = int(os.environ["PI07_CCL_BUFFERS"])
+    if kind and os.environ.get("PI07_CCL_L1") == "1":
+        kw["memory_config"] = ttnn.L1_MEMORY_CONFIG
+    return kw
 
 
 class TtPi07:
@@ -67,6 +82,12 @@ class TtPi07:
         assert self.tp == 1 or num_cams <= self.tp, "vision runs one camera per chip"
         self.prefix_len = num_cams * cfg.tokens_per_image + text_len + 1
         assert self.prefix_len % 32 == 0, self.prefix_len
+        # Prefix parallelism on a mesh: "seq" (default) gives each chip 1/tp of the tokens and a full copy of the
+        # backbone weights, so a layer's only collective is the K/V all-gather (the expert needs every K/V anyway);
+        # "tp" is Megatron tensor parallelism (one query head per chip, 2 all-reduces per layer).
+        self.sp = self.tp > 1 and os.environ.get("PI07_PREFIX_PAR", "seq") == "seq"
+        self.sp_rows = -(-self.prefix_len // (32 * self.tp)) * 32 if self.sp else self.prefix_len  # rows per chip
+        self.sp_l1 = os.environ.get("PI07_SP_L1", "1") == "1"
         self.w_dtype = w_dtype
         self.expert_l1_mlp = expert_l1_mlp
         self._pc_cache = {}
@@ -76,7 +97,9 @@ class TtPi07:
         fid = getattr(ttnn.MathFidelity, os.environ.get("PI07_MM_FIDELITY", "HiFi2"))
         self.mm_cfg = _matmul_cfg(fid, os.environ.get("PI07_MM_FP32ACC", "1") == "1")
         self.norm_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
-        self.sdpa_cfg = _matmul_cfg(ttnn.MathFidelity.HiFi4, True)
+        self.sdpa_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_SDPA_FIDELITY", "HiFi4")), True)
+        # PI07_MLP_FIDELITY: backbone gate/up matmuls (compute-bound at 160 rows); down keeps PI07_MM_FIDELITY
+        self.mlp_cfg = _matmul_cfg(getattr(ttnn.MathFidelity, os.environ.get("PI07_MLP_FIDELITY", fid.name)), True)
         self.ref = Pi07Reference(cfg, weights)  # host helpers: masks, ropes, time condition
         w = self.ref.w
 
@@ -91,6 +114,10 @@ class TtPi07:
             self.state_w = self._lin(w["state_proj.weight"], ttnn.bfloat16)
             self.state_b = self._vec(w["state_proj.bias"])
             self.lm = [self._layer(w, f"lm.layers.{i}.", ada=False) for i in range(cfg.depth)]
+            if self.sp:  # chip c's rows of the prefix: one-hot [sp_rows, prefix_len] per chip (rows past the end are 0)
+                sel = torch.zeros(self.tp * self.sp_rows, self.prefix_len)
+                sel[torch.arange(self.prefix_len), torch.arange(self.prefix_len)] = 1.0
+                self.sel = self._shard_rows(sel[None, None])
         self.ex_layers = list(range(cfg.depth) if expert_layers is None else expert_layers)
         self.ex = [self._layer(w, f"expert.layers.{i}.", ada=True) for i in self.ex_layers]
         self.has_act_in = 0 in self.ex_layers
@@ -122,7 +149,7 @@ class TtPi07:
 
     def _layer(self, w, p, ada):
         a = p + "self_attn."
-        tp = 1 if ada else self.tp  # backbone is tensor parallel, expert replicated
+        tp = 1 if (ada or self.sp) else self.tp  # backbone tensor parallel unless sequence parallel; expert replicated
         col, row = (-1, -2) if tp > 1 else (None, None)
         # fused QKV laid out per chip: [q heads of chip c | k head(s) of chip c | v head(s) of chip c];
         # with more chips than KV heads, chips 2j and 2j+1 both compute KV head j
@@ -277,11 +304,43 @@ class TtPi07:
             return type(t)(TtPi07.upload(x, dev) for x in t)
         return ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 
+    def _shard_rows(self, t):
+        """[1, 1, tp*sp_rows, n] host tensor -> chip c holds rows [c*sp_rows, (c+1)*sp_rows) (bf16, tile layout)."""
+        return ttnn.from_torch(
+            t,
+            ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.device, dim=2),
+        )
+
+    def _sp_inputs(self, h):
+        """Sequence-parallel prefix masks / RoPE: pad to tp*sp_rows query rows (pad rows see what row 0 sees) and
+        pad keys up to the gathered length (hidden), then give each chip its query rows."""
+        P, S = self.tp * self.sp_rows, self.prefix_len
+        out = {}
+        masks = []
+        for m in h["prefix_mask"]:  # [1,1,S,S] additive
+            full = torch.full((1, 1, P, P), NEG, dtype=m.dtype)
+            full[:, :, :S, :S] = m
+            full[:, :, S:, :S] = m[:, :, :1]
+            masks.append(self._shard_rows(full))
+        out["prefix_mask"] = masks
+        ropes = []
+        for cos, sin in h["prefix_rope"]:  # [1,1,S,d]
+            pad = lambda t: torch.cat([t, t[:, :, -1:].expand(-1, -1, P - S, -1)], 2)
+            ropes.append([self._shard_rows(pad(cos)), self._shard_rows(pad(sin))])
+        out["prefix_rope"] = ropes
+        return out
+
     def prepare_inputs(self, images, tokens, token_mask, state, noise):
         """Host tensors -> dict of device tensors."""
         h = self.host_inputs(images, tokens, token_mask, state, noise)
         dev = self.device
-        out = {k: self.upload(v, dev) for k, v in h.items() if k not in ("pixels", "tokens")}
+        sp_keys = ("prefix_mask", "prefix_rope") if self.sp else ()
+        out = {k: self.upload(v, dev) for k, v in h.items() if k not in ("pixels", "tokens", *sp_keys)}
+        if self.sp:
+            out.update(self._sp_inputs(h))
         out["pixels"] = self._pixels(h["pixels"])
         out["tokens"] = ttnn.from_torch(
             h["tokens"].to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
@@ -309,13 +368,15 @@ class TtPi07:
 
     # ------------------------------------------------------------ device forward
     def _all_reduce(self, x):
-        x = ttnn.reduce_scatter(x, 3, **_ccl_kwargs())
-        return ttnn.all_gather(x, 3, **_ccl_kwargs())
+        x = ttnn.reduce_scatter(x, 3, **_ccl_kwargs("rs"))
+        return ttnn.all_gather(x, 3, **_ccl_kwargs("ag"))
 
     # The expert's 64-row activations live in L1 and its matmuls use tuned 1D configs (see post_mortem.md);
     # 64 rows identifies the suffix, every other activation is either 832 rows (prefix) or a single tile.
     def _mc(self, x):
-        return ttnn.L1_MEMORY_CONFIG if x.shape[-2] == SUFFIX_ROWS else ttnn.DRAM_MEMORY_CONFIG
+        if x.shape[-2] == SUFFIX_ROWS or (self.sp and self.sp_l1 and x.shape[-2] == self.sp_rows):
+            return ttnn.L1_MEMORY_CONFIG  # sequence-parallel prefix: 160-row activations fit in L1 too
+        return ttnn.DRAM_MEMORY_CONFIG
 
     def _pc64(self, k, n, max_cores=40):
         """1D multicast config for [64, k] x [k, n]: wide in0 blocks, ~40 cores along N (sweep in post_mortem.md)."""
@@ -354,22 +415,48 @@ class TtPi07:
             )
         return self._pc_cache[key]
 
-    def _linear(self, x, w, b=None):
+    def _pc1d(self, m, k, n, pcn, ibw, act=None):
+        key = ("1d", m, k, n, pcn, ibw, act)
+        if key not in self._pc_cache:
+            g = self.device.compute_with_storage_grid_size()
+            self._pc_cache[key] = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=(g.x, g.y),
+                in0_block_w=ibw,
+                out_subblock_h=1,
+                out_subblock_w=max(d for d in (1, 2, 4) if pcn % d == 0),
+                per_core_M=m // 32,
+                per_core_N=pcn,
+                fuse_batch=True,
+                fused_activation=ttnn.UnaryWithParam(act) if act is not None else None,
+                mcast_in0=True,
+            )
+        return self._pc_cache[key]
+
+    def _linear(self, x, w, b=None, act=None, ck=None):
+        """act: a ttnn.UnaryOpType fused into the matmul (only on the sequence-parallel prefix shapes)."""
         pc = None
+        kn = (w.shape[-2], w.shape[-1])
         if x.shape[-2] == SUFFIX_ROWS and b is None:  # weights read from L1 like more cores (48 vs 40)
             l1 = w.memory_config().buffer_type == ttnn.BufferType.L1
             pc = self._pc64(w.shape[-2], w.shape[-1], 48 if l1 else 40)
-        return ttnn.linear(
+        elif self.sp and x.shape[-2] == self.sp_rows and b is None and kn in _SP_MM:
+            pc, act = self._pc1d(self.sp_rows, *kn, *_SP_MM[kn], act=act), None
+        y = ttnn.linear(
             x,
             w,
             bias=b,
             program_config=pc,
-            compute_kernel_config=self.mm_cfg,
+            compute_kernel_config=ck or self.mm_cfg,
             dtype=ttnn.bfloat16,
             memory_config=self._mc(x),
         )
+        if act is not None:  # not fused: only GELU_TANH is used
+            y = ttnn.gelu(y, variant=ttnn.GeluVariant.Tanh, memory_config=self._mc(x))
+        return y
 
     def _norm(self, x, weight, bias=None):
+        if self.sp and bias is None and x.shape[-2] == self.sp_rows and x.shape[-1] == self.cfg.width:
+            return self._norm_sharded(x, weight)
         return ttnn.rms_norm(
             x,
             weight=weight,
@@ -378,6 +465,37 @@ class TtPi07:
             compute_kernel_config=self.norm_cfg,
             memory_config=self._mc(x),
         )
+
+    def _norm_sharded(self, x, weight):
+        """Sequence-parallel prefix: interleaved RMSNorm on 160 rows uses one core per tile row (5 cores, 32 us);
+        block-sharded over an 8x5 grid it is 7.5 us, 14.7 us with both layout conversions (same output)."""
+        if "norm" not in self._pc_cache:
+            mt, wt = self.sp_rows // 32, self.cfg.width // 32
+            gx = max(d for d in range(1, 9) if wt % d == 0)
+            mem = ttnn.create_sharded_memory_config(
+                (1, 1, self.sp_rows, self.cfg.width),
+                core_grid=ttnn.CoreGrid(y=mt, x=gx),
+                strategy=ttnn.ShardStrategy.BLOCK,
+            )
+            bw = wt // gx
+            pc = ttnn.LayerNormShardedMultiCoreProgramConfig(
+                compute_with_storage_grid_size=(gx, mt),
+                subblock_w=max(d for d in (1, 2, 4) if bw % d == 0),
+                block_h=1,
+                block_w=bw,
+                inplace=False,
+            )
+            self._pc_cache["norm"] = (mem, pc)
+        mem, pc = self._pc_cache["norm"]
+        y = ttnn.rms_norm(
+            ttnn.to_memory_config(x, mem),
+            weight=weight,
+            epsilon=self.cfg.eps,
+            compute_kernel_config=self.norm_cfg,
+            program_config=pc,
+            memory_config=mem,
+        )
+        return ttnn.to_memory_config(y, self._mc(x))
 
     def embed_images(self, pixels):
         cfg = self.cfg
@@ -408,7 +526,10 @@ class TtPi07:
         txt = ttnn.reshape(txt, (1, 1, self.text_len, cfg.width))
         st = ttnn.to_layout(st, ttnn.ROW_MAJOR_LAYOUT)
         tail = ttnn.to_layout(ttnn.concat([txt, st], dim=2), ttnn.TILE_LAYOUT)
-        return ttnn.concat([img, tail], dim=2)
+        x = ttnn.concat([img, tail], dim=2)
+        if self.sp:  # this chip's rows (exact: one-hot rows, fp32 accumulation)
+            x = ttnn.matmul(self.sel, x, compute_kernel_config=self.norm_cfg, memory_config=self._mc(self.sel))
+        return x
 
     def _attention(self, x, L, rope, mask, kv_prefix=None):
         cfg = self.cfg
@@ -424,6 +545,8 @@ class TtPi07:
         q, k = self._norm(q, L["q_norm"]), self._norm(k, L["k_norm"])
         q = ttnn.experimental.rotary_embedding(q, *rope)
         k = ttnn.experimental.rotary_embedding(k, *rope)
+        if self.sp and kv_prefix is None:
+            k, v = self._gather_kv(k, v)  # every chip's keys and values, in token order
         kv = (k, v)
         if kv_prefix is not None:
             k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
@@ -441,8 +564,8 @@ class TtPi07:
             return o, kv
         sdpa = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
-            q_chunk_size=64,
-            k_chunk_size=64,
+            q_chunk_size=32 if self.sp else 64,
+            k_chunk_size=int(os.environ.get("PI07_SP_KCHUNK", "128")) if self.sp else 64,
             exp_approx_mode=False,
         )
         a = ttnn.transformer.scaled_dot_product_attention(
@@ -459,21 +582,27 @@ class TtPi07:
         o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"])
         return (self._all_reduce(o) if L["tp"] > 1 else o), kv
 
+    def _gather_kv(self, k, v):
+        """Sequence-parallel prefix: all-gather K and V over the sequence (bandwidth-bound: merging K and V into one
+        op or sending bf8 didn't help, see post_mortem.md)."""
+        dram = ttnn.DRAM_MEMORY_CONFIG  # 34 layers of gathered K/V (~180 MB) live in DRAM
+        return tuple(ttnn.all_gather(t, 2, memory_config=dram, **_ccl_kwargs("kv")) for t in (k, v))
+
     def _mlp(self, x, L):
         mc = self._mc(x)
         if L["upgate"] is not None:
             return self._linear(ttnn.geglu(self._linear(x, L["upgate"]), memory_config=mc), L["down"])
-        g = ttnn.gelu(self._linear(x, L["gate"]), fast_and_approximate_mode=False, memory_config=mc)
-        d = self._linear(ttnn.multiply(g, self._linear(x, L["up"]), memory_config=mc), L["down"])
+        g = self._linear(x, L["gate"], act=ttnn.UnaryOpType.GELU_TANH, ck=self.mlp_cfg)  # Gemma3: gelu_pytorch_tanh
+        d = self._linear(ttnn.multiply(g, self._linear(x, L["up"], ck=self.mlp_cfg), memory_config=mc), L["down"])
         return self._all_reduce(d) if L["tp"] > 1 else d
 
     def backbone_layer(self, x, i, inp):
         L, rd = self.lm[i], self.resid_dtype
         rope = inp["prefix_rope"][self.cfg.is_global(i)]
         a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"][self.cfg.is_global(i)])
-        x = ttnn.add(x, self._norm(a, L["post_attn"]), dtype=rd)
+        x = ttnn.add(x, self._norm(a, L["post_attn"]), dtype=rd, memory_config=self._mc(x))
         m = self._mlp(self._norm(x, L["pre_ffw"]), L)
-        return ttnn.add(x, self._norm(m, L["post_ffw"]), dtype=rd), kv
+        return ttnn.add(x, self._norm(m, L["post_ffw"]), dtype=rd, memory_config=self._mc(x)), kv
 
     def prefix_forward(self, x, inp):
         kvs = []
@@ -481,7 +610,9 @@ class TtPi07:
             x = ttnn.typecast(x, self.resid_dtype)
         for i in range(self.cfg.depth):
             x, kv = self.backbone_layer(x, i, inp)
-            if self.tp > 1:  # the replicated expert needs every KV head
+            if self.sp:  # already gathered over the sequence: drop the padding keys
+                kv = tuple(ttnn.slice(t, (0, 0, 0, 0), (1, t.shape[1], self.prefix_len, t.shape[3])) for t in kv)
+            elif self.tp > 1:  # the replicated expert needs every KV head
                 kv = tuple(self._dedup_heads(ttnn.all_gather(t, 1, **_ccl_kwargs())) for t in kv)
             kvs.append(kv)
         return kvs, x

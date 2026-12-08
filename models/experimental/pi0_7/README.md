@@ -43,7 +43,9 @@ On a Galaxy, run `tt-smi -glx_reset` after any killed or hung run before startin
 
 Knobs: `PI07_MM_FIDELITY` / `PI07_MM_FP32ACC` (matmul accuracy, default HiFi2 + fp32 accumulation),
 `PI07_CCL_LINKS` (default 2), `PI07_RESID=fp32`, `PI07_L1_MLP` / `PI07_L1_KV` (16-chip: expert up|gate weights and
-prefix K/V in L1, default on). The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
+prefix K/V in L1, default on), `PI07_PREFIX_PAR=seq|tp` (prefix layout on a mesh, default sequence parallel),
+`PI07_SP_L1` (sequence-parallel activations in L1, default on), `PI07_KV_WORKERS` (K/V gather workers per link, default 2),
+`PI07_MLP_FIDELITY` / `PI07_SDPA_FIDELITY`. The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
 
 ## Results (traced, BH Galaxy, 2026-12-08)
 
@@ -52,11 +54,12 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 213.6 ms | 137.5 ms | 136.5 ms |
-| Actions PCC vs reference | 0.99952 | 0.99954 * | 0.99921 (new noise 0.99934) |
+| Full forward | 211.7 ms | 105.5 ms | 104.2 ms |
+| Actions PCC vs reference | 0.99953 | 0.99953 | 0.99920 (new noise 0.99934) |
 
-\* 1×8 PCC from the last 1×8 PCC run, before the expert fusions and vision changes; latency re-measured with
-`bench_pi07_stages.py`.
+On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
+the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 30.0 ms vs
+tensor parallel; details in `post_mortem.md`).
 
 ### Where the time goes
 
@@ -66,19 +69,19 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 |---|---|---|
 | Vision tower | 14.0 ms | SigLIP So400m at 448 px (1,024 patches), one camera per chip; chips 4-7 run padding cameras |
 | Vision + embed prefix | 14.4 ms | + 2×2 pool, projector, text embedding, state, all-gather of image tokens |
-| Language-model prefix | 62.0 ms | Gemma3-4B, 34 layers, 1,088 tokens, TP=8 (one query head per chip) |
+| Language-model prefix | 30.0 ms | Gemma3-4B, 34 layers, 1,088 tokens, sequence parallel (160 rows per chip, K/V all-gather per layer) |
 | One denoise step | 12.3 ms | 34 expert layers on 64 rows (50 actions + pad), every chip |
-| Full forward | 137.5 ms | vision + prefix + 5 steps |
+| Full forward | 105.5 ms | vision + prefix + 5 steps |
 
 16-chip pipeline (`test_pcc_pi07_pipeline16.py`, one traced run, timed per row):
 
 | Stage | Time | How it runs |
 |---|---|---|
-| Row 0: vision + prefix + K/V send | 77.6 ms | as above on the 1×8 row; K/V concat + socket send ≈ 1.2 ms |
-| Row 1: 5 denoise steps | 58.9 ms | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 11.8 ms/step) |
-| End to end | 136.5 ms | |
+| Row 0: vision + prefix + K/V send | 45.4 ms | as above on the 1×8 row; K/V concat + socket send ≈ 1 ms |
+| Row 1: 5 denoise steps | 58.8 ms | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 11.8 ms/step) |
+| End to end | 104.2 ms | |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
 moving the expert to its own row gives only ~1 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput
-(row 0 can start the next inference while row 1 denoises). The levers are the prefix (62 ms) and fused expert kernels;
-see `post_mortem.md` for the per-op profiles.
+(row 0 can start the next inference while row 1 denoises). The denoise (≈ 59 ms) is now the bigger half; see
+`post_mortem.md` for the per-op profiles.
