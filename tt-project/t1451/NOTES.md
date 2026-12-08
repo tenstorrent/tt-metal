@@ -56,29 +56,29 @@ pre-check, so no smoke clip exists.
 - The twins' tree 74d30a3909cd and today's 9ef37adb150f differ by one commit (9ef37adb150f itself: ErosMax text jobs at
   4 forwards run all 4 at full size). The smoke request is first+last, so a difference would not come from it.
 
+## Result (run 5612, 08:30-09:00 EST 12-08): task done
+- Staging run `stage-a09u20-1208T015537` ended rc 0 at 02:45 EST 12-08. Fetched to
+  `/home/smarton/fasth3/data/exabox/stage-a09u20-1208T015537`, matched: `/home/smarton/fasth3/data/t1451/match/match.md`.
+- Both smoke clips equal their blx04 twins (job 454) byte for byte: 243 frames each, PSNR inf, largest difference 0;
+  crc32, latent, noise and request sums equal; raw clip sha256 `01dc79d6e159...` (f4-eu) and `6dc2bc1f4069...`
+  (f3r1-2e) on both boxes (checked again with `fasth3-cpu sha256sum`). Rows the same on both boxes:
+  f4-eu fur detail 0:0.91 8:0.93 24:1.26 120:1.23, luma 0:-6.4 8:-7.8 24:-8.1 120:-7.3, fur flicker 1.06, sign text
+  0.55, leaves 0.40; f3r1-2e fur detail 0:0.86 8:1.04 24:1.73 120:1.75, luma 0:-6.2 8:-6.8 24:-7.2 120:-5.6, fur
+  flicker 1.17, sign text 0.46, leaves 0.39. Crop sheet `crop-fur-srv-ex4fl-10-f3r1-2e-s44.jpg` looked at: no difference.
+- Chips on bh-glx-110-a09u20: 32 read before and after jobs 263449 and 263726 (`aiclk-<job>.txt`); node ALLOCATED to
+  another user at 08:40 EST, the cluster's health check 263807 COMPLETED after our jobs.
+- Node cleared: `/data/smarton/fasth3/nodes/bh-glx-110-a09u20.ok` written 13:44:45Z (08:44 EST 12-08) with its line
+  in `alloc.log`; `submit.sh nodes` lists it usable. Ledger #8179 (the .ok), #8180 (folder now 119G), #7943 and #8078
+  (folder, tree, run folders; they end 12-10 EST: extend them while device tasks use the lane).
+- Notes posted: `ROWS lane exabox smoke` (2 parts), `ROWS lane exabox ready` (3 parts: submit line, where clips land
+  and how they come back, limits), the Slurm job record; `ttp obligation receipt o569` filed.
+- Submit line for device tasks: the call in `tmp/callW.sh` plus `--env T1451X_PLAN=<plan ids>`; another commit or
+  model: own worktree and a job script on the pattern of `exa-smoke1451.sh`.
+- Warm on exabox: tree `t1451` built (ltx-rt 9ef37adb150f), kernels 3.4 G, converted ErosMax v1.0 leaves 92 G.
+  Cold: HyperFlow Flash leaves (weights are there), and kernels of any new tree name.
+
 ## Next
-- Wait: `tt-project/t1451/probe1451.sh` (255 while the tunnel is down, 1 while the staging run goes on, 0 once it has
-  ended). on_pass_cmd `tt-project/t1451/onpass1451.sh`: fetch to `/home/smarton/fasth3/data/exabox/<run>` (log
-  `/home/smarton/fasth3/data/t1451/probe/fetch.log`), then the match. It writes no hand-off, so the task wakes either
-  way; its last lines say what is left. The hand-off names a `then` stage (`probe-match1451.sh`, commit
-  09fb3a06a8fc: passes once `match/match.md` exists), which the harness needs for an on-pass command that writes
-  no hand-off (run 5388 was sent back without one). Fetch cut by the 600 s cap: run it again detached,
-  `ONPASS_BUDGET=1500 ttp detach --idle-ok "waits on the exabox tunnel" fetch1451 -- tt-project/t1451/onpass1451.sh`.
-- At the wake, first: `head -c 1500 /home/smarton/fasth3/data/t1451/match/match.md` and
-  `tail -c 1500 /home/smarton/fasth3/data/exabox/$(cat tmp/stage.run)/exa-smoke1451.log`.
-- Staging run rc 0: read the wrapper's `aiclk now` line and `aiclk-<job>.txt` (chips after) and `submit.sh nodes`
-  for the node's state (one ssh call). Healthy: write `nodes/bh-glx-110-a09u20.ok` with a line in `alloc.log`
-  (pattern: `tt-project/t800/stage.sh`), ledger entry, note. A chip that does not read after: stop, no reset, tell Quad.
-- Look at one crop sheet (`match/crop-fur-<clip>.jpg`: exabox above blx04, frames 8, 24, 120, 3x). Notes
-  `ROWS lane exabox smoke` (from `match.md`) and `ROWS lane exabox ready` (exact submit line: the call in
-  `tmp/callW.sh` with the device task's own job script and plan; where clips land: the run folder's `srv/` and
-  `parts/`; how they come back: `submit.sh fetch <run>`, then join as `match1451.sh` does; the limits: 30 min a job,
-  never 20, `--repeat 4`, one node until the coordinator adds one, picture rows only); `ttp obligation receipt o569`.
-- Frames not equal: say how far (match.md), check the records' `warnings` and `request DIFFERS` line before any
-  conclusion about the box, and say which of the two it is.
-- Staging run rc 75 after 4 jobs, 77, or another code: quote the last 20 log lines and the first error line; post the
-  load seconds by stage (`T1422 transformer weights` lines); hand back.
-- Pre-check passed, so the "pre-check without a pass" branch is closed.
+- Nothing left in this task.
 
 ## For the hand-off
 - The 333M on the login node's root: 304 MB pip cache, 22 MB `~/.local`, 7 MB `~/.tt-project`, small files of other
@@ -86,7 +86,9 @@ pre-check, so no smoke clip exists.
 - Slurm jobs of this task (cluster exabox, all CPU only, no device use): 262870 (pre-check, bh-glx-110-a09u20, queued
   15:02, ran 17:12:08 for 1 s, exit 33); 263043 (pre-check, bh-glx-120-b05u08, 16:50:41-16:50:42, failed on the chip
   read); 263087 (pre-check, bh-glx-120-b04u08, 17:21:27-17:21:38, exit 30); 263168 (pre-check again, bh-glx-110-a09u20, queued 17:55:29 PST, ended 18:25:17 PST exit 0, run stage-check-a09u20-1208T015516).
-  The staging run stage-a09u20-1208T015537 has no Slurm job until the pre-check passes: read its job ids from
-  `submit.sh status` and `tt-project/exabox/JOBS.md`.
-- du -sh at 17:26: 26G `/data/smarton/fasth3/t1451`; `/data` 80T, 69T used, 12T free.
+  Staging run stage-a09u20-1208T015537 (PST): 263225 build, CPU only, 20:39:43-20:49:59 12-07, rc 0; 263449 device,
+  21:25:30-21:54:37, rc 75 (leaves and kernels, 0 clips); 263726 device, 23:24:27-23:44:52, rc 0, 2 clips.
+  Nothing of this task is queued or running (squeue at 08:40 EST 12-08).
+- du -sh at 08:40 EST 12-08: 119G `/data/smarton/fasth3/t1451`, 3.5G `trees/t1451`, 1.5G the run folder; `/data`
+  80T, 70T used, 11T free.
 - No speed number from exabox is a result.
