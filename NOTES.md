@@ -262,3 +262,17 @@ After landing (task 1457): the lean lane's 6 notes of `runs/5353/ponytail.json` 
 - Next step if woken: read runs/5506/swap1456w.rc and postw/summary.txt (or rows.err, t1456/w1.log, the job's last 20
   log lines in /home/smarton/fasth3/data/t1456/out/flashw1/run.last.log). rc 0 and file not landed: wait again on the
   same probe. No second device job without a new order (one job only; never 1200).
+
+## Run 5664 (12-08 10:12 EST): the port is on ltx-rt; task ends done, no_push — read this first
+
+- Probe passed: runs/5506/swap1456w.rc is 0 and the Flash pipeline file is on origin/ltx-rt.
+- Landed by re-review task 1457 at 10:09 EST 12-08: 6 commits 4edcce3a91f9..74111facfc6fabe745c9a08fafa7d949bfcb45e7 on
+  e1004b93bcb6. Same patch as land head 297e7379abb5 on 9ef37adb150f (`git patch-id --stable` c09effd8c0d5 for both;
+  8 files, +880 -29). `git ls-remote origin refs/heads/ltx-rt` read 74111facfc6f at 10:15 EST. `ttp landed --task 1456`:
+  on origin/ltx-rt.
+- Swap job 004 (blx04 broker, 02:31-02:41 EST 12-08, exit 0, 1 passed in 244.83 s): H1 = H0 and F2 = F1 bit-identical
+  (0 of 243 frames differ, latents identical), all four equal to job 984 of task 1463. Rows:
+  /home/smarton/fasth3/data/t1456/postw/summary.txt. Note 'ROWS flash land-head fix' sent in 2 parts (postw/sent.ok).
+- Not done here on purpose: no push, no review round, no `ttp task superseded` (the landing is already recorded), no
+  landed note or note to sulphur (task 1457's tt-project/t1457/after-push.sh sends each once).
+- Nothing is left for this task. Data kept: /home/smarton/fasth3/data/t1456 (450 MB: clips, rows, tree copy).
