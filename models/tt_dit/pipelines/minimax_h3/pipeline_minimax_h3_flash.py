@@ -41,7 +41,9 @@ _ENDPOINT_PREFIX = "endpoint_time_embedder."
 _TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
 _BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
 # What `adopt` overwrites on a built pipeline, and what `_load_flash` adds to one: `release` undoes both.
-_ADOPT_SAVES = "video_shift audio_shift transformer_file transformer_layout _adaln_t_table _pdd _pdd_active".split()
+_ADOPT_SAVES = (
+    "video_shift audio_shift transformer_file transformer_layout _adaln_t_table _pdd _pdd_active bucket_ladder".split()
+)
 _FLASH_STATE = "flash_subfolder flash_dir flash_layout _flash_config _flash_digest _flash_time_embedding".split()
 
 
@@ -228,6 +230,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         # Flash builds from its folder: a single-file model's file, time table and step heads do not carry over.
         pipeline.transformer_file, pipeline.transformer_layout = None, "diffusers"
         pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
+        # Flash's ladder has its table-floor rungs: without one served there, none of its requests reads the floor.
+        pipeline.bucket_ladder = pipeline._ladder_with_floor_rungs(pipeline.bucket_ladder)
 
     def _table_floor_rungs(self) -> tuple[int, ...]:
         if os.environ.get(TABLE_FLOOR_FLAG) == "0":

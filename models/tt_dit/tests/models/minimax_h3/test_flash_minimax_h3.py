@@ -214,7 +214,8 @@ def _toy_flash_folder(root, seed=0):
 def _built_base_pipeline():
     """A built pipeline as a server's hot swap sees it: no mesh-bound constructor, another model's shifts."""
     pipeline = object.__new__(MiniMaxH3Pipeline)
-    pipeline.task = "t2va"
+    pipeline.task, pipeline.tp_factor, pipeline.sp_factor = "t2va", 4, 8
+    pipeline.bucket_ladder, pipeline._force_bucket = pm.MINIMAX_H3_BUCKET_LADDER_4X8, None
     pipeline.transformer_file, pipeline.transformer_layout = None, "diffusers"
     pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
     pipeline.weights_dir, pipeline.transformer_subfolder = Path("base-weights"), "transformer"
@@ -223,20 +224,22 @@ def _built_base_pipeline():
     return pipeline
 
 
-def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path):
+def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path, monkeypatch):
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
     pipeline = _built_base_pipeline()
     before = dict(vars(pipeline))
-    assert pipeline._lowres_weights() is None
+    assert pipeline._lowres_weights() is None and pipeline._select_bucket(77824) == 82688
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
 
     assert type(pipeline) is MiniMaxH3FlashPipeline
     assert (pipeline.video_shift, pipeline.audio_shift) == (VIDEO_SHIFT, AUDIO_SHIFT)
+    assert pipeline._select_bucket(77824) == 77824, "Flash's table-floor rung is served"
     # Its own name in the per-weights default tables: none of the plain model's rows apply to Flash.
     assert pipeline._lowres_weights() == pipeline._flash_digest != None  # noqa: E711
 
     MiniMaxH3FlashPipeline.release(pipeline)
     assert type(pipeline) is MiniMaxH3Pipeline
-    assert vars(pipeline) == before, "the shifts, file and layout it had, and no Flash state"
+    assert vars(pipeline) == before, "the shifts, file, layout and ladder it had, and no Flash state"
     assert pipeline._lowres_weights() is None
     # The base's rows again: the two times as they are, for the device to embed.
     rows, endpoint_rows = pipeline._timestep_rows(torch.tensor([0.5, 0.25]), torch.tensor([0.25, 0.0]))
@@ -386,3 +389,33 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
     monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
     built = cls._build_transformer(pipeline)
     assert built["agmm_table_floor_rows"] == frozenset(rung // mesh[1] for rung in rungs)
+
+
+@pytest.mark.parametrize(
+    ("cls", "flag", "added"),
+    [
+        (MiniMaxH3FlashPipeline, None, (77824,)),
+        (MiniMaxH3FlashPipeline, "0", ()),
+        # Every other model keeps the very tuple it was given, whatever the flag says.
+        (MiniMaxH3Pipeline, None, ()),
+        (MiniMaxH3Pipeline, "1", ()),
+    ],
+)
+def test_a_ladder_gains_the_table_floor_rungs_it_lacks_and_is_itself_without_any(monkeypatch, cls, flag, added):
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    if flag is not None:
+        monkeypatch.setenv(TABLE_FLOOR_FLAG, flag)
+    pipeline = _built_base_pipeline()
+    pipeline.__class__ = cls
+    served = pipeline.bucket_ladder
+    pipeline.bucket_ladder = ladder = pipeline._ladder_with_floor_rungs(served)
+    if not added:
+        assert ladder is served
+        return
+    assert ladder == tuple(sorted(served + added)) and len(ladder) == len(served) + len(added)
+    tokens = (76800, 76801, 77824, 77825, 82688)
+    assert [pipeline._select_bucket(n) for n in tokens] == [76800, 77824, 77824, 82688, 82688]
+    # Nothing to add: the rung is there already, or it is not under the top rung (the admission cap stays).
+    assert pipeline._ladder_with_floor_rungs(ladder) is ladder
+    short = tuple(rung for rung in served if rung < 77824)
+    assert pipeline._ladder_with_floor_rungs(short) is short
