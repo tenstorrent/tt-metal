@@ -43,11 +43,12 @@ PY
   same=1; git -C $P diff --quiet $TEST $sha -- "${PROD[@]}" || same=0
   if [ $same = 1 ]; then tested="product code equal to the device-tested head ${TEST:0:12}"
   else tested="product code differs from the device-tested head ${TEST:0:12} (another landing went in under it): a 600 s blx04 job on the landed commit is owed before sulphur is told"; fi
+  VBL=$(cat $D/vb-$st.txt 2>/dev/null); [ -n "$VBL" ] || VBL="VBench owed"
   if [ ! -e $S/landed-$st.noted ]; then
     if [ $st = 10s ]; then
-      text="landed: $sha Flash 10 s first + last cell: its own ladder rung 77824 with the matmul block-table floor on (15.16 s a call against 16.51 s on blx04, 3 seeds; author's table 15.22 s); off key MINIMAX_H3_AGMM_TABLE_FLOOR=0; $tested; $SKIPLINE; the gap table has no Flash row, so no gap row: $URL/$sha"
+      text="landed: $sha Flash 10 s first + last cell: its own ladder rung 77824 with the matmul block-table floor on (15.16 s a call against 16.51 s on blx04, 3 seeds; author's table 15.22 s); $VBL; off key MINIMAX_H3_AGMM_TABLE_FLOOR=0; $tested; $SKIPLINE; the gap table has no Flash row, so no gap row: $URL/$sha"
     else
-      text="landed: $sha Flash 15 s first + last cell: rung 113664 (29.18 s a clip against 29.79 s on blx04, 3 seeds, 0.61 s; author's table 27.77 s); taken by the coordinator's word with one miss told: luma at frame 120 +1.80 grey levels against a dense spread of 0.63; held frames and fur at frame 120 inside the spread; background kept 0.758 / 0.759 / 0.759 both sides; VBench owed; off key MINIMAX_H3_AGMM_TABLE_FLOOR=0; $tested; $SKIPLINE: $URL/$sha"
+      text="landed: $sha Flash 15 s first + last cell: rung 113664 (29.18 s a clip against 29.79 s on blx04, 3 seeds, 0.61 s; author's table 27.77 s); taken by the coordinator's word with one miss told: luma at frame 120 +1.80 grey levels against a dense spread of 0.63; held frames and fur at frame 120 inside the spread; background kept 0.758 / 0.759 / 0.759 both sides; $VBL; off key MINIMAX_H3_AGMM_TABLE_FLOOR=0; $tested; $SKIPLINE: $URL/$sha"
     fi
     $TTP note "$text" || { echo "the landed note was refused"; exit 4; }
     touch $S/landed-$st.noted
@@ -67,7 +68,7 @@ PY
     echo $sha > $S/landed-10s.sha.new && mv $S/landed-10s.sha.new $S/landed-10s.sha
     echo "the 10 s cell is landed ($sha) and told: a worker run runs land1488.sh for the 15 s cell"; exit 10
   fi
-  $TTP obligation --task 1488 receipt o569 "Flash table-floor cells on ltx-rt: 10 s first + last $URL/$(cat $S/landed-10s.sha) (15.16 s against the author's 15.22 s) and 15 s first + last $URL/$sha (29.18 s against the author's 27.77 s, 1.41 s open, luma miss told); sulphur told of each; VBench rows owed" \
+  $TTP obligation --task 1488 receipt o569 "Flash table-floor cells on ltx-rt: 10 s first + last $URL/$(cat $S/landed-10s.sha) (15.16 s against the author's 15.22 s) and 15 s first + last $URL/$sha (29.18 s against the author's 27.77 s, 1.41 s open, luma miss told); sulphur told of each; $(cat $D/vb-receipt.txt 2>/dev/null || echo 'VBench rows owed')" \
       || echo "obligation receipt was refused (not fatal)"
   echo $sha > $S/landed-15s.sha.new && mv $S/landed-15s.sha.new $S/landed-15s.sha
 fi
@@ -77,12 +78,13 @@ s10, s15 = os.environ["S10"], os.environ["S15"]
 url = "https://github.com/tenstorrent/tt-metal/commit/"
 vb_owed = not os.path.exists("/home/smarton/fasth3/data/t1488/READVB")
 d = "/home/smarton/fasth3/tt-metal/tt-project/t1488"
+vbmsg = open(d + "/vb-msg.txt").read().strip() + " " if os.path.exists(d + "/vb-msg.txt") and not vb_owed else ""
 msg = (f"Both Flash first + last cells are on ltx-rt, each as its own landing, and sulphur is told of each. "
        f"10 s: {url}{s10}, 15.16 s a call against 16.51 s on blx04 (the author's table says 15.22 s). "
        f"15 s: {url}{s15}, 29.18 s a clip against 29.79 s (the author's table says 27.77 s, so 1.41 s is still open); "
        "it went on with one missed line told: luma at frame 120 reads +1.80 grey levels where two dense arms differ "
        "by 0.63. Off key for both: MINIMAX_H3_AGMM_TABLE_FLOOR=0. "
-       + ("VBench rows for both cells are still owed: no scoring host has answered. " if vb_owed else "")
+       + ("VBench rows for both cells are still owed: no scoring host has answered. " if vb_owed else vbmsg)
        + "Against the 10 s clip targets the Flash call is about 7.2 s over 8.0 s and 11.5 s over 3.7 s; the open cut "
        "is the attention share that task #1491 is splitting.")
 check = ("after1488.sh checked for each cell: the push record says pushed to origin/ltx-rt, product code under the "
@@ -109,7 +111,7 @@ r = {"status": "done", "outcome": "landed", "no_push": "both cells reached ltx-r
                  "29.79 s; author's table 27.77 s; luma at frame 120 +1.80 grey levels against a dense spread of "
                  "0.63, told). Product code under each landed commit equals its device-tested head. A landed note "
                  "and a note to sulphur went out for each; obligation o569 has its receipt. "
-                 + ("VBench rows are still owed (no scoring host answered): a follow-up." if vb_owed else "")),
+                 + ("VBench rows are still owed (no scoring host answered): a follow-up." if vb_owed else vbmsg.strip())),
      "message": msg, "self_check": check,
      "artifacts": [url + s10, url + s15, d + "/sulphur-10s.txt", d + "/sulphur-15s.txt"],
      "metrics": {"flash_10s_fl_s": 15.16, "flash_10s_fl_base_s": 16.51, "flash_15s_fl_s": 29.18,
