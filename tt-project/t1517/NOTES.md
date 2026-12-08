@@ -194,7 +194,7 @@
 4. Hand off `done`: result.json with `message` (the chat answer), the four cells, `no_push`, the follow-ups (a whole bf16
    CPU clip of seed 42 with the authors' code on a Beanfield host; the bisect if needed). No speed number.
 
-## State at 13:48 EST (run 5761 waits on device job 3, the last)
+## State at 13:41 EST (run 5761 ends `waiting` on device job 3, the last)
 
 Read of job 2 (blx04 broker job 185, 13:12-13:24 EST, exit 0, label flasho1517h4all, latent sha 7435d23f8eab9b13):
 - HiFi4 + approx off on all 600 transformer compute configs: forward-0 velocity rel 10.51 % against the float32 reference
