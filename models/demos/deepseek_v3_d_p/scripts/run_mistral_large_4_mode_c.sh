@@ -31,6 +31,9 @@ GENERATE="${MODE_C_GENERATE:-0}"
 HIDDEN_DIR=""
 if [ "${GENERATE}" != 0 ]; then
   HIDDEN_DIR="${OUT}/last_hidden"
+  # Emptied first: the client waits for forward_<k>.pt, so a file left by an earlier run in this out dir would be
+  # read as this run's hidden row.
+  rm -rf "${HIDDEN_DIR}"
   mkdir -p "${HIDDEN_DIR}"
 fi
 mkdir -p "${OUT}/ranks" "${OUT}/ttrun-cwd"
