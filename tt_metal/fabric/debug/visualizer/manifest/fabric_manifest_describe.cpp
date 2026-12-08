@@ -27,6 +27,7 @@
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/packet_header_types.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_build_identity.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_time.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/llrt/hal.hpp"
@@ -73,7 +74,7 @@ L1At<T> describe_hal_l1_area(const tt::tt_metal::Hal& hal, HalL1MemAddrType area
     TT_FATAL(
         area_size >= sizeof(T) && area_size % sizeof(T) == 0,
         "Fabric manifest: the HAL's {} area is {} bytes, which is not a whole number of its {}-byte {}",
-        lower_enum_name(area_id),
+        visualizer::lower_enum_name(area_id),
         area_size,
         sizeof(T),
         get_manifest_type_name<T>());
@@ -147,16 +148,17 @@ CoreRegisters describe_core_registers(const tt::tt_metal::Hal& hal) {
     TT_FATAL(
         out.soft_reset.address != 0 && out.wall_clock_low.address != 0 && out.wall_clock_high.address != 0,
         "Fabric manifest: the HAL gives no soft reset or wall clock address on {}",
-        lower_enum_name(arch));
+        visualizer::lower_enum_name(arch));
     const auto umd_arch = tt::umd::ArchitectureImplementation::create(arch);
-    TT_FATAL(umd_arch != nullptr, "Fabric manifest: UMD has no soft reset bits for {}", lower_enum_name(arch));
+    TT_FATAL(
+        umd_arch != nullptr, "Fabric manifest: UMD has no soft reset bits for {}", visualizer::lower_enum_name(arch));
     constexpr std::array k_eriscs = {tt::umd::RiscType::ERISC0, tt::umd::RiscType::ERISC1};
     const uint32_t num_eriscs = hal.get_num_physical_risc_processors(HalProgrammableCoreType::ACTIVE_ETH);
     TT_FATAL(
         num_eriscs > 0 && num_eriscs <= k_eriscs.size(),
         "Fabric manifest: the HAL gives {} ERISCs on {}, but the manifest has soft reset bits for 1 to {}",
         num_eriscs,
-        lower_enum_name(arch),
+        visualizer::lower_enum_name(arch),
         k_eriscs.size());
     out.soft_reset.reset_masks.reserve(num_eriscs);
     for (uint32_t erisc = 0; erisc < num_eriscs; ++erisc) {

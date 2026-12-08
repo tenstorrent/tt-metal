@@ -15,6 +15,7 @@
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_time.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
@@ -52,7 +53,6 @@ namespace {
 
 using json = nlohmann::ordered_json;
 
-using manifest::lower_enum_name;
 using manifest::to_manifest_json;
 
 // ============ Vocabulary ============
@@ -63,7 +63,7 @@ template <typename E>
 json make_label_names_json(std::type_identity<E>) {
     json out = json::array();
     for (const auto value : enchantum::values<E>) {
-        out.push_back(lower_enum_name(value));
+        out.push_back(visualizer::lower_enum_name(value));
     }
     return out;
 }
@@ -89,9 +89,9 @@ json make_vocabulary_json() {
 json make_field_categories_json() {
     json out = json::object();
     manifest::for_each_source_table([&]<typename Fields>(std::type_identity<Fields>) {
-        json& members = out[lower_enum_name(manifest::SourceTable<Fields>::owner)] = json::object();
+        json& members = out[visualizer::lower_enum_name(manifest::SourceTable<Fields>::owner)] = json::object();
         for (const manifest::MemberSource& source : manifest::SourceTable<Fields>::sources) {
-            members[std::string(source.member.value)] = lower_enum_name(source.category.value);
+            members[std::string(source.member.value)] = visualizer::lower_enum_name(source.category.value);
         }
     });
     return out;

@@ -25,6 +25,7 @@
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/reflection.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
@@ -136,7 +137,7 @@ void check_list_sizes(const T& value, const RouterListSizes& sizes, const std::s
         }
     } else if constexpr (is_by_enum_v<T>) {
         check_each(value.entries, [](size_t index) {
-            return lower_enum_name(enchantum::values<typename T::enum_type>[index]);
+            return visualizer::lower_enum_name(enchantum::values<typename T::enum_type>[index]);
         });
     } else if constexpr (ttsl::is_specialization_v<T, std::optional>) {
         if (value.has_value()) {
@@ -146,14 +147,12 @@ void check_list_sizes(const T& value, const RouterListSizes& sizes, const std::s
         check_each(value, [](size_t index) { return std::to_string(index); });
     } else if constexpr (ttsl::is_specialization_v<T, std::variant>) {
         std::visit([&](const auto& alternative) { check_list_sizes(alternative, sizes, path, violations); }, value);
-    } else if constexpr (
-        detail::has_manifest_serializer<T> || detail::is_text<T> || detail::is_integer<T> || std::is_enum_v<T> ||
-        std::is_empty_v<T>) {
+    } else if constexpr (detail::is_written_whole<T> || std::is_empty_v<T>) {
         // A leaf: it holds no list.
     } else if constexpr (ttsl::concepts::Reflectable<T>) {
         reflect::for_each(
             [&](auto index) {
-                if constexpr (!detail::is_key_v<visualizer::member_type_t<index, T>>) {
+                if constexpr (!detail::is_written_by_list_v<visualizer::member_type_t<index, T>>) {
                     check_list_sizes(
                         reflect::get<index>(value),
                         sizes,
@@ -243,9 +242,11 @@ void check_live_downstreams(const Router& router, const std::string& path, Viola
     for (const DownstreamArrayVc vc : enchantum::values<DownstreamArrayVc>) {
         const auto& directions = router.live_downstreams->get(vc);
         for (size_t index = 0; index < directions.size(); ++index) {
-            const std::string direction_path = fmt::format("{}/{}/{}", live_path, lower_enum_name(vc), index);
+            const std::string direction_path =
+                fmt::format("{}/{}/{}", live_path, visualizer::lower_enum_name(vc), index);
             if (directions[index] >= eth_chan_directions::COUNT) {
-                violations.add(direction_path, "is {}, which is not a direction", lower_enum_name(directions[index]));
+                violations.add(
+                    direction_path, "is {}, which is not a direction", visualizer::lower_enum_name(directions[index]));
             } else if (index > 0 && directions[index] <= directions[index - 1]) {
                 violations.add(direction_path, "is out of order: directions rise in enum order, each once");
             }
@@ -308,7 +309,7 @@ void check_router_facings(FabricNodeId node, const LocalChip& chip, Violations& 
             violations.add(
                 fmt::format("{}/fields/{}/my_direction", router_node_pointer(ref), erisc_key(0)),
                 "is {}, as {}'s is: two routers on routing plane {} face the same way",
-                lower_enum_name(facing),
+                visualizer::lower_enum_name(facing),
                 router_path(first->second),
                 ref.key.routing_plane);
         }
@@ -358,7 +359,8 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
     }
     for (const CreditCounterArray array : enchantum::values<CreditCounterArray>) {
         const content::L1& counters = router.credit_counters.get(array);
-        const std::string counters_path = fmt::format("{}/credit_counters/{}", path, lower_enum_name(array));
+        const std::string counters_path =
+            fmt::format("{}/credit_counters/{}", path, visualizer::lower_enum_name(array));
         check_l1(counters, counters_path, violations);
         if (credit_counter_indexed_by(array) == CreditCounterIndexedBy::OWN_SENDER_CHANNEL &&
             counters.num_elements < num_sender_channels) {

@@ -23,6 +23,7 @@
 #include <tt_stl/concepts.hpp>
 #include <tt_stl/reflection.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_build_identity.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
@@ -55,10 +56,11 @@
 //      producer is variant<Worker, TensixMux, SiblingRouter>, not variant<Worker, TensixMux, RouterRef>:
 //      RouterRef as the alternative:       "producer": "M0/C7/E0"     (a name, or a path? the reader can't tell)
 //      SiblingRouter{RouterRef router;}: "producer": {"kind": "sibling_router", "router": "M0/C7/E0"} (sibling_router)
-//   7. Any other struct: an object of its members by name, in declaration order. A struct with a Key member is
-//      written only as an element of a KeyedList, whose serializer writes the Key as the element's key and leaves it
-//      out of the members. For example, a local chip's routers are a KeyedList<Router>, each keyed by its
-//      Key<RouterKey>: {"E0": {...E0's other members}, "W0": {...}}.
+//   7. Any other struct: an object of its members by name, in declaration order. A member the list the struct is an
+//      element of writes (is_written_by_list_v) is left out, and such a struct is written only as that list's element.
+//      The manifest's one such member is a Key: a KeyedList's serializer writes it as the element's key. For example,
+//      a local chip's routers are a KeyedList<Router>, each keyed by its Key<RouterKey>:
+//      {"E0": {...E0's other members}, "W0": {...}}.
 //   8. Anything else doesn't compile.
 //
 // from_manifest_json<T> reads back what to_manifest_json<T> writes, by the same rules, through the strict JSON reader
@@ -77,6 +79,8 @@ struct ManifestSerializer;
 
 template <typename T>
 ManifestJson to_manifest_json(const T& value);
+
+// ============ Writing ============
 
 namespace detail {
 
@@ -104,42 +108,39 @@ consteval bool has_member_named(std::string_view name) {
     }(name, std::make_index_sequence<reflect::size<T>()>{});
 }
 
+// Whether a member of type T is left out of its struct's object because the list the struct is an element of writes
+// it, as a KeyedList writes each element's Key as the element's key. False unless a list's serializer sets it for the
+// type, as KeyedList's does for Key (below).
 template <typename T>
-inline constexpr bool is_key_v = ttsl::is_specialization_v<T, Key>;
+inline constexpr bool is_written_by_list_v = false;
 
-// How many of T's members are a Key.
-template <typename T>
-consteval std::size_t count_key_members() {
-    return []<std::size_t... Index>(std::index_sequence<Index...>) {
-        return (std::size_t{0} + ... + (is_key_v<visualizer::member_type_t<Index, T>> ? 1 : 0));
-    }(std::make_index_sequence<reflect::size<T>()>{});
-}
-
-// The index of T's one Key member.
-template <typename T>
-consteval std::size_t key_member_index() {
-    static_assert(count_key_members<T>() == 1, "A KeyedList's element has exactly one Key member");
-    return []<std::size_t... Index>(std::index_sequence<Index...>) {
-        std::size_t found = 0;
-        ((is_key_v<visualizer::member_type_t<Index, T>> ? (found = Index) : 0), ...);
-        return found;
-    }(std::make_index_sequence<reflect::size<T>()>{});
-}
-
-// Rule 7 (any other struct): an object of the struct's members by name, in declaration order. A Key member is left
-// out: the KeyedList the struct is an element of writes it as the element's key.
+// Whether rule 7 writes a member of type Member in its struct's object.
 template <typename Member>
-struct IsNotKey : std::bool_constant<!is_key_v<Member>> {};
+struct IsWrittenInItsStruct : std::bool_constant<!is_written_by_list_v<Member>> {};
 
+// How many of T's members the list T is an element of writes.
+template <typename T>
+consteval std::size_t count_members_written_by_list() {
+    return []<std::size_t... Index>(std::index_sequence<Index...>) {
+        return (std::size_t{0} + ... + (is_written_by_list_v<visualizer::member_type_t<Index, T>> ? 1 : 0));
+    }(std::make_index_sequence<reflect::size<T>()>{});
+}
+
+// A struct with a member the list it's an element of writes, which only that list writes and reads.
+template <typename T>
+concept has_member_written_by_list = ttsl::concepts::Reflectable<T> && count_members_written_by_list<T>() > 0;
+
+// A value rules 1 to 3 write whole: it has no members or elements of its own to walk.
+template <typename T>
+concept is_written_whole = has_manifest_serializer<T> || is_text<T> || is_integer<T> || std::is_enum_v<T>;
+
+// Rule 7 (any other struct): an object of the struct's members by name, in declaration order, leaving out a member
+// the list the struct is an element of writes.
 template <typename T>
 ManifestJson write_struct_members(const T& value) {
-    return visualizer::make_struct_members_json<IsNotKey>(
+    return visualizer::make_struct_members_json<IsWrittenInItsStruct>(
         value, [](const auto& member) { return to_manifest_json(member); });
 }
-
-// A struct with a Key member, which only its KeyedList writes and reads.
-template <typename T>
-concept has_key_member = ttsl::concepts::Reflectable<T> && count_key_members<T>() > 0;
 
 // Rule 6 (a variant): writes the alternative the variant holds, by the first of 6a to 6d that fits it.
 template <typename Variant>
@@ -152,22 +153,21 @@ ManifestJson write_variant(const Variant& value) {
                 return to_manifest_json(alternative);
             } else if constexpr (std::is_enum_v<Alternative>) {
                 // 6b (an enum): the enumerator's name.
-                return lower_enum_name(alternative);
+                return visualizer::lower_enum_name(alternative);
             } else if constexpr (std::is_empty_v<Alternative>) {
                 // 6c (an empty struct): its kind_name.
-                return kind_name<Alternative>();
+                return visualizer::kind_name<Alternative>();
             } else {
                 // 6d (another struct): {"kind": kind_name, ...members}.
                 static_assert(
-                    !has_key_member<Alternative>,
-                    "A variant alternative can't have a Key member: only a KeyedList writes a Key, as the element's "
-                    "key");
+                    !has_member_written_by_list<Alternative>,
+                    "A variant alternative can't have a member a list writes, such as a Key: only the list writes it");
                 static_assert(
                     !has_member_named<Alternative>("kind"),
                     "A variant alternative written as {\"kind\": ..., ...members} can't have a member named kind: "
                     "rename the member");
                 ManifestJson out;
-                out["kind"] = kind_name<Alternative>();
+                out["kind"] = visualizer::kind_name<Alternative>();
                 out.update(write_struct_members(alternative));
                 return out;
             }
@@ -188,7 +188,7 @@ ManifestJson to_manifest_json(const T& value) {
     } else if constexpr (detail::is_integer<Value>) {
         return ManifestJson(value);
     } else if constexpr (std::is_enum_v<Value>) {
-        return lower_enum_name(value);
+        return visualizer::lower_enum_name(value);
     } else if constexpr (ttsl::is_specialization_v<Value, std::optional>) {
         return value.has_value() ? to_manifest_json(*value) : ManifestJson(nullptr);
     } else if constexpr (ttsl::is_specialization_v<Value, std::vector> || visualizer::is_std_array_v<Value>) {
@@ -198,9 +198,9 @@ ManifestJson to_manifest_json(const T& value) {
         return detail::write_variant(value);
     } else if constexpr (ttsl::concepts::Reflectable<Value>) {
         static_assert(
-            !detail::has_key_member<Value>,
-            "A struct with a Key member is written only as an element of a KeyedList, which writes the Key as the "
-            "element's key: hold it in a KeyedList");
+            !detail::has_member_written_by_list<Value>,
+            "A struct with a member a list writes, such as a Key, is written only as an element of that list: hold it "
+            "in the list, such as a KeyedList");
         return detail::write_struct_members(value);
     } else {
         static_assert(
@@ -217,7 +217,8 @@ template <typename T>
 T from_manifest_json(const visualizer::JsonValueReader& value);
 
 // Takes T's members out of `object`, which may hold other keys. T is a struct, read by rule 7, or a variant of
-// structs, read by rule 6d. A Key member is left as it is: the KeyedList the struct is an element of reads it.
+// structs, read by rule 6d. A member the list the struct is an element of writes, such as a Key, is left as it is: the
+// list reads it.
 template <typename T>
 T take_manifest_members(visualizer::JsonObjectReader& object);
 
@@ -233,7 +234,7 @@ concept has_manifest_reader = requires(const visualizer::JsonValueReader& value)
 template <typename E>
 E read_enum(const visualizer::JsonValueReader& value) {
     const std::string name = value.read<std::string>();
-    const std::optional<E> parsed = parse_lower_enum_name<E>(name);
+    const std::optional<E> parsed = visualizer::parse_lower_enum_name<E>(name);
     if (!parsed.has_value()) {
         value.fail("is \"{}\", which names no {}", name, enchantum::type_name<E>);
     }
@@ -261,12 +262,12 @@ std::variant<Alternatives...> read_named_alternative(const visualizer::JsonValue
     size_t num_found = 0;
     const auto try_alternative = [&]<typename Alternative>(std::type_identity<Alternative>) {
         if constexpr (std::is_enum_v<Alternative>) {
-            if (const auto enumerator = parse_lower_enum_name<Alternative>(name)) {
+            if (const auto enumerator = visualizer::parse_lower_enum_name<Alternative>(name)) {
                 found.emplace(std::in_place_type<Alternative>, *enumerator);
                 ++num_found;
             }
         } else if constexpr (std::is_empty_v<Alternative>) {
-            if (name == kind_name<Alternative>()) {
+            if (name == visualizer::kind_name<Alternative>()) {
                 found.emplace(std::in_place_type<Alternative>);
                 ++num_found;
             }
@@ -292,7 +293,7 @@ std::variant<Alternatives...> take_struct_alternative(
     std::optional<Variant> found;
     const auto try_alternative = [&]<typename Alternative>(std::type_identity<Alternative>) {
         if constexpr (!is_named_alternative<Alternative>) {
-            if (!found.has_value() && kind_text == kind_name<Alternative>()) {
+            if (!found.has_value() && kind_text == visualizer::kind_name<Alternative>()) {
                 found.emplace(std::in_place_type<Alternative>, take_manifest_members<Alternative>(object));
             }
         }
@@ -340,7 +341,7 @@ T take_manifest_members(visualizer::JsonObjectReader& object) {
         reflect::for_each(
             [&](auto index) {
                 using Member = visualizer::member_type_t<index, T>;
-                if constexpr (!detail::is_key_v<Member>) {
+                if constexpr (!detail::is_written_by_list_v<Member>) {
                     reflect::get<index>(out) =
                         from_manifest_json<Member>(object.take(reflect::member_name<index>(out)));
                 }
@@ -395,9 +396,9 @@ T from_manifest_json(const visualizer::JsonValueReader& value) {
         return detail::read_variant(value, std::type_identity<T>{});
     } else if constexpr (ttsl::concepts::Reflectable<T>) {
         static_assert(
-            !detail::has_key_member<T>,
-            "A struct with a Key member is read only as an element of a KeyedList, which reads the Key from the "
-            "element's key: hold it in a KeyedList");
+            !detail::has_member_written_by_list<T>,
+            "A struct with a member a list writes, such as a Key, is read only as an element of that list: hold it in "
+            "the list, such as a KeyedList");
         return value.read_object([](visualizer::JsonObjectReader& object) { return take_manifest_members<T>(object); });
     } else {
         static_assert(
@@ -408,7 +409,10 @@ T from_manifest_json(const visualizer::JsonValueReader& value) {
     }
 }
 
-// ============ Serializers ============
+// ============ The manifest's serializers ============
+//
+// The rules above name no manifest type. Below are the manifest's own types: its wrappers, the Key a KeyedList writes,
+// and the types written as a path or a hex string.
 
 // {"<lower_enum_name>": T, ...}, every enumerator in E's order.
 template <typename E, typename T>
@@ -416,7 +420,7 @@ struct ManifestSerializer<ByEnum<E, T>> {
     static ManifestJson to_json(const ByEnum<E, T>& by_enum) {
         ManifestJson out = ManifestJson::object();
         for (const E key : enchantum::values<E>) {
-            out[lower_enum_name(key)] = to_manifest_json(by_enum.get(key));
+            out[visualizer::lower_enum_name(key)] = to_manifest_json(by_enum.get(key));
         }
         return out;
     }
@@ -425,7 +429,7 @@ struct ManifestSerializer<ByEnum<E, T>> {
         return value.read_object([](visualizer::JsonObjectReader& object) {
             ByEnum<E, T> out;
             for (const E key : enchantum::values<E>) {
-                out.get(key) = from_manifest_json<T>(object.take(lower_enum_name(key)));
+                out.get(key) = from_manifest_json<T>(object.take(visualizer::lower_enum_name(key)));
             }
             return out;
         });
@@ -475,6 +479,28 @@ struct ManifestSerializer<ByVc<T>> : detail::IndexKeyedSerializer<ByVc<T>, vc_ke
 // {"ch0": T, "ch1": T, ...}, in channel order, and read in that order.
 template <typename T>
 struct ManifestSerializer<ByChannel<T>> : detail::IndexKeyedSerializer<ByChannel<T>, channel_key> {};
+
+namespace detail {
+
+// A KeyedList writes each element's Key as the element's key, so the element's object leaves it out.
+template <typename T>
+inline constexpr bool is_written_by_list_v<Key<T>> = true;
+
+template <typename T>
+inline constexpr bool is_key_v = ttsl::is_specialization_v<T, Key>;
+
+// The index of T's one Key member.
+template <typename T>
+consteval std::size_t key_member_index() {
+    static_assert(count_members_written_by_list<T>() == 1, "A KeyedList's element has exactly one Key member");
+    return []<std::size_t... Index>(std::index_sequence<Index...>) {
+        std::size_t found = 0;
+        ((is_key_v<visualizer::member_type_t<Index, T>> ? (found = Index) : 0), ...);
+        return found;
+    }(std::make_index_sequence<reflect::size<T>()>{});
+}
+
+}  // namespace detail
 
 // How a KeyedList of Elements spells their keys: `to_text` writes one, and `parse` reads it back, throwing on text the
 // writer wouldn't write. A Key<std::string> is its own text. An element keyed by anything else specializes this.

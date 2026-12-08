@@ -37,6 +37,7 @@
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_router_builder.hpp"
 #include "tt_metal/fabric/packet_header_types.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
@@ -386,7 +387,7 @@ uint32_t get_assigned_stream_id(
                 }
                 TT_THROW(
                     "Fabric manifest: no source table describes a {} stream register",
-                    manifest::lower_enum_name(stream_role));
+                    visualizer::lower_enum_name(stream_role));
             },
             [](manifest::ScratchRole scratch_role) { return manifest::get_scratch_stream_id(scratch_role); },
         },
@@ -425,7 +426,7 @@ manifest::content::StreamReg describe_stream_register(
     TT_FATAL(
         hal.has_stream_registers(),
         "Fabric manifest: the HAL gives no stream register addresses on {}",
-        manifest::lower_enum_name(hal.get_arch()));
+        visualizer::lower_enum_name(hal.get_arch()));
     TT_FATAL(
         stream_id < num_eth_stream_registers,
         "Fabric manifest: stream id {} is not one of the {} stream registers",
@@ -463,7 +464,7 @@ void check_assigned_stream_id(
         "Fabric manifest: field {} is fed stream id {}, but the stream assignment gives its role {} stream id {}",
         name,
         stream_id,
-        std::visit([](auto value) { return manifest::lower_enum_name(value); }, role),
+        std::visit([](auto value) { return visualizer::lower_enum_name(value); }, role),
         assigned);
 }
 

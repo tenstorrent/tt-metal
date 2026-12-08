@@ -21,6 +21,7 @@
 #include <type_traits>
 #include <variant>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
@@ -74,7 +75,7 @@ std::string member_type_text(const manifest::MemberSource& source) {
             return fmt::format(
                 "`{}` as `{}`",
                 type,
-                std::visit([](auto role) { return manifest::lower_enum_name(role); }, *source.role));
+                std::visit([](auto role) { return visualizer::lower_enum_name(role); }, *source.role));
         case manifest::MemberKind::ENUM: return fmt::format("`{}`", type);
         default: return std::string();
     }
@@ -82,7 +83,7 @@ std::string member_type_text(const manifest::MemberSource& source) {
 
 // A source table's heading: its owner in words, e.g. "Sender channel fields".
 std::string fields_title(manifest::FieldsOwner owner) {
-    std::string title = manifest::lower_enum_name(owner);
+    std::string title = visualizer::lower_enum_name(owner);
     std::ranges::replace(title, '_', ' ');
     title.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(title.front())));
     return title + " fields";
@@ -103,9 +104,9 @@ std::string sourced_fields_table() {
             out += fmt::format(
                 "| `{}` | {} | {} | {} | {} | {} |\n",
                 source.member.value,
-                manifest::lower_enum_name(manifest::member_kind<Member>()),
+                visualizer::lower_enum_name(manifest::member_kind<Member>()),
                 member_type_text<Member>(source),
-                manifest::lower_enum_name(source.category.value),
+                visualizer::lower_enum_name(source.category.value),
                 source_text(source.source),
                 gate_text(source.active_when));
         });
