@@ -1,0 +1,20 @@
+{
+ "status": "waiting",
+ "summary": "The push of the reviewed Flash land head 297e7379abb5 to ltx-rt is started: `ttp push --detach` in tt-project/worktrees/t1456-land, after GitHub ssh from blx04 answered. The review verdict is pass (run 5514): the delta ddc859a8060c..297e7379abb5 is one test-side line, the checks passed on the exact head (run 5506), task #1456's swap job on it read state check ok with both clip pairs bit-identical, and the lean lane passed with 3 notes. When the push lands, tt-project/t1457/after-push.sh posts the landed note and the note to sulphur with the told misses and records done; a push that does not land wakes this task.",
+ "waiting_for": "the detached `ttp push` of land head 297e7379abb5 to ltx-rt (its checks, then the push)",
+ "retry_when": "bash /home/smarton/fasth3/tt-metal/tt-project/t1457/push-probe.sh",
+ "on_pass_cmd": "bash /home/smarton/fasth3/tt-metal/tt-project/t1457/after-push.sh",
+ "retry_after_s": 900,
+ "wake_tier": "light",
+ "next_step": "Only if after-push.sh exits non-zero: run `bash tt-project/t1457/push-probe.sh` and read its line. `not pushed` with exit 4 (a check failed): hand off failed with the output. Exit 3 (rebase conflict) or 5 (the branch kept moving): ask for wake tier standard with retry_after_s 0. Killed (no outcome): `bash tt-project/t1457/push.sh` once more. A refused note: post it by hand from tt-project/t1457/sulphur-note.txt.",
+ "artifacts": [
+  "/home/smarton/fasth3/tt-metal/tt-project/t1457/NOTES.md",
+  "/home/smarton/fasth3/tt-metal/tt-project/t1457/ponytail-297e7379abb5.json"
+ ],
+ "metrics": {
+  "reviewed_head": "297e7379abb5fa9e4d31004895664834fcf8151a",
+  "added_lines": 880,
+  "lean_lane": "pass, 3 notes",
+  "checks_run": 5506
+ }
+}

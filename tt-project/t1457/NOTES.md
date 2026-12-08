@@ -166,3 +166,33 @@ stream request (task 1474's rows).
 6. After the landing: the `landed:` note, the note to sulphur (draft above; add: the device test case was cut twice
    while compiling cold, blx04 jobs 777 and 992, no failure line; the land head carries one test-side commit made
    after the diff verdict), then `done` with the follow-ups named above, once.
+
+## State at 23:59 PST 12-07 (run 5514): the review is done, verdict pass; only the push is left
+
+New land head: 297e7379abb5fa9e4d31004895664834fcf8151a (branch `ttp/t1456-flash-land`, worktree
+`tt-project/worktrees/t1456-land`, clean; 880 added lines on origin/ltx-rt 9ef37adb150f).
+- Delta ddc859a8060c..297e7379abb5: one line in `models/tt_dit/tests/unit/test_minimax_h3_adaln_precompute.py`
+  (`_fake_pipeline` binds the base `_timestep_rows`). Test-side only, correct. My 22:40 PST verdict on the diff stands.
+- Checks on the exact head: pass, recorded in run 5506 (`checks.rc` 0, 4 commands; `ttp checks --passed --target
+  origin/ltx-rt` in the land worktree reports the recorded pass and runs nothing).
+- Task 1456's rows on the exact head (run 5506 progress, `/home/smarton/fasth3/data/t1456/postw/pairs.json`): swap
+  blx04 job 004, 1 passed in 244.83 s; state check after H1 ok; H1 bit-identical to H0, F2 bit-identical to F1 (same
+  mp4 sha as job 984). No failure line.
+- Lean lane on the exact head (fresh opus subagent): pass, 3 notes (unused device time_embedder; dead ref2va branches
+  in the device test; two overlapping adopt/release tests). Verdict, unedited: `ponytail-297e7379abb5.json` here
+  (sha256 7b0a369d9bff...; the same file is run 5514's `ponytail.json`). The queued after-push task holds all three.
+- GitHub ssh from blx04 still refuses (probed 23:45 and 23:52 PST), so nothing is pushed. I submitted no device job.
+
+### The wake once `gh-ssh.sh` passes (light tier, two commands)
+
+1. `bash tt-project/t1457/push.sh` (it copies the lane verdict into this run's folder, checks the land worktree is
+   clean and on 297e7379abb5, runs `ttp push --detach` there and saves the marker in
+   `/home/smarton/fasth3/data/t1457/push.marker`; safe to run twice).
+   - Exit 0: `cp tt-project/t1457/waiting-on-push.json "$TTP_RUN_DIR/result.json"` and stop. That hand-off waits on
+     `push-probe.sh`; when the push lands, `after-push.sh` posts the landed note and the note to sulphur
+     (`sulphur-note.txt`, 2,289 characters with the sha filled in) and records done with no follow-up.
+   - Exit 75: GitHub ssh refuses again: hand off `waiting` on `bash tt-project/t1457/gh-ssh.sh`, light, as before.
+   - Exit 2 (the land worktree moved or is not clean): no push; ask for wake tier standard with `retry_after_s` 0.
+   - Exit 5 (`ttp push` refused): quote its lines; ask for wake tier standard with `retry_after_s` 0.
+2. Never `git push`, never edit the change, never push ddc859a8060c. No follow-up for the lean cuts, the unused
+   time_embedder or the device case that does not fit one 600 s job (one queued task holds all four).

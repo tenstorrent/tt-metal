@@ -1,0 +1,16 @@
+Request: when you want HyperFlow Flash in serving, take it from ltx-rt at tenstorrent/tt-metal commit <SHA> (https://github.com/tenstorrent/tt-metal/commit/<SHA>) or later, and serve it dense. No step is needed on any box until you choose to serve it. By review and the CPU checks the change leaves the models you serve now as they were; the only clips rendered on it are the swap test's.
+
+How to select it: build the pipeline as `MiniMaxH3FlashPipeline` (models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py), or call `MiniMaxH3FlashPipeline.adopt(pipeline)` on a built pipeline; `MiniMaxH3FlashPipeline.release(pipeline)` is the way back. After either, swap the transformer as for any weights switch; there is no other step. Weights folder: `MINIMAX_H3_FLASH_PATH` or the Hugging Face cache. It runs 6 forwards by default.
+
+Tested on blx04 on this exact code (job 004 of FastH3 task #1456): the switch to Flash and back. The pipeline's state after the way back is as before, the clip after the way back is bit-identical to the clip before, and the second Flash clip is bit-identical to the first.
+
+What it misses, told with the landing so you know before you serve it:
+- Latent PCC against the author's code is 0.98867, under our line of 0.99.
+- The hitch rows read 1.67 / 1.79 / 1.60 against our line of 1.61.
+- With the tree's speed defaults on (as 8-step HyperFlow is served) against the same clip with them off, the picture rows miss our lines.
+- The switch from a pipeline that has the HyperFlow adapter is checked by state only, with no clip.
+- The device test case test_flash_end_to_end[blackhole-4x8-fl2va-6fwd-10s] has not passed yet: it was cut three times (blx04 jobs 777, 992 and 997) while compiling and warming cold, with no failure line. It cannot finish cold inside one 600 s job; a FastH3 task is queued to make it fit. Until then the swap clips above are its device test.
+- The landed head has one test-only commit (the stand-in pipeline of the AdaLN table tests) made after the diff review; the checks passed on the head with it.
+
+Why dense: the author's sparse setting and our Sol attention both miss the picture lines on the stream request (FastH3 task #1474's rows).
+[Authored by AI]
