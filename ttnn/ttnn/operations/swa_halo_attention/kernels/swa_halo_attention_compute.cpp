@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include "api/debug/kernel_profiler.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/eltwise_unary/recip.h"
@@ -107,165 +108,233 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < band; ++i) {
         const uint32_t b = base[i];
-        k_buf.wait_front((b + win) * d_t);
-        v_buf.wait_front((b + win) * v_t);
+        {
+            MaybeDeviceZoneScope("C-WAIT-KV");
+            k_buf.wait_front((b + win) * d_t);
+            v_buf.wait_front((b + win) * v_t);
+        }
         for (uint32_t blk = 0; blk < num_blocks; ++blk) {
+            {
+                MaybeDeviceZoneScope("C-WAIT-Q");
+                q_buf.wait_front(hb * d_t);
+            }
+#if defined(SWA_ABL_COMPUTE)
+            // ablation: compute payload stubbed, CB protocol kept
+            q_buf.pop_front(hb * d_t);
+            out_buf.reserve_back(hb * v_t);
+            out_buf.push_back(hb * v_t);
+            continue;
+#endif
+            MaybeDeviceZoneScope("C-BLOCK");
             // qk: S[hb x win], one call; in1 tile (kt = dt, nt = key row) at b + dt * r_max + nt
-            matmul_block<
-                true,
-                false,
-                LastBlockTarget::Out,
-                OutputCBLayout::TileRowMajor,
-                matmul_config::InitMode::Short,
-                InputPolicy::WaitAndPopPerKBlock,
-                InputPolicy::NoWaitNoPop,
-                NoPostCompute,
-                NoPreKBlock,
-                NoPostKBlock,
-                0,
-                NoKBlockInnerDimFn,
-                NoIn0Source,
-                RowBase>(
-                q_buf,
-                k_buf,
-                s_buf,
-                s_buf,
-                MatmulBlockShape::of(1, win, hb, 1, d_t, 1),
-                {},
-                {},
-                r_max,
-                win,
-                {},
-                {},
-                {},
-                RowBase{b});
-
+            {
+                MaybeDeviceZoneScope("C-QK");
+                matmul_block<
+                    true,
+                    false,
+                    LastBlockTarget::Out,
+                    OutputCBLayout::TileRowMajor,
+                    matmul_config::InitMode::Short,
+                    InputPolicy::WaitAndPopPerKBlock,
+                    InputPolicy::NoWaitNoPop,
+                    NoPostCompute,
+                    NoPreKBlock,
+                    NoPostKBlock,
+                    0,
+                    NoKBlockInnerDimFn,
+                    NoIn0Source,
+                    RowBase>(
+                    q_buf,
+                    k_buf,
+                    s_buf,
+                    s_buf,
+                    MatmulBlockShape::of(1, win, hb, 1, d_t, 1),
+                    {},
+                    {},
+                    r_max,
+                    win,
+                    {},
+                    {},
+                    {},
+                    RowBase{b});
+            }
+#if !defined(SWA_ABL_SOFTMAX)
             // mask (the query tile's mask row, shared by the heads) -> SM[:, 0..4]; sink column -> SM[:, 5]
-            sm_buf.reserve_back(hb * wcol);
-            eltwise_chain(
-                IterationShape::grid(hb, win),
-                BinaryFpu<
-                    BinaryFpuOp::Add,
-                    input(cb_s, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
-                    input(cb_mask, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row)>{s_buf, mask_buf},
-                PackTile<output(
-                    cb_sm,
-                    ReservePolicy::None,
-                    PushPolicy::None,
-                    DataFormatReconfig::Enabled,
-                    TileAddressing::Strided)>{sm_buf, StridedTileRange{0, wcol}});
-            eltwise_chain(
-                IterationShape::grid(hb, 1),
-                CopyTile<input(
-                    cb_sinkt,
-                    WaitPolicy::None,
-                    PopPolicy::None,
-                    InputTileMapping::Col,
-                    DataFormatReconfig::Enabled,
-                    TileAddressing::Strided)>{sinkt_buf, StridedTileRange{blk * hb, 1}},
-                PackTile<output(
-                    cb_sm,
-                    ReservePolicy::None,
-                    PushPolicy::None,
-                    DataFormatReconfig::Enabled,
-                    TileAddressing::Strided)>{sm_buf, StridedTileRange{win, wcol}});
-            sm_buf.push_back(hb * wcol);
+            {
+                MaybeDeviceZoneScope("C-MASK");
+                sm_buf.reserve_back(hb * wcol);
+                eltwise_chain(
+                    IterationShape::grid(hb, win),
+                    BinaryFpu<
+                        BinaryFpuOp::Add,
+                        input(cb_s, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
+                        input(cb_mask, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Row)>{s_buf, mask_buf},
+                    PackTile<output(
+                        cb_sm,
+                        ReservePolicy::None,
+                        PushPolicy::None,
+                        DataFormatReconfig::Enabled,
+                        TileAddressing::Strided)>{sm_buf, StridedTileRange{0, wcol}});
+                eltwise_chain(
+                    IterationShape::grid(hb, 1),
+                    CopyTile<input(
+                        cb_sinkt,
+                        WaitPolicy::None,
+                        PopPolicy::None,
+                        InputTileMapping::Col,
+                        DataFormatReconfig::Enabled,
+                        TileAddressing::Strided)>{sinkt_buf, StridedTileRange{blk * hb, 1}},
+                    PackTile<output(
+                        cb_sm,
+                        ReservePolicy::None,
+                        PushPolicy::None,
+                        DataFormatReconfig::Enabled,
+                        TileAddressing::Strided)>{sm_buf, StridedTileRange{win, wcol}});
+                sm_buf.push_back(hb * wcol);
+            }
 
             // max
-            reduce<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_sm, cb_scaler, cb_max, ReduceInputPolicy::WaitUpfrontNoPop>(
-                sm_buf, scaler_buf, max_buf, ReduceInputBlockShape::of(hb, wcol));
+            {
+                MaybeDeviceZoneScope("C-MAX");
+                reduce<
+                    PoolType::MAX,
+                    ReduceDim::REDUCE_ROW,
+                    cb_sm,
+                    cb_scaler,
+                    cb_max,
+                    ReduceInputPolicy::WaitUpfrontNoPop>(
+                    sm_buf, scaler_buf, max_buf, ReduceInputBlockShape::of(hb, wcol));
+            }
 
             // exp(scale * (SM - m)): the 5 key columns -> cb_p (contiguous [hb x win], the pv in0), the sink
             // column -> cb_psink (only the row sum needs it)
-            eltwise_chain(
-                IterationShape::grid(hb, win),
-                BinaryFpu<
-                    BinaryFpuOp::Sub,
-                    input(
-                        cb_sm,
-                        WaitPolicy::None,
-                        PopPolicy::None,
-                        InputTileMapping::Block,
-                        DataFormatReconfig::Enabled,
-                        TileAddressing::Strided),
-                    input(cb_max, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Col)>{
-                    sm_buf, max_buf, StridedTileRange{0, wcol}},
-                MulUnary<>{scale_bits},
-                Exp<>{},
-                PackTile<output(cb_p)>{p_buf});
-            eltwise_chain(
-                IterationShape::grid(hb, 1),
-                BinaryFpu<
-                    BinaryFpuOp::Sub,
-                    input(
-                        cb_sm,
-                        WaitPolicy::None,
-                        PopPolicy::None,
-                        InputTileMapping::Block,
-                        DataFormatReconfig::Enabled,
-                        TileAddressing::Strided),
-                    input(cb_max, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col)>{
-                    sm_buf, max_buf, StridedTileRange{win, wcol}},
-                MulUnary<>{scale_bits},
-                Exp<>{},
-                PackTile<output(cb_psink)>{psink_buf});
-            sm_buf.pop_front(hb * wcol);
+            {
+                MaybeDeviceZoneScope("C-EXP");
+                eltwise_chain(
+                    IterationShape::grid(hb, win),
+                    BinaryFpu<
+                        BinaryFpuOp::Sub,
+                        input(
+                            cb_sm,
+                            WaitPolicy::None,
+                            PopPolicy::None,
+                            InputTileMapping::Block,
+                            DataFormatReconfig::Enabled,
+                            TileAddressing::Strided),
+                        input(cb_max, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::None, InputTileMapping::Col)>{
+                        sm_buf, max_buf, StridedTileRange{0, wcol}},
+                    MulUnary<>{scale_bits},
+#if !defined(SWA_ABL_EXP)
+                    Exp<>{},
+#endif
+                    PackTile<output(cb_p)>{p_buf});
+                eltwise_chain(
+                    IterationShape::grid(hb, 1),
+                    BinaryFpu<
+                        BinaryFpuOp::Sub,
+                        input(
+                            cb_sm,
+                            WaitPolicy::None,
+                            PopPolicy::None,
+                            InputTileMapping::Block,
+                            DataFormatReconfig::Enabled,
+                            TileAddressing::Strided),
+                        input(cb_max, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col)>{
+                        sm_buf, max_buf, StridedTileRange{win, wcol}},
+                    MulUnary<>{scale_bits},
+#if !defined(SWA_ABL_EXP)
+                    Exp<>{},
+#endif
+                    PackTile<output(cb_psink)>{psink_buf});
+                sm_buf.pop_front(hb * wcol);
+            }
 
             // 1 / (row sum of P + the sink term): the sink column seeds the accumulator, P accumulates onto it
-            reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_psink, cb_scaler, cb_acc>(
-                psink_buf, scaler_buf, acc_buf, ReduceInputBlockShape::of(hb, 1));
-            reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_p, cb_scaler, cb_rsum, ReduceInputPolicy::WaitUpfrontNoPop>(
-                p_buf,
-                scaler_buf,
-                rsum_buf,
-                ReduceInputBlockShape::of(hb, win),
-                ReduceInputMemoryLayout::contiguous(),
-                Accumulate(acc_buf, 1),
-                [](uint32_t dst_idx) {
-                    recip_tile_init();
-                    recip_tile(dst_idx);
-                });
+            {
+                MaybeDeviceZoneScope("C-SUM");
+                reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_psink, cb_scaler, cb_acc>(
+                    psink_buf, scaler_buf, acc_buf, ReduceInputBlockShape::of(hb, 1));
+                reduce<
+                    PoolType::SUM,
+                    ReduceDim::REDUCE_ROW,
+                    cb_p,
+                    cb_scaler,
+                    cb_rsum,
+                    ReduceInputPolicy::WaitUpfrontNoPop>(
+                    p_buf,
+                    scaler_buf,
+                    rsum_buf,
+                    ReduceInputBlockShape::of(hb, win),
+                    ReduceInputMemoryLayout::contiguous(),
+                    Accumulate(acc_buf, 1),
+                    [](uint32_t dst_idx) {
+                        recip_tile_init();
+                        recip_tile(dst_idx);
+                    });
+            }
+#endif
 
             // pv: O[hb x v_t] = P V_window
-            matmul_block<
-                false,
-                false,
-                LastBlockTarget::Out,
-                OutputCBLayout::SubblockMajor,
-                matmul_config::InitMode::Short,
-                InputPolicy::WaitAndPopPerKBlock,
-                InputPolicy::NoWaitNoPop,
-                NoPostCompute,
-                NoPreKBlock,
-                NoPostKBlock,
-                0,
-                NoKBlockInnerDimFn,
-                NoIn0Source,
-                RowBase>(
-                p_buf,
-                v_buf,
-                o_buf,
-                o_buf,
-                MatmulBlockShape::of(hb, 1, 1, v_t, win, 1),
-                {},
-                {},
-                v_t,
-                0,
-                {},
-                {},
-                {},
-                RowBase{b * v_t});
+            {
+                MaybeDeviceZoneScope("C-PV");
+                matmul_block<
+                    false,
+                    false,
+                    LastBlockTarget::Out,
+                    OutputCBLayout::SubblockMajor,
+                    matmul_config::InitMode::Short,
+                    InputPolicy::WaitAndPopPerKBlock,
+                    InputPolicy::NoWaitNoPop,
+                    NoPostCompute,
+                    NoPreKBlock,
+                    NoPostKBlock,
+                    0,
+                    NoKBlockInnerDimFn,
+                    NoIn0Source,
+                    RowBase>(
+#if defined(SWA_ABL_SOFTMAX)
+                    s_buf,
+#else
+                    p_buf,
+#endif
+                    v_buf,
+                    o_buf,
+                    o_buf,
+                    MatmulBlockShape::of(hb, 1, 1, v_t, win, 1),
+                    {},
+                    {},
+                    v_t,
+                    0,
+                    {},
+                    {},
+                    {},
+                    RowBase{b * v_t});
+            }
 
             // normalize -> bf16 out, [hb x v_t] in head order
-            eltwise_chain(
-                IterationShape::grid(hb, v_t),
-                BinaryFpu<
-                    BinaryFpuOp::Mul,
-                    input(cb_o),
-                    input(cb_rsum, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col)>{
-                    o_buf, rsum_buf},
-                PackTile<output(cb_out)>{out_buf});
+            {
+                MaybeDeviceZoneScope("C-RES-OUT");
+                out_buf.reserve_back(hb * v_t);
+            }
+            {
+                MaybeDeviceZoneScope("C-NORM");
+#if defined(SWA_ABL_SOFTMAX)
+                eltwise_chain(
+                    IterationShape::tiles(hb * v_t), CopyTile<input(cb_o)>{o_buf}, PackTile<output(cb_out)>{out_buf});
+#else
+                eltwise_chain(
+                    IterationShape::grid(hb, v_t),
+                    BinaryFpu<
+                        BinaryFpuOp::Mul,
+                        input(cb_o),
+                        input(
+                            cb_rsum, BroadcastDim::Col, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Col)>{
+                        o_buf, rsum_buf},
+                    PackTile<output(cb_out)>{out_buf});
+#endif
+            }
         }
+        mask_buf.wait_front(win);  // no-op when a mask chain already waited; keeps the ablation stubs' pop legal
         mask_buf.pop_front(win);
     }
     if (band > 0) {

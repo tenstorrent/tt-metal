@@ -8,6 +8,7 @@
 #include <cstdint>
 #include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 void kernel_main() {
     DeviceZoneScopedN("SWA-WRITER");
@@ -29,12 +30,18 @@ void kernel_main() {
     // out's width, so a block is hb * v_t consecutive out pages
     for (uint32_t i = 0; i < band; ++i) {
         for (uint32_t h0 = 0; h0 < heads_per_core; h0 += hb) {
-            cb_wait_front(cb_out, hb * v_t);
+            {
+                MaybeDeviceZoneScope("W-WAIT");
+                cb_wait_front(cb_out, hb * v_t);
+            }
+            MaybeDeviceZoneScope("W-WRITE");
             const uint32_t l1 = get_read_ptr(cb_out);
             const uint32_t page0 = (qt0 + i) * out_row_tiles + (head0 + h0) * v_t;
+#if !defined(SWA_ABL_WRITE)
             for (uint32_t c = 0; c < hb * v_t; ++c) {
                 noc_async_write_page(page0 + c, out_acc, l1 + c * tile_bytes);
             }
+#endif
             noc_async_write_barrier();
             cb_pop_front(cb_out, hb * v_t);
         }

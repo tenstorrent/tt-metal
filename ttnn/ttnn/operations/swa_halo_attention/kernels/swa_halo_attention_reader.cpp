@@ -14,6 +14,7 @@
 #include <cstdint>
 #include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "swa_common.hpp"
 
@@ -82,52 +83,58 @@ void kernel_main() {
     const auto start_acc = TensorAccessor(start_args, start_addr, 64);
     const auto end_acc = TensorAccessor(end_args, end_addr, 64);
 
-    // ---- chunk scalars ----
     const uint32_t scalar_l1 = get_write_ptr(cb_scalar);
-    swa::issue_scalar_read(start_acc, scalar_l1);
-    swa::issue_scalar_read(end_acc, scalar_l1 + 64);
-    // ---- constants: mask table (private), col0 mask, sink tiles ----
-    cb_reserve_back(cb_mask_tbl, 5);
-    const uint32_t mask_tbl = get_write_ptr(cb_mask_tbl);
-    for (uint32_t m = 0; m < 5; ++m) {
-        noc_async_read_page(m, mask_acc, mask_tbl + m * tile_bytes);
-    }
-    cb_reserve_back(cb_sink_in, heads_per_core);
+    const uint32_t mask_tbl = get_write_ptr(cb_mask_tbl);  // fresh CB: the write pointer is the reserve address
     {
-        const uint32_t l1 = get_write_ptr(cb_sink_in);
-        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
-            noc_async_read_page(head0 + hh, sink_acc, l1 + hh * sink_tile_bytes);
+        MaybeDeviceZoneScope("R-SETUP");
+        // ---- chunk scalars ----
+        swa::issue_scalar_read(start_acc, scalar_l1);
+        swa::issue_scalar_read(end_acc, scalar_l1 + 64);
+        // ---- constants: mask table (private), col0 mask, sink tiles ----
+        cb_reserve_back(cb_mask_tbl, 5);
+        for (uint32_t m = 0; m < 5; ++m) {
+            noc_async_read_page(m, mask_acc, mask_tbl + m * tile_bytes);
         }
-    }
-    noc_async_read_barrier();
-    cb_push_back(cb_sink_in, heads_per_core);
-    cb_reserve_back(cb_col0, 1);
-    noc_async_read(get_noc_addr(mask_tbl + MASK_COL0 * tile_bytes), get_write_ptr(cb_col0), tile_bytes);
-    noc_async_read_barrier();
-    cb_push_back(cb_col0, 1);
-    dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
-
-    const swa::Chunk ch = swa::make_chunk(swa::scalar_at(scalar_l1), swa::scalar_at(scalar_l1 + 64), rows);
-
-    // ---- pass 1: window base row of every query tile -> cb_meta ----
-    cb_reserve_back(cb_meta, 1);
-    {
-        volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta));
-        uint32_t emitted = 0;
-        uint32_t prev_run = 0xFFFFFFFF;
-        for (uint32_t i = 0; i < band; ++i) {
-            const uint32_t run = ch.run_of_row(sp_row, (qt0 + i) * swa::TILE);
-            if (run != prev_run) {
-                meta[i] = emitted;
-                emitted += win;
-            } else {
-                meta[i] = emitted - swa::HALO_ROWS;
-                emitted += 1;
+        cb_reserve_back(cb_sink_in, heads_per_core);
+        {
+            const uint32_t l1 = get_write_ptr(cb_sink_in);
+            for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
+                noc_async_read_page(head0 + hh, sink_acc, l1 + hh * sink_tile_bytes);
             }
-            prev_run = run;
         }
+        noc_async_read_barrier();
+        cb_push_back(cb_sink_in, heads_per_core);
+        cb_reserve_back(cb_col0, 1);
+        noc_async_read(get_noc_addr(mask_tbl + MASK_COL0 * tile_bytes), get_write_ptr(cb_col0), tile_bytes);
+        noc_async_read_barrier();
+        cb_push_back(cb_col0, 1);
+        dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            1.0f);
     }
-    cb_push_back(cb_meta, 1);
+    const swa::Chunk ch = swa::make_chunk(swa::scalar_at(scalar_l1), swa::scalar_at(scalar_l1 + 64), rows);
+    {
+        MaybeDeviceZoneScope("R-META");
+
+        // ---- pass 1: window base row of every query tile -> cb_meta ----
+        cb_reserve_back(cb_meta, 1);
+        {
+            volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta));
+            uint32_t emitted = 0;
+            uint32_t prev_run = 0xFFFFFFFF;
+            for (uint32_t i = 0; i < band; ++i) {
+                const uint32_t run = ch.run_of_row(sp_row, (qt0 + i) * swa::TILE);
+                if (run != prev_run) {
+                    meta[i] = emitted;
+                    emitted += win;
+                } else {
+                    meta[i] = emitted - swa::HALO_ROWS;
+                    emitted += 1;
+                }
+                prev_run = run;
+            }
+        }
+        cb_push_back(cb_meta, 1);
+    }
 
     volatile tt_l1_ptr uint32_t* halo_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_halo_id));
     volatile tt_l1_ptr uint32_t* ring_sem =
@@ -159,6 +166,7 @@ void kernel_main() {
         }
         if (t < ch.s) {
             if (!ring_ready) {
+                MaybeDeviceZoneScope("R-WAIT-RING");
                 noc_semaphore_wait_min(ring_sem, 1);
                 ring_ready = true;
             }
@@ -167,6 +175,7 @@ void kernel_main() {
             return (g * nslots + slot) * kv_t;
         }
         if (!halo_ready) {
+            MaybeDeviceZoneScope("R-WAIT-HALO");
             noc_semaphore_wait_min(halo_sem, num_links);
             halo_ready = true;
         }
@@ -175,6 +184,9 @@ void kernel_main() {
         return (g * nslots + slot) * kv_t;
     };
     auto read_cols = [&](uint32_t page0, bool from_scratch, uint32_t c0, uint32_t n, uint32_t l1, uint32_t stride) {
+#if defined(SWA_ABL_READ)
+        return;
+#endif
         for (uint32_t c = 0; c < n; ++c) {
             if (from_scratch) {
                 noc_async_read_page(page0 + c0 + c, scr_acc, l1 + c * stride);
@@ -198,65 +210,84 @@ void kernel_main() {
         prev_run = run;
         const uint32_t r0 = row_idx;
 
-        if (is_leader) {
-            uint32_t pages[win];
-            bool scratch[win];
-            for (uint32_t k = 0; k < n_new; ++k) {
-                pages[k] = row_page(t_first + static_cast<int32_t>(k * swa::TILE), run, p_run, scratch[k]);
-                read_cols(pages[k], scratch[k], 0, d_t, k_region + (r0 + k) * tile_bytes, r_max * tile_bytes);
+        {
+            MaybeDeviceZoneScope("R-ROWS");
+            if (is_leader) {
+                uint32_t pages[win];
+                bool scratch[win];
+                for (uint32_t k = 0; k < n_new; ++k) {
+                    pages[k] = row_page(t_first + static_cast<int32_t>(k * swa::TILE), run, p_run, scratch[k]);
+                    read_cols(pages[k], scratch[k], 0, d_t, k_region + (r0 + k) * tile_bytes, r_max * tile_bytes);
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_k, n_new * d_t);
+                for (uint32_t k = 0; k < n_new; ++k) {
+                    read_cols(pages[k], scratch[k], d_t, v_t, v_region + ((r0 + k) * v_t) * tile_bytes, tile_bytes);
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_v, n_new * v_t);
+                noc_semaphore_inc(partner_rows_sem, n_new);
+            } else {
+                {
+                    MaybeDeviceZoneScope("R-WAIT-ROWS");
+                    noc_semaphore_wait_min(rows_sem, r0 + n_new);
+                }
+#if !defined(SWA_ABL_READ)
+                for (uint32_t c = 0; c < d_t; ++c) {  // the new rows of K column c are adjacent in [dt][row]
+                    const uint32_t a = k_region + (c * r_max + r0) * tile_bytes;
+                    noc_async_read(get_noc_addr(partner_x, partner_y, a), a, n_new * tile_bytes);
+                }
+                const uint32_t va = v_region + r0 * v_t * tile_bytes;
+                noc_async_read(get_noc_addr(partner_x, partner_y, va), va, n_new * v_t * tile_bytes);
+                noc_async_read_barrier();
+#endif
+                cb_push_back(cb_k, n_new * d_t);
+                cb_push_back(cb_v, n_new * v_t);
             }
-            noc_async_read_barrier();
-            cb_push_back(cb_k, n_new * d_t);
-            for (uint32_t k = 0; k < n_new; ++k) {
-                read_cols(pages[k], scratch[k], d_t, v_t, v_region + ((r0 + k) * v_t) * tile_bytes, tile_bytes);
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_v, n_new * v_t);
-            noc_semaphore_inc(partner_rows_sem, n_new);
-        } else {
-            noc_semaphore_wait_min(rows_sem, r0 + n_new);
-            for (uint32_t c = 0; c < d_t; ++c) {  // the new rows of K column c are adjacent in [dt][row]
-                const uint32_t a = k_region + (c * r_max + r0) * tile_bytes;
-                noc_async_read(get_noc_addr(partner_x, partner_y, a), a, n_new * tile_bytes);
-            }
-            const uint32_t va = v_region + r0 * v_t * tile_bytes;
-            noc_async_read(get_noc_addr(partner_x, partner_y, va), va, n_new * v_t * tile_bytes);
-            noc_async_read_barrier();
-            cb_push_back(cb_k, n_new * d_t);
-            cb_push_back(cb_v, n_new * v_t);
         }
         row_idx += n_new;
 
         // masks of this query tile's 5 key tiles
-        cb_reserve_back(cb_mask, win);
         {
-            const uint32_t l1 = get_write_ptr(cb_mask);
-            for (uint32_t j = 0; j < win; ++j) {
-                const int32_t t = p0 - static_cast<int32_t>(swa::WINDOW) + static_cast<int32_t>(j * swa::TILE);
-                uint32_t m = MASK_ZERO;
-                if (t < 0) {
-                    m = MASK_FULL;
-                } else if (j == 0) {
-                    m = MASK_FIRST;
-                } else if (j == win - 1) {
-                    m = MASK_DIAG;
+            MaybeDeviceZoneScope("R-MASK");
+            cb_reserve_back(cb_mask, win);
+            {
+                const uint32_t l1 = get_write_ptr(cb_mask);
+                for (uint32_t j = 0; j < win; ++j) {
+                    const int32_t t = p0 - static_cast<int32_t>(swa::WINDOW) + static_cast<int32_t>(j * swa::TILE);
+                    uint32_t m = MASK_ZERO;
+                    if (t < 0) {
+                        m = MASK_FULL;
+                    } else if (j == 0) {
+                        m = MASK_FIRST;
+                    } else if (j == win - 1) {
+                        m = MASK_DIAG;
+                    }
+#if !defined(SWA_ABL_READ)
+                    noc_async_read(get_noc_addr(mask_tbl + m * tile_bytes), l1 + j * tile_bytes, tile_bytes);
+#endif
                 }
-                noc_async_read(get_noc_addr(mask_tbl + m * tile_bytes), l1 + j * tile_bytes, tile_bytes);
+                noc_async_read_barrier();
             }
-            noc_async_read_barrier();
+            cb_push_back(cb_mask, win);
         }
-        cb_push_back(cb_mask, win);
 
         // q: one block of hb heads at a time, [head][dt] (the QK matmul's in0 rows)
         for (uint32_t h0 = 0; h0 < heads_per_core; h0 += hb) {
-            cb_reserve_back(cb_q, hb * d_t);
+            {
+                MaybeDeviceZoneScope("R-RES-Q");
+                cb_reserve_back(cb_q, hb * d_t);
+            }
+            MaybeDeviceZoneScope("R-Q");
             const uint32_t l1 = get_write_ptr(cb_q);
+#if !defined(SWA_ABL_READ)
             for (uint32_t hh = 0; hh < hb; ++hh) {
                 const uint32_t page0 = ((head0 + h0 + hh) * q_rows_t + qt) * d_t;
                 for (uint32_t c = 0; c < d_t; ++c) {
                     noc_async_read_page(page0 + c, q_acc, l1 + (hh * d_t + c) * tile_bytes);
                 }
             }
+#endif
             noc_async_read_barrier();
             cb_push_back(cb_q, hb * d_t);
         }

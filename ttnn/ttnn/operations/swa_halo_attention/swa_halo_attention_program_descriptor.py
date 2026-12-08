@@ -16,6 +16,7 @@ The host program does not depend on slot / start / end: every kernel reads them 
 """
 
 from __future__ import annotations
+import os
 
 import struct
 from pathlib import Path
@@ -184,6 +185,13 @@ def _pack_xy(c):
 # ---------------------------------------------------------------------------
 # The mesh program
 # ---------------------------------------------------------------------------
+def _ablation_defines():
+    """Perf ablation switches (SWA_ABLATE=compute,exp,softmax,read,write): stub a stage's payload, keep its sync.
+    Measurement only; never set in production."""
+    names = [n.strip().upper() for n in os.environ.get("SWA_ABLATE", "").split(",") if n.strip()]
+    return [(f"SWA_ABL_{n}", "1") for n in names]
+
+
 def build_mesh_program_descriptor(
     q,
     kv,
@@ -425,6 +433,7 @@ def build_mesh_program_descriptor(
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "swa_halo_attention_reader.cpp"),
                     core_ranges=worker_crs,
+                    defines=_ablation_defines(),
                     compile_time_args=reader_ct,
                     runtime_args=reader_rt,
                     config=ttnn.ReaderConfigDescriptor(),
@@ -432,6 +441,7 @@ def build_mesh_program_descriptor(
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "swa_halo_attention_compute.cpp"),
                     core_ranges=worker_crs,
+                    defines=_ablation_defines(),
                     compile_time_args=compute_ct,
                     runtime_args=compute_rt,
                     config=compute_kernel_config,
@@ -439,6 +449,7 @@ def build_mesh_program_descriptor(
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "swa_halo_attention_writer.cpp"),
                     core_ranges=worker_crs,
+                    defines=_ablation_defines(),
                     compile_time_args=writer_ct,
                     runtime_args=writer_rt,
                     config=ttnn.WriterConfigDescriptor(),
