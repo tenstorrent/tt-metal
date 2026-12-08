@@ -113,19 +113,34 @@ bundle 19.16.0; the test prints no clock. Ours / his (ratio); per forward; video
 - Every change on that box goes in its ledger (`ttp machines change add yyz2-d35u08 ...`); ssh only under
   `ttp lock --shared yyz2-d35u08 --`, not in minutes ending 7, 8, 9; never edit tt-project/t1467 or t1452.
 
-## Next step
+## Final state (run 5493, 2026-12-07 23:00 PST): done
 
-1. `bash tt-project/t1473/wait1473.sh 3` passes once both chains ended, one ended with a failure, or the lane note
-   shows. Then read `tail -c 1500 tt-project/t1473/s.results d.results` and `head -c 6000
-   /home/smarton/fasth3/private/flash/timings/ROWS-author.md`. Check the rows (reconcile lines, misses, load,
-   soft mode) and put `MESSAGE.txt`, corrected where the read shows it wrong, in result.json `message`.
-2. A chain whose `.done` is not 0: read its last job's broker log (`tt-device-mcp logs <id> | tail -c 4000`; no `-j`),
-   quote the last 20 lines and the first error line, fix what is ours and start the chain again.
-3. While a chain still runs: hand off `waiting` with `retry_when` `bash tt-project/t1473/wait1473.sh 3`.
-4. When both ended: the nine rows with the conclusion per cell (each told with its host load), `ttp obligation
-   receipt o569 "<rows path>"`, delete `/home/smarton/fasth3/data/t1473/dit_cache`, `jit`, `tmp` (keep `out/`),
-   post `du -sh`, close ledger entry 8110 on blx04 if the folder is gone, hand off `done` with `no_push`.
-5. Commit every tracked file changed here with `tt-project/harness/bin/tp-commit` before each hand-off.
+- All 18 cells are measured on blx04, n=3 timed calls each after 1 warm call, 0 program-cache misses: sparse
+  jobs 774 (10 s), 782 (5 s), 987 (15 s); dense jobs 775 (10 s), 783 (5 s), 986 + 991 (15 s; job 986's exit 7
+  was the script's own resumable exit, job 991 finished it). Both chains ended with fail=0. Nothing was lost in
+  the reboot of 21:31 PST and nothing was resubmitted by hand.
+- Verdict per cell: `/home/smarton/fasth3/private/flash/timings/CONCLUSION-author.md`, written with `cells.json`
+  by `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I
+  tt-project/t1473/conclude1473.py` from the bench records and `ROWS-author.md` (which `rows1473.py` writes:
+  never edit either by hand). The chat answer is `MESSAGE-final.txt` there (in result.json `message`).
+- Read: dense (his test as committed) 5 s reproduces (x0.96-1.09); dense 10 s is +3.1 to +5.1 s at host load 75,
+  of it 1.8-3.7 s video decode under load and 1.0-1.5 s outside the decode; dense 15 s is +2.6 to +3.2 s,
+  2.1-2.6 s of it outside the decode. Sparse at an assumed 0.9: 5 s +1.5 to +3.1 s (mostly decode), 10 s keyframe
+  cells match, 15 s ours 0.2-3.8 s faster; his sparse/dense ratios differ from ours, so his setting was most
+  likely not ours. "At decode floor" means the lowest decode of any timed run at that length in either arm
+  (5 s 0.82 s, 10 s 1.75 s, 15 s 2.14 s) put in place of the cell's own decode.
+- Disk: `/home/smarton/fasth3/data/t1473` is 80G by `du -xsh` (dit_cache 76G, mostly reflink copies; jit 4.5G;
+  out 34M). No dumps were written; the empty `tmp` is removed. The caches are KEPT under blx04 ledger entry 8110
+  (ends 2026-12-09 19:19 PST) so a repeat on blx04 costs one job per arm and length. The bench records are copied
+  to `/home/smarton/fasth3/private/flash/timings/records-t1473`. o569 has its receipt.
+- Not run: the 10 s cells on yyz2-d35u08. Task 1467 has not posted `ROWS lane beanfield broker` (checked 22:57 PST).
+
+## Next step (for a follow-up, not this task)
+
+1. Once the lane note shows: the three 10 s cells of both arms on yyz2-d35u08 with the set-up list above, rows named
+   as that box's and kept apart from the blx04 rows. Or, on blx04 when its load is low: `chain1473.sh` again for
+   length 10 (the caches are there), then `rows1473.py` and `conclude1473.py`.
+2. At the end: `rm -rf /home/smarton/fasth3/data/t1473` and `ttp machines change close 8110`.
 
 Limits: 600 s jobs, never 1200; device only through the broker; no other model timed; the port (task 1474) is
 not touched; nobody outside is contacted.
