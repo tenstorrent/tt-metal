@@ -21,8 +21,7 @@ namespace sfpu {
 // Only full groups of four use it; a tail of 1 to 3 pairs runs _calculate_silu_group_ (tail ids hang with the macro).
 inline void _calculate_silu_macro_group_() {
     constexpr int N = 4;
-#pragma GCC unroll 4
-    for (int j = 0; j < N; j++) {
+    _for_each_pair_<N>([&](int j) {
         TT_SFPLOADMACRO(
             SIGMOID_MACRO_SEQ_ID,
             j,
@@ -31,27 +30,22 @@ inline void _calculate_silu_macro_group_() {
             0 /*done*/,
             (j * ckernel::math::SFP_ROWS) >> 1,
             0 /*lreg_ind_hi*/);
-    }
-#pragma GCC unroll 4
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPLOAD(p_sfpu::LREG4 + j, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
-    }
-#pragma GCC unroll 4
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0 + j, p_sfpu::LCONST_1, p_sfpu::LREG0 + j, 0 /*instr_mod1*/);
-    }
-#pragma GCC unroll 4
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPNONLINEAR(p_sfpu::LREG0 + j, p_sfpu::LREG0 + j, p_sfpnonlinear::RECIP_MODE);
-    }
-#pragma GCC unroll 4
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPMUL(p_sfpu::LREG4 + j, p_sfpu::LREG0 + j, p_sfpu::LCONST_0, p_sfpu::LREG0 + j, 0 /*instr_mod1*/);
-    }
-#pragma GCC unroll 4
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPSTORE(p_sfpu::LREG0 + j, 0 /*instr_mod0*/, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
-    }
+    });
     ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 }
 #endif
@@ -65,51 +59,44 @@ template <int N>
 inline void _calculate_silu_group_() {
     constexpr int REGS_PER_PAIR = 3;
     static_assert(N >= 1 && N * REGS_PER_PAIR <= 8, "group size limited by the 8 general LREGs");
-#pragma GCC unroll 2
-    for (int j = 0; j < N; j++) {
+    _for_each_pair_<N>([&](int j) {
         TT_SFPLOAD(
             p_sfpu::LREG0 + REGS_PER_PAIR * j,
             p_sfpu::sfpmem::DEFAULT,
             ADDR_MOD_7,
             0 /*done*/,
             j * ckernel::math::SFP_ROWS);
-    }
-#pragma GCC unroll 2
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPMOV(p_sfpu::LREG0 + REGS_PER_PAIR * j, p_sfpu::LREG1 + REGS_PER_PAIR * j, 1 /*instr_mod1*/);
-    }
-#pragma GCC unroll 2
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPNONLINEAR(p_sfpu::LREG1 + REGS_PER_PAIR * j, p_sfpu::LREG2 + REGS_PER_PAIR * j, p_sfpnonlinear::EXP_MODE);
-    }
-#pragma GCC unroll 2
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPADD(
             p_sfpu::LCONST_1,
             p_sfpu::LREG2 + REGS_PER_PAIR * j,
             p_sfpu::LCONST_1,
             p_sfpu::LREG1 + REGS_PER_PAIR * j,
             0 /*instr_mod1*/);
-    }
-#pragma GCC unroll 2
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPNONLINEAR(
             p_sfpu::LREG1 + REGS_PER_PAIR * j, p_sfpu::LREG2 + REGS_PER_PAIR * j, p_sfpnonlinear::RECIP_MODE);
-    }
-#pragma GCC unroll 2
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPMUL(
             p_sfpu::LREG0 + REGS_PER_PAIR * j,
             p_sfpu::LREG2 + REGS_PER_PAIR * j,
             p_sfpu::LCONST_0,
             p_sfpu::LREG1 + REGS_PER_PAIR * j,
             0 /*instr_mod1*/);
-    }
-#pragma GCC unroll 2
-    for (int j = 0; j < N; j++) {
+    });
+    _for_each_pair_<N>([&](int j) {
         TT_SFPSTORE(
             p_sfpu::LREG1 + REGS_PER_PAIR * j, 0 /*instr_mod0*/, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
-    }
+    });
     ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 }
 
