@@ -19,6 +19,7 @@ from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
     make_attention_sink_inputs,
     make_inputs,
     golden,
+    kv_staging_supported,
     nd_sharded_dram_config,
     run_counting_cbs,
     unstaged_kv,
@@ -1070,6 +1071,8 @@ def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id, grid):
     unstaged, unstaged_cbs = run(unstaged_kv(device, tt_packed))
     if grid == "four_rects":
         assert staged_cbs == unstaged_cbs, "no staging on a grid one multicast does not cover"
+    elif not kv_staging_supported(device):
+        assert staged_cbs == unstaged_cbs, "no staging when the DRAM banks do not divide a block"
     else:
         assert staged_cbs == unstaged_cbs + 1, "staging must take the free L1"
     assert torch.equal(staged, unstaged)
