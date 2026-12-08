@@ -224,9 +224,14 @@ Done:
 - Task 1473's data folder /home/smarton/fasth3/data/t1473 removed (80G by du; 76G of it reflink copies of task 1445's
   Flash cache, so /home free rose from 3,863 G to 3,870 G); ledger entry 8110 closed.
 
-Left, in this order:
-1. Box clean-up on yyz2-d35u08: the two rm lists of ledger entries 8191 and 8194 (literal paths under
-   /mnt/raid/smarton/fasth3-dev1452; the fixed wrapper bin/job1467.sh stays), then `ttp machines change close 8191` and
-   `close 8194`. The first try at 13:26 EST stopped on its own process check (the check counted its own shell).
-2. `ttp note` with the size freed. 3. `tp-commit --check`. 4. result.json (cells quiet-10s-author, quiet-10s-port,
-   stage-split, cleanup; no_push).
+Clean-up done (13:27-13:30 EST):
+- yyz2-d35u08: this task's files in the lane folder removed (the rm lists of ledger entries 8191 and 8194, literal
+  paths; nothing of them left, 516 G free on /mnt/raid after; the first reading of the free space was lost when the
+  connection dropped during the rm). Entries 8191 and 8194 closed. Entry 8234 (the fixed wrapper bin/job1467.sh) stays
+  open: the wrapper is the lane's and goes with the lane folder (entry 7948 of task 1452).
+  One read-only check ran at 13:27:11 EST, a minute ending in 7, by mistake (a `ls`, `ps` and `df`, about 2 s).
+- Size-freed note posted. Task 1495's hold file /home/smarton/fasth3/data/t1495/hold-yyz2-d35u08 is not ours to remove:
+  the note and the hand-off say it is no longer needed.
+- `tp-commit --check`: none. Hand-off: result.json of run 5753, status done, no_push.
+
+Nothing is left for this task.
