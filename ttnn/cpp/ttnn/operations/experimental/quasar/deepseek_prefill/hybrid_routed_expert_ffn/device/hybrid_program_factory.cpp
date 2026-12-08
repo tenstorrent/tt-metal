@@ -10,87 +10,31 @@
 #include "hybrid_program_factory.hpp"
 #include "hybrid_routed_expert_ffn_device_operation.hpp"
 
-// Each half's own types, which its body below is written against. The headers that used to carry
-// these were the per-half program factory headers; the interface they declared is now one call.
-
 #include <algorithm>
-#include <set>
-#include <string>
-#include <array>
 #include <cstdint>
 #include <cstdlib>
-#include <string_view>
+#include <initializer_list>
+#include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
-#include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt_stl/assert.hpp>
-#include <initializer_list>
-#include <map>
-#include <tuple>
-#include <unordered_map>
+
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <limits>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
-namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn {
-namespace {
-
-// Every buffer base the dataflow kernels read, as ONE block of COMMON runtime args: [0] x, [1] counts,
-// [2] global_expert_idx_table, [3] start (expert_region_offsets), [4] output, [5] unused (0), then from
-// kCommonWeightsBase the per-expert weight and bias bases, role-major with experts_per_chip per role: gate, up, down,
-// and (fuse_bias) gate, up and down bias. The kernels read the same layout; the per-core slots these used to take
-// stay, zeroed, so no other offset moved.
-//
-// Common rather than per core because every core reads the same addresses. Per core they were ~11k buffer bindings
-// a program, every one re-patched on each program-cache hit.
-constexpr uint32_t kCommonWeightsBase = 6;
-
-tt::tt_metal::KernelDescriptor::RTArgList routed_expert_common_args(
-    Buffer* x,
-    Buffer* counts,
-    Buffer* global_expert_idx_table,
-    Buffer* start,
-    Buffer* output,
-    const std::vector<Tensor>& gate,
-    const std::vector<Tensor>& up,
-    const std::vector<Tensor>& down,
-    const std::vector<Tensor>& gate_biases,
-    const std::vector<Tensor>& up_biases,
-    const std::vector<Tensor>& down_biases,
-    bool fuse_bias) {
-    tt::tt_metal::KernelDescriptor::RTArgList args;
-    args.reserve(kCommonWeightsBase + ((3 + (fuse_bias ? 3 : 0)) * gate.size()));
-    for (Buffer* buffer : {x, counts, global_expert_idx_table, start, output}) {
-        args.push_back(buffer);
-    }
-    args.push_back(0u);  // unused
-    for (const auto* role : {&gate, &up, &down}) {
-        for (const auto& tensor : *role) {
-            args.push_back(tensor.buffer());
-        }
-    }
-    if (fuse_bias) {
-        for (const auto* role : {&gate_biases, &up_biases, &down_biases}) {
-            for (const auto& tensor : *role) {
-                args.push_back(tensor.buffer());
-            }
-        }
-    }
-    return args;
-}
-
-}  // namespace
-}  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn
+#include "ttnn/operation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn::unified {
 
 namespace {
+constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
+
 bool is_dram_interleaved(const ttnn::Tensor& t) {
     const auto& mem = t.memory_config();
     return mem.buffer_type() == tt::tt_metal::BufferType::DRAM &&
@@ -121,58 +65,63 @@ bool is_dram_nd_sharded_by_tile_rows(const ttnn::Tensor& t) {
     return shard_shape[-2] >= tt::constants::TILE_HEIGHT && shard_shape[-2] % tt::constants::TILE_HEIGHT == 0 &&
            shard_shape[-1] % tt::constants::TILE_WIDTH == 0;
 }
-constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
 
-// CB index allocation (kept stable across kernels via named compile-time args).
-//
-// Nothing downstream hardcodes these: every kernel takes its CB ids as compile-time args. The block
-// starts at 25, where the fused half's block (0..24) used to end, so the program is unchanged.
-constexpr uint32_t CB_BASE = 25;
-// Tilize-once output: the helper asserts its CB index is below 32 (see CB_X_RM), so it takes
-// the base slot. CB_IN0_X is no longer a tilize operand and moves above the 25..31 block.
-constexpr uint32_t CB_X_TILIZED = CB_BASE + 0;
-constexpr uint32_t CB_IN0_X = CB_BASE + 20;
-constexpr uint32_t CB_IN1_GATE = CB_BASE + 16;
-constexpr uint32_t CB_IN1_UP = CB_BASE + 2;
-constexpr uint32_t CB_IN1_DOWN = CB_BASE + 3;
-constexpr uint32_t CB_GATE_INT = CB_BASE + 4;
-constexpr uint32_t CB_UP_INT = CB_BASE + 5;
-constexpr uint32_t CB_ACTIVATED = CB_BASE + 6;
-constexpr uint32_t CB_PARTIALS_GU = CB_BASE + 7;
-constexpr uint32_t CB_PARTIALS_D = CB_BASE + 8;
-constexpr uint32_t CB_OUT = CB_BASE + 9;
-constexpr uint32_t CB_COUNTS_SCRATCH = CB_BASE + 10;
-constexpr uint32_t CB_IDX_SCRATCH = CB_BASE + 11;
-constexpr uint32_t CB_IN0_DOWN_FULL = CB_BASE + 12;
+using tt::tt_metal::DFBSpecName;
+using tt::tt_metal::KernelSpecName;
+using tt::tt_metal::SemaphoreSpecName;
+using tt::tt_metal::TensorParamName;
+
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
+
+const DFBSpecName CB_IN0_X{"in0_x"};
+const DFBSpecName CB_IN1_GATE{"in1_gate"};
+const DFBSpecName CB_IN1_UP{"in1_up"};
+const DFBSpecName CB_IN1_DOWN{"in1_down"};
+const DFBSpecName CB_GATE_INT{"gate_intermed"};
+const DFBSpecName CB_ACTIVATED{"activated"};
+const DFBSpecName CB_PARTIALS_GU{"mm_partials_gu"};
+const DFBSpecName CB_PARTIALS_D{"mm_partials_d"};
+const DFBSpecName CB_OUT{"out"};
+const DFBSpecName CB_COUNTS_SCRATCH{"counts_scratch"};
+const DFBSpecName CB_IDX_SCRATCH{"idx_scratch"};
+const DFBSpecName CB_IN0_DOWN_FULL{"in0_down_full"};
 // Second gate/up matmul partials CB. With the fused gate+up phase, each
 // K-block accumulates simultaneously into partials_gu (gate matmul) and
 // partials_up (up matmul) using the SAME shared x K-block — one x read
 // per K-block feeds both matmuls instead of two.
-constexpr uint32_t CB_PARTIALS_UP = CB_BASE + 13;
-// CB_BASE + 14 is unused: the writer once had its own `start` scratch there.
+const DFBSpecName CB_PARTIALS_UP{"mm_partials_up"};
 // The `start` (expert_region_offsets) scratch, shared by reader and writer: the
 // reader offsets its x reads by start[global_id] and the writer adds
 // start[global_id]/TILE tile-rows to every output row. The reader's counts
 // broadcast fills it once on every core, before the counts push the writer
 // waits on; neither RISC writes it afterwards.
-constexpr uint32_t CB_START_SCRATCH_READER = CB_BASE + 15;
+const DFBSpecName CB_START_SCRATCH_READER{"start_scratch"};
 // Row-major bf16 staging for x when x_is_row_major: the reader fills it with
 // row-major sticks and the compute kernel tilizes it to bf8_b into CB_IN0_X.
 // Allocated ONLY in row-major mode (unlike the tiny start scratches, this is a
 // full per-K-block bf16 block, so allocating it unconditionally would grow the
-// bf8_b path's L1). The CT-arg index is passed either way; the CB just isn't
-// created (and never touched by the kernels) when x is already TILE.
-// Swapped down out of the +16 slot it would otherwise take: tilize_helpers.inl asserts both
-// the tilize input (this) and its output (CB_X_TILIZED) are below CB index 32, which is stricter
-// than the 64 slots the hardware has.
-constexpr uint32_t CB_X_RM = CB_BASE + 1;
+// bf8_b path's L1). Not bound (and never touched by the kernels) when x is
+// already TILE.
+const DFBSpecName CB_X_RM{"x_rm"};
 // Optional per-expert projection biases (gpt-oss, FUSE_BIAS). Each holds this
 // core's N-column slice of the (1, N) bias, read once by the reader and added
 // by the compute kernel (gate/up before the activation, down after the down
 // matmul). Allocated only when op.fuse_bias.
-constexpr uint32_t CB_GATE_BIAS = CB_BASE + 17;
-constexpr uint32_t CB_UP_BIAS = CB_BASE + 18;
-constexpr uint32_t CB_DOWN_BIAS = CB_BASE + 19;
+const DFBSpecName CB_GATE_BIAS{"gate_bias"};
+const DFBSpecName CB_UP_BIAS{"up_bias"};
+const DFBSpecName CB_DOWN_BIAS{"down_bias"};
+// bf8_b x staging for tilize-once (x_is_row_major only): per gate/up K-block, the M-row's
+// owner core (adaptive_chunk::x_owner_col) tilizes its cb_x_rm block into here, and its reader
+// multicasts it into every row core's CB_IN0_X. Allocated only in row-major mode.
+const DFBSpecName CB_X_TILIZED{"x_tilized"};
+
+const TensorParamName X{"x"};
+const TensorParamName COUNTS{"counts"};
+const TensorParamName IDX_TABLE{"idx_table"};
+const TensorParamName START{"start"};
+const TensorParamName OUT{"out"};
 
 // Tile columns per DRAM ND shard of a weight tensor, or 0 when it is not ND-sharded (the
 // interleaved default). The kernels take this as a compile-time arg and coalesce a shard row into
@@ -189,14 +138,45 @@ uint32_t nd_shard_n_tiles(const ttnn::Tensor& w) {
     }
     return static_cast<uint32_t>(spec->shard_shape[-1]) / TILE;
 }
+
+// Per-expert weight and bias tensor parameters: "<list>_<local expert>", e.g. gate_proj_3. The kernels
+// reach them through one tensor binding sequence per list, in local-expert order.
+TensorParamName list_param(const char* list, uint32_t local_expert_id) {
+    return TensorParamName{std::string(list) + "_" + std::to_string(local_expert_id)};
+}
+
+// Every TensorParameter, bound on the cache miss and refreshed on every hit: x, counts, index table,
+// region offsets, output, gate/up/down weights and the optional biases.
+template <typename Inputs>
+void add_tensor_args(
+    tt::tt_metal::ProgramRunArgs& run_args, const Inputs& t, const Tensor& tensor_return_value, bool fuse_bias) {
+    TT_FATAL(t.expert_region_offsets.has_value(), "expert_region_offsets is required");
+    run_args.tensor_args.emplace(X, t.x.mesh_tensor());
+    run_args.tensor_args.emplace(COUNTS, t.counts.mesh_tensor());
+    run_args.tensor_args.emplace(IDX_TABLE, t.global_expert_idx_table.mesh_tensor());
+    run_args.tensor_args.emplace(START, t.expert_region_offsets->mesh_tensor());
+    run_args.tensor_args.emplace(OUT, tensor_return_value.mesh_tensor());
+    for (const auto& [list, tensors] : std::initializer_list<std::pair<const char*, const std::vector<Tensor>&>>{
+             {"gate_proj", t.gate_projs}, {"up_proj", t.up_projs}, {"down_proj", t.down_projs}}) {
+        for (uint32_t e = 0; e < tensors.size(); ++e) {
+            run_args.tensor_args.emplace(list_param(list, e), tensors[e].mesh_tensor());
+        }
+    }
+    if (fuse_bias) {
+        for (const auto& [list, tensors] : std::initializer_list<std::pair<const char*, const std::vector<Tensor>&>>{
+                 {"gate_bias", t.gate_biases}, {"up_bias", t.up_biases}, {"down_bias", t.down_biases}}) {
+            for (uint32_t e = 0; e < tensors.size(); ++e) {
+                run_args.tensor_args.emplace(list_param(list, e), tensors[e].mesh_tensor());
+            }
+        }
+    }
+}
 }  // namespace
 
-void append_to_descriptor(
-    tt::tt_metal::ProgramDescriptor& descriptor,
-    uint32_t& next_semaphore_id,
-    const UnifiedRoutedExpertFfnParams& op,
-    const UnifiedRoutedExpertFfnInputs& t,
-    Tensor& tensor_return_value) {
+ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    const UnifiedRoutedExpertFfnParams& op, const UnifiedRoutedExpertFfnInputs& t, Tensor& tensor_return_value) {
+    using namespace tt::tt_metal;
+
     // All local experts share one shape/dtype (validated), so the program is
     // built once against expert 0's weights; the kernels loop over experts and
     // vary only the per-expert base address.
@@ -389,6 +369,27 @@ void append_to_descriptor(
         d_sub_w = std::min<uint32_t>(DST_CAPACITY, per_core_N_d);
     }
     const uint32_t d_out_subblock_w = d_sub_w;
+    // Ceil, not exact: the last subblock may be narrower (d_out_subblock_w_tail). Equal to the
+    // exact division whenever the width divides, which is every shape but the ragged one.
+    const uint32_t d_in1_num_subblocks = (per_core_N_d + d_out_subblock_w - 1) / d_out_subblock_w;
+    const uint32_t d_out_subblock_w_tail = per_core_N_d - (d_in1_num_subblocks - 1) * d_out_subblock_w;
+    const bool d_subblocks_exact = (d_out_subblock_w_tail == d_out_subblock_w);
+
+    // Output CB: writer drains one subblock at a time. 2-subblock staging
+    // pipelines compute/writer one-ahead and is safe under the tightest L1
+    // budget (the 256-expert / 32-per-chip case the unfused path is run on).
+    constexpr uint32_t cb_out_stage_count = 2u;
+    // A CB wraps only when a push lands EXACTLY on fifo_limit (adaptive_chunk.hpp). On a ragged
+    // subblock grid the pushes alternate width and tail, so a ring sized in SUBBLOCKS is never hit
+    // exactly and the write pointer walks off into neighbouring L1. Size the ragged case in whole
+    // output ROWS -- the row period per_core_N_d is what the push sequence repeats on. Exact grids
+    // keep the original subblock sizing.
+    //
+    // Sized here, ahead of the L1 fitter, because cb_footprint_bytes must budget the ring that is
+    // actually allocated: the ragged row-sized ring is ceil(per_core_N_d / d_out_subblock_w) times
+    // the exact-grid one (22 tiles vs 16 on the 11-column grid).
+    const uint32_t cb_out_tiles =
+        d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d) * cb_out_stage_count;
 
     // -------------------------- data formats / tile sizes -----------------
     const tt::DataFormat x_df = tt::tt_metal::datatype_to_dataformat_converter(t.x.dtype());
@@ -567,10 +568,6 @@ void append_to_descriptor(
     const uint32_t gu_out_block_num_tiles = per_core_M * per_core_N_gu;
 
     const uint32_t d_in0_num_subblocks = per_core_M / d_out_subblock_h;
-    // Ceil, not exact: the last subblock may be narrower (d_out_subblock_w_tail). Equal to the
-    // exact division whenever the width divides, which is every shape but the ragged one.
-    const uint32_t d_in1_num_subblocks = (per_core_N_d + d_out_subblock_w - 1) / d_out_subblock_w;
-    const uint32_t d_out_subblock_w_tail = per_core_N_d - (d_in1_num_subblocks - 1) * d_out_subblock_w;
     const uint32_t d_in0_block_num_tiles = per_core_M * in0_block_w_d;
     const uint32_t d_in0_subblock_num_tiles = d_out_subblock_h * in0_block_w_d;
     const uint32_t d_in1_block_num_tiles = in0_block_w_d * per_core_N_d;
@@ -582,24 +579,30 @@ void append_to_descriptor(
     const CoreRange core_range({0, ORIGIN_Y}, {GRID_X - 1, ORIGIN_Y + GRID_Y - 1});
     const CoreRangeSet core_range_set{core_range};
 
-    // Representative expert-0 buffers: one TensorAccessorArgs layout descriptor
-    // per weight role covers every expert (identical shape/layout), and the
-    // kernels build a per-expert accessor from that descriptor + the per-expert
-    // base address (passed as a runtime-arg).
-    auto* x_buffer = t.x.buffer();
+    // Expert-0 buffers stand for every expert (identical shape/layout, validated);
+    // each expert's weights are their own tensor binding.
+    const auto* x_buffer = &t.x.mesh_buffer();
     const auto* gate_buffer = &t.gate_projs[0].mesh_buffer();
     const auto* up_buffer = &t.up_projs[0].mesh_buffer();
     const auto* down_buffer = &t.down_projs[0].mesh_buffer();
-    auto* counts_buffer = t.counts.buffer();
-    auto* idx_buffer = t.global_expert_idx_table.buffer();
+    const auto* counts_buffer = &t.counts.mesh_buffer();
+    const auto* idx_buffer = &t.global_expert_idx_table.mesh_buffer();
     auto* out_buffer = tensor_return_value.buffer();
+    TT_FATAL(x_buffer != nullptr, "x buffer must be allocated on device");
+    TT_FATAL(gate_buffer != nullptr, "gate weight buffer must be allocated on device");
+    TT_FATAL(up_buffer != nullptr, "up weight buffer must be allocated on device");
+    TT_FATAL(down_buffer != nullptr, "down weight buffer must be allocated on device");
+    TT_FATAL(counts_buffer != nullptr, "counts buffer must be allocated on device");
+    TT_FATAL(idx_buffer != nullptr, "global_expert_idx_table buffer must be allocated on device");
+    TT_FATAL(out_buffer != nullptr, "output buffer must be allocated on device");
 
     // expert_region_offsets is a mandatory input (validated in the device op):
     // the writer always writes an expert's output straight into the shared
     // output buffer at start[global_id]/TILE tile-rows (fusing
     // deepseek_prefill::insert), and the reader always reads x from the
     // same region.
-    auto* start_buffer = t.expert_region_offsets->buffer();
+    const auto* start_buffer = &t.expert_region_offsets->mesh_buffer();
+    TT_FATAL(start_buffer != nullptr, "expert_region_offsets buffer must be allocated on device");
     // dst_M_tiles bounds destination writes: the shared output buffer's
     // tile-row count.
     const uint32_t dst_M_tiles = tensor_return_value.padded_shape()[-2] / TILE;
@@ -613,27 +616,19 @@ void append_to_descriptor(
     // mcast-sets `valid` to 1 on all receivers; receivers wait for valid==1.
     // Same sem pair is reused across gate/up/down phases (phases are
     // sequential, sem values reset between K-blocks).
-    // Descriptor semaphores carry explicit ids, from the caller's counter.
-    auto make_sem = [&]() {
-        const uint32_t id = next_semaphore_id++;
-        descriptor.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
-            .id = id,
-            .core_type = tt::CoreType::WORKER,
-            .core_ranges = core_range_set,
-            .initial_value = 0,
-        });
-        return id;
+    Group<SemaphoreSpec> semaphores;
+    auto add_semaphore = [&](const char* name) {
+        semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{name}, .target_nodes = core_range_set});
     };
-
-    const uint32_t in1_ready_sem_id = make_sem();
-    const uint32_t in1_valid_sem_id = make_sem();
+    add_semaphore("in1_ready");
+    add_semaphore("in1_valid");
     // in0 (x) multicast within M-row groups: sender at (gx=0, gy) reads x
     // for that M-row, mcasts to (gx=1..GRID_X-1, gy). Used for phases 1 and
     // 2 (gate and up matmul) where every core in a row needs the same x
     // slice. Phase 4 uses cb_in0_down_full (sourced from DRAM scratch) so
     // doesn't use this pair.
-    const uint32_t in0_ready_sem_id = make_sem();
-    const uint32_t in0_valid_sem_id = make_sem();
+    add_semaphore("in0_ready");
+    add_semaphore("in0_valid");
     // Activated multicast sems (phase 4): replace the DRAM scratch round-trip
     // with an L1 NoC mcast. For phase-4 K-block kb, sender = core at
     // (gx=kb, my_mt). Sender's reader mcasts its cb_activated block to all
@@ -641,8 +636,8 @@ void append_to_descriptor(
     // act_valid_sem; sender waits on act_ready_sem reaching GRID_X-1 incs from
     // the 7 receivers. Sender position rotates per K-block so each core takes
     // a turn as sender exactly once per chunk.
-    const uint32_t act_ready_sem_id = make_sem();
-    const uint32_t act_valid_sem_id = make_sem();
+    add_semaphore("act_ready");
+    add_semaphore("act_valid");
     // Two-RISC weight read: use the writer (BRISC, idle until the down output)
     // as a second read engine for `up`, read on NoC 1 concurrent with the
     // reader's NoC-0 `gate` read. Two delivery schemes:
@@ -668,7 +663,7 @@ void append_to_descriptor(
     // Local same-core handshake sems (UP_SPLIT only): up_go (reader -> writer:
     // slot reserved) and up_done (writer -> reader: up in L1). Monotonic.
     // COUNTS_BCAST: one core reads counts/idx and multicasts them; this gates the rest.
-    const uint32_t counts_valid_sem_id = make_sem();
+    add_semaphore("counts_valid");
     // DOWN_SPLIT: share each down K-block's K-rows between the reader (NoC 0) and the
     // writer (NoC 1). The down read was the only weight read left on the reader's
     // critical path once UP_SPLIT hides gate/up.
@@ -696,8 +691,10 @@ void append_to_descriptor(
     // trusting this in production. Set DS_NO_WRITER_MCAST=1 to fall back to the reader's
     // NoC-0 multicast.
     const bool kWriterMcastsIn1 = std::getenv("DS_NO_WRITER_MCAST") == nullptr;
-    const uint32_t mcast_go_sem_id = kWriterMcastsIn1 ? make_sem() : 0;
-    const uint32_t mcast_done_sem_id = kWriterMcastsIn1 ? make_sem() : 0;
+    // The kernels construct every semaphore unconditionally (an unused mode's handshake is never
+    // touched), so the go/done pairs below are declared whether or not their mode is on.
+    add_semaphore("mcast_go");
+    add_semaphore("mcast_done");
 
     const bool kEnableSplitDown = in0_block_w_d >= 2;
     // Rows the READER keeps; the writer takes [down_split_k, in0_block_w_d).
@@ -706,23 +703,29 @@ void append_to_descriptor(
     // off (up_seq - 1) % slots, which only holds while up_seq counts gate/up blocks
     // alone. Adding down blocks to that counter shifts the up slot by num_blocks_d per
     // chunk and silently corrupts the GATE/UP path from the second chunk on.
-    const uint32_t down_go_sem_id = kEnableSplitDown ? make_sem() : 0;
-    const uint32_t down_done_sem_id = kEnableSplitDown ? make_sem() : 0;
-    const uint32_t up_go_sem_id = (up_mode == 2) ? make_sem() : 0;
-    const uint32_t up_done_sem_id = (up_mode == 2) ? make_sem() : 0;
+    add_semaphore("down_go");
+    add_semaphore("down_done");
+    add_semaphore("up_go");
+    add_semaphore("up_done");
 
-    // -------------------------- circular buffers --------------------------
+    // -------------------------- dataflow buffers --------------------------
     // Double-buffered DRAM-streamed inputs.
-    auto make_cb = [&](uint32_t cb_idx, tt::DataFormat fmt, uint32_t num_tiles, uint32_t tile_bytes) {
-        descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = num_tiles * tile_bytes,
-            .core_ranges = core_range_set,
-            .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_idx),
-                .data_format = fmt,
-                .page_size = tile_bytes,
-            }},
-        });
+    // multi_bound: a third kernel besides the FIFO producer and consumer touches the DFB (the
+    // writer fills or multicasts the reader's weight entries, or reads the resident counts/idx).
+    Group<DataflowBufferSpec> dataflow_buffers;
+    auto make_cb = [&](const DFBSpecName& name,
+                       tt::DataFormat fmt,
+                       uint32_t num_tiles,
+                       uint32_t tile_bytes,
+                       bool multi_bound = false) {
+        DataflowBufferSpec spec{
+            .unique_id = name,
+            .entry_size = tile_bytes,
+            .num_entries = num_tiles,
+            .data_format_metadata = fmt,
+        };
+        spec.advanced_options.allow_instance_multi_binding = multi_bound;
+        dataflow_buffers.push_back(std::move(spec));
     };
 
     // Single-buffered DRAM-streamed inputs (no double-buffer) to fit L1.
@@ -748,9 +751,9 @@ void append_to_descriptor(
             tt::tile_size(tt::DataFormat::Float16_b));
         make_cb(CB_X_TILIZED, in0_x_df, /*tiles=*/gu_in0_block_num_tiles, in0_x_tile_size);
     }
-    make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size);
-    make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * 2, up_tile_size);
-    make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * 2, down_tile_size);
+    make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size, /*multi_bound=*/true);
+    make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * 2, up_tile_size, /*multi_bound=*/true);
+    make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * 2, down_tile_size, /*multi_bound=*/true);
     // Intermediate L1 buffers hold one full per-core block each.
     make_cb(CB_GATE_INT, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
     // cb_up_intermed removed — multiply reads cb_partials_up directly.
@@ -773,18 +776,6 @@ void append_to_descriptor(
         partials_d_df,
         /*tiles=*/d_out_block_num_tiles,
         partials_d_tile_size);
-    // Output CB: writer drains one subblock at a time. 2-subblock staging
-    // pipelines compute/writer one-ahead and is safe under the tightest L1
-    // budget (the 256-expert / 32-per-chip case the unfused path is run on).
-    constexpr uint32_t cb_out_stage_count = 2u;
-    // A CB wraps only when a push lands EXACTLY on fifo_limit (adaptive_chunk.hpp). On a ragged
-    // subblock grid the pushes alternate width and tail, so a ring sized in SUBBLOCKS is never hit
-    // exactly and the write pointer walks off into neighbouring L1. Size the ragged case in whole
-    // output ROWS -- the row period per_core_N_d is what the push sequence repeats on. Exact grids
-    // keep the original subblock sizing.
-    const bool d_subblocks_exact = (d_out_subblock_w_tail == d_out_subblock_w);
-    const uint32_t cb_out_tiles =
-        d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d) * cb_out_stage_count;
     make_cb(
         CB_OUT,
         out_df,
@@ -859,35 +850,19 @@ void append_to_descriptor(
     // host-side-validated MAX_GLOBAL_EXPERTS limit.
     const uint32_t counts_num_entries = static_cast<uint32_t>(t.counts.logical_shape()[-1]);
     const uint32_t idx_num_entries = static_cast<uint32_t>(t.global_expert_idx_table.logical_shape()[-1]);
-    uint32_t counts_scratch_bytes = std::max<uint32_t>(
+    const uint32_t counts_scratch_bytes = std::max<uint32_t>(
         static_cast<uint32_t>(counts_buffer->aligned_page_size()),
         counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
     const uint32_t idx_scratch_bytes = std::max<uint32_t>(
         static_cast<uint32_t>(idx_buffer->aligned_page_size()),
         idx_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
-    descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = counts_scratch_bytes,
-        .core_ranges = core_range_set,
-        .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CB_COUNTS_SCRATCH),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = counts_scratch_bytes,
-        }},
-    });
+    make_cb(CB_COUNTS_SCRATCH, tt::DataFormat::UInt32, /*tiles=*/1, counts_scratch_bytes, /*multi_bound=*/true);
     // CB_IDX_SCRATCH holds the device-side global_expert_idx_table page so
     // reader/compute/writer can resolve `global_expert_id =
     // idx_table[local_expert_id]` without re-reading DRAM. Sized the same way:
     // a single-chip deployment can place all experts locally, so the idx table
     // may itself be up to MAX_GLOBAL_EXPERTS entries.
-    descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = idx_scratch_bytes,
-        .core_ranges = core_range_set,
-        .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CB_IDX_SCRATCH),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = idx_scratch_bytes,
-        }},
-    });
+    make_cb(CB_IDX_SCRATCH, tt::DataFormat::UInt32, /*tiles=*/1, idx_scratch_bytes, /*multi_bound=*/true);
 
     // CB_START_SCRATCH_READER holds the device-side `start` (expert_region_offsets)
     // page for reader and writer. Same sizing rationale as the counts scratch:
@@ -897,15 +872,7 @@ void append_to_descriptor(
     const uint32_t start_scratch_bytes = std::max<uint32_t>(
         static_cast<uint32_t>(start_buffer->aligned_page_size()),
         counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
-    descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = start_scratch_bytes,
-        .core_ranges = core_range_set,
-        .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CB_START_SCRATCH_READER),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = start_scratch_bytes,
-        }},
-    });
+    make_cb(CB_START_SCRATCH_READER, tt::DataFormat::UInt32, /*tiles=*/1, start_scratch_bytes);
 
     // Bias CBs (FUSE_BIAS): one full per-core N-column slice each; single-buffered
     // (read once, reused across all chunks). gate/up: per_core_N_gu tiles; down:
@@ -921,318 +888,433 @@ void append_to_descriptor(
         make_cb(CB_DOWN_BIAS, bias_df, /*tiles=*/per_core_N_d, bias_tile_size);
     }
 
-    // -------------------------- kernel build ------------------------------
-    // Reader compile-time args. Order must exactly match the layout the reader
-    // kernel reads via get_compile_time_arg_val(idx) and the TensorAccessor
-    // offsets it computes after the named-arg block.
-    std::vector<uint32_t> reader_ct_args = {
-        CB_IN0_X,
-        CB_IN1_GATE,
-        CB_IN1_UP,
-        CB_IN1_DOWN,
-        CB_IN0_DOWN_FULL,
-        CB_COUNTS_SCRATCH,
-        CB_IDX_SCRATCH,
-        experts_per_chip,
-        per_core_M,
-        per_core_N_gu,
-        per_core_N_d,
-        K_gate_tiles,
-        K_down_tiles,
-        in0_block_w_gu,
-        in0_block_w_d,
-        N_gate_tiles_full,
-        N_down_tiles_full,
-        M_tiles_full,
-        num_chunks,
-        chunk_M_tiles,
-        // CB_ACTIVATED — consumed by the reader during phase 4 L1 mcast.
-        CB_ACTIVATED,
-        // GRID_X — M-row mcast group size, used for both num_dests and the
-        // NoC-table endpoint index.
-        GRID_X,
-        // K_down_tiles_padded — phase-4 K-loop bound. K dim of down is
-        // padded to N_gate_padded so per-K-block sender = gx == kb holds.
-        K_down_tiles_padded,
-        // reader_reads_up — 1 only in LEGACY (reader issues the up DRAM read).
-        static_cast<uint32_t>(reader_reads_up),
-        // reader_mcasts_up — 1 in LEGACY and UP_SPLIT (reader NoC-0 mcasts up).
-        static_cast<uint32_t>(reader_mcasts_up),
-        // CB_START_SCRATCH_READER — L1 page holding the fetched `start` vector.
-        CB_START_SCRATCH_READER,
-        // x_is_row_major — 1 => x is ROW_MAJOR bf16; reader streams sticks into
-        // CB_X_RM and compute tilizes. 0 => x is TILE bf8_b, read directly.
-        static_cast<uint32_t>(op.x_is_row_major),
-        // CB_X_RM — row-major bf16 staging (only allocated/used in row-major mode).
-        CB_X_RM,
-        // TILE_HEIGHT — rows (token-row sticks) per tile-row; sizes the reader's
-        // row-major x reads and its token-count -> tile-row conversion.
-        TILE,
-        // X_RM_ELEM_BYTES — byte size of one row-major x element (x is bf16 in
-        // the row-major path).
-        tt::datum_size(tt::DataFormat::Float16_b),
-        // DOWN_SPLIT: K-rows of each down block this RISC keeps; the writer reads the
-        // rest on NoC 1. Equals in0_block_w_d when the split is off.
-        down_split_k,  // 30
-        // IN1_WRITER_MCAST: 1 => the writer runs the gate/up multicast on NoC 1.
-        static_cast<uint32_t>(kWriterMcastsIn1),  // 31
-        // Active-token band. Experts outside it are dropped like a zero count, so a
-        // hybrid dispatch can hand this op one load regime and moe_fused_swiglu the other
-        // over the SAME counts vector. Wide open by default.
-        op.min_active_tokens,  // 32
-        op.max_active_tokens,  // 33
-        // DRAM ND shard width in tiles per weight stream, 0 when interleaved. Drives the
-        // kernels' read coalescing only — both layouts run the same code path.
-        gu_shard_w,  // 34
-        d_shard_w,   // 35
+    // -------------------------- tensor parameters ---------------------------
+    // One parameter per tensor; each local expert's gate/up/down weights (and biases) are their
+    // own parameters, reached by the kernels through one tensor binding sequence per list.
+    const uint32_t num_lists = fuse_bias ? 6u : 3u;
+    Group<TensorParameter> tensor_parameters = {
+        TensorParameter{.unique_id = X, .spec = t.x.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = COUNTS, .spec = t.counts.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = IDX_TABLE, .spec = t.global_expert_idx_table.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = START, .spec = t.expert_region_offsets->mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = OUT, .spec = tensor_return_value.mesh_tensor().tensor_spec()},
     };
-    tt::tt_metal::TensorAccessorArgs(x_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(gate_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(up_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(down_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(counts_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(idx_buffer).append_to(reader_ct_args);
-    // `start` (= expert_region_offsets) accessor — appended last, matching the
-    // reader's accessor stream. Always read: x is the shared dispatched buffer
-    // and each expert's rows begin at start[global_id].
-    tt::tt_metal::TensorAccessorArgs(start_buffer).append_to(reader_ct_args);
-
-    // FUSE_BIAS: after the `start` accessor, append the 3 bias CB ids then the 3
-    // bias tensor accessors (gate, up, down). The reader reads them at the
-    // offset after start_args.next_compile_time_args_offset(). Only present when
-    // fuse_bias — a distinct program (FUSE_BIAS define is in the cache key).
-    std::map<std::string, std::string> reader_defines{};
-    // adaptive_chunk divides the host-sized max_chunk by this; see kGridY.
-    reader_defines["UNIFIED_RE_GRID_Y"] = std::to_string(GRID_Y);
-    if (fuse_bias) {
-        reader_ct_args.push_back(CB_GATE_BIAS);
-        reader_ct_args.push_back(CB_UP_BIAS);
-        reader_ct_args.push_back(CB_DOWN_BIAS);
-        // Representative expert-0 bias buffers describe the layout; per-expert
-        // bias base addresses are passed as runtime-arg arrays below.
-        tt::tt_metal::TensorAccessorArgs(t.gate_biases[0].buffer()).append_to(reader_ct_args);
-        tt::tt_metal::TensorAccessorArgs(t.up_biases[0].buffer()).append_to(reader_ct_args);
-        tt::tt_metal::TensorAccessorArgs(t.down_biases[0].buffer()).append_to(reader_ct_args);
-        reader_defines["FUSE_BIAS"] = "1";
+    const std::tuple<const char*, const char*, const std::vector<Tensor>*> lists[] = {
+        {"gate_proj", "gate_projs", &t.gate_projs},
+        {"up_proj", "up_projs", &t.up_projs},
+        {"down_proj", "down_projs", &t.down_projs},
+        {"gate_bias", "gate_biases", &t.gate_biases},
+        {"up_bias", "up_biases", &t.up_biases},
+        {"down_bias", "down_biases", &t.down_biases},
+    };
+    for (uint32_t l = 0; l < num_lists; ++l) {
+        const auto& [list, sequence, tensors] = lists[l];
+        for (uint32_t e = 0; e < experts_per_chip; ++e) {
+            tensor_parameters.push_back(
+                TensorParameter{.unique_id = list_param(list, e), .spec = (*tensors)[e].mesh_tensor().tensor_spec()});
+        }
     }
-    tt::tt_metal::KernelDescriptor reader_descriptor{
-        .kernel_source =
+    // Binds lists [first, last) on a kernel: one tensor binding per expert, and the sequence the
+    // kernel indexes by local expert.
+    auto bind_lists = [&](KernelSpec& kernel, uint32_t first, uint32_t last) {
+        for (uint32_t l = first; l < last; ++l) {
+            const auto& [list, sequence, tensors] = lists[l];
+            tt::tt_metal::experimental::KernelAdvancedOptions::TensorBindingSequence binding_sequence{
+                .sequence_name = sequence};
+            for (uint32_t e = 0; e < experts_per_chip; ++e) {
+                const TensorParamName name = list_param(list, e);
+                kernel.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = name, .accessor_name = *name});
+                binding_sequence.members.push_back(*name);
+            }
+            kernel.advanced_options.tensor_binding_sequences.push_back(std::move(binding_sequence));
+        }
+    };
+
+    // -------------------------- kernel build ------------------------------
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = std::filesystem::path(
             "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
             "dataflow/"
-            "unified_routed_expert_ffn_reader.cpp",
-        .source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = core_range_set,
-        .compile_time_args = reader_ct_args,
-        .named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}},
-        .defines = {reader_defines.begin(), reader_defines.end()},
-        .config = tt::tt_metal::ReaderConfigDescriptor{},
+            "unified_routed_expert_ffn_reader.cpp"),
+        .dfb_bindings =
+            {
+                ProducerOf(CB_IN0_X, "in0_x"),
+                ProducerOf(CB_IN1_GATE, "in1_gate"),
+                ProducerOf(CB_IN1_UP, "in1_up"),
+                ProducerOf(CB_IN1_DOWN, "in1_down"),
+                ProducerOf(CB_IN0_DOWN_FULL, "in0_down_full"),
+                ProducerOf(CB_COUNTS_SCRATCH, "counts_scratch"),
+                ProducerOf(CB_IDX_SCRATCH, "idx_scratch"),
+                // CB_ACTIVATED — consumed by the reader during phase 4 L1 mcast.
+                ConsumerOf(CB_ACTIVATED, "activated"),
+                // CB_START_SCRATCH_READER — L1 page holding the fetched `start` vector.
+                ProducerOf(CB_START_SCRATCH_READER, "start_scratch"),
+            },
+        .semaphore_bindings =
+            {
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in1_ready"}, .accessor_name = "in1_ready"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in1_valid"}, .accessor_name = "in1_valid"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in0_ready"}, .accessor_name = "in0_ready"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in0_valid"}, .accessor_name = "in0_valid"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"act_ready"}, .accessor_name = "act_ready"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"act_valid"}, .accessor_name = "act_valid"},
+                SemaphoreBinding{
+                    .semaphore_spec_name = SemaphoreSpecName{"counts_valid"}, .accessor_name = "counts_valid"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"mcast_go"}, .accessor_name = "mcast_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"mcast_done"}, .accessor_name = "mcast_done"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"down_go"}, .accessor_name = "down_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"down_done"}, .accessor_name = "down_done"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"up_go"}, .accessor_name = "up_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"up_done"}, .accessor_name = "up_done"},
+            },
+        // `start` (= expert_region_offsets) accessor. Always read: x is the shared dispatched buffer
+        // and each expert's rows begin at start[global_id].
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = X, .accessor_name = "x"},
+                TensorBinding{.tensor_parameter_name = COUNTS, .accessor_name = "counts"},
+                TensorBinding{.tensor_parameter_name = IDX_TABLE, .accessor_name = "idx_table"},
+                TensorBinding{.tensor_parameter_name = START, .accessor_name = "start"},
+            },
+        .compile_time_args =
+            {
+                {"experts_per_chip", experts_per_chip},
+                {"per_core_M_max", per_core_M},
+                {"per_core_N_gu", per_core_N_gu},
+                {"per_core_N_d", per_core_N_d},
+                {"K_gate_tiles", K_gate_tiles},
+                {"K_down_tiles", K_down_tiles},
+                {"in0_block_w_gu", in0_block_w_gu},
+                {"in0_block_w_d", in0_block_w_d},
+                {"N_gate_tiles_full", N_gate_tiles_full},
+                {"N_down_tiles_full", N_down_tiles_full},
+                {"M_tiles_full", M_tiles_full},
+                {"num_chunks_max", num_chunks},
+                {"chunk_M_max", chunk_M_tiles},
+                // GRID_X — M-row mcast group size, used for both num_dests and the
+                // NoC-table endpoint index.
+                {"GRID_X_NOC", GRID_X},
+                // K_down_tiles_padded — phase-4 K-loop bound. K dim of down is
+                // padded to N_gate_padded so per-K-block sender = gx == kb holds.
+                {"K_down_tiles_padded", K_down_tiles_padded},
+                // reader_reads_up — 1 only in LEGACY (reader issues the up DRAM read).
+                {"reader_reads_up", static_cast<uint32_t>(reader_reads_up)},
+                // reader_mcasts_up — 1 in LEGACY and UP_SPLIT (reader NoC-0 mcasts up).
+                {"reader_mcasts_up", static_cast<uint32_t>(reader_mcasts_up)},
+                // x_is_row_major — 1 => x is ROW_MAJOR bf16; reader streams sticks into
+                // CB_X_RM and compute tilizes. 0 => x is TILE bf8_b, read directly.
+                {"x_is_row_major", static_cast<uint32_t>(op.x_is_row_major)},
+                // TILE_HEIGHT — rows (token-row sticks) per tile-row; sizes the reader's
+                // row-major x reads and its token-count -> tile-row conversion.
+                {"TILE_HEIGHT", TILE},
+                // X_RM_ELEM_BYTES — byte size of one row-major x element (x is bf16 in
+                // the row-major path).
+                {"X_RM_ELEM_BYTES", tt::datum_size(tt::DataFormat::Float16_b)},
+                // DOWN_SPLIT: K-rows of each down block this RISC keeps; the writer reads the
+                // rest on NoC 1. Equals in0_block_w_d when the split is off.
+                {"down_split_k", down_split_k},
+                // IN1_WRITER_MCAST: 1 => the writer runs the gate/up multicast on NoC 1.
+                {"writer_mcasts_in1", static_cast<uint32_t>(kWriterMcastsIn1)},
+                // Active-token band. Experts outside it are dropped like a zero count, so a
+                // hybrid dispatch can hand this op one load regime and moe_fused_swiglu the other
+                // over the SAME counts vector. Wide open by default.
+                {"min_active_tokens", op.min_active_tokens},
+                {"max_active_tokens", op.max_active_tokens},
+                // DRAM ND shard width in tiles per weight stream, 0 when interleaved. Drives the
+                // kernels' read coalescing only — both layouts run the same code path.
+                {"GU_SHARD_W", gu_shard_w},
+                {"D_SHARD_W", d_shard_w},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"my_mt",
+                     "my_nt_gu",
+                     "my_nt_d",
+                     "is_in1_sender",
+                     "in1_num_receivers",
+                     "in1_mcast_nx_start",
+                     "in1_mcast_ny_start",
+                     "in1_mcast_nx_end",
+                     "in1_mcast_ny_end",
+                     "in1_sender_nx",
+                     "in1_sender_ny",
+                     "is_in0_sender",
+                     "in0_num_receivers",
+                     "in0_mcast_nx_start",
+                     "in0_mcast_ny_start",
+                     "in0_mcast_nx_end",
+                     "in0_mcast_ny_end",
+                     "in0_sender_nx",
+                     "in0_sender_ny",
+                     "is_counts_reader",
+                     "cb_nx_start",
+                     "cb_ny_start",
+                     "cb_nx_end",
+                     "cb_ny_end",
+                     "counts_num_receivers"},
+                .runtime_array_args = {{.name = "m_row_noc", .size = 2 * GRID_X}},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-
-    // Writer compile-time args (must match writer's get_compile_time_arg_val order).
-    std::vector<uint32_t> writer_ct_args = {
-        CB_OUT,             // 0
-        per_core_M,         // 1
-        per_core_N_gu,      // 2
-        per_core_N_d,       // 3
-        d_out_subblock_h,   // 4
-        d_out_subblock_w,   // 5
-        N_gate_tiles_full,  // 6
-        N_down_tiles_full,  // 7
-        num_chunks,         // 8
-        chunk_M_tiles,      // 9
-        // device-side count read: writer also waits on the reader's push
-        // and bounds its cb_out drain loop by effective_chunks so it does
-        // not wait forever on chunks compute never pushes.
-        CB_COUNTS_SCRATCH,  // 10
-        CB_IDX_SCRATCH,     // 11
-        experts_per_chip,   // 12
-        // M_tiles_full: needed for the writer to skip OOB output writes when
-        // M_tiles_full doesn't divide chunk_M_tiles. The last chunk runs
-        // chunk_M_tiles rows per core, of which only those < M_tiles_full
-        // correspond to real output rows in the tensor.
-        M_tiles_full,  // 13
-        // dst_M_tiles: tile-row count of the shared destination buffer, which
-        // bounds the writer's destination rows.
-        dst_M_tiles,              // 14
-        CB_START_SCRATCH_READER,  // 15: shared with the reader (counts broadcast)
-        // UP_SPLIT up-weight read: CB + dims let the writer replicate the gate
-        // read on NoC 1, and writer_split_up gates it (1 = UP_SPLIT).
-        CB_IN1_UP,                            // 16
-        in0_block_w_gu,                       // 17
-        K_gate_tiles,                         // 18
-        static_cast<uint32_t>(up_mode == 2),  // 19 writer_split_up
-        // DOWN_SPLIT down-weight read: the writer reads the UPPER K-rows of each down block
-        // on NoC 1 while the reader reads the lower rows on NoC 0.
-        CB_IN1_DOWN,            // 20
-        in0_block_w_d,          // 21
-        K_down_tiles,           // 22
-        d_num_blocks,           // 23
-        d_in1_block_num_tiles,  // 24
-        down_split_k,           // 25 rows the READER keeps
-        // IN1_WRITER_MCAST: cb_in1_gate so the writer can multicast it, plus the flag.
-        CB_IN1_GATE,                              // 26
-        static_cast<uint32_t>(kWriterMcastsIn1),  // 27 writer_mcasts_in1
-        // Active-token band, after the DOWN_SPLIT block rather than at 20/21.
-        op.min_active_tokens,  // 28
-        op.max_active_tokens,  // 29
-        // DRAM ND shard widths, matching the reader's args 34/35.
-        gu_shard_w,  // 30
-        d_shard_w,   // 31
-        // Width of the LAST down N-subblock; equals d_out_subblock_w unless the subblock grid
-        // is ragged (see the program factory). The drain must not wait on tiles the compute
-        // kernel never packs.
-        d_out_subblock_w_tail,  // 32
-    };
-    // Accessor compile-arg stream order MUST match the writer kernel:
-    // out, then start, then up (UP_SPLIT).
-    tt::tt_metal::TensorAccessorArgs(out_buffer).append_to(writer_ct_args);
-    tt::tt_metal::TensorAccessorArgs(start_buffer).append_to(writer_ct_args);
-    // up accessor follows start; used only when the writer handles `up`.
-    tt::tt_metal::TensorAccessorArgs(up_buffer).append_to(writer_ct_args);
-    // DOWN_SPLIT: down accessor follows up in the writer's compile-arg stream.
-    tt::tt_metal::TensorAccessorArgs(down_buffer).append_to(writer_ct_args);
-
-    tt::tt_metal::KernelDescriptor writer_descriptor{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
-            "dataflow/"
-            "unified_routed_expert_ffn_writer.cpp",
-        .source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = core_range_set,
-        .compile_time_args = writer_ct_args,
-        .defines = tt::tt_metal::KernelDescriptor::Defines{{"UNIFIED_RE_GRID_Y", std::to_string(GRID_Y)}},
-        .config = tt::tt_metal::WriterConfigDescriptor{},
-    };
-
-    // Compute kernel compile-time args: positional + named CB ids.
-    std::vector<uint32_t> compute_ct_args = {
-        // gate
-        in0_block_w_gu,
-        gu_in0_num_subblocks,
-        gu_in0_block_num_tiles,
-        gu_in0_subblock_num_tiles,
-        gu_in1_num_subblocks,
-        gu_in1_block_num_tiles,
-        gu_in1_block_w,
-        gu_num_blocks,
-        // up
-        in0_block_w_gu,
-        gu_in0_num_subblocks,
-        gu_in0_block_num_tiles,
-        gu_in0_subblock_num_tiles,
-        gu_in1_num_subblocks,
-        gu_in1_block_num_tiles,
-        gu_in1_block_w,
-        gu_num_blocks,
-        // down
-        in0_block_w_d,
-        d_in0_num_subblocks,
-        d_in0_block_num_tiles,
-        d_in0_subblock_num_tiles,
-        d_in1_num_subblocks,
-        d_in1_block_num_tiles,
-        d_in1_block_w,
-        d_num_blocks,
-        // gate/up out subblock
-        gu_out_subblock_h,
-        gu_out_subblock_w,
-        gu_out_block_num_tiles,
-        // down out subblock
-        d_out_subblock_h,
-        d_out_subblock_w,
-        d_out_subblock_w_tail,
-        d_out_block_num_tiles,
-        // chunk loop control
-        num_chunks,
-        experts_per_chip,
-        chunk_M_tiles,
-        // x_is_row_major — 1 => compute tilizes CB_X_RM -> CB_IN0_X before the
-        // gate/up matmul. 0 => x already TILE in CB_IN0_X (no tilize).
-        static_cast<uint32_t>(op.x_is_row_major),
-        // Real (unpadded) down-K tile count. Lets the compute skip the down
-        // matmul over the last K-block's tail padding tiles (zero-activated)
-        // instead of computing dead MACs.
-        K_down_tiles,
-        op.min_active_tokens,
-        op.max_active_tokens,
-    };
-    std::unordered_map<std::string, uint32_t> compute_named_args = {
-        // Row-major bf16 x staging (x_is_row_major only); tilize input CB.
-        {"cb_x_rm", CB_X_RM},
-        // bf8_b tilize-once staging (x_is_row_major only); tilize output on owner cores.
-        {"cb_x_tilized", CB_X_TILIZED},
-        {"cb_in0_x", CB_IN0_X},
-        {"cb_in1_gate", CB_IN1_GATE},
-        {"cb_in1_up", CB_IN1_UP},
-        {"cb_in1_down", CB_IN1_DOWN},
-        {"cb_gate_intermed", CB_GATE_INT},
-        {"cb_up_intermed", CB_UP_INT},
-        {"cb_activated", CB_ACTIVATED},
-        {"cb_in0_down_full", CB_IN0_DOWN_FULL},
-        {"cb_mm_partials_gu", CB_PARTIALS_GU},
-        {"cb_mm_partials_up", CB_PARTIALS_UP},
-        {"cb_mm_partials_d", CB_PARTIALS_D},
-        {"cb_out", CB_OUT},
-        // For device-side count read: compute waits on the reader's push and
-        // bounds its chunk loop by effective_chunks = ceil(count/chunk_M_tiles).
-        {"cb_counts_scratch", CB_COUNTS_SCRATCH},
-        {"cb_idx_scratch", CB_IDX_SCRATCH},
-        // Region size in tile-rows: caps the device-provided per-expert count
-        // (adaptive_chunk::clamp_count_tiles). Reader and writer take it as a
-        // positional CT arg; compute has no free positional slot, so it is named.
-        {"m_tiles_full", M_tiles_full},
-    };
+    // FUSE_BIAS: the 3 bias DFBs and the 3 per-expert bias lists. Only present when
+    // fuse_bias — a distinct program (FUSE_BIAS define is in the cache key).
+    bind_lists(reader_spec, 0, num_lists);
     if (fuse_bias) {
-        compute_named_args["cb_gate_bias"] = CB_GATE_BIAS;
-        compute_named_args["cb_up_bias"] = CB_UP_BIAS;
-        compute_named_args["cb_down_bias"] = CB_DOWN_BIAS;
+        reader_spec.compiler_options.defines.emplace("FUSE_BIAS", "1");
+        reader_spec.dfb_bindings.push_back(ProducerOf(CB_GATE_BIAS, "gate_bias"));
+        reader_spec.dfb_bindings.push_back(ProducerOf(CB_UP_BIAS, "up_bias"));
+        reader_spec.dfb_bindings.push_back(ProducerOf(CB_DOWN_BIAS, "down_bias"));
+    }
+    // adaptive_chunk divides the host-sized max_chunk by this; see kGridY.
+    reader_spec.compiler_options.defines.emplace("UNIFIED_RE_GRID_Y", std::to_string(GRID_Y));
+    if (op.x_is_row_major) {
+        reader_spec.compiler_options.defines.emplace("X_IS_ROW_MAJOR", "1");
+        reader_spec.dfb_bindings.push_back(ProducerOf(CB_X_RM, "x_rm"));
+        reader_spec.dfb_bindings.push_back(ConsumerOf(CB_X_TILIZED, "x_tilized"));
+    }
+
+    // The writer only peeks at the reader's weight and start entries (UP_SPLIT / DOWN_SPLIT /
+    // IN1_WRITER_MCAST and the start broadcast), so it binds those DFBs as a consumer.
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
+            "dataflow/"
+            "unified_routed_expert_ffn_writer.cpp"),
+        .dfb_bindings =
+            {
+                ConsumerOf(CB_OUT, "out"),
+                // device-side count read: writer also waits on the reader's push
+                // and bounds its cb_out drain loop by effective_chunks so it does
+                // not wait forever on chunks compute never pushes.
+                ConsumerOf(CB_COUNTS_SCRATCH, "counts_scratch"),
+                ConsumerOf(CB_IDX_SCRATCH, "idx_scratch"),
+                ConsumerOf(CB_START_SCRATCH_READER, "start_scratch"),
+                // UP_SPLIT up-weight read: the writer replicates the gate read on NoC 1.
+                ConsumerOf(CB_IN1_UP, "in1_up"),
+                // DOWN_SPLIT down-weight read: the writer reads the UPPER K-rows of each down block
+                // on NoC 1 while the reader reads the lower rows on NoC 0.
+                ConsumerOf(CB_IN1_DOWN, "in1_down"),
+                // IN1_WRITER_MCAST: cb_in1_gate so the writer can multicast it.
+                ConsumerOf(CB_IN1_GATE, "in1_gate"),
+            },
+        .semaphore_bindings =
+            {
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"up_go"}, .accessor_name = "up_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"up_done"}, .accessor_name = "up_done"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"down_go"}, .accessor_name = "down_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"down_done"}, .accessor_name = "down_done"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in1_ready"}, .accessor_name = "in1_ready"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in1_valid"}, .accessor_name = "in1_valid"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"mcast_go"}, .accessor_name = "mcast_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"mcast_done"}, .accessor_name = "mcast_done"},
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = OUT, .accessor_name = "out"},
+                TensorBinding{.tensor_parameter_name = START, .accessor_name = "start"},
+            },
+        .compile_time_args =
+            {
+                {"per_core_M_max", per_core_M},
+                {"per_core_N_gu", per_core_N_gu},
+                {"per_core_N_d", per_core_N_d},
+                {"d_out_subblock_h", d_out_subblock_h},
+                {"d_out_subblock_w", d_out_subblock_w},
+                {"N_gate_tiles_full", N_gate_tiles_full},
+                {"N_down_tiles_full", N_down_tiles_full},
+                {"num_chunks_max", num_chunks},
+                {"chunk_M_max", chunk_M_tiles},
+                {"experts_per_chip", experts_per_chip},
+                // M_tiles_full: needed for the writer to skip OOB output writes when
+                // M_tiles_full doesn't divide chunk_M_tiles. The last chunk runs
+                // chunk_M_tiles rows per core, of which only those < M_tiles_full
+                // correspond to real output rows in the tensor.
+                {"M_tiles_full", M_tiles_full},
+                // dst_M_tiles: tile-row count of the shared destination buffer, which
+                // bounds the writer's destination rows.
+                {"dst_M_tiles", dst_M_tiles},
+                {"in0_block_w_gu", in0_block_w_gu},
+                {"K_gate_tiles", K_gate_tiles},
+                // writer_split_up gates the UP_SPLIT up-weight read (1 = UP_SPLIT).
+                {"writer_split_up", static_cast<uint32_t>(up_mode == 2)},
+                {"in0_block_w_d", in0_block_w_d},
+                {"K_down_tiles", K_down_tiles},
+                {"num_blocks_d", d_num_blocks},
+                {"d_in1_block_num_tiles", d_in1_block_num_tiles},
+                // Rows the READER keeps.
+                {"down_split_k", down_split_k},
+                {"writer_mcasts_in1", static_cast<uint32_t>(kWriterMcastsIn1)},
+                {"min_active_tokens", op.min_active_tokens},
+                {"max_active_tokens", op.max_active_tokens},
+                // DRAM ND shard widths, matching the reader's.
+                {"GU_SHARD_W", gu_shard_w},
+                {"D_SHARD_W", d_shard_w},
+                // Width of the LAST down N-subblock; equals d_out_subblock_w unless the subblock grid
+                // is ragged (see the program factory). The drain must not wait on tiles the compute
+                // kernel never packs.
+                {"d_out_subblock_w_tail", d_out_subblock_w_tail},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"my_mt",
+                     "my_nt_d",
+                     "my_nt_gu",
+                     "is_up_sender",
+                     // IN1_WRITER_MCAST: the NoC-0 rectangle (the writer swaps the corners for
+                     // NoC 1) and receiver count.
+                     "in1_mcast_nx_start",
+                     "in1_mcast_ny_start",
+                     "in1_mcast_nx_end",
+                     "in1_mcast_ny_end",
+                     "in1_num_receivers"},
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+    // up and down follow start; used only when the writer handles them.
+    bind_lists(writer_spec, 1, 3);
+    writer_spec.compiler_options.defines.emplace("UNIFIED_RE_GRID_Y", std::to_string(GRID_Y));
+
+    // Compute kernel compile-time args.
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
+            "compute/"
+            "fused_swiglu.cpp"),
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                ConsumerOf(CB_IN0_X, "in0_x"),
+                ConsumerOf(CB_IN1_GATE, "in1_gate"),
+                ConsumerOf(CB_IN1_UP, "in1_up"),
+                ConsumerOf(CB_IN1_DOWN, "in1_down"),
+                // gate_intermed is the compute kernel's own (self-loop).
+                ProducerOf(CB_GATE_INT, "gate_intermed"),
+                ConsumerOf(CB_GATE_INT, "gate_intermed"),
+                ProducerOf(CB_ACTIVATED, "activated"),
+                ConsumerOf(CB_IN0_DOWN_FULL, "in0_down_full"),
+                // The matmul partials accumulate in place: a self-loop each.
+                ProducerOf(CB_PARTIALS_GU, "mm_partials_gu"),
+                ConsumerOf(CB_PARTIALS_GU, "mm_partials_gu"),
+                ProducerOf(CB_PARTIALS_UP, "mm_partials_up"),
+                ConsumerOf(CB_PARTIALS_UP, "mm_partials_up"),
+                ProducerOf(CB_PARTIALS_D, "mm_partials_d"),
+                ConsumerOf(CB_PARTIALS_D, "mm_partials_d"),
+                ProducerOf(CB_OUT, "out"),
+                // For device-side count read: compute waits on the reader's push and
+                // bounds its chunk loop by effective_chunks = ceil(count/chunk_M_tiles).
+                ConsumerOf(CB_COUNTS_SCRATCH, "counts_scratch"),
+                ConsumerOf(CB_IDX_SCRATCH, "idx_scratch"),
+            },
+        .compile_time_args =
+            {
+                // gate
+                {"g_in0_block_w", in0_block_w_gu},
+                {"g_in0_num_subblocks", gu_in0_num_subblocks},
+                {"g_in0_block_num_tiles", gu_in0_block_num_tiles},
+                {"g_in0_subblock_num_tiles", gu_in0_subblock_num_tiles},
+                {"g_in1_num_subblocks", gu_in1_num_subblocks},
+                {"g_in1_block_num_tiles", gu_in1_block_num_tiles},
+                {"g_in1_per_core_w", gu_in1_block_w},
+                {"g_num_blocks", gu_num_blocks},
+                // up
+                {"u_in0_block_w", in0_block_w_gu},
+                {"u_in0_num_subblocks", gu_in0_num_subblocks},
+                {"u_in0_block_num_tiles", gu_in0_block_num_tiles},
+                {"u_in0_subblock_num_tiles", gu_in0_subblock_num_tiles},
+                {"u_in1_num_subblocks", gu_in1_num_subblocks},
+                {"u_in1_block_num_tiles", gu_in1_block_num_tiles},
+                {"u_in1_per_core_w", gu_in1_block_w},
+                {"u_num_blocks", gu_num_blocks},
+                // down
+                {"d_in0_block_w", in0_block_w_d},
+                {"d_in0_num_subblocks", d_in0_num_subblocks},
+                {"d_in0_block_num_tiles", d_in0_block_num_tiles},
+                {"d_in0_subblock_num_tiles", d_in0_subblock_num_tiles},
+                {"d_in1_num_subblocks", d_in1_num_subblocks},
+                {"d_in1_block_num_tiles", d_in1_block_num_tiles},
+                {"d_in1_per_core_w", d_in1_block_w},
+                {"d_num_blocks", d_num_blocks},
+                // gate/up out subblock
+                {"gu_out_subblock_h", gu_out_subblock_h},
+                {"gu_out_subblock_w", gu_out_subblock_w},
+                {"gu_out_block_num_tiles", gu_out_block_num_tiles},
+                // down out subblock
+                {"d_out_subblock_h", d_out_subblock_h},
+                {"d_out_subblock_w", d_out_subblock_w},
+                {"d_out_subblock_w_tail", d_out_subblock_w_tail},
+                {"d_out_block_num_tiles", d_out_block_num_tiles},
+                // chunk loop control
+                {"num_chunks_max", num_chunks},
+                {"experts_per_chip", experts_per_chip},
+                {"chunk_M_max", chunk_M_tiles},
+                // x_is_row_major — 1 => compute tilizes CB_X_RM -> CB_IN0_X before the
+                // gate/up matmul. 0 => x already TILE in CB_IN0_X (no tilize).
+                {"x_is_row_major", static_cast<uint32_t>(op.x_is_row_major)},
+                // Real (unpadded) down-K tile count. Lets the compute skip the down
+                // matmul over the last K-block's tail padding tiles (zero-activated)
+                // instead of computing dead MACs.
+                {"d_K_down_tiles", K_down_tiles},
+                {"min_active_tokens", op.min_active_tokens},
+                {"max_active_tokens", op.max_active_tokens},
+                // Region size in tile-rows: caps the device-provided per-expert count
+                // (adaptive_chunk::clamp_count_tiles).
+                {"m_tiles_full", M_tiles_full},
+            },
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"gu_valid_n_subblocks", "d_valid_n_subblocks", "my_gx", "grid_x", "my_gy"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::LoFi,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = kFp32DestAccEn,
+                .double_buffer_dest = true,
+            },
+    };
+    if (op.x_is_row_major) {
+        compute_spec.compiler_options.defines.emplace("X_IS_ROW_MAJOR", "1");
+        // Row-major bf16 x staging (x_is_row_major only); tilize input CB.
+        compute_spec.dfb_bindings.push_back(ConsumerOf(CB_X_RM, "x_rm"));
+        // bf8_b tilize-once staging (x_is_row_major only); tilize output on owner cores.
+        compute_spec.dfb_bindings.push_back(ProducerOf(CB_X_TILIZED, "x_tilized"));
+    }
+    if (fuse_bias) {
+        compute_spec.dfb_bindings.push_back(ConsumerOf(CB_GATE_BIAS, "gate_bias"));
+        compute_spec.dfb_bindings.push_back(ConsumerOf(CB_UP_BIAS, "up_bias"));
+        compute_spec.dfb_bindings.push_back(ConsumerOf(CB_DOWN_BIAS, "down_bias"));
     }
 
     // PACKER_L1_ACC controls cross-K-block accumulation via packer L1 RMW.
-    std::map<std::string, std::string> compute_defines{};
-    compute_defines["UNIFIED_RE_GRID_Y"] = std::to_string(GRID_Y);
-    compute_defines["PACKER_L1_ACC"] = "1";
+    auto& compute_defines = compute_spec.compiler_options.defines;
+    compute_defines.emplace("UNIFIED_RE_GRID_Y", std::to_string(GRID_Y));
+    compute_defines.emplace("PACKER_L1_ACC", "1");
     // Dst-accumulator mode -> compute kernel: the fused-binary-activation dst budget and
     // the SFPU fp32-dest template derive from this, staying in sync with
-    // DST_CAPACITY / ComputeConfig.fp32_dest_acc_en (single source above).
-    compute_defines["FP32_DEST_ACC_EN"] = kFp32DestAccEn ? "1" : "0";
+    // DST_CAPACITY / enable_32_bit_dest (single source above).
+    compute_defines.emplace("FP32_DEST_ACC_EN", kFp32DestAccEn ? "1" : "0");
     if (op.activation == RoutedExpertActivation::SwiGluOai) {
         // SwiGLU-OAI activation (MiniMax-M3 / gpt-oss): clamp(gate,max=L),
         // clamp(up,±L), (up+1)*gate*sigmoid(alpha*gate). Bakes alpha=1.702,
         // limit=7.0 (SwiGLUConfigGPTOSS) in the kernel.
-        compute_defines["SWIGLU_OAI"] = "1";
+        compute_defines.emplace("SWIGLU_OAI", "1");
     } else if (op.activation == RoutedExpertActivation::SituGlu) {
         // SiTU-GLU (Kimi K3), with beta_gate=4.0 / beta_up=25.0 baked into the kernel.
-        compute_defines["SITU_GLU"] = "1";
+        compute_defines.emplace("SITU_GLU", "1");
     } else if (op.activation == RoutedExpertActivation::ClampedSiluGlu) {
         // Clamped SiLU-GLU (DeepSeek V4), with limit=10.0 (ClampedSiluGluConfigDsV4) baked
         // into the kernel.
-        compute_defines["CLAMPED_SILU_GLU"] = "1";
+        compute_defines.emplace("CLAMPED_SILU_GLU", "1");
     }
     if (fuse_bias) {
         // FUSE_BIAS: add gate/up bias (broadcast across rows) before the fused binary
         // activation and down bias after the down matmul. Validation restricts this to
         // the activations that have that branch.
-        compute_defines["FUSE_BIAS"] = "1";
+        compute_defines.emplace("FUSE_BIAS", "1");
     }
-
-    tt::tt_metal::KernelDescriptor compute_descriptor{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
-            "compute/"
-            "fused_swiglu.cpp",
-        .source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = core_range_set,
-        .compile_time_args = compute_ct_args,
-        .named_compile_time_args = {compute_named_args.begin(), compute_named_args.end()},
-        .defines = {compute_defines.begin(), compute_defines.end()},
-        .config =
-            tt::tt_metal::ComputeConfigDescriptor{
-                .math_fidelity = tt::tt_metal::MathFidelity::LoFi,
-                .fp32_dest_acc_en = kFp32DestAccEn,
-                .math_approx_mode = false,
-            },
-    };
 
     // -------------------------- per-core runtime args ---------------------
     // Cross-core synchronization is now done entirely via L1-mcast: weights
@@ -1250,6 +1332,9 @@ void append_to_descriptor(
 
     auto* device = t.x.device();
 
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     for (uint32_t idx = 0; idx < cores.size(); ++idx) {
         const auto& core = cores[idx];
         const uint32_t gy = idx / GRID_X;
@@ -1315,124 +1400,71 @@ void append_to_descriptor(
         const uint32_t in0_sender_nx = in0_sender_noc.x;
         const uint32_t in0_sender_ny = in0_sender_noc.y;
 
-        // Reader runtime arg layout (must match unified_routed_expert_ffn_reader.cpp):
-        //   0..2: tensor addrs (x, counts, idx). The per-expert gate/up/down
-        //     base addresses are passed as the arrays after start_addr below.
-        //   3: my_mt
-        //   4: my_nt_gu
-        //   5: my_nt_d
-        //   6..15: in1 multicast args
-        //  16..25: in0 multicast args
-        //  26: act_ready_sem_id  27: act_valid_sem_id
-        //  28: up_go_sem_id  29: up_done_sem_id
-        //  30..36: COUNTS_BCAST (is_counts_reader, rect x0,y0,x1,y1, sem, receivers)
-        //  37..38: DOWN_SPLIT go/done sem ids
-        //  39..39+2*GRID_X-1: M-row NoC coord table (GRID_X pairs of x, y)
-        //  39+2*GRID_X: 0 (start: common runtime arg 3)
-        tt::tt_metal::KernelDescriptor::RTArgList reader_args;
-        // 0-2 and the start slot once held buffer bases, common runtime args now (see routed_expert_common_args).
-        // Kept, zeroed, so no offset moves; plain values, so no binding re-patches them on a program-cache hit.
-        reader_args.append(std::vector<uint32_t>{0u, 0u, 0u});
-        reader_args.append(std::vector<uint32_t>{
-            my_mt,
-            my_nt_gu,
-            my_nt_d,
-            static_cast<uint32_t>(is_in1_sender),
-            in1_ready_sem_id,
-            in1_valid_sem_id,
-            in1_num_receivers,
-            in1_mcast_nx_start,
-            in1_mcast_ny_start,
-            in1_mcast_nx_end,
-            in1_mcast_ny_end,
-            in1_sender_nx,
-            in1_sender_ny,
-            static_cast<uint32_t>(is_in0_sender),
-            in0_ready_sem_id,
-            in0_valid_sem_id,
-            in0_num_receivers,
-            in0_mcast_nx_start,
-            in0_mcast_ny_start,
-            in0_mcast_nx_end,
-            in0_mcast_ny_end,
-            in0_sender_nx,
-            in0_sender_ny,
-            act_ready_sem_id,
-            act_valid_sem_id,
-            // UP_SPLIT local same-core handshake sems (0 when unused).
-            up_go_sem_id,
-            up_done_sem_id,
-        });
-        // COUNTS_BCAST args (7, at COUNTS_BCAST_RT). Every core needs counts/idx to
-        // derive its chunking, but all of them reading the same two DRAM pages at once
-        // serialises on one bank. Logical (0,0) reads them and multicasts to a rectangle
-        // spanning the whole worker grid; the non-loopback multicast drops the sender's
-        // own copy, so num_dests is one less than the grid.
-        {
-            const auto grid_first = device->worker_core_from_logical_core(CoreCoord{0, ORIGIN_Y});
-            const auto grid_last = device->worker_core_from_logical_core(CoreCoord{GRID_X - 1, ORIGIN_Y + GRID_Y - 1});
-            reader_args.push_back(static_cast<uint32_t>(gx == 0 && gy == 0));  // is_counts_reader
-            reader_args.push_back(static_cast<uint32_t>(grid_first.x));
-            reader_args.push_back(static_cast<uint32_t>(grid_first.y));
-            reader_args.push_back(static_cast<uint32_t>(grid_last.x));
-            reader_args.push_back(static_cast<uint32_t>(grid_last.y));
-            reader_args.push_back(counts_valid_sem_id);
-            reader_args.push_back(GRID_X * GRID_Y - 1);
-        }
-        // DOWN_SPLIT go/done sems (dedicated; see down_go_sem_id).
-        reader_args.push_back(down_go_sem_id);
-        reader_args.push_back(down_done_sem_id);
-        // IN1_WRITER_MCAST go/done sems.
-        reader_args.push_back(mcast_go_sem_id);
-        reader_args.push_back(mcast_done_sem_id);
+        // COUNTS_BCAST args. Every core needs counts/idx to derive its chunking, but all of
+        // them reading the same two DRAM pages at once serialises on one bank. Logical (0,0)
+        // reads them and multicasts to a rectangle spanning the whole worker grid; the
+        // non-loopback multicast drops the sender's own copy, so num_dests is one less than
+        // the grid.
+        const auto grid_first = device->worker_core_from_logical_core(CoreCoord{0, ORIGIN_Y});
+        const auto grid_last = device->worker_core_from_logical_core(CoreCoord{GRID_X - 1, ORIGIN_Y + GRID_Y - 1});
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {
+                {"my_mt", my_mt},
+                {"my_nt_gu", my_nt_gu},
+                {"my_nt_d", my_nt_d},
+                {"is_in1_sender", static_cast<uint32_t>(is_in1_sender)},
+                {"in1_num_receivers", in1_num_receivers},
+                {"in1_mcast_nx_start", in1_mcast_nx_start},
+                {"in1_mcast_ny_start", in1_mcast_ny_start},
+                {"in1_mcast_nx_end", in1_mcast_nx_end},
+                {"in1_mcast_ny_end", in1_mcast_ny_end},
+                {"in1_sender_nx", in1_sender_nx},
+                {"in1_sender_ny", in1_sender_ny},
+                {"is_in0_sender", static_cast<uint32_t>(is_in0_sender)},
+                {"in0_num_receivers", in0_num_receivers},
+                {"in0_mcast_nx_start", in0_mcast_nx_start},
+                {"in0_mcast_ny_start", in0_mcast_ny_start},
+                {"in0_mcast_nx_end", in0_mcast_nx_end},
+                {"in0_mcast_ny_end", in0_mcast_ny_end},
+                {"in0_sender_nx", in0_sender_nx},
+                {"in0_sender_ny", in0_sender_ny},
+                {"is_counts_reader", static_cast<uint32_t>(gx == 0 && gy == 0)},
+                {"cb_nx_start", static_cast<uint32_t>(grid_first.x)},
+                {"cb_ny_start", static_cast<uint32_t>(grid_first.y)},
+                {"cb_nx_end", static_cast<uint32_t>(grid_last.x)},
+                {"cb_ny_end", static_cast<uint32_t>(grid_last.y)},
+                {"counts_num_receivers", GRID_X * GRID_Y - 1},
+            });
         // M-row NoC coord table: for our M-row (gy=my_mt), the NoC (x, y) of
         // each of the GRID_X cores (gx=0..GRID_X-1). Reader uses this per
         // phase-4 K-block (kb=0..K_down_tiles_padded-1) to find the sender's
         // NoC addr and to build the M-row mcast rectangle.
+        std::vector<uint32_t> m_row_noc;
+        m_row_noc.reserve(2 * GRID_X);
         for (uint32_t gxi = 0; gxi < GRID_X; ++gxi) {
             const auto noc = device->worker_core_from_logical_core(CoreCoord{gxi, ORIGIN_Y + gy});
-            reader_args.push_back(static_cast<uint32_t>(noc.x));
-            reader_args.push_back(static_cast<uint32_t>(noc.y));
+            m_row_noc.push_back(static_cast<uint32_t>(noc.x));
+            m_row_noc.push_back(static_cast<uint32_t>(noc.y));
         }
-        // The start slot, at M_ROW_NOC_RT_OFFSET + 2*GRID_X: its base is a common runtime arg now.
-        reader_args.push_back(0u);
-        reader_descriptor.emplace_runtime_args(core, reader_args);
+        reader_run_args.runtime_array_arg_values["m_row_noc"][core] = std::move(m_row_noc);
 
-        // Writer runtime arg layout (must match unified_routed_expert_ffn_writer.cpp):
-        //   0: 0 (output: common runtime arg 4)  1: my_mt  2: my_nt_d
-        //   3: 0 (start: common runtime arg 3)
-        //   4: my_nt_gu  5: is_up_sender (gy==0)
-        //   6: up_go_sem_id  7: up_done_sem_id  (UP_SPLIT local same-core handshake)
-        //   8, 9: down_go/down_done sem ids  10..18: IN1_WRITER_MCAST
-        // The per-expert `up` and `down` bases are common runtime args; see expert_weight_common_args.
-        tt::tt_metal::KernelDescriptor::RTArgList writer_args;
-        writer_args.push_back(0u);  // 0, output: a common runtime arg
-        writer_args.append(std::vector<uint32_t>{
-            my_mt,    // 1
-            my_nt_d,  // 2
-        });
-        writer_args.push_back(0u);  // 3, start: a common runtime arg
-        writer_args.append(std::vector<uint32_t>{
-            my_nt_gu,                              // 4
-            static_cast<uint32_t>(is_in1_sender),  // 5 is_up_sender
-            up_go_sem_id,                          // 6
-            up_done_sem_id,                        // 7
-        });
-        // DOWN_SPLIT: the two dedicated go/done sem ids.
-        writer_args.push_back(down_go_sem_id);
-        writer_args.push_back(down_done_sem_id);
-        // IN1_WRITER_MCAST (9): the NoC-0 rectangle (the writer swaps the corners for
-        // NoC 1), receiver count, the shared in1 ready/valid sems, and its go/done pair.
-        writer_args.push_back(in1_mcast_nx_start);
-        writer_args.push_back(in1_mcast_ny_start);
-        writer_args.push_back(in1_mcast_nx_end);
-        writer_args.push_back(in1_mcast_ny_end);
-        writer_args.push_back(in1_num_receivers);
-        writer_args.push_back(in1_ready_sem_id);
-        writer_args.push_back(in1_valid_sem_id);
-        writer_args.push_back(mcast_go_sem_id);
-        writer_args.push_back(mcast_done_sem_id);
-        writer_descriptor.emplace_runtime_args(core, writer_args);
+        // Writer: M/N indices and sender role, then the weight multicast rectangle.
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {
+                {"my_mt", my_mt},
+                {"my_nt_d", my_nt_d},
+                {"my_nt_gu", my_nt_gu},
+                {"is_up_sender", static_cast<uint32_t>(is_in1_sender)},
+                {"in1_mcast_nx_start", in1_mcast_nx_start},
+                {"in1_mcast_ny_start", in1_mcast_ny_start},
+                {"in1_mcast_nx_end", in1_mcast_nx_end},
+                {"in1_mcast_ny_end", in1_mcast_ny_end},
+                {"in1_num_receivers", in1_num_receivers},
+            });
 
         // Compute: how many of this core's N subblocks hold REAL output columns.
         // per_core_N is the GRID-ceil'd width, so the highest-gx cores own phantom
@@ -1448,34 +1480,45 @@ void append_to_descriptor(
         const uint32_t valid_n_d = std::min(
             per_core_N_d,
             (N_down_tiles_full > my_nt_d * per_core_N_d) ? N_down_tiles_full - my_nt_d * per_core_N_d : 0u);
-        compute_descriptor.emplace_runtime_args(
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values,
             core,
-            {(valid_n_gu + gu_out_subblock_w - 1) / gu_out_subblock_w,  // 0 gu valid N subblocks
-             (valid_n_d + d_out_subblock_w - 1) / d_out_subblock_w,     // 1 down valid N subblocks
-             gx,                                                        // 2 tilize-once: own column
-             GRID_X,                                                    // 3 tilize-once: M-row width
-             gy});                                                      // 4 tilize-once: own row
+            {
+                {"gu_valid_n_subblocks", (valid_n_gu + gu_out_subblock_w - 1) / gu_out_subblock_w},
+                {"d_valid_n_subblocks", (valid_n_d + d_out_subblock_w - 1) / d_out_subblock_w},
+                {"my_gx", gx},       // tilize-once: own column
+                {"grid_x", GRID_X},  // tilize-once: M-row width
+                {"my_gy", gy},       // tilize-once: own row
+            });
     }
 
-    const auto common_args = routed_expert_common_args(
-        x_buffer,
-        counts_buffer,
-        idx_buffer,
-        start_buffer,
-        out_buffer,
-        t.gate_projs,
-        t.up_projs,
-        t.down_projs,
-        t.gate_biases,
-        t.up_biases,
-        t.down_biases,
-        fuse_bias);
-    reader_descriptor.emplace_common_runtime_args(common_args);
-    writer_descriptor.emplace_common_runtime_args(common_args);
+    ProgramSpec spec{
+        .name = "unified_routed_expert_ffn",
+        .kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .semaphores = std::move(semaphores),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, WRITER, COMPUTE},
+                    .target_nodes = core_range_set,
+                },
+            },
+    };
 
-    descriptor.kernels.push_back(std::move(reader_descriptor));
-    descriptor.kernels.push_back(std::move(writer_descriptor));
-    descriptor.kernels.push_back(std::move(compute_descriptor));
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.reserve(3);
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.kernel_run_args.push_back(std::move(compute_run_args));
+    add_tensor_args(run_args, t, tensor_return_value, fuse_bias);
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 void validate(const UnifiedRoutedExpertFfnParams& op, const UnifiedRoutedExpertFfnInputs& t) {
@@ -1806,7 +1849,6 @@ void validate(const UnifiedRoutedExpertFfnParams& op, const UnifiedRoutedExpertF
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn::unified
-
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn {
 
 namespace {
@@ -1855,12 +1897,21 @@ void validate_arguments(const HybridRoutedExpertFfnParams& op, const HybridRoute
     unified::validate(unified_attributes(op), unified_inputs(t));
 }
 
-tt::tt_metal::ProgramDescriptor HybridSoloProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts HybridSoloProgramFactory::create_program_artifacts(
     const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
-    tt::tt_metal::ProgramDescriptor descriptor;
-    uint32_t next_semaphore_id = 0;
-    unified::append_to_descriptor(descriptor, next_semaphore_id, unified_attributes(op), unified_inputs(t), output);
-    return descriptor;
+    return unified::create_program_artifacts(unified_attributes(op), unified_inputs(t), output);
+}
+
+tt::tt_metal::ProgramRunArgs HybridSoloProgramFactory::override_runtime_arguments(
+    const HybridRoutedExpertFfnParams& op,
+    const HybridRoutedExpertFfnInputs& t,
+    ttnn::Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>&) {
+    // Per-core args depend only on hashed attributes. The tensor bindings are the values that
+    // change between two calls of the same spec.
+    tt::tt_metal::ProgramRunArgs run_args;
+    unified::add_tensor_args(run_args, t, output, op.fuse_bias);
+    return run_args;
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn
