@@ -279,6 +279,11 @@ about, such as a handshake, its `analysis`;
 - at the top: the inputs and their hashes, the capture and decode builds, the rank's coverage, and the top-level
 `analysis` with the findings.
 
+An analysis result is a plain struct that holds exactly what its JSON shows, and placing it writes it with the
+visualizer's serializer, `visualizer::write_json` ([common/docs/SERIALIZE.md](../common/docs/SERIALIZE.md)): each
+member by name, in declaration order. A member added to a result is in the file with no writer edit. Uncredited at
+peer is written this way.
+
 `write_decoded_file` writes it to a temporary file and moves it into place, so a decoded file on disk is always whole.
 
 **Why it's a boundary:** this is the only stage that knows the file's layout. Every stage before it gives typed

@@ -14,8 +14,6 @@
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_findings.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
@@ -25,7 +23,8 @@ namespace tt::tt_fabric::decode {
 // A sibling-fed sender channel's packets sent over Ethernet whose credits haven't come back to the producer yet: in
 // the peer's receiver, or their credits still on the wire. The producer's uncredited slots in the channel, from its
 // edge into it, less the channel's packets not sent yet, from its own free slots. Capture reads the two registers at
-// different times, so on routers that are moving it can be off, even negative.
+// different times, so on routers that are moving it can be off, even negative. The decoded file writes it as the
+// channel's analysis.uncredited_at_peer, a member per key (visualizer::write_json).
 struct UncreditedAtPeer {
     int32_t value = 0;
     // The producer's edge register: its router's path, then the register's path below the router.
@@ -53,8 +52,5 @@ struct SenderChannelUncredited {
 // a finding to `findings` for each that's negative.
 std::vector<SenderChannelUncredited> analyze_uncredited_at_peer(
     const RankCapture& rank_capture, std::vector<Finding>& findings);
-
-// A sender channel's analysis.uncredited_at_peer: null, or its value and what it's made from.
-nlohmann::ordered_json make_uncredited_at_peer_json(const std::optional<UncreditedAtPeer>& uncredited_at_peer);
 
 }  // namespace tt::tt_fabric::decode
