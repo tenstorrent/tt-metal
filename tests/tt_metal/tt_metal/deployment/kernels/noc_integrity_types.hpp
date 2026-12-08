@@ -17,6 +17,9 @@ enum : uint32_t {
     NOC_PATTERN_COUNT,
 };
 
+// NOC_PROGRESS_L1_ECC_HALT: where tt-metal's L1 ECC halt record is on a Blackhole Tensix core (MEM_L1_ECC_HALT_BASE),
+// else 0. The host reads the record of a source that stopped, to tell an L1 ECC halt from a NOC hang; Python has no
+// binding for the address.
 enum : uint32_t {
     NOC_PROGRESS_HEARTBEAT,
     NOC_PROGRESS_STATE,
@@ -24,6 +27,7 @@ enum : uint32_t {
     NOC_PROGRESS_PATTERN,
     NOC_PROGRESS_ITERATION,
     NOC_PROGRESS_TXN,
+    NOC_PROGRESS_L1_ECC_HALT,
     NOC_PROGRESS_WORDS,
 };
 

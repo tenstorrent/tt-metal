@@ -91,7 +91,9 @@ Output. Every line names a chip as "chip <metal id> (UBB<tray> ASIC<n> /dev/tens
                 fault, a few for a data- or VC-specific one).
   NOC failure   a write or read barrier timed out (that source then stops; its later destinations are "not run").
   NOC hang      a source that did not finish its launch: the destination, pattern, transaction type and iteration it
-                was on, read from its progress words (heartbeat, state), or that it never started.
+                was on, read from its progress words (heartbeat, state), or that it never started. A Tensix source
+                whose BRISC tt-metal's L1 ECC handler halted (Blackhole) adds what its halt record says, e.g. an L1
+                double-bit error at bank 31 row 2631: an L1 defect, which a run that exits on a hang would not report.
 After each check that fails, "NOC FAILURE SUMMARY" groups the failures per chip and NOC: recurring sources (one source
 -> several destinations: suspect the source's path), recurring destinations (several sources -> one destination:
 suspect the destination's path) and isolated pairs. A hang adds the chip to "wedged chips". On a Blackhole Galaxy,
@@ -169,9 +171,15 @@ MAX_LOGGED_FAILURES = 40
 MAX_SUMMARY_ENTRIES = 16  # per recurring source/destination in the summary, and endpoints per chip/NOC in the report
 INJECT_ANY = 0xFFFFFFFF  # NOC_INJECT_ANY: no injected fault (transaction type), or any destination (x, y)
 RELEASE_S = 60  # how long a wedged run waits for the VF sweep's forces to be released before it exits
-# Progress words each source keeps in L1 (noc_integrity_types.hpp NOC_PROGRESS_*), and its states
-PROGRESS_WORDS = 6  # heartbeat, state, destination index in the launch, pattern, iteration, transaction type
+# Progress words each source keeps in L1 (noc_integrity_types.hpp NOC_PROGRESS_*), and its states. The last one is the
+# address of tt-metal's L1 ECC halt record on a Blackhole Tensix core (0 elsewhere).
+PROGRESS_WORDS = 7  # heartbeat, state, destination in the launch, pattern, iteration, transaction type, halt record
 PROGRESS_STATE = {0x52554E00: "running", 0x444F4E45: "done", 0x41425254: "aborted"}
+# tt-metal's L1 ECC halt record (l1_ecc_halt_msg_t, tt_metal/hw/inc/hostdev/dev_msgs.h), left by a Blackhole Tensix
+# BRISC's ECC interrupt handler before it halts the core: reason, ECC_CTRL, L1 counts (DBE [5:0], SBE [14:7]), the last
+# L1 error's valid bit [31], banks 0-15 one-hot [27:12] and row [11:0], its banks 16-31 one-hot [27:12], program id.
+L1_ECC_HALT_WORDS = 6
+L1_ECC_HALT_DBE, L1_ECC_HALT_UNEXPECTED = 0xECC00001, 0xECC00003  # reasons (hostdev/l1_ecc_halt_constants.h)
 
 EXIT_WEDGED = 3  # process exit code when a chip wedges (see _exit_wedged)
 SLOW_DISPATCH = os.environ.get("TT_METAL_SLOW_DISPATCH_MODE") == "1"
@@ -254,6 +262,32 @@ def dst_kind(d):
 
 def is_clean(record):
     return record[0] == STATUS_DONE and record[1] == 0
+
+
+def l1_ecc_halt_str(record):
+    """What an L1 ECC halt record says, in tt-metal's words (tt_metal/impl/debug/l1_ecc_halt.cpp), e.g. "halted on an
+    L1 double-bit error at bank 31 row 2631 (L1 0x148ff0) (program 6, L1 DBE count 1, L1 SBE count 9)", or None when
+    the core has not halted. Like tt-metal, assumes the default L1 bank interleave (16 B words, 32 banks)."""
+    reason, _, counts, banks_lo, banks_hi, program = record[:L1_ECC_HALT_WORDS]
+    if reason == L1_ECC_HALT_UNEXPECTED:
+        cause = "an unexpected IRQ 3"
+    elif reason != L1_ECC_HALT_DBE:
+        return None
+    else:
+        lo, hi = (banks_lo >> 12) & 0xFFFF, (banks_hi >> 12) & 0xFFFF
+        if not banks_lo >> 31 or not lo | hi:
+            where = "unknown location"
+        else:
+            bank = (lo & -lo).bit_length() - 1 if lo else 16 + (hi & -hi).bit_length() - 1
+            row = banks_lo & 0xFFF
+            where = f"bank {bank} row {row} (L1 {(row * 32 + bank) * 16:#x})"
+        cause = f"an L1 double-bit error at {where}"
+    return f"halted on {cause} (program {program}, L1 DBE count {counts & 0x3F}, L1 SBE count {(counts >> 7) & 0xFF})"
+
+
+def l1_ecc_halt_note(halts):
+    """The wedged-chips summary's note on sources halted on an L1 ECC error (NocIntegrityTest._l1_ecc_halts)."""
+    return f"; L1 ECC halt on src {', '.join(str(s) for s in halts)}" if halts else ""
 
 
 def core_layout(base, max_dests, slice_size, num_slots):
@@ -393,6 +427,7 @@ class NocIntegrityTest(OpTestBase):
         # Every pair that failed at a check of this run, for the link report: same key -> OR of its failing types
         self.run_failures = {}
         self.aborted = {}  # device_id -> a source that stopped on a barrier timeout (_log_abort)
+        self.l1_ecc_halt_addr = None  # where tt-metal's L1 ECC halt record is on a Tensix core (_l1_ecc_halt_addr)
         self.blackhole_galaxy = ttnn.get_arch_name() == "blackhole" and ttnn.distributed.get_num_devices() == 32
         self._plan()
         # A launch's worst case: every destination of a batch timing out once per pattern pass
@@ -841,6 +876,7 @@ class NocIntegrityTest(OpTestBase):
             where = self._where(noc, wave, batch)
             # A chip with a source that aborted on a timeout earlier is what blocks the launch: name it first
             stuck = next((d for d in self.device_ids if d in self.aborted), None)
+            unreadable = False
             for device_id in [] if stuck is not None else self.device_ids:
                 chip = self.chips[device_id]
                 offset = (noc * self.max_dests + batch * MAX_DESTS) * RESULT_WORDS * 4
@@ -849,7 +885,7 @@ class NocIntegrityTest(OpTestBase):
                         if self._read_l1(chip, s, self._layout(s)["results"] + offset, 4)[0] == STATUS_STALE:
                             stuck = device_id
                 except Exception:
-                    stuck = device_id  # a read that fails names the chip as well
+                    stuck, unreadable = device_id, True  # a read that fails names the chip as well
                 if stuck is not None:
                     break
             if stuck is None:
@@ -866,10 +902,15 @@ class NocIntegrityTest(OpTestBase):
                     else "and this chip's sources never started it"
                 )
             )
+            # A Tensix core halted on an L1 ECC error never finishes its kernel, and then blocks the next launch
+            halts = {} if unreadable else self._l1_ecc_halts(stuck, self.chips[stuck]["sources"])
+            for s, text in halts.items():
+                logger.error(f"NOC hang: {self._chip(stuck)} src {s}: its BRISC is {text}")
             logger.error(
                 f"NOC FAILURE SUMMARY: wedged chips: {self._chip(stuck)} noc {noc} "
                 + (f"wave {wave + 1}/{self.num_waves} " if self.num_waves > 1 else "")
                 + f"batch {batch + 1}/{self.num_batches} (pass {self.passes}): the launch never reached it"
+                + l1_ecc_halt_note(halts)
             )
             self._exit_wedged(stuck, force=True)
 
@@ -929,12 +970,14 @@ class NocIntegrityTest(OpTestBase):
                 logger.error(
                     f"NOC integrity: {self._chip(device_id)} {'timed out' if timed_out else 'failed'} {where}: {first}"
                 )
-                self._log_stuck_sources(device_id, noc, batch, [s for s, _ in pending], started, reading)
+                halts = self._log_stuck_sources(device_id, noc, batch, [s for s, _ in pending], started, reading)
                 logger.error(
                     f"NOC FAILURE SUMMARY: wedged chips: {self._chip(device_id)} noc {noc} "
                     + (f"wave {wave + 1}/{self.num_waves} " if self.num_waves > 1 else "")
                     + f"batch {batch + 1}/{self.num_batches} (pass {self.passes}): {len(pending)} source(s) did not "
-                    "finish" + (f"; host read of src {reading} failed" if reading is not None else "")
+                    "finish"
+                    + (f"; host read of src {reading} failed" if reading is not None else "")
+                    + l1_ecc_halt_note(halts)
                 )
                 self._exit_wedged(device_id)
                 raise
@@ -1014,24 +1057,28 @@ class NocIntegrityTest(OpTestBase):
 
     def _log_stuck_sources(self, device_id, noc, batch, sources, started, failed_read):
         """One "NOC hang" line per source that did not finish this launch: the destination, pattern, transaction type
-        and iteration it was on (its progress words), or that it never started. Stops at the first read that fails: a
-        wedged NOC fails every read of that chip, and each failure costs an MMIO timeout."""
+        and iteration it was on (its progress words), or that it never started; and for a Tensix source whose BRISC
+        tt-metal's L1 ECC handler halted, what its halt record says. Stops at the first read that fails: a wedged NOC
+        fails every read of that chip, and each failure costs an MMIO timeout. Returns the halted sources
+        (_l1_ecc_halts)."""
         chip = self.chips[device_id]
+        halts = {} if failed_read is not None else self._l1_ecc_halts(device_id, sources)
         for s in sources:
             head = f"NOC hang: {self._chip(device_id)} src {s} noc {noc} batch {batch + 1}/{self.num_batches}"
+            halted = f"; its BRISC is {halts[s]}" if s in halts else ""
             if s is failed_read:
                 logger.error(f"{head}: its host read failed, progress unknown")
-                return
+                return halts
             if not started.get(s, False):
-                logger.error(f"{head}: never started (its results of this launch were never written)")
+                logger.error(f"{head}: never started (its results of this launch were never written){halted}")
                 continue
             try:
                 heartbeat, state, d, pattern, iteration, txn = self._read_l1(
                     chip, s, self._layout(s)["progress"], PROGRESS_WORDS * 4
-                )
+                )[:6]
             except Exception as e:
                 logger.error(f"{head}: progress unreadable: {(str(e).splitlines() or [repr(e)])[0]}")
-                return
+                return halts
             d_idx = batch * MAX_DESTS + d
             dests = s.noc_dests(noc)
             if d < MAX_DESTS and d_idx < len(dests):
@@ -1042,7 +1089,44 @@ class NocIntegrityTest(OpTestBase):
                 f"{head}: source stopped making progress at {dest} ({PATTERNS[pattern % len(PATTERNS)]}, "
                 f"{txn_str(txn % NUM_ANY_TXNS, self.p['packet_size'])}, iteration {iteration}, heartbeat {heartbeat}, "
                 f"state {PROGRESS_STATE.get(state, hex(state))}); its later destinations in this batch did not run"
+                + halted
             )
+        return halts
+
+    def _l1_ecc_halt_addr(self, device_id, stuck):
+        """Where tt-metal's L1 ECC halt record is on a Tensix core: the progress word the kernel writes it to, read from
+        a Tensix source of this chip that has run (those not in stuck first: they finished this launch), then kept.
+        None until one has, and off Blackhole (the word is 0). Tries at most 4 sources and stops at the first read
+        that fails."""
+        if self.l1_ecc_halt_addr is None:
+            chip = self.chips[device_id]
+            tensix = [s for s in chip["sources"] if s.kind == "tensix"]
+            for s in sorted(tensix, key=lambda s: s in stuck)[:4]:
+                try:
+                    words = self._read_l1(chip, s, self._layout(s)["progress"], PROGRESS_WORDS * 4)
+                except Exception:
+                    break
+                state, addr = words[1], words[PROGRESS_WORDS - 1]
+                if state in PROGRESS_STATE and 0 < addr < self.tensix_layout["progress"] and addr % 4 == 0:
+                    self.l1_ecc_halt_addr = addr
+                    break
+        return self.l1_ecc_halt_addr
+
+    def _l1_ecc_halts(self, device_id, sources):
+        """{source: what its halt record says (l1_ecc_halt_str)} for the Tensix sources among these whose BRISC
+        tt-metal's L1 ECC handler halted: an L1 defect, where the core then never finishes a launch. Empty off
+        Blackhole and before any Tensix source has run (_l1_ecc_halt_addr). Stops at the first read that fails."""
+        tensix = [s for s in sources if s.kind == "tensix"]
+        addr = self._l1_ecc_halt_addr(device_id, tensix) if tensix else None
+        halts = {}
+        for s in tensix if addr else []:
+            try:
+                text = l1_ecc_halt_str(self._read_l1(self.chips[device_id], s, addr, L1_ECC_HALT_WORDS * 4))
+            except Exception:
+                break
+            if text:
+                halts[s] = text
+        return halts
 
     def release_output(self, out):
         pass

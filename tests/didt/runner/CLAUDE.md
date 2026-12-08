@@ -136,6 +136,8 @@ Read by the tests the runner launches, never imported by `runner/`:
   (eth) is reported as HANG on its chip, not swept: slow dispatch runs no triage, so `runner/noc_hang.py` reads the
   test's own lines (`NOC integrity: chip N (...) timed out|failed pass`, `wedged chips: chip N (...)`), joins each
   named chip on the BDF in its parenthesis (else its metal id) as a `hung` device, reason `NOC hang on chip N (<bdf>)`.
+  A Tensix source whose BRISC tt-metal's L1 ECC handler halted (an L1 defect, Blackhole) says so in its `NOC hang`
+  line and in the wedged-chips line (`; L1 ECC halt on src ...`); the reason stays the same.
   `vf_sweep` then skips it (no device with ND). NOC mismatch lines alone stay ND/FAIL. A sweep pass reads the same
   lines: a NOC hang there is that pass's HANG, `hung_at` the sweep step it started last (the test releases its forced
   AICLK and VDD before it exits). The deployment suite runs

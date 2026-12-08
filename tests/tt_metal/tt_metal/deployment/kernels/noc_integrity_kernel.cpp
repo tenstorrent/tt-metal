@@ -398,6 +398,12 @@ void kernel_main() {
 
     progress[NOC_PROGRESS_HEARTBEAT] = 0;
     progress[NOC_PROGRESS_STATE] = NOC_STATE_RUNNING;
+#if defined(MEM_L1_ECC_HALT_BASE) && !defined(COMPILE_FOR_ERISC) && !defined(COMPILE_FOR_IDLE_ERISC) && \
+    !defined(COMPILE_FOR_AERISC)
+    progress[NOC_PROGRESS_L1_ECC_HALT] = MEM_L1_ECC_HALT_BASE;
+#else
+    progress[NOC_PROGRESS_L1_ECC_HALT] = 0;
+#endif
 
     for (uint32_t d = 0; d < num_dests; d++) {
         volatile uint32_t* r = results + d * NOC_RESULT_WORDS;
