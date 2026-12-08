@@ -903,6 +903,7 @@ def _clear_levers(monkeypatch):
         "QWEN4_V2_DEAD_ROWS",
         *(n for n, _ in M.STACK_LEVERS),
         M.QSA_LL_LEVER[0],
+        M.F1_LEVER[0],
     ):
         monkeypatch.delenv(k, raising=False)
 
@@ -1209,3 +1210,74 @@ def test_read0_default_on_prints_and_skips_other_k(monkeypatch, capsys):
     monkeypatch.setenv("QWEN4_MTP_K", "2")
     M.apply_lever_defaults(4)
     assert "QWEN4_V2_READ0" not in os.environ
+
+
+def test_f1_fill_unroll_default_is_b4_b8_v2_ring_k1_only(monkeypatch, capsys):
+    """D-292 / D-294: F1 (``QWEN4_GDN_FILL_UNROLL``, reader-only, bit-identical) is ON by default for B = 4 and B = 8 in the V2 ring round at k = 1 (the D-292 window's PASS cells) and nowhere else: B = 16 (NOT PASS), B = 1 / 2 / 5 / 32,
+    the slice mode (no ring), plain decode and k = 2 | 3 keep it off; an explicit value (0 included) always wins; the startup line shows F1 and the reason; the program builder reads the env at call time.
+    """
+    name = M.F1_LEVER[0]
+    assert M.F1_LEVER == ("QWEN4_GDN_FILL_UNROLL", "1") and M.F1_LIVE == (4, 8)
+    assert name not in [n for n, _ in M.LEVER_DEFAULTS]  # not part of the base set: opt-in elsewhere
+    assert (
+        'int(os.environ.get("QWEN4_GDN_FILL_UNROLL", "0"))'
+        in (Path(M.__file__).parent / "fused/gdn_step/__init__.py").read_text()
+    )  # call-time read (a source check: importing gdn_step pins the p3 preset)
+    for live in (4, 8):
+        _clear_levers(monkeypatch)
+        on = M.apply_lever_defaults(live, v2=True, ring=True)
+        assert os.environ[name] == "1" and f"{name}=1" in on, live
+    for kw in (
+        dict(live=16, v2=True, ring=True),  # NOT PASS (pair wall +268 us)
+        dict(live=1, v2=True, ring=True),
+        dict(live=2, v2=True, ring=True),
+        dict(live=5, v2=True, ring=True),
+        dict(live=32, v2=True, ring=True),
+        dict(live=4, v2=True, ring=False),  # slice mode
+        dict(live=8, v2=True, ring=False),
+        dict(live=4, v2=False, ring=True),  # plain decode
+        dict(live=8, v2=False, ring=True),
+        dict(live=4, v2=False, ring=False),
+    ):
+        _clear_levers(monkeypatch)
+        on = M.apply_lever_defaults(**kw)
+        assert name not in os.environ and not any(o.startswith(name) for o in on), kw
+    for live in (4, 8):
+        for k in ("2", "3"):  # the k = 2 | 3 rounds were never measured
+            _clear_levers(monkeypatch)
+            monkeypatch.setenv("QWEN4_MTP_K", k)
+            M.apply_lever_defaults(live, v2=True, ring=True)
+            assert name not in os.environ, (live, k)
+    for live in (4, 8):  # the reverse switch and an explicit 1 elsewhere
+        _clear_levers(monkeypatch)
+        monkeypatch.setenv(name, "0")
+        on = M.apply_lever_defaults(live, v2=True, ring=True)
+        assert os.environ[name] == "0" and not any(o.startswith(name) for o in on)
+    for kw in (dict(live=16, v2=True, ring=True), dict(live=4, v2=False, ring=False), dict(live=32)):
+        _clear_levers(monkeypatch)
+        monkeypatch.setenv(name, "1")
+        on = M.apply_lever_defaults(**kw)
+        assert os.environ[name] == "1" and f"{name}=1" in on, kw
+    # through best(): the demo / server path (ModelOptions.best(ring_devices > 1, mtp_lanes))
+    for live, ring_devices, want in ((4, 4, "1"), (8, 4, "1"), (16, 4, None), (4, 1, None), (4, None, None)):
+        _clear_levers(monkeypatch)
+        M.ModelOptions.best(live=live, mtp_lanes=True, ring_devices=ring_devices)
+        assert os.environ.get(name) == want, (live, ring_devices)
+    # the startup line shows F1 and the reason (once per configuration)
+    _clear_levers(monkeypatch)
+    capsys.readouterr()
+    M._PRINTED.clear()
+    M.apply_lever_defaults(8, v2=True, ring=True)
+    out = capsys.readouterr().out
+    assert out.startswith("levers on (B=8") and f"{name}=1" in out and "D-292/D-294" in out and f"{name}=0" in out
+    M.apply_lever_defaults(8, v2=True, ring=True)
+    assert capsys.readouterr().out == ""
+    _clear_levers(monkeypatch)
+    M.apply_lever_defaults(16, v2=True, ring=True)
+    out = capsys.readouterr().out
+    assert name not in out.split("[")[0] and "D-292/D-294" not in out
+    _clear_levers(monkeypatch)
+    monkeypatch.setenv(name, "0")
+    M.apply_lever_defaults(4, v2=True, ring=True)
+    out = capsys.readouterr().out
+    assert name not in out.split("[")[0] and "D-292/D-294" not in out  # opted out: no F1 claim in the line

@@ -109,7 +109,7 @@ def test_unrolled_store_sequence_equals_rolled(words):
 def test_flag_off_by_default_and_reader_only(monkeypatch):
     monkeypatch.delenv("QWEN4_GDN_FILL_UNROLL", raising=False)
     assert os.environ.get("QWEN4_GDN_FILL_UNROLL") is None
-    # not part of the model's lever defaults: the model never sets it
+    # not part of the base LEVER_DEFAULTS: the model sets it only through F1_LEVER (B = 4 | 8, V2 ring round, D-294; tests/test_model_no_device.py)
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import model
 
     assert all(name != "QWEN4_GDN_FILL_UNROLL" for name, _ in model.LEVER_DEFAULTS)
