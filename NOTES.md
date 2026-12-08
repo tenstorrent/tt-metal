@@ -157,3 +157,36 @@ so no second box. No timing is read from these jobs.
   verdicts differ), each with its `landed:` note and a note to sulphur (form: `sulphur-5s.txt`).
 - Not landed commits stay on this branch: B' efafebb710b7 (15 s), P' 5c671da4a344 (portrait), S' 0d2c591fb8a3
   (square). A follow-up asks for the decision on line 1 for clips whose scene leaves the start picture.
+
+## Second control (15:40 EST): blocks that still show the picture (`still1520.py`, STILL.txt)
+
+`tt-project/t1520/still1520.py DST CLIPS FRAMES OUT` (output `/home/smarton/fasth3/private/erosmax-colour/t1520/STILL.txt`,
+30 lines): at each line-1 frame only 16x16 blocks whose luma still shows the picture (mean abs luma difference to
+the picture <= its frame-0 value + 2 grey levels; the same blocks for both arms, luma being byte-equal), the sum
+of chroma magnitude over the picture's on those blocks, and the share of blocks counted.
+- 5 s 1344x768 (share 0.70-0.89): on 0.994-1.013, off 1.053-1.118. Confirms the rows on unmoved content.
+- 15 s 1344x768: the colour keeps rising after frame 8 on unmoved blocks. s42 on 1.000/1.006/1.005/1.036/1.064
+  (share 1.00/0.55/0.36/0.16/0.08), s43 on 1.000/1.004/1.011/1.019/1.055 (share 1.00/0.89/0.83/0.37/0.23), off
+  1.05/1.08-1.09/1.07-1.10/1.09-1.12/1.15. The trims halve it and do not hold line 1: the miss at 15 s is not only
+  scene change. A hold that follows the rise past frame 8 is the change to propose (trim logic: not this task).
+- 768x1344 (4/5/6/8 s): f8 (share 0.20-0.48) on 0.992-1.013, off 1.029-1.064. f24 (share 0.05-0.23) off 0.93-1.05
+  (9 of 12 at or under 1.02), on 0.89-1.01: the clip's own colour is back at the picture's level by frame 24 and the
+  constant picture gain (0.952-0.964) then puts it 4-5 % under. The trims as they are do not suit portrait.
+- 768x768 4/8/10 s: f8 (share 0.41-0.71) on 1.002-1.016, off 1.049-1.071; f24 (share 0.14-0.38) on 0.999-1.049,
+  off 1.054-1.101; later shares <= 0.11 (not readable). The sheet of 10 s s42 shows why: the camera leaves the
+  start picture (the sign slides out by f24, a plant wall by the last frame).
+- 768x768 15 s: f8 (share 0.84-0.86) on 0.998-0.999, f24 (share 0.53-0.68) on 0.991-0.995 (off 1.055-1.074);
+  f120/last shares <= 0.09.
+- bgstab `--yplane`: not run. Luma is byte-equal on against off on all 30 pairs, so a luma stability measure is the
+  same number for both arms by construction.
+
+## State at 15:50 EST (run 5806, after the 3rd compaction)
+
+- `checks5s` still waits for a checks slot at blx04's load gate; `land5s` waits on it (see above).
+- blx04 job 220 (j4) queued; rows driver `rows1520c` (run 5806) waits for it.
+- Wait probe: `tt-project/t1520/probe1520b.sh` (exit 0 when `rows1520.j4.done` exists, the rows driver ended, the
+  chain ended without its done file, or `land5s.rc` is non-zero).
+- Next step on wake: `cat tt-project/t1520/5s.landed` (5 s commit on ltx-rt; else read `land5s.log` and rerun
+  `tt-project/t1520/land5s.sh`); read ROWS.txt lines 31-39 (j4), a sheet and a difference video, rerun
+  control1520.py and still1520.py; land the lengths of X' 62f80d88bdf5 that pass; then the final hand-off with the
+  chat message (per shape: needed, rows, commit or why none).
