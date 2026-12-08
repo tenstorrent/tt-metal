@@ -808,3 +808,30 @@ Exact next step (run 5857 onward):
    `ttp checks --target origin/ltx-rt --detach`, the review lane on the new head, `ttp push --detach`.
 5. After the landing: `ttp note "landed: ..."`, `bin/fasth3-gap-row`, one note to sulphur (keeps the off keys on
    Flash text requests until task 1525 has swim rows), `ttp obligation receipt o569`, machine changes 8250, 8240, 8160.
+
+## Run 5857, state at 18:12 EST (after the 4th compaction)
+
+- Land worktree `tt-project/worktrees/t1526-land` rebased onto origin/ltx-rt c7a9095bf2e8: the cell's head is now
+  **f56c19aae289a8a299d96a122e42496d850a76d0** (no conflict; the cell's diff is the same 26+/10- and 7+/2-). The tested
+  head 4c8f8bd1563f is no longer the head to land.
+- Product code of f56c19aae289 against the tested tree 4c8f8bd1563f: 6 files, 57+/43-, all from other tasks' commits
+  that landed in between: daba1be9758b (Flash builds no device time embedder), 1c36a9150127 (the 15 s first + last
+  rung, 14208 rows a device, takes its own SDPA chunk pair: changes the bytes of that one cell), 2ce6e4fc4156,
+  cb18fe42d2c5, c7a9095bf2e8 (tests, comments) and my own 48f9f6a47a13.
+- So the rebased head gets its own device rows: `tt-project/t1526/chain1526c.sh <f56c19aae289> <c7a9095bf2e8>`
+  (made by `scratch/mk1526c.py` from chain1526b.sh; byte table `tt-project/t1526/bytes1526c.py` -> BYTES-c.txt;
+  ends RESULT-c.txt with `CHAIN1526C DONE`). Six jobs of at most 600 s, preemptable, blx04 broker: ron (15 s text ON,
+  warm + seeds 44/42/43, against job 196's clips), roff (off key, against job 187's), r15 (15 s first keyframe
+  against job 229's; 15 s first + last against rb15), rb15 (new base, 15 s first + last), r10 (10 s first + last and
+  10 s text against job 231's), r5 (5 s text alone, against chain1526b's u5).
+- look1526 and look1526v ended rc 0: stills in `/home/smarton/fasth3/data/t1526/post/look9/` (pairs, steps, stacks).
+- chain1526b: job 250 (u5, head) completed exit 0 at 18:07 EST; job 252 (b5, base) submitted 18:07 EST.
+
+Exact next step:
+1. `bash tt-project/t1526/mktree1526.sh f56c19aae289...` and `... c7a9095bf2e8`; tp-commit chain1526c.sh and
+   bytes1526c.py; launch `ttp detach chain1526c --idle-ok "waits on the blx04 broker"` after chain1526b's rc is there.
+2. Line 9 look: two subagents read the stacks, steps and crop sheets (OFF top, ON below).
+3. On f56c19aae289: CPU tests of test_flash_minimax_h3.py, `ttp checks --target origin/ltx-rt --detach`, the review
+   lane -> `$TTP_RUN_DIR/ponytail.json`.
+4. VBench when a route is up (`fasth3-score-bean up`): `tt-project/t1526/after1526.sh`.
+5. Then the verdict, `ttp push` from the land worktree, the landed note, the gap row, the note to sulphur.
