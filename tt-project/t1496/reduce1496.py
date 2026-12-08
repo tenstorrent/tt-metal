@@ -125,11 +125,11 @@ def reduce(folder, job, base_ms, unprof_ms, first, P):
       f"{slots.chip.nunique()}; saturated fields {int(slots.sat.sum())}; cores a kernel run by role "
       + ", ".join(f"{r} {int(x.n.min())}..{int(x.n.max())}" for r, x in slots.groupby("role")))
     st = sorted((m["step"], m["opid"], m["pt"]) for m in J["marks"] if m.get("kind") == "DenoiseStep")
-    if not st:
-        P("no DenoiseStep mark: no forward range")
-        return None
-    n = st[1][1] - st[0][1] if len(st) > 1 else None
     ids = np.sort(slots.rid.unique())
+    if not st:
+        P("no DenoiseStep mark: every attention id is taken as forward 1")
+        st = [(1, int(ids.max()) + 1, 0.0)]
+    n = st[1][1] - st[0][1] if len(st) > 1 else None
     lo1 = st[0][1] - n if n else int(ids[ids < st[0][1]].min())
     fw = {st[0][0]: (lo1, st[0][1], None)}
     for i in range(1, len(st)):

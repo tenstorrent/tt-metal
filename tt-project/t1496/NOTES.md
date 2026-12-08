@@ -173,3 +173,31 @@ State at 04:02 PST (run 5567, after the 3rd compaction):
 - Next: (a) when 081 ends read `tt-project/t1496/warm1.done`, `out/ph1/run.log`; run the reducer on `out/ph1` with
   `--first` (checks the RISC names and which RISC has the reader's slots 0-9 and the writer's 0-6);
   (b) preamble + device-lint + `ttp detach ph2 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1496/chain1496.sh ph2 ph2=ex4s-n243-f6-e-s44`.
+
+## State at 04:20 PST (run 5567): reducer and digest ready, warm-up job 081 still in the line
+
+- `reduce1496.py` now also reads the `*-KERNEL` zone of each core: the op's span on a chip from its zones against the
+  ops CSV span (a check of the cycles-to-ms rule), kernel time a core for the cores with marks (SDPA) beside the sum
+  of their marks, and for the cores without marks (all-gather: the K/V ring transfer). A job with no DenoiseStep
+  mark is read as one forward. Checked on task 1491's job 030 (`/home/smarton/fasth3/data/t1491/out/pr2`): the
+  reducer's attention-bucket rule gives 1,480.1 / 1,472.9 / 1,476.2 ms for forwards 4-6 (task 1491: 1,476.4), 47
+  calls a forward, 114 cores a chip in the op, csv id = hook id (shift 0), one ops CSV row a (chip, id).
+- `bash tt-project/t1496/digest1496.sh <label> [--first]`: exit code, progress rows, file sizes, T1496 row count and
+  the reducer's tables of one finished block, in about 80 short lines. An on_pass_cmd is not possible (the daemon
+  refuses one that records no hand-off, task 1500's notes), so the wake runs it by hand.
+- Exact next step when job 081 has ended (`tt-project/t1496/warm1.done` exists):
+  1. `bash tt-project/t1496/digest1496.sh ph1 --first`. Judge: rc 0, forward 1 done, T1496A rows > 0, no saturated
+     field, RISC names map to unpack/math/pack/reader/writer, the reader table has slots 0-9 and the writer 0-6,
+     "sum of its marks" within a few % of the kernel time a core, span check near 1.0.
+  2. Time budget of the 10 s job from `out/ph1/progress.jsonl` and `run.log`: set-up with the warm kernel cache +
+     6 profiled forwards (about 2.3 s each) + mesh close with the zone CSV (the warm-up's close time x up to 6) must
+     stay under 570 s; if not, lower the forwards with `T1496_STOP_STEP` (4 gives forwards 2-4) rather than raise
+     the limit.
+  3. If the warm-up stalled or timed out with no forward done: last 20 log lines + first error line in the notes,
+     drop `tensix_sync()` from `laps()` in `t1496_prof.hpp`, rebuild the root with `patch1496.py`, one more warm-up.
+  4. Preamble (`tt-project/harness/bin/fasth3-box-health blx04`, `ttp occupancy blx04 --step test`,
+     `tt-device-mcp status`, `ttp machines change list blx04`), device-lint, then
+     `ttp detach ph2 --idle-ok "waits on the blx04 broker" -- bash tt-project/t1496/chain1496.sh ph2 ph2=ex4s-n243-f6-e-s44`
+     and hand off `waiting` on `ph2.rc` of that run.
+  5. After ph2: `bash tt-project/t1496/digest1496.sh ph2`, the `ROWS flash attention phases` note, then ph3
+     (`ph3=ex4s-n362-f6-e-s44`, reducer options `--base-ms 3355.1 --unprofiled-ms 4413`), the named cuts, ab-check.
