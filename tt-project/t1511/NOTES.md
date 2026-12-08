@@ -466,3 +466,29 @@ Full CPU table at 10 s: detached as `temporal10` (run 5834), output `tt-project/
   frame). Then the fix, a rebuild, the replay again, and only then the one 15 s pair.
 - Not on device before this job: redo steps with `goto lazy_redo` (Flash has q_num_subblocks > 1), the pad rows of the
   last K chunk, 152 K steps a device.
+
+## Run 5834, device replay read (after the 6th compaction, 2026-12-08 about 17:30 EST)
+
+blx04 job 234 (replay of dumped Flash dense calls through the op, build copy lazybuild-f5a25be70de7, rc 0, 3 passed
+in 124 s; log /home/smarton/fasth3/data/t1511/out/replay1/test.log):
+- replay with lazy off is bit-equal to the model call's dumped output in all three cases: the replay is faithful.
+- device lazy against device exact: 10 s f4_b23 gain 0.98767, rel rms 0.0218; 15 s f4_b23 gain 0.98317, rel rms
+  0.0273; 10 s f1_b00 gain 0.96651, rel rms 0.0725. All finite, head copies equal.
+- CPU read (devcmp-10s-f4_b23.md): the loss is uniform: per Q chunk rel rms of lazy minus exact median 0.0217,
+  p90 0.0255, max 0.0331, per-device medians 0.0208-0.0227; gain of lazy on exact per latent frame min 0.9843,
+  max 0.9896, std 0.0011. Device 3, Q chunks 8..15 against float64: emulated exact gain 0.9959, emulated lazy
+  0.9963, device exact 0.9935, device lazy 0.9794 (per Q chunk 0.977-0.982).
+- Read: on the device the lazy path loses 1.2-3.3 % of the output level in every Q chunk and ring device, and the
+  loss changes with forward, block and length. The round-to-nearest emulation does not show it (lazy = exact
+  there), so the 10 s CPU table (temporal-10s.md: lazy as built 1.00-1.01x exact; Float32 accumulators 0.77x all,
+  0.11x still at f1_b00) under-reads the as-built kernel. Cause located to the in-place accumulation onto bf16
+  prev.out (packer L1 accumulate) / prev.sum on the device, summed over about 150 accepted K steps.
+- Code review (opus, read-only) of the lazy path: no control defect. Leads, none confirmed: bf16 rounding of the
+  score difference before the exp on accepted steps (1412-1420); NaN growth accepted at 1322 when the sign bit is
+  set (fix: also reject when (growth & 0x7F80) == 0x7F80).
+
+Exact next step: kernel fix F1 = Float32 prev/cur out and sum slots when lazy_rescale is on (program factory
+2525-2532 and 2599-2606, kernel pack/unpack format as the sparse kernel, sparse_ring_sdpa_program_factory.cpp
+1026-1028), rebuild the build copy, replay again with a NEW spec file (spec-replay2.txt, out/replay2). Pass
+condition before the one 15 s pair: lazy against exact gain back to about 1.000 and rel rms near 0.0136 (the
+emulation's lazy minus exact). Then the unit test, then the one 15 s on/off pair by RULE-add-1511.txt as written.

@@ -1,0 +1,1013 @@
+{
+ "args": {
+  "dump_dir": "/home/smarton/fasth3/data/t1511/dump",
+  "folders": null,
+  "devices": [
+   3
+  ],
+  "chunk0": 8,
+  "nchunks": 8,
+  "exp": "fast",
+  "thr_octaves": 16.0,
+  "front": 0,
+  "out": "tt-project/t1511/temporal-10s"
+ },
+ "results": [
+  {
+   "folder": "f1_b00",
+   "devices": {
+    "3": {
+     "rows": [
+      2048,
+      4096
+     ],
+     "global_rows": [
+      31232,
+      33280
+     ],
+     "pairs": 2080,
+     "still_pairs": 520,
+     "ref_move_rel_median": 0.29212357770035613,
+     "ref_move_rel_still_max": 0.12771465222654657,
+     "variants": {
+      "exact": {
+       "gain": 1.0046409512902048,
+       "err_rel": 0.021316656765402252,
+       "derr_rel": 0.029034493389581733,
+       "derr_over_uncorrelated": 0.9631194699072603,
+       "derr_still_rel": 0.023779476583403094,
+       "err_still_rel": 0.018226456189282706
+      },
+      "lazy as built": {
+       "gain": 1.0046234158361136,
+       "err_rel": 0.02147791163896193,
+       "derr_rel": 0.029208681714985668,
+       "derr_over_uncorrelated": 0.9616231436914559,
+       "derr_still_rel": 0.02368409737271683,
+       "err_still_rel": 0.018446035549939996,
+       "grid_rel": 0.0009316496524446284
+      },
+      "lazy f32 acc": {
+       "gain": 1.0009625072271213,
+       "err_rel": 0.0159765210582693,
+       "derr_rel": 0.02238044408705596,
+       "derr_over_uncorrelated": 0.9905387863982177,
+       "derr_still_rel": 0.0025914548838593607,
+       "err_still_rel": 0.0023839075678071175,
+       "grid_rel": 0.0008117882924159563
+      },
+      "lazy f32 slots, bf16 reads": {
+       "gain": 1.0008623149737785,
+       "err_rel": 0.016223117507650934,
+       "derr_rel": 0.022698457807076272,
+       "derr_over_uncorrelated": 0.9893433509490984,
+       "derr_still_rel": 0.004569303056041524,
+       "err_still_rel": 0.003574774632915106,
+       "grid_rel": 0.0008506667988434829
+      },
+      "lazy, in-place add truncates": {
+       "gain": 0.8655463335414303,
+       "err_rel": 0.15713524715184596,
+       "derr_rel": 0.0809344394858198,
+       "derr_over_uncorrelated": 0.364204034608814,
+       "derr_still_rel": 0.031890678780540825,
+       "err_still_rel": 0.19290867631689632,
+       "grid_rel": 0.0015049317220268365
+      },
+      "lazy row accept": {
+       "gain": 1.0044289313004817,
+       "err_rel": 0.021442384671489064,
+       "derr_rel": 0.02915783579459398,
+       "derr_over_uncorrelated": 0.9615396669240639,
+       "derr_still_rel": 0.02368409737271683,
+       "err_still_rel": 0.018446035549939996
+      },
+      "lazy octave max": {
+       "gain": 1.0047586706212694,
+       "err_rel": 0.021396464017740903,
+       "derr_rel": 0.029080395585887618,
+       "derr_over_uncorrelated": 0.9610440725775383,
+       "derr_still_rel": 0.02376066839347809,
+       "err_still_rel": 0.018426756908212463,
+       "grid_rel": 0.000565972515607183
+      },
+      "lazy octave + f32": {
+       "gain": 1.0010644726679148,
+       "err_rel": 0.015834952605469733,
+       "derr_rel": 0.022174733123127243,
+       "derr_over_uncorrelated": 0.9902084681294877,
+       "derr_still_rel": 0.002597613249071117,
+       "err_still_rel": 0.0023614924155816387,
+       "grid_rel": 0.00041908780645658083
+      },
+      "exact octave max": {
+       "gain": 1.0048354730491398,
+       "err_rel": 0.021358653122566216,
+       "derr_rel": 0.029010588955767004,
+       "derr_over_uncorrelated": 0.9604343522562777,
+       "derr_still_rel": 0.023649076366518484,
+       "err_still_rel": 0.018296630691861063
+      },
+      "exact, math exp": {
+       "gain": 1.0046430799398256,
+       "err_rel": 0.020821983560903198,
+       "derr_rel": 0.02824302499760139,
+       "derr_over_uncorrelated": 0.9591225753594265,
+       "derr_still_rel": 0.023812286081341352,
+       "err_still_rel": 0.018237519480101702
+      },
+      "lazy, math exp": {
+       "gain": 1.0045769939542104,
+       "err_rel": 0.02084178616813162,
+       "derr_rel": 0.028242093357229544,
+       "derr_over_uncorrelated": 0.9581796668817278,
+       "derr_still_rel": 0.02380464646220563,
+       "err_still_rel": 0.01844976627576413,
+       "grid_rel": 0.0006399904225720785
+      }
+     },
+     "lazy_info": {
+      "lazy as built": {
+       "redo": 8,
+       "steps": 2416,
+       "stale_octaves_mean": 1.280949354171753,
+       "stale_octaves_max": 11.667844772338867
+      },
+      "lazy f32 acc": {
+       "redo": 8,
+       "steps": 2416,
+       "stale_octaves_mean": 1.280949354171753,
+       "stale_octaves_max": 11.667844772338867
+      },
+      "lazy f32 slots, bf16 reads": {
+       "redo": 8,
+       "steps": 2416,
+       "stale_octaves_mean": 1.280949354171753,
+       "stale_octaves_max": 11.667844772338867
+      },
+      "lazy, in-place add truncates": {
+       "redo": 8,
+       "steps": 2416,
+       "stale_octaves_mean": 1.280949354171753,
+       "stale_octaves_max": 11.667844772338867
+      },
+      "lazy row accept": {
+       "redo": 17,
+       "steps": 2416,
+       "stale_octaves_mean": 4.2975335121154785,
+       "stale_octaves_max": 15.971558570861816
+      },
+      "lazy octave max": {
+       "redo": 8,
+       "steps": 2416,
+       "stale_octaves_mean": 1.2555066347122192,
+       "stale_octaves_max": 11.922880172729492
+      },
+      "lazy octave + f32": {
+       "redo": 8,
+       "steps": 2416,
+       "stale_octaves_mean": 1.2555066347122192,
+       "stale_octaves_max": 11.922880172729492
+      },
+      "lazy, math exp": {
+       "redo": 8,
+       "steps": 2416,
+       "stale_octaves_mean": 1.280949354171753,
+       "stale_octaves_max": 11.667844772338867
+      }
+     }
+    }
+   }
+  },
+  {
+   "folder": "f1_b23",
+   "devices": {
+    "3": {
+     "rows": [
+      2048,
+      4096
+     ],
+     "global_rows": [
+      31232,
+      33280
+     ],
+     "pairs": 2080,
+     "still_pairs": 520,
+     "ref_move_rel_median": 0.4899546909236628,
+     "ref_move_rel_still_max": 0.3556183174896371,
+     "variants": {
+      "exact": {
+       "gain": 0.9978278181591187,
+       "err_rel": 0.018193129242216815,
+       "derr_rel": 0.0228064687309616,
+       "derr_over_uncorrelated": 0.8864120338990618,
+       "derr_still_rel": 0.02212934421773939,
+       "err_still_rel": 0.01836839896637109
+      },
+      "lazy as built": {
+       "gain": 0.9989762024940793,
+       "err_rel": 0.01833552395712949,
+       "derr_rel": 0.02298801805482178,
+       "derr_over_uncorrelated": 0.8865295309045567,
+       "derr_still_rel": 0.022277672070384596,
+       "err_still_rel": 0.018616158497396236,
+       "grid_rel": 0.0
+      },
+      "lazy f32 acc": {
+       "gain": 0.9999332197166703,
+       "err_rel": 0.010592764151161152,
+       "derr_rel": 0.014744753573536334,
+       "derr_over_uncorrelated": 0.9842676651711569,
+       "derr_still_rel": 0.014732431902860565,
+       "err_still_rel": 0.010606609111574804,
+       "grid_rel": 0.0
+      },
+      "lazy f32 slots, bf16 reads": {
+       "gain": 0.9998856337879073,
+       "err_rel": 0.011010688011125761,
+       "derr_rel": 0.015346918512540914,
+       "derr_over_uncorrelated": 0.9855796603781452,
+       "derr_still_rel": 0.0154553788320661,
+       "err_still_rel": 0.011072080366057356,
+       "grid_rel": 0.0
+      },
+      "lazy, in-place add truncates": {
+       "gain": 0.8470668185279627,
+       "err_rel": 0.16672920558007814,
+       "derr_rel": 0.11603776334462858,
+       "derr_over_uncorrelated": 0.49212187540411717,
+       "derr_still_rel": 0.07039588957493059,
+       "err_still_rel": 0.17659352187690433,
+       "grid_rel": 0.0
+      },
+      "lazy row accept": {
+       "gain": 0.9989762024940793,
+       "err_rel": 0.01833552395712949,
+       "derr_rel": 0.02298801805482178,
+       "derr_over_uncorrelated": 0.8865295309045567,
+       "derr_still_rel": 0.022277672070384596,
+       "err_still_rel": 0.018616158497396236
+      },
+      "lazy octave max": {
+       "gain": 0.9989967711108653,
+       "err_rel": 0.018299873344088977,
+       "derr_rel": 0.022795296409841213,
+       "derr_over_uncorrelated": 0.8808098486519073,
+       "derr_still_rel": 0.022040340214247195,
+       "err_still_rel": 0.018608208871363944,
+       "grid_rel": 0.0
+      },
+      "lazy octave + f32": {
+       "gain": 0.9999968922773085,
+       "err_rel": 0.010368079545000788,
+       "derr_rel": 0.01445795563946077,
+       "derr_over_uncorrelated": 0.9860378125364989,
+       "derr_still_rel": 0.014518714951923459,
+       "err_still_rel": 0.010425303265539674,
+       "grid_rel": 0.0
+      },
+      "exact octave max": {
+       "gain": 0.9991172047399823,
+       "err_rel": 0.018286349431351944,
+       "derr_rel": 0.022910027050403854,
+       "derr_over_uncorrelated": 0.8858977318202825,
+       "derr_still_rel": 0.0220162568922952,
+       "err_still_rel": 0.018464984073625818
+      },
+      "exact, math exp": {
+       "gain": 0.99906457962015,
+       "err_rel": 0.01796532558986503,
+       "derr_rel": 0.02232942530447301,
+       "derr_over_uncorrelated": 0.8788756971762723,
+       "derr_still_rel": 0.021564387176959406,
+       "err_still_rel": 0.018205341569396606
+      },
+      "lazy, math exp": {
+       "gain": 0.9986913330991163,
+       "err_rel": 0.01804599435035921,
+       "derr_rel": 0.022361597701525567,
+       "derr_over_uncorrelated": 0.8762075985355443,
+       "derr_still_rel": 0.02145090076537074,
+       "err_still_rel": 0.018369754522995916,
+       "grid_rel": 0.0
+      }
+     },
+     "lazy_info": {
+      "lazy as built": {
+       "redo": 0,
+       "steps": 2416,
+       "stale_octaves_mean": 3.8405442237854004,
+       "stale_octaves_max": 13.134295463562012
+      },
+      "lazy f32 acc": {
+       "redo": 0,
+       "steps": 2416,
+       "stale_octaves_mean": 3.8405442237854004,
+       "stale_octaves_max": 13.134295463562012
+      },
+      "lazy f32 slots, bf16 reads": {
+       "redo": 0,
+       "steps": 2416,
+       "stale_octaves_mean": 3.8405442237854004,
+       "stale_octaves_max": 13.134295463562012
+      },
+      "lazy, in-place add truncates": {
+       "redo": 0,
+       "steps": 2416,
+       "stale_octaves_mean": 3.8405442237854004,
+       "stale_octaves_max": 13.134295463562012
+      },
+      "lazy row accept": {
+       "redo": 0,
+       "steps": 2416,
+       "stale_octaves_mean": 3.8405442237854004,
+       "stale_octaves_max": 13.134295463562012
+      },
+      "lazy octave max": {
+       "redo": 0,
+       "steps": 2416,
+       "stale_octaves_mean": 3.8233747482299805,
+       "stale_octaves_max": 13.0067777633667
+      },
+      "lazy octave + f32": {
+       "redo": 0,
+       "steps": 2416,
+       "stale_octaves_mean": 3.8233747482299805,
+       "stale_octaves_max": 13.0067777633667
+      },
+      "lazy, math exp": {
+       "redo": 0,
+       "steps": 2416,
+       "stale_octaves_mean": 3.8405442237854004,
+       "stale_octaves_max": 13.134295463562012
+      }
+     }
+    }
+   }
+  },
+  {
+   "folder": "f1_b46",
+   "devices": {
+    "3": {
+     "rows": [
+      2048,
+      4096
+     ],
+     "global_rows": [
+      31232,
+      33280
+     ],
+     "pairs": 2080,
+     "still_pairs": 520,
+     "ref_move_rel_median": 0.16401910212642282,
+     "ref_move_rel_still_max": 0.05941549663635747,
+     "variants": {
+      "exact": {
+       "gain": 0.9989071177883461,
+       "err_rel": 0.02379601418418121,
+       "derr_rel": 0.03144603920520096,
+       "derr_over_uncorrelated": 0.9344299171849201,
+       "derr_still_rel": 0.013842871516858396,
+       "err_still_rel": 0.014750078349851143
+      },
+      "lazy as built": {
+       "gain": 0.9994889267765932,
+       "err_rel": 0.023828152630968654,
+       "derr_rel": 0.03157291701653792,
+       "derr_over_uncorrelated": 0.9369347288475269,
+       "derr_still_rel": 0.013688820520520527,
+       "err_still_rel": 0.014605314955031123,
+       "grid_rel": 0.0014431422357093304
+      },
+      "lazy f32 acc": {
+       "gain": 0.9994316423882524,
+       "err_rel": 0.020473621555478508,
+       "derr_rel": 0.028955417549749306,
+       "derr_over_uncorrelated": 1.0000464278405565,
+       "derr_still_rel": 0.005469497741597789,
+       "err_still_rel": 0.00397880262172968,
+       "grid_rel": 0.0009417330778943994
+      },
+      "lazy f32 slots, bf16 reads": {
+       "gain": 0.9995041825508589,
+       "err_rel": 0.02074962475035763,
+       "derr_rel": 0.029288943199049355,
+       "derr_over_uncorrelated": 0.9981101151951411,
+       "derr_still_rel": 0.00610067804951516,
+       "err_still_rel": 0.004449770248865811,
+       "grid_rel": 0.0011989476225641464
+      },
+      "lazy, in-place add truncates": {
+       "gain": 0.8878062166499615,
+       "err_rel": 0.1316086726737176,
+       "derr_rel": 0.08409542757749523,
+       "derr_over_uncorrelated": 0.45182772456229015,
+       "derr_still_rel": 0.016423949569645064,
+       "err_still_rel": 0.10887000128096941,
+       "grid_rel": 0.002021434554713772
+      },
+      "lazy row accept": {
+       "gain": 0.999470255143562,
+       "err_rel": 0.023651616278617605,
+       "derr_rel": 0.03139479709668542,
+       "derr_over_uncorrelated": 0.9386028277953914,
+       "derr_still_rel": 0.013688820520520527,
+       "err_still_rel": 0.014605314955031123
+      },
+      "lazy octave max": {
+       "gain": 0.9997792154747086,
+       "err_rel": 0.023775813378361103,
+       "derr_rel": 0.031509392208407205,
+       "derr_over_uncorrelated": 0.937107999085713,
+       "derr_still_rel": 0.013662497502101967,
+       "err_still_rel": 0.01462728298566119,
+       "grid_rel": 0.0010481797259594928
+      },
+      "lazy octave + f32": {
+       "gain": 0.9997141212971542,
+       "err_rel": 0.020499335947760173,
+       "derr_rel": 0.028958346729161106,
+       "derr_over_uncorrelated": 0.9988930078673325,
+       "derr_still_rel": 0.0053554203908342205,
+       "err_still_rel": 0.003947246308532472,
+       "grid_rel": 0.0005721324737844313
+      },
+      "exact octave max": {
+       "gain": 1.0002569377381325,
+       "err_rel": 0.023698250704987395,
+       "derr_rel": 0.03142359006889456,
+       "derr_over_uncorrelated": 0.9376149279349693,
+       "derr_still_rel": 0.013838237371199345,
+       "err_still_rel": 0.014629669985695131
+      },
+      "exact, math exp": {
+       "gain": 0.9997581151997718,
+       "err_rel": 0.023476075830876974,
+       "derr_rel": 0.03106521829788266,
+       "derr_over_uncorrelated": 0.9356941371173219,
+       "derr_still_rel": 0.01391190506976066,
+       "err_still_rel": 0.014836690837542682
+      },
+      "lazy, math exp": {
+       "gain": 0.9999953144940821,
+       "err_rel": 0.023441017272951226,
+       "derr_rel": 0.03099233786338404,
+       "derr_over_uncorrelated": 0.9348951034352597,
+       "derr_still_rel": 0.01360619085470492,
+       "err_still_rel": 0.014666081646009356,
+       "grid_rel": 0.0011066279422362157
+      }
+     },
+     "lazy_info": {
+      "lazy as built": {
+       "redo": 10,
+       "steps": 2416,
+       "stale_octaves_mean": 5.042978286743164,
+       "stale_octaves_max": 15.812161445617676
+      },
+      "lazy f32 acc": {
+       "redo": 10,
+       "steps": 2416,
+       "stale_octaves_mean": 5.042978286743164,
+       "stale_octaves_max": 15.812161445617676
+      },
+      "lazy f32 slots, bf16 reads": {
+       "redo": 10,
+       "steps": 2416,
+       "stale_octaves_mean": 5.042978286743164,
+       "stale_octaves_max": 15.812161445617676
+      },
+      "lazy, in-place add truncates": {
+       "redo": 10,
+       "steps": 2416,
+       "stale_octaves_mean": 5.042978286743164,
+       "stale_octaves_max": 15.812161445617676
+      },
+      "lazy row accept": {
+       "redo": 50,
+       "steps": 2416,
+       "stale_octaves_mean": 7.038302421569824,
+       "stale_octaves_max": 15.812161445617676
+      },
+      "lazy octave max": {
+       "redo": 11,
+       "steps": 2416,
+       "stale_octaves_mean": 4.9770402908325195,
+       "stale_octaves_max": 15.812161445617676
+      },
+      "lazy octave + f32": {
+       "redo": 11,
+       "steps": 2416,
+       "stale_octaves_mean": 4.9770402908325195,
+       "stale_octaves_max": 15.812161445617676
+      },
+      "lazy, math exp": {
+       "redo": 10,
+       "steps": 2416,
+       "stale_octaves_mean": 5.042978286743164,
+       "stale_octaves_max": 15.812161445617676
+      }
+     }
+    }
+   }
+  },
+  {
+   "folder": "f4_b00",
+   "devices": {
+    "3": {
+     "rows": [
+      2048,
+      4096
+     ],
+     "global_rows": [
+      31232,
+      33280
+     ],
+     "pairs": 2080,
+     "still_pairs": 520,
+     "ref_move_rel_median": 0.1361054062621921,
+     "ref_move_rel_still_max": 0.047576277761289094,
+     "variants": {
+      "exact": {
+       "gain": 1.0046316013044099,
+       "err_rel": 0.014520949715093141,
+       "derr_rel": 0.01750434196710296,
+       "derr_over_uncorrelated": 0.8523849436846136,
+       "derr_still_rel": 0.020768806717710517,
+       "err_still_rel": 0.018326570778369744
+      },
+      "lazy as built": {
+       "gain": 1.0046774144974084,
+       "err_rel": 0.014577175822120704,
+       "derr_rel": 0.01759435742542113,
+       "derr_over_uncorrelated": 0.853463633693431,
+       "derr_still_rel": 0.02062138209990606,
+       "err_still_rel": 0.0183444705715196,
+       "grid_rel": 0.0012007080731205458
+      },
+      "lazy f32 acc": {
+       "gain": 1.000992876180202,
+       "err_rel": 0.005040882468042447,
+       "derr_rel": 0.0068404220048115605,
+       "derr_over_uncorrelated": 0.9595361162344805,
+       "derr_still_rel": 0.0020382197591126395,
+       "err_still_rel": 0.0019208826423653671,
+       "grid_rel": 0.0007183912535524471
+      },
+      "lazy f32 slots, bf16 reads": {
+       "gain": 1.000916725910185,
+       "err_rel": 0.0058361055598193995,
+       "derr_rel": 0.007998948514074858,
+       "derr_over_uncorrelated": 0.9691584017269592,
+       "derr_still_rel": 0.0038755269129743235,
+       "err_still_rel": 0.0030396582945135648,
+       "grid_rel": 0.0009743648913243792
+      },
+      "lazy, in-place add truncates": {
+       "gain": 0.912182100958848,
+       "err_rel": 0.12831325482593295,
+       "derr_rel": 0.039895550475184116,
+       "derr_over_uncorrelated": 0.2198558077140396,
+       "derr_still_rel": 0.02508685391132672,
+       "err_still_rel": 0.1738082036794526,
+       "grid_rel": 0.0014692667836148992
+      },
+      "lazy row accept": {
+       "gain": 1.004590327283639,
+       "err_rel": 0.014578367151937784,
+       "derr_rel": 0.017598271742388715,
+       "derr_over_uncorrelated": 0.8535837488873094,
+       "derr_still_rel": 0.02062138209990606,
+       "err_still_rel": 0.0183444705715196
+      },
+      "lazy octave max": {
+       "gain": 1.0048837563409998,
+       "err_rel": 0.014566780510078751,
+       "derr_rel": 0.01757758749790449,
+       "derr_over_uncorrelated": 0.853258639276425,
+       "derr_still_rel": 0.020593583692402797,
+       "err_still_rel": 0.01831626727500595,
+       "grid_rel": 0.001214087573958557
+      },
+      "lazy octave + f32": {
+       "gain": 1.0006838926762482,
+       "err_rel": 0.005079691758796352,
+       "derr_rel": 0.0069567381586800375,
+       "derr_over_uncorrelated": 0.968396698170418,
+       "derr_still_rel": 0.0020363045975357015,
+       "err_still_rel": 0.0018871975973233021,
+       "grid_rel": 0.0008176098590585143
+      },
+      "exact octave max": {
+       "gain": 1.0053586752000212,
+       "err_rel": 0.014577023764639938,
+       "derr_rel": 0.017495986698511098,
+       "derr_over_uncorrelated": 0.8487007387665062,
+       "derr_still_rel": 0.020521647757260675,
+       "err_still_rel": 0.018274132574404373
+      },
+      "exact, math exp": {
+       "gain": 1.00450297627022,
+       "err_rel": 0.014452610929495594,
+       "derr_rel": 0.017431088917201253,
+       "derr_over_uncorrelated": 0.8528314528736057,
+       "derr_still_rel": 0.02075212787294221,
+       "err_still_rel": 0.018371740241405726
+      },
+      "lazy, math exp": {
+       "gain": 1.0045423691200503,
+       "err_rel": 0.01442148318532477,
+       "derr_rel": 0.017475912052143334,
+       "derr_over_uncorrelated": 0.8568699738224588,
+       "derr_still_rel": 0.020775363542409848,
+       "err_still_rel": 0.01817660124160852,
+       "grid_rel": 0.0012035639774526472
+      }
+     },
+     "lazy_info": {
+      "lazy as built": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 2.532883405685425,
+       "stale_octaves_max": 14.792021751403809
+      },
+      "lazy f32 acc": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 2.532883405685425,
+       "stale_octaves_max": 14.792021751403809
+      },
+      "lazy f32 slots, bf16 reads": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 2.532883405685425,
+       "stale_octaves_max": 14.792021751403809
+      },
+      "lazy, in-place add truncates": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 2.532883405685425,
+       "stale_octaves_max": 14.792021751403809
+      },
+      "lazy row accept": {
+       "redo": 9,
+       "steps": 2416,
+       "stale_octaves_mean": 4.162925720214844,
+       "stale_octaves_max": 15.971558570861816
+      },
+      "lazy octave max": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 2.6730875968933105,
+       "stale_octaves_max": 14.983298301696777
+      },
+      "lazy octave + f32": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 2.6730875968933105,
+       "stale_octaves_max": 14.983298301696777
+      },
+      "lazy, math exp": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 2.532883405685425,
+       "stale_octaves_max": 14.792021751403809
+      }
+     }
+    }
+   }
+  },
+  {
+   "folder": "f4_b23",
+   "devices": {
+    "3": {
+     "rows": [
+      2048,
+      4096
+     ],
+     "global_rows": [
+      31232,
+      33280
+     ],
+     "pairs": 2080,
+     "still_pairs": 520,
+     "ref_move_rel_median": 0.5380436969679552,
+     "ref_move_rel_still_max": 0.37478515571461507,
+     "variants": {
+      "exact": {
+       "gain": 0.995918770885554,
+       "err_rel": 0.018132993183753505,
+       "derr_rel": 0.023189242748578275,
+       "derr_over_uncorrelated": 0.9042782199241118,
+       "derr_still_rel": 0.02282021119563628,
+       "err_still_rel": 0.019762882166181404
+      },
+      "lazy as built": {
+       "gain": 0.9963303480903444,
+       "err_rel": 0.018289226161481504,
+       "derr_rel": 0.023193912901116512,
+       "derr_over_uncorrelated": 0.8967341182083737,
+       "derr_still_rel": 0.022975118393687884,
+       "err_still_rel": 0.020116330747046256,
+       "grid_rel": 0.0024076985823987085
+      },
+      "lazy f32 acc": {
+       "gain": 0.9995880367300634,
+       "err_rel": 0.010224154003570084,
+       "derr_rel": 0.01434190628277202,
+       "derr_over_uncorrelated": 0.9918922567235302,
+       "derr_still_rel": 0.01532896325046031,
+       "err_still_rel": 0.011656524098862532,
+       "grid_rel": 0.0009652082127763309
+      },
+      "lazy f32 slots, bf16 reads": {
+       "gain": 0.9995295846456634,
+       "err_rel": 0.010651095745610772,
+       "derr_rel": 0.01494411445890677,
+       "derr_over_uncorrelated": 0.9921124478742497,
+       "derr_still_rel": 0.01592751277270596,
+       "err_still_rel": 0.012214284580314228,
+       "grid_rel": 0.0012269764568670245
+      },
+      "lazy, in-place add truncates": {
+       "gain": 0.8455981834519409,
+       "err_rel": 0.1656912567030847,
+       "derr_rel": 0.12397637940831764,
+       "derr_over_uncorrelated": 0.5290836724334265,
+       "derr_still_rel": 0.0724185412044813,
+       "err_still_rel": 0.18556182904018187,
+       "grid_rel": 0.004533774087289276
+      },
+      "lazy row accept": {
+       "gain": 0.9965260757113359,
+       "err_rel": 0.018205239916292058,
+       "derr_rel": 0.023092613713635784,
+       "derr_over_uncorrelated": 0.896936476932687,
+       "derr_still_rel": 0.023089042698803335,
+       "err_still_rel": 0.019988767461775393
+      },
+      "lazy octave max": {
+       "gain": 0.9966847148283573,
+       "err_rel": 0.018081710213893296,
+       "derr_rel": 0.023141829316241532,
+       "derr_over_uncorrelated": 0.9049887563181248,
+       "derr_still_rel": 0.0229192763654998,
+       "err_still_rel": 0.0196446099284902,
+       "grid_rel": 0.0018005924437256924
+      },
+      "lazy octave + f32": {
+       "gain": 0.9997926371006003,
+       "err_rel": 0.010085760213145707,
+       "derr_rel": 0.014324463053322597,
+       "derr_over_uncorrelated": 1.0042797714602216,
+       "derr_still_rel": 0.015614450168604618,
+       "err_still_rel": 0.011470202797952356,
+       "grid_rel": 0.0005787875465239821
+      },
+      "exact octave max": {
+       "gain": 0.9973841305314993,
+       "err_rel": 0.01798971068305954,
+       "derr_rel": 0.023132502298994908,
+       "derr_over_uncorrelated": 0.9092502669782131,
+       "derr_still_rel": 0.022975355962350535,
+       "err_still_rel": 0.019504857493057373
+      },
+      "exact, math exp": {
+       "gain": 0.9970745073214967,
+       "err_rel": 0.01775840050068522,
+       "derr_rel": 0.022606613525822057,
+       "derr_over_uncorrelated": 0.900153689131828,
+       "derr_still_rel": 0.022353287089861104,
+       "err_still_rel": 0.01932615101888482
+      },
+      "lazy, math exp": {
+       "gain": 0.9964113748486164,
+       "err_rel": 0.017896665059862128,
+       "derr_rel": 0.022643639643648756,
+       "derr_over_uncorrelated": 0.8946622786542735,
+       "derr_still_rel": 0.022359145653297247,
+       "err_still_rel": 0.019549774341454145,
+       "grid_rel": 0.0023257654698268615
+      }
+     },
+     "lazy_info": {
+      "lazy as built": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 4.370351791381836,
+       "stale_octaves_max": 15.939679145812988
+      },
+      "lazy f32 acc": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 4.370351791381836,
+       "stale_octaves_max": 15.939679145812988
+      },
+      "lazy f32 slots, bf16 reads": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 4.370351791381836,
+       "stale_octaves_max": 15.939679145812988
+      },
+      "lazy, in-place add truncates": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 4.370351791381836,
+       "stale_octaves_max": 15.939679145812988
+      },
+      "lazy row accept": {
+       "redo": 11,
+       "steps": 2416,
+       "stale_octaves_mean": 6.080676555633545,
+       "stale_octaves_max": 15.939679145812988
+      },
+      "lazy octave max": {
+       "redo": 7,
+       "steps": 2416,
+       "stale_octaves_mean": 4.032785415649414,
+       "stale_octaves_max": 15.939679145812988
+      },
+      "lazy octave + f32": {
+       "redo": 7,
+       "steps": 2416,
+       "stale_octaves_mean": 4.032785415649414,
+       "stale_octaves_max": 15.939679145812988
+      },
+      "lazy, math exp": {
+       "redo": 6,
+       "steps": 2416,
+       "stale_octaves_mean": 4.370351791381836,
+       "stale_octaves_max": 15.939679145812988
+      }
+     }
+    }
+   }
+  },
+  {
+   "folder": "f4_b46",
+   "devices": {
+    "3": {
+     "rows": [
+      2048,
+      4096
+     ],
+     "global_rows": [
+      31232,
+      33280
+     ],
+     "pairs": 2080,
+     "still_pairs": 520,
+     "ref_move_rel_median": 0.098874665870384,
+     "ref_move_rel_still_max": 0.048276977560951326,
+     "variants": {
+      "exact": {
+       "gain": 0.99691743021927,
+       "err_rel": 0.022226675364949794,
+       "derr_rel": 0.0304047682502424,
+       "derr_over_uncorrelated": 0.9672799668480874,
+       "derr_still_rel": 0.014685840956814591,
+       "err_still_rel": 0.012243993587216813
+      },
+      "lazy as built": {
+       "gain": 0.9969793494028786,
+       "err_rel": 0.022351421311997507,
+       "derr_rel": 0.030534361908471586,
+       "derr_over_uncorrelated": 0.9659812708686718,
+       "derr_still_rel": 0.014749942021916117,
+       "err_still_rel": 0.01228578670699964,
+       "grid_rel": 0.00231728158272541
+      },
+      "lazy f32 acc": {
+       "gain": 0.9994931501140537,
+       "err_rel": 0.01956477100185049,
+       "derr_rel": 0.027397349519203206,
+       "derr_over_uncorrelated": 0.9901905639342389,
+       "derr_still_rel": 0.0032431783511314787,
+       "err_still_rel": 0.0024256206695426018,
+       "grid_rel": 0.0018000888103410113
+      },
+      "lazy f32 slots, bf16 reads": {
+       "gain": 0.9994964994065285,
+       "err_rel": 0.019805855081385496,
+       "derr_rel": 0.027775755942333773,
+       "derr_over_uncorrelated": 0.991647434493539,
+       "derr_still_rel": 0.004365648870349991,
+       "err_still_rel": 0.003178962462258655,
+       "grid_rel": 0.0021417382485947275
+      },
+      "lazy, in-place add truncates": {
+       "gain": 0.8793651261919533,
+       "err_rel": 0.13754880427336472,
+       "derr_rel": 0.0877173341656723,
+       "derr_over_uncorrelated": 0.45093464929643223,
+       "derr_still_rel": 0.017484742187395538,
+       "err_still_rel": 0.1349778102892878,
+       "grid_rel": 0.003318833704264011
+      },
+      "lazy row accept": {
+       "gain": 0.9972267368314509,
+       "err_rel": 0.02220825376116968,
+       "derr_rel": 0.030284581546403816,
+       "derr_over_uncorrelated": 0.9642555964621348,
+       "derr_still_rel": 0.014749942021916117,
+       "err_still_rel": 0.01228578670699964
+      },
+      "lazy octave max": {
+       "gain": 0.997163941112337,
+       "err_rel": 0.022271450735093345,
+       "derr_rel": 0.030408074638518388,
+       "derr_over_uncorrelated": 0.9654402865567486,
+       "derr_still_rel": 0.014526998401187296,
+       "err_still_rel": 0.012249164337746416,
+       "grid_rel": 0.0009016702646995689
+      },
+      "lazy octave + f32": {
+       "gain": 0.9995899473740864,
+       "err_rel": 0.019495352853692152,
+       "derr_rel": 0.027332724716828016,
+       "derr_over_uncorrelated": 0.9913724127293213,
+       "derr_still_rel": 0.0032132424934545934,
+       "err_still_rel": 0.0024183448064304105,
+       "grid_rel": 0.00034617631476903816
+      },
+      "exact octave max": {
+       "gain": 0.9979068295481678,
+       "err_rel": 0.022152253657302754,
+       "derr_rel": 0.03036084515892557,
+       "derr_over_uncorrelated": 0.9691275581504428,
+       "derr_still_rel": 0.014387676964263015,
+       "err_still_rel": 0.012177438256392087
+      },
+      "exact, math exp": {
+       "gain": 0.9971384619164534,
+       "err_rel": 0.0220773362051087,
+       "derr_rel": 0.030134100485907513,
+       "derr_over_uncorrelated": 0.9651538845348269,
+       "derr_still_rel": 0.014789823445916624,
+       "err_still_rel": 0.01237540196876309
+      },
+      "lazy, math exp": {
+       "gain": 0.9976708435930342,
+       "err_rel": 0.021846532330387657,
+       "derr_rel": 0.02997871574691141,
+       "derr_over_uncorrelated": 0.9703211876064746,
+       "derr_still_rel": 0.014746793811585156,
+       "err_still_rel": 0.012228467728212674,
+       "grid_rel": 0.0016157036451003531
+      }
+     },
+     "lazy_info": {
+      "lazy as built": {
+       "redo": 12,
+       "steps": 2416,
+       "stale_octaves_mean": 3.41924786567688,
+       "stale_octaves_max": 14.5369873046875
+      },
+      "lazy f32 acc": {
+       "redo": 12,
+       "steps": 2416,
+       "stale_octaves_mean": 3.41924786567688,
+       "stale_octaves_max": 14.5369873046875
+      },
+      "lazy f32 slots, bf16 reads": {
+       "redo": 12,
+       "steps": 2416,
+       "stale_octaves_mean": 3.41924786567688,
+       "stale_octaves_max": 14.5369873046875
+      },
+      "lazy, in-place add truncates": {
+       "redo": 12,
+       "steps": 2416,
+       "stale_octaves_mean": 3.41924786567688,
+       "stale_octaves_max": 14.5369873046875
+      },
+      "lazy row accept": {
+       "redo": 90,
+       "steps": 2416,
+       "stale_octaves_mean": 4.411555290222168,
+       "stale_octaves_max": 15.812161445617676
+      },
+      "lazy octave max": {
+       "redo": 11,
+       "steps": 2416,
+       "stale_octaves_mean": 3.615691661834717,
+       "stale_octaves_max": 13.771883010864258
+      },
+      "lazy octave + f32": {
+       "redo": 11,
+       "steps": 2416,
+       "stale_octaves_mean": 3.615691661834717,
+       "stale_octaves_max": 13.771883010864258
+      },
+      "lazy, math exp": {
+       "redo": 12,
+       "steps": 2416,
+       "stale_octaves_mean": 3.41924786567688,
+       "stale_octaves_max": 14.5369873046875
+      }
+     }
+    }
+   }
+  }
+ ]
+}
