@@ -39,15 +39,31 @@ ttnn::Tensor ozaki_matmul(
     const bool presliced = b_is_presliced.value_or(weight_tensor.dtype() == DataType::BFLOAT16);
     const auto act = operations::experimental::ozaki_matmul::parse_ozaki_activation(activation);
 
-    Tensor b_sliced;
+    bool use_inline_slice_b = false;
+    Tensor b_input;
     if (presliced) {
         TT_FATAL(
             !transpose_b,
             "ozaki_matmul: transpose_b=True is only supported for unsliced FLOAT32 weight_tensor; "
             "pass transpose_b=True to ozaki_slice_weight when pre-slicing weights");
-        b_sliced = weight_tensor;
+        b_input = weight_tensor;
+    } else if (operations::experimental::ozaki_matmul::OzakiMatmulDeviceOperation::should_inline_slice_b(
+                   input_tensor,
+                   weight_tensor,
+                   bias_tensor,
+                   residual_tensor,
+                   act,
+                   num_slices_a,
+                   num_slices_b,
+                   max_bit_sum,
+                   transpose_a,
+                   transpose_b,
+                   sub_core_grids)) {
+        // Streaming path slices raw FP32 B on-the-fly in compute, avoiding the extra DRAM slice round-trip.
+        use_inline_slice_b = true;
+        b_input = weight_tensor;
     } else {
-        b_sliced = ozaki_slice_weight(
+        b_input = ozaki_slice_weight(
             weight_tensor,
             num_slices_b,
             operations::experimental::ozaki_matmul::kDefaultBitsB,
@@ -59,7 +75,7 @@ ttnn::Tensor ozaki_matmul(
     auto [operation_attributes, tensor_args] =
         operations::experimental::ozaki_matmul::OzakiMatmulDeviceOperation::invoke(
             input_tensor,
-            b_sliced,
+            b_input,
             bias_tensor,
             residual_tensor,
             act,
@@ -68,7 +84,9 @@ ttnn::Tensor ozaki_matmul(
             max_bit_sum,
             transpose_a,
             memory_config,
-            sub_core_grids);
+            sub_core_grids,
+            use_inline_slice_b,
+            use_inline_slice_b ? transpose_b : false);
     return ttnn::device_operation::launch<operations::experimental::ozaki_matmul::OzakiMatmulDeviceOperation>(
         operation_attributes, tensor_args);
 }

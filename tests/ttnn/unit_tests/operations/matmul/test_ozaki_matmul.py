@@ -503,3 +503,98 @@ def test_ozaki_matmul_splitk_trace(device, use_epilogue):
 
     rel_l2_err = _rel_l2(ttnn.to_torch(output_tt), reference)
     assert rel_l2_err < 3e-7, f"splitk trace (epilogue={use_epilogue}): rel_l2={rel_l2_err:.3e}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+@pytest.mark.parametrize(
+    "batch_shape,M,K,N,epilogue_kind",
+    [
+        ((1, 8), 160, 32, 64, "bias_only"),  # m_tiles=5 (non-mult-of-4), k_tiles=1 -> DEST[4..7] bias cache
+        ((1, 8), 224, 32, 128, "bias_only"),  # m_tiles=7, k_tiles=1 -> m_block_tiles > 1 + bias cache
+        ((1, 8), 512, 32, 256, "bias_only"),  # Transolver slice_proj_mm pattern
+        ((1, 8), 160, 64, 32, "none"),  # n_tiles=1 (deslice pattern), non-mult-of-4 m_tiles
+        ((1, 8), 224, 96, 32, "full"),  # n_tiles=1 + bias + residual + gelu
+        ((1, 8), 200, 32, 100, "full"),  # Unaligned M/N with m_block_tiles > 1 + full epilogue
+    ],
+)
+def test_ozaki_matmul_l1_resident_multirow(device, batch_shape, M, K, N, epilogue_kind):
+    torch.manual_seed(505)
+    input_tensor = torch.randn(*batch_shape, M, K, dtype=torch.float32) * 0.1
+    weight_tensor = torch.randn(*batch_shape, K, N, dtype=torch.float32) * 0.1
+    bias = torch.randn(1, N, dtype=torch.float32) * 0.1 if epilogue_kind in ("bias_only", "full") else None
+    residual = torch.randn(*batch_shape, M, N, dtype=torch.float32) * 0.1 if epilogue_kind == "full" else None
+    activation = "gelu" if epilogue_kind == "full" else None
+
+    reference = _ref_fp64_matmul(input_tensor, weight_tensor, bias=bias, residual=residual, activation=activation)
+
+    input_tt = _to_tt_fp32(input_tensor, device)
+    weight_tt = _to_tt_fp32(weight_tensor, device)
+    sliced_b = ttnn.experimental.ozaki_slice_weight(weight_tt)
+    bias_tt = _to_tt_fp32(bias, device) if bias is not None else None
+    residual_tt = _to_tt_fp32(residual, device) if residual is not None else None
+
+    output_tt = ttnn.experimental.ozaki_matmul(
+        input_tt,
+        sliced_b,
+        bias_tensor=bias_tt,
+        residual_tensor=residual_tt,
+        activation=activation,
+        b_is_presliced=True,
+    )
+    output = ttnn.to_torch(output_tt)
+    assert list(output.shape) == list(reference.shape)
+    rel_l2_err = _rel_l2(output, reference)
+    assert (
+        rel_l2_err < 3e-7
+    ), f"l1_multirow ({batch_shape},{M},{K},{N},{epilogue_kind}): rel_l2={rel_l2_err:.3e}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+@pytest.mark.parametrize(
+    "batch_shape,M,K,N,transpose_a,transpose_b,use_epilogue",
+    [
+        ((1, 8), 256, 4096, 32, True, False, False),  # Split-K + transpose_a + inline B slicing
+        ((1, 8), 64, 4096, 64, True, True, True),  # Split-K + transpose_a + transpose_b + epilogue
+        ((), 512, 2048, 256, False, False, False),  # Non-transposed streaming (L1 infeasible) + inline B slicing
+        ((), 256, 2048, 256, False, True, True),  # Non-transposed streaming + transpose_b + epilogue
+        ((1, 4), 100, 1500, 70, True, True, True),  # Unaligned M/K/N + transpose_a + transpose_b + inline B
+    ],
+)
+def test_ozaki_matmul_inline_slice_b(device, batch_shape, M, K, N, transpose_a, transpose_b, use_epilogue):
+    torch.manual_seed(606)
+    a_shape = batch_shape + ((K, M) if transpose_a else (M, K))
+    b_shape = batch_shape + ((N, K) if transpose_b else (K, N))
+
+    input_tensor = torch.randn(*a_shape, dtype=torch.float32) * 0.1
+    weight_tensor = torch.randn(*b_shape, dtype=torch.float32) * 0.1
+    bias = torch.randn(1, N, dtype=torch.float32) * 0.1 if use_epilogue else None
+    residual = torch.randn(*batch_shape, M, N, dtype=torch.float32) * 0.1 if use_epilogue else None
+    activation = "gelu" if use_epilogue else None
+
+    a_logical = input_tensor.transpose(-2, -1) if transpose_a else input_tensor
+    b_logical = weight_tensor.transpose(-2, -1) if transpose_b else weight_tensor
+    reference = _ref_fp64_matmul(a_logical, b_logical, bias=bias, residual=residual, activation=activation)
+
+    input_tt = _to_tt_fp32(input_tensor, device)
+    weight_tt = _to_tt_fp32(weight_tensor, device)
+    bias_tt = _to_tt_fp32(bias, device) if bias is not None else None
+    residual_tt = _to_tt_fp32(residual, device) if residual is not None else None
+
+    # Raw FP32 B -> fused INLINE_SLICE_B path in streaming ozaki_matmul
+    output_inline_tt = ttnn.experimental.ozaki_matmul(
+        input_tt,
+        weight_tt,
+        bias_tensor=bias_tt,
+        residual_tensor=residual_tt,
+        activation=activation,
+        transpose_a=transpose_a,
+        transpose_b=transpose_b,
+        b_is_presliced=False,
+    )
+    output_inline = ttnn.to_torch(output_inline_tt)
+    assert list(output_inline.shape) == list(reference.shape)
+    rel_l2_err = _rel_l2(output_inline, reference)
+    assert (
+        rel_l2_err < 3e-7
+    ), f"inline_slice_b ({batch_shape},{M},{K},{N},ta={transpose_a},tb={transpose_b},ep={use_epilogue}): {rel_l2_err:.3e}"
+

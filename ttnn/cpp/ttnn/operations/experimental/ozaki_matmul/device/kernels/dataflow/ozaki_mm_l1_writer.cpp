@@ -22,8 +22,9 @@ void kernel_main() {
     constexpr uint32_t num_slices_a = get_compile_time_arg_val(2);
     constexpr uint32_t k_tiles_to_slice = get_compile_time_arg_val(3);
     constexpr uint32_t max_col_tiles = get_compile_time_arg_val(4);
+    constexpr uint32_t m_block_tiles = get_compile_time_arg_val(5);
 
-    constexpr auto output_accessor_args = TensorAccessorArgs<5>();
+    constexpr auto output_accessor_args = TensorAccessorArgs<6>();
     const auto output_accessor = TensorAccessor(output_accessor_args, output_addr);
 
     constexpr uint32_t cb_output = 16;
@@ -57,8 +58,9 @@ void kernel_main() {
     (void)k_tiles_to_slice;
 #endif
 
-    for (uint32_t row_idx = 0; row_idx < num_row_tiles; ++row_idx) {
-        const uint32_t global_row = row_start + row_idx;
+    for (uint32_t row_idx = 0; row_idx < num_row_tiles; row_idx += m_block_tiles) {
+        const uint32_t cur_m =
+            (num_row_tiles - row_idx < m_block_tiles) ? (num_row_tiles - row_idx) : m_block_tiles;
 
 #if USE_KSPLIT
         // Wait for our locally sliced K-segment and for every peer reader in the row-group to reserve
@@ -90,18 +92,21 @@ void kernel_main() {
         a_slices_local_cb.pop_front(num_slices_a * k_tiles_to_slice);
 #endif
 
-        // Write completed FP32 output tiles for this row back to DRAM.
-        output_cb.wait_front(max_col_tiles);
-        for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
-            noc.async_write(
-                output_cb,
-                output_accessor,
-                output_tile_bytes,
-                {.offset_bytes = col_offset * output_tile_bytes},
-                {.page_id = global_row * n_tiles_total + col_start + col_offset});
+        // Write completed FP32 output tiles for up to `m_block_tiles` rows back to DRAM.
+        output_cb.wait_front(m_block_tiles * max_col_tiles);
+        for (uint32_t m_off = 0; m_off < cur_m; ++m_off) {
+            const uint32_t global_row = row_start + row_idx + m_off;
+            for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
+                noc.async_write(
+                    output_cb,
+                    output_accessor,
+                    output_tile_bytes,
+                    {.offset_bytes = (m_off * max_col_tiles + col_offset) * output_tile_bytes},
+                    {.page_id = global_row * n_tiles_total + col_start + col_offset});
+            }
         }
         noc.async_writes_flushed();
-        output_cb.pop_front(max_col_tiles);
+        output_cb.pop_front(m_block_tiles * max_col_tiles);
     }
     noc.async_write_barrier();
 }

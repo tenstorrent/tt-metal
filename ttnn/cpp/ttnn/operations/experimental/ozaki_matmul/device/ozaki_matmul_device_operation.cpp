@@ -122,45 +122,70 @@ L1ResidentGridPlan plan_l1_resident_grid(
             continue;
         }
 
-        // Exact circular-buffer L1 memory footprint per core.
-        uint64_t a_slices_buffers = 1ULL;
-        if (use_ksplit) {
-            a_slices_buffers = 2ULL;
-        }
-
-        uint64_t l1_bytes = 0;
-        l1_bytes += 2ULL * k_tiles_per_core * kFp32TileBytes;                         // cb_input_a
-        l1_bytes += uint64_t(num_slices_b) * k_tiles * max_cols_per_core * kBf16TileBytes;  // cb_weight_slices
-        l1_bytes += a_slices_buffers * num_slices_a * k_tiles * kBfp8TileBytes;       // cb_a_slices_all
-        l1_bytes += 4ULL * kBfp8TileBytes;                                            // cb_quantized_slice_tmp
-        l1_bytes += 2ULL * max_cols_per_core * kFp32TileBytes;                        // cb_output
-
-        if (use_ksplit) {
-            l1_bytes += 2ULL * num_slices_a * k_tiles_per_core * kBfp8TileBytes;      // cb_a_slices_local
-        }
-        if (has_bias) {
-            l1_bytes += uint64_t(max_cols_per_core) * kFp32TileBytes;                 // cb_bias_raw
-            if (bias_is_single_row_flag) {
-                l1_bytes += uint64_t(max_cols_per_core) * kFp32TileBytes;             // cb_bias_broadcast
-            }
-        }
-        if (has_residual) {
-            l1_bytes += 2ULL * max_cols_per_core * kFp32TileBytes;                    // cb_residual
-        }
-
-        if (l1_bytes > kL1BudgetBytes) {
-            continue;
-        }
-
         const bool use_linovl = (has_gelu && !has_residual && min_cols_per_core >= 4);
         uint32_t overlap_chunk_cols = 2u;
         if (min_cols_per_core >= 5) {
             overlap_chunk_cols = 4u;
         }
 
+        // Exact circular-buffer L1 memory footprint per core for a given multi-row block size `m_block`.
+        // Batching `m_block > 1` rows fills Phase-1 (4-tile A-slicing DEST) when `k_tiles < 4` and fills
+        // Phase-2 (4..8-tile matmul DEST with B reuse) when `max_cols_per_core < 4`, while also
+        // amortizing reader/writer CB barriers and bias unpacks across `m_block` rows.
+        uint64_t a_slices_buffers = 1ULL;
+        if (use_ksplit) {
+            a_slices_buffers = 2ULL;
+        }
+
+        auto compute_l1_bytes = [&](uint32_t m_block) -> uint64_t {
+            uint64_t bytes = 0;
+            bytes += 2ULL * m_block * k_tiles_per_core * kFp32TileBytes;                   // cb_input_a
+            bytes += uint64_t(num_slices_b) * k_tiles * max_cols_per_core * kBf16TileBytes;  // cb_weight_slices
+            bytes += a_slices_buffers * num_slices_a * m_block * k_tiles * kBfp8TileBytes;   // cb_a_slices_all
+            bytes += 4ULL * kBfp8TileBytes;                                                  // cb_quantized_slice_tmp
+            bytes += 2ULL * m_block * max_cols_per_core * kFp32TileBytes;                    // cb_output
+
+            if (use_ksplit) {
+                bytes += 2ULL * num_slices_a * k_tiles_per_core * kBfp8TileBytes;            // cb_a_slices_local
+            }
+            if (has_bias) {
+                bytes += uint64_t(max_cols_per_core) * kFp32TileBytes;                       // cb_bias_raw
+                if (bias_is_single_row_flag) {
+                    bytes += uint64_t(max_cols_per_core) * kFp32TileBytes;                   // cb_bias_broadcast
+                }
+            }
+            if (has_residual) {
+                bytes += 2ULL * m_block * max_cols_per_core * kFp32TileBytes;                // cb_residual
+            }
+            return bytes;
+        };
+
+        uint32_t m_block_tiles = 1u;
+        uint64_t l1_bytes = compute_l1_bytes(1u);
+        if (l1_bytes > kL1BudgetBytes) {
+            continue;
+        }
+
+        if (!use_ksplit && !use_linovl && max_rows_per_core >= 2u && (k_tiles < 4u || max_cols_per_core < 4u)) {
+            const uint32_t max_dest_tiles = (has_bias || has_residual) ? 4u : 8u;
+            const uint32_t desired_m_block = (max_cols_per_core == 1u) ? max_dest_tiles : 4u;
+            for (uint32_t cand : {8u, 4u, 2u}) {
+                if (cand > desired_m_block || cand > max_rows_per_core) {
+                    continue;
+                }
+                const uint64_t cand_l1 = compute_l1_bytes(cand);
+                if (cand_l1 <= kL1BudgetBytes) {
+                    m_block_tiles = cand;
+                    l1_bytes = cand_l1;
+                    break;
+                }
+            }
+        }
+
         // Performance model per core (cycles-proportional):
-        //  - matmul_block_k reuses A across up to 4..8 columns per chunk (so fewer chunks & wider columns win).
-        //  - A-slicing + DRAM read scales with k_tiles_per_core.
+        //  - matmul_block_k reuses A across up to 4..8 columns per chunk (or reuses B across `m_block_tiles`
+        //    rows when `max_cols_per_core == 1`).
+        //  - A-slicing + DRAM read scales with `k_tiles_per_core` and amortizes DEST sync overhead over `m_block_tiles`.
         //  - LINOVL hides GELU latency behind the pair matmuls.
         uint32_t col_chunk_size = 4u;
         if (!has_bias && !has_residual) {
@@ -170,9 +195,14 @@ L1ResidentGridPlan plan_l1_resident_grid(
         }
 
         const uint32_t num_col_chunks = tt::div_up(max_cols_per_core, col_chunk_size);
+        const double chunk_overhead_div = (max_cols_per_core == 1u) ? double(m_block_tiles) : 1.0;
         const double matmul_work =
-            double(num_pairs) * double(k_tiles) * (double(max_cols_per_core) + 0.35 * double(num_col_chunks));
-        const double slice_work = double(num_slices_a) * double(k_tiles_per_core) * 2.5;
+            double(num_pairs) * double(k_tiles) *
+            (double(max_cols_per_core) + 0.35 * double(num_col_chunks) / chunk_overhead_div);
+        const uint32_t phase1_groups = tt::div_up(m_block_tiles * k_tiles_per_core, 4u);
+        const double slice_work =
+            double(num_slices_a) *
+            (double(k_tiles_per_core) * 2.0 + 0.5 * double(phase1_groups) * 4.0 / double(m_block_tiles));
 
         double ksplit_comm_work = 0.0;
         if (use_ksplit) {
@@ -195,6 +225,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
             best.max_cols_per_core = max_cols_per_core;
             best.min_cols_per_core = min_cols_per_core;
             best.k_tiles_per_core = k_tiles_per_core;
+            best.m_block_tiles = m_block_tiles;
             best.use_ksplit = use_ksplit;
             best.use_pack_gelu_overlap = use_linovl;
             best.overlap_chunk_cols = overlap_chunk_cols;
@@ -207,8 +238,73 @@ L1ResidentGridPlan plan_l1_resident_grid(
     return best;
 }
 
+bool OzakiMatmulDeviceOperation::should_inline_slice_b(
+    const Tensor& input_tensor,
+    const Tensor& weight_tensor,
+    const std::optional<Tensor>& bias_tensor,
+    const std::optional<Tensor>& residual_tensor,
+    OzakiActivation activation,
+    uint32_t num_slices_a,
+    uint32_t num_slices_b,
+    uint32_t max_bit_sum,
+    bool transpose_a,
+    bool transpose_b,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    if (input_tensor.device() == nullptr || weight_tensor.dtype() != DataType::FLOAT32 ||
+        input_tensor.logical_shape().rank() < 2 || weight_tensor.logical_shape().rank() < 2) {
+        return false;
+    }
+    if (transpose_a) {
+        return true;
+    }
+
+    const auto& input_shape = input_tensor.logical_shape();
+    const auto& weight_shape = weight_tensor.logical_shape();
+    const auto batch_info = compute_broadcast_batch_info(input_shape, weight_shape);
+
+    const uint32_t M = input_shape[-2];
+    const uint32_t K = input_shape[-1];
+    const uint32_t N = transpose_b ? weight_shape[-2] : weight_shape[-1];
+    if (M == 0 || K == 0 || N == 0) {
+        return false;
+    }
+
+    const uint32_t m_tiles = tt::div_up(M, TILE_HEIGHT);
+    const uint32_t k_tiles = tt::div_up(K, TILE_WIDTH);
+    const uint32_t n_tiles = tt::div_up(N, TILE_WIDTH);
+    const bool per_batch_partition =
+        (batch_info.b_batches > 1) || bias_has_batch_dims(bias_tensor) ||
+        (batch_info.a_batches != batch_info.total_batches);
+
+    const auto pairs = make_ozaki_pairs(num_slices_a, num_slices_b, max_bit_sum, kDefaultBitsA, kDefaultBitsB);
+    const auto grid_size = input_tensor.device()->compute_with_storage_grid_size();
+    const uint32_t num_cores =
+        sub_core_grids.has_value() ? static_cast<uint32_t>(sub_core_grids->num_cores()) : (grid_size.x * grid_size.y);
+
+    const auto plan = plan_l1_resident_grid(
+        batch_info.total_batches,
+        m_tiles,
+        k_tiles,
+        n_tiles,
+        num_slices_a,
+        num_slices_b,
+        static_cast<uint32_t>(pairs.size()),
+        bias_tensor.has_value(),
+        bias_is_single_row(bias_tensor),
+        activation == OzakiActivation::GELU,
+        residual_tensor.has_value(),
+        per_batch_partition,
+        num_cores);
+
+    return !plan.feasible;
+}
+
 OzakiMatmulDeviceOperation::program_factory_t OzakiMatmulDeviceOperation::select_program_factory(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    if (operation_attributes.inline_slice_b) {
+        return OzakiMatmulStreamingProgramFactory{};
+    }
+
     const auto& input = tensor_args.input_tensor;
     const auto& weight = tensor_args.weight_sliced_tensor;
     const auto batch_info = compute_broadcast_batch_info(input.logical_shape(), weight.logical_shape());
@@ -287,10 +383,17 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         input.dtype() == DataType::FLOAT32,
         "ozaki_matmul: input_tensor must be FLOAT32, got {}",
         input.dtype());
-    TT_FATAL(
-        weight.dtype() == DataType::BFLOAT16,
-        "ozaki_matmul: pre-sliced weight tensor must be BFLOAT16, got {}",
-        weight.dtype());
+    if (operation_attributes.inline_slice_b) {
+        TT_FATAL(
+            weight.dtype() == DataType::FLOAT32,
+            "ozaki_matmul: raw weight tensor must be FLOAT32 when inline_slice_b=true, got {}",
+            weight.dtype());
+    } else {
+        TT_FATAL(
+            weight.dtype() == DataType::BFLOAT16,
+            "ozaki_matmul: pre-sliced weight tensor must be BFLOAT16, got {}",
+            weight.dtype());
+    }
     TT_FATAL(
         input.layout() == Layout::TILE && weight.layout() == Layout::TILE,
         "ozaki_matmul: inputs must be TILE_LAYOUT");
@@ -311,18 +414,28 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
 
     const uint32_t M = operation_attributes.transpose_a ? input_shape[-1] : input_shape[-2];
     const uint32_t K = operation_attributes.transpose_a ? input_shape[-2] : input_shape[-1];
-    const uint32_t N = weight_shape[-1];
+    const uint32_t N =
+        (operation_attributes.inline_slice_b && operation_attributes.transpose_b) ? weight_shape[-2] : weight_shape[-1];
     const uint32_t k_tiles = tt::div_up(K, TILE_WIDTH);
-    const uint32_t expected_weight_rows = operation_attributes.num_slices_b * k_tiles * TILE_HEIGHT;
 
     TT_FATAL(M > 0 && K > 0 && N > 0, "ozaki_matmul: M, K, N must be > 0");
-    TT_FATAL(
-        weight_shape[-2] == expected_weight_rows,
-        "ozaki_matmul: pre-sliced weight height {} does not match num_slices_b ({}) * ceil32(K) ({}) = {}",
-        weight_shape[-2],
-        operation_attributes.num_slices_b,
-        k_tiles * TILE_HEIGHT,
-        expected_weight_rows);
+    if (operation_attributes.inline_slice_b) {
+        const uint32_t weight_k = operation_attributes.transpose_b ? weight_shape[-1] : weight_shape[-2];
+        TT_FATAL(
+            weight_k == K,
+            "ozaki_matmul: raw weight K dimension ({}) does not match input K ({})",
+            weight_k,
+            K);
+    } else {
+        const uint32_t expected_weight_rows = operation_attributes.num_slices_b * k_tiles * TILE_HEIGHT;
+        TT_FATAL(
+            weight_shape[-2] == expected_weight_rows,
+            "ozaki_matmul: pre-sliced weight height {} does not match num_slices_b ({}) * ceil32(K) ({}) = {}",
+            weight_shape[-2],
+            operation_attributes.num_slices_b,
+            k_tiles * TILE_HEIGHT,
+            expected_weight_rows);
+    }
 
     const auto pairs = make_ozaki_pairs(
         operation_attributes.num_slices_a,
@@ -421,7 +534,8 @@ OzakiMatmulDeviceOperation::spec_return_value_t OzakiMatmulDeviceOperation::comp
         out_dims.push_back(batch_dim);
     }
     out_dims.push_back(operation_attributes.transpose_a ? input_shape[-1] : input_shape[-2]);
-    out_dims.push_back(weight_shape[-1]);
+    out_dims.push_back(
+        (operation_attributes.inline_slice_b && operation_attributes.transpose_b) ? weight_shape[-2] : weight_shape[-1]);
 
     return TensorSpec(
         ttnn::Shape(out_dims),
@@ -449,7 +563,9 @@ OzakiMatmulDeviceOperation::invoke(
     uint32_t max_bit_sum,
     bool transpose_a,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    bool inline_slice_b,
+    bool transpose_b) {
     const auto grid_size = input_tensor.device()->compute_with_storage_grid_size();
     const CoreRangeSet default_grid(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
     const CoreRangeSet resolved_grid = sub_core_grids.value_or(default_grid);
@@ -462,6 +578,8 @@ OzakiMatmulDeviceOperation::invoke(
             .max_bit_sum = max_bit_sum,
             .activation = activation,
             .transpose_a = transpose_a,
+            .inline_slice_b = inline_slice_b,
+            .transpose_b = transpose_b,
             .output_mem_config = output_mem_config,
             .worker_core_grid = resolved_grid,
         },

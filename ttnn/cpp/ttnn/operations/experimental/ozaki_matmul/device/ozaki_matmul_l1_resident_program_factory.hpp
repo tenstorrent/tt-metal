@@ -19,6 +19,7 @@ struct L1ResidentGridPlan {
     uint32_t max_cols_per_core = 1;
     uint32_t min_cols_per_core = 1;
     uint32_t k_tiles_per_core = 1;
+    uint32_t m_block_tiles = 1;
     bool use_ksplit = false;
     bool use_pack_gelu_overlap = false;
     uint32_t overlap_chunk_cols = 4;

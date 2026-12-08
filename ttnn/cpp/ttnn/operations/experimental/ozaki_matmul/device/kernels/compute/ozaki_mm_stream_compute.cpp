@@ -32,7 +32,7 @@
 #include "api/compute/cb_api.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
-#if TRANSPOSE_A
+#if TRANSPOSE_A || (INLINE_SLICE_B && TRANSPOSE_B)
 #include "api/compute/transpose.h"
 #endif
 #include "api/compute/pack.h"
@@ -142,6 +142,64 @@ static inline void slice_input_row_to_bfp8(
     }
 }
 
+#if INLINE_SLICE_B
+// Slices one K-block of raw FP32 B tiles in `cb_weight_raw` on-the-fly into `NUM_SLICES_B`
+// 5-bit bf16 slices in `cb_weight_slices` (same `[slice, k_offset, col_offset]` layout as
+// pre-sliced B), avoiding the separate `ozaki_slice_weight` DRAM round-trip.
+template <uint32_t NUM_SLICES_B, uint32_t BITS_B = 5u>
+static inline void slice_weight_block_inline(
+    uint32_t cb_weight_raw,
+    uint32_t cb_weight_slices,
+    uint32_t raw_slot_tiles,
+    uint32_t weight_slot_tiles,
+    uint32_t k_block_tiles,
+    uint32_t block_n_tiles) {
+    cb_wait_front(cb_weight_raw, raw_slot_tiles);
+    cb_reserve_back(cb_weight_slices, weight_slot_tiles);
+
+    MATH((TTI_SFPCONFIG(0, kSfpConfigResetReg, 1)));
+    reconfig_data_format_srca(cb_weight_raw);
+#if TRANSPOSE_B
+    transpose_init(cb_weight_raw);
+#else
+    copy_init(cb_weight_raw);
+#endif
+    pack_reconfig_data_format(cb_weight_slices);
+
+    for (uint32_t k_offset = 0; k_offset < k_block_tiles; ++k_offset) {
+        for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
+            const uint32_t raw_idx = k_offset * block_n_tiles + col_offset;
+            tile_regs_acquire();
+#if TRANSPOSE_B
+            transpose_tile(cb_weight_raw, raw_idx, 0);
+#else
+            copy_tile(cb_weight_raw, raw_idx, 0);
+#endif
+            OZ_COLMAX_BCAST_DST0();
+            OZ_POW2_SCALE_DST0();
+#if TRANSPOSE_B
+            transpose_tile(cb_weight_raw, raw_idx, 0);
+#else
+            copy_tile(cb_weight_raw, raw_idx, 0);
+#endif
+            OZ_SLICE_B_POW2(NUM_SLICES_B, BITS_B);
+            tile_regs_commit();
+
+            tile_regs_wait();
+            for (uint32_t slice_idx = 0; slice_idx < NUM_SLICES_B; ++slice_idx) {
+                const uint32_t dest_slot = (slice_idx + 1u < NUM_SLICES_B) ? (3u + slice_idx) : 0u;
+                const uint32_t dst_tile_idx = (slice_idx * k_block_tiles + k_offset) * block_n_tiles + col_offset;
+                pack_tile<true>(dest_slot, cb_weight_slices, dst_tile_idx);
+            }
+            tile_regs_release();
+        }
+    }
+
+    cb_push_back(cb_weight_slices, weight_slot_tiles);
+    cb_pop_front(cb_weight_raw, raw_slot_tiles);
+}
+#endif
+
 }  // namespace
 
 void kernel_main() {
@@ -198,6 +256,9 @@ void kernel_main() {
     constexpr uint32_t cb_a_slices = 2;             // bfp8_b A slices for one row of the current K-block
     constexpr uint32_t cb_bias_raw = 3;             // FP32 bias tiles for current block's N-range
     constexpr uint32_t cb_bias_broadcast = 4;       // Row-broadcast FP32 bias (when BIAS_IS_1ROW == 1)
+#if INLINE_SLICE_B
+    constexpr uint32_t cb_weight_raw = 5;           // Double-buffered raw FP32 B tiles (sliced inline into cb_weight_slices)
+#endif
     constexpr uint32_t cb_residual = 10;            // FP32 residual tiles for current row
     constexpr uint32_t cb_quantized_slice_tmp = 12; // 4-tile bfp8_b bounce buffer for A-slicing subtraction
 #if DUAL_NOC_A
@@ -209,6 +270,9 @@ void kernel_main() {
 
     // Fixed per-slot page counts shared with reader and writer kernels.
     constexpr uint32_t kWeightSlotTiles = num_slices_b * k_block_max_tiles * n_block_max_tiles;
+#if INLINE_SLICE_B
+    constexpr uint32_t kRawWeightSlotTiles = k_block_max_tiles * n_block_max_tiles;
+#endif
     constexpr uint32_t kASlicesSlotTiles = num_slices_a * k_block_max_tiles;
     constexpr uint32_t kAccumBlockTiles = m_block_max_tiles * n_block_max_tiles;
 
@@ -309,6 +373,10 @@ void kernel_main() {
             const uint32_t k_block_tiles = min_u32(k_split_end - k_tile_start, k_block_max_tiles);
             const bool is_first_k_block = (k_tile_start == k_split_start);
 
+#if INLINE_SLICE_B
+            slice_weight_block_inline<num_slices_b>(
+                cb_weight_raw, cb_weight_slices, kRawWeightSlotTiles, kWeightSlotTiles, k_block_tiles, block_n_tiles);
+#endif
             cb_wait_front(cb_weight_slices, kWeightSlotTiles);
 
             for (uint32_t row_iter = 0; row_iter < block_m_tiles; ++row_iter) {
@@ -477,6 +545,10 @@ void kernel_main() {
         // =========================================================================
         // No L1 accumulation needed; when HAS_EPILOGUE == 1 the planner guarantees `block_n_tiles <= 4`
         // so DEST[0..3] hold matmul outputs while DEST[4..7] serve as the bias/residual scratch buffer.
+#if INLINE_SLICE_B
+        slice_weight_block_inline<num_slices_b>(
+            cb_weight_raw, cb_weight_slices, kRawWeightSlotTiles, kWeightSlotTiles, k_tiles_total, block_n_tiles);
+#endif
         cb_wait_front(cb_weight_slices, kWeightSlotTiles);
 
         for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {

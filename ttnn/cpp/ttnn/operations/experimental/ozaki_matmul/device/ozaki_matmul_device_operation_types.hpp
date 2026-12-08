@@ -19,6 +19,8 @@ struct OzakiMatmulParams {
     uint32_t max_bit_sum = kDefaultMaxBitSum;
     OzakiActivation activation = OzakiActivation::NONE;
     bool transpose_a = false;
+    bool inline_slice_b = false;
+    bool transpose_b = false;
     MemoryConfig output_mem_config;
     CoreRangeSet worker_core_grid;
 };

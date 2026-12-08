@@ -37,8 +37,9 @@ void kernel_main() {
     constexpr uint32_t num_slices_b = get_compile_time_arg_val(3);
     constexpr uint32_t k_tiles_to_slice = get_compile_time_arg_val(4);
     constexpr uint32_t max_col_tiles = get_compile_time_arg_val(5);
+    constexpr uint32_t m_block_tiles = get_compile_time_arg_val(6);
 
-    constexpr auto input_accessor_args = TensorAccessorArgs<6>();
+    constexpr auto input_accessor_args = TensorAccessorArgs<7>();
     constexpr auto weight_accessor_args = TensorAccessorArgs<input_accessor_args.next_compile_time_args_offset()>();
     const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
     const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
@@ -135,21 +136,25 @@ void kernel_main() {
     constexpr uint32_t k_slice_start = 0;
 #endif
 
-    for (uint32_t row_idx = 0; row_idx < num_row_tiles; ++row_idx) {
-        const uint32_t global_input_row = input_row_start + row_idx;
+    for (uint32_t row_idx = 0; row_idx < num_row_tiles; row_idx += m_block_tiles) {
+        const uint32_t cur_m =
+            (num_row_tiles - row_idx < m_block_tiles) ? (num_row_tiles - row_idx) : m_block_tiles;
 
-        // Read this core's K-segment of FP32 input A for Phase 1 slicing.
-        input_a_cb.reserve_back(k_tiles_to_slice);
-        for (uint32_t k_offset = 0; k_offset < k_tiles_to_slice; ++k_offset) {
-            noc.async_read(
-                input_accessor,
-                input_a_cb,
-                fp32_tile_bytes,
-                {.page_id = global_input_row * k_tiles_total + k_slice_start + k_offset},
-                {.offset_bytes = k_offset * fp32_tile_bytes});
+        // Read this core's K-segment of FP32 input A for up to `m_block_tiles` rows (fixed CB slot stride).
+        input_a_cb.reserve_back(m_block_tiles * k_tiles_to_slice);
+        for (uint32_t m_off = 0; m_off < cur_m; ++m_off) {
+            const uint32_t global_input_row = input_row_start + row_idx + m_off;
+            for (uint32_t k_offset = 0; k_offset < k_tiles_to_slice; ++k_offset) {
+                noc.async_read(
+                    input_accessor,
+                    input_a_cb,
+                    fp32_tile_bytes,
+                    {.page_id = global_input_row * k_tiles_total + k_slice_start + k_offset},
+                    {.offset_bytes = (m_off * k_tiles_to_slice + k_offset) * fp32_tile_bytes});
+            }
         }
         noc.async_read_barrier();
-        input_a_cb.push_back(k_tiles_to_slice);
+        input_a_cb.push_back(m_block_tiles * k_tiles_to_slice);
 
 #if USE_KSPLIT
         // Reserve a slot in `cb_a_slices_all`, signal all peers in our row-group that we can receive
@@ -165,18 +170,20 @@ void kernel_main() {
 #endif
 
 #if HAS_RESID
-        const uint32_t global_output_row = output_row_start + row_idx;
-        residual_cb.reserve_back(max_col_tiles);
-        for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
-            noc.async_read(
-                residual_accessor,
-                residual_cb,
-                fp32_tile_bytes,
-                {.page_id = global_output_row * n_tiles_total + col_start + col_offset},
-                {.offset_bytes = col_offset * fp32_tile_bytes});
+        residual_cb.reserve_back(m_block_tiles * max_col_tiles);
+        for (uint32_t m_off = 0; m_off < cur_m; ++m_off) {
+            const uint32_t global_output_row = output_row_start + row_idx + m_off;
+            for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
+                noc.async_read(
+                    residual_accessor,
+                    residual_cb,
+                    fp32_tile_bytes,
+                    {.page_id = global_output_row * n_tiles_total + col_start + col_offset},
+                    {.offset_bytes = (m_off * max_col_tiles + col_offset) * fp32_tile_bytes});
+            }
         }
         noc.async_read_barrier();
-        residual_cb.push_back(max_col_tiles);
+        residual_cb.push_back(m_block_tiles * max_col_tiles);
 #else
         (void)max_col_tiles;
 #endif

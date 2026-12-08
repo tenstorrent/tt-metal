@@ -90,9 +90,16 @@ void kernel_main() {
     const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
 #endif
 
+#if INLINE_SLICE_B
+    constexpr uint32_t cb_weight_raw = 5;
+    constexpr uint32_t kRawWeightSlotTiles = k_block_max_tiles * n_block_max_tiles;
+    const uint32_t weight_tile_bytes = get_local_cb_interface(cb_weight_raw).fifo_page_size;
+    (void)num_slices_b;
+#else
     constexpr uint32_t cb_weight_slices = 1;
     constexpr uint32_t kWeightSlotTiles = num_slices_b * k_block_max_tiles * n_block_max_tiles;
     const uint32_t bf16_tile_bytes = get_local_cb_interface(cb_weight_slices).fifo_page_size;
+#endif
 #if DUAL_NOC_A
     constexpr uint32_t cb_input_a_alt = 13;
     const uint32_t input_tile_bytes = get_local_cb_interface(cb_input_a_alt).fifo_page_size;
@@ -109,7 +116,11 @@ void kernel_main() {
     const uint32_t k_split_end = k_split_start + k_split_len;
 
     Noc noc;
+#if INLINE_SLICE_B
+    DataflowBuffer weight_raw_cb(cb_weight_raw);
+#else
     DataflowBuffer weight_slices_cb(cb_weight_slices);
+#endif
 #if DUAL_NOC_A
     DataflowBuffer input_a_alt_cb(cb_input_a_alt);
 #endif
@@ -151,7 +162,11 @@ void kernel_main() {
         const uint32_t weight_batch_idx =
             batch_coord_0 * b_batch_stride_0 + batch_coord_1 * b_batch_stride_1 +
             batch_coord_2 * b_batch_stride_2 + batch_coord_3 * b_batch_stride_3;
+#if INLINE_SLICE_B
+        const uint32_t weight_batch_base = weight_batch_idx * k_tiles_total * n_tiles_total;
+#else
         const uint32_t weight_batch_base = weight_batch_idx * num_slices_b * k_tiles_total * n_tiles_total;
+#endif
 #if DUAL_NOC_A
         const uint32_t input_batch_idx =
             batch_coord_0 * a_batch_stride_0 + batch_coord_1 * a_batch_stride_1 +
@@ -159,9 +174,32 @@ void kernel_main() {
         const uint32_t input_batch_base = input_batch_idx * m_tiles_total * k_tiles_total;
 #endif
 
-        // Stream one K-block of all `num_slices_b` weight slices at a time using fixed slot stride `kWeightSlotTiles`.
+        // Stream one K-block of B (raw FP32 when INLINE_SLICE_B == 1, or pre-sliced bf16 otherwise).
         for (uint32_t k_tile_start = k_split_start; k_tile_start < k_split_end; k_tile_start += k_block_max_tiles) {
             const uint32_t k_block_tiles = min_u32(k_split_end - k_tile_start, k_block_max_tiles);
+#if INLINE_SLICE_B
+            weight_raw_cb.reserve_back(kRawWeightSlotTiles);
+            for (uint32_t k_offset = 0; k_offset < k_block_tiles; ++k_offset) {
+                const uint32_t k_tile = k_tile_start + k_offset;
+                for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
+#if TRANSPOSE_B
+                    const uint32_t page_id =
+                        weight_batch_base + (n_tile_start + col_offset) * k_tiles_total + k_tile;
+#else
+                    const uint32_t page_id =
+                        weight_batch_base + k_tile * n_tiles_total + n_tile_start + col_offset;
+#endif
+                    noc.async_read(
+                        weight_accessor,
+                        weight_raw_cb,
+                        weight_tile_bytes,
+                        {.page_id = page_id},
+                        {.offset_bytes = (k_offset * block_n_tiles + col_offset) * weight_tile_bytes});
+                }
+            }
+            noc.async_read_barrier();
+            weight_raw_cb.push_back(kRawWeightSlotTiles);
+#else
             weight_slices_cb.reserve_back(kWeightSlotTiles);
 
             for (uint32_t slice_idx = 0; slice_idx < num_slices_b; ++slice_idx) {
@@ -183,6 +221,7 @@ void kernel_main() {
 
             noc.async_read_barrier();
             weight_slices_cb.push_back(kWeightSlotTiles);
+#endif
 
 #if DUAL_NOC_A
             // Stream odd rows of A on NOC0 in parallel with writer streaming even rows of A on NOC1.

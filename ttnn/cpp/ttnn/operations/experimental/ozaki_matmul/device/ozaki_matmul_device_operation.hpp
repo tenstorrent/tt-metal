@@ -38,6 +38,19 @@ struct OzakiMatmulDeviceOperation {
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
+    static bool should_inline_slice_b(
+        const Tensor& input_tensor,
+        const Tensor& weight_tensor,
+        const std::optional<Tensor>& bias_tensor,
+        const std::optional<Tensor>& residual_tensor,
+        OzakiActivation activation,
+        uint32_t num_slices_a,
+        uint32_t num_slices_b,
+        uint32_t max_bit_sum,
+        bool transpose_a,
+        bool transpose_b,
+        const std::optional<CoreRangeSet>& sub_core_grids);
+
     static std::tuple<operation_attributes_t, tensor_args_t> invoke(
         const Tensor& input_tensor,
         const Tensor& weight_sliced_tensor,
@@ -49,7 +62,9 @@ struct OzakiMatmulDeviceOperation {
         uint32_t max_bit_sum,
         bool transpose_a,
         const std::optional<MemoryConfig>& memory_config,
-        const std::optional<CoreRangeSet>& sub_core_grids);
+        const std::optional<CoreRangeSet>& sub_core_grids,
+        bool inline_slice_b = false,
+        bool transpose_b = false);
 };
 
 }  // namespace ttnn::operations::experimental::ozaki_matmul

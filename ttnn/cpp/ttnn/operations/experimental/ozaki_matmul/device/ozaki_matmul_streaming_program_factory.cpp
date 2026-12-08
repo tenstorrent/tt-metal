@@ -80,6 +80,7 @@ StreamingGridPlan plan_streaming_grid(
     bool bias_is_single_row,
     bool has_gelu,
     bool has_residual,
+    bool inline_slice_b,
     uint32_t max_cores,
     uint64_t l1_budget_bytes) {
     const uint32_t fp32_tile_bytes = tile_size(tt::DataFormat::Float32);
@@ -162,9 +163,11 @@ StreamingGridPlan plan_streaming_grid(
                 // Pick the largest k_block_tiles that fits within the L1 budget.
                 // When A dominates DRAM read bytes (input_bytes > 2 * weight_bytes) and m_block_tiles >= 2,
                 // split A reads 50/50 across reader (NOC0) and writer (NOC1) via a second input CB (`cb_input_a_alt`).
+                const uint64_t weight_tile_dram_bytes =
+                    inline_slice_b ? uint64_t(fp32_tile_bytes) : uint64_t(num_slices_b) * bf16_tile_bytes;
                 const double cand_weight_bytes =
-                    double(total_batches) * double(m_blocks) * double(num_slices_b) * double(k_tiles) *
-                    double(n_tiles) * double(bf16_tile_bytes);
+                    double(total_batches) * double(m_blocks) * double(k_tiles) *
+                    double(n_tiles) * double(weight_tile_dram_bytes);
                 const double cand_input_bytes =
                     double(total_batches) * double(n_blocks) * double(m_tiles) * double(k_tiles) *
                     double(fp32_tile_bytes);
@@ -195,7 +198,12 @@ StreamingGridPlan plan_streaming_grid(
                         if (try_dual_noc_a) {
                             l1_bytes += 2ULL * k_block_tiles * fp32_tile_bytes;                            // cb_a_alt
                         }
-                        l1_bytes += 2ULL * num_slices_b * k_block_tiles * n_block_tiles * bf16_tile_bytes; // cb_w
+                        if (inline_slice_b) {
+                            l1_bytes += 2ULL * k_block_tiles * n_block_tiles * fp32_tile_bytes;            // cb_w_raw
+                            l1_bytes += uint64_t(num_slices_b) * k_block_tiles * n_block_tiles * bf16_tile_bytes;  // cb_w (1-buf)
+                        } else {
+                            l1_bytes += 2ULL * num_slices_b * k_block_tiles * n_block_tiles * bf16_tile_bytes;     // cb_w (2-buf)
+                        }
                         l1_bytes += uint64_t(num_slices_a) * k_block_tiles * bfp8_tile_bytes;              // cb_s
                         l1_bytes += uint64_t(kQuantizeTmpPages) * bfp8_tile_bytes;                         // cb_q
 
@@ -254,11 +262,16 @@ StreamingGridPlan plan_streaming_grid(
                                    (kSplitKReduceBaseCyclesPerRow +
                                     kSplitKReduceCyclesPerColTile * double(n_block_tiles)))
                                 : 0.0;
-                const double compute_ns = (matmul_cycles + slice_cycles + k_iter_cycles + reduce_cycles) / kClockGhz;
+                const double b_slice_cycles =
+                    inline_slice_b
+                        ? (double(max_blocks_per_group) * double(k_tiles_per_split) * double(n_block_tiles) * 220.0)
+                        : 0.0;
+                const double compute_ns =
+                    (matmul_cycles + slice_cycles + b_slice_cycles + k_iter_cycles + reduce_cycles) / kClockGhz;
 
                 const double weight_bytes =
-                    double(total_batches) * double(m_blocks) * double(num_slices_b) * double(k_tiles) *
-                    double(n_tiles) * double(bf16_tile_bytes);
+                    double(total_batches) * double(m_blocks) * double(k_tiles) *
+                    double(n_tiles) * double(weight_tile_dram_bytes);
                 const double input_bytes =
                     double(total_batches) * double(n_blocks) * double(m_tiles) * double(k_tiles) *
                     double(fp32_tile_bytes);
@@ -297,6 +310,8 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     const auto& input = tensor_args.input_tensor;
     const auto& weight = tensor_args.weight_sliced_tensor;
     const bool transpose_a = operation_attributes.transpose_a;
+    const bool inline_slice_b = operation_attributes.inline_slice_b;
+    const bool transpose_b = inline_slice_b && operation_attributes.transpose_b;
     const bool has_bias = tensor_args.bias_tensor.has_value();
     const bool has_residual = tensor_args.residual_tensor.has_value();
     const bool has_gelu = (operation_attributes.activation == OzakiActivation::GELU);
@@ -318,7 +333,8 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         tt::div_up(transpose_a ? input.logical_shape()[-1] : input.logical_shape()[-2], TILE_HEIGHT);
     const uint32_t k_tiles =
         tt::div_up(transpose_a ? input.logical_shape()[-2] : input.logical_shape()[-1], TILE_WIDTH);
-    const uint32_t n_tiles = tt::div_up(weight.logical_shape()[-1], TILE_WIDTH);
+    const uint32_t n_tiles =
+        tt::div_up(transpose_b ? weight.logical_shape()[-2] : weight.logical_shape()[-1], TILE_WIDTH);
 
     const uint32_t num_slices_a = operation_attributes.num_slices_a;
     const uint32_t num_slices_b = operation_attributes.num_slices_b;
@@ -351,6 +367,7 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         bias_is_single_row,
         has_gelu,
         has_residual,
+        inline_slice_b,
         max_cores,
         l1_budget_bytes);
 
@@ -392,7 +409,12 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     if (use_dual_noc_a) {
         make_cb(13, 2 * k_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);  // cb_input_a_alt (NOC0)
     }
-    make_cb(1, 2 * num_slices_b * k_block_tiles * n_block_tiles, bf16_tile_bytes, tt::DataFormat::Float16_b);
+    if (inline_slice_b) {
+        make_cb(5, 2 * k_block_tiles * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);  // cb_weight_raw
+        make_cb(1, num_slices_b * k_block_tiles * n_block_tiles, bf16_tile_bytes, tt::DataFormat::Float16_b);
+    } else {
+        make_cb(1, 2 * num_slices_b * k_block_tiles * n_block_tiles, bf16_tile_bytes, tt::DataFormat::Float16_b);
+    }
     make_cb(2, num_slices_a * k_block_tiles, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
     make_cb(12, kQuantizeTmpPages, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
 
@@ -433,6 +455,8 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         {"NEED_ACC", flag_str(needs_k_accumulation)},
         {"DIRECT_L1_ACC", flag_str(use_direct_l1_acc)},
         {"TRANSPOSE_A", flag_str(transpose_a)},
+        {"INLINE_SLICE_B", flag_str(inline_slice_b)},
+        {"TRANSPOSE_B", flag_str(transpose_b)},
         {"SPLIT_K", flag_str(use_split_k)},
         {"DUAL_NOC_A", flag_str(use_dual_noc_a)},
     };
@@ -544,6 +568,9 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     unpack_to_dest_mode[4] = UnpackToDestMode::UnpackToDestFp32;
     unpack_to_dest_mode[10] = UnpackToDestMode::UnpackToDestFp32;
     unpack_to_dest_mode[14] = UnpackToDestMode::UnpackToDestFp32;
+    if (inline_slice_b) {
+        unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+    }
     if (use_dual_noc_a) {
         unpack_to_dest_mode[13] = UnpackToDestMode::UnpackToDestFp32;
     }
