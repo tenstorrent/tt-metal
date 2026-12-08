@@ -112,8 +112,7 @@ inline void llk_pack_hw_configure_of_output(const std::uint32_t output_id, const
         num_faces,
         partial_face,
         0 /*relu_config*/);
-    // The default init decides with DST_ACCUM_MODE (llk_pack_init_of_output), so hw_configure does too.
-    llk_pack_hw_configure_live<DST_ACCUM_MODE>();
+    llk_pack_hw_configure_live<DST_ACCUM_MODE>(face_r_dim, tile_c_dim, num_faces);
 }
 
 // Out of line, so kernels whose outputs are all present keep mm2's inlining and register choices.

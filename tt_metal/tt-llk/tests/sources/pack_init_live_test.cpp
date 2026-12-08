@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Default pack inits through the compute API's path (pack_api_shim.h) between packs of two outputs of different format
-// and width (Blackhole): the address modes, strides and X counter hw_configure left live, and pack_strides_width.
+// and width (Blackhole): the address modes, strides, X counter and MOP hw_configure left live, pack_strides_width and
+// pack_mop_dirty.
 
 #include <algorithm>
 #include <cstdint>
@@ -203,10 +204,14 @@ using ckernel::PackMode;
 static_assert(!ckernel::packer::pack_strides_writer<1>, "an untilize header is linked: llk_pack_init_live is false and this test would not run the live path");
 static_assert(unpack_to_dest || llk_pack_init_live_kernel<is_fp32_dest_acc_en, is_fp32_dest_acc_en>(), "the live init path must be taken by this kernel");
 static_assert(PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "pack_init_live_test.cpp has no isolate run types: the pack loop waits for math");
+static_assert(
+    ckernel::packer::llk_pack_mop_live<is_fp32_dest_acc_en, DST_SYNC_MODE>(pack_src_format, pack_dst_format, pack_tile_face_r_dim, pack_tile_num_faces),
+    "the live MOP path must be taken by this kernel: the z and m modes would otherwise rewrite the MOP on every init");
 
 // The compute API's default pack inits between packs of two outputs of different widths, after hw_configure kept the
 // default program live: init_mode 'n' none, 'l' the one-tile init, 'c' a counted init of one tile, 's' a counted init that
 // skips the address modes and strides.
+// 'z' a zero-output init then the one-tile init, 'm' a two-tile init then the one-tile init (both leave pack_mop_dirty set).
 #if defined(ARCH_BLACKHOLE) && PACK_API_SHIM_PR
 // one 32x32 tile of each output format, as the python side reads them (PAGE in test_pack_init_live.py)
 constexpr std::uint32_t PAGE_BYTES_FLOAT32  = 4096;
@@ -229,6 +234,16 @@ inline void live_init(const std::uint32_t cb)
     else if constexpr (init_mode == 'c')
     {
         pack_api_shim::pack_init(cb, 1);
+    }
+    else if constexpr (init_mode == 'z')
+    {
+        pack_api_shim::pack_init<PackMode::Default, true>(cb);
+        pack_api_shim::pack_init(cb);
+    }
+    else if constexpr (init_mode == 'm')
+    {
+        pack_api_shim::pack_init(cb, 2);
+        pack_api_shim::pack_init(cb);
     }
     else if constexpr (init_mode == 's')
     {
