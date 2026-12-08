@@ -551,6 +551,20 @@ def test_connector_attention(mesh_device) -> None:
     res.check("dense_fp32_gqa_12q2kv", ref, tensor.to_torch(out).float(), **CONNECTOR_BARS)
     out = dense_attention_fp32(*(tensor.from_torch(t, device=mesh_device) for t in (q[:, :6], k[:, :1], v[:, :1])))
     res.check("dense_fp32_gqa_6q1kv_tp2_shard", ref[:, :6], tensor.to_torch(out).float(), **CONNECTOR_BARS)
+
+    # diagnostics: raw q.k from the fp32-output matmul, and the same scores after one FPU eltwise op
+    ckc = _ckc("hifi4", True)
+    q6 = tensor.from_torch(q[:, :6].reshape(1, 1, 6 * CONNECTOR_LEN, HEAD_DIM), device=mesh_device)
+    k1 = tensor.from_torch(k[:, :1], device=mesh_device)
+    raw_ref = q[:, :6].double().reshape(1, 1, 6 * CONNECTOR_LEN, HEAD_DIM) @ k[:, :1].double().transpose(-1, -2)
+    raw = ttnn.matmul(q6, k1, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=ckc)
+    for name, t in (("matmul_fp32", raw), ("matmul_fp32_times_scale", ttnn.multiply(raw, 1.0 / math.sqrt(HEAD_DIM)))):
+        dev = tensor.to_torch(t).double()
+        r = raw_ref if name == "matmul_fp32" else raw_ref / math.sqrt(HEAD_DIM)
+        logger.info(
+            f"RESULT|{res.test}|scores_{name}(info)|max_abs_err={float((dev - r).abs().max()):.4g}"
+            f"|max_abs={float(r.abs().max()):.4g}|INFO"
+        )
     res.finish()
 
 

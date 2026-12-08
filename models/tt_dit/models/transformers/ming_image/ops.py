@@ -48,11 +48,14 @@ def key_padding_bias_torch(valid_len: int, padded_len: int, *, query_len: int | 
 def dense_attention_fp32(
     q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, scale: float | None = None
 ) -> ttnn.Tensor:
-    """Non-causal attention with fp32 scores and probabilities: matmul -> softmax -> matmul.
+    """Non-causal attention with fp32 scores: matmul -> max shift -> exp -> matmul -> normalize.
 
-    For short sequences whose logits are too large for the SDPA kernels' bf16 intermediates (the Qwen2
-    connector reaches |logit| ~ 7000, where one bf16 step is 32). q [b, h, s, d], k/v [b, h_kv, s_k, d] with
-    h % h_kv == 0 (GQA). Memory is b * h * s * s_k * 4 bytes, so only for small s * s_k.
+    For short sequences whose logits are too large for the SDPA kernels (the Qwen2 connector reaches
+    |q.k| ~ 80000, |logit| ~ 7000). Any FPU op (matmul, reduce, ttnn.softmax) reads fp32 operands at ~tf32
+    precision, i.e. ~3 logit units at that size, so the raw scores only go through SFPU ops (fp32 x fp32
+    subtract, unary multiply / exp), which keep fp32 in dest. The row max is only a shift shared by numerator and
+    denominator, so its own precision does not matter; after the shift the values that matter are O(1).
+    q [b, h, s, d], k/v [b, h_kv, s_k, d] with h % h_kv == 0 (GQA). Memory is b * h * s * s_k * 4 bytes.
     """
     b, heads, s, d = q.shape
     kv_heads = k.shape[1]
@@ -62,12 +65,18 @@ def dense_attention_fp32(
     ckc = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
     )
+    # bf16 x bf16 products are exact at HiFi4 and accumulate in fp32 dest
     scores = ttnn.matmul(q, k, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=ckc)
-    scores = ttnn.multiply(scores, scale)
-    probs = ttnn.softmax(scores, dim=-1, numeric_stable=True, compute_kernel_config=ckc)
+    row_max = ttnn.max(scores, dim=-1, keepdim=True)
+    shifted = ttnn.subtract(scores, row_max)
     ttnn.deallocate(scores)
-    out = ttnn.matmul(probs, ttnn.typecast(v, ttnn.float32), dtype=ttnn.bfloat16, compute_kernel_config=ckc)
+    ttnn.deallocate(row_max)
+    probs = ttnn.exp(ttnn.multiply(shifted, scale), fast_and_approximate_mode=False)
+    ttnn.deallocate(shifted)
+    denom = ttnn.sum(probs, dim=-1, keepdim=True, compute_kernel_config=ckc)
+    out = ttnn.matmul(probs, ttnn.typecast(v, ttnn.float32), dtype=ttnn.float32, compute_kernel_config=ckc)
     ttnn.deallocate(probs)
+    out = ttnn.typecast(ttnn.divide(out, denom), ttnn.bfloat16)
     return ttnn.reshape(out, [b, heads, s, d])
 
 
