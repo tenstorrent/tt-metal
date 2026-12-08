@@ -14,16 +14,16 @@ namespace ttnn::operations::normalization::group_norm {
 
 struct GroupNormParams {
     uint32_t num_groups = 1;
-    // Left out of the program key: the program factory passes it as a runtime argument (the per-core EPS_BITS slot,
-    // fp32 bits of the double) and must rewrite that slot on a program-cache hit.
+    // Left out of the program key: it reaches compute as the common runtime arg eps_bits (fp32 bits of the double),
+    // which override_runtime_arguments rewrites.
     double eps = 1e-5;
     bool in_place = false;
     // The resolved output memory config: the input's own when sharded, else DRAM or L1 interleaved.
     tt::tt_metal::MemoryConfig output_memory_config;
     // Interleaved input with an L1 interleaved output (out_mem = L1_INTERLEAVED).
     bool out_l1 = false;
-    // planner::l1_cb_budget(), measured before the output is allocated. A plan input, never hashed: the key holds the
-    // plan.
+    // planner::l1_cb_budget(), measured by the entry before the prim allocates the output
+    // (l1_budget_before_output). A plan input, never hashed: the key holds the plan.
     uint64_t l1_budget = 0;
 };
 
