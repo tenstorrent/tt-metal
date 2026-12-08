@@ -28,7 +28,7 @@ fabric_visualizer/
 
 | Binary | Sources | Tests |
 |---|---|---|
-| `fabric_visualizer_common_unit_tests` | `common/unit/` | The JSON reader. Links no `tt_metal`. |
+| `fabric_visualizer_common_unit_tests` | `common/unit/` | The JSON reader, the serializer's generic rules and the enum and kind spellings. Links no `tt_metal`. |
 | `fabric_manifest_unit_tests` | `manifest/unit/`, `manifest/support/` | The manifest's model, writer, reader, validators and docs, on hand-built facts. |
 
 ## Device tests

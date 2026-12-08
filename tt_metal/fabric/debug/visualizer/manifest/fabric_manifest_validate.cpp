@@ -27,6 +27,7 @@
 
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -130,7 +131,7 @@ void check_list_sizes(const T& value, const RouterListSizes& sizes, const std::s
         check_each(value, [](size_t channel) { return channel_key(channel); });
     } else if constexpr (ttsl::is_specialization_v<T, KeyedList>) {
         using Element = typename T::value_type;
-        constexpr std::size_t key_index = ManifestSerializer<KeyedList<Element>>::k_key_index;
+        constexpr std::size_t key_index = visualizer::Serializer<KeyedList<Element>>::k_key_index;
         for (const Element& element : value) {
             const std::string key = KeySpelling<Element>::to_text(reflect::get<key_index>(element).value);
             check_list_sizes(element, sizes, path + "/" + key, violations);
@@ -147,12 +148,12 @@ void check_list_sizes(const T& value, const RouterListSizes& sizes, const std::s
         check_each(value, [](size_t index) { return std::to_string(index); });
     } else if constexpr (ttsl::is_specialization_v<T, std::variant>) {
         std::visit([&](const auto& alternative) { check_list_sizes(alternative, sizes, path, violations); }, value);
-    } else if constexpr (detail::is_written_whole<T> || std::is_empty_v<T>) {
+    } else if constexpr (visualizer::is_written_whole<T> || std::is_empty_v<T>) {
         // A leaf: it holds no list.
     } else if constexpr (ttsl::concepts::Reflectable<T>) {
         reflect::for_each(
             [&](auto index) {
-                if constexpr (!detail::is_written_by_list_v<visualizer::member_type_t<index, T>>) {
+                if constexpr (!visualizer::is_written_by_list_v<visualizer::member_type_t<index, T>>) {
                     check_list_sizes(
                         reflect::get<index>(value),
                         sizes,

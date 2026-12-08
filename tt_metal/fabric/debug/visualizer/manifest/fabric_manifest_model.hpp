@@ -231,7 +231,7 @@ consteval bool has_dense_enumerators() {
 }
 
 // A T for each enumerator of E. Written as an object keyed by each enumerator's lower_enum_name, in E's order
-// (ManifestSerializer<ByEnum>, fabric_manifest_serialize.hpp).
+// (Serializer<ByEnum>, fabric_manifest_serialize.hpp).
 template <typename E, typename T>
     requires(has_dense_enumerators<E>())
 struct ByEnum {
@@ -381,7 +381,7 @@ enum class FieldCategory : uint8_t {
 };
 
 // An element's key in its KeyedList. Not written as a member: the list writes it as the element's key
-// (ManifestSerializer<KeyedList>, fabric_manifest_serialize.hpp).
+// (Serializer<KeyedList>, fabric_manifest_serialize.hpp).
 template <typename T>
 struct Key {
     using value_type = T;
@@ -390,28 +390,28 @@ struct Key {
 };
 
 // A list whose elements each have one Key member. Written as an object of the elements keyed by that member, in list
-// order (ManifestSerializer<KeyedList>, fabric_manifest_serialize.hpp).
+// order (Serializer<KeyedList>, fabric_manifest_serialize.hpp).
 template <typename T>
 struct KeyedList : std::vector<T> {
     using std::vector<T>::vector;
 };
 
 // A T for each of a router's ERISCs, indexed by ERISC id. Written as an object keyed erisc<N>, in ERISC id order
-// (ManifestSerializer<ByErisc>, fabric_manifest_serialize.hpp).
+// (Serializer<ByErisc>, fabric_manifest_serialize.hpp).
 template <typename T>
 struct ByErisc : std::vector<T> {
     using std::vector<T>::vector;
 };
 
 // A T for each of a router's VCs, indexed by VC. Written as an object keyed vc<N>, in VC order
-// (ManifestSerializer<ByVc>, fabric_manifest_serialize.hpp).
+// (Serializer<ByVc>, fabric_manifest_serialize.hpp).
 template <typename T>
 struct ByVc : std::vector<T> {
     using std::vector<T>::vector;
 };
 
 // A T for each channel of one kind on a VC, indexed by the channel's index on the VC. Written as an object keyed ch<N>,
-// in channel order (ManifestSerializer<ByChannel>, fabric_manifest_serialize.hpp).
+// in channel order (Serializer<ByChannel>, fabric_manifest_serialize.hpp).
 template <typename T>
 struct ByChannel : std::vector<T> {
     using std::vector<T>::vector;
