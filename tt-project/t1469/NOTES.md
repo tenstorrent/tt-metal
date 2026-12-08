@@ -96,3 +96,26 @@ queued 05:51 PST (rc 0); machine change #8184 (`ttp machines change close 8184` 
 (commit 1dd2f342aba5); render job `bean1469` started 05:51 PST on the box (venv built 05:52 PST, weights fetching),
 log `/mnt/raid/smarton/fasth3-t1469/detach/bean1469.log`. The probe reads "waits on the reference render ..." rc 1.
 Likely clip about 11:30 PST (5.6 h on an idle box), later beside load or a pause.
+
+## Run 5672, 12-08 07:35 PST: the render stopped on a false alarm, restarted from forward 1
+
+- 07:21 PST forward 1 of 4 was saved (84.18 min beside the box's other work). 07:26 PST the render left (job rc 75,
+  chain rc 2): the box look read a `tray test sign`, pid 2463288, 0 % cpu, user smarton. It was the wrapper of the
+  harness's own `ttp detach --remote` (a spilled check with pytest in its arguments; the wrapper is setsid'd, parent
+  init, cwd home, so none of the look's "our other CPU work" marks matched).
+- Fixes, commit 3947259a741d: `bean/busy1469.sh` reads that wrapper (user smarton, reads `/proc/$$/stat`) and what
+  runs below it as `info: the user's other CPU work`, unless it names tt-smi, burnin or stress-ng (tested on blx04
+  with two stand-ins: pytest gives the info line, tt-smi still the tray test sign); `bean/go1469.sh` check_box probes
+  the box's lock with `--probe --shared` (tasks' scoring and checks hold it shared nearly all the time; the exclusive
+  probe read busy). The fixed look is on the box (`bin/busy1469.sh`, sha256 82cb5bdae89cabbc...).
+- 07:32 PST relaunched with `RESUME=1`: chain `go1469d` in run 5672 (`chain.run` names it), box job `bean1469r0`,
+  run.log line 52 `forward 1: read back from forward00.pt`, forward 2 running. 3 forwards at about 84 min each plus
+  the decode: clip about 12:30 PST, the rows after each forward about 75 min later; later if a broker job pauses it.
+- Step 1 (rule) is done: the addendum of 12-07 20:40 PST is in `/home/smarton/fasth3/private/pulse/held-ref/SETTINGS.txt`
+  from line 37.
+- Next step: `bash tt-project/t1469/probe1469.sh clip` passes when `CLIP-POSTED` exists or the chain ended. Then read
+  `/home/smarton/fasth3/data/t1469/` (CLIP-POSTED, STOPPED, go.state) and `tt-project/state/runs/5672/go1469d.log`.
+  With CLIP-POSTED: open the fur-window sheets and the difference video under the colour video in
+  `/home/smarton/fasth3/private/pulse/held-ref-shift12`, then post ROWS held-pose shift12, the model card beside what
+  we run, `du -sh`, the cleanup (box folder by its literal path, change entry 8184, the note to Quad). Chain rc 2 or 1
+  again: read why in the chain log first, then relaunch with `RESUME=1` (the forwards saved are kept).
