@@ -5732,8 +5732,9 @@ def test_ring_joint_attention_sdpa_streaming_fp32_dest_determinism(model_name):
 
 
 def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
-    """wan2_2 inputs on the runtime's mesh; returns run(**program_config_kwargs) -> output and the reference. Every call
-    uploads Q / K / V again, so a repeated call is a program-cache hit with new buffers."""
+    """wan2_2 inputs on the runtime's mesh; returns run(inputs=(Q, K, V), **program_config_kwargs) -> output, the
+    reference and (Q, K, V). Every call's inputs and output land on new addresses (earlier calls' tensors stay
+    allocated, and run asserts it), so a repeated call is a program-cache hit with moved buffers."""
     assert not model.is_causal and not model.is_balanced
     mesh_device = runtime.mesh_device
     nhq, nhk, nhv = scaled_model_heads_for_mesh(model, mesh_config)
@@ -5767,7 +5768,9 @@ def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
     fence_persistent_buffers(mesh_device)
     composer = ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(*[-1 if d is None else d for d in dims]))
 
-    def run(**config):
+    live = []
+
+    def run(inputs=(Q, K, V), **config):
         program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid,
             q_chunk_size=q_chunk_size,
@@ -5775,13 +5778,14 @@ def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
             exp_approx_mode=False,
             **config,
         )
-        tt_q = to_device(Q, model.q_dtype, dims)
-        tt_k = to_device(K, model.kv_dtype, dims)
-        tt_v = to_device(V, model.kv_dtype, dims)
+        tt_inputs = [
+            to_device(t, dtype, dims) for t, dtype in zip(inputs, (model.q_dtype, model.kv_dtype, model.kv_dtype))
+        ]
+        earlier = {t.buffer_address() for t in live}
+        assert not earlier & {t.buffer_address() for t in tt_inputs}, "an input landed on an earlier call's address"
+        live.extend(tt_inputs)
         tt_out = call_sdpa(
-            tt_q,
-            tt_k,
-            tt_v,
+            *tt_inputs,
             sq,
             is_causal=False,
             is_balanced=False,
@@ -5798,9 +5802,11 @@ def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
             ccl_column=None,
             ccl_core_grid_offset=(0, grid[1]),
         )
+        assert tt_out.buffer_address() not in earlier, "the output landed on an earlier call's address"
+        live.append(tt_out)
         return ttnn.to_torch(tt_out, mesh_composer=composer)[:, :, :sq, :]
 
-    return run, torch_sdpa_reference(Q, K, V, is_causal=False)
+    return run, torch_sdpa_reference(Q, K, V, is_causal=False), (Q, K, V)
 
 
 @pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
@@ -5809,7 +5815,7 @@ def test_ring_joint_attention_sdpa_streaming_fp32_dest_takes_streaming_path(mode
     packs a bf16 score block), both at the fp32-dest thresholds."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, fp32_dest_acc_en=True)
     try:
-        run, reference = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, MODEL_CONFIGS[model_name])
+        run, reference, _ = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, MODEL_CONFIGS[model_name])
         legacy = run()
         streaming = run(streaming_fp32_dest=True)
         assert_pcc_rmse(reference, legacy, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "legacy fp32 dest")
@@ -5821,13 +5827,13 @@ def test_ring_joint_attention_sdpa_streaming_fp32_dest_takes_streaming_path(mode
 
 def test_ring_joint_attention_sdpa_ccl_row_cores(expect_error):
     """ccl_row_sdpa_start_x also runs SDPA on the CCL row's cores that the all-gather leaves free. Only the core each
-    (head, Q chunk) unit runs on changes, so the output equals the rectangle's byte for byte, also on a program-cache hit
-    with new buffers (the hit path patches the CCL row's cores too). A start column inside the all-gather's cores is
-    refused."""
+    (head, Q chunk) unit runs on changes, so the output equals the rectangle's byte for byte. A program-cache hit with
+    new inputs at new addresses matches their own reference, so the hit path patches the CCL row's cores too. A start
+    column inside the all-gather's cores is refused."""
     model = MODEL_CONFIGS["wan2_2_1xGLX"]
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG)
     try:
-        run, reference = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, model)
+        run, reference, inputs = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, model)
         all_gather_cores = 2 * runtime.num_links
         rectangle = run()
         assert_pcc_rmse(reference, rectangle, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, "rectangle")
@@ -5835,8 +5841,12 @@ def test_ring_joint_attention_sdpa_ccl_row_cores(expect_error):
         with_ccl_row = run(ccl_row_sdpa_start_x=all_gather_cores)
         assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL row did not get its own program"
         assert torch.equal(rectangle, with_ccl_row), "the CCL row's cores changed the output"
-        assert torch.equal(rectangle, run(ccl_row_sdpa_start_x=all_gather_cores)), "the CCL-row cache hit differs"
+        new_inputs = tuple(torch.randn_like(t) for t in inputs)
+        new_reference = torch_sdpa_reference(*new_inputs, is_causal=False)
+        hit = run(new_inputs, ccl_row_sdpa_start_x=all_gather_cores)
         assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL-row call missed the cache"
+        assert_pcc_rmse(new_reference, hit, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, "CCL-row hit, new inputs")
+        assert torch.equal(run(new_inputs), hit), "the CCL-row cache hit differs from the rectangle on its inputs"
         with expect_error(RuntimeError, "overlaps the"):
             run(ccl_row_sdpa_start_x=all_gather_cores - 1)
     finally:
@@ -5998,6 +6008,14 @@ OPT_IN_REFUSALS = {
     "ccl_row_start_past_grid": ({"x0": "grid"}, "and a start column < grid.x"),
     "ccl_row_overlap": ({"x0": 3}, "overlaps the"),
     "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_dynamic_local_n": (
+        {"x0": 4, "dynamic_local_n": True},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n or the KV-cache paths",
+    ),
+    "ccl_row_kv_actual_isl": (
+        {"x0": 4, "kv_actual_isl": 256},
+        "ccl_row_sdpa_start_x does not support dynamic_local_n or the KV-cache paths",
+    ),
 }
 
 

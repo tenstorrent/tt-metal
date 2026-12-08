@@ -1290,6 +1290,8 @@ def _ring_joint_golden(
     kv_actual_isl_tensor=None,
     kv_cache_num_layers=None,
     kv_cache_layer_idx=None,
+    output_concat_heads=False,
+    v_heads_in_row=False,
     **_execution_options,
 ):
     import torch
@@ -1298,6 +1300,10 @@ def _ring_joint_golden(
         raise ValueError(f"Only joint_strategy='rear' is supported, got {joint_strategy!r}")
     if is_cross and is_causal:
         raise ValueError("is_cross=True requires non-causal attention")
+    if v_heads_in_row:  # [B, 1, N, NH * DH] -> [B, NH, N, DH]
+        batch, _, length, width = input_tensor_v.shape
+        num_heads = input_tensor_q.shape[1]
+        input_tensor_v = input_tensor_v.reshape(batch, length, num_heads, width // num_heads).transpose(1, 2)
 
     stats = _ring_stats_scratch(input_tensor_q, joint_tensor_q)
     input_tensor_k, input_tensor_v, actual_kv_length = _ring_runtime_cache_selection(
@@ -1360,7 +1366,10 @@ def _ring_joint_golden(
         query_start=query_start,
     )
     joint_output = output[..., input_length:, :] if has_joint else output[..., :0, :]
-    return output[..., :input_length, :], joint_output, stats
+    output = output[..., :input_length, :]
+    if output_concat_heads:  # [B, NH, N, DH] -> [B, 1, N, NH * DH]
+        output = output.transpose(1, 2).reshape(output.shape[0], 1, input_length, -1)
+    return output, joint_output, stats
 
 
 def ring_joint_scaled_dot_product_attention_golden(*args, **kwargs):

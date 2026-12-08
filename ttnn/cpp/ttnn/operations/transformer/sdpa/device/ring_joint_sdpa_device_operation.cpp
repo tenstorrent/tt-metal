@@ -787,6 +787,12 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
                 !ring_joint::uses_shared_k_batch_chain(gqa_grouped_kv, k_shape[1]) && !args.has_sliding_window(),
             "ccl_row_sdpa_start_x supports neither K split, the row-wide (GQA / shared-K) multicast paths nor a "
             "sliding window (its halo exchange takes more CCL row cores)");
+        // Its cache-hit test moves the buffers but changes no runtime scalar on the CCL row's cores
+        TT_FATAL(
+            !args.dynamic_local_n && !args.kv_cache_batch_idx.has_value() &&
+                !kv_pad_rotation_active(args, tensor_args) && !tensor_args.has_metadata() &&
+                !tensor_args.has_kv_valid_end(),
+            "ccl_row_sdpa_start_x does not support dynamic_local_n or the KV-cache paths");
     }
 
     // Chunked-prefill (`tensor_args.is_chunked(args.kv_stripe_split)`): Q is shorter than the per-device K shard
