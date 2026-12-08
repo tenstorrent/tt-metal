@@ -1,0 +1,7 @@
+ID=t1487-j3
+TASK=t1487
+CONFIG=t1487-hffml
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1487
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/data/t1487/job/runhf1487.sh hffml 570 mos-n243-S-t-s44 -
