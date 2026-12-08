@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
+from conftest import skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
@@ -30,6 +32,8 @@ from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
+    DATACOPY_RECONFIG_FROM_16B,
+    DATACOPY_Z_STRIDE_PER_TILE,
     DEST_INDEX,
     LOOP_FACTOR,
     NUM_BLOCKS,
@@ -140,6 +144,8 @@ def _run_unary_datacopy_test(
     perf_report=None,
     run_types=None,
     loop_factor: int = 1,
+    z_stride_per_tile=None,  # None: the kernel's default
+    reconfig_from_16b: bool = False,  # srcA configured for Float16_b, then reconfigured to the operand's format
 ):
     """Shared body for the unary datacopy tests.
 
@@ -210,6 +216,12 @@ def _run_unary_datacopy_test(
         "templates": [
             generate_input_dim(input_dimensions, input_dimensions),
             TILIZE(tilize),
+            *(
+                []
+                if z_stride_per_tile is None
+                else [DATACOPY_Z_STRIDE_PER_TILE(z_stride_per_tile)]
+            ),
+            *([DATACOPY_RECONFIG_FROM_16B()] if reconfig_from_16b else []),
         ],
         "runtimes": [
             DEST_INDEX(0),
@@ -248,6 +260,12 @@ def _run_unary_datacopy_test(
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
+    # A 32-bit input unpacks to DEST, so the copy is exact; the Float32 tolerance of passed_test would hide a stride error
+    if (
+        z_stride_per_tile is not None
+        and formats.input_format == formats.output_format == DataFormat.Float32
+    ):
+        assert torch.equal(golden_tensor, res_tensor)
 
 
 @parametrize(**DATACOPY_SWEEP)
@@ -278,4 +296,68 @@ def test_eltwise_unary_datacopy_sub_byte_bfp(
         tilize,
         input_dimensions,
         quantize_golden_input=True,
+    )
+
+
+# Float32 into a 32-bit DEST unpacks to DEST; the Z stride rewrite around each tile (main) and its absence must agree.
+DATACOPY_Z_STRIDE_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=get_valid_dest_accumulation_modes,
+    tile_dimensions=[[16, 16], [16, 32], [32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[64, 64], [128, 256]],
+    z_stride_per_tile=[False, True],
+)
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_Z_STRIDE_SWEEP)
+def test_eltwise_unary_datacopy_z_stride(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    z_stride_per_tile,
+):
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        z_stride_per_tile=z_stride_per_tile,
+    )
+
+
+# The same sweep after a srcA reconfig from Float16_b: the reconfig writes the canonical Z stride, so the default path (False) and main's
+# per tile rewrite (True) must agree there too.
+DATACOPY_Z_STRIDE_RECONFIG_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float32]),
+    dest_acc=get_valid_dest_accumulation_modes,
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[64, 64], [128, 256]],
+    z_stride_per_tile=[False, True],
+)
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_Z_STRIDE_RECONFIG_SWEEP)
+def test_eltwise_unary_datacopy_z_stride_after_reconfig(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+    z_stride_per_tile,
+):
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        z_stride_per_tile=z_stride_per_tile,
+        reconfig_from_16b=True,
     )
