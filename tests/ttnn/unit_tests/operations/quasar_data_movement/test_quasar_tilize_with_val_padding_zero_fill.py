@@ -22,16 +22,19 @@ is still stored word by word. The cases walk the kinds of padding a block can ha
     has to overwrite the non-zero padding of the previous call;
   - in the block program: an L1 input whose rows are 8,200 bytes, so consecutive rows sit at different offsets
     within the 64-byte DRAM alignment and the reader's two read routes (straight into the block, or through its
-    staging buffer) can both occur; an output one tile row taller than the input needs; and an output far wider
-    than the input, where whole sub-blocks are padding;
+    staging buffer) can both occur, with the input as the topmost buffer of L1, where a read past the last row
+    would leave L1; an output one tile row taller than the input needs; and an output far wider than the input,
+    where whole sub-blocks are padding;
   - the same call twice with a buffer allocated in between, so the second run is a program-cache hit that finds
     its tensors at other addresses.
 
-Tensors up to 128 tiles (4096 columns) wide take the default program and wider ones the block program, on the
-2-cluster CI grid (TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike. The 4000-column case
-is the exception: a full grid has more cores than the tensor has tile rows, so there the block program, which
-also splits a tile row over cores, takes it. Which program a case takes was read from the kernels it compiles.
-The cases are skipped on other architectures, whose readers this change leaves alone.
+Tensors up to 128 tiles (4096 columns) wide take the default program and wider ones the block program
+(`QUASAR_MAX_TILIZE_BLOCK_TILES` in the op's `select_program_factory`), on the 2-cluster CI grid
+(TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2") and on a full grid alike. The 4000-column case is the exception:
+a full grid has more cores than the tensor has tile rows, so there the block program, which also splits a tile
+row over cores, takes it. The cases with padding that is cleared and never read into first run the same shape
+with a non-zero pad value, so that a zero transaction that wrote nothing would leave that value behind. The
+cases are skipped on other architectures, whose readers this change leaves alone.
 
 WHAT IT VALIDATES
 -----------------
@@ -42,7 +45,7 @@ RUN
 ---
   TT_METAL_SIMULATOR=~/sim/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 \
   TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" \
-  pytest tests/ttnn/unit_tests/operations/quasar_data_movement/test_quasar_tilize_with_val_padding.py
+  pytest tests/ttnn/unit_tests/operations/quasar_data_movement/test_quasar_tilize_with_val_padding_zero_fill.py
 """
 
 import itertools
@@ -96,19 +99,10 @@ def _tile_aligned(shape):
     return padded
 
 
-def _run(device, shape, dtype, memory_config, pad_value=0.0, padded_shape=None, l1_buffer_above_input=False):
+def _run(device, shape, dtype, memory_config, pad_value=0.0, padded_shape=None):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip("the cases cover readers that only Quasar builds")
     torch.manual_seed(next(_seeds))
-    above = None
-    if l1_buffer_above_input:
-        above = ttnn.from_torch(
-            torch.zeros((1, 1, 32, 64)),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=device,
-            memory_config=L1_INTERLEAVED,
-        )
     x = _random_input(shape, dtype)
     tt_in = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config)
     padded_shape = padded_shape or _tile_aligned(shape)
@@ -123,8 +117,6 @@ def _run(device, shape, dtype, memory_config, pad_value=0.0, padded_shape=None, 
     outside = torch.ones(got.shape, dtype=torch.bool)
     outside[inside] = False
     assert bool((got[outside].to(torch.float32) == pad_value).all())
-    if above is not None:
-        ttnn.deallocate(above)
 
 
 @pytest.mark.parametrize(
@@ -144,6 +136,15 @@ def test_quasar_tilize_with_val_padding_zero(device, shape):
 
 @pytest.mark.parametrize("pad_value", [0.0, 2.5], ids=["zero", "nonzero"])
 def test_quasar_tilize_with_val_padding_whole_padding_tile_rows(device, pad_value):
+    if pad_value == 0.0:
+        _run(
+            device,
+            (1, 1, 40, 100),
+            ttnn.bfloat16,
+            ttnn.DRAM_MEMORY_CONFIG,
+            pad_value=2.5,
+            padded_shape=[1, 1, 128, 128],
+        )
     _run(
         device,
         (1, 1, 40, 100),
@@ -160,10 +161,9 @@ def test_quasar_tilize_with_val_padding_nonzero_float32(device):
 
 @pytest.mark.parametrize("pad_value", [0.0, 7.5], ids=["zero", "nonzero"])
 def test_quasar_tilize_with_val_padding_wide_l1_unaligned_rows(device, pad_value):
-    # On its staging route the block program's reader reads one DRAM alignment unit more than the row holds. For
-    # an input that is the topmost L1 buffer that read runs past the end of L1, which the simulator refuses, so
-    # another L1 buffer is allocated first and the input sits below it.
-    _run(device, (1, 1, 40, 4100), ttnn.bfloat16, L1_INTERLEAVED, pad_value=pad_value, l1_buffer_above_input=True)
+    # The input is the topmost L1 buffer, so a staging read that went past the last row would leave L1, which
+    # the simulator refuses.
+    _run(device, (1, 1, 40, 4100), ttnn.bfloat16, L1_INTERLEAVED, pad_value=pad_value)
 
 
 @pytest.mark.parametrize(
@@ -174,6 +174,7 @@ def test_quasar_tilize_with_val_padding_wide_l1_unaligned_rows(device, pad_value
     ],
 )
 def test_quasar_tilize_with_val_padding_wide_extra_padding(device, shape, padded_shape):
+    _run(device, shape, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, pad_value=2.5, padded_shape=padded_shape)
     _run(device, shape, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG, padded_shape=padded_shape)
 
 

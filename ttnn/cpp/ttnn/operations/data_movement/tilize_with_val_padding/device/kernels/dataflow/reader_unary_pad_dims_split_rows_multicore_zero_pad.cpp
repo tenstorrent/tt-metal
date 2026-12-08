@@ -4,8 +4,8 @@
 
 // KEEP IN SYNC WITH reader_unary_pad_dims_split_rows_multicore.cpp, the form this file forks so that WH/BH keep
 // their binary. The block walk and the argument set are the same; the difference is how padding is written when
-// the pad value is zero. A store from a DM hart reaches L1 four bytes at a time, so a block with padding is
-// cleared by the iDMA zero device (noc.async_write_zeros) in one transaction over the whole block before its rows
+// the pad value is zero. The store loop (fill_l1_range) writes one 4-byte word per store, so a block with padding
+// is cleared by the iDMA zero device (noc.async_write_zeros) in one transaction over the whole block before its rows
 // are read into it, and a block of pure padding with one transaction and no stores. The zero barrier is taken
 // before the first read of the block is issued, because the window must not be written until the transaction
 // has finished. A non-zero pad value keeps the stores.
@@ -66,7 +66,7 @@ void kernel_main() {
         const bool block_has_padding = padding_rows != 0 || padded_X_size != unpadded_X_size;
         const bool zero_block = pad_value == 0 && has_rows && block_has_padding;
         if (zero_block) {
-            noc.async_write_zeros(CoreLocalMem<uint32_t>(l1_write_addr), padded_X_size << 5);
+            noc.async_write_zeros(CoreLocalMem<uint32_t>(l1_write_addr), padded_X_size * tile_height);
             noc.write_zeros_l1_barrier();
         }
         for (uint32_t k = 0; k < num_rows; k++) {

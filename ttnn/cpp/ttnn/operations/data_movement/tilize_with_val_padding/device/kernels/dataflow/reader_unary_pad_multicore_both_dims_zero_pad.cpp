@@ -3,13 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // KEEP IN SYNC WITH reader_unary_pad_multicore_both_dims.cpp, the form this file forks so that WH/BH keep their
-// binary. The block walk and the argument set are the same. Two things differ. Zero padding: a store from a DM
-// hart reaches L1 four bytes at a time, so a sub-block with padding is cleared by the iDMA zero device
-// (noc.async_write_zeros) in one transaction over the whole sub-block before its rows are read into it, and the
-// zero barrier is taken before the first read is issued, because the window must not be written until the
-// transaction has finished. A non-zero pad value keeps the stores.
+// binary; plain tilize binds that file on Quasar too. The block walk and the argument set are the same. Three
+// things differ. Zero padding: the store loop (fill_l1_range) writes one 4-byte word per store, so a sub-block
+// with padding is cleared by the iDMA zero device (noc.async_write_zeros) in one transaction over the whole
+// sub-block before its rows are read into it, and the zero barrier is taken before the first read is issued,
+// because the window must not be written until the transaction has finished. A non-zero pad value keeps the
+// stores.
 // Read barrier: rows that are read straight into the block and have no pad tail to store share one barrier per
-// sub-block instead of taking one each.
+// sub-block instead of taking one each. This holds for every pad value.
+// Staging read: a row that goes through the staging buffer is read up to its last byte and no further, so the
+// read of a tensor's last row stays inside the tensor's buffer.
 
 #include <stdint.h>
 
@@ -79,11 +82,7 @@ void kernel_main() {
             // Bytes of this row the source still holds past start_column_id. A sub-block that starts in
             // the padding region (wide column padding splits into several sub-blocks) reads nothing and
             // is filled with pad_value; a partial one reads only what the row has, never past the page.
-            const uint32_t this_block_size =
-                (start_column_id < unpadded_X_size)
-                    ? ((unpadded_X_size - start_column_id < width_size) ? unpadded_X_size - start_column_id
-                                                                        : width_size)
-                    : 0;
+            const uint32_t this_block_size = block_data_size;
             const uint32_t to_pad = width_size - this_block_size;
             if (this_block_size == 0) {
                 if (!zero_block) {
@@ -117,11 +116,13 @@ void kernel_main() {
                 // final buffer. The aligned-down source is a full NoC address, supplied opaquely via
                 // PrecomposedUnicastEndpoint.
                 const uint64_t aligned_src_noc_addr = (src_noc_addr + (uint64_t)start_column_id) & dram_align_mask;
+                const uint32_t bytes_before_row =
+                    static_cast<uint32_t>((src_noc_addr + (uint64_t)start_column_id) & dram_align_offset);
                 CoreLocalMem<uint32_t> temp_dst(temp_addr);
                 noc.async_read(
                     PrecomposedUnicastEndpoint{},
                     temp_dst,
-                    this_block_size + dram_alignment,
+                    this_block_size + bytes_before_row,
                     {.noc_addr = aligned_src_noc_addr},
                     {.offset_bytes = 0});
 
