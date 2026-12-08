@@ -494,13 +494,16 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const tt::ARCH arch = q.device()->arch();
     TT_FATAL(arch == tt::ARCH::BLACKHOLE, "indexer_score is only supported on Blackhole, got {}", arch);
 
-    // The custom blocked bcast-col LLK + half-sync 8-head subblock are validated only for bf16 DEST in
-    // half-sync; reject the unvalidated knobs loudly (a silent path could drop the -inf mask).
+    // The kernel is built half-sync. fp32 DEST (half-sync: 4 tiles) is supported on the fused-ring path, whose
+    // head passes, gate-mul column batches and untilize all size from the DEST capacity; the classic factory's
+    // fused single-head matmul and batched block-max-pool hold 8 DEST tiles, so it stays bf16. Whether the fp32
+    // circular buffers fit L1 is checked by the ring factory, which names k_chunk_size.
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(arch, attrs.compute_kernel_config);
     TT_FATAL(
-        !fp32_dest_acc_en,
-        "indexer_score requires fp32_dest_acc_en=false (bf16 DEST; the custom LLK is not validated for fp32 DEST)");
+        !fp32_dest_acc_en || attrs.has_fused_ring(),
+        "indexer_score supports fp32_dest_acc_en only on the fused-ring path (ring_indexer_score_dsa); the classic "
+        "path's 8-tile DEST batches need bf16 DEST");
     TT_FATAL(!dst_full_sync_en, "indexer_score requires dst_full_sync_en=false (the kernel is built half-sync)");
 
     // Placement/layout/same-device and the non-indexed k batch shape are hash-pinned (miss only); the
@@ -1125,7 +1128,7 @@ ttnn::Tensor launch_indexer_score(
     }
 
     // Default math_fidelity follows the matmul-input dtypes (both bfp8 -> LoFi, else HiFi2); a caller config
-    // overrides per field. fp32-dest acc / full-sync default off (the only modes the custom LLK is validated for).
+    // overrides per field. fp32-dest acc / full-sync default off (fp32 DEST is opt-in, fused-ring path only).
     const bool both_bfp8 = q.dtype() == DataType::BFLOAT8_B && k.dtype() == DataType::BFLOAT8_B;
     const auto resolved = ttnn::init_device_compute_kernel_config(
         q.device()->arch(),
