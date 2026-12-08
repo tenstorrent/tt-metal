@@ -1746,9 +1746,13 @@ void py_module(nb::module_& mod) {
 
             The rank is in the world communicator that the mesh's MetalEnv retained when the
             MetalEnv was constructed: the current world at that time. It is not a rank in a
-            per-mesh or compute-only communicator, which can number ranks differently.
-            Installing another current world afterwards does not change the answer. Throws in a
-            job split into sub-contexts (``TT_RUN_SUBCONTEXT_ID``).
+            per-mesh or compute-only communicator, which can number ranks differently. The
+            control plane records each chip's rank from the current world when it initializes,
+            which is after the MetalEnv is constructed (lazily, and again if the fabric config
+            changes). So callers must keep the same rank numbering in the current world from
+            constructing the MetalEnv until its first mesh is open. Installing another current
+            world after that does not change the answer. Throws in a job split into sub-contexts
+            (``TT_RUN_SUBCONTEXT_ID``).
 
             Experimental API; may change.
 
