@@ -178,8 +178,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<false /* is_fp32_dest_acc_en */, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, 4 /* num_faces */);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, 4 /* num_faces */);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_dest_init_<DstSync::SyncHalf, false>();
         PROFILER_SYNC();
     }

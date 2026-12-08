@@ -114,12 +114,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     static constexpr bool UNTILIZE  = false;
     const std::uint32_t DATUM_COUNT = 16 * 16 * params.num_faces;
-    const std::uint32_t tile_c_dim  = params.NARROW_TILE ? FACE_C_DIM : TILE_C_DIM;
 
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>>(
-        formats.pack_src, formats.pack_dst, DATUM_COUNT, FACE_R_DIM, tile_c_dim, params.num_faces, false /* partial_face */, params.NARROW_TILE);
+        formats.pack_src,
+        formats.pack_dst,
+        DATUM_COUNT,
+        ckernel::make_tensor_shape_from_legacy_narrow(ckernel::FACE_R_DIM, params.num_faces, params.NARROW_TILE),
+        false /* partial_face */);
     _llk_pack_init_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
-        formats.pack_dst, FACE_R_DIM, tile_c_dim, params.num_faces, false /* partial_face */, params.NARROW_TILE);
+        formats.pack_dst, ckernel::make_tensor_shape_from_legacy_narrow(ckernel::FACE_R_DIM, params.num_faces, params.NARROW_TILE), false /* partial_face */);
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>>(
         ckernel::make_tensor_shape_from_legacy_narrow(ckernel::FACE_R_DIM, params.num_faces, params.NARROW_TILE));
 

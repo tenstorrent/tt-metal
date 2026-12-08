@@ -250,6 +250,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 constexpr bool same_tile = L1_ACC_DST == PackL1AccDst::SameTile;
 
+// Tilize packs only 32x32 tiles. A constant face-column count lets the Blackhole Tilize pack init drop its
+// narrow-tile fallback check, as the constant tile width did before TensorShape.
+inline ckernel::TensorShape pack_tensor_shape(const std::uint32_t num_faces)
+{
+    if constexpr (tilize_en)
+    {
+        return ckernel::make_tensor_shape(FACE_R_DIM, ckernel::MAX_FACE_C_DIM, num_faces / ckernel::MAX_NUM_FACES_C_DIM, ckernel::MAX_NUM_FACES_C_DIM);
+    }
+    return ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
+}
+
 // The multi-tile pack MOP supports only full 4-face tiles (LLK_ASSERT in _llk_pack_mop_config_), the
 // Blackhole tilize MOP handles one tile per invocation, and same-tile mode writes one L1 address. All
 // three pack one tile per call instead.
@@ -331,15 +342,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_test_pack_mode_v<false /* untilize */, tilize_en>>(
-            formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * num_faces /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * num_faces /* tile_size */, pack_tensor_shape(num_faces));
         _llk_pack_init_with_src_wrapper_<llk_test_pack_mode_v<false /* untilize */, tilize_en>, false /* zero_output */>(
             formats.pack_src,
             formats.pack_dst,
-            FACE_R_DIM,
-            TILE_C_DIM,
-            num_faces,
+            pack_tensor_shape(num_faces),
             false /* partial_face */,
-            false /* narrow_tile */,
             pack_one_tile_per_call(num_faces) ? 1 : NUM_TILES_IN_BLOCK /* num_tiles */);
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_pack_reconfig_l1_acc_(L1_ACC);
