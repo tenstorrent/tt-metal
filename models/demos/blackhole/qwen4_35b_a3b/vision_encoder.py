@@ -74,7 +74,7 @@ class VisionEncoder(VisionTowerReference):
         return self._linear(out.transpose(0, 1).reshape(n, c.hidden_size), prefix + "proj")
 
     def encode(self, pixel_values: torch.Tensor, image_grid_thw) -> torch.Tensor:
-        """``pixel_values`` ``[N_patches, 1536]`` + ``image_grid_thw`` ``[n_images, 3]`` (the processor's outputs) -> bf16 features ``[N_patches / 4, 2048]`` in image order."""
+        """``pixel_values`` ``[N_patches, patch_dim]`` + ``image_grid_thw`` ``[n_images, 3]`` (the processor's outputs) -> bf16 features ``[N_patches / 4, 2048]`` in image order."""
         grid = torch.as_tensor(image_grid_thw, dtype=torch.int64).reshape(-1, 3)
         prev = torch.get_num_threads()
         torch.set_num_threads(self.threads)
