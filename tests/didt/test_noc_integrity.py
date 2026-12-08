@@ -200,13 +200,15 @@ def txn_signature(mask, run_mask, packet_size):
 
 
 def record_types(record):
-    """The transaction types a failing record names: its failing-types mask, else the type a barrier timed out on."""
+    """The transaction types a failing record names: its failing-types mask, else the type a barrier timed out on.
+    Only a done or timed-out record names any: a record not run, or one still holding the stale words of a kernel that
+    never started (STATUS_STALE in every word), has no words of the kernel's."""
     status, txn, txn_mask = record[0], record[8], record[9]
+    if status != STATUS_DONE and status not in STATUS_TIMEOUTS:
+        return 0
     if txn_mask & ALL_TXNS:
         return txn_mask & ALL_TXNS
-    if status == STATUS_DONE or status in STATUS_TIMEOUTS:
-        return 1 << (txn % NUM_TXNS)
-    return 0
+    return 1 << (txn % NUM_TXNS)
 
 
 def dst_kind(d):
