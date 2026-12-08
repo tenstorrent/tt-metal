@@ -27,6 +27,8 @@ CAP=${T1482_CAP:-6}
 NEWG=${T1482_NEWG:-not stated}
 SHA=$(head -c 40 $D/HEAD.sha); RUN=run1482.sh; TREE="tree b531da7f5201 of task 1449, colour key off"
 [ "$LABEL" != v1tl ] || { SHA=$(head -c 40 $D/LAND.sha); TREE="tree of the landing commit"; }
+# labels hffm*: one served 8-step HyperFlow clip on the landing commit (runhfw1482.sh; data under $R/hf; no post step)
+POST=1; case $LABEL in hffm*) SHA=$(head -c 40 $D/LAND.sha); RUN=runhfw1482.sh; R=$R/hf; POST=0; TREE="tree of the landing commit, HyperFlow as served" ;; esac
 LINK="[task #1482](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1482)"
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
@@ -124,7 +126,7 @@ while :; do
     ttp note "$LINK $N: blx04 job $CHAIN_JOB_ID ($LABEL) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)$why" >> $D/$N.log 2>&1 || true
   fi
   ttp progress report result --key "$N.$k" "blx04 job $CHAIN_JOB_ID ($LABEL) exit $CHAIN_JOB_EXIT: $(state)" >> $D/$N.log 2>&1 || true
-  if grep -q '^# READY1482' $D/post1482.sh 2>/dev/null; then
+  if [ $POST = 1 ] && grep -q '^# READY1482' $D/post1482.sh 2>/dev/null; then
     ( flock $D/post.lock $P/harness/bin/fasth3-cpu bash $D/post1482.sh $LABEL >> $D/$N.post.log 2>&1; echo "post after job $CHAIN_JOB_ID: rc $?" >> $D/$N.post.log ) < /dev/null > /dev/null 2>&1 &
     POSTS="$POSTS $!"
   fi
