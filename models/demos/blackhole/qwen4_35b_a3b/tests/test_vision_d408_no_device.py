@@ -38,7 +38,7 @@ def levers_restored(monkeypatch):
         "QWEN4_VISION_MATH_MAX_ROWS",
     ):
         monkeypatch.delenv(name, raising=False)
-    for name, value in (("ATTENTION", "flash"), ("RESIDUAL", "bf16"), ("MATH_ROWS", 256), ("MATH_MAX_ROWS", 4096)):
+    for name, value in (("ATTENTION", "flash"), ("RESIDUAL", "bf16"), ("MATH_ROWS", 256), ("MATH_MAX_ROWS", 2048)):
         monkeypatch.setattr(tower_module, name, value)  # restored after the test
 
 

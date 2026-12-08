@@ -50,7 +50,7 @@ EXACT_COMPUTE = ttnn.WormholeComputeKernelConfig(
 #   RESIDUAL "fp32": the residual stream (patch-embed add, the two adds per block) is carried in fp32; the LayerNorm outputs and every matmul operand stay BF16.
 ATTENTION = "flash"
 MATH_ROWS = 256
-MATH_MAX_ROWS = 4096
+MATH_MAX_ROWS = 2048  # the fp32 numeric-stable softmax over 4096 keys needs a static CB region ending at 1,212,352 B, past the decode L1 wall (872,448 B mock / 873,216 B silicon; 688,064 B at 2048 keys: D-408 stage-0 D3)
 RESIDUAL = "bf16"
 
 

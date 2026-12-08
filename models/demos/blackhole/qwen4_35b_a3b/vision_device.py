@@ -74,7 +74,7 @@ class DeviceVisionEncoder:
         if math_rows <= 0 or math_rows % 32:
             raise ValueError(f"QWEN4_VISION_MATH_ROWS must be a positive multiple of 32, got {math_rows}")
         tower_module.ATTENTION, tower_module.RESIDUAL, tower_module.MATH_ROWS = att, res, math_rows
-        tower_module.MATH_MAX_ROWS = int(os.environ.get("QWEN4_VISION_MATH_MAX_ROWS", "4096"))
+        tower_module.MATH_MAX_ROWS = int(os.environ.get("QWEN4_VISION_MATH_MAX_ROWS", "2048"))
         self.attention, self.residual = att, res
 
     @classmethod
