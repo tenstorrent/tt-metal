@@ -10,7 +10,6 @@
 What this does NOT prove: the kernels' numerics, the DRAM / L1 footprint, the time (V3_DEVICE_TOWER.md, the silicon cell).
 """
 
-
 import pytest
 import torch
 
@@ -131,7 +130,7 @@ def test_a_bucket_per_image_and_prewarm_runs_both_window_forms_of_every_bucket(d
     assert rec.windows[0] == [0, 80, 128]
 
 
-def test_load_uploads_the_weights_then_compiles_the_programs_and_reads_the_checkpoint_names(dev, monkeypatch):
+def test_load_uploads_the_weights_then_compiles_the_programs_and_reads_the_checkpoint_names(dev, monkeypatch, caplog):
     state = state_of(TINY)
     order = []
 
@@ -149,17 +148,27 @@ def test_load_uploads_the_weights_then_compiles_the_programs_and_reads_the_check
     monkeypatch.setattr(VD, "Qwen4Checkpoint", Ck)
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import persist_guard as pg
 
-    monkeypatch.setattr(pg, "dram_bytes", lambda mesh: 0)
-    monkeypatch.setattr(pg, "l1_small_bytes", lambda mesh: 0)
+    dram, l1s = iter([100, 1100, 1300]), iter([7, 7])  # before, after the weights, after the programs / before, after
+    monkeypatch.setattr(pg, "dram_bytes", lambda mesh: next(dram))
+    monkeypatch.setattr(pg, "l1_small_bytes", lambda mesh: next(l1s))
     mesh, _ = dev
     orig_load, orig_prewarm = tower_module.VisionTower.load, VD.DeviceVisionEncoder.prewarm
     monkeypatch.setattr(tower_module.VisionTower, "load", lambda self: order.append("weights") or orig_load(self))
     monkeypatch.setattr(VD.DeviceVisionEncoder, "prewarm", lambda self: order.append("programs") or orig_prewarm(self))
-    enc = VD.DeviceVisionEncoder.load(mesh, "snapshot", ladder=(64,), config=TINY)
+    with caplog.at_level("INFO", logger="vllm.qwen4.vision_device"):
+        enc = VD.DeviceVisionEncoder.load(mesh, "snapshot", ladder=(64,), config=TINY)
     assert order == ["weights", "programs"] and enc.ladder == (64,) and enc.tower.weights is not None
+    # audit F7: the V0 evidence line must FORMAT (loguru does not %-format; a stdlib logger does) and carry the measured bytes per bank
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "vllm.qwen4.vision_device"]
+    assert (
+        "weights +1000 B/bank" in line
+        and "programs +200 B/bank" in line
+        and "L1_SMALL +0 B/bank" in line
+        and "%" not in line
+    )
 
 
-def test_the_sdpa_chunk_lever_is_off_by_default_and_caps_the_chunk_when_set(dev, monkeypatch):
+def test_the_sdpa_chunk_lever_is_off_by_default_and_overrides_the_chunk_when_set(dev, monkeypatch):
     stock = tower_module.sdpa_chunk_size
     monkeypatch.delenv("QWEN4_VISION_SDPA_CHUNK", raising=False)
     encoder(dev, TINY, (64,))
@@ -168,3 +177,6 @@ def test_the_sdpa_chunk_lever_is_off_by_default_and_caps_the_chunk_when_set(dev,
     monkeypatch.setattr(tower_module, "sdpa_chunk_size", stock)  # restored by monkeypatch after the test
     encoder(dev, TINY, (64,))
     assert [tower_module.sdpa_chunk_size(r) for r in (4096, 2048, 192, 64)] == [128, 128, 64, 64]
+    assert [tower_module.sdpa_chunk_size(r) for r in (512, 1024)] == [128, 128] and stock(
+        512
+    ) == 64  # an override: it also raises the small buckets

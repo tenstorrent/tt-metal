@@ -13,11 +13,11 @@ attend only among themselves), its activations are transient.  Output = the host
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 
 import torch
-from loguru import logger
 
 from models.demos.blackhole.qwen4_35b_a3b.checkpoint import Qwen4Checkpoint
 from models.demos.blackhole.qwen4_35b_a3b.vision_encoder import CONFIG, PREFIX
@@ -25,12 +25,17 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import vision as tower_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.vision import VisionTower
 from models.demos.blackhole.qwen38_flash_next.ttnn.vision_residency import bucket_rows
 
+# stdlib logging, like the adapter (a child of the "vllm" tree: the EngineCore process shows its INFO lines); loguru would NOT %-format the V0 evidence line below (audit F7)
+logger = logging.getLogger("vllm.qwen4.vision_device")
+
 # Padded-row buckets: the served cap is longest_edge 4,194,304 px = 16,384 patches = 4,096 merged tokens (launch.MM_PROCESSOR_KWARGS); a larger image is refused (ValueError -> 4xx), it has no program.
 LADDER = (512, 1024, 2048, 4096, 8192, 16384)
 
 
 def _chunk_cap(cap: int):
-    """``sdpa_chunk_size`` with the q / k chunk capped (L1 lever: the stock chunk is 256 from 2048 rows; D-337: a 256 / 256 SDPA clashed with the decode persistent L1)."""
+    """``sdpa_chunk_size`` OVERRIDDEN by ``cap`` (halved until it divides the rows).  L1 lever, shipped ON by ``launch --vision-tower=device`` at 128 (fallback 64): the stock chunk is 64 below 2048 rows and 256 from 2048 rows, and a 256 / 256 windowed SDPA
+    (hd 96) has static CBs ending at 1,239,040 B, above the decode model's persistent L1 floor 873,216 B/bank (audit F1, the same failure as D-337): TT_THROW at the prewarm of bucket 2048.  Mock CB ends: 128 / 128 550,912 B, 64 / 64 305,152 B.
+    An override, not a cap: it also raises the 512 / 1024 buckets from the stock 64 to ``cap``."""
 
     def chunk(rows: int) -> int:
         c = cap

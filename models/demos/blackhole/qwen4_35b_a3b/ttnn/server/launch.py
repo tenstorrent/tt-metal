@@ -31,6 +31,7 @@ ADAPTER = (
 )
 VLM_ADAPTER = "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.vlm:Qwen4MTPForConditionalGeneration"  # the image entry (qwen4_vlm_b4): same adapter + SupportsMultiModal + the Qwen3-VL processor
 VISION_ROOT = "/home/ttuser/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920"  # HF snapshot dir: config + the shards that hold model.visual.* (host tower V2)
+VISION_DEVICE_SDPA_CHUNK = "128"  # V3 (device tower) q / k chunk of its windowed SDPA, exported with --vision-tower=device (audit F1; 64 is the fallback)
 MM_LIMITS = {"image": 1, "video": 0}  # D-326: one image per prompt, no video
 MM_PROCESSOR_KWARGS = {
     "size": {"longest_edge": 1048576, "shortest_edge": 65536}
@@ -113,6 +114,9 @@ def serve_env(
             raise ValueError(f"vision_tower is 'host' (V2, default) or 'device' (V3), got {vision_tower!r}")
         if vision_tower == "device":  # V3 flag: OFF by default, the launch lines of every other entry are unchanged
             env["QWEN4_VISION_TOWER"] = "device"
+            # V3 audit F1 (D-372): the tower's stock 256 / 256 windowed SDPA (rows >= 2048) has static CBs ending at 1,239,040 B, above the decode persistent L1 floor 873,216 B/bank (TT_THROW 'static circular buffers clash' at the prewarm of
+            # bucket 2048, i.e. at boot).  128 / 128 ends at 550,912 B, 64 / 64 at 305,152 B (mock P150, which reproduces the silicon CB numbers to the byte).  64 is the fallback if the V3 cell shows 128 too thin or numerically off.
+            env["QWEN4_VISION_SDPA_CHUNK"] = VISION_DEVICE_SDPA_CHUNK
     return env | levers.catalog_env(B, off=off, va=va)
 
 

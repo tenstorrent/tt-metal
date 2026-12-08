@@ -3,7 +3,7 @@
 """CPU, no device: the V3 flag (``QWEN4_VISION_TOWER=device`` / ``launch --vlm --vision-tower=device``) is OFF by default and touches nothing else.
 
 * the default image entry builds the HOST tower exactly as before (the device module is never imported); ``device`` builds the device tower from the plugin's mesh and hands ``encode`` + ``vision.build`` to the adapter;
-* the launch of every other entry is byte-identical; the device variant adds exactly one export.
+* the launch of every other entry is byte-identical; the device variant adds exactly two exports (the flag and the SDPA chunk lever that keeps the tower's windowed SDPA under the decode L1 floor, audit F1).
 Run from the repo root (serving venv or python_env, mock cluster, ``--confcutdir=.../tests``)."""
 
 import sys
@@ -69,22 +69,38 @@ def test_device_flag_builds_the_device_tower_from_the_plugin_mesh(monkeypatch):
     assert seen == [(mesh, "snap")] and v.encode(None, None) == "device features" and v.build is vision.build
 
 
-def test_the_device_launch_differs_from_the_host_launch_by_one_export_and_everything_else_is_unchanged():
+DEVICE_EXPORTS = {"QWEN4_VISION_TOWER": "device", "QWEN4_VISION_SDPA_CHUNK": "128"}
+
+
+def test_the_device_launch_differs_from_the_host_launch_by_two_exports_and_everything_else_is_unchanged():
     base, host, dev = (
         launch.serve_env(4),
         launch.serve_env(4, vlm=True),
         launch.serve_env(4, vlm=True, vision_tower="device"),
     )
     assert launch.serve_env(4, vlm=True, vision_tower="host") == host and "QWEN4_VISION_TOWER" not in host
-    assert {k for k in dev if dev[k] != host.get(k)} == {"QWEN4_VISION_TOWER"} and dev["QWEN4_VISION_TOWER"] == "device"
+    assert {k for k in dev if dev[k] != host.get(k)} == set(DEVICE_EXPORTS) and {
+        k: dev[k] for k in DEVICE_EXPORTS
+    } == DEVICE_EXPORTS
+    assert "QWEN4_VISION_SDPA_CHUNK" not in host and launch.VISION_DEVICE_SDPA_CHUNK == "128"
     assert launch.serve_env(4, vision_tower="device") == base  # only the image entry has a tower
     assert levers.check_levers(4, dev) == []
     lines = launch.shell_lines(4, vlm=True, vision_tower="device")
-    assert "export QWEN4_VISION_TOWER=device" in lines and lines[-1] == launch.shell_lines(4, vlm=True)[-1]
-    assert [x for x in lines if x != "export QWEN4_VISION_TOWER=device"] == launch.shell_lines(4, vlm=True)
+    mine = {f"export {k}={v}" for k, v in DEVICE_EXPORTS.items()}
+    assert mine <= set(lines) and lines[-1] == launch.shell_lines(4, vlm=True)[-1]
+    assert [x for x in lines if x not in mine] == launch.shell_lines(4, vlm=True)
     assert launch.shell_lines(4) == launch.shell_lines(4, vision_tower="host")
 
 
 def test_a_wrong_tower_name_is_refused(expect_error):
     with expect_error(ValueError, match="'host' .* or 'device'"):
         launch.serve_env(4, vlm=True, vision_tower="gpu")
+
+
+def test_the_shipped_device_chunk_keeps_the_tower_sdpa_under_the_decode_l1_floor():
+    """Audit F1: windowed SDPA (hd 96) static-CB end per q / k chunk, measured on the mock P150 (it reproduces the silicon CB numbers to the byte), against the decode persistent L1 floor (mock 872,448; silicon 873,216 B/bank).
+    The stock 256 / 256 (rows >= 2048) ends at 1,239,040 B and TT_THROWs at the prewarm of bucket 2048, i.e. at boot."""
+    floor = 872_448
+    ends = {"64": 305_152, "128": 550_912, "256": 1_239_040}
+    assert ends[launch.serve_env(4, vlm=True, vision_tower="device")["QWEN4_VISION_SDPA_CHUNK"]] < floor <= ends["256"]
+    assert ends["64"] < ends["128"] < floor  # 64 is the documented fallback
