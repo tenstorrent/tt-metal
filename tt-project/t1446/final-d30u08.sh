@@ -24,12 +24,22 @@ if [ ! -e "$D/final-d30u08.noted" ]; then
 fi
 python3 -I - "$TTP_RESULT" "$T/final-d30u08.json" "$D/clean-d30u08.done" << 'PY'
 import json, os, re, sys
+from datetime import datetime
 
 res, tpl, done = sys.argv[1:4]
 r = json.load(open(tpl, encoding="utf-8"))
 line = " ".join(open(done, encoding="utf-8", errors="replace").read().split())[:400]
 m = re.match(r"(\d\d:\d\d [A-Z]{2,4} \d\d-\d\d): ", line)
 when = m.group(1) if m else "the time in " + done
+try:  # the marker's stamp is Pacific time; the user reads the project's home zone (America/Toronto)
+    from zoneinfo import ZoneInfo
+
+    home = datetime.fromtimestamp(os.path.getmtime(done), ZoneInfo("America/Toronto")).strftime("%H:%M %Z %m-%d")
+    if m and re.fullmatch(r"\d\d:\d\d E[SD]T \d\d-\d\d", home):
+        line = home + line[len(m.group(1)):]
+        when = home
+except Exception:
+    pass
 box = (
     f"- yyz2-d30u08: our idle folder there was removed at {when}, once the box answered again, Quad's row for it "
     "was free and no tray soak ran on it. The ledger entry is closed and Quad is told. Nothing of this task is left "
