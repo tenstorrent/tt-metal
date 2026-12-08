@@ -218,3 +218,26 @@ After landing (task 1457): the lean lane's 6 notes of `runs/5353/ponytail.json` 
   stand-in ttp; 26 cases pass).
 - If a model run is woken (a script exited 3): read its line in the run's log, do by hand only what the
   script would have done, never push, never start a review round.
+
+## Task 1456, state at 22:35 PST 12-07 (run 5487): land branch fast-forwarded to task 1463's final head; one wait left — read this first
+
+- Task 1463 is `done` (probe passed 22:22 PST). Its final head: branch `t1463-land`, commit
+  ddc859a8060ce242068819d82414155ab47a401f = 10155687b2b4 + 2c39be07ba8e (host float64 two-time mix)
+  + 5335e68f5e7e (adopt's way back, tests) + ddc859a8060c (release() clears the saved time-embedder states).
+- Done in this run: `tt-project/t1456/ff1456.sh` run by hand (the daemon did not run it because the spec had
+  changed): local `ttp/t1456-flash-land` (worktree `tt-project/worktrees/t1456-land`) moved from 10155687b2b4
+  to ddc859a8060c by fast-forward. Size on origin/ltx-rt 9ef37adb150f: 879 added, 29 deleted, 7 files.
+  No code edit, no device job, no push, no review round.
+- 19:45 PST update: both wait scripts are committed in the project root (d82c6ecf3b17), no `.tmp` file is
+  left beside them, `tp-commit --check` lists none of this task's paths.
+- What task 1463's hand-off says of the two findings of review round 1 (its record, run 5482): row Y holds
+  on the host mix (0.00 / +0.02 / +0.45 grey levels against the author's clip, last frame 34.15 dB); swap W1
+  and Flash after the way back bit-identical on the final head (blx04 job 984); W2 by state only on
+  5335e68f5e7e (job 767); the device test case was cut at the 600 s limit while compiling (job 777);
+  latent PCC 0.98867 against 0.99. The last three are the gaps settled area sa3 accepts and tells with
+  the push. `ttp checks` on ddc859a8060c had not passed at its hand-off (parked by the host-load guard):
+  re-review task 1457 runs the push checks with its push.
+- NEXT (model-free): once `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py` is on
+  origin/ltx-rt, the daemon runs `tt-project/t1456/landed1456.sh` (done hand-off, no_push, the landing
+  commit; `ttp task FastH3 superseded 1456 <sha> --ref origin/ltx-rt` or its follow-up).
+  If a model run is woken instead: do by hand only what that script does; never push, never review.
