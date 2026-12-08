@@ -1483,6 +1483,8 @@ PERF_TEST_SCHEMAS = {
             "perf_pack_dest_bank": "perf_pack_l1_acc",
             "perf_pack_l1_acc": "perf_pack_l1_acc",
         },
+        # A baseline without the column ran the loop as PackReconfig.No, so the perf gate matches it there.
+        "column_defaults": {"pack_reconfig": "PackReconfig.No"},
     },
     "perf_pack_rows": {
         "version": 1,
@@ -1551,6 +1553,8 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_pack": "perf_pack"},
+        # A baseline without the column ran the loop as PackReconfig.No, so the perf gate matches it there.
+        "column_defaults": {"pack_reconfig": "PackReconfig.No"},
     },
     "perf_pack_tiny_tile_block": {
         "version": 1,
