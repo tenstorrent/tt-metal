@@ -99,7 +99,7 @@ template <
     bool acc_to_dest = false>
 inline void llk_math_eltwise_unary_datacopy_init(const std::uint32_t operand) {
     if constexpr (unpack_to_dest) {
-        if (operand_fits_unpack_to_dest(get_operand_id(operand))) {
+        if (operand_fits_unpack_to_dest<(src_b_bcast_type != BroadcastType::NONE)>(get_operand_id(operand))) {
             llk_math_eltwise_unary_datacopy_init_route<
                 type,
                 EN_32BIT_DEST,
@@ -170,7 +170,7 @@ template <
     bool unpack_to_dest = false>
 inline void llk_math_eltwise_unary_datacopy(const std::uint32_t dst_index, const std::uint32_t operand) {
     if constexpr (unpack_to_dest) {
-        if (operand_fits_unpack_to_dest(get_operand_id(operand))) {
+        if (operand_fits_unpack_to_dest<(src_b_bcast_type != BroadcastType::NONE)>(get_operand_id(operand))) {
             llk_math_eltwise_unary_datacopy_route<type, EN_32BIT_DEST, src_b_bcast_type, true>(dst_index, operand);
             return;
         }
@@ -227,7 +227,7 @@ template <
 inline void llk_math_eltwise_unary_datacopy_block(
     const std::uint32_t start_dst_index, const std::uint32_t ntiles, const std::uint32_t operand) {
     if constexpr (unpack_to_dest) {
-        if (operand_fits_unpack_to_dest(get_operand_id(operand))) {
+        if (operand_fits_unpack_to_dest<(src_b_bcast_type != BroadcastType::NONE)>(get_operand_id(operand))) {
             llk_math_eltwise_unary_datacopy_block_route<type, EN_32BIT_DEST, src_b_bcast_type, true>(
                 start_dst_index, ntiles, operand);
             return;

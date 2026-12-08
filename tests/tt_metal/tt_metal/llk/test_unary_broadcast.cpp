@@ -8,6 +8,7 @@
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <cstring>
 #include <tt-metalium/data_formats/bfloat8.hpp>
 #include <cmath>
 #include <functional>
@@ -43,6 +44,8 @@
 #include "tt_metal/test_utils/df/float32.hpp"
 #include "tt_metal/test_utils/packing.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
+#include "tt_metal/test_utils/int8.hpp"
+#include "tt_metal/test_utils/uint8.hpp"
 #include <tt-umd/types/arch.hpp>
 #include "single_core_compute_runners.hpp"
 #include "tt_metal/test_utils/bfloat_utils.hpp"
@@ -202,8 +205,10 @@ bool check_is_close(
     std::vector<std::uint32_t>& device_res,
     tt::DataFormat T_out,
     std::string_view result_label) {
-    if (T_out == tt::DataFormat::Float32 || T_out == tt::DataFormat::Int32) {
-        // 32-bit formats: the broadcast is a datum copy, so the packed words must match bit-exactly.
+    if (T_out == tt::DataFormat::Float32 || T_out == tt::DataFormat::Int32 || T_out == tt::DataFormat::Int8 ||
+        T_out == tt::DataFormat::UInt8) {
+        // 32-bit and 8-bit integer formats: the broadcast is a datum copy, so the packed words must match bit-exactly.
+        const size_t words_per_tile = tt::tile_size(T_out) / sizeof(std::uint32_t);
         if (packed_golden.size() != device_res.size()) {
             TT_THROW("{} mismatch: size golden={} device={}", result_label, packed_golden.size(), device_res.size());
         }
@@ -215,11 +220,11 @@ bool check_is_close(
                 num_mismatches += (packed_golden[k] != device_res[k]) ? 1 : 0;
             }
             TT_THROW(
-                "{} mismatch: first at index {} (tile {}, datum {}) golden=0x{:08x} device=0x{:08x}, {} words differ",
+                "{} mismatch: first at index {} (tile {}, word {}) golden=0x{:08x} device=0x{:08x}, {} words differ",
                 result_label,
                 i,
-                i / 1024,
-                i % 1024,
+                i / words_per_tile,
+                i % words_per_tile,
                 *it.first,
                 *it.second,
                 num_mismatches);
@@ -531,6 +536,24 @@ void get_packed_tilized_input_output_pair(
         packed_tilized_input = ::unit_tests::compute::gold_standard_tilize(input, config);
         std::vector<std::uint32_t> bcast = get_broadcasted_vec(input, {num_tiles, tile_width, tile_height}, bcast_dim);
         packed_tilized_output = ::unit_tests::compute::gold_standard_tilize(bcast, config);
+    } else if (in_t == tt::DataFormat::Int8 || in_t == tt::DataFormat::UInt8) {
+        // 8-bit integers round-trip losslessly through a 32-bit DEST, so the golden is the byte broadcast (bit-exact).
+        TT_FATAL(out_t == in_t, "8-bit unary broadcast expects in_t == out_t, got {} -> {}", in_t, out_t);
+        constexpr int seed = 42;
+        const std::size_t num_bytes = num_tiles * num_single_tile_elem;
+        const std::vector<std::uint32_t> input = (in_t == tt::DataFormat::Int8)
+                                                     ? tt::test_utils::create_random_vector_of_int8(num_bytes, seed)
+                                                     : tt::test_utils::create_random_vector_of_uint8(num_bytes, seed);
+        std::vector<std::uint8_t> input_bytes(num_bytes);
+        std::memcpy(input_bytes.data(), input.data(), num_bytes);
+        std::vector<std::uint8_t> bcast_bytes =
+            get_broadcasted_vec(input_bytes, {num_tiles, tile_width, tile_height}, bcast_dim);
+        std::vector<std::uint32_t> bcast(input.size());
+        std::memcpy(bcast.data(), bcast_bytes.data(), num_bytes);
+        ::unit_tests::compute::GoldenConfig config = {
+            .num_tiles_r_dim = static_cast<int>(num_tiles), .num_tiles_c_dim = 1, .datum_bytes = 1};
+        packed_tilized_input = ::unit_tests::compute::gold_standard_tilize(input, config);
+        packed_tilized_output = ::unit_tests::compute::gold_standard_tilize(bcast, config);
     }
 }
 
@@ -692,7 +715,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeUnaryBroadcastQuasarDf
     }
 }
 
-// Broadcast from DEST (UnpackToDestEn): 32-bit operands on a 32-bit DEST, Float16_b on a 16-bit DEST
+// Broadcast from DEST (UnpackToDestEn): 32-bit operands on a 32-bit DEST, Float16_b on a 16-bit DEST. Int8 / UInt8 on
+// a 32-bit DEST do not fit and must still broadcast from SrcB under UnpackToDestEn.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeUnaryBroadcastQuasarDfbToDest) {
     constexpr BroadcastDim k_quasar_dims[] = {BroadcastDim::ROW, BroadcastDim::COL, BroadcastDim::SCALAR};
     struct SectionShape {
@@ -705,7 +729,11 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeUnaryBroadcastQuasarDf
         bool fp32_dest_acc_en;
     };
     constexpr Operand k_operands[] = {
-        {tt::DataFormat::Float32, true}, {tt::DataFormat::Int32, true}, {tt::DataFormat::Float16_b, false}};
+        {tt::DataFormat::Float32, true},
+        {tt::DataFormat::Int32, true},
+        {tt::DataFormat::Float16_b, false},
+        {tt::DataFormat::Int8, true},
+        {tt::DataFormat::UInt8, true}};
     for (const SectionShape& shape : k_section_shapes) {
         for (BroadcastDim bcast_dim : k_quasar_dims) {
             for (const Operand& operand : k_operands) {

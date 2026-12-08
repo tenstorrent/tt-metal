@@ -146,7 +146,7 @@ inline void llk_unpack_A_init(
     const std::uint32_t within_face_16x16_transpose,
     const std::uint32_t operand) {
     if constexpr (unpack_to_dest) {
-        if (operand_fits_unpack_to_dest(get_operand_id(operand))) {
+        if (operand_fits_unpack_to_dest<(BType != BroadcastType::NONE)>(get_operand_id(operand))) {
             llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, true>(
                 transpose_of_faces, within_face_16x16_transpose, operand);
             return;
@@ -241,7 +241,7 @@ template <
 inline void llk_unpack_A(
     const std::uint32_t operand, const std::uint32_t tile_index, const std::uint32_t dst_tile_index = 0) {
     if constexpr (unpack_to_dest) {
-        if (operand_fits_unpack_to_dest(get_operand_id(operand))) {
+        if (operand_fits_unpack_to_dest<(BType != BroadcastType::NONE)>(get_operand_id(operand))) {
             llk_unpack_A_route<BType, acc_to_dest, binary_reuse_dest, true>(operand, tile_index, dst_tile_index);
             return;
         }
@@ -350,7 +350,7 @@ inline void llk_unpack_A_block(
     const std::uint32_t ntiles,
     const std::uint32_t start_dst_tile_index = 0) {
     if constexpr (unpack_to_dest) {
-        if (operand_fits_unpack_to_dest(get_operand_id(operand))) {
+        if (operand_fits_unpack_to_dest<(BType != BroadcastType::NONE)>(get_operand_id(operand))) {
             llk_unpack_A_block_route<BType, acc_to_dest, binary_reuse_dest, true>(
                 operand, start_tile_index, ntiles, start_dst_tile_index);
             return;
