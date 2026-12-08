@@ -53,7 +53,8 @@ bool bias_is_single_row(const std::optional<Tensor>& bias_tensor) {
 }  // namespace
 
 L1ResidentGridPlan plan_l1_resident_grid(
-    uint32_t total_m_tiles,
+    uint32_t total_batches,
+    uint32_t m_tiles,
     uint32_t k_tiles,
     uint32_t n_tiles,
     uint32_t num_slices_a,
@@ -63,6 +64,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
     bool bias_is_single_row_flag,
     bool has_gelu,
     bool has_residual,
+    bool per_batch_partition,
     uint32_t num_cores) {
     L1ResidentGridPlan best{};
     best.feasible = false;
@@ -72,6 +74,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
     constexpr uint64_t kBf16TileBytes = 2048;
     constexpr uint64_t kBfp8TileBytes = 1088;
 
+    const uint32_t total_m_tiles = total_batches * m_tiles;
     const uint32_t max_col_groups = std::min(n_tiles, num_cores);
     double best_score = std::numeric_limits<double>::infinity();
 
@@ -81,10 +84,28 @@ L1ResidentGridPlan plan_l1_resident_grid(
             continue;
         }
 
-        const uint32_t row_groups = std::min(total_m_tiles, max_row_groups);
+        uint32_t row_groups = 0;
+        uint32_t max_rows_per_core = 0;
+        if (per_batch_partition) {
+            // Each row-group owns rows from a single batch so B and bias remain pinned in L1 for the whole op.
+            if (max_row_groups < total_batches) {
+                continue;
+            }
+            const uint32_t base_rg_per_batch = max_row_groups / total_batches;
+            const uint32_t extra_rg = max_row_groups % total_batches;
+            for (uint32_t b = 0; b < total_batches; ++b) {
+                const uint32_t rg_b = std::min(m_tiles, base_rg_per_batch + (b < extra_rg ? 1u : 0u));
+                row_groups += rg_b;
+            }
+            const uint32_t min_rg_per_batch = std::min(m_tiles, base_rg_per_batch);
+            max_rows_per_core = tt::div_up(m_tiles, min_rg_per_batch);
+        } else {
+            row_groups = std::min(total_m_tiles, max_row_groups);
+            max_rows_per_core = tt::div_up(total_m_tiles, row_groups);
+        }
+
         const uint32_t max_cols_per_core = tt::div_up(n_tiles, col_groups);
         const uint32_t min_cols_per_core = n_tiles / col_groups;
-        const uint32_t max_rows_per_core = tt::div_up(total_m_tiles, row_groups);
 
         const bool use_ksplit =
             (col_groups >= 2 && col_groups <= 4 && (k_tiles % col_groups) == 0 && k_tiles >= col_groups &&
@@ -177,6 +198,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
             best.use_ksplit = use_ksplit;
             best.use_pack_gelu_overlap = use_linovl;
             best.overlap_chunk_cols = overlap_chunk_cols;
+            best.per_batch_partition = per_batch_partition;
             best.l1_bytes = l1_bytes;
             best_score = score;
         }
@@ -191,8 +213,7 @@ OzakiMatmulDeviceOperation::program_factory_t OzakiMatmulDeviceOperation::select
     const auto& weight = tensor_args.weight_sliced_tensor;
     const auto batch_info = compute_broadcast_batch_info(input.logical_shape(), weight.logical_shape());
 
-    if (!operation_attributes.transpose_a && batch_info.b_batches == 1 &&
-        !bias_has_batch_dims(tensor_args.bias_tensor)) {
+    if (!operation_attributes.transpose_a) {
         const uint32_t M = input.logical_shape()[-2];
         const uint32_t K = input.logical_shape()[-1];
         const uint32_t N = weight.logical_shape()[-1];
@@ -200,7 +221,9 @@ OzakiMatmulDeviceOperation::program_factory_t OzakiMatmulDeviceOperation::select
         const uint32_t m_tiles = tt::div_up(M, TILE_HEIGHT);
         const uint32_t k_tiles = tt::div_up(K, TILE_WIDTH);
         const uint32_t n_tiles = tt::div_up(N, TILE_WIDTH);
-        const uint32_t total_m_tiles = batch_info.total_batches * m_tiles;
+        const bool per_batch_partition =
+            (batch_info.b_batches > 1) || bias_has_batch_dims(tensor_args.bias_tensor) ||
+            (batch_info.a_batches != batch_info.total_batches);
 
         const auto pairs = make_ozaki_pairs(
             operation_attributes.num_slices_a,
@@ -210,7 +233,8 @@ OzakiMatmulDeviceOperation::program_factory_t OzakiMatmulDeviceOperation::select
             kDefaultBitsB);
 
         const auto plan = plan_l1_resident_grid(
-            total_m_tiles,
+            batch_info.total_batches,
+            m_tiles,
             k_tiles,
             n_tiles,
             operation_attributes.num_slices_a,
@@ -220,6 +244,7 @@ OzakiMatmulDeviceOperation::program_factory_t OzakiMatmulDeviceOperation::select
             bias_is_single_row(tensor_args.bias_tensor),
             operation_attributes.activation == OzakiActivation::GELU,
             tensor_args.residual_tensor.has_value(),
+            per_batch_partition,
             static_cast<uint32_t>(operation_attributes.worker_core_grid.num_cores()));
 
         if (plan.feasible) {

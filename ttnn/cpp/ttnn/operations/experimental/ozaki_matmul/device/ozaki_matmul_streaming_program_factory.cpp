@@ -40,7 +40,7 @@ constexpr uint64_t kL1SafetyMarginBytes = 65'536ULL;
 
 constexpr std::array<uint32_t, 3> kWaveMultipliers = {2u, 3u, 4u};
 constexpr std::array<uint32_t, 11> kTargetMBlockTiles = {32u, 24u, 20u, 16u, 12u, 10u, 8u, 6u, 4u, 2u, 1u};
-constexpr std::array<uint32_t, 8> kCandidateKBlockTiles = {16u, 12u, 8u, 6u, 4u, 3u, 2u, 1u};
+constexpr std::array<uint32_t, 10> kCandidateKBlockTiles = {32u, 24u, 16u, 12u, 8u, 6u, 4u, 3u, 2u, 1u};
 
 // Roofline cost-model constants for Blackhole (1.35 GHz clock, ~380 GB/s sustained DRAM).
 constexpr double kClockGhz = 1.35;
@@ -65,6 +65,7 @@ struct StreamingGridPlan {
     uint32_t k_splits = 1;
     bool needs_k_accumulation = false;
     bool use_direct_l1_acc = false;
+    bool use_dual_noc_a = false;
 };
 
 StreamingGridPlan plan_streaming_grid(
@@ -159,55 +160,76 @@ StreamingGridPlan plan_streaming_grid(
                 const uint32_t k_tiles_per_split = tt::div_up(k_tiles, k_splits);
 
                 // Pick the largest k_block_tiles that fits within the L1 budget.
+                // When A dominates DRAM read bytes (input_bytes > 2 * weight_bytes) and m_block_tiles >= 2,
+                // split A reads 50/50 across reader (NOC0) and writer (NOC1) via a second input CB (`cb_input_a_alt`).
+                const double cand_weight_bytes =
+                    double(total_batches) * double(m_blocks) * double(num_slices_b) * double(k_tiles) *
+                    double(n_tiles) * double(bf16_tile_bytes);
+                const double cand_input_bytes =
+                    double(total_batches) * double(n_blocks) * double(m_tiles) * double(k_tiles) *
+                    double(fp32_tile_bytes);
+                const bool want_dual_noc_a = (m_block_tiles >= 2u) && (cand_input_bytes > 2.0 * cand_weight_bytes);
+
                 uint32_t best_k_block_tiles = 0;
                 bool best_needs_k_accumulation = false;
                 bool best_use_direct_l1_acc = false;
+                bool best_use_dual_noc_a = false;
 
-                for (uint32_t k_block_cand : kCandidateKBlockTiles) {
-                    const uint32_t k_block_tiles = std::min(k_block_cand, k_tiles_per_split);
-                    const bool needs_k_accumulation = use_split_k || (k_tiles > k_block_tiles);
-
-                    // Without K-accumulation, fused epilogues use DEST[4..7] for bias/residual so n_block_tiles <= 4.
-                    if (!needs_k_accumulation && has_epilogue && n_block_tiles > kMaxEpilogueDestColTiles) {
-                        continue;
-                    }
-                    const bool use_direct_l1_acc = (needs_k_accumulation && !has_epilogue);
-
-                    uint64_t l1_bytes = 0;
-                    l1_bytes += 2ULL * k_block_tiles * fp32_tile_bytes;                                // cb_a
-                    l1_bytes += 2ULL * num_slices_b * k_block_tiles * n_block_tiles * bf16_tile_bytes; // cb_w
-                    l1_bytes += uint64_t(num_slices_a) * k_block_tiles * bfp8_tile_bytes;              // cb_s
-                    l1_bytes += uint64_t(kQuantizeTmpPages) * bfp8_tile_bytes;                         // cb_q
-
-                    if (use_direct_l1_acc) {
-                        l1_bytes += uint64_t(m_block_tiles) * n_block_tiles * fp32_tile_bytes;         // cb_o (L1-acc)
-                    } else {
-                        l1_bytes += 2ULL * n_block_tiles * fp32_tile_bytes;                            // cb_o (row DB)
-                        if (needs_k_accumulation) {
-                            l1_bytes += uint64_t(m_block_tiles) * n_block_tiles * fp32_tile_bytes;     // cb_acc
+                for (int dual_pass = want_dual_noc_a ? 1 : 0; dual_pass >= 0 && best_k_block_tiles == 0; --dual_pass) {
+                    const bool try_dual_noc_a = (dual_pass == 1);
+                    for (uint32_t k_block_cand : kCandidateKBlockTiles) {
+                        const uint32_t k_block_tiles = std::min(k_block_cand, k_tiles_per_split);
+                        const bool needs_k_accumulation = use_split_k || (k_tiles > k_block_tiles);
+                        if (try_dual_noc_a && (!needs_k_accumulation || k_block_tiles < 8u)) {
+                            continue;
                         }
-                    }
 
-                    if (use_split_k) {
-                        l1_bytes += 2ULL * n_block_tiles * fp32_tile_bytes;                            // cb_splitk_recv
-                    }
-
-                    if (has_bias) {
-                        l1_bytes += uint64_t(n_block_tiles) * fp32_tile_bytes;                         // cb_b_raw
-                        if (bias_is_single_row) {
-                            l1_bytes += uint64_t(n_block_tiles) * fp32_tile_bytes;                     // cb_b_bcast
+                        // Without K-accumulation, fused epilogues use DEST[4..7] for bias/residual so n_block_tiles <= 4.
+                        if (!needs_k_accumulation && has_epilogue && n_block_tiles > kMaxEpilogueDestColTiles) {
+                            continue;
                         }
-                    }
+                        const bool use_direct_l1_acc = (needs_k_accumulation && !has_epilogue);
 
-                    if (has_residual) {
-                        l1_bytes += 2ULL * n_block_tiles * fp32_tile_bytes;                            // cb_re
-                    }
+                        uint64_t l1_bytes = 0;
+                        l1_bytes += 2ULL * k_block_tiles * fp32_tile_bytes;                                // cb_a
+                        if (try_dual_noc_a) {
+                            l1_bytes += 2ULL * k_block_tiles * fp32_tile_bytes;                            // cb_a_alt
+                        }
+                        l1_bytes += 2ULL * num_slices_b * k_block_tiles * n_block_tiles * bf16_tile_bytes; // cb_w
+                        l1_bytes += uint64_t(num_slices_a) * k_block_tiles * bfp8_tile_bytes;              // cb_s
+                        l1_bytes += uint64_t(kQuantizeTmpPages) * bfp8_tile_bytes;                         // cb_q
 
-                    if (l1_bytes <= l1_budget_bytes) {
-                        best_k_block_tiles = k_block_tiles;
-                        best_needs_k_accumulation = needs_k_accumulation;
-                        best_use_direct_l1_acc = use_direct_l1_acc;
-                        break;
+                        if (use_direct_l1_acc) {
+                            l1_bytes += uint64_t(m_block_tiles) * n_block_tiles * fp32_tile_bytes;         // cb_o (L1-acc)
+                        } else {
+                            l1_bytes += 2ULL * n_block_tiles * fp32_tile_bytes;                            // cb_o (row DB)
+                            if (needs_k_accumulation) {
+                                l1_bytes += uint64_t(m_block_tiles) * n_block_tiles * fp32_tile_bytes;     // cb_acc
+                            }
+                        }
+
+                        if (use_split_k) {
+                            l1_bytes += 2ULL * n_block_tiles * fp32_tile_bytes;                            // cb_splitk_recv
+                        }
+
+                        if (has_bias) {
+                            l1_bytes += uint64_t(n_block_tiles) * fp32_tile_bytes;                         // cb_b_raw
+                            if (bias_is_single_row) {
+                                l1_bytes += uint64_t(n_block_tiles) * fp32_tile_bytes;                     // cb_b_bcast
+                            }
+                        }
+
+                        if (has_residual) {
+                            l1_bytes += 2ULL * n_block_tiles * fp32_tile_bytes;                            // cb_re
+                        }
+
+                        if (l1_bytes <= l1_budget_bytes) {
+                            best_k_block_tiles = k_block_tiles;
+                            best_needs_k_accumulation = needs_k_accumulation;
+                            best_use_direct_l1_acc = use_direct_l1_acc;
+                            best_use_dual_noc_a = try_dual_noc_a;
+                            break;
+                        }
                     }
                 }
 
@@ -253,6 +275,7 @@ StreamingGridPlan plan_streaming_grid(
                     best.k_splits = k_splits;
                     best.needs_k_accumulation = best_needs_k_accumulation;
                     best.use_direct_l1_acc = best_use_direct_l1_acc;
+                    best.use_dual_noc_a = best_use_dual_noc_a;
                     best_score = score;
                 }
             }
@@ -340,6 +363,7 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     const bool use_split_k = (k_splits >= 2u);
     const bool needs_k_accumulation = plan.needs_k_accumulation;
     const bool use_direct_l1_acc = plan.use_direct_l1_acc;
+    const bool use_dual_noc_a = plan.use_dual_noc_a;
 
     const uint32_t total_blocks = batch_info.total_batches * m_blocks * n_blocks;
     const uint32_t num_groups = std::min(max_cores / k_splits, total_blocks);
@@ -365,6 +389,9 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     };
 
     make_cb(0, 2 * k_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+    if (use_dual_noc_a) {
+        make_cb(13, 2 * k_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);  // cb_input_a_alt (NOC0)
+    }
     make_cb(1, 2 * num_slices_b * k_block_tiles * n_block_tiles, bf16_tile_bytes, tt::DataFormat::Float16_b);
     make_cb(2, num_slices_a * k_block_tiles, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
     make_cb(12, kQuantizeTmpPages, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
@@ -407,11 +434,13 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         {"DIRECT_L1_ACC", flag_str(use_direct_l1_acc)},
         {"TRANSPOSE_A", flag_str(transpose_a)},
         {"SPLIT_K", flag_str(use_split_k)},
+        {"DUAL_NOC_A", flag_str(use_dual_noc_a)},
     };
 
     const auto& out_batch_dims = batch_info.out_dims;
 
-    // Reader kernel (NCRISC / NOC0): streams B weight slices continuously into double-buffered cb_w.
+    // Reader kernel (NCRISC / NOC0): streams B weight slices continuously into double-buffered cb_w
+    // (and odd rows of A into cb_input_a_alt when DUAL_NOC_A == 1).
     std::vector<uint32_t> reader_compile_args = {
         m_tiles,
         k_tiles,
@@ -431,8 +460,15 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         batch_info.b_strides[2],
         batch_info.b_strides[3],
         k_splits,
+        batch_info.a_strides[0],
+        batch_info.a_strides[1],
+        batch_info.a_strides[2],
+        batch_info.a_strides[3],
     };
     TensorAccessorArgs(*weight.buffer()).append_to(reader_compile_args);
+    if (use_dual_noc_a) {
+        TensorAccessorArgs(*input.buffer()).append_to(reader_compile_args);
+    }
 
     auto reader_kernel_id = CreateKernel(
         program,
@@ -508,6 +544,9 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     unpack_to_dest_mode[4] = UnpackToDestMode::UnpackToDestFp32;
     unpack_to_dest_mode[10] = UnpackToDestMode::UnpackToDestFp32;
     unpack_to_dest_mode[14] = UnpackToDestMode::UnpackToDestFp32;
+    if (use_dual_noc_a) {
+        unpack_to_dest_mode[13] = UnpackToDestMode::UnpackToDestFp32;
+    }
     if (use_split_k) {
         unpack_to_dest_mode[15] = UnpackToDestMode::UnpackToDestFp32;
     }
@@ -545,7 +584,8 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         for (uint32_t split_idx = 0; split_idx < k_splits; ++split_idx) {
             const auto& core = active_cores[group_core_base + split_idx];
 
-            SetRuntimeArgs(program, reader_kernel_id, core, {weight_addr, block_cursor, group_blocks, split_idx});
+            SetRuntimeArgs(
+                program, reader_kernel_id, core, {weight_addr, block_cursor, group_blocks, split_idx, input_addr});
             SetRuntimeArgs(program, compute_kernel_id, core, {block_cursor, group_blocks, split_idx});
 
             std::vector<uint32_t> writer_rt_args = {
@@ -605,7 +645,9 @@ void OzakiMatmulStreamingProgramFactory::override_runtime_arguments(
     auto& writer_args_by_core = GetRuntimeArgs(program, shared.writer_kernel_id);
 
     for (const auto& core : shared.active_cores) {
-        reader_args_by_core[core.x][core.y][0] = weight_addr;
+        auto& core_reader_args = reader_args_by_core[core.x][core.y];
+        core_reader_args[0] = weight_addr;
+        core_reader_args[4] = input_addr;
         auto& core_writer_args = writer_args_by_core[core.x][core.y];
         core_writer_args[0] = input_addr;
         core_writer_args[1] = output_addr;

@@ -31,6 +31,19 @@ static inline void split_range(uint32_t total, uint32_t parts, uint32_t idx, uin
     }
 }
 
+#if DUAL_NOC_A
+FORCE_INLINE uint32_t input_a_page_id(
+    uint32_t input_batch_base, uint32_t row_m, uint32_t col_k, uint32_t m_tiles_total, uint32_t k_tiles_total) {
+#if TRANSPOSE_A
+    (void)k_tiles_total;
+    return input_batch_base + col_k * m_tiles_total + row_m;
+#else
+    (void)m_tiles_total;
+    return input_batch_base + row_m * k_tiles_total + col_k;
+#endif
+}
+#endif
+
 }  // namespace
 
 void kernel_main() {
@@ -38,8 +51,12 @@ void kernel_main() {
     const uint32_t block_start = get_arg_val<uint32_t>(1);
     const uint32_t num_blocks = get_arg_val<uint32_t>(2);
     const uint32_t split_idx = get_arg_val<uint32_t>(3);
+#if DUAL_NOC_A
+    const uint32_t input_addr = get_arg_val<uint32_t>(4);
+#endif
 
-    // Compile-time layout matching OzakiMatmulStreamingProgramFactory (args 0, 3, 9 are M / outer-batch unused here).
+    // Compile-time layout matching OzakiMatmulStreamingProgramFactory.
+    constexpr uint32_t m_tiles_total = get_compile_time_arg_val(0);
     constexpr uint32_t k_tiles_total = get_compile_time_arg_val(1);
     constexpr uint32_t n_tiles_total = get_compile_time_arg_val(2);
     constexpr uint32_t k_block_max_tiles = get_compile_time_arg_val(4);
@@ -48,7 +65,7 @@ void kernel_main() {
     constexpr uint32_t m_blocks = get_compile_time_arg_val(7);
     constexpr uint32_t n_blocks = get_compile_time_arg_val(8);
 
-    // Right-aligned 4D broadcast batch dimensions (innermost 3 needed for index decomposition) and B batch strides.
+    // Right-aligned 4D broadcast batch dimensions (innermost 3 needed for index decomposition) and B/A batch strides.
     constexpr uint32_t out_batch_dim_1 = get_compile_time_arg_val(10);
     constexpr uint32_t out_batch_dim_2 = get_compile_time_arg_val(11);
     constexpr uint32_t out_batch_dim_3 = get_compile_time_arg_val(12);
@@ -57,13 +74,29 @@ void kernel_main() {
     constexpr uint32_t b_batch_stride_2 = get_compile_time_arg_val(15);
     constexpr uint32_t b_batch_stride_3 = get_compile_time_arg_val(16);
     constexpr uint32_t k_splits = get_compile_time_arg_val(17);
+#if DUAL_NOC_A
+    constexpr uint32_t a_batch_stride_0 = get_compile_time_arg_val(18);
+    constexpr uint32_t a_batch_stride_1 = get_compile_time_arg_val(19);
+    constexpr uint32_t a_batch_stride_2 = get_compile_time_arg_val(20);
+    constexpr uint32_t a_batch_stride_3 = get_compile_time_arg_val(21);
+#else
+    (void)m_tiles_total;
+#endif
 
-    constexpr auto weight_accessor_args = TensorAccessorArgs<18>();
+    constexpr auto weight_accessor_args = TensorAccessorArgs<22>();
     const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
+#if DUAL_NOC_A
+    constexpr auto input_accessor_args = TensorAccessorArgs<weight_accessor_args.next_compile_time_args_offset()>();
+    const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
+#endif
 
     constexpr uint32_t cb_weight_slices = 1;
     constexpr uint32_t kWeightSlotTiles = num_slices_b * k_block_max_tiles * n_block_max_tiles;
     const uint32_t bf16_tile_bytes = get_local_cb_interface(cb_weight_slices).fifo_page_size;
+#if DUAL_NOC_A
+    constexpr uint32_t cb_input_a_alt = 13;
+    const uint32_t input_tile_bytes = get_local_cb_interface(cb_input_a_alt).fifo_page_size;
+#endif
 
     uint32_t k_split_start = 0;
     uint32_t k_split_len = k_tiles_total;
@@ -77,6 +110,9 @@ void kernel_main() {
 
     Noc noc;
     DataflowBuffer weight_slices_cb(cb_weight_slices);
+#if DUAL_NOC_A
+    DataflowBuffer input_a_alt_cb(cb_input_a_alt);
+#endif
 
     const uint32_t blocks_per_batch = m_blocks * n_blocks;
     for (uint32_t block_idx = block_start; block_idx < block_start + num_blocks; ++block_idx) {
@@ -88,8 +124,22 @@ void kernel_main() {
         uint32_t n_tile_start = 0;
         uint32_t block_n_tiles = 0;
         split_range(n_tiles_total, n_blocks, n_block_idx, n_tile_start, block_n_tiles);
+#if DUAL_NOC_A
+        uint32_t m_tile_start = 0;
+        uint32_t block_m_tiles = 0;
+        split_range(m_tiles_total, m_blocks, m_block_idx, m_tile_start, block_m_tiles);
+#if TRANSPOSE_A
+#if SPLIT_K
+        const uint32_t row_rot = (block_idx * k_splits + split_idx) % block_m_tiles;
+#else
+        const uint32_t row_rot = block_idx % block_m_tiles;
+#endif
+#else
+        constexpr uint32_t row_rot = 0u;
+#endif
+#endif
 
-        // Decompose flattened output `batch_idx` into 4D coordinates to apply broadcast strides for B.
+        // Decompose flattened output `batch_idx` into 4D coordinates to apply broadcast strides for B (and A).
         uint32_t rem_batch = batch_idx;
         const uint32_t batch_coord_3 = rem_batch % out_batch_dim_3;
         rem_batch /= out_batch_dim_3;
@@ -102,6 +152,12 @@ void kernel_main() {
             batch_coord_0 * b_batch_stride_0 + batch_coord_1 * b_batch_stride_1 +
             batch_coord_2 * b_batch_stride_2 + batch_coord_3 * b_batch_stride_3;
         const uint32_t weight_batch_base = weight_batch_idx * num_slices_b * k_tiles_total * n_tiles_total;
+#if DUAL_NOC_A
+        const uint32_t input_batch_idx =
+            batch_coord_0 * a_batch_stride_0 + batch_coord_1 * a_batch_stride_1 +
+            batch_coord_2 * a_batch_stride_2 + batch_coord_3 * a_batch_stride_3;
+        const uint32_t input_batch_base = input_batch_idx * m_tiles_total * k_tiles_total;
+#endif
 
         // Stream one K-block of all `num_slices_b` weight slices at a time using fixed slot stride `kWeightSlotTiles`.
         for (uint32_t k_tile_start = k_split_start; k_tile_start < k_split_end; k_tile_start += k_block_max_tiles) {
@@ -127,6 +183,27 @@ void kernel_main() {
 
             noc.async_read_barrier();
             weight_slices_cb.push_back(kWeightSlotTiles);
+
+#if DUAL_NOC_A
+            // Stream odd rows of A on NOC0 in parallel with writer streaming even rows of A on NOC1.
+            for (uint32_t row_iter = 1; row_iter < block_m_tiles; row_iter += 2) {
+                const uint32_t row_sum = row_iter + row_rot;
+                const uint32_t row_offset = (row_sum >= block_m_tiles) ? (row_sum - block_m_tiles) : row_sum;
+                const uint32_t row_m = m_tile_start + row_offset;
+                input_a_alt_cb.reserve_back(k_block_max_tiles);
+                for (uint32_t k_offset = 0; k_offset < k_block_tiles; ++k_offset) {
+                    noc.async_read(
+                        input_accessor,
+                        input_a_alt_cb,
+                        input_tile_bytes,
+                        {.page_id = input_a_page_id(
+                             input_batch_base, row_m, k_tile_start + k_offset, m_tiles_total, k_tiles_total)},
+                        {.offset_bytes = k_offset * input_tile_bytes});
+                }
+                noc.async_read_barrier();
+                input_a_alt_cb.push_back(k_block_max_tiles);
+            }
+#endif
         }
     }
 }

@@ -21,8 +21,9 @@ void kernel_main() {
     constexpr uint32_t n_tiles_total = get_compile_time_arg_val(1);
     constexpr uint32_t num_slices_a = get_compile_time_arg_val(2);
     constexpr uint32_t k_tiles_to_slice = get_compile_time_arg_val(3);
+    constexpr uint32_t max_col_tiles = get_compile_time_arg_val(4);
 
-    constexpr auto output_accessor_args = TensorAccessorArgs<4>();
+    constexpr auto output_accessor_args = TensorAccessorArgs<5>();
     const auto output_accessor = TensorAccessor(output_accessor_args, output_addr);
 
     constexpr uint32_t cb_output = 16;
@@ -90,7 +91,7 @@ void kernel_main() {
 #endif
 
         // Write completed FP32 output tiles for this row back to DRAM.
-        output_cb.wait_front(num_col_tiles);
+        output_cb.wait_front(max_col_tiles);
         for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
             noc.async_write(
                 output_cb,
@@ -100,7 +101,7 @@ void kernel_main() {
                 {.page_id = global_row * n_tiles_total + col_start + col_offset});
         }
         noc.async_writes_flushed();
-        output_cb.pop_front(num_col_tiles);
+        output_cb.pop_front(max_col_tiles);
     }
     noc.async_write_barrier();
 }

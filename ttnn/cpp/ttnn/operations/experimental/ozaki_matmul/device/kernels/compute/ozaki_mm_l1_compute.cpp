@@ -85,6 +85,7 @@ void kernel_main() {
         get_compile_time_arg_val(63), get_compile_time_arg_val(64), get_compile_time_arg_val(65),
         get_compile_time_arg_val(66), get_compile_time_arg_val(67),
     };
+    constexpr uint32_t max_col_tiles = get_compile_time_arg_val(68);
 
     // Circular buffer (L1 FIFO) IDs matching OzakiMatmulL1ResidentProgramFactory.
     constexpr uint32_t cb_input_a = 0;              // FP32 input A tiles (one row-segment per iteration)
@@ -257,9 +258,9 @@ void kernel_main() {
         // =========================================================================
         cb_wait_front(cb_a_slices_all, num_slices_a * k_tiles_total);
 #if HAS_RESID
-        cb_wait_front(cb_residual, num_col_tiles);
+        cb_wait_front(cb_residual, max_col_tiles);
 #endif
-        cb_reserve_back(cb_output, num_col_tiles);
+        cb_reserve_back(cb_output, max_col_tiles);
         pack_reconfig_data_format(cb_output);
 
 #if USE_LINOVL
@@ -435,10 +436,10 @@ void kernel_main() {
         }
 #endif
 
-        cb_push_back(cb_output, num_col_tiles);
+        cb_push_back(cb_output, max_col_tiles);
         cb_pop_front(cb_a_slices_all, num_slices_a * k_tiles_total);
 #if HAS_RESID
-        cb_pop_front(cb_residual, num_col_tiles);
+        cb_pop_front(cb_residual, max_col_tiles);
 #endif
     }
 }

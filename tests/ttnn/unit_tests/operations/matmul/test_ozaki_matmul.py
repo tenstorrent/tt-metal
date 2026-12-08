@@ -180,9 +180,13 @@ def test_ozaki_matmul_fused_epilogues(device, M, K, N, bias_kind, activation, ha
     [
         ((4, 64, 128), (128, 96), (1, 96)),  # batch_b == 1 -> L1 resident path
         ((2, 3, 64, 128), (1, 1, 128, 96), (1, 1, 1, 96)),  # 4D broadcast B=1
-        ((4, 64, 128), (4, 128, 96), None),  # batched B -> streaming path
+        ((4, 64, 128), (4, 128, 96), None),  # batched B -> L1-resident per-batch partition
         ((2, 3, 64, 128), (2, 1, 128, 96), (1, 3, 1, 96)),  # N-D broadcast A, B, and bias
         ((1, 3, 70, 100), (2, 1, 100, 80), None),  # asymmetric broadcast + non-32 dims
+        ((1, 8, 512, 32), (32, 512), (1, 8, 1, 512)),  # 4D batched bias on L1-resident path
+        ((1, 8, 512, 512), (1, 8, 512, 32), None),  # 4D batched weight on L1-resident path
+        ((1, 8, 256, 256), (1, 8, 256, 512), (1, 8, 1, 512)),  # batched B + bias + KSPLIT on L1-resident
+        ((1, 1, 128, 128), (1, 8, 128, 96), (1, 8, 1, 96)),  # broadcast A with batched B + bias on L1-resident
     ],
 )
 def test_ozaki_matmul_batched_broadcast(device, input_shape, weight_shape, bias_shape):
@@ -201,6 +205,29 @@ def test_ozaki_matmul_batched_broadcast(device, input_shape, weight_shape, bias_
     assert list(output.shape) == list(reference.shape)
     rel_l2_err = _rel_l2(output, reference)
     assert rel_l2_err < 3e-7, f"batched {input_shape} @ {weight_shape}: rel_l2={rel_l2_err:.3e}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+def test_ozaki_matmul_batched_l1_resident_with_residual_and_gelu(device):
+    # Exercises per-batch L1-resident partition with broadcast A, batched B, batched bias, GELU, and residual.
+    torch.manual_seed(199)
+    input_tensor = torch.randn(1, 1, 128, 128, dtype=torch.float32) * 0.25
+    weight_tensor = torch.randn(1, 8, 128, 96, dtype=torch.float32) * 0.25
+    bias = torch.randn(1, 8, 1, 96, dtype=torch.float32) * 0.1
+    residual = torch.randn(1, 8, 128, 96, dtype=torch.float32) * 0.1
+    reference = _ref_fp64_matmul(input_tensor, weight_tensor, bias=bias, residual=residual, activation="gelu")
+
+    output_tt = ttnn.experimental.ozaki_matmul(
+        _to_tt_fp32(input_tensor, device),
+        ttnn.experimental.ozaki_slice_weight(_to_tt_fp32(weight_tensor, device)),
+        bias_tensor=_to_tt_fp32(bias, device),
+        residual_tensor=_to_tt_fp32(residual, device),
+        activation="gelu",
+    )
+    output = ttnn.to_torch(output_tt)
+    assert list(output.shape) == list(reference.shape)
+    rel_l2_err = _rel_l2(output, reference)
+    assert rel_l2_err < 3e-7, f"batched L1-resident epilogue: rel_l2={rel_l2_err:.3e}"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")

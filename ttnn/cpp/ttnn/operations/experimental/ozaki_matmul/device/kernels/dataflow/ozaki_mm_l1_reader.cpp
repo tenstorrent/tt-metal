@@ -14,13 +14,20 @@ void kernel_main() {
     const uint32_t weight_addr = get_arg_val<uint32_t>(1);
     const uint32_t bias_addr = get_arg_val<uint32_t>(2);
     const uint32_t residual_addr = get_arg_val<uint32_t>(3);
-    const uint32_t row_start = get_arg_val<uint32_t>(4);
+    const uint32_t input_row_start = get_arg_val<uint32_t>(4);
     const uint32_t num_row_tiles = get_arg_val<uint32_t>(5);
     const uint32_t col_start = get_arg_val<uint32_t>(6);
     const uint32_t num_col_tiles = get_arg_val<uint32_t>(7);
 #if USE_KSPLIT
     const uint32_t col_group_idx = get_arg_val<uint32_t>(8);
     const uint32_t num_col_groups = get_arg_val<uint32_t>(9);
+#endif
+#if HAS_RESID
+    const uint32_t output_row_start = get_arg_val<uint32_t>(10);
+#endif
+    const uint32_t weight_batch_tile_base = get_arg_val<uint32_t>(11);
+#if HAS_BIAS
+    const uint32_t bias_batch_tile_base = get_arg_val<uint32_t>(12);
 #endif
 
     // Shape and slicing parameters.
@@ -29,8 +36,9 @@ void kernel_main() {
     constexpr uint32_t num_slices_a = get_compile_time_arg_val(2);
     constexpr uint32_t num_slices_b = get_compile_time_arg_val(3);
     constexpr uint32_t k_tiles_to_slice = get_compile_time_arg_val(4);
+    constexpr uint32_t max_col_tiles = get_compile_time_arg_val(5);
 
-    constexpr auto input_accessor_args = TensorAccessorArgs<5>();
+    constexpr auto input_accessor_args = TensorAccessorArgs<6>();
     constexpr auto weight_accessor_args = TensorAccessorArgs<input_accessor_args.next_compile_time_args_offset()>();
     const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
     const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
@@ -89,7 +97,8 @@ void kernel_main() {
     weight_slices_cb.reserve_back(weight_tile_count);
     for (uint32_t slice_idx = 0; slice_idx < num_slices_b; ++slice_idx) {
         for (uint32_t k_tile = 0; k_tile < k_tiles_total; ++k_tile) {
-            const uint32_t src_row_base = (slice_idx * k_tiles_total + k_tile) * n_tiles_total + col_start;
+            const uint32_t src_row_base =
+                weight_batch_tile_base + (slice_idx * k_tiles_total + k_tile) * n_tiles_total + col_start;
             const uint32_t dst_tile_base = (slice_idx * k_tiles_total + k_tile) * num_col_tiles;
             for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
                 noc.async_read(
@@ -112,7 +121,7 @@ void kernel_main() {
             bias_accessor,
             bias_raw_cb,
             fp32_tile_bytes,
-            {.page_id = col_start + col_offset},
+            {.page_id = bias_batch_tile_base + col_start + col_offset},
             {.offset_bytes = col_offset * fp32_tile_bytes});
     }
     noc.async_read_barrier();
@@ -127,7 +136,7 @@ void kernel_main() {
 #endif
 
     for (uint32_t row_idx = 0; row_idx < num_row_tiles; ++row_idx) {
-        const uint32_t global_row = row_start + row_idx;
+        const uint32_t global_input_row = input_row_start + row_idx;
 
         // Read this core's K-segment of FP32 input A for Phase 1 slicing.
         input_a_cb.reserve_back(k_tiles_to_slice);
@@ -136,7 +145,7 @@ void kernel_main() {
                 input_accessor,
                 input_a_cb,
                 fp32_tile_bytes,
-                {.page_id = global_row * k_tiles_total + k_slice_start + k_offset},
+                {.page_id = global_input_row * k_tiles_total + k_slice_start + k_offset},
                 {.offset_bytes = k_offset * fp32_tile_bytes});
         }
         noc.async_read_barrier();
@@ -147,8 +156,8 @@ void kernel_main() {
         // their sliced K-segments, then wait until all `num_col_groups` peers finish writing.
         a_slices_all_cb.reserve_back(num_slices_a * k_tiles_total);
         for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
-            const uint32_t peer_x = get_arg_val<uint32_t>(10 + 2 * peer_idx);
-            const uint32_t peer_y = get_arg_val<uint32_t>(11 + 2 * peer_idx);
+            const uint32_t peer_x = get_arg_val<uint32_t>(13 + 2 * peer_idx);
+            const uint32_t peer_y = get_arg_val<uint32_t>(14 + 2 * peer_idx);
             noc_semaphore_inc(get_noc_addr(peer_x, peer_y, free_sem_addr), 1);
         }
         noc_semaphore_wait_min(data_sem, num_col_groups * (row_idx + 1));
@@ -156,17 +165,20 @@ void kernel_main() {
 #endif
 
 #if HAS_RESID
-        residual_cb.reserve_back(num_col_tiles);
+        const uint32_t global_output_row = output_row_start + row_idx;
+        residual_cb.reserve_back(max_col_tiles);
         for (uint32_t col_offset = 0; col_offset < num_col_tiles; ++col_offset) {
             noc.async_read(
                 residual_accessor,
                 residual_cb,
                 fp32_tile_bytes,
-                {.page_id = global_row * n_tiles_total + col_start + col_offset},
+                {.page_id = global_output_row * n_tiles_total + col_start + col_offset},
                 {.offset_bytes = col_offset * fp32_tile_bytes});
         }
         noc.async_read_barrier();
-        residual_cb.push_back(num_col_tiles);
+        residual_cb.push_back(max_col_tiles);
+#else
+        (void)max_col_tiles;
 #endif
     }
 }

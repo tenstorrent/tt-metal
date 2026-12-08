@@ -193,13 +193,16 @@ void kernel_main() {
     constexpr uint32_t k_splits = get_compile_time_arg_val(75);
 
     // Circular buffer IDs matching OzakiMatmulStreamingProgramFactory.
-    constexpr uint32_t cb_input_a = 0;              // FP32 A tiles for one row of the current K-block
+    constexpr uint32_t cb_input_a = 0;              // FP32 A tiles for one row of the current K-block (NOC1)
     constexpr uint32_t cb_weight_slices = 1;        // Double-buffered bf16 B slices for current K-block
     constexpr uint32_t cb_a_slices = 2;             // bfp8_b A slices for one row of the current K-block
     constexpr uint32_t cb_bias_raw = 3;             // FP32 bias tiles for current block's N-range
     constexpr uint32_t cb_bias_broadcast = 4;       // Row-broadcast FP32 bias (when BIAS_IS_1ROW == 1)
     constexpr uint32_t cb_residual = 10;            // FP32 residual tiles for current row
     constexpr uint32_t cb_quantized_slice_tmp = 12; // 4-tile bfp8_b bounce buffer for A-slicing subtraction
+#if DUAL_NOC_A
+    constexpr uint32_t cb_input_a_alt = 13;         // FP32 A tiles for odd rows (NOC0) when DUAL_NOC_A == 1
+#endif
     constexpr uint32_t cb_accum = 14;               // Single-slot FP32 L1-acc buffer (when NEED_ACC && HAS_EPILOGUE)
     constexpr uint32_t cb_splitk_recv = 15;         // Double-buffered row receive CB for split-K reduction
     constexpr uint32_t cb_output = 16;              // FP32 output tiles written to DRAM by writer kernel
@@ -285,6 +288,16 @@ void kernel_main() {
 #endif
 
 #if NEED_ACC
+        // Match writer's per-(block, split) row rotation on TRANSPOSE_A (results pack to canonical row_offset).
+#if TRANSPOSE_A
+#if SPLIT_K
+        const uint32_t row_rot = (block_idx * k_splits + split_idx) % block_m_tiles;
+#else
+        const uint32_t row_rot = block_idx % block_m_tiles;
+#endif
+#else
+        constexpr uint32_t row_rot = 0u;
+#endif
         // =========================================================================
         // Multi-K-block / Split-K path: accumulate across K using hardware FP32 L1-acc
         // =========================================================================
@@ -298,14 +311,21 @@ void kernel_main() {
 
             cb_wait_front(cb_weight_slices, kWeightSlotTiles);
 
-            for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
+            for (uint32_t row_iter = 0; row_iter < block_m_tiles; ++row_iter) {
+                const uint32_t row_sum = row_iter + row_rot;
+                const uint32_t row_offset = (row_sum >= block_m_tiles) ? (row_sum - block_m_tiles) : row_sum;
+#if DUAL_NOC_A
+                const uint32_t cb_cur_a = (row_iter & 1u) ? cb_input_a_alt : cb_input_a;
+#else
+                constexpr uint32_t cb_cur_a = cb_input_a;
+#endif
                 // Phase 1: slice FP32 A row-segment into `num_slices_a` bfp8_b slices.
-                cb_wait_front(cb_input_a, k_block_max_tiles);
+                cb_wait_front(cb_cur_a, k_block_max_tiles);
                 cb_reserve_back(cb_a_slices, kASlicesSlotTiles);
                 slice_input_row_to_bfp8<num_slices_a>(
-                    cb_input_a, cb_a_slices, cb_quantized_slice_tmp, k_block_tiles);
+                    cb_cur_a, cb_a_slices, cb_quantized_slice_tmp, k_block_tiles);
                 cb_push_back(cb_a_slices, kASlicesSlotTiles);
-                cb_pop_front(cb_input_a, k_block_max_tiles);
+                cb_pop_front(cb_cur_a, k_block_max_tiles);
 
                 // Phase 2: pair matmuls across all `block_n_tiles <= 8` columns in full FP32 DEST.
                 cb_wait_front(cb_a_slices, kASlicesSlotTiles);

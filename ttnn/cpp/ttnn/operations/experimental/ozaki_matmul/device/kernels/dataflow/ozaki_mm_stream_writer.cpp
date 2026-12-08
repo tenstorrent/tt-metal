@@ -230,10 +230,29 @@ void kernel_main() {
 #endif
 
 #if NEED_ACC
+        // Rotate row traversal per (block, split) on TRANSPOSE_A so cores spread reads across DRAM banks
+        // even when m_tiles_total is a multiple of the DRAM channel count (e.g. m_tiles_total = 16).
+#if TRANSPOSE_A
+#if SPLIT_K
+        const uint32_t row_rot = (block_idx * k_splits + split_idx) % block_m_tiles;
+#else
+        const uint32_t row_rot = block_idx % block_m_tiles;
+#endif
+#else
+        constexpr uint32_t row_rot = 0u;
+#endif
         // Stream A across our assigned K-subrange in parallel with the reader streaming B on the opposite NoC.
+        // When DUAL_NOC_A == 1, writer streams even row_iter (0, 2, ...) on NOC1 while reader streams odd rows on NOC0.
+#if DUAL_NOC_A
+        constexpr uint32_t kRowStep = 2u;
+#else
+        constexpr uint32_t kRowStep = 1u;
+#endif
         for (uint32_t k_tile_start = k_split_start; k_tile_start < k_split_end; k_tile_start += k_block_max_tiles) {
             const uint32_t k_block_tiles = min_u32(k_split_end - k_tile_start, k_block_max_tiles);
-            for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
+            for (uint32_t row_iter = 0; row_iter < block_m_tiles; row_iter += kRowStep) {
+                const uint32_t row_sum = row_iter + row_rot;
+                const uint32_t row_offset = (row_sum >= block_m_tiles) ? (row_sum - block_m_tiles) : row_sum;
                 const uint32_t row_m = m_tile_start + row_offset;
                 input_a_cb.reserve_back(k_block_max_tiles);
                 for (uint32_t k_offset = 0; k_offset < k_block_tiles; ++k_offset) {

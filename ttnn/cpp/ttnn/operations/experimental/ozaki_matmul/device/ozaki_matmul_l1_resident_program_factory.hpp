@@ -22,11 +22,13 @@ struct L1ResidentGridPlan {
     bool use_ksplit = false;
     bool use_pack_gelu_overlap = false;
     uint32_t overlap_chunk_cols = 4;
+    bool per_batch_partition = false;
     uint64_t l1_bytes = 0;
 };
 
 L1ResidentGridPlan plan_l1_resident_grid(
-    uint32_t total_m_tiles,
+    uint32_t total_batches,
+    uint32_t m_tiles,
     uint32_t k_tiles,
     uint32_t n_tiles,
     uint32_t num_slices_a,
@@ -36,6 +38,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
     bool bias_is_single_row,
     bool has_gelu,
     bool has_residual,
+    bool per_batch_partition,
     uint32_t num_cores);
 
 struct OzakiMatmulL1ResidentProgramFactory {
