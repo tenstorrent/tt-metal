@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ramp1487.py: form prb of RULE.txt (addendum 2026-12-07 23:45 PST, task 1487) on one clip. CPU only.
+"""ramp1487.py: form prb of RULE.txt (form pr with the bound on the frame-8 gain) on one clip. CPU only.
 
   guard NAME MP4 REC DST OUT.json   DST/NAME.a0.yuv (the decoded frames untouched), DST/NAME.prb.yuv (form pr, table
                                     form, when the bound allows it) and DST/NAME.json (the record), for rule1449 post
@@ -26,7 +26,7 @@ def bayer(n):
     return (b + 0.5) / b.size
 
 
-def decode(mp4):
+def decode_frames(mp4):
     p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                         "-of", "csv=p=0", mp4], capture_output=True, text=True, check=True)  # fmt: skip
     w, h = (int(x) for x in p.stdout.strip().split(",")[:2])
@@ -49,7 +49,7 @@ def curve(vid, h, w):
     return r, s, np.maximum.accumulate(s)
 
 
-def trim(vid, h, w, m):
+def ramp_trim(vid, h, w, m):
     """the table form of ramplut1482.py: one table per gain, indexed by (dither level << 8) + pixel value."""
     q = h // 4
     dither = np.tile(bayer(4), (h // 8 + 1, w // 8 + 1))[: h // 2, : w // 2].astype(np.float32)
@@ -70,7 +70,7 @@ def trim(vid, h, w, m):
 
 def main(mode, name, mp4, *rest):
     rec, dst, out = (rest[0], Path(rest[1]), rest[2]) if mode == "guard" else (None, None, rest[0])
-    vid, raw, h, w = decode(mp4)
+    vid, raw, h, w = decode_frames(mp4)
     n = len(vid)
     t0 = time.perf_counter()
     r, s, m = curve(vid, h, w)
@@ -78,7 +78,7 @@ def main(mode, name, mp4, *rest):
     g8 = float(1 / m[-1])
     ok = LO <= g8 <= HI
     t0 = time.perf_counter()
-    new = trim(vid, h, w, m) if ok else vid
+    new = ramp_trim(vid, h, w, m) if ok else vid
     t_apply = time.perf_counter() - t0
     assert (new[:, :h] == vid[:, :h]).all() and (new[0] == vid[0]).all()
     m0 = mag(vid[0], h, w)

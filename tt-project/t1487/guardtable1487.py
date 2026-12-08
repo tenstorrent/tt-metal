@@ -1,4 +1,4 @@
-"""Task 1487, cell ramp-guard: the lines G-a to G-e of the 23:45 PST addendum, from the rows of guard1487.sh.
+"""The guard read of form prb: lines G-a to G-e of RULE.txt per clip, from the rows guard1487.sh writes.
 
 python -I guardtable1487.py            prints one block per clip and a verdict line per group
 """
@@ -32,20 +32,20 @@ def copies(d, lim=0.5):
     return out
 
 
-def row(scene, name, tag):
+def rows_json(scene, name, tag):
     return json.loads((X / scene / "rows" / f"{name}-{tag}.json").read_text())
 
 
-def clip(scene, name):
+def clip_lines(scene, name):
     cur = json.loads((X / scene / "ramp" / f"{name}.json").read_text())
-    a = row(scene, name, "a0")
+    a = rows_json(scene, name, "a0")
     head = f"{name}: g_8 {cur['g8']:.4f}"
     ca = [a["C1_f0"]["chroma"][k] for k in CF]
     if not cur["trimmed"]:
         print(f"{head} NO TRIM (frames as served byte for byte): G-a to G-d hold by identity")
         print("  colour/own frame 0 at 2 4 8 24 48 120, as served: " + " ".join(f"{v:.3f}" for v in ca))
         return True
-    p = row(scene, name, "prb")
+    p = rows_json(scene, name, "prb")
     cp = [p["C1_f0"]["chroma"][k] for k in CF]
     ga = [abs(y - 1) <= abs(x - 1) + 0.005 for x, y in zip(ca, cp)]
     fl = {
@@ -80,7 +80,7 @@ def clip(scene, name):
 
 def hedgehog(name):
     cur = json.loads((X / "ex4" / "ramp" / f"{name}.json").read_text())
-    p = row("ex4", name, "prb")
+    p = rows_json("ex4", name, "prb")
     old = json.loads((X1482 / f"{name}-pr.json").read_text())
     same = p["export_sha256"] == old["export_sha256"]
     inside = cur["trimmed"]
@@ -96,7 +96,7 @@ def main():
     res = {}
     for g, clips in GROUPS.items():
         print(f"== {g}")
-        res[g] = all([clip(s, n) for s, n in clips])
+        res[g] = all([clip_lines(s, n) for s, n in clips])
     print("== G-e hedgehog")
     res["G-e"] = all([hedgehog(n) for n in HEDGEHOG])
     print("== other shapes of the hedgehog (no pass line)")
