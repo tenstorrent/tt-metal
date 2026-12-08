@@ -276,3 +276,78 @@ def test_slice_write_last_dim_strided_wide_output(out_width, step, device):
 
     torch_out[slices] = torch_src
     assert_equal(torch_out, ttnn.to_torch(tt_out))
+
+
+@pytest.mark.parametrize(
+    "out_shape, begins, ends",
+    [
+        ((128, 128), (32, 0), (96, 64)),
+        ((2, 128, 96), (1, 32, 32), (2, 128, 96)),
+        ((1, 8, 256, 512), (0, 3, 64, 0), (1, 4, 192, 512)),
+        ((1, 4, 100, 70), (0, 1, 32, 32), (1, 3, 100, 70)),  # non-tile-multiple logical tails
+        ((2, 3, 2, 96, 64), (1, 1, 0, 32, 0), (2, 3, 2, 64, 64)),  # 5D
+    ],
+)
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("in_mem", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG])
+def test_slice_write_tiled_interleaved(out_shape, begins, ends, dtype, in_mem, device):
+    torch.manual_seed(42)
+    pt_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    slices = tuple(slice(b, e, 1) for b, e in zip(begins, ends))
+
+    torch_out = torch.randn(out_shape, dtype=pt_dtype)
+    torch_src = torch.randn(torch_out[slices].shape, dtype=pt_dtype)
+
+    tt_out = ttnn.from_torch(
+        torch_out, device=device, layout=ttnn.TILE_LAYOUT, dtype=dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    out_addr_before = tt_out.buffer_address()
+    tt_in = ttnn.from_torch(torch_src, device=device, layout=ttnn.TILE_LAYOUT, dtype=dtype, memory_config=in_mem)
+
+    ttnn.experimental.slice_write(tt_in, tt_out, list(begins), list(ends), [1] * len(out_shape))
+
+    assert tt_out.buffer_address() == out_addr_before, "tiled interleaved slice_write must mutate output in-place"
+    torch_out[slices] = torch_src
+    assert_equal(torch_out, ttnn.to_torch(tt_out))
+
+
+def test_slice_write_tiled_interleaved_cache_hit_across_offsets(device):
+    """Writing multiple equal-shaped L1 TILE chunks into different offsets of one DRAM TILE tensor
+    must hit the cached program on every chunk after the first and mutate the output buffer in-place.
+    """
+    torch.manual_seed(123)
+    H, M, N = 4, 256, 128
+    Mc = 64
+    torch_ref = torch.zeros((1, H, M, N), dtype=torch.float32)
+    tt_out = ttnn.from_torch(
+        torch_ref,
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.float32,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out_addr = tt_out.buffer_address()
+
+    entries_after_first = None
+    for h in range(H):
+        for c in range(M // Mc):
+            m0, m1 = c * Mc, (c + 1) * Mc
+            chunk = torch.randn((1, 1, Mc, N), dtype=torch.float32)
+            torch_ref[:, h : h + 1, m0:m1, :] = chunk
+            tt_in = ttnn.from_torch(
+                chunk,
+                device=device,
+                layout=ttnn.TILE_LAYOUT,
+                dtype=ttnn.float32,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            ttnn.experimental.slice_write(tt_in, tt_out, [0, h, m0, 0], [1, h + 1, m1, N], [1, 1, 1, 1])
+            ttnn.deallocate(tt_in)
+            if entries_after_first is None:
+                entries_after_first = device.num_program_cache_entries()
+            else:
+                assert device.num_program_cache_entries() == entries_after_first
+
+    assert tt_out.buffer_address() == out_addr
+    assert_equal(torch_ref, ttnn.to_torch(tt_out))
+
