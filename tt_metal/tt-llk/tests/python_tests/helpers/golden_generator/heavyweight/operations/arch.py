@@ -107,7 +107,7 @@ _PIPELINES: Mapping["Op", type] = {
 #: Architectures an operation is modelled and checked on. An allowlist, because
 #: every pipeline runs anywhere and returns numbers: a new operation starts
 #: refused rather than inheriting a claim nobody made.
-_VALIDATED_ON: Mapping["Op", Tuple[ChipArchitecture, ...]] = {
+_MODELLED_ON: Mapping["Op", Tuple[ChipArchitecture, ...]] = {
     Op.DataCopy: tuple(_PROFILES),
     Op.EltwiseBinary: tuple(_PROFILES),
     Op.Matmul: tuple(_PROFILES),
@@ -154,7 +154,7 @@ def get_golden(op: "Op", arch: Arch, *args, **kwargs) -> Golden:
             f"{', '.join(member.name for member in _PIPELINES)}."
         )
     profile = profile_for(arch)
-    archs = _VALIDATED_ON.get(op, ())
+    archs = _MODELLED_ON.get(op, ())
     if profile.arch not in archs:
         checked = ", ".join(_PROFILES[a].name for a in archs) or "nothing yet"
         raise ValueError(

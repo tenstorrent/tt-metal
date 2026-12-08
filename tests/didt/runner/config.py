@@ -12,7 +12,10 @@ from pathlib import Path
 # each_chip: the step's ids once per chip, all chips at once, each process seeing only its own chip.
 # gtest: ids are "<binary>::<gtest filter>"; the binary runs once with that filter.
 RUNNERS = ("pytest", "each_chip", "gtest")
-CHECKS = ("nd_report", "run_to_run", "core_sweep", "gtest")
+# mla_determinism: test_mla_chunked_prefill's determinism soak; it passes only on its pass line with the step's
+# --mla-determinism-reps eager runs.
+CHECKS = ("nd_report", "run_to_run", "core_sweep", "gtest", "mla_determinism")
+MLA_REPS_OPT = "--mla-determinism-reps"
 TOP_FIELDS = ("version", "hang_secs", "reset", "smi", "collect", "fallbacks", "steps")
 STEP_FIELDS = ("key", "runner", "ids", "opts", "env", "timeout", "check", "fallbacks", "note")
 # chip_id: the step's one-chip test, run with TT_VISIBLE_DEVICES=<dev> by the chip fallback.
@@ -35,6 +38,19 @@ VF_SWEEP_OPTIONAL = ("force", "budget_s")
 VF_FORCE = ("failing", "all")
 FALLBACK_KINDS = ("env", "pin_core", "chip", "vf_sweep")
 COMMAND_FIELDS = {"reset": ("cmd", "tries", "timeout"), "smi": ("cmd", "timeout"), "collect": ("cmd", "timeout")}
+
+
+def opt_value(opts: list[str], name: str) -> str | None:
+    """The value of --name=V or --name V in opts (the last one wins, as in argparse), or None."""
+    value = None
+    for i, o in enumerate(opts):
+        if o.startswith(name + "="):
+            value = o.split("=", 1)[1]
+        elif o == name and i + 1 < len(opts):
+            value = opts[i + 1]
+    return value
+
+
 # Selection flags pick by substring (`iter2` matches `iter25`); exact node ids only.
 BANNED_OPTS = ("-k", "-m")
 
@@ -120,6 +136,15 @@ def _check_step(where: str, s: dict, fallback_names) -> list[str]:
                 errors.append(f"{where}: {k!r} is for the pytest runner")
     elif s.get("check") == "gtest":
         errors.append(f"{where}: check 'gtest' needs the gtest runner")
+    if s.get("check") == "mla_determinism":
+        if s.get("runner") != "pytest":
+            errors.append(f"{where}: check 'mla_determinism' needs the pytest runner")
+        reps = opt_value(s.get("opts", []), MLA_REPS_OPT) if isinstance(s.get("opts"), list) else None
+        if reps is None or not reps.isdigit() or int(reps) < 2:
+            errors.append(f"{where}: check 'mla_determinism' needs {MLA_REPS_OPT}=<runs >= 2> in opts")
+        # A sweep or a pinned rerun needs OpTestBase's ND lines; this test has none.
+        if s.get("fallbacks") or "pin_id" in s or "chip_id" in s:
+            errors.append(f"{where}: check 'mla_determinism' is a gate step: no fallbacks, pin_id or chip_id")
     if s.get("runner") == "each_chip":
         if "pin_id" in s or "chip_id" in s:
             k = "pin_id" if "pin_id" in s else "chip_id"
