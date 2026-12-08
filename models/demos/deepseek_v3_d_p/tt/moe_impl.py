@@ -69,7 +69,9 @@ def moe_impl_of(model=None, moe_impl: Optional[str] = None) -> str:
 
 
 # (softmax: the scores are softmax(logits) over every expert, the top-k of them renormalized - Mistral Large 4's router,
-# which has no score correction bias)
+# which has no score correction bias. The block's exp is unshifted: exact while a token's top-k logits stay inside
+# fp32 exp's range, (-87.3, 88.7). Measured on Mistral Large 4 over both vLLM golden traces (8192 rows each, all 71 MoE
+# layers, tt_metal_tracker-5nmd.2.17): logits within [-8.5, 11.0], every token's top-1 logit at least 0.01)
 _SCORE_FUNCS = {"sigmoid": "Sigmoid", "sqrtsoftplus": "SqrtSoftplus", "softmax": "Softmax"}
 
 
