@@ -93,3 +93,21 @@ Run 5513 (12-07 23:38 PST start).
   probe1482.sh, blx04-submit.sh, spec-ja.txt) with names changed and cases fa/tr added, CPU collect proof, lint,
   gates, one 600 s preemptable job through chain_job under ttp detach --idle-ok. Then read (play pairs first), the
   picture-referenced measure (c), ROWS erosmax-colour ramp-confirm, then build only if the fresh clips hold.
+
+## 00:48 PST 12-08 (run 5524): the confirm job ran
+
+- Coordinator update of 00:32 PST: form kept with the dead band (trim only for 0.93 <= g_8 < 0.990). Steps: (a) rule
+  addendum, (b) one blx04 job with fresh clips, read as served against trimmed with the played pair, (c) the
+  picture-referenced measure on the same frames, ROWS note `erosmax-colour ramp-confirm`, build only if the fresh
+  clips hold.
+- (a) done: RULE.txt holds the addenda of 00:33 PST and "00:47 PST" (really written 00:43 PST by the file's clock,
+  before the submit of 00:44 PST; a time-correction line under it says so). Windows, flicker measure, played-pair
+  read and the exact picture-referenced form are in it.
+- (b) job: prep1487.sh staged /home/smarton/fasth3/data/t1487 (ledger #8154, #8155). Collect proof
+  `test_t1487[NOTSET-4x8]` (/tmp/t1487-collect.log). Chain `confirm` (chain1487.sh + blx04-submit.sh +
+  spec-confirm.txt) launched with ttp detach; blx04 broker job 013 submitted 00:44:12 PST, ended 00:46:43 PST,
+  completed exit 0. Clips (lossless frames + record) in /home/smarton/fasth3/data/t1487/out/v1th/:
+  v1th-fas-10-f8-2p-s44 (F1 face), v1th-mos-10-f8-2p-s44 (F2 tracking), v1th-ex4s-10-f8-2p-s45 (F3 hedgehog).
+- Next: the reader (confirm1487.py): .yuv -> as served / prc frames -> rule1449 post (raw export, rows) -> window
+  flickers, played-pair video and frame sheets (read FIRST), then numbers; (c) picture-referenced rows; ROWS note;
+  then build or hand the rows back.
