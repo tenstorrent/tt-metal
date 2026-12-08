@@ -23,7 +23,6 @@ from helpers.param_config import (
     parametrize,
     runtime,
 )
-from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -46,8 +45,8 @@ from helpers.utils import passed_test
 FACE_SIZE = 16 * 16
 
 # Map each VectorMode to the set of face indices the LLK dispatch processes.
-# Faces outside the set keep whatever the producer left in Dest (the cond tile
-# in this test), so the per-mode assertion is restricted to processed faces.
+# Faces outside the set keep what Dest held before SFPU ran (the cond tile when
+# SFPU_WHERE_OUT_TILE == 0, else cleared Dest), so only processed faces are asserted.
 _PROCESSED_FACES = {
     VectorMode.None_: (0,),
     VectorMode.R: (0, 1),
@@ -136,8 +135,8 @@ def test_sfpu_ternary_quasar(
     Variants cover `mixed` / `all_ones` / `all_zeros` condition regimes — the
     last two pin the selector to a single branch so format issues on either
     side show up in isolation. `vector_mode` covers all four face-selection
-    modes; unprocessed faces are excluded from the golden assertion since
-    Dest retains the producer-written data there.
+    modes; unprocessed faces are excluded from the golden assertion since they
+    keep the cond tile (`out_tile` 0) or cleared Dest (`out_tile` != 0).
     """
     assert isinstance(format_variant, QuasarSfpuVariant)
     formats = format_variant.formats
@@ -315,7 +314,7 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
             ),
             DEST_SYNC(),
             VECTOR_MODE(vector_mode),
-            compile_only(SFPU_WHERE_OUT_TILE(out_tile)),
+            SFPU_WHERE_OUT_TILE(out_tile),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),

@@ -228,8 +228,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 // Runs calculate_where over the faces selected by VECTOR_MODE: cond=base+0,
                 // true_val=base+1, false_val=base+2, result written to base+SFPU_WHERE_OUT_TILE. Faces
-                // outside the selected set keep whatever the producer wrote into Dest before
-                // SFPU ran (the cond tile, here), so Python asserts only processed faces.
+                // outside the selected set keep what Dest held before SFPU ran (the cond tile when
+                // SFPU_WHERE_OUT_TILE == 0, otherwise cleared Dest), so Python asserts only processed faces.
                 SFPU_TERNARY_CALL(
                     dest_sync,
                     is_fp32_dest_acc_en,
