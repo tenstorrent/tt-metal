@@ -319,6 +319,24 @@ class MATMUL_ROW_END_FOLD(TemplateParameter):
         return [MATMUL_ROW_END_FOLD()] if rt_dim > ct_dim else []
 
 
+@dataclass
+class MATMUL_TINY_ROWS(TemplateParameter):
+    """Blackhole math: the default row form of the init and call (one MOP per reuse row; matmul_configure_mop_rows_tiny for a tiny in0), whatever the forms table says
+    (MATMUL_FORCE_FORM_CHAR 'R': math_matmul_test.cpp reads it in matmul_rows_form before B60 and in matmul_tile_mop from B60), with the row end fold when rt_dim > ct_dim.
+    """
+
+    # tiny_ prefix: parameter field names must be globally unique (CT_DIM has ct_dim)
+    tiny_ct_dim: int = 1
+    tiny_rt_dim: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_FORCE_FORM_CHAR 'R'" + (
+            "\n#define MATMUL_ROW_END_FOLD"
+            if self.tiny_rt_dim > self.tiny_ct_dim
+            else ""
+        )
+
+
 class MATMUL_UNPACK_TTSYNC_EXCL(TemplateParameter):
     """Blackhole matmul ttsync unpack of a kernel whose only unpack calls are ttsync matmul rows: no context-count post and get."""
 
