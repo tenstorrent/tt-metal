@@ -84,6 +84,7 @@ from diag.snapshot import (  # noqa: E402
     detect_tt_smi_version,
     resolve_tt_smi,
     take_snapshot,
+    unread_chips,
 )
 from diag.snapshot_checks import pcie_enum_check, validate_snapshot  # noqa: E402
 from diag.sys_triage import SYS_TRIAGE_BIN, run_sys_triage  # noqa: E402
@@ -570,7 +571,8 @@ def run_diag(
             )
     except Exception as e:
         snap_phase.error = repr(e)
-        snap_phase.add(Check(name="snapshot_capture", status=FAIL, details=repr(e)))
+        # The chips that read all ones, mapped now: the reset loop may renumber them.
+        snap_phase.add(Check(name="snapshot_capture", status=FAIL, details=repr(e), parts=unread_chips(repr(e))))
     # Host FRU inventory (BMC identity: part numbers, serials, mfg dates) —
     # store-only forensics alongside the chip-level snapshot checks; runs even
     # when the tt-smi snapshot itself failed.

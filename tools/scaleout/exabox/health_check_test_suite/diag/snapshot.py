@@ -16,6 +16,8 @@ import subprocess
 from pathlib import Path
 
 from .common import log, run
+from .eth_status import dev_bdfs
+from .galaxy import format_bdf
 from .model import PASS, SKIP, Check, Phase
 
 # Default provisioned tt-smi path (metal team deploy hosts; absent on debug units).
@@ -79,6 +81,17 @@ def take_snapshot(tt_smi: str, out_path: Path, timeout: float = SNAPSHOT_TIMEOUT
         raise RuntimeError(f"snapshot file not written: {out_path}")
     with out_path.open() as f:
         return json.load(f)
+
+
+# tt-umd's error for a chip whose PCIe reads come back all ones; the ID is its device node number.
+UNREAD_ID = re.compile(r"Read 0xffffffff over PCIe ID (\d+)")
+
+
+def unread_chips(error: str, sys_root: Path = Path("/sys")) -> list[str]:
+    """The chips a failed snapshot read as all ones, as format_bdf names them (the ID when sysfs does not map it)."""
+    nodes = dev_bdfs(sys_root)
+    ids = sorted({int(i) for i in UNREAD_ID.findall(error)})
+    return [format_bdf(nodes[i]) if i in nodes else f"PCIe ID {i}" for i in ids]
 
 
 def parse_fru_print(text: str) -> list[dict]:

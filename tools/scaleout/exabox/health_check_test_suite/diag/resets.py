@@ -28,7 +28,7 @@ from .eth_status import read_pcie_functions
 from .galaxy import EXPECTED_BDFS, EXPECTED_CHIP_COUNT, format_bdf, parse_bdf_physical
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .snapshot import resolve_tt_smi, take_snapshot
-from .snapshot_checks import pcie_enum_check, validate_snapshot
+from .snapshot_checks import PCIE_ENUM_COUNT, pcie_enum_check, validate_snapshot
 
 # The tt-smi flags a tier's reset plan may name. Only the Galaxy reset: `tt-smi -r`
 # is not used on Galaxy units, it can leave chips that re-enumerate but read
@@ -300,16 +300,24 @@ def fold_post_reset_snapshots(report: dict, post_reset_phases: list[tuple[str, P
     summary_details = f"{len(matched)}/{len(post_reset_phases)} post-reset snapshots matched initial" + (
         f"; {len(differed)} differed (see {', '.join(n for n,_ in differed)})" if differed else ""
     )
-    report["phases"]["snapshot"]["checks"].append(
-        asdict(
-            Check(
-                name=POST_RESET_STATE_STABLE,
-                status=summary_status,
-                details=summary_details,
-                ip="other",
-            )
+    summary = Check(name=POST_RESET_STATE_STABLE, status=summary_status, details=summary_details, ip="other")
+    # The other way round from a chip lost on reset: the initial capture failed and every post-reset one read all
+    # chips, so the reset brought back a chip that did not answer before it.
+    before = [c for c in initial if c.get("name") == "snapshot_capture" and c.get("status") == FAIL]
+    if before and not any(
+        c.name in ("snapshot_capture", PCIE_ENUM_COUNT) and c.status == FAIL
+        for _, p in post_reset_phases
+        for c in p.checks
+    ):
+        summary.parts = sorted({part for c in before for part in c.get("parts") or []})
+        unread = f"{', '.join(summary.parts)} did not answer before the reset" if summary.parts else "no chip named"
+        summary.details = (
+            f"initial snapshot failed ({unread}); all {len(post_reset_phases)} post-reset snapshots read every "
+            "chip: glx_reset recovered it"
         )
-    )
+        summary.cause = "PCIE/LINK" if summary.parts else "UNKNOWN"
+        summary.data = {"recovered": True}
+    report["phases"]["snapshot"]["checks"].append(asdict(summary))
     # Re-roll the initial snapshot phase status since we just appended a check.
     statuses = [c["status"] for c in report["phases"]["snapshot"]["checks"]]
     if FAIL in statuses:

@@ -247,13 +247,18 @@ def sysfs_chip_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
     numbers the chips 0, 1, 2 ... in /dev/tenstorrent order, skipping the gaps a
     missing chip leaves.
     """
+    return {chip: bdf for chip, (_, bdf) in enumerate(sorted(dev_bdfs(sys_root).items()))}
+
+
+def dev_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
+    """/dev/tenstorrent number (tt-umd's PCIe ID, with gaps for missing chips) -> PCI address."""
     nodes: dict[int, str] = {}
     for p in (sys_root / "class" / "tenstorrent").glob("tenstorrent!*"):
         try:
             nodes[int(p.name.rsplit("!", 1)[1])] = (p / "device").resolve().name
         except (ValueError, OSError):
             continue
-    return {chip: bdf for chip, (_, bdf) in enumerate(sorted(nodes.items()))}
+    return nodes
 
 
 # ─────────────────────────────────────────────────────────────────────────────

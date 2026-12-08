@@ -141,6 +141,11 @@ _BOARD = "re-run; if it repeats on the same chip, replace that tray's board"
 _VMIN = f"raise that chip's vdd_min to {VMIN_RAISED_MV} mV and retest"
 
 
+def _recovered(c: dict) -> bool:
+    """A post-reset check that found a chip unreadable before the reset loop and readable after it."""
+    return bool((c.get("data") or {}).get("recovered"))
+
+
 def _power_fail(c: dict) -> bool:
     return c["status"] == FAIL and c.get("cause") == "POWER"
 
@@ -196,7 +201,7 @@ ROWS: dict[str, Row] = {
         "CHIP/BOARD",
         f"{_REGLOW}; if it is lost on reset again, replace that tray's board",
         lambda c: c.get("cause") == "CHIP/BOARD"
-        or (_named(RESET_LOST, c["name"]) and c.get("cause") != "POWER-DOWNSTREAM"),
+        or (_named(RESET_LOST, c["name"]) and c.get("cause") != "POWER-DOWNSTREAM" and not _recovered(c)),
         why="the chip answered before the reset and not after: the reset path or the chip itself",
     ),
     "F07": Row(
@@ -393,6 +398,14 @@ ROWS: dict[str, Row] = {
         "re-run the stage and capture the hung state of every chip before any reset; replace nothing on this alone",
         lambda c: not c.get("parts"),
         "every chip stopped together, none first (launch counts moved in lockstep): software or the fabric, not one chip",
+    ),
+    "F35": Row(
+        "chip did not answer before the reset, recovered by it",
+        (POST_RESET_STATE_STABLE,),
+        "PCIE/LINK",
+        f"re-run; if that chip again does not answer before a reset, {_PCIE}",
+        _recovered,
+        "the chip did not answer at the first snapshot and answered after every glx_reset: not a chip lost on reset",
     ),
 }
 

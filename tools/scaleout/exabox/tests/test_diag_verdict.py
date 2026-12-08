@@ -118,6 +118,10 @@ CASES = {
     "F32": (check("busbar_hsc_poll", WARN, "3 poll gap(s)"), "BMC's load and its I2C bus"),
     "F34": (check("busbar_hang"), "capture the hung state of every chip before any reset"),
     "F33": (check("sel_thermal_trip", WARN, "1 SEL temperature trip(s)"), "fans and airflow of the part the SEL names"),
+    "F35": (
+        check("post_reset_state_stable", WARN, parts=[CHIP], cause="PCIE/LINK", data={"recovered": True}),
+        "again does not answer before a reset, reseat UBB2's host PCIe cable",
+    ),
 }
 
 

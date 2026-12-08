@@ -24,7 +24,7 @@ from .captures import SEL_POWER_RE, _sel_since, capture_events, poll_hsc, sel_li
 from .common import SUITE_DIR, call_hook, capture, kill_process_group, log, run_group
 from .device_tests import SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
-from .eth_status import resolve_triage_python, sysfs_chip_bdfs
+from .eth_status import dev_bdfs, resolve_triage_python, sysfs_chip_bdfs
 from .galaxy import format_bdf, name_chips
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 from .resets import recount_chips
@@ -260,12 +260,7 @@ def settle_quiet(label: str, stop: threading.Event, sys_root: Path, python: str,
     once the run is stopped."""
     qcm = _quiet_clock()
     root = sys_root / "class" / "tenstorrent"
-    nodes = {}  # the /dev/tenstorrent number (the idle request's chip id, with gaps for missing chips) -> BDF
-    for n in root.glob("tenstorrent!*"):
-        try:
-            nodes[int(n.name.rsplit("!", 1)[1])] = (n / "device").resolve().name
-        except (ValueError, OSError):
-            continue
+    nodes = dev_bdfs(sys_root)  # the idle request's chip id -> BDF
 
     def read(c: int) -> int | None:
         try:

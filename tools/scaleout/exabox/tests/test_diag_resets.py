@@ -27,7 +27,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import common, resets  # noqa: E402
+from diag import common, resets, snapshot  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 from diag.verdict import verdict_lines  # noqa: E402
 
@@ -348,6 +348,46 @@ class TestFoldPostResetSnapshots(unittest.TestCase):
     def test_a_failed_post_reset_capture_is_a_change(self):
         report = self.fold([Check(name="pcie_enum_count", status=PASS)], [Check(name="snapshot_capture", status=FAIL)])
         self.assertEqual(report["phases"]["snapshot"]["checks"][-1]["status"], WARN)
+
+    def unread_then_recovered(self, parts: list[str]) -> dict:
+        """A chip that read all ones at the first snapshot (the capture failed), and every post-reset snapshot read 32."""
+        error = "RuntimeError('tt-smi -f failed (rc=1): Read 0xffffffff over PCIe ID 29')"
+        before = Check(name="snapshot_capture", status=FAIL, details=error, parts=parts)
+        return self.fold([before], [Check(name="pcie_enum_count", status=PASS)])
+
+    def test_a_chip_unreadable_before_the_reset_and_recovered_is_not_f06(self):
+        report = self.unread_then_recovered(["0000:86:00.0 (UBB4/U6)"])
+        stable = report["phases"]["snapshot"]["checks"][-1]
+        self.assertEqual((stable["status"], stable["cause"]), (WARN, "PCIE/LINK"))
+        text = "\n".join(verdict_lines(report))
+        self.assertIn("F35", text)
+        self.assertNotIn("F06", text)
+        self.assertIn("0000:86:00.0 (UBB4/U6)", text)
+        self.assertIn("did not answer before the reset", stable["details"])
+
+    def test_an_unreadable_chip_the_error_does_not_name_is_unknown(self):
+        report = self.unread_then_recovered([])
+        stable = report["phases"]["snapshot"]["checks"][-1]
+        self.assertEqual(stable["cause"], "UNKNOWN")
+        text = "\n".join(verdict_lines(report))
+        self.assertIn("F35", text)
+        self.assertNotIn("all ones", text)
+
+    def test_an_unreadable_chip_still_unreadable_after_the_reset_is_not_recovered(self):
+        before = Check(name="snapshot_capture", status=FAIL, details="x", parts=["0000:86:00.0 (UBB4/U6)"])
+        report = self.fold([before], [Check(name="snapshot_capture", status=FAIL, details="x")])
+        self.assertNotIn("F35", "\n".join(verdict_lines(report)))
+
+    def test_unread_chips_names_the_chip_by_bdf_tray_and_asic(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "devices" / "0000:86:00.0").mkdir(parents=True)
+            node = root / "class" / "tenstorrent" / "tenstorrent!29"
+            node.mkdir(parents=True)
+            (node / "device").symlink_to(root / "devices" / "0000:86:00.0")
+            error = "tt-smi -f failed (rc=1): Read 0xffffffff over PCIe ID 29; Read 0xffffffff over PCIe ID 7"
+            self.assertEqual(snapshot.unread_chips(error, root), ["PCIe ID 7", "0000:86:00.0 (UBB4/U6)"])
+            self.assertEqual(snapshot.unread_chips("tt-smi -f timed out after 120 s", root), [])
 
 
 if __name__ == "__main__":
