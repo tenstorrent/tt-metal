@@ -357,14 +357,17 @@ class StepInputs:
         h["mt_row"] = (_u32(rows_abs.reshape(1, 1, 1, TILE)), u32, ttnn.ROW_MAJOR_LAYOUT)
         return h
 
-    def host_lanes(self, lane_pos) -> dict[str, tuple[torch.Tensor, object, object]]:
+    def host_lanes(self, lane_pos, rope_shift=None) -> dict[str, tuple[torch.Tensor, object, object]]:
         """Per-LANE inputs (MTP k=1 / any per-lane positions): ``lane_pos[k]`` = position of lane k = tile row ``row0 + k`` for the ``live * rows_per_user``
         live lanes (user k // rpu, row k % rpu); the other pool lanes and the rows outside the pair are dead (position 0, all-zero KV row). Every table of
         ``host`` becomes per-lane: RoPE rows, block-start RoPE rows, ``it_pos`` (the index_tail / length-mask position), selection ``keep_bits`` / ``fill``
         (causal: lane k selects blocks of ITS length ``lane_pos[k] + 1`` and the tail tokens up to ITS position, so row 0 never selects n + 1),
         ``mt_row`` (each lane writes its own KV row u * ctx + P; both rows of a user are written by the same ``main_tail`` program, before sdpa), ``neg_mask``.
         Requires the fused / idx_tail / kv_mode "row" chain (the legacy one-hot ring / slab paths are per-user, not per-lane). The single-vector legacy inputs
-        (``kv_start``, ``mt_start``, ``block_idx`` ...) follow lane 0."""
+        (``kv_start``, ``mt_start``, ``block_idx`` ...) follow lane 0.
+        ``rope_shift`` (image requests, D-329; None = every lane 0 = the tables of the text path, byte for byte): ``rope_shift[k]`` = S of live lane k; the RoPE rows are those of ``P - S`` and of the
+        block start ``(P & ~3) - S`` (``vision.py``); every other table stays on P (KV rows, masks, block index, ring slots are structural).
+        """
         s, r0, rpu = self.s, self.row0, self.rpu
         nl, nlive = s.users * rpu, self.live * rpu
         lane_pos = [int(p) for p in lane_pos]
@@ -406,8 +409,17 @@ class StepInputs:
         rowmask = torch.zeros(TILE)
         rowmask[r0 : r0 + nlive] = 1
         p0 = int(P[r0])
-        cos, sin = self.cos[P].reshape(1, 1, TILE, -1), self.sin[P].reshape(1, 1, TILE, -1)
-        cosb, sinb = self.cos[Pb].reshape(1, 1, TILE, -1), self.sin[Pb].reshape(1, 1, TILE, -1)
+        Pr, Pbr = P, Pb  # the rows the RoPE tables are read at
+        if rope_shift is not None:
+            S = torch.zeros(TILE, dtype=torch.int64)
+            S[r0 : r0 + nlive] = torch.as_tensor([int(v) for v in rope_shift], dtype=torch.int64)
+            Pr, Pbr = P - S, Pb - S
+            if (S < 0).any() or (Pbr < 0).any():
+                raise ValueError(
+                    f"rope shift must be 0 <= S <= block start of the lane position: S {S[r0 : r0 + nlive].tolist()}, lanes {lane_pos}"
+                )
+        cos, sin = self.cos[Pr].reshape(1, 1, TILE, -1), self.sin[Pr].reshape(1, 1, TILE, -1)
+        cosb, sinb = self.cos[Pbr].reshape(1, 1, TILE, -1), self.sin[Pbr].reshape(1, 1, TILE, -1)
 
         def col(vec):
             return vec.reshape(1, 1, TILE, 1).bfloat16()

@@ -92,6 +92,7 @@ class ChunkCtx:
     pos0: int  # position of the chunk's first token
     n_real: int
     n_pad: int
+    vision: Any = None  # ``vision.VisionPrompt`` of an image request (3-D RoPE rows for the QSA layers); None = text
 
 
 # ---------------------------------------------------------------------------------------------------------------- ops protocol
@@ -185,7 +186,9 @@ def chunk_body(
     ops: Ops, ci: ChunkInputs, plan: ShardPlan, binding: Binding, st: ChunkState
 ) -> Generator[Seam, Any, None]:
     """One chunk through all layers for ONE device view; yields a seam at every collective and receives its result."""
-    ctx = ChunkCtx(ci.chunk, plan, binding, ci.chunk.start, ci.chunk.n_real, ci.chunk.n_pad)
+    ctx = ChunkCtx(
+        ci.chunk, plan, binding, ci.chunk.start, ci.chunk.n_real, ci.chunk.n_pad, getattr(ci, "vision", None)
+    )
     staged = ops.stage(plan, ci)
     R = ops.embed(staged)
     for li, L, carry in zip(ops.layer_ids, ops.layers, st.carries):

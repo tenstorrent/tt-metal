@@ -1010,3 +1010,35 @@ def test_only_the_verdict_advance_module_reads_the_flag():
     for f in (pkg / "ttnn").glob("*.py"):
         if f.name not in ("model.py", "mtp_v2.py"):
             assert "QWEN4_VERDICT_ADVANCE" not in f.read_text(), f
+
+
+# ---- image requests (D-329 option B): a generation with a shifted lane runs the host path --------------------------------------------------------------------------------------------------------------------------
+def _shifted(B):
+    return np.array([0, 11] + [0] * (B - 2), dtype=np.int64)  # user 1 is an image request (S = 11), the others are text
+
+
+@pytest.mark.parametrize("level", [1, 2])
+@pytest.mark.parametrize("B", M.VA_LIVE)
+def test_refusal_rope_shift(level, B):
+    """P2 / P1 know no per-user rope offset: a shifted lane in the batch is a ``va_refusals`` entry (and only that)."""
+    assert Bare(B, level).va_refusals() == []
+    assert any("rope shift" in r for r in Bare(B, level, rope_shifts=_shifted(B)).va_refusals())
+
+
+@pytest.mark.parametrize("B", M.VA_LIVE)
+def test_generation_with_a_shifted_lane_runs_the_host_path_like_flag_0(monkeypatch, caplog, expect_error, B):
+    """Level 2 + an image lane: the generation is the flag-0 one (same tokens, host commits, host-fed rounds), with a warning; STRICT raises; the text generation of the same model stays device-advanced."""
+    monkeypatch.delenv(va.STRICT_ENV, raising=False)
+    m = LoopFake(B, 2)
+    m.rope_shifts = _shifted(B)
+    with caplog.at_level(logging.WARNING):
+        _same_as_flag0(m, LoopFake(B, 0), B)
+    assert "rope shift" in caplog.text
+    m = LoopFake(B, 2)
+    m.generate_mtp(_prompts(B), 12)
+    assert any(kw.get("advance") for _, _, kw in m.commits)
+    monkeypatch.setenv(va.STRICT_ENV, "1")
+    m = LoopFake(B, 2)
+    m.rope_shifts = _shifted(B)
+    with expect_error(ValueError, match="rope shift"):
+        m.generate_mtp(_prompts(B), 12)

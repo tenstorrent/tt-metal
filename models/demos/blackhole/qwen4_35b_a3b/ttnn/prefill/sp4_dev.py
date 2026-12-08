@@ -367,7 +367,10 @@ class LayerPF:
         ):  # the pool of the lane lives on ONE pair: the other pair's chips must leave slot lane % 16 of their pool alone
             qp.write_mask = mask_rows
         try:
-            out = qp.forward(x, ctx.binding.qslot, ctx.pos0, t)  # [1,1,tp,2048], the chip's head half
+            kw = (
+                {} if getattr(ctx, "vision", None) is None else {"vision": ctx.vision}
+            )  # image request: 3-D RoPE rows (qsa_prefill.prepare)
+            out = qp.forward(x, ctx.binding.qslot, ctx.pos0, t, **kw)  # [1,1,tp,2048], the chip's head half
         finally:
             qp.write_mask = None
         if tp > n_pad:
@@ -469,6 +472,8 @@ class PleView:
 class Sp4Ops:
     """``sp4.Ops`` for ONE view on the mesh (``Sp4Backend(resolve_mesh=MeshSeams)``)."""
 
+    _vision_req = False  # the running request carries image features (``stage``): its QSA tables are freed even under ``KEEP_PREP_ENV``
+
     def __init__(self, model, io: MeshIO, ple_pf: plem.PlePrefill | None):
         self.model, self.io = model, io
         self.layer_ids = model.layer_ids
@@ -494,11 +499,13 @@ class Sp4Ops:
         return len(self.io._const)
 
     def free_request(self):
-        """Per-request tensors that outlive the request's chunks: the QSA position tables (``KEEP_PREP_ENV`` = 1 keeps them)."""
-        if os.environ.get(KEEP_PREP_ENV, "0") != "1":
-            for L in self.layers:
-                if L.qp is not None:
-                    L.qp.free_prepared()
+        """Per-request tensors that outlive the request's chunks: the QSA position tables (``KEEP_PREP_ENV`` = 1 keeps them; an image request's tables are request-specific and never kept)."""
+        keep, vis, self._vision_req = os.environ.get(KEEP_PREP_ENV, "0") == "1", self._vision_req, False
+        if keep and not vis:
+            return
+        for L in self.layers:
+            if L.qp is not None:
+                L.qp.free_prepared(**({"vision_only": True} if keep else {}))
 
     def trace_mark(self, what: str) -> None:
         persist_guard.trace(what, self.io)
@@ -528,6 +535,22 @@ class Sp4Ops:
                 for a in plan.split(rows)
             ]
             rows_dev = io.shards(shards, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        feat_dev = None
+        vp = getattr(ci, "vision", None)
+        if vp is not None:
+            from models.demos.blackhole.qwen4_35b_a3b import vision
+
+            self._vision_req = True
+
+            # image request: the chunk's feature rows (bf16 bits, zero elsewhere) + the keep mask, one full-width tile tensor per shard (ids stay the RAW ids)
+            feat, img = vision.chunk_features(vp, ci.chunk.start, ci.chunk.n_real, ci.chunk.n_pad)
+            keep = np.broadcast_to((~img).astype(np.float32)[:, None], (img.size, HID))
+            x4 = (
+                lambda t: t.reshape(1, 1, m, HID).expand(1, 4, m, HID).contiguous()
+            )  # noqa: E731  the 4 HC streams carry the same embedding row (ids are expanded to [4, m] above)
+            fs = [x4(torch.from_numpy(np.ascontiguousarray(a)).view(torch.bfloat16)) for a in plan.split(feat)]
+            ks = [x4(torch.from_numpy(np.ascontiguousarray(a)).bfloat16()) for a in plan.split(keep)]
+            feat_dev = (io.shards(fs, ttnn.bfloat16, ttnn.TILE_LAYOUT), io.shards(ks, ttnn.bfloat16, ttnn.TILE_LAYOUT))
         self._tail = np.concatenate([self._tail, ci.tokens[: ci.chunk.n_real]])[
             -2:
         ].copy()  # host n-gram history after this chunk
@@ -536,14 +559,23 @@ class Sp4Ops:
                 int(t) for t in self._tail
             ]  # read by the PLE hand-off (which runs before finish_head)
         self.t_stage += time.perf_counter() - t0
-        return ids_dev, rows_dev, m
+        return (ids_dev, rows_dev, m) if feat_dev is None else (ids_dev, rows_dev, m, feat_dev)
 
     def embed(self, staged):
-        ids, _, m = staged
+        ids, _, m, *img = staged
         out = ttnn.embedding(
             ids, self.model.parts.emb.table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=DRAM
         )
-        return ttnn.reshape(out, (1, 4, m, HID))
+        out = ttnn.reshape(out, (1, 4, m, HID))
+        if (
+            img
+        ):  # image request: ``emb * keep + feat`` == masked_scatter of the feature rows (vision.embed_rows); NOT chip-verified (V2 chip window)
+            feat, keep = img[0]
+            kept = ttnn.multiply(out, keep, memory_config=DRAM)
+            _free(out)
+            out = ttnn.add(kept, feat, memory_config=DRAM)
+            _free(kept)
+        return out
 
     def ple_rows(self, staged):
         return staged[1]

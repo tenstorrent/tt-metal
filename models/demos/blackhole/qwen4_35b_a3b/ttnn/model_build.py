@@ -568,6 +568,11 @@ class ConverterLayer:
             else:
                 self.mix.set_lane_pos(lane_pos, self.cos, self.sin, pd, pairs, hosts=hosts)
 
+    def set_rope_shift(self, lane_shift):
+        """Image requests (D-329): the QSA layers that feed the lane tables read their RoPE rows at ``P - S`` (``layer.QsaShard.set_rope_shift``); None / all zero = the text path."""
+        if self.kind == "qsa" and self.owns_inputs:
+            self.mix.set_rope_shift(lane_shift)
+
     def lane_pos_hosts(self, lane_pos, pd=None, pairs=None):
         """The host half of ``set_lane_pos`` (worker-thread safe, per-device feeds only); None when this layer feeds nothing or the inline path must run."""
         if self.kind == "qsa" and self.owns_inputs and pd is not None:
