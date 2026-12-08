@@ -5,5 +5,5 @@ Rows (blx04 job 186, hedgehog start picture, seeds 42 / 43 / 44, each clip again
 on 1.000 1.000 1.006 1.010 1.005 / 1.000 1.000 0.995 0.994 0.990 / 1.000 1.000 0.997 1.002 0.998;
 off 1.053 1.105 1.111 1.116 1.110 / 1.055 1.099 1.093 1.092 1.087 / 1.056 1.094 1.090 1.096 1.091.
 Every luma plane is byte-equal to the twin's on all three seeds, so luma flicker and frame-0 sharpness are the same (ratio 1.0000); chroma flicker on still pixels is 0.92-0.93 of the twin's.
-Not on ltx-rt yet: 15 s 1344x768, 768x1344 and 768x768 two-pass clips keep their colour as before (first frame about 4-6 % over the picture); their rows are read and their commits wait for a decision on the pass line. 1344x768 at 4, 6 and 8 s wait for their device job.
+Not on ltx-rt: 15 s 1344x768, 768x1344 and 768x768 two-pass clips keep their colour as before (first frame about 4-6 % over the picture); their rows miss the pass line with the trims as they are and their commits wait for a change of the trim or of the line. 1344x768 at 4, 6 and 8 s passed their rows (blx04 job 220) and land next, as a commit of their own.
 [Authored by AI]

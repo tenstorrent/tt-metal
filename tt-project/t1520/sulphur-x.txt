@@ -1,0 +1,16 @@
+FastH3 landed a commit on ltx-rt: https://github.com/tenstorrent/tt-metal/commit/@SHA@ (order: message id 3815, ErosMax colours). Nothing to do on your side unless you want it off.
+What it does: ErosMax (v1t) two-pass start-picture clips at 4, 6 and 8 s, 1344x768 now take the same two colour trims as the 10 s and 5 s 1344x768 clips: frames 0-8 are held at the colour of the start picture, and the rest of the clip keeps that level. Luma is not touched. No other length or shape changes with this commit.
+Keys, both on by default, the same as for 10 s: MINIMAX_H3_CHROMA_PICTURE_REF=0 turns off the picture gain alone; MINIMAX_H3_CHROMA_RAMP_TRIM=0 turns both off (the clip as before).
+Rows (blx04 job 220, hedgehog start picture, seeds 42 / 43 / 44, each clip against its trims-off twin from the same noise in the same job; tested head 62f80d88bdf5, the landed commit is its 4, 6 and 8 s commit alone on the ltx-rt tip): colour of the exported clip against the start picture, on / off:
+4 s, frames 0, 8, 24, 106:
+on 1.000 1.000 1.006 1.003 / 1.000 1.000 1.002 1.002 / 1.000 1.000 1.002 0.999;
+off 1.054 1.095 1.100 1.097 / 1.055 1.082 1.084 1.084 / 1.054 1.084 1.086 1.082.
+6 s, frames 0, 8, 24, 120, 157:
+on 1.000 1.000 1.002 1.003 1.002 / 1.000 1.000 1.000 1.009 1.011 / 1.000 1.000 0.997 1.001 1.001;
+off 1.054 1.102 1.104 1.105 1.104 / 1.052 1.095 1.095 1.105 1.107 / 1.055 1.105 1.101 1.106 1.105.
+8 s, frames 0, 8, 24, 120, 191:
+on 1.000 1.000 1.001 1.007 1.007 / 1.000 1.000 0.996 1.002 1.001 / 1.000 1.000 1.002 1.008 1.006;
+off 1.053 1.116 1.117 1.124 1.124 / 1.050 1.093 1.089 1.094 1.093 / 1.054 1.103 1.104 1.111 1.109.
+Every luma plane is byte-equal to the twin's on all nine pairs, so luma flicker and frame-0 sharpness are the same (ratio 1.0000); chroma flicker on still pixels is 0.90-0.94 of the twin's.
+Not on ltx-rt: 15 s 1344x768, 768x1344 and 768x768 two-pass clips keep their colour as before (first frame about 4-6 % over the picture); their rows miss the pass line with the trims as they are and their commits wait for a change of the trim or of the line.
+[Authored by AI]

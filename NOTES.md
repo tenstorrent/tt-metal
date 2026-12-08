@@ -216,3 +216,29 @@ of chroma magnitude over the picture's on those blocks, and the share of blocks 
 - 5 s push in flight by `land5s` (marker in `tt-project/t1520/5s.marker`); it sends both notes by itself.
 - `tt-project/t1520/sulphur-x.draft.txt`: text for the 4/6/8 s note; fill @JOB@, @ROWS@ (rowstable.sh lines of the three lengths), @LUMA@ (the luma and flicker line from CONTROL.txt), keep @SHA@, save as `sulphur-x.txt` (under 4000 chars), then start `landx` (see "State at 16:00 EST" above).
 - result.json of this run: waiting on `tt-project/t1520/probe1520b.sh`.
+
+## Run 5819 (12-08, 16:00-16:20 EST): 4, 6 and 8 s read, landings behind a gated helper
+- Job 4 (blx04 job 220, head 62f80d88bdf5) rows read: 1344x768 at 4, 6 and 8 s need the trims (off 1.050-1.124) and
+  pass lines 1-4 on seeds 42/43/44 (on 0.996-1.011). ROWS.txt lines 31-39. Controls rerun over all 39 pairs: luma
+  byte-equal 39 of 39 (CONTROL.txt); blocks that still show the picture on 0.996-1.014 against off 1.050-1.128
+  (STILL.txt). Chroma flicker over all 39 pairs 0.90-0.96 of the twin. Sheet and difference video of 6 s seed 42
+  looked at: trims off visibly more saturated at frame 0, trims on matches the picture.
+- Verdicts stand: 5 s pass; 4, 6, 8 s pass; 15 s 1344x768 miss (seed 44 last frame 1.081); portrait 12 of 12 miss;
+  square 12 of 12 miss. Every shape needed the trims.
+- 16:07 EST: the 5 s push of run 5806 (marker t1520-20261208-204933-1385105) had waited 17 min at blx04's load gate
+  with the spill host yyz2-d26u02 down (ssh rc 255) and held the push turn for every task: stopped with
+  `ttp push --stop` (the spec's rule), old helper stopped with `ttp detach --stop land5s`. Old marker and push output
+  kept as `5s.marker.stopped1`, `5s.pushout.stopped1`.
+- New helper `tt-project/t1520/landall.sh`, detached as `landall` (log and rc in tt-project/state/runs/5819/):
+  waits until the spill host answers and `fasth3-checks-spill-pre yyz2-d26u02` passes (or blx04's load is under 20),
+  then per land branch: rebase on origin/ltx-rt, `ttp push --detach`, stop and re-gate a push that sits at the load
+  gate 200 s, on a landing the `landed:` note and the note to sulphur. Order: 5 s (worktree t1520-land, branch
+  ttp/t1520-land, one commit), then 4/6/8 s (t1520-landx, ttp/t1520-landx, one commit on top of 5 s after its rebase).
+  State files in tt-project/t1520/: `5s.landed`, `x.landed` (shas), `5s.noted`, `x.noted`, `5s.sulphur`, `x.sulphur`,
+  `*.pushout`, `*.push`, `*.stops`. Exit: 0 both landed and noted; 2 a push did not pass (read `*.push`, `*.pushout`);
+  3 a land branch is not the one expected commit; 4 gave up after 8 h at the gate; 5 a note text is missing.
+- Next step (a light wake can do it): when landall.rc is 0, `tt-project/t1520/final1520.py > "$TTP_RUN_DIR/result.json"`
+  (the done hand-off with the chat message, cells and three follow-ups), then
+  `ttp obligation receipt o569 "<the two shas, ROWS.txt>"` and `tt-project/harness/bin/tp-commit --check`.
+  When landall.rc is not 0: read landall.log and the push files, fix at standard tier (rerun `landall.sh` detached;
+  it skips what has landed).
