@@ -176,21 +176,15 @@ int owner_rank_of_chip(const tt_fabric::ControlPlane& control_plane, const tt_fa
     // another chip of the mesh, and the bindings it fills cannot tell the difference.
     //
     // The ASIC is found by physical node rather than with get_asic_id_from_fabric_node_id: on the factory-descriptor
-    // path the mapper keeps the live ASIC id, which is not the descriptor's own label.
+    // path the mapper keeps the live ASIC id, which is not the descriptor's own label. Both getters throw, naming the
+    // lookup that failed, for a chip the mapper has not mapped to a chip of the physical system.
     //
     // Note the fabric node, not a coordinate: a caller's coordinate may be submesh-local, so callers resolve it
     // through their own mesh's get_fabric_node_id first, which is what makes the lookup valid.
     const auto& topology_mapper = control_plane.get_topology_mapper();
     const auto& descriptor = topology_mapper.get_physical_system_descriptor();
-    const auto node_id = topology_mapper.find_physical_node_id_from_fabric_node_id(fabric_node_id);
-    const auto asic_id = node_id.has_value() ? descriptor.find_asic_id(*node_id) : std::nullopt;
-    TT_FATAL(
-        asic_id.has_value(),
-        "Cannot determine the rank owning chip {} of mesh {}: the topology mapper has not mapped it to a chip of the "
-        "physical system.",
-        fabric_node_id.chip_id,
-        *fabric_node_id.mesh_id);
-    return static_cast<int>(descriptor.get_mpi_rank_for_asic(*asic_id));
+    const auto node_id = topology_mapper.get_physical_node_id_from_fabric_node_id(fabric_node_id);
+    return static_cast<int>(descriptor.get_mpi_rank_for_asic(descriptor.get_asic_id(node_id)));
 }
 
 }  // namespace
@@ -1576,7 +1570,9 @@ int MeshDeviceImpl::owner_rank(const MeshCoordinate& coord) const {
         shape().dims());
     const auto fabric_node_id = get_fabric_node_id(coord);
     // The world communicator the MetalEnv retained when it was constructed. The current world would not do: callers can
-    // install another one with set_current_world() while the mesh and its owners stay the same.
+    // install another one with set_current_world() while the mesh and its owners stay the same. The owners' ranks come
+    // from the control plane, which read the current world when it initialized; the documented contract makes the two
+    // numberings the same.
     const auto& world = metal_env().full_world_distributed_context();
     // A split job's communicator is its sub-context's, and nothing here translates ranks into it (see the TODO in
     // coowner_context). That includes the shortcut below, which a sub-context of one rank would also take.
