@@ -187,7 +187,9 @@ def write_chunk_metadata(
     One function because both are per-chunk state a captured trace reads from fixed addresses, and the
     scale is silent when stale: the buffer is initialised to ones, so a missed refresh applies no
     temperature rather than failing, and the traced reference gate cannot see the difference: measured,
-    it moves that gate's asserted layers from 0.989719 to 0.981986, still clear of its 0.96 bar.
+    it moves that gate's asserted layers from 0.989719 to 0.981986, still clear of its 0.96 bar. That is
+    the llama4 scale; a stale SSMax buffer is not a no-op (ones are the terms of position e - 1 for every
+    row, or of the previous chunk), so SSMax depends on this refresh before every read.
     ``values`` is (slot_id, actual_start, actual_end).
     """
     assert len(values) == 3, f"expected 3 values, got {len(values)}"
@@ -371,8 +373,9 @@ class RotarySetup:
 
         Here because it is the same kind of object as cos/sin -- position-derived, SP-sharded on the
         same axis -- but NOT returned in the rope_tensors dict: everything in there is build-once
-        static and this is rewritten every chunk. It belongs to ChunkMetadata. Ones-initialised so an
-        unrefreshed buffer is a no-op rather than garbage.
+        static and this is rewritten every chunk. It belongs to ChunkMetadata. Ones-initialised, which makes
+        an unrefreshed buffer a no-op for the llama4 scale only: SSMax terms of [1, 1] give every position the
+        factor scale_h + bias_h, so an SSMax buffer must be refreshed before every read.
 
         ``kv_actual_isl`` returns the buffer already carrying that offset's scale, in one host build
         rather than ones-then-refresh. Used for the per-offset set the traced path pre-builds (#55126).

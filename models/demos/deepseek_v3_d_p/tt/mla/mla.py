@@ -67,13 +67,13 @@ class ttMLA:
 
     @staticmethod
     def weight_names(
-        has_output_gate: bool = False, direct_q: bool = False, *, ssmax: bool = False, owns_kv: bool = True
+        has_output_gate: bool = False, *, direct_q: bool = False, ssmax: bool = False, owns_kv: bool = True
     ) -> list[str]:
         """Cache-file stems for this MLA flavour. ``g_proj`` is appended only for gated MLA (Kimi-K3):
         adding it to ``MLA_WEIGHT_NAMES`` unconditionally would make every existing non-gated cache
         report itself incomplete via ``check_cache_complete`` and get rebuilt. ``direct_q`` (Mistral Large 4)
         names ``q_proj`` instead of the q_lora weights, ``ssmax`` adds the layer's SSMax weight, and ``owns_kv``
-        False (see ``owns_kv``) drops the KV branch. ``ssmax`` and ``owns_kv`` are keyword-only: a positional flag
+        False (see ``owns_kv``) drops the KV branch. ``direct_q``, ``ssmax`` and ``owns_kv`` are keyword-only: a positional flag
         meant for one must never land in the other."""
         names = ttMLA.MLA_WEIGHT_NAMES
         if direct_q:
@@ -89,7 +89,7 @@ class ttMLA:
         derives it."""
         return ttMLA.weight_names(
             bool(getattr(config, "mla_use_output_gate", False)),
-            config.q_lora_rank is None,
+            direct_q=config.q_lora_rank is None,
             ssmax=has_ssmax(config),
             owns_kv=ttMLA.owns_kv(config, layer_idx),
         )
@@ -267,8 +267,8 @@ class ttMLA:
         has_output_gate: bool = False,
         kv_only: bool = False,
         indexer_key_only: bool = False,
-        direct_q: bool = False,
         *,
+        direct_q: bool = False,
         ssmax: bool = False,
     ) -> bool:
         """Check that the dense MLA weight cache files exist, plus the indexer tensorbins when sparse.
@@ -286,7 +286,7 @@ class ttMLA:
         globs = (
             {name: pin + ".tensorbin" for name, pin in ttMLA.KV_WEIGHT_GLOBS.items()}
             if kv_only
-            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q, ssmax=ssmax)}
+            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q=direct_q, ssmax=ssmax)}
         )
         for name, suffix in globs.items():
             if not pattern_exists(f"{cache_name_prefix}.{name}{suffix}", "MLA"):
