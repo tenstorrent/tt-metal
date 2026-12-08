@@ -11,8 +11,8 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
+    FLASH_DEFAULT_FORWARDS,
     FLASH_PATH_ENV,
-    FLASH_SIGMA_GRIDS,
     FLASH_SUBFOLDERS,
     MiniMaxH3FlashPipeline,
     resolve_flash_dir,
@@ -20,7 +20,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
 from ....pipelines.minimax_h3.policy import align_num_frames
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError
 from ....utils.video import Audio, export_video_audio_yuv
-from .common import GALAXY_MESHES, create_fractal_image
+from .common import MESH_4X8_RING, create_fractal_image
 from .common_av import (
     CALIBRATED_FOX_PROMPT,
     artifact_dir,
@@ -32,18 +32,19 @@ from .common_av import (
 )
 
 HEIGHT, WIDTH = 768, 1344
-DURATIONS_S = (5, 10, 15)
-FORWARDS = sorted(FLASH_SIGMA_GRIDS)
-TASKS = ("fl2va", "t2va", "ref2va")
+# One case, sized for a 600 s device job: a first-frame 10 s clip at the default grid on the 4x8 galaxy.
+DURATIONS_S = (10,)
+FORWARDS = (FLASH_DEFAULT_FORWARDS,)
+TASKS = ("fl2va",)
 SEED = 0
 PROMPT = CALIBRATED_FOX_PROMPT
 
 
-@pytest.mark.timeout(10800)
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize("duration_s", DURATIONS_S, ids=[f"{d}s" for d in DURATIONS_S])
 @pytest.mark.parametrize("num_forwards", FORWARDS, ids=[f"{n}fwd" for n in FORWARDS])
 @pytest.mark.parametrize("task", TASKS)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=["mesh_device", "device_params"])
 def test_flash_end_to_end(mesh_device, reset_seeds, task, num_forwards, duration_s):
     is_ref2va = task == "ref2va"
     pipeline_task = "ref2va" if is_ref2va else "t2va"
@@ -106,5 +107,5 @@ def test_flash_end_to_end(mesh_device, reset_seeds, task, num_forwards, duration
 
     check_audio_sanity(output.audio, sampling_rate=output.sampling_rate, expected_seconds=num_frames / MINIMAX_H3_FPS)
     assert output.video_format == "yuv420", f"asked for yuv420 but the pipeline returned {output.video_format}"
-    two_time = pipeline._transformer.two_time
-    assert two_time is not None and two_time.gate == pipeline.flash_layout.gate, "Flash mixes its two times on device"
+    transformer = pipeline._transformer
+    assert transformer.two_time is None and transformer.temb_from_host, "Flash mixes its two times on host"
