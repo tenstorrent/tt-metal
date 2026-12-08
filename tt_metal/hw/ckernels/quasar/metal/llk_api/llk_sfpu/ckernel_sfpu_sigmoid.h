@@ -55,7 +55,8 @@ inline void _calculate_sigmoid_group_() {
             (j * ckernel::math::SFP_ROWS) >> 1,
             0 /*lreg_ind_hi*/);
     }
-    // No thread MAD/SIMPLE op while a macro slot fires: pair 0's EXP issues in cycle 3, the last macro's MAD in cycle N.
+    // No thread op on the sub-unit of a firing macro slot (MAD slots fire in cycles 1..N, EXP slots in 3..N+2); the NOPs
+    // hold SFPADD j until after the last MAD slot and after EXP j (cycle j+3).
 #pragma GCC unroll 4
     for (int j = N; j < 4 + (N == 4 ? SIGMOID_MACRO_PAD : 0); j++) {
         TTI_SFPNOP(0, 0, 0);
