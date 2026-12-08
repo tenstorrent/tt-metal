@@ -73,12 +73,13 @@ MODES = ("untraced", "traced")
 # one Galaxy. LoudBox: estimates from a dev LoudBox, scaled by the K3.1 CI / dev LoudBox ratio per mode (1.02 untraced,
 # 1.04 traced). K3.1 Galaxy 4x4 is the mean of two CI hosts with SP on mesh axis 0. The other Galaxy 4x4 and Galaxy 4x4
 # subtorus values were taken with SP on mesh axis 1; the boxes now run SP on axis 0 and those values are due a
-# re-centre from CI.
+# re-centre from CI. GLM-5.3 Galaxy long traced and GLM-5.3 shared-layer Galaxy warm traced: one CI run (single
+# sample), which read faster than the earlier centres.
 _TARGETS_MS = {
     "Galaxy": {
         "kimi_k3_1": (2.13, 1.76, 5.60, 5.26),
-        "glm_5_3": (2.37, 1.79, 5.98, 5.52),
-        "glm_5_3-no_indexer": (1.52, 1.16, 1.52, 1.16),
+        "glm_5_3": (2.37, 1.79, 5.98, 5.32),
+        "glm_5_3-no_indexer": (1.52, 1.12, 1.52, 1.16),
     },
     "Galaxy 4x4": {
         "kimi_k3_1": (2.01, 1.80, 6.03, 5.72),
