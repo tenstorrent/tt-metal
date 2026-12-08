@@ -91,7 +91,7 @@ for ((t = 0; t < WAIT_SECS; t += 30)); do
     stamp "the runner exited before publishing its KV table; files it wrote to its cache: [$(written_to_cache | tr '\n' ' ')]"
     exit 1
   }
-  stamp "runner starting ($(wc -l < "${OUT}/ttrun.log") rank log lines)"
+  stamp "runner starting ($(cat "${OUT}/ttrun.log" 2>/dev/null | wc -l) rank log lines)"
   sleep 30
 done
 [ -f "${TABLE}" ] || { stamp "no KV table within ${WAIT_SECS}s"; exit 1; }
