@@ -277,3 +277,29 @@ Open:
 1. Host-mix post (`postm1465.sh flashm1`, run by `m2-1465.sh`): its noise step failed (`FAILED noise P1`): line 46 calls system `python3 -I hostmix1465.py noise`, which has no numpy. Fix: project python there (and at line 74, the verdict step); rerun the post (it skips what exists); then read `postm/VERDICT-P1.txt`, `PAIR-P1.txt`, `PAIR-P3.txt`, `CRISP-P1.txt`, `ref/ROWS-ref.txt`, open `postm/crops/P1-*.jpg`, post `ROWS hyperflow host mix` (under 1,100 characters).
 2. S against O, seeds 42/43: bg-stability detached as `bgsvo` (rc 0 at 23:58 PST): read `/home/smarton/fasth3/data/t1465/post/BG-SvO.txt`. VBench: list `/home/smarton/fasth3/data/t1465/post/vb/o61.list` (7 rows) is ready but `fasth3-score --list` ended rc 75, route none (both Beanfield hosts rc 255, exabox connection down). Wait check: `tt-project/harness/bin/fasth3-score-bean up` (75 while down). Then `ttp detach vbo61b --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1465/post/vb/o61.list`, and post `ROWS flash vbench port O`.
 3. Hand-off: result.json in the run folder with the chat `message`, `cells`, `no_push`; clean-up of frames and caches only once every row is written.
+
+## State at 12-08 00:06 PST (run 5515, after its 4th compaction)
+
+Done since the last state:
+- `ROWS hyperflow host mix` POSTED in two parts at 00:01 PST (`/home/smarton/fasth3/data/t1465/postm/notes/hm1.txt`, `hm2.txt`).
+  Verdicts: stream pair P1 NOT VISIBLE (largest luma move 0.18 grey levels against 0.5; last frame 35.99 against
+  35.93 dB); against task 1420's CPU reference P2 NO CLOSER by the rule (PSNR +0.32 dB against the 0.5 line).
+  Not a landing candidate. Post outputs under `/home/smarton/fasth3/data/t1465/postm/` (VERDICT-P1, PAIR-P1/2/3,
+  NOISE-P1/2/3, CRISP-P1, ref/ROWS-ref.txt, ref/more.txt, ref/first.txt, crops/, clips/, look/).
+- The post's python fix (lines 46 and 74 of postm1465.sh run hostmix1465.py under the project python): 4a314228eb03.
+- S against O on the final head, background stability (`/home/smarton/fasth3/data/t1465/post/BG-SvO.txt`, base O,
+  arm S): seed 42 ratio_own 1.337 (counts yes, iou 0.71), seed 43 1.039 (iou 0.99). Seed 44 on record (task 1445's
+  head 10155687b2b4): 0.893. Three-seed mean 1.09. Seed 42 is over the rule's 1.10. Looked at
+  `post/look/svo-s42-OS.jpg`, `svo-s42-swim.jpg`, `svo-s42-S-strip.jpg`: at seed 42 S and O are different scenes
+  from the same noise; no smear, doubling or slide by eye in either.
+
+Open:
+1. `ROWS flash vbench port O`: post the interim part (background rows, rule reading, VBench O at 42/43 not known).
+2. VBench of `/home/smarton/fasth3/data/t1465/post/vb/o61.list` (7 rows): NO scoring route at 00:04 PST
+   (`fasth3-score-bean up` rc 75; `fasth3-exabox-conn up` rc 1, tunnel down). When one is up:
+   `ttp detach vbo61b --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1465/post/vb/o61.list`,
+   then the O-per-seed and S-minus-O table (rule: 3-seed mean of S minus O at least -0.004 on each dimension and no
+   background-stability row over 1.10) and the last part of the note.
+3. Clean-up (frames under out/*/frames, caches under port/ and served/), `du -sh`, `tp-commit --check`.
+4. o569: progress due by about 01:50 PST; receipt only when the vbench-port-O note is complete.
+5. result.json of this run: `waiting` on the scoring route, standard wake.
