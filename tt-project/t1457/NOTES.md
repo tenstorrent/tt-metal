@@ -69,6 +69,30 @@ GitHub ssh from blx04 has refused since the 21:36 PST reboot ("Permission denied
 access bridge from the user's workstation, so nothing on blx04 repairs it. User step notified from this run
 (`ttp notify --step sign-in`, check `tt-project/t1457/gh-ssh.sh`). Never create, copy or load a key for it.
 
+## State at 23:08 PST 12-07 (run 5495; the coordinator's 22:52 PST update is the rule now)
+
+- `ttp config FastH3 checks.test_run_max` reads 2. The parked checks run (run 5489, pid 4188739, head ddc859a8060c)
+  was left in place: its own log (`tt-project/state/runs/5489/checks.out` line 19) already counts 2 workers, so the
+  update's premise (a parked run keeps the old count) does not hold here and a restart would only lose its place.
+  Noted to the coordinator.
+- Device-test gate: SETTLED. blx04 job 992 (task 1484, chain c1484a) on ddc859a8060c: `not ended in 565 s`, pytest
+  rc 124, cut while compiling kernels cold (log tail only `BuildKernels | compiled` lines), no failure line. The one
+  error-level line (`Op | mesh_partition of tensor dim 3 along mesh axis 0 ...`, log line 152) is once in every job
+  log of the rig, the passing swap jobs and trees without Flash included (`/home/smarton/fasth3/data/t1429/out/hffe1`,
+  `/home/smarton/fasth3/data/t1419/out/hfo`). By the 22:36 PST rule it does not hold the push. In the sulphur note use
+  the "did not finish" variant and name both cuts (jobs 777 and 992).
+- Open gates: (i) the parked checks of run 5489 (held by host load, 51 on 32 cores at 23:06 PST; no checks.rc yet);
+  (iii) GitHub ssh from blx04 (`git@github.com: Permission denied (publickey)` through the access bridge's agent
+  socket; user step sent by run 5489).
+- The push needs a model run: an `on_pass_cmd` has no `TTP_RUN_DIR`, and the size rule reads
+  `$TTP_RUN_DIR/ponytail.json`. On the wake: `cp tt-project/state/runs/5489/ponytail.json $TTP_RUN_DIR/` first.
+- Follow-ups after the landing, once (22:52 PST update point 4): (a) the two after-landing cuts of the lean review
+  (share `_TIME_EMBEDDER_KEYS` and the key prefixes with the Turbo pipeline; drop the ref2va dead code and the
+  single-valued parametrizes of the device test); (b) the unused device time_embedder
+  (`models/tt_dit/models/transformers/minimax_h3/transformer_minimax_h3.py` about line 379; changes the converted
+  cache; needs its own device run). My two notes (stub in the release test; state left by a failed second adopt) stay
+  in the summary.
+
 ### Draft of the note to sulphur (fill <SHA> and the device-case sentence)
 
 FastH3 landed HyperFlow Flash on ltx-rt as a model option of its own: tenstorrent/tt-metal commit <SHA>
