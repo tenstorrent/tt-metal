@@ -536,6 +536,31 @@ def test_reshape_tile_layout_only_change_shape(device):
 
 
 @pytest.mark.parametrize(
+    "shape, padded_shape, output_shape",
+    [
+        ((2, 3, 16, 64), (2, 3, 64, 64), (6, 16, 64)),
+        ((2, 3, 16, 64), (2, 3, 64, 64), (1, 6, 16, 64)),
+        ((2, 3, 16, 40), (2, 3, 32, 96), (3, 2, 16, 40)),
+    ],
+    ids=["rank_change", "leading_dims_merge", "width_over_padded"],
+)
+def test_reshape_view_of_over_padded_tile_input(shape, padded_shape, output_shape, device):
+    """ttnn.reshape that keeps the last two dims of a TILE tensor padded past the next multiple of 32, as
+    ttnn.tilize_with_val_padding gives: the output is a view that shares the input's buffer and holds its values."""
+    torch_input = full_range_input(shape, ttnn.bfloat16, nan=False, negative_zero=False)
+    row_major = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, device=device)
+    input_tensor = ttnn.tilize_with_val_padding(row_major, list(padded_shape), 0.0)
+    assert tuple(input_tensor.padded_shape) == padded_shape
+    values = ttnn.to_torch(input_tensor)
+
+    output = ttnn.reshape(input_tensor, output_shape)
+
+    assert tuple(output.shape) == output_shape
+    assert output.buffer_address() == input_tensor.buffer_address()
+    assert_exact(values.reshape(output_shape), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
     "input_shape, output_shape",
     [
         ((1, 8, 8), (1, 16, 4)),
@@ -1264,3 +1289,194 @@ def test_reshape_docstring_supported_inputs(dtype, layout, buffer_type, device):
     assert output.layout == layout
     assert output.memory_config().buffer_type == buffer_type
     assert_exact(ttnn.to_torch(input_tensor).reshape(1, 1, 100, 64), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "input_shape, output_shape",
+    [
+        ((4,), (1, 1, 2, 2)),
+        ((1, 1, 2, 2), (4,)),
+        ((1, 3, 5, 7), (7, 5, 3)),
+        ((2, 32, 17), (2, 17, 32)),
+        ((1, 256, 1024), (1, 256, 16, 64)),
+        ((16, 33, 1), (176, 3, 1)),
+    ],
+)
+# Row-major reshape ignores pad_value, so it runs once; tile padding runs with each value (a fractional value
+# truncates, an out-of-range one saturates).
+@pytest.mark.parametrize(
+    "layout, pad_value",
+    [(ttnn.ROW_MAJOR_LAYOUT, None)] + [(ttnn.TILE_LAYOUT, value) for value in (None, 0, 255, 1.999, 300.0)],
+)
+@pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG])
+def test_reshape_uint8(device, input_shape, output_shape, layout, memory_config, pad_value):
+    torch_input = full_range_input(input_shape, ttnn.uint8)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.uint8, layout=layout, device=device, memory_config=memory_config
+    )
+    output = ttnn.reshape(input_tensor, output_shape, pad_value=pad_value)
+
+    assert output.dtype == ttnn.uint8
+    assert output.layout == layout
+    assert_exact(torch_input.reshape(output_shape), ttnn.to_torch(output))
+
+    # to_torch drops tile padding, so read the physical tile and check the lanes outside the logical h x w.
+    if layout == ttnn.TILE_LAYOUT and pad_value is not None:
+        h, w = ((1,) + tuple(output_shape))[-2:]
+        padded = output.cpu().to_torch_with_padded_shape()
+        padded = padded.reshape(-1, padded.shape[-2], padded.shape[-1])
+        in_padding = torch.ones(padded.shape[-2:], dtype=torch.bool)
+        in_padding[:h, :w] = False
+        expected = min(int(pad_value), 255)
+        assert (padded[:, in_padding] == expected).all(), f"expected tile padding to equal {expected}"
+
+
+@pytest.mark.parametrize(
+    "strategy, core_grid",
+    [
+        (ttnn.ShardStrategy.HEIGHT, ttnn.CoreGrid(y=4, x=1)),
+        (ttnn.ShardStrategy.WIDTH, ttnn.CoreGrid(y=1, x=3)),
+        (ttnn.ShardStrategy.BLOCK, ttnn.CoreGrid(y=2, x=3)),
+    ],
+)
+@pytest.mark.parametrize("pad_value", [None, 5, 1.999])
+def test_reshape_uint8_sharded(device, strategy, core_grid, pad_value):
+    # The output height 48 is not a tile multiple, so an explicit pad_value takes the sharded fill branch.
+    input_shape, output_shape = (1, 1, 128, 96), (1, 1, 48, 256)
+    torch_input = full_range_input(input_shape, ttnn.uint8)
+    sharded_config = ttnn.create_sharded_memory_config(
+        shape=input_shape,
+        core_grid=core_grid,
+        strategy=strategy,
+        use_height_and_width_as_shard_shape=False,
+    )
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device, memory_config=sharded_config
+    )
+    output = ttnn.reshape(input_tensor, output_shape, pad_value=pad_value)
+
+    assert output.dtype == ttnn.uint8
+    assert output.memory_config().is_sharded()
+    assert_exact(torch_input.reshape(output_shape), ttnn.to_torch(output))
+
+    if pad_value is not None:
+        h, w = output_shape[-2:]
+        interleaved = ttnn.sharded_to_interleaved(output, ttnn.DRAM_MEMORY_CONFIG)
+        padded = interleaved.cpu().to_torch_with_padded_shape()
+        padded = padded.reshape(-1, padded.shape[-2], padded.shape[-1])
+        in_padding = torch.ones(padded.shape[-2:], dtype=torch.bool)
+        in_padding[:h, :w] = False
+        expected = min(int(pad_value), 255)
+        assert (padded[:, in_padding] == expected).all(), f"expected tile padding to equal {expected}"
+
+
+@pytest.mark.parametrize("pad_value", [None, 5])
+def test_reshape_uint8_interleaved_to_sharded(device, pad_value):
+    # Interleaved input, sharded output: the padded output height 48 takes the sharded fill branch.
+    input_shape, output_shape = (1, 1, 128, 96), (1, 1, 48, 256)
+    torch_input = full_range_input(input_shape, ttnn.uint8)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    output_config = ttnn.create_sharded_memory_config(
+        shape=output_shape,
+        core_grid=ttnn.CoreGrid(y=2, x=1),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=False,
+    )
+    output = ttnn.reshape(input_tensor, output_shape, memory_config=output_config, pad_value=pad_value)
+
+    assert output.memory_config().is_sharded()
+    assert_exact(torch_input.reshape(output_shape), ttnn.to_torch(output))
+
+    if pad_value is not None:
+        h, w = output_shape[-2:]
+        padded = ttnn.sharded_to_interleaved(output, ttnn.DRAM_MEMORY_CONFIG).cpu().to_torch_with_padded_shape()
+        padded = padded.reshape(-1, padded.shape[-2], padded.shape[-1])
+        in_padding = torch.ones(padded.shape[-2:], dtype=torch.bool)
+        in_padding[:h, :w] = False
+        assert (padded[:, in_padding] == pad_value).all(), f"expected tile padding to equal {pad_value}"
+
+
+# (input shape, [W, Z, Y, X]) per layout, each within the rules of the ttnn.reshape_on_device docstring.
+_RESHAPE_ON_DEVICE_CASES = {
+    ttnn.TILE_LAYOUT: [
+        ((1, 2, 64, 64), (1, 1, 128, 64)),  # same last dim: a view of the input
+        ((1, 2, 64, 64), (2, 1, 32, 128)),
+        ((1, 2, 64, 96), (1, 2, 96, 64)),  # neither last dim is a multiple of the other
+        ((1, 2, 64, 64), (-1, 1, 32, 128)),  # W inferred
+    ],
+    ttnn.ROW_MAJOR_LAYOUT: [
+        ((1, 2, 50, 64), (1, 1, 100, 64)),  # same last dim: a view of the input
+        ((1, 2, 32, 64), (1, 2, 64, 32)),
+        ((1, 2, 30, 32), (1, 2, 10, 96)),  # the larger last dim is 3 times the smaller
+        ((1, 2, 30, 16), (1, 2, 60, 8)),
+        ((1, 2, 30, 8), (1, -1, 15, 16)),  # Z inferred
+    ],
+}
+# ROW_MAJOR last dims that are not both multiples of 8, which need a BFLOAT16 input.
+_RESHAPE_ON_DEVICE_BFLOAT16_CASES = [((1, 2, 30, 10), (1, 2, 20, 15)), ((1, 2, 30, 16), (1, 2, 40, 12))]
+
+
+def _reshape_on_device_needs_l1_input(dtype, layout, input_last_dim, output_last_dim, device):
+    """The DRAM rule of the ttnn.reshape_on_device docstring: a ROW_MAJOR input whose last dim changes, with both last
+    dims multiples of 8, can be in DRAM only with rows that are a multiple of 32 bytes on Wormhole, or of 64 bytes on
+    Blackhole."""
+    row_bytes = input_last_dim * (2 if dtype == ttnn.bfloat16 else 4)
+    return (
+        layout == ttnn.ROW_MAJOR_LAYOUT
+        and input_last_dim != output_last_dim
+        and input_last_dim % 8 == 0
+        and output_last_dim % 8 == 0
+        and row_bytes % (64 if ttnn.device.is_blackhole(device) else 32) != 0
+    )
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.reshape_on_device))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.reshape_on_device))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.reshape_on_device))
+def test_reshape_on_device_docstring_supported_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs every dtype, layout and interleaved buffer type the ttnn.reshape_on_device docstring lists, keeping and
+    changing the last dim as its rules allow. A reshape that changes the last dim also runs into every interleaved
+    buffer type the docstring lists; one that keeps it gives a view of the input."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    cases = _RESHAPE_ON_DEVICE_CASES[layout]
+    if dtype == ttnn.bfloat16 and layout == ttnn.ROW_MAJOR_LAYOUT:
+        cases = cases + _RESHAPE_ON_DEVICE_BFLOAT16_CASES
+    for input_shape, output_shape in cases:
+        output_last_dim = torch.empty(input_shape).reshape(output_shape).shape[-1]
+        if input_buffer_type == ttnn.BufferType.DRAM and _reshape_on_device_needs_l1_input(
+            dtype, layout, input_shape[-1], output_last_dim, device
+        ):
+            continue
+        input_tensor = ttnn.from_torch(
+            full_range_input(input_shape, dtype),
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            memory_config=interleaved_memory_config(input_buffer_type),
+        )
+        expected = ttnn.to_torch(input_tensor).reshape(output_shape)
+        same_last_dim = output_last_dim == input_shape[-1]
+        output_memory_config = input_tensor.memory_config()
+        if not same_last_dim:
+            output_memory_config = interleaved_memory_config(output_buffer_type)
+        for memory_config in (output_memory_config, None):
+            output = ttnn.reshape_on_device(input_tensor, *output_shape, memory_config=memory_config)
+
+            assert output.dtype == dtype
+            assert output.layout == layout
+            assert output.memory_config() == (memory_config or input_tensor.memory_config())
+            if same_last_dim:
+                assert output.buffer_address() == input_tensor.buffer_address()
+            assert_exact(expected, ttnn.to_torch(output))
+
+
+def test_reshape_on_device_rejects_unaligned_dram_rows(device, expect_error):
+    """A BFLOAT16 ROW_MAJOR input in DRAM with rows of 48 bytes, reshaped to a new width, breaks the DRAM rule of the
+    ttnn.reshape_on_device docstring. The op raises instead of returning misplaced rows."""
+    input_tensor = ttnn.from_torch(
+        torch.ones(1, 1, 96, 24), dtype=ttnn.bfloat16, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    with expect_error(RuntimeError, "multiple of the DRAM alignment"):
+        ttnn.reshape_on_device(input_tensor, 1, 1, 48, 48)

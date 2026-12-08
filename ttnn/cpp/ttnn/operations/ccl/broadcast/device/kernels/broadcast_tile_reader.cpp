@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
+#include "api/tensor/noc_traits.h"
 #include <cstdint>
 #include <utility>
-#include "ttnn/operations/ccl/shared_with_host/sharded_tensor_addr_gen.hpp"
-#include "ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
 
 using address_t = uint32_t;
 
@@ -34,45 +36,29 @@ void kernel_main() {
         uint32_t tile_id_start = get_arg_val<uint32_t>(arg_idx++);
         uint32_t tile_id_end = get_arg_val<uint32_t>(arg_idx++);
 
-#ifdef SHARDED
-        typedef ShardedInfo<
-            get_compile_time_arg_val(4),
-            get_compile_time_arg_val(5),
-            get_compile_time_arg_val(6),
-            get_compile_time_arg_val(7),
-            get_compile_time_arg_val(8),
-            get_compile_time_arg_val(9),
-            get_compile_time_arg_val(10)>
-            tensor_shard_info;
-        // Sharded addrgen
-        const auto [mapping_table, rt_increment] =
-            experimental::shard_addr_gen_utils::get_shard_map<tensor_shard_info>(get_arg_addr(arg_idx++));
-        experimental::ShardedAddrGen<tensor_shard_info> tensor0_addrgen = {
-            .bank_base_address = tensor_address0, .shard_array = mapping_table};
-#else
+        // Interleaved and sharded tensors both go through the TensorAccessor.
         constexpr auto tensor0_args = TensorAccessorArgs<4>();
         auto tensor0_addrgen = TensorAccessor(tensor0_args, tensor_address0);
-#endif
+
+        Noc noc;
+        CircularBuffer cb0(cb0_id);
 
         uint32_t tile_id = tile_id_start;
         while (tile_id < tile_id_end) {
-            cb_reserve_back(cb0_id, packet_size_in_pages);
-            const uint32_t l1_write_addr_base = get_write_ptr(cb0_id);
+            cb0.reserve_back(packet_size_in_pages);
+            const uint32_t l1_write_addr_base = cb0.get_write_ptr();
             uint32_t l1_write_addr = l1_write_addr_base;
 
             uint32_t num_pages_to_read = std::min(tile_id_end - tile_id, packet_size_in_pages);
             for (uint32_t j = 0; j < num_pages_to_read; j++) {
-#ifdef SHARDED
-                noc_async_read_page(tile_id, tensor0_addrgen, l1_write_addr);
-#else
-                noc_async_read_page(tile_id, tensor0_addrgen, l1_write_addr);
-#endif
+                noc.async_read(
+                    tensor0_addrgen, CoreLocalMem<uint8_t>(l1_write_addr), tensor0_page_size, {.page_id = tile_id}, {});
                 l1_write_addr += tensor0_page_size;
                 tile_id++;
             }
 
-            noc_async_read_barrier();
-            cb_push_back(cb0_id, packet_size_in_pages);
+            noc.async_read_barrier();
+            cb0.push_back(packet_size_in_pages);
         }
     }
 }

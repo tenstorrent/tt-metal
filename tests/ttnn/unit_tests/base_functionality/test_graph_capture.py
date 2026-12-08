@@ -139,29 +139,28 @@ def test_graph_capture_without_memory_config(device):
     )
 
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-    tt_out = ttnn.operations.moreh.dot(tt_input, tt_other, dtype=ttnn.bfloat16, output=None)
+    tt_out = ttnn.matmul(tt_input, tt_other, transpose_b=True, dtype=ttnn.bfloat16)
     captured_graph = ttnn.graph.end_graph_capture()
 
-    # Note: High-level function tracing (ttnn::moreh_dot) was removed from decorators.hpp
-    # Now only device operations are captured. Find MorehDotOperation
-    moreh_dot_op = None
+    # Find MatmulDeviceOperation
+    matmul_op = None
     for node in captured_graph:
-        if node.get("node_type") == "function_start" and node.get("params", {}).get("name") == "MorehDotOperation":
-            moreh_dot_op = node
+        if node.get("node_type") == "function_start" and node.get("params", {}).get("name") == "MatmulDeviceOperation":
+            matmul_op = node
             break
 
-    assert moreh_dot_op is not None, "MorehDotOperation should be in the captured graph"
+    assert matmul_op is not None, "MatmulDeviceOperation should be in the captured graph"
 
-    # MorehDotOperation arguments — now contain real serialized content
-    node_moreh = moreh_dot_op["arguments"]
-    assert "DataType::BFLOAT16" in node_moreh[0]
-    assert "MemoryConfig(" in node_moreh[0]
-    assert "ComputeKernelConfig(" in node_moreh[0]
-    assert "HiFi4" in node_moreh[0]
+    # MatmulDeviceOperation arguments
+    node_matmul = matmul_op["arguments"]
+    assert "DataType::BFLOAT16" in node_matmul[0]
+    assert "MemoryConfig(" in node_matmul[0]
+    assert "ComputeKernelConfig(" in node_matmul[0]
+    assert "HiFi2" in node_matmul[0]
 
-    assert "Tensor(" in node_moreh[1]
-    assert "Shape([1, 1, 1, 32])" in node_moreh[1]
-    assert "DataType::BFLOAT16" in node_moreh[1]
+    assert "Tensor(" in node_matmul[1]
+    assert "Shape([1, 1, 1, 32])" in node_matmul[1]
+    assert "DataType::BFLOAT16" in node_matmul[1]
 
     # tt::tt_metal::create_device_tensor
     create_tensor_op = None
@@ -308,25 +307,24 @@ def test_graph_capture_without_memory_config_json_output(device):
     )
 
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-    tt_out = ttnn.operations.moreh.dot(tt_input, tt_other, dtype=ttnn.bfloat16, output=None)
+    tt_out = ttnn.matmul(tt_input, tt_other, transpose_b=True, dtype=ttnn.bfloat16)
     captured_graph = ttnn.graph.end_graph_capture()
     data = GraphTracerUtils.serialize_graph(captured_graph)
 
     assert "content" in data
     assert isinstance(data["content"], list)
-    # Note: High-level function tracing (ttnn::moreh_dot) was removed from decorators.hpp
-    # Now only device operations are captured: MorehDotOperation, create_device_tensor
+    # Only device operations are captured: MatmulDeviceOperation, create_device_tensor
     assert len(data["content"]) == 2
 
-    # --- Content item 0: MorehDotOperation (device operation) ---
+    # --- Content item 0: MatmulDeviceOperation (device operation) ---
     item0 = data["content"][0]
-    assert item0["operation"] == "MorehDotOperation"
+    assert item0["operation"] == "MatmulDeviceOperation"
     assert len(item0["arguments"]) == 2
     # The new serialized format produces rich content that the regex parser
     # stores as UnparsedElement. Verify key data is present.
     arg0_raw = str(item0["arguments"][0])
     assert "DataType::BFLOAT16" in arg0_raw
-    assert "HiFi4" in arg0_raw
+    assert "HiFi2" in arg0_raw
     arg1_raw = str(item0["arguments"][1])
     assert "Tensor" in arg1_raw
 

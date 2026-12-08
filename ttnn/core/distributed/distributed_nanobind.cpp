@@ -4,7 +4,7 @@
 
 #include "ttnn/distributed/distributed_nanobind.hpp"
 
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <nanobind/stl/map.h>
 
 #include <tt_stl/reflection.hpp>
@@ -27,16 +27,17 @@
 
 #include "ttnn-nanobind/nanobind_helpers.hpp"
 #include "ttnn-nanobind/small_vector_caster.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/system_mesh.hpp>
-#include <tt-metalium/maybe_remote.hpp>
-#include <tt-metalium/distributed_host_buffer.hpp>
+#include <tt-metalium/experimental/mesh_device_ownership.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/vocabulary/maybe_remote.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <internal/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 #include "ttnn/types.hpp"
@@ -345,6 +346,16 @@ void py_module(nb::module_& mod) {
               in-use state. Call before closing a mesh that has carved submeshes so the shared
               command queue is idle, otherwise close throws "cq is in use by child submesh".
         )doc")
+        .def(
+            "lowest_occupied_compute_l1_address",
+            [](const MeshDevice& self) { return self.lowest_occupied_compute_l1_address(); },
+            R"doc(
+           Lowest L1 address occupied by an L1 buffer, as reported by the mesh's global allocator and the
+           active sub-devices' allocators, or None when they report no L1 buffer. This is the address the
+           runtime checks a program's circular buffers against (they must end below it). It does not cover
+           the L1_SMALL region, which sits above all L1 buffers, nor per-core (HYBRID mode) allocations held
+           by each device's own allocator. It is a snapshot of current allocations.
+       )doc")
         .def(
             "compute_with_storage_grid_size",
             &MeshDevice::compute_with_storage_grid_size,
@@ -1720,6 +1731,42 @@ void py_module(nb::module_& mod) {
             Raises:
                 RuntimeError: If ``mesh_coord`` is outside the mesh's shape, or names a device this
                     rank does not drive.
+        )doc");
+    m_experimental.def(
+        "get_owner_rank",
+        &tt::tt_metal::experimental::get_owner_rank,
+        nb::arg("mesh_device"),
+        nb::arg("mesh_coord"),
+        R"doc(
+            MPI rank that drives the device at ``mesh_coord``.
+
+            Answers for devices other ranks drive too, and on meshes this rank drives no device
+            of, from this process's control plane and without communicating, so ranks need not
+            call it together.
+
+            The rank is in the world communicator that the mesh's MetalEnv retained when the
+            MetalEnv was constructed: the current world at that time. It is not a rank in a
+            per-mesh or compute-only communicator, which can number ranks differently. The
+            control plane records each chip's rank from the current world when it initializes,
+            which is after the MetalEnv is constructed (lazily, and again if the fabric config
+            changes). So callers must keep the same rank numbering in the current world from
+            constructing the MetalEnv until its first mesh is open. Installing another current
+            world after that does not change the answer. Throws in a job split into sub-contexts
+            (``TT_RUN_SUBCONTEXT_ID``).
+
+            Experimental API; may change.
+
+            Args:
+                mesh_device (MeshDevice): Mesh device.
+                mesh_coord (MeshCoordinate): Coordinate of the chip, local to ``mesh_device``.
+
+            Returns:
+                Rank: The owning rank.
+
+            Raises:
+                RuntimeError: If ``mesh_coord`` has the wrong number of dimensions or is outside
+                    the mesh's shape, if the topology mapper has not mapped the coordinate's chip to
+                    a chip of the physical system, or if the job is split into sub-contexts.
         )doc");
     ttnn::pipeline_module::bind_blitz_decode_pipeline(m_experimental);
     ttnn::pipeline_module::bind_pipeline_builder(m_experimental);

@@ -4,15 +4,16 @@
 
 #pragma once
 
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
 
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include <hostdevcommon/fabric_common.h>
+#include <hostdevcommon/fabric_router_shape.h>
 #include <optional>
 #include <cstdint>
 #include <vector>
@@ -157,6 +158,7 @@ struct FabricEriscDatamoverConfig {
     // Global
     static constexpr std::size_t eth_channel_sync_size = 16;
     std::size_t handshake_addr = 0;
+    std::size_t inter_domain_ctrl_address = 0;
     std::size_t edm_channel_ack_addr = 0;
     std::size_t termination_signal_address = 0;  // pad extra bytes to match old EDM so handshake logic will still work
     std::size_t edm_local_sync_address = 0;
@@ -271,8 +273,14 @@ struct FabricEriscDatamoverConfig {
     std::array<std::size_t, builder_config::num_max_sender_channels> sender_channel_ack_noc_ids = {};
     std::array<NocCmdBuf, builder_config::num_max_sender_channels> sender_channel_ack_cmd_buf_ids = {};
 
-    // emd vcs
-    std::size_t edm_noc_vc = 0;
+    // The router's pair of EDM NoC VCs: forwards to the next router go out on one, writes to its own chip on the other.
+    std::size_t edm_noc_vc_forward = 0;
+    std::size_t edm_noc_vc_local_write = 0;
+    // Sets the pair from the forward VC: local writes take the next EDM VC, wrapping around.
+    void set_edm_noc_vcs(std::size_t forward_vc) {
+        edm_noc_vc_forward = forward_vc;
+        edm_noc_vc_local_write = DEFAULT_NOC_VC + ((forward_vc - DEFAULT_NOC_VC + 1) % NUM_EDM_NOC_VCS);
+    }
 
     // Fabric channel allocator for L1 memory management
     // Points to the primary allocator (typically static allocator for single-pool configs)
@@ -345,10 +353,26 @@ size_t log_worker_to_fabric_edm_sender_rt_args(const std::vector<uint32_t>& args
 
 // What a fabric graph already knows about a router, handed in instead of worked out by the builder.
 // Sender vectors are by flat sender channel (VC0's, then VC1's, then VC2's).
+// VC2 routes over the domain's mesh, which may span several of the workload's meshes.
+struct Vc2DomainInputs {
+    uint32_t y = 0, x = 0, rows = 0, cols = 0;                // this chip in the domain's mesh
+    eth_chan_directions facing = eth_chan_directions::COUNT;  // COUNT: off the domain's edges, or landing
+    // by domain direction: the router on this chip facing it, COUNT if none
+    std::array<eth_chan_directions, 4> routers{
+        eth_chan_directions::COUNT, eth_chan_directions::COUNT, eth_chan_directions::COUNT, eth_chan_directions::COUNT};
+    bool translates = false;  // a landing that maps the workload's chip ids onto the domain's
+};
+
 struct RouterGraphInputs {
     RouterChannelLayout layout;       // this router's channels
     std::vector<bool> injection;      // acquires a protected ring (bubble flow control)
     std::vector<bool> serviced;       // a channel, or a slot stock services anyway
+    bool inter_domain = false;
+    bool on_domain_edge = false;
+    std::optional<Vc2DomainInputs> vc2_domain;
+    std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer;  // a link the control plane does not know
+    // per VC with eth edges here, whether they carry first-level ACKs
+    std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> first_level_ack{};
 };
 
 /*
@@ -477,6 +501,14 @@ public:
     // Helper for `get_compile_time_args`
     void get_telemetry_compile_time_args(uint32_t risc_id, std::unordered_map<std::string, uint32_t>& named_args) const;
 
+    // The router's shape (hostdevcommon/fabric_router_shape.h): get_compile_time_args emits it as args, the kernel
+    // reads it back from them, and it sizes the router's runtime args.
+    [[nodiscard]] RouterShape get_router_shape() const;
+
+    // Every runtime-arg value, before packing. The counts say how much of each block is packed.
+    [[nodiscard]] RouterRuntimeArgValues get_runtime_arg_values() const;
+
+    // The runtime args as words, in the order the router reads them.
     [[nodiscard]] std::vector<uint32_t> get_runtime_args() const;
 
     void connect_to_downstream_edm(FabricDatamoverBuilderBase* downstream_builder);
@@ -566,6 +598,11 @@ public:
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc_ = std::nullopt;
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_receiver_channels_per_vc_ = std::nullopt;
     std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info_ = std::nullopt;
+    bool inter_domain_ = false;
+    bool on_domain_edge_ = false;
+    std::optional<Vc2DomainInputs> vc2_domain_;
+    std::optional<std::pair<FabricNodeId, chan_id_t>> link_peer_;
+    std::array<std::optional<bool>, builder_config::MAX_NUM_VCS> graph_first_level_ack_{};
 
     bool build_in_worker_connection_mode = false;
     size_t firmware_context_switch_interval = default_firmware_context_switch_interval;
@@ -579,6 +616,9 @@ public:
     uint32_t local_tensix_relay_num_buffers = 0;  // Number of buffers in the local relay channel
 
 private:
+    // The number of sender channels this router has on a VC (its actual counts, else the config's).
+    [[nodiscard]] size_t get_actual_sender_channel_count(uint32_t vc) const;
+
     // Per-RISC channel servicing flags [risc_id][channel_id]
     std::array<std::array<bool, builder_config::num_max_sender_channels>, builder_config::MAX_NUM_VCS> is_sender_channel_serviced_{};
     std::array<std::array<bool, builder_config::num_max_receiver_channels>, builder_config::MAX_NUM_VCS> is_receiver_channel_serviced_{};
