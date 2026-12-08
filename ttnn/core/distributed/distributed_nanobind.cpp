@@ -30,6 +30,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
+#include <tt-metalium/experimental/mesh_device_ownership.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
@@ -1730,6 +1731,42 @@ void py_module(nb::module_& mod) {
             Raises:
                 RuntimeError: If ``mesh_coord`` is outside the mesh's shape, or names a device this
                     rank does not drive.
+        )doc");
+    m_experimental.def(
+        "get_owner_rank",
+        &tt::tt_metal::experimental::get_owner_rank,
+        nb::arg("mesh_device"),
+        nb::arg("mesh_coord"),
+        R"doc(
+            MPI rank that drives the device at ``mesh_coord``.
+
+            Answers for devices other ranks drive too, and on meshes this rank drives no device
+            of, from this process's control plane and without communicating, so ranks need not
+            call it together.
+
+            The rank is in the world communicator that the mesh's MetalEnv retained when the
+            MetalEnv was constructed: the current world at that time. It is not a rank in a
+            per-mesh or compute-only communicator, which can number ranks differently. The
+            control plane records each chip's rank from the current world when it initializes,
+            which is after the MetalEnv is constructed (lazily, and again if the fabric config
+            changes). So callers must keep the same rank numbering in the current world from
+            constructing the MetalEnv until its first mesh is open. Installing another current
+            world after that does not change the answer. Throws in a job split into sub-contexts
+            (``TT_RUN_SUBCONTEXT_ID``).
+
+            Experimental API; may change.
+
+            Args:
+                mesh_device (MeshDevice): Mesh device.
+                mesh_coord (MeshCoordinate): Coordinate of the chip, local to ``mesh_device``.
+
+            Returns:
+                Rank: The owning rank.
+
+            Raises:
+                RuntimeError: If ``mesh_coord`` has the wrong number of dimensions or is outside
+                    the mesh's shape, if the topology mapper has not mapped the coordinate's chip to
+                    a chip of the physical system, or if the job is split into sub-contexts.
         )doc");
     ttnn::pipeline_module::bind_blitz_decode_pipeline(m_experimental);
     ttnn::pipeline_module::bind_pipeline_builder(m_experimental);

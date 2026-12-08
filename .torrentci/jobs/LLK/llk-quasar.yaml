@@ -12,12 +12,13 @@ jobs:
           from-job: llk-ci-image
           image: llk-ci
         resources:
+          # The shard runs 40 forked xdist workers; one worker per CPU; 40Gi was OOM-killed.
           requests:
-            cpu: '32'
-            memory: 40Gi
+            cpu: '40'
+            memory: 80Gi
             ephemeral-storage: 20Gi
           limits:
-            memory: 40Gi
+            memory: 80Gi
             ephemeral-storage: 30Gi
     env:
       - name: CHIP_ARCH
@@ -52,12 +53,13 @@ jobs:
           from-job: llk-ci-image
           image: llk-ci
         resources:
+          # The shard runs 40 forked xdist workers; one worker per CPU; 40Gi was OOM-killed.
           requests:
-            cpu: '32'
-            memory: 40Gi
+            cpu: '40'
+            memory: 80Gi
             ephemeral-storage: 20Gi
           limits:
-            memory: 40Gi
+            memory: 80Gi
             ephemeral-storage: 30Gi
     env:
       - name: CHIP_ARCH

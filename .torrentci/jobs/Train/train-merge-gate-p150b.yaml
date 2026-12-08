@@ -1,0 +1,286 @@
+---
+# Merge Gate train-merge-gate-tests: the tt-train C++ tests, four GTEST shards on
+# one p150b each, against release-build's tree. GitHub extracts the same
+# tarball over a full checkout, so the kernels and sources resolve from the
+# checkout and the libraries from the tarball.
+jobs:
+  - id: train-merge-gate-p150b-0
+    name: tt-train merge gate p150b (shard 0)
+    description: "Run shard 0 of 4 of the Merge Gate tt-train C++ tests on one p150b against the Release build"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_RUNTIME_ROOT
+        value: /workspace
+      - name: TT_METAL_HOME
+        value: /workspace
+      - name: PYTHONPATH
+        value: /workspace
+      - name: LD_LIBRARY_PATH
+        value: /workspace/build/lib
+      - name: TEST_DATA_DIR
+        value: /workspace/data
+      - name: ENABLE_CI_ONLY_TT_TRAIN_TESTS
+        value: '1'
+      - name: GTEST_TOTAL_SHARDS
+        value: '4'
+      - name: GTEST_SHARD_INDEX
+        value: '0'
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            # Over the checkout, as GitHub's setup-job does.
+            - tar -I zstd -xf ttm_any.tar.zst
+      - id: train
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p generated/test_reports
+            - >-
+              build/tt-train/tests/ttml_tests
+              --gtest_output=xml:generated/test_reports/ctest_report.xml
+              --gtest_filter="-*NIGHTLY*"
+  - id: train-merge-gate-p150b-1
+    name: tt-train merge gate p150b (shard 1)
+    description: "Run shard 1 of 4 of the Merge Gate tt-train C++ tests on one p150b against the Release build"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_RUNTIME_ROOT
+        value: /workspace
+      - name: TT_METAL_HOME
+        value: /workspace
+      - name: PYTHONPATH
+        value: /workspace
+      - name: LD_LIBRARY_PATH
+        value: /workspace/build/lib
+      - name: TEST_DATA_DIR
+        value: /workspace/data
+      - name: ENABLE_CI_ONLY_TT_TRAIN_TESTS
+        value: '1'
+      - name: GTEST_TOTAL_SHARDS
+        value: '4'
+      - name: GTEST_SHARD_INDEX
+        value: '1'
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            # Over the checkout, as GitHub's setup-job does.
+            - tar -I zstd -xf ttm_any.tar.zst
+      - id: train
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p generated/test_reports
+            - >-
+              build/tt-train/tests/ttml_tests
+              --gtest_output=xml:generated/test_reports/ctest_report.xml
+              --gtest_filter="-*NIGHTLY*"
+  - id: train-merge-gate-p150b-2
+    name: tt-train merge gate p150b (shard 2)
+    description: "Run shard 2 of 4 of the Merge Gate tt-train C++ tests on one p150b against the Release build"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_RUNTIME_ROOT
+        value: /workspace
+      - name: TT_METAL_HOME
+        value: /workspace
+      - name: PYTHONPATH
+        value: /workspace
+      - name: LD_LIBRARY_PATH
+        value: /workspace/build/lib
+      - name: TEST_DATA_DIR
+        value: /workspace/data
+      - name: ENABLE_CI_ONLY_TT_TRAIN_TESTS
+        value: '1'
+      - name: GTEST_TOTAL_SHARDS
+        value: '4'
+      - name: GTEST_SHARD_INDEX
+        value: '2'
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            # Over the checkout, as GitHub's setup-job does.
+            - tar -I zstd -xf ttm_any.tar.zst
+      - id: train
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p generated/test_reports
+            - >-
+              build/tt-train/tests/ttml_tests
+              --gtest_output=xml:generated/test_reports/ctest_report.xml
+              --gtest_filter="-*NIGHTLY*"
+  - id: train-merge-gate-p150b-3
+    name: tt-train merge gate p150b (shard 3)
+    description: "Run shard 3 of 4 of the Merge Gate tt-train C++ tests on one p150b against the Release build"
+    # The test step's 15 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+    env:
+      - name: LOGURU_LEVEL
+        value: INFO
+      - name: TT_LOGGER_LEVEL
+        value: warn
+      - name: TT_METAL_RUNTIME_ROOT
+        value: /workspace
+      - name: TT_METAL_HOME
+        value: /workspace
+      - name: PYTHONPATH
+        value: /workspace
+      - name: LD_LIBRARY_PATH
+        value: /workspace/build/lib
+      - name: TEST_DATA_DIR
+        value: /workspace/data
+      - name: ENABLE_CI_ONLY_TT_TRAIN_TESTS
+        value: '1'
+      - name: GTEST_TOTAL_SHARDS
+        value: '4'
+      - name: GTEST_SHARD_INDEX
+        value: '3'
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            # Over the checkout, as GitHub's setup-job does.
+            - tar -I zstd -xf ttm_any.tar.zst
+      - id: train
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - mkdir -p generated/test_reports
+            - >-
+              build/tt-train/tests/ttml_tests
+              --gtest_output=xml:generated/test_reports/ctest_report.xml
+              --gtest_filter="-*NIGHTLY*"

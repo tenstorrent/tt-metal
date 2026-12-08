@@ -34,8 +34,17 @@ template <BroadcastType bcast_type>
 constexpr DataCopyType unary_bcast_data_copy_type =
     (bcast_type == BroadcastType::NONE) ? DataCopyType::A2D : DataCopyType::B2D;
 
-template <BroadcastType bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+// exact_col_bcast: COL keeps -0.0 and NaN in a 16-bit DEST (MOVB2D, slower than ELWADD).
+// keep_zero_sign = false: -0.0 and subnormals land in DEST as +0.0, for SFPU ops that mishandle them.
+template <
+    BroadcastType bcast_type,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    bool exact_col_bcast = false,
+    bool keep_zero_sign = true>
 ALWI void unary_bcast_init(uint32_t icb) {
+    static_assert(
+        !exact_col_bcast || bcast_type == BroadcastType::COL, "exact_col_bcast applies only to COL broadcast");
+    static_assert(keep_zero_sign || !exact_col_bcast, "exact_col_bcast keeps -0.0");
     // NOTE: no call_line parameter here — a defaulted call_line would let a stale 2-arg
     // unary_bcast_init(icb, ocb) call (the removed full init) compile with ocb silently taken as
     // call_line. The sentinel still tracks the operand; only the source line for this specific call
@@ -57,8 +66,18 @@ ALWI void unary_bcast_init(uint32_t icb) {
     } else {
         UNPACK((llk_unpack_A_init<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false>(
             false, false /*transpose within 16x16 face*/, icb)));
-        MATH((llk_math_eltwise_unary_datacopy_init<unary_bcast_data_copy_type<bcast_type>, is_fp32_dest_acc_en, bcast_type>(
-            icb)));
+        MATH((llk_math_eltwise_unary_datacopy_init<
+              unary_bcast_data_copy_type<bcast_type>,
+              is_fp32_dest_acc_en,
+              bcast_type,
+              false /*is_int_fpu_en*/,
+              PackMode::Default,
+              false /*acc_to_dest*/,
+              exact_col_bcast>(icb)));
+        if constexpr (bcast_type != BroadcastType::COL || exact_col_bcast || !keep_zero_sign) {
+            // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0.
+            MATH((ckernel::math::_configure_copy_zero_flag_state_(dst_format, keep_zero_sign)));
+        }
     }
 #endif
 #else
