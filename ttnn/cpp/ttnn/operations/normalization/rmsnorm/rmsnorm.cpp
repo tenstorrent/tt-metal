@@ -9,14 +9,13 @@
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_device_operation.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_common.hpp"
+#include "ttnn/operations/normalization/layernorm/layernorm.hpp"
 #include "ttnn/device.hpp"
 
 namespace ttnn {
 
 DeviceComputeKernelConfig rmsnorm_default_compute_config(tt::ARCH arch) {
-    bool approx_mode = true;
-    bool fp32_acc = false;
-    return init_device_compute_kernel_config(arch, std::nullopt, tt::tt_metal::MathFidelity::HiFi4, approx_mode, fp32_acc);
+    return layernorm_default_compute_config(arch);
 }
 
 Tensor rms_norm(
@@ -67,7 +66,20 @@ Tensor rms_norm(
     auto arch = input_tensor.storage_type() == StorageType::DEVICE ? input_tensor.device()->arch()
                                                                    : ttnn::GetDefaultDevice()->arch();
     ttnn::verify_numerical_configuration(arch, compute_kernel_config);
-    auto kernel_config_val = compute_kernel_config.value_or(rmsnorm_default_compute_config(arch));
+    // fp32 accumulation can overflow L1 with a ROW_MAJOR weight or bias, and DEST with subblock_w > 4. Those cases
+    // use HiFi4, math_approx_mode=true, fp32_dest_acc_en=false, the default of rms_norm_pre/post_all_gather.
+    const bool row_major_affine = (weight.has_value() && weight->layout() == Layout::ROW_MAJOR) ||
+                                  (bias.has_value() && bias->layout() == Layout::ROW_MAJOR);
+    const auto* sharded_config = program_config.has_value()
+                                     ? std::get_if<prim::LayerNormShardedMultiCoreProgramConfig>(&*program_config)
+                                     : nullptr;
+    const auto default_config = rmsnorm_default_compute_config(arch);
+    const bool wide_subblock =
+        sharded_config != nullptr && sharded_config->subblock_w > ttnn::get_dest_reg_count(default_config);
+    auto kernel_config_val = compute_kernel_config.value_or(
+        row_major_affine || wide_subblock
+            ? init_device_compute_kernel_config(arch, std::nullopt, tt::tt_metal::MathFidelity::HiFi4, true, false)
+            : default_config);
     return ttnn::prim::layer_norm(
         input_tensor,
         epsilon,
