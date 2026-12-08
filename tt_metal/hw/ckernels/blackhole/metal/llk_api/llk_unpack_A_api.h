@@ -52,7 +52,8 @@ inline void llk_unpack_A_init_impl(
         StateDiscard<std::uint32_t>(transpose_of_faces),
         StateDiscard<std::uint32_t>(within_face_16x16_transpose)));
 
-    _llk_unpack_A_init_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
+    // Production makes no block call that reads the replay record, so no init stores it
+    _llk_unpack_A_init_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, false>(
         transpose_of_faces, within_face_16x16_transpose, tensor_shape, src_format, dst_format);
 }
 
@@ -65,8 +66,13 @@ inline void llk_unpack_A_impl(
     const std::uint32_t address, const std::uint32_t src_format, const std::uint32_t dst_format) {
     WAYPOINT("UPAW");
     // A size-mode or DHT_GRANULARITY kernel keeps main's per-tile Z stride writes (the longer body)
-    _llk_unpack_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, LLK_DATACOPY_SIZE_MODE>(
-        address, src_format, dst_format);
+    _llk_unpack_A_<
+        BType,
+        acc_to_dest,
+        binary_reuse_dest,
+        unpack_to_dest,
+        LLK_DATACOPY_SIZE_MODE,
+        LLK_U2D_MAIN_HANDSHAKE>(address, src_format, dst_format);
     WAYPOINT("UPAD");
 }
 
@@ -168,8 +174,13 @@ inline void llk_unpack_A_block(
 
     for (std::uint32_t tile_index = start_tile_index; tile_index < start_tile_index + ntiles; tile_index++) {
         WAYPOINT("UPAW");
-        _llk_unpack_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest, LLK_DATACOPY_SIZE_MODE>(
-            address, unpack_src_format[operand_id], unpack_dst_format[operand_id]);
+        _llk_unpack_A_<
+            BType,
+            acc_to_dest,
+            binary_reuse_dest,
+            unpack_to_dest,
+            LLK_DATACOPY_SIZE_MODE,
+            LLK_U2D_MAIN_HANDSHAKE>(address, unpack_src_format[operand_id], unpack_dst_format[operand_id]);
         address += offset_address;
         WAYPOINT("UPAD");
     }

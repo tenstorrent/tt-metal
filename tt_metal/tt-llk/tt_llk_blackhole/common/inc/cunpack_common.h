@@ -188,6 +188,40 @@ inline void reset_config_context()
     TTI_SETC16(UNPACK_MISC_CFG_CfgContextOffset_0_ADDR32, 0x0000);
 }
 
+// switch_config_context from the caller's copy of the context, so the global is not reloaded after the volatile stores.
+inline void switch_config_context_from(const std::uint32_t context_used)
+{
+    unp_cfg_context = 1 - context_used;
+    if (context_used == 0)
+    {
+        TTI_SETC16(UNPACK_MISC_CFG_CfgContextOffset_0_ADDR32, 0x0101);
+    }
+    else
+    {
+        TTI_SETC16(UNPACK_MISC_CFG_CfgContextOffset_0_ADDR32, 0x0000);
+    }
+}
+
+// Which block body the replay buffer holds: only _llk_unpack_A_init_ with clear_block_record clears it (the other unpack inits leave it, so a
+// block call after another op's init needs an A init in between); the unpack A block call records its own.
+// An unpack A value is the face count, with a half bit while only that half is held.
+enum class BlockReplayBody : std::uint8_t
+{
+    None      = 0,
+    UnpackA_1 = 1,
+    UnpackA_2 = 2,
+    UnpackA_4 = 4,
+};
+constexpr std::uint8_t BLOCK_REPLAY_HALF_0 = 0x10;
+constexpr std::uint8_t BLOCK_REPLAY_HALF_1 = 0x20;
+
+// Internal linkage: a kernel that never reads the record (no block call) drops the variable and the inits' stores to it.
+static inline BlockReplayBody &block_replay_body()
+{
+    static BlockReplayBody body = BlockReplayBody::None;
+    return body;
+}
+
 // Sync on unpacker idle via waiting busy contexts counter 0
 inline void wait_for_idle()
 {
@@ -963,7 +997,15 @@ inline void config_unpacker_x_end(const std::uint32_t face_r_dim)
     }
 }
 
+// Wait for the math thread's post for this tile and consume it: the unpack stall holds the MOP's UNPACRs, the sync stall the SEMGET.
 inline void wait_for_dest_available()
+{
+    TTI_SEMWAIT(p_stall::STALL_SYNC | p_stall::STALL_UNPACK, semaphore::t6_sem(semaphore::MATH_DONE), p_stall::STALL_ON_ZERO);
+    TTI_SEMGET(semaphore::t6_sem(semaphore::MATH_DONE));
+}
+
+// Pairs with math_unpack_to_dest_math_ready_risc_ack, where the math thread takes MATH_DONE back itself.
+inline void wait_for_dest_available_unpack_to_dest_max()
 {
     t6_semaphore_wait_on_max<p_stall::STALL_UNPACK>(semaphore::UNPACK_TO_DEST);
 }

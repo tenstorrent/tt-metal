@@ -67,7 +67,7 @@ inline void topk_xl_split_perf_unpack_mock(std::uint32_t elements)
             return;
         }
         (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
+        wait_for_dest_available_unpack_to_dest_max();
         t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
         if (elements < ELEMENTS_PER_TILE)
         {
@@ -179,7 +179,7 @@ inline void topk_xl_split_perf_math_drain_copy(std::uint32_t elements, std::uint
             _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        math_unpack_to_dest_math_ready();
+        math_unpack_to_dest_math_ready_risc_ack();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);
