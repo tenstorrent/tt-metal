@@ -135,6 +135,9 @@ ARMS = {
     "eu": "euler",
     "2p": "lcm",
     "2e": "euler",  # 2e = the two-pass keys under the Euler step
+    "2r": "lcm",  # t1482 lever B: LCM small pass, the 3 refines under the Euler step (set in the hand-off hook)
+    "r3": "lcm",  # t1482 lever B, the addendum's arm 2h: refine denoise 0.35 (2h and 2j are arms of 1449 here)
+    "r4": "lcm",  # t1482 lever B, the addendum's arm 2j: refine denoise 0.45
     "2b": "euler",
     "2q": "lcm",
     "se": "euler",
@@ -178,6 +181,9 @@ TWO = (
     "2i",
     "2p",
     "2e",
+    "2r",
+    "r3",
+    "r4",
     "2b",
     "2q",
     "2h",
@@ -225,6 +231,8 @@ DENOISE_OF = {
     "2d": "0.5",
     "2c": "0.2",
     "2g": "0.4",
+    "r3": "0.35",
+    "r4": "0.45",
 }  # the refine's denoise (policy: above 0 and at most 0.5; 0.3 when unset)
 COLOR_OF = {  # MINIMAX_H3_REFINE_COLOR
     "ch": "handoff",
@@ -589,6 +597,9 @@ def test_t1482(mesh_device):
         req["handoff_sigma"] = float(args[2])
         req["handoff_mode"] = str(args[10]) if len(args) > 10 else str(kw.get("mode"))
         out = handoff0(*args, **kw)
+        if cur.get("arm") == "2r":  # the pipeline reads the sampler once per stage: the refine steps under Euler
+            os.environ["MINIMAX_H3_SAMPLER"] = "euler"
+            req["refine_sampler"] = "euler"
         try:  # the upscaler's output and what the later matches need
             np.save(ROOT / f"{cur['name']}.up.npy", out.detach().float().cpu().numpy())
             held["small_rows"] = args[0].detach().float().cpu()

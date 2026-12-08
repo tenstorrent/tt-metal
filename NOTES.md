@@ -39,3 +39,22 @@ See the last line of this file's log below.
 - Device job: files being written in tt-project/t1482 (drive_t1482.py and run1482.sh are sed copies of 1449's;
   still to add: arms 2r/2h/2j in the driver, R=/home/smarton/fasth3/data/t1482 staging by prep1482.sh, HEAD.sha,
   blx04-submit.sh, chain, spec). Then CPU start proof (check + collect), device-lint, detached chain, hand off waiting.
+
+## State at 22:27 PST 12-07 (run 5474, after 6th compaction)
+Lever A is measured and read (crops and difference pictures first, then numbers). ROWS note `pixel-trim`: see Log below for whether it is posted.
+Results root /home/smarton/fasth3/private/erosmax-colour/t1482/{rows,clips,stills}; tables /tmp/t1482/table-ps.txt, table-pg.txt.
+Per-clip constants (d_u, d_v, gain): s44 -0.822 -0.007 0.9651; s42 -0.901 +0.132 0.9631; s43 -0.987 +0.007 0.9586; pan -0.704 +1.424 1.0037.
+C0 chroma / own frame 0 at 2,4,8,24,48,120 (a0 = same clip through the same second export, no trim; ps = shift; pg = gain):
+- s44 a0 1.029 1.035 1.040 1.041 1.043 1.060 | ps 1.000 1.002 1.007 1.008 1.011 1.028 | pg 1.000 1.001 1.004 1.004 1.007 1.023
+- s42 a0 1.026 1.033 1.047 1.048 1.054 1.058 | ps 0.997 1.001 1.013 1.013 1.020 1.023 | pg 0.995 0.997 1.009 1.009 1.015 1.018
+- s43 a0 1.034 1.040 1.050 1.053 1.054 1.054 | ps 1.000 1.004 1.013 1.016 1.017 1.017 | pg 0.996 0.999 1.006 1.008 1.010 1.009
+Join frame1/frame0: a0 1.017 1.016 1.024; ps 0.987 0.985 0.988; pg 0.982 0.979 0.982 (both miss 0.99-1.01: the rise is a ramp, a constant over-corrects frame 1).
+C3 fur mean (8/24/120): a0 1.483 1.933 2.140; ps 1.483 1.947 2.143; pg 1.480 1.940 2.143. C4 sign 0.300/0.295/0.296 -> ps 0.299/0.294/0.296, pg 0.301/0.296/0.297. C5 15,0,9 px same. C6 0.831,0.846,0.824 same. C7 trim CPU 0.18-0.28 s a clip.
+Pan (ex2 s44): near-copy [] -> []; hitch 8.726 -> 8.734 ps, 8.728 pg; kept_min 0.38 same; chroma/frame0 a0 0.996 0.997 0.996 1.005 0.978 0.984 1.012; ps 0.978 0.979 0.976 0.982 0.953 0.960 0.985 (worse); pg as a0 (gain 1.0037).
+Look (subagent, 18 fur pairs + joins + pan + difference pictures): fur identical; no visible step 0->1; ps on pan measures toward cyan (R -2.2, G +0.9, B +1.4), not visible; pg adds a 1-level chroma dither in flat coloured areas, only visible at 8x contrast.
+Verdict lever A: neither form holds every line. ps misses C0 (all seeds) and join, pulls the pan 2-4 % down. pg closest: C0 inside at frames 2-24, misses s42 f48 (1.015) and s44 f120 (1.023), misses join (0.98), does nothing on pan. Nothing of lever A lands as is. Levers the rows name: a ramped per-frame gain; holding latent means during the refine's sampling.
+
+Device job files: drive_t1482.py has arms 2r (Euler refines, set in the hand-off hook), r3 (refine denoise 0.35 = addendum's 2h), r4 (0.45 = addendum's 2j). run1482.sh = sed copy of run1449.sh.
+Plan: ex4s-10-f8-2r-s44,ex4s-10-f8-r3-s44,ex4s-10-f8-r4-s44,ex2fl-10-f3r1-2e-s44,ex2fl-10-f3r1-ec-s44 ; optional ex4s-10-f8-2r-s42,ex4s-10-f8-2r-s43,ex4s-10-f8-r3-s42 ; label v1th.
+Still to write: HEAD.sha (b531da7f520148df501405a563bc2dad1060d6d4), prep1482.sh (reflink staging from data/t1449 to data/t1482: tree-b531da7f5201, dit_cache without *.lock, jit, cases.json, frames + ex2-last.png, tmp), blx04-submit.sh (sed of /tmp/t1482/blx04-submit.sh), chain1482.sh (sed of /tmp/t1482/chain1449.sh; fix its line `SHA=$(cat $R/tree-74d30a3909cd/COMMIT)` -> head -c 40 $D/HEAD.sha).
+Then: run1482.sh v1th check + T1482_COLLECT=1 (CPU start proof), device-lint, killscan, `ttp detach chain1482 --idle-ok "waits on the blx04 broker" -- bash .../chain1482.sh jb v1th <plan> <opt> 1`, hand off waiting (light wake; probe: chain .done marker exists or driver pid dead).
