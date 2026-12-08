@@ -1,0 +1,10 @@
+c1.1	pending
+c1.1	job	675
+c1.1	end	675	failed	7
+c1.2	pending
+c1.2	refused
+c1.2	pending
+c1.2	refused
+c1.2	pending
+c1.2	job	684
+c1.2	end	684	completed	0

@@ -1,0 +1,4 @@
+c1.1 job=675 status=failed exit=7 rc=1 box=blx04: 1 clips kept under flashx2 14:50 PST
+job 675 kept part of its plan: one more job renders the rest if a job is left 14:50 PST
+c1.2 job=684 status=completed exit=0 rc=0 box=blx04: 10 clips kept under flashx2 15:37 PST
+chain done fail=0 jobs=2: 10 clips kept under flashx2 15:37 PST
