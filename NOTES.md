@@ -372,3 +372,52 @@ after the first is on origin/ltx-rt and after its own CPU tests, `ttp checks` an
    for byte. On: rows P-1..P-6 on the raw export and on an export with frame 0 replaced by the picture (emulation of
    serving's pin). Then the `ROWS erosmax-colour picture-ref build` note, VBench through fasth3-score if a route is
    up, rebase onto origin/ltx-rt after the first landing, push, landed note, sulphur note with both keys.
+
+## Run 5547, state at 02:36 PST 12-08 (supersedes the "Exact next step" above)
+
+- Second commit (form p0c) head is now **1e107b01c3ec** (`ttp/t1487-p0c`, worktree `tt-project/worktrees/t1487-p0c`,
+  parent 15bb9b9ec960): 422d7503bfd1 amended with three comment/docstring lines the review named. 191 CPU tests of the
+  two test files pass on it (45 s). Ponytail review: pass, no findings, `state/runs/5547/ponytail.json` names
+  1e107b01c3ec (a later run needs its own ponytail.json only while the head is over 400 added lines against
+  origin/ltx-rt, i.e. until the first commit is there).
+- `ttp checks --target origin/ltx-rt --worktree .../t1487-p0c` on 1e107b01c3ec: detached as `checks1487q`
+  (`state/runs/5547/checks1487q.rc`, `.log`); it waited on the host's load when last read.
+- First chain `dev1487`: j1 (034), j2 (039), j3 (044) exit 0; j4 in line at 02:32 PST. `read1487d`
+  (`state/runs/5537/read1487d.rc`) then writes `/home/smarton/fasth3/private/erosmax-colour/t1487/device/read.txt`.
+- Second commit's device job: staged by `tt-project/t1487/prepp0c1487.sh` (tree
+  `/home/smarton/fasth3/data/t1487/tree-1e107b01c3ec`, `job/run1487p.sh`, `job/drive_t1487p.py`: label `v1tp`, arm
+  `2q` = arm 2p with `MINIMAX_H3_CHROMA_PICTURE_REF=0`); `run1487p.sh v1tp check <plan>` passed on CPU. Chain
+  `p0c1487` (`tt-project/t1487/chain1487p.sh`, `spec-p1.txt`, detached, `state/runs/5547/p0c1487.rc`) waits for
+  `tt-project/t1487/dev1487.done`, then submits the one 600 s preemptable job. Outputs:
+  `/home/smarton/fasth3/data/t1487/out/v1tp/v1tp-ex4s-10-f8-2p-s44.yuv` (picture gain on), `...-2q-s44.yuv` (off),
+  `-w`, `-w2` twins, `run.log`, `renders.jsonl` (field `chroma_log`).
+
+### Exact next step
+1. First commit: when `read1487d.rc` exists, read `.../t1487/device/read.txt` (capped) and
+   `tt-project/t1487/dev1487.results`; judge RULE.txt P3 a-d and P4 (addendum at line 214). Pass:
+   `ttp push --detach` from `tt-project/worktrees/t1487-land` (head 15bb9b9ec960); GitHub was refused at 01:51 PST:
+   then wait on `timeout 25 git ls-remote origin refs/heads/ltx-rt`. Then `ttp note "landed: ..."`, note to sulphur,
+   `ttp obligation receipt o569`. Miss: no landing, stop p0c too (stop chain `p0c1487` by its pid if its job has not
+   run), rows to the coordinator.
+2. Second commit, when `tt-project/t1487/p0c1487.done` exists (0 = job exit 0): failed job: last 20 log lines and
+   first error line first. Then, on CPU through `fasth3-cpu`:
+   - off: `cmp out/v1tp/v1tp-ex4s-10-f8-2q-s44.yuv out/v1tl/v1tl-ex4s-10-f8-2p-s44.yuv` (must be equal bytes);
+     determinism: the `-w2` twins against their clips.
+   - on: rows P-1..P-6 of RULE.txt's 2026-12-08 addendum (line 312) with task 1494's tools
+     (`git show fasth3-opt:tt-project/t1494/p0c1494.py`, copy in `scratch/p0c1494.py`): colour against the picture
+     `/home/smarton/fasth3/data/t1487/frames/ex4-first.png` at frames 0, 2, 4, 8 (0.99-1.01) and 24, 48, 120
+     (0.98-1.02), flicker (sign, leaves, fur windows, whole frame) and luma against the off clip, near-copy frames,
+     PSNR luma / PCC chroma, fur window at 8, 24, 120, U and V apart at frame 0; on the raw export and on an export
+     with frame 0 replaced by the picture (`pinned`, an emulation of serving's pin: say so). Expect frame 0 at about
+     0.9966 by the rule's ffmpeg measure (the in-tree picture measure reads 0.03-0.35 % under ffmpeg's).
+   - `ttp note` "ROWS erosmax-colour picture-ref build" (at most 3 parts under 1,100 characters each).
+   - VBench: the three pairs of `fasth3-opt:tt-project/t1494/score.list` through `fasth3-score` (never `--blx04`);
+     no route: say VBench is owed in the landed note.
+   - Push only after the first commit is on origin/ltx-rt: rebase `ttp/t1487-p0c` onto it if the sha differs from
+     15bb9b9ec960 (then tests, checks and the device job count only if the head is unchanged), `ttp push --detach`
+     from the p0c worktree, landed note, sulphur note with both keys (`MINIMAX_H3_CHROMA_RAMP_TRIM=0` turns both
+     off, `MINIMAX_H3_CHROMA_PICTURE_REF=0` the picture gain only), and the cost: clips whose colour really changes
+     are 2.3-6.9 % less saturated over the whole clip; on two pan clips frame 8 reads 0.981-0.983 of the picture
+     against 1.006 as served.
+3. End: remove `/home/smarton/fasth3/data/t1487`, close ledger entries 8154 and 8155, `tp-commit --check`,
+   result.json with the "For the final hand-off" block above.

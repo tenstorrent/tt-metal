@@ -6,3 +6,6 @@ dev1487.j2.1	job	039
 dev1487.j2.1	end	039	completed	0
 dev1487.j3.1	pending
 dev1487.j3.1	job	044
+dev1487.j3.1	end	044	completed	0
+dev1487.j4.1	pending
+dev1487.j4.1	job	049
