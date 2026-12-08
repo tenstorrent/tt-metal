@@ -79,7 +79,8 @@ Next: RULE-1546.txt (sha256) before any clip; then run1546.sh + drive_t1546.py +
   <decode>/clips/t46-o-served.mp4 <decode>/clips/t46-o-hifi4.mp4 24 49`, look at the map, then the hand-off (result.json: the
   option, key, off value, rows, seconds, the rule's sha256, chunk-join fix 988af3f8762d + 1f60777b73a1; a follow-up for the landing).
 
-## State at 18:50 EST 12-08 (run 5875): job 2 read, hand-off next
+## State at 18:46 EST 12-08 (run 5875): job 2 read, hand-off next
+(The heading above, "18:45 EST", was written a few minutes early, about 18:38 EST, while job 263 was queued.)
 - Job 2 (blx04 broker job 263, 18:39-18:41 EST, 96.3 s, exit 0; the second and last allowed job) is read:
   `post1546b.py` wrote the section `===== job 2 (label P) =====` of `decode/ROWS-1546.txt`.
 - Bytes come back in a second process: served crc 02a7562c, o-served e9df60f2, hifi4 d1e73dfa are job 1's.
@@ -90,7 +91,7 @@ Next: RULE-1546.txt (sha256) before any clip; then run1546.sh + drive_t1546.py +
 - The one combined arm, HiFi4 + float output, first latent: rgb text 0.3940 (+0.5 %), leaves 0.2484, sharp 164.71, luma 118.77; its warm
   decode reads 1.6-1.9 s: a reading, not proposed.
 - Decode seconds, warm, 4 s clip, from the jobs' own lines (host load1 40-57: a reading, not a timing): profile total served 0.5083 /
-  0.5087 / 0.5092 s, HiFi4 0.6875 / 0.6876 / 0.6938 s: +0.18 s a decode in both jobs; wall 0.70-0.75 s against 0.55-0.58 s. First decode
+  0.5087 / 0.5092 s, HiFi4 0.6875 / 0.6876 / 0.6938 s; job 1's other served-decoder decodes read 0.5065 (served2) and 0.5362 s (o-served): +0.15 to +0.18 s a decode; wall 0.70-0.75 s against 0.55-0.58 s. First decode
   after the rebuild 6.7 s (job 1) and 2.5 s (job 2).
   CORRECTION of the 18:45 section: job 1 showed the device part equal (0.2325 against 0.2318 s), job 2 shows 0.2602 against 0.2353 s with
   the rest in `readback_join` (0.3455 against 0.1811 s). The phases are `device_synced False`, so the split between device and host is
@@ -103,3 +104,8 @@ Next: RULE-1546.txt (sha256) before any clip; then run1546.sh + drive_t1546.py +
   `t46-map-hifi4-float.png`. Difference stacks: `decode/diff/t46-{served,hifi4,o-served,o-hifi4}-stack.mp4`.
 - Left: the hand-off only (result.json of run 5875). No device job is left to this task (2 of 2 used). No landing here: the
   follow-up names the default-on change (HiFi4 decoder matmuls, key `H3_VAE_DECODER_MM_FIDELITY`), with background rows.
+- Whole device clip (O latent, frames 24-106) against the authors' whole clip (not a rule row; table's last lines): sign text +15.3 % (served
+  decode) to +9.9 % (HiFi4), leaves +13.4 % to +11.0 % (0.2857 to 0.2797), sharp 170.02 to 167.50, luma 119.20 to 118.98. Map
+  `decode/pairs/t46-map-o-hifi4-whole.png`: text lower than served in 56 of 82 frame steps, leaves 51 of 82.
+- One frame (36) of the second-latent difference stacks, served beside HiFi4, text window: alike by eye (`tmp/o-stack-f36.png`, not kept).
+- The chat message draft: `tmp/message.md` (checked with `ttp links --file`).
