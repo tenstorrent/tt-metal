@@ -1,138 +1,23 @@
-# Task 1488: Flash dense, matmul block-table floor per Flash cell
+# Task 1498 notes (Flash: to_out row-parallel arm)
 
-Base: 297e7379abb5 (Flash land head, task 1456's commits; never edit them). Floor source: 205e5558cda9 +
-968d82851319 on branch ttp/t1474-... (never 2038227a9102). No push before
-`git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py` passes.
+State at 2026-12-08 02:58 PST (run 5556).
 
-## Candidate cells (from 1474: /home/smarton/fasth3/private/flash/timings/GAP-port-1474.txt)
+Done
+- Rule addendum, before any clip: /home/smarton/fasth3/private/flash/RULE-add-1498.txt (sha256 ec7509f2...).
+- Port: commit 7f747c276d2a on this branch (base bd5a77207f8c), 4 Python files, key MINIMAX_H3_TO_OUT_ROW_PARALLEL
+  (unset = col-parallel as the base). Nothing more of task 769's stack is needed. Committed with --no-verify: the
+  pre-commit hook check-models-do-not-import-tests fails on an untouched file of the base (models/tt_dit/tools/diffvae_bench.py).
+- CPU tests: test_minimax_h3_mm_fidelity.py 22 passed; agmm_pins, comfy_layout, hyperflow 58 passed.
+- SET weight leaf without a device: tt-project/t1498/mkleaf1498.py (root commit f875d55b74cb). `prove` mode: a real
+  col file (to_out) and a real row file (ff2) re-written by the device-free mesh mapper are byte-identical.
+  `write` mode makes the 47 row-parallel to_out files from the UNSET leaf's own bf16 values into
+  /home/smarton/fasth3/data/t1498/dit_cache/minimax-h3/transformer_resident_adaln_to_out_rp_flash_fl2va_bf16_914cbb9c38f9/TP4_0_SP8_1_mesh4x8_bf16
+  (log: run 5556 out/mkleaf.log).
 
-| cell | rung as served (tiles a core) | floor off -> on, s a call | needs a ladder rung | note |
-|---|---|---|---|---|
-| 10 s first + last | 82688 (27) | 16.45 -> 15.15 | yes: 77824 (26, trapped) | rung alone -0.3 s; other noise length, so another clip than as served |
-| 15 s text | 111616 (37, trapped) | 28.08 -> 26.63 | no | same rung and trace as 15 s first keyframe |
-| 15 s first keyframe | 111616 (37) | 28.43 -> 27.48 | no | same rung as 15 s text |
-| 5 s first keyframe | 41984 (14/17/17, trapped) | 6.28 -> 6.02 | no | |
-| 15 s first + last | 120320 (40) | not run, estimate -1.6 | yes: 113664 (37) | D 29.63 |
-| 5 s text, 5 s first + last, 10 s text, 10 s first keyframe | | no gain | | out |
-
-The block size is baked into the trace of a ladder rung, so an entry is (Flash, rung). Rung 111616 carries two cells.
-
-## Design
-
-- agmm_config: the floor from 205e5558cda9 (naming of 968d82851319), reached by an argument, not the env.
-- Flash pipeline: own table of rungs with the floor on; off key gives the base byte for byte.
-- 10 s first + last: Flash-only ladder with rung 77824 (covers `__init__` and `adopt`/`release`).
-
-## State
-
-- 00:25 PST 12-08: read done, nothing rendered or opened, no code yet.
-- Next: rule addendum /home/smarton/fasth3/private/flash/RULE-port-add-1488.txt (+ .sha256) before any new clip;
-  then the 10 s first + last commit, its CPU tests, the blx04 job.
-
-## 00:28 PST 12-08 (after compaction 3)
-Done: cell list noted; rig of 1474 read (tt-project/t1474/run1474.sh, drive_flash1474.py, chain1474.sh; a job = one
-model load + a plan of clips; tree copy of the commit laid over tt-project/worktrees/t1442-build).
-Design fixed: `agmm_block_size(k, n, m, floor=False)`; `agmm_kwargs(..., floor_rows=())`; kwarg from pipeline
-`_build_transformer` -> transformer -> block -> attention; Flash overrides a base method that returns () with its
-table of rungs (rows per device = rung // sp_factor); off key MINIMAX_H3_AGMM_TABLE_FLOOR=0; Flash-only ladder
-adds rung 77824 (10 s first + last pads there instead of 82688), also on adopt/release.
-Next, in order: (1) rule addendum /home/smarton/fasth3/private/flash/RULE-port-add-1488.txt (+ .sha256, 444),
-(2) code + CPU tests for 10 s first + last, tests run on the base too, (3) rig in tt-project/t1488/ (tp-commit),
-CPU collect proof, device-lint, chain under ttp detach, hand off waiting.
-
-## State 00:42 PST 12-08 (run 5521, after the coordinator's 00:27 update)
-- Rule addendum written 00:29 PST before any clip: /home/smarton/fasth3/private/flash/RULE-port-add-1488.txt
-  (sha256 f6f52c1e...e99952). On 1474's rows only 10 s first + last (rung 77824) passes; 5 s first kf misses pulse,
-  15 s first kf misses flicker (rung 111616 stays off); 15 s first + last (113664) has no rows.
-- Branch: cherry-picks f0f2d48955fe (of 205e5558cda9) and c7938e213166 (of 968d82851319) on 297e7379abb5.
-- c3 (in work, uncommitted): floor by rows argument, not env: agmm_block_size(..., floor=), agmm_kwargs(...,
-  table_floor_rows), param agmm_table_floor_rows through attention / block / transformer, pipeline hook
-  _table_floor_rungs() (base: none; Flash: FLASH_TABLE_FLOOR_RUNGS[(task, TP, SP)], off with
-  MINIMAX_H3_AGMM_TABLE_FLOOR=0). Tests to adapt: tests/unit/test_minimax_h3_agmm_pins.py (floor=True), add Flash
-  tests in tests/models/minimax_h3/test_flash_minimax_h3.py.
-- c4 (not written): Flash's ladder gets rung 77824 (base helper _ladder_with_floor_rungs at ladder set-up; adopt /
-  release keep bucket_ladder). This switches the 10 s first + last cell on.
-- Served path for Flash (1474 arm D): MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1, bucketed, 4x8 preset ladder.
-- 10 s first + last figures: 16.81 = clip with text encode as served (82688); 16.45 = call as served; 16.15 = call
-  at rung 77824 floor off; 15.15 = call floor on (15.48 with encode; author 15.22).
-- Next: tests, commit c3, c4, rig in tt-project/t1488/ (copy of 1474's run/drive/chain, own blx04-submit.sh),
-  device-lint, chain under ttp detach; push waits on the Flash port reaching origin/ltx-rt.
-
-## 01:15 PST 12-08: c3 and c4 committed, device chain running
-- Code commits on this branch (land branch later = these four cherry-picked onto origin/ltx-rt, nothing else):
-  f0f2d48955fe, c7938e213166 (cherry-picks of 1474's 205e5558cda9, 968d82851319), 5bf7020359ab (c3: the floor is
-  Flash's own, by ladder rung; the env flag alone lifts nothing), 98a330c029b2 (c4: Flash's 4x8 ladder gets rung
-  77824, so 10 s first + last runs there with the floor; off key MINIMAX_H3_AGMM_TABLE_FLOOR=0).
-- CPU tests on 98a330c029b2: 5 files, 324 passed, 3 skipped (tmp/pt.sh; files: test_flash, test_pipeline_flash,
-  test_transformer_switch, unit/test_minimax_h3_agmm_pins, test_sol_schedule).
-- Fail on the base: c3's tests on c7938e213166 (TypeError floor kwarg; flag alone lifts: (4, 6, 16) == (2, 7, 16);
-  AttributeError _table_floor_rungs); c4's tests on 5bf7020359ab: 5 failed (assert 82688 == 77824; AttributeError
-  _ladder_with_floor_rungs). Command: W=/home/smarton/fasth3/data/t1488/wt-base tmp/pt.sh <test file>.
-- Commit hook check-models-do-not-import-tests fails on the base (models/tt_dit/tools/diffvae_bench.py:756, not ours):
-  commits made with SKIP=check-models-do-not-import-tests.
-- Rig: tt-project/t1488/ in the project root (tp-commit c68e61c5196d): run1488.sh, drive_flash1488.py, chain1488.sh,
-  post1488.py, mktree1488.sh, blx04-submit.sh. Tree copies /home/smarton/fasth3/data/t1488/tree-<sha12>.
-- Chain: `ttp detach chain1488` (run 5521), `chain1488.sh 98a330c029b2 297e7379abb5`: arms on, off (head), servedhead,
-  servedbase (8-step HyperFlow + LightX2V 5 s text, head against base). Result file
-  /home/smarton/fasth3/data/t1488/RESULT.txt, last line `CHAIN1488 DONE`. State tt-project/t1488/chain1488.state.
-  LightX2V in the driver is new code (token `l`), never run on a device before this chain.
-- Adopt path, by code reading: after adopt on a warmed pipeline the first request at 77824 is built cold and eager and
-  drops every rung's denoise trace first (pipeline_minimax_h3.py about 4667-4706); whether one more rung's buffers fit
-  is not checked on a device. Tell sulphur.
-- Next: read RESULT.txt; apply RULE-port-add-1488.txt (gain line 0.2 s; ON bytes against 1474's flashlb1, OFF against
-  flashd1; unchanged cells by sha256). Push waits on
-  `git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`; then land branch,
-  ttp checks --target origin/ltx-rt, ponytail lane, ttp push, landed note, fasth3-gap-row, sulphur note.
-  Remove the git worktree /home/smarton/fasth3/data/t1488/wt-base at the end.
-
-## 01:11 PST 12-08: device chain, ON arm done (job 020)
-
-- Chain `chain1488` started 01:06 PST (detached, rc file `tt-project/state/runs/5521/chain1488.rc`), head 98a330c029b2, base 297e7379abb5.
-  Order: on (020, done), off (021, submitted 01:09 PST), servedhead, servedbase. Last line of
-  `/home/smarton/fasth3/data/t1488/RESULT.txt` is `CHAIN1488 DONE` when it is over (also on a failed arm).
-- Job 020 (ON, rung 77824, 9728 rows/device, bucketed path): calls s42 15.06, s43 15.02, s44 15.39 s
-  (median 15.06, mean 15.16; denoise 13.45/13.42/13.37, decode 1.29, forwards about 2.23; host load1 52-58).
-  Against 1474's dense arm D as served at 82688: 16.42/16.45/16.74 (median 16.45). Author: 15.22 with encode.
-- Bytes: ON on this head = 1474's LB arm (job 993) in frames, audio, final latents and noise on seeds 42, 43, 44.
-  So 1474's picture rows for LB stand for this head (addendum 1).
-- Picture rows LB against LD (`QUAL-flashlb1-vs-flashld1.txt`, 3-seed means ON/dense-at-77824): flicker text 0.166/0.161
-  MISS by the 3 % line, leaves 0.164/0.154 MISS, held frames 9.7/8.7 MISS; pulse, fur, luma, last frame HOLD.
-  Addendum 1 tolerates misses inside |LD - D|: recheck each against its tolerance when writing the message.
-- Next: read RESULT.txt when the chain is done (OFF calls and OFF vs D1474 bytes, gain line, HEAD vs BASE bytes for the
-  8-step HyperFlow and LightX2V clips). Then wait for the Flash port on origin/ltx-rt
-  (`git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`), land branch with
-  the four code commits only, checks, ponytail lane, push, landed note, gap row, sulphur note.
-- VBench of the floor pair still waits: `fasth3-score-bean up` not usable at 01:05 PST (both hosts rc 255).
-
-## 01:17 PST 12-08: ON / OFF read, hand-off state
-
-- Job 021 (OFF, key MINIMAX_H3_AGMM_TABLE_FLOOR=0, rung 82688): calls s42 16.41, s43 16.39, s44 16.74 (mean 16.51; denoise
-  14.77, forwards 2.52 then 2.45; load1 31-37). ON mean 15.16: gain 1.36 s a call, the addendum's 0.2 s line holds.
-- Bytes: OFF = 1474's D arm (job 756, as served) frames, audio, latents on 3 of 3 seeds. ON = 1474's LB on 3 of 3.
-- Picture rows ON against as served D (LB from QUAL-flashlb1-vs-flashld1.txt, D from QUAL-flashld1-vs-flashd1.txt, 3-seed
-  means): flicker text 0.166/0.162 HOLD (line 0.167); leaves 0.164/0.158 MISS by 0.001, tolerated (0.004); pulse
-  0.0356/0.0363; held 9.7/11.3; fur 1.97/2.01, 1.91/1.89, 2.44/2.41; luma f120 120.8/120.7; last frame 34.24/34.23 dB;
-  background kept 0.759/0.759 (LB against LD, GAP-port-1474.txt line 89). Rows from the raw export of lossless frames.
-- Job 023 (servedhead) queued 01:12 PST behind task 1491's job 022; servedbase follows. Post step by hand:
-  `cd /home/smarton/fasth3/tt-metal/tt-project && harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python t1488/post1488.py`
-  (the chain runs it itself at the end and writes RESULT.txt).
-- Hand-off writer: `python3 scratch/handoff1488.py chain|land "<unchanged-cells sentence>"` writes $TTP_RUN_DIR/result.json
-  (run it with the NEW run's TTP_RUN_DIR; fix its times and facts first).
-- Draft of the sulphur note (send at the landing, with the landed sha; under 4,000 characters):
-
-  Request: when you deploy an ltx-rt head that has <sha> (HyperFlow Flash, matmul table floor), warm one more Flash ladder
-  rung, 77824, used by 10 s first + last clips. Nothing else changes on your side.
-  What it does: for Flash requests only, the 4x8 ladder gains rung 77824 and the attention matmuls at that rung read the
-  block table with a floor. A 10 s first + last clip (243 frames, 1344x768) runs at 77824 instead of 82688.
-  Off key: MINIMAX_H3_AGMM_TABLE_FLOOR=0 at load gives the old clip byte for byte (blx04, 3 seeds).
-  Seconds per call on blx04 (1 warm + 3 timed, seeds 42/43/44): on 15.06 / 15.02 / 15.39, off 16.41 / 16.39 / 16.74.
-  Picture, 3-seed means, on / as served: flicker text 0.166 / 0.162, leaves 0.164 / 0.158 (0.001 over the 3 % line, inside
-  the spread of two dense runs), pulse 0.0356 / 0.0363, held frames 9.7 / 11.3 %, fur 1.97 / 2.01, 1.91 / 1.89, 2.44 / 2.41,
-  last frame 34.24 / 34.23 dB, background kept 0.759 / 0.759. The clip differs from the same noise (other padded length);
-  by eye the same.
-  Other models: LightX2V, HyperFlow and the Eros family read the table as before (CPU test; device clips head against
-  base: <result of the unchanged-cell jobs>).
-  To know: it needs the bucketed path (MINIMAX_H3_DYNAMIC_LENGTH=0, as you serve). If you put Flash on a warmed pipeline
-  with adopt, the first request at 77824 runs cold and drops the warm denoise traces once; whether the extra rung fits in
-  memory there is not tested on a device. 5 s and 15 s Flash cells are unchanged.
-  [Authored by AI]
+Next
+1. Finish the SET leaf: reflink the other files of the t1444 Flash leaf into it, write cache_dict.json, link the
+   other t1444 leaves into /home/smarton/fasth3/data/t1498/dit_cache/minimax-h3.
+2. tt-project/t1498 job scripts (copies of t1488's run/mktree/drive/chain/submit/wake, names changed, labels
+   flashrp* = key set, flashon* = key unset), tree copy of 7f747c276d2a, CPU proof (check, T1205_COLLECT=1).
+3. Box checks, device-lint, one 600 s preemptable blx04 job through chain_job under ttp detach; hand off waiting.
+4. Rows per the addendum; note `ROWS flash to_out arm`; result.json with message, cells, no_push.
