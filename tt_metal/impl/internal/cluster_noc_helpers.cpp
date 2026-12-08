@@ -13,6 +13,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/device/device_manager.hpp"
 #include "tt_metal/api/tt-metalium/mesh/allocator.hpp"
@@ -108,9 +109,10 @@ std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id) {
     return out;
 }
 
-DramBankDmabuf::DramBankDmabuf(std::uint32_t device_id, std::uint32_t bank_id) {
+DramBankDmabuf::DramBankDmabuf(
+    const distributed::MeshDevice& mesh_device, std::uint32_t device_id, std::uint32_t bank_id) {
     const auto chip_id = static_cast<ChipId>(device_id);
-    auto& metal_context = MetalContext::instance();
+    auto& metal_context = mesh_device.impl().metal_context();
     auto& device_manager = metal_context.device_manager();
     TT_FATAL(
         device_manager && device_manager->get_active_device(chip_id),

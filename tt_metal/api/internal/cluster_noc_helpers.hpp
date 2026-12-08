@@ -10,6 +10,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace tt::tt_metal::distributed {
+class MeshDevice;
+}  // namespace tt::tt_metal::distributed
+
 namespace tt::tt_metal::internal {
 
 /**
@@ -115,11 +119,12 @@ std::vector<DramBankInfo> get_dram_bank_table(std::uint32_t device_id);
 class DramBankDmabuf {
 public:
     /**
-     * Export DRAM bank bank_id of device device_id. The bank ID identifies a DRAM view, as in get_dram_bank_table.
+     * Export DRAM bank bank_id of device device_id. The device is looked up in the context that mesh_device
+     * was opened on. The bank ID identifies a DRAM view, as in get_dram_bank_table.
      * Throws if the device is not open, the bank does not exist, the device is not silicon, or the driver
      * cannot export the bank.
      */
-    DramBankDmabuf(std::uint32_t device_id, std::uint32_t bank_id);
+    DramBankDmabuf(const distributed::MeshDevice& mesh_device, std::uint32_t device_id, std::uint32_t bank_id);
     ~DramBankDmabuf();
     // Not copyable: two objects must never own and release the same descriptor.
     DramBankDmabuf(const DramBankDmabuf&) = delete;

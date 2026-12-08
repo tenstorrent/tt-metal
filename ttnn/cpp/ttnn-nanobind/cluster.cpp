@@ -281,13 +281,15 @@ void py_experimental_cluster_module(nb::module_& mod) {
             the export.
         )doc")
         .def(
-            nb::init<std::uint32_t, std::uint32_t>(),
+            nb::init<const tt::tt_metal::distributed::MeshDevice&, std::uint32_t, std::uint32_t>(),
+            nb::arg("mesh_device"),
             nb::arg("device_id"),
             nb::arg("bank_id"),
             R"doc(
                 Export DRAM bank ``bank_id`` of device ``device_id``.
 
                 Args:
+                    mesh_device (ttnn.MeshDevice): Mesh device whose context ``device_id`` is looked up in.
                     device_id (int): Logical ID of an open device.
                     bank_id (int): DRAM view ID from ``ttnn.cluster.get_dram_bank_table``.
                         Offset zero in the dma-buf is the start of this view.

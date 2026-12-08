@@ -57,7 +57,7 @@ def dmabuf_device_id(device):
         pytest.skip("Whole-bank dma-buf tests require Blackhole")
     device_id = device.get_device_ids()[0]
     try:
-        ttnn._ttnn.operations.experimental.DramBankDmabuf(device_id, 0).close()
+        ttnn._ttnn.operations.experimental.DramBankDmabuf(device, device_id, 0).close()
     except RuntimeError as error:
         # Skip when the driver is too old or no RDMA port is active, as UMD's own dma-buf tests do.
         if "dma-buf requires KMD" in str(error) or "dma-buf requires an active RDMA NIC" in str(error):
@@ -66,11 +66,11 @@ def dmabuf_device_id(device):
     return device_id
 
 
-def test_export_dram_bank_dmabuf(dmabuf_device_id):
+def test_export_dram_bank_dmabuf(device, dmabuf_device_id):
     banks = ttnn.cluster.get_dram_bank_table(dmabuf_device_id)
     assert banks
     for entry in banks:
-        with ttnn._ttnn.operations.experimental.DramBankDmabuf(dmabuf_device_id, entry["bank_id"]) as bank:
+        with ttnn._ttnn.operations.experimental.DramBankDmabuf(device, dmabuf_device_id, entry["bank_id"]) as bank:
             fd, address, size = bank.fd, bank.address, bank.size
             assert os.readlink(f"/proc/self/fd/{fd}").startswith("/dmabuf:")
             assert os.lseek(fd, 0, os.SEEK_END) == size == entry["bank_size"]
@@ -81,9 +81,9 @@ def test_export_dram_bank_dmabuf(dmabuf_device_id):
         bank.close()  # A second close does nothing.
 
 
-def test_blackhole_dmabuf_window_exhaustion(dmabuf_device_id, expect_error):
+def test_blackhole_dmabuf_window_exhaustion(device, dmabuf_device_id, expect_error):
     def export_bank():
-        return ttnn._ttnn.operations.experimental.DramBankDmabuf(dmabuf_device_id, 0)
+        return ttnn._ttnn.operations.experimental.DramBankDmabuf(device, dmabuf_device_id, 0)
 
     with ExitStack() as windows:
         # Keep seven of Blackhole's eight large windows busy throughout.
@@ -102,4 +102,4 @@ def test_export_dram_bank_dmabuf_rejects_unknown_bank(device, expect_error):
     device_id = device.get_device_ids()[0]
     num_banks = len(ttnn.cluster.get_dram_bank_table(device_id))
     with expect_error(RuntimeError, "does not exist"):
-        ttnn._ttnn.operations.experimental.DramBankDmabuf(device_id, num_banks)
+        ttnn._ttnn.operations.experimental.DramBankDmabuf(device, device_id, num_banks)
