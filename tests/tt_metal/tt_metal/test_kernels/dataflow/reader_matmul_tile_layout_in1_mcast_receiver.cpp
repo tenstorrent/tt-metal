@@ -2,101 +2,90 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Metal 2.0: named runtime args, DataflowBuffer bindings "in0" / "in1" (producer), semaphore bindings and tensor
+// bindings (one tile per page). Reads in0 from DRAM; each in1 block is multicast into its "in1" DFB by the sender
+// core of its column.
+
 #include <stdint.h>
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "hostdevcommon/common_values.hpp"
 
 void kernel_main() {
     // in0 tensor args
-    uint32_t in0_tensor_addr = get_arg_val<uint32_t>(0);
-    uint32_t in0_tensor_start_tile_id = get_arg_val<uint32_t>(1);
-    uint32_t in0_tensor_stride_w = get_arg_val<uint32_t>(2);
-    uint32_t in0_tensor_stride_h = get_arg_val<uint32_t>(3);
-    uint32_t in0_tensor_next_block_stride = get_arg_val<uint32_t>(4);
+    uint32_t in0_tensor_start_tile_id = get_arg(args::in0_tensor_start_tile_id);
+    uint32_t in0_tensor_stride_w = get_arg(args::in0_tensor_stride_w);
+    uint32_t in0_tensor_stride_h = get_arg(args::in0_tensor_stride_h);
+    uint32_t in0_tensor_next_block_stride = get_arg(args::in0_tensor_next_block_stride);
 
     // in0 block args
-    uint32_t in0_block_w = get_arg_val<uint32_t>(5);
-    uint32_t in0_block_h = get_arg_val<uint32_t>(6);
-    uint32_t in0_block_num_tiles = get_arg_val<uint32_t>(7);
+    uint32_t in0_block_w = get_arg(args::in0_block_w);
+    uint32_t in0_block_h = get_arg(args::in0_block_h);
+    uint32_t in0_block_num_tiles = get_arg(args::in0_block_num_tiles);
 
-    // in1 tensor args
-    uint32_t in1_tensor_addr = get_arg_val<uint32_t>(8);
-    uint32_t in1_tensor_start_tile_id = get_arg_val<uint32_t>(9);
-    uint32_t in1_tensor_stride_w = get_arg_val<uint32_t>(10);
-    uint32_t in1_tensor_stride_h = get_arg_val<uint32_t>(11);
-    uint32_t in1_tensor_next_block_stride = get_arg_val<uint32_t>(12);
-
-    // in1 block args
-    uint32_t in1_block_w = get_arg_val<uint32_t>(13);
-    uint32_t in1_block_h = get_arg_val<uint32_t>(14);
-    uint32_t in1_block_num_tiles = get_arg_val<uint32_t>(15);
+    // in1 block args (in1 arrives by multicast, so this kernel does not read the in1 tensor)
+    uint32_t in1_block_num_tiles = get_arg(args::in1_block_num_tiles);
 
     // in0/in1 common args
-    uint32_t num_blocks = get_arg_val<uint32_t>(16);
+    uint32_t num_blocks = get_arg(args::num_blocks);
 
-    // in0 mcast args
-    uint32_t in1_mcast_dest_noc_start_x = get_arg_val<uint32_t>(17);
-    uint32_t in1_mcast_dest_noc_start_y = get_arg_val<uint32_t>(18);
-    uint32_t in1_mcast_dest_noc_end_x = get_arg_val<uint32_t>(19);
-    uint32_t in1_mcast_dest_noc_end_y = get_arg_val<uint32_t>(20);
-    uint32_t in1_mcast_num_dests = get_arg_val<uint32_t>(21);
-    uint32_t in1_mcast_sender_noc_x = get_arg_val<uint32_t>(22);
-    uint32_t in1_mcast_sender_noc_y = get_arg_val<uint32_t>(23);
-    uint32_t in1_mcast_sender_semaphore_addr = get_semaphore(get_arg_val<uint32_t>(24));
-    uint32_t in1_mcast_receiver_semaphore_addr = get_semaphore(get_arg_val<uint32_t>(25));
+    // in1 mcast args
+    uint32_t in1_mcast_sender_noc_x = get_arg(args::in1_mcast_sender_noc_x);
+    uint32_t in1_mcast_sender_noc_y = get_arg(args::in1_mcast_sender_noc_y);
 
-    constexpr uint32_t num_used_dram_ch = 8;
-    constexpr uint32_t num_used_dram_ch_pow2_exponent = 3;
-    constexpr uint32_t tile_size_pow2_exponent = 11;
+    Noc noc;
+    DataflowBuffer dfb_in0(dfb::in0);
+    DataflowBuffer dfb_in1(dfb::in1);
 
-    constexpr uint32_t cb_id_in0 = 0;
-    constexpr uint32_t cb_id_in1 = 1;
-
-    uint32_t single_tile_size_bytes = get_tile_size(cb_id_in1);
-
-    uint32_t l1_write_addr_in0;
+    uint32_t single_tile_size_bytes = dfb_in0.get_entry_size();
 
     uint32_t in0_tensor_current_block_start_tile_id = in0_tensor_start_tile_id;
-    volatile tt_l1_ptr uint32_t* in1_mcast_receiver_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in1_mcast_receiver_semaphore_addr);
 
-    constexpr auto in0_args = TensorAccessorArgs<0>();
-    const auto s0 = TensorAccessor(in0_args, in0_tensor_addr, single_tile_size_bytes);
+    Semaphore in1_mcast_sender_semaphore(sem::in1_mcast_sender);
+    Semaphore in1_mcast_receiver_semaphore(sem::in1_mcast_receiver);
+
+    const auto s0 = TensorAccessor(tensor::in0_tensor);
 
     for (uint32_t b = 0; b < num_blocks; b++) {
         // Operand 0
-        cb_reserve_back(cb_id_in0, in0_block_num_tiles);
-        l1_write_addr_in0 = get_write_ptr(cb_id_in0);
+        dfb_in0.reserve_back(in0_block_num_tiles);
 
         uint32_t in0_tensor_row_start_tile_id = in0_tensor_current_block_start_tile_id;
         for (uint32_t h = 0; h < in0_block_h; h++) {
             uint32_t in0_tensor_tile_id = in0_tensor_row_start_tile_id;
             for (uint32_t w = 0; w < in0_block_w; w++) {
-                uint64_t in0_tile_noc_addr = get_noc_addr(in0_tensor_tile_id, s0);
-                noc_async_read(in0_tile_noc_addr, l1_write_addr_in0, single_tile_size_bytes);
-                l1_write_addr_in0 += single_tile_size_bytes;
+                noc.async_read(
+                    s0,
+                    dfb_in0,
+                    single_tile_size_bytes,
+                    {.page_id = in0_tensor_tile_id},
+                    {.offset_bytes = ((h * in0_block_w + w) * single_tile_size_bytes)});
                 in0_tensor_tile_id += in0_tensor_stride_w;
             }
             in0_tensor_row_start_tile_id += in0_tensor_stride_h;
         }
         in0_tensor_current_block_start_tile_id += in0_tensor_next_block_stride;
 
-        noc_async_read_barrier();
+        noc.async_read_barrier();
 
         // Operand 1
-        cb_reserve_back(cb_id_in1, in1_block_num_tiles);
+        dfb_in1.reserve_back(in1_block_num_tiles);
 
-        // Set in0 semaphore value to INVALID
-        noc_semaphore_set(in1_mcast_receiver_semaphore_addr_ptr, INVALID);
+        // Set in1 semaphore value to INVALID
+        in1_mcast_receiver_semaphore.set(INVALID);
 
-        uint64_t in1_mcast_sender_semaphore_noc_addr =
-            get_noc_addr(in1_mcast_sender_noc_x, in1_mcast_sender_noc_y, in1_mcast_sender_semaphore_addr);
-        noc_semaphore_inc(in1_mcast_sender_semaphore_noc_addr, 1);
+        // Atomic increment source core counter
+        in1_mcast_sender_semaphore.up(noc, in1_mcast_sender_noc_x, in1_mcast_sender_noc_y, 1);
 
-        // wait on in0 semaphore value to become VALID (set by mcast sender after it multicasts data)
-        noc_semaphore_wait(in1_mcast_receiver_semaphore_addr_ptr, VALID);
+        // wait on in1 semaphore value to become VALID (set by mcast sender after it multicasts data)
+        in1_mcast_receiver_semaphore.wait(VALID);
 
-        cb_push_back(cb_id_in0, in0_block_num_tiles);
-        cb_push_back(cb_id_in1, in1_block_num_tiles);
+        dfb_in0.push_back(in0_block_num_tiles);
+        dfb_in1.push_back(in1_block_num_tiles);
     }
 }
