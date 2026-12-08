@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// KEEP IN SYNC WITH reader_concat_interleaved_start_id_batched.cpp (this directory), the fork Quasar binds for
+// interleaved tile-layout tensors.
+
 #include <stdint.h>
 #include <utility>
 #include "api/dataflow/dataflow_api.h"

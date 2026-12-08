@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // KEEP IN SYNC WITH reader_concat_interleaved_start_id.cpp, the per-tile form this file forks so that WH/BH keep
-// their binary. The walk over the inputs and the argument set are the same; the difference is one reserve, one
-// read barrier and one push per batch of consecutive tiles of an input instead of per tile. A batch is laid out
-// by stepping one address from the ring's write pointer, so it also ends where the ring wraps; the kernel tracks
-// its position in the ring for that, starting from the ring's first entry at launch.
+// their binary. The walk over the inputs and the runtime arguments are the same; this file adds the compile-time
+// arguments tiles_per_batch and ring_entries. The difference is one reserve, one read barrier and one push per
+// batch of consecutive tiles of an input instead of per tile. A batch is laid out by stepping one address from the
+// ring's write pointer, so it also ends where the ring wraps; the kernel tracks its position in the ring for that,
+// starting from the ring's first entry at launch.
 
 #include <stdint.h>
 #include <utility>
@@ -37,15 +38,14 @@ void kernel_main() {
     constexpr uint32_t tile_id_per_tensor_offset = num_tensors;
 
     DataflowBuffer dfb_in(dfb::in);
-    // The tile size comes off the buffer object; the legacy free function took a circular-buffer
-    // index, which no longer exists. Read after the buffer is constructed, since the value is not a
-    // constant expression and so takes the member-getter form.
+    // Read after the buffer is constructed, since the value is not a constant expression.
     const uint32_t tile_size_bytes = dfb_in.get_tile_size();
     const uint32_t entry_bytes = dfb_in.get_entry_size();
     Noc noc;
 
     constexpr uint32_t tiles_per_batch = get_arg(args::tiles_per_batch);
     constexpr uint32_t ring_entries = get_arg(args::ring_entries);
+    ASSERT(dfb_in.get_total_num_entries() == ring_entries);
     uint32_t ring_pos = 0;
     concat_reader::RoundRobinCursor cursor(start_tensor, start_tensor_id);
     uint32_t tiles_left = num_tiles;

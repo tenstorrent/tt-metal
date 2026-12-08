@@ -38,7 +38,8 @@ uint32_t ConcatProgramFactory::quasar_tiles_per_batch(
     constexpr uint32_t max_batch_bytes = 16 * 1024;
     const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(input.dtype()));
     const uint32_t tiles = std::clamp(max_batch_bytes / tile_bytes, 1u, max_tiles_per_batch);
-    // The staging ring holds two batches where the per-tile kernels need two tiles.
+    // The staging ring holds two batches where the per-tile kernels need two tiles. A batch of one tile is the
+    // per-tile path.
     const uint64_t ring_bytes = uint64_t{2} * tiles * tile_bytes;
     if (tiles < 2 || ring_bytes > ttnn::operations::core::usable_program_l1_capacity(device)) {
         return 0;
@@ -187,8 +188,8 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
         num_input_pages = 2 * tiles_per_batch;
     }
 
-    // The staging buffer the reader fills a page at a time and the writer drains: one locked FIFO
-    // producer and one locked FIFO consumer, so a plain 1:1 DFB.
+    // The staging buffer the reader fills and the writer drains, a page at a time or, when batched, a batch of
+    // pages at a time: one locked FIFO producer and one locked FIFO consumer, so a plain 1:1 DFB.
     DataflowBufferSpec src0_dfb{
         .unique_id = SRC0_DFB,
         .entry_size = single_page_size,
