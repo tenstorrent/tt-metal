@@ -482,8 +482,7 @@ def vae_tile_overlap_32_jobs(env: Mapping[str, str], weights: str | None) -> lis
     return sorted({(video_latent_num_frames(get_num_frames(s)), height, width) for s, width, height, _ in cells})
 
 
-#: `MINIMAX_H3_CHROMA_RAMP_TRIM=0` leaves every clip's colour as decoded (the off switch of `CHROMA_RAMP_TRIM`). Any
-#: other value, or unset, lets `chroma_ramp_trim` pick per job.
+#: `MINIMAX_H3_CHROMA_RAMP_TRIM=0` leaves every clip's colour as decoded (the off switch of `CHROMA_RAMP_TRIM`).
 CHROMA_RAMP_TRIM_ENV = "MINIMAX_H3_CHROMA_RAMP_TRIM"
 
 #: The start-picture jobs whose decoded clip `chroma_ramp.ChromaRampTrim` holds at its frame 0's or picture's colour
@@ -499,7 +498,7 @@ CHROMA_RAMP_TRIM: Mapping[str, tuple[tuple[int, int, int, int, int, int, int], .
 CHROMA_RAMP_TRIM_GAINS = (0.93, 0.990)
 
 #: `MINIMAX_H3_CHROMA_PICTURE_REF=0` keeps a `CHROMA_RAMP_TRIM` job's clip at the colour of its own decoded frame 0
-#: (the off switch of the picture gain). Any other value, or unset, holds it at the start picture's.
+#: (the off switch of the picture gain).
 CHROMA_PICTURE_REF_ENV = "MINIMAX_H3_CHROMA_PICTURE_REF"
 #: The chroma gains of the start picture over decoded frame 0, lowest and the bound above, at which a
 #: `CHROMA_RAMP_TRIM` job's whole clip takes that gain on top of its ramp gains. ErosMax decodes frame 0 with more
@@ -532,8 +531,7 @@ def chroma_ramp_trim(
 
 
 def chroma_picture_ref(env: Mapping[str, str]) -> bool:
-    """Whether a job `chroma_ramp_trim` lists also takes the gain of its start picture over decoded frame 0: unless
-    `MINIMAX_H3_CHROMA_PICTURE_REF` is 0."""
+    """Whether a job `chroma_ramp_trim` lists also takes the gain of its start picture over decoded frame 0."""
     return env.get(CHROMA_PICTURE_REF_ENV) != "0"
 
 

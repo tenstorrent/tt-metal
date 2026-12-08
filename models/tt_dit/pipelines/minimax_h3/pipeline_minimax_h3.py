@@ -4546,7 +4546,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     ) -> Callable[[np.ndarray], None] | None:
         """The video decode's `on_frames` for the job about to decode: the request's own, behind a `ChromaRampTrim`
         for a job `chroma_ramp_trim` lists. `first_pass` is the low-res stage of a job that ran both passes
-        (`_first_pass`), None for any other job. The trim is of the yuv420 planes: no other output type has it.
+        (`_first_pass`), None for any other job.
         `start_picture` is the job's first keyframe on the canvas: the trim holds the clip at its colour unless
         `chroma_picture_ref` says no."""
         ratio = self.vae_config.spatial_compression_ratio
@@ -4555,7 +4555,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if isinstance(first_pass, tuple):
             forwards, low_height, low_width = first_pass
             passes = (forwards, low_width * ratio, low_height * ratio, refine_steps(os.environ))
-        listed = self.vae_output_type == "yuv420" and chroma_ramp_trim(
+        listed = chroma_ramp_trim(
             os.environ,
             self._tile_overlap_weights(),
             sol_ref_job_kind(reference_kinds, keyframe_anchors),
