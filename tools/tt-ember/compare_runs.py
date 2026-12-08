@@ -69,14 +69,16 @@ def load_runs(out_root: Path, filters: list[str]) -> dict[str, pd.DataFrame]:
 
 
 def grid_union(runs: dict[str, pd.DataFrame]) -> list[str]:
-    """Every grid that appears in any run, ordered by core count (then by name)."""
+    """Every grid that appears in any run, ordered by core count and numeric dimensions."""
     grids = {str(g) for df in runs.values() for g in df["grid"]}
 
-    def cores(grid: str) -> int:
+    def order(grid: str) -> tuple[int, int, int, str]:
         x, _, y = grid.partition("x")
-        return int(x) * int(y) if x.isdigit() and y.isdigit() else 0
+        if x.isdigit() and y.isdigit():
+            return int(x) * int(y), int(x), int(y), grid
+        return 0, 0, 0, grid
 
-    return sorted(grids, key=lambda g: (cores(g), g))
+    return sorted(grids, key=order)
 
 
 def x_positions(df: pd.DataFrame, all_grids: list[str]) -> list[int]:

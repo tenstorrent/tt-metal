@@ -8,6 +8,7 @@
 (--confcutdir keeps pytest from loading tt-metal's root conftest.py, which needs ttnn.)
 """
 
+import argparse
 import math
 import sys
 from datetime import datetime, timedelta
@@ -18,6 +19,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import common  # noqa: E402
+import compare_runs  # noqa: E402
 import parser as ember_parser  # noqa: E402
 
 T0 = datetime(2026, 1, 1, 12, 0, 0)
@@ -132,3 +134,63 @@ def test_run_status_matches_settings(tmp_path):
     # A run parsed by an older analysis is not mixed in with new ones.
     common.write_run_complete(tmp_path, {**settings, "analysis_version": common.ANALYSIS_VERSION - 1})
     assert common.run_status(tmp_path, settings) == "different"
+
+
+def test_grid_order_breaks_core_count_ties_numerically():
+    runs = {"run": {"grid": ["10x10", "10x9", "9x10", "3x2"]}}
+    assert compare_runs.grid_union(runs) == ["3x2", "9x10", "10x9", "10x10"]
+
+
+def test_equivalent_environment_settings_compare_equal():
+    unset = common.run_settings(Path("/bin/true"), [], {}, 50, 1.0, 1, 0)
+    updated = common.run_settings(Path("/bin/true"), [], {"LONG_MATMUL_MODE": "updated"}, 50, 1.0, 1, 0)
+    assert updated == unset
+
+    overridden = common.run_settings(
+        Path("/bin/true"),
+        [],
+        {
+            "POWER_CASE": "2",
+            "LONG_MATMUL_DISABLE_READER": "1",
+            "LONG_MATMUL_DISABLE_COMPUTE": "1",
+            "LONG_MATMUL_DISABLE_WRITER": "1",
+            "LONG_MATMUL_WRITE_AMPLIFICATION_PCT": "200",
+        },
+        50,
+        1.0,
+        1,
+        0,
+    )
+    plain_case = common.run_settings(Path("/bin/true"), [], {"POWER_CASE": "2"}, 50, 1.0, 1, 0)
+    assert overridden == plain_case
+
+
+def test_positive_int_rejects_zero_and_negative_values():
+    with pytest.raises(argparse.ArgumentTypeError):
+        common.positive_int("0")
+    with pytest.raises(argparse.ArgumentTypeError):
+        common.positive_int("-1")
+    assert common.positive_int("1") == 1
+
+
+def test_failed_reparse_removes_a_custom_kernel_csv(tmp_path):
+    telemetry = tmp_path / "input.txt"
+    telemetry.write_text("not telemetry\n", encoding="utf-8")
+    kernel_csv = tmp_path / "custom_kernels.csv"
+    kernel_csv.write_text("stale\n", encoding="utf-8")
+
+    rc = ember_parser.main(
+        [
+            "--input",
+            str(telemetry),
+            "--output",
+            str(tmp_path / "out"),
+            "--subdir",
+            "run",
+            "--kernel-csv",
+            str(kernel_csv),
+        ]
+    )
+
+    assert rc == common.EXIT_NO_TELEMETRY_LINES
+    assert not kernel_csv.exists()

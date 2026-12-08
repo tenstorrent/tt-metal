@@ -31,6 +31,7 @@ from common import (
     check_long_matmul_device,
     long_matmul_args,
     misplaced_options,
+    positive_int,
     run_settings,
     shell_join,
     subdir_name,
@@ -249,6 +250,7 @@ def run_workflow(
     for stale in (
         paths.run_dir / RUN_COMPLETE_FILE,
         paths.run_dir / "program_intervals.csv",
+        paths.telemetry_file,
         paths.run_dir / device_profiler_csv.name,
     ):
         stale.unlink(missing_ok=True)
@@ -407,13 +409,6 @@ def run_workflow(
             stop_processes([app_proc, telemetry_proc])
 
 
-def positive_int(text: str) -> int:
-    value = int(text)
-    if value <= 0:
-        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
-    return value
-
-
 def raise_keyboard_interrupt(_signum, _frame):
     raise KeyboardInterrupt
 
@@ -421,9 +416,11 @@ def raise_keyboard_interrupt(_signum, _frame):
 def main() -> int:
     # Treat SIGTERM and SIGHUP like Ctrl+C, so the cleanup in run_workflow's finally block still
     # stops telemetry and the app. Telemetry runs in its own session and only writes to files, so
-    # a terminal hangup (an SSH drop) would otherwise leave it polling the device.
+    # a terminal hangup (an SSH drop) would otherwise leave it polling the device. Under nohup,
+    # SIGHUP is deliberately ignored; keep that inherited setting so the sweep survives SSH.
     signal.signal(signal.SIGTERM, raise_keyboard_interrupt)
-    signal.signal(signal.SIGHUP, raise_keyboard_interrupt)
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, raise_keyboard_interrupt)
 
     parser = argparse.ArgumentParser(
         description="Run telemetry, run TT-Metal app, save summary output, and invoke parser."
@@ -491,7 +488,7 @@ def main() -> int:
 
     parser.add_argument(
         "--slot-ms",
-        type=int,
+        type=positive_int,
         default=DEFAULT_SLOT_MS,
         help=f"slot-ms passed to the parser. Default: {DEFAULT_SLOT_MS}",
     )

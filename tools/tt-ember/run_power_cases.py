@@ -74,6 +74,7 @@ from common import (
     check_long_matmul_device,
     legacy_mode,
     misplaced_options,
+    positive_int,
     run_status,
     save_figure,
     shell_join,
@@ -84,7 +85,6 @@ from compare_cases import build_grid_order, grouped_bar_chart
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-
 
 # POWER_CASE -> (subdir name, legend label). See long_matmul's README for what each case does. Case 3 (reader AND compute
 # both idle) is not in the default sweep below -- it's a two-variable case, and the three
@@ -645,7 +645,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--tt-metal-root", required=True, type=Path)
     ap.add_argument("--output-root", required=True, type=Path)
-    ap.add_argument("--slot-ms", type=int, default=DEFAULT_SLOT_MS)
+    ap.add_argument("--slot-ms", type=positive_int, default=DEFAULT_SLOT_MS)
     ap.add_argument("--device-id", type=int, default=DEFAULT_DEVICE_ID)
     ap.add_argument(
         "--trim-ms",

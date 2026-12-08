@@ -105,6 +105,15 @@ WORKLOAD_ENV_VARS = (
     "TT_METAL_SLOW_DISPATCH_MODE",
 )
 
+# long_matmul.cpp makes POWER_CASE override these four knobs, so their values do not change a
+# POWER_CASE run and must not make an otherwise identical resume look like different settings.
+POWER_CASE_OVERRIDDEN_ENV_VARS = (
+    "LONG_MATMUL_DISABLE_READER",
+    "LONG_MATMUL_DISABLE_COMPUTE",
+    "LONG_MATMUL_DISABLE_WRITER",
+    "LONG_MATMUL_WRITE_AMPLIFICATION_PCT",
+)
+
 
 def tt_metal_env_enabled(name: str) -> bool:
     """Whether tt-metal treats the environment variable as on: like is_env_enabled in
@@ -180,6 +189,24 @@ def reset_hardware(tt_smi_cmd: str, dry_run: bool = False) -> int:
 ANALYSIS_VERSION = 1
 
 
+def positive_int(text: str) -> int:
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    return value
+
+
+def recorded_workload_env(env: Mapping[str, str]) -> Dict[str, str]:
+    """The environment that affects the measurement, with equivalent settings normalized."""
+    recorded = {k: env[k] for k in WORKLOAD_ENV_VARS if env.get(k)}
+    if recorded.get("LONG_MATMUL_MODE") == "updated":
+        del recorded["LONG_MATMUL_MODE"]
+    if recorded.get("POWER_CASE"):
+        for name in POWER_CASE_OVERRIDDEN_ENV_VARS:
+            recorded.pop(name, None)
+    return recorded
+
+
 def run_settings(
     app_exe: Path,
     app_args: List[str],
@@ -196,7 +223,7 @@ def run_settings(
         "analysis_version": ANALYSIS_VERSION,
         "app_exe": str(Path(app_exe).expanduser().resolve()),
         "app_args": [str(a) for a in app_args],
-        "env": {k: env[k] for k in WORKLOAD_ENV_VARS if env.get(k)},
+        "env": recorded_workload_env(env),
         "telemetry_freq_hz": int(telemetry_freq_hz),
         "trim_ms": float(trim_ms),
         "slot_ms": int(slot_ms),

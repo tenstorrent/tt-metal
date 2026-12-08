@@ -25,6 +25,7 @@ from common import (
     auto_py_command,
     exit_reason,
     reset_hardware,
+    positive_int,
     run_settings,
     run_status,
     shell_join,
@@ -139,7 +140,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument(
         "--slot-ms",
-        type=int,
+        type=positive_int,
         default=DEFAULT_SLOT_MS,
         help=f"Bin width in ms passed to parser. Default: {DEFAULT_SLOT_MS}",
     )

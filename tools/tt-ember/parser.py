@@ -35,6 +35,7 @@ from common import (
     EXIT_PROGRAM_LOG_NOT_FOUND,
     EXIT_RUN_INCOMPLETE,
     RUN_COMPLETE_FILE,
+    positive_int,
     save_figure,
     subdir_name,
 )
@@ -1872,7 +1873,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dpi", type=int, default=DEFAULT_DPI)
     ap.add_argument(
         "--slot-ms",
-        type=int,
+        type=positive_int,
         default=1000,
         help="Bin width for slots in milliseconds (default 1000 ms)",
     )
@@ -1978,7 +1979,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     # copy of the profiler CSV is an input, not an output, and is kept (auto.py removes it for a
     # new run).
     program_csv = args.program_csv if args.program_csv is not None else run_dir / "program_intervals.csv"
-    for stale in (program_csv, run_dir / "kernel_intervals.csv", run_dir / "kernel_utilization.csv"):
+    kernel_csv = args.kernel_csv if args.kernel_csv is not None else run_dir / "kernel_intervals.csv"
+    for stale in (program_csv, kernel_csv, run_dir / "kernel_utilization.csv"):
         stale.unlink(missing_ok=True)
     for stale_dir in (fig_dir, run_dir / KERNEL_FIGURES_DIR):
         shutil.rmtree(stale_dir, ignore_errors=True)
@@ -2099,7 +2101,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 else:
                     print_kernel_interval_report(kernel_intervals)
-                    kernel_csv = args.kernel_csv or run_dir / "kernel_intervals.csv"
                     save_kernel_intervals_csv(kernel_intervals, kernel_csv)
                     print(f"Kernel interval CSV written to: {kernel_csv}", file=sys.stderr)
 
