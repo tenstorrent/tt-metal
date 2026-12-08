@@ -588,3 +588,37 @@ void arm-2q result and are NOT job 070's. Nothing was judged, `readq1487.judged`
    `pushed1487.sh 1`, then the notes of `after-push.md`; then push 2 the same way (its gate: first commit on
    origin/ltx-rt, off lines equal, checks passed).
 4. The wake probe is `tt-project/t1487/wake1487.sh` (run 5572's rc path, marker `readr1487.judged`).
+
+## Run 5583 (04:16-04:35 PST 12-08): the off-arm rerun judged (equal), both commits ready, waiting on GitHub
+
+- blx04 job 080 (chain p0e1487, arm po = the second commit with `MINIMAX_H3_CHROMA_PICTURE_REF=0`) completed, exit 0
+  (`tt-project/t1487/p0e1487.results`); its read ended rc 0 (`state/runs/5572/readr1487.rc`), read.txt dated
+  04:17 PST. Judged: the three `B1 picture key off` lines (warm, second render, cold) all read `equal (376233984
+  bytes)` against the first commit's head clip. `tt-project/t1487/readr1487.judged` written. The second commit may
+  land (after the first).
+- Rows of the second commit (raw export, colour against the picture at 0 1 2 4 8 24 48 120): as served 1.049 1.066
+  1.082 1.086 1.091 1.093 1.095 1.112; picture gain on 0.994 0.988 0.993 0.993 0.993 0.992 0.994 1.009. P-1..P-5 ok,
+  luma max diff 0.004, flicker sign 0.308 | 0.308, leaves 0.247 | 0.247, fur 3.912 | 3.914, near-copy none.
+  The `T ... 2q ...` lines of read.txt are the bicubic arm (void): never quote them as the off arm.
+- Posted: `ROWS erosmax-colour picture-ref build` (3 parts), `ttp obligation progress o569`.
+- `ttp checks` on e1004b93bcb6: 4 checks passed (`state/runs/5572/checks1487s.rc` 0, `.log`).
+- GitHub from blx04 still refuses at 04:22 PST (`gh1487.sh` rc 1): no push. Scoring routes at 04:20 PST: both
+  Beanfield hosts do not answer (`fasth3-score-bean up`: usable false), the exabox connection is down. VBench owed.
+- New scripts (tt-project/t1487/): `step1487.sh` (the one command of each later run: push 1 -> its notes -> push 2
+  -> its notes; idempotent; last line WAIT or LANDED), `notes1487.sh 1|2 [--dry]` (landed note, sulphur note from
+  `sulphur<N>.txt` with the commit ids filled in, obligation progress after 1 and receipt after 2; records what was
+  sent in `notes<N>.sent`), `wake1487.sh` rewritten (passes when step1487.sh has a step to do). `after-push.md` is
+  kept as the record of the texts; the scripts send them.
+
+### Exact next step (next run, light)
+1. `bash tt-project/t1487/step1487.sh`. Last line `WAIT ...`: commit the new marker and `.sent` files on this
+   branch (notes commit), hand off `waiting`, `retry_when` `bash <worktree>/tt-project/t1487/wake1487.sh`, wake tier
+   light, next step this command. Exit 75: GitHub refuses again, same hand-off. Exit 3: a push ended without
+   landing: ask for standard tier and judge its log; never go around the checks.
+2. Last line `LANDED ...`: both commits are on ltx-rt and sulphur is told. Then: `fasth3-score-bean up`; usable:
+   `ttp detach vb1487 --idle-ok "waits on the scoring host" -- tt-project/harness/bin/fasth3-score --list <list>`
+   for task 1494's three pairs (fasth3-opt:tt-project/t1494/score.list) if their clips still exist, else VBench
+   stays owed as a follow-up. End steps of "For the final hand-off" above (`ttp push --own --detach`, remove
+   `/home/smarton/fasth3/data/t1487`, close ledger entries 8154 and 8155, remove the land worktrees,
+   `tp-commit --check`), the `done` hand-off with the chat message (PST, links to both commits, both keys, the rows,
+   the 2.3-6.9 % and 0.981-0.983 against 1.006 lines, VBench owed) and the follow-ups listed there.

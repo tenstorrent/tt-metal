@@ -1,4 +1,8 @@
-# task 1487: the notes that go out after each push (fill in <SHA> = the commit on origin/ltx-rt, from `ttp push --result`)
+# task 1487: the notes that go out after each push (record of the texts)
+
+Since run 5583 the notes are sent by `notes1487.sh 1|2` (called by `step1487.sh`), with the sulphur texts in
+`sulphur1.txt` and `sulphur2.txt` (rows of the second filled in from device-p0c/read.txt, off-arm job 080) and the
+obligation line as progress after push 1 and receipt after push 2. What follows is the earlier draft.
 
 ## After push 1 (first commit, tested head 15bb9b9ec960)
 
