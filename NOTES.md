@@ -83,3 +83,24 @@ so no second box. No timing is read from these jobs.
   hand off waiting on `tt-project/t1520/chain1520.done`. Then rows: `rows1520.py rows NAME W H PICTURE ON.yuv OFF.yuv OUT.json`
   per shape and seed (clips `/home/smarton/fasth3/data/t1520/out/v1t-<token>.yuv`), sheet + video1520.sh, look, then
   land each passing shape (branch at its commit), `landed:` note, note to sulphur.
+- 11:50 EST: stack rebuilt on ltx-rt tip bb3645e89ac9 (the old shas above are superseded; backup branch `t1520-old`):
+  C0 f2edeb8e48a6 (cleanup the coordinator ordered at 11:13 EST; 3 files, +7 -20) <- A' 2996a9cc0c2f (5 s 1344x768)
+  <- B' efafebb710b7 (15 s 1344x768) <- P' 5c671da4a344 (768x1344 4/5/6/8 s) <- S' 0d2c591fb8a3 (768x768 4/8/10/15 s)
+  <- X' 62f80d88bdf5 (1344x768 4/6/8 s); notes and kit commits on top. CPU tests at C0 and X': test_policy 181
+  passed, test_decode_order 9 passed; each shape commit's new row fails on its parent.
+- Device chain launched 11:41 EST on head X' (`HEAD.sha`), all 14 shapes listed, arms 2o and 2p per seed:
+  `ttp detach chain1520` (log and rc in `tt-project/state/runs/5685/chain1520.{log,rc}`; state, results, `jN.ok`
+  and `chain1520.done` in `tt-project/t1520/`). j1 = blx04 broker job 170. Nothing rendered was read yet.
+- C0 push: land worktree `tt-project/worktrees/t1520-land` (branch `ttp/t1520-land` at C0). `ttp push` wants
+  `ttp checks` passed on that commit there first: checks started 11:47 EST detached (`checksC0.log`/`.rc` in the run
+  folder). Next for C0: when checks pass, `cd <land worktree> && ttp push --detach`, record the marker, then
+  `ttp note "landed: <sha> ..."`.
+- Next for the shapes, once `tt-project/t1520/chain1520.done` exists: check `chain1520.results` and for `.error`
+  files in `/home/smarton/fasth3/data/t1520/out`; per shape and seed
+  `fasth3-cpu python tt-project/t1520/rows1520.py rows NAME W H /home/smarton/fasth3/data/t1520/frames/ex4-first-<W>x<H>.png
+  <out>/v1t-ex4s-<sec>-<W>x<H>-f8-2p-s<seed>.yuv <the -2o- twin> /home/smarton/fasth3/private/erosmax-colour/t1520/<NAME>.json`,
+  then `rows1520.py sheet` and `video1520.sh`; look at the sheets and difference videos before quoting a number.
+  A shape that needs the trims and holds lines 1-4 on three seeds: move `ttp/t1520-land` to its commit (rebased on the
+  tip when ltx-rt moved), `ttp checks --target origin/ltx-rt`, `ttp push --detach`, `landed:` note, note to sulphur.
+  A commit that bundles lengths with different verdicts is split. A job that was preempted or hung is resubmitted by
+  hand (the chain resubmits only on exit 7).
