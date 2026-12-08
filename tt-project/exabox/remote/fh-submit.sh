@@ -13,8 +13,11 @@
 #     list (fh_guard in fh-lib.sh; task #1516): anything else ends with one "[fh-guard] refused" line and exit 75,
 #     before any sbatch. --part exists only to be refused; --guard runs this check alone
 #   - the node takes jobs: not drained, down, reserved, in maintenance or failing. A node that runs another
-#     user's job is fine: our job waits in Slurm's queue behind it (no qos or priority option: we never
-#     preempt).
+#     user's job of this partition is fine: our job waits in Slurm's queue behind it (no qos or priority option).
+#   - never preempt (charter; task #1516): bh_wan_machines outranks other partitions on its nodes, so right before
+#     the sbatch Slurm is asked with `sbatch --test-only` for the same request (fh_no_preempt in fh-lib.sh). An
+#     answer that names jobs it would preempt, or no start time, ends the call with one "[fh-guard] refused" line
+#     (the job ids in it) and exit 75; nothing is submitted. No option overrides it.
 #   - among our own jobs scoring yields (fh-lib.sh, fh_yield): a pending cpu job waits for our pending device and
 #     build jobs on its node by a job dependency, and our cpu jobs use at most FH_SCORE_NODES (4) nodes, one while
 #     a device or build job of ours is pending. Only our own pending jobs are ever changed.
@@ -35,7 +38,7 @@
 #        fh-submit.sh --check --mode device [--node N,N|auto]     read-only: which candidates take a job now
 #        fh-submit.sh --guard [--node N,N|auto] [--part P]        read-only: the partition and node rule alone
 # prints "job=<id> node=<node>" as soon as the job is queued; exit 3 = our jobs already use 4 other nodes,
-# 4 = no usable node, 5 = bad call, 2 = sbatch failed, 75 = a partition or node that is not ours (one line). Every submit, cancel and end is a line in $F/alloc.log.
+# 4 = no usable node, 5 = bad call, 2 = sbatch failed, 75 = a partition or node that is not ours, or the job would preempt (one line). Every submit, cancel and end is a line in $F/alloc.log.
 set -o pipefail
 . "$(dirname "$(readlink -f "$0")")/fh-lib.sh"
 CHECK=0; MODE=; DIR=; TREES=; NODE=auto; MIN=; NAME=job; PART=$FH_PART; PREWARM=0; PURPOSE=; REF=0; GUARD=0
@@ -180,8 +183,11 @@ export FH_MODE=$MODE FH_JOBDIR=$DIR FH_TREES=$TREES FH_MINUTES=$MIN FH_NAME=$NAM
 dep=; [ $MODE != cpu ] || dep=$(fh_devpend $pick "$SQ")
 [ -z "$dep" ] || echo "[fh-submit] scoring yields: this job starts after our pending device job(s) ${dep//:/, } on $pick"
 fh_guard "$PART" "$pick" || exit 75
-j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out \
-  ${dep:+--dependency=afterany:$dep} --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
+req=(-p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out
+  ${dep:+--dependency=afterany:$dep} --export=ALL $F/bin/fh-job.sbatch)
+# never preempt: the same request is first put to Slurm with --test-only (fh_no_preempt in fh-lib.sh)
+fh_no_preempt "this $MODE job ($NAME, $MIN min) on $pick" "${req[@]}" || exit 75
+j=$(sbatch --parsable "${req[@]}" 2>&1 | grep -vi topology | tail -1)
 case $j in ''|*[!0-9]*) echo "[fh-submit] sbatch failed: $j"; exit 2;; esac
 fh_alloc "submit job=$j node=$pick part=$PART mode=$MODE min=$MIN name=$NAME trees=$TREES${dep:+ after=$dep} asked=$NODE purpose=${PURPOSE// /_}"
 [ $MODE = cpu ] || fh_yield $pick

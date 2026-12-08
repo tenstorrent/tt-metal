@@ -33,7 +33,8 @@
 #       remote call has a time limit, the run 200 s (FH_AUTOMOVE_S): a stalled connection ends it with exit 0
 # Limits it enforces (fh-submit.sh on the login node, right before sbatch): our jobs use at most 4 nodes at a time;
 # never a keep-off, held, drained, down or reserved node, one under 32/32 chips or a bh_sc36_2 node; no qos or
-# priority option (we never preempt); device job <= 30 min (default 10), build job <= 30 min, never 20.
+# priority option, and never a job that would preempt (Slurm is asked with `sbatch --test-only` first: one
+# "[fh-guard] refused" line with the job ids, exit 75); device job <= 30 min (default 10), build job <= 30 min, never 20.
 set -o pipefail
 ROOT=${FH_LOCAL_ROOT:-/home/smarton/fasth3/tt-metal}; X=$ROOT/tt-project/exabox; H=exabox-login; F=${FH_REMOTE_ROOT:-/data/smarton/fasth3}
 # One connection for every call (user msg #1120, 11-27: the login node refused new ssh connections with "Exceeded

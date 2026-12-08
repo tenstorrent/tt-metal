@@ -6,7 +6,11 @@
 # has timed rows from an earlier job (rows of one batch stay on one node); no cleared node has fewer of our jobs
 # than are ahead of it now; and it never goes to a node its own job script would refuse (fh_root_unfit in fh-lib.sh:
 # job 240877 died that way). Trees, run folders, weights and the kernel cache are on /data, the same on every node.
-# Exit 75 with one "[fh-guard] refused" line: the job is not in bh_wan_machines or the target is not one of our nodes of it.
+# Exit 75 with one "[fh-guard] refused" line: the job is not in bh_wan_machines, the target is not one of our nodes of it,
+# or Slurm's answer to `sbatch --test-only` for the job's request on the target says it would preempt (fh_no_preempt).
+# A pending job goes only to a node whose sinfo state is exactly "idle" (task #1516: `sinfo -t idle` lists drained
+# nodes too, and a busy node may run a job ours would preempt): the state is read for the candidate list and again
+# right before the move; any other state leaves the job where it is.
 # A scoring job (--mode cpu, comment trees=none) may also go to an FH_CPU_ONLY node (fh-lib.sh) while that node is
 # idle or runs a job of ours; for it, our pending device and build jobs on its node count as ahead whatever their
 # id (it waits for them: fh_yield). A device or build job never goes to such a node, nor to a keep-off node.
@@ -39,7 +43,7 @@ for n in $FH_NODES $FH_STAGED; do
   case " $FH_STAGED " in *" $n "*) [ -e $F/nodes/$n.ok ] || { echo "node $n: not cleared (no .ok)"; continue; };; esac
   [ -z "$(find $F/nodes/$n.bad -mmin -720 2>/dev/null)" ] || { echo "node $n: marked unfit in the last 12 h"; continue; }
   st=$(fh_slurm sinfo -h -N -n $n -o %T | sort -u | paste -sd,)
-  case $st in idle|allocated|mixed|completing) ok="$ok $n";; *) echo "node $n: state [$st]";; esac
+  case $st in idle) ok="$ok $n";; *) echo "node $n: state [$st]: a pending job goes only to an idle node";; esac
 done
 on() { awk -F'|' -v n=$1 '($2 == "RUNNING" && $4 == n) || ($2 == "PENDING" && $3 == n)'; }
 state() { fh_slurm sinfo -h -N -n $1 -o %T | sort -u | paste -sd,; }
@@ -86,6 +90,13 @@ for id in "$@"; do
   jp=$(fh_slurm squeue -h -j $id -o %P | head -1)
   [ "$jp" = "$FH_PART" ] || { echo "[fh-guard] refused: job $id ($name) is in partition ${jp:-unknown}: FastH3 moves jobs only within $FH_PART (task #1516)"; exit 75; }
   fh_guard "$FH_PART" "$best" || exit 75
+  # never preempt (task #1516): the target is exactly idle now, and Slurm's --test-only answer for the job's request
+  # there (partition, node, whole node, the job's time limit) names no job it would preempt
+  tst=$(state $best)
+  [ "$tst" = idle ] || { echo "job $id ($name): stays on $cur: $best is in state [${tst:-unknown}], and a pending job goes only to an idle node"; continue; }
+  lim=$(fh_slurm squeue -h -j $id -o %l | head -1)
+  case $lim in ''|*[!0-9:-]*) echo "job $id ($name): stays on $cur: its time limit could not be read (${lim:-no answer}), so the move cannot be tested"; continue;; esac
+  fh_no_preempt "moving job $id ($name) to $best" -p $FH_PART -w $best -N 1 --exclusive --time=$lim "$HERE/fh-job.sbatch" || exit 75
   [ -z "$dry" ] || { echo "job $id ($name): would move $cur -> $best ($note)"; continue; }
   fh_unexclude $id $best; out=$(scontrol update JobId=$id ReqNodeList=$best 2>&1 | grep -vi topology)
   if [ "$(fh_slurm squeue -h -j $id -o %n)" = $best ]; then

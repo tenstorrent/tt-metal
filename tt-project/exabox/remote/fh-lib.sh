@@ -87,6 +87,31 @@ FH_HC_LOGS=/data/ci-provisioner/workflows/hc_dispatch   # the cluster's fabric h
 FH_MAX_JOBS=4                                # at most 4 nodes for all of FastH3 (2 until 04:15 PST 11-27)
 fh_alloc() { echo "$(date -u +%FT%TZ) $*" >> $F/alloc.log; }
 fh_slurm() { "$@" 2>/dev/null | grep -vi topology; }
+# Never preempt (charter's exabox rule; task #1516, coordinator's update of 12-08): bh_wan_machines outranks other
+# partitions on its nodes, so a plain submit of ours can cancel another user's running job there (12-08:
+# `sbatch --test-only` answered "Preempts: 263967" for a one-node request). So before every sbatch of ours, and before
+# a pending job of ours is re-pointed, Slurm is asked with `sbatch --test-only` for the same request.
+# fh_preempts: reads that answer on stdin and prints one line: "ok" when Slurm names a start time and no job it
+# would preempt; "preempts <id> <id>..." when it names some; else "error <the answer>" (also for a Preempts line
+# with no job id in it: an answer that cannot be read counts as not safe).
+fh_preempts() {
+  local a ids; a=$(grep -vi topology)
+  if grep -qi 'preempt' <<<"$a"; then
+    ids=$(grep -i 'preempt' <<<"$a" | sed 's/^.*[Pp][Rr][Ee][Ee][Mm][Pp][Tt][A-Za-z]*[: ]*//' | grep -oE '[0-9]+(_[0-9]+)?' | awk '!s[$0]++' | paste -sd' ')
+    [ -n "$ids" ] && echo "preempts $ids" || echo "error $(tr -s ' \n\t' ' ' <<<"$a" | cut -c1-300)"
+  elif grep -qE 'Job [0-9]+ to start at ' <<<"$a"; then echo ok
+  else echo "error $(tr -s ' \n\t' ' ' <<<"${a:-no answer}" | cut -c1-300)"; fi
+}
+# fh_no_preempt <what> <the sbatch options and script of the request>: 0 when the answer is "ok". Else one
+# "[fh-guard] refused" line and return 75: it names the job ids the request would preempt, or says that Slurm gave
+# no start time. No option, setting or variable turns this check off.
+fh_no_preempt() {
+  local what=$1 v; shift
+  v=$(sbatch --test-only "$@" 2>&1 | fh_preempts)
+  case $v in ok) return 0;;
+    "preempts "*) echo "[fh-guard] refused: $what would preempt job(s) ${v#preempts } (the answer of sbatch --test-only): FastH3 never preempts (task #1516)"; return 75;;
+    *) echo "[fh-guard] refused: $what: sbatch --test-only named no start time, so it is not known to preempt nobody (${v#error })"; return 75;; esac
+}
 # Our own jobs in order (task #849): device and build jobs of ordered work first, scoring (cpu jobs, comment
 # trees=none) in the gaps. This cluster has no priority to set: every PriorityWeight is 0, so --nice changes
 # nothing and jobs asking for one node start in the order of their ids. Instead a pending scoring job is made to
