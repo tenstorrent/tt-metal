@@ -14,3 +14,10 @@ fasth3-score --list (subject, background, imaging), swim rows with the same step
 ## Run 5661 (12-08 10:25 EST)
 All three arms done. post step: tt-project/t1509/post1509.sh detached as post1509 (run dir 5661; log post1509.log). Outputs data/t1509/post/{clips,stills,BG.txt,vb/list}.
 Next: read stills + diff videos; fasth3-score --list data/t1509/post/vb/list (detached, no route option); compare with 1465 O/S rows (seed 42 O2 vs 1465 O); apply RULE-1509; ROWS note; sulphur note; result.json.
+
+## Run 5676 (post step, look, scoring)
+- post step rerun done (post1509d rc 0): O2 clips included, difference filter fixed (gbrp blend), BG step guarded. Committed c3c2edd321c7. t1434 worktree dir is not a separate git worktree (git resolves to root): same file, nothing to restore.
+- BG.txt: swim invalid at seed 46 (all clips) and seed 45 for O (no textured static background / no fit) -> by RULE-1509 swim ratios NOT DECIDED there. O2 vs O at seed 42 swim 1.32 (same as 1465 S vs O 1.337).
+- Looked at stills (before numbers): s45 O-S f40/f200, s46 O-S f40/f200, s45/s46 O-O2 f120. Same noise, same person, but the shop front/background differs between dense and S, and also between O and O2 (s45 f120: bakery vs red door; s46 f120: different shop fronts) -> scene divergence between two dense renders, not a defect pattern of S.
+- score1509 (fasth3-score --list data/t1509/post/vb/list, detached, route Beanfield yyz2-d26u02) running, 7 clips. Rc file state/runs/5676/score1509.rc. Rows land in data/t1509/post/vb/*.log (VB lines).
+- Next: when rc exists, build table (dS = S-O, d2 = O2-O on background; subject, imaging), apply RULE-1509, write data/t1509/post/TABLE.txt, pairs folder (side-by-side 1280 px, dense left), ROWS note (<1100 chars), note to sulphur, result.json (no_push).
