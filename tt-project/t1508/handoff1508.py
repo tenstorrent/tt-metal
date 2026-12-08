@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Task 1508: build the hand-off (result.json in $TTP_RUN_DIR) and the VBENCH section of PROPOSAL.txt.
+"""Task 1508: build the hand-off and the VBENCH section of PROPOSAL.txt.
+
+The hand-off goes to $TTP_RESULT when the daemon sets it (the on-pass run, vbdone1508.sh), else to result.json in
+$TTP_RUN_DIR (a worker run).
 
   python3 tt-project/t1508/handoff1508.py vb          print the VBench block (means, differences to dense and S)
   python3 tt-project/t1508/handoff1508.py proposal    append the VBENCH section to PROPOSAL.txt (once)
-  python3 tt-project/t1508/handoff1508.py result      write $TTP_RUN_DIR/result.json (status done)
+  python3 tt-project/t1508/handoff1508.py result      write the hand-off (status done)
   python3 tt-project/t1508/handoff1508.py result waiting   the same with status waiting on the scoring list
 
 A clip is 'not worse than dense' on a dimension when its three-seed mean is not more than TOL below the mean of the
@@ -17,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vbtable1508 as vt  # noqa: E402
 
 R = "/home/smarton/fasth3/private/eros-adapters/round2"
+RC = "/home/smarton/fasth3/tt-metal/tt-project/state/runs/5655/score1508.rc"   # there once the scoring list ended
 TOL = 0.005
 SHORT = {"subject_consistency": "subject", "background_consistency": "background", "imaging_quality": "imaging quality",
          "motion_smoothness": "motion smoothness"}
@@ -78,6 +82,10 @@ def vb_text():
 def vb_sentence():
     lines, missing, worse = vb_block()
     m = means()
+    if all(not m.get(a) for a in NEW) and os.path.exists(RC):
+        return ("the scoring list (19 rows, Beanfield host) ended, but its logs in round2/vb/ hold no row (its own log: "
+                "tt-project/state/runs/5655/score1508.log). No landing waits for it, since no arm passed the first pass. "
+                "VBench is owed for whichever arm you pick.")
     if all(not m.get(a) for a in NEW):
         return ("the scoring list (19 rows, Beanfield host, started 10:14 EST) had not ended at the hand-off. No landing waits for it, "
                 "since no arm passed the first pass; the rows land in round2/vb/ and print with tt-project/t1508/vbtable1508.py. "
@@ -148,7 +156,9 @@ Also:
 
 
 def result(waiting=False):
-    run = os.environ["TTP_RUN_DIR"]
+    # The on-pass run has $TTP_RESULT and no $TTP_RUN_DIR; a worker run has $TTP_RUN_DIR.
+    path = (not waiting and os.environ.get("TTP_RESULT")) or os.path.join(os.environ["TTP_RUN_DIR"], "result.json")
+    ended = os.path.exists(RC)
     msg = MESSAGE.replace("@TABLE@", TABLE).replace("@VB@", vb_sentence())
     lines, missing, worse = vb_block()
     m = means()
@@ -161,7 +171,8 @@ def result(waiting=False):
         "forwards (R7), which I told sulphur about because L3 had gone to it as a stream candidate. Mystic on against off: darkening gone "
         "(0.97 and 0.63 grey levels), fur detail about 10 % lower at frame 8. Pairs, per-seed table and the proposal are in "
         "/home/smarton/fasth3/private/eros-adapters/round2/ (PROPOSAL.txt). "
-        + ("VBench rows of all five arms are in the proposal." if vb_in else "VBench rows were still being scored at the hand-off (not needed for a verdict; owed for the picked arm).")
+        + ("VBench rows of all five arms are in the proposal." if vb_in else ("The VBench list ended with rows not scored (" + ", ".join(missing) + "); they are owed for the picked arm." if ended else
+              "VBench rows were still being scored at the hand-off (not needed for a verdict; owed for the picked arm)."))
     )
     d = {
         "status": "done",
@@ -214,18 +225,17 @@ def result(waiting=False):
     if waiting:
         d["status"] = "waiting"
         d["waiting_for"] = ("the VBench list of the five arms (19 rows, Beanfield host yyz2-d26u02 through fasth3-score --bean, detached as "
-                            "score1508 at 10:14 EST 12-08; its logs come back when the list ends; 4 of 19 rows were done at 10:29 EST, so about 11:00-11:20 EST). Everything else is done: "
+                            "score1508 at 10:14 EST 12-08; its logs come back when the list ends; 15 of 19 rows were done at 10:35 EST, so about 10:40-10:55 EST). Everything else is done: "
                             "the summary and the message already hold the whole answer.")
         d["retry_when"] = "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5655/score1508.rc"
         d["retry_after_s"] = 900
         d["wake_tier"] = "light"
         d["on_pass_cmd"] = "/home/smarton/fasth3/tt-metal/tt-project/t1508/vbdone1508.sh"
-        d["next_step"] = ("Light wake, no judging needed: run `python3 tt-project/t1508/handoff1508.py result` in the project root (it reads the "
-                          "VBench logs and writes this run's result.json with status done; vbdone1508.sh has already appended the VBENCH section "
-                          "to round2/PROPOSAL.txt, else run `python3 tt-project/t1508/handoff1508.py proposal` once first). Then "
-                          "`tt-project/harness/bin/tp-commit --check` and one `ttp note` with the script's printed line. If the probe woke as "
-                          "broken (the list failed), run the same two commands: the script names the rows not scored as owed.")
-    path = os.path.join(run, "result.json")
+        d["next_step"] = ("None for a model: when the probe passes, vbdone1508.sh appends the VBENCH section to round2/PROPOSAL.txt (once) "
+                          "and writes the done hand-off, with the VBench rows in its message, to $TTP_RESULT. Only if the probe wakes as "
+                          "broken (the list failed): run `python3 -B tt-project/t1508/handoff1508.py proposal` and then "
+                          "`python3 -B tt-project/t1508/handoff1508.py result` in the project root; the script names the rows not scored "
+                          "as owed. No judging is needed either way.")
     tmp = path + ".tmp"
     json.dump(d, open(tmp, "w"), indent=1)
     os.replace(tmp, path)
@@ -233,7 +243,7 @@ def result(waiting=False):
 
 
 def proposal():
-    p = R + "/PROPOSAL.txt"
+    p = os.environ.get("T1508_PROPOSAL") or R + "/PROPOSAL.txt"   # the variable is for a test on a copy
     text = open(p).read()
     if "\nVBENCH\n" in text:
         print("VBENCH section already there")

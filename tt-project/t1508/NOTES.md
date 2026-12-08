@@ -161,3 +161,18 @@ Run 5655 (12-08, from 10:00 EST): read and judged; steps 1-6 of the earlier "Nex
   round2/vb/vbdone1508.log). post1508.sh is the measures script of run 5597, untouched.
 - Exact next step of the wake: `python3 tt-project/t1508/handoff1508.py result` (status done, VBench rows read from
   round2/vb/), `tp-commit --check`, one `ttp note`. Nothing else is left; no further round is named.
+
+## Run 5673, 10:36 EST 12-08: the waiting hand-off of run 5655 was refused; on-pass script fixed, handed off again
+
+- Why refused: the daemon's dry run of `on_pass_cmd` found nothing in vbdone1508.sh that writes a hand-off to
+  `$TTP_RESULT`, so a passed probe would have woken a model run instead of recording done.
+- Fix: `handoff1508.py result` writes to `$TTP_RESULT` when the daemon sets it (else `$TTP_RUN_DIR/result.json`);
+  vbdone1508.sh now runs `proposal` (VBENCH section, once) and then `result`, and exits 0 only when `$TTP_RESULT`
+  holds status done. Tested on a copy of PROPOSAL.txt with a test result path (rc 0, status done; rc 1 with no
+  `$TTP_RESULT`); the daemon's own check (`ttp.onpassdry.check`, read-only) says verdict ok. The real PROPOSAL.txt
+  still has no VBENCH section: the on-pass run writes it.
+- Scoring list score1508: still running, 15 of 19 rows done at 10:35 EST, none failed; end about 10:40-10:55 EST.
+- Wait: `ttp detach --check tt-project/state/runs/5655/score1508.rc`; on a pass vbdone1508.sh records done by
+  itself (log: round2/vb/vbdone1508.log). No model step is left. Only if the probe wakes as broken (the list failed):
+  `python3 -B tt-project/t1508/handoff1508.py proposal`, then `python3 -B tt-project/t1508/handoff1508.py result`,
+  `tp-commit --check`, one `ttp note`.
