@@ -64,7 +64,7 @@ def main():
         name = f"transformer_blocks.{n}.attn.to_out.weight.tensorbin"
         w = compose(src / name, 1)
         assert tuple(w.shape) == (7168, 5376), w.shape
-        tmp = dst / f".{name}.tmp"
+        tmp = dst / f".tmp.{name}"
         write(w, tmp, 0)
         back = compose(tmp, 0)
         assert torch.equal(back, w), name
