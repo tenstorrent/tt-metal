@@ -267,14 +267,20 @@ class DSV41DeviceHead:
     def forward(self, streams, pre, collapse_l1=False):
         """streams [T,1,4,D] fp32, pre [T,1,1,4] fp32 -> logits shard [1,1,T,vocab/cols] fp32 (this column's vocab slice)."""
         T = streams.shape[0]
-        y = ttnn.matmul(
-            pre,
-            streams,
-            compute_kernel_config=self.ckc32,
-            memory_config=ttnn.L1_MEMORY_CONFIG if collapse_l1 else ttnn.DRAM_MEMORY_CONFIG,
-        )  # hc_pre collapse -> [T,1,1,D]
         fused = None
-        if os.environ.get("DSV41_HEAD_COLLTAIL", "0") == "1":
+        if os.environ.get("DSV41_HEAD_COLLFUSE", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            if _DF.head_collfuse_ok(pre, streams):  # the collapse matmul and everything up to x * x below as one program
+                fused = _DF.head_collapse_fused(pre, streams)
+        if fused is None:
+            y = ttnn.matmul(
+                pre,
+                streams,
+                compute_kernel_config=self.ckc32,
+                memory_config=ttnn.L1_MEMORY_CONFIG if collapse_l1 else ttnn.DRAM_MEMORY_CONFIG,
+            )  # hc_pre collapse -> [T,1,1,D]
+        if fused is None and os.environ.get("DSV41_HEAD_COLLTAIL", "0") == "1":
             from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
 
             if _DF.head_colltail_ok(y):  # the reshape / typecast / typecast / multiply below as one program

@@ -50,6 +50,8 @@ FLAGS = (
     "DSV41_HEAD_STREAM4",
     "DSV41_HEAD_NORMAPPLY",
     "DSV41_HEAD_COLLTAIL",
+    "DSV41_HEAD_COLLFUSE",
+    "DSV41_SPEC_TAPCAT",
 )
 SERVED_TD = (5, 10, 20)  # B=4 / 8 / 16: 5 draft rows per user, U = 1 / 2 / 4 users per mesh row
 SERVED_U = (1, 2, 4)
@@ -1127,6 +1129,62 @@ def test_head_colltail_dispatch(monkeypatch, on):
         assert calls == ["matmul", "head_collapse_tail", "mean"] + tail, calls
     else:
         assert calls == ["matmul", "reshape", "typecast", "typecast", "multiply", "mean"] + tail, calls
+
+
+@pytest.mark.parametrize("case", ["on", "on_not_ok", "both"])
+def test_head_collfuse_dispatch(monkeypatch, case):
+    """DSV41_HEAD_COLLFUSE: DSV41DeviceHead.forward runs the collapse matmul and its tail as head_collapse_fused (no stock matmul); inputs it
+    does not take go through the stock matmul (and head_collapse_tail when DSV41_HEAD_COLLTAIL is set too)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import device_head as DH
+
+    for fl in FLAGS:
+        monkeypatch.delenv(fl, raising=False)
+    monkeypatch.setenv("DSV41_HEAD_COLLFUSE", "1")
+    if case == "both":
+        monkeypatch.setenv("DSV41_HEAD_COLLTAIL", "1")
+    calls = []
+    monkeypatch.setattr(DH, "ttnn", _Rec(calls, ttnn))
+    monkeypatch.setattr(DF, "head_collfuse_ok", lambda pre, st: case != "on_not_ok")
+    monkeypatch.setattr(DF, "head_colltail_ok", lambda y: True)
+    x, xx = _T(calls), _T(calls)
+    monkeypatch.setattr(DF, "head_collapse_fused", lambda pre, st: (calls.append("head_collapse_fused"), (x, xx))[1])
+    monkeypatch.setattr(DF, "head_collapse_tail", lambda y: (calls.append("head_collapse_tail"), (x, xx))[1])
+    h = object.__new__(DH.DSV41DeviceHead)
+    h.norm_w, h.head_w, h.eps, h.ckc, h.ckc32 = _T(calls), _T(calls), 1e-6, None, None
+    s = _T(calls)
+    s.shape = [8, 1, 4, 5120]
+    h.forward(s, _T(calls))
+    tail = ["add", "rsqrt", "multiply", "multiply", "typecast", "matmul"]
+    if case == "on_not_ok":
+        assert calls == ["matmul", "reshape", "typecast", "typecast", "multiply", "mean"] + tail, calls
+    else:
+        assert calls == ["head_collapse_fused", "mean"] + tail, calls
+
+
+@pytest.mark.parametrize("T", [4, 6, 8, 12, 16, 24])
+def test_collfuse_offsets(T):
+    """Word offsets of hc_writer.cpp: row 0 of a collapse tile (words 0..15 face 0, 256..271 face 1) lands at row t of the gathered tile, word
+    (((t >> 4) << 11) + ((t & 15) << 6)) >> 2 (+256 for the face 1 half); equal to the fp32 tile layout's offsets of (t, 0..15) / (t, 16..31)."""
+    def off(r, c):
+        return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)
+
+    for t in range(T):
+        row = (((t >> 4) << 11) + ((t & 15) << 6)) >> 2
+        for i in range(16):
+            assert row + i == off(t, i) and row + 256 + i == off(t, 16 + i)
+            assert i == off(0, i) and 256 + i == off(0, 16 + i)
+
+
+@pytest.mark.parametrize("KW", [1, 4, 15, 16, 17, 31])
+def test_collfuse_k_padding(KW):
+    """hc_reader.cpp zeroes word (c >> 4) * 256 + (c & 15) of each pre tile for c in [KW, 32): exactly the tile layout's elements (0, c >= KW),
+    row 0 of the stock pad_last_ktile<Float32, KW> pattern (the only row of pre whose product the writer keeps)."""
+    def off(r, c):
+        return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)
+
+    hit = {(c >> 4) * 256 + (c & 15) for c in range(KW, 32)}
+    assert hit == {off(0, c) for c in range(KW, 32)}
+    assert 256 + 15 in hit  # the read-back word
 
 
 @pytest.mark.parametrize("T", [4, 6, 8, 12, 16, 24, 32])

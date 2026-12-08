@@ -28,11 +28,15 @@ acceptf (DSV41_SPEC_ACCEPT_FUSE): SpecDecoder._accept_commit_draft's accept chai
     keff cases); commit index, frontier, bonus token and pack compared.
 headnorm (DSV41_HEAD_NORMAPPLY): the verify head's norm tail (add eps, rsqrt, multiply, multiply, typecast) vs ``head_norm_apply`` at
     T = 4 / 6 / 8 / 12 / 16 / 24, bf16 bits.
+colltail (DSV41_HEAD_COLLTAIL): the verify head's collapse tail (reshape, typecast bf16 -> fp32, x * x) vs ``head_collapse_tail``, fp32 bits.
+collfuse (DSV41_HEAD_COLLFUSE): the collapse matmul and the same tail vs ``head_collapse_fused`` (zero and non-zero tile padding), fp32 bits.
+tapcat (DSV41_SPEC_TAPCAT): SpecDecoder._hidden's reshape / concat / typecast of the three taps vs ``tap_concat``, bf16 bits.
+lmhead, lmhds (only when DRAFT_ONLY names them): LM head matmul configs and the DRAM-sharded LM head vs the served matmul, bits and time.
 sdpa (only when DRAFT_ONLY names it): the drafter's paged SDPA over DRAFT_SDPA_CFGS (k_chunk x cores per head, default 64x1 (served), 32x1,
     96x1, 192x1, 64x2, 192x2) at T_d = 5 / 10 / 20: time, bit-exactness vs the served config, PCC vs a float64 reference (numerics decision).
 Comparison: integer views of bf16 / fp32 (catches -0.0 vs +0.0); rows the consumer reads (post: rows < T of the concat; qkv: the 9 head rows).
 Time: each variant captured DRAFT_K times in one trace, DRAFT_REPS replays (median of 3) -> ms per call.
-Env: DRAFT_ONLY (comma list of post / qkv / kvw / wmrows / roperows / statefuse / pairselt / argpack / norms / stream4 / madd / confbf / routerpre / confq / headap / acceptf / headnorm / lmhead / sdpa), DRAFT_L1_FILL_TILES (norms: L1 filler tiles per bank), DRAFT_K (default 32), DRAFT_REPS (default 20), DRAFT_OUT (json results file).
+Env: DRAFT_ONLY (comma list of post / qkv / kvw / wmrows / roperows / statefuse / pairselt / argpack / norms / stream4 / madd / confbf / routerpre / confq / headap / acceptf / headnorm / colltail / collfuse / tapcat / lmhead / lmhds / sdpa), DRAFT_L1_FILL_TILES (norms: L1 filler tiles per bank), DRAFT_K (default 32), DRAFT_REPS (default 20), DRAFT_OUT (json results file).
 """
 
 import json
@@ -63,7 +67,7 @@ from ttnn import _ttnn
 
 K = int(os.environ.get("DRAFT_K", "32"))
 REPS = int(os.environ.get("DRAFT_REPS", "20"))
-ONLY = os.environ.get("DRAFT_ONLY", "post,qkv,kvw,wmrows,roperows,statefuse,pairselt,argpack,norms,stream4,madd,confbf,routerpre,confq,headap,acceptf,headnorm,colltail,tapcat").split(",")
+ONLY = os.environ.get("DRAFT_ONLY", "post,qkv,kvw,wmrows,roperows,statefuse,pairselt,argpack,norms,stream4,madd,confbf,routerpre,confq,headap,acceptf,headnorm,colltail,collfuse,tapcat").split(",")
 OUT = os.environ.get("DRAFT_OUT", "")
 SERVED_TD = (5, 10, 20)
 SERVED_U = (1, 2, 4)
@@ -1629,6 +1633,90 @@ def test_head_colltail_one_chip(mesh_device):
             _save("colltail", row)
             ok_all &= okx and okxx
             for t in (sx, sxx, fx, fxx, y):
+                ttnn.deallocate(t)
+    assert ok_all
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_head_collfuse_one_chip(mesh_device):
+    """DSV41_HEAD_COLLFUSE: DSV41DeviceHead.forward's hc_pre collapse matmul (pre [T,1,1,4] @ streams [T,1,4,D], HiFi4 / fp32 DST), reshape
+    [T,1,1,D] -> [1,1,T,D], typecast bf16 -> fp32 round trip and x * x vs ``head_collapse_fused`` at T = 4 / 6 / 8 / 12 / 16 / 24; fp32 bits of
+    x and x * x, rows < T. Cases: random, special (+-inf, NaN, -0.0, denormals, values near the bf16 max in the streams), padval (tile padding
+    of pre and streams 1.5 instead of zero: the stock reader zeroes pre's columns >= 4, the fused reader must too), padinf (pre padding 1.5,
+    streams padding +inf: 0 * inf in the K padding)."""
+    if "collfuse" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    md = mesh_device
+    ok_all = True
+    g = torch.Generator().manual_seed(2600)
+    ckc32 = ttnn.init_device_compute_kernel_config(
+        md.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+    )
+
+    def padded(t, pad):
+        rm = _up(md, t, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        shp = list(t.shape[:-2]) + [-(-int(t.shape[-2]) // 32) * 32, -(-int(t.shape[-1]) // 32) * 32]
+        o = ttnn.tilize_with_val_padding(rm, output_tensor_shape=shp, pad_value=pad)
+        ttnn.deallocate(rm)
+        return o
+
+    for T in (4, 6, 8, 12, 16, 24):
+        for case in ("random", "special", "padval", "padinf"):
+            ph = torch.rand(T, 1, 1, 4, generator=g)
+            sh = torch.randn(T, 1, 4, 5120, generator=g) * 2.0
+            if case == "special":
+                sh[..., 128] = float("inf")
+                sh[:, :, 1, 129] = float("-inf")
+                sh[:, :, 2, 130] = float("nan")
+                sh[..., 131] = -0.0
+                sh[..., 132] = 1e-40
+                sh[..., 133] = -1e-40
+                sh[..., 134] = 3.3e38
+                sh[:, :, 0, 135] = -3.3895e38
+                ph[0, 0, 0, 1] = 0.0
+            if case == "padval":
+                pre, st = padded(ph, 1.5), padded(sh, 1.5)
+            elif case == "padinf":
+                pre, st = padded(ph, 1.5), padded(sh, float("inf"))
+            else:
+                pre, st = _up(md, ph, dtype=ttnn.float32), _up(md, sh, dtype=ttnn.float32)
+            row = dict(T=T, case=case, pre_shape=list(pre.shape), st_shape=list(st.shape))
+            if not DF.head_collfuse_ok(pre, st):
+                row.update(skipped="head_collfuse_ok False")
+                _save("collfuse", row)
+                ok_all = False
+                continue
+
+            def stock():
+                y = ttnn.matmul(pre, st, compute_kernel_config=ckc32)
+                x = ttnn.typecast(ttnn.typecast(ttnn.reshape(y, [1, 1, T, 5120]), ttnn.bfloat16), ttnn.float32)
+                return x, ttnn.multiply(x, x)
+
+            def colltail():
+                y = ttnn.matmul(pre, st, compute_kernel_config=ckc32)
+                return DF.head_collapse_tail(y)
+
+            fused = lambda: DF.head_collapse_fused(pre, st)  # noqa: E731
+            sx, sxx = stock()
+            fx, fxx = fused()
+            okx, whyx = _cmp(_host(sx), _host(fx))
+            okxx, whyxx = _cmp(_host(sxx), _host(fxx))
+            row.update(bitexact=okx and okxx, x=whyx, xx=whyxx)
+            if not (okx and okxx):
+                row.update(x_bits=_diff_bits(_host(sx), _host(fx)), xx_bits=_diff_bits(_host(sxx), _host(fxx)))
+            if case == "random":
+                ms0, p0 = _trace_ms(md, stock)
+                ms1, p1 = _trace_ms(md, colltail)
+                ms2, p2 = _trace_ms(md, fused)
+                row.update(
+                    stock_ms=round(ms0, 4), stock_programs=p0, colltail_ms=round(ms1, 4), colltail_programs=p1, fused_ms=round(ms2, 4),
+                    fused_programs=p2,
+                )
+            _save("collfuse", row)
+            ok_all &= okx and okxx
+            for t in (sx, sxx, fx, fxx, pre, st):
                 ttnn.deallocate(t)
     assert ok_all
 

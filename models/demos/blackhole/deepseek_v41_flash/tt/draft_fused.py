@@ -30,6 +30,8 @@ DSV41_HEAD_NORMAPPLY=1  ``head_norm_apply``: the verify head's norm tail (add ep
 DSV41_HEAD_ARGPACK=1    (tt/device_head.py) the verify sampler: ``argtile`` (local argmax + pair tile from the TILE logits), the lean
                         all-gather, ``pair_tok`` (best column, token) instead of ~20 programs.
 DSV41_HEAD_COLLTAIL=1   ``head_collapse_tail``: the verify head's reshape of the collapse rows, bf16 round trip and square as one program.
+DSV41_HEAD_COLLFUSE=1   ``head_collapse_fused``: the verify head's hc_pre collapse matmul and the collapse tail as one program
+                        (supersedes DSV41_HEAD_COLLTAIL).
 DSV41_SPEC_TAPCAT=1     ``tap_concat``: the spec round's hidden taps (3 reshapes, concat, bf16 typecast) as one program (tt/spec_decoder.py).
 """
 
@@ -969,6 +971,68 @@ def head_collapse_tail(y, max_cores=80, mid=True):
     prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
     prog.custom_program_hash = _hash(0xD10, T, D, C, tpc, bool(mid), tuple(_acc(y)), tuple(_acc(x)), tuple(_acc(xx)))
     ttnn.generic_op([y, x, xx], prog)
+    return x, xx
+
+
+def head_collfuse_ok(pre, streams):
+    """True where ``head_collapse_fused`` takes the verify head's collapse inputs: pre fp32 TILE interleaved [T,1,1,4], streams fp32 TILE
+    interleaved [T,1,4,D], T <= 24, D a multiple of 32."""
+    ok = lambda t: t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded() and len(t.shape) == 4  # noqa: E731
+    return (
+        ok(pre) and ok(streams) and int(pre.shape[0]) == int(streams.shape[0]) <= 24 and tuple(int(pre.shape[i]) for i in (1, 2, 3)) == (1, 1, 4)
+        and int(streams.shape[1]) == 1 and int(streams.shape[2]) == 4 and int(streams.shape[3]) % 32 == 0
+    )
+
+
+def head_collapse_fused(pre, streams, max_cores=80):
+    """DSV41_HEAD_COLLFUSE=1: the hc_pre collapse matmul (pre [T,1,1,4] @ streams [T,1,4,D], HiFi4 / fp32 DST) and the head_collapse_tail
+    steps (reshape, bf16 round trip through SrcA, square) as one program (draft_kernels/hc_*.cpp). Each collapse tile is the stock matmul of the
+    same two tiles (one K tile; row 0 of pre gets the stock reader's zeroed K padding), so the result does not depend on the core layout.
+    -> (x, x * x), fp32 TILE [1,1,T,D] DRAM (rows >= T zero)."""
+    T, D = int(streams.shape[0]), int(streams.shape[3])
+    nt_all = D // 32
+    mesh = streams.device()
+    grid = mesh.compute_with_storage_grid_size()
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    tpc = -(-nt_all // min(max_cores, len(allc)))
+    C = -(-nt_all // tpc)
+    cores = allc[:C]
+    core_set = _crs(cores)
+    mk = lambda: ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, D]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)  # noqa: E731
+    x, xx = mk(), mk()
+    rt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, (cx, cy) in enumerate(cores):
+        j0 = c * tpc
+        rt[cx][cy] = [j0, min(tpc, nt_all - j0)]
+        crt[cx][cy] = [min(tpc, nt_all - j0)]
+    PRE, ST, Y, IN, X, XX, MID = 0, 1, 2, 3, 4, 5, 6
+    f32 = ttnn.float32
+    cbs = [
+        _cb(core_set, PRE, T, 4096, f32),
+        _cb(core_set, ST, 2 * T, 4096, f32),
+        _cb(core_set, Y, 2, 4096, f32),
+        _cb(core_set, IN, 2, 4096, f32),
+        _cb(core_set, X, 2, 4096, f32),
+        _cb(core_set, XX, 2, 4096, f32),
+        _cb(core_set, MID, 2, 2048, ttnn.bfloat16),
+    ]
+    reader = _kernel(
+        f"{KDIR}/hc_reader.cpp", core_set, [PRE, ST, T, nt_all, int(pre.shape[3]) % 32] + _acc(pre) + _acc(streams), rt, ttnn.ReaderConfigDescriptor(),
+        [pre.buffer_address(), streams.buffer_address()],
+    )
+    writer = _kernel(
+        f"{KDIR}/hc_writer.cpp", core_set, [Y, IN, X, XX, T] + _acc(x) + _acc(xx), rt, ttnn.WriterConfigDescriptor(),
+        [x.buffer_address(), xx.buffer_address()],
+    )
+    cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[IN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cc.unpack_to_dest_mode = modes
+    DF_FLOAT32, DF_FLOAT16_B = 0, 5  # tt::DataFormat
+    compute = _kernel(f"{KDIR}/hc_compute.cpp", core_set, [PRE, ST, Y, IN, X, XX, MID, T, DF_FLOAT32, DF_FLOAT16_B], crt, cc, [])
+    prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD12, T, D, C, tpc, int(pre.shape[3]) % 32, tuple(_acc(pre)), tuple(_acc(streams)), tuple(_acc(x)), tuple(_acc(xx)))
+    ttnn.generic_op([pre, streams, x, xx], prog)
     return x, xx
 
 
