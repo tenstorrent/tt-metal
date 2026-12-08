@@ -538,3 +538,16 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   note to sulphur, the o569 receipt and the done hand-off). Exit 3 again means the tip moved once more under the
   commit (task 1489's lean cuts touch the Flash pipeline file itself): then tell the coordinator rather than chase;
   the landing order of the two tasks is theirs to set.
+
+## Run 5701 (11:18 EST 12-08 on): the 15 s cell's push is started
+
+- Woken by `probe1488f.sh 15s`: blx04 job 158 on the exact land head bb3645e89ac9: 28.93 / 29.03 / 29.28 s a call
+  (mean 29.08, host load up to 46.7), frames and audio byte-identical 3 of 3 with the first tested head's clips.
+  `ttp checks --target origin/ltx-rt` passed on bb3645e89ac9 (4 checks on yyz2-d26u02, run dir 5681).
+- origin/ltx-rt was still 5bcd3f6c3bd6 (the land head's parent). `land1488.sh` exit 0 at 11:19 EST: `ttp push
+  --detach` of the 15 s cell, marker `tt-project/state/pushes/t1488-20261208-161913-4083944.json` (recorded in
+  `data/t1488/land/push-15s.marker`); its checks spilled to yyz2-d26u02 by themselves.
+- Exact next step: `ttp push --result <marker>`. Pushed: `TTP_RESULT=$TTP_RUN_DIR/result.json bash
+  tt-project/t1488/after1488.sh` (landed note, note to sulphur, o569 receipt, the done hand-off), then
+  `ttp obligation receipt o600 "<the commit URL>"` by hand (after1488.sh does not know o600). Exit 5 (the tip kept
+  moving) or a rebase that changes product code under the commit: tell the coordinator, do not chase.
