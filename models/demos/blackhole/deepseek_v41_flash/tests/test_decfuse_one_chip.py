@@ -625,6 +625,36 @@ def _eg_ref(e, x, kv):
     return (x + gate * val).reshape(T, 1, 4, D)
 
 
+def _egx_stages(e, x, kv):
+    """where the exact form departs from the stock chain: its stacked products, the row sums of its stacked matmul (and of the
+    stock matmul on its products), each vs the stock intermediates (ndiff of the R valid rows / column 0)."""
+    T, D, R = int(x.shape[0]), 5120, 4 * int(x.shape[0])
+    nrt = (T + 7) // 8
+    U, UT = ttnn.UnaryWithParam, ttnn.UnaryOpType
+    kvr = ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT)
+    key = ttnn.typecast(
+        ttnn.to_layout(ttnn.reshape(kvr[:, :, :, : 4 * D], [1, 1, R, D]), ttnn.TILE_LAYOUT), ttnn.float32
+    )
+    xr = ttnn.reshape(x, [1, 1, R, D])
+    w = e._weight_rows(T)
+    mm = lambda t: ttnn.matmul(
+        t, e._ones_col, compute_kernel_config=e.ckc_norm, dtype=ttnn.float32, core_grid=ttnn.CoreGrid(y=2, x=8)
+    )
+    prods = [ttnn.multiply(xr, xr), ttnn.multiply(key, key), ttnn.multiply(ttnn.multiply(xr, w), key)]
+    sums = [mm(t) for t in prods]
+    p = _down(e._egx_p[T]).reshape(3, 32 * nrt, D)
+    sx = _down(mm(e._egx_p[T])).reshape(3, 32 * nrt, 1)
+    out = {}
+    for k, name in enumerate(("xx", "kk", "xwk")):
+        sp, ss = _down(prods[k]).reshape(R, D), _down(sums[k]).reshape(R, 1)
+        out[name] = dict(
+            prod_ndiff=int((_bits(sp) != _bits(p[k, :R])).sum()),
+            sum_ndiff=int((_bits(ss) != _bits(sx[k, :R])).sum()),
+            sum_maxabs=float((ss.double() - sx[k, :R].double()).abs().max()),
+        )
+    return out
+
+
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 @pytest.mark.parametrize("device_params", PARAMS, indirect=True)
 @torch.no_grad()
@@ -635,45 +665,62 @@ def test_engram_gate_one_chip(mesh_device):
     g = torch.Generator().manual_seed(3000)
     e = _eng(md, g)
     ok_all = True
+    arms = os.environ.get("DECFUSE_EG_ARMS", "fused,exact").split(",")
     for T, nc in EG_SHAPES:
         x = torch.randn(T, 1, 4, 5120, generator=g)
         kv = torch.randn(1, 1, T, 5 * 5120, generator=g).to(torch.bfloat16)
+        if nc != 32 and "fused" not in arms:
+            continue
         ref = _eg_ref(e, x, kv.float())
         t_x, t_kv = _up(md, x, ttnn.float32), _up(md, kv, ttnn.bfloat16)
         _set(DSV41_FUSE_ENGRAM_GATE_CORES=nc)
         stock = e._gate_matmul(t_x, t_kv)
-        fused = FEG.gate(e, t_x, t_kv)
-        assert fused is not None, f"Engram gate declined T={T} nc={nc}"
-        n0 = md.num_program_cache_entries()
-        fused2 = FEG.gate(e, t_x, t_kv)
-        growth = md.num_program_cache_entries() - n0
-        same_buf = fused2.buffer_address() == fused.buffer_address()
-        pad = ttnn.get_device_tensors(fused2)[0].cpu().to_torch_with_padded_shape().reshape(T, 32, 5120)
-        pad_zero = bool((pad[:, 4:, :] == 0).all()) and not bool(torch.signbit(pad[:, 4:, :]).any())
         t_s, tr_s, tid_s, p_s = _trace_time(md, lambda: e._gate_matmul(t_x, t_kv))
-        t_f, tr_f, tid_f, p_f = _trace_time(md, lambda: FEG.gate(e, t_x, t_kv))
-        rep = _same(tr_s, stock)[0] and _same(tr_f, fused)[0]
-        for tid in (tid_s, tid_f):
-            ttnn.release_trace(md, tid)
-        row = dict(
-            T=T,
-            nc=nc,
-            num=_num(stock, fused, ref),
-            pad_zero=pad_zero,
-            persistent_reuse=same_buf,
-            cache_growth_second=growth,
-            replay_equal=rep,
-            stock_us=round(t_s * 1e3, 2),
-            fused_us=round(t_f * 1e3, 2),
-            programs=(p_s, p_f),
-        )
+        rep_s = _same(tr_s, stock)[0]
+        ttnn.release_trace(md, tid_s)
+        row = dict(T=T, nc=nc, stock_us=round(t_s * 1e3, 2), stock_programs=p_s, stock_replay_equal=rep_s)
+        ok = rep_s
+        # fused: the one-program form (DSV41_FUSE_ENGRAM_GATE=1); exact: the bit-exact three-program form (=2, NC 32 only)
+        forms = [("fused", FEG.gate)] if "fused" in arms else []
+        if "exact" in arms and nc == 32:
+            forms.append(("exact", FEG.gate_exact))
+        if "exact_split" in arms and nc == 32:
+            forms.append(("exact_split", FEG.gate_exact))
+        for name, fn in forms:
+            _set(DSV41_EGX_SPLIT_MM=int(name == "exact_split"))
+            res = fn(e, t_x, t_kv)
+            assert res is not None, f"Engram gate ({name}) declined T={T} nc={nc}"
+            n0 = md.num_program_cache_entries()
+            res2 = fn(e, t_x, t_kv)
+            growth = md.num_program_cache_entries() - n0
+            same_buf = res2.buffer_address() == res.buffer_address()
+            pad = ttnn.get_device_tensors(res2)[0].cpu().to_torch_with_padded_shape().reshape(T, 32, 5120)
+            pad_zero = bool((pad[:, 4:, :] == 0).all()) and not bool(torch.signbit(pad[:, 4:, :]).any())
+            t_f, tr_f, tid_f, p_f = _trace_time(md, lambda: fn(e, t_x, t_kv))
+            rep = _same(tr_f, res)[0]
+            ttnn.release_trace(md, tid_f)
+            num = _num(stock, res, ref)
+            row[name] = dict(
+                num=num,
+                pad_zero=pad_zero,
+                persistent_reuse=same_buf,
+                cache_growth_second=growth,
+                replay_equal=rep,
+                us=round(t_f * 1e3, 2),
+                programs=p_f,
+            )
+            ok &= pad_zero and same_buf and growth == 0 and rep
+            if name.startswith("exact"):
+                ok &= num["bitexact"]
+                if not num["bitexact"]:
+                    row[name]["stages"] = _egx_stages(e, t_x, t_kv)
+            elif nc == 32:  # INTEGRATION_oc_eg_kc.md accuracy gate, G1 step (NC 32: the served core count)
+                ok &= num["pcc"] >= 0.9999 and num["max_abs"] <= 2e-3 and num["fused_err"] <= 1.25 * num["stock_err"]
         RES["engram_gate"].append(row)
         _log("DECFUSE_ENGRAM_GATE " + json.dumps(row))
-        num = row["num"]
-        # INTEGRATION_oc_eg_kc.md accuracy gate, G1 step (NC 32: the served core count)
-        acc = num["pcc"] >= 0.9999 and num["max_abs"] <= 2e-3 and num["fused_err"] <= 1.25 * num["stock_err"]
-        ok_all &= pad_zero and same_buf and growth == 0 and rep and (acc or nc != 32)
+        ok_all &= ok
     os.environ.pop("DSV41_FUSE_ENGRAM_GATE_CORES", None)
+    os.environ.pop("DSV41_EGX_SPLIT_MM", None)
     if OUT:
         json.dump(RES["engram_gate"], open(OUT + ".engram_gate.json", "w"), indent=1)
     assert ok_all
