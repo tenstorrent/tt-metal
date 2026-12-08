@@ -103,3 +103,45 @@ Outputs: `/home/smarton/fasth3/data/t1525/out/<label>/` (`<clip>.mp4`, `<clip>.j
 - Wait now: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5704/seq1525.rc`. If the
   sequence is gone at the wake with no `seq1.end`: relaunch `seq1525.sh 1` detached (`How it runs`); the
   chains' state files adopt or skip what is done.
+
+## Run 5801 (2026-12-08, from 15:05 EST): the reads after the renders
+
+Done by the sequence before this run: O2 job 189 (13:15-13:40 EST), S job 198 (13:40-14:14 EST), O top-up job 207
+(14:15-14:56 EST), all blx04 broker, exit 0, preemptable, 600 s limit; post done 15:01 EST. 3 jobs beyond the pilot
+(cap 4). No more device job is planned.
+
+Results (post dir `/home/smarton/fasth3/data/t1525/post-sc1/`):
+- Swim ratio against O, ratio_own, export / lossless luma. All six rows count.
+  s43: S 1.009 / 1.005, O2 1.163 / 1.179. s44: S 0.926 / 0.977, O2 0.979 / 1.000. s45: S 2.270 / 2.248, O2 4.401 / 4.564.
+- Median of the 58 pairs (extra reading): s43 S 1.09 / 1.10, O2 1.18 / 1.21; s44 S 1.09 / 1.10, O2 0.94 / 0.98;
+  s45 S 1.05 / 1.07, O2 0.90 / 0.92. Pairs over 1 px: s45 S 1, s45 O2 4-5, none elsewhere.
+- Seed 45's high means are the measure slipping, not a swim to see: 1 pair in S (frames 208-220, 4.4 px) and 4-5
+  pairs in O2 carry them; `bgviz-y/s45-O2vO.swim.jpg` shows bands along the brick rows (the 12-frame flow slips by
+  one brick at a 115-125 px step); the stills show a rigid wall.
+- Frame-by-frame reading (`flow1525.py`, `check/flow.json`, mean px a frame; frames 180-226 in brackets):
+  O43 0.1454 (0.1452), S43 0.1454 (0.1541), O243 0.1486 (0.1503); O44 0.1906 (0.2437), S44 0.1700 (0.2057),
+  O244 0.1714 (0.1973); O45 0.2075 (0.2455), S45 0.2050 (0.2453), O245 0.1948 (0.2192).
+  Ratios S/O 1.00, 0.89, 0.99; O2/O 1.02, 0.90, 0.94.
+- SAME.txt: every pair differs in every frame's luma (mean |dY| 16.5-21.6): three different pictures per seed.
+- Seconds per clip (call_s, warm clip left out): S 14.28 / 14.12 / 14.10; O 21.71 / 21.53 / 21.70; O2 23.94 / 24.00 / 24.03.
+- The look: all 18 stills (f40, f120, f200 of the six pairs) read; f120 before the tables, the rest after. Wall sharp
+  and rigid in every arm; difference panels show the same brick-edge pattern on both sides; no seams. The arms show
+  different pictures (posters, letters, doors differ). The look turned nothing.
+- Side finding, all 9 clips (dense too): the pan steps twice as far once every 24 frames, at frames 52, 76, ..., 220
+  (`camcheck1525.py` phase correlation and `step1525.py` template match agree; strip `check/step-O45-f192-199.jpg`).
+  Cause not known. A `continue:` follow-up, no code change here.
+- Verdict as it stands: the cause leg fails on the swim measure at every seed on both readings (rS <= r2 + 0.10), so
+  "the defaults are the cause" is excluded. SCENE DIVERGENCE if VBench background gives dS >= d2 - 0.004 at all three
+  seeds, else NOT DECIDED. VBench not scored yet: no scoring route (bean rc 75, exabox conn down) at 15:30 EST.
+
+Private folder `/home/smarton/fasth3/private/flash/background-text/`: six pair mp4s, `stills/`, RULE-1509.txt,
+SCENE-1525.txt, TABLE.txt (from `table1525.py`).
+
+Exact next step:
+1. `tt-project/harness/bin/fasth3-score-bean up` (rc read without a pipe). rc 0: `ttp detach vb1525 --idle-ok "waits
+   on the scoring host" -- tt-project/harness/bin/fasth3-score --list /home/smarton/fasth3/data/t1525/post-sc1/vb/list`.
+   rc 75: hand off `waiting` on that command. Never score on blx04.
+2. With the VB rows: `python3 tt-project/t1525/table1525.py /home/smarton/fasth3/data/t1525/post-sc1
+   /home/smarton/fasth3/data/t1525/out > TABLE.txt` (post dir and the private folder); it prints the verdict.
+3. SCENE DIVERGENCE: `ttp note --to sulphur` with the rows, the off keys may be dropped on Flash text requests, keys
+   quoted. NOT DECIDED: sulphur keeps the off keys; proposal for the user with the pairs and what would decide it.
