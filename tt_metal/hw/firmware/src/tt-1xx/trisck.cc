@@ -64,6 +64,33 @@ volatile tt_reg_ptr uint* PTR_CONST mailbox_base[4] = {
 #undef PTR_CONST
 }  // namespace ckernel
 
+#if defined(ARCH_BLACKHOLE) && defined(UCK_CHLKC_UNPACK) && defined(LLK_UNPACK_AB_MATMUL_TTSYNC_RESTORE) && \
+    defined(MATMUL_FE_TTSYNC_CUT)
+// Whether the kernel runs the ttsync matmul unpack. Function templates over D: a mark a kernel sets inside a function
+// template (a matmul call in a template body) exists only when that template is instantiated, at the end of the unit,
+// so the probes are read there (is_used_d), as the unpack side does.
+template <typename D>
+constexpr bool unpack_matmul_ttsync_wanted() {
+    return (llk_unpack_AB_matmul_kernel_ttsync() && ckernel::matmul_fe_mark::is_used_d<0, D>(0) &&
+            !MATMUL_FE_TTSYNC_CUT<D>()) ||
+           ckernel::matmul_fe_mark::is_used_d<5, D>(0);
+}
+template <typename D>
+[[gnu::always_inline]] inline void unpack_matmul_ttsync_enable() {
+    // once per kernel that names a plain matmul_block_init, so a matmul re-init costs nothing for it
+    if constexpr (unpack_matmul_ttsync_wanted<D>()) {
+        _llk_unpack_AB_matmul_ttsync_enable_();
+    }
+}
+template <typename D>
+[[gnu::always_inline]] inline void unpack_matmul_ttsync_restore() {
+    // the next kernel on the core starts with Auto TTSync off and the default MOP and REPLAY declarations
+    if constexpr (unpack_matmul_ttsync_wanted<D>()) {
+        _llk_unpack_AB_matmul_ttsync_restore_();
+    }
+}
+#endif
+
 extern "C" [[gnu::section(".start")]]
 uint32_t _start() {
     // Enable GPREL optimizations.
@@ -93,7 +120,15 @@ uint32_t _start() {
     EARLY_RETURN_FOR_DEBUG
     WAYPOINT("K");
     RiscvPmcBegin();
+#if defined(ARCH_BLACKHOLE) && defined(UCK_CHLKC_UNPACK) && defined(LLK_UNPACK_AB_MATMUL_TTSYNC_RESTORE) && \
+    defined(MATMUL_FE_TTSYNC_CUT)
+    unpack_matmul_ttsync_enable<std::integral_constant<int, 0>>();
+#endif
     run_kernel();
+#if defined(ARCH_BLACKHOLE) && defined(UCK_CHLKC_UNPACK) && defined(LLK_UNPACK_AB_MATMUL_TTSYNC_RESTORE) && \
+    defined(MATMUL_FE_TTSYNC_CUT)
+    unpack_matmul_ttsync_restore<std::integral_constant<int, 0>>();
+#endif
     RiscvPmcEnd();
     WAYPOINT("KD");
     EARLY_RETURN_FOR_DEBUG_EXIT;

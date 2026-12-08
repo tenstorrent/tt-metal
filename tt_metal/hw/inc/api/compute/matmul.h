@@ -511,6 +511,11 @@ constexpr bool matmul_fe_one_tile_kt1_cut() {
 #endif
 }
 
+}  // namespace ckernel
+// the TRISC wrapper's reading of the cut (matmul.h defines it, so a kernel without the matmul API skips the wrapper's ttsync)
+#define MATMUL_FE_TTSYNC_CUT ::ckernel::matmul_fe_ttsync_cut
+namespace ckernel {
+
 #ifdef TRISC_MATH
 }  // namespace ckernel
 #include "llk_math_matmul_main_rm.h"
@@ -540,6 +545,15 @@ constexpr bool matmul_fe_hifi3_f32_bfp8_block() {
 #else
     return false;
 #endif
+}
+
+// The cut of the TRISC wrapper's ttsync enable. D makes the probes dependent, so the read happens where the template is
+// instantiated (the end of the unit), where tag 8 of a call inside a function template exists: the same point and the
+// same marks as matmul_fe_unpack_ttsync.
+template <typename D>
+constexpr bool matmul_fe_ttsync_cut() {
+    return (matmul_fe_hifi3_wide() && !matmul_fe_mark::is_used_d<8, D>(0)) || matmul_fe_one_tile_kt1_cut<D>() ||
+           matmul_fe_hifi3_f32_bfp8_block();
 }
 
 // Hoisted unpack rows for the run-time calls. A kernel that names its subblock height (minimal_matmul) hoists only where
@@ -1100,8 +1114,11 @@ ALWI void matmul_block_main_row_mop(
  * rt_dim. It sets the math ADDR_MOD_3 and 5; matmul_block writes ADDR_MOD_6 for the call and restores the SFPU invariants (ADDR_MOD_6 dest += 2,
  * ADDR_MOD_7 {0,0,0}) before it returns, so SFPU ops may run between this init and matmul_block.
  *
- * Template parameter unpack_auto_ttsync (ignored outside Blackhole): reserved, not read yet (the init runs the polling unpack).
- * The same value in matmul_block.
+ * Template parameter unpack_auto_ttsync (ignored outside Blackhole): row base addresses under Auto TTSync instead of polling
+ * for a free context, the same value in matmul_block; the firmware turns Auto TTSync off after the kernel. The plain matmul_block_init and
+ * matmul_block macros decide it per kernel and per cell, and the firmware enables Auto TTSync from the marks those macros leave: a call with
+ * explicit template arguments (matmul_block_init<...>) leaves none, so do not pass a non-zero value there. The value 2 of the LLK is not
+ * available through the compute API.
  *
  * Template parameters kt_per_section and out_format (ignored outside Blackhole): the matmul_block calls per DEST section
  * and the packed output format, which pick the unpack and math forms (matmul_default_form); 0 and Invalid keep the
@@ -2012,12 +2029,24 @@ ALWI void matmul_block_fe(
 #define MATMUL_FE_PACK_SHAPE(ct, rt) 0
 #define MATMUL_FE_PACK_KT1(kt) 0
 #endif
+#define MATMUL_FE_UCELL(a, b, ct, rt, kt)                                                                      \
+    matmul_block_init_fe<                                                                                      \
+        MATMUL_FE_C(a),                                                                                        \
+        MATMUL_FE_C(b),                                                                                        \
+        0xFFu,                                                                                                 \
+        0xFFu,                                                                                                 \
+        MATMUL_FE_CELL_MARK(a, b, ct, rt, kt) + MATMUL_FE_SHAPE(ct, rt) + MATMUL_FE_PACK_SHAPE(ct, rt) +       \
+            MATMUL_FE_PACK_KT1(kt),                                                                            \
+        MATMUL_FE_KDEC(                                                                                        \
+            a,                                                                                                 \
+            (::ckernel::matmul_fe_keyable<MATMUL_FE_C(a), MATMUL_FE_C(b), MATMUL_FE_CK(ct), MATMUL_FE_CK(rt)>( \
+                MATMUL_FE_CK(kt))))>
 #define MATMUL_FE_UINIT_2(a, b) MATMUL_FE_UINIT(a, b, 1, 1)(__builtin_LINE(), a, b)
 #define MATMUL_FE_UINIT_3(a, b, tr) MATMUL_FE_UINIT(a, b, 1, 1)(__builtin_LINE(), a, b, tr)
 #define MATMUL_FE_UINIT_4(a, b, tr, ct) MATMUL_FE_UINIT(a, b, ct, 1)(__builtin_LINE(), a, b, tr, ct)
 #define MATMUL_FE_UINIT_5(a, b, tr, ct, rt) MATMUL_FE_UINIT(a, b, ct, rt)(__builtin_LINE(), a, b, tr, ct, rt)
-#define MATMUL_FE_UINIT_6(a, b, tr, ct, rt, kt) MATMUL_FE_UINIT(a, b, ct, rt)(__builtin_LINE(), a, b, tr, ct, rt, kt)
-#define MATMUL_FE_UINIT_7(a, b, tr, ct, rt, kt, line) MATMUL_FE_UINIT(a, b, ct, rt)(line, a, b, tr, ct, rt, kt)
+#define MATMUL_FE_UINIT_6(a, b, tr, ct, rt, kt) MATMUL_FE_UCELL(a, b, ct, rt, kt)(__builtin_LINE(), a, b, tr, ct, rt, kt)
+#define MATMUL_FE_UINIT_7(a, b, tr, ct, rt, kt, line) MATMUL_FE_UCELL(a, b, ct, rt, kt)(line, a, b, tr, ct, rt, kt)
 #define matmul_block(...) MATMUL_FE_CAT(MATMUL_FE_UBLOCK_, MATMUL_FE_NARG(__VA_ARGS__))(__VA_ARGS__)
 #define MATMUL_FE_UBCELL(a, b, ct, rt, kt)                                                         \
     matmul_block_fe<                                                                               \
