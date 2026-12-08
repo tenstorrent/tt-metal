@@ -1,4 +1,4 @@
-# Task 1463 notes (state at the end of run 5425, 2026-12-07 about 20:40 PST)
+# Task 1463 notes (state at the end of run 5452, 2026-12-07 about 21:00 PST)
 
 Land head: branch `t1463-land` = `ddc859a8060ce242068819d82414155ab47a401f` (5335e68f5e7e + the release() fix), local, not
 pushed. The push is re-review task 1457's. The worktree stays on the task's own branch at the same commit.
@@ -11,19 +11,26 @@ What is settled
   `job767-e2e-tail.txt`. `run1463.sh` now selects the test with `-k`.
 - Coordinator's order of 19:50 PST, step 1: `release()` clears `_time_embedder_states` (ddc859a8060c, +4 lines, one CPU test
   that fails without it). Ponytail lane on the exact head: pass (`tt-project/state/runs/5425/ponytail.json`).
+- Step 2, first job: blx04 job 777 (chain `c1463c`, key 1) ended `failed exit 7` (the rig's "part of the plan kept"). Its
+  first arm `e2e3c`, the device test case, used the whole 564 s in cold kernel compiles of the test's own warm-up (1992
+  compiles; audio decode warm-up at 4 of 12 lengths after 2 min 12 s) and was cut (pytest rc 124); arm `flashw3c` (the swap)
+  never started. No FAILED, Traceback or exception line: `job777-e2e-tail.txt`. A time limit of the rig, not a miss of the
+  head. `out/e2e3c/arm.ok` exists, so later jobs with label `wx3c` skip the device test.
 
-What runs
-- Step 2: ONE blx04 job on ddc859a8060c, job 777 (600 s preemptable), chain `c1463c` (launcher detached as `c1463d` in run
-  5425), arms `e2e3c` (the device test case) then `flashw3c` (H0, adopt, F1, release, H1, adopt, F2; no hand clear, no warm
-  repeats). W2 did not fit in the one job; its rows stay job 767's on the head before the fix.
-- Post step: detached as `after1463d` (run 5425): `post1463.sh 3` writes `/home/smarton/fasth3/data/t1463/post3/summary.txt`.
-- Wait: `probe1463.sh` (exit 0 once `runs/5425/after1463d.rc` exists). On pass the daemon runs `final1463d.sh`: it writes the
-  done hand-off only on a clean pass (chain rc 0, post rc 0, tree ddc859a8060c, device test passed, state checks ok, H1 = H0,
-  F2 = F1, four clips equal job 748's latents and mp4); else it exits 3 and a run wakes.
+What runs (started in run 5452, 20:55 PST)
+- The ONE more blx04 job allowed after a rig failure: chain `c1463c` again with job cap 2 (launcher detached as `c1463e`),
+  label `wx3c`, so only arm `flashw3c` runs: H0, adopt, F1, release, H1, adopt, F2, with no hand clear. At 20:55 PST the
+  submit was refused while sulphur's test hold is on the box; the chain retries by itself.
+- Post step: detached as `after1463e`: `post1463.sh 3` writes `/home/smarton/fasth3/data/t1463/post3/summary.txt`.
+- Push checks for the head: `ttp checks --detach --target origin/ltx-rt` (run 5452; not waited on).
+- Wait: `probe1463e.sh` (exit 0 once `runs/5452/after1463e.rc` exists). On pass the daemon runs `final1463e.sh`: it writes
+  the done hand-off only when the chain and the post step ended 0, the job ran tree ddc859a8060c, the state checks are ok,
+  H1 = H0, F2 = F1 and the four clips equal job 748's latents and mp4. The device test case goes into that hand-off as not
+  finished (cell `invalid:`, a `continue:` follow-up). Else it exits 3 and a run wakes.
 
-On a wake (final1463d.sh exited non-zero)
-- Read `head -c 3000 /home/smarton/fasth3/data/t1463/post3/summary.txt`, `out/e2e3c/e2e.json`, `c1463c.results`.
-- A rig failure: at most one more blx04 job (600 s preemptable, never 1200), then the hand-off. A miss of the head itself
-  goes to the coordinator with its numbers; no new fix round.
-- Hand-off as `final1463d.sh` writes it: final sha, added lines by file (879), the checks line, and the line that the swap
-  rows are from the head after the fix.
+On a wake (final1463e.sh exited non-zero)
+- Read `head -c 3000 /home/smarton/fasth3/data/t1463/post3/summary.txt` and `c1463c.results`.
+- No more blx04 job of this task: the one extra is used. A rig failure again, or a miss of the head itself (H1 not H0, F2
+  not F1, a state check not ok), goes to the coordinator with its numbers; no new fix round.
+- Hand-off fields as `final1463e.sh` writes them (`T1463_DRY=1 TTP_RESULT=<file> bash final1463e.sh` prints its text):
+  final sha, added lines by file (879), the checks line, the line that the swap rows are from the head after the fix.

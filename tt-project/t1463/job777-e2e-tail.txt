@@ -1,0 +1,27 @@
+blx04 job 777, arm e2e3c (test_flash_end_to_end[blackhole-4x8-fl2va-6fwd-10s] on ddc859a8060c), log /home/smarton/fasth3/data/t1463/out/e2e3c/run.last.log
+first line matching error|Error|FAILED|Traceback|refus:
+570:2026-12-08 04:35:08.508 | warning  |              Op | all_gather of tensor dim 0 along mesh axis 0 would interleave the shards of a tensor that shards dim 0 on more than one axis of mesh MeshShape([4, 8]) (label TensorTopology(distribution_shape=MeshShape([32]), placements=SmallVector([PlacementShard(0)]), mesh_coords=MeshC
+lines with FAILED, Traceback or 'Error': 0; kernel compile lines: 1992
+last warm-up progress line:
+[A[KWarming audio decode lengths:  33%|███▎      | 4/12 [02:12<05:55, 44.40s/it]
+last 20 lines:
+2026-12-08 04:41:27.752 | info     |    BuildKernels | compiled aa_snake_compute/12272038921911918215/ in 487 ms (build.cpp:1177)
+2026-12-08 04:41:27.825 | info     |    BuildKernels | compiled aa_snake_compute/12272038921911918215/ in 560 ms (build.cpp:1177)
+2026-12-08 04:41:28.222 | info     |    BuildKernels | compiled aa_snake_compute/12272038921911918215/ in 958 ms (build.cpp:1177)
+2026-12-08 04:41:29.011 | info     |    BuildKernels | compiled reader_vol2col/11279273761905054734/ in 571 ms (build.cpp:1177)
+2026-12-08 04:41:29.043 | info     |    BuildKernels | compiled writer/6949014110669553295/ in 602 ms (build.cpp:1177)
+2026-12-08 04:41:29.254 | info     |    BuildKernels | compiled compute/7003652869482068034/ in 813 ms (build.cpp:1177)
+2026-12-08 04:41:29.297 | info     |    BuildKernels | compiled compute/7003652869482068034/ in 856 ms (build.cpp:1177)
+2026-12-08 04:41:29.508 | info     |    BuildKernels | compiled compute/7003652869482068034/ in 1067 ms (build.cpp:1177)
+2026-12-08 04:41:30.081 | info     |    BuildKernels | compiled reader_vol2col/17754902249309582098/ in 463 ms (build.cpp:1177)
+2026-12-08 04:41:30.261 | info     |    BuildKernels | compiled writer/18350057825276830105/ in 644 ms (build.cpp:1177)
+2026-12-08 04:41:30.437 | info     |    BuildKernels | compiled compute/14907814615126828201/ in 819 ms (build.cpp:1177)
+2026-12-08 04:41:30.464 | info     |    BuildKernels | compiled compute/14907814615126828201/ in 846 ms (build.cpp:1177)
+2026-12-08 04:41:30.713 | info     |    BuildKernels | compiled compute/14907814615126828201/ in 1095 ms (build.cpp:1177)
+2026-12-08 04:41:31.207 | info     |    BuildKernels | compiled reader_vol2col/18033429794786265150/ in 397 ms (build.cpp:1177)
+2026-12-08 04:41:31.640 | info     |    BuildKernels | compiled reader_vol2col/11036924664985501393/ in 395 ms (build.cpp:1177)
+2026-12-08 04:41:31.805 | info     |    BuildKernels | compiled writer/13798139592977592476/ in 559 ms (build.cpp:1177)
+2026-12-08 04:41:32.010 | info     |    BuildKernels | compiled compute/10649110047665704664/ in 764 ms (build.cpp:1177)
+2026-12-08 04:41:32.103 | info     |    BuildKernels | compiled compute/10649110047665704664/ in 857 ms (build.cpp:1177)
+2026-12-08 04:41:32.357 | info     |    BuildKernels | compiled compute/10649110047665704664/ in 1111 ms (build.cpp:1177)
+2026-12-08 04:41:32.870 | info     |    BuildKernels | compiled reader_vol2col/12104105465190361039/ in 382 ms (build.cpp:1177)
