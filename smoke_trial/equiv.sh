@@ -19,10 +19,11 @@ fi
 cp "$DURATIONS" "$PT/.test_durations"
 cp "$PT/helpers/test_config.py" "$RUNNER_TEMP/test_config.pr.py"
 SPLIT=(--splits "$NGROUPS" --group "$GROUP"); [[ $ARCH == blackhole ]] && SPLIT+=(--splitting-algorithm least_duration)
-if [[ $KIND == e2e ]]; then MARK="not perf and not quasar and not accuracy"; else MARK="not perf and not nightly and not quasar and not accuracy"; fi
+if [[ $KIND == e2e* ]]; then MARK="not perf and not quasar and not accuracy"; else MARK="not perf and not nightly and not quasar and not accuracy"; fi
 PRODUCE=(python3 -m pytest -q --override-ini=log_cli=false -n auto --dist=worksteal -m "$MARK" "${SPLIT[@]}" --timeout=120 --compile-producer -p no:cacheprovider .)
-if [[ $KIND == e2e ]]; then
-  rm -rf "$BUILD"; LLK_TRISC_REUSE=check tm build_check "${PRODUCE[@]}"
+if [[ $KIND == e2e* ]]; then
+  R=check; [[ $KIND == e2e-off ]] && R=0
+  rm -rf "$BUILD"; LLK_TRISC_REUSE=$R tm build_check "${PRODUCE[@]}"
   grep -c "LLK_TRISC_REUSE=check" "$OUT/build_check.log" | xargs echo "check-mode failures:" | tee "$OUT/checks.txt"
   ls "$BUILD/trisc"/*.reused 2>/dev/null | wc -l | xargs echo "checked ELFs:" | tee -a "$OUT/checks.txt"
   find "$BUILD" -path '*/elf/*.elf' | wc -l | xargs echo "ELFs:" | tee -a "$OUT/checks.txt"
