@@ -109,3 +109,31 @@ def test_vllm_accepts_the_launch_and_the_plugin_admits_the_speculative_plan(B, t
     assert (
         got["sampling"]["temperature"] == 0
     )  # greedy by default; top_k / top_p come along and are ignored at temperature 0
+
+
+BARE = r"""
+import sys
+from vllm import ModelRegistry
+from vllm.config import ModelConfig
+ModelRegistry.register_model("Qwen4MoeForConditionalGeneration", "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter:Qwen4MTPForCausalLM")
+mc = ModelConfig(model=sys.argv[1], trust_remote_code=True, runner="generate", max_model_len=8192)
+print("RESULT " + mc.runner_type)
+"""
+
+
+@needs_model_dir
+def test_modelconfig_accepts_runner_generate_when_the_adapter_is_the_registered_class():
+    """b8's route (bare architecture -> the adapter, no plugins): ModelConfig must not refuse ``--runner generate`` (vLLM's is_vllm_model / is_text_generation_model on the class).  The launch itself never resolves the bare name to the adapter (the bundle registers only the TT-prefixed one; ModelConfig then uses vLLM's own architecture, the TT name replaces it in check_and_update_config)."""
+    mock = os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH")
+    if not mock:
+        pytest.skip("TT_METAL_MOCK_CLUSTER_DESC_PATH not set: the child would open real devices")
+    env = os.environ | {
+        "VLLM_PLUGINS": "",
+        "HF_HUB_OFFLINE": "1",
+        "TT_METAL_MOCK_CLUSTER_DESC_PATH": mock,
+        "PYTHONPATH": str(launch.REPO_ROOT),
+    }
+    run = subprocess.run(
+        [sys.executable, "-c", BARE, str(MODEL_DIR)], capture_output=True, text=True, timeout=600, env=env
+    )
+    assert run.returncode == 0 and "RESULT generate" in run.stdout, (run.stdout + run.stderr)[-800:]

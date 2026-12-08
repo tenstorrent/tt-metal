@@ -197,7 +197,10 @@ class Qwen4MTPForCausalLM:
         return cls(model, driver, io, B, context, mrope=_uses_mrope(hf_config), ms_cls=msl.MeshSlices)
 
     # ------------------------------------------------------------------------------------------------------------------ instance
-    def __init__(self, model, driver, io, B, context, *, mrope=True, ms_cls=None):
+    def __init__(self, model, driver, io, B, context, *, mrope=True, ms_cls=None, **vllm_kwargs):
+        # **vllm_kwargs: vLLM's ``is_vllm_model`` (interfaces_base) needs ``__init__`` to accept ``vllm_config``; without it ModelConfig refuses
+        # ``--runner generate`` whenever this class is what an architecture resolves to (the bare arch registered by hand, VLLM_PLUGINS="").  Never
+        # passed on the TT path (the plugin builds the model through ``initialize_vllm_model``); accepted and ignored.
         self.model, self.driver, self.io, self.B, self.context = model, driver, io, int(B), int(context)
         self.mrope, self._ms_cls = bool(mrope), ms_cls
         self.lanes = LaneTable(self.B)

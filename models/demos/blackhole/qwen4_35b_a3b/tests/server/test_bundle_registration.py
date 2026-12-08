@@ -157,3 +157,30 @@ def test_structured_output_request_gets_a_400(launch, expect_error):
                 temperature=0.0, max_tokens=16, structured_outputs=StructuredOutputsParams(json_object=True)
             ),
         )
+
+
+def test_vllm_model_checks_pass_on_the_adapter_class():
+    """The startup-time class checks of vLLM 0.34 (interfaces_base: __init__ takes vllm_config, embed_input_ids, forward(input_ids, positions), compute_logits) and the model info vLLM caches per class."""
+    from vllm.model_executor.models import interfaces_base as ib
+    from vllm.model_executor.models.registry import _ModelInfo
+
+    assert ib._check_vllm_model_init(
+        Qwen4MTPForCausalLM
+    )  # needs **kwargs: this is what a bare-arch registration trips on
+    assert ib.is_vllm_model(Qwen4MTPForCausalLM) and ib.is_text_generation_model(Qwen4MTPForCausalLM)
+    assert not ib.is_pooling_model(Qwen4MTPForCausalLM)
+    info = _ModelInfo.from_model_cls(Qwen4MTPForCausalLM)
+    assert info.is_text_generation_model and not (
+        info.is_pooling_model
+        or info.supports_multimodal
+        or info.supports_pp
+        or info.is_hybrid
+        or info.is_attention_free
+        or info.has_inner_state
+    )
+
+
+def test_the_registered_class_is_inspected_in_vllms_subprocess(registered):
+    """``inspect_model_cls`` of the TT-prefixed registration runs the class inspection in a fresh interpreter (what the engine startup does for an unseen class)."""
+    info = registered.inspect_model_cls()
+    assert info.is_text_generation_model and not info.is_pooling_model
