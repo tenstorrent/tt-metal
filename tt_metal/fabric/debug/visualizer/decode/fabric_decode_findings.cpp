@@ -13,6 +13,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/overloaded.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 
 namespace tt::tt_fabric::decode {
@@ -37,7 +38,7 @@ FindingCode get_router_unread_finding_code(UnreadCode code) {
         case UnreadCode::OUTSIDE_CAPTURED_L1:
         case UnreadCode::TYPE_LARGER_THAN_ELEMENT: break;
     }
-    TT_THROW("Fabric decode: {} is a region's reason, not a router's", manifest::lower_enum_name(code));
+    TT_THROW("Fabric decode: {} is a region's reason, not a router's", visualizer::lower_enum_name(code));
 }
 
 // The finding for an unread region, or null when the region is unread only because its router is, which the router's
@@ -201,9 +202,9 @@ std::vector<Finding> find_pairing_findings(const RankCapture& rank_capture) {
 
 json make_finding_json(const Finding& finding) {
     json out;
-    out["code"] = manifest::lower_enum_name(finding.code);
-    out["severity"] = manifest::lower_enum_name(get_finding_severity(finding.code));
-    out["origin"] = manifest::lower_enum_name(get_finding_origin(finding.code));
+    out["code"] = visualizer::lower_enum_name(finding.code);
+    out["severity"] = visualizer::lower_enum_name(get_finding_severity(finding.code));
+    out["origin"] = visualizer::lower_enum_name(get_finding_origin(finding.code));
     out["paths"] = finding.paths;
     out["message"] = finding.message;
     return out;

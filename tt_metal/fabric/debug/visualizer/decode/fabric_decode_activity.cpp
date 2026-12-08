@@ -12,6 +12,7 @@
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
 
@@ -156,7 +157,7 @@ json make_loop_heartbeat_json(const LoopHeartbeat& heartbeat, const manifest::He
 json make_telemetry_heartbeat_json(const TelemetryHeartbeat& heartbeat) {
     json out;
     out["erisc"] = heartbeat.erisc;
-    out["side"] = manifest::lower_enum_name(heartbeat.side);
+    out["side"] = visualizer::lower_enum_name(heartbeat.side);
     out["written"] = heartbeat.written;
     if (!heartbeat.written) {
         return out;
@@ -202,10 +203,10 @@ json make_activity_json(const RouterActivityVerdict& activity, const manifest::H
         telemetry.push_back(make_telemetry_heartbeat_json(heartbeat));
     }
     out["telemetry_heartbeats"] = std::move(telemetry);
-    out["verdict"] = manifest::lower_enum_name(activity.verdict);
+    out["verdict"] = visualizer::lower_enum_name(activity.verdict);
     json stopped = json::array();
     for (const auto& [erisc, side] : activity.stopped) {
-        stopped.push_back({{"erisc", erisc}, {"side", manifest::lower_enum_name(side)}});
+        stopped.push_back({{"erisc", erisc}, {"side", visualizer::lower_enum_name(side)}});
     }
     out["stopped"] = std::move(stopped);
     return out;
