@@ -1755,8 +1755,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
     tt::DataFormat scalar_df =
         (input_tensor_q.dtype() == DataType::FLOAT32) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    tt::DataFormat im_df =
-        tt::DataFormat::Float16_b;  // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below.
+    // With fp32 dest accumulation (the non-streaming path) the running output accumulator and the row statistics
+    // are fp32: in bf16 the accumulator is rounded once per K chunk, which costs ~5% relative RMS at 65k keys.
+    // Otherwise bf16 to save L1. The L1 bound above already counts these CBs at this format.
+    tt::DataFormat im_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
     tt::DataFormat stats_df = im_df;
     // The row max must keep the fp32 scores' peak exactly, or (score - max) * scale overflows exp.
     tt::DataFormat max_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
