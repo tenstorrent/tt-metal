@@ -234,6 +234,7 @@ scaleout:
   perf:
     wh_llmbox_perf: 185
     bh_quietbox_2: 65
+    bh_loudbox: 20
   e2e:
     wh_llmbox: 185
     wh_galaxy: 100

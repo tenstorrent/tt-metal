@@ -1,6 +1,6 @@
 # Fabric perf test matrix — consumed by .github/workflows/tm-fabric-tests-perf-impl.yaml.
-# T3K microbenchmarks on wh_llmbox_perf and BH QB2 (P300_X2) microbenchmarks on
-# bh_quietbox_2 (both use the pipeline-perf runner pool).
+# T3K microbenchmarks on wh_llmbox_perf, BH QB2 (P300_X2) on bh_quietbox_2
+# (pipeline-perf pool), and BH LB (P150_X8) on bh_loudbox (pipeline-functional pool).
 #
 # Each entry:
 #   name: GitHub Actions job display name.
@@ -37,11 +37,14 @@
   owner_id: U06US5C7M7X # Sean Nijjar
   upload_benchmarks: true
 
-- name: QB2 ubench - Fabric BW && Latency
-  # Same as the T3K entry; goldens: golden_*_summary_blackhole_p300_x2.csv.
+- name: BH ubench - Fabric BW && Latency
+  # Same as the T3K entry. Goldens: golden_*_summary_blackhole_p300_x2.csv (QB2)
+  # and golden_*_summary_blackhole_p150_x8.csv (LB).
   cmd: TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml
   skus:
     bh_quietbox_2:
+      timeout: 20
+    bh_loudbox:
       timeout: 20
   team: scaleout
   budget_type: perf
