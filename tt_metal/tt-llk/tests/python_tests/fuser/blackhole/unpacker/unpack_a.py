@@ -11,7 +11,7 @@ from fuser.fuser_config import GlobalConfig
 from fuser.golden.unpack.unpack_a import unpack_a_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
-from helpers.llk_params import BroadcastType
+from helpers.llk_params import BroadcastType, UnpackToDest
 
 
 class UnpackerA(Unpacker):
@@ -32,6 +32,36 @@ class UnpackerA(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
+        source_valids = self._perf_set_source_valid(compute_unit)
+        if compute_unit.unpack_to_dest != UnpackToDest.Yes:
+            return source_valids
+        # A 32-bit unpack to Dest posts no SrcA dvalids: math's datacopy hands over its Dest index through the
+        # mailbox and takes the tile back through UNPACK_TO_DEST (as unpack_A_bcast_test.cpp's stand-in does).
+        # Mocking source dvalids there fills both banks, which math never clears, and both threads stall.
+        src_format = config.sentinel.unpack_a_src_format
+        dst_format = config.sentinel.unpack_a_dst_format
+        # _llk_unpack_A_ also hands math one SrcB bank per such broadcast tile; the datacopy waits for it.
+        srcb_bank = (
+            "    TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);\n"
+            if compute_unit.broadcast_type != BroadcastType.None_
+            else ""
+        )
+        return (
+            f"if (ckernel::unpacker::should_unpack_to_dest(true, {src_format}, {dst_format}))\n"
+            "{\n"
+            "    (void)mailbox_read(ThreadId::MathThreadId);\n"
+            "    wait_for_dest_available();\n"
+            "    t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);\n"
+            f"{srcb_bank}"
+            "}\n"
+            "else\n"
+            "{\n"
+            f"    {source_valids}"
+            "}\n"
+        )
+
+    @staticmethod
+    def _perf_set_source_valid(compute_unit: FpuNode) -> str:
         if compute_unit.broadcast_type == BroadcastType.Scalar:
             return "_perf_unpack_loop_set_valid<false, true>(1);\n"
         elif compute_unit.broadcast_type == BroadcastType.Column:
@@ -52,6 +82,34 @@ class UnpackerA(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
+        source_clears = self._perf_clear_source_valid(compute_unit)
+        if compute_unit.unpack_to_dest != UnpackToDest.Yes:
+            return source_clears
+        # With a 32-bit unpack to Dest no SrcA dvalid is ever posted, so clearing them would leave stalled
+        # instructions in the math thread that block the next kernel. Do the per-tile Dest handshake the
+        # datacopy does instead, and release the SrcB bank the unpacker hands over for broadcasts.
+        math_format = config.sentinel.math_format
+        srcb_bank = (
+            "    _perf_math_loop_clear_valid<false, true>(1);\n"
+            if compute_unit.broadcast_type != BroadcastType.None_
+            else ""
+        )
+        return (
+            f"if (ckernel::math::is_32bit_input({math_format}, {math_format}))\n"
+            "{\n"
+            "    ckernel::math::math_unpack_to_dest_math_ready();\n"
+            f"    ckernel::math::set_dst_write_addr<ckernel::DstTileShape::Tile32x32, ckernel::UnpackDestination::DestReg>({block.tile_id_dest});\n"
+            "    ckernel::math::math_unpack_to_dest_tile_ready();\n"
+            f"{srcb_bank}"
+            "}\n"
+            "else\n"
+            "{\n"
+            f"    {source_clears}"
+            "}\n"
+        )
+
+    @staticmethod
+    def _perf_clear_source_valid(compute_unit: FpuNode) -> str:
         if compute_unit.broadcast_type == BroadcastType.Scalar:
             return "_perf_math_loop_clear_valid<false, true>(1);\n"
         elif compute_unit.broadcast_type == BroadcastType.Column:
