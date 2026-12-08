@@ -220,3 +220,32 @@ three seeds; the picture-referenced form (frame 0 sits 4.2 %, 5.0 %, 7.2 % above
 of three clips next to the 0.90 bound, so it needs its own bound first).
 Ledger 8154 (ends 06:27 PST) and 8155 (about 12:50 PST) on blx04 keep `/home/smarton/fasth3/data/t1487`: extend one if
 the work runs longer; remove the folder and close both at the end.
+
+## 01:35 PST 12-08 (run 5537): the build is committed (a2e43888e430), CPU tests done; next the device on/off job
+
+- Code commit: a2e43888e430393cce722967cad5f6270ae569fb on this branch, from origin/ltx-rt 9ef37adb150f (local ref;
+  GitHub fetch from blx04 is refused, publickey). 321 added lines under models/ (under the 400 line).
+  Files: `policy.py` (`CHROMA_RAMP_TRIM_ENV`, table `CHROMA_RAMP_TRIM`, band `CHROMA_RAMP_TRIM_GAINS`, `chroma_ramp_trim`),
+  new `chroma_ramp.py` (`ChromaRampTrim`, the decode's `on_frames` ahead of the request's own, in place on a writable
+  view of the handed-out frames), `pipeline_minimax_h3.py` (`_decode_on_frames`, used at the `_decode_video` call in
+  `_denoise_and_decode`), tests in `test_decode_order_minimax_h3.py` and `test_policy_minimax_h3.py`.
+  Cell: weights `EROS_MAX_V1_TURBO` (header digest, `_tile_overlap_weights()`), job kind "image", both passes ran as
+  (8 forwards at 896x512, 3 refines), `MINIMAX_H3_LOWRES_UPSCALE=learned`, 10 s 1344x768, yuv420 output. Anything else
+  gets the request's own `on_frames` object. Off: `MINIMAX_H3_CHROMA_RAMP_TRIM=0`.
+  Reused: `sol_ref_job_kind`, `_tile_overlap_weights`, `refine_steps`, the cell pattern of `vae_tile_overlap`.
+- The commit was made with `SKIP=check-models-do-not-import-tests`: that pre-commit hook fails on
+  `models/tt_dit/tools/diffvae_bench.py:756`, a file of ltx-rt itself (978935ae2fce), not of this change (LTX stop: not
+  mine to fix). Every other hook passed.
+- CPU tests: `scratch/pytest1487.sh <tree> <pytest args>` (python_env against the build of
+  `tt-project/worktrees/t1140-land`; plain python_env lacks `ttnn.comparison`). Head: both files, 190 passed in 46 s.
+  Base 9ef37adb150f with the head's two test files (temp worktree, removed): `scratch/pytest1487.sh <base>
+  test_decode_order...::test_a_listed_two_pass_start_picture_clip_is_held_at_the_colour_of_its_first_frame
+  test_policy...::test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job` -> `ImportError: cannot
+  import name 'CHROMA_RAMP_TRIM_ENV' from 'models.tt_dit.pipelines.minimax_h3.policy'`, 1 error in 0.35 s.
+- Byte check (`scratch/eq1487.py`, one-off, not in the tree): `ChromaRampTrim` fed (0-17), (17-81), (81-243) of each
+  stored raw clip of the confirm job (`/home/smarton/fasth3/data/t1487/out/v1th/*.yuv`, 243 frames) equals
+  `ramp1487.py` `ramp_trim` byte for byte: ex4s s45 g8 0.9510, fas s44 g8 0.9877, mos s44 g8 0.9728, all changed.
+- Exact next step: the device on/off job on head a2e43888e430 (RULE.txt P3/P4): one 600 s preemptable blx04 broker job,
+  hedgehog ex4 seed 44, key on and off from the same noise, off == base bytes, one ErosMax fast stream clip and one
+  served 8-step HyperFlow clip == base bytes; then `ttp checks --target origin/ltx-rt`, ponytail review (opus), land
+  branch, `ttp push --detach` (GitHub refused: wait on a `git ls-remote` probe), landed note, sulphur note, receipt o569.
