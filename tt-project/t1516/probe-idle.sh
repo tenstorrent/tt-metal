@@ -10,13 +10,19 @@ L=$R/tt-project/exabox/remote/fh-lib.sh
 S=$R/tmp/t1516; mkdir -p $S
 WAIT="t1516: waiting for an idle bh_wan_machines node of FastH3's (exabox, read by sinfo over the shared connection)"
 notyet() { echo "$(TZ=America/Toronto date '+%F %T %Z') $1" > $S/probe-idle.last; echo "$WAIT"; exit 1; }
+B=$R/tt-project/t1516/state  # bad.<node>: its pre-check failed; left out until the mark is removed (after the cluster's admins reset it)
+T=$S/probe-idle.stamp        # at most one read of the cluster per 10 minutes: a younger answer is repeated
+if [ -s $T ] && [ $(( $(date +%s) - $(stat -c %Y $T) )) -lt 600 ]; then
+  l=$(cat $T); [ "$l" = notyet ] || { echo "$l"; exit 0; }; echo "$WAIT"; exit 1
+fi
 $C up > /dev/null 2>&1 || notyet "shared connection not up"
+echo notyet > $T
 out=$(timeout 40 $C ssh "sinfo -h -p bh_wan_machines -N -o '%N %T'" 2> /dev/null) || notyet "sinfo did not answer"
 [ -n "$out" ] || notyet "sinfo gave no rows"
 ours=$(sed -n 's/^FH_OURS="\(.*\)"$/\1/p' $L)
 off=$(sed -n 's/^FH_KEEP_OFF="\(.*\)"$/\1/p; s/^FH_HELD="\(.*\)"$/\1/p' $L | tr ' ' '\n' | cut -d: -f1)
 idle=$(awk '$2=="idle"{print $1}' <<< "$out" | sort -u | while read -r n; do
-  case " $ours " in *" $n "*) grep -qx "$n" <<< "$off" || echo "$n";; esac; done | paste -sd' ')
-[ -n "$idle" ] || notyet "none idle: $(sort -u <<< "$out" | paste -sd';')"
+  case " $ours " in *" $n "*) grep -qx "$n" <<< "$off" || [ -e $B/bad.$n ] || echo "$n";; esac; done | paste -sd' ')
+[ -n "$idle" ] || notyet "none idle and not marked bad ($(ls $B 2>/dev/null | grep '^bad\.' | paste -sd' ')): $(sort -u <<< "$out" | paste -sd';')"
 echo "$(TZ=America/Toronto date '+%F %T %Z') idle: $idle" > $S/probe-idle.last
-echo "t1516: idle bh_wan_machines node(s) of FastH3's now: $idle"
+echo "t1516: idle bh_wan_machines node(s) of FastH3's now: $idle" | tee $T

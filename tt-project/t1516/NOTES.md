@@ -246,3 +246,35 @@ after the one before it has ended.
 4. rc 14: `tt-project/exabox/submit.sh jobs`, settle the pending submit by hand, remove the .pending file,
    relaunch. rc 6: the lane is stated as not available on bh_wan_machines, with the reason.
 5. Hand-off per the spec's step 5; `tp-commit --check` lists none of ours.
+
+## Run 5733 (12:10-12:35 EST 12-08): what RUN_RC=11 was, loop removed, byte match cannot be made now
+Coordinator update: the driver of run 5699 submitted a pre-check about every 6 minutes, each ending RUN_RC=11.
+- Driver stopped 12:16 EST by its process group (414861); no `*.pending` in state/, nothing of ours in squeue (12:17 EST).
+- What RUN_RC=11 was (cluster read tmp/t1516/step6.out, 12:17 EST): not a refusal on 4 of 5 tries. Each pre-check
+  batch really ran on bh-glx-120-b05u08 (bh_wan_machines, 2 min limit) and FAILED exit 30 in 0-1 s: Slurm jobs
+  265152 (11:31:35 EST), 265162 (11:38:11), 265198 (11:45:41), 265230 (11:59:41). nodes/bh-glx-120-b05u08.bad:
+  "8 of 33 chips read 0xffffffff (clock, id or firmware; clocks as found: 24x800 8x4294967295 ): the board needs a
+  reset by the cluster's admins" (as task 1451's job 263043, 12-07 19:50 EST). fh-run.sh then had no usable node
+  ("submit refused: no usable node now") and ended RUN_RC=11; wait1516.sh read that as "refused, never ran" and
+  tried again. The 11:55:20 EST try (run stage-check-b05u08-1208T165159) was a true refusal, nothing submitted:
+  "[fh-guard] refused: ... would preempt job(s) 265200 (the answer of sbatch --test-only): FastH3 never preempts".
+- AUTOMOVE-FIRST evidence: four real guarded submits started on an exactly idle node; no other user's job on the node
+  shows PREEMPTED. 265200 (t9730bf16, another project's on the shared smarton account, partition bh_sc5_B2B9_D12) ran
+  11:52:41-11:55:41 EST and shows "CANCELLED by 4316" (4316 = smarton): FastH3 had no job pending or running then
+  (ours of 11:55:20 was refused, no job id) and the same job name restarted as 265236 at 12:02:41 EST: cancelled by
+  its own project. No fh-move.sh move ran: the line covers submits only.
+- Fixed: wait1516.sh is one shot (no idle node: exit 6; a refused submit or a pre-check that ends RUN_RC=11/75:
+  node marked state/bad.<node>, exit 11; never a second try). probe-idle.sh reads the cluster at most once per
+  10 minutes (tmp/t1516/probe-idle.stamp) and skips nodes with state/bad.<node>.
+  state/bad.bh-glx-120-b05u08 is set; remove it only after Quad says the board was reset (note to Quad queued,
+  1a42ec40a6a89af5).
+- Cluster at 12:22 EST: b02u02, b02u08, b03u02, b03u08, b05u02 drained; b04u02, b04u08, b05u08 in use by others.
+- Ledger: 7943, 8078, 8180 already end 2026-12-13 10:00 EST (extended by an earlier run; the lane uses tree t1451
+  and its weights). Run folders of the five pre-check runs: entries 8226, 8228-8231 (end 12-13).
+- tt-project/exabox/JOBS.md rewritten with the four jobs (commit 2e6a66f47582).
+
+### Next step (on the wake: probe-idle.sh passed, a node other than b05u08 reads exactly idle, or its mark is gone)
+1. `ttp detach wait1516 --idle-ok "waits on its own exabox run" -- bash tt-project/t1516/wait1516.sh` ONCE (remove
+   state/end first if the cap in it is over). It submits one pre-check and, on a pass, the stage run, then waits on
+   that run only. Exit 6 or 11: hand back `waiting` on the probe; never launch it a second time in a wake.
+2. rc 0: tt-project/t1516/match.md (frames, sha256 per clip against blx04's twins); the old steps 2-5 above apply.

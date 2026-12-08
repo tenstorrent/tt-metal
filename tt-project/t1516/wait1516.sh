@@ -1,4 +1,7 @@
 #!/bin/bash
+# One shot since run 5733 (12-08, coordinator update): this driver never waits for a node and never submits twice. No idle
+# node: exit 6. A refused submit or a pre-check that ended RUN_RC=11/75: exit 11, the node marked state/bad.<node>. The
+# wait for an idle node is probe-idle.sh (at most one read of the cluster per 10 minutes), run by the daemon.
 # t1516 step 4 driver (12-08): waits for a node of partition bh_wan_machines that sinfo shows exactly idle, then runs
 # the seconds-long pre-check batch, the two smoke clips of task 1451's lane and the match against blx04's twins.
 # Every submit goes through call1516.sh (the node exactly idle with an empty queue, then the toolkit's guarded submit),
@@ -63,7 +66,8 @@ check() {  # check <node>: the pre-check batch; 0 passed
   case $rr in
     RUN_RC=0) touch $ST/fit.$n; ledger "t1516: file $F/nodes/$n.fit on exabox (pre-check pass of $n)" "$C ssh \"rm -f $F/nodes/$n.fit\""
       note "t1516 wait: pre-check run $RUN on $n (bh_wan_machines) passed: every chip read, host memory fine"; rep result "pre-check passed on $n"; return 0;;
-    RUN_RC=11|RUN_RC=75) say "pre-check $RUN: $rr (refused, never ran)"; rep refusal "pre-check on $n refused by the guard ($rr)"; return 1;;
+    RUN_RC=11|RUN_RC=75)  # not only a refusal: a pre-check job that ran and failed leaves the run no usable node and it also ends RUN_RC=11 (12-08: jobs 265152, 265162, 265198, 265230)
+      touch $ST/bad.$n; note "t1516 wait: pre-check run $RUN on $n ended $rr: the guard refused it, or its job failed and left the run no usable node (its run.log says which); node left out here, driver stopped, no second try"; rep refusal "pre-check on $n ended $rr"; exit 11;;
     *) touch $ST/bad.$n; note "t1516 wait: pre-check run $RUN on $n ended $rr: node left out, driver stopped (a chip that does not read goes to Quad; no reset by us)"; rep failure "pre-check on $n ended $rr"; exit 9;;
   esac
 }
@@ -101,13 +105,13 @@ say "start: cap $(TZ=America/Toronto date -d @$END '+%m-%d %H:%M') EST"
 while [ $(date +%s) -lt $END ]; do
   if [ -s $ST/stage.run ]; then stage_wait; continue; fi
   [ $(ls $ST/stage.*.done 2>/dev/null | wc -l) -lt 3 ] || { note "t1516 wait: 3 stage runs ended without both clips: driver stopped"; rep failure "3 stage runs without both clips"; exit 8; }
-  line=$(bash $PROBE 2>/dev/null) || { $NAP 90; continue; }
+  line=$(bash $PROBE 2>/dev/null) || { say "no idle node now: nothing submitted; the probe is the wait, not this driver"; exit 6; }
   N=; for c in ${line##*now: }; do case $c in bh-glx-120-b0[2-5]u0[28]) [ -e $ST/bad.$c ] || { N=$c; break; };; esac; done
-  [ -n "$N" ] || { $NAP 90; continue; }
+  [ -n "$N" ] || { say "no idle node that is not marked bad here: nothing submitted"; exit 6; }
   say "idle: $N"
-  if [ -z "$(find $ST/fit.$N -mmin -360 2>/dev/null)" ]; then check $N || { $NAP 60; continue; }; fi
+  if [ -z "$(find $ST/fit.$N -mmin -360 2>/dev/null)" ]; then check $N || { say "pre-check on $N: nothing submitted; no second try"; exit 11; }; fi
   t0=$(date +%s)
-  submit $N stage || { $NAP 60; submit $N stage || { $NAP 60; continue; }; }
+  submit $N stage || { say "stage on $N: nothing submitted; no second try"; exit 11; }
   echo "$RUN $N $t0" > $ST/stage.run
   ledger "t1516: run folder $F/runs/$RUN on exabox (staging batch and two smoke clips on $N, partition bh_wan_machines)" "$C ssh \"rm -rf $F/runs/$RUN\""
   note "t1516 wait: stage run $RUN submitted to $N (bh_wan_machines), jobs of at most 30 min"
