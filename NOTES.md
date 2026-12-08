@@ -116,8 +116,8 @@ CPU collect proof, device-lint, chain under ttp detach, hand off waiting.
 - Job 023 (servedhead) queued 01:12 PST behind task 1491's job 022; servedbase follows. Post step by hand:
   `cd /home/smarton/fasth3/tt-metal/tt-project && harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python t1488/post1488.py`
   (the chain runs it itself at the end and writes RESULT.txt).
-- Hand-off writer: `python3 scratch/handoff1488.py chain|land "<unchanged-cells sentence>"` writes $TTP_RUN_DIR/result.json
-  (run it with the NEW run's TTP_RUN_DIR; fix its times and facts first).
+- The hand-off writers scratch/handoff1488*.py are removed (run 5701): each wrote one finished run's result.json,
+  which is kept in tt-project/state/runs/<run>/; the final hand-off comes from tt-project/t1488/after1488.sh.
 - Draft of the sulphur note (send at the landing, with the landed sha; under 4,000 characters):
 
   Request: when you deploy an ltx-rt head that has <sha> (HyperFlow Flash, matmul table floor), warm one more Flash ladder

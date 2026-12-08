@@ -1,7 +1,7 @@
 """Task 1488, CPU only, reads records: the 15 s first + last cell against the dense-to-dense spread (rule addendum 2).
 
   python scratch/spread15.py            # timing split of the arms that exist, then the three missed lines
-Reads /home/smarton/fasth3/data/t1488/out/<label>/*.json (clip records of the blx04 jobs) and the two tables
+Input: the clip records /home/smarton/fasth3/data/t1488/out/<label>/*.json and the two quality tables
 QUAL-flashon15-vs-flashoff15-n362.txt (ON / OFF) and QUAL-flashld15-vs-flashoff15-n362.txt (LD / OFF) that
 qual1488.sh wrote. LD = the spread arm: dense, no floor, rung 113664; OFF = dense, no floor, rung 120320.
 Spread of a measure = |mean OFF - mean LD| over the seeds both tables hold. A missed line is tolerated only when
@@ -15,7 +15,7 @@ TAB = "/home/smarton/fasth3/private/flash/timings/QUAL-%s-vs-flashoff15-n362.txt
 SEEDS = (44, 42, 43)
 
 
-def split(label):
+def timing_rows(label):
     rows = []
     for seed in SEEDS:
         f = f"{OUT}/{label}/{label}-ex4s-n362-f6-e-s{seed}.json"
@@ -49,7 +49,7 @@ def split(label):
 
 def timing():
     for label in ("flashon15", "flashoff15", "flashld15"):
-        rows = split(label)
+        rows = timing_rows(label)
         if not rows:
             print(f"{label}: no timed clip")
             continue

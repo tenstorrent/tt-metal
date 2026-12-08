@@ -33,7 +33,7 @@ def path(arm, seed):
     return f"{ROOT}/flash{arm}{SUF}/frames/flash{arm}{SUF}-ex4s-n{N}-f6-e-s{seed}.yuv"
 
 
-def load(arm, seed):
+def arm_frames(arm, seed):
     p = path(arm, seed)
     size = os.path.getsize(p)
     if size != FRAME_BYTES * N:
@@ -54,13 +54,13 @@ def diff_pane(d):
     return np.dstack([g, g, g])
 
 
-def label(img, text):
+def caption_pane(img, text):
     band = np.zeros((26, img.shape[1], 3), np.uint8)
     cv2.putText(band, text, (6, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
     return np.vstack([band, img])
 
 
-def save(name, img):
+def write_png(name, img):
     cv2.imwrite(f"{OUT}/{name}", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
 
 
@@ -85,25 +85,25 @@ def sheets():
         "",
     ]
     for seed in SEEDS:
-        on, off = load(ON, seed), load("off", seed)
+        on, off = arm_frames(ON, seed), arm_frames("off", seed)
 
         rows = []
         for f in CROP_FRAMES:
             d = luma_diff(on[f], off[f])
             panes = [
-                label(crop2x(rgb(on[f])), f"s{seed} f{f} ON"),
-                label(crop2x(rgb(off[f])), f"s{seed} f{f} OFF"),
-                label(crop2x(diff_pane(d)), f"s{seed} f{f} |ON-OFF| x{GAIN} luma"),
+                caption_pane(crop2x(rgb(on[f])), f"s{seed} f{f} ON"),
+                caption_pane(crop2x(rgb(off[f])), f"s{seed} f{f} OFF"),
+                caption_pane(crop2x(diff_pane(d)), f"s{seed} f{f} |ON-OFF| x{GAIN} luma"),
             ]
             rows.append(np.hstack(panes))
-        save(f"crops-s{seed}.png", np.vstack(rows))
+        write_png(f"crops-s{seed}.png", np.vstack(rows))
 
         r_on, r_off, r_d = [], [], []
         for f in SHEET_FRAMES:
-            r_on.append(label(small(rgb(on[f])), f"s{seed} f{f} ON"))
-            r_off.append(label(small(rgb(off[f])), f"s{seed} f{f} OFF"))
-            r_d.append(label(small(diff_pane(luma_diff(on[f], off[f]))), f"f{f} |ON-OFF| x{GAIN}"))
-        save(f"frames-s{seed}.png", np.vstack([np.hstack(r_on), np.hstack(r_off), np.hstack(r_d)]))
+            r_on.append(caption_pane(small(rgb(on[f])), f"s{seed} f{f} ON"))
+            r_off.append(caption_pane(small(rgb(off[f])), f"s{seed} f{f} OFF"))
+            r_d.append(caption_pane(small(diff_pane(luma_diff(on[f], off[f]))), f"f{f} |ON-OFF| x{GAIN}"))
+        write_png(f"frames-s{seed}.png", np.vstack([np.hstack(r_on), np.hstack(r_off), np.hstack(r_d)]))
 
         mad = np.zeros(N)
         sq = 0.0
