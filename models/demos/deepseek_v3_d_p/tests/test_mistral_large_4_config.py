@@ -169,7 +169,9 @@ def test_adapter_defaults_are_its_own(monkeypatch):
     adapter = get_adapter("mistral_large_4")
     assert adapter.hf_model_default == "/mnt/models/mistralai/Mistral-Large-4-1T-A52B"
     assert adapter.hf_repo_id == "mistralai/Mistral-Large-4-1T-A52B"
-    assert adapter.prefill_trace_default is None and adapter.test_prefill_trace_default is None
+    assert adapter.prefill_trace_default.endswith("/debug_traces/mistral_large_4/vllm-97854ebb-8193tok")
+    assert adapter.test_prefill_trace_default == adapter.prefill_trace_default
+    assert adapter.prefill_trace_layout == "chunked_group_a_v1"
     # No weight cache directory is named, so none is created under another model's cache root.
     monkeypatch.delenv("PREFILL_TTNN_CACHE", raising=False)
     assert adapter.ttnn_cache_default == "" and adapter.weight_cache_path((4, 4)) is None

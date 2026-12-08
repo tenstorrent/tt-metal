@@ -51,8 +51,10 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # scripts/prepare_mistral_large_4_cache.py (tt/runners/mistral_large_4_weights.py), which the start-up check
     # (TtPrefillBlock.check_cache_complete) agrees with.
     builds_missing_weight_cache = False
-    # No golden trace has been recorded for this model.
-    prefill_trace_default = None
+    # The vLLM golden trace (bit_sculpt debug traces, 8xH200 TP8, bf16 streams, 8193 rows: the coherent prompt of the
+    # two), read with the trace's own ChunkedTraceReader; PREFILL_TRACE_DIR overrides.
+    prefill_trace_default = "/mnt/weka/model-weights/llm/ref-data/debug_traces/mistral_large_4/vllm-97854ebb-8193tok"
+    prefill_trace_layout = "chunked_group_a_v1"
 
     # The model's MoE is the MoE block, as GLM-5.3's. The TtMoe fallback gate mode is the softmax
     # family (softmax over the top-k logits equals softmax, top-k, renormalise); the sigmoid default

@@ -26,22 +26,26 @@ import pytest
 import torch
 
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import (
+    ffn,
     ml4_attention,
     ml4_decoder_layer,
     ml4_decoder_layer_state,
 )
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.attention import rms_norm
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4.ffn import ml4_route
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.real_checkpoint import REAL_LAYERS, open_checkpoint
 
 TRACE_ROOT = Path(os.environ.get("ML4_TRACE_DIR", "/mnt/weka/model-weights/llm/ref-data/debug_traces/mistral_large_4"))
 TRACE = "vllm-97854ebb-8193tok"
-TOKENS = 4096  # twice index_topk, so the later half of the queries drop keys
+# Three 4x4 prefill chunks (2560 rows): the rows the device's trace test (tests/test_mistral_large_4_trace.py)
+# compares, so these values are the reference self-noise beside its values. Rows past index_topk drop keys.
+TOKENS = 3 * 2560
 ROWS = slice(0, TOKENS)
-# Bounds sit below the values measured at 4096 tokens (printed by the test): update PCC 0.99839 to
-# 0.99999, selection overlap 0.98987 to 0.99800, latent and rotated-key PCC 0.999996 or more.
+# Bounds sit below the values measured at 7680 tokens (printed by the test, recorded in .2.20).
 MIN_UPDATE_PCC = 0.995
 MIN_LATENT_PCC = 0.9999
 MIN_SELECTION_OVERLAP = 0.97
+MIN_EXPERT_AGREEMENT = 0.97
 DETECTED_SELECTION_OVERLAP = 0.92
 
 
@@ -66,14 +70,23 @@ def _pcc(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return torch.corrcoef(torch.stack([actual.flatten().double(), expected.flatten().double()]))[0, 1].item()
 
 
-def _selection_overlap(actual: torch.Tensor, expected: torch.Tensor) -> float:
-    """Fraction of the trace's selected (query, key) pairs that ``actual`` ``[tokens, k]`` also selected."""
-    tokens = actual.shape[0]
-    selected = torch.zeros(2, tokens, tokens + 1, dtype=torch.bool)
+def selection_overlap(actual: torch.Tensor, expected: torch.Tensor, first_row: int) -> float:
+    """Fraction of the trace's selected (query, key) pairs that ``actual`` ``[tokens, k]`` (key positions, -1 for
+    none) also selected, over query rows ``>= first_row``. Pass the indexer's top-k: a query with no more causal keys
+    than top-k slots selects all of them on both sides, which would only dilute the measure."""
+    actual, expected = actual[first_row:], expected[first_row:]
+    tokens = int(max(actual.max(), expected.max())) + 1
+    selected = torch.zeros(2, actual.shape[0], tokens + 1, dtype=torch.bool)
     for side, topk in enumerate((actual, expected)):
         selected[side].scatter_(1, torch.where(topk >= 0, topk, tokens), True)
     selected = selected[:, :, :tokens]
     return ((selected[0] & selected[1]).sum() / selected[1].sum()).item()
+
+
+def expert_agreement(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    """Fraction of the trace's (token, expert) routing pairs that ``actual`` ``[tokens, top_k]`` also routed."""
+    hits = (actual[:, :, None] == expected[:, None, :]).any(dim=1)
+    return hits.float().mean().item()
 
 
 def _trace_selection(checkpoint, trace, layer: int) -> torch.Tensor:
@@ -83,9 +96,9 @@ def _trace_selection(checkpoint, trace, layer: int) -> torch.Tensor:
     return trace.get_dsa_topk_indices(indexer_layer, rows=ROWS).long()
 
 
-@pytest.mark.timeout(1200)
+@pytest.mark.timeout(1800)
 @pytest.mark.parametrize("layer", REAL_LAYERS)
-def test_real_layer_matches_the_vllm_trace(checkpoint, trace, layer):
+def test_real_layer_matches_the_vllm_trace(checkpoint, trace, layer, monkeypatch):
     dims, alpha = checkpoint.dims, checkpoint.lerope_alpha()
     layer_input = trace.get_decoder_input(layer, rows=ROWS).float()[None]
     arguments = {}
@@ -97,6 +110,14 @@ def test_real_layer_matches_the_vllm_trace(checkpoint, trace, layer):
         ).kv
     if not dims.runs_indexer[layer]:
         arguments["prev_topk"] = _trace_selection(checkpoint, trace, layer)[None]
+    routed = []
+
+    def recorded_route(*args, **kwargs):
+        route = ml4_route(*args, **kwargs)
+        routed.append(route[1])
+        return route
+
+    monkeypatch.setattr(ffn, "ml4_route", recorded_route)
     with torch.no_grad():
         result = ml4_decoder_layer(dims, layer, checkpoint.layer(layer), layer_input, lerope_alpha=alpha, **arguments)
     expected = trace.get_decoder_output(layer, rows=ROWS).float()
@@ -105,9 +126,13 @@ def test_real_layer_matches_the_vllm_trace(checkpoint, trace, layer):
     message = f"layer {layer}: update PCC {update_pcc:.6f}"
     assert update_pcc > MIN_UPDATE_PCC, message
     if dims.runs_indexer[layer]:
-        overlap = _selection_overlap(result.topk[0], _trace_selection(checkpoint, trace, layer))
+        overlap = selection_overlap(result.topk[0], _trace_selection(checkpoint, trace, layer), dims.index_topk)
         message += f", selection overlap {overlap:.6f}"
         assert overlap > MIN_SELECTION_OVERLAP, message
+    if dims.is_moe[layer]:
+        agreement = expert_agreement(routed[0], trace.get_expert_ids(layer, rows=ROWS).long())
+        message += f", expert agreement {agreement:.6f}"
+        assert agreement > MIN_EXPERT_AGREEMENT, message
     if result.state.kv is not None:
         recorded = trace.get_kv(layer, rows=ROWS).float()
         latent_pcc = _pcc(result.state.kv.k_pass, recorded[:, : dims.kv_lora_rank])
@@ -135,7 +160,7 @@ def test_trace_selection_detects_a_wrong_indexer_scale_or_alpha(checkpoint, trac
     def overlap(changed: dict, lerope_alpha=alpha) -> float:
         with torch.no_grad():
             result = ml4_attention(dims, 1, {**attention, **changed}, normed, lerope_alpha=lerope_alpha)
-        return _selection_overlap(result.topk[0], recorded)
+        return selection_overlap(result.topk[0], recorded, dims.index_topk)
 
     scale, bias = attention["indexer.softmax_scaling.scale"], attention["indexer.softmax_scaling.bias"]
     no_ssmax = overlap(
