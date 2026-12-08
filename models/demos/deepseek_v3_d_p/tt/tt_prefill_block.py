@@ -108,42 +108,54 @@ class TtPrefillBlock(LightweightModule):
         same value it will later request -- otherwise a stale cache at another dtype reports
         complete and the empty placeholder is loaded as the weights.
 
-        ``hf_config`` (the runtime passes it) adds what depends on the layer's place in the config's per-layer
-        schedules, as the converter derives it: no KV branch for a layer that attends to another layer's KV
-        (``ttMLA.owns_kv``), and the indexer tensorbins of a direct-Q (``q_lora_rank`` None) sparse layer that owns an
-        indexer (``full``, not a ``shared`` layer that reuses another's top-k). Without it neither is checked, as
-        before. (The indexer check is limited to direct-Q indexers, whose queries come from the hidden state: the
-        q-latent models' start-up check is left as it was, since DeepSeek-V3.2 has no real cache to prove a stricter
-        check on.)
+        ``hf_config`` (the runtime passes it) is the source of every MLA fact, derived as the converter and
+        ``ttMLA.layer_weight_names`` derive them: output gate, direct Q, ssmax, no KV branch for a layer that attends to
+        another layer's KV (``ttMLA.owns_kv``), and the indexer tensorbins of a sparse layer whose indexer queries come
+        from the hidden state (``TtIndexer.queries_from_hidden``) and that owns an indexer (``full``, not a ``shared``
+        layer that reuses another's top-k). Without it the gate, direct-Q and ssmax flags come from ``model_cfg`` and
+        neither KV ownership nor the indexer is checked, as before. (The indexer check is limited to direct-Q
+        indexers: the q-latent models' start-up check is left as it was, since DeepSeek-V3.2 has no real cache to prove
+        a stricter check on.)
 
         A model whose MoE is the MoE block alone (``MOE_BLOCK_ONLY``) needs only its routed experts in the cache:
         the block reads the router and the shared expert from the checkpoint.
         """
         prefix = f"layer_{layer_idx}"
-        owns_kv, has_indexer = True, False
         if hf_config is not None:
-            from models.demos.deepseek_v3_d_p.tt.mla.indexer import indexer_layer_is_reused, resolve_has_indexer
+            from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
+                TtIndexer,
+                indexer_layer_is_reused,
+                resolve_has_indexer,
+            )
+            from models.demos.deepseek_v3_d_p.tt.mla.rope import has_ssmax
 
+            has_output_gate = bool(getattr(hf_config, "mla_use_output_gate", False))
+            direct_q = hf_config.q_lora_rank is None
+            ssmax = has_ssmax(hf_config)
             owns_kv = ttMLA.owns_kv(hf_config, layer_idx)
             has_indexer = (
-                hf_config.q_lora_rank is None
+                TtIndexer.queries_from_hidden(hf_config)
                 and resolve_has_indexer(hf_config)
                 and not indexer_layer_is_reused(hf_config, layer_idx)
             )
+        else:
+            # #54836: a cache missing the MLA output gate reported complete, and `ttnn.as_tensor` then loaded a
+            # `torch.empty` placeholder as the weights. Only Kimi-K3 sets USE_OUTPUT_GATE.
+            has_output_gate = bool(getattr(model_cfg, "USE_OUTPUT_GATE", False))
+            # Mistral Large 4 states no q_lora (Q_LORA_RANK None); a config without the constant is a q_lora model.
+            direct_q = getattr(model_cfg, "Q_LORA_RANK", 0) is None
+            ssmax = bool(getattr(model_cfg, "SSMAX_SCALING", False))
+            owns_kv, has_indexer = True, False
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False
         if not ttMLA.check_cache_complete(
             cache_path,
             f"{prefix}.mla",
-            # #54836: a cache missing the MLA output gate reported complete, and `ttnn.as_tensor` then
-            # loaded a `torch.empty` placeholder as the weights. Reading the flag off `model_cfg` keeps
-            # every non-gated model's existing cache valid, since only Kimi-K3 sets USE_OUTPUT_GATE.
-            has_output_gate=bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)),
+            has_output_gate=has_output_gate,
             kv_only=kv_only,
-            # Mistral Large 4 states no q_lora (Q_LORA_RANK None); a config without the constant is a q_lora model.
-            direct_q=getattr(model_cfg, "Q_LORA_RANK", 0) is None,
-            ssmax=bool(getattr(model_cfg, "SSMAX_SCALING", False)),
+            direct_q=direct_q,
+            ssmax=ssmax,
             owns_kv=owns_kv,
             has_indexer=has_indexer and not kv_only,
         ):
