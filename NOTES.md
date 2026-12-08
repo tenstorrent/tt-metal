@@ -191,3 +191,30 @@ NEXT (one wake, when task 1463 has ended): `ttp task FastH3 show 1463 | head -c 
   CPU unit files and the review lane on that head), and hand off done naming that head, no_push (the push is task 1457's).
 - It failed or ended with (c) "neither matches": hand off done with its rows; the coordinator decides. No device job here.
 After landing (task 1457): the lean lane's 6 notes of `runs/5353/ponytail.json` are a follow-up, not this task.
+
+## Task 1456, state at 19:30 PST 12-07 (run 5411): task 1463 not ended; the rest of this task is two model-free wait steps — read this first
+
+- Woken at 19:20 PST because task 1463's status turned to `blocked` (a workspace check of the daemon:
+  its worktree is on branch `t1463-land`), which the old probe read as ended. It has not ended: its
+  device rows (blx04 job 748, exit 0 at 19:08 PST, `/home/smarton/fasth3/data/t1463/post2/measure.out`)
+  are not judged and its head (`t1463-land`, 5335e68f5e7e = 10155687b2b4 + host float64 mix + adopt's
+  way back) is not final. Coordinator update 19:25 PST: do nothing on the branch, probe passes only on
+  `status: done` of task 1463.
+- Nothing changed in this run: `ttp/t1456-flash-land` is still at 10155687b2b4, no device job, no push,
+  no review round.
+- The two steps left are scripts in the project root (commit d82c6ecf3b17 on fasth3-opt), run by the
+  daemon without a model run:
+  1. wait: line 2 of `ttp task FastH3 show 1463` reads `status: done` (or the Flash file is already on
+     ltx-rt) -> `tt-project/t1456/ff1456.sh`: fast-forwards local `ttp/t1456-flash-land` to the tip of
+     `t1463-land`, only if task 1463's record names that tip and it descends from the branch. Exit 3
+     (a model run decides) otherwise.
+  2. wait: `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py` is on origin/ltx-rt ->
+     `tt-project/t1456/landed1456.sh`: tries `ttp task FastH3 superseded 1456 <sha> --ref origin/ltx-rt`
+     and writes the done hand-off (no_push) with the landing commit.
+- `ttp task superseded` is refused unless the task is done or in review (`runtime/ttp/landed.py`,
+  `record_superseded`), so from a waiting task the record cannot come before the done hand-off. The
+  script then puts the one command in a follow-up; the coordinator was told by note.
+- Test of both scripts: `scratch/test_wait_scripts.sh <ff script> <landed script>` (scratch repo and a
+  stand-in ttp; 26 cases pass).
+- If a model run is woken (a script exited 3): read its line in the run's log, do by hand only what the
+  script would have done, never push, never start a review round.
