@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""V3 (D-363): the image tower on the device, behind the host tower's ``encode`` interface (flag ``QWEN4_VISION_TOWER=device``, default OFF).
+"""V3 (D-363): the image tower on the device, behind the host tower's ``encode`` interface (flag ``QWEN4_VISION_TOWER=device``, default OFF; ON = HiFi4 linears + fp32 residual stream, D-413, each overridable by its own env).
 
 qwen38_flash_next's ``VisionTower`` (the SAME 27-block tower: hidden 1152, 16 x 72 heads, GELU-tanh MLP, 2x2 merger; existing ttnn ops only: linear, layer_norm, nlp_create_qkv_heads, rotary_embedding_llama, windowed SDPA, nlp_concat_heads)
 with this checkpoint's config (merger out 2048 = 4 dies x 512 columns).  Placement: every die runs the whole tower on the same replicated input (no collectives: no L1_SMALL semaphores, the ring is not touched); only the merger's fc2 is column-sharded, the host
@@ -31,7 +31,7 @@ logger = logging.getLogger("vllm.qwen4.vision_device")
 # Padded-row buckets: the served cap is longest_edge 4,194,304 px = 16,384 patches = 4,096 merged tokens (launch.MM_PROCESSOR_KWARGS); a larger image is refused (ValueError -> 4xx), it has no program.
 LADDER = (512, 1024, 2048, 4096, 8192, 16384)
 
-# QWEN4_VISION_FIDELITY (D-389), the math fidelity of the tower's LINEARS (qkv, proj, fc1, fc2, merger, patch embed): HiFi2 = the tower's shipped config, HiFi4 = its EXACT_COMPUTE (same fp32 dest acc / packer_l1_acc, 4 math passes).  Dump cell run_dump_1208_1520Z: HiFi4 cut the PCC deficit vs HF fp32 of 7 of 8 images (I 4.89e-3 -> 0.73e-3) at the same wall time.
+# QWEN4_VISION_FIDELITY (D-389; D-413: default HiFi4 = the opt-in setting, C1 with the fp32 residual below), the math fidelity of the tower's LINEARS (qkv, proj, fc1, fc2, merger, patch embed): HiFi2 = the qwen38 tower's own config (the pre-D-413 default), HiFi4 = its EXACT_COMPUTE (same fp32 dest acc / packer_l1_acc, 4 math passes).  Dump cell run_dump_1208_1520Z: HiFi4 cut the PCC deficit vs HF fp32 of 7 of 8 images (I 4.89e-3 -> 0.73e-3) at the same wall time.
 _LINEAR_FIDELITY = {"HiFi2": tower_module.LINEAR_COMPUTE, "HiFi4": tower_module.EXACT_COMPUTE}
 
 
@@ -58,18 +58,20 @@ class DeviceVisionEncoder:
         cap = int(os.environ.get("QWEN4_VISION_SDPA_CHUNK", "0"))
         if cap:  # lever, default OFF: the module-level chunk function is read at every call
             tower_module.sdpa_chunk_size = _chunk_cap(cap)
-        fid = os.environ.get("QWEN4_VISION_FIDELITY", "HiFi2")  # lever: the module global `_linear` reads at every call
+        fid = os.environ.get(
+            "QWEN4_VISION_FIDELITY", "HiFi4"
+        )  # D-413: HiFi4 by default (an explicit HiFi2 restores the old config); the module global `_linear` reads at every call
         if fid not in _LINEAR_FIDELITY:
-            raise ValueError(f"QWEN4_VISION_FIDELITY is 'HiFi2' (default) or 'HiFi4', got {fid!r}")
+            raise ValueError(f"QWEN4_VISION_FIDELITY is 'HiFi4' (default) or 'HiFi2', got {fid!r}")
         tower_module.LINEAR_COMPUTE = _LINEAR_FIDELITY[fid]
         self.fidelity = fid
-        # D-408 levers, default OFF (flash attention, bf16 residual = the shipped numerics); module globals the tower reads at every call
+        # D-408 levers; D-413 defaults = cell C1 (flash attention, fp32 residual stream; the D-408 chip cell: flat PCC vs HF fp32 >= 0.994 on 8 of 8 images); module globals the tower reads at every call
         att = os.environ.get("QWEN4_VISION_ATTENTION", "flash")
         if att not in ("flash", "math"):
             raise ValueError(f"QWEN4_VISION_ATTENTION is 'flash' (default) or 'math', got {att!r}")
-        res = os.environ.get("QWEN4_VISION_RESIDUAL", "bf16")
+        res = os.environ.get("QWEN4_VISION_RESIDUAL", "fp32")
         if res not in ("bf16", "fp32"):
-            raise ValueError(f"QWEN4_VISION_RESIDUAL is 'bf16' (default) or 'fp32', got {res!r}")
+            raise ValueError(f"QWEN4_VISION_RESIDUAL is 'fp32' (default) or 'bf16', got {res!r}")
         math_rows = int(os.environ.get("QWEN4_VISION_MATH_ROWS", "256"))
         if math_rows <= 0 or math_rows % 32:
             raise ValueError(f"QWEN4_VISION_MATH_ROWS must be a positive multiple of 32, got {math_rows}")

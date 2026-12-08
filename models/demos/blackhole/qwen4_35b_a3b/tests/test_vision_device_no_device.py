@@ -182,23 +182,23 @@ def test_the_sdpa_chunk_lever_is_off_by_default_and_overrides_the_chunk_when_set
     ) == 64  # an override: it also raises the small buckets
 
 
-def test_the_fidelity_lever_defaults_to_the_shipped_linears_and_swaps_in_the_exact_config_when_set(
+def test_the_fidelity_lever_defaults_to_the_exact_linears_and_an_explicit_hifi2_restores_the_old_config(
     dev, monkeypatch, expect_error
 ):
-    stock = tower_module.LINEAR_COMPUTE
+    stock = VD._LINEAR_FIDELITY[
+        "HiFi2"
+    ]  # the import-time config, not the module global (an earlier test's encoder has already set the HiFi4 default)
     assert stock is not tower_module.EXACT_COMPUTE
     monkeypatch.setattr(tower_module, "LINEAR_COMPUTE", stock)  # restored by monkeypatch after the test
     monkeypatch.delenv("QWEN4_VISION_FIDELITY", raising=False)
     encoder(dev, TINY, (64,))
-    assert tower_module.LINEAR_COMPUTE is stock
+    assert tower_module.LINEAR_COMPUTE is tower_module.EXACT_COMPUTE  # D-413: the flag's setting is HiFi4
+    monkeypatch.setenv("QWEN4_VISION_FIDELITY", "HiFi2")
+    encoder(dev, TINY, (64,))
+    assert tower_module.LINEAR_COMPUTE is stock  # an explicit HiFi2 restores the qwen38 config in the same process
     monkeypatch.setenv("QWEN4_VISION_FIDELITY", "HiFi4")
     encoder(dev, TINY, (64,))
     assert tower_module.LINEAR_COMPUTE is tower_module.EXACT_COMPUTE
-    monkeypatch.setenv(
-        "QWEN4_VISION_FIDELITY", "HiFi2"
-    )  # an explicit HiFi2 restores the shipped config in the same process
-    encoder(dev, TINY, (64,))
-    assert tower_module.LINEAR_COMPUTE is stock
     monkeypatch.setenv("QWEN4_VISION_FIDELITY", "HiFi3")
     with expect_error(ValueError, match="HiFi3"):
         encoder(dev, TINY, (64,))

@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""CPU (mock cluster, no chips): the D-408 levers of the V3 device tower on the torch stand-in for ttnn (``vision_fake_ttnn``), both default OFF.
+"""CPU (mock cluster, no chips): the D-408 levers of the V3 device tower on the torch stand-in for ttnn (``vision_fake_ttnn``); D-413 defaults = cell C1 (flash, fp32 residual), ATTENTION=math stays opt-in.
 
 * QWEN4_VISION_ATTENTION=math: fp32 scores + fp32 softmax per block of query rows; equals the flash path's exact attention (pad keys masked, a block size that does not divide the rows,
   falls back to flash for a multi-segment input and for rows above QWEN4_VISION_MATH_MAX_ROWS);
 * QWEN4_VISION_RESIDUAL=fp32: the residual stream stays fp32 between the adds (BF16 LayerNorm outputs and matmul operands), the features come out BF16 as always;
-* defaults: unset = the shipped op sequence (no math / fp32 op is ever called), bad values raise ValueError, the evidence line carries both tags.
+* defaults: unset = flash attention + the fp32 residual (no math op is ever called), bad values raise ValueError, the evidence line carries both tags.
 
 Not proven here: the kernels (fp32 softmax rows / fp32 LayerNorm tiles against the L1 wall, DRAM transient, time): the mock run and the silicon cell (D408_DS41_COMPARISON.md).
 """
@@ -34,6 +34,7 @@ def levers_restored(monkeypatch):
     for name in (
         "QWEN4_VISION_ATTENTION",
         "QWEN4_VISION_RESIDUAL",
+        "QWEN4_VISION_FIDELITY",
         "QWEN4_VISION_MATH_ROWS",
         "QWEN4_VISION_MATH_MAX_ROWS",
     ):
@@ -52,13 +53,19 @@ def run(dev, monkeypatch, grid, *, ladder=(64, 128), attn=4.0, **env):
     return enc.encode(pv, grid).float(), pv, state, set(rec.calls)
 
 
-def test_the_levers_are_off_by_default_and_the_shipped_op_sequence_runs(dev, monkeypatch):
+def test_the_defaults_are_cell_c1_flash_attention_and_the_fp32_residual_and_explicit_values_are_the_same(
+    dev, monkeypatch
+):
     grid = [[1, 4, 6]]
     got, _, _, ops = run(dev, monkeypatch, grid)
-    assert (tower_module.ATTENTION, tower_module.RESIDUAL) == ("flash", "bf16")
+    assert (tower_module.ATTENTION, tower_module.RESIDUAL) == ("flash", "fp32")  # D-413: the flag's setting
     assert not ops & MATH_OPS and "sdpa" in ops
-    again, _, _, _ = run(dev, monkeypatch, grid, ATTENTION="flash", RESIDUAL="bf16")  # explicit defaults = the same
+    again, _, _, _ = run(dev, monkeypatch, grid, ATTENTION="flash", RESIDUAL="fp32")  # explicit defaults = the same
     assert torch.equal(got, again)
+    monkeypatch.delenv("QWEN4_VISION_ATTENTION")
+    monkeypatch.delenv("QWEN4_VISION_RESIDUAL")
+    old, _, _, ops = run(dev, monkeypatch, grid, RESIDUAL="bf16")  # an explicit bf16 is cell C0 (the pre-D-413 default)
+    assert tower_module.RESIDUAL == "bf16" and not ops & MATH_OPS and "sdpa" in ops
 
 
 @pytest.mark.parametrize("grid,ladder", [([[1, 4, 6]], (64,)), ([[1, 8, 10]], (128,)), ([[1, 4, 4]], (64, 128))])
@@ -169,8 +176,9 @@ def test_the_evidence_line_carries_the_attention_and_residual_tags(dev, monkeypa
     monkeypatch.setattr(pg, "l1_small_bytes", lambda mesh: 0)
     mesh, _ = dev
     for env, tag in (
-        ({}, "linears HiFi2, attention flash, residual bf16"),
-        ({"ATTENTION": "math", "RESIDUAL": "fp32"}, "linears HiFi2, attention math, residual fp32"),
+        ({}, "linears HiFi4, attention flash, residual fp32"),
+        ({"FIDELITY": "HiFi2", "RESIDUAL": "bf16"}, "linears HiFi2, attention flash, residual bf16"),
+        ({"ATTENTION": "math"}, "linears HiFi4, attention math, residual fp32"),
     ):
         for k, v in env.items():
             monkeypatch.setenv(f"QWEN4_VISION_{k}", v)
