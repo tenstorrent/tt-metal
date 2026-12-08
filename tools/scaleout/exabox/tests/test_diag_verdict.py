@@ -257,6 +257,26 @@ class TestVerdict(unittest.TestCase):
             ],
         )
 
+    def test_links_not_read_is_a_setup_error_never_a_pass(self):
+        # A passing PCIe gate beside an Ethernet read that could not start: the phase is WARN, the verdict names it.
+        gate = check("eth_status_pcie_gate", PASS, "ok", ip="other")
+        read = check(
+            "eth_status_read",
+            WARN,
+            "links not read: triage cannot run",
+            ip="other",
+            data={"setup_error": "links not read: triage cannot run"},
+        )
+        rep = report(phase("eth_status_after_r1_glx_reset", gate, read))
+        self.assertEqual(rep["phases"]["eth_status_after_r1_glx_reset"]["status"], WARN)
+        lines = verdict_lines(rep)
+        self.assertIn(
+            "Setup error: eth_status_read: links not read: triage cannot run (the stage did not run; no fault of the unit)",
+            lines,
+        )
+        self.assertFalse([l for l in lines if l.startswith("Fault")])
+        self.assertTrue(lines[-2].startswith("Final verdict: INCOMPLETE"))
+
     def test_warn_only(self):
         lines = verdict_lines(report(phase("snapshot", check("asic_thermal_precheck", WARN, "hot", ip="thermal"))))
         self.assertEqual(

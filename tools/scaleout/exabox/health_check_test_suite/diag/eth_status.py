@@ -49,7 +49,7 @@ from .galaxy import (
     name_chips,
     parse_bdf_physical,
 )
-from .model import FAIL, PASS, SKIP, WARN, Check, Phase
+from .model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase
 from .naming import blamed, link_end
 
 TRIAGE_SCRIPT = "tools/triage/triage.py"
@@ -1026,6 +1026,7 @@ def run_eth_status(
                 status=WARN,
                 details=f"links not read: triage cannot run under {python}: {reason[:200]}. Install {TRIAGE_REQUIREMENTS} "
                 f"(create_venv.sh does)",
+                data={SETUP_ERROR: f"links not read: triage cannot run under {python}"},
                 ip="other",
             )
         )
