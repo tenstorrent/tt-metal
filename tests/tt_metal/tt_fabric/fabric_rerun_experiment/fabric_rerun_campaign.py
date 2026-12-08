@@ -313,8 +313,8 @@ def main():
                     after = census(folder, checkpoint, hosts)
                     rec[checkpoint] = diff_census(before, after)
                     before = after
-                    if phase == "run" and ending == "none" and result["ranks_passed"] != [0, 1]:
-                        break  # the clean run itself failed: no rerun; the group ends below
+                    if phase == "run" and ending == "none" and result["ranks_passed"] != [0, 1] and cell.get("expect") != "fail":
+                        break  # the clean run itself failed: no rerun; the group ends below (a cell expected to fail reruns)
                 if "rerun" in rec:
                     rr = rec["rerun"]
                     r5 = rr["ranks_passed"] == [0, 1] and rr["exit"] == 0
