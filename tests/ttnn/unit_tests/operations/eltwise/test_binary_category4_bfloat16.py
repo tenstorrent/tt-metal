@@ -543,8 +543,8 @@ def _run_scalar(device, ttnn_op, values, scalar):
 
 
 def _check_ldexp_scalar(input_a, result, desc, scalar):
-    # A scalar exponent is a multiply by 2**scalar computed on the host, split in two past [-126, 127], and the fused
-    # kernel past |scalar| = 252; all three are checked against the exactly rounded product.
+    # A scalar exponent is a multiply by 2**scalar computed on the host, split into two or three normal factors past
+    # [-126, 127], and the fused kernel from |scalar| = 254; all are checked against the exactly rounded product.
     _check_ldexp(_ldexp_exact(input_a, torch.tensor(scalar)), result, desc)
 
 
@@ -602,6 +602,9 @@ def _check_prelu_scalar(input_a, golden, result):
         (ttnn.ldexp, "ldexp", -127.5),
         (ttnn.ldexp, "ldexp", 200.25),
         (ttnn.ldexp_, "ldexp", -200.0),
+        (ttnn.ldexp, "ldexp", 252.5),
+        (ttnn.ldexp_, "ldexp", -251.5),
+        (ttnn.ldexp, "ldexp", -253.5),
         (ttnn.ldexp, "ldexp", 253.0),
         (ttnn.logaddexp, "logaddexp", -80.0),
         (ttnn.logaddexp, "logaddexp", 0.0),

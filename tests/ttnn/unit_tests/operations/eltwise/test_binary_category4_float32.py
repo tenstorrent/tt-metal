@@ -17,6 +17,7 @@ from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     pairwise_from_values,
     run_binary,
     to_float32_tt_tensor,
+    to_tt_tensor,
 )
 
 pytestmark = pytest.mark.use_module_device
@@ -255,6 +256,25 @@ def test_ldexp(device, ttnn_op):
     assert ((reference != 0) & (reference.abs() < FLOAT32_TINY)).any(), "expected the flush band in this sweep"
     assert torch.isinf(golden).any(), "expected overflowing products in this sweep"
     _assert_ldexp(golden, reference, result, input_a, input_b)
+
+
+@pytest.mark.parametrize("scalar", [0.5, -0.5, 200.5, -251.5])
+@pytest.mark.parametrize("preallocated", [False, True], ids=["dtype", "output_tensor"])
+def test_ldexp_scalar_bfloat16_input_float32_output(device, scalar, preallocated):
+    """A bfloat16 input with a float32 output keeps 2**scalar and the partial products in float32, on the single
+    multiply ([-126, 127]) and the split one alike."""
+    input_a = binary_grid_values()
+    input_a = input_a[input_a != 0].reshape(1, -1)
+    tt_a = to_tt_tensor(input_a, device)
+    if preallocated:
+        result = ttnn.from_torch(torch.zeros(input_a.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        ttnn.ldexp(tt_a, scalar, output_tensor=result)
+    else:
+        result = ttnn.ldexp(tt_a, scalar, dtype=ttnn.float32)
+    result = _float32_result(ttnn.to_torch(result), "ldexp bfloat16 to float32")
+    input_b = torch.full(input_a.shape, scalar)
+    golden, reference = _golden_f64(_ldexp_f64, input_a.float(), input_b)
+    _assert_ldexp(golden, reference, result, input_a.float(), input_b)
 
 
 def test_ldexp_exponent_underflow(device):
