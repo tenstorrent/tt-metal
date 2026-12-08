@@ -19,32 +19,18 @@
 namespace ckernel {
 namespace sfpu {
 
-/** @brief Dest float ADD op type; rounds to bf16 (RNE) on store when the Dest is 16-bit and NearestEven is set. */
-template <
-    bool EN_32BIT_DEST,
-    DstRoundingMode dst_rounding_mode,
-    sfpi::DataLayout LAYOUT,
-    int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
-using AddDest = DestBinary<
-    AddFloatMath,
-    LAYOUT,
-    DestBf16RneFormat<!EN_32BIT_DEST && dst_rounding_mode == DstRoundingMode::NearestEven, LAYOUT>,
-    ITERATIONS,
-    TILE_SHAPE>;
-
 // True when calculate_sfpu_binary_two_row can serve the call: a single-instruction op with no
-// software rounding after it, over an even row count. An odd ITERATIONS takes the one-row body
+// bf16 rounding after it, over an even row count. An odd ITERATIONS takes the one-row body
 // instead; every caller passes 8 rows per face.
-template <BinaryOp BINOP, bool software_rounding, int ITERATIONS>
+template <BinaryOp BINOP, bool bf16_rounding, int ITERATIONS>
 inline constexpr bool use_two_row_binary =
-    (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL) && !software_rounding &&
+    (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL) && !bf16_rounding &&
     ITERATIONS % 2 == 0;
 
 /**
  * @brief ADD/SUB/MUL over two Dest rows per iteration.
  *
- * A row that takes no software rounding is load, load, op, store, and the SFPU stalls on the
+ * A row that takes no bf16 rounding is load, load, op, store, and the SFPU stalls on the
  * op -> store dependency on every row. Two rows per iteration, the pattern ckernel_sfpu_addcmul.h
  * uses, let the second row's op fill that stall: SFPLOAD x4, op x2, SFPSTORE x2 and one TTINCRWC
  * per two rows. Identical instructions on identical operands, only the issue order changes, so
@@ -58,7 +44,7 @@ template <BinaryOp BINOP, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 inline void calculate_sfpu_binary_two_row(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static_assert(
-        use_two_row_binary<BINOP, false /*software_rounding*/, ITERATIONS>,
+        use_two_row_binary<BINOP, false /*bf16_rounding*/, ITERATIONS>,
         "two rows per iteration: ADD/SUB/MUL over an even row count");
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
@@ -125,12 +111,12 @@ inline void calculate_sfpu_binary(
         dst_rounding_mode == DstRoundingMode::Default || BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB ||
             BINOP == BinaryOp::RSUB,
         "NearestEven rounding parameter is currently supported for ADD, SUB and RSUB only");
-    // ADD/SUB/RSUB narrow to bf16 in software only under NearestEven on a 16-bit Dest; MUL never does
+    // ADD/SUB/RSUB narrow to bf16 only under NearestEven on a 16-bit Dest; MUL never does
     // (no narrowing), DIV always does on a 16-bit Dest and is excluded by use_two_row_binary.
     constexpr bool round_to_bf16_rne = !is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::NearestEven;
     if constexpr (BINOP == BinaryOp::ADD && !round_to_bf16_rne) {
         // Through the op type, with the implied (Default) format; it walks two rows per iteration itself.
-        AddDest<is_fp32_dest_acc_en, dst_rounding_mode, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
+        SfpuDestOp<AddFloatMath<>, sfpi::DataLayout::Default, ITERATIONS, TILE_SHAPE>::calculate(
             dst_index_in0, dst_index_in1, dst_index_out);
         return;
     }
@@ -140,15 +126,6 @@ inline void calculate_sfpu_binary(
     }
     constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
     constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
-    // The bf16 RNE constants are bound once per face, not re-materialised on every row (two
-    // SFPLOADI per row otherwise). Unassigned unless a path below rounds in software, which also
-    // gates their use.
-    sfpi::vUInt rne_bias;
-    sfpi::vUInt rne_mask;
-    if constexpr (round_to_bf16_rne || round_div_to_bf16) {
-        rne_bias = kBf16RneBias;
-        rne_mask = kBf16RneMask;
-    }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -182,15 +159,14 @@ inline void calculate_sfpu_binary(
             v_endif;
 
             if constexpr (round_div_to_bf16) {
-                // Software RNE conversion to match FPU bf16 rounding (Quasar SFPSTORE
-                // truncates by default).
-                result = float32_to_bf16_rne(result, rne_bias, rne_mask);
+                // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             }
         }
 
         if constexpr (
             (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) && round_to_bf16_rne) {
-            result = float32_to_bf16_rne(result, rne_bias, rne_mask);
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;

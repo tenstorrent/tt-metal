@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import torch
 
-from models.demos.common.prefill.media_stub import stub_media_key
+from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
     EMPTY_CHUNK,
     MediaRef,

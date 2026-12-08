@@ -16,13 +16,9 @@ abs = ttnn.moreh_abs_pow
 adam = ttnn.moreh_adam
 adamw = ttnn.moreh_adamw
 arange = ttnn.moreh_arange
-bmm = ttnn.moreh_bmm
 bmm_backward = ttnn.moreh_bmm_backward
 clip_grad_norm = ttnn.moreh_clip_grad_norm
-cumsum = ttnn.moreh_cumsum
 cumsum_backward = ttnn.moreh_cumsum_backward
-dot = ttnn.moreh_dot
-dot_backward = ttnn.moreh_dot_backward
 fold = ttnn.moreh_fold
 getitem = ttnn.moreh_getitem
 group_norm = ttnn.moreh_group_norm
@@ -172,28 +168,6 @@ def _golden_norm(input, p, dim=None, *_, keepdim=False, **__):
 ttnn.attach_golden_function(ttnn.moreh_norm, golden_function=_golden_norm)
 
 
-def _golden_cumsum(input, dim, *_, **__):
-    import torch
-
-    return torch.cumsum(input, dim=dim)
-
-
-ttnn.attach_golden_function(ttnn.moreh_cumsum, golden_function=_golden_cumsum)
-
-
-def _golden_dot(input_tensor_a, input_tensor_b, *_, **__):
-    import torch
-
-    # moreh_dot flattens both operands and produces a scalar dot product in a [1, 1, 1, 1] output.
-    output = torch.matmul(input_tensor_a.reshape(-1), input_tensor_b.reshape(-1))
-    output = output.reshape(1, 1, 1, 1)
-    ttnn.decorators.set_golden_comparison_config(output, method="allclose", scope="degenerate", rtol=0.1, atol=0.1)
-    return output
-
-
-ttnn.attach_golden_function(ttnn.moreh_dot, golden_function=_golden_dot)
-
-
 def _golden_matmul(input, other, *_, transpose_input=False, transpose_other=False, bias=None, **__):
     import torch
 
@@ -208,15 +182,6 @@ def _golden_matmul(input, other, *_, transpose_input=False, transpose_other=Fals
 
 
 ttnn.attach_golden_function(ttnn.moreh_matmul, golden_function=_golden_matmul)
-
-
-def _golden_bmm(input, mat2, *_, **__):
-    import torch
-
-    return torch.bmm(input, mat2)
-
-
-ttnn.attach_golden_function(ttnn.moreh_bmm, golden_function=_golden_bmm)
 
 
 def _golden_linear(input, weight, *_, bias=None, **__):
@@ -443,20 +408,6 @@ ttnn.attach_golden_function(
     ttnn.moreh_cumsum_backward,
     golden_function=_golden_cumsum_backward,
     output_tensor_kwarg_names=("input_grad",),
-)
-
-
-def _golden_dot_backward(output_grad, input, other, *, input_grad=None, other_grad=None, **__):
-    # Dot backward: grad_a = output_grad * other, grad_b = output_grad * input (elementwise, then broadcast).
-    grad_a = output_grad * other
-    grad_b = output_grad * input
-    return [grad_a if input_grad is not None else None, grad_b if other_grad is not None else None]
-
-
-ttnn.attach_golden_function(
-    ttnn.moreh_dot_backward,
-    golden_function=_golden_dot_backward,
-    output_tensor_kwarg_names=("input_grad", "other_grad"),
 )
 
 

@@ -38,7 +38,7 @@ from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_eltwise_unary_sfpu import eltwise_unary_sfpu
 
-_DIMS = [[128, 64]]  # tile_cnt: 8, same as the main perf sweep
+_DIMS = [[128, 64], [64, 64]]  # tile_cnt: 8 and 4, same as the main perf sweep
 
 
 @skip_for_blackhole

@@ -29,8 +29,8 @@ encoder norms, which cast the fp32 residual stream to bf16, and the final norm r
 The TT code needs only `ttnn` and `torch` (plus numpy and Pillow in `tt/image_prep.py`) and imports
 nothing from `reference/`. The reference needs `transformers`. `service/` is the one exception: it reads
 the weights with `reference/checkpoint.py` (`torch` and `safetensors`) and builds each image's prompt with
-`reference/kimi_k3_vision_processing.py` (`transformers`), and its constructor loads Kimi's tokenizer
-(`transformers` and `tiktoken`).
+`reference/kimi_k3_vision_processing.py` (`transformers`), and its constructor builds Kimi's tokenizer
+from the checkpoint's `tiktoken.model` and `tokenizer_config.json` (`tiktoken`; no code from the checkpoint runs).
 
 | Path | Contents |
 |---|---|
@@ -52,7 +52,7 @@ the weights with `reference/checkpoint.py` (`torch` and `safetensors`) and build
 | `tt/patch_merger.py`, `tt/projector.py` | `TT_Patch_Merger` (no weights) and `TT_Projector` |
 | `tt/vision_model.py` | `TT_MoonViT_Vision_Tower` (patch embed, encoder, merger) and `TT_MoonViT_Vision_Model` (tower, projector). `prepare_inputs` / `prepare_image` write an image's inputs; the position embeddings, RoPE tables and `logical_n` only when the grid changes. `read_output` reads only the chips with real rows |
 | `tt/trace.py` | `Trace`: captures one forward and replays it |
-| `service/media.py` | `KimiK3Media`, the module the encoder service loads: `prepare` (`resize_array`: the item holds uint8 pixels, and `encode` makes the patches, straight into the device inputs), `expansion` (the image's prompt as HF's processor writes it, `<\|media_begin\|>image WxH<\|media_content\|>`, `n_tokens` = h*w/4 `<\|media_pad\|>`, `<\|media_end\|>`; W and H are the size before the resize; tokenized with Kimi's tokenizer, which the constructor loads once per process from the checkpoint folder in `$KIMI_K3_HF_MODEL` if set, else from the `moonshotai/Kimi-K3` repo), `stored_nbytes`, and `load` / `encode` / `close`, which run the model on the ring through two traces, the encoder's (patch embed through the final norm, one for every grid) and the merge-and-project ones (merger and projector, one per frame count t, reading the encoder trace's output), and copy each chip's rows straight into the slot. `prepare("video", frames, fps=...)` takes a video's decoded frames and makes one item (`K3Video`) of its chunks; its `expansion` is `<\|media_begin\|>video WxH<\|media_content\|>`, each chunk's start time and pads, `<\|media_end\|>`, and `encode` writes every chunk's rows into its one slot under a `video` header. The option `stub_embeddings` writes seeded rows with no chip |
+| `service/media.py` | `KimiK3Media`, the module the encoder service loads: `prepare_image` (the decoded PIL image in its own mode, `resize_image`) and `prepare` (a uint8 RGB array, `resize_array`: the item holds uint8 pixels, and `encode` makes the patches, straight into the device inputs), `expansion` (the image's prompt as HF's processor writes it, `<\|media_begin\|>image WxH<\|media_content\|>`, `n_tokens` = h*w/4 `<\|media_pad\|>`, `<\|media_end\|>`; W and H are the size before the resize; tokenized with Kimi's tokenizer, which the constructor loads once per process from a local checkpoint folder, its `weights_path` argument or else `$KIMI_K3_HF_MODEL`, and never downloads), `stored_nbytes`, and `load` / `encode` / `close`, which run the model on the ring through two traces, the encoder's (patch embed through the final norm, one for every grid) and the merge-and-project ones (merger and projector, one per frame count t, reading the encoder trace's output), and copy each chip's rows straight into the slot. `prepare("video", frames, fps=...)` takes a video's decoded frames and makes one item (`K3Video`) of its chunks; its `expansion` is `<\|media_begin\|>video WxH<\|media_content\|>`, each chunk's start time and pads, `<\|media_end\|>`, and `encode` writes every chunk's rows into its one slot under a `video` header. The option `stub_embeddings` writes seeded rows with no chip |
 | `service/format.py` | The stored value: a 16-byte `Header` with the media kind, then `n_tokens` x 7168 bf16 rows |
 | `tests/` | Shared helpers (`common.py`, `conftest.py`), CPU tests, one device test file per part, the full-size tests, and `goldens.py` (their saved reference outputs) |
 
@@ -69,7 +69,12 @@ pixel_values, grid_thws = image_to_patches(Image.open(path), config)  # tt/image
 out = tt_model.run(pixel_values, grid_thws)  # (h*w, 3, 14, 14), [[1, h, w]] -> (h*w/4, 7168)
 ```
 
-Images must be RGB; other modes raise `ValueError`. Any image size is accepted. HF's resize keeps
+Any Pillow mode and any image size are accepted. As HF does, an image is resized in its own mode and only
+then made RGB. RGB pixels are kept as-is, even when a PNG names a transparent RGB color (tRNS).
+Other modes with an alpha band or `transparency` metadata are composited onto HF's chessboard (8 px squares
+of 255 and 180, `reference/preprocessor_config.json`); the rest are converted to RGB.
+`resize_array` takes uint8 RGB pixels only: an image converted to RGB first has lost its alpha, and if it is
+resized it can differ from HF in other modes too (Pillow resizes P and 1 with nearest neighbour). HF's resize keeps
 the image's whole patches to `in_patch_limit` (65,536), but it rounds them down and pads to 28 px
 afterwards, so the padded grid can be larger: at most 67,320 patches (510x132, from a 1889x7377
 image). The padded length also holds every video chunk: a 4-frame chunk is one sequence, each frame
@@ -77,15 +82,6 @@ resized to `in_patch_limit_each_frame` (16,384), and the largest chunk is 4 x 17
 (496x36 frames, from a 489x7081 frame). `max_patches` is that rounded up to a
 multiple of 6,144 (4 chips x the least common multiple of 128 rows, a 32-row tile after the 2x2 merge, and
 ring attention's Q and K chunks of 192 and 512 rows): 73,728.
-
-TODO (`tt/image_prep.py`):
-
-- Support non-RGB modes as HF does: convert to RGB *after* the resize (Pillow resizes P and 1 with
-  nearest neighbour and RGBA with premultiplied alpha, so converting first does not match HF). Test
-  against `reference/kimi_k3_vision_processing.py` for RGBA, LA, PA, L, P, 1, CMYK and I;16.
-- Support `transparent_bg_config` and `transparent_bg_fill_stage` (`reference/preprocessor_config.json`):
-  composite images with alpha (RGBA, LA, PA, and P or L with `tRNS`) onto HF's chessboard after the
-  resize and before the black pad, with the values read from the config.
 
 ## Weights
 
@@ -97,7 +93,11 @@ mark (ids `synthetic` and `real`; select with `-m synthetic` or `-m real`):
 - `real`: the checkpoint at `KIMI_K3_HF_MODEL`; skipped when it is unset. Only the shards with
   `vision_tower.*` and `mm_projector.*` keys are read, so `model.safetensors.index.json`,
   `config.json`, `model-00095-of-000096.safetensors` and `model-00096-of-000096.safetensors` are
-  enough.
+  enough for the vision weights. The real media encoder test also needs `tiktoken.model` and
+  `tokenizer_config.json` in that folder.
+
+The checkpoint-free media tests generate a small local tokenizer. Only `test_media.py`'s two
+comparisons against the checkpoint's own tokenizer and chat template require `$KIMI_K3_HF_MODEL`.
 
 CPU tests use random weights only (`test_load_checkpoint.py` reads the checkpoint itself). On device,
 only attention, the MLP, the projector and what contains them (block, full model, full size) use the

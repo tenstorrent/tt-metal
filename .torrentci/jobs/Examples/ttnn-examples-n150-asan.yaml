@@ -63,4 +63,4 @@ jobs:
             # ASan runtime lives in the clang resource dir.
             - >-
               export LD_LIBRARY_PATH="$(clang-20 -print-resource-dir)/lib/linux${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}";
-              ulimit -n 4096; ./tests/scripts/run_sdk_examples.sh
+              ./tests/scripts/run_sdk_examples.sh

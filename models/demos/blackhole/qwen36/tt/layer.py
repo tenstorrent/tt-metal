@@ -21,8 +21,10 @@ class _FusedDistRMSNorm(RMSNorm):
     """RMSNorm whose PREFILL distributed path is the single fused dit_fused_distributed_rmsnorm op
     (args.prefill_fused_dist_norm, see tpc.fused_distributed_rmsnorm). Decode keeps the replicated-weight rms_norm."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, out_dtype=None, compute_cfg=None, **kwargs):
         super().__init__(**kwargs)
+        self.out_dtype = out_dtype  # None = the input's dtype
+        self.compute_cfg = compute_cfg  # None = the caller's
         # The fused op wants gamma TILE [1,1,dim] sharded on dim 2 (weight_distributed is ROW_MAJOR [1,1,dim/32,32]).
         dim, device, cache = kwargs["dim"], kwargs["device"], kwargs.get("weight_cache_path")
         name = f"{kwargs['state_dict_prefix']}{kwargs['weight_key']}.weight"
@@ -51,7 +53,14 @@ class _FusedDistRMSNorm(RMSNorm):
         shape = tuple(inp.shape)
         x = inp if len(shape) == 4 else ttnn.reshape(inp, (1,) * (4 - len(shape)) + shape)  # the op needs rank 4
         out = tpc.fused_distributed_rmsnorm(
-            x, self.weight_fused, epsilon, self.tt_ccl, self.ccl_topology, compute_kernel_config, mc
+            x,
+            self.weight_fused,
+            epsilon,
+            self.tt_ccl,
+            self.ccl_topology,
+            self.compute_cfg or compute_kernel_config,
+            mc,
+            dtype=self.out_dtype,
         )
         return out if len(shape) == 4 else ttnn.reshape(out, shape)
 
@@ -186,8 +195,14 @@ class Qwen36DecoderLayer:
         # 2D (rows, tp) mesh that mixes the rows' tokens, so only the fused norm (TP-axis gather) is correct there.
         if tpc.is_2d_mesh(mesh_device) and not fused:
             raise ValueError("2D meshes need the fused distributed RMSNorm (QWEN36_FUSED_DIST_NORM=1)")
+        fused_kw = {}
+        if fused:
+            # bf8 out: every prefill consumer (bf8 AGMM / all-gather) casts to bf8 anyway
+            bf8 = tpc.prefill_options(args).fused_norm_bf8 and getattr(args, "prefill_agmm_bf8", False)
+            fused_kw = dict(out_dtype=ttnn.bfloat8_b if bf8 else None, compute_cfg=tpc.norm_compute_cfg(args))
         norm_cls = _FusedDistRMSNorm if fused else RMSNorm
         norm = norm_cls(
+            **fused_kw,
             device=mesh_device,
             dim=args.dim,
             state_dict=state_dict,
@@ -241,7 +256,12 @@ class Qwen36DecoderLayer:
         gdn_checkpoint=None,
         kv_only=False,
         gdn_masks=None,
+        gdn_resume=None,
     ):
+        # gdn_resume (TP prefill): GDN layers prefill one bucket row resumed from a prefix state, traced
+        # (TPGatedDeltaNet.forward_prefill_group): dict with keys Tb, gdn_masks, gdn_scratch / gdn_init ({id(gdn layer):
+        # alloc_group_scratch(1) / its {"rec", "hist"}}). Full attention takes page_table / chunk_page_table /
+        # chunk_start_idx_tensor as for any paged prefill chunk.
         # Validate up front: attention/norm treat non-"prefill" as decode while the MoE experts
         # treat non-"decode" as prefill, so an unsupported mode would split the two down opposite
         # paths. Fail fast instead.
@@ -360,7 +380,18 @@ class Qwen36DecoderLayer:
             else:
                 # GDN carries its recurrent/conv state internally (capture_state on
                 # prefill, read on decode); it has no paged KV, so page_table is N/A.
-                if mode == "prefill":
+                if mode == "prefill" and gdn_resume is not None:
+                    gr = gdn_resume
+                    attn_output = self.attention.forward_prefill_group(
+                        attn_input,
+                        1,
+                        gr["Tb"],
+                        gr["gdn_masks"],
+                        gr["gdn_scratch"][id(self.attention)],
+                        chunk_size=chunk_size,
+                        init=gr["gdn_init"][id(self.attention)],
+                    )
+                elif mode == "prefill":
                     if gdn_recurrent and gdn_seed:
                         # Spec-decode seed: the verify's conv1d + fused recurrent arithmetic, run
                         # against the durable state and without the deferred-commit selectors.
