@@ -49,6 +49,15 @@ ttnn::Tensor narrow(
         "NarrowOperation currently only supports DEVICE tensors, got {}",
         input_tensor.storage_type());
 
+    // A rank-1 TILE tensor has a rank-2 padded shape. dim is normalized against the logical rank, but the checks and
+    // offsets below index the padded shape, so they would read the wrong dimension and return a wrong view.
+    TT_FATAL(
+        input_tensor_shape.size() == input_logical_shape.size(),
+        "Narrow does not support tensors whose padded rank ({}) differs from the logical rank ({}), such as a rank-1 "
+        "TILE tensor",
+        input_tensor_shape.size(),
+        input_logical_shape.size());
+
     auto output_tensor_shape = input_tensor.logical_shape();
     output_tensor_shape[dim] = length;
     bool narrow_width = dim == input_tensor_shape.size() - 1;
@@ -72,6 +81,15 @@ ttnn::Tensor narrow(
         tt::constants::TILE_HEIGHT,
         start,
         length);
+    // Checked before the byte-alignment check below, so an unaligned start still reports this restriction.
+    TT_FATAL(
+        input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width ||
+            input_tensor.memory_config().buffer_type() != ttnn::BufferType::DRAM ||
+            input_tensor.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
+        "Narrowing on the last dimension is not supported for ROW_MAJOR DRAM INTERLEAVED tensors, since each page "
+        "holds a full row. Got dimension {} of a rank-{} tensor.",
+        dim,
+        input_tensor_shape.size());
     const uint64_t start_bytes = static_cast<uint64_t>(start) * input_tensor.element_size();
     TT_FATAL(
         input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width || start_bytes % buffer->alignment() == 0,
@@ -91,13 +109,6 @@ ttnn::Tensor narrow(
     // Handle INTERLEAVED DRAM buffers
     if (input_tensor.memory_config().buffer_type() == ttnn::BufferType::DRAM &&
         input_tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
-        TT_FATAL(
-            input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width,
-            "Narrowing on the last dimension is not supported for ROW_MAJOR DRAM INTERLEAVED tensors, since each page "
-            "holds a full row. Got dimension {} of a rank-{} tensor.",
-            dim,
-            input_tensor_shape.size());
-
         // For DRAM interleaved, narrowing is only supported on the first non-trivial dimension
         // (dimensions with size > 1). All preceding dimensions must be of size 1.
         bool all_preceding_dims_trivial = true;

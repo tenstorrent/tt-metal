@@ -24,6 +24,7 @@ void bind_narrow(nb::module_& mod) {
             * Currently supports only DRAM INTERLEAVED or L1 sharded tensors.
             * For DRAM INTERLEAVED tensors, narrow can only be performed on the first non-trivial dimension,
               with ``start`` pointing to the first DRAM bank.
+            * Rank-1 TILE tensors are not supported, since their padded shape has rank 2.
             * For ROW_MAJOR DRAM INTERLEAVED tensors, narrow is not supported on the last dimension.
             * For L1 sharded tensors, narrow is supported only when the narrowed region consists of complete
               full shards, or spans multiple shards with the same page offset. ND-sharded tensors are not supported.
