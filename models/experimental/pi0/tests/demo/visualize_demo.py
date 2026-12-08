@@ -26,10 +26,10 @@ import matplotlib.gridspec as gridspec
 import ttnn
 
 # Demo folder location
-DEMO_DIR = Path(__file__).parent
+DEMO_DIR = Path(__file__).resolve().parent
 
-# Add parent paths for imports
-sys.path.insert(0, str(DEMO_DIR.parent.parent.parent.parent))
+# Add the repository root for standalone imports.
+sys.path.insert(0, str(DEMO_DIR.parents[4]))
 
 from models.experimental.pi0.reference.torch_pi0_model import PI0Model as PI0ModelTorch
 from models.experimental.pi0.tt.ttnn_pi0_model import PI0ModelTTNN
