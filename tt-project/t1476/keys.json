@@ -1,0 +1,51 @@
+{
+ "project": "FastH3",
+ "apply_in_order": [
+  [
+   "delivery.push_checks",
+   [
+    "/home/smarton/fasth3/tt-metal/tt-project/harness/checks/push-branch-code-only.sh",
+    {
+     "pytest": true,
+     "run": "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/ltx-unit-tests.sh"
+    },
+    {
+     "pytest": true,
+     "run": "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/ltx-ref-tests.sh"
+    },
+    {
+     "if_exists": "models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py",
+     "pytest": true,
+     "run": "\"${FASTH3_CHECKS:-/home/smarton/fasth3/tt-metal/tt-project/harness/checks}\"/h3-host-tests.sh"
+    }
+   ]
+  ],
+  [
+   "checks.spill_wrap_cmd",
+   "/mnt/raid/smarton/fasth3-checks/bin/fasth3-checks-wrap"
+  ],
+  [
+   "checks.spill_pre_cmd",
+   "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/fasth3-checks-spill-pre"
+  ],
+  [
+   "delivery.checks_seed",
+   {
+    "yyz2-d26u02": "/mnt/raid/smarton/fasth3-checks/seed.git"
+   }
+  ],
+  [
+   "delivery.checks_spill_hosts",
+   [
+    "yyz2-d26u02"
+   ]
+  ]
+ ],
+ "undo_switch": [
+  [
+   "delivery.checks_spill_hosts",
+   []
+  ]
+ ],
+ "note": "apply_in_order: [key, value] pairs for the coordinator (ttp config FastH3 KEY 'JSON'); the last is the switch. undo_switch alone turns the spill off."
+}
