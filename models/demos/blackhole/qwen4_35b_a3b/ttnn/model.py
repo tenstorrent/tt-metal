@@ -122,17 +122,18 @@ U1_NOTE = (
     "  [D-310: U1 (PleLaneRing.tap product in L1, placement only) is ON by default at B = 4 / 8 / 16 in the V2 ring round at k = 1; "
     "QWEN4_PLE_TAP_L1=0 turns it off, B = 2 / plain decode / slice mode / k >= 2 keep DRAM]"
 )
-# D-318 / D-320: the device-side verdict advance (``QWEN4_VERDICT_ADVANCE`` = 2: P1 advances acc / next ids / positions / the PLE write mask 1 and P2 builds the 7 PLE masks + 8 QSA lane tables, inside the commit trace; fused/verdict_advance) is ON by default
+# D-318 / D-325: the device-side verdict advance (``QWEN4_VERDICT_ADVANCE`` = 2: P1 advances acc / next ids / positions / the PLE write mask 1 and P2 builds the 7 PLE masks + 8 QSA lane tables, inside the commit trace; fused/verdict_advance) is ON by default
 # for the V2 ring round at k = 1 at the batch sizes of ``VA_LIVE``: the S2 silicon windows on the va2 tip 3d419b75bc2 (run_va_1208_0310Z, B = 4: tokens bit-equal flag on vs off, the per-round CHECK green on all 4 shards, [wall] saving 0.64-0.66 ms in both ABBA
-# pairs, tracker max_buffers 5, canary margins unchanged; run_va_1208_0327Z, B = 8: all four D-290 gates PASS, [wall] saving 0.66 ms or more, tokens bit-equal).  B = 16 is NOT in the set: D-290 gate (3) FAILED there (accept_masks stays 0.18-0.19 ms against
-# <= 0.05 ms; the wall saving was 0.87-0.93 ms), the gate is not re-ruled; ``QWEN4_VERDICT_ADVANCE=2`` explicit at B = 16 still works.  ``VA_LIVE`` is ONE constant (the B set is the coordinator's ruling per measured B).  Everything else keeps the host path:
-# B outside ``VA_LIVE``, plain decode, the slice mode (no ring), k = 2 | 3.  The reverse switch is ``QWEN4_VERDICT_ADVANCE=0`` (an explicit value, 0 | 1 | 2, always wins).  ``QWEN4_VERDICT_ADVANCE_STRICT`` and ``_CHECK`` (the gate-cell
+# pairs, tracker max_buffers 5, canary margins unchanged; run_va_1208_0327Z, B = 8: all four D-290 gates PASS, [wall] saving 0.66 ms or more, tokens bit-equal; run_va_1208_0402Z, B = 16, the repeat on an idle host: all four gates PASS, [wall] saving 0.664 / 0.747 ms,
+# accept_masks 0.109 / 0.113 ms flag off -> 0.032 / 0.031 ms flag on, tokens bit-equal, tracker 5; the first B = 16 run failed gate (3) with a foreign 100 % CPU process on the host and is superseded).  ``VA_LIVE`` is ONE constant (the B set is the
+# coordinator's ruling per measured B; ``QWEN4_VERDICT_ADVANCE=2`` explicit at any other B in 1..16 still works).  Everything else keeps the host path: B outside ``VA_LIVE`` (2, 3, 5..7, 9..15, 24, 32), plain decode, the slice mode (no ring), k = 2 | 3.
+# The reverse switch is ``QWEN4_VERDICT_ADVANCE=0`` (an explicit value, 0 | 1 | 2, always wins).  ``QWEN4_VERDICT_ADVANCE_STRICT`` and ``_CHECK`` (the gate-cell
 # switches: a refusal raises / every round read back) are NEVER defaulted.  A configuration the device programs do not reproduce (``MtpV2Model.va_refusals``: a draft_hook, a mutation knob, K5, K1, GDN commit off, ...) falls back to the host
 # path with a warning, exactly as flag 0 runs.
 VA_LEVER = ("QWEN4_VERDICT_ADVANCE", "2")
-VA_LIVE = (4, 8)
+VA_LIVE = (4, 8, 16)
 VA_NOTE = (
-    "  [D-318: verdict advance (level 2: acc / ids / positions / PLE masks / QSA tables written by the commit trace, tokens bit-equal) is ON by default at B = "
+    "  [D-318 / D-325: verdict advance (level 2: acc / ids / positions / PLE masks / QSA tables written by the commit trace, tokens bit-equal) is ON by default at B = "
     + " / ".join(str(b) for b in VA_LIVE)
     + " in the V2 ring round at k = 1; QWEN4_VERDICT_ADVANCE=0 turns it off, unsupported modes (draft_hook, mutation knobs, K5, K1, GDN commit off) fall back to the host path with a warning, "
     "STRICT / CHECK are never defaulted]"

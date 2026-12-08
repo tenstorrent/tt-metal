@@ -1388,7 +1388,7 @@ def test_verdict_advance_default_is_the_va_live_v2_ring_k1_set_only(monkeypatch,
     assert set(M.VA_LIVE) <= set(range(1, 17))  # the model refuses B outside 1..16 (va_refusals)
     assert name not in [n for n, _ in M.LEVER_DEFAULTS]  # not part of the base set
     gate = ("QWEN4_VERDICT_ADVANCE_STRICT", "QWEN4_VERDICT_ADVANCE_CHECK")
-    for live in (1, 2, 3, 4, 5, 6, 8, 12, 16, 17, 32):
+    for live in (1, 2, 3, 4, 5, 6, 8, 12, 16, 17, 24, 32):
         for v2 in (False, True):
             for ring in (False, True):
                 for k in ("1", "2", "3"):
@@ -1417,7 +1417,7 @@ def test_verdict_advance_default_is_the_va_live_v2_ring_k1_set_only(monkeypatch,
         assert os.environ[name] == "2" and f"{name}=2" in on, kw
     # through best(): the demo / server path (ModelOptions.best(ring_devices > 1, mtp_lanes))
     ran = set()
-    for live in (1, 2, 4, 8, 16):
+    for live in (1, 2, 4, 8, 12, 16):
         for ring_devices, mtp_lanes in ((4, True), (1, True), (None, True), (4, False)):
             _clear_levers(monkeypatch)
             try:
@@ -1434,6 +1434,18 @@ def test_verdict_advance_default_is_the_va_live_v2_ring_k1_set_only(monkeypatch,
         on = M.apply_lever_defaults(live, v2=True, ring=True)
         assert (f"{name}=2" in on) == (live in M.VA_LIVE) and (f"{M.U1_LEVER[0]}=1" in on) == (live in M.U1_LIVE)
         assert (f"{M.F1_LEVER[0]}=1" in on) == (live in M.F1_LIVE)
+    # the B sets are separate constants even while they hold the same B today: patching one leaves the others' decisions alone
+    for live in M.VA_LIVE:
+        with monkeypatch.context() as mp:
+            mp.setattr(M, "U1_LIVE", ())
+            _clear_levers(mp)
+            on = M.apply_lever_defaults(live, v2=True, ring=True)
+            assert f"{name}=2" in on and f"{M.U1_LEVER[0]}=1" not in on, live
+        with monkeypatch.context() as mp:
+            mp.setattr(M, "VA_LIVE", ())
+            _clear_levers(mp)
+            on = M.apply_lever_defaults(live, v2=True, ring=True)
+            assert f"{name}=2" not in on and (f"{M.U1_LEVER[0]}=1" in on) == (live in M.U1_LIVE), live
     # the startup line shows the flag and the reason (once per configuration), and no claim when the env opts out / is out of scope
     for live in M.VA_LIVE:
         _clear_levers(monkeypatch)

@@ -920,11 +920,16 @@ def test_default_sets_level_2_and_the_model_reads_it(monkeypatch, B):
     m = DefaultLoop(B)
     m._init_va()
     assert (m.va_level, m.va_p1, m.va_p2, m.va_refusal) == (0, None, None, ())
-    # an explicit level 2 outside the default set still builds (D-320: B = 16 is opt-in)
-    _default_env(monkeypatch, 16, QWEN4_VERDICT_ADVANCE="2")
-    m = DefaultLoop(16)
+    # an explicit level 2 outside the default set (but inside 1..16) still builds
+    out = next(b for b in (12, 9, 7, 3) if b not in M.VA_LIVE)
+    _default_env(monkeypatch, out, QWEN4_VERDICT_ADVANCE="2")
+    m = DefaultLoop(out)
     m._init_va()
     assert (m.va_level, m.va_p1, m.va_refusal) == (2, "p1", ())
+    for out in (2, 12, 24, 32):  # nothing exported outside the set: the default is not set, the model reads level 0
+        if out not in M.VA_LIVE:
+            _default_env(monkeypatch, out)
+            assert va.ENV not in os.environ and va.level() == 0
 
 
 @pytest.mark.parametrize(
@@ -974,11 +979,12 @@ def test_default_refusal_k1_and_b_outside_1_16_run_the_host_path(monkeypatch, B)
     assert (m.va_level, m.va_p1) == (0, None) and any("K1" in r for r in m.va_refusal)
     _same_as_flag0(m, LoopFake(B, 0), B)
     monkeypatch.undo()
-    _default_env(monkeypatch, B)
-    m = DefaultLoop(18)
-    m._init_va()  # an explicit flag on a B outside 1..16 (the default never sets it there)
-    assert (m.va_level, m.va_p1) == (0, None) and any("B = 18" in r for r in m.va_refusal)
-    _same_as_flag0(m, LoopFake(18, 0), 18)
+    for big in (17, 24, 32):
+        _default_env(monkeypatch, B)
+        m = DefaultLoop(big)
+        m._init_va()  # an explicit flag on a B outside 1..16 (the default never sets it there)
+        assert (m.va_level, m.va_p1) == (0, None) and any(f"B = {big}" in r for r in m.va_refusal), big
+        _same_as_flag0(m, LoopFake(big, 0), big)
 
 
 @pytest.mark.parametrize("B", M.VA_LIVE)
