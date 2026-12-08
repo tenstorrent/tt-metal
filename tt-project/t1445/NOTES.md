@@ -299,3 +299,52 @@ Next, by marker (wake1445.sh names the one that woke you; touch /home/smarton/fa
 5. `ROWS flash verdict` by RULE.txt per line and per arm with what is not known; `ttp obligation receipt o569 "<evidence>"`.
 o569: a progress line at least every 2 h (`ttp obligation progress o569 "<evidence>"`); wake/bound is 17:20 PST for that.
 Chain job cap T1445_CAP=24; 7 used with job 691.
+
+## State at 16:20 PST 12-07 (run 5345): READ THIS FIRST
+
+Budget: the task has spent about $80 of the $82 hand-off line. The next wake reads ONE file
+(`head -c 12000 /home/smarton/fasth3/data/t1445/post/FINAL.txt`), posts, records the receipt and hands off, in very few
+calls. If that cannot fit: hand off `done` with a `continue:` follow-up that names FINAL.txt and the cells left.
+
+Cells done: rule, asis-s44, asis-3seeds, asis-motion, grids-4-8, fourway-4s. Open: port-S, port-O, vbench-audio, verdict.
+
+Posted in run 5345 (`ttp note`):
+- `ROWS flash port 1/3-3/3` (15:57 PST): seed 44, stream request, 10 s, arms S and O on land head 10155687b2b4 against
+  served 8-step and arm A. Lines 1, 2, 4, 5, 9 hold for S and O. Misses: line 3 (held 8 % against 7 %), line 6 (S
+  2.9/2.7/1.7, O 3.2/3.0/2.1 grey levels darker at frames 8/24/120; A 1.5/1.6/1.4), line 7 (S 33.2, O 33.1 dB against
+  36.0; A 34.1). The port is about 1.4 grey levels darker than A after frame 0, with the speed defaults on or off; cause
+  not known. Tracking shot S: step 1.67/1.79/1.60 on seeds 44/42/43 (limit 1.61, served 1.29, A 1.94/1.84/1.59).
+- First pass seed 44, stream 10 s (16:01 PST): O against A 26.68 dB, PCC 0.9637; S against O 28.37 dB, PCC 0.9754.
+- `ROWS flash-port background`, partial (16:05 PST): stream request seed 44 only (still camera, counts no). The row the
+  port's re-review needs (S against O on the tracking shot, O as the base, plus the whole-window shift on seeds 42/43)
+  is NOT posted yet: it waits on chain flashO4. Coordinator update of 16:00 PST orders it (rule of message id 1532).
+- `ROWS flash fourway 4 s 1/2, 2/2` (16:09 PST): post/FOURWAY-s44.txt, FOURWAY-s42.txt, sheets post/fourway/. Seed 44:
+  A, O, S and the CPU reference all hold still. Seed 42: the reference holds still; A and O make the same camera move
+  (about 5 px at frame 32), S zooms slowly (6-9 px by frame 106). The move is in the author's branch and stays with
+  the speed defaults off.
+- o569 progress recorded 16:09 PST. final1445.sh records the next one when post-s5.rc appears and then sets
+  wake/bound to that time + 6900 s. Bound now: 1796695500 (18:05 PST).
+
+Running detached:
+- seq1445f.sh (run 5336): chain flashS5 (arm S 10 s, job 698 in line 16:05 PST) -> post-s5.rc -> chain flashO4 (arm O
+  tracking shot seed 44, optional stream seeds) -> post-o4.rc -> state/runs/5336/seq1445f.rc (6 = a chain failed).
+- final1445.sh (run 5345, log state/runs/5345/final1445.log): waits for seq1445f.rc, then on CPU: background tool S
+  against O (post/BG-SvO.txt), whole-window shift of the 10 s stream clips, first pass (post/look/s56/fp-*.txt), all
+  rows in post/FINAL.txt, then /home/smarton/fasth3/data/t1445/final.rc (0, or 3 when the sequencer never ended).
+  It also posts arm S's seed 42/43 rows "as measured, not yet judged" and starts the second VBench list
+  (post/vb/list-port2.txt) through fasth3-score.
+- score1445c (run 5345): post/vb/list-port.txt, 7 clips, exabox Slurm job 262934 on bh-glx-110-a08u14 (21 min).
+  VB lines land in post/vb/*.fast.log. I passed no --blx04 switch.
+
+Wake probe (wake1445.sh): wakes on final.rc without wake/seen-final, on seq1445f.rc older than 60 min with no final.rc,
+on a safety stop, or at wake/bound.
+
+Next wake, in order:
+1. `touch /home/smarton/fasth3/data/t1445/wake/seen-final`; read FINAL.txt. Sequencer rc 6: quote the failed job's last
+   20 log lines and first error line (tt-project/t1445/<chain>.log names the job).
+2. Look at one or two of the newest crop sheets (post/crops, tracking shot of O) before the rows.
+3. Post `ROWS flash-port background` complete (BG-SvO.txt tracking-shot pair: counts, ratio_own, static; shift rows).
+4. Post `ROWS flash port S` (seeds 42/43 against served by RULE.txt lines 1-9), `ROWS flash port O` (O against A),
+   VBench lines that exist (S against served), audio columns, then `ROWS flash verdict` per line and arm with what is
+   not known. Each rows note carries the data folder's size (last line of FINAL.txt).
+5. `ttp obligation receipt o569 "<evidence>"`, tp-commit NOTES.md, result.json `done` with the chat `message`.
