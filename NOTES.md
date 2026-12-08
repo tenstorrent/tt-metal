@@ -427,3 +427,40 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   and o569 progress posted. Waiting on `bash tt-project/t1488/wake1488.sh`, wake tier light. Dry runs done:
   the probe (exit 1), land1488.sh's checks-running branch, after1488.sh's refusals; the pick and push branches have
   not run (the Flash port is not on origin/ltx-rt).
+
+## Run 5616 (12-08, 05:40-06:00 PST / 08:40-09:00 EST): VBench rows read, 15 s imaging_quality is a MISS
+
+- VBench list ended (rc 0, 12 clips, yyz2-d26u02 through `fasth3-score --list`); the two second dense arms were then
+  scored the same way (`vbspread1488`, 6 clips, rc 0, list `data/t1488/vb/list-spread.txt`). Logs
+  `/home/smarton/fasth3/data/t1488/vb/*.fast.log`; table: `python3 -I /home/smarton/fasth3/data/t1488/vb/vbtable.py`.
+- Rule: `/home/smarton/fasth3/private/flash/RULE-port-add3-1488.txt` (sha256 98aff5a2..., read-only), written 05:43 PST
+  AFTER the ON / OFF rows were read and BEFORE the second dense arms were scored (it says so). Line: 3-seed mean ON
+  not below OFF per dimension; below by no more than |LD - OFF| of the same cell = tolerated miss; beyond = MISS,
+  to the coordinator with a recommendation, not decided here.
+- Rows, 3-seed means ON / OFF (diff; spread):
+  - 10 s (flashlb1 / flashd1, LD flashld1): subject 0.97448 / 0.97480 (-0.00032; 0.00049) TOLERATED MISS;
+    background 0.98434 / 0.98389 (+0.00045; 0.00114) holds; imaging 0.78424 / 0.78372 (+0.00052; 0.00040) holds.
+  - 15 s (flashon15 / flashoff15, LD flashld15): subject 0.97345 / 0.97252 (+0.00093; 0.00056) holds; background
+    0.98206 / 0.98139 (+0.00067; 0.00057) holds; imaging 0.78708 / 0.78792 (-0.00084; 0.00077) MISS by 0.00007
+    (ON below OFF on all 3 seeds: 0.7842 / 0.7849, 0.7865 / 0.7867, 0.7905 / 0.7922; LD mean 0.78714).
+- Note `ROWS flash floor VBench` posted (2 parts, texts in scratch/vbnote1.txt, vbnote2.txt). Recommendation given:
+  take the 15 s cell with the number told (0.1 % of the score, level with the second dense arm, off key). Not mine
+  to decide: `land1488.sh` now holds the 15 s stage (exit 3) until `/home/smarton/fasth3/data/t1488/land/vb15.go`
+  exists; the run that reads the coordinator's word in the spec touches it (or drops the 15 s cell on a no).
+- 15 s land commit reworded (message only, same tree and parent): 398c2153512f -> c6ef2107d531 on branch
+  `...--land15`; it states the VBench rows and both misses. Product code still equal to tested head 59c3debd2a7d.
+  Old message kept in `data/t1488/land/msg15-398c2153512f.txt`. `land1488.sh` REV updated.
+  `ponytail-398c2153512f.json` names the old head (same code); the 15 s head is 1 commit, far under 400 lines.
+- Landed-note and sulphur texts now carry the VBench rows: `tt-project/t1488/vb-10s.txt`, `vb-15s.txt`,
+  `vb-receipt.txt`, `vb-msg.txt` (read by `after1488.sh`), `sulphur-10s.txt`, `sulphur-15s.txt` (the 15 s note says
+  two lines missed). `wake1488.sh` wait line no longer names a VBench route. Root commits 7f8bb9e4d23b,
+  45ece82d034c, b371c534cbad (tp-commit).
+- Run 5596's detached checks on ef3e3b2b214c never ran ("stopped waiting for a host-wide checks slot: task #1488
+  moved to run 5615", host load 57 on 32 cores). Its state files were moved to `data/t1488/land/stale-5596/`, so
+  `land1488.sh` starts the checks again when the push asks for them. No checks started in this run: the land head
+  changes when the Flash port lands rebased, and a waiting checks run is stopped when the task moves to another run.
+- `data/t1488/READVB` touched. `bash tt-project/t1488/wake1488.sh`: exit 1, "waits on the Flash port on
+  origin/ltx-rt and on GitHub from blx04".
+- Exact next step: when the probe exits 0 with the Flash line, run
+  `bash /home/smarton/fasth3/tt-metal/tt-project/t1488/land1488.sh` and copy the hand-off file it names. After the
+  10 s landing the 15 s stage exits 3 until `vb15.go` exists: read the spec's updates for the coordinator's word first.
