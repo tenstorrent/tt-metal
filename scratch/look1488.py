@@ -17,6 +17,7 @@ cv2.setNumThreads(4)
 
 ROOT = os.environ.get("LOOK_ROOT", "/home/smarton/fasth3/data/t1488/out-98a330c029b2")
 OUT = os.environ.get("LOOK_OUT", "/home/smarton/fasth3/data/t1488/post-look")
+ON = os.environ.get("LOOK_ON", "on")  # the arm set beside off: on, or ld (the 15 s spread arm)
 SUF = os.environ.get("LOOK_SUF", "1")  # label suffix: flashon1 / flashoff1, or 15 for flashon15 / flashoff15
 W, H, N = 1344, 768, int(os.environ.get("LOOK_N", "243"))
 FRAME_BYTES = W * H * 3 // 2
@@ -84,7 +85,7 @@ def sheets():
         "",
     ]
     for seed in SEEDS:
-        on, off = load("on", seed), load("off", seed)
+        on, off = load(ON, seed), load("off", seed)
 
         rows = []
         for f in CROP_FRAMES:
@@ -152,7 +153,7 @@ def mp4(seed=44):
         "[a][b][d]hstack=inputs=3,format=yuv420p[o]"
     )
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-threads", "4", "-filter_complex_threads", "4"]
-    cmd += raw + ["-i", path("on", seed)] + raw + ["-i", path("off", seed)]
+    cmd += raw + ["-i", path(ON, seed)] + raw + ["-i", path("off", seed)]
     cmd += ["-filter_complex", graph, "-map", "[o]", "-c:v", "libx264", "-crf", "18", "-r", "24"]
     cmd += ["-threads", "4", f"{OUT}/diff-s{seed}.mp4"]
     sys.stdout.flush()

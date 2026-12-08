@@ -360,3 +360,25 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   land branch as its own commit on top of the five 10 s commits; if a line still misses but going ahead looks right, say
   so as a recommendation with every number, the coordinator decides. (7) Landing recipe above, once the Flash file is on
   origin/ltx-rt and GitHub answers. VBench stays owed (fasth3-score only).
+
+## Run 5591, 04:57 PST 12-08: the 15 s spread arm read; the 15 s cell does not pass
+
+- Spread arm ld15 (blx04 job 085, label flashld15, dense, no floor, rung 113664): rc 0, 1 warm + 3 timed clips fit one
+  600 s job (about 211 s). Valid: `bucket 113664` on all 4 clips, `extra_rungs` 113664; the no-floor switch is the
+  label's own setting in `tt-project/t1488/run1488.sh` (flashld*), not seen as a line in the run log.
+- Seconds (seeds 44 / 42 / 43, mean; author's table 27.77 s): floor on 29.18 (1.41 over), off 29.79 (2.02 over),
+  spread arm 30.57 (2.80 over). Per forward 4.410 / 4.526 / 4.680 s. The floor gains 0.61 s against as served, 1.39 s
+  on its own rung. `scratch/spread15.py` prints the reconcile lines and the load.
+- Rule addendum 2 as written, on minus off against |off minus spread arm|: held frames +1.67 against 1.67 TOLERATED
+  MISS; fur f120 -0.17 against 0.45 TOLERATED MISS; luma f120 +1.80 against 0.63 MISS. Cell does not pass.
+  The luma miss is seed 44 alone (f120: on 90.9, off 85.7, spread arm 87.2, from 124.5 at frame 0).
+- Crops spread arm against off: `/home/smarton/fasth3/data/t1488/post-look15s/` (`LOOK_ON=ld scratch/look1488.py`;
+  the panes say ON but show the spread arm). Clean, no new artifact; same pose change as the floor arm showed.
+  Slip: the QUAL table was printed before the crops were opened; the crops were read before the verdict.
+- Posted: note `ROWS flash floor 15 s spread` (`scratch/rows-note-15s-spread.txt`), with the recommendation to take
+  the cell with the miss told; the coordinator decides. `READ15S` touched. o569 progress recorded.
+- VBench: waiter alive, no route (yyz2-d26u02 and yyz2-d35u08 do not answer). Flash file not on origin/ltx-rt
+  (9ef37adb150f).
+- Next step: wake on `bash tt-project/t1488/wake1488.sh`. Flash file on origin/ltx-rt and GitHub answers: land the five
+  10 s commits only (recipe above, lines 185-250). 59c3debd2a7d joins only on the coordinator's word. VBench list
+  ended: read the logs, post the rows, `touch /home/smarton/fasth3/data/t1488/READVB`.

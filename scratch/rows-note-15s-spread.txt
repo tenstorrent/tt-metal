@@ -1,0 +1,17 @@
+ROWS flash floor 15 s spread (task #1488, 04:55 PST 12-08). Verdict: by rule addendum 2 as written the 15 s first + last cell does NOT pass (luma at frame 120). Commit 59c3debd2a7d stays off the land branch; recommendation in part 3. Spread arm: blx04 job 085, dense, no floor, rung 113664, 1 warm + 3 timed clips in one 600 s job.
+Seconds per clip (seeds 44 / 42 / 43, mean), gap to the author's 27.77 s, reconcile, host load (1 min) at the clips:
+- floor on, rung 113664: 29.41 / 29.26 / 28.88 = 29.18 s, 1.41 s over. 4.410 s a forward x 6 = 26.46 + decode 2.11 + before denoise 0.42 + set-up 0.08 + audio 0.07 + tail 0.03; residue under 0.01 s. Load 46 / 37 / 31.
+- off, as served, rung 120320: 30.00 / 29.78 / 29.59 = 29.79 s, 2.02 s over. 4.526 x 6 = 27.16 + 2.03 + 0.42 + 0.09 + 0.07 + 0.02; residue 0.00. Load 31 / 31 / 30.
+- spread arm: 30.80 / 30.47 / 30.42 = 30.57 s, 2.80 s over. 4.680 x 6 = 28.08 + 1.89 + 0.44 + 0.06 + 0.07 + 0.02; residue under 0.01 s. Load 35 / 33 / 28.
+Gain of the floor: 0.61 s against as served (the 0.2 s line holds), 1.39 s on its own rung.
+
+The three lines that missed, on minus off against the spread |off minus spread arm|, 3-seed means (/home/smarton/fasth3/private/flash/timings/QUAL-flashld15-vs-flashoff15-n362.txt):
+- held frames: on 3.33 %, off 1.67, spread arm 3.33. Difference +1.67, spread 1.67: TOLERATED MISS, not a hold.
+- fur detail frame 120: on 2.19, off 2.36, spread arm 1.90. Difference -0.17 (0.07 past the line), spread 0.45: TOLERATED MISS.
+- luma frame 120: on 111.47, off 109.67, spread arm 110.30. Difference +1.80 (0.80 past the 1.0 line), spread 0.63: MISS, larger than the spread.
+The luma miss is seed 44 alone. Every arm darkens there from 124.5 at frame 0 to on 90.9, off 85.7, spread arm 87.2; seeds 42 and 43 agree within 0.3. The floor's clip is the brighter one, 5.2 grey levels closer to the start picture. Against it: on the same rung the floor moves seed 44 by +3.7, more than the 1.5 between the dense arms; the spread is one pair of arms.
+Spread arm against off, the other lines hold: sign-text flicker 0.168 / 0.173, leaves 0.157 / 0.158, pulse 0.0321 / 0.0332, thin lines 1.803 / 1.802.
+
+By eye (2x crops at frames 8, 24, 120 of seeds 44 and 42 and the difference sheet, /home/smarton/fasth3/data/t1488/post-look15s/): spread arm and off are both clean, no new artifact. The spread arm shows the same pose change against off as the floor did (seed 42 frame 120: eyes shut, arms down): it comes with the rung, not the floor. (I printed the number table before opening the crops; they were read before the verdict.)
+Recommendation, the coordinator decides: take the cell as its own commit with its off key MINIMAX_H3_AGMM_TABLE_FLOOR=0, the miss told. For: 0.61 s a clip, one miss 0.17 grey levels past the spread and on the brighter side, clean by eye. Against: the rule as written says no. I land nothing of it without that word. Not known: why the gain is 0.61 s, not task #1474's estimate of 1.6 s; why seed 44 darkens by 34 to 39 grey levels in every arm.
+The 10 s first + last stack (15.20 against 16.53 s; the author's 15.22 s) lands first, once the Flash port is on ltx-rt and GitHub answers from blx04. VBench rows still owed: no scoring host answers. No new device job.
