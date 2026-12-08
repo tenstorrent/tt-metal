@@ -84,3 +84,22 @@ CPU collect proof, device-lint, chain under ttp detach, hand off waiting.
   `git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`; then land branch,
   ttp checks --target origin/ltx-rt, ponytail lane, ttp push, landed note, fasth3-gap-row, sulphur note.
   Remove the git worktree /home/smarton/fasth3/data/t1488/wt-base at the end.
+
+## 01:11 PST 12-08: device chain, ON arm done (job 020)
+
+- Chain `chain1488` started 01:06 PST (detached, rc file `tt-project/state/runs/5521/chain1488.rc`), head 98a330c029b2, base 297e7379abb5.
+  Order: on (020, done), off (021, submitted 01:09 PST), servedhead, servedbase. Last line of
+  `/home/smarton/fasth3/data/t1488/RESULT.txt` is `CHAIN1488 DONE` when it is over (also on a failed arm).
+- Job 020 (ON, rung 77824, 9728 rows/device, bucketed path): calls s42 15.06, s43 15.02, s44 15.39 s
+  (median 15.06, mean 15.16; denoise 13.45/13.42/13.37, decode 1.29, forwards about 2.23; host load1 52-58).
+  Against 1474's dense arm D as served at 82688: 16.42/16.45/16.74 (median 16.45). Author: 15.22 with encode.
+- Bytes: ON on this head = 1474's LB arm (job 993) in frames, audio, final latents and noise on seeds 42, 43, 44.
+  So 1474's picture rows for LB stand for this head (addendum 1).
+- Picture rows LB against LD (`QUAL-flashlb1-vs-flashld1.txt`, 3-seed means ON/dense-at-77824): flicker text 0.166/0.161
+  MISS by the 3 % line, leaves 0.164/0.154 MISS, held frames 9.7/8.7 MISS; pulse, fur, luma, last frame HOLD.
+  Addendum 1 tolerates misses inside |LD - D|: recheck each against its tolerance when writing the message.
+- Next: read RESULT.txt when the chain is done (OFF calls and OFF vs D1474 bytes, gain line, HEAD vs BASE bytes for the
+  8-step HyperFlow and LightX2V clips). Then wait for the Flash port on origin/ltx-rt
+  (`git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`), land branch with
+  the four code commits only, checks, ponytail lane, push, landed note, gap row, sulphur note.
+- VBench of the floor pair still waits: `fasth3-score-bean up` not usable at 01:05 PST (both hosts rc 255).
