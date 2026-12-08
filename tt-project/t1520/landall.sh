@@ -42,6 +42,10 @@ land() {
       git fetch -q origin ltx-rt || return 3
       git rebase -q origin/ltx-rt > "$T/$P.rebase" 2>&1 || { git rebase --abort; say "$P: rebase failed, see $P.rebase"; return 3; }
       [ "$(git log --format=%s origin/ltx-rt..HEAD)" = "minimax_h3: $S" ] || { say "$P: the branch does not hold exactly the one commit"; return 3; }
+      # `ttp push` lands only a head that `ttp checks` passed on, and the rebase makes a new head
+      timeout 2700 ttp checks --target origin/ltx-rt > "$T/$P.checks" 2>&1; rc=$?
+      [ $rc != 124 ] || { say "$P: ttp checks ran out of its 45 min, back to the gate"; sleep 120; continue; }
+      [ $rc = 0 ] || { say "$P: ttp checks did not pass (rc $rc), see $P.checks"; return 2; }
       ttp push --detach > "$T/$P.pushout" 2>&1
       grep -o "$ROOT/tt-project/state/pushes/[^ ]*\.json" "$T/$P.pushout" | head -1 > "$T/$P.marker"
       [ -s "$T/$P.marker" ] || { say "$P: no push marker, see $P.pushout"; return 2; }
