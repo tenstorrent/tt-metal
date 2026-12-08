@@ -132,3 +132,37 @@ stream request (task 1474's rows).
   substantive failure. If so: hand off `failed`, `review_failure` substantive, `metrics.reviewed_head`
   ddc859a8060ce242068819d82414155ab47a401f, one fix follow-up (either the hook goes, or the two stub tests get the
   attribute through a real method; the fix must rerun `ttp checks --target origin/ltx-rt`). No push while the checks fail.
+
+## State at 23:27 PST 12-07 (run 5507; the coordinator's 23:20 PST update is the rule now)
+
+- No `failed` hand-off for the two failing tests: fix task 1456 puts one small test-side commit on top of the land
+  head and reruns the CPU tests, `ttp checks` and the swap job on it; its note `ROWS flash land-head fix` names the
+  new sha. My 22:40 PST verdict on the diff of ddc859a8060c stands.
+- My read of `pipeline_minimax_h3.py:3946` (noted 23:19 PST): the hook is right. `MiniMaxH3Pipeline._timestep_rows`
+  (line 3101) exists on every real pipeline object and returns for the base what `_timestep_inputs` returned before
+  (`timestep.reshape(1,1,-1,1)`, endpoint the same). Only the `SimpleNamespace` stand-in of
+  `models/tt_dit/tests/unit/test_minimax_h3_adaln_precompute.py` (`_fake_pipeline`, line 291) lacks it; it already
+  binds `_timestep_inputs` from the class, so the fix is one more bound line there. Only these 2 tests fail in run
+  5489 (748 passed, 3 skipped).
+- Never push ddc859a8060c (its checks fail), even if GitHub ssh answers first.
+- Wait: `tt-project/t1457/newhead.sh` (branch `ttp/t1456-flash-land` moved off ddc859a8060c and the rows note is in a
+  run's progress file). The coordinator also wakes this task with the new sha.
+
+### On the wake with the new head NEW (standard tier)
+
+1. `git -C tt-project/worktrees/t1456-land log --oneline ddc859a8060c..HEAD` and `git diff ddc859a8060c..HEAD --stat`:
+   expected one commit, a few test lines in test_minimax_h3_adaln_precompute.py. Review only that delta. A change to
+   pipeline code is allowed only if a real pipeline object could reach line 3946 without the hook (it cannot).
+2. Checks on the exact NEW: in `tt-project/worktrees/t1456-land` run `ttp checks --target origin/ltx-rt` (it reuses
+   task 1456's recorded pass and runs nothing; if it starts a run instead, there is no pass: `--detach` and wait).
+3. Task 1456's rows note: state check ok, H1 bit-identical to H0, F2 bit-identical to F1, no failure line in the
+   swap job. A failure line or a failing check: no push, hand off changes needed with the line.
+4. Lean lane on the exact NEW (the size rule reads `$TTP_RUN_DIR/ponytail.json` with that head and verdict pass):
+   one fresh opus subagent with the spec and `git diff origin/ltx-rt...NEW`; run 5489's verdict on ddc859a8060c was
+   pass with two notes (`tt-project/state/runs/5489/ponytail.json`).
+5. `bash tt-project/t1457/gh-ssh.sh`: answers: `ttp push --detach` in `tt-project/worktrees/t1456-land`, wait on its
+   marker. Refused: hand off `waiting` on gh-ssh.sh, wake tier light, next step: copy this run's ponytail.json to the
+   new run dir, `ttp push --detach` there.
+6. After the landing: the `landed:` note, the note to sulphur (draft above; add: the device test case was cut twice
+   while compiling cold, blx04 jobs 777 and 992, no failure line; the land head carries one test-side commit made
+   after the diff verdict), then `done` with the follow-ups named above, once.
