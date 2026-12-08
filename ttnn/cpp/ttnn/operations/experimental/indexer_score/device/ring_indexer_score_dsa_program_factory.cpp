@@ -308,7 +308,7 @@ ProgramDescriptor build_ring_program_descriptor(
         }
     }
     // Block maxima output: the reader's 1.0 reduce scaler, the writer's row-assembly scratch, and the pooled tiles of
-    // one q-row of a unit (KC tiles, each holding one k-tile's 32 row maxima in column 0).
+    // one q-row of a unit (block_max_pooled_tiles(KC), each holding eight k-tiles' 32 row maxima).
     const bool has_block_max = tensors.has_block_max_output();
     // The writer stages 32 rows of KC maxima, each at its destination's offset in a NoC write-alignment word (16 B,
     // the L1 alignment): a row pitch of KC entries plus up to one word of lead, rounded to a word. The writer checks
@@ -322,7 +322,8 @@ ProgramDescriptor build_ring_program_descriptor(
             tt::div_up(tt::constants::TILE_HEIGHT * scratch_pitch, bf16_tile),
             tt::DataFormat::Float16_b,
             bf16_tile);
-        make_cb(cb_block_max_arg, KC, tt::DataFormat::Float16_b, bf16_tile);
+        make_cb(
+            cb_block_max_arg, indexer_ring_schedule::block_max_pooled_tiles(KC), tt::DataFormat::Float16_b, bf16_tile);
         // The core's maxima slice of the query rows its q-group row produces in up to two group phases.
         const uint32_t slice_rows =
             indexer_ring_schedule::block_max_slice_phases(num_groups) * QC * tt::constants::TILE_HEIGHT;

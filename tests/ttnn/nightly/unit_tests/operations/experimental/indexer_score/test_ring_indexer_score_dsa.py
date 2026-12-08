@@ -777,7 +777,8 @@ def test_indexer_score_ring4_fused_window_past_short_prefix(case_id, heads):
 
 @pytest.mark.parametrize("k_dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bf16", "bfp8"])
 @pytest.mark.parametrize("q_chunk_size", [64, 32], ids=["one_group_phase", "two_group_phases"])
-def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size):
+@pytest.mark.parametrize("k_chunk_size", [256, 320], ids=["one_maxima_tile", "two_maxima_tiles"])
+def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size, k_chunk_size):
     """Two dispatches, identical shapes but different chunk_start/kv_len on the SAME device (2nd is a cache
     hit). chunk_start/kv_len and fused-AG semaphore identity are hash-excluded, so
     override_runtime_arguments must re-apply them; if not, the 2nd dispatch reuses the 1st's frozen offset or
@@ -786,7 +787,8 @@ def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size):
 
     Each call also writes the block maxima (block_max_output) into its own poisoned buffer, from a valid length of
     2 * CHUNK_GLOBAL: the first call's (below it) stays untouched, the second's holds the maxima of its returned
-    scores over the valid prefix, and nothing past it. A 32-query chunk gives each core two query groups in turn."""
+    scores over the valid prefix, and nothing past it. A 32-query chunk gives each core two query groups in turn;
+    compute pools 8 k-tiles' maxima per tile, so a 320 k-chunk spans two (the second partly filled)."""
     heads = 16  # the scalar re-patch is head-independent, so one head count suffices (both dtypes kept)
     t_alloc = 4 * CHUNK_GLOBAL  # room for both chunks' causal windows (global block == CHUNK_GLOBAL)
     submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl()
@@ -833,7 +835,7 @@ def test_indexer_score_ring4_fused_program_cache_reuse(k_dtype, q_chunk_size):
                 block_cyclic_chunk_local=QB_SQ,
                 kv_len=kv_len,
                 program_config=ttnn.IndexerScoreProgramConfig(
-                    q_chunk_size=q_chunk_size, k_chunk_size=glx_config(heads).k_chunk_size, head_group_size=0
+                    q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size, head_group_size=0
                 ),
                 block_max_output=block_max,
                 block_max_from_length=2 * CHUNK_GLOBAL,

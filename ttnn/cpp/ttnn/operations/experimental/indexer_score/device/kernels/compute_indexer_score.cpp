@@ -27,6 +27,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
 #include "api/compute/experimental/indexer_mul_custom.h"
+#include "block_maxima_pool.hpp"
 
 // qk subblock height (head rows per DEST pass).
 constexpr uint32_t heads_per_dest_pass = get_compile_time_arg_val(num_common_ct_args);
@@ -408,6 +409,31 @@ inline void row_block_maxima() {
     reduce_block_max_row_uninit(acc_cb);
 }
 
+/** Block maxima of each q-row of a masked unit: k-tile c's 32 row maxima at block_max_datum(c, r) of that row's
+ *  block_max_pooled_tiles push to out_cb. acc stays at the front. */
+template <uint32_t acc_cb, uint32_t scaler_cb, uint32_t out_cb>
+inline void pooled_block_maxima() {
+    constexpr uint32_t out_tiles = indexer_ring_schedule::block_max_pooled_tiles(k_tiles_per_unit);
+    static_assert(out_tiles <= 8, "indexer_score: a q-row's pooled block maxima must fit in half-sync bf16 DEST");
+    CircularBuffer acc(acc_cb);
+    CircularBuffer out(out_cb);
+    acc.wait_front(q_tiles_per_unit * k_tiles_per_unit);
+    indexer_block_maxima::init<k_tiles_per_unit>();
+    for (uint32_t r = 0; r < q_tiles_per_unit; ++r) {
+        out.reserve_back(out_tiles);
+        tile_regs_acquire();
+        indexer_block_maxima::pool<k_tiles_per_unit>(acc_cb, scaler_cb, r * k_tiles_per_unit, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t t = 0; t < out_tiles; ++t) {
+            pack_tile(t, out_cb);
+        }
+        tile_regs_release();
+        out.push_back(out_tiles);
+    }
+    indexer_block_maxima::uninit();
+}
+
 /** Stamp the causal -inf mask onto row r's masked suffix [valid, KC) in place (empty when fully valid).
  *  straddle_* shift the diagonal on the mid-slab boundary chip (0 elsewhere); see causal_diag_tile. */
 inline void stamp_masked_suffix(
@@ -700,7 +726,7 @@ void kernel_main() {
                         if (kv_len_tiles >= block_max_from_tiles) {
                             reconfig_data_format(cb_acc_strip, cb_scaler);
                             pack_reconfig_data_format(cb_block_max);
-                            row_block_maxima<cb_acc_strip, cb_scaler, cb_block_max, 1>();
+                            pooled_block_maxima<cb_acc_strip, cb_scaler, cb_block_max>();
                         }
                     }
                     compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(q_tiles_per_unit);
