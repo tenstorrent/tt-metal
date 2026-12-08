@@ -112,6 +112,7 @@ TEST(Serialize, WritesSequencesAsArrays) {
     expect_json(write_json(std::array<uint32_t, 2>{1, 2}), "[1, 2]");
     expect_json(write_json(std::vector<std::optional<uint32_t>>{1, std::nullopt}), "[1, null]");
     expect_json(write_json(std::vector<std::vector<uint32_t>>{{1}, {}}), "[[1], []]");
+    expect_json(write_json(std::vector<bool>{true, false}), "[true, false]");
 }
 
 // Rule 6: a variant writes the alternative it holds, by the first of 6a to 6d that fits.
@@ -159,6 +160,7 @@ TEST(Serialize, ReadsBackWhatItWrites) {
     expect_reads_back(std::optional<Point>{});
     expect_reads_back(std::vector<std::vector<uint32_t>>{{1}, {}});
     expect_reads_back(std::array<uint32_t, 2>{1, 2});
+    expect_reads_back(std::vector<bool>{true, false});
     expect_reads_back(Holder{Shade::LIGHT});
     expect_reads_back(Holder{Size::LARGE});
     expect_reads_back(Holder{Empty{}});

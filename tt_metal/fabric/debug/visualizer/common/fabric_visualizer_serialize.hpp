@@ -40,7 +40,7 @@
 //   2. An integer, bool, std::string or std::string_view: as it is.
 //   3. An enum: lower_enum_name.
 //   4. std::optional<T>: the value, or null.
-//   5. std::vector<T>, std::array<T, N>: an array.
+//   5. std::vector<T>, std::array<T, N>: an array. A std::vector<bool>'s elements are bools.
 //   6. A variant: the alternative it holds, by the first of these that fits it:
 //      a. an alternative with a Serializer: that serializer (rule 1);
 //      b. an enum: the enumerator's name;
@@ -193,7 +193,14 @@ SerializedJson write_json(const T& value) {
     } else if constexpr (ttsl::is_specialization_v<Value, std::optional>) {
         return value.has_value() ? write_json(*value) : SerializedJson(nullptr);
     } else if constexpr (ttsl::is_specialization_v<Value, std::vector> || is_std_array_v<Value>) {
-        return make_range_elements_json(value, [](const auto& element) { return write_json(element); });
+        return make_range_elements_json(value, [](const auto& element) {
+            // A std::vector<bool>'s element is a proxy for its bit, which no rule covers: write the bool it holds.
+            if constexpr (std::is_same_v<typename Value::value_type, bool>) {
+                return write_json(static_cast<bool>(element));
+            } else {
+                return write_json(element);
+            }
+        });
     } else if constexpr (ttsl::is_specialization_v<Value, std::variant>) {
         return detail::write_variant(value);
     } else if constexpr (ttsl::concepts::Reflectable<Value>) {
