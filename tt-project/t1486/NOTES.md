@@ -131,3 +131,35 @@ setup on the box, send the series note, submit the first job.
   `rm -rf /home/smarton/fasth3/data/t1473`, `ttp machines change close 8110`, size freed. Tell that task 1495's hold file
   /home/smarton/fasth3/data/t1495/hold-yyz2-d35u08 is no longer needed by this task. Box clean-up per ledger 8191 and 8194 when rows are final.
 - Not checked: whether ttnn writes /tmp/ttnn on the box (outside the lane folder) at import.
+
+## Run 5713 (12-08, from 08:41 PST): wrapper fix after tt-buddy's power-cycle report, chain stopped at 4 of 7
+
+Cells done before the stop (jobs.tsv): a1 (q86a1r2), pt, a2 (q86a2r1, broker job 049), pa. Not run: a3, pe, pp.
+
+- tt-buddy note 1117a7ba1ad70f6c: broker job 049 (a2) printed 'own script rc 0' and exited 143; reset, chip 13 lost,
+  power cycle (box up again about 08:17 PST). Cause: run1467.sh's gate rule (3 polls saying no; host load on the box
+  was about 140) sent TERM to the wrapper 2 s after the script had ended, when job1467.sh was back at the default
+  TERM action: death by signal, a subshell left in the job's scope. The broker treats only signal deaths (129..159),
+  kills, time-outs, hangs and unclean preempts as wedge risk (`_is_wedge_risk_exit` in its server.py); a normal exit
+  code (1, 7, 75) gets no reset.
+- Job 012 (12-07 19:30 PST, exit 1 in 0.3 s) is not the lane wrapper: a tray-test landing's open_probe.py under the
+  same account (workspace /mnt/raid/smarton/traytest-land-...).
+- Fix: fasth3-opt 358e9d4faac3 (job1467.sh: a stop signal never ends it by default action, results 0 and 7 and
+  refusals exit 0 to the broker with the lane's code in the rc file, leftovers of the command ended by pid;
+  run1467.sh: no TERM once the rc file exists or the pid is not job1467.sh). On yyz2-d35u08 as
+  /mnt/raid/smarton/fasth3-dev1452/bin/job1467.sh (old copy: bin/job1467.sh.before-1486). yyz2-d26u02 still has the
+  old wrapper.
+- Lane hold: 0bc3731248e6 (run1467.sh refuses every tag but q86proof* with exit 75). TAKE IT OUT once proof job 063
+  (tag q86proof1, tasks/t1486/proof1486.sh, sender log state/runs/5713/devq86proof1.log) shows exit 0 in the broker
+  and no process left; that commit is the one the FIRST note names.
+- My mistake: `touch chain/STOP` while a3's first send ran (q86a3r1, broker job 062): the chain stopped it at 22 s
+  (exit 7, 'clean software exit', no reset). STOP is only for between jobs.
+- Spoiled cells: a2 (its timed runs at host load 138-141, denoise 13.03-13.20 s against a1's 12.56-12.72 s at load
+  23; rows saved in /home/smarton/fasth3/data/t1486/spoiled/fl2va.q86a2r1.jsonl): rerun. a3: resend. a1, pt, pa kept.
+
+Next step, in order: (1) read job 063's record on the box (Exit: 0, no reset line, nothing of ours running);
+(2) take the hold out of tt-project/t1467/run1467.sh, tp-commit; (3) `ttp note --reply 1117a7ba1ad70f6c` and the
+`FIRST:` note; (4) on the box move the three use_case 2 lines out of out/dense/bench/fl2va.jsonl (author1486.sh
+skips a cell with 3 rows on file), remove chain/a2.done and chain/STOP, then
+`ttp detach chain1486 --idle-ok "waits on the yyz2-d35u08 broker" -- bash tt-project/t1486/chain1486.sh`;
+(5) hand off waiting on chain/DONE; the rows wake does rows, the ROWS note, the t1473 removal (change 8110).
