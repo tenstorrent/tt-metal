@@ -1,59 +1,73 @@
-# FastH3 task 1467: Beanfield device lane on yyz2-d35u08 through tt-buddy's broker
+# Task 1467: Beanfield device lane through tt-buddy's broker (state at 20:27 PST 12-07, run 5441)
 
-Follows task 1452 (the direct lane under our own claim; its notes: `tt-project/t1452/NOTES.md`). This task hands the
-claim back, waits for tt-buddy's broker on the box, then proves the lane through that broker with the same twin clip
-and posts the job line. Scripts and notes only: nothing here goes to ltx-rt.
+## Where it stands
+- Step 1 (release): DONE 17:34:46 PST 12-07. Our direct claim on yyz2-d35u08 was handed back (reply note
+  89e97c0c578a2c8f to tt-buddy, note 48f4286c81c09a7c to Quad).
+- Step 2 (broker on): tt-buddy's tt-device-mcp broker is on yyz2-d35u08 since about 18:56 PST 12-07 (tt-buddy's ledger
+  entry 8086; recovery and automatic power cycle armed by tt-buddy, entries 8090/8100/8115: a job the broker has to
+  kill may get a reset from the broker, so every job of ours ends itself inside its budget).
+- Step 3 (twin) and step 4 (ROWS lane note): OPEN. No device job of ours has run through the broker on either box.
+- BLOCKER at 20:19 PST 12-07 and still at 20:26 PST: the ssh access bridge from blx04 to the Beanfield boxes is down.
+  `ss -ltnH` on blx04 shows no loopback forward on 127.0.0.1:2252/2253/2254 (d35u02/d35u08/d26u02); ssh says
+  "connect to host 127.0.0.1 port 2253: Connection refused". The forwards are kept from the user's workstation, not
+  from blx04. Quad's row and tt-buddy's list both read the boxes as not answering, so gate1467.sh says "not yet".
+  Nothing of ours can be checked or started on the boxes until the forwards are back.
 
-## State after run 5375 (2026-12-07 17:40 PST)
+## What is staged (T = /mnt/raid/smarton/fasth3-dev1452 on each box)
+yyz2-d35u08 (ledger entries 7948, 8000 from task 1452; 8146 from this task, ends 2026-12-21):
+- VERIFIED by task 1452: $T/tt-metal-74d30a3909cd (ltx-rt 74d30a3909cd source with blx04's built files), $T/venv,
+  $T/models/minimax-h3 (base parts), ErosMax v1.0 low-step weights and the learned upscaler, $T/cache/{jit,dit}.
+- STARTED at about 20:13 PST by run 5397 (start-d35u08.sh in /home/smarton/fasth3/data/t1467/stage), END NOT SEEN
+  because the route dropped: $T/models/flash/{fl2va_bf16,ref2va_bf16} (HyperFlow Flash from public Hugging Face
+  VideoRebirthAI/hyperflow-h3-flash by curl, no token, sha256 against $T/in/SHA256SUMS.flash; markers
+  $T/DONE-flash-fl2va_bf16 and $T/DONE-flash-ref2va_bf16; log $T/hf-flash.log), and the port's Python tree
+  $T/tree-ddc859a8060c (8 files of branch t1463-land at ddc859a8060c, the head after its 19:56 PST fix, laid over the
+  74d30a3909cd Python tree; built files stay those of 74d30a3909cd; marker $T/DONE-port-ddc859a8060c; log
+  $T/port.log), $T/tasks/t1467/flash.sh, lane scripts in $T/bin (job1467.sh, flash1467.sh, setup1467.sh,
+  drive_flash1467.py).
+- NOT STAGED: the author's tree (pshah/hyperflow-flash at 4bf18ea1f153). setup1467.sh has a mode for its source
+  (`setup1467.sh srca SECS`, from public GitHub into $T/tt-metal-4bf18ea1f153) but it was not run there, and it has
+  no built files of its own on the box. Local copy on blx04: /home/smarton/fasth3/data/t1445/tree-4bf18ea1f153.
+yyz2-d26u02 (ledger entry 8128, ends 2026-12-21):
+- Base lane folder sent 19:46 PST (send1467b of run 5397, exit 0): tree 74d30a3909cd with built files, sfpi, venv,
+  MiniMax-H3 base parts. Flash weights, port tree, markers there: NOT CHECKED after the send.
 
-Step 1, `release`: done.
-- Holders check 17:34 PST 12-07 (read only, shared lock): `holders: none`, 33 chip entries, 8 DONE files, our job lock
-  on the box free. `ttp lock --probe yyz2-d35u08`: free. Last FastH3 device job on the box: clip c1, 16:50-16:56 PST;
-  last fetch 17:04-17:06 PST.
-- Claim released with tt-buddy's own tool, `box-claim yyz2-d35u08 FastH3 --release`, at 17:34:46 PST 12-07
-  ("released yyz2-d35u08 for FastH3"; `box-claim --list` is empty).
-- Reply to tt-buddy's note 596b3066023e2576: our note 89e97c0c578a2c8f. It asks when the broker is on the box, which
-  call to use, whether the broker keeps the chips open between jobs, and whether it reads Quad's box-status row.
-- Note to Quad: 48f4286c81c09a7c (direct jobs ended, later ones come through tt-buddy's broker).
-- Nothing on the box was changed. The folder `/mnt/raid/smarton/fasth3-dev1452` (212 G) stays; ledger entries 7948 and
-  8000 (they end 2026-12-10) stay open.
+## The broker call and the job line
+On the box the job is queued as (run1467.sh does this):
+  cd $T && tt-device-mcp run-bg 'bash $T/bin/job1467.sh own TAG BUDGET t1467/flash.sh NOT_AFTER' -w $T -t BUDGET+30 --preemptable
+From a worker run on blx04 (gate on both owners' files, occupancy, holders check, lock, detached):
+  BOX1467=yyz2-d35u08 bash tt-project/t1467/start1467.sh own TAG 570 t1467/flash.sh
+  (TAG a-z0-9, new for each job; BUDGET 150..570, never more; exit 7 = stopped on its own time, send again with a
+  new tag; another task's script goes under $T/tasks/<its folder>/ and gets T1467_T, T1467_JOB, T1467_JOBDIR,
+  T1467_DEADLINE.)
+The model-free chain for the Flash twin (up to 5 jobs, fetches the clip, prints a TWIN line):
+  CHAIN1467_LAST=<epoch> BOX1467=yyz2-d35u08 ttp detach chain1467 --idle-ok "waits on the box's broker job" -- bash tt-project/t1467/chain1467.sh
+  state: /home/smarton/fasth3/data/t1467/chain/state (done|cap|max|gate|occupancy|holders|failed), chain.log there.
+Environment of the Flash job (flashtask1467.sh = $T/tasks/t1467/flash.sh; B=$T/tt-metal-74d30a3909cd,
+W=$T/tree-ddc859a8060c, O=$T/out):
+  env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$O/home TMPDIR=$T/tmp/job LANG=C.UTF-8
+  LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1
+  HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3
+  MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 MINIMAX_H3_FLASH_PATH=$T/models/flash
+  MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0
+Flash twin plan: label bdev1, plan wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44 (twin of blx04 clip
+mdevb1-ex4s-n243-f6-e-s44, task 1463 job 716). ErosMax twin of the spec: plan ex4fl-10-f4-eu-s44 against
+/home/smarton/fasth3/data/t1452/twin.npz (frame file sha256 01dc79d6e15911a1, latent_sha256 aaceb484c11d1c71).
 
-Step 2, the wait: `bash tt-project/t1467/probe1467.sh` (model-free, read only). It passes once tt-buddy's list
-(`/home/smarton/tt-buddy-work/tt-project/state/free-device-boxes.json`) gives the box `broker` true or `device_route`
-"broker", or once the cap 21:00 PST 12-07 has passed. At 17:37 PST the list said: broker false; Quad's row says no
-(a Quad run.sh process on the box since 17:30 PST).
+## Exact next step (one step per run, capped reads only)
+1. `ss -ltnH | grep '127.0.0.1:2253 '` and `bash tt-project/t1467/gate1467.sh yyz2-d35u08`: both must pass.
+2. One short ssh under `ttp lock --shared yyz2-d35u08 --` (not in minutes ending 7, 8, 9): `df -h /mnt/raid | tail -1;
+   ls $T | grep -E '^(DONE|DL)-'; tail -c 600 $T/hf-flash.log; tail -c 300 $T/port.log`. If a DONE-flash or DONE-port
+   marker is missing: `nohup bash $T/bin/flash1467.sh get fl2va_bf16` / `port` again (CPU only, resumes).
+3. CPU preflight on the box that proves the command starts: `bash -n $T/tasks/t1467/flash.sh; bash $T/bin/job1467.sh
+   holders hpre` and the driver's collect-only (`pytest --collect-only -k test_t1205` in the job's environment).
+4. Start the chain above (CHAIN1467_MAX=1 for the first job), hand off `waiting` on its state file.
+5. The moment one Flash job has run: post `ROWS lane beanfield broker` (call, staged paths, environment line, what is
+   not staged: the author's tree; the commit built there: 74d30a3909cd built files + ddc859a8060c Python).
+6. Later run: twin row against blx04, then yyz2-d26u02.
 
-## Next run
-
-If the probe passed on the cap with no broker: hand back what tt-buddy's records say (its list entry for the box, its
-task 4455, any reply to note 89e97c0c578a2c8f); the coordinator decides about yyz2-d26u02. Start nothing on the box.
-
-If the broker is on (step 3):
-1. Read tt-buddy's reply (the call to use, whether its broker reads Quad's row, whether it holds the chips open).
-   On yyz2-d26u02 the call is `/usr/local/bin/tt-device-mcp run-bg [-w DIR] [-e ENVFILE] [-t S] <command>`, then
-   `status` and `logs`; one job at a time. A job that returns 0 gets no check; a job the broker has to kill gets a
-   device reset from the broker: our job must end by itself well inside `-t` and return 0.
-2. Copy 1452's scripts into this folder under new names (never edit `tt-project/t1452`): gate, start, run, fetch, cmp,
-   final. What must change:
-   - gate: no `claimed_by == "FastH3"`; instead Quad's row yes (unless tt-buddy says the broker reads it) and
-     tt-buddy's list `device_route` "broker" with `device_jobs` true.
-   - job line: the device command goes to the broker on the box, about
-     `tt-device-mcp run-bg -t 600 'bash /mnt/raid/smarton/fasth3-dev1452/bin/job1452e.sh clip TAG 540 PLAN; rc=$?; echo rc=$rc; [ $rc = 7 ] && exit 0; exit $rc'`
-     (exit 7 is job1452e.sh stopping on its own time, no fault). At most 570 s of device work, `-t` at most 600.
-   - `job1452e.sh` on the box (`$T/bin/`) stops with exit 4 when a process holds `/dev/tenstorrent`: if the broker
-     keeps the chips open or masks devices for a job, a copy under a new name in `$T/bin/` needs that look changed
-     (files only under /mnt/raid/smarton). Its `env -i` drops the broker's variables: pass on what the broker sets.
-   - the wait reads the broker's job row (`tt-device-mcp status`), not a file of ours.
-3. `df /mnt/raid` on the box first (670 G free at 17:36 PST by tt-buddy's list). Every call that touches the box:
-   `ttp lock yyz2-d35u08 -- ...` (`--shared` for reads). Make no ssh call in the 2 minutes before tt-buddy's list is
-   written (:00, :10, ...).
-4. Twin clip: plan `ex4fl-10-f4-eu-s44`. The blx04 twin: `/home/smarton/fasth3/data/t1452/twin.npz`, whole frame file
-   sha256 01dc79d6e15911a1, record latent_sha256 aaceb484c11d1c71, 243 frames, 4 forwards, euler. 1452's rows for the
-   direct lane: `/home/smarton/fasth3/data/t1452/final.out`. Compare frames 0, 8, 24, 120, 240, the whole file's
-   sha256 and the record fields, and open the crop pair.
-5. Step 4: post `ROWS lane beanfield broker` (at most 2 parts, each under 1,100 characters): job line, fetch line,
-   the twin's result, the limits, what is staged, what a task copies first. Then hand off done.
-
-Limits that hold throughout: no reset of any kind, no power or setting change, hugepages as they are, files only under
-/mnt/raid/smarton or /home/smarton on the box, never 1200, at most 570 s of device work a job, a chip error means
-stop, leave, tell Quad and tt-buddy. Seconds read on the box are that box's and never set beside blx04 rows.
+## Limits (unchanged)
+Device jobs only through tt-buddy's broker; no reset, no power, clock, voltage or PCIe change; hugepages as they are;
+files only under /mnt/raid/smarton; never 1200; at most 570 s a job (-t at most 600); both status files re-read
+before each job; leave at once when asked; a chip error: stop, leave, tell Quad and tt-buddy, reset nothing;
+seconds read on a Beanfield box are never set beside blx04 rows.

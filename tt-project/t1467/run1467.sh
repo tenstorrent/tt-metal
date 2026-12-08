@@ -1,5 +1,5 @@
 #!/bin/bash
-# FastH3 task 1467: one device job on yyz2-d35u08 through tt-buddy's broker there, sent from blx04.
+# FastH3 task 1467: one device job on a lane box (BOX1467: yyz2-d26u02, the default, or yyz2-d35u08) through tt-buddy's broker there, sent from blx04.
 #   run1467.sh clip|build TAG [BUDGET_S] [PLAN|-]   job1467.sh's twin recipe (PLAN default ex4fl-10-f4-eu-s44)
 #   run1467.sh own TAG [BUDGET_S] SCRIPT            another task's device command, /mnt/raid/smarton/fasth3-dev1452/tasks/SCRIPT
 #   run1467.sh stop TAG                             end that job now: TERM to job1467.sh (the command stops within
@@ -9,7 +9,7 @@
 # every 20 s (none in minutes ending in 7, 8 or 9: tt-buddy's reach check of the Beanfield boxes runs then). It never
 # calls tt-device-mcp kill or reset, and nothing here opens the device.
 # Call it under the exclusive lock (start1467.sh does):
-#   ttp lock yyz2-d35u08 -- timeout -k 10 1110 bash tt-project/t1467/run1467.sh clip c1 480
+#   BOX1467=yyz2-d26u02 ttp lock yyz2-d26u02 -- timeout -k 10 1110 bash tt-project/t1467/run1467.sh clip c1 480
 # A TERM, INT or HUP here is passed on to the job. A TAG is sent once: a second call with it adopts the job.
 # A job that waited in the broker's queue longer than RUN1467_QUEUE_S (60..300, default 300) does not start (rc 75).
 # Exit: the job's own code (job1467.sh's header); 96 not sent (3 tries) or no job id; 97 no result read within
@@ -21,7 +21,8 @@ case "$TAG" in ''|*[!a-z0-9]*) echo "tag: a-z and 0-9 only"; exit 2 ;; esac
 case "$BUDGET" in ''|*[!0-9]*) echo "budget: a number"; exit 2 ;; esac
 case "$QW" in ''|*[!0-9]*) echo "RUN1467_QUEUE_S: a number"; exit 2 ;; esac
 case "$ARG" in ''|/*|*..*|*[!A-Za-z0-9_./,-]*) echo "plan or script: letters, digits, _ . / , - (no .., no leading /)"; exit 2 ;; esac
-BOX=yyz2-d35u08; T=/mnt/raid/smarton/fasth3-dev1452; D=$T/jobs/_run/$TAG
+BOX=${BOX1467:-yyz2-d26u02}; case $BOX in yyz2-d26u02|yyz2-d35u08) ;; *) echo "BOX1467: yyz2-d26u02 or yyz2-d35u08"; exit 2 ;; esac
+T=/mnt/raid/smarton/fasth3-dev1452; D=$T/jobs/_run/$TAG
 rsh() { timeout 45 tt-project/harness/bin/ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "$1" < /dev/null; }
 quiet() { case $(date +%M) in ?7|?8|?9) return 0 ;; esac; return 1; }
 stop() { rsh "p=\$(cat $D/jobpid 2> /dev/null); if [ -n \"\$p\" ]; then kill -TERM \$p && echo \"run1467: TERM sent to job pid \$p\"; else touch $D/cancel && echo 'run1467: the job has not started: cancel file written'; fi"; }
@@ -45,11 +46,12 @@ echo "run1467: $MODE $TAG (-t $TO, start limit $QW s) $(echo $out | cut -c1-200)
 ID=$(echo "$out" | sed -n 's/^id //p' | head -n 1 | tr -dc 0-9)
 [ -n "$ID" ] || { echo "run1467: no broker job id (read $D/submit on the box; send it again with a new tag)"; exit 96; }
 trap 'echo "run1467: stop asked"; stop' TERM INT HUP
-t0=$(date +%s); rc=; gone=0
+t0=$(date +%s); rc=; gone=0; no=0
 while :; do
   sleep 20 &
   wait $!
   [ $(($(date +%s) - t0)) -gt $((QW + BUDGET + 100)) ] && break
+  if bash tt-project/t1467/gate1467.sh $BOX > /dev/null 2>&1; then no=0; else no=$((no + 1)); [ $no -ne 3 ] || { echo "run1467: an owner's file says no for a minute: the job is asked to stop"; stop; }; fi
   quiet && continue
   r=$(rsh "cat $D/rc 2> /dev/null; echo; tt-device-mcp status -j $ID 2>&1 | grep -E '^(Status|Exit):'" 2> /dev/null) || continue
   c=$(echo "$r" | head -n 1 | tr -cd '0-9' | head -c 3)

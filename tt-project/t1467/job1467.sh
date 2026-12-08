@@ -34,7 +34,7 @@ case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only";
 case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
 case $NA in ''|*[!0-9]*) echo "not-after: a second of the epoch, or 0"; exit 2 ;; esac
-case $(hostname -s) in bh-glx-803-d35u08) ;; *) echo "this is $(hostname -s), not yyz2-d35u08"; exit 2 ;; esac
+case $(hostname -s) in bh-glx-803-d35u08) CPUL=16-31,48-63 ;; bh-glx-803-d26u02) CPUL=0,3-5,32,35-47 ;; *) echo "this is $(hostname -s), not a lane box"; exit 2 ;; esac
 
 holders() {  # read only: who has a chip open. Same account: by open file, or a chip tool as the command itself
   # (Quad's CPU-only suite shards carry the tools' names inside long bash -c texts: they hold no chip).
@@ -97,7 +97,7 @@ if [ $MODE = own ]; then
   say "own job $JOB: budget $BUDGET s, script tasks/$ARG, chips $(ls /dev/tenstorrent | wc -l)"
   cd $J || exit 3
   env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=$O/home TMPDIR=$T/tmp/job LANG=C.UTF-8 T1467_T=$T T1467_JOB=$JOB \
-    T1467_JOBDIR=$J T1467_DEADLINE=$((START + BUDGET - 60)) taskset -c 16-31,48-63 \
+    T1467_JOBDIR=$J T1467_DEADLINE=$((START + BUDGET - 60)) taskset -c $CPUL \
     timeout --preserve-status -s TERM -k 25 $((left - 35)) bash $T/tasks/$ARG > $J/run.log 2>&1 9>&- &
 else
   ENVV=(PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$O/home TMPDIR=$T/tmp/job LANG=C.UTF-8
@@ -120,7 +120,7 @@ else
   rm -f $R/stopped $R/done $R/build-stopped $R/build-loaded
   # an earlier job's clip error would count as "nothing missing" in the driver: it moves to that job's folder
   for f in $R/*.error; do [ -e "$f" ] && mv "$f" "$J/$(basename "$f").before"; done
-  env -i "${ENVV[@]}" T1422_ROOT=$R T1422_DEADLINE=$((START + BUDGET - 60)) taskset -c 16-31,48-63 \
+  env -i "${ENVV[@]}" T1422_ROOT=$R T1422_DEADLINE=$((START + BUDGET - 60)) taskset -c $CPUL \
     timeout --preserve-status -s TERM -k 25 $((left - 35)) $PY -sv --timeout=$((left - 12)) "$DRV" -k test_t1422 > $J/run.log 2>&1 9>&- &
 fi
 CPID=$!
