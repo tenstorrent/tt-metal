@@ -127,3 +127,9 @@ Next (the follow-up task, after A is on ltx-rt):
    ff0107c6dbff; left: the ladder test's flag "1" rows for base and Turbo, `test_flash_minimax_h3.py:416-417`).
 4. Hand off; the review lands it. Then `ttp note "landed: ..."`, `ttp obligation receipt o569`.
 5. Clean up: `/home/smarton/fasth3/data/t1489/tree-ff0107c6dbff`, worktrees wt-cuts and wt-notes.
+
+Update 12:05 EST 12-08: origin/ltx-rt moved to f2edeb8e48a6 (chroma trims; touches `pipeline_minimax_h3.py`, not the Flash
+files). A stays 70d44a336312 (the push rebases it). B must be rebased after A lands, so a job on ff0107c6dbff is no
+exact-head proof: chain c4 stopped (`ttp detach --stop chain1489f`), nothing was ever submitted by it. The task branch
+now is A alone; the `-land` branch name is gone (same commit). `run1489.sh`'s default test key is `4x8` (matches the id
+before and after B).
