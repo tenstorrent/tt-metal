@@ -59,6 +59,9 @@ flashlv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 T1474_LAD
 flashbv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_VSA=0.9 ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
+# A VSA build loads the '_vsa' transformer leaf (the plain leaf plus zero gate weights, made on CPU by mkvsa1474.py).
+# It lives in this task's folder beside links to the other leaves, so nothing is written into task 1444's cache.
+[ -z "${T1474_VSA:-}" ] || export TT_DIT_CACHE_DIR=$Q/dit_cache
 unset T1205_FIRST  # every job builds Flash
 DRIVER=$P/t1474/drive_flash1474.py
 export T1205_ADAPTER=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
@@ -68,9 +71,10 @@ DIG=$(cat $F/config.json $F/diffusion_pytorch_model.safetensors.index.json | sha
 LEAF=$E/transformer_resident_adaln_flash_fl2va_bf16_$DIG/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 HLEAF=$E/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162
+VLEAF=; [ -z "${T1474_VSA:-}" ] || VLEAF=$E/transformer_resident_adaln_flash_fl2va_bf16_${DIG}_vsa/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 O=$Q/out/$LABEL
 export T1205_ROOT=$O T1205_LABEL=$LABEL T1205_CASES=$Q/cases.json T1205_FRAME=$R/frames/ex4-first.png T1205_END=$R/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT=$OPT
-for f in $T1205_ADAPTER $LEAF $HLEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/text_encoder \
+for f in $T1205_ADAPTER $LEAF $VLEAF $HLEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/text_encoder \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
   $E/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32 $ENC \
   $T1205_CASES $T1205_FRAME $T1205_END $TT_METAL_CACHE $Q/jit.copied; do
