@@ -333,6 +333,7 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 262538 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | CANCELLED exit=0:0 (cancelled by us: task 1442 ended no row waits for it) | t1442 scoring 12 clips |
 | 262544 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1445 scoring 18 clips |
 | 262746 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1446 scoring 10 clips |
-| 262870 | bh-glx-110-a09u20 | bh_110a_sc16 | device | never started | - | PENDING exit=0:0 | t1451 pre-check of bh-glx-110-a09u20, seconds, no device use: free hugepages, memory, chip count |
+| 262870 | bh-glx-110-a09u20 | bh_110a_sc16 | device | 12-07 17:12:02 PST | 12-07 17:12:09 PST | FAILED rc=33 | t1451 pre-check of bh-glx-110-a09u20, seconds, no device use: free hugepages, memory, chip count |
 | 262934 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1445 scoring 7 clips |
 | 263043 | bh-glx-120-b05u08 | bh_wan_machines | device | 12-07 16:50:41 PST | 12-07 16:50:42 PST | FAILED rc=30 | t1451 pre-check of bh-glx-120-b05u08, seconds, no device use: free hugepages, memory, chip count |
+| 263077 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1464 scoring 3 clips |
