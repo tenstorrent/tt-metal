@@ -3,7 +3,7 @@
 
 """CLI: re-measure resplit vs local vs local_alias on your own shard spec.
 
-    python -m ttnn.operations.examples.resident_shard_locality \\
+    python -m ttnn.operations.examples.shard_spec_work_split \\
         [--memory-layout height|block] [--cores grid|N|ROWS,COLS] [--shard-rows S --shard-width W]
         [--dtype bf16|fp32]
         [--suite all|base|wide]
@@ -13,7 +13,7 @@
 --memory-layout picks the TensorMemoryLayout of the custom shard: height = HEIGHT_SHARDED, block =
 BLOCK_SHARDED. Without --shard-rows/--shard-width it runs the predefined sweep (--suite: all, the
 original cases only, or only the wide-row / partial-width cases). The flags become env overrides for
-the device-perf test (a measurement sweep, opt-in: the CLI sets RSL_SWEEPS=1), which runs through
+the device-perf test (a measurement sweep, opt-in: the CLI sets SSWS_SWEEPS=1), which runs through
 scripts/run_safe_pytest.sh (device lock, in-process profiler, post-run reset). The report is printed;
 it is written to a file only with --report PATH. Run from the repo root with python_env active.
 """
@@ -26,8 +26,7 @@ import sys
 from .program_descriptor_with_inline_kernels import MEMORY_LAYOUTS, VARIANTS
 
 _TEST = (
-    "tests/ttnn/unit_tests/operations/examples/test_resident_shard_locality.py"
-    "::test_resident_shard_locality_device_perf"
+    "tests/ttnn/unit_tests/operations/examples/test_shard_spec_work_split.py" "::test_shard_spec_work_split_device_perf"
 )
 
 
@@ -39,7 +38,7 @@ def _positive(value):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="python -m ttnn.operations.examples.resident_shard_locality")
+    ap = argparse.ArgumentParser(prog="python -m ttnn.operations.examples.shard_spec_work_split")
     ap.add_argument("--variant", nargs="+", choices=("all",) + VARIANTS, default=["all"], help="default: all")
     ap.add_argument("--trials", type=_positive, default=1, help="measured passes (median); default 1")
     ap.add_argument(
@@ -71,24 +70,24 @@ def main():
     variants = VARIANTS if "all" in args.variant else tuple(dict.fromkeys(args.variant))
     env = dict(
         os.environ,
-        RSL_VARIANTS=",".join(variants),
-        RSL_TRIALS=str(args.trials),
-        RSL_KERNEL_ITERS=str(args.kernel_iters),
-        RSL_SWAP_NOCS="1" if args.swap_nocs else "0",
-        RSL_SUITE=args.suite,
-        RSL_SWEEPS="1",  # the device-perf test is a measurement sweep, skipped unless enabled
+        SSWS_VARIANTS=",".join(variants),
+        SSWS_TRIALS=str(args.trials),
+        SSWS_KERNEL_ITERS=str(args.kernel_iters),
+        SSWS_SWAP_NOCS="1" if args.swap_nocs else "0",
+        SSWS_SUITE=args.suite,
+        SSWS_SWEEPS="1",  # the device-perf test is a measurement sweep, skipped unless enabled
     )
-    for key in ("RSL_MEMORY_LAYOUT", "RSL_CORES", "RSL_SHARD_ROWS", "RSL_SHARD_WIDTH", "RSL_DTYPE", "RSL_REPORT"):
+    for key in ("SSWS_MEMORY_LAYOUT", "SSWS_CORES", "SSWS_SHARD_ROWS", "SSWS_SHARD_WIDTH", "SSWS_DTYPE", "SSWS_REPORT"):
         env.pop(key, None)
     if args.shard_rows is not None:
         env.update(
-            RSL_MEMORY_LAYOUT=args.memory_layout,
-            RSL_CORES=args.cores,
-            RSL_SHARD_ROWS=str(args.shard_rows),
-            RSL_SHARD_WIDTH=str(args.shard_width),
-            RSL_DTYPE=args.dtype,
+            SSWS_MEMORY_LAYOUT=args.memory_layout,
+            SSWS_CORES=args.cores,
+            SSWS_SHARD_ROWS=str(args.shard_rows),
+            SSWS_SHARD_WIDTH=str(args.shard_width),
+            SSWS_DTYPE=args.dtype,
         )
-    env["RSL_REPORT"] = args.report or ""  # empty: print only
+    env["SSWS_REPORT"] = args.report or ""  # empty: print only
     cmd = ["scripts/run_safe_pytest.sh", "--run-all", _TEST]
     shard = (
         f"[{args.shard_rows}, {args.shard_width}] {args.dtype} {args.memory_layout} Tensix cores={args.cores}"
@@ -96,7 +95,7 @@ def main():
         else f"sweep ({args.suite})"
     )
     print(
-        f"[resident_shard_locality] {shard} variants={','.join(variants)} trials={args.trials} "
+        f"[shard_spec_work_split] {shard} variants={','.join(variants)} trials={args.trials} "
         f"kernel-iters={args.kernel_iters} swap-nocs={args.swap_nocs}"
     )
     return subprocess.call(cmd, env=env)

@@ -3,25 +3,25 @@
 
 """Data already resident in L1: split the work by the shard spec (`local`) or ignore it (`resplit`).
 
-See ttnn/ttnn/operations/examples/resident_shard_locality/README.md.
+See ttnn/ttnn/operations/examples/shard_spec_work_split/README.md.
 
     # every variant on every case is a bit-exact copy of its input
     scripts/run_safe_pytest.sh --run-all \\
-        tests/ttnn/unit_tests/operations/examples/test_resident_shard_locality.py::test_resident_shard_locality_correctness
+        tests/ttnn/unit_tests/operations/examples/test_shard_spec_work_split.py::test_shard_spec_work_split_correctness
 
     # predefined sweep (device kernel duration per variant x case): a measurement sweep, skipped unless
-    # RSL_SWEEPS=1 (or EXAMPLES_SWEEPS=1); printed, and written to a file only when RSL_REPORT names one
-    RSL_SWEEPS=1 RSL_REPORT=ttnn/ttnn/operations/examples/resident_shard_locality/report.md \\
+    # SSWS_SWEEPS=1 (or EXAMPLES_SWEEPS=1); printed, and written to a file only when SSWS_REPORT names one
+    SSWS_SWEEPS=1 SSWS_REPORT=ttnn/ttnn/operations/examples/shard_spec_work_split/report.md \\
         scripts/run_safe_pytest.sh --run-all \\
-        tests/ttnn/unit_tests/operations/examples/test_resident_shard_locality.py::test_resident_shard_locality_device_perf
+        tests/ttnn/unit_tests/operations/examples/test_shard_spec_work_split.py::test_shard_spec_work_split_device_perf
 
-    # only the wide-row / partial-width cases (RSL_SUITE=base: only the original cases), printed
-    RSL_SWEEPS=1 RSL_SUITE=wide scripts/run_safe_pytest.sh --run-all \\
-        tests/ttnn/unit_tests/operations/examples/test_resident_shard_locality.py::test_resident_shard_locality_device_perf
+    # only the wide-row / partial-width cases (SSWS_SUITE=base: only the original cases), printed
+    SSWS_SWEEPS=1 SSWS_SUITE=wide scripts/run_safe_pytest.sh --run-all \\
+        tests/ttnn/unit_tests/operations/examples/test_shard_spec_work_split.py::test_shard_spec_work_split_device_perf
 
     # helps / does-not-help boundaries (asserted on Blackhole, logged elsewhere)
     scripts/run_safe_pytest.sh --run-all \\
-        tests/ttnn/unit_tests/operations/examples/test_resident_shard_locality.py::test_resident_shard_locality_regimes
+        tests/ttnn/unit_tests/operations/examples/test_shard_spec_work_split.py::test_shard_spec_work_split_regimes
 """
 
 import os
@@ -51,14 +51,14 @@ from tests.ttnn.unit_tests.operations.examples.perf_test_utils import (
     require_grid,
     sweep_gate,
 )
-from ttnn.operations.examples.resident_shard_locality import (
+from ttnn.operations.examples.shard_spec_work_split import (
     VARIANTS,
     alias_eligible,
-    resident_shard_copy,
+    sharded_row_major_copy,
     sharded_memory_config,
     tensor_shape,
 )
-from ttnn.operations.examples.resident_shard_locality.program_descriptor_with_inline_kernels import (
+from ttnn.operations.examples.shard_spec_work_split.program_descriptor_with_inline_kernels import (
     chunk_plan,
     elem_bytes,
     local_l1_bytes,
@@ -122,15 +122,15 @@ def _case(case):
 
 
 def _custom_case():
-    """CLI override (RSL_MEMORY_LAYOUT / RSL_CORES / RSL_SHARD_ROWS / RSL_SHARD_WIDTH), else None."""
-    if "RSL_SHARD_ROWS" not in os.environ:
+    """CLI override (SSWS_MEMORY_LAYOUT / SSWS_CORES / SSWS_SHARD_ROWS / SSWS_SHARD_WIDTH), else None."""
+    if "SSWS_SHARD_ROWS" not in os.environ:
         return None
-    memory_layout = os.environ.get("RSL_MEMORY_LAYOUT", "height")
-    cores = os.environ.get("RSL_CORES", "grid")
+    memory_layout = os.environ.get("SSWS_MEMORY_LAYOUT", "height")
+    cores = os.environ.get("SSWS_CORES", "grid")
     if cores != "grid":
         cores = tuple(int(c) for c in cores.split(",")) if memory_layout == "block" else int(cores)
-    rows, width = int(os.environ["RSL_SHARD_ROWS"]), int(os.environ["RSL_SHARD_WIDTH"])
-    dtype = os.environ.get("RSL_DTYPE", "bf16")
+    rows, width = int(os.environ["SSWS_SHARD_ROWS"]), int(os.environ["SSWS_SHARD_WIDTH"])
+    dtype = os.environ.get("SSWS_DTYPE", "bf16")
     return (
         f"{memory_layout[0]}{rows}x{width}{'' if dtype == 'bf16' else dtype}",
         memory_layout,
@@ -195,7 +195,9 @@ def _variants_for(shard_rows, shard_width, selected=VARIANTS):
 
 
 def _check(tt_input, torch_input, variant, kernel_iters=1, swap_nocs=False):
-    out = ttnn.to_torch(resident_shard_copy(tt_input, variant=variant, kernel_iters=kernel_iters, swap_nocs=swap_nocs))
+    out = ttnn.to_torch(
+        sharded_row_major_copy(tt_input, variant=variant, kernel_iters=kernel_iters, swap_nocs=swap_nocs)
+    )
     assert torch.equal(out, torch_input), (
         f"{variant}: output differs from input "
         f"({(out != torch_input).sum().item()} of {out.numel()} elements wrong)"
@@ -222,7 +224,7 @@ _CORRECTNESS_CASES = _DEFAULT_CASES + [c for c in _WIDE_CASES if c[0] not in {d[
 
 
 @pytest.mark.parametrize("case", _CORRECTNESS_CASES, ids=[c[0] for c in _CORRECTNESS_CASES])
-def test_resident_shard_locality_correctness(device, case):
+def test_shard_spec_work_split_correctness(device, case):
     """Every variant is a bit-exact copy (tilize -> untilize); _FULL_CHECK_IDS also with kernel_iters=2
     and with the reader / writer NoCs swapped."""
     case_id, memory_layout, cores, shard_rows, shard_width, dtype = _case(case)
@@ -237,26 +239,26 @@ def test_resident_shard_locality_correctness(device, case):
 
 
 # ---------------------------------------------------------------------------------------
-# Measurement sweep (opt-in) -> printed report, written to RSL_REPORT when set
+# Measurement sweep (opt-in) -> printed report, written to SSWS_REPORT when set
 # ---------------------------------------------------------------------------------------
 
 
-@sweep_gate("RSL_SWEEPS")
-def test_resident_shard_locality_device_perf(device):
+@sweep_gate("SSWS_SWEEPS")
+def test_shard_spec_work_split_device_perf(device):
     """Correctness-gate every variant, then measure device kernel duration; perf never fails a test.
 
-    A measurement sweep: skipped unless RSL_SWEEPS=1 (the CLI sets it) or EXAMPLES_SWEEPS=1. The report
-    is logged; it is written to a file only when RSL_REPORT is a non-empty path. Cases whose fixed
+    A measurement sweep: skipped unless SSWS_SWEEPS=1 (the CLI sets it) or EXAMPLES_SWEEPS=1. The report
+    is logged; it is written to a file only when SSWS_REPORT is a non-empty path. Cases whose fixed
     Tensix-core count or shard grid does not fit this compute grid are skipped and listed in the report."""
     custom = _custom_case()
-    suite = os.environ.get("RSL_SUITE", "all")
+    suite = os.environ.get("SSWS_SUITE", "all")
     wide_only = [c for c in _WIDE_CASES if c[0] not in {d[0] for d in _DEFAULT_CASES}]
     suites = {"all": _DEFAULT_CASES + wide_only, "base": _DEFAULT_CASES, "wide": _WIDE_CASES}
     cases = [_case(c) for c in ([custom] if custom else suites[suite])]
-    selected = tuple(os.environ.get("RSL_VARIANTS", ",".join(VARIANTS)).split(","))
-    trials = int(os.environ.get("RSL_TRIALS", "1"))
-    kernel_iters = int(os.environ.get("RSL_KERNEL_ITERS", "1"))
-    swap_nocs = os.environ.get("RSL_SWAP_NOCS", "0") == "1"
+    selected = tuple(os.environ.get("SSWS_VARIANTS", ",".join(VARIANTS)).split(","))
+    trials = int(os.environ.get("SSWS_TRIALS", "1"))
+    kernel_iters = int(os.environ.get("SSWS_KERNEL_ITERS", "1"))
+    swap_nocs = os.environ.get("SSWS_SWAP_NOCS", "0") == "1"
 
     rows_out, skipped = [], []
     for case_id, memory_layout, cores, shard_rows, shard_width, dtype in cases:
@@ -269,7 +271,7 @@ def test_resident_shard_locality_device_perf(device):
         for variant in variants:
             _check(tt_input, torch_input, variant, kernel_iters, swap_nocs)
         runners = {
-            v: (lambda v=v: resident_shard_copy(tt_input, variant=v, kernel_iters=kernel_iters, swap_nocs=swap_nocs))
+            v: (lambda v=v: sharded_row_major_copy(tt_input, variant=v, kernel_iters=kernel_iters, swap_nocs=swap_nocs))
             for v in variants
         }
         samples = interleaved_ns(device, runners, trials=trials, warmup=1, per_launch_divisor=kernel_iters)
@@ -289,7 +291,7 @@ def test_resident_shard_locality_device_perf(device):
         f"NoCs: reader {'NoC1' if swap_nocs else 'NoC0'} / writer {'NoC0' if swap_nocs else 'NoC1'}"
     )
     lines = [
-        "# resident_shard_locality — resplit vs local vs local_alias",
+        "# shard_spec_work_split — resplit vs local vs local_alias",
         "",
         header,
         "",
@@ -329,7 +331,7 @@ def test_resident_shard_locality_device_perf(device):
         lines += _mechanism_table(device)
     report = "\n".join(lines) + "\n"
     logger.info("\n" + report)
-    path = os.environ.get("RSL_REPORT", "")
+    path = os.environ.get("SSWS_REPORT", "")
     if path:
         Path(path).write_text(report)
         logger.info(f"report written to {path}")
@@ -385,9 +387,9 @@ def _mechanism_table(device):
     for n in (c for c in _MECHANISM_CORES if c <= x * y):
         tt_input, torch_input = _make_input(device, "height", n, 72, 544)
         runners = {
-            "resplit": lambda: resident_shard_copy(tt_input, variant="resplit"),
-            "swapped": lambda: resident_shard_copy(tt_input, variant="resplit", swap_nocs=True),
-            "local": lambda: resident_shard_copy(tt_input, variant="local"),
+            "resplit": lambda: sharded_row_major_copy(tt_input, variant="resplit"),
+            "swapped": lambda: sharded_row_major_copy(tt_input, variant="resplit", swap_nocs=True),
+            "local": lambda: sharded_row_major_copy(tt_input, variant="local"),
         }
         _check(tt_input, torch_input, "resplit", swap_nocs=True)
         med = {k: statistics.median(v) for k, v in interleaved_ns(device, runners, trials=3, warmup=1).items()}
@@ -545,7 +547,7 @@ _REGIMES = [
 
 
 @pytest.mark.parametrize("regime", _REGIMES, ids=[r[0] for r in _REGIMES])
-def test_resident_shard_locality_regimes(device, regime):
+def test_shard_spec_work_split_regimes(device, regime):
     """Interleaved A/B of baseline vs lever, both correctness-checked first; verdict from `check_regime`."""
     rid, memory_layout, cores, shard_rows, shard_width, dtype, baseline, lever, kind, measured = regime
     _require_fits(device, memory_layout, cores, what=rid)
@@ -553,7 +555,7 @@ def test_resident_shard_locality_regimes(device, regime):
     tt_input, torch_input = _make_input(device, memory_layout, cores, shard_rows, shard_width, dtype=dtype)
     for variant in (baseline, lever):
         _check(tt_input, torch_input, variant)
-    runners = {v: (lambda v=v: resident_shard_copy(tt_input, variant=v)) for v in (baseline, lever)}
+    runners = {v: (lambda v=v: sharded_row_major_copy(tt_input, variant=v)) for v in (baseline, lever)}
 
     def measure():
         samples = interleaved_ns(device, runners, trials=_REGIME_TRIALS)
