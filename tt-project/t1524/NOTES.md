@@ -39,3 +39,22 @@ where a faithful copy would itself read -1.9 to -1.2). What differs between thei
 - their -13 to -16 (HyperFlow rf2v, frames 8 to 120) and -36 (LightX2V rf2v, frame 24 on) are over every pixel, moving
   ones too; on still pixels HyperFlow rf2v reads -10.6 to -12.3 and the LightX2V clip has 1% still pixels (scene moves).
 - Their clips come from serving's references branch, which ships the raw device decode (no luma match, no frame-0 pin).
+
+## Step 2 plan and facts gathered (2026-12-08 11:27 EST; no device job submitted yet)
+
+- Sulphur's adapters (their `ltx_server/h3.py`, read only): LightX2V with references = `minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16`
+  on `transformer_ref`, video shift 12, audio 3; HyperFlow with references = `minimax_h3_hyperflow_8step_v1.0`, 8 forwards,
+  12 / 3, on `transformer_ref` (mode h3-hyperflow-r2v, DiT sharded with MINIMAX_H3_DIT_FSDP=1).
+- In the tree (origin/ltx-rt) frame 0 is never the anchor's latent: with first + last (fl2va) the keyframes are extra
+  condition rows, with references (`_call_ref2va`) anchored references are extra rows too; frame 0 is the model's
+  prediction in both. No luma correction after the decode exists in the tree.
+- Records for the split: task 1472 (ErosMax first + last, stored levels): export 0, keyframe encode 0, device decode
+  -0.20, authors' VAE round trip of the still -0.85, model's latents -4.7 to -5.1. Base H3 start frame only: -1.4 to -2.5
+  stored at frame 0 (t1494, t1224).
+- Drivers to copy: `tt-project/t1124/drive_t1124.py` (fl2va, hooks at :338-371), `tt-project/t1306/drive_t1306.py`
+  (ref2va, build :735, references :866, same noise :798), run1306.sh, chain1306b.sh, selftest1306.py.
+- Jobs planned (blx04 broker, each at most 600 s, one in line at a time): 1 LightX2V first + last without a reference;
+  2 LightX2V with a reference + first + last anchors; 3 HyperFlow with a reference. Per arm: anchor latent after encode,
+  final rows before decode, raw device frames, export.
+- Exact next step: write drive_t1524.py / run1524.sh / blx04-submit.sh / chain1524.sh, CPU start proof, device-lint,
+  launch with `ttp detach chain1524 --idle-ok "waits on the blx04 broker"`.
