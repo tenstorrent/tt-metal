@@ -85,6 +85,43 @@ ROUND_LOG = (
 TRACE_WARMUP_ROUNDS = 6  # the stage traces and the commit trace capture during the first rounds (round 0 eager)
 
 
+def bucket_warmup_lens(context):
+    """D-343: with ``QWEN4_PF_WIDTH_BUCKETS`` every SP4 chunk runs at a bucket width, so the lane-0 warmup is one prompt per bucket (n = the width) plus the shapes the S1 audit F4 asked for: a full chunk followed by a
+    chunk at the smallest bucket, and the longest prompt (context - 2; it pads to the widest width a prompt of this context uses).  Returns (lane 0 lengths, pair-lane lengths) or None when the lever is off.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver
+
+    allb = driver.width_buckets()
+    if not allb:
+        return None
+    full = max(
+        w for w in allb if w <= 4096
+    )  # the full-chunk width plan_chunks uses (the widest bucket <= the 4096 chunk)
+    top = next(
+        (w for w in allb if w >= context - 1), allb[-1]
+    )  # the widest width one chunk of a prompt of this context pads to
+    lens = {w for w in allb if w <= context - 2} | {context - 2}
+    if full + allb[0] <= context - 2:
+        lens.add(full + allb[0])
+    return tuple(sorted(lens)), tuple(sorted({allb[0], min(top, full)}))
+
+
+def check_width_buckets(max_model_len):
+    """Boot check (``initialize_vllm_model``): with the buckets on, EVERY admissible prompt (1 .. max_model_len - 1 tokens) must plan inside its slot, else a request would die with PromptTooLong at runtime."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver
+
+    if not driver.width_buckets():
+        return
+    slot_rows = int(max_model_len) + driver.DECODE_WINDOW
+    for n in range(1, int(max_model_len)):
+        try:
+            driver.plan_chunks(n, 4096, slot_rows)
+        except ValueError as e:
+            raise ValueError(
+                f"QWEN4_PF_WIDTH_BUCKETS={sorted(driver.width_buckets())} does not fit max_model_len {max_model_len}: a prompt of {n} tokens: {e}"
+            ) from e
+
+
 class Qwen4RequestError(VLLMValidationError, ValueError):
     """A request this server cannot serve (HTTP 4xx), raised before any device state changes."""
 
@@ -170,6 +207,7 @@ class Qwen4MTPForCausalLM:
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers
 
         levers.check_levers(max_batch_size)  # D-330 5: a stale catalog fails the boot
+        check_width_buckets(max_seq_len)  # D-343: every prompt length must plan inside its slot at the bucket widths
         return cls._build(hf_config, mesh_device, max_batch_size, max_seq_len)
 
     @staticmethod
@@ -259,9 +297,14 @@ class Qwen4MTPForCausalLM:
             if WARMUP_PARTNERS
             else ()
         )
-        plan = [(0, lens0), (pair, WARMUP_LENS_PAIR)] + [
-            (ln, WARMUP_LENS_LANE) for ln in range(self.B) if ln not in (0, pair)
-        ]
+        lens_pair, bw = WARMUP_LENS_PAIR, bucket_warmup_lens(self.context)
+        if (
+            bw is not None and os.environ.get("QWEN4_SERVER_WARMUP_LENS") is None
+        ):  # D-343: exactly the bucket widths (the lens env keeps the last word)
+            lens0 = bw[0]
+            if os.environ.get("QWEN4_SERVER_WARMUP_LENS_PAIR") is None:
+                lens_pair = bw[1]
+        plan = [(0, lens0), (pair, lens_pair)] + [(ln, WARMUP_LENS_LANE) for ln in range(self.B) if ln not in (0, pair)]
         for (
             lane,
             lens,
@@ -295,7 +338,7 @@ class Qwen4MTPForCausalLM:
             done,
             len(lens0),
             pair,
-            len(WARMUP_LENS_PAIR),
+            len(lens_pair),
             self.B - len({0, pair}),
             len(WARMUP_LENS_LANE),
             time.perf_counter() - t0,

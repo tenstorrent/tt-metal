@@ -585,3 +585,93 @@ def test_model_options_are_the_demos_sp4_v2_ring_options():
         assert (
             not o.device_feed and not o.early_positions
         )  # MtpV2Model raises when either is on (the reason best() cannot be used)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# D-343: SP4 chunk widths are bucketed (QWEN4_PF_WIDTH_BUCKETS); the warmup builds exactly the bucket widths before the first capture
+BUCKET_ENV = "128,256,512,1024,2048,4096"
+
+
+def test_warmup_lens_follow_the_bucket_list(monkeypatch):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
+    for k in ("QWEN4_SERVER_WARMUP_LENS", "QWEN4_SERVER_WARMUP_LENS_PAIR"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(
+        ad, "WARMUP_LENS", (128, 256, 384)
+    )  # the module default must be ignored when the buckets are on
+    a, model, drv, _ = make(4)
+    a.warmup_model_prefill()
+    by_lane = {}
+    for _, lane, n in drv.log:
+        by_lane.setdefault(lane, []).append(n)
+    pair = 2
+    assert by_lane[0] == [
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        4224,
+        8190,
+    ]  # one prompt per bucket width + the two multi-chunk shapes (a 4096 chunk + a 128 chunk, a 4096 chunk + a 4094 -> 4096 chunk)
+    assert by_lane[pair] == [128, 4096] and by_lane[1] == [128] and by_lane[3] == [128]
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as pdrv
+
+    for n in by_lane[0]:  # every width those warmups run is a bucket
+        assert {c.n_pad for c in pdrv.plan_chunks(n)} <= set(pdrv.width_buckets())
+    assert (
+        len(drv.log) == 8 + 2 + 1 + 1
+    )  # 12 prefills + the two multi-chunk shapes: ~the 12-prefill 5.5 s warm warmup of window 4 plus ~2 long prefills
+
+
+def test_warmup_lens_env_keeps_the_last_word_with_buckets(monkeypatch):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
+    monkeypatch.setenv("QWEN4_SERVER_WARMUP_LENS", "128,1024")
+    monkeypatch.setenv("QWEN4_SERVER_WARMUP_LENS_PAIR", "256")
+    monkeypatch.setattr(ad, "WARMUP_LENS", (128, 1024))  # (the module constants are read from the env at import)
+    monkeypatch.setattr(ad, "WARMUP_LENS_PAIR", (256,))
+    a, model, drv, _ = make(4)
+    a.warmup_model_prefill()
+    assert [n for _, lane, n in drv.log if lane == 0] == [128, 1024] and [n for _, lane, n in drv.log if lane == 2] == [
+        256
+    ]
+
+
+def test_warmup_without_the_lever_is_unchanged(monkeypatch):
+    monkeypatch.delenv("QWEN4_PF_WIDTH_BUCKETS", raising=False)
+    monkeypatch.setattr(ad, "WARMUP_LENS", (128, 4100))
+    monkeypatch.setattr(ad, "WARMUP_LENS_PAIR", (256,))
+    a, model, drv, _ = make(4)
+    a.warmup_model_prefill()
+    assert [n for _, lane, n in drv.log if lane == 0] == [128, 4100] and [n for _, lane, n in drv.log if lane == 2] == [
+        256
+    ]
+
+
+def test_warmup_buckets_wider_than_the_context_are_dropped(monkeypatch):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
+    for k in ("QWEN4_SERVER_WARMUP_LENS", "QWEN4_SERVER_WARMUP_LENS_PAIR"):
+        monkeypatch.delenv(k, raising=False)
+    a, model, drv, _ = make(4, context=1024)
+    a.warmup_model_prefill()
+    assert [n for _, lane, n in drv.log if lane == 0] == [
+        128,
+        256,
+        512,
+        1022,
+    ]  # 1024 > context - 2 is no prompt; 1022 = the longest prompt (a 1024 chunk would need the 1024 bucket)
+    assert [n for _, lane, n in drv.log if lane == 2] == [
+        128,
+        1022,
+    ]  # the widest width a prompt of this context uses (1022 pads to the 1024 bucket)
+
+
+def test_boot_check_every_prompt_length_plans_inside_the_slot(monkeypatch, expect_error):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", BUCKET_ENV)
+    for ctx in (256, 1024, 8192):
+        ad.check_width_buckets(ctx)
+    with expect_error(ValueError, "does not fit max_model_len 1536"):
+        ad.check_width_buckets(1536)  # n = 1100: bucket 2048 > the 1536 + 128 slot rows
+    monkeypatch.delenv("QWEN4_PF_WIDTH_BUCKETS")
+    ad.check_width_buckets(1536)  # lever off: nothing to check

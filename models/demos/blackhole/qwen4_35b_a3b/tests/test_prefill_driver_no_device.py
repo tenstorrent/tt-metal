@@ -35,6 +35,124 @@ def test_plan_covers_prompt_exactly(n, chunk):
     assert last.end == n and last.padded_end == last.start + last.n_pad
 
 
+# ---------------------------------------------------------------------------------------------------------------- D-343 width buckets
+BUCKETS = (128, 256, 512, 1024, 2048, 4096)
+
+
+def check_bucket_plan(plan_fn, buckets=BUCKETS, context=8192):
+    """The properties of a bucketed plan for EVERY admissible prompt length (1 .. context - 1): it covers the prompt, only built widths, full chunks unpadded, slot respected, padding < 2x above the smallest width."""
+    slot_rows = context + d.DECODE_WINDOW
+    widths = set()
+    for n in range(1, context):
+        plan = plan_fn(n, 4096, slot_rows)
+        assert sum(c.n_real for c in plan) == n and plan[0].start == 0, n
+        assert [c.start for c in plan] == list(np.cumsum([0] + [c.n_real for c in plan[:-1]])), n
+        assert all(c.n_pad in buckets for c in plan), (n, [c.n_pad for c in plan])
+        assert all(c.n_real == c.n_pad for c in plan[:-1]), n  # only the last chunk is padded
+        last = plan[-1]
+        assert last.last and not any(c.last for c in plan[:-1]) and last.n_real <= last.n_pad, n
+        assert last.n_pad == next(w for w in buckets if w >= last.n_real), n  # the SMALLEST built width that holds it
+        assert last.n_pad <= max(buckets[0], 2 * last.n_real), n  # at most 2x the rows
+        assert last.padded_end <= slot_rows, n
+        widths.update(c.n_pad for c in plan)
+    assert widths <= set(buckets), sorted(widths)  # nothing else is ever built
+    return widths
+
+
+def natural_widths(context=8192):
+    return {c.n_pad for n in range(1, context) for c in d.plan_chunks(n, 4096)}
+
+
+def test_bucket_plan_is_off_by_default_and_unchanged(monkeypatch):
+    monkeypatch.delenv("QWEN4_PF_WIDTH_BUCKETS", raising=False)
+    assert d.width_buckets() == ()
+    for n in range(1, 8200):
+        plan = d.plan_chunks(n)
+        assert [(c.start, c.n_real, c.n_pad) for c in plan] == [
+            (i * 4096, min(4096, n - i * 4096), -(-min(4096, n - i * 4096) // 128) * 128) for i in range(-(-n // 4096))
+        ]
+    assert (
+        len(natural_widths()) == 32
+    )  # the 32 widths n <= 8192 can have: 8 KiB of L1_SMALL, the shipped region holds ~8 (SP4_L1SMALL)
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", "")
+    assert d.width_buckets() == ()
+
+
+def test_every_n_maps_to_a_bucket_and_the_plan_covers_it(monkeypatch):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", ",".join(map(str, BUCKETS)))
+    assert d.width_buckets() == BUCKETS
+    assert check_bucket_plan(d.plan_chunks) == set(
+        BUCKETS
+    )  # every bucket is used by some n, and only the 6 widths are ever built (32 without the lever)
+
+
+def test_bucket_plan_examples(monkeypatch):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", ",".join(map(str, BUCKETS)))
+    pads = lambda n: [(c.n_real, c.n_pad) for c in d.plan_chunks(n)]  # noqa: E731
+    assert pads(30) == [(30, 128)] and pads(129) == [(129, 256)] and pads(257) == [(257, 512)]
+    assert pads(600) == [(600, 1024)] and pads(1500) == [(1500, 2048)]  # natural 640 / 1536 (the window-6 INFO prompts)
+    assert pads(4096) == [(4096, 4096)] and pads(4097) == [(4096, 4096), (1, 128)]
+    assert pads(8191) == [(4096, 4096), (4095, 4096)] and pads(8000) == [(4096, 4096), (3904, 4096)]
+
+
+def test_chunks_beyond_the_widest_bucket_and_gappy_lists(monkeypatch):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", "128,2048")  # widest 2048 < the 4096 chunk: full chunks are 2048
+    plan = d.plan_chunks(5000)
+    assert [(c.n_real, c.n_pad) for c in plan] == [(2048, 2048), (2048, 2048), (904, 2048)]
+    assert d.plan_chunks(100)[0].n_pad == 128 and d.plan_chunks(129)[0].n_pad == 2048
+    monkeypatch.setenv(
+        "QWEN4_PF_WIDTH_BUCKETS", "128,3072,8192"
+    )  # 4096 is no width: full chunks are 3072 (a full chunk must be a built width)
+    assert [(c.n_real, c.n_pad) for c in d.plan_chunks(7000)] == [(3072, 3072), (3072, 3072), (856, 3072)]
+
+
+def test_bucket_env_validation(monkeypatch):
+    for bad in ("100", "0", "8320", "128,x", "64"):
+        monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", bad)
+        with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+            d.width_buckets()
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", "8192")  # no width <= the 4096 chunk
+    with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest
+        d.plan_chunks(100)
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", "1024,128,128,512")  # sorted, de-duplicated
+    assert d.width_buckets() == (128, 512, 1024)
+
+
+def test_bucket_plan_slot_check_still_refuses(monkeypatch):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", ",".join(map(str, BUCKETS)))
+    with pytest.raises(d.PromptTooLong):  # allow-pytest.raises: --noconftest
+        d.plan_chunks(1100, 4096, slot_rows=1536 + 128)  # natural width 1152 would fit, the bucket 2048 does not
+    d.plan_chunks(1100, 4096, slot_rows=2048 + 128)
+
+
+def test_bucket_plan_mutations_are_caught(monkeypatch):
+    """The property checker must fail for each broken planner: no bucketing, round DOWN, the largest bucket for everything, a padded full chunk."""
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", ",".join(map(str, BUCKETS)))
+    real = d.plan_chunks
+
+    def mutate(f):
+        def plan(n, chunk=4096, slot_rows=None):
+            monkeypatch.delenv("QWEN4_PF_WIDTH_BUCKETS")
+            try:
+                base = real(n, chunk, slot_rows)
+            finally:
+                monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", ",".join(map(str, BUCKETS)))
+            return [d.Chunk(c.index, c.start, c.n_real, f(c), c.last) for c in base]
+
+        return plan
+
+    mutants = {
+        "unbucketed": lambda c: c.n_pad,
+        "round_down": lambda c: max([w for w in BUCKETS if w <= c.n_pad] or [128]),
+        "largest": lambda c: 4096,
+        "next_pow2_plus": lambda c: next(w for w in BUCKETS if w >= c.n_pad) * (2 if c.n_pad == 640 else 1),
+    }
+    for name, f in mutants.items():
+        with pytest.raises(AssertionError):  # allow-pytest.raises: --noconftest
+            check_bucket_plan(mutate(f))
+    check_bucket_plan(real)
+
+
 def test_plan_rejects_bad_chunks_and_empty():
     for bad in (0, 64, 4097, 8192 + 128, -128):
         with pytest.raises(ValueError):  # allow-pytest.raises: --noconftest

@@ -29,6 +29,7 @@ ADAPTER = (
     "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter:Qwen4MTPForCausalLM"  # = vllm_metadata.json "main_class"
 )
 MAX_MODEL_LEN = 8192  # D-330 6
+WIDTH_BUCKETS = "128,256,512,1024,2048,4096"  # D-343: the SP4 chunk widths ever built (powers of two: padding waste < 2x above 128 rows)
 TT_CONFIG = {
     "trace_mode": "decode_only",  # NOT "none": the plugin only passes trace_region_size to the mesh for "all" / "decode_only" (worker.py device_params_from_tt_config)
     "trace_region_size": 1 << 30,  # 1024 MB: the validated MTP V2 value (the plugin default is 50 MB)
@@ -70,6 +71,10 @@ def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS": "60",
         "QWEN4_PF_SDPA_CHUNK": "64",
         "QWEN4_PF_MASK_CHUNKS": "64,64",
+        # S2 window 5 (D-342 / D-343, SP4_L1SMALL.md): every NEW padded chunk width pins 256 B/bank of L1_SMALL (the 2 global semaphores of each width-shaped all_gather) until the engine dies; the 4096 B region holds ~8 of
+        # the 32 widths n <= 8192 can have (the 9th, n = 1025, killed window 5 with TT_FATAL).  Every SP4 chunk is padded UP to one of these 6 built widths (driver.plan_chunks, at most 2x the rows for n > 128; a prompt of
+        # n > 4096 = a 4096 chunk + a chunk padded to a bucket): 6 widths x 256 B = 1536 B/bank for every n, the warmup builds exactly these.  Unset = the plain 128-aligned widths (the lever's code default).
+        "QWEN4_PF_WIDTH_BUCKETS": WIDTH_BUCKETS,
     }
     # S1 audit F5: QWEN4_PREFILL_STRICT=1 (a post-capture allocation raises instead of logging) is deliberately NOT here: a raise would kill a production engine; the S2 window script sets it.
     return env | levers.catalog_env(B, off=off, va=va)

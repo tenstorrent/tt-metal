@@ -309,7 +309,9 @@ def test_a_decode_replay_while_an_sp4_request_is_in_flight_is_loud(monkeypatch, 
 def test_trace_prints_bytes_and_delta_only_when_asked(monkeypatch, capsys):
     seq = iter([1000, 1000, 1512])
     monkeypatch.setattr(persist_guard, "dram_bytes", lambda mesh: next(seq))
+    monkeypatch.setattr(persist_guard, "l1_small_bytes", lambda mesh: 2048)
     persist_guard._trace_last[0] = None
+    persist_guard._trace_l1_last[0] = None
     io = SimpleNamespace(mesh="m")
     persist_guard.trace("a", io)  # env unset: silent, probe not read
     assert capsys.readouterr().out == ""
@@ -317,9 +319,9 @@ def test_trace_prints_bytes_and_delta_only_when_asked(monkeypatch, capsys):
     for what in ("a", "b", "c"):
         persist_guard.trace(what, io)
     assert capsys.readouterr().out.splitlines() == [
-        "persist_trace a bytes_per_bank=1000 delta=+0",
-        "persist_trace b bytes_per_bank=1000 delta=+0",
-        "persist_trace c bytes_per_bank=1512 delta=+512",
+        "persist_trace a bytes_per_bank=1000 delta=+0 l1_small=2048 l1_small_delta=+0",
+        "persist_trace b bytes_per_bank=1000 delta=+0 l1_small=2048 l1_small_delta=+0",
+        "persist_trace c bytes_per_bank=1512 delta=+512 l1_small=2048 l1_small_delta=+0",
     ]
     ops = ops_with(SimpleNamespace(mesh="m", _const={}), [])  # the Sp4Ops hooks reach it
     seq2 = iter([1600, 1600])
@@ -351,3 +353,25 @@ def test_backend_begin_marks_the_carry_swap_in_order_and_tolerates_views_without
     )
     plain = SimpleNamespace(layers=[], layer_ids=[], ple=None)
     sp4.Sp4Backend([plain], devices=4, resolve_mesh=object()).begin("b")  # no hook: fine
+
+
+def test_trace_line_carries_the_l1_small_bytes_and_their_delta(monkeypatch, capsys):
+    """D-343 (SP4_L1SMALL): the persist_trace line prints the L1_SMALL bytes per bank and the delta (+256 B at every new width, flat otherwise)."""
+    monkeypatch.setenv(persist_guard.TRACE_ENV, "1")
+    dram, l1 = iter([1000, 1000, 1500]), iter([2048, 2304, 2304])
+    monkeypatch.setattr(persist_guard, "dram_bytes", lambda mesh: next(dram))
+    monkeypatch.setattr(persist_guard, "l1_small_bytes", lambda mesh: next(l1))
+    monkeypatch.setattr(persist_guard, "_trace_last", [None])
+    monkeypatch.setattr(persist_guard, "_trace_l1_last", [None])
+    io = type("IO", (), {"mesh": object()})()
+    for what in ("begin_request", "chunk0 stage", "finish_request"):
+        persist_guard.trace(what, io)
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines == [
+        "persist_trace begin_request bytes_per_bank=1000 delta=+0 l1_small=2048 l1_small_delta=+0",
+        "persist_trace chunk0 stage bytes_per_bank=1000 delta=+0 l1_small=2304 l1_small_delta=+256",
+        "persist_trace finish_request bytes_per_bank=1500 delta=+500 l1_small=2304 l1_small_delta=+0",
+    ]
+    monkeypatch.setenv(persist_guard.TRACE_ENV, "0")
+    persist_guard.trace("x", io)
+    assert capsys.readouterr().out == ""

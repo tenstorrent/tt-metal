@@ -19,6 +19,7 @@ chunks of 4096-8192 tokens serially; the first token and the MTP tap (R after la
 from __future__ import annotations
 
 import enum
+import os
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -73,18 +74,43 @@ class Chunk:
         return self.start + self.n_pad
 
 
+def width_buckets() -> tuple:
+    """D-343 (S2 window 5: each NEW padded chunk width W pins 256 B/bank of L1_SMALL for ever, SP4_L1SMALL.md; the 4096 B region holds ~8 of the 32 widths a prompt of <= 8192 tokens can have): env
+    ``QWEN4_PF_WIDTH_BUCKETS`` = comma list of widths (multiples of ``ALIGN`` up to ``MAX_CHUNK``).  Every chunk is padded up to the smallest listed width that holds it, so only the listed widths are ever built.
+    Unset / empty = off (the plan is the plain 128-aligned one, unchanged)."""
+    raw = os.environ.get("QWEN4_PF_WIDTH_BUCKETS", "").strip()
+    if not raw:
+        return ()
+    b = tuple(sorted({int(x) for x in raw.split(",") if x.strip()}))
+    if not b or any(w % ALIGN or not MIN_CHUNK <= w <= MAX_CHUNK for w in b):
+        raise ValueError(
+            f"QWEN4_PF_WIDTH_BUCKETS={raw!r}: widths must be multiples of {ALIGN} in [{MIN_CHUNK}, {MAX_CHUNK}]"
+        )
+    return b
+
+
 def plan_chunks(n_tokens: int, chunk: int = 4096, slot_rows: int | None = None) -> list[Chunk]:
-    """Chunks of ``chunk`` tokens, the last one shorter and padded up to ``ALIGN``.  ``slot_rows`` (pool rows of the user's slot): the padded
-    end of the last chunk must stay inside it (a padded chunk past the slot killed an engine in the DSV4 rel8 work: pitfall 1).
+    """Chunks of ``chunk`` tokens, the last one shorter and padded up to ``ALIGN`` (or, with ``QWEN4_PF_WIDTH_BUCKETS``, up to the smallest bucket width that holds it; full chunks are the widest bucket <= ``chunk``).
+    ``slot_rows`` (pool rows of the user's slot): the padded end of the last chunk must stay inside it (a padded chunk past the slot killed an engine in the DSV4 rel8 work: pitfall 1).
     """
     if n_tokens < 1:
         raise ValueError("an empty prompt has no first token")
     if chunk % ALIGN or not MIN_CHUNK <= chunk <= MAX_CHUNK:
         raise ValueError(f"chunk must be a multiple of {ALIGN} in [{MIN_CHUNK}, {MAX_CHUNK}], got {chunk}")
+    buckets = width_buckets()
+    if (
+        buckets
+    ):  # a full chunk must itself be a built width (only the last chunk is padded): the widest bucket that fits ``chunk``
+        fit = [w for w in buckets if w <= chunk]
+        if not fit:
+            raise ValueError(f"QWEN4_PF_WIDTH_BUCKETS={buckets}: no width <= the chunk size {chunk}")
+        chunk = fit[-1]
     out, pos = [], 0
     while pos < n_tokens:
         n = min(chunk, n_tokens - pos)
         pad = -(-n // ALIGN) * ALIGN
+        if buckets:
+            pad = next(w for w in buckets if w >= pad)  # exists: pad <= chunk <= buckets[-1]
         out.append(Chunk(len(out), pos, n, pad, pos + n == n_tokens))
         pos += n
     if slot_rows is not None and out[-1].padded_end > slot_rows:

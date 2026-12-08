@@ -69,16 +69,29 @@ def dram_bytes(mesh) -> int:
     return ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
 
 
+def l1_small_bytes(mesh) -> int:
+    """D-343 (SP4_L1SMALL): the L1_SMALL region (4096 B / bank) fills by 256 B per NEW padded width (the global semaphores of the width-shaped all_gathers); window 5 died of it at n = 1025."""
+    import ttnn
+
+    return ttnn.get_memory_view(mesh, ttnn.BufferType.L1_SMALL).total_bytes_allocated_per_bank
+
+
 _trace_last: list = [None]
+_trace_l1_last: list = [None]
 
 
 def trace(what: str, io) -> None:
-    """``QWEN4_PERSIST_TRACE=1``: one ``persist_trace`` line per call with the DRAM bytes per bank and the delta since the previous call (any step, any request)."""
+    """``QWEN4_PERSIST_TRACE=1``: one ``persist_trace`` line per call with the DRAM bytes per bank and the delta since the previous call (any step, any request), then the L1_SMALL bytes per bank and its delta."""
     if os.environ.get(TRACE_ENV) != "1":
         return
     b, last = dram_bytes(io.mesh), _trace_last[0]
     _trace_last[0] = b
-    print(f"persist_trace {what} bytes_per_bank={b} delta={0 if last is None else b - last:+d}", flush=True)
+    l1, l1_last = l1_small_bytes(io.mesh), _trace_l1_last[0]
+    _trace_l1_last[0] = l1
+    print(
+        f"persist_trace {what} bytes_per_bank={b} delta={0 if last is None else b - last:+d} l1_small={l1} l1_small_delta={0 if l1_last is None else l1 - l1_last:+d}",
+        flush=True,
+    )
 
 
 class Steady:

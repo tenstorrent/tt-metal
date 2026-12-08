@@ -77,6 +77,16 @@ def test_the_catalog_env_passes_the_drift_guard_with_va_off_and_every_lever_list
             get_engine_process_shutdown_timeout(0, 0) == 0
         )  # without it: SIGTERM and kill in the same second (S2 window 3)
     assert "QWEN4_PREFILL_STRICT" not in env  # S1 audit F5: window-only, never a production default
+    # D-343 (SP4_L1SMALL): the lever is ON in serve_env (OFF in code): 6 bucket widths x 256 B/bank of L1_SMALL for every prompt length, inside the 4096 B region with the decode's own ~2 KB [E] and 2 spare widths
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as pdrv
+
+    assert env["QWEN4_PF_WIDTH_BUCKETS"] == "128,256,512,1024,2048,4096"
+    with mock.patch.dict(os.environ, {"QWEN4_PF_WIDTH_BUCKETS": env["QWEN4_PF_WIDTH_BUCKETS"]}):
+        assert pdrv.width_buckets() == (128, 256, 512, 1024, 2048, 4096)
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import adapter
+
+        adapter.check_width_buckets(launch.MAX_MODEL_LEN)  # every admissible prompt plans inside its slot
+        assert len(pdrv.width_buckets()) * 256 + 2048 <= launch.TT_CONFIG["l1_small_size"] - 2 * 256
     meta = json.loads((launch.BLACKHOLE_DIR / "qwen4_35b_a3b" / "vllm_metadata.json").read_text())
     assert (meta["arch"], meta["main_class"]) == (launch.ARCH, launch.ADAPTER)
     assert (

@@ -219,6 +219,30 @@ def test_sp4_pipeline_equals_the_unsharded_reference(n, chunk):
     assert res.handoff["position"] == n and res.handoff["lane_live"] is True
 
 
+@pytest.mark.parametrize("buckets,chunk", [("128,512", 512), ("256,1024", 1024), ("128,256,512,1024", 256)])
+@pytest.mark.parametrize("n", [1, 5, 127, 129, 300, 513, 549, 1000])
+def test_sp4_pipeline_is_invariant_to_the_bucket_pad_width(monkeypatch, buckets, chunk, n):
+    """D-343: with QWEN4_PF_WIDTH_BUCKETS every chunk is padded UP to a built width (a 549-token prompt runs 512 + 37 -> 128, or one 1024-row chunk: up to 28x pad rows, shards that hold NO real token): the first token,
+    the head row, the PLE window and every layer's carry equal the unsharded reference, exactly as at the natural 128-aligned width.
+    """
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", buckets)
+    assert all(
+        c.n_pad in {int(w) for w in buckets.split(",")} for c in d.plan_chunks(n, chunk)
+    )  # the lever is in effect for the driver run below
+    m = Model()
+    ids = np.random.default_rng(n).integers(1, V, n)
+    row, tok, totals, win = reference(m, ids)
+    res, views, store = run(m, ids, chunk)
+    assert res.first_token == tok and res.n_tokens == n
+    for k in range(K):
+        assert torch.allclose(store[("r_head_tap", k)], row, atol=1e-9), k
+        assert torch.allclose(store[("ple_ring", k)], win, atol=1e-9), k
+    for i in range(LAYERS):
+        tot = sum(store[("gdn_state", i, k)] for k in range(K)).reshape(1, 1, H)
+        assert torch.allclose(tot, totals[i].reshape(1, 1, H), atol=1e-8), i
+    assert res.handoff["position"] == n
+
+
 def test_pad_rows_never_reach_the_carry_or_the_window():
     """A prompt whose last chunk is mostly pad: the state after it equals the state of the unpadded reference (checked above for 129 / 549); here the pad content is poisoned."""
     m = Model()
