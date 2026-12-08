@@ -536,14 +536,9 @@ def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypat
     assert "Q-only values: [64, 64] x1" in out
 
 
-@pytest.mark.parametrize("quasar_on_right", [True, False])
-def test_math_matmul_pairs_by_name_in_the_same_module(quasar_on_right):
-    wh_bh = {
-        "test_perf_matmul": [],
-        "test_perf_math_matmul": [],
-    }
-    quasar = {"test_perf_matmul": [], "test_perf_math_matmul": []}
-    left, right = (wh_bh, quasar) if quasar_on_right else (quasar, wh_bh)
+def test_math_matmul_pairs_by_name_in_the_same_module():
+    functions = {"test_perf_matmul": [], "test_perf_math_matmul": []}
+    left, right = (functions, dict(functions))
 
     pairs = cmp.pair_same_module_exceptions(cmp.pair_functions(left, right), "matmul")
 

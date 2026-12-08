@@ -120,10 +120,6 @@ LLK_HARDWARE_FREE=1 tests/.venv/bin/python -B \
   tests/python_tests/quasar/perf_matmul_quasar.py
 ```
 
-The history is [QSR perf introduction](https://github.com/tenstorrent/tt-metal/pull/49365),
-[BH/QSR sweep alignment](https://github.com/tenstorrent/tt-metal/pull/64893),
-and [module unification](https://github.com/tenstorrent/tt-metal/pull/67861).
-
 ## 5. CI check
 
 Workflow **LLK perf** (`llk-perf.yaml`) takes `architecture=all|blackhole|quasar`
