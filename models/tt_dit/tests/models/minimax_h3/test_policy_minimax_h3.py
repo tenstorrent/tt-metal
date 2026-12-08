@@ -859,7 +859,7 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
     learned = {policy.LOWRES_UPSCALE_ENV: "learned"}
     off = {**learned, policy.CHROMA_RAMP_TRIM_ENV: "0"}
     eros, passes = policy.EROS_MAX_V1_TURBO, (8, 896, 512, 3)
-    for seconds in (5, 10, 15):
+    for seconds in (4, 5, 6, 8, 10, 15):
         assert policy.chroma_ramp_trim(learned, eros, "image", frames[seconds], 1344, 768, passes), seconds
     for seconds in (4, 5, 6, 8):
         assert policy.chroma_ramp_trim(learned, eros, "image", frames[seconds], 768, 1344, (8, 512, 896, 3)), seconds
