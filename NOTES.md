@@ -493,3 +493,23 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   checks.load_guard. A failed check on the other host: no code change, note the test ids, `ttp notify` at normal.
 
 - 10:27 EST 12-08: chain1488e submitted blx04 job 147 (arm on10t, land head 2cb1d70adf65, 600 s, preemptable); it waits behind jobs 144-146 in the line. Run 5665 handed off `waiting` on `probe1488e.sh 10s` (hand-off file `/home/smarton/fasth3/data/t1488/land/handoff-10s-device.json`).
+
+## Run 5681 (10:43 EST 12-08 on): the 10 s cell is on ltx-rt; the 15 s land head's checks and device job run
+
+- Woken by `probe1488e.sh 10s` (blx04 job 147 on land head 2cb1d70adf65: 15.13 / 15.13 / 15.42 s a call, clips
+  byte-identical 3 of 3 with the first tested head's). Spec updates read: land only my two floor cells; the folded
+  follow-up of task 1456's review (lean cuts on the Flash pipeline file) is task 1489's, not mine.
+- `land1488.sh` started the push at 10:44 EST (marker `tt-project/state/pushes/t1488-20261208-154431-1954455.json`).
+  It first waited at blx04's load gate (yyz2-d26u02 ssh 255 once), then took its checks to yyz2-d26u02 by itself.
+- **10 s cell LANDED: `ttp push: pushed 2cb1d70adf6513be7f7c47df874d0a66f63bef3c to origin/ltx-rt`** (about 10:51 EST).
+- `TTP_RESULT=$TTP_RUN_DIR/result.json bash tt-project/t1488/after1488.sh` run in this run: exit 10; the landed note,
+  the note to sulphur (queued as b36a1c55b49955ab, 2089 characters) and the o569 progress are out
+  (`data/t1488/land/landed-10s.sha`, `landed-10s.noted`, `sulphur-10s.noted`).
+- 15 s cell: land head cd235c0fd4782d67149f15d01658c2e778b31334 = the tip 2cb1d70adf65 + the rung commit (8 added
+  lines). Land worktree switched to branch `...--land15`. `ttp checks --target origin/ltx-rt --detach` started from
+  this run (run dir 5681; recorded in `data/t1488/land/checks-15s.run` and `checks-15s.head`), ahead of the device
+  verdict: blx04 job 152 (arm on15t, 600 s, preemptable, chain1488e) was running at 10:50 EST.
+- **Exact next step**: `bash tt-project/t1488/land1488.sh` (15 s stage). With the checks passed and
+  `data/t1488/land/tested-15s.sha` written by the chain's gate it starts the push: copy the hand-off file it names
+  (its on_pass_cmd after1488.sh posts the notes, the o569 receipt and writes the done hand-off). A
+  `tested-15s.diff` instead: a standard-tier run judges.
