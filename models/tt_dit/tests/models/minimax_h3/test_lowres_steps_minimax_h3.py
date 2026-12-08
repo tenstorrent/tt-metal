@@ -49,6 +49,7 @@ from ....pipelines.minimax_h3.policy import (
     FIRST_LATENT_HOLD_ENV,
     MINIMAX_H3_DURATIONS_S,
     PROMPT_KEYFRAMES_ENV,
+    REFINE_COLOR_ENV,
     REFINE_DENOISE_ENV,
     REFINE_STEPS_ENV,
     SAMPLER_ENV,
@@ -341,6 +342,7 @@ def _frame_request(
         LOWRES_SCALE_ENV,
         LOWRES_UPSCALE_ENV,
         REFINE_STEPS_ENV,
+        REFINE_COLOR_ENV,
         SAMPLER_ENV,
         FIRST_LATENT_HOLD_ENV,
     ):
@@ -856,6 +858,89 @@ def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(mon
     # The stand-in model's video comes back; its audio steps ran on a copy.
     assert torch.equal(result, torch.full_like(video, 2.0))
     assert torch.equal(audio, torch.zeros_like(audio))
+
+
+@pytest.mark.parametrize("anchors", [(), ("first", "last")])
+def test_a_refine_pass_that_keeps_the_colour_moves_the_later_frames_by_one_amount_per_channel(monkeypatch, anchors):
+    monkeypatch.setenv(REFINE_STEPS_ENV, "1")
+    pipeline = _refine_pipeline([])
+    layout = _layout(anchors=anchors)
+    first, block = layout.num_condition_video_rows, (HEIGHT // 2) * (WIDTH // 2)
+    random = torch.Generator().manual_seed(3)
+    video = torch.randn((first + FRAMES * block, CHANNELS * 4), generator=random)
+    passed = torch.randn(video.shape, generator=random)  # what the pass's forwards make of the rows
+    pipeline._denoise = lambda *args, **kwargs: (passed.clone(), None)
+    audio = torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))
+    noise = pipeline._refine_noise(42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS)
+
+    def refine(**job):
+        schedules = pipeline._refine_schedulers()
+        return pipeline._denoise_refine(
+            "transformer", layout, "prompt", video.clone(), audio, *schedules, 42, FRAMES, noise, **job
+        )
+
+    def drift(rows):  # the later frames' mean per channel against the first frame's
+        color = rows[first:].reshape(FRAMES, block, CHANNELS, 4).mean((1, 3))
+        return (color[1:] - color[:1]).mean(0)
+
+    assert torch.equal(refine(), passed)
+    kept = refine(keep_color=True)
+    # The keyframe rows and the first latent frame are the pass's own.
+    assert torch.equal(kept[: first + block], passed[: first + block])
+    # Every later row moved by the same amount per channel: what puts the drift back where it was before the pass.
+    moved = (kept - passed)[first + block :].reshape(-1, CHANNELS, 4)
+    assert torch.allclose(moved, moved[0, :, :1].expand_as(moved), atol=1e-6)
+    assert torch.allclose(moved[0, :, 0], drift(video) - drift(passed), atol=1e-6)
+    assert torch.allclose(drift(kept), drift(video), atol=1e-6) and moved.abs().min() > 1e-3
+
+
+KEEPS_COLOR = "refine pass: the later frames' colour put back by one amount per channel"
+
+
+@pytest.mark.parametrize(
+    ("job", "kept"),
+    [
+        # ErosMax v1t, a start and a last frame, 3 + 1 forwards with Euler at 10 s 1344x768: the one job listed.
+        ({}, True),
+        ({"env": _asks(3, 1, None)}, True),  # no sampler named: Euler
+        ({"env": _asks(3, 1, "euler") | {REFINE_COLOR_ENV: "off"}}, False),  # the off switch
+        ({"env": _asks(3, 1, "lcm")}, False),
+        ({"seconds": 5}, False),
+        ({"seconds": 15}, False),
+        ({"size": (768, 1344)}, False),
+        ({"last_frame": False}, False),  # a start frame alone
+        ({"env": _asks(3, 1, "euler") | {LOWRES_SCALE_ENV: "1/2"}}, False),
+        ({"env": _asks(3, 1, "euler") | {LOWRES_UPSCALE_ENV: "bicubic"}}, False),
+        ({"env": _asks(3, 3, "euler")}, False),
+        ({"forwards": 4, "env": _asks(4, 1, "euler")}, False),
+        ({"forwards": 4, "env": {}}, False),  # one pass: no refine pass
+        ({"weights": EROS_MAX_V1_TURBO_MYSTIC_025}, False),
+        ({"weights": EROS_MAX_BETA7_FIX1}, False),
+        ({"weights": None}, False),
+        # The start-frame jobs of 8 + 3 and 4 + 3 LCM forwards are not listed; the switch names any refine pass.
+        ({"last_frame": False, "forwards": 8, "env": _asks(8, 3)}, False),
+        ({"last_frame": False, "forwards": 4, "env": _asks(4, 3)}, False),
+        ({"last_frame": False, "forwards": 8, "env": _asks(8, 3) | {REFINE_COLOR_ENV: "const"}}, True),
+        ({"weights": None, "env": _asks(3, 1, "lcm") | {REFINE_COLOR_ENV: "const"}}, True),
+    ],
+)
+def test_only_the_listed_job_keeps_its_colour_through_the_refine_pass_by_default(monkeypatch, job, kept):
+    """`REFINE_COLOR_CONST`, read from an ErosMax v1t request with a start and a last frame, of 3 + 1 Euler forwards
+    at 10 s 1344x768."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    _prompt_encodes(monkeypatch)
+    log = []
+    job = {"weights": EROS_MAX_V1_TURBO, "last_frame": True, "forwards": 3, "env": _asks(3, 1, "euler")} | job
+    _frame_request(monkeypatch, job.pop("env"), log=log, **job)
+
+    assert (KEEPS_COLOR in log) == kept
+
+
+def test_a_refine_colour_the_switch_has_no_name_for_is_refused_before_the_prompt_encode(monkeypatch, expect_error):
+    prompts = _prompt_encodes(monkeypatch)
+    with expect_error(ValueError, f"{REFINE_COLOR_ENV} is 'const' or 'off', got 'line'"):
+        _frame_request(monkeypatch, _asks(3, 1, "euler") | {REFINE_COLOR_ENV: "line"}, True, forwards=3)
+    assert prompts == []
 
 
 def _fullres_stage(weights, frames, forwards):

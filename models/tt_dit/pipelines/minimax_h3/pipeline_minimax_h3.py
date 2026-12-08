@@ -184,6 +184,7 @@ from .policy import (
     image_keyframe_anchors,
     pdd_step_nodes,
     prompt_keyframes,
+    refine_color,
     refine_denoise,
     refine_steps,
     sampler,
@@ -790,6 +791,11 @@ def lowres_noise_rows(
     spectrum[..., 1:, 0] *= 2**0.5
     lowres = torch.fft.ifft2(torch.fft.ifftshift(spectrum, dim=(-2, -1)), norm="ortho").real
     return patchify_video_latents(lowres, patch_size)
+
+
+def frame_color(rows: torch.Tensor, num_latent_frames: int, channels: int) -> torch.Tensor:
+    """The mean of each latent frame's channels, `(frames, channels)`, of frame-major rows."""
+    return rows.reshape(num_latent_frames, -1, channels, rows.shape[-1] // channels).mean((1, 3))
 
 
 def lowres_handoff_rows(
@@ -2816,7 +2822,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # 2. Text (plus the vision block, for fl2va). A request that sends its prompt as text alone
         # (`policy.PROMPT_KEYFRAMES_ENV`, `policy.PROMPT_TEXT_ONLY`) encodes, and reuses, the text request's prompt.
-        text_only = bool(keyframes) and not prompt_keyframes(
+        job = (
             os.environ,
             self._lowres_weights(),
             keyframe_anchors,
@@ -2824,6 +2830,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             (width, height),
             num_latent_frames,
         )
+        text_only = bool(keyframes) and not prompt_keyframes(*job)
+        keep_color = refine_color(*job)
         if text_only:
             self._log("text-only prompt: the keyframes condition the clip through their VAE rows alone")
         with self._track_cache_misses(on_event, "encoder"):
@@ -2931,6 +2939,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             ),
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
             seed=seed,
+            keep_color=keep_color,
         )
 
     @torch.no_grad()
@@ -3197,6 +3206,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         sampler_noise: torch.Generator | None = None,
         seed: int = 0,
         start_picture: Image.Image | None = None,
+        keep_color: bool = False,
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
@@ -3292,6 +3302,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     keyframe_anchors=keyframe_anchors,
                     on_event=on_event,
                     vsa_grid=vsa_grid,
+                    keep_color=keep_color,
                 )
                 ttnn.deallocate(prompt_embeds)
 
@@ -4242,15 +4253,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         seed: int,
         num_latent_frames: int,
         noise: tuple[torch.Tensor, torch.Tensor],
+        keep_color: bool = False,
         **job,
     ) -> torch.Tensor:
         """The refine pass of `MINIMAX_H3_REFINE_STEPS` on its two schedules: the target rows go back to the grid's
         first sigma under fresh noise (`_refine_noise` of this `seed`) and are denoised from there, at this size.
         Returns the video rows. The sound stays the first pass's: the pass steps a copy of the audio rows. `job` is
-        what `_denoise` takes of the job.
+        what `_denoise` takes of the job. `keep_color` is `policy.refine_color` of the request.
         """
         video_noise, audio_noise = noise
         audio_rows = audio_rows.clone()
+        target, channels = layout.num_condition_video_rows, self.vae_config.latent_channels
+        if keep_color:
+            before = frame_color(video_rows[target:], num_latent_frames, channels)
         for rows, first, schedule, noise in (
             (video_rows, layout.num_condition_video_rows, scheduler, video_noise),
             (audio_rows, layout.num_condition_audio_rows, audio_scheduler, audio_noise),
@@ -4274,6 +4289,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(_refine_seed(seed)),
             **job,
         )
+        if keep_color:
+            # The pass's forwards move the first latent frame's mean per channel by one amount and the later frames'
+            # by others: the later frames get back, as one amount, the mean of what they moved against the first.
+            after = frame_color(video_rows[target:], num_latent_frames, channels)
+            back = ((before - before[:1]) - (after - after[:1]))[1:].mean(0)
+            later = target + (len(video_rows) - target) // num_latent_frames
+            video_rows[later:] = (video_rows[later:].unflatten(-1, (channels, -1)) + back[:, None]).flatten(-2)
+            self._log("refine pass: the later frames' colour put back by one amount per channel")
         return video_rows
 
     def _refine_noise(

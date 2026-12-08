@@ -274,6 +274,33 @@ PROMPT_TEXT_ONLY: Mapping[str, tuple[tuple[tuple[int, int], int | None, tuple[st
 PROMPT_TEXT_ONLY_FIRST_PASS = (Fraction(2, 3), "learned")
 
 
+def _lists(
+    table: Mapping[str, tuple[tuple, ...]],
+    env: Mapping[str, str],
+    weights: str | None,
+    keyframe_anchors: Sequence[str],
+    recipe: tuple[int, int, int],
+    size: tuple[int, int],
+    num_latent_frames: int,
+) -> bool:
+    """Whether `table`, in `PROMPT_TEXT_ONLY`'s form, lists `size` (width, height), the clip's length, the job's
+    anchors, `recipe` and the sampler the request names for `weights`, and a two-pass request names
+    `PROMPT_TEXT_ONLY_FIRST_PASS`. `recipe` is the forwards the request asks for (low-res first pass, whole request,
+    refine pass), so a shape whose first pass cannot run follows its request."""
+    job = (size, policy_anchors(keyframe_anchors), *recipe, env.get(SAMPLER_ENV, "euler"))
+    if not any(
+        (listed_size, *listed) == job
+        and (seconds is None or video_latent_num_frames(get_num_frames(seconds)) == num_latent_frames)
+        for listed_size, seconds, *listed in table.get(weights, ())
+    ):
+        return False
+    # A two-pass request's first pass: the low-res stage read its scale already, 1/2 when the request names none.
+    return not recipe[0] or PROMPT_TEXT_ONLY_FIRST_PASS == (
+        Fraction(env.get(LOWRES_SCALE_ENV, "1/2")),
+        env.get(LOWRES_UPSCALE_ENV),
+    )
+
+
 def prompt_keyframes(
     env: Mapping[str, str],
     weights: str | None,
@@ -283,27 +310,13 @@ def prompt_keyframes(
     num_latent_frames: int,
 ) -> bool:
     """Whether a frame job's prompt encode sees its keyframes: what `MINIMAX_H3_PROMPT_KEYFRAMES` says, else yes
-    unless `PROMPT_TEXT_ONLY` lists `size` (width, height), the clip's length, the job's anchors, `recipe` and the
-    sampler the request names for `weights`, and a two-pass request names `PROMPT_TEXT_ONLY_FIRST_PASS`. `recipe` is
-    the forwards the request asks for (low-res first pass, whole request, refine pass), so a shape whose first pass
-    cannot run follows its request."""
+    unless `PROMPT_TEXT_ONLY` lists the job (`_lists`)."""
     asked = env.get(PROMPT_KEYFRAMES_ENV)
     if asked is not None:
         if asked not in ("0", "1"):
             raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
         return asked == "1"
-    job = (size, policy_anchors(keyframe_anchors), *recipe, env.get(SAMPLER_ENV, "euler"))
-    if not any(
-        (listed_size, *listed) == job
-        and (seconds is None or video_latent_num_frames(get_num_frames(seconds)) == num_latent_frames)
-        for listed_size, seconds, *listed in PROMPT_TEXT_ONLY.get(weights, ())
-    ):
-        return True
-    # A two-pass request's first pass: the low-res stage read its scale already, 1/2 when the request names none.
-    return bool(recipe[0]) and PROMPT_TEXT_ONLY_FIRST_PASS != (
-        Fraction(env.get(LOWRES_SCALE_ENV, "1/2")),
-        env.get(LOWRES_UPSCALE_ENV),
-    )
+    return not _lists(PROMPT_TEXT_ONLY, env, weights, keyframe_anchors, recipe, size, num_latent_frames)
 
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
@@ -570,6 +583,43 @@ def refine_denoise(env: Mapping[str, str]) -> float:
     if not 0.0 < denoise <= 0.5:
         raise ValueError(f"{REFINE_DENOISE_ENV} is a denoise above 0 and at most 0.5, got {raw!r}")
     return denoise
+
+
+#: `MINIMAX_H3_REFINE_COLOR=const` has the refine pass keep the clip's colour: the pass's own first latent frame
+#: stays, and every later one moves, per channel, by one amount, the mean of what would put each back where it
+#: stood against the first before the pass. `off` leaves the pass's rows alone. Unset, `REFINE_COLOR_CONST` picks.
+#: A job with references does not read it: its refine pass leaves its rows alone.
+REFINE_COLOR_ENV = "MINIMAX_H3_REFINE_COLOR"
+#: The jobs whose refine pass keeps the colour by default, in `PROMPT_TEXT_ONLY`'s form: ErosMax's 3 + 1 job with a
+#: start and a last frame. Against the same noise without it, on a still scene and three seeds, the chroma against
+#: frame 0 at frame 120 is 1.007-1.015 for 1.020-1.027, the last frame is 0.8-1.0 dB closer to the last picture, and
+#: flicker and seconds are level. Two lines miss there: the chroma against the start picture stays over its line
+#: (1.026-1.048, 1.044-1.073 without), and the fur number is 5-7% lower with no softer fur in the crops. On a pan
+#: (one seed) one more frame near the start copies its neighbour and one near the end no longer does (11 of each).
+#: The 8 + 3 start-frame job is not listed: there it raises the flicker on sign text by 15-24%.
+REFINE_COLOR_CONST: Mapping[
+    str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]
+] = {
+    EROS_MAX_V1_TURBO: (((1344, 768), 10, ("first", "last"), 3, 3, 1, "euler"),),
+}
+
+
+def refine_color(
+    env: Mapping[str, str],
+    weights: str | None,
+    keyframe_anchors: Sequence[str],
+    recipe: tuple[int, int, int],
+    size: tuple[int, int],
+    num_latent_frames: int,
+) -> bool:
+    """Whether a refine pass keeps the clip's colour: what `MINIMAX_H3_REFINE_COLOR` says, else whether
+    `REFINE_COLOR_CONST` lists the job (`_lists`)."""
+    asked = env.get(REFINE_COLOR_ENV)
+    if asked is not None:
+        if asked not in ("const", "off"):
+            raise ValueError(f"{REFINE_COLOR_ENV} is 'const' or 'off', got {asked!r}")
+        return asked == "const"
+    return _lists(REFINE_COLOR_CONST, env, weights, keyframe_anchors, recipe, size, num_latent_frames)
 
 
 # fl2va keyframe rows in the prompt arena, fixed by the checkpoint. Per keyframe: "<Picture i>: "
