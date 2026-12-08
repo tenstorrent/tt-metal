@@ -54,11 +54,11 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 211.7 ms | 105.5 ms | 104.2 ms |
-| Actions PCC vs reference | 0.99953 | 0.99953 | 0.99920 (new noise 0.99934) |
+| Full forward | 211.7 ms | 104.8 ms | 103.3 ms |
+| Actions PCC vs reference | 0.99953 | 0.99953 | 0.99921 (new noise 0.99935) |
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
-the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 30.0 ms vs
+the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 29.2 ms vs
 tensor parallel; details in `post_mortem.md`).
 
 ### Where the time goes
@@ -69,17 +69,17 @@ tensor parallel; details in `post_mortem.md`).
 |---|---|---|
 | Vision tower | 14.0 ms | SigLIP So400m at 448 px (1,024 patches), one camera per chip; chips 4-7 run padding cameras |
 | Vision + embed prefix | 14.4 ms | + 2×2 pool, projector, text embedding, state, all-gather of image tokens |
-| Language-model prefix | 30.0 ms | Gemma3-4B, 34 layers, 1,088 tokens, sequence parallel (160 rows per chip, K/V all-gather per layer) |
+| Language-model prefix | 29.2 ms | Gemma3-4B, 34 layers, 1,088 tokens, sequence parallel (160 rows per chip, K/V all-gather per layer) |
 | One denoise step | 12.3 ms | 34 expert layers on 64 rows (50 actions + pad), every chip |
-| Full forward | 105.5 ms | vision + prefix + 5 steps |
+| Full forward | 104.8 ms | vision + prefix + 5 steps |
 
 16-chip pipeline (`test_pcc_pi07_pipeline16.py`, one traced run, timed per row):
 
 | Stage | Time | How it runs |
 |---|---|---|
-| Row 0: vision + prefix + K/V send | 45.4 ms | as above on the 1×8 row; K/V concat + socket send ≈ 1 ms |
-| Row 1: 5 denoise steps | 58.8 ms | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 11.8 ms/step) |
-| End to end | 104.2 ms | |
+| Row 0: vision + prefix + K/V send | 44.5 ms | as above on the 1×8 row; K/V concat + socket send ≈ 1 ms |
+| Row 1: 5 denoise steps | 58.9 ms | 34 expert layers split (4,4,5,5,4,4,4,4) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 11.8 ms/step) |
+| End to end | 103.3 ms | |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
 moving the expert to its own row gives only ~1 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput

@@ -40,8 +40,8 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 | Vision, 4 cameras | — | 16.7 ms | same as 1×8 |
 | Prefix, 1,088 tokens | — | 62.1 ms | same as 1×8 |
 | Denoise, 5 steps | — | 5 × 13.5 ms | 5 × ~13.5 ms over 8 chips |
-| **Full forward, traced** | **211.7 ms** | **105.5 ms** | **104.2 ms** |
-| Actions PCC vs reference | 0.99953 | 0.99953 | 0.99920 |
+| **Full forward, traced** | **211.7 ms** | **104.8 ms** | **103.3 ms** |
+| Actions PCC vs reference | 0.99953 | 0.99953 | 0.99921 |
 
 Earlier 3-camera (832-token) numbers: 1 chip 185.4 ms, 1×4 mesh 131.7 ms, PCC 0.9994.
 
@@ -606,7 +606,8 @@ K/V all-gather over the sequence, which the replicated expert needs anyway. Piec
 | + K/V all-gather with 2 workers per link (`PI07_KV_WORKERS`) | 36.0 ms | 130 -> 85 us per gather, exact |
 | + block-sharded RMSNorm (8×5 grid) | 33.6 ms | 32 -> 14.7 us per norm with both layout conversions |
 | + 160-row activations in L1 (`PI07_SP_L1`) | 30.8 ms | head split 57 -> 41 us, merge 29 -> 21 us; gathered K/V stay in DRAM (~180 MB) |
-| + residual stream / norm outputs in L1 | **30.0 ms** | exact |
+| + residual stream / norm outputs in L1 | 30.0 ms | exact |
+| + gathered K/V trimmed to 1,088 keys before SDPA (not after) | **29.2 ms** | SDPA skips the 192 padding keys; 1×8 104.8 ms, 16-chip 103.3 ms (row 0 at 44.5 ms), PCC unchanged |
 
 Tried and dropped: merged K+V gather (time scales with bytes: bandwidth-bound) and bf8 K/V gather (no gain);
 `all_gather_async` (same 85 us as `all_gather` with 2 workers); SDPA chunk sizes (q 32-160, k 64-512: none beats ~150 us);

@@ -315,15 +315,15 @@ class TtPi07:
         )
 
     def _sp_inputs(self, h):
-        """Sequence-parallel prefix masks / RoPE: pad to tp*sp_rows query rows (pad rows see what row 0 sees) and
-        pad keys up to the gathered length (hidden), then give each chip its query rows."""
+        """Sequence-parallel prefix masks / RoPE: pad to tp*sp_rows query rows (pad rows see what row 0 sees; keys stay
+        at prefix_len because the gathered K/V are trimmed before attention), then give each chip its query rows."""
         P, S = self.tp * self.sp_rows, self.prefix_len
         out = {}
         masks = []
         for m in h["prefix_mask"]:  # [1,1,S,S] additive
-            full = torch.full((1, 1, P, P), NEG, dtype=m.dtype)
-            full[:, :, :S, :S] = m
-            full[:, :, S:, :S] = m[:, :, :1]
+            full = torch.empty((1, 1, P, S), dtype=m.dtype)
+            full[:, :, :S] = m
+            full[:, :, S:] = m[:, :, :1]
             masks.append(self._shard_rows(full))
         out["prefix_mask"] = masks
         ropes = []
@@ -565,7 +565,7 @@ class TtPi07:
         sdpa = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
             q_chunk_size=32 if self.sp else 64,
-            k_chunk_size=int(os.environ.get("PI07_SP_KCHUNK", "128")) if self.sp else 64,
+            k_chunk_size=64,
             exp_approx_mode=False,
         )
         a = ttnn.transformer.scaled_dot_product_attention(
@@ -586,7 +586,9 @@ class TtPi07:
         """Sequence-parallel prefix: all-gather K and V over the sequence (bandwidth-bound: merging K and V into one
         op or sending bf8 didn't help, see post_mortem.md)."""
         dram = ttnn.DRAM_MEMORY_CONFIG  # 34 layers of gathered K/V (~180 MB) live in DRAM
-        return tuple(ttnn.all_gather(t, 2, memory_config=dram, **_ccl_kwargs("kv")) for t in (k, v))
+        kv = (ttnn.all_gather(t, 2, memory_config=dram, **_ccl_kwargs("kv")) for t in (k, v))
+        # drop the padding keys (rows past prefix_len) before attention; the expert reads these K/V as they are
+        return tuple(ttnn.slice(t, (0, 0, 0, 0), (1, t.shape[1], self.prefix_len, t.shape[3])) for t in kv)
 
     def _mlp(self, x, L):
         mc = self._mc(x)
@@ -610,9 +612,7 @@ class TtPi07:
             x = ttnn.typecast(x, self.resid_dtype)
         for i in range(self.cfg.depth):
             x, kv = self.backbone_layer(x, i, inp)
-            if self.sp:  # already gathered over the sequence: drop the padding keys
-                kv = tuple(ttnn.slice(t, (0, 0, 0, 0), (1, t.shape[1], self.prefix_len, t.shape[3])) for t in kv)
-            elif self.tp > 1:  # the replicated expert needs every KV head
+            if self.tp > 1 and not self.sp:  # the replicated expert needs every KV head
                 kv = tuple(self._dedup_heads(ttnn.all_gather(t, 1, **_ccl_kwargs())) for t in kv)
             kvs.append(kv)
         return kvs, x
