@@ -18,7 +18,7 @@ namespace hal::cfg::detail
  * @brief Describe one write operand using only information available from its type.
  *
  * Runtime field values and GPR identities remain in the original operands.
- * Constant field values are encoded here for use by @ref build_write_plan.
+ * Constant field values are positioned here for use by @ref build_write_plan.
  */
 struct WriteOperandMeta
 {
@@ -33,35 +33,52 @@ struct WriteOperandMeta
 };
 
 /**
- * @brief Extract destination metadata and any constant field data from a write operand type.
+ * @brief Destination metadata and any constant field data of a write operand type.
+ *
+ * A class template rather than a function, so planning a batch instantiates no
+ * function per operand type. The specializations below define `value`.
  *
  * @tparam Operation: FieldAssignment, ConstantFieldAssignment, or GprWrite specialization.
- * @return Metadata used to group fields and detect overlapping destination bits or spans.
  */
 template <typename Operation>
-inline constexpr WriteOperandMeta write_operand_meta()
+struct WriteOperandMetaOf
 {
     static_assert(is_write_operation_v<Operation>, "CFG write planning requires set() or from_gpr() operands");
+};
 
-    if constexpr (is_gpr_write_v<Operation>)
-    {
-        return {Operation::scope, Operation::addr, 0xffffffffu, Operation::words, true, false, 0u, 0u};
-    }
-    else
-    {
-        constexpr std::uint32_t word_count = cfg_word_count(Operation::scope);
-        static_assert(Operation::addr < word_count, "CFG write destination lies outside its register scope");
+/**
+ * @brief Check that a field assignment's destination word lies inside its register scope.
+ *
+ * @tparam Operation: FieldAssignment or ConstantFieldAssignment specialization.
+ */
+template <typename Operation>
+struct FieldDestinationCheck
+{
+    static_assert(Operation::addr < cfg_word_count(Operation::scope), "CFG write destination lies outside its register scope");
+};
 
-        if constexpr (is_constant_field_assignment_v<Operation>)
-        {
-            return {Operation::scope, Operation::addr, Operation::mask, 1u, false, true, encode<Operation::mask>(Operation {}), Operation::shift};
-        }
-        else
-        {
-            return {Operation::scope, Operation::addr, Operation::mask, 1u, false, false, 0u, Operation::shift};
-        }
-    }
-}
+template <const Field& F, Sec S>
+struct WriteOperandMetaOf<FieldAssignment<F, S>> : FieldDestinationCheck<FieldAssignment<F, S>>
+{
+    using Operation = FieldAssignment<F, S>;
+    static constexpr WriteOperandMeta value {Operation::scope, Operation::addr, Operation::mask, 1u, false, false, 0u, Operation::shift};
+};
+
+template <const Field& F, Sec S, std::uint32_t Value>
+struct WriteOperandMetaOf<ConstantFieldAssignment<F, S, Value>> : FieldDestinationCheck<ConstantFieldAssignment<F, S, Value>>
+{
+    using Operation = ConstantFieldAssignment<F, S, Value>;
+    // The value fits the field, so the shifted value is already confined to the field's mask.
+    static constexpr WriteOperandMeta value {
+        Operation::scope, Operation::addr, Operation::mask, 1u, false, true, Operation::value << Operation::shift, Operation::shift};
+};
+
+template <const Field& F, Sec S, std::uint32_t GprIndex, GprTransferSize Size, WrcfgCompletion Completion>
+struct WriteOperandMetaOf<GprWrite<F, S, GprIndex, Size, Completion>>
+{
+    using Operation = GprWrite<F, S, GprIndex, Size, Completion>;
+    static constexpr WriteOperandMeta value {Operation::scope, Operation::addr, 0xffffffffu, Operation::words, true, false, 0u, 0u};
+};
 
 /**
  * @brief Plan one group of field assignments to a word, or one standalone GPR transfer.
@@ -196,6 +213,6 @@ inline constexpr WritePlan<Count> build_write_plan(const std::array<WriteOperand
  * @tparam Operations: Field-assignment and GPR-transfer types in call order.
  */
 template <typename... Operations>
-inline constexpr auto write_plan_v = build_write_plan(std::array<WriteOperandMeta, sizeof...(Operations)> {{write_operand_meta<Operations>()...}});
+inline constexpr auto write_plan_v = build_write_plan(std::array<WriteOperandMeta, sizeof...(Operations)> {{WriteOperandMetaOf<Operations>::value...}});
 
 } // namespace hal::cfg::detail

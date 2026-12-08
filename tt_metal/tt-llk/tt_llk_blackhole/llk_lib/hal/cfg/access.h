@@ -280,7 +280,8 @@ inline __attribute__((always_inline)) void write()
  * With Access::TensixCfgUnit, state-CFG groups use TTI instructions for bytes
  * containing only compile-time values and TT instructions for bytes containing runtime values.
  * Thread-CFG groups use TTI instructions only when all assignments are compile-time constants.
- * Use separate calls when hardware programming order matters.
+ * Overlapping destination bits or GPR spans fail compilation. Use separate calls
+ * when hardware programming order matters.
  *
  * @note Combining assignments saves instructions only when they share a register
  *       word; assignments to different words gain nothing from sharing one call.
@@ -305,7 +306,28 @@ template <
     std::enable_if_t<detail::is_write_operation_v<First> && (detail::is_write_operation_v<Rest> && ...), int> = 0>
 inline __attribute__((always_inline)) void write(const First& first, const Rest&... rest)
 {
-    detail::write_operations<A>(first, rest...);
+    // Validate and plan here rather than in a helper: each batch-level function is named after every operand type.
+    constexpr auto& plan = detail::write_plan_v<First, Rest...>;
+    if constexpr (detail::is_field_assignment_v<First> && (detail::is_field_assignment_v<Rest> && ...))
+    {
+        static_assert(A == Access::MMIO || A == Access::TensixCfgUnit, "field-assignment CFG writes require Access::MMIO or Access::TensixCfgUnit");
+        static_assert(plan.disjoint, "overlapping CFG field assignments in one physical word");
+    }
+    else
+    {
+        static_assert(A == Access::TensixCfgUnit, "heterogeneous cfg::write supports Access::TensixCfgUnit only");
+        static_assert(plan.disjoint, "overlapping field assignments or GPR destination spans in cfg::write");
+    }
+
+    volatile std::uint32_t* tt_reg_ptr cfg = nullptr;
+    if constexpr (A == Access::MMIO)
+    {
+        static_assert(
+            (First::scope == RegisterScope::State) && ((Rest::scope == RegisterScope::State) && ...), "Access::MMIO cannot write thread CFG assignments");
+        cfg = detail::state_cfg_bank();
+    }
+    detail::write_planned_operations<A, plan>(
+        cfg, std::make_index_sequence<plan.runtime_count> {}, std::make_index_sequence<plan.group_count> {}, first, rest...);
 }
 
 /**
