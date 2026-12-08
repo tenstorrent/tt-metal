@@ -134,3 +134,62 @@
    switches (job 141) do not remove it. Then device job 2 with the hard-coded configs overridden (HiFi4 / fp32 accumulation), or a
    follow-up for a per-block bisect of forward 0.
 4. Final hand-off: `message` for the chat, all four cells, the sway pair paths (above), `no_push`.
+
+## State at 12:10 EST (run 5721 ends `waiting` on device job 2)
+
+### Step 3a read (bf16 CPU forward 0, authors' code, against the float32 reference)
+- Velocity: cosine 0.999148, PSNR 48.2 dB, relative error 4.13 % (audio 2.57 %). Same profile as the device's error
+  (0.8 % at the first latent frame, 4.5 % mid, 5.0 % last; noise-like, low-pass share 0.140 against the picture's 0.381;
+  scale 0.9974), at 0.38 of the device's size (error rms 0.0599 against 0.1581, about 14 % of the error power).
+- Device against the bf16 CPU forward: 10.92 % (cosine 0.994145). The two errors are close to uncorrelated: cosine 0.19.
+- So: outcome B of the decision rule, with a caveat. The number format alone gives the same kind of parting at 0.38x the
+  size; the device adds about 2.6x in rms on top, and the accurate switches of arm O (job 141) do not remove it.
+- The authors' own runs are bf16: `src/hyperflow_h3_flash/pipeline.py:123`, `:294`, `:303-308` and `README.md:152` of
+  Video-Rebirth/hyperflow-h3-flash at dc67ea77de77. Task 1446's reference forced float32 (`tt-project/t1446/ref1446.py:253`,
+  `:358-359`). The float32 reference is the odd one out, not the device.
+- Rows: /home/smarton/fasth3/data/t1517/rows/bf16-f0.txt, bf16-f0.jsonl, bf16-f0-where.txt.
+- A bf16 forward on blx04's 8 CPU threads takes about 2 h: a whole bf16 clip (the test of whether the authors' own format
+  sways on seed 42) does not fit this task; it is a follow-up on a Beanfield CPU host.
+
+### Hard-coded compute configs in arm O's tree that no switch of the port changes
+(/home/smarton/fasth3/data/t1445/port/tree-10155687b2b4/models/tt_dit/models/transformers/minimax_h3/)
+- attention to_out matmul: HiFi2, approx on (attention_minimax_h3.py:253-258); qkv HiFi4 by switch but approx on (:261-265).
+- SDPA kernel config: HiFi2, approx off, fp32 accumulation off (:322-326); its matmul fidelity is HiFi4 by switch.
+- feed-forward second linear and AdaLN: HiFi2, approx on (transformer_block_minimax_h3.py:181-185); first linear HiFi4 by
+  switch, approx on (:189-193). Token refiner: HiFi2, approx on (token_refiner_minimax_h3.py:97-101).
+- layers/linear.py default: HiFi2 for bf16, approx off. Weights and activations are bf16 everywhere.
+
+### Coordinator updates of this run
+- 11:55 EST: yyz2-d35u08 takes no FastH3 job until task 1486's note 'FIRST: wrapper on yyz2-d35u08: ...' says it is fixed.
+  Remaining device jobs (at most 2) go to blx04 through its broker, preemptable, at most 600 s. blx04 is held for users
+  until sulphur removes its hold (at the latest 12:44 EST): rc 75 is no failed job; wait on
+  `tt-project/harness/bin/fasth3-blx04-users-first`.
+- 12:02 EST: commit every edited task file in the root with tp-commit as soon as the edit is complete.
+
+### Device job 2 (of at most 3): arm O with every transformer compute config at HiFi4, approx off
+- Label `flasho1517h4all` (run1517.sh sets `T1517_HIFI4_ALL=1` for a label with h4all). The driver wraps
+  `ttnn.init_device_compute_kernel_config`: a config made while a frame of transformers/minimax_h3/ is on the stack gets
+  HiFi4 and approx off; the fp32 accumulation flags, the VAE, the text encoder and the audio path stay as in job 141.
+  The log line `T1517 hifi4-all True: N configs set: {site: count}` proves what was changed.
+- The driver also keeps the request's prompt rows (f00-p.npy), start-picture rows (f00-cv.npy) and sources.json in the
+  dump folder (hook on `prepare_static_sources`), to test whether part of the device's forward-0 error comes from its
+  inputs (the bf16 CPU run reused the reference's text state and noise).
+- Launched 12:04 EST: `ttp detach dump1517h --idle-ok "waits on the blx04 broker" -- env T1517_TIMEOUT=600 bash
+  tt-project/t1517/gate1517.sh dump1517h flasho1517h4all wex4s-n107-f6-a-s44,ex4s-n107-f6-a-s42 2`. gate1517.sh waits
+  (up to 90 min, exit 75 after that) until the users-first hold is gone, then runs chain1517.sh (limit 600 s: the arm's
+  device time is not measured; a second job only on exit 7, that would be device job 3 of 3).
+- Wait: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5721/dump1517h.rc`. Chain log
+  tt-project/t1517/dump1517h.log, state dump1517h.state, output /home/smarton/fasth3/data/t1517/out/flasho1517h4all.
+
+### The wake's steps
+1. Read tt-project/t1517/dump1517h.log (last lines) and the rc file. rc 75 = the hold never lifted: nothing ran; hand off
+   `done` with what is known and job 2 as a follow-up. A failed job: quote its last 20 log lines and first error line.
+2. `bash tt-project/t1517/post1517h.sh` (cmp, where, sources and sway rows into /home/smarton/fasth3/data/t1517/rows/h4all-*).
+3. Read: forward-0 velocity error against float32 (10.9 % in job 141; bf16 CPU 4.13 %).
+   - falls to about 4-6 %: the HiFi2 / approx configs are the device's share; a fix is a switch (name the sites from the
+     log line); say whether the clip still sways (h4all-bgshift.json, arm H against job 141's clip; track_max 6.27-6.64 px
+     before, the reference 0.05-0.07 px).
+   - stays near 10.9 %: the share lies elsewhere (SDPA fp32 accumulation off, bf16 activations between ops, the device's
+     inputs if h4all-sources.txt shows a gap): follow-up for a per-block bisect of forward 0.
+4. Hand off `done`: result.json with `message` (the chat answer), the four cells, `no_push`, the follow-ups (a whole bf16
+   CPU clip of seed 42 with the authors' code on a Beanfield host; the bisect if needed). No speed number.
