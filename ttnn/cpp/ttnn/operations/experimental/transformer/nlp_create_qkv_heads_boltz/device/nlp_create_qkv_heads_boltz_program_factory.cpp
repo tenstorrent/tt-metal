@@ -504,20 +504,43 @@ std::vector<ShardedCoreArgs> build_sharded_core_args(
     }
     uint32_t v_base_addr = k_base_addr + (per_core_in_kv_heads * head_tiles * single_tile_size);
 
+    // K/V output cores are a row-major prefix of the Q output grid, so runtime args follow that order.
+    // grid_to_cores() always starts at logical (0, 0) and would miss an offset output grid.
     uint32_t num_cores = std::max(q_cores.num_cores(), k_cores.num_cores());
-    auto core_grid = q_cores.bounding_box();
-    uint32_t num_cores_x = core_grid.end_coord.x + 1, num_cores_y = core_grid.end_coord.y + 1;
-    const auto& cores = grid_to_cores(num_cores, num_cores_x, num_cores_y, true);
+    const auto cores = corerange_to_cores(q_cores, num_cores, /*row_wise=*/true);
+    TT_FATAL(
+        cores.size() == num_cores,
+        "Q shard grid must hold {} cores so K/V cores stay a row-major prefix (found {})",
+        num_cores,
+        cores.size());
+
+    // q_x/q_y index the input cores the kernel remote-reads. An origin-anchored input keeps the
+    // historical output-grid table. An offset input is its own rectangle: local 0 is the bounding
+    // box origin, and the table width is that rectangle's width.
+    const auto input_bbox = input_tensor.shard_spec().value().grid.bounding_box();
+    CoreCoord noc_table_origin = {0, 0};
+    uint32_t num_cores_x = 0;
+    uint32_t num_cores_y = 0;
+    if (input_bbox.start_coord == CoreCoord{0, 0}) {
+        const auto output_bbox = q_cores.bounding_box();
+        num_cores_x = output_bbox.end_coord.x + 1;
+        num_cores_y = output_bbox.end_coord.y + 1;
+    } else {
+        noc_table_origin = input_bbox.start_coord;
+        const auto input_extent = input_bbox.grid_size();
+        num_cores_x = input_extent.x;
+        num_cores_y = input_extent.y;
+    }
 
     std::vector<uint32_t> noc_x_coords;
     noc_x_coords.reserve(num_cores_x);
     for (uint32_t x = 0; x < num_cores_x; ++x) {
-        noc_x_coords.push_back(device->worker_core_from_logical_core({x, 0}).x);
+        noc_x_coords.push_back(device->worker_core_from_logical_core({noc_table_origin.x + x, noc_table_origin.y}).x);
     }
     std::vector<uint32_t> noc_y_coords;
     noc_y_coords.reserve(num_cores_y);
     for (uint32_t y = 0; y < num_cores_y; ++y) {
-        noc_y_coords.push_back(device->worker_core_from_logical_core({0, y}).y);
+        noc_y_coords.push_back(device->worker_core_from_logical_core({noc_table_origin.x, noc_table_origin.y + y}).y);
     }
 
     uint32_t remote_q_head_start_idx = 0;

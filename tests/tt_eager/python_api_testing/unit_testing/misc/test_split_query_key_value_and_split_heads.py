@@ -97,3 +97,66 @@ def test_split_query_key_value_and_split_heads_rejects_unsupported_head_dim(devi
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             num_heads=num_heads,
         )
+
+
+@pytest.mark.parametrize("orientation", (ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR))
+@pytest.mark.parametrize("core_x, core_y", ((1, 0), (0, 1)))
+def test_split_query_key_value_and_split_heads_sharded_offset_grid(device, orientation, core_x, core_y):
+    """Block-sharded split on a rectangle that does not start at (0, 0).
+
+    The sharded factory is specialized for 2 heads per width core and a per-head width of 64,
+    so this uses 4 heads on a 2-wide grid.
+    """
+    compute_grid_size = device.compute_with_storage_grid_size()
+    if orientation == ttnn.ShardOrientation.ROW_MAJOR:
+        cores_x, cores_y = 2, 1
+    else:
+        cores_x, cores_y = 1, 2
+    if core_x + cores_x > compute_grid_size.x or core_y + cores_y > compute_grid_size.y:
+        pytest.skip(
+            f"Grid {compute_grid_size.x}x{compute_grid_size.y} cannot hold {cores_x}x{cores_y} at ({core_x}, {core_y})"
+        )
+
+    torch.manual_seed(1234)
+    batch = 1
+    seq_len = 64
+    num_heads = 4
+    head_dim = 64
+    hidden = 3 * num_heads * head_dim
+    torch_input = torch.randn(batch, 1, seq_len, hidden)
+
+    shard_grid = ttnn.CoreRangeSet(
+        {
+            ttnn.CoreRange(
+                ttnn.CoreCoord(core_x, core_y),
+                ttnn.CoreCoord(core_x + cores_x - 1, core_y + cores_y - 1),
+            )
+        }
+    )
+    mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, [seq_len, hidden // 2], orientation),
+    )
+    xt = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=mem_config,
+    )
+    q, k, v = ttnn.experimental.split_query_key_value_and_split_heads(
+        xt,
+        ttnn.CoreCoord(compute_grid_size.x, compute_grid_size.y),
+        num_heads=num_heads,
+    )
+
+    ref_q, ref_k, ref_v = _ref_split_heads(torch_input, num_heads)
+    for name, got, ref in (
+        ("Q", ttnn.to_torch(q), ref_q),
+        ("K", ttnn.to_torch(k), ref_k),
+        ("V", ttnn.to_torch(v), ref_v),
+    ):
+        passing, output_pcc = comp_pcc(got, ref)
+        logger.info(f"{name} {output_pcc}")
+        assert passing, f"{name} mismatch on offset grid ({core_x}, {core_y})"

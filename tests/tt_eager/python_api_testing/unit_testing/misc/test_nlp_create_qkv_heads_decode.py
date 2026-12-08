@@ -72,6 +72,57 @@ def run_test_create_head_interleaved(device, n_local_heads, n_local_kv_heads, he
     assert out_pass_q and out_pass_k and out_pass_v
 
 
+@pytest.mark.parametrize("core_x, core_y", ((1, 0), (0, 1)))
+def test_create_head_interleaved_offset_output_grid(device, core_x, core_y):
+    """Interleaved decode with the output height-shard grid off (0, 0).
+
+    Per-core batch offsets must land on the cores that actually run.
+    """
+    grid = device.compute_with_storage_grid_size()
+    if core_x >= grid.x or core_y >= grid.y:
+        pytest.skip(f"Grid {grid.x}x{grid.y} has no core at ({core_x}, {core_y})")
+
+    torch.manual_seed(0)
+    batch = 1
+    seq_len = 1
+    n_local_heads = 8
+    n_local_kv_heads = 1
+    head_dim = 64
+    total_heads = n_local_heads + n_local_kv_heads * 2
+    proj_output = torch.rand(1, seq_len, batch, head_dim * total_heads)
+    proj_output_tt = ttnn.from_torch(proj_output, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+    proj_output_tt = proj_output_tt.to(device=device, mem_config=ttnn.L1_MEMORY_CONFIG)
+
+    out_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(core_x, core_y), ttnn.CoreCoord(core_x, core_y))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(out_grid, [32, head_dim], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    q_heads_tt, k_heads_tt, v_heads_tt = ttnn.experimental.nlp_create_qkv_heads_decode(
+        proj_output_tt,
+        num_heads=n_local_heads,
+        num_kv_heads=n_local_kv_heads,
+        memory_config=memory_config,
+    )
+
+    q_heads_torch = proj_output[:, :, :batch, : head_dim * n_local_heads].view(seq_len, batch, n_local_heads, head_dim)
+    k_heads_torch = proj_output[
+        :, :, :batch, head_dim * n_local_heads : head_dim * (n_local_heads + n_local_kv_heads)
+    ].view(seq_len, batch, n_local_kv_heads, head_dim)
+    v_heads_torch = proj_output[:, :, :batch, head_dim * (n_local_heads + n_local_kv_heads) :].view(
+        seq_len, batch, n_local_kv_heads, head_dim
+    )
+    for name, got, ref in (
+        ("Q", ttnn.to_torch(q_heads_tt), q_heads_torch),
+        ("K", ttnn.to_torch(k_heads_tt), k_heads_torch),
+        ("V", ttnn.to_torch(v_heads_tt), v_heads_torch),
+    ):
+        passing, output_pcc = comp_pcc(got, ref, pcc=0.9999)
+        logger.info(f"{name} PCC value: {output_pcc}")
+        assert passing, f"{name} mismatch on output grid ({core_x}, {core_y})"
+
+
 @pytest.mark.parametrize(
     "n_q_heads, n_kv_heads, head_dim",
     (

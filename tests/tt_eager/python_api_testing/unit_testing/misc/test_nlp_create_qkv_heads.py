@@ -370,11 +370,28 @@ def run_sharded_nlp_create_qkv_heads_test(
     read_from_input_tensor_kv,
     dtype,
     device,
+    core_x=0,
+    core_y=0,
 ):
     torch.manual_seed(1234)
     compute_grid_size = device.compute_with_storage_grid_size()
     num_cores = num_kv_heads
-    shard_grid = ttnn.num_cores_to_corerangeset(num_cores, compute_grid_size, True)
+    if core_x == 0 and core_y == 0:
+        shard_grid = ttnn.num_cores_to_corerangeset(num_cores, compute_grid_size, True)
+    else:
+        # A single row starting off the origin. The remote-read tables must follow this grid.
+        if core_y >= compute_grid_size.y or core_x + num_cores > compute_grid_size.x:
+            pytest.skip(
+                f"Grid {compute_grid_size.x}x{compute_grid_size.y} cannot hold {num_cores} cores at ({core_x}, {core_y})"
+            )
+        shard_grid = ttnn.CoreRangeSet(
+            {
+                ttnn.CoreRange(
+                    ttnn.CoreCoord(core_x, core_y),
+                    ttnn.CoreCoord(core_x + num_cores - 1, core_y),
+                ),
+            }
+        )
     q_shape = [seq_len, 1, batch, num_cores, num_q_heads // num_cores * head_dim]
     kv_shape = [seq_len, 1, batch, num_cores, num_kv_heads // num_cores * head_dim]
     Q = torch.randn(q_shape)
@@ -523,6 +540,24 @@ def test_sharded_nlp_create_qkv_heads_with_program_cache(device):
         tt_dummy_tensor = ttnn.Tensor(py_dummy_tensor, dtype).to(ttnn.TILE_LAYOUT).to(device, mem_config)
 
     assert device.num_program_cache_entries() == 2
+
+
+@pytest.mark.parametrize("read_from_input_tensor_kv", (False, True))
+@pytest.mark.parametrize("core_x, core_y", ((1, 0), (0, 1)))
+def test_sharded_nlp_create_qkv_heads_offset_grid(device, read_from_input_tensor_kv, core_x, core_y):
+    """Width-sharded input whose grid does not start at (0, 0)."""
+    run_sharded_nlp_create_qkv_heads_test(
+        32,
+        1,
+        64,
+        16,
+        1,
+        read_from_input_tensor_kv,
+        ttnn.bfloat16,
+        device,
+        core_x=core_x,
+        core_y=core_y,
+    )
 
 
 """
