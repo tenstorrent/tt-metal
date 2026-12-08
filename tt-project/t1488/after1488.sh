@@ -75,6 +75,8 @@ PY
   fi
   $TTP obligation --task 1488 receipt o569 "Flash table-floor cells on ltx-rt: 10 s first + last $URL/$(cat $S/landed-10s.sha) (15.16 s against the author's 15.22 s) and 15 s first + last $URL/$sha (29.18 s against the author's 27.77 s, 1.41 s open, luma miss told); sulphur told of each; $(cat $D/vb-receipt.txt 2>/dev/null || echo 'VBench rows owed')" \
       || echo "obligation receipt was refused (not fatal)"
+  $TTP obligation --task 1488 receipt o600 "Flash 15 s first + last floor cell on ltx-rt as $URL/$sha (ttp push; ${ROW:-device-tested head ${TEST:0:12}}); landed note and note to sulphur out" \
+      || echo "obligation receipt o600 was refused (not fatal)"
   echo $sha > $S/landed-15s.sha.new && mv $S/landed-15s.sha.new $S/landed-15s.sha
 fi
 S10=$(cat $S/landed-10s.sha) S15=$(cat $S/landed-15s.sha) python3 - <<'PY' || exit 6
@@ -93,7 +95,13 @@ msg = (f"Both Flash first + last cells are on ltx-rt, each as its own landing, a
        + "Against the 10 s clip targets the Flash call is about 7.2 s over 8.0 s and 11.5 s over 3.7 s; the open cut "
        "is the attention share that task #1491 is splitting.")
 check = ("after1488.sh checked for each cell: the push record says pushed to origin/ltx-rt, product code under the "
-         "landed commit equals the device-tested head, the landed note and the note to sulphur were accepted.")
+         "landed commit equals the device-tested head, the landed note and the note to sulphur were accepted. "
+         "Earlier runs: the new CPU tests fail on the base (`W=/home/smarton/fasth3/data/t1488/wt-base tmp/pt.sh "
+         "<test file>`: TypeError on the floor argument, AttributeError _table_floor_rungs, assert 82688 == 77824, "
+         "5 failed) and pass on the heads; the review's lean lane (opus) said ship on both heads after its two "
+         "blocking findings were fixed in bd5a77207f8c (the rung only for requests with both keyframes; nothing on "
+         "a Wormhole mesh); review task #1515 passed the six commits. Each land head had its own 600 s preemptable "
+         "blx04 job (147, then 152 and 158), never 1200. Not verified: whether the notes to sulphur left the queue.")
 fol = [{"title": "Flash table floor: no floor blocking on the unpadded path, and a wiring test",
         "kind": "code",
         "spec": ("Two notes of task 1488's independent review, neither blocks serving: (1) in "
@@ -116,7 +124,22 @@ r = {"status": "done", "outcome": "landed", "no_push": "both cells reached ltx-r
                  "29.79 s; author's table 27.77 s; luma at frame 120 +1.80 grey levels against a dense spread of "
                  "0.63, told). Product code under each landed commit equals its device-tested head. A landed note "
                  "and a note to sulphur went out for each; obligation o569 has its receipt. "
-                 + ("VBench rows are still owed (no scoring host answered): a follow-up." if vb_owed else vbmsg.strip())),
+                 + ("VBench rows are still owed (no scoring host answered): a follow-up." if vb_owed else vbmsg.strip())
+                 + " gap: Flash 10 s first + last 15.16 s a call (15.23 s on the landed head, blx04 job 147) against "
+                 "the author's 15.22 s dense and against 8.0 s: about 7.2 s left (11.5 s to 3.7 s); 15 s first + last "
+                 "29.18 s against the author's 27.77 s: 1.41 s open; the open cuts are only what task #1491's forward "
+                 "split ranks, this task adds none. reconcile: no profile bucket is reported; the floor's A/B is this "
+                 "task's own pair (-1.35 s a call at 10 s, -0.61 s at 15 s, same noise, 3 seeds). conclusion: on "
+                 "ltx-rt the floor runs for Flash 10 s first + last and 15 s first + last only; 5 s first keyframe "
+                 "(pulse line missed) and 5 s from text (no gain, background ratio 1.113) stay out; every other "
+                 "model's cells are byte-identical (the 8-step HyperFlow and LightX2V clips of the device jobs)."),
+     "cells": {"cell-list": "done (earlier run)", "rule-addendum": "done (earlier runs, addenda 1-3, never rewritten)",
+               "floor-10s-first-last": f"landed as {s10}",
+               "floor-5s-first-keyframe": "no commit: 0.26 s a clip gained but the pulse line missed on task 1474's rows",
+               "floor-15s": f"landed as {s15}; luma at frame 120 and VBench imaging quality missed, both told",
+               "unchanged-cells": "held: the land heads' clips are byte-identical with the first tested heads'",
+               "checks": "passed in each push (4 checks on yyz2-d26u02)",
+               "push": "each cell alone with ttp push", "sulphur-note": "one per landed commit"},
      "message": msg, "self_check": check,
      "artifacts": [url + s10, url + s15, d + "/sulphur-10s.txt", d + "/sulphur-15s.txt"],
      "metrics": {"flash_10s_fl_s": 15.16, "flash_10s_fl_base_s": 16.51, "flash_15s_fl_s": 29.18,
