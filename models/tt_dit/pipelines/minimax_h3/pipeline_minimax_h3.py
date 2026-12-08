@@ -2701,6 +2701,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_frames=num_frames if self._force_bucket is None and self._force_pad_to is None else None,
         )
         self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
+        refine_color(os.environ)  # and so is a colour mode the pass has no form for
         kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
         if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in kinds:
             raise ValueError(

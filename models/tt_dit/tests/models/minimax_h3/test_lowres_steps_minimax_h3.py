@@ -831,6 +831,14 @@ def test_an_upscale_the_stage_has_no_form_for_is_refused_before_any_device_work(
         pipeline("a prompt")
 
 
+def test_a_colour_mode_the_refine_pass_has_no_form_for_is_refused_before_any_device_work(monkeypatch, expect_error):
+    monkeypatch.setenv(REFINE_COLOR_ENV, "on")
+    pipeline = _refine_pipeline()
+    pipeline.vae_output_type, pipeline._force_bucket, pipeline._force_pad_to = "pt", None, None
+    with expect_error(ValueError, f"{REFINE_COLOR_ENV} is handoff or picture, got 'on'"):
+        pipeline("a prompt")
+
+
 @pytest.mark.parametrize("anchors", [(), ("first",)])
 def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(monkeypatch, anchors):
     monkeypatch.setenv(REFINE_STEPS_ENV, "3")
