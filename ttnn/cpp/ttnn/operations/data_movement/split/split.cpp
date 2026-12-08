@@ -199,8 +199,9 @@ std::vector<ttnn::Tensor> split(
                 return mc;
             }
             auto chunk_padded = per_chunk_padded();
+            // Reuse input grid only when layout and buffer type both match; else synthesize fresh below.
             if (chunk_padded.has_value() && in_mc.is_sharded() && in_mc.shard_spec().has_value() &&
-                in_mc.memory_layout() == mc.memory_layout()) {
+                in_mc.memory_layout() == mc.memory_layout() && in_mc.buffer_type() == mc.buffer_type()) {
                 auto adj = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
                     *in_mc.shard_spec(), input_tensor.padded_shape(), *chunk_padded);
                 if (adj.has_value()) {
@@ -209,7 +210,7 @@ std::vector<ttnn::Tensor> split(
             }
             if (chunk_padded.has_value()) {
                 auto synth = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                    input_tensor, *chunk_padded, mc.memory_layout());
+                    input_tensor, *chunk_padded, mc.memory_layout(), mc.buffer_type());
                 return MemoryConfig(mc.memory_layout(), mc.buffer_type(), synth);
             }
             log_warning(tt::LogOp, "ttnn.split: cannot synthesize shard_spec for sharded MC; downgrading to DRAM.");
