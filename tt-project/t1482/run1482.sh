@@ -8,6 +8,8 @@
 #           v1to  the same with every speed default off (as task 1422's label off): all-gather matmul accurate, FF-up
 #                 and SDPA matmuls HiFi2, decode tile overlap 64, step cache off
 #           v1th  as served, on the commit named in HEAD.sha beside this script (the head to be pushed)
+#           v1tl  as served, on the commit named in LAND.sha (the const-only landing commit: arm 2e with a first and a
+#                 last frame keeps its colour by default there; arm eo is the key's off value)
 #           v1ta, v1tf, v1ts  as served with one speed default off: the all-gather matmul accurate, the FF-up matmul
 #                 HiFi2, the SDPA matmul HiFi2
 # Load switches, as serving sets them for these modes (sulphur ltx_server/h3.py at github/main d0dc070d2):
@@ -23,6 +25,7 @@ SHA=74d30a3909cd40dedd637b3e458001c13a5e30f0
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1482; D=$(cd "$(dirname "$0")" && pwd)
 [ "$LABEL" != v1th ] || SHA=$(head -c 40 "$D/HEAD.sha")  # label v1th: the head to be pushed
+[ "$LABEL" != v1tl ] || SHA=$(head -c 40 "$D/LAND.sha")  # label v1tl: the landing commit
 [ ! -s "$D/plan-$LABEL.txt" ] || { PLAN=$(sed -n 1p "$D/plan-$LABEL.txt"); OPT=$(sed -n 2p "$D/plan-$LABEL.txt"); }  # a plan set after the submit: a queued job keeps its place
 B=$P/worktrees/t1140-land; BUILD=$(cat $P/t1140/COMMIT.build); JIT=$R/jit
 [ "$(cat $P/t1140/build1140.done 2>/dev/null)" = 0 ] || { echo "T1482_INPUT task 1140's build is not finished clean"; exit 3; }
@@ -48,11 +51,11 @@ unset H3_VAE_TILE_OVERLAP H3_SOL_ATTN H3_SOL_PRESET H3_SOL_TAU H3_SOL_DENSE_STEP
   MINIMAX_H3_SAMPLER H3_SOL_DENSE_JOB H3_SOL_DENSE_STEPS_JOB MINIMAX_H3_REFINE_STEPS MINIMAX_H3_REFINE_DENOISE \
   MINIMAX_H3_LOWRES_UPSCALE MINIMAX_H3_LOWRES_UPSCALER MINIMAX_H3_PROMPT_REUSE MINIMAX_H3_FIRST_LATENT_HOLD MINIMAX_H3_LOWRES_KEYFRAME_CLEAN \
   MINIMAX_H3_ADALN_MIXED_TILES TT_DIT_SPLIT_LOAD TT_DIT_HOST_WEIGHT_CACHE TT_DIT_WARM_BUILD_ONLY H3_VAE_ENCODER_BF16 \
-  MINIMAX_H3_DRAM_PROBE MINIMAX_H3_PROMPT_KEYFRAMES CI SLURM_JOB_ID MINIMAX_H3_TOPOLOGY MINIMAX_H3_LINE_FABRIC
+  MINIMAX_H3_DRAM_PROBE MINIMAX_H3_PROMPT_KEYFRAMES MINIMAX_H3_REFINE_COLOR CI SLURM_JOB_ID MINIMAX_H3_TOPOLOGY MINIMAX_H3_LINE_FABRIC
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 TT_DIT_CACHE_DIR=$R/dit_cache
 case $LABEL in
-v1t | v1to | v1th | v1ta | v1tf | v1ts) STEM=v1t; DRIVER=$D/drive_t1482.py; CASES=$R/cases.json ;;
+v1t | v1to | v1th | v1tl | v1ta | v1tf | v1ts) STEM=v1t; DRIVER=$D/drive_t1482.py; CASES=$R/cases.json ;;
 *) echo "T1482_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 export H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=/home/sulphur/models/v1/$STEM.safetensors

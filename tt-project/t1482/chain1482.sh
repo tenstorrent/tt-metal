@@ -26,6 +26,7 @@ POSTS=
 CAP=${T1482_CAP:-6}
 NEWG=${T1482_NEWG:-not stated}
 SHA=$(head -c 40 $D/HEAD.sha); RUN=run1482.sh; TREE="tree b531da7f5201 of task 1449, colour key off"
+[ "$LABEL" != v1tl ] || { SHA=$(head -c 40 $D/LAND.sha); TREE="tree of the landing commit"; }
 LINK="[task #1482](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project/t1482)"
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true

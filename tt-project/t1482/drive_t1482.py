@@ -972,12 +972,12 @@ def test_t1482(mesh_device):
             warnings.append(f"no decode of the hand-off latent: {req.get('u_error')}")
         if not two and low:
             warnings.append("a low-res stage ran in the one-pass clip")
-        # The landed tree (label v1th from fa1194d1e2ca on) knows const and off, logs one line when the refine pass
+        # The landed tree (label v1tl, commit fa1194d1e2ca) knows const and off, logs one line when the refine pass
         # keeps the colour, and keeps it by default for the fast recipe with a start and a last frame (KEPT_BY_DEFAULT).
         req["keeps_color"] = any("colour put back by one amount per channel" in x for x in lines)
         asked = COLOR_OF.get(c["arm"])
         expected = asked == "const" or (
-            asked is None and (c["arm"], forwards, c["refine"], c["kind"]) == KEPT_BY_DEFAULT
+            asked is None and LABEL == "v1tl" and (c["arm"], forwards, c["refine"], c["kind"]) == KEPT_BY_DEFAULT
         )
         if req["keeps_color"] != expected:
             warnings.append(f"the log's colour line ({req['keeps_color']}) does not match the arm ({expected})")
