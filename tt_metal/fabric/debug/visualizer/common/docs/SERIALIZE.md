@@ -18,7 +18,7 @@ for its wrapper types.
 2. An integer, bool or string: as it is.
 3. An enum: its enumerator's name in lower case (`lower_enum_name`, in `fabric_visualizer_names.hpp`).
 4. `std::optional<T>`: the value, or `null`.
-5. `std::vector<T>`, `std::array<T, N>`: an array.
+5. `std::vector<T>`, `std::array<T, N>`: an array. A `std::vector<bool>`'s elements are bools.
 6. A variant: the alternative it holds, by the first of these that fits it: a `Serializer`; an enum, as its
 enumerator's name; an empty struct, as its `kind_name`; another struct, as `{"kind": kind_name, ...members}`.
 7. Any other struct: an object of its members by name, in declaration order. A member the list the struct is an
