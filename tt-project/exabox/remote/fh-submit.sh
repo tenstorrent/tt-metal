@@ -5,13 +5,14 @@
 #   - our queued and running jobs use at most FH_MAX_JOBS (4) different nodes, counted for the whole account:
 #     a fifth node is never asked for; a further job queues on one already in use. The third and fourth are
 #     the staged nodes (FH_STAGED), each only once cleared ($F/nodes/<node>.ok, written after its stage job, a
-#     job named stage*, ended rc 0); a spare is taken only as our first or second node, a fallback node (another
-#     partition's, FH_FALLBACK) also as the third (coordinator decision 13:25 PST 12-07, task #1451)
+#     job named stage*, ended rc 0)
 #   - "auto" sends a job to whichever of these nodes is free: an idle node first, else the one with the fewest
 #     jobs on it. One job runs on one node (both arms of an A/B go in one batched job), and a repeat after exit
 #     75 goes back to the node its run started on (FH_STICK) while that node takes jobs
-#   - the node is in its partition (bh_wan_machines, or the one FH_FALLBACK names for it; never a bh_sc36_2
-#     node) and takes jobs: not drained, down, reserved, in maintenance or failing. A node that runs another
+#   - only partition bh_wan_machines, and only a node that is one of FH_OURS and in that partition's sinfo node
+#     list (fh_guard in fh-lib.sh; task #1516): anything else ends with one "[fh-guard] refused" line and exit 75,
+#     before any sbatch. --part exists only to be refused; --guard runs this check alone
+#   - the node takes jobs: not drained, down, reserved, in maintenance or failing. A node that runs another
 #     user's job is fine: our job waits in Slurm's queue behind it (no qos or priority option: we never
 #     preempt).
 #   - among our own jobs scoring yields (fh-lib.sh, fh_yield): a pending cpu job waits for our pending device and
@@ -32,15 +33,23 @@
 # usage: fh-submit.sh --mode build|device|cpu --dir <job dir> --trees A[,B] [--node N|auto] [--time MIN] [--name S]
 #                     [--part P] [--prewarm] [--purpose "text"] [--ref-render]     (--trees: not for a cpu job)
 #        fh-submit.sh --check --mode device [--node N,N|auto]     read-only: which candidates take a job now
+#        fh-submit.sh --guard [--node N,N|auto] [--part P]        read-only: the partition and node rule alone
 # prints "job=<id> node=<node>" as soon as the job is queued; exit 3 = our jobs already use 4 other nodes,
-# 4 = no usable node, 5 = bad call, 2 = sbatch failed. Every submit, cancel and end is a line in $F/alloc.log.
+# 4 = no usable node, 5 = bad call, 2 = sbatch failed, 75 = a partition or node that is not ours (one line). Every submit, cancel and end is a line in $F/alloc.log.
 set -o pipefail
 . "$(dirname "$(readlink -f "$0")")/fh-lib.sh"
-CHECK=0; MODE=; DIR=; TREES=; NODE=auto; MIN=; NAME=job; PART=$FH_PART; PREWARM=0; PURPOSE=; REF=0
+CHECK=0; MODE=; DIR=; TREES=; NODE=auto; MIN=; NAME=job; PART=$FH_PART; PREWARM=0; PURPOSE=; REF=0; GUARD=0
 while [ $# -gt 0 ]; do case $1 in
   --mode) MODE=$2; shift 2;; --dir) DIR=$2; shift 2;; --trees) TREES=$2; shift 2;; --node) NODE=$2; shift 2;;
   --time) MIN=$2; shift 2;; --name) NAME=$2; shift 2;; --part) PART=$2; shift 2;; --prewarm) PREWARM=1; shift;;
-  --purpose) PURPOSE=$2; shift 2;; --check) CHECK=1; shift;; --ref-render) REF=1; shift;; *) echo "[fh-submit] unknown option $1"; exit 5;; esac; done
+  --purpose) PURPOSE=$2; shift 2;; --check) CHECK=1; shift;; --ref-render) REF=1; shift;; --guard) GUARD=1; shift;;
+  *) echo "[fh-submit] unknown option $1"; exit 5;; esac; done
+# FastH3 uses exabox only through bh_wan_machines (task #1516): any other partition, and any named node that is not
+# one of FH_OURS and in that partition's sinfo node list, ends here with one line and exit 75, before any sbatch
+FH_WAN_LIST=$(fh_wan_nodes)
+fh_guard "$PART" || exit 75
+for n in ${NODE//,/ }; do [ "$n" = auto ] || fh_guard "$PART" "$n" || exit 75; done
+[ $GUARD = 0 ] || { echo "[fh-guard] ok: partition $PART, node(s) $NODE"; exit 0; }
 # device jobs: 10 min unless asked, at most 30 (coordinator decision 04:55 PST 11-27, charter Resources); never 20
 # for any job (R-378b, user msg #945: no 1200 s setting); builds at most 30
 case $MODE in device) MAX=30; MIN=${MIN:-10};; build) MAX=30; MIN=${MIN:-30};; cpu) MAX=30; MIN=${MIN:-10}; TREES=${TREES:-none};;
@@ -51,7 +60,6 @@ case $MODE in device) MAX=30; MIN=${MIN:-10};; build) MAX=30; MIN=${MIN:-30};; c
 if [ $REF = 1 ]; then [ "$MODE" = cpu ] || { echo "[fh-submit] --ref-render is for a cpu job"; exit 5; }; MAX=480; NAME=ref-${NAME#ref-}; fi
 case $MIN in ''|*[!0-9]*) echo "[fh-submit] --time takes whole minutes"; exit 5;; esac
 [ "$MIN" -ge 1 ] && [ "$MIN" -le $MAX ] && [ "$MIN" != 20 ] || { echo "[fh-submit] refused: --time $MIN (a $MODE job gets 1-$MAX min, never 20; split a longer run into jobs)"; exit 5; }
-[ "$PART" != bh_sc36_2 ] || { echo "[fh-submit] refused: bh_sc36_2 is not ours to use"; exit 5; }
 [ $CHECK = 1 ] || { [ -d "$DIR" ] && [ -n "$TREES" ]; } || { echo "[fh-submit] need --dir (existing) and --trees"; exit 5; }
 case $NAME in *[!A-Za-z0-9._-]*) echo "[fh-submit] bad --name"; exit 5;; esac
 [ $CHECK = 1 ] || [ "$MODE" = build ] || [ -f "$DIR/job.sh" ] || { echo "[fh-submit] no $DIR/job.sh"; exit 5; }
@@ -59,6 +67,7 @@ avail=$(df --output=avail -BG /data | tail -1 | tr -dc 0-9); [ "${avail:-0}" -ge
 
 usable() {  # prints the reason a node cannot take our job; empty = usable (idle, or busy: the job queues)
   local n=$1 info state ours fhc k bus free bad part cpuonly scoreok
+  bad=$(fh_guard "$PART" "$n") || { echo "${bad#\[fh-guard\] refused: }"; return; }; bad=
   part=$(fh_part $n $PART)
   if [ $MODE = cpu ] && fh_cpu_only $n; then cpuonly=1; else cpuonly=; fi  # a cpu job on an FH_CPU_ONLY node: no device use
   if [ $MODE = cpu ] && fh_score_ok $n; then scoreok=1; else scoreok=; fi  # a cpu job on a staged node cleared for scoring only
@@ -170,6 +179,7 @@ export FH_MODE=$MODE FH_JOBDIR=$DIR FH_TREES=$TREES FH_MINUTES=$MIN FH_NAME=$NAM
 # submit the pending scoring jobs there are made to wait for it (fh_yield in fh-lib.sh)
 dep=; [ $MODE != cpu ] || dep=$(fh_devpend $pick "$SQ")
 [ -z "$dep" ] || echo "[fh-submit] scoring yields: this job starts after our pending device job(s) ${dep//:/, } on $pick"
+fh_guard "$PART" "$pick" || exit 75
 j=$(sbatch --parsable -p $PART -w $pick -N 1 --exclusive --time=$MIN -J smarton-fasth3-$NAME --comment "trees=$TREES" -o $DIR/slurm-%j.out \
   ${dep:+--dependency=afterany:$dep} --export=ALL $F/bin/fh-job.sbatch 2>&1 | grep -vi topology | tail -1)
 case $j in ''|*[!0-9]*) echo "[fh-submit] sbatch failed: $j"; exit 2;; esac

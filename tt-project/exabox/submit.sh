@@ -18,6 +18,8 @@
 #       --repeat N: run the device job up to N times (at most 12) while the job script exits 75, which means "out of
 #       time, progress kept" (a cold node type fills its caches over several 10-minute jobs). Default 1.
 #   submit.sh <local worktree> --build-only [--time MIN] [--node N] [--prewarm]     sync and build, no device job
+#       Only partition bh_wan_machines and only its eight b-row nodes (task #1516): --part <other> or --node <a node
+#       that is not one of them or that sinfo does not list in the partition> ends with one line and exit 75.
 #   submit.sh status <run>      exit 0: ended (prints the result), 1: still queued or running, 255: the shared connection is down. Read-only.
 #   submit.sh cancel <run>      stop the run: its driver (by pid) and its queued or running jobs (scancel by id)
 #   submit.sh fetch <run> [dest]   copy the run folder here (default /home/smarton/fasth3/data/exabox/<run>)
@@ -134,13 +136,19 @@ esac
 
 W=$(readlink -f "$1") || die "no worktree $1"; shift
 git -C "$W" rev-parse HEAD > /dev/null 2>&1 || die "$W is not a git worktree"
-JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=30; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0; WAIT_NODE=0; REPEAT=1; SHARE_BUILD=0
+JOB=; BUILD_ONLY=0; MIN=; BUILD_MIN=30; NODE=auto; W2=; WITH=(); ENVS=(); NAME=; PURPOSE=; PREWARM=0; WAIT_NODE=0; REPEAT=1; SHARE_BUILD=0; PART=bh_wan_machines
 if [ "${1:-}" = --build-only ]; then BUILD_ONLY=1; shift; else JOB=$(readlink -f "${1:?job script}") && [ -f "$JOB" ] || die "no job script"; shift; fi
 while [ $# -gt 0 ]; do case $1 in
   --time) if [ $BUILD_ONLY = 1 ]; then BUILD_MIN=$2; else MIN=$2; fi; shift 2;; --build-time) BUILD_MIN=$2; shift 2;;
-  --node) NODE=$2; shift 2;; --tree2) W2=$(readlink -f "$2"); shift 2;; --with) [ -f "$2" ] || die "no file $2"; WITH+=("$(readlink -f "$2")"); shift 2;;
+  --node) NODE=$2; shift 2;; --part) PART=$2; shift 2;; --tree2) W2=$(readlink -f "$2"); shift 2;; --with) [ -f "$2" ] || die "no file $2"; WITH+=("$(readlink -f "$2")"); shift 2;;
   --env) case $2 in [A-Za-z_]*=*) ENVS+=("$2");; *) die "--env takes K=V";; esac; shift 2;; --name) NAME=$2; shift 2;;
   --purpose) PURPOSE=$2; shift 2;; --prewarm) PREWARM=1; shift;; --share-build) SHARE_BUILD=1; shift;; --wait-node) WAIT_NODE=$2; shift 2;; --repeat) REPEAT=$2; shift 2;; *) die "unknown option $1";; esac; done
+# only partition bh_wan_machines and only its eight b-row nodes (coordinator decision 06:18 PST 12-08, task #1516):
+# anything else ends here with one line and exit 75, before any ssh. --part exists only to be refused. On the login
+# node fh_guard (remote/fh-lib.sh) checks the node against the partition's sinfo node list as well.
+OURS=$(sed -n 's/^FH_OURS="\(.*\)"$/\1/p' $X/remote/fh-lib.sh)
+[ "$PART" = bh_wan_machines ] || { say "[fh-guard] refused: partition $PART: FastH3 uses exabox only through bh_wan_machines (task #1516)"; exit 75; }
+for n in ${NODE//,/ }; do case " auto $OURS " in *" $n "*) ;; *) say "[fh-guard] refused: node $n is not one of FastH3's nodes of bh_wan_machines ($OURS) (task #1516)"; exit 75;; esac; done
 MIN=${MIN:-10}
 # never 20 min for any job: R-378b (user msg #945: no 1200 s setting of any kind)
 CH="charter Resources, exabox: self-ending batch jobs at most 30 minutes each and never 20"
@@ -159,6 +167,7 @@ RUN=$NAME-$(date -u +%m%dT%H%M%S); R=$F/runs/$RUN
 up
 TMP=$(mktemp -d); trap 'rm -rf $TMP' EXIT
 lk1 "nothing submitted" rsync -a -e "ssh $SSHO" $X/remote/ $ROOT/tt-project/harness/templates/chain/chainlib.sh $H:$F/bin/ || die "toolkit sync failed"
+G=$(lk1 "nothing submitted" $SSH "bash $F/bin/fh-submit.sh --guard --node $NODE" 2>&1 | tail -1); case $G in "[fh-guard] ok"*) ;; *) say "${G:-[fh-guard] no answer from the login node}"; exit 75;; esac
 lk1 "nothing submitted" $SSH "mkdir -p $R $F/trees $F/runs" || die "cannot create $R"
 
 sync_tree() {  # <local worktree> <remote tree name>: bundle (only what the remote lacks) + patch, then fh-sync.sh

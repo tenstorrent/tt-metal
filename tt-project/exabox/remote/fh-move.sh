@@ -6,6 +6,7 @@
 # has timed rows from an earlier job (rows of one batch stay on one node); no cleared node has fewer of our jobs
 # than are ahead of it now; and it never goes to a node its own job script would refuse (fh_root_unfit in fh-lib.sh:
 # job 240877 died that way). Trees, run folders, weights and the kernel cache are on /data, the same on every node.
+# Exit 75 with one "[fh-guard] refused" line: the job is not in bh_wan_machines or the target is not one of our nodes of it.
 # A scoring job (--mode cpu, comment trees=none) may also go to an FH_CPU_ONLY node (fh-lib.sh) while that node is
 # idle or runs a job of ours; for it, our pending device and build jobs on its node count as ahead whatever their
 # id (it waits for them: fh_yield). A device or build job never goes to such a node, nor to a keep-off node.
@@ -81,6 +82,10 @@ for id in "$@"; do
     [ -n "$best" ] && { [ $bl -lt $a ] || { [ $bl -eq $a ] && fh_cpu_only $best; }; } || { echo "job $id ($name): stays on $cur ($a jobs ahead; best other node ${best:-none} has $bl)"; continue; }
     note="$a ahead on $cur, $bl on $best"; why=shorter_wait:_${a}_jobs_ahead_on_${cur},_${bl}_on_${best}
   fi
+  # only within bh_wan_machines and only to one of our nodes of it (fh_guard in fh-lib.sh, task #1516): one line, exit 75
+  jp=$(fh_slurm squeue -h -j $id -o %P | head -1)
+  [ "$jp" = "$FH_PART" ] || { echo "[fh-guard] refused: job $id ($name) is in partition ${jp:-unknown}: FastH3 moves jobs only within $FH_PART (task #1516)"; exit 75; }
+  fh_guard "$FH_PART" "$best" || exit 75
   [ -z "$dry" ] || { echo "job $id ($name): would move $cur -> $best ($note)"; continue; }
   fh_unexclude $id $best; out=$(scontrol update JobId=$id ReqNodeList=$best 2>&1 | grep -vi topology)
   if [ "$(fh_slurm squeue -h -j $id -o %n)" = $best ]; then
