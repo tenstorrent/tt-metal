@@ -566,8 +566,8 @@ class Sp4Ops:
         self.free_request()
         persist_guard.trace("finish_request (tables freed)", self.io)
         self.steady.mark(
-            "Sp4Ops.finish_request"
-        )  # the same point of every request: this request's carries / head tensors alive, the previous ones freed
+            "Sp4Ops.finish_request", (getattr(binding, "user", None), int(n_tokens))
+        )  # the same point of every request: this request's carries / head tensors alive, the previous ones freed; key (lane, n): a new n builds new programs (D-341), a repeat must not grow
 
     def finish_head(self, gathered, row, binding):
         persist_guard.trace("finish_head (after every layer hand-off)", self.io)

@@ -10,9 +10,11 @@ A tensor allocated after ``ttnn.begin_trace_capture`` can land on an address the
 * ``replay()`` at every decode trace replay: the carries of an SP4 request (GDN state / history, PLE state) are allocated per request, so after the first capture, and live across its chunks; a replay while one is
   alive can overwrite them.  ``request_begin`` / ``request_end`` bracket a request (``Sp4Ops``); the current ``prefill_batch`` never replays inside one, a server that interleaves decode between the chunks
   of a long prompt must not allocate the carries after the captures (pool them before) -> this is loud then.  Raises under STRICT like ``late``.
-* ``Steady.mark(what)`` at the end of every request (``Sp4Ops.finish_request``): the DRAM bytes per bank must not grow from one request to the next unless a capture happened in between (a new trace
-  variant allocates its outputs).  It catches the allocation sites nobody listed.  It raises only with STRICT=1 AND ``QWEN4_PERSIST_BYTES_RAISE=1``: the byte count has not been checked against chips
-  for one-shot growth (``R_head`` / candidate tensors re-pointed by the first request), so the first windows log it and the sp4-det verdict carries ``persist_late``.
+* ``Steady.mark(what, key)`` at the end of every request (``Sp4Ops.finish_request``, key = (lane, n)): the DRAM bytes per bank must not grow from one request to the next unless a capture happened in
+  between (a new trace variant allocates its outputs).  It catches the allocation sites nobody listed.  D-341 (SP4_N_PROGRAMS): the kernel binaries of the programs a NEW prompt length builds (the slice /
+  QSA / mask programs are shaped by the exact n, ~57 programs, ~100 KB per bank) are DRAM allocations too, by design unbounded in n, so growth at the FIRST use of a (lane, n) is a WARNING with the bytes
+  (``FIRST_USE``), and only growth when that (lane, n) was already seen (a repeat must allocate nothing: a tensor leak) is a ``late`` ERROR that raises under STRICT=1.  ``key=None`` (any other caller)
+  keeps the old rule: it raises only with STRICT=1 AND ``QWEN4_PERSIST_BYTES_RAISE=1``.
 """
 
 from __future__ import annotations
@@ -26,6 +28,9 @@ STRICT_ENV = "QWEN4_PREFILL_STRICT"
 BYTES_RAISE_ENV = "QWEN4_PERSIST_BYTES_RAISE"
 TRACE_ENV = "QWEN4_PERSIST_TRACE"  # 1: print the DRAM bytes per bank and the delta at every step of an SP4 request (attribution of a byte-net hit; diagnostic only)
 LATE: list = []  # (what, key) of every late allocation seen by this process
+FIRST_USE: list = (
+    []
+)  # ((lane, n), bytes per bank) of every growth at the first use of a (lane, n): the cost of a new prompt length, not a violation
 ACTIVE = [0]  # 1 between an SP4 request's begin and its finish / abort (one prefill at a time): its carries are alive
 
 
@@ -80,15 +85,29 @@ class Steady:
     """``mark`` at the same point of every request: from the second call after a capture on, compares the DRAM bytes per bank with the previous mark.  ``probe()`` -> (bytes, captures) or None before any capture."""
 
     def __init__(self, probe):
-        self.probe, self.prev = probe, None
+        self.probe, self.prev, self.seen = probe, None, set()
 
-    def mark(self, what: str) -> None:
+    def mark(self, what: str, key=None) -> None:
         cur = self.probe()
         prev, self.prev = self.prev, cur
         if cur and prev and cur[1] == prev[1] and cur[0] > prev[0]:
-            fatal = os.environ.get(STRICT_ENV) == "1" and os.environ.get(BYTES_RAISE_ENV) == "1"
-            late(
-                "DRAM growth",
-                f"{what}: +{cur[0] - prev[0]} B per bank since the previous request, no capture in between",
-                fatal=fatal,
-            )
+            msg = f"{what}: +{cur[0] - prev[0]} B per bank since the previous request, no capture in between"
+            if (
+                key is not None and key not in self.seen
+            ):  # first use of this (lane, n): the binaries of its new programs
+                FIRST_USE.append((key, cur[0] - prev[0]))
+                LOG.warning(
+                    "DRAM growth at the first use of %r (kernel binaries of new programs, SP4_N_PROGRAMS): %s", key, msg
+                )
+            elif key is not None:  # a repeat of a seen (lane, n) grew: nothing of it may be new
+                late(
+                    "DRAM growth", f"{msg}; (lane, n) {key!r} was already seen: a leak", fatal=None
+                )  # fatal=None: STRICT=1 raises
+            else:
+                late(
+                    "DRAM growth",
+                    msg,
+                    fatal=os.environ.get(STRICT_ENV) == "1" and os.environ.get(BYTES_RAISE_ENV) == "1",
+                )
+        if cur and key is not None:
+            self.seen.add(key)

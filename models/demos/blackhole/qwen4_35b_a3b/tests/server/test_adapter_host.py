@@ -390,6 +390,38 @@ def test_every_lane_is_warmed_once_before_the_first_capture(monkeypatch):
     assert ad._lens("QWEN4_SERVER_WARMUP_LENS_LANE", (128,)) == (128,)
 
 
+def test_the_unaligned_partner_warmup_is_opt_in_and_adds_w_minus_64_on_lane_0_only(monkeypatch):
+    """D-341 (5): the QSA runs at tp = ceil64(n): the ladder widths are all aligned, the partners W - 64 build the other tp class before the first capture."""
+    monkeypatch.setattr(ad, "WARMUP_LENS", (128, 256, 384, 512, 1024, 2048, 4096))
+    monkeypatch.setattr(ad, "WARMUP_LENS_PAIR", (128, 1024, 4096))
+    a, _, drv, _ = make(4)
+    a.warmup_model_prefill(None, False)
+    assert [n for _, lane, n in drv.log if lane == 0] == [128, 256, 384, 512, 1024, 2048, 4096]  # default: off
+    monkeypatch.setattr(ad, "WARMUP_PARTNERS", True)
+    b, _, drv2, _ = make(4)
+    b.warmup_model_prefill(None, False)
+    lane0 = sorted(n for _, lane, n in drv2.log if lane == 0)
+    assert lane0 == [
+        64,
+        128,
+        192,
+        256,
+        320,
+        384,
+        448,
+        512,
+        960,
+        1024,
+        1984,
+        2048,
+        4032,
+        4096,
+    ]  # + 7: 64, 192, 320, 448, 960, 1984, 4032
+    assert sorted(n for _, lane, n in drv2.log if lane == 2) == [128, 1024, 4096] and {
+        lane for _, lane, _ in drv2.log
+    } == {0, 1, 2, 3}
+
+
 def test_every_warmup_prefill_logs_its_lane_width_and_seconds(caplog, monkeypatch):
     """D-337: S2 window 2 died inside warmup with nothing in the log naming the width."""
     monkeypatch.setattr(ad, "WARMUP_LENS", (128, 256))

@@ -75,6 +75,10 @@ WARMUP_LENS_PAIR = _lens("QWEN4_SERVER_WARMUP_LENS_PAIR", (128, 2048, 4096, 8000
 # D-339 (b5 SP4_FINISH_ALLOC): every OTHER lane (B = 4: lanes 1 and 3) gets one short prefill before the first capture: GdnPrefill.write_lane builds a lane-dependent concat program, and a program first launched after the
 # capture is a persistent device allocation the persist_guard prints (window 3: '+12288 B / +4096 B per bank since the previous request' in the first requests that landed on lanes 1 and 3).  Override: QWEN4_SERVER_WARMUP_LENS_LANE (empty = none).
 WARMUP_LENS_LANE = _lens("QWEN4_SERVER_WARMUP_LENS_LANE", (128,))
+# D-341 (b5 SP4_N_PROGRAMS, optional): every ladder n is ALIGNED (n == its padded width W), but the QSA runs at tp = ceil64(n), so an n in (W-128, W-64] builds its own tp / slice / mask program set (~28 programs) that no aligned
+# warmup builds.  QWEN4_SERVER_WARMUP_PARTNERS=1 adds the unaligned partner W - 64 (64, 192, 320, 448, 960, 1984, 4032 for the 7-width ladder) of every lane-0 length that is a multiple of 128 (<= 4096): +7 prefills for that
+# ladder.  It prebuilds the biggest class, it does NOT remove the per-n slice / index-block programs of a new prompt length (those are by design built at the first use of each n).
+WARMUP_PARTNERS = os.environ.get("QWEN4_SERVER_WARMUP_PARTNERS") == "1"
 ROUND_LOG = (
     os.environ.get("QWEN4_SERVER_ROUND_LOG") == "1"
 )  # D-339, window only: one INFO line per decode round (live lanes, lanes whose draft was accepted) for the S2 canary attribution
@@ -250,7 +254,12 @@ class Qwen4MTPForCausalLM:
             return
         pair = max(1, self.B // 2)
         t0, done = time.perf_counter(), 0
-        plan = [(0, WARMUP_LENS), (pair, WARMUP_LENS_PAIR)] + [
+        lens0 = WARMUP_LENS + (
+            tuple(w - 64 for w in WARMUP_LENS if w % 128 == 0 and w <= 4096 and w - 64 not in WARMUP_LENS)
+            if WARMUP_PARTNERS
+            else ()
+        )
+        plan = [(0, lens0), (pair, WARMUP_LENS_PAIR)] + [
             (ln, WARMUP_LENS_LANE) for ln in range(self.B) if ln not in (0, pair)
         ]
         for (
@@ -284,7 +293,7 @@ class Qwen4MTPForCausalLM:
         logger.info(
             "[qwen4] prefill warmup: %d SP4 prefills (lane 0: %d lengths, lane %d: %d, the other %d lane(s): %d each) in %.1f s",
             done,
-            len(WARMUP_LENS),
+            len(lens0),
             pair,
             len(WARMUP_LENS_PAIR),
             self.B - len({0, pair}),

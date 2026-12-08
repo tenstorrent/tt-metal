@@ -25,9 +25,11 @@ def _clean(monkeypatch):
     monkeypatch.delenv(sp4_dev.EAGER_ENV, raising=False)
     monkeypatch.delenv(sp4_dev.KEEP_PREP_ENV, raising=False)
     persist_guard.LATE.clear()
+    persist_guard.FIRST_USE.clear()
     persist_guard.ACTIVE[0] = 0
     yield
     persist_guard.LATE.clear()
+    persist_guard.FIRST_USE.clear()
     persist_guard.ACTIVE[0] = 0
 
 
@@ -221,9 +223,61 @@ def test_steady_flags_growth_between_requests_only_without_a_capture_in_between(
 def test_finish_request_marks_the_steady_check_after_freeing():
     marks = []
     ops = ops_with(fake_io(), [])
-    ops.steady = SimpleNamespace(mark=lambda what: marks.append(what))
-    ops.finish_request(None, 5)
-    assert marks == ["Sp4Ops.finish_request"]
+    ops.steady = SimpleNamespace(mark=lambda what, key=None: marks.append((what, key)))
+    ops.finish_request(SimpleNamespace(user=3), 5)
+    ops.finish_request(None, 7)
+    assert marks == [
+        ("Sp4Ops.finish_request", (3, 5)),
+        ("Sp4Ops.finish_request", (None, 7)),
+    ]  # D-341: the key is (lane, n)
+
+
+def test_steady_growth_at_the_first_use_of_a_lane_and_n_is_a_warning_a_repeat_that_grows_raises(
+    monkeypatch, caplog, expect_error
+):
+    """D-341 (SP4_N_PROGRAMS): the kernel binaries of the programs a NEW prompt length builds are per-n and unbounded in n: first-use growth must NOT raise even under STRICT; a repeat of a seen (lane, n) that grows must."""
+    monkeypatch.setenv(STRICT, "1")
+    seq = iter([(100, 1), (100, 1), (300, 1), (300, 1), (350, 1), (350, 1), (400, 1)])
+    st = persist_guard.Steady(lambda: next(seq))
+    st.mark("r", (0, 30))  # the first mark after a capture only stores the baseline
+    st.mark("r", (0, 30))  # a repeat, 0 bytes
+    with caplog.at_level(logging.WARNING, logger="qwen4.persist_guard"):
+        st.mark(
+            "r", (0, 178)
+        )  # first use of (0, 178): +200 B per bank: a warning with the bytes, no raise, not a late allocation
+    assert persist_guard.LATE == [] and persist_guard.FIRST_USE == [((0, 178), 200)]
+    assert any(
+        "first use of (0, 178)" in r.getMessage() and "+200 B per bank" in r.getMessage() for r in caplog.records
+    )
+    st.mark("r", (0, 178))  # the repeat allocates nothing
+    with expect_error(RuntimeError, "DRAM growth.*already seen"):
+        st.mark("r", (0, 178))  # the repeat grew +50 B: a leak, raises under STRICT
+    assert (
+        len(persist_guard.LATE) == 1
+        and "+50 B" in persist_guard.LATE[0][1]
+        and persist_guard.FIRST_USE == [((0, 178), 200)]
+    )
+    st.mark(
+        "r", (1, 178)
+    )  # the same n on another lane is a new (lane, n): first use again (+0 B here: nothing to report)
+    monkeypatch.delenv(STRICT)
+    seq2 = iter([(10, 1), (10, 1), (30, 1)])
+    st2 = persist_guard.Steady(lambda: next(seq2))
+    for _ in range(3):
+        st2.mark("r", (2, 64))  # without STRICT a repeat that grows only logs
+    assert len(persist_guard.LATE) == 2 and persist_guard.FIRST_USE == [((0, 178), 200)]
+
+
+def test_steady_without_a_key_keeps_the_old_byte_rule(monkeypatch, expect_error):
+    monkeypatch.setenv(STRICT, "1")
+    seq = iter([(10, 1), (20, 1), (30, 1)])
+    st = persist_guard.Steady(lambda: next(seq))
+    st.mark("r")
+    st.mark("r")  # STRICT alone: key None only logs (the byte count was never checked against chips)
+    assert len(persist_guard.LATE) == 1 and persist_guard.FIRST_USE == []
+    monkeypatch.setenv(persist_guard.BYTES_RAISE_ENV, "1")
+    with expect_error(RuntimeError, "DRAM growth"):
+        st.mark("r")
 
 
 def test_a_decode_replay_while_an_sp4_request_is_in_flight_is_loud(monkeypatch, expect_error):
