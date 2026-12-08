@@ -2,27 +2,31 @@
 
 Cells: rule (done), host, render, rows, look, cleanup. No device job, nothing lands (`no_push`).
 
-## State (run 5448, 2026-12-07 21:15 PST)
+## State (run 5614, 2026-12-08 05:55 PST)
 
-- **rule: done.** Addendum appended to `/home/smarton/fasth3/private/pulse/held-ref/SETTINGS.txt` at 20:40 PST 12-07,
-  before anything of the shift 12 render was staged. Old file 3,704 bytes, sha256 9197de0f...4344; new 7,711 bytes,
-  sha256 24a51175...1542; the first 3,704 bytes are unchanged. The line: hold gone at shift 12 = held 2 % or less in W
-  and in M, both rows readable (mean step 0.3 grey levels or more), and the fur-window sheets and the difference video
+- **rule: done** (run 5448). Addendum appended to `/home/smarton/fasth3/private/pulse/held-ref/SETTINGS.txt` at
+  20:40 PST 12-07, before anything of the shift 12 render was staged (new file 7,711 bytes, sha256 24a51175...1542;
+  its first 3,704 bytes are task 1438's file unchanged). The line: hold gone at shift 12 = held 2 % or less in W and
+  in M, both rows readable (mean step 0.3 grey levels or more), and the fur-window sheets and the difference video
   under the colour video show no held frames either; still there = 5 % or more in W or M; between = not decided
-  (reported as less or more than at shift 6, never as gone); numbers and look disagree = first-pass miss, never dropped.
-- **host: not started.** The route to the Beanfield boxes (the Mac bridge's forwards on blx04) is down since about
-  20:19 PST 12-07: no listener on 127.0.0.1:2251 (yyz2-d30u08) or :2254 (yyz2-d26u02) at each read up to 21:12 PST.
-  The coordinator's probe pattern `225[2-4]` does not cover 2251, the first-choice box's port.
-  Quad's row for d30u08 read "free" at 20:35 PST but was made with the box not answering ssh; task 1446 found Quad's
-  12 h tray soak (unit `tray-reliability.service`, `reliability.sh`) still running there, due to end about 04:00 PST
-  12-08, and Quad's next run on the box is its task #15302 at 04:05 PST 12-08. The second choice, yyz2-d26u02, still
-  carries task 1437's Mystic render (no `/home/smarton/fasth3/data/t1437/state/FINAL`).
-- Nothing was run on blx04's CPUs in the render's place (update of 20:34 PST). `post1469.sh` and `rows1469.py` have
-  never run: they first run on the real clip (through the watcher); a failure shows as the post's rc in its note.
-- **Open before the chain's launch:** `ttp killscan bean/go1469.sh` flags line 52: the facts read finds weka's busy
-  cores with `ps -eo psr,pcpu,comm | awk` on the box (core numbers only, no pid, no kill follows). Replace it by a
-  /proc read tried on the box first (read-only, through `ttp lock BOX --`), or launch the chain with
-  `ttp killscan --shim DIR` stand-ins on PATH. The other scripts scan clean.
+  (reported as less or more than at shift 6, never as gone); numbers and look disagree = first-pass miss.
+- **host: yyz2-d26u02** (the second choice). The first choice, yyz2-d30u08, is held by Quad: its row read
+  `busy #15302 run.sh` 05:37 to 06:27 PST 12-08 and `ttp machines activity` named Quad's task #15302 earlier, while
+  tt-buddy's file gives it `free False, blockers ['quad']`. d26u02 at 05:46 PST 12-08: Quad's row
+  `free, no Quad run; Quad keeps its own runs off (hold), open`; tt-buddy's file `free True, blockers [],
+  idle: no soak, no tray test, no H3 worker`; task 1437's render ended; occupancy "free - may run"; lock shared with
+  task 1487's scoring; the change ledger holds only Quad's entries #5837 and #5963 (their undo is never run).
+  Box facts: bh-glx-803-d26u02, EPYC 9354P, 64 threads, about 479 GB available, `/mnt/raid` 20,741 GB free,
+  weka cores 1 and 2 (outside 4-31).
+- **d26u02 is a shared host since 12-08**: the harness's `ttp checks` spill (pytest under
+  `/mnt/raid/smarton/tmp/ttp-check.*`), our scoring (`/mnt/raid/smarton/fasth3-score`), FastH3's device tree
+  `fasth3-dev1452` and a `tt-device-broker.service` (device jobs go through it). The old look read the harness's
+  pytest as a tray test sign and would have refused the box and stopped the render. Run 5614 rewrote
+  `bean/busy1469.sh` and `bean/watchdog1469.sh` for that (Decisions) and tested every path with a stand-in process.
+- `bean/facts1469.sh` (new) replaces the facts read that killscan flagged; all bean scripts pass `bash -n` and
+  `ttp killscan`. `BOXES=<box>` picks the boxes the chain may take.
+- Nothing was run on blx04's CPUs in the render's place. `post1469.sh` and `rows1469.py` have never run: they first
+  run on the real clip (through the watcher); a failure shows as the post's rc in its note.
 
 ## What is in this folder
 
@@ -58,20 +62,30 @@ Cells: rule (done), host, render, rows, look, cleanup. No device job, nothing la
 - A start on a box needs: Quad's row starts with "free" and its column 6 does not say "did not answer ssh"; its
   `until` column open or at least 2.5 h ahead; `ttp occupancy BOX --step test` rc 0; `ttp lock --probe`; the look has
   no blocking line; 220 GB available; the weka cores are not in 4-31.
-- Guard while it renders: Quad's row not free or a soak line = stop at once (state is kept per forward); `until` less
-  than 90 min ahead = leave at the next saved forward, 10 min = stop at once; tray test sign = leave at the next saved
-  forward; a process not ours twice 30 s apart = stop at once. The broker's validator and our own scoring only inform
-  (task 1437 yielded to both on d26u02; neither is an ask or a serving worker).
+- Guard while it renders (run 5614): Quad's row not free, a Quad soak or a serving worker (`ltx_server.worker`) on
+  the box = stop at once (state is kept per forward); `until` less than 90 min ahead = leave at the next saved
+  forward, 10 min = stop at once; tray test sign = leave at the next saved forward; a process not ours (the same pid
+  at two looks 30 s apart) = stop at once. A device job under the box's broker (any descendant of
+  `tt_device_mcp.server`) = the on-box watchdog pauses the render (SIGSTOP on its own pid) and lets it go on after two
+  looks in a row without one; paused 40 min on end = stop (frees the memory). The harness's checks and builds, our
+  scoring and the broker's validator only inform (`info:` lines). A stop sends SIGTERM then SIGCONT, so a paused
+  render ends too. The status read's `dog:` line counts the pauses.
 - The render lasts about 4.3 h (78 min a forward; clip after about 5.6 h with set-up, x0 decodes after that).
   Obligation o569 is due 12:00 PST 12-08.
 
 ## Exact next step
 
-0. Settle the killscan line of `bean/go1469.sh` (State above).
-1. `bash tt-project/t1469/probe-start.sh` passes (or the late epoch): re-read Quad's row
-   (`/home/smarton/quad/results/yyz2-803/box-status.tsv`) and tt-buddy's file
-   (`/home/smarton/tt-buddy-work/tt-project/state/free-device-boxes.json`), `ttp machines change list BOX`,
-   `ttp machines activity BOX`, `ttp occupancy BOX --step test`.
-2. Start the chain (it sends the one note to Quad, records the change, stages, starts, watches):
-   `tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" go1469d -- bash /home/smarton/fasth3/tt-metal/tt-project/t1469/bean/go1469.sh`
-3. Hand off `waiting` on `bash tt-project/t1469/probe1469.sh clip`.
+1. The chain is launched by run 5614 (see the line "chain:" below once it is; if it is missing, launch it after
+   re-reading Quad's row and tt-buddy's file):
+   `tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" go1469d -- env BOXES=yyz2-d26u02 bash /home/smarton/fasth3/tt-metal/tt-project/t1469/bean/go1469.sh`
+2. Wake on `bash tt-project/t1469/probe1469.sh clip` (project root). Then read `/home/smarton/fasth3/data/t1469/`
+   (`go.state`, `watch-yyz2-d26u02.last`, `STOPPED`, `CLIP-POSTED`) and the chain's log in its run folder
+   (`chain.run` names it).
+   - CLIP-POSTED: the rows ran through `post1469.sh` (`fasth3-cpu`); open the crops and the difference video under
+     the colour video in `/home/smarton/fasth3/private/pulse/held-ref-shift12` before quoting a number; post
+     ROWS held-pose shift12 (at most 3 parts, each under 1,100 characters); model card beside what we run; `du -sh`.
+   - stopped or left (rc 2) or died (rc 1): the forwards saved so far are kept on the box; relaunch with
+     `RESUME=1` in the env once the box reads free again (same checks), or hand off waiting on the box.
+3. Cleanup when the rows are in: `ssh yyz2-d26u02 rm -rf /mnt/raid/smarton/fasth3-t1469` (the literal path),
+   `ttp machines change close <id>` (the id is in `change-yyz2-d26u02.txt`), one note to Quad at the end.
+4. If the hold goes: follow-up for one device clip at shift 12 (nothing is rendered on a device here).

@@ -15,6 +15,7 @@ set -uo pipefail
 R=/home/smarton/fasth3/tt-metal; TTP=$R/tt-project/harness/bin/ttp; E=$R/tt-project/t1469
 D=/home/smarton/fasth3/data/t1469; T=/mnt/raid/smarton/fasth3-t1469; ST=$D/go.state
 TSV=/home/smarton/quad/results/yyz2-803/box-status.tsv
+BOXES=${BOXES:-yyz2-d30u08 yyz2-d26u02}  # in order of choice; BOXES=yyz2-d26u02 leaves the first out (held by another project)
 mkdir -p "$D"; [ -n "${TTP_RUN_DIR:-}" ] && echo "$TTP_RUN_DIR" > "$D/chain.run"
 say() { echo "[go1469 $(TZ=America/Los_Angeles date +'%m-%d %H:%M:%S PST')] $*"; }
 rsh() { timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=20 "$@" < /dev/null; }
@@ -49,7 +50,7 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be), se
   blocking=$(echo "$look" | grep -v -e '^info: ' -e '^$' | head -n 3 | cut -c1-200 | tr '\n' ';')
   [ -z "$blocking" ] || { echo "look: $blocking"; return; }
   # memory, tools, disk (never the root disk) and the cores weka polls on
-  f=$(rsh $b 'echo "host=$(hostname -s) cpu=$(lscpu | sed -n "s/^Model name: *//p" | head -n 1 | tr -s " " "_") nproc=$(nproc) avail=$(awk "/MemAvailable/ {printf \"%d\", \$2 / 1048576}" /proc/meminfo) load=$(cut -d" " -f1 /proc/loadavg) uv=$(command -v uv > /dev/null && echo 1 || echo 0) py=$([ -x /usr/bin/python3.10 ] && echo 1 || echo 0) raid=$(df --output=source /mnt/raid/smarton 2> /dev/null | tail -n 1) root=$(df --output=source / | tail -n 1) free=$(df -BG --output=avail /mnt/raid/smarton 2> /dev/null | tail -n 1 | tr -dc 0-9) weka=$(ps -eo psr,pcpu,comm | awk "\$3 ~ /weka/ && \$2 > 20 {print \$1}" | sort -un | tr "\n" "," | sed "s/,\$//")"; lsblk -dno NAME,SIZE,TYPE 2> /dev/null | head -n 12; df -h /mnt/raid/smarton / 2> /dev/null') || { echo "the box did not answer the facts read"; return; }
+  f=$(timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=20 $b bash -s < "$E/bean/facts1469.sh" 2> /dev/null) || { echo "the box did not answer the facts read"; return; }
   echo "$f" > "$D/disk-$b.txt"; f=$(echo "$f" | head -n 1)
   val() { echo "$f" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -n 1; }
   [ "$(val avail)" -ge 220 ] 2> /dev/null || { echo "$(val avail) GB of memory available, 220 needed"; return; }
@@ -69,9 +70,9 @@ start_job() {  # $1 job name
 # 1. the box
 fresh=0
 if ! has box; then
-  say "looking for a box: yyz2-d30u08, else yyz2-d26u02"; refused=0; t0=$(date +%s)
+  say "looking for a box: $BOXES"; refused=0; t0=$(date +%s)
   while :; do
-    for b in yyz2-d30u08 yyz2-d26u02; do
+    for b in $BOXES; do
       why=$(check_box $b); check_box $b > /dev/null  # the second call sets ROWOK and FACTS in this shell
       [ -z "$why" ] && [ -n "$FACTS" ] && { put box $b; put facts "$FACTS"; fresh=1; break 2; }
       [ "$ROWOK" = 1 ] && { refused=$((refused + 1)); say "$b: Quad's row gives it, not taken ($refused): $why"; }
@@ -88,7 +89,7 @@ if [ $fresh = 0 ] && { ! has started || [ "${RESUME:-0}" = 1 ]; }; then
   [ -z "$why" ] && [ -n "$FACTS" ] || { say "$b is not free now: ${why:-facts not read}: nothing started"; exit 6; }
 fi
 if ! has quad; then
-  "$TTP" note --to Quad "FastH3 task 1469 starts one CPU-only reference render on $b now; your row for the box reads free. It uses 28 threads on cores 4-31 at nice 19 and idle I/O (the weka cores stay free), up to about 250 GB of RAM, for about 5 to 7 hours; files only under $T; no chip access, no reset. It stops by itself, at once, when your row for $b stops reading free, when your tray soak shows on the box, or 10 minutes before your row's until time (its state is saved after each forward, so nothing is lost). If you need the box sooner, tell FastH3. We tell you when it has gone. [Authored by AI]"
+  "$TTP" note --to Quad "FastH3 task 1469 starts one CPU-only reference render on $b now; your row for the box reads free. It uses 28 threads on cores 4-31 at nice 19 and idle I/O (the weka cores stay free), up to about 250 GB of RAM, for about 5 to 7 hours; files only under $T; no chip access, no reset. It stops by itself, at once, when your row for $b stops reading free, when your tray soak shows on the box, or 10 minutes before your row's until time (its state is saved after each forward, so nothing is lost). It pauses itself while a device job runs under the box's broker, and stops at once if a serving worker starts there. If you need the box sooner, tell FastH3. We tell you when it has gone. [Authored by AI]"
   put quad $?; say "note to Quad: rc $(get quad)"
 fi
 if ! has change; then
@@ -119,7 +120,7 @@ fi
 stop_now() {  # $1 why: the render is stopped at once (its forwards so far are kept); the watcher then exits 2
   local w; w=$(echo "$1" | tr -d "'\"\`\$\\\\" | cut -c1-200)
   echo "$w" > "$D/STOPPED"
-  rsh $b "echo '$w' > $T/LEAVE; p=\$(head -1 $T/ref-s44/pid 2> /dev/null); [ -n \"\$p\" ] && grep -q ref1438.py /proc/\$p/cmdline 2> /dev/null && kill \$p"
+  rsh $b "echo '$w' > $T/LEAVE; p=\$(head -1 $T/ref-s44/pid 2> /dev/null); [ -n \"\$p\" ] && grep -q ref1438.py /proc/\$p/cmdline 2> /dev/null && { kill \$p; kill -CONT \$p; }"
   say "guard: stopped at once (ssh rc $?): $w"
   "$TTP" note "task 1469: the reference render on $b was stopped at once ($w); its saved forwards stay in $T/ref-s44 and a relaunch with RESUME=1 goes on from them"
 }
