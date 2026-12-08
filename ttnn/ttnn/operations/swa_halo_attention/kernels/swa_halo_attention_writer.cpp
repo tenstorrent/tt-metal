@@ -3,7 +3,9 @@
 
 // swa_halo_attention worker writer (BRISC): each item's 4 bf16 tiles go to out[qt, 4h .. 4h+3] (heads
 // concatenated along the width). One barrier per item; cb_out is double-buffered so the next item computes
-// while this one drains.
+// while this one drains. Before its first output it reads the first query tile's q block into the front of cb_q on
+// this RISC's NoC, so the first window's q does not queue behind K on the reader's NoC (Perf 2); the reader reserves
+// cb_q, waits the local QW semaphore and pushes it.
 
 #include <cstdint>
 #include "api/debug/kernel_profiler.hpp"
@@ -17,7 +19,13 @@ void kernel_main() {
     constexpr uint32_t v_t = get_compile_time_arg_val(2);
     constexpr uint32_t out_row_tiles = get_compile_time_arg_val(3);
     constexpr uint32_t hb = get_compile_time_arg_val(4);  // heads per compute block
-    constexpr auto out_args = TensorAccessorArgs<5>();
+    constexpr uint32_t cb_q = get_compile_time_arg_val(5);
+    constexpr uint32_t d_t = get_compile_time_arg_val(6);
+    constexpr uint32_t q_rows_t = get_compile_time_arg_val(7);
+    constexpr uint32_t sem_defer_id = get_compile_time_arg_val(8);
+    constexpr uint32_t sem_qw_id = get_compile_time_arg_val(9);
+    constexpr auto out_args = TensorAccessorArgs<10>();
+    constexpr auto q_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr uint32_t tile_bytes = get_tile_size(cb_out);
 
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
@@ -25,6 +33,27 @@ void kernel_main() {
     const uint32_t band = get_arg_val<uint32_t>(2);
     const uint32_t head0 = get_arg_val<uint32_t>(3);
     const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
+    const auto q_acc = TensorAccessor(q_args, get_arg_val<uint32_t>(4), tile_bytes);
+    const uint32_t defer_wait = get_arg_val<uint32_t>(5);  // shorter band: the reader's first-window deferral count
+
+    {
+        MaybeDeviceZoneScope("W-Q0");
+        if (defer_wait) {
+            noc_semaphore_wait_min(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_defer_id)), defer_wait);
+        }
+        const uint32_t l1 = get_write_ptr(cb_q);  // fresh CB: the reader's first reserve returns the same front
+#if !defined(SWA_ABL_READ)
+        for (uint32_t hh = 0; hh < hb; ++hh) {
+            const uint32_t page0 = ((head0 + hh) * q_rows_t + qt0) * d_t;
+            for (uint32_t c = 0; c < d_t; ++c) {
+                noc_async_read_page(page0 + c, q_acc, l1 + (hh * d_t + c) * tile_bytes);
+            }
+        }
+#endif
+        noc_async_read_barrier();
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_qw_id)) = 1;
+    }
 
     // the compute packs one head block [hb heads x v_t tiles] at a time, head-major: the block's heads are adjacent in
     // out's width, so a block is hb * v_t consecutive out pages

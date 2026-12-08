@@ -12,8 +12,11 @@
 //     reader-private constant table built in L1; cb_col0 = [E0, Z, FIRST0, FULL0] (key tile 0's mask + sink column);
 //   - per (query tile, head block) the q tiles.
 // Order per query tile is critical-first (Perf 1): K rows + q block 0 under one barrier, then the masks, then V (the
-// compute waits K before QK and V only before PV). The two head-half cores of a band share its rows: the leader reads
-// them and pushes them into the follower's L1 (push model, Perf 1).
+// compute waits K before QK and V only before PV). The two head-half cores of a band share its rows (push model):
+// each reads half of the K columns of the new rows and NoC-writes them into its partner's L1; the leader reads V and
+// pushes it into the follower (Perf 2). The first query tile's q block is read by the writer (BRISC, the other NoC),
+// so the first window's K and q travel on both NoCs; the shorter-band cores issue their first window only after the
+// longer-band leaders of their kv group landed theirs (Perf 2, first_window_handoff).
 
 #include <cstdint>
 #include "api/debug/kernel_profiler.hpp"
@@ -117,7 +120,9 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t r_max = get_compile_time_arg_val(22);  // K row stride in cb_k
     [[maybe_unused]] constexpr uint32_t hb = get_compile_time_arg_val(23);     // heads per compute block
     [[maybe_unused]] constexpr uint32_t sem_rows_id = get_compile_time_arg_val(24);
-    constexpr auto q_args = TensorAccessorArgs<25>();
+    [[maybe_unused]] constexpr uint32_t sem_defer_id = get_compile_time_arg_val(25);
+    [[maybe_unused]] constexpr uint32_t sem_qw_id = get_compile_time_arg_val(26);
+    constexpr auto q_args = TensorAccessorArgs<27>();
     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto sink_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
@@ -147,6 +152,10 @@ void kernel_main() {
     const bool is_leader = get_arg_val<uint32_t>(11) != 0;  // reads the band's rows and pushes them to the follower
     const uint32_t partner_x = get_arg_val<uint32_t>(12);
     const uint32_t partner_y = get_arg_val<uint32_t>(13);
+    // first-window deferral (Perf 2): a shorter-band core waits for defer_wait long-band leaders' signals before its
+    // first window; a long-band leader signals defer_ntgt cores (packed NoC xy at args 16..) after its first K + q.
+    const uint32_t defer_wait = get_arg_val<uint32_t>(14);
+    const uint32_t defer_ntgt = get_arg_val<uint32_t>(15);
 
     const auto q_acc = TensorAccessor(q_args, q_addr, tile_bytes);
     const auto kv_acc = TensorAccessor(kv_args, kv_addr, tile_bytes);
@@ -247,9 +256,10 @@ void kernel_main() {
     // cb_k holds the band's K tiles as [dt][row] (row stride r_max): the compute's QK matmul then addresses a window
     // of rows as one base offset with transposed tiles. cb_k and cb_v are reserved once (never wrap, popped at the
     // end); rows are pushed as they land, so the compute's cumulative waits still mean "rows 0..n loaded".
-    // Band sharing: the two head-half cores of a band need the same rows. The leader reads them from DRAM (kv or
-    // scratch) and, after each query tile's new rows landed, bumps the follower's ROWS semaphore by their count; the
-    // follower copies those rows from the leader's L1 (cb_k / cb_v sit at the same addresses on every worker).
+    // Band sharing: the two head-half cores of a band need the same rows (cb_k / cb_v sit at the same addresses on
+    // every worker). Each core reads half of the K columns of the new rows (kv or scratch) and writes them into its
+    // partner's L1; the leader also reads V and writes it into the follower. ROWS semaphore counts are in the header
+    // of pass 2.
     cb_reserve_back(cb_k, r_max * d_t);
     cb_reserve_back(cb_v, r_max * v_t);
     const uint32_t k_region = get_write_ptr(cb_k);
@@ -329,44 +339,75 @@ void kernel_main() {
 #endif
         };
 
-        // K rows of this query tile's new window rows + q block 0, one barrier. Band sharing (push model): the leader
-        // reads the rows and NoC-writes them into the follower's L1 (same CB addresses on every worker), then bumps the
-        // follower's ROWS semaphore once after K and once after V: 2 counts per row, so "K of rows < r0 + n_new
-        // landed" is 2 r0 + n_new and "V too" is 2 (r0 + n_new). The follower issues no row reads.
+        // K rows of this query tile's new window rows + q block 0, one barrier. Band sharing (push model): each core
+        // reads its half of the K columns of the new rows and NoC-writes them into its partner's L1 (same CB
+        // addresses), then bumps the partner's ROWS semaphore by n_new; the leader also reads V, writes it into the
+        // follower and bumps it by n_new again. The follower's count is then 2 per row: "K of rows < r0 + n_new
+        // landed" is 2 r0 + n_new and "V too" is 2 (r0 + n_new); the leader's is 1 per row (K halves only): r0 + n_new.
+        // The first query tile's q block is read by the writer (other NoC), which sets the local QW semaphore.
+        constexpr uint32_t k_half = d_t / 2;
+        const uint32_t kc0 = is_leader ? 0 : k_half;  // this core's K columns [kc0, kc0 + kn)
+        const uint32_t kn = is_leader ? k_half : d_t - k_half;
+        bool consts_done = i != 0;
+        if (i == 0 && defer_wait) {
+            // shorter band: build the constants while the long-band cores' first windows are in flight, then wait
+            build_col0();
+            build_mask_table();  // local copies: completed by the first window's read barrier
+            consts_done = true;
+            MaybeDeviceZoneScope("R-WAIT-DEFER");
+            noc_semaphore_wait_min(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_defer_id)), defer_wait);
+        }
+        if (!consts_done && t_first < p_run) {
+            // the first row comes from the scratch rows: build the constants while that signal is still pending
+            const bool ready = t_first < ch.s ? *ring_sem >= 1 : *halo_sem >= num_links;
+            if (!ready) {
+                build_col0();
+                build_mask_table();
+                consts_done = true;
+            }
+        }
         {
             MaybeDeviceZoneScope("R-ROWS");
-            if (is_leader) {
-                for (uint32_t k = 0; k < n_new; ++k) {
-                    pages[k] = row_page(t_first + static_cast<int32_t>(k * swa::TILE), run, p_run, scratch[k]);
-                    read_cols(pages[k], scratch[k], 0, d_t, k_region + (r0 + k) * tile_bytes, r_max * tile_bytes);
-                }
-                issue_q(0);
-                if (i == 0) {
-                    build_col0();        // stores only: pushed before the barrier below
-                    build_mask_table();  // stores + local copies, completed by the barrier below
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_k, n_new * d_t);
-                cb_push_back(cb_q, hb * d_t);
-#if !defined(SWA_ABL_READ)
-                for (uint32_t c = 0; c < d_t; ++c) {  // the new rows of K column c are adjacent in [dt][row]
-                    const uint32_t a = k_region + (c * r_max + r0) * tile_bytes;
-                    noc_async_write(a, get_noc_addr(partner_x, partner_y, a), n_new * tile_bytes);
-                }
-#endif
+            for (uint32_t k = 0; k < n_new; ++k) {
+                pages[k] = row_page(t_first + static_cast<int32_t>(k * swa::TILE), run, p_run, scratch[k]);
+                read_cols(
+                    pages[k], scratch[k], kc0, kn, k_region + (kc0 * r_max + r0 + k) * tile_bytes, r_max * tile_bytes);
+            }
+            if (i == 0) {
+                cb_reserve_back(cb_q, hb * d_t);  // the writer reads it into the fresh CB's front
             } else {
                 issue_q(0);
-                if (i == 0) {
-                    build_col0();
-                    build_mask_table();
+            }
+            if (!consts_done) {
+                build_col0();        // stores only: pushed before the barrier below
+                build_mask_table();  // stores + local copies, completed by the barrier below
+            }
+            noc_async_read_barrier();
+#if !defined(SWA_ABL_READ)
+            for (uint32_t c = kc0; c < kc0 + kn; ++c) {  // the new rows of K column c are adjacent in [dt][row]
+                const uint32_t a = k_region + (c * r_max + r0) * tile_bytes;
+                noc_async_write(a, get_noc_addr(partner_x, partner_y, a), n_new * tile_bytes);
+            }
+#endif
+            noc_async_write_barrier();
+            noc_semaphore_inc(partner_rows_sem, n_new);
+            {
+                MaybeDeviceZoneScope("R-WAIT-ROWS");
+                noc_semaphore_wait_min(rows_sem, is_leader ? r0 + n_new : 2 * r0 + n_new);
+            }
+            if (i == 0) {
+                MaybeDeviceZoneScope("R-WAIT-QW");
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_qw_id)), 1);
+            }
+            cb_push_back(cb_k, n_new * d_t);
+            cb_push_back(cb_q, hb * d_t);
+            if (i == 0) {
+                const uint32_t sem = get_semaphore(sem_defer_id);
+                for (uint32_t t = 0; t < defer_ntgt; ++t) {
+                    const uint32_t xy = get_arg_val<uint32_t>(16 + t);
+                    noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem), 1);
                 }
-                {
-                    MaybeDeviceZoneScope("R-WAIT-ROWS");
-                    noc_semaphore_wait_min(rows_sem, 2 * r0 + n_new);
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_k, n_new * d_t);
-                cb_push_back(cb_q, hb * d_t);
             }
         }
         row_idx += n_new;
@@ -393,11 +434,6 @@ void kernel_main() {
             }
             cb_push_back(cb_mask, win);
         }
-        if (is_leader) {
-            noc_async_write_barrier();                   // K rows landed in the follower
-            noc_semaphore_inc(partner_rows_sem, n_new);  // -> 2 r0 + n_new
-        }
-
         {
             MaybeDeviceZoneScope("R-ROWS-V");
             if (is_leader) {

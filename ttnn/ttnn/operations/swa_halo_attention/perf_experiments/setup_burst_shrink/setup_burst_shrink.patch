@@ -1,0 +1,487 @@
+--- a/ttnn/ttnn/operations/swa_halo_attention/swa_halo_attention_program_descriptor.py
++++ b/ttnn/ttnn/operations/swa_halo_attention/swa_halo_attention_program_descriptor.py
+@@ -7,7 +7,8 @@
+   workers : 4 streams (kv group x head half, HEADS_PER_CORE q heads each) x cores_per_stream cores; a core owns a
+             band of query tiles. reader (NCRISC) loads the band's kv rows (local kv, or scratch rows: the ring-old
+             copy / the peer's halo), masks and q; compute runs the window attention; writer (BRISC) stores out.
+-  ring    : one core. Copies the slot's old ring (bf8) to scratch rows 0-3 as bf16 (signals RING_OLD to every
++  ring    : one core. First reads start / end and every q head's sink datum row once and multicasts them into the
++            workers' cb_scalar + sets their CFG semaphore (the workers read no DRAM page at startup). Copies the slot's old ring (bf8) to scratch rows 0-3 as bf16 (signals RING_OLD to every
+             worker), then rewrites the ring rows of [max(start, end - 128), end) (bf16 -> bf8, per-row merge).
+   fabric  : num_links cores, one fabric connection each to the SP peer. Ready handshake, send this chip's rows
+             the peer needs (its halo + its share of the new ring rows) into the peer's scratch, arrived inc, then
+@@ -60,8 +61,8 @@
+ CB_STAGE, CB_FSCALAR = 0, 1
+ 
+ # Program semaphores
+-SEM_HALO, SEM_RING_OLD, SEM_ARRIVED, SEM_ROWS = 0, 1, 2, 3
+-NUM_PROGRAM_SEMS = 4
++SEM_HALO, SEM_RING_OLD, SEM_ARRIVED, SEM_ROWS, SEM_CFG, SEM_QREADY = 0, 1, 2, 3, 4, 5
++NUM_PROGRAM_SEMS = 6
+ 
+ SCALAR_SLOT_BYTES = 64
+ 
+@@ -166,6 +167,35 @@
+ # ---------------------------------------------------------------------------
+ # The mesh program
+ # ---------------------------------------------------------------------------
++def _mcast_rects(mesh_device, cores):
++    """Worker cores as NoC-coordinate rectangles [(x0, y0, x1, y1, count)]: rows with the same x-span merged."""
++    by_row = {}
++    for c in cores:
++        by_row.setdefault(c.y, []).append(c.x)
++    spans = []  # (x0, x1, y0, y1)
++    for y in sorted(by_row):
++        xs = sorted(by_row[y])
++        runs, a = [], xs[0]
++        for p, x in zip(xs, xs[1:] + [None]):
++            if x != p + 1:
++                runs.append((a, p))
++                a = x
++        for x0, x1 in runs:
++            for i, (sx0, sx1, sy0, sy1) in enumerate(spans):
++                if (sx0, sx1) == (x0, x1) and sy1 == y - 1:
++                    spans[i] = (sx0, sx1, sy0, y)
++                    break
++            else:
++                spans.append((x0, x1, y, y))
++    out = []
++    for x0, x1, y0, y1 in spans:
++        a = mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x0, y0))
++        b = mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x1, y1))
++        out.append((a.x, a.y, b.x, b.y, (x1 - x0 + 1) * (y1 - y0 + 1)))
++    assert sum(r[4] for r in out) == len(cores)
++    return out
++
++
+ def _ablation_defines():
+     """Perf ablation switches (SWA_ABLATE=compute,exp,softmax,read,write): stub a stage's payload, keep its sync.
+     Measurement only; never set in production."""
+@@ -266,7 +296,8 @@
+         _cb(CB_RSUM, ttnn.float32, TILE_FP32, HEADS_BLOCK, worker_crs),
+         _cb(CB_O, ttnn.float32, TILE_FP32, HEADS_BLOCK * v_t, worker_crs),
+         _cb(CB_OUT, ttnn.bfloat16, TILE_BF16, HEADS_BLOCK * v_t * OUT_DEPTH, worker_crs),
+-        _cb(CB_SCALAR_RD, ttnn.uint32, SCALAR_SLOT_BYTES, 3, worker_crs),
++        # [start 64 B][end 64 B][sink datum row (64 B) of every q head], multicast by the ring core (+ CFG)
++        _cb(CB_SCALAR_RD, ttnn.uint32, SCALAR_SLOT_BYTES, 2 + num_q_heads, _crs(worker_cores + [ring_core])),
+         _cb(CB_MASK_TBL, ttnn.bfloat16, TILE_BF16, NUM_MASK_TBL, worker_crs),
+         # ring core
+         _cb(CB_RIN, ttnn.bfloat8_b, bf8_tile, kv_t * RING_DEPTH_ROWS, ring_crs),
+@@ -300,9 +331,9 @@
+             HEADS_PER_CORE,
+         ]
+         + geom_ct
+-        + [r_max, HEADS_BLOCK, SEM_ROWS]
++        + [r_max, HEADS_BLOCK, SEM_ROWS, SEM_CFG, SEM_QREADY]
+     )
+-    for t in (q, kv, state.scratch, sink, start, end):
++    for t in (q, kv, state.scratch):
+         reader_ct += _accessor_ct(t)
+     compute_ct = [
+         CB_Q,
+@@ -330,11 +361,12 @@
+         HEADS_BLOCK,
+         CB_PSINK,
+     ]
+-    writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles, HEADS_BLOCK] + _accessor_ct(out)
++    writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles, HEADS_BLOCK, CB_Q, d_t, q_rows_t, SEM_QREADY]
++    writer_ct += _accessor_ct(out) + _accessor_ct(q)
+ 
+     # ---- ring core kernels ----
+-    ring_reader_ct = [CB_RIN, CB_NIN, CB_RSCALAR, SEM_HALO, slots] + geom_ct
+-    for t in (key_ring, value_ring, kv, state.scratch, slot, start, end):
++    ring_reader_ct = [CB_RIN, CB_NIN, CB_RSCALAR, SEM_HALO, slots] + geom_ct + [CB_SCALAR_RD, SEM_CFG, num_q_heads, TILE_FP32]
++    for t in (key_ring, value_ring, kv, state.scratch, slot, start, end, sink):
+         ring_reader_ct += _accessor_ct(t)
+     ring_compute_ct = [CB_RIN, CB_ROUT, CB_NIN, CB_NOUT, kv_t, ring_t * num_kv_heads, (HALO_ROWS + 1) * num_kv_heads]
+     ring_writer_ct = [CB_ROUT, CB_NOUT, CB_RMW, CB_RSCALAR, SEM_RING_OLD, slots, bf8_tile] + geom_ct
+@@ -347,6 +379,7 @@
+         fabric_ct += _accessor_ct(t)
+ 
+     worker_notify = [_pack_xy(c) for c in worker_noc]
++    rects = _mcast_rects(mesh_device, worker_cores)
+     fabric_notify = worker_notify + [_pack_xy(ring_noc)]
+ 
+     fabric_2d = "1D" not in str(ttnn.get_fabric_config())
+@@ -367,9 +400,6 @@
+                     q.buffer_address(),
+                     kv.buffer_address(),
+                     state.scratch.buffer_address(),
+-                    sink.buffer_address(),
+-                    start.buffer_address(),
+-                    end.buffer_address(),
+                     sp_row,
+                     g,
+                     head0,
+@@ -380,7 +410,7 @@
+                     partner.y,
+                 ]
+                 compute_rt[core.x][core.y] = [n]
+-                writer_rt[core.x][core.y] = [out.buffer_address(), qt0, n, head0]
++                writer_rt[core.x][core.y] = [out.buffer_address(), qt0, n, head0, q.buffer_address()]
+ 
+             ring_reader_rt = ttnn.RuntimeArgs()
+             ring_reader_rt[ring_core.x][ring_core.y] = [
+@@ -392,7 +422,9 @@
+                 start.buffer_address(),
+                 end.buffer_address(),
+                 sp_row,
+-            ]
++                sink.buffer_address(),
++                len(rects),
++            ] + [v for r in rects for v in r]
+             ring_writer_rt = ttnn.RuntimeArgs()
+             ring_writer_rt[ring_core.x][ring_core.y] = [
+                 key_ring.buffer_address(),
+--- a/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_reader.cpp
++++ b/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_reader.cpp
+@@ -55,9 +55,8 @@
+         default: return BF_NINF;
+     }
+ }
+-// one face by NCRISC word stores (128 stores, ~0.7 us); (a, j) are the face-local row / column. The cb_col0 build
+-// (16 faces, ~10.8 us measured) runs under the first window's DRAM flight, which lands later (Perf 1: ~59 us); if the
+-// startup gets faster it becomes exposed -- then write only the distinct faces and copy the rest locally.
++// one face by NCRISC word stores (128 stores, ~0.7 us); (a, j) are the face-local row / column. Only the distinct
++// faces are stored; the rest are local NoC copies (cb_col0: 7 stored faces of 16, ~5.9 us).
+ template <uint32_t kind>
+ FORCE_INLINE void store_face(uint32_t addr) {
+     volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+@@ -117,12 +116,11 @@
+     [[maybe_unused]] constexpr uint32_t r_max = get_compile_time_arg_val(22);  // K row stride in cb_k
+     [[maybe_unused]] constexpr uint32_t hb = get_compile_time_arg_val(23);     // heads per compute block
+     [[maybe_unused]] constexpr uint32_t sem_rows_id = get_compile_time_arg_val(24);
+-    constexpr auto q_args = TensorAccessorArgs<25>();
++    [[maybe_unused]] constexpr uint32_t sem_cfg_id = get_compile_time_arg_val(25);
++    [[maybe_unused]] constexpr uint32_t sem_qready_id = get_compile_time_arg_val(26);
++    constexpr auto q_args = TensorAccessorArgs<27>();
+     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
+     constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
+-    constexpr auto sink_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
+-    constexpr auto start_args = TensorAccessorArgs<sink_args.next_compile_time_args_offset()>();
+-    constexpr auto end_args = TensorAccessorArgs<start_args.next_compile_time_args_offset()>();
+     static_assert(ring_t == swa::HALO_ROWS, "window = ring = 4 tile-rows");
+ 
+     constexpr uint32_t tile_bytes = get_tile_size(cb_q);
+@@ -136,40 +134,53 @@
+     const uint32_t q_addr = get_arg_val<uint32_t>(0);
+     const uint32_t kv_addr = get_arg_val<uint32_t>(1);
+     const uint32_t scr_addr = get_arg_val<uint32_t>(2);
+-    const uint32_t sink_addr = get_arg_val<uint32_t>(3);
+-    const uint32_t start_addr = get_arg_val<uint32_t>(4);
+-    const uint32_t end_addr = get_arg_val<uint32_t>(5);
+-    const uint32_t sp_row = get_arg_val<uint32_t>(6);
+-    const uint32_t g = get_arg_val<uint32_t>(7);
+-    const uint32_t head0 = get_arg_val<uint32_t>(8);
+-    const uint32_t qt0 = get_arg_val<uint32_t>(9);
+-    const uint32_t band = get_arg_val<uint32_t>(10);
+-    const bool is_leader = get_arg_val<uint32_t>(11) != 0;  // reads the band's rows and pushes them to the follower
+-    const uint32_t partner_x = get_arg_val<uint32_t>(12);
+-    const uint32_t partner_y = get_arg_val<uint32_t>(13);
++    const uint32_t sp_row = get_arg_val<uint32_t>(3);
++    const uint32_t g = get_arg_val<uint32_t>(4);
++    const uint32_t head0 = get_arg_val<uint32_t>(5);
++    const uint32_t qt0 = get_arg_val<uint32_t>(6);
++    const uint32_t band = get_arg_val<uint32_t>(7);
++    const bool is_leader = get_arg_val<uint32_t>(8) != 0;  // reads the band's rows and pushes them to the follower
++    const uint32_t partner_x = get_arg_val<uint32_t>(9);
++    const uint32_t partner_y = get_arg_val<uint32_t>(10);
+ 
+     const auto q_acc = TensorAccessor(q_args, q_addr, tile_bytes);
+     const auto kv_acc = TensorAccessor(kv_args, kv_addr, tile_bytes);
+     const auto scr_acc = TensorAccessor(scr_args, scr_addr, tile_bytes);
+-    const auto sink_acc = TensorAccessor(sink_args, sink_addr, sink_tile_bytes);
+-    const auto start_acc = TensorAccessor(start_args, start_addr, 64);
+-    const auto end_acc = TensorAccessor(end_args, end_addr, 64);
+ 
+     const uint32_t scalar_l1 = get_write_ptr(cb_scalar);
+     const uint32_t mask_tbl = get_write_ptr(cb_mask_tbl);  // fresh CB: the write pointer is the reserve address
+-    // Startup (critical-first): only the chunk scalars, the sink datum rows and the reduce scaler before the first
+-    // window is issued. cb_col0 is built by pure stores right after the first window's reads are issued and pushed
+-    // before their barrier (the compute's sink prologue needs it before its first QK); the mask table is built under
+-    // the same DRAM flight and completes at that barrier, before the first mask copy.
++    // Startup: the chunk scalars and the sink datum rows arrive by multicast (no DRAM read), then the first window is
++    // issued. The constant tiles are built once, where this NCRISC would otherwise idle: before a HALO / RING wait
++    // that is not yet satisfied, else right after the first window's reads are issued. cb_col0 is pushed before the
++    // first window's read barrier (the compute's sink prologue needs it before its first QK); the mask table's local
++    // copies complete at that barrier, before the first mask copy.
+     auto build_col0 = [&]() {
+         MaybeDeviceZoneScope("R-CONST-COL0");
+         using namespace swa_const;
+         cb_reserve_back(cb_col0, COL0_TILES);
+         const uint32_t t = get_write_ptr(cb_col0);
+-        store_tile<K_E0, K_ZERO, K_E0, K_ZERO>(t + 0 * tile_bytes);           // E0: 1 at col 0
+-        store_tile<K_Z, K_ONE, K_Z, K_ONE>(t + 1 * tile_bytes);               // Z: 0 at col 0, 1 elsewhere
+-        store_tile<K_TRI_GT0, K_ZERO, K_COL0, K_TRI_GT>(t + 2 * tile_bytes);  // FIRST0: FIRST with col 0 = 0
+-        store_tile<K_COL0, K_NINF, K_COL0, K_NINF>(t + 3 * tile_bytes);       // FULL0: FULL with col 0 = 0
++        // only the 7 distinct faces (of 16) by stores, the rest replicated by local NoC writes (own L1 -> own L1, the
++        // zero page for zero faces), completed by a WRITE barrier: the window's reads in flight are not waited for,
++        // so cb_col0 is still pushed before the first window's read barrier (Perf 2: 10.8 -> 5.9 us).
++        const uint32_t E0 = t, Z = t + tile_bytes, F0 = t + 2 * tile_bytes, U0 = t + 3 * tile_bytes;
++        store_face<K_E0>(E0);
++        store_face<K_Z>(Z);
++        store_face<K_ONE>(Z + FACE);
++        store_face<K_TRI_GT0>(F0);
++        store_face<K_COL0>(F0 + 2 * FACE);
++        store_face<K_TRI_GT>(F0 + 3 * FACE);
++        store_face<K_NINF>(U0 + FACE);
++        auto self = [](uint32_t a) { return get_noc_addr(a); };
++        noc_async_write(E0, self(E0 + 2 * FACE), FACE);
++        noc_async_write(MEM_ZEROS_BASE, self(E0 + FACE), FACE);
++        noc_async_write(MEM_ZEROS_BASE, self(E0 + 3 * FACE), FACE);
++        noc_async_write(Z, self(Z + 2 * FACE), FACE);
++        noc_async_write(Z + FACE, self(Z + 3 * FACE), FACE);
++        noc_async_write(MEM_ZEROS_BASE, self(F0 + FACE), FACE);
++        noc_async_write(F0 + 2 * FACE, self(U0), FACE);
++        noc_async_write(F0 + 2 * FACE, self(U0 + 2 * FACE), FACE);
++        noc_async_write(U0 + FACE, self(U0 + 3 * FACE), FACE);
++        noc_async_write_barrier();
+         cb_push_back(cb_col0, COL0_TILES);
+     };
+     auto build_mask_table = [&]() {
+@@ -189,24 +200,32 @@
+         zero_local(diag + 2 * FACE, FACE);
+         // the local copies complete under the caller's next read barrier, before any mask copy is issued
+     };
++    // start / end and every q head's sink datum row arrive by multicast from the ring core (cb_scalar = [start 64 B]
++    // [end 64 B][sink row of q head h at 128 + 64 h]), then CFG is set. Perf 2: 116 workers reading the same 2 scalar
++    // pages was a DRAM hot spot that staggered the first-window issue (R-SETUP ended 2.8-21 us; now 4.2-4.6 us).
++    // The local work (sink tile zero fill, reduce scaler) runs while the multicast is in flight.
+     {
+         MaybeDeviceZoneScope("R-SETUP");
+-        swa::issue_scalar_read(start_acc, scalar_l1);
+-        swa::issue_scalar_read(end_acc, scalar_l1 + 64);
+         cb_reserve_back(cb_sink_in, heads_per_core);
+-        {
+-            const uint32_t l1 = get_write_ptr(cb_sink_in);
+-            for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
+-                // the compute consumes the sink with a scalar broadcast (datum 0 only): read its 64 B row, zero the
+-                // rest of face 0
+-                const uint32_t t = l1 + hh * sink_tile_bytes;
+-                noc_async_read(sink_acc.get_noc_addr(head0 + hh), t, 64);
+-                swa_const::zero_local(t + 64, 1024 - 64);
+-            }
++        const uint32_t l1 = get_write_ptr(cb_sink_in);
++        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
++            swa_const::zero_local(l1 + hh * sink_tile_bytes + 64, 1024 - 64);
+         }
+         dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+             1.0f);
+-        noc_async_read_barrier();
++        {
++            MaybeDeviceZoneScope("R-WAIT-CFG");
++            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_cfg_id)), 1);
++        }
++        for (uint32_t hh = 0; hh < heads_per_core; ++hh) {
++            volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + hh * sink_tile_bytes);
++            volatile tt_l1_ptr uint32_t* src =
++                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scalar_l1 + 128 + (head0 + hh) * 64);
++            for (uint32_t w = 0; w < 16; ++w) {
++                dst[w] = src[w];
++            }
++        }
++        noc_async_read_barrier();  // the zero fills
+         cb_push_back(cb_sink_in, heads_per_core);
+     }
+     const swa::Chunk ch = swa::make_chunk(swa::scalar_at(scalar_l1), swa::scalar_at(scalar_l1 + 64), rows);
+@@ -243,6 +262,15 @@
+         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ring_old_id));
+     bool halo_ready = false;
+     bool ring_ready = false;
++    // the constant tiles are built once, at the first point where this NCRISC would otherwise idle (see Startup)
++    bool consts_built = false;
++    auto build_consts = [&]() {
++        if (!consts_built) {
++            build_col0();
++            build_mask_table();
++            consts_built = true;
++        }
++    };
+ 
+     // cb_k holds the band's K tiles as [dt][row] (row stride r_max): the compute's QK matmul then addresses a window
+     // of rows as one base offset with transposed tiles. cb_k and cb_v are reserved once (never wrap, popped at the
+@@ -268,6 +296,9 @@
+         }
+         if (t < ch.s) {
+             if (!ring_ready) {
++                if (*ring_sem < 1) {
++                    build_consts();
++                }
+                 MaybeDeviceZoneScope("R-WAIT-RING");
+                 noc_semaphore_wait_min(ring_sem, 1);
+                 ring_ready = true;
+@@ -277,6 +308,9 @@
+             return (g * nslots + slot) * kv_t;
+         }
+         if (!halo_ready) {
++            if (*halo_sem < num_links) {
++                build_consts();
++            }
+             MaybeDeviceZoneScope("R-WAIT-HALO");
+             noc_semaphore_wait_min(halo_sem, num_links);
+             halo_ready = true;
+@@ -318,6 +352,9 @@
+                 MaybeDeviceZoneScope("R-RES-Q");
+                 cb_reserve_back(cb_q, hb * d_t);
+             }
++            if (i == 0 && h0 == 0) {
++                return;  // the first q block is read by the writer on NoC 1 (QREADY)
++            }
+             const uint32_t l1 = get_write_ptr(cb_q);
+ #if !defined(SWA_ABL_READ)
+             for (uint32_t hh = 0; hh < hb; ++hh) {
+@@ -342,11 +379,15 @@
+                 }
+                 issue_q(0);
+                 if (i == 0) {
+-                    build_col0();        // stores only: pushed before the barrier below
+-                    build_mask_table();  // stores + local copies, completed by the barrier below
++                    build_consts();
+                 }
+                 noc_async_read_barrier();
+                 cb_push_back(cb_k, n_new * d_t);
++                if (i == 0) {
++                    MaybeDeviceZoneScope("R-WAIT-Q0");
++                    noc_semaphore_wait_min(
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_qready_id)), 1);
++                }
+                 cb_push_back(cb_q, hb * d_t);
+ #if !defined(SWA_ABL_READ)
+                 for (uint32_t c = 0; c < d_t; ++c) {  // the new rows of K column c are adjacent in [dt][row]
+@@ -357,8 +398,7 @@
+             } else {
+                 issue_q(0);
+                 if (i == 0) {
+-                    build_col0();
+-                    build_mask_table();
++                    build_consts();
+                 }
+                 {
+                     MaybeDeviceZoneScope("R-WAIT-ROWS");
+@@ -366,6 +406,11 @@
+                 }
+                 noc_async_read_barrier();
+                 cb_push_back(cb_k, n_new * d_t);
++                if (i == 0) {
++                    MaybeDeviceZoneScope("R-WAIT-Q0");
++                    noc_semaphore_wait_min(
++                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_qready_id)), 1);
++                }
+                 cb_push_back(cb_q, hb * d_t);
+             }
+         }
+--- a/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_writer.cpp
++++ b/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_writer.cpp
+@@ -1,7 +1,7 @@
+ // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+ // SPDX-License-Identifier: Apache-2.0
+ 
+-// swa_halo_attention worker writer (BRISC): each item's 4 bf16 tiles go to out[qt, 4h .. 4h+3] (heads
++// swa_halo_attention worker writer (BRISC): first reads the first q block on NoC 1 (see below); then each item's 4 bf16 tiles go to out[qt, 4h .. 4h+3] (heads
+ // concatenated along the width). One barrier per item; cb_out is double-buffered so the next item computes
+ // while this one drains.
+ 
+@@ -17,7 +17,12 @@
+     constexpr uint32_t v_t = get_compile_time_arg_val(2);
+     constexpr uint32_t out_row_tiles = get_compile_time_arg_val(3);
+     constexpr uint32_t hb = get_compile_time_arg_val(4);  // heads per compute block
+-    constexpr auto out_args = TensorAccessorArgs<5>();
++    [[maybe_unused]] constexpr uint32_t cb_q = get_compile_time_arg_val(5);
++    [[maybe_unused]] constexpr uint32_t d_t = get_compile_time_arg_val(6);
++    [[maybe_unused]] constexpr uint32_t q_rows_t = get_compile_time_arg_val(7);
++    [[maybe_unused]] constexpr uint32_t sem_qready_id = get_compile_time_arg_val(8);
++    constexpr auto out_args = TensorAccessorArgs<9>();
++    constexpr auto q_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+     constexpr uint32_t tile_bytes = get_tile_size(cb_out);
+ 
+     const uint32_t out_addr = get_arg_val<uint32_t>(0);
+@@ -26,6 +31,23 @@
+     const uint32_t head0 = get_arg_val<uint32_t>(3);
+     const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
+ 
++    // The first query tile's q block 0 is read here on this RISC's NoC (NoC 1) while the reader reads the first
++    // window's K rows on NoC 0: the startup burst uses both NoCs (Perf 2). cb_q is fresh, so its write
++    // pointer is the base on both RISCs; the reader reserves / pushes it and waits QREADY before the push.
++    {
++        MaybeDeviceZoneScope("W-Q0");
++        const auto q_acc = TensorAccessor(q_args, get_arg_val<uint32_t>(4), tile_bytes);
++        const uint32_t l1 = get_write_ptr(cb_q);
++        for (uint32_t hh = 0; hh < hb; ++hh) {
++            const uint32_t page0 = ((head0 + hh) * q_rows_t + qt0) * d_t;
++            for (uint32_t c = 0; c < d_t; ++c) {
++                noc_async_read_page(page0 + c, q_acc, l1 + (hh * d_t + c) * tile_bytes);
++            }
++        }
++        noc_async_read_barrier();
++        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_qready_id)) = 1;
++    }
++
+     // the compute packs one head block [hb heads x v_t tiles] at a time, head-major: the block's heads are adjacent in
+     // out's width, so a block is hb * v_t consecutive out pages
+     for (uint32_t i = 0; i < band; ++i) {
+--- a/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_ring_reader.cpp
++++ b/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_ring_reader.cpp
+@@ -31,13 +31,18 @@
+     [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(11);
+     [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(12);
+     [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(13);
+-    constexpr auto kr_args = TensorAccessorArgs<14>();
++    [[maybe_unused]] constexpr uint32_t cb_bcast = get_compile_time_arg_val(14);  // workers' cb_scalar (same address)
++    [[maybe_unused]] constexpr uint32_t sem_cfg_id = get_compile_time_arg_val(15);
++    [[maybe_unused]] constexpr uint32_t num_q_heads = get_compile_time_arg_val(16);
++    [[maybe_unused]] constexpr uint32_t sink_page_bytes = get_compile_time_arg_val(17);
++    constexpr auto kr_args = TensorAccessorArgs<18>();
+     constexpr auto vr_args = TensorAccessorArgs<kr_args.next_compile_time_args_offset()>();
+     constexpr auto kv_args = TensorAccessorArgs<vr_args.next_compile_time_args_offset()>();
+     constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
+     constexpr auto slot_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
+     constexpr auto start_args = TensorAccessorArgs<slot_args.next_compile_time_args_offset()>();
+     constexpr auto end_args = TensorAccessorArgs<start_args.next_compile_time_args_offset()>();
++    [[maybe_unused]] constexpr auto sink_args = TensorAccessorArgs<end_args.next_compile_time_args_offset()>();
+     constexpr uint32_t bf8_bytes = get_tile_size(cb_rin);
+     constexpr uint32_t bf16_bytes = get_tile_size(cb_nin);
+ 
+@@ -59,6 +64,37 @@
+     swa::issue_scalar_read(TensorAccessor(slot_args, slot_addr, 64), scalar_l1);
+     swa::issue_scalar_read(TensorAccessor(start_args, start_addr, 64), scalar_l1 + 64);
+     swa::issue_scalar_read(TensorAccessor(end_args, end_addr, 64), scalar_l1 + 128);
++    // Perf 2: this core reads start / end and every head's sink datum row ONCE per chip and multicasts
++    // them into the workers' cb_scalar (same L1 address on every worker), then sets their CFG semaphore. The workers
++    // read no DRAM page at startup: before, 116 workers read the same 2 scalar pages (+ the sink pages), a DRAM hot
++    // spot that staggered the first-window issue by up to ~18 us.
++    const uint32_t bcast_l1 = get_write_ptr(cb_bcast);
++    {
++        DeviceZoneScopedN("RR-BCAST");
++        swa::issue_scalar_read(TensorAccessor(start_args, start_addr, 64), bcast_l1);
++        swa::issue_scalar_read(TensorAccessor(end_args, end_addr, 64), bcast_l1 + 64);
++        const auto sink_acc = TensorAccessor(sink_args, get_arg_val<uint32_t>(8), sink_page_bytes);
++        for (uint32_t h = 0; h < num_q_heads; ++h) {
++            noc_async_read(sink_acc.get_noc_addr(h), bcast_l1 + 128 + h * 64, 64);
++        }
++        noc_async_read_barrier();
++        const uint32_t n_rects = get_arg_val<uint32_t>(9);
++        volatile tt_l1_ptr uint32_t* cfg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_cfg_id));
++        *cfg = 1;
++        for (uint32_t r = 0; r < n_rects; ++r) {
++            uint32_t x0 = get_arg_val<uint32_t>(10 + 5 * r), y0 = get_arg_val<uint32_t>(11 + 5 * r);
++            uint32_t x1 = get_arg_val<uint32_t>(12 + 5 * r), y1 = get_arg_val<uint32_t>(13 + 5 * r);
++            const uint32_t n = get_arg_val<uint32_t>(14 + 5 * r);
++            if (noc_index == 1) {  // NoC 1 walks the grid the other way: its multicast start is the far corner
++                uint32_t t = x0; x0 = x1; x1 = t;
++                t = y0; y0 = y1; y1 = t;
++            }
++            noc_async_write_multicast(
++                bcast_l1, get_noc_multicast_addr(x0, y0, x1, y1, bcast_l1), 128 + num_q_heads * 64, n);
++            // same NoC, same rectangle: the flag lands after the data
++            noc_semaphore_set_multicast(get_semaphore(sem_cfg_id), get_noc_multicast_addr(x0, y0, x1, y1, get_semaphore(sem_cfg_id)), n);
++        }
++    }
+     noc_async_read_barrier();
+     const uint32_t slot = swa::scalar_at(scalar_l1);
+     const swa::Chunk ch = swa::make_chunk(swa::scalar_at(scalar_l1 + 64), swa::scalar_at(scalar_l1 + 128), rows);
+@@ -115,4 +151,5 @@
+             cb_push_back(cb_nin, kv_t);
+         }
+     }
++    noc_async_write_barrier();
+ }

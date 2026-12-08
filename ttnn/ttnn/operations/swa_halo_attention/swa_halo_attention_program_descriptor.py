@@ -61,7 +61,9 @@ CB_STAGE, CB_FSCALAR = 0, 1
 
 # Program semaphores
 SEM_HALO, SEM_RING_OLD, SEM_ARRIVED, SEM_ROWS = 0, 1, 2, 3
-NUM_PROGRAM_SEMS = 4
+SEM_DEFER = 4  # a shorter-band worker's first window waits for its kv group's long-band leaders (Perf 2)
+SEM_QW = 5  # worker-local: the writer read the first query tile's q block into cb_q (Perf 2)
+NUM_PROGRAM_SEMS = 6
 
 SCALAR_SLOT_BYTES = 64
 
@@ -234,6 +236,23 @@ def build_mesh_program_descriptor(
                 partner = all_cores[(s ^ 1) * cps + i]
                 workers.append((all_cores[s * cps + i], s, qt0, n, mesh_device.worker_core_from_logical_core(partner)))
     worker_cores = [w[0] for w in workers]
+    # First-window deferral (Perf 2): per kv group, every long-band leader signals every shorter-band core of the group
+    # (both head halves) once its first K + q landed; a shorter-band core issues its first window (K half and q) after
+    # all of them. The shorter bands have a block of slack, the long bands are the critical path.
+    defer_args = {}
+    for gi in range(num_kv_heads):
+        grp = [w for w in workers if w[1] // halves == gi]
+        nmax = max(w[3] for w in grp)
+        short = [w for w in grp if w[3] < nmax]
+        long_leaders = [w for w in grp if w[3] == nmax and w[1] % halves == 0]
+        short_xy = [_pack_xy(mesh_device.worker_core_from_logical_core(w[0])) for w in short]
+        for w in grp:
+            if w[3] < nmax:
+                defer_args[(w[0].x, w[0].y)] = [len(long_leaders), 0]
+            elif w[1] % halves == 0:
+                defer_args[(w[0].x, w[0].y)] = [0, len(short_xy)] + short_xy
+            else:
+                defer_args[(w[0].x, w[0].y)] = [0, 0]
     worker_crs = _crs(worker_cores)
     ring_crs = _crs([ring_core])
     fabric_crs = _crs(fabric_cores)
@@ -300,7 +319,7 @@ def build_mesh_program_descriptor(
             HEADS_PER_CORE,
         ]
         + geom_ct
-        + [r_max, HEADS_BLOCK, SEM_ROWS]
+        + [r_max, HEADS_BLOCK, SEM_ROWS, SEM_DEFER, SEM_QW]
     )
     for t in (q, kv, state.scratch, sink, start, end):
         reader_ct += _accessor_ct(t)
@@ -330,7 +349,8 @@ def build_mesh_program_descriptor(
         HEADS_BLOCK,
         CB_PSINK,
     ]
-    writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles, HEADS_BLOCK] + _accessor_ct(out)
+    writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles, HEADS_BLOCK, CB_Q, d_t, q_rows_t, SEM_DEFER, SEM_QW]
+    writer_ct += _accessor_ct(out) + _accessor_ct(q)
 
     # ---- ring core kernels ----
     ring_reader_ct = [CB_RIN, CB_NIN, CB_RSCALAR, SEM_HALO, slots] + geom_ct
@@ -362,6 +382,7 @@ def build_mesh_program_descriptor(
             writer_rt = ttnn.RuntimeArgs()
             for core, s, qt0, n, partner in workers:
                 g = s // halves
+                defer = defer_args[(core.x, core.y)]
                 head0 = g * heads_per_group + (s % halves) * HEADS_PER_CORE
                 reader_rt[core.x][core.y] = [
                     q.buffer_address(),
@@ -378,9 +399,9 @@ def build_mesh_program_descriptor(
                     int(s % halves == 0),
                     partner.x,
                     partner.y,
-                ]
+                ] + defer
                 compute_rt[core.x][core.y] = [n]
-                writer_rt[core.x][core.y] = [out.buffer_address(), qt0, n, head0]
+                writer_rt[core.x][core.y] = [out.buffer_address(), qt0, n, head0, q.buffer_address(), defer[0]]
 
             ring_reader_rt = ttnn.RuntimeArgs()
             ring_reader_rt[ring_core.x][ring_core.y] = [

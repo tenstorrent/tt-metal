@@ -1,0 +1,304 @@
+--- a/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_reader.cpp
++++ b/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_reader.cpp
+@@ -12,8 +12,11 @@
+ //     reader-private constant table built in L1; cb_col0 = [E0, Z, FIRST0, FULL0] (key tile 0's mask + sink column);
+ //   - per (query tile, head block) the q tiles.
+ // Order per query tile is critical-first (Perf 1): K rows + q block 0 under one barrier, then the masks, then V (the
+-// compute waits K before QK and V only before PV). The two head-half cores of a band share its rows: the leader reads
+-// them and pushes them into the follower's L1 (push model, Perf 1).
++// compute waits K before QK and V only before PV). The two head-half cores of a band share its rows (push model):
++// each reads half of the K columns of the new rows and NoC-writes them into its partner's L1; the leader reads V and
++// pushes it into the follower (Perf 2). The first query tile's q block is read by the writer (BRISC, the other NoC),
++// so the first window's K and q travel on both NoCs; the shorter-band cores issue their first window only after the
++// longer-band leaders of their kv group landed theirs (Perf 2, first_window_handoff).
+ 
+ #include <cstdint>
+ #include "api/debug/kernel_profiler.hpp"
+@@ -117,7 +120,9 @@
+     [[maybe_unused]] constexpr uint32_t r_max = get_compile_time_arg_val(22);  // K row stride in cb_k
+     [[maybe_unused]] constexpr uint32_t hb = get_compile_time_arg_val(23);     // heads per compute block
+     [[maybe_unused]] constexpr uint32_t sem_rows_id = get_compile_time_arg_val(24);
+-    constexpr auto q_args = TensorAccessorArgs<25>();
++    [[maybe_unused]] constexpr uint32_t sem_defer_id = get_compile_time_arg_val(25);
++    [[maybe_unused]] constexpr uint32_t sem_qw_id = get_compile_time_arg_val(26);
++    constexpr auto q_args = TensorAccessorArgs<27>();
+     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
+     constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
+     constexpr auto sink_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
+@@ -147,6 +152,10 @@
+     const bool is_leader = get_arg_val<uint32_t>(11) != 0;  // reads the band's rows and pushes them to the follower
+     const uint32_t partner_x = get_arg_val<uint32_t>(12);
+     const uint32_t partner_y = get_arg_val<uint32_t>(13);
++    // first-window deferral (Perf 2): a shorter-band core waits for defer_wait long-band leaders' signals before its
++    // first window; a long-band leader signals defer_ntgt cores (packed NoC xy at args 16..) after its first K + q.
++    const uint32_t defer_wait = get_arg_val<uint32_t>(14);
++    const uint32_t defer_ntgt = get_arg_val<uint32_t>(15);
+ 
+     const auto q_acc = TensorAccessor(q_args, q_addr, tile_bytes);
+     const auto kv_acc = TensorAccessor(kv_args, kv_addr, tile_bytes);
+@@ -247,9 +256,10 @@
+     // cb_k holds the band's K tiles as [dt][row] (row stride r_max): the compute's QK matmul then addresses a window
+     // of rows as one base offset with transposed tiles. cb_k and cb_v are reserved once (never wrap, popped at the
+     // end); rows are pushed as they land, so the compute's cumulative waits still mean "rows 0..n loaded".
+-    // Band sharing: the two head-half cores of a band need the same rows. The leader reads them from DRAM (kv or
+-    // scratch) and, after each query tile's new rows landed, bumps the follower's ROWS semaphore by their count; the
+-    // follower copies those rows from the leader's L1 (cb_k / cb_v sit at the same addresses on every worker).
++    // Band sharing: the two head-half cores of a band need the same rows (cb_k / cb_v sit at the same addresses on
++    // every worker). Each core reads half of the K columns of the new rows (kv or scratch) and writes them into its
++    // partner's L1; the leader also reads V and writes it into the follower. ROWS semaphore counts are in the header
++    // of pass 2.
+     cb_reserve_back(cb_k, r_max * d_t);
+     cb_reserve_back(cb_v, r_max * v_t);
+     const uint32_t k_region = get_write_ptr(cb_k);
+@@ -329,44 +339,75 @@
+ #endif
+         };
+ 
+-        // K rows of this query tile's new window rows + q block 0, one barrier. Band sharing (push model): the leader
+-        // reads the rows and NoC-writes them into the follower's L1 (same CB addresses on every worker), then bumps the
+-        // follower's ROWS semaphore once after K and once after V: 2 counts per row, so "K of rows < r0 + n_new
+-        // landed" is 2 r0 + n_new and "V too" is 2 (r0 + n_new). The follower issues no row reads.
++        // K rows of this query tile's new window rows + q block 0, one barrier. Band sharing (push model): each core
++        // reads its half of the K columns of the new rows and NoC-writes them into its partner's L1 (same CB
++        // addresses), then bumps the partner's ROWS semaphore by n_new; the leader also reads V, writes it into the
++        // follower and bumps it by n_new again. The follower's count is then 2 per row: "K of rows < r0 + n_new
++        // landed" is 2 r0 + n_new and "V too" is 2 (r0 + n_new); the leader's is 1 per row (K halves only): r0 + n_new.
++        // The first query tile's q block is read by the writer (other NoC), which sets the local QW semaphore.
++        constexpr uint32_t k_half = d_t / 2;
++        const uint32_t kc0 = is_leader ? 0 : k_half;  // this core's K columns [kc0, kc0 + kn)
++        const uint32_t kn = is_leader ? k_half : d_t - k_half;
++        bool consts_done = i != 0;
++        if (i == 0 && defer_wait) {
++            // shorter band: build the constants while the long-band cores' first windows are in flight, then wait
++            build_col0();
++            build_mask_table();  // local copies: completed by the first window's read barrier
++            consts_done = true;
++            MaybeDeviceZoneScope("R-WAIT-DEFER");
++            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_defer_id)),
++                                   defer_wait);
++        }
++        if (!consts_done && t_first < p_run) {
++            // the first row comes from the scratch rows: build the constants while that signal is still pending
++            const bool ready = t_first < ch.s ? *ring_sem >= 1 : *halo_sem >= num_links;
++            if (!ready) {
++                build_col0();
++                build_mask_table();
++                consts_done = true;
++            }
++        }
+         {
+             MaybeDeviceZoneScope("R-ROWS");
+-            if (is_leader) {
+-                for (uint32_t k = 0; k < n_new; ++k) {
+-                    pages[k] = row_page(t_first + static_cast<int32_t>(k * swa::TILE), run, p_run, scratch[k]);
+-                    read_cols(pages[k], scratch[k], 0, d_t, k_region + (r0 + k) * tile_bytes, r_max * tile_bytes);
+-                }
++            for (uint32_t k = 0; k < n_new; ++k) {
++                pages[k] = row_page(t_first + static_cast<int32_t>(k * swa::TILE), run, p_run, scratch[k]);
++                read_cols(pages[k], scratch[k], kc0, kn, k_region + (kc0 * r_max + r0 + k) * tile_bytes,
++                          r_max * tile_bytes);
++            }
++            if (i == 0) {
++                cb_reserve_back(cb_q, hb * d_t);  // the writer reads it into the fresh CB's front
++            } else {
+                 issue_q(0);
+-                if (i == 0) {
+-                    build_col0();        // stores only: pushed before the barrier below
+-                    build_mask_table();  // stores + local copies, completed by the barrier below
+-                }
+-                noc_async_read_barrier();
+-                cb_push_back(cb_k, n_new * d_t);
+-                cb_push_back(cb_q, hb * d_t);
++            }
++            if (!consts_done) {
++                build_col0();        // stores only: pushed before the barrier below
++                build_mask_table();  // stores + local copies, completed by the barrier below
++            }
++            noc_async_read_barrier();
+ #if !defined(SWA_ABL_READ)
+-                for (uint32_t c = 0; c < d_t; ++c) {  // the new rows of K column c are adjacent in [dt][row]
+-                    const uint32_t a = k_region + (c * r_max + r0) * tile_bytes;
+-                    noc_async_write(a, get_noc_addr(partner_x, partner_y, a), n_new * tile_bytes);
+-                }
++            for (uint32_t c = kc0; c < kc0 + kn; ++c) {  // the new rows of K column c are adjacent in [dt][row]
++                const uint32_t a = k_region + (c * r_max + r0) * tile_bytes;
++                noc_async_write(a, get_noc_addr(partner_x, partner_y, a), n_new * tile_bytes);
++            }
+ #endif
+-            } else {
+-                issue_q(0);
+-                if (i == 0) {
+-                    build_col0();
+-                    build_mask_table();
+-                }
+-                {
+-                    MaybeDeviceZoneScope("R-WAIT-ROWS");
+-                    noc_semaphore_wait_min(rows_sem, 2 * r0 + n_new);
++            noc_async_write_barrier();
++            noc_semaphore_inc(partner_rows_sem, n_new);
++            {
++                MaybeDeviceZoneScope("R-WAIT-ROWS");
++                noc_semaphore_wait_min(rows_sem, is_leader ? r0 + n_new : 2 * r0 + n_new);
++            }
++            if (i == 0) {
++                MaybeDeviceZoneScope("R-WAIT-QW");
++                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_qw_id)), 1);
++            }
++            cb_push_back(cb_k, n_new * d_t);
++            cb_push_back(cb_q, hb * d_t);
++            if (i == 0) {
++                const uint32_t sem = get_semaphore(sem_defer_id);
++                for (uint32_t t = 0; t < defer_ntgt; ++t) {
++                    const uint32_t xy = get_arg_val<uint32_t>(16 + t);
++                    noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem), 1);
+                 }
+-                noc_async_read_barrier();
+-                cb_push_back(cb_k, n_new * d_t);
+-                cb_push_back(cb_q, hb * d_t);
+             }
+         }
+         row_idx += n_new;
+@@ -393,11 +434,6 @@
+             }
+             cb_push_back(cb_mask, win);
+         }
+-        if (is_leader) {
+-            noc_async_write_barrier();                   // K rows landed in the follower
+-            noc_semaphore_inc(partner_rows_sem, n_new);  // -> 2 r0 + n_new
+-        }
+-
+         {
+             MaybeDeviceZoneScope("R-ROWS-V");
+             if (is_leader) {
+--- a/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_writer.cpp
++++ b/ttnn/ttnn/operations/swa_halo_attention/kernels/swa_halo_attention_writer.cpp
+@@ -3,7 +3,9 @@
+ 
+ // swa_halo_attention worker writer (BRISC): each item's 4 bf16 tiles go to out[qt, 4h .. 4h+3] (heads
+ // concatenated along the width). One barrier per item; cb_out is double-buffered so the next item computes
+-// while this one drains.
++// while this one drains. Before its first output it reads the first query tile's q block into the front of cb_q on
++// this RISC's NoC, so the first window's q does not queue behind K on the reader's NoC (Perf 2); the reader reserves
++// cb_q, waits the local QW semaphore and pushes it.
+ 
+ #include <cstdint>
+ #include "api/debug/kernel_profiler.hpp"
+@@ -17,7 +19,13 @@
+     constexpr uint32_t v_t = get_compile_time_arg_val(2);
+     constexpr uint32_t out_row_tiles = get_compile_time_arg_val(3);
+     constexpr uint32_t hb = get_compile_time_arg_val(4);  // heads per compute block
+-    constexpr auto out_args = TensorAccessorArgs<5>();
++    constexpr uint32_t cb_q = get_compile_time_arg_val(5);
++    constexpr uint32_t d_t = get_compile_time_arg_val(6);
++    constexpr uint32_t q_rows_t = get_compile_time_arg_val(7);
++    constexpr uint32_t sem_defer_id = get_compile_time_arg_val(8);
++    constexpr uint32_t sem_qw_id = get_compile_time_arg_val(9);
++    constexpr auto out_args = TensorAccessorArgs<10>();
++    constexpr auto q_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+     constexpr uint32_t tile_bytes = get_tile_size(cb_out);
+ 
+     const uint32_t out_addr = get_arg_val<uint32_t>(0);
+@@ -25,6 +33,27 @@
+     const uint32_t band = get_arg_val<uint32_t>(2);
+     const uint32_t head0 = get_arg_val<uint32_t>(3);
+     const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
++    const auto q_acc = TensorAccessor(q_args, get_arg_val<uint32_t>(4), tile_bytes);
++    const uint32_t defer_wait = get_arg_val<uint32_t>(5);  // shorter band: the reader's first-window deferral count
++
++    {
++        MaybeDeviceZoneScope("W-Q0");
++        if (defer_wait) {
++            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_defer_id)),
++                                   defer_wait);
++        }
++        const uint32_t l1 = get_write_ptr(cb_q);  // fresh CB: the reader's first reserve returns the same front
++#if !defined(SWA_ABL_READ)
++        for (uint32_t hh = 0; hh < hb; ++hh) {
++            const uint32_t page0 = ((head0 + hh) * q_rows_t + qt0) * d_t;
++            for (uint32_t c = 0; c < d_t; ++c) {
++                noc_async_read_page(page0 + c, q_acc, l1 + (hh * d_t + c) * tile_bytes);
++            }
++        }
++#endif
++        noc_async_read_barrier();
++        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_qw_id)) = 1;
++    }
+ 
+     // the compute packs one head block [hb heads x v_t tiles] at a time, head-major: the block's heads are adjacent in
+     // out's width, so a block is hb * v_t consecutive out pages
+--- a/ttnn/ttnn/operations/swa_halo_attention/swa_halo_attention_program_descriptor.py
++++ b/ttnn/ttnn/operations/swa_halo_attention/swa_halo_attention_program_descriptor.py
+@@ -61,7 +61,9 @@
+ 
+ # Program semaphores
+ SEM_HALO, SEM_RING_OLD, SEM_ARRIVED, SEM_ROWS = 0, 1, 2, 3
+-NUM_PROGRAM_SEMS = 4
++SEM_DEFER = 4  # a shorter-band worker's first window waits for its kv group's long-band leaders (Perf 2)
++SEM_QW = 5  # worker-local: the writer read the first query tile's q block into cb_q (Perf 2)
++NUM_PROGRAM_SEMS = 6
+ 
+ SCALAR_SLOT_BYTES = 64
+ 
+@@ -234,6 +236,23 @@
+                 partner = all_cores[(s ^ 1) * cps + i]
+                 workers.append((all_cores[s * cps + i], s, qt0, n, mesh_device.worker_core_from_logical_core(partner)))
+     worker_cores = [w[0] for w in workers]
++    # First-window deferral (Perf 2): per kv group, every long-band leader signals every shorter-band core of the group
++    # (both head halves) once its first K + q landed; a shorter-band core issues its first window (K half and q) after
++    # all of them. The shorter bands have a block of slack, the long bands are the critical path.
++    defer_args = {}
++    for gi in range(num_kv_heads):
++        grp = [w for w in workers if w[1] // halves == gi]
++        nmax = max(w[3] for w in grp)
++        short = [w for w in grp if w[3] < nmax]
++        long_leaders = [w for w in grp if w[3] == nmax and w[1] % halves == 0]
++        short_xy = [_pack_xy(mesh_device.worker_core_from_logical_core(w[0])) for w in short]
++        for w in grp:
++            if w[3] < nmax:
++                defer_args[(w[0].x, w[0].y)] = [len(long_leaders), 0]
++            elif w[1] % halves == 0:
++                defer_args[(w[0].x, w[0].y)] = [0, len(short_xy)] + short_xy
++            else:
++                defer_args[(w[0].x, w[0].y)] = [0, 0]
+     worker_crs = _crs(worker_cores)
+     ring_crs = _crs([ring_core])
+     fabric_crs = _crs(fabric_cores)
+@@ -300,7 +319,7 @@
+             HEADS_PER_CORE,
+         ]
+         + geom_ct
+-        + [r_max, HEADS_BLOCK, SEM_ROWS]
++        + [r_max, HEADS_BLOCK, SEM_ROWS, SEM_DEFER, SEM_QW]
+     )
+     for t in (q, kv, state.scratch, sink, start, end):
+         reader_ct += _accessor_ct(t)
+@@ -330,7 +349,8 @@
+         HEADS_BLOCK,
+         CB_PSINK,
+     ]
+-    writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles, HEADS_BLOCK] + _accessor_ct(out)
++    writer_ct = [CB_OUT, HEADS_PER_CORE, v_t, out_row_tiles, HEADS_BLOCK, CB_Q, d_t, q_rows_t, SEM_DEFER, SEM_QW]
++    writer_ct += _accessor_ct(out) + _accessor_ct(q)
+ 
+     # ---- ring core kernels ----
+     ring_reader_ct = [CB_RIN, CB_NIN, CB_RSCALAR, SEM_HALO, slots] + geom_ct
+@@ -362,6 +382,7 @@
+             writer_rt = ttnn.RuntimeArgs()
+             for core, s, qt0, n, partner in workers:
+                 g = s // halves
++                defer = defer_args[(core.x, core.y)]
+                 head0 = g * heads_per_group + (s % halves) * HEADS_PER_CORE
+                 reader_rt[core.x][core.y] = [
+                     q.buffer_address(),
+@@ -378,9 +399,9 @@
+                     int(s % halves == 0),
+                     partner.x,
+                     partner.y,
+-                ]
++                ] + defer
+                 compute_rt[core.x][core.y] = [n]
+-                writer_rt[core.x][core.y] = [out.buffer_address(), qt0, n, head0]
++                writer_rt[core.x][core.y] = [out.buffer_address(), qt0, n, head0, q.buffer_address(), defer[0]]
+ 
+             ring_reader_rt = ttnn.RuntimeArgs()
+             ring_reader_rt[ring_core.x][ring_core.y] = [

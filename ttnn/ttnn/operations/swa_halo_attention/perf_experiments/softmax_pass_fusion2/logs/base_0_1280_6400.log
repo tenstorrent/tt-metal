@@ -1,0 +1,106 @@
+[xrun] exabox login node: running on the reserved node, not here
+SAFE_PYTEST: Waiting for device lock...
+[2026-12-08 22:15:22] SAFE_PYTEST: waiting for device (20s) — holder pid=1665620 cmd="flock -w 20 9 " parent pid=1664320 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all ttnn/ttnn/operations/swa_halo_attention/perf_experiments/first_window_handoff/test_fw.p"
+[2026-12-08 22:15:42] SAFE_PYTEST: waiting for device (40s) — holder pid=1666276 cmd="flock -w 20 9 " parent pid=1664320 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all ttnn/ttnn/operations/swa_halo_attention/perf_experiments/first_window_handoff/test_fw.p"
+[2026-12-08 22:16:02] SAFE_PYTEST: waiting for device (60s) — holder pid=1667039 cmd="flock -w 20 9 " parent pid=1664320 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all ttnn/ttnn/operations/swa_halo_attention/perf_experiments/first_window_handoff/test_fw.p"
+[2026-12-08 22:16:22] SAFE_PYTEST: waiting for device (80s) — holder pid=1668103 cmd="flock -w 20 9 " parent pid=1664320 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all ttnn/ttnn/operations/swa_halo_attention/perf_experiments/first_window_handoff/test_fw.p"
+[2026-12-08 22:16:42] SAFE_PYTEST: waiting for device (100s) — holder pid=1668863 cmd="flock -w 20 9 " parent pid=1664320 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all ttnn/ttnn/operations/swa_halo_attention/perf_experiments/first_window_handoff/test_fw.p"
+[2026-12-08 22:17:02] SAFE_PYTEST: waiting for device (120s) — holder pid=1671036 cmd="flock -w 20 9 " parent pid=1664320 cmd="/bin/bash scripts/run_safe_pytest.sh --no-precompile --run-all ttnn/ttnn/operations/swa_halo_attention/perf_experiments/first_window_handoff/test_fw.p"
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+PRECOMPILE: off (disabled) — kernels compile on demand
+SAFE_PYTEST: python -m tracy -r -m pytest -x ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py -s
+========================================
+2026-12-08 22:17:20.624 | INFO     | __main__:main:381 - Using port 8086
+2026-12-08 22:17:20.624 | INFO     | tracy:run_report_setup:91 - Verifying tracy profiling tools
+2026-12-08 22:17:20.951 | INFO     | __main__:run_workload:416 - Test process started
+2026-12-08 22:17:24.024 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/dstoiljkovic/.cache/ttnn,model_cache_path=/home/dstoiljkovic/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,std::nullopt}
+============================= test session starts ==============================
+platform linux -- Python 3.10.22, pytest-9.0.3, pluggy-1.7.0 -- /data/dstoiljkovic/tt-metal-exabox/python_env/bin/python
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /data/dstoiljkovic/tt-metal-exabox
+configfile: pytest.ini
+plugins: benchmark-5.2.3, github-actions-annotate-failures-0.3.0, timeout-2.4.0, split-0.11.0, dash-2.15.0, cov-7.0.0, repeat-0.9.4, anyio-4.16.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 1 item
+
+ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py::test_spf2[blackhole-device_params0-mesh_device0] 2026-12-08 22:17:31.791 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:252)
+2026-12-08 22:17:31.791 | info     |             UMD | Cluster constructor started. (cluster.cpp:434)
+2026-12-08 22:17:31.792 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:137)
+2026-12-08 22:17:31.792 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:156)
+2026-12-08 22:17:31.815 | info     |             UMD | Established firmware bundle version: 19.12.0 (topology_discovery.cpp:700)
+2026-12-08 22:17:31.816 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:161)
+2026-12-08 22:17:31.818 | warning  |             UMD | Chip 7 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:17:31.818 | warning  |             UMD | Chip 2 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:17:31.818 | warning  |             UMD | Chip 3 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:17:31.818 | warning  |             UMD | Chip 4 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:17:31.818 | warning  |             UMD | Chip 5 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:17:31.818 | warning  |             UMD | Chip 0 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:17:31.818 | warning  |             UMD | Chip 1 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:17:31.818 | warning  |             UMD | Chip 6 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:17:32.081 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7}/[2, 3, 1, 0, 6, 7, 5, 4] and remote chip ids {} (cluster.cpp:168)
+2026-12-08 22:17:32.081 | info     |             UMD | IOMMU: enabled (cluster.cpp:148)
+2026-12-08 22:17:32.081 | info     |             UMD | KMD version: 2.8.0 (cluster.cpp:151)
+2026-12-08 22:17:32.081 | info     |             UMD | Cluster constructor completed. (cluster.cpp:893)
+2026-12-08 22:17:32.089 | info     |             UMD | Starting devices in cluster (cluster.cpp:1482)
+2026-12-08 22:17:32.513 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1491)
+2026-12-08 22:17:32.621 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:571)
+2026-12-08 22:17:32.621 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:624)
+2026-12-08 22:17:32.642 | INFO     | conftest:mesh_device:650 - No trace region size for (2, 4)
+2026-12-08 22:17:32.643 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_2D, reinitializing control plane (metal_env.cpp:453)
+2026-12-08 22:17:32.643 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:571)
+2026-12-08 22:17:32.643 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:624)
+2026-12-08 22:17:32.964 | info     |           Metal | Profiler started on device 0 (profiler_initializer.cpp:49)
+2026-12-08 22:17:32.982 | info     |           Metal | Profiler started on device 1 (profiler_initializer.cpp:49)
+2026-12-08 22:17:33.000 | info     |           Metal | Profiler started on device 2 (profiler_initializer.cpp:49)
+2026-12-08 22:17:33.018 | info     |           Metal | Profiler started on device 3 (profiler_initializer.cpp:49)
+2026-12-08 22:17:33.036 | info     |           Metal | Profiler started on device 4 (profiler_initializer.cpp:49)
+2026-12-08 22:17:33.054 | info     |           Metal | Profiler started on device 5 (profiler_initializer.cpp:49)
+2026-12-08 22:17:33.072 | info     |           Metal | Profiler started on device 6 (profiler_initializer.cpp:49)
+2026-12-08 22:17:33.090 | info     |           Metal | Profiler started on device 7 (profiler_initializer.cpp:49)
+2026-12-08 22:17:33.090 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:338)
+2026-12-08 22:17:33.090 | info     |          Fabric | mesh 0 shape 2x4: axis topologies derived as Y=LINE X=LINE (control_plane.cpp:2608)
+2026-12-08 22:17:33.586 | info     |           Metal | Fabric initialized on 8 devices (fabric_firmware_initializer.cpp:550)
+2026-12-08 22:17:33.586 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D (fabric_firmware_initializer.cpp:355)
+2026-12-08 22:17:34.429 | DEBUG    | conftest:mesh_device:668 - multidevice with 8 devices is created
+SPF2_CHUNK {'slot': 0, 'start': 1280, 'end': 6400}
+SPF2_VARIANT='' METRICS Metrics(pcc=0.9999978824832553, rms=0.002507820582643158, max_abs_diff=0.011056661605834961, median_abs_diff=0.00016006827354431152, ulp_p99=738865.0, has_inf=False, has_nan=False)
+PASSED
+
+- generated xml file: /data/dstoiljkovic/tt-metal-exabox/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+20.30s call     ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py::test_spf2[blackhole-device_params0-mesh_device0]
+4.27s teardown ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py::test_spf2[blackhole-device_params0-mesh_device0]
+2.65s setup    ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py::test_spf2[blackhole-device_params0-mesh_device0]
+============================== 1 passed in 27.71s ==============================
+2026-12-08 22:18:00.341 | info     |    BuildKernels | JIT cache stats: 110/110 hits (100.0%) [110 cached, 161 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:352)
+2026-12-08 22:18:00.341 | info     |    BuildKernels | JIT telemetry: 39 registered TelemetryTokens (build_cache_telemetry.cpp:510)
+2026-12-08 22:18:00.439 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:605)
+2026-12-08 22:18:00.439 | info     |             UMD | Closing devices in cluster (cluster.cpp:1496)
+2026-12-08 22:18:00.819 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1506)
+2026-12-08 22:18:00.819 | info     |             UMD | Cluster destructor started. (cluster.cpp:1227)
+2026-12-08 22:18:00.819 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1240)
+2026-12-08 22:18:01.520 | INFO     | __main__:main:490 - Copying /data/dstoiljkovic/tt-metal-exabox/generated/profiler/.logs/tracy_profile_log_host.tracy to /data/dstoiljkovic/tt-metal-exabox/build/profiler/build_wasm/traces/-s_2026_12_08_22_18_01.tracy
+2026-12-08 22:18:01.602 | INFO     | __main__:main:493 - Copied /data/dstoiljkovic/tt-metal-exabox/generated/profiler/.logs/tracy_profile_log_host.tracy to /data/dstoiljkovic/tt-metal-exabox/build/profiler/build_wasm/traces/-s_2026_12_08_22_18_01.tracy
+2026-12-08 22:18:01.606 | INFO     | __main__:main:502 - embed.tracy -> traces/-s_2026_12_08_22_18_01.tracy
+2026-12-08 22:18:01.606 | INFO     | tracy.serve_wasm:launch_server_subprocess:308 - Tracy WASM web UI disabled (--no-web-server / TRACY_NO_WEB_SERVER); not starting a server.
+2026-12-08 22:18:04.567 | INFO     | tracy:generate_report:162 - Host side ops time report generated at /data/dstoiljkovic/tt-metal-exabox/generated/profiler/.logs/tracy_ops_times.csv
+2026-12-08 22:18:04.676 | INFO     | tracy:generate_report:173 - Host side ops data report generated at /data/dstoiljkovic/tt-metal-exabox/generated/profiler/.logs/tracy_ops_data.csv
+2026-12-08 22:18:04.676 | INFO     | tracy.process_ops_logs:import_tracy_op_logs:430 - Importing ops logs
+/data/dstoiljkovic/tt-metal-exabox/tools/tracy/process_ops_logs.py:535: DtypeWarning: Columns (3,4,8) have mixed types. Specify dtype option on import or set low_memory=False.
+  df = pd.read_csv(tracyOpTimesLog)
+2026-12-08 22:18:09.768 | INFO     | tracy.perf_counter_analysis:get_device_op_data:420 - Getting device ops
+2026-12-08 22:18:09.768 | INFO     | tracy.process_ops_logs:append_device_data:995 - Appending device data
+2026-12-08 22:18:13.784 | INFO     | tracy.process_ops_logs:generate_reports:1323 - OPs' perf analysis is finished! Generating reports ...
+2026-12-08 22:18:13.786 | INFO     | tracy.process_ops_logs:generate_reports:1343 - Copying runtime artifacts
+2026-12-08 22:18:14.807 | INFO     | tracy.process_ops_logs:generate_reports:1352 - Generating OPs CSV
+2026-12-08 22:18:14.862 | INFO     | tracy.process_ops_logs:generate_reports:1814 - OPs csv generated at: /data/dstoiljkovic/tt-metal-exabox/generated/profiler/reports/2026_12_08_22_18_13/ops_perf_results_2026_12_08_22_18_13.csv
+========================================
+SAFE_PYTEST: PROFILER CSV: /data/dstoiljkovic/tt-metal-exabox/generated/profiler/reports/2026_12_08_22_18_13/ops_perf_results_2026_12_08_22_18_13.csv
+SAFE_PYTEST_RESULT: PASS
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 0m57s (57s total, device-lock-acquired -> exit)

@@ -156,3 +156,79 @@ R-SETUP of ~8 us (all workers read the same 2 scalar pages).
 | `compute_kernel_lib::MulUnary` + `compute_kernel_lib::Exp<Approx::Exact>` (`exp_tile<false>`) | capability | `exp_tile`'s SCALE_EN only takes an fp16b (bf16-truncated) immediate, so an fp32 scale needs a separate MulUnary SFPU pass, and the chain then re-runs both SFPU inits on every tile. No exp variant is restricted to x ≤ 0 (no overflow guard, branch-free −inf → 0). | 913 / tile (C-EXP 21.9 us per block) | 661 / tile (15.8 us per block) | `kernels/swa_exp_nonpos.hpp:137` (used at `swa_halo_attention_compute.cpp:282`) |
 | `compute_kernel_lib::eltwise_chain` (in-place mul) | capability | The chain cannot pack its result back onto the front tiles of the CB it reads (in place, at strided positions). Zeroing column 0 of P's key tile 0 before PV needs `mul_tiles` + `pack_tile<true>` at explicit indices, plus a pop / reserve / push round trip to order the packs before the PV unpack. | not measured (no helper form: it would need an extra CB plus a copy of the 20 P tiles) | 0.6 us / block math, 2.2 unpack | `swa_halo_attention_compute.cpp:314` |
 | no helper covers this (dataflow constant-tile fill: the `prepare_reduce_scaler` family) | capability | No kernel_lib dataflow helper writes a patterned constant tile (triangular / column masks, 0 / 1 / −inf) into L1. The alternative was 116 cores reading the same DRAM pages at t = 0. | R-SETUP 8-19 us reading the shared `masks` tensor (a hot spot) | R-CONST 1.9 us + R-CONST-COL0 10.8 us, both hidden under the DRAM flight | `swa_halo_attention_reader.cpp:30` (builders), `:164` / `:175` |
+
+## Perf 2 — perf tournament round 2 (focus: LOOSE_CASES[0], slot 1 start 5120 end 10240; bf16 / bf8 rings, fp32 DEST, HiFi4, exact exp)
+- Date: 2026-12-08. Board: Blackhole LoudBox 8 × p150b, mesh 2×4, FABRIC_2D. Metric: DEVICE KERNEL DURATION, the max over
+  the 8 chips per call, median over the measured calls (call 0 excluded). SOL 57,940 ns (DRAM).
+- **Whole op: 150,850 → 117,961 ns (−21.8%)** (repeat after the C-KVZERO zone was added: 119,276, which is noise),
+  2.60× → 2.04× SOL. Golden 8/8 (run_safe_pytest, run twice), acceptance 8/8, PCC 0.9999980 / rel-RMS 0.0024
+  (before: 0.9999979 / 0.0025).
+
+### Measured breakdown (before; the Perf 1 zones + SWA_ABLATE, one profiled run each)
+| run (focus case) | ns | − floor | part SOL | headroom |
+|---|---|---|---|---|
+| full | 150,850 | | | |
+| sync floor (compute + read + write stubbed) | 44,300-48,600 (noisy: fabric handshake / ring core; median chip 34,300) | | | |
+| compute alone (read + write stubbed) | 111,305 | ~65,000 | 28,400 matmul on the 3-block core (600 HiFi4 tile products); SFPU / FPU softmax passes have no SOL (incomplete) | ≥ 36,000 |
+| DM alone (compute stubbed) | 95,605 | ~49,000 | 67,400 (34.5 MB / chip at 512 GB/s) | ~0 (the floor overlaps it) |
+| reads stubbed / writes stubbed | 120,627 / 150,590 | | | writes are overlap-hidden |
+| exp stubbed (MulUnary kept) / softmax stubbed / softmax + read + write stubbed | 121,744 / 105,687 / 62,584 | | | exp costs 29 us in place |
+| **overlap loss** = full − compute alone | **39,545** | | | |
+
+The critical path was startup plus 3 blocks of 30.7 us (QK 5.7, mask 2.5, max 1.8, exp 13.1, sum 1.8, zero 0.8, PV 3.8,
+norm 1.7). The latest cores started their first QK at ~59 us. R-SETUP ended anywhere from 2.9 to 21 us, because every
+worker reads the same scalar and sink pages. Leaders that started late took ~36 us to land their 108 KB first window
+(K + q under one barrier, plus 12.8 us of constant-tile stores). The follower waited for the leader's barrier and then
+for its push.
+**Ranked:** overlap loss / startup 39.5 us > exp 13.1 us per block × 3 > the other softmax passes 8.6 us per block × 3 >
+DM ~0.
+Perf calculator: `estimate.py sweep` id 3dc29795 (`perf/sweep_first_window_p2.json`). The first-window burst (9.3 MB)
+was modelled on 110 cores, the tool's cap; the device uses 116. It estimates 25.2 us on NoC 0 and 22.3 us split over
+both NoCs, against ~50 us measured. The gap was implementation, not schedule, and the split candidate was within ~12%
+with the part-grid split caveat, so no DM idea went out from the sweep alone. The handoff idea built a split anyway
+(q on the writer's NoC 1, K on NoC 0). Measured: the first window lands at 27.7 us (median end of the first R-ROWS),
+recorded with `estimate.py measure`.
+`estimate.py report`: 2 sweeps (one refused: cores > 110), 20 candidates evaluated, 1 built and measured; the predicted
+best (`noc=split batch=16`) was the one built, measured rank 1, selection slowdown 0%.
+
+### Portfolio (4 ideas, one perf-part-optimizer each) and verdicts
+| idea | stage | verdict | focus ns (the experiment's own A/B) | domain |
+|---|---|---|---|---|
+| first_window_handoff | first window: the writer (NoC 1) reads the first q block; leader and follower each read half of K and cross-push it; the 2-block cores wait until their kv group's 3-block leaders have their first window; constants built inside the HALO / RING waits | **WIN** | 151,260 → 124,186. Menu: K-barrier split 150,919 (flat); half-K 145,306; defer 2-block 146,024; writer q 138,033; writer reads every q block 153,218 (regression: the halo / ring-old signals land at ~75 us) | everywhere (4 chunks: −10.5 to −17.9%; 6 geometries bit-identical to baseline) |
+| setup_burst_shrink | R-SETUP hot spot (ring core multicasts scalars + sink) + cheaper cb_col0 build | WIN as measured, **superseded** | 151,300 → 133,566. Its scalar multicast alone was **flat** (151,858). Most of its gain came from also moving q to NoC 1, which handoff does better (124k); col0 at 7 of 16 distinct faces 10.8 → 5.9 us, now hidden in the waits | — |
+| exp_loadmacro | exp SFPU implementation: the same j6 math, software-pipelined over two rows, with 2 SFPLOADMACROs | **WIN** | 150,425 → 139,628. C-EXP 13.14 → 9.11 us / block; 660.7 → 453.9 ns / tile. Menu: sp (pipelined, no macros) 545 ns / tile, 144,138; splm 452.5 ns / tile, 139,836. Max rel err 9.09e-8 on all of them, the same as j6 | everywhere (4 chunks −7.3 to −8.1%) |
+| softmax_pass_fusion2 | FPU passes around the exp: zero K / V row 0 of key tile 0 (the dead sink key) in L1, so S col 0 = 0 and no S·Z or C-ZERO; QK packs into cb_sm and the mask is fixed in place on only the non-zero-mask key tiles; recip on VectorMode::C | **WIN** | 151,396 → 145,956; block 34.25 → 32.44 us. Menu: maskqk 148,086; kvzero 149,213; kvzero + maskip 147,257; + recipC 146,067; + kvearly 145,443; **summm (row sum as P·E0 on the matmul engine) NULL** (151,697); normmm BLOCKED (hang, ≤ 0.45 us / block upside) | everywhere (4 chunks); PCC 0.9999980, more accurate than before |
+
+### Aggregation and graduation
+- **Graduated, as the op's one unqualified path (no predicate, no dual path; the replaced code is deleted):**
+  first_window_handoff (reader, writer, descriptor: semaphores SEM_DEFER = 4, SEM_QW = 5), exp_loadmacro (a full
+  replacement of `kernels/swa_exp_nonpos.hpp`; j6 deleted), softmax_pass_fusion2 (compute kernel: the S·Z chain and C-ZERO are
+  deleted). They touch disjoint files. One interaction was checked: kvzero zeroes only rows that are never pushed again
+  (the cross-push moves new rows only, and cb_k is pushed after both halves land).
+- **Not graduated:** setup_burst_shrink. Its NoC-1 q move is superseded by handoff's. Its scalar multicast measured flat
+  on its own. Its cheaper col0 build is now hidden in the waits, where handoff builds the constants (the cost reappears
+  if a core ever builds constants with nothing in flight).
+- **Carve-outs: none.**
+- New zone: `C-KVZERO` (the unpack thread's dead-row stores; ~0.78 us per core in total). New handoff zones:
+  `W-Q0`, `R-WAIT-DEFER`, `R-WAIT-QW`.
+- Left for later: CB_S (20 fp32 tiles, 80 KB) and cb_col0's Z tile are now unused. The SP-wrapped chunk's halo / ring-old
+  signals land later (~30-33 us) because the ring core and the fabric cores make one DRAM round trip at a time (ring core
+  52 us, was 30). The focus case does not feel it.
+
+### Whole op after (focus + domain sweep; the op has one kernel path × layout × placement)
+| chunk (slot, start, end) | before | after |
+|---|---|---|
+| (1, 5120, 10240) focus | 150,850 | **117,766** (`test_chunk_perf`); 117,961 / 119,276 (perf test) |
+| (1, 0, 5120) first chunk, FULL0 path | 151,248 (Perf 1) / ~151,200 (subagents' baselines) | 117,120 |
+| (0, 1280, 6400) SP-wrapped | 151,613 / ~151,600 | 117,967 |
+| (1, 5120, 9120) partial end | 150,891 / ~151,500 | 116,672 |
+No regression on any chunk. After state: compute alone 92,613, DM alone 97,320, overlap loss (full − slowest part) ~20.6 us
+(was 39.5). The 3-block cores' first QK starts at 21-31 us (was up to 59). Per block on the math thread: exp 9.1, QK 5.4,
+PV 3.6, max 1.9, norm 1.7, sum 1.3, mask 1.0. DM alone is now the slowest part.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `compute_kernel_lib::MulUnary` + `compute_kernel_lib::Exp<Approx::Exact>` (`exp_tile<false>`) | capability | Carried over from Perf 1. There is no fp32-scale-folded exp for x ≤ 0, and no SFPU helper offers SFPLOADMACRO / two-row software pipelining for an accurate fp32 exp: each SFPMAD is 2 cycles on Blackhole, and the row-at-a-time chain stalls on every dependent MAD | 660.7 / tile (j6, Perf 1 raw); stock helper 913 / tile | 453.9 / tile (C-EXP 13.14 → 9.11 us / block) | `kernels/swa_exp_nonpos.hpp` (head comment), used at `swa_halo_attention_compute.cpp:289` |
+| `compute_kernel_lib::eltwise_chain` (in-place add) | capability | The chain cannot pack its result back to strided indices of the CB it reads (no in-place / pack-to-index form). The in-place mask fix-up of 2-5 key tiles of cb_sm needs `add_tiles` + `pack_tile<true>` at explicit indices. This replaces Perf 1's C-ZERO bypass, which is deleted | 2.48 us / block (the 20-tile S + M chain plus the S·Z chain) | 1.02 us / block | `swa_halo_attention_compute.cpp:231` (C-MASK) |
+| no helper covers this (partial-tile L1 write on the compute side) | capability | No compute API or kernel_lib helper writes part of a tile already in L1 (zero one row of a resident K / V tile). The unpack thread does raw stores after the last unpack of the old row | not expressible (it would need a reader-side rewrite of shared rows, or a copied K / V window) | C-KVZERO ~0.78 us / core in total | `swa_halo_attention_compute.cpp:61` (`zero_tile_row0`) |

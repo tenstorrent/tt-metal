@@ -1,0 +1,828 @@
+[xrun] exabox login node: running on the reserved node, not here
+SAFE_PYTEST: Waiting for device lock...
+SAFE_PYTEST: Device lock acquired
+SAFE_PYTEST: dispatch_timeout=5s
+PRECOMPILE: off (disabled) — kernels compile on demand
+SAFE_PYTEST: python -m tracy -r -m pytest -x ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py -s
+========================================
+2026-12-08 22:43:40.018 | INFO     | __main__:main:381 - Using port 8086
+2026-12-08 22:43:40.018 | INFO     | tracy:run_report_setup:91 - Verifying tracy profiling tools
+2026-12-08 22:43:40.143 | INFO     | __main__:run_workload:416 - Test process started
+2026-12-08 22:43:44.240 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/dstoiljkovic/.cache/ttnn,model_cache_path=/home/dstoiljkovic/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,std::nullopt}
+============================= test session starts ==============================
+platform linux -- Python 3.10.22, pytest-9.0.3, pluggy-1.7.0 -- /data/dstoiljkovic/tt-metal-exabox/python_env/bin/python
+cachedir: .pytest_cache
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /data/dstoiljkovic/tt-metal-exabox
+configfile: pytest.ini
+plugins: benchmark-5.2.3, github-actions-annotate-failures-0.3.0, timeout-2.4.0, split-0.11.0, dash-2.15.0, cov-7.0.0, repeat-0.9.4, anyio-4.16.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 1 item
+
+ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py::test_spf2[blackhole-device_params0-mesh_device0] 2026-12-08 22:44:05.218 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:252)
+2026-12-08 22:44:05.218 | info     |             UMD | Cluster constructor started. (cluster.cpp:434)
+2026-12-08 22:44:05.219 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:137)
+2026-12-08 22:44:05.219 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:156)
+2026-12-08 22:44:05.242 | info     |             UMD | Established firmware bundle version: 19.12.0 (topology_discovery.cpp:700)
+2026-12-08 22:44:05.243 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:161)
+2026-12-08 22:44:05.245 | warning  |             UMD | Chip 7 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:44:05.245 | warning  |             UMD | Chip 2 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:44:05.245 | warning  |             UMD | Chip 3 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:44:05.245 | warning  |             UMD | Chip 4 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:44:05.245 | warning  |             UMD | Chip 5 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:44:05.245 | warning  |             UMD | Chip 0 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:44:05.245 | warning  |             UMD | Chip 1 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:44:05.245 | warning  |             UMD | Chip 6 has inconsistent Tensix harvesting information between harvest mask and number of harvested. Board p150 expects 2 units, but harvest mask indicates 1 units. (cluster_descriptor.cpp:1349)
+2026-12-08 22:44:05.512 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7}/[2, 3, 1, 0, 6, 7, 5, 4] and remote chip ids {} (cluster.cpp:168)
+2026-12-08 22:44:05.512 | info     |             UMD | IOMMU: enabled (cluster.cpp:148)
+2026-12-08 22:44:05.512 | info     |             UMD | KMD version: 2.8.0 (cluster.cpp:151)
+2026-12-08 22:44:05.512 | info     |             UMD | Cluster constructor completed. (cluster.cpp:893)
+2026-12-08 22:44:05.524 | info     |             UMD | Starting devices in cluster (cluster.cpp:1482)
+2026-12-08 22:44:05.947 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1491)
+2026-12-08 22:44:06.031 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:571)
+2026-12-08 22:44:06.031 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:624)
+2026-12-08 22:44:06.080 | INFO     | conftest:mesh_device:650 - No trace region size for (2, 4)
+2026-12-08 22:44:06.081 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_2D, reinitializing control plane (metal_env.cpp:453)
+2026-12-08 22:44:06.081 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:571)
+2026-12-08 22:44:06.081 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:624)
+2026-12-08 22:44:06.734 | info     |           Metal | Profiler started on device 0 (profiler_initializer.cpp:49)
+2026-12-08 22:44:06.752 | info     |           Metal | Profiler started on device 1 (profiler_initializer.cpp:49)
+2026-12-08 22:44:06.770 | info     |           Metal | Profiler started on device 2 (profiler_initializer.cpp:49)
+2026-12-08 22:44:06.787 | info     |           Metal | Profiler started on device 3 (profiler_initializer.cpp:49)
+2026-12-08 22:44:06.804 | info     |           Metal | Profiler started on device 4 (profiler_initializer.cpp:49)
+2026-12-08 22:44:06.821 | info     |           Metal | Profiler started on device 5 (profiler_initializer.cpp:49)
+2026-12-08 22:44:06.838 | info     |           Metal | Profiler started on device 6 (profiler_initializer.cpp:49)
+2026-12-08 22:44:06.855 | info     |           Metal | Profiler started on device 7 (profiler_initializer.cpp:49)
+2026-12-08 22:44:06.855 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:338)
+2026-12-08 22:44:06.855 | info     |          Fabric | mesh 0 shape 2x4: axis topologies derived as Y=LINE X=LINE (control_plane.cpp:2608)
+2026-12-08 22:44:07.507 | info     |           Metal | Fabric initialized on 8 devices (fabric_firmware_initializer.cpp:550)
+2026-12-08 22:44:07.507 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_2D (fabric_firmware_initializer.cpp:355)
+2026-12-08 22:44:08.453 | DEBUG    | conftest:mesh_device:668 - multidevice with 8 devices is created
+SPF2_CHUNK {'slot': 1, 'start': 5120, 'end': 10240}
+Building ncrisc, compile step:
+/data/dstoiljkovic/tt-metal-exabox/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/data/dstoiljkovic/tt-metal-exabox/ -I/data/dstoiljkovic/tt-metal-exabox/ttnn -I/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/common -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tools/include -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hostdevcommon/api -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/api/ -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/common -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx -I/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels -include /home/dstoiljkovic/.cache/tt-metal-cache/pch/95f2ce0ea89e7bac/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_2D_PKT_HDR_ROUTE_BUFFER_SIZE=36 -DROUTING_MODE=162 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="swa_halo_attention_reader/2392705059044337675/" -DKERNEL_COMPILE_TIME_ARGS=0,1,2,3,4,5,6,7,16,17,0,1,4,2560,80,6,4,10,4,2,17,2,11,4,3,2,2048,2,2048,2,2048,2,4096,2,64,2,64 -c -o /home/dstoiljkovic/.cache/tt-metal-cache/12910245076301446318/kernels/swa_halo_attention_reader/2392705059044337675/ncrisc/ncrisck.6466864599977367809_1753731.o /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /home/dstoiljkovic/.cache/tt-metal-cache/12910245076301446318/kernels/swa_halo_attention_reader/2392705059044337675/ncrisc/ncrisck.6466864599977367809_1753731.d
+In file included from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/dataflow/dataflow_api_raw.h:8,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/dataflow/dataflow_api.h:16,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp: In function 'void kernel_profiler::quick_push()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: PROFILER-NOC-QUICK-PUSH,/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp,645,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:42:5: note: in expansion of macro 'DO_PRAGMA'
+   42 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name))); \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:645:5: note: in expansion of macro 'SrcLocNameToHash'
+  645 |     SrcLocNameToHash("PROFILER-NOC-QUICK-PUSH");
+      |     ^~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp: In function 'void kernel_main()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: SWA-READER,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,96,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:96:5: note: in expansion of macro 'DeviceZoneScopedN'
+   96 |     DeviceZoneScopedN("SWA-READER");
+      |     ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp: In lambda function:
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-CONST-COL0,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,171,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:171:9: note: in expansion of macro 'MaybeDeviceZoneScope'
+  171 |         MaybeDeviceZoneScope("R-CONST-COL0");
+      |         ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp: In lambda function:
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-CONST,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,185,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:185:9: note: in expansion of macro 'MaybeDeviceZoneScope'
+  185 |         MaybeDeviceZoneScope("R-CONST");
+      |         ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp: In function 'void kernel_main()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-SETUP,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,202,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:202:9: note: in expansion of macro 'MaybeDeviceZoneScope'
+  202 |         MaybeDeviceZoneScope("R-SETUP");
+      |         ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-META,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,223,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:223:9: note: in expansion of macro 'MaybeDeviceZoneScope'
+  223 |         MaybeDeviceZoneScope("R-META");
+      |         ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp: In lambda function:
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-WAIT-RING,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,280,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:280:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  280 |                 MaybeDeviceZoneScope("R-WAIT-RING");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-WAIT-HALO,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,289,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:289:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  289 |             MaybeDeviceZoneScope("R-WAIT-HALO");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp: In lambda function:
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-RES-Q,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,327,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:327:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  327 |                 MaybeDeviceZoneScope("R-RES-Q");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp: In function 'void kernel_main()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-ROWS,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,346,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:346:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  346 |             MaybeDeviceZoneScope("R-ROWS");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-WAIT-ROWS,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,373,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:373:21: note: in expansion of macro 'MaybeDeviceZoneScope'
+  373 |                     MaybeDeviceZoneScope("R-WAIT-ROWS");
+      |                     ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-MASK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,385,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:385:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  385 |             MaybeDeviceZoneScope("R-MASK");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-ROWS-V,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,411,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:411:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  411 |             MaybeDeviceZoneScope("R-ROWS-V");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-WAIT-ROWS,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,426,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:426:21: note: in expansion of macro 'MaybeDeviceZoneScope'
+  426 |                     MaybeDeviceZoneScope("R-WAIT-ROWS");
+      |                     ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: R-Q,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp,434,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_reader.cpp:434:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  434 |             MaybeDeviceZoneScope("R-Q");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc: In function 'uint32_t _start()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: NCRISC-KERNEL,/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc,70,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1067:5: note: in expansion of macro 'DO_PRAGMA'
+ 1067 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:70:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   70 |     DeviceZoneScopedMainChildN("NCRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building trisc2, compile step:
+/data/dstoiljkovic/tt-metal-exabox/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/data/dstoiljkovic/tt-metal-exabox/ -I/data/dstoiljkovic/tt-metal-exabox/ttnn -I/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/common -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tools/include -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hostdevcommon/api -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/api/ -I/data/dstoiljkovic/tt-metal-exabox/runtime/sfpi/include -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/common -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx -I/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels -include /home/dstoiljkovic/.cache/tt-metal-cache/pch/53d45510874dd306/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=4 -DUCK_CHLKC_PACK -DCOMPILE_FOR_TRISC=2 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="swa_halo_attention_compute/17238491871425949163/" -DKERNEL_COMPILE_TIME_ARGS=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,4,6,4,1033096506,1096659927,11,4,18,19 -c -o /home/dstoiljkovic/.cache/tt-metal-cache/12910245076301446318/kernels/swa_halo_attention_compute/17238491871425949163/trisc2/trisck.6466864599977367809_1753731.o /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /home/dstoiljkovic/.cache/tt-metal-cache/12910245076301446318/kernels/swa_halo_attention_compute/17238491871425949163/trisc2/trisck.6466864599977367809_1753731.d
+In file included from /data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:33,
+                 from ../chlkc_pack.cpp:4,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:21,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h: In function 'void llk_wait_for_free_tiles(int32_t, int32_t)':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: CB-COMPUTE-RESERVE-BACK,/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h,21,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1077:5: note: in expansion of macro 'DO_PRAGMA'
+ 1077 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h:21:5: note: in expansion of macro 'DeviceZoneScopedSumN2'
+   21 |     DeviceZoneScopedSumN2("CB-COMPUTE-RESERVE-BACK");
+      |     ^~~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp: In function 'void kernel_main()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: SWA-COMPUTE,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,76,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:76:5: note: in expansion of macro 'DeviceZoneScopedN'
+   76 |     DeviceZoneScopedN("SWA-COMPUTE");
+      |     ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-K,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,162,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:162:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  162 |             MaybeDeviceZoneScope("C-WAIT-K");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-Q,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,179,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:179:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  179 |                 MaybeDeviceZoneScope("C-WAIT-Q");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-BLOCK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,189,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:189:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  189 |             MaybeDeviceZoneScope("C-BLOCK");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-QK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,192,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:192:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  192 |                 MaybeDeviceZoneScope("C-QK");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-MASK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,230,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:230:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  230 |                 MaybeDeviceZoneScope("C-MASK");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-MAX,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,268,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:268:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  268 |                 MaybeDeviceZoneScope("C-MAX");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-EXP,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,279,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:279:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  279 |                 MaybeDeviceZoneScope("C-EXP");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-SUM,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,312,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:312:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  312 |                 MaybeDeviceZoneScope("C-SUM");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-V,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,334,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:334:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  334 |                 MaybeDeviceZoneScope("C-WAIT-V");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-PV,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,346,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:346:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  346 |                 MaybeDeviceZoneScope("C-PV");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-RES-OUT,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,383,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:383:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  383 |                 MaybeDeviceZoneScope("C-RES-OUT");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-NORM,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,387,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:387:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  387 |                 MaybeDeviceZoneScope("C-NORM");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: TRISC-KERNEL,/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,91,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1067:5: note: in expansion of macro 'DO_PRAGMA'
+ 1067 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:91:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   91 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building trisc1, compile step:
+/data/dstoiljkovic/tt-metal-exabox/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/data/dstoiljkovic/tt-metal-exabox/ -I/data/dstoiljkovic/tt-metal-exabox/ttnn -I/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/common -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tools/include -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hostdevcommon/api -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/api/ -I/data/dstoiljkovic/tt-metal-exabox/runtime/sfpi/include -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/common -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx -I/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels -include /home/dstoiljkovic/.cache/tt-metal-cache/pch/53d45510874dd306/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=3 -DUCK_CHLKC_MATH -DCOMPILE_FOR_TRISC=1 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="swa_halo_attention_compute/17238491871425949163/" -DKERNEL_COMPILE_TIME_ARGS=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,4,6,4,1033096506,1096659927,11,4,18,19 -c -o /home/dstoiljkovic/.cache/tt-metal-cache/12910245076301446318/kernels/swa_halo_attention_compute/17238491871425949163/trisc1/trisck.6466864599977367809_1753731.o /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /home/dstoiljkovic/.cache/tt-metal-cache/12910245076301446318/kernels/swa_halo_attention_compute/17238491871425949163/trisc1/trisck.6466864599977367809_1753731.d
+In file included from /data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:33,
+                 from ../chlkc_math.cpp:4,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:16,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp: In function 'void kernel_main()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: SWA-COMPUTE,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,76,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:76:5: note: in expansion of macro 'DeviceZoneScopedN'
+   76 |     DeviceZoneScopedN("SWA-COMPUTE");
+      |     ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-K,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,162,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:162:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  162 |             MaybeDeviceZoneScope("C-WAIT-K");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-Q,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,179,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:179:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  179 |                 MaybeDeviceZoneScope("C-WAIT-Q");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-BLOCK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,189,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:189:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  189 |             MaybeDeviceZoneScope("C-BLOCK");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-QK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,192,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:192:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  192 |                 MaybeDeviceZoneScope("C-QK");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-MASK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,230,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:230:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  230 |                 MaybeDeviceZoneScope("C-MASK");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-MAX,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,268,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:268:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  268 |                 MaybeDeviceZoneScope("C-MAX");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-EXP,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,279,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:279:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  279 |                 MaybeDeviceZoneScope("C-EXP");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-SUM,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,312,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:312:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  312 |                 MaybeDeviceZoneScope("C-SUM");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-V,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,334,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:334:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  334 |                 MaybeDeviceZoneScope("C-WAIT-V");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-PV,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,346,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:346:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  346 |                 MaybeDeviceZoneScope("C-PV");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-RES-OUT,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,383,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:383:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  383 |                 MaybeDeviceZoneScope("C-RES-OUT");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-NORM,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,387,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:387:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  387 |                 MaybeDeviceZoneScope("C-NORM");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: TRISC-KERNEL,/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,91,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1067:5: note: in expansion of macro 'DO_PRAGMA'
+ 1067 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:91:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   91 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Building trisc0, compile step:
+/data/dstoiljkovic/tt-metal-exabox/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O3 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh-tensix -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/data/dstoiljkovic/tt-metal-exabox/ -I/data/dstoiljkovic/tt-metal-exabox/ttnn -I/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/common -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tools/include -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hostdevcommon/api -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/api/ -I/data/dstoiljkovic/tt-metal-exabox/runtime/sfpi/include -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/common -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_api -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu -I/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx -I/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels -include /home/dstoiljkovic/.cache/tt-metal-cache/pch/53d45510874dd306/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROFILE_KERNEL=1 -DPROFILER_FULL_HOST_BUFFER_SIZE_PER_RISC=48000 -DL1_ECC_HALT -DPROCESSOR_INDEX=2 -DUCK_CHLKC_UNPACK -DCOMPILE_FOR_TRISC=0 -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFULL_KERNEL_NAME="swa_halo_attention_compute/17238491871425949163/" -DKERNEL_COMPILE_TIME_ARGS=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,4,6,4,1033096506,1096659927,11,4,18,19 -c -o /home/dstoiljkovic/.cache/tt-metal-cache/12910245076301446318/kernels/swa_halo_attention_compute/17238491871425949163/trisc0/trisck.6466864599977367809_1753731.o /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc -MF /home/dstoiljkovic/.cache/tt-metal-cache/12910245076301446318/kernels/swa_halo_attention_compute/17238491871425949163/trisc0/trisck.6466864599977367809_1753731.d
+In file included from /data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:33,
+                 from ../chlkc_unpack.cpp:4,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/common/chlkc_list.h:26,
+                 from /data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:16:
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h: In function 'void llk_wait_tiles(int, int32_t)':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: CB-COMPUTE-WAIT-FRONT,/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h,19,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1072:5: note: in expansion of macro 'DO_PRAGMA'
+ 1072 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_unpack.h:19:5: note: in expansion of macro 'DeviceZoneScopedSumN1'
+   19 |     DeviceZoneScopedSumN1("CB-COMPUTE-WAIT-FRONT");
+      |     ^~~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp: In function 'void kernel_main()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: SWA-COMPUTE,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,76,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:76:5: note: in expansion of macro 'DeviceZoneScopedN'
+   76 |     DeviceZoneScopedN("SWA-COMPUTE");
+      |     ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-K,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,162,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:162:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  162 |             MaybeDeviceZoneScope("C-WAIT-K");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-Q,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,179,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:179:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  179 |                 MaybeDeviceZoneScope("C-WAIT-Q");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-BLOCK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,189,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:189:13: note: in expansion of macro 'MaybeDeviceZoneScope'
+  189 |             MaybeDeviceZoneScope("C-BLOCK");
+      |             ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-QK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,192,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:192:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  192 |                 MaybeDeviceZoneScope("C-QK");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-MASK,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,230,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:230:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  230 |                 MaybeDeviceZoneScope("C-MASK");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-MAX,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,268,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:268:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  268 |                 MaybeDeviceZoneScope("C-MAX");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-EXP,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,279,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:279:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  279 |                 MaybeDeviceZoneScope("C-EXP");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-SUM,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,312,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:312:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  312 |                 MaybeDeviceZoneScope("C-SUM");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-WAIT-V,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,334,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:334:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  334 |                 MaybeDeviceZoneScope("C-WAIT-V");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-PV,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,346,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:346:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  346 |                 MaybeDeviceZoneScope("C-PV");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-RES-OUT,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,383,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:383:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  383 |                 MaybeDeviceZoneScope("C-RES-OUT");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: C-NORM,/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp,387,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1008:5: note: in expansion of macro 'DO_PRAGMA'
+ 1008 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp:25:36: note: in expansion of macro 'DeviceZoneScopedN'
+   25 | #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+      |                                    ^~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/op/kernels/swa_halo_attention_compute.cpp:387:17: note: in expansion of macro 'MaybeDeviceZoneScope'
+  387 |                 MaybeDeviceZoneScope("C-NORM");
+      |                 ^~~~~~~~~~~~~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc: In function 'uint32_t _start()':
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:32:22: note: '#pragma message: TRISC-KERNEL,/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc,91,KERNEL_PROFILER'
+   32 | #define DO_PRAGMA(x) _Pragma(#x)
+      |                      ^~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/inc/api/debug/kernel_profiler.hpp:1067:5: note: in expansion of macro 'DO_PRAGMA'
+ 1067 |     DO_PRAGMA(message(PROFILER_MSG_NAME(name)));                               \
+      |     ^~~~~~~~~
+/data/dstoiljkovic/tt-metal-exabox/tt_metal/hw/firmware/src/tt-1xx/trisck.cc:91:5: note: in expansion of macro 'DeviceZoneScopedMainChildN'
+   91 |     DeviceZoneScopedMainChildN("TRISC-KERNEL");
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
+SPF2_VARIANT='' METRICS Metrics(pcc=0.9999980129598891, rms=0.0024063738121506764, max_abs_diff=0.008517265319824219, median_abs_diff=0.00015206262469291687, ulp_p99=666817.0, has_inf=False, has_nan=False)
+PASSED
+
+- generated xml file: /data/dstoiljkovic/tt-metal-exabox/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+35.71s call     ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py::test_spf2[blackhole-device_params0-mesh_device0]
+4.11s teardown ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py::test_spf2[blackhole-device_params0-mesh_device0]
+3.24s setup    ttnn/ttnn/operations/swa_halo_attention/perf_experiments/softmax_pass_fusion2/test_spf2.py::test_spf2[blackhole-device_params0-mesh_device0]
+============================== 1 passed in 43.63s ==============================
+2026-12-08 22:44:49.577 | info     |    BuildKernels | JIT cache stats: 106/110 hits (96.4%) [106 cached, 161 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:352)
+2026-12-08 22:44:49.577 | info     |    BuildKernels | JIT telemetry: 47 registered TelemetryTokens (build_cache_telemetry.cpp:510)
+2026-12-08 22:44:49.671 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:605)
+2026-12-08 22:44:49.671 | info     |             UMD | Closing devices in cluster (cluster.cpp:1496)
+2026-12-08 22:44:50.257 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1506)
+2026-12-08 22:44:50.257 | info     |             UMD | Cluster destructor started. (cluster.cpp:1227)
+2026-12-08 22:44:50.257 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1240)
+2026-12-08 22:44:50.857 | INFO     | __main__:main:490 - Copying /data/dstoiljkovic/tt-metal-exabox/generated/profiler/.logs/tracy_profile_log_host.tracy to /data/dstoiljkovic/tt-metal-exabox/build/profiler/build_wasm/traces/-s_2026_12_08_22_44_50.tracy
+2026-12-08 22:44:50.948 | INFO     | __main__:main:493 - Copied /data/dstoiljkovic/tt-metal-exabox/generated/profiler/.logs/tracy_profile_log_host.tracy to /data/dstoiljkovic/tt-metal-exabox/build/profiler/build_wasm/traces/-s_2026_12_08_22_44_50.tracy
+2026-12-08 22:44:51.182 | INFO     | __main__:main:502 - embed.tracy -> traces/-s_2026_12_08_22_44_50.tracy
+2026-12-08 22:44:51.182 | INFO     | tracy.serve_wasm:launch_server_subprocess:308 - Tracy WASM web UI disabled (--no-web-server / TRACY_NO_WEB_SERVER); not starting a server.
+2026-12-08 22:44:54.112 | INFO     | tracy:generate_report:162 - Host side ops time report generated at /data/dstoiljkovic/tt-metal-exabox/generated/profiler/.logs/tracy_ops_times.csv
+2026-12-08 22:44:54.222 | INFO     | tracy:generate_report:173 - Host side ops data report generated at /data/dstoiljkovic/tt-metal-exabox/generated/profiler/.logs/tracy_ops_data.csv
+2026-12-08 22:44:54.223 | INFO     | tracy.process_ops_logs:import_tracy_op_logs:430 - Importing ops logs
+/data/dstoiljkovic/tt-metal-exabox/tools/tracy/process_ops_logs.py:535: DtypeWarning: Columns (3,4,8) have mixed types. Specify dtype option on import or set low_memory=False.
+  df = pd.read_csv(tracyOpTimesLog)
+2026-12-08 22:44:58.986 | INFO     | tracy.perf_counter_analysis:get_device_op_data:420 - Getting device ops
+2026-12-08 22:44:58.987 | INFO     | tracy.process_ops_logs:append_device_data:995 - Appending device data
+2026-12-08 22:45:02.909 | INFO     | tracy.process_ops_logs:generate_reports:1323 - OPs' perf analysis is finished! Generating reports ...
+2026-12-08 22:45:02.911 | INFO     | tracy.process_ops_logs:generate_reports:1343 - Copying runtime artifacts
+2026-12-08 22:45:03.941 | INFO     | tracy.process_ops_logs:generate_reports:1352 - Generating OPs CSV
+2026-12-08 22:45:03.999 | INFO     | tracy.process_ops_logs:generate_reports:1814 - OPs csv generated at: /data/dstoiljkovic/tt-metal-exabox/generated/profiler/reports/2026_12_08_22_45_02/ops_perf_results_2026_12_08_22_45_02.csv
+========================================
+SAFE_PYTEST: PROFILER CSV: /data/dstoiljkovic/tt-metal-exabox/generated/profiler/reports/2026_12_08_22_45_02/ops_perf_results_2026_12_08_22_45_02.csv
+SAFE_PYTEST_RESULT: PASS
+========================================
+SAFE_PYTEST_TOTAL_RUNTIME: 1m30s (90s total, device-lock-acquired -> exit)

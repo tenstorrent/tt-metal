@@ -31,6 +31,7 @@ Ranking (opgraph, per chip, rank only): kv_reads=1 → 84.2 us (compute 80% busy
 | after Refinements 1-4 (head blocks, ring RMW only on partial tiles, band sharing, short halo bands first) | ~192,800 |
 | data-movement floor (all compute stubbed) | ~116,000 |
 | after Perf 1 (critical-first reads + push band sharing + local constants; sink in key tile 0's dead column; one-pass fp32 exp) | ~151,500 |
+| after Perf 2 (writer reads the first q block on NoC 1; half-K cross-push; short bands deferred; constants built in waits; SFPLOADMACRO-pipelined exp; K/V dead row zeroed, in-place mask, no C-ZERO) | ~118,000 |
 
 The calculator's compute term (tile math only) underestimates the device by ~2×: the exact fp32 exp (~1240 cycles
 per tile) and the per-phase fp32 pack / unpack passes are not modelled.

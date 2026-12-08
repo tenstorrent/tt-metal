@@ -1,0 +1,7 @@
+{"op": "swa_halo_attention", "case": "LOOSE_CASES[0] first-window burst: q block 0 (24 x 2 KB) on 116 workers + K first window (30 x 2 KB) on 58 leaders = modelled on 110 cores (tool cap; 116 on device), same bytes",
+ "work_bytes": 9265152, "top": 6, "max_l1_bytes": 262144,
+ "candidates": [
+  {"name": "current_noc0_batch39", "family": "dram_read", "placement": "interleaved", "cores": 110, "bytes": 2048, "batch": 39, "noc": 0},
+  {"name": "vary_noc_batch", "family": "dram_read", "placement": "interleaved", "cores": 110, "bytes": 2048,
+   "vary": {"noc": [0, 1, "split"], "batch": [8, 16, 39]}}
+ ]}
