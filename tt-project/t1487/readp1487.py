@@ -2,7 +2,7 @@
 """readp1487.py D X: the read of the second commit's device job (form p0c, label v1tp; RULE.txt addendum of
 2026-12-08, lines P-1 to P-5 of a clip whose colour should hold). CPU only, inputs read only, outputs under X.
 
-Arms of label v1tp (head 1e107b01c3ec): 2p = picture gain on, 2q = MINIMAX_H3_CHROMA_PICTURE_REF=0.
+Arms of label v1tp (head 1e107b01c3ec): 2p = picture gain on, po = MINIMAX_H3_CHROMA_PICTURE_REF=0 (job 055 used the name 2q: the bicubic arm, not read here).
 As served = label v1tl arm 2o (both keys off), the first commit alone = label v1tl arm 2p.
 The pinned rows are an emulation of serving's pin (frame 0 is the start picture, the difference fades with a cosine
 over frames 1-3), applied here on the device frames before the export: no serving code runs."""
@@ -51,10 +51,11 @@ def f3(v):
     return " ".join(f"{x:.3f}" for x in v)
 
 
-on, off = path("v1tp", S.format("2p")), path("v1tp", S.format("2q"))
+on, off = path("v1tp", S.format("2p")), path("v1tp", S.format("po"))
 served, first = path("v1tl", S.format("2o")), path("v1tl", S.format("2p"))
 print("B1 picture key off against the first commit's head, key on:", same(off, first))
-print("B1 picture key off, second render:", same(path("v1tp", S.format("2q") + "-w2"), first))
+print("B1 picture key off, second render:", same(path("v1tp", S.format("po") + "-w2"), first))
+print("B1 picture key off, cold render:", same(path("v1tp", S.format("po") + "-w"), first))
 print("B1 sound, picture key on against the first commit's head:",
       same(path("v1tp", S.format("2p"), "aud.npy"), path("v1tl", S.format("2p"), "aud.npy")))  # fmt: skip
 print("B2 same request twice, picture key on:", same(on, path("v1tp", S.format("2p") + "-w2")),

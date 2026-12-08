@@ -1,0 +1,9 @@
+# Task 1487, second commit (form p0c): the off arm again. Job 055's off clips used arm name 2q, which the driver
+# already has as its bicubic two-pass arm, so they were not arm 2p with the key off. Arm po is (armenvp1487.py).
+ID=t1487-p2
+TASK=t1487
+CONFIG=t1487-v1tp
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1487
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/data/t1487/job/run1487p.sh v1tp 570 ex4s-10-f8-po-s44-w,ex4s-10-f8-po-s44,ex4s-10-f8-po-s44-w2 -

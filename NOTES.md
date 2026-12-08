@@ -476,3 +476,45 @@ after the first is on origin/ltx-rt and after its own CPU tests, `ttp checks` an
 5. End: `ttp push --own --detach` for the task branch, remove `/home/smarton/fasth3/data/t1487`, close ledger
    entries 8154 and 8155, remove the land worktrees, `tp-commit --check`, result.json with the "For the final
    hand-off" block (line 310) and a `message` for the chat.
+
+## Run 5561, state at about 03:30 PST 12-08
+
+Read of the second commit's device job (blx04 job 055, head 1e107b01c3ec, label v1tp), judged crops first
+(`private/erosmax-colour/t1487/device-p0c/crops/v1tp-crops.png`, `clips/v1tp-p0c-played-pair-sheet0.png`: no seams, no
+artifacts; the difference panels are chroma only). The read is saved as `device-p0c/read-job055.txt`.
+- On arm (picture gain on), valid, all pass: B2 same request twice equal, cold against warm equal; B3 luma identical
+  to as served; B4 the device clip equals the tree's trim on CPU over the as-served frames byte for byte (gain at
+  frame 0 0.9487); P-1..P-5 ok on the raw export and on the pinned export (frame 0 replaced by the picture: an
+  emulation of serving's pin).
+  Raw export, colour / picture at frames 0 1 2 4 8 24 48 120: as served 1.049 1.066 1.082 1.086 1.091 1.093 1.095
+  1.112; picture gain on 0.994 0.988 0.993 0.993 0.993 0.992 0.994 1.009. Pinned export: as served 0.998 1.019 1.055
+  1.094 1.095 1.094 1.096 1.113; on 0.998 0.989 0.992 0.995 0.994 0.993 0.994 1.009.
+  Device frames: as served 1.050 1.080 1.092 1.097 1.098 1.097 1.098 1.116; first commit 1.050 1.048 1.052 1.050
+  1.050 1.049 1.050 1.068; picture gain on 0.997 0.994 0.998 0.996 0.996 0.995 0.996 1.013.
+  Flicker as served | on: fur 3.912 | 3.914, sign 0.308 | 0.308, leaves 0.247 | 0.247; luma max diff 0.004.
+  Seconds: on 14.381 and 13.889 s a clip (vae 1.133, 1.126), cold 30.753 s; host load1 46 to 34.
+- Off arm of job 055: INVALID, my driver's fault, not the code's. B1 read DIFFER (352398771 of 376233984 bytes).
+  The arm name 2q that prepp0c1487.sh added for "arm 2p with MINIMAX_H3_CHROMA_PICTURE_REF=0" is already the
+  driver's bicubic two-pass arm (`UPSCALE["2q"] = "bicubic"`, in `USHOT`): the off clips were rendered with the
+  bicubic upscaler (vae 2.3 s against 1.1 s). No CPU env check had been run for that arm.
+- Fix in this run: prepp0c1487.sh names the arm `po` and asserts the name is new; `armenvp1487.py` proves on CPU that
+  po's env is 2p's plus the key at 0, that po is in none of the per-arm groups, and that every other arm is unchanged
+  (155 token checks; it also prints that 2q differs from 2p in MINIMAX_H3_LOWRES_UPSCALE learned/bicubic).
+  Rerun: `spec-p2.txt` (po-w, po, po-w2), chain `p0d1487` (`chain1487q.sh`, detached in run 5561), blx04 job 070
+  submitted 03:20 PST; the read `readq1487` (`readafter1487q.sh`, detached in run 5561) runs behind the chain marker
+  `tt-project/t1487/p0d1487.done` and rewrites `device-p0c/read.txt` (readp1487.py now reads arm po for B1: warm,
+  second and cold render against the first commit's head clip).
+- GitHub from blx04 still refuses (03:20 PST): no push yet.
+- Wake probe: `tt-project/t1487/wake1487.sh` (the rerun's read ended and `readq1487.judged` is absent, or GitHub
+  answers while push 1 is not started).
+
+Exact next step
+1. Read `device-p0c/read.txt`: the three `B1 picture key off` lines must say equal. Then `touch
+   tt-project/t1487/readq1487.judged`, post the `ROWS erosmax-colour picture-ref build` note, `ttp obligation
+   progress o569`. If a line says DIFFER: stop p0c (no push 2), say so, keep the first commit.
+2. When `bash tt-project/t1487/gh1487.sh` passes: `bash tt-project/t1487/push1487.sh 1`, wait on
+   `bash tt-project/t1487/pushed1487.sh 1`, then the `landed:` note, the sulphur note (`after-push.md`), the receipt.
+3. Then, with B1 equal: `bash tt-project/t1487/push1487.sh 2`, wait on `pushed1487.sh 2`, landed note, sulphur note
+   with both keys.
+4. VBench (three pairs of task 1494's list) when `tt-project/harness/bin/fasth3-score-bean up` passes; else owed.
+5. The end steps of the section above (own branch push, data folder, ledger entries 8154 and 8155, land worktrees).

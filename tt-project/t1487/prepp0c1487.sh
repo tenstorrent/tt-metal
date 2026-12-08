@@ -4,7 +4,7 @@
 #  - the tree of the commit in P0C.sha beside this script, by git archive as prepland1487.sh makes the head's tree;
 #    job/P0C.sha. Label v1tp renders on it.
 #  - job/drive_t1487p.py: job/drive_t1487.py plus label v1tp and
-#      arm 2q = arm 2p with MINIMAX_H3_CHROMA_PICTURE_REF=0 in the clip's request env (ARMS, TWO, the 5 s list), the
+#      arm po = arm 2p with MINIMAX_H3_CHROMA_PICTURE_REF=0 in the clip's request env (ARMS, TWO, the 5 s list), the
 #      key in REQUEST_KEYS (popped before and after every clip, so no other arm ever has it set).
 #  - job/run1487p.sh: job/run1487.sh with label v1tp on the commit of P0C.sha, the driver above, and
 #    MINIMAX_H3_CHROMA_PICTURE_REF unset at load.
@@ -26,13 +26,14 @@ import sys
 
 src = open(sys.argv[1]).read()
 K, T = "MINIMAX_H3_CHROMA_PICTURE_REF", "MINIMAX_H3_CHROMA_RAMP_TRIM"
+assert '"po"' not in src, "arm po is already an arm of the driver"  # job 055: the name 2q was the bicubic arm
 edits = [  # (old, new): each old text is in the driver exactly once
-    ('    "2o": "lcm",', '    "2q": "lcm",  # t1487: arm 2p with %s=0\n    "2o": "lcm",' % K),
-    ('    "2p",\n    "2o",\n', '    "2p",\n    "2o",\n    "2q",\n'),
-    ('arm in ("2x", "2p", "2o", "2i")', 'arm in ("2x", "2p", "2o", "2q", "2i")'),
+    ('    "2o": "lcm",', '    "po": "lcm",  # t1487: arm 2p with %s=0\n    "2o": "lcm",' % K),
+    ('    "2p",\n    "2o",\n', '    "2p",\n    "2o",\n    "po",\n'),
+    ('arm in ("2x", "2p", "2o", "2i")', 'arm in ("2x", "2p", "2o", "po", "2i")'),
     ('    "%s",\n)\n' % T, '    "%s",\n    "%s",\n)\n' % (T, K)),
     ('            env["%s"] = TRIM_OF[c["arm"]]\n' % T,
-     '            env["%s"] = TRIM_OF[c["arm"]]\n        if c["arm"] == "2q":\n            env["%s"] = "0"\n' % (T, K)),
+     '            env["%s"] = TRIM_OF[c["arm"]]\n        if c["arm"] == "po":\n            env["%s"] = "0"\n' % (T, K)),
     ('    "v1tl": "v1t",\n', '    "v1tl": "v1t",\n    "v1tp": "v1t",\n'),
 ]
 for old, new in edits:
