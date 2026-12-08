@@ -94,3 +94,36 @@
 3. run1489.sh default TESTK -> 4x8 (rename a temp file over it); tp-commit new tt-project/t1489 files (b1.*, c1.* ... c4.*,
    spec-*.txt); `tp-commit --check`; `git worktree remove` wt-cuts and wt-notes; remove tree-ff0107c6dbff;
    `ttp obligation receipt o569`; result.json with `message` in EST and links.
+
+## State at 12:10 EST 12-08 (run 5711): the landing route, and the split into two landings
+
+- `ttp push --detach` in the worktree: refused ("spec does not ask it to land on origin/ltx-rt"). `ttp push --land --detach`:
+  refused ("`--land` needs a passed review of this exact commit ... Commit, run `ttp checks` and hand off; the review
+  lands the change"). My own ponytail.json is not that review. Not gone around.
+- The daemon reviews the tip of the task's recorded branch (`ttp/t1489-after-the-flash-push-make-test-flash-end`), read by
+  name. So that branch now points at commit A alone (70d44a336312, parent origin/ltx-rt bb3645e89ac9) and is checked out in
+  `tt-project/worktrees/t1489`. The notes history that was on it (up to this commit) is kept as branch `ttp/t1489-notes`
+  (worktree `/home/smarton/fasth3/data/t1489/wt-notes`), and NOTES.md is also copied to the root as
+  `tt-project/t1489/NOTES.md` (tp-commit).
+- A `done` hand-off with a `continue:` code follow-up is a split with no review until the last hop. A follow-up with
+  `start_when: landed:#1489` is not: A is reviewed and landed now, B starts after it.
+- Commit A: checks 4/4 on 70d44a336312 (run 5711 checks.json), slop clean, second ponytail review no block. Device pass
+  of the same test code: job 160 (146 s) on the previous parent; no device run on 70d44a336312 itself.
+- Commit B: `ttp/t1489-cuts` = ff0107c6dbff (parent 70d44a336312), worktree `/home/smarton/fasth3/data/t1489/wt-cuts`.
+  CPU tests 55 passed. No `ttp checks` yet, no device result yet on this head.
+- Chain c4 (`ttp detach` name chain1489f, run dir 5711): head ff0107c6dbff, label cuts4, key `4x8`; refused by the
+  users-first gate since 11:53 EST (sulphur's hold on blx04, gone 12:44 EST at the latest); it gives up after 40 tries
+  (about 12:38 EST). Result, if it ran: `/home/smarton/fasth3/data/t1489/out/cuts4/e2e.json`, want passed and clip sha256
+  a995df8917310813ace676948fbdec45285e58ed2f5561995da253b93018698b.
+
+Next (the follow-up task, after A is on ltx-rt):
+1. `git fetch origin ltx-rt`; rebase `ttp/t1489-cuts` onto origin/ltx-rt (a no-op when A landed as 70d44a336312).
+2. Device proof on that exact head: read `out/cuts4/e2e.json` if it is there and the head is still ff0107c6dbff; else,
+   once `tt-project/harness/bin/fasth3-blx04-users-first` exits 0, from the project root
+   `ttp detach chain1489g --idle-ok "waits on the blx04 broker" -- bash tt-project/t1489/chain1489.sh c5 <head> cuts5 4x8`.
+   A different clip sha256: one base job on origin/ltx-rt's head (label fit2, key `4x8-fl2va-6fwd-10s`) to tell apart.
+3. `ttp slop --diff origin/ltx-rt..HEAD`, `ttp checks --target origin/ltx-rt --detach`, ponytail.json for the exact head
+   (first round's block fixed with `_table_floor_rows()`; second review of 731b7b3b0882 no block, its two notes applied in
+   ff0107c6dbff; left: the ladder test's flag "1" rows for base and Turbo, `test_flash_minimax_h3.py:416-417`).
+4. Hand off; the review lands it. Then `ttp note "landed: ..."`, `ttp obligation receipt o569`.
+5. Clean up: `/home/smarton/fasth3/data/t1489/tree-ff0107c6dbff`, worktrees wt-cuts and wt-notes.
