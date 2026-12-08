@@ -526,9 +526,8 @@ mkdir -p "$BASELINE_CACHE" "$CURRENT_CACHE"
 check_cache_provenance "$BASELINE_CACHE"
 check_cache_provenance "$CURRENT_CACHE"
 
-# One directory per iteration, run_<i>/<module>.csv. A flat run_<i>.csv is the old
-# layout, which named every iteration as its own module; it is not reused.
-# An iteration missing one of the commit's modules (an alias added since) is re-measured.
+# One directory per iteration, run_<i>/<module>.csv; an iteration missing any of the
+# commit's modules is re-measured.
 iteration_cached() {
     local run="$1" modules="$2" m
     [ -d "$run" ] || return 1

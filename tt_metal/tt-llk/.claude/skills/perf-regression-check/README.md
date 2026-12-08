@@ -24,10 +24,6 @@ $S blackhole perf_matmul --baseline HEAD~5 --dry-run       # what would it measu
 In Claude Code, `/perf-regression-check perf_matmul` (or "compare perf of
 `perf_matmul` between abc123 and def456") drives the same script.
 
-A renamed or merged test is found under its old names too (`test_name_aliases` in
-`tests/python_tests/helpers/perf/test_schemas.py`): `perf_math_matmul` is accepted and
-compared as `perf_matmul`, and a commit from before the merge measures both old modules.
-
 ## Options
 | option | default | meaning |
 |---|---|---|

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+from collections import namedtuple
+
 import pytest
 import torch
 from helpers.chip_architecture import (
@@ -396,6 +398,14 @@ def _dest_fill_rt_ct_pairs(max_tiles):
     return list(dict.fromkeys(pair for pair in pairs if pair[0] * pair[1] <= max_tiles))
 
 
+MatmulCase = namedtuple("MatmulCase", MATMUL_CASE_AXES)
+
+
+def plain(value):
+    """The value behind a runtime() marker."""
+    return value.value if type(value).__name__ == "_RuntimeMarker" else value
+
+
 def _case(
     input_tile_dimensions,
     formats,
@@ -409,7 +419,7 @@ def _case(
     enable_direct_indexing=False,
     unpack_transpose_faces=Transpose.No,
 ):
-    return (
+    return MatmulCase(
         runtime(input_tile_dimensions),
         formats,
         math_fidelity,
@@ -425,21 +435,10 @@ def _case(
 
 
 def _dedupe_cases(cases):
-    unique = []
-    plain_keys = set()
+    unique = {}
     for case in cases:
-        key = tuple(
-            repr(
-                value.value
-                if hasattr(value, "value") and type(value).__name__ == "_RuntimeMarker"
-                else value
-            )
-            for value in case
-        )
-        if key not in plain_keys:
-            plain_keys.add(key)
-            unique.append(case)
-    return unique
+        unique.setdefault(tuple(repr(plain(value)) for value in case), case)
+    return list(unique.values())
 
 
 def quasar_perf_long_matmul_cases():
@@ -657,25 +656,23 @@ QUASAR_PERF_MATH_MATMUL_CASES = _dedupe_cases(
 )
 QUASAR_BH_K3_MATMUL_CASES = _dedupe_cases(
     [
-        (*case[:7], runtime(3), *case[8:])
+        case._replace(kt_dim=runtime(3))
         for case in _BH_PARITY_SHORT_MATMUL_CASES
-        if case[0].value == FULL_MATMUL_SHAPES[0]
-        and case[7].value == 1
-        and case[10] == Transpose.No
+        if case.input_tile_dimensions.value == FULL_MATMUL_SHAPES[0]
+        and case.kt_dim.value == 1
+        and case.unpack_transpose_faces == Transpose.No
     ]
 )
 QUASAR_DEST_HANDOFF_CASES = [
     case
     for case in QUASAR_PERF_MATH_MATMUL_CASES
-    if case[0].value == FULL_MATMUL_SHAPES[0]
-    and case[1] == InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
-    and case[2] == MathFidelity.LoFi
-    and case[5].value == 1
-    and case[6].value == 1
-    and case[7].value == 1
-    and case[8] is None
-    and case[9] is False
-    and case[10] == Transpose.No
+    if case.input_tile_dimensions.value == FULL_MATMUL_SHAPES[0]
+    and case.formats == InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    and case.math_fidelity == MathFidelity.LoFi
+    and (case.rt_dim.value, case.ct_dim.value, case.kt_dim.value) == (1, 1, 1)
+    and case.register_format_hint is None
+    and case.enable_direct_indexing is False
+    and case.unpack_transpose_faces == Transpose.No
 ]
 
 
@@ -1013,16 +1010,10 @@ def _run_matmul_case(
     rt_dim,
     ct_dim,
     kt_dim,
-    register_format_hint,
-    enable_direct_indexing,
-    unpack_transpose_faces,
-    *,
-    run_types,
-    loop_factor,
-    is_perf=False,
-    perf_report=None,
-    repeat_blocks=1,
+    *hint_direct_transpose,
+    **run,
 ):
+    """_run_matmul_test with the arguments in MATMUL_CASE_AXES order."""
     _run_matmul_test(
         input_tile_dimensions,
         ct_dim,
@@ -1032,14 +1023,8 @@ def _run_matmul_case(
         dest_sync,
         dest_acc,
         formats,
-        register_format_hint,
-        enable_direct_indexing,
-        unpack_transpose_faces,
-        run_types,
-        loop_factor,
-        is_perf=is_perf,
-        perf_report=perf_report,
-        repeat_blocks=repeat_blocks,
+        *hint_direct_transpose,
+        **run,
     )
 
 

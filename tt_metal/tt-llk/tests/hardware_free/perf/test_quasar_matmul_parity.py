@@ -3,6 +3,8 @@
 
 """Configuration-set checks for portable Blackhole/Quasar matmul parity."""
 
+import os
+from functools import cache
 from pathlib import Path
 
 import compare_test_and_perf as cmp
@@ -11,41 +13,47 @@ from helpers.format_config import DataFormat
 from helpers.golden_generators import MatmulGolden
 from helpers.llk_params import DestAccumulation, MathFidelity, Transpose
 from helpers.matmul_sweep import matmul_fits_l1
-from quasar.test_matmul_quasar import (
-    FULL_MATMUL_SHAPES,
-    QUASAR_DEST_HANDOFF_CASES,
-    QUASAR_PERF_LONG_MATMUL_CASES,
-    QUASAR_PERF_MATH_MATMUL_CASES,
-    matmul_perf_tile_count,
-)
+
+ROOT = Path(cmp.__file__).resolve().parent
 
 
-def _plain(value):
-    return value.value if type(value).__name__ == "_RuntimeMarker" else value
+@cache
+def _module(name, arch):
+    """Import a test module under ``arch``: the case sets depend on it, not on the arch this suite runs under."""
+    saved = os.environ.get("CHIP_ARCH")
+    try:
+        return cmp.import_test_module(ROOT / name, ROOT, arch)
+    finally:
+        if saved is None:
+            os.environ.pop("CHIP_ARCH", None)
+        else:
+            os.environ["CHIP_ARCH"] = saved
+        cmp._clear_chip_arch_cache()
+
+
+def _quasar():
+    return _module("quasar/test_matmul_quasar.py", "quasar")
 
 
 def _qsr_key(case):
-    values = tuple(_plain(value) for value in case)
-    tile_dims, formats, fidelity, sync, acc, rt, ct, kt, hint, direct, transpose = (
-        values
-    )
+    plain = _quasar().plain
     return (
-        repr(formats),
-        fidelity,
-        sync,
-        acc,
-        tuple(tuple(dim) for dim in tile_dims),
-        rt,
-        ct,
-        kt,
-        transpose,
-        hint,
-        direct,
+        repr(case.formats),
+        case.math_fidelity,
+        case.dest_sync,
+        case.dest_acc,
+        tuple(tuple(dim) for dim in plain(case.input_tile_dimensions)),
+        plain(case.rt_dim),
+        plain(case.ct_dim),
+        plain(case.kt_dim),
+        case.unpack_transpose_faces,
+        case.register_format_hint,
+        case.enable_direct_indexing,
     )
 
 
 def _bh_key(row):
-    tile_dims = row.get("input_tile_dimensions", FULL_MATMUL_SHAPES[0])
+    tile_dims = row.get("input_tile_dimensions", _quasar().FULL_MATMUL_SHAPES[0])
     return (
         repr(row["formats"]),
         row["math_fidelity"],
@@ -85,8 +93,7 @@ def _portable_bh_row(row):
 
 
 def _blackhole_perf_rows():
-    root = Path(cmp.__file__).resolve().parent
-    module = cmp.import_test_module(root / "perf_matmul.py", root, "blackhole")
+    module = _module("perf_matmul.py", "blackhole")
     functions = cmp.parametrized_functions(module)
     return [
         row
@@ -100,55 +107,59 @@ def test_every_portable_one_block_blackhole_perf_row_is_owned_on_quasar():
     bh = {_bh_key(row) for row in _blackhole_perf_rows()}
     qsr = {
         _qsr_key(case)
-        for case in QUASAR_PERF_LONG_MATMUL_CASES + QUASAR_PERF_MATH_MATMUL_CASES
-        if case[8] is None
+        for case in _quasar().QUASAR_PERF_LONG_MATMUL_CASES
+        + _quasar().QUASAR_PERF_MATH_MATMUL_CASES
+        if case.register_format_hint is None
     }
 
     assert bh <= qsr
 
 
 def test_quasar_published_matmul_case_keys_are_unique_within_each_family():
-    for cases in (QUASAR_PERF_LONG_MATMUL_CASES, QUASAR_PERF_MATH_MATMUL_CASES):
-        keys = [_qsr_key(case) for case in cases if case[8] is None]
+    for cases in (
+        _quasar().QUASAR_PERF_LONG_MATMUL_CASES,
+        _quasar().QUASAR_PERF_MATH_MATMUL_CASES,
+    ):
+        keys = [_qsr_key(case) for case in cases if case.register_format_hint is None]
         assert len(keys) == len(set(keys))
 
 
 def test_quasar_parity_rows_reject_illegal_dest_and_fidelity_combinations():
-    cases = QUASAR_PERF_LONG_MATMUL_CASES + QUASAR_PERF_MATH_MATMUL_CASES
+    cases = (
+        _quasar().QUASAR_PERF_LONG_MATMUL_CASES
+        + _quasar().QUASAR_PERF_MATH_MATMUL_CASES
+    )
     for case in cases:
-        formats = case[1]
-        fidelity = case[2]
-        dest_acc = case[4]
-        if formats.output_format.is_32_bit():
-            assert dest_acc == DestAccumulation.Yes
-        if formats.input_format == DataFormat.Float16_b:
-            assert fidelity == MathFidelity.LoFi
+        if case.formats.output_format.is_32_bit():
+            assert case.dest_acc == DestAccumulation.Yes
+        if case.formats.input_format == DataFormat.Float16_b:
+            assert case.math_fidelity == MathFidelity.LoFi
 
 
 def test_long_k_covers_both_unpack_reuse_directions_and_rejects_l1_overflow():
-    keys = [_qsr_key(case) for case in QUASAR_PERF_LONG_MATMUL_CASES]
+    keys = [_qsr_key(case) for case in _quasar().QUASAR_PERF_LONG_MATMUL_CASES]
     assert all(key[7] == 32 for key in keys)
     assert any(key[5] > key[6] for key in keys)
     assert any(key[5] <= key[6] for key in keys)
     assert all(
         matmul_fits_l1(
-            _plain(case[1]), _plain(case[5]), _plain(case[6]), _plain(case[7])
+            case.formats, *map(_quasar().plain, (case.rt_dim, case.ct_dim, case.kt_dim))
         )
-        for case in QUASAR_PERF_LONG_MATMUL_CASES
+        for case in _quasar().QUASAR_PERF_LONG_MATMUL_CASES
     )
 
 
 def test_math_family_has_real_transpose_tiny_and_repeated_handoff_coverage():
-    keys = [_qsr_key(case) for case in QUASAR_PERF_MATH_MATMUL_CASES]
+    keys = [_qsr_key(case) for case in _quasar().QUASAR_PERF_MATH_MATMUL_CASES]
     assert any(key[8] == Transpose.Yes for key in keys)
-    assert any(key[4] != FULL_MATMUL_SHAPES[0] for key in keys)
-    assert QUASAR_DEST_HANDOFF_CASES
-    assert all(_qsr_key(case)[7] == 1 for case in QUASAR_DEST_HANDOFF_CASES)
+    assert any(key[4] != _quasar().FULL_MATMUL_SHAPES[0] for key in keys)
+    assert _quasar().QUASAR_DEST_HANDOFF_CASES
+    assert all(_qsr_key(case)[7] == 1 for case in _quasar().QUASAR_DEST_HANDOFF_CASES)
 
 
 def test_tile_count_multiplies_repeated_work_not_internal_dest_partitioning():
-    assert matmul_perf_tile_count(8, 1, 4) == 32
-    assert matmul_perf_tile_count(8, 1, 4, repeat_blocks=4) == 128
+    assert _quasar().matmul_perf_tile_count(8, 1, 4) == 32
+    assert _quasar().matmul_perf_tile_count(8, 1, 4, repeat_blocks=4) == 128
 
 
 def test_bfloat16_dest_golden_rounds_between_k_tiles():
