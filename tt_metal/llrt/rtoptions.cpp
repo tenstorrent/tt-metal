@@ -455,12 +455,14 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     // Mock devices mirror real silicon of the same architecture: leave the 2-erisc default (and any
     // TT_METAL_DISABLE_MULTI_AERISC override) intact so that HAL construction and kernel compilation match
     // what a real device would produce. Architecture gating still happens downstream (only Blackhole's HAL
-    // acts on the flag). The simulator and emule backends cannot model dual-erisc, so force it off for them.
-    // ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off too.
+    // acts on the flag). The simulator runs silicon's 2-erisc mode too; emule cannot model it, so it is forced off
+    // there. ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off for both.
     if (this->runtime_target_device_ == tt::TargetDevice::Simulator ||
         this->runtime_target_device_ == tt::TargetDevice::Emule) {
-        log_info(tt::LogMetal, "Disabling multi-erisc mode with simulator/emule target device");
-        this->enable_2_erisc_mode = false;
+        if (this->runtime_target_device_ == tt::TargetDevice::Emule) {
+            log_info(tt::LogMetal, "Disabling multi-erisc mode with emule target device");
+            this->enable_2_erisc_mode = false;
+        }
         this->disable_l1_ecc_halt = true;
     }
 

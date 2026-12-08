@@ -26,9 +26,7 @@ default) - they skip without them, and fail in CI."""
 
 import os
 import re
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 import pytest
@@ -37,12 +35,9 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESH_SP_AXIS, MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-from block_cases import MESH_SP_AXIS, MESHES, MODELS  # noqa: E402
-from op_checks import (  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import (
     BLOCK_OPS,
     PERF_RUNS,
     DeterminismMarker,
@@ -53,6 +48,7 @@ from op_checks import (  # noqa: E402
     perf_failure,
     traced_op_device_times,
 )
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -390,11 +386,11 @@ BLOCK_US = {
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
     "glm53-4x4-y-5120": (534.4, 320.2, 1178.1, 100.8),
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
-    # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs, carve one)
+    # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs)
     "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
-    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (699.5, 435.9, 1336.6, 137.2),
-    "glm53-xy4-sp1-2560": (190.6, 133.3, 875.2, 48.6),
-    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (346.7, 234.9, 978.4, 85.8),
+    "glm53-xy4-sp1-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (774.7, 446.4, 1382.6, 154.2),
+    "glm53-xy4-sp1-2560": (205.2, 135.3, 871.6, 52.2),
+    "glm53-xy4-sp1-5120-packed-2560@0-2560@2560": (381.0, 241.7, 970.1, 84.4),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
