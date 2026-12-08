@@ -151,3 +151,24 @@ review, device job on the head, landing after task 1488's floor is on ltx-rt.
 - result.json is written by `scratch/result1510.py <result.json> <head10 line> <vbench line> <checks line>`; on the
   wake copy it, change status and the three lines, and add the landing.
 - Next step: unchanged (land branch from origin/ltx-rt once probe1510.sh passes; see the section above).
+## 12-08 11:55 EST (run 5714): land head made, exact-head job and VBench awaited
+- chain1510c (code head 8976856587c6) passed: flashon15h job 157 = the Q 192 arm's bytes (s44 76a6c9fdf316e21f, s42 9d13beba5a0b32c6,
+  s43 f2454415371f6f58); head10h job 162: Flash 10 s s44 0b9816e082610250 = job 135's, HyperFlow hmos-n124-f8-t-s44 e3cfdbb1a5528bec =
+  servedbase's (job 165). RESULT3.txt.
+- Land branch `ttp/t1510-flash-dense-attention-deal-q-evenly-to-t-land` = origin/ltx-rt bb3645e89ac9 + ONE commit e046caea27a7
+  (the four code commits squashed; 49 lines, 2 files). CPU: test_flash_minimax_h3.py 41 passed; the new test fails 9/9 with the
+  attention file of origin/ltx-rt. Ponytail (opus, fresh): pass, 2 notes, no block; $TTP_RUN_DIR/ponytail.json of run 5714 names e046caea27a7
+  (a later run must write its own ponytail.json: same head, same verdict, or rerun the lane if the head moved).
+- Exact-head job: chain1510d (tt-project/t1510/chain1510d.sh e046caea27a7 e046caea27a7; labels flashon15l, head10l; RESULT4.txt ends
+  `CHAIN1510D DONE`), launched 11:47 EST detached from run 5714. sulphur held blx04 then (users first); the chain retries by itself.
+  Expected hashes: the five above. Read with `python3 scratch/read1510.py flashon15l head10l`. Only if one differs: run the same
+  labels on bb3645e89ac9 (base) before judging, since the ltx-rt tip may have moved the bytes.
+- VBench: vb1510 (run 5670's detached job) still scoring; rows = `grep '^VB' /home/smarton/fasth3/data/t1510/vb/*.log`. Verdict rule:
+  three-seed means of flashq192_15 not worse than flashq256_15 (dense, OFF) beyond the dense spread task 1488 measured
+  (subject 0.0009, background 0.0007, imaging 0.00077).
+- Wait probe: tt-project/t1510/probe1510d.sh.
+Next (in order): 1) read hashes + VBench; 2) `git fetch origin ltx-rt`; if the tip moved, rebase the land branch (new sha -> new
+  ponytail.json, CPU tests; a new device job only if the tip touched minimax_h3 attention or Flash); 3) `git switch` to the land branch,
+  `ttp push --detach`, switch back to the notes branch; 4) after it lands: `ttp note "landed: <sha> ..."`, note to sulphur
+  (key MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS, off value 0), `bin/fasth3-gap-row` for the row, result.json with the chat `message`
+  (base: scratch/result1510.py).
