@@ -173,6 +173,9 @@ def reduce(folder, job, base_ms, unprof_ms, first, P):
     dd = s.drop_duplicates(["chip", "rid"]).groupby(["fwd", "chip"]).ns.sum() / 1e6
     A = tab(dd)
     res = {"job": str(job), "used": used, "attention_ms": A, "base_ms": base_ms, "tables": {}}
+    chipd = lambda x: {int(c): round(float(v), 2) for c, v in x.groupby(level=1).median().items()}  # per chip, median over forwards
+    s["cyc"] = (s.c1 - s.c0).astype(float)
+    res["chips"] = {"op ms": chipd(dd), "op Mcycles": chipd(s.drop_duplicates(["chip", "rid"]).groupby(["fwd", "chip"]).cyc.sum() / 1e6)}
     marks = {}
     P()
     P(f"attention op, this job: {A[0]:.1f} ms a forward (fastest chip {A[1]:.1f}, slowest {A[2]:.1f}); task 1491's "
@@ -202,6 +205,7 @@ def reduce(folder, job, base_ms, unprof_ms, first, P):
             P(f"  {nm:38s} {t[0]:8.1f} {t[1]:8.1f} {t[2]:8.1f}  {100 * t[0] / A[0]:5.1f} %")
         P(f"  {'sum':38s} {tot + rows[-1][1][0]:8.1f}   (marks {tot:.1f}; the op {A[0]:.1f})")
         res["tables"][r] = {nm: t for nm, t in rows}
+        res["chips"][r] = {SLOTS[kind][k]: chipd(g[f"m{k}"]) for k in range(12) if float(g[f"m{k}"].abs().sum())}
         marks[r] = tot
     if len(kz):
         k2 = kz.reset_index()
