@@ -304,3 +304,13 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
   `ramplut.sh` on this branch; curves and clips `/home/smarton/fasth3/private/erosmax-colour/t1482/ramp/`; rows
   `/home/smarton/fasth3/private/erosmax-colour/t1482/rows`; job 994's clips `/home/smarton/fasth3/data/t1482/out/v1th`;
   the rule `/home/smarton/fasth3/private/erosmax-colour/RULE.txt`. The refine arms end as a lever (rows above).
+
+## State at 05:25 PST 12-08 (run 5605, light wake)
+- GitHub ssh from blx04 works again (gh-ssh.sh exit 0 at 05:23 PST). origin/ltx-rt is still 9ef37adb150f, the base of the
+  landing commit fa1194d1e2ca; the land worktree was clean and on that head.
+- push.sh started the push at 05:24 PST: pid 2401543, record
+  /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1482-20261208-132420-2398692.json (path also in
+  /home/smarton/fasth3/data/t1482/push.marker). It waits its turn behind task #1487's push to ltx-rt.
+- Hand-off: waiting on push-probe.sh, on_pass_cmd after-push.sh (landed note, reply to sulphur, receipt of o569,
+  the done hand-off). If after-push.sh exits non-zero: read push-probe.sh's line (exit 3 = rebase conflict, likely
+  with task #1487's change to the same files: resolve keeping both, rerun push.sh).
