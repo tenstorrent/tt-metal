@@ -193,9 +193,10 @@ class PrefillModelAdapter(ABC):
 
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
         """A MoE layer's non-routed weights for the MoE block, from the model's checkpoint, in the checkpoint's expert
-        order: float32 torch tensors router_weight [E, H], router_bias [E], the shared expert's gate / up [I, H] and
-        down [H, I]; a latent MoE also latent_down / latent_up / latent_norm. A model that runs the block on its
-        checkpoint implements it."""
+        order: float32 torch tensors router_weight [E, H], router_bias [E] (left out by a model whose router has no
+        score correction bias; a softmax router takes none), the shared expert's gate / up [I, H] and down [H, I]; a
+        latent MoE also latent_down / latent_up / latent_norm. A model that runs the block on its checkpoint implements
+        it."""
         raise NotImplementedError(f"{type(self).__name__}: the MoE block's non-routed weights")
 
     def moe_block_routed_cache(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:

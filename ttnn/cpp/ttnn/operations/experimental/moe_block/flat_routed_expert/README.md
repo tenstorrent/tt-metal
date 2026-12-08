@@ -73,14 +73,18 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 
 * The gate/up cores read their own weights; even splits (gate/up: the 2 It weight tiles of a K row over <= 64 cores, pairs where possible, else
   16-column units; down: the H tile columns over <= 32 cores). An intermediate size without an even split fails.
+* The gate/up weight ring holds two experts' weights (the pinned expert's and one cycling). Where no plan fits a core's
+  arena with two at any sub-block size (I 6144 at H 6144, Mistral Large 4: 64 cores x 6 units, 1.33 MB of ring a core),
+  the plan falls back to 16-column units on a one-expert ring, and the pinned down ring to one expert with it: the schedule's ring regions then
+  admit only the plain order (no pinning), and an expert's weights land once the expert before has retired.
 * x read once by the helper relays, fed along one unicast snake per gate/up rectangle (both rectangles full).
 * Sub-blocks up to 128 rows, the arena under its L1 budget (`arena_bytes`, default the L1 bank): 3 down-core h buffers,
   then 2, then fewer sub-block rows.
 
-| | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 |
-|---|---|---|---|---|---|---|
-| gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 |
-| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 28 x 4 | 32 x 5 | 32 x 6 |
+| | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral Large 4 |
+|---|---|---|---|---|---|---|---|
+| gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 | 64 x 6 (units, one-expert ring) |
+| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 28 x 4 | 32 x 5 | 32 x 6 | 32 x 6 |
 
 ## FlatLayoutOptions
 

@@ -68,7 +68,9 @@ def moe_impl_of(model=None, moe_impl: Optional[str] = None) -> str:
     return choice
 
 
-_SCORE_FUNCS = {"sigmoid": "Sigmoid", "sqrtsoftplus": "SqrtSoftplus"}
+# (softmax: the scores are softmax(logits) over every expert, the top-k of them renormalized - Mistral Large 4's router,
+# which has no score correction bias)
+_SCORE_FUNCS = {"sigmoid": "Sigmoid", "sqrtsoftplus": "SqrtSoftplus", "softmax": "Softmax"}
 
 
 def _expert_activation(cfg, name: str):
@@ -90,7 +92,7 @@ def _expert_activation(cfg, name: str):
 def moe_block_dims(model):
     """(MoEModelDims, the routed experts' activation name) of a model (its adapter, or a config class), all from the
     config's fields: NUM_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOKEN, EMB_SIZE, MOE_INTERMEDIATE_SIZE; the router's SCORE_FUNC
-    (default sigmoid) and ROUTE_SCALE; the shared expert's SHARED_EXPERT_INTERMEDIATE_SIZE (default
+    (sigmoid by default, sqrtsoftplus or softmax) and ROUTE_SCALE; the shared expert's SHARED_EXPERT_INTERMEDIATE_SIZE (default
     MOE_INTERMEDIATE_SIZE x NUM_SHARED_EXPERTS); ROUTED_EXPERT_ACTIVATION / SHARED_EXPERT_ACTIVATION (default silu, with
     their parameters); a latent MoE's ROUTED_EXPERT_HIDDEN_SIZE and LATENT_MOE_USE_NORM."""
     cfg = model_config_of(model)

@@ -35,9 +35,8 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapt
 # What the shared device path lacks for this model, each with the work item that adds it. The item that
 # lands a feature removes its entry; build_runtime builds once the tuple is empty.
 PENDING_FEATURES = (
-    ("tt_metal_tracker-5nmd.2.4", "checkpoint loader for the consolidated fp8 files and their weight cache"),
+    ("tt_metal_tracker-5nmd.2.21", "runtime start-up from the ML4 weight cache (block-mode completeness, owns_kv)"),
     ("tt_metal_tracker-5nmd.2.7", "KV sharing (kv_source_layers)"),
-    ("tt_metal_tracker-5nmd.2.10", "softmax top-4 router on the MoE block"),
 )
 
 
@@ -135,6 +134,20 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
                 f"{what}: max_seq_len {params.max_seq_len} is not a multiple of chunk_size {params.chunk_size}"
             )
         check_kv_bank_aligned(params.max_seq_len, params.max_seq_len // stripes, num_dram_banks)
+
+    def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
+        """The layer's router and shared expert for the MoE block, from the checkpoint at ``hf_model_path``
+        (fp8 dequantized), as float32. The router has no score correction bias, so ``router_bias`` is left out."""
+        from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
+
+        moe = ML4Checkpoint(self.hf_model_path).moe(layer_idx)
+        shared = moe["shared_expert_weights"]
+        return {
+            "router_weight": moe["gate_weights"]["weight"].float(),
+            "gate": shared["gate_proj"].float(),
+            "up": shared["up_proj"].float(),
+            "down": shared["down_proj"].float(),
+        }
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
         """Not available: layers that attend to another layer's KV own no cache rows, and that layout is
