@@ -13,10 +13,26 @@
 - P = label flashp1 (H3_SOL_ATTN=1, forwards 1-2 dense), D = label flashd1 (dense).
 - Plan per arm (one 600 s job each): wcams-n243-f6-t-s45,cams-n243-f6-t-s45,cams-n243-f6-t-s46,cams-n243-f6-t-s47
 
-## Next step (in order)
-1. jit copy: fasth3-cpu cp -a --reflink=auto data/t1474/jit data/t1492/jit ; write data/t1492/jit.copied
-2. rows1492.py (six-seed background line, static_frac, hair/edge detail), lane1492.sh (seq -> qual -> rows -> post),
-   wait1492.sh (probe).
-3. run1492.sh <sha> flashp1 check <plan> - (and flashd1); box health and gates; ttp detach the lane.
-4. After renders: stop condition first, look (pairs, difference videos, crops) before numbers, rows, verdict,
-   note "ROWS flash sol text", result.json (no_push).
+## State 2026-12-08 00:50 PST (run 5528)
+- jit copied (data/t1492/jit, reflink of data/t1474/jit). rows1492.py tested on synthetic frames.
+- CPU proof: run1492.sh check ok for flashp1 and flashd1; collect of flashp1 shows test_t1205[NOTSET-4x8] (p45.collect.log).
+- Gates at 00:47 PST: fasth3-box-health "broker up, device not held"; occupancy: no live stream; broker line had
+  job 014 (t1491) running and 015 (t1482) queued, both ours.
+- Lane launched 00:48 PST: ttp detach lane1492 (run 5528; log state/runs/5528/lane1492.log, pid in lane1492.pid).
+  It runs seq1492.sh lanea (chain p45 = arm P, then chain d45 = arm D), then qual1492.sh, rows1492.py, post1492.py.
+  P job = broker job 016 (submitted 00:48 PST). D job id: d45.state once P has ended.
+- Scoring route at 00:48 PST: both Beanfield hosts do not answer (fasth3-score-bean up: usable false). VBench not run
+  unless fasth3-score finds a route at the reading wake.
+- Wait probe: bash tt-project/t1492/wait1492.sh (lane pid gone and no job of p45/d45 live at the broker).
+
+## Next step (the wake after the lane ended)
+1. Read state/runs/5528/lane1492.log (one line a step), lanea.seq, p45.done, d45.done. A chain that did not end 0:
+   quote the job log's last 20 lines and first error line (data/t1492/out/<label>/run.log), then decide by the addendum
+   (a clip is rendered again only when its job failed or was preempted before the clip was written).
+2. Stop condition first (addendum). Then LOOK before numbers: data/t1492/post/flashp1-vs-flashd1/look/
+   (<k>-page.mp4, <k>-dense-sparse.mp4, <label>-<k>-diff.mp4, crops <k>-{centre,left,right,ground}.png, k = cams-n243-f6-t-s45..47),
+   through a viewer subagent that has not seen the numbers.
+3. Numbers: /home/smarton/fasth3/private/flash/timings/ROWS-flash-sol-text-1492.txt (six-seed line, detail),
+   QUAL-flashp1-vs-flashd1-cams-s45-47.txt (first pass, pulse), ROWS-port-1492.txt (seconds, stage split).
+4. VBench only through fasth3-score if a host answers. Note "ROWS flash sol text" (3 parts at most), ttp obligation
+   receipt o569, result.json with message, cells, no_push, gap and reconcile lines; on a pass a landing follow-up.
