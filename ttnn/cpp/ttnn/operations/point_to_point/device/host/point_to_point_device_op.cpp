@@ -13,6 +13,7 @@
 #include "ttnn/global_semaphore.hpp"
 
 #include "point_to_point_device_op.hpp"
+#include "point_to_point_utils.hpp"
 
 using namespace tt::tt_metal;
 namespace ttnn::operations::point_to_point {

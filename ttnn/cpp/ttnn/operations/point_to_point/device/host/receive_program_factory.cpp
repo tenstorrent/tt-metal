@@ -11,6 +11,7 @@
 #include <tt-metalium/utils/work_split.hpp>
 
 #include "point_to_point_device_op.hpp"
+#include "point_to_point_utils.hpp"
 
 namespace ttnn::operations::point_to_point {
 
