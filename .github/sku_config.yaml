@@ -177,43 +177,43 @@ skus:
 
   # Exabox Blackhole Galaxy pools are split by power cap so bh_sc* and
   # bh_sc*_high_power never share a host (tt-orchestration MINFRA-1902):
-  #   exabox-multihost-ci-sc1-8kw   exabox.tenstorrent.com/power=8kw
-  #   exabox-multihost-ci-sc1-14kw  exabox.tenstorrent.com/power=14kw
+  #   exabox-multihost-ci-canary-sc1-8kw   exabox.tenstorrent.com/power=8kw
+  #   exabox-multihost-ci-canary-sc1-14kw  exabox.tenstorrent.com/power=14kw
   # exabox-multihost-ci-sc1 (no power filter, any galaxy) is not used here on purpose.
   # exabox-multihost-ci-* labels mark multihost routing; do not reuse for other runners.
   bh_sc1:
     runs_on:
-      - exabox-multihost-ci-sc1-8kw
+      - exabox-multihost-ci-canary-sc1-8kw
 
   # Like bh_sc1, but high-power pool (exabox.tenstorrent.com/power=14kw).
   # exabox-multihost-ci-* labels mark multihost routing; do not reuse for other runners.
   bh_sc1_high_power:
     runs_on:
-      - exabox-multihost-ci-sc1-14kw
+      - exabox-multihost-ci-canary-sc1-14kw
 
   # 8kw quad pool; see bh_sc1.
   # exabox-multihost-ci-* labels mark multihost routing; do not reuse for other runners.
   bh_sc4:
     runs_on:
-      - exabox-multihost-ci-sc4-8kw
+      - exabox-multihost-ci-canary-sc4-8kw
 
   # Like bh_sc4, but high-power pool (exabox.tenstorrent.com/power=14kw).
   # exabox-multihost-ci-* labels mark multihost routing; do not reuse for other runners.
   bh_sc4_high_power:
     runs_on:
-      - exabox-multihost-ci-sc4-14kw
+      - exabox-multihost-ci-canary-sc4-14kw
 
   # exabox-multihost-ci-* labels mark multihost routing; do not reuse for other runners.
   bh_sc16:
     runs_on:
-      - exabox-multihost-ci-sc16
+      - exabox-multihost-ci-canary-sc16
 
   # QB2 via TTOP (Exabox k8s, multihost-ci chart size "qb2"); not the bare-metal
   # BH-Quietbox-2 runners, which are bh_quietbox_2.
   # exabox-multihost-ci-* labels mark multihost routing; do not reuse for other runners.
   bh_qb2:
     runs_on:
-      - exabox-multihost-ci-qb2
+      - exabox-multihost-ci-canary-qb2
 
   cpu_medium:
     runs_on:
