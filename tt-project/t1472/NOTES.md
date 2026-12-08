@@ -31,7 +31,15 @@ frame-0 luma. No line is rewritten after a frame of this job is opened.
   `/home/smarton/fasth3/data/t1422/tree-74d30a3909cd`; file v1t.
 - Data: `/home/smarton/fasth3/data/t1472` (ledger entry 8084); clips and records in `out/srv/`.
 - Chain: `ttp detach chain1472 ... seq1472.sh stream srv <plan> - 2`; state `stream.state`, log `stream.log`,
-  marker `seq-stream.done`. Job id: see `stream.log` / `stream.state`.
+  marker `seq-stream.done`. Detached as pid 4166216 of run 5392 (`state/runs/5392/chain1472.log`, `.rc`).
+- **blx04 broker job 749** (submitted 18:53 PST 12-07; 3rd in line at 18:57 PST behind 746, 747, 748; expected end
+  about 19:30-19:50 PST). The first submit was refused (scripts had lost their executable bit in the `sed` copy; fixed in
+  commit d1a501d12f7c); the chain retried by itself. `stream.state`, `stream.log`, `spec-stream.txt`, `stream.refused` are
+  written by the chain and not committed while it runs: commit them with tp-commit once `seq-stream.done` exists.
+- Box choice (coordinator update 18:50 PST): the job may move to yyz2-d35u08 once task 1467 posts the note
+  `ROWS lane beanfield broker`. Not out at 18:57 PST and 749 was 3rd in line, so it stays on blx04 (same box as task
+  1460's clip 1, which the noise check and the latent controls use). If a wake finds 749 still queued, that note out
+  and blx04's line long: `tt-device-mcp kill`/the chain's own stop for 749 only, then the job line of task 1467's note.
 - Probe: `bash tt-project/t1472/probe1472.sh stream` (exit 0 once `seq-stream.done` exists).
 
 ## Next step (step 4, CPU only, after the job)
@@ -39,8 +47,18 @@ frame-0 luma. No line is rewritten after a frame of this job is opened.
    A clip the job did not keep: say so; the chain already ran one more job for the rest (cap 2).
 2. Reuse pair: `latent_sha256_full` of R0, R1a, R1b, R1c (and task 1460's R c1 46b87b7e4c75bdc7, S c1
    fcb65bf7c26453f8 as cross-process controls); `prompt_log` of R1c must hold "prompt encode reused".
-3. Exports of S and R0 from the .yuv: raw, E25, E50 (port ToneHold exactly from
-   `git -C /home/smarton/sulphur/ltx-server show 4b06e1466c68:ltx_server/h3.py`), all through `fasth3-cpu`.
+3. Exports of S and R0 from the .yuv. Serving's code is not ported but run: release 4b06e1466c68's `ltx_server`
+   package is unpacked (git archive, read only from /home/smarton/sulphur/ltx-server) at
+   `/home/smarton/fasth3/data/t1472/ltx-server-4b06e1466c68`, and `export1472.py` (tested on 30 synthetic frames in run
+   5392) calls its `h3.tone_hold`, `h3.video_filter`, `h3.x264_args` and `h3_stream.encode_cmds`:
+   `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1472/export1472.py
+   out/srv/<name>.yuv out/srv/fa-first.png /home/smarton/fasth3/data/t1472/exp <name>`
+   writes `<name>-e50.mp4` (ToneHold + hqdn3d + unsharp 0.5: what the code gives one-pass h3-10eros-max),
+   `-e25.mp4` (unsharp 0.25, sulphur's note), `-e50nt.mp4` (no ToneHold), `-x264.mp4` (x264 alone) and
+   `<name>-export.json` (ToneHold's lift and chroma gain per frame). Read at the release: `h3.video_filter(m)` =
+   `hqdn3d=0.0001:0.0001:6:4.5,unsharp=5:5:0.5:5:5:0`; `m in h3.TONE_HOLD_MODES` true; `h3.pins_start(True)` false
+   (frame 0 is not pinned on streams); x264 `veryfast crf 17 ... bframes=0:mbtree=0`.
+   Raw arm as task 1460: `tt-project/t1345/measure1345.py export <yuv> <first.png> <outdir> --arms raw`.
 4. Crops and difference videos opened first, then rows XD, XL, XK (perframe.py, MARGIN=16), listed lines (series.py,
    grain1448.py), stages V, M, D, X with `.lat.npy` and `.key.npy`, seconds against 8.0 s.
 5. Delete the .yuv files once rows are written; `du -sh /home/smarton/fasth3/data/t1472`.
