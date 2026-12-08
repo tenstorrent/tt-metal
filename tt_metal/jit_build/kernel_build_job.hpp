@@ -24,9 +24,10 @@ class JitBuildSettings;
 // and the executor, and at no other time: between the listing and the stage the queue has no task anywhere.
 //
 // A job owns everything a build of the kernel reads: `env` is a frozen copy of the device's build environment
-// (BuildEnvManager::frozen_build_env), `settings` a private snapshot of the kernel behind the const JitBuildSettings
-// interface, and source, plan and options are copies whose pointers go into `env`. A job holds no pointer to the
-// Program, the live Kernel, a device, a Metal context or runtime options, and a build of it reads none of them.
+// (BuildEnvManager::get_frozen_build_env), `settings` a private snapshot of the kernel behind the const
+// JitBuildSettings interface, and source, plan and options are copies whose pointers go into `env`. A job holds no
+// pointer to the Program, the live Kernel, a device, a Metal context or runtime options, and a build of it reads none
+// of them.
 struct KernelBuildJob {
     size_t kernel_hash = 0;
     std::string kernel_name;  // as it is reported: the kernel's full name, "<name>/<hash>/"
