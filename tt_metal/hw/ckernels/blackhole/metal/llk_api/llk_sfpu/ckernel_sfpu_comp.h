@@ -46,8 +46,9 @@ inline void not_equal_zero_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
  *  - gtz: v is in [+tiny, +inf], bits [1, 0x7F800000]. 0 - v as a two's-complement word puts exactly
  *    those in [0x80800000, 0xFFFFFFFF], the words that order at or below -FLT_MIN. +NaN lands in
  *    the negative denormals, +-0 on +-0 and every negative v on a positive word.
- *  - ltz: v is in [-tiny, -inf], bits [0x80000001, 0xFF800000]. 0x80000000 - v puts those in the same
- *    [0x80800000, 0xFFFFFFFF]; -NaN lands in the negative denormals.
+ *  - ltz: v is in [-tiny, -inf], bits [0x80000001, 0xFF800000]. The same 0 - v puts exactly those in
+ *    [0x00800000, 0x7FFFFFFF], the words that order above the largest positive denormal 0x007FFFFF.
+ *    -NaN lands in the positive denormals, +-0 on +-0 and every positive v on a negative word.
  *  - gez / lez: the 1-lanes are two bit intervals (gez: [+0, +inf] plus -0), so two compares:
  *    gez = (-v <= 0) AND (v <= +inf), lez = (v <= 0) AND (-v <= +inf). The first takes both zeros
  *    and the whole half-line, the second drops the NaN of that sign.
@@ -69,20 +70,19 @@ inline void calculate_comp() {
 
     constexpr float NEG_FLT_MIN = -std::numeric_limits<float>::min();  // 0x80800000, the largest negative normal
     constexpr float INF = std::numeric_limits<float>::infinity();
+    constexpr int MAX_DENORM_BITS = 0x007FFFFF;  // the largest positive denormal
 
     // Constants, loaded once per call. 0.0 and 1.0 are constant registers and emit nothing.
     const sfpi::vFloat zero = 0.0f;
     const sfpi::vUInt one_bits = sfpi::as<sfpi::vUInt>(sfpi::vFloat(1.0f));
     sfpi::vFloat bound = 0.0f;
-    sfpi::vInt sign_bit = 0;
-    if constexpr (COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero) {
+    if constexpr (COMP_MODE == SfpuType::greater_than_zero) {
         bound = NEG_FLT_MIN;
+    } else if constexpr (COMP_MODE == SfpuType::less_than_zero) {
+        bound = sfpi::as<sfpi::vFloat>(sfpi::vInt(MAX_DENORM_BITS));
     } else if constexpr (
         COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero) {
         bound = INF;
-    }
-    if constexpr (COMP_MODE == SfpuType::less_than_zero) {
-        sign_bit = sfpi::as<sfpi::vInt>(sfpi::vFloat(-0.0f));
     }
 
 #pragma GCC unroll 8
@@ -97,7 +97,7 @@ inline void calculate_comp() {
         } else if constexpr (COMP_MODE == SfpuType::greater_than_zero) {
             m = sfpi::mask(sfpi::as<sfpi::vFloat>(sfpi::vInt(0) - sfpi::as<sfpi::vInt>(v)) <= bound);
         } else if constexpr (COMP_MODE == SfpuType::less_than_zero) {
-            m = sfpi::mask(sfpi::as<sfpi::vFloat>(sign_bit - sfpi::as<sfpi::vInt>(v)) <= bound);
+            m = sfpi::mask(sfpi::as<sfpi::vFloat>(sfpi::vInt(0) - sfpi::as<sfpi::vInt>(v)) > bound);
         } else if constexpr (COMP_MODE == SfpuType::greater_than_equal_zero) {
             const sfpi::vFloat neg_v = -v;
             m = sfpi::mask(neg_v <= zero) & sfpi::mask(v <= bound);
