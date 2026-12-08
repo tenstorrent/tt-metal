@@ -13,7 +13,7 @@ Width-sharding splits W, which is the axis the variance reduces over. That makes
               gather to root, root adds         -> the variance (then sqrt, for std_dev)
 
 Both gathers are the `reduce_root_mcast` shape from
-`ttnn/ttnn/operations/examples/tensix_all_reduce`: every core unicasts its block to one root, which
+`tt_metal/third_party/tt_ops_code_gen/examples/tensix_all_reduce`: every core unicasts its block to one root, which
 does the whole reduction. That example measures several other on-chip collective shapes against it
 -- reduce-scatter (splitting *which* tiles each core reduces) and a tree gather (splitting *how* the
 contributions travel) among them -- and on a wider group they beat a single root. This op stays on
