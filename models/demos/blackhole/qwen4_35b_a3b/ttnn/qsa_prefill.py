@@ -111,6 +111,41 @@ def _ceil(x: int, m: int) -> int:
     return -(-x // m) * m
 
 
+def sparse_kvl(p0: int, t: int, ratio: int = 4) -> int:
+    """Compressed rows the sparse chunk's ``indexer_score_dsa`` / ``topk_large_indices`` run over: the complete blocks through the chunk's last token, rounded to a tile, but at least one row past
+    the tile-aligned ``chunk_start`` (D-348: the op refuses ``chunk_start >= kv_len * ratio``, which a chunk of < 4 tokens at p0 % 128 == 0 hit: it finishes no block, n = 4097 .. 4099).  The extra rows are
+    causal -inf columns for every real query row (key j is visible iff j < (position + 1) // ratio), so the selection of the real rows is unchanged.
+    """
+    return _ceil(max((p0 + t) // ratio, (p0 - p0 % TILE) // ratio + 1), TILE)
+
+
+def chunk_violation(p0: int, t: int, ctx: int, ratio: int = 4, topk: int = 512) -> str | None:
+    """Host replay of every device-op precondition a QSA prefill chunk (positions p0 .. p0 + t - 1, pool of ``ctx`` rows) can break, as the C++ validations state them (None = the chunk is fine):
+    ``prepare`` (pool bound, block-mask width, >= topk compressed rows) and, in the sparse regime, ``indexer_score_dsa`` (chunk_start tile-aligned, chunk_start < T * ratio, 0 < kv_len <= T, kv_len tile-aligned,
+    chunk_start < kv_len * ratio: indexer_score_device_operation.cpp ``validate_chunk_start`` / ``validate_runtime_values``) and ``topk_large_indices`` (k % 16 == 0, 0 < valid_length <= row width).
+    A violation is a TT_FATAL on the device (the whole EngineCore dies), so the server asks this before it touches a lane (``adapter.prefill_admissible``).
+    """
+    if p0 + t > ctx - 1:
+        return f"chunk positions {p0}..{p0 + t - 1} exceed the pool (ctx {ctx})"
+    if p0 + t <= DENSE_CTX:
+        return None  # dense regime: no indexer / topk
+    block_rows = ctx // ratio + TILE  # T of the index cache (QsaShape.block_rows)
+    if block_rows >= BLK_COLS:
+        return f"sparse regime: {block_rows} compressed rows do not fit the {BLK_COLS}-column block mask"
+    kvl, start = sparse_kvl(p0, t, ratio), p0 - p0 % TILE
+    if topk % 16 or topk > block_rows:
+        return f"topk_large_indices k {topk}: multiple of 16 and <= the row width {block_rows} required"
+    if kvl < topk:
+        return f"sparse regime needs >= {topk} compressed rows, got {kvl}"
+    if not 0 < kvl <= block_rows or kvl % TILE:
+        return f"indexer_score kv_len {kvl} must be a tile multiple in (0, T={block_rows}]"
+    if start >= block_rows * ratio:
+        return f"indexer_score chunk_start {start} at or past the query capacity {block_rows * ratio}"
+    if start >= kvl * ratio:
+        return f"indexer_score chunk_start {start} at or past kv_len {kvl} * ratio {ratio}: nothing would be scored"
+    return None
+
+
 class QsaPrefill:
     def __init__(
         self,
@@ -281,7 +316,7 @@ class QsaPrefill:
                 raise ValueError(
                     f"sparse regime: {s.block_rows} compressed rows do not fit the {BLK_COLS}-column block mask"
                 )
-            kvl = _ceil((p0 + t) // s.ratio, TILE)
+            kvl = sparse_kvl(p0, t, s.ratio)
             if kvl < s.topk:
                 raise ValueError(f"sparse regime needs >= {s.topk} compressed rows, got {kvl}")
             rm = dict(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=DRAM)
