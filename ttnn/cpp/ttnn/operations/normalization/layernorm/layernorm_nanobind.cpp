@@ -5,6 +5,7 @@
 #include "layernorm_nanobind.hpp"
 
 #include <optional>
+#include <string_view>
 #include <new>
 
 #include <fmt/format.h>
@@ -15,6 +16,7 @@
 #include "ttnn-nanobind/decorators.hpp"
 #include "ttnn-nanobind/export_enum.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 #include "layernorm.hpp"
 #include "device/layernorm_device_operation.hpp"
 #include "device/layernorm_device_operation_types.hpp"
@@ -27,6 +29,26 @@
 namespace ttnn::operations::normalization::detail {
 
 struct LayerNormProgramConfigPlaceholder {};
+
+namespace {
+
+// legacy_rsqrt has had no effect since #56292 dropped the legacy rsqrt path; it stays only for callers that still pass
+// or read it, until its removal window opens (issue #56336, .github/deprecations.json).
+constexpr const char* kLegacyRsqrtDoc = R"doc(
+        .. deprecated:: 0.85
+           ``legacy_rsqrt`` has no effect. Leave it out.
+        )doc";
+
+void warn_legacy_rsqrt_argument(std::string_view config_name) {
+    ttnn::warn_deprecated(
+        fmt::format("the legacy_rsqrt argument of ttnn.{}", config_name), "a call without legacy_rsqrt");
+}
+
+void warn_legacy_rsqrt_attribute(std::string_view config_name) {
+    ttnn::warn_deprecated(fmt::format("ttnn.{}.legacy_rsqrt", config_name), "code that neither reads nor sets it");
+}
+
+}  // namespace
 
 void bind_normalization_layernorm_types(nb::module_& mod) {
     export_enum<ttnn::prim::LayerNormType>(mod, "LayerNormType");
@@ -41,22 +63,30 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
             "__init__",
             [](prim::LayerNormDefaultProgramConfig* config,
                bool legacy_reduction,
-               bool /*legacy_rsqrt*/,
+               std::optional<bool> legacy_rsqrt,
                bool use_welford) {
+                if (legacy_rsqrt.has_value()) {
+                    warn_legacy_rsqrt_argument("LayerNormDefaultProgramConfig");
+                }
                 new (config) prim::LayerNormDefaultProgramConfig{
                     .legacy_reduction = legacy_reduction, .use_welford = use_welford};
             },
             nb::kw_only(),
             nb::arg("legacy_reduction").noconvert() = false,
-            nb::arg("legacy_rsqrt").noconvert() = false,
+            nb::arg("legacy_rsqrt").noconvert() = nb::none(),
             nb::arg("use_welford").noconvert() = false,
-            "legacy_rsqrt is deprecated, has no effect, and will be removed in a future release (issue #56336).")
+            kLegacyRsqrtDoc)
         .def_rw("legacy_reduction", &prim::LayerNormDefaultProgramConfig::legacy_reduction)
         .def_prop_rw(
             "legacy_rsqrt",
-            [](const prim::LayerNormDefaultProgramConfig&) { return false; },
-            [](prim::LayerNormDefaultProgramConfig&, bool) {},
-            "Deprecated no-op; always returns False and will be removed in a future release (issue #56336).")
+            [](const prim::LayerNormDefaultProgramConfig&) {
+                warn_legacy_rsqrt_attribute("LayerNormDefaultProgramConfig");
+                return false;
+            },
+            [](prim::LayerNormDefaultProgramConfig&, bool) {
+                warn_legacy_rsqrt_attribute("LayerNormDefaultProgramConfig");
+            },
+            kLegacyRsqrtDoc)
         .def_rw("use_welford", &prim::LayerNormDefaultProgramConfig::use_welford)
         .def("__repr__", [](const ttnn::prim::LayerNormDefaultProgramConfig& config) {
             return fmt::format("{}", config);
@@ -72,8 +102,11 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
                std::size_t block_w,
                bool inplace,
                bool legacy_reduction,
-               bool /*legacy_rsqrt*/,
+               std::optional<bool> legacy_rsqrt,
                bool use_welford) {
+                if (legacy_rsqrt.has_value()) {
+                    warn_legacy_rsqrt_argument("LayerNormShardedMultiCoreProgramConfig");
+                }
                 new (config) prim::LayerNormShardedMultiCoreProgramConfig{
                     .compute_with_storage_grid_size = compute_with_storage_grid_size,
                     .subblock_w = subblock_w,
@@ -90,9 +123,9 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
             nb::arg("block_w").noconvert(),
             nb::arg("inplace").noconvert(),
             nb::arg("legacy_reduction").noconvert() = false,
-            nb::arg("legacy_rsqrt").noconvert() = false,
+            nb::arg("legacy_rsqrt").noconvert() = nb::none(),
             nb::arg("use_welford").noconvert() = false,
-            "legacy_rsqrt is deprecated, has no effect, and will be removed in a future release (issue #56336).")
+            kLegacyRsqrtDoc)
         .def_rw(
             "compute_with_storage_grid_size",
             &prim::LayerNormShardedMultiCoreProgramConfig::compute_with_storage_grid_size)
@@ -103,9 +136,14 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
         .def_rw("legacy_reduction", &prim::LayerNormShardedMultiCoreProgramConfig::legacy_reduction)
         .def_prop_rw(
             "legacy_rsqrt",
-            [](const prim::LayerNormShardedMultiCoreProgramConfig&) { return false; },
-            [](prim::LayerNormShardedMultiCoreProgramConfig&, bool) {},
-            "Deprecated no-op; always returns False and will be removed in a future release (issue #56336).")
+            [](const prim::LayerNormShardedMultiCoreProgramConfig&) {
+                warn_legacy_rsqrt_attribute("LayerNormShardedMultiCoreProgramConfig");
+                return false;
+            },
+            [](prim::LayerNormShardedMultiCoreProgramConfig&, bool) {
+                warn_legacy_rsqrt_attribute("LayerNormShardedMultiCoreProgramConfig");
+            },
+            kLegacyRsqrtDoc)
         .def_rw("use_welford", &prim::LayerNormShardedMultiCoreProgramConfig::use_welford)
         .def("__repr__", [](const ttnn::prim::LayerNormShardedMultiCoreProgramConfig& config) {
             return fmt::format("{}", config);

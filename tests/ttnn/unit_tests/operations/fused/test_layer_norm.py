@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
 from dataclasses import dataclass
 
 import pytest
@@ -24,34 +25,53 @@ class AllCloseThresholds:
 PAD_VALUE = -42
 
 
+def _layer_norm_config_kwargs(sharded, legacy_reduction, use_welford):
+    kwargs = {"legacy_reduction": legacy_reduction, "use_welford": use_welford}
+    if not sharded:
+        return ttnn.LayerNormDefaultProgramConfig, kwargs
+    kwargs.update(
+        compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
+        subblock_w=1,
+        block_h=1,
+        block_w=1,
+        inplace=False,
+    )
+    return ttnn.LayerNormShardedMultiCoreProgramConfig, kwargs
+
+
 @pytest.mark.parametrize("sharded", [False, True])
 @pytest.mark.parametrize("legacy_reduction", [False, True])
 @pytest.mark.parametrize("use_welford", [False, True])
 @pytest.mark.parametrize("legacy_rsqrt", [False, True])
 def test_layer_norm_deprecated_legacy_rsqrt(sharded, legacy_reduction, use_welford, legacy_rsqrt):
-    config_type = ttnn.LayerNormDefaultProgramConfig
-    kwargs = {"legacy_reduction": legacy_reduction, "use_welford": use_welford}
-    if sharded:
-        config_type = ttnn.LayerNormShardedMultiCoreProgramConfig
-        kwargs.update(
-            compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
-            subblock_w=1,
-            block_h=1,
-            block_w=1,
-            inplace=False,
-        )
-    expected = config_type(**kwargs)
-    config = config_type(**kwargs, legacy_rsqrt=legacy_rsqrt)
-    assert config.legacy_rsqrt is False
+    """legacy_rsqrt is a deprecated no-op (#56336): passing, reading or setting it warns and changes nothing."""
+    config_type, kwargs = _layer_norm_config_kwargs(sharded, legacy_reduction, use_welford)
+    name = config_type.__name__
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # a config built without legacy_rsqrt must not warn
+        expected = config_type(**kwargs)
+    with pytest.warns(FutureWarning, match=rf"^the legacy_rsqrt argument of ttnn\.{name} is deprecated"):
+        config = config_type(**kwargs, legacy_rsqrt=legacy_rsqrt)
     assert config.legacy_reduction is legacy_reduction
     assert config.use_welford is use_welford
     assert repr(config) == repr(expected)
-    config.legacy_rsqrt = True
-    assert config.legacy_rsqrt is False
+    attribute_warning = rf"^ttnn\.{name}\.legacy_rsqrt is deprecated"
+    with pytest.warns(FutureWarning, match=attribute_warning):
+        assert config.legacy_rsqrt is False
+    with pytest.warns(FutureWarning, match=attribute_warning):
+        config.legacy_rsqrt = not legacy_rsqrt
     assert repr(config) == repr(expected)
-    config.legacy_rsqrt = False
-    assert repr(config) == repr(expected)
-    assert "deprecated" in config_type.__init__.__doc__.lower()
+    assert ".. deprecated:: 0.85" in config_type.__init__.__doc__
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_layer_norm_legacy_rsqrt_warning_as_error_stops_the_call(sharded, expect_error):
+    """Under an error filter the FutureWarning reaches the caller before the config is built."""
+    config_type, kwargs = _layer_norm_config_kwargs(sharded, False, False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        with expect_error(FutureWarning, "the legacy_rsqrt argument of ttnn\\..* is deprecated"):
+            config_type(**kwargs, legacy_rsqrt=True)
 
 
 def assert_output_accuracy(torch_output, ttnn_output, use_welford=False):
