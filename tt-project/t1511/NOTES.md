@@ -388,3 +388,14 @@ present, plain exp set-up restored at 1608, NaN rows always reject.
   (2) shows the flip matters; (4) shared helper with the sparse kernel, tests with accepts + rejects and
   q_num_subblocks > 1, segmented_accumulation check; (5) fresh on / off pair at 10 s and 15 s with the rule's rows;
   (6) profile with task 1496's marks for the bucket gap; (7) VBench through fasth3-score once a scoring host is up.
+
+### Final checks could not start in run 5815 (21:10 EST 12-08): the only step left
+- `ttp checks --detach` on head ef2c23ca3f0e waited over 3 min at blx04's load gate (host load 50-52 on 32 cores) after
+  the spill host yyz2-d26u02 refused (its bridge forward 127.0.0.1:2254 is down, ssh rc 255); stopped by its own pid
+  (2890570) as the landing rule for a sent-back check says. No test ran, so no result of the checks exists yet.
+- The whole final hand-off (status done, chat message, cells, follow-up) is in tt-project/t1511/final-handoff.json.
+- NEXT STEP (light wake, once the spill host answers or blx04's load is under 28): in this worktree run
+  `ttp checks --detach`; write $TTP_RUN_DIR/result.json as `waiting` with the `retry_when` it prints
+  (`ttp checks --result <run dir>`), `wait_kind` self, and `on_pass` = the content of
+  tt-project/t1511/final-handoff.json (plus top-level no_push, cells, cells_unrunnable, self_check, followups copied
+  from it). Nothing else is left: no device job, no push, no note to sulphur.
