@@ -1268,6 +1268,28 @@ _INVERSE_TRIG_EDGE_BITS = {
 }
 
 
+def _edge_grid_inputs(
+    src_A: torch.Tensor,
+    low: float,
+    high: float,
+    input_format: DataFormat,
+    edge_bits: dict,
+) -> torch.Tensor:
+    """An even grid from low to high with the edge patterns of both signs planted in every face."""
+    int_dtype, width, patterns = edge_bits[input_format]
+    flat = (
+        torch.linspace(low, high, src_A.numel(), dtype=torch.float64)
+        .to(format_dict[input_format])
+        .contiguous()
+    )
+    bits = flat.view(int_dtype)
+    sign_bit = 1 << (width - 1)
+    signed_patterns = [p | sign for p in patterns for sign in (0, sign_bit)]
+    for face, base in enumerate(range(0, flat.numel(), FACE_ELEMS)):
+        _write_raw_bits(bits, _edge_run_start(base, face), signed_patterns, width)
+    return flat.reshape(src_A.shape)
+
+
 def prepare_inverse_trig_edge_inputs(
     src_A: torch.Tensor, mathop: MathOperation, input_format: DataFormat
 ) -> torch.Tensor:
@@ -1278,18 +1300,9 @@ def prepare_inverse_trig_edge_inputs(
     prepare_heaviside_inputs, the run of patterns moves one row and one lane per face.
     """
     spec = for_op(mathop, input_format).spec_A
-    int_dtype, width, patterns = _INVERSE_TRIG_EDGE_BITS[input_format]
-    flat = (
-        torch.linspace(spec.low, spec.high, src_A.numel(), dtype=torch.float64)
-        .to(format_dict[input_format])
-        .contiguous()
+    return _edge_grid_inputs(
+        src_A, spec.low, spec.high, input_format, _INVERSE_TRIG_EDGE_BITS
     )
-    bits = flat.view(int_dtype)
-    sign_bit = 1 << (width - 1)
-    signed_patterns = [p | sign for p in patterns for sign in (0, sign_bit)]
-    for face, base in enumerate(range(0, flat.numel(), FACE_ELEMS)):
-        _write_raw_bits(bits, _edge_run_start(base, face), signed_patterns, width)
-    return flat.reshape(src_A.shape)
 
 
 # Sigmoid / silu edge inputs, as bit patterns planted in every face with both signs: zero, the
@@ -1318,22 +1331,20 @@ _SIGMOID_EDGE_BITS = {
 }
 
 
+SIGMOID_EDGE_GRID_RANGE = 10.0
+
+
 def prepare_sigmoid_edge_inputs(
     src_A: torch.Tensor, input_format: DataFormat
 ) -> torch.Tensor:
-    """An even grid over [-10, 10] with the edge patterns of both signs planted in every face."""
-    int_dtype, width, patterns = _SIGMOID_EDGE_BITS[input_format]
-    flat = (
-        torch.linspace(-10.0, 10.0, src_A.numel(), dtype=torch.float64)
-        .to(format_dict[input_format])
-        .contiguous()
+    """An even grid over +-SIGMOID_EDGE_GRID_RANGE with the edge patterns planted in every face."""
+    return _edge_grid_inputs(
+        src_A,
+        -SIGMOID_EDGE_GRID_RANGE,
+        SIGMOID_EDGE_GRID_RANGE,
+        input_format,
+        _SIGMOID_EDGE_BITS,
     )
-    bits = flat.view(int_dtype)
-    sign_bit = 1 << (width - 1)
-    signed_patterns = [p | sign for p in patterns for sign in (0, sign_bit)]
-    for face, base in enumerate(range(0, flat.numel(), FACE_ELEMS)):
-        _write_raw_bits(bits, _edge_run_start(base, face), signed_patterns, width)
-    return flat.reshape(src_A.shape)
 
 
 # Bound on the finite lanes: sigmoid is off by up to 0.0051 at 0 (the reciprocal is approximate);
@@ -1353,6 +1364,7 @@ def assert_sigmoid_edge_result(
     mathop: MathOperation,
     src: torch.Tensor,
     res_tensor: torch.Tensor,
+    golden_tensor: torch.Tensor,
     variant: QuasarSfpuVariant,
 ) -> None:
     """
@@ -1368,7 +1380,7 @@ def assert_sigmoid_edge_result(
     Dest decides which: the 32-bit-Dest FPU datacopy (ELWADD) clears the sign of a negative NaN.
     """
     res = res_tensor.flatten().to(torch.float64)
-    ref = sigmoid_edge_expected(mathop, src)
+    ref = golden_tensor.flatten()
     x = src.flatten()
     in_dtype = _SIGMOID_EDGE_BITS[variant.formats.input_format][0]
     nan = torch.isnan(x)
@@ -2292,7 +2304,9 @@ def run_eltwise_unary_sfpu_quasar(
         )
 
     if sigmoid_edges:
-        assert_sigmoid_edge_result(mathop, src_A, res_tensor, format_variant)
+        assert_sigmoid_edge_result(
+            mathop, src_A, res_tensor, golden_tensor, format_variant
+        )
         return
 
     if inverse_trig_edges:
