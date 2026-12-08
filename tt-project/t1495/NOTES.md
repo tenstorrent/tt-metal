@@ -292,3 +292,35 @@ detach line with N (it never starts ahead of W and takes a second host).
 - Machine changes open: #8178 (yyz2-d30u08, staged folder) and #8207 (yyz2-d26u02, nothing on the host yet); both
   close with `clean1495.sh W` at the end.
 Next step: wait probe `bash tt-project/t1495/bean/wake1495.sh`; by marker as in "Run 5620".
+
+## Run 5765 (12-08, 10:35-11:00 PST): yyz2-d35u08 opened by the coordinator's update of 13:35 EST
+
+State at the start: no clip, no saved forward (three starts on yyz2-d30u08 were stopped by Quad's row, see above).
+The update: task 1486's timing chain on yyz2-d35u08 is over, our hold file goes, the host may take the render with
+room left for task 1517's device jobs, gone by 22:00 EST 12-08 (Quad's task #15376 starts there 22:15 EST), change
+record with `--expires 2026-12-10`.
+
+Done
+- `hold-yyz2-d35u08` removed from the data folder (it was ours).
+- go1495.sh, commit 6142adb627c7:
+  - `cores_of`: yyz2-d35u08 gets cores 8-31, 24 threads (cores 0-7 and every sibling thread stay free).
+  - `TAKE_S` 14400, `LEAVE_S` 6600, new `HARD_S` 1500: a box with an until time is taken with 4 h or more ahead; the
+    stop file (no new forward) is written 110 min before the until time; STOP-NOW (driver stopped at once, saved
+    forwards kept) 25 min before it. On yyz2-d35u08 today: leave asked 17:25 PST, hard stop 18:50 PST (21:50 EST).
+  - `until_of`: the earlier of Quad's until cell and our own file `<data>/until-<box>` (one line, the cell's format;
+    ignored once 3 h past). `until-yyz2-d35u08` holds `19:15 PST 12-08` in case Quad's row changes.
+  - the notes to Quad and tt-buddy give the end time instead of "about 25 hours"; the change record of yyz2-d35u08
+    expires 2026-12-10.
+- Old chains stopped with `ttp detach --stop` (go1495wh of run 5671, go1495nb of run 5649), both relaunched from
+  run 5765: go1495wi (arm W) and go1495nc (arm N), same launch lines as above (N: `--results` on N/state,
+  `FIND_S=86400 WAITW_S=43200`).
+
+What one slot on yyz2-d35u08 gives (ESTIMATE): set-up about 1 h, then first-part forwards of about 80 min at 24
+threads: 4 or 5 of the 8 by 18:50 PST. The clip needs about 25 h in all, so it goes on from the saved forwards on the
+next free host (the loop relaunches go1495.sh with RESUME=1; yyz2-d35u08 again once its row reads free with 4 h ahead).
+
+Exact next step: unchanged. Wait probe `bash tt-project/t1495/bean/wake1495.sh`; by marker under
+/home/smarton/fasth3/data/t1495/W: P1-FRAMES -> interim rows, CLIP -> rows and look, outcome by Addendum 18,
+`clean1495.sh W` (closes the change records of yyz2-d30u08 #8178, yyz2-d26u02 #8207 and the one of yyz2-d35u08),
+end notes to Quad. After 19:15 PST 12-08 remove `until-yyz2-d35u08` only when the coordinator or Quad's row says the
+host is free again (the file ignores itself after 22:15 PST).
