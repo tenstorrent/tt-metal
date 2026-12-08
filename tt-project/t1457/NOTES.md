@@ -27,3 +27,66 @@ Follow-ups to list: (a) Flash still builds and uploads an unused device time_emb
 own device run; (b) cuts: share _TIME_EMBEDDER_KEYS and the prefixes with Turbo, drop the ref2va dead code and the
 single-valued parametrizes of the device test, the stub in the release test, state left by a failed second adopt;
 (c) a narrower warm-up for the device case; (d) W2 on the exact head only if wanted.
+
+## WAKE (written 22:58 PST 12-07; the coordinator's 22:39 PST update is the rule)
+
+Wait probe: `tt-project/t1457/ready.sh` (exit 0 = something to read). GitHub ssh alone: `tt-project/t1457/gh-ssh.sh`.
+I submitted no device job and run no second checks beside the parked one.
+
+1. Read the gates:
+   - checks: `cat tt-project/state/runs/5489/checks.rc` (0 = pass, 143 = stopped) and
+     `ttp checks --result tt-project/state/runs/5489`; the head must be ddc859a8060c.
+   - device test (task 1484, blx04 job 992, chain c1484a): `tt-project/t1463/c1484a.done`, verdict
+     `python3 -c 'import json;print(json.load(open("/home/smarton/fasth3/data/t1463/out/e2e4e/e2e.json"))["verdict"])'`,
+     log `/home/smarton/fasth3/data/t1463/out/e2e4e/run.last.log`
+     (`grep -nE -m5 'error|Error|FAILED|Traceback' <log>`; `tail -20 <log>`).
+2. Decide:
+   - checks rc 0 and verdict `passed`: push.
+   - checks rc 0 and verdict `not ended in N s` (cut by the time limit while compiling) with no failure line in the
+     log: push; the swap clips of blx04 job 984 on the exact head are its device test; say the cut with the push and
+     in the note to sulphur. A later job of task 1484 does not hold the push.
+   - a failure line in the device log: no push. Hand off `failed`, `review_failure` substantive, with the first error
+     line and the last 20 log lines, one follow-up for it.
+   - no verdict and `c1484a.done` reads 16 (preempted or killed): the job did not run its course; wait on task 1484's
+     second chain (`tt-project/t1463/c1484b.done`; the probe already does).
+   - parked checks ended without a pass (rc 143, or no verdict): `ttp push --detach` runs the same checks itself; that
+     is not a second run beside it. A test of the change failing in checks.log (not excused on the base): `failed`,
+     with that line.
+3. Push (only from the change's worktree, only `ttp push`):
+   `cp tt-project/state/runs/5489/ponytail.json $TTP_RUN_DIR/` (unedited; the size rule needs the lane pass on the
+   exact head in this run's folder), then in `tt-project/worktrees/t1456-land`: `ttp push --detach`, wait on
+   `ttp push --result <marker>` (hand off `waiting` on it if it takes over 20 min). Never commit in that worktree.
+   origin/ltx-rt was 9ef37adb150f when the head was built; if the tip moved and the push refuses, hand off with that.
+4. After the landing: `ttp note "landed: <sha> HyperFlow Flash as a model option of its own (MiniMaxH3FlashPipeline, adopt/release)"`,
+   then ONE note to sulphur (draft below, under 4,000 characters), then `result.json` done with ONE follow-up:
+   the time_embedder cut (Flash still builds and uploads a device time_embedder it never uses,
+   `models/tt_dit/models/transformers/transformer_minimax_h3.py` about line 379; the cut changes the converted cache
+   and needs its own device run). The lane's two notes (the time-embedder key names repeated from the Turbo pipeline;
+   ref2va dead code and single-valued parametrizes in the device test) and my two (a stub in the release test, state
+   left by a failed second adopt) go in the summary only.
+
+GitHub ssh from blx04 has refused since the 21:36 PST reboot ("Permission denied (publickey)"); it goes through the
+access bridge from the user's workstation, so nothing on blx04 repairs it. User step notified from this run
+(`ttp notify --step sign-in`, check `tt-project/t1457/gh-ssh.sh`). Never create, copy or load a key for it.
+
+### Draft of the note to sulphur (fill <SHA> and the device-case sentence)
+
+FastH3 landed HyperFlow Flash on ltx-rt as a model option of its own: tenstorrent/tt-metal commit <SHA>
+(https://github.com/tenstorrent/tt-metal/commit/<SHA>).
+How to select it: build the pipeline as `MiniMaxH3FlashPipeline`
+(models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py), or call `MiniMaxH3FlashPipeline.adopt(pipeline)` on
+a built pipeline; `MiniMaxH3FlashPipeline.release(pipeline)` is the way back. After either, the caller swaps the
+transformer as for any weights switch; there is no other step. Weights folder: `MINIMAX_H3_FLASH_PATH` or the Hugging
+Face cache; 6 forwards by default.
+Tested on blx04: the switch to Flash and back (W1) on this exact head, job 984 (state restored, the clip after the way
+back bit-identical to the one before, the second Flash clip bit-identical to the first). The switch from a pipeline
+with the HyperFlow adapter (W2) passed by state on the head before the last fix (job 767); that fix touches only
+release() and a CPU test.
+Gaps, told with the landing: latent PCC 0.98867 against the line 0.99; hitch 1.67 / 1.79 / 1.60 against the line 1.61;
+the S-against-O picture rows miss; W2 by state only.
+Device test case test_flash_end_to_end[blackhole-4x8-fl2va-6fwd-10s]: <passed on this head, blx04 job N | did not
+finish inside one 600 s job on this head (cut while compiling kernels cold, no failure line); the swap clips of job 984
+stand as its device test>.
+Flash is handed over dense: the author's sparse setting and our Sol attention both miss the picture lines on the
+stream request (task 1474's rows).
+[Authored by AI]
