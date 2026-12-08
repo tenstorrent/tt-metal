@@ -37,7 +37,7 @@ if [ ! -s $S/sulphur.noted ]; then
   echo $sha > $S/sulphur.noted
 fi
 if [ ! -s $S/receipt.filed ]; then
-  $TTP obligation receipt o569 "landed $sha on ltx-rt (https://github.com/tenstorrent/tt-metal/commit/$sha): colour mode const on by default for the ErosMax fast stream cell, off = as served byte for byte (blx04 jobs 012 and 015 on fa1194d1e2ca, job 111 on the same commit rebased onto task 1487's 15bb9b9ec960, job 148 on it rebased onto ltx-rt 74111facfc6f as 3d4f3384d7bf); the landed note and the reply to sulphur's note e60ec25e985b0916 are sent; all ten cells have rows in the hand-off" --task 1482 > $S/receipt.out 2>&1 \
+  $TTP obligation receipt o569 "landed $sha on ltx-rt (https://github.com/tenstorrent/tt-metal/commit/$sha): colour mode const on by default for the ErosMax fast stream cell, off = as served byte for byte (blx04 jobs 012 and 015 on fa1194d1e2ca, job 111 on the same commit rebased onto task 1487's 15bb9b9ec960, job 148 on it rebased onto ltx-rt 74111facfc6f as 3d4f3384d7bf; where the landed commit differs from 3d4f3384d7bf, ttp push moved it with no conflict and only the CPU checks ran on it); the landed note and the reply to sulphur's note e60ec25e985b0916 are sent; all ten cells have rows in the hand-off" --task 1482 > $S/receipt.out 2>&1 \
     && echo $sha > $S/receipt.filed || { echo "the receipt of o569 was not filed (not fatal):"; tail -3 $S/receipt.out; }
 fi
 SHA=$sha TESTED=$TESTED python3 $D/done_handoff.py || exit 6
