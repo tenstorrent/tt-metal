@@ -7,7 +7,7 @@ DIFF='format=gbrp,tblend=all_mode=difference,lutrgb=r=min(val*8\,255):g=min(val*
 X264="-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -r 24"
 exec 8>&-; mkdir -p $R/{clips,tmp,log,stills,vb,bgviz}
 for lab in flasho251 flasho51 flashs51; do
- for y in $D/out/$lab/frames/flash?-mos-n243-f6-t-s4?.yuv; do
+ for y in $D/out/$lab/frames/flash*-mos-n243-f6-t-s4?.yuv; do
   n=$(basename $y .yuv); c=$R/clips/$n-raw.mp4
   [ -s $c ] || "$CPU" "$PY" -I $M5 export $y $FIRST $R/clips --arms raw >> $R/log/export.log 2>&1 </dev/null
   [ -s $c ] || { echo "FAILED export $n"; continue; }
@@ -18,7 +18,7 @@ for s in 45 46; do
   a=$R/clips/flash$1-mos-n243-f6-t-s$s-raw.mp4; b=$R/clips/flash$2-mos-n243-f6-t-s$s-raw.mp4
   [ -s $a ] && [ -s $b ] || continue
   o=$R/clips/pair-s$s-$1-$2
-  [ -s $o-diff.mp4 ] || "$CPU" ffmpeg -v error -y -threads 4 -i $a -i $b -filter_complex "[0][1]blend=all_mode=difference,${DIFF#*,}[d]" -map "[d]" $X264 -an $o-diff.mp4 </dev/null
+  [ -s $o-diff.mp4 ] || "$CPU" ffmpeg -v error -y -threads 4 -i $a -i $b -filter_complex "[0][1]blend=all_mode=difference,format=gbrp,lutrgb=r=min(val*8\,255):g=min(val*8\,255):b=min(val*8\,255),format=yuv420p[d]" -map "[d]" $X264 -an $o-diff.mp4 </dev/null
   for f in 40 120 200; do
    [ -s $R/stills/s$s-$1-$2-f$f.jpg ] || "$CPU" ffmpeg -v error -y -i $a -i $b -i $o-diff.mp4 -filter_complex "[0][1][2]hstack=3,select=eq(n\,$f),scale=1920:-2" -frames:v 1 $R/stills/s$s-$1-$2-f$f.jpg </dev/null
   done
