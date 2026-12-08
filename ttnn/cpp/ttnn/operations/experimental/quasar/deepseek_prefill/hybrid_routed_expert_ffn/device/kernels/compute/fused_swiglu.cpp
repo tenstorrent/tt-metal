@@ -114,18 +114,6 @@
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/fast_silu_glu_sfpu.h"
 #endif  // !FUSED_BINARY_ACT
 
-// Under HYB_NS this body is one half of the union kernel: everything below is namespaced so
-// the two halves cannot collide at file scope, and the shims rebase its argument indices into
-// the concatenated lists. Without HYB_NS it is the standalone kernel, unchanged.
-#ifdef HYB_NS
-namespace HYB_NS {
-#include "../hybrid_arg_shims.hpp"
-#else
-// Standalone: this body owns the whole arg list, so both bases are zero.
-#define HYB_CT_BASE 0
-#define HYB_RT_BASE 0
-#endif
-
 namespace {
 
 // Packer-completion barrier for the K-block boundary of a PACKER_L1_ACC phase.
@@ -934,23 +922,6 @@ FORCE_INLINE void multiply_phase(
 
 }  // namespace
 
-#ifdef HYB_NS
-// See moe_fused_swiglu_compute.cpp's copy: the union kernel runs exactly one of these, for the
-// half it calls first.
-inline void hyb_hw_startup() {
-    constexpr uint32_t hw_in0 = get_named_compile_time_arg_val("cb_in0_x");
-    constexpr uint32_t hw_in1 = get_named_compile_time_arg_val("cb_in1_gate");
-    constexpr uint32_t hw_out = get_named_compile_time_arg_val("cb_mm_partials_gu");
-    compute_kernel_hw_startup<SrcOrder::Reverse>(hw_in0, hw_in1, hw_out);
-}
-#endif
-
-#ifdef URE_FAR_EXT_OFF
-// Overlapped with combine: the chunk each expert's combine walks open on, appended to the counts table.
-#define URE_FIRST_CHUNK(counts_ptr, gid) ((counts_ptr)[URE_FAR_EXT_OFF / sizeof(uint32_t) + (gid)])
-#else
-#define URE_FIRST_CHUNK(counts_ptr, gid) 0u
-#endif
 void kernel_main() {
     // Per-core valid N-subblock counts. per_core_N is the GRID-ceil'd width, so the
     // highest-gx cores own phantom output columns whose weights were never fetched;
@@ -1059,21 +1030,11 @@ void kernel_main() {
     constexpr uint32_t cb_down_bias = 0;
 #endif
 
-#ifdef HYB_NS
-    // A half of the union kernel never starts the hardware itself; the union ran startup once,
-    // before either body. The two halves' startups differ ONLY in their operand CBs -- both pass
-    // SrcOrder::Reverse, and the program factory refuses to let them disagree on the
-    // dst-accumulator mode -- so pointing the configured units at this half's operands is all
-    // that is left, and the header names the reconfig pair as the supported way to do it.
-    reconfig_data_format(cb_in0_x, cb_in1_gate);
-    pack_reconfig_data_format(cb_partials_gu);
-#else
     // First Compute API call in the kernel, as compute_kernel_hw_startup.h requires: it does MMIO
     // config of MATH/PACK/UNPACK and needs those units idle. Nothing below it depends on the count
     // handshake, and the SFPU init that follows must not run before it (SiTU-GLU's tanh_init loads
     // the vConstFloatPrgm registers the activation reads back on every tile).
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0_x, cb_in1_gate, cb_partials_gu);
-#endif
 
     CircularBuffer counts_scratch_cb(cb_counts_scratch);
     CircularBuffer idx_scratch_cb(cb_idx_scratch);
@@ -1107,7 +1068,6 @@ void kernel_main() {
         // count -> effective_chunks bounds this expert's chunk loop; count=0 => the
         // loop body is skipped entirely.
         uint32_t count_value = 0;
-        uint32_t first_chunk = 0;
         UNPACK(({
             const uint32_t counts_l1_addr = get_local_cb_interface(cb_counts_scratch).fifo_rd_ptr << 4;
             const uint32_t idx_l1_addr = get_local_cb_interface(cb_idx_scratch).fifo_rd_ptr << 4;
@@ -1120,16 +1080,11 @@ void kernel_main() {
             // routed-expert op and are dropped here exactly like a zero count.
             count_value =
                 adaptive_chunk::count_in_band(counts_ptr[global_expert_id], min_active_tokens, max_active_tokens);
-            first_chunk = URE_FIRST_CHUNK(counts_ptr, global_expert_id);
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_value);
             ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, count_value);
-            ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, first_chunk);
-            ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, first_chunk);
         }));
         MATH(count_value = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         PACK(count_value = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-        MATH(first_chunk = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-        PACK(first_chunk = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         // count is in TOKEN rows; convert to tile rows (ceil), then let the runtime
         // picker size THIS expert's chunks. The picker derives chunk_M_tiles (hence
         // per_core_M and the chunk count) from this expert's own count, so no
@@ -1149,8 +1104,7 @@ void kernel_main() {
         ASSERT(count_tiles == count_tiles_raw);
         const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
 
-        for (uint32_t chunk_i = 0; chunk_i < effective_chunks; ++chunk_i) {
-            const uint32_t chunk = adaptive_chunk::chunk_at(chunk_i, effective_chunks, first_chunk);
+        for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
             // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller divisor
             // for the tail). The gate/up + multiply phases do per_core_M rows of real
             // work; the down matmul keeps its full compile-time ring and MAC-skips
@@ -1277,7 +1231,3 @@ void kernel_main() {
 #endif
     }  // end per-local-expert loop
 }
-
-#ifdef HYB_NS
-}  // namespace HYB_NS
-#endif

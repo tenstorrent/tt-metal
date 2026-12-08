@@ -33,30 +33,12 @@
 #include "api/debug/assert.h"
 #include "../adaptive_chunk.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/device/kernels/weight_runs.hpp"
-// Under HYB_NS this body is one half of the union kernel: everything below is namespaced so
-// the two halves cannot collide at file scope, and the shims rebase its argument indices into
-// the concatenated lists. Without HYB_NS it is the standalone kernel, unchanged.
-#ifdef HYB_NS
-namespace HYB_NS {
-#include "../hybrid_arg_shims.hpp"
-#else
-// Standalone: this body owns the whole arg list, so both bases are zero.
-#define HYB_CT_BASE 0
-#define HYB_RT_BASE 0
-#endif
 
-#ifdef URE_FAR_EXT_OFF
-// Overlapped with combine: the chunk each expert's combine walks open on, appended to the counts table.
-#define URE_FIRST_CHUNK(counts_ptr, gid) ((counts_ptr)[URE_FAR_EXT_OFF / sizeof(uint32_t) + (gid)])
-#else
-#define URE_FIRST_CHUNK(counts_ptr, gid) 0u
-#endif
 void kernel_main() {
     // -------------------------- runtime args ------------------------------
-    // Buffer bases are COMMON runtime args, one block shared by every dataflow
-    // kernel of both halves: [0] x, [1] counts, [2] idx table, [3] start,
-    // [4] output, [5] expert_offsets (overlap only), then the per-expert weight
-    // and bias bases from WEIGHTS_CRT. Common because every core reads the same
+    // Buffer bases are COMMON runtime args, one block shared with the writer:
+    // [0] x, [1] counts, [2] idx table, [3] start, [4] output, [5] unused (0),
+    // then the per-expert weight and bias bases from WEIGHTS_CRT. Common because every core reads the same
     // addresses (host: routed_expert_common_args). Their per-core slots stay, zeroed.
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t counts_addr = get_common_arg_val<uint32_t>(1);
@@ -201,7 +183,7 @@ void kernel_main() {
     using GuRuns = unified_routed_expert_ffn::WeightRuns<GU_SHARD_W>;
     using DRuns = unified_routed_expert_ffn::WeightRuns<D_SHARD_W>;
 
-    constexpr uint32_t x_accessor_offset = HYB_CT_BASE + 36;
+    constexpr uint32_t x_accessor_offset = 36;
     constexpr auto x_args = TensorAccessorArgs<x_accessor_offset>();
     const auto x_acc = TensorAccessor(x_args, x_addr, get_tile_size(cb_in0_x));
     // Row-major x accessor (x_is_row_major): x is a ROW_MAJOR bf16 buffer whose
@@ -239,17 +221,11 @@ void kernel_main() {
     constexpr auto start_args = TensorAccessorArgs<start_accessor_offset>();
     const auto start_acc = TensorAccessor(start_args, start_addr);
 
-    // Per-expert weight base addresses are COMMON runtime args, shared by every
-    // dataflow kernel of both halves: three blocks of experts_per_chip each,
-    // gate[0..N), up[0..N), down[0..N), after the six buffer bases above.
-    // gate_addr(e) = common[WEIGHTS_CRT + e]. Absent when the union kernel reads
-    // the weight bases from its table; see hybrid_weight_table.hpp.
+    // Per-expert weight base addresses are COMMON runtime args, shared with the
+    // writer: three blocks of experts_per_chip each, gate[0..N), up[0..N),
+    // down[0..N), after the six buffer bases above. gate_addr(e) = common[WEIGHTS_CRT + e].
     constexpr uint32_t WEIGHTS_CRT = 6;
-#ifdef HYB_WEIGHT_TABLE
-    constexpr uint32_t WEIGHT_CRT_EXPERTS = 0;
-#else
     constexpr uint32_t WEIGHT_CRT_EXPERTS = experts_per_chip;
-#endif
 
 #ifdef FUSE_BIAS
     // gpt-oss expert biases. CT bias CB ids + accessor descriptors follow the
@@ -259,13 +235,9 @@ void kernel_main() {
     // compute kernel (gate/up before the activation, down after the down matmul).
     constexpr uint32_t BIAS_CRT = WEIGHTS_CRT + 3 * WEIGHT_CRT_EXPERTS;
     constexpr uint32_t bias_cb_offset = start_args.next_compile_time_args_offset();
-    // ::get_ct_arg, not get_compile_time_arg_val: bias_cb_offset is derived from an accessor
-    // offset that is ALREADY absolute, and the macro routes through a shim that would add the
-    // half's compile-time base to it a second time. Correct in both builds -- the base is zero
-    // when this body is the standalone kernel.
-    constexpr uint32_t cb_gate_bias = ::get_ct_arg<bias_cb_offset + 0>();
-    constexpr uint32_t cb_up_bias = ::get_ct_arg<bias_cb_offset + 1>();
-    constexpr uint32_t cb_down_bias = ::get_ct_arg<bias_cb_offset + 2>();
+    constexpr uint32_t cb_gate_bias = get_compile_time_arg_val(bias_cb_offset + 0);
+    constexpr uint32_t cb_up_bias = get_compile_time_arg_val(bias_cb_offset + 1);
+    constexpr uint32_t cb_down_bias = get_compile_time_arg_val(bias_cb_offset + 2);
     constexpr uint32_t gate_bias_accessor_offset = bias_cb_offset + 3;
     constexpr auto gate_bias_args = TensorAccessorArgs<gate_bias_accessor_offset>();
     constexpr uint32_t up_bias_accessor_offset = gate_bias_args.next_compile_time_args_offset();
@@ -357,43 +329,13 @@ void kernel_main() {
             noc_read.async_read(idx_acc, CoreLocalMem<uint32_t>(idx_l1), idx_page_size, {.page_id = 0}, {});
             noc_read.async_read(start_acc, CoreLocalMem<uint32_t>(start_l1), start_page_size, {.page_id = 0}, {});
             noc_read.async_read_barrier();
-#ifdef URE_FAR_EXT_OFF
-            // Where combine's walks open on each expert: the furthest ring chip's run start, as a chunk index.
-            // Read once here and multicast with the counts, so all three kernels order their chunks alike.
-            // The arguments sit past every half's block, so they are read unshifted (::get_arg_val), as the
-            // expert-done hook reads its own.
-            {
-                const uint32_t off_page = ::get_arg_val<uint32_t>(URE_FAR_RT_BASE + 1);
-                const uint32_t dg_far = ::get_arg_val<uint32_t>(URE_FAR_RT_BASE + 2);
-                // The expert_offsets base itself is common runtime arg 5; its per-core slot stays, zeroed.
-                const auto off_acc = TensorAccessor(
-                    tensor_accessor::make_interleaved_dspec</*is_dram=*/true>(),
-                    get_common_arg_val<uint32_t>(5),
-                    off_page);
-                const uint32_t far_l1 = counts_l1 + URE_FAR_EXT_OFF;
-                noc_async_read(off_acc.get_noc_addr(dg_far), far_l1, off_page);
-                noc_async_read_barrier();
-                invalidate_l1_cache();
-                volatile tt_l1_ptr uint32_t* far = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(far_l1);
-                // `start` already landed in start_l1 with the counts and idx pages above.
-                const volatile tt_l1_ptr uint32_t* region = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(start_l1);
-                for (uint32_t e = 0; e < off_page / sizeof(uint32_t); e++) {
-                    const uint32_t rel_rows = far[e] > region[e] ? (far[e] - region[e]) / 32 : 0;
-                    far[e] = rel_rows / chunk_M_max;
-                }
-            }
-#endif
             if (counts_num_receivers > 0) {
                 // linked=true so the valid-sem multicast is ordered behind all three data
                 // multicasts on the same reserved path (as for the weight mcast).
                 noc.async_write_multicast(
                     CoreLocalMem<uint32_t>(counts_l1),
                     cb_counts_scratch_obj,
-#ifdef URE_FAR_EXT_OFF
-                    URE_FAR_EXT_OFF + ::get_arg_val<uint32_t>(URE_FAR_RT_BASE + 1),
-#else
                     counts_page_size,
-#endif
                     counts_num_receivers,
                     {.offset_bytes = 0},
                     {.noc_x_start = cb_nx_start,
@@ -483,15 +425,9 @@ void kernel_main() {
     for (uint32_t local_expert_id = 0; local_expert_id < experts_per_chip; ++local_expert_id) {
         // Per-expert weight accessors, built from the shared layout descriptors
         // and this expert's base addresses (common runtime-arg arrays).
-#ifdef HYB_WEIGHT_TABLE
-        const uint32_t gate_addr_e = hyb_weight_addr(HYB_W_GATE, experts_per_chip, local_expert_id);
-        const uint32_t up_addr_e = hyb_weight_addr(HYB_W_UP, experts_per_chip, local_expert_id);
-        const uint32_t down_addr_e = hyb_weight_addr(HYB_W_DOWN, experts_per_chip, local_expert_id);
-#else
         const uint32_t gate_addr_e = get_common_arg_val<uint32_t>(WEIGHTS_CRT + 0 * experts_per_chip + local_expert_id);
         const uint32_t up_addr_e = get_common_arg_val<uint32_t>(WEIGHTS_CRT + 1 * experts_per_chip + local_expert_id);
         const uint32_t down_addr_e = get_common_arg_val<uint32_t>(WEIGHTS_CRT + 2 * experts_per_chip + local_expert_id);
-#endif
         const auto gate_acc = TensorAccessor(gate_args, gate_addr_e, gate_tile_bytes);
         const auto up_acc = TensorAccessor(up_args, up_addr_e, up_tile_bytes);
         const auto down_acc = TensorAccessor(down_args, down_addr_e, down_tile_bytes);
@@ -595,9 +531,7 @@ void kernel_main() {
         // not the max-tokens-padded shape of the input. chunk_M_tiles / per_core_M
         // were picked from the count above; the row mapping is contiguous (core gy
         // owns rows [chunk*chunk_M + gy*per_core_M, + per_core_M)).
-        for (uint32_t chunk_i = 0; chunk_i < effective_chunks; ++chunk_i) {
-            const uint32_t chunk =
-                adaptive_chunk::chunk_at(chunk_i, effective_chunks, URE_FIRST_CHUNK(counts_ptr, global_expert_id));
+        for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
             // Per-chunk per_core_M: per_core_M_max for full chunks, a smaller divisor
             // for the tail. Chunk starts are UNIFORM at chunk*chunk_M_max (full chunks
             // are max_chunk; the tail is last, so its start is num_full*max_chunk too).
@@ -1218,7 +1152,3 @@ void kernel_main() {
     // barrier never completes.
     noc.async_full_barrier();
 }
-
-#ifdef HYB_NS
-}  // namespace HYB_NS
-#endif
