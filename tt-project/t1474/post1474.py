@@ -7,7 +7,7 @@ A cell = (request row, seconds): e first + last keyframe, a first keyframe, t fr
 Per cell: median (min-max) of the whole call, the same with a text encode in every clip (the port skips the encoder
 from a prompt's third run on: median(call - encode) + the largest encode seen), every forward's median seconds, the
 stages, the rest (call minus stages), host load, and whether the arm's start noise equals arm D's (same token).
-Sparse arms (P, V) stand beside his sparse column, dense arms (D, X) beside his dense column. Reads files only.
+Sparse arms (P, LP, V, LV, LT, BV) stand beside his sparse column, dense arms (D, X, LD) beside his dense column. Reads files only.
 """
 import json
 import statistics as st
@@ -77,7 +77,7 @@ def cell_rows(arm, label, recs, dense):
             "at": [min(r["at"] for r in rs), max(r["at"] for r in rs)], "noise_equals_D": same,
         }
         if case != "cam" and (mode, n) in HIS:
-            sparse = arm[0] in "PV"
+            sparse = arm not in ("D", "X", "LD")
             row["his_s"] = HIS[(mode, n)][0 if sparse else 1]
             row["his_column"] = "sparse" if sparse else "dense"
             row["ratio_to_his"] = round(row["call_enc_s"] / row["his_s"], 3)
