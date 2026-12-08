@@ -28,7 +28,7 @@
 - All jobs done (blx04 broker, tree f0920c13c067): O 125 (also B), S 136, SS 140, SA 144, SF 149. Post, crops, look sheets done for every arm and seed.
 - Table: /home/smarton/fasth3/private/mystic-ref/ROWS-1513.txt (and rows/table1513.json), made by
   `TTP_TASK_ID=1513 tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1513/table1513.py /home/smarton/fasth3/data/t1513/A/A-s44-f0-48.mp4`
-  (the argument is the partial A clip; with the full clip in clips/A-s44.mp4 run it with no argument).
+  (the argument is the A clip: the partial one now; once all 107 frames are fetched, pass /home/smarton/fasth3/data/t1513/A/A-s44.mp4, and the table labels direction 1 as the full window. With no argument direction 1 reads 'cannot be told').
 - L1 (band c, ratio eyes/quill): S+SDPA passes on 44, 42, 43 (0.996/1.005, 0.972/0.975, 1.005/0.990); S+AGMM misses (lowest 0.916), S+FF misses (lowest 0.937), S misses (0.941).
 - L2 at seed 44 over the reference (text/leaves): O +15.3/+13.4 %, S +19.0/+25.3, S+SDPA +7.3/+7.6, S+AGMM +29.4/+27.8, S+FF +29.8/+33.5, B +7.3/+1.4.
 - Stage split at seed 44: text: decode 0.47 / denoise 0.53 (direction 2, frames 24-106); frames 24-48 both directions: decode 0.35/0.46 -> both stages carry it.
@@ -38,10 +38,12 @@
 - Beside rows (bg1513.sh): background kept and swim of S+SDPA at 4 s are level with S and O on all three seeds.
 - Task 1430 at 10 s says of SDPA alone: flicker +66/+65/+24 % over served on 44/42/43, background kept falls on 42, 43: the 4 s rows do not speak for 10 s.
 - The other 58 frames of A are on yyz2-d35u08 /mnt/raid/smarton/fasth3-t1513/out/A-s44/frames (bridge down when tried in this run, last at 17:25 EST); ledger entry 8272 covers that folder.
-  When the bridge is up: `bash tt-project/t1513/encA.sh` (detached), post for A-s44, table with no argument, `ssh yyz2-d35u08 rm -rf /mnt/raid/smarton/fasth3-t1513`, `ttp machines change close 8272`.
+  When the bridge is up: `bash tt-project/t1513/encA.sh` (detached), table with /home/smarton/fasth3/data/t1513/A/A-s44.mp4 as its argument (the look sheet look-s44-A through look1513.py if wanted), `ssh yyz2-d35u08 rm -rf /mnt/raid/smarton/fasth3-t1513`, `ttp machines change close 8272`.
 - Next: the one note `ROWS mystic residue`, tp-commit --check, result.json (done, no_push, the follow-up for A's frames and the proposal).
 - 17:27 EST: ten1513.py read task 1430's 10 s Euler clips with this task's flicker measure -> /home/smarton/fasth3/private/mystic-ref/ROWS-1513-ten.txt:
   SDPA alone over served, frames 24-256, text/leaves: +122.7/+14.0 % (s44), +17.8/+279.3 % (s42), +56.0/+15.1 % (s43); all three: -3.7/-1.9, +1.8/+134.2, +1.9/+0.7.
   On frames 24-106 of the 10 s clips SDPA alone is -7.5/-11.1 % at s44, +2.8/+144.8 % at s42, +41.6/+13.7 % at s43. So: no change proposed for served Mystic.
 - 17:28 EST: the note `ROWS mystic residue` is posted (1,091 characters; text in /home/smarton/fasth3/data/t1513/note-rows.txt). Bridge to yyz2-d35u08 still down at 17:26 EST.
 - Next: result.json only (done; follow-up for A's other 58 frames and the clean-up of ledger 8272).
+
+- 17:33 EST: bridge to yyz2-d35u08 still down (rc 255). Hand-off: done, with a `continue:` follow-up for A's other 58 frames (full-window direction 1) and the clean-up of ledger 8272.
