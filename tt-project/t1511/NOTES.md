@@ -450,3 +450,19 @@ chunk (logical_n 77690 of 77824), q_num_subblocks > 1 with `goto lazy_redo`, 152
 2. Fix what it shows (or Float32 slots if it is rounding), rebuild, rerun the replay and the unit test.
 3. Only then the one 15 s on/off pair of stop condition 2.
 Full CPU table at 10 s: detached as `temporal10` (run 5834), output `tt-project/t1511/temporal-10s.{md,json}`.
+
+### Run 5834, device replay (after the 4th compaction)
+
+- Files: `test_replay_flash1511.py` (the dumped Q/K/V of a Flash dense call through the op, lazy off and on, 2 dumped
+  heads repeated to the model's 14 per device, model program config mirrored), `run-replay.sh`, `spec-replay1.txt`,
+  `submit-spec.sh <spec>` (job id in `<spec>.job`), `devcmp1511.py` (CPU read: lazy minus exact per device and Q chunk,
+  its frame-to-frame change, gain per latent frame; then device against emulation and float64 on device 3).
+- blx04 job 234 (queued 17:03 EST): cases dump/f4_b23, dump15/f4_b23, dump/f1_b00 on build copy
+  `lazybuild-f5a25be70de7`; out dir `/home/smarton/fasth3/data/t1511/out/replay1` (`test.log`, `rc`,
+  `<case>-{exact,lazy}.pt`). Wait probe: `test -s /home/smarton/fasth3/data/t1511/out/replay1/rc`.
+- Next: `fasth3-cpu python tt-project/t1511/devcmp1511.py /home/smarton/fasth3/data/t1511/dump/f4_b23 --replay
+  /home/smarton/fasth3/data/t1511/out/replay1 --out tt-project/t1511/devcmp-10s-f4_b23` (one fasth3-cpu process at a
+  time: `temporal10` must have ended). Read: where device lazy parts from emulated lazy (Q chunks, devices, gain per
+  frame). Then the fix, a rebuild, the replay again, and only then the one 15 s pair.
+- Not on device before this job: redo steps with `goto lazy_redo` (Flash has q_num_subblocks > 1), the pad rows of the
+  last K chunk, 152 K steps a device.
