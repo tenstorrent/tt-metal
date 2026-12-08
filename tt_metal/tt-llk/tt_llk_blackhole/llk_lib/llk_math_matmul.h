@@ -829,6 +829,7 @@ inline void matmul_configure_mop_throttled(
  * @param transpose: Non-zero to transpose in1 faces during the multiply.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
+ * @tparam tile_mop, in1_order, tiny_16_rows, end_fold, reuse_dir, row_end_fold, key_ct, key_rt, bias_write: Reserved, not read yet.
  * @note Asserts the in0 x in1 pair with @ref matmul_supports_tensor_shapes (when LLK asserts are on).
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_matmul_init_ which feeds SrcA/SrcB.
  * @note @ref _llk_math_matmul_ runs the configured matmul with matching template args (with the row MOP, also this
@@ -837,7 +838,19 @@ inline void matmul_configure_mop_throttled(
  *       _llk_math_matmul_ asserts this precondition under LLK asserts, so a prior op that left PRESERVE
  *       must be followed by this init (or a format-changing reconfig) before the matmul.
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL      = 0,
+    bool ROW_MOP            = false,
+    bool tile_mop           = false,
+    int in1_order           = 0,
+    bool tiny_16_rows       = false,
+    bool end_fold           = false,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold       = false,
+    std::uint32_t key_ct    = 0,
+    std::uint32_t key_rt    = 0,
+    bool bias_write         = false>
 inline void _llk_math_matmul_init_(
     const ckernel::TensorShape in0_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
     const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
@@ -931,6 +944,7 @@ inline void _llk_math_matmul_uninit_()
  * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one
  *        unpacked in0/in1 set (one @ref _llk_unpack_AB_matmul_ call) per step. Equivalent to k_steps calls with
  *        k_steps = 1; with the row MOP and a single reuse row the DEST offset is then written once for all steps.
+ * @tparam tile_mop, reuse_dir, row_end_fold, half_base: Reserved, not read yet.
  * @note Call @ref _llk_math_matmul_init_ with matching template args before this
  *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state. With the row MOP,
  *       ct_dim and rt_dim must also match the init.
@@ -938,7 +952,14 @@ inline void _llk_math_matmul_uninit_()
  *       invariant before returning, so SFPU ops can follow in the same kernel.
  * @note On the unpack thread, @ref _llk_unpack_AB_matmul_ must feed the operand tiles into SrcA/SrcB.
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL      = 0,
+    bool ROW_MOP            = false,
+    bool tile_mop           = false,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold       = false,
+    bool half_base          = false>
 inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1, const std::uint32_t k_steps = 1)
 {
     // Zero-flag leak guard. MVMUL reads ALU_ACC_CTRL_Zero_Flag_disabled_src, which for

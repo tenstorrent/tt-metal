@@ -16,15 +16,30 @@
 // FORMAT-FREE: it consumes only the in0/in1 tile shapes. The per-source prologue (resolving these from a CB
 // id, or from an LLKMemDescriptor) lives in the callers. The matmul math EXECUTE (llk_math_matmul below)
 // already takes no operand, so it is reused directly by the id-free API.
-// ROW_MOP: see _llk_math_matmul_init_.
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
+// row_mop selects one MOP per reuse row for full 32x32 tiles (see _llk_math_matmul_init_); tile_mop (default
+// true: main's one MOP per output tile) selects the per-tile form instead of the lib's row form, and in1_order is
+// the DEST row group order of in1 32x16 tiles, both chosen by the kernel at compile time. Init and execute must
+// pass the same values.
+//
+// Only row_mop reaches the lib until a lever reads the other parameters.
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool row_mop = false,
+    bool tile_mop = true,
+    int in1_order = 0,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold = false,
+    bool half_end_fold = false,
+    std::uint32_t key_ct = 0,
+    std::uint32_t key_rt = 0>
 inline void llk_math_matmul_init_impl(
     const ckernel::TensorShape in0_tensor_shape,
     const ckernel::TensorShape in1_tensor_shape,
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim) {
-    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
+    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, row_mop>(
         in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
 }
 
@@ -49,7 +64,18 @@ inline void llk_math_matmul_init_impl(
         in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
 }
 
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool row_mop = false,
+    bool tile_mop = true,
+    int in1_order = 0,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold = false,
+    bool half_end_fold = false,
+    std::uint32_t key_ct = 0,
+    std::uint32_t key_rt = 0,
+    bool inline_rows = false>
 inline void llk_math_matmul_init(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
@@ -73,15 +99,18 @@ inline void llk_math_matmul_init(
         StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in1_id)),
         StateDiscard<bool>(get_operand_tile_r_dim(in0_id) < FACE_R_DIM)));
 
-    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
+    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, row_mop>(
         get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
 }
 
 template <
     MathFidelity math_fidelity,
     int THROTTLE_LEVEL = 0,
-    bool ROW_MOP = false,
-    std::uint32_t num_faces = 4 /*not used*/>
+    bool row_mop = false,
+    std::uint32_t num_faces = 4 /*not used*/,
+    bool tile_mop = true,
+    std::uint32_t reuse_dir = 0,
+    bool row_end_fold = false>
 inline void llk_math_matmul(
     const std::uint32_t dst_index,
     const std::uint32_t ct_dim = 1,
@@ -111,5 +140,5 @@ inline void llk_math_matmul(
         StateVal<OperationFpuMatmul::RtDim>(rt_dim),
         StateDiscard<std::uint32_t>(dst_index)));
 
-    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(dst_index, ct_dim, rt_dim, k_steps);
+    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop>(dst_index, ct_dim, rt_dim, k_steps);
 }
