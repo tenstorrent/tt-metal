@@ -491,3 +491,5 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
   A push whose log says 'running it here' and waits over 3 min at blx04's host load: `ttp push --stop <marker>`, wait
   for `timeout 14 ssh -o BatchMode=yes -o ConnectTimeout=8 yyz2-d26u02 true`, start again. Never touch
   checks.load_guard. A failed check on the other host: no code change, note the test ids, `ttp notify` at normal.
+
+- 10:27 EST 12-08: chain1488e submitted blx04 job 147 (arm on10t, land head 2cb1d70adf65, 600 s, preemptable); it waits behind jobs 144-146 in the line. Run 5665 handed off `waiting` on `probe1488e.sh 10s` (hand-off file `/home/smarton/fasth3/data/t1488/land/handoff-10s-device.json`).
