@@ -590,7 +590,8 @@ namespace {
 // A host TILE buffer is stored in tile order, so giving it a new shape is a reshape only when the tiles keep
 // their order: the this_is_view conditions minus the memory-config clauses, since a host tensor has no
 // placement. The input must also have the standard tile padding for its shape: with a caller-chosen padded
-// shape, the buffer holds more tiles than the new shape's spec describes. Otherwise the data goes through
+// shape, the buffer holds more tiles than the new shape's spec describes. An ND-only readback is never kept as a
+// view: the host view of an ND-sharded tensor takes no change of padded shape. Otherwise the data goes through
 // row-major on the host and is tiled again with the input's dtype and tile shape. Block and MX formats have no
 // row-major form, so that copy is FLOAT32.
 bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
@@ -608,7 +609,8 @@ bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& l
     const uint32_t tensor_shape_last_dim = tensor_shape.rank() >= 1 ? tensor_shape[-1] : 1;
     const uint32_t shape_second_last_dim = logical_shape.rank() >= 2 ? logical_shape[-2] : 1;
     const uint32_t tensor_shape_second_last_dim = tensor_shape.rank() >= 2 ? tensor_shape[-2] : 1;
-    return tensor.padded_shape() == standard_spec.padded_shape() && tensor_shape_last_dim == shape_last_dim &&
+    return !ttnn::operations::data_movement::is_nd_sharded_memory_config(tensor.memory_config()) &&
+           tensor.padded_shape() == standard_spec.padded_shape() && tensor_shape_last_dim == shape_last_dim &&
            (tensor_shape_second_last_dim == shape_second_last_dim ||
             (shape_second_last_dim % tile_height == 0 && tensor_shape_second_last_dim % tile_height == 0));
 }
