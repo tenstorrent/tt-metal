@@ -237,7 +237,7 @@ struct math_for<op::Tangent, LAYOUT> {
     using type = TangentMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Tangent of a Dest span in place; call tangent_init first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Tangent of a Dest span in place; call tangent_init first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tangent() {
     using Math = TangentMath<is_fp32_dest_acc_en>;
@@ -286,7 +286,7 @@ struct SineMath {
     // 2. Use odd symmetry (sin(-x) = -sin(x)) via quadrant/sign tracking.
     // 3. Evaluate sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2].
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat v) {
-        // Four-stage Cody-Waite reduction: P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1.
+        // Four-stage Cody-Waite reduction: -PI = P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1.
         constexpr float P0 = -0x1.92p+1f;   // representable as bf16
         constexpr float P1 = -0x1.fbp-11f;  // representable as fp16
 
@@ -342,7 +342,7 @@ struct math_for<op::Sine, LAYOUT> {
     using type = SineMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Sine of a Dest span in place; call sine_init first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Sine of a Dest span in place; call sine_init first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_sine() {
     using Math = SineMath<is_fp32_dest_acc_en>;
@@ -384,7 +384,7 @@ struct CosineMath {
     // 2. Reduce to a in [-PI/2, PI/2] and fold sign from the quadrant parity.
     // 3. Evaluate sin(a) polynomial and use identity cos(x) = sin(x + PI/2).
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat v) {
-        // Four-stage Cody-Waite reduction: P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1.
+        // Four-stage Cody-Waite reduction: -PI/2 = P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1.
         constexpr float P0 = -0x1.92p+0f;      // representable as bf16
         constexpr float P1 = -0x1.fbp-12f;     // representable as fp16
         constexpr float C3 = 0x1.5dc908p-19f;  // fp32 only
@@ -445,7 +445,7 @@ struct math_for<op::Cosine, LAYOUT> {
     using type = CosineMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Cosine of a Dest span in place; call cosine_init first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Cosine of a Dest span in place; call cosine_init first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cosine() {
     using Math = CosineMath<is_fp32_dest_acc_en>;
@@ -548,7 +548,7 @@ struct math_for<op::Atan, LAYOUT> {
     using type = AtanMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Atan of a Dest span in place; call atan_init first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Atan of a Dest span in place; call atan_init first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_atan() {
     using Math = AtanMath<is_fp32_dest_acc_en>;
@@ -688,7 +688,7 @@ struct math_for<op::Asin, LAYOUT> {
     using type = AsinMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Asin of a Dest span in place; call asin_init first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Asin of a Dest span in place; call asin_init first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_asin() {
     using Math = AsinMath<is_fp32_dest_acc_en>;
@@ -743,7 +743,7 @@ struct math_for<op::Acos, LAYOUT> {
     using type = AcosMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Acos of a Dest span in place; call acos_init first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Acos of a Dest span in place; call acos_init first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_acos() {
     using Math = AcosMath<is_fp32_dest_acc_en>;
@@ -845,7 +845,7 @@ struct math_for<op::Cosh, LAYOUT> {
     using type = CoshMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Cosh of a Dest span in place; call cosh_init first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Cosh of a Dest span in place; call cosh_init first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cosh() {
     using Math = CoshMath<is_fp32_dest_acc_en>;
@@ -965,7 +965,7 @@ struct math_for<op::Sinh, LAYOUT> {
     using type = SinhMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Sinh of a Dest span in place; call sinh_init first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Sinh of a Dest span in place; call sinh_init first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_sinh() {
     using Math = SinhMath<is_fp32_dest_acc_en>;
@@ -1122,7 +1122,7 @@ struct math_for<op::Acosh, LAYOUT> {
     using type = AcoshMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Acosh of a Dest span in place; call init_inverse_hyperbolic first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Acosh of a Dest span in place; call init_inverse_hyperbolic first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_acosh() {
     using Math = AcoshMath<is_fp32_dest_acc_en>;
@@ -1225,7 +1225,7 @@ struct math_for<op::Asinh, LAYOUT> {
     using type = AsinhMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Asinh of a Dest span in place; call init_inverse_hyperbolic first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Asinh of a Dest span in place; call init_inverse_hyperbolic first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_asinh() {
     using Math = AsinhMath<is_fp32_dest_acc_en>;
@@ -1296,7 +1296,7 @@ struct math_for<op::Atanh, LAYOUT> {
     using type = AtanhMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Atanh of a Dest span in place; call init_atanh first. Own loop, not SfpuDestOp: rolled, the row is long.
+// Atanh of a Dest span in place; call init_atanh first. Own loop, not unrolled: the row is long.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_atanh() {
     using Math = AtanhMath<is_fp32_dest_acc_en>;

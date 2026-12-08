@@ -17,7 +17,8 @@
 namespace ckernel {
 namespace sfpu {
 
-// Int32 comparison math policy (signed), out = (in0 OP in1) ? 1 : 0, reduced to LT with an operand swap or inversion.
+// Int32 comparison math policy (signed), out = (in0 OP in1) ? 1 : 0. lt/gt/le/ge reduce to LT with an operand swap
+// and/or inversion; ne tests in0 ^ in1 != 0 and eq inverts it.
 template <SfpuType RELATIONAL_OP, bool SIGN_MAGNITUDE_FORMAT>
 struct BinaryCompIntMath {
     static_assert(

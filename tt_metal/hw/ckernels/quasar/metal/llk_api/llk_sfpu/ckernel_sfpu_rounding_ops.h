@@ -77,7 +77,7 @@ struct CeilMath {
     }
 };
 
-/** @brief Fractional-part math policy, out = x − trunc(x); shared by Dest and SrcS. */
+/** @brief Fractional-part math policy, out = x - trunc(x); shared by Dest and SrcS. */
 struct FracMath {
     using value_type = sfpi::vFloat;
     using Setup = TruncMath::Setup;

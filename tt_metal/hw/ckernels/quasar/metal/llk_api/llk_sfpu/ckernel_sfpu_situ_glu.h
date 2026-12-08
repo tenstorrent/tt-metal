@@ -77,7 +77,7 @@ struct SituGluMath {
     using value_type = sfpi::vFloat;
 
     // One tanh init serves the whole op; the sigmoid half claims no vConstFloatPrgm.
-    static void init_op() { tanh_init</*APPROXIMATION_MODE=*/false, /*is_fp32_dest_acc_en=*/false>(); }
+    static void init_op() { tanh_init<false /*APPROXIMATION_MODE*/, false /*is_fp32_dest_acc_en*/>(); }
 
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat gate, sfpi::vFloat up) {
         constexpr float beta_gate = Config::beta_gate;

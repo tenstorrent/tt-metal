@@ -20,7 +20,7 @@ namespace sfpu {
 template <bool ROUND_TO_BF16 = false>
 struct AddFloatMath {
     using value_type = sfpi::vFloat;
-    static constexpr bool single_instruction = !ROUND_TO_BF16;  // one SFPADD
+    static constexpr bool single_instruction = !ROUND_TO_BF16;  // one SFPADD; the bf16 rounding adds an SFPSTOCHRND
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) {
         if constexpr (ROUND_TO_BF16) {
             return sfpi::convert<sfpi::vFloat16b>(a + b, sfpi::RoundMode::Nearest);

@@ -3,7 +3,8 @@
 
 """
 Isolated unary SFPU ops on SrcS: UNPACK2 (UNP_S) -> SrcS -> SFPU -> PACK1 -> L1.
-No MATH kernel. One kernel source serves every op that has a SrcS op type; the op is a template parameter.
+No MATH kernel. One kernel source serves every op mapped in sfpu_srcs_operations_quasar.h; the op is a template
+parameter.
 """
 
 import pytest
@@ -25,7 +26,7 @@ from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import MATH_OP, TILE_COUNT
 from helpers.utils import passed_test, result_tensor
 
-# Two groups, algebraic and transcendental: each test function stays under the 100-variant nightly limit.
+# Two groups, algebraic and transcendental, one test function each.
 SRCS_UNARY_ALGEBRAIC_OPS = [
     MathOperation.Abs,
     MathOperation.Add1,

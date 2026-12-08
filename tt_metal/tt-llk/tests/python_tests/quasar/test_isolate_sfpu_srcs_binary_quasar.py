@@ -3,7 +3,8 @@
 
 """
 Isolated binary SFPU ops on SrcS: UNPACK2 (UNP_S) x2 -> SrcS -> SFPU -> PACK1 -> L1.
-No MATH kernel. One kernel source serves every float op that has a SrcS op type; the op is a template parameter.
+No MATH kernel. One kernel source serves every op mapped in sfpu_srcs_operations_quasar.h; the op is a template
+parameter.
 """
 
 import math
@@ -83,7 +84,7 @@ def _magnitude_cap(mathop, data_format):
 @pytest.mark.quasar
 @parametrize(**flat_axes(SRCS_BINARY_FLAT_NAMES, SRCS_BINARY_COMBINATIONS))
 def test_isolate_sfpu_srcs_binary_quasar(mathop, formats, dest_acc, input_dimensions):
-    """out = op(in0, in1) on the SrcS path, for every float binary op that has a SrcS op type."""
+    """out = op(in0, in1) on the SrcS path, for the ops in SRCS_BINARY_OPS."""
 
     torch.manual_seed(42)
 

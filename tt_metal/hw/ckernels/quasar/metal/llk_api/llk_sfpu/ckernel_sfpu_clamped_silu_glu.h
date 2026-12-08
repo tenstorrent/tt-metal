@@ -47,7 +47,7 @@ struct ClampedSiluGluMath {
     using value_type = sfpi::vFloat;
 
     // _sfpu_sigmoid_'s own init: it owns the Prgm0 requirement noted above.
-    static void init_op() { sigmoid_init</*APPROXIMATION_MODE=*/false>(); }
+    static void init_op() { sigmoid_init<false /*APPROXIMATION_MODE*/>(); }
 
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat gate, sfpi::vFloat up) {
         constexpr float limit = Config::limit;

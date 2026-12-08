@@ -31,6 +31,7 @@ namespace sfpu {
 // Constants 0.5 and 1.0 are exactly representable in IEEE 754.
 // Clamping to [0, 1] gives exact boundary values (0 or 1),
 // so the final multiply produces exact 0 or exact x at transitions.
+//
 // Hardmish math policy; a Float16_b result is rounded to bf16. ROWS == 2 (the Dest loop) interleaves a row pair.
 template <bool IS_FP32, DataFormat DEST_16BIT_FORMAT, int ROWS>
 struct HardmishMath {

@@ -57,14 +57,12 @@ struct FillIntMath {
 
     sfpi_inline static Setup setup(const std::uint32_t value) {
         if constexpr (is_uint16) {
-            // Materialize the 16-bit immediate once, outside the loop
             return {static_cast<std::uint16_t>(value & 0xFFFF)};
         } else if constexpr (SIGN_MAGNITUDE_FORMAT) {
             LLK_ASSERT(value != 0x80000000u, "FillIntMath: INT32_MIN has no sign-magnitude encoding");
-            // Materialize the 32-bit immediate and cast it once, outside the loop
+            // Cast to sign-magnitude once, here, not per row.
             return {sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(sfpi::vInt(value)))};
         } else {
-            // Materialize the 32-bit immediate once, outside the loop
             return {value};
         }
     }

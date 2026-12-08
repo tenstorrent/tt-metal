@@ -49,7 +49,8 @@ inline constexpr bool _zero_comp_tests_negative_() {
 }
 
 // Lanes of v (the raw word) that get the non-default result of COMP_MODE; neg_zero is 0x80000000 in every lane.
-// -0 is INT32_MIN: take the magnitude with SFPSETSGN, not abs(vInt). Integer compares: an Int32 can be a NaN pattern.
+// -0 is INT32_MIN: take the magnitude with SFPSETSGN, not abs(vInt). Integer compares: an Int32 can be a NaN pattern,
+// so a float NaN is signed like any other element (tt-metal#55273).
 template <SfpuType COMP_MODE>
 inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v, [[maybe_unused]] sfpi::vInt neg_zero) {
     static_assert(
@@ -289,7 +290,7 @@ struct CompIntZeroMath {
         COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero ||
             COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_zero ||
             COMP_MODE == SfpuType::less_than_equal_zero || COMP_MODE == SfpuType::greater_than_equal_zero,
-        "calculate_comp_int: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
+        "CompIntZeroMath: COMP_MODE must be one of the six comparison-to-zero SfpuType modes");
     static constexpr SfpuType scalar_mode = COMP_MODE == SfpuType::equal_zero             ? SfpuType::unary_eq
                                             : COMP_MODE == SfpuType::not_equal_zero       ? SfpuType::unary_ne
                                             : COMP_MODE == SfpuType::less_than_zero       ? SfpuType::unary_lt

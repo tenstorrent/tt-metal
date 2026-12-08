@@ -247,7 +247,7 @@ struct GeluMath {
     static void init_op() {
         if constexpr (IS_FP32) {
             // FP32 accurate mode: rational erf evaluation requires reciprocal init
-            _init_reciprocal_<false>();
+            _init_reciprocal_<false /*APPROXIMATION_MODE*/>();
         } else {
             // BF16 accurate mode: the full-fp32 coefficients of calculate_gelu_piecewise.
             sfpi::vConstFloatPrgm0 = GELU_CDF_CORE_C1;

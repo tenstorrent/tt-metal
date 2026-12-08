@@ -15,7 +15,6 @@ namespace sfpu {
 struct TypecastInt32ToFp32Math {
     using value_type = sfpi::vInt;
     sfpi_inline static sfpi::vFloat apply(sfpi::vInt in) {
-        // convert from int32 sign+mag to fp32 using rnd nearest even
         return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(in), sfpi::RoundMode::NearestEven);
     }
 };

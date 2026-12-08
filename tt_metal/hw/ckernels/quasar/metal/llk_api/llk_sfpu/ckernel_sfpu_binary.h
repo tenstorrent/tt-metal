@@ -45,9 +45,9 @@ template <bool IS_FP32>
 struct DivFloatMath {
     using value_type = sfpi::vFloat;
 
-    // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so the Newton constant is
-    // needed in every mode, not just the non-approximate one.
-    static void init_op() { _init_reciprocal_</*APPROXIMATION_MODE=*/false>(); }
+    // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so it programs the Newton constant whatever
+    // APPROXIMATION_MODE the caller's init was given.
+    static void init_op() { _init_reciprocal_<false /*APPROXIMATION_MODE*/>(); }
 
     // Special cases: 0 / 0 -> NaN, x / 0 -> +-inf with the sign of x (both as on BH), x / +-x -> +-1.0 exactly.
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in0, sfpi::vFloat in1) {

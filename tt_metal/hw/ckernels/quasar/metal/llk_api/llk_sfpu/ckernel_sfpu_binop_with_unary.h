@@ -16,8 +16,6 @@
 
 namespace ckernel::sfpu {
 
-// The BINOP_MODE values (ADD, SUB, MUL, DIV, RSUB) are in ckernel_sfpu_ops.h, with the op tag that takes them.
-
 /** @brief Float binop with a scalar math policy: binop(x, scalar), or scalar - x for RSUB; shared by Dest and SrcS. */
 template <int BINOP_MODE, bool IS_FP32>
 struct BinopWithScalarMath {

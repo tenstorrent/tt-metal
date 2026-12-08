@@ -19,8 +19,6 @@
 namespace ckernel {
 namespace sfpu {
 
-// UnaryBitwiseOp (AND, OR, XOR) is in ckernel_sfpu_ops.h, with the op tag that takes it.
-
 template <UnaryBitwiseOp BITWISE_OP, typename Vec>
 inline Vec compute_unary_bitwise(Vec v, Vec scalar) {
     if constexpr (BITWISE_OP == UnaryBitwiseOp::AND) {
@@ -125,9 +123,13 @@ template <
     sfpi::DataLayout LAYOUT,
     int ITERATIONS,
     trisc::DstTileShape TILE_SHAPE>
-struct SfpuDestOp<UnaryBitwiseMath<BITWISE_OP, VALUE, false>, LAYOUT, ITERATIONS, TILE_SHAPE>
+struct SfpuDestOp<UnaryBitwiseMath<BITWISE_OP, VALUE, false /*SIGN_MAGNITUDE_FORMAT*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<
-          SfpuDestOp<UnaryBitwiseMath<BITWISE_OP, VALUE, false>, LAYOUT, ITERATIONS, TILE_SHAPE>,
+          SfpuDestOp<
+              UnaryBitwiseMath<BITWISE_OP, VALUE, false /*SIGN_MAGNITUDE_FORMAT*/>,
+              LAYOUT,
+              ITERATIONS,
+              TILE_SHAPE>,
           1 /*ARITY*/> {
     static_assert(
         std::is_same_v<VALUE, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");

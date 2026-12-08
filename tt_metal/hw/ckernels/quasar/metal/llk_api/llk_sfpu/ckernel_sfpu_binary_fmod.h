@@ -116,7 +116,7 @@ struct BinaryFmodMath {
     using value_type = sfpi::vFloat;
 
     // The Newton-Raphson constant of the reciprocal.
-    static void init_op() { _init_reciprocal_<false>(); }
+    static void init_op() { _init_reciprocal_<false /*APPROXIMATION_MODE*/>(); }
 
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in0, sfpi::vFloat in1) {
         return _sfpu_binary_fmod_<IS_FP32>(in0, in1);

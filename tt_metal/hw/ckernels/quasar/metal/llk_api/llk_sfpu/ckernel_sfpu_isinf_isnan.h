@@ -37,7 +37,7 @@ struct IsinfIsnanMath {
     static_assert(
         operation == SfpuType::isinf || operation == SfpuType::isposinf || operation == SfpuType::isneginf ||
             operation == SfpuType::isnan || operation == SfpuType::isfinite,
-        "_calculate_sfpu_isinf_isnan_ supports only isinf, isposinf, isneginf, isnan and isfinite");
+        "IsinfIsnanMath supports only isinf, isposinf, isneginf, isnan and isfinite");
     using value_type = sfpi::vFloat;
     static constexpr int arity = 1;
 
@@ -105,7 +105,6 @@ inline void _calculate_sfpu_isinf_isnan_() {
     using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
     const auto setup = math_setup<Math>();
 
-    // SFPU microcode
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});

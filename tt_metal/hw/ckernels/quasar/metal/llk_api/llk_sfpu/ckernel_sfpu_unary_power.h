@@ -465,7 +465,7 @@ inline void calculate_unary_power_iterative(const std::uint32_t exponent) {
         // x^1 has no walk; the literal 1 keeps that true whenever the compiler resolves the test above.
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d += 2) {
-            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(1), Output{}, Input{});
+            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(1 /*exponent*/), Output{}, Input{});
         }
     } else {
         // Runtime exponent: keep the row loop rolled so the bit walk is emitted once, not per row.

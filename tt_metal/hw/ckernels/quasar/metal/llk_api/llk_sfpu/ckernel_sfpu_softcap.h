@@ -41,7 +41,7 @@ struct SoftcapMath {
     };
 
     // tanh_init programs the coefficients _sfpu_tanh_polynomial_ reads.
-    static void init_op() { tanh_init</*APPROXIMATION_MODE=*/false, /*is_fp32_dest_acc_en=*/false>(); }
+    static void init_op() { tanh_init<false /*APPROXIMATION_MODE*/, false /*is_fp32_dest_acc_en*/>(); }
 
     // param0 / param1: beta and its reciprocal as fp32 bit patterns.
     sfpi_inline static Setup setup(const std::uint32_t param0, const std::uint32_t param1) {

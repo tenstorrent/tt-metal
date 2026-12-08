@@ -789,7 +789,7 @@ constexpr auto unary_op_values()
     }
     else if constexpr (OPERATION == SfpuType::elu)
     {
-        return std::make_tuple(0x3f800000u /* alpha = 1.0f */);
+        return std::make_tuple(0x3f800000u /* slope = 1.0f */);
     }
     else if constexpr (OPERATION == SfpuType::hardshrink)
     {
@@ -1565,7 +1565,6 @@ void call_unary_sfpu_operation_quasar(
         "This Quasar unary SFPU operation requires 32x32 tiles");
     if constexpr (!kComputeApiKernels)
     {
-        // Every op with a Dest op type runs through it, on an explicit layout; SFPU_COMPUTE_API_KERNELS keeps the named kernels.
         if (run_unary_dest_op_type<OPERATION, DST_SYNC, is_fp32_dest_acc_en, APPROX, ITERATIONS, TILE_SHAPE, vector_mode>(
                 dst_index, sfpu_format, fill_const_value))
         {
@@ -2742,7 +2741,11 @@ constexpr auto binary_int32_op_tag()
     }
 }
 
-/** @brief Whether the Int32 op type of a binary op is two's complement (I32) whatever SIGN_MAGNITUDE_FORMAT says: its named kernel has no sign-magnitude form.
+/**
+ * @brief Whether the Int32 op type of a binary op is always two's complement (I32): its named kernel has no
+ *        sign-magnitude form, so SIGN_MAGNITUDE_FORMAT does not apply.
+ *
+ * @param op The binary op.
  */
 constexpr bool binary_int32_op_is_twos_complement_only(const ckernel::BinaryOp op)
 {
@@ -2842,7 +2845,7 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
     }
     else if constexpr (OP == BinaryOp::DIV)
     {
-        // Forwards APPROXIMATION_MODE to _init_reciprocal_ (LUT-only vs Newton).
+        // Programs the Newton constant whatever APPROXIMATION_MODE is: DIV always refines the reciprocal.
         sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::DIV>();
     }
     else if constexpr (quasar_binary_op_is_max_min(OP))
@@ -3084,7 +3087,6 @@ void call_binary_sfpu_operation_quasar(std::uint32_t src0_tile, std::uint32_t sr
 
     if constexpr (!kComputeApiKernels && BCAST_TYPE == BroadcastType::NONE)
     {
-        // Every op with a Dest op type runs through it, on an explicit layout; SFPU_COMPUTE_API_KERNELS keeps the named kernels.
         if (run_binary_dest_op_type<
                 OP,
                 DST_SYNC,

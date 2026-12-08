@@ -62,7 +62,7 @@ struct ErfinvMath {
     template <typename Input, typename Output>
     sfpi_inline static void apply(const Input& input, const Output& output, const int index) {
         sfpi::vFloat in = input.load(index);
-        sfpi::vFloat result = calculate_erfinv_body<false>(in);
+        sfpi::vFloat result = calculate_erfinv_body<false /*APPROXIMATION_MODE*/>(in);
         in = input.load(index);  // reload due to register pressure
         output.store(index, sfpi::copysgn(result, in));
     }

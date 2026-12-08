@@ -64,7 +64,7 @@ inline constexpr sfpi::DataLayout _typecast_layout_() {
     }
 }
 
-// SFPI vector type that layout loads and stores.
+// SFPI vector type the layout of FMT loads and stores.
 template <DataFormat FMT>
 using _typecast_value_t_ = layout_value_t<_typecast_layout_<FMT>()>;
 
@@ -81,7 +81,7 @@ inline constexpr sfpi::DataLayout _typecast_result_layout_() {
     return _typecast_is_word_int8_<FMT, EN_32BIT_DEST>() ? sfpi::DataLayout::I32 : _typecast_layout_<FMT>();
 }
 
-// SFPI vector type that result layout stores.
+// SFPI vector type the result layout of FMT stores.
 template <DataFormat FMT, bool EN_32BIT_DEST>
 using _typecast_result_t_ = layout_value_t<_typecast_result_layout_<FMT, EN_32BIT_DEST>()>;
 
@@ -286,9 +286,9 @@ inline constexpr DataFormat _typecast_format_() {
                                                                                  : DataFormat::Invalid;
 }
 
-// Math of op::Typecast<TO> on Dest and SrcS: from the format of LAYOUT to the format of TO, stored with TO. An Int32
-// end is sign-magnitude when its layout is SM32: the I32 slices of SrcS (input), TO = SM32 (a SrcS result). A 32-bit
-// input layout (F32, I32, SM32) says the register is 32-bit: TO = SM8 / U8 is then stored as a whole I32 word.
+// Math of op::Typecast<TO> on Dest and SrcS: from the format of LAYOUT to the format of TO, stored with TO. SM32 on
+// either end marks every Int32 end sign-magnitude. A 32-bit input layout (F32, I32, SM32) says the register is
+// 32-bit: TO = SM8 / U8 is then stored as a whole I32 word.
 template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
 struct math_for<op::Typecast<TO>, LAYOUT> {
     static constexpr DataFormat src_format = _typecast_format_<LAYOUT>();
@@ -316,9 +316,19 @@ template <
     int ITERATIONS,
     trisc::DstTileShape TILE_SHAPE,
     sfpi::DataLayout OUT_LAYOUT>
-struct SfpuDestOp<TypecastMath<SRC_FMT, DST_FMT, false, EN_32BIT_DEST>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>
+struct SfpuDestOp<
+    TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+    LAYOUT,
+    ITERATIONS,
+    TILE_SHAPE,
+    OUT_LAYOUT>
     : SfpuDestOpBase<
-          SfpuDestOp<TypecastMath<SRC_FMT, DST_FMT, false, EN_32BIT_DEST>, LAYOUT, ITERATIONS, TILE_SHAPE, OUT_LAYOUT>,
+          SfpuDestOp<
+              TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+              LAYOUT,
+              ITERATIONS,
+              TILE_SHAPE,
+              OUT_LAYOUT>,
           1 /*ARITY*/> {
     static_assert(
         LAYOUT == _typecast_layout_<SRC_FMT>() && OUT_LAYOUT == _typecast_result_layout_<DST_FMT, EN_32BIT_DEST>(),

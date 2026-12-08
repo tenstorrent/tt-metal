@@ -63,7 +63,9 @@ struct SfpuDestOp<SignMath, LAYOUT, ITERATIONS, TILE_SHAPE>
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void calculate() { calculate_sign<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(0); }
+    static void calculate() {
+        calculate_sign<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(0 /*exponent_size_8, unused*/);
+    }
 };
 
 }  // namespace sfpu

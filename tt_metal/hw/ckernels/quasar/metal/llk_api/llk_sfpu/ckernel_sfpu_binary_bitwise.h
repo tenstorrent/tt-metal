@@ -19,8 +19,6 @@
 namespace ckernel {
 namespace sfpu {
 
-// BinaryBitwiseOp (AND, OR, XOR) is in ckernel_sfpu_ops.h, with the op tag that takes it.
-
 // ADDR_MOD_6 advances Dest by one SFPU pass; the store in calculate_sfpu_binary_bitwise walks Dest through it.
 inline void binary_bitwise_init() {
     addr_mod_t{
@@ -99,9 +97,17 @@ inline void calculate_sfpu_binary_bitwise(
 
 /** @brief Dest bitwise op type for two's-complement Int32 and UInt16: the ADDR_MOD_6 loop above. */
 template <BinaryBitwiseOp BITWISE_OP, typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS>
-struct SfpuDestOp<BinaryBitwiseMath<BITWISE_OP, VALUE, false>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
+struct SfpuDestOp<
+    BinaryBitwiseMath<BITWISE_OP, VALUE, false /*SIGN_MAGNITUDE_FORMAT*/>,
+    LAYOUT,
+    ITERATIONS,
+    trisc::DstTileShape::Tile32x32>
     : SfpuDestOpBase<
-          SfpuDestOp<BinaryBitwiseMath<BITWISE_OP, VALUE, false>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>,
+          SfpuDestOp<
+              BinaryBitwiseMath<BITWISE_OP, VALUE, false /*SIGN_MAGNITUDE_FORMAT*/>,
+              LAYOUT,
+              ITERATIONS,
+              trisc::DstTileShape::Tile32x32>,
           2 /*ARITY*/> {
     static_assert(
         std::is_same_v<VALUE, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");

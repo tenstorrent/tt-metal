@@ -89,7 +89,7 @@ struct LogaddexpMath {
             // tuned coefficients: a retune of the log1p polynomial reaches this op instead of
             // silently desyncing from it. log1p_init ignores its first two template parameters.
             // Without this, calculate_log1p_fp32 returns 2^24 instead of ln 2.
-            log1p_init<false /* APPROXIMATION_MODE */, false /* FAST_APPROX */, true>();
+            log1p_init<false /* APPROXIMATION_MODE */, false /* FAST_APPROX */, true /* is_fp32_dest_acc_en */>();
         } else {
             // c0, c1, c2 of _sfpu_logaddexp_log1p_unit_bf16_.
             sfpi::vConstFloatPrgm0 = -0x1.f48448p-2f;

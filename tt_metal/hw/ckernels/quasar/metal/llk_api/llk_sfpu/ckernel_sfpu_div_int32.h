@@ -20,7 +20,7 @@ struct DivInt32Math {
     using value_type = sfpi::vInt;
     static constexpr int arity = 2;  // apply has two forms
 
-    static void init_op() { _init_reciprocal_<false>(); }
+    static void init_op() { _init_reciprocal_<false /*APPROXIMATION_MODE*/>(); }
 
     // The operands are sign-magnitude, the form the int32 -> fp32 conversion takes.
     sfpi_inline static sfpi::vFloat apply(sfpi::vSMag in0, sfpi::vSMag in1) {
@@ -45,7 +45,7 @@ struct DivInt32Math {
         return result;
     }
 
-    // An I32 SrcS slice holds sign-magnitude Int32, so its values are taken as they are.
+    // SM32 tiles (an I32 SrcS slice, a sign-magnitude Dest tile) load as raw sign-magnitude words: taken as they are.
     sfpi_inline static sfpi::vFloat apply(sfpi::vInt in0, sfpi::vInt in1) {
         return apply(sfpi::as<sfpi::vSMag>(in0), sfpi::as<sfpi::vSMag>(in1));
     }
