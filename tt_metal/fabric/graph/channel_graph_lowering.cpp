@@ -22,7 +22,7 @@ namespace {
 std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const LogicalGraph& g) {
     std::map<FabricNodeId, PerDirectionCapabilities> chips;
     for (const auto& r : g.routers) {
-        chips[r.port.node].at(*r.port.direction) = stock_capability(r.port.capability);
+        chips[r.port.node].at(*r.port.direction) = stock_capability(r.port.capability, *r.port.direction);
     }
     return chips;
 }
@@ -106,6 +106,11 @@ void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options) 
         }
         for (uint32_t vc = 0; vc < counts.size(); ++vc) {
             counts[vc] = std::max(counts[vc], shape.sender_counts[vc]);
+            // no stock layout to match (a forwarding VC2, an inter-domain router): padding keeps positions, not service
+            if ((vc == 2 && options.vc_config.vc2_forwards) || port.capability == EdgeCapability::INTERDOMAIN ||
+                port.capability == EdgeCapability::INTRADOMAIN) {
+                continue;
+            }
             for (uint32_t i = 0; i < counts[vc]; ++i) {
                 if (!used.contains({vc, i})) {
                     cg.legacy_slots.push_back(LegacySlot{.router = r, .vc = vc, .index = i});
@@ -133,7 +138,7 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
                                                 : static_cast<const InjectionPolicy&>(non_express_policy);
         // no producer: the worker
         const auto enters_ring = [&](uint32_t vc, std::optional<eth_chan_directions> producer) {
-            if (!builder_config::bubble_flow_control_enabled_on_vc(vc) || !policy.participates(vc)) {
+            if (!builder_config::bubble_flow_control_enabled_on_vc(vc, options.topology) || !policy.participates(vc)) {
                 return false;
             }
             return producer ? policy.producer_is_injection(vc, *producer) : policy.worker_is_injection(vc);
