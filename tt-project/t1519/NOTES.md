@@ -97,3 +97,40 @@ gap in the worse direction is larger than that floor.
   dryrun-out hold no result (made from task 1494's ErosMax v1t mp4s to test the script).
 - 11:16 EST: `bash tt-project/t1519/read1519.sh all` started detached on the four seed-44 clips (run 5680,
   read1519a). After job 2: run it again (it skips what exists), then score.list through fasth3-score, then `table`.
+
+## Seed 44 read (11:20 EST 12-08)
+
+Rows: `/home/smarton/fasth3/private/erosmax-colour/t1519/ROWS.md` (X below is that folder), written 11:18 EST by
+`read1519.sh all` (detached as read1519a, rc 0). VBench on the four seed-44 clips is scoring on yyz2-d26u02
+(detached as score1519a, logs `X/vb/<token>.log`); it is not in the table yet.
+
+- Picture gain: key on USED 0.9727; the key-off clips say "OFF, would be 0.9727". Ramp trim kept on all four.
+- Floor: po-s44 against po-s44-w2 (and against po-s44-w) is byte-equal on the device frames, so the floor is 0
+  on every measure (ratio_own 1.0000).
+- Bytes, po-s44 against 2p-s44: 0 luma bytes differ; 57232729 of 376233984 chroma bytes differ.
+- `gaincheck1519.py` (fasth3-cpu): seed 44, 243 frames, luma_bytes_differ 0, gain median 0.97272 (min 0.97269,
+  max 0.97275), at most 1 code off the one-gain prediction, 0 chroma bytes over 1 code. The key-on clip is the
+  key-off clip with U and V times 0.9727 in every frame, nothing else.
+- Row pan-s44 (key off / key on): swim_mean 0.4455 / 0.4685 (+0.0230); swim_p95 1.8006 / 1.8504 (+0.0498);
+  static_frac 0.633 / 0.632 (-0.001); cam_px 1.112 / 1.112; ratio_own 1.0520.
+  Chroma over the start picture (export): f0 1.0251 / 0.9973, f8 1.0303 / 1.0016, f24 1.0026 / 0.9750,
+  f120 1.0373 / 1.0091. Still-pixel flicker whole frame 1.9694 / 1.9692 (left 1.8510 / 1.8500, centre
+  3.2988 / 3.2990, right 1.6453 / 1.6435).
+- By the letter of pass line 1 seed 44 misses: swim_mean is higher by 0.0230 and static_frac lower by 0.001
+  against a floor of 0. The pass lines stay as written. Beside the miss goes what the bytes say: luma is
+  byte-identical and chroma has one constant gain, so the gain cannot move or pulse the background. The
+  stability tool reads grey made from the BGR of a lossy mp4, where chroma leaks in; `lumactl1519.sh` is the
+  control for that (the same tool on each export's luma plane alone).
+- Eye, frame 120 of `X/pairs/pan-s44.mp4`: layout and labels right; key off and key on look the same, and
+  the two frame-difference panels look the same. Frames 8 and 236 (`X/look/pan-s44-1.png`, `-3.png`) not looked at yet.
+
+State: job 2 (broker job 161: 2p-s42-w, 2p-s42, po-s42, 2p-s43, po-s43) queued since 11:10:32 EST behind jobs
+158, 159 and 160. `post1519.sh` runs detached as post1519: it waits for `chain1519.done`, then `read1519.sh all`,
+`fasth3-score --list X/score.list` and `read1519.sh table`. Log and rc: `tt-project/state/runs/5680/post1519.log`, `.rc`.
+
+Next step, once post1519.rc exists: read post1519.log and chain1519.results (a job exit other than 0 or 7:
+quote the last 20 lines and the first error line of `/home/smarton/fasth3/data/t1519/out/v1tp/run.last.log`);
+scoring exit 75: wait on `tt-project/harness/bin/fasth3-score-bean up`, rerun the score list, then
+`read1519.sh table`; run `gaincheck1519.py` and `lumactl1519.sh 42 43 44`; read `X/ROWS.md`; look at
+`X/pairs/pan-s42.mp4`, `pan-s43.mp4`, `pan-s44.mp4`, the `diff-s<seed>.mp4` videos and `X/crops/`; write the
+verdict line here; remove `/home/smarton/fasth3/data/t1519` and close ledger entry 8213; result.json.
