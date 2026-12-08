@@ -146,3 +146,57 @@ Run 5513 (12-07 23:38 PST start).
 - Next: F2's lines C-1 to C-4 (`X/mo/read-v1th-mos-10-f8-2p-s44.txt`, sheet0 and crops with head and jacket
   windows), the verdict per clip, the note `ROWS erosmax-colour ramp-confirm`, then the build only if all three hold.
 - No build code written yet. Build design: NOTES section of 01:00 PST and the summary in the run's transcript.
+
+## 01:06 PST 12-08 (run 5524, 8th compaction): confirm read finished, all three fresh clips hold; hand-off before the build
+
+Done in this run (steps (a), (b), (c) of the coordinator's update of 00:32 PST):
+- blx04 job 013 (600 s, preemptable) rendered three fresh ErosMax two-pass start-picture clips, seed 44/45, 10 s 1344x768.
+  Read by `tt-project/t1487/confirm1487.sh` (rows on the raw export: x264 veryfast crf 17 through task 1482's rule1449
+  post). Outputs under `/home/smarton/fasth3/private/erosmax-colour/t1487/confirm/{fa,ex4s45,mo}/` (`read-<name>.txt`,
+  `clips/<name>-prb-played-pair.mp4`, sheets, crops).
+- F1 face `v1th-fas-10-f8-2p-s44` (g_8 0.9877): colour / own frame 0 at 2 4 8 24 48 120 as served
+  1.010 1.009 1.008 1.009 1.005 1.007, trimmed 1.003 1.001 0.998 0.998 0.994 0.996; flicker wall -0.7 %, curtain -1.0 %;
+  luma moved 0.002; near-copy frames [28, 33, 125] in both. G-a to G-d hold; played pair: no new artifact.
+- F3 hedgehog seed 45 `v1th-ex4s-10-f8-2p-s45` (g_8 0.9510): as served 1.032 1.039 1.046 1.044 1.053 1.054, trimmed
+  0.997 0.998 0.998 0.992 1.000 1.002; flicker sign +0.4 %, leaves +0.1 %; luma 0.006; no near-copy frame. G-a to G-d
+  hold; played pair: 8x difference near black on sign, leaves and ground, nothing at 1x.
+- F2 tracking shot `v1th-mos-10-f8-2p-s44` (g_8 0.9728, colour really changes in frames 1-8, so lines C-1 to C-4):
+  C-2 frame flicker 22.2731 -> 22.2728; C-3 luma moved 0.005; C-4 colour at 24 48 120 = 0.973 of as served (bound 0.93);
+  C-1 by eye on sheet0 (frames 0-7, 8x difference near black over the whole frame). Holds. Cost on this class: at frame 8
+  as served is 0.971 of frame 0 and trimmed 0.947. The reader prints "G-a MISS" for this clip: not a line of its class.
+  The 1x crops of head and jacket: `crops1487` failed (rc 127, relative path to fasth3-cpu); rerun as `crops1487b`.
+- Picture-referenced measure (c), measure only: frame 0 sits 4.2 % (F1), 5.0 % (F3), 7.2 % (F2) above the start picture;
+  gains 0.9477, 0.9064, 0.9055 (two of three next to the 0.90 bound); colour against the picture then 0.99-1.00 on F1/F3.
+- Note "ROWS erosmax-colour ramp-confirm" posted in 3 parts (texts in `tmp/rows{1,2,3}.txt`).
+- RULE.txt label slip: the addendum headed "00:47 PST" was written 00:43 PST, before the 00:44 PST submit (correction
+  line appended 00:45 PST; told in the ROWS note).
+
+Verdict: the build may start. No code is written yet.
+
+Build design (one commit from origin/ltx-rt 9ef37adb150f, the cell is 10 s 1344x768 only):
+- `models/tt_dit/pipelines/minimax_h3/policy.py`: `CHROMA_RAMP_TRIM_ENV = "MINIMAX_H3_CHROMA_RAMP_TRIM"`; cell table
+  `{EROS_MAX_V1_TURBO: ((10, 1344, 768),)}`; gain bound 0.93 <= g_8 < 0.990; a policy function after the pattern of
+  `vae_tile_overlap` (env "0" -> off; two passes; `sol_ref_job_kind(reference_kinds, keyframe_anchors) == "image"`;
+  `(video_latent_num_frames(get_num_frames(s)), w, h)` equals the job). The math of `tt-project/t1487/ramp1487.py`
+  (`bayer`, `mag`, `curve`, the 16x256 table per gain) goes there or in a small module beside it.
+- `pipeline_minimax_h3.py`, `_denoise_and_decode` at the `_decode_video` call (~3257-3277): two passes means
+  `refine is not None and os.environ.get(LOWRES_UPSCALE_ENV) == "learned"` (`refine` is set to None for warm-up and
+  for a first pass that does not run, ~3176); weights from `self._tile_overlap_weights()`; height and width = latent
+  dims x `self.vae_config.spatial_compression_ratio`. Wrap `on_video_frames`: the first hand-out holds frames 0-16
+  (needs >= 9, else no trim with a log line); compute the curve and g_8 there; outside the bound one `self._log` line
+  and nothing changes. Each hand-out is a read-only view of the one output buffer (`StreamingClipAssembly._hand_out`,
+  `models/tt_dit/models/vae/minimax_h3/temporal_minimax_h3.py` 192-283) and handed-out frames are never read back
+  (the cross-fade uses the saved tail), so the wrapper may set `frames.flags.writeable = True`, trim in place by the
+  absolute frame index (frame 0 stays, frames 1-8 gain 1/m_k, later 1/m_8), set it read-only again and pass it on;
+  the returned video is then the trimmed buffer too. With no callback: the same on the returned video. The frames
+  the assembly never hands out (the padding tail) are cut off before the return: check where, so the returned video
+  and the handed-out frames are equal.
+- Tests that fail on base: the policy cells and the off key in `tests/models/minimax_h3/test_policy_minimax_h3.py`
+  (pattern at line 714); in `test_decode_order_minimax_h3.py` a stub `decode_video` that returns a synthetic clip with a
+  chroma ramp and calls `on_frames` (handed-out frames and returned video trimmed and equal, frame 0 and luma
+  untouched; key "0", a clip outside the bound, and a job outside the cell byte-identical).
+
+Exact next step: write that commit; then the device on/off job on the exact head (pattern: `prep1487.sh` with
+`HEAD.sha`, `blx04-submit.sh`, `chain1487.sh`, a spec like `spec-confirm.txt`; lines P3/P4 of RULE.txt), checks with
+`--target origin/ltx-rt`, the ponytail review, the land branch and `ttp push --detach`, the landed note, the note to
+sulphur. Ledger entries 8154 and 8155 on blx04 keep `/home/smarton/fasth3/data/t1487` (the job tree, dit_cache, jit).
