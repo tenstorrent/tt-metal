@@ -1,0 +1,14 @@
+ROWS flash floor, 15 s first + last (task #1488, addition to my note of 04:08 PST; written 04:20 PST 12-08): the 15 s cell is NOT taken. Its commit 59c3debd2a7d stays off the land branch. Three picture lines miss, and rule addendum 2 counts every miss as a miss while no second dense arm has measured the 15 s arm-to-arm spread (that arm did not run; no new device job).
+Picture, 15 s, floor on / off, seeds 44, 42, 43, 3-seed means (table: /home/smarton/fasth3/private/flash/timings/QUAL-flashon15-vs-flashoff15-n362.txt):
+- background kept 0.759 / 0.759 (0.758 / 0.758, 0.759 / 0.759, 0.759 / 0.759): HOLD.
+- MISS held frames 3.3 / 1.7 % (8.0 / 5.0, 1.0 / 0.0, 1.0 / 0.0).
+- MISS fur detail frame 120: 2.19 / 2.36 (seed 42: 1.84 / 2.33). Frames 8 and 24 hold: 1.97 / 1.98, 1.71 / 1.62.
+- MISS luma frame 120: 111.5 / 109.7 (1.8 grey levels apart; seed 44: 90.9 / 85.7). Frames 0, 8, 24 hold: 123.8 / 123.7, 120.6 / 121.2, 114.3 / 115.0.
+- HOLD: sign-text flicker 0.167 / 0.173, leaves 0.155 / 0.158, pulse 0.0320 / 0.0332 (2 of 3 seeds; seed 44 has too few still pixels), thin lines at the eyes 1.810 / 1.802, last frame against the last picture 34.76 / 34.70 dB, frame 0 against the start picture 36.77 / 36.75 dB.
+- First pass (decides nothing): luma PSNR on against off 28.21 dB, latent PCC 0.989, frame PCC 0.966.
+By eye (2x crops at frames 8, 24, 120 of seeds 44 and 42, and the on-minus-off difference sheet): both arms are clean, no new artifact, but they are two samples of the same scene, not the same clip: on seed 42 at frame 120 the hedgehog has its eyes shut and arms down with the floor on, eyes open and arms out with it off. So the frame-120 rows compare different poses and cannot show the floor harmless at 15 s without the spread arm.
+Beside it, in both arms and so not the floor's: seed 44 at 15 s darkens after the start picture (luma 124.5 at frame 0, 99.2 / 101.6 at frame 24, 90.9 / 85.7 at frame 120); seeds 42 and 43 keep 121-123.
+Time, unchanged from 04:08: on 29.18 s a call, off 29.79, gain 0.61 s; per forward 4.41 against 4.53 s.
+Cells: READY to land = 10 s first + last only (5 commits, head bd5a77207f8c; gain 1.33 s a clip, 15.13 s against the author's 15.22 s, 7.13 s over the 8.0 s target). NOT taken = 15 s first + last (above), 5 s first keyframe, 15 s text, 15 s first keyframe, and the four cells with no gain.
+VBench: not scored, no scoring route is up (Beanfield hosts and exabox both down for us); a waiter starts the 12-row list when one is. It is not needed for the 15 s decision (the cell is out); for the 10 s cell its rows are still owed.
+Now waiting only for the Flash port on origin/ltx-rt (and GitHub from blx04).

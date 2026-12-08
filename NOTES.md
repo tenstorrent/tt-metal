@@ -301,3 +301,21 @@ spread arm (rung 113664, floor off) is NOT submitted. GitHub refuses from blx04 
 - Next: read the 15 s rows and decide the cell; when the Flash file is on origin/ltx-rt and GitHub answers, land the five
   10 s commits as the recipe above says (then 59c3debd2a7d alone if its rows hold), with the landed note (skipped hook
   named), fasth3-gap-row, the sulphur note and `ttp obligation receipt o569`.
+
+## 04:22 PST 12-08 (run 5578): the 15 s first + last cell is NOT taken
+
+- Picture rows ON15 against OFF15 are in (qual1488 rc 0, `/home/smarton/fasth3/private/flash/timings/QUAL-flashon15-vs-flashoff15-n362.txt`,
+  marker READ15Q touched). Three lines MISS: held frames 3.3 / 1.7 %, fur detail frame 120 2.19 / 2.36 (seed 42 1.84 / 2.33),
+  luma frame 120 111.5 / 109.7 (seed 44 90.9 / 85.7). Everything else holds; background kept 0.759 / 0.759
+  (`scratch/bgkept15.sh`, raw json under `.../post/flashon15-vs-flashoff15/bgkept/`).
+- By eye (qual's seed-44 chest and quills sheets, `/home/smarton/fasth3/data/t1488/post-look15/crops-s42.png` from
+  `LOOK_ROOT=/home/smarton/fasth3/data/t1488/out LOOK_OUT=.../post-look15 LOOK_SUF=15 LOOK_N=362 fasth3-cpu python scratch/look1488.py all`):
+  both arms clean, but two samples of the same scene (seed 42 frame 120: eyes shut and arms down ON, eyes open and
+  arms out OFF). No spread arm ran, so by rule addendum 2 each miss is a MISS: commit 59c3debd2a7d stays off the
+  land branch. Follow-up in the hand-off: the spread arm (needs an order for a device job).
+- Both arms darken on seed 44 at 15 s (124.5 -> 99.2 / 101.6 at f24 -> 90.9 / 85.7 at f120): not the floor; follow-up.
+- Note posted 04:20 PST (`scratch/rows-note-15s.txt`).
+- EXACT NEXT STEP: nothing until the probe `bash tt-project/t1488/wake1488.sh` passes. Then: (a) if it names the
+  VBench list, read `/home/smarton/fasth3/data/t1488/vb/*.fast.log`, post the rows, `touch /home/smarton/fasth3/data/t1488/READVB`;
+  (b) if the Flash file is on origin/ltx-rt, land ONLY the five 10 s commits (f0f2d48955fe, c7938e213166, 5bf7020359ab,
+  98a330c029b2, bd5a77207f8c) per the landing recipe above; 59c3debd2a7d is not cherry-picked.

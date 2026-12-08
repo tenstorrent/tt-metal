@@ -74,11 +74,11 @@ res = {
     + "\nwhy this size: the branch still carries task 1456's unlanded Flash commits under my own; my own change is about 250 added lines for the "
     "10 s cell and one small commit for the 15 s rung; the land branch will hold only my commits.",
     "message": msg,
-    "waiting_for": "the Flash port on origin/ltx-rt (and GitHub from blx04), the 15 s picture rows if unread, a VBench scoring route",
+    "waiting_for": "the Flash port on origin/ltx-rt (and GitHub from blx04); beside it a VBench scoring route",
     "retry_when": "bash tt-project/t1488/wake1488.sh",
     "retry_after_s": 1800,
     "wake_tier": "standard",
-    "next_step": "read what the probe names (15 s picture table, VBench logs), then land per NOTES.md once the Flash file is on origin/ltx-rt",
+    "next_step": "read what the probe names (VBench logs), then land the five 10 s commits per NOTES.md once the Flash file is on origin/ltx-rt",
     "outcome": "kept",
     "artifacts": [
         "/home/smarton/fasth3/data/t1488/RESULT.txt",
@@ -120,7 +120,17 @@ res = {
         },
     ],
     "context_gaps": ["the author's 15 s first + last time, to state the 15 s gap against his table"],
-    "followups": [],
+    "followups": [
+        {
+            "title": "Flash 15 s first + last: the spread arm that decides whether the table-floor rung 113664 can be taken",
+            "kind": "code",
+            "spec": "Task 1488 left the 15 s first + last cell out (commit 59c3debd2a7d on branch ttp/t1488-flash-dense-matmul-block-table-floor-on-, not landed): gain 0.61 s a clip (29.18 against 29.79 s, per forward 4.41 against 4.53 s), but held frames 3.3 / 1.7 %, fur detail at frame 120 2.19 / 2.36 and luma at frame 120 111.5 / 109.7 miss, and rule addendum 2 (/home/smarton/fasth3/private/flash/RULE-port-add2-1488.txt) tolerates a miss only inside the spread of two dense arms at different padded lengths, which was not measured. Run that arm on blx04 through the broker: dense, floor off, bucket 113664, 1 warm + 3 timed clips seeds 44 / 42 / 43, one 600 s preemptable job, never 1200 (recipe: worktree NOTES.md of task 1488, the section on the spread arm). Then tt-project/t1488/qual1488.sh on it against flashoff15 gives the spread per line; if each of the three misses is inside it and the 2x crops show no new artifact, the commit can land alone after the 10 s cell; else it stays out. needs an order: a new device job (the 04:06 PST 12-08 update allowed none).",
+        },
+        {
+            "title": "Flash 15 s first + last darkens on seed 44 with the floor on and off",
+            "spec": "Seen in task 1488's 15 s pair, in both arms, so not the table floor: hedgehog ex4 first + last, 362 frames, seed 44, luma 124.5 at frame 0, 99.2 / 101.6 at frame 24, 90.9 / 85.7 at frame 120 (seeds 42 and 43 keep 121-123). Clips: /home/smarton/fasth3/data/t1488/out/flashon15 and flashoff15; rows: /home/smarton/fasth3/private/flash/timings/QUAL-flashon15-vs-flashoff15-n362.txt. Check it against the known dark LightX2V clip past 124 frames (order 3131 c) before any new work: it may be the same cause.",
+        },
+    ],
 }
 json.dump(res, open(os.path.join(run, "result.json"), "w"), indent=1)
 print("written", os.path.join(run, "result.json"), len(msg))
