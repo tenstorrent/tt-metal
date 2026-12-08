@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <ttnn/tensor/tensor_utils.hpp>
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -194,6 +195,21 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
             kS);
     }
 
+    if (!operation_attributes.tile_ranges.empty()) {
+        TT_FATAL(
+            operation_attributes.mask_type == AttentionMaskType::Arbitrary,
+            "tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
+        ttml::metal::validate_tile_ranges(
+            operation_attributes.tile_ranges,
+            kS / tt::constants::TILE_HEIGHT,
+            qS / tt::constants::TILE_HEIGHT,
+            "SDPABackwardKV");
+        TT_FATAL(
+            !tensor_args.preallocated_grad_key.has_value() && !tensor_args.preallocated_grad_value.has_value(),
+            "tile_ranges: the op writes fp32 partial sums per head slot (summed by sdpa_bw), not into preallocated "
+            "gradients");
+    }
+
     // Validate mask type and mask tensor consistency
     TT_FATAL(
         !(operation_attributes.mask_type == AttentionMaskType::Arbitrary && !tensor_args.attn_mask.has_value()),
@@ -208,6 +224,20 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
 
 SDPABackwardKVDeviceOperation::spec_return_value_t SDPABackwardKVDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    if (!operation_attributes.tile_ranges.empty()) {
+        // Key-tile-range mode: fp32 partial sums in kv_partial_slots slots per KV head ([B, kNH * slots, S, D]);
+        // sdpa_bw sums each head's slots.
+        const uint32_t slots =
+            kv_partial_slots(tensor_args.query.logical_shape()[1] / tensor_args.key.logical_shape()[1]);
+        auto partial = [&](const ttnn::Tensor& t) {
+            const auto& s = t.logical_shape();
+            return tt::tt_metal::TensorSpec(
+                ttnn::Shape({s[0], s[1] * slots, s[2], s[3]}),
+                tt::tt_metal::TensorLayout(
+                    tt::tt_metal::DataType::FLOAT32, tt::tt_metal::Layout::TILE, t.memory_config()));
+        };
+        return {partial(tensor_args.key), partial(tensor_args.value)};
+    }
     // Handle grad_key spec
     tt::tt_metal::TensorSpec grad_key_spec =
         tensor_args.preallocated_grad_key.has_value()
@@ -227,6 +257,14 @@ SDPABackwardKVDeviceOperation::spec_return_value_t SDPABackwardKVDeviceOperation
                       tensor_args.value.dtype(), tt::tt_metal::Layout::TILE, tensor_args.value.memory_config()));
 
     return {grad_key_spec, grad_value_spec};
+}
+
+// Every attribute and tensor spec except the range values, which are runtime arguments of the cached program.
+ttsl::hash::hash_t SDPABackwardKVDeviceOperation::compute_program_hash(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    auto keyed = args;
+    keyed.tile_ranges.assign(args.tile_ranges.empty() ? 0U : 1U, 0U);
+    return tt::tt_metal::operation::hash_operation<SDPABackwardKVDeviceOperation>(keyed, tensor_args);
 }
 
 SDPABackwardKVDeviceOperation::tensor_return_value_t SDPABackwardKVDeviceOperation::create_output_tensors(
@@ -261,11 +299,12 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     const ttnn::Tensor& u_scaler,
     const float dropout_probability,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
-    const std::optional<ttnn::Tensor>& preallocated_grad_value) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_value,
+    const std::vector<uint32_t>& tile_ranges) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation;
 
-    auto operation_attributes =
-        OperationType::operation_attributes_t{.mask_type = mask_type, .dropout_probability = dropout_probability};
+    auto operation_attributes = OperationType::operation_attributes_t{
+        .mask_type = mask_type, .dropout_probability = dropout_probability, .tile_ranges = tile_ranges};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

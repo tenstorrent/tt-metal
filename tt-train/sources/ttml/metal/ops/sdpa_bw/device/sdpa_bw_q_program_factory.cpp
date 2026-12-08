@@ -12,6 +12,7 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/program_utils.hpp"
 #include "sdpa_bw_q_device_operation.hpp"
 
@@ -394,6 +395,11 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
         writer_defines[kBalancedParallelismDefKey] = "1";
         compute_defines[kBalancedParallelismDefKey] = "1";
     }
+    const bool has_ranges = !args.tile_ranges.empty();
+    if (has_ranges) {
+        reader_defines["KV_RANGES"] = "1";
+        compute_defines["KV_RANGES"] = "1";
+    }
 
     // Gate: reader streams G, compute produces grad_gate + gated dO, writer flushes both
     if (args.has_gate) {
@@ -571,6 +577,13 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
                 reader_args.push_back(gate_buffer);
                 reader_args.push_back(num_rows);
                 reader_args.push_back(start_row);
+                std::vector<uint32_t> reader_extra;
+                std::vector<uint32_t> compute_args = {start_row};
+                if (has_ranges) {
+                    ttml::metal::append_range_args(
+                        args.tile_ranges, 1U, start_row, num_rows, St, reader_extra, compute_args);
+                    reader_args.append(reader_extra);
+                }
                 desc.kernels[kReaderKernel].emplace_runtime_args(core, reader_args);
                 tt::tt_metal::KernelDescriptor::RTArgList writer_args;
                 writer_args.push_back(grad_query_buffer);
@@ -580,8 +593,10 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
                 writer_args.push_back(num_rows);
                 writer_args.push_back(start_row);
                 desc.kernels[kWriterKernel].emplace_runtime_args(core, writer_args);
+                tt::tt_metal::KernelDescriptor::RTArgList compute_rt;
+                compute_rt.append(compute_args);
                 desc.kernels[in_group_1 ? kComputeGroup1Kernel : kComputeGroup2Kernel].emplace_runtime_args(
-                    core, {start_row});
+                    core, compute_rt);
             });
     }
 
@@ -646,6 +661,32 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
                 gated_grad_output_buffer != nullptr ? gated_grad_output_buffer->address() : 0U;
         }
     });
+
+    // Tile ranges change per call (they are not in the program hash): validate and rewrite each core's.
+    if (!args.tile_ranges.empty()) {
+        const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
+        const uint32_t St = qS / tt::constants::TILE_HEIGHT;
+        const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;
+        ttml::metal::validate_tile_ranges(args.tile_ranges, St, Kt, "SDPABackwardQ");
+        const WorkSplit split = compute_work_split(grid, qB * qNH * St);
+        auto& group_1_args = tt::tt_metal::GetRuntimeArgs(program, kComputeGroup1Kernel);
+        for_each_core_with_work(split, [&](const CoreWork& work) {
+            const auto& [core, core_index, num_rows, start_row, in_group_1] = work;
+            auto& compute_args = in_group_1
+                                     ? group_1_args[core.x][core.y]
+                                     : tt::tt_metal::GetRuntimeArgs(program, kComputeGroup2Kernel)[core.x][core.y];
+            ttml::metal::write_range_args(
+                args.tile_ranges,
+                1U,
+                start_row,
+                num_rows,
+                St,
+                reader_runtime_args[core.x][core.y],
+                10U,
+                compute_args,
+                1U);
+        });
+    }
 }
 
 }  // namespace ttml::metal::ops::sdpa_bw::device

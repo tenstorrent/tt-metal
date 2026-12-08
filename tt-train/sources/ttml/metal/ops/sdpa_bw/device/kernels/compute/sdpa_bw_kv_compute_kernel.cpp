@@ -105,7 +105,11 @@ const uint32_t num_of_interm_tiles = 1U;  // single FP32 logsumexp tile per Q ro
  *
  * @param global_row_idx The global row index (across all batches/groups/sequences)
  */
-FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
+FORCE_INLINE void process_single_row(
+    uint32_t global_row_idx,
+    [[maybe_unused]] uint32_t local_row = 0U,
+    uint32_t head_begin = 0U,
+    uint32_t head_end = heads_per_group) {
     cb_wait_front(cb_key, qk_tiles);
     cb_wait_front(cb_value, v_tiles);
 
@@ -120,12 +124,16 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
 
     const uint32_t q_start_tile = k_row_tile;
     const uint32_t num_q_tiles_to_process = Ht - k_row_tile;
+#elif defined(KV_RANGES)
+    // The reader sends only this unit's query tile ranges; their length is the unit's third runtime argument.
+    [[maybe_unused]] const uint32_t q_start_tile = 0;
+    const uint32_t num_q_tiles_to_process = get_arg_val<uint32_t>(3U + 3U * local_row);
 #else
     const uint32_t q_start_tile = 0;
     const uint32_t num_q_tiles_to_process = Ht;
 #endif
 
-    for (uint32_t head_idx = 0; head_idx < heads_per_group; ++head_idx) {
+    for (uint32_t head_idx = head_begin; head_idx < head_end; ++head_idx) {
         const uint32_t matmul_accum_reg = 0;
 
         for (uint32_t q_idx = 0; q_idx < num_q_tiles_to_process; ++q_idx) {
@@ -197,7 +205,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
                 cb_grad_value_accum,
                 v_tiles,
                 block_size_v,
-                /* do_accumulate */ q_idx > 0 || head_idx > 0);
+                /* do_accumulate */ q_idx > 0 || head_idx > head_begin);
             cb_wait_front(cb_grad_value_accum, v_tiles);
 
             update_grad_key(
@@ -208,7 +216,7 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
                 block_size_q,
                 /* cb_prev_pack */ cb_grad_value_accum,
                 /* cb_prev_srca */ cb_grad_output,
-                /* do_accumulate */ q_idx > 0 || head_idx > 0);
+                /* do_accumulate */ q_idx > 0 || head_idx > head_begin);
             cb_wait_front(cb_grad_key_accum, qk_tiles);
 
             cb_pop_front(cb_u_scalar_row, onetile);
@@ -239,6 +247,10 @@ void kernel_main() {
 #endif
 
     compute_kernel_hw_startup(cb_grad_output, cb_query, cb_key);
+    // process_single_row's row-start pack reconfig assumes the previous PACK target was cb_grad_key. Make that true
+    // for the first row too: hw_startup leaves PACK on cb_key (BF16), and in key-tile-range mode cb_grad_key is
+    // Float32 like every in-row target, so the conditional reconfig would skip and the first row would pack as BF16.
+    pack_reconfig_data_format(cb_grad_key);
     copy_init(cb_query);
 
     cb_wait_front(cb_mat_mul_reduction, onetile);
@@ -269,10 +281,16 @@ void kernel_main() {
         process_single_row(heavy_global_row);
         process_single_row(light_global_row);
     }
+#elif defined(KV_RANGES)
+    // Units: arg 0 holds their count, then (first query head, end query head, query tiles) per unit.
+    const uint32_t num_units = start_idx;
+    for (uint32_t u = 0; u < num_units; ++u) {
+        process_single_row(0U, u, get_arg_val<uint32_t>(1U + 3U * u), get_arg_val<uint32_t>(2U + 3U * u));
+    }
 #else
     for (uint32_t row = 0; row < num_rows_per_core; ++row) {
         const uint32_t global_row_idx = start_idx + row;
-        process_single_row(global_row_idx);
+        process_single_row(global_row_idx, row);
     }
 #endif
 

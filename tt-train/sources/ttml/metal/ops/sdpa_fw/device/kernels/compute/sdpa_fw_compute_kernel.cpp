@@ -76,7 +76,7 @@ constexpr uint32_t cb_gate = tt::CBIndex::c_16;
  *
  * @param global_row_idx The global row index (across all batches/heads/sequences)
  */
-FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
+FORCE_INLINE void process_single_row(uint32_t global_row_idx, [[maybe_unused]] uint32_t local_row = 0U) {
     cb_wait_front(cb_query, qWt);
 
     // Calculate position within sequence for causal mask
@@ -93,7 +93,12 @@ FORCE_INLINE void process_single_row(uint32_t global_row_idx) {
     // Non-causal: process every K/V chunk of the key sequence.
     const uint32_t num_kv_tiles_to_process = Kt;
 #endif
+#ifdef KV_RANGES
+    // The reader sends only this row's key chunk ranges; their length is a runtime argument after the start row.
+    const uint32_t num_kv_chunks = get_arg_val<uint32_t>(1U + local_row);
+#else
     const uint32_t num_kv_chunks = num_kv_tiles_to_process / Sk_chunk_t;
+#endif
 
 #if defined(CAUSAL_MASK) || defined(BALANCED_PARALLELISM)
     // Chunk that contains the diagonal tile and the position of the diagonal inside it.
@@ -399,7 +404,7 @@ void kernel_main() {
     // Standard mode: process rows sequentially
     for (uint32_t row = 0; row < num_rows_per_core; ++row) {
         const uint32_t global_row_idx = start_idx + row;
-        process_single_row(global_row_idx);
+        process_single_row(global_row_idx, row);
     }
 #endif
 

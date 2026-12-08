@@ -19,6 +19,8 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
     const bool return_intermediates = false,
     // Gate tensor for gated attention mechanism (optional). It contains pre-sigmoid values.
     // out = sdpa(Q, K, V) * sigmoid(gate); gate shape (B, Hq, S, Dv)
-    const std::optional<ttnn::Tensor>& gate = std::nullopt);
+    const std::optional<ttnn::Tensor>& gate = std::nullopt,
+    // Key-tile ranges per query tile (see SDPAForwardParams::kv_tile_ranges); empty visits every key tile.
+    const std::vector<uint32_t>& kv_tile_ranges = {});
 
 }  // namespace ttml::metal

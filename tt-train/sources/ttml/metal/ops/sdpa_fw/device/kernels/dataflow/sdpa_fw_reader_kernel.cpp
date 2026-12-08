@@ -161,7 +161,7 @@ void kernel_main() {
         const uint32_t mask_offset = q_row_tile * Kt;
 #endif
 
-        for (uint32_t k_chunk = 0; k_chunk < num_kv_chunks; ++k_chunk) {
+        auto read_kv_chunk = [&](const uint32_t k_chunk) {
             const uint32_t h_start = k_chunk * Sk_chunk_t;
             const uint32_t key_start_idx = key_offset + h_start * qWt;
             // Lay K col-major in cb_key (see balanced path above for rationale).
@@ -177,7 +177,21 @@ void kernel_main() {
             const uint32_t value_start_idx = value_offset + h_start * vWt;
             read_tiles_by_row(
                 cb_value, value_address_generator, value_start_idx, Sk_chunk_t * vWt, tile_bytes, Sk_chunk_t * vWt);
+        };
+#ifdef KV_RANGES
+        // Only this row's key chunk ranges: runtime arguments after the 7 fixed ones, 4 per row of this core.
+        const uint32_t range_arg = 7U + i * 4U;
+        for (uint32_t r = 0; r < 2U; ++r) {
+            const uint32_t chunk_end = get_arg_val<uint32_t>(range_arg + 2U * r + 1U);
+            for (uint32_t k_chunk = get_arg_val<uint32_t>(range_arg + 2U * r); k_chunk < chunk_end; ++k_chunk) {
+                read_kv_chunk(k_chunk);
+            }
         }
+#else
+        for (uint32_t k_chunk = 0; k_chunk < num_kv_chunks; ++k_chunk) {
+            read_kv_chunk(k_chunk);
+        }
+#endif
 #ifdef HAS_GATE
         read_tiles_by_row(cb_gate, gate_address_generator, global_row_idx * vWt, vWt, tile_bytes, vWt);
 #endif
