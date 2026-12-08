@@ -1,9 +1,10 @@
 #!/bin/bash
-# run1466.sh <label> <budget s, at most 570>|check <plan> [srv|-]
+# run1466.sh <label> <budget s, at most 570>|check <plan> [srv|srv=<plan>|-]
 # One blx04 broker job of task #1466 (user order, message ids 3131 and 3552; head dip, RULE.txt Addendum 12): one
 # model load of the low-step ErosMax file /home/sulphur/models/v1/v1t.safetensors, then the plan's requests of
 # drive_t1466.py on task 1342's twin (the card's two-pass request with the authors' noise, hedgehog ex4, seed 44,
-# 22 frames, 1344x768): 'free' (free-running) and 'fed' (every forward sees the authors' x-in), with the input and
+# 22 frames, 1344x768): 'free' (free-running), 'fed' (every forward sees the authors' x-in), and Addendum 13's 'sfed'
+# (the picture free, the authors' sound fed) and 'vfed' (the authors' picture fed, the sound free), with the input and
 # the clean estimate x0 of every forward saved as npy. A copy of task #1342's run1342.sh with the names changed, on
 # the same ltx-rt commit 1f60777b73a1, with task 1442's build as task #1462's run1462.sh uses it (t1140-land is now
 # a link to it). Read in place, never written by this script: task 1342's weights cache, kernel cache and the
@@ -13,13 +14,15 @@
 #              MINIMAX_H3_QKV_MM_FIDELITY=hifi2, MINIMAX_H3_AGMM_MODE=balanced, MINIMAX_H3_FF_UP_MM_FIDELITY=lofi,
 #              MINIMAX_H3_SDPA_MM_FIDELITY=lofi.
 # Fourth argument srv with label full: once full's plan is kept, the same plan runs under label srv in the same job
-# if at least 200 s of the budget are left (a second load); its result never changes the job's exit.
+# if at least 200 s of the budget are left (a second load); its result never changes the job's exit. srv=<plan>: the
+# same, with that plan under label srv instead of full's.
 # Set for every request alike: MINIMAX_H3_DYNAMIC_LENGTH=0 (serving's worker default), LTX_TRACED=1,
 # MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1, MINIMAX_H3_LOWRES_UPSCALER (the two-pass request needs it).
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
 set -o pipefail
 LABEL=${1:?label}; BUDGET=${2:-570}; PLAN=${3:?plan}; OPT=${4:-}; [ "$OPT" != - ] || OPT=
-ALSO=; if [ "$OPT" = srv ]; then ALSO=srv; OPT=; fi
+ALSO=; ALSOPLAN=$PLAN
+case "$OPT" in srv) ALSO=srv; OPT= ;; srv=?*) ALSO=srv; ALSOPLAN=${OPT#srv=}; OPT= ;; esac
 SHA=1f60777b73a1718de9c4b0f5ce8f29cd6f610751
 START=$(date +%s)
 P=/home/smarton/fasth3/tt-metal/tt-project; R=/home/smarton/fasth3/data/t1466; D=$P/t1466; RO=$R
@@ -82,7 +85,7 @@ for f in $H3_TRANSFORMER_FILE $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_
   [ -e "$f" ] || { echo "T1466_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1466_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
-[ "$BUDGET" != check ] || { echo "T1466 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, file $H3_TRANSFORMER_FILE, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER|H3_VAE_TILE)' | sort | tr '\n' ' ')"; exit 0; }
+[ "$BUDGET" != check ] || { echo "T1466 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}${ALSO:+, then label srv with plan $ALSOPLAN if 200 s are left}, file $H3_TRANSFORMER_FILE, load switches $(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|SAMPLER)|H3_VAE_DECODER|H3_VAE_TILE)' | sort | tr '\n' ' ')"; exit 0; }
 DRIVER=$D/drive_t1466.py
 if [ "${T1466_ROWMAP:-}" = 1 ]; then  # CPU only: the row-mapping test of step 2 (rowmap1466.py), no device opened
   cd $RO/tmp && exec python -B -u $D/rowmap1466.py
@@ -113,7 +116,7 @@ if [ $prc = 0 ] && grep -qE '^=+ 1 passed' run.last.log && ! grep -qE '^=+ .*(fa
     if [ "$ALSO" = srv ] && [ $LABEL = full ]; then  # the as-served twin, only if the time left allows a second load
       left2=$((START + BUDGET - $(date +%s)))
       if [ $left2 -ge 200 ]; then
-        bash $D/run1466.sh srv $((left2 - 5)) "$PLAN" -; echo "T1466 srv in the same job: rc $? (it never changes the job's exit)"
+        bash $D/run1466.sh srv $((left2 - 5)) "$ALSOPLAN" -; echo "T1466 srv in the same job: rc $? (it never changes the job's exit)"
       else
         echo "T1466 srv not run: $left2 s of the budget left, under 200"
       fi

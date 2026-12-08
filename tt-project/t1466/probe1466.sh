@@ -4,7 +4,10 @@
 # file), once every job the chain ran has ended and the rows table is written after it (the crop decode of the post
 # step is not waited for), or once a named chain's driver is gone and left no done file. Else one fixed line and
 # exit 1; the line names what the chain waits on: its job on the blx04 broker, or the CPU step after the job.
+# probe1466.sh --post <chain> ...: the same, but the CPU step is waited for whole (Addendum 13's verdict needs the
+# decoded head shift of the post step): no pass on the rows table alone.
 D=$(cd "$(dirname "$0")" && pwd)
+POST=0; if [ "$1" = --post ]; then POST=1; shift; fi
 ended() {
   local n=$1 ran posted
   [ -e "$D/$n.done" ] || return 1
@@ -32,7 +35,7 @@ gone() {
 for n in "$@"; do
   if ended "$n"; then echo "task 1466: chain $n ended ($(head -c 8 "$D/$n.done")), rows written"; exit 0; fi
   if gone "$n"; then echo "task 1466: the driver of chain $n is gone and left no done file"; exit 0; fi
-  if jobs_ended "$n" && rows_written "$n"; then
+  if [ $POST = 0 ] && jobs_ended "$n" && rows_written "$n"; then
     echo "task 1466: the jobs of chain $n ended and the rows table is written (crop decode not waited for)"; exit 0
   fi
 done

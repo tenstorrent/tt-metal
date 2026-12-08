@@ -9,6 +9,10 @@ the prompt text only, the start noise and every LCM step noise those of the CPU 
          the sound is carried on the picture's sigma in their sampler, so it is scaled by our sound sigma / the
          picture's sigma), pass 1's last step returns their clean latent, and the hand-off returns their upscaled
          latent, so pass 2 starts from it. The keyframe rows and the text rows stay ours.
+  sfed   (Addendum 13, request a) the picture runs free and the sound is fed: the hook returns the authors' sound x-in
+         of the next forward and, at pass 1's last step, their clean sound; the picture's hand-off stays ours.
+  vfed   (Addendum 13, request b) the reverse: the picture is fed (their x-in, their clean latent after pass 1, their
+         upscaled latent into pass 2) and the sound runs free.
 After every forward the hook saves what the forward saw (<name>.xin.p<P>.<i>.<stream>.npy) and its clean estimate
 x0 = input + sigma * output (<name>.x0.p<P>.<i>.<stream>.npy), and records how far the input was from the authors'
 x-in (largest difference and PCC). A request whose <name>.json exists is kept, so a cut job resumes at the next one.
@@ -50,7 +54,11 @@ CARD = {"MINIMAX_H3_LOWRES_STEPS": "8", "MINIMAX_H3_LOWRES_SCALE": "2/3", "MINIM
         "MINIMAX_H3_REFINE_STEPS": "3", "MINIMAX_H3_REFINE_DENOISE": "0.3", "MINIMAX_H3_SAMPLER": "lcm",
         "MINIMAX_H3_PROMPT_REUSE": "0"}
 STREAM4 = {"MINIMAX_H3_SAMPLER": "euler", "MINIMAX_H3_PROMPT_REUSE": "0"}
-NEED = {"free": 120.0, "fed": 90.0}  # the twin (job 005, warm caches): 29.6 s the first request of a load, 9.7 s the next
+NEED = {"free": 120.0, "fed": 90.0, "sfed": 120.0, "vfed": 90.0}  # job 733: 30 s the first request of a load, 10 s the next
+FEED = {"free": (), "fed": ("video", "audio"), "sfed": ("audio",), "vfed": ("video",)}  # the streams handed the authors' input
+MODE = {"free": "free-running", "fed": "fed the authors' input before every forward",
+        "sfed": "the picture free-running, the sound fed the authors' input before every forward",
+        "vfed": "the picture fed the authors' input before every forward, the sound free-running"}
 FOUR_OFF = {"agmm_pins": "False", "ff1_fidelity": "MathFidelity.HiFi4", "qkv_fidelity": "MathFidelity.HiFi4",
             "sdpa_fidelity": "MathFidelity.HiFi4"}
 KEEP = ("packed sequence", "adaLN tables", "program cache misses", "denoise breakdown", "VAE decode profile", "attention: ",
@@ -308,7 +316,7 @@ def test_t1466(mesh_device):
     def handoff(lowres_rows, *args, **kw):
         out = handoff0(lowres_rows, *args, **kw)
         held["p1"], held["up"] = lowres_rows.detach().float().cpu().clone(), out.detach().float().cpu().clone()
-        if held.get("fed"):  # pass 2 starts from the authors' upscaled latent; ours (of their pass-1 latent) is kept above
+        if "video" in held.get("fed", ()):  # pass 2 starts from the authors' upscaled latent; ours (of their pass-1 latent) is kept above
             ref = _ref_rows(REF / "p2-up-video.npy", "video", geo["patch"])
             k = ref.shape[0]
             note = {"file": "p2-up-video.npy", "rows": [list(out.shape), list(ref.shape)], "sha256": _sha(ref)}
@@ -343,7 +351,7 @@ def test_t1466(mesh_device):
             e["x0"] = {"sha256": _sha(x0), "pcc_ref": round(_pcc(x0, ref_clean(p, i, stream)), 6)}
         except Exception as err:
             e["input"] = f"unread ({type(err).__name__}: {err})"[:200]
-        fed = bool(held.get("fed"))
+        fed = stream in held.get("fed", ())
         if nxt <= 0.0:
             e["noise"] = "none (last step)"
             if fed and p == 1:  # the upscaler and pass 2's sound start from the authors' pass-1 result
@@ -426,7 +434,7 @@ def test_t1466(mesh_device):
         sink = logger.add(lambda m: lines.append(m.record["message"][:300]) if any(k in m.record["message"] for k in KEEP) else None, level="INFO")
         req.clear()
         held.clear()
-        held.update(token=token, seed=SEED, name=name, fed=token == "fed")
+        held.update(token=token, seed=SEED, name=name, fed=FEED[token])
         os.environ.update(env)
         if textonly:
             pipeline._encode_request_prompt = text_only
@@ -453,11 +461,12 @@ def test_t1466(mesh_device):
         swapped = [e for e in lcms if e.get("stream") == "video" and e.get("rows_replaced")]
         seen_ok = [e for e in lcms if isinstance(e.get("input"), dict)]
         fed_ok = [e for e in lcms if isinstance(e.get("fed"), dict)]
-        low_in = [f"p{e['pass']}.{e['i']}.{e['stream']} {e['input']['pcc']}" for e in seen_ok if e["input"]["pcc"] < 0.9999]
+        low_in = [f"p{e['pass']}.{e['i']}.{e['stream']} {e['input']['pcc']}" for e in seen_ok
+                  if e.get("stream") in FEED[token] and e["input"]["pcc"] < 0.9999]
         noise = req.get("noise", [])
         rec = {
             "name": name, "token": token, "case": "ex4", "kind": "start frame", "seed": SEED, "forwards": forwards,
-            "mode": "fed the authors' input before every forward" if token == "fed" else "free-running",
+            "mode": MODE[token], "fed_streams": list(FEED[token]),
             "conditioning": ("text-only prompt, the picture as a VAE keyframe (the card's workflow)" if textonly else
                              "the tree's start-frame request (picture in the prompt and as a VAE keyframe)") + why,
             "env_set_by_driver": env, "size": f"{SIZE[0]}x{SIZE[1]}", "reference": str(REF), "frames": FRAMES,
@@ -482,12 +491,18 @@ def test_t1466(mesh_device):
                 (len(swapped) == 9, f"{len(swapped)} LCM video step noises came from ComfyUI's run, not 9 (7 + 2)"),
                 (len(seen_ok) == 22, f"{len(seen_ok)} of 22 step inputs (11 forwards, picture and sound) were saved and read against the authors'"),
             ]
-            if token == "fed":
+            if FEED[token]:
+                want = 10 * len(FEED[token])
+                stray = [f"p{e['pass']}.{e['i']}.{e['stream']}" for e in fed_ok if e.get("stream") not in FEED[token]]
                 checks += [
-                    (len(fed_ok) == 20, f"{len(fed_ok)} of 20 step results were replaced by the authors' (9 x-in and pass 1's clean latent, picture and sound)"),
-                    ((req.get("fed_handoff") or {}).get("result") == "replaced", f"the hand-off was not fed: {req.get('fed_handoff')}"),
+                    (len(fed_ok) == want, f"{len(fed_ok)} of {want} step results were replaced by the authors' (9 x-in and pass 1's clean latent a fed stream: {list(FEED[token])})"),
+                    (not stray, f"step results of a stream that runs free were replaced: {stray}"),
                     (not low_in, f"fed forwards whose input PCC against the authors' x-in is under 0.9999: {low_in}"),
                 ]
+            if "video" in FEED[token]:
+                checks.append(((req.get("fed_handoff") or {}).get("result") == "replaced", f"the hand-off was not fed: {req.get('fed_handoff')}"))
+            elif req.get("fed_handoff"):
+                checks.append((False, f"the hand-off was fed in a request whose picture runs free: {req.get('fed_handoff')}"))
         else:
             checks = [
                 (len(steps) == 4, f"{len(steps)} forwards ran, not 4"),
