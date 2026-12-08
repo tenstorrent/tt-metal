@@ -275,6 +275,7 @@ protected:
     void prepare_shard_reads() override;
     void wait_for_held_workloads_nolock() override;
     bool spans_hosts() const override;
+    const distributed::multihost::DistributedContext* distributed_context() const override;
 
 public:
     FDMeshCommandQueue(

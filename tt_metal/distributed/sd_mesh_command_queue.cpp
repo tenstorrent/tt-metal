@@ -656,6 +656,10 @@ void SDMeshCommandQueue::wait_for_held_workloads_nolock() {
 
 bool SDMeshCommandQueue::spans_hosts() const { return *active_distributed_context_->size() > 1; }
 
+const distributed::multihost::DistributedContext* SDMeshCommandQueue::distributed_context() const {
+    return active_distributed_context_.get();
+}
+
 void SDMeshCommandQueue::reset_worker_state(
     bool, uint32_t, const std::vector<std::pair<CoreRangeSet, uint32_t>>&, ttsl::Span<const uint32_t>) {}
 

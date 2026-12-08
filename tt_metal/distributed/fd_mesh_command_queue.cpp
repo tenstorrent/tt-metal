@@ -917,6 +917,10 @@ void FDMeshCommandQueue::wait_for_held_workloads_nolock() {
 
 bool FDMeshCommandQueue::spans_hosts() const { return *active_distributed_context_->size() > 1; }
 
+const distributed::multihost::DistributedContext* FDMeshCommandQueue::distributed_context() const {
+    return active_distributed_context_.get();
+}
+
 bool FDMeshCommandQueue::write_shard_to_device(
     const MeshBuffer& buffer,
     const MeshCoordinate& device_coord,

@@ -49,6 +49,7 @@ protected:
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt) override;
     void wait_for_held_workloads_nolock() override;
     bool spans_hosts() const override;
+    const distributed::multihost::DistributedContext* distributed_context() const override;
     bool event_completed(const MeshEvent& event) override;
 
 public:

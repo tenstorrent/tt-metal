@@ -264,14 +264,15 @@ struct GatedOp {
     }
 };
 
-class UncachedWorkloadLifetimeTest : public tt::tt_metal::GenericMeshDeviceFixture {
+template <typename Fixture>
+class UncachedWorkloadLifetimeTestBase : public Fixture {
 protected:
     void SetUp() override {
-        GenericMeshDeviceFixture::SetUp();
-        if (IsSkipped()) {
+        Fixture::SetUp();
+        if (this->IsSkipped()) {
             return;
         }
-        mesh_device_->clear_program_cache();
+        this->mesh_device_->clear_program_cache();
     }
 
     // Input and output in DRAM, so that L1 holds only the gate and what the factory allocates.
@@ -282,19 +283,19 @@ protected:
                 tt::tt_metal::DataType::UINT32,
                 tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
                 tt::tt_metal::MemoryConfig{}));
-        return {.input = Tensor::from_vector(std::vector<uint32_t>(32, 0), spec, mesh_device_.get())};
+        return {.input = Tensor::from_vector(std::vector<uint32_t>(32, 0), spec, this->mesh_device_.get())};
     }
 
     size_t l1_allocated() const {
-        return mesh_device_->allocator()->get_statistics(tt::tt_metal::BufferType::L1).total_allocated_bytes;
+        return this->mesh_device_->allocator()->get_statistics(tt::tt_metal::BufferType::L1).total_allocated_bytes;
     }
 
     // Writes 1 to the gate on kCore of every device, past the command queue the gated op occupies.
     void open(const GlobalSemaphore& gate) {
-        for (const auto& coord : ttnn::MeshCoordinateRange(mesh_device_->shape())) {
+        for (const auto& coord : ttnn::MeshCoordinateRange(this->mesh_device_->shape())) {
             std::vector<uint32_t> one = {1};
             tt::tt_metal::detail::WriteToDeviceL1(
-                tt::tt_metal::internal::get_device(*mesh_device_, coord),
+                tt::tt_metal::internal::get_device(*this->mesh_device_, coord),
                 kCore,
                 static_cast<uint32_t>(gate.address()),
                 one);
@@ -304,10 +305,10 @@ protected:
     // The word at `address` on kCore of every device.
     std::vector<uint32_t> values_at(tt::tt_metal::DeviceAddr address) {
         std::vector<uint32_t> out;
-        for (const auto& coord : ttnn::MeshCoordinateRange(mesh_device_->shape())) {
+        for (const auto& coord : ttnn::MeshCoordinateRange(this->mesh_device_->shape())) {
             std::vector<uint32_t> word;
             tt::tt_metal::detail::ReadFromDeviceL1(
-                tt::tt_metal::internal::get_device(*mesh_device_, coord),
+                tt::tt_metal::internal::get_device(*this->mesh_device_, coord),
                 kCore,
                 static_cast<uint32_t>(address),
                 sizeof(uint32_t),
@@ -318,26 +319,27 @@ protected:
     }
 
     std::vector<uint32_t> all(uint32_t value) const {
-        return std::vector<uint32_t>(mesh_device_->shape().mesh_size(), value);
+        return std::vector<uint32_t>(this->mesh_device_->shape().mesh_size(), value);
     }
 
-    size_t num_pending() const {
-        return tt::tt_metal::internal::num_held_workloads(*mesh_device_, mesh_device_->mesh_command_queue());
+    size_t num_pending(uint8_t cq_id = 0) const {
+        return tt::tt_metal::internal::num_held_workloads(
+            *this->mesh_device_, this->mesh_device_->mesh_command_queue(cq_id));
     }
 
     // Launches the gated op with the program cache disabled. What its factory allocated must stay allocated while the
     // op waits at the gate, and be released by the Finish after the op has finished.
     template <typename Factory>
     void run_uncached(bool owned_semaphore) {
-        mesh_device_->disable_and_clear_program_cache();
-        const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+        this->mesh_device_->disable_and_clear_program_cache();
+        const GlobalSemaphore gate = make_semaphore(this->mesh_device_.get());
         const Args args = input();
         g_owned_semaphore_address = 0;
 
         const Tensor output =
             ttnn::device_operation::launch<GatedOp<Factory>>(Attrs{.global_semaphores = {gate}}, args);
         const tt::tt_metal::distributed::MeshEvent op_finished =
-            mesh_device_->mesh_command_queue().enqueue_record_event_to_host();
+            this->mesh_device_->mesh_command_queue().enqueue_record_event_to_host();
         const size_t held = l1_allocated();
         EXPECT_EQ(num_pending(), 1u) << "The workload should be held while the op waits at the gate";
         open(gate);
@@ -347,12 +349,17 @@ protected:
             EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
         }
 
-        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(this->mesh_device_->mesh_command_queue());
         EXPECT_EQ(num_pending(), 0u) << "Finish should release the workload once the op has finished";
         EXPECT_LT(l1_allocated(), held) << "The factory's allocation should be held until the op has finished";
-        EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 0u);
+        EXPECT_EQ(this->mesh_device_->get_program_cache().num_entries(), 0u);
     }
 };
+
+class UncachedWorkloadLifetimeTest : public UncachedWorkloadLifetimeTestBase<tt::tt_metal::GenericMeshDeviceFixture> {};
+
+class UncachedWorkloadLifetimeMultiCQTest
+    : public UncachedWorkloadLifetimeTestBase<tt::tt_metal::GenericMultiCQMeshDeviceFixture> {};
 
 TEST_F(UncachedWorkloadLifetimeTest, ParkedSemaphoreHeldUntilWorkloadFinishes) {
     run_uncached<ParkedSemaphoreFactory>(/*owned_semaphore=*/true);
@@ -449,6 +456,26 @@ TEST_F(UncachedWorkloadLifetimeTest, QuiesceWaitsForHeldWorkloadsThenReleasesThe
     EXPECT_LT(l1_allocated(), held);
 }
 
+// A finish on another thread than the one that launched the op waits for the op, then releases its workload.
+TEST_F(UncachedWorkloadLifetimeTest, FinishFromAnotherThreadReleasesHeldWorkload) {
+    mesh_device_->disable_and_clear_program_cache();
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, input());
+    EXPECT_EQ(num_pending(), 1u);
+    const size_t held = l1_allocated();
+
+    auto finished =
+        std::async(std::launch::async, [&] { tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue()); });
+    EXPECT_EQ(finished.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout)
+        << "Finish should wait for the op held at the gate";
+    EXPECT_EQ(l1_allocated(), held) << "The factory's allocation should be held while the op waits at the gate";
+    open(gate);
+    finished.get();
+
+    EXPECT_EQ(num_pending(), 0u);
+    EXPECT_LT(l1_allocated(), held);
+}
+
 // With the program cache enabled, the cache keeps the workload, so nothing is held for it beside the cache.
 TEST_F(UncachedWorkloadLifetimeTest, CachedWorkloadIsNotHeld) {
     const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
@@ -458,6 +485,53 @@ TEST_F(UncachedWorkloadLifetimeTest, CachedWorkloadIsNotHeld) {
     EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 1u);
     EXPECT_EQ(num_pending(), 0u);
     EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
+}
+
+// A workload is held for the command queue it was enqueued to: a miss and a finish on another queue must not release
+// it while it still runs. Each queue runs on its own sub-device, as a sub-device belongs to one queue at a time.
+TEST_F(UncachedWorkloadLifetimeMultiCQTest, FinishOfOtherQueueKeepsHeldWorkload) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        GTEST_SKIP() << "Sub-device managers need fast dispatch";
+    }
+    mesh_device_->disable_and_clear_program_cache();
+    const auto manager = mesh_device_->create_sub_device_manager(
+        {tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
+         tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOpenerCore))})},
+        3200);
+    mesh_device_->load_sub_device_manager(manager);
+    {
+        const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+        // What the op on the second queue opens instead of the gate.
+        const GlobalSemaphore other_gate = make_semaphore(mesh_device_.get());
+        const Args args = input();
+        g_owned_semaphore_address = 0;
+
+        (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+        EXPECT_EQ(num_pending(0), 1u);
+        const size_t held = l1_allocated();
+
+        // The second op's kernel binary upload is a buffer write, which waits for every sub-device of the stall group,
+        // so the gated op must be out of it.
+        mesh_device_->set_sub_device_stall_group({{tt::tt_metal::SubDeviceId{1}}});
+        ttnn::with_command_queue_id(ttnn::QueueId(1), [&] {
+            (void)ttnn::device_operation::launch<GatedOp<GateOpenerFactory>>(
+                Attrs{.global_semaphores = {other_gate}}, args);
+        });
+        EXPECT_EQ(num_pending(1), 1u);
+        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(1));
+        EXPECT_EQ(num_pending(1), 0u);
+        EXPECT_EQ(num_pending(0), 1u) << "A miss and a finish on the second queue should not release the gated op";
+        EXPECT_EQ(l1_allocated(), held) << "The gated op's factory allocation should still be held";
+
+        mesh_device_->reset_sub_device_stall_group();
+        open(gate);
+        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
+        EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
+        EXPECT_EQ(num_pending(0), 0u);
+        EXPECT_LT(l1_allocated(), held);
+    }
+    mesh_device_->clear_loaded_sub_device_manager();
+    mesh_device_->remove_sub_device_manager(manager);
 }
 
 }  // namespace uncached_workload_lifetime_test

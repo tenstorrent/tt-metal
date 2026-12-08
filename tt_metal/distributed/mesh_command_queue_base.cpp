@@ -7,10 +7,13 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
 #include <api/tt-metalium/experimental/pinned_memory.hpp>
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <tt-logger/tt-logger.hpp>
 #include <utility>
@@ -26,7 +29,9 @@
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include "tt_cluster.hpp"
 #include "dispatch/dispatch_settings.hpp"
+#include "dispatch/system_memory_manager.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/distributed/mesh_event_impl.hpp"
 
 namespace tt::tt_metal::distributed {
 
@@ -48,6 +53,12 @@ std::optional<MeshCoordinateRange> shard_device_range(const std::vector<ShardDat
     }
     return MeshCoordinateRange(start, end);
 }
+
+// On a mesh that spans hosts, held workloads are not released as each completes, so once this many are held, the hosts
+// agree on which have completed on all of them and release those. Large enough that the agreement, a collective
+// across hosts, stays rare; small enough to bound what the held factories allocated (GlobalSemaphores, buffers,
+// op-owned L1 tensors).
+constexpr std::size_t k_max_held_workloads_across_hosts = 64;
 
 }  // namespace
 
@@ -133,7 +144,28 @@ uint64_t MeshCommandQueueBase::host_bytes_written(
     return pages * shard_view.page_size();
 }
 
-bool MeshCommandQueueBase::event_completed(const MeshEvent& event) { return EventQuery(event); }
+bool MeshCommandQueueBase::event_completed(const MeshEvent& event) {
+    if (!spans_hosts()) {
+        return EventQuery(event);
+    }
+    // EventQuery reads every device of the event's range, and on a mesh that spans hosts some of them are remote.
+    const tt::TargetDevice target = get_target_device_type();
+    if (target == tt::TargetDevice::Mock) {
+        // Mock devices run nothing.
+        return true;
+    }
+    if (target == tt::TargetDevice::Emule) {
+        return EventQuery(event);
+    }
+    for (const auto& coord : event.impl().device_range()) {
+        if (mesh_device_->impl().is_local(coord) &&
+            mesh_device_->impl().get_device(coord)->sysmem_manager().get_last_completed_event(
+                event.impl().mesh_cq_id()) < event.impl().id()) {
+            return false;
+        }
+    }
+    return true;
+}
 
 void MeshCommandQueueBase::hold_until_complete(
     SubDeviceId sub_device_id, program_cache::detail::CachedProgramFactory&& workload) {
@@ -143,7 +175,40 @@ void MeshCommandQueueBase::hold_until_complete(
 
 void MeshCommandQueueBase::release_completed_workloads() {
     auto lock = lock_api_function_();
+    if (spans_hosts()) {
+        release_completed_across_hosts_nolock();
+        return;
+    }
     release_held_workloads_nolock();
+}
+
+void MeshCommandQueueBase::release_completed_across_hosts_nolock() {
+    // Every host holds the same workloads, in the same order, as every host misses the program cache on the same ops
+    // and releases at the same points, so every host reaches the bound, and the all_reduce below, together. Nothing
+    // waits for the device: a held workload may be waiting for one enqueued after this.
+    if (held_workloads_.size() < k_max_held_workloads_across_hosts) {
+        return;
+    }
+    std::vector<std::uint8_t> completed_here(held_workloads_.size());
+    for (std::size_t i = 0; i < held_workloads_.size(); ++i) {
+        const HeldWorkload& h = held_workloads_[i];
+        completed_here[i] = h.completion.has_value() && this->event_completed(*h.completion) ? 1 : 0;
+    }
+    std::vector<std::uint8_t> completed_everywhere(held_workloads_.size());
+    distributed_context()->all_reduce(
+        ttsl::Span<std::uint8_t>(completed_here),
+        ttsl::Span<std::uint8_t>(completed_everywhere),
+        multihost::ReduceOp::MIN);
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < held_workloads_.size(); ++i) {
+        if (completed_everywhere[i] == 0) {
+            if (kept != i) {
+                held_workloads_[kept] = std::move(held_workloads_[i]);
+            }
+            ++kept;
+        }
+    }
+    held_workloads_.erase(held_workloads_.begin() + static_cast<std::ptrdiff_t>(kept), held_workloads_.end());
 }
 
 std::size_t MeshCommandQueueBase::num_held_workloads() {
@@ -152,7 +217,8 @@ std::size_t MeshCommandQueueBase::num_held_workloads() {
 }
 
 void MeshCommandQueueBase::drain_held_workloads_nolock() {
-    if (held_workloads_.empty()) {
+    // On a mesh that spans hosts, every host enters the barrier in wait_for_held_workloads_nolock, held or not.
+    if (held_workloads_.empty() && !spans_hosts()) {
         return;
     }
     wait_for_held_workloads_nolock();
@@ -171,10 +237,6 @@ void MeshCommandQueueBase::release_all_held_workloads_nolock() { held_workloads_
 void MeshCommandQueueBase::wait_for_held_workloads_nolock() { this->finish_nolock(); }
 
 void MeshCommandQueueBase::record_held_completions_nolock(SubDeviceId sub_device_id) {
-    // On a mesh that spans hosts, only finish() and the drains release, and they need no event.
-    if (spans_hosts()) {
-        return;
-    }
     const auto unrecorded = [&](const HeldWorkload& h) {
         return h.sub_device_id == sub_device_id && !h.completion.has_value();
     };

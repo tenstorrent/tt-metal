@@ -25,6 +25,10 @@ struct CachedProgramFactory;
 
 namespace tt::tt_metal::distributed {
 
+namespace multihost {
+class DistributedContext;
+}  // namespace multihost
+
 // Identifies one L1 location on one device of the mesh: (mesh coord, virtual
 // core, device address). Used by per-core enqueue APIs.
 struct DeviceMemoryAddress {
@@ -262,7 +266,7 @@ public:
     void release_completed_workloads();
     std::size_t num_held_workloads();
     // Before a sub-device manager switch or a quiesce, with lock_api_function_() held: waits for every held workload
-    // and releases it.
+    // and releases it. On a mesh that spans hosts, waits for every host, even with nothing held.
     void drain_held_workloads_nolock();
     // At close, with lock_api_function_() held: moves every held workload into `into`, without waiting for it or
     // freeing it.
@@ -278,16 +282,22 @@ protected:
     // Called with lock_api_function_() held. Releases the held workloads whose recorded completion has passed, and
     // those on `finished_sub_device_ids`, the sub-devices a finish() has just waited for.
     void release_held_workloads_nolock(ttsl::Span<const SubDeviceId> finished_sub_device_ids = {});
+    // Called with lock_api_function_() held, on a mesh that spans hosts. Once k_max_held_workloads_across_hosts are
+    // held, releases those whose recorded completion has passed on every host, which all hosts agree on with a
+    // collective. Does not wait for the device.
+    void release_completed_across_hosts_nolock();
     // For drain_held_workloads_nolock: waits until the device has finished every workload enqueued on this queue, on
     // every sub-device of the active manager, and on a mesh that spans hosts, until every host has. finish_nolock() by
     // default.
     virtual void wait_for_held_workloads_nolock();
-    // Whether the hosts of this mesh allocate in lockstep, so only finish() and the drains, after a cross-host barrier,
-    // release.
+    // Whether the hosts of this mesh allocate in lockstep, so a held workload is released only where every host
+    // releases it: by finish() and the drains, after a cross-host barrier, or by release_completed_across_hosts_nolock.
     virtual bool spans_hosts() const { return false; }
-    // Whether the work that `event`, recorded on this queue, follows has finished. Does not wait. EventQuery by
-    // default; slow dispatch, where EventQuery reports every event as completed, answers from the work it has waited
-    // for.
+    // The context of the active hosts that share this mesh. Set wherever spans_hosts() may be true.
+    virtual const multihost::DistributedContext* distributed_context() const { return nullptr; }
+    // Whether the work that `event`, recorded on this queue, follows has finished on this host's devices. Does not
+    // wait. EventQuery by default; slow dispatch, where EventQuery reports every event as completed, answers from the
+    // work it has waited for.
     virtual bool event_completed(const MeshEvent& event);
 };
 
