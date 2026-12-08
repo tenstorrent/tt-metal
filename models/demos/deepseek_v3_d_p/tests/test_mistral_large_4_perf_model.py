@@ -69,22 +69,53 @@ def test_glm53_full_attention_anchor_extrapolates_to_prefix_zero():
 
 
 @pytest.mark.parametrize("scenario", sorted(pm.SCENARIOS))
-def test_the_fit_reproduces_glm53_measured_periods(scenario):
+def test_the_calibration_solves_the_75w_periods(scenario):
+    # A solver check, not a validation: one free number per measured period.
     sc = pm.SCENARIOS[scenario]
-    old = pm.fit_glm53(sc, "b06u02")
-    glm = lambda idx, fit: max(
-        pm.stage_time(pm.GLM53, f, c, idx * pm.CHUNK, sc, fit).total_ms for f, c in pm.GLM53_SPLIT
-    )
-    for idx in pm.GLM53_SC1_4X4["tok_s"]:
-        assert glm(idx, old) == pytest.approx(pm.glm53_period_ms(idx), rel=1e-9)
-    assert old.depth_ms[2560] == pytest.approx(0.0, abs=1e-9)
-    by_prefix = [d for _, d in sorted(old.depth_ms.items())]
+    fit = pm.fit_glm53(sc)
+    periods = pm.glm53_periods_ms()
+    assert periods[0] == pytest.approx(2560 / 22_583.0 * 1e3)
+    for idx, m in periods.items():
+        glm = max(pm.stage_time(pm.GLM53, f, c, idx * pm.CHUNK, sc, fit).total_ms for f, c in pm.GLM53_SPLIT)
+        assert glm == pytest.approx(m, rel=1e-9)
+    assert fit.depth_ms[0] == pytest.approx(0.0, abs=1e-9)
+    by_prefix = [d for _, d in sorted(fit.depth_ms.items())]
     assert all(b >= a for a, b in zip(by_prefix, by_prefix[1:]))
-    # The CI anchor: 2560 / 10,703 tok/s = 239.19 ms at the 1M probe; the short-context base is the b06u02 fit's.
-    ci = pm.fit_glm53(sc, "ci")
-    assert glm(407, ci) == pytest.approx(2560 / 10_703 * 1e3, rel=1e-9)
-    assert glm(1, ci) == pytest.approx(pm.glm53_period_ms(1), rel=1e-9)
-    assert ci.glue_ms == old.glue_ms
+
+
+def test_the_optimistic_depth_factor_is_the_130w_gate():
+    # GLM-5.3 at @1020k with the 75 W depth x 0.81 and the 75 W base: the CI gate's 2560 / 10,703 tok/s = 239.19 ms.
+    fit = pm.fit_glm53(pm.CENTRAL)
+    ci = pm.GLM53_SC1_4X4_CI
+    scaled = pm.Glm53Fit(
+        fit.scenario, fit.residual_ms, {p: d * pm.OPTIMISTIC.depth_factor for p, d in fit.depth_ms.items()}
+    )
+    glm = max(
+        pm.stage_time(pm.GLM53, f, c, ci["chunk"] * pm.CHUNK, pm.CENTRAL, scaled).total_ms for f, c in pm.GLM53_SPLIT
+    )
+    assert glm == pytest.approx(2560 / ci["tok_s"] * 1e3, rel=0.01)
+
+
+@pytest.mark.parametrize("prefix", [48_640, 519_680, 1_041_920])
+def test_the_band_never_puts_depth_below_its_floor(prefix):
+    # The overlapped floor at 1M: score 2.84 + (index-K gather 0.89 + KVPE gather 4.60) ms, top-k hidden, minus prefix 0.
+    floor = pm.depth_floor_ms(pm.ML4, prefix)
+    ops = {o.name: o.ideal_ns / 1e6 for o in pm.indexer_depth_ops(pm.ML4, prefix)}
+    assert floor < sum(ops.values())
+    for sc in pm.SCENARIOS.values():
+        stage = pm.stage_time(pm.ML4, 0, 9, prefix, sc)
+        assert stage.terms["depth"] / 9 >= floor - 1e-12
+    assert pm.depth_floor_ms(pm.ML4, 1_041_920) == pytest.approx(2.84 + 0.89 + 4.60, abs=0.05)
+
+
+def test_a_kv_consumer_saves_its_kv_branch():
+    # Layer 39 reads layer 35's KV and has no kv_a; layer 3 is a NoPE full layer that owns its KV and is otherwise the
+    # same. Central saves 2 ns per ideal ns. kv_a [2560, 6144] @ [6144, 576] replicated over TP is DRAM-bound:
+    # 6144 x 576 x 1.0625 B + 640 x (6144 + 576) x 2 B = 3,760,128 + 8,601,600 = 12,361,728 B / 512 B/ns = 24,143.9 ns.
+    consumer, owner = pm.Layer(39, "moe", True, nope=True, owns_kv=False), pm.Layer(3, "moe", True, nope=True)
+    kv_a = 12_361_728
+    delta = pm.attention_delta_ms(consumer, pm.CENTRAL) - pm.attention_delta_ms(owner, pm.CENTRAL)
+    assert delta == pytest.approx(-2 * kv_a / 512 / 1e6, rel=1e-9)
 
 
 @pytest.mark.parametrize("layout", sorted(pm.SPLITS))
@@ -109,8 +140,6 @@ def test_refusals(expect_error):
         pm.ttft_s(pm.ML4, pm.SPLITS["2x36"], 1000, pm.CENTRAL)
     with expect_error(ValueError, "outside"):
         pm.layers_of(pm.ML4, 70, 3, True)
-    with expect_error(ValueError, "anchor"):
-        pm.fit_glm53(pm.CENTRAL, "sc4")
 
 
 def test_splits_are_the_runners(monkeypatch):
@@ -140,6 +169,10 @@ def test_anchors_are_the_in_tree_tables():
         rows["glm_5_3-no_indexer"][warm_traced],
         rows["glm_5_3-no_indexer"][long_traced],
     )
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import LONG_CACHE_TOKENS, WARM_CACHE_TOKENS
+
+    assert (pm.MLA_WARM_PREFIX, pm.MLA_LONG_PREFIX) == (WARM_CACHE_TOKENS, LONG_CACHE_TOKENS)
+    assert (pm.KVPE_ROW_BYTES, pm.INDEX_K_ROW_BYTES) == (704, 136)
     baselines = json.loads(Path(pm.GLM53_SC1_4X4_CI["source"].split()[0]).read_text())["baselines"]
     ci = baselines["glm53"]["sc1_4x4"]
     assert ci["probe"] == "@1020k"
