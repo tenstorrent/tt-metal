@@ -24,7 +24,12 @@ from models.demos.common.prefill.runners.runner_utils import compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
-from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_capacity import DramBanks, layer_kind, stage_dram
+from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_capacity import (
+    KV_A_PROJ_BF16_EXTRA_BYTES_PER_CHIP,
+    DramBanks,
+    layer_kind,
+    stage_dram,
+)
 from models.demos.deepseek_v3_d_p.utils.assemble_pipeline_binding import mgd_mesh_count
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
@@ -188,8 +193,10 @@ def test_every_layer_has_a_measured_weight_kind():
 )
 def test_the_capacity_model_reproduces_the_measured_36_layer_stages(first, window, weights, kv):
     need = stage_dram(ML4, _params(first, 36, max_seq_len=window), MlaKvCacheFormat.SCALED_FP8, 8)
-    # Weights: the cache's per-kind host count spread over 8 banks; the device rounds each tensor to its pages.
-    assert abs(need.weights - weights) <= 64 * 1024
+    # Weights: the cache's per-kind host count spread over 8 banks; the device rounds each tensor to its pages. I4 ran
+    # with kv_a_proj_with_mqa at bfloat8_b; each KV-owning layer's bfloat16 kv_a adds its derived increment.
+    owning = sum(kv_sharing.owns_kv(ML4, layer) for layer in range(first, first + 36))
+    assert abs(need.weights - (weights + owning * KV_A_PROJ_BF16_EXTRA_BYTES_PER_CHIP // 8)) <= 64 * 1024
     # KV: the allocator adds 2 KiB to each of the two caches.
     assert 0 <= kv - need.kv_per_user <= 4096
 

@@ -19,7 +19,8 @@ Measured, by the Mistral Large 4 capacity probe (tt_metal_tracker-5nmd.2.19, I4:
 
 * Weight bytes by layer kind: the host count of the 4x4 cache's tensorbins (``capacity-host-20261208T023906Z.log``),
   which equals what those tensorbins occupy when loaded onto the mesh, to the page (``dev5-20261208T024809Z.log``,
-  layers 0 and 1).
+  layers 0 and 1). That count had kv_a_proj_with_mqa at bfloat8_b; its bfloat16 increment is derived from the shard's
+  tiles (``KV_A_PROJ_BF16_EXTRA_BYTES_PER_CHIP``).
 * KV: the formula below gives the probe's KV allocation to within 4 KiB per bank, the same for 1 and 4 users
   (``capacity-rank{0,1}-1064960-{1,4}u.json``: 240,285,696 and 231,233,536 B per bank for one user on layers 0-35
   and 36-71).
@@ -57,13 +58,22 @@ from dataclasses import dataclass
 # The largest chunk the runtime buffers above were measured at (the 1M point; the 8K point used 2048).
 MEASURED_CHUNK_SIZE = 2560
 
-# Cached weight bytes per chip of each layer kind (4x4 stage, SP on axis 0), I4 host count.
-LAYER_WEIGHT_BYTES_PER_CHIP = {
+# Cached weight bytes per chip of each layer kind (4x4 stage, SP on axis 0), I4 host count, taken while the cache held
+# kv_a_proj_with_mqa at bfloat8_b.
+_I4_LAYER_WEIGHT_BYTES_PER_CHIP = {
     "dense": 163_963_904,  # layer 0: dense FFN, own indexer, own KV
     "moe": 553_247_744,  # e.g. layer 1: own indexer, own KV, RoPE
     "moe_nope": 562_783_232,  # e.g. layer 3: own indexer, own KV, NoPE (wider q)
     "moe_shared_indexer": 545_780_736,  # e.g. layer 17: reuses the previous full layer's top-k
     "moe_kv_consumer": 561_842_176,  # e.g. layer 39: attends to layer 35's KV (no KV branch), own indexer, NoPE
+}
+# kv_a_proj_with_mqa is cached at bfloat16 (MistralLarge4Config.KV_A_PROJ_BF16, tt_metal_tracker-5nmd.2.23): a chip's
+# TP shard [hidden / 4, kv_lora_rank + qk_rope] = [1536, 576] is 864 tiles of 2048 B instead of 1088 B. Every layer kind
+# that owns its KV carries one; the KV consumer has none.
+KV_A_PROJ_BF16_EXTRA_BYTES_PER_CHIP = 864 * (2048 - 1088)  # 829,440
+LAYER_WEIGHT_BYTES_PER_CHIP = {
+    kind: measured + (0 if kind == "moe_kv_consumer" else KV_A_PROJ_BF16_EXTRA_BYTES_PER_CHIP)
+    for kind, measured in _I4_LAYER_WEIGHT_BYTES_PER_CHIP.items()
 }
 
 # Runtime buffers per bank of the probe's two-layer stage at its two windows, traced: (built + compiled + captured) -

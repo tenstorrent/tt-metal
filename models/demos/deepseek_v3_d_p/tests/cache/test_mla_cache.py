@@ -239,9 +239,14 @@ def _check_cold_warm_cache(mesh_device, config, state_dict, topology=ttnn.Topolo
     output1 = to_torch_concat(output1_tt)
 
     # === Path 2: Cold Cache ===
+    kv_a_proj_dtype = ttMLA.kv_a_proj_dtype(config)  # the dtype the build writes kv_a_proj_with_mqa at (bf16 for ML4)
     init_checker(CACHE_DIR)
     assert not ttMLA.check_cache_complete(
-        CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=has_output_gate, direct_q=direct_q
+        CACHE_DIR,
+        f"layer_{layer_idx}.mla",
+        has_output_gate=has_output_gate,
+        direct_q=direct_q,
+        kv_a_proj_dtype=kv_a_proj_dtype,
     ), "Cache should be empty before build"
 
     profiler.clear()
@@ -260,24 +265,40 @@ def _check_cold_warm_cache(mesh_device, config, state_dict, topology=ttnn.Topolo
 
     init_checker(CACHE_DIR)
     assert ttMLA.check_cache_complete(
-        CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=has_output_gate, direct_q=direct_q
+        CACHE_DIR,
+        f"layer_{layer_idx}.mla",
+        has_output_gate=has_output_gate,
+        direct_q=direct_q,
+        kv_a_proj_dtype=kv_a_proj_dtype,
     ), "Cache should be complete after build"
     # The q weights are alternatives, not additive: neither kind of cache may pass the other's check,
     # or a direct-Q layer could load a cache with no q_proj in it (and the reverse).
     assert not ttMLA.check_cache_complete(
-        CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=has_output_gate, direct_q=not direct_q
+        CACHE_DIR,
+        f"layer_{layer_idx}.mla",
+        has_output_gate=has_output_gate,
+        direct_q=not direct_q,
+        kv_a_proj_dtype=kv_a_proj_dtype,
     ), "cache must not satisfy the other q path's check"
     if has_output_gate:
         # A gated cache must satisfy the non-gated check too (g_proj is additive, so the
         # non-gated name set is a strict subset)...
         assert ttMLA.check_cache_complete(
-            CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=False, direct_q=direct_q
+            CACHE_DIR,
+            f"layer_{layer_idx}.mla",
+            has_output_gate=False,
+            direct_q=direct_q,
+            kv_a_proj_dtype=kv_a_proj_dtype,
         ), "gated cache should also satisfy the non-gated check"
     else:
         # ...and conversely a non-gated cache must NOT pass the gated check, or a K3 layer could
         # silently load a cache with no g_proj in it.
         assert not ttMLA.check_cache_complete(
-            CACHE_DIR, f"layer_{layer_idx}.mla", has_output_gate=True, direct_q=direct_q
+            CACHE_DIR,
+            f"layer_{layer_idx}.mla",
+            has_output_gate=True,
+            direct_q=direct_q,
+            kv_a_proj_dtype=kv_a_proj_dtype,
         ), "non-gated cache must not satisfy the gated check"
 
     profiler.start("cold_load")
