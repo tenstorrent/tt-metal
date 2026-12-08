@@ -227,6 +227,7 @@ class TestBoardRev(unittest.TestCase):
         self.assertEqual(c.status, WARN)
         self.assertIn("00000475", c.details)
         self.assertIn("newer than the revision table", c.details)
+        self.assertIn("board_id 0000047531831011", c.details)
         self.assertEqual((checks["gddr_speed"].status, checks["pcie_gen"].status), (SKIP, SKIP))
 
     def test_an_unknown_prefix_beside_a_known_one_warns_and_skips(self):
@@ -245,6 +246,8 @@ class TestBoardRev(unittest.TestCase):
             self.assertEqual(
                 (got["rev"], got["board_rev"], got["gddr_speed"], got["pcie_gen"]), (None, FAIL, SKIP, SKIP), prefix
             )
+        checks = self.snapshot_checks_by_name([BOARD_ID_PREFIX_REVC] * 31 + ["00000373"])
+        self.assertIn("board_id prefix not in the revision table: ['00000373']", checks["board_rev"].details)
 
     def test_a_chip_with_no_board_id_fails(self):
         devs = [
