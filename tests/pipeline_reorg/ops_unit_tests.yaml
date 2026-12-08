@@ -402,8 +402,7 @@
 
 - name: ttnn n300 ccl tests
   # test_send_recv_direct.py runs only its L1 case here: its DRAM cases skip on Wormhole until #68744 and #68745
-  # are fixed. Blackhole CI covers the DRAM bank-packed path through the fp32 GalaxyRingShiftTest cases in the
-  # "tt-train cpp galaxy unit tests" job (train_unit_tests.yaml).
+  # are fixed. The "ttnn loudbox send_direct_async tests" job runs them on Blackhole.
   cmd: |
     pytest \
       tests/ttnn/unit_tests/operations/ccl/test_ccl_l1_small_semaphores.py \
@@ -413,6 +412,16 @@
       -xv -m "not disable_fast_runtime_mode" --timeout=300
   skus:
     wh_n300_civ2:
+      timeout: 10
+  owner_id: U05ACKAJTHS # Naif Tarafdar
+  team: ttnn
+  budget_type: unit
+  category: data_movement
+
+- name: ttnn loudbox send_direct_async tests
+  cmd: 'pytest tests/ttnn/unit_tests/operations/ccl/test_send_recv_direct.py -xv --timeout=300'
+  skus:
+    bh_loudbox:
       timeout: 10
   owner_id: U05ACKAJTHS # Naif Tarafdar
   team: ttnn
