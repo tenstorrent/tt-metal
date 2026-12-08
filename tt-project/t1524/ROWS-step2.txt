@@ -1,0 +1,161 @@
+=== lx-fl
+arm lx-fl: LightX2V fl2v v1.3, layout fl, 4 forwards, frames callback NoneType, notes []
+(a) clean rows of the first picture (clean): mean +0.01676, std 1.01986, 1008 rows x 96
+(a) target latent frame 0 less the clean rows: mean difference -0.00844, rms difference 0.09002, cosine 0.99618
+(a) target latent frame 1 less the clean rows (for scale): mean difference +0.05797, rms difference 0.45524, cosine 0.90134
+(a) the first picture's condition rows as handed to the decode, less the clean rows: mean difference -0.00001, rms difference 0.00142, cosine 1.00000
+(b) device decode frame   0 against the cover-cropped picture: Y mean  125.19, picture  126.39, difference  -1.20 stored levels =  -1.40 full-range levels
+(b) device decode frame   8 against the cover-cropped picture: Y mean  126.31, picture  126.39, difference  -0.08 stored levels =  -0.10 full-range levels
+(b) device decode frame  24 against the cover-cropped picture: Y mean  126.27, picture  126.39, difference  -0.12 stored levels =  -0.14 full-range levels
+(b) device decode frame 120 against the cover-cropped picture: Y mean  124.83, picture  126.39, difference  -1.57 stored levels =  -1.82 full-range levels
+(b) device decode frame 242 against the cover-cropped picture: Y mean  124.74, picture  126.39, difference  -1.65 stored levels =  -1.92 full-range levels
+(b) device decode frame   0 against the picture as the pipeline prepared it: Y mean  125.19, picture  126.39, difference  -1.20 stored levels =  -1.40 full-range levels
+(b) device decode frame   8 against the picture as the pipeline prepared it: Y mean  126.31, picture  126.39, difference  -0.08 stored levels =  -0.10 full-range levels
+(b) device decode frame  24 against the picture as the pipeline prepared it: Y mean  126.27, picture  126.39, difference  -0.12 stored levels =  -0.14 full-range levels
+(b) device decode frame 120 against the picture as the pipeline prepared it: Y mean  124.83, picture  126.39, difference  -1.57 stored levels =  -1.82 full-range levels
+(b) device decode frame 242 against the picture as the pipeline prepared it: Y mean  124.74, picture  126.39, difference  -1.65 stored levels =  -1.92 full-range levels
+(c) latent-0 swap decode frame   0 against the cover-cropped picture: Y mean  125.42, picture  126.39, difference  -0.97 stored levels =  -1.13 full-range levels
+(c) latent-0 swap decode frame   8 against the cover-cropped picture: Y mean  126.37, picture  126.39, difference  -0.03 stored levels =  -0.03 full-range levels
+(c) latent-0 swap decode frame  24 against the cover-cropped picture: Y mean  126.27, picture  126.39, difference  -0.12 stored levels =  -0.14 full-range levels
+(c) latent-0 swap decode frame   0 against the picture as the pipeline prepared it: Y mean  125.42, picture  126.39, difference  -0.97 stored levels =  -1.13 full-range levels
+(c) latent-0 swap decode frame   8 against the picture as the pipeline prepared it: Y mean  126.37, picture  126.39, difference  -0.03 stored levels =  -0.03 full-range levels
+(c) latent-0 swap decode frame  24 against the picture as the pipeline prepared it: Y mean  126.27, picture  126.39, difference  -0.12 stored levels =  -0.14 full-range levels
+rc=0
+=== lx-f
+arm lx-f: LightX2V fl2v v1.3, layout f, 4 forwards, frames callback NoneType, notes []
+(a) clean rows of the first picture (clean): mean +0.01676, std 1.01986, 1008 rows x 96
+(a) target latent frame 0 less the clean rows: mean difference -0.00832, rms difference 0.08529, cosine 0.99657
+(a) target latent frame 1 less the clean rows (for scale): mean difference +0.05645, rms difference 0.46604, cosine 0.89626
+(a) the first picture's condition rows as handed to the decode, less the clean rows: mean difference -0.00001, rms difference 0.00142, cosine 1.00000
+(b) device decode frame   0 against the cover-cropped picture: Y mean  124.85, picture  126.39, difference  -1.54 stored levels =  -1.80 full-range levels
+(b) device decode frame   8 against the cover-cropped picture: Y mean  125.75, picture  126.39, difference  -0.64 stored levels =  -0.75 full-range levels
+(b) device decode frame  24 against the cover-cropped picture: Y mean  125.06, picture  126.39, difference  -1.33 stored levels =  -1.55 full-range levels
+(b) device decode frame 120 against the cover-cropped picture: Y mean  123.23, picture  126.39, difference  -3.17 stored levels =  -3.69 full-range levels
+(b) device decode frame 242 against the cover-cropped picture: Y mean  123.17, picture  126.39, difference  -3.22 stored levels =  -3.75 full-range levels
+(b) device decode frame   0 against the picture as the pipeline prepared it: Y mean  124.85, picture  126.39, difference  -1.54 stored levels =  -1.80 full-range levels
+(b) device decode frame   8 against the picture as the pipeline prepared it: Y mean  125.75, picture  126.39, difference  -0.64 stored levels =  -0.75 full-range levels
+(b) device decode frame  24 against the picture as the pipeline prepared it: Y mean  125.06, picture  126.39, difference  -1.33 stored levels =  -1.55 full-range levels
+(b) device decode frame 120 against the picture as the pipeline prepared it: Y mean  123.23, picture  126.39, difference  -3.17 stored levels =  -3.69 full-range levels
+(b) device decode frame 242 against the picture as the pipeline prepared it: Y mean  123.17, picture  126.39, difference  -3.22 stored levels =  -3.75 full-range levels
+(c) latent-0 swap decode frame   0 against the cover-cropped picture: Y mean  125.38, picture  126.39, difference  -1.02 stored levels =  -1.18 full-range levels
+(c) latent-0 swap decode frame   8 against the cover-cropped picture: Y mean  125.79, picture  126.39, difference  -0.60 stored levels =  -0.70 full-range levels
+(c) latent-0 swap decode frame  24 against the cover-cropped picture: Y mean  125.06, picture  126.39, difference  -1.33 stored levels =  -1.55 full-range levels
+(c) latent-0 swap decode frame   0 against the picture as the pipeline prepared it: Y mean  125.38, picture  126.39, difference  -1.02 stored levels =  -1.18 full-range levels
+(c) latent-0 swap decode frame   8 against the picture as the pipeline prepared it: Y mean  125.79, picture  126.39, difference  -0.60 stored levels =  -0.70 full-range levels
+(c) latent-0 swap decode frame  24 against the picture as the pipeline prepared it: Y mean  125.06, picture  126.39, difference  -1.33 stored levels =  -1.55 full-range levels
+rc=0
+=== lxr-rfl
+arm lxr-rfl: LightX2V ref2v v1.0, layout rfl, 4 forwards, frames callback NoneType, notes []
+(a) clean rows of the first picture (clean): mean +0.01654, std 1.01966, 1008 rows x 96
+(a) target latent frame 0 less the clean rows: mean difference -0.00678, rms difference 0.06218, cosine 0.99820
+(a) target latent frame 1 less the clean rows (for scale): mean difference +0.05014, rms difference 0.41765, cosine 0.91508
+(a) the first picture's condition rows as handed to the decode, less the clean rows: mean difference -0.00001, rms difference 0.00142, cosine 1.00000
+(b) device decode frame   0 against the cover-cropped picture: Y mean  123.01, picture  126.39, difference  -3.38 stored levels =  -3.94 full-range levels
+(b) device decode frame   8 against the cover-cropped picture: Y mean  115.80, picture  126.39, difference -10.59 stored levels = -12.33 full-range levels
+(b) device decode frame  24 against the cover-cropped picture: Y mean   99.87, picture  126.39, difference -26.53 stored levels = -30.89 full-range levels
+(b) device decode frame 120 against the cover-cropped picture: Y mean   95.92, picture  126.39, difference -30.48 stored levels = -35.49 full-range levels
+(b) device decode frame 242 against the cover-cropped picture: Y mean  122.86, picture  126.39, difference  -3.53 stored levels =  -4.12 full-range levels
+(b) device decode frame   0 against the picture as the pipeline prepared it: Y mean  123.01, picture  126.37, difference  -3.36 stored levels =  -3.91 full-range levels
+(b) device decode frame   8 against the picture as the pipeline prepared it: Y mean  115.80, picture  126.37, difference -10.57 stored levels = -12.31 full-range levels
+(b) device decode frame  24 against the picture as the pipeline prepared it: Y mean   99.87, picture  126.37, difference -26.50 stored levels = -30.86 full-range levels
+(b) device decode frame 120 against the picture as the pipeline prepared it: Y mean   95.92, picture  126.37, difference -30.45 stored levels = -35.46 full-range levels
+(b) device decode frame 242 against the picture as the pipeline prepared it: Y mean  122.86, picture  126.37, difference  -3.51 stored levels =  -4.09 full-range levels
+(c) latent-0 swap decode frame   0 against the cover-cropped picture: Y mean  123.88, picture  126.39, difference  -2.51 stored levels =  -2.92 full-range levels
+(c) latent-0 swap decode frame   8 against the cover-cropped picture: Y mean  115.87, picture  126.39, difference -10.52 stored levels = -12.25 full-range levels
+(c) latent-0 swap decode frame  24 against the cover-cropped picture: Y mean   99.87, picture  126.39, difference -26.53 stored levels = -30.89 full-range levels
+(c) latent-0 swap decode frame   0 against the picture as the pipeline prepared it: Y mean  123.88, picture  126.37, difference  -2.48 stored levels =  -2.89 full-range levels
+(c) latent-0 swap decode frame   8 against the picture as the pipeline prepared it: Y mean  115.87, picture  126.37, difference -10.50 stored levels = -12.23 full-range levels
+(c) latent-0 swap decode frame  24 against the picture as the pipeline prepared it: Y mean   99.87, picture  126.37, difference -26.50 stored levels = -30.86 full-range levels
+rc=0
+=== lxr-fl
+arm lxr-fl: LightX2V ref2v v1.0, layout fl, 4 forwards, frames callback NoneType, notes []
+(a) clean rows of the first picture (clean): mean +0.01654, std 1.01966, 1008 rows x 96
+(a) target latent frame 0 less the clean rows: mean difference +0.00098, rms difference 0.05145, cosine 0.99882
+(a) target latent frame 1 less the clean rows (for scale): mean difference +0.05530, rms difference 0.41904, cosine 0.91448
+(a) the first picture's condition rows as handed to the decode, less the clean rows: mean difference -0.00001, rms difference 0.00142, cosine 1.00000
+(b) device decode frame   0 against the cover-cropped picture: Y mean  123.28, picture  126.39, difference  -3.12 stored levels =  -3.63 full-range levels
+(b) device decode frame   8 against the cover-cropped picture: Y mean  113.91, picture  126.39, difference -12.48 stored levels = -14.53 full-range levels
+(b) device decode frame  24 against the cover-cropped picture: Y mean   91.91, picture  126.39, difference -34.48 stored levels = -40.15 full-range levels
+(b) device decode frame 120 against the cover-cropped picture: Y mean   90.96, picture  126.39, difference -35.44 stored levels = -41.26 full-range levels
+(b) device decode frame 242 against the cover-cropped picture: Y mean  123.19, picture  126.39, difference  -3.20 stored levels =  -3.73 full-range levels
+(b) device decode frame   0 against the picture as the pipeline prepared it: Y mean  123.28, picture  126.37, difference  -3.09 stored levels =  -3.60 full-range levels
+(b) device decode frame   8 against the picture as the pipeline prepared it: Y mean  113.91, picture  126.37, difference -12.45 stored levels = -14.50 full-range levels
+(b) device decode frame  24 against the picture as the pipeline prepared it: Y mean   91.91, picture  126.37, difference -34.46 stored levels = -40.12 full-range levels
+(b) device decode frame 120 against the picture as the pipeline prepared it: Y mean   90.96, picture  126.37, difference -35.41 stored levels = -41.24 full-range levels
+(b) device decode frame 242 against the picture as the pipeline prepared it: Y mean  123.19, picture  126.37, difference  -3.18 stored levels =  -3.70 full-range levels
+(c) latent-0 swap decode frame   0 against the cover-cropped picture: Y mean  123.87, picture  126.39, difference  -2.53 stored levels =  -2.94 full-range levels
+(c) latent-0 swap decode frame   8 against the cover-cropped picture: Y mean  113.95, picture  126.39, difference -12.44 stored levels = -14.49 full-range levels
+(c) latent-0 swap decode frame  24 against the cover-cropped picture: Y mean   91.91, picture  126.39, difference -34.48 stored levels = -40.15 full-range levels
+(c) latent-0 swap decode frame   0 against the picture as the pipeline prepared it: Y mean  123.87, picture  126.37, difference  -2.50 stored levels =  -2.91 full-range levels
+(c) latent-0 swap decode frame   8 against the picture as the pipeline prepared it: Y mean  113.95, picture  126.37, difference -12.42 stored levels = -14.46 full-range levels
+(c) latent-0 swap decode frame  24 against the picture as the pipeline prepared it: Y mean   91.91, picture  126.37, difference -34.46 stored levels = -40.12 full-range levels
+rc=0
+=== lxr-rf
+arm lxr-rf: LightX2V ref2v v1.0, layout rf, 4 forwards, frames callback NoneType, notes []
+(a) clean rows of the first picture (clean): mean +0.01654, std 1.01966, 1008 rows x 96
+(a) target latent frame 0 less the clean rows: mean difference -0.00001, rms difference 0.05285, cosine 0.99875
+(a) target latent frame 1 less the clean rows (for scale): mean difference -0.00393, rms difference 0.57273, cosine 0.84007
+(a) the first picture's condition rows as handed to the decode, less the clean rows: mean difference -0.00001, rms difference 0.00142, cosine 1.00000
+(b) device decode frame   0 against the cover-cropped picture: Y mean  122.22, picture  126.39, difference  -4.17 stored levels =  -4.86 full-range levels
+(b) device decode frame   8 against the cover-cropped picture: Y mean  111.86, picture  126.39, difference -14.53 stored levels = -16.92 full-range levels
+(b) device decode frame  24 against the cover-cropped picture: Y mean  114.07, picture  126.39, difference -12.32 stored levels = -14.35 full-range levels
+(b) device decode frame 120 against the cover-cropped picture: Y mean  101.54, picture  126.39, difference -24.86 stored levels = -28.94 full-range levels
+(b) device decode frame 242 against the cover-cropped picture: Y mean   98.58, picture  126.39, difference -27.82 stored levels = -32.39 full-range levels
+(b) device decode frame   0 against the picture as the pipeline prepared it: Y mean  122.22, picture  126.37, difference  -4.15 stored levels =  -4.83 full-range levels
+(b) device decode frame   8 against the picture as the pipeline prepared it: Y mean  111.86, picture  126.37, difference -14.51 stored levels = -16.89 full-range levels
+(b) device decode frame  24 against the picture as the pipeline prepared it: Y mean  114.07, picture  126.37, difference -12.30 stored levels = -14.32 full-range levels
+(b) device decode frame 120 against the picture as the pipeline prepared it: Y mean  101.54, picture  126.37, difference -24.83 stored levels = -28.92 full-range levels
+(b) device decode frame 242 against the picture as the pipeline prepared it: Y mean   98.58, picture  126.37, difference -27.79 stored levels = -32.36 full-range levels
+(c) latent-0 swap decode frame   0 against the cover-cropped picture: Y mean  123.64, picture  126.39, difference  -2.75 stored levels =  -3.21 full-range levels
+(c) latent-0 swap decode frame   8 against the cover-cropped picture: Y mean  111.84, picture  126.39, difference -14.55 stored levels = -16.95 full-range levels
+(c) latent-0 swap decode frame  24 against the cover-cropped picture: Y mean  114.07, picture  126.39, difference -12.32 stored levels = -14.35 full-range levels
+(c) latent-0 swap decode frame   0 against the picture as the pipeline prepared it: Y mean  123.64, picture  126.37, difference  -2.73 stored levels =  -3.18 full-range levels
+(c) latent-0 swap decode frame   8 against the picture as the pipeline prepared it: Y mean  111.84, picture  126.37, difference -14.53 stored levels = -16.92 full-range levels
+(c) latent-0 swap decode frame  24 against the picture as the pipeline prepared it: Y mean  114.07, picture  126.37, difference -12.30 stored levels = -14.32 full-range levels
+rc=0
+=== hfr-rfl
+arm hfr-rfl: HyperFlow 8 step v1.0, layout rfl, 8 forwards, frames callback NoneType, notes []
+(a) clean rows of the first picture (clean): mean +0.01654, std 1.01966, 1008 rows x 96
+(a) target latent frame 0 less the clean rows: mean difference -0.01170, rms difference 0.08098, cosine 0.99719
+(a) target latent frame 1 less the clean rows (for scale): mean difference +0.05104, rms difference 0.41979, cosine 0.91409
+(a) the first picture's condition rows as handed to the decode, less the clean rows: mean difference -0.00001, rms difference 0.00142, cosine 1.00000
+(b) device decode frame   0 against the cover-cropped picture: Y mean  123.10, picture  126.39, difference  -3.30 stored levels =  -3.84 full-range levels
+(b) device decode frame   8 against the cover-cropped picture: Y mean  120.71, picture  126.39, difference  -5.68 stored levels =  -6.61 full-range levels
+(b) device decode frame  24 against the cover-cropped picture: Y mean  119.75, picture  126.39, difference  -6.64 stored levels =  -7.74 full-range levels
+(b) device decode frame 120 against the cover-cropped picture: Y mean  119.24, picture  126.39, difference  -7.15 stored levels =  -8.33 full-range levels
+(b) device decode frame 242 against the cover-cropped picture: Y mean  122.53, picture  126.39, difference  -3.87 stored levels =  -4.50 full-range levels
+(b) device decode frame   0 against the picture as the pipeline prepared it: Y mean  123.10, picture  126.37, difference  -3.27 stored levels =  -3.81 full-range levels
+(b) device decode frame   8 against the picture as the pipeline prepared it: Y mean  120.71, picture  126.37, difference  -5.66 stored levels =  -6.58 full-range levels
+(b) device decode frame  24 against the picture as the pipeline prepared it: Y mean  119.75, picture  126.37, difference  -6.62 stored levels =  -7.71 full-range levels
+(b) device decode frame 120 against the picture as the pipeline prepared it: Y mean  119.24, picture  126.37, difference  -7.13 stored levels =  -8.30 full-range levels
+(b) device decode frame 242 against the picture as the pipeline prepared it: Y mean  122.53, picture  126.37, difference  -3.84 stored levels =  -4.47 full-range levels
+(c) latent-0 swap decode frame   0 against the cover-cropped picture: Y mean  124.06, picture  126.39, difference  -2.33 stored levels =  -2.71 full-range levels
+(c) latent-0 swap decode frame   8 against the cover-cropped picture: Y mean  120.85, picture  126.39, difference  -5.54 stored levels =  -6.45 full-range levels
+(c) latent-0 swap decode frame  24 against the cover-cropped picture: Y mean  119.75, picture  126.39, difference  -6.64 stored levels =  -7.74 full-range levels
+(c) latent-0 swap decode frame   0 against the picture as the pipeline prepared it: Y mean  124.06, picture  126.37, difference  -2.30 stored levels =  -2.68 full-range levels
+(c) latent-0 swap decode frame   8 against the picture as the pipeline prepared it: Y mean  120.85, picture  126.37, difference  -5.51 stored levels =  -6.42 full-range levels
+(c) latent-0 swap decode frame  24 against the picture as the pipeline prepared it: Y mean  119.75, picture  126.37, difference  -6.62 stored levels =  -7.71 full-range levels
+rc=0
+=== hfr-fl
+arm hfr-fl: HyperFlow 8 step v1.0, layout fl, 8 forwards, frames callback NoneType, notes []
+(a) clean rows of the first picture (clean): mean +0.01654, std 1.01966, 1008 rows x 96
+(a) target latent frame 0 less the clean rows: mean difference -0.00045, rms difference 0.06459, cosine 0.99863
+(a) target latent frame 1 less the clean rows (for scale): mean difference +0.06220, rms difference 0.42143, cosine 0.91385
+(a) the first picture's condition rows as handed to the decode, less the clean rows: mean difference -0.00001, rms difference 0.00142, cosine 1.00000
+(b) device decode frame   0 against the cover-cropped picture: Y mean  123.77, picture  126.39, difference  -2.62 stored levels =  -3.05 full-range levels
+(b) device decode frame   8 against the cover-cropped picture: Y mean  121.39, picture  126.39, difference  -5.00 stored levels =  -5.82 full-range levels
+(b) device decode frame  24 against the cover-cropped picture: Y mean  120.82, picture  126.39, difference  -5.57 stored levels =  -6.49 full-range levels
+(b) device decode frame 120 against the cover-cropped picture: Y mean  119.52, picture  126.39, difference  -6.87 stored levels =  -8.00 full-range levels
+(b) device decode frame 242 against the cover-cropped picture: Y mean  122.92, picture  126.39, difference  -3.48 stored levels =  -4.05 full-range levels
+(b) device decode frame   0 against the picture as the pipeline prepared it: Y mean  123.77, picture  126.37, difference  -2.60 stored levels =  -3.03 full-range levels
+(b) device decode frame   8 against the picture as the pipeline prepared it: Y mean  121.39, picture  126.37, difference  -4.97 stored levels =  -5.79 full-range levels
+(b) device decode frame  24 against the picture as the pipeline prepared it: Y mean  120.82, picture  126.37, difference  -5.55 stored levels =  -6.46 full-range levels
+(b) device decode frame 120 against the picture as the pipeline prepared it: Y mean  119.52, picture  126.37, difference  -6.85 stored levels =  -7.97 full-range levels
+(b) device decode frame 242 against the picture as the pipeline prepared it: Y mean  122.92, picture  126.37, difference  -3.45 stored levels =  -4.02 full-range levels
+(c) latent-0 swap decode frame   0 against the cover-cropped picture: Y mean  124.10, picture  126.39, difference  -2.29 stored levels =  -2.67 full-range levels
+(c) latent-0 swap decode frame   8 against the cover-cropped picture: Y mean  121.45, picture  126.39, difference  -4.94 stored levels =  -5.75 full-range levels
+(c) latent-0 swap decode frame  24 against the cover-cropped picture: Y mean  120.82, picture  126.39, difference  -5.57 stored levels =  -6.49 full-range levels
+(c) latent-0 swap decode frame   0 against the picture as the pipeline prepared it: Y mean  124.10, picture  126.37, difference  -2.27 stored levels =  -2.64 full-range levels
+(c) latent-0 swap decode frame   8 against the picture as the pipeline prepared it: Y mean  121.45, picture  126.37, difference  -4.92 stored levels =  -5.72 full-range levels
+(c) latent-0 swap decode frame  24 against the picture as the pipeline prepared it: Y mean  120.82, picture  126.37, difference  -5.55 stored levels =  -6.46 full-range levels
+rc=0

@@ -94,3 +94,52 @@ where a faithful copy would itself read -1.9 to -1.2). What differs between thei
    size in pixels), device decode, export. From records: device decode against the authors' -0.20, VAE round trip -0.85.
 5. Second note to sulphur with the stage; hand off `done`. If the loss is in the model's latents: `continue:` follow-up for a
    CPU reference render of the authors' code with references + an anchored first frame (none on record).
+
+## Step 2 results (2026-12-08 14:55 EST; device part done, CPU reads)
+
+Job rows (blx04 broker, tree bb3645e89ac9, base H3, ex4, seed 44, 10 s 243 frames, 1344x768, same noise in a job):
+- job 184 (j1, ended 13:22 EST, rc 0): LightX2V fl2v v1.3, arms lx-fl (first + last) and lx-f (first only)
+- job 194 (j2, ended 13:57 EST, rc 0): LightX2V ref2v v1.0, arms lxr-rfl (sheet + first + last), lxr-fl, lxr-rf
+- job 203 (j3, ended 14:42 EST, rc 0): HyperFlow 8 step v1.0 on transformer_ref, arms hfr-rfl, hfr-fl
+No job failed. All 3 jobs of the spec's limit are used.
+
+Frame 0 per arm, full-range grey levels under the TV-range copy of the picture (rows: ROWS-step2.txt from read1524.py,
+ROWS-export.txt from export1524.sh + fit1524.py, host rows from host1524.py):
+
+| arm | exported clip, all pixels | raw device frame (T) | device frame with the anchor's exact latent at 0 (S) | the model's latent 0 (T - S) | export (clip - T) |
+|---|---|---|---|---|---|
+| lx-fl   | -1.45 | -1.40 | -1.13 | -0.27 | -0.05 |
+| lx-f    | -1.85 | -1.80 | -1.18 | -0.62 | -0.05 |
+| lxr-rfl | -4.01 | -3.94 | -2.92 | -1.02 | -0.07 |
+| lxr-fl  | -3.69 | -3.63 | -2.94 | -0.69 | -0.06 |
+| lxr-rf  | -4.92 | -4.86 | -3.21 | -1.65 | -0.06 |
+| hfr-rfl | -3.94 | -3.84 | -2.71 | -1.13 | -0.10 |
+| hfr-fl  | -3.05 (raw) / -3.14 | -3.05 | -2.67 | -0.38 | -0.09 |
+(The raw read leaves out a 16 px border, the clip read does not: export is 0.1 or less either way.)
+
+Anchor encode: the first picture's condition rows handed to the decode equal its clean encoded rows (rms 0.0014, cosine
+1.00000) in every arm: no loss there. Latent 0 after the last forward against those rows: mean -0.012 to +0.001, rms 0.05
+to 0.09 of 1.02, cosine 0.996 to 0.999 (latent 1: 0.84 to 0.92). So the model holds latent 0 close to the anchor.
+
+Sulphur's read on our exported clips (rgb fit, mean): lxr-rfl 0.994 P - 4.4, -5.20 (their LightX2V rfl2v 0.993 P - 5.9,
+-6.75); lxr-rf 0.993 P - 5.2, -6.10 (their rf2v 1.000 P - 6.8, -6.83); hfr-rfl 1.018 P - 7.4, -5.14 (their HyperFlow rfl2v
+1.025 P - 9.2, -6.02); lx-fl 1.014 P - 4.5, -2.67; lx-f 1.012 P - 4.6, -3.07; lxr-fl 0.992 P - 3.9, -4.89; hfr-fl 1.020 P -
+6.8, -4.32. Last frame against last.jpg (tv, all pixels): lx-fl -0.89, lxr-rfl -3.18, lxr-fl -2.75, hfr-rfl -3.65, hfr-fl
+-3.18. So our tree reproduces their offset to within 0.7 to 1.5 levels with references and reads only -1.4 to -1.8
+without the references transformer.
+
+The first frames (ramp rows of host1524.py, device frames 0-12 under the picture): on the fl2va path frame 0 is the low
+point (-1.40, then -0.9, -0.8, -0.8, -0.4, 0.0 from frame 5); on the ref2va path frame 0 is the high point and the clip
+falls from there: lxr-fl -3.6, -4.6, -5.7, -6.8, -7.9, -10.5 ... -21.9 at frame 12; lxr-rf -4.9, -5.0, -13.6, -16.0, -16.9
+flat; hfr-rfl -3.8, -5.6, -6.2, -6.5 then flat at -6.6; hfr-fl -3.1, -4.3, -5.0, -5.7 then flat at -5.8. The swap changes
+frame 0 by 0.3 to 1.65 and frames 5 on by 0.1 or less.
+
+Why S is -2.7 to -3.2 on the ref2va path and -1.1 on the fl2va path (the same picture, the exact anchor latent at 0):
+- not the picture preparation: the two paths prepare the picture with different resampling (35% of pixels differ, largest
+  79) but the mean differs by 0.03; their clean rows differ by rms 0.074 (cosine 0.9974), mean -0.0002;
+- on record (task 1472's answer-final.txt, the authors' decode on CPU): frame 0 of the decode also carries the latents
+  that follow (there the first latent carried 3.30 and latents 1-6 carried 1.78 of 5.08). S falls with the darkness of
+  the frames that follow: f8 -0.1 -> S -1.13, -0.75 -> -1.18, -5.8 -> -2.67, -6.6 -> -2.71, -12.3 -> -2.92, -14.5 ->
+  -2.94, -16.9 -> -3.21.
+- host1524.py checks it with the authors' VAE on CPU on our own latents (y:lxr-fl, hold:lxr-fl, y:lx-fl, m:lxr-fl);
+  rows below once it has run.
