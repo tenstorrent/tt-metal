@@ -236,3 +236,13 @@ Next steps, in order: plan check (box, changes, health) -> device-lint + killsca
 -> compare -> HyperFlow job -> `ttp slop`, `ttp checks --target origin/ltx-rt`, opus ponytail lane ->
 `SKIP=check-models-do-not-import-tests ttp push --detach` from `worktrees/t1482-land` (GitHub ssh from blx04 was
 refused: then waiting on a `git ls-remote` probe) -> `landed:` note, reply to sulphur's note e60ec25e985b0916.
+
+## Cell fast-landing: state at 00:42 PST 12-08 (run 5517, after the 7th compaction)
+
+- Landing commit fa1194d1e2ca on `ttp/t1482-land` (worktree `tt-project/worktrees/t1482-land`), base origin/ltx-rt 9ef37adb150f. Tests: head 362 passed; on the base 7 of its new tests fail. Ponytail lane (opus subagent): pass, two optional notes not applied. `ttp checks --target origin/ltx-rt --detach` started in the land worktree; result: `ttp checks --result tt-project/state/runs/5517`.
+- blx04 job 010 (chain jl, label v1tl) FAILED after 90 s, exit 6, no clip rendered. First error: `KeyError: 'v1tl'` at the driver's `assert weights == getattr(policy, FILES[MODEL]), weights`: my driver's label map had no entry for the new label. Fixed in commit 4091f610860c (`"v1tl": "v1t"`). Tail saved: run folder 5517 `job010-tail.txt`.
+- Next: rerun as chain `jm` (a new name: `jl.state` records job 010 as ended):
+  `ttp detach jm --idle-ok "waits on the blx04 broker" -- env T1482_NEWG="..." bash tt-project/t1482/chain1482.sh jm v1tl "$PLAN" "$OPT" 1`
+  PLAN `ex4fl-10-f3r1-2e-s44,ex4fl-10-f3r1-eo-s44,ex4s-10-f8-2p-s44,ex2fl-10-f3r1-2e-s44,ex4fl-10-f3r1-2e-s42,ex4fl-10-f3r1-2e-s43`
+  OPT `ex4fl-10-f3r1-eo-s42,ex4fl-10-f3r1-eo-s43,ex2fl-10-f3r1-eo-s44`
+- Then: compare v1tl records with the twins (ec: s44 crc 37690938, s42 b89af33f, s43 5a959ca7, pan 01a88071; 2e: s44 f71cb1e3, pan 333612f4; 2p s44 ba839d36), the HyperFlow job on the head (twin crc 9c321789), the checks result, `ttp push --detach` from the land worktree, the `landed:` note and the reply to sulphur's note e60ec25e985b0916.
