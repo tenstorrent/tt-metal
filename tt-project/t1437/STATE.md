@@ -1,4 +1,4 @@
-# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 21:50 PST 12-07, run 5471 (read the last section first). Times PST.
+# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 05:40 PST 12-08, run 5608: TASK FINISHED (read the last section first). Times PST.
 
 ## Rule (both written before any clip existed; noted by run 5201)
 - RULE.txt sha256 f91b1dce96c6241b44d0cc767fa34bdbb5758456bdd7836cef4968a594b8ebc5
@@ -10,7 +10,7 @@ Sampler: EULER on all three (reference `--one-pass 8 --sampler euler`; device tw
 Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v1 and streams. No arm is named
 'as served' without its sampler.
 
-## Reference render, cell ref-s44: forward 8 of 8 restarted 19:21; NOT READABLE since 20:13 (no route to the box), see Run 5462
+## Reference render, cell ref-s44: DONE 21:09 PST 12-07, measured 05:24 PST 12-08, box folder removed (see Run 5608); the lines below are the history
 - Box yyz2-d26u02 (machine change 7800), folder /home/smarton/fasth3-ref1437, authors' code (ComfyUI), float32,
   26 threads on cores 6-31, start noise of the device twins (291b63a011ae4d3c / 52374fc7a3026b0c), one forward a piece.
 - Started 06:50. Forwards 1-3 kept (4,165.6 / 4,167.6 / 4,215.1 s; pieces 4,216 / 4,181 / 4,227 s), forward 3 ended 10:21.
@@ -89,7 +89,7 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   clip to data/t1437/ref/mystic-s44/, runs post1437.sh and writes state/FINAL; state/WAKE on FAILED, YIELD, a gone
   driver or no ssh for 90 minutes.
 
-## Left
+## Left: NOTHING (finished by run 5608; the list below is history)
 1. When FINAL is there: read the crops and diff videos of the three clips by eye, then the rows (pair.json too),
    post `ROWS mystic-ref` with the verdict by RULE.txt (L1, L2; L3 a row only) naming hardware, seed, frames, size
    and what is not known; reconcile forwards x seconds + decode; the model-card lines (CARD.txt).
@@ -163,3 +163,29 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   a reboot of blx04, no model run); probe1437.sh WRUN=5471. Its 24 h cap now counts from 21:45 PST; the 14 h no-route
   WAKE still counts from state/route.down (20:13 PST).
 - Left: unchanged (section Left).
+
+## Run 5608 (deep wake, 05:25-05:45 PST 12-08): rows and verdict posted, box cleaned, task finished
+- Why woken: the watcher wrote FINAL at 05:24 PST (route to the box back; reference clip copied, post1437.sh ran:
+  "clips ref-s44 dev-S-s44 dev-O-s44; failures 0"). Table: /home/smarton/fasth3/private/mystic-ref/ROWS.txt.
+- Reference: forward 8 ended 20:37 PST 12-07, decode 1,870 s, render ended on its own 21:09 PST; 8 forwards 34,290 s
+  (4,286 s each). The host was not cycled (uptime 6 days 9:41 at 05:28 PST 12-08).
+- Read by eye (views in /home/smarton/fasth3/data/t1437/look: eyes-f*.png, quill-f*.png, md-sign.png, md-leaves.png,
+  d86.png, f86.png; the 4x crops and diff videos under private/mystic-ref): the crops agree with the rows. Device S has
+  softer eyelid lines and slightly smeared quills at frames 8, 24, 96; device O looks like the reference. The mean
+  frame-difference windows are brightest on S at the sign text and leaf outlines. Frame 86 (largest whole-frame change
+  in all three) is a motion beat the reference has too. No darkening after frame 0, kept_min 0.86 in all three.
+- Verdict by RULE.txt, posted as notes ROWS mystic-ref 1/3-3/3: device S (as served) is NOT as crisp and steady as
+  the float32 reference. L1: eyes 94.1 %, quills 94.8 % of the reference (pass at 97 %): MISS. L2: sign text +20.5 %,
+  leaves +28.0 % (miss above +3 %): MISS. Device O: 100.4 % / 100.3 % (all of the crispness back) and +15.4 % / +16.0 %
+  (a quarter to under a half of the extra flicker; still a miss by the rule). L3 a row only. Cost of O at 4 s: 0.71 s
+  against 0.60 s a steady forward. Not known: other seeds, 10 s, other sizes, which of the three settings carries it.
+- Box: the leftover guard 3837227 stopped by its process group, /mnt/raid/smarton/fasth3-ref1437, its .move.log and
+  the symlink /home/smarton/fasth3-ref1437 removed and checked gone; machine change 7800 closed. Before that the
+  render's state was copied to /home/smarton/fasth3/data/t1437/ref/mystic-s44 (558 MB: 107 lossless frames, per-forward
+  latents p2-fwd-*.npy, x0 and x-in files, noise, run.log; the .pt files left out) and box-logs/ (208 K). That folder
+  is under machine change 7807 on blx04, which ends 06:56 PST 12-10: copy what a later task needs before then.
+- tt-buddy: notes 13bc4682d09b5368 (the question: how a long host-CPU job is made known to its broker), then
+  ae3323a8dc7200c9 and a6ad47533113e40b, which correct facts of the first that this run wrote from memory (start 06:50
+  PST; not in Quad's file; the fabric check caused the stops of 15:00 and 19:12 PST, our own scoring the one of 17:50).
+- Obligation o569: receipt filed. No device job, no notify, no tree change in this run. The old-Eros note to sulphur
+  was not sent (old Eros is dropped, user msg 3805).
