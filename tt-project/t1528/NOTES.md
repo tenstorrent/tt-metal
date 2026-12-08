@@ -1,4 +1,4 @@
-# Task 1528: picture-row device lane on yyz2-d26u02 through tt-buddy's broker (state at 13:10 EST 12-08, run 5748)
+# Task 1528: picture-row device lane on yyz2-d26u02 through tt-buddy's broker (state at 13:20 EST 12-08, run 5757: lane ready)
 
 ## Where it stands
 - Step 1 (owners' word): DONE, BOTH YES (read 12:50 EST 12-08).
@@ -25,7 +25,7 @@
   chain1528.sh. Differences: names, yyz2-d26u02 only, the job's host CPUs 0,3,32,35,42-47 (task 1467's list
   0,3-5,32,35-47 overlaps the push checks' 4,5,36-41), fetch on CPUs 42-45, EST in the start note. Never edit
   tt-project/t1467 (task 1486's files).
-- Step 4 (proof clip): RUNNING, job 2 of the same clip.
+- Step 4 (proof clip): DONE, TWIN same (run 5757 read it at 13:14 EST).
   - Job 1: tag fl1t1254, broker job id 019 (broker log /var/log/tt-device-broker/2026-12-08_175404_019.log), queued
     12:54 EST, budget 570 s, script tasks/t1467/flash.sh (label bdev1, plan wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44).
     It was stopped at 335 s by OUR OWN gate, not by the box (rc 7; broker: completed, exit 0, 337.3 s; after it chips
@@ -47,29 +47,18 @@
     free, list holder = our job 19), occupancy free, `holders: none`, chips 33, load 48.9. The chain sends the same
     clip again while a job ends rc 7 (cold caches), at most 5 jobs in all (4 more after job 1), none started after
     13:55 EST, then fetches the record and prints the TWIN line.
-- Step 5 (lane line, FIRST note): NOT DONE; it waits on the proof clip.
+  - Result: job 2 (fl2t1005, broker id 020, log /var/log/tt-device-broker/2026-12-08_180542_020.log) ran 13:05-13:12
+    EST, own script rc 0, broker: completed, exit 0; box after: chips 33, still open 0. fetch.log: noise, latent and
+    frames sha256 equal blx04's (latent 159226131eb4ea20, frames 29748527ff2509df...896d0f28; twin: task 1474, blx04
+    job 756). Chain state: `done after 2 jobs: TWIN same`. End check 13:15 EST: occupancy free, `holders: none`,
+    chips 33, lock free, chain pid gone.
+- Step 5 (lane line, FIRST note): DONE in run 5757. The lane's usage note is tt-project/t1528/LANE.md (submit, the
+  owners' conditions, limits, what equals blx04, staged and not staged, ledger and end).
 
 ## Exact next steps
-1. Wait: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/5748/chain1528.rc`. Then read
-   `cat /home/smarton/fasth3/data/t1528/chain/state` (one line) and `tail /home/smarton/fasth3/data/t1528/chain/chain.log`.
-   - `done after N jobs: TWIN same ...`: the lane is ready (fetch.log has the per-field lines; blx04 twin: task 1474
-     job 756, latent_sha256 159226131eb4ea20, frames_sha256 29748527ff2509df...).
-   - `done ...: TWIN differs: <fields>`: report it with its numbers (`... fetchflash1528.sh bdev1 ex4s-n243-f6-e-s44
-     /home/smarton/fasth3/data/t1528/chain pick` under `ttp lock --shared yyz2-d26u02` fetches frames 0, 8, 24, 120,
-     240 for `cmp1452.py rows`). Never waved through. No other clip.
-   - `cap`/`max`: the clip is not done after the allowed jobs; say how far it got (the <tag>.log files), lane not
-     proven; the decision to send more is the next run's (the caches fill, so more jobs get further). To send more:
-     the same detach line as in chain1528.sh's header with a new CHAIN1528_LAST (n is kept in the chain folder; raise
-     CHAIN1528_MAX above n), outside minutes ending 7, 8, 9.
-   - `gate`/`occupancy`/`holders`: an owner's row or the box said no: lane 'not free' for now, with what was read.
-   - `failed ...`: quote the job log's last 20 lines and first error line, send tt-buddy the job id
-     (`ttp note --to tt-buddy`), reset nothing, start nothing more.
-2. Hand-off: lane line, ledger entries (#8128, #8233, #8236), owners' answers, lane end (the owners named no end date;
-   the ledger entries end 12-21), which clips equal blx04's and how a task submits (coordinator update of 13:02 EST);
-   then `ttp note "FIRST: lane yyz2-d26u02: ready|not free; <one line>"`. result.json: `no_push`, cells owners-word,
-   staging, match-clip, lane-line (only the finished ones).
+None for this task. A task that sends a job there reads LANE.md. Ledger entries #8128, #8233, #8236 end 12-21.
 
-## Lane line (draft; true only after the proof clip matches)
+## Lane line (as drafted before the proof; LANE.md is the current text)
 Submit from a worker run on blx04: `bash tt-project/t1528/start1528.sh own TAG 570 <folder>/<script>` (script staged
 under /mnt/raid/smarton/fasth3-dev1452/tasks/ on the box; TAG a-z0-9, new per job; budget 150..570 s, never 1200;
 result 7 = send again with a new tag). It checks both owners' files, the occupancy and the live holders before the
