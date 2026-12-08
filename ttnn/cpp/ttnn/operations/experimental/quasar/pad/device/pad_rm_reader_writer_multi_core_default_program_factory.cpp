@@ -77,9 +77,8 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     const auto& input_padded_shape = a.padded_shape();
     const uint32_t input_channel_stride = input_padded_shape[2];
     const uint32_t input_batch_stride = input_padded_shape[1] * input_channel_stride;
-    const uint32_t input_page_size = a.mesh_buffer().page_size();
-    const uint32_t input_pages_per_row =
-        tt::div_up(a.tensor_spec().physical_shape().width() * a.element_size(), input_page_size);
+    const uint32_t input_page_size = a.tensor_spec().compute_page_size_bytes();
+    const uint32_t input_pages_per_row = tt::div_up(input_padded_shape[-1] * a.element_size(), input_page_size);
 
     // Output page-based addressing
     uint32_t num_output_pages_in_row = 1;

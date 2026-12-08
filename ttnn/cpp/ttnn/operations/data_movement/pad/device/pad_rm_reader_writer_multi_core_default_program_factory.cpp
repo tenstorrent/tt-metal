@@ -66,8 +66,13 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     const auto& input_padded_shape = a.padded_shape();
     const uint32_t input_channel_stride = input_padded_shape[2];
     const uint32_t input_batch_stride = input_padded_shape[1] * input_channel_stride;
-    const bool input_row_spans_pages =
-        a.is_sharded() && a.tensor_spec().physical_shape().width() * a.element_size() > a.mesh_buffer().page_size();
+    // Row-major shards contribute one page per row, independent of the byte alignment of a page.
+    bool input_row_spans_pages = false;
+    if (a.is_sharded()) {
+        const uint32_t input_shard_width =
+            a.shard_spec().has_value() ? a.shard_spec().value().shape[1] : a.nd_shard_spec().value().shard_shape[-1];
+        input_row_spans_pages = input_padded_shape[-1] > input_shard_width;
+    }
 
     // Output page-based addressing
     uint32_t num_output_pages_in_row = 1;

@@ -144,10 +144,16 @@ def test_pad_rm_subcoregrids(device, shape, padding, torch_padding, sub_core_gri
     assert_equal(torch_output_tensor, output_tensor)
 
 
-def test_pad_rm_subcoregrids_padded_input_height(device):
-    logical_shape = (1, 2, 2, 32)
-    padded_shape = (1, 2, 4, 32)
-    torch_input = torch.arange(256).reshape(padded_shape).bfloat16()
+@pytest.mark.parametrize(
+    "logical_shape, padded_shape, padding",
+    [
+        pytest.param((1, 2, 2, 32), (1, 2, 4, 32), ((0, 0), (0, 0), (0, 1), (0, 0)), id="height"),
+        pytest.param((2, 2, 2, 32), (2, 3, 4, 32), ((0, 0), (0, 0), (0, 1), (0, 0)), id="batch_stride"),
+        pytest.param((1, 2, 2, 32), (1, 2, 4, 32), ((0, 0), (1, 0), (1, 1), (0, 0)), id="front_padding"),
+    ],
+)
+def test_pad_rm_subcoregrids_padded_input(device, logical_shape, padded_shape, padding):
+    torch_input = (torch.arange(torch.Size(padded_shape).numel()) % 251).reshape(padded_shape).bfloat16()
     input_tensor = ttnn.from_torch(
         torch_input,
         layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -159,16 +165,17 @@ def test_pad_rm_subcoregrids_padded_input_height(device):
     assert tuple(input_tensor.shape) == logical_shape
     assert tuple(input_tensor.padded_shape) == padded_shape
 
-    # The second core starts at channel 1, whose first input row is page 4.
     sub_core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))])
     output_tensor = ttnn.pad(
         input_tensor,
-        padding=((0, 0), (0, 0), (0, 1), (0, 0)),
+        padding=padding,
         value=0,
         use_multicore=True,
         sub_core_grids=sub_core_grid,
     )
-    expected = torch.nn.functional.pad(torch_input[:, :, : logical_shape[2], :], (0, 0, 0, 1))
+    logical_input = torch_input[tuple(slice(0, size) for size in logical_shape)]
+    torch_padding = tuple(amount for dim_padding in reversed(padding) for amount in dim_padding)
+    expected = torch.nn.functional.pad(logical_input, torch_padding)
     assert_equal(expected, ttnn.to_torch(output_tensor))
 
 
