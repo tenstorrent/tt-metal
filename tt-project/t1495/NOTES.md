@@ -217,7 +217,7 @@ What happened
 
 Launch line (arm W)
   tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" \
-    --results '/home/smarton/fasth3/data/t1495/W/state/p*-fwd-*.npy' go1495we -- \
+    --results '../data/t1495/W/state/p*-fwd-*.npy' go1495we -- \
     env FIND_S=43200 bash /home/smarton/fasth3/tt-metal/tt-project/t1495/bean/loop1495.sh W
 
 Wait probe: bash tt-project/t1495/bean/wake1495.sh (exit 1 while it waits). Next step by marker under
@@ -228,3 +228,7 @@ the tail of W/go.log (8 = stalled: say so to the coordinator; 7 = no box in FIND
 Open risk, told to the coordinator: with an at-once stop whenever Quad's row turns busy, a forward (about 75 min
 in pass 1, 4-5 h in pass 2) only finishes in a gap of that length between Quad's runs on the box. Ways out: a save
 inside a forward (driver change), or yyz2-d26u02 after task 1469's render with its pause logic.
+(run from the project root; the results glob must be relative. Launched so at 06:11 PST 12-08 as go1495we, pid 2598238,
+log and rc in tt-project/state/runs/5620/. A later launch takes a new name.)
+Sent in run 5620: the `update:` acks of the 05:50 and 06:07 PST orders, the state note of 06:15 PST (no host free, the
+risk above), obligation progress o569. Not yet sent: the interim rows, the final rows, the obligation receipt.
