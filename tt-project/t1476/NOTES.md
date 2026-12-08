@@ -146,10 +146,16 @@ No other project's run is preempted or stopped.
 
 ## Run 5472 (21:45 PST 12-07, after blx04's reboot at 21:36 PST)
 - stage1476b died with the reboot; it was not started again (coordinator's update: no detached job that only waits).
-- The wait is now model-free: retry_when is the probe below (forward 127.0.0.1:2254 listens and one ssh `true`
-  works), on_pass_cmd is `tt-project/t1476/stage-when-up.sh yyz2-d26u02 once`: one stage try, cut at 540 s (the
-  daemon gives an on_pass_cmd 600 s, waiting.on_pass_timeout_s), last lines on stdout, one `ttp note`, no hand-off
-  written, so the task wakes at standard tier with the output tail either way.
+- The wait is now model-free, in stages (hand-off of run 5476; the daemon refused run 5472's on_pass_cmd because
+  it wrote no hand-off and no `then` stage followed):
+  1. retry_when: the probe below (forward 127.0.0.1:2254 listens and one ssh `true` works); on_pass_cmd:
+     `tt-project/t1476/stage-when-up.sh yyz2-d26u02 once <marker>`: one stage try, cut at 540 s (the daemon gives
+     an on_pass_cmd 600 s, waiting.on_pass_timeout_s), the try's exit code in the marker, its output in the log
+     beside it, one `ttp note`. Exit 0 when staged or cut, else the try's code (the task wakes with the tail).
+  2. then: the same probe and the same command (a second 540 s for a cut copy; a no-op once the marker reads 0).
+  3. then: `test -s <marker>`: passes at once, the task wakes at standard tier for steps 4 and 5.
+  marker: tt-project/state/runs/5476/stage1476-once.rc (0 = STAGE_OK, 124 = still cut after two tries);
+  log: tt-project/state/runs/5476/stage1476-once.log
   probe: ss -ltn | grep -Eq '127\.0\.0\.1:2254 ' && timeout 25 tt-project/harness/bin/ssh -o BatchMode=yes
          -o ConnectTimeout=10 yyz2-d26u02 true </dev/null 2>/dev/null
 - At 21:45 PST no yyz2 forward listens on blx04 (ss: none of 2252-2254): the Mac bridge has not come back after
@@ -160,7 +166,8 @@ No other project's run is preempted or stopped.
   one ttproject push). So the reboot did not free the gate. Nothing granted or changed.
 
 ### Next (on the wake after the on_pass_cmd)
-1. Read the output tail: STAGE_OK -> post its du line. rc 124: the try was cut at 540 s; start the rest as
+1. `tail -c 2000 tt-project/state/runs/5476/stage1476-once.log` and the marker: STAGE_OK -> post its du line.
+   Marker 124: both tries were cut at 540 s; start the rest as
    `ttp detach stage1476c --idle-ok "copies to the spill host" -- tt-project/t1476/stage-when-up.sh yyz2-d26u02`.
    rc 75: STAGE_GUARD (a serving worker or a hold on the box): wait on the same probe.
 2. Then steps 4 and 5 as listed above (spill probe, one real checks run of t1463-land's newest head, config keys).
