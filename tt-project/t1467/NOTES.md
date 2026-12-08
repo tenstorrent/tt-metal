@@ -1,4 +1,4 @@
-# Task 1467: Beanfield device lane through tt-buddy's broker (state at 05:48 PST 12-08, run 5610)
+# Task 1467: Beanfield device lane through tt-buddy's broker (state at 05:53 PST 12-08, run 5610)
 
 ## Where it stands
 - Step 1 (release): DONE 17:34:46 PST 12-07. Our direct claim on yyz2-d35u08 was handed back (reply note
@@ -34,6 +34,18 @@
 - Known gap: `job1467.sh holders` printed `holders: none` at 05:42 PST while job 025 of ours ran (it had not opened
   the chips yet). What keeps two jobs of ours apart is the exclusive `ttp lock BOX` held by run1467.sh until the
   job's rc is read; with the parse fixed that holds again.
+
+## Results so far (12-08, PST)
+- First job through tt-buddy's broker on yyz2-d35u08: Flash, tag fl1t0541, broker job 025, on the chips 05:41:46,
+  DONE 05:46:35, rc 0, broker Runtime 294.1 s, chips 33 before and after, none left open.
+- `ROWS lane beanfield broker` posted in 2 parts at 05:50 (rows-1.txt, rows-2.txt, markers *.sent, rows-posted).
+- Flash twin: SAME. The box clip (record chain/bdev1-ex4s-n243-f6-e-s44.json, tree ddc859a8060c, seed 44, 6
+  forwards, 243 frames 1344x768) has latent_sha256 159226131eb4ea20 and frames_sha256 29748527ff2509df..., equal to
+  blx04's clips of the same token from task 1474 (flashd1, job 756, port head 5335e68f5e7e, the parent line of
+  ddc859a8060c) and task 1463 (mhost1). The chain's own TWIN line says `differs` because its default twin was task
+  1463's mdevb1 (older head 10155687b2b4, another mix arm): that is code, not the box. Lines: chain/twin-flash.txt.
+- Broker job 026 (clip e1t0542, queued by mistake at 05:42): cancel file written 05:45; its end still to be read.
+- ErosMax twin (spec step 3): clip job e1t0550 = broker job 027, queued 05:50:25 (position 0), budget 570 s.
 
 ## Exact next step (the wake after the driver ended)
 1. `cat /home/smarton/fasth3/data/t1467/chain/lane-state; tail -n 30 .../lane.log | cut -c1-300`.
