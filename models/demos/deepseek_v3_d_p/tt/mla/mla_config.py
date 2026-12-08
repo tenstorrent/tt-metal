@@ -872,4 +872,4 @@ def get_indexer_key_chunk(index_n_heads: int) -> int:
 
 def get_indexer_q_chunk(index_n_heads: int, q_chunk: int) -> int:
     """``q_chunk`` capped at the largest indexer_score q_chunk_size that fits L1 at this head count."""
-    return min(q_chunk, DSA_INDEXER_CONFIG[index_n_heads].get("max_q_chunk_size", q_chunk))
+    return min(q_chunk, DSA_INDEXER_CONFIG.get(index_n_heads, {}).get("max_q_chunk_size", q_chunk))

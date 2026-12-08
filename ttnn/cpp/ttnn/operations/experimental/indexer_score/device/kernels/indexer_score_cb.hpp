@@ -30,8 +30,7 @@ enum CbArg : uint32_t {
     num_cb_args
 };
 
-// Per-direction multicast role, written by the factory into the reader's runtime args. Single-sourced
-// here so host and device can't drift on the encoding.
+// Per-direction multicast role; the reader derives it from its core's place in the multicast rectangle.
 enum McastRole : uint32_t {
     mcast_role_none = 0,      // no multicast: plain per-core DRAM read
     mcast_role_sender = 1,    // reads DRAM, then multicasts the block to the rect

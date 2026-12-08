@@ -18,7 +18,7 @@ void bind_indexer_score(nb::module_& mod) {
             nb::init<std::size_t, std::size_t>(),
             nb::kw_only(),
             nb::arg("q_chunk_size") = 32,
-            nb::arg("k_chunk_size") = 32)
+            nb::arg("k_chunk_size") = 256)
         .def_rw("q_chunk_size", &IndexerScoreProgramConfig::q_chunk_size)
         .def_rw("k_chunk_size", &IndexerScoreProgramConfig::k_chunk_size);
 
@@ -50,7 +50,7 @@ void bind_indexer_score(nb::module_& mod) {
                 chunk_start_idx geometry remain token units.
             program_config: work-unit knobs (q_chunk_size, k_chunk_size;
                 elements, tile-aligned). All heads stay resident in L1. Larger
-                k_chunk_size (up to 256) runs fewer, wider matmul passes.
+                k_chunk_size (default 256, capped at T) runs fewer, wider matmul passes.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
                 are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must

@@ -23,7 +23,7 @@ namespace ttnn::operations::experimental::indexer_score {
 // One unit = q_chunk rows x k_chunk keys, all heads resident.
 struct IndexerScoreProgramConfig {
     std::size_t q_chunk_size = 32;
-    std::size_t k_chunk_size = 32;
+    std::size_t k_chunk_size = 256;  // capped at T
 };
 
 // Shared type (sp, chunk_local) with sparse_sdpa / sparse_sdpa_msa — see block_cyclic_layout.hpp; the

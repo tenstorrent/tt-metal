@@ -52,9 +52,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // arg, so the binary is identical across coords and steps. tp_index = its rank along the TP axis
     // (seq_shard_axes[1], the 2D SP×TP query sub-shard); 0 when not sub-sharded or single-device.
     const uint32_t device_index = device_index_for(args, coord, q);
-    const uint32_t tp_index = (args.tp_axis().has_value() && q.device_storage().get_coords().size() > 1)
-                                  ? ttnn::ccl::get_linearized_index_from_physical_coord(q, coord, args.tp_axis())
-                                  : 0u;
+    const uint32_t tp_index = tp_index_for(args, coord, q);
     const auto geom = device_causal_geometry(args, device_index, tp_index, Sq);
     const uint32_t chunk_t = geom.chunk_start_tiles;
 
@@ -65,16 +63,13 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // Work-unit knobs, converted from elements to tiles / heads.
     const auto& cfg = args.program_config;
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
-    const uint32_t KC = cfg.k_chunk_size / tt::constants::TILE_WIDTH;
+    const uint32_t KC = k_chunk_tiles(cfg, Tt);
     // num_groups: G==1 sums all heads (DSA/GLM); G>1 sums Hi/G heads per group into G planes (M3).
     const uint32_t G = args.num_groups;
 
     // block-max-pool: 0 = off; >0 = max over each block_size-key block -> [.,.,Sq,T/block_size] (M3).
-    // block_tiles k-tiles per block; a unit's KC tiles pool to blocks_per_unit block scores.
+    // block_tiles k-tiles per block.
     const uint32_t block_tiles = args.block_size ? args.block_size / tt::constants::TILE_WIDTH : 0;
-    const bool block_pool = block_tiles != 0;
-    const uint32_t blocks_per_unit = block_pool ? (KC / block_tiles) : KC;
-    const uint32_t nblocks = block_pool ? (Tt / block_tiles) : 0;  // total block columns per output row (pool only)
 
     // Compute knobs from the resolved config (validate guarantees fp32_dest_acc_en / dst_full_sync_en false).
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
@@ -102,7 +97,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const uint32_t num_blocks = band_row_blocks(group_count, band_count, grid_x, grid_y);
     const uint32_t rows_used = group_rows * num_blocks;
     // Phase-stack count: groups dealt round-robin onto the group_rows rows (1 when group_rows == group_count).
-    const uint32_t num_groups = group_count / group_rows;
+    const uint32_t group_phases = group_count / group_rows;
 
     const CoreRange core_rect(CoreCoord{0, 0}, CoreCoord{cols_used - 1, rows_used - 1});
     const CoreRangeSet core_ranges(core_rect);
@@ -128,15 +123,8 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const uint32_t q_recv_sem = q_mcast_on ? tt::tt_metal::CreateSemaphore(program, core_ranges, 0) : 0;
     const uint32_t q_valid_sem = q_mcast_on ? tt::tt_metal::CreateSemaphore(program, core_ranges, 1) : 0;
 
-    const uint32_t bf16_tile = tt::tile_size(tt::DataFormat::Float16_b);
-
-    // q (srcB) and k (srcA) are matmul inputs; either may be bfp8_b to halve its footprint (w stays bf16).
-    const bool q_is_bfp8 = q.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
-    const bool k_is_bfp8 = k.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
-    const tt::DataFormat q_fmt = q_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
-    const tt::DataFormat k_fmt = k_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
-    const uint32_t q_tile = tt::tile_size(q_fmt);
-    const uint32_t k_tile = tt::tile_size(k_fmt);
+    const tt::DataFormat q_fmt = matmul_input_format(q);
+    const tt::DataFormat k_fmt = matmul_input_format(k);
 
     // Continuous CB indices: each make_cb claims the next free index and records it under its CbArg slot.
     // The whole array is forwarded to the kernels (CbArg = shared slot order), so indices can't drift.
@@ -155,7 +143,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     log_debug(
         tt::LogOp,
         "indexer_score schedule: G={} U={} grid={}x{} group_rows={} num_blocks={} rows_used={} cols_used={} "
-        "num_groups={} k_mcast={} q_mcast={}",
+        "group_phases={} k_mcast={} q_mcast={}",
         group_count,
         band_count,
         grid_x,
@@ -164,41 +152,15 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         num_blocks,
         rows_used,
         cols_used,
-        num_groups,
+        group_phases,
         k_mcast_on,
         q_mcast_on);
 
-    // Allocate each CB by its CbArg slot; make_cb assigns the next continuous index. All heads stay resident:
-    // the gate is folded into a bf16 copy of q (cb_q_gated) once per group.
     const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
-    make_cb(cb_q_arg, Hi * QC * Dt, q_fmt, q_tile);
-    make_cb(cb_k_arg, 2 * KC * Dt, k_fmt, k_tile);
-    // relu: one extra tile carries the reader's per-(q row, head) gate sign masks.
-    make_cb(cb_w_arg, Hi * QC + (args.apply_relu ? 1 : 0), tt::DataFormat::Float16_b, bf16_tile);
-    make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);
-    if (args.apply_relu) {
-        // The positive-w-row and negative-w-row sums of one q row.
-        make_cb(cb_qk_arg, 2 * KC, tt::DataFormat::Float16_b, bf16_tile);
-    }
-    // cb_out_strip holds the pooled/untilized output: double-buffered rows, or with pooling a whole unit's
-    // blocks so the pool and writer decouple.
-    const uint32_t out_strip_tiles = block_pool ? std::max(2u, QC) * blocks_per_unit : 2 * KC;
-    make_cb(cb_out_strip_arg, out_strip_tiles, tt::DataFormat::Float16_b, bf16_tile);
-    // Block-max-pool scratch CBs (only when pooling): cb_scaler = one 1.0 reduce-MAX tile; cb_pool_scratch
-    // = the writer's one-tile row-assembly buffer.
-    if (block_pool) {
-        make_cb(cb_scaler_arg, 1, tt::DataFormat::Float16_b, bf16_tile);
-        make_cb(cb_pool_scratch_arg, 1, tt::DataFormat::Float16_b, bf16_tile);
-    }
-    // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
-    // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
-    make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), tt::DataFormat::Float16_b, bf16_tile);
-    make_cb(cb_q_gated_arg, Hi * QC * Dt, tt::DataFormat::Float16_b, bf16_tile);
-
-    // Common dimensions (including compressed-key ratio), then CB indices. chunk_t stays a runtime arg.
-    std::vector<uint32_t> common_ct = {
-        Hi, Sqt, Tt, Dt, QC, KC, G, block_tiles, args.key_compression_ratio, /*block maxima off*/ 0u, 0u};
-    common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
+    make_indexer_cbs(make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, args.apply_relu, block_tiles, args.key_compression_ratio});
+    // chunk_t stays a runtime arg.
+    const std::vector<uint32_t> common_ct =
+        common_compile_args(cb_id, Hi, Sqt, Tt, Dt, QC, KC, G, block_tiles, args.key_compression_ratio);
 
     // MSA synthesizes the constant gate in-kernel (no weights tensor / no fill op): the reader fills cb_w
     // with `gate_scale` instead of reading DRAM, and the weights accessor below is the unused q placeholder.
@@ -206,110 +168,53 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const uint16_t gate_scale_bf16 = static_cast<uint16_t>(__builtin_bit_cast(uint32_t, args.gate_scale) >> 16);
     const uint32_t gate_scale_bits = (static_cast<uint32_t>(gate_scale_bf16) << 16) | gate_scale_bf16;
 
+    // Positional args after the common ones are the TensorAccessors; the fused-only ones get placeholders.
     std::vector<uint32_t> reader_ct = common_ct;
-    reader_ct.push_back(0u);  // fused_ring off
     tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(*k.buffer()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(*w.buffer()).append_to(reader_ct);  // q placeholder when synthesize_gate
-    // Keep the reader CT layout identical to the fused factory. This accessor is unused when fused_ring is off.
-    tt::tt_metal::TensorAccessorArgs(*k.buffer()).append_to(reader_ct);
-    // multicast: on/off per direction (q_mcast_on covers q and w) then the 6 semaphore ids.
-    reader_ct.push_back(k_mcast_on);
-    reader_ct.push_back(q_mcast_on);
-    reader_ct.push_back(k_send_sem);
-    reader_ct.push_back(k_recv_sem);
-    reader_ct.push_back(k_valid_sem);
-    reader_ct.push_back(q_send_sem);
-    reader_ct.push_back(q_recv_sem);
-    reader_ct.push_back(q_valid_sem);
-    reader_ct.push_back(args.synthesize_gate ? 1u : 0u);  // fill cb_w with gate_scale in L1 vs read DRAM
-    reader_ct.push_back(gate_scale_bits);                 // bf16 pair, the in-kernel gate fill value
-    // invP KEY remap: keyed on key_stripes()/key_stripe_chunk(), NOT block_cyclic->{sp, chunk_local} -- under KV
-    // dedup the keys are striped finer than the queries, and the causal geometry above stays on the query pair.
-    const auto block_cyclic_ct = [&args, Tt]() {
-        std::array<uint32_t, 5> ct{0, 1, 1, 0, 0};
-        if (!args.has_block_cyclic()) {
-            return ct;
-        }
-        const uint32_t sp = args.key_stripes();
-        const uint32_t chunk_local = args.key_stripe_chunk() / tt::constants::TILE_WIDTH;
-        ct = {
-            1,
-            chunk_local,
-            sp,
-            (Tt / sp) - chunk_local,
-            chunk_local * (sp - 1),
-        };
-        return ct;
-    }();
-    reader_ct.insert(reader_ct.end(), block_cyclic_ct.begin(), block_cyclic_ct.end());
-    // Keep the shared reader's full-mesh rank-mapping CT tail canonical for the classic path.
-    reader_ct.insert(reader_ct.end(), {0u, 0u, 0u, 0u});
-    reader_ct.push_back(0u);  // partial all-gather readiness off (non-fused path)
-    reader_ct.push_back(1u);  // unused physical SP size
-    // Chunk-start metadata is fused-ring only (validate rejects it here), but the SAME reader binary
-    // serves both factories, so the block must exist on this path too -- an absent compile arg is a hard
-    // build error in the kernel, not a default. Fixed width: flag, rt base, two CBs, Sq, rotation-exact
-    // flag, then a placeholder accessor. Pushed AFTER partial readiness AND after #55617's physical SP
-    // size, matching the reader's meta_ct_base.
-    reader_ct.push_back(0u);
-    // 6 zeros: rt base, two CBs, Sq, rotation-exact flag, key-stripe split. The split is only read on the
-    // metadata path (rejected here), so 0 is inert -- but the WIDTH must match the reader.
-    reader_ct.insert(reader_ct.end(), 6, 0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
-    // Cache-slot metadata, same discipline minus the presence flag: rt base, pages-per-slot, mailbox CB,
-    // cache extent, then a placeholder accessor.
-    reader_ct.insert(reader_ct.end(), 4, 0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
-    // Real-token end: rt base + placeholder accessor, no presence flag (metadata mode is one flag).
-    // This path rejects metadata mode, so 0 is inert -- but the WIDTH must match the reader.
-    reader_ct.push_back(0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
-
+    for (int unused = 0; unused < 4; ++unused) {  // local K shard, chunk-start, cache-slot, real-token end
+        tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    }
     std::vector<uint32_t> writer_ct = common_ct;
-    writer_ct.push_back(0u);                             // fused_ring off
-    const uint32_t out_elem_bytes = out.element_size();  // bf16 today
-    // row-major page = one output row: T scores, or nblocks block-scores when pooling.
-    const uint32_t out_row_elems = block_pool ? nblocks : T;
-    writer_ct.push_back(out_row_elems * out_elem_bytes);
-    writer_ct.push_back(0u);  // shard-major mapping off
-    writer_ct.push_back(1u);  // unused block-cyclic run width
-    writer_ct.push_back(1u);  // unused logical key stripe count
-    writer_ct.push_back(1u);  // unused physical SP size
     tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
-    writer_ct.push_back(0u);
-    writer_ct.push_back(0u);
     tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);  // block maxima off: placeholder accessor
+    const std::vector<uint32_t>& compute_ct = common_ct;
 
-    std::vector<uint32_t> compute_ct = common_ct;
-    compute_ct.push_back(0u);                        // fused_ring off
-    compute_ct.push_back(0u);                        // shard-major block-cyclic mapping off
-    compute_ct.push_back(1u);                        // unused block-cyclic run width
-    compute_ct.push_back(1u);                        // unused logical key stripe count
-    compute_ct.push_back(1u);                        // unused physical SP size
-    compute_ct.push_back(0u);                        // trace-safe metadata off
-    compute_ct.push_back(0u);                        // metadata CB unused
-
-    const std::unordered_map<std::string, uint32_t> schedule_args{
-        {"schedule_blocks", num_blocks},
-        {"schedule_group_rows", group_rows},
-        {"schedule_groups", num_groups},
-        {"schedule_ring_size", 1u},
-        {"schedule_units", band_count},
-        {"schedule_cols", cols_used},
-        {"apply_relu", args.apply_relu ? 1u : 0u},
-        {"k_cols_per_pass", k_cols_per_pass}};
+    IndexerKernelArgs kernel_args;
+    kernel_args.schedule_blocks = num_blocks;
+    kernel_args.schedule_group_rows = group_rows;
+    kernel_args.schedule_groups = group_phases;
+    kernel_args.schedule_units = band_count;
+    kernel_args.schedule_cols = cols_used;
+    kernel_args.apply_relu = args.apply_relu;
+    kernel_args.k_cols_per_pass = k_cols_per_pass;
+    // row-major page = one output row: T scores, or T / block_size block-scores when pooling.
+    kernel_args.out_page_bytes = (block_tiles ? Tt / block_tiles : T) * out.element_size();
+    kernel_args.k_mcast = k_mcast_on;
+    kernel_args.q_mcast = q_mcast_on;
+    kernel_args.k_send_sem = k_send_sem;
+    kernel_args.k_recv_sem = k_recv_sem;
+    kernel_args.k_valid_sem = k_valid_sem;
+    kernel_args.q_send_sem = q_send_sem;
+    kernel_args.q_recv_sem = q_recv_sem;
+    kernel_args.q_valid_sem = q_valid_sem;
+    kernel_args.synthesize_gate = args.synthesize_gate;
+    kernel_args.gate_scale_bits = gate_scale_bits;
+    kernel_args.block_cyclic = block_cyclic_compile_args(args, Tt);
+    const auto named = kernel_args.named();
+    const std::unordered_map<std::string, uint32_t> named_args(named.begin(), named.end());
     const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/indexer_score/device/kernels/";
     auto reader_id = tt::tt_metal::CreateKernel(
         program,
         kdir + "reader_indexer_score.cpp",
         core_ranges,
-        tt::tt_metal::ReaderDataMovementConfig(reader_ct, {}, schedule_args));
+        tt::tt_metal::ReaderDataMovementConfig(reader_ct, {}, named_args));
     auto writer_id = tt::tt_metal::CreateKernel(
         program,
         kdir + "writer_indexer_score.cpp",
         core_ranges,
-        tt::tt_metal::WriterDataMovementConfig(writer_ct, {}, schedule_args));
+        tt::tt_metal::WriterDataMovementConfig(writer_ct, {}, named_args));
     auto compute_id = tt::tt_metal::CreateKernel(
         program,
         kdir + "compute_indexer_score.cpp",
@@ -320,7 +225,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
             .dst_full_sync_en = dst_full_sync_en,
             .math_approx_mode = math_approx_mode,
             .compile_args = compute_ct,
-            .named_compile_args = schedule_args});
+            .named_compile_args = named_args});
 
     // One core identity per kernel; geometry and multicast axes are shared.
     // Indexed-cache k page offset + valid kv_len, baked at miss and re-applied each dispatch (both hash-excluded).
