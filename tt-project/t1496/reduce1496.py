@@ -264,6 +264,11 @@ def reduce(folder, job, base_ms, unprof_ms, first, P):
                    "cores end before the last": tab(y.eg - y.eg0), "last core ends before the op": tab(y.eg0),
                    "longest core over the mean core": tab(y.dx - y.dn), "core / longest core": q}
             res["outside_split"][r] = row
+            if r == "unpack":  # per core of three chips: [kernel ms a call, ms a call it ends before the op ends]
+                pcm = x.groupby(["chip", "core"]).agg(dm=("dm", "mean"), eg=("eg", "mean"))
+                res["cores"] = {int(ch): {int(c % 10000): [round(float(v.dm), 3), round(float(v.eg), 3)]
+                                          for (_, c), v in g.iterrows()}
+                                for ch, g in pcm.groupby(level=0) if ch in (0, 3, 15)}
             P(f"  {r:7s} " + "; ".join(f"{t[0]:.1f}, {t[1]:.1f}, {t[2]:.1f}" for t in list(row.values())[:5])
               + "; " + ", ".join(f"{v:.3f}" for v in q))
     u = res["tables"].get("unpack") or res["tables"].get("math") or {}
