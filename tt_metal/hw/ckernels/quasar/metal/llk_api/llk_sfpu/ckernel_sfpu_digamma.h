@@ -34,6 +34,8 @@ constexpr std::array<float, 21> DIGAMMA_LUT = {
      3.0081826448e-01f,  4.9985647202e-02f,  3.7117889151e-03f,  1.1463041301e-04f, 1.2610012732e-06f,
      3.3732798776e-09f}};
 // Tail segment: num a0..a3, then den b0..b2.
+constexpr uint32_t DIGAMMA_TAIL_NUM_DEGREE = 3;
+constexpr uint32_t DIGAMMA_TAIL_DEN_DEGREE = 2;
 constexpr float DIGAMMA_TAIL_LO = 5.1005000000e+01f;
 constexpr float DIGAMMA_TAIL_SCALE = 3.921953216e-02f;  // 1 / 25.4975
 constexpr float DIGAMMA_TAIL_SHIFT = 3.000392199e+00f;  // 76.5025 / 25.4975
@@ -45,6 +47,7 @@ constexpr std::array<float, 7> DIGAMMA_TAIL_LUT = {
      1.000000000e+00f,
      4.097709358e-01f,
      3.532879800e-02f}};
+static_assert(DIGAMMA_TAIL_LUT.size() == DIGAMMA_TAIL_NUM_DEGREE + DIGAMMA_TAIL_DEN_DEGREE + 2);
 
 #else
 
@@ -80,7 +83,8 @@ inline void calculate_digamma() {
 #ifdef INP_FLOAT32
         v_if(x >= DIGAMMA_TAIL_LO) {
             sfpi::vFloat t = x * DIGAMMA_TAIL_SCALE - DIGAMMA_TAIL_SHIFT;
-            piecewise_rational_eval_numer_denom<3, 2>(&DIGAMMA_TAIL_LUT[0], &DIGAMMA_TAIL_LUT[4], t, numer, denom);
+            piecewise_rational_eval_numer_denom<DIGAMMA_TAIL_NUM_DEGREE, DIGAMMA_TAIL_DEN_DEGREE>(
+                &DIGAMMA_TAIL_LUT[0], &DIGAMMA_TAIL_LUT[DIGAMMA_TAIL_NUM_DEGREE + 1], t, numer, denom);
         }
         v_endif;
         sfpi::vFloat result = numer * _sfpu_reciprocal_<2>(denom);
@@ -98,7 +102,7 @@ inline void calculate_digamma() {
         // with the reciprocal's vConstFloatPrgm0, so fp32 large-x is intentionally left as-is.
         v_if(x > 102.0f) {
             // x > 102 here: never 0, so the log needs no ln(0) fix-up.
-            sfpi::vFloat log_x = _calculate_log_body_no_init_<false>(x);
+            sfpi::vFloat log_x = _calculate_log_body_no_init_<false /*HANDLE_ZERO*/>(x);
 #ifdef INP_FLOAT32
             sfpi::vFloat inv_x = _sfpu_reciprocal_<1>(x);
             sfpi::vFloat inv_x2 = inv_x * inv_x;
