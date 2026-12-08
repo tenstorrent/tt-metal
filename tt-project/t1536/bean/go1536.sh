@@ -14,7 +14,9 @@ F=$D/ref-bf16-s42
 M=$D/started
 LOG=$D/go1536.log
 T=/mnt/raid/smarton/fasth3-t1536
-CAND=${CAND:-"yyz2-d26u02 yyz2-d30u08 yyz2-d35u08"}  # first the host that read free at 14:30 EST 12-08
+CAND=${CAND:-"yyz2-d30u08 yyz2-c31u02"}  # the two hosts left after user msg 4245 (18:06 EST 12-08)
+# user msg 4245: these ten boxes go to a customer; nothing of ours starts on them, whatever CAND or a marker says
+GONE="yyz2-b20u08 yyz2-c28u02 yyz2-c31u08 yyz2-d27u08 yyz2-c21u02 yyz2-d30u20 yyz2-b20u20 yyz2-d35u08 yyz2-d26u02 yyz2-c28u08"
 CPUS=${CPUS:-16-31}; THREADS=${THREADS:-16}
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 mkdir -p "$M" "$F"
@@ -38,6 +40,7 @@ look() {  # $1 alias: one read-only look at the host (look1536.sh)
 }
 free() {  # $1 alias: 0 when every free rule holds now; the reason is left in $why
   local a=$1 l mem disk
+  case " $GONE " in *" $a "*) why="$a: withdrawn (user msg 4245)"; return 1 ;; esac
   "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$a\"" || { why="$a: not in machines.allowed"; return 1; }
   l=$(python3 -I "$R/tt-project/t1446/boxok1446.py" "$a" 2>&1 | tail -n 1 | cut -c1-200) ; case $l in ok:*) ;; *) why="$a: box rows: $l"; return 1 ;; esac
   l=$(look "$a") || { why="$a: no route (ssh failed)"; return 1; }
@@ -77,6 +80,7 @@ launch() {
 if [ -s "$M/host" ]; then A=$(head -c 40 "$M/host"); else
   waitfree "$CAND"; echo "$A" > "$M/host"; say "host: $A ($why)"
 fi
+case " $GONE " in *" $A "*) fail "the host marker names $A, a box withdrawn by user msg 4245: move $M aside first" ;; esac
 BOX=$(echo "$A" | sed 's/^yyz2-/bh-glx-803-/')
 if [ ! -e "$M/told" ]; then
   txt="FYI, no action needed: FastH3 task 1536 starts one host-CPU-only render on $A ($BOX) at $(est): the authors' HyperFlow Flash code in bf16, one 4 s clip, $THREADS threads on CPUs $CPUS at nice 19, up to 100 GB of memory, no chip access and no reset, files only under $T. It ends by itself and its folder is removed after the fetch. To pause it between two forwards: touch $T/stop. It also writes that stop file itself when a process that is not FastH3's holds a chip. Tell FastH3 if it is in your way. [Authored by AI]"
