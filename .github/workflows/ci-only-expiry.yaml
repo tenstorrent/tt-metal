@@ -1,9 +1,13 @@
 name: CI-only expiry
 
-# Deletes ci-only/pr-<N> branches 7 days after they were added (DSCI-150, R7),
-# with no advance warning, when their PR has closed, and when they have no
-# state record. Runs every hour on the hour, or by hand from main. Developer
-# guide: .github/CI_ONLY.md.
+# Runs once a day, or by hand from main, and deletes a ci-only/pr-<N> branch
+# (DSCI-150, R7 and R8), with no advance warning, when:
+#   - it was added 7 or more days ago,
+#   - its PR is closed or merged,
+#   - its PR's own branch has been deleted (tt-metal deletes it on merge), or
+#   - it has no state record.
+# So a branch can last up to a day past any of these. Developer guide:
+# .github/CI_ONLY.md.
 #
 # Like ci-only-entry.yaml, this file must stay uneditable: the Vault role that
 # issues the bot token is bound to it on main, so a copy dispatched on another
@@ -12,7 +16,7 @@ name: CI-only expiry
 
 on:
   schedule:
-    - cron: "0 * * * *" # every hour, on the hour
+    - cron: "0 6 * * *" # daily, 06:00 UTC
   workflow_dispatch:
 
 permissions: {}
@@ -57,16 +61,19 @@ jobs:
           done
           exit "$status"
 
-      # A closed PR's branch goes within the hour. A ci-only/ branch with no
-      # state record would never expire. Only the bot can create these
-      # branches, so one without a record is a failed add or a lost record.
-      # An API or store error leaves the branch alone.
-      - name: Delete ci-only/ branches whose PR closed or that have no state record
+      # Replaces the PR-close trigger. The PR checks come first and need no
+      # state store, so a closed or merged PR's branch goes even if the store
+      # is down. Only the bot can create these branches, so one with no
+      # record is a failed add or a lost record. An API or store error leaves
+      # the branch alone and fails the run.
+      - name: Delete branches whose PR closed or merged, or that have no state record
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
         run: |
           set -euo pipefail
+          teardown=.github/scripts/ci-only/teardown.sh
+          err="$RUNNER_TEMP/err"
           refs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/ci-only/" --jq '.[].ref')"
           status=0
           for ref in $refs; do
@@ -76,22 +83,39 @@ jobs:
               continue
             fi
             pr="${BASH_REMATCH[1]}"
-            if ! pr_state="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq .state)"; then
+
+            # 1. The PR is closed (a merged PR is closed too).
+            if ! pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}")"; then
               echo "::error::Could not read PR #${pr}; ${branch} left in place"
               status=1
               continue
             fi
-            if [ "$pr_state" != "open" ]; then
-              bash .github/scripts/ci-only/teardown.sh "$pr" "the PR was closed" || status=1
+            if [ "$(jq -r .state <<< "$pr_json")" != "open" ]; then
+              bash "$teardown" "$pr" "the PR was closed" || status=1
               continue
             fi
+
+            # 2. The PR's own branch is gone. Each path segment is URL-encoded.
+            head_path="$(jq -r '.head.ref | split("/") | map(@uri) | join("/")' <<< "$pr_json")"
+            if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${head_path}" --silent 2>"$err"; then
+              if grep -q "HTTP 404" "$err"; then
+                bash "$teardown" "$pr" "the PR's branch was deleted" || status=1
+              else
+                cat "$err" >&2
+                echo "::error::Could not read the branch of PR #${pr}; ${branch} left in place"
+                status=1
+              fi
+              continue
+            fi
+
+            # 3. No state record.
             set +e
             python3 .github/scripts/ci-only/state.py get --pr "$pr" >/dev/null
             found=$?
             set -e
             case "$found" in
               0) ;;
-              1) bash .github/scripts/ci-only/teardown.sh "$pr" "it had no state record" || status=1 ;;
+              1) bash "$teardown" "$pr" "it had no state record" || status=1 ;;
               *) echo "::error::State store error for ${branch}; left in place"; status=1 ;;
             esac
           done

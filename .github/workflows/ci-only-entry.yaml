@@ -11,7 +11,8 @@ run-name: "CI-only command on #${{ github.event.issue.number }}"
 #                     from the add
 #   /ci-only remove   delete ci-only/pr-<N>
 #
-# When the PR closes, ci-only-expiry.yaml deletes the branch within the hour.
+# When the PR closes or merges, the daily ci-only-expiry.yaml run deletes the
+# branch.
 #
 # Only the first line of the comment is read. ci-only/pr-<N> has no PR of its
 # own and is frozen by the org ruleset on refs/heads/ci-only/**: only the
@@ -312,7 +313,7 @@ jobs:
 
           Test by dispatching workflows on it, for example \`gh workflow run <workflow> --ref ci-only/pr-${PR_NUMBER}\`.
           It is frozen: later pushes to this PR are not included. To test newer commits, run \`/ci-only update\`.
-          It is deleted after 7 days, or within an hour of this PR closing.
+          It is deleted after 7 days, or within a day of this PR closing or merging.
           EOF
           )"
 
@@ -405,7 +406,7 @@ jobs:
           gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
           \`ci-only/pr-${PR_NUMBER}\` now points at ${SHA}.
 
-          It is still deleted 7 days after it was added (${added_at}), or within an hour of this PR closing.
+          It is still deleted 7 days after it was added (${added_at}), or within a day of this PR closing or merging.
           EOF
           )"
 

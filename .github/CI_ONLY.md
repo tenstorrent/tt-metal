@@ -22,10 +22,11 @@ Use this to run a change to `.github/` on real CI infrastructure, with the
 can push to it, update it or delete it. Only the bot moves it, on
 `/ci-only update`. Your PR branch is never frozen.
 
-The branch is deleted when you run `/ci-only remove`, 7 days after it was added
-(with no warning), or within an hour of the PR closing. `/ci-only update` does
-not restart the 7 days; `/ci-only remove` then `/ci-only add` does. Merging
-follows the normal review.
+The branch is deleted when you run `/ci-only remove`. Otherwise a daily run
+at 06:00 UTC deletes it, with no warning, once it was added 7 or more days ago,
+or once your PR is closed or merged. So it can last up to a day past either.
+`/ci-only update` does not restart the 7 days; `/ci-only remove` then
+`/ci-only add` does. Merging follows the normal review.
 
 ## Commands
 
@@ -47,8 +48,9 @@ follows the normal review.
 ## How it works
 
 - `.github/workflows/ci-only-entry.yaml` handles the `/ci-only` commands.
-- `.github/workflows/ci-only-expiry.yaml` runs every hour. It deletes branches
-  that have expired, whose PR has closed, or that have no state record.
+- `.github/workflows/ci-only-expiry.yaml` runs daily at 06:00 UTC. It deletes
+  each branch that was added 7 or more days ago, whose PR is closed or merged,
+  whose PR's own branch was deleted, or that has no state record.
 - Both run only from `main`. The tenstorrent bot's token comes from Vault
   through the shared `tenstorrent/.github/actions/vault-secrets` action, and
   the Vault role issues it only to these two files on `main`.
