@@ -72,12 +72,12 @@ LETTER = {"h": "hyperflow", "l": "lightx2v", None: "flash"}
 SHORT = {"hyperflow": "h", "lightx2v": "l", "flash": ""}
 FIRST = os.environ.get("T1205_FIRST", "flash")
 VSA = os.environ.get("T1510_VSA", "")  # arm V: the sparsity of the author's VSA config; unset: no vsa_config
-# task 1510: T1510_Q="9728:96,14208:160" sets the ring SDPA Q chunk (k stays 512) at those per-device lengths, on the
+# task 1510: T1510_Q="9728:96,14208:320:384" sets the ring SDPA Q chunk (and k; 512 if not given) at those per-device lengths, on the
 # length-keyed table the non-dynamic path reads (MINIMAX_H3_DYNAMIC_LENGTH=0, as served). Unset: today's table.
 QCHUNK = os.environ.get("T1510_Q", "")
 if QCHUNK:
     MiniMaxH3Attention.measured_sdpa_chunk_sizes = MiniMaxH3Attention.measured_sdpa_chunk_sizes | {
-        int(a): (int(b), 512) for a, b in (x.split(":") for x in QCHUNK.split(","))
+        int(f[0]): (int(f[1]), int(f[2]) if len(f) > 2 else 512) for f in (x.split(":") for x in QCHUNK.split(","))
     }
 LADDER = os.environ.get("T1510_LADDER", "")  # arms LD, LP: padded lengths added as rungs to the tree's 4x8 ladder
 PLAN = [x for x in os.environ.get("T1205_PLAN", "e").split(",") if x]

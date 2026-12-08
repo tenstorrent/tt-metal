@@ -51,8 +51,10 @@ export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 MINIMAX_H3_DYNAMIC_
 case $LABEL in
 # flashq<Q>_<len>: task 1510's arms: Flash as served (floor on), the ring SDPA Q chunk Q at both per-device lengths
 # (9728 = 10 s, 14208 = 15 s; k 512); Q=256 is today's table, nothing set.
-flashq*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=flash; QQ=${LABEL#flashq}; QQ=${QQ%%_*}
-  [ "$QQ" = 256 ] || export T1510_Q="9728:$QQ,14208:$QQ" ;;
+# flashq<Q>k<K>_<len> sets k too; a trailing letter (flashq256b_15) is a repeat of the same arm under its own label.
+flashq*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=flash; QQ=${LABEL#flashq}; QQ=${QQ%%_*}; QQ=${QQ%[a-z]}
+  KK=512; case $QQ in *k*) KK=${QQ#*k}; QQ=${QQ%%k*} ;; esac
+  [ "$QQ:$KK" = 256:512 ] || export T1510_Q="9728:$QQ:$KK,14208:$QQ:$KK" ;;
 flashon*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; PASSES=flash ;;
 flashoff*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=0; PASSES=flash ;;  # after the unset list
 # flashld*: the 15 s spread arm of rule addendum 2: dense, no floor, the floor rung 113664 as a plain rung (1474's arm LD)
