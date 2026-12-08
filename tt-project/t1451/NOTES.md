@@ -60,7 +60,9 @@ pre-check, so no smoke clip exists.
 - Wait: `tt-project/t1451/probe1451.sh` (255 while the tunnel is down, 1 while the staging run goes on, 0 once it has
   ended). on_pass_cmd `tt-project/t1451/onpass1451.sh`: fetch to `/home/smarton/fasth3/data/exabox/<run>` (log
   `/home/smarton/fasth3/data/t1451/probe/fetch.log`), then the match. It writes no hand-off, so the task wakes either
-  way; its last lines say what is left. Fetch cut by the 600 s cap: run it again detached,
+  way; its last lines say what is left. The hand-off names a `then` stage (`probe-match1451.sh`, commit
+  09fb3a06a8fc: passes once `match/match.md` exists), which the harness needs for an on-pass command that writes
+  no hand-off (run 5388 was sent back without one). Fetch cut by the 600 s cap: run it again detached,
   `ONPASS_BUDGET=1500 ttp detach --idle-ok "waits on the exabox tunnel" fetch1451 -- tt-project/t1451/onpass1451.sh`.
 - At the wake, first: `head -c 1500 /home/smarton/fasth3/data/t1451/match/match.md` and
   `tail -c 1500 /home/smarton/fasth3/data/exabox/$(cat tmp/stage.run)/exa-smoke1451.log`.
