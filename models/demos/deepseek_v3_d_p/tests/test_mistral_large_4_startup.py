@@ -252,13 +252,25 @@ def linked_cache(tmp_path, monkeypatch):
     assert {f.name: f.stat().st_mtime_ns for f in real.iterdir()} == before, "the shared cache changed"
 
 
+def _device_params() -> dict:
+    """The 4x4 stage's mesh as the ML4 attention and indexer device tests open it ([LINE, RING], the MoE block's
+    fabric payload, the model's L1_SMALL)."""
+    from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
+    from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD
+
+    return torus_x_device_params(
+        fabric_payload_size=_ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
+    )
+
+
 @pytest.mark.parametrize(
-    "mesh_device",
+    "mesh_device, device_params",
     [
         pytest.param(
             MESH_SHAPE,
+            _device_params(),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_SHAPE, topology="mesh-4x4"),
-            id="4x4-sp0",
+            id="torus-x-4x4-sp0",
         )
     ],
     indirect=True,
@@ -276,7 +288,7 @@ def linked_cache(tmp_path, monkeypatch):
 )
 @pytest.mark.timeout(1200)
 def test_runtime_start_up_from_the_prepared_cache(
-    monkeypatch, expect_error, mesh_device, linked_cache, first_layer, num_layers, refused
+    monkeypatch, expect_error, mesh_device, device_params, linked_cache, first_layer, num_layers, refused
 ):
     """adapter.build_runtime for a stage of the prepared cache builds the runtime from the cache alone (the MoE block's
     router and shared expert from the checkpoint), or refuses an incomplete cache, writing nothing either way. The
