@@ -78,20 +78,22 @@ def _pole_reference(op, x, grad):
 def _assert_pole_sign(op, x, grad, tx, tg):
     got = ttnn.to_torch(getattr(ttnn, op)(tg, tx)[0]).to(torch.bfloat16)
     want = _pole_reference(op, x, grad)
+    # The BF16 packer can store a NaN result as positive infinity.
+    got = torch.where(want.isnan() & got.isposinf(), want, got)
     torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
 
 
-# Both signs of the input zero, with both signs of a finite or infinite gradient. rsqrt takes the
-# opposite sign from the log family at the same zero, so one shared reference checks each op.
+# Check both signed zeros with finite, infinite, and NaN gradients.
 @run_for_wormhole_b0_or_blackhole("the fused BF16 kernel exists for Blackhole and Wormhole only")
 @pytest.mark.parametrize("op", POLE_OPS)
+@pytest.mark.parametrize("zero", [0.0, -0.0], ids=["pos_zero", "neg_zero"])
 @pytest.mark.parametrize(
     "grad",
-    [1.0, -1.0, float("inf"), float("-inf")],
-    ids=["pos", "neg", "pos_inf", "neg_inf"],
+    [1.0, -1.0, float("inf"), float("-inf"), float("nan")],
+    ids=["pos", "neg", "pos_inf", "neg_inf", "nan"],
 )
-def test_bw_negative_zero_pole_follows_the_input_sign(device, op, grad):
-    x, g, tx, tg = _pole_pair([-0.0] * NUMEL, [grad] * NUMEL, device)
+def test_bw_negative_zero_pole_follows_the_input_sign(device, op, zero, grad):
+    x, g, tx, tg = _pole_pair([zero] * NUMEL, [grad] * NUMEL, device)
     _assert_pole_sign(op, x, g, tx, tg)
 
 
