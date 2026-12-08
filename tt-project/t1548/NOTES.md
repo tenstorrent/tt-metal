@@ -88,3 +88,27 @@ State at 18:40 EST 2026-12-08 (run 5868, handed off `waiting` on `tt-project/t15
 - Owed: final per-box `ttp note`, `ttp obligation receipt o612`, result.json with the per-box table and the line
   `CHECKS-OVERFLOW: none now - ...` (later candidate yyz2-d30u08; `ttp config FastH3 delivery.checks_spill_hosts
   '["yyz2-d30u08"]'` once it is staged).
+
+
+## State at 19:00 EST 12-08 (run 5868): the three boxes are clean, the records closed
+
+- yyz2-d26u02: job `clean-d26u02` rc 0 (`clean-yyz2-d26u02.log`): 219 files (621M) kept in
+  `/home/smarton/fasth3/data/t1548-kept/yyz2-d26u02/`, sha256 equal (18:53:46 EST), six folders (445G) removed
+  18:53:52-18:54:07 EST, `verify-yyz2-d26u02.txt` at 18:54:18 EST: no folder, 0 FastH3 processes.
+  Change 8192: all 31 refs of the mirror `ca47aa50289a6761.git` were commits of FastH3's repo, no process named the
+  mirror or the cache, none of the four `ttp-check.*` run folders borrowed its objects (`mirror-use.sh`,
+  `mirror-use-yyz2-d26u02.txt`), so the record's own undo ran at 18:56:15 EST. The two other mirrors
+  (`000967fb5f6e0c61.git`, `9eae3df550ea8a0a.git`) and the run folders were not touched.
+  Closed: 8072 8128 8147 8184 8192 8233 8236 8278 8279.
+- yyz2-d35u08: job `clean-d35u08` rc 0 (`clean-yyz2-d35u08.log`): 212 files (1.2G) kept, sha256 equal (18:55:44 EST),
+  fasth3-dev1452 and fasth3-score (304G) removed by 18:56:02 EST, `verify-yyz2-d35u08.txt` at 18:56:40 EST clean.
+  Closed: 7948 8000 8073 8146 8234 8250.
+- yyz2-b20u20: as above (clean 18:50 EST, 7944 closed).
+- `ttp machines change list <alias> | grep -ci fasth3` = 0 on all three. Final rows posted as a note at 18:58 EST.
+- Step 5: nothing staged, bean-off stays. Quad's rows at 18:52 EST: yyz2-d30u08 busy (pid 3065222 = `job.sh` of
+  `/mnt/raid/smarton/traytest-land-a10b975d-d30u08-1208T2322`, another team's tray test, started 18:26 EST;
+  `look2-yyz2-d30u08.txt`), yyz2-c31u02 no (tray 4 PCIe fault, until DIIM-916). No process of ours ran on
+  yyz2-d30u08 at 18:57 EST (folder fasth3-t1495 is there).
+- Next step for a later task: once Quad's row of yyz2-d30u08 (or yyz2-c31u02) reads free:
+  `bin/fasth3-score-bean stage <host>` detached, the parity clip, remove `state/fasth3-score/bean-off`, add the
+  report-only reach check for the host to the harness schedules.

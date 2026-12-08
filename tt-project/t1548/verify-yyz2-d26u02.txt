@@ -1,0 +1,8 @@
+host bh-glx-803-d26u02 at 23:54:18Z
+folders: 
+bash: line 7: /proc/612344/cmdline: No such file or directory
+bash: line 7: /proc/741168/cmdline: No such file or directory
+bash: line 7: /proc/766285/cmdline: No such file or directory
+bash: line 7: /proc/770105/cmdline: No such file or directory
+bash: line 7: /proc/791467/cmdline: No such file or directory
+FastH3 processes: 0

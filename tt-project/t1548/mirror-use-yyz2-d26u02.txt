@@ -1,0 +1,12 @@
+host bh-glx-803-d26u02 at 23:55:50Z
+mirror: /mnt/raid/smarton/ttproject-cache/check-mirrors/ca47aa50289a6761.git size 728M worktrees: 0
+processes that name the mirror or the cache: 0
+checkouts that borrow the mirror's objects: 0
+check runs of the account now: 4
+/tmp/ttp-check.LWo2YdHH smarton 2026-12-08 00:49: entries: .agents .changeset .claude-plugin .git  alt: /mnt/raid/smarton/ttproject-cache/check-mirrors/9eae3df550ea8a0a.git/objects 
+/tmp/ttp-check.tgCqjYFw smarton 2026-12-07 23:57: entries:  alt: 
+/tmp/ttp-check.vfeXLfRk smarton 2026-12-07 23:58: entries:  alt: 
+/mnt/raid/smarton/tmp/ttp-check.2SKxTzBO smarton 2026-12-08 22:26: entries:  alt: 
+undo rc=0 at 18:56:15 EST
+000967fb5f6e0c61.git 9eae3df550ea8a0a.git 
+ls: cannot access '/mnt/raid/smarton/fasth3-*': No such file or directory

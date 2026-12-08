@@ -1,0 +1,7 @@
+18:49:50 EST yyz2-b20u20: copy starts
+18:49:53 EST yyz2-b20u20: copied: 36 files, 2.7M, in /home/smarton/fasth3/data/t1548-kept/yyz2-b20u20
+18:49:54 EST yyz2-b20u20: sha256 of all 36 copied files equals the box's
+18:49:54 EST yyz2-b20u20: removal starts: fasth3-dev1452
+removed fasth3-dev1452 rc=0 in 4 s at 23:50:03Z
+left: 
+18:50:03 EST yyz2-b20u20: removal ended rc=0

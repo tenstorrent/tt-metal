@@ -1,0 +1,3 @@
+pid 3065222 user=smarton cwd=/mnt/raid/smarton/traytest-land-a10b975d-d30u08-1208T2322/traytest/tray-test started=Tue Dec  8 23:26:38 2026 cpus=0-63 cmd=bash /mnt/raid/smarton/traytest-land-a10b975d-d30u08-1208T2322/job.sh 
+processes with a cwd in our folders: 0
+cache fasth3-t1495 leftover-logs quad-suite quad-suite-pool t15286-fw t15302 traytest-land-a10b975d-d30u08-1208T2322 traytest-t15263-32fbd171 
