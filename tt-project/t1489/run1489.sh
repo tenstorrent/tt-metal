@@ -42,7 +42,7 @@ F=$MINIMAX_H3_FLASH_PATH/fl2va_bf16
 DIG=$(cat $F/config.json $F/diffusion_pytorch_model.safetensors.index.json | sha256sum | cut -c1-12)
 LEAF=$E/transformer_resident_adaln_flash_fl2va_bf16_$DIG/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162
-TEST=$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py; TESTK=${T1489_TESTK:-4x8-fl2va-6fwd-10s}  # the id's first part is NOTSET with no device and blackhole on blx04
+TEST=$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py; TESTK=${4:-${T1489_TESTK:-4x8-fl2va-6fwd-10s}}  # the id's first part is NOTSET with no device and blackhole on blx04
 O=$Q/out/$LABEL
 for f in $TEST $LEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/text_encoder \
   $E/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP $E/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_c42e2d98bd5de \
