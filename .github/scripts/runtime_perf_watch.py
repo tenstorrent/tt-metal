@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
-
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
 # SPDX-License-Identifier: Apache-2.0
 
 """Watches the scheduled (Runtime) Performance Tests runs on main.
@@ -360,9 +360,7 @@ class GitHub:
         return records
 
     def open_issues(self) -> list[dict]:
-        out = self.gh(
-            "issue", "list", "--repo", self.repo, "--label", ISSUE_LABEL, "--state", "open"
-        ) and self.gh(
+        out = self.gh("issue", "list", "--repo", self.repo, "--label", ISSUE_LABEL, "--state", "open") and self.gh(
             "issue",
             "list",
             "--repo",
@@ -389,7 +387,18 @@ class GitHub:
         prs = {}
         for search in (f"head:{GOLDEN_BRANCH} created:>={since}", f'"autofix" in:title created:>={since}'):
             out = self.gh(
-                "pr", "list", "--repo", self.repo, "--state", "all", "--limit", "200", "--search", search, "--json", fields
+                "pr",
+                "list",
+                "--repo",
+                self.repo,
+                "--state",
+                "all",
+                "--limit",
+                "200",
+                "--search",
+                search,
+                "--json",
+                fields,
             )
             prs.update({p["number"]: p for p in json.loads(out or "[]")})
         return list(prs.values())
@@ -478,7 +487,9 @@ def write_outputs(**values: str) -> None:
 
 def history(gh: GitHub, run: Run, cache: Path, suites) -> list[tuple[Run, dict[Key, Evaluation]]]:
     """``run`` and the scheduled runs before it that produced results, newest first."""
-    runs = [r for r in gh.scheduled_runs(100) if r.id != run.id and parse_time(r.created_at) < parse_time(run.created_at)]
+    runs = [
+        r for r in gh.scheduled_runs(100) if r.id != run.id and parse_time(r.created_at) < parse_time(run.created_at)
+    ]
     out = [(run, evaluate(gh.records(run.id, cache), suites))]
     for r in runs:
         if len(out) > BISECT_LOOKBACK_RUNS:
@@ -593,7 +604,8 @@ def cmd_act(args) -> int:
             )
     title = "Would" if dry else "Did"
     write_summary(
-        f"### {title}\n" + ("\n".join(f"- {a}" for a in actions) if actions else "- nothing")
+        f"### {title}\n"
+        + ("\n".join(f"- {a}" for a in actions) if actions else "- nothing")
         + ("\n\nDry run: set the repository variable RUNTIME_PERF_WATCH_LIVE to true to act." if dry else "")
     )
     return 0
