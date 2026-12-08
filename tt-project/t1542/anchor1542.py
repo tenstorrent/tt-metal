@@ -50,10 +50,14 @@ def anchor_position_ids(bd, position_ids, *, num_text, picture_rows, reference_a
         rows = slice(num_text + index * per, num_text + (index + 1) * per)
         position_ids[rows, 0] = time_
         position_ids[rows, 1:] = grid
+    # The first picture sits on the rows of the clip's first latent frame. The last one has the same grid at the time
+    # of the clip's last pixel frame (origin + span - 5/3), which is inside the last latent frame, after its start.
+    last = position_ids[position_ids.shape[0] - per:]
     same = (torch.equal(position_ids[num_text:num_text + per], position_ids[video_start:video_start + per])
-            and torch.equal(position_ids[num_text + per:num_text + 2 * per], position_ids[position_ids.shape[0] - per:]))
+            and torch.equal(position_ids[num_text + per:num_text + 2 * per, 1:], last[:, 1:])
+            and float(last[0, 0]) < last_time < float(last[0, 0]) + 4 * bd._ROPE_FRAME_RESCALE + 1e-9)
     if not same:
-        raise SystemExit("the pictures' rows are not at the positions of the clip's first and last latent frame")
+        raise SystemExit("the pictures' rows are not at the positions of the clip's first and last frame")
     return dict(rows=int(position_ids.shape[0]), text=num_text, pictures=picture_rows, audio_start=audio_start,
                 video_start=video_start, origin=origin, last_time=last_time,
                 changed_rows=int((theirs != position_ids).any(dim=1).sum()), pictures_on_end_frames=True,

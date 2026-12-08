@@ -37,13 +37,12 @@ for n in lengths:
     record["layouts"][n] = dict(rows=int(packed.sequence_length), condition_rows=int(packed.num_condition_video_rows),
                                 sha256=hashlib.sha256(packed.position_ids.double().numpy().tobytes()).hexdigest()[:16])
 
-channels = 48  # 96 a row over the (1, 2, 2) patch: 24 would give 96 too; read from the arm's rows below
 arm = json.loads(Path("/home/smarton/fasth3/data/t1524/lxr-fl/arm.json").read_text())["noise"][0]
-channels = arm["video_rows"][1] // (PATCH[0] * PATCH[1] * PATCH[2])
-video, audio = pm.draw_request_latents(
+channels = arm["video_rows"][1] // (PATCH[0] * PATCH[1] * PATCH[2])  # 24
+_, video, audio = pm.draw_request_latents(
     torch.Generator().manual_seed(SEED), condition_latent_shapes=(), latent_channels=channels,
     num_latent_frames=FRAMES, latent_height=LH, latent_width=LW, num_audio_latents=AUDIO,
-    audio_latent_channels=int(sys.argv[3]) if len(sys.argv) > 3 else 64, patch_size=PATCH)[-2:]
+    audio_latent_channels=32, patch_size=PATCH)
 condition = torch.cat([
     pm.keyframe_condition_noise(((1, LH, LW),), channels, PATCH, generator=torch.Generator().manual_seed(SEED + off))
     for off in (1000003, 2000003)])
