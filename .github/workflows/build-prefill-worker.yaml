@@ -35,8 +35,8 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          echo "UBUNTU_VERSION=22.04" >> "$GITHUB_ENV"
-          echo "PYTHON_VERSION=3.10" >> "$GITHUB_ENV"
+          echo "UBUNTU_VERSION=24.04" >> "$GITHUB_ENV"
+          echo "PYTHON_VERSION=3.12" >> "$GITHUB_ENV"
 
           VERSION="$INPUT_VERSION"
           if [ -z "$VERSION" ]; then
@@ -57,7 +57,7 @@ jobs:
             exit 1
           fi
 
-          REPO_IMAGE_NAME=ghcr.io/${{ github.repository }}/tt-metalium-ubuntu-22.04-release-models-amd64
+          REPO_IMAGE_NAME=ghcr.io/${{ github.repository }}/tt-metalium-ubuntu-24.04-release-models-amd64
           echo "REPO_IMAGE_NAME=$REPO_IMAGE_NAME" >> "$GITHUB_ENV"
           echo "TAG_NAME=$REPO_IMAGE_NAME:$VERSION" >> "$GITHUB_ENV"
 
