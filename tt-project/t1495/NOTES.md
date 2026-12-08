@@ -232,3 +232,33 @@ inside a forward (driver change), or yyz2-d26u02 after task 1469's render with i
 log and rc in tt-project/state/runs/5620/. A later launch takes a new name.)
 Sent in run 5620: the `update:` acks of the 05:50 and 06:07 PST orders, the state note of 06:15 PST (no host free, the
 risk above), obligation progress o569. Not yet sent: the interim rows, the final rows, the obligation receipt.
+
+## Run 5649 (12-08, about 06:50-07:10 PST): the chain looks at every listed Beanfield host
+Coordinator's order of 06:46 PST 12-08 (user message id 3833: 'but move device and cpu work to other available boxes
+when possible.'): do not wait for yyz2-d30u08 alone.
+- `bean/go1495.sh` (commit 591ba017a0d5): the candidates are the Beanfield hosts of `ttp config FastH3 machines.allowed`
+  at launch, yyz2-d30u08, yyz2-d26u02, yyz2-d35u08 first (today also yyz2-c31u02). Left out by name: the serving boxes
+  yyz2-c28u02, yyz2-c28u08, yyz2-b20u20 (Quad's and tt-buddy's rows: sulphur and tt-buddy only), and any host whose
+  Quad row says "serving box" or "stream box". A host is taken only when: Quad's row reads free with others_device_ok
+  yes on two reads 3 minutes apart, tt-buddy's row reads free=True, the look on the box finds no other FastH3 render
+  and no tray test, and the cores it would take are idle over 3 s (`busy1495.sh cores <list>`: avg <= 10 %, no core
+  over 50 %). Cores: 4-31 with 28 threads; on yyz2-d26u02 6-31 with 26 threads (4, 5 and 36-41 are our push checks').
+  The notes to Quad and tt-buddy, the machine change record and the start note name the host and its cores; the chain
+  sends them at the start (one each). The guard stops the render at once when the row turns busy or names it a
+  serving or stream box.
+- `bean/busy1495.sh`: new mode `cores <list>`; a push check of ours on the box (cwd under
+  /mnt/raid/smarton/fasth3-checks or `/ttp-check.`) is an info line, not a foreign process.
+- yyz2-d26u08 (Quad's note bf3f77901b5c291e: its tray test ended): not a candidate. machines.allowed does not name
+  it, tt-buddy's `never` list has it, and Quad's row says others_device_ok no (tray 1 ASIC 5 fault, DIIM-915).
+- Hosts as read 06:55-07:01 PST: yyz2-d26u02 has task 1469's reference render (pid 1809752, ref-s44, 145 GB): one
+  render per host, so it waits; yyz2-d30u08's Quad row turned free at 07:01 PST (tt-buddy's row of 06:59 PST still
+  not free; it refreshes about every 10 min); yyz2-d35u08 held by our file for task 1486 (still running) and Quad's
+  row gave it only until 07:01 PST; yyz2-c31u02 others_device_ok no (tray 4 PCIe fault).
+- The old chain (detach go1495we, run 5620) was stopped with `ttp detach --stop`; the new one is detach `go1495wf` of
+  run 5649 (rc file tt-project/state/runs/5649/go1495wf.rc), same launch line as above, FIND_S=43200 (12 h).
+- Machine change #8178 (yyz2-d30u08, staged files under /mnt/raid/smarton/fasth3-t1495) stays open: the chain uses
+  the staging again when it takes that host; `clean1495.sh W` at the end covers every box of go.state.
+Next step: the wait probe `bash tt-project/t1495/bean/wake1495.sh`; by marker as in "Run 5620" above (P1-FRAMES:
+interim rows; CLIP: measures, 8x difference video, Addendum 18 outcome, clean-up; EXIT 7: launch again; EXIT 8: read
+the tail of W/go.log). Arm N: remove the `N/chain` line from /home/smarton/fasth3/data/t1495/handled, then the same
+detach line with N (it never starts ahead of W and takes a second host).
