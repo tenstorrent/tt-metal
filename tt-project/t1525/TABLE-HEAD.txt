@@ -16,4 +16,10 @@ Two notes on reading the table
   reading (section 2) show no gap, and nothing of it is to be seen in the videos. RULE-1509 takes the ratios as written.
 - In all nine clips, the dense ones too, the pan steps twice as far once every 24 frames (frames 52, 76, ... 220;
   strip stills/step-O45-f192-199.jpg). It is not from the speed defaults. Its cause is not known: a follow-up task.
+- VBench background (section 3) reads S lower than both dense renders at seeds 43 and 44 (S - O: -0.055, -0.029;
+  O2 - O: -0.018, +0.015, -0.008), while the swim ratio, the frame-by-frame reading and the look show no gap. The pan
+  is the same length in the three arms of a seed (the fitted camera path differs by 2.3% at most), so a longer pan is
+  not the reason. Which of the score's two terms carries the gap (each frame against the one before, or against the
+  first frame, which under a pan reads the change of view) is not measured. S at seed 45 is not scored: the scoring
+  hosts were withdrawn at 18:10 EST 12-08 (message id 4245) before its row ran; that row cannot change the verdict.
 

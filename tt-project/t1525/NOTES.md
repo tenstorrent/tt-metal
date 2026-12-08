@@ -167,3 +167,35 @@ Exact next step at the wake (replaces steps 1 and 2 above):
    the cause" is already excluded on the swim leg.
 3. result.json: cells vbench-background and sulphur-note; follow-ups: the doubled pan step every 24 frames
    (`continue:`), bgstab's slip on repeating texture.
+
+## Run 5869 (2026-12-08, from 18:15 EST): the VBench rows, the verdict, the proposal
+
+State found: 8 of the 9 VBench rows scored on yyz2-d26u02 before the owner's stop (message id 4245; route off at
+about 18:10 EST). Missing: S at seed 45 (`vb/flashS-sc1s-n243-f6-t-s45.log` is empty). `fasth3-score-bean up` exits 75.
+No route option was passed and no scoring process was started or stopped by hand.
+
+VBench background: s43 O 0.8859, O2 0.8680, S 0.8312; s44 O 0.9023, O2 0.9176, S 0.8737; s45 O 0.8934, O2 0.8851.
+dS / d2: s43 -0.0547 / -0.0179; s44 -0.0286 / +0.0153; s45 not scored / -0.0083.
+
+Verdict by RULE-1509 as written: NOT DECIDED on both readings, and the missing row cannot change it:
+- the cause leg fails on the swim measure at every seed (rS <= r2 + 0.10);
+- the scene-divergence leg fails on the background measure at seeds 43 and 44 (dS < d2 - 0.004).
+So one measure misses and the other does not. `table1525.py` now prints this when a row is missing but cannot
+change the verdict; TABLE-HEAD.txt has a third reading note on the VBench gap.
+
+Extra read (no verdict): the fitted camera path (check/flow.json, `cam`) is the same length in the three arms of a
+seed (S/O 1.015, 0.997, 1.023; O2/O 1.009, 0.994, 1.008), so a longer pan does not explain S's lower VBench score.
+Which of the score's two terms carries the gap (frame against the one before, or against the first) is not measured.
+
+Look again in this run: stills s43-O-S-f40, s43-O-S-f200, s44-O-S-f200: wall sharp in both arms, different pictures
+(letters, posters), no seams, the difference panel shows brick edges only.
+
+Written and sent:
+- `/home/smarton/fasth3/private/flash/background-text/PROPOSAL.md` (verdict, rows, pairs, cost, what would decide it).
+- TABLE.txt rebuilt in the post folder and the private folder.
+- Note to sulphur (outbox number 6, id 79cde9a7022a4abd): keep the off keys on Flash text requests; rows quoted.
+- No fourth device job: the verdict is not a clear miss by the rule. Jobs stay 182, 189, 198, 207.
+
+Exact next step (a follow-up, not this run): once `tt-project/harness/bin/fasth3-score-bean up` exits 0, run
+`tt-project/t1525/vb1525.sh` (it scores only the missing row and rebuilds TABLE.txt in both folders). Then the
+term split of VBench background named in PROPOSAL.md, and the per-default job only if that split reads a real miss.

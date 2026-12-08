@@ -114,6 +114,13 @@ def main():
     for name in ("export", "lossless"):
         v = verdict(per[name])
         if v is None:
+            prs = list(per[name].values())
+            scored = [r for r in prs if r[0] is not None]
+            no_cause = any(rS <= r2 + SW_M for _, _, rS, r2 in prs) or any(dS >= d2 - BG_M for dS, d2, _, _ in scored)
+            no_div = any(rS > r2 + SW_M for _, _, rS, r2 in prs) or any(dS < d2 - BG_M for dS, d2, _, _ in scored)
+            if no_cause and no_div:
+                w("VERDICT by RULE-1509 (%s reading): NOT DECIDED (fixed by the %d of %d decision seeds whose background rows are scored: the row still missing cannot change it)" % (name, len(scored), len(per[name])))
+                continue
             sw_cause = all(rS > r2 + SW_M for _, _, rS, r2 in per[name].values())
             sw_div = all(rS <= r2 + SW_M for _, _, rS, r2 in per[name].values())
             v = "waits on the VBench background rows; swim legs alone: %s" % (
