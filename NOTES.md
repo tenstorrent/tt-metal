@@ -281,3 +281,26 @@ Left, in this order:
 State at 00:52 PST 12-08: chain `jh` launched 00:47 PST, blx04 job 015 (label hffml, the HyperFlow clip on fa1194d1e2ca).
 Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`. Next: `python scratch/comparehf1482.py`
 (equal: go to the push, step 2 above; GitHub ls-remote was still refused at 00:47 PST, rc 128). Jobs that ran: 4 of cap 6.
+
+## Cell fast-landing: state at 01:25 PST 12-08 (run 5533): everything proven, the push waits on GitHub
+- Job 015 (HyperFlow clip on fa1194d1e2ca): byte-identical to job 746's twin on seeds 44 and 42. No device job is left.
+- Lean lane on the exact head fa1194d1e2ca, run again in run 5533 (run 5517 wrote no verdict file): pass, one note
+  (a comment sentence: REFINE_COLOR_CONST's entries read PROMPT_TEXT_ONLY_FIRST_PASS). Not applied, so the tested
+  head stays the pushed one; task #1493 holds it. File: `tt-project/t1482/ponytail-fa1194d1e2ca.json`.
+- `ttp push --detach` from `tt-project/worktrees/t1482-land` at 00:57 PST: not pushed, "cannot reach origin:
+  git@github.com: Permission denied (publickey)" (record `tt-project/state/pushes/t1482-20261208-085746-4048338.json`).
+  Still refused at 01:09 PST. No key, login or tunnel was made.
+- The rest is in scripts under `tt-project/t1482/` (state in `/home/smarton/fasth3/data/t1482`):
+  - `gh-ssh.sh`: the wait's probe (read-only ls-remote, exit 1 while refused).
+  - `push.sh`: run by a worker run once the probe passes: checks the land worktree is clean and on fa1194d1e2ca,
+    copies the lane's verdict into `$TTP_RUN_DIR`, starts `ttp push --detach`, keeps the marker (absolute path) in
+    `push.marker`.
+  - `push-probe.sh` + `after-push.sh` (on_pass_cmd): after the push, the landed note, the reply to sulphur's note
+    e60ec25e985b0916 from `sulphur-reply.txt`, the receipt of o569, and the done hand-off from `done_handoff.py`
+    (all ten cells, the chat message). `waiting-on-push.json` is the hand-off of the run that ran push.sh.
+- Exact next step when `bash tt-project/t1482/gh-ssh.sh` exits 0:
+  `bash tt-project/t1482/push.sh && cp tt-project/t1482/waiting-on-push.json "$TTP_RUN_DIR/result.json"`.
+- For task #1487 (the two-pass ramp trim pr): scripts `tt-project/t1482/ramp1482.py`, `ramplut1482.py`, `ramp.sh`,
+  `ramplut.sh` on this branch; curves and clips `/home/smarton/fasth3/private/erosmax-colour/t1482/ramp/`; rows
+  `/home/smarton/fasth3/private/erosmax-colour/t1482/rows`; job 994's clips `/home/smarton/fasth3/data/t1482/out/v1th`;
+  the rule `/home/smarton/fasth3/private/erosmax-colour/RULE.txt`. The refine arms end as a lever (rows above).
