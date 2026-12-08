@@ -607,10 +607,12 @@ def _config_from_env() -> ProducerConfig:
         forward_chunks=FORWARD_CHUNKS,
         sequences=sequences,
     )
-    if sequences is not None and (cfg.verify or cfg.multi_turn_prob > 0 or cfg.slot_lengths is not None):
+    # With a schedule, CHECK_PCC=1 still drains and counts the layer completions (multi-rank needs it), but no
+    # KV cache is compared: training sequences have no reference prefill.
+    if sequences is not None and (cfg.multi_turn_prob > 0 or cfg.slot_lengths is not None):
         raise ValueError(
             "PREFILL_PRODUCER_SEQUENCES sets every request's tokens and length: it can't be combined with "
-            "PREFILL_PRODUCER_CHECK_PCC=1, PREFILL_PRODUCER_MULTI_TURN_PROB>0 or PREFILL_PRODUCER_SLOT_LENGTHS"
+            "PREFILL_PRODUCER_MULTI_TURN_PROB>0 or PREFILL_PRODUCER_SLOT_LENGTHS"
         )
     return cfg
 
@@ -2023,7 +2025,9 @@ def _run_validator(rank: int, world_size: int) -> None:
 
     stats = RunStats(resident=resident, total_pushes=0, push_ms=[], completed=0, wall_s=0.0)
     ok = True
-    if kv_table is None:
+    if cfg.sequences is not None:
+        logger.info(f"[producer] validator rank={rank}: sequence schedule, no reference prefill to compare")
+    elif kv_table is None:
         logger.error("[producer] validator: no KV table available; cannot validate.")
         ok = False
     else:
@@ -2185,7 +2189,9 @@ def main() -> None:
         _mr_bcast_resident(mr_rank, stats.resident)
 
     verify_ok = True
-    if cfg.verify and kv_table is not None:
+    if cfg.verify and cfg.sequences is not None:
+        logger.info("[producer] sequence schedule: no reference prefill, KV caches not compared")
+    elif cfg.verify and kv_table is not None:
         try:
             verify_ok = _verify_resident_slots(
                 kv_table, stats, cfg.pcc_threshold, slot_traces, rank=mr_rank, num_ranks=world_size
