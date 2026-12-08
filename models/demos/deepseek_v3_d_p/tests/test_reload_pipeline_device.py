@@ -9,8 +9,8 @@
   runtime's placeholders are made ReplicateTensorToMesh, and dump_tensor would refuse or collapse such a tensor).
 * The in-memory hand-off (HostBoundaries) carries a device-made fp8 record holding subnormal bytes unchanged, and
   the dump refuses that record.
-* The stage teardown (AdapterStageBuilder, which the synthetic builder subclasses): a build and teardown returns
-  DRAM to its pre-build view.
+* The stage teardown (AdapterStageBuilder, which every test builder subclasses, overriding only construct): a build
+  of real ML4 MoE layers from the cache and its teardown return DRAM to the pre-build view.
 * I1 / E1 (needs the runtime's boundary tails as a list, tt_metal_tracker-5nmd.2.7; skipped before it merges): a
   reduced synthetic stack run through the reload driver split into stages equals the undivided stack bit for bit,
   and every stage's teardown returns DRAM to its pre-build state.
@@ -124,8 +124,8 @@ def test_device_fp8_bytes_cross_in_memory_and_are_refused_by_the_dump(mesh_devic
         * (1 + c / 64)
         for c in range(n)
     ]
-    bf = _mesh_tensor(mesh_device, [v.to(torch.bfloat16) for v in vals], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-    rec = ttnn.to_layout(ttnn.typecast(bf, ttnn.fp8_e4m3), ttnn.ROW_MAJOR_LAYOUT)
+    bf = _mesh_tensor(mesh_device, [v.to(torch.bfloat16) for v in vals], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+    rec = ttnn.typecast(bf, ttnn.fp8_e4m3)  # (fp8_e4m3 is ROW_MAJOR only)
     assert rec.dtype == ttnn.fp8_e4m3 and rec.layout == ttnn.ROW_MAJOR_LAYOUT
     want = R._fp8_chip_bytes(R.per_chip_shards(rec), MESH, mesh_device)
     sub = [int(sum((w == b).sum() for b in R.FP8_HOST_UNREPRESENTABLE)) for w in want]
@@ -287,12 +287,40 @@ def _assert_no_leak(views, stages: int):
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 tray half")
 @pytest.mark.timeout(0)
-def test_stage_teardown_returns_dram(mesh_device, device_params):
-    """AdapterStageBuilder's build (compile included) and teardown, the path every reload stage takes, twice over
-    the same stages: each teardown leaves the DRAM view it found before the build."""
+def test_stage_teardown_returns_dram(monkeypatch, tmp_path, mesh_device, device_params):
+    """AdapterStageBuilder's build (build_runtime from the real ML4 cache, compile) and teardown, the path every
+    reload stage takes, over three stages (MoE layers 1, 2, then 1 again): each teardown leaves the DRAM view it
+    found before the build. Only ``construct`` is the test's: the KV caches come from GLM-5.3's DSA constructor, as
+    in the capacity probe, until the ML4 adapter allocates its own (tt_metal_tracker-5nmd.2.7)."""
+    import os
+
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
+
+    root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
+    if not root:
+        pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of the prepared Mistral Large 4 cache")
+    monkeypatch.setattr(mistral_large_4, "PENDING_FEATURES", ())
+    linked = _linked_ml4_cache(monkeypatch, tmp_path, root)
+    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_PROMPT_WINDOW))
+    adapter = MistralLarge4Adapter()
+
+    class Builder(R.AdapterStageBuilder):
+        def construct(self, params):
+            runtime = self.adapter.build_runtime(mesh_device=self.mesh_device, hf_config=self.hf_config, params=params)
+            kv = GLM53Adapter().allocate_kv_cache(mesh_device=self.mesh_device, hf_config=self.hf_config, params=params)
+            return runtime, kv
+
     views = []
-    builder, _ = _synthetic_builder(mesh_device, device_params, views)
-    for stage in (R.StageSpec(0, 0, SPLIT[0]), R.StageSpec(1, SPLIT[0], SPLIT[1]), R.StageSpec(0, 0, SPLIT[0])):
+    builder = Builder(
+        adapter,
+        mesh_device,
+        adapter.load_hf_config(),
+        _ml4_params(linked),
+        dram_log=lambda what, v: views.append((what, v)),
+    )
+    for stage in (R.StageSpec(0, 1, 1), R.StageSpec(1, 2, 1), R.StageSpec(0, 1, 1)):
         runtime, kv = builder.build(stage)
         builder.teardown(runtime, kv)
         del runtime, kv
@@ -347,6 +375,20 @@ def test_reload_split_matches_undivided(mesh_device, device_params, tmp_path):
 PROMPT = "The capital of France is"  # raw completion after BOS: the CPU oracle's top-1 is " Paris"
 PARIS_ID = 13125  # oracle logits: " Paris" 28.52, runner-up 25.96 (reference/mistral_large_4/run_prompt.py)
 ML4_PROMPT_WINDOW, ML4_PROMPT_CHUNK = 8192, 2048  # the window a multiple of 4096 and of the chunk
+
+
+def _linked_ml4_cache(monkeypatch, tmp_path, root):
+    """The prepared 4x4 cache under ``root`` as a directory of symlinks: whatever start-up writes lands in
+    tmp_path, never in the shared cache."""
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
+
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
+    real = MistralLarge4Adapter().weight_cache_path(MESH, 0)
+    linked = tmp_path / "cache"
+    linked.mkdir()
+    for f in real.iterdir():
+        (linked / f.name).symlink_to(f)
+    return linked
 
 
 def _ml4_params(cache):
@@ -415,13 +457,7 @@ def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_pa
     root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
     if not root:
         pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of the prepared Mistral Large 4 cache")
-    # the cache as symlinks: whatever start-up writes lands in tmp_path, never in the shared cache
-    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
-    real = MistralLarge4Adapter().weight_cache_path(MESH, 0)
-    linked = tmp_path / "cache"
-    linked.mkdir()
-    for f in real.iterdir():
-        (linked / f.name).symlink_to(f)
+    linked = _linked_ml4_cache(monkeypatch, tmp_path, root)
     monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_PROMPT_WINDOW))
     adapter = MistralLarge4Adapter()
     hf_config = adapter.load_hf_config()
