@@ -10,6 +10,7 @@
 #include "api/core_local_mem.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "ttnn/cpp/ttnn/operations/ccl/common/kernels/moe_utils.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_rc_choice.hpp"
 
 using namespace ttnn::operations::ccl::common;
 
@@ -248,6 +249,8 @@ void kernel_main() {
     constexpr ReplicateGroup axis = ReplicateGroup(cluster_axis);
     constexpr uint32_t dispatch_devices = axis == ReplicateGroup::COLS ? mesh_rows : mesh_cols;
     constexpr uint32_t tokens_per_device = tokens / dispatch_devices;
+    // The mapping carries a copy choice table in its last page (tilize_rc_choice.hpp)
+    constexpr bool rc_choice = get_named_compile_time_arg_val("rc_choice") == 1;
 
     // Compute width tile offset for this core
     uint32_t global_tile_offset = global_subtoken_offset / tile_width_bytes;
@@ -271,18 +274,37 @@ void kernel_main() {
     // ceil(tokens_this_core/2): BRISC's token count; must match tilize_reader.
     uint32_t brisc_tokens_capacity = tokens_this_core - tokens_this_core / 2;
 
-    // Wait for NCRISC to finish reading the mapping tensor
+    // Wait for NCRISC to finish reading the mapping tensor (NCRISC pushes every page, the table page too, at once)
     cb_mapping_tensor.wait_front(num_devices);
 
     // Get mapping base pointer (read by NCRISC)
     const uint32_t mapping_base = cb_mapping_tensor.get_read_ptr();
+
+    moe_rc::Group rc_group;
+    bool rc_on = false;
+    uint32_t rc_hist[moe_rc::kGroupMax];
+    if constexpr (rc_choice) {
+        constexpr uint32_t group =
+            axis == ReplicateGroup::COLS ? linearized_mesh_coord % mesh_cols : linearized_mesh_coord / mesh_cols;
+        constexpr uint32_t pos =
+            axis == ReplicateGroup::COLS ? linearized_mesh_coord / mesh_cols : linearized_mesh_coord % mesh_cols;
+        rc_on = moe_rc::setup(
+            reinterpret_cast<const uint16_t*>(mapping_base + num_devices * aligned_mapping_page_size),
+            group,
+            pos,
+            rc_group);
+        for (uint32_t li = 0; li < moe_rc::kGroupMax; ++li) {
+            rc_hist[li] = 0;
+        }
+    }
 
     // Build local_expert_ids array - experts that map to this device
     uint16_t* expert_to_device_map =
         reinterpret_cast<uint16_t*>(mapping_base + linearized_mesh_coord * aligned_mapping_page_size);
     uint16_t local_expert_ids[experts_per_device];
     uint32_t local_expert_count = 0;
-    for (uint32_t i = 0; i < experts; i++) {
+    // the copy choice scan finds the local slots through the table instead
+    for (uint32_t i = 0; i < (rc_on ? 0 : experts); i++) {
         uint16_t expert_mesh_coord = expert_to_device_map[i];
         if (expert_mesh_coord == linearized_mesh_coord) {
             if (local_expert_count < experts_per_device) {
@@ -323,8 +345,46 @@ void kernel_main() {
     uint32_t prev_device_in_group = UINT32_MAX;
     const uint16_t* source_device_mapping = nullptr;
 
+    // Copy choice scan (as tilize_reader.cpp's): the group's histogram, and the ids of this chip's home and copy slots
+    if constexpr (rc_choice) {
+        for (uint32_t t = brisc_token_start_runtime; rc_on && t < brisc_token_end_runtime; t++) {
+            const uint16_t* token_indices =
+                reinterpret_cast<const uint16_t*>(indices_base + t * aligned_indices_page_size);
+            const uint16_t* token_scores =
+                reinterpret_cast<const uint16_t*>(scores_base + t * aligned_scores_page_size);
+            uint32_t* brisc_activation_l1_ptr = nullptr;
+            for (uint32_t k = 0; k < selected_experts_k; k++) {
+                const uint32_t li = token_indices[k] - rc_group.c0;  // ids below c0 wrap past ng
+                if (li >= rc_group.ng) {
+                    continue;
+                }
+                rc_hist[li]++;
+                const uint32_t e = rc_group.slot[li];
+                if (e == moe_rc::kNone) {
+                    continue;
+                }
+                if (brisc_activation_l1_ptr == nullptr) {
+                    brisc_activation_l1_ptr = reinterpret_cast<uint32_t*>(
+                        brisc_expert_activation_base + brisc_num_activated_tokens * aligned_activation_row_bytes);
+                    brisc_activation_l1_ptr[0] = t;
+                }
+                brisc_activation_l1_ptr[1 + e] = k;
+                brisc_activation_l1_ptr[1 + experts_per_device + e] = static_cast<uint32_t>(token_scores[k]);
+                uint32_t* brisc_e_t_entry = reinterpret_cast<uint32_t*>(
+                    brisc_e_t_buffer_base +
+                    (e * brisc_tokens_capacity + brisc_num_tokens_per_expert[e]) * e_t_entry_size);
+                brisc_e_t_entry[0] = t;
+                brisc_e_t_entry[1] = k;
+                brisc_num_tokens_per_expert[e]++;
+            }
+            if (brisc_activation_l1_ptr != nullptr) {
+                brisc_num_activated_tokens++;
+            }
+        }
+    }
+
     // Process BRISC's token range: [brisc_token_start_runtime, brisc_token_end_runtime)
-    for (uint32_t t = brisc_token_start_runtime; t < brisc_token_end_runtime; t++) {
+    for (uint32_t t = brisc_token_start_runtime; !rc_on && t < brisc_token_end_runtime; t++) {
         const uint32_t device_in_group = t / tokens_per_device;
 
         // Only update mapping pointer when device_in_group changes
@@ -400,6 +460,12 @@ void kernel_main() {
     uint32_t* brisc_counts_ptr = reinterpret_cast<uint32_t*>(cb_brisc_expert_counts.get_write_ptr());
     for (uint32_t e = 0; e < experts_per_device; e++) {
         brisc_counts_ptr[e] = brisc_num_tokens_per_expert[e];
+    }
+    if constexpr (rc_choice) {
+        if (rc_on) {
+            moe_rc::pack_hist(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(brisc_counts_ptr + experts_per_device), rc_hist);
+        }
     }
     cb_brisc_expert_counts.push_back(one_page);
 

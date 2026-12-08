@@ -68,21 +68,32 @@ class _TailDecode(TTMoEDecode):
             self._col = make_col_tensor(self._mesh)
         (x_t, d_x), (i_t, d_i), (s_t, d_s) = self._format_dispatch_inputs(tt_x, tt_indices, tt_scores)
         disp = cfg.dispatch.model_dump()
-        if rcl is not None:  # the copy is chosen after the dispatch: every chip of the column gets every token
-            disp["dispatch_algorithm"] = ttnn.DispatchAlgorithm.BROADCAST
+        disp_map = self.expert_state.tt_expert_mapping
+        if rcl is not None:  # the copy is chosen after the dispatch: every chip that may run it gets the token
+            disp_map = getattr(self.expert_state, "rc_disp_map", None)  # home + replica chips (tt/moe_rc.py)
+            if disp_map is None:
+                disp_map = self.expert_state.tt_expert_mapping
+                disp["dispatch_algorithm"] = ttnn.DispatchAlgorithm.BROADCAST
+            else:  # the only writer that reads the 0x5RCC entries
+                disp["dispatch_algorithm"] = ttnn.DispatchAlgorithm.SPARSE_MCAST_SHORTEST_PATH
         sparse, o_idx, o_sc = ttnn.experimental.all_to_all_dispatch_metadata(
             x_t,
             i_t,
             s_t,
-            self.expert_state.tt_expert_mapping,
+            disp_map,
             **disp,
             output_tensors=self.buffers.tt_dispatch_output_tensors,
             cross_device_semaphore=self.buffers.dispatch_global_semaphore,
         )
+        cmp_map = self.expert_state.tt_expert_mapping
         if rcl is not None:
-            from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
+            # the tilize cores choose (the mapping's extra page is the choice table), or the rc_choice op renames ids
+            cmp_map = getattr(self.expert_state, "rc_cmp_map", None)
+            if cmp_map is None:
+                from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
 
-            moe_rc.rc_choice(o_idx, moe_rc.tables(self._mesh), rcl)
+                moe_rc.rc_choice(o_idx, moe_rc.tables(self._mesh), rcl)
+                cmp_map = self.expert_state.tt_expert_mapping
         if d_x:
             ttnn.deallocate(x_t)
         if d_s:
@@ -91,7 +102,7 @@ class _TailDecode(TTMoEDecode):
             sparse,
             o_idx,
             o_sc,
-            self.expert_state.tt_expert_mapping,
+            cmp_map,
             self.expert_state.tt_w0_w1,
             self.expert_state.tt_w2,
             layer_id=layer_id,
