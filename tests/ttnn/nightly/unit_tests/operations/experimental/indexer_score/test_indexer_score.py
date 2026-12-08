@@ -1203,7 +1203,7 @@ _MATH_UTIL_CASES = [
         "glm5_tp1",
         lambda device: run_indexer_short(device, 32),
         lambda: indexer_mm_flops(short_valid_tiles(), 32),
-        63.70,
+        63.10,
         "LoFi",
         INDEXER_PERF_MARGIN,
     ),

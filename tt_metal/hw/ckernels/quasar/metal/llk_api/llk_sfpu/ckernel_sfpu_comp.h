@@ -45,6 +45,8 @@ struct dst_container<DataFormat::UInt16> {
  *
  * @tparam FMT: SFPU DataFormat (sfpu_math). Int32 / Int16 / Int8 signed, UInt16 / UInt8 unsigned, or
  *         any IEEE float width (Float32/Float16/Float16_b all share the float path).
+ *         Int8 / UInt8 mean a 16-bit Dest; with a 32-bit Dest an 8-bit integer is a whole word, so
+ *         the caller passes Int32 for an 8-bit output there instead (#67811).
  *
  * @todo Once sfpi adds an 8-bit dst_reg[0] conversion (vSMag8/vUInt8), add Int8→vSMag8 /
  *       UInt8→vUInt8 to dst_container and drop the is_raw8 raw-SFPLOAD branches so 8-bit follows the

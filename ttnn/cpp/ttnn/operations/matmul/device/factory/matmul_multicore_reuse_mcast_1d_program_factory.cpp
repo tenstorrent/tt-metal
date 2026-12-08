@@ -16,7 +16,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
@@ -240,7 +240,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
     // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = (in1_is_locally_sharded || use_global_cb)
@@ -1251,7 +1251,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
     // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
@@ -3277,7 +3277,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
 
     // Mask-mode sparsity (the sparse matmul): the in0 sender and the in1 sender/writer read the mask
     // page and skip the batches it zeroes, and the in0 receivers and compute loop num_batch_compute
-    // times. Their batch loops scan in0_B outer batches of batchB groups each.
+    // times. Their batch loops scan in0_B outer batches of batchB groups each. In indexed mode
+    // (num_active > 0) the "mask" is the group id list instead: the in0 sender reads nothing, the in1
+    // sender/writer reads the ids only to check them, and every kernel loops num_active times.
     const bool use_sparsity = sparsity.has_value();
     if (use_sparsity) {
         TT_FATAL(
@@ -3308,7 +3310,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
     // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size =
@@ -3985,7 +3987,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 {"batchB", use_sparsity ? sparsity->batchB : 0u},
                 {"bcast_A", use_sparsity ? static_cast<uint32_t>(sparsity->bcast_A) : 1u},
                 {"get_batch_from_reader", use_sparsity ? static_cast<uint32_t>(sparsity->get_batch_from_reader) : 0u},
-                {"num_active", 0u},
+                {"num_active", use_sparsity ? sparsity->num_active : 0u},
             };
             if (use_sparsity) {
                 cta.insert({"sparsity_pagesize", mask_aligned_page_size});
@@ -4122,7 +4124,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                     {"out_subblock_tile_count", out_subblock_w * out_subblock_h},
                     {"MtNt", M * N},
                     {"compact_output", use_sparsity ? static_cast<uint32_t>(sparsity->compact_output) : 0u},
-                    {"num_active", 0u},
+                    {"num_active", use_sparsity ? sparsity->num_active : 0u},
                 },
             .hw_config = in1_sender_hw_config,
         };
@@ -5140,7 +5142,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
     // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);

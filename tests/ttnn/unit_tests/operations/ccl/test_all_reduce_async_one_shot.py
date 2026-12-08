@@ -294,6 +294,87 @@ def test_all_reduce_async_one_shot_refuses_narrow_tiles(mesh_device, expect_erro
         _ar(mesh_device, inp, buf, sems[0], mem, one_shot=True)
 
 
+@pytest.mark.parametrize("device_params", FABRICS[:1], indirect=True)
+@pytest.mark.parametrize("mesh_device", MESH_1X8, indirect=True)
+@pytest.mark.parametrize("one_shot", [False, True])
+def test_all_reduce_async_refuses_row_major_layout(mesh_device, expect_error, one_shot):
+    """ROW_MAJOR inputs must fail validation with RuntimeError instead of dividing by zero in program creation."""
+    tp, mem, sems, buf = _setup(mesh_device)
+    grid = mem.shard_spec.grid
+    rm_mem = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [1, DIM // grid.num_cores()], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    full, _ = _random(tp, 1, seed=8)
+    inp = ttnn.from_torch(
+        full,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=rm_mem,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=1),
+    )
+    with expect_error(RuntimeError, "TILE layout for input tensor"):
+        _ar(mesh_device, inp, buf, sems[0], rm_mem, one_shot=one_shot)
+
+
+@pytest.mark.parametrize("device_params", FABRICS[:1], indirect=True)
+@pytest.mark.parametrize("mesh_device", MESH_1X8, indirect=True)
+@pytest.mark.parametrize("one_shot", [False, True])
+def test_all_reduce_async_refuses_row_major_buffer(mesh_device, expect_error, one_shot):
+    """ROW_MAJOR intermediate buffers must fail validation even when the input tensor is TILE."""
+    tp, mem, sems, _ = _setup(mesh_device)
+    grid = mem.shard_spec.grid
+    rm_buf_mem = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [ttnn.TILE_SIZE, DIM * tp // grid.num_cores()], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    rm_buf = ttnn.from_torch(
+        torch.zeros([1, 1, ttnn.TILE_SIZE, DIM * tp]),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=rm_buf_mem,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    full, _ = _random(tp, 8, seed=9)
+    inp = _partials_host(mesh_device, full).to(mesh_device, mem)
+    with expect_error(RuntimeError, "TILE layout for buffer tensor"):
+        _ar(mesh_device, inp, rm_buf, sems[0], mem, one_shot=one_shot)
+
+
+@pytest.mark.parametrize("device_params", FABRICS[:1], indirect=True)
+@pytest.mark.parametrize("mesh_device", MESH_1X8, indirect=True)
+@pytest.mark.parametrize("bad_side", ["input", "output"])
+@pytest.mark.parametrize("shard_w", [16, 48], ids=["below_tile_hw", "non_multiple_tile_hw"])
+def test_all_reduce_async_refuses_invalid_shard_volume(mesh_device, expect_error, bad_side, shard_w):
+    """Default path must reject shard volumes that are not a non-zero multiple of TILE_HW (32x32)."""
+    tp, mem, sems, buf = _setup(mesh_device)
+    bad_mem = _width_mem(shard_w)
+    if bad_side == "input":
+        ncores = GRID[0] * GRID[1]
+        g = torch.Generator().manual_seed(10)
+        full = torch.randn(1, tp, ttnn.TILE_SIZE, shard_w * ncores, generator=g).to(torch.bfloat16)
+        inp = ttnn.from_torch(
+            full,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            tile=ttnn.Tile((32, 16)),
+            device=mesh_device,
+            memory_config=bad_mem,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=1),
+        )
+        out_mem = mem
+    else:
+        full, _ = _random(tp, 8, seed=11)
+        inp = _partials_host(mesh_device, full).to(mesh_device, mem)
+        out_mem = bad_mem
+    with expect_error(RuntimeError, "non-zero multiple of one 32x32 tile"):
+        _ar(mesh_device, inp, buf, sems[0], out_mem, one_shot=False)
+
+
 @pytest.mark.parametrize("device_params", [_fabric_params(ttnn.FabricConfig.FABRIC_1D, 16 << 20)], indirect=True)
 @pytest.mark.parametrize("mesh_device", MESH_1X8, indirect=True)
 def test_all_reduce_async_one_shot_latency(mesh_device):

@@ -414,6 +414,12 @@ std::optional<MemoryConfig> TensorSpec::populate_legacy_shard_spec_from_nd() con
         return std::nullopt;
     }
 
+    // A ROW_MAJOR 2D shard must be as wide as a multiple of the width alignment, which can exceed an ND shard's width:
+    // a custom alignment of 32 with a 48-wide shard gives lcm 96. Keep such a tensor ND-sharded.
+    if (layout() == Layout::ROW_MAJOR && shard_shape[1] % tensor_layout_.get_alignment()[-1] != 0) {
+        return std::nullopt;
+    }
+
     ShardSpec shard_spec(nd_shard_spec.grid, shard_shape, nd_shard_spec.orientation);
 
     // Check that the number of shards fits onto the cores

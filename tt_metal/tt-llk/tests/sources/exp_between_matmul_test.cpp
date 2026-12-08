@@ -74,7 +74,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_A_<>(L1_ADDRESS(buffer_A[t]), formats.unpack_A_src, formats.unpack_A_dst);
         }
         _llk_unpack_A_uninit_();
-        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, FACE_R_DIM, FACE_R_DIM, num_faces_A, num_faces_B, false, false);
+        _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
     {
@@ -123,8 +123,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         tile_b,
                         TILE_SIZE_UNPACK_A,
                         TILE_SIZE_UNPACK_B,
-                        /* partial face */ false,
-                        /* partial face */ false,
+                        ckernel::DEFAULT_TENSOR_SHAPE,
+                        ckernel::DEFAULT_TENSOR_SHAPE,
                         CT_DIM,
                         RT_DIM,
                         KT_DIM);
@@ -178,14 +178,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         _llk_math_eltwise_unary_datacopy_uninit_();
         _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL>(
-            /* tile A */ TILE_R_DIM,
-            /* tile A */ TILE_C_DIM,
-            /* tile B */ TILE_R_DIM,
-            /* tile B */ TILE_C_DIM,
-            /* partial face */ false,
-            UNPACK_TRANSPOSE_FACES,
-            CT_DIM,
-            RT_DIM);
+            ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
         test_utils::call_unary_sfpu_operation_init<
             EXP_OP,
             false /* APPROX_MODE */,

@@ -30,7 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from block_stages import (  # noqa: E402
     CALLS,
     CASE_PARAMS,
+    LARGE_PARAMS,
     PARAMS,
+    SNAP,
     BlockStages,
     host_weights,  # noqa: F401 (the module's host weight cache fixture)
     skip_unless_galaxy,
@@ -47,14 +49,14 @@ from op_checks import (  # noqa: E402
 
 OPS = {"routed_experts_combine": BLOCK_OPS["routed_experts_combine"]}
 # The op's traced device time (us; the slowest chip, median of PERF_RUNS replays) by case id and routing, on a
-# Blackhole Galaxy. The 8x4 hotchip rows are a capped (8 kW) CI Galaxy's: one chip runs most of the experts and
-# throttles there (2043.1 / 2890.3 us uncapped).
+# Blackhole Galaxy. The 8x4 rows: the moe_block CI leg on a 14 kW Galaxy (bh_sc1_high_power), the mean of two runs,
+# re-centred where a routing moved 1% or more.
 COMBINE_US = {
-    "dsv41_flash-8x4-5120": {"uniform": 692.5, "zipf": 908.3, "hotchip": 1181.0},
+    "dsv41_flash-8x4-5120": {"uniform": 618.9, "zipf": 720.5, "hotchip": 953.3},
     "glm53-4x4-y-5120": {"uniform": 1207.4, "zipf": 1462.8, "hotchip": 2828.7},
-    "glm53-8x4-5120": {"uniform": 673.5, "zipf": 1123.9, "hotchip": 2166.5},
+    "glm53-8x4-5120": {"uniform": 671.9, "zipf": 989.8, "hotchip": 1787.3},
     "kimi_k3-4x4-y-2560": {"uniform": 2724.4, "zipf": 2760.0, "hotchip": 3148.6},
-    "kimi_k3-8x4-5120": {"uniform": 1447.1, "zipf": 1614.7, "hotchip": 3237.5},
+    "kimi_k3-8x4-5120": {"uniform": 1255.1, "zipf": 1444.6, "hotchip": 2669.4},
     "minimax_m3-2x4-2048": {"uniform": 1344.7, "zipf": 1434.4, "hotchip": 1965.2},
     "minimax_m3-2x4-4096": {"uniform": 1422.0, "zipf": 1802.9, "hotchip": 3070.9},
     "minimax_m3-2x4-5120": {"uniform": 1496.9, "zipf": 2109.6, "hotchip": 3686.9},
@@ -85,6 +87,28 @@ def test_experts_combine_determinism(case, routing, mesh_device, device_params, 
         for _ in range(CALLS):
             det.add({"y_own": op()})  # (y_own: one persistent buffer, the marker cloned the first call's)
         det.assert_identical(f"experts + combine {case.id} {routing}")
+    finally:
+        op.close()
+
+
+@LARGE_PARAMS
+@pytest.mark.timeout(1800)
+def test_experts_combine_large_terms(case, routing, mesh_device, device_params, host_weights):
+    """Large weighted rows (the down weights x 2^10): right against torch and bit-identical over CALLS calls - the
+    snap's counts from 2^23 up (|term| >= 2^23 q) are exact like the small ones."""
+    skip_unless_galaxy()
+    op = BlockStages(mesh_device, case, host_weights)
+    try:
+        op.route(routing)
+        det = DeterminismMarker(mesh_device)
+        for _ in range(CALLS):
+            det.add({"y_own": op()})
+        det.assert_identical(f"experts + combine {case.id} {routing}")
+        got = op.check(op(), f"{case.id} {routing}")
+        # (a sum past K x 2^23 q has a term past 2^23 q: the large range was exercised)
+        big = (got.abs() >= op.K * 2**23 * SNAP).sum().item()
+        logger.info(f"LARGE {case.id}: {big} outputs past K x 2^23 q = {op.K * 2**23 * SNAP:g}")
+        assert big > 0, f"{case.id}: no output past K x 2^23 q - the test did not reach the snap's large range"
     finally:
         op.close()
 

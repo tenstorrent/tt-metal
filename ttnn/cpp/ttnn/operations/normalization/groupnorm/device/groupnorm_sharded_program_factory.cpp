@@ -1139,18 +1139,30 @@ tt::tt_metal::ProgramDescriptor GroupNormDeviceOperation::GroupNormShardedProgra
     CBDescriptor ex_global_desc{
         .total_size = static_cb.ex_global_CB_size,
         .core_ranges = all_cores,
-        .format_descriptors =
-            {{CBFormatDescriptor{
-                  .buffer_index = static_cast<uint8_t>(ex_global_cb_index),
-                  .data_format = cb_data_format,
-                  .page_size = single_tile_size,
-              },
-              CBFormatDescriptor{
-                  .buffer_index = static_cast<uint8_t>(ex_cb_index),
-                  .data_format = cb_data_format,
-                  .page_size = single_tile_size,
-              }}},
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(ex_global_cb_index),
+            .data_format = cb_data_format,
+            .page_size = single_tile_size,
+        }}},
     };
+    // ex: the mcast sender's compute writes the combined statistic here, and its reader copies it
+    // into ex_global (locally and to the receivers). It needs its own memory so the reader can be
+    // ex_global's only filler on every core. Welford never touches c_9, so it stays on ex_global's
+    // allocation there.
+    CBFormatDescriptor ex_format{
+        .buffer_index = static_cast<uint8_t>(ex_cb_index),
+        .data_format = cb_data_format,
+        .page_size = single_tile_size,
+    };
+    if (use_welford) {
+        ex_global_desc.format_descriptors.push_back(ex_format);
+    } else {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = single_tile_size,
+            .core_ranges = all_cores,
+            .format_descriptors = {{ex_format}},
+        });
+    }
     if (fp32_sfpu_normalizer) {
         ex_global_desc.format_descriptors.push_back(CBFormatDescriptor{
             .buffer_index = static_cast<uint8_t>(ex_global_fp32_alias_index),
