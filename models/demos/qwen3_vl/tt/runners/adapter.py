@@ -9,7 +9,8 @@ Plugs into ``models/demos/common/prefill/runners/prefill_runner.py`` (``PREFILL_
 
 Env: ``PREFILL_HF_MODEL`` / ``HF_MODEL`` (checkpoint dir), ``TT_CACHE_PATH`` (weight cache root, as ``ModelArgs`` reads
 it), ``QWEN3_VL_PREFILL_PRECISION`` (accuracy | performance, default accuracy), ``QWEN3_VL_PREFILL_WARM`` (prefill
-lengths compiled at start-up, comma-separated).
+lengths compiled at start-up, comma-separated), ``PREFILL_MEDIA_STORE_*`` (the media embedding store the media service
+writes image values into; ``models.common.multimedia_store.config``; unset: text only).
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ class Qwen3VLPrefillAdapter(PrefillModelAdapter):
     prefill_trace_default = ""
     default_gate_mode = "DEVICE_FP32"  # unused (dense)
     supports_pretrained = False
+    supports_media = True
+    media_reader = None  # injected by tests; else opened from PREFILL_MEDIA_STORE_* in build_runtime
 
     def load_hf_config(self):
         from transformers import AutoConfig
@@ -93,6 +96,19 @@ class Qwen3VLPrefillAdapter(PrefillModelAdapter):
             num_users=params.num_users,
             num_layers=int(getattr(hf_config, "num_hidden_layers", self.model_config.NUM_LAYERS)),
         )
+        reader = self.media_reader
+        if reader is None:
+            from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
+
+            store = MediaEmbeddingStoreConfig.from_env()
+            if store is not None:
+                from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+
+                reader = self.media_reader = MooncakeEmbeddingReader.open(store)
         return TtQwen3VLPrefillRuntime(
-            mesh_device=mesh_device, prefill=prefill, config=rc, warm_lengths=warm_lengths_from_env()
+            mesh_device=mesh_device,
+            prefill=prefill,
+            config=rc,
+            warm_lengths=warm_lengths_from_env(),
+            media_reader=reader,
         )
