@@ -109,8 +109,13 @@ NonzeroResultSpec NonZeroIndicesDeviceOperation::compute_output_specs(
     // page (not [1,1,N,4]) so the NOC write can flush the whole buffer in one {.page_id=0} transfer.
     // Layout is always INTERLEAVED (validated above); honour the caller's requested buffer_type
     // so that memory_config=L1_MEMORY_CONFIG produces an L1 output rather than silently using DRAM.
-    const uint32_t flat_n = static_cast<uint32_t>(tensor_args.input.logical_shape().volume());
-    const ttnn::Shape indices_shape({1, 1, 1, flat_n * 4});
+    // Compute the width in 64 bits and check it fits before narrowing, so a large volume can't wrap.
+    const uint64_t indices_width = static_cast<uint64_t>(tensor_args.input.logical_shape().volume()) * 4;
+    TT_FATAL(
+        indices_width <= std::numeric_limits<uint32_t>::max(),
+        "non_zero_indices: output indices width {} (4 x input volume) exceeds uint32_t representable range",
+        indices_width);
+    const ttnn::Shape indices_shape({1, 1, 1, static_cast<uint32_t>(indices_width)});
     const tt::tt_metal::MemoryConfig output_mc{
         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, args.output_memory_config.buffer_type()};
     TensorLayout layout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), output_mc);
