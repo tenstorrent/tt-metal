@@ -22,11 +22,22 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter import (  # noqa: 
 )
 
 
-def make(B=4, mrope=True, context=8192):
+def make(B=4, mrope=True, context=8192, io=None):
     model = fk.FakeMtp(B, context)
     drv = fk.FakeDriver(model)
     ms = type("MS", (), {"calls": 0, "reset_programs": classmethod(lambda cls: setattr(cls, "calls", cls.calls + 1))})
-    return Qwen4MTPForCausalLM(model, drv, None, B, context, mrope=mrope, ms_cls=ms), model, drv, ms
+    return Qwen4MTPForCausalLM(model, drv, io, B, context, mrope=mrope, ms_cls=ms), model, drv, ms
+
+
+def make_traced(B=4, context=8192):
+    """An adapter whose io.sync, model.reset_state / commit / close and driver prefills append to ONE event list (the order the S1 audit F2 / F3 fences are about)."""
+    ev = []
+    io = type("IO", (), {"sync": lambda self: ev.append("sync")})()
+    a, model, drv, ms = make(B, context=context, io=io)
+    for obj, name in ((model, "reset_state"), (model, "commit"), (model, "close"), (drv, "prefill_forward")):
+        f = getattr(obj, name)
+        setattr(obj, name, lambda *x, f=f, name=name, **k: (ev.append(name), f(*x, **k))[1])
+    return a, model, drv, ev
 
 
 def prompt(seed, n):
@@ -313,7 +324,14 @@ def test_factory_refuses_unvalidated_configurations(expect_error):
         ((bad_mesh, 4, 8192), "MeshShape"),
         ((mesh, 32, 8192), "not in"),
         ((mesh, 5, 8192), "not in"),
-        ((mesh, 4, 16384), "outside 1..8192"),
+        ((mesh, 4, 16384), "multiple of 128 in 256..8192"),
+        (
+            (mesh, 4, 8000),
+            "multiple of 128 in 256..8192",
+        ),  # S1 audit F7: SlotTable / plan_chunks need a multiple of 128
+        ((mesh, 4, 8320), "multiple of 128 in 256..8192"),
+        ((mesh, 4, 128), "multiple of 128 in 256..8192"),
+        ((mesh, 4, 0), "multiple of 128 in 256..8192"),
     ):
         with expect_error(ValueError, match):
             Qwen4MTPForCausalLM.initialize_vllm_model(None, *args)
@@ -331,6 +349,52 @@ def test_warmup_covers_both_lane_pairs_then_decode_traces_and_leaves_no_state():
     assert len(model.rounds) == 1 + ad.TRACE_WARMUP_ROUNDS and not model.pending and model.resets == 2
     assert all((p == ad.PARK_POS).all() and (x == 0).all() for x, _, p in model.rounds)
     assert not np.concatenate([c[1] for c in model.commits]).any()
+
+
+def test_warmup_compiles_every_padded_chunk_width_on_lane_0_and_a_spread_on_the_other_pair():
+    """S1 audit F4: SP4 pads the last chunk to a multiple of 128 (full chunks 4096): 32 first-chunk widths, all of them on lane 0; both multi-chunk shapes (4100, 8000); the other pair's lane gets a spread."""
+    a, _, drv, _ = make(8)
+    a.warmup_model_prefill(None, False)
+    width = lambda n: min(4096, -(-n // 128) * 128)  # noqa: E731
+    lane0 = [n for _, lane, n in drv.log if lane == 0]
+    lane4 = [n for _, lane, n in drv.log if lane == 4]
+    assert {width(n) for n in lane0} == set(range(128, 4097, 128)) and {4100, 8000} <= set(lane0)
+    assert len(lane0) == len(set(lane0)) and {128, 2048, 4096, 8000} <= set(lane4)
+    small, _, drv2, _ = make(4, context=1024)  # lengths clip to context - 2 and are not repeated
+    small.warmup_model_prefill(None, False)
+    assert all(n <= 1022 for _, _, n in drv2.log)
+    assert len([1 for _, lane, _ in drv2.log if lane == 0]) == len({n for _, lane, n in drv2.log if lane == 0})
+
+
+def test_the_warmup_lengths_can_be_overridden_by_env(monkeypatch):
+    assert (
+        ad.WARMUP_LENS[-2:] == (4100, 8000)
+        and len(ad.WARMUP_LENS) == 34
+        and ad.WARMUP_LENS_PAIR == (128, 2048, 4096, 8000)
+    )
+    monkeypatch.setenv("QWEN4_SERVER_WARMUP_LENS", "128,256")
+    assert ad._lens("QWEN4_SERVER_WARMUP_LENS", ()) == (128, 256)
+    monkeypatch.setenv("QWEN4_SERVER_WARMUP_LENS", "")
+    assert ad._lens("QWEN4_SERVER_WARMUP_LENS", (1,)) == ()
+
+
+def test_the_host_fences_of_the_s1_audit_f2_and_f3():
+    """io.sync after each warmup reset_state, at the end of the prefill loop (once, after every row's prefill), and after _flush before model.close."""
+    a, model, drv, ev = make_traced(8)
+    a.warmup_model_prefill(None, False)
+    assert ev[-2:] == ["reset_state", "sync"] and ev.count("sync") == 1
+    del ev[:]
+    a.warmup_model_decode(None, True)
+    assert ev[-2:] == ["reset_state", "sync"]
+    del ev[:]
+    toks = torch.tensor([prompt(1, 6), prompt(2, 6)], dtype=torch.int64)
+    a.prefill_forward(toks, None, None, prompt_lens=np.array([6, 6]), start_pos=np.array([0, 0]), empty_slots=[0, 1])
+    assert ev == ["prefill_forward", "prefill_forward", "sync"]  # one fence after the loop, none between the rows
+    z = np.zeros(8, dtype=np.int64)
+    a._round(z, z, np.full(8, ad.PARK_POS, dtype=np.int64))  # a round whose propose never ran: _flush commits it
+    del ev[:]
+    a.release_persistent_capture()
+    assert ev == ["commit", "sync", "close"]
 
 
 def test_release_persistent_capture_closes_the_model_and_resets_programs():

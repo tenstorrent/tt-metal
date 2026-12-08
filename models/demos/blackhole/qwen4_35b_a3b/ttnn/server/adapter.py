@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -50,7 +51,18 @@ ADMITTED_B = (
 PARK_POS = 0  # position of an idle lane's dummy round (any value in [0, context - 2])
 RING_CHIPS = (0, 1, 2, 3)
 DEFAULT_ROOT = "/home/ttuser/ssinghal/qwen4_weights_dev/full_chain_1"
-WARMUP_LENS = tuple(int(x) for x in os.environ.get("QWEN4_SERVER_WARMUP_LENS", "128,4100,8000").split(",") if x)
+
+
+def _lens(name, default):
+    raw = os.environ.get(name)
+    return default if raw is None else tuple(int(x) for x in raw.split(",") if x)
+
+
+# S1 audit F4: the SP4 chunk width is ceil(n / 128) * 128 (full chunks 4096), so every first-chunk width is 128 .. 4096 step 128 (32 widths): lane 0 warms ALL of them (plus 4100 / 8000 for the multi-chunk path: a continuation chunk of
+# width 128 / 3968), the other QSA pair's lane a spread.  Not warmed (compiled on first use, a latency spike of a program build, nothing persistent): the 28 other continuation-chunk widths (prompts > 4096 tokens whose remainder pads to
+# 256 .. 3840).  Overrides (comma lists): QWEN4_SERVER_WARMUP_LENS (lane 0) / QWEN4_SERVER_WARMUP_LENS_PAIR (the other pair's lane), e.g. to trade warm-boot seconds against first-use spikes.
+WARMUP_LENS = _lens("QWEN4_SERVER_WARMUP_LENS", tuple(range(128, 4097, 128)) + (4100, 8000))
+WARMUP_LENS_PAIR = _lens("QWEN4_SERVER_WARMUP_LENS_PAIR", (128, 2048, 4096, 8000))
 TRACE_WARMUP_ROUNDS = 6  # the stage traces and the commit trace capture during the first rounds (round 0 eager)
 
 
@@ -130,9 +142,11 @@ class Qwen4MTPForCausalLM:
             )
         if max_batch_size not in ADMITTED_B:
             raise ValueError(f"max_num_seqs {max_batch_size} not in {ADMITTED_B}")
-        if not 1 <= max_seq_len <= 8192:
+        if (
+            max_seq_len % 128 or not 256 <= max_seq_len <= 8192
+        ):  # SP4 SlotTable / plan_chunks need a multiple of 128 (driver.py), build_driver max_ctx is 8192 (S1 audit F7)
             raise ValueError(
-                f"max_model_len {max_seq_len} outside 1..8192 (D-330 6: 16K / 32K are an S4 validation item)"
+                f"max_model_len {max_seq_len}: need a multiple of 128 in 256..8192 (D-330 6: 16K / 32K are an S4 validation item)"
             )
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers
 
@@ -193,6 +207,11 @@ class Qwen4MTPForCausalLM:
         self._warmed_prefill = False
         self.stats = SimpleNamespace(rounds=0, prefills=0, flushes=0)
 
+    def _sync(self):
+        """Host fence on the mesh (the demo's ``entry._sync``): ``io`` is None in the host tests."""
+        if self.io is not None:
+            self.io.sync()
+
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
         """Sentinel: the KV / state is model-owned (allocated at build, D-177: nothing is allocated later)."""
         return [(None, None)] * int(num_layers)
@@ -203,13 +222,23 @@ class Qwen4MTPForCausalLM:
         if self._warmed_prefill:
             return
         pair = max(1, self.B // 2)
-        for lane in sorted({0, pair}):  # lane // (B / 2) = QSA pair
-            for n in WARMUP_LENS:
-                n = min(n, self.context - 2)
+        t0, done = time.perf_counter(), 0
+        for lane, lens in ((0, WARMUP_LENS), (pair, WARMUP_LENS_PAIR)):  # lane // (B / 2) = QSA pair
+            for n in sorted({min(n, self.context - 2) for n in lens}):
                 self._bind_and_prefill(lane, [1 + (i % 1000) for i in range(n)])
                 self._release_lane(lane)
+                done += 1
         self.model.reset_state()  # whole batch: allowed here, nothing is live (also zeroes the MTP draft layer)
+        self._sync()
         self._warmed_prefill = True
+        logger.info(
+            "[qwen4] prefill warmup: %d SP4 prefills (lane 0: %d lengths, lane %d: %d) in %.1f s",
+            done,
+            len(WARMUP_LENS),
+            pair,
+            len(WARMUP_LENS_PAIR),
+            time.perf_counter() - t0,
+        )
 
     def warmup_model_decode(self, kv_cache=None, enable_trace=False, *args, **kwargs):
         """Idle rounds: round 0 compiles eagerly, the first rounds capture the stage traces and the commit trace."""
@@ -221,6 +250,7 @@ class Qwen4MTPForCausalLM:
             self._commit(np.zeros(self.B, dtype=bool))
         if enable_trace:
             self.model.reset_state()
+            self._sync()
 
     # ------------------------------------------------------------------------------------------------------------------ prefill
     def prefill_forward(
@@ -253,6 +283,7 @@ class Qwen4MTPForCausalLM:
             lane = self.lanes.lane[slots[i]]
             self._release_lane(lane)  # a preempted / resumed request re-prefills into a lane that may still be bound
             first.append(self._bind_and_prefill(lane, [int(t) for t in tokens[i, : ends[i]]]))
+        self._sync()  # S1 audit F3: the host-visible fence entry.prefill_batch has after its prefill loop
         ids = torch.tensor(first, dtype=torch.int32).reshape(N, 1)
         return (ids, torch.zeros(N, dtype=torch.int64)) if self.mrope else ids  # text-only: zero M-RoPE delta
 
@@ -383,6 +414,7 @@ class Qwen4MTPForCausalLM:
         """Called while the mesh is still open (the plugin disables the fabric after closing it)."""
         logger.info("[qwen4] release_persistent_capture: start")
         self._flush()
+        self._sync()  # S1 audit F2: a committed last round may still be replaying (non-blocking) when the traces are released
         for lane in list(self._tags):
             self._release_lane(lane)
         self.model.close()
