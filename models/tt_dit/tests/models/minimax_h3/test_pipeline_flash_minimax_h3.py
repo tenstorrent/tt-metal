@@ -28,6 +28,7 @@ from .common_av import (
     is_host,
     log_pipeline_perf,
     run_warm_generation,
+    warm_quietly,
     weights_dir,
 )
 
@@ -68,19 +69,24 @@ def test_flash_end_to_end(mesh_device, reset_seeds, task, num_forwards, duration
         task=pipeline_task,
         dit_fsdp=None if is_ref2va else False,
         vae_output_type="yuv420",
+        # The served warm-up walks every clip length and prompt layout, which alone outlasts a 600 s device job:
+        # this case warms only its own request.
+        warmup=False,
     )
-    benchmark_profiler = BenchmarkProfiler()
-    output = run_warm_generation(
-        pipeline,
-        PROMPT,
+    request = dict(
         **conditioning,
         num_frames=num_frames,
         height=HEIGHT,
         width=WIDTH,
         num_inference_steps=num_inference_steps,
         seed=SEED,
-        profiler=benchmark_profiler,
     )
+    # The first call compiles the request's programs and captures the audio decode trace, the second replays that
+    # trace once: the timed call is then a repeat request that compiles nothing.
+    for _ in range(2):
+        warm_quietly(pipeline, PROMPT, warmup_steps=None, **request)
+    benchmark_profiler = BenchmarkProfiler()
+    output = run_warm_generation(pipeline, PROMPT, **request, profiler=benchmark_profiler)
 
     log_pipeline_perf(
         benchmark_profiler,
