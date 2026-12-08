@@ -215,19 +215,22 @@ def _expected_stems(layer: int) -> set[str]:
         if layer == 0
         else {f"routed_expert.local_{le}_{p}" for le in range(8) for p in ("gate", "up", "down")}
     )
+    if layer not in (17, 18, 21, 22):  # a "shared" indexer layer owns no indexer
+        mla |= {
+            f"mla.indexer_{n}"
+            for n in ("wk", "k_norm", "k_norm_bias", "weights_proj", "wq_b_kshard", "q_input_norm", "q_input_norm_bias")
+        } | {"mla.indexer_ssmax"}
     return {f"layer_{layer}.{s}" for s in {"attn_norm_weight", "ffn_norm_weight"} | mla | ffn}
 
 
 @needs_mock
 @pytest.mark.parametrize("layer", REAL_LAYERS)
 def test_prepared_layer_cache(monkeypatch, mock_mesh, layer):
-    """The layer's cache holds exactly what the build writes. The start-up check also asks for the indexer tensorbins
-    of a ``full`` indexer layer, which the build does not write yet (tt_metal_tracker-5nmd.2.9), so only a ``shared``
-    layer's cache is complete today."""
+    """The layer's cache holds exactly what the build writes, and the start-up check calls it complete."""
     cache = _cache_path(monkeypatch)
     stems = {p.name.split("_dtype_")[0] for p in cache.iterdir() if p.name.startswith(f"layer_{layer}.")}
     assert stems == _expected_stems(layer)
-    assert W.layer_cache_complete(cache, layer, mock_mesh, CONFIG) == (CONFIG.indexer_types[layer] == "shared")
+    assert W.layer_cache_complete(cache, layer, mock_mesh, CONFIG), f"layer {layer} cache incomplete at {cache}"
     experts = [p.name for p in cache.iterdir() if p.name.startswith(f"layer_{layer}.routed_expert.")]
     assert all("_dtype_BFLOAT4_B_" in name for name in experts)
 

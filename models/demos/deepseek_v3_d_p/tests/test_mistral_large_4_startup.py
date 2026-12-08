@@ -15,7 +15,7 @@ loading placeholders. These host tests pin that check against hand-written file 
 * every one of those files is needed: one missing makes the cache incomplete.
 
 Plus the adapter's start-up: LeRoPE alpha from the checkpoint, and no pending entry for this item. One device test
-runs adapter.build_runtime on the prepared cache (a complete and an incomplete stage) and checks it writes nothing.
+runs adapter.build_runtime on the prepared cache (complete stages and an incomplete one) and checks it writes nothing.
 """
 
 from __future__ import annotations
@@ -228,6 +228,30 @@ def _stage_params(cache_path: Path, first_layer: int, num_layers: int):
     )
 
 
+@pytest.fixture
+def linked_cache(tmp_path, monkeypatch):
+    """The prepared cache (``$TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE``) as a directory of symlinks under the adapter's
+    weight_cache_path rule: start-up reads through them, and anything it writes lands here, never in the shared
+    cache. Yields (the linked mesh directory, the real one)."""
+    import os
+
+    root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
+    if not root:
+        pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
+    real = MistralLarge4Adapter().weight_cache_path(MESH_SHAPE, SP_AXIS)
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
+    linked = MistralLarge4Adapter().weight_cache_path(MESH_SHAPE, SP_AXIS)
+    assert linked.relative_to(tmp_path) == real.relative_to(root)
+    for f in real.iterdir():
+        (linked / f.name).symlink_to(f)
+    before = {f.name: f.stat().st_mtime_ns for f in real.iterdir()}
+    yield linked, real
+    written = sorted(f.name for f in linked.iterdir() if not f.is_symlink())
+    assert not written, f"start-up wrote {written}"
+    assert {f.name: f.stat().st_mtime_ns for f in real.iterdir()} == before, "the shared cache changed"
+
+
 @pytest.mark.parametrize(
     "mesh_device",
     [
@@ -240,41 +264,39 @@ def _stage_params(cache_path: Path, first_layer: int, num_layers: int):
     indirect=True,
 )
 @pytest.mark.parametrize(
-    "first_layer, num_layers, error, message",
+    "first_layer, num_layers, refused",
     [
-        # Layer 17 (MoE, shared indexer, owns its KV) is complete in the prepared cache: start-up passes the check and
-        # loads from it until the model's construction refuses the layer's direct-Q sparse attention (.2.9).
-        pytest.param(17, 1, NotImplementedError, "5nmd.2.9", id="layer17-complete"),
-        # The first stage (embedding, dense layer 0, MoE layer 1) is not: refused before anything is loaded.
-        pytest.param(0, 2, RuntimeError, "is not complete", id="layers0-1-incomplete"),
+        # First stage: embedding, dense layer 0, MoE layer 1 (full indexers, own KV).
+        pytest.param(0, 2, False, id="layers0-1"),
+        # Layer 17: MoE, a shared indexer layer (reuses the previous stage's top-k), not a first stage.
+        pytest.param(17, 1, False, id="layer17"),
+        # Layer 2 is not in the prepared cache: refused before anything is loaded.
+        pytest.param(0, 3, True, id="layers0-2-incomplete"),
     ],
 )
 @pytest.mark.timeout(1200)
 def test_runtime_start_up_from_the_prepared_cache(
-    monkeypatch, expect_error, mesh_device, first_layer, num_layers, error, message
+    monkeypatch, expect_error, mesh_device, linked_cache, first_layer, num_layers, refused
 ):
-    """adapter.build_runtime for a stage of the prepared cache, the remaining pending features (.2.7, .2.9) lifted so
-    start-up runs: the cache check decides, and an incomplete cache never reaches a load (which would write
-    placeholders into the cache). The test cache root is ``$TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE``."""
+    """adapter.build_runtime for a stage of the prepared cache builds the runtime from the cache alone (the MoE block's
+    router and shared expert from the checkpoint), or refuses an incomplete cache, writing nothing either way. The
+    pending KV-sharing entry (.2.7) is lifted: none of these layers attends to another layer's KV."""
     import os
 
-    root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
-    if not root:
-        pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
         pytest.skip("device test")
-    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
     monkeypatch.setattr(mistral_large_4, "PENDING_FEATURES", ())
+    cache, _ = linked_cache
     adapter = MistralLarge4Adapter()
-    cache = adapter.weight_cache_path(MESH_SHAPE, SP_AXIS)
-    before = {p.name: p.stat().st_mtime_ns for p in cache.iterdir()}
     hf_config = adapter.load_hf_config()
-    try:
-        with expect_error(error, message):
-            adapter.build_runtime(
-                mesh_device=mesh_device, hf_config=hf_config, params=_stage_params(cache, first_layer, num_layers)
-            )
-    finally:
-        after = {p.name: p.stat().st_mtime_ns for p in cache.iterdir()}
-        assert after == before, f"start-up wrote to the cache: {sorted(set(after.items()) ^ set(before.items()))}"
+    params = _stage_params(cache, first_layer, num_layers)
+    if refused:
+        with expect_error(RuntimeError, "is not complete"):
+            adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+        return
+    runtime = adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+    assert runtime.model_built
     assert hf_config.lerope_alpha is not None and len(hf_config.lerope_alpha) == 32
+    blocks = runtime.model.layers
+    assert [b.mla.layer_idx for b in blocks] == list(range(first_layer, first_layer + num_layers))
+    assert (runtime.model.embed is not None) == (first_layer == 0)

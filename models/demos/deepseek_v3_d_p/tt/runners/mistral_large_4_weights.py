@@ -20,21 +20,18 @@ What is cached is what the model's device path reads from a cache today:
     layer_{i}.attn_norm / ffn_norm            TtDistributedRmsNorm
     layer_{i}.mla.*  (+ mla_repl.*)           ttMLA: q_proj, the KV branch when the layer owns its KV, wkv_b1/2,
                                               o_proj, the SSMax weight (ttMLA.layer_weight_names)
+    layer_{i}.mla.indexer_*                   TtIndexer, on a ``full`` indexer layer (TtIndexer.cache_globs)
     layer_{i}.ffn.*                           TtFfn, the dense layer 0
     layer_{i}.routed_expert.local_{le}_*      TtRoutedExpert at bfloat4_b, which the MoE block reads (moe_block_ffn)
 
-It differs from ``TtPrefillBlock.build_ttnn_cache`` in three ways, each because of what the model is:
+It differs from ``TtPrefillBlock.build_ttnn_cache`` in two ways, each because of what the model is:
 
 * ttMLA's weights are converted without ``ttMLA.check_supported``. That check refuses layers whose forward is not
   implemented yet (the hidden-state indexer query, KV sharing); the weights it converts do not depend on them.
 * No TtMoe gate or shared-expert tensorbins: the MoE block takes the router and the shared expert from the checkpoint
   (``MistralLarge4Adapter.moe_block_nonrouted_weights``), as GLM-5.3's does, and the TtMoe gate cache needs a score
   correction bias this router does not have.
-* No indexer tensorbins yet: their device layout belongs to the item that implements the hidden-state indexer query
-  (tt_metal_tracker-5nmd.2.9). Their host tensors, with the indexer's SSMax, are in the state dict under
-  ``TtIndexer``'s names. The start-up check already asks for them on every ``full`` indexer layer, so until the
-  build writes them ``layer_cache_complete`` is False for those layers and the runtime refuses the cache rather
-  than loading placeholders. LeRoPE has no per-layer weight (``ML4Checkpoint.lerope_alpha`` is model-level).
+LeRoPE has no per-layer weight (``ML4Checkpoint.lerope_alpha`` is model-level; the adapter puts it on the config).
 """
 
 from __future__ import annotations
@@ -48,7 +45,7 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
-from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
+from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, indexer_layer_is_reused, resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE, TtRoutedExpert
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
@@ -227,6 +224,16 @@ def build_layer_cache(
         device=None,
         **_mla_flags(hf_config, mesh_device, tp_axis),
     )
+    if resolve_has_indexer(hf_config) and not indexer_layer_is_reused(hf_config, layer_idx):
+        TtIndexer.build_ttnn_cache(
+            TtIndexer.extract_host_weights(state_dict["mla_weights"]),
+            cache_path,
+            mesh_device,
+            hf_config,
+            layer_idx,
+            sp_axis,
+            tp_axis,
+        )
     if layer_idx < hf_config.first_k_dense_replace:
         TtFfn.build_ttnn_cache(
             torch_weights=state_dict["ffn_weights"],
