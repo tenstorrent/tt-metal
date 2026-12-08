@@ -122,6 +122,54 @@ void bind_routed_experts_combine(nb::module_& mod) {
         nb::arg("layout") = flat_routed_expert::FlatLayoutOptions{},
         nb::arg("combine") = CombineConfig{});
 
+    nb::class_<PerCoreBackendOptions>(
+        mod,
+        "PerCoreBackendOptions",
+        R"doc(
+        routed_experts_combine_per_core's backend: ring_slots, the slots of each expert core's ring at each combine
+        destination; combine_cores, the cores left free besides the ports (the accumulators), 0: the combine's
+        accumulator_count if set, else 16.
+    )doc")
+        .def(nb::init<>())
+        .def_rw("ring_slots", &PerCoreBackendOptions::ring_slots)
+        .def_rw("combine_cores", &PerCoreBackendOptions::combine_cores);
+
+    ttnn::bind_function<"routed_experts_combine_per_core", "ttnn.experimental.moe_block.">(
+        mod,
+        R"doc(
+        routed_experts_combine with the per-core routed experts (every core runs whole units of one expert; bf16
+        weights, HiFi2, fp32 accumulation): each expert core hands its rows to the combine through its own rings.
+
+        Args:
+            dispatched, counts, regions, token_index, table, plan, global_expert_ids: as routed_experts_combine.
+            gate_weights, up_weights: [E, d, H] bf16 tile; down_weights: [E, H, d] bf16 tile (this chip's E experts).
+            resources: the block's MoEBlockResources.
+            max_tokens_per_expert: rows an expert at most.
+            arena: as routed_experts_combine (None: the op allocates one for the call).
+            options: PerCoreBackendOptions.
+            combine: CombineConfig.
+
+        Returns:
+            y_own [1, 1, S, Hr] bf16 row-major (persistent, apart from routed_experts_combine's).
+        )doc",
+        &routed_experts_combine_per_core,
+        nb::arg("dispatched").noconvert(),
+        nb::arg("counts").noconvert(),
+        nb::arg("regions").noconvert(),
+        nb::arg("token_index").noconvert(),
+        nb::arg("table").noconvert(),
+        nb::arg("plan").noconvert(),
+        nb::arg("global_expert_ids").noconvert(),
+        nb::arg("gate_weights").noconvert(),
+        nb::arg("up_weights").noconvert(),
+        nb::arg("down_weights").noconvert(),
+        nb::arg("resources"),
+        nb::kw_only(),
+        nb::arg("max_tokens_per_expert"),
+        nb::arg("arena") = nb::none(),
+        nb::arg("options") = PerCoreBackendOptions{},
+        nb::arg("combine") = CombineConfig{});
+
     mod.def(
         "routed_experts_combine_arena_spec",
         &routed_experts_combine_arena_spec,

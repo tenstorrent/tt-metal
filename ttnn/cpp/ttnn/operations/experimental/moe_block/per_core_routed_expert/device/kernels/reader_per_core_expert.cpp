@@ -19,8 +19,18 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "expert_plan.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
+
+// combine_handoff: running in routed_experts_combine (per_core_expert_backend.hpp) on a core list: the addresses and
+// this core's index in the deal are its per-core args (moe_block_args: a DRAM table there); else the addresses are
+// common args and the deal runs over the whole grid
+constexpr bool handoff = get_named_compile_time_arg_val("combine_handoff") != 0;
+FORCE_INLINE uint32_t address_arg(uint32_t i) {
+    return handoff ? moe_block_args::arg(i) : get_common_arg_val<uint32_t>(i);
+}
 
 void kernel_main() {
+    moe_block_args::load();
     constexpr uint32_t cb_x_rm = get_named_compile_time_arg_val("cb_x_rm");
     constexpr uint32_t cb_gate_up = get_named_compile_time_arg_val("cb_gate_up");
     constexpr uint32_t cb_plan = get_named_compile_time_arg_val("cb_plan");
@@ -59,13 +69,13 @@ void kernel_main() {
     constexpr uint32_t FIRST_BLOCK = get_named_compile_time_arg_val("first_block");
     constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 
-    const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), x_page_rows * ROW_BYTES);
-    const auto counts_acc = TensorAccessor(counts_args, get_common_arg_val<uint32_t>(1), num_global_experts * 4);
-    const auto idx_acc = TensorAccessor(idx_args, get_common_arg_val<uint32_t>(2), num_experts * 4);
-    const auto offsets_acc = TensorAccessor(offsets_args, get_common_arg_val<uint32_t>(3), num_global_experts * 4);
-    const auto gate_acc = TensorAccessor(gate_args, get_common_arg_val<uint32_t>(4), weight_tile_bytes);
-    const auto up_acc = TensorAccessor(up_args, get_common_arg_val<uint32_t>(5), weight_tile_bytes);
-    const auto row_index_acc = TensorAccessor(row_index_args, get_common_arg_val<uint32_t>(6), row_index_bytes);
+    const auto x_acc = TensorAccessor(x_args, address_arg(0), x_page_rows * ROW_BYTES);
+    const auto counts_acc = TensorAccessor(counts_args, address_arg(1), num_global_experts * 4);
+    const auto idx_acc = TensorAccessor(idx_args, address_arg(2), num_experts * 4);
+    const auto offsets_acc = TensorAccessor(offsets_args, address_arg(3), num_global_experts * 4);
+    const auto gate_acc = TensorAccessor(gate_args, address_arg(4), weight_tile_bytes);
+    const auto up_acc = TensorAccessor(up_args, address_arg(5), weight_tile_bytes);
+    const auto row_index_acc = TensorAccessor(row_index_args, address_arg(6), row_index_bytes);
 
     Noc noc;
     CircularBuffer cbx(cb_x_rm), cbgu(cb_gate_up), cbplan(cb_plan), cbrouting(cb_routing), cbids(cb_row_ids);
@@ -101,7 +111,7 @@ void kernel_main() {
     const expert_plan::Experts experts{
         .rows = expert_rows, .first = expert_first, .tiles = expert_tiles, .count = num_experts};
 
-    const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
+    const uint32_t me = handoff ? moe_block_args::arg(7) : get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     cbplan.reserve_back(1);
     volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_write_ptr());
     const uint32_t units = expert_plan::make_plan<unit_tiles>(experts, weight_cost, num_cores, me, plan + 1);

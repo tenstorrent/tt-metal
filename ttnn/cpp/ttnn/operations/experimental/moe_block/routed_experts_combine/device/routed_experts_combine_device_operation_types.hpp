@@ -54,6 +54,11 @@ struct RoutedExpertsCombineParams {
     auto attribute_values() const { return std::forward_as_tuple(S, W, plan_key); }
 };
 
+// gate / up [E, d, H], down [E, H, d] bf16 tile
+struct PerCoreExpertWeights {
+    std::optional<Tensor> gate, up, down;
+};
+
 struct RoutedExpertsCombineInputs {
     Tensor plan;                // the device plan [1, 1024] uint32 (the MoE head's planner)
     Tensor table;               // the hand-off table [rows_cap / 32, 64] uint32 (the MoE head's planner)
@@ -65,6 +70,9 @@ struct RoutedExpertsCombineInputs {
     // (every worker core: the backend's buffers on its cores, the combine's on its own, the y writers' words), output =
     // its (unwritten) y
     flat_routed_expert::FlatRoutedExpertInputs flat;
+    // the per-core backend's weights (per_core_expert_backend.hpp; its other inputs are flat's x, counts, regions,
+    // global ids, token index and arena)
+    PerCoreExpertWeights per_core;
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::routed_experts_combine

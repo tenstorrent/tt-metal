@@ -18,6 +18,8 @@
 #include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/experimental/moe_block/common/args_table.hpp"
+#include "ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels/dataflow/expert_handoff.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
@@ -68,10 +70,35 @@ uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * T
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor(
-    const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
-    tt::tt_metal::ProgramDescriptor desc;
+uint64_t PerCoreExpertShape::footprint(uint32_t unit_tiles) const {
+    const uint32_t routing_bytes = 6 * tt::round_up(std::max(num_global_experts, num_experts) * 4, 64);
+    const uint32_t plan_bytes =
+        plan_page_bytes(plan_capacity(num_experts, max_tiles_per_expert, unit_tiles, num_cores));
+    return 2ull * d_tiles * BF16_TILE_BYTES                        // x rows, two tile-rows
+           + 2ull * 2 * block_tiles * d_tiles * weight_tile_bytes  // gate / up, two blocks
+           + 2ull * block_tiles * d_tiles * weight_tile_bytes      // down, two blocks
+           + 1ull * unit_tiles * d_tiles * BF16_TILE_BYTES         // x tiles
+           + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES     // hidden
+           + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES         // partials
+           + 2ull * d_tiles * BF16_TILE_BYTES                      // output rows
+           + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles);
+}
+
+uint32_t PerCoreExpertShape::fit_unit_tiles(uint64_t budget) const {
+    uint32_t unit_tiles = MAX_UNIT_TILES;
+    while (unit_tiles > 0 && footprint(unit_tiles) > budget) {
+        --unit_tiles;
+    }
+    return unit_tiles;
+}
+
+PerCoreExpertKernels add_per_core_expert_program(
+    tt::tt_metal::ProgramDescriptor& desc,
+    const PerCoreRoutedExpertFfnParams& op,
+    const PerCoreRoutedExpertFfnInputs& t,
+    const std::optional<PerCoreExpertFragment>& fragment) {
     auto* device = t.x.device();
+    const bool handoff = fragment.has_value();
 
     const auto& gate_shape = t.gate_proj.padded_shape();
     const bool blocked = gate_shape.rank() == 4;
@@ -102,45 +129,51 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t routing_bytes = 6 * routing_stride;
 
     const auto grid = device->compute_with_storage_grid_size();
-    const uint32_t num_cores = grid.x * grid.y;
-    const uint32_t max_tiles_per_expert = (op.max_rows_per_expert + TILE - 1) / TILE;
+    const uint32_t num_cores = handoff ? static_cast<uint32_t>(fragment->cores.size()) : grid.x * grid.y;
+    const PerCoreExpertShape shape{
+        .num_experts = num_experts,
+        .num_global_experts = num_global_experts,
+        .d_tiles = d_tiles,
+        .hidden_tiles = hidden_tiles,
+        .block_tiles = block_tiles,
+        .weight_tile_bytes = weight_tile_bytes,
+        .max_tiles_per_expert = (op.max_rows_per_expert + TILE - 1) / TILE,
+        .num_cores = num_cores};
 
-    // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1.
-    const auto footprint = [&](uint32_t unit_tiles) -> uint64_t {
-        const uint32_t plan_bytes =
-            plan_page_bytes(plan_capacity(num_experts, max_tiles_per_expert, unit_tiles, num_cores));
-        return 2ull * d_tiles * BF16_TILE_BYTES                        // x rows, two tile-rows
-               + 2ull * 2 * block_tiles * d_tiles * weight_tile_bytes  // gate / up, two blocks
-               + 2ull * block_tiles * d_tiles * weight_tile_bytes      // down, two blocks
-               + 1ull * unit_tiles * d_tiles * BF16_TILE_BYTES         // x tiles
-               + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES     // hidden
-               + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES         // partials
-               + 2ull * d_tiles * BF16_TILE_BYTES                      // output rows
-               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles);
-    };
-    const uint64_t l1_budget = ttnn::operations::data_movement::get_static_l1_space(t.x) - L1_MARGIN;
-    uint32_t unit_tiles = MAX_UNIT_TILES;
-    while (unit_tiles > 0 && footprint(unit_tiles) > l1_budget) {
-        --unit_tiles;
-    }
+    // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1 (the backend's: its arena).
+    const uint32_t unit_tiles =
+        handoff ? fragment->unit_tiles
+                : shape.fit_unit_tiles(ttnn::operations::data_movement::get_static_l1_space(t.x) - L1_MARGIN);
     TT_FATAL(
-        unit_tiles > 0,
-        "per_core_routed_expert_moe: one expert's blocks (d {}, hidden block {} tiles) do not fit in a core's L1 ({} "
-        "B); "
+        unit_tiles > 0 && unit_tiles <= MAX_UNIT_TILES,
+        "per_core_routed_expert_moe: one expert's blocks (d {}, hidden block {} tiles) do not fit in a core's L1; "
         "use unified_routed_expert_moe (all cores on one expert) for experts this large",
         d,
-        block_tiles,
-        l1_budget);
-    const uint32_t capacity = plan_capacity(num_experts, max_tiles_per_expert, unit_tiles, num_cores);
+        block_tiles);
+    const uint32_t capacity = plan_capacity(num_experts, shape.max_tiles_per_expert, unit_tiles, num_cores);
 
-    const CoreRangeSet cores(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
+    CoreRangeSet cores(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
+    if (handoff) {
+        std::vector<CoreRange> ranges;
+        for (const auto& c : fragment->cores) {
+            ranges.emplace_back(c, c);
+        }
+        cores = CoreRangeSet(ranges);
+    }
+    uint32_t arena_offset = 0;
     const auto add_cb = [&](uint32_t index, uint32_t pages, tt::DataFormat format, uint32_t page_size) {
-        desc.cbs.push_back(CBDescriptor{
+        CBDescriptor cb{
             .total_size = pages * page_size,
             .core_ranges = cores,
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = static_cast<uint8_t>(index), .data_format = format, .page_size = page_size}}},
-        });
+        };
+        if (handoff) {  // (in the arena, one after another)
+            cb.buffer = const_cast<Buffer*>(fragment->arena);
+            cb.address_offset = arena_offset;
+            arena_offset = tt::round_up(arena_offset + cb.total_size, 64);
+        }
+        desc.cbs.push_back(std::move(cb));
     };
     add_cb(CB_X_RM, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
     add_cb(CB_GATE_UP, 2 * 2 * block_tiles * d_tiles, weight_format, weight_tile_bytes);
@@ -152,6 +185,11 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     add_cb(CB_PLAN, 1, tt::DataFormat::UInt32, plan_page_bytes(capacity));
     add_cb(CB_ROUTING, 1, tt::DataFormat::UInt32, routing_bytes);
     add_cb(CB_ROW_IDS, 1, tt::DataFormat::UInt32, row_ids_bytes(unit_tiles));
+    TT_FATAL(
+        !handoff || arena_offset <= shape.footprint(unit_tiles),
+        "per_core_routed_expert: CBs of {} B over the planned {} B",
+        arena_offset,
+        shape.footprint(unit_tiles));
 
     const KernelDescriptor::NamedCompileTimeArgs named_args = {
         {"cb_x_rm", CB_X_RM},
@@ -186,6 +224,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"routing_stride", routing_stride},
         {"weight_cost", PLAN_WEIGHT_COST},
         {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
+        {"combine_handoff", handoff ? 1u : 0u},
     };
 
     // Without x_row_index its accessor slot holds x's args and its address 0 (never read).
@@ -207,21 +246,6 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
           op.x_indexed ? row_index_buffer : t.x.buffer()}) {
         tt::tt_metal::TensorAccessorArgs(buffer).append_to(reader.compile_time_args);
     }
-    KernelDescriptor::RTArgList reader_args;
-    reader_args.push_back(t.x.buffer());
-    reader_args.push_back(t.counts.buffer());
-    reader_args.push_back(t.global_expert_idx_table.buffer());
-    reader_args.push_back(t.expert_region_offsets.buffer());
-    reader_args.push_back(t.gate_proj.buffer());
-    reader_args.push_back(t.up_proj.buffer());
-    if (op.x_indexed) {
-        reader_args.push_back(row_index_buffer);
-    } else {
-        reader_args.push_back(0u);
-    }
-    reader.emplace_common_runtime_args(reader_args);
-    reader.config = tt::tt_metal::ReaderConfigDescriptor{};
-
     KernelDescriptor writer;
     writer.kernel_source =
         "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/"
@@ -229,12 +253,40 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     writer.core_ranges = cores;
     writer.named_compile_time_args = named_args;
     tt::tt_metal::TensorAccessorArgs(t.down_proj.buffer()).append_to(writer.compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer.compile_time_args);
-    KernelDescriptor::RTArgList writer_args;
-    writer_args.push_back(t.down_proj.buffer());
-    writer_args.push_back(output.buffer());
-    writer.emplace_common_runtime_args(writer_args);
+    tt::tt_metal::TensorAccessorArgs(t.output.buffer()).append_to(writer.compile_time_args);
+    if (handoff) {  // (per-core args, addresses 0: the caller patches them and moves them to its args table)
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            std::vector<uint32_t> ra(kPerCoreReaderArgs, 0u);
+            ra[kPerCoreReaderArgs - 1] = i;
+            reader.runtime_args.emplace_back(fragment->cores[i], std::move(ra));
+            writer.runtime_args.emplace_back(
+                fragment->cores[i],
+                std::vector<uint32_t>(
+                    kPerCoreWriterReportArg + combine_handoff::kReportArgs + combine_handoff::kL1Args, 0u));
+        }
+    } else {
+        KernelDescriptor::RTArgList reader_args;
+        reader_args.push_back(t.x.buffer());
+        reader_args.push_back(t.counts.buffer());
+        reader_args.push_back(t.global_expert_idx_table.buffer());
+        reader_args.push_back(t.expert_region_offsets.buffer());
+        reader_args.push_back(t.gate_proj.buffer());
+        reader_args.push_back(t.up_proj.buffer());
+        if (op.x_indexed) {
+            reader_args.push_back(row_index_buffer);
+        } else {
+            reader_args.push_back(0u);
+        }
+        reader.emplace_common_runtime_args(reader_args);
+        KernelDescriptor::RTArgList writer_args;
+        writer_args.push_back(t.down_proj.buffer());
+        writer_args.push_back(t.output.buffer());
+        writer.emplace_common_runtime_args(writer_args);
+    }
+    reader.config = tt::tt_metal::ReaderConfigDescriptor{};
     writer.config = tt::tt_metal::WriterConfigDescriptor{};
+    fill_args_table_named_args(reader);
+    fill_args_table_named_args(writer);
 
     std::vector<UnpackToDestMode> unpack_modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     unpack_modes[CB_PARTIAL] = UnpackToDestMode::UnpackToDestFp32;  // the fp32 partials straight to dest
@@ -251,9 +303,22 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         .unpack_to_dest_mode = {unpack_modes.begin(), unpack_modes.end()},
     };
 
+    PerCoreExpertKernels k;
+    k.reader = static_cast<uint32_t>(desc.kernels.size());
     desc.kernels.push_back(std::move(reader));
+    k.writer = static_cast<uint32_t>(desc.kernels.size());
     desc.kernels.push_back(std::move(writer));
+    k.compute = static_cast<uint32_t>(desc.kernels.size());
     desc.kernels.push_back(std::move(compute));
+    return k;
+}
+
+tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor(
+    const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
+    tt::tt_metal::ProgramDescriptor desc;
+    PerCoreRoutedExpertFfnInputs io = t;
+    io.output = output;
+    add_per_core_expert_program(desc, op, io, std::nullopt);
     return desc;
 }
 

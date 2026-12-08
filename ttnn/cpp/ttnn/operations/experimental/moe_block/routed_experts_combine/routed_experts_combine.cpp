@@ -10,6 +10,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "device/flat_expert_backend.hpp"
+#include "device/per_core_expert_backend.hpp"
 #include "device/routed_experts_combine_device_operation.hpp"
 #include "ttnn/operations/experimental/moe_block/common/l1_budget.hpp"
 #include "ttnn/operations/experimental/moe_block/common/moe_block_resources.hpp"
@@ -151,7 +152,11 @@ CombineL1Plan plan_routed_experts_combine_l1(
 namespace routed_experts_combine_detail {
 
 CombineState make_state(
-    MoEBlockResources& res, std::shared_ptr<ExpertBackend> request, const CombineConfig& combine, uint32_t rows_cap) {
+    MoEBlockResources& res,
+    std::shared_ptr<ExpertBackend> request,
+    const CombineConfig& combine,
+    uint32_t rows_cap,
+    const std::string& tag = "routed_experts_combine") {
     auto& mesh = res.mesh_device();
     const uint32_t N = res.topology().num_chips();
     CombineState s;
@@ -185,15 +190,14 @@ CombineState make_state(
                 TensorMemoryLayout::HEIGHT_SHARDED,
                 BufferType::L1,
                 tt::tt_metal::ShardSpec(all, {rows, 32}, tt::tt_metal::ShardOrientation::ROW_MAJOR))));
-    s.bar = res.persistent_words("routed_experts_combine/bar", all, 16);
+    s.bar = res.persistent_words(tag + "/bar", all, 16);
     s.hcache = res.persistent_tensor(
-        "routed_experts_combine/hcache",
-        rm_spec(ttnn::Shape({8, hcache_page_bytes(N) / 4}), DataType::UINT32, DRAM_MEMORY_CONFIG));
-    s.out = res.persistent_tensor(
-        "routed_experts_combine/out", rm_spec(ttnn::Shape({1, 1, S, W}), DataType::BFLOAT16, DRAM_MEMORY_CONFIG));
+        tag + "/hcache", rm_spec(ttnn::Shape({8, hcache_page_bytes(N) / 4}), DataType::UINT32, DRAM_MEMORY_CONFIG));
+    s.out =
+        res.persistent_tensor(tag + "/out", rm_spec(ttnn::Shape({1, 1, S, W}), DataType::BFLOAT16, DRAM_MEMORY_CONFIG));
     s.rows_cap = rows_cap;
-    s.y = res.persistent_tensor(
-        "routed_experts_combine/y", rm_spec(ttnn::Shape({rows_cap, W}), DataType::BFLOAT16, DRAM_MEMORY_CONFIG));
+    s.y =
+        res.persistent_tensor(tag + "/y", rm_spec(ttnn::Shape({rows_cap, W}), DataType::BFLOAT16, DRAM_MEMORY_CONFIG));
     if (s.plan->per_chip_accumulator_table) {
         const auto& lut16 = s.plan->accumulator_table;
         std::vector<uint32_t> words((lut16.size() + 1) / 2, 0);
@@ -202,10 +206,30 @@ CombineState make_state(
         }
         const auto spec =
             rm_spec(ttnn::Shape({1, static_cast<uint32_t>(words.size())}), DataType::UINT32, DRAM_MEMORY_CONFIG);
-        s.lut = res.plan<ttnn::Tensor>(
-            "routed_experts_combine/lut", [&] { return ttnn::Tensor::from_vector(words, spec, &mesh); });
+        s.lut = res.plan<ttnn::Tensor>(tag + "/lut", [&] { return ttnn::Tensor::from_vector(words, spec, &mesh); });
     }
     return s;
+}
+
+// (the per-core backend's state apart from the flat one's: its own persistent tensors)
+const CombineState& per_core_state(
+    MoEBlockResources& res,
+    uint32_t rows_cap,
+    uint32_t m,
+    const PerCoreBackendOptions& o,
+    const CombineConfig& combine) {
+    const auto& st = res.plan<CombineState>("routed_experts_combine/per_core_state", [&] {
+        return make_state(
+            res,
+            std::make_shared<PerCoreExpertBackend>(res, m, o),
+            combine,
+            rows_cap,
+            "routed_experts_combine/per_core");
+    });
+    TT_FATAL(
+        st.combine == combine && st.request == PerCoreExpertBackend::request_key(m, o) && st.rows_cap == rows_cap,
+        "routed_experts_combine: the resources' per-core combine was planned for another config");
+    return st;
 }
 
 const CombineState& state(
@@ -223,6 +247,60 @@ const CombineState& state(
         st.combine == combine && st.request == key && st.rows_cap == rows_cap,
         "routed_experts_combine: the resources' combine was planned for another config");
     return st;
+}
+
+ttnn::Tensor run(
+    const CombineState& st,
+    MoEBlockResources& resources,
+    const CombineConfig& combine,
+    const ttnn::Tensor& plan,
+    const ttnn::Tensor& table,
+    const std::optional<ttnn::Tensor>& arena,
+    flat_routed_expert::FlatRoutedExpertInputs flat_inputs,
+    PerCoreExpertWeights per_core) {
+    auto& mesh = resources.mesh_device();
+    // the call's arena: the block's shared one (the MoE head ran in it first), else one of our own for the call
+    std::optional<ttnn::Tensor> own;
+    if (arena) {
+        const auto& mc = arena->memory_config();
+        const auto& want = *st.arena_spec->memory_config().shard_spec();
+        TT_FATAL(
+            mc.buffer_type() == BufferType::L1 && mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                mc.shard_spec().has_value() && mc.shard_spec()->grid.contains(want.grid),
+            "routed_experts_combine: the arena must be an L1 tensor height-sharded over every worker core");
+        TT_FATAL(
+            arena->buffer()->aligned_size_per_bank() >= want.shape[0] * 64,
+            "routed_experts_combine: the arena holds {} B a core, the combine needs {} B",
+            arena->buffer()->aligned_size_per_bank(),
+            want.shape[0] * 64);
+    } else {
+        own = create_device_tensor(*st.arena_spec, &mesh);
+    }
+    flat_inputs.arena = arena ? *arena : *own;
+    RoutedExpertsCombineParams params;
+    params.combine = combine;
+    params.S = st.plan->home_tokens;
+    params.W = st.plan->row_elements;
+    params.free_cores = st.free_cores;
+    params.experts = st.handoff;
+    params.plan_key = resources.plan_key();
+    params.plan = st.plan;
+    params.backend = st.backend;
+    auto out = ttnn::prim::moe_block_routed_experts_combine(
+        params,
+        RoutedExpertsCombineInputs{
+            .plan = plan,
+            .table = table,
+            .out = st.out,
+            .bar = st.bar,
+            .hcache = st.hcache,
+            .lut = st.lut,
+            .flat = std::move(flat_inputs),
+            .per_core = std::move(per_core)});
+    if (own) {
+        own->deallocate(true);
+    }
+    return out;
 }
 
 }  // namespace routed_experts_combine_detail
@@ -272,59 +350,76 @@ ttnn::Tensor routed_experts_combine(
     using namespace routed_experts_combine_detail;
     const uint32_t rows_cap = table.logical_shape()[-2] * 32;
     const auto& st = state(resources, rows_cap, max_tokens_per_expert, layout, combine);
-    auto& mesh = resources.mesh_device();
-    // the call's arena: the block's shared one (the MoE head ran in it first), else one of our own for the call
-    std::optional<ttnn::Tensor> own;
-    if (arena) {
-        const auto& mc = arena->memory_config();
-        const auto& want = *st.arena_spec->memory_config().shard_spec();
-        TT_FATAL(
-            mc.buffer_type() == BufferType::L1 && mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
-                mc.shard_spec().has_value() && mc.shard_spec()->grid.contains(want.grid),
-            "routed_experts_combine: the arena must be an L1 tensor height-sharded over every worker core");
-        TT_FATAL(
-            arena->buffer()->aligned_size_per_bank() >= want.shape[0] * 64,
-            "routed_experts_combine: the arena holds {} B a core, the combine needs {} B",
-            arena->buffer()->aligned_size_per_bank(),
-            want.shape[0] * 64);
-    } else {
-        own = create_device_tensor(*st.arena_spec, &mesh);
-    }
     const auto& flat = dynamic_cast<const FlatExpertBackend&>(*st.backend);
-    RoutedExpertsCombineParams params;
-    params.combine = combine;
-    params.S = st.plan->home_tokens;
-    params.W = st.plan->row_elements;
-    params.free_cores = st.free_cores;
-    params.experts = st.handoff;
-    params.plan_key = resources.plan_key();
-    params.plan = st.plan;
-    params.backend = st.backend;
-    auto out = ttnn::prim::moe_block_routed_experts_combine(
-        params,
-        RoutedExpertsCombineInputs{
-            .plan = plan,
-            .table = table,
-            .out = st.out,
-            .bar = st.bar,
-            .hcache = st.hcache,
-            .lut = st.lut,
-            .flat = flat_routed_expert::FlatRoutedExpertInputs{
-                .x = dispatched,
-                .counts = counts,
-                .regions = regions,
-                .global_expert_ids = global_expert_ids,
-                .gate_up_weights = gate_up_weights,
-                .down_weights = down_weights,
-                .done_words = flat.resources()->done_words,
-                .arena = arena ? *arena : *own,
-                .words = flat.resources()->relay_words,
-                .output = *st.y,
-                .token_index = token_index}});
-    if (own) {
-        own->deallocate(true);
+    return run(
+        st,
+        resources,
+        combine,
+        plan,
+        table,
+        arena,
+        flat_routed_expert::FlatRoutedExpertInputs{
+            .x = dispatched,
+            .counts = counts,
+            .regions = regions,
+            .global_expert_ids = global_expert_ids,
+            .gate_up_weights = gate_up_weights,
+            .down_weights = down_weights,
+            .done_words = flat.resources()->done_words,
+            .arena = dispatched,  // (run: the call's arena)
+            .words = flat.resources()->relay_words,
+            .output = *st.y,
+            .token_index = token_index},
+        {});
+}
+
+ttnn::Tensor routed_experts_combine_per_core(
+    const ttnn::Tensor& dispatched,
+    const ttnn::Tensor& counts,
+    const ttnn::Tensor& regions,
+    const ttnn::Tensor& token_index,
+    const ttnn::Tensor& table,
+    const ttnn::Tensor& plan,
+    const ttnn::Tensor& global_expert_ids,
+    const ttnn::Tensor& gate_weights,
+    const ttnn::Tensor& up_weights,
+    const ttnn::Tensor& down_weights,
+    MoEBlockResources& resources,
+    uint32_t max_tokens_per_expert,
+    const std::optional<ttnn::Tensor>& arena,
+    const PerCoreBackendOptions& options,
+    const CombineConfig& combine) {
+    ZoneScopedN("routed_experts_combine_per_core: entry");
+    using namespace routed_experts_combine_detail;
+    const uint32_t rows_cap = table.logical_shape()[-2] * 32;
+    // (the accumulators the MoE head planned: that many cores left to them by default)
+    PerCoreBackendOptions o = options;
+    if (o.combine_cores == 0 && combine.accumulator_count) {
+        o.combine_cores = *combine.accumulator_count;
     }
-    return out;
+    const auto& st = per_core_state(resources, rows_cap, max_tokens_per_expert, o, combine);
+    // (flat carries the inputs both backends read; its flat-only tensors hold placeholders the per-core one never
+    // reads)
+    return run(
+        st,
+        resources,
+        combine,
+        plan,
+        table,
+        arena,
+        flat_routed_expert::FlatRoutedExpertInputs{
+            .x = dispatched,
+            .counts = counts,
+            .regions = regions,
+            .global_expert_ids = global_expert_ids,
+            .gate_up_weights = gate_weights,
+            .down_weights = down_weights,
+            .done_words = st.bar,
+            .arena = dispatched,  // (run: the call's arena)
+            .words = st.bar,
+            .output = *st.y,
+            .token_index = token_index},
+        PerCoreExpertWeights{.gate = gate_weights, .up = up_weights, .down = down_weights});
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::routed_experts_combine

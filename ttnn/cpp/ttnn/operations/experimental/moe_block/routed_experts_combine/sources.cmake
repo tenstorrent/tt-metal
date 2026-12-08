@@ -8,6 +8,7 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/device/combine_host.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device/combine_program.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device/flat_expert_backend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/device/per_core_expert_backend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device/routed_experts_combine_device_operation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/device/routed_experts_combine_program_factory.cpp
 )

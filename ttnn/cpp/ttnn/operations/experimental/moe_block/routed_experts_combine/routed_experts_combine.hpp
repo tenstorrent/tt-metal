@@ -13,6 +13,7 @@
 
 #include "device/combine_program.hpp"
 #include "device/expert_backend.hpp"
+#include "device/per_core_expert_backend.hpp"
 #include "device/routed_experts_combine_device_operation_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -41,6 +42,26 @@ ttnn::Tensor routed_experts_combine(
     uint32_t max_tokens_per_expert,
     const std::optional<ttnn::Tensor>& arena = std::nullopt,
     const flat_routed_expert::FlatLayoutOptions& layout = {},
+    const CombineConfig& combine = {});
+
+// The same with the per-core routed experts (device/per_core_expert_backend.hpp) as the expert backend: gate / up
+// [E, d, H] and down [E, H, d] bf16 tile weights of this chip's E experts, max_tokens_per_expert rows an expert at
+// most. Planned apart from the flat backend (its own persistent tensors); arena: as above, nullopt: its own.
+ttnn::Tensor routed_experts_combine_per_core(
+    const ttnn::Tensor& dispatched,
+    const ttnn::Tensor& counts,
+    const ttnn::Tensor& regions,
+    const ttnn::Tensor& token_index,
+    const ttnn::Tensor& table,
+    const ttnn::Tensor& plan,
+    const ttnn::Tensor& global_expert_ids,
+    const ttnn::Tensor& gate_weights,
+    const ttnn::Tensor& up_weights,
+    const ttnn::Tensor& down_weights,
+    MoEBlockResources& resources,
+    uint32_t max_tokens_per_expert,
+    const std::optional<ttnn::Tensor>& arena = std::nullopt,
+    const PerCoreBackendOptions& options = {},
     const CombineConfig& combine = {});
 
 // The combine's L1 plan at a dispatch row group: the expert backend fitted into the combine's arena (the largest free

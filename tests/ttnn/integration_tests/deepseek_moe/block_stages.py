@@ -134,6 +134,7 @@ class HostWeights:
     tail: tuple = None  # a latent model's tail: fp32 host latent_up [H, Hr], latent_norm [Hr] (None: no latent)
     packed: object = None  # fw.PackedFlatWeights
     wq: list = None  # per local expert (g, u, d) on the bfp4 grid, bf16
+    bf16: list = None  # per local expert (g, u, d) in bf16: the per-core expert's weights (per_core=True)
 
     @staticmethod
     def build(case, d, EPC):
@@ -170,8 +171,9 @@ class BlockStages:
     alone again on the kept head; __call__(): routed_experts_combine on them (y_own); tail(y_own): moe_tail on y_own
     and the kept head's shared expert output."""
 
-    def __init__(self, mesh, case, cache, layout=None):
-        """layout: the flat expert's FlatLayoutOptions (e.g. x_bf16 / h_bf16), None: the block's default."""
+    def __init__(self, mesh, case, cache, layout=None, per_core=False):
+        """layout: the flat expert's FlatLayoutOptions (e.g. x_bf16 / h_bf16), None: the block's default. per_core:
+        also the per-core expert backend's bf16 weights (per_core_call)."""
         self.mesh, self.case = mesh, case
         model = MODELS[case.model]
         self.dims, self.act = moe_block_dims(model.cfg)
@@ -194,6 +196,24 @@ class BlockStages:
         if key not in cache:
             cache[key] = HostWeights.build(case, d, self.EPC)
         self.hw = hw = cache[key]
+        self.pc_w = None
+        if per_core:
+            if hw.bf16 is None:
+                assert hw.local is not None, f"{case.id}: the fp32 experts were dropped (run per_core tests first)"
+                hw.bf16 = [
+                    tuple(w.to(torch.bfloat16) for w in e) for e in hw.local
+                ]  # gate / up [E, Hr, I], down [E, I, Hr]: every chip's local experts are the same experts
+            self.pc_w = [
+                ttnn.from_torch(
+                    torch.stack([e[i] for e in hw.bf16]),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                )
+                for i in range(3)
+            ]
         self.experts = fw.FlatRoutedExpert(
             mesh, hw.packed or [hw.local] * self.N, m=kw["max_tokens_per_expert"], H=self.Hr, I=self.I,
             gids=[list(range(c * self.EPC, (c + 1) * self.EPC)) for c in range(self.N)], n_global=self.E,
@@ -272,6 +292,15 @@ class BlockStages:
         ttnn.deallocate(arena)
         return y
 
+    def per_core_call(self, options=None):
+        """routed_experts_combine_per_core on the kept head and dispatch (its own arena), y_own returned."""
+        h = self.head
+        return ttnn.experimental.moe_block.routed_experts_combine_per_core(
+            self.xg, h.counts, h.regions, h.token_index, h.table, h.plan, self.experts.gidx, *self.pc_w, self.res,
+            max_tokens_per_expert=self.block.expert_kw["max_tokens_per_expert"],
+            options=options or moe_block_utils.PerCoreBackendOptions(), combine=self.block.combine,
+        )  # fmt: skip
+
     # ---------------------------------------------------------------------------------------------- host side
     def routing_on_host(self):
         """(ids [T, K], gate weights [T, K], the dispatched own rows [T, Hr]) in token order (chip me's S tokens at
@@ -300,8 +329,9 @@ class BlockStages:
             f"{per_chip.mean():.0f}"
         )
 
-    def reference(self, ids, ws, xin):
-        """[T', Hr] fp32: each token's K experts on its dispatched row, bfp4 weights, x its gate weight, summed."""
+    def reference(self, ids, ws, xin, bf16=False):
+        """[T', Hr] fp32: each token's K experts on its dispatched row, bfp4 weights (bf16: the bf16 ones), x its gate
+        weight, summed."""
         hw = self.hw
         if hw.wq is None:
             hw.wq = [tuple(_q4(w) for w in e) for e in hw.local]
@@ -311,7 +341,7 @@ class BlockStages:
         for e in range(self.EPC):
             t, k = (le == e).nonzero(as_tuple=True)
             if len(t):
-                g, u, dn = (w.float() for w in hw.wq[e])
+                g, u, dn = (w.float() for w in (hw.bf16 if bf16 else hw.wq)[e])
                 y = fw.act_ref(xin[t] @ g, xin[t] @ u, self.act) @ dn
                 out.index_add_(0, t, y * ws[t, k].unsqueeze(1))
         return out
@@ -320,15 +350,16 @@ class BlockStages:
         """y_own -> [T, Hr] in token order."""
         return torch.cat([ttnn.to_torch(t).reshape(-1, self.Hr)[: self.S] for t in ttnn.get_device_tensors(y)]).float()
 
-    def check(self, y, label):
-        """y_own against torch on SAMPLE tokens a chip (all finite); returns y_own on the host."""
+    def check(self, y, label, bf16=False):
+        """y_own against torch on SAMPLE tokens a chip (all finite; bf16: the bf16 weights'); returns y_own on the
+        host."""
         ids, ws, xin = self.routing_on_host()
         self.log_load(ids)
         got = self.y_on_host(y)
         assert torch.isfinite(got).all(), f"{label}: non-finite outputs"
         g = torch.Generator().manual_seed(77)
         pick = torch.cat([me * self.S + torch.randperm(self.S, generator=g)[:SAMPLE] for me in range(self.N)])
-        want = self.reference(ids[pick], ws[pick], xin[pick])
+        want = self.reference(ids[pick], ws[pick], xin[pick], bf16)
         ok, pcc = comp_pcc(want, got[pick], PCC)
         n = min(SAMPLE, self.S)
         worst = min(
