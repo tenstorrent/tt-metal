@@ -201,3 +201,38 @@ Post `ROWS erosmax-colour pixel-ramp`, `refine`, `fast-pan` (see Log for which a
   against ec clips), `ex4fl-10-f3r1-eo-s44` (against 2e byte for byte), `ex4s-10-f8-2p-s44` (against job 694's twin).
   Then the HyperFlow 8-step twin as its own job; ttp slop, ttp checks --target origin/ltx-rt, ponytail lane (opus),
   `SKIP=check-models-do-not-import-tests ttp push --detach`, landed note, reply to e60ec25e985b0916.
+
+## Cell fast-landing: state at 00:36 PST 12-08 (run 5517, after the 6th compaction)
+
+Done since the last section:
+- Label `v1tl` = the landing commit fa1194d1e2ca (`tt-project/t1482/LAND.sha`), tree
+  `/home/smarton/fasth3/data/t1482/tree-fa1194d1e2ca` (staged by `tt-project/t1482/prepland1482.sh`, with reflink
+  copies of task 1449's dit_cache and jit; the earlier staged tree-b531da7f5201 was gone). Outputs go to
+  `/home/smarton/fasth3/data/t1482/out/v1tl`. The job leaves `MINIMAX_H3_REFINE_COLOR` unset; arm `eo` sends `off`.
+- CPU proofs: `run1482.sh v1tl check` ok (build e73131f2687c); `T1482_COLLECT=1 run1482.sh v1tl 570 ...` collects
+  `test_t1482[NOTSET-4x8]` (log `state/runs/5517/collect-v1tl.log`); `scratch/refinecolor_proof1482.py` on the
+  driver's own requests: fast first+last clips (ex4fl, ex2fl) unset True / off False / const True; two-pass clip
+  unset False / off False / const True (the key's `const` forces it on any refine: serving only ever needs `off`).
+- Head job plan: PLAN `ex4fl-10-f3r1-2e-s44,ex4fl-10-f3r1-eo-s44,ex4s-10-f8-2p-s44,ex2fl-10-f3r1-2e-s44,ex4fl-10-f3r1-2e-s42,ex4fl-10-f3r1-2e-s43`
+  OPT `ex4fl-10-f3r1-eo-s42,ex4fl-10-f3r1-eo-s43,ex2fl-10-f3r1-eo-s44` (about 210 s of 570), chain name `jl`.
+
+Twins to compare with (record `<name>.json`: crc32, latent_sha256):
+- default on the head (arm 2e on v1tl) against ec: ex4fl s44 crc 37690938 latent 6c00907f821594df, s42 b89af33f /
+  5aa9b4e29a58b627, s43 5a959ca7 / 656b7c12ab8bf182 (`/home/smarton/fasth3/data/t1449/out/v1th`, .lat.npy, no .yuv);
+  pan ec crc 01a88071 latent e19d0b8ebfdc2e6c (`/home/smarton/fasth3/data/t1482/out/v1th`, with .yuv). The mean is
+  not bit-equal to 1449's fit in float32 (max 4.77e-07): if not byte-equal, report entries differing, max pixel
+  difference, PSNR, and re-read the rule rows on the head's clips.
+- arm eo against 2e byte for byte: ex4fl s44 crc f71cb1e3 latent f3f30ef3f7f80c9f; pan 333612f4 / e10ff9d10a6afd58
+  (2e twins were rendered on b531da7f5201 = base plus 1449's code with the key unset, not on 9ef37adb150f itself).
+- arm 2p `ex4s-10-f8-2p-s44`: crc ba839d36 latent c1dbfe1f22ca0615 (seven records across commits 74d30a3909cd..b531da7f5201).
+- HyperFlow as served (own job after the ErosMax job, one in line): run script pattern `tt-project/t1465/runs1465.sh`,
+  driver `tt-project/t1429/drive_t1429.py`, staged inputs `/home/smarton/fasth3/data/t1429/` (dit_cache, jit,
+  cases.json, frames), build t1140-land if its ttnn/tt_metal match (else worktrees/t1442-build), adapter
+  `/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors`; twin
+  `/home/smarton/fasth3/data/t1465/out/hffm4/hffm4-mos-n243-S-t-s42.json` crc 9c321789 latent 5e80e215e225b132
+  (commit 74d30a3909cd; job 746: load 122 s, first clip 115 s with compile). About 240 s for one clip.
+
+Next steps, in order: plan check (box, changes, health) -> device-lint + killscan -> `ttp detach jl --idle-ok ... chain1482.sh jl v1tl PLAN OPT`
+-> compare -> HyperFlow job -> `ttp slop`, `ttp checks --target origin/ltx-rt`, opus ponytail lane ->
+`SKIP=check-models-do-not-import-tests ttp push --detach` from `worktrees/t1482-land` (GitHub ssh from blx04 was
+refused: then waiting on a `git ls-remote` probe) -> `landed:` note, reply to sulphur's note e60ec25e985b0916.
