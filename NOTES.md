@@ -35,12 +35,13 @@ A uniform Q 608 (19 tile rows) arm at a K chunk that fits L1 has 4 chunks on its
 of the two-variant program would have 3. So group B's time = 0.75 x that arm's attention time, and the 8-row
 group = 7/8 of Q 256's. Projection: gain = T(Q192) - max(7/8 T(Q256), 3/4 T(Q608)).
 With attention about 12.9 s a call at Q 192 (from 1501's idle profile and 1510's Q 256 -> Q 192 gain):
-the probe arm must come in at 32.8 s a call or less for the split to pass the 60 ms a forward line.
+(a first line here said 32.8 s a call; it used 4.55 forwards a call in error. The lines that count are the
+per-forward ones under 'Probe launched' below, written before any result.)
 
 ## Next step
 See the end of this file (updated as the probe goes).
 
-## Probe launched 2026-12-08 17:27 EST (lines written before any result was read)
+## Probe launched 2026-12-08 17:11 EST (lines written before any result was read)
 - Chain: `ttp detach chain1540 ... bash tt-project/t1540/chain1540.sh` from run 5833; state in tt-project/t1540/chain1540.*;
   result file /home/smarton/fasth3/data/t1540/PROBE.txt (last line `CHAIN1540 DONE`).
 - Arms: flashq608k192_15 and flashq608k160_15, one blx04 broker job each (600 s, preemptable), tree
@@ -59,3 +60,9 @@ See the end of this file (updated as the probe goes).
 ## Exact next step
 Read /home/smarton/fasth3/data/t1540/PROBE.txt, set f608 against the lines above, write result.json (cells
 kernel-split-15s, kernel-split-10s, landing; no_push), `ttp obligation progress o569`, `tp-commit --check`.
+
+## State 2026-12-08 17:15 EST (run 5833 handed off waiting)
+- First arm flashq608k192_15 is blx04 broker job 237 (submitted 17:11 EST); the second arm follows in the same chain.
+- Wait probe: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5833/chain1540.rc`.
+- On the wake also record `ttp progress report result --key probe-q608 "<rows>"` and `ttp obligation progress o569`,
+  and at the final hand-off `ttp obligation receipt o569 "<evidence>"`.
