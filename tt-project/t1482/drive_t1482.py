@@ -26,6 +26,7 @@ Colour arms:
   ch, cp, c0, cs, cc, cl   arm 2p with MINIMAX_H3_REFINE_COLOR=handoff, picture, frame0, frame0-smooth, const,
        line (COLOR_OF).
   eh, ep, e0, es, ec, el   the same six on arm 2e's keys (with f3r1: on the fast stream recipe).
+  eo   arm 2e's keys with MINIMAX_H3_REFINE_COLOR=off (the landed tree: the fast recipe as before the default).
   2i   the refine alone under this label, from another label's hand-off latent.
   2x   arm 2p with extra decodes: <name>.u.yuv (the hand-off latent) and <name>.pm/ps/pw/pk.yuv, the final latent
        after a match to the small pass's latent (pm: mean per channel and latent frame; ps: mean and std; pw: the low
@@ -176,6 +177,7 @@ ARMS = {
     "cl": "lcm",
     "ec": "euler",
     "el": "euler",
+    "eo": "euler",  # the key's off value on arm 2e's keys
 }  # lc: one pass at full size under LCM; me, ml: one pass at 1120x640
 TWO = (
     "2i",
@@ -216,6 +218,7 @@ TWO = (
     "cl",
     "ec",
     "el",
+    "eo",
 )
 SMALL = (
     "se",
@@ -234,6 +237,7 @@ DENOISE_OF = {
     "r3": "0.35",
     "r4": "0.45",
 }  # the refine's denoise (policy: above 0 and at most 0.5; 0.3 when unset)
+KEPT_BY_DEFAULT = ("2e", 3, 1, "first+last")  # arm, forwards, refines, kind
 COLOR_OF = {  # MINIMAX_H3_REFINE_COLOR
     "ch": "handoff",
     "cp": "picture",
@@ -247,6 +251,7 @@ COLOR_OF = {  # MINIMAX_H3_REFINE_COLOR
     "cl": "line",
     "ec": "const",
     "el": "line",
+    "eo": "off",
 }
 STEPS_OF = {"2t": 12}  # the small pass's forwards, whatever the token's f<n> says
 HALF_LATENT = (24, 42)  # the small pass at 1/2 size, 672x384
@@ -967,8 +972,15 @@ def test_t1482(mesh_device):
             warnings.append(f"no decode of the hand-off latent: {req.get('u_error')}")
         if not two and low:
             warnings.append("a low-res stage ran in the one-pass clip")
-        if (c["arm"] in COLOR_OF) != any("latent frame means kept" in x for x in lines):
-            warnings.append("the log's frame-means line does not match the arm (a tree without the key ignores it)")
+        # The landed tree (label v1th from fa1194d1e2ca on) knows const and off, logs one line when the refine pass
+        # keeps the colour, and keeps it by default for the fast recipe with a start and a last frame (KEPT_BY_DEFAULT).
+        req["keeps_color"] = any("colour put back by one amount per channel" in x for x in lines)
+        asked = COLOR_OF.get(c["arm"])
+        expected = asked == "const" or (
+            asked is None and (c["arm"], forwards, c["refine"], c["kind"]) == KEPT_BY_DEFAULT
+        )
+        if req["keeps_color"] != expected:
+            warnings.append(f"the log's colour line ({req['keeps_color']}) does not match the arm ({expected})")
         if len(req.get("noise_sha256", [])) != (2 if two else 1):
             warnings.append(f"{len(req.get('noise_sha256', []))} noise draws")
         if (ARMS[c["arm"]] == "lcm") != any("sampler: lcm" in x for x in lines):
