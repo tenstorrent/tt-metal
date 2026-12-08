@@ -449,12 +449,10 @@ def test_tt_mla_layer_config_leaves_models_without_a_schedule_alone():
             assert ttMLA.layer_config(config, layer_idx) is config
 
 
-def test_tt_mla_accepts_a_dense_nope_layer_and_refuses_its_indexer(expect_error):
+def test_tt_mla_accepts_a_nope_layer_with_and_without_its_indexer():
     config = _direct_q_only_config()
-    ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
-    # The NoPE refusal comes before direct Q's own indexer refusal.
-    with expect_error(NotImplementedError, "NoPE layer \\(no_rope_layers\\) with a DSA indexer"):
-        ttMLA.check_supported(config, 3, has_indexer=True, tp_factor=4)
+    for has_indexer in (False, True):
+        ttMLA.check_supported(config, 3, has_indexer=has_indexer, tp_factor=4)
 
 
 def test_tt_mla_refuses_both_nope_layouts_at_once(expect_error):
@@ -464,11 +462,10 @@ def test_tt_mla_refuses_both_nope_layouts_at_once(expect_error):
         ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
 
 
-def test_tt_mla_accepts_a_dense_direct_q_layer_and_refuses_what_direct_q_cannot_do(expect_error):
+def test_tt_mla_accepts_a_direct_q_layer_and_refuses_what_direct_q_cannot_do(expect_error):
     config = _direct_q_only_config()
-    ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
-    with expect_error(NotImplementedError, "5nmd.2.9"):
-        ttMLA.check_supported(config, 0, has_indexer=True, tp_factor=4)
+    for has_indexer in (False, True):  # a direct-Q layer's indexer takes its queries from the hidden state
+        ttMLA.check_supported(config, 0, has_indexer=has_indexer, tp_factor=4)
     with expect_error(ValueError, "tp_factor > 1"):
         ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=1)
     config.mla_merge_qkv_a = True
@@ -477,13 +474,15 @@ def test_tt_mla_accepts_a_dense_direct_q_layer_and_refuses_what_direct_q_cannot_
 
 
 def test_tt_mla_constructor_refuses_a_layer_of_the_model_config_it_cannot_build(expect_error):
-    """The check is in the constructor and the cache build, before either touches a device: the model config
-    builds no NoPE layer with an indexer (layer 39, a NoPE layer that also reads layer 35's KV)."""
+    """The check is in the constructor and the cache build, before either touches a device: layer 39 reads layer 35's
+    KV, so a config that merges q_a with kv_a cannot build it."""
     mesh = types.SimpleNamespace(shape=(4, 4), arch=lambda: None)
-    with expect_error(NotImplementedError, "5nmd.2.9"):
-        ttMLA(mistral_large_4_hf_config(), {}, mesh, layer_idx=39, has_indexer=True)
-    with expect_error(NotImplementedError, "5nmd.2.9"):
-        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, mistral_large_4_hf_config(), 39, 2560, has_indexer=True)
+    config = mistral_large_4_hf_config()
+    config.mla_merge_qkv_a = True
+    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
+        ttMLA(config, {}, mesh, layer_idx=39, has_indexer=True)
+    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
+        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, config, 39, 2560, has_indexer=True)
 
 
 def test_tt_mla_accepts_the_model_config_dense_layers_and_keeps_ssmax_on_direct_q(expect_error):
