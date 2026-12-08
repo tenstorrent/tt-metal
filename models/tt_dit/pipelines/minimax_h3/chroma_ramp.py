@@ -105,10 +105,10 @@ class ChromaRampTrim:
         if all(gain == 1 for gain in gains):
             return []
         bayer = np.array([[0, 2], [3, 1]])
-        bayer = (np.block([[4 * bayer, 4 * bayer + 2], [4 * bayer + 3, 4 * bayer + 1]]) + 0.5) / 16
-        levels = np.sort(bayer.reshape(-1)).astype(np.float32)
+        bayer = np.block([[4 * bayer, 4 * bayer + 2], [4 * bayer + 3, 4 * bayer + 1]])
+        levels = (np.arange(16, dtype=np.float32) + 0.5) / 16
         rows, columns = self._height // 2, frames.shape[-1] // 2
-        tiled = np.tile(np.argsort(np.argsort(bayer.reshape(-1))).reshape(4, 4), (rows // 4 + 1, columns // 4 + 1))
+        tiled = np.tile(bayer, (rows // 4 + 1, columns // 4 + 1))
         self._dither = (tiled[:rows, :columns].astype(np.intp) << 8).reshape(-1)
         values = np.arange(256, dtype=np.float32) - 128
         return [

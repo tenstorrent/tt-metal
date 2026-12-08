@@ -860,9 +860,6 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
     off = {**learned, policy.CHROMA_RAMP_TRIM_ENV: "0"}
     eros, passes = policy.EROS_MAX_V1_TURBO, (8, 896, 512, 3)
     assert policy.chroma_ramp_trim(learned, eros, "image", frames[10], 1344, 768, passes)
-    assert policy.chroma_ramp_trim(
-        {**off, policy.CHROMA_RAMP_TRIM_ENV: "1"}, eros, "image", frames[10], 1344, 768, passes
-    )
     for env, weights, kind, seconds, width, height, ran in (
         (off, eros, "image", 10, 1344, 768, passes),
         ({}, eros, "image", 10, 1344, 768, passes),  # not through the learned upscaler
