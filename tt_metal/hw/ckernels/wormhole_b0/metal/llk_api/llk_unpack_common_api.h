@@ -133,8 +133,7 @@ inline bool should_reconfigure_cbs(std::uint32_t old_operand, std::uint32_t new_
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
 inline void llk_unpack_reconfig_data_format_srca(const std::uint32_t srca_new_operand) {
     const std::uint32_t srca_operand_id = get_operand_id(srca_new_operand);
-    const std::uint32_t num_faces = get_operand_num_faces(srca_operand_id);
-    const std::uint32_t face_r_dim = get_operand_face_r_dim(srca_operand_id);
+    const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(srca_operand_id);
 
     // Currently, there is a constraint that tile size is equal to the fifo page size
     // TODO NC: tile size should be computed in the LLK instead, as the part of #34495
@@ -143,12 +142,10 @@ inline void llk_unpack_reconfig_data_format_srca(const std::uint32_t srca_new_op
         StateVal<Operand<Exu::Unpack>::InputFormatA>(unpack_src_format[srca_operand_id]),
         StateVal<Operand<Exu::Unpack>::OutputFormatA>(unpack_dst_format[srca_operand_id]),
         StateDiscard<std::uint32_t>(tile_size),
-        StateDiscard<std::uint32_t>(face_r_dim),
-        StateDiscard<std::uint32_t>(num_faces)));
-    // Old-argument call on purpose: the experimental hybrid_llk_shims.hpp (deepseek_prefill) renames this LLK by
-    // macro to a shim that takes face_r_dim/num_faces. Move it to TensorShape together with that shim.
+        StateDiscard<std::uint32_t>(tensor_shape.face_r_dim),
+        StateDiscard<std::uint32_t>(tensor_shape.total_num_faces())));
     _llk_unpack_reconfig_data_format_srca_impl_<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
-        unpack_src_format[srca_operand_id], unpack_dst_format[srca_operand_id], tile_size, face_r_dim, num_faces);
+        unpack_src_format[srca_operand_id], unpack_dst_format[srca_operand_id], tile_size, tensor_shape);
 }
 
 /**
@@ -165,8 +162,7 @@ inline void llk_unpack_reconfig_data_format_srca(const std::uint32_t srca_new_op
 template <bool is_fp32_dest_acc_en, p_dim_stride_target dim_stride_target, bool skip_int8 = false>
 inline void llk_unpack_reconfig_data_format_srcb(const std::uint32_t srcb_new_operand) {
     std::uint32_t srcb_operand_id = get_operand_id(srcb_new_operand);
-    const std::uint32_t num_faces = get_operand_num_faces(srcb_operand_id);
-    const std::uint32_t face_r_dim = get_operand_face_r_dim(srcb_operand_id);
+    const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(srcb_operand_id);
 
     // Currently, there is a constraint that tile size is equal to the fifo page size
     // TODO NC: tile size should be computed in the LLK instead, as the part of #34495
@@ -175,12 +171,10 @@ inline void llk_unpack_reconfig_data_format_srcb(const std::uint32_t srcb_new_op
         StateVal<Operand<Exu::Unpack>::InputFormatB>(unpack_src_format[srcb_operand_id]),
         StateVal<Operand<Exu::Unpack>::OutputFormatB>(unpack_dst_format[srcb_operand_id]),
         StateDiscard<std::uint32_t>(tile_size),
-        StateDiscard<std::uint32_t>(face_r_dim),
-        StateDiscard<std::uint32_t>(num_faces)));
-    // Old-argument call on purpose: the experimental hybrid_llk_shims.hpp renames srca to a
-    // face_r_dim/num_faces shim, so the src{a,b} pair moves to TensorShape together.
+        StateDiscard<std::uint32_t>(tensor_shape.face_r_dim),
+        StateDiscard<std::uint32_t>(tensor_shape.total_num_faces())));
     _llk_unpack_reconfig_data_format_srcb_impl_<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
-        unpack_src_format[srcb_operand_id], unpack_dst_format[srcb_operand_id], tile_size, face_r_dim, num_faces);
+        unpack_src_format[srcb_operand_id], unpack_dst_format[srcb_operand_id], tile_size, tensor_shape);
 }
 
 /**

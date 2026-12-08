@@ -58,10 +58,9 @@ HYB_LLK_SHIM void hyb_llk_unpack_reconfig_data_format_srca_impl_(
     const std::uint32_t unpack_src_format,
     const std::uint32_t unpack_dst_format,
     const std::uint32_t tile_size,
-    const std::uint32_t unpack_face_r_dim = FACE_R_DIM,
-    const std::uint32_t unpack_num_faces = 4) {
+    const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE) {
     _llk_unpack_reconfig_data_format_srca_impl_<is_fp32_dest_acc_en, dim_stride_target, skip_int8>(
-        unpack_src_format, unpack_dst_format, tile_size, unpack_face_r_dim, unpack_num_faces);
+        unpack_src_format, unpack_dst_format, tile_size, tensor_shape);
 }
 
 #define _llk_unpack_reconfig_data_format_srca_impl_ hyb_llk_unpack_reconfig_data_format_srca_impl_
