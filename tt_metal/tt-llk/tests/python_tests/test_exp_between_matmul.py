@@ -9,8 +9,8 @@ SFPU half overwrites the start of the matmul sequence, and the second K step the
 garbage. Each exp call runs on its own spare Dest tile, seeded with an A tile; those tiles are
 packed after the matmul result and checked against torch.
 
-A throttled matmul (THROTTLE_LEVEL > 0, built with MM_THROTTLE as ttnn does) programs ADDR_MOD_6,
-which selects the exp body's MM_THROTTLE dest-advance path.
+A throttled matmul (THROTTLE_LEVEL > 0, built with MM_THROTTLE as ttnn does) programs ADDR_MOD_6
+and restores its dest += 2 invariant, which the exp body's SFPSTOREs rely on.
 """
 
 from dataclasses import dataclass
