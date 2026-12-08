@@ -1,0 +1,30 @@
+pictures (cover-cropped to 1344x768): mean luma less the border, first 128.54, last 127.43
+=== authors-plain-refs-158: 158 frames, /home/smarton/fasth3/data/t1296/ref/ex4-158-s44/frames
+off (full-range levels under the first picture; the last frame also under the last picture):
+  frame   0: mean luma  120.30  off   -8.24
+  frame   1: mean luma  117.72  off  -10.82
+  frame   2: mean luma  115.71  off  -12.83
+  frame   4: mean luma  111.75  off  -16.79
+  frame   8: mean luma  101.99  off  -26.55
+  frame  24: mean luma   73.04  off  -55.50
+  frame 120: mean luma   69.64  off  -58.90
+  frame 157: mean luma   69.45  off  -59.09   under the last picture -57.99
+PSNR against the first / last picture (luma dB, RGB dB); * marks the nearer picture:
+  frame  47: first luma 9.55 RGB 9.90 * | last luma 9.43 RGB 9.77
+  frame 120: first luma 9.56 RGB 9.88 * | last luma 9.48 RGB 9.79
+mean luma every 8th frame: 120 102 87 73 70 70 70 70 71 69 69 69 69 69 69 70 70 69 69 70
+=== ours-lxr-fl: 243 frames, /home/smarton/fasth3/data/t1524/lxr-fl/frames.yuv
+off (full-range levels under the first picture; the last frame also under the last picture):
+  frame   0: mean luma  124.91  off   -3.63
+  frame   1: mean luma  123.96  off   -4.58
+  frame   2: mean luma  122.86  off   -5.68
+  frame   4: mean luma  120.64  off   -7.90
+  frame   8: mean luma  114.01  off  -14.53
+  frame  24: mean luma   88.39  off  -40.15
+  frame 120: mean luma   87.28  off  -41.26
+  frame 242: mean luma  124.81  off   -3.73   under the last picture -2.62
+PSNR against the first / last picture (luma dB, RGB dB); * marks the nearer picture:
+  frame  47: first luma 10.47 RGB 10.69 | last luma 10.47 RGB 10.71 *
+  frame 120: first luma 10.69 RGB 10.90 * | last luma 10.59 RGB 10.81
+mean luma every 8th frame: 125 114 100 88 87 89 88 88 87 86 87 86 88 87 88 87 88 88 89 87 84 83 82 82 82 87 100 113 122 124 125
+sheet: /home/smarton/fasth3/data/t1542/sheet-authors-plain-refs-158-ours-lxr-fl.png
