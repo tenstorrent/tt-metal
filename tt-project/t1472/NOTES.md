@@ -135,3 +135,32 @@ Probe: `ttp detach --check .../runs/5403/stage1472b.rc && ttp detach --check ...
 ## Wait of run 5434 (written 20:42 PST 12-07)
 Hand-off `waiting` on both detached CPU reads. Probe: `tt-project/t1472/wait1472.sh` (exit 1 with one fixed
 line while they run, exit 0 once both ended or one failed). The wake does the "Next step" section above.
+
+## Run 5467 (21:40-21:55 PST 12-07): CURRENT STATE, read this first
+The host rebooted at 21:36 PST and cut stage1472b (during y:R:c0) and still1472 (after the hedgehog part, 5 of 14 face
+pairs). Their old .rc files and markers are not read any more.
+Done this run:
+- Rows file, three dated blocks (21:4x and 21:50 PST): "(c) WHERE THE CLIP-START OFFSET COMES FROM" (stage level closed:
+  the model's latents carry R -5.08 / S -4.73 of -6.13 / -5.78; V -0.85; D -0.20; export and keyframe encode none),
+  "STILL-CAMERA READ" (hedgehog first+last: R/S holds 3 of 3; R/F narrow miss 2 of 3), "WHAT SERVING'S API CAN SEND
+  TODAY" (F, L, A, one pass of 4; not R, X, B, Y), "PROPOSAL, RE-AIMED" (F, A, L, S on task 1277's alley as
+  first+last; NOT submitted).
+- One note with (c), the still read, the restart and its end time; `ttp progress report result --key start-luma`.
+- `answer-draft.txt` here: the whole chat answer with two places left to fill.
+Running: `rest1472.sh`, detached from run 5467 at 21:48 PST (log and rc: tt-project/state/runs/5467/rest1472.{log,rc};
+end marker /home/smarton/fasth3/data/t1472/stage/rest1472.end with the rc of each part): unit y:R:c0 (about 23 min),
+then the 9 face pairs (1.5-6 min each), then stillrows. Likely end 22:45 PST, conservative 23:10 PST.
+Probe: `/home/smarton/fasth3/tt-metal/tt-project/t1472/wait1472b.sh` (exit 0 on the end marker, or when the driver is
+gone without one: then rerun `ttp detach rest1472 -- bash .../rest1472.sh`, it resumes).
+Next step (the wake), in about 5 tool calls:
+1. `head -c 300 .../stage/rest1472.end; tail -c 2500 .../stage/stage1472.txt` (the (Y) rows of R: frame 0, 8, 16 against
+   the picture) and `tail -c 3000 .../still/ROWS-still.txt` (the face section). An rc not 0: the log's last 20 lines and
+   first error line go in the hand-off; say not known for that part, do not rerun twice.
+2. One dated block in the rows file (replace nothing): the (Y) rows and what they say about latent 0; the face rows
+   graded by the 20:29 PST rule block (R/S has no seed 43: no R clip of fafl seed 43; own ratios of 1.9 and 5.5 at seed
+   44 suggest the mask does not hold on a head turn: say so rather than grade if the rows of 42 and 43 look the same).
+3. One `ROWS stream export R` note (under 1,100 characters) with those rows and `timeout 60 du -xsh /home/smarton/fasth3/data/t1472`.
+4. `ttp obligation receipt o569 "<rows file path and blocks>"`, NOTES.md, tp-commit, `tp-commit --check`.
+5. result.json `done`, `no_push`, `cells` (export-R, export-S, reuse-pair, start-luma, sulphur-note), `message` =
+   answer-draft.txt below its rule line with the <<...>> places filled, `followups`: the re-aimed proposal for the
+   coordinator to read (not submitted). No new note to sulphur unless a row needs its input.
