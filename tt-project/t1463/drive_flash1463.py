@@ -26,6 +26,7 @@ job writes nothing large). Kept per row clip: frames/<clip>.yuv (lossless yuv420
 <clip>.rows.npy, <clip>.mp4 by the tree's exporter and <clip>.json (written last); a warm-up clip keeps its mp4 and
 json only. Never on a code branch.
 """
+
 # READY1205
 
 import hashlib
@@ -97,7 +98,12 @@ ATTRS = (
 
 
 TOKEN = re.compile(r"(w)?(h)?(ex4|mo)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44)(?:-([A-Z][0-9]))?")
-COLD_S = {107: 60.0, 124: 60.0, 243: 95.0, 362: 135.0}  # time a first clip of its kind must still have
+COLD_S = {
+    107: 60.0,
+    124: 60.0,
+    243: 45.0,
+    362: 135.0,
+}  # time a first clip of its kind must still have (243: 20-42 s in job 748)
 WARM_S = {107: 14.0, 124: 16.0, 243: 30.0, 362: 50.0}
 
 
@@ -107,13 +113,29 @@ def _plan():
     todo = []
     for tok in PLAN:
         if tok in ("swaph", "swapf", "swapx"):
-            todo.append(dict(swap={"swaph": "hyperflow", "swapf": "flash", "swapx": "file"}[tok], name=f"{MODEL}-{tok}"))
+            todo.append(
+                dict(swap={"swaph": "hyperflow", "swapf": "flash", "swapx": "file"}[tok], name=f"{MODEL}-{tok}")
+            )
             continue
         m = TOKEN.fullmatch(tok)
         assert m, f"unknown clip {tok}"
-        c = dict(swap=None, warm=bool(m.group(1)), hyper=bool(m.group(2)), scene=m.group(3), frames=int(m.group(4)), forwards=int(m.group(5)), mode=m.group(6), seed=int(m.group(7)), name=f"{MODEL}-{tok}")
-        assert c["forwards"] == 8 if c["hyper"] else c["forwards"] in FLASH_SIGMA_GRIDS, f"{tok}: no grid of {c['forwards']} forwards"
-        assert (c["scene"] == "mo") == (c["mode"] == "t"), f"{tok}: the tracking shot is text alone, the hedgehog has pictures"
+        c = dict(
+            swap=None,
+            warm=bool(m.group(1)),
+            hyper=bool(m.group(2)),
+            scene=m.group(3),
+            frames=int(m.group(4)),
+            forwards=int(m.group(5)),
+            mode=m.group(6),
+            seed=int(m.group(7)),
+            name=f"{MODEL}-{tok}",
+        )
+        assert (
+            c["forwards"] == 8 if c["hyper"] else c["forwards"] in FLASH_SIGMA_GRIDS
+        ), f"{tok}: no grid of {c['forwards']} forwards"
+        assert (c["scene"] == "mo") == (
+            c["mode"] == "t"
+        ), f"{tok}: the tracking shot is text alone, the hedgehog has pictures"
         todo.append(c)
     names = [c["name"] for c in todo if not c["swap"]]
     assert len(names) == len(set(names)), f"a clip name repeats in the plan (tag each render: -H0, -F1, ...): {names}"
@@ -171,6 +193,7 @@ def _host():
             mem[k] = int(v.split()[0]) // 1024
     return {"load1": os.getloadavg()[0], "mem_available_mb": mem.get("MemAvailable"), "mem_free_mb": mem.get("MemFree")}
 
+
 # ---- the load and the swap ------------------------------------------------------------------------------------------
 
 loads = []
@@ -179,7 +202,11 @@ _orig_load_model = cache.load_model
 
 def _load_model(tt_model, **kw):
     sub = kw.get("subfolder", "")
-    if sub.startswith(("transformer", "text_encoder", "comfy")) and kw.get("get_torch_state_dict") is not None and not tt_model.is_loaded():
+    if (
+        sub.startswith(("transformer", "text_encoder", "comfy"))
+        and kw.get("get_torch_state_dict") is not None
+        and not tt_model.is_loaded()
+    ):
 
         def refuse():
             raise RuntimeError(f"T1205 no converted leaf for '{sub}': this job converts and writes nothing large")
@@ -195,7 +222,12 @@ def _load_model(tt_model, **kw):
 def _as_hyperflow(pipeline):
     """The Turbo class and its adapter attributes on the live pipeline, what MiniMaxH3TurboPipeline.__init__ sets."""
     settings = pt.resolve_adapter_settings(
-        lora_path=ADAPTER, lora_strength=1.0, video_shift=None, audio_shift=None, default_video_shift=pm.VIDEO_SHIFT, default_audio_shift=pm.AUDIO_SHIFT
+        lora_path=ADAPTER,
+        lora_strength=1.0,
+        video_shift=None,
+        audio_shift=None,
+        default_video_shift=pm.VIDEO_SHIFT,
+        default_audio_shift=pm.AUDIO_SHIFT,
     )
     with safe_open(str(settings.lora_path), framework="pt", device="cpu") as handle:
         metadata = handle.metadata()
@@ -205,7 +237,9 @@ def _as_hyperflow(pipeline):
     pipeline.merged_targets = pipeline.merged_dense = pipeline.merged_sets = None
     pipeline._time_embedder_states = None
     pipeline.video_shift, pipeline.audio_shift = settings.video_shift, settings.audio_shift
-    pipeline.hyperflow = pt.MiniMaxH3HyperFlow.from_adapter_metadata(metadata, video_shift=settings.video_shift, audio_shift=settings.audio_shift)
+    pipeline.hyperflow = pt.MiniMaxH3HyperFlow.from_adapter_metadata(
+        metadata, video_shift=settings.video_shift, audio_shift=settings.audio_shift
+    )
 
 
 def _snapshot(pipeline):
@@ -233,7 +267,15 @@ def _check(pipeline, live, home, index, to, after):
         _check_rows(pipeline, live, home, index, to, after)
     except Exception as e:  # noqa: BLE001
         why = f"the check itself failed: {type(e).__name__}: {e}"[:600]
-        rec = {"swap": index, "to": to, "checked_after": after, "ok": False, "problems": [why], "job": JOB, "tree": os.environ.get("T1205_SHA")}
+        rec = {
+            "swap": index,
+            "to": to,
+            "checked_after": after,
+            "ok": False,
+            "problems": [why],
+            "job": JOB,
+            "tree": os.environ.get("T1205_SHA"),
+        }
         path = ROOT / "wayback.json"
         kept = json.loads(path.read_text()) if path.exists() else {}
         kept[f"{index}-{to}"] = rec
@@ -246,14 +288,34 @@ def _check_rows(pipeline, live, home, index, to, after):
     the model built first is held against that model's rows at the load (`home`). Never raises: a record."""
     now = _snapshot(pipeline)
     if live == "flash":
-        want = {"class": "MiniMaxH3FlashPipeline", "temb_from_host": True, "two_time": None, "blocks": len(pipeline.flash_layout.kept_blocks)}
-        want |= {"video_shift": float(pm.VIDEO_SHIFT), "audio_shift": float(pm.AUDIO_SHIFT), "transformer_file": None, "transformer_layout": "diffusers", "adaln_t_table": False, "pdd": False}
+        want = {
+            "class": "MiniMaxH3FlashPipeline",
+            "temb_from_host": True,
+            "two_time": None,
+            "blocks": len(pipeline.flash_layout.kept_blocks),
+        }
+        want |= {
+            "video_shift": float(pm.VIDEO_SHIFT),
+            "audio_shift": float(pm.AUDIO_SHIFT),
+            "transformer_file": None,
+            "transformer_layout": "diffusers",
+            "adaln_t_table": False,
+            "pdd": False,
+        }
     else:
         want = {k: v for k, v in home.items() if k != "two_time"} if FIRST == live else {}
         want["temb_from_host"] = False
         want["two_time"] = {"gate": float(pipeline.hyperflow.gate)} if live == "hyperflow" else None
     problems = [f"{k}: {now[k]!r}, expected {v!r}" for k, v in want.items() if now[k] != v]
-    rec = {"swap": index, "to": to, "checked_after": after, "ok": not problems, "problems": problems, "now": now, "expected": want}
+    rec = {
+        "swap": index,
+        "to": to,
+        "checked_after": after,
+        "ok": not problems,
+        "problems": problems,
+        "now": now,
+        "expected": want,
+    }
     rec |= {"job": JOB, "tree": os.environ.get("T1205_SHA"), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     path = ROOT / "wayback.json"
     kept = json.loads(path.read_text()) if path.exists() else {}
@@ -275,19 +337,21 @@ def _swap(pipeline, to):
     elif hasattr(pipeline, "_adopted_from"):
         MiniMaxH3FlashPipeline.release(pipeline)
         how = "release"
-        if to == "hyperflow":
-            # the transformer built below has no endpoint embedder: Turbo attaches it at the next _prepare_transformer
-            pipeline._time_embedder_states = None
-        else:
+        # no hand step after release (land head ddc859a8060c on): a server swaps with adopt and release only
+        if to != "hyperflow":
             os.environ.update(H3_TRANSFORMER_FILE=FILE, H3_TRANSFORMER_LAYOUT=FILE_LAYOUT)
     else:
         assert to == "hyperflow", f"swap to {to}: only release leads back to a single-file model"
         _as_hyperflow(pipeline)
         how = "class and attributes set by the driver (a pipeline built as Flash has no adopt to release)"
     if to == "hyperflow":
-        assert isinstance(pipeline, pt.MiniMaxH3TurboPipeline) and pipeline.hyperflow is not None, f"swap to hyperflow left {type(pipeline).__name__}"
+        assert (
+            isinstance(pipeline, pt.MiniMaxH3TurboPipeline) and pipeline.hyperflow is not None
+        ), f"swap to hyperflow left {type(pipeline).__name__}"
     elif to == "file":
-        assert type(pipeline) is pm.MiniMaxH3Pipeline and str(pipeline.transformer_file) == FILE, f"swap to the file model left {type(pipeline).__name__} {pipeline.transformer_file}"
+        assert (
+            type(pipeline) is pm.MiniMaxH3Pipeline and str(pipeline.transformer_file) == FILE
+        ), f"swap to the file model left {type(pipeline).__name__} {pipeline.transformer_file}"
     new = pipeline._build_transformer()
     pipeline.release_traces()
     for state in (*pipeline._buckets.values(), pipeline._request_state):
@@ -295,8 +359,19 @@ def _swap(pipeline, to):
     pipeline._transformer.deallocate_weights()
     cache.load_model(new, **pipeline._transformer_spec())
     pipeline._transformer = new
-    rec = {"kind": "swap", "to": to, "how": how, "from": list(before), "now": [type(pipeline).__name__, pipeline._dit_weight_mode()], "seconds": round(time.perf_counter() - t0, 1)}
-    rec.update(video_shift=pipeline.video_shift, audio_shift=pipeline.audio_shift, blocks=len(new.transformer_blocks) if hasattr(new, "transformer_blocks") else None)
+    rec = {
+        "kind": "swap",
+        "to": to,
+        "how": how,
+        "from": list(before),
+        "now": [type(pipeline).__name__, pipeline._dit_weight_mode()],
+        "seconds": round(time.perf_counter() - t0, 1),
+    }
+    rec.update(
+        video_shift=pipeline.video_shift,
+        audio_shift=pipeline.audio_shift,
+        blocks=len(new.transformer_blocks) if hasattr(new, "transformer_blocks") else None,
+    )
     _append("setup.jsonl", rec)
     logger.info(f"T1205 swap: {json.dumps(rec)} ({_left():.0f} s left)")
 
@@ -309,13 +384,24 @@ def _save_noise(seed, out, kw, kind):
     rows themselves once per seed."""
     folder = ROOT / "noise"
     folder.mkdir(exist_ok=True)
-    meta = {"model": MODEL, "seed": seed, "generator": "torch.Generator().manual_seed(seed)", "request": dict(REQUEST), "tree": os.environ.get("T1205_SHA")}
+    meta = {
+        "model": MODEL,
+        "seed": seed,
+        "generator": "torch.Generator().manual_seed(seed)",
+        "request": dict(REQUEST),
+        "tree": os.environ.get("T1205_SHA"),
+    }
     meta["draw_kwargs"] = {k: _plain(v) for k, v in kw.items() if isinstance(v, (int, float, str, tuple, list))}
     sums = {}
     for part, rows in (("video", out[1]), ("audio", out[2])):
         a = np.ascontiguousarray(rows.float().numpy())
         sums[part] = hashlib.sha256(a.tobytes()).hexdigest()
-        meta[part] = {"file": f"{MODEL}-{kind}-n{REQUEST['num_frames']}-s{seed}-{part}.npy", "shape": list(a.shape), "dtype": str(a.dtype), "sha256_of_bytes": sums[part]}
+        meta[part] = {
+            "file": f"{MODEL}-{kind}-n{REQUEST['num_frames']}-s{seed}-{part}.npy",
+            "shape": list(a.shape),
+            "dtype": str(a.dtype),
+            "sha256_of_bytes": sums[part],
+        }
         path = folder / meta[part]["file"]
         if not path.exists():
             np.save(str(path) + ".tmp.npy", a)
@@ -356,7 +442,9 @@ def _render(pipeline, c, req, image, first, last):
     rec = {
         "clip": name,
         "case": scene,
-        "mode": {"t": "text alone", "a": "start frame only (image=)", "e": "start + last frame (image=, last_image=)"}[mode],
+        "mode": {"t": "text alone", "a": "start frame only (image=)", "e": "start + last frame (image=, last_image=)"}[
+            mode
+        ],
         "end_picture": END if mode == "e" else None,
         "decode_geometry": req.get("decode_geometry"),
         "seed": seed,
@@ -399,13 +487,18 @@ def _render(pipeline, c, req, image, first, last):
         os.replace(ROOT / f"{name}.rows.tmp.npy", ROOT / f"{name}.rows.npy")
         rec["latent_sha256"], rec["latent_shape"] = hashlib.sha256(rows.tobytes()).hexdigest()[:16], list(rows.shape)
     t1 = time.perf_counter()
-    export_video_audio_yuv(video, str(ROOT / f"{name}.tmp.mp4"), fps=out.fps, audio=Audio(waveform=wave, sampling_rate=out.sampling_rate))
+    export_video_audio_yuv(
+        video, str(ROOT / f"{name}.tmp.mp4"), fps=out.fps, audio=Audio(waveform=wave, sampling_rate=out.sampling_rate)
+    )
     rec["export_s"] = round(time.perf_counter() - t1, 3)
     _append("results.jsonl", rec)
     os.replace(ROOT / f"{name}.tmp.mp4", ROOT / f"{name}.mp4")  # the mp4 marks the clip as kept
-    (ROOT / f"{name}.json").write_text(json.dumps({"job": JOB, "tree": os.environ.get("T1205_SHA"), **rec}, indent=1) + "\n")
+    (ROOT / f"{name}.json").write_text(
+        json.dumps({"job": JOB, "tree": os.environ.get("T1205_SHA"), **rec}, indent=1) + "\n"
+    )
     logger.info(f"T1205 clip {name}: {json.dumps({k: v for k, v in rec.items() if k not in ('step_t', 'marks')})}")
     return time.perf_counter() - t
+
 
 # ---- the embedding read-back (task 1463) ----------------------------------------------------------------------------
 
@@ -418,13 +511,21 @@ def _err(dev, ref):
     d = (dev.double() - ref.double()).abs()
     top = ref.double().abs().amax(dim=-1).clamp_min(1e-30)
     r3 = lambda v: [float(f"{float(x):.3g}") for x in v]  # noqa: E731
-    return {"max_abs": r3(d.amax(dim=-1)), "mean_abs": r3(d.mean(dim=-1)), "max_rel": r3(d.amax(dim=-1) / top), "mean_rel": r3(d.mean(dim=-1) / top), "ref_top": r3(top)}
+    return {
+        "max_abs": r3(d.amax(dim=-1)),
+        "mean_abs": r3(d.mean(dim=-1)),
+        "max_rel": r3(d.amax(dim=-1) / top),
+        "mean_rel": r3(d.mean(dim=-1) / top),
+        "ref_top": r3(top),
+    }
 
 
 def _embedder_states(pipeline):
     """Host float64 weights of the time embedder and the endpoint embedder of the live model."""
     if isinstance(pipeline, MiniMaxH3FlashPipeline):
-        raw = pipeline._read_checkpoint_tensors([p + k for p in ("time_embedder.", "endpoint_time_embedder.") for k in KEYS])
+        raw = pipeline._read_checkpoint_tensors(
+            [p + k for p in ("time_embedder.", "endpoint_time_embedder.") for k in KEYS]
+        )
         return tuple({k: raw[p + k].double() for k in KEYS} for p in ("time_embedder.", "endpoint_time_embedder."))
     states = pipeline._time_embedder_states
     if states is None:
@@ -490,8 +591,17 @@ def _readback_stages(pipeline, mesh_device, ref=None):
 
     h_t, h_r = host(t, time_state), host(r, end_state)
     mix64 = h_t["linear_2"] + gate * (h_r["linear_2"] - h_t["linear_2"])
-    f32 = torch.exp((-math.log(tp.max_period) * torch.arange(half, dtype=torch.float32)) / (half - tp.downscale_freq_shift)).double()
-    rec = {"rows": names, "gate": gate, "scale": scale, "cos_first": bool(tp.cos_first), "width": width, "device_width": int(got["mix"].shape[-1])}
+    f32 = torch.exp(
+        (-math.log(tp.max_period) * torch.arange(half, dtype=torch.float32)) / (half - tp.downscale_freq_shift)
+    ).double()
+    rec = {
+        "rows": names,
+        "gate": gate,
+        "scale": scale,
+        "cos_first": bool(tp.cos_first),
+        "width": width,
+        "device_width": int(got["mix"].shape[-1]),
+    }
     rec["t"], rec["r"] = [float(x) for x in t], [float(x) for x in r]
     acc, loc = {}, {}
     for x, levels, h, state in (("t", t, h_t, time_state), ("r", r, h_r, end_state)):
@@ -510,10 +620,15 @@ def _readback_stages(pipeline, mesh_device, ref=None):
     rec["mix_local"] = _err(got["mix"], et + gate * (er - et))
     rec["whole_vs_host64"] = _err(got["whole"][:, :width], mix64)
     rec["whole_vs_staged"] = _err(got["whole"], got["mix"])
-    rec["cancellation"] = [float(f"{float(x):.3g}") for x in torch.maximum(h_t["linear_2"].abs().amax(-1), h_r["linear_2"].abs().amax(-1)) / mix64.abs().amax(-1)]
+    rec["cancellation"] = [
+        float(f"{float(x):.3g}")
+        for x in torch.maximum(h_t["linear_2"].abs().amax(-1), h_r["linear_2"].abs().amax(-1)) / mix64.abs().amax(-1)
+    ]
     if all(f"{k}/mix" in ref for k in KINDS):
         filed = torch.cat([ref[f"{k}/mix"].double().reshape(-1, ref[f"{k}/mix"].shape[-1])[:, :width] for k in KINDS])
-        rec["host64_file_max_abs"] = float((filed - mix64).abs().max()) if filed.shape == mix64.shape else f"shape {tuple(filed.shape)}"
+        rec["host64_file_max_abs"] = (
+            float((filed - mix64).abs().max()) if filed.shape == mix64.shape else f"shape {tuple(filed.shape)}"
+        )
     got["host_mix"] = mix64
     return rec, got
 
@@ -521,7 +636,13 @@ def _readback_stages(pipeline, mesh_device, ref=None):
 def _readback(pipeline, mesh_device, name="readback", ref=None, extra=None):
     """The read-back never costs a clip: its error is a record of its own."""
     t0 = time.perf_counter()
-    base = {"kind": "readback", "pipeline": type(pipeline).__name__, "tree": os.environ.get("T1205_SHA"), "job": JOB, "when": READBACK}
+    base = {
+        "kind": "readback",
+        "pipeline": type(pipeline).__name__,
+        "tree": os.environ.get("T1205_SHA"),
+        "job": JOB,
+        "when": READBACK,
+    }
     try:
         try:
             pipeline.release_traces()
@@ -535,7 +656,9 @@ def _readback(pipeline, mesh_device, name="readback", ref=None, extra=None):
         top = lambda e: max(e["max_rel"])  # noqa: E731
         if "local" in rec:
             short = {x: {s: top(e) for s, e in rec["local"][x].items()} for x in ("t", "r")}
-            logger.info(f"T1205 readback: {rec['seconds']} s; largest op-local error over the row's top value {json.dumps(short)}; mix against host float64 {top(rec['mix_accumulated'])}, the whole call {top(rec['whole_vs_host64'])} ({_left():.0f} s left)")
+            logger.info(
+                f"T1205 readback: {rec['seconds']} s; largest op-local error over the row's top value {json.dumps(short)}; mix against host float64 {top(rec['mix_accumulated'])}, the whole call {top(rec['whole_vs_host64'])} ({_left():.0f} s left)"
+            )
         else:
             logger.info(f"T1205 readback: {json.dumps(rec)}")
     except (OutOfTime, KeyboardInterrupt):
@@ -570,8 +693,17 @@ def _own_levels(pipeline):
     out["condition_video/t"], out["condition_video/r"] = cond, cond.clone()  # conditioning slots keep r == t
     ones = torch.full((len(t),), one, dtype=torch.float32)
     out["condition_audio/t"], out["condition_audio/r"] = ones, ones.clone()
-    meta = {"sigmas": [float(x) for x in contract.sigmas], "gate": float(contract.gate), "forwards": int(contract.num_forwards)}
-    meta |= {"video_shift": float(pipeline.video_shift), "audio_shift": float(pipeline.audio_shift), "keyframe_noise_aug": aug, "audio_condition_timestep": one}
+    meta = {
+        "sigmas": [float(x) for x in contract.sigmas],
+        "gate": float(contract.gate),
+        "forwards": int(contract.num_forwards),
+    }
+    meta |= {
+        "video_shift": float(pipeline.video_shift),
+        "audio_shift": float(pipeline.audio_shift),
+        "keyframe_noise_aug": aug,
+        "audio_condition_timestep": one,
+    }
     return out, meta
 
 
@@ -584,11 +716,22 @@ def _readback_hyperflow(pipeline, mesh_device):
     except (OutOfTime, KeyboardInterrupt):
         raise
     except Exception as e:  # noqa: BLE001
-        rec = {"kind": "readback", "error": f"{type(e).__name__}: {e}"[:600], "job": JOB, "tree": os.environ.get("T1205_SHA")}
+        rec = {
+            "kind": "readback",
+            "error": f"{type(e).__name__}: {e}"[:600],
+            "job": JOB,
+            "tree": os.environ.get("T1205_SHA"),
+        }
         (ROOT / "readback_hyperflow.error.json").write_text(json.dumps(rec) + "\n")
         logger.warning(f"T1205 readback_hyperflow failed before the device: {rec['error']}")
         return
-    _readback(pipeline, mesh_device, name="readback_hyperflow", ref=ref, extra={"model": "8-step HyperFlow", "adapter": ADAPTER, "grid": meta})
+    _readback(
+        pipeline,
+        mesh_device,
+        name="readback_hyperflow",
+        ref=ref,
+        extra={"model": "8-step HyperFlow", "adapter": ADAPTER, "grid": meta},
+    )
 
 
 def _turbo_record():
@@ -598,8 +741,14 @@ def _turbo_record():
         with safe_open(TURBO, framework="pt", device="cpu") as handle:
             metadata = dict(handle.metadata() or {})
             keys = sorted(k for k in handle.keys() if "time_embedder" in k)
-        contract = pt.MiniMaxH3HyperFlow.from_adapter_metadata(metadata, video_shift=pm.VIDEO_SHIFT, audio_shift=pm.AUDIO_SHIFT)
-        rec.update(metadata={k: str(v)[:200] for k, v in metadata.items()}, time_embedder_keys=keys[:16], hyperflow_contract=contract is not None)
+        contract = pt.MiniMaxH3HyperFlow.from_adapter_metadata(
+            metadata, video_shift=pm.VIDEO_SHIFT, audio_shift=pm.AUDIO_SHIFT
+        )
+        rec.update(
+            metadata={k: str(v)[:200] for k, v in metadata.items()},
+            time_embedder_keys=keys[:16],
+            hyperflow_contract=contract is not None,
+        )
         rec["sol_preset"] = pt.LIGHTX2V_SOL_PRESETS.get(Path(TURBO).stem)
         if contract is None and not keys:
             rec["applicable"] = False
@@ -610,7 +759,9 @@ def _turbo_record():
             )
         else:
             rec["applicable"] = True
-            rec["why"] = "the adapter carries a HyperFlow contract or time-embedder weights: no read-back of it is written in this driver"
+            rec["why"] = (
+                "the adapter carries a HyperFlow contract or time-embedder weights: no read-back of it is written in this driver"
+            )
     except Exception as e:  # noqa: BLE001 - a record, never a clip's cost
         rec.update(applicable=None, error=f"{type(e).__name__}: {e}"[:600])
     (ROOT / "readback_turbo.json").write_text(json.dumps(rec) + "\n")
@@ -621,14 +772,30 @@ def _run(mesh_device):
     todo = _plan()
     if TURBO and not (ROOT / "readback_turbo.json").exists():
         _turbo_record()
-    want_readback = READBACK in ("1", "first") and not (ROOT / "readback.json").exists() and not (ROOT / "readback.error.json").exists()
-    want_hyper = READBACK == "hyperflow" and not (ROOT / "readback_hyperflow.json").exists() and not (ROOT / "readback_hyperflow.error.json").exists()
-    if all((ROOT / f"{c['name']}.mp4").exists() for c in todo if not c["swap"] and not c["warm"]) and not want_readback and not want_hyper:
+    want_readback = (
+        READBACK in ("1", "first")
+        and not (ROOT / "readback.json").exists()
+        and not (ROOT / "readback.error.json").exists()
+    )
+    want_hyper = (
+        READBACK == "hyperflow"
+        and not (ROOT / "readback_hyperflow.json").exists()
+        and not (ROOT / "readback_hyperflow.error.json").exists()
+    )
+    if (
+        all((ROOT / f"{c['name']}.mp4").exists() for c in todo if not c["swap"] and not c["warm"])
+        and not want_readback
+        and not want_hyper
+    ):
         (ROOT / "done").write_text("all clips exist\n")
         return
     common = dict(
         mesh_device=mesh_device,
-        weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae") if FIRST == "file" else weights_dir("text_encoder", "vae", "audio_vae"),
+        weights_dir=(
+            weights_dir("transformer", "text_encoder", "vae", "audio_vae")
+            if FIRST == "file"
+            else weights_dir("text_encoder", "vae", "audio_vae")
+        ),
         task="t2va",
         dit_fsdp=False,
         vae_output_type="yuv420",
@@ -655,7 +822,10 @@ def _run(mesh_device):
         "file": FILE,
         "flash_path": FLASH,
         "adapter": ADAPTER,
-        "flash": {k: _plain(getattr(pipeline, k, "(no such attribute)")) for k in ("flash_subfolder", "flash_dir", "flash_layout", "_flash_digest")},
+        "flash": {
+            k: _plain(getattr(pipeline, k, "(no such attribute)"))
+            for k in ("flash_subfolder", "flash_dir", "flash_layout", "_flash_digest")
+        },
         "grids": {str(k): _plain(v) for k, v in FLASH_SIGMA_GRIDS.items()},
         "warm_up": "warmup=False; warm-up clips rendered by the driver instead",
         "pipeline": type(pipeline).__name__,
@@ -665,7 +835,9 @@ def _run(mesh_device):
         "host": _host(),
     }
     _append("setup.jsonl", setup)
-    logger.info(f"T1205 loaded in {setup['load_s']} s ({_left():.0f} s left): {json.dumps({k: v for k, v in setup.items() if k != 'switches'})}")
+    logger.info(
+        f"T1205 loaded in {setup['load_s']} s ({_left():.0f} s left): {json.dumps({k: v for k, v in setup.items() if k != 'switches'})}"
+    )
 
     if want_readback and READBACK == "first":
         _readback(pipeline, mesh_device)
@@ -693,16 +865,26 @@ def _run(mesh_device):
     held = {}
 
     def decode(vae_, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows, *args, **kw):
-        held["args"] = (vae_, int(num_latent_frames), int(latent_height), int(latent_width), int(num_condition_video_rows))
+        held["args"] = (
+            vae_,
+            int(num_latent_frames),
+            int(latent_height),
+            int(latent_width),
+            int(num_condition_video_rows),
+        )
         req["decode_geometry"] = list(held["args"][1:])
         req["rows"] = rows.detach().cpu().float().numpy().copy()
-        return decode0(vae_, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows, *args, **kw)
+        return decode0(
+            vae_, rows, num_latent_frames, latent_height, latent_width, num_condition_video_rows, *args, **kw
+        )
 
     pipeline._decode_video = decode
     pm.draw_request_latents = draw
     rendered = 0
     seen, grids = set(), set()
-    pending = None if FIRST == "file" else ("load", FIRST)  # a check waits for the first render after the load or a swap
+    pending = (
+        None if FIRST == "file" else ("load", FIRST)
+    )  # a check waits for the first render after the load or a swap
     try:
         for i, c in enumerate(todo):
             name = c["name"]
@@ -710,8 +892,10 @@ def _run(mesh_device):
                 # a swap is redone in every process: the clips after it need it
                 if all((ROOT / f"{x['name']}.mp4").exists() for x in todo[i + 1 :] if not x["swap"] and not x["warm"]):
                     continue
-                if _left() < 150:
-                    raise OutOfTime(f"{name}: {_left():.0f} s left, a swap and its clip need about 150 s")
+                # measured in job 748: to the 8-step HyperFlow 50 s and its first clip 26 s, to Flash 12-30 s and 20 s
+                swap_need = {"hyperflow": 90, "flash": 60}.get(c["swap"], 150)
+                if _left() < swap_need:
+                    raise OutOfTime(f"{name}: {_left():.0f} s left, a swap and its clip need about {swap_need} s")
                 if want_hyper and live == "hyperflow":  # its transformer goes with this swap
                     _readback_hyperflow(pipeline, mesh_device)
                     want_hyper = False
@@ -725,7 +909,10 @@ def _run(mesh_device):
                     pending = None
                 continue
             frames, kind = c["frames"], (c["hyper"], c["scene"], c["mode"], c["frames"], c["forwards"])
-            assert live in ("flash", "hyperflow"), f"{name}: the live model is the single-file model, and this driver renders nothing with it"
+            assert live in (
+                "flash",
+                "hyperflow",
+            ), f"{name}: the live model is the single-file model, and this driver renders nothing with it"
             assert c["hyper"] == (live == "hyperflow"), f"{name}: the live model is {live}"
             if c["warm"]:
                 # rendered again in every process, before the first row clip of its kind that is still to make
@@ -742,7 +929,11 @@ def _run(mesh_device):
             REQUEST["num_frames"] = frames
             key = f"clip_s_{'h' if c['hyper'] else ''}n{frames}_f{c['forwards']}_{c['mode']}"
             # the first clip of a process compiles or loads every program: it starts with whatever time is left
-            need = 40.0 if rendered == 0 else COLD_S[frames] if kind not in seen else _times().get(key, WARM_S[frames]) + 15
+            need = (
+                40.0
+                if rendered == 0
+                else COLD_S[frames] if kind not in seen else _times().get(key, WARM_S[frames]) + 15
+            )
             if _left() < need:
                 raise OutOfTime(f"{name}: {_left():.0f} s left, the clip needs about {need:.0f} s")
             c["first_of_kind"], c["first_of_grid"] = kind not in seen, (c["hyper"], c["forwards"]) not in grids
@@ -769,7 +960,11 @@ def _run(mesh_device):
                 raise OutOfTime(f"readback_hyperflow: {_left():.0f} s left, it needs about 60 s")
             _readback_hyperflow(pipeline, mesh_device)
         else:
-            rec = {"kind": "readback", "error": f"the plan ended on {live}: no HyperFlow transformer left to read", "job": JOB}
+            rec = {
+                "kind": "readback",
+                "error": f"the plan ended on {live}: no HyperFlow transformer left to read",
+                "job": JOB,
+            }
             (ROOT / "readback_hyperflow.error.json").write_text(json.dumps(rec) + "\n")
     (ROOT / "done").write_text("all clips exist\n")
 
@@ -790,12 +985,27 @@ if os.environ.get("T1205_COLLECT") == "1" and READBACK == "hyperflow":
     # CPU collect of the swaps' arm: the read-back's levels must build from the adapter's own header
     import types
 
-    _s = pt.resolve_adapter_settings(lora_path=ADAPTER, lora_strength=1.0, video_shift=None, audio_shift=None, default_video_shift=pm.VIDEO_SHIFT, default_audio_shift=pm.AUDIO_SHIFT)
+    _s = pt.resolve_adapter_settings(
+        lora_path=ADAPTER,
+        lora_strength=1.0,
+        video_shift=None,
+        audio_shift=None,
+        default_video_shift=pm.VIDEO_SHIFT,
+        default_audio_shift=pm.AUDIO_SHIFT,
+    )
     with safe_open(str(_s.lora_path), framework="pt", device="cpu") as _h:
-        _c = pt.MiniMaxH3HyperFlow.from_adapter_metadata(_h.metadata(), video_shift=_s.video_shift, audio_shift=_s.audio_shift)
-    _ref, _meta = _own_levels(types.SimpleNamespace(hyperflow=_c, video_shift=_s.video_shift, audio_shift=_s.audio_shift))
-    assert all(tuple(_ref[f"{k}/t"].shape) == tuple(_ref[f"{k}/r"].shape) == (_c.num_forwards,) for k in KINDS), {k: tuple(v.shape) for k, v in _ref.items()}
+        _c = pt.MiniMaxH3HyperFlow.from_adapter_metadata(
+            _h.metadata(), video_shift=_s.video_shift, audio_shift=_s.audio_shift
+        )
+    _ref, _meta = _own_levels(
+        types.SimpleNamespace(hyperflow=_c, video_shift=_s.video_shift, audio_shift=_s.audio_shift)
+    )
+    assert all(tuple(_ref[f"{k}/t"].shape) == tuple(_ref[f"{k}/r"].shape) == (_c.num_forwards,) for k in KINDS), {
+        k: tuple(v.shape) for k, v in _ref.items()
+    }
     ROOT.mkdir(parents=True, exist_ok=True)
-    (ROOT / "levels_hyperflow.json").write_text(json.dumps({"meta": _meta, "levels": {k: [round(float(x), 6) for x in v] for k, v in _ref.items()}}) + "\n")
+    (ROOT / "levels_hyperflow.json").write_text(
+        json.dumps({"meta": _meta, "levels": {k: [round(float(x), 6) for x in v] for k, v in _ref.items()}}) + "\n"
+    )
     if TURBO:
         _turbo_record()

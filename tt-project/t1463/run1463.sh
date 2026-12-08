@@ -68,7 +68,7 @@ DIG=$(cat $F/config.json $F/diffusion_pytorch_model.safetensors.index.json | sha
 LEAF=$E/transformer_resident_adaln_flash_fl2va_bf16_$DIG/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 HLEAF=$E/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json
 ENC=$E/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_cc8aae6680162
-TEST=$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py; TESTID='test_flash_end_to_end[NOTSET-4x8-fl2va-6fwd-10s]'
+TEST=$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_flash_minimax_h3.py; TESTK='4x8-fl2va-6fwd-10s'  # the id's first part is NOTSET with no device and blackhole on blx04 (job 767 asked for NOTSET there: not found)
 XLEAF=; [ -z "${T1463_FILE:-}" ] || XLEAF="$T1463_FILE $MINIMAX_H3_MODEL_PATH/transformer $E/${T1463_FILE_LAYOUT}_$(basename $T1463_FILE .safetensors)_$(stat -Lc %s $T1463_FILE 2>/dev/null)_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16/cache_dict.json"
 O=$Q/out/$LABEL
 export T1205_ROOT=$O T1205_LABEL=$LABEL T1205_CASES=$R/cases.json T1205_FRAME=$R/frames/ex4-first.png T1205_END=$R/frames/ex4-last.png T1205_PLAN=$PLAN T1205_OPT=$OPT
@@ -83,9 +83,10 @@ SW="$(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|L
 [ "$BUDGET" != check ] || { echo "T1205 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, flash leaf $DIG, load switches $SW"; exit 0; }
 if [ "${T1205_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   case $LABEL in e2e*)  # the tree's own test: its id must collect
-    out=$(cd $R/tmp && python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$TEST" 2>&1); echo "$out" | tail -4
-    case "$out" in *"$TESTID"*) echo "T1205 collect ok: $TESTID"; exit 0 ;; esac
-    echo "T1205_INPUT $TESTID is not collected"; exit 3 ;;
+    out=$(cd $R/tmp && python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider --collect-only "$TEST" -k "$TESTK" 2>&1); echo "$out" | tail -4
+    n=$(echo "$out" | grep -c "test_flash_end_to_end\[[A-Za-z]*-$TESTK\]")
+    [ "$n" != 1 ] || { echo "T1205 collect ok: $(echo "$out" | grep -o "test_flash_end_to_end\[[A-Za-z]*-$TESTK\]")"; exit 0; }
+    echo "T1205_INPUT -k $TESTK collects $n tests, not 1"; exit 3 ;;
   esac
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL}_collect.py
   cp $DRIVER $DRV; rc=0
@@ -101,7 +102,7 @@ export HOME=$O/home T1205_DEADLINE=$((START + BUDGET - 40)) T1205_JOB=${TT_DEVIC
 printf '%s=%s\n' LABEL "$LABEL" SHA "$SHA" left "$left" job "$T1205_JOB" cache "$TT_DIT_CACHE_DIR" plan "$PLAN" opt "$OPT" load_switches "$SW"
 case $LABEL in e2e*)  # the tree's own device test as it is: one verdict in e2e.json, its log in run.last.log
   timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
-    --timeout=$((left - 15)) "$TEST::$TESTID" 2>&1 | tee run.last.log | tee -a run.log
+    --timeout=$((left - 15)) "$TEST" -k "$TESTK" 2>&1 | tee run.last.log | tee -a run.log
   prc=${PIPESTATUS[0]}
   line=$(grep -aE '^=+ .*(passed|failed|error|skipped).* in [0-9.]+s' run.last.log | tail -1 | tr -d '"\\')
   if [ $prc = 130 ] || [ $prc = 143 ] || { [ $prc = 124 ] && [ $left -lt 500 ]; }; then
@@ -111,8 +112,9 @@ case $LABEL in e2e*)  # the tree's own device test as it is: one verdict in e2e.
   elif [ $prc = 1 ]; then v=failed
   elif [ $prc = 124 ]; then v="not ended in $((left - 5)) s"
   else v="error (pytest rc $prc)"; fi
+  tid=$(grep -ao 'test_flash_end_to_end\[[A-Za-z0-9x-]*\]' run.last.log | head -1)
   printf '{"test": "%s", "tree": "%s", "job": "%s", "verdict": "%s", "pytest_rc": %s, "summary": "%s", "log": "%s"}\n' \
-    "$TESTID" "$want" "$T1205_JOB" "$v" "$prc" "$line" "$O/run.last.log" > $O/e2e.json
+    "${tid:-no test id in the log (-k $TESTK)}" "$want" "$T1205_JOB" "$v" "$prc" "$line" "$O/run.last.log" > $O/e2e.json
   echo "T1205 $LABEL: the device test $v ($line)"
   touch $O/done; exit 0 ;;  # every verdict is a record: the next arm of the job still runs
 esac

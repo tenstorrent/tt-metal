@@ -6,6 +6,7 @@
 set -o pipefail
 K=${1:-1}; T=/home/smarton/fasth3/tt-metal/tt-project; D=$T/t1463; Q=/home/smarton/fasth3/data/t1463; R=$Q/post
 [ "$K" != 2 ] || R=$Q/post2   # label 2: the swaps' jobs of chain c1463b (arms flashw2a, e2e2b, flashx2b)
+[ "$K" != 3 ] || R=$Q/post3   # label 3: the one job of chain c1463c on the head after the release() fix (arms e2e3c, flashw3c)
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python; CPU=$T/harness/bin/fasth3-cpu; CHAT=/home/smarton/chat-run
 PIC=$CHAT/chili/ex4-first.jpg; M5=$T/t1345/measure1345.py; FR=/home/smarton/fasth3/data/t1444/frames; E=ex4s-n243-f6-e-s44
 A=/home/smarton/fasth3/data/t1445/out/flasha1
@@ -35,6 +36,31 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 print({k: d[k] for k in ('psnr_last_vs_last_picture', 'psnr_first_vs_start_picture', 'pcc_vs_S', 'psnr_vs_S_mean') if k in d})" "$R/steps/$1.json" 2>&1 | cut -c1-300)"
 }
+if [ "$K" = 3 ]; then
+  # The head after the release() fix: W1 with no hand step in the rig (H1 against H0), Flash after the way back (F2
+  # against F1), and each clip against the same clip of job 748 on the head before the fix: that job's lossless frames
+  # are gone, so by the denoised latents (rows.npy) and the mp4's sha256 (summary). No export and no luma rows here.
+  WC=$Q/out/flashw3c; WA=$Q/out/flashw2a; H=hex4s-n243-f8-e-s44
+  PAIRS=("H1-vs-H0=$WC/frames/flashw3c-$H-H1.yuv=$WC/frames/flashw3c-$H-H0.yuv=$WC/flashw3c-$H-H1.rows.npy=$WC/flashw3c-$H-H0.rows.npy"
+    "F2-vs-F1=$WC/frames/flashw3c-$E-F2.yuv=$WC/frames/flashw3c-$E-F1.yuv=$WC/flashw3c-$E-F2.rows.npy=$WC/flashw3c-$E-F1.rows.npy"
+    "F1-vs-job748=$WC/frames/flashw3c-$E-F1.yuv=$WA/frames/flashw2a-$E-F1.yuv=$WC/flashw3c-$E-F1.rows.npy=$WA/flashw2a-$E-F1.rows.npy"
+    "F2-vs-job748=$WC/frames/flashw3c-$E-F2.yuv=$WA/frames/flashw2a-$E-F2.yuv=$WC/flashw3c-$E-F2.rows.npy=$WA/flashw2a-$E-F2.rows.npy"
+    "H0-vs-job748=$WC/frames/flashw3c-$H-H0.yuv=$WA/frames/flashw2a-$H-H0.yuv=$WC/flashw3c-$H-H0.rows.npy=$WA/flashw2a-$H-H0.rows.npy"
+    "H1-vs-job748=$WC/frames/flashw3c-$H-H1.yuv=$WA/frames/flashw2a-$H-H1.yuv=$WC/flashw3c-$H-H1.rows.npy=$WA/flashw2a-$H-H1.rows.npy")
+  "$CPU" "$PY" -I "$D/post1463.py" pairs "$R/tmp/pairs.json" "${PAIRS[@]}" > "$R/tmp/pairs.out" 2>> "$R/log/measure.err" </dev/null \
+    && mv -f "$R/tmp/pairs.json" "$R/pairs.json" || { log "FAILED pairs: $(tail -2 $R/log/measure.err | cut -c1-300)"; fail=1; }
+  crc=$(cat $D/c1463c.done 2>/dev/null || echo none)
+  note="kept in out/flashw3c (chain rc $crc, rows rc $fail: a rerun needs them)"
+  if [ "$crc" = 0 ] && [ $fail = 0 ] && [ -s "$R/pairs.json" ]; then
+    [ ! -d "$WC/frames" ] || rm -rf "$WC/frames"
+    note="deleted (out/flashw3c)"
+  fi
+  "$CPU" "$PY" -I "$D/post1463.py" summary3 "$R" "$Q/out" "$D/c1463c" "$note" > "$R/tmp/summary.txt" 2>> "$R/log/measure.err" </dev/null \
+    || echo "post1463 3: the summary script failed: see $R/log/measure.err, $R/pairs.json" > "$R/tmp/summary.txt"
+  mv -f "$R/tmp/summary.txt" "$R/summary.txt"
+  log "post1463: done rc=$fail"
+  exit $fail
+fi
 if [ "$K" = 2 ]; then
   # F1 (the land head's row-Y clip) against A by job 1's rows; then clip against clip, frame for frame: F1 and job 1's
   # mhost1, H1 and H0 (W1), F2 and F1 (rule 5.6), F3 and F1 (W2); a one-screen summary; then the lossless frames of

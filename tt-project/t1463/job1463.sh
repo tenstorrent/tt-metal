@@ -8,6 +8,8 @@
 #   wx<k>a: flashw<k>a (the swaps: the 8-step HyperFlow built first, then to Flash, back and to Flash again).
 #   wx<k>b: e2e<k>b (the tree's own device test), then flashx<k>b (the served single-file model built and loaded
 #           only, to Flash, back and to Flash again: one Flash clip, nothing rendered by the file model).
+#   wx<k>c: e2e<k>c (the tree's own device test), then flashw<k>c (the swaps of wx<k>a again, on the head after the
+#           release() fix, with no hand step in the rig after the way back).
 # An arm that ended whole leaves arm.ok in its folder and is skipped by a later job; an arm the clock cannot hold is
 # left to the next job (exit 7, as a preempt or a kill is).
 # check: the input check of every arm; T1205_COLLECT=1: the CPU-only collect of every arm.
@@ -19,6 +21,7 @@ MHOST=975b45d687dfa05db06aa460d544215e9efe3e43   # branch t1463-mhost-scratch: t
 case $LABEL in
 mx?*) K=${LABEL#mx}; ARMS="mdev$K:$SHA mhost$K:$MHOST mdevb$K:$SHA" ;;
 wx?*b) K=${LABEL#wx}; ARMS="e2e$K:$SHA flashx$K:$SHA" ;;
+wx?*c) K=${LABEL#wx}; ARMS="e2e$K:$SHA flashw$K:$SHA" ;;
 wx?*) K=${LABEL#wx}; ARMS="flashw$K:$SHA" ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
