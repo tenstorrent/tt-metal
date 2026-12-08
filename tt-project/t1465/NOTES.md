@@ -330,7 +330,7 @@ Next step on a wake (in this order):
 
 - A scoring route came up; `fasth3-score --list` scored the 7 clips of `o61.list` on yyz2-d26u02 (7 scored, 0 failed,
   222 s). Table: `/home/smarton/fasth3/data/t1465/post/vb/ROWS-flash-vbench-port-O.txt` (copy in `tables/`).
-- `ROWS flash vbench port O` part 2 of 2 POSTED about 05:36 PST (`tables/notes/vbo2.txt`, 1,095 characters).
+- `ROWS flash vbench port O` part 2 of 2 POSTED 05:30 PST (`tables/notes/vbo2.txt`, 1,095 characters).
 - Result, tracking shot, port at 6 forwards, S minus O (subject / background / imaging):
   seed 44 +0.0019 / -0.0131 / +0.0258 (S on task 1445's head), seed 42 -0.0010 / -0.0139 / +0.0080,
   seed 43 +0.0027 / -0.0029 / +0.0051; 3-seed mean +0.0012 / -0.0100 / +0.0130; swim ratio 0.893 / 1.337 / 1.039.
