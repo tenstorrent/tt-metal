@@ -657,7 +657,9 @@ class TestStageOrder(unittest.TestCase):
         from diag.model import SETUP_ERROR, Check
 
         def gap(phase, *_a):
-            phase.add(Check(name="sel_thermal", status="SKIP", details="setup error: no ipmitool", data={SETUP_ERROR: "x"}))
+            phase.add(
+                Check(name="sel_thermal", status="SKIP", details="setup error: no ipmitool", data={SETUP_ERROR: "x"})
+            )
 
         with mock.patch.object(diag_runner, "check_psu_ac"), mock.patch.object(diag_runner, "check_sel_thermal", gap):
             _rc, report = run_weekly(skip_reset=True, skip_tests=True, skip_triage=True, skip_qsfp_tests=True)
