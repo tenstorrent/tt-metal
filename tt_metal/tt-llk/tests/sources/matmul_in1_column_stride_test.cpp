@@ -32,6 +32,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_STREAM_NARROW)
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS 0 /*kernel_broadcast_a*/, 0 /*kernel_broadcast_b*/, false /*auto_ttsync*/, !is_fp32_dest_acc_en /*stream_narrow*/
+#else
+#define MATMUL_UNPACK_INIT_TEMPLATE_ARGS
+#endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t CT_DIM             = params.CT_DIM;
@@ -57,7 +62,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_B,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_unpack_AB_matmul_init_<MATMUL_UNPACK_INIT_TEMPLATE_ARGS>(
+            0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
     {
