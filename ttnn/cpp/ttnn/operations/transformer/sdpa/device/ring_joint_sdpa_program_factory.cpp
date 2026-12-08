@@ -2028,6 +2028,11 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const bool seg_accum =
         args.program_config.has_value() && args.program_config->segmented_accumulation && kernel_chunked;
     if (seg_accum) {
+        // The lazy accept path keeps the running state in the prev slots without the per-K-chunk swap that the
+        // segment hand-over reads, so the two are not combined.
+        TT_FATAL(
+            !args.program_config->lazy_rescale,
+            "segmented_accumulation is not supported with lazy_rescale. Turn one of them off.");
         TT_FATAL(
             ksplit_count == 1,
             "segmented_accumulation is not supported with K split (k_splits={}). Set k_splits=1 or turn "
@@ -2527,7 +2532,13 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     tt::DataFormat stats_df = im_df;
     // Use fp32 precision for cb_sum_A/B when fp32 accumulation is enabled so
     // the running softmax denominator doesn't lose precision with K-iter rounding.
-    tt::DataFormat sum_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    // Lazy rescale (SDPA_LAZY_RESCALE) accumulates every accepted K chunk in place onto the running output and sum
+    // slots, so both are Float32 as in the sparse ring kernel: small late increments are not rounded away. With it
+    // off every format below is unchanged.
+    const bool lazy_rescale_slots = args.program_config.has_value() && args.program_config->lazy_rescale;
+    tt::DataFormat out_im_df = lazy_rescale_slots ? tt::DataFormat::Float32 : im_df;
+    tt::DataFormat sum_df =
+        (fp32_dest_acc_en || lazy_rescale_slots) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     // Use fp32 precision for cb_qk_im when fp32 accumulation is enabled so operations on QK retain precision.
     tt::DataFormat qk_im_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
 
@@ -2538,6 +2549,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     uint32_t out_tile_size = tt::tile_size(out_df);
     uint32_t scalar_tile_size = tt::tile_size(scalar_df);
     uint32_t im_tile_size = tt::tile_size(im_df);
+    uint32_t out_im_tile_size = tt::tile_size(out_im_df);
     uint32_t stats_tile_size = tt::tile_size(stats_df);
     uint32_t sum_tile_size = tt::tile_size(sum_df);
     uint32_t qk_im_tile_size = tt::tile_size(qk_im_df);
@@ -2597,8 +2609,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     const uint32_t cb_col_identity = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
 
     const uint32_t cb_qk_im = allocate_tile_cb(qk_tiles, qk_im_tile_size, qk_im_df);
-    const uint32_t cb_out_im_A = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
-    const uint32_t cb_out_im_B = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
+    const uint32_t cb_out_im_A = allocate_tile_cb(out_im_tiles, out_im_tile_size, out_im_df);
+    const uint32_t cb_out_im_B = allocate_tile_cb(out_im_tiles, out_im_tile_size, out_im_df);
     const uint32_t cb_max_A = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
     const uint32_t cb_max_B = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
     const uint32_t cb_sum_A = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
