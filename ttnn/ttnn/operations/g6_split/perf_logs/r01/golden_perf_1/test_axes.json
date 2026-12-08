@@ -1,0 +1,37 @@
+{
+  "eval/golden_tests/g6_split/test_golden.py::test_op[1x1x32x248320-s62080-d3-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_split/test_golden.py::test_op_loose[L0-plain-1x1x32x248320-s62080-d3-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_split/test_golden.py::test_op_loose[L1-piece_codes-1x1x32x248320-s62080-d3-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_split/test_golden.py::test_op_loose[L2-plain-1x1x32x248320-s62080-d-1-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_split/test_golden.py::test_op_loose[L3-plain-1x1x32x248320-s248320-d3-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_split/test_golden.py::test_op_loose[L4-special_values-1x1x32x248320-s62080-d3-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  },
+  "eval/golden_tests/g6_split/test_golden.py::test_op_loose[L5-repeat_new_tensors-1x1x32x248320-s62080-d3-alignment=tile_aligned-dtype=BFLOAT16-layout=TILE]": {
+    "dtype": "BFLOAT16",
+    "layout": "TILE",
+    "alignment": "tile_aligned"
+  }
+}
