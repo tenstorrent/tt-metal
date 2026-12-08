@@ -156,7 +156,7 @@ def clip_of(token):
     refine = int(m.group(5) or REFINE)
     assert arm in TWO_ARMS or not m.group(5), f"{token}: a refine count goes with the two-pass arm only"
     assert arm in TWO_ARMS or (arm in SOL_ARMS) == (LABEL == "sol"), f"{token}: arm {arm} does not run under label {LABEL}"
-    own = 3 if LABEL == "L3" else ADAPTERS[KIND][2]  # L3: label L's load at 3 forwards, the pipeline's own shift-6 grid
+    own = 3 if LABEL in ("L3", "Ls3") else ADAPTERS[KIND][2]  # L3: label L's load at 3 forwards, the pipeline's own shift-6 grid
     assert arm == "eu" and forwards == own, f"{token}: label {LABEL} runs {own} forwards in one pass"
     fr = os.environ["T1442_FRAMES"]  # follow-up cells: the pictures of the token's case
     assert (shape == "r") == REF, f"{token}: a reference clip runs under a ...ref label only"
@@ -188,7 +188,7 @@ def test_t1442(mesh_device):
         assert k not in os.environ, f"{k} is a per-request switch here: unset it at load"
     for k in LOAD_KEYS:
         assert k in os.environ, f"load switch {k} is not set"
-    assert LABEL in ("L", "Lo", "H", "Ls", "Lf", "La", "Lv", "L3"), LABEL
+    assert LABEL in ("L", "Lo", "H", "Ls", "Lf", "La", "Lv", "L3", "Ls3"), LABEL
     assert os.environ.get("H3_SOL_ATTN") == "0", "every label loads with H3_SOL_ATTN=0: every forward dense"
     assert os.environ.get("H3_VAE_TILE_OVERLAP") == {"Lo": "64", "Lv": "64", "H": None}.get(LABEL, "32"), \
         "decode overlap: 32 as serving's ErosMax (L and its one-switch arms), 64 set (Lo, Lv), the VAE's own (H)"

@@ -3,6 +3,7 @@
 # first.py (R1), perframe.py on the fur box (R3, R4), bgkept.py (R5), crisp.py v2 band c (R3). Every CPU step runs
 # through fasth3-cpu, one at a time; a rerun adds only what is missing. Then l3rule1442.py writes ROWS-L3-rule.txt.
 set -u
+A3=${ARM3:-L3}   # Ls3 (order of 16:55 PST 12-07): the same rows for L3 with the attention matmul at hifi2
 T=/home/smarton/fasth3/tt-metal/tt-project
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
 CPU=$T/harness/bin/fasth3-cpu
@@ -30,7 +31,7 @@ bg() {
 log "start"
 ca=()
 for seed in 44 42 43; do
-    n=L3-ex4fl-10-f3-eu-s$seed; c=$R/clips/$n-raw.mp4
+    n=$A3-ex4fl-10-f3-eu-s$seed; c=$R/clips/$n-raw.mp4
     [ -s "$c" ] || { log "missing $c"; continue; }
     tool first "T1442=1" first.py "$c"
     tool pf-fur "BOX=$BOX MARGIN=16" perframe.py "$c"
@@ -38,7 +39,7 @@ for seed in 44 42 43; do
     grep -qs "\"label\": \"$n\"" "$R/crisp.jsonl" || ca+=("$n=$c")
     log "seed $seed: first, perframe and bgkept done"
 done
-[ ${#ca[@]} -eq 0 ] || env OMP_NUM_THREADS=4 "$CPU" "$PY" -I "$SC/crisp.py" "$PIC" "$R/crisp.jsonl" "${ca[@]}" >> "$R/log/crisp.log" 2>&1 </dev/null || log "FAILED crisp L3"
-"$PY" -I "$T/t1442/l3rule1442.py" > "$R/ROWS-L3-rule.txt.tmp" 2>> "$R/log/l3rule.log" && mv "$R/ROWS-L3-rule.txt.tmp" "$R/ROWS-L3-rule.txt" || log "FAILED table"
+[ ${#ca[@]} -eq 0 ] || env OMP_NUM_THREADS=4 "$CPU" "$PY" -I "$SC/crisp.py" "$PIC" "$R/crisp.jsonl" "${ca[@]}" >> "$R/log/crisp.log" 2>&1 </dev/null || log "FAILED crisp $A3"
+ARM3=$A3 "$PY" -I "$T/t1442/l3rule1442.py" > "$R/ROWS-$A3-rule.txt.tmp" 2>> "$R/log/l3rule.log" && mv "$R/ROWS-$A3-rule.txt.tmp" "$R/ROWS-$A3-rule.txt" || log "FAILED table"
 log "done"
-touch "$R/log/l3rule.done"
+touch "$R/log/$( [ "$A3" = L3 ] && echo l3rule || echo rule-$A3 ).done"

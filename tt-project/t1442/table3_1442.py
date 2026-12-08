@@ -20,6 +20,10 @@ ARMS = [
     ("L", "L-ex4fl-10-f4-eu-s{}", R, "50-step + LightX2V, 4 forwards, speed defaults on"),
     ("L3", "L3-ex4fl-10-f3-eu-s{}", R, "the same load and switches, 3 forwards"),
 ]
+ARM = os.environ.get("ARM3", "L3")   # Ls3 (order of 16:55 PST 12-07): L3 with the attention matmul at hifi2
+PF = "c3" if ARM == "L3" else "c" + ARM
+if ARM != "L3":
+    ARMS.append((ARM, ARM + "-ex4fl-10-f3-eu-s{}", R, "L3 with only MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 (arm Ls's attention matmul)"))
 S_CLEAN = 10.18  # S: 9.87 s and 10.48 s, job 454 of task 1422 (TIMES-L.txt)
 DIP_LIMIT = -14.4  # task 1448's rule line H
 
@@ -57,7 +61,7 @@ def timing(arm, fw, seed):
 
 
 def f(v, spec="6.3f"):
-    return format(v, spec) if isinstance(v, (int, float)) else format("-", ">" + spec.split(".")[0])
+    return format(v, spec) if isinstance(v, (int, float)) else format("-", ">" + spec.split(".")[0].lstrip("+"))
 
 
 def main():
@@ -66,17 +70,18 @@ def main():
     col.update(jsonl(f"{R}/colour3.jsonl", lambda r: (r["arm"], r["seed"])))
     dip = {}
     try:
-        for line in open(f"{R}/headturn/dip3.txt"):
+        for line in open(f"{R}/headturn/dip3.txt" if ARM == "L3" else f"{R}/headturn/dip-{ARM}.txt"):
             if line.startswith("JSON "):
                 dip = json.loads(line[5:])
     except OSError:
         pass
-    print("Arm L3: ErosMax 50-step file + LightX2V x1.0 at 3 Euler forwards (arm L's load and switches), hedgehog ex4 first+last,")
+    print(f"Arm {ARM}: ErosMax 50-step file + LightX2V x1.0 at 3 Euler forwards (arm L's load and switches"
+          + ("" if ARM == "L3" else ", attention matmul at hifi2") + "), hedgehog ex4 first+last,")
     print("10 s = 243 frames, 1344x768, blx04, tree ltx-rt 74d30a3909cd, the same start noise per seed, the same raw export for every arm")
     for a, _p, _f, t in ARMS:
         print(f"  {a:3} {t}")
     for seed in SEEDS:
-        pulse = jsonl(f"{R}/pulse/c3-s{seed}-rows.jsonl", lambda r: r["name"])
+        pulse = jsonl(f"{R}/pulse/{PF}-s{seed}-rows.jsonl", lambda r: r["name"])
         if not pulse:
             pulse = jsonl(f"{R}/pulse/s{seed}-rows.jsonl", lambda r: r["name"])
         print(f"\nseed {seed}: flicker (sign 1150,300,192; leaves 0,270,192), pulse amp (shared still mask), fur hair/edge against the picture,")
@@ -103,18 +108,18 @@ def main():
             print(f"  {a:3} {s0 / c['pic_sat']:8.3f} " + " ".join(f"{c['sat'][k] / s0 - 1:+7.1%}" for k in ("4", "8", "24", "120")) + " "
                   + " ".join(f"{c['chroma'][k] / c0 - 1:+7.1%}" for k in ("8", "24", "120")))
     print(f"\nhead turn (task 1448's rule line H: eye detail against the picture, dip at the move; limit {DIP_LIMIT} % mean move)")
-    for a in ("S", "F", "50", "L", "Lo", "L3"):
+    for a in ("S", "F", "50", "L", "Lo", "L3") + (() if ARM == "L3" else (ARM,)):
         d = dip.get(a)
         if not d:
             continue
         per = " ".join(f"s{s} {d['s' + str(s)]['move']:+6.1f} % at {d['s' + str(s)]['move_at']}" for s in SEEDS if "s" + str(s) in d)
         mm = d.get("mean_move")
         print(f"  {a:3} {per} | mean {f(mm, '+6.1f')} %" + ("" if mm is None else ("  within the limit" if mm >= DIP_LIMIT else "  past the limit")))
-    print("\ndevice seconds of each timed L3 clip (its record; a forward over 1.25 x the steady one is named a stall)")
+    print(f"\ndevice seconds of each timed {ARM} clip (its record; a forward over 1.25 x the steady one is named a stall)")
     print(f"  {'seed':>4} {'whole':>6} {'steady':>6} {'x3':>6} {'set-up':>6} {'stall':>6} {'tail':>5} {'text':>5} {'pic':>5} {'audio':>5} {'decode':>6} {'other':>6} {'residue':>7} {'load1':>5}  forwards")
     cl = []
     for seed in SEEDS:
-        t = timing("L3", 3, seed)
+        t = timing(ARM, 3, seed)
         if not t:
             print(f"  {seed:4} no clip record yet")
             continue
@@ -130,7 +135,12 @@ def main():
               f" + text {best['enc']:.2f} + picture encode {best['pic']:.2f} + audio {best['audio']:.2f} + decode {best['dec']:.2f} + other {best['other']:.2f}"
               f" = {best['whole'] - best['residue']:.2f} s against {best['whole']:.2f} s whole clip, residue {best['residue']:+.3f} s")
         c3 = best["clean"]
-        print(f"  gap: L3 without stalls {c3:.2f} s; against the 8.0 s target {c3 - 8.0:+.2f} s; against the 10.0 s one stream box needs {c3 - 10.0:+.2f} s;"
+        t3 = [t for t in (timing("L3", 3, s) for s in SEEDS) if t] if ARM != "L3" else []
+        if t3:
+            b3 = min(t3, key=lambda t: t["stall"])
+            print(f"  against L3 (least-stalled clip {b3['clean']:.2f} s, steady forward {b3['med']:.3f} s, job of 15:1x PST): whole clip {c3 - b3['clean']:+.2f} s,"
+                  f" forward {best['med'] - b3['med']:+.3f} s x 3 = {3 * (best['med'] - b3['med']):+.2f} s; S in the coordinator's order: 9.75 s ({c3 - 9.75:+.2f} s)")
+        print(f"  gap: {ARM} without stalls {c3:.2f} s; against the 8.0 s target {c3 - 8.0:+.2f} s; against the 10.0 s one stream box needs {c3 - 10.0:+.2f} s;"
               f" against S as served ({S_CLEAN} s) {c3 - S_CLEAN:+.2f} s" + (f"; against L ({lbest['clean']:.2f} s) {c3 - lbest['clean']:+.2f} s" if lbest else ""))
         if c3 > 8.0:
             print(f"  open cuts toward 8.0 s (estimates from this record, not measured): decode {best['dec']:.2f} s and text {best['enc']:.2f} s are the stages left;"

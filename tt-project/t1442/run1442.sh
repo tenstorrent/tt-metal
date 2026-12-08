@@ -64,7 +64,7 @@ A=/home/smarton/models/lightx2v-h3-turbo
 export H3_SOL_ATTN=0 T1442_OWN_LEAF=1
 export T1442_LOAD_KEYS="H3_SOL_ATTN MINIMAX_H3_DYNAMIC_LENGTH"
 case $LABEL in
-L | Lo | Ls | Lf | La | Lv | L3)
+L | Lo | Ls | Lf | La | Lv | L3 | Ls3)
   export T1442_ADAPTER=$A/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
   LEAFNAME=transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0 ;;
 H)
@@ -73,11 +73,11 @@ H)
 *) echo "T1442_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 case $LABEL in
-L | Ls | Lf | La | Lv | L3)   # L3: label L's load, 3 forwards on the pipeline's own shift-6 grid (coordinator, 13:00 PST 12-07)
+L | Ls | Lf | La | Lv | L3 | Ls3)   # L3: label L's load, 3 forwards on the pipeline's own shift-6 grid (coordinator, 13:00 PST 12-07)
   export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi \
     MINIMAX_H3_SDPA_MM_FIDELITY=lofi H3_VAE_TILE_OVERLAP=32
   case $LABEL in  # one of the four at Lo's value
-  Ls) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 ;;
+  Ls | Ls3) export MINIMAX_H3_SDPA_MM_FIDELITY=hifi2 ;;
   Lf) export MINIMAX_H3_FF_UP_MM_FIDELITY=hifi2 ;;
   La) export MINIMAX_H3_AGMM_MODE=accurate ;;
   Lv) export H3_VAE_TILE_OVERLAP=64 ;;

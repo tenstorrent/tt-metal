@@ -360,3 +360,77 @@ rewritten; four steps, one note after each.
   and the diff mean first, post `ROWS eros-adapters switch split (2/2)` with reconcile and gap lines, confirm the
   lossless clips are deleted and post `du -sh /home/smarton/fasth3/data/t1442`; then arm H's rows if cH2 rendered it,
   else one line that it was not rendered.
+
+### 16:57 PST 12-07 (run 5363): one-switch arms La and Lv and arm H read
+
+- Chains: cC2 (La+Lv) = job 690, ended rc 0 at 16:02 PST; cH2 (arm H, three seeds) = job 697, submitted 16:03 PST
+  after one refused submit (a live stream held the box), ended rc 0 at 16:26 PST. Sequencer and watcher ended rc 0;
+  nothing of this task runs detached or waits in the blx04 line.
+- Step 3, part 2 (note `ROWS eros-adapters switch split (2/2)`, table `ROWS-b.txt`): La (`MINIMAX_H3_AGMM_MODE=accurate`)
+  closes 6 % / -3 % of the sign gap between L and Lo (seeds 44 / 42), -9 % / -1 % of the leaves gap, pulse 0.145
+  (L 0.144), for +1.31 s (11.04 s; forward 2.201 s). Lv (`H3_VAE_TILE_OVERLAP=64`) closes 0 % / 0 % and -2 % / 0 %,
+  pulse 0.143, for +0.20 s (9.93 s; decode 1.30 s). So of the four speed defaults only the attention matmul
+  (`MINIMAX_H3_SDPA_MM_FIDELITY=lofi`) costs L its shimmer; Ls (hifi2) closes 63-64 % of the sign gap, 80-86 % of the
+  leaves gap and all of the pulse gap for +1.50 s. Sum of the four single costs 3.28 s against Lo's 2.91 s (Lo also
+  has the step cache and assemble-beside-decode off, and one clean clip per arm: the costs are within 0.4 s).
+  Looks: `look/b-s44-LsLfLaLv-diffmean-signleaves.jpg` (panels S, 50, L, Lo, Ls, Lf, La, Lv; `tmp/cropdm.py`): sign
+  outline lit in S, L, Lf, La and Lv, near dark in 50, Lo and Ls. Looks and rows agree.
+  reconcile: La 2.201 x 4 + 0.09 + 0.38 + 0.16 + 0.40 + 1.11 + 0.09 = 11.03 against 11.04; Lv 1.885 x 4 + 0.09 +
+  0.38 + 0.16 + 0.37 + 1.30 + 0.08 = 9.92 against 9.93. gap to 8.0 s: L +1.74, Lf +1.94, Lv +1.93, La +3.04, Ls +3.24.
+- Step 4, arm H (note `ROWS eros-adapters H (1/1)`, `ROWS-H.txt`, `VERDICT.txt`): misses R2 and R3, 22.81 s warm
+  (forward 2.550 s x 8; +14.81 s to 8.0 s; `reconcile-H.txt` rc 0, residue 0.00). R1 holds (sign 0.31, leaves 0.25
+  against S 0.55 / 0.40, L 0.29 / 0.19); R2 misses (pulse 0.24 = 0.75 of S); R3 misses on eyes f120 only
+  (1.21 = 0.93/1.48/1.22 against S 1.34); R4-R6 hold; colour shift V +1.1 from frame 24 that S does not have.
+  Looks: `crops/s44-eyes.jpg`, `s42-eyes.jpg`, `s43-eyes.jpg`, `s44-fur.jpg`, `s44-sign.jpg`,
+  `look/s44-diffmean-signleaves.jpg` (S, 50, L, Lo, H). H's motion follows the 50-step clip, not S or L: on seeds 44
+  and 42 the head is tilted up at frame 8 (and 24 on seed 42), so the eyes window holds nose and mouth there, and
+  on seed 44 the eyes are closed at frame 120 (a blink): the eyes rows of H are content as much as sharpness.
+  Frames clean, no new artifact; the sign outline in the difference video is lit about like L. No stream candidate.
+- Background stability of H: `bgstab/pairs-H.txt`, rows `bgstab/rows-H.jsonl` (detached job `bgstabH1442` of run
+  5363, the same command as `bgstab1442`); appended to `bgstab/rows.jsonl`, `BGSTAB.txt` made again.
+- Lossless clips of H deleted (three .yuv of 376 MB); `du -sh /home/smarton/fasth3/data/t1442` = 198G
+  (dit_cache-v1n 125G, h3-layout 62G, jit 11G, tree 254M, out 182M). Kept: `RECIPE-L-L3.txt` points at the tree,
+  the weight folder, the converted weights and the kernel cache there, and task 1460 chain-tests that recipe.
+  Ledger entries 7831, 7832, 7947 and 7963 stay open (they end 12-10 PST); whoever closes task 1460 can remove
+  the data folder with entry 7831's undo.
+- Exabox: Slurm job 262538 (node bh-glx-110-a08u14, CPU-only scoring of 2 list lines, queued 12:39 PST) never
+  started; cancelled by id and name at 16:54 PST with the driver's own form (line in `/data/smarton/fasth3/alloc.log`),
+  staged clips removed (`score/261207-203938-855efc/b1/clips`). No row waited for it. Not scored: motion smoothness
+  of L seed 44 and of Lo's three seeds. The driver's state file `state/fasth3-score/exabox/855efc1696a9.json` still
+  names the job: a rerun of the list would see it CANCELLED and submit again.
+- Sulphur's own measurement of arm L (note 639f0dfed228034b, their box, their measure): one cross-check line in the
+  hand-off only; not set beside blx04 rows.
+- Cells for the final hand-off: rule, builds, L, Lo and H on three seeds, times; `motion` unrunnable by the spec's
+  own condition (job 3 only if L or H holds R1-R7 on the still scene: L misses R3, H misses R2 and R3).
+- Background stability rows (`BGSTAB.txt`, ratio_own): S 1.611, L 1.297, Lo 1.285, H 1.424.
+
+### 17:05 PST 12-07 (run 5363): the coordinator's order of 16:55 PST, one last arm Ls3 (job 711 in the line)
+
+- Order: H renders nothing more. Arm Ls3 = L3 (v1n + LightX2V x1.0, 3 forwards, sigmas 1.0, 0.92308, 0.75, 0.0, L3's
+  noise) with only `MINIMAX_H3_SDPA_MM_FIDELITY=hifi2`; ONE blx04 job, seeds 44 / 42 / 43; then `ROWS eros-adapters
+  Ls3`, and, if it holds R1-R6 or misses only where L3 missed, its keys into `RECIPE-L-L3.txt` and one note to sulphur
+  (second candidate, misses and seconds told, not served before task 1460's chained and moving-camera rows for L3).
+- Rule first: addendum A9 in `/home/smarton/fasth3/private/eros-adapters/ADDENDA.txt` (17:00 PST, before the job).
+- Code of this arm: label `Ls3` in `run1442.sh` and `drive_t1442.py`; `postd1442.sh` (rows, crops, pulse group, head
+  turn, `ROWS-Ls3.txt`), `l3rule1442.sh` / `l3rule1442.py` / `table3_1442.py` take `ARM3=Ls3` (their L3 output is
+  unchanged: compared with `ROWS-L3.txt` and `ROWS-L3-rule.txt`); `tmp/mkls3.py` made those edits.
+- Job: chain `cS3`, blx04 broker job 711, submitted 17:03 PST behind jobs 707 (sulphur), 708, 709 (task 1460) and
+  710. Sequencer `seqd1442.sh` runs detached from run 5363 (`state/runs/5363/seqd1442.log`, `.rc`): chain, then
+  `postd1442.sh` (log `postd-Ls3.log`), `l3rule1442.sh` (log `rule-Ls3.log`), the noise check
+  (`eros-adapters/NOISE-Ls3.txt`), `du -sh`, and its code in `seqd1442.done` (0 = rows made; 31 = chain clean but a
+  table missing; 99 = device fault, nothing more submitted). A preempt gets one resume job (chain cap 2).
+- Next step on a wake (standard tier: it reads and judges rows):
+  1. `cat tt-project/t1442/seqd1442.done`; `tail -c 1500 tt-project/state/runs/5363/seqd1442.log`; `cat
+     eros-adapters/NOISE-Ls3.txt` (each seed must say "the same as L3's").
+  2. Open first: `crops/cLs3-s44-{sign,leaves,fur,eyes}.jpg`, `crops/cLs3-eyes-move-s44.jpg`,
+     `look/cLs3-s44-diffmean.jpg` (panels S, 50, L3, Ls3) and frames of `clips/Ls3-ex4fl-10-f3-eu-s44-diff.mp4`;
+     then `ROWS-Ls3.txt` (flicker, pulse, colour, head dip, seconds with the reconcile, against-L3 and gap lines)
+     and `ROWS-Ls3-rule.txt` (R1, R3, R4, R5 per seed, Ls3 with L3 and L beside it).
+  3. Post `ROWS eros-adapters Ls3` (at most 3 parts under 1,100 characters, table paths in the note).
+  4. If it holds R1-R6 or misses only where L3 missed: add the Ls3 block to `RECIPE-L-L3.txt` (the only difference
+     from L3 is `MINIMAX_H3_SDPA_MM_FIDELITY=hifi2` at load) and `ttp note --to sulphur` from the template
+     `tmp/note-sulphur-L3.txt`.
+  5. Close: `touch eros-adapters/log/judged-cC2 judged-cH2 judged-cS3 judged-all`; lossless clips gone
+     (`ls /home/smarton/fasth3/data/t1442/out/Ls3/*.yuv` empty), `du -sh` in a note; `tp-commit`; obligations o569
+     (progress and receipt) and o591 (progress); result.json `done` with the chat message and the cells.
+- Estimate before the job: Ls forward 2.249 s x 3 + stages about 2.2 s = about 8.99 s for Ls3 (L3 7.85-7.96 s).
