@@ -39,9 +39,11 @@ pre-check, so no smoke clip exists.
 
 ## Next
 - Wait: `tt-project/t1451/probe1451.sh` (exit 0 once the staging run has ended, or the pre-check ended without a
-  pass). `tt-project/t1451/onpass1451.sh` then fetches both run folders to `/home/smarton/fasth3/data/exabox/<run>`
-  (log: `/home/smarton/fasth3/data/t1451/probe/fetch.log`); if it did not run, fetch detached:
-  `ttp detach fetch1451 --idle-ok "waits on the exabox tunnel" -- tt-project/exabox/submit.sh fetch <run>`.
+  pass). The hand-off carries no on_pass_cmd (the daemon takes one only when it writes a done hand-off itself, and
+  the next step, the match against blx04, needs a model run). The woken run starts the fetch of both run folders
+  to `/home/smarton/fasth3/data/exabox/<run>` itself, detached:
+  `ttp detach fetch1451 --idle-ok "waits on the exabox tunnel" -- tt-project/t1451/onpass1451.sh`
+  (log: `/home/smarton/fasth3/data/t1451/probe/fetch.log`).
 - Pre-check without a pass (exit 30 chips, 32 memory): stop, no reset, `ttp note --to Quad` for a chip that does not
   read, cancel the staging run (`submit.sh cancel`), hand back.
 - Staging run rc 0: read `exa-smoke1451.log` (last lines: crc32, latent and noise sha256 of both clips), the wrapper's
