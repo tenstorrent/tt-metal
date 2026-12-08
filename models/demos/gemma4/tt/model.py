@@ -273,7 +273,9 @@ class _Gemma4HostSeedManager(SeedManager):
     buffer; the host returns device 0's and the next decode step embeds each device's own copy. For an all-unseeded
     batch the stock ``SeedManager`` pushes one entropy seed, then SKIP, then nothing, so each device's PRNG advances on
     its own; in the Gemma 4 serving step the replicas' PRNG states drift apart and the replicas draw different tokens,
-    so the model continues from a token the client never saw ("was joined joined by", "left of of the frame").
+    so the model continues from a token the client never saw ("was joined joined by", "left of of the frame"). The
+    device work that breaks the replicas' PRNG continuity is not identified: the stand-alone sampler stays in sync
+    (32 devices, 48 unseeded steps), so this manager removes the dependency instead of a root fix in the step.
     Served 31B / 12B Galaxy engines, 2026-12-07: 12 / 73 adjacent repeated words in ~20K / ~24K unseeded sampled
     words before, 0 / 0 with this manager; decode tok/s within noise. Explicit request seeds already get a host seed
     every step.
@@ -346,8 +348,9 @@ def sampling_trace_default(mesh_device, mesh_config=None) -> bool:
     every token on the host), as does any key without a captured trace outside the warmup (no capture under load).
     ``GEMMA4_SAMPLING_TRACE=1|0`` overrides. Policy when unset: on for the Blackhole mesh shapes in
     ``SAMPLING_TRACE_DEFAULT_SHAPES`` (none: on the 12B 1x4 QB2 block the replay lost at single-user sampled, TTFT
-    99 -> 206 ms with decode-trace re-captures), off elsewhere. Never on the lane engine or a fractured mesh, whatever the
-    env says (the lane sampler groups rows per lane column; the fracture-aware sampler drops the top-k programs).
+    99 -> 206 ms with decode-trace re-captures, measured while the sampled key still replayed), off elsewhere. Never
+    on the lane engine or a fractured mesh, whatever the env says (the lane sampler groups rows per lane column; the
+    fracture-aware sampler drops the top-k programs).
     """
     if mesh_config is not None and (
         getattr(mesh_config, "lane_sharded", False) or getattr(mesh_config, "weight_fracture", False)
