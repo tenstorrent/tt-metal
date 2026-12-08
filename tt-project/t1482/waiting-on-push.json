@@ -1,0 +1,14 @@
+{
+ "status": "waiting",
+ "summary": "Task #1482, cell fast-landing: push.sh started `ttp push --detach` of the landing commit fa1194d1e2ca (colour mode const for the ErosMax fast stream cell, key MINIMAX_H3_REFINE_COLOR, off = as served byte for byte) to ltx-rt. When the push ends, after-push.sh posts the landed note and the reply to sulphur's note e60ec25e985b0916, files the receipt of o569 and writes the done hand-off with all ten cells. The other nine cells are finished with rows (NOTES.md).",
+ "waiting_for": "the detached ttp push of fa1194d1e2ca to ltx-rt (rebase and checks)",
+ "wait_kind": "self",
+ "retry_when": "bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/push-probe.sh",
+ "on_pass_cmd": "bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/after-push.sh",
+ "retry_after_s": 900,
+ "wake_tier": "light",
+ "next_step": "Only if after-push.sh exits non-zero: run push-probe.sh and read its line. `not pushed` with exit 4 (a check failed): hand off failed with the output. Exit 3 (rebase conflict) or 5 (the branch kept moving): ask for wake tier standard with retry_after_s 0. Killed (no outcome): bash tt-project/t1482/push.sh once more. A refused note: post it by hand from tt-project/t1482/sulphur-reply.txt (ttp note --reply e60ec25e985b0916).",
+ "cells": ["pixel-trim-s44", "pixel-trim-s42", "pixel-trim-s43", "pixel-trim-pan", "pixel-ramp", "refine-arms", "fast-pan-const", "fast-crops", "fast-last-frame"],
+ "artifacts": ["/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/NOTES.md", "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/push.sh", "/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/after-push.sh"],
+ "metrics": {"landing_head": "fa1194d1e2ca39bfb6d9d1f4c8fa1359a9c4a7cf", "added_lines": 174, "checks_run": 5517, "lean_lane": "pass, 1 note"}
+}

@@ -1,0 +1,7 @@
+ID=t1482-jh
+TASK=t1482
+CONFIG=t1482-hffml
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1482/hf
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1482/tt-project/t1482/runhfw1482.sh hffml 570 mos-n243-S-t-s44 mos-n243-S-t-s42

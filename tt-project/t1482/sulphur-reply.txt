@@ -1,0 +1,27 @@
+The colour fix for the ErosMax fast stream recipe is on ltx-rt: tenstorrent/tt-metal commit <SHA> (https://github.com/tenstorrent/tt-metal/commit/<SHA>). Nothing to change on your side to get it; one key turns it off.
+
+What it does: after the refine, the later frames' colour is put back by one amount per channel (mode const). No extra forward.
+
+Key: MINIMAX_H3_REFINE_COLOR, an environment key read for each request.
+- unset: const is on only for ErosMax (v1t) first+last-frame clips at 1344x768, 10 s, 3 small Euler forwards + learned upscaler + 1 Euler refine. Every other cell runs as before.
+- off: as served, byte for byte (4 clips, blx04 job 012).
+- const: forces it on any clip with a refine. Not for serving: on the 8+3 two-pass recipe it raises sign-text flicker 15-24 %.
+Any other value raises a ValueError. A corrected clip logs "refine pass: the later frames' colour put back by one amount per channel".
+
+Rows, const against as served from the same noise:
+- chroma against the clip's own frame 0 at frame 120: hedgehog seeds 44/42/43 1.020-1.027 -> 1.007-1.015; pan clip 1.043 -> 1.039.
+- sign-text flicker: 0.413 -> 0.407, 0.397 -> 0.389, 0.398 -> 0.388; pan 1.479 -> 1.465. Leaves: 0.356 -> 0.349, 0.349 -> 0.340, 0.339 -> 0.331; pan 1.639 -> 1.613.
+- last frame: 0.76-1.03 dB closer to the last picture on all four pairs.
+- pan: head dip 11 px both, hitch 8.268 -> 8.269, background kept 0.254 both.
+- seconds: 7.14 as served against 6.35 with const, each the first clip of its arm: read it as no slower, not as a gain.
+
+Three misses you should know:
+1. Colour against the start picture itself is still 1.026-1.048 with const (as served 1.044-1.073).
+2. The fur-window number is 5-7 % lower (BOX=100,330,320,240, MARGIN=16). That number rewards grain; 3x crops at frames 8, 24 and 120 on three seeds show no softer fur.
+3. Pan near-copy frames miss by the letter: frame 31 is newly a near-copy, frame 220 no longer is, 11 against 11, and no repeat is visible by eye.
+
+Also checked on the commit before its push: the ErosMax two-pass clip and the served 8-step HyperFlow clip are byte-identical to their twins (blx04 jobs 012, 015). With the key unset, the fast clips differ from the ones we measured by one float32 step in the latent.
+
+Two passes (8+3) are unchanged by this commit. Their colour fix, a per-clip ramp trim after the decode, is FastH3 task #1487 and comes as its own note.
+
+[Authored by AI]
