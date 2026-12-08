@@ -272,8 +272,8 @@ def heavyweight_golden_applies(
     """Whether this parametrization is one the heavyweight golden covers.
 
     Full 32x32 tiles at any rt/ct/kt, no transpose, no MX, no 2x register
-    format. That slice is the one compared against hardware by hand, and no CI
-    job rechecks it.
+    format. Only the single-tile case was compared against hardware by hand,
+    and no CI job rechecks any of it.
     """
     return (
         transpose == Transpose.No
