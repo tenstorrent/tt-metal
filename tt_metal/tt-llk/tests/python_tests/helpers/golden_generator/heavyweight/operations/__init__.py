@@ -23,7 +23,7 @@ from .arch import (
     get_golden,
     profile_for,
 )
-from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
+from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
 from .golden import Golden, OpConfig
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
@@ -40,12 +40,14 @@ __all__ = [
     "profile_for",
     "Chain",
     "DataCopyGolden",
+    "Dest",
     "EltwiseBinaryGolden",
     "EltwiseBinaryReuseDestGolden",
     "Golden",
     "In",
     "MatmulGolden",
     "OpConfig",
+    "Out",
     "Reg",
     "Registers",
     "Slot",

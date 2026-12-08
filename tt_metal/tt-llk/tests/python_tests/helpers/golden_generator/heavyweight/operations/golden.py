@@ -45,7 +45,7 @@ from ..data_transfer_blocks.data_transfer_blocks import (
 )
 from ..data_transfer_blocks.l1_codec import datums_per_tile, tile_bytes_for
 from ..data_transfer_blocks.storage import flush_output_subnormals
-from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
+from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
 
 if TYPE_CHECKING:
     # arch imports this module to build its table of pipelines, so the name is
@@ -65,7 +65,12 @@ class OpConfig:
     out_format: DataFormat
     dest_format: DataFormat
     geometry: Dict = field(default_factory=dict)
+    #: Input tiles folded into each output tile. How they fold is the op's.
     tiles_per_output: int = 1
+    #: Output tiles the chain produces, one ``Out`` slot each.
+    output_tiles: int = 1
+    #: The op's :attr:`Golden.LAYOUT_ARGUMENTS`, as this run passed them.
+    layout: Dict[str, int] = field(default_factory=dict)
     relu_type: PackerReluType = PackerReluType.NoRelu
     relu_threshold: float = 0.0
     edge_mask: Optional[PackEdgeMask] = None
@@ -106,7 +111,7 @@ PACK_EFFECT_KEYWORDS = frozenset(
 )
 
 
-def check_pack_effects(pack_effects: Dict) -> Dict:
+def check_pack_effects(pack_effects: Dict, layout_keywords: Sequence[str] = ()) -> Dict:
     """Reject a keyword that would otherwise fail later, inside OpConfig.
 
     ``run`` funnels surplus keywords into :class:`OpConfig`, so a misspelling
@@ -116,8 +121,8 @@ def check_pack_effects(pack_effects: Dict) -> Dict:
     if unknown:
         raise TypeError(
             f"got unexpected keyword argument(s) {unknown}. The surplus "
-            f"keywords are the pack effects "
-            f"{sorted(PACK_EFFECT_KEYWORDS)}."
+            f"keywords are this op's tile layout {sorted(layout_keywords)} "
+            f"and the pack effects {sorted(PACK_EFFECT_KEYWORDS)}."
         )
     return pack_effects
 
@@ -179,12 +184,45 @@ class Golden:
         """
 
     def build_chain(self, cfg: OpConfig) -> Chain:
-        """The pipeline this operation runs. Every op declares its own."""
+        """The pipeline this operation runs, over every output tile.
+
+        Every op declares its own. Output tile ``t`` packs into ``Out(t)``,
+        and the input tiles it reads are ``In(operand, tile)`` in L1 order, so
+        which inputs feed which output is the chain's to say, not ``run``'s.
+        """
         raise NotImplementedError
+
+    #: ``run``'s keyword arguments that shape the tile grid, with defaults.
+    #: They reach :meth:`tile_grid` and, through ``cfg.layout``, the chain.
+    LAYOUT_ARGUMENTS: Mapping[str, int] = {"num_tiles_per_output": 1}
+
+    #: Whether every staged input tile must be read. An op that feeds one
+    #: operand from Dest, so the device never unpacks some L1 tiles, says no.
+    READS_EVERY_INPUT: bool = True
+
+    def tile_grid(
+        self, layout: Mapping[str, int], operand_tiles: Sequence[int]
+    ) -> Tuple[int, int]:
+        """``(tiles_per_output, output_tiles)``, once the operands fit `layout`.
+
+        The default folds ``num_tiles_per_output`` consecutive tiles of every
+        operand into each output tile, which needs operands of equal size.
+        """
+        depth = layout["num_tiles_per_output"]
+        if depth <= 0:
+            raise ValueError(f"num_tiles_per_output must be positive, got {depth}")
+        if len(set(operand_tiles)) > 1:
+            raise ValueError(f"operands differ in size: {list(operand_tiles)} tiles")
+        if operand_tiles[0] % depth:
+            raise ValueError(
+                f"{operand_tiles[0]} input tiles is not a multiple of the "
+                f"{depth} tiles accumulated per Dest"
+            )
+        return depth, operand_tiles[0] // depth
 
     @staticmethod
     def source(operand: int, tile: int = 0) -> In:
-        """Register holding one operand's L1 buffer for one tile of a block."""
+        """Register holding one tile of one operand's L1 buffer."""
         return In(operand, tile)
 
     # ------------------------------------------------------------------
@@ -300,7 +338,7 @@ class Golden:
         self,
         cfg: OpConfig,
         source: Slot = In(0),
-        into: Slot = Reg.DEST,
+        into: Slot = Dest(),
         index: int = 0,
     ) -> Step:
         """Seed Dest straight from an L1 buffer, bypassing the src registers.
@@ -327,7 +365,7 @@ class Golden:
     def dest_to_srcA(
         self,
         cfg: OpConfig,
-        source: Slot = Reg.DEST,
+        source: Slot = Dest(),
         into: Slot = Reg.SRC_A,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
@@ -337,7 +375,7 @@ class Golden:
     def dest_to_srcB(
         self,
         cfg: OpConfig,
-        source: Slot = Reg.DEST,
+        source: Slot = Dest(),
         into: Slot = Reg.SRC_B,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
@@ -345,7 +383,7 @@ class Golden:
         return self._dest_to_register(cfg, Reg.SRC_B, source, into, src_format)
 
     def dest_to_l1(
-        self, cfg: OpConfig, into: Slot = Reg.OUT, source: Slot = Reg.DEST
+        self, cfg: OpConfig, into: Slot = Out(), source: Slot = Dest()
     ) -> Step:
         """Pack Dest out to the L1 buffer `into`, with the packer's effects."""
 
@@ -369,7 +407,7 @@ class Golden:
         fn: Callable[[Registers], torch.Tensor],
         *,
         reads: Sequence[Slot] = (Reg.SRC_A,),
-        into: Slot = Reg.DEST,
+        into: Slot = Dest(),
         accumulate: bool = False,
         name: Optional[str] = None,
     ) -> Step:
@@ -451,6 +489,15 @@ class Golden:
             f"one."
         )
 
+    @staticmethod
+    def _expand_formats(
+        in_formats: Union[DataFormat, Sequence[DataFormat]], operands: int
+    ) -> List[DataFormat]:
+        """One format per operand, broadcasting a single format to all."""
+        if isinstance(in_formats, DataFormat):
+            return [in_formats] * operands
+        return list(in_formats)
+
     def _make_config(
         self,
         in_formats: Union[DataFormat, Sequence[DataFormat]],
@@ -462,6 +509,8 @@ class Golden:
         dest_format: Optional[DataFormat],
         dest_acc: Union[bool, DestAccumulation],
         pack_effects: Dict,
+        output_tiles: int = 1,
+        layout: Optional[Dict[str, int]] = None,
     ) -> Tuple[List[DataFormat], OpConfig]:
         """Normalise one run's arguments into an :class:`OpConfig`.
 
@@ -471,9 +520,7 @@ class Golden:
         Also applies the `dest_acc` promotion, so a caller passes what its
         test asked for rather than what ``TestConfig`` substituted.
         """
-        if isinstance(in_formats, DataFormat):
-            in_formats = [in_formats] * operands
-        in_formats = list(in_formats)
+        in_formats = self._expand_formats(in_formats, operands)
         asked_for = as_dest_acc(dest_acc)
         # Operand 0 alone, matching param_config: a binary op with a distinct
         # input_format_B is promoted on A's format on the device too.
@@ -488,18 +535,12 @@ class Golden:
             ),
             geometry=geometry,
             tiles_per_output=tiles_per_output,
-            **check_pack_effects(pack_effects),
+            output_tiles=output_tiles,
+            layout={**self.LAYOUT_ARGUMENTS, **(layout or {})},
+            **check_pack_effects(pack_effects, list(self.LAYOUT_ARGUMENTS)),
         )
         self.last_dest_format = cfg.dest_format
         return in_formats, cfg
-
-    def _tile_to_l1(
-        self, values: torch.Tensor, index: int, fmt: DataFormat, geometry: Dict
-    ) -> bytearray:
-        """Tile `index` of `values`, packed the way the harness writes L1."""
-        per_tile = datums_per_tile(**geometry)
-        chunk = values.reshape(-1)[index * per_tile : (index + 1) * per_tile]
-        return self.blocks.pack_to_l1(chunk, fmt, **geometry)
 
     def _operand_tiles(
         self, operand: int, values, fmt: DataFormat, geometry: Dict
@@ -515,19 +556,6 @@ class Golden:
                 f"which is not a whole number of {per_tile}-datum tiles"
             )
         return tiles
-
-    def _operand_tile(
-        self, values, index: int, fmt: DataFormat, geometry: Dict, tiles: int
-    ):
-        """One tile of an operand as L1 bytes, packing only if it is a tensor.
-
-        An image is sliced rather than repacked, so the golden reads the bytes
-        the device read.
-        """
-        if is_l1_image(values):
-            tile_bytes = len(values) // tiles
-            return values[index * tile_bytes : (index + 1) * tile_bytes]
-        return self._tile_to_l1(values, index, fmt, geometry)
 
     def pack_stimuli(
         self,
@@ -577,152 +605,93 @@ class Golden:
         dest_format: Optional[DataFormat] = None,
         num_faces: int = MAX_NUM_FACES,
         face_r_dim: int = MAX_FACE_R_DIM,
-        num_tiles_per_output: int = 1,
         dense_layout: bool = False,
         trace: Optional[List[StageRecord]] = None,
-        **pack_effects,
+        dest_out: Optional[List[torch.Tensor]] = None,
+        **kwargs,
     ) -> torch.Tensor:
-        """Run the operation on stimuli tensors and return the result values.
+        """Run the operation on stimuli and return the result values.
 
-        The blocks only handle L1 bytes, so this is the adapter on either side
-        of the chain. An operand may also be an L1 image from
-        :meth:`pack_stimuli`, which is used as it is.
+        Stages every tile of every operand as ``In(operand, tile)``, runs the
+        chain once and unpacks its ``Out`` tiles in order. Which inputs feed
+        which output is the chain's to declare, so no op overrides this.
+
+        An operand may be a tensor or an L1 image from :meth:`pack_stimuli`,
+        which is used as it is. The keywords named in
+        :attr:`LAYOUT_ARGUMENTS` shape the tile grid, and the rest are pack
+        effects. Pass a list as `dest_out` to collect each output tile's Dest
+        before the pack.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
+        layout = dict(self.LAYOUT_ARGUMENTS)
+        for name in self.LAYOUT_ARGUMENTS:
+            if name in kwargs:
+                layout[name] = kwargs.pop(name)
         geometry = dict(num_faces=num_faces, face_r_dim=face_r_dim)
-
-        per_tile = datums_per_tile(**geometry)
-        tensors = [operand for operand in stimuli if not is_l1_image(operand)]
-        for operand, tensor in enumerate(stimuli):
-            if not is_l1_image(tensor) and tensor.numel() % per_tile:
-                raise ValueError(
-                    f"operand {operand} has {tensor.numel()} datums, which is not "
-                    f"a whole number of {per_tile}-datum tiles"
-                )
-        if len({tensor.numel() for tensor in tensors}) > 1:
-            raise ValueError(
-                f"operands differ in size: "
-                f"{[tensor.numel() for tensor in tensors]} datums"
-            )
+        formats = self._expand_formats(in_formats, len(stimuli))
+        operand_tiles = [
+            self._operand_tiles(i, values, fmt, geometry)
+            for i, (values, fmt) in enumerate(zip(stimuli, formats))
+        ]
+        tiles_per_output, output_tiles = self.tile_grid(layout, operand_tiles)
         in_formats, cfg = self._make_config(
-            in_formats,
+            formats,
             out_format,
             operands=len(stimuli),
             geometry=geometry,
-            tiles_per_output=num_tiles_per_output,
+            tiles_per_output=tiles_per_output,
+            output_tiles=output_tiles,
+            layout=layout,
             dest_format=dest_format,
             dest_acc=dest_acc,
-            pack_effects=pack_effects,
+            pack_effects=kwargs,
         )
-        tile_counts = [
-            (
-                self._image_tiles(i, operand, fmt, geometry)
-                if is_l1_image(operand)
-                else operand.numel() // per_tile
-            )
-            for i, (operand, fmt) in enumerate(zip(stimuli, in_formats))
-        ]
-        if len(set(tile_counts)) > 1:
-            raise ValueError(f"operands differ in size: {tile_counts} tiles")
         # An image states its own layout. Only a tensor leaves it to be inferred.
-        dense_layout = dense_layout or not tensors
-        if num_tiles_per_output > 1:
-            return self._run_blocked(
-                stimuli, in_formats, cfg, trace, tile_counts[0], dense_layout
-            )
-        # Lay the stimuli out in L1 the way the harness does.
-        check_source_layout(tile_counts[0], geometry, dense_layout)
-        regs = Registers(
-            {
-                In(i): (
-                    t if is_l1_image(t) else self.blocks.pack_to_l1(t, f, **geometry)
-                )
-                for i, (t, f) in enumerate(zip(stimuli, in_formats))
-            }
-        )
-        self.chain_for(cfg)
-        ignored = self.last_chain.unread([self.source(i) for i in range(len(stimuli))])
-        if ignored:
-            raise ValueError(
-                f"{type(self).__name__} was given {len(stimuli)} operands but "
-                f"its chain never reads {[str(n) for n in ignored]}, so they "
-                f"would be dropped "
-                f"and the result computed from the rest. Pass only the "
-                f"operands this operation takes."
-            )
-        l1_out = self.last_chain.run(regs, result=Reg.OUT, trace=trace)
-        return flush_output_subnormals(
-            self.blocks.unpack_from_l1(l1_out, out_format, **geometry), out_format
-        )
+        dense_layout = dense_layout or all(is_l1_image(v) for v in stimuli)
+        for count in operand_tiles:
+            check_source_layout(count, geometry, dense_layout)
 
-    def _run_blocked(
-        self,
-        stimuli: Sequence[torch.Tensor],
-        in_formats: Sequence[DataFormat],
-        cfg: OpConfig,
-        trace: Optional[List[StageRecord]],
-        total_tiles: int,
-        dense_layout: bool = False,
-    ) -> torch.Tensor:
-        """Run one chain per block of `cfg.tiles_per_output` input tiles.
-
-        Each block folds its tiles into a single Dest and packs once, so the
-        output holds one tile per block rather than one per input tile.
-        """
-        depth = cfg.tiles_per_output
-        if total_tiles % depth:
-            raise ValueError(
-                f"{total_tiles} input tiles is not a multiple of the "
-                f"{depth} tiles accumulated per Dest"
+        regs = Registers()
+        for operand, (values, fmt, count) in enumerate(
+            zip(stimuli, in_formats, operand_tiles)
+        ):
+            # Packed once. A tile's bytes do not depend on its neighbours, so
+            # slicing is the same as packing tile by tile.
+            image = (
+                values
+                if is_l1_image(values)
+                else self.blocks.pack_to_l1(values, fmt, **geometry)
             )
+            tile_bytes = tile_bytes_for(fmt, **geometry)
+            for tile in range(count):
+                regs[self.source(operand, tile)] = image[
+                    tile * tile_bytes : (tile + 1) * tile_bytes
+                ]
 
-        check_source_layout(total_tiles, cfg.geometry, dense_layout)
         chain = self.chain_for(cfg)
-
-        staged = [
-            self.source(operand, tile)
-            for tile in range(depth)
-            for operand in range(len(stimuli))
-        ]
-        ignored = chain.unread(staged)
+        missing = [str(slot) for slot in chain.inputs() if slot not in regs]
+        if missing:
+            raise ValueError(
+                f"{type(self).__name__}'s chain reads {missing}, which operands "
+                f"of {operand_tiles} tiles do not hold"
+            )
+        ignored = chain.unread(regs.slots()) if self.READS_EVERY_INPUT else []
         if ignored:
             raise ValueError(
-                f"{type(self).__name__} was given {depth} tiles per output but "
-                f"its chain never reads {ignored}, so those tiles would be "
-                f"dropped and the result would be computed from tile 0 alone. "
-                f"This op does not fold tiles into one Dest: pass "
-                f"num_tiles_per_output=1, or give it a chain that consumes "
-                f"every staged tile."
+                f"{type(self).__name__} was given operands of {operand_tiles} "
+                f"tiles but its chain never reads {[str(n) for n in ignored]}, "
+                f"so they would be dropped and the result computed from the "
+                f"rest. Pass only the operands and tiles this operation takes."
             )
-        # Packed once per operand. A tile's bytes do not depend on its
-        # neighbours, so slicing is the same as packing tile by tile.
-        images = [
-            (
-                (
-                    values
-                    if is_l1_image(values)
-                    else self.blocks.pack_to_l1(values, fmt, **cfg.geometry)
-                ),
-                tile_bytes_for(fmt, **cfg.geometry),
-            )
-            for values, fmt in zip(stimuli, in_formats)
-        ]
-        packed_blocks = bytearray()
-        for block in range(total_tiles // depth):
-            regs = Registers()
-            for tile in range(depth):
-                index = block * depth + tile
-                for operand, (image, tile_bytes) in enumerate(images):
-                    regs[self.source(operand, tile)] = image[
-                        index * tile_bytes : (index + 1) * tile_bytes
-                    ]
-            packed_blocks.extend(
-                chain.run(regs, result=Reg.OUT, trace=trace, block=block)
-            )
+        regs = chain.run(regs, trace=trace)
+        packed = bytearray()
+        for tile in range(cfg.output_tiles):
+            packed.extend(regs[Out(tile)])
+            if dest_out is not None:
+                dest_out.append(regs[Dest(tile)].flatten().float())
         return flush_output_subnormals(
-            self.blocks.unpack_from_l1(packed_blocks, cfg.out_format, **cfg.geometry),
-            cfg.out_format,
+            self.blocks.unpack_from_l1(packed, out_format, **geometry), out_format
         )
 
     def run_l1(
@@ -732,7 +701,7 @@ class Golden:
         *,
         trace=None,
     ) -> Sequence[int]:
-        """Run on L1 buffers and return an L1 buffer, for chaining ops together."""
+        """Run on L1 buffers and return the output tiles' L1 bytes, for chaining ops."""
 
         if isinstance(l1_buffers, Registers):
             regs = Registers({n: l1_buffers[n] for n in l1_buffers.slots()})
@@ -756,4 +725,8 @@ class Golden:
 
         # run_l1 takes a prebuilt cfg, so _make_config never ran for it.
         self.last_dest_format = cfg.dest_format
-        return chain.run(regs, result=Reg.OUT, trace=trace)
+        regs = chain.run(regs, trace=trace)
+        packed = bytearray()
+        for tile in range(cfg.output_tiles):
+            packed.extend(regs[Out(tile)])
+        return packed
