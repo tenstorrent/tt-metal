@@ -12,6 +12,11 @@ from helpers.llk_params import (
     DestSync,
     Transpose,
 )
+from helpers.matmul_prod_census import (
+    is_production_key,
+    perf_gate_applies,
+    perf_gate_selection,
+)
 from helpers.matmul_sweep import (
     PERF_RING_TILES,
     dest_corner_mn,
@@ -38,7 +43,7 @@ from helpers.test_variant_parameters import (
 )
 
 # Cold start, functional-max inner dim, and reuse/bandwidth.
-KT_DIMS = [1, 4, 32]
+KT_DIMS = [1, 2, 4, 32]
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
 
 
@@ -100,25 +105,77 @@ def matmul_combos(
 MATMUL_AXIS_NAMES = ("formats", "dest_acc", "dest_sync", "ct_dim", "rt_dim", "kt_dim")
 
 
+def matmul_block_combos(formats, dest_acc):
+    """matmul_combos as (formats, dest_acc, dest_sync, (in0 dims, in1 dims)), the shape the Blackhole block sweeps name their ids by."""
+    return [
+        (
+            fmt,
+            acc,
+            sync,
+            (
+                [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
+                [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
+            ),
+        )
+        for fmt, acc, sync, ct_dim, rt_dim, kt_dim in matmul_combos(formats, dest_acc)
+    ]
+
+
+PERF_MATMUL_COMBOS = matmul_combos(
+    formats=input_output_formats(
+        [
+            DataFormat.Float16_b,
+            DataFormat.Float32,
+            DataFormat.Bfp8_b,
+        ]
+    ),
+    dest_acc=lambda formats: (
+        [DestAccumulation.Yes]
+        if is_dest_acc_needed(formats)
+        else [DestAccumulation.No, DestAccumulation.Yes]
+    ),
+)
+
+
+def _gate_key(p):
+    (formats, dest_acc, dest_sync, ct_dim, rt_dim, kt_dim), fid = p
+    return is_production_key(
+        fid,
+        dest_sync == DestSync.Half,
+        dest_acc == DestAccumulation.Yes,
+        formats.input_format,
+        formats.input_format,
+        formats.output_format,
+        rt_dim,
+        ct_dim,
+        kt_dim,
+    )
+
+
+def _gate_family(p):
+    (formats, dest_acc, dest_sync, *_dims), fid = p
+    return (fid, dest_sync, dest_acc, formats.input_format, formats.output_format)
+
+
+_PERF_GATE = perf_gate_selection(
+    [(c, f) for c in PERF_MATMUL_COMBOS for f in ALL_MATH_FIDELITIES],
+    _gate_key,
+    _gate_family,
+    lambda p: (repr(p[0]), p[1]),
+)
+
+
+def perf_gate_keep(params) -> bool:
+    """The perf CI runner's ids on Blackhole (helpers/matmul_prod_census.py)."""
+    combo = tuple(params[axis] for axis in MATMUL_AXIS_NAMES)
+    return (
+        not perf_gate_applies() or (repr(combo), params["math_fidelity"]) in _PERF_GATE
+    )
+
+
 @pytest.mark.perf
 @parametrize(
-    **flat_axes(
-        MATMUL_AXIS_NAMES,
-        matmul_combos(
-            formats=input_output_formats(
-                [
-                    DataFormat.Float16_b,
-                    DataFormat.Float32,
-                    DataFormat.Bfp8_b,
-                ]
-            ),
-            dest_acc=lambda formats: (
-                [DestAccumulation.Yes]
-                if is_dest_acc_needed(formats)
-                else [DestAccumulation.No, DestAccumulation.Yes]
-            ),
-        ),
-    ),
+    **flat_axes(MATMUL_AXIS_NAMES, PERF_MATMUL_COMBOS),
     math_fidelity=ALL_MATH_FIDELITIES,
 )
 def test_perf_matmul(

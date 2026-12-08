@@ -120,6 +120,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 }
 
 #endif
+#ifdef MATMUL_ROW_END_FOLD
+constexpr bool matmul_row_end_fold_k = true;
+#else
+constexpr bool matmul_row_end_fold_k = false;
+#endif
 // Wormhole and Quasar take main's template arguments: the row MOP, in1 order, reuse direction and fold parameters are Blackhole's
 
 #ifdef LLK_TRISC_MATH
@@ -146,6 +151,11 @@ inline void negate_on_sfpu_invariants(const int iterations)
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
     }
 }
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_IN1_ALT)
+constexpr int matmul_in1_order = 1;
+#else
+constexpr int matmul_in1_order = 0;
 #endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -177,7 +187,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 146
         START_PERF_MEASURE("INIT")
-#line 181
+#line 191
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
@@ -186,7 +196,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 153
         START_PERF_MEASURE("TILE_LOOP")
-#line 190
+#line 200
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
@@ -386,7 +396,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 242
         START_PERF_MEASURE("INIT")
-#line 402
+#line 412
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src,
             formats.pack_dst,
@@ -416,7 +426,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
 #line 257
         START_PERF_MEASURE("TILE_LOOP")
-#line 432
+#line 442
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             return;

@@ -957,8 +957,12 @@ def _select_node_list(config, items):
 
 
 def _thin_sweep(config, items):
-    """Tests marked llk_sweep run only with LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n (one id in n, chosen by a hash of the node id),
-    or when a test id is named on the command line; the perf CI runner (--perf-splits) leaves them out.
+    """The perf CI runner (--perf-splits) leaves out the tests marked llk_sweep, the local study modules, and the ids a module's
+    perf_gate_keep(params) turns down (the Blackhole matmul perf sweeps, helpers/matmul_prod_census.py); every other run
+    leaves out the llk_sweep tests of the modules that are not study modules (sweeps inside a CI test file).
+
+    LLK_SWEEP_ALL=1 keeps every id; LLK_SWEEP_STRIDE=n keeps one id in n (chosen by a hash of the node id) and the module's
+    LLK_SWEEP_KEEP ids.
     """
     if os.environ.get("LLK_SWEEP_ALL") == "1":
         return
