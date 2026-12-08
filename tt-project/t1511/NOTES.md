@@ -180,3 +180,14 @@ Build of 38050129ed12 is done (rc 0, switch off by default). Kernel body, all un
 ### Run 5754 (13:14 EST 12-08): hold over, lazy device test submitted
 - blx04 job 188 (lazytest-t1511), queued at position 6; out dir /home/smarton/fasth3/data/t1511/out/lazytest1 (rc, test.log).
 - Next: read test.log (compile / kernel text size / hang / PCC accept+reject cases). If it passes: Flash dense 10 s switch-off hash job, timing pair, picture rule file (sha256) first, rows, landing. If compile or size fails: fix in compute_streaming.hpp or hand back with the design.
+
+### Run 5767 (18:45 PST 12-08): job 188 passed; timing chain submitted
+- Job 188 (lazy ring SDPA unit test, Blackhole 4x8): rc 0, 4 passed. Reject paths bit-equal to exact; accept paths PCC >= 0.9995. Log: data/t1511/out/lazytest1/test.log.
+- Picture rule file written BEFORE any clip was opened: /home/smarton/fasth3/private/flash/RULE-add-1511.txt, sha256 a1109b3606cc0f364b364b4b7c9e327e5c3a1d2685b1af772da2fc3a0d020abf (RULE-add-1511.txt.sha256).
+- Timing job script run1511t.sh (labels lzoff* / lzon*; switch env MINIMAX_H3_DENSE_LAZY_RESCALE=1 only on lzon*); driver drive_flash1511t.py (copy of t1488's);
+  python tree data/t1511/tree-lazy-59c3debd2a7d (tree-59c3debd2a7d + host-switch.patch); build copy data/t1511/lazybuild-f5a25be70de7; jit dir data/t1511/jit-timing (cold first job).
+- device-lint passes (`device-lint.sh g15blx04 --timeout 600 --cold 300 t1511 bash run1511t.sh ...`).
+- Chain: chain1511tt.sh (-> chain1511t.sh per arm) detached as `chain1511tt`; arms lzoff10a, lzon10a, lzoff10b, lzon10b, each plan
+  wex4s-n243-f6-e-s44,ex4s-n243-f6-e-s44,ex4s-n243-f6-e-s42,ex4s-n243-f6-e-s43. First job: 199 (lzoff10a). Results: data/t1511/out/<label>/, RESULT-tt.txt, chain1511t-<label>.results.
+- Next: (1) OFF frame hashes must equal t1488 flashon10c (s44 0b9816e08261, s42 ea6afa8780b1, s43 4c6fc2d1e94c); (2) fasth3_ab.py table with per-forward/set-up split, gain >= 0.1 s a clip
+  or stop with nothing landed; (3) 15 s pair (n362) with same chains; (4) qual1511.sh picture rows (copy of qual1488.sh); (5) landing steps (host-switch.patch commit blocked by hook check-models-do-not-import-tests).
