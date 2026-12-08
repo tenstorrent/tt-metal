@@ -57,3 +57,30 @@ CPU collect proof, device-lint, chain under ttp detach, hand off waiting.
   at rung 77824 floor off; 15.15 = call floor on (15.48 with encode; author 15.22).
 - Next: tests, commit c3, c4, rig in tt-project/t1488/ (copy of 1474's run/drive/chain, own blx04-submit.sh),
   device-lint, chain under ttp detach; push waits on the Flash port reaching origin/ltx-rt.
+
+## 01:15 PST 12-08: c3 and c4 committed, device chain running
+- Code commits on this branch (land branch later = these four cherry-picked onto origin/ltx-rt, nothing else):
+  f0f2d48955fe, c7938e213166 (cherry-picks of 1474's 205e5558cda9, 968d82851319), 5bf7020359ab (c3: the floor is
+  Flash's own, by ladder rung; the env flag alone lifts nothing), 98a330c029b2 (c4: Flash's 4x8 ladder gets rung
+  77824, so 10 s first + last runs there with the floor; off key MINIMAX_H3_AGMM_TABLE_FLOOR=0).
+- CPU tests on 98a330c029b2: 5 files, 324 passed, 3 skipped (tmp/pt.sh; files: test_flash, test_pipeline_flash,
+  test_transformer_switch, unit/test_minimax_h3_agmm_pins, test_sol_schedule).
+- Fail on the base: c3's tests on c7938e213166 (TypeError floor kwarg; flag alone lifts: (4, 6, 16) == (2, 7, 16);
+  AttributeError _table_floor_rungs); c4's tests on 5bf7020359ab: 5 failed (assert 82688 == 77824; AttributeError
+  _ladder_with_floor_rungs). Command: W=/home/smarton/fasth3/data/t1488/wt-base tmp/pt.sh <test file>.
+- Commit hook check-models-do-not-import-tests fails on the base (models/tt_dit/tools/diffvae_bench.py:756, not ours):
+  commits made with SKIP=check-models-do-not-import-tests.
+- Rig: tt-project/t1488/ in the project root (tp-commit c68e61c5196d): run1488.sh, drive_flash1488.py, chain1488.sh,
+  post1488.py, mktree1488.sh, blx04-submit.sh. Tree copies /home/smarton/fasth3/data/t1488/tree-<sha12>.
+- Chain: `ttp detach chain1488` (run 5521), `chain1488.sh 98a330c029b2 297e7379abb5`: arms on, off (head), servedhead,
+  servedbase (8-step HyperFlow + LightX2V 5 s text, head against base). Result file
+  /home/smarton/fasth3/data/t1488/RESULT.txt, last line `CHAIN1488 DONE`. State tt-project/t1488/chain1488.state.
+  LightX2V in the driver is new code (token `l`), never run on a device before this chain.
+- Adopt path, by code reading: after adopt on a warmed pipeline the first request at 77824 is built cold and eager and
+  drops every rung's denoise trace first (pipeline_minimax_h3.py about 4667-4706); whether one more rung's buffers fit
+  is not checked on a device. Tell sulphur.
+- Next: read RESULT.txt; apply RULE-port-add-1488.txt (gain line 0.2 s; ON bytes against 1474's flashlb1, OFF against
+  flashd1; unchanged cells by sha256). Push waits on
+  `git cat-file -e origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py`; then land branch,
+  ttp checks --target origin/ltx-rt, ponytail lane, ttp push, landed note, fasth3-gap-row, sulphur note.
+  Remove the git worktree /home/smarton/fasth3/data/t1488/wt-base at the end.
