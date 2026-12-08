@@ -435,3 +435,13 @@ Hand-off of run 5517: waiting on `ttp detach --check .../state/runs/5517/jh.rc`.
   A compare that fails only on `frames_equal_decoded_trimmed` of the two-pass clip: read
   /home/smarton/fasth3/data/t1482/rebase.out (trim_log, chroma_log) at standard tier before any push; no further
   device job (the cap of 6 is used: 994, 015, 010, 012, 111, 148).
+
+## Light wake, run 5682 (07:50 PST / 10:50 EST 12-08): the wait is over, handed to a standard run
+- Probe passed: `ttp checks --target origin/ltx-rt` of the landing head 3d4f3384d7bf passed (runs/5658), and blx04
+  job 148 (chain jo) completed, exit 0, 9 clips kept under /home/smarton/fasth3/data/t1482/out/v1tl (07:43 PST).
+- Nothing judged and nothing pushed in this run (a light wake does not judge the device test or land).
+- **Exact next step (standard run)**: `bash tt-project/t1482/step1482.sh` in this worktree: it runs the compare
+  (scratch/comparerebase2_1482.py: job 148's clips against job 111's, the two-pass clip against job 012's frames
+  through the new trim) and, only on its pass, `ttp push --detach` from the land worktree, then writes the waiting
+  hand-off on the push with after-push.sh as on_pass_cmd. On `JUDGE ...`: read /home/smarton/fasth3/data/t1482/rebase.out
+  and tt-project/t1482/jo.results before any push.
