@@ -40,10 +40,11 @@ Assumed, not measured:
 * ``runtime`` and ``transient`` do not depend on the user count (the 4-user probe allocated KV only, it ran no
   forward), and ``transient`` is charged at 64 MiB at every window.
 * The MoE head (router bf16 replicated, shared expert bf8 TP-sharded) is the probe's estimate of what the MoE block
-  prepares, not a measurement. The built two-layer runtime occupied 113,197,312 B per bank before compiling, less than
-  the 146,225,408 the weight table and head charge for those layers; the rest arrives at compile and is inside
-  ``runtime``'s residual, which therefore nets out the difference for two layers only (unexplained; conservative for
-  stages of more layers).
+  prepares, not a measurement. Per real layer it is covered by measurement: a built runtime occupies less than the
+  weight table and head charge before compiling (113,197,312 against 146,225,408 B per bank for layers 1-2) because the
+  rest of its weights load at compile, and built + compiled less KV is 215,770,048 B per bank with one real layer and
+  289,441,920 with two, so a real layer costs its charge plus the per-layer increment (73,671,872 = 73,112,704 +
+  559,168). The charge is accurate, not conservative.
 * The guard's user counts are predictions until a resident 36-layer (or 9-layer) stage is measured.
 
 Applies to the 4x4 stage at chunks up to 2560 tokens (larger chunks grow the MoE buffers and were not measured).
