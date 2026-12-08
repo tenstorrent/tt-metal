@@ -67,6 +67,44 @@ Select with `TEST` (a gtest pattern under `InterDomain.`, default `Sanity`; `TES
 
 CI also sets `TIMEOUT=150 TT_METAL_OPERATION_TIMEOUT_SECONDS=60` so a hang ends inside the CI job timeout with logs.
 
+### On a Slurm cluster
+
+The launcher has no Slurm logic: run it inside a batch job on hosts the job holds. Batch-only partitions (on Exabox,
+`bh_110a_sc16`) refuse `salloc` and a standalone `srun`, and accept only `sbatch` with a topology request and a `--time`
+within the partition's `MaxTime` (6 h). Commands inside the batch script, `srun` steps included, run normally.
+
+Write a job script; the batch script runs on the job's first host:
+
+```bash
+#!/bin/bash
+#SBATCH --output=inter_domain_%j.out
+set -u
+source "$TT_METAL_HOME/python_env/bin/activate"
+cd "$TT_METAL_HOME"
+export OUT=/data/$USER/inter_domain/$SLURM_JOB_ID TIMEOUT=1200
+./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh <devices A> <devices B> [MGD A] [MGD B]
+```
+
+Submit it from the login node with `TT_METAL_HOME` exported (sbatch passes the submitting environment):
+
+```bash
+sbatch -p bh_110a_sc16 --tt-topo-type=<topology> --time=00:30:00 inter_domain.sbatch
+```
+
+- `<topology>` must be one Fabric Manager knows for the partition; it picks the hosts.
+- Set `OUT` on shared storage. The default `mktemp -d` lands in `/tmp`, which the cluster cleans when the job ends.
+- Keep `TIMEOUT` at least a few minutes under `--time`. At the time limit Slurm sends SIGTERM and SIGKILL 30 s later,
+  so a run that reaches it loses `triage.log` and the per-rank logs.
+- For ranks on more than one host, pass one host per world rank and the inter-host NIC. With one rank per host, that is
+  the job's host list:
+  `export TCP_INTERFACE=<nic>` and `--hosts "$(scontrol show hostnames "$SLURM_JOB_NODELIST" | paste -sd,)"`.
+  Ranks can only reach hosts the job holds. `tt-triage` runs on the first host's devices only.
+- Do not reset one Galaxy with `tt-smi -r`; recover with `tools/scaleout/exabox/recover.sh`.
+- `tt-sbatch test --mode single` runs a cmd file that calls the launcher the same way; pass
+  `-p bh_110a_sc16 --topo-type <topology>` and set `OUT="$TEST_OUT_DIR"`.
+
+Check the result with `sacct -j <jobid>`, `inter_domain_<jobid>.out`, and the files in `OUT` (see Verify).
+
 ## Verify
 
 A run passes only if all of these hold:
