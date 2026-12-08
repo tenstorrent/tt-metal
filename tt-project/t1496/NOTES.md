@@ -234,3 +234,44 @@ Next: chain `warm2` (ph1 block, 1 forward) proves the build and the first forwar
 `bash tt-project/t1496/digest1496.sh ph1 --first`, judge (rc 0, T1496 rows per RISC, no saturated field, span check, time
 budget for 6 forwards), then chain `ph2 ph2=ex4s-n243-f6-e-s44`, the reducer, the ROWS note, chain `ph3`.
 0 of 2 profile jobs used.
+
+## Task 1501 run 5592 (04:50-05:00 PST 12-08): warm-up 087 judged good, 10 s profile job 091 submitted
+
+Warm-up job 087 (chain warm2, ph1 block, 1 forward, 04:43-04:47 PST): rc 0, 213.6 s, pytest "1 passed in 203.80s".
+Zone CSV `/home/smarton/fasth3/data/t1496/out/ph1/zones.087.csv` 16,366,336 rows, 0 dropped bytes, FIFO high-water 0 %.
+No stall from the `tensix_sync()` marks. The kernel cache `jit_prof` is warm now. Host load 65 at start, 39 at end.
+
+Row A naming: row A comes out as TS_DATA named `<RISC>-KERNEL`, not `T1496A` (its descriptor id collides with the
+kernel zone's in the name table; log: "event names: 5 id collisions"). The values are right: for one core the 12 slots
+x 64 equal the kernel zone span to 0.003 % on all five RISCs. `reduce1496.py` reads TS_DATA rows named `*-KERNEL` as
+row A; `digest1496.sh` counts `T1496B` rows (commit 7ff5f2d7ab47). After that: 7,520 kernel runs, all 110 cores a chip,
+0 saturated fields.
+
+Forward 1 only (`reduce.087.txt`, a preview, not the median the answer uses): attention op 1,547.9 ms a forward
+(fastest chip 1,498.5, slowest 1,575.0) against 1,476.4 stock (task 1491) = +71.5 ms, +4.8 %, the patch's overhead.
+Unpack thread: Q.K matmul 547.9 (35.4 %), V matmul + accumulate 533.5 (34.5 %), softmax (sub-max, exp, row-sum) 123.3
+(8.0 %), max reduce 111.5 (7.2 %), rescale 114.6 (7.4 %), wait K 40.4 (1.9..71.3 by chip), wait Q 7.6, wait V 2.1,
+mask 5.1, other 13.0, outside the marks 47.1. Reader: ring wait 40.1 (0..71.6), reserve K 430.9 and reserve V 346.4
+(compute is behind), chain receive 306.9, chain forward 281.4, DRAM reads 52.3, Q read 33.4. Writer: wait on compute
+1,301.4 (84 %), DRAM write 22.4. All-gather cores (no marks): reader kernel 440 ms, writer 459 ms a forward.
+Reading so far: the op is compute-bound; reader and writer mostly wait on the compute kernel.
+
+Time budget: the warm-up's close took about 29 s for one forward of data (15 s link sync, 14 s CSV write). Six forwards:
+about 332-341 s of the test's 555 s. So ph2 runs the full 6 forwards.
+
+ph2: preamble at 04:52 PST (box health rc 0, occupancy free, no hold, none of ours in the line), device-lint rc 0,
+`ttp detach ph2 ... chain1496.sh ph2 ph2=ex4s-n243-f6-e-s44` in run 5592: **job 091**, submitted 04:53 PST.
+1 of 2 profile jobs used.
+
+Next (exact):
+1. `ttp detach --check tt-project/state/runs/5592/ph2.rc` passes -> `bash tt-project/t1496/digest1496.sh ph2`
+   (reducer: `fasth3-cpu python_env/bin/python -I tt-project/t1496/reduce1496.py /home/smarton/fasth3/data/t1496/out/ph2 091`).
+   A failed job: quote the last 20 log lines and the first error line; no third profile job.
+2. `ttp note` headed `ROWS flash attention phases` (at most 3 parts under 1,100 characters, host load beside the table),
+   `ttp obligation progress o569`.
+3. Decide ph3's forwards from job 091's close time (15 s data is about 2.3x a forward; `T1496_STOP_STEP=4` if 6 would
+   not fit 555 s), preamble + lint, `ttp detach ph3 ... chain1496.sh ph3 ph3=ex4s-n362-f6-e-s44`, reducer with
+   `--base-ms 3355.1 --unprofiled-ms 4413`.
+4. Named cuts with ms a forward and seconds a 10 s and a 15 s clip; `fasth3-reconcile bucket` against task 1491 (LoFi
+   matmuls 7.3 of 31.4 ms a call) and task 840 (sparse compute 86 %); gap line (15.16-15.51 s against 8.0 s);
+   `ttp obligation receipt o569`; result.json with `message`, `cells`, `no_push`.
