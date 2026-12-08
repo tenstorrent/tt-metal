@@ -31,7 +31,15 @@ ns = make_arg_parser(FlexibleArgumentParser()).parse_args(json.loads(sys.argv[1]
 ns.model = ns.model_tag  # what `vllm serve` does
 cfg = AsyncEngineArgs.from_cli_args(ns).create_engine_config()
 ac = cfg.additional_config
+import types
+from vllm_tt_plugin.worker import TTWorker
+mc = cfg.model_config
+w = types.SimpleNamespace(model_config=mc, vllm_config=cfg, parallel_config=cfg.parallel_config, cache_config=cfg.cache_config, uses_token_kv_cache=True)
+w._try_get_spec_from_model_hook = lambda: TTWorker._try_get_spec_from_model_hook(w)
+w._build_default_kv_cache_spec = lambda: TTWorker._build_default_kv_cache_spec(w)
+kv = TTWorker.get_kv_cache_spec(w)  # the call that failed in S2 window 1 (D-335)
 print("RESULT " + json.dumps(dict(
+    architecture=mc.architecture, kv_layers=sorted(kv), kv_block=[v.block_size for v in kv.values()],
     plan={k: list(v) if isinstance(v, tuple) else v for k, v in ac["_tt_spec_plan"].items()},
     tt=ac["tt"],
     sched=[cfg.scheduler_config.max_num_seqs, cfg.scheduler_config.max_num_batched_tokens, cfg.scheduler_config.enable_chunked_prefill, cfg.scheduler_config.async_scheduling],
@@ -52,6 +60,11 @@ def test_the_catalog_env_passes_the_drift_guard_with_va_off_and_every_lever_list
     assert set(env) >= set(levers.lever_names()) - levers.PARAMS
     assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"  # S1 audit F1: cold boot 5-10 min vs the 600 s default
     assert "QWEN4_PREFILL_STRICT" not in env  # S1 audit F5: window-only, never a production default
+    meta = json.loads((launch.BLACKHOLE_DIR / "qwen4_35b_a3b" / "vllm_metadata.json").read_text())
+    assert (meta["arch"], meta["main_class"]) == (launch.ARCH, launch.ADAPTER)
+    assert (
+        env["TT_MODEL_CLASS_OVERRIDES"] == f"{launch.ARCH}={launch.ADAPTER}"
+    )  # D-335: bare name + TT name -> our class
     off = launch.serve_env(B, off=True)
     assert all(off[n] == "0" for n in levers.lever_names() if n not in levers.PARAMS)  # the bisect entry
 
@@ -98,6 +111,12 @@ def test_vllm_accepts_the_launch_and_the_plugin_admits_the_speculative_plan(B, t
     assert got["plan"]["effective_k"] == 1 and got["plan"]["lanes_per_request"] == 2
     assert got["plan"]["accept_modes"] == ["argmax_ids"] and got["plan"]["supports_narrow_decode"] is False
     assert got["tt"] == launch.TT_CONFIG and got["tt"]["trace_region_size"] == 1 << 30
+    assert (
+        got["architecture"] == launch.ARCH
+    )  # D-335: not the Transformers fallback arch (the TT prefix must land on OUR name)
+    assert got["kv_layers"] == ["foo"] and got["kv_block"] == [
+        64
+    ]  # TTWorker.get_kv_cache_spec resolves our class and takes the single-spec default
     assert got["tt"]["trace_mode"] in (
         "all",
         "decode_only",
@@ -109,6 +128,35 @@ def test_vllm_accepts_the_launch_and_the_plugin_admits_the_speculative_plan(B, t
     assert (
         got["sampling"]["temperature"] == 0
     )  # greedy by default; top_k / top_p come along and are ignored at temperature 0
+
+
+@needs_model_dir
+def test_the_real_runner_and_scheduler_walk_the_startup_and_serve_four_requests_with_the_adapter(tmp_path):
+    """S2 window 1 died in get_kv_cache_spec; this walks everything after it on CPU (sizing, planner, KV allocation, warmup, prefill + MTP decode) with the real plugin runner and scheduler."""
+    mock = os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH")
+    if not mock:
+        pytest.skip("TT_METAL_MOCK_CLUSTER_DESC_PATH not set: the child would open real devices")
+    argv = launch.serve_argv(4, model_dir=str(MODEL_DIR))
+    env = os.environ | launch.serve_env(4) | {"HF_HUB_OFFLINE": "1", "TT_METAL_MOCK_CLUSTER_DESC_PATH": mock}
+    run = subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("runner_walk_child.py")), json.dumps(argv[2:])],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert run.returncode == 0, run.stderr[-2500:]
+    got = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("RESULT "))[7:])
+    assert (
+        got["n_tt"] == got["planner_blocks"] == 516
+    )  # (4 x 8192 + 4 x 64) / 64: the upstream planner reconstructs the plugin's block count
+    assert (
+        got["max_num_blocks_per_req"] == 128 and got["kv_caches"] == 40
+    )  # one sentinel entry per attention layer, handed back to the adapter
+    assert got["lens"] == [20] * 4 and all(
+        got["equal"]
+    ), got  # prefill + MTP decode through the real runner equal the toy reference chain
 
 
 BARE = r"""

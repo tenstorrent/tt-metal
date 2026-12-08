@@ -23,7 +23,8 @@ VOCAB = 997
 
 def ensure_spec_decode():
     """Keep the real plugin module when vllm_tt_plugin is installed (the serving venv); else register a minimal stand-in with the same names."""
-    if importlib.util.find_spec("vllm_tt_plugin") is not None:
+    # a stand-in already in sys.modules has __spec__ None, which makes find_spec raise: a second call (second test file in one session) must be a no-op
+    if "vllm_tt_plugin.spec_decode" in sys.modules or importlib.util.find_spec("vllm_tt_plugin") is not None:
         return
     mod = types.ModuleType("vllm_tt_plugin.spec_decode")
 

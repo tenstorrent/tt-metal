@@ -24,6 +24,10 @@ BLACKHOLE_DIR = (
 REPO_ROOT = BLACKHOLE_DIR.parents[2]
 MODEL_DIR = "/home/ttuser/ssinghal/serving/model_dir"  # real files: config, tokenizer + remote code, tokenizer-compat/
 SERVED_NAME = "Qwen/Qwen4-35B-A3B"
+ARCH = "Qwen4MoeForConditionalGeneration"  # the checkpoint's architecture = vllm_metadata.json "arch"
+ADAPTER = (
+    "models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter:Qwen4MTPForCausalLM"  # = vllm_metadata.json "main_class"
+)
 MAX_MODEL_LEN = 8192  # D-330 6
 TT_CONFIG = {
     "trace_mode": "decode_only",  # NOT "none": the plugin only passes trace_region_size to the mesh for "all" / "decode_only" (worker.py device_params_from_tt_config)
@@ -52,6 +56,10 @@ def serve_env(B: int, *, weights_root: str = DEFAULT_ROOT, off: bool = False, va
         "QWEN4_WEIGHTS_ROOT": weights_root,
         # S1 audit F1: the engine-ready handshake (worker init + model load + warmups) defaults to 600 s; a cold-cache boot is 5-10 min (the S2 cap is 15)
         "VLLM_ENGINE_READY_TIMEOUT_S": "3600",
+        # S2 window 1 (D-335): Qwen4MoeForConditionalGeneration is unknown to upstream vLLM 0.34, so ModelConfig falls back to the Transformers backend (architecture
+        # "TransformersMultiModalMoEForCausalLM") and TTWorker.get_kv_cache_spec looked up "TT" + THAT.  The plugin's own override registers the bare name AND the TT name
+        # to our class (model_registry.register_tt_models, every process): the singular ModelConfig.architecture stays our name and the TT prefix lands on it.
+        "TT_MODEL_CLASS_OVERRIDES": f"{ARCH}={ADAPTER}",
     }
     # S1 audit F5: QWEN4_PREFILL_STRICT=1 (a post-capture allocation raises instead of logging) is deliberately NOT here: a raise would kill a production engine; the S2 window script sets it.
     return env | levers.catalog_env(B, off=off, va=va)
