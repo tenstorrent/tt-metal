@@ -132,6 +132,9 @@ def test_a_noc_fail_runs_the_sweep_then_the_diagnostic_reruns(tmp_path):
     (every,) = shell.workload_calls("nd/noc-integrity-eth_noc_every_tensix")
     assert txns["env"]["NOC_TEST_TXN_MASK"] == "0xffff" and every["env"]["NOC_TEST_EVERY_TENSIX"] == "1"
     assert "NOC_TEST_EVERY_TENSIX" not in txns["env"] and "NOC_TEST_TXN_MASK" not in every["env"]
+    # the step's own opts, then the rerun's: its 5 passes come last, so they win
+    assert every["cmd"].index("--didt-workload-iterations=20") < every["cmd"].index("--didt-workload-iterations=5")
+    assert "--didt-workload-iterations=5" not in txns["cmd"]
 
 
 def test_the_hung_points_early_summary_is_no_measurement(tmp_path):

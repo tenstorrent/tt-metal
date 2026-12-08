@@ -127,7 +127,7 @@ Read by the tests the runner launches, never imported by `runner/`:
   equal). Both end with the NOC integrity steps (`nd:noc-integrity-eth`, `nd:noc-integrity-tensix`, `-eth-txns`,
   `-tensix-all`): `vf_sweep` (throttle does not slow a NOC test), then diagnostic `env` reruns on a FAIL, which never
   change the step's status: `noc_all_txns` (`NOC_TEST_TXN_MASK=0xffff`: all 16 transaction types at the step's own
-  burst, for the eth and tensix steps, which run one type) and `noc_every_tensix` (`NOC_TEST_EVERY_TENSIX=1`: every
+  burst, for the eth and tensix steps, which run one type) and `noc_every_tensix` (`NOC_TEST_EVERY_TENSIX=1`, 5 passes: every
   Tensix core as a source to every destination, for more routes into each tile). After the sweep, so it sweeps the
   screen's own load. In the weekly health check `vf_sweep` sweeps their ND (tensix); a hang
   (eth) is reported as HANG on its chip, not swept: slow dispatch runs no triage, so `runner/noc_hang.py` reads the

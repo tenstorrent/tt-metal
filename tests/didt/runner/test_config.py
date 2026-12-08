@@ -112,7 +112,9 @@ def test_install_noc_integrity_steps():
                 [("noc_all_txns", "env")] if one_type else []
             ) + [("noc_every_tensix", "env")]
             diagnostics = {f.name: (f.env, f.opts, f.on) for f in s.fallbacks[1:]}
-            assert diagnostics["noc_every_tensix"] == ({"NOC_TEST_EVERY_TENSIX": "1"}, [], ("FAIL",))
+            # every Tensix core to every destination takes about 9 min per step at 20 passes on a galaxy: 5 passes
+            every = ({"NOC_TEST_EVERY_TENSIX": "1"}, ["--didt-workload-iterations=5"], ("FAIL",))
+            assert diagnostics["noc_every_tensix"] == every
             if one_type:
                 assert diagnostics["noc_all_txns"] == ({"NOC_TEST_TXN_MASK": "0xffff"}, [], ("FAIL",))
             # the sweep reruns this full-mesh id and forces AICLK/VDD only on the failing chips
