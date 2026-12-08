@@ -648,8 +648,20 @@ class TestStageOrder(unittest.TestCase):
         self.assertEqual(post.call_args.args[1:], (("-glx_reset",), mock.ANY, True, "G", "H"))
         self.assertEqual([c["name"] for c in report["phases"]["tests"]["checks"]], ["tests"])  # no tests in the order
         self.assertNotIn("retest", report["phases"])
-        # A reset phase that only skipped stays SKIP (all_skip_stays_skip), not PASS.
+        # A reset phase that only skipped stays SKIP (Phase.rollup), not PASS.
         self.assertEqual([report["phases"][p]["status"] for p in ("reset_loop", "post_test_reset")], ["SKIP", "SKIP"])
+
+    def test_a_phase_of_only_a_setup_error_reads_warn_not_skip(self):
+        import diag_runner
+
+        from diag.model import SETUP_ERROR, Check
+
+        def gap(phase, *_a):
+            phase.add(Check(name="sel_thermal", status="SKIP", details="setup error: no ipmitool", data={SETUP_ERROR: "x"}))
+
+        with mock.patch.object(diag_runner, "check_psu_ac"), mock.patch.object(diag_runner, "check_sel_thermal", gap):
+            _rc, report = run_weekly(skip_reset=True, skip_tests=True, skip_triage=True, skip_qsfp_tests=True)
+        self.assertEqual(report["phases"]["psu_ac"]["status"], "WARN")
 
     def test_the_end_open_runs_without_the_end_reset_under_skip_reset_or_skip_triage(self):
         import diag_runner
