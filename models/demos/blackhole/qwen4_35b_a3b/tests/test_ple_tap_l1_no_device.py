@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """U1 (D-301 / D-302) host checks, no device: ``QWEN4_PLE_TAP_L1`` moves ONLY the ``multiply`` output of ``PleLaneRing.tap`` (the 4.7 MB [9,4,32,2048] product) from DRAM to L1.  Flag off = the base call
-sequence exactly (same ops, same order, same memory configs); flag on = the same sequence with the product in L1, the ``sum`` output still in DRAM; read once per ring construction; ``PleLaneRingK`` (k >= 2) and
-the default lever sets never turn it on.  Placement changes no value (the ops are the same), so the flag is bit-identical by construction; the silicon gate (P-trace median, tokens) is ``e2e/u1_window.sh``.
+sequence exactly (same ops, same order, same memory configs); flag on = the same sequence with the product in L1, the ``sum`` output still in DRAM; read once per ring construction; ``PleLaneRingK`` (k >= 2) never reads it;
+the default lever sets turn it on only for the V2 ring round at k = 1, B = 4 | 8 | 16 (D-310 default flip).  Placement changes no value (the ops are the same), so the flag is bit-identical by construction; the silicon gate (P-trace median, tokens) is ``e2e/u1_window.sh``.
 
     env -u TT_VISIBLE_DEVICES TT_METAL_MOCK_CLUSTER_DESC_PATH=<blackhole_P150.yaml> python -m pytest tests/test_ple_tap_l1_no_device.py --confcutdir=tests
 """
@@ -126,26 +126,54 @@ def test_k_ring_stays_in_dram(monkeypatch):
     assert ring.tap(2) is ring.stash_buf[0]  # the same-round tap is untouched
 
 
-def test_default_lever_sets_never_turn_it_on(monkeypatch):
-    """Opt-in only: ``apply_lever_defaults`` (every B, ring / slice / plain, k = 1 | 2) does not set the flag and the lever tables do not name it."""
+def test_default_is_the_v2_ring_k1_b4_b8_b16_set_only(monkeypatch):
+    """D-310 default flip: ``apply_lever_defaults`` sets the flag ONLY through ``U1_LEVER`` (the base lever tables never name it) and ONLY for v2 + ring at k = 1, B in (4, 8, 16); every other (B, v2, ring, k) leaves it unset.
+    The full matrix of the on-set is in tests/test_model_no_device.py::test_u1_ple_tap_l1_default_is_b4_b8_b16_v2_ring_k1_only.
+    """
+    assert M.U1_LEVER == (FLAG, "1") and M.U1_LIVE == (4, 8, 16)
     assert FLAG not in [
         n for n, _ in (*M.LEVER_DEFAULTS, *M.HC_LEVERS, M.V2_ABSORB_LEVER, M.QSA_LL_LEVER, *M.STACK_LEVERS, M.F1_LEVER)
     ]
     monkeypatch.setattr(
         os, "environ", os.environ.copy()
     )  # apply_lever_defaults writes os.environ: keep it out of the other tests
-    for live in (1, 2, 4, 8, 16, 32):
+    for live in (1, 2, 4, 5, 8, 12, 16, 32):
         for v2 in (False, True):
             for ring in (False, True):
-                for k in ("1", "2"):
+                for k in ("1", "2", "3"):
                     monkeypatch.delenv(FLAG, raising=False)
                     monkeypatch.setenv("QWEN4_MTP_K", k)
                     on = M.apply_lever_defaults(live, v2=v2, ring=ring)
-                    assert FLAG not in os.environ and not any(o.startswith(FLAG) for o in on), (live, v2, ring, k)
+                    want = v2 and ring and k == "1" and live in (4, 8, 16)
+                    assert (os.environ.get(FLAG) == "1") == want and (f"{FLAG}=1" in on) == want, (live, v2, ring, k)
+
+
+def test_default_reaches_the_ring_the_model_builds(monkeypatch):
+    """The demo order (D-226 / D-310): ``apply_lever_defaults`` first, the model (and so ``PleLaneRing``) built after: in scope the ring taps into L1, ``=0`` and out-of-scope configurations keep DRAM, an explicit 1 works anywhere."""
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    for live, v2, ring, env, want in (
+        (4, True, True, None, L1),
+        (8, True, True, None, L1),
+        (16, True, True, None, L1),
+        (4, True, True, "0", DRAM),
+        (2, True, True, None, DRAM),
+        (4, True, False, None, DRAM),
+        (4, False, True, None, DRAM),
+        (32, True, True, None, DRAM),
+        (2, True, True, "1", L1),
+        (4, False, False, "1", L1),
+    ):
+        monkeypatch.delenv(FLAG, raising=False)
+        monkeypatch.delenv("QWEN4_MTP_K", raising=False)
+        if env is not None:
+            monkeypatch.setenv(FLAG, env)
+        M.apply_lever_defaults(live, v2=v2, ring=ring)
+        Rec(monkeypatch)
+        assert mv.PleLaneRing(None, live).tap_mem == want, (live, v2, ring, env)
 
 
 def test_source_shape():
-    """The whole change: one env read, one class default, one use in ``tap`` (the ``sum`` keeps DRAM), one phase line; no other site reads the flag."""
+    """The whole flag: one env read, one class default, one use in ``tap`` (the ``sum`` keeps DRAM), one phase line; the only other site is the default table in ``ttnn/model.py`` (``U1_LEVER``); no other site reads or sets it."""
     pkg = Path(mv.__file__).parent
     src = (pkg / "mtp_v2.py").read_text()
     assert src.count("QWEN4_PLE_TAP_L1") == 3  # ple_tap_mem(): docstring + the read, and the class-default comment
@@ -153,5 +181,11 @@ def test_source_shape():
     assert "g = ttnn.sum(prod, dim=0, keepdim=True, memory_config=DRAM)" in src
     assert 'phase("ple_tap_mem"' in src
     for f in pkg.rglob("*.py"):
-        if f.name != "mtp_v2.py":
+        if (
+            f.name == "model.py" and f.parent.name == "ttnn"
+        ):  # the default (D-310) lives here and only here: the lever table
+            assert (
+                'U1_LEVER = ("QWEN4_PLE_TAP_L1", "1")' in f.read_text() and "env.setdefault(*U1_LEVER)" in f.read_text()
+            )
+        elif f.name != "mtp_v2.py":
             assert "QWEN4_PLE_TAP_L1" not in f.read_text(), f

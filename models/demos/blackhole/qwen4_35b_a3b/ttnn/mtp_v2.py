@@ -67,7 +67,7 @@ def _upload(t: torch.Tensor, buf):
 
 
 def ple_tap_mem():
-    """``QWEN4_PLE_TAP_L1=1`` (default off = DRAM, the WP2b form): the 4.7 MB ``multiply`` output of ``PleLaneRing.tap`` ([9,4,32,2048] bf16, ~43 KB per L1 bank on 110 banks, freed right after the
+    """``QWEN4_PLE_TAP_L1=1`` (env unset = DRAM, the WP2b form; ``model.apply_lever_defaults`` sets it for the V2 ring round at k = 1, B = 4 | 8 | 16, D-310; ``=0`` opts out): the 4.7 MB ``multiply`` output of ``PleLaneRing.tap`` ([9,4,32,2048] bf16, ~43 KB per L1 bank on 110 banks, freed right after the
     ``sum``) goes to L1 instead of DRAM (D-301 / D-302 unit U1).  Read once per ``PleLaneRing`` construction (an eager pass and a capture of a stage must agree); the ``sum`` output stays in DRAM.
     """
     return ttnn.L1_MEMORY_CONFIG if os.environ.get("QWEN4_PLE_TAP_L1") == "1" else DRAM
