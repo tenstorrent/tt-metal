@@ -41,18 +41,6 @@ inline __attribute__((always_inline)) void write_thread_word(const std::uint32_t
 }
 
 /**
- * @brief Reject the state-reset register as an RMWCIB destination at compile time.
- *
- * @tparam Addr: State-CFG word address, relative to the selected bank.
- * @note Use MMIO or a GPR transfer for state-reset writes, which RMWCIB ignores.
- */
-template <std::uint32_t Addr>
-inline constexpr void rmwcib_check_address()
-{
-    static_assert(Addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
-}
-
-/**
  * @brief Update selected state-CFG bits with RMWCIB instructions, one per affected byte.
  *
  * Bytes containing runtime fields use TT_RMWCIB. Constant-only bytes use
@@ -68,7 +56,7 @@ inline constexpr void rmwcib_check_address()
 template <std::uint32_t Addr, std::uint32_t Shamt, std::uint32_t Mask, std::uint32_t RuntimeMask = Mask, std::uint32_t ConstantData = 0>
 inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t value)
 {
-    rmwcib_check_address<Addr>();
+    static_assert(Addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
 
     // Take each byte from the unshifted value, so a field above bit 8 masks instead of shifting up and back down.
     const auto byte = [value](const std::uint32_t lsb) -> std::uint32_t { return (lsb >= Shamt ? value >> (lsb - Shamt) : value << (Shamt - lsb)) & 0xffu; };
@@ -132,7 +120,7 @@ inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t va
 template <std::uint32_t Addr, std::uint32_t Mask, std::uint32_t Data>
 inline __attribute__((always_inline)) void rmw_write_word()
 {
-    rmwcib_check_address<Addr>();
+    static_assert(Addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
 
     if constexpr ((Mask & 0x000000ffu) != 0u)
     {
@@ -504,42 +492,6 @@ inline __attribute__((always_inline)) void write_planned_operations(
          Plan.groups[Groups].data,
          std::conditional_t<Plan.groups[Groups].is_gpr, __type_pack_element<Plan.groups[Groups].first, Operations...>, void>>(cfg, runtime[Groups]),
      ...);
-}
-
-/**
- * @brief Validate a CFG write batch and execute its compile-time plan.
- *
- * Reject overlapping destination bits or spans at compile time. Resolve the MMIO
- * bank once for the batch. Field assignments to the same word share a group even
- * when separated by a GPR transfer. Each group emits at its first occurrence.
- *
- * @tparam A: Access::MMIO for state-CFG field assignments, or Access::TensixCfgUnit for field assignments and GPR transfers.
- * @tparam Operations: Operand types produced by @ref set or @ref from_gpr, in call order.
- * @param operations: Field assignments and GPR transfers to execute.
- * @note Split writes into separate calls when hardware programming order must prevent grouping across operands.
- */
-template <Access A, typename... Operations>
-inline __attribute__((always_inline)) void write_operations(const Operations&... operations)
-{
-    constexpr auto& plan = write_plan_v<Operations...>;
-    if constexpr ((is_field_assignment_v<Operations> && ...))
-    {
-        static_assert(A == Access::MMIO || A == Access::TensixCfgUnit, "field-assignment CFG writes require Access::MMIO or Access::TensixCfgUnit");
-        static_assert(plan.disjoint, "overlapping CFG field assignments in one physical word");
-    }
-    else
-    {
-        static_assert(A == Access::TensixCfgUnit, "heterogeneous cfg::write supports Access::TensixCfgUnit only");
-        static_assert(plan.disjoint, "overlapping field assignments or GPR destination spans in cfg::write");
-    }
-
-    volatile std::uint32_t* tt_reg_ptr cfg = nullptr;
-    if constexpr (A == Access::MMIO)
-    {
-        static_assert(((Operations::scope == RegisterScope::State) && ...), "Access::MMIO cannot write thread CFG assignments");
-        cfg = state_cfg_bank();
-    }
-    write_planned_operations<A, plan>(cfg, std::make_index_sequence<plan.runtime_count> {}, std::make_index_sequence<plan.group_count> {}, operations...);
 }
 
 } // namespace hal::cfg::detail
