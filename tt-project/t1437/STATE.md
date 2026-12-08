@@ -10,7 +10,7 @@ Sampler: EULER on all three (reference `--one-pass 8 --sampler euler`; device tw
 Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v1 and streams. No arm is named
 'as served' without its sampler.
 
-## Reference render, cell ref-s44: STOPPED at 15:00 on YIELD, 6 of 8 forwards kept (read by run 5347, 16:02)
+## Reference render, cell ref-s44: RUNNING AGAIN since 16:15 (run 5350), forward 7 of 8; it had stopped at 15:00 on YIELD
 - Box yyz2-d26u02 (machine change 7800), folder /home/smarton/fasth3-ref1437, authors' code (ComfyUI), float32,
   26 threads on cores 6-31, start noise of the device twins (291b63a011ae4d3c / 52374fc7a3026b0c), one forward a piece.
 - Started 06:50. Forwards 1-3 kept (4,165.6 / 4,167.6 / 4,215.1 s; pieces 4,216 / 4,181 / 4,227 s), forward 3 ended 10:21.
@@ -28,9 +28,25 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   server restarted 15:27), load 2, no serving worker, only our guard 2259320 alive; the machine list names the box.
 - Why nobody woke: watch1437.sh line 40 and probe1437.sh line 33 grep ` (RATE|DONE|FAILED|YIELD) `, the row reads
   `YIELD:` (a colon, no space), so the watcher never wrote WAKE; the probe's 125-minute stall line ended the wait.
-- Next (deep run): fix that grep in both; check the box read-only (no serving worker, no validator, no render of
-  ours), then start the driver again from forward 7 (bfstart1437.sh; the guard may need a restart with it): about
-  2 x 70 min + decode, clip on blx04 about 2 h 50 min after the start. Then the Left list below.
+- Run 5350 (16:15, deep): what the guard caught was not a serving worker. tt-buddy tasks 4445 and 4453 installed a
+  tt-device-mcp broker on the box (14:59 and 15:27); the broker's fabric check (run_cluster_validation, over 6 GB,
+  about 72 s) is what ran at 15:00. The box is now in tt-buddy's free list with `device_jobs: true, broker: true`,
+  and it is the fallback device box of FastH3 task 1452. A device job or another fabric check there stops the render
+  again within 30 s (the guard is unchanged, pid 2259320, HARD=1): that is meant, the loss is at most one forward.
+- Fixed: watch1437.sh and probe1437.sh match FAILED and YIELD with or without the colon and count only rows at or
+  after state/since (ISO time of the driver's last restart; written before a restart); the probe's stall clock starts
+  there too. The watcher also wakes when the driver is gone at two looks with no DONE row.
+- Restart at 16:15:24 (00:15:24Z): pre-start look clean (no process over 6 GB or with a chip open, broker queue
+  empty, Quad's row `yes: no Quad run`, occupancy free). Started the driver alone, not bfstart1437.sh, which would
+  run the fetch again and could leave a FAILED row: `cd /home/smarton/fasth3-ref1437 && rm -f job/stop &&
+  BF1437_SMOKE=0 setsid nohup bash code/bf1437.sh >> job/driver.out 2>&1 < /dev/null &`. Driver 2850993; run.log:
+  forwards 1-6 replayed from disk, forward 7 computing since 16:15:33. Quad and tt-buddy were told (notes
+  464b458dd28eaa87, e633bab9c1568f46).
+- Estimate, not a measurement: forward 7 ends about 17:26, forward 8 about 18:36, then the decode (time not known,
+  no CPU decode of this clip is on record), the clip on blx04 and measured about 19:10; conservative 20:00.
+- If it yields again (state/WAKE names the row): read which process it was; if the box now carries device jobs, move
+  the kept forwards (ref/mystic-s44 on the box, 371 M) to yyz2-c28u08 once task 1438's render has left it, set up
+  there with bfrun1437.sh / bffetch1437.sh (12 min), and finish there.
 
 ## Device twins on blx04, cells dev-S-s44 and dev-O-s44: RENDERED, EXPORTED, READ BY EYE, ROWS POSTED (09:32)
 - dev-S-s44: label mys, job 563, Euler, serving's base matmul (AGMM balanced, FF_UP lofi, SDPA lofi, QKV hifi2).
@@ -44,9 +60,11 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
 - post1437.sh (export, rows, crops, diff videos, table), table1437.py (fixed in run 5246: reads rows/<clip>.<tool>.txt;
   adds the largest whole-frame change rows), crops1437.py (importable), so1437.py (S | O | difference sheets),
   tag1437.py (start picture | clips for any window), pair1437.py, bfenc1437.sh (encode on the box).
-- watch1437.sh: STARTED 09:33 by run 5246 (`ttp detach --check tt-project/state/runs/5246/watch1437.rc`; state in
+- watch1437.sh: run 5246's copy was stopped (`ttp detach --stop`), the fixed one STARTED 16:17 by run 5350
+  (`ttp detach --check tt-project/state/runs/5350/watch1437.rc`; probe1437.sh names the run as WRUN; state in
   /home/smarton/fasth3/data/t1437/state). It looks at the box every 5 minutes; at DONE it encodes there, copies the
-  clip to data/t1437/ref/mystic-s44/, runs post1437.sh and writes state/FINAL; state/WAKE on FAILED, YIELD or no ssh.
+  clip to data/t1437/ref/mystic-s44/, runs post1437.sh and writes state/FINAL; state/WAKE on FAILED, YIELD, a gone
+  driver or no ssh for 90 minutes.
 
 ## Left
 1. When FINAL is there: read the crops and diff videos of the three clips by eye, then the rows (pair.json too),

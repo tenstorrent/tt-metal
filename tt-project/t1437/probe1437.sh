@@ -7,30 +7,33 @@
 # Prints one line naming the wait (the same line while it waits); progress goes to $S/probe.txt (not tracked).
 ROOT=/home/smarton/fasth3/tt-metal; S=/home/smarton/fasth3/data/t1437/state; mkdir -p "$S" 2>/dev/null
 BOX=yyz2-d26u02; W="t1437 waits on the Mystic reference render on $BOX"
+# WRUN: the run whose detached watcher is live. $S/since: ISO time of the driver's last restart on the box; FAILED and YIELD
+# rows older than it are history, and the stall clock starts there (the guard's row reads "YIELD:", with a colon).
+WRUN=5350; SINCE=$(cat "$S/since" 2>/dev/null || echo 0)
 if [ "${1:-render}" = twins ]; then
   W="$W and on the device twins (blx04 broker)"
   "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/5201/twins1437" > /dev/null 2>&1; t=$?
   if [ "$t" = 0 ] || [ "$t" = 4 ]; then echo "t1437: the device-twin chain ended (detach check $t)"; exit 0; fi
 fi
 if [ "${1:-render}" = final ]; then
-  # final: the detached watcher of run 5246 (watch1437.sh) looks at the box every 5 minutes and, at DONE, encodes there,
+  # final: the detached watcher of run $WRUN (watch1437.sh) looks at the box every 5 minutes and, at DONE, encodes there,
   # copies the clip and measures it. Exit 0 once it wrote FINAL or WAKE, or it is gone, or it has not seen the box for
   # 100 minutes; 1 while it runs. No ssh from this mode (the watcher's last look is in $S/results.txt and rows.txt).
   for k in FINAL WAKE; do [ -e "$S/$k" ] && { echo "t1437: the watcher wrote $k: $(head -c 200 "$S/$k")"; exit 0; }; done
-  "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/5246/watch1437.rc" > /dev/null 2>&1; t=$?
+  "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/$WRUN/watch1437.rc" > /dev/null 2>&1; t=$?
   [ "$t" = 1 ] || { echo "t1437: the watcher is gone without FINAL or WAKE (detach check $t)"; exit 0; }
   seen=$(cat "$S/box.seen" 2>/dev/null || echo 0); now=$(date +%s)
   [ $((now - seen)) -lt 6000 ] || { echo "t1437: the watcher has not seen $BOX for $(( (now - seen) / 60 )) minutes"; exit 0; }
   # stall: the newest forward row or result the watcher copied from the box is older than 125 minutes (a forward takes
   # 70, the last piece also decodes): the driver may have died without a FAILED row. Named, not read as running.
-  last=$(cat "$S/rows.txt" "$S/results.txt" 2>/dev/null | grep -o '^20[0-9-]*T[0-9:]*Z' | sort | tail -n 1)
+  last=$( { cat "$S/rows.txt" "$S/results.txt" 2>/dev/null; echo "$SINCE"; } | grep -o '^20[0-9-]*T[0-9:]*Z' | sort | tail -n 1)
   if [ -n "$last" ]; then
     lt=$(date -u -d "$last" +%s 2>/dev/null || echo "$now")
     [ $((now - lt)) -lt 7500 ] || { echo "t1437: no new forward or result from $BOX for $(( (now - lt) / 60 )) minutes (a forward takes 70): stalled or dead"; exit 0; }
   fi
-  echo "$W (watcher of run 5246: encode, copy, rows)"; exit 1
+  echo "$W (watcher of run $WRUN: encode, copy, rows)"; exit 1
 fi
-r=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 "$BOX" 'B=/home/smarton/fasth3-ref1437; p=$(cat $B/job/driver.pid 2>/dev/null); a=gone; [ -n "$p" ] && grep -qa bf1437 /proc/$p/cmdline 2>/dev/null && a=alive; e=$(grep -c -E " (DONE|FAILED|YIELD) " $B/results.txt 2>/dev/null); f=$(ls $B/ref/mystic-s44 2>/dev/null | grep -c -- "-fwd-[0-9]*\.json$"); echo "driver=$a ended=${e:-0} forwards=$f"' 2> /dev/null | head -c 200)
+r=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 "$BOX" 'B=/home/smarton/fasth3-ref1437; s='"$SINCE"'; p=$(cat $B/job/driver.pid 2>/dev/null); a=gone; [ -n "$p" ] && grep -qa bf1437 /proc/$p/cmdline 2>/dev/null && a=alive; e=$(awk -v s="$s" "\$1 >= s && \$2 ~ /^(DONE|FAILED|YIELD):?\$/" $B/results.txt 2>/dev/null | wc -l); f=$(ls $B/ref/mystic-s44 2>/dev/null | grep -c -- "-fwd-[0-9]*\.json$"); echo "driver=$a ended=${e:-0} forwards=$f"' 2> /dev/null | head -c 200)
 case "$r" in
   driver=*) ;;
   *) echo "$W"; exit 255 ;;
