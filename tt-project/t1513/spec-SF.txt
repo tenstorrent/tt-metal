@@ -1,0 +1,7 @@
+ID=t1513-SF
+TASK=t1513
+CONFIG=t1513-mys
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1513
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1513/run1513.sh SF 570 ex4-4-E-s44,ex4-4-E-s42,ex4-4-E-s43 -
