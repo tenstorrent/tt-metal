@@ -88,7 +88,7 @@ public:
         bool profiler = false;
     };
     BuildTimeOptions build_time_options() const;
-    // Take the build-time option values now and drop the pointer to the runtime options (for frozen_build_env).
+    // Take the build-time option values now and drop the pointer to the runtime options (for get_frozen_build_env).
     void freeze();
     const std::string& get_root_path() const { return root_; }
     const std::string& get_out_root_path() const { return out_root_; }
@@ -195,7 +195,7 @@ protected:
 
 public:
     JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& build_config, const Hal& hal);
-    // `other` as it is, reading `env`, a copy of the environment `other` reads (BuildEnvManager::frozen_build_env).
+    // `other` as it is, reading `env`, a copy of the environment `other` reads (BuildEnvManager::get_frozen_build_env).
     JitBuildState(const JitBuildState& other, const JitBuildEnv& env);
 
     void build(const JitBuildSettings* settings, std::span<const JitBuildState* const> link_targets = {}) const;
@@ -259,7 +259,7 @@ void jit_build_once(size_t hash, const std::function<void()>& build_fn);
 bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn);
 
 // One kernel's build, on values: build_kernel() takes the build environment, the kernel's settings, its source and a
-// plan. The constructor path (Kernel::build_task) gives it the live kernel and the device's environment; a build
+// plan. The constructor path (Kernel::generate_binaries) gives it the live kernel and the device's environment; a build
 // queued by a dry run gives it a KernelBuildJob's own copies.
 
 // Which source files the build generates before it compiles.

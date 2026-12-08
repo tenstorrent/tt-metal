@@ -3840,7 +3840,7 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
         this->get_id());
     // A job is built after the device has closed, from a frozen copy of its build environment that it co-owns.
     const std::shared_ptr<const DeviceBuildEnv> build_env =
-        device_context.build_env_manager().frozen_build_env(device->build_id());
+        device_context.build_env_manager().get_frozen_build_env(device->build_id());
     if (compiled_.contains(build_env->build_key())) {
         return;
     }
