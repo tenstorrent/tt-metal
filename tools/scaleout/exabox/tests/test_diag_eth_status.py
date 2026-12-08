@@ -465,6 +465,21 @@ class TestRunEthStatus(unittest.TestCase):
         self.assertIn("triage cannot run", checks["eth_status_read"].data["setup_error"])
         self.assertFalse(self.ran.exists())
 
+    def test_missing_triage_is_a_setup_error_never_a_pass(self):
+        fake_sysfs(self.sys_root)
+        (self.tt_metal / "tools" / "triage" / "triage.py").unlink()
+        phase = Phase(name="eth_status")
+        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            run_eth_status(self.tt_metal, phase, False, self.logs, sys_root=self.sys_root, interval_s=0)
+        phase.rollup()
+        self.assertNotEqual(phase.status, PASS)
+        read = by_name(phase.checks)["eth_status_read"]
+        self.assertEqual(read.status, SKIP)
+        self.assertEqual(
+            read.data["setup_error"], "links not read: triage is not in this tree (tools/triage/triage.py)"
+        )
+        self.assertFalse(self.ran.exists())
+
     def test_falls_back_to_dev_tenstorrent_order_without_device_info(self):
         fake_sysfs(self.sys_root)
         (self.tt_metal / "tools" / "triage" / "read1.txt").write_text(

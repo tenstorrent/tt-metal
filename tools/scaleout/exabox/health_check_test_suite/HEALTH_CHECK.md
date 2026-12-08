@@ -679,8 +679,10 @@ cabled alike.
 
 ### Statuses
 
-- **SKIP** — no reading: triage is not in the tree, no chip is on PCIe, one
-  dropped off it, or one's PCIe state could not be read.
+- **SKIP** — no reading: no chip is on PCIe, one dropped off it, or one's PCIe
+  state could not be read. Triage not in the tree (`tools/triage/triage.py`) is
+  a setup error: `eth_status_read` SKIPs, the phase is WARN, never PASS, and the
+  verdict names it.
 - **WARN on `eth_status_read`** — triage's requirements do not import, so the
   links were not read (the phase is WARN, never PASS, whatever the PCIe gate
   says), or triage ran but listed no eth core (its last
@@ -1175,7 +1177,7 @@ for how they are taken and the thresholds. Links are named
 | Check | Rule | On fail |
 |---|---|---|
 | `eth_status_pcie_gate` | Every Tenstorrent PCI function answers in config space with memory decoding on. Read from sysfs before any chip is opened. | **FAIL**, naming the chips, and the links are not read. **WARN** when a chip's config space cannot be read, and the links are not read either. **SKIP** with no chip on PCIe. |
-| `eth_status_read` | Both triage reads listed eth cores | **WARN** when triage listed none (with its last output lines) or only the first read did. **WARN** when triage's requirements are missing (nothing was read; the verdict names it a setup error, not a fault). **SKIP** when it could not start: triage absent, or the PCIe gate stopped it. |
+| `eth_status_read` | Both triage reads listed eth cores | **WARN** when triage listed none (with its last output lines) or only the first read did. **WARN** when triage's requirements are missing (nothing was read; the verdict names it a setup error, not a fault). **SKIP** when it could not start: triage absent (a setup error; the phase is WARN), or the PCIe gate stopped it. |
 | `eth_status_links_down` | Every listed link not on an unused port is up and readable, and none went away between the reads | **FAIL**, naming the links |
 | `eth_status_heartbeat` | No eth core's heartbeat stood still between triage's two samples (a core released to metal is fine) | **FAIL** — the core has stopped |
 | `eth_status_port_state` | No port reports `Unknown`, `Invalid` or `Unsupported FW` | **WARN** |

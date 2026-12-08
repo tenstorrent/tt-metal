@@ -58,7 +58,8 @@ class Phase:
     def rollup(self) -> None:
         if any(c.status == FAIL for c in self.checks):
             self.status = FAIL
-        elif any(c.status == WARN for c in self.checks):
+        elif any(c.status == WARN or c.data.get(SETUP_ERROR) for c in self.checks):
+            # A stage that could not run is never a PASS.
             self.status = WARN
         elif self.checks:
             self.status = PASS

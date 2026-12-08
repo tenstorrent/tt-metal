@@ -583,7 +583,12 @@ def verdict_lines(report: dict, known_dropped: Collection[int] = ()) -> list[str
                 c = {**c, "data": {**(c.get("data") or {}), "qsfp_peer_down": True}}
             key = (c["name"], c["status"], tuple(c.get("parts") or ()))
             trays = set(_trays(c))
-            if c["status"] in (FAIL, WARN) and not reason and not (trays and trays <= set(known_dropped)):
+            # A setup error is no fault of the unit, unless the check also FAILed on what did run.
+            if (
+                c["status"] in (FAIL, WARN)
+                and not (reason and c["status"] != FAIL)
+                and not (trays and trays <= set(known_dropped))
+            ):
                 faults.setdefault(key, c)
                 times[key] += 1
                 if name not in stages.setdefault(key, []):

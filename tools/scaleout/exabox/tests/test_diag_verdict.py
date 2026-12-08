@@ -277,6 +277,20 @@ class TestVerdict(unittest.TestCase):
         self.assertFalse([l for l in lines if l.startswith("Fault")])
         self.assertTrue(lines[-2].startswith("Final verdict: INCOMPLETE"))
 
+    def test_link_fault_with_a_setup_error_stays_a_fault(self):
+        # A pair that failed beside a pair that could not run: the failure keeps its Fault row and the verdict is FAIL.
+        c = check(
+            "links_pair",
+            FAIL,
+            "T1 ASIC1 - T1 ASIC2 (channels 4): no traffic",
+            ip="eth",
+            parts=["0000:01:00.0"],
+            data={"setup_error": "pair binary missing", "failed": []},
+        )
+        lines = verdict_lines(report(phase("links", c)))
+        self.assertTrue([l for l in lines if l.startswith("Fault 1: FAIL")], lines)
+        self.assertTrue(lines[-2].startswith("Final verdict: FAIL"), lines)
+
     def test_warn_only(self):
         lines = verdict_lines(report(phase("snapshot", check("asic_thermal_precheck", WARN, "hot", ip="thermal"))))
         self.assertEqual(

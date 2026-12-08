@@ -49,7 +49,7 @@ from .galaxy import (
     name_chips,
     parse_bdf_physical,
 )
-from .model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase
+from .model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase, setup_error
 from .naming import blamed, link_end
 
 TRIAGE_SCRIPT = "tools/triage/triage.py"
@@ -972,9 +972,9 @@ def run_eth_status(
 ) -> None:
     """Read every on-host ETH link twice and judge the two reads.
 
-    * **SKIP** — no reading taken: triage is not in this checkout, no chip is
-      on PCIe, or one has dropped off it (``eth_status_pcie_gate`` then FAILs
-      and says which).
+    * **SKIP** — no reading taken: no chip is on PCIe, or one has dropped off
+      it (``eth_status_pcie_gate`` then FAILs and says which). With triage not
+      in this checkout the SKIP is a setup error and the phase is WARN.
     * **WARN** on ``eth_status_read`` — triage cannot import its requirements,
       listed no eth core, or only the first read did. Lost coverage, not a
       statement about the links; the passing PCIe gate beside it never makes
@@ -983,7 +983,7 @@ def run_eth_status(
     """
     script = tt_metal / TRIAGE_SCRIPT
     if not script.is_file():
-        phase.add(Check(name=f"{ETH_STATUS}read", status=SKIP, details=f"not present: {script}", ip="other"))
+        phase.add(setup_error(f"{ETH_STATUS}read", f"links not read: triage is not in this tree ({TRIAGE_SCRIPT})"))
         return
     python = resolve_triage_python(tt_metal)
     # Never created: see triage_command. Without it triage would load
