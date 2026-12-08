@@ -93,3 +93,17 @@ What the read-in settled:
 
 Next step: write `tt-project/t1486/{setup1486.sh,author1486.sh,port1486.sh}`, ship them and the bundle, run the
 setup on the box, send the series note, submit the first job.
+
+### Run 5629, 06:32 PST: settled since the read-in (5 compactions so far; scripts not written yet)
+- Bundle for the author arm: `/home/smarton/fasth3/data/t1452/stage/ship/bundle.tar.xz` is main 87a83b29395d's (sfpi 8.4.0 inside;
+  sha256 5ba70a17...d78fb, MANIFEST line 15). Ship it to a NEW box path `$T/ship1486/` (the box's `$T/ship/bundle.tar.xz` is 74d30a's).
+- sfpi for main: 8.4.0, `https://github.com/tenstorrent/sfpi/releases/download/8.4.0/sfpi_8.4.0_x86_64_debian.txz`, sha256
+  deb11c3fa4b09345fd284fc52479a5f537885211f57dc4c28f4dc5512f65ae47; file list `/home/smarton/fasth3/data/t1452/stage/in/SHA256SUMS.sfpi`.
+- Box staging names: B=`$T/main-87a83b29395d`, W=`$T/tree-4bf18ea1f153`, done files DONE-msrc/-mbundle/-msfpi/-mcheck (the box's
+  DONE-src/-bundle/-sfpi are the 74d30a staging), job scripts in `$T/tasks/t1486/`; the lane's `own` mode passes no arguments, so one
+  small wrapper per cell: a1/a2/a3 (author, use case 1/2/3), pt/pa/pe (port text / first / first+last), pp (one profiled port cell).
+- Clock read: `tt-project/t1500/telem1500.py` (read only, proven on build 74d30a = the port arm's). Main 87a83b's headers differ in
+  tt_cluster.hpp, UMD cluster.hpp and tt_device.hpp, but not in the lines of the functions the sampler calls and no `virtual` line
+  changed: tried guarded in the author arm, with a switch to leave it off.
+- Plan: three threads write (1) setup1486.sh + staging on the box, (2) author1486.sh + plug copy, (3) port1486.sh + profiled cell +
+  chain1486.sh; then the series note to Quad and tt-buddy, the chain detached, hand-off `waiting` on its done file.
