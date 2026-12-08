@@ -46,8 +46,15 @@ fi
 [ $rc = 0 ] || { echo "JUDGE ttp checks --result $R: rc $rc"; exit 9; }
 crc=$(cat "$R/checks.rc" 2>/dev/null)
 if [ "$crc" = 0 ]; then
+  if [ ! -e $D/jo.done ]; then
+    $TTP detach --check $P/tt-project/state/runs/5658/jo.rc > /dev/null 2>&1; j=$?
+    [ $j = 1 ] || { tail -5 $D/jo.log 2>/dev/null | cut -c1-300; echo "JUDGE chain jo's driver ended without jo.done (detach check rc $j): read $D/jo.log and $D/jo.state"; exit 5; }
+    echo "the checks of ${HEAD:0:12} passed; blx04 job 148 (chain jo) on it has not ended"
+    $PY $D/wait_handoff.py checks "$R" && echo "HANDOFF waiting on chain jo" && exit 0
+    echo "JUDGE wait_handoff.py failed"; exit 8
+  fi
   bash $D/next1482.sh; n=$?
-  [ $n = 0 ] || { echo "JUDGE next1482.sh rc $n (75: GitHub ssh down; 2: a gate of ttp push, read its message above)"; exit 5; }
+  [ $n = 0 ] || { echo "JUDGE next1482.sh rc $n (3: chain jo or the compare failed, read $S/rebase.out and $D/jo.results before any push; 75: GitHub ssh down; 2: a gate of ttp push, read its message above)"; exit 5; }
   $PY $D/wait_handoff.py push && echo "HANDOFF waiting on the push" && exit 0
   echo "JUDGE wait_handoff.py failed"; exit 8
 fi

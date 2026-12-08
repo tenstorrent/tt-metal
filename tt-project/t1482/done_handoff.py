@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """t1482: write the done hand-off once the landing commit is on ltx-rt.
 
-Run by after-push.sh with SHA (the landed commit), TESTED (the rebased head blx04 job 111 and 364 CPU tests ran on;
+Run by after-push.sh with SHA (the landed commit), TESTED (the landing head, rebased twice by hand: blx04 job 148 and 364 CPU tests ran on it; its form 7e2d14559ea1 had job 111;
 its first form fa1194d1e2ca had jobs 012 and 015, ttp checks and the lean lane)
 and TTP_RESULT (where to write). Posts nothing; safe to run twice.
 """
+
 import json
 import os
 
@@ -60,9 +61,9 @@ Three misses of `const` on the fast recipe, taken with the landing under message
 2. The fur-window number is 5-7 % lower; that number rewards grain, and 3x crops at frames 8, 24 and 120 on three seeds show no softer fur.
 3. Pan near-copy frames miss by the letter: frame 31 is newly a near-copy, frame 220 no longer is, 11 against 11, no repeat visible by eye.
 
-On the landing commit, before its push. On its first base (blx04 jobs 012 and 015): `off` equals as served byte for byte on 4 clips; the ErosMax two-pass clip and the served 8-step HyperFlow clip are byte-identical to their twins; with the key unset the fast clips are one float32 step in the latent from the clips measured above. ltx-rt then took task #1487's commit, so I rebased mine onto it by hand (no conflict, the same patch) and ran one more job on it (blx04 job 111): the eight fast clips, key unset and `off`, are byte-equal to job 012's in frames and latent; the two-pass clip's latent is byte-equal and its frames equal job 012's after task #1487's trim, byte for byte. The HyperFlow clip was not rendered again on the rebased commit. `const` set by hand forces the correction on any refine and is not for serving: on 8 + 3 it raises sign-text flicker 15-24 %.
+On the landing commit, before its push. On its first base (blx04 jobs 012 and 015): `off` equals as served byte for byte on 4 clips; the ErosMax two-pass clip and the served 8-step HyperFlow clip are byte-identical to their twins; with the key unset the fast clips are one float32 step in the latent from the clips measured above. ltx-rt then took task #1487's commit, so I rebased mine onto it by hand (no conflict, the same patch) and ran one more job on it (blx04 job 111): the eight fast clips, key unset and `off`, are byte-equal to job 012's in frames and latent; the two-pass clip's latent is byte-equal and its frames equal job 012's after task #1487's trim, byte for byte. The first push then stopped on a rebase conflict: ltx-rt had taken task #1487's second trim (e1004b93bcb6) and the HyperFlow Flash port. I rebased by hand once more, the two changes' lines side by side and no logic line of either edited, and ran the job again on that head (blx04 job 148): the eight fast clips are byte-equal to job 111's in frames and latent, and the two-pass clip's latent is byte-equal with its frames equal to job 012's after both of task #1487's trims, byte for byte. The HyperFlow clip was not rendered again on the rebased commit. `const` set by hand forces the correction on any refine and is not for serving: on 8 + 3 it raises sign-text flicker 15-24 %.
 
-Left: two notes from the lean review, neither a fault (a comment sentence, task #1493; a tuple now also built for text-only jobs). Sulphur has the commit, the key and these rows as a reply to its note."""
+Left: two notes from the lean review, neither a fault (a comment sentence, task #1493; a tuple now also built for text-only jobs). Sulphur has the commit, the key and these rows as a reply to its note. One follow-up is handed over: sulphur asked why clips with references or anchored frames read a flat 8 to 10 grey levels below the start picture; FastH3's records name no cause, and my reply to sulphur says so (from records only, nothing rendered)."""
 
 summary = (
     f"Landed on ltx-rt as tenstorrent/tt-metal commit {sha[:12]} ({url}){moved}: colour mode `const` under key "
@@ -75,21 +76,25 @@ summary = (
     "const clips (frames byte-equal on seed 42 and the pan, the pixel difference on seeds 44 and 43 not measured); "
     "job 015 read the served 8-step HyperFlow clip byte-identical on seeds 44 and 42; the lean lane passed with one "
     "note, a comment sentence, held by task #1493 (no block finding). ltx-rt then took task #1487's 15bb9b9ec960 "
-    f"(the two-pass ramp trim); I rebased the commit onto it by hand, with no conflict and the same patch id, as {tested[:12]}: "
+    "(the two-pass ramp trim); I rebased the commit onto it by hand, with no conflict and the same patch id, as 7e2d14559ea1: "
     "364 CPU tests pass on it (the three related files), and blx04 job 111 on it read the eight fast clips (key unset "
     "and `off`, seeds 44, 42, 43 and the pan) byte-equal to job 012's in frames and latent, and the two-pass clip's "
     "latent byte-equal with its frames equal to job 012's after task #1487's trim (scratch/comparerebase1482.py); the "
     "lean lane passed on the rebased head too (run 5618, two notes, no block finding) and so did `ttp checks "
-    "--target origin/ltx-rt`; only job 015's HyperFlow clip was not rendered again on the rebased head. Two passes: only the per-clip ramp trim pr "
+    "--target origin/ltx-rt`. Its push stopped on a rebase conflict in the pipeline file (ltx-rt had taken e1004b93bcb6, task #1487's second trim, and the HyperFlow Flash port, tip 74111facfc6f); I rebased by hand again as "
+    f"{tested[:12]}, "
+    "the two changes' hunks side by side with no logic line of either edited (hunk in NOTES.md; by the coordinator's 10:16 EST update that needs no new review). On that exact head: 364 CPU tests pass, `ttp checks --target origin/ltx-rt` passed (run 5658, 4 checks), the lean lane passed with no finding, and blx04 job 148 read the eight fast clips byte-equal to job 111's in frames and latent and the two-pass clip's latent byte-equal with its frames equal to job 012's after both of task #1487's trims (scratch/comparerebase2_1482.py); only job 015's HyperFlow clip was not rendered again on the rebased heads. Two passes: only the per-clip ramp trim pr "
     "holds every line (chroma 0.998-1.007 at frames 2-48, 1.002-1.019 at 120, flicker within 1 %); I built and "
     "committed nothing of it, task #1487 landed it as 15bb9b9ec960; constant shift, constant gain, the fixed curve and the three refine "
-    "arms miss. Device jobs of this task: blx04 994, 010, 012, 015, 111, each 600 s preemptable through the broker; job "
+    "arms miss. Device jobs of this task: blx04 994, 010, 012, 015, 111, 148, each 600 s preemptable through the broker; job "
     "010 died after 90 s on my driver's `KeyError: 'v1tl'` (fixed in 4091f610860c, tail in run folder 5517). The "
     "commit was made with pre-commit's `check-models-do-not-import-tests` skipped: it fails on ltx-rt's own "
     "models/tt_dit/tools/diffvae_bench.py:756, an LTX file this task does not touch; none of ttp push's checks was "
     "skipped. The work ran under the exceptions for message ids 3815 (ErosMax colours) and 3131/3135 (H3 models as "
     "served) and started nothing outside them. The landed note and the reply to sulphur's note e60ec25e985b0916 "
-    "are sent."
+    "are sent. Sulphur's note ab375718822603d0 (luma of anchored clips) was answered once from records only (filed "
+    "as 399b3f736e8f1c27; tt-project/t1482/luma-reply.txt): the records name no cause, hence the entry "
+    "'follow-up: luma offset of anchored clips, cause not on record'."
 )
 
 cells = {
@@ -117,9 +122,12 @@ cells = {
     "fast-last-frame": "line L holds on all four fast pairs: const is 0.76-1.03 dB closer to the last picture than as served",
     "fast-landing": f"landed {sha} on ltx-rt; on its first form fa1194d1e2ca: off = as served byte for byte on 4 clips and "
     "the two-pass clip byte-identical (job 012), HyperFlow clip byte-identical (job 015), checks passed (run 5517), "
-    f"lean lane pass, 1 note; rebased by hand onto task 1487's 15bb9b9ec960 as {tested[:12]}: 364 CPU tests pass, job "
+    "lean lane pass, 1 note; rebased by hand onto task 1487's 15bb9b9ec960 as 7e2d14559ea1: 364 CPU tests pass, job "
     "111: the 8 fast clips byte-equal to job 012's, the two-pass latent equal and its frames equal to job 012's after "
-    "task 1487's trim; lean lane pass (2 notes) and ttp checks pass on the rebased head",
+    "task 1487's trim; lean lane pass (2 notes) and ttp checks pass on the rebased head; after its push's rebase "
+    f"conflict rebased by hand onto ltx-rt 74111facfc6f as {tested[:12]} (hunks side by side): 364 CPU tests, ttp "
+    "checks (run 5658) and the lean lane (no finding) pass, job 148: the 8 fast clips byte-equal to job 111's, the "
+    "two-pass latent equal and its frames equal to job 012's after both trims",
 }
 
 out = {
@@ -135,9 +143,12 @@ out = {
         "(REFINE_COLOR_CONST's comment should say its entries read PROMPT_TEXT_ONLY_FIRST_PASS), not applied so the "
         "tested patch stays the pushed one; task #1493 holds it. Device proofs: jobs 012 and 015 on fa1194d1e2ca; "
         f"after the rebase by hand onto task 1487's 15bb9b9ec960 (patch id 51899ef9806241ad before and after), job 111 "
-        f"on the rebased head {tested[:12]}, the three test files there: 364 passed, the lean lane there: pass, two "
+        "on the rebased head 7e2d14559ea1, the three test files there: 364 passed, the lean lane there: pass, two "
         "notes (the comment sentence again; the job tuple is now also built for text-only jobs, output unchanged), "
         "and ttp checks --target origin/ltx-rt there: pass (the push gate asks for both on the exact head). "
+        "That head's push stopped on a rebase conflict; second rebase by hand onto ltx-rt 74111facfc6f as "
+        f"{tested[:12]} (patch id f088335cedef364a, one side-by-side hunk in the pipeline call's signature): job "
+        "148, 364 tests, ttp checks (run 5658) and the lean lane (no finding) on that exact head. "
         "Added lines 174 (cap 400). Landed only through ttp push; no key, login or tunnel made; no 1200; no old Eros "
         "clip; nothing changed on a serving box."
     ),
@@ -180,7 +191,10 @@ out = {
         WT + "/NOTES.md",
         WT + "/tt-project/t1482/ponytail-fa1194d1e2ca.json",
         WT + "/tt-project/t1482/ponytail-7e2d14559ea1.json",
+        WT + "/tt-project/t1482/ponytail-3d4f3384d7bf.json",
         WT + "/scratch/comparerebase1482.py",
+        WT + "/scratch/comparerebase2_1482.py",
+        WT + "/tt-project/t1482/luma-reply.txt",
         "/home/smarton/fasth3/data/t1482/rebase.out",
         WT + "/tt-project/t1482/ramp1482.py",
         WT + "/tt-project/t1482/ramplut1482.py",
@@ -196,8 +210,10 @@ out = {
         "cpu_tests_rebased_head": "364 passed",
         "added_lines": 174,
         "checks_run": 5517,
+        "checks_run_landing_head": 5658,
         "lean_lane": "pass, 1 note",
-        "device_jobs": "blx04 994, 010, 012, 015, 111",
+        "lean_lane_landing_head": "pass, no finding",
+        "device_jobs": "blx04 994, 010, 012, 015, 111, 148",
         "fast_chroma_f120_as_served": "1.020-1.027",
         "fast_chroma_f120_const": "1.007-1.015",
         "two_pass_chroma_f120_as_served": "1.054-1.060",
@@ -207,7 +223,7 @@ out = {
         "The text of sulphur's note e60ec25e985b0916 was not readable from this task's runs; the reply holds what the "
         "spec lists (commit, key, off value, rows, the misses)."
     ],
-    "followups": [],
+    "followups": [json.load(open(WT + "/tt-project/t1482/followup-luma.json"))],
 }
 
 path = os.environ["TTP_RESULT"]

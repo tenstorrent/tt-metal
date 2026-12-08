@@ -7,7 +7,7 @@
 set -o pipefail
 P=/home/smarton/fasth3/tt-metal; D=$P/tt-project/worktrees/t1482/tt-project/t1482; S=/home/smarton/fasth3/data/t1482
 WT=$P/tt-project/worktrees/t1482-land; TTP=$P/tt-project/harness/bin/ttp
-TESTED=7e2d14559ea111c63e8fccb2dd66014995eb8112
+TESTED=3d4f3384d7bf4431e6dc62d26c05b6cd48e325a1
 [ -n "$TTP_RESULT" ] || { echo "no \$TTP_RESULT: this runs as the wait's on_pass_cmd"; exit 6; }
 case "$TTP_RESULT" in $P/tt-project/state/runs/*/*) ;; *) echo "\$TTP_RESULT is outside the project's run folder"; exit 6;; esac
 [ -s $S/push.marker ] || { echo "no push was started (no $S/push.marker)"; exit 3; }
@@ -37,7 +37,7 @@ if [ ! -s $S/sulphur.noted ]; then
   echo $sha > $S/sulphur.noted
 fi
 if [ ! -s $S/receipt.filed ]; then
-  $TTP obligation receipt o569 "landed $sha on ltx-rt (https://github.com/tenstorrent/tt-metal/commit/$sha): colour mode const on by default for the ErosMax fast stream cell, off = as served byte for byte (blx04 jobs 012 and 015 on fa1194d1e2ca, job 111 on the same commit rebased onto task 1487's 15bb9b9ec960); the landed note and the reply to sulphur's note e60ec25e985b0916 are sent; all ten cells have rows in the hand-off" --task 1482 > $S/receipt.out 2>&1 \
+  $TTP obligation receipt o569 "landed $sha on ltx-rt (https://github.com/tenstorrent/tt-metal/commit/$sha): colour mode const on by default for the ErosMax fast stream cell, off = as served byte for byte (blx04 jobs 012 and 015 on fa1194d1e2ca, job 111 on the same commit rebased onto task 1487's 15bb9b9ec960, job 148 on it rebased onto ltx-rt 74111facfc6f as 3d4f3384d7bf); the landed note and the reply to sulphur's note e60ec25e985b0916 are sent; all ten cells have rows in the hand-off" --task 1482 > $S/receipt.out 2>&1 \
     && echo $sha > $S/receipt.filed || { echo "the receipt of o569 was not filed (not fatal):"; tail -3 $S/receipt.out; }
 fi
 SHA=$sha TESTED=$TESTED python3 $D/done_handoff.py || exit 6
