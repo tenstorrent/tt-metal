@@ -201,7 +201,13 @@ inline Tensor transpose_(
                     auto output_padded_shape = input_padded_shape;
                     std::swap(output_padded_shape[2], output_padded_shape[3]);
                     auto adjusted = adjust_shard_spec_to_shape(shard_spec, input_padded_shape, output_padded_shape);
-                    if (!adjusted.has_value() ||
+                    // Layout or buffer-type mismatch: synthesize a fresh spec instead of reusing the
+                    // input's grid (an L1 grid reused for a DRAM output lands shards on bankless cores).
+                    const bool reuse_ok =
+                        !user_requested_layout ||
+                        (output_mem_config.value().memory_layout() == a.memory_config().memory_layout() &&
+                         output_mem_config.value().buffer_type() == a.memory_config().buffer_type());
+                    if (!adjusted.has_value() || !reuse_ok ||
                         (a.layout() == Layout::TILE && (adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
                                                         adjusted->shape[1] % tt::constants::TILE_WIDTH != 0))) {
                         shard_derivation_fallback();
@@ -219,7 +225,12 @@ inline Tensor transpose_(
                 output_padded_shape[1] = a.logical_shape()[2];
                 output_padded_shape[2] = tt::round_up(a.logical_shape()[1], tt::constants::TILE_HEIGHT);
                 auto adjusted = adjust_shard_spec_to_shape(shard_spec, input_padded_shape, output_padded_shape);
-                if (!adjusted.has_value() || adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
+                // Layout or buffer-type mismatch: synthesize a fresh spec instead of reusing the
+                // input's grid (an L1 grid reused for a DRAM output lands shards on bankless cores).
+                const bool reuse_ok = !user_requested_layout ||
+                                      (output_mem_config.value().memory_layout() == a.memory_config().memory_layout() &&
+                                       output_mem_config.value().buffer_type() == a.memory_config().buffer_type());
+                if (!adjusted.has_value() || !reuse_ok || adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
                     adjusted->shape[1] % tt::constants::TILE_WIDTH != 0) {
                     shard_derivation_fallback();
                 } else {
@@ -414,9 +425,9 @@ ttnn::Tensor transpose_impl(
                     input_tensor,
                     ttnn::Shape(std::move(out_shape_vec)),
                     memory_config_arg->memory_layout(),
+                    memory_config_arg->buffer_type(),
                     input_orientation_hint,
-                    OutputTiling::RowMajor,
-                    memory_config_arg->buffer_type());
+                    OutputTiling::RowMajor);
                 const auto props = tt::tt_metal::experimental::get_device_properties(*input_tensor.device());
                 const uint32_t alignment = memory_config_arg->buffer_type() == tt::tt_metal::BufferType::DRAM
                                                ? props.dram_alignment()

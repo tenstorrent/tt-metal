@@ -20,6 +20,7 @@
 // UDM: packets for this chip go to the fabric's relay, a Tensix kernel that does their NoC work on this chip; to the
 // receiver it is one more downstream (Relay). How forwards use their command buffers: "Forward command buffers" below.
 
+#include "hostdevcommon/fabric_router_runtime_args.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/adapters/fabric_adapter_utils.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_utils.hpp"
 
@@ -209,7 +210,7 @@ struct DownstreamArgs {
     const uint32_t* first_slot_addrs;
     const uint32_t* location_info_addrs;
     const uint32_t* registration_addrs;
-    const size_t* teardown_sems;
+    const uint32_t* teardown_sems;
     uint32_t noc_x_packed;
     uint32_t noc_y_packed;
 };
@@ -568,10 +569,11 @@ __attribute__((noinline)) void open_downstream(const DownstreamArgs& args, uint3
     constexpr bool posted = !is_blackhole_arch;
     const uint32_t x = dense_noc_x(args, dense);
     const uint32_t y = dense_noc_y(args, dense);
+    const uint32_t teardown_sem = args.teardown_sems[dense];
     tt::tt_fabric::connection::open_start</*SEND_CREDIT_ADDR=*/false, posted, tt::tt_fabric::worker_handshake_noc>(
-        args.location_info_addrs[dense], credit_register, args.teardown_sems[dense], x, y);
+        args.location_info_addrs[dense], credit_register, teardown_sem, x, y);
     tt::tt_fabric::connection::open_finish<posted, tt::tt_fabric::worker_handshake_noc>(
-        args.registration_addrs[dense], reinterpret_cast<volatile uint32_t*>(args.teardown_sems[dense]), x, y);
+        args.registration_addrs[dense], reinterpret_cast<volatile uint32_t*>(teardown_sem), x, y);
 }
 
 // After the handshake: open each connection.
@@ -588,22 +590,9 @@ __attribute__((noinline)) void open_downstreams(const DownstreamArgs& args) {
     });
 }
 
-// UDM: the relay connection as the runtime args describe it (erisc_datamover_builder.cpp,
-// pack_adaptor_to_relay_rt_args).
-struct RelayArgs {
-    uint32_t present;          // the host connected a relay (every UDM router but a dispatch link's, which has no UDM)
-    uint32_t first_slot_addr;  // the relay's first slot
-    uint32_t noc_x;
-    uint32_t noc_y;
-    uint32_t registration;       // the relay's connection handshake word
-    uint32_t location_info;      // the relay's location-info block for this connection
-    uint32_t free_slots_stream;  // the relay's free-slots register
-    // A word on this router the host reserves for the relay connection (its buffer index; unused by a persistent
-    // connection). It is the connection's teardown word: the open writes its address to the relay and zeroes it, and
-    // the relay would ack a close there, which never comes.
-    uint32_t teardown_word;
-};
-struct NoRelayArgs {};
+// UDM: the relay connection as the runtime args give it (hostdevcommon/fabric_router_runtime_args.h).
+using RelayArgs = tt::tt_fabric::RouterRelay;
+using NoRelayArgs = tt::tt_fabric::RouterNoRelay;
 
 // UDM, before the Ethernet handshake: this router's copy of the relay's free slots set to its ring size, the link and
 // its progress set. Nothing on other routers (the types are then absent, NoRelayArgs).
