@@ -93,7 +93,10 @@ void kernel_main() {
         reconfig_data_format_srca(cb_copy, cb_bcast);
         if constexpr (kPlainCopy) {
             copy_init(cb_bcast);
+            // Quasar: the unpacker writes DEST directly, so borrow the section from MATH (no-op elsewhere).
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             copy_tile(cb_bcast, 0, /*idst=*/0);
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         } else {
             unary_bcast_init<kBcastDim>(cb_bcast);
             unary_bcast<kBcastDim>(cb_bcast, 0, /*idst=*/0);
