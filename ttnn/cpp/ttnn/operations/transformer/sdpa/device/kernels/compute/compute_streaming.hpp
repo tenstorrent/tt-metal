@@ -901,7 +901,18 @@ inline bool sdpa_packed_first_half_unmasked(
  * One K-chunk iteration of the streaming SDPA algorithm (v2 — no row buffers).
  * Phase 1: Q@KT directly into cb_qkt_im with cb_push_back_hold_wr_ptr, in-place sub_exp.
  * Phase 2: Drain + QKT@V with SALAD corrections, streaming normalization on last K iter.
+ *
+ * SDPA_LAZY_RESCALE (ring only, set by the host with lazy_rescale): on a K chunk after the first the exp
+ * speculates with the stored max prev.max (no rescale). When no row's max grew by more than the lazy threshold
+ * (as in the sparse ring kernel) the chunk is accepted: P@V accumulates onto prev.out in place and the row sums
+ * onto prev.sum, no alpha / SALAD runs, and the step returns true (the caller keeps prev). Otherwise the
+ * step falls back to the exact path (Phase 1 is redone for Sq_chunk_t > 1) and returns false.
  */
+#ifdef SDPA_LAZY_RESCALE
+#define SDPA_LAZY_MAX (lazy_spec ? prev.max : cur.max)
+#else
+#define SDPA_LAZY_MAX cur.max
+#endif
 template <
     bool profiling_enabled,
     uint32_t Sq_chunk_t,
@@ -946,7 +957,11 @@ template <
     bool circular_kv_cache = false,
     // Split-KV grouped sources; off for every other caller, so its branches compile out.
     bool packed_kv_enabled = false>
+#ifdef SDPA_LAZY_RESCALE
+static bool sdpa_inner_loop_step(
+#else
 static void sdpa_inner_loop_step(
+#endif
     AccumulatorHalf& prev,
     AccumulatorHalf& cur,
     const bool is_last_iter,
@@ -975,9 +990,15 @@ static void sdpa_inner_loop_step(
     const uint32_t q_base_tiles = 0,
     // Packed split-KV K chunk: its column layout and mask runs. Contiguous for every other caller.
     [[maybe_unused]] const ring_joint::PackedKVChunkMask& packed_mask = {},
-    // K/V retention: the next Q chunk on this core uses the same K and V, so leave them at the
-    // front of cb_kt_in / cb_v_in; the reader does not push them again.
+// K/V retention: the next Q chunk on this core uses the same K and V, so leave them at the
+// front of cb_kt_in / cb_v_in; the reader does not push them again.
+#ifdef SDPA_LAZY_RESCALE
+    const bool keep_kv = false,
+    // The caller allows the lazy path for this step (prev is the live accumulator, not restored state).
+    const bool lazy_ok = false) {
+#else
     const bool keep_kv = false) {
+#endif
     // Callers guarantee active_Sk is evenly divisible by actual_sbw (via largest_factor_le).
     const uint32_t kt_num_full_subblocks = active_Sk / actual_sbw;
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
@@ -987,6 +1008,16 @@ static void sdpa_inner_loop_step(
     constexpr uint32_t row_tiles = qkt_subblock_h * KT_stride;  // Use KT_stride for cb_qkt_im row width
     static_assert(!(use_padded_mask && ring_mode), "use_padded_mask and ring_mode are mutually exclusive");
 
+#ifdef SDPA_LAZY_RESCALE
+    static_assert(!use_attention_sink, "lazy rescale keeps no LSE: not valid with an attention sink");
+    // Speculate only where a rejection can redo Phase 1: ring, not the last chunk, nothing mirrored or popped
+    // per row (save CBs, provided mask), and a prev to merge into.
+    bool lazy_spec = lazy_ok && ring_mode && !is_first_iter && !is_last_iter && !use_provided_mask &&
+                     save_out_cb == INVALID_CB && save_max_cb == INVALID_CB;
+    bool lazy_accept = false;
+lazy_redo:
+    __attribute__((unused));  // unused when there is a single row group (no redo needed)
+#endif
     uint32_t pushed_rows = 0;
     // Q lives at [q_base_tiles, q_base_tiles + Sq_chunk_t*DHt) from the CB front. wait_front counts
     // from the front, so the wait target includes the chunks of earlier passes that stay resident.
@@ -995,6 +1026,21 @@ static void sdpa_inner_loop_step(
     uint32_t kt_index_offset = 0;
 
     exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+#ifdef SDPA_LAZY_RESCALE
+    if constexpr (ring_mode) {
+        // Exp headroom as in the sparse ring kernel: lowering the fast exp's constant (LREG13) by 256 per octave
+        // scales P by exactly 2^-28 (every ring step; it cancels at normalization) and moves its saturation past
+        // the lazy threshold. The init of the alpha exp below restores the plain constant.
+        PACK({
+            constexpr uint32_t kExpOctaves = 28;
+            constexpr float exp_c = 32500.818359375f - 256.0f * kExpOctaves;
+            constexpr uint32_t exp_c_bits = __builtin_bit_cast(uint32_t, exp_c);
+            TTI_SFPLOADI(0, 0xA, exp_c_bits & 0xFFFF);
+            TTI_SFPLOADI(0, 0x8, exp_c_bits >> 16);
+            TTI_SFPCONFIG(0, 13, 0);
+        })
+    }
+#endif
 
     // Use KT_stride for cb_qkt_im layout to keep CB pointers aligned across iterations
     CircularBuffer(cb_qkt_im).reserve_back(Sq_chunk_t * KT_stride);
@@ -1078,7 +1124,7 @@ static void sdpa_inner_loop_step(
                 sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
                 sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
                     cb_qkt_im,
-                    cur.max,
+                    SDPA_LAZY_MAX,
                     cur.sum,
                     KT_stride,
                     prev_q_subblock,
@@ -1219,6 +1265,75 @@ static void sdpa_inner_loop_step(
         q_wait_tiles += q_subblock_num_tiles;
     }
 
+#ifdef SDPA_LAZY_RESCALE
+    if (lazy_spec) {
+        // Lazy test: growth d = cur.max - prev.max (>= 0, or NaN for fully masked rows) of every row, column-max
+        // reduced to one value; accept when none passes the threshold of the sparse ring kernel (kLazyThrRaw).
+        // Same sequence as the sparse kernel: d into cb_exp_max_diff (empty here, used as scratch, never pushed),
+        // PACK_DONE rendezvous, reduce, then the unpack RISC polls the token and read_tile_value hands the word
+        // to all three threads, so they take the same branch.
+        constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
+        constexpr float kLazyThrNum = 16.0f * 0.69314718055994531f;
+        constexpr float kLazyThrRaw = kScale > kLazyThrNum / __FLT_MAX__ ? kLazyThrNum / kScale : __builtin_inff();
+        constexpr uint16_t kLazyThrBits = static_cast<uint16_t>(__builtin_bit_cast(uint32_t, kLazyThrRaw) >> 16);
+        static_assert(kLazyThrRaw > 0.0f, "the lazy-rescale threshold needs a positive scale");
+        CircularBuffer(cur.max).wait_front(Sq_chunk_t);
+        CircularBuffer(prev.max).wait_front(Sq_chunk_t);
+        CircularBuffer(cb_exp_max_diff).reserve_back(Sq_chunk_t);
+        configure_single_tile_pack(cb_exp_max_diff);
+        for (uint32_t r0 = 0; r0 < Sq_chunk_t; r0 += dst_size) {
+            const uint32_t nb = (Sq_chunk_t - r0 < dst_size) ? (Sq_chunk_t - r0) : dst_size;
+            tile_regs_acquire();
+            sub_init(cur.max, prev.max);
+            for (uint32_t i = 0; i < nb; ++i) {
+                sub_tiles(cur.max, prev.max, r0 + i, r0 + i, i);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < nb; ++i) {
+                sdpa_pack_tile_ooo(i, cb_exp_max_diff, r0 + i);
+            }
+            tile_regs_release();
+        }
+        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        tile_regs_acquire();
+        reduce_init<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_exp_max_diff, cb_identity_scale_in, cb_exp_max_diff);
+        for (uint32_t i = 0; i < Sq_chunk_t; ++i) {
+            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_exp_max_diff, cb_identity_scale_in, i, 0, 0);
+        }
+        reduce_uninit();
+        tile_regs_commit();
+        tile_regs_wait();
+        configure_single_tile_pack(cb_exp_max_diff);
+        sdpa_pack_tile_ooo(0, cb_exp_max_diff, 0);
+        tile_regs_release();
+        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+        UNPACK({
+            ckernel::tensix_sync();
+            while (ckernel::semaphore_read(semaphore::PACK_DONE) == 0) {
+            }
+            t6_semaphore_get<>(semaphore::PACK_DONE);
+            invalidate_l1_cache();
+        });
+        const uint32_t growth = ckernel::read_tile_value(cb_exp_max_diff, 0, 0);
+        // bf16 bits as a signed 16-bit integer: only positive growth above the threshold rejects (NaN rejects too).
+        lazy_accept = !(static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits));
+        if (!lazy_accept) {
+            // Rejected: the exact path uses cur.max. Rows 0..N-2 were exp'd in place against prev.max and their
+            // sums are in cur.sum, so Phase 1 is redone (K^T and Q are still in place); with one row group
+            // nothing was exp'd yet and cur.max is already exact.
+            lazy_spec = false;
+            if constexpr (q_num_subblocks > 1) {
+                CircularBuffer(cb_qkt_im).pop_front(Sq_chunk_t * KT_stride);
+                CircularBuffer(cur.max).pop_front(Sq_chunk_t);
+                goto lazy_redo;
+            }
+        }
+    }
+#endif
+
     // In-place latent-V reads K^T again in Phase 2, so defer the K^T pop until after the
     // softmax@V matmul (handled where the materialized-V pop would normally fire).
     if constexpr (!kt_inplace_v) {
@@ -1267,11 +1382,19 @@ static void sdpa_inner_loop_step(
 
         // When save_out_cb is set, V matmul + SALAD write to save_out_cb (cb_out) instead of cur.out.
         // Writer drains save_out_cb row-by-row to DRAM during SALAD. cur.out stays empty.
+#ifdef SDPA_LAZY_RESCALE
+        // Accepted: P@V is L1-accumulated onto prev.out (a full CB: write pointer == read pointer), nothing reserved.
+        const uint32_t out_cb = lazy_accept ? prev.out : (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
+#else
         const uint32_t out_cb = (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
+#endif
 
         // V wait deferred: don't block here. The sub_exp drain loop below
         // doesn't touch V, so the reader's V DMA can overlap with the drain.
-        CircularBuffer(out_cb).reserve_back(qktv_output_num_tiles);
+#ifdef SDPA_LAZY_RESCALE
+        if (!lazy_accept)
+#endif
+            CircularBuffer(out_cb).reserve_back(qktv_output_num_tiles);
 
         // q_subblock 0: drain last row's sub_exp in-place + first QKT@V matmul
         {
@@ -1288,7 +1411,7 @@ static void sdpa_inner_loop_step(
                 for (uint32_t kt_sub = 0; kt_sub < kt_num_full_subblocks; ++kt_sub) {
                     sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
                         cb_qkt_im,
-                        cur.max,
+                        SDPA_LAZY_MAX,
                         cur.sum,
                         KT_stride,
                         q_num_subblocks - 1,
@@ -1305,7 +1428,11 @@ static void sdpa_inner_loop_step(
                         CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
                         CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
                     }
+#ifdef SDPA_LAZY_RESCALE
+                    if (lazy_accept || kt_sub > 0) {
+#else
                     if (kt_sub > 0) {
+#endif
                         PACK((llk_pack_reconfig_l1_acc(1)));
                     }
 
@@ -1344,7 +1471,11 @@ static void sdpa_inner_loop_step(
                         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
                     }
 
+#ifdef SDPA_LAZY_RESCALE
+                    if (lazy_accept || kt_sub > 0) {
+#else
                     if (kt_sub > 0) {
+#endif
                         PACK((llk_pack_reconfig_l1_acc(0)));
                     }
                 }
@@ -1359,16 +1490,21 @@ static void sdpa_inner_loop_step(
                 static_assert(qktv_first_group_reads_inplace_row, "in-place V always reads the in-place row");
                 static_assert(qktv_h == 1, "in-place V is single-tile Q");
                 sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
-                    cb_qkt_im, cur.max, cur.sum, KT_stride, q_num_subblocks - 1, 0, qkt_subblock_h, actual_sbw);
+                    cb_qkt_im, SDPA_LAZY_MAX, cur.sum, KT_stride, q_num_subblocks - 1, 0, qkt_subblock_h, actual_sbw);
                 PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
                 CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
                 for (uint32_t kt_sub = 0; kt_sub < kt_num_full_subblocks; ++kt_sub) {
                     const bool prepare_next_block = kt_sub + 1 < kt_num_full_subblocks;
+#ifdef SDPA_LAZY_RESCALE
+                    // Block 0 overwrites the output row, except when accepted (accumulates onto prev.out).
+                    const bool accumulate_in_l1 = lazy_accept || kt_sub > 0;
+#else
                     const bool accumulate_in_l1 = kt_sub > 0;  // Block 0 overwrites the output row.
+#endif
                     if (prepare_next_block) {
                         sub_exp_block_bcast_cols<profiling_enabled, scale_fp32>(
                             cb_qkt_im,
-                            cur.max,
+                            SDPA_LAZY_MAX,
                             cur.sum,
                             KT_stride,
                             q_num_subblocks - 1,
@@ -1483,7 +1619,11 @@ static void sdpa_inner_loop_step(
                 is_remainder_iter ? (qktv_q_num_subblocks - pushed_rows) * qktv_h : (q_subblock - pushed_rows);
 
             // SALAD for previous group (always a full group, h=qktv_h)
+#ifdef SDPA_LAZY_RESCALE
+            if (!is_first_iter && !lazy_accept) {
+#else
             if (!is_first_iter) {
+#endif
                 CircularBuffer(cb_exp_max_diff).reserve_back(qktv_h);
                 sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
                     prev.max, cur.max, cb_exp_max_diff, salad_row, qktv_h);
@@ -1496,6 +1636,11 @@ static void sdpa_inner_loop_step(
             } else {
                 CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
             }
+#ifdef SDPA_LAZY_RESCALE
+            if (lazy_accept) {
+                PACK((llk_pack_reconfig_l1_acc(1)));
+            }
+#endif
             {
                 MaybeDeviceZoneScopedN(profiling_enabled, "QKT@V MM+Pack");
                 uint32_t v_index_offset = 0;
@@ -1530,63 +1675,77 @@ static void sdpa_inner_loop_step(
                 }
                 sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
             }
+#ifdef SDPA_LAZY_RESCALE
+            if (lazy_accept) {
+                PACK((llk_pack_reconfig_l1_acc(0)));
+            }
+#endif
 
             // SALAD corrections for previous group (always full, h=qktv_h) + row-by-row push
-            if (!is_first_iter) {
-                // Last main-loop iteration: hoist drain's sub_exp so both salads
-                // (current row and drain row) chain back-to-back with one FPU init.
-                if (q_subblock == total_v_row_groups - 1) {
-                    constexpr uint32_t drain_h = has_qktv_remainder ? qktv_remainder_h : qktv_h;
-                    const uint32_t drain_salad_row =
-                        has_qktv_remainder ? (qktv_q_num_subblocks * qktv_h) : (qktv_q_num_subblocks - 1);
+#ifdef SDPA_LAZY_RESCALE
+            if (!lazy_accept) {  // accepted: nothing to correct, push or normalize (the epilogue folds the sums)
+#endif
+                if (!is_first_iter) {
+                    // Last main-loop iteration: hoist drain's sub_exp so both salads
+                    // (current row and drain row) chain back-to-back with one FPU init.
+                    if (q_subblock == total_v_row_groups - 1) {
+                        constexpr uint32_t drain_h = has_qktv_remainder ? qktv_remainder_h : qktv_h;
+                        const uint32_t drain_salad_row =
+                            has_qktv_remainder ? (qktv_q_num_subblocks * qktv_h) : (qktv_q_num_subblocks - 1);
 
-                    CircularBuffer(cb_exp_max_diff).reserve_back(drain_h);
-                    sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
-                        prev.max, cur.max, cb_exp_max_diff, drain_salad_row, drain_h);
-                    CircularBuffer(cb_exp_max_diff).push_back(drain_h);
+                        CircularBuffer(cb_exp_max_diff).reserve_back(drain_h);
+                        sub_exp_first_col_blocks<profiling_enabled, scale_fp32>(
+                            prev.max, cur.max, cb_exp_max_diff, drain_salad_row, drain_h);
+                        CircularBuffer(cb_exp_max_diff).push_back(drain_h);
 
-                    salad_correct_row(salad_row, w_salad, qktv_h);
-                    if (is_last_iter) {
-                        normalize_row(pushed_rows, qktv_h);
+                        salad_correct_row(salad_row, w_salad, qktv_h);
+                        if (is_last_iter) {
+                            normalize_row(pushed_rows, qktv_h);
+                        } else {
+                            CircularBuffer(cur.sum).push_back(qktv_h);
+                            CircularBuffer(out_cb).push_back(qktv_h * vDHt);
+                            pushed_rows++;
+                        }
+
+                        const uint32_t drain_w = has_qktv_remainder ? ((qktv_q_num_subblocks - pushed_rows) * qktv_h)
+                                                                    : (qktv_q_num_subblocks - 1 - pushed_rows);
+                        salad_correct_row(drain_salad_row, drain_w, drain_h);
+                        if (is_last_iter) {
+                            normalize_row(pushed_rows, drain_h);
+                        } else {
+                            CircularBuffer(cur.sum).push_back(drain_h);
+                            CircularBuffer(out_cb).push_back(drain_h * vDHt);
+                            pushed_rows++;
+                        }
                     } else {
-                        CircularBuffer(cur.sum).push_back(qktv_h);
-                        CircularBuffer(out_cb).push_back(qktv_h * vDHt);
-                        pushed_rows++;
+                        salad_correct_row(salad_row, w_salad, qktv_h);
+                        if (is_last_iter) {
+                            normalize_row(pushed_rows, qktv_h);
+                        } else {
+                            CircularBuffer(cur.sum).push_back(qktv_h);
+                            CircularBuffer(out_cb).push_back(qktv_h * vDHt);
+                            pushed_rows++;
+                        }
                     }
-
-                    const uint32_t drain_w = has_qktv_remainder ? ((qktv_q_num_subblocks - pushed_rows) * qktv_h)
-                                                                : (qktv_q_num_subblocks - 1 - pushed_rows);
-                    salad_correct_row(drain_salad_row, drain_w, drain_h);
-                    if (is_last_iter) {
-                        normalize_row(pushed_rows, drain_h);
-                    } else {
-                        CircularBuffer(cur.sum).push_back(drain_h);
-                        CircularBuffer(out_cb).push_back(drain_h * vDHt);
-                        pushed_rows++;
-                    }
+                } else if (is_last_iter) {
+                    normalize_row(pushed_rows, qktv_h);
                 } else {
-                    salad_correct_row(salad_row, w_salad, qktv_h);
-                    if (is_last_iter) {
-                        normalize_row(pushed_rows, qktv_h);
-                    } else {
-                        CircularBuffer(cur.sum).push_back(qktv_h);
-                        CircularBuffer(out_cb).push_back(qktv_h * vDHt);
-                        pushed_rows++;
-                    }
+                    CircularBuffer(cur.sum).push_back(qktv_h);
+                    CircularBuffer(out_cb).push_back(qktv_h * vDHt);
+                    pushed_rows++;
                 }
-            } else if (is_last_iter) {
-                normalize_row(pushed_rows, qktv_h);
-            } else {
-                CircularBuffer(cur.sum).push_back(qktv_h);
-                CircularBuffer(out_cb).push_back(qktv_h * vDHt);
-                pushed_rows++;
+#ifdef SDPA_LAZY_RESCALE
             }
+#endif
 
             qktv_in0_index_offset += cur_h * KT_stride;
             qktv_in0_wait_tiles += cur_h * KT_stride;
         }
 
         // Pipeline drain: SALAD for the last group
+#ifdef SDPA_LAZY_RESCALE
+        if (!lazy_accept)
+#endif
         {
             constexpr uint32_t drain_h = has_qktv_remainder ? qktv_remainder_h : qktv_h;
             if constexpr (total_v_row_groups == 1) {
@@ -1624,6 +1783,37 @@ static void sdpa_inner_loop_step(
 
         // All rows pushed individually — no bulk push needed.
 
+#ifdef SDPA_LAZY_RESCALE
+        if (lazy_accept) {
+            // Accepted: this chunk's P@V is already accumulated onto prev.out, and its row sums sit in cur.sum.
+            // Fold the sums onto prev.sum in place (a full CB: write pointer == read pointer), drop cur.sum and
+            // cur.max, then order the in-place writes (prev.out and prev.sum) before any later unpack read.
+            CircularBuffer(cur.sum).push_back(Sq_chunk_t);
+            CircularBuffer(cur.sum).wait_front(Sq_chunk_t);
+            CircularBuffer(prev.sum).wait_front(Sq_chunk_t);
+            add_init(prev.sum, cur.sum);
+            for (uint32_t r0 = 0; r0 < Sq_chunk_t; r0 += dst_size) {
+                const uint32_t nb = (Sq_chunk_t - r0 < dst_size) ? (Sq_chunk_t - r0) : dst_size;
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < nb; ++i) {
+                    add_tiles(prev.sum, cur.sum, r0 + i, r0 + i, i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                configure_single_tile_pack(prev.sum);
+                for (uint32_t i = 0; i < nb; ++i) {
+                    sdpa_pack_tile_ooo(i, prev.sum, r0 + i);
+                }
+                tile_regs_release();
+            }
+            CircularBuffer(cur.sum).pop_front(Sq_chunk_t);
+            CircularBuffer(cur.max).pop_front(Sq_chunk_t);
+            PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+            UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+            UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+        }
+#endif
+
         if constexpr (use_attention_sink) {
             if (is_last_iter) {
                 CircularBuffer(cb_attention_sink).pop_front(1);
@@ -1638,7 +1828,11 @@ static void sdpa_inner_loop_step(
         }
         CircularBuffer(cb_qkt_im).pop_front(Sq_chunk_t * KT_stride);
     }
+#ifdef SDPA_LAZY_RESCALE
+    return lazy_accept;
+#endif
 }
+#undef SDPA_LAZY_MAX
 
 /**
  * Streaming SDPA (v2): single-device, non-ring variant.
@@ -2662,70 +2856,62 @@ void sdpa_ring_v2(
                 packed_mask = plan.mask;
             }
 
-            sdpa_inner_loop_step<
-                false,  // profiling_enabled
-                Sq_chunk_t,
-                Sk_chunk_t,
-                Skt,
-                DHt,
-                vDHt,
-                scale_fp32,
-                qkt_subblock_h,
-                qkt_subblock_w,
-                qktv_subblock_h,
-                qktv_subblock_w,
-                false,                              // use_padded_mask — ring uses ring mask instead
+#ifdef SDPA_LAZY_RESCALE
+            // The step may skip the rescale (see sdpa_inner_loop_step). Never on a pass whose prev is the
+            // restored staging/FIFO state (K0 swaps it out for the scratch halves), nor on the head-serial path.
+            const bool lazy_ok = !use_l1_state_fifo && !(restore_from_staging && KV_chunks_processed == 1);
+            const bool lazy_accepted =
+#endif
+                           sdpa_inner_loop_step < false,  // profiling_enabled
+                Sq_chunk_t, Sk_chunk_t, Skt, DHt, vDHt, scale_fp32, qkt_subblock_h, qkt_subblock_w, qktv_subblock_h,
+                       qktv_subblock_w,
+                       false,                       // use_padded_mask — ring uses ring mask instead
                 true,                               // ring_mode
                 is_causal_sdpa || chunked_enabled,  // chunked re-enables causal masking with absolute coords
-                cb_q_in,
-                cb_kt_in,
-                cb_v_in,
-                cb_qkt_im,
-                cb_identity_scale_in,
-                cb_exp_max_diff,
-                cb_col_identity,
-                cb_recip_scratch,
-                cb_normalized_out,
-                cb_mask_in,
-                Sk_chunk_t,
-                kv_pad_rotation_enabled,
-                kv_region_Nt,
-                chunk_size_t,
-                local_padded_Nt,
-                v_cb_physical_width_t,
-                kt_inplace_v,
-                sliding_window_size,
-                use_attention_sink,
-                cb_attention_sink,
-                false,              // use_provided_mask
+                cb_q_in, cb_kt_in, cb_v_in, cb_qkt_im, cb_identity_scale_in, cb_exp_max_diff, cb_col_identity,
+                       cb_recip_scratch, cb_normalized_out, cb_mask_in, Sk_chunk_t, kv_pad_rotation_enabled,
+                       kv_region_Nt, chunk_size_t, local_padded_Nt, v_cb_physical_width_t, kt_inplace_v,
+                       sliding_window_size, use_attention_sink, cb_attention_sink,
+                       false,       // use_provided_mask
                 use_l1_state_fifo,  // has_q_base_tiles: head-serial passes read Q at q_base_tiles
                 circular_kv_cache,
-                packed_kv_enabled>(
-                q_prev,
-                q_cur,
-                is_last_k_of_last_ring_iter,
-                is_first,
-                apply_mask,
-                lw_partial_tile_idx,
-                active_Sk_param,
-                can_reduce_trigger && (active_Sk_param == Sk_chunk_t),
-                chunk_sbw,
-                step_save_out_cb,
-                step_save_max_cb,
-                step_apply_causal,
-                kv_pad_rotation_enabled ? q_chunk * Sq_chunk_t : q_start_tile,
-                step_k_start_tile,
-                lw_mask.neginf_tile_idx,
-                has_sliding_window ? 1 : lw_mask.causal_diag_tile_idx,
-                has_sliding_window ? 2 : 0,
-                has_sliding_window ? 3 : 0,
-                has_sliding_window ? 4 : 0,
-                has_sliding_window,
-                step_straddle_col,
-                step_straddle_jump,
-                step_kv_pad_rotation,
-                q_base_tiles,
+                       packed_kv_enabled > (q_prev,
+                                            q_cur,
+                                            is_last_k_of_last_ring_iter,
+                                            is_first,
+                                            apply_mask,
+                                            lw_partial_tile_idx,
+                                            active_Sk_param,
+                                            can_reduce_trigger && (active_Sk_param == Sk_chunk_t),
+                                            chunk_sbw,
+                                            step_save_out_cb,
+                                            step_save_max_cb,
+                                            step_apply_causal,
+                                            kv_pad_rotation_enabled ? q_chunk * Sq_chunk_t : q_start_tile,
+                                            step_k_start_tile,
+                                            lw_mask.neginf_tile_idx,
+                                            has_sliding_window ? 1 : lw_mask.causal_diag_tile_idx,
+                                            has_sliding_window ? 2 : 0,
+                                            has_sliding_window ? 3 : 0,
+                                            has_sliding_window ? 4 : 0,
+                                            has_sliding_window,
+                                            step_straddle_col,
+                                            step_straddle_jump,
+                                            step_kv_pad_rotation,
+                                            q_base_tiles,
+#ifdef SDPA_LAZY_RESCALE
+                                            packed_mask,
+                                            /*keep_kv=*/false,
+                                            lazy_ok);
+
+            // Lazy accept: the step folded this chunk into prev in place and popped cur.max. prev stays the
+            // running state: no pops, no swap, no staging reset.
+            if (lazy_accepted) {
+                continue;
+            }
+#else
                 packed_mask);
+#endif
 
             // Post-iteration cleanup: pop previous values and swap aliases
             // prev.out and cb_exp_max_diff are already popped row-by-row inside salad_correct_row.
