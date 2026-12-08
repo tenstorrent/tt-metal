@@ -9,6 +9,7 @@ samples in frames/<clip>.audio.npy. A warm-up clip is no row. Model-free; reads 
 import hashlib
 import json
 import statistics as st
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,14 @@ ARMS = [  # name, root, label, what
     ("BASE", Q, "servedbase1", "base commit, the same job"),
 ]
 PAIRS = [("ON", "LB1474"), ("OFF", "D1474"), ("HEAD", "BASE")]
+if sys.argv[1:] == ["15"]:  # chain C: the 15 s first + last pair, and the 10 s clips again on the 15 s head
+    ARMS = [
+        ("ON15", Q, "flashon15", "head 59c3debd2a7d, Flash 15 s first + last, served keys (rung 113664 and table floor)"),
+        ("OFF15", Q, "flashoff15", "the same head + MINIMAX_H3_AGMM_TABLE_FLOOR=0 (rung 120320)"),
+        ("ON10C", Q, "flashon10c", "head 59c3debd2a7d, the 10 s first + last clips again"),
+        ("ON", Q, "flashon1", "head bd5a77207f8c, 10 s first + last (chain 1)"),
+    ]
+    PAIRS = [("ON15", "OFF15"), ("ON10C", "ON")]
 STAGES = ("encoder", "vae_encode", "denoising", "audio", "vae")
 ONLY = "ex4s-n243-f6-e-s"  # of task 1474's 10 s jobs, the first + last clips alone
 
@@ -63,7 +72,7 @@ for name, root, label, what in ARMS:
             f"rest {j['call_s'] - sum(s):5.2f}  load1 {j['host']['load1']:.1f}  rows {j.get('latent_shape')}  forwards {' '.join(f'{x:.2f}' for x in fw)}"
             f"  {j.get('rendered_by')}{' first of its kind' if j.get('first_of_kind_in_process') else ''}"
         )
-    if len(rows) > 1 and name not in ("HEAD", "BASE"):
+    if len(rows) > 1 and name not in ("HEAD", "BASE"):  # noqa
         c = [j["call_s"] for j in rows.values()]
         print(f"  median call {st.median(c):.2f} (min {min(c):.2f}, max {max(c):.2f}) over {len(c)} clips")
     f = root / label / "load.txt"
