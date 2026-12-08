@@ -145,3 +145,9 @@ Next step, exactly:
 - gap: 15.10 s now against 8.0 s, gap 7.1 s. reconcile: 6 forwards 13.46 + decode 1.29 + picture encode 0.16 +
   rest 0.19 = 15.10 s (task 1497); give this job's forward s x 6 beside it.
 - Not known: list what the tags do not show (e.g. per-arbiter targets other than the lowest, who set limits).
+
+## 03:57 PST 12-08: the wait has no on_pass_cmd
+The daemon refused `after1500.sh` as on_pass_cmd (such a command must itself record a done hand-off; this task
+needs a model run to judge the table and write the proposal). So the wake runs `tt-project/t1500/after1500.sh`
+by hand as its first step (seconds, CPU only, safe to run twice), then follows 'Exact next step' above.
+Job 075 was still queued at 03:56 PST.
