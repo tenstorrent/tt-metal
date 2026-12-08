@@ -313,6 +313,16 @@ class StageRuntime(Protocol):
         ...
 
 
+@dataclass
+class BuiltStage:
+    """A built stage: the only holder of its runtime and KV caches. The driver reaches them through it, so a
+    teardown that clears it leaves nothing on the device referenced."""
+
+    spec: StageSpec
+    runtime: object
+    kv_caches: object
+
+
 class StageBuilder(Protocol):
     """Builds and tears down one stage's runtime and KV caches on the mesh."""
 
@@ -320,14 +330,14 @@ class StageBuilder(Protocol):
     mesh_shape: tuple
     chunk_size: int
 
-    def build(self, stage: StageSpec) -> tuple:
-        ...  # (runtime, kv_caches), compiled and ready to run
+    def build(self, stage: StageSpec) -> BuiltStage:
+        ...  # compiled and ready to run
 
-    def release_forward_outputs(self, runtime, activation, tails: list) -> None:
-        ...  # after they are dumped
+    def release_forward_outputs(self, built: BuiltStage, activation, tails: list) -> None:
+        ...  # after they are handed over
 
-    def teardown(self, runtime, kv_caches) -> None:
-        ...
+    def teardown(self, built: BuiltStage) -> None:
+        ...  # releases and clears built
 
 
 class ReloadPipeline:
@@ -363,48 +373,49 @@ class ReloadPipeline:
     def run_stage(self, pass_idx: int, stage: StageSpec, forwards, tokens: dict) -> None:
         t0 = time.monotonic()
         self.log(f"[reload] pass {pass_idx} stage {stage.index} layers [{stage.first_layer}, {stage.end}): build")
-        runtime, kv_caches = self.builder.build(stage)
+        built = self.builder.build(stage)
         t1 = time.monotonic()
         try:
             for f, chunks in enumerate(forwards):
-                chunks = list(chunks)
-                if stage.is_first:
-                    x = runtime.make_forward_input(
-                        chunk_tokens(chunks, tokens, self.builder.chunk_size), [c.actual_start for c in chunks]
-                    )
-                    tails = []
-                else:
-                    record = self.boundaries.read(
-                        (pass_idx, stage.first_layer, f),
-                        self.builder.mesh_device,
-                        expect_tails=runtime.inbound_tails,
-                    )
-                    if record.chunks != chunks:
-                        raise ValueError(f"stage {stage.index} forward {f}: dump chunks {record.chunks} != {chunks}")
-                    x, tails = record.activation, [t for _, t in record.tails]
-                out = runtime.prefill_forward(x, kv_caches, chunks, tails=tails)
-                if out is None:
-                    raise RuntimeError(f"stage {stage.index} returned no activation (built as a last rank?)")
-                sent = list(runtime.outbound_tail_tensors)
-                self.boundaries.write(
-                    (pass_idx, stage.end, f),
-                    chunks,
-                    out,
-                    list(zip(runtime.outbound_tails, sent, strict=True)),
-                    self.builder.mesh_shape,
-                )
-                self.log(f"[reload] pass {pass_idx} stage {stage.index} forward {f}: boundary {stage.end} written")
-                self.builder.release_forward_outputs(runtime, out, sent)
+                self._run_forward(built, pass_idx, f, list(chunks), tokens)
         finally:
             t2 = time.monotonic()
-            self.builder.teardown(runtime, kv_caches)
-            del runtime, kv_caches
-            gc.collect()
+            self.builder.teardown(built)
         t3 = time.monotonic()
         self.log(
             f"[reload] pass {pass_idx} stage {stage.index}: build {t1 - t0:.1f} s, run {t2 - t1:.1f} s, "
             f"teardown {t3 - t2:.1f} s"
         )
+
+    def _run_forward(self, built: BuiltStage, pass_idx: int, f: int, chunks: list, tokens: dict) -> None:
+        """One forward of a built stage; every device tensor it touches is local, so none outlives the call."""
+        stage = built.spec
+        if stage.is_first:
+            x = built.runtime.make_forward_input(
+                chunk_tokens(chunks, tokens, self.builder.chunk_size), [c.actual_start for c in chunks]
+            )
+            tails = []
+        else:
+            record = self.boundaries.read(
+                (pass_idx, stage.first_layer, f), self.builder.mesh_device, expect_tails=built.runtime.inbound_tails
+            )
+            if record.chunks != chunks:
+                raise ValueError(f"stage {stage.index} forward {f}: boundary chunks {record.chunks} != {chunks}")
+            x, tails = record.activation, [t for _, t in record.tails]
+            del record
+        out = built.runtime.prefill_forward(x, built.kv_caches, chunks, tails=tails)
+        if out is None:
+            raise RuntimeError(f"stage {stage.index} returned no activation (built as a last rank?)")
+        sent = list(built.runtime.outbound_tail_tensors)
+        self.boundaries.write(
+            (pass_idx, stage.end, f),
+            chunks,
+            out,
+            list(zip(built.runtime.outbound_tails, sent, strict=True)),
+            self.builder.mesh_shape,
+        )
+        self.log(f"[reload] pass {pass_idx} stage {stage.index} forward {f}: boundary {stage.end} written")
+        self.builder.release_forward_outputs(built, out, sent)
 
     def final_hidden(self, pass_idx: int, forward: int) -> BoundaryRecord:
         """The last layer's hidden state of one forward, as host tensors."""
@@ -480,9 +491,10 @@ def dram_view(mesh_device) -> dict:
 class AdapterStageBuilder:
     """Builds a stage as the runner builds a rank (adapter.build_runtime, allocate_kv_cache, compile, capture when
     traced) from ``params`` with the stage's layer range, always as a non-last rank so the last stage returns its
-    hidden state. Tears it down as the runner does (release_trace, which also releases the captures) and drops every
-    reference. ``dram_log(what, view)`` gets the DRAM view before and after every build and after every teardown:
-    a teardown that does not return to the stage's pre-build view leaks. A test builder overrides ``construct``
+    hidden state. Tears it down as the runner does (release_trace, which also releases the captures) and clears the
+    BuiltStage, the only holder of the runtime and caches. ``dram_log(what, view)`` gets the DRAM view before and
+    after every build and after every teardown: a teardown that does not return to the stage's pre-build view leaks
+    (beyond the mesh's own once-per-process state, see test_stage_teardown_returns_dram). A test builder overrides ``construct``
     only, so it runs this build, release and teardown."""
 
     def __init__(self, adapter, mesh_device, hf_config, params, *, dram_log: Optional[Callable] = None) -> None:
@@ -512,30 +524,29 @@ class AdapterStageBuilder:
         )
         return runtime, kv_caches
 
-    def build(self, stage: StageSpec) -> tuple:
-        self._stage = stage.index
+    def build(self, stage: StageSpec) -> BuiltStage:
         self._log_dram(f"stage {stage.index} before build")
         params = self.stage_params(stage)
-        runtime, kv_caches = self.construct(params)
-        runtime.compile(kv_caches)
+        built = BuiltStage(stage, *self.construct(params))
+        built.runtime.compile(built.kv_caches)
         if params.use_trace:
-            runtime.capture_trace(kv_caches)
+            built.runtime.capture_trace(built.kv_caches)
         self._log_dram(f"stage {stage.index} built")
-        return runtime, kv_caches
+        return built
 
-    def release_forward_outputs(self, runtime, activation, tails: list) -> None:
+    def release_forward_outputs(self, built: BuiltStage, activation, tails: list) -> None:
         # An eager forward's outputs are the caller's once sent; a traced one's are the runtime's persistent buffers.
         if self.params.use_trace:
             return
         for t in [activation, *tails]:
             ttnn.deallocate(t)
 
-    def teardown(self, runtime, kv_caches) -> None:
-        runtime.release_trace()
+    def teardown(self, built: BuiltStage) -> None:
+        built.runtime.release_trace()
         ttnn.synchronize_device(self.mesh_device)
-        del runtime, kv_caches
+        built.runtime = built.kv_caches = None
         gc.collect()
-        self._log_dram(f"stage {self._stage} torn down")
+        self._log_dram(f"stage {built.spec.index} torn down")
 
     def _log_dram(self, what: str) -> None:
         if self.dram_log is not None:

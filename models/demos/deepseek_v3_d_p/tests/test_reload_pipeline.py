@@ -20,7 +20,9 @@ device test at the end.
 
 from __future__ import annotations
 
+import gc
 import json
+import weakref
 
 import pytest
 import torch
@@ -222,19 +224,23 @@ class FakeBuilder:
     def __init__(self):
         self.events = []
         self.live = 0
+        self.runtimes = []  # weak references: a torn-down stage must be gone
 
     def build(self, stage):
         assert self.live == 0, "a stage was built while another is live"
         self.live += 1
         self.events.append(("build", stage.index))
-        return FakeRuntime(stage), {"sums": {}}
+        runtime = FakeRuntime(stage)
+        self.runtimes.append(weakref.ref(runtime))
+        return R.BuiltStage(stage, runtime, {"sums": {}})
 
-    def release_forward_outputs(self, runtime, activation, tails):
-        self.events.append(("release", runtime.stage.index, len(tails)))
+    def release_forward_outputs(self, built, activation, tails):
+        self.events.append(("release", built.spec.index, len(tails)))
 
-    def teardown(self, runtime, kv):
+    def teardown(self, built):
         self.live -= 1
-        self.events.append(("teardown", runtime.stage.index, runtime.forwards))
+        self.events.append(("teardown", built.spec.index, built.runtime.forwards))
+        built.runtime = built.kv_caches = None  # as AdapterStageBuilder.teardown
 
 
 FORWARDS = [
@@ -278,6 +284,14 @@ def test_split_pass_equals_undivided_pass(tmp_path):
         assert [t["name"] for t in m["tails"]] == names
 
 
+def test_driver_keeps_no_reference_to_a_torn_down_stage(tmp_path):
+    """The BuiltStage is the only holder of a stage's runtime: once the builder clears it, nothing the driver holds
+    keeps the runtime (and so its device memory) alive - the DRAM view a teardown logs is the stage gone."""
+    _, builder = _final(tmp_path, [3, 3, 3, 3])
+    gc.collect()
+    assert len(builder.runtimes) == 4 and all(r() is None for r in builder.runtimes)
+
+
 def test_host_boundaries_give_the_disk_result(tmp_path, expect_error):
     """The in-memory hand-off (one process) and the dumps give the same final hidden state, tails included."""
     disk, _ = _final(tmp_path / "disk", [3, 3, 3, 3])
@@ -303,15 +317,15 @@ def test_stage_keeps_kv_over_the_pass(tmp_path):
 
     class Forgetful(FakeBuilder):
         def build(self, stage):
-            rt, kv = super().build(stage)
-            real = rt.prefill_forward
+            built = super().build(stage)
+            real = built.runtime.prefill_forward
 
             def forget(x, kv_, chunks, *, tails):
                 kv_["sums"].clear()
                 return real(x, kv_, chunks, tails=tails)
 
-            rt.prefill_forward = forget
-            return rt, kv
+            built.runtime.prefill_forward = forget
+            return built
 
     stages = [R.StageSpec(0, 0, 6), R.StageSpec(1, 6, 6)]
     pipe = R.ReloadPipeline(Forgetful(), stages, R.DiskBoundaries(tmp_path / "forget"), log=lambda _: None)
