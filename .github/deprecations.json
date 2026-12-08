@@ -170,10 +170,12 @@
       "files": [
         "ttnn/cpp/ttnn-nanobind/bfp_utils.cpp"
       ],
-      "introduced_by_pr": null,
+      "introduced_by_pr": 68893,
       "deprecated_in": "0.85",
       "grace": "4w",
-      "owners": []
+      "owners": [
+        "vtsilytskyiTT"
+      ]
     }
   ]
 }
