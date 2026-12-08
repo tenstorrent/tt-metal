@@ -142,3 +142,29 @@ Likely clip about 11:30 PST (5.6 h on an idle box), later beside load or a pause
   the state section above).
 - Wait: `bash tt-project/t1469/probe1469.sh clip 1796774400` (cap 2026-12-09 00:00 UTC). Next step unchanged: the
   section "Exact next step" from CLIP-POSTED on.
+
+## Run 5865, 12-08 18:10 EST: the rows and the look are in; the hold is still there at shift 12
+
+- **Verdict (rule of 12-07, written before the render): still there.** Held steps W / M: reference at shift 12
+  9.8 % / 9.1 % (mean step 1.39 / 3.47); reference at shift 6 (task 1438, re-measured here, equal) 8.5 % / 9.8 %;
+  device twin (shift 6) 6.1 % / 11.6 %. M held frames by t mod 4: [0, 1, 0, 14] (shift 6: [0, 1, 0, 15]). 9 of the
+  twin's 10 W held frames and 14 of its 19 M held frames are also held at shift 12.
+- **Per forward** (the box's own measure of each x0 decode, same tool; `ROWS-box.txt`): shift 12 W 1.8, 4.9, 5.5,
+  9.8 %, M 1.8, 6.7, 6.1, 9.1 %; shift 6 W 1.8, 5.5, 6.1, 8.5 %, M 1.8, 6.1, 8.5, 9.8 %. Enters at forward 2 at both.
+  x0 after forward 4 equals the final latents bit for bit (x0-f4.yuv is ref.yuv).
+- **Look (done, agrees with the numbers):** `sheet-63-75.jpg`: frames 63, 67, 71 at shift 12 have steps 0.7, 1.3,
+  1.4 between steps of 7 to 19 (shift 6: 1.1, 1.3, 1.5; twin 0.9, 1.1, 1.5); `difftile-ref-63-75.jpg` has dark
+  whole-frame tiles at the held frames; frames 66-69 of `pair-shift6.mp4` (shift 12 left, shift 6 right, colour
+  above, difference x8 below; tile in `/home/smarton/fasth3/data/t1469/look/pair-shift6-f66-69.jpg`): frame 67 dark
+  in both, 66, 68, 69 bright.
+- **Side rows** (`SIDE.txt`, raw x264 export against the start picture, frames 0, 8, 24, 120): shift 12 adds less
+  grain than shift 6 (hair scale 1.17 against 1.44 at frame 120, fur window 2.72 against 4.11) and flickers a little
+  less (sign text 0.14 against 0.17, leaves 0.11 against 0.15); luma offset whole frame -2.6 against -2.1 at 120.
+- **Posted:** ROWS held-pose shift12 parts 1/3 and 2/3 as notes (texts in `/home/smarton/fasth3/data/t1469/notes/`).
+- **The box (message id 4245, 18:06 EST):** yyz2-d26u02 is withdrawn for a customer; the harness refuses every ssh
+  of a run to it. The render had ended at 17:39 EST. The chain's watcher (go1469e, started before) copies ref-s44 to
+  `/home/smarton/fasth3/data/t1469/ref-fetch`; I start nothing on the box. The folder's removal and the close of
+  change 8184 go to the coordinator's clean-up task. Not in the copy (the watcher never fetched them, nothing in the
+  rows uses them): authors-export.mp4 (835,267 bytes), final-audio-latents.pt (76,413 bytes), text-state.pt and the
+  noise files (those came from blx04).
+- **No device follow-up:** step 5 names one only if the hold goes; it does not.
