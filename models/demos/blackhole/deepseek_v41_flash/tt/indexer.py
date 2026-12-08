@@ -109,8 +109,16 @@ def ids_sort(ids, max_id=None):
     from models.demos.blackhole.deepseek_v41_flash.tt.mhc_collapse import _acc, _cb, _hash, _kernel
 
     bm_nw = 0
-    if max_id is not None and os.environ.get("DSV41_OL_IDS_BM", "0") == "1" and int(max_id) <= (1 << 18):
+    # DSV41_L4_IDSF=1: the bitmap sort touching only the words of the ids (define IDS_FAST), on merged core ranges; its
+    # cost no longer grows with max_id, so it also covers the largest buckets (up to 2**20 entries, 132 KiB of L1)
+    ids_fast = os.environ.get("DSV41_L4_IDSF", "0") == "1"
+    if (
+        max_id is not None
+        and os.environ.get("DSV41_OL_IDS_BM", "0") == "1"
+        and int(max_id) <= (1 << (20 if ids_fast else 18))
+    ):
         bm_nw = (int(max_id) + 31) // 32
+    ids_fast = ids_fast and bool(bm_nw)
 
     shape = [int(v) for v in ids.shape]
     k = shape[-1]
@@ -129,7 +137,14 @@ def ids_sort(ids, max_id=None):
     grid = mesh.compute_with_storage_grid_size()
     cores = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)][: min(R, grid.x * grid.y)]
     nc = len(cores)
-    core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(cx, cy), ttnn.CoreCoord(cx, cy)) for cx, cy in cores])
+    if ids_fast:
+        from models.demos.blackhole.deepseek_v41_flash.tt.mhc_pre import _merged_set
+
+        core_set = _merged_set(cores)
+    else:
+        core_set = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(cx, cy), ttnn.CoreCoord(cx, cy)) for cx, cy in cores]
+        )
     rt = ttnn.RuntimeArgs()
     for t, (cx, cy) in enumerate(cores):
         rt[cx][cy] = [t, nc, len(range(t, R, nc))]
@@ -150,11 +165,19 @@ def ids_sort(ids, max_id=None):
             runtime_args=ttnn.RuntimeArgs(),  # no per-core runtime arguments (ol_core_idx)
             common_runtime_args=[ids.buffer_address(), out.buffer_address(), int(grid.x)],
             config=ttnn.ReaderConfigDescriptor(),
-            defines=[("OL_ZONES", "1")] if os.environ.get("DSV41_OL_ZONES", "0") == "1" else [],
+            defines=([("OL_ZONES", "1")] if os.environ.get("DSV41_OL_ZONES", "0") == "1" else [])
+            + ([("IDS_FAST", "1")] if ids_fast else []),
         )
         prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
         prog.custom_program_hash = _hash(
-            0x1D6, os.environ.get("DSV41_OL_ZONES", "0"), R, k, bm_nw, tuple(_acc(ids)), tuple(_acc(out))
+            0x1D6,
+            os.environ.get("DSV41_OL_ZONES", "0"),
+            R,
+            k,
+            bm_nw,
+            tuple(_acc(ids)),
+            tuple(_acc(out)),
+            *(("idsf",) if ids_fast else ()),
         )
         ttnn.generic_op([ids, out], prog)
         return out

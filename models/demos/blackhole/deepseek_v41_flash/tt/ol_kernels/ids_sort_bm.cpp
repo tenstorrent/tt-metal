@@ -41,6 +41,84 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* po = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbb.get_write_ptr());
     volatile tt_l1_ptr uint32_t* bm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbc.get_write_ptr());
 
+#ifdef IDS_FAST
+    // plain loads / stores through non-overlapping pointers (three CBs; the summary words follow the bitmap), so the
+    // loops keep their state in registers and batch the id loads; the compiler barriers order the L1 accesses against
+    // the NoC transfers. Up to SUMMARY_MIN words the whole bitmap is zeroed and scanned; above, only the words an id
+    // lands in are zeroed, and a summary bitmap (bit w % 32 of word w / 32 set when bitmap word w is touched) lets the
+    // emit pass visit only those words, so the cost no longer grows with max_id.
+    constexpr uint32_t SUMMARY_MIN = 2048;
+    constexpr bool SUMMARY = NW > SUMMARY_MIN;
+    const uint32_t* __restrict__ const idf = reinterpret_cast<const uint32_t*>(cba.get_write_ptr());
+    uint32_t* __restrict__ const pof = reinterpret_cast<uint32_t*>(cbb.get_write_ptr());
+    uint32_t* __restrict__ const bmf = reinterpret_cast<uint32_t*>(cbc.get_write_ptr());
+    uint32_t* __restrict__ const swf = reinterpret_cast<uint32_t*>(cbc.get_write_ptr()) + NW;
+    constexpr uint32_t NS = (NW + 31) / 32;
+    noc.async_read(in_acc, cba, K * 4, {.page_id = t_first, .offset_bytes = 0}, {.offset_bytes = 0});
+    if constexpr (SUMMARY) {
+        for (uint32_t i = 0; i < NS; ++i) {
+            swf[i] = 0;
+        }
+    } else {
+#pragma GCC unroll 8
+        for (uint32_t i = 0; i < NW; ++i) {
+            bmf[i] = 0;
+        }
+    }
+    noc.async_read_barrier();
+    asm volatile("" ::: "memory");
+    if constexpr (SUMMARY) {
+#pragma GCC unroll 8
+        for (uint32_t i = 0; i < K; ++i) {
+            const uint32_t id = idf[i];
+            if (id < NW * 32u) {
+                bmf[id >> 5] = 0;
+            }
+        }
+    }
+#pragma GCC unroll 8
+    for (uint32_t i = 0; i < K; ++i) {
+        const uint32_t id = idf[i];
+        if (id < NW * 32u) {
+            bmf[id >> 5] |= 1u << (id & 31u);
+            if constexpr (SUMMARY) {
+                swf[id >> 10] |= 1u << ((id >> 5) & 31u);
+            }
+        }
+    }
+    uint32_t o = 0;
+    auto emit_word = [&](uint32_t w) {
+        uint32_t b = bmf[w];
+        while (b) {
+            pof[o++] = (w << 5) + __builtin_ctz(b);
+            b &= b - 1;
+        }
+    };
+    if constexpr (SUMMARY) {
+        for (uint32_t s = 0; s < NS; ++s) {
+            uint32_t sb = swf[s];
+            while (sb) {
+                emit_word((s << 5) + __builtin_ctz(sb));
+                sb &= sb - 1;
+            }
+        }
+    } else {
+        for (uint32_t w = 0; w < NW; ++w) {
+            emit_word(w);
+        }
+    }
+    for (; o < K; ++o) {
+        pof[o] = 0xFFFFFFFFu;
+    }
+    asm volatile("" ::: "memory");
+    noc.async_write(cbb, out_acc, K * 4, {.offset_bytes = 0}, {.page_id = t_first, .offset_bytes = 0});
+    noc.async_write_barrier();
+    (void)ids;
+    (void)po;
+    (void)bm;
+    (void)t_stride;
+    (void)count;
+#else
     for (uint32_t it = 0; it < count; ++it) {
         const uint32_t t = t_first + it * t_stride;
         noc.async_read(in_acc, cba, K * 4, {.page_id = t, .offset_bytes = 0}, {.offset_bytes = 0});
@@ -79,4 +157,5 @@ void kernel_main() {
         noc.async_write(cbb, out_acc, K * 4, {.offset_bytes = 0}, {.page_id = t, .offset_bytes = 0});
         noc.async_write_barrier();
     }
+#endif
 }
