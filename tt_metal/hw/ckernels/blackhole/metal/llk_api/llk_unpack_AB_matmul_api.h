@@ -52,7 +52,13 @@ inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim) {
     WAYPOINT("UPMW");
-    _llk_unpack_AB_matmul_(
+    // max_row_tiles keeps its default, the DEST capacity: a row of 9 to 16 tiles gets the full context 1 mask
+    _llk_unpack_AB_matmul_<
+        0 /*kernel_broadcast_a*/,
+        0 /*kernel_broadcast_b*/,
+        false /*auto_ttsync*/,
+        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>() /*dest_max_tiles*/,
+        false /*hoist_rows*/>(
         base_address_a,
         base_address_b,
         tile_index_a,
