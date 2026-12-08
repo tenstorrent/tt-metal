@@ -399,7 +399,7 @@ class TtPrefillBlock(LightweightModule):
         # In chunked prefill the MLA's seq_len sizes the gathered-KV ring buffer (= full per-user
         # cache length), while the block's seq_len is the per-chunk size used by the MoE/FFN dispatch
         # buffers. They are equal in the single-shot path (max_seq_len is None).
-        # mla_cls: a model variant's subclass of ttMLA that adds a mode of the same layer (GLM-5.4's loop
+        # mla_cls: ttMLA or a model variant's subclass of it that adds a mode of the same layer (GLM-5.4's loop
         # layers, TtGlm54LoopMLA); None means ttMLA, looked up here at call time rather than bound as the
         # default at import, so a caller (or test) that replaces this module's ttMLA reaches it.
         self.mla = (mla_cls or ttMLA)(
