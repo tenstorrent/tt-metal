@@ -275,3 +275,20 @@ detach line with N (it never starts ahead of W and takes a second host).
   then takes a second host (one render a host).
 - /home/smarton/fasth3/data/t1495/hold-yyz2-d35u08 stays while task 1486 is open (queued at 07:03 PST); remove it
   once `ttp task FastH3 show 1486` reads done.
+
+## Run 5671 (12-08, 07:24-07:35 PST): staging refused yyz2-d26u02, fixed, chain launched again
+- Woken by W/FAILED: the chain took yyz2-d26u02 at 07:23 PST (Quad's row free twice, tt-buddy free, cores 6-31 idle;
+  notes to Quad and tt-buddy sent, machine change #8207 recorded), then `bean/stage1495.sh` refused it: it still had
+  the first three-host list (yyz2-d35u08, yyz2-d30u08, yyz2-d35u02). Nothing was copied to the host.
+- Commit e4d613782668: `stage1495.sh` and `clean1495.sh` take any yyz2-* host that machines.allowed names, never
+  yyz2-c28u02, yyz2-c28u08, yyz2-b20u20 or yyz2-d26u08. `clean1495.sh` removes only /mnt/raid/smarton/fasth3-t1495
+  (our push-check and scoring folders on yyz2-d26u02 stay).
+- W/FAILED moved to W/FAILED.<epoch>. Arm W's chain runs again as detach `go1495wh` of run 5671 (same launch line,
+  FIND_S=43200; rc file tt-project/state/runs/5671/go1495wh.rc). Arm N's chain (detach go1495nb, run 5649) still runs
+  and waits for W's render.
+- 07:29 PST: no host passes yet. yyz2-d26u02: cores 18, 20, 21, 25 at 100 % (4 processes, most likely our own scoring
+  or push checks; not read further), so "not idle"; yyz2-d30u08: Quad's row free on the first of two reads;
+  yyz2-d35u08 held by our file for task 1486; yyz2-c31u02 closed by Quad. The chain reads again every 4 minutes.
+- Machine changes open: #8178 (yyz2-d30u08, staged folder) and #8207 (yyz2-d26u02, nothing on the host yet); both
+  close with `clean1495.sh W` at the end.
+Next step: wait probe `bash tt-project/t1495/bean/wake1495.sh`; by marker as in "Run 5620".
