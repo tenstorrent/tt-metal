@@ -42,7 +42,7 @@ mkdir -p $R/tmp $O/bench $SIDE $OUT/home
 if [ $BUDGET = check ]; then echo "T1473 check ok arm=$ARM durations=$DUR"; exit 0; fi
 cd $OUT || die "no $OUT"
 if [ $BUDGET = collect ]; then
-  T1473_SIDE=$R/tmp/collect-side python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider -p plug1473 --collect-only "$TEST::test_flash_bench[NOTSET-4x8]" 2>&1 | grep -aE "T1473|Function|collected|rror" | tail -15
+  T1473_SIDE=$R/tmp/collect-side python -m pytest -c $W/pytest.ini --rootdir=$W -q -p no:cacheprovider -p plug1473 --collect-only ${T1473_COLLECT_ARCH:+--tt-arch $T1473_COLLECT_ARCH} "$TEST::test_flash_bench" 2>&1 | grep -aE "T1473|Function|collected|rror" | tail -15
   exit ${PIPESTATUS[0]}
 fi
 END=$((START + BUDGET)); export HOME=$OUT/home T1473_DEADLINE=$((END - 30))
@@ -51,7 +51,7 @@ echo "T1473 job=$T1473_JOB soft=$T1473_SOFT load at start: $(cut -d' ' -f1-3 /pr
 printf '{"kind": "uptime-start", "arm": "%s", "job": "%s", "durations": "%s", "load": "%s", "at": "%s"}\n' $ARM "$T1473_JOB" $DUR "$(cut -d' ' -f1-3 /proc/loadavg)" "$(TZ=America/Los_Angeles date '+%m-%d %H:%M:%S PST')" >> $SIDE/uptime.jsonl
 left=$((END - $(date +%s)))
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider -p plug1473 \
-  --timeout=$((left - 15)) "$TEST::test_flash_bench[NOTSET-4x8]" 2>&1 | tee run.last.log | tee -a run.log
+  --timeout=$((left - 15)) "$TEST::test_flash_bench" 2>&1 | tee run.last.log | tee -a run.log
 prc=${PIPESTATUS[0]}
 printf '{"kind": "uptime-end", "arm": "%s", "job": "%s", "durations": "%s", "load": "%s", "at": "%s", "pytest_rc": %s}\n' $ARM "$T1473_JOB" $DUR "$(cut -d' ' -f1-3 /proc/loadavg)" "$(TZ=America/Los_Angeles date '+%m-%d %H:%M:%S PST')" $prc >> $SIDE/uptime.jsonl
 grep -aiE 'firmware bundle|aiclk|clock|[0-9] ?MHz' run.last.log | grep -av 'T1473' | cut -c1-240 | sort -u | head -12 > $SIDE/box.$T1473_JOB.txt

@@ -307,6 +307,15 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(session, config, items):
+    # His row is the 4x8 Blackhole ring mesh (id part "4x8"). The id's other part is the box's arch as conftest
+    # reads it ("blackhole" in a device job, NOTSET where no device is visible), so the row is picked by its part,
+    # not by a full id: jobs 763 and 764 asked for [NOTSET-4x8] and collected nothing.
+    keep = [i for i in items if "4x8" in getattr(getattr(i, "callspec", None), "id", "").split("-")]
+    drop = [i for i in items if i not in keep]
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = keep
+    print(f"T1473 plugin: kept {[i.name for i in keep]}, deselected {[i.name for i in drop]}", flush=True)
     for item in items:
         mod = getattr(item, "module", None)
         if mod is not None and hasattr(mod, "test_flash_bench") and not state["patched"]:
