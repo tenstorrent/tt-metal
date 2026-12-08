@@ -423,6 +423,16 @@ LoweredKernel LowerKernel(
     std::shared_ptr<Kernel> kernel;
 
     // Kernel creation APIs accept a "is_metal2_kernel" bool, which fences Metal 2.0 JIT machinery
+    const auto inject_fabric_defines = [&](auto& defines) {
+        for (const auto& [name, value] :
+             MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
+            defines.emplace(name, value);
+        }
+        if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
+            MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
+            defines.emplace("FABRIC_2D", "1");
+        }
+    };
     constexpr bool is_metal2_kernel = true;
 
     if (is_gen2_arch(hal)) {
@@ -430,14 +440,7 @@ LoweredKernel LowerKernel(
         if (kernel_spec.is_data_movement_kernel()) {
             auto config = MakeQuasarDataMovementConfig(kernel_spec);
             config.compile_args = std::move(compile_args);
-            for (const auto& [name, value] :
-                 MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
-                config.defines.emplace(name, value);
-            }
-            if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
-                MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
-                config.defines.emplace("FABRIC_2D", "1");
-            }
+            inject_fabric_defines(config.defines);
             auto processors = GetDMProcessorSet(DMProcessorMask{static_cast<uint8_t>(risc_mask & 0xFF)});
             kernel = std::make_shared<experimental::quasar::QuasarDataMovementKernel>(
                 context_id,
@@ -477,16 +480,7 @@ LoweredKernel LowerKernel(
         if (kernel_spec.is_data_movement_kernel()) {
             auto config = MakeGen1DataMovementConfig(kernel_spec);
             config.compile_args = std::move(compile_args);
-            // As CreateKernel: fabric routing mode and packet-header sizing, for kernels that talk to the fabric.
-            for (const auto& [name, value] :
-                 MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
-                config.defines.emplace(name, value);
-            }
-            // A kernel that binds a fabric connection compiles its 2D fabric code exactly when the fabric is 2D.
-            if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
-                MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
-                config.defines.emplace("FABRIC_2D", "1");
-            }
+            inject_fabric_defines(config.defines);
             kernel = std::make_shared<DataMovementKernel>(
                 context_id,
                 kernel_src,

@@ -33,6 +33,11 @@ namespace tt::tt_metal::experimental {
 //
 // FABRIC MODE: Fabric1DTargets require a 1D fabric; Fabric2DTargets require a 2D fabric.
 //
+// FLAT ADDRESSING: When the fabric uses flat addressing (e.g. Horizon 2D), some constraints are
+// relaxed. Targets may name the same peer more than once (a kernel may open more than one
+// connection to the same peer). The link index in "links" is ignored: the flat-address routing
+// table determines how packets reach each peer, so no EDM link is allocated.
+//
 // PLACEMENT: When the Program is built, the runtime resolves the spec on every device that the
 // Program runs on: the device range of the ProgramSpec in a MeshWorkload, or every device of the
 // MeshDevice for Program(mesh_device, spec).
