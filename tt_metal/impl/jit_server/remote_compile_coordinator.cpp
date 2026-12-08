@@ -37,6 +37,18 @@ RemoteCompileCoordinator::RemoteCompileCoordinator(
     TT_FATAL(!endpoints_.empty(), "RemoteCompileCoordinator requires at least one endpoint");
 }
 
+RemoteCompileCoordinator::RemoteCompileCoordinator(
+    std::vector<std::string> endpoints, uint64_t build_key, std::vector<FirmwareSource> firmware) :
+    endpoints_(std::move(endpoints)),
+    context_id_(DEFAULT_CONTEXT_ID),
+    device_build_id_(0),
+    build_key_(build_key),
+    firmware_(std::move(firmware)),
+    sessions_(endpoints_.size()),
+    pending_by_endpoint_(endpoints_.size()) {
+    TT_FATAL(!endpoints_.empty(), "RemoteCompileCoordinator requires at least one endpoint");
+}
+
 RemoteCompileCoordinator::~RemoteCompileCoordinator() = default;
 
 void RemoteCompileCoordinator::submit(
@@ -161,6 +173,23 @@ void RemoteCompileCoordinator::ensure_session(std::size_t endpoint_index) {
 const jit_server::UploadFirmwareRequest& RemoteCompileCoordinator::get_firmware_request() {
     std::lock_guard lock(s_fw_gate_mutex_);
     auto it = s_fw_cache_.find(build_key_);
+    // A coordinator given its firmware (the stage of queued kernel builds, after the device is gone) looks up nothing.
+    if (it == s_fw_cache_.end() && firmware_) {
+        jit_server::UploadFirmwareRequest req;
+        req.build_key = build_key_;
+        for (const auto& source : *firmware_) {
+            if (!fs::exists(source.path)) {
+                continue;
+            }
+            jit_server::FirmwareArtifact artifact;
+            artifact.target_name = source.target_name;
+            artifact.file_name = fs::path(source.path).filename().string();
+            artifact.is_kernel_object = source.is_kernel_object;
+            artifact.data = tt::jit_build::utils::read_file_bytes(source.path);
+            req.artifacts.push_back(std::move(artifact));
+        }
+        it = s_fw_cache_.emplace(build_key_, std::move(req)).first;
+    }
     if (it == s_fw_cache_.end()) {
         const auto& dev_env =
             MetalContext::instance(context_id_).build_env_manager().get_device_build_env(device_build_id_);

@@ -42,6 +42,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
+#include "llrt/mock_board_snapshot.hpp"
 #include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
@@ -3228,14 +3229,18 @@ std::unordered_set<tt::tt_metal::CoreCoord> ControlPlane::get_active_ethernet_co
         // Can't just use `get_ethernet_cores_grouped_by_connected_chips` because there are some active ethernet cores
         // without links. Only risc1 on these cores is available for Metal and should not be classified as idle
         // to ensure that Metal does not try to program both riscs.
-        std::set<uint32_t> logical_active_eth_channels = cluster_desc->get_active_eth_channels(chip_id);
+        // On a mock, the board's active channels when a board snapshot was captured.
+        std::set<uint32_t> logical_active_eth_channels =
+            tt::llrt::mock_board_snapshot::active_eth_channels_of(cluster, chip_id);
         for (auto logical_active_eth_channel : logical_active_eth_channels) {
             tt::umd::CoreCoord logical_active_eth =
                 soc_desc.get_eth_core_for_channel(logical_active_eth_channel, CoordSystem::LOGICAL);
             active_ethernet_cores.insert(tt::tt_metal::CoreCoord(logical_active_eth.x, logical_active_eth.y));
         }
     } else {
-        std::set<uint32_t> logical_active_eth_channels = cluster_desc->get_active_eth_channels(chip_id);
+        // On a mock, the board's active channels when a board snapshot was captured.
+        std::set<uint32_t> logical_active_eth_channels =
+            tt::llrt::mock_board_snapshot::active_eth_channels_of(cluster, chip_id);
         const auto& freq_retrain_eth_cores = cluster.get_eth_cores_with_frequent_retraining(chip_id);
         const auto& eth_routing_info = cluster.get_eth_routing_info(chip_id);
         for (const auto& eth_channel : logical_active_eth_channels) {

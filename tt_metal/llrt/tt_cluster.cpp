@@ -11,6 +11,7 @@
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
+#include "llrt/mock_board_snapshot.hpp"
 #include "llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -468,7 +469,10 @@ void Cluster::get_metal_desc_from_tt_desc() {
         metal_SocDescriptor sdesc(
             umd_soc,
             this->get_cluster_desc()->get_board_type(id),
+            // A mock takes the board's telemetry tag 72 from the board snapshot, so the Blackhole DRAM endpoints are
+            // relocated as on the board.
             this->target_type_ == TargetDevice::Silicon ? read_mrisc_noc2axi_ports(this->driver_->get_tt_device(id))
+            : this->target_type_ == TargetDevice::Mock  ? tt::llrt::mock_board_snapshot::mrisc_noc2axi_ports(id)
                                                         : std::nullopt,
             dram_view_size_limit);
         if (dram_view_size_limit.has_value()) {
@@ -1399,7 +1403,8 @@ void Cluster::initialize_ethernet_cores_router_mode() {
         for (const auto& chip_id : devices) {
             // Mark all remaining ethernet cores as idle to be used by fabric
             const auto& soc_desc = get_soc_desc(chip_id);
-            for (const auto& eth_channel : get_cluster_desc()->get_active_eth_channels(chip_id)) {
+            // On a mock, the board's active channels from the board snapshot when it was captured.
+            for (const auto& eth_channel : tt::llrt::mock_board_snapshot::active_eth_channels_of(*this, chip_id)) {
                 auto eth_core = soc_desc.get_eth_core_for_channel(eth_channel, CoordSystem::LOGICAL);
                 // Chip ID is guaranteed to be present in device_eth_routing_info_, since it was populated above
                 auto& routing_info = this->device_eth_routing_info_[chip_id];

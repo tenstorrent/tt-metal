@@ -9,6 +9,8 @@
 #include "ttnn/operations/core/core.hpp"
 
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <internal/dry_run.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt_stl/unreachable.hpp>
 
@@ -258,6 +260,9 @@ Tensor create_tt_tensor_from_host_data(
         (dst_dtype == DataType::BFLOAT4_B or dst_dtype == DataType::BFLOAT8_B) ? enable_bfloat_opt : true;
 
     using namespace tt::tt_metal;
+    // A mock in a dry run (internal/dry_run.hpp) never reads the data it is sent: the tensor it gets has the spec and
+    // topology of the real path, but its data is not converted (no tilize, no block-float packing).
+    const bool dry_run = device != nullptr && internal::dry_run::active(*device);
     auto create_tensor_from_host_buffer = [&]<typename T>() -> Tensor {
         TensorLayout dst_tensor_layout(dst_dtype, PageConfig(layout, optional_tile), memory_config);
 
@@ -288,6 +293,27 @@ Tensor create_tt_tensor_from_host_data(
                                                                              memory_config,
                                                                              optional_tile);
 
+            if (dry_run) {
+                // The shards' shapes and topology from the mapper on the data as it is (row major, no conversion).
+                const Tensor mapped = ttnn::distributed::create_distributed_tensor(
+                    host_buffer.view_as<T>(),
+                    tensor_shape,
+                    host_buffer.pin(),
+                    TensorLayout(convert_to_data_type<T>(), PageConfig(Layout::ROW_MAJOR), MemoryConfig{}),
+                    *mesh_mapper,
+                    std::nullopt,
+                    std::nullopt,
+                    static_cast<T>(pad_value));
+                const TensorSpec spec(
+                    mapped.logical_shape(), construct_on_mesh_device ? src_tensor_layout : dst_tensor_layout);
+                const HostBuffer unread =
+                    *HostTensor::allocate_for_overwrite(spec).buffer().get_shard(distributed::MeshCoordinate(0, 0));
+                return Tensor(host_tensor_from_buffer_with_topology(
+                                  mapped.host_tensor().buffer().transform([&](const HostBuffer&) { return unread; }),
+                                  spec,
+                                  mapped.tensor_topology()))
+                    .to_device(device, spec.memory_config(), cq_id);
+            }
             return ttnn::distributed::create_distributed_tensor(
                 host_buffer.view_as<T>(),
                 tensor_shape,
@@ -327,6 +353,9 @@ Tensor create_tt_tensor_from_host_data(
             return Tensor::from_borrowed_data(host_buffer.view_as<T>(), tensor_shape, host_buffer.pin(), optional_tile);
         }
 
+        if (dry_run) {
+            return Tensor(HostTensor::allocate_for_overwrite(TensorSpec(tensor_shape, dst_tensor_layout)));
+        }
         return Tensor::from_span(
             ttsl::make_const_span(host_buffer.view_as<T>()),
             tt::tt_metal::TensorSpec(tensor_shape, dst_tensor_layout),

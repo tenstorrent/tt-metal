@@ -101,6 +101,9 @@ jobs:
         LOGURU_LEVEL: INFO
         TT_LOGGER_LEVEL: warn
         PYTHONPATH: /work
+        # A leg that sets mock_warm: true warms the kernel cache on a mock of this board before its tests run
+        # (tests/plugins/mock_warm_driver.py). The warm's limit is a third of the leg's timeout.
+        PYTEST_ADDOPTS: ${{ matrix.test-group.mock_warm == true && format('-p tests.plugins.mock_warm_driver --mock-warm-job-timeout={0}', matrix.test-group.timeout) || '' }}
       volumes:
         - ${{ github.workspace }}/docker-job:/work
         - /dev/hugepages-1G:/dev/hugepages-1G

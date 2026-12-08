@@ -24,12 +24,16 @@
   skus:
     wh_n150_civ2:
       timeout: 150
+      mock_warm: true
     wh_n300_civ2:
       timeout: 150
+      mock_warm: true
     bh_p100:
       timeout: 150
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 150
+      mock_warm: true
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: ttnn
   budget_type: unit
@@ -42,8 +46,10 @@
   skus:
     wh_n300_civ2:
       timeout: 50
+      mock_warm: true
     bh_p100:
       timeout: 50
+      mock_warm: true
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
@@ -54,8 +60,10 @@
   skus:
     wh_n300_civ2:
       timeout: 65
+      mock_warm: true
     bh_p100:
       timeout: 65
+      mock_warm: true
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
@@ -68,8 +76,10 @@
   skus:
     wh_n300_civ2:
       timeout: 45
+      mock_warm: true
     bh_p100:
       timeout: 45
+      mock_warm: true
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
@@ -95,8 +105,10 @@
   skus:
     wh_n150_civ2:
       timeout: 65
+      mock_warm: true
     wh_n300_civ2:
       timeout: 65
+      mock_warm: true
   owner_id: U080FKG7KEU # Utku Aydonat
   team: ttnn
   budget_type: unit
@@ -108,8 +120,10 @@
   skus:
     bh_p100:
       timeout: 60
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 60
+      mock_warm: true
   owner_id: U080FKG7KEU # Utku Aydonat
   team: ttnn
   budget_type: unit
@@ -127,6 +141,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 3
+      mock_warm: true
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: ttnn
   budget_type: unit
@@ -171,6 +186,7 @@
   skus:
     bh_quietbox_2:
       timeout: 10
+      mock_warm: true
   owner_id: UT1JL93D5 # Kyle Mabee
   team: models
   budget_type: e2e
@@ -183,6 +199,7 @@
       timeout: 90
     wh_n300_civ2:
       timeout: 90
+      mock_warm: true
     bh_p100:
       timeout: 90
     bh_p150b_civ2:
@@ -207,12 +224,16 @@
   skus:
     wh_n150_civ2:
       timeout: 20
+      mock_warm: true
     wh_n300_civ2:
       timeout: 20
+      mock_warm: true
     bh_p100:
       timeout: 20
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 20
+      mock_warm: true
   owner_id: U08ADLJ4PLP # Aleksandar Stancov
   team: ttnn
   budget_type: unit
@@ -223,10 +244,13 @@
   skus:
     wh_n150_civ2:
       timeout: 75
+      mock_warm: true
     wh_n300_civ2:
       timeout: 75
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 75
+      mock_warm: true
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
@@ -237,10 +261,13 @@
   skus:
     wh_n150_civ2:
       timeout: 45
+      mock_warm: true
     wh_n300_civ2:
       timeout: 45
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 45
+      mock_warm: true
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
@@ -265,10 +292,13 @@
   skus:
     wh_n150_civ2:
       timeout: 55
+      mock_warm: true
     wh_n300_civ2:
       timeout: 55
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 55
+      mock_warm: true
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
@@ -279,10 +309,13 @@
   skus:
     wh_n150_civ2:
       timeout: 30
+      mock_warm: true
     wh_n300_civ2:
       timeout: 30
+      mock_warm: true
     bh_p100:
       timeout: 30
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 30
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
@@ -295,8 +328,10 @@
   skus:
     wh_n300_civ2:
       timeout: 45
+      mock_warm: true
     bh_p100:
       timeout: 45
+      mock_warm: true
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
@@ -307,12 +342,16 @@
   skus:
     wh_n150_civ2:
       timeout: 15
+      mock_warm: true
     wh_n300_civ2:
       timeout: 15
+      mock_warm: true
     bh_p100:
       timeout: 15
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 15
+      mock_warm: true
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
@@ -329,10 +368,13 @@
   skus:
     wh_n150_civ2:
       timeout: 90
+      mock_warm: true
     wh_n300_civ2:
       timeout: 90
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 90
+      mock_warm: true
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: ttnn
   budget_type: unit
@@ -362,12 +404,16 @@
   skus:
     wh_n150_civ2:
       timeout: 50
+      mock_warm: true
     wh_n300_civ2:
       timeout: 40
+      mock_warm: true
     bh_p100:
       timeout: 40
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 40
+      mock_warm: true
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
@@ -393,12 +439,16 @@
   skus:
     wh_n150_civ2:
       timeout: 120
+      mock_warm: true
     wh_n300_civ2:
       timeout: 95
+      mock_warm: true
     bh_p100:
       timeout: 70
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 100
+      mock_warm: true
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
@@ -414,6 +464,7 @@
   skus:
     wh_n300_civ2:
       timeout: 10
+      mock_warm: true
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
@@ -437,12 +488,16 @@
   skus:
     wh_n150_civ2:
       timeout: 5
+      mock_warm: true
     wh_n300_civ2:
       timeout: 5
+      mock_warm: true
     bh_p100:
       timeout: 5
+      mock_warm: true
     bh_p150b_civ2:
       timeout: 5
+      mock_warm: true
   owner_id: U09BX3N0N95 # Mateusz Nowak
   team: ttnn
   budget_type: unit
@@ -507,12 +562,16 @@
   skus:
     wh_n150_civ2:
       timeout: 20
+      mock_warm: true
     wh_n300_civ2:
       timeout: 20
+      mock_warm: true
     bh_p100:
       timeout: 20
+      mock_warm: true
     bh_p150b_civ2_viommu:
       timeout: 20
+      mock_warm: true
   owner_id: U09AWQGLN77 # Konstantinos Fragkiadakis
   team: ttnn
   budget_type: unit
@@ -529,6 +588,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
+      mock_warm: true
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: ttnn
   budget_type: unit
@@ -539,6 +599,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
+      mock_warm: true
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: ttnn
   budget_type: unit
@@ -549,6 +610,7 @@
   skus:
     wh_n300_civ2:
       timeout: 15
+      mock_warm: true
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: ttnn
   budget_type: unit
@@ -559,6 +621,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
+      mock_warm: true
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
@@ -569,6 +632,7 @@
   skus:
     wh_n300_civ2:
       timeout: 45
+      mock_warm: true
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
@@ -579,6 +643,7 @@
   skus:
     wh_n300_civ2:
       timeout: 45
+      mock_warm: true
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
@@ -589,6 +654,7 @@
   skus:
     wh_n300_civ2:
       timeout: 45
+      mock_warm: true
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit

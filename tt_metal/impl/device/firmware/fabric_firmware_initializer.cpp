@@ -21,7 +21,9 @@
 #include "impl/context/context_descriptor.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "llrt.hpp"
+#include "llrt/mock_board_snapshot.hpp"
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
@@ -395,6 +397,12 @@ void FabricFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& ini
     TT_FATAL(
         !init_done.contains(InitializerKey::Dispatch),
         "FabricFirmwareInitializer must be torn down after DispatchKernelInitializer");
+    if (descriptor_->is_mock_device() && tt::llrt::mock_board_snapshot::captured()) {
+        // A mock with a board snapshot (a cache warm for that board) ends in the state the board's teardown leaves, so
+        // that the next open sets fabric up again as on the board; the board's termination writes are device I/O.
+        reset_state(init_done);
+        return;
+    }
     if (descriptor_->is_mock_device() || skip_fabric_fw_for_emule(cluster_)) {
         log_info(tt::LogMetal, "Skipping fabric teardown for mock/emule devices");
         // Free any compiled fabric programs and the session, but leave devices_/initialized_ as they were.
@@ -559,6 +567,14 @@ std::unique_ptr<Program> FabricFirmwareInitializer::compile_fabric(
     if (!build) {
         // Compile failure mostly comes from Nebula (TG)
         log_trace(tt::LogMetal, "Did not build fabric on Device {}", dev->id());
+        return nullptr;
+    }
+    if (internal::dry_run::active(dev)) {
+        // A mock in a dry run, which only compiles fabric to warm the cache: the routers' builds are queued with the
+        // other programs' (tt-metalium/experimental/dry_run.hpp), and there is no program to configure.
+        build->builder->create_kernels();
+        build->program->impl().queue_builds(
+            dev, descriptor_->env_impl().get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());
         return nullptr;
     }
     auto fabric_program = tt::tt_fabric::compile_fabric_program(descriptor_->env_impl(), dev, std::move(*build));
