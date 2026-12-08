@@ -182,9 +182,128 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
     }
 };
 
-/** @brief op::Add on a float layout without bf16 rounding runs the raw TTI add by default; Sfpi stays selectable. */
+#ifndef DISABLE_SFPLOADMACRO
+
+/**
+ * @brief SrcS float ADD via SFPLOADMACRO: the in1 load schedules the SFPADD (MAD unit) and the SFPSTORE (store unit).
+ *
+ * A row pair costs two issue slots (SFPLOAD in0, SFPLOADMACRO in1) instead of four. in0 alternates between LREG0 and
+ * LREG1, one macro sequence and one captured SFPADD per LREG. The last row pair of a slice runs as plain instructions
+ * (SFPLOAD, SFPLOAD done, SFPADD, SFPSTORE done), so no macro carries a SrcS bank event: the read bank is released by
+ * the plain in1 load and the write bank by the plain store.
+ *
+ * @note Owns macro sequences 0-1 and captured instruction registers 4-6.
+ */
+template <sfpi::DataLayout LAYOUT>
+struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>
+    : SfpuSrcsOpBase<SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::LoadMacro>, 2 /*L1_INPUTS*/> {
+    using Layout = SrcsLayout<LAYOUT>;
+    static_assert(std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat>, "the macro add is the float add");
+    static constexpr int IN1_LREG_BASE = 4;
+    static_assert(Layout::ops <= IN1_LREG_BASE, "in1 loads rotate over LREG4-7");
+
+    static constexpr bool hw_clears_valids = true;
+    static constexpr bool split_release = true;
+
+    static constexpr std::uint32_t srcs_addr(const int slot) {
+        return ckernel::math::SFPU_SRCS_BASE_ADDR + static_cast<std::uint32_t>(slot) * ckernel::math::SFP_ROWS;
+    }
+
+    static void init_op() {
+        // The store format comes from MACRO_CTRL, not from the captured SFPSTORE.
+        TTI_SFPCONFIG(Layout::sfpmem, p_sfpconfig::MACRO_CTRL, 0x1);
+        TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: no instr may issue the cycle after SFPCONFIG
+
+        // Instr reg 4/5: STG <- LREG0/LREG1 * 1.0 + loaded in1 (VC and VD come from the SFPLOADMACRO)
+        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, 0);
+        TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR5, 0);
+
+        // Instr reg 6: ST[in1 address + STORE_OFFSET] <- STG; the done bit comes from the SFPLOADMACRO
+        constexpr std::uint32_t store_offset =
+            static_cast<std::uint32_t>((Layout::out - Layout::input(1)) * ckernel::math::SFP_ROWS);
+        TTI_SFPSTORE(p_sfpu::MACRO_CAPTURE_INSTR6, Layout::sfpmem, sfpi::SFPSTORE_ADDR_MODE_NOINC, 0, store_offset);
+
+        // Sequence s: MAD d=0 runs instr 4+s into STG, STORE d=2 runs instr 6 from STG; [STORE | ROUND] = 0xD600
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x4400);  // [MAD | SIMPLE]
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0xD600);
+        TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ0, 0x0);
+        TTI_SFPNOP(0, 0, 0);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x4500);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0xD600);
+        TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ1, 0x0);
+        TTI_SFPNOP(0, 0, 0);
+        TTI_SFPNOP(0, 0, 0);  // the issue-side store info of a new sequence lags SFPCONFIG by about 5 slots
+        TTI_SFPNOP(0, 0, 0);
+        TTI_SFPNOP(0, 0, 0);
+    }
+
+    static constexpr int LAST = Layout::ops - 1;
+    static constexpr int PLAIN_IN0_LREG = 2;
+
+    // Row pairs 0..N-2: in0[k] -> LREG k&1, then the in1[k] macro (done=0). Row pair N-1: plain loads, done on in1.
+    sfpi_inline static void load() {
+        [&]<std::size_t... K>(std::index_sequence<K...>) {
+            (([&] {
+                 constexpr int k = static_cast<int>(K);
+                 TTI_SFPLOAD(
+                     k & 1,
+                     Layout::sfpmem,
+                     sfpi::SFPLOAD_ADDR_MODE_NOINC,
+                     0 /*done*/,
+                     srcs_addr(Layout::input(0) + k));
+                 TTI_SFPLOADMACRO(
+                     k & 1 /*seq_id*/,
+                     k & 3 /*lreg_ind_lo*/,
+                     Layout::sfpmem,
+                     sfpi::SFPLOAD_ADDR_MODE_NOINC,
+                     0 /*done*/,
+                     srcs_addr(Layout::input(1) + k) >> 1,
+                     1 /*lreg_ind_hi: loaded in1 in LREG4-7*/);
+             }()),
+             ...);
+        }(std::make_index_sequence<LAST>{});
+        TTI_SFPLOAD(
+            PLAIN_IN0_LREG,
+            Layout::sfpmem,
+            sfpi::SFPLOAD_ADDR_MODE_NOINC,
+            0 /*done*/,
+            srcs_addr(Layout::input(0) + LAST));
+        TTI_SFPLOAD(
+            IN1_LREG_BASE + (LAST & 3),
+            Layout::sfpmem,
+            sfpi::SFPLOAD_ADDR_MODE_NOINC,
+            1 /*done: read bank*/,
+            srcs_addr(Layout::input(1) + LAST));
+    }
+
+    // The scheduled stores land by themselves; the last row pair is added and stored here (done: write bank).
+    sfpi_inline static void op_store() {
+        TTI_SFPADD(PLAIN_IN0_LREG, p_sfpu::LCONST_1, IN1_LREG_BASE + (LAST & 3), PLAIN_IN0_LREG, 0 /*instr_mod1*/);
+        TTI_SFPSTORE(
+            PLAIN_IN0_LREG,
+            Layout::sfpmem,
+            sfpi::SFPSTORE_ADDR_MODE_NOINC,
+            1 /*done: write bank*/,
+            srcs_addr(Layout::out + LAST));
+    }
+};
+
+#endif
+
+// Requesting LoadMacro needs a float layout without bf16 rounding. Declared outside the guard so a request still
+// compiles to Sfpi under DISABLE_SFPLOADMACRO.
+template <>
+inline constexpr bool srcs_has_loadmacro<AddFloatMath<false>> = true;
+
+/** @brief op::Add on a float layout without bf16 rounding runs the SFPLOADMACRO add by default (the raw TTI add under
+ *         DISABLE_SFPLOADMACRO); Sfpi stays selectable. */
+#ifdef DISABLE_SFPLOADMACRO
 template <>
 inline constexpr SfpuImpl srcs_default_impl<AddFloatMath<false>> = SfpuImpl::Tti;
+#else
+template <>
+inline constexpr SfpuImpl srcs_default_impl<AddFloatMath<false>> = SfpuImpl::LoadMacro;
+#endif
 
 /**
  * @brief Math of op::Add on Dest and SrcS: float layouts add floats, I32 adds two's-complement Int32, SM32
