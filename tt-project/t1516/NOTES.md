@@ -68,3 +68,14 @@ Step 2 in one locked ssh call, then write the guard.
 2. Cluster: sync toolkit, refused submit proof, sbatch --test-only -p bh_wan_machines, rm the two .ok/.fit,
    ledger entries, close #8179/#8078 as fits.
 3. Quad note. 4. probe-idle.sh, result.json (waiting on the idle-node probe).
+
+## Run 5636 after the 5th compaction (09:46 EST)
+- Coordinator update 09:43 EST: the charter line was NOT changed; the rule is the coordinator's own decision
+  (only bh_wan_machines, nodes sinfo lists for it, checked against the eight b-row names). Hand-off must say
+  for each record whose words it is (user's own or a relayer's) and the a-hosts' partition (bh_rev_c_sp4_A2A9).
+  All step-1 records are relayed by chat agents; only Quad msg 11662 and the 1200 ban are quoted as the user's words.
+- DONE: remote/fh-lib.sh rewritten (FH_OURS, fh_wan_nodes, fh_guard rc 75, lists emptied, fh_part constant).
+- TODO in order: fh-submit.sh (GUARD=0, --guard, guard block after options replacing the bh_sc36_2 line,
+  usable() check, check before sbatch), fh-move.sh (guard before scontrol update), submit.sh (--part / named
+  node refused rc 75 before ssh; remote --guard after toolkit sync), fasth3-score-exabox + score-nodes.txt,
+  EXABOX.md, test_guard_part.sh, test_fh_yield.py stub (sinfo -p branch). Then tests, tp-commit, cluster part.

@@ -1,71 +1,64 @@
 # fh-lib.sh: shared settings of FastH3's exabox toolkit (sourced; lives in /data/smarton/fasth3/bin).
 # Everything of ours on exabox is under $F. Slurm commands here print a "topology" banner: filter it.
 F=${FH_ROOT:-/data/smarton/fasth3}            # FH_ROOT: only for harness/bin/tests/test_fh_yield.py
-FH_PART=bh_wan_machines                      # the user's partition; others only through FH_FALLBACK, never bh_sc36_2
-# our nodes (EXABOX.md node table), at most FH_MAX_JOBS (4) at a time: the two original ones, then the staged ones
-# (charter Resources, 05:04 PST 11-27), added one at a time. A staged node is part of "auto" only once
-# $F/nodes/<node>.ok exists: first the seconds-long pre-check without device use (jobs/node-check.sh, a job named
-# stage-check*) writes $F/nodes/<node>.fit when the node has free hugepages, then t800's stage job writes .ok
-# after it ended rc 0 there with the node still healthy. A node that fails either stays out until a later
-# pre-check passes: bh-glx-120-a09u02 had no free hugepages at 04:59 PST 11-27 (jobs 240694, 240759, 240766).
+FH_PART=bh_wan_machines                      # the user's partition: the only one FastH3 submits to (fh_guard below)
+# FastH3 uses exabox only through bh_wan_machines (coordinator decision 06:18 PST 12-08, task #1516, after jobs 263449
+# and 263726 of task #1451 ran on bh-glx-110-a09u20 in bh_110a_sc16; the user's rule, ttproject message 5742 of
+# 2026-12-07: "Exabox: only our DiT nodes, never other partitions or other teams' idle nodes."). The fallback, staged
+# and scoring nodes of other partitions that this file listed from 11-26 to 12-07 are withdrawn; no row from them counts.
+# FH_OURS: the only nodes FastH3 may use: the eight b-row nodes of bh_wan_machines. The a-hosts
+# bh-glx-120-a0{6,7,8,9}u{02,08} are in bh_rev_c_sp4_A2A9 since 12-08 (all drained): only the coordinator adds them here.
+FH_OURS="bh-glx-120-b02u02 bh-glx-120-b02u08 bh-glx-120-b03u02 bh-glx-120-b03u08 bh-glx-120-b04u02 bh-glx-120-b04u08 bh-glx-120-b05u02 bh-glx-120-b05u08"
+# the partition's node list as sinfo gives it now (fh-submit.sh reads it once into FH_WAN_LIST)
+fh_wan_nodes() { fh_slurm sinfo -h -p $FH_PART -N -o %N | sort -u; }
+# fh_guard <partition> [<node>]: one line and return 75 unless the partition is bh_wan_machines and the node, if one
+# is given, is one of FH_OURS and in that partition's sinfo node list. fh-submit.sh calls it before every sbatch,
+# fh-move.sh before every `scontrol update`; the local submit.sh and fasth3-score-exabox refuse the same before any ssh.
+fh_guard() {
+  [ "$1" = "$FH_PART" ] || { echo "[fh-guard] refused: partition $1: FastH3 uses exabox only through $FH_PART (task #1516)"; return 75; }
+  [ -n "${2:-}" ] || return 0
+  case " $FH_OURS " in *" $2 "*) ;; *) echo "[fh-guard] refused: node $2 is not one of FastH3's nodes of $FH_PART ($FH_OURS) (task #1516)"; return 75;; esac
+  local l=${FH_WAN_LIST:-}; [ -n "$l" ] || l=$(fh_wan_nodes)
+  [ -n "$l" ] || { echo "[fh-guard] refused: sinfo gave no node list for $FH_PART, so node $2 cannot be checked"; return 75; }
+  grep -qx "$2" <<<"$l" || { echo "[fh-guard] refused: node $2 is not in partition $FH_PART now (sinfo lists: $(paste -sd' ' <<<"$l"))"; return 75; }
+}
+# our nodes (EXABOX.md node table), at most FH_MAX_JOBS (4) at a time. FH_NODES are part of "auto" as they are (none
+# now: bh-glx-120-a07u08 and bh-glx-120-a07u02 left the partition); a staged node (FH_STAGED) is part of "auto" only
+# once $F/nodes/<node>.ok exists: first the seconds-long pre-check without device use (jobs/node-check.sh, a job named
+# stage-check*) writes $F/nodes/<node>.fit when every chip reads and the host memory is fine, then a stage job writes
+# .ok after it ended rc 0 there with the node still healthy (charter Resources: a node is added one at a time). A node
+# that fails either stays out until a later pre-check passes.
 # Take a node out again (it drained, or a job hung on it): rm $F/nodes/<node>.ok
-FH_NODES="bh-glx-120-a07u08 bh-glx-120-a07u02"
-# bh-glx-120-b05u08 and bh-glx-120-b04u08 (bh_wan_machines, idle at 09:42 PST 11-27): listed by task #849, each used
-# only once tt-project/t849/stage.sh cleared it (.ok), like the others.
-# 09:49 PST: both had no free hugepages (jobs 241723, 241727: HugePages_Total 1412, Free 0, two hours after a
-# reboot; bh-glx-120-a06u08 has 4236 with 2824 free), so they stay out until a later pre-check passes.
-# Staged nodes of other partitions come last (charter: the user's bh_wan_machines nodes first, then Blackhole
-# galaxies in other partitions, never bh_sc36_2); FH_STAGED_PART names the partition of each, "node:partition".
-# 09:56 PST: bh-glx-110-a08u14 and bh-glx-110-c04u02 failed the pre-check the same way (jobs 241746, 241747). 1412
-# hugepages with none free is what the cluster sets up on a node; only root changes it. All four stay out.
-# 16:30 PST 11-27, task #878: the idle Blackhole galaxy nodes of other partitions that #849 did not test are listed
-# below (bh_110a_sc16, bh_sc36_6, bh_sc5_B2B9_D12, bh_sc36_5; never bh_sc36_2), so that tt-project/t878/stage.sh can run
-# the pre-check on each, one at a time. Listing changes no job: a staged node takes the pre-check only, then its stage
-# job once the pre-check passed (.fit), and everything else only once cleared (.ok). bh-glx-110-a09u08 is also a
-# fallback node (below): it now takes our jobs only once cleared, like every node beyond the first two.
-# 18:25 PST 11-27, task #878: five more nodes idle now and not tested before (bh-glx-120-b05u02 is in bh_wan_machines).
-# 13:45 PST 12-07, task #1451: bh-glx-110-a09u20 (bh_110a_sc16, also a fallback node below) is staged like
-# bh-glx-110-a09u08: no job of ours ran on it before, so it takes a stage job once its pre-check passed and
-# everything else once cleared (charter: a node beyond the first two is added one at a time).
-FH_STAGED="bh-glx-120-a09u08 bh-glx-120-a06u08 bh-glx-120-a09u02 bh-glx-120-b05u08 bh-glx-120-b04u08 bh-glx-110-a08u14 bh-glx-110-c04u02 bh-glx-110-a09u08 bh-glx-110-a08u20 bh-glx-110-a07u08 bh-glx-110-a02u14 bh-glx-120-b09u08 bh-glx-110-c02u08 bh-glx-110-c03u02 bh-glx-110-c03u08 bh-glx-110-c02u02 bh-glx-110-c04u08 bh-glx-110-c05u02 bh-glx-110-c05u08 bh-glx-110-c07u02 bh-glx-110-c09u08 bh-glx-110-c01u20 bh-glx-110-c07u08 bh-glx-110-c07u14 bh-glx-110-c07u20 bh-glx-120-b05u02 bh-glx-120-b09u02 bh-glx-110-c01u08 bh-glx-110-c09u20 bh-glx-110-c10u20 bh-glx-110-a09u20"
-FH_STAGED_PART="bh-glx-110-a08u14:bh_110a_sc16 bh-glx-110-c04u02:bh_sc36_5 bh-glx-110-a09u08:bh_110a_sc16 bh-glx-110-a08u20:bh_110a_sc16 bh-glx-110-a07u08:bh_110a_sc16 bh-glx-110-a02u14:bh_sc36_6 bh-glx-120-b09u08:bh_sc5_B2B9_D12 bh-glx-110-c02u08:bh_sc36_5 bh-glx-110-c03u02:bh_sc36_5 bh-glx-110-c03u08:bh_sc36_5 bh-glx-110-c02u02:bh_sc36_5 bh-glx-110-c04u08:bh_sc36_5 bh-glx-110-c05u02:bh_sc36_5 bh-glx-110-c05u08:bh_sc36_5 bh-glx-110-c07u02:bh_sc36_5 bh-glx-110-c09u08:bh_sc36_5 bh-glx-110-c01u20:bh_sc36_5 bh-glx-110-c07u08:bh_sc36_5 bh-glx-110-c07u14:bh_sc36_5 bh-glx-110-c07u20:bh_sc36_5 bh-glx-120-b09u02:bh_sc5_B2B9_D12 bh-glx-110-c01u08:bh_sc36_5 bh-glx-110-c09u20:bh_sc36_5 bh-glx-110-c10u20:bh_sc36_5 bh-glx-110-a09u20:bh_110a_sc16"
+# 12-07 evening, task #1451: the pre-checks on bh-glx-120-b05u08 (job 263043) and bh-glx-120-b04u08 (job 263087) each
+# found 8 of 33 chips reading 0xffffffff, so neither has a .fit.
+FH_NODES=""
+FH_STAGED="$FH_OURS"
+FH_STAGED_PART=""                            # was: the partition of each staged node of another partition; none now
 # keep-off nodes that the pre-check alone (a job named stage-check*: seconds, no device use) may still run on, so
 # that "out until a later pre-check passes" can be tested: fh-job.sbatch counts the chips that read all ones at the
 # start of every job. A pass changes nothing by itself: the node leaves FH_KEEP_OFF by an edit here.
-FH_RECHECK="bh-glx-120-a07u08"
+FH_RECHECK=""
 # nodes that take our CPU-only jobs (scoring: --mode cpu) and no device or build job of ours: a keep-off node whose
-# host is fine (coordinator, 10:05 PST 11-27: scoring may run on bh-glx-120-a07u08 while Slurm shows it idle and
-# not drained or reserved; job 241787 loaded the scoring environment there at 10:35 PST). A cpu job takes such a
-# node first when it is idle or runs a job of ours, so it does not queue behind our device jobs; it counts in
-# FH_MAX_JOBS, not in FH_SCORE_NODES. Off again: empty this list, sync, and `submit.sh move` what still pends there.
-FH_CPU_ONLY="bh-glx-120-a07u08"
+# host is fine. A cpu job takes such a node first when it is idle or runs a job of ours, so it does not queue behind
+# our device jobs; it counts in FH_MAX_JOBS, not in FH_SCORE_NODES. None now (it was bh-glx-120-a07u08, which left
+# the partition). Only a node of FH_OURS may be listed.
+FH_CPU_ONLY=""
 fh_cpu_only() { case " $FH_CPU_ONLY " in *" $1 "*) return 0;; esac; return 1; }
-# staged nodes cleared for our CPU-only scoring jobs only (coordinator, 03:30 PST 11-29, task #1016): a scoring job
-# opens no device and uses no hugepages, so such a node takes --mode cpu jobs once a seconds-long CPU-only pre-check
-# of ours (a job named stage-check*: the scoring environment loads from $F, CPUs, memory) ended clean on it with the
-# node healthy after. Device and build jobs still need its stage job's nodes/<node>.ok (free hugepages). Unlike an
-# FH_CPU_ONLY node it counts in FH_SCORE_NODES, and every other refusal holds (keep-off, held, drained, fabric
-# health). Each node here has a line in harness/bin/fasth3-score-nodes.txt. Off again: take it off this list, sync.
-# 11-29 03:40-03:42 PST, task #1016: pre-check jobs 244050, 244051, 244052 (tt-project/t1016/precheck.sh) ended rc 0, each
-# node idle after. Left out: bh-glx-120-a09u02 (its last fabric health check 243736 failed).
-FH_SCORE_OK="bh-glx-120-a09u08 bh-glx-110-a08u14 bh-glx-110-a02u14"
+# staged nodes cleared for our CPU-only scoring jobs only (coordinator, 03:30 PST 11-29, task #1016): such a node
+# takes --mode cpu jobs once a seconds-long CPU-only pre-check of ours ended clean on it with the node healthy after.
+# Device and build jobs still need its stage job's nodes/<node>.ok. Unlike an FH_CPU_ONLY node it counts in
+# FH_SCORE_NODES, and every other refusal holds (keep-off, held, drained, fabric health). Each node here has a line
+# in harness/bin/fasth3-score-nodes.txt. None now: all three were nodes of other partitions. Only a node of FH_OURS
+# may be listed.
+FH_SCORE_OK=""
 fh_score_ok() { case " $FH_SCORE_OK " in *" $1 "*) return 0;; esac; return 1; }
-# spare: taken like a fallback node, only as our first or second node (none now: bh-glx-120-a06u08 is staged)
+# spare, fallback and named nodes: none. They were nodes of other partitions ("node:partition"), which FastH3 no
+# longer uses; the names stay so that fh-submit.sh and fh-move.sh read empty lists.
 FH_SPARE=""
-# fallback candidates in other partitions, "node:partition", after the nodes above; one that is not staged is
-# taken as our first, second or third node (the third by the coordinator's decision of 13:25 PST 12-07, task
-# #1451; the spare stays first or second; the limit of FH_MAX_JOBS nodes stays) (bh_wan_machines first; user msg #1027: no idle-time condition, an idle candidate is
-# taken first, else the job queues on the least busy one).
-# bh_110a_quad9: last cluster health check 32/32 PASS (11-07/08); bh_110a_sc16: health check PASS 32/32 at
-# 22:30 PST 11-26. Not bh-glx-110-a01u14 (bh_sc36_6): another user's bring-up jobs run on it every few hours.
-# Not bh-glx-110-a06u08 (bh_sc36_6) since 23:42 PST 11-26: our job 239948 hung in the weight upload and was
-# killed by its time limit; chip 18 then failed to start (job 239960: "failed to initialize FW! Try resetting
-# the board"). It needs a board reset, which only the cluster's admins do. Never bh_sc36_2.
-FH_FALLBACK="bh-glx-110-a10u02:bh_110a_quad9 bh-glx-110-a10u08:bh_110a_quad9 bh-glx-110-a10u14:bh_110a_quad9 bh-glx-110-a10u20:bh_110a_quad9 bh-glx-110-a09u08:bh_110a_sc16 bh-glx-110-a09u20:bh_110a_sc16"
-# fh_part <node> [<default>]: the partition a node is taken through
-# never picked by "auto"; may be named with --node, "node:partition" (our repair job: jobs/repair-node.sh)
-FH_NAMED="bh-glx-110-a06u08:bh_sc36_6"
-fh_part() { local e; for e in $FH_FALLBACK $FH_NAMED $FH_STAGED_PART; do [ "${e%%:*}" != "$1" ] || { echo "${e#*:}"; return; }; done; echo "${2:-$FH_PART}"; }
+FH_FALLBACK=""
+FH_NAMED=""
+# fh_part <node>: the partition a node is taken through: always bh_wan_machines
+fh_part() { echo $FH_PART; }
 fh_cands() {  # what "auto" means
   echo $FH_NODES; local e; for e in $FH_STAGED; do [ ! -e $F/nodes/$e.ok ] || echo $e; done
   echo $FH_SPARE; for e in $FH_FALLBACK; do echo "${e%%:*}"; done
