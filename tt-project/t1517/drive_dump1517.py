@@ -136,6 +136,45 @@ if HIFI1517["on"]:
         return _cfg1517(*a, **kw)
 
     ttnn.init_device_compute_kernel_config = _cfg_hifi1517
+# Job 3, T1517_REF_PROMPT=<npz with rows and tags>: the request's prompt rows are the float32 reference's (the text state
+# of task 1446), put on the device the way the tree uploads a reused prompt encode (pipeline_minimax_h3.py:1965). The
+# device encode still runs and its rows past the reference's length (the pad rows) are kept, so only the prompt rows
+# differ from job 141.
+REFP1517 = {"path": os.environ.get("T1517_REF_PROMPT", ""), "log": []}
+if REFP1517["path"]:
+    import torch as _torch1517
+    from models.tt_dit.utils.tensor import bf16_tensor as _bf16_1517
+
+    _enc1517 = pm.MiniMaxH3Pipeline._encode_request_prompt
+
+    def _enc_ref1517(self, *a, **kw):
+        emb, tags = _enc1517(self, *a, **kw)
+        ref = np.load(REFP1517["path"])
+        rows, rtags = _torch1517.from_numpy(ref["rows"]).float(), ref["tags"].reshape(-1)
+        host = _to_torch1517(emb).float().contiguous().clone()
+        flat, n = host.view(-1, host.shape[-1]), rows.shape[0]
+        dtags = tags.reshape(-1).cpu().numpy()
+        if flat.shape[0] < n or flat.shape[1] != rows.shape[1] or dtags.shape[0] < n or not (dtags[:n] == rtags).all():
+            raise RuntimeError(
+                f"T1517 ref-prompt: the device encode {tuple(host.shape)} with {dtags.shape[0]} tags does not fit the "
+                f"reference's {tuple(rows.shape)} rows and tags"
+            )
+        rel = float((flat[:n] - rows).norm() / rows.norm())
+        flat[:n] = rows
+        new = _bf16_1517(host, device=self.mesh_device)
+        back = _to_torch1517(new).float().reshape(-1, host.shape[-1])
+        rel_back = float((back[:n] - rows).norm() / rows.norm())
+        line = (
+            f"T1517 ref-prompt on: {n} of {flat.shape[0]} rows replaced by the reference's; the device's rows were "
+            f"rel {rel:.4f} off; shape {list(new.shape)} against {list(emb.shape)}; read back rel {rel_back:.5f}"
+        )
+        REFP1517["log"].append(line)
+        logger.info(line)
+        if list(new.shape) != list(emb.shape) or rel_back > 0.01:
+            raise RuntimeError("T1517 ref-prompt: the uploaded rows do not read back as the reference's")
+        return new, tags
+
+    pm.MiniMaxH3Pipeline._encode_request_prompt = _enc_ref1517
 # --- end of task 1517's change, but for the two lines around the pipeline call in _render ---
 
 ROOT = Path(os.environ["T1205_ROOT"])
@@ -357,6 +396,7 @@ def _render(pipeline, c, req, image, first, last):
         logger.warning(f"T1517 dump errors: {DUMP['errors']}")
     logger.info(f"T1517 {name}: {DUMP['i']} forwards seen by the dump hook")
     logger.info(f"T1517 hifi4-all {HIFI1517['on']}: {sum(HIFI1517['sites'].values())} configs set: {json.dumps(HIFI1517['sites'])}")
+    logger.info(f"T1517 ref-prompt {bool(REFP1517['path'])}: {len(REFP1517['log'])} encodes replaced")
     call_s = time.perf_counter() - t
     video = out.video
     video = video.result() if hasattr(video, "result") else video

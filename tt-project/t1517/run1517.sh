@@ -52,6 +52,8 @@ flashs*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 ;;
 esac
 # job 2 of task 1517: a label with h4all sets the driver's HiFi4 switch for every transformer compute config
 case $LABEL in *h4all*) export T1517_HIFI4_ALL=1 ;; *) unset T1517_HIFI4_ALL ;; esac
+# job 3 of task 1517: a label with refp gives the driver the float32 reference's prompt rows in place of the device encode's
+case $LABEL in *refp*) export T1517_REF_PROMPT=$R17/in/ref-prompt-s42.npz; [ -s $T1517_REF_PROMPT ] || { echo "T1205_INPUT missing $T1517_REF_PROMPT"; exit 3; } ;; *) unset T1517_REF_PROMPT ;; esac
 unset T1205_FIRST; case $LABEL in flashs*) NAME=flashS ;; *) NAME=flashO ;; esac  # the clips' name prefix
 DRIVER=$P/t1517/drive_dump1517.py
 export T1205_ADAPTER=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
