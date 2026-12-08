@@ -143,3 +143,13 @@ Run 5655 (12-08, from 10:00 EST): read and judged; steps 1-6 of the earlier "Nex
   clip, motion_smoothness of the two two-pass arms); log and rc in state/runs/5655/score1508.{log,rc}; rows with
   `python3 tt-project/t1508/vbtable1508.py`; logs in round2/vb/. No exabox, no blx04 scoring.
 - Left: nothing but reading the VBench rows if the list had not ended at the hand-off.
+
+### Run 5655, 10:25 EST 12-08: hand-off state
+- Note to sulphur sent 10:21 EST (queued, files as 95807c1c5d0dbb95; text in note-sulphur-L3-ears.txt): ghost rabbit ears in L3,
+  the stream candidate of note d26b61c5e5d44065. It calls no arm ready.
+- handoff1508.py builds the hand-off: `vb` prints the VBench block, `proposal` appends the VBENCH section to
+  round2/PROPOSAL.txt (once), `result` writes $TTP_RUN_DIR/result.json. A first result.json (status done, VBench
+  'still scoring') is on disk in run 5655.
+- Scoring list (score1508, Beanfield route, 19 rows) started 10:14 EST; no VB line yet at 10:24 EST.
+- Exact next step: when round2/vb/*.log hold VB lines, `handoff1508.py proposal`, then `handoff1508.py result`;
+  post `ttp obligation receipt o408` and `o423` with PROPOSAL.txt's path; `tp-commit --check`.
