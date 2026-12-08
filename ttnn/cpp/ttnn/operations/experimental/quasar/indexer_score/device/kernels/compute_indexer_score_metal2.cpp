@@ -470,9 +470,11 @@ void kernel_main() {
 
     matmul_block_init(
         cb_q, cb_k, 1 /*transpose k*/, 1 /*ct_dim*/, heads_per_dest_pass /*rt_dim*/, head_dim_tiles /*kt_dim*/);
-    DataflowBuffer(cb_mask).wait_front(num_mask_tiles);  // never popped
+    // Mask tiles and the 1.0 reduce-MAX scaler stay resident for the whole kernel; popped after the group loop.
+    DataflowBuffer mask(cb_mask);
+    mask.wait_front(num_mask_tiles);
     if constexpr (block_pool) {
-        DataflowBuffer(cb_scaler).wait_front(1);  // 1.0 reduce-MAX scaler, reused, never popped
+        DataflowBuffer(cb_scaler).wait_front(1);
     }
 
     DataflowBuffer k(cb_k);
@@ -639,5 +641,10 @@ void kernel_main() {
         if constexpr (!stream_heads) {
             q.pop_front(q_group_tiles);
         }
+    }
+    // A Quasar DFB must be drained before the kernel exits.
+    mask.pop_front(num_mask_tiles);
+    if constexpr (block_pool) {
+        DataflowBuffer(cb_scaler).pop_front(1);
     }
 }
