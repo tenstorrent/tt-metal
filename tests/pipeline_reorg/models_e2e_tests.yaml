@@ -1633,8 +1633,19 @@
   cmd: |
     unset HF_HUB_OFFLINE
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
-    pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
-      -k "resolution_480p and t2v" || exit $?
+    # VBench quality gate on Blackhole: the perf test renders the gate clips into a bundle (about 26 min
+    # for 4 seeds at 480p), then the device scores them once the test has released it. The device
+    # scorer is validated on Blackhole only, so other SKUs keep running the perf test without the gate.
+    VBENCH_BUNDLE=/tmp/wan_vbench_t2v
+    if python3 -c 'import sys, ttnn; sys.exit("blackhole" not in ttnn.get_arch_name())'; then
+      RUN_VBENCH=1 VBENCH_EXPORT_DIR="${VBENCH_BUNDLE}" pytest --timeout 5400 \
+        models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "resolution_480p and t2v" || exit $?
+      python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "${VBENCH_BUNDLE}" \
+        --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}' || exit $?
+    else
+      pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
+        -k "resolution_480p and t2v" || exit $?
+    fi
     pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py \
       -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))" || exit $?
     pytest --timeout 1700 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \

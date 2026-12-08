@@ -50,6 +50,19 @@ METRIC_MODELS = {
 # test_pipeline_wan.py's CLIP check: mean over this many evenly spaced frames.
 CLIP_SCORE_FRAMES = 8
 
+# How far a ``tt`` score may sit from the CPU reference on one clip: VBench's own scoring
+# (models.tt_dit.utils.vbench.score_vbench) for the VBench metrics, the ``cpu`` backend for the CLIP
+# score. Each leaves margin above the largest difference measured on the Wan2.2 reference clips at
+# bf16. dynamic_degree is a yes/no answer, so it must match exactly.
+SCORE_TOLERANCE = {
+    "subject_consistency": 0.003,
+    "background_consistency": 0.004,
+    "motion_smoothness": 0.002,
+    "dynamic_degree": 0.0,
+    "imaging_quality": 0.002,
+    CLIP_SCORE: 0.25,
+}
+
 
 def _submodules(dimension):
     from vbench.utils import init_submodules
@@ -328,6 +341,13 @@ def get_scorer(backend="cpu"):
         else:
             raise ValueError(f"Unknown VBench backend {backend!r}")
     return _SCORERS[backend]
+
+
+def close_scorer(backend):
+    """Drop a backend's scorer and release what its models hold (for ``tt``, the mesh)."""
+    scorer = _SCORERS.pop(backend, None)
+    if scorer is not None and hasattr(scorer.models, "close"):
+        scorer.models.close()
 
 
 def score_clip(video_path, *, prompt=None, dimensions, backend="cpu"):

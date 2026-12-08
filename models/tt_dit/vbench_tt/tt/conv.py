@@ -10,6 +10,10 @@ host. Weights are bf16 with fp32 accumulation; the prepared device weights are c
 
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -137,6 +141,33 @@ SLICE_CANDIDATES = (2, 4, 8, 16, 32, 64, 128, 256)
 CALIBRATE_MIN_ELEMENTS = 32 << 20
 
 
+@contextmanager
+def _output_dropped_on_error():
+    """Hold back this process's stdout and stderr (file descriptors 1 and 2) for the block.
+
+    Unlike redirecting ``sys.stdout``, this also catches what the C++ runtime prints. If the block
+    raises, its output is dropped; otherwise it is written to stderr afterwards.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = os.dup(1), os.dup(2)
+    with tempfile.TemporaryFile() as captured:
+        try:
+            os.dup2(captured.fileno(), 1)
+            os.dup2(captured.fileno(), 2)
+            yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for fd in saved:
+                os.close(fd)
+        captured.seek(0)
+        sys.stderr.buffer.write(captured.read())
+        sys.stderr.flush()
+
+
 class Conv:
     """One nn.Conv2d (optionally with a BatchNorm folded in) on the mesh."""
 
@@ -231,8 +262,12 @@ class Conv:
                 if n > out_h:
                     break
                 cfg = ttnn.Op2DSliceConfig(slice_type=ttnn.Op2DDRAMSliceHeight, num_slices=n)
+                # A count that does not fit throws, and the runtime logs each throw as critical before
+                # Python sees it; that expected noise is dropped. If no count works, the fallback below
+                # runs with its output shown, so a real error still surfaces.
                 try:
-                    out = self._run(x, key, cfg, dtype)
+                    with _output_dropped_on_error():
+                        out = self._run(x, key, cfg, dtype)
                 except RuntimeError:
                     continue
                 self._slices[key] = cfg
