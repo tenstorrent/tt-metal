@@ -24,6 +24,7 @@
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/reflection.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -65,7 +66,7 @@ void visit_optional_region(std::string_view path, const std::optional<Region>& r
 template <typename OnRegion>
 void for_each_router_region(const Router& router, OnRegion&& on_region) {
     for (const CreditCounterArray array : enchantum::values<CreditCounterArray>) {
-        const std::string path = fmt::format("credit_counters/{}", lower_enum_name(array));
+        const std::string path = fmt::format("credit_counters/{}", visualizer::lower_enum_name(array));
         on_region(std::string_view(path), router.credit_counters.get(array));
     }
     const auto visit_channel = [&](const auto& channel, const RegionPathChannel& where) {

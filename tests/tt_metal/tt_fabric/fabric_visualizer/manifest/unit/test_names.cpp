@@ -9,6 +9,7 @@
 #include <optional>
 #include <string_view>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -28,12 +29,12 @@ TEST(ManifestNames, Spellings) {
     EXPECT_EQ(router_key({eth_chan_directions::Z, 0}), "Z0");
 
     // An enumerator in lower case, and a value with no enumerator as its number.
-    EXPECT_EQ(lower_enum_name(FabricConfig::FABRIC_2D), "fabric_2d");
-    EXPECT_EQ(lower_enum_name(static_cast<manifest::ChannelStatus>(200)), "200");
+    EXPECT_EQ(visualizer::lower_enum_name(FabricConfig::FABRIC_2D), "fabric_2d");
+    EXPECT_EQ(visualizer::lower_enum_name(static_cast<manifest::ChannelStatus>(200)), "200");
 
     // A variant alternative's type name in snake case.
-    EXPECT_EQ(kind_name<manifest::Worker>(), "worker");
-    EXPECT_EQ(kind_name<manifest::SiblingRouter>(), "sibling_router");
+    EXPECT_EQ(visualizer::kind_name<manifest::Worker>(), "worker");
+    EXPECT_EQ(visualizer::kind_name<manifest::SiblingRouter>(), "sibling_router");
 }
 
 // Each key and path parses back to what it was written from, and anything the writer wouldn't write fails.
@@ -80,12 +81,12 @@ TEST(ManifestNames, KeysAndPathsParseBack) {
     }
 
     // An enum's spelling parses back, and a number only where no enumerator names the value.
-    EXPECT_EQ(manifest::parse_lower_enum_name<FabricConfig>("fabric_2d"), FabricConfig::FABRIC_2D);
+    EXPECT_EQ(visualizer::parse_lower_enum_name<FabricConfig>("fabric_2d"), FabricConfig::FABRIC_2D);
     EXPECT_EQ(
-        manifest::parse_lower_enum_name<manifest::ChannelStatus>("200"), static_cast<manifest::ChannelStatus>(200));
-    EXPECT_EQ(manifest::parse_lower_enum_name<FabricConfig>("FABRIC_2D"), std::nullopt);
-    EXPECT_EQ(manifest::parse_lower_enum_name<manifest::ChannelStatus>("0"), std::nullopt);
-    EXPECT_EQ(manifest::parse_lower_enum_name<manifest::ChannelStatus>(""), std::nullopt);
+        visualizer::parse_lower_enum_name<manifest::ChannelStatus>("200"), static_cast<manifest::ChannelStatus>(200));
+    EXPECT_EQ(visualizer::parse_lower_enum_name<FabricConfig>("FABRIC_2D"), std::nullopt);
+    EXPECT_EQ(visualizer::parse_lower_enum_name<manifest::ChannelStatus>("0"), std::nullopt);
+    EXPECT_EQ(visualizer::parse_lower_enum_name<manifest::ChannelStatus>(""), std::nullopt);
 }
 
 }  // namespace

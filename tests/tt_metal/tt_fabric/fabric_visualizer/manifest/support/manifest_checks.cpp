@@ -13,6 +13,7 @@
 #include <string>
 #include <type_traits>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
@@ -135,7 +136,7 @@ void expect_valid(const ManifestFacts& facts) {
 
 void expect_round_trips(const ManifestFacts& facts) {
     for (const FieldsLayout layout : {FieldsLayout::SHARED, FieldsLayout::PER_ROUTER}) {
-        SCOPED_TRACE(lower_enum_name(layout));
+        SCOPED_TRACE(visualizer::lower_enum_name(layout));
         const json written = make_manifest_json(facts, layout);
         expect_same_manifest(written, make_manifest_json(parse_manifest_json(written), layout));
     }

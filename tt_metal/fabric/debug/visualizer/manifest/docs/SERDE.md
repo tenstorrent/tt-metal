@@ -14,7 +14,8 @@ make_manifest_json(parse_manifest_json(json), layout) == json
 
 Serde reads nothing but the model and the JSON: no ControlPlane, cluster, HAL or builder. Every key name and the shape
 of every block are decided here, with the spellings it shares with the rest of the manifest code in
-`fabric_manifest_names.hpp` and `fabric_manifest_paths.hpp`. What each key means is [FORMAT.md](FORMAT.md)'s.
+`fabric_manifest_names.hpp` and `fabric_manifest_paths.hpp`, and the enum and kind spellings it shares with the decoded
+file in `common/fabric_visualizer_names.hpp`. What each key means is [FORMAT.md](FORMAT.md)'s.
 
 ## How a block is written and read
 
@@ -32,8 +33,9 @@ struct: it reads a struct's members through reflection and writes them by an ord
 5. `std::vector<T>`, `std::array<T, N>`: an array.
 6. A variant: the alternative it holds, by the first of these that fits it: a `ManifestSerializer`; an enum, as its
 enumerator's name; an empty struct, as its `kind_name`; another struct, as `{"kind": kind_name, ...members}`.
-7. Any other struct: an object of its members by name, in declaration order. A struct with a `Key` member is written
-only as an element of a `KeyedList`, which writes the `Key` as the element's key rather than as a member.
+7. Any other struct: an object of its members by name, in declaration order. A member the list the struct is an
+element of writes (`is_written_by_list_v`) is left out, and such a struct is written only as that list's element. The
+manifest's one such member is a `Key`: a `KeyedList` writes it as the element's key rather than as a member.
 8. Anything else doesn't compile.
 
 A variant's JSON always says which alternative it holds: a name for an enum or empty struct, `"kind"` for any other
@@ -59,7 +61,7 @@ struct ManifestSerializer<ByEnum<E, T>> {
     static ManifestJson to_json(const ByEnum<E, T>& by_enum) {
         ManifestJson out = ManifestJson::object();
         for (const E key : enchantum::values<E>) {
-            out[lower_enum_name(key)] = to_manifest_json(by_enum.get(key));
+            out[visualizer::lower_enum_name(key)] = to_manifest_json(by_enum.get(key));
         }
         return out;
     }
@@ -132,7 +134,8 @@ The blocks follow these conventions:
 - **Keys** come from `fabric_manifest_names.hpp`: meshes are keyed `M<mesh_id>`, chips `C<chip_id>`, routers by
 direction letter and routing plane, such as `E0`, and channels, edges and ERISCs `vc<v>`, `ch<c>`, `edge<n>` and
 `erisc<n>`.
-- **Enum values** are their enumerator's name in lower case, such as `"fabric_2d"`. A value with no enumerator name,
+- **Enum values** are their enumerator's name in lower case, such as `"fabric_2d"` (`lower_enum_name`, in
+`common/fabric_visualizer_names.hpp`). A value with no enumerator name,
 such as a bitmask combination, is written as its number.
 - **A reference** to another router or a sender channel is written as its path, such as `M0/C7/E0` or
 `M0/C7/E0/channels/senders/vc0/ch1`, by the `RouterRef` and `SenderChannelRef` serializers.
