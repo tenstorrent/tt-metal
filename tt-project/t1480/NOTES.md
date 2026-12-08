@@ -50,11 +50,21 @@ job), and which start-picture hold avoids repeated frames on a pan (records). no
   --idle-ok ...` in run 5473 (driver pid in `ja.pid`; keys continue at `ja.2`). Submit still refused, exit 75: sulphur's
   hold file stands (task 9560, queued again after the reboot; expires 02:37 PST 12-08 unless lifted earlier). The chain
   retries every 60 s and submits ONE 600 s preemptable job when the hold lifts. No job id yet.
+- Run 5483 (22:16 PST 12-07). Chain ja had submitted blx04 job 985 at 21:59 PST; it started 22:13 PST and FAILED
+  after 15.3 s (exit 6, `T1480_PYTEST_FAIL v1tp rc=1`), no model load, 0 clips. Log
+  `/var/log/tt-device-broker/2026-12-08_055919_985.log`; first error: `ValueError: no MiniMax-H3 preset for mesh shape
+  (1, 32) on Blackhole; known Blackhole shapes are (4, 8), (4, 32)` (pipeline_minimax_h3.py:669). Cause: MY driver, the
+  `GALAXY_MESHES[:1]` parametrize decorator sat on `change_start_noise` instead of `test_t1480`, so the fixture opened
+  the default 1x32 mesh; the collect-only dry start still passed. Box healthy after it (32/32 chips, no reset).
+  Fix: commit e206385f3cee (decorator on the test; `run1480.sh` collect step refuses a test id with no `4x8`). The
+  three CPU dry starts pass (`test_t1480[NOTSET-4x8]`). Resubmitted as chain **jb** (`T1480_CAP=2`, max 1 job; job 985
+  made no measurement): `ttp detach chain1480b` in run 5483, blx04 job **990** submitted 22:21 PST, 600 s preemptable,
+  third in line behind FastH3 jobs 988 and 989 (task 1474). This is the task's one rate job; no other is submitted.
 
 ## Next step
 
-(run after 5473) `bash tt-project/t1480/probe1480.sh ja` exits 0 once the chain ended and the post step ran. Then:
-1. `tail -c 1500 tt-project/t1480/ja.log`, `cat tt-project/t1480/ja.state tt-project/t1480/ja.done tt-project/t1480/ja.post.log`
+(run after 5483) `bash tt-project/t1480/probe1480.sh jb` exits 0 once the chain ended and the post step ran. Then:
+1. `tail -c 1500 tt-project/t1480/jb.log`, `cat tt-project/t1480/jb.state tt-project/t1480/jb.done tt-project/t1480/jb.post.log`
    (job id; exit 0 = all 10 clips kept; a failed job: quote its last 20 log lines and first error line).
 2. Open the crops FIRST: Read `/home/smarton/fasth3/private/head-dip/t1480/job/look-<cell>.jpg` (s44-base, s44-p1a, ...,
    s43-p3b; 1680x640 each); the sheet to report is `look-head-f0-8.jpg` in the same folder.
