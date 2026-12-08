@@ -24,6 +24,15 @@ INTEGRATION_oc_eg_kc.md.
 
 Covers the (T, NC) pairs in ``SUPPORTED`` (each one ttsim-run); anything else falls back to the stock chain (logged once per reason).
 L1: ``cb_bytes(T, NC)`` per core (T = 24, NC = 32: 414 KiB), transient CBs only.
+
+DSV41_FUSE_ENGRAM_GATE=2 (``gate_exact``): bit-exact with the stock chain. Three programs instead of 22: (1) the products x*x, k*k,
+(x*w')*k on NC cores (egx_reader / egxa_*: the stock layouts, binary_ng's SFPU multiply) written as one stacked [1,1,3*32*NRT,D] fp32
+tensor, row block k = the stock chain's k-th matmul input; (2) the stock ones-column matmul on that tensor, same compute config and core
+grid (``create_matmul_1d_systolic_array_program_config`` gives in0_block_w = 160 / 16 = 10 at every M, so each row keeps the stock
+K-block sum order; rows are independent); (3) on NC cores (egx_reader / egxc_*): the gate from the row sums with the calls binary_ng
+generates for the stock ops, its column spread over the row with the SFPU column broadcast, value re-laid by an exact selection
+matmul, out = the stock ternary addcmul SFPU call, written into the persistent output buffer. The row-sum chain stays one core per row
+tile, serial over K, as in the stock matmul.
 """
 
 import os
@@ -49,7 +58,12 @@ _LOGGED = set()
 
 
 def enabled():
-    return os.environ.get("DSV41_FUSE_ENGRAM_GATE", "0") == "1"
+    return mode() in ("1", "2")
+
+
+def mode():
+    """ "1": the one-program gate (not bit-exact), "2": the bit-exact three-program form, else stock."""
+    return os.environ.get("DSV41_FUSE_ENGRAM_GATE", "0")
 
 
 def n_cores():
@@ -143,9 +157,9 @@ def _wcmp(eng):
     return t
 
 
-def _out_buf(eng, T):
-    """persistent [T,1,4,D] fp32 output, padding rows 4..31 of every tile zero (the kernel writes rows 0..3 only)."""
-    bufs = eng.__dict__.setdefault("_eg_out", {})
+def _persistent(eng, key, T, shape):
+    """a persistent zero-initialised fp32 tile tensor per (engine, key, T), allocated on the first (eager) call."""
+    bufs = eng.__dict__.setdefault(key, {})
     t = bufs.get(T)
     if (
         t is not None and not t.is_allocated()
@@ -153,7 +167,7 @@ def _out_buf(eng, T):
         t = None
     if t is None:
         t = ttnn.from_torch(
-            torch.zeros(T, 1, HC, D),
+            torch.zeros(*shape),
             device=eng.md,
             dtype=ttnn.float32,
             layout=ttnn.TILE_LAYOUT,
@@ -162,6 +176,11 @@ def _out_buf(eng, T):
         )
         bufs[T] = t
     return t
+
+
+def _out_buf(eng, T):
+    """persistent [T,1,4,D] fp32 output, padding rows 4..31 of every tile zero (the kernel writes rows 0..3 only)."""
+    return _persistent(eng, "_eg_out", T, (T, 1, HC, D))
 
 
 def _kernel(name, cores, ct, rt, cfg):
@@ -178,11 +197,14 @@ def _kernel(name, cores, ct, rt, cfg):
 
 def gate(eng, x, kv):
     """``eng._gate_matmul(x, kv)`` as one program -> streams [T,1,4,D] fp32 (a persistent buffer), or None (stock chain) when not covered."""
+    if mode() == "2":
+        return gate_exact(eng, x, kv)
     nc = n_cores()
     why = reason(x, kv, nc)
     if why is not None:
         _log_once(why, f"stock chain ({why})")
         return None
+    _alloc_both(eng, int(x.shape[0]))
     mesh = x.device()
     T = int(x.shape[0])
     dpc, nrt, nb = geometry(T, nc)
@@ -238,4 +260,103 @@ def gate(eng, x, kv):
     # compile-time args (T, geometry, eps, accessors) and the core block; addresses / NoC coordinates are runtime args
     prog.custom_program_hash = (_TAG << 40) | (hash((tuple(ct_rd), tuple(ct_wr), nc)) & ((1 << 40) - 1))
     ttnn.generic_op([x, kv, w, out], prog)
+    return out
+
+
+# ---- DSV41_FUSE_ENGRAM_GATE=2: bit-exact form (kernels egx_reader.cpp, egxa_*.cpp, egxc_*.cpp)
+(X_X, X_K, X_W, X_V, X_SEL, X_S, X_KC, X_VC, X_P) = (0, 1, 2, 3, 4, 5, 6, 7, 8)
+X_GB, X_OUT = 14, 16
+_TAG_X = 0xD60
+
+
+def cb_plan_exact(T, nc, phase):
+    dpc, nrt = DT // nc, (T + 7) // 8
+    common = [(X_X, 2, T4, True), (X_SEL, 5 * nrt, T2, False)]
+    if phase == 0:
+        return common + [(X_K, 4 * dpc, T2, False), (X_W, dpc, T4, True), (X_KC, 2, T2, False), (X_P, 6, T4, True)]
+    return common + [
+        (X_S, 3 * nrt, T4, True),
+        (X_V, dpc, T2, False),
+        (X_VC, 2, T2, False),
+        (X_GB, nrt, T4, True),
+        (X_OUT, 2, T4, True),
+    ]
+
+
+def _p_buf(eng, T):
+    """persistent stacked products [1,1,3*32*NRT,D] fp32: row block k (32*NRT rows) = the stock chain's k-th matmul input."""
+    return _persistent(eng, "_egx_p", T, (1, 1, 3 * 32 * ((T + 7) // 8), D))
+
+
+def _out_buf_x(eng, T):
+    """the exact form's own persistent output (same layout as ``_out_buf``)."""
+    return _persistent(eng, "_egx_out", T, (T, 1, HC, D))
+
+
+def _alloc_both(eng, T):
+    """the persistent buffers of both forms, so that one eager call of either (the A/B harness's compile pass, which runs each flag at
+    its highest value only) allocates them before any trace exists."""
+    _wcmp(eng), _out_buf(eng, T), _p_buf(eng, T), _out_buf_x(eng, T)
+
+
+def _program_exact(T, nc, phase, ins, out_t, eng):
+    dpc = DT // nc
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, nc // 4 - 1))])
+    ct = [T, dpc, nc, phase, f32_bits(1.0 / D), f32_bits(eng.eps), f32_bits(FLOOR)]
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    ct_rd = ct + acc(ins[0]) + acc(ins[1]) + acc(ins[2])
+    ct_wr = ct + acc(out_t)
+    rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c in range(nc):
+        cx, cy = c % 4, c // 4
+        rd[cx][cy] = [ins[0].buffer_address(), ins[1].buffer_address(), ins[2].buffer_address(), c * dpc]
+        wr[cx][cy] = [out_t.buffer_address(), c * dpc]
+        cp[cx][cy] = [0]
+    cfg = ttnn.ComputeConfigDescriptor()
+    cfg.math_fidelity = ttnn.MathFidelity.HiFi4
+    cfg.fp32_dest_acc_en = True
+    cfg.math_approx_mode = False
+    modes = [ttnn.UnpackToDestMode.Default] * NUM_CBS
+    for i in (X_X, X_W, X_S, X_GB):  # fp32 copies straight to DST; the selection matmul operands stay Default
+        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    tag = "egxa" if phase == 0 else "egxc"
+    kernels = [
+        _kernel("egx_reader.cpp", cores, ct_rd, rd, ttnn.ReaderConfigDescriptor()),
+        _kernel(f"{tag}_writer.cpp", cores, ct_wr, wr, ttnn.WriterConfigDescriptor()),
+        _kernel(f"{tag}_compute.cpp", cores, ct, cp, cfg),
+    ]
+    cbs = []
+    for i, pages, size, f32 in cb_plan_exact(T, nc, phase):
+        fmt = ttnn.CBFormatDescriptor(
+            buffer_index=i, data_format=ttnn.float32 if f32 else ttnn.bfloat16, page_size=size
+        )
+        cbs.append(ttnn.CBDescriptor(total_size=pages * size, core_ranges=cores, format_descriptors=[fmt]))
+    prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    prog.custom_program_hash = (_TAG_X << 40) | (hash((tuple(ct_rd), tuple(ct_wr), nc, phase)) & ((1 << 40) - 1))
+    return prog
+
+
+def gate_exact(eng, x, kv):
+    """``eng._gate_matmul(x, kv)`` bit for bit in 3 programs -> streams [T,1,4,D] fp32 (a persistent buffer), or None when not covered."""
+    nc = n_cores()
+    why = reason(x, kv, nc)
+    if why is not None:
+        _log_once(why, f"stock chain ({why})")
+        return None
+    T = int(x.shape[0])
+    _alloc_both(eng, T)
+    w, p, out = _wcmp(eng), _p_buf(eng, T), _out_buf_x(eng, T)
+    ttnn.generic_op([x, kv, w, p], _program_exact(T, nc, 0, (x, kv, w), p, eng))
+    mm = lambda t: ttnn.matmul(
+        t, eng._ones_col, compute_kernel_config=eng.ckc_norm, dtype=ttnn.float32, core_grid=ttnn.CoreGrid(y=2, x=8)
+    )  # the stock ``mm`` of _gate_matmul
+    if (
+        os.environ.get("DSV41_EGX_SPLIT_MM", "0") == "1"
+    ):  # one matmul per row block, as the stock chain calls it (A/B of the stacking)
+        r = 32 * ((T + 7) // 8)
+        s = ttnn.concat([mm(ttnn.slice(p, [0, 0, k * r, 0], [1, 1, (k + 1) * r, D])) for k in range(3)], dim=2)
+    else:
+        s = mm(p)  # [1,1,3*32*NRT,1]
+    ttnn.generic_op([x, kv, s, out], _program_exact(T, nc, 1, (x, kv, s), out, eng))
     return out
