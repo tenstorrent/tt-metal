@@ -143,3 +143,20 @@ written above, read: this patch. The coordinator decides how commits under model
 - Next: when the build is there, (1) one Flash dense 10 s run on it with the switch off, clip hash equal to task 1488's
   (run1511.sh compares it; point its tree at the new build as prep1511.sh does); (2) the kernel body under
   `#ifdef SDPA_LAZY_RESCALE` in compute_streaming.hpp; then the steps of "Exact next step" above.
+
+### State at run 5695, 3rd compaction (settled kernel-body design; no kernel edit yet, no device job yet)
+Build of 38050129ed12 is done (rc 0, switch off by default). Kernel body, all under `#ifdef SDPA_LAZY_RESCALE` in compute_streaming.hpp:
+- Global 2^-28 shift: LREG13 loaded after the init at line 997 (exp_c = 32500.818359375f - 256*28), alpha exps (sub_exp_first_col_blocks,
+  init at line 1472) stay unshifted; assumed that init reloads LREG13 (NOT verified: check first on CPU reading / first device run).
+- Phase 1 speculates: exps against prev.max (not cur.max). Q-chunk-wide growth test: cur.max vs prev.max compared to kLazyThrRaw
+  (bf16 bits as signed int16), scratch cb_exp_max_diff (capacity Sq_chunk_t), PACK_DONE + tensix_sync + invalidate_l1_cache +
+  read_tile_value so all 3 TRISCs take the same branch (copy of sparse_ring_streaming.hpp 705-769, 877-887).
+- Accept: V matmul accumulates in place onto prev.out (L1 acc; CB is exactly one Q chunk so wr_ptr==rd_ptr), sum folded onto prev.sum
+  (sub_exp variant with l1_acc always on to prev.sum). Reject: redo Phase 1 against cur.max, then exact Phase 2 (today's path).
+- Step returns bool; caller skips the swap and pops only cur.max when lazy accepted; lazy gated by caller's `lazy_ok`
+  (not first K chunk, no sink, not FIFO/staging cases); static_assert(!use_attention_sink) under the define.
+- Risks: LREG13 reload; hangs on first JIT; kernel text budget (task 1501: 75872 > 70688 once); qktv_first_group_reads_inplace_row /
+  PACK_DONE rendezvous vs in-place accumulate; kt_inplace_v branch.
+- Hand back with this design if the body or the first device job does not hold (coordinator 10:06 EST note).
+- Next: (1) queue switch-off Flash 10 s hash-equality job on build 38050129ed12 (cheap); (2) write body; (3) CPU/JIT compile + text size;
+  (4) timing pair 10 s/15 s; (5) picture rule file (sha256) before any clip is opened.
