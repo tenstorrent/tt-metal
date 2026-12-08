@@ -122,6 +122,25 @@ def check_width_buckets(max_model_len):
             ) from e
 
 
+def prefill_admissible(n, context, chunk=4096):
+    """D-348: None when a prompt of ``n`` tokens can be prefilled, else the reason.  Host replay of the SP4 planner (``driver.plan_chunks`` on the slot) and of every device-op precondition of its QSA chunks
+    (``qsa_prefill.chunk_violation``): a violated one is a TT_FATAL inside the prefill, which kills the whole EngineCore (S2 window 7: n = 4097).  Costs microseconds, touches no device.
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.qsa_prefill import chunk_violation
+
+    ctx = int(context) + driver.DECODE_WINDOW  # the QSA pool rows of one user (model_build: ctx = context + 128)
+    try:
+        plan = driver.plan_chunks(int(n), chunk, ctx)
+    except ValueError as e:  # PromptTooLong, an empty prompt, a bucket list that cannot hold the chunk
+        return str(e)
+    for c in plan:
+        why = chunk_violation(c.start, c.n_real, ctx)
+        if why:
+            return f"chunk {c.index} (positions {c.start}..{c.end - 1}): {why}"
+    return None
+
+
 class Qwen4RequestError(VLLMValidationError, ValueError):
     """A request this server cannot serve (HTTP 4xx), raised before any device state changes."""
 
@@ -388,6 +407,9 @@ class Qwen4MTPForCausalLM:
                 )
             if not 0 <= slots[i] < self.B:
                 raise ValueError(f"empty slot {slots[i]} outside 0..{self.B - 1}")
+            why = prefill_admissible(ends[i], self.context)
+            if why:  # D-348: a request-level error here, not a TT_FATAL in the device op
+                raise Qwen4RequestError(f"prompt of {ends[i]} tokens cannot be prefilled: {why}")
         first = []
         self._calls += 1
         for i in range(N):

@@ -685,3 +685,26 @@ def test_boot_check_every_prompt_length_plans_inside_the_slot(monkeypatch, expec
         ad.check_width_buckets(1536)  # n = 1100: bucket 2048 > the 1536 + 128 slot rows
     monkeypatch.delenv("QWEN4_PF_WIDTH_BUCKETS")
     ad.check_width_buckets(1536)  # lever off: nothing to check
+
+
+# D-348: the admission check replays the SP4 planner and the QSA chunk preconditions on the host (n = 4097 .. 4099 killed S2 window 7)
+@pytest.mark.parametrize("buckets", ["", BUCKET_ENV])
+def test_prefill_admissible_every_prompt_up_to_the_context(monkeypatch, buckets):
+    monkeypatch.setenv("QWEN4_PF_WIDTH_BUCKETS", buckets)
+    assert [n for n in range(1, 8192) if ad.prefill_admissible(n, 8192)] == []
+    assert ad.prefill_admissible(0, 8192)  # an empty prompt has no first token
+
+
+def test_prefill_rejects_a_chunk_the_op_would_refuse_before_touching_a_lane(monkeypatch, expect_error):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_prefill as qp
+
+    monkeypatch.setattr(
+        qp, "sparse_kvl", lambda p0, t, ratio=4: -(-((p0 + t) // ratio) // 32) * 32
+    )  # the pre-D-348 kv_len
+    for n in (4097, 4098, 4099):
+        assert "nothing would be scored" in ad.prefill_admissible(n, 8192)
+    assert ad.prefill_admissible(4100, 8192) is None and ad.prefill_admissible(4096, 8192) is None
+    a, model, drv, _ = make(4)
+    with expect_error(Qwen4RequestError, "4097 tokens cannot be prefilled"):
+        a.prefill_forward(torch.ones(1, 4097, dtype=torch.int64), None, None, empty_slots=[0])
+    assert drv.log == [] and not model.s.any()  # the driver (the device) was never called
