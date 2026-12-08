@@ -4,6 +4,39 @@ Order o569 (message id 3774). Rows only: no code, no default changes (`no_push`)
 Rule addendum, written before any clip: `/home/smarton/fasth3/private/flash/RULE-add-1465.txt`
 (sha256 710441ad413550be6bff9d1ad9e7f0675a697be88724b82116ae0636747f4513).
 
+
+## State in run 5488 (12-07 22:40 PST) - READ THIS FIRST
+
+- Final head of task 1463: t1463-land ddc859a8060ce242068819d82414155ab47a401f (coordinator update 22:28 PST).
+  Its tree for my jobs: `/home/smarton/fasth3/data/t1465/port/tree-ddc859a8060c` (build key 8dd303a1d6d0).
+- Host-mix rule addendum, written 22:31 PST before any host-mix clip:
+  `/home/smarton/fasth3/private/flash/RULE-add-1465-hostmix.txt`
+  (sha256 34cbb452fd206e8e335eba6aed7af6d82dc2e3f10fb3871836d26bf8d7b65f08). Arms D (device mix, as served) and H
+  (host float64 mix, driver only). P1 = hedgehog ex4 first+last, seed 44, 243 frames (the judged pair); P2 = same at
+  107 frames (beside task 1420's CPU reference); P3 = tracking shot seed 44 only if a job has room.
+  Line on P1: DIFFERS when mean luma at frame 8, 24 or 120 moves more than 0.5 grey level, or PSNR of the last frame
+  against the last picture moves more than 1.0 dB; else NOT VISIBLE. Crops and difference frames before numbers.
+- Device jobs used: 729, 746 (served), 995 (below) = 3 of cap 8.
+- Job 1 of the port: chain `s41`, label `flashs41`, blx04 job 995 submitted 22:32 PST, plan
+  `wex4s-n243-f4-e-s44,ex4s-n243-f4-e-s44,ex4s-n243-f4-e-s42,ex4s-n243-f4-e-s43,ex4s-n243-f4-e-s44-r1`.
+  Done marker `tt-project/t1465/s41.done`; detach rc `tt-project/state/runs/5488/s41.rc`;
+  clips `/home/smarton/fasth3/data/t1465/out/flashs41/`.
+- Still to run, one job of mine in the line at a time (launch line in "Next steps" below, with
+  `PORT_SHA=ddc859a8060ce242068819d82414155ab47a401f`):
+  - `flasho61`: `wmos-n243-f6-t-s42,mos-n243-f6-t-s42,mos-n243-f6-t-s43` (arm O, tracking shot)
+  - `flashs42`: `wmos-n243-f4-t-s44,mos-n243-f4-t-s44,mos-n243-f4-t-s42,mos-n243-f4-t-s43,wmos-n243-f6-t-s44,mos-n243-f6-t-s44,mos-n243-f6-t-s42,mos-n243-f6-t-s43`
+  - `flashm1` (host-mix pair; label and tokens being added in this run):
+    `whex4s-n243-f8-e-s44,hex4s-n243-f8-e-s44,whex4s-n107-f8-e-s44,hex4s-n107-f8-e-s44,hostmix,whex4s-n243-f8-e-s44-hm,hex4s-n243-f8-e-s44-hm,whex4s-n107-f8-e-s44-hm,hex4s-n107-f8-e-s44-hm`
+- Host-mix arm design (driver only): the 8-step pipeline keeps the fused float32 states of both time embedders in
+  `pipeline._time_embedder_states` (keys `time_embedder`, `endpoint_time_embedder`). Token `hostmix` builds
+  `MiniMaxH3FlashTimeEmbedding(time=..., endpoint=..., gate=pipeline.hyperflow.gate, width=time_embed_dim)`, patches
+  `pipeline._timestep_rows` to return `(emb(t, e), None)`, sets `transformer.temb_from_host = True`, releases traces,
+  marks buckets cold and drops the AdaLN row plan (`pipeline._adaln_plan = None`) so no device-mixed row is reused.
+- CPU reference on record for 8-step HyperFlow: task 1420, authors' code float32 on CPU (AMD EPYC 9354P, 28 threads),
+  hedgehog ex4, 107 frames, 1344x768, seeds 42/43/44: `/home/smarton/fasth3/data/t1420/notes-out/*.txt`,
+  `tt-project/t1420/NOTES.md`.
+- Notes still owed: `ROWS flash port 4 forwards`, `ROWS flash vbench port O`, `ROWS hyperflow host mix`.
+
 ## State at the hand-off of run 5405 (12-07 19:45 PST)
 
 - Served part DONE: chain pan2, blx04 job 746 (exit 0, 3 clips, `out/hffm4/`), post clean (19:13 PST). Noise hashes match
