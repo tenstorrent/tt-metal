@@ -87,16 +87,20 @@ FORCE_INLINE void compute_w0_w1_block_column(
                     continue;  // skip padding K slots
                 }
             }
-            matmul_block(
-                in_cb_id,
-                w0_w1_cb_id,
-                in0_index++,
-                /*in1_index=*/k,
-                /*idst=*/0,
-                /*transpose=*/false,
-                /*ct_dim=*/ct_dim,
-                /*rt_dim=*/1,
-                /*kt_dim=*/1);
+            // MZ_FLAGS bit 8 (diagnostic, wrong output): no matmuls, so the call time is the weight stream and the ring
+            // alone.
+            if constexpr ((get_named_compile_time_arg_val("mz_flags") & 256u) == 0) {
+                matmul_block(
+                    in_cb_id,
+                    w0_w1_cb_id,
+                    in0_index++,
+                    /*in1_index=*/k,
+                    /*idst=*/0,
+                    /*transpose=*/false,
+                    /*ct_dim=*/ct_dim,
+                    /*rt_dim=*/1,
+                    /*kt_dim=*/1);
+            }
             k_tracker++;
         }
         cb_w0_w1.pop_front(tiles_per_block);
@@ -486,16 +490,18 @@ void kernel_main() {
                         }
                         dm1_tiles_remaining--;
 
-                        matmul_block(
-                            mz_in2cb,
-                            cb_r2c_w2_id,
-                            in2_index++,
-                            /*in1_index=*/k,
-                            /*idst=*/0,
-                            /*transpose=*/false,
-                            /*ct_dim=*/w2_row_tiles,
-                            /*rt_dim=*/1,
-                            /*kt_dim=*/1);
+                        if constexpr ((get_named_compile_time_arg_val("mz_flags") & 256u) == 0) {
+                            matmul_block(
+                                mz_in2cb,
+                                cb_r2c_w2_id,
+                                in2_index++,
+                                /*in1_index=*/k,
+                                /*idst=*/0,
+                                /*transpose=*/false,
+                                /*ct_dim=*/w2_row_tiles,
+                                /*rt_dim=*/1,
+                                /*kt_dim=*/1);
+                        }
                         w2_k_tracker++;
                     }
                     cb_r2c_w2.pop_front(w2_tiles_per_block);

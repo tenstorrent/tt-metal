@@ -9,8 +9,29 @@
 #include "moe_ring_common.h"
 #include "mz_prof.h"
 
-// Weight CB slots (blocks): Cfg::weight_cb_slots; all but one slot hold blocks whose DRAM reads are in flight.
+// Weight CB slots (blocks): Cfg::weight_cb_slots. By default all but one slot hold blocks whose DRAM reads are in
+// flight. MZ_FLAGS bits 12..15 = F (>= 2) cap the reads in flight at F blocks instead: the other slots then hold blocks
+// that landed but compute has not consumed yet, so a deep CB keeps the stream going while compute waits (chunk arrival,
+// ring) without deepening the DRAM queue of every core.
 #define NUM_SLOTS get_named_compile_time_arg_val("weight_cb_slots")
+#define MZ_INFLIGHT ((get_named_compile_time_arg_val("mz_flags") >> 12) & 0xFu)
+#define BLOCKS_IN_FLIGHT (MZ_INFLIGHT != 0 ? MZ_INFLIGHT : NUM_SLOTS - 1)
+#define NUM_TRIDS (BLOCKS_IN_FLIGHT + 1)
+// MZ_FLAGS bits 20..24 = L (>= reads in flight, 0 = off): while reading the W2 blocks of the call's last chunk, at most
+// L blocks are landed-unconsumed or in flight. Earlier W2 reads keep the whole CB: they let the next expert's W0/W1
+// stream while compute waits on the ring. The last chunk has no next expert, and its early W2 reads only take DRAM
+// bandwidth from the cores still reading W0/W1, whose pieces every core waits for.
+#define MZ_W2_LOOKAHEAD ((get_named_compile_time_arg_val("mz_flags") >> 20) & 0x1Fu)
+// MZ_FLAGS bit 19 (with L): the cap holds for the W2 reads of every chunk, not only the last one.
+#define MZ_W2_LOOKAHEAD_ALL ((get_named_compile_time_arg_val("mz_flags") & (1u << 19)) != 0)
+// MZ_FLAGS bits 25..27 = F2 (0 = F): W2 reads in flight. Fewer W2 than W0/W1 reads in flight gives the cores still
+// reading W0/W1 a larger share of their bank: every core waits for the last W0/W1 piece of an expert through the ring.
+#define MZ_W2_INFLIGHT ((get_named_compile_time_arg_val("mz_flags") >> 25) & 0x7u)
+// MZ_FLAGS bits 28..31 = S (0 = off): until the tilize cores release the matmul cores (~10 us after the op starts, the
+// DRAM idle), read up to S W0/W1 blocks of local expert 0, chunk 0 (the first expert in processing order) into the
+// weight CB without pushing them. Expert 0 active: the landed blocks are pushed and its stream continues after them.
+// Inactive: dm0 waits for the reads still in flight and reuses the slots, so compute sees the stock block sequence.
+#define MZ_SPEC ((get_named_compile_time_arg_val("mz_flags") >> 28) & 0xFu)
 
 // Helper macros for counter advancement (avoids modulo on RISC-V)
 #define ADVANCE_SLOT(s)       \
@@ -22,7 +43,7 @@
 #define ADVANCE_TRID(t)      \
     do {                     \
         (t)++;               \
-        if ((t) > NUM_SLOTS) \
+        if ((t) > NUM_TRIDS) \
             (t) = 1;         \
     } while (0)
 
@@ -198,15 +219,100 @@ void kernel_main() {
     //-------------------------------------------------------------------------
     // Variables to track pipeline state
     //-------------------------------------------------------------------------
-    // Up to blocks_in_flight blocks have DRAM reads outstanding (one trid each); the remaining slot is the
-    // block compute is consuming. With 3 slots this is the original issue-one / wait-for-the-previous pipeline.
-    constexpr uint32_t blocks_in_flight = NUM_SLOTS - 1;
+    // Up to blocks_in_flight blocks have DRAM reads outstanding (one trid each); the remaining slots hold the
+    // blocks compute has not consumed. With 3 slots this is the issue-one / wait-for-the-previous pipeline.
+    constexpr uint32_t blocks_in_flight = BLOCKS_IN_FLIGHT;
+    static_assert(blocks_in_flight >= 2 && blocks_in_flight < NUM_SLOTS, "reads in flight must be in [2, slots - 1]");
+    // Block b reads under trid 1 + b % NUM_TRIDS; NOC transaction ids are 4 bits.
+    static_assert(NUM_TRIDS <= NOC_MAX_TRANSACTION_ID, "reads in flight above the NOC transaction id range");
+    constexpr uint32_t w2_in_flight = MZ_W2_INFLIGHT != 0 ? MZ_W2_INFLIGHT : blocks_in_flight;
+    static_assert(w2_in_flight <= blocks_in_flight, "W2 reads in flight must be in [1, W0/W1 reads in flight]");
+    constexpr bool w2_fewer = w2_in_flight < blocks_in_flight;
+    constexpr uint32_t w2_lookahead = MZ_W2_LOOKAHEAD;
+    static_assert(
+        w2_lookahead == 0 || (w2_lookahead >= w2_in_flight + 1 && w2_lookahead <= NUM_SLOTS),
+        "W2 lookahead must be in [W2 reads in flight + 1, slots]");
+    // Blocks reserved after each push of the last chunk's W2: free slots >= this keeps landed-unconsumed + in flight <=
+    // L.
+    constexpr uint32_t w2_last_reserve_blocks =
+        w2_lookahead == 0 ? w2_in_flight : NUM_SLOTS - w2_lookahead + w2_in_flight;
     uint32_t trid_to_issue = 1, trid_to_wait = 1, slot_to_issue = 0;
     uint32_t blocks_pending = 0;
+    constexpr uint32_t spec_max = MZ_SPEC;
+    static_assert(
+        spec_max == 0 || (spec_max + 1 <= NUM_SLOTS && !w2_fewer && num_experts > num_shared_experts),
+        "speculative reads need S + 1 <= slots, F2 off and a routed expert 0");
+    // w2_fewer: blocks that may still be issued into slots the last reserve_back covered (a push leaves it unchanged:
+    // it takes one free slot and one block in flight).
+    [[maybe_unused]] uint32_t issue_budget = NUM_SLOTS;
 
     //-------------------------------------------------------------------------
     // Init synchronization with tilize cores
     //-------------------------------------------------------------------------
+
+    // This ring core's slice position inside every (layer, expert) stream: the bank piece it starts in and
+    // the page offset inside that piece.
+    const uint32_t w0_w1_core_first_stream_page = w0_w1_block_offset_lut[ring_core_id] * w0_w1_tiles_per_block;
+    const uint32_t w0_w1_core_first_shard_idx = w0_w1_core_first_stream_page / w0_w1_bank_pages_per_expert;
+    const uint32_t w0_w1_core_first_piece_page =
+        w0_w1_core_first_stream_page - w0_w1_core_first_shard_idx * w0_w1_bank_pages_per_expert;
+    const uint32_t initial_shard_idx_w0 = w0_w1_core_first_shard_idx;
+    // Track the currently set_state'd bank shard of the (shared) read cmd-buf, for w0_w1 and w2
+    // reads alike. The bank-run loops only re-set_state when the shard of the next transaction differs.
+    uint32_t cur_shard_idx = initial_shard_idx_w0;
+
+    // Speculative reads (MZ_SPEC): blocks issued, and where expert 0's stream continues after them.
+    uint32_t spec_issued = 0;
+    uint32_t spec_shard_idx = w0_w1_core_first_shard_idx, spec_piece_page = w0_w1_core_first_piece_page;
+    if constexpr (spec_max > 0) {
+        const uint32_t e0_blocks = moe_ring::w0_w1_blocks_for_cols(
+            Cfg::w0_w1_prod_cols(ring_core_id, false), Cfg::w0_w1_blocks_per_col, Cfg::w0_w1_blocks_per_half_col);
+        const uint32_t spec_limit = e0_blocks < spec_max ? e0_blocks : spec_max;
+        volatile tt_l1_ptr uint32_t* md_sem =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(metadata_ready_semaphore_id));
+        // The CB is empty at kernel start: the reservation returns at once.
+        cb_r2c_w0_w1.reserve_back(w0_w1_tiles_per_block * spec_max);
+        {
+            const uint64_t bank_base = get_noc_addr_from_bank_id<true>(shard_to_bank[initial_shard_idx_w0], 0);
+            noc_async_read_one_packet_set_state<true>(bank_base, w0_w1_bytes_per_txn, vchannel);
+        }
+        const uint32_t e0_first_bank_page = w0_w1_layer_offset_in_bank;
+        while (spec_issued < spec_limit) {
+            invalidate_l1_cache();
+            if (*md_sem >= 1) {
+                break;
+            }
+            noc_async_read_set_trid(trid_to_issue);
+            for (uint32_t txn = 0; txn < 2; ++txn) {
+                const uint32_t in_bank_page = e0_first_bank_page + spec_piece_page;
+                const uint32_t in_bank_byte_offset = in_bank_page * w0_w1_tile_size + w0_w1_addr;
+                const uint32_t bank_id = shard_to_bank[spec_shard_idx];
+                if (spec_shard_idx != cur_shard_idx) {
+                    const uint64_t bank_base = get_noc_addr_from_bank_id<true>(bank_id, 0);
+                    noc_async_read_one_packet_set_state<true>(bank_base, w0_w1_bytes_per_txn, vchannel);
+                    cur_shard_idx = spec_shard_idx;
+                }
+                noc_async_read_one_packet_with_state_with_trid</*skip_ptr_update=*/false, /*skip_cmdbuf_chk=*/false>(
+                    get_noc_addr_from_bank_id<true>(bank_id, 0),
+                    in_bank_byte_offset,
+                    slot_addr[slot_to_issue] + txn * w0_w1_bytes_per_txn,
+                    trid_to_issue);
+                spec_piece_page += w0_w1_tiles_per_txn;
+                if (spec_piece_page == w0_w1_bank_pages_per_expert) {
+                    ++spec_shard_idx;
+                    spec_piece_page = 0;
+                }
+            }
+            ADVANCE_SLOT(slot_to_issue);
+            ADVANCE_TRID(trid_to_issue);
+            ++spec_issued;
+            if (++blocks_pending == blocks_in_flight) {
+                noc_async_read_barrier_with_trid(trid_to_wait);
+                ADVANCE_TRID(trid_to_wait);
+                --blocks_pending;
+            }
+        }
+    }
 
     // Receive number of tokens per expert from the tilize cores
     Semaphore<> metadata_ready_sem(metadata_ready_semaphore_id);
@@ -221,6 +327,28 @@ void kernel_main() {
     for (uint32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
         uint32_t num_tokens = num_tokens_per_expert_ptr[expert_id];
         NUM_CHUNKS_PER_EXPERT[expert_id] = (num_tokens + tokens_per_chunk - 1) / tokens_per_chunk;
+    }
+    uint32_t last_expert_id = num_experts;
+    for (uint32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
+        if (NUM_CHUNKS_PER_EXPERT[expert_id] > 0) {
+            last_expert_id = expert_id;
+        }
+    }
+
+    // Expert 0 chunk 0 resumes at this block when the speculative blocks are kept.
+    uint32_t spec_resume_block = 0;
+    if constexpr (spec_max > 0) {
+        if (spec_issued > 0 && NUM_CHUNKS_PER_EXPERT[0] > 0) {
+            cb_r2c_w0_w1.push_back(w0_w1_tiles_per_block * (spec_issued - blocks_pending));
+            spec_resume_block = spec_issued;
+        } else {
+            for (; blocks_pending > 0; --blocks_pending) {
+                noc_async_read_barrier_with_trid(trid_to_wait);
+                ADVANCE_TRID(trid_to_wait);
+            }
+            slot_to_issue = 0;
+        }
+        MZ_TS("D0_SPEC", MZ_PACK(spec_issued, spec_resume_block));
     }
 
     //-------------------------------------------------------------------------
@@ -247,20 +375,12 @@ void kernel_main() {
     //
     // This ring core's slice position inside every (layer, expert) stream: the bank piece it starts in and
     // the page offset inside that piece.
-    const uint32_t w0_w1_core_first_stream_page = w0_w1_block_offset_lut[ring_core_id] * w0_w1_tiles_per_block;
-    const uint32_t w0_w1_core_first_shard_idx = w0_w1_core_first_stream_page / w0_w1_bank_pages_per_expert;
-    const uint32_t w0_w1_core_first_piece_page =
-        w0_w1_core_first_stream_page - w0_w1_core_first_shard_idx * w0_w1_bank_pages_per_expert;
-    const uint32_t initial_shard_idx_w0 = w0_w1_core_first_shard_idx;
     const uint32_t initial_bank_id_w0 = shard_to_bank[initial_shard_idx_w0];
-    {
+    if (spec_issued == 0) {
         const uint64_t initial_dram_noc_addr_w0 = get_noc_addr_from_bank_id<true>(initial_bank_id_w0, 0);
         noc_async_read_one_packet_set_state<true>(initial_dram_noc_addr_w0, w0_w1_bytes_per_txn, vchannel);
+        cur_shard_idx = initial_shard_idx_w0;
     }
-    // Track the currently set_state'd bank shard of the (shared) read cmd-buf, for w0_w1 and w2
-    // reads alike. Initially equal to the bank we just set above. The bank-run loops only
-    // re-set_state when the shard of the next transaction differs.
-    uint32_t cur_shard_idx = initial_shard_idx_w0;
 
     // This ring core's first W2 global page id for the CURRENT layer.
     const uint32_t w2_ring_core_first_global_page =
@@ -302,8 +422,25 @@ void kernel_main() {
             // bank id via shard_to_bank[].
             uint32_t w0_w1_shard_idx = w0_w1_core_first_shard_idx;
             uint32_t w0_w1_piece_page = w0_w1_core_first_piece_page;
+            uint32_t first_block = 0;
+            if constexpr (spec_max > 0) {
+                if (spec_resume_block > 0) {
+                    first_block = spec_resume_block;
+                    w0_w1_shard_idx = spec_shard_idx;
+                    w0_w1_piece_page = spec_piece_page;
+                    spec_resume_block = 0;
+                }
+            }
 
-            for (uint32_t block_id = 0; block_id < w0_w1_blocks_this_expert; ++block_id) {
+            for (uint32_t block_id = first_block; block_id < w0_w1_blocks_this_expert; ++block_id) {
+                if constexpr (w2_fewer) {
+                    // Back from a W2 phase with fewer reads in flight, the pipeline refills without pushes.
+                    if (issue_budget == 0) {
+                        cb_r2c_w0_w1.reserve_back(w0_w1_tiles_per_block * (blocks_pending + 1));
+                        issue_budget = 1;
+                    }
+                    --issue_budget;
+                }
                 // Set trid (persists in NOC_PACKET_TAG cmd_buf; subsequent fast_reads inherit it).
                 noc_async_read_set_trid(trid_to_issue);
 
@@ -373,6 +510,9 @@ void kernel_main() {
                     // Reserve for next block (the blocks in flight and the next one)
                     mz_a = MZ_WALL();
                     cb_r2c_w0_w1.reserve_back(w0_w1_tiles_per_block * blocks_in_flight);
+                    if constexpr (w2_fewer) {
+                        issue_budget = 1;
+                    }
                     mz_res += MZ_WALL() - mz_a;
                 }
             }
@@ -384,11 +524,22 @@ void kernel_main() {
             // Pipelined reading of W2 -- bank-run loop
             //-------------------------------------------------------------------------
             uint32_t w2_global_page = w2_slice_first_global_page;
+            const uint32_t w2_reserve_blocks =
+                (MZ_W2_LOOKAHEAD_ALL || (expert_id == last_expert_id && chunk + 1 == num_expert_chunks))
+                    ? w2_last_reserve_blocks
+                    : w2_in_flight;
+            const uint32_t w2_reserve_tiles = w2_tiles_per_block * w2_reserve_blocks;
 
             // Read the FULL Nt-tall W2 for every expert, including shared experts. Shared-expert W2
             // is zero-padded to full Nt height (add_shared_expert_weights); the zero rows are inert
             // under the full contraction the compute kernel performs.
             for (uint32_t block_id = 0; block_id < Cfg::w2_blocks_per_expert; ++block_id) {
+                if constexpr (w2_fewer) {
+                    if (issue_budget == 0) {
+                        cb_r2c_w2.reserve_back(w2_tiles_per_block * (blocks_pending + 1));
+                        issue_budget = 1;
+                    }
+                }
                 noc_async_read_set_trid(trid_to_issue);
 
                 // First transaction:
@@ -435,19 +586,28 @@ void kernel_main() {
                 ADVANCE_SLOT(slot_to_issue);
                 ADVANCE_TRID(trid_to_issue);
 
-                if (++blocks_pending == blocks_in_flight) {
-                    mz_a = MZ_WALL();
-                    noc_async_read_barrier_with_trid(trid_to_wait);
-                    mz_bar += MZ_WALL() - mz_a;
-                    cb_r2c_w2.push_back(w2_tiles_per_block);
+                if constexpr (w2_fewer) {
+                    --issue_budget;
+                }
+                if (++blocks_pending >= w2_in_flight) {
+                    // w2_fewer: the first W2 block drains the W0/W1 reads down to w2_in_flight - 1.
+                    do {
+                        mz_a = MZ_WALL();
+                        noc_async_read_barrier_with_trid(trid_to_wait);
+                        mz_bar += MZ_WALL() - mz_a;
+                        cb_r2c_w2.push_back(w2_tiles_per_block);
 
-                    ADVANCE_TRID(trid_to_wait);
-                    --blocks_pending;
+                        ADVANCE_TRID(trid_to_wait);
+                        --blocks_pending;
+                    } while (w2_fewer && blocks_pending >= w2_in_flight);
 
                     // Reserve for next block (the blocks in flight and the next one)
                     mz_a = MZ_WALL();
-                    cb_r2c_w2.reserve_back(w2_tiles_per_block * blocks_in_flight);
+                    cb_r2c_w2.reserve_back(w2_reserve_tiles);
                     mz_res += MZ_WALL() - mz_a;
+                    if constexpr (w2_fewer) {
+                        issue_budget = w2_reserve_blocks - blocks_pending;
+                    }
                 }
             }
             MZ_TS("D0_W2", MZ_PACK(mz_bar, mz_res));
@@ -468,4 +628,11 @@ void kernel_main() {
 
 #undef ADVANCE_TRID
 #undef ADVANCE_SLOT
+#undef MZ_SPEC
+#undef MZ_W2_INFLIGHT
+#undef MZ_W2_LOOKAHEAD_ALL
+#undef MZ_W2_LOOKAHEAD
+#undef NUM_TRIDS
+#undef BLOCKS_IN_FLIGHT
+#undef MZ_INFLIGHT
 #undef NUM_SLOTS

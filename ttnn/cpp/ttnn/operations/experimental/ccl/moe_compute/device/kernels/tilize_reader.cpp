@@ -11,6 +11,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "ttnn/cpp/ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "api/tensor/noc_traits.h"
+#include "mz_prof.h"
 
 using namespace ttnn::operations::ccl::common;
 
@@ -523,6 +524,7 @@ void kernel_main() {
 
     // Wait for all reads to complete (mapping + indices/scores for non-drain)
     noc_obj.async_read_barrier();
+    MZ_TS("T_READ", 0);
 
     // Now safe to signal BRISC - all data is in place
     cb_mapping_tensor.push_back(mapping_pages);
@@ -550,6 +552,7 @@ void kernel_main() {
         }
     }
 
+    MZ_TS("T_MAP", 0);
     // Pre-compute base addresses (avoid repeated calls in hot loop)
     const uint32_t mapping_base = cb_mapping_tensor.get_read_ptr();
     const uint32_t e_t_buffer_base = cb_e_t.get_write_ptr();
@@ -648,6 +651,7 @@ void kernel_main() {
 
     // ========== ALL CORES: WAIT FOR BRISC AND MERGE ==========
     // Wait for BRISC to finish processing second half and push its counts
+    MZ_TS("T_SCAN", 0);
     cb_brisc_expert_counts.wait_front(one_page);
     volatile tt_l1_ptr uint32_t* brisc_counts =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_brisc_expert_counts.get_read_ptr());
@@ -703,6 +707,7 @@ void kernel_main() {
 
     // Wait for all NOC DMA copies to complete
     noc_obj.async_read_barrier();
+    MZ_TS("T_MERGE", 0);
 
     // Update total activated token count to include BRISC's tokens
     num_activated_tokens += brisc_activated_count;
@@ -733,6 +738,7 @@ void kernel_main() {
         if (num_tilize_cores > 1) {
             // Wait for all non-drain cores to send their counts
             partial_metadata_ready_sem.wait(num_tilize_cores - 1);
+            MZ_TS("T_CWAIT", 0);
 
             // Read counts from each non-drain core and consolidate their buffers
             // tilize_noc_x and tilize_noc_y arrays were populated from runtime args earlier
@@ -942,6 +948,7 @@ void kernel_main() {
             matmul_mcast_end_x,
             matmul_mcast_end_y,
             matmul_bounding_box_num_cores);
+        MZ_TS("T_MDRDY", 1);
     }  // End of is_drain_tilize_core block
     else {
         // ========== NON-DRAIN tilize CORE: Step 4 - Send counts to drain ==========
@@ -978,6 +985,7 @@ void kernel_main() {
         // ========== NON-DRAIN tilize CORE: Wait for drain core to multicast data ==========
         // Wait for the semaphore signal from drain core
         metadata_ready_sem.wait(1);
+        MZ_TS("T_MDRDY", 0);
 
         // Read per-expert counts from the CB (multicast by drain core)
         // The data was written directly to our CB by the multicast
@@ -1049,6 +1057,7 @@ void kernel_main() {
             }
             noc_obj.async_read_barrier();
             cb_tilize_input.push_back(tokens_per_chunk);  // Push full chunk (padding is garbage, that's OK)
+            MZ_TS("T_CHUNK", num_chunks_sent);
             num_chunks_sent++;
 
             // Wait until previous chunk arrives on the matmul cores before reading in another chunk of tokens.
