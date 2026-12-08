@@ -30,9 +30,5 @@ Related: `quasar-test-coverage` chooses the functional sweep that perf
 inherits; `perf-coverage` compares Quasar test versus perf, and Blackhole
 versus Quasar.
 
-For matmul, use the named case sets in
-`quasar/test_matmul_quasar.py`; do not recreate their geometry in the perf
-module. `matmul` owns real-buffer long K, `math_matmul` owns short-K full and
-tiny tiles, and `math_matmul_dest_handoff` owns repeated independent outputs.
-See `perf-test/references/quasar.md`, "Matmul", for accounting and strict
-Blackhole comparison rules.
+For matmul, reuse the named case sets in `quasar/test_matmul_quasar.py`; see
+`perf-test/references/quasar.md`, "Matmul".
