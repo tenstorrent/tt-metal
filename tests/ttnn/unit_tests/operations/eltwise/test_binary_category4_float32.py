@@ -258,13 +258,34 @@ def test_ldexp(device, ttnn_op):
     _assert_ldexp(golden, reference, result, input_a, input_b)
 
 
+@pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
+@pytest.mark.parametrize("scalar", [-0.5, 127.5, -200.25, 252.5, -251.5, -253.5, 253.75])
+def test_ldexp_scalar(device, ttnn_op, scalar):
+    """A scalar exponent: one host multiplier in [-126, 127], two or three normal factors past it (-253.5 takes three),
+    the fused kernel from |scalar| = 254. Each factor stays normal, so ldexp(2^127, -251.5) is the normal 2^-124.5."""
+    input_a = binary_grid_values(dtype=torch.float32).reshape(1, -1)
+    tt_a = to_float32_tt_tensor(input_a, device)
+    if ttnn_op.__name__.endswith("_"):
+        ttnn_op(tt_a, scalar)
+        result = tt_a
+    else:
+        result = ttnn_op(tt_a, scalar)
+    result = _float32_result(ttnn.to_torch(result), f"{ttnn_op.__name__}(tensor, {scalar})")
+    input_b = torch.full(input_a.shape, scalar)
+    golden, reference = _golden_f64(_ldexp_f64, input_a, input_b)
+    assert (reference.abs() >= FLOAT32_TINY).any() and torch.isfinite(reference).any()
+    _assert_ldexp(golden, reference, result, input_a, input_b)
+
+
 @pytest.mark.parametrize("scalar", [0.5, -0.5, 200.5, -251.5])
 @pytest.mark.parametrize("preallocated", [False, True], ids=["dtype", "output_tensor"])
 def test_ldexp_scalar_bfloat16_input_float32_output(device, scalar, preallocated):
     """A bfloat16 input with a float32 output keeps 2**scalar and the partial products in float32, on the single
     multiply ([-126, 127]) and the split one alike."""
+    # A bfloat16 value below about 2^-115 does not reach a float32 DEST as itself (ttnn.typecast to float32 shows the
+    # same), so those inputs are left out here.
     input_a = binary_grid_values()
-    input_a = input_a[input_a != 0].reshape(1, -1)
+    input_a = input_a[input_a.abs() >= 2.0**-112].reshape(1, -1)
     tt_a = to_tt_tensor(input_a, device)
     if preallocated:
         result = ttnn.from_torch(torch.zeros(input_a.shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
