@@ -182,6 +182,7 @@ inline void reduce_int_average_col() {
  */
 template <std::uint32_t MODE, std::uint32_t REG, std::uint32_t ADDR>
 inline void reduce_col_load_row_group() {
+    static_assert(REG <= p_sfpu::LREG7, "the reduce works out of LREG0-7");
     TTI_SFPLOAD(REG, MODE, ADDR_MOD_7, 0 /* done */, ADDR);
 }
 
@@ -191,10 +192,12 @@ inline void reduce_col_load_row_group() {
  *
  * The three folds are strictly dependent: each reads what the previous wrote. For float SUM and
  * AVG that is a stall per fold, because SFPADD's result is not ready for the next instruction
- * (the same MAD interlock ckernel_sfpu_cumsum.h relies on); MAX/MIN already carry the mandatory
- * SFPNOP after each SFPSWAP. Those slots hold the next face's loads instead of nothing: fold
- * (BASE+2, BASE+3) frees BASE+3, fold (BASE+1, BASE+2) frees BASE+2, and fold (BASE, BASE+1)
- * frees BASE+1, so each load lands in a register the chain has finished with.
+ * (the same MAD interlock ckernel_sfpu_cumsum.h relies on), and those are the stalls the next
+ * face's loads fill: fold (BASE+2, BASE+3) frees BASE+3, fold (BASE+1, BASE+2) frees BASE+2, and
+ * fold (BASE, BASE+1) frees BASE+1, so each load lands in a register the chain has finished with.
+ *
+ * MAX/MIN gain nothing here: reduce_combine already emits the mandatory SFPNOP after each
+ * SFPSWAP, and the load is issued after it, so no slot is reclaimed. Their cost is unchanged.
  *
  * The loads neither read nor write the chain's registers before it is done with them, so every
  * fold sees the same operands in the same order and results are bit-identical.
@@ -202,9 +205,10 @@ inline void reduce_col_load_row_group() {
  * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
  * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
  * @tparam IS_INT: Whether operands are integers
- * @tparam BASE: First of the four registers holding this face, values = <LREG0..LREG4>
- * @tparam NEXT: First register of the next face, loaded as NEXT..NEXT+3 (only NEXT+2 and NEXT+1
- *         and NEXT are issued here; NEXT+3 has no free slot and is issued by the caller first)
+ * @tparam BASE: First of the four registers holding this face, values = <LREG0..LREG3>
+ * @tparam NEXT: First register of the next face, which must be BASE + 1: only then does each load
+ *         land in the register the preceding fold has just read for the last time. Loaded as
+ *         NEXT..NEXT+2 here; NEXT+3 has no free slot and is issued by the caller before the chain.
  * @tparam NEXT_ADDR: Dest address of the next face's first row group
  * @tparam HAS_NEXT: False on the last face, which has nothing to prefetch
  */
@@ -217,6 +221,12 @@ template <
     std::uint32_t NEXT_ADDR,
     bool HAS_NEXT>
 inline void reduce_col_fold_face_prefetching() {
+    static_assert(BASE <= p_sfpu::LREG3, "a face folds into a column register, which is LREG0-3");
+    static_assert(
+        !HAS_NEXT || NEXT == BASE + 1,
+        "the prefetch is only safe for the next face: its loads must land in the registers this "
+        "chain frees, in the order it frees them");
+
     reduce_combine<POOL_TYPE, IS_INT, BASE + 2, BASE + 3>();
     if constexpr (HAS_NEXT) {
         reduce_col_load_row_group<MODE, NEXT + 2, NEXT_ADDR + 2 * REDUCE_ROWS_PER_LOAD>();
@@ -233,11 +243,22 @@ inline void reduce_col_fold_face_prefetching() {
 
 /**
  * @brief Reduce all four top faces into their column registers, LREG0-3, overlapping each face's
- *        fold chain with the next face's loads.
+ *        fold chain with the next face's loads, and hand the first bottom face off the same way.
  *
  * Face g lands in LREG g and occupies LREG g..g+3 while it folds, so face g+1's registers are
  * LREG g+1..g+4. Its highest register, LREG g+4, is outside face g's set and free before the
  * chain starts, so it is loaded there; the other three go in the slots the chain frees.
+ *
+ * Face 3 is no exception. It sits in LREG3-6, so LREG7 is free for its whole chain, and its folds
+ * free LREG6, LREG5 and LREG4 in that order -- exactly the order bottom face 0 wants its row
+ * groups 2, 1 and 0. The bottom bank therefore starts loading here instead of paying four
+ * unoverlapped loads of its own.
+ *
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
+ * @tparam IS_INT: Whether operands are integers
+ * @tparam TOP_0: Dest address of top face 0's first row group; TOP_1, TOP_2, TOP_3 likewise
+ * @tparam BOT_0: Dest address of bottom face 0's first row group, prefetched by face 3's chain
  */
 template <
     PoolType POOL_TYPE,
@@ -246,7 +267,8 @@ template <
     std::uint32_t TOP_0,
     std::uint32_t TOP_1,
     std::uint32_t TOP_2,
-    std::uint32_t TOP_3>
+    std::uint32_t TOP_3,
+    std::uint32_t BOT_0>
 inline void reduce_col_top_faces_in_place() {
     // Face 0 is the only one nothing prefetches for.
     reduce_col_load_row_group<MODE, p_sfpu::LREG0, TOP_0 + 0 * REDUCE_ROWS_PER_LOAD>();
@@ -255,17 +277,17 @@ inline void reduce_col_top_faces_in_place() {
     reduce_col_load_row_group<MODE, p_sfpu::LREG3, TOP_0 + 3 * REDUCE_ROWS_PER_LOAD>();
 
     reduce_col_load_row_group<MODE, p_sfpu::LREG4, TOP_1 + 3 * REDUCE_ROWS_PER_LOAD>();
-    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG0, p_sfpu::LREG1, TOP_1, true>();
+    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG0, p_sfpu::LREG1, TOP_1, true /*HAS_NEXT*/>();
 
     reduce_col_load_row_group<MODE, p_sfpu::LREG5, TOP_2 + 3 * REDUCE_ROWS_PER_LOAD>();
-    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG1, p_sfpu::LREG2, TOP_2, true>();
+    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG1, p_sfpu::LREG2, TOP_2, true /*HAS_NEXT*/>();
 
     reduce_col_load_row_group<MODE, p_sfpu::LREG6, TOP_3 + 3 * REDUCE_ROWS_PER_LOAD>();
-    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG2, p_sfpu::LREG3, TOP_3, true>();
+    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG2, p_sfpu::LREG3, TOP_3, true /*HAS_NEXT*/>();
 
-    // Face 3 folds with nothing to prefetch: the bottom faces own LREG4-7 and cannot start until
-    // this chain releases them.
-    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG3, p_sfpu::LREG3, 0, false>();
+    // Face 3 prefetches bottom face 0 through the free LREG7 and the three registers it frees.
+    reduce_col_load_row_group<MODE, p_sfpu::LREG7, BOT_0 + 3 * REDUCE_ROWS_PER_LOAD>();
+    reduce_col_fold_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG3, p_sfpu::LREG4, BOT_0, true /*HAS_NEXT*/>();
 }
 
 /**
@@ -305,26 +327,27 @@ inline void reduce_col_bottom_face_prefetching() {
 /**
  * @brief Reduce all four bottom faces into the column registers LREG0-3, overlapping each face's
  *        fold chain with the next face's loads.
+ *
+ * @note Bottom face 0 is already in LREG4-7 on entry: reduce_col_top_faces_in_place loaded it in
+ *       top face 3's chain, so this runs no unoverlapped loads at all.
+ *
+ * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
+ * @tparam IS_INT: Whether operands are integers
+ * @tparam BOT_1: Dest address of bottom face 1's first row group; BOT_2, BOT_3 likewise
  */
 template <
     PoolType POOL_TYPE,
     std::uint32_t MODE,
     bool IS_INT,
-    std::uint32_t BOT_0,
     std::uint32_t BOT_1,
     std::uint32_t BOT_2,
     std::uint32_t BOT_3>
 inline void reduce_col_bottom_faces_into() {
-    // Face 0 is the only one nothing prefetches for.
-    reduce_col_load_row_group<MODE, p_sfpu::LREG4, BOT_0 + 0 * REDUCE_ROWS_PER_LOAD>();
-    reduce_col_load_row_group<MODE, p_sfpu::LREG5, BOT_0 + 1 * REDUCE_ROWS_PER_LOAD>();
-    reduce_col_load_row_group<MODE, p_sfpu::LREG6, BOT_0 + 2 * REDUCE_ROWS_PER_LOAD>();
-    reduce_col_load_row_group<MODE, p_sfpu::LREG7, BOT_0 + 3 * REDUCE_ROWS_PER_LOAD>();
-
-    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG0, BOT_1, true>();
-    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG1, BOT_2, true>();
-    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG2, BOT_3, true>();
-    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG3, 0, false>();
+    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG0, BOT_1, true /*HAS_NEXT*/>();
+    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG1, BOT_2, true /*HAS_NEXT*/>();
+    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG2, BOT_3, true /*HAS_NEXT*/>();
+    reduce_col_bottom_face_prefetching<POOL_TYPE, MODE, IS_INT, p_sfpu::LREG3, 0 /*NEXT_BOT*/, false /*HAS_NEXT*/>();
 }
 
 /**
@@ -351,15 +374,24 @@ inline void reduce_col_tile() {
 
     // Each group collects its partial in its own register, LREG0-3, so all four are live at once.
     // Top faces first, in register order: the group owning LREG needs LREG..LREG+3 free. Each
-    // face's dependent fold chain carries the next face's loads in the slots it frees.
-    reduce_col_top_faces_in_place<POOL_TYPE, MODE, IS_INT, TOP_0, TOP_1, TOP_2, TOP_3>();
+    // face's dependent fold chain carries the next face's loads in the slots it frees, and face 3
+    // carries bottom face 0's.
+    reduce_col_top_faces_in_place<
+        POOL_TYPE,
+        MODE,
+        IS_INT,
+        TOP_0,
+        TOP_1,
+        TOP_2,
+        TOP_3,
+        TOP_0 + REDUCE_FACE_PAIR_STRIDE>();
 
-    // Bottom faces next, all four through LREG4-7, each folded into its group's register.
+    // Bottom faces next, all four through LREG4-7, each folded into its group's register. Face 0
+    // is already loaded.
     reduce_col_bottom_faces_into<
         POOL_TYPE,
         MODE,
         IS_INT,
-        TOP_0 + REDUCE_FACE_PAIR_STRIDE,
         TOP_1 + REDUCE_FACE_PAIR_STRIDE,
         TOP_2 + REDUCE_FACE_PAIR_STRIDE,
         TOP_3 + REDUCE_FACE_PAIR_STRIDE>();
