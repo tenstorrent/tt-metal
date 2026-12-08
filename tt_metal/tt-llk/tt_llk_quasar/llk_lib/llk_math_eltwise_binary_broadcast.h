@@ -228,7 +228,6 @@ template <BroadcastType BROADCAST_TYPE>
 inline void _llk_math_eltwise_binary_broadcast_row_col_phase_major_(const MathFidelitySchedule fidelity, const std::uint32_t num_faces, const bool acc_to_dest)
 {
     static_assert(BROADCAST_TYPE == BroadcastType::ROW || BROADCAST_TYPE == BroadcastType::COL, "row/column phase-major broadcast needs ROW or COL");
-    static_assert(MAX_FACE_R_DIM / ELTWISE_MATH_ROWS == 2, "phase-major row/column broadcast needs two row groups per face");
     constexpr bool COL                = BROADCAST_TYPE == BroadcastType::COL;
     constexpr std::uint32_t BCAST     = COL ? p_elwise::SRCB_BCAST_COL : p_elwise::SRCB_BCAST_ROW;
     constexpr std::uint32_t srcb_step = COL ? ELTWISE_MATH_ROWS : 0;
@@ -345,9 +344,10 @@ inline void _llk_math_eltwise_binary_broadcast_init_(
             phase_major = true;
         }
     }
-    else if constexpr (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
+    else if constexpr (
+        ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi && MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS)
     {
-        // One-face HiFi2 and faces under 16 rows keep the old order.
+        // The schedule issues two row groups per face. One-face HiFi2 and faces under 16 rows keep the old order.
         const bool use =
             (fidelity.phase_count > 1) & (tensor_shape.face_r_dim == MAX_FACE_R_DIM) & ((fidelity.phase_count > 2) | (tensor_shape.total_num_faces() > 1));
         if (__builtin_expect(use, 0))
