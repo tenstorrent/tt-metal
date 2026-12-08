@@ -1357,7 +1357,8 @@ def assert_sigmoid_edge_result(
 ) -> None:
     """
     Every lane within SIGMOID_EDGE_ATOL / SIGMOID_EDGE_RTOL of the fp64 reference, and the lanes the
-    reference has no value for as below.
+    reference has no value for as below. The sign of a zero result is not checked: silu multiplies through
+    SFPMUL, a MAD whose addend is +0.0, so silu(-0.0) can come back as +0.0.
 
     Silu of -inf and of a NaN is NaN (-inf times a zero sigmoid). Sigmoid of a NaN depends on its sign:
     the kernel negates the input and a negated positive NaN turns the exponential path into a finite
@@ -3028,7 +3029,7 @@ def test_eltwise_unary_sfpu_sigmoid_edges_quasar(
     format_variant,
     input_dimensions,
 ):
-    """sigmoid and silu on signed zeros, infinities, NaNs of either sign and the exp overflow range.
+    """sigmoid and silu on zeros of both signs, infinities, NaNs of either sign and the exp overflow range.
 
     See prepare_sigmoid_edge_inputs for the stimulus and assert_sigmoid_edge_result for the bound.
     """
