@@ -143,3 +143,24 @@ No other project's run is preempted or stopped.
 3. Step 5: `ttp config FastH3 delivery.checks_spill_hosts '["yyz2-d26u02"]'`, checks.spill_wrap_cmd,
    checks.spill_pre_cmd (old values: all unset); record each undo; note `CHECKS spill: <host>, <what moved>, <undo>`.
    Open: whether the host must also be in the account pool checks.spill_hosts (user-only): if so, hand back.
+
+## Run 5472 (21:45 PST 12-07, after blx04's reboot at 21:36 PST)
+- stage1476b died with the reboot; it was not started again (coordinator's update: no detached job that only waits).
+- The wait is now model-free: retry_when is the probe below (forward 127.0.0.1:2254 listens and one ssh `true`
+  works), on_pass_cmd is `tt-project/t1476/stage-when-up.sh yyz2-d26u02 once`: one stage try, cut at 540 s (the
+  daemon gives an on_pass_cmd 600 s, waiting.on_pass_timeout_s), last lines on stdout, one `ttp note`, no hand-off
+  written, so the task wakes at standard tier with the output tail either way.
+  probe: ss -ltn | grep -Eq '127\.0\.0\.1:2254 ' && timeout 25 tt-project/harness/bin/ssh -o BatchMode=yes
+         -o ConnectTimeout=10 yyz2-d26u02 true </dev/null 2>/dev/null
+- At 21:45 PST no yyz2 forward listens on blx04 (ss: none of 2252-2254): the Mac bridge has not come back after
+  the reboot.
+- Gate at 21:45 PST (`ttp checks --slot-status`, read only): task 1463's run 5469 (pid 420510) is parked: "the
+  host's load of 40.0 plus this run's 8 workers is not under its 32 cores (checks.load_guard); no check starts here
+  until it drops". Load 1/5/15 min 40.0/34.5/18.0; the host-wide queue has 5 runs of a cap of 4 (four sulphur runs,
+  one ttproject push). So the reboot did not free the gate. Nothing granted or changed.
+
+### Next (on the wake after the on_pass_cmd)
+1. Read the output tail: STAGE_OK -> post its du line. rc 124: the try was cut at 540 s; start the rest as
+   `ttp detach stage1476c --idle-ok "copies to the spill host" -- tt-project/t1476/stage-when-up.sh yyz2-d26u02`.
+   rc 75: STAGE_GUARD (a serving worker or a hold on the box): wait on the same probe.
+2. Then steps 4 and 5 as listed above (spill probe, one real checks run of t1463-land's newest head, config keys).
