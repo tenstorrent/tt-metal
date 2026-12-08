@@ -60,6 +60,7 @@ END = os.environ.get("T1205_END", "")
 ADAPTER = os.environ.get("T1205_ADAPTER", "")
 FIRST = os.environ.get("T1205_FIRST", "flash")
 VSA = os.environ.get("T1474_VSA", "")  # arm V: the sparsity of the author's VSA config; unset: no vsa_config
+LADDER = os.environ.get("T1474_LADDER", "")  # arms LD, LP: padded lengths added as rungs to the tree's 4x8 ladder
 PLAN = [x for x in os.environ.get("T1205_PLAN", "e").split(",") if x]
 CASES = json.loads(Path(os.environ["T1205_CASES"]).read_text())
 FRAMES = 243  # each clip sets REQUEST["num_frames"] from its plan token
@@ -280,6 +281,7 @@ def _render(pipeline, c, req, image, first, last):
         "rendered_by": type(pipeline).__name__,
         "sol_schedule": repr(getattr(pipeline, "_sol_schedule", None)),
         "vsa_sparsity": VSA or None,
+        "extra_rungs": LADDER or None,
         "dynamic_length": getattr(pipeline, "dynamic_length", None),
         "events_denoise": len(steps),
         "sigmas": [s["sigma"] for s in steps],
@@ -343,7 +345,9 @@ def _run(mesh_device):
         pipeline = pt.MiniMaxH3TurboPipeline.create_pipeline(**common, lora_path=ADAPTER, lora_strength=1.0)
     else:
         vsa = {"vsa_config": pm.MiniMaxH3VSAConfig(sparsity=float(VSA))} if VSA else {}
-        pipeline = MiniMaxH3FlashPipeline.create_pipeline(**common, flash_path=FLASH, **vsa)
+        extra = {int(x) for x in LADDER.split(",") if x}
+        ladder = {"bucket_ladder": tuple(sorted(set(pm.MINIMAX_H3_BUCKET_LADDER_4X8) | extra))} if extra else {}
+        pipeline = MiniMaxH3FlashPipeline.create_pipeline(**common, flash_path=FLASH, **vsa, **ladder)
     live = FIRST
     setup = {
         "kind": "load",

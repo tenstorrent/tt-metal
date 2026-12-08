@@ -10,6 +10,8 @@
 #   flashp*   arm P, sparse (Sol-Attn): arm D with H3_SOL_ATTN=1
 #   flashx*   arm X, the author's length mode, dense: MINIMAX_H3_DYNAMIC_LENGTH=1, LTX_TRACED unset
 #   flashv*   arm V, the author's mechanism: arm X with vsa_config=MiniMaxH3VSAConfig(sparsity=0.9) (T1474_VSA=0.9)
+#   flashld*  arm LD: arm D with the 10 s cells' own padded lengths as extra rungs (T1474_LADDER=73728,75776,77824)
+#   flashlp*  arm LP: arm P with the same extra rungs
 # Set for every clip alike: MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 (no warm-up runs anyway). Host load (uptime) is
 # printed at the start and the end of the job and kept in <out>/load.txt.
 # exit: 0 the plan is kept, 7 stopped by the clock or a signal (resumable), 6 the test failed, 2/3 bad input.
@@ -49,6 +51,8 @@ flashp3*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=1 H3_SOL_DENSE_STEPS=3 ;;
 flashp*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=1 ;;
 flashx*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_DYNAMIC_LENGTH=1; unset LTX_TRACED ;;
 flashv*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_DYNAMIC_LENGTH=1 T1474_VSA=0.9; unset LTX_TRACED ;;
+flashld*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1474_LADDER=${T1474_RUNGS:-73728,75776,77824} ;;
+flashlp*) export MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=1 T1474_LADDER=${T1474_RUNGS:-73728,75776,77824} ;;
 *) echo "T1205_INPUT unknown label $LABEL"; exit 2 ;;
 esac
 unset T1205_FIRST  # every job builds Flash
@@ -69,7 +73,7 @@ for f in $T1205_ADAPTER $LEAF $HLEAF $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/
   [ -e "$f" ] || { echo "T1205_INPUT missing $f"; exit 3; }
 done
 [ -z "$(find $TT_DIT_CACHE_DIR -maxdepth 4 -xtype l 2>/dev/null | head -1)" ] || { echo "T1205_INPUT broken link under $TT_DIT_CACHE_DIR"; exit 3; }
-SW="$(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|PROMPT|DYNAMIC)|H3_VAE_DECODER|LTX_TRACED|T1474_VSA)' | sort | tr '\n' ' ')"
+SW="$(env | grep -E '^(H3_SOL|MINIMAX_H3_(AGMM|QKV|FF_UP|SDPA|STEP_CACHE|ADALN|LOWRES|PROMPT|DYNAMIC)|H3_VAE_DECODER|LTX_TRACED|T1474_VSA|T1474_LADDER)' | sort | tr '\n' ' ')"
 [ "$BUDGET" != check ] || { echo "T1205 check ok: $LABEL on $SHA, build $BUILD, plan $PLAN, optional ${OPT:-none}, flash leaf $DIG, load switches $SW"; exit 0; }
 if [ "${T1205_COLLECT:-}" = 1 ]; then  # CPU only: the driver's imports and names, no device opened
   DRV=$W/models/tt_dit/tests/models/minimax_h3/drive_t1205_${LABEL}_collect.py
