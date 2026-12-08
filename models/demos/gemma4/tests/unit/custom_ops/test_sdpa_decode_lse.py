@@ -19,6 +19,10 @@ program config):
   of the (4, 1) column (the 26B-A4B: two KV heads on chip pairs, 8 q heads) at 32K and 86K keys -- each part against
   torch over its keys, the parts merged against torch (PCC >= 0.999 with fp32 dest) and the single full call, and
   the model's device merge (``group_merge`` / ``pair_merge`` over the TP axis) summed per group;
+* K from V (``k_tiles``: the rotated K tiles from the K cache, the rest from V, q carrying the scale) in the
+  single-chip, half-block, pair and group modes and through the model's call (``pair_split_sdpa`` with the view's
+  q scale): bit for bit with the plain op on a K tied to V by an exact scale, within 5e-4 PCC of it with a
+  per-dim scale;
 * ``sdpa_prefill_splitk`` (inside the pair-merge cases): the pair-sharded prefill's three-way merge, the served
   causal call against torch and the stock chunked SDPA, and a served-like shape (several Q chunks, the automatic
   split count): the plan covers every (head, q chunk, k chunk) once, the merged statistics' LSE against torch, a
@@ -28,10 +32,11 @@ Torch thresholds: the ``fp32_dest`` compute config must beat ``PCC_MIN`` against
 ``stock`` config (bf16 dest, the op default) measures 0.9974-0.9986 against it on these random inputs, so there the
 contract is the bitwise match with the stock op and a merge that loses at most 1e-3 PCC against the full call.
 
-A CI subset runs ungated (the 12B unit leg, bh_quietbox_2; ``CI_SUBSET`` below): the single-chip calls at B = 1 and
-B = 4 over 4K keys in both compute configs, the out-of-contract refusals, and the 12B's group split on the (1, 4) row
-at 32K keys. Everything else is gated (the 64K cases allocate ~0.3 GB of cache per row and the B=4 case a 1 GB torch
-mirror):
+A CI subset runs ungated (the 12B unit leg, bh_quietbox_2; ``CI_SUBSET`` below): the single-chip calls at B = 1
+and B = 4 over 4K keys in both compute configs, K from V at B = 4 (an exact scale at 4 heads, a per-dim one at 32
+heads), the out-of-contract refusals, and the split on the (1, 4) row at 32K keys: G = 4 (the 12B's group split) and
+G = 2 (the pair split's program, K from V on by default on the 31B Galaxy line). Everything else is gated (the 64K
+cases allocate ~0.3 GB of cache per row and the B=4 case a 1 GB torch mirror):
 
     GEMMA4_SDPA_LSE_TEST=1 pytest models/demos/gemma4/tests/unit/custom_ops/test_sdpa_decode_lse.py
 
@@ -75,19 +80,20 @@ SCALE = 1.0  # the model's scale
 gated = pytest.mark.skipif(
     not os.environ.get(GATE_ENV), reason=f"device checks of sdpa_decode_lse: set {GATE_ENV}=1 to run them"
 )
-# The cases that run without the gate (the CI subset): (B, Hq, pos, cfg) of the single-chip check, and the group split
-# (mesh, parts, axis, Hq, B, pos, cfg) of the 12B on the (1, 4) row
+# The cases that run without the gate (the CI subset): (B, Hq, pos, cfg) of the single-chip check, and the splits
+# (mesh, parts, axis, Hq, B, pos, cfg) on the (1, 4) row: G = 4 (the 12B) and G = 2 (the pair split's program)
 CI_SUBSET = {
     (1, 4, 4095, "stock"),
     (1, 4, 4095, "fp32_dest"),
     (4, 4, 4095, "stock"),
     (4, 4, 4095, "fp32_dest"),
     (4, 4, 4095, "fp32_dest+kfv"),
+    (4, 32, 4095, "stock+kfv_rand"),
 }
 # K from V (``k_tiles``): the 31B global layers' rotated head-dim tiles (proportional RoPE over a quarter of 512 dims:
 # dims 0-63 and 256-319); K = V * s on every other dim, s the k_norm weight the caller folds into q
 K_TILES = (0, 1, 8, 9)
-GROUP_CI_SUBSET = {((1, 4), 4, 1, 16, 1, 32767, "fp32_dest")}
+GROUP_CI_SUBSET = {((1, 4), 4, 1, 16, 1, 32767, "fp32_dest"), ((1, 4), 2, 1, 8, 1, 32767, "fp32_dest")}
 # the pair merge (incl. the pair-split prefill's 128-token K chunk against one page per chunk): (B, pos, cfg)
 PAIR_MERGE_CI_SUBSET = {(1, 4095, "fp32_dest")}
 
@@ -1179,14 +1185,15 @@ def test_sdpa_decode_lse_pair_split_on_two_chips(mesh_device, device_params, B, 
 
 def _group_cases():
     """(mesh, parts, axis, Hq) per line orientation, each on the mesh whose split axis is the 4-chip line: the 12B
-    (G = 4, 16 q heads) on the (1, 4) row, the 26B-A4B (G = 2 over axis 0, 8 q heads) and the 12B on the (4, 1) column;
+    (G = 4, 16 q heads) and the pair split (G = 2: the 31B Galaxy line's program, no split-parts define) on the (1, 4)
+    row, the 26B-A4B (G = 2 over axis 0, 8 q heads) and the 12B on the (4, 1) column;
     rows at 32K / 86K keys, B = 4 adding a row shorter than one chunk (three of its four parts empty), a half-length
     row and a skipped row."""
     fabric = {"fabric_config": ttnn.FabricConfig.FABRIC_1D}
     out = []
     for cfg in ("stock", "fp32_dest"):
         for B, pos in ((1, 32767), (1, 86015), (4, 86015)):
-            for mesh, parts, axis, Hq in (((1, 4), 4, 1, 16), ((4, 1), 2, 0, 8), ((4, 1), 4, 0, 16)):
+            for mesh, parts, axis, Hq in (((1, 4), 4, 1, 16), ((1, 4), 2, 1, 8), ((4, 1), 2, 0, 8), ((4, 1), 4, 0, 16)):
                 key = (mesh, parts, axis, Hq, B, pos, cfg)
                 out.append(
                     pytest.param(

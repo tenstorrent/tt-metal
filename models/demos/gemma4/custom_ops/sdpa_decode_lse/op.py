@@ -69,7 +69,8 @@ every head-dim tile outside ``k_tiles`` (Gemma 4's global layers: s = w_k, ``k_t
 rotates), the reader takes only the ``k_tiles`` tiles of each key row from the K cache and the others from the V tiles
 it already holds in L1 (``kernels/k_from_v.hpp``), and the caller passes q * s (s = 1 on ``k_tiles``), so the scores
 are q . K. Paged, non-multicast K only, K and V caches of one dtype and shape. O and the statistics are the plain
-op's on (q, K) up to the rounding of V * s and q * s (bit for bit when both are exact, e.g. s a power of two).
+op's on (q, K) up to the rounding of V * s and q * s (bit for bit when both are exact: s a power of two, and on a
+bfloat8_b cache constant over each 16-element exponent group).
 
 Contract (``unsupported_reason`` refuses the rest with the reason; the caller keeps the stock op):
 ``q [1, B, Hq <= 32, D]`` bf16 TILE interleaved (DRAM or L1; a height-sharded q must be moved to DRAM first, as

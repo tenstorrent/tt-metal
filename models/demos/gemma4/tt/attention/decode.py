@@ -392,6 +392,7 @@ def pair_split_sdpa(
     mesh_config,
     ccl_manager,
     group=False,
+    k_from_v=True,
 ):
     """One chip's pair-split decode attention merged with its partner's: ``SdpaDecodeLse(pair_split=True)`` over
     this chip's half (``c % 2``) of the row's key chunks, with the stock call's program config and compute config,
@@ -405,7 +406,10 @@ def pair_split_sdpa(
 
     ``group`` (``GEMMA4_SDPA_GROUP_SPLIT``, ``weights`` the group view): part ``i % G`` of the keys on device ``i`` of
     the view's TP axis (``weights.split_parts`` / ``split_axis``), merged by ``pair_merge`` (G = 2) or ``group_merge``
-    (G > 2); the caller scales a refused call's stock output by ``1 / G``. Never half-block."""
+    (G > 2); the caller scales a refused call's stock output by ``1 / G``. Never half-block.
+
+    ``k_from_v=False`` reads every K tile from the K cache even where the view sets ``k_tiles`` (the vision-row
+    prefill recompute: K from V is measured on the decode call only)."""
     from models.demos.gemma4.custom_ops.sdpa_decode_lse import SdpaDecodeLse
 
     parts = int(weights.split_parts) if group else 2
@@ -421,7 +425,7 @@ def pair_split_sdpa(
     )
     half_block = kv_pair_shard_enabled() and not group
     # GEMMA4_SDPA_K_FROM_V: K's rotated tiles from the K cache, V * w_k elsewhere (w_k folded into q below)
-    k_tiles = weights.k_tiles  # K from V (set on the pair / group view, weights._load_pair_weights)
+    k_tiles = weights.k_tiles if k_from_v else None  # set on the pair / group view, weights._load_pair_weights
     # pair_split=True: the half-block mode runs on the pair split's meshes too (one program per column parity)
     reason = SdpaDecodeLse.unsupported_reason(
         tt_q,
