@@ -3,6 +3,6 @@ What it does: on ErosMax (v1t) two-pass start-picture clips (10 s, 1344x768) the
 Key: MINIMAX_H3_CHROMA_RAMP_TRIM, on by default. MINIMAX_H3_CHROMA_RAMP_TRIM=0 turns it off; the clip is then byte for byte what the tree gave before.
 Cell: ErosMax v1t weights, two passes with the learned upscaler, start picture alone. Other cells do not change: on blx04 the fast stream clip and the HyperFlow 8-step clip came out equal to the base byte for byte.
 Rows (blx04, hedgehog start picture, seed 44, tested head 15bb9b9ec960): colour against the clip's own frame 0 at frames 1, 2, 4, 8, 24, 48, 120: on 0.997 1.002 0.999 1.000 0.998 1.000 1.016; off 1.028 1.039 1.044 1.045 1.044 1.045 1.063. Flicker: sign 0.356 against 0.359 with it, leaves 0.290 against 0.292. Fur detail, head dip and background are unchanged. It costs about 0.01 s a clip.
-Still owed: VBench (no scoring route off blx04 was up).
+@VB@.
 A second commit follows (it holds the clip at the colour of the start picture itself, key MINIMAX_H3_CHROMA_PICTURE_REF); you get a note when it is on ltx-rt.
 [Authored by AI]
