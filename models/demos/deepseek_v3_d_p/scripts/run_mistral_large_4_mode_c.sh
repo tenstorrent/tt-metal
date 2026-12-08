@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Mistral Large 4 in Mode C on one Blackhole Galaxy: the prefill runner under tt-run discovery on the 2x4x4
+# intragalaxy descriptor (two 4x4 tray-half stages, 36 layers each by compute_layer_split) with the model's one
+# manifest, mistral_large_4_4x4.json, and no layout overrides (no PREFILL_SP_AXIS, PREFILL_PP_LAYER_COUNTS, window or
+# chunk); then mistral_large_4_mode_c_prompt.py pushes the prompt, reads every layer's KVPE rows through the runner's
+# KV chunk table, compares them with a Mode R record and shuts the runner down.
+#
+# usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]
+#   Needs TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (the prepared cache root) and the whole Galaxy: it holds the host's
+#   device lock (/tmp/tt-device.lock, scripts/run_safe_pytest.sh's) from start to shutdown.
+set -euo pipefail
+
+OUT="$(realpath -m "${1:?usage: run_mistral_large_4_mode_c.sh <out dir> [<Mode R record>]}")"
+MODE_R="${2:+$(realpath "$2")}"
+: "${TT_METAL_HOME:?TT_METAL_HOME must be set}"
+: "${TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE:?set it to the prepared Mistral Large 4 cache root}"
+PY="${PYTHON:-${TT_METAL_HOME}/python_env/bin/python}"
+MGD="${TT_METAL_HOME}/models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto"
+MANIFEST="${TT_METAL_HOME}/models/demos/deepseek_v3_d_p/tt/runners/manifests/mistral_large_4_4x4.json"
+TCP_INTERFACE="${PREFILL_TCP_INTERFACE:-ens5f0np0}"
+SERVICE_ID="ml4-mode-c-$$"
+TABLE="${OUT}/kv_chunk_table.pb"
+mkdir -p "${OUT}/ranks" "${OUT}/ttrun-cwd"
+stamp() { echo "[$(date -u +%FT%TZ)] $*"; }
+
+exec 9>/tmp/tt-device.lock
+stamp "waiting for the device lock"
+flock 9
+stamp "device lock held; rev $(git -C "${TT_METAL_HOME}" rev-parse --short HEAD) dirty: [$(git -C "${TT_METAL_HOME}" status --short | tr '\n' ' ')]"
+
+# tt-run forwards only TT_* and a few other prefixes to the ranks: every PREFILL_* goes in the rank command.
+cd "${OUT}/ttrun-cwd"
+setsid "${PY}" "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" \
+  --skip-executable-check \
+  --tcp-interface "${TCP_INTERFACE}" \
+  --force-rediscovery --mesh-graph-descriptor "${MGD}" --hosts "$(hostname)" \
+  --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${OUT}/ranks/runner -x PATH -x LD_LIBRARY_PATH" \
+  bash -c "cd '${TT_METAL_HOME}'; \
+    export PYTHONPATH='${TT_METAL_HOME}'; \
+    export PYTHONUNBUFFERED=1; \
+    export HF_HUB_OFFLINE=1; \
+    export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0; \
+    export PREFILL_MANIFEST='${MANIFEST}'; \
+    export PREFILL_H2D_SERVICE_ID='${SERVICE_ID}'; \
+    export PREFILL_ENABLE_MIGRATION=0; \
+    export PREFILL_MIGRATION_TABLE_PATH='${TABLE}'; \
+    export PREFILL_MIGRATION_DEVICE_MAP_PATH='${OUT}/device_map.json'; \
+    export LOGURU_LEVEL=INFO; \
+    exec '${PY}' -m models.demos.common.prefill.runners.prefill_runner" > "${OUT}/ttrun.log" 2>&1 &
+RUNNER_PID=$!
+cd "${TT_METAL_HOME}"
+stop_runner() {
+  kill -0 "${RUNNER_PID}" 2>/dev/null || return 0
+  stamp "stopping the runner"
+  kill -- "-${RUNNER_PID}" 2>/dev/null || true
+  timeout 60 tail --pid="${RUNNER_PID}" -f /dev/null || kill -KILL -- "-${RUNNER_PID}" 2>/dev/null || true
+}
+trap stop_runner EXIT
+
+# Bring-up, weight load, compile and trace capture of 36 layers a rank, then the table.
+WAIT_SECS="${MODE_C_TABLE_WAIT_SECS:-3600}"
+for ((t = 0; t < WAIT_SECS; t += 30)); do
+  [ -f "${TABLE}" ] && break
+  kill -0 "${RUNNER_PID}" 2>/dev/null || { stamp "the runner exited before publishing its KV table"; exit 1; }
+  stamp "runner starting ($(cat "${OUT}"/ranks/runner/*/rank.*/stdout 2>/dev/null | wc -l) rank log lines)"
+  sleep 30
+done
+[ -f "${TABLE}" ] || { stamp "no KV table within ${WAIT_SECS}s"; exit 1; }
+stamp "KV table published: ${TABLE}"
+
+set +e
+PYTHONPATH="${TT_METAL_HOME}" PREFILL_H2D_SERVICE_ID="${SERVICE_ID}" PREFILL_MIGRATION_TABLE_PATH="${TABLE}" \
+  PREFILL_MIGRATION_DEVICE_MAP_PATH="${OUT}/device_map.json" HF_HUB_OFFLINE=1 \
+  "${PY}" "${TT_METAL_HOME}/models/demos/deepseek_v3_d_p/scripts/mistral_large_4_mode_c_prompt.py" \
+  --out "${OUT}/mode_c_kvpe.pt" ${MODE_R:+--mode-r "${MODE_R}"} 2>&1 | tee "${OUT}/client.log"
+RC=${PIPESTATUS[0]}
+set -e
+stamp "client exit ${RC}; waiting for the runner to drain"
+timeout 300 tail --pid="${RUNNER_PID}" -f /dev/null || true
+stamp "done (client ${RC})"
+exit "${RC}"
