@@ -4,7 +4,7 @@ description: >
   Root-cause an LLK perf regression on Wormhole or Blackhole to the cycle and give a verdict:
   justified (approve or label) or not (fix, with measured numbers). Use when the LLK perf gate
   flags a PR, when someone asks "why is PR X slower", "can this regression bypass the gate",
-  or "is this slowdown real", and for every PR of a stack whose gate did not run against its parent.
+  "can we accept this regression", or "is this slowdown real", and for every PR of a stack whose gate did not run against its parent.
   Wormhole and Blackhole only; not Quasar.
 ---
 
@@ -49,7 +49,8 @@ arch, run type, marker, config, base and head cycles, delta, gate run id, base S
 - **Merge gate result**: stage 2 there runs only in the time left in each test leg. Rows marked
   "not re-measured" are neither confirmed nor placement. Get a full stage 2 from the PR gate
   (tools.md).
-- Convert each row to cycles per tile (cycles / (tiles × loop factor)). A delta that is the same
+- Convert each row to cycles per tile (cycles / (tiles × loop factor); for matmul, tiles =
+  `num_tiles_in_block` × `num_blocks`, the output tiles). A delta that is the same
   for every output format points at the unpack thread, one that is the same for every input
   format points at pack.
 - Cluster the rows: same test module + same marker + same direction = one cluster. Split a
@@ -133,11 +134,18 @@ Done when: the causal arm behaves as predicted, and each fix candidate has base 
 | Verdict | Meaning | Default action |
 |---|---|---|
 | PLACEMENT | same work; only addresses or start timing moved | justified, label |
-| TEST-CHANGE | delta comes from a corrected test; LLK neutral at equal test arguments | justified |
+| TEST-CHANGE | delta comes from a corrected test; LLK neutral at equal test arguments | justified, label |
 | PHASE | same work, different inter-thread phase | justified if no LLK fix exists and the effect goes both ways |
 | MORE-WORK | the measured loop does more work | fix, or justify by a functional need with numbers |
 | HARNESS | measurement infrastructure changed | fix the harness, not the PR |
 | UNEXPLAINED | chain incomplete | not justified yet; say what is missing |
+
+"Label" = a person listed in `.github/llk-perf-approvers` adds `llk-perf-accept-regression`.
+
+When the diff changes no LLK library file, LLK is neutral by construction. The verdict is then
+TEST-CHANGE or HARNESS; for TEST-CHANGE, show that the test moved toward what the functional test
+or production does (for example a perf-only address shortcut replaced by the real buffer
+addresses). The cost of that move in the bottleneck thread is accepted.
 
 Write the PR comment from [references/evidence.md](references/evidence.md), then run
 `python3 scripts/public_lint.py <draft.md>`. A draft is ready only when the lint passes. A

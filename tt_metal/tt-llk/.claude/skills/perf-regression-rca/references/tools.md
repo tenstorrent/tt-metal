@@ -18,6 +18,9 @@
   (`perf_gate_report.points.csv` has every point), `llk-perf-gate-stage2-<arch>` (`stage2.json`:
   per row the deltas at each position and the threads whose loop code changed),
   `placement-nodes-<arch>` (pytest node ids).
+- `perf_gate_report.regressions.csv` has one row per flagged point with `test_module`,
+  `delta_cycles`, `delta_pct` and every parameter. Integer parameters can be written as `2.0`
+  or be empty: parse them with `int(float(x))` and skip empty values.
 - "No baseline was found" = the branch point was not measured (e.g. its job was cancelled):
   rerun the gate.
 - Stage 2 has no fingerprint for INIT, UNINIT and KERNEL rows, and its fingerprint counts

@@ -4,6 +4,13 @@ Rules from users and PR authors. They override `SKILL.md` and the other referenc
 first. Format: rule — source — why. When a rule makes a passage elsewhere wrong, fix that place
 too.
 
+- Before you ask an author for a fix, check that it removes an instruction from the measured
+  loop. A value that depends on the loop iterator cannot move out of the loop. Do not make
+  acceptance depend on a fix you did not measure. — PR author, 2026-12 — a proposed move of the
+  pack result address out of the tile loop changed nothing on Blackhole.
+- A test that replaces a perf-only shortcut with the addressing of the functional test is a
+  corrected test. Its cost where that thread is the bottleneck is TEST-CHANGE, not a defect. —
+  PR author, 2026-12.
 - Do not call a cluster PLACEMENT only because the code is the same: also require unchanged test
   arguments and a stage-2 `placement` outcome. — PR review, 2026-12 — runtime parameters change
   the work without a code change.
