@@ -1,0 +1,14 @@
+{
+  "verdict": "pass",
+  "head": "754196020901",
+  "reviewed": "I read git diff 1e107b01c3ec..754196020901: it makes the three cuts as asked (the policy test is gone, the CHROMA_PICTURE_REF_GAINS comment keeps the reason but drops the figures, the _scaled oracle is gone) and changes nothing else. The commit message and parent are the same. I read the full range 15bb9b9ec960..754196020901 (+128/-24 over chroma_ramp.py, pipeline_minimax_h3.py, policy.py and test_decode_order) and the code around it: the start_picture call site (only first-anchored 'image' jobs, keyframes already RGB at canvas size), ChromaRampTrim's only caller, and the test helpers. The flat-clip check still catches a missing, doubled or frame-0-skipped picture gain, because it compares each frame's chroma to 0.95 +/- 0.005 with luma unchanged. I could not run the CPU tests here (this worktree's ttnn has no ttnn.comparison), so the 190 passed comes from the caller; the worktree stayed clean.",
+  "findings": [
+    {
+      "file": "models/tt_dit/pipelines/minimax_h3/policy.py",
+      "line": 487,
+      "what": "The CHROMA_RAMP_TRIM_GAINS comment still ends 'Both stay as decoded.' This range changed that: a clip outside the ramp band keeps its ramp but still takes the picture gain (e.g. a pan at ramp gain 0.995 with picture gain 0.95 gets every frame's chroma scaled by 0.95). Fix: change the last sentence to 'Both keep their ramp.' Comment only, no code change.",
+      "severity": "note",
+      "blocks": false
+    }
+  ]
+}

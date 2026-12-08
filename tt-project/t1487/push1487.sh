@@ -1,6 +1,6 @@
 #!/bin/bash
 # push1487.sh 1|2: start the push to ltx-rt of task 1487's first commit (1: land head 15bb9b9ec960, the per-clip ramp
-# trim) or second commit (2: head 1e107b01c3ec, the picture gain, form p0c), with `ttp push --detach` only (it rebases
+# trim) or second commit (2: head e1004b93bcb6, the picture gain, form p0c), with `ttp push --detach` only (it rebases
 # and runs the checks itself). Run by a worker run: the push gate reads $TTP_RUN_DIR. Safe to run twice.
 # 2 is refused until the first commit's subject is on origin/ltx-rt.
 # Exit 0: push started (marker in push<N>.marker beside this script) or a push of this head is recorded.
@@ -11,7 +11,7 @@ N=$1; D=$(cd "$(dirname "$0")" && pwd)
 P=/home/smarton/fasth3/tt-metal; TTP=$P/tt-project/harness/bin/ttp
 case "$N" in
   1) WT=$P/tt-project/worktrees/t1487-land; REVIEWED=15bb9b9ec9601964cb74102a7e5b4be672dc876e;;
-  2) WT=$P/tt-project/worktrees/t1487-p0c; REVIEWED=1e107b01c3ecc0ebfdceb008ae7ac3d0c921aa52;;
+  2) WT=$P/tt-project/worktrees/t1487-p0c; REVIEWED=e1004b93bcb6bb60cd945812fe8f9bcea51da18b;;
   *) echo "usage: push1487.sh 1|2"; exit 2;;
 esac
 [ -n "$TTP_RUN_DIR" ] || { echo "no \$TTP_RUN_DIR: run this from a worker run"; exit 6; }

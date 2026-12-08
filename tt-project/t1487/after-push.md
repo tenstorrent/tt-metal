@@ -16,9 +16,9 @@ Still owed: VBench (no scoring route off blx04 was up).
 
 Then: ttp obligation receipt o569 "<landed sha, rows file, sulphur note id>"
 
-## After push 2 (second commit, tested head 1e107b01c3ec; only after push 1 is on origin/ltx-rt and its rows P-1..P-5 pass)
+## After push 2 (second commit; device rows on head 1e107b01c3ec, reviewed and checked head e1004b93bcb6 = the same executed lines, astproof1487.sh; only after push 1 is on origin/ltx-rt, its rows P-1..P-5 pass and the three key-off lines of the rerun read equal)
 
-ttp note "landed: <SHA2> minimax_h3: ErosMax two-pass start-picture clips are held at the colour of the start picture (picture gain on top of the ramp trim; key MINIMAX_H3_CHROMA_PICTURE_REF, off at 0; MINIMAX_H3_CHROMA_RAMP_TRIM=0 turns both off; device rows on head 1e107b01c3ec; VBench owed if not scored)"
+ttp note "landed: <SHA2> minimax_h3: ErosMax two-pass start-picture clips are held at the colour of the start picture (picture gain on top of the ramp trim; key MINIMAX_H3_CHROMA_PICTURE_REF, off at 0; MINIMAX_H3_CHROMA_RAMP_TRIM=0 turns both off; device rows of blx04 jobs 055 and <off-arm job> on head 1e107b01c3ec; the landed head differs from it in tests and comments only, proven by an ast.dump comparison (python -I) of every changed file under models/tt_dit/pipelines: policy.py reads equal, tt-project/t1487/astproof1487.sh; lean review pass on e1004b93bcb6; VBench is owed: no scoring route off blx04 was up)"
 
 ttp note --to sulphur, text (fill the rows from device-p0c/read.txt):
 

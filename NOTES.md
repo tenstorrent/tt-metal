@@ -524,3 +524,67 @@ again, arm po) is 4th in blx04's line; chain `p0d1487` and read `readq1487` run 
 `tt-project/state/runs/5561/`). On wake: read the three `B1 picture key off` lines of
 `/home/smarton/fasth3/private/erosmax-colour/t1487/device-p0c/read.txt`, `touch tt-project/t1487/readq1487.judged`,
 post ROWS part 3, then the exact next steps above.
+
+## Run 5572 (03:53-04:10 PST 12-08): job 070 hung at load (no verdict), rerun as job 080; the review's cuts made
+
+Woken by the probe with "read ended (rc 4)". rc 4 = the device job did not end 0, so no read ran:
+`device-p0c/read.txt` is still job 055's read (same bytes as `read-job055.txt`); its `B1 ... DIFFER` lines are the
+void arm-2q result and are NOT job 070's. Nothing was judged, `readq1487.judged` was not written.
+
+### blx04 job 070 (arm po, tree 1e107b01c3ec): reaped as hung, a retry inside grace, not a finding
+- Log `/var/log/tt-device-broker/2026-12-08_112035_070.log`: started 03:45:30 PST, last job line
+  `[11:45:43] ... building the video VAE`, then the first error line
+  `[11:50:46] [broker] no output for 303s and no storage IO for 300s (limit 300s) — terminating this job as hung`;
+  STATUS hung, EXIT CODE 130 (SIGINT), RUNTIME 325.9 s. The broker's own health gate then ran `tt-smi -glx_reset`
+  (job 077, 34.8 s) and the fabric check (job 078); the device was released at 03:53 PST (hold job 079), 32/32 chips.
+- Same tree, driver and load switches as job 055, which passed that point in 7 s (next line there: `pin staging:
+  no free hugepages for a 1024 MiB ring ...` 1.5 s later; in 070 it never came). The commit's code does not run
+  during load. Host load average at the time 51.5 / 43.4 / 49.3, HugePages_Free 0. Cause of the stall not known.
+- Same spec (`spec-p2.txt`) resubmitted once: chain **p0e1487** (`chain1487q.sh p0e1487`, detached in run 5572),
+  blx04 **job 080**, queued 03:57 PST, third in line at 04:03 PST. The read waits behind it:
+  `readafter1487r.sh p0e1487`, detached as `readr1487` (`state/runs/5572/readr1487.rc`, rc 4 = job not 0).
+  A second hang would be a finding: then add `-o faulthandler_timeout=240` to the pytest call of
+  `/home/smarton/fasth3/data/t1487/job/run1487p.sh` for the stack, and tell the coordinator.
+
+### The review's three cuts (update of 03:35 PST), tests and comments only: p0c head is now **e1004b93bcb6**
+- Dropped `test_the_picture_gain_of_a_chroma_ramp_trim_job_is_on_unless_its_key_says_0` (test_policy).
+- `CHROMA_PICTURE_REF_GAINS` comment: the measured figures are out, the why stays.
+- `_scaled` oracle (9 lines) dropped; the flat-clip assertion now reads: handed == video, luma equal, one log line,
+  chroma magnitude of every frame over the flat clip's within 0.005 of the picture gain.
+- One more comment line from the lean review of 754196020901 (the head after the three cuts): the ramp band's comment
+  said "Both stay as decoded." which the second commit makes untrue; now "Both keep their ramp."
+- Heads: 1e107b01c3ec (device rows) -> 754196020901 (three cuts) -> **e1004b93bcb6** (that comment line). One commit
+  on 15bb9b9ec960, 129 added lines against it. `P0C.sha` and `push1487.sh 2` name e1004b93bcb6.
+- Proof that no executed product line changed (the device rows of jobs 055 and 080 stand for e1004b93bcb6):
+  `cd tt-project/worktrees/t1487-p0c && bash ../t1487/tt-project/t1487/astproof1487.sh 1e107b01c3ec e1004b93bcb6`
+  (python -I, ast.dump of both versions of every file under models/tt_dit/pipelines that differs), output:
+  ```
+  files that differ 1e107b01c3ec..e1004b93bcb6bb60cd945812fe8f9bcea51da18b:
+    models/tt_dit/pipelines/minimax_h3/policy.py
+    models/tt_dit/tests/models/minimax_h3/test_decode_order_minimax_h3.py
+    models/tt_dit/tests/models/minimax_h3/test_policy_minimax_h3.py
+  models/tt_dit/pipelines/minimax_h3/policy.py ast.dump equal (105776 characters)
+  ```
+  exit 0. So no extra device job is needed for the cut head.
+- Focused CPU tests on e1004b93bcb6 (`scratch/pytest1487.sh <p0c tree>` both test files): 190 passed in 45.6 s
+  (191 before, one test dropped).
+- Lean review (opus, tt-ponytail-review lane): pass on 754196020901 with that one comment note, then pass with no
+  findings on e1004b93bcb6: `tt-project/t1487/ponytail-e1004b93bcb6.json` (push1487.sh copies it for the gate).
+- `ttp checks --target origin/ltx-rt --worktree .../t1487-p0c` on e1004b93bcb6: detached as `checks1487s`
+  (`state/runs/5572/checks1487s.rc`, `.log`); waiting for a test slot (host load) at 04:03 PST.
+- `after-push.md`: the second landed note now names the ast proof and says VBench is owed.
+- GitHub from blx04 still refuses at 04:03 PST (`gh1487.sh` rc 1): no push yet.
+
+### Exact next step (next run)
+1. `cat tt-project/state/runs/5572/readr1487.rc`. 0: read `/home/smarton/fasth3/private/erosmax-colour/t1487/
+   device-p0c/read.txt` (check its date is after 04:10 PST) and judge the three `B1 picture key off` lines (arm po:
+   warm, second, cold against the first commit's head clip). All equal: `touch tt-project/t1487/readr1487.judged`,
+   post the `ROWS erosmax-colour picture-ref build` note (on-arm rows of job 055 + the off lines of job 080),
+   `ttp obligation progress o569`. DIFFER with the arm named right (`armenvp1487.py` proved po = 2p + key 0): stop
+   the second commit, hand the rows to the coordinator. rc 4: read `tt-project/t1487/p0e1487.results` and the job's
+   broker log; a second hang at load is a finding (see above).
+2. `cat tt-project/state/runs/5572/checks1487s.rc` (0 = checks passed on e1004b93bcb6; else read `.log`).
+3. `bash tt-project/t1487/gh1487.sh`: when it passes, `bash tt-project/t1487/push1487.sh 1`, wait on
+   `pushed1487.sh 1`, then the notes of `after-push.md`; then push 2 the same way (its gate: first commit on
+   origin/ltx-rt, off lines equal, checks passed).
+4. The wake probe is `tt-project/t1487/wake1487.sh` (run 5572's rc path, marker `readr1487.judged`).

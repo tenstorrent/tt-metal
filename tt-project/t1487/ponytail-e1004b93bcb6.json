@@ -1,0 +1,6 @@
+{
+  "verdict": "pass",
+  "head": "e1004b93bcb6",
+  "reviewed": "git diff 754196020901..e1004b93bcb6 changes one comment line in policy.py:487 ('Both stay as decoded.' became 'Both keep their ramp.'), which fixes the one note from the 754196020901 review. The parent (15bb9b9ec960) and the commit message are unchanged, and the worktree stayed clean. The rest of the range 15bb9b9ec960..e1004b93bcb6 is the code I reviewed at 754196020901 (verdict pass). I did not run the tests myself; the caller reports 190 CPU tests passed.",
+  "findings": []
+}
