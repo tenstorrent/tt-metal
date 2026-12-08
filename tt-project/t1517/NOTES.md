@@ -235,7 +235,7 @@ rows/refp-bgshift.txt (the sway). Then:
 If job 197 failed (rc not 0): quote the last 20 lines and the first error line of out/flasho1517refp/run.log; no 4th job.
 Then the hand-off: result.json with `message` (the chat answer), the four cells, `no_push`. No speed number.
 
-## Run 5780, 14:25 EST: read of job 3, the common part of the device errors, the conclusion (task ends `done`)
+## Run 5780, 14:20 EST: read of job 3, the common part of the device errors, the conclusion (task ends `done`)
 
 Job 3 (blx04 broker job 197, label flasho1517refp, 13:39-14:11 EST, exit 0). The log has the `T1517 ref-prompt on` line
 for the warm-up and the clip; the device's prompt rows are then 0.11 % from the reference's (rows/refp-prompt-runs.txt).
