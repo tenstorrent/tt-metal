@@ -70,3 +70,26 @@ Run 5513 (12-07 23:38 PST start).
 - Stay: rule1449.py and sat1449.py are byte-identical copies of task 1482's measuring scripts (cmp), kept so the
   rows match 1482's; the numbers in the drivers are the rule's frames, boxes and thresholds.
 - Next step: write result.json again (scan_fixed, scan_stays, new head) and stop. No build, device job or push.
+
+## 00:40 PST 12-08 (run 5524): coordinator's decision of 00:27 PST, addenda, prc guard table
+- Decision: form kept with the dead band (trim only for 0.93 <= g_8 < 0.990; outside: export byte for byte as
+  served). Before any code: addendum, one fresh-clip blx04 job, picture-referenced measure, ROWS ramp-confirm.
+- RULE.txt (/home/smarton/fasth3/private/erosmax-colour/RULE.txt) has two new addenda, earlier text unchanged:
+  00:2x PST (form prc, cell, P1-P4) and 00:33 PST (fresh clips F1 face s44, F2 tracking s44, F3 hedgehog s45; lines
+  for should-hold and really-changes clips; shapes line; picture-referenced read). F1's two static windows must be
+  named in RULE.txt before its clip is opened.
+- prc guard table (CPU, guard clips; /home/smarton/fasth3/private/erosmax-colour/t1487/prc/GUARD-TABLE.txt): all
+  groups hold. g_8: ex2 v1tp s44 0.9969 / s42 1.0039 / s43 1.0034 no trim; v1te ex2 s44 0.9914 no trim; owl 0.9854
+  trim holds; srv-fat 1.0010 no trim; srv-mot s44 0.9916 no trim, s42 0.9547 trim holds, s43 1.0089 no trim;
+  hedgehog s44/42/43 0.9619 0.9544 0.9522, export sha equal to task 1482's pr export.
+- Shapes (hedgehog s44): 15 s 768x768 g_8 0.9898 trims and sits 0.010 farther at 24/48/120 (line 0.005): MISS of the
+  shapes line -> the first landing covers 10 s 1344x768 start-picture requests only. 15 s 1344x768 and 5 s 1344x768
+  hold; portrait and square 10 s and 5 s portrait are outside the bound (no trim).
+- Drivers changed: ramp1487.py (HI 0.990), guard1487.sh (GUARD_X root, skip done), guardtable1487.py (GUARD_X).
+- Data folder /home/smarton/fasth3/data/t1487 (ledger 8154) is back in use for the confirm job.
+- Next step: the confirm job (b): stage /home/smarton/fasth3/data/t1487 (tree of origin/ltx-rt 9ef37adb150f by
+  git archive, reflink dit_cache/jit from /home/smarton/fasth3/data/t1482, frames {ex4,fa,tr}-first.png, cases.json),
+  copies of task 1482's drivers (worktrees/t1482/tt-project/t1482: drive_t1482.py, run1482.sh, chain1482.sh,
+  probe1482.sh, blx04-submit.sh, spec-ja.txt) with names changed and cases fa/tr added, CPU collect proof, lint,
+  gates, one 600 s preemptable job through chain_job under ttp detach --idle-ok. Then read (play pairs first), the
+  picture-referenced measure (c), ROWS erosmax-colour ramp-confirm, then build only if the fresh clips hold.

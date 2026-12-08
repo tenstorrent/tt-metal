@@ -3,12 +3,13 @@
 python -I guardtable1487.py            prints one block per clip and a verdict line per group
 """
 import json
+import os
 import pathlib
 import sys
 
 import numpy as np
 
-X = pathlib.Path("/home/smarton/fasth3/private/erosmax-colour/t1487")
+X = pathlib.Path(os.environ.get("GUARD_X", "/home/smarton/fasth3/private/erosmax-colour/t1487"))
 X1482 = pathlib.Path("/home/smarton/fasth3/private/erosmax-colour/t1482/rows")
 CF = ("2", "4", "8", "24", "48", "120")
 LF = ("0",) + CF

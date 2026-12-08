@@ -5,7 +5,7 @@
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 PY=/home/smarton/fasth3/tt-metal/python_env/bin/python
-F=/home/smarton/fasth3; SRC=$F/data/t1487; X=$F/private/erosmax-colour/t1487
+F=/home/smarton/fasth3; SRC=$F/data/t1487; X=${GUARD_X:-$F/private/erosmax-colour/t1487}
 mkdir -p $SRC $X
 guard_clip() {  # <scene> <name> <mp4> <record> <start picture, or - for the clip's own frame 0> [prb only]
   local sc=$1 n=$2 mp4=$3 rec=$4 pic=$5 only=$6 x=$X/$1

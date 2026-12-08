@@ -6,7 +6,8 @@
   info NAME MP4 OUT.json            the curve, the bound and chroma / own frame 0 on the decoded frames only
 Form pr is task 1482's (ramp1482.py, ramplut1482.py): r_k = chroma magnitude(k) / (0) for k = 1..8 on the chroma
 plane minus an 8 px border, smoothed 1-2-1, running maximum m_k; frames 1..8 get 128 + (P - 128) / m_k on U and V,
-later frames 1 / m_8; frame 0 and luma stay. The bound: 1 / m_8 outside 0.93-1.00 means no trim."""
+later frames 1 / m_8; frame 0 and luma stay. The bound (form prc, addendum of 00:2x PST 12-08): trim only for
+0.93 <= 1 / m_8 < 0.990; the read of 23:45 PST 12-07 ran with 0.93-1.00 (form prb). File tags stay "prb"."""
 import json
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-M, K, CF, LO, HI = 8, range(1, 9), (1, 2, 4, 8, 24, 48, 120), 0.93, 1.00
+M, K, CF, LO, HI = 8, range(1, 9), (1, 2, 4, 8, 24, 48, 120), 0.93, 0.990
 
 
 def bayer(n):
@@ -76,7 +77,7 @@ def main(mode, name, mp4, *rest):
     r, s, m = curve(vid, h, w)
     t_stat = time.perf_counter() - t0
     g8 = float(1 / m[-1])
-    ok = LO <= g8 <= HI
+    ok = LO <= g8 < HI
     t0 = time.perf_counter()
     new = ramp_trim(vid, h, w, m) if ok else vid
     t_apply = time.perf_counter() - t0
