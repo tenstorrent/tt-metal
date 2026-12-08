@@ -12,3 +12,10 @@
   bf1513fetch.sh (venv, ComfyUI 89f6f3d, video VAE sha 7c1f1314) -> job/fetch.log, fetch.done.
   Input s44.latent5d.npy = unpatchify of arm O seed 44 latent rows[1008:] (scratch/mklat.py; corr 0.9965 with ref p2-latent-video).
   Next: run bf1513decode.py (detached) -> out/A-s44/frames/*.png + decode.done; fetch frames, encode like the reference clip (task 1437 bfenc1437.sh / post1437.sh), measure L1/L2.
+
+## 2026-12-08 ~15:10 UTC state
+- Direction A decode started 15:03:59 UTC on yyz2-d35u08: log /mnt/raid/smarton/fasth3-t1513/job/decode-A-s44.log, done marker out/A-s44/decode.done, frames out/A-s44/frames/*.png (est. 30 min).
+  Next: encode with bfenc1437.sh-style command (the venv's imageio-ffmpeg, libx264 veryfast crf17 mbtree=0 yuv420p 24 fps, -framerate 24 -i frames/%04d.png), scp the mp4 to clips1513 source, add "A-s44|<mp4>" to clips1513.lst, run post1513.sh.
+- Arm S (job 136) finished 15:04 UTC; loop1513.sh continues SS, SA, SF (about 11 min each). "loop done" in loop1513.log.
+- post1513.sh (clips from clips1513.lst -> private/mystic-ref/{clips,diff,rows}; first1420 flicker, crisp band c) detached as post1513a for O and S three seeds + B-s44. Add new arms' yuv to the list as they arrive (names t13-<arm>-s<seed>; yuv names: O mysacc-ex4-4-E-s*, others mys-ex4-4-E-s*? check).
+- Remaining: crops (CROPS=1 post1513.sh) and look, table + stage split + note per RULE-1513, result.json (no_push).
