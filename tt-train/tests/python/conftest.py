@@ -68,7 +68,9 @@ def pytest_collection_modifyitems(config, items):
 # ---------------------------------------------------------------------------
 #
 # A system that is too small for the mesh a test wants should skip it. A system
-# that has the devices but still fails to open the mesh must fail.
+# that has the devices but still fails to open the mesh must fail. A test that
+# opens its own mesh calls the ``skip_if_host_too_small`` fixture, which also
+# checks the test's ``multi_device`` marker.
 
 
 def _num_available_devices() -> Optional[int]:
@@ -207,10 +209,27 @@ def _fresh_device_mesh(
         _restore_mgd_path(previous_mgd)
 
 
-@pytest.fixture(scope="session")
-def skip_if_host_too_small():
-    """``skip_if_host_too_small(shape, what)`` -- see ``_skip_if_host_too_small``."""
-    return _skip_if_host_too_small
+@pytest.fixture
+def skip_if_host_too_small(request):
+    """``skip_if_host_too_small(shape, what)`` -- see ``_skip_if_host_too_small``. A test that opens its mesh itself,
+    rather than through a fixture in ``_MULTI_DEVICE_FIXTURES``, calls this before opening it.
+
+    It also fails a test that needs more than one device but is not marked ``multi_device``: the single-device job
+    would skip it and the distributed job, which selects with ``-m multi_device``, would not collect it, so it would run
+    nowhere. The check comes before the skip, so the test fails on every runner, the single-device ones included.
+    Function-scoped because the check reads the requesting test's markers.
+    """
+
+    def check(shape: Sequence[int], what: str) -> None:
+        if math.prod(shape) > 1 and request.node.get_closest_marker("multi_device") is None:
+            pytest.fail(
+                f"{request.node.nodeid} needs a {tuple(shape)} mesh ({what}), so it must be marked "
+                "@pytest.mark.multi_device for the distributed CI job to run it",
+                pytrace=False,
+            )
+        _skip_if_host_too_small(shape, what)
+
+    return check
 
 
 @pytest.fixture(scope="session")
