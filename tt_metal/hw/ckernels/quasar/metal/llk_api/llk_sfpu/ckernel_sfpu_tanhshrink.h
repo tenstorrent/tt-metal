@@ -24,9 +24,11 @@ inline constexpr bool tanhshrink_bf16_whole_tile = false;
 //
 // Instruction count: a float literal that is not exactly bf16 costs two SFPLOADI, so
 //  - tanhshrink_init() parks three coefficients per dtype in vConstFloatPrgm0..2 (free operands),
-//  - the other bf16 coefficients and the fp32 c5, c6 are bf16-exact (one SFPLOADI each).
+//  - the other bf16 coefficients and the fp32 c5, c6 are bf16-exact (one SFPLOADI each),
+//  - bf16 declares Q2, Q3 and P0 before the loop, so they load once per loop trip, not per row.
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tanhshrink() {
+    const sfpi::vFloat bq2 = 4.78515625e-02f, bq3 = -1.055908203125e-02f, bp0 = 6.2255859375e-02f;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
@@ -34,7 +36,7 @@ inline void calculate_tanhshrink() {
 
         // --- small |x| path: tanhshrink(x) = x^3 * Q(x^2) ---
         // bf16 needs degree 3 in x^2; fp32 degree 6 (plain Horner: the even/odd split costs an extra op).
-        // Q0..Q2 live in vConstFloatPrgm0..2 for both dtypes (set in tanhshrink_init).
+        // fp32: Q0..Q2 in vConstFloatPrgm0..2; bf16: Q0, Q1 in vConstFloatPrgm0..1.
         sfpi::vFloat u = x * x;
         sfpi::vFloat Q;
         if constexpr (is_fp32_dest_acc_en) {
@@ -48,7 +50,7 @@ inline void calculate_tanhshrink() {
                 -2.50244140625e-03f,
                 4.177093505859375e-04f);
         } else {
-            Q = PolynomialEvaluator::eval(u, sfpi::vConstFloatPrgm0, sfpi::vConstFloatPrgm1, 4.78515625e-02f, -1.055908203125e-02f);
+            Q = PolynomialEvaluator::eval(u, sfpi::vConstFloatPrgm0, sfpi::vConstFloatPrgm1, bq2, bq3);
         }
         sfpi::vFloat result = x * u * Q;  // default = small path
 
@@ -60,7 +62,8 @@ inline void calculate_tanhshrink() {
                 sfpi::vFloat axc = sfpi::min(ax, 9.0f);
                 // e^(-2|x|) = 2^t = 2^j * 2^g with j = round(t) and g = t - j in [-0.5, 0.5]
                 // (exact reduction, no ln2 multiply).
-                sfpi::vFloat t = axc * -2.88539008178e+00f;
+                constexpr float kNeg2Log2e = -2.88539008178e+00f;
+                sfpi::vFloat t = axc * kNeg2Log2e;
                 const sfpi::vFloat c231 = 12582912.0f;  // 2^23 + 2^22
                 sfpi::vFloat tmp = t + c231;
                 sfpi::vFloat g = t - (tmp - c231);
@@ -73,9 +76,8 @@ inline void calculate_tanhshrink() {
                     5.5507119745e-02f,
                     9.6718287095e-03f,
                     1.3275146484375e-03f);
-                // 2^j via the exponent field: 0x4B3FFF81 = 0x4B400000 - 127 folds the bias into the subtract.
-                constexpr int kC231Bias = 0x4B3FFF81;
-                sfpi::vFloat scale = sfpi::setexp(1.0f, sfpi::as<sfpi::vInt>(tmp) - kC231Bias);
+                // 2^j via the exponent field: setexp reads bits [7:0], where tmp holds j, so j + 127 is the biased exponent.
+                sfpi::vFloat scale = sfpi::setexp(1.0f, sfpi::as<sfpi::vInt>(tmp) + 127);
                 sfpi::vFloat s = r * scale + 1.0f;  // 1 + e^(-2|x|), in [1, 1.14]
                 // 1/s by two Newton steps from the LUT seed. s is finite and >= 1, so the
                 // zero / infinity NaN guard of _sfpu_reciprocal_ is not needed.
@@ -91,7 +93,7 @@ inline void calculate_tanhshrink() {
                 // The poly crosses 1.0 monotonically near x~3.05 and stays >1 beyond, so the
                 // clamp to 1.0 holds the saturation tail exactly (including +/-inf).
                 sfpi::vFloat p = PolynomialEvaluator::eval(
-                    ax, 6.2255859375e-02f, sfpi::vConstFloatPrgm2, -4.12109375e-01f, 5.4443359375e-02f);
+                    ax, bp0, sfpi::vConstFloatPrgm2, -4.12109375e-01f, 5.4443359375e-02f);
                 p = sfpi::min(p, 1.0f);
                 sfpi::vFloat tanhx = sfpi::copysgn(p, x);  // tanh(-x) = -tanh(x)
                 result = x - tanhx;
