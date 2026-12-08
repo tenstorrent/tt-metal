@@ -20,8 +20,6 @@
 // true: main's one MOP per output tile) selects the per-tile form instead of the lib's row form, and in1_order is
 // the DEST row group order of in1 32x16 tiles, both chosen by the kernel at compile time. Init and execute must
 // pass the same values.
-//
-// Only row_mop reaches the lib until a lever reads the other parameters.
 template <
     MathFidelity math_fidelity,
     int THROTTLE_LEVEL = 0,
@@ -39,7 +37,7 @@ inline void llk_math_matmul_init_impl(
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim) {
-    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, row_mop>(
+    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop, 0, false, false, reuse_dir>(
         in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
 }
 
@@ -150,7 +148,7 @@ inline void llk_math_matmul_init(
         StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in1_id)),
         StateDiscard<bool>(get_operand_tile_r_dim(in0_id) < FACE_R_DIM)));
 
-    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, row_mop>(
+    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop, in1_order, reuse_dir, row_end_fold, half_end_fold, key_ct, key_rt>(
         get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
 }
 
@@ -265,7 +263,8 @@ inline void llk_math_matmul(
     const std::uint32_t dst_index,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
-    const std::uint32_t k_steps = 1) {
+    const std::uint32_t k_steps = 1,
+    const std::uint32_t held_a = matmul_held_a_init) {
     static_assert(num_faces == 4, "num_faces other than 4 is not supported in llk_math_matmul");
 
     // DPRINT("llk_math_matmul: calculated dest tiles = {}, max dest tiles = {} (dst_index={}, ct_dim={},
@@ -290,5 +289,6 @@ inline void llk_math_matmul(
         StateVal<OperationFpuMatmul::RtDim>(rt_dim),
         StateDiscard<std::uint32_t>(dst_index)));
 
-    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop>(dst_index, ct_dim, rt_dim, k_steps);
+    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop, reuse_dir, row_end_fold>(
+        dst_index, ct_dim, rt_dim, k_steps, held_a);
 }
