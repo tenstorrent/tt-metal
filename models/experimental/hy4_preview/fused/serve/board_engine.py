@@ -76,7 +76,26 @@ class BoardEngine:
             "prefill": 0, "decode": 0, "copy_in": 0, "copy_out": 0, "copy_pool": 0, "tables": 0, "tables_skipped": 0,
         }  # fmt: skip
         self.frames_copied = 0
+        # the host tier (a model built with host_frames: fused/kv_store/park.py): frames of host memory behind the
+        # pool that the chips push an evicted conversation's frames to and pull them back from
+        self.host_frames = int(getattr(model, "host_frames", 0) or 0)
+        if self.host_frames:
+            self.busy_s["host"] = 0.0
+            self.count.update(host_push=0, host_pull=0)
+        self.frames_pushed = self.frames_pulled = 0
+        # host_cost: a fixed part and a per-frame part a direction (False: push, True: pull), each a running mean of
+        # this engine's own calls, from the serving configuration's defaults until a call teaches it
+        from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+
+        self._host_fixed = {False: [ServeConfig.host_move_s, 0], True: [ServeConfig.host_move_s, 0]}
+        self._host_per = {False: [ServeConfig.host_push_per_frame_s, 0], True: [ServeConfig.host_pull_per_frame_s, 0]}
+        # the disk tier behind it (a model built with disk_frames: fused/kv_store/disk.py): host threads spill host
+        # frames to disk frames and load them back; no device time (not in busy_s)
+        self.disk_frames = int(getattr(model, "disk_frames", 0) or 0)
+        self.count.update(disk_spill=0, disk_load=0)
+        self.frames_spilled = self.frames_loaded = 0
         self.late_s = 0.0
+        self.loop_revision = None  # (serving_loop_revision's line, read by open / on_mesh before the build)
         self.last = {}  # operation -> seconds of its last call
         self._written = [[] for _ in range(self.rows)]  # the rows' frames as the device's tables hold them
         self.tables_written = None
@@ -124,12 +143,15 @@ class BoardEngine:
     @classmethod
     def _built(cls, build, kwargs) -> "BoardEngine":
         kwargs = dict(kwargs)
-        print(f"HY4_BE the serving loop that drives this engine: {serving_loop_revision()}", flush=True)
+        # (read once, here, before the model pins host memory: git runs in a child process; rule L5 of the tiers)
+        revision = serving_loop_revision()
+        print(f"HY4_BE the serving loop that drives this engine: {revision}", flush=True)
         kwargs.setdefault("pool_frames", "auto")
         clock = kwargs.pop("pass_clock", None)
         sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
         spin = kwargs.pop("spin_wait", None)  # (serve/spin_wait.py: the host busy for most of a pass's wait)
         engine = cls(build(**kwargs), clock=clock)
+        engine.loop_revision = revision
         if sync is not None:
             engine.model.dm.sync_before_read = bool(sync)
         if spin:
@@ -227,6 +249,74 @@ class BoardEngine:
         self.model.copy_pool(pairs)
         self.frames_copied += len(pairs)
         self._spent("copy", "copy_pool", t0)
+
+    def host_push(self, pairs: Sequence[tuple]) -> None:
+        """(pool frame, host frame) pairs: a conversation that leaves the pool keeps its rows in host memory."""
+        t0 = time.perf_counter()
+        self.model.host_push(pairs)
+        self.frames_pushed += len(pairs)
+        self._spent("host", "host_push", t0)
+        self._learn(False, len(pairs), self.last["host_push"])
+
+    def host_pull(self, pairs: Sequence[tuple]) -> None:
+        """(host frame, pool frame) pairs: the rows of a conversation that comes back."""
+        t0 = time.perf_counter()
+        self.model.host_pull(pairs)
+        self.frames_pulled += len(pairs)
+        self._spent("host", "host_pull", t0)
+        self._learn(True, len(pairs), self.last["host_pull"])
+
+    def _learn(self, pull: bool, frames: int, seconds: float) -> None:
+        """A call of ``frames`` frames took ``seconds``: two or more teach the per-frame part (what is left above
+        the fixed part, a frame), one the fixed part (what is left above one frame); neither goes below 0."""
+        if frames >= 2:
+            mean, n = self._host_per[pull]
+            sample = max((seconds - self._host_fixed[pull][0]) / frames, 0.0)
+            self._host_per[pull] = [(mean * n + sample) / (n + 1), n + 1]
+        elif frames == 1:
+            mean, n = self._host_fixed[pull]
+            sample = max(seconds - self._host_per[pull][0], 0.0)
+            self._host_fixed[pull] = [(mean * n + sample) / (n + 1), n + 1]
+
+    def host_cost(self, frames: int, pull: bool) -> float:
+        """Seconds a push (pull) of ``frames`` frames is expected to take: what the loop sizes its slices by."""
+        return self._host_fixed[bool(pull)][0] + self._host_per[bool(pull)][0] * frames
+
+    def host_same(self, pairs: Sequence[tuple]) -> None:
+        """(pool frame, host frame) pairs the store frees while it keeps their rows only in those host frames: a
+        model that can compare them (the scripted pool) asserts they hold the same rows; the device's is not read."""
+        same = getattr(self.model, "host_same", None)
+        if same is not None:
+            same(pairs)
+
+    def disk_start(self, kind: str, pairs: Sequence[tuple]) -> int:
+        """kind "spill": (host frame, disk frame) pairs; "load": (disk frame, host frame) pairs. A ticket at once:
+        host threads do the work (no chip, no device call). Raises on a pair that cannot be (a books error)."""
+        ticket = self.model.disk_start(kind, pairs)
+        self.count["disk_load" if kind == "load" else "disk_spill"] += 1
+        if kind == "load":
+            self.frames_loaded += len(pairs)
+        else:
+            self.frames_spilled += len(pairs)
+        return ticket
+
+    def disk_poll(self) -> list:
+        """[(ticket, None or error text)] of the disk jobs that ended since the last call; never blocks."""
+        return self.model.disk_poll()
+
+    def disk_abort(self, ticket: int) -> None:
+        self.model.disk_abort(ticket)
+
+    def disk_notify(self, fn) -> None:
+        self.model.disk_notify(fn)
+
+    def disk_stats(self) -> dict:
+        disk = getattr(self.model, "disk", None)
+        out = dict(frames=self.disk_frames, spills=self.count["disk_spill"], loads=self.count["disk_load"],
+                   frames_spilled=self.frames_spilled, frames_loaded=self.frames_loaded)  # fmt: skip
+        if disk is not None and hasattr(disk, "stats"):
+            out.update(disk.stats())
+        return out
 
     def prefill_pass(self, start: int, end: int, ids) -> None:
         t0 = time.perf_counter()

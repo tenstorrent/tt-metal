@@ -272,3 +272,94 @@ def test_store_is_the_pool_and_the_slot_major_cache():
         assert Store.of(kind, (8 * kind.layers, 1, 16 * fr.FRAME_ROWS, kind.width)) == Store(kind, 8, 16)
     table = Store(fr.INDEX, 8, 4).table([5, 30, 2])
     assert len(table) == fr.TABLE_FRAMES and table[3:] == [fr.UNMAPPED] * (fr.TABLE_FRAMES - 3)
+
+
+# ---- the host tier's memory: frames.host_plan (the launch's check before the build) ------------------------------
+SERVING_PART = 14_968_832  # a host frame of the draft form: 79 latent slots + 21 key slots
+
+
+def draft_kinds():
+    return (
+        fr.Kind("latent", 79, fr.LATENT.width, fr.LATENT.shard_bytes, fr.LATENT.row_stride),
+        fr.INDEX,
+    )
+
+
+def test_host_plan_regions_and_pages():
+    assert fr.host_plan(draft_kinds(), 0, free_pages_file=None)["regions"] == 0
+    plan = fr.host_plan(draft_kinds(), 284, free_pages_file=None)
+    assert plan["frame_bytes"] == SERVING_PART and plan["per_region"] == 71
+    assert (plan["regions"], plan["pages_needed"], plan["gib"]) == (4, 128, 128.0)
+    plan = fr.host_plan(draft_kinds(), 285, free_pages_file=None)
+    assert (plan["regions"], plan["pages_needed"]) == (5, 160)
+    assert fr.host_plan(draft_kinds(), 71 * 16, free_pages_file=None)["regions"] == 16
+    with pytest.raises(ValueError, match="at most 16"):  # allow-pytest.raises: a host assertion, no device
+        fr.host_plan(draft_kinds(), 1137, free_pages_file=None)
+
+
+def test_host_plan_refuses_too_few_huge_pages(tmp_path):
+    counter = tmp_path / "free_hugepages"
+    counter.write_text("100\n")
+    with pytest.raises(ValueError) as refused:  # allow-pytest.raises: a host assertion, no device
+        fr.host_plan(draft_kinds(), 284, free_pages_file=str(counter))
+    text = str(refused.value)
+    assert "28 pages short" in text and str(counter) in text and str(tmp_path / "nr_hugepages") in text
+    counter.write_text("128\n")
+    assert fr.host_plan(draft_kinds(), 284, free_pages_file=str(counter))["pages_free"] == 128
+    with pytest.raises(ValueError, match="cannot be read"):  # allow-pytest.raises: a host assertion, no device
+        fr.host_plan(draft_kinds(), 284, free_pages_file=str(tmp_path / "missing"))
+
+
+def test_host_plan_with_the_pool_kinds_of_the_draft_form():
+    """288 frames are 4 regions of 72 with the kinds without the draft slot (what ``_kinds()`` alone would size) and
+    5 regions of 71 with ``PrefillDecodeModel._pool_kinds()`` of the draft form (what ``_make_park`` pins)."""
+    import types
+
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+
+    plain = fr.host_plan(fr.KINDS, 288, free_pages_file=None)
+    assert (plain["frame_bytes"], plain["per_region"], plain["regions"], plain["pages_needed"]) == (
+        14_788_608,
+        72,
+        4,
+        128,
+    )
+    for draft_steps, want in ((None, (14_788_608, 4, 128)), (0, (SERVING_PART, 5, 160)), (2, (SERVING_PART, 5, 160))):
+        model = types.SimpleNamespace(draft_steps=draft_steps, _kinds=lambda: fr.KINDS)
+        kinds = PrefillDecodeModel._pool_kinds(model)
+        plan = fr.host_plan(kinds, 288, free_pages_file=None)
+        assert (plan["frame_bytes"], plan["regions"], plan["pages_needed"]) == want, (draft_steps, plan)
+
+
+def test_tier_precheck_warns_by_the_frames_the_regions_hold(monkeypatch, tmp_path):
+    """``PrefillDecodeModel._tier_precheck``'s sizing warning (a disk tier behind a host tier smaller than twice the
+    longest conversation) counts the frames the regions hold (``regions * per_region``: what the model reports and
+    the store sizes its tier by), not the frames asked for: 250 frames of the draft form are 4 regions of 71 = 284
+    frames, at least the 256 of two 1M conversations, so no warning; 200 are 3 regions (213 frames), a warning."""
+    import types
+
+    from loguru import logger
+
+    from models.experimental.hy4_preview.fused.kv_store import disk as kv_disk
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import PrefillDecodeModel
+
+    plan = fr.host_plan
+    monkeypatch.setattr(fr, "host_plan", lambda kinds, n, **kw: plan(kinds, n, **{**kw, "free_pages_file": None}))
+    found = dict(directory=str(tmp_path), bytes_needed=0, bytes_free=1, left=None)
+    monkeypatch.setattr(kv_disk, "precheck", lambda *a, **kw: found)
+    said = []
+    sink = logger.add(lambda m: said.append(m.record["message"]), level="WARNING")
+    try:
+        for asked, warned in ((250, False), (256, False), (200, True)):
+            said.clear()
+            model = types.SimpleNamespace(
+                _pool_kinds=draft_kinds, _host_asked=asked, _disk_asked=8, disk_dir=str(tmp_path), tier_plan=None
+            )
+            PrefillDecodeModel._tier_precheck(model, 1_048_576)
+            short = [m for m in said if "fewer than twice" in m]
+            assert bool(short) == warned, (asked, model.tier_plan, said)
+            held = model.tier_plan["regions"] * model.tier_plan["per_region"]
+            assert (fr.host_tier_short(model.tier_plan, 1_048_576) is None) == (held >= 256), (asked, held)
+        assert "213 host frames" in short[0] and "128 frames at 1048576 positions" in short[0], short
+    finally:
+        logger.remove(sink)

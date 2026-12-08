@@ -36,6 +36,11 @@
 #                       HY4_VLLM_BLOCK_RULE auto (default: short with the plugin's output budgets) | short | young |
 #                       equal; HY4_VLLM_ACCEPT_HIST, HY4_VLLM_DRAFT_PASS_S, HY4_VLLM_DEAL_LOG (generator_vllm_engine.py)
 #   HY4_VLLM_MODEL, HY4_VLLM_MODEL_ARGS     the class's model factory and its keyword arguments (JSON)
+#   KV tiers            (HYV4BoardEngine: the plugin's loop) host and disk tiers behind the pool through the model's
+#                       arguments, the loop's slices through HY4_VLLM_SERVE (see serve_engine_board.sh and the plugin's
+#                       docs/hy4-preview.md "More conversations than the pool holds"):
+#                       HY4_VLLM_MODEL_ARGS='{..., "host_frames": 284, "disk_frames": 2000, "disk_dir":
+#                       "$HY4_HOST_ROOT/hy4/kv_disk"}' HY4_VLLM_SERVE='{..., "host_slice_s": 0.006}' serve_vllm.sh <log> 18770
 #   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
 #   HY4_KTREE           the tt-metal worktree with the model's Python and kernels (default: this file's)
 #   HY4_KBUILD          the tt-metal BUILD for Python >= 3.11 whose python_env has vLLM and the plugin installed

@@ -381,6 +381,14 @@ class WalkEngine(EmulatedEngine):
         self._at_rest("copy_pool")
         super().copy_pool(pairs)
 
+    def host_push(self, pairs):
+        self._at_rest("a push to the host tier")
+        super().host_push(pairs)
+
+    def host_pull(self, pairs):
+        self._at_rest("a pull from the host tier")
+        super().host_pull(pairs)
+
     def prefill_pass(self, start, end, ids):
         self._at_rest("a prefill pass")
         super().prefill_pass(start, end, ids)
@@ -635,6 +643,201 @@ def test_walk_loop_counts():
         f"HY4_WALKLOOP queued ahead and run for nobody: {c['dropped']}; stale rows {c['stale_rows']} in {c['stale_passes']} passes (rows the chips ran: {eng.chips.rows_run}); mismatches {c['mismatch']}"
     )
     assert c["mismatch"] == 0 and c["host"] + c["device"] == passes
+
+
+def test_walk_ahead_behind_a_held_line_past_the_patience():
+    """A request behind a held admission line is not tried again (Scheduler._admit stops at the head that has waited
+    max_wait_s). Its age must not keep _kv_pending() True (H3's clock counts only waits for a tier of requests the
+    last admission tried), or every turn admits again and no decode pass is queued ahead. Pool of 3 frames, no
+    tiers: a fills it and decodes long; b does not fit and holds the line; c waits behind it; both are older than
+    the patience."""
+    cfg = ServeConfig.load(
+        time_scale=0.0, pass_rows=True, rows=8, block_max=4, kv_tokens=3 * FRAME, accept_seed=3, max_wait_s=0.05,
+        tier_patience_s=0.3,
+    )  # fmt: skip
+    eng = WalkEngine(cfg, True)
+    sched = Scheduler(cfg, eng, eos_id=EOS)
+    assert sched._walk
+    client = Client(sched)
+    rng = np.random.default_rng(3)
+    pa = rng.integers(1000, 120000, 2 * FRAME + 100).astype(np.int32)
+    eng.last[len(pa) - 1] = len(pa) - 1 + 3000 - 1
+    a = client.send(pa, 3000, ignore_eos=False)  # 3 frames: the whole pool
+    for _ in range(200):
+        sched.turn()
+        if a.state == "decode" and a.generated > 20:
+            break
+    assert a.state == "decode", a.state
+    b = client.send(rng.integers(1000, 120000, FRAME + 5).astype(np.int32), 4)
+    c = client.send(rng.integers(1000, 120000, FRAME + 9).astype(np.int32), 4)
+    for _ in range(3):
+        sched.turn()
+    assert b.state == c.state == "kv"
+    for r in (b, c):  # (both have waited longer than max_wait_s and than the patience)
+        r.t_submit -= 100.0
+    sched._kv_dirty = True  # (an admission once more: b holds the line, c is not reached)
+    for _ in range(4):  # (a turn behind a pass queued ahead runs that pass only; the next one admits)
+        sched.turn()
+    assert not sched._kv_pending() and sched._patience_at is None and c.t_tier is None
+    c0 = dict(sched.c)
+    for _ in range(100):
+        sched.turn()
+    assert a.state == "decode" and b.state == c.state == "kv"
+    d = {k: sched.c.get(k, 0) - c0.get(k, 0) for k in set(sched.c) | set(c0)}
+    assert d.get("walk_ahead", 0) >= 90 and d.get("walk_host_policy", 0) <= 5, d
+    assert d.get("kv_waits", 0) == 0, d
+    sched.rest()
+
+
+# THE KV TIERS BESIDE THE WALK (Scheduler._tier_step, _walk_ahead "move"): pushes and pulls are device calls the host
+# makes between two host-written passes (WalkEngine asserts that no pass is queued ahead then); a pass queued ahead
+# is not queued while someone waits for a move.
+def _walk_loop(kv_frames, host_frames):
+    cfg = ServeConfig.load(
+        time_scale=0.0, pass_rows=True, rows=8, block_max=4, kv_tokens=kv_frames * FRAME, accept_seed=3,
+        host_tokens=host_frames * FRAME, host_slice_s=0.006,
+    )  # fmt: skip
+    eng = WalkEngine(cfg, True)
+    sched = Scheduler(cfg, eng, eos_id=EOS)
+    assert sched._walk and sched.host_frames == host_frames
+    return eng, sched, Client(sched)
+
+
+def _send(eng, client, ids, max_new):
+    eng.last[len(ids) - 1] = len(ids) - 1 + max_new - 1
+    return client.send(ids, max_new, ignore_eos=False)
+
+
+def _until(sched, what, turns=3000):
+    for _ in range(turns):
+        if what():
+            return
+        sched.turn()
+    raise AssertionError("not reached")
+
+
+def _host_written(sched):
+    return sum(v for k, v in sched.c.items() if k.startswith("walk_host_"))
+
+
+def test_walk_with_moves():
+    """The walk through a pool that forces parks: one row decodes a long answer while conversations of two frames
+    come one after the other through a pool of six frames (each parks the least recently used: a push of two
+    frames, one a host-written pass), then the first ones return (pulls). Every text is right, no move runs while
+    a pass is queued ahead (WalkEngine._at_rest), and the passes the host wrote because of moves are counted."""
+    eng, sched, client = _walk_loop(6, 24)
+    rng = np.random.default_rng(8)
+    long = _send(eng, client, rng.integers(1000, 120000, 1000).astype(np.int32), 3000)
+    _until(sched, lambda: long.generated > 20)
+    prompts, done = [], []
+    for i in range(6):
+        prompts.append(rng.integers(1000, 120000, FRAME + 500 + 100 * i).astype(np.int32))
+        r = _send(eng, client, prompts[-1], 30)
+        _until(sched, lambda: r.rid in client.done)
+        done.append(r)
+    for i in range(3):  # (second turns: pulled back beside the decoding row)
+        r = _send(eng, client, np.concatenate([prompts[i], rng.integers(1000, 120000, 40).astype(np.int32)]), 30)
+        _until(sched, lambda: r.rid in client.done)
+        assert r.kind == "continue"
+        done.append(r)
+    sched.cancel(long)
+    _until(sched, lambda: long.rid in client.done)
+    for r in done:
+        assert client.done[r.rid] == "length" and client.out[r.rid] == text_of(eng, r, 30)
+    assert client.out[long.rid] == text_of(eng, long, len(client.out[long.rid]))
+    s = sched.store.stats
+    assert s.host_parks > 0 and s.host_restores == 3 and s.reprefill_tokens == 0, vars(s)
+    assert eng.count["host_push"] > s.host_parks and eng.count["host_pull"] > 3  # (in slices of a frame)
+    assert eng.wd.c["mismatch"] == 0 and not eng.problems
+    assert sched.c.get("walk_host_move", 0) > 0, {k: v for k, v in sched.c.items() if k.startswith("walk")}
+    sched.rest()
+    assert not eng.wd.in_flight and eng.queued is None
+    sched.store.check()
+
+
+def test_a_return_is_not_held_by_the_walk():
+    """One row decodes a long answer (nothing else arrives, ends or is cancelled) while a parked conversation of 6
+    frames returns: its victim's push and its pull run one frame a host-written pass, and its first prefill pass
+    comes within its 6 frames + 2 host-written passes of its grant."""
+    eng, sched, client = _walk_loop(10, 20)
+    rng = np.random.default_rng(4)
+    pp = rng.integers(1000, 120000, 6 * FRAME - 200).astype(np.int32)
+    p = _send(eng, client, pp, 4)
+    _until(sched, lambda: p.rid in client.done)
+    q = _send(eng, client, rng.integers(1000, 120000, 6 * FRAME - 300).astype(np.int32), 4)
+    _until(sched, lambda: q.rid in client.done)
+    assert sched.store.state(p.key) == "host"
+    long = _send(eng, client, rng.integers(1000, 120000, 1000).astype(np.int32), 3000)
+    _until(sched, lambda: long.generated > 20)
+    p2 = _send(eng, client, np.concatenate([pp, rng.integers(1000, 120000, 50).astype(np.int32)]), 4)
+    _until(sched, lambda: p2.state != "kv" and p2.state != "new")
+    assert p2.state == "restore" and p2.kind == "continue"
+    granted = _host_written(sched)
+    _until(sched, lambda: p2.t_pf_start is not None or p2.t_first is not None)
+    assert _host_written(sched) - granted <= 6 + 2, (_host_written(sched) - granted, sched.c)
+    assert not sched.restoring and sched.store.stats.reprefill_tokens == 0
+    _until(sched, lambda: p2.rid in client.done)
+    assert client.out[p2.rid] == text_of(eng, p2, 4) and sched.c.get("walk_host_move", 0) > 0
+    sched.cancel(long)
+    _until(sched, lambda: long.rid in client.done)
+    assert client.out[long.rid] == text_of(eng, long, len(client.out[long.rid]))
+    assert eng.wd.c["mismatch"] == 0 and not eng.problems
+    sched.rest()
+    sched.store.check()
+
+
+def test_a_freed_pool_breaks_the_walk():
+    """One row decodes a long answer; a request waits for a victim's push of 6 frames: it is admitted within the
+    push's frames + 2 decode passes (the end of the push is a change of the store: no pass is queued ahead past it)."""
+    eng, sched, client = _walk_loop(8, 20)
+    rng = np.random.default_rng(6)
+    q = _send(eng, client, rng.integers(1000, 120000, 6 * FRAME - 300).astype(np.int32), 4)
+    _until(sched, lambda: q.rid in client.done)
+    long = _send(eng, client, rng.integers(1000, 120000, 1000).astype(np.int32), 3000)
+    _until(sched, lambda: long.generated > 20)
+    passes = sched.c["decode_passes"]
+    r = _send(eng, client, rng.integers(1000, 120000, 6 * FRAME - 400).astype(np.int32), 4)
+    _until(sched, lambda: r.state not in ("new", "kv"))
+    assert sched.c["decode_passes"] - passes <= 6 + 2, sched.c["decode_passes"] - passes
+    assert sched.store.state(q.key) == "host" and sched.store.stats.push_waits > 0
+    _until(sched, lambda: r.rid in client.done)
+    assert client.out[r.rid] == text_of(eng, r, 4)
+    sched.cancel(long)
+    _until(sched, lambda: long.rid in client.done)
+    assert eng.wd.c["mismatch"] == 0 and not eng.problems
+    sched.rest()
+    sched.store.check()
+
+
+def test_write_behind_never_holds_a_queued_pass():
+    """Write-behind (pushes nobody waits for) beside the walk: one row decodes a long answer while conversations come
+    and go through a pool that holds them all (nothing is evicted). The same script with a host tier (the idle
+    conversations are pushed ahead of need) and without one: the same passes, as many queued ahead, none written by
+    the host because of a move, and every text right."""
+    runs = []
+    for host_frames in (0, 40):
+        eng, sched, client = _walk_loop(40, host_frames)
+        rng = np.random.default_rng(12)
+        long = _send(eng, client, rng.integers(1000, 120000, 1000).astype(np.int32), 600)
+        _until(sched, lambda: long.generated > 20)
+        done = []
+        for i in range(6):
+            r = _send(eng, client, rng.integers(1000, 120000, FRAME + 500 + 100 * i).astype(np.int32), 30)
+            _until(sched, lambda: r.rid in client.done)
+            done.append(r)
+        _until(sched, lambda: long.rid in client.done)
+        for r in done + [long]:
+            assert client.done[r.rid] == "length" and client.out[r.rid] == text_of(eng, r, r.max_new)
+        s = sched.store.stats
+        assert s.evictions == 0 and s.host_parks == 0 and eng.wd.c["mismatch"] == 0 and not eng.problems
+        if host_frames:
+            assert s.host_writebacks >= 5 and eng.count["host_push"] >= 5, vars(s)
+            assert sched.c.get("walk_host_move", 0) == 0
+        names = ("decode_passes", "prefill_passes", "walk_ahead", "tokens")
+        runs.append({k: sched.c.get(k, 0) for k in names} | {"device": eng.wd.c["device"], "host": eng.wd.c["host"]})
+        sched.rest()
+        sched.store.check()
+    assert runs[0] == runs[1], runs
 
 
 # THE WALK'S LIMIT AND THE ROWS' TABLES (walk.WalkDriver._layout with a device that says what its rows can hold:

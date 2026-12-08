@@ -10,6 +10,8 @@
 import subprocess
 import sys
 import threading
+import time
+import types
 
 import numpy as np
 import pytest
@@ -58,6 +60,14 @@ class CheckedEngine(EmulatedEngine):
         assert len(set(rows)) == len(rows)
         self.ops.append(("decode", len(steps)))
         return super().decode_pass(steps)
+
+    def host_push(self, pairs):
+        self.ops.append(("host_push", len(pairs)))
+        super().host_push(pairs)
+
+    def host_pull(self, pairs):
+        self.ops.append(("host_pull", len(pairs)))
+        super().host_pull(pairs)
 
 
 class Client:
@@ -355,6 +365,829 @@ def test_pool_full_waits_and_evicts():
     assert answer.startswith("error")
     sched.stop()
     assert sched.fatal is None
+
+
+def test_host_tier_parks_instead_of_evicting():
+    """The run of test_pool_full_waits_and_evicts with host memory behind the pool: the least recently used
+    conversation is pushed to host frames, its next turn pulls it back and prefills only what is new."""
+    # (no write-behind: every push here is an eviction's)
+    cfg, eng, sched, client = make(kv_tokens=6 * FRAME, host_tokens=12 * FRAME, pool_clean_tokens=0)
+    assert sched.host_frames == 12 and sched.store.host.num_frames == 12
+    rng = np.random.default_rng(3)
+    a = rng.integers(0, 120000, 2 * FRAME + 10).astype(np.int32)  # 3 frames each
+    b = rng.integers(0, 120000, 2 * FRAME + 20).astype(np.int32)
+    c = rng.integers(0, 120000, 2 * FRAME + 30).astype(np.int32)
+    ra, rb = client.send(a, 4), client.send(b, 4)
+    client.wait(ra, rb)
+    rc = client.send(c, 4)  # room is made by parking the least recently used: a
+    client.wait(rc)
+    conv = sched.store.conversation(ra.key)
+    assert sched.store.stats.evictions == 0 and sched.store.stats.host_parks == 1
+    assert not conv.frames and len(conv.host) == 3 and conv.host_cached == len(a)
+    assert (eng.count["host_push"], eng.frames_pushed, eng.count["host_pull"]) == (1, 3, 0)
+    passes = eng.count["prefill"]
+    a2 = np.concatenate([a, rng.integers(0, 120000, 50).astype(np.int32)])
+    r = client.send(a2, 4)  # a again: pulled back (b is parked for the room), one pass for the new tokens
+    client.wait(r)
+    assert r.kind == "continue" and r.key == ra.key and r.restart == len(a) // CHUNK * CHUNK
+    assert eng.count["prefill"] == passes + 1 and sched.store.stats.reprefill_tokens == 0
+    assert (eng.count["host_push"], eng.frames_pushed, eng.count["host_pull"], eng.frames_pulled) == (2, 6, 1, 3)
+    stats = sched.stats()
+    # (b parked: 3 frames; a back in the pool keeps the clean prefix below its restart: 1 frame)
+    assert stats["host_conversations"] == 1 and stats["host_used_tokens"] == (3 + 1) * FRAME
+    assert stats["host_pushed_frames"] == 6 and stats["host_pulled_frames"] == 3
+    sched.store.check()
+    sched.stop()
+    assert sched.fatal is None
+
+
+def test_host_tier_texts():
+    """BoardEngine over the scripted pool model with a host tier: conversations of several turns through a pool that
+    holds a third of them. A request's text is a function of the rows its tables' frames hold, so a frame that was
+    reused before its push, a pull into the wrong frame or a turn that continues on rows that are not its own changes
+    the text or trips the model's checks; and no turn prefills again what an earlier turn of it stored."""
+    from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import ScriptedPoolModel, expected
+
+    cfg = ServeConfig.load(time_scale=0.0, pass_rows=True, rows=8, block_max=4, block_rule="short", trim=True)
+    model = ScriptedPoolModel(max_positions=4 * FRAME, pool_frames=10, host_frames=48, draft_steps=2)
+    eng = BoardEngine(model, clock=False)
+    assert eng.host_frames == 48
+    sched = Scheduler(cfg, eng)
+    client = Client(sched)
+    sched.start()
+    rng = np.random.default_rng(11)
+    prompts = [rng.integers(1000, 120000, int(n)).astype(np.int32) for n in rng.integers(FRAME // 2, 2 * FRAME, 9)]
+    try:
+        for turn in range(4):
+            order = rng.permutation(len(prompts))
+            for group in (order[:3], order[3:6], order[6:]):  # three conversations at a time
+                reqs = [client.send(prompts[i], 24, ignore_eos=True) for i in group]
+                assert all(reason == "length" for reason in client.wait(*reqs, timeout=60))
+                for i, req in zip(group, reqs):
+                    assert client.out[req.rid] == expected(prompts[i], 24), (turn, i, req.kind)
+                    if turn:
+                        assert req.kind == "continue" and req.restart == req.shared // cfg.chunk * cfg.chunk
+                        assert req.shared >= len(prompts[i]) - 300 - 1
+            for i in range(len(prompts)):  # the next turn continues the prompt
+                prompts[i] = np.concatenate(
+                    [prompts[i], rng.integers(1000, 120000, int(rng.integers(40, 300))).astype(np.int32)]
+                )
+    finally:
+        sched.stop()
+    assert sched.fatal is None, sched.fatal
+    s = sched.store.stats
+    assert s.host_parks > 10 and s.host_restores > 10 and s.evictions == 0 and s.host_drops == 0
+    assert s.reprefill_tokens == 0
+    assert (
+        model.calls["host_push"] == eng.count["host_push"] > 10
+        and model.calls["host_pull"] == eng.count["host_pull"] > 10
+    )
+    sched.store.check()
+
+
+# ---- the disk tier behind the host tier (store.KvStore(disk_frames=)) --------------------------------------------
+def scripted(start=True, cfg_kw=None, **model_kw):
+    """BoardEngine over the scripted pool model (texts are functions of the rows), the configuration of
+    test_host_tier_texts. ``start=False``: the test steps the loop itself (``turn``)."""
+    from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import ScriptedPoolModel
+
+    cfg = ServeConfig.load(
+        time_scale=0.0, pass_rows=True, rows=8, block_max=4, block_rule="short", trim=True, **(cfg_kw or {})
+    )
+    model = ScriptedPoolModel(max_positions=4 * FRAME, draft_steps=2, **model_kw)
+    eng = BoardEngine(model, clock=False)
+    sched = Scheduler(cfg, eng)
+    if start:
+        sched.start()
+    return cfg, model, eng, sched, Client(sched)
+
+
+def drive(sched, client, *reqs, turns=20000):
+    """Steps a loop that was not started until the requests have ended."""
+    for _ in range(turns):
+        if all(r.rid in client.done for r in reqs):
+            return [client.done[r.rid] for r in reqs]
+        sched.turn()
+    raise AssertionError(f"requests did not end: {[r.state for r in reqs]}")
+
+
+def to_disk_only(sched, client, rng, max_new=8):
+    """Conversations of two frames through a pool of six and a host tier of six, one after the other, until the
+    first is on disk only (spilled behind, then released for a later park). Returns (its prompt, its request)."""
+    first = rng.integers(1000, 120000, FRAME + 500).astype(np.int32)
+    r0 = client.send(first, max_new, ignore_eos=True)
+    drive(sched, client, r0)
+    for _ in range(20):
+        conv = sched.store.conversation(r0.key)
+        if conv.disk_cached and not conv.host and not conv.frames:
+            return first, r0
+        r = client.send(rng.integers(1000, 120000, FRAME + 500).astype(np.int32), max_new, ignore_eos=True)
+        drive(sched, client, r)
+    raise AssertionError(f"not on disk: {vars(sched.store.stats)}")
+
+
+def test_disk_tier_texts():
+    """test_host_tier_texts with a host tier too small for the nine conversations and a disk tier behind it: every
+    text is right, nothing is evicted, dropped or prefilled again; conversations go to disk and come back."""
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import expected
+
+    cfg, model, eng, sched, client = scripted(pool_frames=10, host_frames=12, disk_frames=96, disk_delay=3)
+    assert (eng.host_frames, eng.disk_frames, sched.disk_frames) == (12, 96, 96)
+    rng = np.random.default_rng(11)
+    # 3 frames each (27 in all: more than the pool and the host tier hold), none above a third of the host tier
+    prompts = [
+        rng.integers(1000, 120000, int(n)).astype(np.int32) for n in rng.integers(2 * FRAME + 500, 3 * FRAME - 1300, 9)
+    ]
+    try:
+        for turn in range(4):
+            order = rng.permutation(len(prompts))
+            for group in (order[:3], order[3:6], order[6:]):
+                reqs = [client.send(prompts[i], 24, ignore_eos=True) for i in group]
+                assert all(reason == "length" for reason in client.wait(*reqs, timeout=60))
+                for i, req in zip(group, reqs):
+                    assert client.out[req.rid] == expected(prompts[i], 24), (turn, i, req.kind)
+                    if turn:
+                        assert req.kind == "continue" and req.restart == req.shared // cfg.chunk * cfg.chunk
+            for i in range(len(prompts)):
+                prompts[i] = np.concatenate(
+                    [prompts[i], rng.integers(1000, 120000, int(rng.integers(40, 300))).astype(np.int32)]
+                )
+    finally:
+        sched.stop()
+    assert sched.fatal is None, sched.fatal
+    s = sched.store.stats
+    assert s.reprefill_tokens == 0 and s.evictions == 0 and s.host_drops == 0 and s.disk_drops == 0, vars(s)
+    assert s.host_overflow == 0 and s.disk_spills > 0 and s.disk_loads > 0, vars(s)
+    assert model.calls["disk_spill"] == eng.count["disk_spill"] and model.calls["disk_load"] == eng.count["disk_load"]
+    stats = sched.stats()
+    assert stats["disk_state"] == "on" and stats["disk_capacity_tokens"] == 96 * FRAME
+    sched.store.check()
+
+
+def test_a_load_does_not_hold_the_loop_or_the_line():
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import expected
+
+    cfg, model, eng, sched, client = scripted(
+        start=False, cfg_kw=dict(max_wait_s=0.05), pool_frames=6, host_frames=6, disk_frames=48
+    )
+    rng = np.random.default_rng(3)
+    prompt, first = to_disk_only(sched, client, rng)
+    model.disk_delay = 10**9  # (the load is held)
+    again = np.concatenate([prompt, rng.integers(1000, 120000, 100).astype(np.int32)])
+    back = client.send(again, 8, ignore_eos=True)
+    for _ in range(5):
+        sched.turn()
+    assert back.state == "kv" and sched.store.pending(first.key) == "load" and sched.c["load_waits"] == 1
+    time.sleep(0.1)  # (it has waited longer than max_wait_s)
+    other = client.send(rng.integers(1000, 120000, 3000).astype(np.int32), 30, ignore_eos=True)
+    passes = sched.c["decode_passes"]
+    drive(sched, client, other)
+    assert sched.c["decode_passes"] > passes and back.rid not in client.done and back.state == "kv"
+    for job in model._disk_jobs.values():
+        job[2] = 0  # (the load ends)
+    assert drive(sched, client, back) == ["length"]
+    assert back.kind == "continue" and client.out[back.rid] == expected(again, 8) and sched.c["load_waits"] == 1
+    assert sched.store.stats.reprefill_tokens == 0 and sched.store.stats.disk_loads == 1
+    sched.store.check()
+
+
+def test_disk_failure_is_prefilled_again():
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import expected
+
+    cfg, model, eng, sched, client = scripted(start=False, pool_frames=6, host_frames=6, disk_frames=48)
+    rng = np.random.default_rng(4)
+    prompt, first = to_disk_only(sched, client, rng)
+    start = model.disk_start
+
+    def failing_load(kind, pairs):
+        if kind == "load":
+            model.disk_fail.add(model._disk_tickets + 1)
+        return start(kind, pairs)
+
+    model.disk_start = failing_load
+    again = np.concatenate([prompt, rng.integers(1000, 120000, 100).astype(np.int32)])
+    back = client.send(again, 8, ignore_eos=True)
+    assert drive(sched, client, back) == ["length"]
+    assert back.kind == "evicted" and client.out[back.rid] == expected(again, 8)
+    assert sched.c["after_eviction"] == 1 and sched.store.stats.disk_load_failures == 1
+    # (the conversation's prompt was forgotten with its rows: what it shared is found again by whole blocks)
+    assert sched.store.stats.reprefill_tokens == len(prompt) // CHUNK * CHUNK and model.calls["disk_failed"] == 1
+    sched.store.check()
+
+
+def three_parked(**kw):
+    """Pool 2, host 4, disk 32 (emulated, no wait anywhere), no spill-behind: a and b parked, c in the pool."""
+    cfg, eng, sched, client = make(
+        start=False, kv_tokens=2 * FRAME, host_tokens=4 * FRAME, disk_tokens=32 * FRAME, **kw
+    )
+    sched.store.host_low_frames = 0
+    rng = np.random.default_rng(6)
+    prompts = [rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32) for _ in range(3)]
+    reqs = []
+    for p in prompts:
+        reqs.append(client.send(p, 4))
+        drive(sched, client, reqs[-1], turns=200)
+    store = sched.store
+    assert [len(store.conversation(r.key).host) for r in reqs] == [2, 2, 0] and store.host.free == 0
+    sched.thread = threading.Thread(target=sched._run, name="device-owner", daemon=True)  # (turn() took this one's)
+    return cfg, eng, sched, client, prompts, reqs, rng
+
+
+def test_an_idle_server_admits_after_a_spill():
+    cfg, eng, sched, client, prompts, reqs, rng = three_parked()
+    sched.start()
+    idle = sched.c["idle_s"]
+    t0 = time.perf_counter()
+    d = client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4)  # c's rows need a spill (H1)
+    assert client.wait(d, timeout=5) == ["length"]
+    waited = time.perf_counter() - t0
+    sched.stop()
+    s = sched.store.stats
+    assert s.tier_waits >= 1 and s.disk_spills >= 1 and s.host_releases == 1 and s.evictions == 0, vars(s)
+    assert waited < 0.4 and sched.c["idle_s"] - idle < 0.4, (waited, sched.c["idle_s"] - idle)
+    assert sched.fatal is None
+
+
+def test_a_books_error_of_the_disk_ends_the_loop():
+    cfg, eng, sched, client, prompts, reqs, rng = three_parked()
+
+    def broken(kind, pairs):
+        raise ValueError("disk frame 99 out of range")
+
+    eng.disk_start = broken
+    sched.start()
+    d = client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4)
+    (answer,) = client.wait(d, timeout=5)
+    sched.stop()
+    assert sched.fatal is not None and "disk frame 99" in sched.fatal
+    assert answer == "error: the device thread stopped" and sched.c["rejected"] == 0
+
+
+def test_patience_runs_out_on_an_idle_server():
+    cfg, eng, sched, client, prompts, reqs, rng = three_parked(tier_patience_s=1.0)
+    eng.disk_poll = lambda: []  # (the spill never ends)
+    sched.start()
+    t0 = time.perf_counter()
+    d = client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4)
+    assert client.wait(d, timeout=5) == ["length"]
+    waited = time.perf_counter() - t0
+    sched.stop()
+    s = sched.store.stats
+    assert 1.0 <= waited < 2.0 and s.tier_waits >= 1 and s.host_overflow == 1 and s.evictions == 1, (waited, vars(s))
+    c = sched.store.conversation(reqs[2].key)  # (c's rows had no room: prefilled again when it returns)
+    assert c.evicted_cached == len(prompts[2]) and sched.fatal is None
+
+
+def test_patience_counts_the_tier_wait_not_the_age():
+    """H3's clock runs over a request's current uninterrupted wait for a tier (Scheduler._tier_clock), not from its
+    submission: a request that has waited far longer than tier_patience_s for pool room (here: its submission moved
+    back) still waits for the spill at its first tier wait (H1) and loses nothing."""
+    cfg, eng, sched, client, prompts, reqs, rng = three_parked(tier_patience_s=1.0)
+    d = client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4)  # c's rows need a spill (H1)
+    d.t_submit -= 100.0
+    assert drive(sched, client, d, turns=200) == ["length"]
+    s = sched.store.stats
+    assert s.tier_waits >= 1 and s.disk_spills >= 1 and s.host_overflow == 0 and s.evictions == 0, vars(s)
+    assert sched.fatal is None
+    # the clock: started by a refusal that is not for pool room, kept by the next ones, stopped by one for room
+    r = types.SimpleNamespace(t_tier=None, patience_bound=False)
+    for why, patient, now, want in (
+        ("tier", True, 5.0, (5.0, True)),
+        ("host", True, 6.0, (5.0, True)),
+        ("load", True, 7.0, (5.0, False)),
+        ("tier", False, 8.0, (5.0, False)),
+        ("room", True, 9.0, (None, False)),
+        ("load", True, 10.0, (10.0, False)),
+    ):
+        sched.store.refused = why
+        sched._tier_clock(r, patient, now)
+        assert (r.t_tier, r.patience_bound) == want, (why, vars(r))
+
+
+def test_wanted_follows_the_line():
+    cfg, eng, sched, client = make(start=False, kv_tokens=4 * FRAME, host_tokens=8 * FRAME, disk_tokens=32 * FRAME)
+    store = sched.store
+    admit = sched._admit
+    known = {}
+
+    def checked():
+        admit()
+        waiting = {r.rid for r in sched.wait_kv}
+        assert set(store._wanted) <= waiting, (store._wanted, waiting)
+        for r in sched.wait_kv:
+            if r.rid in known:
+                assert store._wanted.get(r.rid) == known[r.rid], (r.rid, store._wanted)
+
+    sched._admit = checked
+    rng = np.random.default_rng(8)
+    prompts = [rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32) for _ in range(3)]
+    first = []
+    for p in prompts:
+        first.append(client.send(p, 4))
+        drive(sched, client, first[-1])
+    x = client.send(rng.integers(0, 120000, 3 * FRAME).astype(np.int32), 400)  # holds the whole pool
+    for _ in range(50):
+        if x.state == "decode":
+            break
+        sched.turn()
+    assert x.state == "decode" and all(not store.conversation(r.key).frames for r in first)
+    a2 = client.send(np.concatenate([prompts[0], rng.integers(0, 120000, 50).astype(np.int32)]), 4)
+    b2 = client.send(np.concatenate([prompts[1], rng.integers(0, 120000, 50).astype(np.int32)]), 4)
+    known.update({a2.rid: first[0].key, b2.rid: first[1].key})
+    sched.turn()
+    assert a2.state == b2.state == "kv" and store._wanted == {a2.rid: first[0].key, b2.rid: first[1].key}
+    sched.cancel(b2)
+    sched.turn()
+    assert store._wanted == {a2.rid: first[0].key} and client.done[b2.rid] == "cancelled"
+    assert drive(sched, client, x, a2) == ["length", "length"]
+    assert store._wanted == {} and a2.kind == "continue"
+    store.check()
+
+
+# ---- sliced moves between passes (Scheduler._tier_budget, _tier_step; store two-phase eviction) ----------------
+def returning_while_decoding(slice_s=0.006, cancel_after_pull=None, **kw):
+    """Pool 10, host 20 (emulated, every latency zero, the loop stepped here). A (6 frames) is parked for B; D
+    decodes 400 tokens; meanwhile A returns: B's 6 frames are pushed and A's 6 pulled while D's row is bound.
+    ``cancel_after_pull``: A's request is cancelled once that many pull slices have run. Returns (eng, sched,
+    client, the requests A2, D, the prompts)."""
+    cfg, eng, sched, client = make(
+        start=False, kv_tokens=10 * FRAME, host_tokens=20 * FRAME, host_slice_s=slice_s, **kw
+    )
+    rng = np.random.default_rng(21)
+    pa = rng.integers(0, 120000, 6 * FRAME - 100).astype(np.int32)
+    pb = rng.integers(0, 120000, 6 * FRAME - 200).astype(np.int32)
+    pd = rng.integers(0, 120000, 1000).astype(np.int32)
+    drive(sched, client, client.send(pa, 4))
+    drive(sched, client, client.send(pb, 4))  # A parked
+    assert sched.store.state(1) == "host"
+    d = client.send(pd, 400)
+    for _ in range(200):
+        sched.turn()
+        if d.generated > 5:
+            break
+    pa2 = np.concatenate([pa, rng.integers(0, 120000, 50).astype(np.int32)])
+    a2 = client.send(pa2, 4)
+    if cancel_after_pull is None:
+        drive(sched, client, a2, d)
+    else:
+        for _ in range(2000):
+            sched.turn()
+            if eng.count["host_pull"] >= cancel_after_pull and a2.state == "restore":
+                sched.cancel(a2)
+                break
+        else:
+            raise AssertionError("no pull slice ran")
+        drive(sched, client, a2, d)
+    return eng, sched, client, a2, d, (pa, pb, pd, pa2)
+
+
+def test_sliced_pull_bounds_the_stall():
+    eng, sched, client, a2, d, _ = returning_while_decoding(0.006)
+    assert client.done[a2.rid] == client.done[d.rid] == "length"
+    moved, last = 0, None
+    for op in eng.ops:
+        if op[0] in ("host_push", "host_pull"):
+            moved += op[1]
+        elif op[0] == "decode":
+            if last == "decode":
+                assert moved <= 1, (moved, eng.ops)
+            moved, last = 0, "decode"
+        elif op[0] == "prefill":
+            assert moved <= 12, (moved, eng.ops)
+            moved, last = 0, "prefill"
+    assert eng.count["host_pull"] == 6 and eng.frames_pulled == 6  # (one frame a decode pass)
+    assert a2.kind == "continue" and sched.store.stats.reprefill_tokens == 0
+    whole = returning_while_decoding(0.0)
+    assert whole[0].count["host_pull"] == 1 and whole[0].frames_pulled == 6
+    for got, ref in ((a2, whole[3]), (d, whole[4])):
+        assert client.out[got.rid] == whole[2].out[ref.rid]
+        assert (got.kind, got.shared, got.restart) == (ref.kind, ref.shared, ref.restart)
+    for name in ("prefill_tokens", "continued", "after_eviction", "tokens", "admitted"):
+        assert sched.c[name] == whole[1].c[name], name
+    s, w = sched.store.stats, whole[1].store.stats
+    assert (s.host_parks, s.host_restores, s.reprefill_tokens) == (w.host_parks, w.host_restores, w.reprefill_tokens)
+    st = sched.stats()
+    assert st["tier_stall_ms"]["max"] <= 6.0 and sum(st["tier_stall_ms"]["hist"].values()) >= 6
+    assert sum(st["restore_ms"]["hist"].values()) == 1 and st["waiting_restore"] == 0
+    sched.store.check()
+
+
+def test_host_slice_zero_moves_whole():
+    eng, sched, client, a2, d, _ = returning_while_decoding(0.0)
+    assert client.done[a2.rid] == client.done[d.rid] == "length"
+    moves = [op for op in eng.ops if op[0] in ("host_push", "host_pull")]
+    assert moves == [("host_push", 6), ("host_push", 6), ("host_pull", 6)], moves
+    sched.store.check()
+
+
+@pytest.mark.parametrize("slice_s", [0.006, 0.0])
+def test_stall_histograms_add_up(monkeypatch, slice_s):
+    """tier_stall_ms counts one value for every decode pass that had a slice of tier moves before it while a row was
+    bound, tier_stall_prefill_ms the same for prefill passes, restore_ms one value per restored request; stats()
+    has them twice (top level and in the ``tiers`` block) and the ``tiers`` block's moves add up."""
+    real = Scheduler._tier_step
+
+    def step(self, *budget):
+        spent = real(self, *budget)
+        if spent:  # (a marker in the engine's record: a slice ran before this turn's pass, with a row bound or not)
+            self.engine.ops.append(("slice", any(r is not None for r in self.rows)))
+        return spent
+
+    monkeypatch.setattr(Scheduler, "_tier_step", step)
+    eng, sched, client, a2, d, _ = returning_while_decoding(slice_s)
+    assert client.done[a2.rid] == client.done[d.rid] == "length"
+    decode = prefill = 0
+    bound = False
+    for op in eng.ops:
+        if op[0] == "slice":
+            bound = bound or op[1]
+        elif op[0] in ("decode", "prefill"):
+            decode += op[0] == "decode" and bound
+            prefill += op[0] == "prefill" and bound
+            bound = False
+    st = sched.stats()
+    counts = lambda h: sum(h["hist"].values())  # noqa: E731
+    assert counts(st["tier_stall_ms"]) == decode and counts(st["tier_stall_prefill_ms"]) == prefill, (decode, prefill)
+    assert decode + prefill > 0
+    restored = [r for r in (a2, d) if r.restore_s is not None]
+    assert counts(st["restore_ms"]) == len(restored) == sched.store.stats.host_restores == 1
+    tiers = st["tiers"]
+    for name in ("tier_stall_ms", "tier_stall_prefill_ms", "restore_ms"):
+        assert tiers[name] == st[name], name
+    moves = tiers["moves"]
+    assert moves["pulled_frames"] == eng.frames_pulled == 6 and moves["pushed_frames"] == eng.frames_pushed
+    assert moves["jobs_queued"] == len(sched.store.device_jobs()) and moves["push_s"] > 0 and moves["pull_s"] > 0
+    sched.store.check()
+
+
+def test_cancel_during_restore():
+    eng, sched, client, a2, d, prompts = returning_while_decoding(0.006, cancel_after_pull=1)
+    assert client.done[a2.rid] == "cancelled" and client.done[d.rid] == "length"
+    store = sched.store
+    store.check()
+    assert store.state(a2.key) == "host" and store.stats.host_restores_aborted == 1 and not sched.restoring
+    again = client.send(prompts[3], 4)
+    drive(sched, client, again)
+    assert again.kind == "continue" and again.key == a2.key and store.stats.reprefill_tokens == 0
+    store.check()
+
+
+@pytest.mark.parametrize("store_kind", ["host", "disk"])
+def test_tier_texts_sliced(store_kind):
+    """test_host_tier_texts and test_disk_tier_texts with host_slice_s=0.006 and the configuration's cost
+    estimate (the scripted pool is too fast to teach BoardEngine.host_cost one), beside one more request that
+    decodes throughout (so that rows are bound while the tiers move): every text right, pulls in more slices than
+    there are restores, and every clean prefix the store frees equal to its host frames (host_same)."""
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import expected
+
+    if store_kind == "host":
+        model_kw, sizes = dict(pool_frames=10, host_frames=48), (FRAME // 2, 2 * FRAME)
+    else:
+        model_kw = dict(pool_frames=10, host_frames=12, disk_frames=96, disk_delay=3)
+        sizes = (2 * FRAME + 500, 3 * FRAME - 1300)
+    cfg, model, eng, sched, client = scripted(start=False, cfg_kw=dict(host_slice_s=0.006), **model_kw)
+    eng.host_cost = cfg.host_cost
+    sched.start()
+    rng = np.random.default_rng(11)
+    prompts = [rng.integers(1000, 120000, int(n)).astype(np.int32) for n in rng.integers(*sizes, 9)]
+    under = rng.integers(1000, 120000, 1000).astype(np.int32)
+    long = client.send(under, 6000, ignore_eos=True)
+    try:
+        for turn in range(4):
+            order = rng.permutation(len(prompts))
+            for group in (order[:3], order[3:6], order[6:]):
+                reqs = [client.send(prompts[i], 24, ignore_eos=True) for i in group]
+                assert all(reason == "length" for reason in client.wait(*reqs, timeout=60))
+                for i, req in zip(group, reqs):
+                    assert client.out[req.rid] == expected(prompts[i], 24), (turn, i, req.kind)
+                    if turn:
+                        assert req.kind == "continue"
+            for i in range(len(prompts)):
+                prompts[i] = np.concatenate(
+                    [prompts[i], rng.integers(1000, 120000, int(rng.integers(40, 300))).astype(np.int32)]
+                )
+        assert long.rid not in client.done, "the request beside them ended early"
+        sched.cancel(long)
+        assert client.wait(long) == ["cancelled"]
+    finally:
+        sched.stop()
+    assert sched.fatal is None, sched.fatal
+    got = client.out[long.rid]
+    assert got == expected(under, 6000)[: len(got)] and len(got) > 100
+    s = sched.store.stats
+    assert s.reprefill_tokens == 0 and s.evictions == 0 and s.host_drops == 0, vars(s)
+    assert model.calls["host_pull"] > s.host_restores > 10, (model.calls, vars(s))
+    assert model.calls["host_same"] > 0  # (the model asserted each: a failure would have ended the loop)
+    sched.store.check()
+
+
+def test_no_row_bound():
+    cfg, eng, sched, client = make(start=False, kv_tokens=130 * FRAME, host_tokens=140 * FRAME, host_slice_s=0.006)
+    rng = np.random.default_rng(5)
+    small = rng.integers(0, 120000, 6 * FRAME - 100).astype(np.int32)
+    big = rng.integers(0, 120000, 120 * FRAME - 100).astype(np.int32)
+    other = rng.integers(0, 120000, 124 * FRAME).astype(np.int32)
+    drive(sched, client, client.send(small, 4))
+    drive(sched, client, client.send(big, 4))
+    drive(sched, client, client.send(other, 4))  # small and big parked (no row bound: one call for 6 frames)
+    assert sched.store.state(1) == sched.store.state(2) == "host"
+    before = len(eng.ops)
+    drive(sched, client, client.send(np.concatenate([small, small[:20]]), 4))  # other's 124 frames pushed, small pulled
+    pulls = [op for op in eng.ops[before:] if op[0] == "host_pull"]
+    assert pulls == [("host_pull", 6)], pulls
+    before = len(eng.ops)
+    drive(sched, client, client.send(np.concatenate([big, big[:20]]), 4))
+    pulls = [op for op in eng.ops[before:] if op[0] == "host_pull"]
+    assert len(pulls) >= 3 and sum(n for _, n in pulls) == 120, pulls
+    # write-behind: a push that keeps its frames waits while a request is in the prefill queue (no row bound)
+    store = sched.store
+    assert store.begin("probe", 128 * FRAME - 10) is None  # (pushes of small and big are queued ...)
+    store.forget("probe")
+    store.relax()  # (... and nobody waits for them: write-behind)
+    jobs = store.device_jobs()
+    assert {j.key for j in jobs} == {1, 2} and all(j.then == "keep" and not j.urgent and j.done == 0 for j in jobs)
+    late = client.send(rng.integers(0, 120000, 3 * CHUNK).astype(np.int32), 4)
+    for _ in range(50):
+        sched.turn()
+        if late.state not in ("new", "kv", "prefill"):
+            break
+        assert all(j.done == 0 for j in jobs)  # (a request waits: the write-behind does not run)
+    drive(sched, client, late)
+    for _ in range(50):
+        if all(j.state == "done" for j in jobs):
+            break
+        sched.turn()
+    assert all(j.state == "done" for j in jobs) and store.state(1) == store.state(2) == "pool"
+    store.check()
+
+
+def test_an_idle_server_admits_after_a_push():
+    """One request alone, the pool full of idle conversations with valid rows, nothing else arrives: its victims'
+    pushes run while no row is bound (the loop's turn returns policy.TIER, not IDLE), the frames they free are a
+    change of the store, and the request is admitted at once, without the loop's 0.5 s idle wait. (No write-behind:
+    it would have made the victims clean before the request came.)"""
+    cfg, eng, sched, client = make(start=False, kv_tokens=4 * FRAME, host_tokens=12 * FRAME, pool_clean_tokens=0)
+    rng = np.random.default_rng(9)
+    for _ in range(2):
+        drive(sched, client, client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4))
+    assert sched.store.pool.free == 0
+    sched.thread = threading.Thread(target=sched._run, name="device-owner", daemon=True)  # (turn() took this one's)
+    sched.start()
+    idle = sched.c["idle_s"]
+    t0 = time.perf_counter()
+    r = client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4)
+    assert client.wait(r, timeout=5) == ["length"]
+    waited = time.perf_counter() - t0
+    sched.stop()
+    s = sched.store.stats
+    assert s.push_waits >= 1 and s.host_parks == 1 and s.evictions == 0, vars(s)
+    assert waited < 0.4 and sched.c["idle_s"] - idle < 0.4, (waited, sched.c["idle_s"] - idle)
+    assert sched.fatal is None
+
+
+def test_an_idle_turn_with_moves_is_not_idle():
+    from vllm_tt_plugin.hy4 import policy as pol
+
+    cfg, eng, sched, client = make(start=False, kv_tokens=4 * FRAME, host_tokens=12 * FRAME)
+    rng = np.random.default_rng(9)
+    for _ in range(2):
+        drive(sched, client, client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4))
+    client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4)
+    assert sched.turn() == pol.TIER  # (the victim's push ran; no pass)
+    assert sched.store.stats.host_parks == 1 and sched.turn() == pol.PREFILL
+
+
+def test_cancelled_waiter_relaxes_its_pushes():
+    # (no write-behind: the one push is the waiter's victim's)
+    cfg, eng, sched, client = make(
+        start=False, kv_tokens=6 * FRAME, host_tokens=12 * FRAME, host_slice_s=0.006, pool_clean_tokens=0
+    )
+    rng = np.random.default_rng(13)
+    for _ in range(2):
+        drive(sched, client, client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4))
+    d = client.send(rng.integers(0, 120000, 1000).astype(np.int32), 300)
+    for _ in range(50):
+        sched.turn()
+        if d.generated > 3:
+            break
+    w = client.send(rng.integers(0, 120000, 3 * FRAME - 100).astype(np.int32), 4)  # needs a victim's push
+    sched.turn()
+    (job,) = sched.store.device_jobs()
+    assert w.state == "kv" and job.urgent and job.then == "free"
+    sched.cancel(w)
+    sched.turn()
+    assert client.done[w.rid] == "cancelled" and not job.urgent and job.then == "keep"
+    done = job.done
+    for _ in range(20):  # (a row decodes and no walk: write-behind gets no time beside a decode pass)
+        sched.turn()
+    assert job.done == done
+    drive(sched, client, d)
+    sched.store.check()
+
+
+def test_host_cost_is_learnt(monkeypatch):
+    from models.experimental.hy4_preview.fused.serve import board_engine as be
+    from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import ScriptedPoolModel
+
+    model = ScriptedPoolModel(max_positions=4 * FRAME, pool_frames=16, host_frames=16)
+    eng = BoardEngine(model, clock=False)
+    clock = [100.0]
+    monkeypatch.setattr(be, "time", types.SimpleNamespace(perf_counter=lambda: clock[0]))
+    pull = model.host_pull
+
+    def timed(pairs):
+        pull(pairs)
+        clock[0] += 0.001 + 0.005 * len(pairs)
+
+    model.host_pull = timed
+    model.host[:] = [(model.pool[0].copy(), model.mtp[0].copy())] * 16
+    rng = np.random.default_rng(2)
+    for _ in range(20):
+        n = int(rng.integers(1, 13))
+        eng.host_pull([(k, k) for k in range(n)])
+    want = 0.001 + 0.005 * 12
+    assert abs(eng.host_cost(12, True) - want) <= 0.05 * want, (eng.host_cost(12, True), want)
+    assert eng.host_cost(12, False) == pytest.approx(0.001 + 0.00482 * 12)  # (no push yet: the defaults)
+
+
+# ---- forks from a parked conversation (store.fork(total=)) and the tier policy (write-behind, return gaps) --------
+def test_fork_from_a_parked_conversation_texts():
+    """Conversation A is parked; a request shares its first two chunks and differs after: a fork whose shared start
+    is pulled from A's host frames (no pool copy), only what is not shared is prefilled, its text is right. Then A's
+    own next turn and another such fork arrive together: both texts right, nothing prefilled again."""
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import expected
+
+    cfg, model, eng, sched, client = scripted(start=False, pool_frames=5, host_frames=24)
+    store = sched.store
+    rng = np.random.default_rng(31)
+    pa = rng.integers(1000, 120000, 2 * FRAME + 500).astype(np.int32)  # 3 frames
+    pb = rng.integers(1000, 120000, 2 * FRAME + 600).astype(np.int32)
+    a = client.send(pa, 24, ignore_eos=True)
+    drive(sched, client, a)
+    drive(sched, client, client.send(pb, 24, ignore_eos=True))  # A parked for B
+    assert store.state(a.key) == "host"
+    px = np.concatenate([pa[: 2 * CHUNK], rng.integers(1000, 120000, 1000).astype(np.int32)])
+    prefill, copies = sched.c["prefill_tokens"], eng.count["copy_pool"]
+    x = client.send(px, 24, ignore_eos=True)
+    assert drive(sched, client, x) == ["length"]
+    assert x.kind == "fork" and x.shared == 2 * CHUNK and x.restart == 2 * CHUNK and x.key != a.key
+    assert sched.c["prefill_tokens"] - prefill == len(px) - 2 * CHUNK and eng.count["copy_pool"] == copies
+    assert client.out[x.rid] == expected(px, 24) and store.stats.fork_pulls == 1
+    assert store.state(a.key) == "host" and store.conversation(a.key).host_pins == 0
+    # A's own next turn and another fork of it at the same time
+    pa2 = np.concatenate([pa, rng.integers(1000, 120000, 200).astype(np.int32)])
+    # (three chunks: the first two are X's too, the newest owner of that start; the third is A's alone)
+    py = np.concatenate([pa[: 3 * CHUNK], rng.integers(1000, 120000, 1500).astype(np.int32)])
+    a2, y = client.send(pa2, 24, ignore_eos=True), client.send(py, 24, ignore_eos=True)
+    assert drive(sched, client, a2, y) == ["length", "length"]
+    assert a2.kind == "continue" and a2.key == a.key and client.out[a2.rid] == expected(pa2, 24)
+    assert y.kind == "fork" and y.shared == 3 * CHUNK and client.out[y.rid] == expected(py, 24)
+    s = store.stats
+    assert s.reprefill_tokens == 0 and s.evictions == 0 and s.host_drops == 0 and s.forks == 2, vars(s)
+    assert sched.c["forks"] == 2 and model.calls["host_same"] >= 0
+    store.check()
+
+
+def test_fork_waits_for_a_source_on_disk():
+    """A request that shares a start with a conversation that is on disk only: the source is loaded first (the
+    request waits without holding the line), then forked from its host frames."""
+    from models.experimental.hy4_preview.fused.serve.scripted_pool import expected
+
+    cfg, model, eng, sched, client = scripted(start=False, pool_frames=6, host_frames=6, disk_frames=48)
+    rng = np.random.default_rng(32)
+    prompt, first = to_disk_only(sched, client, rng)
+    px = np.concatenate([prompt[:CHUNK], rng.integers(1000, 120000, 700).astype(np.int32)])
+    x = client.send(px, 8, ignore_eos=True)
+    assert drive(sched, client, x) == ["length"]
+    assert x.kind == "fork" and x.shared == CHUNK and client.out[x.rid] == expected(px, 8)
+    assert sched.c["fork_waits"] == 1 and sched.store.stats.disk_loads >= 1 and sched.store.stats.fork_pulls == 1
+    assert sched.store.stats.reprefill_tokens == 0
+    sched.store.check()
+
+
+def test_cancel_of_a_fork_in_restore():
+    """A fork whose pull is in flight is cancelled: its destination is forgotten, the source may move again."""
+    cfg, eng, sched, client = make(start=False, kv_tokens=10 * FRAME, host_tokens=20 * FRAME, host_slice_s=0.006)
+    store = sched.store
+    rng = np.random.default_rng(33)
+    pa = rng.integers(0, 120000, 6 * FRAME - 100).astype(np.int32)
+    a = client.send(pa, 4)
+    drive(sched, client, a)
+    drive(sched, client, client.send(rng.integers(0, 120000, 6 * FRAME - 200).astype(np.int32), 4))  # A parked
+    d = client.send(rng.integers(0, 120000, 1000).astype(np.int32), 300)  # a row decodes: one frame a pass
+    for _ in range(100):
+        sched.turn()
+        if d.generated > 3:
+            break
+    x = client.send(np.concatenate([pa[: 5 * CHUNK], rng.integers(0, 120000, 300).astype(np.int32)]), 4)
+    for _ in range(300):
+        sched.turn()
+        if x.state == "restore" and x.job.done >= 1:
+            break
+    assert x.state == "restore" and x.kind == "fork" and store.conversation(a.key).host_pins == 1
+    sched.cancel(x)
+    sched.turn()
+    assert client.done[x.rid] == "cancelled" and x.key not in store.conversations
+    assert store.conversation(a.key).host_pins == 0 and store.state(a.key) == "host"
+    store.check()
+    a2 = client.send(np.concatenate([pa, rng.integers(0, 120000, 30).astype(np.int32)]), 4)
+    drive(sched, client, a2, d)
+    assert a2.kind == "continue" and store.stats.reprefill_tokens == 0
+    store.check()
+
+
+def test_write_behind_waits_for_waiting_requests():
+    """No row bound and a request in the prefill queue: the write-behind push does not advance; with nothing in
+    flight it does, in slices of host_slice_prefill_s (12 frames at the default costs)."""
+    cfg, eng, sched, client = make(
+        start=False, kv_tokens=30 * FRAME, host_tokens=40 * FRAME, host_slice_s=0.006, pool_clean_tokens=0
+    )
+    store = sched.store
+    rng = np.random.default_rng(34)
+    a = client.send(rng.integers(0, 120000, 20 * FRAME - 100).astype(np.int32), 4)  # 20 frames
+    drive(sched, client, a)
+    store.clean_frames = 30  # (write-behind from now on)
+    r = client.send(rng.integers(0, 120000, 3 * CHUNK + 10).astype(np.int32), 4)
+    jobs = []
+    for _ in range(100):
+        sched.turn()
+        jobs = store.device_jobs(urgent=False) or jobs
+        if r.state in ("ready", "decode") or r.rid in client.done:
+            break
+        if jobs:
+            assert all(j.done == 0 for j in jobs), "the write-behind ran while a request waited"
+    assert jobs and jobs[0].key == a.key and jobs[0].done == 0
+    drive(sched, client, r)
+    assert jobs[0].done == 0  # (a row decoded meanwhile, no walk: no time for it either)
+    before = len(eng.ops)
+    for _ in range(20):
+        sched.turn()
+        if jobs[0].state == "done":
+            break
+    pushes = [op for op in eng.ops[before:] if op[0] == "host_push"]
+    assert pushes == [("host_push", 12), ("host_push", 8)], pushes
+    assert store.state(a.key) == "pool" and store.conversation(a.key).host_clean == 20
+    assert store.stats.host_writebacks == 1 and store.stats.host_writeback_frames == 20
+    store.check()
+
+
+def test_write_behind_frees_a_victim_without_a_push():
+    """With write-behind on (the default) the idle conversations are clean before the pool is short: the request
+    that needs their frames is admitted with no push of its own (the victim's frames are freed at once)."""
+    cfg, eng, sched, client = make(start=False, kv_tokens=4 * FRAME, host_tokens=12 * FRAME)
+    rng = np.random.default_rng(9)
+    for _ in range(2):
+        drive(sched, client, client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4))
+    for _ in range(5):
+        sched.turn()  # (idle: the write-behind runs)
+    assert sched.store.stats.host_writebacks == 2 and not sched.store.device_jobs()
+    pushes = eng.count["host_push"]
+    r = client.send(rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32), 4)
+    drive(sched, client, r)
+    s = sched.store.stats
+    assert eng.count["host_push"] == pushes and s.push_waits == 0 and s.host_parks == 1, vars(s)
+    sched.store.check()
+
+
+def test_return_gap_statistics():
+    """stats()["tiers"]["return_gap_s"]: per returning conversation, the seconds since its last request ended, by
+    the tier it was found in."""
+    cfg, eng, sched, client = make(start=False, kv_tokens=4 * FRAME, host_tokens=12 * FRAME, pool_clean_tokens=0)
+    rng = np.random.default_rng(35)
+    p = [rng.integers(0, 120000, 2 * FRAME - 100).astype(np.int32) for _ in range(3)]
+    first = []
+    for x in p:
+        first.append(client.send(x, 4))
+        drive(sched, client, first[-1])
+    assert sched.store.state(first[0].key) == "host" and sched.store.state(first[2].key) == "pool"
+    now = time.perf_counter()
+    sched._ended[first[0].key] = now - 50.0  # (away 50 s, found in the host tier)
+    sched._ended[first[2].key] = now - 2.0  # (away 2 s, found in the pool)
+    for i in (0, 2):
+        drive(sched, client, client.send(np.concatenate([p[i], rng.integers(0, 120000, 30).astype(np.int32)]), 4))
+    gaps = sched.stats()["tiers"]["return_gap_s"]
+    assert gaps["host"]["hist"]["100"] == 1 and sum(gaps["host"]["hist"].values()) == 1, gaps
+    assert gaps["pool"]["hist"]["3"] == 1 and sum(gaps["pool"]["hist"].values()) == 1, gaps
+    assert sum(gaps["disk"]["hist"].values()) == sum(gaps["lost"]["hist"].values()) == 0
+    # lost: no host tier, an eviction drops the rows
+    cfg, eng, sched, client = make(start=False, kv_tokens=4 * FRAME)
+    first = []
+    for x in p:
+        first.append(client.send(x, 4))
+        drive(sched, client, first[-1])
+    sched._ended[first[0].key] = time.perf_counter() - 500.0
+    drive(sched, client, client.send(np.concatenate([p[0], rng.integers(0, 120000, 30).astype(np.int32)]), 4))
+    gaps = sched.stats()["tiers"]["return_gap_s"]
+    assert gaps["lost"]["hist"]["1000"] == 1, gaps
+    # disk: on disk only when it returns
+    cfg, model, eng, sched, client = scripted(start=False, pool_frames=6, host_frames=6, disk_frames=48)
+    prompt, r0 = to_disk_only(sched, client, rng)
+    drive(sched, client, client.send(np.concatenate([prompt, rng.integers(1000, 120000, 50).astype(np.int32)]), 8))
+    gaps = sched.stats()["tiers"]["return_gap_s"]
+    assert sum(gaps["disk"]["hist"].values()) == 1, gaps
 
 
 def test_row_quantum_shares_rows():

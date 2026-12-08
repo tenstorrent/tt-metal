@@ -235,6 +235,81 @@ def pool_for(
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# The host tier's memory (park.py HostFrames): regions of one 1 GiB huge page, each pinned for one chip
+# ---------------------------------------------------------------------------------------------------------------
+HUGE_PAGES_1G = "/sys/kernel/mm/hugepages/hugepages-1048576kB"
+
+
+def host_plan(
+    kinds,
+    host_frames: int,
+    chips: int = CHIPS,
+    region_bytes: int = 1 << 30,
+    max_regions: int = 16,
+    free_pages_file: str | None = HUGE_PAGES_1G + "/free_hugepages",
+) -> dict:
+    """What a host tier of ``host_frames`` frames of ``kinds`` (the POOL's kinds, in the host frame's order:
+    PrefillDecodeModel._pool_kinds) takes: a host frame is a chip's bytes of a frame (park.py frame_bytes), a region
+    holds ``region_bytes // frame_bytes`` of them, every chip pins the same number of regions (a chip has 16 outbound
+    PCIe windows), one 1 GiB huge page a region. Raises ValueError when the regions exceed ``max_regions`` and when
+    ``free_pages_file`` (None: not read) counts fewer free pages than the plan needs, naming the shortfall. Plain
+    Python: the launch checks it before anything is built."""
+    frame_bytes = BANKS * sum(k.layers * k.shard_bytes for k in kinds)
+    per_region = int(region_bytes) // frame_bytes
+    assert per_region >= 1, (region_bytes, frame_bytes)
+    host_frames = int(host_frames)
+    regions = -(-host_frames // per_region) if host_frames > 0 else 0
+    pages_a_region = -(-int(region_bytes) // (1 << 30))
+    pages_needed = regions * int(chips) * pages_a_region
+    plan = dict(
+        frame_bytes=frame_bytes,
+        per_region=per_region,
+        regions=regions,
+        gib=regions * int(chips) * int(region_bytes) / (1 << 30),
+        pages_needed=pages_needed,
+        pages_free=None,
+    )
+    if regions > max_regions:
+        raise ValueError(
+            f"host tier of {host_frames} frames of {frame_bytes} B a chip: {regions} regions of {per_region} frames "
+            f"a chip, a chip pins at most {max_regions} ({max_regions * per_region} host frames)"
+        )
+    if free_pages_file is not None and pages_needed:
+        try:
+            with open(free_pages_file) as f:
+                plan["pages_free"] = int(f.read().strip())
+        except (OSError, ValueError) as e:
+            raise ValueError(f"host tier: the free 1 GiB huge pages cannot be read from {free_pages_file}: {e}") from e
+        if plan["pages_free"] < pages_needed:
+            short = pages_needed - plan["pages_free"]
+            pool = free_pages_file.rsplit("/", 1)[0] + "/nr_hugepages"
+            raise ValueError(
+                f"host tier of {host_frames} frames: {regions} regions of 1 GiB a chip x {chips} chips need "
+                f"{pages_needed} free 1 GiB huge pages, {free_pages_file} says {plan['pages_free']}: {short} pages "
+                f"short (raise {pool} by {short}, or ask for fewer host frames)"
+            )
+    return plan
+
+
+def host_tier_short(plan: dict, max_positions: int) -> str | None:
+    """The sizing warning of a disk tier behind the host tier of ``plan`` (host_plan): None when the frames its
+    regions hold (``regions * per_region``, what the model reports as host_frames and the store sizes its tier by,
+    at least the frames asked for) are twice the longest conversation of ``max_positions`` positions or more; else
+    the warning's text (a returning conversation and its victims' rows may not fit the host tier together: the
+    store's rule H2 then prefills such victims again)."""
+    held = int(plan["regions"]) * int(plan["per_region"])
+    longest = frames_for(int(max_positions))
+    if held >= 2 * longest:
+        return None
+    return (
+        f"disk tier behind {held} host frames ({plan['regions']} region(s) of {plan['per_region']} a chip): fewer "
+        f"than twice the longest conversation ({longest} frames at {max_positions} positions); a returning "
+        f"conversation and its victims' rows may not fit the host tier together, and such victims are prefilled "
+        f"again (KvStore rule H2)"
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # The stripe: position <-> (chip, stripe row)
 # ---------------------------------------------------------------------------------------------------------------
 def chip_of(position: int) -> int:

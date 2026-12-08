@@ -59,6 +59,31 @@ million (HY4_BE_STAGES=million HY4_BE_MAX_SEQ=1048576 and a pool of at least 140
        replayed back to back) against the short conversation's alone; the time to the first token.
        HY4_BE_MILLION_AGAIN="4096,1024": the prompt's passes of that many tokens once more at equal starts, five
        times each (the long stack's pass and the short stack's by where they start).
+host   (HY4_BE_STAGES=host HY4_BE_HOST=71: PrefillDecodeModel(host_frames=), host memory behind the pool; needs
+       one free 1 GiB huge page a chip: 71 frames are one region in both forms, 72 would be two with the draft
+       slot) the store with a host tier, as the loop drives it (begin, the store's device
+       jobs, pushes and pulls, run whole, copy_in, passes, copy_out, decode): seven conversations through a pool
+       that holds half of them, so that an allocation parks the least recently used ones in host memory, then
+       second turns of the parked ones: A and B continued (the pulled prefix copied into the workbench, the new
+       tokens' passes), C with the same prompt (its last period prefilled again over the pulled frames), H with
+       the same prompt of exactly one frame (no pass at all: every row it attends to came back from host memory).
+       Every turn is decoded ALONE, tokens and logits kept, and compared bit for bit with the same prompt prefilled
+       alone from position 0 into frames the store never had; C and H also against their own first turns. Nothing
+       is evicted and nothing is prefilled again.
+tiers  (HY4_BE_STAGES=tiers HY4_BE_HOST=71 HY4_BE_DISK=64 [HY4_BE_DISK_DIR, default /mnt/data/zni/hy4/kv_disk]:
+       PrefillDecodeModel(host_frames=, disk_frames=, disk_dir=); board check B3 of the KV tiers) the store with a
+       host tier of 8 frames and the disk tier behind it, as the loop drives them: pushes and pulls in slices of ONE
+       frame, spills and loads on host threads (spill-behind, release to disk, loads on request). Stage host's
+       first turns, then: new conversations until D, H and E have left the pool, so that backed ones are released
+       to disk; one of them returns from disk (loaded, pulled, continued); C returns with its own prompt, which
+       leaves its first frame clean in the host tier, and its next eviction pushes only the two frames after it;
+       a fork F of C while C is parked (its first frame pulled from C's host frames); a restore of a parked
+       conversation of four frames cancelled after one slice (its host copy untouched) and then served. Every turn
+       is decoded alone and compared bit for bit with the same prompt prefilled alone; C and the cancelled one
+       also against their first turns. Nothing is evicted, overflows or is prefilled again. A disk job the store
+       aborts (its conversation returned while it ran) ends with error "aborted", which is expected. On the mock
+       the disk jobs touch nothing and end HY4_BE_MOCK_DISK_DELAY polls (15, about a 78-layer frame) after their
+       start, so that aborts of running jobs happen: the programs compile and the books run.
 sched  tests/test_scheduler.py's contract (the prefix of a pass is in the workbench; a request joins decode only
        after its copy-out; first step = last prompt token at position N - 1, then consecutive positions; never more
        steps than rows; tables written before the first pass after a binding change) asserted on the real engine
@@ -437,6 +462,418 @@ def conversations(eng, label):
         f"HY4_BE {label} conv: store {vars(store.stats)}; operations {eng.summary()}; passes {model.passes}, the stack's part "
         f"{1e3 * model.prefill_s / max(model.passes, 1):.1f} ms a pass, the restore {1e3 * model.restore_s / max(model.passes, 1):.2f} ms; "
         f"status {'at rest' if not status else status}; checks failed: {[w for w, v in ok if not v]}"
+    )
+    assert not status, status
+    assert all(v for _, v in ok), [w for w, v in ok if not v]
+
+
+# ------------------------------------------------------------------------------------------------------------ host
+def host_tier(eng, label):
+    """Stage "host" (the module docstring)."""
+    model = eng.model
+    assert POOL == 16 and MAX_SEQ >= 4 * FRAME, "stage host: HY4_BE_POOL=16, a workbench of four frames or more"
+    assert eng.host_frames >= 12, f"stage host: HY4_BE_HOST=71 (the model has {eng.host_frames} host frames)"
+    store = KvStore(POOL - REF, rows=ROWS, grid=model.prefill_grid, host_frames=eng.host_frames)
+    gen = torch.Generator().manual_seed(17)
+    rand = lambda n: torch.randint(0, model.dm.vocab, (n,), generator=gen).tolist()
+    max_new = STEPS + 2
+    runs, prompts, notes = {}, {}, []
+
+    def request(key, prompt, shared=None):
+        n = len(prompt)
+        moves = []
+
+        def run_jobs():
+            # (the loop: Scheduler._tier_step between passes; here every job whole, before any other device operation)
+            for job in store.device_jobs():
+                pairs = job.pairs[job.done :]
+                (eng.host_push if job.kind == "push" else eng.host_pull)(pairs)
+                store.job_progress(job, len(pairs))
+                moves.append((job.kind, pairs))
+
+        grant = store.begin(key, n + max_new, shared_prefix=shared)
+        while grant is None and store.device_jobs():  # (its victims' pushes first: their frames are freed when done)
+            run_jobs()
+            grant = store.begin(key, n + max_new, shared_prefix=shared)
+        assert grant is not None, f"{key}: no room in the pool"
+        run_jobs()  # (its own pull)
+        assert grant.job is None or grant.job.state == "done", grant.job
+        passes = 0
+        if n > grant.restart:
+            pairs = store.copy_in(key, grant.restart)
+            if pairs:
+                eng.copy_in(pairs)
+            for start in range(grant.restart, n, CHUNK):
+                eng.prefill_pass(start, min(start + CHUNK, n), prompt)
+                passes += 1
+            eng.copy_out(store.copy_out(key, grant.restart, n))
+        notes.append(
+            f"{key}: {n} tokens, restart {grant.restart}, {passes} passes, frames {store.conversation(key).frames}, "
+            f"moves {[(w, p) for w, p in moves] or 'none'}"
+        )
+        assert grant.reprefill == 0, (key, grant)
+        prompts[key] = list(prompt)
+        return grant
+
+    def decode(row, prompt, tables):
+        """Free-running greedy, STEPS passes, the row alone. Returns (ids, logits [STEPS, vocab])."""
+        eng.write_tables(tables)
+        tok, pos, ids, kept = int(prompt[-1]), len(prompt) - 1, [], []
+        for _ in range(STEPS):
+            t0 = time.perf_counter()
+            out, logits = (
+                (model.decode([(row, tok, pos)]), None)
+                if is_mock()
+                else model.decode([(row, tok, pos)], want_logits=True)
+            )
+            eng._spent("decode", "decode", t0)
+            tok, pos = out[0], pos + 1
+            ids.append(tok)
+            if logits is not None:
+                kept.append(logits[row].clone())
+        return ids, (torch.stack(kept) if kept else None)
+
+    def turn(key, prompt, row, shared=None, name=None):
+        grant = request(key, prompt, shared)
+        store.bind(row, key)
+        runs[name or key] = (list(prompt), decode(row, prompt, store.tables()))
+        store.unbind(row)
+        store.end(key, cached=len(prompt), trim=True)
+        store.check()
+        return grant
+
+    A, B, C, D, H = rand(5000), rand(9500), rand(20000), rand(300), rand(FRAME)
+    turn("A", A, 0, name="A1")
+    turn("B", B, 1, name="B1")
+    turn("C", C, 2, name="C1")
+    turn("D", D, 3, name="D1")
+    turn("H", H, 4, name="H1")
+    turn("E", rand(30000), 5, name="E1")  # the pool is full: 1 + 2 + 3 + 1 + 1 + 4 frames
+    assert store.stats.host_parks == 0 and store.pool.free == 0, (vars(store.stats), store.pool.free)
+    turn("G", rand(25000), 6, name="G1")  # four frames: A, B and C are parked
+    assert [bool(store.conversation(k).host) for k in "ABCDHE"] == [True, True, True, False, False, False]
+    grant = turn("A", A + rand(700), 7, shared=len(A), name="A2")
+    assert (grant.keep, grant.restart, grant.restored) == (len(A), len(A) // model.prefill_grid * model.prefill_grid, 1)
+    grant = turn("B", B + rand(3000), 0, shared=len(B), name="B2")
+    assert grant.keep == len(B) and grant.restored == 2
+    grant = turn("C", C, 1, shared=len(C), name="C2")  # the same prompt: its last period over the pulled frames
+    assert grant.keep == len(C) and grant.restored == 3
+    grant = turn("H", H, 2, shared=len(H), name="H2")  # the same prompt, a frame exactly: no pass at all
+    assert (grant.keep, grant.restart, grant.restored) == (FRAME, FRAME, 1) or model.prefill_grid != CHUNK
+    s = store.stats
+    assert s.evictions == 0 and s.host_drops == 0 and s.reprefill_tokens == 0, vars(s)
+    assert s.host_parks >= 5 and s.host_restores == 4 and s.host_restored_frames == 7, vars(s)
+    logger.info(f"HY4_BE {label} host: " + "; ".join(notes))
+
+    ok = []
+
+    def same(what, a, b):
+        ids = a[0] == b[0]
+        bits = a[1] is None or torch.equal(a[1], b[1])
+        worst = 0.0 if a[1] is None else float((a[1] - b[1]).abs().max())
+        ok.append((what, ids and bits))
+        logger.info(
+            f"HY4_BE {label} host {what}: tokens equal {ids} ({a[0]} / {b[0]}); logits equal in every bit {bits} "
+            f"(largest difference {worst})"
+        )
+
+    ref_frames = list(range(POOL - REF, POOL))
+    for name, (prompt, got) in runs.items():
+        n = len(prompt)
+        for start in range(0, n, CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, n), prompt)
+        frames = ref_frames[: fr.frames_for(n + max_new)]
+        eng.copy_out([(k, f) for k, f in enumerate(frames[: fr.frames_for(n)])])
+        ref = decode(ROWS - 1, prompt, {"frames": [[]] * (ROWS - 1) + [frames]})
+        same(f"{name} ({n} tokens) through the store and its host tier against prefilled alone", got, ref)
+    same("C pulled back from host memory against C before it was parked", runs["C1"][1], runs["C2"][1])
+    same(
+        "H pulled back from host memory, no prefill pass, against H before it was parked", runs["H1"][1], runs["H2"][1]
+    )
+    status = {} if is_mock() else model.status()
+    logger.info(
+        f"HY4_BE {label} host: store {vars(store.stats)}; operations {eng.summary()}; {model.park_frames} frames moved "
+        f"to or from host memory in {1e3 * model.park_s:.1f} ms ({1e3 * model.park_s / max(model.park_frames, 1):.2f} ms a "
+        f"frame); {model.park_summary}; status {'at rest' if not status else status}; checks failed: "
+        f"{[w for w, v in ok if not v]}"
+    )
+    assert not status, status
+    assert all(v for _, v in ok), [w for w, v in ok if not v]
+
+
+# ----------------------------------------------------------------------------------------------------------- tiers
+TIER_HOST = 8  # the store's host tier: host frames 0 .. 7 of the model's (small, so that conversations reach disk)
+
+
+def tiered(eng, label):
+    """Stage "tiers" (the module docstring)."""
+    model = eng.model
+    assert POOL == 16 and MAX_SEQ >= 4 * FRAME, "stage tiers: HY4_BE_POOL=16, a workbench of four frames or more"
+    assert eng.host_frames >= TIER_HOST, f"stage tiers: HY4_BE_HOST=71 (the model has {eng.host_frames} host frames)"
+    assert eng.disk_frames >= 32, f"stage tiers: HY4_BE_DISK=64 (the model has {eng.disk_frames} disk frames)"
+    cleaned = []  # (pool frame, host frame) pairs the store freed while their rows stay in a clean prefix
+    store = KvStore(
+        POOL - REF,
+        rows=ROWS,
+        grid=model.prefill_grid,
+        host_frames=TIER_HOST,
+        disk_frames=eng.disk_frames,
+        host_low_frames=TIER_HOST // 2,
+        on_clean=cleaned.extend,
+    )
+    gen = torch.Generator().manual_seed(23)
+    rand = lambda n: torch.randint(0, model.dm.vocab, (n,), generator=gen).tolist()
+    max_new = STEPS + 2
+    runs, prompts, notes = {}, {}, []
+    tickets = {}  # disk ticket -> store job id
+    aborted = set()  # store job ids of running disk jobs the store aborted (they end with error "aborted")
+    if is_mock():  # (the mock's disk jobs last a while, as on the board, so that a request can abort a running one)
+        from models.experimental.hy4_preview.fused.kv_store import disk as kv_disk
+
+        model.disk = kv_disk._NoDisk(model.disk.frames, delay=int(os.environ.get("HY4_BE_MOCK_DISK_DELAY", "15")))
+    slices = {"push": 0, "pull": 0}
+    pushes = {}  # conversation -> the pairs of each push job it had
+
+    def disk_io():
+        # (the loop: Scheduler._tier_io: no device call; finished jobs into the books, spills planned, jobs started)
+        for ticket, error in eng.disk_poll():
+            job_id = tickets.pop(ticket)
+            # (a spill or load the store aborted, its conversation back, ends "aborted" on the board: by design)
+            assert error is None or (error == "aborted" and job_id in aborted), f"disk job {job_id}: {error}"
+            aborted.discard(job_id)
+            store.io_done(job_id, error)
+        store.plan_spills()
+        for job in store.take_io():
+            ticket = eng.disk_start(job.kind, job.pairs)
+            store.io_started(job)
+            tickets[ticket] = job.id
+        now = set(store.take_aborted())
+        aborted.update(now)
+        for ticket, job_id in list(tickets.items()):
+            if job_id in now:
+                eng.disk_abort(ticket)
+
+    def one_slice():
+        # (the loop: Scheduler._tier_step with host_slice_s of one frame: every queued push and pull one frame on)
+        for job in store.device_jobs():
+            if job.kind == "push" and job.done == 0:
+                pushes.setdefault(job.key, []).append(len(job.pairs))
+            pair = job.pairs[job.done : job.done + 1]
+            (eng.host_push if job.kind == "push" else eng.host_pull)(pair)
+            slices[job.kind] += 1
+            store.job_progress(job, 1)
+
+    def pump():
+        disk_io()
+        one_slice()
+        if tickets and not store.device_jobs():
+            time.sleep(0.002)  # (only host threads work: the disk jobs in flight)
+
+    def settle():
+        for _ in range(100000):
+            if not tickets and not store.device_jobs() and not store.take_io():
+                return
+            pump()
+        raise AssertionError(f"the tiers did not settle: {len(tickets)} disk jobs, {store.device_jobs()}")
+
+    def until(what, ready):
+        for _ in range(100000):
+            got = ready()
+            if got is not None:
+                return got
+            pump()
+        raise AssertionError(f"{what}: no room after the tiers moved: {vars(store.stats)}")
+
+    def bring_in(key, prompt, grant, before):
+        """The request's own pull in one-frame slices, then the prefill from the grant's restart."""
+        n = len(prompt)
+        until(f"{key}: its pull", lambda: True if grant.job is None or grant.job.state == "done" else None)
+        passes = 0
+        if n > grant.restart:
+            pairs = store.copy_in(key, grant.restart)
+            if pairs:
+                eng.copy_in(pairs)
+            for start in range(grant.restart, n, CHUNK):
+                eng.prefill_pass(start, min(start + CHUNK, n), prompt)
+                passes += 1
+            eng.copy_out(store.copy_out(key, grant.restart, n))
+        notes.append(
+            f"{key}: {n} tokens, keep {grant.keep}, restart {grant.restart}, pulled {grant.restored}, {passes} passes, "
+            f"state before {before}, frames {store.conversation(key).frames}"
+        )
+        assert grant.reprefill == 0, (key, grant)
+        prompts[key] = list(prompt)
+
+    def request(key, prompt, shared=None):
+        before = store.state(key) if store.conversation(key) is not None else "new"
+        grant = until(key, lambda: store.begin(key, len(prompt) + max_new, shared_prefix=shared))
+        bring_in(key, prompt, grant, before)
+        return grant, before
+
+    def decode(row, prompt, tables):
+        eng.write_tables(tables)
+        tok, pos, ids, kept = int(prompt[-1]), len(prompt) - 1, [], []
+        for _ in range(STEPS):
+            t0 = time.perf_counter()
+            out, logits = (
+                (model.decode([(row, tok, pos)]), None)
+                if is_mock()
+                else model.decode([(row, tok, pos)], want_logits=True)
+            )
+            eng._spent("decode", "decode", t0)
+            tok, pos = out[0], pos + 1
+            ids.append(tok)
+            if logits is not None:
+                kept.append(logits[row].clone())
+        return ids, (torch.stack(kept) if kept else None)
+
+    def served(key, prompt, row, name):
+        store.bind(row, key)
+        runs[name] = (list(prompt), decode(row, prompt, store.tables()))
+        store.unbind(row)
+        store.end(key, cached=len(prompt), trim=True)
+        store.check()
+
+    def turn(key, prompt, row, shared=None, name=None):
+        grant, before = request(key, prompt, shared)
+        served(key, prompt, row, name or key)
+        return grant, before
+
+    fresh = iter("KLMNOPQRSTUVWXYZ")
+    made = []
+
+    def out_of_the_pool(key, row):
+        """New conversations of four frames until ``key`` has left the pool (pushed, the tiers settled)."""
+        for _ in range(4):
+            if store.state(key) != "pool":
+                return
+            name = next(fresh)
+            made.append(name)
+            turn(name, rand(30000), row, name=f"{name}1")
+            settle()
+        assert store.state(key) != "pool", f"{key} stayed in the pool"
+
+    A, B, C, D, H = rand(5000), rand(9500), rand(20000), rand(300), rand(FRAME)
+    turn("A", A, 0, name="A1")
+    turn("B", B, 1, name="B1")
+    turn("C", C, 2, name="C1")
+    turn("D", D, 3, name="D1")
+    turn("H", H, 4, name="H1")
+    turn("E", rand(30000), 5, name="E1")  # the pool is full: 1 + 2 + 3 + 1 + 1 + 4 frames
+    assert store.pool.free == 0, store.pool.free
+    turn("G", rand(25000), 6, name="G1")  # four frames: A, B and C are pushed to the host tier
+    settle()  # (spill-behind: the least recently used parked ones are copied to disk)
+    assert [store.state(k) for k in "ABC"] == ["host", "host", "host"], [store.state(k) for k in "ABC"]
+    assert store.stats.disk_spills >= 1, vars(store.stats)
+    for key in "DHE":  # (four frames more each: D, H, E pushed, backed ones released to disk only)
+        out_of_the_pool(key, 7)
+    on_disk = [k for k in "ABCDHE" if store.state(k) == "disk"]
+    assert on_disk, ("nothing went to disk only", {k: store.state(k) for k in "ABCDHE"}, vars(store.stats))
+    # 1. a conversation on disk only comes back: loaded into host frames, pulled, continued
+    back = on_disk[0]
+    first = {"A": A, "B": B, "C": C, "D": D, "H": H}.get(back)
+    if first is None:  # (E: its first prompt is the one it was served with)
+        first = runs["E1"][0]
+    grant, before = turn(back, first + rand(700), 0, shared=len(first), name=f"{back}2 (from disk)")
+    assert before == "disk" and grant.keep == len(first) and grant.restored >= 1, (before, grant)
+    # 2. C again, the same prompt (from the host tier, or from disk through it): its pull leaves frame 0 clean in
+    # the host tier (the turn writes from its last period on); its next eviction frees that frame without a push
+    # and pushes only the two frames after it
+    settle()
+    assert store.state("C") in ("host", "disk"), store.state("C")
+    grant, before = turn("C", C, 1, shared=len(C), name="C2")
+    assert grant.keep == len(C), grant
+    c = store.conversation("C")
+    assert c.host_clean == max(grant.restart - 1, 0) // FRAME == 1 and c.host_cached == FRAME, (
+        c.host_clean,
+        c.host_cached,
+    )
+    seen, pushed = len(cleaned), len(pushes.get("C", []))
+    for key, conv in list(store.conversations.items()):  # (C the least recently used: the next eviction's first
+        if key != "C" and conv.frames:  # victim, its own prefix protected from a reclaim for the others' pushes)
+            store.touch(key)
+    out_of_the_pool("C", 2)
+    assert store.state("C") in ("host", "spilling"), store.state("C")
+    assert pushes["C"][pushed:] == [2] and len(cleaned) - seen >= 1, (pushes["C"], cleaned[seen:])
+    notes.append(f"C's second eviction: a push of {pushes['C'][-1]} frames, the clean prefix freed without one")
+    grant, before = turn("C", C, 3, shared=len(C), name="C3 (clean prefix kept, tail pushed again)")
+    assert grant.keep == len(C), grant
+    # 3. a fork from a parked conversation: its first frame pulled from C's host frames into F's pool frames (a C
+    # on disk only is loaded into the host tier first: the fork waits for it)
+    out_of_the_pool("C", 4)
+    Fp = C[: FRAME + 100] + rand(500)
+    pairs = until("F's fork", lambda: store.fork("C", "F", FRAME + 100, total=len(Fp) + max_new))
+    assert pairs == [], f"a fork from a parked source pulls: {pairs}"
+    grant = store.begin("F", len(Fp) + max_new)
+    assert grant is not None and grant.job is not None and grant.keep == FRAME, grant
+    bring_in("F", Fp, grant, "fork of a parked C")
+    served("F", Fp, 5, "F1 (fork of a parked C)")
+    assert store.conversation("C").host_pins == 0 and store.state("C") in ("host", "spilling"), store.state("C")
+    # 4. a cancelled restore: a parked conversation of four frames begins, one frame of its pull runs, the request
+    # is cancelled (A1: its host copy untouched); its next request pulls it whole and finds every row
+    settle()
+    four = ["E", "G"] + made
+    parked = [k for k in four if store.state(k) == "host"]
+    assert parked, {k: store.state(k) for k in four}
+    x = parked[0]
+    xp = runs[f"{x}1"][0]
+    cut = until(
+        f"{x}: room for the cancelled restore", lambda: store.begin(x, len(xp) + max_new, shared_prefix=len(xp))
+    )
+    assert cut.job is not None and len(cut.job.pairs) >= 2, cut
+    until(f"{x}: one slice of its pull", lambda: True if cut.job.done >= 1 else None)
+    assert cut.job.state != "done", cut.job
+    store.abort(x)
+    store.check()
+    assert store.state(x) == "host" and store.stats.host_restores_aborted == 1, (store.state(x), vars(store.stats))
+    turn(x, xp, 6, shared=len(xp), name=f"{x}2 (after a cancelled restore)")
+    settle()
+    store.check()
+    s = store.stats
+    assert s.evictions == 0 and s.reprefill_tokens == 0 and s.host_overflow == 0 and s.host_drops == 0, vars(s)
+    assert s.disk_loads >= 1 and s.disk_spills >= 1 and s.fork_pulls == 1, vars(s)
+    logger.info(f"HY4_BE {label} tiers: " + "; ".join(notes))
+
+    ok = []
+
+    def same(what, a, b):
+        ids = a[0] == b[0]
+        bits = a[1] is None or torch.equal(a[1], b[1])
+        worst = 0.0 if a[1] is None else float((a[1] - b[1]).abs().max())
+        ok.append((what, ids and bits))
+        logger.info(
+            f"HY4_BE {label} tiers {what}: tokens equal {ids} ({a[0]} / {b[0]}); logits equal in every bit {bits} "
+            f"(largest difference {worst})"
+        )
+
+    ref_frames = list(range(POOL - REF, POOL))
+    for name, (prompt, got) in runs.items():
+        n = len(prompt)
+        for start in range(0, n, CHUNK):
+            eng.prefill_pass(start, min(start + CHUNK, n), prompt)
+        frames = ref_frames[: fr.frames_for(n + max_new)]
+        eng.copy_out([(k, f) for k, f in enumerate(frames[: fr.frames_for(n)])])
+        ref = decode(ROWS - 1, prompt, {"frames": [[]] * (ROWS - 1) + [frames]})
+        same(f"{name} ({n} tokens) through the store and its tiers against prefilled alone", got, ref)
+    same("C pulled back with its clean prefix against C before it was parked", runs["C1"][1], runs["C2"][1])
+    same(
+        "C after its tail alone was pushed again against C before",
+        runs["C1"][1],
+        runs["C3 (clean prefix kept, tail pushed again)"][1],
+    )
+    same(
+        f"{x} after a cancelled restore against {x} before",
+        runs[f"{x}1"][1],
+        runs[f"{x}2 (after a cancelled restore)"][1],
+    )
+    status = {} if is_mock() else model.status()
+    pushes, pulls = eng.calls.get("host_push", []), eng.calls.get("host_pull", [])
+    one = sorted(pushes + pulls)
+    logger.info(
+        f"HY4_BE {label} tiers: store {vars(s)}; {slices['push']} push and {slices['pull']} pull slices of one frame, "
+        f"median {1e3 * one[len(one) // 2] if one else 0:.2f} ms, max {1e3 * one[-1] if one else 0:.2f} ms; disk "
+        f"{eng.disk_stats()}; operations {eng.summary()}; {model.park_summary}; {model.disk_summary}; status "
+        f"{'at rest' if not status else status}; checks failed: {[w for w, v in ok if not v]}"
     )
     assert not status, status
     assert all(v for _, v in ok), [w for w, v in ok if not v]
@@ -1235,13 +1672,23 @@ def scheduled(model, label):
                     assert p1 == p0 + 1 or (t1, p1) in first_steps
             assert sum(len(s) for s in seen) == 10 * 30
             rows_most = max(len(s) for s in seen)
-            # a conversation larger than what is free: the least recently used go; one of them comes back
+            # a conversation larger than what is free: the least recently used go (with a host tier: parked); one of
+            # them comes back (with a host tier: pulled back, nothing prefilled again)
             big = client.send(new(3 * FRAME + 10), 4)
             assert client.wait(big) == ["length"]
             evictions = sched.store.stats.evictions
-            assert evictions > 0
+            if sched.host_frames:
+                assert evictions == 0 and sched.store.stats.host_parks > 0, vars(sched.store.stats)
+            else:
+                assert evictions > 0
             back = client.send(np.concatenate([convs[0], new(50)]), 4)
             assert client.wait(back) == ["length"]
+            if sched.host_frames:
+                assert back.kind == "continue" and sched.store.stats.reprefill_tokens == 0, (
+                    back.kind,
+                    vars(sched.store.stats),
+                )
+                assert sched.store.stats.host_restores > 0
             too_big = client.send(new(9 * FRAME), 4)
             (answer,) = client.wait(too_big)
             assert answer.startswith("error"), answer
@@ -2007,6 +2454,12 @@ def test_board_engine(mesh_device):
         zero_pool=os.environ.get("HY4_BE_ZERO_POOL", "1") != "0",  # (0: the fault of stage "fresh", for its test only)
         prefill_grid=GRID,
         prefill_overlap={"": None, "0": False, "1": True}[os.environ.get("HY4_BE_OVERLAP", "")],
+        host_frames=int(os.environ.get("HY4_BE_HOST", "0")),  # (stage host: host memory behind the pool)
+        # (stage tiers: the disk tier behind the host tier)
+        disk_frames=int(os.environ.get("HY4_BE_DISK", "0")),
+        disk_dir=os.environ.get("HY4_BE_DISK_DIR", "/mnt/data/zni/hy4/kv_disk")
+        if os.environ.get("HY4_BE_DISK")
+        else None,
     )
     logger.info(f"HY4_BE {label}: built in {time.perf_counter() - t0:.0f} s; DRAM a chip {pb.dram(mesh)}")
     try:
@@ -2024,6 +2477,10 @@ def test_board_engine(mesh_device):
             fine_grid(Timed(model), label)
         if "conv" in STAGES:
             conversations(Timed(model), label)
+        if "host" in STAGES:
+            host_tier(Timed(model), label)
+        if "tiers" in STAGES:
+            tiered(Timed(model), label)
         if "sched" in STAGES:
             scheduled(model, label)
         if "blocks" in STAGES:

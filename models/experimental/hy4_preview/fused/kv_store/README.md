@@ -58,6 +58,53 @@ Measured on the board (M), 6 layers, 32 chips, traced, experts tp8g4 (logs `g50e
   (tensor, chip) pairs do. The frame tables ARE written over by the stack's programs: they are
   marked "per step" for the restore and written again before the first decode pass after a prefill pass.
 
+## 2026-12-08: the host tier and the disk tier (`park.py`, `disk.py`)
+
+A conversation that leaves the pool keeps its rows in host memory (the HOST TIER), and behind that in a file (the
+DISK TIER), instead of being prefilled again when it returns. The books (which conversation is where, the jobs that
+move it, the order) are the plugin's (`vllm_tt_plugin.hy4.store`: parked, backed, sliced pushes and pulls, spill
+behind, release, loads on request; the serving loop runs them between passes). Here: the bytes.
+
+| what | where |
+|---|---|
+| host memory pinned for ONE chip and mapped to its NOC: `ttnn._ttnn.host_pinned.HostPinnedRegion(mesh, bytes, 30, [coord])` (1 GiB hugetlb pages, `MADV_DONTFORK`: a child process never gets a copy), `.numpy()`, `.noc_addr(coord)`, `.release()` | `ttnn/cpp/ttnn-nanobind/host_pinned.{hpp,cpp}` |
+| host frames: per chip `regions` regions of one 1 GiB page, `per_region` frames each, numbered alike on every chip (`HostFrames`, `word`, `view`) | `park.py` |
+| the mover: pool frames <-> host frames, every chip its own bytes through its own PCIe core, no fabric, no host thread in the data path (`KvPark.set_plan / push / pull`: a plan tensor of (latent frame number, key frame number, host frame word), 170 frames a launch, one program a chip) | `park.py`, `kernels/kv_park{.hpp,_reader.cpp,_writer.cpp}`, `kernels/kv_host.hpp` |
+| the disk tier: host frames <-> one sparse file, host threads (8 for loads, 4 for spills), `O_DIRECT` where allowed, a crc32 of every part checked on load, `LOCK` / `stamp.json` / `frames.bin` in its directory; `precheck` (before the build) | `disk.py` |
+| what a host tier takes: regions, huge pages (`host_plan`, checked before the build) | `frames.py` |
+| in the model: `PrefillDecodeModel(host_frames=, disk_frames=, disk_dir=)`, `host_push / host_pull / disk_*`, `_pool_kinds()` | `fused/model/prefill_decode_model.py`; `BoardEngine` passes them on |
+
+Layout. A HOST FRAME is one chip's bytes of a pool frame in the order of `kernels/kv_park.hpp`: bank-major (8 banks),
+inside a bank kind after kind (the latent slots, then the key slots), slot after slot, one 32-row shard each.
+14,788,608 B a chip with 78 latent + 21 key slots (72 frames a 1 GiB region); 14,968,832 B with the draft layer's
+slot (the serving form: 79 latent slots, 71 a region). Over 32 chips a frame is 473 / 479 MB. A chip takes at most 16
+regions (its outbound PCIe windows): 1,136 host frames, 9.3 M positions, 512 GiB of the host. `host_plan` sizes from
+the POOL's kinds (`_pool_kinds`, with the draft slot); sizing from the stack's kinds alone would plan 72 frames a
+region where 71 fit.
+
+A DISK FRAME is the 32 chips' parts of a host frame in `<disk_dir>/frames.bin`: chip c's part at
+`d * FRAME_SLOT + c * PART_SLOT`, `PART_SLOT` the part rounded up to 4,096 B (14,970,880 for the serving form),
+`FRAME_SLOT` 32 of them (479,068,160 B; 1 TB holds 2,087 frames, 17.1 M positions). The file is made sparse at the
+tier's full size; only written frames take blocks. No file is read by a process that did not write it: opening a
+directory removes an old `frames.bin` unread; a clean close removes `frames.bin` and `stamp.json` and keeps `LOCK`.
+
+Measured (M, this Galaxy, 2026-12-08; logs `kvh_*`, `kvp_*`):
+
+| what | figure |
+|---|---|
+| one chip's link, x1 / x8 Gen5, alone | 3.28 GB/s / 28 to 29 GB/s either way |
+| 32 chips at once | 3.20 GB/s a chip pulling (102 GB/s in all), 3.06 pushing |
+| push / pull of 1, 12, 64 frames over 32 chips | 5.10 / 4.90 ms, 58.26 / 56.38 ms, 308.50 / 296.67 ms |
+| through the model at 78 layers (plan write, launch, wait) | 5.40 ms a frame, 10.5 to 10.7 ms an operation of two frames |
+| bit-exactness through the engine (stage `host` of `test_board_engine.py`) | 13 comparisons at 6 and at 78 layers, tokens and logits equal in every bit |
+| disk, `O_DIRECT` from Python threads, a 3.8 GB probe on `/mnt/data` | 6.3 to 6.5 GB/s written, 6.6 to 7.3 GB/s read: about 75 / 67 ms a frame |
+
+Not measured yet: the disk tier on the board (`tests/test_kv_park.py::test_park_disk_galaxy`), the fork with regions
+pinned (`test_fork_with_regions`), the tiers through the engine with slices of one frame and the draft slot (stage
+`tiers` of `test_board_engine.py`), sustained disk rates over hundreds of GB. The serving flags, the sizing rule (with
+a disk tier, a host tier of at least twice the longest conversation) and the metrics are in the plugin's
+`docs/hy4-preview.md`, "More conversations than the pool holds".
+
 ## What exists
 
 | file | what it is | evidence |

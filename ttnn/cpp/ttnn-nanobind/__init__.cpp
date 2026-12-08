@@ -20,6 +20,7 @@
 #include "ttnn-nanobind/global_semaphore.hpp"
 #include "ttnn-nanobind/prefetcher_pipe.hpp"
 #include "ttnn-nanobind/hd_socket.hpp"
+#include "ttnn-nanobind/host_pinned.hpp"
 #include "ttnn-nanobind/d2d_stream_service.hpp"
 #include "ttnn-nanobind/h2d_stream_service.hpp"
 #include "ttnn-nanobind/d2h_stream_service.hpp"
@@ -258,6 +259,7 @@ NB_MODULE(_ttnn, mod) {
     auto m_global_semaphore = mod.def_submodule("global_semaphore", "ttnn global semaphore");
     auto m_prefetcher_pipe = mod.def_submodule("prefetcher_pipe", "ttnn prefetcher pipe (experimental)");
     auto m_hd_socket = mod.def_submodule("hd_socket", "ttnn host-device sockets");
+    auto m_host_pinned = mod.def_submodule("host_pinned", "host memory pinned for kernels (experimental)");
     auto m_h2d_stream_service =
         mod.def_submodule("h2d_stream_service", "ttnn persistent host-to-device streaming service");
     auto m_d2h_stream_service =
@@ -293,6 +295,7 @@ NB_MODULE(_ttnn, mod) {
     ttnn::global_semaphore::py_module_types(m_global_semaphore);
     ttnn::prefetcher_pipe::py_module_types(m_prefetcher_pipe);
     ttnn::hd_socket::py_module_types(m_hd_socket);
+    ttnn::host_pinned::py_module_types(m_host_pinned);
     ttnn::h2d_stream_service::py_module_types(m_h2d_stream_service);
     ttnn::d2h_stream_service::py_module_types(m_d2h_stream_service);
     ttnn::d2d_stream_service::py_module_types(m_d2d_stream_service);
@@ -337,6 +340,7 @@ NB_MODULE(_ttnn, mod) {
     ttnn::global_semaphore::py_module(m_global_semaphore);
     ttnn::prefetcher_pipe::py_module(m_prefetcher_pipe);
     ttnn::hd_socket::py_module(m_hd_socket);
+    ttnn::host_pinned::py_module(m_host_pinned);
     ttnn::h2d_stream_service::py_module(m_h2d_stream_service);
     ttnn::d2h_stream_service::py_module(m_d2h_stream_service);
     ttnn::d2d_stream_service::py_module(m_d2d_stream_service);

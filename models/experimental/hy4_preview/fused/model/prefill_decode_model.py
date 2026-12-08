@@ -152,6 +152,48 @@ def append_form(kvpe_caches) -> tuple:
     return APPEND_FORMS[names[0]]
 
 
+def _code_revisions() -> dict:
+    """{"tt-metal": ..., "vllm_tt_plugin": ...}: ``git rev-parse HEAD`` of this checkout and of the serving loop's (as
+    it is in ``sys.modules``: the model imports nothing of it), for the disk tier's stamp (information only). Called
+    before any host memory is pinned."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    out = {}
+    places = {"tt-metal": Path(__file__).resolve().parent}
+    loop = sys.modules.get("vllm_tt_plugin")
+    if getattr(loop, "__file__", None):
+        places["vllm_tt_plugin"] = Path(loop.__file__).resolve().parent
+    for name, where in places.items():
+        try:
+            # (git with fixed arguments in a directory of this process's own code; no outside input reaches it)
+            run = subprocess.run(
+                ["git", "-C", str(where), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10
+            )
+            out[name] = run.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            out[name] = None
+    return out
+
+
+def checkpoint_id(path: str) -> str:
+    """sha256 over the checkpoint's config.json and the sorted names and sizes of its weight shards ("": no path)."""
+    import hashlib
+    from pathlib import Path
+
+    if not path or not Path(path).is_dir():
+        return ""
+    root = Path(path)
+    h = hashlib.sha256()
+    config = root / "config.json"
+    if config.exists():
+        h.update(config.read_bytes())
+    for shard in sorted(root.glob("*.safetensors")):
+        h.update(f"{shard.name}:{shard.stat().st_size}\n".encode())
+    return h.hexdigest()
+
+
 def _ints(value) -> list:
     """None / 0 -> []; an int, a list or "1024,2048" -> the ints."""
     if value is None or value == "" or value == 0:
@@ -230,6 +272,11 @@ class PrefillDecodeModel:
         short_scratch="own",
         short_work_mb=None,
         key_slots=None,
+        host_frames=None,
+        disk_frames=None,
+        disk_dir=None,
+        disk_workers=None,
+        disk_direct=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
@@ -374,6 +421,34 @@ class PrefillDecodeModel:
         assert not self.prompt_entries or self.draft_steps is not None, "prompt_entries: the draft form (draft_steps=)"
         self.bench = self.pool = self.copies = None
         self.pool_frames = self.bench_frames = 0
+        # The host tier (the workbench + pool form; None: HY4_HOST_FRAMES, unset = 0 = none): at least that many
+        # frames of host memory, pinned for the chips, that ``host_push`` pushes pool frames to and ``host_pull`` pulls them
+        # back from (fused/kv_store/park.py). ``host_frames`` afterwards: what the pinned regions hold.
+        if host_frames is None:
+            host_frames = os.environ.get("HY4_HOST_FRAMES", "") or 0
+        self._host_asked = int(host_frames) if self.pooled else 0
+        self.host_frames, self.host, self.park_op = 0, None, None
+        self.park_s, self.park_frames, self.park_summary = 0.0, 0, None
+        # The disk tier behind it (None: HY4_DISK_FRAMES, HY4_DISK_DIR, HY4_DISK_WORKERS (8), HY4_DISK_DIRECT (1)):
+        # frames in one file in ``disk_dir`` that host threads spill host frames to and load them back from
+        # (fused/kv_store/disk.py); no chip takes part. The code's revisions for its stamp are read here, before
+        # any host memory is pinned (a child process of a process with pinned regions would need copies of them).
+        if disk_frames is None:
+            disk_frames = os.environ.get("HY4_DISK_FRAMES", "") or 0
+        self._disk_asked = int(disk_frames) if self.pooled else 0
+        assert not self._disk_asked or self._host_asked, "a disk tier needs a host tier (host_frames=)"
+        self.disk_dir = disk_dir if disk_dir is not None else os.environ.get("HY4_DISK_DIR", "")
+        assert not self._disk_asked or self.disk_dir, "a disk tier needs a directory (disk_dir= or HY4_DISK_DIR)"
+        if disk_workers is None:
+            disk_workers = os.environ.get("HY4_DISK_WORKERS", "") or 8
+        if disk_direct is None:
+            disk_direct = os.environ.get("HY4_DISK_DIRECT", "1") != "0"
+        self.disk_workers, self.disk_direct = int(disk_workers), bool(disk_direct)
+        self.disk, self.disk_frames, self.disk_summary = None, 0, None
+        self._code = _code_revisions() if self._disk_asked else {}
+        self.tier_plan = None
+        if (self._host_asked or self._disk_asked) and not is_mock():
+            self._tier_precheck(int(max_positions))
         if key_slots is None:
             key_slots = os.environ.get("HY4_KEY_SLOTS", "") or "auto"
         if key_slots == "off" or not self.pooled:
@@ -633,6 +708,10 @@ class PrefillDecodeModel:
             dm.step([0] * ROWS, [1] * ROWS)
             if self.pooled:
                 self._make_copies()
+                if self._host_asked:
+                    self._make_park()
+                if self._disk_asked:
+                    self._make_disk()
                 dm.set_tables([None] * ROWS)  # (no row has a conversation: every table unmapped)
             tracing.books = None  # (the build's captures are made)
             used, outside = self.reserve.close(before)
@@ -800,6 +879,48 @@ class PrefillDecodeModel:
         )
         return lat, kv_frames.Kind("index", full, kv_frames.INDEX.width, kv_frames.INDEX.shard_bytes, 0)
 
+    def _pool_kinds(self):
+        """The kinds of the POOL's frames, in the host frame's order: ``_kinds()`` with the draft layer's slot when
+        the model has the draft form (the MTP layer's cache: one more latent slot a frame; a copy between the
+        workbench and the pool moves the stack's layers and leaves that slot as it is). What a host frame holds."""
+        lat, idx = self._kinds()
+        if self.draft_steps is not None:
+            lat = kv_frames.Kind("latent", lat.layers + 1, lat.width, lat.shard_bytes, lat.row_stride)
+        return lat, idx
+
+    def _tier_precheck(self, max_positions: int) -> None:
+        """Before anything is built (the build takes many minutes; a launch the host cannot serve fails here): the
+        host tier's regions against the free 1 GiB huge pages (frames.host_plan, with the pool's own kinds), the
+        disk tier's directory (disk.precheck: made, writable, not in use, room), and a warning when a disk tier
+        stands behind a host tier smaller than twice the longest conversation (the store's rule H2 then gives rows
+        up where a wait could not end)."""
+        from models.experimental.hy4_preview.fused.kv_store import disk as kv_disk
+
+        chips = MESH[0] * MESH[1]
+        plan = self.tier_plan = kv_frames.host_plan(self._pool_kinds(), self._host_asked, chips=chips)
+        logger.info(
+            f"HY4_PDM host tier asked: {self._host_asked} host frames of {plan['frame_bytes']} B a chip, "
+            f"{plan['regions']} region(s) of {plan['per_region']} frames a chip, {plan['pages_needed']} of "
+            f"{plan['pages_free']} free 1 GiB huge pages ({plan['gib']:.0f} GiB)"
+        )
+        if not self._disk_asked:
+            return
+        slot = -(-plan["frame_bytes"] // kv_disk.ALIGN) * kv_disk.ALIGN * chips
+        found = kv_disk.precheck(self.disk_dir, self._disk_asked, slot)
+        logger.info(
+            f"HY4_PDM disk tier asked: {self._disk_asked} frames in {found['directory']}, "
+            f"{found['bytes_needed'] / 1e9:.1f} GB of {found['bytes_free'] / 1e9:.1f} GB free"
+        )
+        if found["left"] is not None:
+            left = found["left"]
+            logger.warning(
+                f"HY4_PDM disk tier: {left['path']} was left by a process that did not close it ({left['bytes']} B, "
+                f"{left['blocks_bytes']} B in blocks, stamp digest {left['digest']}); it is removed when the tier opens"
+            )
+        short = kv_frames.host_tier_short(plan, max_positions)  # (by the frames the regions hold, not those asked)
+        if short is not None:
+            logger.warning(f"HY4_PDM {short}")
+
     def _make_pool(self, bench, max_positions, pool_frames, need_mb):
         """The pool's two tensors, allocated before the stack's capture (so that no temporary of the capture lies
         in them) and after the ballast. bench: the stack's two cache tensors (one user slot). Returns the pool
@@ -815,9 +936,7 @@ class PrefillDecodeModel:
                 kv_frames.Kind("index", idx.layers + 1, idx.width, idx.shard_bytes, 0),
             )
         self.bench = [(t, kv_frames.Store.of(kind, tuple(t.shape))) for t, kind in zip(bench, bench_kinds)]
-        if self.draft_steps is not None:  # (the pool's frames: one more layer slot, the MTP layer's cache; a copy
-            # between the workbench and the pool moves the stack's 78 and leaves that slot as it is)
-            lat = kv_frames.Kind("latent", lat.layers + 1, lat.width, lat.shard_bytes, lat.row_stride)
+        lat = self._pool_kinds()[0]  # (with the draft form: the MTP layer's slot)
         assert all(
             (st.slots, st.cap) == (1, frames) for _, st in self.bench
         ), f"the workbench is one user slot of {frames} frames: {[tuple(t.shape) for t in bench]}"
@@ -1038,6 +1157,127 @@ class PrefillDecodeModel:
             f"3 traces of 2 programs; a copy's circular buffers take at most {max(sizes.values())} B of a copier core's "
             f"L1 from its start, the lowest L1 tensor is at {lowest}"
         )
+
+    def _make_park(self):
+        """The host tier: host memory pinned for every chip (regions of one 1 GiB huge page, each chip its own) and
+        the two programs that move pool frames to it and back (kv_store/park.py KvPark: one program a chip, the plan
+        a device tensor), launched once with an empty plan. After the decode step's L1 tensors exist, as the copies:
+        the dispatcher refuses a program whose circular buffers reach an allocated L1 tensor."""
+        from models.experimental.hy4_preview.fused.kv_store import park as kv_park
+
+        mesh, t0 = self.mesh, time.perf_counter()
+        size = kv_park.frame_bytes([st.kind for _, st in self.pool])
+        assert size == kv_park.frame_bytes(self._pool_kinds()), (
+            f"host frames of {size} B a chip from the pool, {kv_park.frame_bytes(self._pool_kinds())} B from "
+            f"_pool_kinds (what the launch's check sized the huge pages by)"
+        )
+        regions = -(-self._host_asked // (kv_park.GIB // size))
+        assert self.tier_plan is None or regions == self.tier_plan["regions"], (regions, self.tier_plan)
+        assert regions <= kv_park.MAX_REGIONS, (
+            f"{self._host_asked} host frames of {size} B a chip: {regions} regions of 1 GiB a chip, a chip has "
+            f"{kv_park.MAX_REGIONS} windows"
+        )
+        self.host = kv_park._NoHost(size, regions) if is_mock() else kv_park.HostFrames(mesh, size, regions)
+        op = self.park_op = kv_park.KvPark(mesh, [(t, st.geometry) for t, st in self.pool], self.host)
+        op.set_plan([])
+        if is_mock():
+            op.compile()
+        else:
+            op.push()
+            op.pull()
+        ttnn.synchronize_device(mesh)
+        self.host_frames = self.host.frames
+        buffers = 2 * 4 * kv_park.PLAN_WORDS + op.capacity * op.page
+        lowest = min((a for (kind, a) in RS.buffers(mesh, "L1")), default=None)
+        self.park_summary = (
+            f"host tier: {self.host_frames} host frames of {size} B a chip in {regions} region(s) of 1 GiB a chip "
+            f"({regions * len(self.host.coords) if not is_mock() else 0} GiB of host memory pinned), 2 programs a chip on "
+            f"{op.lanes * kv_frames.BANKS} cores; their circular buffers take {buffers} B of a core's L1 from its start, "
+            f"the lowest L1 tensor is at {lowest}; made in {time.perf_counter() - t0:.1f} s"
+        )
+        logger.info(f"HY4_PDM {self.park_summary}")
+
+    def _host_move(self, pull: bool, pairs) -> None:
+        """pairs: (pool frame, host frame). One launch a 170 frames, awaited."""
+        from models.experimental.hy4_preview.fused.kv_store.park import MAX_FRAMES
+
+        assert self.park_op is not None, "PrefillDecodeModel(host_frames=)"
+        lat, keys = self.pool[0][1], self.pool[1][1]
+        pairs = [(int(p), int(h)) for p, h in pairs]
+        t0 = time.perf_counter()
+        for first in range(0, len(pairs), MAX_FRAMES):
+            self.park_op.set_plan([(lat.number(p), keys.number(p), h) for p, h in pairs[first : first + MAX_FRAMES]])
+            if not is_mock():
+                (self.park_op.pull if pull else self.park_op.push)()
+                ttnn.synchronize_device(self.mesh)
+        self.park_s += time.perf_counter() - t0
+        self.park_frames += len(pairs)
+
+    def host_push(self, pairs) -> None:
+        """[(pool frame, host frame)]: the frames of a conversation that leaves the pool, pushed to host memory by
+        the chips. The pool frames are not changed."""
+        self._host_move(False, pairs)
+
+    def host_pull(self, pairs) -> None:
+        """[(host frame, pool frame)]: frames pulled back from host memory into the pool. None of the pool frames
+        may be in the table of a row that decodes meanwhile (nothing decodes meanwhile: one device)."""
+        self._host_move(True, [(p, h) for h, p in pairs])
+
+    # ---- the disk tier -----------------------------------------------------------------------------------------------
+    def kv_stamp(self) -> dict:
+        """What a disk file of this model holds (kv_store/disk.py kv_stamp): the checkpoint, the depth, the draft
+        form, the RoPE pairing and the latent scale; the host frame's layout over the chips; the code."""
+        from models.experimental.hy4_preview.fused.kv_store import disk as kv_disk
+
+        model = {
+            "checkpoint": checkpoint_id(os.environ.get("HY4_HF_MODEL", "")),
+            "layers": self.layers,
+            "draft_steps": self.draft_steps,
+            "rope_pairing": os.environ.get("HY4_ROPE_PAIRING", ""),
+            "latent_scale": os.environ.get("HY4_LATENT_SCALE", ""),
+        }
+        coords = getattr(self.host, "coords", None) or [(r, c) for r in range(MESH[0]) for c in range(MESH[1])]
+        return kv_disk.kv_stamp(model, [st.kind for _, st in self.pool], coords, self.host.frame_bytes, self._code)
+
+    def _make_disk(self):
+        """The disk tier: a DiskFrames over the host frames (on the mock a _NoDisk whose jobs end at once and touch
+        nothing). After _make_park: it reads and writes the pinned regions."""
+        from models.experimental.hy4_preview.fused.kv_store import disk as kv_disk
+
+        t0 = time.perf_counter()
+        if is_mock():
+            self.disk = kv_disk._NoDisk(self._disk_asked)
+        else:
+            self.disk = kv_disk.DiskFrames(
+                self.host, self.disk_dir, self._disk_asked, self.kv_stamp(), self.disk_workers, self.disk_direct
+            )
+            if self.disk.found:
+                logger.warning(
+                    f"HY4_PDM disk tier: removed a file a process left in {self.disk_dir}: {self.disk.found}"
+                )
+        self.disk_frames = self.disk.frames
+        self.disk_summary = (
+            f"disk tier: {self.disk_frames} disk frames in {self.disk_dir or '(mock)'}, mode {self.disk.mode}, "
+            f"{self.disk_workers} load threads; made in {time.perf_counter() - t0:.1f} s"
+        )
+        logger.info(f"HY4_PDM {self.disk_summary}")
+
+    def disk_start(self, kind: str, pairs) -> int:
+        """kind "spill": [(host frame, disk frame)]; "load": [(disk frame, host frame)]. Returns a ticket at once;
+        host threads do the work (no device call)."""
+        assert self.disk is not None, "PrefillDecodeModel(disk_frames=)"
+        return self.disk.start(kind, pairs)
+
+    def disk_poll(self) -> list:
+        return self.disk.poll() if self.disk is not None else []
+
+    def disk_abort(self, ticket: int) -> None:
+        if self.disk is not None:
+            self.disk.abort(ticket)
+
+    def disk_notify(self, fn) -> None:
+        if self.disk is not None:
+            self.disk.notify(fn)
 
     def _copy(self, name, pairs) -> None:
         assert self.pooled, "PrefillDecodeModel(pool_frames=)"
@@ -1305,6 +1545,24 @@ class PrefillDecodeModel:
             self.shared = None
 
         steps.append(free_shared)
+
+        def free_disk():  # (its threads joined and its files removed before the host memory they use is unpinned)
+            if self.disk is not None:
+                self.disk.close()
+
+        steps.append(free_disk)
+
+        def free_host():  # (unpinned before the mesh closes)
+            if self.disk is not None and not self.disk.idle():
+                # (a host thread may still be in a region: unmapping it under the thread would fault this process,
+                # which holds the device; the pins are left to the process's end)
+                logger.error("HY4_PDM free_host: the disk tier is not idle; the host regions are not released")
+                return
+            if self.host is not None and hasattr(self.host, "release"):
+                self.host.release()
+            self.host = self.park_op = self.disk = None
+
+        steps.append(free_host)
 
         def free_pool():
             for tensor, _ in self.pool or []:

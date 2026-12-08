@@ -7,7 +7,8 @@ form) that holds no device: for proofs of ``generator_vllm_engine.py`` under the
 Every frame of the pool and of the workbench holds the TOKEN that was written at each of its positions (-1: never
 written), by the same six operations as the device model's: ``copy_in`` / ``copy_out`` / ``copy_pool`` copy whole
 frames, ``prefill_bench`` writes a pass's tokens into the workbench, ``decode`` appends each live row's token to the
-frame its table maps the position to. A row's next token is a pure function of the tokens its table's frames hold
+frame its table maps the position to; with a host tier (``host_frames``) ``host_push`` / ``host_pull`` copy whole frames
+between the pool and host frames. A row's next token is a pure function of the tokens its table's frames hold
 below its position plus the token it runs (``pool_token``), so what a request must receive can be computed from its
 prompt alone (``expected``), and any bookkeeping error of the caller (a frame of another conversation in a table, a
 workbench that does not hold the prefix, a frame read before it was copied out, a table not written again after a
@@ -53,7 +54,7 @@ class ScriptedPoolModel:
     pooled = True
     _opened = False  # (as a device model built on a mesh someone else opened)
 
-    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=True, prefill_grid=None, **ignored):  # fmt: skip
+    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=True, prefill_grid=None, host_frames=0, disk_frames=0, disk_delay=0, disk_fail=(), **ignored):  # fmt: skip
         self.mesh = mesh_device
         if (
             prefill_grid is not None
@@ -83,6 +84,21 @@ class ScriptedPoolModel:
         self.tables = [[] for _ in range(self.rows)]
         self.dm = SimpleNamespace(supports_logits=bool(keep_logits))
         self.calls = {"copy_in": 0, "copy_out": 0, "copy_pool": 0, "prefill": 0, "tables": 0, "decode": 0}
+        # the host tier: per host frame what a push wrote (the frame's tokens and the MTP layer's entries); None:
+        # never written. A pull copies (the host frame stays as it is: a clean prefix keeps it)
+        self.host_frames = int(host_frames)
+        self.host = [None] * self.host_frames
+        self.calls.update(host_push=0, host_pull=0, host_same=0)
+        # the disk tier: per disk frame what a spill wrote (a host frame's content). A job's effect is applied when
+        # it is delivered, ``disk_delay`` polls after its start (so a host frame read before its load ended is None);
+        # ``disk_fail``: ordinals (from 1) of the jobs that end with an error and no effect
+        self.disk_frames = int(disk_frames)
+        self.disk = [None] * self.disk_frames
+        self.disk_delay, self.disk_fail = int(disk_delay), set(int(n) for n in disk_fail)
+        self._disk_jobs = {}  # ticket -> [kind, pairs, polls left, error]
+        self._disk_tickets = 0
+        self._disk_notify = None
+        self.calls.update(disk_spill=0, disk_load=0, disk_failed=0, disk_aborted=0)
         self.closed = 0
         self.ignored = dict(ignored)
 
@@ -106,6 +122,78 @@ class ScriptedPoolModel:
         sources = [(self.pool[int(a)].copy(), self.mtp[int(a)].copy()) for a, _ in pairs]
         for (_, b), (frame, entries) in zip(pairs, sources):
             self.pool[int(b)], self.mtp[int(b)] = frame, entries
+
+    # ---- the host tier -------------------------------------------------------------------------------------------
+    def host_push(self, pairs) -> None:
+        """(pool frame, host frame) pairs: the frames of a conversation that leaves the pool."""
+        self.calls["host_push"] += 1
+        assert len({int(h) for _, h in pairs}) == len(pairs), "a host frame twice in one push"
+        for pool, host in pairs:
+            self.host[int(host)] = (self.pool[int(pool)].copy(), self.mtp[int(pool)].copy())
+
+    def host_pull(self, pairs) -> None:
+        """(host frame, pool frame) pairs: the frames of a conversation that comes back."""
+        self.calls["host_pull"] += 1
+        for host, pool in pairs:
+            assert self.host[int(host)] is not None, f"host frame {host}: nothing was parked there"
+            frame, entries = self.host[int(host)]
+            self.pool[int(pool)], self.mtp[int(pool)] = frame.copy(), entries.copy()
+
+    def host_same(self, pairs) -> None:
+        """(pool frame, host frame) pairs the store frees while it keeps their rows only in the host frames (a clean
+        prefix): each pool frame holds what its host frame holds."""
+        self.calls["host_same"] += 1
+        for pool, host in pairs:
+            h = self.host[int(host)]
+            assert h is not None, f"host frame {host}: never written, yet a clean prefix of pool frame {pool}"
+            assert np.array_equal(self.pool[int(pool)], h[0]) and np.array_equal(
+                self.mtp[int(pool)], h[1]
+            ), f"pool frame {pool} differs from host frame {host}, its clean prefix"
+
+    # ---- the disk tier -------------------------------------------------------------------------------------------
+    def disk_start(self, kind: str, pairs) -> int:
+        """kind "spill": (host frame, disk frame) pairs; "load": (disk frame, host frame) pairs."""
+        assert kind in ("spill", "load") and pairs, (kind, pairs)
+        assert self.disk_frames, "ScriptedPoolModel(disk_frames=)"
+        pairs = [(int(a), int(b)) for a, b in pairs]
+        disk = [b if kind == "spill" else a for a, b in pairs]
+        host = [a if kind == "spill" else b for a, b in pairs]
+        if any(not 0 <= d < self.disk_frames for d in disk) or any(not 0 <= h < self.host_frames for h in host):
+            raise ValueError(f"disk {kind}: a frame out of range in {pairs}")
+        self.calls["disk_" + kind] += 1
+        self._disk_tickets += 1
+        error = "scripted failure" if self._disk_tickets in self.disk_fail else None
+        self._disk_jobs[self._disk_tickets] = [kind, pairs, self.disk_delay, error]
+        return self._disk_tickets
+
+    def disk_poll(self) -> list:
+        out = []
+        for ticket, job in list(self._disk_jobs.items()):
+            kind, pairs, left, error = job
+            if left > 0:
+                job[2] -= 1
+                continue
+            del self._disk_jobs[ticket]
+            if error is None:
+                for a, b in pairs:
+                    if kind == "spill":  # (an aborted spill may read a host frame already pulled back: None)
+                        h = self.host[a]
+                        self.disk[b] = None if h is None else (h[0].copy(), h[1].copy())
+                    else:
+                        assert self.disk[a] is not None, f"disk frame {a}: nothing was spilled there"
+                        self.host[b] = (self.disk[a][0].copy(), self.disk[a][1].copy())
+            else:
+                self.calls["disk_aborted" if error == "aborted" else "disk_failed"] += 1
+            out.append((ticket, error))
+        return out
+
+    def disk_abort(self, ticket: int) -> None:
+        job = self._disk_jobs.get(ticket)
+        if job is not None and job[3] is None:
+            job[3] = "aborted"
+
+    def disk_notify(self, fn) -> None:
+        self._disk_notify = fn
 
     # ---- prefill ---------------------------------------------------------------------------------------------------
     def prefill_bench(self, ids, start: int, end: int) -> None:

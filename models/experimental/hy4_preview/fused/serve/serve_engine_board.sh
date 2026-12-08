@@ -31,6 +31,18 @@
 #   HY4_MTP_SHARED_STREAMS  the MTP layer's experts in that form (HY4_MTP_STREAMS: a model without shared layers)
 #   HY4_MTP_TABLE_DIR       the MTP token table (made there when it is not, or not of this checkpoint)
 #   HY4_MLP2_PRE_TABLE      the pick counts behind HY4_MLP2_PRE (a file)
+# The KV tiers (more conversations than the pool holds: kv_store/README.md; the plugin's docs/hy4-preview.md):
+#   serve_engine_board.sh g50e_tiers 18760 <the form's arguments> \
+#       --engine-arg host_frames=284 --engine-arg disk_frames=2000 --engine-arg disk_dir=$HY4_HOST_ROOT/hy4/kv_disk \
+#       --set host_slice_s=0.006
+#   host_frames  host memory behind the pool, pinned in 1 GiB huge pages, one region of 71 frames (72 without the draft
+#                layer) a chip: 284 = 4 regions = 128 free pages; the model refuses to build when fewer are free
+#                (/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages); env HY4_HOST_FRAMES
+#   disk_frames, disk_dir (disk_workers 8, disk_direct true)   the disk tier behind it, 479 MB a frame in
+#                <disk_dir>/frames.bin; the directory is checked before the build (made, writable, not in use, room);
+#                a host tier below twice the longest conversation logs a warning; env HY4_DISK_FRAMES, HY4_DISK_DIR
+#   --set host_slice_s / host_slice_prefill_s / host_slice_idle_s / tier_patience_s / pool_clean_tokens: the loop's
+#                tier settings (ServeConfig); /stats "tiers" and the hy4_serve_kv_* / tier_* lines of /metrics
 : "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
 [ $# -ge 1 ] || { sed -n '5,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
