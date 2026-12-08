@@ -110,8 +110,11 @@ class TtPrefillBlock(LightweightModule):
 
         ``hf_config`` (the runtime passes it) adds what depends on the layer's place in the config's per-layer
         schedules, as the converter derives it: no KV branch for a layer that attends to another layer's KV
-        (``ttMLA.owns_kv``), and the indexer tensorbins of a sparse layer that owns an indexer (``full``, not a
-        ``shared`` layer that reuses another's top-k). Without it neither is checked, as before.
+        (``ttMLA.owns_kv``), and the indexer tensorbins of a direct-Q (``q_lora_rank`` None) sparse layer that owns an
+        indexer (``full``, not a ``shared`` layer that reuses another's top-k). Without it neither is checked, as
+        before. (The indexer check is limited to direct-Q indexers, whose queries come from the hidden state: the
+        q-latent models' start-up check is left as it was, since DeepSeek-V3.2 has no real cache to prove a stricter
+        check on.)
 
         A model whose MoE is the MoE block alone (``MOE_BLOCK_ONLY``) needs only its routed experts in the cache:
         the block reads the router and the shared expert from the checkpoint.
@@ -122,7 +125,11 @@ class TtPrefillBlock(LightweightModule):
             from models.demos.deepseek_v3_d_p.tt.mla.indexer import indexer_layer_is_reused, resolve_has_indexer
 
             owns_kv = ttMLA.owns_kv(hf_config, layer_idx)
-            has_indexer = resolve_has_indexer(hf_config) and not indexer_layer_is_reused(hf_config, layer_idx)
+            has_indexer = (
+                hf_config.q_lora_rank is None
+                and resolve_has_indexer(hf_config)
+                and not indexer_layer_is_reused(hf_config, layer_idx)
+            )
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False

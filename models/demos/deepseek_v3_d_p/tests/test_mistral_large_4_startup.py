@@ -14,7 +14,8 @@ loading placeholders. These host tests pin that check against hand-written file 
 * a first stage needs the embedding table;
 * every one of those files is needed: one missing makes the cache incomplete.
 
-Plus the adapter's start-up: LeRoPE alpha from the checkpoint, and no pending entry for this item. Host-only; no mesh.
+Plus the adapter's start-up: LeRoPE alpha from the checkpoint, and no pending entry for this item. One device test
+runs adapter.build_runtime on the prepared cache (a complete and an incomplete stage) and checks it writes nothing.
 """
 
 from __future__ import annotations
@@ -195,3 +196,85 @@ def test_set_lerope_alpha_from_the_checkpoint():
     adapter.set_lerope_alpha(config)
     expected = ML4Checkpoint(adapter.hf_model_path).tensor("lerope.alpha").float()
     assert torch.equal(torch.tensor(config.lerope_alpha), expected) and expected.shape == (32,)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Device: the runtime's start-up from the prepared cache, on the 4x4 stage mesh
+# ---------------------------------------------------------------------------------------------------------------
+
+MESH_SHAPE, SP_AXIS = (4, 4), 0
+
+
+def _stage_params(cache_path: Path, first_layer: int, num_layers: int):
+    from models.demos.common.prefill.adapter import PrefillRunParams
+
+    return PrefillRunParams(
+        mesh_shape=MESH_SHAPE,
+        num_layers=num_layers,
+        first_layer_idx=first_layer,
+        is_first_rank=first_layer == 0,
+        is_last_rank=True,
+        max_seq_len=5120,
+        chunk_size=2560,
+        num_users=1,
+        capacity_factor=2,
+        num_links=1,
+        gate_mode_name="HOST_ALL",
+        kv_only_last_layer=False,
+        weight_cache_path=cache_path,
+        sp_axis=SP_AXIS,
+        tp_axis=1 - SP_AXIS,
+        tp_shard_kv=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "mesh_device",
+    [
+        pytest.param(
+            MESH_SHAPE,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_SHAPE, topology="mesh-4x4"),
+            id="4x4-sp0",
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "first_layer, num_layers, error, message",
+    [
+        # Layer 17 (MoE, shared indexer, owns its KV) is complete in the prepared cache: start-up passes the check and
+        # loads from it until the model's construction refuses the layer's direct-Q sparse attention (.2.9).
+        pytest.param(17, 1, NotImplementedError, "5nmd.2.9", id="layer17-complete"),
+        # The first stage (embedding, dense layer 0, MoE layer 1) is not: refused before anything is loaded.
+        pytest.param(0, 2, RuntimeError, "is not complete", id="layers0-1-incomplete"),
+    ],
+)
+@pytest.mark.timeout(1200)
+def test_runtime_start_up_from_the_prepared_cache(
+    monkeypatch, expect_error, mesh_device, first_layer, num_layers, error, message
+):
+    """adapter.build_runtime for a stage of the prepared cache, the remaining pending features (.2.7, .2.9) lifted so
+    start-up runs: the cache check decides, and an incomplete cache never reaches a load (which would write
+    placeholders into the cache). The test cache root is ``$TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE``."""
+    import os
+
+    root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
+    if not root:
+        pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
+    if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
+        pytest.skip("device test")
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
+    monkeypatch.setattr(mistral_large_4, "PENDING_FEATURES", ())
+    adapter = MistralLarge4Adapter()
+    cache = adapter.weight_cache_path(MESH_SHAPE, SP_AXIS)
+    before = {p.name: p.stat().st_mtime_ns for p in cache.iterdir()}
+    hf_config = adapter.load_hf_config()
+    try:
+        with expect_error(error, message):
+            adapter.build_runtime(
+                mesh_device=mesh_device, hf_config=hf_config, params=_stage_params(cache, first_layer, num_layers)
+            )
+    finally:
+        after = {p.name: p.stat().st_mtime_ns for p in cache.iterdir()}
+        assert after == before, f"start-up wrote to the cache: {sorted(set(after.items()) ^ set(before.items()))}"
+    assert hf_config.lerope_alpha is not None and len(hf_config.lerope_alpha) == 32
