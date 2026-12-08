@@ -252,6 +252,8 @@ def sync_gradients(
         )
     widened = []
     m = maybe_mesh()
+    if axis_names is None:
+        _check_cp_axis(m)
     if m is not None and ttml.core.distributed.resolve_reduce_dtype(reduce_dtype) == ttnn.DataType.FLOAT32:
         for _, param in parameters.items():
             if not param.is_grad_initialized() or not _partial_axis_indices(m, param):
@@ -266,6 +268,18 @@ def sync_gradients(
     sum_partial_gradients(parameters, reduce_dtype=reduce_dtype)
     for param, dtype in widened:
         param.set_grad(ttnn.typecast(param.get_grad(), dtype))
+
+
+def _check_cp_axis(m: Mesh | None) -> None:
+    ctx = ttml.autograd.AutoContext.get_instance()
+    if not ctx.is_parallelism_context_initialized() or not ctx.get_parallelism_context().is_cp_enabled():
+        return
+    cp_axis = ctx.get_parallelism_context().get_cp_axis()
+    if m is None or not m.has_axis("cp") or m.axis_index("cp") != cp_axis:
+        raise ValueError(
+            f"sync_gradients averages over the mesh axis named 'cp', but context parallelism runs on mesh axis "
+            f"{cp_axis}: open the mesh with ttml.open_device_mesh and name axis {cp_axis} 'cp'"
+        )
 
 
 def average_gradients(parameters, axis_names: tuple[str, ...], *, reduce_dtype: ttnn.DataType | None = None) -> None:
