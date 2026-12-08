@@ -79,3 +79,17 @@ frames 1 2 where the web downloads read 0.999 1.018.
 
 Next: look at the crop sheets and one pair sheet per clip (P-6, C-1, pan background), write rows-p0c.txt (header +
 body), step-4 note, step 5 recommendation, ROWS note, obligation receipt, result.json.
+
+## State 2026-12-08 01:58 PST (steps 4 and 5 done)
+- By eye: crop sheets H44, G1-44, F1 and pair sheets H44 sheet0, G1-44 sheet1, F1 sheet0 read before the numbers:
+  no new artifact, the 8x difference is smooth and follows the saturated areas, pan background the same in both arms.
+  The pair videos were not played by anyone.
+- Rows written: /home/smarton/fasth3/private/erosmax-colour/t1494/rows-p0c.txt (summary, per-clip body and the
+  recommendation section at its end). Every machine line of the addendum passes on all 11 clips.
+- VBench not scored: `fasth3-score-bean up` says both Beanfield hosts do not answer (01:51 and 01:55 PST), the exabox
+  connection is down, and nothing is scored on blx04. List ready: tt-project/t1494/score.list. Goes to the build task.
+- Step-4 note sent 01:53 PST (it says 02:02 PST for the route check; the right time is 01:51 PST).
+- Recommendation: build p0c as a second small commit after task 1487's landing (cell: task 1487's; bound
+  0.90 <= g_0 < 0.990; proposed off key MINIMAX_H3_CHROMA_PICTURE_REF=0; cost on change clips and the pan cost in
+  the rows file).
+- Next: ROWS note, obligation receipt o569, tp-commit --check, result.json.
