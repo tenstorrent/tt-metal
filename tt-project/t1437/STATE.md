@@ -1,4 +1,4 @@
-# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 18:32 PST 12-07, run 5391. Times PST.
+# Task 1437 state (Mystic CPU reference at 4 s beside the device clip). Written 09:35 PST 12-07; last change 21:40 PST 12-07, run 5462 (read the last section first). Times PST.
 
 ## Rule (both written before any clip existed; noted by run 5201)
 - RULE.txt sha256 f91b1dce96c6241b44d0cc767fa34bdbb5758456bdd7836cef4968a594b8ebc5
@@ -10,7 +10,7 @@ Sampler: EULER on all three (reference `--one-pass 8 --sampler euler`; device tw
 Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v1 and streams. No arm is named
 'as served' without its sampler.
 
-## Reference render, cell ref-s44: RUNNING AGAIN since 17:57 (run 5386), forward 8 of 8; stopped twice on YIELD (15:00, 17:50)
+## Reference render, cell ref-s44: forward 8 of 8 restarted 19:21; NOT READABLE since 20:13 (no route to the box), see Run 5462
 - Box yyz2-d26u02 (machine change 7800), folder /home/smarton/fasth3-ref1437, authors' code (ComfyUI), float32,
   26 threads on cores 6-31, start noise of the device twins (291b63a011ae4d3c / 52374fc7a3026b0c), one forward a piece.
 - Started 06:50. Forwards 1-3 kept (4,165.6 / 4,167.6 / 4,215.1 s; pieces 4,216 / 4,181 / 4,227 s), forward 3 ended 10:21.
@@ -132,3 +132,23 @@ Sulphur's answer (note 8cb6934414fbe41c): Mystic is served with Euler on web, /v
   `setsid nohup bash /home/smarton/fasth3-ref1437/code/bfmove1437.sh > /dev/null 2>&1 < /dev/null &` (safe to run
   twice: it skips the move, does the look, starts guard and driver; its log's last line starts MOVE-), then start the
   watcher again as job watch1437b and set WRUN in probe1437.sh to that run.
+
+## Run 5462 (deep wake, 21:25-21:45 PST 12-07): no route to the box since 20:13 PST; the watcher now rides it out
+- Why woken: the probe's stall rule (no new row for 125 minutes). The cause is the route, not the render: `ssh yyz2-d26u02`
+  ends "connect to host 127.0.0.1 port 2254: Connection refused"; no loopback forward to any Beanfield box listens on
+  blx04 (`ss -ltn`: only 2202); `fasth3-score-bean up`: both scoring hosts do not answer. The watcher's last look that
+  worked: 20:13 PST (forward 8 computing, forwards kept 7). No route, key or tunnel is built or repaired by us.
+- Not known: whether forward 8 ended (due about 20:31-20:38 PST, estimate), whether the decode ran, whether the box's
+  broker reset or cycled the host (its power-cycle step is armed since about 19:23 PST; tt-buddy's notes d3ac5abd398affbd
+  and 1495d8c4e9ec1d9c). tt-buddy was asked (note 2112fe0196c16a2c): how a host-CPU job is made known to its broker,
+  and whether the host was cycled since 19:21 PST.
+- watch1437.sh changed (old job of run 5407 stopped with `ttp detach --stop`; new job watch1437b of run 5462):
+  no answer from the box is no WAKE any more until 14 hours without it (state/route.down holds the last time it was
+  seen); when the box answers again it notes the route's return with the box's boot time; if the driver is gone with
+  no DONE, FAILED or YIELD row and the box booted after state/since, it runs bfmove1437.sh ONCE (state/auto.restart),
+  writes state/since and a note, and watches on; a second gone driver wakes as before. Its own cap is 24 h from 21:28.
+- probe1437.sh final (WRUN=5462): exit 1 with one fixed line while state/route.down is there or the box was not seen
+  for 25 minutes; exit 1 while a DONE row waits for the watcher's encode, copy and rows; else as before (FINAL, WAKE,
+  watcher gone, no new row for 125 minutes while the box is seen).
+- Left: unchanged (section Left). If WAKE says the host was restarted and the render did not start: read
+  /mnt/raid/smarton/fasth3-ref1437.move.log's last line on the box, then the steps at the end of Run 5407.

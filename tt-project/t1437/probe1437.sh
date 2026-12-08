@@ -9,7 +9,7 @@ ROOT=/home/smarton/fasth3/tt-metal; S=/home/smarton/fasth3/data/t1437/state; mkd
 BOX=yyz2-d26u02; W="t1437 waits on the Mystic reference render on $BOX"
 # WRUN: the run whose detached watcher (job watch1437b) is live. $S/since: ISO time of the driver's last restart on the box; FAILED and YIELD
 # rows older than it are history, and the stall clock starts there (the guard's row reads "YIELD:", with a colon).
-WRUN=5407; SINCE=$(cat "$S/since" 2>/dev/null || echo 0)
+WRUN=5462; SINCE=$(cat "$S/since" 2>/dev/null || echo 0)
 if [ "${1:-render}" = twins ]; then
   W="$W and on the device twins (blx04 broker)"
   "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/5201/twins1437" > /dev/null 2>&1; t=$?
@@ -23,7 +23,15 @@ if [ "${1:-render}" = final ]; then
   "$ROOT/tt-project/harness/bin/ttp" detach --check "$ROOT/tt-project/state/runs/$WRUN/watch1437b.rc" > /dev/null 2>&1; t=$?
   [ "$t" = 1 ] || { echo "t1437: the watcher is gone without FINAL or WAKE (detach check $t)"; exit 0; }
   seen=$(cat "$S/box.seen" 2>/dev/null || echo 0); now=$(date +%s)
-  [ $((now - seen)) -lt 6000 ] || { echo "t1437: the watcher has not seen $BOX for $(( (now - seen) / 60 )) minutes"; exit 0; }
+  # no route (the bridge to the Beanfield boxes) is no end of the wait: the watcher keeps looking and writes WAKE after
+  # 14 hours without the box. The same line each time; the stall clock below runs only while the box is seen.
+  if [ -e "$S/route.down" ] || [ $((now - seen)) -ge 1500 ]; then
+    echo "t1437 waits on the route to $BOX (the bridge to the Beanfield boxes is down; the watcher of run $WRUN looks every 5 minutes)"; exit 1
+  fi
+  # DONE on the box: the watcher encodes, copies and measures (its own limits wake: 6 failed copies, 4 failed post steps)
+  if awk -v s="$SINCE" '$1 >= s && $2 == "DONE"' "$S/results.txt" 2>/dev/null | grep -q .; then
+    echo "$W (watcher of run $WRUN: the render is DONE; encode, copy, rows)"; exit 1
+  fi
   # stall: the newest forward row or result the watcher copied from the box is older than 125 minutes (a forward takes
   # 70, the last piece also decodes): the driver may have died without a FAILED row. Named, not read as running.
   last=$( { cat "$S/rows.txt" "$S/results.txt" 2>/dev/null; echo "$SINCE"; } | grep -o '^20[0-9-]*T[0-9:]*Z' | sort | tail -n 1)
