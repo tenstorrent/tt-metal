@@ -92,3 +92,27 @@ review, device job on the head, landing after task 1488's floor is on ltx-rt.
   as task 1488's spec-servedhead.txt: `whmos-n124-f8-t-s44,hmos-n124-f8-t-s44`) against the same clip of the base head.
 - Next: read job 154 -> pick by the rule's gain line -> qual1510 + bgkept on the winner against its same-hour OFF ->
   fix the placeholder if needed -> head check -> checks, review -> landing waits on task 1488's 15 s floor on ltx-rt.
+
+## 12-08 11:03 EST (run 5670, after compaction 6): pair picked, head check running
+
+- Job 154 (flashq320k384_15, 15:56 UTC): 4.3732 s a forward, denoise 26.327 s, call 28.812 s; bytes differ from q256.
+  Its same-hour OFF is job 151 (flashq256b_15: 4.4224 / 26.648 / 29.096, byte-equal to job 142).
+- Gain line of RULE-add-1510: q192 against job 142: call -0.262 s, denoise -0.352 s; q320k384 against job 151:
+  call -0.284 s, denoise -0.321 s. Both count; lower denoise seconds is q192 (26.263 < 26.327) -> (192, 512) is the
+  judged arm. Code commit 8976856587c6 carries it (FLOOR_RUNG_SDPA_CHUNKS = {14208: (192, 512)}); 17 CPU tests pass.
+- Head tree copy: /home/smarton/fasth3/data/t1510/tree-8976856587c6.
+- Running detached (run 5670): `qual1510a` = qual1510.sh flashq192_15 flashq256_15 n362 (table
+  /home/smarton/fasth3/private/flash/timings/QUAL-flashq192_15-vs-flashq256_15-n362.txt); then
+  `bash scratch/bgkept1510.sh flashq192_15 flashq256_15`.
+- Running detached: `chain1510c` (tt-project/t1510/chain1510c.sh <head> <base>; result
+  /home/smarton/fasth3/data/t1510/RESULT3.txt, ends `CHAIN1510C DONE`): head15 (job 157, label flashon15h, expected
+  frame hashes of the q192 arm: s44 76a6c9fdf316e21f, s42 9d13beba5a0b32c6, s43 f2454415371f6f58), head10 (label
+  head10h: Flash 10 s s44 = job 135's hash, plus HyperFlow hmos-n124-f8-t-s44), sbase (label servedbase: the same
+  HyperFlow clip on the base; frames and audio must equal head10h's).
+- Landing waits on task 1488's 15 s floor rung (113664) reaching origin/ltx-rt (at 15:57 UTC the tip 7855d92e9333 has
+  only 77824). Probe: `git -C /home/smarton/fasth3/tt-metal show origin/ltx-rt:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py | grep -q 113664`
+  (after a fetch). Then: land branch from origin/ltx-rt, the two code commits (1451d26c0d95, 8976856587c6) squashed
+  into one, CPU tests, exact-head device job, ttp checks --target origin/ltx-rt, ttp push, note to sulphur, landed note,
+  fasth3-gap-row.
+- Next: read the QUAL table + bgkept + crops and difference video -> verdict/background lines; read RESULT3.txt;
+  ponytail review + ttp checks; result.json (waiting on the landing).
