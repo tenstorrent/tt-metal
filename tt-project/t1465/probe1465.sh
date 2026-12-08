@@ -13,5 +13,6 @@ if ! has t1463; then
   s=$(timeout 40 "$T/harness/bin/ttp" task FastH3 show 1463 2>/dev/null | sed -n 's/.*status: \([a-z_]*\).*/\1/p' | head -1)
   case "$s" in done|failed|cancelled|needs_review) echo "task 1465: task 1463 reads $s"; exit 0 ;; esac
 fi
+if has served; then echo "task 1465: the served part is read; waiting on task 1463's final head for the port's jobs"; exit 1; fi
 echo "task 1465: waiting on blx04's broker for chain pan2 with its CPU post, and on task 1463's final head"
 exit 1
