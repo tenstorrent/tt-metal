@@ -5,7 +5,7 @@
 R=/home/smarton/fasth3/data/t1488/RESULT.txt
 ROOT=/home/smarton/fasth3/tt-metal
 R15=/home/smarton/fasth3/data/t1488/RESULT15.txt
-WAIT="t1488: waits on its device chains (heads bd5a77207f8c and 59c3debd2a7d) and on the Flash port on origin/ltx-rt"
+WAIT="t1488: waits on the Flash port on origin/ltx-rt, on its 15 s picture rows and on a VBench scoring route"
 done_() { [ "$(tail -1 "$R" 2>/dev/null)" = "CHAIN1488 DONE" ] && grep -q "^CHAIN (head bd5a77207f8c" "$R"; }
 if ! done_; then
   pid=$(cat "$ROOT/tt-project/t1488/chain1488.pid" 2>/dev/null)
@@ -29,4 +29,10 @@ else
         || { echo "t1488: the second chain driver is gone with no result: relaunch it (the same command adopts its jobs)"; exit 0; }
   fi
 fi
+# The 15 s picture rows (qual1488.sh, CPU) and the VBench list (vbwait1488.sh, starts when a scoring route is up):
+# work when one ended and no worker has read it yet (the reader touches READ15Q / READVB).
+QRC=$ROOT/tt-project/state/runs/5578/qual1488.rc
+if [ -e "$QRC" ] && [ ! -e /home/smarton/fasth3/data/t1488/READ15Q ]; then echo "t1488: the 15 s picture rows ended, they need a read"; exit 0; fi
+VRC=$ROOT/tt-project/state/runs/5578/vbwait1488.rc
+if [ -e "$VRC" ] && [ ! -e /home/smarton/fasth3/data/t1488/READVB ]; then echo "t1488: the VBench list ended, its rows need a read"; exit 0; fi
 echo "$WAIT"; exit 1
