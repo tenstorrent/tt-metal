@@ -40,3 +40,8 @@
 - The other 58 frames of A are on yyz2-d35u08 /mnt/raid/smarton/fasth3-t1513/out/A-s44/frames (bridge down when tried in this run, last at 17:25 EST); ledger entry 8272 covers that folder.
   When the bridge is up: `bash tt-project/t1513/encA.sh` (detached), post for A-s44, table with no argument, `ssh yyz2-d35u08 rm -rf /mnt/raid/smarton/fasth3-t1513`, `ttp machines change close 8272`.
 - Next: the one note `ROWS mystic residue`, tp-commit --check, result.json (done, no_push, the follow-up for A's frames and the proposal).
+- 17:45 EST: ten1513.py read task 1430's 10 s Euler clips with this task's flicker measure -> /home/smarton/fasth3/private/mystic-ref/ROWS-1513-ten.txt:
+  SDPA alone over served, frames 24-256, text/leaves: +122.7/+14.0 % (s44), +17.8/+279.3 % (s42), +56.0/+15.1 % (s43); all three: -3.7/-1.9, +1.8/+134.2, +1.9/+0.7.
+  On frames 24-106 of the 10 s clips SDPA alone is -7.5/-11.1 % at s44, +2.8/+144.8 % at s42, +41.6/+13.7 % at s43. So: no change proposed for served Mystic.
+- 17:48 EST: the note `ROWS mystic residue` is posted (1,091 characters; text in /home/smarton/fasth3/data/t1513/note-rows.txt). Bridge to yyz2-d35u08 still down at 17:26 EST.
+- Next: result.json only (done; follow-up for A's other 58 frames and the clean-up of ledger 8272).
