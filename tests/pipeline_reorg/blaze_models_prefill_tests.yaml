@@ -181,7 +181,7 @@
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer_chunked.py::test_kimi_prefill_transformer_chunked_padded -k "kimi_k2_7 and torus-xy-8x4 and L61 and mid15k and (notrace or traced)" -xvs --tb=short
     '
   test_type: kimi_chunked_accuracy_suite
-  test_tags: [kimi_k2_7, transformer, kimi_chunked_padded]
+  test_tags: [kimi_k2_7, transformer, kimi_chunked_padded, ci_batch]
   test_group: module
   skus:
     bh_sc1:
@@ -259,7 +259,7 @@
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_kimi_k3_kv_cache_table -vvv --tb=short
     '
   test_type: kv_cache_table
-  test_tags: [kimi_k2_7, kimi_k3, kimi_k3_1, glm_5_3, mistral4, kv_cache]
+  test_tags: [kimi_k2_7, kimi_k3, kimi_k3_1, glm_5_3, mistral4, kv_cache, ci_batch]
   test_group: module
   skus:
     bh_sc1:
@@ -784,7 +784,7 @@
     k31_dsa_trace || exit $?
     echo "===== all 4 sections passed ====="
   test_type: k31_transformer_suite
-  test_tags: [kimi_k3_1, transformer, k31_dsa_block, k31_chunked_prefill, k31_pipeline_split, k31_dsa_trace]
+  test_tags: [kimi_k3_1, transformer, k31_dsa_block, k31_chunked_prefill, k31_pipeline_split, k31_dsa_trace, ci_batch]
   test_group: module
   skus:
     bh_sc1:
@@ -1012,7 +1012,7 @@
     glm_multiuser || exit $?
     echo "===== all 7 sections passed ====="
   test_type: glm_components_suite
-  test_tags: [glm_5_3, mla, determinism, block, mtp, moe, dsa_mla_glm, glm_prefill_block, glm_mtp, glm_moe, sparse_kv_dispatch, glm_multiuser]
+  test_tags: [glm_5_3, mla, determinism, block, mtp, moe, dsa_mla_glm, glm_prefill_block, glm_mtp, glm_moe, sparse_kv_dispatch, glm_multiuser, ci_batch]
   test_group: module
   skus:
     bh_sc1:
@@ -1047,7 +1047,7 @@
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer_chunked.py::test_glm_prefill_transformer_chunked models/demos/deepseek_v3_d_p/tests/test_prefill_transformer_chunked.py::test_glm_prefill_transformer_chunked_padded -k "glm53 and torus-xy-8x4 and L78 and (warm_cache or mid15k)" -xvs --tb=short
     '
   test_type: glm_chunked_accuracy_suite
-  test_tags: [glm_5_3, transformer, glm_chunked_accuracy, glm_chunked_padded]
+  test_tags: [glm_5_3, transformer, glm_chunked_accuracy, glm_chunked_padded, ci_batch]
   test_group: module
   skus:
     bh_sc1:
@@ -1162,7 +1162,7 @@
           -vvv --tb=short
     '
   test_type: glm54_components_suite
-  test_tags: [glm_5_4, mla, block, transformer, determinism]
+  test_tags: [glm_5_4, mla, block, transformer, determinism, ci_batch]
   test_group: module
   skus:
     bh_sc1:
@@ -1391,7 +1391,7 @@
     finish
   test_type: dsv4_prefill_suite
   # Per-section tokens: `-f test-type=<token>` selects this job.
-  test_tags: [dsv4_flash, dsv4_pro, transformer, v4_transformer]
+  test_tags: [dsv4_flash, dsv4_pro, transformer, v4_transformer, ci_batch]
   test_group: module
   skus:
     bh_sc1:
@@ -1857,7 +1857,7 @@
   # Per-section tokens: `-f test-type=<token>` selects this job.
   test_tags: [mistral4, mla, block, moe, transformer,
               mistral4_mla, mistral4_mla_chunked, mistral4_prefill_block, mistral4_moe,
-              mistral4_prefill_transformer, mistral4_chunked_padded]
+              mistral4_prefill_transformer, mistral4_chunked_padded, ci_batch]
   test_group: module
   skus:
     bh_sc1:
@@ -1972,7 +1972,7 @@
     export TT_METAL_OPERATION_TIMEOUT_SECONDS=300  # The runner idles in H2D receive between requests.
     exec timeout -k 2m 35m bash models/demos/gpt_oss_d_p/scripts/ci/run_prefill_acceptance.sh
   test_type: gpt_oss_prefill_runner
-  test_tags: [gpt_oss_prefill_runner, runner, kv_cache]
+  test_tags: [gpt_oss_prefill_runner, runner, kv_cache, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc1:
@@ -2115,7 +2115,7 @@
     export PREFILL_PERF_MARGIN=0.25
     exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh mistral4
   test_type: mistral4_pp4_kv_pcc
-  test_tags: [mistral4, runner, kv_cache]
+  test_tags: [mistral4, runner, kv_cache, ci_batch]
   test_group: module
   skus:
     # High-power pool, like the other SC1 perf legs: its throughput gate is meant for 14 kW hosts.
@@ -2214,7 +2214,7 @@
     export PREFILL_PRODUCER_SLOT_TRACES=/mnt/models/llama-3.1-8b-prefill-cache/golden/llama31_8b_kv_131072_32L
     exec bash models/demos/llama_3p1_8b_d_p/scripts/ci/run_prefill_acceptance.sh
   test_type: llama31_prefill_runner
-  test_tags: [llama31, runner, kv_cache]
+  test_tags: [llama31, runner, kv_cache, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc1:
@@ -2252,7 +2252,7 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
-  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc4_perf]
+  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc4_perf, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -2282,7 +2282,7 @@
     cd "${TT_METAL_HOME}"
     exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54
   test_type: prefill_runner_perf
-  test_tags: [glm_5_4, runner, mtp]
+  test_tags: [glm_5_4, runner, mtp, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -2317,7 +2317,7 @@
     cd "${TT_METAL_HOME}"
     exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3 sc4 --variant dspark
   test_type: k3_dspark_runner
-  test_tags: [kimi_k3, runner, kv_cache, dflash, dspark]
+  test_tags: [kimi_k3, runner, kv_cache, dflash, dspark, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -2359,7 +2359,7 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
-  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed]
+  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
@@ -2416,7 +2416,7 @@
     grep -qE "[0-9]+ passed" /tmp/glm_mtp_packed.out && ! grep -qE "[0-9]+ skipped" /tmp/glm_mtp_packed.out || { echo "::error::GLM-5.3 packed MTP: no case passed, or a case skipped"; exit 1; }
     echo "===== both sections passed ====="
   test_type: glm_mtp_accuracy
-  test_tags: [glm_5_3, mtp, glm_mtp_kv_share, accuracy]
+  test_tags: [glm_5_3, mtp, glm_mtp_kv_share, accuracy, ci_batch]
   test_group: disagg_prefill
   skus:
     # The sum of the two sections' timeouts (75 + 25) plus 2 min of kill grace each.
@@ -2465,7 +2465,7 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: k31_prefill_runner_93l
-  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed]
+  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -2503,7 +2503,7 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: k3_prefill_runner_24l
-  test_tags: [kimi_k3, k3_runner, runner, kv_cache, k3_packed]
+  test_tags: [kimi_k3, k3_runner, runner, kv_cache, k3_packed, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
@@ -2538,7 +2538,7 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: k31_prefill_runner_24l
-  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed]
+  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed, ci_batch]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:

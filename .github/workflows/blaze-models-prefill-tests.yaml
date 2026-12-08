@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 22 are used.
+      # workflow_dispatch allows at most 25 inputs; 23 are used.
       kimi_k3:
         type: boolean
         default: false
@@ -86,6 +86,10 @@ on:
         type: boolean
         default: false
         description: "Cross-model: moe_gate"
+      ci_batch:
+        type: boolean
+        default: false
+        description: "TEMP (throwaway branch only): the legs tagged ci_batch"
       platform:
         required: false
         type: choice
