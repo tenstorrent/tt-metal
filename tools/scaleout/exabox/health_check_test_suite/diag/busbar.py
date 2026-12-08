@@ -25,7 +25,7 @@ from .common import SUITE_DIR, call_hook, capture, kill_process_group, log, run_
 from .device_tests import SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
 from .eth_status import resolve_triage_python, sysfs_chip_bdfs
-from .galaxy import format_bdf
+from .galaxy import format_bdf, name_chips
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 from .resets import recount_chips
 
@@ -253,10 +253,6 @@ def _quiet_clock():
     return quiet_clock
 
 
-def _arc_send(cids: list[int], code: int, python: str) -> dict:
-    return _quiet_clock().arc_send(cids, code, python=python)
-
-
 def settle_quiet(label: str, stop: threading.Event, sys_root: Path, python: str, cap_s: float) -> dict | None:
     """The parts' quiet check (QuietClock.settle) between two steps: each step's load closed its devices, and tt-umd's
     close leaves chips at full clock, so every live chip gets the idle request (ARC 0x54, sent from *python*, which has
@@ -264,7 +260,7 @@ def settle_quiet(label: str, stop: threading.Event, sys_root: Path, python: str,
     once the run is stopped."""
     qcm = _quiet_clock()
     root = sys_root / "class" / "tenstorrent"
-    nodes = {}
+    nodes = {}  # the /dev/tenstorrent number (the idle request's chip id, with gaps for missing chips) -> BDF
     for n in root.glob("tenstorrent!*"):
         try:
             nodes[int(n.name.rsplit("!", 1)[1])] = (n / "device").resolve().name
@@ -281,12 +277,13 @@ def settle_quiet(label: str, stop: threading.Event, sys_root: Path, python: str,
         if stop.is_set():
             raise _Stopped
 
-    send = lambda cids, code: _arc_send(cids, code, python)
+    send = lambda cids, code: qcm.arc_send(cids, code, python=python, stop=stop)
     qc = qcm.QuietClock(nodes, read=read, send=send, say=log, tick=tick, cap_s=cap_s, sleep=stop.wait)
     try:
-        return None if stop.is_set() else qc.settle(label)
+        rec = None if stop.is_set() else qc.settle(label)
     except _Stopped:
         return None
+    return None if stop.is_set() else rec  # a stop during the idle send leaves a record no one should judge
 
 
 def hash_vote(text: str) -> dict[int, list[tuple[int, int]]]:
@@ -491,6 +488,16 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
         part_fails, tail = [], text.splitlines()[-TAIL_LINES:]
         if st.argv and status != "stopped":  # a part's own '<WORD> FAIL' lines
             part_fails = [ln.strip() for ln in text.splitlines() if FAIL_LINE.search(ln)]
+            quiet_warns = [ln.strip() for ln in text.splitlines() if "QUIET WARN" in ln]
+            if quiet_warns:  # the part's own quiet (chunk_load's): a WARN, like the quiet before it
+                _add(
+                    phase,
+                    BUSBAR_QUIET_CLOCK,
+                    WARN,
+                    f"{st.name}: {quiet_warns[0]}",
+                    parts=name_chips(quiet_warns),
+                    ip="asic",
+                )
         data = {"load": st.load, "seconds": round(time.time() - t0)}
         if proc is not None:
             data["rc"] = proc.returncode

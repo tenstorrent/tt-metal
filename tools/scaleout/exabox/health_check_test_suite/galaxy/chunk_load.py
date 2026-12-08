@@ -1402,7 +1402,7 @@ try:
         )
 
     # the clock check at each quiet: the quiet counts from every chip at <= 800 MHz
-    # (at most 5 min, then a QUIET FAIL finding by BDF and tray 1-4); each chunk after a quiet starts at the busy clock
+    # (at most 5 min, then a QUIET WARN finding by BDF and tray 1-4); each chunk after a quiet starts at the busy clock
     import quiet_clock as qcm
 
     qc = qcm.QuietClock(pcis, say=lambda s: print(s, flush=True), tick=beat)

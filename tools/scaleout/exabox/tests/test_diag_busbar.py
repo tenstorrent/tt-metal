@@ -37,6 +37,8 @@ from test_diag_resets import fake_sysfs  # noqa: E402
 from test_diag_sensors import SensorCase  # noqa: E402
 from tiers import BUSBAR_STEPS, TIERS, Step, select_stages  # noqa: E402
 
+qc = busbar._quiet_clock()  # the parts' own quiet check, whose arc_send the quiets send through
+
 REAL_RUN = subprocess.run
 STORED_VDD_MIN = busbar.stored_vdd_min  # the stage tests stub it
 BDFS = [expected_bdf(t, a) for t in range(1, 5) for a in range(1, 9)]
@@ -77,7 +79,7 @@ class BusbarCase(SensorCase):
             mock.patch.object(busbar, "boot_id", lambda: "boot-a"),
             mock.patch.object(busbar, "QUIET_CAP_S", 0.2),
             mock.patch.object(busbar, "stored_vdd_min", lambda: self.vdd_min),
-            mock.patch.object(busbar, "_arc_send", lambda cids, code, _py: self.sent.append((code, cids)) or {}),
+            mock.patch.object(qc, "arc_send", lambda cids, code, **_kw: self.sent.append((code, cids)) or {}),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -139,7 +141,7 @@ class TestSteps(unittest.TestCase):
             nodes = sorted((sys_root / "class" / "tenstorrent").iterdir())
             for i, node in enumerate(nodes):
                 (node / "tt_aiclk").write_text("1350\n" if i == 3 else "800\n")
-            with mock.patch.object(busbar, "_arc_send", lambda *a: {}):
+            with mock.patch.object(qc, "arc_send", lambda *a, **kw: {}):
                 rec = busbar.settle_quiet("q", threading.Event(), sys_root, sys.executable, 0)
                 self.assertEqual(len(rec["never"]), 1)
                 (nodes[3] / "tt_aiclk").write_text("700\n")
@@ -257,6 +259,15 @@ class TestPartRunner(PartCase):
         self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertIn("NUMERIC FAIL 81:00.0", by["busbar_p1"].details)
         self.assertEqual(len(by["busbar_p1"].data["fails"]), 1)
+
+    def test_a_quiet_warn_line_is_a_warn_check_and_does_not_fail_the_step(self):
+        line = "QUIET WARN before chunk1m: chip(s) not at idle clock (<= 800 MHz) after 300 s: 0000:81:00.0 (tray 2) chip 3 at 1350 MHz"
+        phase, by = self.run_stage((self.prog("prog.py", f"print({line!r})"),))
+        warns = [c for c in phase.checks if c.name == "busbar_quiet_clock" and c.status == WARN]
+        self.assertEqual(len(warns), 1)
+        self.assertIn("81:00.0 (tray 2)", warns[0].details)
+        self.assertEqual(warns[0].parts, [format_bdf("0000:81:00.0")])
+        self.assertEqual(by["busbar_p1"].status, PASS)
 
     def test_a_fail_line_beside_a_setup_line_is_still_a_fail(self):
         noise = "ModuleNotFoundError: No module named 'extra'"
@@ -598,7 +609,7 @@ class TestStage(BusbarCase):
 
     def test_a_failed_idle_request_is_named_in_the_warn(self):
         (self.sys / "class" / "tenstorrent" / "tenstorrent!2" / "tt_aiclk").write_text("1350\n")
-        with mock.patch.object(busbar, "_arc_send", lambda *a: {"sent": 0, "failed": [], "error": "no tt_umd"}):
+        with mock.patch.object(qc, "arc_send", lambda *a, **kw: {"sent": 0, "failed": [], "error": "no tt_umd"}):
             _, by = self.run_stage(STEPS[:1])
         self.assertIn("the idle request failed: no tt_umd", by["busbar_quiet_clock"].details)
 

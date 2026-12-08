@@ -9,7 +9,7 @@ Every quiet (C4's cold half and its open-mesh idle, the after-sustained step's q
 the quiet after each chunk) first asks every live chip for its idle clock (AICLK_GO_LONG_IDLE, ARC 0x54, as
 ub0_repro.py's end-of-run go_long_idle does) and polls every chip's tt_aiclk until all read <= 800 MHz: the quiet counts
 only from there. The wait is capped at 5 min (healthy chips: under 1 s, go_long_idle's 0.34-0.39 s for
-32 chips). A chip still above 800 MHz then is one QUIET FAIL line (a finding) naming it by BDF and tray 1-4 with its last
+32 chips). A chip still above 800 MHz then is one QUIET WARN line (a finding, a WARN in the report) naming it by BDF and tray 1-4 with its last
 reading; the quiet and the run go on without it, and later quiets of the same process do not wait for it again.
 With the mesh open, tt-umd holds this process's max-clock vote in the driver (the power state ioctl on its device fds),
 and the firmware keeps a chip at full clock while any vote stands, whatever 0x54 says. So the idle request first drops
@@ -37,6 +37,7 @@ SAY_S = 30.0  # a progress line naming the chips still above idle (the broker re
 POLL_S = 0.25
 BUSY_WAIT_S = 5.0  # after GO_BUSY: wait at most this long for the clocks to rise, then log them
 SEND_TIMEOUT_S = 60.0
+STOP_POLL_S = 0.25  # how often a running idle send looks at the stop request
 SET_POWER_STATE = (0xFA << 8) | 15  # _IO(TENSTORRENT_IOCTL_MAGIC, 15)
 POWER_BUSY, POWER_IDLE = 0xF, 0xE  # tt-umd's 4 power flags: max AI clock, MRISC PHY, Tensix, L2CPU; idle drops max
 DEV_DIR = os.path.join("/dev", "tenstorrent")
@@ -95,21 +96,33 @@ def kmd_vote(cids, busy):
     return done
 
 
-def arc_send(cids, code, timeout_s=SEND_TIMEOUT_S, python=None):
+def arc_send(cids, code, timeout_s=SEND_TIMEOUT_S, python=None, stop=None):
     """ARC message `code` (no args) to each chip (send_batch) in a child process of `python` (default: this one), under
-    a timeout: a chip that stops answering never blocks the quiet. A sender past the timeout is killed and reaped
-    before this returns, so none of its requests can reach a chip after the next one (a late GO_LONG_IDLE after
-    busy()'s GO_BUSY). Returns dict(sent, failed[, error]); the chips the sender reported before an error are
-    counted."""
+    a timeout: a chip that stops answering never blocks the quiet. A sender past the timeout, or still running once the
+    `stop` event is set (checked every STOP_POLL_S), is killed and reaped before this returns, so none of its requests
+    can reach a chip after the next one (a late GO_LONG_IDLE after busy()'s GO_BUSY). Returns dict(sent, failed[,
+    error]); the chips the sender reported before an error are counted."""
     rec = dict(sent=0, failed=[])
     argv = [python or sys.executable, os.path.realpath(__file__), "send", str(code), *map(str, cids)]
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + timeout_s
     try:
-        out, err = p.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        out, err = p.communicate()
-        rec["error"] = f"timeout: ARC {code:#x} did not finish within {timeout_s:g} s; the sender was stopped"
+        while True:
+            try:
+                out, err = p.communicate(timeout=max(0.01, min(STOP_POLL_S, deadline - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                stopped = stop is not None and stop.is_set()
+                if not stopped and time.monotonic() < deadline:
+                    continue
+                p.kill()
+                out, err = p.communicate()
+                rec["error"] = (
+                    f"stopped: ARC {code:#x} was cut short by the stop request"
+                    if stopped
+                    else f"timeout: ARC {code:#x} did not finish within {timeout_s:g} s; the sender was stopped"
+                )
+                break
     finally:
         if p.poll() is None:
             p.kill()
@@ -168,7 +181,7 @@ class QuietClock:
     ):
         self.ids, self.read, self.send, self.vote, self.say, self.tick = dict(ids), read, send, vote, say, tick
         self.cap_s, self.clock, self.sleep = cap_s, clock, sleep
-        self.stuck = {}  # chip -> its last MHz: named in a QUIET FAIL, not waited for again
+        self.stuck = {}  # chip -> its last MHz: named in a QUIET WARN, not waited for again
         self.log = []
 
     def name(self, c, mhz=None):
@@ -271,7 +284,7 @@ class QuietClock:
 def fail_line(label, never, waited_s, cap_s=CAP_S):
     """never: [(pci, chip, MHz)]. The finding: every chip by BDF and tray 1-4 with its last reading."""
     return (
-        f"QUIET FAIL {label}: chip(s) not at idle clock (<= {IDLE_MHZ} MHz) after {waited_s:.0f} s (cap "
+        f"QUIET WARN {label}: chip(s) not at idle clock (<= {IDLE_MHZ} MHz) after {waited_s:.0f} s (cap "
         f"{cap_s:.0f} s): "
         + ", ".join(f"{p} (tray {tray_of(p) or '?'}) chip {c} at {v} MHz" for p, c, v in never)
         + "; the quiet went on without them"

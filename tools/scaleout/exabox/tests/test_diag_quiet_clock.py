@@ -11,6 +11,8 @@ import os
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -121,6 +123,21 @@ class QuietClockTest(unittest.TestCase):
         rec = q.settle("q2")
         self.assertEqual((rec["at_idle"], rec["still_above_named_earlier"]), (4, []))
 
+    def test_the_log_line_says_warn_as_the_report_does(self):
+        said = []
+        chips = FakeChips(2)
+        q = self.quiet(chips)
+        q.say = said.append
+        q.send = lambda cids, code: dict(sent=0, failed=[])  # the idle request does not help
+        q.vote = lambda cids, busy: set()
+        for c in chips.vote_on:
+            chips.msg_busy[c] = True
+        q.settle("before chunk1m")
+        line = next(s for s in said if s.startswith("QUIET W"))
+        self.assertTrue(line.startswith("QUIET WARN before chunk1m: chip(s) not at idle clock"), line)
+        self.assertIn("0000:01:00.0 (tray 1) chip 0 at 1350 MHz", line)
+        self.assertNotIn("FAIL", " ".join(said))
+
     def test_kmd_vote_sets_only_the_read_write_fds_of_the_chips_asked(self):
         with tempfile.TemporaryDirectory() as d:
             for c in ("3", "5", "x"):
@@ -157,7 +174,7 @@ class StepQuietTest(unittest.TestCase):
     def test_a_quiet_after_a_closed_step_sends_the_idle_request_and_reaches_idle(self):
         sent = []
 
-        def send(cids, code, _python):  # the firmware drops to idle on the idle request
+        def send(cids, code, **_kw):  # the firmware drops to idle on the idle request
             sent.append((code, sorted(cids)))
             for c in cids:
                 (root / f"tenstorrent!{c}" / "tt_aiclk").write_text("800\n")
@@ -165,15 +182,34 @@ class StepQuietTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             root = self.sysfs(d, 4)
-            with mock.patch.object(busbar, "_arc_send", send):
+            with mock.patch.object(qc, "arc_send", send):
                 rec = busbar.settle_quiet("before chunk1m", busbar.threading.Event(), Path(d), sys.executable, 5)
         self.assertEqual(sent, [(qc.MSG_GO_LONG_IDLE, [0, 1, 2, 3])])
         self.assertEqual((rec["at_idle"], rec["never"]), (4, []))
 
+    def test_the_idle_request_goes_to_the_node_numbers_when_a_chip_is_missing(self):
+        sent = []
+        with tempfile.TemporaryDirectory() as d:
+            root = self.sysfs(d, 3)
+            for p in (root / "tenstorrent!1").iterdir():  # chip 1's node is gone
+                p.unlink()
+            (root / "tenstorrent!1").rmdir()
+
+            def send(cids, code, **_kw):
+                sent.append((code, sorted(cids)))
+                for c in cids:
+                    (root / f"tenstorrent!{c}" / "tt_aiclk").write_text("800\n")
+                return dict(sent=len(cids), failed=[])
+
+            with mock.patch.object(qc, "arc_send", send):
+                rec = busbar.settle_quiet("q", busbar.threading.Event(), Path(d), sys.executable, 5)
+        self.assertEqual(sent, [(qc.MSG_GO_LONG_IDLE, [0, 2])])
+        self.assertEqual((rec["at_idle"], rec["never"]), (2, []))
+
     def test_a_chip_past_the_cap_is_named_by_bdf_and_tray(self):
         with tempfile.TemporaryDirectory() as d:
             self.sysfs(d, 2)
-            with mock.patch.object(busbar, "_arc_send", lambda *a: {}):
+            with mock.patch.object(qc, "arc_send", lambda *a, **kw: {}):
                 rec = busbar.settle_quiet("q", busbar.threading.Event(), Path(d), sys.executable, 0)
         never = [(n["pci"], n["tray"], n["mhz"]) for n in rec["never"]]
         self.assertEqual(never, [("0000:01:00.0", 1, 1350), ("0000:41:00.0", 2, 1350)])
@@ -184,6 +220,50 @@ class StepQuietTest(unittest.TestCase):
             py.write_text("#!/bin/sh\necho 'ARC {\"chip\": 0}'\n")
             py.chmod(0o755)
             self.assertEqual(qc.arc_send([0], qc.MSG_GO_LONG_IDLE, python=str(py)), dict(sent=1, failed=[]))
+
+    def test_a_stop_request_during_the_idle_send_ends_it_promptly(self):
+        with tempfile.TemporaryDirectory() as d:
+            py = Path(d, "py")
+            py.write_text("#!/bin/sh\nexec sleep 30\n")
+            py.chmod(0o755)
+            stop = threading.Event()
+            threading.Timer(0.3, stop.set).start()
+            t0 = time.monotonic()
+            rec = qc.arc_send([0], qc.MSG_GO_LONG_IDLE, python=str(py), stop=stop)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(rec["sent"], 0)
+        self.assertIn("stop request", rec["error"])
+
+    def test_a_stop_during_the_settle_send_returns_no_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.sysfs(d, 2)
+            stop = busbar.threading.Event()
+            send = lambda cids, code, stop, **_kw: (stop.set(), dict(sent=0, failed=[], error="stopped"))[1]
+            with mock.patch.object(qc, "arc_send", send):
+                self.assertIsNone(busbar.settle_quiet("q", stop, Path(d), sys.executable, 5))
+
+    def test_a_stop_set_after_the_chips_reach_idle_still_returns_no_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.sysfs(d, 2)
+            stop = busbar.threading.Event()
+
+            def send(cids, code, stop, **_kw):  # the chips drop to idle while the stop request comes in
+                stop.set()
+                for c in cids:
+                    (root / f"tenstorrent!{c}" / "tt_aiclk").write_text("800\n")
+                return dict(sent=len(cids), failed=[])
+
+            with mock.patch.object(qc, "arc_send", send):
+                self.assertIsNone(busbar.settle_quiet("q", stop, Path(d), sys.executable, 5))
+
+    def test_the_stage_log_line_says_warn_for_a_chip_past_the_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.sysfs(d, 2)
+            lines = []
+            with mock.patch.object(qc, "arc_send", lambda *a, **kw: {}), mock.patch.object(busbar, "log", lines.append):
+                busbar.settle_quiet("before burst1", busbar.threading.Event(), Path(d), sys.executable, 0)
+        self.assertTrue(any(ln.startswith("QUIET WARN before burst1") for ln in lines), lines)
+        self.assertFalse(any("FAIL" in ln for ln in lines))
 
 
 if __name__ == "__main__":

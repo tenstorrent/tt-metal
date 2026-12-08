@@ -799,7 +799,7 @@ def report(rows):
             out.append(f"QUIET {at}: {hms(r['start'])}-{hms(r['end'])}, {r['end'] - r['start']:.1f} s idle{st}")
             if r.get("never"):  # a chip above 800 MHz after the 5 min cap is a finding
                 out.append(
-                    f"QUIET FAIL {at}: chip(s) not at idle clock (<= 800 MHz) after {r['settle_s']:.0f} s (cap "
+                    f"QUIET WARN {at}: chip(s) not at idle clock (<= 800 MHz) after {r['settle_s']:.0f} s (cap "
                     f"{r.get('cap_s', 300):.0f} s): "
                     + ", ".join(
                         f"{x.get('pci')} (tray {x.get('tray') or '?'}) chip {x.get('chip')} at {x.get('mhz')} MHz"
