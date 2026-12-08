@@ -303,12 +303,11 @@ class MiniMaxH3Transformer3DModel(Module):
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
         vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
-        """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms
-        are sized for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour.
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the
-        per-device `agmm_table_floor_rows`. `pruned_speed_defaults` False gives a
-        pruned checkpoint's blocks the defaults of a full one. `ff1_output_dtype` is the blocks' feed-forward
-        intermediate dtype (None: bfloat16)."""
+        """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms are sized
+        for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour. `agmm_mode` picks
+        the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the per-device
+        `agmm_table_floor_rows`. `pruned_speed_defaults` False gives a pruned checkpoint's blocks the defaults of a full
+        one. `ff1_output_dtype` is the blocks' feed-forward intermediate dtype (None: bfloat16)."""
         super().__init__()
 
         self.hidden_size = hidden_size
@@ -366,7 +365,7 @@ class MiniMaxH3Transformer3DModel(Module):
         # 2. Timestep embedding, shared by every AdaLN projection.
         self.time_proj = (
             None
-            if adaln_curve
+            if adaln_curve or temb_from_host
             else Timesteps(
                 num_channels=freq_dim,
                 cos_first=True,  # == diffusers flip_sin_to_cos=True
@@ -381,7 +380,7 @@ class MiniMaxH3Transformer3DModel(Module):
         )
         self.time_embedder = (
             None
-            if adaln_curve
+            if adaln_curve or temb_from_host
             else MiniMaxH3TimestepEmbedding(
                 in_channels=freq_dim,
                 hidden_dim=time_embed_hidden_dim,

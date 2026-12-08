@@ -19,6 +19,7 @@ from models.common.utility_functions import is_blackhole
 
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
+from .pipeline_minimax_h3_turbo import _TIME_EMBEDDER_KEYS, HYPERFLOW_HOST_PREFIXES
 from .scheduler import MiniMaxH3Scheduler
 from .weights_minimax_h3 import ALLOW_DOWNLOAD_ENV, WeightsNotFoundError
 
@@ -41,8 +42,6 @@ FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
 FLASH_DEFAULT_FORWARDS = 6
 
 _FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quantization", "auto_map")
-_ENDPOINT_PREFIX = "endpoint_time_embedder."
-_TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
 _BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
 # What `adopt` overwrites on a built pipeline, and what `_load_flash` adds to one: `release` undoes both.
 _ADOPT_SAVES = (
@@ -150,22 +149,18 @@ def compact_blocks(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout)
 
 def pad_time_embed_dim(state: dict[str, torch.Tensor], width: int) -> None:
     for key, tensor in list(state.items()):
-        if re.fullmatch(r"(endpoint_)?time_embedder\.linear_2\.(weight|bias)", key):
-            pad = (0, 0, 0, width - tensor.shape[0]) if tensor.ndim == 2 else (0, width - tensor.shape[0])
-        elif re.fullmatch(r"(transformer_blocks\.\d+\.adaln_proj|norm_out)\.linear\.weight", key):
-            pad = (0, width - tensor.shape[1])
-        else:
+        if not re.fullmatch(r"(transformer_blocks\.\d+\.adaln_proj|norm_out)\.linear\.weight", key):
             continue
-        if any(p < 0 for p in pad):
+        if tensor.shape[1] > width:
             raise ValueError(f"{key} {tuple(tensor.shape)} is wider than the padded time_embed_dim {width}")
-        state[key] = torch.nn.functional.pad(tensor, pad)
+        state[key] = torch.nn.functional.pad(tensor, (0, width - tensor.shape[1]))
 
 
 def flash_state_to_base(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout) -> dict[str, torch.Tensor]:
-    """The base module's state. The endpoint embedder is no child of it: `_timestep_rows` reads that itself."""
-    pad_time_embed_dim(state, layout.padded_time_embed_dim)
-    for key in [key for key in state if key.startswith(_ENDPOINT_PREFIX)]:
+    """The base module's state. Neither time embedder is a child of it: `_timestep_rows` reads both itself."""
+    for key in [key for key in state if key.startswith(HYPERFLOW_HOST_PREFIXES)]:
         del state[key]
+    pad_time_embed_dim(state, layout.padded_time_embed_dim)
     densify_lowrank(state)
     compact_blocks(state, layout)
     return state
@@ -270,18 +265,21 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         """What a Flash pipeline holds beside the base's state: its folder and layout."""
         if task not in FLASH_SUBFOLDERS:
             raise ValueError(f"task must be one of {sorted(FLASH_SUBFOLDERS)}, got {task!r}")
-        self.flash_subfolder = FLASH_SUBFOLDERS[task]
-        self.flash_dir = resolve_flash_dir(self.flash_subfolder, flash_path=flash_path)
-        directory = self.flash_dir / self.flash_subfolder
-        self._flash_config = json.loads((directory / "config.json").read_text())
-        self.flash_layout = MiniMaxH3FlashLayout.from_config(self._flash_config)
-        self._flash_digest = hashlib.sha256(
+        subfolder = FLASH_SUBFOLDERS[task]
+        flash_dir = resolve_flash_dir(subfolder, flash_path=flash_path)
+        directory = flash_dir / subfolder
+        config = json.loads((directory / "config.json").read_text())
+        layout = MiniMaxH3FlashLayout.from_config(config)
+        digest = hashlib.sha256(
             b"".join(
                 (directory / name).read_bytes()
                 for name in ("config.json", "diffusion_pytorch_model.safetensors.index.json")
                 if (directory / name).is_file()
             )
         ).hexdigest()
+        # Set together, after everything that can raise: a folder that cannot be read leaves the fields as they were.
+        self.flash_subfolder, self.flash_dir, self._flash_config = subfolder, flash_dir, config
+        self.flash_layout, self._flash_digest = layout, digest
         self._flash_time_embedding: MiniMaxH3FlashTimeEmbedding | None = None
 
     @classmethod
@@ -340,11 +338,12 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             raise ValueError("Flash has no single-time mode: every step needs its endpoints")
         if self._flash_time_embedding is None:
             # Read from the checkpoint and not from the converted cache, so it is there on a cache hit too.
-            keys = [prefix + key for prefix in ("time_embedder.", _ENDPOINT_PREFIX) for key in _TIME_EMBEDDER_KEYS]
+            keys = [prefix + key for prefix in HYPERFLOW_HOST_PREFIXES for key in _TIME_EMBEDDER_KEYS]
             stored = self._read_checkpoint_tensors(keys)
+            time, endpoint_time = ({k: stored[p + k] for k in _TIME_EMBEDDER_KEYS} for p in HYPERFLOW_HOST_PREFIXES)
             self._flash_time_embedding = MiniMaxH3FlashTimeEmbedding(
-                time={key: stored["time_embedder." + key] for key in _TIME_EMBEDDER_KEYS},
-                endpoint={key: stored[_ENDPOINT_PREFIX + key] for key in _TIME_EMBEDDER_KEYS},
+                time=time,
+                endpoint=endpoint_time,
                 gate=self.flash_layout.gate,
                 width=self.flash_layout.padded_time_embed_dim,
                 freq_dim=int(self._flash_config["freq_dim"]),

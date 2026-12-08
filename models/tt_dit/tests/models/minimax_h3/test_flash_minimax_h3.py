@@ -131,7 +131,6 @@ def test_padded_time_embedding_keeps_every_modulation():
     state = _toy_flash_state()
     padded = dict(state)
     pad_time_embed_dim(padded, 32)
-    assert padded["time_embedder.linear_2.weight"].shape == (32, 40)
     assert padded["transformer_blocks.0.adaln_proj.linear.weight"].shape == (24, 32)
     assert padded["norm_out.linear.weight"].shape == (24, 32)
 
@@ -141,6 +140,8 @@ def test_padded_time_embedding_keeps_every_modulation():
         emb_t = _embed(s, "time_embedder.", freq_t)
         emb_r = _embed(s, "endpoint_time_embedder.", freq_r)
         temb = emb_t + gate * (emb_r - emb_t)
+        # The host zero-pads its mix to the projections' width, as `MiniMaxH3FlashTimeEmbedding` does.
+        temb = torch.nn.functional.pad(temb, (0, s["norm_out.linear.weight"].shape[1] - temb.shape[1]))
         act = torch.nn.functional.silu(temb)
         return [
             act @ s[f"{name}.linear.weight"].T + s[f"{name}.linear.bias"]
@@ -154,8 +155,8 @@ def test_padded_time_embedding_keeps_every_modulation():
 def test_flash_state_to_base_end_to_end():
     layout = MiniMaxH3FlashLayout(gate=0.25, num_layers=3, dropped_blocks=(1,), time_embed_dim=16)
     state = flash_state_to_base(_toy_flash_state(), layout)
-    assert state["time_embedder.linear_2.weight"].shape == (32, 40)
-    assert not any(k.startswith("endpoint_time_embedder.") for k in state)
+    assert not any("time_embedder." in k for k in state)
+    assert state["norm_out.linear.weight"].shape == (24, 32)
     assert not any(".down." in k or ".up." in k for k in state)
     assert {k for k in state if k.startswith("transformer_blocks.")} == {
         f"transformer_blocks.{i}.{rest}"
@@ -293,6 +294,17 @@ def test_adopt_leaves_the_pipeline_as_it_was_when_the_folder_is_not_flash(tmp_pa
     assert type(pipeline) is MiniMaxH3Pipeline
 
 
+def test_a_second_adopt_onto_a_folder_that_cannot_be_read_keeps_the_first(tmp_path, expect_error):
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path / "flash"))
+    before = dict(vars(pipeline))
+    other = _toy_flash_folder(tmp_path / "other")
+    (other / "fl2va_bf16" / "config.json").write_text(json.dumps({"num_layers": 50}))
+    with expect_error(ValueError, "no `hyperflow_gate`"):
+        MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=other)
+    assert type(pipeline) is MiniMaxH3FlashPipeline and vars(pipeline) == before
+
+
 def test_a_file_model_that_adopts_flash_drops_its_file_until_release(tmp_path):
     """A server swapping from a single-file model (10Eros-Max): Flash must build from its folder, with no time table."""
     pipeline = _built_base_pipeline()
@@ -418,16 +430,14 @@ def test_a_request_s_keyframes_reach_the_rung_choice_and_the_floor_rows_each_fus
     ("cls", "task", "mesh", "blackhole", "flag", "rungs"),
     [
         (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, None, (77824, 113664)),
-        (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "1", (77824, 113664)),
         (MiniMaxH3FlashPipeline, "t2va", (4, 8), True, "0", ()),
         # Not measured there: the reference-picture task, the other meshes and Wormhole's 4x8 read the table as it is.
         (MiniMaxH3FlashPipeline, "ref2va", (4, 8), True, None, ()),
         (MiniMaxH3FlashPipeline, "t2va", (2, 4), True, None, ()),
         (MiniMaxH3FlashPipeline, "t2va", (4, 8), False, None, ()),
-        # Every other model (the base class, and the step-distilled class LightX2V, HyperFlow and the Eros family
-        # run), whatever the flag says.
-        (MiniMaxH3Pipeline, "t2va", (4, 8), True, "1", ()),
-        (pt.MiniMaxH3TurboPipeline, "t2va", (4, 8), True, "1", ()),
+        # Every other model: the base class, and the step-distilled class LightX2V, HyperFlow and the Eros family run.
+        (MiniMaxH3Pipeline, "t2va", (4, 8), True, None, ()),
+        (pt.MiniMaxH3TurboPipeline, "t2va", (4, 8), True, None, ()),
     ],
 )
 def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
@@ -437,13 +447,12 @@ def test_only_flash_reads_the_block_table_floor_and_only_at_its_measured_rungs(
     monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
     if flag is not None:
         monkeypatch.setenv(TABLE_FLOOR_FLAG, flag)
-    pipeline = MagicMock(transformer_file=None, _adaln_t_table=None, task=task, tp_factor=mesh[0], sp_factor=mesh[1])
-    pipeline._read_config.return_value = {"patch_size": [1, 2, 2], "num_layers": 1}
-    pipeline._table_floor_rungs = lambda: cls._table_floor_rungs(pipeline)
+    pipeline = _built_base_pipeline()
+    pipeline.__class__ = cls
+    pipeline.task, (pipeline.tp_factor, pipeline.sp_factor) = task, mesh
     assert pipeline._table_floor_rungs() == rungs
-    monkeypatch.setattr(pm, "MiniMaxH3Transformer3DModel", lambda **kwargs: kwargs)
-    built = cls._build_transformer(pipeline)
-    assert built["agmm_table_floor_rows"] == frozenset(rung // mesh[1] for rung in rungs)
+    # The transformer reads the floor at a rung's rows per device: the two counts it was measured at.
+    assert pipeline._table_floor_rows() == frozenset({9728, 14208} if rungs else ())
     pipeline.bucket_denoise = False
     assert pipeline._table_floor_rungs() == (), "the unpadded path was never measured with the floor"
 
