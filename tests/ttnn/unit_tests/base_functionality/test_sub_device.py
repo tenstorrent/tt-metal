@@ -267,18 +267,16 @@ def test_a_program_cannot_spill_its_objects_into_a_program_running_on_another_su
     device.load_sub_device_manager(manager)  # fresh kernel-config rings: both programs take their first slot
     try:
         ttnn.generic_op(io, watcher)
-        refusal = None
-        try:
-            ttnn.generic_op(io, _spiller(spilled, spill))
-        except RuntimeError as error:
-            refusal = str(error)
-        ttnn.synchronize_device(device)
-        seen = (ttnn.to_torch(report).to(torch.int64) & 0xFFFFFFFF).tolist()
-        changed = [(y, row[:3]) for y, row in enumerate(seen) if row[0] != 0]
-        assert (
-            not changed
-        ), f"sub-device 1's program saw its kernel config overwritten (row, [kind, index, value]): {changed}"
-        assert refusal is not None and "in sub-device 1, outside sub-device 0 where its kernels run" in refusal, refusal
+        with expect_error(RuntimeError, "in sub-device 1, outside sub-device 0 where its kernels run"):
+            try:
+                ttnn.generic_op(io, _spiller(spilled, spill))
+            finally:  # report an overwritten kernel config ahead of a missing refusal
+                ttnn.synchronize_device(device)
+                seen = (ttnn.to_torch(report).to(torch.int64) & 0xFFFFFFFF).tolist()
+                changed = [(y, row[:3]) for y, row in enumerate(seen) if row[0] != 0]
+                assert (
+                    not changed
+                ), f"sub-device 1's program saw its kernel config overwritten (row, [kind, index, value]): {changed}"
         for _ in range(2):  # built under the manager this time, and nothing of a refusal is cached
             with expect_error(RuntimeError, "outside sub-device 0 where its kernels run"):
                 ttnn.generic_op(io, _spiller(spilled, spill, variant=1))

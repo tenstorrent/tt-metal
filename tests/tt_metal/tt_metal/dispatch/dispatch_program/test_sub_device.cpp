@@ -1118,7 +1118,8 @@ static SubDeviceManagerId create_split_manager(distributed::MeshDevice& mesh_dev
 // A program whose objects reach another sub-device is refused each time it would be placed under the manager, before
 // anything of it is written; with no manager loaded it runs. Objects on cores of the kernels' sub-device that run no
 // kernel are fine: every core of a sub-device takes part in each of its programs, so the slot they are written into is
-// the program's own. So are objects on cores in no sub-device, where no program runs while the manager is loaded.
+// the program's own. So are objects on worker-grid cores in no sub-device, where no program runs while the manager is
+// loaded.
 TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceProgramObjectsStayOffOtherSubDevices) {
     using ::testing::AllOf;
     using ::testing::HasSubstr;

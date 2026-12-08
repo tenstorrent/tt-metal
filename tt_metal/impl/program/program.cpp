@@ -3281,9 +3281,11 @@ namespace {
 // ring, ordered only against the programs of the kernels' sub-device. On another sub-device's cores that would
 // overwrite the configs of a program running there, so the objects must stay off them. The kernels' sub-device's cores
 // that run no kernel are fine: each core of a sub-device takes part in every program on it, so a slot is reused only
-// after all of them finish. So are cores in no sub-device: no program runs there while the manager is loaded, and
-// loading another drains every sub-device first. Any other dispatch write beyond kernel cores must join this check,
-// including ETH semaphores (against worker_cores(ACTIVE_ETH)) if fast dispatch ever writes them.
+// after all of them finish. So are worker-grid cores in no sub-device: no program runs there while the manager is
+// loaded, and loading another drains every sub-device first. Dispatch cores lie in no sub-device too but do run kernels
+// (fast dispatch's own, and services on claimed cores); objects placed there are not checked here, as they are not with
+// no manager loaded. Any other dispatch write beyond kernel cores must join this check, including ETH semaphores
+// (against worker_cores(ACTIVE_ETH)) if fast dispatch ever writes them.
 void check_objects_in_sub_device(const detail::ProgramImpl& program, const IDevice& device, SubDeviceId sub_device) {
     CoreRangeSet others;
     for (uint32_t i = 0; i < device.num_sub_devices(); ++i) {
@@ -3398,7 +3400,7 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
         };
         find_sub_device_ids(HalProgrammableCoreType::TENSIX);
         find_sub_device_ids(HalProgrammableCoreType::ACTIVE_ETH);
-        // A program whose kernels span sub-devices is refused when enqueued; one without kernels is never dispatched.
+        // A program whose kernels span sub-devices, or that has none, is refused when its workload is enqueued.
         if (used_sub_device_ids.size() == 1) {
             check_objects_in_sub_device(*this, *device, *used_sub_device_ids.begin());
         }

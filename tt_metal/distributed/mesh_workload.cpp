@@ -123,6 +123,8 @@ void MeshWorkloadImpl::set_finalized(uint32_t max_program_kernels_sizeB, int mes
         }
     }
     finalized_metadata_ = std::move(metadata);
+    // The programs are fixed from here on: drop sub-device derivations made before, which may predate some of them.
+    sub_device_ids_by_mesh_and_manager_.clear();
 }
 
 void MeshWorkloadImpl::add_program(const MeshCoordinateRange& device_range, Program&& program) {
@@ -981,8 +983,12 @@ const std::vector<uint64_t>& MeshWorkloadImpl::get_cross_node_program_ids() {
 const std::unordered_set<SubDeviceId>& MeshWorkloadImpl::determine_sub_device_ids(MeshDevice* mesh_device) {
     auto& sub_device_ids_by_manager = sub_device_ids_by_mesh_and_manager_[mesh_device->id()];
     const auto manager_id = *mesh_device->get_active_sub_device_manager_id();
-    if (const auto found = sub_device_ids_by_manager.find(manager_id); found != sub_device_ids_by_manager.end()) {
-        return found->second;
+    // Until the workload is finalized, programs can still be added to it and kernels to its programs, so only a
+    // finalized workload is served from the cache (set_finalized drops what was derived before).
+    if (is_finalized()) {
+        if (const auto found = sub_device_ids_by_manager.find(manager_id); found != sub_device_ids_by_manager.end()) {
+            return found->second;
+        }
     }
     // Derive every program before caching, so that a program refused here leaves no entry and is refused again.
     std::unordered_set<SubDeviceId> sub_device_ids;
@@ -990,7 +996,7 @@ const std::unordered_set<SubDeviceId>& MeshWorkloadImpl::determine_sub_device_id
         const auto& sub_devices_for_program = program.impl().determine_sub_device_ids(mesh_device);
         sub_device_ids.insert(sub_devices_for_program.begin(), sub_devices_for_program.end());
     }
-    return sub_device_ids_by_manager.emplace(manager_id, std::move(sub_device_ids)).first->second;
+    return sub_device_ids_by_manager.insert_or_assign(manager_id, std::move(sub_device_ids)).first->second;
 }
 
 ProgramCommandSequence& MeshWorkloadImpl::get_dispatch_cmds_for_program(Program& program, uint64_t command_hash) {

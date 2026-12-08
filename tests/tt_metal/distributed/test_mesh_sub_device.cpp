@@ -37,6 +37,7 @@
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "tests/tt_metal/tt_metal/dispatch/sub_device_test_utils.hpp"
+#include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "impl/sub_device/sub_device_impl.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 
@@ -408,6 +409,82 @@ TEST_F(MeshSubDeviceTestSuite, AProgramWhoseSemaphoreReachesAnotherSubDeviceRefu
     }
     Finish(mesh_device_->mesh_command_queue());
     mesh_device_->clear_loaded_sub_device_manager();
+    mesh_device_->remove_sub_device_manager(sub_device_manager);
+}
+
+// Until a workload is compiled, programs can still be added to it, so where it runs is worked out again each time it is
+// asked, and compiling it drops the answers given before. An answer from before the last program was added would let
+// the workload onto one sub-device's lane while it also runs on another.
+TEST_F(MeshSubDeviceTestSuite, AProgramAddedAfterAnEarlyLookupStillCountsTowardsTheWorkloadsSubDevices) {
+    if (mesh_device_->num_devices() < 2) {
+        GTEST_SKIP() << "Needs a program per device on two devices";
+    }
+    SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
+    SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});
+    auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device_1, sub_device_2}, 3200);
+    mesh_device_->load_sub_device_manager(sub_device_manager);
+    const auto program_on = [this](const CoreCoord& core) {
+        Program program = CreateProgram(*mesh_device_);
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+            CoreRange(core, core),
+            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+        return program;
+    };
+    auto& cq = mesh_device_->mesh_command_queue();
+    // Puts a program on sub-device 0 into the workload, has its sub-devices looked up, then adds one on sub-device 1.
+    const auto add_programs_around_a_lookup = [&](MeshWorkload& workload) {
+        workload.add_program(MeshCoordinateRange(MeshCoordinate(0, 0)), program_on({0, 0}));
+        // Enqueueing the uncompiled workload looks up its sub-devices, only sub-device 0 so far, then refuses it.
+        EXPECT_THAT(
+            [&] { cq.enqueue_mesh_workload(workload, false); },
+            ::testing::ThrowsMessage<std::runtime_error>(
+                ::testing::HasSubstr("Expected program binaries to be written")));
+        workload.add_program(MeshCoordinateRange(MeshCoordinate(0, 1)), program_on({3, 3}));
+    };
+    // Asked again before it is compiled, the workload counts the program added since.
+    MeshWorkload uncompiled;
+    add_programs_around_a_lookup(uncompiled);
+    EXPECT_EQ(uncompiled.impl().determine_sub_device_ids(mesh_device_.get()).size(), 2);
+    // Compiling, which writes nothing to the device, drops the earlier lookup. Stop before enqueueing if it still
+    // stands, since the workload would then be dispatched.
+    MeshWorkload workload;
+    add_programs_around_a_lookup(workload);
+    workload.impl().compile(mesh_device_.get());
+    ASSERT_EQ(workload.impl().determine_sub_device_ids(mesh_device_.get()).size(), 2);
+    EXPECT_THAT(
+        [&] { EnqueueMeshWorkload(cq, workload, false); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("Programs must be executed on a single sub-device")));
+    Finish(cq);
+    mesh_device_->clear_loaded_sub_device_manager();
+    mesh_device_->remove_sub_device_manager(sub_device_manager);
+}
+
+// A workload whose kernels span two sub-devices is refused before anything of it is written, so it runs once the
+// manager that split the device is cleared.
+TEST_F(MeshSubDeviceTestSuite, AWorkloadRefusedForSpanningSubDevicesRunsOnceTheManagerIsCleared) {
+    SubDevice sub_device_1(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))});
+    SubDevice sub_device_2(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))});
+    auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device_1, sub_device_2}, 3200);
+    mesh_device_->load_sub_device_manager(sub_device_manager);
+    Program program = CreateProgram(*mesh_device_);
+    CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        CoreRangeSet(std::vector{CoreRange({0, 0}, {0, 0}), CoreRange({3, 3}, {3, 3})}),
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+    MeshWorkload workload;
+    workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program));
+    auto& cq = mesh_device_->mesh_command_queue();
+    EXPECT_THAT(
+        [&] { EnqueueMeshWorkload(cq, workload, false); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("Programs must be executed on a single sub-device")));
+    mesh_device_->clear_loaded_sub_device_manager();
+    EnqueueMeshWorkload(cq, workload, false);
+    Finish(cq);
     mesh_device_->remove_sub_device_manager(sub_device_manager);
 }
 
