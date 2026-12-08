@@ -119,7 +119,7 @@ while :; do
     say "device fault after our job $CHAIN_JOB_ID: stopped, no retry"
     FAIL=99; exit 0
   fi
-  why=; s=$(ls -t $Q/out/*${LABEL#?x}/stopped 2>/dev/null | head -1); [ -z "$s" ] || [ ! -s "$s" ] || why=" ($(head -c 300 $s | tr '\n' ' '))"
+  why=; s=$(ls -t $Q/out/*${LABEL#?x}/stopped 2>/dev/null | head -1 || true); [ -z "$s" ] || [ ! -s "$s" ] || why=" ($(head -c 300 $s | tr '\n' ' '))"
   if [ $new = 1 ]; then
     say "$N.$k job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT rc=$rc box=blx04: $(state)$why"
     ttp note "task #1463 $N: blx04 job $CHAIN_JOB_ID ($LABEL) ended $(now), exit $CHAIN_JOB_EXIT ($CHAIN_JOB_STATUS): $(state)$why" >> $D/$N.log 2>&1 || true
