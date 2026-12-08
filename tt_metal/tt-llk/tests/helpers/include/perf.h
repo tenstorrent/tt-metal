@@ -516,6 +516,30 @@ inline void _perf_math_stream_clear_valid(std::uint32_t iterations)
     _perf_math_loop_clear_valid<clear_a, clear_b>(iterations);
 }
 
+// reuse_dir of the matmul mocks: 0 holds the operand the block shape picks, 1 and 2 force the held operand, 4 holds two rows of in0, 6 two columns of in1
+constexpr std::uint32_t PERF_REUSE_SHAPE = 0;
+constexpr std::uint32_t PERF_REUSE_B     = 1;
+constexpr std::uint32_t PERF_REUSE_A     = 2;
+constexpr std::uint32_t PERF_REUSE_B_TWO = 4;
+constexpr std::uint32_t PERF_REUSE_A_TWO = 6;
+
+inline bool _perf_matmul_reuse_dir_valid(const std::uint32_t reuse_dir)
+{
+    return reuse_dir == PERF_REUSE_SHAPE || reuse_dir == PERF_REUSE_B || reuse_dir == PERF_REUSE_A || reuse_dir == PERF_REUSE_B_TWO ||
+           reuse_dir == PERF_REUSE_A_TWO;
+}
+
+// true when the mocks hold SrcB (reuse_b) and when they hold two tiles at a time (two_row)
+inline bool _perf_matmul_reuse_b(const std::uint32_t reuse_dir, const std::uint32_t rt_dim, const std::uint32_t ct_dim)
+{
+    return reuse_dir == PERF_REUSE_SHAPE ? ct_dim >= rt_dim : (reuse_dir == PERF_REUSE_B || reuse_dir == PERF_REUSE_B_TWO);
+}
+
+inline bool _perf_matmul_two_row(const std::uint32_t reuse_dir)
+{
+    return reuse_dir == PERF_REUSE_B_TWO || reuse_dir == PERF_REUSE_A_TWO;
+}
+
 // periods x (paired handshakes of both sources, then b_only SrcB ones): one MOP stream on Wormhole isolate runs, else the RISC-V loop
 template <PerfRunType RUN_TYPE>
 inline void _perf_unpack_stream_ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
@@ -571,12 +595,18 @@ inline void _perf_math_unpack_to_dest_handshakes(
 #endif
 
 template <PerfRunType RUN_TYPE>
-inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
+inline void _perf_unpack_matmul_mock(
+    std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1, std::uint32_t reuse_dir = 0)
 {
+    LLK_ASSERT(_perf_matmul_reuse_dir_valid(reuse_dir), "reuse_dir is 0, 1, 2, 4 or 6");
 #if defined(ARCH_WORMHOLE)
     if constexpr (perf_mock_mop<RUN_TYPE>())
     {
-        return llk_perf_mock::matmul<true>(loop_factor, rt_dim, kt_dim, ct_dim, num_blocks);
+        // a forced reuse direction takes the reuse aware loop below: the mock's shortcut follows the block shape
+        if (reuse_dir == PERF_REUSE_SHAPE)
+        {
+            return llk_perf_mock::matmul<true>(loop_factor, rt_dim, kt_dim, ct_dim, num_blocks);
+        }
     }
 #endif
     for (std::uint32_t loop = 0; loop < loop_factor; loop++)
@@ -585,11 +615,13 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
         {
             for (std::uint32_t j = 0; j < kt_dim; j++)
             {
-                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
-                const std::uint32_t reuse_loop = std::min(ct_dim, rt_dim);
+                [[maybe_unused]] const bool two_row = _perf_matmul_two_row(reuse_dir);
+                const bool reuse_b                  = _perf_matmul_reuse_b(reuse_dir, rt_dim, ct_dim);
+                const std::uint32_t reuse_reg       = reuse_b ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
+                const std::uint32_t reuse_loop      = reuse_b ? rt_dim : ct_dim;
 
-                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
-                const std::uint32_t reload_loop = std::max(ct_dim, rt_dim);
+                const std::uint32_t reload_reg  = reuse_b ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
+                const std::uint32_t reload_loop = reuse_b ? ct_dim : rt_dim;
 
 #ifdef ARCH_WORMHOLE
 
@@ -632,9 +664,14 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
                  *   SRCA, SRCB * RT_DIM, SRCA, SRCB * RT_DIM, ...
                  */
 
-                for (std::uint32_t reuse_iter = 0; reuse_iter < reuse_loop; reuse_iter++)
+                // two_row: two held tiles, then the streamed ones (each serves both held tiles); one held tile for an odd last one
+                const std::uint32_t reuse_step = two_row ? 2 : 1;
+                for (std::uint32_t reuse_iter = 0; reuse_iter < reuse_loop; reuse_iter += reuse_step)
                 {
-                    _perf_unpack_set_valid(reuse_reg);
+                    for (std::uint32_t i = 0; i < std::min(reuse_step, reuse_loop - reuse_iter); i++)
+                    {
+                        _perf_unpack_set_valid(reuse_reg);
+                    }
 
                     for (std::uint32_t i = 0; i < reload_loop; i++)
                     {
@@ -648,12 +685,18 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
 }
 
 template <PerfRunType RUN_TYPE>
-inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
+inline void _perf_math_matmul_mock(
+    std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1, std::uint32_t reuse_dir = 0)
 {
+    LLK_ASSERT(_perf_matmul_reuse_dir_valid(reuse_dir), "reuse_dir is 0, 1, 2, 4 or 6");
 #if defined(ARCH_WORMHOLE)
     if constexpr (perf_mock_mop<RUN_TYPE>())
     {
-        return llk_perf_mock::matmul<false>(loop_factor, rt_dim, kt_dim, ct_dim, num_blocks);
+        // a forced reuse direction takes the reuse aware loop below: the mock's shortcut follows the block shape
+        if (reuse_dir == PERF_REUSE_SHAPE)
+        {
+            return llk_perf_mock::matmul<false>(loop_factor, rt_dim, kt_dim, ct_dim, num_blocks);
+        }
     }
 #endif
     for (std::uint32_t loop = 0; loop < loop_factor; loop++)
@@ -662,11 +705,13 @@ inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_d
         {
             for (std::uint32_t j = 0; j < kt_dim; j++)
             {
-                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
-                const std::uint32_t reuse_loop = std::min(ct_dim, rt_dim);
+                [[maybe_unused]] const bool two_row = _perf_matmul_two_row(reuse_dir);
+                const bool reuse_b                  = _perf_matmul_reuse_b(reuse_dir, rt_dim, ct_dim);
+                const std::uint32_t reuse_reg       = reuse_b ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
+                const std::uint32_t reuse_loop      = reuse_b ? rt_dim : ct_dim;
 
-                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
-                const std::uint32_t reload_loop = std::max(ct_dim, rt_dim);
+                const std::uint32_t reload_reg  = reuse_b ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
+                const std::uint32_t reload_loop = reuse_b ? ct_dim : rt_dim;
 
 #ifdef ARCH_WORMHOLE
 
@@ -709,14 +754,19 @@ inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_d
                  *  SRCB * RT_DIM, SRCA, SRCB * RT_DIM, SRCA, ...
                  */
 
-                for (std::uint32_t reuse_iter = 0; reuse_iter < reuse_loop; reuse_iter++)
+                // two_row: the streamed tiles, then two held tiles; one held tile for an odd last one
+                const std::uint32_t reuse_step = two_row ? 2 : 1;
+                for (std::uint32_t reuse_iter = 0; reuse_iter < reuse_loop; reuse_iter += reuse_step)
                 {
                     for (std::uint32_t i = 0; i < reload_loop; i++)
                     {
                         _perf_math_clear_valid(reload_reg);
                     }
 
-                    _perf_math_clear_valid(reuse_reg);
+                    for (std::uint32_t i = 0; i < std::min(reuse_step, reuse_loop - reuse_iter); i++)
+                    {
+                        _perf_math_clear_valid(reuse_reg);
+                    }
                 }
 #endif
             }

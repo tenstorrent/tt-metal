@@ -423,6 +423,15 @@ def infer_pack_in(
         # Otherwise use the unpacker output (Tf32 or 16-bit) as packer input
         return unpack_out
 
+    # Bfp8 (5 bit exponent) operands sit in a 16-bit DEST as Float16: a Float16_b output needs Float16 as the packer input, since the packer converts Float16 to
+    # Float16_b but not a block float input format (a Bfp8 packer input reads the 16-bit datums as Bfp8 and returns garbage)
+    if (
+        unpack_out == DataFormat.Bfp8
+        and output_format == DataFormat.Float16_b
+        and is_fp32_dest_acc_en == DestAccumulation.No
+    ):
+        return DataFormat.Float16
+
     # Float16_A in L1 to Bfp8_B without float32 datums in dest reg requires Bfp8_A as packer input for conversion to desired output format
     if (
         unpack_out == DataFormat.Float16
@@ -440,6 +449,16 @@ def infer_pack_in(
 
     # Sub-byte BFP formats cannot be used as pack_src (packer in_data_format).
     # The packer reads 16-bit (or 32-bit with dest_acc) data from dest and converts to BFP for L1.
+    if output_format in [DataFormat.Bfp4, DataFormat.Bfp2]:
+        # production (data_format.cpp) packs block float output from a 32-bit DEST through Bfp8 (A exponent family) unless bfp8_pack_precise is set
+        if pack_src_from_output and is_fp32_dest_acc_en == DestAccumulation.Yes:
+            return DataFormat.Bfp8
+        return (
+            DataFormat.Float32
+            if is_fp32_dest_acc_en == DestAccumulation.Yes
+            else DataFormat.Float16
+        )
+
     if output_format in [DataFormat.Bfp4_b, DataFormat.Bfp2_b]:
         # production (data_format.cpp) packs block float output from a 32-bit DEST through Bfp8_b unless bfp8_pack_precise is set
         if pack_src_from_output and is_fp32_dest_acc_en == DestAccumulation.Yes:
@@ -483,6 +502,8 @@ def infer_downstream_unpack_out(unpack_out: DataFormat) -> DataFormat:
     # inference historically models the unpacked payload as BFP8_b.
     if unpack_out in [DataFormat.Bfp4_b, DataFormat.Bfp2_b]:
         return DataFormat.Bfp8_b
+    if unpack_out in [DataFormat.Bfp4, DataFormat.Bfp2]:
+        return DataFormat.Bfp8
 
     # Map a 2x-packed SrcA/SrcB-only register format back to its paired non-2x family member,
     # used to derive a math/pack format (those fields cannot hold the 2x format itself).
