@@ -4,12 +4,13 @@
 
 // Shared layout constants, score_tile/index_tile namespaces, generate_reduce_scalar,
 // write_single_scalar, gather<>, and overwrite_index_row_with_sentinel live in the common header.
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_grouped_topk/device/kernels/dataflow/moe_gate_common_dataflow.hpp"
 
 FORCE_INLINE void generate_index_tile(
     const uint32_t cb_expert_index_template, const uint32_t index_write_addr, uint32_t start_expert_index) {
     Noc noc;
-    CircularBuffer cb(cb_expert_index_template);
+    DataflowBuffer cb(cb_expert_index_template);
     cb.reserve_back(1);
     const CoreLocalMem<uint32_t> index_tile_mem(index_write_addr);
     for (uint32_t width_face = 0; width_face < 2; width_face++) {
@@ -45,7 +46,7 @@ FORCE_INLINE void generate_index_tile(
 FORCE_INLINE void generate_index_tile_transposed(
     const uint32_t cb_expert_index_template, const uint32_t index_write_addr, uint32_t start_expert_index) {
     Noc noc;
-    CircularBuffer cb(cb_expert_index_template);
+    DataflowBuffer cb(cb_expert_index_template);
     cb.reserve_back(1);
     const CoreLocalMem<uint32_t> index_tile_mem(index_write_addr);
     for (uint32_t row_face = 0; row_face < 2; row_face++) {
@@ -70,7 +71,7 @@ FORCE_INLINE void generate_index_tile_transposed(
 }
 
 FORCE_INLINE void generate_index_tiles_transposed(const uint32_t cb_expert_index_template, uint32_t width_tiles) {
-    CircularBuffer cb(cb_expert_index_template);
+    DataflowBuffer cb(cb_expert_index_template);
     for (uint32_t i = 0; i < width_tiles; i++) {
         generate_index_tile_transposed(cb_expert_index_template, cb.get_write_ptr(), columns_per_tile * i);
     }
@@ -78,7 +79,7 @@ FORCE_INLINE void generate_index_tiles_transposed(const uint32_t cb_expert_index
 
 FORCE_INLINE void generate_index_tiles(
     const uint32_t cb_expert_index_template, uint32_t width_tiles, uint32_t page_size) {
-    CircularBuffer cb(cb_expert_index_template);
+    DataflowBuffer cb(cb_expert_index_template);
     for (uint32_t i = 0; i < width_tiles; i++) {
         generate_index_tile(cb_expert_index_template, cb.get_write_ptr(), columns_per_tile * i);
     }
@@ -87,7 +88,7 @@ FORCE_INLINE void generate_index_tiles(
 // Vertically along each tile, write index 0, ..., n_groups - 1
 FORCE_INLINE void generate_group_indices_tiles(
     const uint32_t cb_group_index_template, uint32_t width_tiles, uint32_t n_groups) {
-    CircularBuffer cb(cb_group_index_template);
+    DataflowBuffer cb(cb_group_index_template);
     cb.reserve_back(1);
     uint32_t base_write_addr = cb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* write_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base_write_addr);
@@ -131,8 +132,8 @@ FORCE_INLINE void generate_summed_experts_tiles(
 
     // for each group, copy the top experts_per_group rows to cb_top_experts_per_group
     Noc noc;
-    CircularBuffer top_cb(cb_top_experts_per_group);
-    CircularBuffer sorted_cb(cb_sorted_group_scores);
+    DataflowBuffer top_cb(cb_top_experts_per_group);
+    DataflowBuffer sorted_cb(cb_sorted_group_scores);
     top_cb.reserve_back(summed_experts_per_group);
     for (uint32_t width_tile = 0; width_tile < width_tiles; width_tile++) {
         sorted_cb.wait_front(1);
@@ -193,11 +194,11 @@ template <
     uint32_t topk_groups,
     uint32_t num_group_tiles>
 FORCE_INLINE void generate_winning_group_tiles(uint32_t tokens_per_tile) {
-    CircularBuffer biased_cb(cb_biased_scores);
-    CircularBuffer expert_idx_cb(cb_expert_index_template);
-    CircularBuffer sorted_order_cb(cb_sorted_group_order);
-    CircularBuffer winning_scores_cb(cb_winning_group_scores);
-    CircularBuffer winning_indices_cb(cb_winning_group_indices);
+    DataflowBuffer biased_cb(cb_biased_scores);
+    DataflowBuffer expert_idx_cb(cb_expert_index_template);
+    DataflowBuffer sorted_order_cb(cb_sorted_group_order);
+    DataflowBuffer winning_scores_cb(cb_winning_group_scores);
+    DataflowBuffer winning_indices_cb(cb_winning_group_indices);
 
     biased_cb.wait_front(width_tiles);
     expert_idx_cb.wait_front(width_tiles);
@@ -319,94 +320,86 @@ FORCE_INLINE void generate_winning_group_tiles(uint32_t tokens_per_tile) {
 }
 
 void kernel_main() {
-    constexpr uint32_t cb_out_weights = get_named_compile_time_arg_val("cb_out_weights");
-    constexpr uint32_t cb_out_indices = get_named_compile_time_arg_val("cb_out_indices");
-    constexpr uint32_t scores_page_size = get_named_compile_time_arg_val("scores_page_size");
-    constexpr uint32_t weights_page_size = get_named_compile_time_arg_val("weights_page_size");
-    constexpr bool row_major_weights = get_named_compile_time_arg_val("row_major_weights") != 0;
-    constexpr uint32_t indices_page_size = get_named_compile_time_arg_val("indices_page_size");
-    constexpr uint32_t cb_expert_index_template = get_named_compile_time_arg_val("cb_expert_index_template");
-    constexpr uint32_t cb_in_scores = get_named_compile_time_arg_val("cb_in_scores");
-    constexpr uint32_t cb_group_index_template = get_named_compile_time_arg_val("cb_group_index_template");
-    constexpr uint32_t cb_top_experts_per_group = get_named_compile_time_arg_val("cb_top_experts_per_group");
-    constexpr uint32_t cb_sorted_group_scores = get_named_compile_time_arg_val("cb_sorted_group_scores");
-    constexpr uint32_t cb_sorted_group_order = get_named_compile_time_arg_val("cb_sorted_group_order");
-    constexpr uint32_t cb_winning_group_scores = get_named_compile_time_arg_val("cb_winning_group_scores");
-    constexpr uint32_t cb_winning_group_indices = get_named_compile_time_arg_val("cb_winning_group_indices");
-    constexpr uint32_t cb_sigmoid_scores = get_named_compile_time_arg_val("cb_sigmoid_scores");
-    constexpr uint32_t cb_biased_scores = get_named_compile_time_arg_val("cb_biased_scores");
-    constexpr uint32_t n_activated_expert_tiles = get_named_compile_time_arg_val("n_activated_expert_tiles");
+    constexpr uint32_t cb_out_weights = dfb::out_weights;
+    constexpr uint32_t cb_out_indices = dfb::out_indices;
+    constexpr uint32_t scores_page_size = get_arg(args::scores_page_size);
+    constexpr uint32_t weights_page_size = get_arg(args::weights_page_size);
+    constexpr bool row_major_weights = get_arg(args::row_major_weights) != 0;
+    constexpr uint32_t indices_page_size = get_arg(args::indices_page_size);
+    constexpr uint32_t cb_expert_index_template = dfb::expert_index_template;
+    constexpr uint32_t cb_group_index_template = dfb::group_index_template;
+    constexpr uint32_t cb_top_experts_per_group = dfb::top_experts_per_group;
+    constexpr uint32_t cb_sorted_group_scores = dfb::sorted_group_scores;
+    constexpr uint32_t cb_sorted_group_order = dfb::sorted_group_order;
+    constexpr uint32_t cb_winning_group_scores = dfb::winning_group_scores;
+    constexpr uint32_t cb_winning_group_indices = dfb::winning_group_indices;
+    constexpr uint32_t cb_sigmoid_scores = dfb::sigmoid_scores;
+    constexpr uint32_t cb_biased_scores = dfb::biased_scores;
+    constexpr uint32_t n_activated_expert_tiles = get_arg(args::n_activated_expert_tiles);
 
-    constexpr uint32_t experts = get_named_compile_time_arg_val("experts");
-    constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
-    constexpr uint32_t tile_width = get_named_compile_time_arg_val("tile_width");
-    constexpr uint32_t tile_height = get_named_compile_time_arg_val("tile_height");
-    constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
-    constexpr uint32_t topk_groups = get_named_compile_time_arg_val("topk_groups");
-    constexpr uint32_t n_groups = get_named_compile_time_arg_val("n_groups");
-    constexpr uint32_t summed_experts_per_group = get_named_compile_time_arg_val("summed_experts_per_group");
-    constexpr uint32_t num_group_tiles = get_named_compile_time_arg_val("num_group_tiles");
-    constexpr uint32_t cb_reduce_ones_scalar = get_named_compile_time_arg_val("cb_reduce_ones_scalar");
-    constexpr uint32_t packed_one_scalar = get_named_compile_time_arg_val("packed_one_scalar");
-    constexpr uint32_t packed_route_scale = get_named_compile_time_arg_val("packed_route_scale");
-    constexpr uint32_t n_activated_experts = get_named_compile_time_arg_val("n_activated_experts");
+    constexpr uint32_t experts = get_arg(args::experts);
+    constexpr uint32_t width_tiles = get_arg(args::width_tiles);
+    constexpr uint32_t tile_width = get_arg(args::tile_width);
+    constexpr uint32_t tile_height = get_arg(args::tile_height);
+    constexpr uint32_t tokens = get_arg(args::tokens);
+    constexpr uint32_t topk_groups = get_arg(args::topk_groups);
+    constexpr uint32_t n_groups = get_arg(args::n_groups);
+    constexpr uint32_t summed_experts_per_group = get_arg(args::summed_experts_per_group);
+    constexpr uint32_t num_group_tiles = get_arg(args::num_group_tiles);
+    constexpr uint32_t cb_reduce_ones_scalar = dfb::reduce_ones_scalar;
+    constexpr uint32_t packed_one_scalar = get_arg(args::packed_one_scalar);
+    constexpr uint32_t packed_route_scale = get_arg(args::packed_route_scale);
+    constexpr uint32_t n_activated_experts = get_arg(args::n_activated_experts);
 
-    constexpr uint32_t packed_epsilon = get_named_compile_time_arg_val("packed_epsilon");
-    constexpr uint32_t cb_epsilon_scalar = get_named_compile_time_arg_val("cb_epsilon_scalar");
-    constexpr uint32_t cb_route_scale_scalar = get_named_compile_time_arg_val("cb_route_scale_scalar");
-    constexpr uint32_t seq_len_tiles = get_named_compile_time_arg_val("seq_len_tiles");
-    constexpr uint32_t remainder_tokens_per_tile = get_named_compile_time_arg_val("remainder_tokens_per_tile");
-    constexpr uint32_t cb_gathered_sigmoid = get_named_compile_time_arg_val("cb_gathered_sigmoid");
-    constexpr uint32_t cb_padding_config = get_named_compile_time_arg_val("cb_padding_config");
+    constexpr uint32_t packed_epsilon = get_arg(args::packed_epsilon);
+    constexpr uint32_t cb_epsilon_scalar = dfb::epsilon_scalar;
+    constexpr uint32_t cb_route_scale_scalar = dfb::route_scale_scalar;
+    constexpr uint32_t seq_len_tiles = get_arg(args::seq_len_tiles);
+    constexpr uint32_t remainder_tokens_per_tile = get_arg(args::remainder_tokens_per_tile);
+    constexpr uint32_t cb_gathered_sigmoid = dfb::gathered_sigmoid;
     // Test-only debug output.
-    constexpr uint32_t cb_biased_dump = get_named_compile_time_arg_val("cb_biased_dump");
-    constexpr uint32_t dump_biased_scores = get_named_compile_time_arg_val("dump_biased_scores");
-    constexpr uint32_t biased_page_size = get_named_compile_time_arg_val("biased_page_size");
+#ifdef DUMP_BIASED_SCORES
+    constexpr uint32_t cb_biased_dump = dfb::biased_dump;
+#endif
+    constexpr uint32_t biased_page_size = get_arg(args::biased_page_size);
 
-    const uint32_t weights_addr = get_arg_val<uint32_t>(0);
-    const uint32_t indices_addr = get_arg_val<uint32_t>(1);
-    const uint32_t start_height_tile = get_arg_val<uint32_t>(2);
-    const uint32_t end_height_tile = get_arg_val<uint32_t>(3);
-    const uint32_t padding_config_addr = get_arg_val<uint32_t>(4);
-    const uint32_t biased_addr = get_arg_val<uint32_t>(5);
+    const uint32_t start_height_tile = get_arg(args::start_height_tile);
+    const uint32_t end_height_tile = get_arg(args::end_height_tile);
 
-    constexpr auto weights_args = TensorAccessorArgs<0>();
-    constexpr auto indices_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
-    constexpr auto padding_config_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
-    constexpr auto biased_args = TensorAccessorArgs<padding_config_args.next_compile_time_args_offset()>();
+    const auto weights_accessor = TensorAccessor(tensor::weights);
+    const auto indices_accessor = TensorAccessor(tensor::indices);
 
-    const auto weights_accessor = TensorAccessor(weights_args, weights_addr, weights_page_size);
-    const auto indices_accessor = TensorAccessor(indices_args, indices_addr, indices_page_size);
-    const auto padding_config_accessor = TensorAccessor(padding_config_args, padding_config_addr);
-    const auto biased_accessor = TensorAccessor(biased_args, biased_addr, biased_page_size);
-
-    // Optional padding awareness: when a per-device [num_real_tokens, pad_side] row is supplied
-    // (addr != 0), padded token rows have their output expert indices overwritten with the
+    // Optional padding awareness: when a per-device [num_real_tokens, pad_side] row is supplied,
+    // padded token rows have their output expert indices overwritten with the
     // sentinel (= experts), so downstream masked_bincount / dispatch / combine skip them.
     uint32_t num_real_tokens = 0xFFFFFFFF;  // default: no padding -> every row is real
     uint32_t pad_side = 0;
     Noc noc;
-    if (padding_config_addr != 0) {
-        CircularBuffer padding_config_cb(cb_padding_config);
-        padding_config_cb.reserve_back(1);
-        const uint32_t padding_config_l1_addr = padding_config_cb.get_write_ptr();
+#ifdef HAS_PADDING_CONFIG
+    {
+        const auto padding_config_accessor = TensorAccessor(tensor::padding_config);
+        Scratchpad<uint32_t> padding_config_scratch(scratch::padding_config);
         noc.async_read(
             padding_config_accessor,
-            padding_config_cb,
+            padding_config_scratch,
             padding_config_accessor.get_aligned_page_size(),
             {.page_id = 0},
             {.offset_bytes = 0});
         noc.async_read_barrier();
 
         volatile tt_l1_ptr uint32_t* padding_config_ptr =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(padding_config_l1_addr);
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cpu_l1_addr(padding_config_scratch));
         num_real_tokens = padding_config_ptr[0];
         pad_side = padding_config_ptr[1];
     }
+#endif
 
-    CircularBuffer out_indices_cb(cb_out_indices);
-    CircularBuffer out_weights_cb(cb_out_weights);
-    CircularBuffer biased_dump_cb(cb_biased_dump);
+    DataflowBuffer out_indices_cb(cb_out_indices);
+    DataflowBuffer out_weights_cb(cb_out_weights);
+#ifdef DUMP_BIASED_SCORES
+    const auto biased_accessor = TensorAccessor(tensor::biased);
+    DataflowBuffer biased_dump_cb(cb_biased_dump);
+#endif
 
     // while reader and compute kernels are applying the sigmoid, we can create the topk indices
     // I see no performance difference generating these internally inside the writer kernel
@@ -509,19 +502,19 @@ void kernel_main() {
         out_weights_cb.pop_front(1);
 
         // Test-only debug output.
-        if constexpr (dump_biased_scores) {
-            biased_dump_cb.wait_front(width_tiles);
-            for (uint32_t width_tile = 0; width_tile < width_tiles; width_tile++) {
-                noc.async_write(
-                    biased_dump_cb,
-                    biased_accessor,
-                    biased_page_size,
-                    {.offset_bytes = width_tile * biased_page_size},
-                    {.page_id = height_tile * width_tiles + width_tile});
-            }
-            noc.async_writes_flushed();
-            biased_dump_cb.pop_front(width_tiles);
+#ifdef DUMP_BIASED_SCORES
+        biased_dump_cb.wait_front(width_tiles);
+        for (uint32_t width_tile = 0; width_tile < width_tiles; width_tile++) {
+            noc.async_write(
+                biased_dump_cb,
+                biased_accessor,
+                biased_page_size,
+                {.offset_bytes = width_tile * biased_page_size},
+                {.page_id = height_tile * width_tiles + width_tile});
         }
+        noc.async_writes_flushed();
+        biased_dump_cb.pop_front(width_tiles);
+#endif
     }
     noc.async_write_barrier();
 }
