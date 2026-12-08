@@ -831,17 +831,6 @@ class TestRankCpuBinding:
         }
         assert len(keys) == 4
 
-    def test_launch_cpus_change_the_phase1_cache_key(self, temp_dir):
-        mgd = temp_dir / "mgd.textproto"
-        mgd.write_text("mesh")
-        keys = set()
-        for cpus in ({0, 1, 2, 3}, {0, 1}):
-            with patch.object(ttrun_module.os, "sched_getaffinity", return_value=cpus):
-                keys.add(
-                    ttrun_module.compute_phase1_cache_fingerprint_full(mgd, ["h"], None, mgd_is_mapping_yaml=False)
-                )
-        assert len(keys) == 2
-
     @pytest.mark.parametrize(
         "text, binding, unbound",
         [
@@ -1081,6 +1070,11 @@ class TestDetectRankfileSyntax:
         )
         assert out[0] == "--rankfile"
         assert "rankfile:file=" not in shlex.join(out)
+
+    def test_normalize_unreadable_rankfile_is_a_usage_error(self, temp_dir):
+        missing = temp_dir / "missing_rankfile"
+        with pytest.raises(click.ClickException, match="cannot read rankfile"):
+            normalize_rankfile_mpi_args(["--rankfile", str(missing)], RankfileSyntax.RANKFILE, cwd=temp_dir)
 
 
 class TestFindGenerateRankBindingsExecutable:

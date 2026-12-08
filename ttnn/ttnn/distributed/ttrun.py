@@ -1831,11 +1831,10 @@ def compute_phase1_cache_fingerprint_full(
     if factory_system_descriptor is not None:
         h.update(b"\0fsd\0")
         h.update(factory_system_descriptor.read_bytes())
-    # The rankfile lists each rank's cores out of those Phase 1 may use, as rank_cpu_args shape them. Only this host's
-    # CPU set is known here, so a change on another host needs --force-rediscovery.
+    # The rankfile lists each rank's cores, as rank_cpu_args shape them. A change in the CPUs a host allows, such as
+    # its cgroup, needs --force-rediscovery.
     h.update(b"\0rankfile cores\0")
     h.update("\0".join(rank_cpu_args).encode())
-    h.update(b"\0" + ",".join(map(str, sorted(os.sched_getaffinity(0)))).encode())
     return h.hexdigest()
 
 
@@ -3388,7 +3387,10 @@ def normalize_rankfile_mpi_args(
 
     if detected_rankfile_path and not has_host_selection_args(normalized_args):
         # With a slot per rank, so ranks bound to their own cores need no --oversubscribe.
-        host_csv, _ = build_host_slots_from_rankfile(Path(detected_rankfile_path))
+        try:
+            host_csv, _ = build_host_slots_from_rankfile(Path(detected_rankfile_path))
+        except OSError as e:
+            raise click.ClickException(f"cannot read rankfile '{detected_rankfile_path}': {e}") from e
         if host_csv:
             normalized_args.extend(["--host", host_csv])
             logger.debug(f"{TT_RUN_PREFIX} Inferred --host {host_csv} from MPI rankfile " f"'{detected_rankfile_path}'")
@@ -3441,8 +3443,8 @@ def build_mpi_command(
     bind_to_already_specified = mpi_args_specify_bind_to(effective_mpi_args)
     rankfile_placement = mpi_args_contain_rankfile_options(effective_mpi_args)
 
-    # Open MPI 5 + PRRTE: ``--map-by rankfile:file=...`` (or auto-rewrite from ``--rankfile``) conflicts with
-    # ``--bind-to none`` ("PE mapping ... cannot be combined with binding directive other than core/hwt").
+    # With rankfile placement, skip the default --bind-to none so each rank binds to its slot's cores. When the ranks
+    # should run unbound, phase2_cpu_binding_args adds --bind-to none, which works with a rankfile on Open MPI 5.
     if not bind_to_already_specified and not rankfile_placement:
         cmd.extend(["--bind-to", "none"])
     elif not bind_to_already_specified and rankfile_placement:
@@ -4559,12 +4561,14 @@ def new_mode_flow(
 @click.option(
     "--rank-cpu-binding",
     type=click.Choice(["auto", "cores", "none"]),
-    default=None,
+    default="auto",
+    show_default=True,
     help="With --mesh-graph-descriptor, Phase 1's rankfile gives each rank an equal, contiguous share of its host's "
     "cores, at least 2, and Open MPI binds the rank to them, so ranks sharing a host do not pin their device worker "
     "threads onto the same CPUs. It cannot when a host has too few cores per rank, --mpi-args overrides the binding "
-    "(--bind-to, --oversubscribe, --map-by, ...), or TT_METAL_NUMA_BASED_AFFINITY=1. auto (default): bind when it "
-    "can, else warn and leave ranks unbound. cores: bind, else fail. none: leave ranks unbound.",
+    "(--bind-to, --oversubscribe, --map-by, ...), or TT_METAL_NUMA_BASED_AFFINITY=1. auto: bind when it can, else "
+    "warn and leave ranks unbound (--rank-binding runs: unbound as before). cores: bind, else fail. none: leave "
+    "ranks unbound.",
 )
 @click.option(
     "--rank-cpu-exclude",

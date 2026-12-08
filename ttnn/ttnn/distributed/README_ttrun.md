@@ -285,8 +285,9 @@ Phase 1 itself always runs unbound, whatever `--mpi-args` binds Phase 2 to, so i
   host, for example cores a storage client keeps busy. Takes a Linux CPU list (`1,2`, `0-3`). Naming a CPU a host
   does not have is an error, as is combining it with `--rank-cpu-binding none`.
 
-The Phase 1 cache key includes the CPUs tt-run may use on the launching host, so a run with a different CPU set there
-writes a new rankfile. If the CPUs a job may use change on another host, pass `--force-rediscovery`.
+Each host's usable cores are the ones its cgroup allows, not the CPU affinity tt-run was launched with. The Phase 1
+cache key does not include them, so if a host's cgroup changes, for example in a new Slurm job, pass
+`--force-rediscovery`.
 
 `--rank-binding` runs have no Phase 1 to give each rank its cores, so tt-run leaves their binding as it was; only
 `--rank-cpu-binding none` applies there.
