@@ -1026,8 +1026,16 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
         add_dfb(DFB_OUT0, out_dfb_total_size, out_dfb_page_size, out_data_format, OUTPUT);
     }
     // out0: compute packs the result; readers write it directly under repack.
-    bind_computes(DFB_OUT0, PRODUCER, "out0");
-    bind_readers(DFB_OUT0, CONSUMER);
+    // Tile output with both gamma and beta: compute writes the normalized block to out0, reads it back
+    // for gamma, then writes the final result to it, so compute is out0's only reader and drains it.
+    // The readers don't touch out0 then.
+    const bool compute_reads_back_out0 = !use_welford && !untilize_out && gamma.has_value() && beta.has_value();
+    if (compute_reads_back_out0) {
+        self_loop_computes(DFB_OUT0, "out0");
+    } else {
+        bind_computes(DFB_OUT0, PRODUCER, "out0");
+        bind_readers(DFB_OUT0, CONSUMER);
+    }
 
     // in - stores tilized input
     add_dfb(DFB_IN, static_cb.in_CB_size, in_single_tile_size, in_data_format);
