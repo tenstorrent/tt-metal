@@ -27,7 +27,8 @@ Every tensor is stored chip by chip: its per-chip host shards, re-wrapped as a f
 the round trip is bit-exact (bf16 TILE activations, uint32 ROW_MAJOR indices, fp8 ROW_MAJOR KV records), whatever
 the tensor's topology label says. Tensorbins refuse fp8_e4m3, so an fp8 tensor is stored as each chip's raw bytes
 (uint8, ``"stored_as": "uint8 bytes"`` in chunks.json, bit for bit) and rebuilt as fp8 on reload, which ttnn can
-do bit for bit only for tensors without fp8 subnormal or 0xFF bytes (``_fp8_from_chip_bytes`` refuses the others). Labels are ignored because a
+do bit for bit only for tensors without fp8 subnormal or 0xFF bytes (the dump refuses the others, and so does the
+reload). Labels are ignored because a
 tail made from a replicated placeholder keeps its replicated label while its chips hold different rows, and
 ``dump_tensor`` would refuse such a tensor or keep one copy of each replica group. On reload, chip ``i`` (row-major mesh coordinate) gets shard ``i`` back.
 
@@ -111,11 +112,9 @@ def _fp8_chip_bytes(shards: list, mesh_shape: tuple, mesh_device) -> list:
 FP8_HOST_UNREPRESENTABLE = frozenset([*range(0x01, 0x08), *range(0x81, 0x88), 0xFF])
 
 
-def _fp8_from_chip_bytes(chip_bytes: list) -> list:
-    """Host fp8_e4m3 shards holding ``chip_bytes``. ttnn builds an fp8 tensor on the host only from float32 values
-    (from_torch; tensorbins, from_buffer, RM copy and bitcast take no fp8 bytes), and that conversion is exact for
-    every byte but FP8_HOST_UNREPRESENTABLE. A tensor holding one of those is refused, not altered: a scaled-FP8 KV
-    record packs fp32 scales and bf16 RoPE bytes into its fp8 row, so it may hold any byte."""
+def _check_fp8_rebuildable(chip_bytes: list) -> None:
+    """Refuse fp8_e4m3 bytes the reload cannot rebuild (FP8_HOST_UNREPRESENTABLE). Run at the dump, so a sweep stops
+    in the stage that produced the tensor, and again at the reload."""
     bad = torch.zeros(256, dtype=torch.bool)
     bad[list(FP8_HOST_UNREPRESENTABLE)] = True
     for chip, b in enumerate(chip_bytes):
@@ -125,6 +124,14 @@ def _fp8_from_chip_bytes(chip_bytes: list) -> list:
                 f"chip {chip}: {n} bytes are fp8 subnormals or 0xFF, which ttnn cannot rebuild as fp8_e4m3 from the "
                 "host bit for bit (no raw-byte host constructor or uint8 -> fp8_e4m3 ROW_MAJOR byte copy yet)"
             )
+
+
+def _fp8_from_chip_bytes(chip_bytes: list) -> list:
+    """Host fp8_e4m3 shards holding ``chip_bytes``. ttnn builds an fp8 tensor on the host only from float32 values
+    (from_torch; tensorbins, from_buffer, RM copy and bitcast take no fp8 bytes), and that conversion is exact for
+    every byte but FP8_HOST_UNREPRESENTABLE. A tensor holding one of those is refused, not altered: a scaled-FP8 KV
+    record packs fp32 scales and bf16 RoPE bytes into its fp8 row, so it may hold any byte."""
+    _check_fp8_rebuildable(chip_bytes)
     return [
         ttnn.from_torch(b.view(torch.float8_e4m3fn).float(), dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT)
         for b in chip_bytes
@@ -142,6 +149,7 @@ def _dump_per_chip(path: Path, tensor: ttnn.Tensor, mesh_shape: tuple) -> dict:
         if shards[0].layout != ttnn.ROW_MAJOR_LAYOUT:
             raise ValueError(f"{path.name}: fp8_e4m3 is dumped as ROW_MAJOR bytes, got {shards[0].layout}")
         chip_bytes = _fp8_chip_bytes(shards, mesh_shape, tensor.device())
+        _check_fp8_rebuildable(chip_bytes)
         shards = [ttnn.from_torch(b, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT) for b in chip_bytes]
         entry["stored_as"] = "uint8 bytes"
     ttnn.dump_tensor(path, ttnn.from_host_shards(shards, ttnn.MeshShape(*mesh_shape)))

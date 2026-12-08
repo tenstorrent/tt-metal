@@ -136,6 +136,24 @@ def test_fp8_bytes_ttnn_cannot_rebuild_are_refused_not_altered(expect_error):
             R._fp8_from_chip_bytes([raw, bad])
 
 
+def test_fp8_bytes_ttnn_cannot_rebuild_are_refused_at_the_dump(monkeypatch, tmp_path, expect_error):
+    """The producing stage refuses them, before the next stage is built: no dump is written. (The device holds the
+    bytes; the host cannot make an fp8 tensor with them, so the read of the chips' bytes is stood in for.)"""
+    n = MESH[0] * MESH[1]
+    rec = ttnn.from_host_shards(
+        R._fp8_from_chip_bytes([torch.full((1, 1, 2, 32), 0x38, dtype=torch.uint8)] * n), ttnn.MeshShape(*MESH)
+    )
+    held = [torch.full((1, 1, 2, 32), 0x38, dtype=torch.uint8) for _ in range(n)]
+    held[5][0, 0, 1, 7] = 0x03
+    monkeypatch.setattr(R, "_fp8_chip_bytes", lambda shards, mesh_shape, mesh_device: held)
+    d = tmp_path / "b"
+    with expect_error(NotImplementedError, "chip 5: 1 bytes are fp8 subnormals or 0xFF"):
+        R.write_boundary(
+            d, CHUNKS[:1], host_mesh_tensor(_activation(9), ttnn.bfloat16, ttnn.TILE_LAYOUT), [("kv_record", rec)], MESH
+        )
+    assert not (d / R.CHUNKS_FILE).exists()
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # The driver on a fake runtime
 # ----------------------------------------------------------------------------------------------------------------
