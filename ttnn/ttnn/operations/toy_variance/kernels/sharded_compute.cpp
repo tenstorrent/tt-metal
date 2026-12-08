@@ -40,7 +40,7 @@ namespace {
 // Add `num_blocks` contiguous blocks of `num_tiles` tiles waiting in `in_dfb` into a single
 // `num_tiles` block pushed to `out_dfb`, then apply `post_op` to each output tile in DST before the
 // pack. Contributors are paired with FPU add_tiles accumulating in DST. This is the reducer from
-// ttnn/ttnn/operations/examples/tensix_all_reduce, narrowed to one DST batch because `num_tiles`
+// tt_metal/third_party/tt_ops_code_gen/examples/tensix_all_reduce, narrowed to one DST batch because `num_tiles`
 // here is Ht, which the host keeps small.
 template <uint32_t in_dfb, uint32_t out_dfb, typename PostOp>
 ALWI void combine_blocks(uint32_t num_blocks, uint32_t num_tiles, PostOp post_op) {
