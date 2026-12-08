@@ -75,9 +75,10 @@ def test_pi07_tt(mesh):
     results = {}
     tt_emb = tt.embed_prefix(inp)
     e = to_torch(tt_emb)[0, 0]
-    results["image tokens"] = pcc(e[:768], emb[0, :768])
+    Ni = tt.num_cams * cfg.tokens_per_image
+    results["image tokens"] = pcc(e[:Ni], emb[0, :Ni])
     valid = pad[0]
-    results["text+state tokens"] = pcc(e[768:][valid[768:]], emb[0, 768:][valid[768:]])
+    results["text+state tokens"] = pcc(e[Ni:][valid[Ni:]], emb[0, Ni:][valid[Ni:]])
     tt_kvs, _ = tt.prefix_forward(tt_emb, inp)
     for i in (0, 5, 16, 33):
         results[f"prefix K layer {i}"] = pcc(to_torch(tt_kvs[i][0])[..., valid, :], kvs[i][0][..., valid, :])

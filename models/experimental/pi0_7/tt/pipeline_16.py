@@ -1,0 +1,196 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""pi0.7 on 16 Blackhole Galaxy chips: the pi0.5 16-chip layout (pi0_5/tt/tt_bh_glx/pipeline_16_decode.py).
+
+    row 0 (1x8 mesh)   vision, one camera per chip -> Gemma3-4B prefix, tensor parallel over 8 chips
+    row 1 (8 x 1x1)    the 34 expert layers split over 8 chips, run as a pipeline for each Euler step
+
+Data moves over device-direct fabric sockets, never through the host:
+    K/V        prefix chip (0,c) -> denoise chip (1,c): the K and V of that stage's layers, one socket each
+    hidden     denoise stage c -> stage c+1, once per expert pass
+    velocity   last stage -> stage 0, which applies the Euler update to x_t (kept in fp32 on stage 0)
+
+One trace on the prefix mesh (vision + prefix + K/V send) and one trace per denoise chip (K/V receive + 5 steps).
+Sockets need one eager round before they can be captured, so build() runs everything eagerly once first.
+"""
+
+import ttnn
+
+from models.experimental.pi0_7.tt.ttnn_pi07 import TtPi07
+
+SPLITS = (4, 4, 5, 5, 4, 4, 4, 4)  # expert layers per denoise chip (34); the end stages also run the action heads
+_FIFO = 4096 * 4  # socket FIFO: direct-write sockets use it only for the handshake
+
+
+def _pair(src_mesh, src_coord, dst_mesh, cores):
+    """Socket pair from src_mesh[src_coord] to the 1x1 dst_mesh, one connection per (sender, receiver) core."""
+    conns = [
+        ttnn.SocketConnection(
+            ttnn.MeshCoreCoord(src_coord, ttnn.CoreCoord(*s)),
+            ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), ttnn.CoreCoord(*r)),
+        )
+        for s, r in cores
+    ]
+    mem = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, _FIFO)
+    return ttnn.create_socket_pair(src_mesh, dst_mesh, ttnn.SocketConfig(conns, mem))
+
+
+class Pi07Pipeline16:
+    def __init__(self, handles, cfg, weights, num_cams=4, splits=SPLITS):
+        assert sum(splits) == cfg.depth and len(splits) == len(handles.denoise_per_chip)
+        self.cfg, self.num_cams = cfg, num_cams
+        self.pmesh, self.dmeshes = handles.prefill_submesh, handles.denoise_per_chip
+        self.prefix = TtPi07(self.pmesh, cfg, weights, num_cams=num_cams, expert_layers=[])
+        self.bounds, lo = [], 0
+        for n in splits:
+            self.bounds.append((lo, lo + n))
+            lo += n
+        self.stages = [
+            TtPi07(m, cfg, weights, num_cams=num_cams, prefix=False, expert_layers=range(a, b))
+            for m, (a, b) in zip(self.dmeshes, self.bounds)
+        ]
+        self.dt = -1.0 / cfg.num_steps
+        self._built = False
+
+    # ------------------------------------------------------------ inputs
+    def set_inputs(self, images, tokens, token_mask, state, noise):
+        """First call uploads every input; later calls overwrite the same device buffers (the traces read them)."""
+        h = self.prefix.host_inputs(images, tokens, token_mask, state, noise)
+        x0 = h["noise"].float()
+        if not self._built:
+            self.inp = self.prefix.prepare_inputs(images, tokens, token_mask, state, noise)
+            self.sinp = [{k: TtPi07.upload(h[k], m) for k in ("suffix_mask", "suffix_rope")} for m in self.dmeshes]
+            self.x_t = ttnn.from_torch(
+                x0, ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.dmeshes[0], memory_config=ttnn.L1_MEMORY_CONFIG
+            )
+            return
+        # masks and RoPE tables are baked per prompt padding: a different token mask needs a new pipeline
+        new = self.prefix.prepare_inputs(images, tokens, token_mask, state, noise)
+        for k in ("pixels", "tokens", "state"):
+            ttnn.copy(new[k], self.inp[k])
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(x0, ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
+
+    # ------------------------------------------------------------ prefix row
+    def _prefix_and_send(self):
+        p = self.prefix
+        kvs, _ = p.prefix_forward(p.embed_prefix(self.inp), self.inp)
+        # all concats first, then the sends: a mesh-wide op issued between single-chip sends hung the mesh
+        cats = [[ttnn.concat([kvs[i][w] for i in range(a, b)], dim=0) for w in (0, 1)] for a, b in self.bounds]
+        for c in range(len(self.bounds)):
+            for w in (0, 1):
+                ttnn.experimental.send_direct_async(cats[c][w], self.kv_socks[c][w][0])
+        self._keep += [t for pair in cats for t in pair]  # [n, kv_heads, S, head_dim]; read by the sends
+
+    def _recv_kv(self):
+        for c, st in enumerate(self.stages):
+            for w in (0, 1):
+                ttnn.experimental.recv_direct_async(self.kv_recv[c][w], self.kv_socks[c][w][1])
+            S = self.prefix.prefix_len
+            for j in range(len(st.ex)):
+                for w in (0, 1):
+                    src = self.kv_recv[c][w]
+                    sl = ttnn.slice(src, (j, 0, 0, 0), (j + 1, src.shape[1], S, src.shape[3]))
+                    ttnn.copy(sl, self.kvs[c][j][w])
+                    ttnn.deallocate(sl)
+
+    # ------------------------------------------------------------ denoise row
+    def _step(self, s):
+        x = self.stages[0].velocity(ttnn.typecast(self.x_t, ttnn.bfloat16), s, self.kvs[0], self.sinp[0])
+        for c in range(1, len(self.stages)):
+            ttnn.experimental.send_direct_async(x, self.hops[c][0])
+            ttnn.experimental.recv_direct_async(self.hop_buf[c], self.hops[c][1])
+            x = self.stages[c].velocity(self.hop_buf[c], s, self.kvs[c], self.sinp[c])
+        ttnn.experimental.send_direct_async(x, self.wrap[0])
+        ttnn.experimental.recv_direct_async(self.wrap_buf, self.wrap[1])
+        v = ttnn.typecast(self.wrap_buf, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ttnn.add(self.x_t, ttnn.multiply(v, self.dt, memory_config=ttnn.L1_MEMORY_CONFIG), output_tensor=self.x_t)
+
+    def _make_sockets(self):
+        cfg, S = self.cfg, self.prefix.prefix_len
+        kv_shape = lambda n: (n, cfg.num_kv_heads, S, cfg.head_dim)  # noqa: E731
+        self.kv_socks, self.kv_recv, self.kvs = [], [], []
+        for c, (m, st) in enumerate(zip(self.dmeshes, self.stages)):
+            n = len(st.ex)
+            # sender/receiver cores on row 9, away from the compute grid's busy corner (pi0.5 does the same)
+            self.kv_socks.append([_pair(self.pmesh, ttnn.MeshCoordinate(0, c), m, [((w, 9), (w, 9))]) for w in (0, 1)])
+            spec = lambda shape: ttnn.TensorSpec(
+                shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.TensorMemoryLayout.INTERLEAVED
+            )  # noqa: E731
+            self.kv_recv.append([ttnn.allocate_tensor_on_device(spec(kv_shape(n)), m) for _ in (0, 1)])
+            self.kvs.append(
+                [tuple(ttnn.allocate_tensor_on_device(spec(kv_shape(1)), m) for _ in (0, 1)) for _ in range(n)]
+            )
+        hid = ttnn.TensorSpec(
+            (1, 1, 64, cfg.expert_width),
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+            ttnn.TensorMemoryLayout.INTERLEAVED,
+            None,
+            ttnn.BufferType.L1,
+        )
+        cores = [((0, 0), (0, 1)), ((1, 0), (1, 1))]
+        self.hops, self.hop_buf = [None], [None]
+        for c in range(1, len(self.stages)):
+            self.hops.append(_pair(self.dmeshes[c - 1], ttnn.MeshCoordinate(0, 0), self.dmeshes[c], cores))
+            self.hop_buf.append(ttnn.allocate_tensor_on_device(hid, self.dmeshes[c]))
+        vel = ttnn.TensorSpec(
+            (1, 1, 64, cfg.action_dim),
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+            ttnn.TensorMemoryLayout.INTERLEAVED,
+            None,
+            ttnn.BufferType.L1,
+        )
+        self.wrap = _pair(self.dmeshes[-1], ttnn.MeshCoordinate(0, 0), self.dmeshes[0], cores)
+        self.wrap_buf = ttnn.allocate_tensor_on_device(vel, self.dmeshes[0])
+
+    def _sync(self):
+        ttnn.synchronize_device(self.pmesh)
+        for m in self.dmeshes:
+            ttnn.synchronize_device(m)
+
+    # ------------------------------------------------------------ build / run
+    def run_eager(self):
+        self._keep = []
+        self._prefix_and_send()
+        self._recv_kv()
+        for s in range(self.cfg.num_steps):
+            self._step(s)
+        self._sync()
+        self._keep = []
+        return self.actions()
+
+    def build(self):
+        """Sockets, one eager pass (compiles every kernel, warms the sockets), then capture the traces."""
+        self._make_sockets()
+        eager = self.run_eager()
+        self._keep = []
+        self.ptrace = ttnn.begin_trace_capture(self.pmesh, cq_id=0)
+        self._prefix_and_send()
+        ttnn.end_trace_capture(self.pmesh, self.ptrace, cq_id=0)
+        self.dtraces = [ttnn.begin_trace_capture(m, cq_id=0) for m in self.dmeshes]
+        self._recv_kv()
+        for s in range(self.cfg.num_steps):
+            self._step(s)
+        for m, t in zip(self.dmeshes, self.dtraces):
+            ttnn.end_trace_capture(m, t, cq_id=0)
+        self._built = True
+        return eager
+
+    def replay(self):
+        """One inference from the current inputs. x_t is updated in place, so set_inputs() must reseed it first."""
+        ttnn.execute_trace(self.pmesh, self.ptrace, cq_id=0, blocking=False)
+        for m, t in zip(self.dmeshes, self.dtraces):
+            ttnn.execute_trace(m, t, cq_id=0, blocking=False)
+        ttnn.synchronize_device(self.dmeshes[0])  # the velocity wrap lands on stage 0, so this gates the whole chain
+
+    def actions(self):
+        return ttnn.to_torch(self.x_t)[0, 0, : self.cfg.action_horizon].float()
+
+    def close(self):
+        if self._built:
+            ttnn.release_trace(self.pmesh, self.ptrace)
+            for m, t in zip(self.dmeshes, self.dtraces):
+                ttnn.release_trace(m, t)
+            self._built = False

@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""pi0.7 16-chip socket pipeline (rows 0-1 of a BH Galaxy) vs the PyTorch reference: eager and traced actions PCC,
+traced latency, and a second inference with new noise through the same traces.
+
+    HF_MODEL=/path/to/gemma-3-4b-it pytest -s models/experimental/pi0_7/tests/pcc/test_pcc_pi07_pipeline16.py
+
+The chips are picked like pi0.5's 16-chip pipeline (cached in ~/.cache/tt-metal/pi05/decode16_visible_devices.json);
+do not set TT_VISIBLE_DEVICES.
+"""
+import os
+import statistics
+import time
+
+import torch
+import ttnn
+
+from models.experimental.pi0_5.tt.tt_bh_glx.mesh_setup import open_decode_16_mesh
+from models.experimental.pi0_7.reference.inputs import example_inputs
+from models.experimental.pi0_7.reference.torch_pi07 import (
+    Pi07Config,
+    Pi07Reference,
+    init_pi07_heads,
+    load_gemma3_weights,
+)
+from models.experimental.pi0_7.tt.pipeline_16 import Pi07Pipeline16
+
+CKPT = os.environ.get("HF_MODEL", "/home/user/hf_models/gemma-3-4b-it")
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    a, b = a - a.mean(), b - b.mean()
+    return float(a @ b / (a.norm() * b.norm()))
+
+
+def test_pi07_pipeline16():
+    cfg = Pi07Config()
+    weights = {**load_gemma3_weights(CKPT), **init_pi07_heads(cfg)}
+    ref = Pi07Reference(cfg, weights)
+    images, tokens, mask, state, noise = example_inputs(cfg, CKPT)
+    noise2 = torch.randn(noise.shape, generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        want = ref.sample_actions(images, tokens, mask, state, noise)[0]
+        want2 = ref.sample_actions(images, tokens, mask, state, noise2)[0]
+
+    with open_decode_16_mesh(l1_small_size=24576, trace_region_size=400_000_000) as h:
+        t0 = time.time()
+        pipe = Pi07Pipeline16(h, cfg, weights)
+        print(f"\npipeline init {time.time() - t0:.0f}s, stages {pipe.bounds}")
+        pipe.set_inputs(images, tokens, mask, state, noise)
+        eager = pipe.build()
+        res = {"eager actions": pcc(eager, want)}
+
+        ts = []
+        for _ in range(20):
+            pipe.set_inputs(images, tokens, mask, state, noise)
+            for m in [pipe.pmesh, *pipe.dmeshes]:
+                ttnn.synchronize_device(m)
+            t = time.perf_counter()
+            pipe.replay()
+            ts.append((time.perf_counter() - t) * 1000)
+        res["traced actions"] = pcc(pipe.actions(), want)
+        pipe.set_inputs(images, tokens, mask, state, noise2)
+        pipe.replay()
+        res["traced actions, new noise"] = pcc(pipe.actions(), want2)
+        for k, v in res.items():
+            print(f"  {k:28s} PCC {v:.5f}")
+        print(f"  traced e2e {statistics.median(ts):.1f} ms (median of 20; min {min(ts):.1f})")
+        pipe.close()
+    assert min(res.values()) > 0.95, res

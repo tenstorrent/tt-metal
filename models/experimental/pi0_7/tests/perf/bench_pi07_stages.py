@@ -46,9 +46,9 @@ def main():
     emb = tt.embed_prefix(inp)
     kvs, _ = tt.prefix_forward(emb, inp)
     rows = {
-        "vision tower (3 cams)": lambda: tt.tower.forward(inp["pixels"]),
+        "vision tower (4 cams)": lambda: tt.tower.forward(inp["pixels"]),
         "vision + embed prefix": lambda: tt.embed_prefix(inp),
-        "prefix (34 layers, 832 tok)": lambda: tt.prefix_forward(emb, inp),
+        f"prefix (34 layers, {tt.prefix_len} tok)": lambda: tt.prefix_forward(emb, inp),
         "one denoise step": lambda: tt.velocity(inp["noise"], 0, kvs, inp),
         "full forward": lambda: tt.forward(inp),
     }

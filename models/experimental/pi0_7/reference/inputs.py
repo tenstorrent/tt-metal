@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic example inputs for the pi0.7 minimal variant (3 cameras, fixed-length prompt)."""
+"""Deterministic example inputs for the pi0.7 minimal variant (4 cameras, fixed-length prompt)."""
 import torch
 
 from models.experimental.pi0_7.reference.torch_pi07 import Pi07Config
@@ -9,7 +9,7 @@ PROMPT = "Task: pick up the red cup and put it on the plate. Subtask: reach for 
 MAX_TEXT_TOKENS = 63  # 3*256 image + 63 text + 1 state = 832 = 26 tiles
 
 
-def example_inputs(cfg: Pi07Config, tokenizer_path, num_cams=3, batch=1, seed=0):
+def example_inputs(cfg: Pi07Config, tokenizer_path, num_cams=4, batch=1, seed=0):
     from transformers import AutoTokenizer
 
     g = torch.Generator().manual_seed(seed)

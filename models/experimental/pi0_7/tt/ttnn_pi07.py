@@ -10,7 +10,7 @@
 
 Everything after the host input prep is device-only, so the whole forward can be captured in one trace.
 
-On a 1xN mesh (N = 2 or 4, so each chip owns whole KV heads):
+On a 1xN mesh (N = 2, 4 or 8; at N = 8 each pair of chips shares one KV head):
     vision   data parallel, one camera per chip, image tokens all-gathered
     prefix   tensor parallel: QKV/gate/up column-sharded, o/down row-sharded + all-reduce (reduce-scatter + all-gather)
     K/V      all-gathered over heads once after each prefix layer
@@ -28,6 +28,7 @@ from models.experimental.pi0_7.reference.torch_pi07 import (
     Pi07Reference,
     make_att_2d,
     rope_cos_sin,
+    window_mask,
 )
 
 SUFFIX_ROWS = 64  # 50 action tokens padded to two tiles
@@ -45,14 +46,25 @@ def _ccl_kwargs():
 
 
 class TtPi07:
-    def __init__(self, device, cfg: Pi07Config, weights, num_cams=3, text_len=63, w_dtype=ttnn.bfloat8_b):
+    def __init__(
+        self,
+        device,
+        cfg: Pi07Config,
+        weights,
+        num_cams=4,
+        text_len=63,
+        w_dtype=ttnn.bfloat8_b,
+        prefix=True,
+        expert_layers=None,
+    ):
+        """prefix=False builds no vision/backbone weights; expert_layers (default all, [] for none) picks the expert
+        layers this instance owns, so a pipeline stage can hold a slice of the expert (see tt/pipeline_16.py)."""
         self.device, self.cfg, self.num_cams, self.text_len = device, cfg, num_cams, text_len
         self.tp = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
-        assert cfg.num_kv_heads % self.tp == 0, "each chip must own whole KV heads"
+        assert cfg.num_kv_heads % self.tp == 0 or self.tp % cfg.num_kv_heads == 0, self.tp
         assert self.tp == 1 or num_cams <= self.tp, "vision runs one camera per chip"
         self.prefix_len = num_cams * cfg.tokens_per_image + text_len + 1
         assert self.prefix_len % 32 == 0, self.prefix_len
-        assert self.prefix_len + cfg.action_horizon <= cfg.sliding_window, "local/global masks assumed equal"
         self.w_dtype = w_dtype
         self._pc_cache = {}
         # Gemma3's residual carries outliers up to ~3e5; PI07_RESID=fp32 keeps the prefix residual stream in fp32
@@ -65,18 +77,29 @@ class TtPi07:
         self.ref = Pi07Reference(cfg, weights)  # host helpers: masks, ropes, time condition
         w = self.ref.w
 
-        self._init_vision(w)
-        self.embed = ttnn.from_torch(
-            w["lm.embed_tokens.weight"].to(torch.bfloat16), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
-        )
-        self.state_w, self.state_b = self._lin(w["state_proj.weight"], ttnn.bfloat16), self._vec(w["state_proj.bias"])
-        self.lm = [self._layer(w, f"lm.layers.{i}.", ada=False) for i in range(cfg.depth)]
-        self.ex = [self._layer(w, f"expert.layers.{i}.", ada=True) for i in range(cfg.depth)]
-        self.act_in_w = self._lin(w["action_in_proj.weight"], ttnn.bfloat16)
-        self.act_in_b = self._vec(w["action_in_proj.bias"])
-        self.act_out_w = self._lin(w["action_out_proj.weight"], ttnn.bfloat16)
-        self.act_out_b = self._vec(w["action_out_proj.bias"])
-        self._init_modulations(w)
+        if prefix:
+            self._init_vision(w)
+            self.embed = ttnn.from_torch(
+                w["lm.embed_tokens.weight"].to(torch.bfloat16),
+                ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+            )
+            self.state_w = self._lin(w["state_proj.weight"], ttnn.bfloat16)
+            self.state_b = self._vec(w["state_proj.bias"])
+            self.lm = [self._layer(w, f"lm.layers.{i}.", ada=False) for i in range(cfg.depth)]
+        self.ex_layers = list(range(cfg.depth) if expert_layers is None else expert_layers)
+        self.ex = [self._layer(w, f"expert.layers.{i}.", ada=True) for i in self.ex_layers]
+        self.has_act_in = 0 in self.ex_layers
+        self.has_act_out = cfg.depth - 1 in self.ex_layers
+        if self.has_act_in:
+            self.act_in_w = self._lin(w["action_in_proj.weight"], ttnn.bfloat16)
+            self.act_in_b = self._vec(w["action_in_proj.bias"])
+        if self.has_act_out:
+            self.act_out_w = self._lin(w["action_out_proj.weight"], ttnn.bfloat16)
+            self.act_out_b = self._vec(w["action_out_proj.bias"])
+        if self.ex:
+            self._init_modulations(w)
 
     # ------------------------------------------------------------ weight upload
     def _lin(self, wt, dtype=None, shard_dim=None):
@@ -93,9 +116,12 @@ class TtPi07:
         a = p + "self_attn."
         tp = 1 if ada else self.tp  # backbone is tensor parallel, expert replicated
         col, row = (-1, -2) if tp > 1 else (None, None)
-        # fused QKV laid out per chip: [q heads of chip c | k head(s) of chip c | v head(s) of chip c]
-        q, k, v = (w[a + n + "_proj.weight"].chunk(tp, 0) for n in ("q", "k", "v"))
-        qkv = torch.cat([torch.cat([q[c], k[c], v[c]], 0) for c in range(tp)], 0)
+        # fused QKV laid out per chip: [q heads of chip c | k head(s) of chip c | v head(s) of chip c];
+        # with more chips than KV heads, chips 2j and 2j+1 both compute KV head j
+        q = w[a + "q_proj.weight"].chunk(tp, 0)
+        k, v = (w[a + n + "_proj.weight"].chunk(min(tp, self.cfg.num_kv_heads), 0) for n in ("k", "v"))
+        rep = max(1, tp // self.cfg.num_kv_heads)
+        qkv = torch.cat([torch.cat([q[c], k[c // rep], v[c // rep]], 0) for c in range(tp)], 0)
         L = {
             "tp": tp,
             "qkv": self._lin(qkv, shard_dim=col),
@@ -162,7 +188,7 @@ class TtPi07:
         for s in range(cfg.num_steps):
             cond = self.ref.time_cond(torch.tensor([1.0 - s / cfg.num_steps]))
             per_layer = []
-            for i in range(cfg.depth):
+            for i in self.ex_layers:
                 p = f"expert.layers.{i}."
                 m = {}
                 for n in ("input_layernorm", "pre_feedforward_layernorm"):
@@ -178,52 +204,70 @@ class TtPi07:
             self.final_mods.append((self._vec(1 + sc), self._vec(sh)))
 
     # ------------------------------------------------------------ host input prep
-    def prepare_inputs(self, images, tokens, token_mask, state, noise):
-        """Host tensors -> dict of device tensors. Masks and RoPE tables depend on the prompt padding."""
-        cfg, dev = self.cfg, self.device
+    def host_inputs(self, images, tokens, token_mask, state, noise):
+        """Torch tensors for every model input. Masks (additive, (local, global) pairs: the prefix is longer than
+        Gemma3's 1024 sliding window, so local layers see less) and RoPE tables depend on the prompt padding."""
+        cfg = self.cfg
         assert tokens.shape == (1, self.text_len), tokens.shape
         B = 1
         Ni = self.num_cams * cfg.tokens_per_image
         pad = torch.cat([torch.ones(B, Ni, dtype=torch.bool), token_mask.bool(), torch.ones(B, 1, dtype=torch.bool)], 1)
         ar = torch.cat([torch.zeros(B, Ni, dtype=torch.bool), torch.ones(B, self.text_len + 1, dtype=torch.bool)], 1)
         pre_pos = torch.cumsum(pad.long(), 1) - 1
-        pre_mask = make_att_2d(pad, ar)
+        att = make_att_2d(pad, ar)
+        pre_masks = (att & window_mask(pre_pos, pre_pos, cfg.sliding_window), att)
 
-        (sfx_mask, _), sfx_pos = self.ref.suffix_masks(pad)
+        sfx_masks, sfx_pos = self.ref.suffix_masks(pad)
         H = cfg.action_horizon
         S = SUFFIX_ROWS
-        # pad suffix rows/keys to 64: pad action rows copy row 0's visibility; pad action keys are hidden
-        full = torch.zeros(B, S, self.prefix_len + S, dtype=torch.bool)
-        full[:, :H, : self.prefix_len + H] = sfx_mask
-        full[:, H:] = full[:, :1]
+
+        def suffix(m):  # pad rows/keys to 64: pad action rows copy row 0's visibility; pad action keys are hidden
+            full = torch.zeros(B, S, self.prefix_len + S, dtype=torch.bool)
+            full[:, :H, : self.prefix_len + H] = m
+            full[:, H:] = full[:, :1]
+            return full.repeat(1, cfg.num_heads // cfg.num_kv_heads, 1)  # rows per stacked head
+
         sfx_pos = torch.cat([sfx_pos, sfx_pos[:, -1:] + 1 + torch.arange(S - H)[None]], 1)
 
         def additive(m):
-            return ttnn.from_torch(
-                torch.where(m, 0.0, NEG)[:, None].to(torch.bfloat16), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev
-            )
+            return torch.where(m, 0.0, NEG)[:, None].to(torch.bfloat16)
 
         def ropes(pos):
-            out = []
-            for base, scale in ((cfg.rope_local_base, 1.0), (cfg.rope_global_base, cfg.rope_global_scale)):
-                c, s = rope_cos_sin(pos, cfg.head_dim, base, scale)
-                out.append(
-                    tuple(ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev) for t in (c, s))
-                )
-            return out
+            return [
+                rope_cos_sin(pos, cfg.head_dim, base, scale)
+                for base, scale in ((cfg.rope_local_base, 1.0), (cfg.rope_global_base, cfg.rope_global_scale))
+            ]
 
         x0 = torch.zeros(B, 1, S, cfg.action_dim)
         x0[:, 0, :H] = noise
         return {
-            "pixels": self._pixels(images[0].float()),
-            "tokens": ttnn.from_torch(tokens.to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev),
-            "state": ttnn.from_torch(state.float()[:, None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
-            "noise": ttnn.from_torch(x0, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
-            "prefix_mask": additive(pre_mask),
-            "suffix_mask": additive(full.repeat(1, cfg.num_heads // cfg.num_kv_heads, 1)),  # rows per stacked head
+            "pixels": images[0].float(),
+            "tokens": tokens,
+            "state": state.float()[:, None, None],
+            "noise": x0,
+            "prefix_mask": [additive(m) for m in pre_masks],
+            "suffix_mask": [additive(suffix(m)) for m in sfx_masks],
             "prefix_rope": ropes(pre_pos),
             "suffix_rope": ropes(sfx_pos),
         }
+
+    @staticmethod
+    def upload(t, dev):
+        """torch -> device (tile layout bf16), recursing through lists/tuples"""
+        if isinstance(t, (list, tuple)):
+            return type(t)(TtPi07.upload(x, dev) for x in t)
+        return ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+
+    def prepare_inputs(self, images, tokens, token_mask, state, noise):
+        """Host tensors -> dict of device tensors."""
+        h = self.host_inputs(images, tokens, token_mask, state, noise)
+        dev = self.device
+        out = {k: self.upload(v, dev) for k, v in h.items() if k not in ("pixels", "tokens")}
+        out["pixels"] = self._pixels(h["pixels"])
+        out["tokens"] = ttnn.from_torch(
+            h["tokens"].to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
+        )
+        return out
 
     def _pixels(self, px):
         if self.tp == 1:
@@ -296,7 +340,15 @@ class TtPi07:
 
     def embed_images(self, pixels):
         cfg = self.cfg
-        feats = self.tower.forward(pixels)  # [N, 1024, 1152]
+        n = pixels.shape[0]
+        if n > 3:  # the SigLIP tower's circular buffers clash with L1 at batch 4: run it in batches of 2
+            parts = [
+                self.tower.forward(ttnn.slice(pixels, (i, 0, 0, 0), (i + 2, *list(pixels.shape)[1:])))
+                for i in range(0, n, 2)
+            ]
+            feats = ttnn.concat(parts, dim=0)
+        else:
+            feats = self.tower.forward(pixels)  # [N, 1024, 1152]
         n, p, c = feats.shape
         feats = ttnn.reshape(feats, (1, 1, n * p, c))
         pooled = ttnn.matmul(self.pool, feats, compute_kernel_config=self.norm_cfg)
@@ -308,7 +360,7 @@ class TtPi07:
 
     def embed_prefix(self, inp):
         cfg = self.cfg
-        img = self.embed_images(inp["pixels"])  # [1,1,768,2560]
+        img = self.embed_images(inp["pixels"])  # [1,1,256*cams,2560]
         txt = ttnn.embedding(inp["tokens"], self.embed, layout=ttnn.ROW_MAJOR_LAYOUT)  # [1,T,2560]
         txt = ttnn.multiply(txt, math.sqrt(cfg.width))
         st = self._linear(inp["state"], self.state_w, self.state_b)  # [1,1,1,2560]
@@ -324,7 +376,7 @@ class TtPi07:
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
             num_heads=cfg.num_heads // L["tp"],
-            num_kv_heads=cfg.num_kv_heads // L["tp"],
+            num_kv_heads=max(1, cfg.num_kv_heads // L["tp"]),
             transpose_k_heads=False,
             memory_config=mc,
         )
@@ -377,7 +429,7 @@ class TtPi07:
     def backbone_layer(self, x, i, inp):
         L, rd = self.lm[i], self.resid_dtype
         rope = inp["prefix_rope"][self.cfg.is_global(i)]
-        a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"])
+        a, kv = self._attention(self._norm(x, L["in_norm"]), L, rope, inp["prefix_mask"][self.cfg.is_global(i)])
         x = ttnn.add(x, self._norm(a, L["post_attn"]), dtype=rd)
         m = self._mlp(self._norm(x, L["pre_ffw"]), L)
         return ttnn.add(x, self._norm(m, L["post_ffw"]), dtype=rd), kv
@@ -389,23 +441,37 @@ class TtPi07:
         for i in range(self.cfg.depth):
             x, kv = self.backbone_layer(x, i, inp)
             if self.tp > 1:  # the replicated expert needs every KV head
-                kv = tuple(ttnn.all_gather(t, 1, **_ccl_kwargs()) for t in kv)
+                kv = tuple(self._dedup_heads(ttnn.all_gather(t, 1, **_ccl_kwargs())) for t in kv)
             kvs.append(kv)
         return kvs, x
 
+    def _dedup_heads(self, t):
+        """[1, tp, S, d] gathered with each KV head on 2 chips -> [1, kv_heads, S, d] (keep heads 0, 2, 4, ...)"""
+        nkv = self.cfg.num_kv_heads
+        if self.tp <= nkv:
+            return t
+        _, h, S, d = t.shape
+        t = ttnn.reshape(t, (1, nkv, (h // nkv) * S, d))
+        return ttnn.slice(t, (0, 0, 0, 0), (1, nkv, S, d))
+
     def velocity(self, x_t, step, kvs, inp):
+        """Expert layers this instance owns. kvs[j] is the prefix K/V of self.ex_layers[j]. Starts from x_t when it owns
+        layer 0 (else from the previous stage's hidden state) and ends with the action head when it owns the last."""
         cfg = self.cfg
-        x = self._linear(x_t, self.act_in_w, self.act_in_b)
-        for i, L in enumerate(self.ex):
-            m = self.mods[step][i]
+        x = self._linear(x_t, self.act_in_w, self.act_in_b) if self.has_act_in else x_t
+        for j, (i, L) in enumerate(zip(self.ex_layers, self.ex)):
+            m = self.mods[step][j]
             rope = inp["suffix_rope"][cfg.is_global(i)]
             sc, sh, g = m["input_layernorm"]
-            a, _ = self._attention(self._norm(x, sc, sh), L, rope, inp["suffix_mask"], kv_prefix=kvs[i])
+            mask = inp["suffix_mask"][cfg.is_global(i)]
+            a, _ = self._attention(self._norm(x, sc, sh), L, rope, mask, kv_prefix=kvs[j])
             L1 = ttnn.L1_MEMORY_CONFIG
             x = ttnn.add(x, ttnn.multiply(self._norm(a, L["post_attn"]), g, memory_config=L1), memory_config=L1)
             sc, sh, g = m["pre_feedforward_layernorm"]
             f = self._mlp(self._norm(x, sc, sh), L)
             x = ttnn.add(x, ttnn.multiply(self._norm(f, L["post_ffw"]), g, memory_config=L1), memory_config=L1)
+        if not self.has_act_out:
+            return x
         sc, sh = self.final_mods[step]
         return self._linear(self._norm(x, sc, sh), self.act_out_w, self.act_out_b)
 

@@ -33,16 +33,20 @@ images are out of scope; their outputs (subtask text, subgoal images) are treate
 
 ### Where things stand
 
-| | 1 chip (P150) | 1×4 mesh on the Galaxy |
-|---|---|---|
-| Vision, 3 cameras | 44.0 ms | 16.5 ms |
-| Prefix, 832 tokens | 75.6 ms | 49.9 ms |
-| Denoise, 5 steps | 5 × 12.9 ms | 5 × 13.1 ms |
-| **Full forward, traced** | **185.4 ms** | **131.7 ms** |
-| Actions PCC vs reference | 0.9994 | 0.9994 |
+4 cameras (π0.7 has 4; the first numbers below used 3, carried over from π0.5), 63 text tokens + state = 1,088 prefix tokens:
 
-Paper: 38 ms minimal / 127 ms worst case on one H100. Open items: MEM history frames, subgoal images, a deeper multi-chip
-pipeline (sockets, as in π0.5), real weights.
+| | 1 chip (P150) | 1×8 mesh (row 0) | **16 chips, socket pipeline** |
+|---|---|---|---|
+| Vision, 4 cameras | — | 16.7 ms | same as 1×8 |
+| Prefix, 1,088 tokens | — | 62.1 ms | same as 1×8 |
+| Denoise, 5 steps | — | 5 × 13.5 ms | 5 × ~13.5 ms over 8 chips |
+| **Full forward, traced** | **228.2 ms** | **145.8 ms** | **146.1 ms** |
+| Actions PCC vs reference | 0.99954 | 0.99954 | 0.99921 |
+
+Earlier 3-camera (832-token) numbers: 1 chip 185.4 ms, 1×4 mesh 131.7 ms, PCC 0.9994.
+
+Paper: 38 ms minimal / 127 ms worst case on one H100. Open items: MEM history frames, subgoal images, real weights, and
+making the 16-chip layout pay off in latency (see the 16-chip entry in the log).
 
 ## 2. Sources
 
@@ -69,7 +73,9 @@ pipeline (sockets, as in π0.5), real weights.
 | Time conditioning | sinusoidal (4e-3..4.0) → Linear → SiLU → Linear → SiLU, one condition per sample | π0.5 |
 | Prefix mask | image tokens bidirectional; text and state causal; actions see the whole valid prefix and each other | paper (block-causal) |
 | State | one token, `Linear(32 → 2560)`, placed after the text | paper ("linear projection") |
-| Prompt | fixed 63 text tokens (so 3×256 + 63 + 1 = 832 = 26 tiles), right-padded | ours |
+| Cameras | 4 (was 3 until the 16-chip entry; 3 was carried over from π0.5) | paper |
+| Prompt | fixed 63 text tokens (so 4×256 + 63 + 1 = 1,088 = 34 tiles), right-padded | ours |
+| Sliding window with a bidirectional image block | local layers see keys with \|pos_q − pos_k\| < 1024 (symmetric); global layers see the whole mask. Binds from 4 cameras on (1,088 + 50 > 1024) | ours; HF's Gemma3 window is causal-only, π0.7's mask is not public |
 | Sampling | 5 Euler steps, t = 1 → 0 | paper (5 steps), π0.5 |
 | Unreleased weights | expert, state projection, action/time heads and adaRMS dense layers are seeded random (`init_pi07_heads`, seed 0) | ours |
 
@@ -404,3 +410,44 @@ Tried on the prefix and dropped (1×4 mesh):
 | baseline | 49.9 ms | 131.7 ms | V33 0.703, actions 0.99941 |
 | fused GeGLU (per-chip `[up_c | gate_c]`) | — | 132.0 ms | V33 **0.665**, actions 0.99920: geglu's GELU is approximate |
 | activations in L1 (K/V kept in DRAM) | 54.9 ms | 136.7 ms | — |
+
+### 2026-12-08: 4 cameras, TP=8, and the 16-chip socket pipeline
+
+**4 cameras.** π0.7 uses 4 camera views; we had 3 from π0.5. With 4, the prefix is 1,088 tokens, and prefix + 50 actions
+passes Gemma3's 1,024-token sliding window, so local and global layers now get different masks (the reference already
+built both; the TT model had asserted they were equal). Masks and RoPE tables are now built on the host as
+`(local, global)` pairs (`TtPi07.host_inputs`). On one chip the SigLIP tower at batch 4 hits its known circular-buffer
+clash, so it runs as 2 + 2 there.
+
+**TP=8 prefix.** Gemma3-4B has 4 KV heads, so at 8 chips each pair of chips computes the same KV head
+(chip c: Q head c, KV head c // 2). The per-layer K/V all-gather then holds every head twice; `_dedup_heads` keeps one copy
+of each with a reshape + slice.
+
+**16-chip layout** (`tt/pipeline_16.py`, test `tests/pcc/test_pcc_pi07_pipeline16.py`), same chips and mesh setup as π0.5's
+16-chip pipeline (`open_decode_16_mesh`, FABRIC_2D, rows 0-1):
+
+```
+row 0 (1x8):  vision, one camera per chip -> prefix, TP=8 -> concat each stage's K and V -> socket send (0,c) -> (1,c)
+row 1 (8x1x1): expert layers 4,4,5,5,4,4,4,4 per chip; hidden state socket c -> c+1; velocity socket 7 -> 0; Euler on chip 0
+```
+
+One trace on row 0 and one per row-1 chip (K/V receive + 5 steps); sockets get one eager round before capture.
+
+| | Result |
+|---|---|
+| Actions PCC, eager / traced / traced with new noise | 0.99921 / 0.99921 / 0.99934 |
+| Traced end to end | **146.1 ms** (1×8 mesh with a replicated expert: 145.8 ms) |
+| K/V hand-off | bit-exact (max error 0) on all 8 chips |
+
+**Bug: mesh hang after the K/V sends.** Issuing `concat` (a mesh-wide op) between the single-chip `send_direct_async`s on
+the 1×8 mesh hung the mesh. Every K/V tensor still arrived bit-exact, but the prefix mesh never went idle (device timeout,
+then a `tt-smi -glx_reset`). Socket-only repros (DRAM sources, 2 sockets per chip, CCLs before/after socket creation, no
+sync between CCLs and sends) all passed. **Fix:** build all 16 concats first, then issue the sends. A killed hung run
+leaves the Galaxy's ethernet cores down (`Timed out while waiting for active ethernet core`), so reset before the next
+run. `TT_METAL_OPERATION_TIMEOUT_SECONDS=60` turns a hang into an exception instead of a stuck process.
+
+**Why 16 chips are not faster yet.** Each Euler step still runs all 34 expert layers in sequence: splitting them over
+8 chips adds 8 socket hops and removes nothing, because a step is bound by ~900 small ops (≈ 13.5 ms) rather than by
+weight bandwidth. The layout pays off for throughput, with several inferences in flight (row 0 starts the next prefix
+while row 1 denoises), or after the expert's per-op cost comes down (π0.5 got there with L1-resident weights and fused
+decode kernels on each stage chip). The prefix (62 ms of 146) is the bigger latency target.
