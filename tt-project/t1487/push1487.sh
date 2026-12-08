@@ -28,10 +28,12 @@ fi
 bash $D/gh1487.sh || exit 75
 if [ "$N" = 2 ]; then
   git fetch -q origin ltx-rt || exit 75
-  git log origin/ltx-rt -200 --format=%s | grep -qFx "$(git log -1 --format=%s 15bb9b9ec9601964cb74102a7e5b4be672dc876e)" \
+  # no grep -q here: it ends at the first match, git log then dies of SIGPIPE and pipefail calls that a miss (run 5601)
+  git log origin/ltx-rt -200 --format=%s | grep -Fx "$(git log -1 --format=%s 15bb9b9ec9601964cb74102a7e5b4be672dc876e)" >/dev/null \
     || { echo "the first commit is not on origin/ltx-rt yet: no push of the second"; exit 4; }
 fi
-[ -e "$TTP_RUN_DIR/ponytail.json" ] || cp $D/ponytail-${REVIEWED:0:12}.json "$TTP_RUN_DIR/ponytail.json" || exit 6
+# always this head's verdict: one run may start both pushes, and push 1's file must not stand for push 2 (run 5601)
+grep -q "${REVIEWED:0:12}" "$TTP_RUN_DIR/ponytail.json" 2>/dev/null || cp $D/ponytail-${REVIEWED:0:12}.json "$TTP_RUN_DIR/ponytail.json" || exit 6
 out=$($TTP push --detach 2>&1); rc=$?
 echo "$out" | tail -12
 m=$(echo "$out" | sed -n 's/^marker: //p' | tail -1)
