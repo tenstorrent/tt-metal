@@ -114,3 +114,21 @@ stand as its device test>.
 Flash is handed over dense: the author's sparse setting and our Sol attention both miss the picture lines on the
 stream request (task 1474's rows).
 [Authored by AI]
+
+## State at 23:06 PST 12-07 (light wake, run 5501): the wait is over, the checks FAILED
+
+- Parked checks run 5489 on ddc859a8060c: `checks.rc` = 1. `h3-host-tests.sh` failed; two tests are new on this head
+  (failed again on the rerun, pass on base 9ef37adb150f), blocking:
+  `models/tt_dit/tests/unit/test_minimax_h3_adaln_precompute.py::test_pipeline_allocates_once_and_writes_only_a_new_schedule`
+  and `::test_pipeline_routes_a_slot_subset_onto_the_full_roles`.
+  First error line: `AttributeError: 'types.SimpleNamespace' object has no attribute '_timestep_rows'. Did you mean:
+  '_timestep_inputs'?` at `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py:3946`.
+  Full output: `tt-project/state/runs/5489/checks.log`, tail in `checks.out`.
+- Device test (task 1484, blx04 job 992): verdict `not ended in 565 s` (cut while compiling, no failure line): by the
+  22:36 PST rule it does not hold the push.
+- Nothing pushed. No device job of mine.
+- Next (standard tier): read the base pipeline around :3946 on ddc859a8060c and the two tests' stubs; decide whether
+  the head's `_timestep_rows` hook (finding 1 of review 1455 asked to delete it) breaks the stub tests, i.e. a
+  substantive failure. If so: hand off `failed`, `review_failure` substantive, `metrics.reviewed_head`
+  ddc859a8060ce242068819d82414155ab47a401f, one fix follow-up (either the hook goes, or the two stub tests get the
+  attribute through a real method; the fix must rerun `ttp checks --target origin/ltx-rt`). No push while the checks fail.
