@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -249,6 +251,12 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         .dst_full_sync_en = false,
         .unpack_to_dest_mode = {unpack_modes.begin(), unpack_modes.end()},
     };
+
+    // Experiments only: MOE_EXPK_GLU="<degree><newton steps>" (e.g. "31") picks the activation's 2^f polynomial degree
+    // and Newton steps (routed_expert_glu.hpp); read once per program build, so set it before the first call.
+    if (const char* glu = std::getenv("MOE_EXPK_GLU"); glu != nullptr && std::strlen(glu) == 2) {
+        compute.defines = {{"GLU_EXP_DEG", std::string(1, glu[0])}, {"GLU_NEWTON", std::string(1, glu[1])}};
+    }
 
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
