@@ -268,8 +268,9 @@ Push/wait balance: reader pushes `block_width_tiles` per block = compute waits `
 
 - Second regime **R-shard**: input and output carry the same tile-aligned L1 shard spec and need no
   padding, so each core's shard *is* its block: zero-copy CBs over both shards, compute tilizes in
-  place, no NoC. Dataflow kernel `g6_tilize_with_zero_padding_local_shard.cpp` only announces /
-  retires the resident pages. Every other call form runs R-grid (TensorAccessor on both sides covers
+  place, no NoC. Perf 1: the program is the compute kernel alone (`wait_input` = 0: the input shard is
+  resident; the output CB is the whole shard; TRISC firmware's tensix_sync drains the packer before the
+  core reports done) — the former announce/retire dataflow kernel is deleted. Every other call form runs R-grid (TensorAccessor on both sides covers
   L1 / sharded sources and destinations).
 - Engine formats per call (`engine_formats`): raw UInt16/UInt32 views for a kept dtype (bit-exact);
   real formats + the stock-matched DEST mode for `output_dtype` conversions.

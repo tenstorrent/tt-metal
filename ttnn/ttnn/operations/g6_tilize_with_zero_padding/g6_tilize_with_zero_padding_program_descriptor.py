@@ -36,7 +36,6 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 READER_SOURCE = str(KERNEL_DIR / "g6_tilize_with_zero_padding_reader.cpp")
 COMPUTE_SOURCE = str(KERNEL_DIR / "g6_tilize_with_zero_padding_compute.cpp")
 WRITER_SOURCE = str(KERNEL_DIR / "g6_tilize_with_zero_padding_writer.cpp")
-LOCAL_SHARD_SOURCE = str(KERNEL_DIR / "g6_tilize_with_zero_padding_local_shard.cpp")
 
 TILE_HEIGHT = 32
 TILE_WIDTH = 32
@@ -373,7 +372,6 @@ def _build_local_shard(input_tensor, out):
     in_fmt, out_fmt, fp32_dest, unpack_to_dest = engine_formats(input_tensor.dtype, out.dtype)
     shard_tile_rows = sh // TILE_HEIGHT
     shard_tile_cols = sw // TILE_WIDTH
-    num_tiles = shard_tile_rows * shard_tile_cols
 
     cb_in = ttnn.cb_descriptor_from_sharded_tensor(CB_ROWS_IN, input_tensor)
     cb_in.format_descriptors = [
@@ -388,31 +386,19 @@ def _build_local_shard(input_tensor, out):
     for core in ttnn.corerange_to_cores(shard_cores, None, True):
         compute_rt[core.x][core.y] = [shard_tile_rows]
 
-    reader = ttnn.KernelDescriptor(
-        kernel_source=LOCAL_SHARD_SOURCE,
-        core_ranges=shard_cores,
-        compile_time_args=[CB_ROWS_IN, num_tiles, 1],
-        runtime_args=ttnn.RuntimeArgs(),
-        defines=_defines(),
-        config=ttnn.ReaderConfigDescriptor(),
-    )
-    writer = ttnn.KernelDescriptor(
-        kernel_source=LOCAL_SHARD_SOURCE,
-        core_ranges=shard_cores,
-        compile_time_args=[CB_TILES_OUT, num_tiles, 0],
-        runtime_args=ttnn.RuntimeArgs(),
-        defines=_defines(),
-        config=ttnn.WriterConfigDescriptor(),
-    )
+    # Compute only (Perf 1): the input shard is resident (wait_input = 0) and the output CB is the whole
+    # output shard, so no dataflow kernel has anything to do; TRISC firmware drains the packer
+    # (tensix_sync) before the core reports done. Dropping the BRISC waiter ends the program at the
+    # packer: ws_256x1024 -6 %, hs_1024x512 -11 %, bs_1024x512 -14 % (perf_experiments/rshard_fewer_kernels).
     compute = ttnn.KernelDescriptor(
         kernel_source=COMPUTE_SOURCE,
         core_ranges=shard_cores,
-        compile_time_args=[CB_ROWS_IN, CB_TILES_OUT, shard_tile_cols, 1],
+        compile_time_args=[CB_ROWS_IN, CB_TILES_OUT, shard_tile_cols, 0],
         runtime_args=compute_rt,
         defines=_defines(),
         config=_compute_config(fp32_dest, unpack_to_dest),
     )
-    return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=[cb_in, cb_out])
+    return ttnn.ProgramDescriptor(kernels=[compute], semaphores=[], cbs=[cb_in, cb_out])
 
 
 def _compute_config(fp32_dest, unpack_to_dest):
