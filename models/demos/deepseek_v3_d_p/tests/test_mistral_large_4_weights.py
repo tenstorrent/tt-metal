@@ -215,16 +215,22 @@ def _expected_stems(layer: int) -> set[str]:
         if layer == 0
         else {f"routed_expert.local_{le}_{p}" for le in range(8) for p in ("gate", "up", "down")}
     )
+    if layer not in (17, 18, 21, 22):  # a "shared" indexer layer owns no indexer
+        mla |= {
+            f"mla.indexer_{n}"
+            for n in ("wk", "k_norm", "k_norm_bias", "weights_proj", "wq_b_kshard", "q_input_norm", "q_input_norm_bias")
+        } | {"mla.indexer_ssmax"}
     return {f"layer_{layer}.{s}" for s in {"attn_norm_weight", "ffn_norm_weight"} | mla | ffn}
 
 
 @needs_mock
 @pytest.mark.parametrize("layer", REAL_LAYERS)
 def test_prepared_layer_cache(monkeypatch, mock_mesh, layer):
+    """The layer's cache holds exactly what the build writes, and the start-up check calls it complete."""
     cache = _cache_path(monkeypatch)
-    assert W.layer_cache_complete(cache, layer, mock_mesh, CONFIG), f"layer {layer} cache incomplete at {cache}"
     stems = {p.name.split("_dtype_")[0] for p in cache.iterdir() if p.name.startswith(f"layer_{layer}.")}
     assert stems == _expected_stems(layer)
+    assert W.layer_cache_complete(cache, layer, mock_mesh, CONFIG), f"layer {layer} cache incomplete at {cache}"
     experts = [p.name for p in cache.iterdir() if p.name.startswith(f"layer_{layer}.routed_expert.")]
     assert all("_dtype_BFLOAT4_B_" in name for name in experts)
 
@@ -311,7 +317,8 @@ def test_device_load_real_layers(monkeypatch, mesh_device, checkpoint):
     flags = W._mla_flags(CONFIG, mesh_device, tp_axis)
     for layer in REAL_LAYERS:
         logger.info(f"layer {layer}: loading from {cache}")
-        assert W.layer_cache_complete(cache, layer, mesh_device, CONFIG), f"build layer {layer}'s cache first"
+        stems = {p.name.split("_dtype_")[0] for p in cache.iterdir() if p.name.startswith(f"layer_{layer}.")}
+        assert stems == _expected_stems(layer), f"build layer {layer}'s cache first"
         sd = W.layer_state_dict(checkpoint, layer)
 
         def mla(weights):

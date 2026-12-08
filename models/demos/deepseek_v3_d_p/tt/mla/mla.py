@@ -257,6 +257,7 @@ class ttMLA:
         *,
         direct_q: bool = False,
         ssmax: bool = False,
+        owns_kv: bool = True,
     ) -> bool:
         """Check that the dense MLA weight cache files exist, plus the indexer tensorbins when sparse.
 
@@ -266,14 +267,17 @@ class ttMLA:
         (see ``TtIndexer.check_cache_complete``). ``has_output_gate=True`` additionally requires
         ``g_proj`` (Kimi-K3). ``kv_only`` checks only the KV branch a kv_only build loads; ``indexer_key_only`` checks
         only the indexer's key side (a layer built with ``indexer_key_only``). ``direct_q`` (config.q_lora_rank is
-        None) requires ``q_proj`` in place of the q_lora weights, and ``ssmax`` (config.ssmax_scaling) the SSMax
-        weight."""
+        None) requires ``q_proj`` in place of the q_lora weights, ``ssmax`` (config.ssmax_scaling) the SSMax
+        weight, and ``owns_kv`` False (``owns_kv``) no KV branch."""
         from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
 
         globs = (
             {name: pin + ".tensorbin" for name, pin in ttMLA.KV_WEIGHT_GLOBS.items()}
             if kv_only
-            else {name: "*.tensorbin" for name in ttMLA.weight_names(has_output_gate, direct_q=direct_q, ssmax=ssmax)}
+            else {
+                name: "*.tensorbin"
+                for name in ttMLA.weight_names(has_output_gate, direct_q=direct_q, ssmax=ssmax, owns_kv=owns_kv)
+            }
         )
         for name, suffix in globs.items():
             if not pattern_exists(f"{cache_name_prefix}.{name}{suffix}", "MLA"):

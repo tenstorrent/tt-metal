@@ -733,7 +733,9 @@ def run_model(
                     config.rms_norm_eps,
                     torch.bfloat16 if trace_full_model else torch.float32,
                 )
-                tt_logits = execute_tail_host(tt_intermediates[f"layer_{num_layers - 1}"], *tail_args)
+                # The model's logit soft cap (Mistral Large 4), as its LM head applies it; None elsewhere.
+                tail_kwargs = dict(final_logit_softcapping=getattr(config, "final_logit_softcapping", None))
+                tt_logits = execute_tail_host(tt_intermediates[f"layer_{num_layers - 1}"], *tail_args, **tail_kwargs)
                 tt_token_id, tt_top5 = first_token_from_logits(tt_logits, tokenizer)
                 for rank, (tid, prob, text) in enumerate(tt_top5, start=1):
                     logger.info(f"  TT top{rank}: ID={tid:6d} | prob={prob * 100:6.2f}% | {text!r}")
@@ -746,7 +748,9 @@ def run_model(
                     # Same host tail over the HF reference's last-layer hidden state. Index by layer
                     # (snapshot 0 is embed), not [-1]: a reference cache written before the tail was
                     # removed still carries trailing norm / lm_head snapshots.
-                    ref_token_id = int(execute_tail_host(ref_snapshots[num_layers], *tail_args).argmax().item())
+                    ref_token_id = int(
+                        execute_tail_host(ref_snapshots[num_layers], *tail_args, **tail_kwargs).argmax().item()
+                    )
                     ref_source = "HF layer_{N-1} + host tail"
                 if ref_token_id is not None and not log_and_compare_first_token(
                     tt_token_id, ref_token_id, tokenizer, ref_source

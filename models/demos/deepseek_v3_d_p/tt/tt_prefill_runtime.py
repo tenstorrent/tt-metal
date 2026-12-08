@@ -339,6 +339,8 @@ class TtPrefillRuntime:
                 # reports complete and the placeholder is loaded as the weights.
                 routed_expert_weights_dtype=self.config.routed_expert_weights_dtype,
                 mtp_levels=self.config.mtp_levels,
+                # What follows from the config's per-layer schedules (KV and indexer ownership).
+                hf_config=self.hf_config,
             ):
                 logger.info(f"TTNN weight cache complete at {self.config.weight_cache_path}; loading from disk")
             elif not state_dict:

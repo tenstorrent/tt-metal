@@ -327,18 +327,15 @@ def test_binding_accepts_any_layer_split_of_the_kv_schedule(monkeypatch):
             adapter.check_binding(_params(first, count), BLACKHOLE_DRAM_BANKS)
 
 
-def test_build_runtime_checks_the_binding_then_names_what_is_missing(expect_error):
+def test_build_runtime_checks_the_binding_and_nothing_is_pending(expect_error):
+    # KV sharing (.2.7) was the last pending feature; build_runtime's start-up is test_mistral_large_4_startup.py's.
     adapter = get_adapter("mistral_large_4")
     hf_config = adapter.load_hf_config()
     with expect_error(ValueError, "128 routed experts do not divide over 24 chips"):
         adapter.build_runtime(
             mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params(mesh_shape=(6, 4))
         )
-    with expect_error(NotImplementedError, "the device path does not support this model yet") as refusal:
-        adapter.build_runtime(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params())
-    assert mistral_large_4.PENDING_FEATURES
-    for item, feature in mistral_large_4.PENDING_FEATURES:
-        assert item in str(refusal.value) and feature in str(refusal.value)
+    assert mistral_large_4.PENDING_FEATURES == ()
 
 
 def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_layer(monkeypatch):

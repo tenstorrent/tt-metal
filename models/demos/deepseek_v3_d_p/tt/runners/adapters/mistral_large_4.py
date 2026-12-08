@@ -11,9 +11,9 @@ the device code reads at construction.
 It does not subclass ``GLM53Adapter``: that class's defaults name GLM's checkpoint, weight cache, golden
 trace, PCC bars and checkpoint key layout, and every one of them would apply here without an error.
 
-Serving is not wired yet. ``check_binding`` validates a stage's mesh, chunk and KV window against the
-model's dimensions, and its layer range against the KV-sharing schedule; after it, ``build_runtime`` refuses to
-build while a feature in ``PENDING_FEATURES`` is missing from the shared device path. ``allocate_kv_cache`` is the
+``check_binding`` validates a stage's mesh, chunk and KV window against the model's dimensions, and its layer
+range against the KV-sharing schedule; after it, ``build_runtime`` refuses to build while a feature in
+``PENDING_FEATURES`` is missing from the shared device path (none is). ``allocate_kv_cache`` is the
 shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
@@ -34,9 +34,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapt
 
 # What the shared device path lacks for this model, each with the work item that adds it. The item that
 # lands a feature removes its entry; build_runtime builds once the tuple is empty.
-PENDING_FEATURES = (
-    ("tt_metal_tracker-5nmd.2.21", "runtime start-up from the ML4 weight cache (block-mode completeness, owns_kv)"),
-)
+PENDING_FEATURES = ()
 
 
 class MistralLarge4Adapter(MLAPrefillAdapter):
@@ -47,8 +45,11 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # No TTNN weight cache exists for this model yet; set PREFILL_TTNN_CACHE (serving) or
     # TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE (tests) to a writable dir.
     ttnn_cache_default = ""
-    # The checkpoint has Mistral-native key names in consolidated-*.safetensors, not the DeepSeek-V3 HF
-    # layout the start-up cache build reads.
+    # Start-up is cache-only: an incomplete cache is an error, never a build. The start-up builder
+    # (weight_categories) reads the DeepSeek-V3 HF layout (model.safetensors, TtMoe gate and shared-expert
+    # categories), not this checkpoint's consolidated-*.safetensors; the cache is built host-only by
+    # scripts/prepare_mistral_large_4_cache.py (tt/runners/mistral_large_4_weights.py), which the start-up check
+    # (TtPrefillBlock.check_cache_complete) agrees with.
     builds_missing_weight_cache = False
     # No golden trace has been recorded for this model.
     prefill_trace_default = None
@@ -171,7 +172,17 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         if PENDING_FEATURES:
             missing = "; ".join(f"{feature} ({item})" for item, feature in PENDING_FEATURES)
             raise NotImplementedError(f"{self.name}: the device path does not support this model yet: {missing}")
+        self.set_lerope_alpha(hf_config)
         return super().build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+
+    def set_lerope_alpha(self, hf_config) -> None:
+        """Give ``hf_config`` the checkpoint's LeRoPE alpha (``lerope.alpha``, a model-level weight the rope tables
+        are built from) when it has none; a value the caller already set is kept."""
+        if not getattr(hf_config, "lerope", False) or getattr(hf_config, "lerope_alpha", None) is not None:
+            return
+        from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
+
+        hf_config.lerope_alpha = ML4Checkpoint(self.hf_model_path).lerope_alpha().float().tolist()
 
     # --- test metadata ---
     hf_repo_id = "mistralai/Mistral-Large-4-1T-A52B"
