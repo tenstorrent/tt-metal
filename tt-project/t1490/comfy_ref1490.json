@@ -1,0 +1,568 @@
+{
+ "torch": "2.11.0+cpu",
+ "frames": [
+  243,
+  72,
+  405
+ ],
+ "pins": {
+  "comfy/sample.py": {
+   "prepare_noise_inner": "e3fe80d3808cbbbb",
+   "prepare_noise": "546d96eff3423ce5"
+  },
+  "comfy/k_diffusion/sampling.py": {
+   "default_noise_sampler": "948af31024aac687"
+  },
+  "comfy/utils.py": {
+   "pack_latents": "c67e49aaade7cf6e",
+   "unpack_latents": "247e088bafcbe9cb"
+  },
+  "comfy_extras/nodes_minimax_h3.py": {
+   "align_frame_count": "325a44f65f6c3a3f",
+   "video_latent_t": "482570d0fa693fe5",
+   "temporal_shape": "6a2c1d14517f5f32"
+  }
+ },
+ "seeds": {
+  "42": {
+   "small": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     32,
+     56
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     3122496
+    ],
+    "start": "26b58f79077272dde4cfb63ad025754fafe3ebcf8fcd96c525177fcd4c54e544",
+    "steps": "af308c52e0a786e50ac35d5f1421982cb56a79806e00129a86bd610f4ea86aff",
+    "start_video": "205fdba9413a40ae",
+    "start_audio": "67235d9de06073c5",
+    "step_draws": [
+     [
+      "724aba5968118ec5",
+      "e681140c45ca3d2f"
+     ],
+     [
+      "d8b3783d420a8a45",
+      "95c910a205fd5cb2"
+     ],
+     [
+      "e0798ba23762993a",
+      "1b0bf7d1ffe0eda2"
+     ],
+     [
+      "364b44b889aa31eb",
+      "1ea71507e11a593a"
+     ],
+     [
+      "d96f4d0f9121d852",
+      "91f1b6a631c34c4c"
+     ],
+     [
+      "5d1928d20370f56e",
+      "d38d1f49cf998d3b"
+     ],
+     [
+      "d915a17b7ecf18c9",
+      "bebd7d066c350ede"
+     ]
+    ]
+   },
+   "full": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     48,
+     84
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     6993216
+    ],
+    "start": "d3a5fc86c16e4ac7ed1916333b96fc3ef29a3e7d481608733049033ce0e77997",
+    "steps": "3e9c6ef59b32188d0b9e10d51635236e056d2fced994916b71dd56da15123ed1",
+    "start_video": "35e73ba10ed89e4d",
+    "start_audio": "5db5528fac75b9a4",
+    "step_draws": [
+     [
+      "92f160ac87803b1a",
+      "0b593d9e242395f4"
+     ],
+     [
+      "8236756fa0b59865",
+      "2fdad9f9d25c57bd"
+     ]
+    ]
+   }
+  },
+  "43": {
+   "small": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     32,
+     56
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     3122496
+    ],
+    "start": "b5a7dc314a67c2278c7389248d909277637d2115a23547a105da8a772990831d",
+    "steps": "77732e5edb0a7453e1079ef759d21b1d19a0fbc76c0a2d7574faf44676f836e1",
+    "start_video": "724aba5968118ec5",
+    "start_audio": "e681140c45ca3d2f",
+    "step_draws": [
+     [
+      "796cef33e126c64e",
+      "e041d4e7484f613c"
+     ],
+     [
+      "e193974dc8ec5786",
+      "5e65f2bddfa15241"
+     ],
+     [
+      "08b7d349018325b6",
+      "c154170b58d55491"
+     ],
+     [
+      "ffe6085da40c38e8",
+      "0dc1e79f0e22d1cb"
+     ],
+     [
+      "d9ac924baffb885f",
+      "35eedb7e262fa647"
+     ],
+     [
+      "dd9bc3fd08350c8b",
+      "b1e501efa3f71d97"
+     ],
+     [
+      "0d905ca3b5db0fba",
+      "01c975095be4d3b9"
+     ]
+    ]
+   },
+   "full": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     48,
+     84
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     6993216
+    ],
+    "start": "c0c2e74890d1e3bab1e1a4298d3471913b14b1556a1f51147f91009e007c37d0",
+    "steps": "dab262a23dbcffc7b3ee02bc879dfc12a7b538de7d816eaa477801d4277c4a8a",
+    "start_video": "92f160ac87803b1a",
+    "start_audio": "0b593d9e242395f4",
+    "step_draws": [
+     [
+      "31f51dcc55eed89e",
+      "f5a87675ae07fbcc"
+     ],
+     [
+      "660ddb9ae5636d7f",
+      "bd97406167b59599"
+     ]
+    ]
+   }
+  },
+  "44": {
+   "small": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     32,
+     56
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     3122496
+    ],
+    "start": "d478e60177f1e939744fb590a10678ee769b1a2b5dc64cc3f2183fe147094a5f",
+    "steps": "fdbce7c19e7adc7ebe1bf6a92e05b8d61d6830f9edb03d7bc1a8c5d94452c926",
+    "start_video": "796cef33e126c64e",
+    "start_audio": "e041d4e7484f613c",
+    "step_draws": [
+     [
+      "481fdf60e37e9b5a",
+      "b71eb127c048da9a"
+     ],
+     [
+      "ddb779792ac9e39c",
+      "3aaeabeb58bbf8a8"
+     ],
+     [
+      "ead572131055510e",
+      "1de595933d0ebea3"
+     ],
+     [
+      "cb6da06383f77561",
+      "be2805e0df5a7556"
+     ],
+     [
+      "1fca673d8c6c41a3",
+      "15bf717930fdf784"
+     ],
+     [
+      "9ca7df59ae411115",
+      "c79ee67da253a251"
+     ],
+     [
+      "3dd6b81bf8b5ce3f",
+      "913811a8340ab66b"
+     ]
+    ]
+   },
+   "full": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     48,
+     84
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     6993216
+    ],
+    "start": "3450499809329e2fc6723ff073e8dc3197290d4ad99a565c1a4aa865c2948518",
+    "steps": "0ac5636720d874e1e0ceec0e0d02efd40612b287c2df2d5d9979b088cda13df0",
+    "start_video": "31f51dcc55eed89e",
+    "start_audio": "f5a87675ae07fbcc",
+    "step_draws": [
+     [
+      "35873c9e90422fa6",
+      "9328da2aba1b13ef"
+     ],
+     [
+      "7103ed58cf363fab",
+      "8cc1b7b0f87ed723"
+     ]
+    ]
+   }
+  },
+  "45": {
+   "small": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     32,
+     56
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     3122496
+    ],
+    "start": "d838859e2500a8ef5fc2e72e9c043d66c1893343f354b6620874cdf43e9b43d8",
+    "steps": "6f592cbb85135360e5cb156424717be03400ab2c49f9c1445fcd04f13d65eadd",
+    "start_video": "481fdf60e37e9b5a",
+    "start_audio": "b71eb127c048da9a",
+    "step_draws": [
+     [
+      "fde8b9f2841318ff",
+      "28d337bcc397c626"
+     ],
+     [
+      "8d7b0989d5c29d75",
+      "7d97111480ccbf60"
+     ],
+     [
+      "d553925af6f7b8b7",
+      "70a787fa51d03486"
+     ],
+     [
+      "a7d27c5605514019",
+      "b5b7b965d7602f61"
+     ],
+     [
+      "7da5bcd240e90e9e",
+      "b18dd740de05ace5"
+     ],
+     [
+      "70b68dd50d119f59",
+      "33582de7ac71aa29"
+     ],
+     [
+      "dd7ae310ffa885a8",
+      "7d50e80780bb4095"
+     ]
+    ]
+   },
+   "full": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     48,
+     84
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     6993216
+    ],
+    "start": "acfc249d0206468f84363a173a749c96d7973987520f51620936d824f97f5acc",
+    "steps": "fd27fe38efdfc0346e32ffca15d731583e4fd9f67a02a207733e28e90a46a002",
+    "start_video": "35873c9e90422fa6",
+    "start_audio": "9328da2aba1b13ef",
+    "step_draws": [
+     [
+      "9d0dce3c87f7e6ca",
+      "6c68349b641920a6"
+     ],
+     [
+      "af54ade75a831af8",
+      "d69757de29c2b747"
+     ]
+    ]
+   }
+  },
+  "46": {
+   "small": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     32,
+     56
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     3122496
+    ],
+    "start": "bc3966b6fbd4d4df813888b3c65e8f39df35f391e3d63d19c7e58c23a11a18a4",
+    "steps": "bd82fd78fe6f90dff30c6fc747c4044c4fec1832a64b816690f9e8af29940add",
+    "start_video": "fde8b9f2841318ff",
+    "start_audio": "28d337bcc397c626",
+    "step_draws": [
+     [
+      "73191c80a04ba25b",
+      "3bb40d3548bbe585"
+     ],
+     [
+      "9c30e1bc7c8b4a16",
+      "bc27d09ebdf8feb8"
+     ],
+     [
+      "8fdb1b903736d0c0",
+      "c7d68fd423211a3e"
+     ],
+     [
+      "3944e897f33e8b03",
+      "c1fdd2c0170862f7"
+     ],
+     [
+      "3dc29db078840f09",
+      "0a892f1c3fe5a40a"
+     ],
+     [
+      "b2966f61840bc806",
+      "71aab5c6666c4d8e"
+     ],
+     [
+      "8182038f19936fb8",
+      "ab1e8047612b8da1"
+     ]
+    ]
+   },
+   "full": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     48,
+     84
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     6993216
+    ],
+    "start": "33b9331a6d4668c49c12ba4b189da22b27aed6c0f808da996f6818ab15717e48",
+    "steps": "b6c80837e01023140c6fcc8197965dcbf2858908c7f52f56715c832eb74da0d0",
+    "start_video": "9d0dce3c87f7e6ca",
+    "start_audio": "6c68349b641920a6",
+    "step_draws": [
+     [
+      "48442dd85f9b5278",
+      "f8ce24c7ded90de5"
+     ],
+     [
+      "5e8058cbe9d6d2c5",
+      "a7a35aafbfb9a141"
+     ]
+    ]
+   }
+  },
+  "47": {
+   "small": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     32,
+     56
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     3122496
+    ],
+    "start": "85592cb92d4948b42981f02c22515813f079349f9a14673865d9e38765519b54",
+    "steps": "d9fe87f44290585c377af2f68d1067c05d80940874eacaa4356270a38d0e512c",
+    "start_video": "73191c80a04ba25b",
+    "start_audio": "3bb40d3548bbe585",
+    "step_draws": [
+     [
+      "93ee6ef9025cbb26",
+      "3a02580e54f29aa9"
+     ],
+     [
+      "a205aaf103618c70",
+      "17d26e1629b0a7a7"
+     ],
+     [
+      "a90b87cab382056f",
+      "fa1251a3f876d4a5"
+     ],
+     [
+      "4118f947205c1b1e",
+      "854df92872731178"
+     ],
+     [
+      "936b7f7144c13a7b",
+      "874dd55441720fad"
+     ],
+     [
+      "6115b91d8901510f",
+      "aef44847454de35e"
+     ],
+     [
+      "b9d55812bc171c0a",
+      "0631fba537edbf51"
+     ]
+    ]
+   },
+   "full": {
+    "video_shape": [
+     1,
+     24,
+     72,
+     48,
+     84
+    ],
+    "audio_shape": [
+     1,
+     32,
+     2,
+     405
+    ],
+    "packed_shape": [
+     1,
+     1,
+     6993216
+    ],
+    "start": "386e7bc1b23f43802608e9f6cdd4ffd804c395a8418803491bfa6f6990c83ca1",
+    "steps": "69a65d8b3fb503e84b87e402c36919fea4853a0d545ec3440981c2eb610933d2",
+    "start_video": "48442dd85f9b5278",
+    "start_audio": "f8ce24c7ded90de5",
+    "step_draws": [
+     [
+      "e490cb488d7d8e2d",
+      "09adefd50c8abc19"
+     ],
+     [
+      "f46037cffe3d8952",
+      "3bf12a55a9d7e9b7"
+     ]
+    ]
+   }
+  }
+ }
+}
