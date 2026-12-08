@@ -27,7 +27,7 @@ that is the order the blocks see on device; the file holds them in Meta order, a
   # then
   export GPT_OSS_DENSE_ROUNDED_DECODE=$PWD/dense_gptq_device.pt
 
-The published file (hf://jerrywangTT/gpt-oss-20b-qb2-kgptq dense/) was calibrated on the same kind of text as the
+The published file (hf://Tenstorrent/gpt-oss-20b-qb2-gptq dense/) was calibrated on the same kind of text as the
 experts (gpt-oss-20b's AIME 2025 reasoning traces; see that repo's README). Run from the tt-metal root (q / k use
 models.tt_transformers' Meta-order conversion). Only weights are rounded; biases stay the checkpoint's.
 """
