@@ -41,6 +41,10 @@ class OpTestBase:
     reference_from_loop = False
     # Activation tensors cycled through determinism checks; a test whose activation is unused sets 1
     determinism_activations = 10
+    # holds_results: the test keeps what every run left until the next determinism check reads it (read_outputs), as
+    # the NOC integrity test keeps its result records. The loop then also checks after the last run at each VF sweep
+    # point and after its own last run, so every run is judged, and judged at the point it ran at.
+    holds_results = False
     # Class-level defaults, so a subclass that does not call __init__ (the didt runner's test fakes) still runs
     vf_sweep_freqs = None
     sweep_iterations = None
@@ -147,6 +151,7 @@ class OpTestBase:
         state.setdefault("nd_reference_layouts", {})  # activation index -> layout of the run that made that reference
         state.setdefault("_sweep_steps", [])  # the VF sweep steps run so far, so a failed run can still report them
         state.setdefault("_sweep_summary_logged", False)
+        state.setdefault("_vf_clock", None)  # the VF sweep's AiclkController until stop_vf_sweep releases it
 
     def get_device(self, device_idx):
         return self.mesh_device
@@ -516,7 +521,7 @@ class OpTestBase:
         if self.vf_sweep_freqs:
             from tt_py_test_utils_common.aiclk_control import AiclkController
 
-            clock = AiclkController(self.vf_devices)
+            clock = self._vf_clock = AiclkController(self.vf_devices)
             forced = (
                 "every device" if set(self.vf_devices) == set(self.device_ids) else f"devices {sorted(self.vf_devices)}"
             )
@@ -530,20 +535,29 @@ class OpTestBase:
                 clock.check_clocks(self.vf_sweep_freqs)  # before anything is forced
             self._run_op_test(clock)
         finally:
-            if clock is not None:
-                if self._sweep_steps and not self._sweep_summary_logged:
-                    # A step raised (a VDD target outside VDD_LIMITS, a clock that did not settle, a hang): still
-                    # report the points that ran, so a long sweep's results are not lost
-                    try:
-                        tel = clock.stop_step_sampling()
-                        if tel is not None:
-                            self._sweep_steps[-1]["tel"] = tel
-                        logger.error(f"VF sweep stopped early, after {len(self._sweep_steps)} step(s)")
-                        self._log_sweep_summary(self._sweep_steps, clock.therm_trips())
-                    except Exception as e:
-                        logger.error(f"VF sweep summary failed: {e!r}")
-                clock.release()
-                logger.info(f"VF sweep: released the forced AICLK and VDD on devices {list(self.vf_devices)}")
+            self.stop_vf_sweep()
+
+    def stop_vf_sweep(self):
+        """Release the VF sweep's forced AICLK and VDD, once, after logging the summary of the points that ran if the
+        loop did not log it. run_op_test calls this when the test ends. A test that ends its own process (os._exit,
+        when closing the mesh would wait on a wedged chip forever) calls it first: os._exit skips run_op_test's
+        cleanup, which would leave the chips forced until their next reset."""
+        clock, self._vf_clock = self._vf_clock, None
+        if clock is None:
+            return
+        if self._sweep_steps and not self._sweep_summary_logged:
+            # A step raised (a VDD target outside VDD_LIMITS, a clock that did not settle, a hang): still report the
+            # points that ran, so a long sweep's results are not lost
+            try:
+                tel = clock.stop_step_sampling()
+                if tel is not None:
+                    self._sweep_steps[-1]["tel"] = tel
+                logger.error(f"VF sweep stopped early, after {len(self._sweep_steps)} step(s)")
+                self._log_sweep_summary(self._sweep_steps, clock.therm_trips())
+            except Exception as e:
+                logger.error(f"VF sweep summary failed: {e!r}")
+        clock.release()
+        logger.info(f"VF sweep: released the forced AICLK and VDD on devices {list(self.vf_devices)}")
 
     def _outputs_identical(self):
         """Whether every device gets the same inputs, so healthy devices' outputs are bit-identical (see
@@ -772,8 +786,9 @@ class OpTestBase:
             step, base_vcore = None, None  # the current step, and the firmware VCORE per device at its clock
             logger.debug("Starting iterations")
             loop_start = time.monotonic()
-            i = 0
-            while i < self.loop_count or time.monotonic() - loop_start < min_loop_seconds:
+            i, checks = 0, 0
+            more = self.loop_count > 0 or min_loop_seconds > 0
+            while more:
                 if clock is not None and i % self.sweep_iterations == 0:
                     step, base_vcore = self._start_sweep_step(clock, i, sweep_steps, base_vcore, num_devices)
                     if self.reference_from_loop and reference_out is not None:
@@ -792,8 +807,16 @@ class OpTestBase:
                     ttnn.device.synchronize_device(self.get_device(device_idx))
                     logger.debug(f"End sync device id: {device_idx}")
 
+                # Decided here, after the run, so the loop ends exactly after the run that was last judged
+                more = i + 1 < self.loop_count or time.monotonic() - loop_start < min_loop_seconds
+                if self.holds_results and self.determinism_check_enabled:
+                    # Otherwise this run's results would wait for the next point's first check, or for no check at all
+                    point_ends = clock is not None and (i + 1) % self.sweep_iterations == 0
+                    check_iteration = check_iteration or point_ends or not more
+
                 # Check if the output matches the first run output
                 if check_iteration:
+                    checks += 1
                     check_layout = None
                     if attribute:
                         try:  # this check's output -> core map, from this op call
@@ -907,7 +930,7 @@ class OpTestBase:
         catch_nd_on_fail = True
         if self.determinism_check_enabled:
             self.log_nd_core_summary(
-                -(-i // self.determinism_check_interval),
+                checks,
                 {self.device_ids[i]: n for i, n in enumerate(num_nd_outputs)},
             )
             for nd_output_id in range(num_devices):

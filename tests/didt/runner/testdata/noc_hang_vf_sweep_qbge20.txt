@@ -1,0 +1,25 @@
+2026-12-07 14:07:38.049 | WARNING  | tt_py_test_utils_common.aiclk_control:_set_telemetry_interval:178 - VF sweep: pyluwen is not installed, telemetry stays at the firmware default (100 ms); readbacks are slower
+2026-12-07 14:07:38.049 | INFO     | tt_py_test_utils_common.op_test_base:run_op_test:528 - VF sweep on every device: AICLK [1200] MHz x VDD offsets [0] mV, 5 iterations each (5 in total), determinism check every 5
+2026-12-07 14:07:38.050 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:694 - Running on 1 devices
+2026-12-07 14:07:38.050 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:710 - Pushing activations to devices...
+2026-12-07 14:07:38.058 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:715 - Pushing inputs to devices...
+2026-12-07 14:07:38.058 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:721 - Activations and inputs pushed to devices!
+2026-12-07 14:07:38.058 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:787 - Starting iterations
+2026-12-07 14:07:38.510 | INFO     | tt_py_test_utils_common.op_test_base:_set_sweep_clock:633 - VF sweep: step 1/1 (iterations 0-4): AICLK forced to 1200 MHz, telemetry AICLK [1200] MHz on all 1 devices, VCORE 772-772 mV
+2026-12-07 14:07:38.511 | INFO     | tt_py_test_utils_common.op_test_base:_start_sweep_step:672 - VF sweep: step 1/1 (iterations 0-4): AICLK 1200 MHz, VDD +0 mV applied on devices [0]; first run (reference) next
+2026-12-07 14:07:38.512 | DEBUG    | tests.didt.test_noc_integrity:run_device_operation:692 - NOC integrity: launch pass 1 noc 0 wave 0 batch 0
+2026-12-07 14:07:38.713 | warning  |             UMD | Board 0x4613193412d has 1 chips, but expected 2 chips for board type p300. (cluster_descriptor.cpp:1257)
+2026-12-07 14:07:38.713 | ERROR    | tests.didt.test_noc_integrity:watch:727 - NOC integrity: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) timed out pass 1 NOC0 batch 0: the launch did not return after 0.2 s, and this chip's sources never started it
+2026-12-07 14:07:38.713 | ERROR    | tests.didt.test_noc_integrity:watch:736 - NOC FAILURE SUMMARY: wedged chips: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) noc 0 batch 1/3 (pass 1): the launch never reached it
+2026-12-07 14:07:38.713 | ERROR    | tests.didt.test_noc_integrity:_release_vf_forces:834 - NOC integrity: wedged at VF sweep step 1/1: AICLK 1200 MHz, VDD +0 mV
+2026-12-07 14:07:38.714 | ERROR    | tt_py_test_utils_common.op_test_base:stop_vf_sweep:555 - VF sweep stopped early, after 1 step(s)
+2026-12-07 14:07:38.714 | INFO     | tt_py_test_utils_common.op_test_base:_log_sweep_summary:998 - VF sweep summary. VCORE set = idle readback after the clock / VDD was set (+0 = firmware voltage); during step = min/median/max over every telemetry update of the step, workload and host-side checks alike (the minimum VCORE and maximum TDC / temperature are the loaded values):
+  AICLK  1200 MHz VDD +  0 mV dev 0 | ND 0/0 [0%-100%] | VCORE set 772 mV | during step VCORE 772/772/772 mV, temp 39.4/39.6/39.6 C, TDC 54/55/57 A, TDP 41/42/44 W | 3 updates, clock held in 3
+
+VF sweep result, worst device per point (k/n failed checks [95 % interval]):
+    AICLK \ VDD | +0 mV
+    1200 MHz    | NO CHECKS
+  every clock and VDD combination PASSED on all 1 devices
+THERM_TRIP_COUNT start -> end: dev 0: 0 -> 0
+2026-12-07 14:07:38.715 | INFO     | tt_py_test_utils_common.op_test_base:stop_vf_sweep:560 - VF sweep: released the forced AICLK and VDD on devices [0]
+2026-12-07 14:07:38.715 | ERROR    | tests.didt.test_noc_integrity:_exit_wedged:816 - NOC integrity: exiting (rc 3) without closing the mesh: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) is wedged and closing would wait on it forever; reset the boards before the next run

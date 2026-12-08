@@ -1,0 +1,52 @@
+2026-12-07 14:07:34.007 | INFO     | tt_py_test_utils_common.op_test_base:_log_sweep_summary:998 - VF sweep summary. VCORE set = idle readback after the clock / VDD was set (+0 = firmware voltage); during step = min/median/max over every telemetry update of the step, workload and host-side checks alike (the minimum VCORE and maximum TDC / temperature are the loaded values):
+  AICLK   800 MHz VDD +  0 mV dev 0 | ND 3/3 [44%-100%] | VCORE set 713 mV | during step VCORE 712/713/713 mV, temp 38.4/39.2/39.6 C, TDC 37/39/40 A, TDP 26/27/28 W | 143 updates, clock held in 143
+  AICLK  1200 MHz VDD +  0 mV dev 0 | ND 3/3 [44%-100%] | VCORE set 772 mV | during step VCORE 772/772/772 mV, temp 40.0/40.6/40.9 C, TDC 55/57/57 A, TDP 42/44/44 W | 97 updates, clock held in 97
+
+VF sweep result, worst device per point (k/n failed checks [95 % interval]):
+    AICLK \ VDD | +0 mV
+    800 MHz     | FAIL 3/3 [44%-100%] d0
+    1200 MHz    | FAIL 3/3 [44%-100%] d0
+
+Device 0 (failed checks/checks [95 %] @ VCORE set):
+    AICLK \ VDD | +0 mV
+    800 MHz     | FAIL 3/3 [44%-100%] @713mV
+    1200 MHz    | FAIL 3/3 [44%-100%] @772mV
+    800 MHz: fails at +0 mV, every VDD offset failed
+    1200 MHz: fails at +0 mV, every VDD offset failed
+THERM_TRIP_COUNT start -> end: dev 0: 0 -> 0
+2026-12-07 14:07:34.007 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:421 - Chip map device 0: non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d
+2026-12-07 14:07:34.008 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:423 - ND report: 1 of 1 devices non-deterministic (6 checks)
+2026-12-07 14:07:34.008 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:443 - ND summary device 0 [non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d]: 6/6 checks; pattern no core mapping for this test; failing checks per core:
+2026-12-07 14:07:34.008 | WARNING  | tt_py_test_utils_common.op_test_base:_run_op_test:939 - Number of non-deterministic outputs on device 0 is 6
+2026-12-07 14:07:34.008 | INFO     | tt_py_test_utils_common.op_test_base:stop_vf_sweep:560 - VF sweep: released the forced AICLK and VDD on devices [0]
+2026-12-07 14:07:34.011 | ERROR    | tests.didt.test_noc_integrity:_log_link_report:1102 - NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 all: 12/1740 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst gddr-endpoint: 12/96 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 src eth: 12/1740 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 endpoint dst dram bank 3: 12/12 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 all: 12/1740 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst gddr-endpoint: 12/96 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 src eth: 12/1740 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 endpoint dst dram bank 3: 12/12 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+FAILED2026-12-07 14:07:34.055 | INFO     | conftest:pytest_runtest_teardown:1339 - In custom teardown, open device ids: {0}
+
+
+=================================== FAILURES ===================================
+________________ test_noc_integrity[blackhole-1chips-eth_txns] _________________
+tests/didt/test_noc_integrity.py:1128: in test_noc_integrity
+    test.run_op_test()
+tests/didt/test_noc_integrity.py:1051: in run_op_test
+    super().run_op_test()
+tt_py_test_utils_common/op_test_base.py:536: in run_op_test
+    self._run_op_test(clock)
+tt_py_test_utils_common/op_test_base.py:947: in _run_op_test
+    assert catch_nd_on_fail
+E   AssertionError
+- generated xml file: /home/user/tt-metal/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+25.80s call     tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-eth_txns]
+0.13s setup    tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-eth_txns]
+
+(1 durations < 0.005s hidden.  Use -vv to show these durations.)
+=========================== short test summary info ============================
+FAILED tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-eth_txns]
+======================= 1 failed, 7 deselected in 25.98s =======================
