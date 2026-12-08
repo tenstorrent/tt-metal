@@ -1077,10 +1077,10 @@ template <bool STABLE_SORT, bool FUSED, TopkTieOrder TIE_ORDER, int PH_LO, int P
 inline void bitonic_topk_ph0_to_3_group_body(bool dir, bool record) {
     static_assert(0 <= PH_LO && PH_LO <= PH_HI && PH_HI <= 3, "group pass covers phases 0..3");
     if constexpr (PH_LO == 0) {
-        bitonic_topk_ph0_st1_to_1<STABLE_SORT, TIE_ORDER, (PH_HI == 0) /* TRAIL_TRANSP */>();
+        bitonic_topk_ph0_st1_to_1<STABLE_SORT, TIE_ORDER, (PH_HI == 0) /*TRAIL_TRANSP*/>();
     }
     if constexpr (PH_LO <= 1 && PH_HI >= 1) {
-        bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER, (PH_LO != 0) /* LEAD_TRANSP */>();
+        bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER, (PH_LO != 0) /*LEAD_TRANSP*/>();
     }
     if constexpr (PH_LO <= 2 && PH_HI >= 2) {
         if constexpr (STABLE_SORT) {
@@ -1183,6 +1183,16 @@ inline void _bitonic_topk_phases_steps(
         TOPK_SFPENCC_ALL_LANES_ON();
     }
 
+    // Record the load/store replay windows once for every path below (recorded, not executed);
+    // see the layout above topk_ls_ph2_replay_start. They survive across local sorts, so a pass
+    // that starts above phase 3 -- the split-phase callers -- finds them live even when it runs
+    // no group pass of its own. The ph2/ph3 bodies are not recorded here: the group pass
+    // re-records them per column, because the step passes reuse slots 16..31.
+    if (topk_replay_init >= 0) {
+        topk_record_ld16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
+        topk_record_st16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
+    }
+
     // Fused keys: phases 0..4 run in the 32-datum register window (topk_fused_ph0_to_4_pair), then
     // phase 5 (if requested) per column (topk_fused_ph5_col); other end phases take the stock path.
     if constexpr (FUSED) {
@@ -1211,13 +1221,10 @@ inline void _bitonic_topk_phases_steps(
                 win_addr_offset = 16;
                 set_dst_write_addr(win_addr_offset);
             }
-            // The window uses no replay slots, but the load/store windows must still exist for
-            // the passes that follow: a split-phase call that resumes at phase 5 replays them in
-            // its steps-4..1 tail and records nothing itself.
-            if (topk_replay_init >= 0) {
-                topk_record_ld16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
-                topk_record_st16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
-            }
+            // Neither the window nor the phase-5 leg below uses a replay slot -- both run in
+            // registers. The load/store windows recorded above this branch are for the
+            // split-phase callers that resume at phase 5. Clear the flag so no later pass
+            // re-records them.
             topk_replay_init = -1;
             if (i_end_phase == 5) {
                 // Phase 5 sorts each column as one 64-run in idir, in registers too.
@@ -1244,18 +1251,6 @@ inline void _bitonic_topk_phases_steps(
         }
     }
 
-    // Record the replay windows (recorded, not executed); see the layout above
-    // topk_ls_ph2_replay_start. The load/store windows survive across local sorts, so a pass
-    // that starts above phase 3 (the phase-5 leg of the fused window, the split-phase callers)
-    // finds them live even when it runs no group pass of its own. The ph2/ph3 bodies are
-    // recorded by the group pass itself, per column, because the step passes reuse slots 16..31.
-    if (topk_replay_init >= 0) {
-        load_replay_buf<NoExec>(
-            0, ldst_count, [] { bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(4, 8); });
-        load_replay_buf<NoExec>(
-            8, ldst_count, [] { bitonic_topk_store16<is_fp32_dest_acc_en, true, FUSED, RANK_STAMPED>(4, 8); });
-    }
-
     std::uint32_t dst_addr_offset = 0;
     for (int face = 0; face < 2; face++) {
         for (int col = 0; col < 2; col++) {
@@ -1267,7 +1262,9 @@ inline void _bitonic_topk_phases_steps(
                 const int ph_hi = (i_end_phase < 3) ? i_end_phase : 3;
                 const topk_group_fn group = bitonic_topk_pick_ph0_to_3_group<STABLE_SORT, FUSED, TIE_ORDER>(ph, ph_hi);
                 TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-                group(dir, true /* re-record the ph2/ph3 bodies: step passes clobber slots 16..31 */);
+                // The step passes below reuse slots 16..31, so every column re-records the
+                // ph2/ph3 bodies on its first group.
+                group(dir, true /*record*/);
                 ph = 4;
             }
             for (; ph <= i_end_phase; ph++) {
