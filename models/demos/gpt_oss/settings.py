@@ -37,7 +37,7 @@ GPT_OSS_DENSE_ROUNDED_DECODE= ).
 
 import os
 
-_ROUNDED_WEIGHTS = "hf://jerrywangTT/gpt-oss-20b-qb2-kgptq@110a7d8d43e2a0ec9ac12bea3f6b681e2c2d0961"
+_ROUNDED_WEIGHTS = "hf://Tenstorrent/gpt-oss-20b-qb2-gptq@110a7d8d43e2a0ec9ac12bea3f6b681e2c2d0961"
 
 # gpt-oss-20b's release settings (tt-inference-server workflows/model_specs/dev/llm.yaml, gpt-oss-20b on P300X2),
 # with the GPTQ prefill experts in place of that entry's output-grouped GPTQ expert package.

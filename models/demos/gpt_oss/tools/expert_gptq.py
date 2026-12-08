@@ -21,7 +21,7 @@ the next finer step 2^(e - 3) (the max clips to 7 steps) when that rounds the bl
 same step from the stored values. Rows are walked in natural order: act order would mix the rows of a block.
 
 Inputs. The calibration files are the same as tools/gptq_experts.py's (`collect`: each layer's MoE inputs and routed
-experts from the Hugging Face reference on CPU). The published weights (hf://jerrywangTT/gpt-oss-20b-qb2-kgptq)
+experts from the Hugging Face reference on CPU). The published weights (hf://Tenstorrent/gpt-oss-20b-qb2-gptq)
 were calibrated on 180,224 tokens in 4,096-token chunks (gpt-oss-20b's own AIME 2025 reasoning traces, plus some code
 and documentation text; see that repo's README). Different calibration text gives different (equally valid) bytes.
 
