@@ -158,7 +158,7 @@ Every stage fills or reads one model, `ManifestFacts` ([docs/MODEL.md](docs/MODE
 | `fabric_manifest_describe.{hpp,cpp}` | `FabricManifestContext`, `describe_manifest`, `describe_run`, `describe_fabric`, `describe_arch` |
 | `fabric_manifest_describe_topology.cpp` | `describe_meshes` down to `describe_chip` |
 | `fabric_manifest.{hpp,cpp}` | `write_fabric_manifest`, and the writer and reader: `make_manifest_json`, `parse_manifest_json` |
-| `fabric_manifest_serialize.hpp` | The walker that writes and reads most blocks |
+| `fabric_manifest_serialize.hpp` | The manifest's serializers for the walker (`common/fabric_visualizer_serialize.hpp`), which writes and reads most blocks |
 | `fabric_manifest_validate.{hpp,cpp}` | `validate_manifest`: the rules the manifest keeps |
 | `fabric_manifest_names.hpp`, `fabric_manifest_paths.{hpp,cpp}` | Keys and paths: `M0`, `C7`, `E0`, `M0/C7/E0`, and the parts of a region's path, such as `channels/senders/vc0/ch1` |
 | `fabric_manifest_type_registry.hpp` | The types the manifest may name, and the name each goes by |
@@ -230,7 +230,7 @@ fails, naming what to update:
 | Two registered types with one name in different namespaces | The build: "Two registered types have the same name without their namespaces" | A `manifest_type_name` specialization for one of them |
 | New label key (a key whose value is one of a fixed set of names) | Nothing | A list in `k_vocabulary_lists` (`fabric_manifest_model.hpp`) |
 | New computed fact | Nothing; the build, if no walker rule covers the member's type | The model member, and the `describe_*` that returns its block: `describe_router` for a router, `describe_local_chip` for a chip's local part, `describe_chip`, `describe_mesh` or `describe_manifest`'s others for the rest ([docs/MODEL.md](docs/MODEL.md), "Who fills each block"). The walker writes and reads it. Then [docs/FORMAT.md](docs/FORMAT.md) and that stage's doc |
-| A change to the JSON's shape | Nothing; the build, if no walker rule covers a new type | The model's types, or a wrapper type with its `ManifestSerializer` for a new shape ([docs/SERDE.md](docs/SERDE.md), "Where meaning goes"), and [docs/FORMAT.md](docs/FORMAT.md) |
+| A change to the JSON's shape | Nothing; the build, if no walker rule covers a new type | The model's types, or a wrapper type with its `Serializer` for a new shape ([docs/SERDE.md](docs/SERDE.md), "Where meaning goes"), and [docs/FORMAT.md](docs/FORMAT.md) |
 | A source table or unrecorded list change | `ManifestDocs.UpToDate` | Regenerate [docs/FIELDS.md](docs/FIELDS.md) ([docs/FIELD_TABLES.md](docs/FIELD_TABLES.md) says how) |
 
 ## Testing

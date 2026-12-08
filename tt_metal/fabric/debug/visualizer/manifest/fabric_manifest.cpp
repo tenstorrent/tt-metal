@@ -16,6 +16,7 @@
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_json_reader.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_time.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_fields.hpp"
@@ -52,8 +53,6 @@ namespace tt::tt_fabric {
 namespace {
 
 using json = nlohmann::ordered_json;
-
-using manifest::to_manifest_json;
 
 // ============ Vocabulary ============
 
@@ -226,7 +225,7 @@ void serialize_fabric_manifest_to_file(
 
 json make_manifest_json(const manifest::ManifestFacts& facts, FieldsLayout fields_layout) {
     // The walker writes the facts whole; only the envelope around them is written here.
-    json facts_json = to_manifest_json(facts);
+    json facts_json = visualizer::write_json(facts);
 
     json out;
     out["manifest_version"] = visualizer::k_manifest_version;
@@ -256,7 +255,7 @@ manifest::ManifestFacts parse_manifest_json(const json& manifest_json) {
             top.check("vocabulary", make_vocabulary_json());
             top.check("field_categories", make_field_categories_json());
             // Every other key is a member of the facts, which the walker reads whole.
-            return manifest::take_manifest_members<manifest::ManifestFacts>(top);
+            return visualizer::take_struct_members<manifest::ManifestFacts>(top);
         });
     // What was read must also keep the rules the manifest sets for itself (fabric_manifest_validate.hpp).
     const auto violations = manifest::validate_manifest(parsed);

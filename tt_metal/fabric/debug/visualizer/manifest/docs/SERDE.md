@@ -22,50 +22,28 @@ file in `common/fabric_visualizer_names.hpp`. What each key means is [FORMAT.md]
 The walker writes and reads `ManifestFacts` whole. Only the envelope before it, the keys that say how to read the
 facts ([FORMAT.md](FORMAT.md), Overview), is written by hand (below).
 
-**The walker** (`fabric_manifest_serialize.hpp`). `to_manifest_json<T>` writes any model type with no code per
-struct: it reads a struct's members through reflection and writes them by an ordered list of rules.
-`from_manifest_json<T>` reads back what it writes, by the same rules:
+**The walker** is the visualizer's serializer, `write_json` and `read_json<T>`
+([common/docs/SERIALIZE.md](../../common/docs/SERIALIZE.md)): it writes any model type with no code per struct, by an
+ordered list of rules, and reads it back by the same rules. So a member added to the model is written and read with no
+serde edit, as long as its type is one a rule covers.
 
-1. A type with a `ManifestSerializer`: that serializer.
-2. An integer, bool or string: as it is.
-3. An enum: its enumerator's name in lower case (`lower_enum_name`).
-4. `std::optional<T>`: the value, or `null`.
-5. `std::vector<T>`, `std::array<T, N>`: an array.
-6. A variant: the alternative it holds, by the first of these that fits it: a `ManifestSerializer`; an enum, as its
-enumerator's name; an empty struct, as its `kind_name`; another struct, as `{"kind": kind_name, ...members}`.
-7. Any other struct: an object of its members by name, in declaration order. A member the list the struct is an
-element of writes (`is_written_by_list_v`) is left out, and such a struct is written only as that list's element. The
-manifest's one such member is a `Key`: a `KeyedList` writes it as the element's key rather than as a member.
-8. Anything else doesn't compile.
-
-A variant's JSON always says which alternative it holds: a name for an enum or empty struct, `"kind"` for any other
-struct. So an alternative with a `ManifestSerializer` is written (6a) but can't be read, and fails the build; hold it
-in a struct alternative instead. A sender channel's `producer` does that: `Worker` and `TensixMux` are written
-`"worker"` and `"tensix_mux"`, and `SiblingRouter` holds the sibling's `RouterRef`:
-
-```json
-"producer": { "kind": "sibling_router", "router": "M0/C7/E0" }
-```
-
-So a member added to the model is written and read with no serde edit, as long as its type is one a rule covers. A
-type no rule covers fails the build rather than being written wrongly.
-
-**A `ManifestSerializer`** gives one type a shape the generic rules don't. Every member of that type then gets the
-shape, and the walker never names the struct that holds it. `ByEnum<E, T>`, which a router's `credit_counters`
-uses, holds a `T` per enumerator of `E` in an array, which rule 5 would write as an array. Its
+**The manifest's serializers** (`fabric_manifest_serialize.hpp`) are the walker's `Serializer`s for the manifest's own
+shapes. Every member of such a type gets its shape, and the walker never names the struct that holds it.
+`ByEnum<E, T>`, which a router's `credit_counters` uses, holds a `T` per enumerator of `E` in an array, which rule 5
+would write as an array. Its
 serializer keys each entry by its enumerator's name instead:
 
 ```cpp
 template <typename E, typename T>
-struct ManifestSerializer<ByEnum<E, T>> {
-    static ManifestJson to_json(const ByEnum<E, T>& by_enum) {
-        ManifestJson out = ManifestJson::object();
+struct Serializer<manifest::ByEnum<E, T>> {
+    static SerializedJson to_json(const manifest::ByEnum<E, T>& by_enum) {
+        SerializedJson out = SerializedJson::object();
         for (const E key : enchantum::values<E>) {
-            out[visualizer::lower_enum_name(key)] = to_manifest_json(by_enum.get(key));
+            out[lower_enum_name(key)] = write_json(by_enum.get(key));
         }
         return out;
     }
-    static ByEnum<E, T> from_json(const visualizer::JsonValueReader& value);  // the inverse
+    static manifest::ByEnum<E, T> from_json(const JsonValueReader& value);  // the inverse
 };
 ```
 
@@ -81,7 +59,7 @@ The serializers:
 | `ByErisc<T>` | `{"erisc0": T, "erisc1": T, ...}`, in ERISC id order, and read in that order |
 | `ByVc<T>` | `{"vc0": T, "vc1": T, ...}`, every VC it has, in VC order, and read in that order |
 | `ByChannel<T>` | `{"ch0": T, "ch1": T, ...}`, in channel order, and read in that order |
-| `KeyedList<T>` | `{"<key>": {...members but the key}, ...}`, in list order, each element keyed by its one `Key` member, which reading puts back. `KeySpelling<T>` spells the key: a `Key<std::string>` is its own text, a `DownstreamEdge`'s number is `edge<n>`, a `Mesh`'s id is `M<mesh_id>`, a `Chip`'s id is `C<chip_id>`, a `Router`'s key is `<direction><routing_plane>`, such as `E0`, and a `VcCreditTransport`'s VC is `vc<v>`. Two elements with one key fail the writer |
+| `KeyedList<T>` | `{"<key>": {...members but the key}, ...}`, in list order, each element keyed by its one `Key` member, which reading puts back. The serializer sets `is_written_by_list_v` for `Key`, so the element's object leaves it out. `KeySpelling<T>` spells the key: a `Key<std::string>` is its own text, a `DownstreamEdge`'s number is `edge<n>`, a `Mesh`'s id is `M<mesh_id>`, a `Chip`'s id is `C<chip_id>`, a `Router`'s key is `<direction><routing_plane>`, such as `E0`, and a `VcCreditTransport`'s VC is `vc<v>`. Two elements with one key fail the writer |
 | `RouterRef` | Its path, `"M0/C7/E0"` |
 | `SenderChannelRef` | Its path, `"M0/C7/E0/channels/senders/vc0/ch1"` |
 | `BuildIdentity` | Its members; reading checks each is this build's |
@@ -94,7 +72,7 @@ fails naming it: `/meshes/M0/chips/C7/local/routers/E0/link/peer is "M0/C7", whi
 
 **By hand.** `make_manifest_json` writes the envelope, the version, file kind, vocabulary and field sets, then the
 walker's `ManifestFacts` after it. `parse_manifest_json` checks the first three and has the walker read every other key
-as a member of `ManifestFacts` (`take_manifest_members`), so a member added to `ManifestFacts` needs no edit here.
+as a member of `ManifestFacts` (`take_struct_members`), so a member added to `ManifestFacts` needs no edit here.
 
 ## Where meaning goes
 
@@ -111,7 +89,7 @@ not one per struct.
 - **Something that can be absent is a `std::optional`**, written as `null` rather than left out.
 
 So the JSON's shape is decided by choosing the model's types. A new shape is a new wrapper type with its
-`ManifestSerializer`, not code in the writer.
+`Serializer`, not code in the writer.
 
 ## The JSON
 
@@ -204,10 +182,8 @@ It also fails on:
 | What | Why |
 | --- | --- |
 | Another `file_kind` or `manifest_version` | The file isn't a manifest, or not one this reader's format describes |
-| A `run.build` other than this build's | The type names are the writing build's: `BuildIdentity`'s `ManifestSerializer` reads it as this build's own |
-| An enum spelling that names no enumerator (`parse_lower_enum_name`) | The writer writes only names from the build's enums |
-| A variant's name or `kind` that names none of its alternatives, or a name more than one enum alternative has | The writer writes each alternative so it reads back as itself |
-| A fixed-size array with another number of elements | The writer writes every element |
+| A `run.build` other than this build's | The type names are the writing build's: `BuildIdentity`'s `Serializer` reads it as this build's own |
+| What the walker refuses: an enum spelling, a variant's name or `kind`, or a fixed-size array's length the writer wouldn't write | [common/docs/SERIALIZE.md](../../common/docs/SERIALIZE.md), Reading strictly |
 | A key, path or `erisc<n>`, `ch<n>` or `vc<n>` the writer wouldn't write | Keys and paths parse with the parsers in `fabric_manifest_names.hpp` and `fabric_manifest_paths.hpp`, which accept only what the writer writes |
 | A `fields` id `field_sets` doesn't have | The manifest refers to a block it doesn't hold |
 | A `field_sets` block no `fields` names | The writer adds a block only when a `fields` names it |
@@ -240,12 +216,13 @@ and checks both layouts read into the same facts. On a mismatch it prints the fi
 naming the pointer that differs.
 - In `fabric_manifest_unit_tests`, with no device: `ManifestRoundTrip.*` runs the same round trip on hand-built facts
 with every optional part, `ManifestReader.*` each kind of failure above, `ManifestFieldSets.*` the fields layouts, and
-`ManifestSerialize.*` each of the walker's rules, written and read back, on test-only types.
+`ManifestSerialize.*` each of the manifest's serializers, written and read back. The walker's rules are tested with it
+([common/docs/SERIALIZE.md](../../common/docs/SERIALIZE.md), Tests).
 
 ## Changing the format
 
 1. A new model member needs nothing here when a rule covers its type. A shape no rule gives is a new wrapper type
-with a `ManifestSerializer` in `fabric_manifest_serialize.hpp` (writing and its inverse reading), and a
+with a `Serializer` in `fabric_manifest_serialize.hpp` (writing and its inverse reading), and a
 `ManifestSerialize` test that writes and reads it back. A key's spelling is in `fabric_manifest_names.hpp`.
 2. Update [FORMAT.md](FORMAT.md).
 3. If readers can't take the new shape as it is, bump `k_manifest_version` in `common/fabric_visualizer_files.hpp`.
