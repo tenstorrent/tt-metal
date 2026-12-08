@@ -18,8 +18,6 @@ namespace tt::tt_fabric::decode {
 
 namespace {
 
-using json = nlohmann::ordered_json;
-
 // A free_slots register's full read: where it is below its router's node, the count the router reads, and when.
 struct FreeSlotsRead {
     std::string path;
@@ -139,19 +137,6 @@ std::vector<SenderChannelUncredited> analyze_uncredited_at_peer(
             }
         }
     }
-    return out;
-}
-
-json make_uncredited_at_peer_json(const std::optional<UncreditedAtPeer>& uncredited_at_peer) {
-    if (!uncredited_at_peer.has_value()) {
-        return json(nullptr);
-    }
-    json out;
-    out["value"] = uncredited_at_peer->value;
-    out["producer_edge"] = uncredited_at_peer->producer_edge;
-    out["producer_uncredited"] = uncredited_at_peer->producer_uncredited;
-    out["unsent"] = uncredited_at_peer->unsent;
-    out["read_apart_ns"] = uncredited_at_peer->read_apart_ns;
     return out;
 }
 
