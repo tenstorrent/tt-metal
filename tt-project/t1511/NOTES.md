@@ -75,3 +75,58 @@ path sets); numerics first on real Q/K/V at 10 s and 15 s; timing pairs on blx04
   config, chunk sizes, logical_n, kernel config); DONE.json at the end. RESULT.txt / RESULT15.txt end with `CHAIN1511A DONE`.
 - Next step once the dumps are there: CPU bf16 emulation of exact against lazy (through fasth3-cpu): max and mean error of
   the op output, share of K-chunk steps over the threshold (redo rate); stop if the error is above what the sparse rule gives.
+
+### Results of run 5632 (12-08, to 10:30 EST)
+- Dumps done: blx04 broker job 133 (10 s, ex4s-n243-f6-e-s44) and job 137 (15 s, ex4s-n362-f6-e-s44), both exit 0, 6 dump
+  folders each, clip kept (chain1511a.results, chain1511b.results; RESULT.txt / RESULT15.txt in /home/smarton/fasth3/data/t1511).
+- Kernel facts for the emulation: K order a device sees = own K, then ring +1, -1, +2, -2 ... (ring_id_sequencer.hpp 44-80);
+  chunks past logical_n skipped, the boundary chunk masked; Q chunk 256 tokens, K chunk 512; every CB bf16 (streaming
+  runs only with fp32 dest accumulation off, factory 1904).
+- CPU numerics (emul1511.py through fasth3-cpu; Q devices 0 and 3, 2 of 14 local heads, forwards 1 and 4, blocks 0, 23, 46;
+  tables numerics-10s.md, numerics-15s.md; error = mean abs error / mean abs reference):
+
+  | | 10 s | 15 s |
+  |---|---|---|
+  | lazy against exact: error / max abs / 1-PCC | 0.85 % / 8 / 6.4e-5 | 1.0 % / 10 / 9.7e-5 |
+  | exact against float64 | 2.60 % | 2.56 % |
+  | lazy against float64 | 2.60 % | 2.55 % |
+  | emulated exact against the device's out | 3.7 % | 3.2 % |
+  | device's out against float64 | 4.2 % | 3.7 % |
+  | redo steps (growth over 16 ln2 / scale) | 61 of 21744 (0.28 %) | 34 of 21408 (0.16 %) |
+  | growth over 28 ln2 / scale | 0 | 1 (a redo step) |
+
+  Read: lazy is as close to float64 as today's exact path; the lazy-exact difference is about a third of the op's own bf16
+  error. Redo steps are rare and nearly all in the Q device's own K (first ring iteration, first 31 K steps), so
+  speculate + redo pays: the stop check on the CPU error does not fire. Limits: the emulation is not bit-exact against
+  the device (rounding assumed nearest per tile, HiFi2 multiplier and fast exp not modelled; `--exp fast` gave 1.04 % on
+  one folder); 2 of 14 heads.
+- Host-side switch written, NOT built yet (code commit on this branch): `lazy_rescale` (bool, default false) on
+  SDPAProgramConfig (sdpa_config.hpp), nanobind argument + property + repr, `SDPA_LAZY_RESCALE=1` appended to the compute
+  kernel's defines only (ring_joint_sdpa_program_factory.cpp ~3405), and attention_minimax_h3.py sets it on the dense ring
+  config only under MINIMAX_H3_DENSE_LAZY_RESCALE=1 (default off). The program hash covers the whole program_config
+  (ring_joint_sdpa_device_operation.cpp 1301, 1351). The kernel does not read the define yet.
+- Code points verified for the kernel body (compute_streaming.hpp = CS, sdpa_streaming_common.hpp = SC, factory = PF):
+  accumulator CBs are bf16 and exactly one chunk deep (PF 2599-2606: qk_im Sq x Sk, out_im_A/B Sq x vDHt, max/sum/
+  exp_max_diff Sq_chunk_t), so pop + reserve returns to the same memory and prev.out can take L1-accumulating packs at
+  absolute offsets without a pop; K^T is popped at CS 1224-1228 (a redo must come before it); in ring mode Q is popped by
+  the caller (CS 2756-2760); the provided mask is popped per subblock (CS 1133, 1143), the lightweight mask stays fronted;
+  with reduce_trigger PACK posts UNPACK_MATH_DONE (CS 1110-1112) and FPU_SFPU (CS 1191-1193): a redo reruns the reduce with
+  the same trigger or passes trigger=false; cur.sum restarts by itself (global_col_base == 0 overwrites, CS 340-429); the
+  caller pops prev.max / prev.sum (CS 2732-2735) and swaps (CS 2741): a lazy chunk skips these and pops only cur.max;
+  with several Q per core the state goes through cb_out / cb_sum_out / cb_max_out (CS 2578-2589) and prev is the staging
+  CBs after a restore (CS 2389-2397): no lazy on K0 after a restore; salad_correct_fused is SC 292-366; the sparse
+  kernel's in-place pattern is SP 154-211, 954-972, 1241-1253; its growth sync is SP 752-764; LREG13 shift SP 877-887.
+
+### Exact next step
+1. Build the tree with the host-side switch: `ttp detach build1511 --cores 8 -- tt-project/harness/bin/fasth3-build --tree <code commit>`
+   (check `fasth3-build --key <head>` first), then one Flash dense run with the switch off: clip byte-equal to task 1488's.
+2. Kernel body in compute_streaming.hpp under `#ifdef SDPA_LAZY_RESCALE` (design above; lay the .hpp over the build as
+   prep1511.sh does), check the kernel text size, unit test by exact id, then the blx04 timing pair (stop under 0.1 s a
+   clip at both lengths), the picture-lines rule file with sha256 before any clip, picture rows, landing.
+
+### The host-side switch is not committed: a pre-commit hook fails on a file this task may not touch
+`git commit` of the 4 code files fails at hook `check-models-do-not-import-tests`: "models/tt_dit/tools/diffvae_bench.py:756:
+from tests.scripts.common import ..." (an LTX file, the same line is in 59c3debd2a7d; the hook scans all of models/ when a
+models/ file is staged). I did not skip the hook and did not edit the LTX file (LTX stop). The change is in the worktree
+(4 files modified) and saved as tt-project/t1511/host-switch.patch (`git apply` on 59c3debd2a7d). Where "code commit" is
+written above, read: this patch. The coordinator decides how commits under models/ pass this hook.

@@ -1,0 +1,114 @@
+diff --git a/models/tt_dit/models/transformers/minimax_h3/attention_minimax_h3.py b/models/tt_dit/models/transformers/minimax_h3/attention_minimax_h3.py
+index 212ea861acec..abc172578781 100644
+--- a/models/tt_dit/models/transformers/minimax_h3/attention_minimax_h3.py
++++ b/models/tt_dit/models/transformers/minimax_h3/attention_minimax_h3.py
+@@ -5,6 +5,7 @@
+ from __future__ import annotations
+ 
+ import math
++import os
+ from collections.abc import Collection
+ 
+ import torch
+@@ -252,6 +253,8 @@ class MiniMaxH3Attention(Module):
+         # QK^T and softmax @ V fidelity: the env flag, else the caller's `sdpa_matmul_fidelity` (None keeps the
+         # op's HiFi2). Only the ring joint SDPA path honours it: the exp ring path does not pass it.
+         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
++        # Dense ring joint SDPA only: the compute kernel's lazy streaming-softmax rescale. Off by default.
++        self._dense_lazy_rescale = os.environ.get("MINIMAX_H3_DENSE_LAZY_RESCALE", "0") == "1"
+ 
+         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+             mesh_device.arch(),
+@@ -955,5 +958,9 @@ class MiniMaxH3Attention(Module):
+     def _ring_sdpa_program_config(self, seq_local: int) -> ttnn.SDPAProgramConfig:
+         """The per-device length's class pin on the dynamic-length path, else the length-keyed table."""
+         if self._ring_sdpa_configs is None:
+-            return self._sdpa_program_config(seq_local, ring=True)
+-        return self._ring_sdpa_configs[length_class(seq_local).name]
++            config = self._sdpa_program_config(seq_local, ring=True)
++        else:
++            config = self._ring_sdpa_configs[length_class(seq_local).name]
++        if self._dense_lazy_rescale:
++            config.lazy_rescale = True  # both sources feed the dense ring op only
++        return config
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_program_factory.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_program_factory.cpp
+index d1dd7a3150d8..f4552c583f4d 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_program_factory.cpp
+@@ -3402,6 +3402,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
+     reader_kernel.named_compile_time_args.emplace_back(
+         "v_row_Wt", input_tensor_v.padded_shape()[3] / tt::constants::TILE_WIDTH);
+     compute_kernel.defines = kernel_defines;
++    // Compute kernel only: the reader and writer share `defines` and do not read this one.
++    if (args.program_config.has_value() && args.program_config->lazy_rescale) {
++        compute_kernel.defines.emplace_back("SDPA_LAZY_RESCALE", "1");
++    }
+     compute_kernel.config = ComputeConfigDescriptor{
+         .math_fidelity = math_fidelity,
+         .fp32_dest_acc_en = fp32_dest_acc_en,
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp
+index d1930931542d..a5dadee2e73c 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa_config.hpp
+@@ -33,6 +33,9 @@ struct SDPAProgramConfig {
+     // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
+     // default, 8 on Wormhole and 2 on Blackhole.
+     std::optional<uint32_t> min_blocked_pack_tiles;
++    // Ring joint SDPA compute kernel only (Flash dense; ignored by the other ops): skip the streaming-softmax rescale
++    // on K chunks whose row max grows by at most 16 ln2 / scale. Off compiles the same kernel as without the field.
++    bool lazy_rescale = false;
+ };
+ 
+ // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and
+diff --git a/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp b/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
+index 0fe962812133..d15c82a314c2 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/transformer_nanobind.cpp
+@@ -39,7 +39,8 @@ void py_module(nb::module_& mod) {
+                 uint32_t,
+                 std::optional<tt::tt_metal::MathFidelity>,
+                 bool,
+-                std::optional<uint32_t>>(),
++                std::optional<uint32_t>,
++                bool>(),
+             nb::kw_only(),
+             nb::arg("compute_with_storage_grid_size"),
+             nb::arg("sub_core_grids") = nb::none(),
+@@ -50,7 +51,8 @@ void py_module(nb::module_& mod) {
+             nb::arg("k_splits") = 1,
+             nb::arg("matmul_math_fidelity") = nb::none(),
+             nb::arg("segmented_accumulation") = false,
+-            nb::arg("min_blocked_pack_tiles") = nb::none())
++            nb::arg("min_blocked_pack_tiles") = nb::none(),
++            nb::arg("lazy_rescale") = false)
+         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
+         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
+         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
+@@ -61,11 +63,16 @@ void py_module(nb::module_& mod) {
+         .def_rw("matmul_math_fidelity", &SDPAProgramConfig::matmul_math_fidelity)
+         .def_rw("segmented_accumulation", &SDPAProgramConfig::segmented_accumulation)
+         .def_rw("min_blocked_pack_tiles", &SDPAProgramConfig::min_blocked_pack_tiles)
++        .def_rw(
++            "lazy_rescale",
++            &SDPAProgramConfig::lazy_rescale,
++            "Flash dense only: skip the streaming-softmax rescale on K chunks whose row max grows by at most "
++            "16 ln2 / scale (ring joint SDPA compute kernel)")
+         .def("__repr__", [](const SDPAProgramConfig& config) {
+             return fmt::format(
+                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
+                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, k_splits={}, "
+-                "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={})",
++                "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, lazy_rescale={})",
+                 config.compute_with_storage_grid_size,
+                 config.sub_core_grids,
+                 config.q_chunk_size,
+@@ -75,7 +82,8 @@ void py_module(nb::module_& mod) {
+                 config.k_splits,
+                 config.matmul_math_fidelity,
+                 config.segmented_accumulation,
+-                config.min_blocked_pack_tiles);
++                config.min_blocked_pack_tiles,
++                config.lazy_rescale);
+         });
+ 
+     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")
