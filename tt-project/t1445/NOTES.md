@@ -349,7 +349,7 @@ Next wake, in order:
    not known. Each rows note carries the data folder's size (last line of FINAL.txt).
 5. `ttp obligation receipt o569 "<evidence>"`, tp-commit NOTES.md, result.json `done` with the chat `message`.
 
-## Run 5361 (12-08): final rows read, notes posted, hand-off done
+## Run 5361 (12-07 16:50 PST): final rows read, notes posted, hand-off done
 
 - Read post/FINAL.txt, RULE.txt, HITCH-s56.txt, BG-SvO.txt and four crop sheets (quills S6 s42, centre O6 s44, sign diff S6 s42, eyes S6 s43).
 - Posted `ROWS flash-port background`, `ROWS flash port S`, `ROWS flash port O`, `ROWS flash verdict`; receipt on o569.
