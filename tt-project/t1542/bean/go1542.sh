@@ -70,6 +70,10 @@ waitfree() {  # $1 the aliases to try: two free looks in a row on one of them; t
     sleep 150
   done
 }
+if [ "${1:-}" = --probe ]; then  # the task's wake check (coordinator update of 18:26 EST 12-08): one look, starts nothing
+  for a in $CAND; do free "$a" && { echo "task 1542: $a reads free now: relaunch the chain to stage the render there"; exit 0; }; echo "$why" > "$D/go1542.probe.$a"; done
+  echo "task 1542: waits for yyz2-d30u08 or yyz2-c31u02 to read free (Quad's row, memory, disk, no other render)"; exit 1
+fi
 launch() {
   timeout 60 $SSH "$A" "mkdir -p $T/detach && cd $T/detach && rm -f bean-ref.rc && { setsid nohup bash -c 'env CPUS=$CPUS THREADS=$THREADS NEED_GB=$MEM_GB bash $T/bin/job1542.sh >> bean-ref.log 2>&1; echo \$? > bean-ref.rc' > /dev/null 2>&1 < /dev/null & }" < /dev/null
 }
