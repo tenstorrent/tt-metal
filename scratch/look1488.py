@@ -5,6 +5,7 @@ Reads raw I420 frames (BT.601 limited range, what utils/yuv_d2h.py writes) throu
 Writes crops-s<seed>.png, frames-s<seed>.png, diff.txt and, for seed 44, diff-s44.mp4.
 The mp4 step replaces this process with ffmpeg (os.execvp), so there is one CPU process at a time.
 """
+
 import os
 import shutil
 import sys
@@ -14,20 +15,21 @@ import numpy as np
 
 cv2.setNumThreads(4)
 
-ROOT = "/home/smarton/fasth3/data/t1488/out-98a330c029b2"
-OUT = "/home/smarton/fasth3/data/t1488/post-look"
-W, H, N = 1344, 768, 243
+ROOT = os.environ.get("LOOK_ROOT", "/home/smarton/fasth3/data/t1488/out-98a330c029b2")
+OUT = os.environ.get("LOOK_OUT", "/home/smarton/fasth3/data/t1488/post-look")
+SUF = os.environ.get("LOOK_SUF", "1")  # label suffix: flashon1 / flashoff1, or 15 for flashon15 / flashoff15
+W, H, N = 1344, 768, int(os.environ.get("LOOK_N", "243"))
 FRAME_BYTES = W * H * 3 // 2
 SEEDS = (42, 43, 44)
 CROP_FRAMES = (8, 24, 120)
-SHEET_FRAMES = (0, 8, 24, 60, 120, 180, 242)
+SHEET_FRAMES = (0, 8, 24, 60, 120, 180, 242) if N == 243 else (0, 8, 24, 60, 120, 240, N - 1)
 CX, CY, CW, CH = 100, 330, 320, 240
 PANE = (448, 256)
 GAIN = 8
 
 
 def path(arm, seed):
-    return f"{ROOT}/flash{arm}1/frames/flash{arm}1-ex4s-n{N}-f6-e-s{seed}.yuv"
+    return f"{ROOT}/flash{arm}{SUF}/frames/flash{arm}{SUF}-ex4s-n{N}-f6-e-s{seed}.yuv"
 
 
 def load(arm, seed):
