@@ -777,6 +777,14 @@ def build_tracy_command(
     host memory until exit. `push_device_to_tracy=False` is its --disable-device-data-push-to-tracy:
     device markers still go to the device log the ops report is built from, but not into the tracy
     stream, whose capture tool only needs the host side.
+
+    A dumped run also turns off the raw per-marker device log (--disable-device-data-dump-to-files).
+    The dump exists for runs too big to hold, and the raw log is that same size again on DISK: it is
+    one row per marker of every core of every chip, while the ops report is built from the C++
+    post-processor's per-program report, which this command always leaves on (it never passes
+    --no-runtime-analysis). GLM-5.3-Flash on a 32-chip BH Galaxy, 2026-12-07: the dumped retry of an
+    OOM-killed profile wrote a 316 GB profile_log_device.csv next to a 481 MB cpp_device_perf_report.csv,
+    filled the root disk inside prefill, and every profile after it stopped at the disk floor.
     """
     cmd = [
         sys.executable,
@@ -785,7 +793,7 @@ def build_tracy_command(
         "-v",
         "-r",
         "-p",
-        *(["--dump-device-data-mid-run"] if mid_run_dump else []),
+        *(["--dump-device-data-mid-run", "--disable-device-data-dump-to-files"] if mid_run_dump else []),
         *([] if push_device_to_tracy else ["--disable-device-data-push-to-tracy"]),
         "-o",
         str(out_dir),

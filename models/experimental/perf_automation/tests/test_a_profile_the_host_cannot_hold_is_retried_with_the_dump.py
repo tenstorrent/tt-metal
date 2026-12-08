@@ -147,3 +147,22 @@ def test_without_a_drain_nothing_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(probes, "profiler_drain_plugin", lambda root: None)
     cmds, _, out = _run(tmp_path, monkeypatch, first_code=1, oom_on_first=True)
     assert len(cmds) == 1 and isinstance(out, probes.TracyRunError)
+
+
+_RAW_LOG_OFF = "--disable-device-data-dump-to-files"
+
+
+def test_the_dumped_retry_does_not_write_the_raw_device_log(tmp_path, monkeypatch):
+    """The same run that could not be held in RAM is that size again as a raw per-marker CSV on disk
+    (316 GB on the incident); the ops report reads the C++ post-processor's report instead."""
+    cmds, _, out = _run(tmp_path, monkeypatch, first_code=1, oom_on_first=True)
+    assert _RAW_LOG_OFF not in cmds[0], "a run that fits now loses its raw device log"
+    assert _RAW_LOG_OFF in cmds[1], "the dumped retry still writes every marker to disk"
+    assert "--no-runtime-analysis" not in cmds[1], "the report the ops CSV is built from was turned off"
+
+
+def test_the_raw_log_switch_travels_only_with_the_dump():
+    off = probes.build_tracy_command("t.py", None, "/tmp/out", mid_run_dump=False)
+    on = probes.build_tracy_command("t.py", None, "/tmp/out", mid_run_dump=True)
+    assert _RAW_LOG_OFF not in off and _RAW_LOG_OFF in on
+    assert on.index(_RAW_LOG_OFF) < on.index("-m", 3), "a tracy option, before -m pytest"
