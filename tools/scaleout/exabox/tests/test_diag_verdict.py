@@ -234,6 +234,14 @@ class TestVerdict(unittest.TestCase):
             ["Final verdict: INCOMPLETE (not a fault): eth_status did not finish", "Repair recommendation: none"],
         )
 
+    def test_a_phase_of_only_skipped_checks_rolls_up_to_skip(self):
+        skipped = Phase(name="eth_status", checks=[Check(name="gate", status=SKIP), Check(name="read", status=SKIP)])
+        skipped.rollup()
+        self.assertEqual(skipped.status, SKIP)
+        mixed = Phase(name="eth_status", checks=[Check(name="gate", status=SKIP), Check(name="read", status=PASS)])
+        mixed.rollup()
+        self.assertEqual(mixed.status, PASS)
+
     def test_a_setup_error_is_loud_but_not_a_fault_and_never_a_pass(self):
         gap = Check(
             name="mem_bench",

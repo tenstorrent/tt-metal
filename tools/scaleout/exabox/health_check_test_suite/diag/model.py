@@ -62,4 +62,5 @@ class Phase:
             # A stage that could not run is never a PASS.
             self.status = WARN
         elif self.checks:
-            self.status = PASS
+            # A phase whose checks all skipped checked nothing.
+            self.status = PASS if any(c.status != SKIP for c in self.checks) else SKIP

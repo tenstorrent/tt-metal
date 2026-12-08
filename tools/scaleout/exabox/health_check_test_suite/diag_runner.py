@@ -322,18 +322,14 @@ def recount_after_tests(snapshot: Callable[[], dict]) -> Check:
     return pcie_enum_check(snap.get("device_info") or [], name)
 
 
-def _finish(report: dict, phase: Phase, t0: float, *, summary: bool, all_skip_stays_skip: bool = False) -> None:
+def _finish(report: dict, phase: Phase, t0: float, *, summary: bool) -> None:
     """Time, roll up, record and print a phase.
 
     ``summary`` prints the grouped per-check summary; without it the phase gets
     one rollup line, for phases that print their own per-step lines as they run.
-    ``all_skip_stays_skip`` keeps a phase that only skipped at SKIP rather than
-    rolling it up to PASS, for the optional-tool phases where no reading at all
-    must not read as a clean one.
     """
     phase.duration_s = time.time() - t0
-    if not all_skip_stays_skip or any(c.status != SKIP for c in phase.checks):
-        phase.rollup()
+    phase.rollup()
     report["phases"][phase.name] = asdict(phase)
     if summary:
         print_phase_summary(phase.name, report["phases"][phase.name])
@@ -358,7 +354,7 @@ def _print_overall(report: dict) -> None:
         if status == PASS:
             print(f"    {phase_name:14} {status}")
             continue
-        bad = [c for c in p["checks"] if c["status"] in (WARN, FAIL)]
+        bad = [c for c in p["checks"] if c["status"] in (WARN, FAIL) or (c.get("data") or {}).get(SETUP_ERROR)]
         if bad:
             items = ", ".join(f"{c.get('ip','other')}:{c['name']}={c['status']}" for c in bad)
             print(f"    {phase_name:14} {status}{note} — {items}")
@@ -606,8 +602,7 @@ def run_diag(
             lambda: run_eth_status(tt_metal_path, p, dry_run, logs_dir / p.name, interval_s=5),
         )
         p.duration_s = time.time() - t
-        if any(c.status != SKIP for c in p.checks):
-            p.rollup()
+        p.rollup()
         eth_after_phases.append(p)
 
     begun: set[str] = set()  # stages whose stage-start fired: each gets its stage-end
@@ -647,7 +642,7 @@ def run_diag(
 
         _guarded(reset_phase, "reset_loop", FAIL, _resets)
     # reset_loop prints its own per-reset lines as they run; rollup line only.
-    _finish(report, reset_phase, t0, summary=False, all_skip_stays_skip=True)
+    _finish(report, reset_phase, t0, summary=False)
     _end("reset", reset_phase)
     fold_post_reset_snapshots(report, post_reset_phases)
     for p in eth_after_phases:
@@ -746,7 +741,7 @@ def run_diag(
                     report["phases"][snap_phase.name] = asdict(snap_phase)
 
             _guarded(retest_phase, "retest", FAIL, _retest)
-        _finish(report, retest_phase, t0, summary=False, all_skip_stays_skip=True)
+        _finish(report, retest_phase, t0, summary=False)
 
     # Phase 3b': the bus-bar stage (diag/busbar.py): the tier's load steps with the trays' HSCs polled.
     busbar_phase = None
@@ -774,7 +769,7 @@ def run_diag(
                     quiet_cap_s=SMOKE_S if smoke else None,
                 ),
             )
-        _finish(report, busbar_phase, t0, summary=True, all_skip_stays_skip=True)
+        _finish(report, busbar_phase, t0, summary=True)
         _end("busbar", busbar_phase)
 
     # Phase 3b'': the links stage (diag/links.py): the pair test, and the sweep after a link fault.
@@ -836,7 +831,7 @@ def run_diag(
                     cable_layouts=cfg.get("cable_layouts"),
                 ),
             )
-        _finish(report, links_phase, t0, summary=True, all_skip_stays_skip=True)
+        _finish(report, links_phase, t0, summary=True)
         _end("links", links_phase)
 
     # Phase 3c: the PCIe AER counts the load added (pcie_aer_diff), read before the post-test reset re-enumerates the
@@ -867,7 +862,7 @@ def run_diag(
                 tt_metal_path, cfg, post_reset_phase, tt_smi_path, dry_run, logs_dir, gate=reset_gate, hook=hook
             ),
         )
-        _finish(report, post_reset_phase, t0, summary=False, all_skip_stays_skip=True)
+        _finish(report, post_reset_phase, t0, summary=False)
         _end("end", post_reset_phase)
 
     # Phase 4b: the trays' power after the load and the resets, judged against the
@@ -887,7 +882,7 @@ def run_diag(
         )
 
     _guarded(power_phase, "tray_power", WARN, _power)
-    _finish(report, power_phase, t0, summary=True, all_skip_stays_skip=True)
+    _finish(report, power_phase, t0, summary=True)
 
     # Phase 5: triage tools, from tools/scaleout/kmd_triage in this repo.
     triage_phase = Phase(name="triage")
@@ -929,7 +924,7 @@ def run_diag(
             WARN,
             lambda: run_eth_status(tt_metal_path, eth_phase, dry_run, logs_dir),
         )
-    _finish(report, eth_phase, t0, summary=True, all_skip_stays_skip=True)
+    _finish(report, eth_phase, t0, summary=True)
     _end("eth", eth_phase)
 
     # Phase 7: the QSFP tests, when the host has the package. Last,
@@ -965,7 +960,7 @@ def run_diag(
                 detected_rev=report.get("detected_board_rev"),
             ),
         )
-    _finish(report, qsfp_phase, t0, summary=True, all_skip_stays_skip=True)
+    _finish(report, qsfp_phase, t0, summary=True)
 
     # The stage captures' findings, the SEL and the kernel log since the run began:
     # evidence for the verdict rather than findings, so the phase never votes.
@@ -979,7 +974,7 @@ def run_diag(
         SKIP,
         lambda: capture_events(captures_phase, dry_run, logs_dir, started, sel_read.result()),
     )
-    _finish(report, captures_phase, t0, summary=True, all_skip_stays_skip=True)
+    _finish(report, captures_phase, t0, summary=True)
     # A PSU that lost AC during the run gates: the run's loads ran on a short feed.
     psu_phase = Phase(name="psu_ac")
     _guarded(
@@ -989,7 +984,7 @@ def run_diag(
         lambda: check_psu_ac(psu_phase, sel_power(sel_read.result()), sel_power_lines(dry_run)),
     )
     _guarded(psu_phase, SEL_THERMAL, SKIP, lambda: check_sel_thermal(psu_phase, started, dry_run))
-    _finish(report, psu_phase, time.time(), summary=True, all_skip_stays_skip=True)
+    _finish(report, psu_phase, time.time(), summary=True)
 
     # Phase 8: the sys-triage bundle, when the host has the package. After the
     # QSFP tests for the same reason they follow triage: it opens every chip
@@ -1019,7 +1014,7 @@ def run_diag(
                 bmc_password=bmc_password,
             ),
         )
-    _finish(report, sys_triage_phase, t0, summary=True, all_skip_stays_skip=True)
+    _finish(report, sys_triage_phase, t0, summary=True)
 
     # Phase 9: the ERISC debug dump. After every phase that drives the unit,
     # because it opens every chip and because what it records is the state
@@ -1040,7 +1035,7 @@ def run_diag(
             SKIP,
             lambda: run_erisc_debug(tt_metal_path, erisc_phase, dry_run, logs_dir, erisc_elf_dir),
         )
-    _finish(report, erisc_phase, t0, summary=True, all_skip_stays_skip=True)
+    _finish(report, erisc_phase, t0, summary=True)
 
     # Phase 10: the AER errors over the run, on a tier with aer_diff. Last, so the window spans every phase that
     # opens the chips, the ERISC debug dump included, and whatever was skipped. It reads only host sysfs. Left out
@@ -1048,7 +1043,7 @@ def run_diag(
     if aer and aer_phase:  # the same phase as pcie_aer_diff above, which was read before the post-test reset
         t0 = time.time()
         _guarded(aer_phase, "pcie_aer_delta", WARN, lambda: aer_phase.add(aer.check()))
-        _finish(report, aer_phase, t0, summary=True, all_skip_stays_skip=True)
+        _finish(report, aer_phase, t0, summary=True)
 
     ended = datetime.now(timezone.utc)
     report["ended_utc"] = ended.isoformat()
