@@ -349,3 +349,23 @@ PCC is unchanged by the split (every stage within 0.0005 of one chip).
 | RoPE (68), KV concat (68), concat_heads (34), eltwise (238) | 3.0 | |
 
 Next: DRAM-sharded matmuls for the M = 64 expert, and a matmul-based expert attention (GQA heads stacked as rows) so it can use all cores.
+
+### 2026-12-08: Expert matmuls and L1 activations
+
+The DRAM-sharded matmul recipe (the usual decode trick) is out: it only supports M = 32 rows (`in0 tensor height of tile height`), and the expert has 64. Sweeping explicit `MatmulMultiCoreReuseMultiCast1DProgramConfig`s instead (M = 64, bf8 weights, µs):
+
+| [64,K]×[K,N] | default, DRAM act. | best 1D, L1 act. | config |
+|---|---|---|---|
+| qkv 1216×4096 | 29.3 | 24.0 | per_core_N 4, in0_block_w 2, 32 cores |
+| o 2048×1216 | 36.9 | **13.9** | per_core_N 1, in0_block_w 16, 38 cores |
+| gate/up 1216×4608 | 30.9 | 24.6 | per_core_N 4, in0_block_w 2, 36 cores |
+| down 4608×1216 | 78.2 | **26.9** | per_core_N 1, in0_block_w 16, 38 cores |
+
+Rule used (`_pc64`): the widest in0 block that divides K (max 16 tiles), and the fewest cores along N with ≤ 40 cores. All 64-row expert activations now stay in L1.
+
+| | before | after |
+|---|---|---|
+| One denoise step | 20.1 ms | **14.7 ms** |
+| Full forward, 1 chip | 220.9 ms | **193.4 ms** |
+| Full forward, 1×4 mesh (2 links, now default) | 166.7 ms | **139.6 ms** |
+| Actions PCC | 0.99941 | 0.99941 |

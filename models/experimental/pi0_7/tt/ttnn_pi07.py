@@ -41,7 +41,7 @@ def _matmul_cfg(fidelity=ttnn.MathFidelity.HiFi2, fp32_acc=False):
 
 
 def _ccl_kwargs():
-    return {"num_links": int(os.environ.get("PI07_CCL_LINKS", "1")), "topology": ttnn.Topology.Linear}
+    return {"num_links": int(os.environ.get("PI07_CCL_LINKS", "2")), "topology": ttnn.Topology.Linear}
 
 
 class TtPi07:
@@ -54,6 +54,7 @@ class TtPi07:
         assert self.prefix_len % 32 == 0, self.prefix_len
         assert self.prefix_len + cfg.action_horizon <= cfg.sliding_window, "local/global masks assumed equal"
         self.w_dtype = w_dtype
+        self._pc_cache = {}
         # Gemma3's residual carries outliers up to ~3e5; PI07_RESID=fp32 keeps the prefix residual stream in fp32
         self.resid_dtype = ttnn.float32 if os.environ.get("PI07_RESID") == "fp32" else ttnn.bfloat16
         # matmul accuracy: bf16 accumulation over K=2560/10240 is the main source of prefix K/V drift
@@ -241,11 +242,53 @@ class TtPi07:
         x = ttnn.reduce_scatter(x, 3, **_ccl_kwargs())
         return ttnn.all_gather(x, 3, **_ccl_kwargs())
 
+    # The expert's 64-row activations live in L1 and its matmuls use tuned 1D configs (see post_mortem.md);
+    # 64 rows identifies the suffix, every other activation is either 832 rows (prefix) or a single tile.
+    def _mc(self, x):
+        return ttnn.L1_MEMORY_CONFIG if x.shape[-2] == SUFFIX_ROWS else ttnn.DRAM_MEMORY_CONFIG
+
+    def _pc64(self, k, n):
+        """1D multicast config for [64, k] x [k, n]: wide in0 blocks, ~40 cores along N (sweep in post_mortem.md)."""
+        key = (k, n)
+        if key not in self._pc_cache:
+            kt, nt = k // 32, n // 32
+            pcn = next(d for d in range(1, nt + 1) if nt % d == 0 and nt // d <= 40)
+            ibw = max(d for d in range(1, 17) if kt % d == 0)
+            g = self.device.compute_with_storage_grid_size()
+            self._pc_cache[key] = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=(g.x, g.y),
+                in0_block_w=ibw,
+                out_subblock_h=1,
+                out_subblock_w=max(d for d in (1, 2, 4) if pcn % d == 0),
+                per_core_M=SUFFIX_ROWS // 32,
+                per_core_N=pcn,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=True,
+            )
+        return self._pc_cache[key]
+
     def _linear(self, x, w, b=None):
-        return ttnn.linear(x, w, bias=b, compute_kernel_config=self.mm_cfg, dtype=ttnn.bfloat16)
+        pc = self._pc64(w.shape[-2], w.shape[-1]) if x.shape[-2] == SUFFIX_ROWS and b is None else None
+        return ttnn.linear(
+            x,
+            w,
+            bias=b,
+            program_config=pc,
+            compute_kernel_config=self.mm_cfg,
+            dtype=ttnn.bfloat16,
+            memory_config=self._mc(x),
+        )
 
     def _norm(self, x, weight, bias=None):
-        return ttnn.rms_norm(x, weight=weight, bias=bias, epsilon=self.cfg.eps, compute_kernel_config=self.norm_cfg)
+        return ttnn.rms_norm(
+            x,
+            weight=weight,
+            bias=bias,
+            epsilon=self.cfg.eps,
+            compute_kernel_config=self.norm_cfg,
+            memory_config=self._mc(x),
+        )
 
     def embed_images(self, pixels):
         cfg = self.cfg
@@ -273,16 +316,21 @@ class TtPi07:
     def _attention(self, x, L, rope, mask, kv_prefix=None):
         cfg = self.cfg
         qkv = self._linear(x, L["qkv"])
+        mc = self._mc(x)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            qkv, num_heads=cfg.num_heads // L["tp"], num_kv_heads=cfg.num_kv_heads // L["tp"], transpose_k_heads=False
+            qkv,
+            num_heads=cfg.num_heads // L["tp"],
+            num_kv_heads=cfg.num_kv_heads // L["tp"],
+            transpose_k_heads=False,
+            memory_config=mc,
         )
         q, k = self._norm(q, L["q_norm"]), self._norm(k, L["k_norm"])
         q = ttnn.experimental.rotary_embedding(q, *rope)
         k = ttnn.experimental.rotary_embedding(k, *rope)
         kv = (k, v)
         if kv_prefix is not None:
-            k = ttnn.concat([kv_prefix[0], k], dim=2)
-            v = ttnn.concat([kv_prefix[1], v], dim=2)
+            k = ttnn.concat([kv_prefix[0], k], dim=2, memory_config=mc)
+            v = ttnn.concat([kv_prefix[1], v], dim=2, memory_config=mc)
         sdpa = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
             q_chunk_size=64,
@@ -298,13 +346,15 @@ class TtPi07:
             scale=cfg.query_pre_attn_scalar**-0.5,
             program_config=sdpa,
             compute_kernel_config=self.sdpa_cfg,
+            memory_config=mc,
         )
-        o = self._linear(ttnn.experimental.nlp_concat_heads(a), L["o"])
+        o = self._linear(ttnn.experimental.nlp_concat_heads(a, memory_config=mc), L["o"])
         return (self._all_reduce(o) if L["tp"] > 1 else o), kv
 
     def _mlp(self, x, L):
-        g = ttnn.gelu(self._linear(x, L["gate"]), fast_and_approximate_mode=False)
-        d = self._linear(ttnn.multiply(g, self._linear(x, L["up"])), L["down"])
+        mc = self._mc(x)
+        g = ttnn.gelu(self._linear(x, L["gate"]), fast_and_approximate_mode=False, memory_config=mc)
+        d = self._linear(ttnn.multiply(g, self._linear(x, L["up"]), memory_config=mc), L["down"])
         return self._all_reduce(d) if L["tp"] > 1 else d
 
     def backbone_layer(self, x, i, inp):
@@ -334,10 +384,11 @@ class TtPi07:
             rope = inp["suffix_rope"][cfg.is_global(i)]
             sc, sh, g = m["input_layernorm"]
             a, _ = self._attention(self._norm(x, sc, sh), L, rope, inp["suffix_mask"], kv_prefix=kvs[i])
-            x = ttnn.add(x, ttnn.multiply(self._norm(a, L["post_attn"]), g))
+            L1 = ttnn.L1_MEMORY_CONFIG
+            x = ttnn.add(x, ttnn.multiply(self._norm(a, L["post_attn"]), g, memory_config=L1), memory_config=L1)
             sc, sh, g = m["pre_feedforward_layernorm"]
             f = self._mlp(self._norm(x, sc, sh), L)
-            x = ttnn.add(x, ttnn.multiply(self._norm(f, L["post_ffw"]), g))
+            x = ttnn.add(x, ttnn.multiply(self._norm(f, L["post_ffw"]), g, memory_config=L1), memory_config=L1)
         sc, sh = self.final_mods[step]
         return self._linear(self._norm(x, sc, sh), self.act_out_w, self.act_out_b)
 
