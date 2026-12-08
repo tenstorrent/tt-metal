@@ -366,3 +366,33 @@ Next (exact):
   open; softmax and max reduce: no cut.
 - Posted: ROWS note 1/3 and 2/3. Left: per-core split (or report open), 15 s reconcile lines, ROWS 3/3,
   `ttp obligation progress o569` then `receipt`, `tp-commit --check`, result.json in state/runs/5595.
+
+### Run 5595, after the 4th compaction (05:36 PST): the time outside the kernel marks is settled; final cuts
+
+- Per-core split (reduce1496.py, commits faad73d3c5c0 and c017ed084d0c; both digests rc 0, `dig4`):
+  all 110 SDPA cores of a chip start together (ops CSV: first-to-last start 0.000 ms) and the op ends with the
+  busiest core. The whole "outside the marks" bucket is cores that end before the busiest core:
+  10 s 45.4 ms a forward (36.4 / 53.5), 15 s 339.5 (285.9 / 391.7). Core kernel time / the chip's longest
+  (lowest, 10 %, median, 90 %): 10 s 0.798, 0.835, 0.999, 1.000; 15 s 0.873, 0.875, 0.889, 0.999.
+- 10 s per-core dump (`reduce.091.json` key `cores`, chips 0, 3, 15): 18 of 110 cores are short (0.80-0.84 of the
+  longest), 92 are full. That is 4 against 5 Q chunks: 92 x 5 + 18 x 4 = 532 = 14 heads x 38 chunks, and
+  532 % 110 = 92 cores get the extra chunk, as `flat_q_split` gives them. Mean core 4.84 of 5 chunks = 3.3 % idle
+  (measured 2.9 % of the op).
+  15 s (from the quantiles, no per-core dump in `reduce.095.json`): 7 against 8 chunks; 14 x 56 = 784 =
+  96 x 7 + 14 x 8 fits (12.7 % of cores full); mean core 7.13 of 8 = 10.9 % idle (measured 9.6 %).
+- Cause in code (kernel root, read by a subagent): `flat_q_split`
+  (`ring_joint_sdpa_program_factory.cpp:1063-1076`, from `build_q_work_plan` 1365-1388) gives each core a floor
+  or ceil share of whole Q chunks (q chunk 256 tokens = 8 tile rows; `attention_minimax_h3.py:37-40`, 114-117).
+  The balanced, rotated split (F:3072-3088) needs `!use_head_chain`; H3 runs head chains, so the static split holds.
+  Q rows are independent, so a different Q split does not change the output.
+- Final cuts (estimates, nothing built):
+  1. even Q split over the 110 cores: 45 ms a forward at 10 s, 340 at 15 s (measured idle time, upper bound of the
+     gain) = up to 0.26 s a 10 s clip, 1.9 s a 15 s clip. First step: a settings-only blx04 A/B of the Q chunk size
+     per length; then a program-factory split by tile rows. Output unchanged.
+  2. lazy rescale in the dense kernel (the sparse kernel has it): rescale 114.7 / 249.2 ms a forward = up to
+     0.65 s / 1.4 s a clip; kernel change, CPU numerics proof, picture rows.
+  3. K/V gather started before the op: wait K 56.7 / 99.6 ms a forward = 0.2-0.4 s / up to 0.6 s a clip.
+  4. LoFi matmuls: measured by task 1491, 2.06 s a 10 s clip, flicker line missed 3 of 3: does not hold.
+  Softmax, max reduce: no cut. Together at most about 1.3 s of the 15.10 s 10 s clip; gap to 8.0 s stays 5.8 s or more.
+- Left: ROWS 3/3 note, `ttp obligation progress o569` then `receipt`, `tp-commit --check`, result.json in
+  state/runs/5595. No device job is queued or running; both profile jobs are used.
