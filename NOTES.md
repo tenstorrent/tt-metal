@@ -264,3 +264,45 @@ the work runs longer; remove the folder and close both at the end.
 - Reads after the jobs: off == base bytes; on == `ramp1487.ramp_trim(off)` bytes; fast clip and HyperFlow clip
   head == base bytes; P3 b-d rows from the raw exports.
 - In parallel: `ttp checks --target origin/ltx-rt`, the opus ponytail lane, `ttp slop --diff 9ef37adb150f..a2e43888e430`.
+
+## 01:52 PST 12-08 (run 5537): device chain launched, checks and review done; waiting on the chain and its read
+
+Done in this run:
+- Land head: branch `ttp/t1487-land`, worktree `tt-project/worktrees/t1487-land`, commit
+  15bb9b9ec9601964cb74102a7e5b4be672dc876e = origin/ltx-rt 9ef37adb150f + cherry-pick of a2e43888e430 (same files
+  under models/; 321 added lines).
+- `ttp checks --target origin/ltx-rt --worktree .../t1487-land`: 4 checks passed on 15bb9b9ec960, the 2 added tests
+  rerun 5 times each all passed (`state/runs/5537/checks.log`).
+- Ponytail lane (fresh opus subagent, spec + commit message + diff only): verdict pass, no block
+  (`state/runs/5537/ponytail.json`). Notes, not blocking: the dither matrix is built the long way (3 lines could go);
+  the in-place edit leans on the assembly never rewriting a handed-out frame, with no test pinning that; six
+  other-job cases in the decode-order test repeat the policy test; a trimmed clip writes no log line.
+- `ttp slop --diff 9ef37adb150f..15bb9b9ec960`: rc 0, advisory line `models: magic +26, long functions +1`.
+- Device chain `dev1487` (drivers commit 0aca3f84e20c; `tt-project/t1487/chain1487d.sh`, specs `spec-j1..j4.txt`,
+  `prepland1487.sh`, `armenv1487.py`, `runhf1487.sh`), launched 01:47 PST, first broker job 034:
+  j1 head `v1tl`: `ex4s-10-f8-2p-s44-w` (cold), `...2p-s44` (key on), `...2o-s44` (key off, new arm),
+  `...2p-s44-w2`, `...2o-s44-w2`, `ex4fl-10-f3r1-2e-s44` -> `data/t1487/out/v1tl/`;
+  j2 base `v1th`: `...2p-s44-w`, `...2p-s44`, `ex4fl-10-f3r1-2e-s44` -> `data/t1487/out/v1th/`;
+  j3 head `hffml`, j4 base `hffmh`: `mos-n243-S-t-s44` -> `data/t1487/hf/out/<label>/`.
+  One rc line per job in `tt-project/t1487/dev1487.results`; a job that exits 7 is submitted once more.
+- Read `read1487d` (detached, waits for the chain's rc file, then `fasth3-cpu bash tt-project/t1487/read1487d.sh`):
+  lines in `/home/smarton/fasth3/private/erosmax-colour/t1487/device/read.txt` and in
+  `state/runs/5537/read1487d.log`: P3a bytes (key off against base), key on against `ramp_trim` of key off, luma
+  planes, frame 1, seconds on and off, P4 bytes (fast stream clip, HyperFlow clip), then rule1449's table and
+  motion lines for key off = as served against key on (C0 chroma / own frame 0, C2 luma, C3 fur, C4 flicker,
+  C5 head dip, C6 background kept, C7 seconds, near-copy frames).
+- GitHub from blx04 at 01:51 PST: still refused (`git ls-remote origin` rc 128).
+
+Exact next step (next run):
+1. `cat /home/smarton/fasth3/private/erosmax-colour/t1487/device/read.txt` and `tt-project/t1487/dev1487.results`;
+   a failed job: its last 20 log lines and first error line before any cause. Judge RULE.txt P3 a-d and P4.
+2. All pass: from `tt-project/worktrees/t1487-land`: `ttp push --detach` (add `--land` if refused for no landing
+   step). GitHub refused: hand off `waiting`, wake tier light, probe
+   `cd /home/smarton/fasth3/tt-metal && timeout 25 git ls-remote origin refs/heads/ltx-rt >/dev/null 2>&1`
+   (exit 1 when refused), `on_pass_cmd` the push script.
+   A miss on P3 a-c or P4: no landing; the rows go to the coordinator with my pick. A miss on P3 d only: report
+   the seconds, the coordinator decides.
+3. After the push: `ttp note "landed: <sha> ..."`, the note to sulphur (commit, key `MINIMAX_H3_CHROMA_RAMP_TRIM`,
+   off value 0, the cell, the rows), `ttp obligation receipt o569 "<evidence>"`, `ttp push --own --detach` for this
+   branch, remove `/home/smarton/fasth3/data/t1487` and close ledger entries 8154 and 8155, remove the land
+   worktree, `tp-commit --check`, result.json with `message`, `cells`, `self_check`, `followups`.
