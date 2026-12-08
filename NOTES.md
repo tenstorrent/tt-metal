@@ -139,3 +139,15 @@ review, device job on the head, landing after task 1488's floor is on ltx-rt.
   Then: land branch from origin/ltx-rt, the code commits (1451d26c0d95, 8976856587c6, 30b6eb81cc64, 205a293e535a)
   squashed into one, CPU tests, exact-head job (chain1510c.sh <land head> <its base>), ttp checks, ponytail on the
   land head, ttp push, note to sulphur, `ttp note "landed: ..."`, bin/fasth3-gap-row.
+
+## 12-08 11:25 EST (run 5670, after compaction 8): hand-off written, waiting on the landing
+
+- `ttp checks --target origin/ltx-rt` rerun (checks1510b): 4 checks passed on 205a293e535a.
+- Still running detached at the hand-off: chain1510c (job 162 = head10: Flash 10 s first + last s44 and HyperFlow
+  `hmos-n124-f8-t-s44` on the code head; then sbase = the same HyperFlow clip on the base) and vb1510 (VBench, 6 clips).
+  Read on the wake: `python3 scratch/read1510.py head10h flashq256_10 servedbase` (expect head10h's Flash clip = job 135's
+  s44 clip, head10h's HyperFlow clip = servedbase's), `/home/smarton/fasth3/data/t1510/RESULT3.txt`,
+  `/home/smarton/fasth3/data/t1510/vb/*.log`.
+- result.json is written by `scratch/result1510.py <result.json> <head10 line> <vbench line> <checks line>`; on the
+  wake copy it, change status and the three lines, and add the landing.
+- Next step: unchanged (land branch from origin/ltx-rt once probe1510.sh passes; see the section above).
