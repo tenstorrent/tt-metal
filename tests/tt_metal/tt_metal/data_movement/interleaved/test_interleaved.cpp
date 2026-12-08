@@ -11,6 +11,9 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 namespace tt::tt_metal {
 
@@ -32,6 +35,27 @@ struct InterleavedConfig {
     bool write_kernel = true;
     bool default_noc = true;
 };
+
+// A Metal 2.0 kernel reaches an interleaved buffer through a tensor binding, which needs a MeshTensor. The MeshTensor
+// takes over the buffer (same size, page size and buffer type); `buffer` becomes a non-owning view of the same memory,
+// so the test still writes and reads it through the command queue.
+MeshTensor take_over_as_tensor(
+    distributed::MeshDevice& mesh_device,
+    std::shared_ptr<distributed::MeshBuffer>& buffer,
+    const distributed::ReplicatedBufferConfig& global_config,
+    const distributed::DeviceLocalBufferConfig& local_config) {
+    // One page per row; UINT32 only so the pages are raw storage, the kernels never interpret the elements.
+    const uint32_t num_pages = static_cast<uint32_t>(global_config.size / local_config.page_size);
+    const uint32_t page_size_words = static_cast<uint32_t>(local_config.page_size / sizeof(uint32_t));
+    auto tensor_layout = TensorLayout(
+        DataType::UINT32,
+        PageConfig(Layout::ROW_MAJOR),
+        MemoryConfig{TensorMemoryLayout::INTERLEAVED, local_config.buffer_type});
+    MeshTensor tensor =
+        MeshTensor::from_buffer(std::move(*buffer), TensorSpec(Shape{num_pages, page_size_words}, tensor_layout));
+    buffer = distributed::MeshBuffer::create(global_config, local_config, &mesh_device, tensor.mesh_buffer().address());
+    return tensor;
+}
 
 /// @brief Does Interleaved buffer --> Reader --> L1 --> Writer --> Interleaved buffer
 /// @param mesh_device - MeshDevice to run the test on
@@ -56,6 +80,14 @@ bool run_dm(distributed::MeshDevice& mesh_device, const InterleavedConfig& test_
 
     TT_FATAL(input_buffer_address != output_buffer_address, "Input and output buffer addresses must be different");
     TT_FATAL(test_config.read_kernel || test_config.write_kernel, "At least one kernel must run");
+
+    const bool quasar = mesh_device.arch() == tt::ARCH::QUASAR;
+    std::optional<MeshTensor> input_tensor;
+    std::optional<MeshTensor> output_tensor;
+    if (quasar) {
+        input_tensor = take_over_as_tensor(mesh_device, input_buffer, global_config, local_config);
+        output_tensor = take_over_as_tensor(mesh_device, output_buffer, global_config, local_config);
+    }
 
     // Input
     // vector<uint32_t> packed_input = create_arange_vector_of_bfloat16(total_size_bytes, false);
@@ -90,14 +122,6 @@ bool run_dm(distributed::MeshDevice& mesh_device, const InterleavedConfig& test_
         (uint32_t)test_config.default_noc};
     tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_args);
 
-    if (sync) {
-        // Create circular buffers
-        CircularBufferConfig l1_cb_config =
-            CircularBufferConfig(total_size_bytes, {{l1_cb_index, test_config.l1_data_format}})
-                .set_page_size(l1_cb_index, test_config.page_size_bytes);
-        CreateCircularBuffer(program, test_config.cores, l1_cb_config);
-    }
-
     uint32_t l1_addr = get_l1_address_and_size(mesh_device, corerange_to_cores(test_config.cores)[0]).base_address;
     // log_info(tt::LogTest, "l1 addr: {}, bytes: {}, input buffer addr: {}, output buffer addr: {}", l1_addr,
     // total_size_bytes, input_buffer_address, output_buffer_address);
@@ -111,33 +135,121 @@ bool run_dm(distributed::MeshDevice& mesh_device, const InterleavedConfig& test_
             "L1 buffer overlaps with output buffer");
     }
 
-    // Kernels
-    if (test_config.read_kernel) {
-        auto reader_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/data_movement/interleaved/kernels/interleaved_page_read.cpp",
-            test_config.cores,
-            DataMovementConfig{
-                .processor = test_config.default_noc ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0,
-                .noc = test_config.default_noc ? NOC::RISCV_1_default : NOC::RISCV_0_default,
-                .compile_args = reader_compile_args});
+    const std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/interleaved/kernels/";
+    if (quasar) {
+        // Quasar has no legacy kernels: the same reader and writer as a Metal 2.0 program, with named args. The
+        // buffers are tensor bindings, and the reader-to-writer hand-off is a DFB in place of the circular buffer.
+        const DFBSpecName sync_dfb{"sync"};
+        KernelSpec::CompilerOptions compiler_options;
+        if (sync) {
+            compiler_options.defines = {{"SYNC", "1"}};
+        }
+        ProgramSpec spec{.name = "interleaved_page_test"};
+        if (sync) {
+            spec.dataflow_buffers = {DataflowBufferSpec{
+                .unique_id = sync_dfb,
+                .entry_size = test_config.page_size_bytes,
+                .num_entries = test_config.num_pages}};
+        }
+        WorkUnitSpec work_unit{.name = "main", .target_nodes = test_config.cores};
+        ProgramRunArgs run_args;
+        auto add_kernel = [&](const std::string& kernel_name,
+                              const std::string& source,
+                              const std::string& tensor_name,
+                              const MeshTensor& tensor,
+                              std::optional<DFBBinding> dfb_binding) {
+            KernelSpec kernel_spec{
+                .unique_id = KernelSpecName{kernel_name},
+                .source = kernels_dir + source,
+                .num_threads = 1,
+                .compiler_options = compiler_options,
+                .tensor_bindings =
+                    {{.tensor_parameter_name = TensorParamName{tensor_name}, .accessor_name = tensor_name}},
+                .compile_time_args =
+                    {{"num_of_transactions", test_config.num_of_transactions},
+                     {"num_pages", test_config.num_pages},
+                     {"page_size_bytes", test_config.page_size_bytes},
+                     {"test_id", test_config.test_id},
+                     {"default_noc", static_cast<uint32_t>(test_config.default_noc)}},
+                .runtime_arg_schema = {.runtime_arg_names = {"l1_addr"}},
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_2xx =
+                            DataMovementHardwareConfig::DataMovement2XXConfig{
+                                .disable_dfb_implicit_sync_for_all = true}},
+            };
+            if (dfb_binding.has_value()) {
+                kernel_spec.dfb_bindings = {*dfb_binding};
+            }
+            spec.kernels.push_back(kernel_spec);
+            spec.tensor_parameters.push_back({.unique_id = TensorParamName{tensor_name}, .spec = tensor.tensor_spec()});
+            work_unit.kernels.push_back(kernel_spec.unique_id);
 
-        std::vector<uint32_t> reader_run_time_args = {input_buffer_address, l1_addr};
-        tt::tt_metal::SetRuntimeArgs(program, reader_kernel, test_config.cores, reader_run_time_args);
-    }
+            ProgramRunArgs::KernelRunArgs kernel_run_args{.kernel = kernel_spec.unique_id};
+            for (const CoreCoord& core : corerange_to_cores(test_config.cores)) {
+                AddRuntimeArgsForNode(kernel_run_args.runtime_arg_values, core, {{"l1_addr", l1_addr}});
+            }
+            run_args.kernel_run_args.push_back(kernel_run_args);
+            run_args.tensor_args.insert({TensorParamName{tensor_name}, ProgramRunArgs::TensorArgument{tensor}});
+        };
+        if (test_config.read_kernel) {
+            add_kernel(
+                "reader",
+                "interleaved_page_read_2_0.cpp",
+                "src",
+                *input_tensor,
+                sync ? std::optional(ProducerOf(sync_dfb, "sync")) : std::nullopt);
+        }
+        if (test_config.write_kernel) {
+            add_kernel(
+                "writer",
+                "interleaved_page_write_2_0.cpp",
+                "dst",
+                *output_tensor,
+                sync ? std::optional(ConsumerOf(sync_dfb, "sync")) : std::nullopt);
+        }
+        spec.work_units = {work_unit};
+        program = Program(mesh_device, spec);
+        program.set_program_run_args(run_args);
+    } else {
+        if (sync) {
+            // Create circular buffers
+            CircularBufferConfig l1_cb_config =
+                CircularBufferConfig(total_size_bytes, {{l1_cb_index, test_config.l1_data_format}})
+                    .set_page_size(l1_cb_index, test_config.page_size_bytes);
+            CreateCircularBuffer(program, test_config.cores, l1_cb_config);
+        }
 
-    if (test_config.write_kernel) {
-        auto writer_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/data_movement/interleaved/kernels/interleaved_page_write.cpp",
-            test_config.cores,
-            DataMovementConfig{
-                .processor = test_config.default_noc ? DataMovementProcessor::RISCV_0 : DataMovementProcessor::RISCV_1,
-                .noc = test_config.default_noc ? NOC::RISCV_0_default : NOC::RISCV_1_default,
-                .compile_args = writer_compile_args});
+        // Kernels
+        if (test_config.read_kernel) {
+            auto reader_kernel = CreateKernel(
+                program,
+                kernels_dir + "interleaved_page_read.cpp",
+                test_config.cores,
+                DataMovementConfig{
+                    .processor =
+                        test_config.default_noc ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0,
+                    .noc = test_config.default_noc ? NOC::RISCV_1_default : NOC::RISCV_0_default,
+                    .compile_args = reader_compile_args});
 
-        std::vector<uint32_t> writer_run_time_args = {output_buffer_address, l1_addr};
-        tt::tt_metal::SetRuntimeArgs(program, writer_kernel, test_config.cores, writer_run_time_args);
+            std::vector<uint32_t> reader_run_time_args = {input_buffer_address, l1_addr};
+            tt::tt_metal::SetRuntimeArgs(program, reader_kernel, test_config.cores, reader_run_time_args);
+        }
+
+        if (test_config.write_kernel) {
+            auto writer_kernel = CreateKernel(
+                program,
+                kernels_dir + "interleaved_page_write.cpp",
+                test_config.cores,
+                DataMovementConfig{
+                    .processor =
+                        test_config.default_noc ? DataMovementProcessor::RISCV_0 : DataMovementProcessor::RISCV_1,
+                    .noc = test_config.default_noc ? NOC::RISCV_0_default : NOC::RISCV_1_default,
+                    .compile_args = writer_compile_args});
+
+            std::vector<uint32_t> writer_run_time_args = {output_buffer_address, l1_addr};
+            tt::tt_metal::SetRuntimeArgs(program, writer_kernel, test_config.cores, writer_run_time_args);
+        }
     }
 
     // log_info(tt::LogTest, "Input buffer addr: {}, Output buffer addr: {}", input_buffer_address,
