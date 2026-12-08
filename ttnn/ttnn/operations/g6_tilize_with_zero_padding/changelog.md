@@ -95,3 +95,86 @@
 - Golden test progress: 10/10 (8 golden + 2 regression), unchanged.
 - Issues encountered: (1) `unpack_to_dest_mode` needs 64 entries (JIT build TT_FATAL with 32). (2) The first conversion configs differed from stock on 9 of 35 pairs; the per-pair sweep fixed it. (3) The first R-shard compute was 656 ns on (1,1,64,128); NoReconfigure + InitOnly brought it to 494 ns. (4) The acceptance test's `test_validation_rejects_rank` / `_rejects_l1` asserted refusals that this refinement removes; they were rewritten as `test_rank3_accepted` / `test_l1_accepted` (accepted, bit-exact). The host-tensor rejection stays.
 - Tests added: test_g6_tilize_with_zero_padding_ttnn_calls.py (refusal-file replay + grid vs stock, 141 cases); `test_ab_vs_stock` in test_g6_tilize_with_zero_padding_perf.py (env-gated A/B); test_rank3_accepted / test_l1_accepted in the acceptance file.
+
+## Perf 1 — perf tournament, round 1
+- Date: 2026-12-08. Blackhole p150b, 1350 MHz. Every number below is DEVICE KERNEL DURATION in ns: the median of 11 launches after the first, one process, from `generated/meta/g6_tilize_with_zero_padding/bench/bench_cases.py`. Rule of this round: only cells of more than 32 tiles are timed, and a difference within ~2–3 % is noise. **ws_64x128 (8 tiles) and c2/c3 were therefore not timed**; they are checked for correctness only, by the golden suite and the op tests.
+- Focus: the flagged loose case L0 = c1 (1,1,1000,512) DRAM, the mandatory target. The operator's goal: the width-sharded R-shard losses against stock.
+
+### Measured breakdown (before)
+- **c1 (L0)**: 6538 ns, 64 cores, one unit (32 rows × 512 B → 8 tiles) per core. It is DM-bound at ~1.13× the measured RM-clone bound (5.76 µs). Refinement 2's whole-op ablation still holds: reads and writes are balanced and only partly overlapped. Compute and start-up are not on the critical path.
+- **ws_256x1024 (R-shard, 32 tiles per core)**: 2000 ns, against 1927 ns for stock. Per core, in cycles from BRISC FW start (zones, `G6_DEVICE_ZONES=1`):
+
+  | stage | value |
+  |---|---|
+  | TRISC1 kernel start | 515 |
+  | TRISC0/2 kernel start | ~630 (115 later than TRISC1) |
+  | compute_startup (hw_startup) on TRISC2 | 190 cyc |
+  | pack tilize loop | 2190 cyc = 68 cyc/tile |
+  | pack end → BRISC (waiter) kernel end | 145 cyc |
+
+- **Ranked headroom**, all measured:
+  1. Pack-bound per-tile loop. The packer floor was measured at 52 cyc/tile, so ~16 cyc/tile was handshake.
+  2. The tail: the BRISC waiter kernel.
+  3. The late TRISC0/2 start. The cause is firmware CB init, which walks the CB mask up to its highest set bit; the output CB was at index 16.
+  4. Compute start-up.
+
+### Portfolio and verdicts
+
+| idea | verdict | before → after (ns) | domain |
+|---|---|---|---|
+| output CB at index 1 (measured inline) | **WIN, graduated** | ws_256x1024 2000 → 1927; c1 6538 → 6509 (flat) | everywhere |
+| R-shard: drop the dataflow kernels (compute only, input not waited on) | **WIN, graduated** | ws_256x1024 1934 → 1811; hs_1024x512 1213 → 1084; bs_1024x512 831 → 718 (subagent) | every R-shard call |
+| R-shard: drop only BRISC / only NCRISC | WIN (≈ compute-only) / NULL | 1817 / 1911 | superseded by compute-only |
+| lean compute start-up (raw-LLK init, no double pack init) | NULL | ws 1927 → 1928; c1 6541 → 6486 | the first tile is gated by unpack start-up, not pack init |
+| several tiles per DEST section (raw LLK) | **WIN, graduated** | ws_256x1024 1936 → 1581; hs_1024x512 1218 → 1143; c1 bf16→fp32 −4..−7 %; c1, fp32 path, DRAM 2048² flat | every standard-tilize cell; carve-outs below |
+| c1 read/write overlap across the grid (2–3 units per core, lookahead reader) | NULL | c1 6520 → best 6384–6390 (inside noise); 16×2 lookahead +3.7 %; 64×2 256 B reads +49 % | the combined DRAM traffic binds, not the schedule |
+| R-grid split by read size (spin-off of the overlap idea) | **WIN, graduated** | b3 6997 → 5116; (1,1,4000,512) 36527 → 19599; (1000,1000) 17866 → 10879; (1,1,2048,1024) −43 %; (8,1,100,640) −33 %; fp32 b3 −10 %; c1 same k=2 (flat); 9 shapes same k; none slower | every R-grid call |
+
+### Graduated, in commit order
+1. **Output CB at index 1, plus permanent stage zones** (`4644d17dd08`).
+   - Zones: `MaybeDeviceZoneScope` from `kernels/g6_tilize_with_zero_padding_zones.hpp`. It is built in only when `G6_DEVICE_ZONES=1` is set at descriptor build time, so a plain profiled run (the op-vs-stock timing) pays nothing. This checkout has no `perf_instrumentation.hpp`.
+   - Zones placed: reader_reserve / reader_zero_issue / reader_read_issue / reader_retire; compute_startup / compute_tilize; writer_wait_tiles / writer_write_issue / writer_barrier.
+2. **Batched DEST tilize** (`5c6e72458d1`).
+   - What: up to 8 tiles per DEST section with 16-bit DEST, 4 with fp32 DEST. It is the op's one tilize path in R-grid and R-shard, and replaced the helper call in the compute kernel.
+   - Carve-out 1 (inexpressible): cells where the helper selects fast_tilize (bf16 input, non-fp32 output_dtype) keep the helper. That is a different datapath.
+   - Carve-out 2 (incorrect, measured): int32/uint32 output from 16-bit DEST (uint16 → uint32/int32) gets 1 tile per section. Batched, 1632 elements differed from stock in `test_output_dtype_grid`.
+3. **Compute-only R-shard program** (`a8cf19ef5b2`).
+   - The compute kernel runs with `wait_input` = 0. `g6_tilize_with_zero_padding_local_shard.cpp` was deleted.
+   - Why it is correct: TRISC firmware calls `tensix_sync()` (packer drained) before it reports DONE, and BRISC firmware waits for all subordinates before it notifies dispatch. This is the same guarantee that `cb_push_back`'s STALLWAIT gave the old waiter.
+   - Checks: the subagent ran 136 cases (5 dtypes and conversions, WS/HS/BS, back-to-back launches, NaN/−0/subnormal), a 64-launch stress run and a `--dev` watcher run, all clean.
+4. **Byte-cost column split** (`6c86319771c`).
+   - Rule: `select_split` minimises busiest-core bytes plus 32 B × the DRAM row reads across the whole chip. The request weight is 0 for L1 inputs.
+   - It replaces the fewest-tiles rule, which was deleted. There is no carve-out.
+
+### Whole op, before (HEAD e6a1a97205b) → after (6c86319771c)
+Op and stock were run the same way in this session where marked.
+
+| case | tiles | before | after | stock |
+|---|---|---|---|---|
+| L0 = c1 (1,1,1000,512) DRAM, flagged | 512 | 6538 | 6532 (flat, same k=2) | 16520 (operator) |
+| ws_256x1024 width-sharded | 256 | 2000 | **1407** | 1927 (this session) |
+| hs_2x3x64x96 height-sharded | 36 | 547 (R3 table) | 404 | 2892 (R3 table) |
+| hs_1024x512 height-sharded | 512 | ~1213 | 993 | 8467 (R3 table) |
+| bs_1024x512 block-sharded | 512 | ~831 | 654 | 12777 (R3 table) |
+| b3_315x384 DRAM | 360 | 6679 | **5059** | 7107 (this session) |
+
+- **Guard set: no regression.** Golden suite 10/10. Op tests (test_g6_tilize_with_zero_padding*.py, including the 141-case grid that is bit-identical to stock over dtypes, conversions, ranks, and DRAM/L1/HS/WS/BS memory configs): 185 passed, 25 skipped, after every commit.
+
+### Operator candidates
+- operator candidate 1 (R-shard start skew: fewer or lighter kernels per core): **graduated.**
+  - What: the output CB moved to index 1, so TRISC0/2 start ~115 cycles sooner, and the R-shard program is compute only, so there is no BRISC waiter tail.
+  - ws_256x1024: op 2000 → 1927 (CB index), then 1556 → 1412 (compute only). Stock 1927.
+  - ws_64x128: not timed (8 tiles; this round's rule). Correctness only: golden and op tests green.
+- operator candidate 2 (R-shard math thread: fewer math-side steps per tile): **graduated** as several tiles per DEST section.
+  - ws_256x1024: op 1927 → 1556. Pack goes from ~68 to ~55 cyc/tile; the floor is 52.
+  - Stock 1927. ws_64x128: not timed (same rule).
+- **Net ws_256x1024: op 2000 → 1407 ns against stock 1927 (stock / op = 1.37).**
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| compute_kernel_lib::tilize (→ tilize_block) | capability | tilize_block hard-codes ONE tile per DEST section: per tile, a math wait_for_dest_available, a pack wait_for_math_done and a dest_section_done (pack STALLWAIT drain + ZEROACC + semaphore). No helper option fills several DEST slots per acquire and packs them under one section_done. The helper also cannot cap the batch for a 32-bit integer output packed from 16-bit DEST, which is incorrect batched. | 1936 (ws_256x1024) | 1581 | kernels/g6_tilize_with_zero_padding_compute.cpp:77 |
+
+### Artifacts
+- perf_experiments/{rshard_fewer_kernels, lean_compute_startup, batched_dest_tilize, rgrid_rw_overlap, split_read_size}/: one benchmark per idea, with logs.
+- perf_logs/perf1/: breakdown, zone tables and every measurement log; `measure.sh <tag> <case…>` re-runs them.

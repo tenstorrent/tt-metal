@@ -1,0 +1,45 @@
+   firmware span (DEVICE FW DURATION): 3,486 cyc (2,582 ns); first FW start to first kernel start: 503 cyc (373 ns)
+   per-core kernel span: min 2,694  median 2,778  max 2,840 cyc (1,996 / 2,057 / 2,104 ns)   balance max/median = 1.02
+   cores above 1.2 x median: 0   cores below 0.8 x median: 0   (of 8)
+   kernel start spread (launch stagger): 289 cyc (214 ns) over all lanes = 10.2% of the kernel span, 60 cyc (44 ns) over cores (first start per core); end spread over cores 92 cyc (68 ns)
+   timer bases: 1
+   marker rows per lane: max 8 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC        8        2,530        2,551        2,570            1,890       1.01            2,656
+   NCRISC       8          145          152          162              112       1.07              255
+   TRISC_0      8        2,121        2,156        2,179            1,597       1.01            2,248
+   TRISC_1      8        2,307        2,392        2,453            1,771       1.03            2,453
+   TRISC_2      8        2,475        2,480        2,491            1,837       1.00            2,577
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    shard_wait_compute       zone        8       8         1    2,485.8   1,841.3     2,508          2,465      2,489      2,508
+   NCRISC   shard_announce           zone        8       8         1       89.5      66.3        96             85         90         96
+   TRISC_0  compute_startup          zone        8       8         1      152.4     112.9       160            143        152        160
+   TRISC_0  compute_tilize           zone        8       8         1    1,904.4   1,410.6     1,928          1,879      1,903      1,928
+   TRISC_1  compute_startup          zone        8       8         1       95.9      71.0       100             94         95        100
+   TRISC_1  compute_tilize           zone        8       8         1    2,185.0   1,618.5     2,258          2,108      2,190      2,258
+   TRISC_2  compute_startup          zone        8       8         1      188.5     139.6       197            183        187        197
+   TRISC_2  compute_tilize           zone        8       8         1    2,191.1   1,623.1     2,193          2,189      2,192      2,193
+== program 2: run_id=3072 (op 3, device 0)
+   cores used: 8   lanes: 40 (BRISC 8, NCRISC 8, TRISC_0 8, TRISC_1 8, TRISC_2 8)
+   kernel span, first start to last end over all cores: 2,845 cyc (2,107 ns)
+   firmware span (DEVICE FW DURATION): 3,456 cyc (2,560 ns); first FW start to first kernel start: 467 cyc (346 ns)
+   per-core kernel span: min 2,736  median 2,782  max 2,839 cyc (2,027 / 2,061 / 2,103 ns)   balance max/median = 1.02
+   cores above 1.2 x median: 0   cores below 0.8 x median: 0   (of 8)
+   kernel start spread (launch stagger): 296 cyc (219 ns) over all lanes = 10.4% of the kernel span, 60 cyc (44 ns) over cores (first start per core); end spread over cores 55 cyc (41 ns)
+   timer bases: 1
+   marker rows per lane: max 8 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC        8        2,527        2,548        2,559            1,887       1.00            2,603
+   NCRISC       8          148          152          155              113       1.02              223
+   TRISC_0      8        2,133        2,146        2,160            1,590       1.01            2,204
+   TRISC_1      8        2,349        2,398        2,451            1,776       1.02            2,457
+   TRISC_2      8        2,475        2,482        2,492            1,838       1.00            2,545
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    shard_wait_compute       zone        8       8         1    2,482.9   1,839.2     2,496          2,463      2,487      2,496
+   NCRISC   shard_announce           zone        8       8         1       90.1      66.8        94             87         90         94
+   TRISC_0  compute_startup          zone        8       8         1      150.0     111.1       155            147        150        155
+   TRISC_0  compute_tilize           zone        8       8         1    1,900.9   1,408.1     1,911          1,891      1,900      1,911
+   TRISC_1  compute_startup          zone        8       8         1       97.8      72.4       103             94         97        103
+   TRISC_1  compute_tilize           zone        8       8         1    2,195.1   1,626.0     2,256          2,147      2,190      2,256
+   TRISC_2  compute_startup          zone        8       8         1      186.4     138.1       190            184        186        190
+   TRISC_2  compute_tilize           zone        8       8         1    2,190.0   1,622.2     2,192          2,189      2,189      2,192

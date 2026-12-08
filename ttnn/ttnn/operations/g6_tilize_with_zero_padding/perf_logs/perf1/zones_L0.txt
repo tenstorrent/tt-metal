@@ -1,0 +1,45 @@
+   TRISC_1     64        2,365        4,906        7,517            3,634       1.53            7,651
+   TRISC_2     64        2,465        5,170        7,795            3,829       1.51            7,921
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    writer_barrier           zone       64      64         1      304.7     225.7       734            183        276        734
+   BRISC    writer_wait_tiles        zone       64      64         1    5,353.6   3,965.6     7,759          2,371      5,138      7,759
+   BRISC    writer_write_issue       zone       64      64         1      608.7     450.9     1,632            413        505      1,632
+   NCRISC   reader_read_issue        zone       64      64         1    1,879.0   1,391.8     5,224            374      1,241      5,224
+   NCRISC   reader_reserve           zone       64      64         1       57.7      42.7        69             50         58         69
+   NCRISC   reader_retire            zone       64      64         1    2,616.3   1,938.0     5,694            823      2,109      5,694
+   NCRISC   reader_zero_issue        zone       64      64         1       67.3      49.9       550             48         52        550
+   TRISC_0  compute_startup          zone       64      64         1      141.0     104.4       162            129        141        162
+   TRISC_0  compute_tilize           zone       64      64         1    4,832.5   3,579.6     7,242          1,907      4,630      7,242
+   TRISC_1  compute_startup          zone       64      64         1       95.7      70.9       103             93         96        103
+   TRISC_1  compute_tilize           zone       64      64         1    4,921.5   3,645.5     7,313          2,153      4,707      7,313
+   TRISC_2  compute_startup          zone       64      64         1      194.2     143.9       202            185        194        202
+   TRISC_2  compute_tilize           zone       64      64         1    5,088.3   3,769.1     7,495          2,174      4,873      7,495
+== program 2: run_id=3072 (op 3, device 0)
+   cores used: 64   lanes: 320 (BRISC 64, NCRISC 64, TRISC_0 64, TRISC_1 64, TRISC_2 64)
+   kernel span, first start to last end over all cores: 9,087 cyc (6,731 ns)
+   firmware span (DEVICE FW DURATION): 10,360 cyc (7,674 ns); first FW start to first kernel start: 1,125 cyc (833 ns)
+   per-core kernel span: min 3,568  median 6,716  max 9,027 cyc (2,643 / 4,975 / 6,687 ns)   balance max/median = 1.34
+   cores above 1.2 x median: 18   cores below 0.8 x median: 17   (of 64)
+   kernel start spread (launch stagger): 308 cyc (228 ns) over all lanes = 3.4% of the kernel span, 221 cyc (164 ns) over cores (first start per core); end spread over cores 5,439 cyc (4,029 ns)
+   timer bases: 1
+   marker rows per lane: max 12 of 254; lanes at the cap: 0
+   RISC     lanes   kernel min       median          max cyc    median ns max/median  span over cores cyc
+   BRISC       64        3,342        6,708        9,027            4,969       1.35            9,087
+   NCRISC      64        2,151        5,351        7,021            3,964       1.31            7,124
+   TRISC_0     64        2,300        5,558        7,215            4,117       1.30            7,323
+   TRISC_1     64        2,488        5,598        7,269            4,147       1.30            7,380
+   TRISC_2     64        2,599        5,862        7,524            4,342       1.28            7,638
+   RISC     zone                     kind    lanes    exec exec/lane   mean cyc   mean ns   max cyc lane total min     median        max
+   BRISC    writer_barrier           zone       64      64         1      330.0     244.4     1,078            166        286      1,078
+   BRISC    writer_wait_tiles        zone       64      64         1    5,438.3   4,028.4     7,496          2,500      5,846      7,496
+   BRISC    writer_write_issue       zone       64      64         1      688.6     510.1     1,416            410        607      1,416
+   NCRISC   reader_read_issue        zone       64      64         1    1,813.1   1,343.0     4,238            376      1,239      4,238
+   NCRISC   reader_reserve           zone       64      64         1       58.9      43.6        73             50         58         73
+   NCRISC   reader_retire            zone       64      64         1    2,762.2   2,046.1     5,404            923      2,489      5,404
+   NCRISC   reader_zero_issue        zone       64      64         1       68.6      50.8       561             48         53        561
+   TRISC_0  compute_startup          zone       64      64         1      142.2     105.3       159            130        142        159
+   TRISC_0  compute_tilize           zone       64      64         1    4,916.7   3,642.0     6,987          2,060      5,318      6,987
+   TRISC_1  compute_startup          zone       64      64         1       96.2      71.3       101             93         96        101
+   TRISC_1  compute_tilize           zone       64      64         1    5,004.9   3,707.3     7,063          2,280      5,396      7,063
+   TRISC_2  compute_startup          zone       64      64         1      194.0     143.7       205            187        193        205
+   TRISC_2  compute_tilize           zone       64      64         1    5,171.0   3,830.3     7,226          2,316      5,567      7,226
