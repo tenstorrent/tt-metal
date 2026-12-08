@@ -143,3 +143,39 @@ Why S is -2.7 to -3.2 on the ref2va path and -1.1 on the fl2va path (the same pi
   -2.94, -16.9 -> -3.21.
 - host1524.py checks it with the authors' VAE on CPU on our own latents (y:lxr-fl, hold:lxr-fl, y:lx-fl, m:lxr-fl);
   rows below once it has run.
+
+Sulphur's read against the stored-Y read: the rgb mean sits a constant 1.2 below the tv read in every clip, theirs and
+ours, at frame 0 and at the last frame. Measured 15:05 EST on frame 0 of lxr-fl/frames.yuv (ffmpeg 4.4.2 on blx04):
+ffmpeg's default yuv420p -> rgb24 conversion reads -1.26 levels against (Y - 16) / 0.859; `-sws_flags accurate_rnd`
+-1.39; `-sws_flags accurate_rnd+full_chroma_int` +0.00. So 1.2 to 1.3 of every offset in their read is the conversion,
+not the clip. This goes to sulphur as the change to their read.
+
+Later frames, theirs against ours with their read (rgb mean, all pixels): LightX2V rfl2v f8 -14.5 / ours -13.6, f24
+-22.3 / -32.0, f120 -25.5 / -35.3. Task 1313's record: LightX2V reference clips of 158 frames dim on 2 of 2 seeds and
+on the CPU reference of the authors' code (there without an anchored first frame).
+
+## Next step at the wake (2) (written 2026-12-08 15:08 EST)
+
+Running detached: `host1524` (units y:lxr-fl hold:lxr-fl y:lx-fl m:lxr-fl; one 7-latent decode with the authors' VAE on
+4 threads at nice 19 takes over 6 minutes; started 14:49 EST). Check:
+`tt-project/harness/bin/ttp detach --check tt-project/state/runs/5792/host1524.rc`. Rows:
+`grep -n "^(y)\|^(hold)\|^(m)\|decoded" /home/smarton/fasth3/data/t1524/host/host1524.txt | cut -c1-520`
+(`host.done` in that folder is from the earlier ramp/anc call: do not use it as the marker.)
+1. Copy the rows to `tt-project/t1524/ROWS-host.txt` (the whole host1524.txt), add them to this file.
+2. Judge (frame 0, full-range levels under the picture; device S of lxr-fl is -2.94, of lx-fl -1.13):
+   A. (y) lxr-fl authors' decode about -2.5 to -3.0, (hold) lxr-fl about -1, (y) lx-fl about -1: the authors' decoder
+      itself carries the darker latents 1-6 into frame 0; the share of the following latents is (y) - (hold), the device
+      decode's share is the 'device minus authors'' figure. No stage of ours loses it; the root is the darkening after
+      frame 0 on the references path.
+   B. (y) lxr-fl authors' about -1 and device minus authors' about -1.9: the device decode loses it on these latents;
+      follow-up on the device VAE decode (`vae.decode` called from `_decode_video`, pipeline_minimax_h3.py).
+   C. (hold) lxr-fl about -2.9: the ref2va path's own clean rows of the picture decode darker than the fl2va path's
+      (the two paths prepare the picture differently, rows rms 0.074 apart); follow-up on the picture preparation and
+      encode of `_call_ref2va`.
+3. Put the sentence for the case in place of `{{HOST}}` in `REPLY2-sulphur.draft.txt`, save as `REPLY2-sulphur.txt`
+   (under 4,000 characters), send with `ttp note --reply ab375718822603d0 "$(cat tt-project/t1524/REPLY2-sulphur.txt)"`,
+   record the id it prints here, tp-commit.
+4. result.json `done`: cells tv-range-read, offset-pair, sulphur-answer; no_push (notes, drivers, measurements only);
+   follow-ups: `continue:` CPU reference render of the authors' code with references + an anchored first frame (ex4,
+   seed 44; LightX2V ref2v and HyperFlow on the references transformer) to say whether the fall after frame 0 and the
+   frame-0 offset are the adapters' own; and for case B or C the code follow-up named there.
