@@ -287,3 +287,29 @@ numerics on the dumps and the fix; profile with task 1496's marks for the 25 aga
   (1) round the lazy reference max up to a whole octave (ln2 / scale), so every chunk of a row is computed at one fixed
   place in the octave whatever the reference; (2) feed each Q chunk its own K chunk first; (3) the exact exp in
   Phase 1 on the lazy path (costs time; may eat the gain).
+
+### CPU run with the device's fast exp (15:27 EST 12-08): the error is not larger, so the size of the error is not the cause
+- `emul1511.py <dump> --folders f1_b00,f1_b23 --exp fast` (detached emul1511-fast of run 5799, rc 0, 63 s), table
+  tt-project/t1511/numerics-10s-fastexp.md. mean / mean abs ref, Q devices 0 and 3, 6 Q chunks of 38:
+  | folder | lazy vs exact, fast exp | same, math exp (step 3 table) | exact vs float64, fast | lazy vs float64, fast |
+  | f1_b00 | 1.10 % | 0.93 % | 2.06 % | 2.08 % |
+  | f1_b23 | 1.10 % | 0.90 % | 1.68 % | 1.70 % |
+- Read: with the fast exp the two paths differ by 1.1 % of the mean output (0.9 % with the math exp), and each is as far
+  from float64 as the other. The step 3 stop check would have passed with `--exp fast` too. So the flicker (2.0x) and the
+  pulse (3.6x) of the 10 s clips do not come from a larger per-call error. Left as candidates:
+  (a) the error's coherence in time (the note above: exact computes each row against its own max, lazy against a stale
+      max, so for a still token the lazy error changes from latent frame to latent frame while the exact one repeats);
+      not measured: it needs the same picture position in two neighbouring latent frames, exact and lazy against float64
+      (frame-to-frame difference of the error), which emul1511.py does not compute yet;
+  (b) the device kernel differing from the emulation on real Flash data (the device unit test of job 188 used gaussian
+      Q/K/V only): a device run of the op on the dumps against the emulation would show it.
+- Not done in this run (the coordinator's line: hand back rather than widen): neither (a) nor (b).
+- 10 s b blocks dropped at 15:20 EST: chain1511tt stopped with `ttp detach --stop chain1511tt`, broker job 215 cancelled.
+- 15 s switch-on arm = broker job 217 (4th in the line at 15:22 EST, 3rd at 15:27). Waiter: detached qual1511-15a of run
+  5799 = tt-project/t1511/wait15.sh: when chain1511t-lzon15a.done exists it writes
+  /home/smarton/fasth3/data/t1511/out/table15.txt, /home/smarton/fasth3/private/flash/timings/QUAL-lzon15a-vs-lzoff15a-n362.txt
+  and the look files under /home/smarton/fasth3/data/t1511/post/lzon15a-vs-lzoff15a/look/.
+- NEXT STEP (next wake): cat table15.txt; check lzon15a's rc and that its start-noise hashes equal lzoff15a's; read the
+  QUAL file and look/onoff/*.png; then the final hand-off: nothing landed unless the 15 s cell holds every line;
+  follow-ups: (1) continue: the temporal measure (a) and the device check (b), then the fix and a fresh pair; (2) profile
+  with task 1496's marks on the lazy kernel for the 25 ms against 114.7 ms gap; (3) VBench rows once a scoring host is up.
