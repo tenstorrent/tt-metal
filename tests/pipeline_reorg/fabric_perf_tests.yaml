@@ -81,3 +81,26 @@
   team: scaleout
   budget_type: perf
   owner_id: U06US5C7M7X # Sean Nijjar
+
+# EXPERIMENT ONLY (not for merge): forwarding / local-write NOC A/B on one LB machine.
+- name: LB NOC experiment
+  cmd: |
+    run() {
+      name=$1; shift
+      env "$@" TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 timeout 600 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/exp_bh_lb_noc_forwarding.yaml > generated/exp_$name.log 2>&1
+      echo "variant $name rc=$?"
+      mkdir -p generated/fabric/exp_$name
+      find generated/fabric -maxdepth 1 -type f -exec mv {} generated/fabric/exp_$name/ \;
+      cp generated/exp_$name.log generated/fabric/exp_$name/
+      grep -E 'Tests: [0-9]+ executed|TT_FATAL|timed out' generated/exp_$name.log | tail -3
+    }
+    run A
+    run B TT_FABRIC_EXP_FWD_NOC=0
+    run C TT_FABRIC_EXP_FWD_NOC=0 TT_FABRIC_EXP_LOCAL_WRITE_NOC=0
+  skus:
+    bh_loudbox:
+      timeout: 30
+  team: scaleout
+  budget_type: perf
+  owner_id: U08FXFFH7L0 # Abhishek Agarwal
+  upload_benchmarks: true

@@ -1,0 +1,70 @@
+# EXPERIMENT ONLY (not for merge): BH LB forwarding/local-write NOC A/B.
+# Subset of test_fabric_ubench_at_least_2x2_mesh.yaml covering the rows that differ
+# between LB cabling variants. Test names are prefixed "Exp" so no golden rows match.
+allocation_policies:
+    receiver:
+      policy: RoundRobin
+      max_configs_per_core: 4
+
+Tests:
+  - name: "ExpUnidirLinearMulticast"
+    benchmark_mode: true
+    sync: true
+    fabric_setup:
+      topology: Linear
+    parametrization_params:
+      num_links: [1, 2]
+      ntype: [unicast_write, fused_atomic_inc, unicast_scatter_write]
+      size: [2048, 4096]
+    defaults:
+      ftype: mcast
+      num_packets: 20000
+    patterns:
+      - type: unidirectional_linear
+        iterations: 3
+
+  - name: "ExpMeshMulticast"
+    benchmark_mode: true
+    sync: true
+    fabric_setup:
+      topology: Mesh
+    parametrization_params:
+      num_links: [1, 2]
+      ntype: [unicast_write]
+      size: [2048, 4096]
+    defaults:
+      ftype: mcast
+      num_packets: 20000
+    patterns:
+      - type: all_to_all
+        iterations: 3
+
+  - name: "ExpNeighborExchangeUnicast"
+    benchmark_mode: true
+    sync: true
+    fabric_setup:
+      topology: NeighborExchange
+    parametrization_params:
+      ntype: [unicast_write]
+      size: [4096]
+    defaults:
+      ftype: unicast
+      num_packets: 20000
+    patterns:
+      - type: neighbor_exchange
+        iterations: 3
+
+  - name: "ExpLatencyLinearUnicast"
+    latency_test_mode: true
+    fabric_setup:
+      topology: Linear
+    parametrization_params:
+      size: [16, 4096]
+      ntype: [unicast_write]
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: unicast
+            num_packets: 256
+            destination:
+              device: [0, 1]

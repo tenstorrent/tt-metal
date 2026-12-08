@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
 #include <enchantum/enchantum.hpp>
 
 #include <cstdint>
@@ -658,6 +659,17 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(
             this->receiver_channel_local_write_noc_ids[i] =
                 FabricEriscDatamoverConfig::BLACKHOLE_SINGLE_ERISC_MODE_RECEIVER_LOCAL_WRITE_NOC;
             this->receiver_channel_forwarding_data_cmd_buf_ids[i] = NocCmdBuf::WR_CMD_BUF;
+        }
+    }
+    // EXPERIMENT ONLY (not for merge): override receiver forwarding / local-write NOC.
+    if (const char* v = std::getenv("TT_FABRIC_EXP_FWD_NOC")) {
+        for (uint32_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+            this->receiver_channel_forwarding_noc_ids[i] = static_cast<uint8_t>(std::atoi(v));
+        }
+    }
+    if (const char* v = std::getenv("TT_FABRIC_EXP_LOCAL_WRITE_NOC")) {
+        for (uint32_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
+            this->receiver_channel_local_write_noc_ids[i] = static_cast<uint8_t>(std::atoi(v));
         }
     }
     for (uint32_t i = 0; i < builder_config::num_max_sender_channels; i++) {
