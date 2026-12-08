@@ -338,3 +338,4 @@ bh-glx-120-a07u08 first while it is idle or runs a job of ours: it takes our CPU
 | 263043 | bh-glx-120-b05u08 | bh_wan_machines | device | 12-07 16:50:41 PST | 12-07 16:50:42 PST | FAILED rc=30 | t1451 pre-check of bh-glx-120-b05u08, seconds, no device use: free hugepages, memory, chip count |
 | 263077 | bh-glx-110-a08u14 | bh_110a_sc16 | cpu | never started | - | PENDING exit=0:0 | t1464 scoring 3 clips |
 | 263087 | bh-glx-120-b04u08 | bh_wan_machines | device | 12-07 17:21:27 PST | 12-07 17:21:38 PST | FAILED rc=30 | t1451 pre-check of bh-glx-120-b04u08, seconds, no device use: free hugepages, memory, chip count |
+| 263168 | bh-glx-110-a09u20 | bh_110a_sc16 | device | never started | - | PENDING exit=0:0 | t1451 pre-check of bh-glx-110-a09u20, seconds, no device use: every chip read, host memory |
