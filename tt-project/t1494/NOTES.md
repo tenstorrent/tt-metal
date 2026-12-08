@@ -22,3 +22,19 @@ Run dir: tt-project/state/runs/5536. Data: /home/smarton/fasth3/data/t1494. Page
 
 ## Next step
 Step 2: colour at frames 0 2 4 8 24 120 against ex4-first.png for the five models (script tt-project/t1494/read1494.py).
+
+## Step 2 done (01:35 PST): other models, frame 0 against the hedgehog ex4 start picture
+Rows: /home/smarton/fasth3/private/erosmax-colour/t1494/rows-models.txt (+ .json); script read1494.py, list models.list.
+Colour of frame 0 over the picture (raw export; 3 seeds each):
+- ErosMax two passes 1.046-1.049 (mean 1.048); served export (t1280 esrv) 1.043, 1.052. Rises to 1.09-1.11 by frame 8.
+- ErosMax fast recipe (first+last, 3 small + 1 refine) 1.042-1.044, flat to frame 8, 1.07 at 120.
+- HyperFlow 8: 1.014-1.016 (served the same). LightX2V 4: 1.007-1.016 (served the same). Flash 6: 1.016-1.018 (no served export at hand).
+- End condition 1 (HyperFlow or LightX2V within 0.01 of ErosMax): NOT met (gap 0.033 and 0.036). Step 4 goes ahead.
+- Every model sits 1-2 % over the picture at frame 0; ErosMax 3.2-3.6 points more. U and V of ErosMax at frame 0: 1.053-1.059 and 1.037-1.039.
+- Luma frame 0 minus picture: HyperFlow -2.0, LightX2V -1.4..-1.8, Flash -0.9..-1.2, ErosMax 2p -3.9..-4.1, fast -6.3..-6.4.
+Slip to report in the hand-off: six task 1402 `lxf` clips were read once (inventory called them LightX2V); run1402.sh line 8
+says they are full ErosMax + Mystic 0.25 + LightX2V adapter (mode h3-10eros-max-mystic). Rows dropped; nothing rests on them.
+
+## Next
+Step 3 stage split: text rows /home/smarton/fasth3/data/t1449/rows/probe-ref.txt, t1449 notes job 676; lossless .yuv frame 0 of
+F3/F1/F2 (/home/smarton/fasth3/data/t1487/out/v1th/*.yuv) against picture vs raw export. Then step 4 (p0c on 11 clips), step 5.
