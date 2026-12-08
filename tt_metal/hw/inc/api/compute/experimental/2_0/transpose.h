@@ -77,7 +77,7 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
                 LLKOperand<Format, Shape>::descriptor,
                 is_fp32_dest_acc_en,
                 BroadcastType::NONE,
-                true /*acc_to_dest*/,
+                false /*acc_to_dest*/,
                 EltwiseBinaryReuseDestType::NONE>(true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/)));
         MATH((llk_math_eltwise_unary_datacopy_init<
               LLKOperand<Format, Shape>::descriptor,

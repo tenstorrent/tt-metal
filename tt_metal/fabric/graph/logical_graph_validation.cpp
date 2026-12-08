@@ -127,33 +127,66 @@ void validate(const LogicalGraph& graph, const WiringRules& rules, const Validat
     TT_THROW("fabric graph: {} validation problem(s):{}", problems.size(), all);
 }
 
-std::vector<std::string> first_level_ack_problems(
-    const LogicalGraph& graph, const RouterPredicate& vc0_first_level_ack) {
-    std::vector<std::string> problems;
-    for (const auto& e : graph.edges) {
-        if (e.transport == Transport::Noc) {
-            continue;  // first-level ACKs travel back over the link a packet crossed
-        }
+void mark_first_level_acks(LogicalGraph& graph, const RouterVcPredicate& first_level_ack) {
+    for (auto& e : graph.edges) {
         const auto& sender = graph.channels[e.from];
-        const auto& receiver = graph.channels[e.to];
-        if (sender.kind != ChannelKind::Sender || sender.vc != 0 || !vc0_first_level_ack(sender.router)) {
-            continue;
+        e.first_level_ack =
+            e.transport == Transport::Eth && sender.kind == ChannelKind::Sender && first_level_ack(sender.router, sender.vc);
+    }
+}
+
+std::vector<std::string> first_level_ack_problems(
+    const LogicalGraph& graph,
+    const std::vector<bool>& enters_ring,
+    const RouterVcPredicate& runs_bubble_flow_control,
+    const std::function<bool(uint32_t)>& vc_runs_bubble_flow_control) {
+    std::set<std::pair<RouterIndex, uint32_t>> ring_members;  // (router, vc), on the VCs that need the bubble
+    for (const auto& ring : graph.rings) {
+        if (!vc_runs_bubble_flow_control(ring.vc)) {
+            continue;  // a cycle in the channels that no route takes around (VC2 over the wraps)
         }
-        const auto& from = graph.routers[sender.router];
-        const auto& to = graph.routers[receiver.router];
-        if (receiver.vc != 0) {
-            problems.push_back(fmt::format(
-                "{} VC0 {} waits for first-level ACKs but feeds {}'s VC{} receiver, which never sends them",
-                from.id,
-                channel_name(sender),
-                to.id,
-                receiver.vc));
-        } else if (!vc0_first_level_ack(receiver.router)) {
-            problems.push_back(fmt::format(
-                "{} VC0 {} waits for first-level ACKs but feeds {}, whose VC0 receiver doesn't send them",
-                from.id,
-                channel_name(sender),
-                to.id));
+        for (const auto r : ring.members) {
+            ring_members.emplace(r, ring.vc);
+        }
+    }
+    std::vector<std::string> problems;
+    std::map<std::pair<RouterIndex, uint32_t>, bool> setting;  // (router, vc) -> first-level ACKs
+    for (const auto& e : graph.edges) {
+        if (e.transport != Transport::Eth) {
+            continue;  // ACKs come back over the link a packet crossed
+        }
+        const auto& from = graph.channels[e.from];
+        const auto& to = graph.channels[e.to];
+        const auto edge = [&] {
+            return fmt::format(
+                "{} VC{} {} -> {} VC{}",
+                graph.routers[from.router].id,
+                from.vc,
+                channel_name(from),
+                graph.routers[to.router].id,
+                to.vc);
+        };
+        const bool acks = e.first_level_ack;
+        if (acks && to.vc != from.vc) {
+            problems.push_back(fmt::format("{}: first-level ACKs across VCs", edge()));
+        }
+        const bool on_ring = ring_members.contains({from.router, from.vc}) || ring_members.contains({to.router, to.vc});
+        if (!acks && on_ring) {
+            problems.push_back(fmt::format("{}: on a ring without first-level ACKs", edge()));
+        }
+        const bool bubble_check = enters_ring[e.from] && runs_bubble_flow_control(from.router, from.vc);
+        if (!acks && bubble_check && !on_ring) {
+            problems.push_back(fmt::format("{}: the sender's bubble check is on without first-level ACKs", edge()));
+        }
+        for (const auto& [router, vc] : {std::pair{from.router, from.vc}, std::pair{to.router, to.vc}}) {
+            const auto [it, first] = setting.try_emplace({router, vc}, acks);
+            if (!first && it->second != acks) {
+                problems.push_back(fmt::format(
+                    "{} VC{}: its links disagree on first-level ACKs ({}), but a router has one setting per VC",
+                    graph.routers[router].id,
+                    vc,
+                    edge()));
+            }
         }
     }
     return problems;

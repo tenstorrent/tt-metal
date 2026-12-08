@@ -203,6 +203,12 @@ class PrefillRuntime:  # structural contract — not a base class you must inher
         `config.first_layer_idx`; if it numbers its blocks globally at build time, pass it through."""
 ```
 
+A runtime that can fail one request instead of stopping (MiniMax-M3, when an image's embeddings cannot be served)
+calls `sink.chunk_failed(slot_id, actual_start, actual_end)` for that chunk, on a rank that reports its layers and no
+later than that rank's last layer of it, and still reports every layer. With `PREFILL_LAYER_ACK_D2H=1` there is no
+layer sink, so on the first rank with `PREFILL_MEDIA_MAX_REFS > 0` the runner passes one through
+`set_chunk_failure_sink(sink)` if the runtime has it.
+
 ### 2.1 Packed forwards (optional)
 
 With `PREFILL_FORWARD_TOKENS_BUDGET` (default `chunk_size`, a multiple of it) one forward carries
