@@ -137,7 +137,7 @@ Left, in order:
   submit.sh ...` as in "Left, in order" item 3 above; one ledger entry per new run folder; table under
   tt-project/t1516/match.md; then result.json with cells match-1pass4 and match-fast.
 
-## Run 5668 (12-08, woken by the urgent update: never preempt) — state after its 3rd compaction (about 11:00 EST)
+## Run 5668 (12-08, woken by the urgent update: never preempt) — state after its 3rd compaction (10:33 EST)
 Order of the update: the submit path and the move script first ask Slurm with `sbatch --test-only` for the same
 request and refuse, exit 75 with one line naming the job ids, when the answer says it preempts; no option overrides
 it; the move script never takes a pending job to a node whose state is not exactly idle. CPU test of the answer
@@ -167,7 +167,7 @@ Left in this run, in order:
 3. `ttp note "AUTOMOVE: safe to switch on: yes|no, <why>"`; NOTES.md; `tp-commit --check`; result.json: waiting on
    tt-project/t1516/probe-idle.sh (step 4, the byte match, still waits for an exactly idle bh_wan_machines node).
 
-## Run 5668, after its 4th compaction (about 11:10 EST): cluster proof done, what is left
+## Run 5668, after its 4th compaction (10:41 EST): cluster proof done, what is left
 Cluster proof of the never-preempt check (toolkit synced; only `--test-only` and read-only calls; results in
 tmp/t1516/step5.out and step5b.out, scratch):
 - Nothing was submitted: alloc.log 1004 lines before and after; the account's queue rows and the whole queue unchanged
@@ -198,11 +198,11 @@ Left, in order: (a) `ttp machines change add exabox` for the synced toolkit with
 (d) `tp-commit --check`; result.json: waiting on tt-project/t1516/probe-idle.sh, wake_tier standard; the wake does
 step 4 (pre-check batch on the idle node, then the two smoke clips, sha256 against blx04's twins).
 
-## Run 5668, end (about 11:25 EST): guard step closed, hand-off `waiting` on probe-idle.sh
+## Run 5668, end (10:44 EST): guard step closed, hand-off `waiting` on probe-idle.sh
 Done since the section above: ledger entry #8212 (toolkit on the cluster synced with the never-preempt check; ends
 12-09 10:00 EST, self-closing); EXABOX.md has the rule and what it means on this cluster (bfa5762b8d99); the note
 "AUTOMOVE: safe to switch on: yes, ..." is sent (limits named: no real move seen yet with the check, the seconds
-between Slurm's answer and the start stay open). probe-idle.sh at 11:20 EST: no idle node.
+between Slurm's answer and the start stay open). probe-idle.sh at 10:42 EST: no idle node.
 Next run (woken when probe-idle.sh names an idle node N): step 4 as in "Step 4 plan" above. With the new check the
 submit itself refuses (exit 75) if N cannot take the job at once: then submit nothing and wait on the probe again.
 Each job of step 4 (pre-check, then the two smoke clips) needs N free at its own submit: submit the next one only
