@@ -151,3 +151,33 @@ The daemon refused `after1500.sh` as on_pass_cmd (such a command must itself rec
 needs a model run to judge the table and write the proposal). So the wake runs `tt-project/t1500/after1500.sh`
 by hand as its first step (seconds, CPU only, safe to run twice), then follows 'Exact next step' above.
 Job 075 was still queued at 03:56 PST.
+
+## 04:25 PST 12-08: job 075 read, finding (run 5580)
+`after1500.sh` ran (commit a0b996acdf21: job/ folder and chain records). Job 075: completed, exit 0, 151.6 s,
+post-job health gate healthy. 101 sweeps, 39 inside the 18 measured forwards (1,248 chip-samples).
+- **The limit: the firmware's TDP (power) arbiter at TDP_LIMIT_MAX = 160 W per chip, on all 32 chips.** Tag 66 names
+  arbiter TDP in 1,247 of 1,248 chip-samples inside forwards; tag 69 reads (TDP, MAX_ARBITER) in the same 1,247. The one
+  other sample (chip 25) is the idle state at a forward's edge (clock 1350).
+- Chip power in forwards: box mean 156.8 W (per chip 139.3-166.5, peaks to 251) beside 160 W. Not binding: current
+  220.7 A mean (max 318) beside 500 A; temperature 66.7-71.4 C (max 73.3) beside 90 C; host limit 0; thermal trips 0;
+  board power limit 0 (off).
+- Clock in forwards: box mean 1,167.5 MHz; slowest chips 15 (1,106.4), 20 (1,110.4), 22 (1,137.5); fastest 25 (1,206.9).
+  Within 1.6 % of task 1497's profiler read on every chip. Idle before and after: 1350 on all.
+- Chips 15 and 20 are held by the same limit; they draw the most watts per MHz (0.150, 0.143; box mean 0.134).
+- Forward 2.225 s (2.211-2.237) = task 1491's 2.225 s. Calls 15.33, 15.11, 15.03 s.
+- Per-chip table: job/per-chip.txt; full table job/clock-limit.txt.
+- Supported route to the limit in the tree's UMD (never called by us): `set_tdp_limit` / `restore_default_tdp_limit`
+  (firmware_utils.hpp:38-50, firmware_utils.cpp:88-141, blackhole_arc.hpp:31 SET_TDP_LIMIT 0x22): per ASIC, lost on
+  chip reset, firmware 19.11+, refused above the board's max_tdp_limit (SPI firmware table).
+- Sizes (estimates; forward = cycles / slowest chip's clock; power taken as linear in clock, with and without a fixed
+  45 W idle part): uniform limit 170 W 0.8-1.1 s a clip; 180 W 1.5-2.0 s; 190-195 W 2.1-2.4 s (all chips at 1,350:
+  2.2 s by task 1497's size, 2.4 s with this job's chip-15 clock); only chips 15 and 20 raised about 3 % (level with
+  chip 22) 0.3-0.4 s; every chip below the mean (18 chips) raised to the mean 0.64-0.70 s; nothing 0 s.
+- Not known: who chose 160 W (no record; the header says the default is in the board's SPI firmware table); blx04's
+  max_tdp_limit; power-supply and cooling headroom; what the voltage arbiter would do at more power (VCORE in
+  forwards 690-745 mV per chip mean, VDD lower limit tag reads 700); ceilings of the arbiters that did not win.
+- tt-buddy: note 1ee6a7cf9eb562ea delivered, no reply by 04:20 PST. Quad: replied (bcc23fb59cf9e77e), thanked.
+
+### Exact next step (if this run dies here)
+ROWS note, reply to Quad with the finding, `ttp obligation receipt o569`, `rm -rf /home/smarton/fasth3/data/t1500`,
+`ttp machines change close 8158`, `tp-commit --check`, result.json (message = the proposal). No second job.
