@@ -1669,12 +1669,15 @@ def _sharded_memory_config(memory_layout, grid_size):
     return ttnn.MemoryConfig(memory_layout, ttnn.BufferType.L1, shard_spec)
 
 
-# (memory layout or None for ND, input shape, core grid, new shape): each new shape moves values between tiles.
+# (memory layout or None for ND, input shape, core grid, new shape): each new shape moves values between tiles, except
+# nd-same-width's, which keeps the last dim and moves the second-to-last between tile multiples. An ND-only readback
+# can't take that as a view either: the host view of an ND-sharded tensor takes no change of padded shape.
 _SHARDED_READBACKS = {
     "height": (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 32), (2, 1), (32, 64)),
     "width": (ttnn.TensorMemoryLayout.WIDTH_SHARDED, (32, 64), (2, 1), (64, 32)),
     "block": (ttnn.TensorMemoryLayout.BLOCK_SHARDED, (64, 64), (2, 2), (32, 128)),
     "nd": (None, (2, 32, 64), (2, 2), (2, 64, 32)),
+    "nd-same-width": (None, (2, 32, 64), (2, 2), (1, 64, 64)),
 }
 
 
