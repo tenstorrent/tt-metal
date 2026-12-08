@@ -156,18 +156,18 @@ a{color:var(--acc2)}
 <h2>The flow<small>four calendar weeks from today, one engineer with agents in parallel</small></h2>
 <figure>
 <div class="gantt">
-<svg viewBox="0 0 1000 468" role="img" aria-label="Four calendar weeks from 8 December 2026 for one engineer driving agents in parallel">
+<svg viewBox="0 0 1000 528" role="img" aria-label="Four calendar weeks from 8 December 2026 for one engineer driving agents in parallel">
 <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
 <g font-family="IBM Plex Mono, ui-monospace, monospace" font-size="11" fill="currentColor"><g stroke="currentColor">
-<line x1="236" y1="28" x2="236" y2="416" stroke-opacity=".18"/>
-<line x1="327" y1="28" x2="327" y2="416" stroke-opacity=".08"/>
-<line x1="418" y1="28" x2="418" y2="416" stroke-opacity=".18"/>
-<line x1="509" y1="28" x2="509" y2="416" stroke-opacity=".08"/>
-<line x1="600" y1="28" x2="600" y2="416" stroke-opacity=".18"/>
-<line x1="691" y1="28" x2="691" y2="416" stroke-opacity=".08"/>
-<line x1="782" y1="28" x2="782" y2="416" stroke-opacity=".18"/>
-<line x1="873" y1="28" x2="873" y2="416" stroke-opacity=".08"/>
-<line x1="964" y1="28" x2="964" y2="416" stroke-opacity=".18"/>
+<line x1="236" y1="28" x2="236" y2="464" stroke-opacity=".18"/>
+<line x1="327" y1="28" x2="327" y2="464" stroke-opacity=".08"/>
+<line x1="418" y1="28" x2="418" y2="464" stroke-opacity=".18"/>
+<line x1="509" y1="28" x2="509" y2="464" stroke-opacity=".08"/>
+<line x1="600" y1="28" x2="600" y2="464" stroke-opacity=".18"/>
+<line x1="691" y1="28" x2="691" y2="464" stroke-opacity=".08"/>
+<line x1="782" y1="28" x2="782" y2="464" stroke-opacity=".18"/>
+<line x1="873" y1="28" x2="873" y2="464" stroke-opacity=".08"/>
+<line x1="964" y1="28" x2="964" y2="464" stroke-opacity=".18"/>
 </g><g text-anchor="middle" fill-opacity=".75">
 <text x="236" y="20">now (8 Dec)</text>
 <text x="418" y="20">week 1</text>
@@ -175,63 +175,61 @@ a{color:var(--acc2)}
 <text x="782" y="20">week 3</text>
 <text x="964" y="20">week 4</text>
 </g></g><g font-family="IBM Plex Sans, system-ui, sans-serif" font-size="12.5" fill="currentColor">
-<text x="8" y="54" font-weight="600">Rank-side teardown PR (PR2)</text>
+<text x="8" y="54" font-weight="600">Rank-side teardown PR</text>
 <rect x="236" y="38" width="91" height="36" rx="4" style="fill:var(--acc)"/>
-<text x="242" y="50" font-size="10.5" style="fill:#fff">merge the</text>
-<text x="242" y="61" font-size="10.5" style="fill:#fff">rank-side</text>
-<text x="242" y="72" font-size="10.5" style="fill:#fff">teardown PR:</text>
+<text x="242" y="50" font-size="10.5" style="fill:#fff">merge it</text>
 <text x="8" y="102" font-weight="600">Device close (fabric teardown)</text>
 <rect x="236" y="86" width="73" height="36" rx="4" style="fill:var(--ok)"/>
 <text x="242" y="98" font-size="10.5" style="fill:var(--okfg)">measuring</text>
-<text x="242" y="109" font-size="10.5" style="fill:var(--okfg)">main</text>
 <rect x="327" y="86" width="273" height="36" rx="4" style="fill:var(--acc)"/>
-<text x="333" y="98" font-size="10.5" style="fill:#fff">make the close complete on every ending:</text>
-<text x="333" y="109" font-size="10.5" style="fill:#fff">stop running kernels, terminate the routers</text>
-<text x="333" y="120" font-size="10.5" style="fill:#fff">and confirm it, return Ethernet cores to</text>
+<text x="333" y="98" font-size="10.5" style="fill:#fff">close runs on every ending: kernels</text>
+<text x="333" y="109" font-size="10.5" style="fill:#fff">stopped, routers terminated, Ethernet cores</text>
+<text x="333" y="120" font-size="10.5" style="fill:#fff">at base, killed ranks cleaned</text>
 <text x="8" y="150" font-weight="600">Device open (fabric recovery)</text>
 <rect x="236" y="134" width="73" height="36" rx="4" style="fill:var(--ok)"/>
 <text x="242" y="146" font-size="10.5" style="fill:var(--okfg)">measuring</text>
-<text x="242" y="157" font-size="10.5" style="fill:var(--okfg)">main</text>
 <rect x="327" y="134" width="273" height="36" rx="4" style="fill:var(--acc)"/>
-<text x="333" y="146" font-size="10.5" style="fill:#fff">make the next open recover a dirty device:</text>
-<text x="333" y="157" font-size="10.5" style="fill:#fff">terminate leftover routers on both hosts</text>
-<text x="333" y="168" font-size="10.5" style="fill:#fff">together, force stuck Ethernet cores back</text>
-<text x="8" y="198" font-weight="600">Verify the close and the open</text>
+<text x="333" y="146" font-size="10.5" style="fill:#fff">a dirty device recovers: leftover routers</text>
+<text x="333" y="157" font-size="10.5" style="fill:#fff">terminated, stuck cores forced to base, one</text>
+<text x="333" y="168" font-size="10.5" style="fill:#fff">retry</text>
+<text x="8" y="198" font-weight="600">Verify close + open</text>
 <rect x="600" y="182" width="91" height="36" rx="4" style="fill:var(--warn)"/>
-<text x="606" y="194" font-size="10.5" style="fill:var(--warnfg)">verify all</text>
-<text x="606" y="205" font-size="10.5" style="fill:var(--warnfg)">test cases on</text>
-<text x="606" y="216" font-size="10.5" style="fill:var(--warnfg)">two galaxies:</text>
+<text x="606" y="194" font-size="10.5" style="fill:var(--warnfg)">all test</text>
+<text x="606" y="205" font-size="10.5" style="fill:var(--warnfg)">cases on two</text>
+<text x="606" y="216" font-size="10.5" style="fill:var(--warnfg)">galaxies, no</text>
 <text x="8" y="246" font-weight="600">Final verification</text>
 <rect x="782" y="230" width="182" height="36" rx="4" style="fill:var(--warn)"/>
-<text x="788" y="242" font-size="10.5" style="fill:var(--warnfg)">verify all test cases again</text>
-<text x="788" y="253" font-size="10.5" style="fill:var(--warnfg)">end to end, link faults</text>
-<text x="788" y="264" font-size="10.5" style="fill:var(--warnfg)">included; add a nightly CI</text>
+<text x="788" y="242" font-size="10.5" style="fill:var(--warnfg)">all test cases again, with</text>
+<text x="788" y="253" font-size="10.5" style="fill:var(--warnfg)">link faults; nightly CI</text>
 <text x="8" y="294" font-weight="600">Model pipeline (blaze)</text>
 <rect x="509" y="278" width="364" height="36" rx="4" style="fill:var(--acc2)"/>
-<text x="515" y="290" font-size="10.5" style="fill:#fff">make the model pipeline stop cleanly: use the rank-side</text>
-<text x="515" y="301" font-size="10.5" style="fill:#fff">hooks, a bounded terminate, interruptible socket waits,</text>
-<text x="515" y="312" font-size="10.5" style="fill:#fff">mesh closed on error, real exit codes</text>
-<text x="8" y="342" font-weight="600">Ethernet links (retrain)</text>
-<rect x="236" y="326" width="182" height="36" rx="4" style="fill:var(--acc2)"/>
-<text x="242" y="338" font-size="10.5" style="fill:#fff">review and land the</text>
-<text x="242" y="349" font-size="10.5" style="fill:#fff">retrain-at-start work</text>
-<text x="242" y="360" font-size="10.5" style="fill:#fff">(Piotr)</text>
-<rect x="418" y="326" width="364" height="36" rx="4" style="fill:var(--acc2)"/>
-<text x="424" y="338" font-size="10.5" style="fill:#fff">retry at launch after a retrain; a dead link ends the job</text>
-<text x="424" y="349" font-size="10.5" style="fill:#fff">and is named; measure a link down during a close</text>
-<text x="8" y="390" font-weight="600">Topology mapper</text>
-<rect x="327" y="374" width="182" height="36" rx="4" style="fill:var(--acc2)"/>
-<text x="333" y="386" font-size="10.5" style="fill:#fff">an unsolvable or slow solve</text>
-<text x="333" y="397" font-size="10.5" style="fill:#fff">ends the job instead of</text>
-<text x="333" y="408" font-size="10.5" style="fill:#fff">hanging; mismatched</text>
-<g stroke="currentColor" stroke-width="1.2" fill="none" marker-end="url(#arr)" stroke-opacity=".9"><path d="M315 74 V104 H324"/><path d="M315 104 V152 H324"/><path d="M315 152 V296 H506"/><path d="M600 104 H606 V179"/><path d="M600 152 H618 V179"/><path d="M691 200 H790 V227"/><path d="M782 344 H883 V269"/></g>
-<text x="311" y="86" font-size="10" text-anchor="end" fill-opacity=".8">the PR must merge first: the close, the open and the model pipeline build on it</text>
-<text x="624" y="174" font-size="10" fill-opacity=".8">once the close and the open are in, verify them on the pair</text>
-<text x="778" y="222" font-size="10" text-anchor="end" fill-opacity=".8">the verified pair and the link work feed the final run</text>
-<text x="8" y="432" font-size="11.5" fill-opacity=".85">Orange and blue bars are work left; green is running now. Each bar is several agents working its items at once while one engineer reviews and integrates. An arrow means the bar it points to cannot start before the bar it leaves is done.</text>
-<text x="8" y="450" font-size="11.5" fill-opacity=".85">Four weeks holds only if PR reviews turn around within days and a galaxy pair is held for weeks 2 to 2.5 and 3 to 4.</text>
+<text x="515" y="290" font-size="10.5" style="fill:#fff">stops cleanly on any ending: rank-side hooks, bounded</text>
+<text x="515" y="301" font-size="10.5" style="fill:#fff">terminate, interruptible sockets, exit codes</text>
+<text x="8" y="342" font-weight="600">Model pipeline verification</text>
+<rect x="873" y="326" width="91" height="36" rx="4" style="fill:var(--warn)"/>
+<text x="879" y="338" font-size="10.5" style="fill:var(--warnfg)">a real model</text>
+<text x="879" y="349" font-size="10.5" style="fill:var(--warnfg)">on Exabox:</text>
+<text x="879" y="360" font-size="10.5" style="fill:var(--warnfg)">kill it,</text>
+<text x="8" y="390" font-weight="600">Ethernet links (retrain)</text>
+<rect x="236" y="374" width="182" height="36" rx="4" style="fill:var(--acc2)"/>
+<text x="242" y="386" font-size="10.5" style="fill:#fff">settle the state of retrain</text>
+<text x="242" y="397" font-size="10.5" style="fill:#fff">in tt-metal and its tests,</text>
+<text x="242" y="408" font-size="10.5" style="fill:#fff">with Piotr</text>
+<rect x="418" y="374" width="364" height="36" rx="4" style="fill:var(--acc2)"/>
+<text x="424" y="386" font-size="10.5" style="fill:#fff">retry at launch; a dead link ends the job, named; link down</text>
+<text x="424" y="397" font-size="10.5" style="fill:#fff">during a close</text>
+<text x="8" y="438" font-weight="600">Topology mapper</text>
+<rect x="327" y="422" width="182" height="36" rx="4" style="fill:var(--acc2)"/>
+<text x="333" y="434" font-size="10.5" style="fill:#fff">a failed or slow solve ends</text>
+<text x="333" y="445" font-size="10.5" style="fill:#fff">the job; mismatches named</text>
+<g stroke="currentColor" stroke-width="1.2" fill="none" marker-end="url(#arr)" stroke-opacity=".9"><path d="M315 74 V104 H324"/><path d="M315 104 V152 H324"/><path d="M315 152 V296 H506"/><path d="M600 104 H606 V179"/><path d="M600 152 H618 V179"/><path d="M691 200 H790 V227"/><path d="M873 296 H881 V323"/><path d="M782 392 H972 V248 H967"/></g>
+<text x="311" y="86" font-size="10" text-anchor="end" fill-opacity=".8">needs the PR merged</text>
+<text x="624" y="174" font-size="10" fill-opacity=".8">needs the close and the open</text>
+<text x="778" y="222" font-size="10" text-anchor="end" fill-opacity=".8">needs the verified pair and the link work</text>
+<text x="8" y="480" font-size="11.5" fill-opacity=".85">Orange and blue: work left. Green: running now. Each bar is several agents on its items at once, one engineer reviewing and integrating. An arrow: the bar it points to cannot start before the bar it leaves is done.</text>
+<text x="8" y="498" font-size="11.5" fill-opacity=".85">Four weeks holds only if PR reviews turn around within days and a galaxy pair is held for weeks 2 to 2.5 and 3 to 4.</text>
 </g></svg></div>
-<figcaption>Milestones: week 0.5 the rank-side PR is merged; week 1 what main does today is fully measured and the retrain-at-start work is landed; week 1.5 the mapper is done; week 2 the close and the open are in review; week 2.5 a Ctrl-C, crash or kill needs no reset, measured on two galaxies; week 3 a dead link ends the job and is named, with a retry at launch; week 3.5 the model pipeline stops cleanly; week 4 all test cases green end to end with a nightly CI run.</figcaption>
+<figcaption>Milestones: week 0.5 the rank-side PR is merged; week 1 main is fully measured and the state of retrain is settled; week 1.5 the mapper is done; week 2 the close and the open are in review; week 2.5 a Ctrl-C, crash or kill needs no reset, measured on two galaxies; week 3 a dead link ends the job, named, with a retry at launch; week 3.5 the model pipeline stops cleanly; week 4 a real model restarts on Exabox without recovery, all test cases green, nightly CI.</figcaption>
 </figure>
 </section>
 
@@ -297,7 +295,8 @@ a{color:var(--acc2)}
 <tr><td class="num">wk 2</td><td>The close runs from teardown() on every ending and leaves routers TERMINATED, kernels stopped, Ethernet cores at base; the open reclaims a dirty device. Both in review. Mapper done on the mock.</td></tr>
 <tr><td class="num">wk 2.5 · M2</td><td>Measured on the pair: a Ctrl-C, crash or kill needs no reset; every ending and every stress green with the census.</td></tr>
 <tr><td class="num">wk 3 · M3</td><td>A router-sync timeout retries after a retrain; a dead link ends the job within the timeout, named; a link down under the close measured.</td></tr>
-<tr><td class="num">wk 3.5</td><td>A blaze pipeline stops cleanly after a dead or hung stage, a raise or a SIGTERM, with the rank's code.</td></tr>
+<tr><td class="num">wk 3.5</td><td>The model pipeline stops cleanly after a dead or hung stage, a raise or a SIGTERM, with the rank's code.</td></tr>
+<tr><td class="num">wk 4</td><td>A real model on Exabox is killed mid-run and restarted with no recovery step; measured.</td></tr>
 <tr><td class="num">wk 4</td><td>Full campaign on two galaxies, link rows, a nightly galaxy row. The job surviving a link down stays with the fabric and firmware teams.</td></tr>
 </table></div>
 </section>
