@@ -704,9 +704,7 @@ class TtIndexer:
 
     def _score_ring(self, qh, wf, start: int, slot: int, end: int, meta=None):
         k_chunk = settings.get("INDEXER_K_CHUNK")
-        cfg = ttnn.IndexerScoreProgramConfig(
-            q_chunk_size=64 if self.q_rows % 64 == 0 else 32, k_chunk_size=k_chunk, head_group_size=0
-        )
+        cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64 if self.q_rows % 64 == 0 else 32, k_chunk_size=k_chunk)
         sems = self.sems[self.sem_i]
         self.sem_i = 1 - self.sem_i
         if meta is None:

@@ -813,20 +813,14 @@ def _ix_fidelity():
 
 
 def _ix_program_config():
-    """GLM53_PF_IX_CFG = "q_chunk,k_chunk,head_group[,serial[,pass_heads]]" (elements / heads; 0 heads = all; serial 1 =
-    the EXACT per-head reduction at any head group: bitwise the default's scores with q / w resident; pass_heads = heads
-    per matmul DEST pass in that mode, 1 default / 8 the stretch) -> IndexerScoreProgramConfig;
-    unset = the op's default (32, 32, 1). Lever (c) of indexer_scaling.md: the work unit only -- exact by construction
+    """GLM53_PF_IX_CFG = "q_chunk,k_chunk" (elements) -> IndexerScoreProgramConfig; unset = the op's default
+    (32, 32). Lever (c) of indexer_scaling.md: the work unit only -- exact by construction
     """
     v = os.environ.get("GLM53_PF_IX_CFG", "")
     if not v.strip():
         return None
     f = [int(x) for x in v.split(",")]
-    q, k, hg = f[0], f[1], f[2]
-    serial = bool(f[3]) if len(f) > 3 else False
-    pass_heads = f[4] if len(f) > 4 else 1
-    return ttnn.IndexerScoreProgramConfig(q_chunk_size=q, k_chunk_size=k, head_group_size=hg, serial_head_reduce=serial,
-                                          serial_pass_heads=pass_heads)  # fmt: skip
+    return ttnn.IndexerScoreProgramConfig(q_chunk_size=f[0], k_chunk_size=f[1])
 
 
 DENSE_EXACT = KPOOL * TOPK_POOLS + KPOOL - 1  # 2051: a query at position p < 2051 selects every visible key
@@ -1497,7 +1491,7 @@ class DsaIndexer:
         self.w_scale = INDEX_HEADS**-0.5 * INDEX_DIM**-0.5
         self.ckc = _ckc_fp32(mesh)
         # indexer levers (doc/ttnn/14-production-tp8-megakernel/dsa/indexer_scaling.md): GLM53_PF_IX_FID (default HiFi4 =
-        # today) and GLM53_PF_IX_CFG = "q_chunk,k_chunk,head_group" (default = the op's 32, 32, 1 = today)
+        # today) and GLM53_PF_IX_CFG = "q_chunk,k_chunk" (default = the op's 32, 32 = today)
         self.ckc_score = ttnn.init_device_compute_kernel_config(mesh.arch(), math_fidelity=_ix_fidelity(),
                                                                 math_approx_mode=False, fp32_dest_acc_en=False)  # fmt: skip
         self.score_cfg = _ix_program_config()

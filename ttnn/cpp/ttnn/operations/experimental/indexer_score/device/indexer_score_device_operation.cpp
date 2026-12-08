@@ -657,11 +657,6 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             fused.topology == ttnn::ccl::Topology::Linear || fused.topology == ttnn::ccl::Topology::Ring,
             "indexer_score fused: topology must be Linear or Ring");
-        // Step-E band reorder assumes all heads resident (see the factory); reject head streaming here too so
-        // the error surfaces at validate with the other shape checks, not deep in program construction.
-        TT_FATAL(
-            resolve_head_group(attrs.program_config, q_shape[1]) == q_shape[1],
-            "indexer_score fused: head_group_size must be 0 or Hi (no head streaming)");
     }
 
     // Weights use projection order [B, 1, Sq, Hi].
@@ -723,7 +718,6 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         cfg.k_chunk_size);
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
     const uint32_t KC = cfg.k_chunk_size / tt::constants::TILE_WIDTH;
-    const uint32_t HB = resolve_head_group(cfg, Hi);
     TT_FATAL(
         QC > 0 && (Sq / tt::constants::TILE_HEIGHT) % QC == 0,
         "q_chunk_size {} must divide Sq {}",
@@ -731,20 +725,10 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         Sq);
     TT_FATAL(KC > 0 && KC <= T / tt::constants::TILE_WIDTH, "k_chunk_size {} out of range (T={})", cfg.k_chunk_size, T);
     // KC need not divide Tt: the last unit is then partial (compute runs a full KC strip, writer clips).
-    TT_FATAL(HB > 0 && Hi % HB == 0, "head_group_size {} must divide Hi {}", HB, Hi);
 
-    // num_groups: 1 sums all heads (DSA/GLM); G>1 emits G per-group planes (M3). G>1 reuses the all-resident
-    // full-strip path one group at a time (the streaming/per-column fallback is not wired for groups).
+    // num_groups: 1 sums all heads (DSA/GLM); G>1 emits G per-group planes (M3).
     const uint32_t G = attrs.num_groups;
     TT_FATAL(G >= 1 && Hi % G == 0, "num_groups {} must be >= 1 and divide Hi {}", G, Hi);
-    if (G > 1) {
-        TT_FATAL(HB == Hi, "num_groups {}>1 requires all heads resident (head_group_size 0 or Hi); got HB={}", G, HB);
-        TT_FATAL(
-            KC >= 2,
-            "num_groups {}>1 requires k_chunk_size>=64 (the full-strip path); got k_chunk_size={}",
-            G,
-            cfg.k_chunk_size);
-    }
 
     // block_size: 0 = no pooling; >0 = block-max-pool -> [B,G,Sq,T/block_size] (M3). Guards fire only when
     // pooling. A block must align to T and the k-chunk boundary, and blocks-per-unit must fit TILE_HEIGHT.
@@ -782,6 +766,21 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
             "blocks per work unit (k_chunk_size/block_size = {}) must be <= {}; reduce k_chunk_size",
             blocks_per_unit,
             tt::constants::TILE_HEIGHT);
+    }
+
+    if (attrs.apply_relu) {
+        // The reader writes the gate signs over the gate tiles, so relu needs the learned gate, and one 32-bit
+        // sign mask per (q tile row, head) must fit the bf16 sign tile.
+        TT_FATAL(!attrs.synthesize_gate, "indexer_score: relu needs a learned gate (synthesize_gate is MSA-only)");
+        constexpr uint32_t sign_masks_per_tile = tt::constants::TILE_HW * sizeof(uint16_t) / sizeof(uint32_t);
+        TT_FATAL(
+            QC * Hi <= sign_masks_per_tile,
+            "indexer_score: q_chunk_size {} x {} heads needs {} gate sign masks, more than the {} one tile holds; "
+            "lower q_chunk_size",
+            cfg.q_chunk_size,
+            Hi,
+            QC * Hi,
+            sign_masks_per_tile);
     }
 }
 
