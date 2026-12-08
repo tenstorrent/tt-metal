@@ -17,6 +17,7 @@
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#include "g6_tilize_with_zero_padding_zones.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_rows_in = get_compile_time_arg_val(0);
@@ -25,8 +26,13 @@ void kernel_main() {
 
     const uint32_t num_pieces = get_arg_val<uint32_t>(0);
 
-    compute_kernel_hw_startup(cb_rows_in, cb_tiles_out);
+    {
+        MaybeDeviceZoneScope("compute_startup");
+        compute_kernel_hw_startup(cb_rows_in, cb_tiles_out);
+    }
     using namespace compute_kernel_lib::tilize_config;
+    // Zone = init + every block, including the helper's internal cb_wait_front (occupancy, not payload).
+    MaybeDeviceZoneScope("compute_tilize");
     compute_kernel_lib::tilize<
         piece_tiles,
         cb_rows_in,

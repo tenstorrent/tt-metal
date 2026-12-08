@@ -26,6 +26,7 @@ Both CBs are UInt16: the bf16 bytes are reinterpreted so the unpacker/packer mov
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import ttnn
@@ -70,7 +71,7 @@ LOCAL_SHARD = True
 
 # --- CB slots -----------------------------------------------------------------------------------
 CB_ROWS_IN = 0
-CB_TILES_OUT = 16
+CB_TILES_OUT = 1
 # Length of the per-CB unpack_to_dest_mode list the JIT build expects.
 NUM_CB_SLOTS = 64
 
@@ -78,6 +79,14 @@ NUM_CB_SLOTS = 64
 RT_ADDR = 0
 
 _DESCRIPTOR_CACHE = {}
+
+# Per-stage device zones (kernels/g6_tilize_with_zero_padding_zones.hpp): built in only when the env var
+# G6_DEVICE_ZONES=1 is set when the descriptor is built, so a plain profiled run pays nothing for them.
+DEVICE_ZONES = os.environ.get("G6_DEVICE_ZONES", "0") == "1"
+
+
+def _defines():
+    return [("G6_DEVICE_ZONES", "1")] if DEVICE_ZONES else []
 
 
 def _div_up(a, b):
@@ -304,6 +313,7 @@ def _build(input_tensor, out, grid_size, sub_core_grids):
         core_ranges=all_cores,
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
+        defines=_defines(),
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -311,6 +321,7 @@ def _build(input_tensor, out, grid_size, sub_core_grids):
         core_ranges=all_cores,
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
+        defines=_defines(),
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
@@ -318,6 +329,7 @@ def _build(input_tensor, out, grid_size, sub_core_grids):
         core_ranges=all_cores,
         compile_time_args=compute_ct,
         runtime_args=compute_rt,
+        defines=_defines(),
         config=compute_config,
     )
     descriptor = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
@@ -380,6 +392,7 @@ def _build_local_shard(input_tensor, out):
         core_ranges=shard_cores,
         compile_time_args=[CB_ROWS_IN, num_tiles, 1],
         runtime_args=ttnn.RuntimeArgs(),
+        defines=_defines(),
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -387,6 +400,7 @@ def _build_local_shard(input_tensor, out):
         core_ranges=shard_cores,
         compile_time_args=[CB_TILES_OUT, num_tiles, 0],
         runtime_args=ttnn.RuntimeArgs(),
+        defines=_defines(),
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
@@ -394,6 +408,7 @@ def _build_local_shard(input_tensor, out):
         core_ranges=shard_cores,
         compile_time_args=[CB_ROWS_IN, CB_TILES_OUT, shard_tile_cols],
         runtime_args=compute_rt,
+        defines=_defines(),
         config=_compute_config(fp32_dest, unpack_to_dest),
     )
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=[cb_in, cb_out])
@@ -437,6 +452,7 @@ def get_program_descriptor(device, input_tensor, out, sub_core_grids=None):
         SUB_BLOCKS,
         READ_TRIDS,
         STAGGER,
+        DEVICE_ZONES,
     )
     entry = _DESCRIPTOR_CACHE.get(key)
     if entry is None:

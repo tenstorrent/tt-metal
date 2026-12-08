@@ -27,6 +27,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+#include "g6_tilize_with_zero_padding_zones.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_rows_in = get_compile_time_arg_val(0);
@@ -89,7 +90,10 @@ void kernel_main() {
         const uint32_t col_offset = col_block * chunk_bytes;
         const uint32_t num_pieces = tile_rows * sub_blocks;
 
-        cb.reserve_back(num_pieces * piece_tiles);
+        {
+            MaybeDeviceZoneScope("reader_reserve");
+            cb.reserve_back(num_pieces * piece_tiles);
+        }
         const uint32_t slot = cb.get_write_ptr();
 
         // Live bytes of each row inside this column block: < chunk_bytes only in the block holding the
@@ -98,23 +102,26 @@ void kernel_main() {
         const uint32_t block_live = (row_bytes - col_offset) < chunk_bytes ? (row_bytes - col_offset) : chunk_bytes;
         const bool w_tail = block_live < chunk_bytes;
         bool zeroed = false;
-        if (w_tail) {
-            noc.async_write_zeros(cb, num_pieces * piece_bytes, {.offset_bytes = 0});
-            noc.write_zeros_l1_barrier();
-        }
-        for (uint32_t t = 0; t < tile_rows && !w_tail; ++t) {
-            const uint32_t tile_row = first_tile_row + t;
-            const uint32_t image = tile_row / tile_rows_per_image;
-            const uint32_t h0 = (tile_row - image * tile_rows_per_image) * tile_height;
-            const uint32_t live = (height - h0) < tile_height ? (height - h0) : tile_height;
-            if (live < tile_height) {
-                for (uint32_t p = 0; p < sub_blocks; ++p) {
-                    noc.async_write_zeros(
-                        cb,
-                        (tile_height - live) * piece_chunk,
-                        {.offset_bytes = (t * sub_blocks + p) * piece_bytes + live * piece_chunk});
+        {
+            MaybeDeviceZoneScope("reader_zero_issue");
+            if (w_tail) {
+                noc.async_write_zeros(cb, num_pieces * piece_bytes, {.offset_bytes = 0});
+                noc.write_zeros_l1_barrier();
+            }
+            for (uint32_t t = 0; t < tile_rows && !w_tail; ++t) {
+                const uint32_t tile_row = first_tile_row + t;
+                const uint32_t image = tile_row / tile_rows_per_image;
+                const uint32_t h0 = (tile_row - image * tile_rows_per_image) * tile_height;
+                const uint32_t live = (height - h0) < tile_height ? (height - h0) : tile_height;
+                if (live < tile_height) {
+                    for (uint32_t p = 0; p < sub_blocks; ++p) {
+                        noc.async_write_zeros(
+                            cb,
+                            (tile_height - live) * piece_chunk,
+                            {.offset_bytes = (t * sub_blocks + p) * piece_bytes + live * piece_chunk});
+                    }
+                    zeroed = true;
                 }
-                zeroed = true;
             }
         }
 
@@ -128,38 +135,43 @@ void kernel_main() {
             ++pushed;
         };
 
-        for (uint32_t i = 0; i < num_pieces; ++i) {
-            if (i >= read_trids) {
-                retire_oldest();  // frees trid (i % read_trids) + 1 for this piece
-            }
-            const uint32_t t = i / sub_blocks;
-            const uint32_t p = i - t * sub_blocks;
-            const uint32_t tile_row = first_tile_row + t;
-            const uint32_t image = tile_row / tile_rows_per_image;
-            const uint32_t h0 = (tile_row - image * tile_rows_per_image) * tile_height;
-            const uint32_t live = (height - h0) < tile_height ? (height - h0) : tile_height;
-            const uint32_t page0 = image * rows_per_image + h0;
-            const uint32_t src_offset = col_offset + p * piece_chunk;
-            const uint32_t dst0 = slot + i * piece_bytes;
-            // Live bytes of this piece's rows (W tail: may be short, or 0 for a piece wholly in the padding).
-            const uint32_t p_lo = p * piece_chunk;
-            const uint32_t piece_live =
-                block_live <= p_lo ? 0 : ((block_live - p_lo) < piece_chunk ? (block_live - p_lo) : piece_chunk);
-            dataflow_kernel_lib::set_read_trid(noc, (i % read_trids) + 1);
-            // u mod 32 (mask, no software divide); a short tail row restarts at 0 past its live rows.
-            uint32_t r0 = stagger ? (u & (tile_height - 1)) : 0;
-            r0 = r0 < live ? r0 : 0;
-            // Two straight runs [r0, live) then [0, r0): no per-read wrap test.
-            if (piece_live == 0) {
-                continue;
-            }
-            for (uint32_t r = r0; r < live; ++r) {
-                read_row(page0 + r, src_offset, dst0 + r * piece_chunk, piece_live);
-            }
-            for (uint32_t r = 0; r < r0; ++r) {
-                read_row(page0 + r, src_offset, dst0 + r * piece_chunk, piece_live);
+        {
+            // Read issue; with more pieces than trids it also holds the in-loop retires (barrier + push).
+            MaybeDeviceZoneScope("reader_read_issue");
+            for (uint32_t i = 0; i < num_pieces; ++i) {
+                if (i >= read_trids) {
+                    retire_oldest();  // frees trid (i % read_trids) + 1 for this piece
+                }
+                const uint32_t t = i / sub_blocks;
+                const uint32_t p = i - t * sub_blocks;
+                const uint32_t tile_row = first_tile_row + t;
+                const uint32_t image = tile_row / tile_rows_per_image;
+                const uint32_t h0 = (tile_row - image * tile_rows_per_image) * tile_height;
+                const uint32_t live = (height - h0) < tile_height ? (height - h0) : tile_height;
+                const uint32_t page0 = image * rows_per_image + h0;
+                const uint32_t src_offset = col_offset + p * piece_chunk;
+                const uint32_t dst0 = slot + i * piece_bytes;
+                // Live bytes of this piece's rows (W tail: may be short, or 0 for a piece wholly in the padding).
+                const uint32_t p_lo = p * piece_chunk;
+                const uint32_t piece_live =
+                    block_live <= p_lo ? 0 : ((block_live - p_lo) < piece_chunk ? (block_live - p_lo) : piece_chunk);
+                dataflow_kernel_lib::set_read_trid(noc, (i % read_trids) + 1);
+                // u mod 32 (mask, no software divide); a short tail row restarts at 0 past its live rows.
+                uint32_t r0 = stagger ? (u & (tile_height - 1)) : 0;
+                r0 = r0 < live ? r0 : 0;
+                // Two straight runs [r0, live) then [0, r0): no per-read wrap test.
+                if (piece_live == 0) {
+                    continue;
+                }
+                for (uint32_t r = r0; r < live; ++r) {
+                    read_row(page0 + r, src_offset, dst0 + r * piece_chunk, piece_live);
+                }
+                for (uint32_t r = 0; r < r0; ++r) {
+                    read_row(page0 + r, src_offset, dst0 + r * piece_chunk, piece_live);
+                }
             }
         }
+        MaybeDeviceZoneScope("reader_retire");  // read barrier (+ zero barrier) + push: the read latency
         while (pushed < num_pieces) {
             retire_oldest();
         }

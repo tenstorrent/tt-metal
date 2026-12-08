@@ -13,6 +13,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "g6_tilize_with_zero_padding_zones.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_tiles_out = get_compile_time_arg_val(0);
@@ -44,7 +45,11 @@ void kernel_main() {
         for (uint32_t t = 0; t < tile_rows; ++t) {
             const uint32_t row_page = (first_tile_row + t) * width_tiles + col_page;
             for (uint32_t p = 0; p < sub_blocks; ++p) {
-                cb_wait_front(cb_tiles_out, piece_tiles);
+                {
+                    MaybeDeviceZoneScope("writer_wait_tiles");
+                    cb_wait_front(cb_tiles_out, piece_tiles);
+                }
+                MaybeDeviceZoneScope("writer_write_issue");
                 const uint32_t src = get_read_ptr(cb_tiles_out);
                 const uint32_t page = row_page + p * piece_tiles;
                 const uint32_t j0 = stagger ? u % piece_tiles : 0;  // piece_tiles is constexpr
@@ -59,5 +64,6 @@ void kernel_main() {
             }
         }
     }
+    MaybeDeviceZoneScope("writer_barrier");
     noc_async_write_barrier();
 }

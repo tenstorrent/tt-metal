@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "g6_tilize_with_zero_padding_zones.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_id = get_compile_time_arg_val(0);
@@ -21,9 +22,11 @@ void kernel_main() {
     constexpr uint32_t is_producer = get_compile_time_arg_val(2);
 
     if constexpr (is_producer) {
+        MaybeDeviceZoneScope("shard_announce");
         cb_reserve_back(cb_id, num_pages);
         cb_push_back(cb_id, num_pages);
     } else {
+        MaybeDeviceZoneScope("shard_wait_compute");
         cb_wait_front(cb_id, num_pages);
         cb_pop_front(cb_id, num_pages);
     }
