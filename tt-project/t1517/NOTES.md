@@ -193,3 +193,44 @@
      inputs if h4all-sources.txt shows a gap): follow-up for a per-block bisect of forward 0.
 4. Hand off `done`: result.json with `message` (the chat answer), the four cells, `no_push`, the follow-ups (a whole bf16
    CPU clip of seed 42 with the authors' code on a Beanfield host; the bisect if needed). No speed number.
+
+## State at 13:48 EST (run 5761 waits on device job 3, the last)
+
+Read of job 2 (blx04 broker job 185, 13:12-13:24 EST, exit 0, label flasho1517h4all, latent sha 7435d23f8eab9b13):
+- HiFi4 + approx off on all 600 transformer compute configs: forward-0 velocity rel 10.51 % against the float32 reference
+  (cosine 0.994587, PSNR 40.08 dB); job 141 had 10.9 %. Per forward 10.5, 15.8, 18.3, 19.8, 23.2, 30.1 %.
+  So the HiFi2 and approx configs are not the device's share. Rows: rows/h4all-vs-ref.txt, h4all-v-where.txt.
+- The clip still sways: text track 6.26 px at frame 106, leaves 5.80 px (job 141: 6.64 / 6.27 px at frame 88; reference
+  0.05 / 0.07 px), in another direction (text dx +5.50 at frame 106 against -5.07 in job 141). rows/h4all-bgshift.txt.
+- Start-picture VAE rows match the reference (cosine 0.999931, rel 1.37 %). rows/h4all-sources.txt.
+- Prompt rows (rows/h4all-prompt-runs.txt, script src1517c.py; rows/h4all-prompt-rows.txt of src1517b.py has the tag
+  labels the wrong way round): tag 1 = text, tag 0 = the vision block (packing.py). Runs: rows 0-5 text (the picture
+  label), rows 6-1015 the vision block (vision_start, 1008 picture tokens 42x24, vision_end), rows 1016-1271 the prompt
+  text. Text rows agree with the reference to 2.1-2.5 % (median). The vision block: rel median 5.05 %, p90 27 %, 144 rows
+  over 20 %, all of the error power; rows with a huge norm (12,000-22,000 against a median of 276) sit at other
+  positions: the reference has them at 0, 31, 58, 62, 82, the device at 0, 31, 58, 60, 107, 135.
+  So the device's prompt encode (vision tower and LM in bf16 on the device) gives other picture rows than the float32
+  reference. The bf16 CPU forward (4.13 %) used the reference's text state, so it carries none of this.
+
+Job 3 (the last of 3 device jobs), label flasho1517refp: arm O as job 141, with the reference's 1272 prompt rows put on
+the device in place of the device encode's (drive_dump1517.py REFP1517, switch T1517_REF_PROMPT set by run1517.sh for a
+label with refp; input /home/smarton/fasth3/data/t1517/in/ref-prompt-s42.npz, rows sha b3759e633f105e6b).
+- Pre-checks at 13:36 EST: fasth3-box-health blx04 "broker up, device not held", users-first gate rc 0, device-lint rc 0,
+  the driver's CPU-only collect rc 0.
+- Launched 13:38 EST: `ttp detach dump1517r --idle-ok "waits on the blx04 broker" -- env T1517_TIMEOUT=600 bash
+  tt-project/t1517/gate1517.sh dump1517r flasho1517refp wex4s-n107-f6-a-s44,ex4s-n107-f6-a-s42 1` (max jobs 1, so a
+  resume cannot become a 4th job). blx04 broker job 197, submitted 13:39 EST. rc file
+  tt-project/state/runs/5761/dump1517r.rc.
+- The rows follow by themselves: `ttp detach post1517r ... then1517r.sh` waits for that rc file and runs post1517r.sh on
+  blx04's CPUs. rc file tt-project/state/runs/5761/post1517r.rc; log post1517r.log beside it.
+
+Exact next step: read rows/refp-log.txt (the `T1517 ref-prompt on: 1272 of 1280 rows replaced ...` line must be there, for
+the warm-up and for the clip), rows/refp-prompt-runs.txt (rel well under 1 %), rows/refp-vs-ref.txt (forward-0 rel) and
+rows/refp-bgshift.txt (the sway). Then:
+- forward-0 rel falls toward the bf16 CPU forward's 4.1 % and the sway shrinks: the device's picture rows of the prompt
+  are the device's share: a fault every tree that encodes the prompt on the device in bf16 shares. Follow-up: a fix task
+  on the prompt's vision path (the tree has encode_prompt_host; or the vision tower / the LM's picture rows at a higher
+  precision), judged by the model accuracy method.
+- stays near 10 %: the rest is the device transformer's own bf16 arithmetic; follow-up a per-block bisect of forward 0.
+If job 197 failed (rc not 0): quote the last 20 lines and the first error line of out/flasho1517refp/run.log; no 4th job.
+Then the hand-off: result.json with `message` (the chat answer), the four cells, `no_push`. No speed number.
