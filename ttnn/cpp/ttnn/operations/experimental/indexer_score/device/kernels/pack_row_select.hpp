@@ -5,8 +5,8 @@
 // Blackhole row-select packing for the indexer packer gate: tile packs write only selected rows and zero
 // the others. Uses the packer edge masks: edge mask 0 keeps a whole row, edge mask 1 zeroes it, and each
 // face reads its rows' mask choice from a row-set mapping (faces 0/1 hold tile rows 0-15, faces 2/3 rows
-// 16-31). Two selections are loaded at once (face-set tables 0 and 1) and the packer switches between them
-// without reloading the row mappings. Default pack mode, four 16x16 faces.
+// 16-31). Two complementary selections are loaded at once (face-set tables 0 and 1) and the packer switches
+// between them without reloading the row mappings. Default pack mode, four 16x16 faces.
 //
 // Every call waits for the packer to go idle first: edge masks are read as data flows through the packer,
 // so a write straight after a PACR could change that PACR's output. Pair pack_row_select_init with
@@ -59,18 +59,19 @@ inline void init() {
     cfg_reg_rmw_tensix<PCK_EDGE_TILE_FACE_SET_SELECT_select_ADDR32, 0, 0x1ff>(face_set_select_enable);
 }
 
-inline void load(std::uint32_t zero_rows_table0, std::uint32_t zero_rows_table1) {
+inline void load(std::uint32_t table0_zero_rows) {
     SAN_HOOK(unsupported());  // the LLK sanitizer does not model these packer config writes
     using namespace ckernel;
+    // Table 1 zeroes the complementary rows: only the low bit of each two-bit row field is set, so the
+    // complement mapping is an XOR with that bit in every field.
+    constexpr std::uint32_t every_row = 0x55555555;
+    const std::uint32_t top = row_set_mapping(table0_zero_rows);
+    const std::uint32_t bottom = row_set_mapping(table0_zero_rows >> 16);
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
-    cfg_reg_rmw_tensix<TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32, 0, 0xffffffff>(
-        row_set_mapping(zero_rows_table0));
-    cfg_reg_rmw_tensix<TILE_ROW_SET_MAPPING_1_row_set_mapping_0_ADDR32, 0, 0xffffffff>(
-        row_set_mapping(zero_rows_table0 >> 16));
-    cfg_reg_rmw_tensix<TILE_ROW_SET_MAPPING_2_row_set_mapping_0_ADDR32, 0, 0xffffffff>(
-        row_set_mapping(zero_rows_table1));
-    cfg_reg_rmw_tensix<TILE_ROW_SET_MAPPING_3_row_set_mapping_0_ADDR32, 0, 0xffffffff>(
-        row_set_mapping(zero_rows_table1 >> 16));
+    cfg_reg_rmw_tensix<TILE_ROW_SET_MAPPING_0_row_set_mapping_0_ADDR32, 0, 0xffffffff>(top);
+    cfg_reg_rmw_tensix<TILE_ROW_SET_MAPPING_1_row_set_mapping_0_ADDR32, 0, 0xffffffff>(bottom);
+    cfg_reg_rmw_tensix<TILE_ROW_SET_MAPPING_2_row_set_mapping_0_ADDR32, 0, 0xffffffff>(top ^ every_row);
+    cfg_reg_rmw_tensix<TILE_ROW_SET_MAPPING_3_row_set_mapping_0_ADDR32, 0, 0xffffffff>(bottom ^ every_row);
 }
 
 inline void use(std::uint32_t table) {
@@ -97,9 +98,9 @@ inline void uninit() {
 // row-set mappings 0 (rows 0-15) and 1 (rows 16-31), table 1 to mappings 2 and 3.
 ALWI void pack_row_select_init() { PACK((indexer_pack_row_select::init())); }
 
-// Bit r set = tile row r packs as zero, for table 0 and table 1.
-ALWI void pack_row_select_load(std::uint32_t zero_rows_table0, std::uint32_t zero_rows_table1) {
-    PACK((indexer_pack_row_select::load(zero_rows_table0, zero_rows_table1)));
+// Bit r set = tile row r packs as zero under table 0; table 1 zeroes the other rows.
+ALWI void pack_row_select_load(std::uint32_t table0_zero_rows) {
+    PACK((indexer_pack_row_select::load(table0_zero_rows)));
 }
 
 // Select which loaded row selection (0 or 1) the following packs use.
