@@ -55,3 +55,26 @@ Next: RULE-1546.txt (sha256) before any clip; then run1546.sh + drive_t1546.py +
   4. method videos: rerun with `pairs:served,<each arm that MOVES or PASSes>` (colour over difference x8 in diff/, text window 2x of
      ref | served | arm in pairs/); look at them and at the frame-48 PNG before quoting a number.
   5. hand-off: result.json with `message`, cells, no_push; `ttp obligation receipt o569` once the table and pairs exist and are checked.
+
+## State at 18:45 EST 12-08 (run 5875)
+- Job 1 (blx04 broker job 256) is read: table `/home/smarton/fasth3/private/mystic-ref/decode/ROWS-1546.txt`. Only `hifi4`
+  (OPTIONS.md row 9: decoder matmul and SDPA fidelity HiFi4, key `H3_VAE_DECODER_MM_FIDELITY=hifi4` at load, off value unset)
+  PASSes: sign-text flicker 0.3990 (+1.8 % over the authors' decode 0.3920; served 0.4205, +7.3 %), leaves 0.2515 (served 0.2555),
+  sharpness 167.23 (ref 167.72), luma 118.65 (served 118.84). float, ov64, hoststitch, neighbor: each under 1 point; gather, nopack,
+  nobeside: the served bytes. Stop check: does not apply (one arm PASSes).
+- Decode seconds from job 256's own lines (one pair of decodes, host load1 about 40: a reading, not a timing): warm wall 0.698 s
+  (served 0.553 s), profile total 0.6875 s (0.5083 s), device part 0.2325 s (0.2318 s); first decode after the rebuild 6.69 s.
+- Remark: the addendum's text says "written 18:30 EST 12-08"; its file time is 18:10 EST and job 256 was submitted 18:17 EST.
+  The file is sha-pinned and not edited.
+- Job 2 (the last allowed; commit 49043d1ce430): chain `P`, label `P`, plan `served,o-served,hifi4,o-hifi4,hifi4-float`, timeout 252 s
+  (job 1 ran 167.9 s, plus half), output `/home/smarton/fasth3/data/t1546/out/P`. Launched 18:37 EST with
+  `ttp detach chain1546P --idle-ok "waits on the blx04 broker" -- env T1546_TIMEOUT=252 bash tt-project/t1546/chain1546.sh P P <plan> - 1`:
+  blx04 broker job 263. Finish check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5875/chain1546P.rc`.
+- Method pictures made (first latent): `decode/diff/t46-{served,hifi4}-stack.mp4`, `decode/pairs/t46-text-ref-served-hifi4.mp4`
+  with `-f48.png`, and `decode/pairs/t46-map-hifi4.png` (`map1546.py`: per pixel the time-mean of the flick measure; served minus ref
+  is red on the letter edges, hifi4 minus ref is mixed, hifi4 minus served is blue on the letters; 56 of 82 frame steps lower than served).
+  In one frame and in the x8 difference video the three clips look alike: the effect is 0.02-0.03 grey levels.
+- Next step once chain P has ended: `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1546/post1546b.py`
+  (appends the job 2 section to ROWS-1546.txt), then `map1546.py o-hifi4 /home/smarton/fasth3/data/t1513/A/A-s44-f0-48.mp4
+  <decode>/clips/t46-o-served.mp4 <decode>/clips/t46-o-hifi4.mp4 24 49`, look at the map, then the hand-off (result.json: the
+  option, key, off value, rows, seconds, the rule's sha256, chunk-join fix 988af3f8762d + 1f60777b73a1; a follow-up for the landing).

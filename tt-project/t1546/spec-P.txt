@@ -1,0 +1,7 @@
+ID=t1546-P
+TASK=t1546
+CONFIG=t1546-P
+TIMEOUT=252
+WORKDIR=/home/smarton/fasth3/data/t1546
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t1546/run1546.sh P 222 served,o-served,hifi4,o-hifi4,hifi4-float -
