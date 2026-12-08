@@ -338,3 +338,127 @@ def test_reload_split_matches_undivided(mesh_device, device_params, tmp_path):
         for c, (x, y) in enumerate(zip(_per_chip_torch(a.activation), _per_chip_torch(b.activation))):
             assert torch.equal(_bits(x), _bits(y)), f"forward {f} chip {c}: split != undivided"
     _assert_no_leak(views, 1 + len(SPLIT))
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# I3: Mistral Large 4 from the real cache through the driver, stages in one process, boundaries in memory
+# ----------------------------------------------------------------------------------------------------------------
+
+PROMPT = "The capital of France is"  # raw completion after BOS: the CPU oracle's top-1 is " Paris"
+PARIS_ID = 13125  # oracle logits: " Paris" 28.52, runner-up 25.96 (reference/mistral_large_4/run_prompt.py)
+ML4_PROMPT_WINDOW, ML4_PROMPT_CHUNK = 8192, 2048  # the window a multiple of 4096 and of the chunk
+
+
+def _ml4_params(cache):
+    from models.demos.common.prefill.adapter import PrefillRunParams
+
+    return PrefillRunParams(
+        mesh_shape=MESH,
+        num_layers=1,  # (each stage's own: AdapterStageBuilder.stage_params)
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=False,
+        max_seq_len=ML4_PROMPT_WINDOW,
+        chunk_size=ML4_PROMPT_CHUNK,
+        num_users=1,
+        capacity_factor=8,
+        num_links=2,
+        gate_mode_name="GPT_DEVICE",
+        kv_only_last_layer=False,
+        weight_cache_path=cache,
+        sp_axis=0,
+        tp_axis=1,
+        tp_shard_kv=True,
+        use_trace=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "mesh_device,device_params",
+    [
+        pytest.param(
+            MESH,
+            torus_x_device_params(
+                fabric_payload_size=_ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
+            ),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH, topology="mesh-4x4"),
+            id="4x4",
+        )
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "counts, whole",
+    [
+        pytest.param([2, 2], [4], id="layers0-4-split-equals-whole"),  # E3: real weights, a cheap rung first
+        pytest.param([36, 36], None, id="paris-2x36"),
+    ],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 tray half")
+@pytest.mark.timeout(0)
+def test_ml4_prompt_through_stages(monkeypatch, tmp_path, mesh_device, device_params, counts, whole):
+    """The raw prompt BOS + PROMPT through Mistral Large 4's layers as stages of ``counts`` layers, built one at a
+    time on this tray half from the real 4x4 cache (AdapterStageBuilder, the runner's build), the activation and
+    the tails (indexer indices, the scaled-FP8 KV record) handed over in memory (HostBoundaries).
+
+    ``whole``: the same layers as one stage must give the same last hidden state bit for bit (E3). The full 72
+    layers (``paris-2x36``, the resident Mode C split run stage by stage): the host tail (final norm, LM head, soft
+    cap) of the last token gives " Paris" as top-1, as the CPU oracle does."""
+    import os
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.ffn import ml4_final_logits
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
+
+    if not _runtime_has_tail_list():
+        pytest.skip("needs the runtime's boundary tails as a list and ML4 KV sharing (tt_metal_tracker-5nmd.2.7)")
+    root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
+    if not root:
+        pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of the prepared Mistral Large 4 cache")
+    # the cache as symlinks: whatever start-up writes lands in tmp_path, never in the shared cache
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
+    real = MistralLarge4Adapter().weight_cache_path(MESH, 0)
+    linked = tmp_path / "cache"
+    linked.mkdir()
+    for f in real.iterdir():
+        (linked / f.name).symlink_to(f)
+    monkeypatch.setenv("PREFILL_MAX_SEQ_LEN", str(ML4_PROMPT_WINDOW))
+    adapter = MistralLarge4Adapter()
+    hf_config = adapter.load_hf_config()
+    views = []
+    builder = R.AdapterStageBuilder(
+        adapter, mesh_device, hf_config, _ml4_params(linked), dram_log=lambda what, v: views.append((what, v))
+    )
+
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(adapter.hf_model_path)
+    tokens = [tokenizer.bos_token_id] + tokenizer(PROMPT, add_special_tokens=False)["input_ids"]
+    chunk = PrefillChunk(0, 0, len(tokens))
+    logger.info(f"[reload] prompt tokens {tokens}")
+
+    def last_row(stage_counts):
+        stages, first = [], 0
+        for i, n in enumerate(stage_counts):
+            stages.append(R.StageSpec(i, first, n))
+            first += n
+        pipe = R.ReloadPipeline(builder, stages, R.HostBoundaries())
+        pipe.run_pass(0, [[chunk]], {0: tokens})
+        act = pipe.final_hidden(0, 0).activation
+        return act, R.hidden_rows(act, [chunk], ML4_PROMPT_CHUNK, MESH, 0, [(0, len(tokens) - 1)])
+
+    act, row = last_row(counts)
+    _assert_no_leak(views, len(counts))
+    if whole is not None:
+        whole_act, _ = last_row(whole)
+        for c, (x, y) in enumerate(zip(_per_chip_torch(act), _per_chip_torch(whole_act))):
+            assert torch.equal(_bits(x), _bits(y)), f"chip {c}: split != whole"
+        return
+    ckpt = ML4Checkpoint(adapter.hf_model_path, dtype=torch.float32)
+    logits = ml4_final_logits(ckpt.dims, row.float()[None], ckpt.final_norm(), ckpt.lm_head())[0, 0]
+    top = logits.topk(5)
+    logger.info(
+        f"[reload] top-5 next tokens "
+        f"{[(tokenizer.decode([i]), round(v, 3)) for v, i in zip(top.values.tolist(), top.indices.tolist())]}"
+    )
+    assert top.indices[0].item() == PARIS_ID, "the next token is not ' Paris'"
