@@ -765,7 +765,7 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
                 const auto element_size = py_buffer::borrowable_element_size(spec.data_type());
                 TT_FATAL(
                     element_size.has_value(),
-                    "host_tensor_from_bytes: unsupported data type {} (block-float and fp8 formats are sized by the "
+                    "host_tensor_from_bytes: unsupported data type {} (block-float and MX formats are sized by the "
                     "device runtime)",
                     spec.data_type());
                 // Sized from the spec's cached physical shape, not compute_packed_buffer_size_bytes(): that asks the
@@ -799,8 +799,10 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
                 in its layout, at its physical shape (tile padding included for TILE layouts), i.e.
                 ``physical_shape().height() * physical_shape().width()`` elements, starting at an address aligned to
                 the dtype's element size. Fixed-width dtypes only: block-float
-                and fp8 specs are refused, because sizing them needs the device runtime, which this function never
-                touches. The tensor
+                and MX specs are refused, because sizing them needs the device runtime, which this function never
+                touches. An fp8_e4m3 (ROW_MAJOR) spec takes its bytes as they are, every pattern included
+                (subnormals, 0x7F and 0xFF): unlike ``from_torch``, which converts float32 values, it neither flushes
+                subnormals nor canonicalizes NaNs. The tensor
                 keeps the Python object alive and reads its memory in place, so the bytes must not change while the
                 tensor is in use. A read-only buffer (``np.frombuffer`` over ``bytes``, a ``memoryview`` of
                 ``bytes``) is accepted and borrowed just the same; the tensor must then not be written through. This

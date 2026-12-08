@@ -14,8 +14,8 @@ Host only (no device; run on a mock cluster or none):
 * the Mistral Large 4 plan: eight 9-layer stages and the tails each boundary carries;
 * the host tail's row map (hidden_rows) for aligned and rotated chunks in a packed forward.
 
-The fp8 ROW_MAJOR KV record cannot be built on the host (ttnn makes fp8_e4m3 only on device); its round trip is the
-device test at the end.
+The fp8 ROW_MAJOR KV record is built on the host from raw bytes (every byte pattern); its read off the device is
+the device test's.
 """
 
 from __future__ import annotations
@@ -128,32 +128,31 @@ def test_boundary_without_tails_and_refusals(tmp_path, expect_error):
         R.write_boundary(tmp_path / "x", CHUNKS, act, [], (2, 4))
 
 
-def test_fp8_bytes_ttnn_cannot_rebuild_are_refused_not_altered(expect_error):
-    raw = torch.full((1, 1, 2, 32), 0x38, dtype=torch.uint8)  # 1.0
-    assert len(R._fp8_from_chip_bytes([raw])) == 1
-    for b in (0x01, 0x87, 0xFF):
-        bad = raw.clone()
-        bad[0, 0, 1, 5] = b
-        with expect_error(NotImplementedError, "subnormals or 0xFF"):
-            R._fp8_from_chip_bytes([raw, bad])
+def _fp8_bytes(t: ttnn.Tensor) -> torch.Tensor:
+    """A single-chip fp8 host tensor's storage bytes, read through DLPack without any value conversion."""
+    return torch.from_dlpack(t.host_buffer().get_shard(ttnn.MeshCoordinate(0, 0))).view(torch.uint8)
 
 
-def test_fp8_bytes_ttnn_cannot_rebuild_are_refused_at_the_dump(monkeypatch, tmp_path, expect_error):
-    """The producing stage refuses them, before the next stage is built: no dump is written. (The device holds the
-    bytes; the host cannot make an fp8 tensor with them, so the read of the chips' bytes is stood in for.)"""
-    n = MESH[0] * MESH[1]
-    rec = ttnn.from_host_shards(
-        R._fp8_from_chip_bytes([torch.full((1, 1, 2, 32), 0x38, dtype=torch.uint8)] * n), ttnn.MeshShape(*MESH)
-    )
-    held = [torch.full((1, 1, 2, 32), 0x38, dtype=torch.uint8) for _ in range(n)]
-    held[5][0, 0, 1, 7] = 0x03
+def test_fp8_record_round_trip_keeps_every_byte(monkeypatch, tmp_path):
+    """A scaled-FP8 KV record holding every fp8 byte pattern (subnormals, 0x7F and 0xFF included), different on every
+    chip, is dumped and reloaded with every byte unchanged. (The read of the chips' bytes off the device, a mesh
+    composer, is stood in for: the device test covers it.)"""
+    g = torch.Generator().manual_seed(4)
+    held = [torch.randperm(256, generator=g).to(torch.uint8).reshape(1, 1, 8, 32) for _ in range(N_CHIPS)]
+    rec = ttnn.from_host_shards(R._fp8_from_chip_bytes(held), ttnn.MeshShape(*MESH))
+    assert rec.dtype == ttnn.fp8_e4m3 and rec.layout == ttnn.ROW_MAJOR_LAYOUT
     monkeypatch.setattr(R, "_fp8_chip_bytes", lambda shards, mesh_shape, mesh_device: held)
-    d = tmp_path / "b"
-    with expect_error(NotImplementedError, "chip 5: 1 bytes are fp8 subnormals or 0xFF"):
-        R.write_boundary(
-            d, CHUNKS[:1], host_mesh_tensor(_activation(9), ttnn.bfloat16, ttnn.TILE_LAYOUT), [("kv_record", rec)], MESH
-        )
-    assert not (d / R.CHUNKS_FILE).exists()
+    d = R.boundary_dir(tmp_path, 0, 36, 0)
+    act = _activation(9)
+    R.write_boundary(d, CHUNKS[:1], host_mesh_tensor(act, ttnn.bfloat16, ttnn.TILE_LAYOUT), [("kv_record", rec)], MESH)
+    assert '"stored_as": "uint8 bytes"' in (d / R.CHUNKS_FILE).read_text()
+
+    got = R.read_boundary(d, expect_tails=["kv_record"]).tails[0][1]
+    assert got.dtype == ttnn.fp8_e4m3 and got.layout == ttnn.ROW_MAJOR_LAYOUT
+    shards = R.per_chip_shards(got)
+    assert len(shards) == N_CHIPS
+    for c, (s, want) in enumerate(zip(shards, held)):
+        assert torch.equal(_fp8_bytes(s).reshape(want.shape), want), f"chip {c}"
 
 
 # ----------------------------------------------------------------------------------------------------------------
