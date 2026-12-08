@@ -456,8 +456,11 @@ inline void bitonic_topk_load8(std::uint32_t dist) {
     }
 }
 
-// Stores the group bitonic_topk_load8 loaded, to the same rows.
-template <bool is_fp32_dest_acc_en, bool FUSED = false, bool RANK_STAMPED = false>
+// Stores the group bitonic_topk_load8 loaded, to the same rows. alt_addr_mod puts the last
+// store on ADDR_MOD_6 so its dest increment walks RWC.Dst onto the next group, saving the
+// separate INCRWC; the caller owns ADDR_MOD_6's increment and must restore the dest += 2
+// invariant on the way out.
+template <bool is_fp32_dest_acc_en, bool FUSED = false, bool RANK_STAMPED = false, bool alt_addr_mod = false>
 inline void bitonic_topk_store8(std::uint32_t dist) {
     constexpr std::uint32_t dst_indices_offset = 128;  // 2 tile x 64 rows per tile
     constexpr InstrModLoadStore instr_mod_index =
@@ -465,14 +468,18 @@ inline void bitonic_topk_store8(std::uint32_t dist) {
     constexpr InstrModLoadStore instr_mod_value =
         (TOPK_UINT16_IN_FP32_DEST || FUSED || RANK_STAMPED) ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT;
 
+    // The walk rides the last store of the group: LREG1 when fused, LREG5 otherwise.
+    constexpr std::uint32_t last_value_mod = (FUSED && alt_addr_mod) ? ADDR_MOD_6 : ADDR_MOD_7;
+    constexpr std::uint32_t last_index_mod = alt_addr_mod ? ADDR_MOD_6 : ADDR_MOD_7;
+
     // Store 16 consecutive numbers
     TTI_SFPSTORE(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, 0);
-    TT_SFPSTORE(p_sfpu::LREG1, instr_mod_value, ADDR_MOD_7, dist);
+    TT_SFPSTORE(p_sfpu::LREG1, instr_mod_value, last_value_mod, dist);
 
     if constexpr (!FUSED) {
         // Store 16 consecutive indices
         TTI_SFPSTORE(p_sfpu::LREG4, instr_mod_index, ADDR_MOD_7, dst_indices_offset);
-        TT_SFPSTORE(p_sfpu::LREG5, instr_mod_index, ADDR_MOD_7, dst_indices_offset + dist);
+        TT_SFPSTORE(p_sfpu::LREG5, instr_mod_index, last_index_mod, dst_indices_offset + dist);
     }
 }
 
@@ -1377,8 +1384,9 @@ constexpr int topk_merge_left_stamp_count = 5;
 template <bool STABLE_SORT, bool RANK_STAMPED>
 constexpr int topk_merge_cmp_count = RANK_STAMPED ? 2 : (STABLE_SORT ? topk_cmp_swap_stable_count : 1);
 
-// The INCRWC that walks Dst onto the next group, at the end of bitonic_topk_merge_tail.
-constexpr int topk_merge_walk_count = 1;
+// The Dst walk onto the next group rides the last store of bitonic_topk_store8 through
+// ADDR_MOD_6, so it costs no instruction of its own.
+constexpr int topk_merge_walk_count = 0;
 
 // Head of the recorded merge group body: load8, plus the left run's rank stamp when rank-stamped.
 // Issues bitonic_topk_ldst8_count<FUSED> instructions, + topk_merge_left_stamp_count when
@@ -1400,10 +1408,10 @@ TT_ALWAYS_INLINE void bitonic_topk_merge_head(std::uint32_t ld_dist) {
     }
 }
 
-// Tail of the recorded merge group body: [rank advance,] compare-exchange, store8, and the
-// Dst += 4 walk onto the next group. Issues topk_merge_cmp_count<STABLE_SORT, RANK_STAMPED>
-// (2 rank-stamped / 6 stable / 1 otherwise) + bitonic_topk_ldst8_count<FUSED> +
-// topk_merge_walk_count instructions.
+// Tail of the recorded merge group body: [rank advance,] compare-exchange, and store8, whose
+// last store walks Dst onto the next group through ADDR_MOD_6. Issues
+// topk_merge_cmp_count<STABLE_SORT, RANK_STAMPED> (2 rank-stamped / 6 stable / 1 otherwise) +
+// bitonic_topk_ldst8_count<FUSED> instructions.
 template <
     bool is_fp32_dest_acc_en,
     bool top_min,
@@ -1440,9 +1448,7 @@ TT_ALWAYS_INLINE void bitonic_topk_merge_tail(std::uint32_t ld_dist) {
             top_min ? p_sfpu::LREG0 : p_sfpu::LREG1,
             p_sfpswap::ALL_ROWS_MAX);
     }
-    bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(ld_dist);
-    // Walk onto the next group: Dst += 4 rows. Counted by topk_merge_walk_count.
-    TTI_INCRWC(0 /*rwc_cr*/, 4 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/);
+    bitonic_topk_store8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED, true /*alt_addr_mod*/>(ld_dist);
 }
 
 template <
@@ -1487,6 +1493,11 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
     // group stride reaches each group's rows. The rank-stamped body does not fit the SFPU replay
     // slots, so it replays two windows around an inline right-run stamp.
     // Window lengths must match the instructions recorded below.
+    // The group body's last store walks Dst onto the next group (+4 rows) through ADDR_MOD_6,
+    // instead of a separate INCRWC inside the replayed window. Restored to the dest += 2
+    // invariant on the way out, as phases_steps and rebuild do.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
+
     constexpr int merge_ldst = bitonic_topk_ldst8_count<FUSED>;
     constexpr int merge_left_stamp = RANK_STAMPED ? topk_merge_left_stamp_count : 0;
     constexpr int merge_cmp = topk_merge_cmp_count<STABLE_SORT, RANK_STAMPED>;
@@ -1600,6 +1611,8 @@ inline void _bitonic_topk_merge(const int m_iter, const int k) {
         dst_addr_offset = 16;
         set_dst_write_addr(dst_addr_offset);
     }
+    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
     topk_replay_init = 0;  // slots 0..merge_body-1 hold the merge body: the next local sort / rebuild re-records
 }
 
