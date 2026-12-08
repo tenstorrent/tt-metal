@@ -224,10 +224,10 @@ class ErgoMoE:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
-        # HiFi3 reads the bf16 activations' last mantissa bit.
+        # Kimi K3.1 / GLM-5.3: bfp4 experts at LoFi.
         self.expert_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi3,
+            math_fidelity=ttnn.MathFidelity.LoFi,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
