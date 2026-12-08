@@ -11,3 +11,6 @@ Deviation from the spec's "one job": a model load per arm (keys are load-time), 
 Detached run name: seq1509b (rc file in the run dir of attempt 1: state/runs/5621/seq1509b.rc); log tt-project/t1509/seq1509.log.
 Next: when seq1509b.rc exists is in seq1509.log: post step (copy post1465.sh pattern for t1509, difference videos, stills 40/120/200),
 fasth3-score --list (subject, background, imaging), swim rows with the same step as BG-SvO, look, table, ROWS note, sulphur note, result.json.
+## Run 5661 (12-08 10:25 EST)
+All three arms done. post step: tt-project/t1509/post1509.sh detached as post1509 (run dir 5661; log post1509.log). Outputs data/t1509/post/{clips,stills,BG.txt,vb/list}.
+Next: read stills + diff videos; fasth3-score --list data/t1509/post/vb/list (detached, no route option); compare with 1465 O/S rows (seed 42 O2 vs 1465 O); apply RULE-1509; ROWS note; sulphur note; result.json.
