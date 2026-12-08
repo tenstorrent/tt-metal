@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <internal/dry_run.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 
@@ -57,9 +59,12 @@ TEST_F(ProgramSpecTestGen1, CPU_DuplicateKernelNameFails) {
     spec.kernels = {k0, k1};
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", node, {"dm_kernel"})};
 
-    EXPECT_THAT(
-        [&] { Program(*mesh_device_, spec); },
-        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("Duplicate KernelSpec name")));
+    const auto duplicate_name =
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("Duplicate KernelSpec name"));
+    EXPECT_THAT([&] { Program(*mesh_device_, spec); }, duplicate_name);
+    // A dry run lists the builds with the constructor's lowering, so it rejects the spec the same way.
+    const distributed::MeshCoordinateRange devices(mesh_device_->shape());
+    EXPECT_THAT([&] { internal::dry_run::queue_kernel_builds(*mesh_device_, devices, spec); }, duplicate_name);
 }
 
 TEST_F(ProgramSpecTestQuasar, CPU_DuplicateDFBNameFails) {

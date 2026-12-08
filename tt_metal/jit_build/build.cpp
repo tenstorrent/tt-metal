@@ -3,8 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "build.hpp"
+#include "kernel_build_job.hpp"
 
 #include "build_cache_telemetry.hpp"
+#include "build_env_manager.hpp"
+#include "genfiles.hpp"
 #include "jit_build_cache.hpp"
 #include "jit_device_config.hpp"
 
@@ -30,6 +33,8 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <unordered_set>
+#include <utility>
 
 #include "hostdev/observability_event_descriptor.h"
 
@@ -39,6 +44,7 @@
 #include <fmt/ranges.h>
 
 #include <tt_stl/assert.hpp>
+#include <tt_stl/unreachable.hpp>
 #include "common/executor.hpp"
 #include "common/stable_hash.hpp"
 #include "common/env_lib.hpp"
@@ -602,6 +608,26 @@ void JitBuildEnv::init(
     this->firmware_binary_root_ = this->out_firmware_root_;
 }
 
+JitBuildEnv::BuildTimeOptions JitBuildEnv::build_time_options() const {
+    if (frozen_options_) {
+        return *frozen_options_;
+    }
+    return {
+        .force_jit_compile = rtoptions_->get_force_jit_compile(),
+        .build_map = rtoptions_->get_build_map_enabled(),
+        .streaming_profiler = rtoptions_->get_streaming_profiler_enabled(),
+        .log_commands = rtoptions_->get_log_kernels_compilation_commands(),
+        .watcher = rtoptions_->get_watcher_enabled(),
+        .dump_commands = rtoptions_->get_dump_build_commands(),
+        .profiler = rtoptions_->get_profiler_enabled(),
+    };
+}
+
+void JitBuildEnv::freeze() {
+    frozen_options_ = build_time_options();
+    rtoptions_ = nullptr;
+}
+
 JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& build_config, const Hal& hal) :
     env_(env),
     is_fw_(build_config.is_fw),
@@ -756,6 +782,30 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
     }
 }
 
+JitBuildState::JitBuildState(const JitBuildState& other, const JitBuildEnv& env) :
+    env_(env),
+    is_fw_(other.is_fw_),
+    process_defines_at_compile_(other.process_defines_at_compile_),
+    firmware_is_kernel_object_(other.firmware_is_kernel_object_),
+    out_path_(other.out_path_),
+    target_name_(other.target_name_),
+    target_full_path_(other.target_full_path_),
+    cflags_(other.cflags_),
+    defines_(other.defines_),
+    includes_(other.includes_),
+    lflags_(other.lflags_),
+    linker_script_(other.linker_script_),
+    srcs_(other.srcs_),
+    objs_(other.objs_),
+    temp_objs_(other.temp_objs_),
+    extra_link_objs_(other.extra_link_objs_),
+    weakened_firmware_name_(other.weakened_firmware_name_),
+    is_compute_(other.is_compute_),
+    rvv_cflags_(other.rvv_cflags_),
+    default_compile_opt_level_(other.default_compile_opt_level_),
+    default_linker_opt_level_(other.default_linker_opt_level_),
+    build_state_hash_(other.build_state_hash_) {}
+
 static constexpr std::string_view BUILD_STATE_HASH_FILE = ".build_state";
 
 bool JitBuildState::build_state_matches(const string& out_dir) const {
@@ -786,7 +836,7 @@ void JitBuildState::write_build_state_hash(const string& out_dir) const {
 bool JitBuildState::warmed_elf_reusable(std::string_view kernel_name) const {
     // TT_METAL_FORCE_JIT_COMPILE bypasses all reuse; both the local fast path and the remote gate
     // (remote_kernel_cached) consult this predicate, so both recompile when it is set.
-    if (env_.get_rtoptions().get_force_jit_compile()) {
+    if (env_.build_time_options().force_jit_compile) {
         return false;
     }
     // Derive the ELF path from the canonical accessor (the same path the preprocess-and-ship client
@@ -864,7 +914,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     const tt::jit_build::TargetRecipe recipe = export_target_recipe(settings);
 
     std::string cflags = recipe.cflags;
-    if (env_.get_rtoptions().get_build_map_enabled()) {
+    if (env_.build_time_options().build_map) {
         cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all";
     }
 
@@ -887,7 +937,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     // the SOURCE, not of the build recipe, so folding it into the cache key would split the cache for no
     // reason. It is stable for a given source identity, so a cached object never disagrees with a freshly
     // compiled one.
-    if (env_.get_rtoptions().get_streaming_profiler_enabled()) {
+    if (env_.build_time_options().streaming_profiler) {
         // Firmware has no JitBuildSettings; its source identity is the source path itself plus the target,
         // which is stable across build configs (out_dir is not -- it carries the build key, and keying on it
         // would mint a fresh tu_id per config for the same source).
@@ -914,11 +964,11 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
         obj_temp_path,
         temp_d_path);
 
-    if (env_.get_rtoptions().get_log_kernels_compilation_commands()) {
+    if (env_.build_time_options().log_commands) {
         log_info(tt::LogBuildKernels, "    g++ compile cmd: {}", fmt::join(args, " "));
     }
 
-    if (env_.get_rtoptions().get_watcher_enabled() && settings) {
+    if (env_.build_time_options().watcher && settings) {
         log_kernel_defines_and_args(
             out_dir, settings->get_full_kernel_name(), fmt::format("{}", fmt::join(defines, " ")));
     }
@@ -934,7 +984,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 }
 
 bool JitBuildState::need_compile(const string& out_dir, const string& obj) const {
-    return env_.get_rtoptions().get_force_jit_compile() || !fs::exists(out_dir + obj) ||
+    return env_.build_time_options().force_jit_compile || !fs::exists(out_dir + obj) ||
            !jit_build::dependencies_up_to_date(out_dir, obj);
 }
 
@@ -964,7 +1014,7 @@ std::bitset<JitBuildState::kMaxBuildBitset> JitBuildState::compile(
     BuildCacheTelemetry::inst().record_compile(
         static_cast<uint32_t>(this->srcs_.size()), static_cast<uint32_t>(compiled.count()));
 
-    if (env_.get_rtoptions().get_watcher_enabled()) {
+    if (env_.build_time_options().watcher) {
         dump_kernel_defines_and_args(env_.get_out_kernel_root_path());
     }
     return compiled;
@@ -978,7 +1028,7 @@ bool JitBuildState::need_link(const string& out_dir) const {
 void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings, const string& link_objs) const {
     string cmd{"cd " + out_dir + " && " + env_.gpp_};
     string lflags = this->lflags_;
-    if (env_.get_rtoptions().get_build_map_enabled()) {
+    if (env_.build_time_options().build_map) {
         lflags += "-Wl,-Map=" + out_dir + this->target_name_ + ".map ";
         lflags += "-save-temps=obj -fdump-tree-all -fdump-rtl-all ";
     }
@@ -1005,13 +1055,12 @@ void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings
     std::string elf_name = out_dir + this->target_name_ + ".elf";
     jit_build::utils::FileRenamer elf_file(elf_name);
     cmd += "-o " + elf_file.path();
-    if (env_.get_rtoptions().get_log_kernels_compilation_commands()) {
+    if (env_.build_time_options().log_commands) {
         log_info(tt::LogBuildKernels, "    g++ link cmd: {}", cmd);
     }
     jit_build::utils::FileRenamer log_file(elf_name + ".log");
     fs::remove(log_file.path());
-    bool result =
-        tt::jit_build::utils::run_command(cmd, log_file.path(), env_.get_rtoptions().get_dump_build_commands());
+    bool result = tt::jit_build::utils::run_command(cmd, log_file.path(), env_.build_time_options().dump_commands);
     report_result(this->target_name_, "link", cmd, log_file.path(), result);
     jit_build::utils::FileRenamer dephash_file(elf_name + ".dephash");
     std::ofstream hash_file(dephash_file.path());
@@ -1054,7 +1103,7 @@ void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const
     // Multiple kernels are compiled in parallel; without serialization their grep outputs
     // interleave in the file, producing corrupted lines that fail to parse.
     static std::mutex zone_log_mutex;
-    if (env_.get_rtoptions().get_profiler_enabled()) {
+    if (env_.build_time_options().profiler) {
         std::lock_guard<std::mutex> lk(zone_log_mutex);
         if (new_log.exchange(false) && std::filesystem::exists(tt::tt_metal::NEW_PROFILER_ZONE_SRC_LOCATIONS_LOG)) {
             std::remove(tt::tt_metal::NEW_PROFILER_ZONE_SRC_LOCATIONS_LOG.c_str());
@@ -1066,7 +1115,7 @@ void JitBuildState::extract_zone_src_locations(const std::string& out_dir) const
 
         auto cmd = fmt::format("grep KERNEL_PROFILER {}*.o.log", out_dir);
         tt::jit_build::utils::run_command(
-            cmd, tt::tt_metal::NEW_PROFILER_ZONE_SRC_LOCATIONS_LOG, env_.get_rtoptions().get_dump_build_commands());
+            cmd, tt::tt_metal::NEW_PROFILER_ZONE_SRC_LOCATIONS_LOG, env_.build_time_options().dump_commands);
     }
 }
 
@@ -1307,16 +1356,6 @@ void jit_build_for_processors(std::span<const JitBuildState* const> targets, con
     record_elapsed(tok, [&] { primary.build(settings, targets); });
 }
 
-void jit_build_subset(JitBuildStateSubset build_subset, const JitBuildSettings* settings) {
-    std::vector<std::shared_future<void>> events;
-    for (const auto& build : build_subset) {
-        // Capture the necessary objects by reference
-        launch_build_step([&build, settings] { build.build(settings); }, events);
-    }
-
-    sync_build_steps(events);
-}
-
 void launch_build_step(const std::function<void()>& build_func, std::vector<std::shared_future<void>>& events) {
     events.emplace_back(detail::async(build_func));
 }
@@ -1325,7 +1364,7 @@ void sync_build_steps(std::vector<std::shared_future<void>>& events) {
     // Join EVERY build step before returning, even when one throws.
     //
     // A build_func runs asynchronously and captures locals BY REFERENCE — e.g.
-    // jit_build_subset's `[&build, settings]` over the by-value `build_subset`, and
+    // build_kernel's `[target, &settings]` over its plan's targets, and
     // JitBuildState::compile's `[this, &out_dir, ...]`. Those locals are destroyed as soon as
     // the enclosing scope unwinds. If we let the first exception propagate straight out of this
     // loop, the remaining in-flight tasks keep running against references that are about to be
@@ -1361,8 +1400,321 @@ bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn) 
     return status != JitBuildCache::BuildOnceStatus::InProgress;
 }
 
+void build_kernel(
+    const JitBuildEnv& env,
+    const JitBuildSettings& settings,
+    const KernelSource& kernel_src,
+    const KernelBuildPlan& plan) {
+    TT_ASSERT(!plan.targets.empty());
+    switch (plan.genfiles) {
+        case KernelGenfiles::KernelInclude: jit_build_genfiles_kernel_include(env, settings, kernel_src); break;
+        case KernelGenfiles::TriscsSrc: jit_build_genfiles_triscs_src(env, settings, kernel_src); break;
+    }
+    switch (plan.grouping) {
+        case KernelBuildGrouping::EachInParallel: {
+            std::vector<std::shared_future<void>> events;
+            for (const JitBuildState* target : plan.targets) {
+                launch_build_step([target, &settings] { target->build(&settings); }, events);
+            }
+            sync_build_steps(events);
+            break;
+        }
+        case KernelBuildGrouping::EachInTurn:
+            for (const JitBuildState* target : plan.targets) {
+                jit_build(*target, &settings);
+            }
+            break;
+        case KernelBuildGrouping::CompileFirstLinkAll: jit_build_for_processors(plan.targets, &settings); break;
+    }
+}
+
+KernelBuildOnce jit_build_kernel_once(
+    size_t kernel_hash,
+    const std::string& kernel_name,
+    const JitBuildEnv& env,
+    const JitBuildOptions& options,
+    const std::function<void()>& generate,
+    bool no_wait) {
+    const auto build = [&] {
+        try {
+            jit_build_genfiles_descriptors(env, options);
+            generate();
+        } catch (std::runtime_error& ex) {
+            TT_THROW("Failed to generate binaries for {} {}", kernel_name, ex.what());
+        }
+    };
+    if (!no_wait) {
+        if (JitBuildCache::inst().build_once(kernel_hash, build)) {
+            return KernelBuildOnce::BuiltByCaller;
+        }
+        BuildCacheTelemetry::inst().record_jit_once_dedup();
+        return KernelBuildOnce::AlreadyBuilt;
+    }
+    switch (JitBuildCache::inst().build_once_no_wait(kernel_hash, build)) {
+        case JitBuildCache::BuildOnceStatus::BuiltByCaller: return KernelBuildOnce::BuiltByCaller;
+        case JitBuildCache::BuildOnceStatus::AlreadyBuilt:
+            BuildCacheTelemetry::inst().record_jit_once_dedup();
+            return KernelBuildOnce::AlreadyBuilt;
+        case JitBuildCache::BuildOnceStatus::InProgress: return KernelBuildOnce::InProgress;
+    }
+    ttsl::unreachable();
+}
+
+namespace {
+// The queue of kernel_build_job.hpp: one entry per kernel hash claimed since the build cache was last cleared. It
+// owns no thread, registers nothing for process exit and is never destroyed.
+struct QueuedBuilds {
+    struct Entry {
+        QueuedBuildState state = QueuedBuildState::NotListed;
+        std::shared_ptr<const KernelBuildJob> job;  // while Listed, once handed over
+    };
+    std::mutex mutex;  // guards everything below
+    std::unordered_map<size_t, Entry> entries;
+    std::vector<size_t> listed;  // the hashes that have a job, in the order they were listed
+    QueuedBuildsResult total;
+};
+
+QueuedBuilds& queued_builds() {
+    static auto* const queue = new QueuedBuilds;
+    return *queue;
+}
+
+// The line of an error message that says most: the compiler's first "error:" line, else the message of a TT_THROW
+// (the line after "info:"), else the first line.
+std::string first_error_line(std::string_view what) {
+    constexpr size_t max_length = 400;
+    const auto line_at = [&](size_t pos) {
+        const size_t begin = what.rfind('\n', pos) == std::string_view::npos ? 0 : what.rfind('\n', pos) + 1;
+        const size_t end = std::min(what.find('\n', pos), what.size());
+        return std::string(what.substr(begin, std::min(end - begin, max_length)));
+    };
+    if (const size_t pos = what.find("error:"); pos != std::string_view::npos) {
+        return line_at(pos);
+    }
+    if (const size_t pos = what.rfind("\ninfo:\n"); pos != std::string_view::npos && pos + 7 < what.size()) {
+        return line_at(pos + 7);
+    }
+    const size_t first = what.find_first_not_of('\n');
+    return first == std::string_view::npos ? std::string("no message") : line_at(first);
+}
+
+// Records the end of a build. `stage` is the result of the stage that ran it.
+void end_build(
+    QueuedBuildsResult& stage,
+    size_t kernel_hash,
+    const std::string& kernel_name,
+    QueuedBuildState state,
+    bool built_here,
+    const std::string& error) noexcept {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    queue.entries[kernel_hash] = {.state = state, .job = nullptr};
+    for (QueuedBuildsResult* result : {&stage, &queue.total}) {
+        switch (state) {
+            case QueuedBuildState::Built: (built_here ? result->built : result->present)++; break;
+            case QueuedBuildState::Failed:
+                result->failed++;
+                result->failures.push_back(kernel_name + ": " + error);
+                break;
+            default: result->dropped++; break;
+        }
+    }
+}
+
+// What a build reads besides the tree it is built from. A kernel given as a file is compiled from that file.
+bool inputs_present(const KernelBuildJob& job) {
+    std::error_code ec;
+    return job.source.source_type_ != KernelSource::FILE_PATH || fs::exists(job.source.path_, ec);
+}
+
+// One job of the local stage. Nothing leaves it: whatever happens, the job's end is recorded.
+void run_queued_build(const KernelBuildJob& job, QueuedBuildsResult& stage, std::mutex& stage_mutex) noexcept {
+    QueuedBuildState state = QueuedBuildState::Failed;
+    bool built_here = false;
+    std::string error = "unknown error";
+    try {
+        if (!inputs_present(job)) {
+            state = QueuedBuildState::Dropped;
+        } else {
+            // No wait when another thread is building this kernel: that build's result is the one in use.
+            switch (jit_build_kernel_once(
+                job.kernel_hash,
+                job.kernel_name,
+                job.env->build_env,
+                job.options,
+                [&] { build_kernel(job.env->build_env, *job.settings, job.source, job.plan); },
+                /*no_wait=*/true)) {
+                case KernelBuildOnce::BuiltByCaller:
+                    state = QueuedBuildState::Built;
+                    built_here = true;
+                    break;
+                case KernelBuildOnce::AlreadyBuilt: state = QueuedBuildState::Built; break;
+                case KernelBuildOnce::InProgress: state = QueuedBuildState::Dropped; break;
+            }
+        }
+    } catch (const std::exception& e) {
+        error = first_error_line(e.what());
+    } catch (...) {
+        error = "an exception that is not a std::exception";
+    }
+    if (state == QueuedBuildState::Failed) {
+        try {
+            log_warning(
+                tt::LogBuildKernels, "A kernel build queued by a dry run failed: {}: {}", job.kernel_name, error);
+        } catch (...) {
+        }
+    }
+    const std::lock_guard<std::mutex> lock(stage_mutex);
+    end_build(stage, job.kernel_hash, job.kernel_name, state, built_here, error);
+}
+}  // namespace
+
+bool claim_kernel_build(size_t kernel_hash) {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    auto& entry = queue.entries[kernel_hash];
+    switch (entry.state) {
+        case QueuedBuildState::Listed:
+        case QueuedBuildState::Building:
+        case QueuedBuildState::Built: return false;
+        case QueuedBuildState::NotListed:
+        case QueuedBuildState::Failed:
+        case QueuedBuildState::Dropped: break;
+    }
+    entry.state = QueuedBuildState::Listed;
+    return true;
+}
+
+void list_kernel_build(KernelBuildJob job) {
+    auto shared = std::make_shared<const KernelBuildJob>(std::move(job));
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    auto& entry = queue.entries[shared->kernel_hash];
+    TT_ASSERT(entry.state == QueuedBuildState::Listed && !entry.job, "A kernel build is listed for a claimed hash");
+    queue.listed.push_back(shared->kernel_hash);
+    entry.job = std::move(shared);
+}
+
+void unclaim_kernel_build(size_t kernel_hash) {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    if (auto it = queue.entries.find(kernel_hash);
+        it != queue.entries.end() && it->second.state == QueuedBuildState::Listed && !it->second.job) {
+        queue.entries.erase(it);
+    }
+}
+
+QueuedBuildState queued_build_state(size_t kernel_hash) {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    const auto it = queue.entries.find(kernel_hash);
+    return it == queue.entries.end() ? QueuedBuildState::NotListed : it->second.state;
+}
+
+namespace {
+std::vector<std::shared_ptr<const KernelBuildJob>> take_listed() {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    std::vector<std::shared_ptr<const KernelBuildJob>> jobs;
+    jobs.reserve(queue.listed.size());
+    for (const size_t hash : queue.listed) {
+        auto& entry = queue.entries[hash];
+        // A hash claimed again after its job was taken has no job yet; its listing follows.
+        if (entry.state == QueuedBuildState::Listed && entry.job) {
+            entry.state = QueuedBuildState::Building;
+            jobs.push_back(std::move(entry.job));
+        }
+    }
+    queue.listed.clear();
+    return jobs;
+}
+}  // namespace
+
+std::vector<KernelBuildJob> take_listed_kernel_builds() {
+    std::vector<KernelBuildJob> jobs;
+    for (const auto& job : take_listed()) {
+        jobs.push_back(*job);
+    }
+    return jobs;
+}
+
+void end_kernel_build(const KernelBuildJob& job, QueuedBuildState state, const std::string& error, bool built_here) {
+    TT_ASSERT(
+        state == QueuedBuildState::Built || state == QueuedBuildState::Failed || state == QueuedBuildState::Dropped);
+    QueuedBuildsResult stage;
+    end_build(stage, job.kernel_hash, job.kernel_name, state, built_here, first_error_line(error));
+}
+
+QueuedBuildsResult build_queued_kernels(bool drop_listed) {
+    QueuedBuildsResult stage;
+    std::mutex stage_mutex;
+    try {
+        const auto jobs = take_listed();
+        if (drop_listed) {
+            for (const auto& job : jobs) {
+                end_build(stage, job->kernel_hash, job->kernel_name, QueuedBuildState::Dropped, false, {});
+            }
+            return stage;
+        }
+        if (jobs.empty()) {
+            return stage;
+        }
+        // Runners take the jobs in the order they were listed: one here, the others on the executor, at most as many
+        // as it has workers. What the executor declines runs on this thread.
+        std::atomic<size_t> next{0};
+        const auto run_jobs = [&]() noexcept {
+            for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) {
+                run_queued_build(*jobs[i], stage, stage_mutex);
+            }
+        };
+        const size_t runners = std::min(jobs.size() - 1, std::max<size_t>(1, detail::GetExecutor().num_workers()));
+        std::vector<std::shared_future<void>> on_executor;
+        on_executor.reserve(runners);
+        try {
+            for (size_t i = 0; i < runners && next.load() < jobs.size(); i++) {
+                on_executor.push_back(detail::async(run_jobs));
+            }
+        } catch (...) {
+            // The executor took no more: the runners it has, and this thread, build the rest.
+        }
+        run_jobs();
+        for (auto& runner : on_executor) {
+            try {
+                runner.get();
+            } catch (...) {
+            }
+        }
+    } catch (...) {
+        try {
+            log_warning(tt::LogBuildKernels, "The stage of kernel builds queued by dry runs ended early");
+        } catch (...) {
+        }
+    }
+    return stage;
+}
+
+QueuedBuildsResult queued_builds_result() {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    return queue.total;
+}
+
+size_t queued_builds_listed() {
+    auto& queue = queued_builds();
+    const std::lock_guard<std::mutex> lock(queue.mutex);
+    return queue.listed.size();
+}
+
 void jit_build_cache_clear() {
     JitBuildCache::inst().clear();
+    {
+        // What the queue built can be built again; a listed job is still wanted, and a running one ends by itself.
+        auto& queue = queued_builds();
+        const std::lock_guard<std::mutex> lock(queue.mutex);
+        std::erase_if(queue.entries, [](const auto& entry) {
+            return entry.second.state != QueuedBuildState::Listed && entry.second.state != QueuedBuildState::Building;
+        });
+    }
     jit_build::clear_file_hash_cache();
 }
 

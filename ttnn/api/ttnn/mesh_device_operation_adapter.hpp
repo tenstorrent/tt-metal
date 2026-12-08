@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <internal/dry_run.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -1417,6 +1418,22 @@ public:
                     std::make_shared<std::vector<tt::tt_metal::MeshTensor>>(std::move(artifacts.op_owned_tensors))};
         }
 
+        // In place of create_mesh_workload while work for the device is not sent (internal/dry_run.hpp): the builds
+        // of the spec's kernels are queued and no workload is constructed. make_shared_variables is not made:
+        // GlobalSemaphore bindings are checked and resolved when the workload is created for real.
+        static void queue_kernel_builds(
+            const operation_attributes_t& attrs,
+            const ttnn::MeshCoordinateRangeSet& tensor_coords,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value) {
+            auto* mesh_device = SpecBindingSupport::source_mesh_device(attrs, tensor_args, tensor_return_value);
+            const auto artifacts = SpecFactory::create_program_artifacts(attrs, tensor_args, tensor_return_value);
+            // One spec mapped onto every occupied range, as create_mesh_workload maps it.
+            for (const auto& range : tensor_coords.ranges()) {
+                tt::tt_metal::internal::dry_run::queue_kernel_builds(*mesh_device, range, artifacts.spec);
+            }
+        }
+
         static auto create_mesh_workload(
             const operation_attributes_t& attrs,
             const ttnn::MeshCoordinateRangeSet& tensor_coords,
@@ -1787,6 +1804,22 @@ public:
             }
             for (auto& [state, run_args, keys] : pending) {
                 state->prev_keys = std::move(keys);
+            }
+        }
+
+        // As in ProgramSpecMeshWorkloadFactoryAdapter. Of create_mesh_workload's checks only the first is made; the
+        // others (ranges, per-device run args) are made when the workload is created for real.
+        static void queue_kernel_builds(
+            const operation_attributes_t& attrs,
+            const ttnn::MeshCoordinateRangeSet& tensor_coords,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value) {
+            auto* mesh_device = SpecBindingSupport::source_mesh_device(attrs, tensor_args, tensor_return_value);
+            const auto artifacts = WorkloadSpecFactory::create_mesh_workload_artifacts(
+                attrs, tensor_args, tensor_return_value, tensor_coords);
+            TT_FATAL(!artifacts.programs.empty(), "create_mesh_workload_artifacts returned no programs");
+            for (const auto& per_coord : artifacts.programs) {
+                tt::tt_metal::internal::dry_run::queue_kernel_builds(*mesh_device, per_coord.range, per_coord.spec);
             }
         }
 
