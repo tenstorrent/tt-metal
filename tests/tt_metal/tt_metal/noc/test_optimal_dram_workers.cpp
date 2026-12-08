@@ -6,10 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <map>
 #include <memory>
-#include <string>
 #include <vector>
 
 #include "hostdevcommon/common_values.hpp"
@@ -35,7 +33,7 @@ namespace {
 //     grid is the logical Tensix worker grid (it already excludes harvested rows and
 //     dispatch columns), so an in-grid logical core is by construction a valid worker.
 //
-// Parameterised over the dispatch axes supported on the current arch. Slow- vs
+// Parameterised over both dispatch axes; unsupported ones skip. Slow- vs
 // fast-dispatch coverage is provided by CI invoking this binary twice (with/without
 // TT_METAL_SLOW_DISPATCH_MODE).
 class OptimalDramWorkers : public ::testing::TestWithParam<DispatchCoreAxis> {};
@@ -49,29 +47,6 @@ bool is_axis_supported(tt::ARCH arch, DispatchCoreAxis axis) {
         case tt::ARCH::QUASAR: return axis == DispatchCoreAxis::ROW;
         default: return true;
     }
-}
-
-// Resolved at static-init from the ARCH_NAME env var (set by build/test scripts), so
-// gtest enumeration only lists axes that the platform actually supports — no runtime
-// skips appear in the test output. When ARCH_NAME is unset or wrong, the test body
-// skips unsupported axes at run time instead.
-std::vector<DispatchCoreAxis> supported_dispatch_axes() {
-    const char* arch_env = std::getenv("ARCH_NAME");
-    const std::string arch_name = arch_env == nullptr ? "" : arch_env;
-    // Not tt::get_arch_from_string: it throws on an unset or unknown name.
-    tt::ARCH arch = tt::ARCH::Invalid;
-    if (arch_name == "blackhole") {
-        arch = tt::ARCH::BLACKHOLE;
-    } else if (arch_name == "quasar") {
-        arch = tt::ARCH::QUASAR;
-    }
-    std::vector<DispatchCoreAxis> axes;
-    for (DispatchCoreAxis axis : {DispatchCoreAxis::COL, DispatchCoreAxis::ROW}) {
-        if (is_axis_supported(arch, axis)) {
-            axes.push_back(axis);
-        }
-    }
-    return axes;
 }
 
 TEST_P(OptimalDramWorkers, ReturnsOneValidWorkerPerDramBank) {
@@ -133,7 +108,9 @@ TEST_P(OptimalDramWorkers, ReturnsOneValidWorkerPerDramBank) {
 INSTANTIATE_TEST_SUITE_P(
     DispatchAxes,
     OptimalDramWorkers,
-    ::testing::ValuesIn(supported_dispatch_axes()),
+    // Both axes are always instantiated; the arch is only known once the cluster is up, so the
+    // test body skips the axis the device doesn't support.
+    ::testing::Values(DispatchCoreAxis::COL, DispatchCoreAxis::ROW),
     [](const ::testing::TestParamInfo<DispatchCoreAxis>& info) {
         return info.param == DispatchCoreAxis::ROW ? "Row" : "Col";
     });
