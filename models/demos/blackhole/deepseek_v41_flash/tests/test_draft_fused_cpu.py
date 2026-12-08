@@ -52,6 +52,7 @@ FLAGS = (
     "DSV41_HEAD_COLLTAIL",
     "DSV41_HEAD_COLLFUSE",
     "DSV41_SPEC_TAPCAT",
+    "DSV41_SPEC_TAPMEAN",
 )
 SERVED_TD = (5, 10, 20)  # B=4 / 8 / 16: 5 draft rows per user, U = 1 / 2 / 4 users per mesh row
 SERVED_U = (1, 2, 4)
@@ -1173,6 +1174,52 @@ def test_collfuse_offsets(T):
         for i in range(16):
             assert row + i == off(t, i) and row + 256 + i == off(t, 16 + i)
             assert i == off(0, i) and 256 + i == off(0, 16 + i)
+
+
+@pytest.mark.parametrize("case", ["on", "on_tapcat", "not_ok"])
+def test_tapmean_dispatch(monkeypatch, case):
+    """DSV41_SPEC_TAPMEAN: the verify loops write each tap into the bf16 hidden with tap_hidden (tap index, the first tap's hidden passed on)
+    and _hidden returns that hidden; taps tap_hidden does not take go through the stock mean (and tap_concat under DSV41_SPEC_TAPCAT)."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import spec_decoder as SD
+
+    for fl in FLAGS:
+        monkeypatch.delenv(fl, raising=False)
+    monkeypatch.setenv("DSV41_SPEC_TAPMEAN", "1")
+    if case == "on_tapcat":
+        monkeypatch.setenv("DSV41_SPEC_TAPCAT", "1")
+    calls = []
+    monkeypatch.setattr(SD, "ttnn", _Rec(calls, ttnn))
+    monkeypatch.setattr(DF, "tap_hidden_ok", lambda x, prev=None, ntap=3: case != "not_ok")
+    hid = _T(calls, "hidden")
+
+    def th(x, tap, prev=None, ntap=3):
+        calls.append(f"tap_hidden {tap} {'prev' if prev is hid else prev}")
+        return hid
+
+    monkeypatch.setattr(DF, "tap_hidden", th)
+    s = object.__new__(SD.SpecDecoder)
+    taps = []
+    for _ in range(3):
+        x = _T(calls)
+        x.shape = [8, 1, 4, 5120]
+        s._tap_append(taps, x)
+    if case == "not_ok":
+        assert calls == ["mean", "reshape"] * 3, calls
+        return
+    assert calls == ["tap_hidden 0 None", "tap_hidden 1 prev", "tap_hidden 2 prev"], calls
+    calls.clear()
+    assert s._hidden(taps, None, None) is hid and calls == [], calls
+
+
+def test_tapmean_offsets():
+    """tm_reader.cpp reads bytes 0..255 and 1024..1279 of each fp32 tile: exactly rows 0..3 (the 4 streams) of the tile layout; tm_writer.cpp
+    gathers row 0 like hc_writer.cpp (test_collfuse_offsets)."""
+    def off(r, c):
+        return (((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15)) * 4
+
+    got = set(range(0, 256)) | set(range(1024, 1280))
+    want = {off(r, c) + b for r in range(4) for c in range(32) for b in range(4)}
+    assert got == want
 
 
 @pytest.mark.parametrize("KW", [1, 4, 15, 16, 17, 31])

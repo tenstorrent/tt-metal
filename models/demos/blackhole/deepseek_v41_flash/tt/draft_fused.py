@@ -33,6 +33,8 @@ DSV41_HEAD_COLLTAIL=1   ``head_collapse_tail``: the verify head's reshape of the
 DSV41_HEAD_COLLFUSE=1   ``head_collapse_fused``: the verify head's hc_pre collapse matmul and the collapse tail as one program
                         (supersedes DSV41_HEAD_COLLTAIL).
 DSV41_SPEC_TAPCAT=1     ``tap_concat``: the spec round's hidden taps (3 reshapes, concat, bf16 typecast) as one program (tt/spec_decoder.py).
+DSV41_SPEC_TAPMEAN=1    ``tap_hidden``: each hidden tap (the mean over the 4 streams: clone, pad fill, reduce) written straight into its
+                        columns of the bf16 hidden, one program per tap reading the 4 stream rows only (supersedes DSV41_SPEC_TAPCAT).
 """
 
 import math
@@ -1034,6 +1036,73 @@ def head_collapse_fused(pre, streams, max_cores=80):
     prog.custom_program_hash = _hash(0xD12, T, D, C, tpc, int(pre.shape[3]) % 32, tuple(_acc(pre)), tuple(_acc(streams)), tuple(_acc(x)), tuple(_acc(xx)))
     ttnn.generic_op([pre, streams, x, xx], prog)
     return x, xx
+
+
+def tap_hidden_ok(x, out=None, ntap=3):
+    """True where ``tap_hidden`` takes a tap: x fp32 TILE interleaved [T,1,4,D], T <= 32, D a multiple of 32; out (taps after the first)
+    bf16 TILE interleaved [1,1,T,ntap D]."""
+    ok = (
+        x.dtype == ttnn.float32 and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded() and len(x.shape) == 4
+        and int(x.shape[0]) <= 32 and int(x.shape[1]) == 1 and int(x.shape[2]) == 4 and int(x.shape[3]) % 32 == 0
+    )
+    if not ok or out is None:
+        return ok
+    return (
+        out.dtype == ttnn.bfloat16 and out.layout == ttnn.TILE_LAYOUT and not out.memory_config().is_sharded()
+        and [int(v) for v in out.shape] == [1, 1, int(x.shape[0]), ntap * int(x.shape[3])]
+    )
+
+
+def tap_hidden(x, tap, out=None, ntap=3, max_cores=80):
+    """DSV41_SPEC_TAPMEAN=1: hidden tap ``tap`` of SpecDecoder._hidden, i.e. columns [tap D, (tap + 1) D) of
+    typecast(concat([reshape(mean(x_i, dim=2), [1,1,T,D]) for each tap], dim=3), bf16), as one program (draft_kernels/tm_*.cpp): the stock fp32
+    mean's reduce (SFPU sum + 1/4 post-multiply, the tile padding read as zeros) on the 4 stream rows of each tile, row gather, bf16 typecast.
+    x: fp32 TILE [T,1,4,D]; out: the hidden of the earlier taps (None for tap 0: allocated, bf16 TILE [1,1,T,ntap D] DRAM, rows >= T zero once
+    every tap is written). -> out."""
+    T, D = int(x.shape[0]), int(x.shape[3])
+    NT = D // 32
+    mesh = x.device()
+    if out is None:
+        out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, ntap * D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    grid = mesh.compute_with_storage_grid_size()
+    allc = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
+    tpc = -(-NT // min(max_cores, len(allc)))
+    C = -(-NT // tpc)
+    cores = allc[:C]
+    core_set = _crs(cores)
+    rt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for c, (cx, cy) in enumerate(cores):
+        j0 = c * tpc
+        rt[cx][cy] = [j0, min(tpc, NT - j0)]
+        crt[cx][cy] = [min(tpc, NT - j0)]
+    IN, SC, Y, G, O = 0, 1, 2, 3, 4
+    CAP = 2 * T
+    f32 = ttnn.float32
+    cbs = [
+        _cb(core_set, IN, CAP, 4096, f32),
+        _cb(core_set, SC, 1, 4096, f32),
+        _cb(core_set, Y, 8, 4096, f32),
+        _cb(core_set, G, tpc, 4096, f32),
+        _cb(core_set, O, 2, 2048, ttnn.bfloat16),
+    ]
+    reader = _kernel(
+        f"{KDIR}/tm_reader.cpp", core_set, [IN, SC, T, NT, CAP] + _acc(x), rt, ttnn.ReaderConfigDescriptor(), [x.buffer_address()]
+    )
+    writer = _kernel(
+        f"{KDIR}/tm_writer.cpp", core_set, [Y, G, O, T, NT, tap] + _acc(out), rt, ttnn.WriterConfigDescriptor(), [out.buffer_address()]
+    )
+    cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[IN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    modes[G] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cc.unpack_to_dest_mode = modes
+    DF_FLOAT32, DF_FLOAT16_B = 0, 5  # tt::DataFormat
+    post = struct.unpack("<I", struct.pack("<f", 1.0 / 4))[0]  # the mean's 1 / N (N = the 4 streams), exact
+    compute = _kernel(f"{KDIR}/tm_compute.cpp", core_set, [IN, SC, Y, G, O, DF_FLOAT32, DF_FLOAT16_B, T, post], crt, cc, [])
+    prog = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = _hash(0xD13, T, D, C, tpc, tap, ntap, tuple(_acc(x)), tuple(_acc(out)))
+    ttnn.generic_op([x, out], prog)
+    return out
 
 
 def tap_concat_ok(taps):

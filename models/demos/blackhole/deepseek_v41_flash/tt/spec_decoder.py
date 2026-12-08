@@ -179,6 +179,13 @@ def _tapcat_on():
     return os.environ.get("DSV41_SPEC_TAPCAT", "0") == "1"
 
 
+class _TapHidden:
+    """DSV41_SPEC_TAPMEAN: a tap already written into its columns of the bf16 hidden (``draft_fused.tap_hidden``)."""
+
+    def __init__(self, hidden):
+        self.hidden = hidden
+
+
 TOP2 = (
     os.environ.get("DSV41_SPEC_TOP2", "0") == "1"
 )  # per-round top-2 logits for the demo's near-tie diagnostics (off: the round does not compute them)
@@ -282,6 +289,19 @@ class SpecDecoder(SpecVerifier):
             mesh_mapper=self._row_map,
         )
         ttnn.copy_host_to_device_tensor(host, self.cap)
+
+    def _tap_append(self, taps, x):
+        """Appends the hidden tap of the streams x (the unchunked verify loops). DSV41_SPEC_TAPMEAN: written straight into the bf16 hidden
+        (every tap of a round takes the same path: the taps share x's shape and layout)."""
+        if os.environ.get("DSV41_SPEC_TAPMEAN", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
+
+            prev = taps[0].hidden if taps and isinstance(taps[0], _TapHidden) else None
+            if (not taps or prev is not None) and _DF.tap_hidden_ok(x, prev, len(TAP_LAYERS)):
+                taps.append(_TapHidden(_DF.tap_hidden(x, len(taps), prev, len(TAP_LAYERS))))
+                return
+            assert prev is None, "DSV41_SPEC_TAPMEAN: a later tap of the round fell back to the stock mean"
+        taps.append(self._tap(x, raw=_tapcat_on()))
 
     def _tap(self, x, raw=False):
         """raw: the mean before its reshape (DSV41_SPEC_TAPCAT: ``_hidden`` reshapes, concatenates and casts the taps in one program)."""
@@ -507,6 +527,9 @@ class SpecDecoder(SpecVerifier):
         return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None)
 
     def _hidden(self, taps, x, xs):
+        if taps and isinstance(taps[0], _TapHidden):
+            assert len(taps) == len(TAP_LAYERS) and all(isinstance(m, _TapHidden) and m.hidden is taps[0].hidden for m in taps)
+            return taps[0].hidden
         if taps and _tapcat_on() and all(int(m.shape[1]) == 1 and int(m.shape[2]) == 1 for m in taps):
             # raw [T,1,1,D] taps of the unchunked verify loops (the chunked loop's taps are [1,1,T,D])
             from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as _DF
@@ -548,7 +571,7 @@ class SpecDecoder(SpecVerifier):
                     if dbg:
                         self._dbg(f"engram {lid}", x)
                 if lid in TAP_LAYERS:
-                    taps.append(self._tap(x, raw=_tapcat_on()))
+                    self._tap_append(taps, x)
                 x, pre = layer.forward(x, pre, states[st], profile=getattr(self, "profile", None))
                 if getattr(self, "gate_mode", None):
                     self._gate_out(lid, layer)
@@ -584,7 +607,7 @@ class SpecDecoder(SpecVerifier):
                     if dbg:
                         self._dbg(f"engram {lid}", x)
                 if lid in TAP_LAYERS:
-                    taps.append(self._tap(x, raw=_tapcat_on()))
+                    self._tap_append(taps, x)
                 x, pre = layer.forward(x, pre, states[st], profile=getattr(self, "profile", None))
                 if getattr(self, "gate_mode", None):
                     self._gate_out(lid, layer)

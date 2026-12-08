@@ -31,12 +31,13 @@ headnorm (DSV41_HEAD_NORMAPPLY): the verify head's norm tail (add eps, rsqrt, mu
 colltail (DSV41_HEAD_COLLTAIL): the verify head's collapse tail (reshape, typecast bf16 -> fp32, x * x) vs ``head_collapse_tail``, fp32 bits.
 collfuse (DSV41_HEAD_COLLFUSE): the collapse matmul and the same tail vs ``head_collapse_fused`` (zero and non-zero tile padding), fp32 bits.
 tapcat (DSV41_SPEC_TAPCAT): SpecDecoder._hidden's reshape / concat / typecast of the three taps vs ``tap_concat``, bf16 bits.
+tapmean (DSV41_SPEC_TAPMEAN): the three tap means + the same hidden build vs three ``tap_hidden`` calls, bf16 bits.
 lmhead, lmhds (only when DRAFT_ONLY names them): LM head matmul configs and the DRAM-sharded LM head vs the served matmul, bits and time.
 sdpa (only when DRAFT_ONLY names it): the drafter's paged SDPA over DRAFT_SDPA_CFGS (k_chunk x cores per head, default 64x1 (served), 32x1,
     96x1, 192x1, 64x2, 192x2) at T_d = 5 / 10 / 20: time, bit-exactness vs the served config, PCC vs a float64 reference (numerics decision).
 Comparison: integer views of bf16 / fp32 (catches -0.0 vs +0.0); rows the consumer reads (post: rows < T of the concat; qkv: the 9 head rows).
 Time: each variant captured DRAFT_K times in one trace, DRAFT_REPS replays (median of 3) -> ms per call.
-Env: DRAFT_ONLY (comma list of post / qkv / kvw / wmrows / roperows / statefuse / pairselt / argpack / norms / stream4 / madd / confbf / routerpre / confq / headap / acceptf / headnorm / colltail / collfuse / tapcat / lmhead / lmhds / sdpa), DRAFT_L1_FILL_TILES (norms: L1 filler tiles per bank), DRAFT_K (default 32), DRAFT_REPS (default 20), DRAFT_OUT (json results file).
+Env: DRAFT_ONLY (comma list of post / qkv / kvw / wmrows / roperows / statefuse / pairselt / argpack / norms / stream4 / madd / confbf / routerpre / confq / headap / acceptf / headnorm / colltail / collfuse / tapcat / tapmean / lmhead / lmhds / sdpa), DRAFT_L1_FILL_TILES (norms: L1 filler tiles per bank), DRAFT_K (default 32), DRAFT_REPS (default 20), DRAFT_OUT (json results file).
 """
 
 import json
@@ -67,7 +68,7 @@ from ttnn import _ttnn
 
 K = int(os.environ.get("DRAFT_K", "32"))
 REPS = int(os.environ.get("DRAFT_REPS", "20"))
-ONLY = os.environ.get("DRAFT_ONLY", "post,qkv,kvw,wmrows,roperows,statefuse,pairselt,argpack,norms,stream4,madd,confbf,routerpre,confq,headap,acceptf,headnorm,colltail,collfuse,tapcat").split(",")
+ONLY = os.environ.get("DRAFT_ONLY", "post,qkv,kvw,wmrows,roperows,statefuse,pairselt,argpack,norms,stream4,madd,confbf,routerpre,confq,headap,acceptf,headnorm,colltail,collfuse,tapcat,tapmean").split(",")
 OUT = os.environ.get("DRAFT_OUT", "")
 SERVED_TD = (5, 10, 20)
 SERVED_U = (1, 2, 4)
@@ -1717,6 +1718,81 @@ def test_head_collfuse_one_chip(mesh_device):
             _save("collfuse", row)
             ok_all &= okx and okxx
             for t in (sx, sxx, fx, fxx, pre, st):
+                ttnn.deallocate(t)
+    assert ok_all
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", PARAMS, indirect=True)
+@torch.no_grad()
+def test_tapmean_one_chip(mesh_device):
+    """DSV41_SPEC_TAPMEAN: SpecDecoder's three hidden taps, typecast(concat([reshape(mean(x_i, dim=2), [1,1,T,D])], dim=3), bf16), vs three
+    ``tap_hidden`` calls into one hidden, at T = 4 / 6 / 8 / 12 / 16 / 24 (x_i fp32 streams [T,1,4,5120]); bf16 bits, rows < T and the padded
+    rows (tap_concat's zeros). Cases: random, special (-0.0 in all 4 streams, +-inf, NaN, inf - inf, denormals, 4 x 3e38 overflow), padval
+    (tile padding rows of x 1.5: the stock mean fills them with 0.0, the fused reader does not read them). Time: stock, DSV41_SPEC_TAPCAT
+    (3 means + tap_concat), fused."""
+    if "tapmean" not in ONLY:
+        pytest.skip("DRAFT_ONLY")
+    md = mesh_device
+    ok_all = True
+    g = torch.Generator().manual_seed(2700)
+
+    def padded(t, pad):
+        rm = _up(md, t, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        o = ttnn.tilize_with_val_padding(rm, output_tensor_shape=[int(t.shape[0]), 1, 32, int(t.shape[3])], pad_value=pad)
+        ttnn.deallocate(rm)
+        return o
+
+    for T in (4, 6, 8, 12, 16, 24):
+        for case in ("random", "special", "padval"):
+            xs = []
+            for i in range(3):
+                xh = torch.randn(T, 1, 4, 5120, generator=g) * 2.0
+                if case == "special":
+                    xh[..., 0] = -0.0
+                    xh[:, :, 0, 1] = float("inf")
+                    xh[:, :, 0, 2] = float("-inf")
+                    xh[:, :, 1, 3] = float("nan")
+                    xh[:, :, 0, 4], xh[:, :, 1, 4] = float("inf"), float("-inf")
+                    xh[..., 5] = 1e-40
+                    xh[..., 6] = -1e-40
+                    xh[..., 7] = 3e38
+                    xh[:, :, :2, 8], xh[:, :, 2:, 8] = 0.0, -0.0
+                xs.append(padded(xh, 1.5) if case == "padval" else _up(md, xh, dtype=ttnn.float32))
+            row = dict(T=T, case=case)
+            if not all(DF.tap_hidden_ok(x) for x in xs):
+                row.update(skipped="tap_hidden_ok False", shapes=[list(x.shape) for x in xs])
+                _save("tapmean", row)
+                ok_all = False
+                continue
+            stock = lambda: ttnn.typecast(  # noqa: E731
+                ttnn.concat([ttnn.reshape(ttnn.mean(x, dim=2, keepdim=True), [1, 1, T, 5120]) for x in xs], dim=3), ttnn.bfloat16
+            )
+            tapcat = lambda: DF.tap_concat([ttnn.mean(x, dim=2, keepdim=True) for x in xs])  # noqa: E731
+
+            def fused():
+                h = DF.tap_hidden(xs[0], 0)
+                DF.tap_hidden(xs[1], 1, h)
+                DF.tap_hidden(xs[2], 2, h)
+                return h
+
+            so, co, fo = stock(), tapcat(), fused()
+            okl, whyl = _cmp(_host(so), _host(fo))
+            okp, whyp = _cmp(_host_padded(co), _host_padded(fo))
+            row.update(bitexact=okl, padded_bitexact_vs_tapcat=okp, why=whyl, why_padded=whyp)
+            if not okl:
+                row.update(bits=_diff_bits(_host(so), _host(fo)))
+            if case == "random":
+                ms0, p0 = _trace_ms(md, stock)
+                ms1, p1 = _trace_ms(md, tapcat)
+                ms2, p2 = _trace_ms(md, fused)
+                row.update(
+                    stock_ms=round(ms0, 4), stock_programs=p0, tapcat_ms=round(ms1, 4), tapcat_programs=p1, fused_ms=round(ms2, 4),
+                    fused_programs=p2,
+                )
+            _save("tapmean", row)
+            ok_all &= okl and okp
+            for t in xs + [so, co, fo]:
                 ttnn.deallocate(t)
     assert ok_all
 
