@@ -21,6 +21,16 @@ from models.demos.deepseek_v3.reference.modeling_deepseek import (
 )
 
 
+class SoftmaxScaling(nn.Module):
+    """SSMax parameters of one attention layer, under HF's names (``softmax_scaling.scale`` / ``.bias``, one value
+    per head). Identity until loaded."""
+
+    def __init__(self, num_heads: int):
+        super().__init__()
+        self.scale = nn.Parameter(torch.zeros(num_heads))
+        self.bias = nn.Parameter(torch.ones(num_heads))
+
+
 class MLAReference(nn.Module):
     """
     Reference CPU implementation of Multi-Latent Attention (MLA) for DeepSeek V3.
@@ -75,6 +85,21 @@ class MLAReference(nn.Module):
         if self.llama4_beta is not None and not self.llama4_orig_max:
             raise ValueError("llama_4_scaling_beta is set but rope_scaling has no original_max_position_embeddings")
 
+        # Mistral Large 4's SSMax and LeRoPE, as HF's MistralLarge4TextAttention / MistralLarge4TextRotaryEmbedding
+        # compute them; both absent (-> off) on every other variant. Written here from the HF source, not shared
+        # with tt/mla: this class is the reference side of the device comparison.
+        self.use_ssmax = bool(getattr(config, "ssmax_scaling", False))
+        if self.use_ssmax:
+            # On self.attention so the "model.layers.N.self_attn.*" state dict reaches it.
+            self.attention.softmax_scaling = SoftmaxScaling(config.num_attention_heads)
+        # LeRoPE's alpha is one tensor for the model, so it comes with the config; float32, outside the module's
+        # parameters, so that .to(bfloat16) leaves it alone.
+        self.lerope_alpha = None
+        if getattr(config, "lerope", False):
+            if getattr(config, "lerope_alpha", None) is None:
+                raise ValueError("config.lerope is set but config.lerope_alpha is missing")
+            self.lerope_alpha = torch.as_tensor(config.lerope_alpha).to(torch.float32)
+
         # Kimi-K3 deltas; both absent (-> False) on every other variant. A per-layer NoPE layer has no rotation
         # either (and, unlike Kimi-K3's, no rope columns: q_pe / k_pe below are zero wide).
         self.use_nope = bool(getattr(config, "mla_use_nope", False)) or nope_layer
@@ -94,6 +119,29 @@ class MLAReference(nn.Module):
         pos = position_ids.to(torch.float32)
         scale = 1.0 + self.llama4_beta * torch.log(1.0 + torch.floor(pos / self.llama4_orig_max))
         return scale[:, None, :, None]
+
+    def _ssmax_scale(self, query_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        """SSMax: head h's query at position p times ``scale_h * ln(p + 1) + bias_h``. query_states is
+        [bsz, heads, seq, width]. The steps and their dtypes are HF's MistralLarge4TextSoftmaxScaling.forward:
+        ln in float32, then everything in the query dtype."""
+        scaling = self.attention.softmax_scaling
+        log_pos = (position_ids + 1).float().log()
+        log_pos, scale, bias = (x.to(query_states.dtype) for x in (log_pos, scaling.scale, scaling.bias))
+        factor = scale[None, :, None] * log_pos[:, None, :] + bias[None, :, None]
+        return query_states * factor.unsqueeze(-1)
+
+    def _lerope_cos_sin(self, positions: torch.Tensor, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        """LeRoPE's cos / sin rows [len(positions), qk_rope_head_dim] for the given positions (each pair's angle
+        twice, the Meta layout apply_rotary_pos_emb(meta_style=True) reads): YaRN's inverse frequencies times
+        ``exp(alpha)``, the angle formed in float32 and cos / sin cast to ``dtype``, as HF's
+        MistralLarge4TextRotaryEmbedding.forward does."""
+        rotary = self.attention.rotary_emb
+        # Recompute the YaRN frequencies in float32: the module's buffer follows .to(dtype).
+        rotary._set_cos_sin_cache(seq_len=1, device=self.lerope_alpha.device, dtype=torch.float32)
+        scaled_inv_freq = rotary.inv_freq.float() * self.lerope_alpha.exp()
+        freqs = positions[:, None].float() * scaled_inv_freq
+        emb = torch.stack((freqs, freqs), dim=-1).flatten(-2)
+        return emb.cos().to(dtype), emb.sin().to(dtype)
 
     def forward(
         self,
@@ -156,13 +204,26 @@ class MLAReference(nn.Module):
             kv_seq_len = k_nope.shape[-2]
             if past_key_value is not None:
                 kv_seq_len += past_key_value.get_seq_length(attn.layer_idx)
-            cos, sin = attn.rotary_emb(k_nope, seq_len=kv_seq_len, meta_style=True)
-            q_pe, k_pe = apply_rotary_pos_emb(q_pe, k_pe, cos, sin, position_ids, meta_style=True)
+            if self.lerope_alpha is None:
+                cos, sin = attn.rotary_emb(k_nope, seq_len=kv_seq_len, meta_style=True)
+                q_pe, k_pe = apply_rotary_pos_emb(q_pe, k_pe, cos, sin, position_ids, meta_style=True)
+            else:
+                if position_ids is None or not (position_ids == position_ids[:1]).all():
+                    raise ValueError("LeRoPE needs position_ids, the same for every sequence of the batch")
+                # One table row per token, at the token's own position, so any positions can be given.
+                cos, sin = self._lerope_cos_sin(position_ids[0], k_nope.dtype)
+                rows = torch.arange(q_len, device=position_ids.device).expand(bsz, -1)
+                q_pe, k_pe = apply_rotary_pos_emb(q_pe, k_pe, cos, sin, rows, meta_style=True)
 
         # Assemble query_states and key_states (KVPE)
         query_states = k_pe.new_empty(bsz, attn.num_heads, q_len, attn.kv_lora_rank + attn.qk_rope_head_dim)
         query_states[:, :, :, : attn.kv_lora_rank] = q_nope
         query_states[:, :, :, attn.kv_lora_rank :] = q_pe
+        # SSMax scales the assembled query, after RoPE, as HF does.
+        if self.use_ssmax:
+            if position_ids is None:
+                raise ValueError("SSMax needs position_ids for the absolute positions")
+            query_states = self._ssmax_scale(query_states, position_ids)
 
         key_states = k_pe.new_empty(bsz, 1, q_len, attn.kv_lora_rank + attn.qk_rope_head_dim)
         key_states[:, :, :, : attn.kv_lora_rank] = k_nope
