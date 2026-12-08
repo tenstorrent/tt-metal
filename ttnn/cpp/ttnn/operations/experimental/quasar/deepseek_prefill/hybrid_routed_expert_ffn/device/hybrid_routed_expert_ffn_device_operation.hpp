@@ -9,7 +9,6 @@
 #include "hybrid_routed_expert_ffn_types.hpp"
 #include "hybrid_program_factory.hpp"
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/device_operation.hpp"
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include "ttnn/tensor/tensor.hpp"
