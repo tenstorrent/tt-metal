@@ -25,6 +25,7 @@ enum CbArg : uint32_t {
     cb_scaler_arg,        // block-max-pool only: one 1.0 tile (reduce-MAX scaler); index 0 / unused otherwise
     cb_pool_scratch_arg,  // block-max-pool only: writer's one-tile row-assembly scratch; unused otherwise
     cb_block_max_arg,     // block maxima output only: one q-row's KC row-max tiles; unused otherwise
+    cb_max_slice_arg,     // block maxima output only: this core's slice of its q-groups' maxima rows; unused otherwise
     num_cb_args
 };
 
