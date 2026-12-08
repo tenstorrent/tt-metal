@@ -189,3 +189,44 @@ Next step (the rows wake), once `ttp detach --check .../state/runs/5713/chain148
 5. Look at /home/smarton/fasth3/data/t1473, `rm -rf /home/smarton/fasth3/data/t1473`, `ttp machines change close 8110`,
    post the size freed. Box clean-up per ledger 8191, 8194, 8234; tell Quad the end; task 1495's hold file
    /home/smarton/fasth3/data/t1495/hold-yyz2-d35u08 is no longer needed.
+
+## Run 5753 (12-08, from 13:10 EST): chain done 7 of 7, rows, notes, receipt, task 1473's folder removed
+
+Done:
+- Chain ended: all seven cells have a clean job (jobs.tsv in /home/smarton/fasth3/data/t1486/chain). Spoiled and rerun: only
+  the author's first keyframe cell (job q86a2r1, broker job 049, host load 138-141 before tt-buddy's 11:12 EST power cycle;
+  rerun q86a2r2) and the author's first + last cell (q86a3r1 stopped by my own STOP file, q86a3r2 exit 7, rerun q86a3r3).
+  The profiled cell's first pass (q86ppr1, exit 7) is its warm pass, as planned.
+- Rows (yyz2-d35u08 only, never beside blx04 rows): /home/smarton/fasth3/private/flash/timings/quiet-box/ROWS-author.md and
+  ROWS-port.md (made by tt-project/t1486/rows1486p.py, fasth3-opt dc2afff0fa0d).
+  | cell | port median s | author's code there | his table |
+  | from text | 14.47 | 14.70 | 13.54 |
+  | first keyframe | 14.82 | 15.33 | 14.20 |
+  | first + last | 16.65 | 16.92 | 15.22 |
+  first + last, port: 6 x 2.494 + set-up 0.08 + post 0.01 + text 0.02 + picture 0.17 + decode 1.27 + audio 0.06 + rest 0.08 = 16.65.
+  first + last, his code: 6 x 2.24 + set-up 0.36 + post 0.02 + text 0.51 + picture 0.25 + decode 1.59 + audio 0.67 + rest 0.09 = 16.92.
+  The port's first + last forward is slower (2.494 against 2.24 s) because 77,690 tokens are padded to the 82,688 rung (his 77,824).
+- Clock (telemetry, read only, port cells): idle 1,350 MHz on all 32 chips; in forwards box mean 1,190-1,211 MHz, slowest
+  chips 21 (1,092-1,121), 25 (1,106-1,127), 9 (1,135-1,153); all 32 chips at the 160 W limit. Files telem-q86{t,a,e}.txt.
+- Profiled cell p86e (rung every 512 rows + table floor, job q86ppr2): forward mean 2,241 ms; profiler clock mean 1,192.5 MHz,
+  chip 21 1,109.2, chip 25 1,113.2. ops.csv kept: /home/smarton/fasth3/data/t1486/box/prof/p86e/ops.csv; clock-p86e.txt.
+- Fixed attention count (35.28 M cycles a program, the same count as blx04's eight): chips 17, 21, 25, 29, one mesh column by
+  blx04's map (the map was not re-read on this box), the column of this box's two slowest chips 21 and 25. Not columns 3 and
+  7: task 1497's reading holds.
+- ab-check with blx04's records (tasks 1497, 1500, 1491): profiled forward 2,241 ms here against 2,207 ms there (+34 ms,
+  +1.5 %, under the 25 % bound); the slowest chip 1,109 against 1,121 MHz predicts 2,230 ms. Profiler overhead: no
+  unprofiled clip with the same rung on this box, so not readable here (blx04: 2,207 profiled against 2,225 unprofiled).
+- Gap, first + last 10 s against 8.0 s: port +8.65 s on this box. Open cuts: rung every 512 rows 1.5 s (measured, one clip),
+  clock at 1,350 MHz about 2.4 s (estimate; a power setting, not ours), sparse attention about 2.3 s (from his table).
+  Gap left about 2.4-2.8 s.
+- Notes posted 13:21 EST: `ROWS flash timings quiet-box` 1/2 (1,088 characters) and 2/2 (1,134 characters, 34 over the
+  1,100 bound; not posted twice). Texts: quiet-box/NOTE-quiet-1.txt, NOTE-quiet-2.txt. Receipt on o569 recorded.
+- Task 1473's data folder /home/smarton/fasth3/data/t1473 removed (80G by du; 76G of it reflink copies of task 1445's
+  Flash cache, so /home free rose from 3,863 G to 3,870 G); ledger entry 8110 closed.
+
+Left, in this order:
+1. Box clean-up on yyz2-d35u08: the two rm lists of ledger entries 8191 and 8194 (literal paths under
+   /mnt/raid/smarton/fasth3-dev1452; the fixed wrapper bin/job1467.sh stays), then `ttp machines change close 8191` and
+   `close 8194`. The first try at 13:26 EST stopped on its own process check (the check counted its own shell).
+2. `ttp note` with the size freed. 3. `tp-commit --check`. 4. result.json (cells quiet-10s-author, quiet-10s-port,
+   stage-split, cleanup; no_push).
