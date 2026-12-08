@@ -642,7 +642,7 @@ python tt-train/sources/examples/train/train.py \
        {.enable_ddp = device_config.enable_ddp, .enable_tp = device_config.enable_tp});
    ```
 
-3. If using distributed models (e.g., `DistributedLlama`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
+3. If using distributed models (e.g., the distributed Qwen3 example in `sources/examples/qwen3/`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
 
 ### ParallelismContext Already Initialized
 
