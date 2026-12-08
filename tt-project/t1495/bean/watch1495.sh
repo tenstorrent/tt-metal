@@ -104,7 +104,7 @@ while :; do
     if [ -n "$s" ]; then
       printf '%s\nseconds of forward 1 of pass 1 on %s (job %s), from the job log; read %s\n' "$s" "$b" "$JOB" "$(pst)" > "$D/FWD1"
       h=$(awk -v s="$s" 'BEGIN { printf "%.1f", (7 * s + 3 * 3.85 * s + 7200) / 3600 }')
-      note "RATE: task 1495 arm $ARM on $b ($(sed -n "s/^facts.$b=//p" "$ST" | tail -n 1 | grep -o 'cpu=[^ ;]*' | tr '_' ' '), 28 threads on cores 4-31, the authors' ComfyUI code): forward 1 of pass 1 took $s s. Estimates, not promises: about $h h are left (7 more forwards of pass 1 at that rate, 3 forwards of pass 2 at an estimated 3.85 times that, never run so far, and about 2 h of decodes and the upscale)."
+      note "RATE: task 1495 arm $ARM on $b ($(sed -n "s/^facts.$b=//p" "$ST" | tail -n 1 | grep -o 'cpu=[^ ;]*' | tr '_' ' '), $(c=$(sed -n "s/^cores.$JOB=//p" "$ST" | tail -n 1); echo "${c:-28 threads on cores 4-31}"), the authors' ComfyUI code): forward 1 of pass 1 took $s s. Estimates, not promises: about $h h are left (7 more forwards of pass 1 at that rate, 3 forwards of pass 2 at an estimated 3.85 times that, never run so far, and about 2 h of decodes and the upscale)."
     fi
   fi
   if [ ! -e "$D/P1-FRAMES" ] && [ "$(field "$st" p1dec)" = 1 ]; then

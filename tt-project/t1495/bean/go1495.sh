@@ -2,9 +2,12 @@
 # Task 1495, blx04: one arm's CPU render on a Beanfield box and its watch, as one detached chain:
 #   tt-project/harness/bin/ttp detach --resumable --step none --idle-ok "waits on a Beanfield box and on its render" \
 #     go1495w -- bash /home/smarton/fasth3/tt-metal/tt-project/t1495/bean/go1495.sh W        (arm N: go1495n ... N)
-# 1. takes the first of yyz2-d35u08, yyz2-d30u08, yyz2-d35u02 that passes every check of check_box (never one of the
-#    five boxes in NEVER; never the box of the other arm; arm N waits until arm W has started its render); looks
-#    again every 4 min for up to 3 h, with one note after the first round that found no box;
+# 1. takes the first Beanfield host of FastH3's machine list (machines.allowed; yyz2-d30u08, yyz2-d26u02 and
+#    yyz2-d35u08 first) that passes every check of check_box: Quad's row and tt-buddy's row both read free, no other
+#    FastH3 render is on it, the cores it would take are idle (never a serving box; never the box of the other arm;
+#    arm N waits until arm W has started its render); looks again every 4 min for up to FIND_S, with one note after
+#    the first round that found no box. Cores: 4-31 with 28 threads; on yyz2-d26u02 6-31 with 26 threads (cores 4, 5
+#    and 36-41 are our push checks' there). Coordinator's order of 06:46 PST 12-08, user message id 3833;
 # 2. tells Quad, records the machine change, stages (stage1495.sh) and starts job1495.sh on the box;
 # 3. guards it every 5 min (Quad's row, its `until`, the harness' should-stop; on the box watchdog1495.sh looks for
 #    a tray soak, a tray test or a serving-size process): a leave writes the stop file <T>/STOP, the job ends once
@@ -34,8 +37,17 @@ R=/home/smarton/fasth3/tt-metal; TTP=$R/tt-project/harness/bin/ttp; E=$R/tt-proj
 DA=/home/smarton/fasth3/data/t1495; D=$DA/$ARM; T=/mnt/raid/smarton/fasth3-t1495; ST=$D/go.state
 TSV=/home/smarton/quad/results/yyz2-803/box-status.tsv
 BUDDY=/home/smarton/tt-buddy-work/tt-project/state/free-device-boxes.json
-BOXES="yyz2-d35u08 yyz2-d30u08 yyz2-d35u02"
-NEVER="yyz2-d26u02 yyz2-c28u02 yyz2-c28u08 yyz2-b20u20 yyz2-d26u08"
+PREF="yyz2-d30u08 yyz2-d26u02 yyz2-d35u08"
+NEVER="yyz2-c28u02 yyz2-c28u08 yyz2-b20u20"  # serving boxes: sulphur and tt-buddy only (Quad's and tt-buddy's rows)
+ALLOWED=$("$TTP" config FastH3 machines.allowed 2> /dev/null | grep -o '"yyz2-[a-z0-9]*"' | tr -d '"' | tr '\n' ' ')
+BOXES=
+for x in $PREF $ALLOWED; do
+  case " $BOXES $NEVER " in *" $x "*) continue ;; esac
+  case " $ALLOWED " in *" $x "*) BOXES="$BOXES $x" ;; esac
+done
+BOXES=${BOXES# }; [ -n "$BOXES" ] || BOXES=$PREF
+# the cores and threads of the render on a box: on yyz2-d26u02 cores 4, 5 and 36-41 are our push checks'
+cores_of() { case "$1" in yyz2-d26u02) echo "6-31 26" ;; *) echo "4-31 28" ;; esac; }
 TAKE_S=${TAKE_S:-9000}; LEAVE_S=${LEAVE_S:-5400}
 mkdir -p "$D"
 pst() { TZ=America/Los_Angeles date +'%m-%d %H:%M PST'; }
@@ -91,16 +103,18 @@ other_holds() {  # $1 box: true while the other arm's go.state names it and no c
   awk -v b="$1" '$0 == "box=" b {h = 1} index($0, "cleaned." b "=") == 1 {h = 0} END {exit !h}' "$DA/$OTHER/go.state" 2> /dev/null
 }
 check_box() {  # $1 box: prints why it is not taken (nothing when it may be); ROWOK=1 once Quad's row gives it to us
-  local b=$1 row st un ot up u bl look lrc blocking f c f1 now
+  local b=$1 row st un ot up u bl look lrc blocking f c f1 now cu
   ROWOK=0; FACTS=
-  case " $NEVER " in *" $b "*) echo "never used by task 1495 (hard-coded)"; return ;; esac
-  case " $BOXES " in *" $b "*) ;; *) echo "not one of the three allowed boxes"; return ;; esac
+  read -r CP TH <<< "$(cores_of $b)"
+  case " $NEVER " in *" $b "*) echo "a serving box (sulphur and tt-buddy only): left alone"; return ;; esac
+  case " $BOXES " in *" $b "*) ;; *) echo "not a Beanfield host of FastH3's machine list"; return ;; esac
   "$TTP" config FastH3 machines.allowed 2> /dev/null | grep -q "\"$b\"" || { echo "machines.allowed does not name it"; return; }
   # a hold FastH3 itself put on the box for this task (file hold-<box> in the data folder, its text is the reason)
   [ ! -e "$DA/hold-$b" ] || { echo "held for task 1495: $(head -c 160 "$DA/hold-$b" | tr '\n' ' ')"; return; }
   if other_holds $b; then echo "arm $OTHER of this task holds it (one render a host)"; return; fi
   row=$(quad_row $b); [ -n "$row" ] || { echo "no row in Quad's file"; return; }
   IFS='|' read -r st un ot up <<< "$row"
+  case "$row" in *"serving box"* | *"stream box"*) rm -f "$D/free-$b"; echo "Quad's row names it a serving or stream box: left alone"; return ;; esac
   case "$st" in free*) ;; *) rm -f "$D/free-$b"; echo "Quad's row is not free ($(echo "$st" | cut -c1-60))"; return ;; esac
   case "$ot" in *"did not answer ssh"*) rm -f "$D/free-$b"; echo "Quad's row was made without the box answering ssh"; return ;; esac
   case "$ot" in yes*) ;; *) rm -f "$D/free-$b"; echo "Quad's row does not read others_device_ok yes ($(echo "$ot" | cut -c1-60))"; return ;; esac
@@ -114,6 +128,8 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
     { echo "Quad's row reads free: waiting for the second read (3 minutes after the first, from a later write of the row)"; return; }
   bl=$(buddy $b | head -n 1 | cut -c1-240); echo "$bl" > "$D/buddy-$b.txt"
   case "$bl" in "not reachable"*) echo "tt-buddy's file says the box is $bl"; return ;; esac
+  # tt-buddy's row has to read free too (coordinator's order of 06:46 PST 12-08): a wait, not a refusal
+  case "$bl " in "ok: "*" free=True "*) ;; *) echo "tt-buddy's row does not read free: $bl"; return ;; esac
   ROWOK=1
   timeout 60 "$TTP" occupancy $b --step test > "$D/occ-$b.txt" 2>&1 || { echo "ttp occupancy --step test: $(tail -n 1 "$D/occ-$b.txt" | cut -c1-200)"; return; }
   timeout 30 "$TTP" lock --probe $b > /dev/null 2>&1 || { echo "the box's lock is held or could not be read"; return; }
@@ -135,8 +151,13 @@ check_box() {  # $1 box: prints why it is not taken (nothing when it may be); RO
     case ",$(val rootdisks)," in *",$c,"*) echo "/mnt/raid/smarton is on disk $c, which also holds the root file system"; return ;; esac
   done
   [ "$(val free)" -ge 150 ] 2> /dev/null || { echo "$(val free) GB free under /mnt/raid/smarton, 150 needed"; return; }
-  for c in $(val weka | tr ',' ' '); do [ "$c" -ge 4 ] && [ "$c" -le 31 ] && { echo "weka polls on core $c, inside 4-31"; return; }; done
-  FACTS="$f; Quad's row: $st, until ${un:-open}, read $up; tt-buddy: $bl"
+  for c in $(val weka | tr ',' ' '); do [ "$c" -ge "${CP%-*}" ] && [ "$c" -le "${CP#*-}" ] && { echo "weka polls on core $c, inside $CP"; return; }; done
+  # the cores we would take are idle now (3 s of /proc/stat on the box): a wait, not a refusal
+  cu=$(on_box $b "cores $CP" | head -n 1 | cut -c1-200); echo "$cu" > "$D/cores-$b.txt"
+  cv() { echo "$cu" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -n 1; }
+  [ "$(cv n)" -gt 0 ] 2> /dev/null && [ "$(cv avg)" -le 10 ] 2> /dev/null && [ -z "$(cv hot)" ] ||
+    { ROWOK=0; echo "the cores $CP are not idle now (${cu:-no answer})"; return; }
+  FACTS="$f; cores $CP idle ($cu); Quad's row: $st, until ${un:-open}, read $up; tt-buddy: $bl"
 }
 # FIND_S: seconds a chain looks for a box (default 3 h); WAITW_S: seconds arm N waits for arm W's start (default 6 h)
 FIND_S=${FIND_S:-10800}; WAITW_S=${WAITW_S:-21600}
@@ -207,17 +228,19 @@ say "box $b, job ${JOB:-none yet}, this launch: $mode"
 
 # ---- 2. Quad's note, the change record, staging, the start
 if [ $mode = start ]; then
+  read -r CP TH <<< "$(cores_of $b)"; KEPT="CPUs 0-3 and 32-35 and the weka cores stay free"
+  [ $b != yyz2-d26u02 ] || KEPT="$KEPT, cores 4, 5 and 36-41 stay with FastH3's push checks"
   n=$(grep -c '^try=' "$ST" 2> /dev/null); n=${n:-0}
   JOB=bean1495$a; [ "$n" = 0 ] || JOB=bean1495${a}r$n
   verb="starts one CPU-only reference render"; [ $resume = 1 ] && verb="starts its CPU-only reference render again, from its saved forwards,"
-  "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) $verb on $b now; your row for the box read free with others_device_ok yes on two reads 3 minutes apart. It uses 28 threads on cores 4-31 at nice 19 and idle I/O (CPUs 0-3 and 32-35 and the weka cores stay free), about 90 to 250 GB of RAM (the last third of the run is not measured yet), for about 25 hours, 32 at most; files only under $T (under 100 GB); no chip access, no reset, no sudo. A watcher reads your row for $b every 2 minutes: once the row no longer reads free the render is stopped at once (the driver gets TERM, within about 3 minutes of your row's write); when its until time is under $((LEAVE_S / 60)) minutes ahead, or its others_device_ok is no longer yes, it leaves once the forward it is in is saved (about 75 minutes each in the first 10 hours, an estimated 4 to 5 hours for each of the last three). We tell you when it has gone. [Authored by AI]" > "$D/quad-$JOB.txt" 2>&1
+  "$TTP" note --to Quad "FastH3 task 1495 (arm $ARM) $verb on $b now; your row for the box read free with others_device_ok yes on two reads 3 minutes apart, and tt-buddy's row read it free. It uses $TH threads on cores $CP at nice 19 and idle I/O ($KEPT), about 90 to 250 GB of RAM (the last third of the run is not measured yet), for about 25 hours, 32 at most; files only under $T (under 100 GB); no chip access, no reset, no sudo. A watcher reads your row for $b every 2 minutes: once the row no longer reads free the render is stopped at once (the driver gets TERM, within about 3 minutes of your row's write); when its until time is under $((LEAVE_S / 60)) minutes ahead, or its others_device_ok is no longer yes, it leaves once the forward it is in is saved (about 75 minutes each in the first 10 hours, an estimated 4 to 5 hours for each of the last three). We tell you when it has gone. [Authored by AI]" > "$D/quad-$JOB.txt" 2>&1
   rc=$?; put "quad.$JOB" $rc; say "note to Quad: rc $rc"
   [ $rc = 0 ] || fail 5 "the note to Quad was not sent (rc $rc: $(tail -n 1 "$D/quad-$JOB.txt" | cut -c1-200)): nothing staged or started on $b"
   # tt-buddy's note 828041bdcd4a2c7f: CPU-only work is not registered with a broker, so tt-buddy is told before the start
-  "$TTP" note --to tt-buddy "FastH3 task 1495 (arm $ARM) $verb on $b now. CPU only, not registered with a broker: 28 threads on cores 4-31 at nice 19 and idle I/O, files only under $T, no chip access, no reset, no sudo; about 25 hours, 32 at most. The machine change ledger has it and Quad is told. A watcher reads Quad's row for $b every 2 minutes and stops the render at once when the row no longer reads free. [Authored by AI]" > "$D/buddy-note-$JOB.txt" 2>&1
+  "$TTP" note --to tt-buddy "FastH3 task 1495 (arm $ARM) $verb on $b now. CPU only, not registered with a broker: $TH threads on cores $CP at nice 19 and idle I/O ($KEPT), files only under $T, no chip access, no reset, no sudo; about 25 hours, 32 at most. The machine change ledger has it and Quad is told. A watcher reads Quad's row for $b every 2 minutes and stops the render at once when the row no longer reads free. [Authored by AI]" > "$D/buddy-note-$JOB.txt" 2>&1
   say "note to tt-buddy: rc $?"
   if ! has "change.$b"; then
-    "$TTP" machines change add $b "task 1495: one CPU-only float32 reference render of the card's two-pass workflow on the authors' ComfyUI code (arm $ARM, seed 43, 243 frames, 1344x768) under $T, 28 threads on cores 4-31 at nice 19; removed by tt-project/t1495/bean/clean1495.sh when its files are on blx04" --undo "ssh $b rm -rf $T" --expires 3d > "$D/change-$b.txt" 2>&1; rc=$?
+    "$TTP" machines change add $b "task 1495: one CPU-only float32 reference render of the card's two-pass workflow on the authors' ComfyUI code (arm $ARM, seed 43, 243 frames, 1344x768) under $T, $TH threads on cores $CP at nice 19; removed by tt-project/t1495/bean/clean1495.sh when its files are on blx04" --undo "ssh $b rm -rf $T" --expires 3d > "$D/change-$b.txt" 2>&1; rc=$?
     say "machine change: rc $rc: $(tail -n 2 "$D/change-$b.txt" | cut -c1-200 | tr '\n' ' ')"
     [ $rc = 0 ] || fail 5 "no change record for $b (rc $rc): not staging"
     put "change.$b" "$(tr '\n' ' ' < "$D/change-$b.txt" | cut -c1-120)"
@@ -232,14 +255,14 @@ if [ $mode = start ]; then
   rm -f "$D/LEAVE-REQUEST" "$D/STOP.sent" "$D/STOP-NOW" "$D/STOP-NOW.sent"
   put try $JOB
   rsh $b "rm -f $T/STOP $T/STOP-NOW; mkdir -p $T/detach" || fail 5 "$b did not answer just before the start of $JOB"
-  "$TTP" detach --remote $b --dir $T/detach $JOB -- env ARM=$ARM CPUS=4-31 THREADS=28 SLICE=${SLICE:-0} SPLIT=${SPLIT:-0} bash $T/bin/job1495.sh > "$D/start-$JOB.log" 2>&1; rc=$?
+  "$TTP" detach --remote $b --dir $T/detach $JOB -- env ARM=$ARM CPUS=$CP THREADS=$TH SLICE=${SLICE:-0} SPLIT=${SPLIT:-0} bash $T/bin/job1495.sh > "$D/start-$JOB.log" 2>&1; rc=$?
   say "render start ($JOB): rc $rc: $(tail -n 3 "$D/start-$JOB.log" | cut -c1-300 | tr '\n' ' ')"
   [ $rc = 0 ] || fail 5 "the start of $JOB on $b failed (rc $rc): $(tail -n 1 "$D/start-$JOB.log" | cut -c1-300)"
-  put job $JOB; put started "$(pst) $b $JOB"
+  put job $JOB; put started "$(pst) $b $JOB"; put "cores.$JOB" "$TH threads on cores $CP"
   if [ $resume = 1 ]; then
     "$TTP" note "task 1495 arm $ARM: the CPU render was started again on $b from its saved forwards (job $JOB; state pushed from blx04: $PUSH)" > /dev/null 2>&1
   else
-    "$TTP" note "task 1495 arm $ARM: the CPU render of the card's two-pass workflow on the authors' ComfyUI code (ref1495.py --arm $ARM --decode-p1, seed 43, 243 frames, 896x512 then 1344x768, 28 threads on cores 4-31) was started on $b at $(pst), job $JOB ($(get "facts.$b" | cut -c1-200)): first a set-up of about an hour (Python environment, ComfyUI, five weight files by curl, each checked by sha256 on the box), then 8 forwards of pass 1, the small decode and 3 forwards of pass 2. Markers and the line 'progress': $D" > /dev/null 2>&1
+    "$TTP" note "task 1495 arm $ARM: the CPU render of the card's two-pass workflow on the authors' ComfyUI code (ref1495.py --arm $ARM --decode-p1, seed 43, 243 frames, 896x512 then 1344x768, $TH threads on cores $CP) was started on $b at $(pst), job $JOB ($(get "facts.$b" | cut -c1-200)): first a set-up of about an hour (Python environment, ComfyUI, five weight files by curl, each checked by sha256 on the box), then 8 forwards of pass 1, the small decode and 3 forwards of pass 2. Markers and the line 'progress': $D" > /dev/null 2>&1
   fi
 fi
 
@@ -259,6 +282,7 @@ guard() {
     row=$(quad_row $b)
     if [ -n "$row" ]; then
       IFS='|' read -r st un ot up <<< "$row"
+      case "$row" in *"serving box"* | *"stream box"*) st="a serving or stream box now ($(echo "$st" | cut -c1-40))" ;; esac
       case "$st" in
         free*)
           case "$ot" in
