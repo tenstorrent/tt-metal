@@ -47,12 +47,11 @@ protected:
     MeshEvent enqueue_record_event_to_host_nolock(
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt) override;
-    void wait_for_held_workloads_nolock() override;
-    bool spans_hosts() const override;
     const distributed::multihost::DistributedContext* distributed_context() const override;
     bool event_completed(const MeshEvent& event) override;
 
 public:
+    void wait_for_held_workloads_nolock() override;
     SDMeshCommandQueue(
         MeshDevice* mesh_device,
         uint32_t id,

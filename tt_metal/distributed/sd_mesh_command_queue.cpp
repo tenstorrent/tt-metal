@@ -451,8 +451,9 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
     MeshWorkload& mesh_workload, bool blocking, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     if (this->get_target_device_type() == tt::TargetDevice::Mock) {
         // Skip workload execution for mock devices. They run nothing, so no workload held for this queue still runs.
+        ReleasedWorkloads released;
         auto lock = lock_api_function_();
-        this->release_all_held_workloads_nolock();
+        this->take_held_workloads_nolock(released);
         return;
     }
 
@@ -617,10 +618,11 @@ void SDMeshCommandQueue::enqueue_write_dram_core_counter(
 
 void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
     const std::array finished_sub_device_ids{SubDeviceId{0}};
+    ReleasedWorkloads released;
     if (this->get_target_device_type() == tt::TargetDevice::Mock) {
         // Mock devices run nothing, but the workloads held for this queue are still released here.
         auto lock = lock_api_function_();
-        this->release_held_workloads_nolock(finished_sub_device_ids);
+        this->release_held_workloads_nolock(released, finished_sub_device_ids);
         return;
     }
     auto lock = lock_api_function_();
@@ -629,7 +631,7 @@ void SDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId>) {
     // Barrier across all active hosts of the mesh
     active_distributed_context_->barrier();
 
-    this->release_held_workloads_nolock(finished_sub_device_ids);
+    this->release_held_workloads_nolock(released, finished_sub_device_ids);
 }
 
 void SDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId>) {}
@@ -649,12 +651,7 @@ void SDMeshCommandQueue::wait_for_held_workloads_nolock() {
         return;
     }
     wait_idle_nolock();
-    if (spans_hosts()) {
-        active_distributed_context_->barrier();
-    }
 }
-
-bool SDMeshCommandQueue::spans_hosts() const { return *active_distributed_context_->size() > 1; }
 
 const distributed::multihost::DistributedContext* SDMeshCommandQueue::distributed_context() const {
     return active_distributed_context_.get();

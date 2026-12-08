@@ -14,6 +14,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <functional>
 #include <utility>
@@ -28,6 +30,24 @@ namespace tt::tt_metal::distributed {
 namespace multihost {
 class DistributedContext;
 }  // namespace multihost
+
+// Holds detached CachedProgramFactory owners so they can be destroyed after releasing lock_api_function_().
+class ReleasedWorkloads {
+public:
+    ReleasedWorkloads();
+    ~ReleasedWorkloads();
+    ReleasedWorkloads(ReleasedWorkloads&&) noexcept;
+    ReleasedWorkloads& operator=(ReleasedWorkloads&&) noexcept;
+    ReleasedWorkloads(const ReleasedWorkloads&) = delete;
+    ReleasedWorkloads& operator=(const ReleasedWorkloads&) = delete;
+
+    bool empty() const noexcept;
+    void clear() noexcept;
+
+private:
+    friend class MeshCommandQueueBase;
+    std::vector<program_cache::detail::CachedProgramFactory> owners_;
+};
 
 // Identifies one L1 location on one device of the mesh: (mesh coord, virtual
 // core, device address). Used by per-core enqueue APIs.
@@ -168,6 +188,8 @@ private:
     // finish() releases them, and Synchronize() may finish another thread's command queue.
     struct HeldWorkload;
     std::vector<HeldWorkload> held_workloads_;
+    std::uint64_t dispatch_seq_ = 0;
+    std::size_t next_pressure_warning_count_ = 0;
 
 public:
     MeshCommandQueueBase(
@@ -261,39 +283,45 @@ public:
     // Rethrows an exception stored by the completion-queue reader thread, if any.
     virtual void throw_if_reader_failed() {}
 
-    // See tt::tt_metal::internal::hold_until_complete and release_completed_workloads.
-    void hold_until_complete(SubDeviceId sub_device_id, program_cache::detail::CachedProgramFactory&& workload);
-    void release_completed_workloads();
-    std::size_t num_held_workloads();
-    // Before a sub-device manager switch or a quiesce, with lock_api_function_() held: waits for every held workload
-    // and releases it. On a mesh that spans hosts, waits for every host, even with nothing held.
-    void drain_held_workloads_nolock();
+    // See tt::tt_metal::internal::hold_until_complete and on_workload_dispatched.
+    void hold_until_complete(
+        SubDeviceId sub_device_id, std::uint64_t dispatch_seq, program_cache::detail::CachedProgramFactory&& owner);
+    std::uint64_t on_workload_dispatched();
+    std::size_t num_held_workloads() const;
+    // Returns true if this queue currently holds any uncached workloads. Must be called with lock_api_function_() held.
+    bool has_held_workloads_nolock() const { return !held_workloads_.empty(); }
+    // Waits locally until this queue's devices have finished every workload enqueued on it across all sub-devices.
+    // Must be called with lock_api_function_() held. Does not run a cross-host barrier.
+    virtual void wait_for_held_workloads_nolock();
+    // Detaches every held workload into `into` without waiting or freeing it. Must be called with lock_api_function_()
+    // held; destroy `into` after unlocking.
+    void take_held_workloads_nolock(ReleasedWorkloads& into);
     // At close, with lock_api_function_() held: moves every held workload into `into`, without waiting for it or
     // freeing it.
     void take_held_workloads_nolock(std::vector<program_cache::detail::CachedProgramFactory>& into);
 
 protected:
-    // With lock_api_function_() held: releases every held workload without waiting, for a queue that runs nothing.
-    void release_all_held_workloads_nolock();
-    // Called with lock_api_function_() held, right before this queue enqueues a workload on `sub_device_id`. Records a
-    // completion event on that sub-device only for the workloads held on it: the new workload's go signal already
-    // waits for them, so the event delays nothing that would otherwise run.
+    // Called with lock_api_function_() held, right before this queue enqueues an InFlight (FD) or SD workload on
+    // `sub_device_id`. Records a completion event on that sub-device for held workloads on it without one yet.
     void record_held_completions_nolock(SubDeviceId sub_device_id);
-    // Called with lock_api_function_() held. Releases the held workloads whose recorded completion has passed, and
-    // those on `finished_sub_device_ids`, the sub-devices a finish() has just waited for.
-    void release_held_workloads_nolock(ttsl::Span<const SubDeviceId> finished_sub_device_ids = {});
-    // Called with lock_api_function_() held, on a mesh that spans hosts. Once k_max_held_workloads_across_hosts are
-    // held, releases those whose recorded completion has passed on every host, which all hosts agree on with a
-    // collective. Does not wait for the device.
-    void release_completed_across_hosts_nolock();
-    // For drain_held_workloads_nolock: waits until the device has finished every workload enqueued on this queue, on
-    // every sub-device of the active manager, and on a mesh that spans hosts, until every host has. finish_nolock() by
-    // default.
-    virtual void wait_for_held_workloads_nolock();
-    // Whether the hosts of this mesh allocate in lockstep, so a held workload is released only where every host
-    // releases it: by finish() and the drains, after a cross-host barrier, or by release_completed_across_hosts_nolock.
-    virtual bool spans_hosts() const { return false; }
-    // The context of the active hosts that share this mesh. Set wherever spans_hosts() may be true.
+    // Records a host-notify completion event on `sub_device_id` for internal held-workload tracking. Fast dispatch
+    // overrides this to skip CQOwnerState::recorded_event() so internal events do not affect multi-CQ ownership.
+    virtual MeshEvent enqueue_held_completion_event_nolock(SubDeviceId sub_device_id);
+    // Called with lock_api_function_() held. Detaches held workloads on `finished_sub_device_ids` (and, on single-host,
+    // any whose recorded completion has passed) into `released`, to be destroyed after unlocking.
+    void release_held_workloads_nolock(
+        ReleasedWorkloads& released, ttsl::Span<const SubDeviceId> finished_sub_device_ids = {});
+    // Called with lock_api_function_() held, on a mesh that spans hosts, every k_cross_host_reclaim_interval
+    // dispatches. Computes a single uint64_t local completion watermark (at most `max_reclaimable_seq`), runs
+    // all_reduce(MIN) across hosts, and detaches entries with seq <= global_watermark into `released`. Does not wait
+    // for the device.
+    void release_completed_across_hosts_nolock(ReleasedWorkloads& released, std::uint64_t max_reclaimable_seq);
+    // Called with lock_api_function_() held after a reclamation pass. Emits a rate-limited warning if held workloads
+    // remain at or above the warning threshold.
+    void maybe_warn_held_workload_pressure_nolock();
+    // Whether the hosts of this mesh allocate in lockstep, derived from distributed_context() with a null check.
+    bool spans_hosts() const;
+    // The context of the active hosts that share this mesh, or nullptr if single-host/inactive.
     virtual const multihost::DistributedContext* distributed_context() const { return nullptr; }
     // Whether the work that `event`, recorded on this queue, follows has finished on this host's devices. Does not
     // wait. EventQuery by default; slow dispatch, where EventQuery reports every event as completed, answers from the

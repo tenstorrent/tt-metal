@@ -14,9 +14,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <future>
+#include <memory>
 #include <variant>
 #include <vector>
 
+#include <tt_stl/assert.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
@@ -44,13 +46,18 @@ using tt::tt_metal::CoreRange;
 using tt::tt_metal::CoreRangeSet;
 using tt::tt_metal::GlobalSemaphore;
 using ttnn::Tensor;
-namespace m2 = tt::tt_metal;
+namespace metal = tt::tt_metal;
 
 const CoreCoord kCore{0, 0};
 const CoreCoord kOpenerCore{1, 0};
 const char kKernel[] = "gated";
 const char kGate[] = "gate";
 const char kOwned[] = "owned";
+
+// Local L1 allocator reservation per sub-device manager: large enough to hold a small sub-device-local allocation.
+constexpr metal::DeviceAddr kSubDeviceLocalL1Size = 3200;
+// Wait bound used to verify that a blocking Finish/quiesce does not return while the gate is still closed.
+constexpr auto kBlockCheckTimeout = std::chrono::milliseconds(500);
 
 // Waits for the gate, then up()s the factory's GlobalSemaphore.
 constexpr const char* kGatedSemaphoreSource = R"(
@@ -86,7 +93,7 @@ void kernel_main() {
     noc_async_atomic_barrier();
 }
 )";
-// The descriptor form: the gate's and the factory's GlobalSemaphore addresses are runtime args 0 and 1.
+// Descriptor form: the gate's and the factory's GlobalSemaphore addresses are runtime args 0 and 1.
 constexpr const char* kGatedDescriptorSource = R"(
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/global_semaphore.h"
@@ -97,6 +104,20 @@ void kernel_main() {
     owned.up();
 }
 )";
+// Descriptor form: waits on the gate (runtime arg 0) without writing a second semaphore.
+constexpr const char* kGatedWaitOnlyDescriptorSource = R"(
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/global_semaphore.h"
+void kernel_main() {
+    GlobalSemaphore gate(get_arg_val<uint32_t>(0));
+    gate.wait_min(1);
+}
+)";
+// No-op kernel used for committed-binary and multi-CQ ownership tests.
+constexpr const char* kNoopSource = R"(
+#include "api/dataflow/dataflow_api.h"
+void kernel_main() {}
+)";
 
 struct Attrs {
     // The gate, bound by position.
@@ -106,40 +127,74 @@ struct Args {
     Tensor input;
 };
 
-// The address of the GlobalSemaphore the last factory call allocated for itself.
-tt::tt_metal::DeviceAddr g_owned_semaphore_address = 0;
+// Thread-local sink bound by the test fixture so factory calls can report the address of their owned semaphore
+// without sharing mutable global state across tests.
+thread_local metal::DeviceAddr* t_owned_semaphore_address = nullptr;
 
-GlobalSemaphore make_semaphore(tt::tt_metal::distributed::MeshDevice* mesh_device) {
+void record_owned_semaphore_address(metal::DeviceAddr addr) {
+    if (t_owned_semaphore_address != nullptr) {
+        *t_owned_semaphore_address = addr;
+    }
+}
+
+const GlobalSemaphore& gate_semaphore(const Attrs& attrs) {
+    TT_FATAL(!attrs.global_semaphores.empty(), "Attrs must contain a gate GlobalSemaphore");
+    return attrs.global_semaphores[0];
+}
+
+GlobalSemaphore make_semaphore(metal::distributed::MeshDevice* mesh_device) {
     return ttnn::global_semaphore::create_global_semaphore(mesh_device, CoreRangeSet(CoreRange(kCore)), 0);
 }
 
-m2::KernelSpec gated_kernel(const char* source) {
-    m2::KernelSpec kernel{
-        .unique_id = m2::KernelSpecName{kKernel},
-        .source = m2::KernelSpec::SourceCode{source},
+metal::KernelSpec gated_kernel(const char* source) {
+    metal::KernelSpec kernel{
+        .unique_id = metal::KernelSpecName{kKernel},
+        .source = metal::KernelSpec::SourceCode{source},
         .num_threads = 1,
-        .hw_config = m2::DataMovementHardwareConfig{
-            .config_1xx = m2::DataMovementHardwareConfig::DataMovement1XXConfig{
-                .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::NOC_0}}};
-    kernel.global_semaphore_bindings.push_back(m2::GlobalSemaphoreBinding{
-        .global_semaphore_parameter_name = m2::GlobalSemaphoreParamName{kGate}, .accessor_name = kGate});
+        .hw_config = metal::DataMovementHardwareConfig{
+            .config_1xx = metal::DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = metal::DataMovementProcessor::RISCV_0, .noc = metal::NOC::NOC_0}}};
+    kernel.global_semaphore_bindings.push_back(metal::GlobalSemaphoreBinding{
+        .global_semaphore_parameter_name = metal::GlobalSemaphoreParamName{kGate}, .accessor_name = kGate});
     return kernel;
 }
 
-m2::ProgramSpec gated_program(m2::KernelSpec kernel) {
-    m2::ProgramSpec program{.name = "uncached_workload_lifetime_test"};
+metal::ProgramSpec gated_program(metal::KernelSpec kernel) {
+    metal::ProgramSpec program{.name = "uncached_workload_lifetime_test"};
     program.global_semaphore_parameters.push_back(
-        m2::GlobalSemaphoreParameter{.unique_id = m2::GlobalSemaphoreParamName{kGate}});
+        metal::GlobalSemaphoreParameter{.unique_id = metal::GlobalSemaphoreParamName{kGate}});
     program.kernels.push_back(std::move(kernel));
     program.work_units = {
-        m2::WorkUnitSpec{.name = "core", .kernels = {m2::KernelSpecName{kKernel}}, .target_nodes = kCore}};
+        metal::WorkUnitSpec{.name = "core", .kernels = {metal::KernelSpecName{kKernel}}, .target_nodes = kCore}};
     return program;
 }
 
-m2::ProgramRunArgs gate_run_args(const Attrs& attrs) {
-    m2::ProgramRunArgs args;
-    args.global_semaphore_args.emplace(m2::GlobalSemaphoreParamName{kGate}, std::cref(attrs.global_semaphores.at(0)));
+metal::ProgramRunArgs gate_run_args(const Attrs& attrs) {
+    metal::ProgramRunArgs args;
+    args.global_semaphore_args.emplace(metal::GlobalSemaphoreParamName{kGate}, std::cref(gate_semaphore(attrs)));
     return args;
+}
+
+metal::WorkloadDescriptor make_descriptor_workload(
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const char* kernel_source,
+    const CoreCoord& core,
+    const std::vector<uint32_t>& runtime_args) {
+    metal::WorkloadDescriptor workload;
+    for (const auto& range : tensor_coords.ranges()) {
+        metal::ProgramDescriptor desc;
+        metal::KernelDescriptor kernel;
+        kernel.kernel_source = kernel_source;
+        kernel.source_type = metal::KernelDescriptor::SourceType::SOURCE_CODE;
+        kernel.core_ranges = CoreRangeSet(CoreRange(core));
+        if (!runtime_args.empty()) {
+            kernel.runtime_args.emplace_back(core, runtime_args);
+        }
+        kernel.config = metal::ReaderConfigDescriptor{};
+        desc.kernels.push_back(std::move(kernel));
+        workload.programs.push_back({range, std::move(desc)});
+    }
+    return workload;
 }
 
 // MeshWorkload spec factory: parks one GlobalSemaphore in MeshWorkloadArtifacts::global_semaphores.
@@ -149,16 +204,16 @@ struct ParkedSemaphoreFactory {
         ttnn::device_operation::MeshWorkloadArtifacts artifacts;
         artifacts.global_semaphores.push_back(make_semaphore(args.input.device()));
         const GlobalSemaphore& owned = artifacts.global_semaphores.front();
-        g_owned_semaphore_address = owned.address();
+        record_owned_semaphore_address(owned.address());
         for (const auto& range : tensor_coords.ranges()) {
             auto kernel = gated_kernel(kGatedSemaphoreSource);
-            kernel.global_semaphore_bindings.push_back(m2::GlobalSemaphoreBinding{
-                .global_semaphore_parameter_name = m2::GlobalSemaphoreParamName{kOwned}, .accessor_name = kOwned});
+            kernel.global_semaphore_bindings.push_back(metal::GlobalSemaphoreBinding{
+                .global_semaphore_parameter_name = metal::GlobalSemaphoreParamName{kOwned}, .accessor_name = kOwned});
             auto program = gated_program(std::move(kernel));
             program.global_semaphore_parameters.push_back(
-                m2::GlobalSemaphoreParameter{.unique_id = m2::GlobalSemaphoreParamName{kOwned}});
+                metal::GlobalSemaphoreParameter{.unique_id = metal::GlobalSemaphoreParamName{kOwned}});
             auto run_params = gate_run_args(attrs);
-            run_params.global_semaphore_args.emplace(m2::GlobalSemaphoreParamName{kOwned}, std::cref(owned));
+            run_params.global_semaphore_args.emplace(metal::GlobalSemaphoreParamName{kOwned}, std::cref(owned));
             artifacts.programs.push_back(
                 {.range = range, .spec = std::move(program), .run_params = std::move(run_params)});
         }
@@ -170,12 +225,10 @@ struct ParkedSemaphoreFactory {
 struct OpOwnedTensorFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const Attrs& attrs, const Args& args, Tensor& /*output*/) {
-        const tt::tt_metal::TensorSpec owned_spec(
+        const metal::TensorSpec owned_spec(
             ttnn::Shape({1, 1, 1, 32}),
-            tt::tt_metal::TensorLayout(
-                tt::tt_metal::DataType::UINT32,
-                tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
-                ttnn::L1_MEMORY_CONFIG));
+            metal::TensorLayout(
+                metal::DataType::UINT32, metal::PageConfig(metal::Layout::ROW_MAJOR), ttnn::L1_MEMORY_CONFIG));
         Tensor owned = ttnn::create_device_tensor(owned_spec, args.input.device());
         ttnn::device_operation::ProgramArtifacts artifacts;
         artifacts.op_owned_tensors.push_back(owned.device_storage().release_mesh_tensor());
@@ -183,63 +236,68 @@ struct OpOwnedTensorFactory {
 
         auto kernel = gated_kernel(kGatedTensorSource);
         kernel.tensor_bindings.push_back(
-            m2::TensorBinding{.tensor_parameter_name = m2::TensorParamName{kOwned}, .accessor_name = kOwned});
+            metal::TensorBinding{.tensor_parameter_name = metal::TensorParamName{kOwned}, .accessor_name = kOwned});
         artifacts.spec = gated_program(std::move(kernel));
-        artifacts.spec.tensor_parameters.push_back(
-            m2::TensorParameter{.unique_id = m2::TensorParamName{kOwned}, .spec = owned_mesh_tensor.tensor_spec()});
+        artifacts.spec.tensor_parameters.push_back(metal::TensorParameter{
+            .unique_id = metal::TensorParamName{kOwned}, .spec = owned_mesh_tensor.tensor_spec()});
         artifacts.run_params = gate_run_args(attrs);
-        artifacts.run_params.tensor_args.emplace(m2::TensorParamName{kOwned}, owned_mesh_tensor);
+        artifacts.run_params.tensor_args.emplace(metal::TensorParamName{kOwned}, owned_mesh_tensor);
         return artifacts;
     }
 };
 
 // Descriptor factory: parks one GlobalSemaphore in WorkloadDescriptor::semaphores.
 struct DescriptorSemaphoreFactory {
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    static metal::WorkloadDescriptor create_workload_descriptor(
         const Attrs& attrs, const Args& args, Tensor& /*output*/, const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-        tt::tt_metal::WorkloadDescriptor workload;
-        workload.semaphores.push_back(make_semaphore(args.input.device()));
-        g_owned_semaphore_address = workload.semaphores.front().address();
+        GlobalSemaphore owned = make_semaphore(args.input.device());
+        const metal::DeviceAddr owned_addr = owned.address();
+        record_owned_semaphore_address(owned_addr);
         const std::vector<uint32_t> runtime_args = {
-            static_cast<uint32_t>(attrs.global_semaphores.at(0).address()),
-            static_cast<uint32_t>(g_owned_semaphore_address)};
-        for (const auto& range : tensor_coords.ranges()) {
-            tt::tt_metal::ProgramDescriptor desc;
-            tt::tt_metal::KernelDescriptor kernel;
-            kernel.kernel_source = kGatedDescriptorSource;
-            kernel.source_type = tt::tt_metal::KernelDescriptor::SourceType::SOURCE_CODE;
-            kernel.core_ranges = CoreRangeSet(CoreRange(kCore));
-            kernel.runtime_args.emplace_back(kCore, runtime_args);
-            kernel.config = tt::tt_metal::ReaderConfigDescriptor{};
-            desc.kernels.push_back(std::move(kernel));
-            workload.programs.push_back({range, std::move(desc)});
-        }
+            static_cast<uint32_t>(gate_semaphore(attrs).address()), static_cast<uint32_t>(owned_addr)};
+        auto workload = make_descriptor_workload(tensor_coords, kGatedDescriptorSource, kCore, runtime_args);
+        workload.semaphores.push_back(std::move(owned));
+        return workload;
+    }
+};
+
+// Descriptor factory: parks one L1 tensor in WorkloadDescriptor::buffers.
+struct DescriptorBufferFactory {
+    static metal::WorkloadDescriptor create_workload_descriptor(
+        const Attrs& attrs, const Args& args, Tensor& /*output*/, const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+        const metal::TensorSpec owned_spec(
+            ttnn::Shape({1, 1, 1, 32}),
+            metal::TensorLayout(
+                metal::DataType::UINT32, metal::PageConfig(metal::Layout::ROW_MAJOR), ttnn::L1_MEMORY_CONFIG));
+        auto owned = std::make_shared<Tensor>(ttnn::create_device_tensor(owned_spec, args.input.device()));
+        const std::vector<uint32_t> runtime_args = {static_cast<uint32_t>(gate_semaphore(attrs).address())};
+        auto workload = make_descriptor_workload(tensor_coords, kGatedWaitOnlyDescriptorSource, kCore, runtime_args);
+        workload.buffers.push_back(metal::WorkloadBuffer{.owner = owned, .buffer = owned->buffer()});
         return workload;
     }
 };
 
 // Descriptor factory for an op on kOpenerCore that opens the gate on kCore. Allocates nothing for itself.
 struct GateOpenerFactory {
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    static metal::WorkloadDescriptor create_workload_descriptor(
         const Attrs& attrs, const Args& args, Tensor& /*output*/, const ttnn::MeshCoordinateRangeSet& tensor_coords) {
         const CoreCoord gate_core = args.input.device()->worker_core_from_logical_core(kCore);
         const std::vector<uint32_t> runtime_args = {
-            static_cast<uint32_t>(attrs.global_semaphores.at(0).address()),
+            static_cast<uint32_t>(gate_semaphore(attrs).address()),
             static_cast<uint32_t>(gate_core.x),
             static_cast<uint32_t>(gate_core.y)};
-        tt::tt_metal::WorkloadDescriptor workload;
-        for (const auto& range : tensor_coords.ranges()) {
-            tt::tt_metal::ProgramDescriptor desc;
-            tt::tt_metal::KernelDescriptor kernel;
-            kernel.kernel_source = kGateOpenerSource;
-            kernel.source_type = tt::tt_metal::KernelDescriptor::SourceType::SOURCE_CODE;
-            kernel.core_ranges = CoreRangeSet(CoreRange(kOpenerCore));
-            kernel.runtime_args.emplace_back(kOpenerCore, runtime_args);
-            kernel.config = tt::tt_metal::ReaderConfigDescriptor{};
-            desc.kernels.push_back(std::move(kernel));
-            workload.programs.push_back({range, std::move(desc)});
-        }
-        return workload;
+        return make_descriptor_workload(tensor_coords, kGateOpenerSource, kOpenerCore, runtime_args);
+    }
+};
+
+// Minimal no-op descriptor factory on kCore.
+struct NoopFactory {
+    static metal::WorkloadDescriptor create_workload_descriptor(
+        const Attrs& /*attrs*/,
+        const Args& /*args*/,
+        Tensor& /*output*/,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+        return make_descriptor_workload(tensor_coords, kNoopSource, kCore, {});
     }
 };
 
@@ -247,7 +305,7 @@ template <typename Factory>
 struct GatedOp {
     using operation_attributes_t = Attrs;
     using tensor_args_t = Args;
-    using spec_return_value_t = tt::tt_metal::TensorSpec;
+    using spec_return_value_t = metal::TensorSpec;
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<Factory>;
 
@@ -264,38 +322,74 @@ struct GatedOp {
     }
 };
 
+struct ScopedSubDeviceManager {
+    metal::distributed::MeshDevice* device = nullptr;
+    metal::SubDeviceManagerId id{};
+
+    ScopedSubDeviceManager(
+        metal::distributed::MeshDevice* mesh_device,
+        ttsl::Span<const metal::SubDevice> sub_devices,
+        metal::DeviceAddr local_l1_size) :
+        device(mesh_device), id(mesh_device->create_sub_device_manager(sub_devices, local_l1_size)) {
+        device->load_sub_device_manager(id);
+    }
+
+    ~ScopedSubDeviceManager() {
+        if (device != nullptr) {
+            device->reset_sub_device_stall_group();
+            device->clear_loaded_sub_device_manager();
+            device->remove_sub_device_manager(id);
+        }
+    }
+
+    ScopedSubDeviceManager(const ScopedSubDeviceManager&) = delete;
+    ScopedSubDeviceManager& operator=(const ScopedSubDeviceManager&) = delete;
+};
+
+enum class OwnedResource {
+    Semaphore,
+    BufferOrTensor,
+};
+
 template <typename Fixture>
 class UncachedWorkloadLifetimeTestBase : public Fixture {
 protected:
+    metal::DeviceAddr owned_semaphore_address_ = 0;
+
     void SetUp() override {
         Fixture::SetUp();
         if (this->IsSkipped()) {
             return;
         }
+        owned_semaphore_address_ = 0;
+        t_owned_semaphore_address = &owned_semaphore_address_;
         this->mesh_device_->clear_program_cache();
+    }
+
+    void TearDown() override {
+        t_owned_semaphore_address = nullptr;
+        Fixture::TearDown();
     }
 
     // Input and output in DRAM, so that L1 holds only the gate and what the factory allocates.
     Args input() const {
-        const tt::tt_metal::TensorSpec spec(
+        const metal::TensorSpec spec(
             ttnn::Shape({1, 1, 1, 32}),
-            tt::tt_metal::TensorLayout(
-                tt::tt_metal::DataType::UINT32,
-                tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
-                tt::tt_metal::MemoryConfig{}));
+            metal::TensorLayout(
+                metal::DataType::UINT32, metal::PageConfig(metal::Layout::ROW_MAJOR), metal::MemoryConfig{}));
         return {.input = Tensor::from_vector(std::vector<uint32_t>(32, 0), spec, this->mesh_device_.get())};
     }
 
     size_t l1_allocated() const {
-        return this->mesh_device_->allocator()->get_statistics(tt::tt_metal::BufferType::L1).total_allocated_bytes;
+        return this->mesh_device_->allocator()->get_statistics(metal::BufferType::L1).total_allocated_bytes;
     }
 
     // Writes 1 to the gate on kCore of every device, past the command queue the gated op occupies.
     void open(const GlobalSemaphore& gate) {
         for (const auto& coord : ttnn::MeshCoordinateRange(this->mesh_device_->shape())) {
             std::vector<uint32_t> one = {1};
-            tt::tt_metal::detail::WriteToDeviceL1(
-                tt::tt_metal::internal::get_device(*this->mesh_device_, coord),
+            metal::detail::WriteToDeviceL1(
+                metal::internal::get_device(*this->mesh_device_, coord),
                 kCore,
                 static_cast<uint32_t>(gate.address()),
                 one);
@@ -303,17 +397,18 @@ protected:
     }
 
     // The word at `address` on kCore of every device.
-    std::vector<uint32_t> values_at(tt::tt_metal::DeviceAddr address) {
+    std::vector<uint32_t> values_at(metal::DeviceAddr address) {
         std::vector<uint32_t> out;
         for (const auto& coord : ttnn::MeshCoordinateRange(this->mesh_device_->shape())) {
             std::vector<uint32_t> word;
-            tt::tt_metal::detail::ReadFromDeviceL1(
-                tt::tt_metal::internal::get_device(*this->mesh_device_, coord),
+            metal::detail::ReadFromDeviceL1(
+                metal::internal::get_device(*this->mesh_device_, coord),
                 kCore,
                 static_cast<uint32_t>(address),
                 sizeof(uint32_t),
                 word);
-            out.push_back(word.at(0));
+            TT_FATAL(!word.empty(), "Expected one uint32_t word from ReadFromDeviceL1");
+            out.push_back(word[0]);
         }
         return out;
     }
@@ -323,54 +418,57 @@ protected:
     }
 
     size_t num_pending(uint8_t cq_id = 0) const {
-        return tt::tt_metal::internal::num_held_workloads(
-            *this->mesh_device_, this->mesh_device_->mesh_command_queue(cq_id));
+        return metal::internal::num_held_workloads(*this->mesh_device_, this->mesh_device_->mesh_command_queue(cq_id));
     }
 
     // Launches the gated op with the program cache disabled. What its factory allocated must stay allocated while the
     // op waits at the gate, and be released by the Finish after the op has finished.
     template <typename Factory>
-    void run_uncached(bool owned_semaphore) {
+    void run_uncached(OwnedResource owned_resource) {
         this->mesh_device_->disable_and_clear_program_cache();
         const GlobalSemaphore gate = make_semaphore(this->mesh_device_.get());
         const Args args = input();
-        g_owned_semaphore_address = 0;
+        owned_semaphore_address_ = 0;
 
         const Tensor output =
             ttnn::device_operation::launch<GatedOp<Factory>>(Attrs{.global_semaphores = {gate}}, args);
-        const tt::tt_metal::distributed::MeshEvent op_finished =
+        const metal::distributed::MeshEvent op_finished =
             this->mesh_device_->mesh_command_queue().enqueue_record_event_to_host();
         const size_t held = l1_allocated();
         EXPECT_EQ(num_pending(), 1u) << "The workload should be held while the op waits at the gate";
         open(gate);
-        // Waits for the op without releasing the workload, so the factory's GlobalSemaphore is still allocated here.
-        tt::tt_metal::distributed::EventSynchronize(op_finished);
-        if (owned_semaphore) {
-            EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
+        // Waits for the op without releasing the workload, so the factory's resource is still allocated here.
+        metal::distributed::EventSynchronize(op_finished);
+        if (owned_resource == OwnedResource::Semaphore) {
+            EXPECT_EQ(values_at(owned_semaphore_address_), all(1));
         }
 
-        tt::tt_metal::distributed::Finish(this->mesh_device_->mesh_command_queue());
+        metal::distributed::Finish(this->mesh_device_->mesh_command_queue());
         EXPECT_EQ(num_pending(), 0u) << "Finish should release the workload once the op has finished";
         EXPECT_LT(l1_allocated(), held) << "The factory's allocation should be held until the op has finished";
         EXPECT_EQ(this->mesh_device_->get_program_cache().num_entries(), 0u);
     }
 };
 
-class UncachedWorkloadLifetimeTest : public UncachedWorkloadLifetimeTestBase<tt::tt_metal::GenericMeshDeviceFixture> {};
+class UncachedWorkloadLifetimeTest : public UncachedWorkloadLifetimeTestBase<metal::GenericMeshDeviceFixture> {};
 
 class UncachedWorkloadLifetimeMultiCQTest
-    : public UncachedWorkloadLifetimeTestBase<tt::tt_metal::GenericMultiCQMeshDeviceFixture> {};
+    : public UncachedWorkloadLifetimeTestBase<metal::GenericMultiCQMeshDeviceFixture> {};
 
 TEST_F(UncachedWorkloadLifetimeTest, ParkedSemaphoreHeldUntilWorkloadFinishes) {
-    run_uncached<ParkedSemaphoreFactory>(/*owned_semaphore=*/true);
+    run_uncached<ParkedSemaphoreFactory>(OwnedResource::Semaphore);
 }
 
 TEST_F(UncachedWorkloadLifetimeTest, OpOwnedTensorHeldUntilWorkloadFinishes) {
-    run_uncached<OpOwnedTensorFactory>(/*owned_semaphore=*/false);
+    run_uncached<OpOwnedTensorFactory>(OwnedResource::BufferOrTensor);
 }
 
 TEST_F(UncachedWorkloadLifetimeTest, WorkloadDescriptorSemaphoreHeldUntilWorkloadFinishes) {
-    run_uncached<DescriptorSemaphoreFactory>(/*owned_semaphore=*/true);
+    run_uncached<DescriptorSemaphoreFactory>(OwnedResource::Semaphore);
+}
+
+TEST_F(UncachedWorkloadLifetimeTest, WorkloadDescriptorBufferHeldUntilWorkloadFinishes) {
+    run_uncached<DescriptorBufferFactory>(OwnedResource::BufferOrTensor);
 }
 
 // The next cache miss must not free a workload the device may still be running, which in slow dispatch is one no idle
@@ -381,22 +479,22 @@ TEST_F(UncachedWorkloadLifetimeTest, NextMissKeepsRunningWorkloadAndReleasesFini
     const Args args = input();
     const auto launch = [&] {
         (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
-        return g_owned_semaphore_address;
+        return owned_semaphore_address_;
     };
 
-    const tt::tt_metal::DeviceAddr first = launch();
+    const metal::DeviceAddr first = launch();
     // Slow dispatch waits for the first op before it launches the second, so the gate is open by then.
     open(gate);
-    const tt::tt_metal::DeviceAddr second = launch();
+    const metal::DeviceAddr second = launch();
     EXPECT_NE(second, first) << "The second op's factory got the first's GlobalSemaphore while it was still held";
     EXPECT_EQ(num_pending(), 2u);
 
-    tt::tt_metal::distributed::EventSynchronize(mesh_device_->mesh_command_queue().enqueue_record_event_to_host());
-    // The second launch recorded the first op's completion; the third has nothing recorded for the second yet.
+    metal::distributed::EventSynchronize(mesh_device_->mesh_command_queue().enqueue_record_event_to_host());
+    // The second launch recorded the first op's completion; the third releases the first and holds the third.
     (void)launch();
     EXPECT_EQ(num_pending(), 2u) << "The third launch should release the first op, which has finished";
 
-    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
     EXPECT_EQ(num_pending(), 0u);
 }
 
@@ -407,33 +505,69 @@ TEST_F(UncachedWorkloadLifetimeTest, HeldWorkloadDoesNotBlockOtherSubDevice) {
         GTEST_SKIP() << "Sub-device managers need fast dispatch";
     }
     mesh_device_->disable_and_clear_program_cache();
-    const auto manager = mesh_device_->create_sub_device_manager(
-        {tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
-         tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOpenerCore))})},
-        3200);
-    mesh_device_->load_sub_device_manager(manager);
-    {
-        const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
-        const Args args = input();
-        g_owned_semaphore_address = 0;
+    const std::array sub_devices = {
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOpenerCore))})};
+    ScopedSubDeviceManager manager(mesh_device_.get(), sub_devices, kSubDeviceLocalL1Size);
 
-        (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
-        EXPECT_EQ(num_pending(), 1u);
-        // The opener's kernel binary upload is a buffer write, which waits for every sub-device of the stall group, so
-        // the gated op must be out of it.
-        mesh_device_->set_sub_device_stall_group({{tt::tt_metal::SubDeviceId{1}}});
-        (void)ttnn::device_operation::launch<GatedOp<GateOpenerFactory>>(Attrs{.global_semaphores = {gate}}, args);
-        // Hangs if holding the gated op stalls the opener's dispatch.
-        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
-        EXPECT_EQ(num_pending(), 1u) << "A finish of the opener's sub-device should not release the gated op";
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    const Args args = input();
+    owned_semaphore_address_ = 0;
 
-        mesh_device_->reset_sub_device_stall_group();
-        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
-        EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
-        EXPECT_EQ(num_pending(), 0u);
+    (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    EXPECT_EQ(num_pending(), 1u);
+    // The opener's kernel binary upload is a buffer write, which waits for every sub-device of the stall group, so
+    // the gated op must be out of it.
+    mesh_device_->set_sub_device_stall_group({{metal::SubDeviceId{1}}});
+    (void)ttnn::device_operation::launch<GatedOp<GateOpenerFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    // Hangs if holding the gated op stalls the opener's dispatch.
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(num_pending(), 1u) << "A finish of the opener's sub-device should not release the gated op";
+
+    mesh_device_->reset_sub_device_stall_group();
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(values_at(owned_semaphore_address_), all(1));
+    EXPECT_EQ(num_pending(), 0u);
+}
+
+// Enqueuing an already-committed workload on the same sub-device as a gated uncached workload must not inject a
+// CQ-wide completion-event prefetch stall that blocks a signaler enqueued on another sub-device.
+TEST_F(UncachedWorkloadLifetimeTest, CommittedWorkloadBetweenGatedOpAndSignalerDoesNotDeadlock) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        GTEST_SKIP() << "Sub-device managers need fast dispatch";
     }
-    mesh_device_->clear_loaded_sub_device_manager();
-    mesh_device_->remove_sub_device_manager(manager);
+    const std::array sub_devices = {
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOpenerCore))})};
+    ScopedSubDeviceManager manager(mesh_device_.get(), sub_devices, kSubDeviceLocalL1Size);
+
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    const Args args = input();
+
+    // Populate the program cache with NoopFactory so its binaries are Committed on SD0.
+    mesh_device_->enable_program_cache();
+    (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
+
+    // Disable caching (keeping NoopFactory in the cache) and launch a gated uncached op on SD0.
+    mesh_device_->get_program_cache().disable();
+    owned_semaphore_address_ = 0;
+    (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    EXPECT_EQ(num_pending(), 1u);
+
+    // Re-enable caching and hit NoopFactory on SD0 (ProgramBinaryStatus::Committed). Because completion stamping only
+    // runs for InFlight binaries, this must not emit a CQ-wide prefetch stall ahead of the SD1 signaler below.
+    mesh_device_->enable_program_cache();
+    (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
+
+    mesh_device_->set_sub_device_stall_group({{metal::SubDeviceId{1}}});
+    (void)ttnn::device_operation::launch<GatedOp<GateOpenerFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
+
+    mesh_device_->reset_sub_device_stall_group();
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(values_at(owned_semaphore_address_), all(1));
+    EXPECT_EQ(num_pending(), 0u);
 }
 
 // Quiescing releases the held workloads, including the last one, whose completion has not been recorded yet, but only
@@ -446,7 +580,7 @@ TEST_F(UncachedWorkloadLifetimeTest, QuiesceWaitsForHeldWorkloadsThenReleasesThe
     const size_t held = l1_allocated();
 
     auto quiesced = std::async(std::launch::async, [&] { mesh_device_->quiesce_devices(); });
-    EXPECT_EQ(quiesced.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout)
+    EXPECT_EQ(quiesced.wait_for(kBlockCheckTimeout), std::future_status::timeout)
         << "Quiesce should wait for the op held at the gate";
     EXPECT_EQ(l1_allocated(), held) << "The factory's allocation should be held while the op waits at the gate";
     open(gate);
@@ -465,8 +599,8 @@ TEST_F(UncachedWorkloadLifetimeTest, FinishFromAnotherThreadReleasesHeldWorkload
     const size_t held = l1_allocated();
 
     auto finished =
-        std::async(std::launch::async, [&] { tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue()); });
-    EXPECT_EQ(finished.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout)
+        std::async(std::launch::async, [&] { metal::distributed::Finish(mesh_device_->mesh_command_queue()); });
+    EXPECT_EQ(finished.wait_for(kBlockCheckTimeout), std::future_status::timeout)
         << "Finish should wait for the op held at the gate";
     EXPECT_EQ(l1_allocated(), held) << "The factory's allocation should be held while the op waits at the gate";
     open(gate);
@@ -481,57 +615,130 @@ TEST_F(UncachedWorkloadLifetimeTest, CachedWorkloadIsNotHeld) {
     const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
     open(gate);
     (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, input());
-    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
     EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 1u);
-    EXPECT_EQ(num_pending(), 0u);
-    EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
+    EXPECT_EQ(num_pending(), 0u) << "A cached workload must not also be held on the command queue";
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(values_at(owned_semaphore_address_), all(1));
 }
 
-// A workload is held for the command queue it was enqueued to: a miss and a finish on another queue must not release
-// it while it still runs. Each queue runs on its own sub-device, as a sub-device belongs to one queue at a time.
+// Compile-only prepare() does not enqueue work onto the command queue, so it must not park an unexecuted workload.
+TEST_F(UncachedWorkloadLifetimeTest, PrepareWithProgramCacheDisabledDoesNotHoldWorkload) {
+    mesh_device_->disable_and_clear_program_cache();
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    const Args args = input();
+    const size_t baseline_l1 = l1_allocated();
+
+    ttnn::device_operation::prepare<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    EXPECT_EQ(num_pending(), 0u) << "prepare() must not hold a never-dispatched workload";
+    EXPECT_EQ(l1_allocated(), baseline_l1) << "prepare() factory allocations should be freed on return";
+}
+
+// Switching sub-device managers without a preceding Finish must wait for held workloads and free their L1 allocations
+// before allocator validation runs.
+TEST_F(UncachedWorkloadLifetimeTest, SubDeviceManagerSwitchDrainsAndFreesHeldWorkloads) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        GTEST_SKIP() << "Sub-device managers need fast dispatch";
+    }
+    mesh_device_->disable_and_clear_program_cache();
+    const std::array sub_devices = {
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOpenerCore))})};
+    ScopedSubDeviceManager manager(mesh_device_.get(), sub_devices, kSubDeviceLocalL1Size);
+
+    {
+        const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+        const Args args = input();
+        (void)ttnn::device_operation::launch<GatedOp<OpOwnedTensorFactory>>(Attrs{.global_semaphores = {gate}}, args);
+        EXPECT_EQ(num_pending(), 1u);
+        open(gate);
+    }
+    // No explicit Finish(): clear_loaded_sub_device_manager() must wait and free the held op-owned L1 tensor first.
+    mesh_device_->clear_loaded_sub_device_manager();
+    EXPECT_EQ(num_pending(), 0u);
+}
+
+// A workload is held for the command queue it was enqueued to: a miss, competing allocation, and finish on another
+// queue must not release or clobber it while it still runs.
 TEST_F(UncachedWorkloadLifetimeMultiCQTest, FinishOfOtherQueueKeepsHeldWorkload) {
     if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
         GTEST_SKIP() << "Sub-device managers need fast dispatch";
     }
     mesh_device_->disable_and_clear_program_cache();
-    const auto manager = mesh_device_->create_sub_device_manager(
-        {tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
-         tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOpenerCore))})},
-        3200);
-    mesh_device_->load_sub_device_manager(manager);
-    {
-        const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
-        // What the op on the second queue opens instead of the gate.
-        const GlobalSemaphore other_gate = make_semaphore(mesh_device_.get());
-        const Args args = input();
-        g_owned_semaphore_address = 0;
+    const std::array sub_devices = {
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOpenerCore))})};
+    ScopedSubDeviceManager manager(mesh_device_.get(), sub_devices, kSubDeviceLocalL1Size);
 
-        (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
-        EXPECT_EQ(num_pending(0), 1u);
-        const size_t held = l1_allocated();
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    // What the op on the second queue opens instead of the gate.
+    const GlobalSemaphore other_gate = make_semaphore(mesh_device_.get());
+    const Args args = input();
+    owned_semaphore_address_ = 0;
 
-        // The second op's kernel binary upload is a buffer write, which waits for every sub-device of the stall group,
-        // so the gated op must be out of it.
-        mesh_device_->set_sub_device_stall_group({{tt::tt_metal::SubDeviceId{1}}});
-        ttnn::with_command_queue_id(ttnn::QueueId(1), [&] {
-            (void)ttnn::device_operation::launch<GatedOp<GateOpenerFactory>>(
-                Attrs{.global_semaphores = {other_gate}}, args);
-        });
-        EXPECT_EQ(num_pending(1), 1u);
-        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(1));
-        EXPECT_EQ(num_pending(1), 0u);
-        EXPECT_EQ(num_pending(0), 1u) << "A miss and a finish on the second queue should not release the gated op";
-        EXPECT_EQ(l1_allocated(), held) << "The gated op's factory allocation should still be held";
+    (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    const metal::DeviceAddr cq0_owned_addr = owned_semaphore_address_;
+    EXPECT_EQ(num_pending(0), 1u);
+    const size_t held = l1_allocated();
 
-        mesh_device_->reset_sub_device_stall_group();
-        open(gate);
-        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
-        EXPECT_EQ(values_at(g_owned_semaphore_address), all(1));
-        EXPECT_EQ(num_pending(0), 0u);
-        EXPECT_LT(l1_allocated(), held);
+    // The second op's kernel binary upload is a buffer write, which waits for every sub-device of the stall group,
+    // so the gated op must be out of it.
+    mesh_device_->set_sub_device_stall_group({{metal::SubDeviceId{1}}});
+    // Competing L1 allocation while CQ0 is gated must not alias CQ0's held semaphore address.
+    const GlobalSemaphore competing = make_semaphore(mesh_device_.get());
+    EXPECT_NE(competing.address(), cq0_owned_addr);
+    ttnn::with_command_queue_id(ttnn::QueueId(1), [&] {
+        (void)ttnn::device_operation::launch<GatedOp<GateOpenerFactory>>(
+            Attrs{.global_semaphores = {other_gate}}, args);
+    });
+    EXPECT_EQ(num_pending(1), 1u);
+    metal::distributed::Finish(mesh_device_->mesh_command_queue(1));
+    EXPECT_EQ(num_pending(1), 0u);
+    EXPECT_EQ(num_pending(0), 1u) << "A miss and a finish on the second queue should not release the gated op";
+    EXPECT_GE(l1_allocated(), held) << "The gated op's factory allocation should still be held";
+
+    mesh_device_->reset_sub_device_stall_group();
+    open(gate);
+    metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
+    EXPECT_EQ(values_at(cq0_owned_addr), all(1));
+    EXPECT_EQ(num_pending(0), 0u);
+}
+
+// Recording an internal held-completion event before a second uncached launch on CQ0 must not set CQOwnerState's
+// ownership_event_id_ to that pre-workload event and let CQ1 steal SD0 via a later unrelated event on SD1.
+TEST_F(UncachedWorkloadLifetimeMultiCQTest, ConsecutiveUncachedLaunchesPreserveSubDeviceCQOwnership) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        GTEST_SKIP() << "Sub-device managers need fast dispatch";
     }
-    mesh_device_->clear_loaded_sub_device_manager();
-    mesh_device_->remove_sub_device_manager(manager);
+    mesh_device_->disable_and_clear_program_cache();
+    const std::array sub_devices = {
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kCore))}),
+        metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOpenerCore))})};
+    ScopedSubDeviceManager manager(mesh_device_.get(), sub_devices, kSubDeviceLocalL1Size);
+
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    const Args args = input();
+    owned_semaphore_address_ = 0;
+
+    // Two consecutive uncached launches on CQ0/SD0: the second stamps a completion event for the first before
+    // dispatching the gated op.
+    (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
+    (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    const metal::DeviceAddr cq0_owned_addr = owned_semaphore_address_;
+
+    // Record an unrelated event on SD1 on CQ0 and wait on it from CQ1. CQ0 must still own SD0 while the gated op runs.
+    const auto sd1_event = mesh_device_->mesh_command_queue(0).enqueue_record_event({{metal::SubDeviceId{1}}});
+    mesh_device_->mesh_command_queue(1).enqueue_wait_for_event(sd1_event);
+
+    mesh_device_->set_sub_device_stall_group({{metal::SubDeviceId{1}}});
+    EXPECT_ANY_THROW(ttnn::with_command_queue_id(ttnn::QueueId(1), [&] {
+        (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
+    })) << "CQ1 must not take ownership of SD0 while CQ0's gated workload is still running";
+
+    mesh_device_->reset_sub_device_stall_group();
+    open(gate);
+    metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
+    EXPECT_EQ(values_at(cq0_owned_addr), all(1));
+    EXPECT_EQ(num_pending(0), 0u);
 }
 
 }  // namespace uncached_workload_lifetime_test

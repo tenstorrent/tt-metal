@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -32,30 +33,37 @@ IDevice* get_device(const distributed::MeshDevice& mesh_device, const distribute
 // Returns the IDevice with physical id `physical_device_id`. Throws if it is not in the mesh or is remote.
 IDevice* get_device(const distributed::MeshDevice& mesh_device, ChipId physical_device_id);
 
-// Holds `owner`, which owns `workload`, just enqueued to `mesh_cq` but not in the program cache (for example because
-// the cache is disabled), until the device has finished `workload`: the host must keep everything its program factory
-// allocated for it (GlobalSemaphores, buffers, op-owned tensors, kernel binaries) until then. Only a workload that was
-// enqueued may be held: one that was only prepared, or recorded into a command list, never finishes on `mesh_cq`.
+// Holds `owner`, which owns `workload`, just enqueued to `mesh_cq` with dispatch sequence `dispatch_seq` (from
+// on_workload_dispatched) but not in the program cache (for example because the cache is disabled), until the device
+// has finished `workload`: the host must keep everything its program factory allocated for it (GlobalSemaphores,
+// buffers, op-owned tensors, kernel binaries) until then. Only a workload that was actually enqueued may be held: one
+// that was only prepared, or recorded into a command list, never finishes on `mesh_cq`.
 //
-// Its completion is recorded on `mesh_cq` right before `mesh_cq` next enqueues a workload on the same sub-device, whose
-// go signal already waits for it, so holding never delays work on other sub-devices. It is then released by the first
-// release_completed_workloads for `mesh_cq` after it has finished. A finish() of `mesh_cq` that covers its sub-device
-// releases it too, as do a sub-device manager switch and a quiesce, which wait for it first. On a mesh that spans
-// several hosts, which allocate in lockstep, every host must free it at the same point: there finish(), the
-// sub-device manager switch and the quiesce release it after a cross-host barrier, and release_completed_workloads
-// releases it only once a bounded number are held and its completion has passed on every host.
+// Completion tracking: on fast dispatch, a host-notify completion event on the workload's sub-device is recorded right
+// before `mesh_cq` next enqueues an InFlight workload on that sub-device (whose binary upload already syncs on all
+// prior workers of that sub-device, so committed workloads do not add a dispatcher stall). On slow dispatch,
+// completion is tracked from observed core idleness rather than EventQuery. Completed owners are detached on
+// subsequent dispatches via on_workload_dispatched() and destroyed after releasing the API lock. A finish() of
+// `mesh_cq` covering the sub-device releases them too, as do a sub-device manager switch and a quiesce, which wait
+// first. On a mesh that spans hosts (which allocate in lockstep), finish() and lifecycle drains release after a
+// cross-host barrier, and on_workload_dispatched() periodically runs a single-uint64 all_reduce(MIN) watermark
+// collective (polling cadence, not a hard cap) so all hosts release completed workloads in lockstep.
 void hold_until_complete(
     distributed::MeshDevice& mesh_device,
     distributed::MeshCommandQueue& mesh_cq,
     distributed::MeshWorkload& workload,
+    std::uint64_t dispatch_seq,
     program_cache::detail::CachedProgramFactory&& owner);
 
-// Releases the workloads held for `mesh_cq` whose recorded completion has passed. Does not wait for the device. On a
-// mesh that spans several hosts, releases nothing until a bounded number are held, then only those whose completion
-// has passed on every host, which the hosts agree on with a collective, so every host must call it at the same point.
-void release_completed_workloads(distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq);
+// Called immediately after a TTNN workload is actually enqueued to `mesh_cq` (cache hit or miss; never for prepare(),
+// command-list recording, or NO_DISPATCH graph capture). Returns the queue's monotonic dispatch sequence for this
+// submission and reclaims completed held workloads without waiting for the device. On a mesh that spans hosts,
+// periodically coordinates a completion watermark across active ranks via a collective, so active ranks must invoke
+// dispatches collectively.
+std::uint64_t on_workload_dispatched(distributed::MeshDevice& mesh_device, distributed::MeshCommandQueue& mesh_cq);
 
 // The number of workloads held for `mesh_cq`.
-std::size_t num_held_workloads(distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq);
+std::size_t num_held_workloads(
+    const distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq);
 
 }  // namespace tt::tt_metal::internal

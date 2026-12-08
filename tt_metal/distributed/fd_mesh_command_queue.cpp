@@ -409,6 +409,7 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
 void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
     ZoneScopedN("EnqueueProgram");
     host_capture::note_fast_dispatch(mesh_device_->impl().metal_env().get_rtoptions());
+    ReleasedWorkloads released;
     auto lock = lock_api_function_();
     in_use_ = true;
     // The active sub-device manager id doubles as the key for per-program cached command sequences.
@@ -422,7 +423,6 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
         auto& sub_device = sub_device_cq_owner[*sub_device_id];
         sub_device.take_ownership(sub_device_id, this->id_);
-        this->record_held_completions_nolock(sub_device_id);
     }
 
     TT_FATAL(
@@ -487,6 +487,17 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                         mesh_workload.impl().get_dispatch_cmds_for_program(program, active_sub_device_manager_id))});
             }
         }
+    }
+
+    const tt::TargetDevice target = this->get_target_device_type();
+    if (target == tt::TargetDevice::Mock) {
+        // Mock devices run nothing and do not run the completion-queue reader thread; release without recording events.
+        this->take_held_workloads_nolock(released);
+    } else if (target != tt::TargetDevice::Emule && program_binary_status == ProgramBinaryStatus::InFlight) {
+        // Recorded after validation and before advancing expected_num_workers_completed_: InFlight binaries already
+        // sync on all prior workers of this sub-device in reserve_space_in_kernel_config_buffer, so committed workloads
+        // do not stall other sub-devices.
+        this->record_held_completions_nolock(sub_device_id);
     }
 
     program_dispatch::ProgramDispatchMetadata dispatch_metadata;
@@ -894,6 +905,7 @@ void FDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> sub_device_
 
 void FDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> sub_device_ids) {
     ZoneScopedN("FDMeshCommandQueue::finish");
+    ReleasedWorkloads released;
     auto lock = lock_api_function_();
     this->finish_nolock(sub_device_ids);
 
@@ -905,17 +917,10 @@ void FDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> sub_device_ids) {
     // Barrier across all active hosts of the mesh
     active_distributed_context_->barrier();
 
-    this->release_held_workloads_nolock(buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids));
+    this->release_held_workloads_nolock(released, buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids));
 }
 
-void FDMeshCommandQueue::wait_for_held_workloads_nolock() {
-    this->finish_nolock(mesh_device_->get_sub_device_ids());
-    if (spans_hosts()) {
-        active_distributed_context_->barrier();
-    }
-}
-
-bool FDMeshCommandQueue::spans_hosts() const { return *active_distributed_context_->size() > 1; }
+void FDMeshCommandQueue::wait_for_held_workloads_nolock() { this->finish_nolock(mesh_device_->get_sub_device_ids()); }
 
 const distributed::multihost::DistributedContext* FDMeshCommandQueue::distributed_context() const {
     return active_distributed_context_.get();
@@ -1145,11 +1150,18 @@ MeshEvent FDMeshCommandQueue::enqueue_record_event_to_host_nolock(
     return this->record_event_to_host_nolock(sub_device_ids, device_range, nullptr);
 }
 
+MeshEvent FDMeshCommandQueue::enqueue_held_completion_event_nolock(SubDeviceId sub_device_id) {
+    const std::array sub_device_ids{sub_device_id};
+    return this->record_event_to_host_nolock(
+        sub_device_ids, std::nullopt, nullptr, ThreadPool::AfterFanOut::Spin, /*update_cq_ownership=*/false);
+}
+
 MeshEvent FDMeshCommandQueue::record_event_to_host_nolock(
     ttsl::Span<const SubDeviceId> sub_device_ids,
     const std::optional<MeshCoordinateRange>& device_range,
     std::function<void(std::chrono::steady_clock::time_point)> on_complete,
-    ThreadPool::AfterFanOut after) {
+    ThreadPool::AfterFanOut after,
+    bool update_cq_ownership) {
     auto event = this->enqueue_record_event_helper(sub_device_ids, /*notify_host=*/true, device_range, after);
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
         std::in_place_type<MeshReadEventDescriptor>,
@@ -1157,10 +1169,12 @@ MeshEvent FDMeshCommandQueue::record_event_to_host_nolock(
         event.impl().device_range(),
         std::move(on_complete)));
     this->increment_num_entries_in_completion_queue();
-    auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
-    for (const auto& sub_device_id : buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids)) {
-        auto& sub_device_entry = sub_device_cq_owner[*sub_device_id];
-        sub_device_entry.recorded_event(event.impl().id(), event.impl().mesh_cq_id());
+    if (update_cq_ownership) {
+        auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
+        for (const auto& sub_device_id : buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids)) {
+            auto& sub_device_entry = sub_device_cq_owner[*sub_device_id];
+            sub_device_entry.recorded_event(event.impl().id(), event.impl().mesh_cq_id());
+        }
     }
     return event;
 }

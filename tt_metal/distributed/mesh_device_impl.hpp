@@ -84,6 +84,7 @@ class MeshDeviceView;
 struct MeshTraceBuffer;
 class MeshCommandQueueBase;
 class MeshDevice;
+class ReleasedWorkloads;
 class RealtimeProfilerManager;
 class TensorPrefetcherManager;
 
@@ -204,9 +205,10 @@ private:
     // The workloads the command queues still held when this mesh closed. Like the program cache's entries, they
     // outlive close_impl() and are destroyed with this object.
     std::vector<program_cache::detail::CachedProgramFactory> closed_held_workloads_;
-    // Before a sub-device manager switch or a quiesce, with the API lock held: waits for the workloads every command
-    // queue holds (MeshCommandQueueBase::hold_until_complete) and releases them.
-    void drain_held_workloads_nolock();
+    // Before a sub-device manager switch or a quiesce, with the API lock held: waits locally on queues that hold
+    // workloads, runs a cross-host barrier on active ranks if the mesh spans hosts, and detaches held workloads into
+    // `released` (to be destroyed after releasing the API lock).
+    void drain_held_workloads_nolock(ReleasedWorkloads& released);
 
     // Owns the real-time profiler subsystem (per-device sockets, receiver thread, Tracy
     // handler). Constructed by init_realtime_profiler_socket() and torn down in close_impl()

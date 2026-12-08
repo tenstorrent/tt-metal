@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <utility>
 
+#include <tt_stl/assert.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include "tt_metal/distributed/mesh_command_queue_base.hpp"
@@ -19,6 +20,7 @@ namespace {
 
 distributed::MeshCommandQueueBase& queue_base(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq) {
+    TT_FATAL(mesh_cq.device() == &mesh_device, "MeshCommandQueue belongs to a different MeshDevice");
     return mesh_device.impl().mesh_command_queue_base(static_cast<uint8_t>(mesh_cq.id()));
 }
 
@@ -36,6 +38,7 @@ void hold_until_complete(
     distributed::MeshDevice& mesh_device,
     distributed::MeshCommandQueue& mesh_cq,
     distributed::MeshWorkload& workload,
+    std::uint64_t dispatch_seq,
     program_cache::detail::CachedProgramFactory&& owner) {
     // Read before `owner`, which owns `workload`, is moved. A remote-only mesh has no sub-device manager, and a
     // workload with no programs runs on no sub-device.
@@ -46,14 +49,15 @@ void hold_until_complete(
             sub_device_id = *sub_device_ids.begin();
         }
     }
-    queue_base(mesh_device, mesh_cq).hold_until_complete(sub_device_id, std::move(owner));
+    queue_base(mesh_device, mesh_cq).hold_until_complete(sub_device_id, dispatch_seq, std::move(owner));
 }
 
-void release_completed_workloads(distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq) {
-    queue_base(mesh_device, mesh_cq).release_completed_workloads();
+std::uint64_t on_workload_dispatched(distributed::MeshDevice& mesh_device, distributed::MeshCommandQueue& mesh_cq) {
+    return queue_base(mesh_device, mesh_cq).on_workload_dispatched();
 }
 
-std::size_t num_held_workloads(distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq) {
+std::size_t num_held_workloads(
+    const distributed::MeshDevice& mesh_device, const distributed::MeshCommandQueue& mesh_cq) {
     return queue_base(mesh_device, mesh_cq).num_held_workloads();
 }
 
