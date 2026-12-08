@@ -53,6 +53,9 @@ class _TailDecode(TTMoEDecode):
 
         cfg = self.config
         rcl = getattr(self.expert_state, "rc_layer", None)  # DSV41_MOE_RC (tt/moe_rc.py): in-column replicas installed
+        if rcl is not None and os.environ.get("DSV41_MOE_RC_ACTIVE", "1") == "0":
+            # call time: the stock dispatch and no choice op over the installed 12 + R slots (A/B arms without the replicas)
+            rcl = None
         if not self.tail_ok():
             if rcl is not None:
                 raise RuntimeError("DSV41_MOE_RC needs the fused tail path (T < 32, DSV41_MOE_TAIL != 0)")
