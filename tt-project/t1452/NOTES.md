@@ -161,3 +161,28 @@
   ready` (submit line: `ttp lock yyz2-d35u08 -- timeout -k 10 720 bash tt-project/t1452/run1452.sh clip TAG 570`
   after `bash tt-project/t1452/gate1452.sh`), `ttp obligation receipt o569`. Chain rc 7/93: start it again for c2
   (same line, the jit cache is warmer). Chain rc 6: read $T/jobs/c1/run.log on the box (first error line).
+
+## Run 5367 (16:58-17:15 PST 12-07): the smoke row, the ready row, the lane as it stands
+- Smoke (posted as `ROWS lane beanfield smoke`): chain job c1 ended rc 0 (pytest 1 passed, 340 s); `final1452.sh` rc 0.
+  /home/smarton/fasth3/data/t1452/final.out: every record field the same as the blx04 twin (task 1422's
+  srv-ex4fl-10-f4-eu-s44: noise sha256, latent sha256 aaceb484c11d1c71, crc32 ae80a7e9, 243 frames, 4 forwards, euler,
+  sigmas 1.0, 0.97297, 0.92308, 0.8, 0.0); the whole frame file is identical (sha256 01dc79d6e15911a1), PSNR(Y) 99.0 dB
+  (the script's value for equal frames) at frames 0, 8, 24, 120, 240; pair.jpg (frame 24, fur and sign crops) looked at.
+  The box's render seconds are in final.out as box-only: not a result beside blx04 rows.
+- Box after the job (17:00 PST): holders none, 33 chip entries, none open, no process of ours; nothing reset or changed.
+- Ready (posted as `ROWS lane beanfield ready`, 3 parts, texts in tt-project/state/runs/5367/ready/p1..p3.txt):
+  - job line: `bash tt-project/t1452/start1452.sh clip TAG 570 [PLAN]` (gates, read-only holders look, start notes to
+    Quad and tt-buddy, then detached `ttp lock yyz2-d35u08 -- timeout -k 10 720 bash tt-project/t1452/run1452.sh clip
+    TAG 570 [PLAN]`). start1452.sh now goes through run1452.sh (the job survives a bridge drop) and takes a PLAN;
+    its guards were tested (bad tag rc 2, budget 571 rc 2), its new last line was not run end to end as one command:
+    the lock + run1452.sh line itself is what the chain ran for job c1, and run1452.sh with a PLAN was run in the
+    read-only holders mode (rc 0).
+  - back to blx04: `ttp lock --shared yyz2-d35u08 -- bash tt-project/t1452/fetch1452.sh PLAN [OUT_DIR]` (new; tested
+    on the smoke clip at 17:06 PST: 88 s, the npz and the record equal to box.npz and box.json).
+  - limits as in the note; Quad's own run on the box is due 17:42 PST 12-07 (the gate decides each start).
+- Quad and tt-buddy told (queued notes f8ecf8bac60a3807, 5530a8bc3f8b21dd): the lane is used by FastH3's device tasks,
+  claim and folder kept until 2026-12-10, released sooner if they ask.
+- Left for whoever ends the lane: at the ledger end (#7948, #8000: 2026-12-10) or when the device tasks are done,
+  `ssh yyz2-d35u08 rm -rf /mnt/raid/smarton/fasth3-dev1452` after looking at it, `ttp machines change close` both,
+  and tt-buddy's `box-claim yyz2-d35u08 FastH3 --release`.
+- Not staged: HyperFlow Flash (the 13:00 PST change put ErosMax v1t on the lane), other cases' pictures, other shapes.
