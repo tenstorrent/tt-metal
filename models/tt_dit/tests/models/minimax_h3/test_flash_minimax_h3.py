@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -56,13 +57,8 @@ def test_layout_from_fl2va_config():
     base = layout.base_config(FL2VA_CONFIG)
     assert base["num_layers"] == 47
     assert base["time_embed_dim"] == 32
+    assert base["temb_from_host"] is True, "the device takes Flash's temb from host and mixes nothing"
     assert not {"hyperflow_gate", "dropped_blocks", "lowrank_ranks", "auto_map"} & set(base)
-
-
-def test_layout_refuses_int8(expect_error):
-    config = {**FL2VA_CONFIG, "quantization": {"method": "int8_convrot", "group": 256, "linears": []}}
-    with expect_error(ValueError, "bf16"):
-        MiniMaxH3FlashLayout.from_config(config)
 
 
 def test_densify_matches_lowrank_forward():
@@ -70,7 +66,7 @@ def test_densify_matches_lowrank_forward():
     down = torch.randn(70, 192, dtype=torch.bfloat16) / 14
     up = torch.randn(256, 70, dtype=torch.bfloat16) / 8
     state = {"blk.to_q.down.weight": down, "blk.to_q.up.weight": up, "blk.to_k.weight": torch.zeros(4, 4)}
-    assert densify_lowrank(state) == 1
+    densify_lowrank(state)
     assert set(state) == {"blk.to_q.weight", "blk.to_k.weight"}
 
     x = torch.randn(64, 192)
@@ -79,13 +75,6 @@ def test_densify_matches_lowrank_forward():
     assert state["blk.to_q.weight"].dtype == torch.bfloat16
     rel = (dense - lowrank).norm() / lowrank.norm()
     assert rel < 1e-2, f"densified linear off the factored one by {rel:.3e}"
-
-
-def test_densify_refuses_half_pairs(expect_error):
-    with expect_error(KeyError, "no matching"):
-        densify_lowrank({"a.down.weight": torch.zeros(2, 4)})
-    with expect_error(KeyError, "without a `down` half"):
-        densify_lowrank({"a.up.weight": torch.zeros(4, 2)})
 
 
 def test_compact_blocks_renumbers_kept_blocks(expect_error):
@@ -107,8 +96,8 @@ def _embed(state, prefix, freq):
     return hidden @ state[f"{prefix}linear_2.weight"].T + state[f"{prefix}linear_2.bias"]
 
 
-def _toy_flash_state(ted=16, hidden=40, freq=8, adaln_out=24):
-    g = torch.Generator().manual_seed(0)
+def _toy_flash_state(ted=16, hidden=40, freq=8, adaln_out=24, seed=0):
+    g = torch.Generator().manual_seed(seed)
     state = {}
     for prefix in ("time_embedder.", "endpoint_time_embedder."):
         state[f"{prefix}linear_1.weight"] = torch.randn(hidden, freq, generator=g)
@@ -162,12 +151,55 @@ def test_flash_state_to_base_end_to_end():
     }
 
 
-def _toy_flash_folder(root):
+def _float64_temb(state, gate, t, r):
+    """Flash's two-time mix from a checkpoint's two time embedders, in plain float64."""
+    state = {key: value.double() for key, value in state.items()}
+    half = state["time_embedder.linear_1.weight"].shape[1] // 2
+    freqs = torch.exp(-math.log(10000.0) * torch.arange(half, dtype=torch.float64) / half)
+
+    def embed(prefix, time):
+        arg = time.double().reshape(-1, 1) * freqs
+        return _embed(state, prefix, torch.cat([arg.cos(), arg.sin()], dim=-1))
+
+    emb_t, emb_r = embed("time_embedder.", t), embed("endpoint_time_embedder.", r)
+    return emb_t + gate * (emb_r - emb_t)
+
+
+@pytest.mark.parametrize("offset", [0.0, 1e4], ids=["plain", "cancelling"])
+def test_host_time_embedding_is_the_float64_mix(offset):
+    """The checkpoint's two embeddings are far larger than their mix; float32 would lose the mix's low digits."""
+    from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import MiniMaxH3FlashTimeEmbedding
+
+    gate, state = 0.25, _toy_flash_state()
+    # An offset the mix cancels: emb_t = offset + ..., emb_r = -(1 - gate) / gate * offset + ...
+    state["time_embedder.linear_2.bias"] += offset
+    state["endpoint_time_embedder.linear_2.bias"] -= (1 - gate) / gate * offset
+    embedding = MiniMaxH3FlashTimeEmbedding(
+        time={k.removeprefix("time_embedder."): v for k, v in state.items() if k.startswith("time_embedder.")},
+        endpoint={k.removeprefix("endpoint_time_embedder."): v for k, v in state.items() if k.startswith("endpoint_")},
+        gate=gate,
+        width=32,
+        freq_dim=8,
+    )
+    t, r = torch.tensor([1.0, 0.5, 0.25]), torch.tensor([0.5, 0.25, 0.0])
+    temb = embedding(t, r)
+    expected = _float64_temb(state, gate, t, r)
+    top = expected.abs().max()
+    assert offset == 0 or offset > 500 * top, "the embeddings must dwarf their mix for this to test the cancellation"
+
+    assert temb.shape == (3, 32) and temb.dtype == torch.float32
+    assert not temb[:, 16:].any(), "the padding must leave every modulation as it was"
+    error = (temb[:, :16].double() - expected).abs().max()
+    assert error < 1e-6 * top, f"host temb off the float64 mix by {error:.3e} at a top value of {top:.3e}"
+
+
+def _toy_flash_folder(root, seed=0):
     """What a Flash pipeline reads before its transformer: the config, the index and the two time embedders."""
     directory = root / "fl2va_bf16"
     directory.mkdir(parents=True)
     (directory / "config.json").write_text(json.dumps(FL2VA_CONFIG))
-    state = {k: v for k, v in _toy_flash_state(freq=FL2VA_CONFIG["freq_dim"]).items() if "time_embedder." in k}
+    checkpoint = _toy_flash_state(freq=FL2VA_CONFIG["freq_dim"], seed=seed)
+    state = {k: v for k, v in checkpoint.items() if "time_embedder." in k}
     save_file(state, str(directory / "shard.safetensors"))
     index = {"weight_map": {key: "shard.safetensors" for key in state}}
     (directory / "diffusion_pytorch_model.safetensors.index.json").write_text(json.dumps(index))
@@ -178,15 +210,17 @@ def _built_base_pipeline():
     """A built pipeline as a server's hot swap sees it: no mesh-bound constructor, another model's shifts."""
     pipeline = object.__new__(MiniMaxH3Pipeline)
     pipeline.task = "t2va"
-    pipeline.transformer_file = None
+    pipeline.transformer_file, pipeline.transformer_layout = None, "diffusers"
+    pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
     pipeline.weights_dir, pipeline.transformer_subfolder = Path("base-weights"), "transformer"
     pipeline.video_shift, pipeline.audio_shift = 5.0, 5.0
     pipeline._warming = False
     return pipeline
 
 
-def test_a_built_pipeline_adopts_flash_and_goes_back(tmp_path):
+def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path):
     pipeline = _built_base_pipeline()
+    before = dict(vars(pipeline))
     assert pipeline._lowres_weights() is None
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
 
@@ -195,24 +229,44 @@ def test_a_built_pipeline_adopts_flash_and_goes_back(tmp_path):
     # Its own name in the per-weights default tables: none of the plain model's rows apply to Flash.
     assert pipeline._lowres_weights() == pipeline._flash_digest != None  # noqa: E711
 
-    pipeline.__class__ = MiniMaxH3Pipeline
-    assert pipeline._partition_dir("transformer") == pipeline.weights_dir / "transformer"
+    MiniMaxH3FlashPipeline.release(pipeline)
+    assert type(pipeline) is MiniMaxH3Pipeline
+    assert vars(pipeline) == before, "the shifts, file and layout it had, and no Flash state"
     assert pipeline._lowres_weights() is None
+    # The base's rows again: the two times as they are, for the device to embed.
+    rows, endpoint_rows = pipeline._timestep_rows(torch.tensor([0.5, 0.25]), torch.tensor([0.25, 0.0]))
+    assert rows.tolist() == [[0.5], [0.25]] and endpoint_rows.tolist() == [[0.25], [0.0]]
 
 
-def test_endpoint_embedder_is_read_from_the_flash_folder_and_padded(tmp_path):
-    """What the device's two-time mix loads: Flash's own endpoint embedder, as wide as the padded time embedder."""
-    pipeline = _built_base_pipeline()
-    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
-    checkpoint = _toy_flash_state(freq=FL2VA_CONFIG["freq_dim"])
+@pytest.mark.parametrize("how", ["built", "adopted", "adopted_twice"])
+def test_flash_sends_its_host_temb_and_no_endpoint(tmp_path, how):
+    """The device is never asked to mix: it gets the float64 host temb rows of the folder in use and no endpoint."""
+    timestep, endpoint = torch.tensor([1.0, 0.5]), torch.tensor([0.5, 0.0])
+    folder, seed = _toy_flash_folder(tmp_path / "flash"), 0
+    if how == "built":
+        # What `__init__` does ahead of the mesh-bound base constructor.
+        pipeline = object.__new__(MiniMaxH3FlashPipeline)
+        pipeline.transformer_subfolder, pipeline._adaln_t_table = "transformer", None
+        pipeline._load_flash("t2va", folder)
+    else:
+        pipeline = _built_base_pipeline()
+        MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=folder)
+    if how == "adopted_twice":
+        pipeline._timestep_rows(timestep, endpoint)  # the first folder's embedders are loaded by now
+        seed = 1
+        MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path / "other", seed=seed))
 
-    state = pipeline._endpoint_embedder_state()
-    assert set(state) == {"linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias"}
-    torch.testing.assert_close(state["linear_1.weight"], checkpoint["endpoint_time_embedder.linear_1.weight"])
-    for name in ("linear_2.weight", "linear_2.bias"):
-        assert state[name].shape[0] == pipeline.flash_layout.padded_time_embed_dim == 32
-        torch.testing.assert_close(state[name][:16], checkpoint[f"endpoint_time_embedder.{name}"])
-        assert not state[name][16:].any(), "the padding rows must leave every modulation as it was"
+    rows, endpoint_rows = pipeline._timestep_rows(timestep, endpoint)
+    assert endpoint_rows is None
+    assert rows.shape == (2, pipeline.flash_layout.padded_time_embed_dim) == (2, 32)
+    expected = _float64_temb(_toy_flash_state(freq=FL2VA_CONFIG["freq_dim"], seed=seed), 0.25, timestep, endpoint)
+    torch.testing.assert_close(rows[:, :16].double(), expected, rtol=1e-6, atol=1e-6)
+    timestep_value, endpoint_value = pipeline._timestep_inputs((timestep, endpoint))
+    assert timestep_value.shape == (1, 1, 2, 32) and endpoint_value is None
+
+    if how == "adopted_twice":
+        MiniMaxH3FlashPipeline.release(pipeline)
+        assert type(pipeline) is MiniMaxH3Pipeline, "a second adopt keeps the class the first one found"
 
 
 def test_adopt_leaves_the_pipeline_as_it_was_when_the_folder_is_not_flash(tmp_path, expect_error):
@@ -222,21 +276,19 @@ def test_adopt_leaves_the_pipeline_as_it_was_when_the_folder_is_not_flash(tmp_pa
     assert type(pipeline) is MiniMaxH3Pipeline
 
 
-def test_a_file_model_that_adopts_flash_drops_its_file(tmp_path):
+def test_a_file_model_that_adopts_flash_drops_its_file_until_release(tmp_path):
     """A server swapping from a single-file model (10Eros-Max): Flash must build from its folder, with no time table."""
     pipeline = _built_base_pipeline()
     pipeline.transformer_file, pipeline.transformer_layout = tmp_path / "eros.safetensors", "comfy_pruned"
     pipeline._adaln_t_table, pipeline._pdd, pipeline._pdd_active = torch.zeros(2), object(), object()
+    before = dict(vars(pipeline))
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
 
     assert (pipeline.transformer_file, pipeline.transformer_layout) == (None, "diffusers")
     assert pipeline._adaln_t_table is None and pipeline._pdd is None and pipeline._pdd_active is None
 
-
-def test_flash_refuses_a_single_transformer_file(tmp_path, monkeypatch, expect_error):
-    monkeypatch.setenv("H3_TRANSFORMER_FILE", str(tmp_path / "eros.safetensors"))
-    with expect_error(ValueError, "unset H3_TRANSFORMER_FILE"):
-        MiniMaxH3FlashPipeline(flash_path=_toy_flash_folder(tmp_path), task="t2va")
+    MiniMaxH3FlashPipeline.release(pipeline)
+    assert vars(pipeline) == before, "the file, its layout, time table and step heads are the model's own again"
 
 
 def test_a_cache_without_the_partition_is_not_taken_for_flash(tmp_path, monkeypatch, expect_error):

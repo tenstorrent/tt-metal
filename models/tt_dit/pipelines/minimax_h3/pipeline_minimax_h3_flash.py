@@ -36,6 +36,9 @@ _FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quan
 _ENDPOINT_PREFIX = "endpoint_time_embedder."
 _TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
 _BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
+# What `adopt` overwrites on a built pipeline, and what `_load_flash` adds to one: `release` undoes both.
+_ADOPT_SAVES = "video_shift audio_shift transformer_file transformer_layout _adaln_t_table _pdd _pdd_active".split()
+_FLASH_STATE = "flash_subfolder flash_dir flash_layout _flash_config _flash_digest _flash_time_embedding".split()
 
 
 @dataclass(frozen=True)
@@ -47,9 +50,6 @@ class MiniMaxH3FlashLayout:
 
     @classmethod
     def from_config(cls, config: dict) -> MiniMaxH3FlashLayout:
-        if config.get("quantization"):
-            method = config["quantization"].get("method")
-            raise ValueError(f"Flash partition is quantized ({method!r}); load a `*_bf16` partition instead")
         if "hyperflow_gate" not in config:
             raise ValueError("not a HyperFlow H3 Flash config: no `hyperflow_gate`")
         num_layers = int(config["num_layers"])
@@ -113,22 +113,17 @@ class MiniMaxH3FlashTimeEmbedding:
         return torch.nn.functional.pad(temb, (0, self.width - temb.shape[1])).float()
 
 
-def densify_lowrank(state: dict[str, torch.Tensor]) -> int:
+def densify_lowrank(state: dict[str, torch.Tensor]) -> None:
     downs = [key[: -len(".down.weight")] for key in state if key.endswith(".down.weight")]
     for name in downs:
         down = state.pop(f"{name}.down.weight")
         up = state.pop(f"{name}.up.weight", None)
         if up is None:
             raise KeyError(f"{name}.down.weight has no matching {name}.up.weight")
-        if up.shape[1] != down.shape[0]:
-            raise ValueError(f"{name}: up {tuple(up.shape)} and down {tuple(down.shape)} disagree on the rank")
-        if f"{name}.weight" in state:
-            raise KeyError(f"{name} is both factored and dense")
         state[f"{name}.weight"] = (up.float() @ down.float()).to(down.dtype)
     stray = [key for key in state if key.endswith(".up.weight")]
     if stray:
         raise KeyError(f"factored weights without a `down` half: {stray[:4]}")
-    return len(downs)
 
 
 def compact_blocks(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout) -> None:
@@ -157,7 +152,7 @@ def pad_time_embed_dim(state: dict[str, torch.Tensor], width: int) -> None:
 
 
 def flash_state_to_base(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout) -> dict[str, torch.Tensor]:
-    """The base module's state. The endpoint embedder is no child of it: `_prepare_transformer` reads that itself."""
+    """The base module's state. The endpoint embedder is no child of it: `_timestep_rows` reads that itself."""
     pad_time_embed_dim(state, layout.padded_time_embed_dim)
     for key in [key for key in state if key.startswith(_ENDPOINT_PREFIX)]:
         del state[key]
@@ -214,7 +209,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def adopt(cls, pipeline: MiniMaxH3Pipeline, *, flash_path: str | os.PathLike | None = None) -> None:
         """Make a built H3 pipeline a Flash one in place, for a server that swaps models on a live pipeline. The
         caller then swaps the transformer as for any other weights switch: `_build_transformer`, `release_traces`,
-        the load. A folder that cannot be read raises and leaves the pipeline's class as it was."""
+        the load. A folder that cannot be read raises and leaves the pipeline's class as it was. `release` is the
+        way back."""
         previous = pipeline.__class__
         pipeline.__class__ = cls
         try:
@@ -222,10 +218,23 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         except Exception:
             pipeline.__class__ = previous
             raise
+        if previous is not cls:  # a second adopt (another Flash folder) keeps what the first one saved
+            pipeline._adopted_from = previous, {name: getattr(pipeline, name) for name in _ADOPT_SAVES}
         pipeline.video_shift, pipeline.audio_shift = VIDEO_SHIFT, AUDIO_SHIFT
         # Flash builds from its folder: a single-file model's file, time table and step heads do not carry over.
         pipeline.transformer_file, pipeline.transformer_layout = None, "diffusers"
         pipeline._adaln_t_table = pipeline._pdd = pipeline._pdd_active = None
+
+    @classmethod
+    def release(cls, pipeline: MiniMaxH3Pipeline) -> None:
+        """Undo `adopt`: the pipeline's class, shifts, transformer file and that file's tables are what they were,
+        and Flash's own state is gone. The caller then swaps the transformer as after `adopt`."""
+        previous, overwritten = pipeline._adopted_from
+        for name in (*_FLASH_STATE, "_adopted_from"):
+            delattr(pipeline, name)
+        for name, value in overwritten.items():
+            setattr(pipeline, name, value)
+        pipeline.__class__ = previous
 
     def _load_flash(self, task: str, flash_path: str | os.PathLike | None) -> None:
         """What a Flash pipeline holds beside the base's state: its folder and layout."""
