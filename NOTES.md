@@ -745,3 +745,8 @@ pan pairs read lower on background consistency with the picture gain (0.003 to 0
   value 0) and the o569 receipt; `final1487.sh` recorded o599, removed the two land worktrees and committed the sent
   records; `done1487.py` wrote the done hand-off in run 5651's folder.
 - Nothing is left to do in this task. Open follow-ups are in result.json (other lengths and shapes; pan clips).
+- Hand-off check (new-test check), 10:25 EST 12-08: the two new tests run again on base 9ef37adb150f (temporary
+  worktree with the test files of 15bb9b9ec960, removed): the colour test ends `ImportError: cannot import name
+  'CHROMA_RAMP_TRIM_ENV'` (1 error in 0.49 s, exit 4), the policy test `AttributeError: ... no attribute
+  'CHROMA_RAMP_TRIM_ENV'` (1 failed in 0.54 s, exit 1). Both lines and the answers to the de-slop scan are in the
+  self_check of run 5651's result.json.
