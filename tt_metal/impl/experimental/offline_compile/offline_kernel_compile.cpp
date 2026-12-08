@@ -102,12 +102,10 @@ void generate_kernel_binaries_offline(
     const DeviceBuildEnv& device_build_env,
     JitBuildOptions& build_options,
     const Hal& hal) {
+    const std::optional<KernelBuildPlan> plan = kernel->build_plan(build_env_manager, device_build_env, hal);
+    TT_FATAL(plan.has_value(), "Kernel {} has no build plan and cannot be compiled offline", kernel->name());
     jit_build_genfiles_descriptors(device_build_env.build_env, build_options);
-    build_kernel(
-        device_build_env.build_env,
-        *kernel,
-        kernel->kernel_source(),
-        kernel->build_plan(build_env_manager, device_build_env, hal));
+    build_kernel(device_build_env.build_env, *kernel, kernel->kernel_source(), *plan);
 }
 
 // Copy each generated ELF for `kernel` from the local build env's kernel root into
