@@ -138,7 +138,7 @@ void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const Rin
                                                 : static_cast<const InjectionPolicy&>(non_express_policy);
         // no producer: the worker
         const auto enters_ring = [&](uint32_t vc, std::optional<eth_chan_directions> producer) {
-            if (!builder_config::bubble_flow_control_enabled_on_vc(vc) || !policy.participates(vc)) {
+            if (!builder_config::bubble_flow_control_enabled_on_vc(vc, options.topology) || !policy.participates(vc)) {
                 return false;
             }
             return producer ? policy.producer_is_injection(vc, *producer) : policy.worker_is_injection(vc);

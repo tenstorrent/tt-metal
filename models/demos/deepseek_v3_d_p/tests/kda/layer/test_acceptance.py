@@ -109,10 +109,10 @@ _INTERVAL_OUTPUT_NRMSE = {("SP8xTP1", "one-token"): 0.035, ("SP4xTP1", "one-toke
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="galaxy-T10240",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
         pytest.param(
             (4, 4),
-            0,
+            1,
             kda_device_params((4, 4)),
             PREFILL_CHUNK_TOKENS,
             None,
@@ -121,7 +121,7 @@ _INTERVAL_OUTPUT_NRMSE = {("SP8xTP1", "one-token"): 0.035, ("SP4xTP1", "one-toke
         ),
         pytest.param(
             (4, 4),
-            0,
+            1,
             kda_device_params((4, 4), wrap_both_axes=True),
             PREFILL_CHUNK_TOKENS,
             None,
@@ -251,7 +251,7 @@ _REAL_WEIGHTS_NRMSE = LayerNrmseThresholds(output=0.022, recurrent=0.017, convol
     [
         pytest.param((1, 8), 1, kda_device_params((1, 8)), 128, id="SP1xTP8"),
         pytest.param((2, 4), 1, kda_device_params((2, 4)), 128, id="SP2xTP4"),
-        pytest.param((2, 4), 0, kda_device_params((2, 4)), 128, id="SP4xTP2"),
+        pytest.param((4, 2), 1, kda_device_params((4, 2)), 128, id="SP4xTP2"),
         pytest.param(
             (8, 4),
             1,
@@ -262,7 +262,7 @@ _REAL_WEIGHTS_NRMSE = LayerNrmseThresholds(output=0.022, recurrent=0.017, convol
         ),
         pytest.param(
             (4, 4),
-            0,
+            1,
             kda_device_params((4, 4)),
             512,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
@@ -270,7 +270,7 @@ _REAL_WEIGHTS_NRMSE = LayerNrmseThresholds(output=0.022, recurrent=0.017, convol
         ),
         pytest.param(
             (4, 4),
-            0,
+            1,
             kda_device_params((4, 4), wrap_both_axes=True),
             512,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),

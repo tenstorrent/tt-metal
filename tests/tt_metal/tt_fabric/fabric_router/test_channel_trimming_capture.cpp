@@ -1383,6 +1383,13 @@ TEST(ChannelTrimmingFastPath, UsesSharedSpeedyEligibilityPredicate) {
     EXPECT_FALSE(vc0_speedy_path_enabled(4, true, info));
 }
 
+TEST(ChannelTrimmingFastPath, Vc0TrimKeepsDeadlockAvoidanceWhereVc1Forwards) {
+    EXPECT_TRUE(deadlock_avoidance_after_trim(true, false, false));
+    EXPECT_FALSE(deadlock_avoidance_after_trim(true, true, false));  // VC0 trimmed, nothing else forwards
+    EXPECT_TRUE(deadlock_avoidance_after_trim(true, true, true));    // VC1 still forwards over the ring
+    EXPECT_FALSE(deadlock_avoidance_after_trim(false, false, true));
+}
+
 namespace {
 Vc0TrimFastPathInfo fast_path_info_for_row(
     uint16_t vc0_sender_mask, bool rx0_forwarded, uint16_t forwarded_to_vc0 = 0) {

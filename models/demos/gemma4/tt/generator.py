@@ -36,7 +36,12 @@ from models.demos.gemma4.tt.vision.embedders import (
 )
 from models.demos.gemma4.tt.vision.vision_model_config import VisionModelArgs
 from models.demos.gemma4.tt.vision.vision_tower import VisionTower
-from models.demos.gemma4.tt.warmup_isls import gemma4_padded_prefill_len, prefill_trim_width
+from models.demos.gemma4.tt.warmup_isls import (
+    gemma4_padded_prefill_len,
+    plan_prefill_pieces,
+    prefill_split_enabled,
+    prefill_trim_width,
+)
 from models.tt_transformers.tt.ccl import TT_CCL
 from models.tt_transformers.tt.common import Mode, get_block_size, get_max_prefill_chunk_size, num_blocks_in_seq
 from models.tt_transformers.tt.generator import (
@@ -1563,9 +1568,79 @@ class ChunkedPrefillPageTableGuardMixin:
                 if cfg is not None:
                     cfg._g4_active_req_key = req_key
 
+    def _g4_prefill_pieces(self, tokens, page_table, kv_cache, num_cached_tokens, kwargs):
+        """``plan_prefill_pieces`` for an eager single-user text call, or None: the knob off, a piece of a split
+        call, a batched or multimodal call, no paged KV, a bounded sliding cache (its last chunk is ring-aligned),
+        lane-sharded tables, the traced chunk walk, or per-layer token inputs."""
+        if getattr(self, "_g4_in_prefill_pieces", False) or not prefill_split_enabled():
+            return None
+        last = kwargs.get("last_token_idx")
+        if page_table is None or kv_cache is None or last is None or isinstance(last, (list, tuple)):
+            return None
+        if int(kwargs.get("batch_size", 1) or 1) != 1 or not isinstance(kwargs.get("user_id", 0), int):
+            return None
+        if tokens.dim() != 2 or int(tokens.shape[0]) != 1 or torch.is_tensor(kwargs.get("pixel_values")):
+            return None
+        model_id = kwargs.get("model_id", -1)
+        model = self.model[model_id]
+        if getattr(model, "_g4_mm_prefill_blocks", None) or getattr(model, "_g4_mm_prefill_embeds", None) is not None:
+            return None
+        if bool(getattr(model, "hidden_size_per_layer_input", 0)) or self._uses_bounded_sliding_kv(model_id):
+            return None
+        if bool(getattr(getattr(model, "mesh_config", None), "lane_sharded", False)) or chunked_prefill_trace_enabled():
+            return None
+        rows = int(last) - int(num_cached_tokens or 0) + 1
+        chunk = int(self.model_args[model_id].max_prefill_chunk_size)
+        return plan_prefill_pieces(rows, int(tokens.shape[-1]), chunk, int(num_cached_tokens or 0))
+
+    def _g4_prefill_in_pieces(self, tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs):
+        """Run ``pieces`` (``plan_prefill_pieces``) as consecutive continuation calls of this method; only the last
+        piece's logits are returned (each earlier piece's last-token logits are dropped)."""
+        logger.debug(
+            "Gemma4 prefill pieces (GEMMA4_PREFILL_SPLIT): {} rows padded to {} after {} cached -> {}",
+            int(kwargs["last_token_idx"]) - int(num_cached_tokens or 0) + 1,
+            int(tokens.shape[-1]),
+            int(num_cached_tokens or 0),
+            pieces,
+        )
+        done, out = 0, None
+        # One request, one sequential row: activate it once and hold it across the pieces (every piece re-enters
+        # this method, whose activation would otherwise move the row cursor to the next user).
+        self._activate_sequential_per_layer_row(page_table)
+        held = [(m, getattr(m, "_sequential_row_active", False)) for m in self.model]
+        for m, _ in held:
+            m._sequential_row_active = True
+        self._g4_in_prefill_pieces = True
+        try:
+            for width, rows in pieces:
+                piece = tokens[:, done : done + rows]
+                if width > rows:
+                    piece = torch.nn.functional.pad(piece, (0, width - rows))
+                if isinstance(out, ttnn.Tensor):
+                    ttnn.deallocate(out)
+                piece_kwargs = dict(kwargs, last_token_idx=int(num_cached_tokens or 0) + done + rows - 1)
+                out = self.prefill_forward_single_user_text(
+                    piece,
+                    page_table,
+                    kv_cache=kv_cache,
+                    num_cached_tokens=int(num_cached_tokens or 0) + done,
+                    **piece_kwargs,
+                )
+                done += rows
+        finally:
+            self._g4_in_prefill_pieces = False
+            for m, was_active in held:
+                m._sequential_row_active = was_active
+        return out
+
     def prefill_forward_single_user_text(
         self, tokens, page_table=None, *, kv_cache=None, num_cached_tokens=0, **kwargs
     ):
+        # GEMMA4_PREFILL_SPLIT: a call whose padding fills most of its last chunk runs as exact pieces + a tail at
+        # its own bucket (warmup_isls.plan_prefill_pieces)
+        pieces = self._g4_prefill_pieces(tokens, page_table, kv_cache, num_cached_tokens, kwargs)
+        if pieces is not None:
+            return self._g4_prefill_in_pieces(tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs)
         # GEMMA4_PREFILL_PAD_BUCKETS: the shared loop padded ``tokens`` to its bucket (1024 for 129..1024 rows);
         # the call runs at Gemma 4's own bucket from here on (the page-table trim, the sliding-tail generation's
         # expected continuation offset and the multimodal embedding suffix all follow ``tokens.shape[-1]``).

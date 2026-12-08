@@ -114,6 +114,14 @@ RouterGraphInputs GraphFabricBuilder::inputs_of(RouterIndex router) const {
         const RouterIndex peer = *g.routers[router].peer;
         in.link_peer = std::pair{g.routers[peer].port.node, graph_.eth_chans[peer]};
     }
+    for (const auto& e : g.edges) {
+        const auto& from = g.channels[e.from];
+        const auto& to = g.channels[e.to];
+        if (e.transport == Transport::Eth && (from.router == router || to.router == router)) {
+            auto& acks = in.first_level_ack[from.router == router ? from.vc : to.vc];
+            acks = acks.value_or(false) || e.first_level_ack;  // the graph checked that a router's edges agree
+        }
+    }
     for (ChannelIndex c : g.channels_of(router, ChannelKind::Sender)) {
         const uint32_t i = base[g.channels[c].vc] + graph_.index_in_vc[c];
         in.injection[i] = graph_.enters_ring[c];
