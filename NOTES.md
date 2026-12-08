@@ -421,3 +421,10 @@ after the first is on origin/ltx-rt and after its own CPU tests, `ttp checks` an
      against 1.006 as served.
 3. End: remove `/home/smarton/fasth3/data/t1487`, close ledger entries 8154 and 8155, `tp-commit --check`,
    result.json with the "For the final hand-off" block above.
+
+## Run 5547, hand-off at 02:45 PST 12-08 (waiting)
+- `ttp checks --target origin/ltx-rt` passed on the second commit's head 1e107b01c3ec (4 checks, 3 added tests rerun 5 times; log `tt-project/state/runs/5547/checks.log`). Ponytail review pass on the same head (`state/runs/5547/ponytail.json`; a later run must copy or redo it in its own run folder before the push).
+- First chain dev1487: j1, j2, j3 exit 0 (jobs 034, 039, 044); j4 and the read `read1487d` (rc `state/runs/5537/read1487d.rc`) not ended yet.
+- Second chain `p0c1487` (detached in run 5547) waits for `tt-project/t1487/dev1487.done`, then submits `spec-p1.txt`; if it died with run 5547, relaunch `tt-project/t1487/chain1487p.sh` with `ttp detach p0c1487 --idle-ok "waits on the blx04 broker"` (chain_job adopts a submitted job).
+- The read script for the second commit's clips is not written: use `scratch/p0c1494.py` (`load`, `encode`, `read`, `pinned`, `fur`, `STILL`, `picture_frame`) as the steps under "Run 5547, state at 02:36 PST" say.
+- Next: steps 1 and 2 of that section, unchanged.
