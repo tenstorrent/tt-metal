@@ -27,7 +27,7 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("TT_METAL_HOME", HERE.parents[4]))
-PROBE = HERE / "sanity_probe.py"
+RANK_PROGRAM: list[str] = []  # Set by the rank suite fixture.
 # A mock Blackhole dual galaxy: two ranks, no device (CPU only). The suite targets Blackhole, so it uses a
 # blackhole mock everywhere; the same descriptor + mapping pairing is already validated by the BH dual-galaxy rows
 # of the fabric CPU-only lane. This is a mock topology for the control plane to parse — the teardown behaviour it
@@ -45,7 +45,7 @@ TTRUN = shutil.which("tt-run") or "tt-run"
 # a row that must end gets this long; a row expected to hang today is given up on sooner, it is the whole budget
 DEADLINE_END = float(os.environ.get("TT_SANITY_DEADLINE", "90"))
 DEADLINE_HANG = float(os.environ.get("TT_SANITY_DEADLINE_HANG", "60"))
-SETTLE_S = 3.0  # after the launcher returns, before the census
+SETTLE_S = 1.0  # after the launcher returns, before the census
 # how long a job may take to start (the Python import alone takes minutes on a loaded host), on top of a row's deadline
 STARTUP_S = float(os.environ.get("TT_SANITY_STARTUP_S", "600"))
 
@@ -84,6 +84,25 @@ def _shm() -> set:
     return {f for f in glob.glob("/dev/shm/sm_segment.*") if re.search(rf"\.{uid}\.", f)}
 
 
+def _session_dirs() -> set:
+    """Launcher and rank session directories of this user under the temp root. Open MPI 5 / PRRTE 3 names the
+    launcher's ``prterun.<host>.<pid>.<uid>`` (seen here: ``/tmp/prterun.sandbox-rsong-0.1565428.4010/hwloc.sm``);
+    older layouts use ``prte.<host>.<uid>/dvm.<pid>`` and ``ompi.<host>.<uid>/...``; the DistributedContext's
+    singleton redirect uses ``tt_mpi_singleton.*``. prterun removes its directory on its exit path; a launcher that
+    is killed never runs it (P25)."""
+    uid = os.getuid()
+    tmp = tempfile.gettempdir()
+    out = set()
+    for pat in (
+        f"{tmp}/prterun.*.{uid}",
+        f"{tmp}/prte.*.{uid}*/*",
+        f"{tmp}/ompi.*.{uid}*/*",
+        f"{tmp}/tt_mpi_singleton.*",
+    ):
+        out.update(glob.glob(pat))
+    return out
+
+
 def _shm_mapped() -> set:
     """Shared-memory segments that some live process still maps — never remove these: they belong to a running
     job (possibly a concurrent one), not to a job that has gone."""
@@ -109,6 +128,7 @@ class Result:
     alive_at_deadline: list
     leftovers: list  # processes still alive SETTLE_S after the launcher returned (or was killed)
     shm_leaked: list
+    session_leaked: list = field(default_factory=list)  # launcher session dirs left under /tmp (P25)
     reached: dict = field(default_factory=dict)  # rank -> last marker
     rcs: dict = field(default_factory=dict)  # rank -> [non-success rc lines]
     log: str = ""
@@ -129,6 +149,8 @@ class Result:
         bits.append("left: " + (", ".join(self.leftovers) if self.leftovers else "nothing"))
         if self.shm_leaked:
             bits.append("shm leaked: %d" % len(self.shm_leaked))
+        if self.session_leaked:
+            bits.append("session dirs left: %d" % len(self.session_leaked))
         return " | ".join(bits)
 
 
@@ -148,18 +170,19 @@ def _parse(out: str) -> tuple:
 # ---------------------------------------------------------------------------------------------------------------
 # launching
 # ---------------------------------------------------------------------------------------------------------------
-def legacy_cmd(mpi_extra: str = "", mapping: Path = MAPPING) -> list:
-    """tt-run in legacy mode: the rank binding and the mock descriptor per rank, no solve."""
+def legacy_cmd(mpi_extra: str = "", mapping: Path = MAPPING, ttrun_extra: tuple = (), *, rank_program=None) -> list:
+    """tt-run in legacy mode: the rank binding and the mock descriptor per rank, no solve. ``ttrun_extra`` are tt-run's
+    own options (``--job-timeout``, ...); ``mpi_extra`` goes to the launcher through ``--mpi-args``."""
     return [
         TTRUN,
+        *ttrun_extra,
         "--rank-binding",
         str(BINDING),
         "--mock-cluster-rank-binding",
         str(mapping),
         "--mpi-args",
-        ("--allow-run-as-root --oversubscribe " + mpi_extra).strip(),
-        PYTHON,
-        str(PROBE),
+        ("--allow-run-as-root --oversubscribe --mca mpi_ft_enable 1 " + mpi_extra).strip(),
+        *(RANK_PROGRAM if rank_program is None else rank_program),
     ]
 
 
@@ -291,7 +314,7 @@ def ttrun_mpi_cmd(mpi_extra: str = "", np: int = 3, mpi_prefix: str | None = Non
         "--rank-binding",
         str(MPI_BINDING),
         "--mpi-args",
-        ("--allow-run-as-root --oversubscribe " + mpi_extra).strip(),
+        ("--allow-run-as-root --oversubscribe --mca mpi_ft_enable 1 " + mpi_extra).strip(),
         mpi_probe_path(mpi_prefix),
     ]
 
@@ -309,7 +332,7 @@ def launcher_cmd(launcher: str, env: dict, np=3, wrapper_args=(), ttrun_extra=()
     cmd = [mpirun_path(), "--mca", "mpi_ft_enable", "1", "--mca", "btl", "self,tcp", "-np", str(np), "--oversubscribe"]
     cmd += ["--bind-to", "none", "--allow-run-as-root", "--tag-output", *mpi_extra.split()]
     for v in sorted({*env, "PROBE_PIDDIR"}):
-        cmd += ["-x", v] if v.startswith(("PROBE_", "TT_RUN_RANK_")) else []
+        cmd += ["-x", v] if v.startswith(("PROBE_", "TT_RUN_RANK_")) or v == "TT_RUN_LAUNCH_MPI" else []
     return cmd + [str(TT_RUN_RANK), *wrapper_args, "--", mpi_probe_path()]
 
 
@@ -347,6 +370,8 @@ def run_case(
     mpi_prefix: str | None = None,  # the MPI install for this run (default: TT_SANITY_MPI_PREFIX)
     cwd: Path | None = None,  # where tt-run starts (default: the repo root)
     deadline_from: tuple | None = None,  # (marker, ranks): the deadline counts from when every rank dropped it
+    kill_launcher: bool = False,  # SIGKILL the job's prterun once launcher_ready is reached: the launcher dies, not tt-run (P25)
+    second_launcher_signal_after: float | None = None,  # send launcher_signal again this long after the first
 ) -> Result:
     cmd = cmd or legacy_cmd()
     piddir = tempfile.mkdtemp(prefix="sanity_pids_")
@@ -359,6 +384,7 @@ def run_case(
         # compiled against one install and then run through another.
         env["PATH"] = f"{Path(prefix) / 'bin'}:{env.get('PATH', '')}"
     before_shm = _shm()
+    before_sessions = _session_dirs()
     t0 = time.time()
     proc = subprocess.Popen(
         cmd,
@@ -436,6 +462,12 @@ def run_case(
                     time.sleep(after)
                     os.kill(proc.pid, sig)
                     sent.append(f"{signal.Signals(sig).name} to tt-run")
+                if second_launcher_signal_after is not None:
+                    time.sleep(second_launcher_signal_after)
+                    os.kill(proc.pid, launcher_signal)
+                    sent.append(
+                        f"{signal.Signals(launcher_signal).name} again {second_launcher_signal_after:.0f} s later"
+                    )
             if rank_signal is not None:
                 r, sig, after = rank_signal
                 pid = pid_of(r)
@@ -445,6 +477,17 @@ def run_case(
                 os.kill(pid, sig)
                 where = f"at {signal_on_marker}" if signal_on_marker else f"{after:.0f} s after it started"
                 sent.append(f"{signal.Signals(sig).name} to rank {r} (pid {pid}) {where}")
+            if kill_launcher:
+                if launcher_ready is not None:
+                    gr, gm = launcher_ready
+                    wait_marker(gr, gm)
+                time.sleep(signal_after)
+                launchers = [p for p, (c, a) in _procs(piddir).items() if c in ("prterun", "mpirun")]
+                if not launchers:
+                    sent.append("FAULT NOT DELIVERED: no prterun/mpirun of this job found")
+                    return
+                os.kill(launchers[0], signal.SIGKILL)
+                sent.append(f"SIGKILL to the launcher prterun (pid {launchers[0]})")
             if phase1_kill:
                 end = time.time() + deadline
                 while time.time() < end:
@@ -460,7 +503,7 @@ def run_case(
             # row cannot quietly "pass" (or xfail) without the fault it was supposed to inject (review: P9/P4 ack).
             sent.append(f"FAULT NOT DELIVERED: {e!r}")
 
-    if launcher_signal is not None or rank_signal is not None or phase1_kill:
+    if launcher_signal is not None or rank_signal is not None or phase1_kill or kill_launcher:
         threading.Thread(target=worker, daemon=True).start()
     timed_out, alive, rc, out = False, [], None, ""
     lines: list = []  # read all along, so a chatty start-up cannot fill the pipe and stall the ranks
@@ -503,6 +546,10 @@ def run_case(
         left = [f"{c}({p})" for p, (c, a) in _procs(piddir).items()]
         mapped = _shm_mapped()
         shm = sorted(s for s in (_shm() - before_shm) if s not in mapped)  # our dead leftovers, not a live job's
+        sessions = sorted(_session_dirs() - before_sessions)  # launcher session dirs this job left (P25)
+        if sessions:  # a directory still being removed by its launcher's exit path is not a leak: look once more
+            time.sleep(SETTLE_S)
+            sessions = sorted(_session_dirs() - before_sessions)
     finally:
         # leave the host as we found it for the next row, whatever this one left — always, even on an assertion or
         # an error above. Scoped to this job (tag). A shared-memory segment is left alone: nothing proves it is this
@@ -513,6 +560,7 @@ def run_case(
     res = Result(
         name, " ".join(cmd), rc, wall, timed_out, "; ".join(sent), alive, left, shm, reached=reached, rcs=rcs, log=out
     )
+    res.session_leaked = sessions
     print(f"\n[sanity] {name}: {res}")
     return res
 
@@ -531,6 +579,7 @@ def ended(r: Result) -> None:
 def clean(r: Result) -> None:
     assert not r.leftovers, f"R3: left running after the launcher returned: {r.leftovers}"
     assert not r.shm_leaked, f"R3: /dev/shm segments leaked: {r.shm_leaked}"
+    assert not r.session_leaked, f"R3: launcher session directories left under /tmp: {r.session_leaked}"
 
 
 def nonzero(r: Result) -> None:
@@ -543,3 +592,125 @@ def fault_delivered(r: Result) -> None:
     that arrived during a clean early exit — so a missed injection must fail the row, not slip through."""
     assert "FAULT NOT DELIVERED" not in r.signal_sent, f"the fault was not injected: {r}"
     assert r.signal_sent, f"no fault was injected (nothing sent): {r}"
+
+
+# a one-galaxy Blackhole descriptor: as rank 1's descriptor it disagrees with rank 0's; alone it is a mock with no device
+CONFLICT_DESC = (
+    "tt_metal/third_party/tt-cluster-descriptors/blackhole/single_bh_galaxy_clus_desc/single_bh_galaxy_clus_desc.yaml"
+)
+
+
+def conflict_mapping(tmp: Path) -> Path:
+    """The dual-galaxy mapping with rank 1's descriptor replaced by a different Blackhole machine: two ranks that
+    disagree."""
+    text = MAPPING.read_text()
+    lines = [(f'  1: "{CONFLICT_DESC}"' if line.strip().startswith('1: "') else line) for line in text.splitlines()]
+    p = tmp / "conflict_mapping.yaml"
+    p.write_text("\n".join(lines) + "\n")
+    return p
+
+
+def rc_contains(r: Result, rank: int, needle: str) -> None:
+    """Rank ``rank`` reported an error line containing ``needle`` (the harness keeps each rank's non-success lines)."""
+    lines = r.rcs.get(rank, [])
+    assert any(
+        needle in x for x in lines
+    ), f"rank {rank} did not report {needle!r}; it reported {lines}\n{r.log[-3000:]}"
+
+
+def probe_fixture(path: Path, *args: str):
+    """An autouse fixture that points the harness at this suite's rank program before every row (two suites may
+    share one pytest session)."""
+
+    @pytest.fixture(autouse=True)
+    def _probe(monkeypatch):
+        if path.suffix == ".py":
+            command = [PYTHON, str(path), *args]
+        elif os.access(path, os.X_OK):
+            command = [str(path), *args]
+        else:
+            pytest.skip(f"{path} is not built (BUILD_TESTS)")
+        monkeypatch.setattr(__name__ + ".RANK_PROGRAM", command)
+
+    return _probe
+
+
+def rank_checkpoints(log, code):
+    from ttnn.distributed.ttrun import RankReport
+
+    for line in log.splitlines():
+        frame = re.search(r"\[tt-run-rank\] (?:PMIx )?report (.*)", line)
+        if frame:
+            report = RankReport.from_json(frame[1])
+            if report is not None and report.code == code:
+                yield report
+
+
+def reached(r, rank: int, marker: str) -> None:
+    """The row got as far as it means to test: the rank reached the marker. Raised as a harness error, not an
+    AssertionError, so a strict xfail (raises=AssertionError) fails loudly instead of passing as the known gap."""
+    if not any(f"[probe r={rank} " in line and marker in line for line in r.log.splitlines()):
+        raise RuntimeError(f"harness: rank {rank} never reached {marker!r}; the row tested nothing\n{r.log[-3000:]}")
+
+
+def closed(r, ranks=(0, 1)) -> None:
+    """Every listed rank closed its mesh on the way out (the close_done marker): a graceful end, not a kill."""
+    for rank in ranks:
+        assert any(
+            f"[probe r={rank} " in line and "close_done" in line for line in r.log.splitlines()
+        ), f"rank {rank} did not close its mesh; it ended at {r.reached.get(rank)!r}\n{r.log[-3000:]}"
+
+
+def tore_down(r, ranks=(0, 1), reason: str = "SIGTERM") -> None:
+    """Every listed rank went through teardown on the way out (the rank's own line): for now it says so and exits
+    without closing its mesh; the close comes with the later teardown step."""
+    for rank in ranks:
+        m = re.search(rf"\[rank {rank}\] teardown initiated: (.*?); exiting with code (\d+)", r.log)
+        assert m, f"rank {rank} did not go through teardown; it ended at {r.reached.get(rank)!r}\n{r.log[-3000:]}"
+        assert reason in m.group(1), f"rank {rank} tore down for {m.group(1)!r}, expected {reason!r}"
+
+
+def stopped_by(r, rank: int, reason: str, code: int) -> None:
+    """Rank ``rank`` stopped the job for ``reason``: its wrapper printed the stop line, every other rank was sent SIGTERM
+    and exited within the grace (nothing forced), and tt-run names the rank and returns its code."""
+    m = re.search(rf"\[rank {rank}\] (.*?) \(on \S+, pid \d+\); stopping the job \(exit {code}\)", r.log)
+    assert m, f"no stop line from rank {rank} with exit {code}\n{r.log[-3000:]}"
+    assert reason in m.group(1), f"rank {rank} stopped the job for {m.group(1)!r}, expected {reason!r}"
+    assert r.exit == code, f"tt-run returned {r.exit}, expected the stopping rank's {code}: {r}"
+    assert "the other ranks were sent SIGTERM and exited" in r.log, r.log[-3000:]
+    assert f"origin=rank {rank} on" in r.log and "outcome=failed" in r.log, r.log[-3000:]
+    assert "job forced down" not in r.log, f"the stop was forced, not graceful\n{r.log[-3000:]}"
+
+
+def stopped_at_ttrun(r, sig: int) -> None:
+    """A stop at tt-run: every rank was sent SIGTERM, closed its mesh and exited within the grace; 128 + the signal."""
+    assert r.exit == 128 + sig, f"expected {128 + sig}: {r}"
+    assert "sent SIGTERM to all ranks" in r.log and f"outcome=stopped exit={128 + sig}" in r.log, r.log[-3000:]
+    assert "job forced down" not in r.log, r.log[-3000:]
+    tore_down(r)
+
+
+def _both_ranks_were_in_the_collective(r) -> None:
+    """Positive evidence that the wall clock ended the intended deadlock, not a slow start-up: both ranks entered the
+    collective section (a ``coll_*`` marker), past open. The last marker is not the collective itself: the SIGTERM
+    makes the collective return and the rank close its device (``close_done``) on the way out."""
+    for rank in (0, 1):
+        assert f"[probe r={rank} " in r.log and any(
+            f"[probe r={rank} " in line and "] coll_" in line for line in r.log.splitlines()
+        ), f"rank {rank} had not reached the collective when the wall clock fired: {r}"
+
+
+def rank_saw(r, rank: int, marker: str) -> None:
+    """The rank printed this marker at some point (not necessarily its last one)."""
+    assert any(
+        f"[probe r={rank} " in line and marker in line for line in r.log.splitlines()
+    ), f"rank {rank} never printed {marker!r}; it ended at {r.reached.get(rank)!r}\n{r.log[-3000:]}"
+
+
+def _singleton(name: str, code: str, tmp_path, deadline=DEADLINE_END, env=None):
+    """Run one unlaunched tt-metal process with TMPDIR scoped to the row; return the result and what it left there."""
+    sess = tmp_path / "mpi"
+    sess.mkdir()
+    r = run_case(name, {"TMPDIR": str(sess), **(env or {})}, deadline, cmd=[PYTHON, "-c", code])
+    left = sorted(p.name for p in sess.iterdir() if p.name.startswith(("tt_mpi_singleton", "ompi.")))
+    return r, left

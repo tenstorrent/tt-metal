@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import os
+import signal
+import sys
 import functools
 
 from typing import List, Dict, Optional, Callable, Tuple, Optional, Callable, Union, List
 
 import ttnn
-
 
 MeshDevice = ttnn._ttnn.multi_device.MeshDevice
 DispatchCoreType = ttnn._ttnn.device.DispatchCoreType
@@ -673,7 +675,7 @@ def open_mesh_device(
     """
     # Fetch the matmul config model if it was turned on but isn't there yet (ttnn/ttnn/matmul_model/__init__.py)
     ttnn.matmul_model.download_if_enabled()
-    return ttnn._ttnn.multi_device.open_mesh_device(
+    mesh_device = ttnn._ttnn.multi_device.open_mesh_device(
         l1_small_size=l1_small_size,
         trace_region_size=trace_region_size,
         num_command_queues=num_command_queues,
@@ -683,15 +685,86 @@ def open_mesh_device(
         physical_device_ids=physical_device_ids,
         worker_l1_size=worker_l1_size,
     )
+    _install_rank_hooks()  # the open created the world if nothing had
+    return mesh_device
 
 
 def close_mesh_device(mesh_device):
     """
     close_mesh_device(multi_device: ttnn.Multi) -> None:
 
-    Close the device and remove it from the device cache.
+    Close the device and remove it from the device cache. In a job with peers, a close reached with an exception in
+    flight (the ``with`` / ``finally`` of a failing rank) goes to teardown instead (``_fail``).
     """
+    exc = sys.exc_info()[1]
+    if exc is not None and not (isinstance(exc, SystemExit) and exc.code in (0, None)):
+        _fail(exc)
     return ttnn._ttnn.multi_device.close_mesh_device(mesh_device)
+
+
+_rank_pid = None  # the process that installed the rank hooks; a forked child inherits them and must not act
+
+
+def _teardown(reason):
+    """The one place a Python rank goes to leave a job that is stopping or that it failed. For now: say so on
+    stderr and exit (143, or this rank's own failure code); closing the mesh comes later."""
+    ttnn._ttnn.multi_device.teardown(reason)
+
+
+def _fail(exc):
+    """This rank failed in Python (an exception unwinding into the mesh close, a KeyboardInterrupt, a sys.exit(n),
+    or an uncaught exception): tell its tt-run-rank wrapper why, so it stops the job, then go to teardown."""
+    if os.getpid() != _rank_pid:
+        return
+    if isinstance(exc, SystemExit):
+        code = exc.code if isinstance(exc.code, int) else 1
+    else:
+        code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+    text = " ".join(str(exc).split("backtrace:")[0].split())[:400]  # the wrapper reads one line
+    reason = f"Python exception {type(exc).__name__}{': ' + text if text else ''}"
+    ttnn._ttnn.multi_device.fail_rank(code, reason)
+    _teardown(reason)
+
+
+def _install_rank_hooks():
+    """
+    Install Python exception and peer-notification hooks. The native rank dispatcher handles SIGTERM
+    even when Python is blocked inside a native call.
+    """
+    global _rank_pid
+    if _rank_pid is not None or os.getenv("TT_METAL_SIMULATOR") or int(ttnn._ttnn.multi_device.get_size()) < 2:
+        return
+    _rank_pid = os.getpid()
+    previous_excepthook = sys.excepthook
+
+    def excepthook(etype, value, tb):
+        previous_excepthook(etype, value, tb)
+        _fail(value)
+
+    sys.excepthook = excepthook
+
+    seen_exits = 0
+
+    def on_sigusr1(signum, frame):
+        nonlocal seen_exits
+        if os.getpid() != _rank_pid:
+            return
+        exits = ttnn._ttnn.multi_device.peer_exits()
+        if len(exits) > seen_exits:
+            seen_exits = len(exits)
+            if sys.exc_info()[0] is None:
+                e = exits[-1]
+                raise ttnn.PeerExitError(f"rank {e['rank']} exited with code {e['exit_code']}: {e['reason']}")
+
+    if os.getenv("TT_RUN_RANK_EVENTS_FD") and signal.getsignal(signal.SIGUSR1) is signal.SIG_DFL:
+        signal.signal(signal.SIGUSR1, on_sigusr1)
+    ttnn._ttnn.multi_device.install_termination_handler()  # signal.signal replaced the C-level handlers: put them back on top
+
+
+def init_distributed_context():
+    """Create the distributed context (MPI_Init) and install the rank hooks."""
+    ttnn._ttnn.multi_device.init_distributed_context()
+    _install_rank_hooks()
 
 
 @contextlib.contextmanager

@@ -64,6 +64,26 @@ if(ENABLE_DISTRIBUTED)
             RUNTIME_OUTPUT_DIRECTORY
                 ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
     )
+
+    add_executable(teardown_rank_probe multiprocess/teardown_sanity/rank_probe.cpp)
+    target_link_libraries(
+        teardown_rank_probe
+        PRIVATE
+            tt_metal
+            OpenMPI::MPI
+    )
+    target_include_directories(
+        teardown_rank_probe
+        PRIVATE
+            ${Metalium_SOURCE_DIR}/tools/scaleout
+            "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+    )
+    set_target_properties(
+        teardown_rank_probe
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
 endif()
 
 add_executable(distributed_benchmarks)

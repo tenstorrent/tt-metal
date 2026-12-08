@@ -8,7 +8,7 @@ devices and exits; the job returns the failing rank's own code and names it. It 
 
 ## Internal C++ interface
 
-See the [C++ rank control interface](tt_run/README.md) for checkpoint types and the wrapper/guard report format.
+See the [C++ rank control interface](tt_run/README.md) for workload checkpoints, local failures, and peer-exit handling.
 
 ## Quick start
 
@@ -66,7 +66,7 @@ Once its program runs, the wrapper prints two lines, which tt-run reads:
 
 tt-run relays program startup and MPI initialization checkpoints to the guard. One `--launch-timeout` budget
 (120 seconds by default, `0` disables it) begins at launch and covers both starting every rank program and
-finishing any MPI initialization reported as pending by the workload. If startup exceeds that budget, the guard reports the
+finishing any pending TT-Metal `MPI_Init_thread` call. If startup exceeds that budget, the guard reports the
 affected ranks and tt-run stops the job with exit code 242. The job can keep running after startup completes.
 
 The second line names the host's own libmpi and PMIx. When `TT_RUN_LAUNCH_MPI` (the launch host's Open
@@ -123,7 +123,9 @@ tt-run-guard --uri <prterun PMIx server URI> --signal <N>
 | `tt-run-guard <launcher pid>` | | Started by tt-run next to the launcher: stops the job gracefully if tt-run itself is killed. |
 | `--uri ... --signal N` | | Send signal N to every rank of a running prterun job through PRRTE job control (tt-run's stop). Exit 0 on success, 1 on a PMIx error, 2 on bad arguments, 3 without PMIx. |
 
-The wrapper writes a peer's exit record before choosing a signal. In notify mode, a workload with a SIGUSR1 handler can read the record from its event pipe. The wrapper falls back to SIGTERM if it cannot deliver the notification. [C++ interface](tt_run/README.md)
+The wrapper writes a peer's exit record before choosing a signal. MPIContext installs the workload's receiver.
+A SIGTERM wakes its teardown thread. In notify mode a delivered SIGUSR1 makes the record available to independent
+readers. The wrapper falls back to SIGTERM if it cannot deliver the notification. [C++ interface](tt_run/README.md)
 
 | Variable | Set by | Meaning |
 |---|---|---|

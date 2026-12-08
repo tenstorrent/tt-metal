@@ -1236,6 +1236,15 @@ fi # bh-misc
 ######################################
 if run_group "teardown-sanity-mpi"; then
 
+# Verify the optional ULFM launcher can start a process.
+ulfm_launcher="${TT_SANITY_MPI_PREFIX:+$TT_SANITY_MPI_PREFIX/bin/}mpirun-ulfm"
+if ! command -v "$ulfm_launcher" >/dev/null; then ulfm_launcher=mpirun-ulfm; fi
+if command -v "$ulfm_launcher" >/dev/null; then
+  TT_FABRIC_TEST_TIMEOUT=30s run_test "$ulfm_launcher" --with-ft ulfm --allow-run-as-root -np 1 true
+else
+  echo "Skipping ULFM launcher check (mpirun-ulfm unavailable)"
+fi
+
 # Does a distributed job end, end cleanly, and report it after one failure? Two tt-metal ranks on the 6U
 # dual-host mock through tt-run (the distributed context, the control plane's init, the collectives, close,
 # the user's signals) and, with the C probe, OpenMPI and PRRTE alone (TT_SANITY_MPI_PREFIX picks another MPI
@@ -1250,11 +1259,16 @@ TT_FABRIC_TEST_TIMEOUT=300s run_test python3 -m pytest tests/ttnn/distributed/te
 fi # teardown-sanity-mpi
 
 ######################################
-# Teardown sanity, tt-metal (#56902): how a job of tt-metal ranks stops when one rank raises
+# Teardown sanity, tt-metal (#56902): how a tt-metal rank leaves a job that stops, in two levels (the context alone,
+# a mock mesh), each from C++ and from Python. tests/tt_metal/distributed/multiprocess/teardown_sanity/README.md.
 ######################################
 if run_group "teardown-sanity-ttmetal"; then
 
-TT_FABRIC_TEST_TIMEOUT=540s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
+# Native context and mock mesh teardown.
+TT_FABRIC_TEST_TIMEOUT=1800s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_teardown_cpp.py -v -p no:cacheprovider -p no:benchmark
+
+# ttnn Python API, recovery and interpreter shutdown.
+TT_FABRIC_TEST_TIMEOUT=1500s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
 
 fi # teardown-sanity-ttmetal
 
