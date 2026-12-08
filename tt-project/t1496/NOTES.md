@@ -201,3 +201,36 @@ State at 04:02 PST (run 5567, after the 3rd compaction):
      and hand off `waiting` on `ph2.rc` of that run.
   5. After ph2: `bash tt-project/t1496/digest1496.sh ph2`, the `ROWS flash attention phases` note, then ph3
      (`ph3=ex4s-n362-f6-e-s44`, reducer options `--base-ms 3355.1 --unprofiled-ms 4413`), the named cuts, ab-check.
+
+## Task 1501 run 5584 (04:25-04:50 PST 12-08): warm-up job 081 failed, SDPA program 5,184 B over the kernel config buffer
+
+Job 081 (chain warm1, ph1 block, 04:14-04:16 PST, 161 s, rc 6). No forward ran; the kernel cache got the 533 other kernels.
+First error line (`/home/smarton/fasth3/data/t1496/out/ph1/run.log:1483`):
+`TT_THROW: Program size (75872) too large for kernel config buffer (70688) on TENSIX, 5184 B over: runtime args 2096 B,
+semaphores 128 B, circular buffers 320 B, dataflow buffers 0 B, kernel text 73328 B (brisc 7932, ncrisc 8272, trisc0 18656,
+trisc1 21468, trisc2 16984), text-sizing group cores {[0-0 - 10-9]}, kernels ring_joint_writer, ring_joint_reader,
+ring_joint_sdpa` (`check_kernel_config_fits`, program.cpp:4183, from `MeshWorkloadImpl::compile` at the first attention
+call). Last 20 lines: the Python backtrace, `1 failed, 2 warnings in 152.94s`, `JIT cache stats: 0/533 hits`, the UMD
+cluster close.
+
+Cause: the failing program is the small 9-tile SDPA call (stock 64,400 B of kernel text + data, 3,744 B of room). The
+marks added about 1,800 B to each of its five kernels, 1,600 B of it in `emit()` (four inlined DeviceTimestampedData
+bodies). "Kernel text" in the check is ELF .text + .data; the CPU proof had the same sizes but never summed them.
+The 243-frame program would have failed too (68,900 + 2,544 B).
+
+Fix (CPU proof rerun, 40 compiles and links rc 0, `/home/smarton/fasth3/data/t1496/cc/result.json`):
+- `emit()` is one loop over four rows through one inlined time_stamped_data, `optimize("Os")`: 540 B instead of 1,600.
+  The row format is unchanged (the streaming zone CSV keeps only the first value of a data record, so no trailers).
+- The marks compile only where the op's define map has `SDPA_MIN_BLOCKED_PACK_TILES` (the large dense programs, 243 and
+  362 frames). The small 9-tile program is byte-for-byte stock again and its time is not split (it is not in the
+  1,476.4 ms bucket's 48 calls a forward).
+- `cc1496.py` now ends with a fit row per program and exits 1 under 1,500 B of room:
+  243: stock 59,000, patched 63,492 B, room 4,652; 362: 58,224 / 62,600, room 5,544; small: 64,400 / 64,400, room 3,744
+  (limit 70,688 less job 081's 2,544 B of runtime args, semaphores and buffer configs; the large programs' runtime args
+  are not known from a log, hence the margin).
+- `chain1496.sh`: a second warm-up chain is allowed (warm cap 2), since 081 ended before a kernel ran.
+
+Next: chain `warm2` (ph1 block, 1 forward) proves the build and the first forward on the device; then
+`bash tt-project/t1496/digest1496.sh ph1 --first`, judge (rc 0, T1496 rows per RISC, no saturated field, span check, time
+budget for 6 forwards), then chain `ph2 ph2=ex4s-n243-f6-e-s44`, the reducer, the ROWS note, chain `ph3`.
+0 of 2 profile jobs used.

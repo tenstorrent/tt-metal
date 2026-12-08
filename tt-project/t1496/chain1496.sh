@@ -10,14 +10,15 @@ set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=/home/smarton/fasth3/tt-metal/tt-project
 N=${1:?name}; shift; [ $# -ge 1 ] || { echo "no block"; exit 2; }
 CAP=2   # task 1496: at most 2 device jobs (one 10 s, one 15 s)
-case $N in warm*) CAP=1; for b in "$@"; do case $b in ph1=*) ;; *) echo "$N: a warm-up chain takes only ph1 blocks"; exit 2;; esac; done ;;
+case $N in warm*) CAP=2; for b in "$@"; do case $b in ph1=*) ;; *) echo "$N: a warm-up chain takes only ph1 blocks"; exit 2;; esac; done ;;
   *) for b in "$@"; do case $b in ph1=*) echo "$N: ph1 is the warm-up block (chain name warm<k>)"; exit 2;; esac; done ;; esac
 source $P/harness/templates/chain/chainlib.sh
 M=$D/$N.done; mv -f "$M" "$M.old" 2>/dev/null || true
 CHAIN_STATE=$D/$N.state; CHAIN_LOG=$D/$N.log; CHAIN_SSH=; CHAIN_SUBMIT_TRIES=1000; CHAIN_SUBMIT_WAIT=60; CHAIN_PLAN=1
 FAIL=0; ENDED=0; trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; [ $rc != 0 ] || [ $ENDED = 1 ] || rc=75; echo $rc > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
-# the cap counts the profile jobs; a chain named warm<k> is the build-only warm-up (ph1 block), one at most, outside the cap
+# the cap counts the profile jobs; a chain named warm<k> is the build-only warm-up (ph1 block), outside the cap: two at most
+# (job 081, the first, ended at the SDPA program's compile before a kernel ran, so the fixed kernels need one more)
 ran_all() { case $N in warm*) cat $D/warm*.ran 2>/dev/null;; *) ls $D/*.ran 2>/dev/null | grep -v "/warm[^/]*\.ran$" | xargs -r cat;; esac | sort -u | grep -c . || true; }
 submit() {  # the submit script, and a note the moment the broker has the job
   local out rc=0 id why
