@@ -10,6 +10,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_exp.h"
 
 namespace ckernel::sfpu {
 
@@ -19,10 +20,8 @@ namespace ckernel::sfpu {
 // b = n + f with n = rint(b) and f in [-0.5, 0.5], and a = m * 2^(ea - 127) with m in [1, 2). m * 2^f is the only
 // rounding and stays a normal value whatever a and b are; ea - 127 and n are then added to its biased exponent, which
 // is exact. Past either end of the exponent range the result saturates to a signed inf or flushes to a signed zero, as
-// the hardware does for subnormals. 2^f is exp2's fp32 minimax polynomial for an fp32 destination, and a degree-4
-// Taylor polynomial (relative error below 2^-14) for a bfloat16 one.
-template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_ldexp_(sfpi::vFloat a, sfpi::vFloat b) {
+// the hardware does for subnormals. 2^f is exp2's fp32 minimax polynomial.
+sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
     // Adding 1.5 * 2^23 rounds to an integer, to nearest even, and leaves it in the low mantissa bits as a two's
     // complement integer. Any |n| above 512 saturates either way: a's own exponent spans less than that.
     constexpr float ROUND_TO_INT = 12582912.0f;
@@ -33,20 +32,12 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_(sfpi::vFloat a, sfpi::vFloat b) {
     const sfpi::vInt ea = sfpi::exexp(a, sfpi::ExponentMode::Biased);
     const sfpi::vFloat m = sfpi::setexp(a, 127);
 
-    sfpi::vFloat r;
-    if constexpr (is_fp32_dest_acc_en) {
-        r = 0x1.41cp-13f;
-        r = r * f + 0x1.5f4p-10f;
-        r = r * f + 0x1.3b4p-7f;
-        r = r * f + sfpi::vConstFloatPrgm2;
-        r = r * f + sfpi::vConstFloatPrgm1;
-        r = r * f + sfpi::vConstFloatPrgm0;
-    } else {
-        r = 0.009618129f;
-        r = r * f + 0.05550411f;
-        r = r * f + 0.2402265f;
-        r = r * f + sfpi::vConstFloatPrgm0;
-    }
+    sfpi::vFloat r = 0x1.41cp-13f;
+    r = r * f + 0x1.5f4p-10f;
+    r = r * f + 0x1.3b4p-7f;
+    r = r * f + sfpi::vConstFloatPrgm2;
+    r = r * f + sfpi::vConstFloatPrgm1;
+    r = r * f + sfpi::vConstFloatPrgm0;
     r = r * f + 1.0f;
     const sfpi::vInt shift = ea + (sfpi::as<sfpi::vInt>(t) - ROUND_TO_INT_BITS) - 127;
 
@@ -78,6 +69,25 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_(sfpi::vFloat a, sfpi::vFloat b) {
     return result;
 }
 
+// The bfloat16 form takes ldexp(a, b) = (a * y) * y with y = 2^(b / 2). With b clamped to [-254, 254], which already
+// saturates every bfloat16 a, b / 2 is in [-127, 127], so y is computed by exp2's bfloat16 body (its mantissa split)
+// without a's exponent ever entering it, and a * y lies between a and the result. The multiplies themselves saturate
+// to a signed inf or flush to zero, and they keep a zero or an inf a as it is. The rounding of y counts twice; with a
+// cubic for 2^u instead of exp2's quadratic the result is within one bfloat16 ulp.
+sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
+    // Biased as exp2 takes it: b / 2 + 127 in [0, 254].
+    const sfpi::vFloat xlog2 = sfpi::clamp(b, -254.0f, 254.0f) * 0.5f + 127.0f;
+    const sfpi::vInt z = _float_to_int32_for_exp_21f_(xlog2);
+    const sfpi::vInt exponential_part = sfpi::exexp(sfpi::as<sfpi::vFloat>(z), sfpi::ExponentMode::Biased);
+    sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(sfpi::exman(sfpi::as<sfpi::vFloat>(z)), sfpi::RoundMode::Nearest);
+    // 2^u for u = frac / 2^23 in [0, 1), with the 2^-23 folded into the coefficients: 1 + a relative minimax cubic,
+    // within 2^-13.5 and in [1, 2) as setexp needs. exp2's own quadratic is within 2^-9.2, enough for a bfloat16 exp2
+    // but not once it is squared: near the top of the range it rounds products below the overflow midpoint up to inf.
+    frac = ((0x1.3ba90ep-73f * frac + 0x1.d23868p-49f) * frac + 0x1.63e64cp-24f) * frac + 1.0f;
+    const sfpi::vFloat y = sfpi::setexp(frac, exponential_part);
+    return a * y * y;
+}
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_sfpu_ldexp(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
@@ -86,18 +96,19 @@ inline void calculate_sfpu_ldexp(
     for (int d = 0; d < ITERATIONS; d++) {
         const sfpi::vFloat a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         const sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-        sfpi::vFloat result = _sfpu_ldexp_<is_fp32_dest_acc_en>(a, b);
-        if constexpr (!is_fp32_dest_acc_en) {
+        sfpi::vFloat result;
+        if constexpr (is_fp32_dest_acc_en) {
+            result = _sfpu_ldexp_fp32_(a, b);
+        } else {
             // SFPSTORE truncates to bfloat16; round to nearest even instead.
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+            result = sfpi::convert<sfpi::vFloat16b>(_sfpu_ldexp_bf16_(a, b), sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;
     }
 }
 
-// The fp32 polynomial's last three coefficients, the ones exp2_init loads for an fp32 destination; the bfloat16
-// polynomial uses the first.
+// The fp32 polynomial's last three coefficients, the ones exp2_init loads for an fp32 destination.
 inline void calculate_sfpu_ldexp_init() {
     sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;
     sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;

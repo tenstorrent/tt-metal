@@ -1481,8 +1481,157 @@ TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logical_or, LOGICAL_OR)
 TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(logical_xor, LOGICAL_XOR)
 TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logical_xor, LOGICAL_XOR)
 TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(ldexp, LDEXP)
-TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(ldexp, LDEXP)
-TTNN_BINARY_OP_INPLACE_IMPL(ldexp_, LDEXP)
+
+namespace {
+// A scalar exponent is known here, so ldexp(a, s) = a * 2^s is a multiply by 2^s computed on the host, as cheap as
+// the EXP2-and-multiply it replaces. 2^s is a normal multiplier for s in [-126, 127]; past that, up to |s| = 252, it is
+// taken as 2^(s - k) * 2^k with k = trunc(s / 2), both normal and of the same direction, so a * 2^(s - k) lies between
+// a and the result. Returns nothing where the fused kernel is used instead: a non-floating-point tensor, activations,
+// a non-finite s, or |s| above 252, where the result saturates.
+std::optional<std::pair<float, float>> ldexp_scalar_multipliers(
+    const Tensor& lhs,
+    operations::unary::ScalarVariant rhs,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations) {
+    if (!tt::tt_metal::is_floating_point(lhs.dtype()) || !post_activations.empty() || !lhs_activations.empty() ||
+        !rhs_activations.empty()) {
+        return std::nullopt;
+    }
+    const double s = std::visit([](auto value) { return static_cast<double>(value); }, rhs);
+    if (!std::isfinite(s) || std::abs(s) > 252.0) {
+        return std::nullopt;
+    }
+    if (s >= -126.0 && s <= 127.0) {
+        return std::pair{static_cast<float>(std::exp2(s)), 1.0f};
+    }
+    const double k = std::trunc(s / 2.0);
+    return std::pair{static_cast<float>(std::exp2(s - k)), static_cast<float>(std::exp2(k))};
+}
+}  // namespace
+
+Tensor ldexp(
+    const Tensor& lhs,
+    operations::unary::ScalarVariant rhs,
+    const std::optional<const DataType>& output_dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    if (const auto multipliers =
+            ldexp_scalar_multipliers(lhs, rhs, post_activations, lhs_activations, rhs_activations)) {
+        const auto [first, second] = *multipliers;
+        if (second == 1.0f) {
+            return ttnn::multiply(
+                lhs,
+                first,
+                output_dtype,
+                memory_config,
+                output,
+                {},
+                {},
+                {},
+                std::nullopt,
+                sub_core_grids,
+                sub_device_id);
+        }
+        const Tensor scaled = ttnn::multiply(
+            lhs,
+            first,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            {},
+            {},
+            {},
+            std::nullopt,
+            sub_core_grids,
+            sub_device_id);
+        return ttnn::multiply(
+            scaled,
+            second,
+            output_dtype,
+            memory_config,
+            output,
+            {},
+            {},
+            {},
+            std::nullopt,
+            sub_core_grids,
+            sub_device_id);
+    }
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::LDEXP,
+        output_dtype,
+        memory_config,
+        output,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        /*fast_and_approximate_mode*/ false,
+        sub_core_grids,
+        sub_device_id);
+}
+
+Tensor ldexp_(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::LDEXP,
+        std::nullopt,
+        std::nullopt,
+        lhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        /*fast_and_approximate_mode*/ false,
+        sub_core_grids,
+        sub_device_id);
+}
+
+Tensor ldexp_(
+    const Tensor& lhs,
+    operations::unary::ScalarVariant rhs,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
+    ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations,
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    if (const auto multipliers =
+            ldexp_scalar_multipliers(lhs, rhs, post_activations, lhs_activations, rhs_activations)) {
+        const auto [first, second] = *multipliers;
+        if (second == 1.0f) {
+            return ttnn::multiply_(lhs, first, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
+        }
+        ttnn::multiply_(lhs, first, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
+        return ttnn::multiply_(lhs, second, {}, {}, {}, std::nullopt, sub_core_grids, sub_device_id);
+    }
+    return ttnn::detail::invoke_binary_ng(
+        lhs,
+        rhs,
+        operations::binary::BinaryOpType::LDEXP,
+        std::nullopt,
+        std::nullopt,
+        lhs,
+        post_activations,
+        lhs_activations,
+        rhs_activations,
+        /*fast_and_approximate_mode*/ false,
+        sub_core_grids,
+        sub_device_id);
+}
 TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(logaddexp, LOGADDEXP)
 TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logaddexp, LOGADDEXP)
 TTNN_BINARY_OP_INPLACE_IMPL(logaddexp_, LOGADDEXP)
