@@ -164,3 +164,48 @@ plain 2p.
    `ttp checks --target origin/ltx-rt`, ponytail review (opus) on the diff, land branch from origin/ltx-rt with
    52bb287080ce cherry-picked, `ttp push`, `landed:` note, reply to sulphur (`ttp note --reply e60ec25e985b0916`),
    `ttp obligation receipt o569`. If a line misses: post the rows; the coordinator decides.
+
+## State at 16:55 PST 12-07 (run 5356; newest; read this first)
+- Head job done: chain jc = broker job 694, 21 clips under out/v1th, exit 0 at 16:10 PST. Rows read with the sheets,
+  3x fur crops and difference-video stills opened first. All tables in one file:
+  /home/smarton/fasth3/private/erosmax-colour/t1449/ROWS-fix.txt (316 lines; sources under
+  /home/smarton/fasth3/data/t1449/rows/fix-*.txt, face1448.txt, dev-v1th.txt).
+- Note `ROWS erosmax-colour fix` posted in 3 parts at 16:40 PST (its stamp says 17:40: corrected by a note at 16:55).
+- **Verdict: neither mode holds every rule line on three seeds; nothing landed; the coordinator decides.**
+  two-pass 8+3 LCM (chroma / frame 0 at frames 0 2 4 8 24 48 120, s44):
+    as served 1.000 1.032 1.035 1.040 1.042 1.044 1.061 | handoff 1.000 1.002 1.002 1.003 1.002 1.005 1.017 |
+    picture 1.000 1.004 1.005 1.006 1.006 1.009 1.021; chroma / picture: served 1.05 -> 1.10-1.115, handoff
+    1.047-1.065, picture 1.021-1.042; TT Console LightX2V 0.98-1.00.
+    handoff: C1 holds against frame 0 to frame 48 (MISS against the picture: frame 0 itself is 1.05), C2 MISS (0.3-0.9
+    grey levels darker in frames 0-8), C3 holds, C4 MISS (sign text +7-9 %), C5 C6 C7 hold.
+    picture: C1 MISS (1.02-1.04), C2 holds (-1.3 against -3.9), C3 misses by a hair (2.180 -> 2.133), C4 MISS (sign
+    text +22-32 %), C5 C6 C7 hold.
+  fast stream recipe 3+1 Euler: the rise as served is small (<= 1 % to frame 24, 2-2.7 % at frame 120); handoff: C2
+    and C4 MISS (sign +5-8 %); picture: chroma / picture 1.00-1.02, C2 holds (-2.7 against -6.3), C4 MISS (sign +2-3 %,
+    leaves +4-5 %); seconds 6.2-6.3 against 6.2-6.7.
+  motion scene ex2 s44: no new near-copy frames; hitch 9.09 / 9.02 / 9.25 (over 1.61 as served too).
+- Checks done this run: key unset = unchanged (v1th 2p-s44 final latents byte-identical to job 676's 2x-s44);
+  task 1448's face clips as served show no rise in any arm (face1449.py; rows/face1448.txt): the rise is
+  scene-dependent; shift1449.py: the refine also moves frame 0's mean toward the picture (0.62 -> 0.38 off), which
+  `handoff` undoes (its C2 miss); flick1449.py: window contrast and edge energy are unchanged while the sign flicker
+  rises, so the extra flicker is real change over time, not a crisper picture. Why `picture` flickers more than
+  `handoff` on two-pass (it differs by one constant latent shift) is not established.
+- Code: 52bb287080ce (the key, 99 lines) + 5a9cd0910ea7 (9 lines: an unknown value is refused before any device work;
+  the ponytail review's one block finding). New tests fail on the base 9ef37adb150f (ImportError: frame_color;
+  AttributeError: policy.refine_color), the refusal test fails on 52bb287080ce (AttributeError further down the
+  request), 12 pass on the head (run 5356 out/clip-5.log). Ponytail lane (opus): pass on 5a9cd0910ea7
+  (run 5356 ponytail.json). The device job ran on 52bb287080ce; 5a9cd0910ea7 adds only the early check.
+- Disk: lossless frames of out/v1t, v1to, v1th deleted; data folder 18G (jit 15G = device kernel cache, out 2.1G of
+  latents and logs). Nothing of this task waits in blx04's line.
+
+## Next (the coordinator's decision; nothing is armed)
+A. Variants worth one device job (same noise, hedgehog ex4 seeds 44 42 43, two-pass and fast; judge on C1 against
+   frame 0, C2, C4): (A) keep the refine's own frame 0 and give frames >= 1 the hand-off's mean plus
+   (final[0] - hand-off[0]); (S) `handoff` with the restored shift low-passed over latent frames (5-frame mean).
+   Both are a few lines in `_denoise_refine` beside the two modes. The linear latent -> chroma proxy (rows/proxy.txt)
+   is too poor to rank them offline.
+B. Or decide on C1's "against the picture" half: frame 0 is 5 % over the picture in every ErosMax arm (one pass and
+   the authors' code on CPU too); only `picture` moves it, at the cost of C4.
+C. Or land the default-off key as is (108 lines on ltx-rt's tip 9ef37adb150f): land branch from origin/ltx-rt,
+   cherry-pick 52bb287080ce and 5a9cd0910ea7, device run of one clip on that head, `ttp checks`, `ttp push`,
+   `landed:` note, reply to sulphur (`ttp note --reply e60ec25e985b0916`), `ttp obligation receipt o569`.

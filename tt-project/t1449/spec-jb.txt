@@ -1,0 +1,7 @@
+ID=t1449-jb
+TASK=t1449
+CONFIG=t1449-v1to
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t1449
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1449/tt-project/t1449/run1449.sh v1to 570 ex4s-10-f8-2x-s44,ex4s-10-f8-2i-s44 ex4s-5-f8-2x-s44
