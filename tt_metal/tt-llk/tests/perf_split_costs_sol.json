@@ -110,6 +110,6 @@
   "perf_unpack_A_sdpa": 43.0,
   "perf_unpack_tilize": 531.6,
   "perf_unpack_transpose": 8.8,
-  "perf_vif_equiv_sweep": 0.0
+  "perf_vif_equiv_sweep": 8.2
  }
 }

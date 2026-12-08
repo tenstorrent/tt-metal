@@ -1786,12 +1786,17 @@ _COMPARE_ZERO_INT32_GOLDEN = {
 }
 
 
-# Wormhole's calculate_comp_int is a different kernel. #60989 measured it through ttnn at
-# INT32_MIN: eqz / nez / ltz / gez wrong (the sign-magnitude load reads the word as 0), gtz / lez
-# right only because that and a compare overflow cancel. This harness has not been run on
-# Wormhole, so all six are non-strict there until that fix lands.
+# Wormhole's calculate_comp_int is a different kernel. At INT32_MIN its sign-magnitude load
+# reads the word as 0, so eqz / nez / ltz / gez are wrong there; gtz / lez are right, because
+# that and a compare overflow cancel.
+_COMPARE_ZERO_INT32_WORMHOLE_WRONG = {
+    MathOperation.EqualZero,
+    MathOperation.NotEqualZero,
+    MathOperation.LessThanZero,
+    MathOperation.GreaterThanEqualZero,
+}
 _COMPARE_ZERO_INT32_WORMHOLE_REASON = (
-    "Wormhole calculate_comp_int loses INT32_MIN; fix tracked in tt-metal #60989"
+    "Wormhole calculate_comp_int reads INT32_MIN as 0; fix tracked in tt-metal #60989"
 )
 
 
@@ -1804,9 +1809,12 @@ def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
     """Each Int32 comparison-to-zero op, exactly, on two's-complement words that include
     both ends of the range. The values repeat over every lane, so neighbouring rows differ.
     """
-    if TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE:
+    if (
+        TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE
+        and mathop in _COMPARE_ZERO_INT32_WORMHOLE_WRONG
+    ):
         request.node.add_marker(
-            pytest.mark.xfail(reason=_COMPARE_ZERO_INT32_WORMHOLE_REASON, strict=False)
+            pytest.mark.xfail(reason=_COMPARE_ZERO_INT32_WORMHOLE_REASON, strict=True)
         )
 
     formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
