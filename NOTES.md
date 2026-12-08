@@ -135,3 +135,4 @@ Post `ROWS erosmax-colour pixel-ramp`, `refine`, `fast-pan` (see Log for which a
 `receipt o569`, `tp-commit --check`, machine change #8150 kept with a reason, write result.json (done, `no_push`).
 
 ## Log
+- 23:24 PST: ROWS erosmax-colour pixel-ramp (3 parts), refine (3 parts), fast-pan (2 parts) posted; o569 progress recorded. Left: tp-commit --check, machine change #8150 kept with a reason, result.json, o569 receipt.
