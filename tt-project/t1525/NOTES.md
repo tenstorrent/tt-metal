@@ -54,6 +54,12 @@ Outputs: `/home/smarton/fasth3/data/t1525/out/<label>/` (`<clip>.mp4`, `<clip>.j
 2. Look first: `post-sc1/stills/*-f{40,120,200}.jpg` and the pair videos, before `BG.txt` and the VBench rows.
 3. Table per seed (seed, arm, subject, background, imaging, dS / d2, swim ratio against O, counts, `call_s`
    of S and O), pairs and table to `/home/smarton/fasth3/private/flash/background-text/`.
+   The swim rows go in twice, side by side: the export reading (`BG.txt`, the one RULE-1509 and SCENE-1525
+   name) and the lossless-luma reading (`BG-yplane.txt`, rows carry `reading=yplane`). `SAME.txt` says whether
+   S and O2 differ from O at all (bytes, frames whose luma differs, mean |dY|): say it in the table. Where O2
+   equals O byte for byte it shows no spread: NOT DECIDED by SCENE-1525, with the sheet-rule line beside it.
+   The export reading alone moves by up to 0.03 swim_mean and 0.012 static share between clips of equal luma
+   (task 1519): a gap inside that is no gap.
 4. Verdict by RULE-1509 with SCENE-1525's readings. Pass on all legs: note to sulphur. Miss or not decided:
    sulphur keeps the off keys; proposal for the user with the pairs.
 
@@ -75,3 +81,25 @@ Outputs: `/home/smarton/fasth3/data/t1525/out/<label>/` (`<clip>.mp4`, `<clip>.j
   as before. If the sequence is gone at the wake: relaunch the same command (`How it runs` above); the
   chain's state file adopts or skips what is done. yyz2-d35u08 takes no job until task 1486's note
   'FIRST: wrapper on yyz2-d35u08' says the wrapper is fixed; this task stays on blx04 for every arm.
+- 13:13 EST (run 5755): the hold was lifted (`fasth3-blx04-users-first` rc 0, box health "broker up, device
+  not held"). The live `seq1525.sh 1` had resubmitted the pilot itself: blx04 broker job 182, box blx04,
+  13:11-13:14 EST, completed exit 0 (preemptable, 600 s limit). Kept: the warm clip and O seed 43 (call
+  22.8 s; 6 forwards of about 3.2 s, denoise ends 19.6 s, decode ends 21.7 s). The chain's "3 clips kept" is
+  its own count: the optional seeds 44 and 45 were not rendered (the driver does not read the optional plan).
+  The sequence's top-up chain `ob1` renders O at seeds 44 and 45: O2, S and that top-up are 3 jobs, inside
+  the cap of 4 beyond the pilots.
+- 13:15 EST: pilot check valid: `valid=True cam_px=4.955 static_frac=0.936 swim_mean=0.0564` (58 frame pairs
+  scored). Looked at frames 0, 120 and 240 of the pilot clip: a slow sideways move along a red brick wall with
+  torn posters, painted letters, a drainpipe and a parked bicycle; nothing in the background moves by itself.
+  Scene sc1 is the scene; pilots used: 1 of 3.
+- 13:15 EST: chain `o2b1` (label `flasho2b1`, O2 at seeds 43, 44, 45) submitted blx04 broker job 189, queued
+  behind other tasks' jobs. Then `sb1` (S), then `ob1` (O top-up), then post and scoring, all by the sequence.
+- Box: every job of this task runs on blx04. The pilot's O clip of seed 43 is there and the arms of one seed
+  stay on one box; yyz2-d35u08 would need its own tree, cold caches and a second O.
+- Post step changed before any S or O2 clip existed (commit c61dcb53eb6d): `post1525.sh all` also writes
+  `BG-yplane.txt` (bgstab `--yplane --size 1344x768` on the jobs' own `.yuv` frames; no device job added) and
+  `SAME.txt` (`same1525.py`: do S and O2 differ from O, and by how much). The pilot check keeps the export
+  reading, as SCENE-1525 wrote it.
+- Wait now: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/5704/seq1525.rc`. If the
+  sequence is gone at the wake with no `seq1.end`: relaunch `seq1525.sh 1` detached (`How it runs`); the
+  chains' state files adopt or skip what is done.
