@@ -173,7 +173,7 @@ Next (in order): 1) read hashes + VBench; 2) `git fetch origin ltx-rt`; if the t
   (key MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS, off value 0), `bin/fasth3-gap-row` for the row, result.json with the chat `message`
   (base: scratch/result1510.py).
 
-## 12-08 12:40 EST (run 5775): land head rebased, review needed before the push, smoke on the land head
+## 12-08 14:10 EST (run 5775): land head rebased, review needed before the push, smoke on the land head
 
 Done in this run:
 - VBench three-seed means, ON (Q 192) / OFF (Q 256), 15 s first + last: subject 0.97353 / 0.97345, background 0.98243 / 0.98206,
@@ -202,3 +202,35 @@ Exact next step: `ttp checks --target origin/ltx-rt --detach` on 9b31af855a61 (w
 waiting on its probe with on_pass done; the review then covers 9b31af855a61 and the landing follows it. After the landing:
 `ttp note "landed: <sha> ..."`, the note to sulphur (key MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS, off value 0, read once a process),
 `bin/fasth3-gap-row` with 0.26 s saved a 15 s first + last clip.
+
+## 12-08 14:30 EST (run 5775, after the 4th compaction): state and exact next step
+
+Done
+- Code: one commit 9b31af855a61 on `ttp/t1510-flash-dense-attention-deal-q-evenly-to-t` (= `-land`), base origin/ltx-rt 48f9f6a47a13,
+  48 added lines. CPU 42 passed; the new test fails 9/9 on the base's attention file. Ponytail lane: pass ($TTP_RUN_DIR/ponytail.json).
+- Smoke of that commit: chain `chain1510e` (detached under run 5775), blx04 job 206 submitted 14:13 EST, still queued at 14:27 EST.
+  Verdict line `SMOKE1510E PASS|MISMATCH|INCOMPLETE` goes to /home/smarton/fasth3/data/t1510/RESULT5.txt (last line `CHAIN1510E DONE`).
+  On MISMATCH: render the same plan on the base 48f9f6a47a13 before judging.
+- Audio own-quality rows: /home/smarton/fasth3/data/t1510/AUDIO-1510.txt (tt-project/t1510/audio1510.sh through fasth3-cpu). Q 192 / dense:
+  loudness -15.8, -13.9, -11.8 against -15.2, -13.9, -11.6 LUFS; noise floor within 1 dB; no clipped runs. No listening or speech/sync row.
+- VBench motion smoothness per seed, Q 192 / dense: s44 0.99478 / 0.99495, s42 0.99550 / 0.99553, s43 0.99528 / 0.99539 (lower on all three,
+  by 0.00003-0.00017; seeds spread over 0.0008). Told in the hand-off message.
+- Reconcile (15 s first + last, steady clips): Q 192: 4.447 + 5 x 4.3585 = 26.240 (denoise 26.263), decode 2.021, rest 0.54, call 28.826.
+  Q 256: 4.507 + 5 x 4.4161 = 26.588 (denoise 26.615), decode 1.927, rest 0.55, call 29.088.
+- ab-check: `fasth3-reconcile bucket` warns at both lengths (339.6 ms bucket against 57.6 ms saved at 15 s; 45.5 against 0 at 10 s). The bucket
+  is an upper bound for a perfectly even deal at no cost; Q 192 takes the busiest core from 64 to 60 tile rows (even 56.5) and smaller chunks
+  cost more per row. The rest (up to 282 ms a forward) needs the kernel change: follow-up in the hand-off.
+
+Not done
+- `ttp checks --target origin/ltx-rt` on 9b31af855a61: could not run. Spill host yyz2-d26u02: `ssh` rc 255, "route (bridge or tunnel) down: the
+  loopback forward refused the connection" (port 2254). blx04's load 56-102 against the gate of 32 cores. My waiting checks run (pid 3433064)
+  was stopped by its pid after 3 min (spill rule); checks.rc 143 in run 5775 says nothing.
+- Nothing is on ltx-rt. `ttp push` and `ttp push --land` refuse until a review passes this exact commit.
+- Notes to sulphur, `landed:` note, gap row: in the `continue:` follow-up of the hand-off.
+
+Exact next step
+1. `bash /home/smarton/fasth3/data/t1510/drv-e/probe1510e.sh` (copy: tt-project/t1510/probe1510e.sh) exits 0 once checks can run.
+2. Then `bash /home/smarton/fasth3/data/t1510/drv-e/next1510e.sh`: checks HEAD is 9b31af855a61, starts `ttp checks --target origin/ltx-rt
+   --detach`, and writes the hand-off that waits on them with the final `done` in `on_pass`
+   (`python3 /home/smarton/fasth3/data/t1510/drv-e/handoff1510e.py checks`; mode `spill` writes the wait on the probe).
+3. Failed checks: fix on the code branch (one commit, code only), ponytail again if the head changes, checks again.
