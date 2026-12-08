@@ -6,7 +6,12 @@ stage1472.py. Units (each resumable, one result file):
   anc       the first picture's clean rows of the fl2va path against the ref2va path's
   y:ARM     the authors' decode of ARM's latents 0-6 with latent 0 = the first picture's clean rows (the swap, on CPU)
   m:ARM     the authors' decode of ARM's own latents 0-6
-  hold:ARM  the authors' decode of 7 x the first picture's clean rows of ARM (a still: the VAE's own round trip)
+  hold:ARM  the authors' decode of 7 x the first picture's clean rows of ARM (meant as a still; it is none: frames 1 on
+            decode 22 to 40 levels dark, so its frame 0 is not the round trip of the picture)
+  one:ARM   the authors' decode of 1 latent, the first picture's clean rows of ARM alone (the VAE's round trip of that
+            path's rows, nothing after it)
+  x:ARM     the authors' decode of ARM's latents 1-6 behind the OTHER path's clean rows of the picture at latent 0
+            (lx-fl takes lxr-fl's rows, every other arm takes lx-fl's): path of the rows against what follows them
 Numbers: mean over the frame less a 16 px border of Y_stored - (0.859 * P + 16), divided by 0.859 (full-range levels)."""
 import math
 import os
@@ -133,20 +138,36 @@ def u_dec(kind, arm):
         lm, ls = stats()
         if kind == "hold":
             z = unpatch(first_rows(arm), 1).repeat(1, 1, N, 1, 1)
+        elif kind == "one":
+            z = unpatch(first_rows(arm), 1)
+        elif kind == "x":
+            z = final(arm, N).clone()
+            z[:, :, 0] = unpatch(first_rows("lxr-fl" if arm == "lx-fl" else "lx-fl"), 1)[:, :, 0]
         else:
             z = final(arm, N).clone()
             if kind == "y":
                 z[:, :, 0] = unpatch(first_rows(arm), 1)[:, :, 0]
         t = time.time()
-        px = ((model().decode(z * ls + lm).sample.float() * STD + MEAN) * 255.0)[0].permute(1, 2, 3, 0).numpy()
+        if kind == "one":
+            # decode() needs token_drop + 1 latents for its one chunk (1 latent: no chunk, torch.cat of an empty list);
+            # the clip decoder itself is called on the single latent, as the keyframe encode calls _encode_clip on T=1.
+            try:
+                dec = model()._decode_clip(z * ls + lm)
+            except Exception as e:  # noqa: BLE001  the unit is a probe: say why and go on to the next unit
+                say("(one) %s: the authors' clip decoder refused 1 latent: %s: %s" % (arm, type(e).__name__, str(e)[:200]))
+                return
+        else:
+            dec = model().decode(z * ls + lm).sample
+        px = ((dec.float() * STD + MEAN) * 255.0)[0].permute(1, 2, 3, 0).numpy()
         ys = np.stack([16.0 + G * luma(np.clip(px[i], 0, 255)) for i in range(px.shape[0])])
         np.savez(path + ".tmp.npz", y0=ys[0].astype(np.float32), ymean=np.array([inner(y).mean() for y in ys]),
                  offs=np.array([off(y, ref) for y in ys]))
         os.replace(path + ".tmp.npz", path)
-        say("decoded %s %s: %d latents -> %d frames, %.0f s" % (kind, arm, N, px.shape[0], time.time() - t))
+        say("decoded %s %s: %d latents -> %d frames, %.0f s" % (kind, arm, z.shape[2], px.shape[0], time.time() - t))
     r = np.load(path)
     what = {"y": "latent 0 = the picture's clean rows, latents 1-6 the arm's", "m": "the arm's own latents 0-6",
-            "hold": "7 x the picture's clean rows (a still)"}[kind]
+            "hold": "7 x the picture's clean rows (a still)", "one": "1 latent: the picture's clean rows alone",
+            "x": "latent 0 = the OTHER path's clean rows of the picture, latents 1-6 the arm's"}[kind]
     say("(%s) %s, authors' decode on CPU (%s): frames 0-16 under the picture: %s" % (
         kind, arm, what, " ".join("%+.2f" % v for v in r["offs"][:17])))
     clip = device(arm, {"y": "swap0.yuv", "m": "frames.yuv"}.get(kind, "none"))
@@ -166,5 +187,5 @@ for u in UNITS:
         u_anc()
     else:
         kind, arm = u.split(":")
-        assert kind in ("y", "m", "hold") and arm in ARMS, u
+        assert kind in ("y", "m", "hold", "one", "x") and arm in ARMS, u
         u_dec(kind, arm)

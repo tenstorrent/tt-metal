@@ -1,0 +1,28 @@
+(ramp) lx-fl   frames.yuv frames 0-12 under the picture: -1.40 -0.91 -0.77 -0.79 -0.37 -0.02 -0.05 -0.07 -0.10 -0.07 +0.05 +0.05 +0.01
+(ramp) lx-fl   swap0.yuv  frames 0-12 under the picture: -1.13 -0.60 -0.44 -0.48 -0.17 +0.09 +0.04 -0.01 -0.03 -0.03 +0.08 +0.06 +0.03
+(ramp) lx-f    frames.yuv frames 0-12 under the picture: -1.80 -1.15 -1.03 -1.00 -0.76 -0.64 -0.68 -0.73 -0.75 -0.75 -0.77 -0.79 -0.83
+(ramp) lx-f    swap0.yuv  frames 0-12 under the picture: -1.18 -0.71 -0.63 -0.70 -0.56 -0.54 -0.61 -0.70 -0.70 -0.73 -0.76 -0.79 -0.82
+(ramp) lxr-rfl frames.yuv frames 0-12 under the picture: -3.94 -4.67 -5.57 -6.50 -7.41 -9.71 -10.19 -11.04 -12.33 -14.42 -15.91 -16.85 -18.20
+(ramp) lxr-rfl swap0.yuv  frames 0-12 under the picture: -2.92 -3.92 -5.00 -5.99 -7.20 -9.45 -9.94 -10.79 -12.25 -14.23 -15.81 -16.76 -18.17
+(ramp) lxr-fl  frames.yuv frames 0-12 under the picture: -3.63 -4.58 -5.68 -6.75 -7.90 -10.48 -11.35 -12.72 -14.53 -17.00 -18.88 -20.17 -21.88
+(ramp) lxr-fl  swap0.yuv  frames 0-12 under the picture: -2.94 -4.05 -5.48 -6.62 -7.76 -10.29 -11.16 -12.56 -14.49 -16.85 -18.76 -20.06 -21.85
+(ramp) lxr-rf  frames.yuv frames 0-12 under the picture: -4.86 -5.01 -13.58 -15.98 -16.94 -16.72 -16.73 -16.79 -16.92 -16.53 -16.34 -16.40 -16.57
+(ramp) lxr-rf  swap0.yuv  frames 0-12 under the picture: -3.21 -3.80 -13.56 -16.08 -17.00 -16.78 -16.79 -16.82 -16.95 -16.53 -16.33 -16.38 -16.54
+(ramp) hfr-rfl frames.yuv frames 0-12 under the picture: -3.84 -5.64 -6.15 -6.53 -6.59 -6.65 -6.63 -6.58 -6.61 -6.55 -6.61 -6.63 -6.67
+(ramp) hfr-rfl swap0.yuv  frames 0-12 under the picture: -2.71 -5.46 -5.84 -6.29 -6.35 -6.47 -6.43 -6.45 -6.45 -6.38 -6.43 -6.50 -6.51
+(ramp) hfr-fl  frames.yuv frames 0-12 under the picture: -3.05 -4.27 -5.02 -5.73 -5.75 -5.81 -5.79 -5.80 -5.82 -5.81 -5.78 -5.82 -5.86
+(ramp) hfr-fl  swap0.yuv  frames 0-12 under the picture: -2.67 -4.09 -4.88 -5.68 -5.62 -5.71 -5.67 -5.74 -5.75 -5.70 -5.66 -5.73 -5.77
+(anc) first picture's clean rows, ref2va path (lxr-fl) minus fl2va path (lx-fl): mean -0.00022, rms 0.07352 (rms of the rows 1.020), cosine 0.99740
+(anc) lx-f against its path's rows: rms 0.00000
+(anc) lxr-rfl against its path's rows: rms 0.00000
+(anc) lxr-rf against its path's rows: rms 0.00000
+(anc) hfr-rfl against its path's rows: rms 0.00000
+(anc) hfr-fl against its path's rows: rms 0.00000
+decoded y lxr-fl: 7 latents -> 22 frames, 1665 s
+(y) lxr-fl, authors' decode on CPU (latent 0 = the picture's clean rows, latents 1-6 the arm's): frames 0-16 under the picture: -2.68 -3.75 -5.25 -6.39 -7.54 -10.07 -10.93 -12.33 -14.24 -16.61 -18.52 -19.83 -21.62 -23.42 -25.01 -26.49 -28.42
+(y) lxr-fl frame 0: the device's frame -2.94 under the picture, the authors' decode of the same latents -2.68, device minus authors' -0.26 full-range levels (PSNR of the two 52.9 dB)
+decoded hold lxr-fl: 7 latents -> 22 frames, 1644 s
+(hold) lxr-fl, authors' decode on CPU (7 x the picture's clean rows (a still)): frames 0-16 under the picture: -3.16 -22.58 -35.48 -33.39 -34.13 -33.75 -40.61 -38.08 -36.69 -35.00 -42.06 -38.67 -38.25 -34.31 -41.80 -39.16 -39.47
+decoded y lx-fl: 7 latents -> 22 frames, 1588 s
+(y) lx-fl, authors' decode on CPU (latent 0 = the picture's clean rows, latents 1-6 the arm's): frames 0-16 under the picture: -0.77 -0.34 -0.24 -0.31 -0.01 +0.23 +0.19 +0.14 +0.12 +0.11 +0.23 +0.22 +0.18 +0.17 +0.12 +0.10 +0.11
+(y) lx-fl frame 0: the device's frame -1.13 under the picture, the authors' decode of the same latents -0.77, device minus authors' -0.36 full-range levels (PSNR of the two 52.4 dB)

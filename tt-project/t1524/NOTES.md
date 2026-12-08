@@ -198,3 +198,43 @@ Wait probe: `tt-project/t1524/wait1524.sh` (exit 0 once y:lxr-fl, hold:lxr-fl an
 4. `none yet` with the job ended: read the last 20 lines of tt-project/state/runs/5792/host1524.log and its first
    error line before naming a cause; a unit can be run again with `ttp detach host1524b --cores 4 -- bash
    tt-project/t1524/host1524.sh <unit>` (finished units are read from their files).
+
+## Run 5824 (12-08, 16:14 EST on): the authors' decoder rows, the swap units, the wake's one command
+
+Read so far (authors' VAE decoder on CPU, /home/smarton/fasth3/data/t1524/host/host1524.txt, copy in ROWS-host.txt):
+- (y) each clip's own latents, frame 0 under the picture: lxr-fl -2.68 (device frame -2.94, device minus authors'
+  -0.26, 52.9 dB); lx-fl -0.77 (device -1.13, device minus authors' -0.36, 52.4 dB). So the device decode is not the
+  stage (case B is out): the authors' decoder shows the same 1.9 levels between the two paths.
+- (hold) 7 x the picture's rows is no still: -3.16 at frame 0, then -22 to -40. finish1524.py's case from it is void.
+- (one) the picture's latent alone (`_decode_clip`, 1 latent -> 4 frames): -34.45 -35.20 -34.07 -32.70. No measure
+  either: the decoder needs the latents behind it.
+- (anc) ref2va minus fl2va rows of the same picture: rms 0.074 against 1.02 (cosine 0.9974).
+- Why the rows differ (code, tree bb3645e89ac9): the fl2va path stretches the first keyframe
+  (`prepare_keyframe_image(..., stretch=(i == 0))`) and encodes with `vae.encode_clips` (`_encode_keyframes`); the
+  ref2va path cover-crops (references.py, `stretch=False`) and encodes with `vae.encode_clip` (`encode_references`,
+  called in `_call_ref2va`). first.jpg is 1920x1088 (1.7647 against 1.75).
+- The measure cover-crops the picture for every arm. Mean luma less the 16 px border: stretched picture minus
+  cover-cropped -0.22 levels (per pixel they are misaligned, rms 18). So the fl2va arms (lx-fl, lx-f) read 0.22 too
+  dark: against their own picture lx-fl is about -1.2 exported and -0.55 in the authors' decoder. A still-pixel read
+  of an fl2va clip against the cropped picture is misaligned at the sides.
+
+The rule for the swap units, written 16:27 EST before either row existed (it is the docstring of finish2_1524.py):
+X1 = `x:lx-fl` frame 0 (ref2va rows of the picture in front of lx-fl's latents 1-6), X2 = `x:lxr-fl` frame 0 (fl2va
+rows in front of lxr-fl's latents 1-6), yfl = -0.77 + 0.22, x2 = X2 + 0.22, YREF = -2.68.
+rows share R = ((X1 - yfl) + (YREF - x2)) / 2, carry share K = ((x2 - yfl) + (YREF - X1)) / 2.
+CASE C (the ref2va path's rows of the picture): R <= -1.0 and K > -0.6. CASE A (the decoder carries the darker frames
+behind frame 0 into it): K <= -1.0 and R > -0.6. CASE M: anything else. Not mechanical: a row missing, X outside
+-8..+2, or the two orders of R more than 1.0 apart. My guess before the rows: X1 -2.2 to -2.6, X2 -0.9 to -1.3 (C).
+
+Running: detached job host1524c (run dir tt-project/state/runs/5824, log host1524c.log, rc file host1524c.rc), units
+`one:lxr-fl one:lx-fl x:lx-fl x:lxr-fl`, about 27 min per x unit, ends about 17:20 EST.
+
+The wake, once `ttp detach --check tt-project/state/runs/5824/host1524c.rc` passes (light tier is enough):
+1. `bash tt-project/t1524/post2_1524.sh` : runs finish2_1524.py (case, REPLY2-sulphur.txt, result.final.json), sends
+   the reply with `ttp note --reply ab375718822603d0`, puts its id in, commits. Tried with made-up rows for C, A and M.
+2. Exit 0: `cp tt-project/t1524/result.final.json $TTP_RUN_DIR/result.json`, `tp-commit --check`, done.
+3. Exit 3 (not mechanical, nothing sent): hand back `waiting` with `retry_after_s` 0 asking for the standard tier;
+   quote the finisher's line and, for a missing row, the log's last 20 lines and first error line.
+4. Exit 5: the reply went; read the id in tt-project/t1524/reply2.out, `python3 -I -B
+   tt-project/t1524/finish2_1524.py --id ID`, tp-commit the files post2 names, then step 2. Exit 6: the send failed
+   (reply2.failed); run post2 again once, then standard tier.
