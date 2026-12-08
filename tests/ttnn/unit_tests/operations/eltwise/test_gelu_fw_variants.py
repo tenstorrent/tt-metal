@@ -265,8 +265,8 @@ def test_gelu_accurate_fp32_bounds(device):
 
 
 def test_gelu_accurate_fp32_then_reciprocal(device):
-    """gelu then reciprocal in one kernel: a sanity check of the chain. recip reads only vConstFloatPrgm0 and its own
-    init programs it again, so this does not catch an op that reads what gelu_init left in vConstFloatPrgm1..3."""
+    """gelu then reciprocal in one kernel: a sanity check of the chain. recip's own init programs every vConstFloatPrgm
+    it reads, so this does not catch an op that reads what gelu_init left in vConstFloatPrgm1..3."""
     x = torch.linspace(0.5, 14.0, _GRID[0] * _GRID[1]).reshape(_GRID)
     tt_input = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     chain = [ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 0.0), ttnn.UnaryWithParam(ttnn.UnaryOpType.RECIP)]
