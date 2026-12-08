@@ -640,9 +640,41 @@ void arm-2q result and are NOT job 070's. Nothing was judged, `readq1487.judged`
 - The notes no longer say "no scoring route was up": `notes1487.sh` takes its VBench sentence from
   `tt-project/t1487/vbench.line` (one line, no `|` or `&`); without that file it says the scoring started at 05:24 PST.
 
+- 05:34 PST: second list `score2.list` (the other pan pairs and the owl, 8 clips of task 1494's CPU renders) and
+  RULE.txt line V-3, written before its scores were read: the pan drop counts as a cost of the picture gain on pan
+  clips when 2 or more of the 4 pan pairs are over 0.005 below the twin on background consistency; with 1 of 4 it is
+  one clip's row. V-3 blocks nothing.
+- 05:41 PST: push 1 landed: 15bb9b9ec9601964cb74102a7e5b4be672dc876e is the tip of origin/ltx-rt. Its notes went
+  out once (`notes1.sent`): the `landed:` note, the note to sulphur (inbox id 9baca2e0861e9e48) and progress on o569.
+- 05:42 PST: `push1487.sh 2` refused with rc 4 ("the first commit is not on origin/ltx-rt yet") although it was the
+  tip. Cause: the script's own check, `git log | grep -q` under `set -o pipefail`: grep -q ends at the first match,
+  git log dies of SIGPIPE and the pipe counts as a miss. Fixed in the driver (grep without -q). The same fix makes
+  each push copy its own head's review verdict to the run folder (push 1's file was still there).
+- 05:44 PST: push 2 started (e1004b93bcb6, 129 added lines). Marker `tt-project/t1487/push2.marker` ->
+  `tt-project/state/pushes/t1487-20261208-134424-203322.json`. It first waits on the push lock (task 1457 held it).
+
+### VBench rows (Beanfield host; arm | as-served twin; kept here because the data folder is removed at the end)
+
+| pair | subject consistency | background consistency | imaging quality | V-1 |
+|---|---|---|---|---|
+| ramp trim on blx04 (first commit) | 0.9814 \| 0.9814 | 0.9881 \| 0.9875 | 0.7889 \| 0.7891 | pass |
+| picture gain on blx04 (second commit) | 0.9813 \| 0.9814 | 0.9887 \| 0.9875 | 0.7891 \| 0.7891 | pass |
+| picture gain on CPU, hedgehog seed 44 | 0.9814 \| 0.9816 | 0.9885 \| 0.9858 | 0.7891 \| 0.7891 | pass |
+| picture gain on CPU, face | 0.9805 \| 0.9807 | 0.9689 \| 0.9660 | 0.7091 \| 0.7066 | pass |
+| picture gain on CPU, pan seed 44 | 0.8715 \| 0.8714 | 0.9082 \| 0.9180 | 0.7326 \| 0.7324 | MISS (0.0098) |
+| picture gain on CPU, pan seed 42 | 0.8844 \| 0.8849 | 0.9157 \| 0.9202 | 0.7311 \| 0.7310 | pass (0.0045) |
+| picture gain on CPU, pan seed 43 | 0.9018 \| 0.9014 | 0.9339 \| 0.9367 | 0.7320 \| 0.7318 | pass (0.0028) |
+| picture gain on CPU, pan render of 12-04 | 0.8635 \| 0.8635 | 0.9202 \| 0.9189 | 0.7205 \| 0.7200 | pass |
+| picture gain on CPU, owl | 0.9462 \| 0.9461 | 0.9286 \| 0.9300 | 0.7979 \| 0.7981 | pass |
+
+Verdict by the lines written first: V-1 8 of 9 pairs pass; V-2 not reached (largest drop 0.0098, line 0.02), so push 2
+was not held; V-3 1 of 4 pan pairs is over the line, so it is one clip's row. Said plainly in the notes: 3 of the 4
+pan pairs read lower on background consistency with the picture gain (0.003 to 0.010), none higher than +0.001.
+
 ### Exact next step
-1. Scoring done (`vb1487.rc` in run folder 5601 exists, or all 10 logs have a `VB ` line): run the reader, judge V-1
-   and V-2, write `tt-project/t1487/vbench.line`, `ttp note` the rows, `ttp obligation progress o569`.
-2. `bash tt-project/t1487/step1487.sh` as before (WAIT: commit markers and `.sent` files, same wait; LANDED: end
-   steps of "For the final hand-off", then the `done` hand-off; before it, keep the VB rows in this file, since
-   `/home/smarton/fasth3/data/t1487` is removed).
+1. `bash tt-project/t1487/wake1487.sh` exits 0 (push 2 ended): `export TTP_RUN_DIR=<this run's folder>;
+   bash tt-project/t1487/step1487.sh`. LANDED: it sent the second commit's notes (landed note, sulphur note, receipt
+   on o569). Exit 3: read the push log, never go around the checks.
+2. After LANDED: commit `notes2.sent`, then the end steps of "For the final hand-off" above (task branch push,
+   remove `/home/smarton/fasth3/data/t1487`, close ledger entries 8154 and 8155, remove the two land worktrees,
+   `tp-commit --check`) and the `done` hand-off with the chat `message`.
