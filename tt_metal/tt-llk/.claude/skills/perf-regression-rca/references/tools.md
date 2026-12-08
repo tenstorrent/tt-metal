@@ -48,8 +48,9 @@
 - Before you analyse a queue run, check that the group commit holds the PR's latest commit
   (`git merge-base --is-ancestor <pr commit> <group commit>`); the author may have pushed a fix
   after the group was made. A re-queued group with the same PR code gives the same numbers.
-- The report labels a baseline "stale" only when it finds none for the group base. A
-  "merge baseline" can still be some commits older: count them and diff the LLK paths.
+- The merge baseline is the newest first-parent commit at or before the group base that changed
+  an LLK perf input (`.github/scripts/llk-perf-baseline-commits.sh`), so it can be older than
+  the base. "Stale" means that commit has no baseline yet and an older one was used.
 - Only Blackhole blocks (`fail_on_regression` in `merge-gate.yaml`). A Wormhole regression
   is reported to Slack and the PR merges. Check the PR state before you post a comment.
 
