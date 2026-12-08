@@ -212,6 +212,7 @@ if(TARGET benchmark::benchmark)
         benchmark/from_vector_benchmark.cpp
         benchmark/adamw_benchmark.cpp
         benchmark/frobenius_normalize_benchmark.cpp
+        benchmark/clip_grad_norm_benchmark.cpp
         benchmark/polynorm_fusion_benchmark.cpp
         benchmark/rmsnorm_benchmark.cpp
         benchmark/grad_skipping_benchmark.cpp
