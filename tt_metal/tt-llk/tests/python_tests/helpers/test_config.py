@@ -81,6 +81,7 @@ from .harness_files import (
     bundled_include_ids,
     harness_files_root,
     harness_is_installed,
+    helpers_tree_digest,
 )
 from .llk_params import (
     DestAccumulation,
@@ -1094,6 +1095,28 @@ class TestConfig:
                     f"The ELFs in {TestConfig.ARTEFACTS_DIR} were built with SFPI {built_version}, "
                     f"not with the installed {version}; run the compile producer again to rebuild them."
                 )
+
+    @staticmethod
+    def check_harness_build() -> None:
+        """Once per session, on the controller: a producer records the helper tree it builds with, and a
+        consumer reports ELFs built with another one.
+
+        Variant ids do not cover the firmware sources or the linker scripts, and ``brisc.elf`` has
+        no id, so a consumer with another harness build would otherwise run the producer's ELFs unnoticed.
+        """
+        if TestConfig.HASH_ONLY:
+            return
+        built_with = TestConfig.ARTEFACTS_DIR / "harness-helpers.sha256"
+        digest = helpers_tree_digest(TestConfig.HELPERS)
+        if TestConfig.BUILD_MODE != BuildMode.CONSUME:
+            built_with.write_text(f"{digest}\n")
+        elif built_with.is_file() and built_with.read_text().strip() != digest:
+            logger.warning(
+                "The ELFs in {} were built with another harness: its helper tree (firmware sources, linker "
+                "scripts, headers) differs from {}; run the compile producer again to rebuild them.",
+                TestConfig.ARTEFACTS_DIR,
+                TestConfig.HELPERS,
+            )
 
     @staticmethod
     def setup_mode(

@@ -642,6 +642,7 @@ def pytest_configure(config):
             TestConfig.check_toolchain()
         except RuntimeError as error:
             raise pytest.UsageError(str(error)) from error
+        TestConfig.check_harness_build()
 
     TestConfig.TEST_TARGET.update_from_pytest_config(config)
 

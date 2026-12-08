@@ -20,15 +20,19 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-_BUILDER = Path(__file__).resolve().parents[2] / "harness_wheel" / "make_wheel.py"
-_spec = importlib.util.spec_from_file_location("build_wheel", _BUILDER)
-build_wheel = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(build_wheel)
+_SCRIPTS = Path(__file__).resolve().parents[2] / "harness_wheel"
 
-_NEWEST = _BUILDER.with_name("newest_release.py")
-_spec = importlib.util.spec_from_file_location("newest_release", _NEWEST)
-newest_release = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(newest_release)
+
+def _load_script(name: str):
+    """A script of ``tests/harness_wheel``, which is not a package, as a module."""
+    spec = importlib.util.spec_from_file_location(name, _SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+build_wheel = _load_script("make_wheel")
+newest_release = _load_script("newest_release")
 
 VERSION = build_wheel.Version(number=(1, 2, 3), committed=0, commit=0xABC << 148)
 DIST_INFO = f"tt_llk_test_harness-{VERSION}.dist-info"

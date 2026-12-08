@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from helpers import toolchain
+from helpers import test_config, toolchain
 from helpers.test_config import BuildMode, TestConfig
 
 LLK_ROOT = Path(__file__).resolve().parents[3]
@@ -111,6 +111,11 @@ def test_a_compiler_that_is_not_sfpi_is_named(tmp_path):
         (NEWER, MINIMUM, False, 1, None),
         ("0.0.0-trial", NEWER, False, 1, None),
         (NEWER, MINIMUM, True, 0, "not the release LLK_HOME pins"),
+        # Strict passes only what is shown to be the pinned release.
+        (f"{NEWER}[5]", NEWER, True, 0, None),
+        (f"{NEWER}-rc1[7]", NEWER, True, 0, "not a numbered release"),
+        (NEWER, None, True, 0, "no readable pin"),
+        (NEWER, "trial", True, 0, "no readable pin"),
         (OLDER, None, False, 0, "older than"),
     ],
 )
@@ -245,6 +250,31 @@ def test_a_consumer_reports_elfs_of_another_release(session, monkeypatch, warnin
     assert len(warnings) == 1 and "were built with SFPI" in warnings[0]
     # The record is the producer's; a consumer must not rewrite it to match itself.
     assert built_with.read_text().strip() == MINIMUM
+
+
+def test_a_consumer_reports_elfs_of_another_harness_build(
+    session, monkeypatch, warnings
+):
+    """Firmware sources and linker scripts are in no variant id; only this record tells two harness builds apart."""
+    monkeypatch.setattr(test_config, "logger", toolchain.logger)
+    # Two builds of the harness: the same names, another memory map.
+    for build in ("producer", "consumer"):
+        (session / build / "ld").mkdir(parents=True)
+        (session / build / "ld/sections.ld").write_text(f"the {build}'s")
+    monkeypatch.setattr(TestConfig, "HELPERS", session / "producer")
+    built_with = session / "artefacts/harness-helpers.sha256"
+
+    TestConfig.check_harness_build()
+    recorded = built_with.read_text()
+    monkeypatch.setattr(TestConfig, "BUILD_MODE", BuildMode.CONSUME)
+    TestConfig.check_harness_build()
+    assert not warnings
+
+    monkeypatch.setattr(TestConfig, "HELPERS", session / "consumer")
+    TestConfig.check_harness_build()
+    assert len(warnings) == 1 and "built with another harness" in warnings[0]
+    # The record is the producer's; a consumer must not rewrite it to match itself.
+    assert built_with.read_text() == recorded
 
 
 def test_installer_does_not_replace_a_directory_that_is_not_sfpi(tmp_path):
