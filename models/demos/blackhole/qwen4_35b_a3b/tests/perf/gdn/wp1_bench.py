@@ -16,6 +16,7 @@
   RW / RX [pre, gdn_step A, (copy,) gdn_step B with in/out row bases, post]  L-B alone / on top of L-A (no shift.up / shift.down / add); --only R0,RN,RW,RN2,RW2 -> rowbase_saved_us_RN_RW
                                    (D-85 expected 9.0 us per layer at B = 4), --only R0,RR,RX,RR2,RX2 -> the increment over L-A
   RO1 / RO2 (+ b) = RN / RN2 built with QWEN4_GDN_OUTLINE=1 / 2 (TRISC binary shrink, bit-identical; --only R0,RN,RO2,RN2,RO2b -> outline_saved_us_L2_*; analytic ~0.17 us per KB)
+  RF / RFb (RFR / RFRb) = RN (RR) built with QWEN4_GDN_FILL_UNROLL=1 (F1, reader fill loops unrolled x16, bit-identical): ABBA --only R0,RN,RF,RFb,RN2 -> fill_saved_*_us_naive (| R0,RR,RFR,RFRb,RR2 -> _shipped); gate >= 4.0 us per layer
   RT / RT2 (+ RTR / RTR2 on top of L-A) = RN / RN2 (RR / RR2) built with QWEN4_GDN_TAPS_PACKED=1 (E1: the 4 taps of the item's 12 conv tiles as one packed image read; --only R0,RN,RT,RN2,RT2 -> taps_saved_us_*)
   RD / RD2 = RN / RN2 built with QWEN4_GDN_DEPTH_IN_ITEMS=1 (state-in CBs sized by the busiest core's items: host-only, no kernel change, expected 0 us);
                                    alternating A/B: --only R0,RN,RD,RN2,RD2 -> depth_saved_us_* (informational; the gain is L1 headroom: 131,072 B per core at B <= 8)
@@ -319,6 +320,10 @@ ABLATE_MASKS = (
     32483,
 )
 
+FILL_GATE_US = (
+    4.0  # F1 pass bar, us per layer (0.12 ms/round at 30 layers, 2 x the ~2 us replay-only noise), fixed before the run
+)
+
 UNITS = {
     "S": lambda s: (s.sep(),),
     "B": lambda s: (s.sep(), s.call()),
@@ -341,6 +346,15 @@ UNITS = {
         for lvl in (1, 2)
         for w in ("", "b")
     },  # TRISC binary shrink: RN with QWEN4_GDN_OUTLINE=lvl (RO<lvl>b = the second window of the alternating A/B)
+    **{
+        f"RF{kind}{w}": with_env(
+            "QWEN4_GDN_FILL_UNROLL",
+            "1",
+            (lambda s: (s.pre(), s.redirect(), s.post())) if kind else (lambda s: (s.pre(), s.naive(), s.post())),
+        )
+        for kind in ("", "R")
+        for w in ("", "b")
+    },  # F1: RN (RFR: RR, the shipped L-A chain) built with QWEN4_GDN_FILL_UNROLL=1; RF / RFb / RFR / RFRb = the two windows of an ABBA: --only R0,RN,RF,RFb,RN2 | R0,RR,RFR,RFRb,RR2
     "RT": with_env(
         "QWEN4_GDN_TAPS_PACKED", "1", lambda s: (s.pre(), s.naive(), s.post())
     ),  # E1: RN with the packed tap image (one read per item)
@@ -501,6 +515,23 @@ try:
             if {a, b} <= set(res):
                 summary[f"outline_saved_us_L{lvl}_{a}"] = round(res[a]["median_us"] - res[b]["median_us"], 2)
                 summary[f"outline_saved_min_us_L{lvl}_{a}"] = round(res[a]["min_us"] - res[b]["min_us"], 2)
+    for tag, base, arms in (("naive", ("RN", "RN2"), ("RF", "RFb")), ("shipped", ("RR", "RR2"), ("RFR", "RFRb"))):
+        # F1 fill unroll, ABBA (A = flag off, B = flag on): saved_us per layer = mean(A windows) - mean(B windows), median and min
+        if set(base) | set(arms) <= set(res):
+            for stat in ("median_us", "min_us"):
+                summary[f"fill_saved_{stat[:-3]}_us_{tag}"] = round(
+                    sum(res[n][stat] for n in base) / 2 - sum(res[n][stat] for n in arms) / 2, 2
+                )
+            summary[f"fill_windows_us_{tag}"] = {n: res[n]["median_us"] for n in (*base, *arms)}
+    if "fill_saved_median_us_shipped" in summary or "fill_saved_median_us_naive" in summary:
+        gate_key = (
+            "fill_saved_median_us_shipped"
+            if "fill_saved_median_us_shipped" in summary
+            else "fill_saved_median_us_naive"
+        )
+        summary["fill_gate_us_per_layer"] = FILL_GATE_US  # fixed before any run (PROLOGUE_HOIST_PLAN.md section 5)
+        summary["fill_gate_key"] = gate_key
+        summary["fill_gate_pass"] = summary[gate_key] >= FILL_GATE_US
     if {"R0", "RS"} <= set(res):
         summary["step2_layer_us"] = round(res["RS"]["median_us"] - res["R0"]["median_us"], 2)
     if "RB" in res:
