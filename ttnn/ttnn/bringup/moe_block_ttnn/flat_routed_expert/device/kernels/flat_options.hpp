@@ -152,5 +152,7 @@ constexpr bool hands_y_to_combine = combine_handoff_arg != 0;
 constexpr uint32_t ring_source = get_named_compile_time_arg_val("ring_source");
 // ring_source: w2's stored 4-tile rows per (ring core, expert) (the K tiles padded to whole 7-row blocks)
 constexpr uint32_t ring_w2_rows = get_named_compile_time_arg_val("ring_w2_rows");
+// ring_source: expert slots a chip in rel7's tensors (>= local_experts: replicas past the home experts)
+constexpr uint32_t ring_w2_experts = get_named_compile_time_arg_val("ring_w2_experts");
 
 }  // namespace flat_options

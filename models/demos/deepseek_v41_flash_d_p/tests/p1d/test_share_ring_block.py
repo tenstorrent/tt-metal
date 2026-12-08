@@ -6,8 +6,12 @@
 # in both bfp4 layouts (every 16-value group along K and along N holds one value of the largest exponent), the same
 # input. Per arm: PCC vs the fp32 reference, then traced replays timed (ms per block call = MoE ms per layer per chunk).
 # Then PCC ring vs own. One process, both arms (the routing and the input are the same).
+# Arm ring_rc: rel7's ring tensors with DSV41_MOE_RC's 12 + R slots a chip (R more distinct experts after the 12 home
+# experts, never routed by P): bit-equal to ring when P strides w2 by the tensor's slots.
 # Env:
-#   SHARE_ARMS      "own,ring"   arms in order (own: P's layout; ring: rel7's ring tensors in place)
+#   SHARE_ARMS      "own,ring"   arms in order (own: P's layout; ring: rel7's ring tensors in place; ring_rc: 12 + R
+#                                slots)
+#   SHARE_RC_SLOTS  2            ring_rc: R, the replica slots a chip
 #   SHARE_CHUNK     5120         chunk tokens (the block's)
 #   SHARE_PAYLOAD   5184         fabric payload (p7demo / P-in-rel7)
 #   SHARE_L1_SMALL  20480        l1_small (P-in-rel7)
@@ -44,6 +48,7 @@ REPS = int(os.environ.get("SHARE_REPS", "400"))
 SYNC = int(os.environ.get("SHARE_SYNC", "50"))
 DATA = os.environ.get("SHARE_DATA", "exact")
 MODE = os.environ.get("PFAB_MODE", "device")
+RC_SLOTS = int(os.environ.get("SHARE_RC_SLOTS", "2"))
 RING = 40
 M = MODELS["dsv41_flash"]
 
@@ -86,6 +91,15 @@ def host_weights(epc, perm):
     gate = _bf16_gate(E, H, g)
     shared = _bf16_experts(1, H, K.SHARED_EXPERT_INTERMEDIATE_SIZE, g)[0]
     return {"gate_weights": gate, "routed_expert_weights": routed, "shared_expert_weights": shared}, base
+
+
+def replica_experts(n):
+    """n exact-value experts unlike the base ones: what a replica slot holds (another chip's expert in rc)."""
+    g = torch.Generator().manual_seed(29)
+    return [
+        {"gate_proj": exact_matrix(I, H, g), "up_proj": exact_matrix(I, H, g), "down_proj": exact_matrix(H, I, g)}
+        for _ in range(n)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -233,7 +247,7 @@ def _run(mesh_device):
         t0 = time.time()
         if arm == "own":
             layout = mb.FlatLayoutOptions(weights_nk=True, x_min_piece_bytes=xmp)
-        elif arm == "ring":
+        elif arm in ("ring", "ring_rc"):
             layout = mb.FlatLayoutOptions(x_min_piece_bytes=xmp, ring_source=RING)
         else:
             raise ValueError(arm)
@@ -260,7 +274,10 @@ def _run(mesh_device):
             )
         )
         t1 = time.time()
-        w_gu, w_d = _own_weights(mesh_device, lay, base, fw) if arm == "own" else _ring_weights(mesh_device, base)
+        if arm == "own":
+            w_gu, w_d = _own_weights(mesh_device, lay, base, fw)
+        else:
+            w_gu, w_d = _ring_weights(mesh_device, base + (replica_experts(RC_SLOTS) if arm == "ring_rc" else []))
         t2 = time.time()
         g = sd["gate_weights"]
         s = sd["shared_expert_weights"]
@@ -343,6 +360,16 @@ def _run(mesh_device):
             results["ring_vs_own"]["traced_delta_pct"] = 100.0 * (
                 results["ring"]["traced_ms_med"] / results["own"]["traced_ms_med"] - 1.0
             )
+    if "ring" in outs and "ring_rc" in outs:
+        results["ring_rc_vs_ring"] = {
+            "slots": len(base) + RC_SLOTS,
+            "max_abs": float((outs["ring"] - outs["ring_rc"]).abs().max()),
+            "bit_equal": bool(torch.equal(outs["ring"], outs["ring_rc"])),
+        }
+        if "traced_ms_med" in results.get("ring", {}) and "traced_ms_med" in results.get("ring_rc", {}):
+            results["ring_rc_vs_ring"]["traced_delta_pct"] = 100.0 * (
+                results["ring_rc"]["traced_ms_med"] / results["ring"]["traced_ms_med"] - 1.0
+            )
     line = json.dumps(results)
     logger.info(f"SHARE_RESULT {ID}: {line}")
     print(f"SHARE_RESULT {ID}: {line}", flush=True)
@@ -351,3 +378,5 @@ def _run(mesh_device):
     if MODE == "device" and DATA == "exact":
         for arm in ARMS:
             assert results[arm]["finite"] and results[arm]["pcc_ref"] >= M.pcc, f"{arm}: {results[arm]}"
+        if "ring_rc_vs_ring" in results:
+            assert results["ring_rc_vs_ring"]["bit_equal"], results["ring_rc_vs_ring"]

@@ -59,8 +59,9 @@ void kernel_main() {
     };
     // (bring-up, pone share: flat_options::ring_source) rel7's w2 read in place: this core's two ring cores' streams,
     // arg 1 their banks and arg 2 their index in their bank's shard (a byte each). Stream s of expert e holds
-    // ring_w2_rows stored rows of 4 hidden tiles at ((index_s x E + e) x ring_w2_rows) rows of the shard, in its ring
-    // core's K order; a weight block is down_k_block_tiles rows of each stream, stream 0's then stream 1's.
+    // ring_w2_rows stored rows of 4 hidden tiles at ((index_s x S + e) x ring_w2_rows) rows of the shard (S: the
+    // tensor's expert slots a chip), in its ring core's K order; a weight block is down_k_block_tiles rows of each
+    // stream, stream 0's then stream 1's.
     constexpr bool ring = flat_options::ring_source != 0;
     constexpr uint32_t ring_row_bytes = 4 * tile_bytes;
     constexpr uint32_t ring_stream_bytes = flat_options::down_k_block_tiles * ring_row_bytes;
@@ -72,9 +73,9 @@ void kernel_main() {
         const uint32_t slot = (ring_slots >> (8 * stream)) & 0xFF;
         return get_noc_addr_from_bank_id<true>(
             (ring_banks >> (8 * stream)) & 0xFF,
-            ring_w2_base + ((slot * local_experts + expert) * flat_options::ring_w2_rows +
-                         block * flat_options::down_k_block_tiles) *
-                            ring_row_bytes);
+            ring_w2_base + ((slot * flat_options::ring_w2_experts + expert) * flat_options::ring_w2_rows +
+                            block * flat_options::down_k_block_tiles) *
+                               ring_row_bytes);
     };
 
     constexpr uint32_t schedule_args = 3;
