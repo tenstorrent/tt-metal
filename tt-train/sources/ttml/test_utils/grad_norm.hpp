@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "autograd/tensor.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "test_utils/device_tensors.hpp"
 #include "test_utils/program_cache.hpp"
@@ -77,6 +78,34 @@ inline double pow_sum_fp64(const std::vector<xt::xarray<float>>& values, double 
 // Element 0 of a single-device tensor, such as an op's one-value result.
 inline float first_value(const ttnn::Tensor& tensor) {
     return ttml::core::to_vector(tensor).front();
+}
+
+// A trainable parameter whose gradient is `grad`. clip_grad_norm reads each parameter's placement from its value, so
+// the value is placed like the gradient, as in a real model.
+inline ttml::autograd::TensorPtr make_param(const ttnn::Tensor& grad) {
+    auto value = ttml::core::zeros(grad.logical_shape(), grad.device());
+    value.update_tensor_topology(grad.tensor_topology());
+    auto param = ttml::autograd::create_tensor(value);
+    param->set_grad(grad);
+    param->set_requires_grad(true);
+    return param;
+}
+
+// The fp32 norm clip_grad_norm returned, on each device: get_value() would give its bf16 view.
+inline std::vector<float> norm_values(const ttml::autograd::TensorPtr& norm) {
+    std::vector<float> values;
+    for (const auto& device_values : ttml::core::to_xtensor(
+             norm->get_value(ttml::autograd::PreferredPrecision::NATIVE), ttml::core::IdentityComposer{})) {
+        values.push_back(device_values.flat(0));
+    }
+    return values;
+}
+
+// norm_values on a single device.
+inline float norm_value(const ttml::autograd::TensorPtr& norm) {
+    const auto values = norm_values(norm);
+    EXPECT_EQ(values.size(), 1U);
+    return values.front();
 }
 
 // g * coef as the device computes it: an fp32 product rounded to nearest even, which for bf16 gradients the packer

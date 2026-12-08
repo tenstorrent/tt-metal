@@ -4,130 +4,169 @@
 
 #include "core/clip_grad_norm.hpp"
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
 #include <xtensor/containers/xarray.hpp>
-#include <xtensor/views/xview.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
-#include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "metal/ops/clip_grad_norm/device/clip_grad_norm_layout.hpp"
+#include "test_utils/device_tensors.hpp"
+#include "test_utils/grad_norm.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
-#include "ttnn/operations/copy/typecast/typecast.hpp"
 
-class ClipGradNormTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        ttml::autograd::ctx().open_device();
+using namespace ttml;
+
+namespace {
+
+using Shape = std::vector<uint32_t>;
+using test_utils::kNormRtol;
+using test_utils::make_param;
+using test_utils::norm_value;
+
+class ClipGradNormTest : public test_utils::DeviceSuiteTest {};
+
+}  // namespace
+
+// bf16 and fp32 gradients in one call share one norm and one coefficient, and each keeps its dtype: fp32 gradients
+// are clipped in fp32, not as their bf16 cast. The norm is that of the values the device holds.
+TEST_F(ClipGradNormTest, MixedBf16AndFp32Gradients) {
+    const auto dtype_of = [](size_t i) { return i % 2U == 0U ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16; };
+    serialization::NamedParameters parameters;
+    std::vector<ttnn::Tensor> grads;
+    for (size_t i = 0; i < 4U; ++i) {
+        const auto values = test_utils::make_uniform_xarray<float>(
+            Shape{1U, 1U, 64U, 96U}, -1.0F, 1.0F, 40U + static_cast<uint32_t>(i));
+        grads.push_back(test_utils::to_device(values, dtype_of(i)));
+        parameters[std::to_string(i)] = make_param(grads.back());
     }
+    const auto before = test_utils::host_values(grads);
+    const double expected_norm = std::sqrt(test_utils::pow_sum_fp64(before, 2.0));
+    const auto max_norm = static_cast<float>(0.5 * expected_norm);
 
-    void TearDown() override {
-        ttml::autograd::ctx().close_device();
-    }
-};
+    const float norm = norm_value(core::clip_grad_norm(parameters, max_norm, 2.0F));
 
-TEST_F(ClipGradNormTest, ClipGradNorm_GENEROUS_TOLERANCE) {
-    using namespace ttml;
-
-    auto* device = &autograd::ctx().get_device();
-
-    // Test tensors with manually set gradients
-    const uint32_t num_tensors = 3U;
-    const uint32_t tensor_size = 4U;
-    std::vector<autograd::TensorPtr> tensors;
-    tensors.reserve(num_tensors);
-    std::vector<xt::xarray<float>> expected_grads = {
-        {1.0F, 2.0F, 3.0F, 4.0F}, {-2.0F, -3.0F, -4.0F, 5.0F}, {0.5F, -1.5F, 2.5F, -3.5F}};
-
-    // Compute reference total p2 norm manually; the "total norm" in pytorch
-    // parlance is the L2 norm of tensor obtained by concatenating all the grads
-    // together.
-    auto p2_norm = [](const xt::xarray<float>& grad) { return std::sqrt(xt::sum(grad * grad)()); };
-
-    auto concatenated_grads = core::concat(expected_grads);
-
-    float expected_total_p2_norm = p2_norm(concatenated_grads);
-
-    // reshape grads to 4D, required for compatibility with ttnn ops.
-    for (auto& grad : expected_grads) {
-        grad.reshape({1U, 1U, 1U, tensor_size});
-    }
-
-    // Create tensors and set their gradients
-    for (uint32_t i = 0; i < num_tensors; i++) {
-        auto tensor = autograd::create_tensor(core::zeros(ttnn::Shape({1U, 1U, 1U, tensor_size}), device));
-        auto grad_tensor = core::from_xtensor(expected_grads[i], device);
-        tensor->set_grad(grad_tensor);
-        tensor->set_requires_grad(true);
-        tensors.push_back(tensor);
-    }
-
-    // Set max norm to be half of the actual norm to force clipping
-    float max_norm = expected_total_p2_norm / 2.0F;
-    float scale = max_norm / expected_total_p2_norm;
-
-    // Compute expected clipped gradients
-    std::vector<xt::xarray<float>> expected_clipped_grads;
-    expected_clipped_grads.reserve(expected_grads.size());
-    for (const auto& grad : expected_grads) {
-        expected_clipped_grads.push_back(grad * scale);
-    }
-
-    // Run clip_grad_norm
-    serialization::NamedParameters named_params;
-    for (uint32_t i = 0; i < num_tensors; i++) {
-        named_params[std::to_string(i)] = tensors[i];
-    }
-    auto result = core::clip_grad_norm(named_params, max_norm, 2.0F);
-    float computed_total_norm = core::to_vector(result->get_value()).front();
-
-    // Verify total norm is approx. correct
-    // Total norm is a lot further off due to compounded bf16 errors
-    EXPECT_NEAR(computed_total_norm, expected_total_p2_norm, 4e-1F);
-
-    // Verify gradients were scaled approx. correctly
-    for (uint32_t i = 0; i < num_tensors; i++) {
-        auto grad_data = core::to_xtensor(tensors[i]->get_grad());
-        EXPECT_TRUE(xt::allclose(grad_data, expected_clipped_grads[i], 7e-2F));
+    EXPECT_NEAR(norm, expected_norm, kNormRtol * expected_norm);
+    for (const auto dtype : {ttnn::DataType::FLOAT32, ttnn::DataType::BFLOAT16}) {
+        std::vector<xt::xarray<float>> dtype_before;
+        std::vector<xt::xarray<float>> dtype_after;
+        for (size_t i = 0; i < grads.size(); ++i) {
+            if (dtype_of(i) != dtype) {
+                continue;
+            }
+            const auto& grad = parameters.at(std::to_string(i))->get_grad();
+            ASSERT_EQ(grad.dtype(), dtype) << "gradient " << i;
+            dtype_before.push_back(before[i]);
+            dtype_after.push_back(core::to_xtensor(grad));
+        }
+        test_utils::expect_scaled_by_one_coefficient(dtype_before, dtype_after, max_norm, norm, dtype);
     }
 }
 
-// With reduce_dtype float32 the gradients can reach clip_grad_norm in fp32. moreh_clip_grad_norm takes bf16 ones, so
-// clip_grad_norm rounds each fp32 gradient to bf16 first: it must clip exactly as it does the same gradients cast to
-// bf16 beforehand, and leave bf16 gradients behind.
-TEST_F(ClipGradNormTest, Fp32GradientsClipAsTheirBf16Cast) {
-    using namespace ttml;
-    auto* device = &autograd::ctx().get_device();
-    const std::array<std::size_t, 4> shape = {1U, 1U, 32U, 64U};
+// error_if_nonfinite throws before anything is scaled. At p = 3 that needs clip_grads to catch the non-finite total
+// itself: the SFPU power reads inf as 2^128, whose cube root is finite.
+TEST_F(ClipGradNormTest, NonfiniteGradientThrows) {
+    auto values = test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 32U, 64U}, -1.0F, 1.0F, 70U);
+    values(0, 0, 5, 7) = std::numeric_limits<float>::infinity();
+    const auto finite = test_utils::to_device(
+        test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 32U, 64U}, -1.0F, 1.0F, 71U), ttnn::DataType::BFLOAT16);
+    serialization::NamedParameters parameters;
+    parameters["inf"] = make_param(test_utils::to_device(values, ttnn::DataType::BFLOAT16));
+    parameters["finite"] = make_param(finite);
+    const auto finite_before = core::to_xtensor(finite);
 
-    serialization::NamedParameters fp32_parameters;
-    serialization::NamedParameters bf16_parameters;
-    for (uint32_t i = 0; i < 3U; ++i) {
-        const auto values = test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, 20U + i);
-        const auto fp32_grad = core::from_xtensor<float, ttnn::DataType::FLOAT32>(values, device);
-        auto fp32_tensor = autograd::create_tensor(core::zeros(ttnn::Shape({1U, 1U, 32U, 64U}), device), true);
-        auto bf16_tensor = autograd::create_tensor(core::zeros(ttnn::Shape({1U, 1U, 32U, 64U}), device), true);
-        fp32_tensor->set_grad(fp32_grad);
-        bf16_tensor->set_grad(ttnn::typecast(fp32_grad, ttnn::DataType::BFLOAT16));
-        fp32_parameters[std::to_string(i)] = fp32_tensor;
-        bf16_parameters[std::to_string(i)] = bf16_tensor;
+    EXPECT_THROW(core::clip_grad_norm(parameters, 1.0F, 3.0F), std::runtime_error);
+    test_utils::expect_unchanged(finite, finite_before, "the finite gradient");
+}
+
+// Two parameters can share one gradient buffer: the backward of a + b hands the same gradient to both. Like torch,
+// the norm counts it once per parameter, but it is scaled only once.
+TEST_F(ClipGradNormTest, SharedGradientBufferIsScaledOnce) {
+    const auto shared = test_utils::to_device(
+        test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 32U, 64U}, -1.0F, 1.0F, 80U), ttnn::DataType::BFLOAT16);
+    const auto own = test_utils::to_device(
+        test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 64U, 32U}, -1.0F, 1.0F, 81U), ttnn::DataType::BFLOAT16);
+    serialization::NamedParameters parameters;
+    parameters["a"] = make_param(shared);
+    parameters["b"] = make_param(shared);
+    parameters["c"] = make_param(own);
+    ASSERT_EQ(parameters.at("a")->get_grad().buffer()->address(), parameters.at("b")->get_grad().buffer()->address());
+    const auto before = test_utils::host_values({shared, own});
+    const double expected_norm =
+        std::sqrt(2.0 * test_utils::pow_sum_fp64(before[0], 2.0) + test_utils::pow_sum_fp64(before[1], 2.0));
+    const auto max_norm = static_cast<float>(0.5 * expected_norm);
+
+    const float norm = norm_value(core::clip_grad_norm(parameters, max_norm, 2.0F));
+
+    EXPECT_NEAR(norm, expected_norm, kNormRtol * expected_norm);
+    test_utils::expect_scaled_by_one_coefficient(
+        before, test_utils::host_values({shared, own}), max_norm, norm, ttnn::DataType::BFLOAT16);
+}
+
+// Hundreds of gradients, as in a model, in the padded and batched shapes of kMixedGradShapes with poisoned padding.
+// Each core gets several blocks of tiles from several gradients, so blocks cross from one gradient to the next.
+TEST_F(ClipGradNormTest, ManyGradients) {
+    const auto& shapes = test_utils::kMixedGradShapes;
+    serialization::NamedParameters parameters;
+    std::vector<ttnn::Tensor> grads;
+    for (uint32_t i = 0; i < 300U; ++i) {
+        grads.push_back(test_utils::make_padded_grad(shapes[i % shapes.size()], ttnn::DataType::BFLOAT16, 100U + i));
+        parameters[fmt::format("grad{:03}", i)] = make_param(grads.back());
     }
+    const auto before = test_utils::host_values(grads);
+    const double expected_norm = std::sqrt(test_utils::pow_sum_fp64(before, 2.0));
+    const auto max_norm = static_cast<float>(0.5 * expected_norm);
 
-    // Well below the norm of 3 x 2048 values uniform in [-1, 1], so the gradients are scaled.
-    const float max_norm = 1.0F;
-    const auto bf16_norm = core::to_xtensor(core::clip_grad_norm(bf16_parameters, max_norm, 2.0F)->get_value());
-    const auto fp32_norm = core::to_xtensor(core::clip_grad_norm(fp32_parameters, max_norm, 2.0F)->get_value());
-    EXPECT_EQ(test_utils::count_bit_mismatches(bf16_norm, fp32_norm), 0U);
-    ASSERT_GT(bf16_norm.flat(0), 2.0F * max_norm);
+    const float norm = norm_value(core::clip_grad_norm(parameters, max_norm, 2.0F, /*error_if_nonfinite=*/false));
 
-    for (const auto& [name, fp32_tensor] : fp32_parameters) {
-        ASSERT_EQ(fp32_tensor->get_grad().dtype(), ttnn::DataType::BFLOAT16) << name;
-        EXPECT_EQ(
-            test_utils::count_bit_mismatches(
-                core::to_xtensor(bf16_parameters.at(name)->get_grad()), core::to_xtensor(fp32_tensor->get_grad())),
-            0U)
-            << name;
-    }
+    EXPECT_NEAR(norm, expected_norm, kNormRtol * expected_norm);
+    test_utils::expect_scaled_by_one_coefficient(
+        before, test_utils::host_values(grads), max_norm, norm, ttnn::DataType::BFLOAT16);
+}
+
+// One large random bf16 gradient that gives every core two chunks of grad_pow_sum, the second with one tile, and three
+// cores one tile more, so the split has two core groups. Its gradient is clipped and checked bit for bit.
+TEST_F(ClipGradNormTest, LargeGradientTwoChunksPerCore) {
+    constexpr uint32_t kChunkTiles = metal::ops::clip_grad_norm::kChunkTiles;
+    const uint32_t num_tiles = test_utils::num_worker_cores() * (kChunkTiles + 1U) + 3U;
+    const auto values = test_utils::round_to_bf16(
+        test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 32U * num_tiles, 32U}, -1.0F, 1.0F, 42U));
+    const double expected_norm = std::sqrt(test_utils::pow_sum_fp64(values, 2.0));
+    const auto grad = test_utils::to_device(values, ttnn::DataType::BFLOAT16);
+    serialization::NamedParameters parameters;
+    parameters["large"] = make_param(grad);
+    const auto max_norm = static_cast<float>(0.5 * expected_norm);
+
+    const float norm = norm_value(core::clip_grad_norm(parameters, max_norm, 2.0F, /*error_if_nonfinite=*/false));
+
+    EXPECT_NEAR(norm, expected_norm, kNormRtol * expected_norm);
+    test_utils::expect_scaled_by_one_coefficient(
+        {values}, {core::to_xtensor(grad)}, max_norm, norm, ttnn::DataType::BFLOAT16);
+}
+
+// The LM head shard of Llama 3 8B under TP4, 128,256 tiles, all of one value. With constant data every lane of the
+// packer rounds the same way, so one running sum per lane over a core's ~1,000 tiles would miss the 1e-6 bound by
+// several times; only the chunks of kChunkTiles keep the sum within it. max_norm is above the norm.
+TEST_F(ClipGradNormTest, NIGHTLY_LargeConstantGradientNorm) {
+    constexpr uint32_t kTiles = 128256U;
+    constexpr float kValue = 0.69921875F;  // bf16(0.7), so the upload is exact
+    const Shape shape{1U, 1U, 32U * kTiles, 32U};
+    serialization::NamedParameters parameters;
+    parameters["large"] = make_param(core::full(ttnn::Shape(shape), kValue, &autograd::ctx().get_device()));
+    const double expected_norm = kValue * std::sqrt(static_cast<double>(kTiles) * 1024.0);
+
+    const float norm = norm_value(
+        core::clip_grad_norm(parameters, static_cast<float>(2.0 * expected_norm), 2.0F, /*error_if_nonfinite=*/false));
+
+    EXPECT_NEAR(norm, expected_norm, kNormRtol * expected_norm);
 }
