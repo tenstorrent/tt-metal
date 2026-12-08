@@ -12,12 +12,7 @@ import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.config import KDAConfig
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    make_actual_start,
-    nrmse,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     collect_mesh_accuracy_and_determinism_results,
     kda_device_params,
@@ -26,6 +21,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     reconstruct_sp_tp_tensor,
     reconstruct_state_at_sp_rank,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, nrmse
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDAProgramConfig, KDARecurrenceProgramConfig
 from models.demos.deepseek_v3_d_p.tt.kda.kda import ttKDA
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -315,7 +311,7 @@ def test_sp_segmented_prefill_matches_one_shot(
         # ranks the outputs agree to one BF16 rounding of those entry states (output NRMSE on 2x4 1D: 5.7e-5 with an
         # [A | B] transport, 8.9e-6 with the complement form [E | B]); the carried states stay bit-identical.
         assert_accurate(one_shot, chunked, name=f"{label} chunked output", pcc_threshold=0.9999, nrmse_threshold=1e-4)
-        assert_bit_identical(one_shot_recurrent, chunked_recurrent, name=f"{label} chunked recurrent")
+        assert_equal(one_shot_recurrent, chunked_recurrent, name=f"{label} chunked recurrent", bitwise=True)
     else:
         # With four SP ranks that difference grows (output NRMSE between the two runs: 2.0e-4 on 4x4), so it is not a
         # fixed bound. What the segmented path must not do is be less accurate than the one-shot path: both are scored
@@ -355,7 +351,7 @@ def test_sp_segmented_prefill_matches_one_shot(
             f"{label} chunked recurrent NRMSE {chunked_state_error:.3e} vs the fp32 reference exceeds the one-shot "
             f"{one_shot_state_error:.3e} by more than {_CHUNKED_ERROR_MARGIN:.0e}"
         )
-    assert_bit_identical(one_shot_convolution, chunked_convolution, name=f"{label} chunked convolution")
+    assert_equal(one_shot_convolution, chunked_convolution, name=f"{label} chunked convolution", bitwise=True)
 
 
 @_ON_DISTRIBUTED_MESHES
