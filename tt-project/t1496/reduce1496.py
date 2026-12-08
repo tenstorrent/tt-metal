@@ -60,10 +60,19 @@ def load_ops(path):
     return df
 
 
+def num(col):
+    return pd.to_numeric(col, errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
+
+
+def core(d):
+    return num(d.chip) * 10000 + num(d.x) * 100 + num(d.y)
+
+
 def load_zones(path, chunk=4_000_000):
-    """-> (slots: rows (chip, rid, risc) with s0..s11 [cycles, sum over cores], n [cores], sat; kz: kernel zones)."""
+    """-> slots: rows (chip, rid, risc) with s0..s11 [cycles, sum over cores], n [cores], nr [rows], sat;
+    kz: the *-KERNEL zone of each (core, rid, risc); marked: the (core, risc) that have T1496 rows."""
     head = open(path).readline()
-    sl, kz, names = [], [], {}
+    sl, kz, mc, names = [], [], [], {}
     cols = {0: "chip", 1: "x", 2: "y", 3: "risc", 5: "t", 6: "v", 7: "rid", 10: "name", 11: "type"}
     for c in pd.read_csv(path, skiprows=2, header=None, usecols=list(cols), skipinitialspace=True, chunksize=chunk,
                          dtype={3: str, 10: str, 11: str}, na_filter=False):
@@ -76,32 +85,35 @@ def load_zones(path, chunk=4_000_000):
         d = c[(c.type == "TS_DATA") & c.name.str.startswith("T1496")]
         if len(d):
             g = d.name.str[-1].map({"A": 0, "B": 1, "C": 2, "D": 3}).to_numpy()
-            v = d.v.to_numpy(dtype=np.uint64)
-            o = pd.DataFrame({"chip": d.chip.to_numpy(), "rid": d.rid.to_numpy(), "risc": d.risc.to_numpy()})
+            v = num(d.v).astype(np.uint64)
+            o = pd.DataFrame({"chip": num(d.chip), "rid": num(d.rid), "risc": d.risc.to_numpy()})
             f = [((v >> np.uint64(21 * i)) & np.uint64(SAT)).astype(np.int64) for i in range(3)]
             o["sat"] = sum((x == SAT).astype(np.int64) for x in f)
             o["n"] = (g == 0).astype(np.int64)
+            o["nr"] = 1
             for s in range(12):
                 o[f"s{s}"] = np.where(g == s // 3, f[s % 3], 0) * 64
             sl.append(o.groupby(["chip", "rid", "risc"]).sum())
+            mc.append(pd.DataFrame({"core": core(d), "risc": d.risc.to_numpy()}).drop_duplicates())
         z = c[c.type.isin(["ZONE_START", "ZONE_END"]) & c.name.str.endswith("-KERNEL")]
         if len(z):
             end = (z.type == "ZONE_END").to_numpy()
-            t = z.t.to_numpy(dtype=np.int64)
-            o = pd.DataFrame({"chip": z.chip.to_numpy(), "rid": z.rid.to_numpy(), "risc": z.risc.to_numpy(),
+            t = num(z.t)
+            o = pd.DataFrame({"core": core(z), "rid": num(z.rid), "risc": z.risc.to_numpy(),
                               "n0": (~end).astype(np.int64), "n1": end.astype(np.int64),
                               "t0": np.where(end, 0, t), "t1": np.where(end, t, 0)})
-            kz.append(o.groupby(["chip", "rid", "risc"]).sum())
+            kz.append(o.groupby(["core", "rid", "risc"]).sum())
     slots = pd.concat(sl).groupby(level=[0, 1, 2]).sum() if sl else pd.DataFrame()
     kzs = pd.concat(kz).groupby(level=[0, 1, 2]).sum() if kz else pd.DataFrame()
-    return head.strip(), slots, kzs, names
+    marked = pd.concat(mc).drop_duplicates() if mc else pd.DataFrame(columns=["core", "risc"])
+    return head.strip(), slots, kzs, names, marked
 
 
 def reduce(folder, job, base_ms, unprof_ms, first, P):
     zp, op, pp = (os.path.join(folder, f"{n}.{job}.{x}") for n, x in (("zones", "csv"), ("ops", "csv"), ("prof", "json")))
     J = json.load(open(pp))
     ops = load_ops(op)
-    head, slots, kz, names = load_zones(zp)
+    head, slots, kz, names, marked = load_zones(zp)
     P(f"zone csv: {head}; rows by type and name: "
       + ", ".join(f"{k[0]} {k[1] or '-'} {n}" for k, n in sorted(names.items(), key=lambda x: -x[1])[:14]))
     if not len(slots):
@@ -141,7 +153,8 @@ def reduce(folder, job, base_ms, unprof_ms, first, P):
         s.loc[(s.rid >= a) & (s.rid < b), "fwd"] = k
     s = s[s.fwd > 0]
     full = s.groupby("role").n.max()
-    per = s.groupby("fwd").apply(lambda x: (len(x), int((x.n == x.role.map(full)).sum()), int(x.sat.sum())))
+    per = s.groupby("fwd").apply(lambda x: (len(x), int(((x.n == x.role.map(full)) & (x.nr == 4 * x.n)).sum()),
+                                            int(x.sat.sum())))
     most = max(v[0] for v in per)
     used = [k for k, v in per.items() if v[0] == most and v[1] == v[0] and v[2] == 0 and (first or k > 1)]
     P("forwards (rows, rows with every core, saturated fields): " + ", ".join(f"{k}: {v}" for k, v in per.items())
@@ -158,6 +171,7 @@ def reduce(folder, job, base_ms, unprof_ms, first, P):
     dd = s.drop_duplicates(["chip", "rid"]).groupby(["fwd", "chip"]).ns.sum() / 1e6
     A = tab(dd)
     res = {"job": str(job), "used": used, "attention_ms": A, "base_ms": base_ms, "tables": {}}
+    marks = {}
     P()
     P(f"attention op, this job: {A[0]:.1f} ms a forward (fastest chip {A[1]:.1f}, slowest {A[2]:.1f}); task 1491's "
       f"job with the stock kernels: {base_ms:.1f}; the patch's own overhead = the difference: {A[0] - base_ms:+.1f} ms "
@@ -186,19 +200,40 @@ def reduce(folder, job, base_ms, unprof_ms, first, P):
             P(f"  {nm:38s} {t[0]:8.1f} {t[1]:8.1f} {t[2]:8.1f}  {100 * t[0] / A[0]:5.1f} %")
         P(f"  {'sum':38s} {tot + rows[-1][1][0]:8.1f}   (marks {tot:.1f}; the op {A[0]:.1f})")
         res["tables"][r] = {nm: t for nm, t in rows}
+        marks[r] = tot
     if len(kz):
         k2 = kz.reset_index()
-        k2 = k2[k2.rid.isin(s.rid.unique()) & (k2.n0 == k2.n1)]
+        k2 = k2[k2.rid.isin(s.rid.unique())]
+        bad = int(((k2.n0 != 1) | (k2.n1 != 1)).sum())
+        k2 = k2[(k2.n0 == 1) & (k2.n1 == 1)].copy()
+        k2["chip"] = k2.core // 10000
+        k2["sd"] = pd.MultiIndex.from_frame(k2[["core", "risc"]]).isin(pd.MultiIndex.from_frame(marked[["core", "risc"]]))
         k2["role"] = k2.risc.map(role)
-        k2 = k2.merge(o, left_on=["chip", "rid"], right_on=["dev", "g"])
-        k2["ms"] = (k2.t1 - k2.t0) / k2.n1 / (k2.c1 - k2.c0) * k2.ns / 1e6
-        k2["fwd"] = 0
-        for k in used:
-            k2.loc[(k2.rid >= fw[k][0]) & (k2.rid < fw[k][1]), "fwd"] = k
+        k2["d"] = k2.t1 - k2.t0
+        zs = k2.groupby(["chip", "rid"]).agg(a=("t0", "min"), b=("t1", "max")).reset_index()
+        zs = zs.merge(o, left_on=["chip", "rid"], right_on=["dev", "g"])
+        q = ((zs.b - zs.a) / (zs.c1 - zs.c0)).to_numpy()
+        rate = ((o.c1 - o.c0) / o.ns).to_numpy()
         P()
-        P("kernel zones (*-KERNEL, sdpa and all-gather cores together), mean kernel time a core, ms a forward: "
-          + ", ".join(f"{r} {tab(x.groupby(['fwd', 'chip']).ms.sum())[0]:.1f} ({int(x.n1.max())} cores)"
-                      for r, x in k2[k2.fwd > 0].groupby("role")))
+        P(f"check: kernel zones of the used forwards {len(k2)} (left out, start or end missing: {bad}); the op's span on "
+          f"a chip from its zones (first kernel start to last kernel end) / the ops csv span: median "
+          f"{np.median(q):.4f}, {q.min():.4f}..{q.max():.4f}; cycles a ns in the ops csv: median {np.median(rate):.4f}, "
+          f"{rate.min():.4f}..{rate.max():.4f}")
+        kc = k2.groupby(["chip", "rid", "role", "sd"]).agg(d=("d", "sum"), n=("d", "size")).reset_index()
+        kc = kc.merge(o, left_on=["chip", "rid"], right_on=["dev", "g"])
+        kc["ms"] = kc.d / kc.n / (kc.c1 - kc.c0) * kc.ns / 1e6
+        kc["fwd"] = 0
+        for k in used:
+            kc.loc[(kc.rid >= fw[k][0]) & (kc.rid < fw[k][1]), "fwd"] = k
+        kc = kc[kc.fwd > 0]
+        res["kernel_ms"] = {}
+        for sd, title in ((True, "cores with marks (the SDPA kernels)"), (False, "cores without marks (all-gather: the K/V ring transfer)")):
+            kt = {r: (tab(x.groupby(["fwd", "chip"]).ms.sum()), int(x.n.max())) for r, x in kc[kc.sd == sd].groupby("role")}
+            res["kernel_ms"][title] = kt
+            P(f"kernel time a core, {title}, ms a forward (mean, fastest, slowest chip; cores a chip"
+              + ("; the sum of its marks" if sd else "") + "): "
+              + "; ".join(f"{r} {t[0]:.1f}, {t[1]:.1f}, {t[2]:.1f}; {n}" + (f"; {marks.get(r, 0):.1f}" if sd else "")
+                          for r, (t, n) in kt.items()))
     u = res["tables"].get("unpack") or res["tables"].get("math") or {}
     if u:
         mm = sum(v[0] for k, v in u.items() if k.startswith(("Q.K", "softmax", "V matmul")))
@@ -227,7 +262,9 @@ def selftest():
                         for q in range(4):
                             v = sl[3 * q] | sl[3 * q + 1] << 21 | sl[3 * q + 2] << 42
                             zr.append((chip, core, 1, risc, 2, c0 + 5, v, g, "T1496" + "ABCD"[q], "TS_DATA"))
-                        zr.append((chip, core, 1, risc, 1, c0 + span // 2, 0, g, f"{risc}-KERNEL", "ZONE_END"))
+                        zr.append((chip, core, 1, risc, 1, c0 + span, 0, g, f"{risc}-KERNEL", "ZONE_END"))
+                zr.append((chip, 3, 1, "NCRISC", 1, c0 + 10, 0, g, "NCRISC-KERNEL", "ZONE_START"))
+                zr.append((chip, 3, 1, "NCRISC", 1, c0 + span // 4, 0, g, "NCRISC-KERNEL", "ZONE_END"))
     rs.shuffle(zr)
     with open(f"{d}/zones.1.csv", "w") as f:
         f.write("ARCH: blackhole, CHIP_FREQ[MHz]: 1350, Max Compute Cores: 0\nhdr\n")
