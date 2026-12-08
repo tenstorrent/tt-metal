@@ -99,7 +99,8 @@ def _golden_f64(fn, input_a, input_b):
 
 
 def _ldexp_f64(a, b):
-    return a * torch.exp2(b)
+    # 2**b alone overflows float64 from b = 1024, where 0 * 2**b is still 0.
+    return torch.where(a == 0, a, a * torch.exp2(b))
 
 
 def _bias_gelu_golden(input_a, input_b):
@@ -223,17 +224,17 @@ def _assert_bias_gelu(x, golden, result):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# ldexp — a * 2**b, lowered to EXP2(b) followed by a multiply
+# ldexp — a * 2**b, a fused SFPU kernel that adds b to a's exponent
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
 def test_ldexp(device, ttnn_op):
-    """a over the full grid, b over the exponents EXP2 can represent.
+    """a over the full grid, b in [-126, 127]; test_ldexp_exponent_underflow and _overflow cover the rest.
 
     | Case                     | float32 behavior                              | Check        |
     |--------------------------|-----------------------------------------------|--------------|
-    | b in [-126, 127]         | EXP2 and the multiply stay float32            | ULP ≤ 1      |
+    | b in [-126, 127]         | one float32 rounding                          | ULP ≤ 1      |
     | float64 result < 2^-126  | flushed to 0, or 2^-126 where float32         | 0 or golden  |
     |                          | rounding lifts it there                       |              |
     | overflow                 | ±inf on both sides                            | sign matches |
@@ -257,52 +258,30 @@ def test_ldexp(device, ttnn_op):
 
 
 def test_ldexp_exponent_underflow(device):
-    """b < -126: EXP2 underflows, the multiply sees 0, and ldexp returns +0
-    for every a — including the 4784 grid pairs whose true result is a normal
-    value as large as 1.41 (a = ±max bf16 with b = -127.5)."""
+    """b < -126, where 2**b alone is below the float32 range. The fused kernel adds b to a's exponent, so the 4784
+    grid pairs whose result is a normal value (as large as 1.41, for a = ±max bf16 with b = -127.5) come back as that
+    value. Checked like test_ldexp against the float64 product."""
     input_a, input_b = pairwise_from_values(
         binary_grid_values(dtype=torch.float32),
         binary_grid_values(high=LDEXP_MIN_EXPONENT - 0.5, include_zero=False, dtype=torch.float32),
     )
-    result = ttnn.to_torch(ttnn.ldexp(to_float32_tt_tensor(input_a, device), to_float32_tt_tensor(input_b, device)))
+    golden, reference, result = _run_f64(device, ttnn.ldexp, _ldexp_f64, input_a, input_b)
 
-    golden, _ = _golden_f64(_ldexp_f64, input_a, input_b)
-    assert (golden != 0).any(), "expected some representable results in the EXP2 underflow region"
-    assert_equal(torch.zeros_like(result), result)
+    assert (reference.abs() >= FLOAT32_TINY).any(), "expected normal results below b = -126"
+    _assert_ldexp(golden, reference, result, input_a, input_b)
 
 
 def test_ldexp_exponent_overflow(device):
-    """b > 127, the half of EXP2's range test_ldexp does not cover.
-
-    | b       | Device                                      | Check                |
-    |---------|---------------------------------------------|----------------------|
-    | 127.5   | real 2^b                                    | ULP ≤ 1 vs float64   |
-    | ≥ 128   | EXP2 is +inf: a > 0 → +inf, a < 0 → -inf,   | exact class          |
-    |         | a == 0 → NaN (0 * inf)                      |                      |
-
-    Unlike bfloat16, whose EXP2 clamps at 2^128 and returns ldexp(a, 128),
-    the float32 EXP2 overflows to inf, so even 2^-126 * 2^128 comes back as
-    +inf rather than 4.
-    """
+    """b > 127, where 2**b alone is above the float32 range: 2^-126 * 2^128 is 4, and ldexp(0, b) is 0, not
+    0 * inf. Checked like test_ldexp against the float64 product."""
     input_a, input_b = pairwise_from_values(
         binary_grid_values(dtype=torch.float32),
         binary_grid_values(low=LDEXP_MAX_EXPONENT + 0.5, include_zero=False, dtype=torch.float32),
     )
-    result = ttnn.to_torch(ttnn.ldexp(to_float32_tt_tensor(input_a, device), to_float32_tt_tensor(input_b, device)))
-    result = _float32_result(result, "ldexp exponent overflow")
+    golden, reference, result = _run_f64(device, ttnn.ldexp, _ldexp_f64, input_a, input_b)
 
-    saturated = input_b >= 128
-    assert saturated.any() and (~saturated).any(), "expected both the saturated and the 127.5 scales"
-    assert (saturated & (input_a == 0)).any()
-
-    golden, _ = _golden_f64(_ldexp_f64, input_a, input_b)
-    expected = torch.where(saturated, input_a * float("inf"), golden)
-    assert_with_ulp(
-        expected_result=expected[~saturated], actual_result=result[~saturated], ulp_threshold=1, allow_nonfinite=True
-    )
-    assert torch.isnan(result[saturated & (input_a == 0)]).all(), "ldexp(0, b >= 128) is 0 * inf"
-    nonzero = saturated & (input_a != 0)
-    assert_equal(expected[nonzero], result[nonzero])
+    assert torch.isfinite(golden[input_b >= 128]).any(), "expected finite results above b = 127"
+    _assert_ldexp(golden, reference, result, input_a, input_b)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
