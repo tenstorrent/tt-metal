@@ -35,7 +35,9 @@ The result buffer is row-major `[T * 12 + 16, H]` bf16: row `t * 12 + k` holds t
   Core j of a group holds slice j of an expert in one of 4 weight slots (the same L1 address on every core and
   chip). A chip's own experts are read from DRAM into a slot; every expert is forwarded on by the group cores
   themselves, packet by packet (20 tiles, 11.5 KB), into the same core and slot of the next chip, through the group's
-  fabric mux.
+  fabric mux: a fabric mux V2 (`ttnn.experimental.fabric_mux_v2`; a forwarder RISC on NOC0 and a manager RISC a mux
+  core), its map at the L1 allocator base of the mux cores (the group cores' L1 tensors leave too little
+  circular-buffer space for it); one-way lanes carry their credits on header-only channels of the partner lane's mux.
 - **Schedule** (`schedule.py`). A static schedule, computed on the host by a lock-step model of a lane, fixes per
   chip and slot the experts it holds in turn and the compute order. A slot's next occupant is only sent once the slot
   has freed its previous one (a credit back one hop); every wait is on an earlier event in the model, so the lanes
@@ -70,7 +72,8 @@ Device tests on this repo go through `./scripts/run_safe_pytest.sh`.
 
 Environment: `WS_WARM` / `WS_MEAS` (layers or replays), `WS_TOKENS` (tokens a chip checked against torch),
 `WS_CHIPS` (chips checked), `WS_T` (tokens a chip), `WS_HASH=1` (output hashes logged), `WS_CHECK=0` / `full`
-(timing only / exhaustive), `WS_PERF=1` (timing only),
+(timing only / exhaustive), `WS_PERF=1` (timing only), `WS_WDT=bfp8` (bfp8 routed weights, below), `WS_FID=lofi` /
+`hifi2` / `hifi4` (the stream's math fidelity),
 `WS_CAPTURE=<path>` (every kernel build and program's arguments captured: the no-change check used when this
 package was cleaned up).
 
@@ -80,20 +83,75 @@ package was cleaned up).
 |---|---|---|---|---|
 | Galaxy, traced, 5 x 5 lane (ws_expert `WSY_L5=1`, b08u02, 130 W) | | | | 39.2 |
 | Galaxy, traced, the earlier 20-core K split (WORKLOG stage 19, b08u08) | 2.69 | 28.63 | 9.44 | 41.9 |
-| QuietBox ring, G 4 one-way, eager device times | 3.53 | 29.6 | 9.86 | |
-| QuietBox ring, G 2 bidirectional, eager device times | 3.54 | 44.1 | 9.87 | |
+| QuietBox ring, G 4 one-way, eager device times (400G) | 3.52 | 30.0 | 9.86 | |
+| QuietBox ring, G 2 bidirectional, eager device times (400G) | 3.52 | 45.4 | 9.84 | |
 | targets (WORKLOG) | | 14.8 | 7.5 | |
 
 On the QuietBox each chip takes in 480 experts over 4 link directions (1.6 x the Galaxy's load per link); weight
-delivery alone (no compute) takes ~20 ms there at ~22-24 GB/s a link direction, at 200G and 400G alike: the mux ->
-router path, not the links, sets it. Under load the chips sit at their power limit and AICLK drops from 1350 to
-~1300-1325 MHz.
+delivery alone (no compute, 1024 tokens a chip) takes 16.2 ms there at 400G (30.7 GB/s a link direction; 14.3 ms
+with the four muxes on four NoC rows, `mux_rows` ((1, 3), (6, 8), (3, 1), (8, 6)), which costs the compute-bound
+full run ~2 ms: the muxes' NOC0 paths cross the groups' rows). With the V1 mux it took 20.1 ms (24.8 GB/s): its
+~185 cycles a packet on one RISC (credit back to the client, a blocking flush, the channel scan) cap one mux at
+~42 GB/s with 11.5 KB packets and ~25 GB/s with 4.6 KB; V2 reaches the link (~48 GB/s) with 11.5 KB packets and
+keeps 5.8 KB packets as fast in the stream (floor 16.6 ms, full 28.9 ms). Under load the chips sit at their power
+limit and AICLK drops from 1350 to ~1300-1325 MHz.
+
+The QuietBox stream is not compute bound: with every matmul compiled out it runs as long. At 200G (G 4 one-way, bfp4,
+T 31250) it ran 29.5 ms against 22.6 ms of weight delivery (T 1024) and 24.8 ms with no DRAM traffic; the rest is
+its DRAM traffic (6.43 GB a chip: x reads 2.88, result rows 2.88, own weights 0.66), all on NOC1:
+- Result rows: a row's bank is its index mod 8, so half of every core's posted writes crossed the chip to the far DRAM
+  column. `LayerConfig.side_rows` has the head give each expert slots whose rows sit on banks of the half its lane's
+  group runs on (0-3 west, 4-7 east; 82% of rows with S = 12 under even routing): stream 29.4 -> 28.2 ms, head +0.2.
+- Read bounds: a row tile's 32 x reads at once (and 4 weight chunks) congest NOC1; `StreamConfig.x_reads` 3 and
+  `own_reads` 2 (`ring_stream`'s defaults; Galaxy's `torus_stream` keeps the old behaviour) took the one-way stream
+  28.0 -> 26.7 ms (bidirectional 45.2 -> 45.0).
+- Result-row writes: about 94k posted 256 / 512 B writes a core a layer, and one core issues 256 B writes at ~8 GB/s
+  (~43 cycles each, the same at 512 B), so the NCRISC spends ~5 ms issuing them; writing them to local L1 instead
+  still costs ~2.8 ms. Programming the command buffer once a row tile, or alternating two command buffers, gained
+  nothing measurable; a 3-deep CB 17 (`y_ring` 3, `ring_stream`'s default, +32 KB L1) took 0.3 ms off one-way bfp4,
+  0.4 bidirectional, 0.8 bfp8. 100% near-side rows (S = 16 slots) would take a further ~0.6 ms.
+- Bench on the stream's cores (one chip, the stream's read / write mix): today's placement moves 339 GB/s; reads on
+  NOC0 with the writes on NOC1 would move ~425 (512 peak), but the group's h multicast must stay on NOC0 (the fabric
+  lands packets on NOC1, and nothing may enter a multicast rectangle from outside on its NoC), and sending the h rows
+  as 24 unicasts from the hub instead cost 6 ms.
+
+## bfp8 weights
+
+`LayerConfig(w_dt=ttnn.bfloat8_b)` with `config.bfp8_stream(sc)` (tests: `WS_WDT=bfp8`). A bfp8 tile is 1088 B, 1.89 x
+bfp4's 576, which changes three things:
+
+- packets: 20 bfp8 tiles (21.8 KB) pass the router's 15232 B payload; 10 (10.6 KB) is the largest count that fits and
+  divides every core's slice (200 / 80 owner, 160 / 160 row 4);
+- weight slots: 4 x 320 bfp8 tiles (1.39 MB) do not fit a group core's L1 next to the ~600 KB of rings and CBs; 2 do
+  (680 KB). With 2 slots one-way lanes schedule ("d0,any"), bidirectional ones deadlock in the schedule model (every
+  2-slot spec tried); their smallest working spec, "d0,d1,any", needs ~180 KB more than a core has. So bfp8 runs
+  one-way lanes only: the QuietBox's default, not the Galaxy's bidirectional torus lanes (`bfp8_stream` asserts);
+- math fidelity: the weights are the matmuls' srcA, whose low mantissa bits LoFi drops. bfp4's 3 bits survive LoFi,
+  bfp8's 7 do not, so bfp8 runs HiFi2 by default (`GroupConfig.math_fidelity`).
+
+QuietBox ring, G 4 one-way, 400G, stream (eager device ms, median over chips 0 / 3), and the checked run's PCC against
+torch on the same (exact) weights; the stream times with the V1 mux (V2: bfp4 LoFi 30.0, bfp8 HiFi2 39.3 - with 3
+slots and the muxes on four rows 40.2 HiFi2 / 38.3 LoFi):
+
+| weights | fidelity | stream | rows PCC | y PCC |
+|---|---|---|---|---|
+| bfp4 | LoFi | 29.7 | 0.99988 | 0.99988 |
+| bfp4 | HiFi2 | 30.3 | | |
+| bfp8 | LoFi | 44.6 | 0.99964 | 0.99984 |
+| bfp8 | HiFi2 | 46.9 | 0.99988 | 0.99988 |
+
+With the V1 mux the bfp8 stream is fabric bound: HiFi2 costs bfp4 0.8 ms and bfp8 2.3 ms; bfp8's 1.89 x bytes
+cost ~15 ms (with V2 ~9). The device's
+PCC is the same for both formats because the test weights are exact in each (the checks measure the device's
+arithmetic, not the weights' quantization). The quantization itself, on random N(0, 1 / fan-in) weights of one expert
+(256 random tokens, host): bfp4 weights give the expert's output PCC 0.97959 (20 % relative error) against bf16
+weights, bfp8 0.99991 (1.4 %).
 
 ## Test inputs
 
 `layer.make_layer` keeps a run's setup to seconds: the tokens and the router's and the shared expert's weights are
 drawn on the host (small), the routed experts' weights are built on the device - each chip's slices tensor is a pool
-of 7919 random tiles repeated (`expert_slices`), every value exact in bfp4 - and the reference rebuilds only the
+of 7919 random tiles repeated (`expert_slices`), every value exact in the weights' format - and the reference rebuilds only the
 experts it needs from the pools (`expert_weights`). The checks and hashes read back only sampled token windows
 (64 tokens checked, 128 hashed a chip); `WS_CHECK=full` adds the exhaustive list check and hashes every output row
 (minutes: the full readback runs at ~32 MB/s). On the QuietBox: `test_layer_qb_perf` (both lane kinds, timing only)

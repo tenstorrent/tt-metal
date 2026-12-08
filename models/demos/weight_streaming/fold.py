@@ -359,7 +359,9 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
             + [eflags.buffer_address(), GC, fcred.buffer_address(), CB_ROWS, CB_W]
             + ta(rows_t)
             + ta(w_t),
-            defines=[],
+            defines=[("FOLD_ABL", __import__("os").environ["WS_FABL"])]
+            if __import__("os").environ.get("WS_FABL")
+            else [],
             runtime_args=rd_rt,
             config=dm(1, 0),
         ),

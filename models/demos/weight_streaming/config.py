@@ -9,7 +9,7 @@ result rows, muxes on NOC0).
 Short field names follow the kernels' compile-time args: KT / HT the K / H dims in tiles, PAIRS the routed expert's
 gate/up tile pairs (I / 32), RMAX an expert's most row tiles."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import ttnn
 from models.demos.weight_streaming.common import torus_cycles
@@ -27,11 +27,18 @@ class LayerConfig:
     IS: int = 2944  # shared expert inner dim
     G: int = 4  # expert groups a chip (= lanes of the stream)
     score: str = "softmax"  # or "sigmoid"
+    w_dt: object = ttnn.bfloat4_b  # the routed experts' weights: bfp4, or bfp8 (with bfp8_stream's stream)
+    fidelity: object = None  # the stream's math fidelity (None: GroupConfig.math_fidelity's default)
+    side_rows: bool = False  # the head puts each expert's result rows on DRAM banks of the chip half its lane runs on
 
     TX = property(lambda s: -(-(s.T + 1) // 32) * 32)  # x rows: the tokens, then zero rows (row T: the lists' pad)
     RS = property(lambda s: -(-s.T // 32) * 32)  # an expert's token-list width (GroupConfig.RMAX row tiles)
     S = property(lambda s: s.K)  # result rows a token (the routed experts': the shared expert is folded into y)
 
+
+# The fabric routers' packet payload the layer runs with (tests: FabricRouterConfig): a stream packet's CHT weight tiles
+# fit in it
+PAYLOAD = 15232
 
 # Spare rows past the result buffer's T S: the stream's posted row writes are fenced by an acknowledged write into
 # each DRAM bank's spare row (one a bank)
@@ -66,12 +73,20 @@ class GroupConfig:
     w_dt: object = ttnn.bfloat4_b
     h_dt: object = ttnn.bfloat8_b
     out_dt: object = ttnn.bfloat16
+    fidelity: object = None  # the stream's matmuls (None: LoFi for bfp4 weights, HiFi2 for bfp8 - the weights are
+    # srcA, whose low mantissa bits LoFi drops: bfp4's 3 bits fit, bfp8's 7 do not)
 
     KT = property(lambda s: s.H // 32)
     PAIRS = property(lambda s: s.I // 32)
     HT = property(lambda s: s.H // 32)
     DCOLS = property(lambda s: s.HT // s.GC)  # an owner's down columns (row 4: twice as many)
     RMAX = property(lambda s: (s.MMAX + 31) // 32)
+
+    @property
+    def math_fidelity(self):
+        if self.fidelity is not None:
+            return self.fidelity
+        return ttnn.MathFidelity.LoFi if self.w_dt == ttnn.bfloat4_b else ttnn.MathFidelity.HiFi2
 
     def row_geom(self, r):
         """(K offset, K tiles, down columns) of row r."""
@@ -86,9 +101,9 @@ class GroupConfig:
         return c, r, k0, ksl, ds, dc, r < OWN_ROWS
 
 
-def group_config(nexp, G, T):
+def group_config(nexp, G, T, w_dt=ttnn.bfloat4_b, fidelity=None):
     """The layer's group geometry: G groups computing nexp experts on T tokens a chip (an expert takes up to all T)."""
-    return GroupConfig(nexp=nexp, G=G, T=T, MMAX=T)
+    return GroupConfig(nexp=nexp, G=G, T=T, MMAX=T, w_dt=w_dt, fidelity=fidelity)
 
 
 @dataclass
@@ -107,11 +122,15 @@ class StreamConfig:
     # lane's (g ^ 1): header-only channels on the partner's mux
     oneway: bool = False
     own_reads: int = 4  # own-expert chunk reads in flight (DRAM -> weight slot)
+    # x gather reads in flight a core (0: a row tile's 32 token rows at once). Unbounded DRAM reads congest NOC1: on the
+    # QuietBox 3 took the stream from 28.4 to 26.5 ms, and own_reads 2 a further ~0.2 (ring_stream's defaults)
+    x_reads: int = 0
     x_ring: int = 6  # x ring rows (each row's K slice goes to the row's 5 cores)
     land_slots: int = 3  # landing slots an owner (rows of the column's 5 partials)
     part_ring: int = 2  # partial ring rows (CB 18)
     fold_lag: int = 2  # rows a fold runs behind its gate/up
     tilize_ahead: int = 9  # x rows tilized ahead (a core's own rows are 1 in 5)
+    y_ring: int = 1  # result-row ring (CB 17) in down row tiles of 8 tiles (owners hold 2 a ring row, row 4 one)
     # lanes onto the group rectangles a chip by the chip's ethernet cores (stream.place_lanes), so the muxes' paths to
     # their routers share as few ethernet-row links as the chip allows; False: lane g on rectangle g everywhere
     place: bool = True
@@ -132,4 +151,16 @@ def ring_stream(n, oneway=True, **kw):
     only, so its slots are d0 / any), bidirectional 2 (G 2)."""
     if oneway:
         kw.setdefault("slots", "d0,d0,any,any")
+    kw.setdefault("x_reads", 3)
+    kw.setdefault("own_reads", 2)
+    kw.setdefault("y_ring", 3)  # (the row writes drain behind the pack: 3 deep took 0.3-0.8 ms off at 200G)
     return StreamConfig(cycles=[[(0, c) for c in range(n)]], oneway=oneway, **kw)
+
+
+def bfp8_stream(sc: StreamConfig):
+    """sc for bfp8 weights (1088 B a tile, 1.89 x bfp4's): 10-tile packets (20 would pass the router's payload; 10 is
+    the largest that fits and divides every core's slice) and 2 weight slots (4 x 320 bfp8 tiles do not fit a core's
+    L1; 2 take 680 KB, about bfp4's 4). One-way lanes only: with 2 slots a bidirectional lane's schedule deadlocks
+    (its smallest working spec is "d0,d1,any", 3 slots, about 180 KB more than a core has)."""
+    assert sc.oneway, "bfp8 weights: one-way lanes only (2 slots)"
+    return replace(sc, CHT=10, slots="d0,any", keep=0, sched_c=2 * sc.sched_c)

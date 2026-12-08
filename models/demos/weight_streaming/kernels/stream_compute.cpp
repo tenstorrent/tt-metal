@@ -62,6 +62,26 @@ static_assert(dcols % DB == 0 && NW % GB == 0);
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
+// WS_PROF: each TRISC charges the cycles of the marked waits and sections to zw[] (its own copy), written at the end to
+// stamp words 160 (UNPACK), 176 (MATH), 192 (PACK) + slot; slot 15 the thread's total. Slots: 0 gate/up weights wait,
+// 1 x row wait, 2 h row wait, 3 down weights wait (down row), 4 landing wait, 5 tilize, 6 down weights wait (pop),
+// 7 gate/up block, 8 down block, 9 fold, 10 partial ring space, 11 result row space, 12 h space
+#ifndef STREAM_ABL
+#define STREAM_ABL 0
+#endif
+constexpr uint32_t ABL = STREAM_ABL;  // (scratch ablation bits: stream.py WS_ABL)
+#ifdef STREAM_PROF
+uint32_t zw[16] = {0};
+#define ZW(i, ...)                  \
+    do {                            \
+        const uint32_t t_ = wall(); \
+        __VA_ARGS__;                \
+        zw[i] += wall() - t_;       \
+    } while (0)
+#else
+#define ZW(i, ...) __VA_ARGS__
+#endif
+
 volatile uint32_t* counts = reinterpret_cast<volatile uint32_t*>(counts_l1);
 uint32_t nexp_g;
 volatile uint32_t* order = reinterpret_cast<volatile uint32_t*>(order_l1);
@@ -100,7 +120,7 @@ uint32_t consumed = 0, wd_n = 0, wd_end = 0;
 FORCE_INLINE void pop_finished_down(uint32_t upto_n) {
     while (wd_n < upto_n && consumed >= wd_end) {
         use_slot(wd_cb, order[wd_n] >> 16, WDN);
-        cb_wait_front(wd_cb, WDN);
+        ZW(6, cb_wait_front(wd_cb, WDN));
         cb_pop_front(wd_cb, WDN);
         ++wd_n;
         if (wd_n < nexp_g) {
@@ -110,24 +130,37 @@ FORCE_INLINE void pop_finished_down(uint32_t upto_n) {
 }
 
 FORCE_INLINE void down_row() {
-    cb_wait_front(hr_cb, ktd);
+    ZW(2, cb_wait_front(hr_cb, ktd));
     use_slot(wd_cb, order[wd_n] >> 16, WDN);
-    cb_wait_front(wd_cb, WDN);
+    ZW(3, cb_wait_front(wd_cb, WDN));
     to_dn();
     pack_reconfig_data_format(p_cb, y_cb);
-    cb_reserve_back(y_cb, dcols);
-    pack_untilize_dest_init<DB, dcols, false, TILE_C_DIM, false, false /*configure_remap*/>(y_cb);
-    for (uint32_t b = 0; b < dcols / DB; ++b) {
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < ktd; ++k) {
-            matmul_block(hr_cb, wd_cb, k, k * dcols + b * DB, 0, false, DB, 1, ktd);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_untilize_dest<DB, dcols>(y_cb, 1, b);
-        tile_regs_release();
+    ZW(11, cb_reserve_back(y_cb, dcols));
+    if constexpr (!(ABL & 1)) {
+        pack_untilize_dest_init<DB, dcols, false, TILE_C_DIM, false, false /*configure_remap*/>(y_cb);
     }
-    pack_untilize_uninit(y_cb);
+    ZW(
+        8, for (uint32_t b = 0; b < dcols / DB; ++b) {
+            tile_regs_acquire();
+            if constexpr (!(ABL & 2)) {
+                for (uint32_t k = 0; k < ktd; ++k) {
+                    matmul_block(hr_cb, wd_cb, k, k * dcols + b * DB, 0, false, DB, 1, ktd);
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            if constexpr (ABL & 1) {
+                for (uint32_t t = 0; t < DB; ++t) {
+                    pack_tile<true>(t, y_cb, b * DB + t);
+                }
+            } else {
+                pack_untilize_dest<DB, dcols>(y_cb, 1, b);
+            }
+            tile_regs_release();
+        });
+    if constexpr (!(ABL & 1)) {
+        pack_untilize_uninit(y_cb);
+    }
     pack_reconfig_data_format(y_cb, p_cb);
     cb_pop_front(hr_cb, ktd);
     cb_push_back(y_cb, dcols);
@@ -154,14 +187,19 @@ FORCE_INLINE void fold_row() {
         ++folded;
         return;
     }
-    cb_wait_front(land_cb, LT);
+    ZW(4, cb_wait_front(land_cb, LT));
+#ifdef STREAM_PROF
+    const uint32_t tf_ = wall();
+#endif
     reconfig_data_format(land_cb, land_cb);
     mst = 2;
     tile_regs_acquire();
-    foldw<0>(0);
-    foldw<1>(1);
+    if constexpr (!(ABL & 8)) {
+        foldw<0>(0);
+        foldw<1>(1);
+    }
     tile_regs_commit();
-    cb_reserve_back(h_cb, 1);
+    ZW(12, cb_reserve_back(h_cb, 1));
     tile_regs_wait();
     pack_reconfig_data_format(p_cb, h_cb);
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
@@ -172,6 +210,9 @@ FORCE_INLINE void fold_row() {
     pack_reconfig_data_format(h_cb, p_cb);
     cb_push_back(h_cb, 1);
     cb_pop_front(land_cb, LT);
+#ifdef STREAM_PROF
+    zw[9] += wall() - tf_;
+#endif
     ++folded;
 }
 
@@ -184,6 +225,9 @@ void kernel_main() {
     while (counts[0] == 0) {
     }
     UNPACK(stamps[0] = wall());
+#ifdef STREAM_PROF
+    const uint32_t zt0 = wall();
+#endif
     uint32_t total_rows = 0;
     for (uint32_t n = 0; n < nexp_g; ++n) {
         total_rows += rows_of(n);
@@ -204,7 +248,7 @@ void kernel_main() {
         }
         const uint32_t nb = own_before(upto) - own_before(til);
         if (nb) {
-            compute_kernel_lib::tilize<KSL, xrm_cb, xst_cb>(xrm_dfb, xst_dfb, nb);
+            ZW(5, compute_kernel_lib::tilize<KSL, xrm_cb, xst_cb>(xrm_dfb, xst_dfb, nb));
         }
         pack_reconfig_data_format(p_cb);
         mst = 2;
@@ -221,25 +265,28 @@ void kernel_main() {
     for (uint32_t n = 0; n < nexp_g; ++n) {
         const uint32_t R = rows_of(n);
         use_slot(w_cb, order[n] >> 16, WGU);
-        cb_wait_front(w_cb, WGU);
+        ZW(0, cb_wait_front(w_cb, WGU));
         const uint32_t e_start = xq;
         for (uint32_t r = 0; r < R; ++r) {
             tilize_ahead(xq);
             to_gu();
-            cb_wait_front(xr_cb, KSL);
-            cb_reserve_back(p_cb, NW);
-            for (uint32_t b = 0; b < NW / GB; ++b) {
-                tile_regs_acquire();
-                for (uint32_t k = 0; k < KSL; ++k) {
-                    matmul_block(xr_cb, w_cb, k, k * NW + b * GB, 0, false, GB, 1, KSL);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t t = 0; t < GB; ++t) {
-                    pack_tile<true>(t, p_cb, b * GB + t);
-                }
-                tile_regs_release();
-            }
+            ZW(1, cb_wait_front(xr_cb, KSL));
+            ZW(10, cb_reserve_back(p_cb, NW));
+            ZW(
+                7, for (uint32_t b = 0; b < NW / GB; ++b) {
+                    tile_regs_acquire();
+                    if constexpr (!(ABL & 4)) {
+                        for (uint32_t k = 0; k < KSL; ++k) {
+                            matmul_block(xr_cb, w_cb, k, k * NW + b * GB, 0, false, GB, 1, KSL);
+                        }
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t t = 0; t < GB; ++t) {
+                        pack_tile<true>(t, p_cb, b * GB + t);
+                    }
+                    tile_regs_release();
+                });
             cb_push_back(p_cb, NW);
             cb_pop_front(xr_cb, KSL);
             ++xq;
@@ -271,4 +318,10 @@ void kernel_main() {
     }
     pop_finished_down(nexp_g);
     PACK(stamps[63] = wall());
+#ifdef STREAM_PROF
+    zw[15] = wall() - zt0;
+    UNPACK(for (uint32_t i = 0; i < 16; ++i) { stamps[160 + i] = zw[i]; });
+    MATH(for (uint32_t i = 0; i < 16; ++i) { stamps[176 + i] = zw[i]; });
+    PACK(for (uint32_t i = 0; i < 16; ++i) { stamps[192 + i] = zw[i]; });
+#endif
 }
