@@ -1,0 +1,4 @@
+2026-12-08 18:32:00 chain1520.j1.1 (spec-j1.txt): rc 0 job 186 completed exit 0
+2026-12-08 19:06:17 chain1520.j2.1 (spec-j2.txt): rc 1 job 195 failed exit 7
+2026-12-08 19:45:45 chain1520.j2.2 (spec-j2.txt): rc 0 job 204 completed exit 0
+2026-12-08 20:22:43 chain1520.j3.1 (spec-j3.txt): rc 0 job 212 completed exit 0

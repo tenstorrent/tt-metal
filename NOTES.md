@@ -129,3 +129,31 @@ so no second box. No timing is read from these jobs.
   `landed:` note with commit, shape and the two keys, note to sulphur (form: task 1487's `sulphur2.txt`). Drop the
   commit of a shape with no ramp; split a commit whose lengths differ in verdict (S' holds 768x768 4/8/10/15 s; task
   1341 decides whether 4 s stays on the two-pass list). Follow task 1519's verdict on the second trim if it came.
+
+## Run 5806 (12-08, 15:25-15:50 EST): rows read, 5 s on its way to ltx-rt
+
+- Rows of j1-j3 (30 pairs) are in `/home/smarton/fasth3/private/erosmax-colour/t1520/ROWS.txt`; the control
+  (`tt-project/t1520/control1520.py DST CLIPS OUT`) in `CONTROL.txt` there: luma planes byte-equal on 30/30 pairs,
+  frame 0 with trims on 0.9998-1.0006 of the picture on 30/30 (off 1.038-1.063).
+- Verdicts by the pass lines as written:
+  - 5 s 1344x768: lines 1-4 pass on seeds 42/43/44 (on 0.990-1.010; off 1.053-1.116). Sheet and difference video
+    looked at (s42): off is visibly more saturated than the picture, on matches it. LANDS.
+  - 15 s 1344x768: s42 and s43 pass; s44 misses line 1 at the last frame only (on 1.081, off 1.164; the view there
+    is a different one). Ramp taken out on 3/3 (frames 0-8 on 0.998-1.002). Miss by the letter: NOT landed.
+  - 768x1344 4/5/6/8 s: line 1 misses on 12/12 at frames >= 8 (the camera moves, trims-off itself reads 0.85-1.06).
+    The ramp trim's guard left the ramp alone on 12/12 (no rise in frames 0-8); only the constant picture gain
+    0.952-0.964 applies. NOT landed.
+  - 768x768 4/8/10 s: line 1 misses at later frames; ramp left alone 9/9, picture gain 0.947-0.956 only. NOT landed.
+  - 768x768 15 s: line 1 misses at frames 120/last; ramp taken out 3/3 (frames 0-8 on 0.998-1.002). NOT landed.
+- 5 s landing: land branch `ttp/t1520-land` at 0ec2c4ce7830 (A' on ltx-rt tip daba1be9758b; CPU tests 190 passed).
+  `ttp checks --target origin/ltx-rt` detached as `checks5s` (rc file `tt-project/state/runs/5806/checks5s.rc`):
+  waits at blx04's load gate (load 60+), the spill host yyz2-d26u02 route is down. `tt-project/t1520/land5s.sh`
+  (detached as `land5s`, rc `tt-project/state/runs/5806/land5s.rc`) waits for that rc, then `ttp push --detach`,
+  writes `5s.marker`, `5s.push`, `5s.landed`, sends the `landed:` note (`5s.noted`) and the note to sulphur
+  (`sulphur-5s.txt`, `5s.sulphur`). It can be run again by hand: finished steps are skipped.
+- j4 (blx04 job 220, 1344x768 4/6/8 s): queued since 15:22 EST. When `tt-project/t1520/rows1520.j4.done` exists: read
+  the 9 new rows in ROWS.txt, look at a sheet and a difference video, rerun control1520.py; lengths that pass lines
+  1-4 on three seeds land from X' 62f80d88bdf5 (cherry-pick onto the tip after 5 s is in; split by length if the
+  verdicts differ), each with its `landed:` note and a note to sulphur (form: `sulphur-5s.txt`).
+- Not landed commits stay on this branch: B' efafebb710b7 (15 s), P' 5c671da4a344 (portrait), S' 0d2c591fb8a3
+  (square). A follow-up asks for the decision on line 1 for clips whose scene leaves the start picture.
